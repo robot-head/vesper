@@ -46,6 +46,22 @@ def replay (path : System.FilePath) : IO Unit := do
   if Casts.checks g (decisions.insert Casts.tail absent) ||
       Casts.checks g (decisions.insert Casts.tail float) then
     throw (IO.userError "accepted an altered cast decision")
+  unless k == PassModes.width && PassModes.checks g decisions do
+    throw (IO.userError "pass mode decision family disagrees with scanner and parser")
+  let passRow := decisions.getD PassModes.nonterminal {}
+  let escrowAbsent := passRow.erase [PassModes.spelling .escrowMode, PassModes.sampleFollow]
+  let bogusMode := passRow.insert ["bogus_mode", PassModes.sampleFollow] (PassModes.index .inMode)
+  if PassModes.checks g (decisions.insert PassModes.nonterminal escrowAbsent) ||
+      PassModes.checks g (decisions.insert PassModes.nonterminal bogusMode) then
+    throw (IO.userError "accepted an altered pass mode decision")
+  unless k == Brackets.width && Brackets.checks g decisions do
+    throw (IO.userError "bracket postfix decision family disagrees with scanner and parser")
+  let bracketRow := decisions.getD Brackets.nonterminal {}
+  let checkedAbsent := bracketRow.erase ["?", "IntLit"]
+  let wireWrong := bracketRow.insert ["u16be", "]"] Brackets.checkedIndex
+  if Brackets.checks g (decisions.insert Brackets.nonterminal checkedAbsent) ||
+      Brackets.checks g (decisions.insert Brackets.nonterminal wireWrong) then
+    throw (IO.userError "accepted an altered bracket postfix decision")
   -- Independent negative checks for missing facts and wrong decision indices.
   if check start eof rules k (fun _ => []) h pick ||
       check start eof rules k f (fun _ => []) pick ||

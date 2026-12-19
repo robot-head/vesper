@@ -53,6 +53,7 @@ pub(super) fn expand(
     for item in &mut module.items {
         match item {
             Item::Adt(adt) => {
+                resolver.generics(&mut adt.generics, &adt.span)?;
                 for variant in &mut adt.variants {
                     for field in &mut variant.fields {
                         resolver.ty(&mut field.ty, &adt.span)?;
@@ -60,24 +61,36 @@ pub(super) fn expand(
                 }
             }
             Item::Function(function) => resolver.function(function)?,
+            Item::Constant(constant) => {
+                resolver.ty(&mut constant.ty, &constant.span)?;
+                resolver.walk_expr(&mut constant.value)?;
+            }
             Item::Effect(effect) => {
+                resolver.generics(&mut effect.generics, &effect.span)?;
                 for operation in &mut effect.ops {
                     resolver.function(operation)?;
                 }
             }
-            Item::Impl { ty, methods, .. } => {
+            Item::Impl {
+                ty,
+                generics,
+                methods,
+            } => {
                 let span = methods.first().map_or(0..0, |m| m.span.clone());
+                resolver.generics(generics, &span)?;
                 resolver.ty(ty, &span)?;
                 for method in methods {
                     resolver.function(method)?;
                 }
             }
             Item::Trait(trait_decl) => {
+                resolver.generics(&mut trait_decl.generics, &trait_decl.span)?;
                 for method in &mut trait_decl.methods {
                     resolver.function(method)?;
                 }
             }
             Item::Conformance(conformance) => {
+                resolver.generics(&mut conformance.generics, &conformance.span)?;
                 resolver.ty(&mut conformance.self_ty, &conformance.span)?;
                 resolver.trait_ref(&mut conformance.trait_ref)?;
                 for bound in &mut conformance.where_clauses {
@@ -232,22 +245,39 @@ impl Resolver {
         Ok(())
     }
 
+    fn generics(&mut self, generics: &mut [Generic], span: &Span) -> Result<(), Diagnostic> {
+        for generic in generics {
+            if let Some(default) = &mut generic.default_effects {
+                self.row(default, span)?;
+            }
+            if let Some(default_ty) = &mut generic.default_type {
+                self.ty(default_ty, span)?;
+            }
+        }
+        Ok(())
+    }
+
     fn function(&mut self, function: &mut Function) -> Result<(), Diagnostic> {
+        self.generics(&mut function.generics, &function.span)?;
         for param in &mut function.params {
             self.ty(&mut param.ty, &param.span)?;
         }
         self.ty(&mut function.result, &function.span)?;
         self.row(&mut function.effects, &function.span)?;
         if let Some(body) = &mut function.body {
-            let mut result = Ok(());
-            walk_exprs(body, &mut |expr| {
-                if result.is_ok() {
-                    result = self.expression(expr);
-                }
-            });
-            result?;
+            self.walk_expr(body)?;
         }
         Ok(())
+    }
+
+    fn walk_expr(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {
+        let mut result = Ok(());
+        walk_exprs(expr, &mut |node| {
+            if result.is_ok() {
+                result = self.expression(node);
+            }
+        });
+        result
     }
 
     fn expression(&mut self, expr: &mut Expr) -> Result<(), Diagnostic> {

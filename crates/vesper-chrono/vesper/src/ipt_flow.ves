@@ -2,11 +2,20 @@
 // close intervals on branches already reported. A direct transfer may have
 // executed before the latest TSC, so it keeps the last flow packet's bound.
 
-use self::ipt::{IpPacketKind, PtPacket, PtPacketAt, is_timing};
 use self::ete_flow::{Branch, BranchKind, CodeImage, FlowLimits, FlowTrace, image_read_byte};
+use self::ipt::{IpPacketKind, PtPacket, PtPacketAt, is_timing};
 use self::x86::{
-    Decoded, decode_insn, FLOW_CALL, FLOW_COND, FLOW_UNCOND, FLOW_NEXT, FLOW_INDIRECT, FLOW_RETURN,
-    FLOW_INDIRECT_CALL, FLOW_TSX, max_insn_len
+    Decoded,
+    FLOW_CALL,
+    FLOW_COND,
+    FLOW_INDIRECT,
+    FLOW_INDIRECT_CALL,
+    FLOW_NEXT,
+    FLOW_RETURN,
+    FLOW_TSX,
+    FLOW_UNCOND,
+    decode_insn,
+    max_insn_len,
 };
 
 const MODE_16: u64 = 16;
@@ -15,46 +24,46 @@ const MODE_64: u64 = 64;
 
 pub copy enum PtFlowError {
     InvalidSegment {
-        base: u64
+        base: u64,
     },
     OutsideImage {
         ip: u64,
-        packet_index: u64
+        packet_index: u64,
     },
     BadInstruction {
-        ip: u64
+        ip: u64,
     },
     ExpectedTnt {
         ip: u64,
-        found: u64
+        found: u64,
     },
     ExpectedTip {
         ip: u64,
-        found: u64
+        found: u64,
     },
     BadCompressedReturn {
-        ip: u64
+        ip: u64,
     },
     UnexpectedPacket {
-        packet_index: u64
+        packet_index: u64,
     },
     Desynchronized {
         expected: u64,
         found: u64,
-        packet_index: u64
+        packet_index: u64,
     },
     SuppressedTarget {
-        packet_index: u64
+        packet_index: u64,
     },
     Transaction,
     TransactionInsn {
-        ip: u64
+        ip: u64,
     },
     Budget {
-        limit: u64
+        limit: u64,
     },
     UnusedTnt {
-        bits: u64
+        bits: u64,
     },
 }
 
@@ -80,7 +89,7 @@ struct PtWalker {
     stopped_at: Option[u64],
 }
 
-fn note_tsc(inout w: PtWalker, tsc: u64) {
+fn note_tsc(inout w.{branches, open, tsc}: PtWalker, tsc: u64) {
     for i in w.open..w.branches.len() {
         match w.branches.try_get(i) {
             Option::Some(mut_branch) => {
@@ -96,24 +105,24 @@ fn note_tsc(inout w: PtWalker, tsc: u64) {
 }
 
 fn report(
-    inout w: PtWalker,
+    inout w.{branches}: PtWalker,
     from: u64,
     to: Option[u64],
     kind: BranchKind,
     packet_index: u64,
-    tsc_lo: Option[u64]
+    tsc_lo: Option[u64],
 ) {
     w.branches.push(Branch { from, to, kind, tsc_lo, tsc_hi: Option::None, packet_index });
 }
 
-fn consume(inout w: PtWalker) {
+fn consume(inout w.{flow_tsc, next, tsc}: PtWalker) {
     w.next = w.next +% 1;
     w.flow_tsc = w.tsc;
 }
 
 // A bounded ring keeps only the newest return addresses. Allocate entries on
 // first use so an untrusted depth limit does not preallocate unbounded space.
-fn call_push(inout w: PtWalker, address: u64) {
+fn call_push(inout w.{calls, depth, head, call_limit}: PtWalker, address: u64) {
     if w.call_limit == 0 {
         return;
     }
@@ -131,7 +140,7 @@ fn call_push(inout w: PtWalker, address: u64) {
     }
 }
 
-fn call_pop(inout w: PtWalker) -> Option[u64] {
+fn call_pop(inout w.{depth, head, call_limit, calls}: PtWalker) -> Option[u64] {
     if w.depth == 0 {
         return Option::None;
     }
@@ -143,14 +152,17 @@ fn call_pop(inout w: PtWalker) -> Option[u64] {
     w.calls.try_get(w.head)
 }
 
-fn overflow(inout w: PtWalker) {
+fn overflow(inout w.{depth, head, overflows, remaining}: PtWalker) {
     w.overflows = w.overflows +% 1;
     w.depth = 0;
     w.head = 0;
     w.remaining = 0;
 }
 
-fn bookkeep(inout w: PtWalker, packet: PtPacket) -> Result[bool, PtFlowError] {
+fn bookkeep(
+    inout w.{bitness, branches, open, tsc}: PtWalker,
+    packet: PtPacket,
+) -> Result[bool, PtFlowError] {
     match packet {
         PtPacket::Tsc { tsc } => note_tsc(inout w, tsc),
         PtPacket::ModeExec { cs_l, cs_d } => {
@@ -173,7 +185,10 @@ fn bookkeep(inout w: PtWalker, packet: PtPacket) -> Result[bool, PtFlowError] {
     Result::Ok(true)
 }
 
-fn peek(inout w: PtWalker, in packets: Slice[PtPacketAt]) -> Result[Option[PtPacket], PtFlowError] {
+fn peek(
+    inout w.{bitness, branches, next, open, tsc}: PtWalker,
+    in packets: Slice[PtPacketAt],
+) -> Result[Option[PtPacket], PtFlowError] {
     loop {
         let item = match packets.try_get(w.next) {
             Option::Some(value) => value,
@@ -191,9 +206,9 @@ fn peek(inout w: PtWalker, in packets: Slice[PtPacketAt]) -> Result[Option[PtPac
 // A PSB+ FUP and the first TIP.PGE after PSBEND may name the same
 // instruction. Keep the explicit enable packet as the transition.
 fn followed_by_enable(
-    inout w: PtWalker,
+    inout w.{bitness, branches, next, open, tsc}: PtWalker,
     in packets: Slice[PtPacketAt],
-    at: u64
+    at: u64,
 ) -> Result[bool, PtFlowError] {
     let after_fup = w.next;
     let next = peek(inout w, in packets)?;
@@ -226,8 +241,19 @@ fn followed_by_enable(
 }
 
 fn resume_point(
-    inout w: PtWalker,
-    in packets: Slice[PtPacketAt]
+    inout w.{
+        bitness,
+        branches,
+        depth,
+        flow_tsc,
+        head,
+        next,
+        open,
+        overflows,
+        remaining,
+        tsc
+    }: PtWalker,
+    in packets: Slice[PtPacketAt],
 ) -> Result[Option[u64], PtFlowError] {
     loop {
         let next = peek(inout w, in packets)?;
@@ -275,11 +301,26 @@ fn resume_point(
 }
 
 fn transfer(
-    inout w: PtWalker,
+    inout w.{
+        bitness,
+        branches,
+        call_limit,
+        calls,
+        depth,
+        flow_tsc,
+        head,
+        next,
+        open,
+        overflows,
+        remaining,
+        stopped_at,
+        tsc,
+        source
+    }: PtWalker,
     in packets: Slice[PtPacketAt],
     ip: u64,
     reason: BranchKind,
-    next_ip: u64
+    next_ip: u64,
 ) -> Result[Option[u64], PtFlowError] {
     if w.remaining != 0 {
         return Result::Err(PtFlowError::ExpectedTip { ip, found: w.source });
@@ -332,12 +373,29 @@ fn transfer(
 // A RET can use the next TIP instead of consuming a TNT bit. Only the
 // compressed form requires a taken bit and a saved return address.
 fn conditional(
-    inout w: PtWalker,
+    inout w.{
+        bit_tsc,
+        bitness,
+        bits,
+        branches,
+        call_limit,
+        calls,
+        depth,
+        flow_tsc,
+        head,
+        next,
+        open,
+        overflows,
+        remaining,
+        source,
+        stopped_at,
+        tsc
+    }: PtWalker,
     in packets: Slice[PtPacketAt],
     ip: u64,
     next_ip: u64,
     target: u64,
-    returning: bool
+    returning: bool,
 ) -> Result[Option[u64], PtFlowError] {
     if w.remaining == 0 {
         let next = peek(inout w, in packets)?;
@@ -370,7 +428,7 @@ fn conditional(
                         in packets,
                         ip,
                         BranchKind::Return { compressed: false },
-                        next_ip
+                        next_ip,
                     );
                 }
                 return Result::Err(PtFlowError::ExpectedTnt { ip, found: w.next });
@@ -394,7 +452,11 @@ fn conditional(
     Result::Ok(to)
 }
 
-fn fetch(inout w: PtWalker, in image: CodeImage, ip: u64) -> Result[Decoded, PtFlowError] {
+fn fetch(
+    inout w.{instructions, window, bitness, limit, next}: PtWalker,
+    in image: CodeImage,
+    ip: u64,
+) -> Result[Decoded, PtFlowError] {
     if w.instructions == w.limit {
         return Result::Err(PtFlowError::Budget { limit: w.limit });
     }
@@ -439,7 +501,11 @@ fn fetch(inout w: PtWalker, in image: CodeImage, ip: u64) -> Result[Decoded, PtF
 
 // A PSB+ FUP can name the IP after a run of packetless instructions.
 // Stop at a branch requiring a packet so the caller can diagnose desync.
-fn direct(inout w: PtWalker, ip: u64, in insn: Decoded) -> Option[u64] {
+fn direct(
+    inout w.{branches, call_limit, calls, depth, head, flow_tsc, next}: PtWalker,
+    ip: u64,
+    in insn: Decoded,
+) -> Option[u64] {
     if insn.far != 0 {
         return Option::None;
     }
@@ -463,10 +529,24 @@ fn direct(inout w: PtWalker, ip: u64, in insn: Decoded) -> Option[u64] {
 }
 
 fn resync(
-    inout w: PtWalker,
+    inout w.{
+        bitness,
+        branches,
+        call_limit,
+        calls,
+        depth,
+        flow_tsc,
+        head,
+        instructions,
+        limit,
+        next,
+        open,
+        tsc,
+        window
+    }: PtWalker,
     in packets: Slice[PtPacketAt],
     in image: CodeImage,
-    start: u64
+    start: u64,
 ) -> Result[u64, PtFlowError] {
     let mut ip = start;
     loop {
@@ -499,7 +579,7 @@ fn resync(
                                     return Result::Err(PtFlowError::Desynchronized {
                                         expected,
                                         found,
-                                        packet_index
+                                        packet_index,
                                     }),
                             };
                         }
@@ -520,10 +600,28 @@ fn resync(
 }
 
 fn interrupt(
-    inout w: PtWalker,
+    inout w.{
+        bitness,
+        branches,
+        call_limit,
+        calls,
+        depth,
+        flow_tsc,
+        head,
+        instructions,
+        limit,
+        next,
+        open,
+        overflows,
+        remaining,
+        source,
+        stopped_at,
+        tsc,
+        window
+    }: PtWalker,
     in packets: Slice[PtPacketAt],
     in image: CodeImage,
-    start: u64
+    start: u64,
 ) -> Result[Option[u64], PtFlowError] {
     let mut ip = start;
     loop {
@@ -574,7 +672,7 @@ fn execute(
     inout w: PtWalker,
     in packets: Slice[PtPacketAt],
     in image: CodeImage,
-    ip: u64
+    ip: u64,
 ) -> Result[Option[u64], PtFlowError] {
     let insn = fetch(inout w, in image, ip)?;
     match direct(inout w, ip, in insn) {
@@ -605,7 +703,7 @@ fn execute(
 pub fn reconstruct_pt(
     in packets: Slice[PtPacketAt],
     in image: CodeImage,
-    in limits: FlowLimits
+    in limits: FlowLimits,
 ) -> Result[FlowTrace, PtFlowError] {
     let mut w = PtWalker {
         next: 0,

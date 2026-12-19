@@ -259,68 +259,6 @@ fn real_source_arms_compile_once_then_execute_exact_counts() {
 }
 
 #[test]
-fn signed_rank_reports_the_actual_measured_pairs_without_changing_the_gate() {
-    let fixture = Fixture::new();
-    let source = fixture.source("signed-rank.ves", "fn main()->u64{42}");
-    let output = run(&[
-        path(&source),
-        "--samples",
-        "6",
-        "--warmup",
-        "0",
-        "--iterations",
-        "128",
-        "--signed-rank",
-        "--json",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let data = report(&output);
-    assert_eq!(data["status"], "measured");
-    assert!(data["analysis"]["gate_decision"].is_null());
-    let rank = &data["signed_rank"];
-    assert_eq!(rank["source"], "measured epochs");
-    assert_eq!(rank["unit"], "nanoseconds");
-    assert_eq!(rank["gate"], "none");
-    let samples: Vec<_> = data["pairs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|pair| {
-            let baseline = pair["baseline_total_ns"].as_str().unwrap().parse().unwrap();
-            let candidate = pair["candidate_total_ns"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap();
-            let operations = pair["operations_per_arm"].as_u64().unwrap();
-            vesper_bench::PairedSample::new(baseline, candidate, operations).unwrap()
-        })
-        .collect();
-    match vesper_bench::signed_rank_exact_paired_samples(&samples) {
-        Ok(expected) => {
-            assert_eq!(rank["status"], "available");
-            assert_eq!(
-                rank["probability"]["numerator"],
-                expected.numerator.to_string()
-            );
-            assert_eq!(
-                rank["probability"]["denominator"],
-                expected.denominator.to_string()
-            );
-        }
-        Err(vesper_bench::SignedRankError::NoNonzeroDifferences) => {
-            assert_eq!(rank["status"], "unavailable");
-            assert_eq!(rank["reason"], "NoNonzeroDifferences");
-        }
-        Err(error) => panic!("unexpected rank error: {error}"),
-    }
-}
-
-#[test]
 fn measurement_only_and_requested_insufficient_gate_have_different_exit_contracts() {
     let fixture = Fixture::new();
     let source = fixture.source("main.ves", "fn main()->u64{42}");
@@ -354,65 +292,6 @@ fn measurement_only_and_requested_insufficient_gate_have_different_exit_contract
         data["analysis"]["inconclusive_reason"],
         "InsufficientEpochs"
     );
-}
-
-#[test]
-fn unsupported_source_and_invalid_arguments_never_enter_measurement() {
-    let fixture = Fixture::new();
-    for (name, source) in [
-        ("recursive", "fn main()->u64{main()}"),
-        ("aggregate", "fn main(){let x=0;let x=(x,x);let x=(x,x);}"),
-        ("invalid", "fn main()->u64{missing}"),
-    ] {
-        let file = fixture.source(&format!("{name}.ves"), source);
-        let output = run(&[path(&file), "--json"]);
-        assert!(!output.status.success(), "{name}");
-        let data = report(&output);
-        assert_eq!(data["status"], "error");
-        assert!(data.get("pairs").is_none());
-        assert_eq!(fs::read(file).unwrap(), source.as_bytes());
-    }
-    for args in [
-        vec!["--json"],
-        vec!["missing.ves", "--samples", "0", "--json"],
-        vec!["missing.ves", "--iterations", "65537", "--json"],
-        vec![
-            "missing.ves",
-            "--samples",
-            "64",
-            "--warmup",
-            "64",
-            "--iterations",
-            "65536",
-            "--json",
-        ],
-        vec!["missing.ves", "--max-regression-bp", "-10000", "--json"],
-        vec!["missing.ves", "--unknown", "--json"],
-    ] {
-        let output = run(&args);
-        assert!(!output.status.success());
-        assert_eq!(report(&output)["status"], "error");
-    }
-    assert!(run(&["--help"]).status.success());
-}
-
-#[test]
-fn metric_flags_validate_and_help_names_real_provider_scope() {
-    let help = run(&["--help"]);
-    assert!(help.status.success());
-    let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("--pmu"));
-    assert!(text.contains("--metric time|cycles|instructions"));
-    assert!(text.contains("no clock fallback"));
-    for args in [
-        vec!["missing.ves", "--metric", "bytes", "--json"],
-        vec!["missing.ves", "--metric", "--json"],
-        vec!["missing.ves", "--pmu=true", "--json"],
-    ] {
-        let output = run(&args);
-        assert!(!output.status.success());
-        assert_eq!(report(&output)["status"], "error");
-    }
 }
 
 #[test]

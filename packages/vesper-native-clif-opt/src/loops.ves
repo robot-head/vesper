@@ -1,19 +1,65 @@
-// The load and loop steps of src/native_clif_opt.rs in Vesper (#2362
-// part 5): share_invariant_loads and hoist_loop_invariants.
+// The load and loop steps of the native CLIF optimizer:
+// share_invariant_loads and hoist_loop_invariants.
 
 use @vesper/clif::{Func, inc, n32, u32_at, u64_at, w};
 use @vesper/clif::codes::{
-    M_CAN_MOVE, M_NOTRAP, M_READONLY, M_REGION_MASK, NONE, OP_BAND, OP_BITCAST, OP_BNOT, OP_BOR,
-    OP_BRIF, OP_BXOR, OP_F32CONST, OP_F64CONST, OP_FABS, OP_FADD, OP_FCMP, OP_FCVT_FROM_SINT,
-    OP_FCVT_FROM_UINT, OP_FMUL, OP_FNEG, OP_FSUB, OP_IADD, OP_IADD_IMM, OP_ICMP, OP_ICMP_IMM,
-    OP_ICONST, OP_IMUL, OP_IMUL_IMM, OP_INEG, OP_IREDUCE, OP_ISHL, OP_ISUB, OP_JUMP, OP_LOAD,
-    OP_SELECT, OP_SEXTEND, OP_SLOAD16, OP_SLOAD32, OP_SLOAD8, OP_SSHR, OP_UEXTEND, OP_ULOAD16,
-    OP_ULOAD32, OP_ULOAD8, OP_USHR, TY_F128, TY_F32X4, TY_F64X2, TY_I16X8, TY_I32X4, TY_I64X2,
-    TY_I8X16, TY_OTHER
+    M_CAN_MOVE,
+    M_NOTRAP,
+    M_READONLY,
+    M_REGION_MASK,
+    NONE,
+    OP_BAND,
+    OP_BITCAST,
+    OP_BNOT,
+    OP_BOR,
+    OP_BRIF,
+    OP_BXOR,
+    OP_F32CONST,
+    OP_F64CONST,
+    OP_FABS,
+    OP_FADD,
+    OP_FCMP,
+    OP_FCVT_FROM_SINT,
+    OP_FCVT_FROM_UINT,
+    OP_FMUL,
+    OP_FNEG,
+    OP_FSUB,
+    OP_IADD,
+    OP_IADD_IMM,
+    OP_ICMP,
+    OP_ICMP_IMM,
+    OP_ICONST,
+    OP_IMUL,
+    OP_IMUL_IMM,
+    OP_INEG,
+    OP_IREDUCE,
+    OP_ISHL,
+    OP_ISUB,
+    OP_JUMP,
+    OP_LOAD,
+    OP_SELECT,
+    OP_SEXTEND,
+    OP_SLOAD16,
+    OP_SLOAD32,
+    OP_SLOAD8,
+    OP_SSHR,
+    OP_UEXTEND,
+    OP_ULOAD16,
+    OP_ULOAD32,
+    OP_ULOAD8,
+    OP_USHR,
+    TY_F128,
+    TY_F32X4,
+    TY_F64X2,
+    TY_I16X8,
+    TY_I32X4,
+    TY_I64X2,
+    TY_I8X16,
+    TY_OTHER,
 };
 use super::{layout_blocks, layout_insts};
 use super::branches::{Cfg, Dom, block_insts, cfg_of, dom_of, pred_hi, pred_lo, values_of};
-use super::cleanup::{common};
+use super::cleanup::common;
 
 // "No rank": a block not reachable from the entry.
 const NO_RANK: u64 = 18446744073709551615;
@@ -28,11 +74,11 @@ const SHIFT_32: u64 = 32;
 // The type rank and the region share the second key word.
 const TYPE_RANK_SHIFT: u64 = 8;
 
-fn g64(in s: ChunkSeq[u64], i: u64) -> u64 {
+fn g64(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn g8(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn g8(in s: Slice[u8], i: u64) -> u8 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -95,17 +141,9 @@ fn sort_keys(in k1: ChunkSeq[u64], in k2: ChunkSeq[u64]) -> ChunkSeq[u64] {
             if lo >= n {
                 break;
             }
-            let mid = if wrapping_add(lo, width) < n {
-                wrapping_add(lo, width)
-            } else {
-                n
-            };
-            let two = wrapping_add(width, width);
-            let hi = if wrapping_add(lo, two) < n {
-                wrapping_add(lo, two)
-            } else {
-                n
-            };
+            let mid = if (lo +% width) < n { lo +% width } else { n };
+            let two = width +% width;
+            let hi = if (lo +% two) < n { lo +% two } else { n };
             let mut i = lo;
             let mut j = mid;
             let mut o = lo;
@@ -132,7 +170,7 @@ fn sort_keys(in k1: ChunkSeq[u64], in k2: ChunkSeq[u64]) -> ChunkSeq[u64] {
             lo = hi;
         }
         swap(inout a, inout b);
-        width = wrapping_add(width, width);
+        width = width +% width;
     }
     a
 }
@@ -151,7 +189,7 @@ pub fn share_invariant_loads(inout f: Func) {
     let np = dom.post.len();
     for k in 0..np {
         let b = u32_at(in dom.post, k);
-        let ok = rank.try_set(w(b), wrapping_sub(wrapping_sub(np, 1), k));
+        let ok = rank.try_set(w(b), (np -% 1) -% k);
     }
     let mut member = ChunkSeq::new[u8]();
     member.resize(f.ninsts(), 0);
@@ -167,7 +205,9 @@ pub fn share_invariant_loads(inout f: Func) {
                 continue;
             }
             let row = f.inst(w(inst));
-            if (row.mem & SHAREABLE) != SHAREABLE || g64(in rank, w(row.block)) == NO_RANK {
+            if (row.mem & SHAREABLE) != SHAREABLE
+                || g64(in rank.as_slice(), w(row.block)) == NO_RANK
+            {
                 continue;
             }
             let tr = type_rank(f.value_type(f.result(inst, 0)));
@@ -203,7 +243,7 @@ pub fn share_invariant_loads(inout f: Func) {
                 }
                 hi = inc(hi);
             }
-            if wrapping_sub(hi, lo) >= 2 {
+            if (hi -% lo) >= 2 {
                 share(
                     inout f,
                     in dom,
@@ -213,7 +253,7 @@ pub fn share_invariant_loads(inout f: Func) {
                     in insts,
                     in blocks,
                     lo,
-                    hi
+                    hi,
                 );
                 changed = true;
             }
@@ -235,7 +275,7 @@ fn share(
     in insts: ChunkSeq[u32],
     in blocks: ChunkSeq[u32],
     lo: u64,
-    hi: u64
+    hi: u64,
 ) {
     let kept = u32_at(in insts, u64_at(in order, lo));
     let mut target = u32_at(in blocks, u64_at(in order, lo));
@@ -250,7 +290,7 @@ fn share(
         if i == NONE {
             break;
         }
-        if g8(in member, w(i)) != 0 {
+        if g8(in member.as_slice(), w(i)) != 0 {
             before = i;
             break;
         }
@@ -291,7 +331,7 @@ pub fn ranks(in f: Func, in dom: Dom) -> ChunkSeq[u64] {
     let np = dom.post.len();
     for k in 0..np {
         let b = u32_at(in dom.post, k);
-        let ok = rank.try_set(w(b), wrapping_sub(wrapping_sub(np, 1), k));
+        let ok = rank.try_set(w(b), (np -% 1) -% k);
     }
     rank
 }
@@ -299,8 +339,8 @@ pub fn ranks(in f: Func, in dom: Dom) -> ChunkSeq[u64] {
 // `DominatorTree::block_dominates(a, b)` for a reachable `b`: false when
 // either block is unreachable.
 pub fn dominates(in dom: Dom, in rank: ChunkSeq[u64], a: u32, b: u32) -> bool {
-    let ra = g64(in rank, w(a));
-    if ra == NO_RANK || g64(in rank, w(b)) == NO_RANK {
+    let ra = g64(in rank.as_slice(), w(a));
+    if ra == NO_RANK || g64(in rank.as_slice(), w(b)) == NO_RANK {
         return false;
     }
     let mut x = b;
@@ -308,7 +348,7 @@ pub fn dominates(in dom: Dom, in rank: ChunkSeq[u64], a: u32, b: u32) -> bool {
         if x == a {
             return true;
         }
-        if g64(in rank, w(x)) <= ra {
+        if g64(in rank.as_slice(), w(x)) <= ra {
             return false;
         }
         x = u32_at(in dom.idom, w(x));
@@ -335,12 +375,12 @@ pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: ChunkSeq[u64]) ->
     let mut l = Loops {
         header: ChunkSeq::new[u32](),
         parent: ChunkSeq::new[u32](),
-        innermost: ChunkSeq::new[u32]()
+        innermost: ChunkSeq::new[u32](),
     };
     l.innermost.resize(f.nblocks(), NONE);
     let np = dom.post.len();
     for k in 0..np {
-        let block = u32_at(in dom.post, wrapping_sub(wrapping_sub(np, 1), k));
+        let block = u32_at(in dom.post, (np -% 1) -% k);
         let mut header = false;
         for p in pred_lo(in cfg, block)..pred_hi(in cfg, block) {
             if dominates(in dom, in rank, block, pred_block(in f, in cfg, p)) {
@@ -357,7 +397,7 @@ pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: ChunkSeq[u64]) ->
     let nl = l.header.len();
     let mut stack = ChunkSeq::new[u32]();
     for r in 0..nl {
-        let lp = n32(wrapping_sub(wrapping_sub(nl, 1), r));
+        let lp = n32((nl -% 1) -% r);
         let h = u32_at(in l.header, w(lp));
         for p in pred_lo(in cfg, h)..pred_hi(in cfg, h) {
             let pb = pred_block(in f, in cfg, p);
@@ -443,7 +483,7 @@ pub fn loops_found(in f: Func, in l: Loops) -> ChunkSeq[u32] {
             if cur == NONE {
                 break;
             }
-            if g8(in seen, w(cur)) == 0 {
+            if g8(in seen.as_slice(), w(cur)) == 0 {
                 let ok = seen.try_set(w(cur), 1);
                 found.push(cur);
             }
@@ -469,7 +509,7 @@ fn loop_order(in f: Func, in l: Loops) -> ChunkSeq[u32] {
             if cur == NONE {
                 break;
             }
-            if g8(in seen, w(cur)) == 0 {
+            if g8(in seen.as_slice(), w(cur)) == 0 {
                 let ok = seen.try_set(w(cur), 1);
                 let mut d: u64 = 0;
                 let mut p = u32_at(in l.parent, w(cur));
@@ -491,7 +531,7 @@ fn loop_order(in f: Func, in l: Loops) -> ChunkSeq[u32] {
     }
     let mut r#out = ChunkSeq::new[u32]();
     for r in 0..inc(deepest) {
-        let d = wrapping_sub(deepest, r);
+        let d = deepest -% r;
         for k in 0..found.len() {
             if u64_at(in depth, k) == d {
                 r#out.push(u32_at(in found, k));
@@ -650,7 +690,7 @@ fn reassociate(inout f: Func, in h: Hoist, lp: u32, preheader: u32, inst: u32) -
                 0,
                 0,
                 in args,
-                in none_dests
+                in none_dests,
             );
             let base = f.result(made, 0);
             f.set_binary(inst, OP_IADD, base, var);
@@ -696,7 +736,7 @@ pub fn hoist_loop_invariants(inout f: Func) {
     let rank = ranks(in f, in dom);
     let loops = loops_of(in f, in cfg, in dom, in rank);
     let order = loop_order(in f, in loops);
-    let h = Hoist { dom: dom, rank: rank, loops: loops };
+    let h = Hoist { dom, rank, loops };
     let blocks = layout_blocks(in f);
     for o in 0..order.len() {
         let lp = u32_at(in order, o);

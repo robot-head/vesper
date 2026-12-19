@@ -190,6 +190,25 @@ theorem byte_covered {base stride : BitVec w} {lo hi : Nat} {op : Op}
   simp only [Allows, slice, atByte]
   exact ⟨by omega, by omega, fun _ => trivial⟩
 
+theorem inSlice_offset {base stride : BitVec w} {lo hi : Nat} {op : Op}
+    (fits : base.toNat + hi * stride.toNat ≤ 2 ^ w)
+    (access : InSlice base stride lo hi op) :
+    ∃ index byte : Nat, lo ≤ index ∧ index < hi ∧ byte < stride.toNat ∧
+      base.toNat + (index * stride.toNat + byte) < 2 ^ w ∧
+      op.address = (base + BitVec.ofNat w (index * stride.toNat + byte)).toNat := by
+  obtain ⟨index, byte, lower, upper, offset, atByte⟩ := access
+  have high := Nat.mul_le_mul_right stride.toNat (Nat.succ_le_of_lt upper)
+  rw [Nat.succ_mul] at high
+  have exact : base.toNat + (index.toNat * stride.toNat + byte.toNat) < 2 ^ w := by omega
+  have atNat : (address base stride index byte).toNat =
+      base.toNat + index.toNat * stride.toNat + byte.toNat :=
+    (address_exact base stride index byte).mpr (by omega)
+  refine ⟨index.toNat, byte.toNat, lower, upper, offset, exact, ?_⟩
+  rw [atByte, atNat, BitVec.toNat_add, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt (show index.toNat * stride.toNat + byte.toNat < 2 ^ w by omega),
+    Nat.mod_eq_of_lt exact]
+  omega
+
 theorem machine_serializable {base stride : BitVec w} {lo hi i j : Nat}
     {incoming : List Facts} {value : Nat → Nat} {xs ys : List Op} {s t : State}
     (entry : ∃ branch ∈ incoming, Holds branch value)

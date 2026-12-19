@@ -2,7 +2,7 @@
 
 QPACK (RFC 9204) and HTTP/3 (RFC 9114) for Vesper Prism over Vesper Warp.
 
-> **Vesper port** (port wave P3b lane 5, [#1067](https://github.com/robot-head/vesper/issues/1067); the only build since SH6 lane 5, [#1400](https://github.com/robot-head/vesper/issues/1400)): the protocol core and the connection, client and session state machines are the Vesper library in `vesper/`. The Rust left is the boundary to the crate's Rust users: the `Transport` trait and the loop that carries Vesper's commands out against it, the Warp adapter (`warp.rs`), the Prism bridge (`prism.rs`) and the public types. See `docs/parallel-results/port-p3b-prism-h3.md` and `docs/parallel-results/rust-exit-prism.md`.
+The protocol core and the connection, client and session state machines are the Vesper library in `vesper/`. The Rust in `src/` is the boundary to the crate's Rust users: the `Transport` trait and the loop that carries Vesper's commands out against it, the Warp adapter (`warp.rs`), the Prism bridge (`prism.rs`) and the public types.
 
 ## Vesper Warp adapter
 
@@ -355,7 +355,7 @@ Warp, then checks the HTTP/3 close code for a duplicate control stream.
 ### Protected stream timing
 
 The [transport comparison inventory](../vesper-warp-tls/vesper/TRANSPORT_TESTS.md)
-maps the original suites to their Vesper coverage and lists open cases.
+maps the Rust transport suites to their Vesper coverage and lists open cases.
 To compare application round trips, set `VESPER_PORT_COMPILER` to the
 native Stage 2 compiler and run this command on an available Linux CPU.
 
@@ -370,12 +370,6 @@ transfers protected packets through SoftNic. The Vesper endpoint passes
 protected datagrams directly between the two schedulers. The timings
 include packet I/O in memory, protection, recovery, credit and stream
 events. They exclude handshake setup and kernel network I/O.
-
-Two nine-epoch ABBA runs on CPU 6 produced paired median Vesper/Rust
-ratios of 1.399× and 1.411×. The second run measured median round trips
-of 41,882 ns for installed Warp and 60,232 ns for Vesper. The paired
-median divides the two arms' totals within each epoch before taking
-the median.
 
 ### Linux packet I/O
 
@@ -443,6 +437,20 @@ For the handshake before attachment, use the individual packet operations.
    `channel_receive`, `channel_receive_client` or `scheduled_receive_from`.
    Continue driving scheduler deadlines while waiting for I/O.
 
+To keep a scheduled endpoint's XDP frames through recovery, assign a
+unique owner per connection on the socket. Use `turn::send_xdp_leased`
+or `prepare_packet_leased` and `flush_xdp`. Call `retire_packet` with
+the same pending buffer, channel, endpoint, socket and owner after each
+receive, explicit timeout or close, before the next recovery event batch.
+The leased send turn handles its own timers. Blocked retries reuse the
+sealed packet number. A retransmission receives a fresh packet number
+and lease. Only in-flight application packets need leases. Acknowledgments
+and loss retire them, and closing retires all remaining leases for that
+owner. Frame reuse also requires TX completion. Leave capacity for probes
+even when all outstanding packets are lost, or send probes from a
+separate buffer. When abandoning a connection, discard pending output
+and call `xdp_retire_owner` before disposing the endpoint.
+
 For the direct HTTP/3 driver, use `prepare_h3_client` or `prepare_h3_server`
 with the connection's `PacketIo`, keys, driver and HTTP core. These helpers
 return the outstanding packet until it is flushed or discarded. Use
@@ -495,7 +503,9 @@ that the stalled packet stays pending and delivers it after completion.
 The scheduled test continues on the connection used for the 64 echoes.
 It runs the dedicated transport turns, checks that foreign UDP and
 mapped sources are ignored and retries a blocked send on the same packet
-number. The shared listener test duplicates an encrypted datagram, then
+number. Mapped replay verifies both lease retirement orders and drops a
+request packet. The original frame stays held until the peer acknowledges
+the retransmission. The shared listener test duplicates an encrypted datagram, then
 reuses its destination CID and slot before dispatching the second copy.
 The stale copy cannot wake the new owner.
 It rotates the traffic keys, routes a POST larger than the initial
@@ -596,7 +606,7 @@ both connection IDs despite losing their first validation probe.
 
 - `cargo test -p vesper-prism-h3`. QPACK (Huffman code, prefixed integers, static and dynamic tables, encoder, decoder), frames, priorities, capsules, the message rules and the connection, client and session state machines run in Vesper through `port/binding.rs`.
 - `cargo test -p vesper-prism-h3 --no-default-features --features vesper-endpoint --test endpoint_standalone` or `bazel test //crates/vesper-prism-h3:endpoint_standalone` sends an 8 KiB HTTP/3 echo over a fresh loopback connection and then a resumed connection after path validation. The three suites that import the Rust Warp oracle (`quinn_datagrams`, `warp_prism` and `warp_webtransport`) run with `cargo test -p vesper-prism-h3 --features vesper-endpoint`.
-- Port checks, the tests and one divergence check per ported module: `aspect crate prism-h3 check`.
+- The tests plus one deliberate divergence per Vesper module, which must fail them: `bazel test //crates/vesper-prism-h3:port_divergence_detected`.
 - `bazel test //crates/vesper-prism-h3:h3_peer_differential` checks fragmented CONNECT requests, negotiated settings, accepted responses and truncated inputs against `wtransport-proto`. The test supplies fixed post-handshake secrets and sends every fragment through authenticated Vesper 1-RTT packets with independent packet number spaces.
 - On Linux, `bazel test //crates/vesper-prism-h3:live_differential` runs both Vesper peers over IPv4 and IPv6 loopback. Vesper binds nonblocking UDP sockets, checks source addresses and dispatches packets by destination connection ID. It exchanges protected CRYPTO flights, verifies the server certificate, drops HANDSHAKE_DONE once, echoes HTTP bodies larger than the initial flow-control window, and sends WebTransport datagrams on a second request stream. The Rust test supplies fixture bytes and assertions and calls the Vesper bind and close routines.
-- ABBA benchmark against the last Rust builds: `aspect crate prism-h3 bench` (`CALLGRIND=1` adds instruction counts).
+- ABBA benchmark against the Rust builds kept at a pinned commit: `aspect crate prism-h3 bench` (`CALLGRIND=1` adds instruction counts).

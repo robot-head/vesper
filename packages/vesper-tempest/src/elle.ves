@@ -40,7 +40,7 @@ copy struct Writer {
 }
 
 fn in_range(start: u64, count: u64, size: u64) -> bool {
-    start <= size && count <= wrapping_sub(size, start)
+    start <= size && count <= (size -% start)
 }
 
 // Strict serializability for fully known committed append-only transactions,
@@ -49,7 +49,7 @@ fn in_range(start: u64, count: u64, size: u64) -> bool {
 pub fn check(
     in txns: Slice[Transaction],
     in ops: Slice[MicroOp],
-    in observed: Slice[u64]
+    in observed: Slice[u64],
 ) -> ElleVerdict {
     let mut writers = ChunkSeq::new[Writer]();
     let mut index: u64 = 0;
@@ -65,10 +65,10 @@ pub fn check(
             if other.id == txn.id {
                 return ElleVerdict::InvalidTransaction(txn.id);
             }
-            earlier = wrapping_add(earlier, 1);
+            earlier = earlier +% 1;
         }
         let mut i = txn.first_op;
-        let end = wrapping_add(i, txn.op_count);
+        let end = i +% txn.op_count;
         loop {
             if i == end {
                 break;
@@ -78,7 +78,7 @@ pub fn check(
                     if writer_of(in writers.as_slice(), key, value) != ABSENT {
                         return ElleVerdict::DuplicateAppend(key, value);
                     }
-                    writers.push(Writer { key: key, value: value, txn: index, op: i });
+                    writers.push(Writer { key, value, txn: index, op: i });
                 },
                 Option::Some(MicroOp::Read(_, first, length)) => {
                     if !in_range(first, length, observed.len()) {
@@ -89,39 +89,45 @@ pub fn check(
                     return ElleVerdict::InvalidTransaction(txn.id);
                 },
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
 
     let mut edges = ChunkSeq::new[Edge]();
     index = 0;
     for txn in txns {
         let mut i = txn.first_op;
-        let end = wrapping_add(i, txn.op_count);
+        let end = i +% txn.op_count;
         loop {
             if i == end {
                 break;
             }
             if let Option::Some(MicroOp::Read(key, first, length)) = ops.try_get(i) {
-                match read_dependencies(
+                let verdict = read_dependencies(
                     inout edges,
                     in writers.as_slice(),
-                    in observed[first..wrapping_add(first, length)],
+                    in observed[first..(first +% length)],
                     key,
                     index,
                     i,
-                ) {
-                    ElleVerdict::Valid => {},
-                    ElleVerdict::IncompatibleRead(_, _) => {
-                        return ElleVerdict::IncompatibleRead(txn.id, key);
-                    },
-                    other => {
-                        return other;
-                    },
+                );
+                let incompatible = match verdict {
+                    ElleVerdict::IncompatibleRead(_, _) => true,
+                    _ => false,
+                };
+                if incompatible {
+                    return ElleVerdict::IncompatibleRead(txn.id, key);
+                }
+                let valid = match verdict {
+                    ElleVerdict::Valid => true,
+                    _ => false,
+                };
+                if !valid {
+                    return verdict;
                 }
             }
-            i = wrapping_add(i, 1);
+            i = i +% 1;
         }
         let mut target: u64 = 0;
         for other in txns {
@@ -130,9 +136,9 @@ pub fn check(
             } else if txn.commit_ns < other.invoke_ns {
                 add(inout edges, index, target, REAL_TIME);
             }
-            target = wrapping_add(target, 1);
+            target = target +% 1;
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     detect_cycle(in txns, in edges.as_slice())
 }
@@ -143,14 +149,14 @@ fn writer_of(in writers: Slice[Writer], key: u64, value: u64) -> u64 {
         if writer.key == key && writer.value == value {
             return index;
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     ABSENT
 }
 
 fn add(inout edges: ChunkSeq[Edge], from: u64, to: u64, label: u64) {
     if from != to {
-        edges.push(Edge { from: from, to: to, label: label });
+        edges.push(Edge { from, to, label });
     }
 }
 
@@ -200,7 +206,7 @@ fn read_dependencies(
                 return ElleVerdict::IncompatibleRead(reader, key);
             }
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     ElleVerdict::Valid
 }
@@ -236,15 +242,15 @@ fn detect_cycle(in txns: Slice[Transaction], in edges: Slice[Edge]) -> ElleVerdi
                         },
                     }
                 }
-                if best.len() == 0 || witness.len() < best.len() {
+                if best.is_empty() || witness.len() < best.len() {
                     best = witness;
                 }
             }
         }
-        if best.len() != 0 {
+        if !best.is_empty() {
             return ElleVerdict::DependencyCycle(best);
         }
-        start = wrapping_add(start, 1);
+        start = start +% 1;
     }
     ElleVerdict::Valid
 }
@@ -258,7 +264,7 @@ test {
             invoke_ns: 0,
             commit_ns: 2,
             first_op: 0,
-            op_count: 2
+            op_count: 2,
         });
         txns.push(Transaction {
             id: 20,
@@ -266,7 +272,7 @@ test {
             invoke_ns: 0,
             commit_ns: 2,
             first_op: 2,
-            op_count: 2
+            op_count: 2,
         });
         let mut ops = ChunkSeq::new[MicroOp]();
         ops.push(MicroOp::Read(1, 0, 0));
@@ -295,7 +301,7 @@ test {
             invoke_ns: 0,
             commit_ns: 1,
             first_op: 0,
-            op_count: 1
+            op_count: 1,
         });
         txns.push(Transaction {
             id: 20,
@@ -303,7 +309,7 @@ test {
             invoke_ns: 2,
             commit_ns: 3,
             first_op: 1,
-            op_count: 1
+            op_count: 1,
         });
         let length: u64 = if sees_writer { 1 } else { 0 };
         let mut ops = ChunkSeq::new[MicroOp]();
@@ -328,7 +334,7 @@ test {
             invoke_ns: 0,
             commit_ns: 1,
             first_op: 0,
-            op_count: 2
+            op_count: 2,
         });
         let length: u64 = if sees_own { 1 } else { 0 };
         let mut ops = ChunkSeq::new[MicroOp]();

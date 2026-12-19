@@ -2,15 +2,22 @@
 // result as arbitrary. Only the same pure call on unchanged arguments can
 // discharge a guard. Any early ? below propagates None, never Some.
 use self::boolean_contract::{
-    Parser, Report, erase_span, has_contract, spells, take_word, unlocated, words
+    Parser,
+    Report,
+    erase_span,
+    has_contract,
+    spells,
+    take_word,
+    unlocated,
+    words,
 };
-use self::replay::Capture;
-use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
 use @vesper/check-lower-input::lowered_option_source;
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
 use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/front::util::w32;
 use @vesper/place-ir::dump_program;
+use self::affine_state::{Inequality, combine, contradiction_with_receipts, literal, new, variable};
+use self::replay::Capture;
 
 const GRAPH: Str = "( inputs : u64 , in left : ChunkSeq [ u64 ] , in right : ChunkSeq [ u64 ]";
 const PAIR: Str = ", in a : ChunkSeq [ u64 ] , in b : ChunkSeq [ u64 ]";
@@ -21,8 +28,24 @@ const ZERO_WIRE: Str = "let zero = false_wire ( inputs , in left , in right ) ? 
 const VALID: Str = "valid_words ( inputs , in left , in right , in a , in b , in a )";
 const PROJECT_VALID: Str = "valid_words ( inputs , in left , in right , in numerator , in divisor , in numerator )";
 const PROJECT_ARGS: Str = ", in numerator : ChunkSeq [ u64 ] , in divisor : ChunkSeq [ u64 ]";
-const WIRE_GUARD: Str = "left . len ( ) == 0 || ( at ( in left , 0 ) ^ 1 ) != at ( in right , 0 )";
-const SUM_GUARD: Str = "a . len ( ) == 0 || a . len ( ) > MAX_WIDTH || a . len ( ) != b . len ( )";
+fn empty_guard(inout p: Parser, in src: Slice[u8], wire: bool) -> bool {
+    let receiver = if wire { "left ." } else { "a ." };
+    if !words(inout p, in src, in receiver) {
+        return false;
+    }
+    let test = if spells(in p, in src, in "is_empty") {
+        "is_empty ( )"
+    } else {
+        "len ( ) == 0"
+    };
+    let rest = if wire {
+        "|| ( at ( in left , 0 ) ^ 1 ) != at ( in right , 0 )"
+    } else {
+        "|| a . len ( ) > MAX_WIDTH || a . len ( ) != b . len ( )"
+    };
+    words(inout p, in src, in test) && words(inout p, in src, in rest)
+}
+
 const TABLE: Str = "checked_table ( inputs , in left , in right , root , budget )";
 const WORD_RESULT: Str = ") -> Option [ ChunkSeq [ u64 ] ]";
 const WIRE_RESULT: Str = ") -> Option [ u64 ]";
@@ -40,7 +63,7 @@ copy enum Rule {
     ValidateProjection,
     ValidateProduct,
     ValidateShift,
-    ValidateTrim
+    ValidateTrim,
 }
 
 fn shape(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
@@ -76,7 +99,7 @@ fn shape(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
                 && words(
                     inout p,
                     in src,
-                    in ": ChunkSeq [ u64 ] , in count : ChunkSeq [ u64 ] , leftward : bool , in output : ChunkSeq [ u64 ] ) -> bool"
+                    in ": ChunkSeq [ u64 ] , in count : ChunkSeq [ u64 ] , leftward : bool , in output : ChunkSeq [ u64 ] ) -> bool",
                 )
             {
                 return Option::Some(Rule::ValidateShift);
@@ -116,7 +139,7 @@ fn pair_shape(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
         } else if words(
             inout p,
             in src,
-            in "in trace : ChunkSeq [ u64 ] , in output : ChunkSeq [ u64 ] ) -> bool"
+            in "in trace : ChunkSeq [ u64 ] , in output : ChunkSeq [ u64 ] ) -> bool",
         ) {
             return Option::Some(Rule::ValidateProduct);
         }
@@ -166,7 +189,7 @@ fn claim(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
             && words(
                 inout p,
                 in src,
-                in "value . len ( ) & wrapping_sub ( value . len ( ) , 1 ) ) != 0 )"
+                in "value . len ( ) & wrapping_sub ( value . len ( ) , 1 ) ) != 0 )",
             );
     }
     if !words(inout p, in src, in SOME) {
@@ -175,11 +198,11 @@ fn claim(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
     let ok = match rule {
         Rule::ValidateWire =>
             words(inout p, in src, in "! (")
-                && words(inout p, in src, in WIRE_GUARD)
+                && empty_guard(inout p, in src, true)
                 && take_word(inout p, in src, in ")"),
         Rule::ValidateSum =>
             words(inout p, in src, in "! (")
-                && words(inout p, in src, in SUM_GUARD)
+                && empty_guard(inout p, in src, false)
                 && take_word(inout p, in src, in ")"),
         Rule::ValidateDivision => words(inout p, in src, in "! ( divisor . len ( ) > MAX_WIDTH )"),
         Rule::ValidateGround => words(
@@ -209,7 +232,7 @@ fn pair_prefix(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
             || !words(
                 inout p,
                 in src,
-                in "let x = word_from_literals ( in a , zero ) ? ; let y = word_from_literals ( in b , zero ) ? ;"
+                in "let x = word_from_literals ( in a , zero ) ? ; let y = word_from_literals ( in b , zero ) ? ;",
             )
         {
             return false;
@@ -218,7 +241,7 @@ fn pair_prefix(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
             && !words(
                 inout p,
                 in src,
-                in "let mut value = if multiply { wrapping_mul ( x , y ) } else { wrapping_add ( x , y ) } ;"
+                in "let mut value = if multiply { wrapping_mul ( x , y ) } else { wrapping_add ( x , y ) } ;",
             )
         {
             return false;
@@ -236,7 +259,7 @@ fn projection(inout p: Parser, in src: Slice[u8]) -> bool {
     words(
         inout p,
         in src,
-        in "power_two_projection ( inputs , in left , in right , in numerator , in divisor ,"
+        in "power_two_projection ( inputs , in left , in right , in numerator , in divisor ,",
     )
         && (take_word(inout p, in src, in "true") || take_word(inout p, in src, in "false"))
         && words(inout p, in src, in ") } fn power_two_projection")
@@ -257,7 +280,7 @@ fn transitions(inout p: Parser, in src: Slice[u8], rule: Rule) -> Option[bool] {
     // evaluating the second disjunct or any helper.
     if rule == Rule::ValidateWire {
         if !take_word(inout p, in src, in "if")
-            || !words(inout p, in src, in WIRE_GUARD)
+            || !empty_guard(inout p, in src, true)
             || !words(inout p, in src, in "{ return Option ::")
         {
             return Option::None;
@@ -307,7 +330,7 @@ fn transitions(inout p: Parser, in src: Slice[u8], rule: Rule) -> Option[bool] {
                     in src,
                     in "let mut a_zero = true ; let mut b_zero = true ; let mut same = true ; if"
                 )
-                && words(inout p, in src, in SUM_GUARD)
+                && empty_guard(inout p, in src, false)
                 && words(inout p, in src, in NO_RESULT),
         Rule::ValidateTable => table_prefix(inout p, in src),
         Rule::ValidateConstantTable =>
@@ -351,7 +374,7 @@ fn bound(in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[
         Option::None,
         in clause,
         budget,
-        inout receipts
+        inout receipts,
     )
         != REFUTED
     {
@@ -365,7 +388,7 @@ fn bound(in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[
         Option::Some(wraps),
         in clause,
         budget,
-        inout receipts
+        inout receipts,
     )
         != VERIFIED
     {
@@ -379,7 +402,7 @@ fn bound(in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[
         Option::Some(grows),
         in clause,
         budget,
-        inout receipts
+        inout receipts,
     ))
 }
 
@@ -390,7 +413,7 @@ pub fn check(
     inout output: ChunkSeq[u8],
     budget: u64,
     inout receipts: Receipts,
-    inout capture: Capture
+    inout capture: Capture,
 ) -> Option[Report] {
     let rule = signature(inout p, in src)?;
     let start = w32(in p.tokens.start, p.pos);
@@ -425,7 +448,7 @@ pub fn check(
         }
     ).unwrap_or(INVALID);
     if status != VERIFIED {
-        return Option::Some(Report { status: status, start: start, end: end });
+        return Option::Some(Report { status, start, end });
     }
     if emit {
         output.extend(in erased.as_slice());

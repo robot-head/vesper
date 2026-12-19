@@ -28,27 +28,61 @@
 // Concrete associated-type bindings participate in signature and local
 // annotation lowering. Coherence is checked by the Rust frontend.
 
-use self::facts::{children};
 use @vesper/ast::{
-    PROJECTION_TYPE_NAME, PROJECTION_ARITY, PROJECTION_SUBJECT, PROJECTION_TRAIT, PROJECTION_MEMBER
+    PROJECTION_ARITY,
+    PROJECTION_MEMBER,
+    PROJECTION_SUBJECT,
+    PROJECTION_TRAIT,
+    PROJECTION_TYPE_NAME,
 };
 use @vesper/check-data::names::{Names, function_region_name, region_identity};
 use @vesper/check-data::types::{
-    EffNode, TyKind, TyMode, TyPass, Types, Vars, fits_type_budget, MAX_MONO_DEPTH,
-    MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row,
-    vars_new
+    EffNode,
+    MAX_MONO_DEPTH,
+    MAX_MONO_INSTANCES,
+    MAX_MONO_TYPE_SIZE,
+    TyKind,
+    TyMode,
+    TyPass,
+    Types,
+    Vars,
+    bind_type_parameters,
+    fits_type_budget,
+    substitute,
+    substitute_row,
+    vars_new,
 };
 use @vesper/check-data::util::{copy_seq, n32, push_sort_word, stable_name_order, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, Generic, MonoIndex, World, bounds_new, mode_of, mono_index_new, set_by_symbol
+    Adt,
+    Bounds,
+    Generic,
+    MonoIndex,
+    World,
+    bounds_new,
+    mode_of,
+    mono_index_new,
+    set_by_symbol,
 };
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR, X_CALL};
 use @vesper/place-ir-lower::ops::{
-    BOX_OBJECT_TYPE, OBJECT_TYPE, is_stream_trait, INTO_STREAM, STREAM_NEXT, StreamTarget,
-    stream_effects_available, stream_item, stream_method, stream_receiver_vars, stream_target
+    BOX_OBJECT_TYPE,
+    INTO_STREAM,
+    OBJECT_TYPE,
+    STREAM_NEXT,
+    StreamTarget,
+    is_stream_trait,
+    stream_effects_available,
+    stream_item,
+    stream_method,
+    stream_receiver_vars,
+    stream_target,
 };
-use @vesper/wasm-backend::ir::{Pair};
+use @vesper/wasm-backend::ir::Pair;
+use self::facts::children;
 
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // The low word of a span: its position in the module.
@@ -72,6 +106,7 @@ const PROJECTION_WORK: u64 = 4096;
 // `stubs[m0..m0+mn]`.
 pub copy struct TraitRow {
     name: u32,
+    mod_idx: u32,
     m0: u32,
     mn: u32,
     g0: u32,
@@ -84,6 +119,7 @@ pub copy struct TraitRow {
 pub copy struct ConfRow {
     trait_name: u32,
     trait_type: u32,
+    mod_idx: u32,
     // A named model's name (`model Name: Trait for T`), or NONE32 for the
     // canonical conformance.
     model: u32,
@@ -124,6 +160,28 @@ pub copy struct BoundRow {
     trait_type: u32,
 }
 
+// An associated-type equality constraint `param: Trait[Assoc = ty]` of `owner`.
+pub copy struct BoundAssocRow {
+    owner: u32,
+    param: u32,
+    trait_name: u32,
+    assoc: u32,
+    ty: u32,
+}
+
+// Defaulted generic parameters on an ADT (`adt_gen_defaults[d0..d0+dn]`).
+pub copy struct AdtDefaultRow {
+    name: u32,
+    d0: u32,
+    dn: u32,
+}
+
+// Defining module index of each collected ADT, for multi-package orphan checks.
+pub copy struct AdtOriginRow {
+    name: u32,
+    mod_idx: u32,
+}
+
 pub copy struct ScopedArgument {
     owner: u32,
     start: u64,
@@ -139,9 +197,7 @@ fn same_effect_arguments(in types: Types, a: EffNode, b: EffNode) -> bool {
         return false;
     }
     for i in 0..w(a.n) {
-        if u32_at(in types.items, wrapping_add(w(a.a), i))
-            != u32_at(in types.items, wrapping_add(w(b.a), i))
-        {
+        if u32_at(in types.items, w(a.a) +% i) != u32_at(in types.items, w(b.a) +% i) {
             return false;
         }
     }
@@ -154,10 +210,10 @@ fn capture_slot(
     inout names: Names,
     in handlers: ChunkSeq[u64],
     f: FnR,
-    effect: EffNode
+    effect: EffNode,
 ) -> Option[Pair] {
     for i in 0..handlers.len() {
-        let index = u64_at(in handlers, wrapping_sub(wrapping_sub(handlers.len(), 1), i));
+        let index = u64_at(in handlers, (handlers.len() -% 1) -% i);
         let site = a.ex(index);
         let h = a.handler(site.a);
         if h.eff_name != effect.name
@@ -168,25 +224,23 @@ fn capture_slot(
         }
         let mut matches = true;
         for j in 0..h.arg_ty_count {
-            if n32(a.x(wrapping_add(h.arg_ty_start, j)))
-                != u32_at(in types.items, wrapping_add(w(effect.a), j))
-            {
+            if n32(a.x(h.arg_ty_start +% j)) != u32_at(in types.items, w(effect.a) +% j) {
                 matches = false;
             }
         }
         if matches {
             return Option::Some(Pair {
-                name: wrapping_add(region_identity(inout names, site.s0), 1),
+                name: region_identity(inout names, site.s0) +% 1,
                 ty: h.label,
             });
         }
     }
     let formals = types.row(f.effects);
     for i in 0..w(formals.n) {
-        let formal = types.effect_at(wrapping_add(w(formals.a), i));
+        let formal = types.effect_at(w(formals.a) +% i);
         if same_effect_arguments(in types, effect, formal) {
             return Option::Some(Pair {
-                name: wrapping_add(function_region_name(inout names, f.name, i), 1),
+                name: function_region_name(inout names, f.name, i) +% 1,
                 ty: formal.label,
             });
         }
@@ -201,9 +255,9 @@ pub fn prepare_row_captures(
     inout tr: TraitInfo,
     in a: IrAst,
     inout names: Names,
-    inout types: Types
+    inout types: Types,
 ) {
-    if tr.bounds.len() == 0 {
+    if tr.bounds.is_empty() {
         return;
     }
     let mut needed = false;
@@ -211,7 +265,7 @@ pub fn prepare_row_captures(
         let e = a.ex(i);
         if e.kind == X_CALL {
             for j in 0..e.m {
-                let ty = types.node(n32(a.x(wrapping_add(e.c, j))));
+                let ty = types.node(n32(a.x(e.c +% j)));
                 if ty.kind == TyKind::Row && types.row(ty.r2).n != 0 {
                     needed = true;
                     break;
@@ -236,7 +290,7 @@ pub fn prepare_row_captures(
                 inout types,
                 f,
                 f.body,
-                inout handlers
+                inout handlers,
             );
         }
     }
@@ -249,7 +303,7 @@ fn capture_in_expression(
     inout types: Types,
     f: FnR,
     id: u64,
-    inout handlers: ChunkSeq[u64]
+    inout handlers: ChunkSeq[u64],
 ) {
     let e = a.ex(id);
     if e.kind == X_CALL && e.m != 0 {
@@ -274,16 +328,16 @@ fn capture_in_expression(
 }
 
 fn capture_arguments(
-    inout tr: TraitInfo,
+    inout tr.{capability_sources, scoped_arguments}: TraitInfo,
     in a: IrAst,
     inout names: Names,
     inout types: Types,
     f: FnR,
     call: Ex,
-    in handlers: ChunkSeq[u64]
+    in handlers: ChunkSeq[u64],
 ) {
     for j in 0..call.m {
-        let raw = n32(a.x(wrapping_add(call.c, j)));
+        let raw = n32(a.x(call.c +% j));
         let node = types.node(raw);
         if node.kind != TyKind::Row {
             continue;
@@ -293,14 +347,14 @@ fn capture_arguments(
         let mut args = ChunkSeq::new[u32]();
         let mut changed = false;
         for k in 0..w(row.n) {
-            let mut effect = types.effect_at(wrapping_add(w(row.a), k));
+            let mut effect = types.effect_at(w(row.a) +% k);
             if let Option::Some(slot) = capture_slot(
                 in a,
                 in types,
                 inout names,
                 in handlers,
                 f,
-                effect
+                effect,
             ) {
                 effect.label = slot.name;
                 changed = true;
@@ -308,7 +362,7 @@ fn capture_arguments(
             }
             let first = n32(args.len());
             for m in 0..w(effect.n) {
-                args.push(u32_at(in types.items, wrapping_add(w(effect.a), m)));
+                args.push(u32_at(in types.items, w(effect.a) +% m));
             }
             effect.a = first;
             effects.push(effect);
@@ -321,7 +375,7 @@ fn capture_arguments(
                 start: call.s0,
                 end: call.s1,
                 raw,
-                resolved
+                resolved,
             });
         }
     }
@@ -368,13 +422,13 @@ fn evidence_matches(in tr: TraitInfo, in types: Types, formal: u32, actual: u32)
     let mut matched = ChunkSeq::new[bool]();
     matched.resize(w(supplied.n), false);
     for i in 0..w(expected.n) {
-        let ef = types.effect_at(wrapping_add(w(expected.a), i));
+        let ef = types.effect_at(w(expected.a) +% i);
         let mut found = false;
         for k in 0..w(supplied.n) {
             if matched.try_get(k).unwrap_or(false) {
                 continue;
             }
-            let mut given = types.effect_at(wrapping_add(w(supplied.a), k));
+            let mut given = types.effect_at(w(supplied.a) +% k);
             for j in 0..tr.capability_sources.len() {
                 if let Option::Some(slot) = tr.capability_sources.try_get(j) {
                     if slot.name == given.label {
@@ -407,11 +461,16 @@ pub struct TraitInfo {
     methods: ChunkSeq[u32],
     stubs: ChunkSeq[u32],
     trait_generics: ChunkSeq[Generic],
+    trait_gen_defaults: ChunkSeq[u32],
     confs: ChunkSeq[ConfRow],
     conf_gens: ChunkSeq[u32],
     cf_method: ChunkSeq[u32],
     cf_fn: ChunkSeq[u32],
     bounds: ChunkSeq[BoundRow],
+    bound_assocs: ChunkSeq[BoundAssocRow],
+    adt_defaults: ChunkSeq[AdtDefaultRow],
+    adt_gen_defaults: ChunkSeq[u32],
+    adt_origins: ChunkSeq[AdtOriginRow],
     // By function symbol: 1 when calls require a specialized instance.
     specialized: ChunkSeq[u32],
     // By origin symbol, the IsaProfile parameter plus one (zero if absent).
@@ -429,25 +488,30 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         traits_by_name: trait_rows(0),
         confs_by_trait: trait_rows(0),
         bounds_by_owner: trait_rows(0),
-        active: active,
+        active,
         scoped_arguments: ChunkSeq::new[ScopedArgument](),
         capability_sources: ChunkSeq::new[Pair](),
         traits: ChunkSeq::new[TraitRow](),
         methods: ChunkSeq::new[u32](),
         stubs: ChunkSeq::new[u32](),
         trait_generics: ChunkSeq::new[Generic](),
+        trait_gen_defaults: ChunkSeq::new[u32](),
         confs: ChunkSeq::new[ConfRow](),
         conf_gens: ChunkSeq::new[u32](),
         cf_method: ChunkSeq::new[u32](),
         cf_fn: ChunkSeq::new[u32](),
         bounds: ChunkSeq::new[BoundRow](),
+        bound_assocs: ChunkSeq::new[BoundAssocRow](),
+        adt_defaults: ChunkSeq::new[AdtDefaultRow](),
+        adt_gen_defaults: ChunkSeq::new[u32](),
+        adt_origins: ChunkSeq::new[AdtOriginRow](),
         specialized: ChunkSeq::new[u32](),
         isa_params: ChunkSeq::new[u32](),
         invalid_profile: false,
         is_stub: ChunkSeq::new[u32](),
         muses: ChunkSeq::new[ModelUseRow](),
         associated: ChunkSeq::new[AssociatedBinding](),
-        assoc_decls: ChunkSeq::new[AssociatedDecl]()
+        assoc_decls: ChunkSeq::new[AssociatedDecl](),
     }
 }
 
@@ -505,7 +569,10 @@ fn trait_cursor(in rows: TraitRows, symbol: u32, count: u64) -> TraitCursor {
     TraitCursor { row, count, indexed }
 }
 
-fn next_trait_row(in rows: TraitRows, inout cursor: TraitCursor) -> Option[u64] {
+fn next_trait_row(
+    in rows: TraitRows,
+    inout cursor.{row, count, indexed}: TraitCursor,
+) -> Option[u64] {
     let row = cursor.row;
     if row >= cursor.count {
         return Option::None;
@@ -518,7 +585,9 @@ fn next_trait_row(in rows: TraitRows, inout cursor: TraitCursor) -> Option[u64] 
     Option::Some(row)
 }
 
-pub fn index_trait_rows(inout tr: TraitInfo) {
+pub fn index_trait_rows(
+    inout tr.{bounds_by_owner, confs_by_trait, traits_by_name, bounds, confs, traits}: TraitInfo
+) {
     let mut traits = trait_rows(tr.traits.len());
     for k in 0..tr.traits.len() {
         let i = tr.traits.len() -% 1 -% k;
@@ -565,18 +634,18 @@ pub fn is_stub(in tr: TraitInfo, sym: u32) -> bool {
     u32_at(in tr.is_stub, w(sym)) != 0
 }
 
-pub fn mark_for_instantiation(inout tr: TraitInfo, sym: u32) {
+pub fn mark_for_instantiation(inout tr.{specialized}: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.specialized, sym, 1);
 }
 
-pub fn mark_stub(inout tr: TraitInfo, sym: u32) {
+pub fn mark_stub(inout tr.{is_stub}: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.is_stub, sym, 1);
 }
 
 fn trait_at(in tr: TraitInfo, i: u64) -> TraitRow {
     match tr.traits.try_get(i) {
         Option::Some(t) => t,
-        Option::None => TraitRow { name: NONE32, m0: 0, mn: 0, g0: 0, gn: 0 },
+        Option::None => TraitRow { name: NONE32, mod_idx: NONE32, m0: 0, mn: 0, g0: 0, gn: 0 },
     }
 }
 
@@ -586,12 +655,13 @@ fn conf_at(in tr: TraitInfo, i: u64) -> ConfRow {
         Option::None => ConfRow {
             trait_name: NONE32,
             trait_type: NONE32,
+            mod_idx: NONE32,
             model: NONE32,
             self_ty: NONE32,
             g0: 0,
             gn: 0,
             f0: 0,
-            fnn: 0
+            fnn: 0,
         },
     }
 }
@@ -615,7 +685,7 @@ pub fn stub_of(in tr: TraitInfo, name: u32, method: u32) -> u32 {
     }
     let t = trait_at(in tr, ti);
     for k in 0..w(t.mn) {
-        let mi = wrapping_add(w(t.m0), k);
+        let mi = w(t.m0) +% k;
         if u32_at(in tr.methods, mi) == method {
             return u32_at(in tr.stubs, mi);
         }
@@ -628,7 +698,7 @@ pub fn stub_trait(in tr: TraitInfo, stub: u32) -> u32 {
     for ti in 0..tr.traits.len() {
         let t = trait_at(in tr, ti);
         for k in 0..w(t.mn) {
-            if u32_at(in tr.stubs, wrapping_add(w(t.m0), k)) == stub {
+            if u32_at(in tr.stubs, w(t.m0) +% k) == stub {
                 return t.name;
             }
         }
@@ -643,7 +713,7 @@ pub fn bound_method(
     owner: u32,
     param: u32,
     trait_name: u32,
-    method: u32
+    method: u32,
 ) -> Option[(u32, BoundRow)] {
     let mut rows = trait_cursor(in tr.bounds_by_owner, owner, tr.bounds.len());
     while let Option::Some(i) = next_trait_row(in tr.bounds_by_owner, inout rows) {
@@ -676,7 +746,7 @@ pub fn bound_stream_signature(
     in bounds: Bounds,
     trait_name: u32,
     application: u32,
-    stub: u32
+    stub: u32,
 ) -> StreamTarget {
     let decl = trait_at(in tr, trait_index(in tr, trait_name));
     let mut target = stream_target(stub);
@@ -698,7 +768,7 @@ pub fn bound_stream_signature(
     };
     let mut vars = vars_new();
     for i in 0..w(decl.gn) {
-        let parameter = match tr.trait_generics.try_get(wrapping_add(w(decl.g0), i)) {
+        let parameter = match tr.trait_generics.try_get(w(decl.g0) +% i) {
             Option::Some(parameter) => parameter,
             Option::None => return stream_target(NONE32),
         };
@@ -710,7 +780,7 @@ pub fn bound_stream_signature(
         } else {
             if types.kind(argument) == TyKind::Row
                 || types.kind(argument) == TyKind::Infer
-                || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
+                || mode_of(in types, in names, in world, argument, in bounds) > parameter.bound
             {
                 return stream_target(NONE32);
             }
@@ -726,12 +796,51 @@ pub fn bound_stream_signature(
 pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     let c = conf_at(in tr, ci);
     for k in 0..w(c.fnn) {
-        let fi = wrapping_add(w(c.f0), k);
+        let fi = w(c.f0) +% k;
         if u32_at(in tr.cf_method, fi) == method {
             return u32_at(in tr.cf_fn, fi);
         }
     }
     NONE32
+}
+
+fn bind_conf_vars(
+    in tr: TraitInfo,
+    inout types: Types,
+    ci: u64,
+    trait_type: u32,
+    recv: u32,
+    inout vars: Vars,
+) -> bool {
+    let c = conf_at(in tr, ci);
+    if !bind_type_parameters(
+        inout types,
+        c.self_ty,
+        recv,
+        in tr.conf_gens,
+        w(c.g0),
+        w(c.gn),
+        inout vars,
+    ) {
+        return false;
+    }
+    if trait_type == NONE32 {
+        return true;
+    }
+    if c.trait_type == NONE32 {
+        return false;
+    }
+    let _ = bind_type_parameters(
+        inout types,
+        c.trait_type,
+        trait_type,
+        in tr.conf_gens,
+        w(c.g0),
+        w(c.gn),
+        inout vars,
+    );
+    let applied = substitute(inout types, c.trait_type, in vars);
+    evidence_matches(in tr, in types, applied, trait_type)
 }
 
 // Whether conformance `ci` is of trait `trait_name` (any when NONE32),
@@ -743,7 +852,7 @@ fn conf_covers(
     trait_name: u32,
     trait_type: u32,
     method: u32,
-    recv: u32
+    recv: u32,
 ) -> bool {
     let c = conf_at(in tr, ci);
     if trait_name != NONE32 && c.trait_name != trait_name {
@@ -761,22 +870,7 @@ fn conf_covers(
                 || evidence_matches(in tr, in types, c.trait_type, trait_type));
     }
     let mut vars = vars_new();
-    if !bind_type_parameters(
-        inout types,
-        c.self_ty,
-        recv,
-        in tr.conf_gens,
-        w(c.g0),
-        w(c.gn),
-        inout vars
-    ) {
-        return false;
-    }
-    if trait_type == NONE32 {
-        return true;
-    }
-    let applied = substitute(inout types, c.trait_type, in vars);
-    evidence_matches(in tr, in types, applied, trait_type)
+    bind_conf_vars(in tr, inout types, ci, trait_type, recv, inout vars)
 }
 
 // The conformance whose generated function implements `method` for
@@ -789,7 +883,7 @@ pub fn resolve_conf(
     inout types: Types,
     trait_name: u32,
     method: u32,
-    recv: u32
+    recv: u32,
 ) -> (u32, u64) {
     for pass in 0..2 {
         let mut rows = trait_cursor(in tr.confs_by_trait, trait_name, tr.confs.len());
@@ -816,7 +910,7 @@ pub fn select_conf(
     trait_name: u32,
     method: u32,
     recv: u32,
-    span: u64
+    span: u64,
 ) -> u64 {
     select_conf_application(in tr, inout types, trait_name, NONE32, method, recv, span)
 }
@@ -828,7 +922,7 @@ pub fn select_conf_application(
     trait_type: u32,
     method: u32,
     recv: u32,
-    span: u64
+    span: u64,
 ) -> u64 {
     let mod_idx = n32(span >> 32);
     let pos = span & LOW32;
@@ -879,16 +973,17 @@ pub fn select_conf_application(
 pub copy struct ProjectionSite {
     span: u64,
     conf: u64,
+    owner_fn: u32,
 }
 
 pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
-    if tr.associated.len() == 0 {
+    if tr.associated.is_empty() {
         return NONE64;
     }
     for ci in 0..tr.confs.len() {
         let conf = conf_at(in tr, ci);
         for i in 0..w(conf.fnn) {
-            if u32_at(in tr.cf_fn, wrapping_add(w(conf.f0), i)) == function {
+            if u32_at(in tr.cf_fn, w(conf.f0) +% i) == function {
                 return ci;
             }
         }
@@ -914,6 +1009,37 @@ fn associated_binding(in tr: TraitInfo, conf: u64, assoc: u32) -> u32 {
     result
 }
 
+fn instantiate_associated(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    conf: u64,
+    assoc: u32,
+    owner: u32,
+    trait_type: u32,
+) -> u32 {
+    if conf == NONE64 {
+        return NONE32;
+    }
+    let raw = associated_binding(in tr, conf, assoc);
+    if raw == NONE32 {
+        return NONE32;
+    }
+    let c = conf_at(in tr, conf);
+    if c.gn == 0 {
+        return raw;
+    }
+    let mut vars = vars_new();
+    if !bind_conf_vars(in tr, inout types, conf, trait_type, owner, inout vars) {
+        return NONE32;
+    }
+    let self_sym = names.lookup(in "Self".as_bytes());
+    if self_sym != NONE32 {
+        vars.set(self_sym, owner);
+    }
+    substitute(inout types, raw, in vars)
+}
+
 fn concrete_projection(
     in tr: TraitInfo,
     in names: Names,
@@ -922,18 +1048,69 @@ fn concrete_projection(
     from_self: bool,
     trait_ty: u32,
     assoc_ty: u32,
-    site: ProjectionSite
+    site: ProjectionSite,
 ) -> (u32, u64) {
     let requested = types.name(trait_ty);
     let assoc = types.name(assoc_ty);
-    if types.arity(trait_ty) != 0 {
-        return (NONE32, NONE64);
-    }
+    let trait_arity = types.arity(trait_ty);
     let any = names.spells(requested, in ANY_TRAIT.as_bytes());
+    let requested_trait_type = if any || trait_arity == 0 {
+        NONE32
+    } else {
+        trait_ty
+    };
+    if site.owner_fn != NONE32 && types.kind(owner) == TyKind::Named && types.arity(owner) == 0 {
+        let param_sym = types.name(owner);
+        for bi in 0..tr.bound_assocs.len() {
+            if let Option::Some(ba) = tr.bound_assocs.try_get(bi) {
+                if ba.owner == site.owner_fn
+                    && ba.param == param_sym
+                    && ba.assoc == assoc
+                    && (any || ba.trait_name == requested)
+                {
+                    return (ba.ty, NONE64);
+                }
+            }
+        }
+    }
+    if !any {
+        let ti = trait_index(in tr, requested);
+        if ti == NONE64 || w(trait_at(in tr, ti).gn) != trait_arity {
+            return (NONE32, NONE64);
+        }
+    }
     if from_self && site.conf != NONE64 {
         let conf = conf_at(in tr, site.conf);
-        if any || conf.trait_name == requested {
-            let binding = associated_binding(in tr, site.conf, assoc);
+        let trait_matches = any
+            || (
+                conf.trait_name == requested
+                    && (
+                        if requested_trait_type == NONE32 {
+                            conf.trait_type == NONE32
+                        } else {
+                            conf.trait_type != NONE32
+                                && conf_covers(
+                                    in tr,
+                                    inout types,
+                                    site.conf,
+                                    requested,
+                                    requested_trait_type,
+                                    NONE32,
+                                    owner,
+                                )
+                        }
+                    )
+            );
+        if trait_matches {
+            let binding = instantiate_associated(
+                in tr,
+                in names,
+                inout types,
+                site.conf,
+                assoc,
+                owner,
+                requested_trait_type,
+            );
             if binding != NONE32 {
                 return (binding, site.conf);
             }
@@ -956,8 +1133,33 @@ fn concrete_projection(
     if trait_name == NONE32 {
         return (NONE32, NONE64);
     }
-    let selected = select_conf(in tr, inout types, trait_name, NONE32, owner, site.span);
-    (associated_binding(in tr, selected, assoc), selected)
+    if any {
+        let ti = trait_index(in tr, trait_name);
+        if ti == NONE64 {
+            return (NONE32, NONE64);
+        }
+    }
+    let selected = select_conf_application(
+        in tr,
+        inout types,
+        trait_name,
+        requested_trait_type,
+        NONE32,
+        owner,
+        site.span,
+    );
+    (
+        instantiate_associated(
+            in tr,
+            in names,
+            inout types,
+            selected,
+            assoc,
+            owner,
+            requested_trait_type,
+        ),
+        selected,
+    )
 }
 
 pub fn normalize_associated(
@@ -965,9 +1167,9 @@ pub fn normalize_associated(
     in names: Names,
     inout types: Types,
     ty: u32,
-    site: ProjectionSite
+    site: ProjectionSite,
 ) -> u32 {
-    if tr.associated.len() == 0 {
+    if tr.associated.is_empty() && tr.bound_assocs.is_empty() {
         return ty;
     }
     let mut budget = PROJECTION_WORK;
@@ -981,23 +1183,23 @@ fn normalize_associated_type(
     ty: u32,
     site: ProjectionSite,
     depth: u64,
-    inout budget: u64
+    inout budget: u64,
 ) -> u32 {
     if budget == 0 || depth == PROJECTION_DEPTH {
         return ty;
     }
-    budget = wrapping_sub(budget, 1);
+    budget = budget -% 1;
     let node = types.node(ty);
     if site.conf != NONE64 && is_projection_self(in names, in types, ty) {
         return conf_at(in tr, site.conf).self_ty;
     }
-    let next = wrapping_add(depth, 1);
+    let next = depth +% 1;
     if node.kind == TyKind::Named
         && node.n == PROJECTION_ARITY
         && names.spells(node.name, in PROJECTION_TYPE_NAME.as_bytes())
     {
         let raw_owner = types.arg(ty, PROJECTION_SUBJECT);
-        let trait_ty = types.arg(ty, PROJECTION_TRAIT);
+        let raw_trait_ty = types.arg(ty, PROJECTION_TRAIT);
         let assoc_ty = types.arg(ty, PROJECTION_MEMBER);
         let from_self = is_projection_self(in names, in types, raw_owner);
         let owner = normalize_associated_type(
@@ -1007,7 +1209,16 @@ fn normalize_associated_type(
             raw_owner,
             site,
             next,
-            inout budget
+            inout budget,
+        );
+        let trait_ty = normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            raw_trait_ty,
+            site,
+            next,
+            inout budget,
         );
         let (resolved, selected) = concrete_projection(
             in tr,
@@ -1017,7 +1228,7 @@ fn normalize_associated_type(
             from_self,
             trait_ty,
             assoc_ty,
-            site
+            site,
         );
         if resolved == NONE32 || resolved == ty {
             return ty;
@@ -1027,9 +1238,9 @@ fn normalize_associated_type(
             in names,
             inout types,
             resolved,
-            ProjectionSite { span: site.span, conf: selected },
+            ProjectionSite { span: site.span, conf: selected, owner_fn: site.owner_fn },
             next,
-            inout budget
+            inout budget,
         );
     }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
@@ -1050,7 +1261,7 @@ fn normalize_associated_type(
             arg,
             site,
             next,
-            inout budget
+            inout budget,
         );
         args.push(normalized);
         changed = changed || arg != normalized;
@@ -1111,19 +1322,19 @@ pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: Chunk
         let row = types.row(types.node(ty).r2);
         r#out.extend(in ROW_TYPE_KEY.as_bytes());
         if row.tail != 0 {
-            names.write(wrapping_sub(row.tail, 1), inout r#out);
+            names.write(row.tail -% 1, inout r#out);
         }
         for i in 0..w(row.n) {
-            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            let effect = types.effect_at(w(row.a) +% i);
             r#out.extend(in "-1-".as_bytes());
             if effect.label != 0 {
-                names.write(wrapping_sub(effect.label, 1), inout r#out);
+                names.write(effect.label -% 1, inout r#out);
             }
             r#out.extend(in "-0-".as_bytes());
             names.write(effect.name, inout r#out);
             for j in 0..w(effect.n) {
                 r#out.extend(in "-1-".as_bytes());
-                let arg = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                let arg = u32_at(in types.items, w(effect.a) +% j);
                 key_segment(in types, in names, arg, inout r#out);
             }
             r#out.extend(in "-2".as_bytes());
@@ -1140,7 +1351,7 @@ pub fn generated_name(
     in types: Types,
     trait_name: u32,
     self_ty: u32,
-    method: u32
+    method: u32,
 ) -> u32 {
     let mut buf = ChunkSeq::new[u8]();
     buf.extend(in "impl$".as_bytes());
@@ -1219,12 +1430,12 @@ pub struct TraitCalls {
 
 impl TraitCalls {
     pub fn record_model_method(
-        inout self,
+        inout self.{calls},
         in tr: TraitInfo,
         caller: u32,
         model: u32,
         method: u32,
-        call: Ex
+        call: Ex,
     ) -> u32 {
         if model == NONE32 {
             return NONE32;
@@ -1238,14 +1449,14 @@ impl TraitCalls {
                         s0: call.s0,
                         s1: call.s1,
                         site: TraitCallSite::Explicit,
-                        caller: caller,
-                        target: target,
+                        caller,
+                        target,
                         recv: conf.self_ty,
                         stub: false,
                         boxed: false,
                         trait_name: conf.trait_name,
                         stream_bound: NONE32,
-                        method: method
+                        method,
                     });
                 }
                 return target;
@@ -1260,13 +1471,13 @@ pub fn split_last_colon(inout names: Names, sym: u32) -> (u32, u32) {
     let mut split: u64 = NONE64;
     let mut i: u64 = 0;
     loop {
-        if wrapping_add(i, 1) >= n {
+        if (i +% 1) >= n {
             break;
         }
-        if names.byte(sym, i) == COLON && names.byte(sym, wrapping_add(i, 1)) == COLON {
+        if names.byte(sym, i) == COLON && names.byte(sym, i +% 1) == COLON {
             split = i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if split == NONE64 {
         return (NONE32, sym);
@@ -1277,8 +1488,8 @@ pub fn split_last_colon(inout names: Names, sym: u32) -> (u32, u32) {
         qb.push(names.byte(sym, k));
     }
     let mut sb = ChunkSeq::new[u8]();
-    let s0 = wrapping_add(split, PATH_SEPARATOR_BYTES);
-    sb.reserve(wrapping_sub(n, s0));
+    let s0 = split +% PATH_SEPARATOR_BYTES;
+    sb.reserve(n -% s0);
     for k in s0..n {
         sb.push(names.byte(sym, k));
     }
@@ -1290,7 +1501,7 @@ pub fn trait_calls_new() -> TraitCalls {
         calls: ChunkSeq::new[TraitCall](),
         gcalls: ChunkSeq::new[GenCall](),
         pairs: ChunkSeq::new[Pair](),
-        cos: ChunkSeq::new[BoxCo]()
+        cos: ChunkSeq::new[BoxCo](),
     }
 }
 
@@ -1336,11 +1547,11 @@ pub fn is_object(inout names: Names, in types: Types, ty: u32) -> bool {
 // (src/dyn_trait.rs `stub_name`).
 pub fn vtable_stub_name(inout names: Names, trait_name: u32, method: u32) -> u32 {
     let mut buf = ChunkSeq::new[u8]();
-    vtable_stub_text(inout names, trait_name, method, inout buf);
+    vtable_stub_text(in names, trait_name, method, inout buf);
     names.intern(in buf.as_slice())
 }
 
-fn vtable_stub_text(inout names: Names, trait_name: u32, method: u32, inout buf: ChunkSeq[u8]) {
+fn vtable_stub_text(in names: Names, trait_name: u32, method: u32, inout buf: ChunkSeq[u8]) {
     buf.extend(in VTABLE_STUB.as_bytes());
     names.write(trait_name, inout buf);
     buf.push(DOLLAR);
@@ -1430,7 +1641,7 @@ pub fn mono_plan_new() -> MonoPlan {
         dropped: ChunkSeq::new[u32](),
         boxed: ChunkSeq::new[u32](),
         thunks: ChunkSeq::new[Thunk](),
-        vtabs: ChunkSeq::new[VTab]()
+        vtabs: ChunkSeq::new[VTab](),
     }
 }
 
@@ -1442,14 +1653,14 @@ pub fn mono_plan_new() -> MonoPlan {
 pub fn copy_plan(in plan: MonoPlan) -> MonoPlan {
     MonoPlan {
         active: plan.active,
-        insts: copy_insts(in plan.insts),
-        pairs: copy_pairs(in plan.pairs),
-        renames: copy_renames(in plan.renames),
+        insts: copy_insts(in plan.insts.as_slice()),
+        pairs: copy_pairs(in plan.pairs.as_slice()),
+        renames: copy_renames(in plan.renames.as_slice()),
         evs: copy_seq[Evidence](in plan.evs),
         dropped: copy_seq[u32](in plan.dropped),
         boxed: copy_seq[u32](in plan.boxed),
-        thunks: copy_thunks(in plan.thunks),
-        vtabs: copy_vtabs(in plan.vtabs)
+        thunks: copy_thunks(in plan.thunks.as_slice()),
+        vtabs: copy_vtabs(in plan.vtabs.as_slice()),
     }
 }
 
@@ -1457,12 +1668,12 @@ pub fn copy_dyn_out(in d: DynOut) -> DynOut {
     DynOut {
         stubs: copy_seq[u32](in d.stubs),
         stub_slots: copy_seq[u32](in d.stub_slots),
-        vtabs: copy_vtabs(in d.vtabs),
-        slots: copy_seq[u32](in d.slots)
+        vtabs: copy_vtabs(in d.vtabs.as_slice()),
+        slots: copy_seq[u32](in d.slots),
     }
 }
 
-fn copy_insts(in seq: ChunkSeq[Inst]) -> ChunkSeq[Inst] {
+fn copy_insts(in seq: Slice[Inst]) -> ChunkSeq[Inst] {
     let mut r#out = ChunkSeq::with_capacity[Inst](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1472,7 +1683,7 @@ fn copy_insts(in seq: ChunkSeq[Inst]) -> ChunkSeq[Inst] {
                 v0: v.v0,
                 vn: v.vn,
                 e0: v.e0,
-                en: v.en
+                en: v.en,
             }),
             Option::None => {},
         }
@@ -1480,7 +1691,7 @@ fn copy_insts(in seq: ChunkSeq[Inst]) -> ChunkSeq[Inst] {
     r#out
 }
 
-fn copy_pairs(in seq: ChunkSeq[Pair]) -> ChunkSeq[Pair] {
+fn copy_pairs(in seq: Slice[Pair]) -> ChunkSeq[Pair] {
     let mut r#out = ChunkSeq::with_capacity[Pair](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1491,7 +1702,7 @@ fn copy_pairs(in seq: ChunkSeq[Pair]) -> ChunkSeq[Pair] {
     r#out
 }
 
-fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
+fn copy_renames(in seq: Slice[Rename]) -> ChunkSeq[Rename] {
     let mut r#out = ChunkSeq::with_capacity[Rename](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1502,7 +1713,7 @@ fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
                 site: v.site,
                 target: v.target,
                 pass0: v.pass0,
-                inst: v.inst
+                inst: v.inst,
             }),
             Option::None => {},
         }
@@ -1510,7 +1721,7 @@ fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
     r#out
 }
 
-fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
+fn copy_thunks(in seq: Slice[Thunk]) -> ChunkSeq[Thunk] {
     let mut r#out = ChunkSeq::with_capacity[Thunk](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1520,7 +1731,7 @@ fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
                 method: v.method,
                 self_ty: v.self_ty,
                 application: v.application,
-                target: v.target
+                target: v.target,
             }),
             Option::None => {},
         }
@@ -1528,7 +1739,7 @@ fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
     r#out
 }
 
-fn copy_vtabs(in seq: ChunkSeq[VTab]) -> ChunkSeq[VTab] {
+fn copy_vtabs(in seq: Slice[VTab]) -> ChunkSeq[VTab] {
     let mut r#out = ChunkSeq::with_capacity[VTab](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
@@ -1549,12 +1760,12 @@ pub fn thunk_at(in plan: MonoPlan, i: u64) -> Thunk {
             method: NONE32,
             self_ty: NONE32,
             application: NONE32,
-            target: NONE32
+            target: NONE32,
         },
     }
 }
 
-fn mark_boxed(inout plan: MonoPlan, trait_name: u32) {
+fn mark_boxed(inout plan.{boxed}: MonoPlan, trait_name: u32) {
     for i in 0..plan.boxed.len() {
         if u32_at(in plan.boxed, i) == trait_name {
             return;
@@ -1578,7 +1789,7 @@ pub fn dyn_out_new() -> DynOut {
         stubs: ChunkSeq::new[u32](),
         stub_slots: ChunkSeq::new[u32](),
         vtabs: ChunkSeq::new[VTab](),
-        slots: ChunkSeq::new[u32]()
+        slots: ChunkSeq::new[u32](),
     }
 }
 
@@ -1588,7 +1799,7 @@ pub fn dyn_out(in plan: MonoPlan, in tr: TraitInfo, inout names: Names) -> DynOu
     for bi in 0..plan.boxed.len() {
         let t = trait_at(in tr, trait_index(in tr, u32_at(in plan.boxed, bi)));
         for k in 0..w(t.mn) {
-            let m = u32_at(in tr.methods, wrapping_add(w(t.m0), k));
+            let m = u32_at(in tr.methods, w(t.m0) +% k);
             r#out.stubs.push(vtable_stub_name(inout names, t.name, m));
             r#out.stub_slots.push(n32(k));
         }
@@ -1622,9 +1833,9 @@ pub fn inst_vars(in plan: MonoPlan, ctx: u32) -> Vars {
     if ctx == 0 {
         return vars;
     }
-    let inst = inst_at(in plan, wrapping_sub(w(ctx), 1));
+    let inst = inst_at(in plan, w(ctx) -% 1);
     for i in 0..inst.vn {
-        match plan.pairs.try_get(wrapping_add(inst.v0, i)) {
+        match plan.pairs.try_get(inst.v0 +% i) {
             Option::Some(p) => vars.set(p.name, p.ty),
             Option::None => {},
         }
@@ -1657,13 +1868,13 @@ pub fn find_site_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64, site: u8)
         if lo >= hi {
             break;
         }
-        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let mid = lo +% ((hi -% lo) / 2);
         let r = match plan.renames.try_get(mid) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
         if rename_lt(in r, ctx, s0, s1, site) {
-            lo = wrapping_add(mid, 1);
+            lo = mid +% 1;
         } else {
             hi = mid;
         }
@@ -1705,7 +1916,7 @@ pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> boo
     if k == TyKind::Named && types.arity(ty) == 0 {
         let nm = types.name(ty);
         for gi in 0..f.generic_count {
-            match a.gens.try_get(wrapping_add(f.generic_start, gi)) {
+            match a.gens.try_get(f.generic_start +% gi) {
                 Option::Some(g) => {
                     if g.name == nm {
                         return true;
@@ -1734,9 +1945,9 @@ pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> boo
             return true;
         }
         for i in 0..w(row.n) {
-            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            let effect = types.effect_at(w(row.a) +% i);
             for j in 0..w(effect.n) {
-                let ty = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                let ty = u32_at(in types.items, w(effect.a) +% j);
                 if mentions_generic(in a, in types, in f, ty) {
                     return true;
                 }
@@ -1765,31 +1976,29 @@ struct Planner {
 }
 
 fn push_rename(
-    inout p: Planner,
+    inout p.{plan.renames}: Planner,
     ctx: u32,
     s0: u64,
     s1: u64,
     site: u8,
     target: u32,
     pass0: u8,
-    inst: bool
+    inst: bool,
 ) {
-    p.plan
-        .renames
-        .push(Rename { ctx: ctx, s0: s0, s1: s1, site, target: target, pass0: pass0, inst: inst });
+    p.plan.renames.push(Rename { ctx, s0, s1, site, target, pass0, inst });
 }
 
 // `Mono::instance`: the instance of `origin` at `vars` (in the order of
 // its generics), made on first use.
 fn instance(
-    inout p: Planner,
+    inout p.{depths, index, limit_hit, work, depth, plan}: Planner,
     in a: IrAst,
     in tr: TraitInfo,
     inout names: Names,
     in types: Types,
     origin: u32,
     in vars: Vars,
-    in evs: ChunkSeq[Evidence]
+    in evs: ChunkSeq[Evidence],
 ) -> u32 {
     let f = match fn_of(in a, origin) {
         Option::Some(v) => v,
@@ -1797,7 +2006,7 @@ fn instance(
     };
     let mut args = ChunkSeq::new[Pair]();
     for gi in 0..f.generic_count {
-        match a.gens.try_get(wrapping_add(f.generic_start, gi)) {
+        match a.gens.try_get(f.generic_start +% gi) {
             Option::Some(g) => {
                 let t = vars.get(g.name);
                 if t != NONE32 {
@@ -1817,8 +2026,8 @@ fn instance(
         }
         let mut same = true;
         for k in 0..evs.len() {
-            let left = evidence_at(in evs, k);
-            let right = evidence_at(in p.plan.evs, wrapping_add(inst.e0, k));
+            let left = evidence_at(in evs.as_slice(), k);
+            let right = evidence_at(in p.plan.evs.as_slice(), inst.e0 +% k);
             if left.conf != right.conf || left.poll != right.poll || left.scope != right.scope {
                 same = false;
             }
@@ -1828,7 +2037,7 @@ fn instance(
                 Option::Some(v) => v.ty,
                 Option::None => NONE32,
             };
-            let y = match p.plan.pairs.try_get(wrapping_add(inst.v0, k)) {
+            let y = match p.plan.pairs.try_get(inst.v0 +% k) {
                 Option::Some(v) => v.ty,
                 Option::None => NONE32,
             };
@@ -1840,7 +2049,7 @@ fn instance(
             return inst.name;
         }
     }
-    let depth = wrapping_add(p.depth, 1);
+    let depth = p.depth +% 1;
     if depth > MAX_MONO_DEPTH || p.index.full(origin) {
         p.limit_hit = true;
         return origin;
@@ -1868,7 +2077,7 @@ fn instance(
     }
     // A named model in the evidence names the instance apart.
     for k in 0..evs.len() {
-        let model = conf_at(in tr, evidence_at(in evs, k).conf).model;
+        let model = conf_at(in tr, evidence_at(in evs.as_slice(), k).conf).model;
         if model != NONE32 {
             buf.push(DOLLAR);
             names.write(model, inout buf);
@@ -1890,40 +2099,26 @@ fn instance(
     }
     let e0 = p.plan.evs.len();
     for k in 0..evs.len() {
-        p.plan.evs.push(evidence_at(in evs, k));
+        p.plan.evs.push(evidence_at(in evs.as_slice(), k));
     }
-    p.plan
-        .insts
-        .push(Inst { origin: origin, name: name, v0: v0, vn: args.len(), e0: e0, en: evs.len() });
+    p.plan.insts.push(Inst { origin, name, v0, vn: args.len(), e0, en: evs.len() });
     p.work.push(n32(p.plan.insts.len()));
     p.depths.push(depth);
     name
 }
 
 fn push_dec(inout r#out: ChunkSeq[u8], v: u64) {
-    let mut digits = ChunkSeq::new[u8]();
-    let mut x = v;
-    loop {
-        digits.push(wrapping_add(48, wrapping_u8(x % 10)));
-        x = x / 10;
-        if x == 0 {
-            break;
-        }
+    if v >= DECIMAL_RADIX {
+        push_dec(inout r#out, v / DECIMAL_RADIX);
     }
-    let n = digits.len();
-    for i in 0..n {
-        match digits.try_get(wrapping_sub(wrapping_sub(n, 1), i)) {
-            Option::Some(d) => r#out.push(d),
-            Option::None => {},
-        }
-    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(v % DECIMAL_RADIX));
 }
 
 fn no_evidence() -> Evidence {
     Evidence { conf: NONE64, poll: NONE32, scope: NONE64 }
 }
 
-fn evidence_at(in values: ChunkSeq[Evidence], i: u64) -> Evidence {
+fn evidence_at(in values: Slice[Evidence], i: u64) -> Evidence {
     match values.try_get(i) {
         Option::Some(value) => value,
         Option::None => no_evidence(),
@@ -1936,7 +2131,7 @@ fn selected_evidence(in tr: TraitInfo, conf: u64, span: u64) -> Evidence {
     let conformance = conf_at(in tr, conf);
     if conformance.gn != 0 {
         for k in 0..w(conformance.fnn) {
-            let owner = u32_at(in tr.cf_fn, wrapping_add(w(conformance.f0), k));
+            let owner = u32_at(in tr.cf_fn, w(conformance.f0) +% k);
             let mut rows = trait_cursor(in tr.bounds_by_owner, owner, tr.bounds.len());
             while let Option::Some(i) = next_trait_row(in tr.bounds_by_owner, inout rows) {
                 if let Option::Some(bound) = tr.bounds.try_get(i) {
@@ -1968,10 +2163,10 @@ fn instance_evidence(
     trait_name: u32,
     trait_type: u32,
     param: u32,
-    ty: u32
+    ty: u32,
 ) -> Evidence {
     if ctx != 0 {
-        let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
+        let inst = inst_at(in p.plan, w(ctx) -% 1);
         let vars = inst_vars(in p.plan, ctx);
         let mut bi: u64 = 0;
         let mut rows = trait_cursor(in tr.bounds_by_owner, inst.origin, tr.bounds.len());
@@ -1991,9 +2186,9 @@ fn instance_evidence(
                     || (b.trait_type != NONE32
                         && substitute(inout types, b.trait_type, in vars) == trait_type))
             {
-                return evidence_at(in p.plan.evs, wrapping_add(inst.e0, bi));
+                return evidence_at(in p.plan.evs.as_slice(), inst.e0 +% bi);
             }
-            bi = wrapping_add(bi, 1);
+            bi = bi +% 1;
         }
     }
     no_evidence()
@@ -2007,7 +2202,7 @@ fn evidence(
     ctx: u32,
     trait_name: u32,
     ty: u32,
-    span: u64
+    span: u64,
 ) -> Evidence {
     let stored = instance_evidence(in p, in tr, inout types, ctx, trait_name, NONE32, NONE32, ty);
     if stored.conf != NONE64 {
@@ -2035,7 +2230,7 @@ fn callee_evidence(
     ctx: u32,
     callee: u32,
     in cvars: Vars,
-    span: u64
+    span: u64,
 ) -> Result[ChunkSeq[Evidence], MissingEvidence] {
     let mut r#out = ChunkSeq::new[Evidence]();
     let mut rows = trait_cursor(in tr.bounds_by_owner, callee, tr.bounds.len());
@@ -2060,7 +2255,7 @@ fn callee_evidence(
                 b.trait_name,
                 application,
                 NONE32,
-                receiver
+                receiver,
             );
             if stored.conf != NONE64 {
                 stored
@@ -2072,17 +2267,17 @@ fn callee_evidence(
                     application,
                     NONE32,
                     receiver,
-                    span
+                    span,
                 );
                 selected_evidence(in tr, conf, span)
             }
         };
         if ev.conf == NONE64 {
             return Result::Err(MissingEvidence {
-                callee: callee,
+                callee,
                 trait_name: b.trait_name,
-                receiver: receiver,
-                applied: b.trait_type != NONE32
+                receiver,
+                applied: b.trait_type != NONE32,
             });
         }
         r#out.push(ev);
@@ -2101,17 +2296,17 @@ fn bound_stream_evidence(
     caller: FnR,
     receiver: u32,
     call: TraitCall,
-    in caller_vars: Vars
+    in caller_vars: Vars,
 ) -> Evidence {
     let param = types.name(call.recv);
     let bounds = bounds_new();
     let mut mode_valid = false;
     for i in 0..caller.generic_count {
-        let generic = a.generic(wrapping_add(caller.generic_start, i));
+        let generic = a.generic(caller.generic_start +% i);
         if !generic.is_row {
             let actual = caller_vars.get(generic.name);
             if actual != NONE32 {
-                if mode_of(inout types, in names, in world, actual, in bounds) > generic.bound {
+                if mode_of(in types, in names, in world, actual, in bounds) > generic.bound {
                     return no_evidence();
                 }
                 if generic.name == param && actual == receiver {
@@ -2139,7 +2334,7 @@ fn bound_stream_evidence(
         call.trait_name,
         application,
         param,
-        receiver
+        receiver,
     );
     let target = conf_fn(in tr, evidence.conf, call.method);
     if target == NONE32 {
@@ -2159,7 +2354,7 @@ fn bound_stream_evidence(
         in bounds,
         call.trait_name,
         application,
-        call.target
+        call.target,
     );
     if stub.name == NONE32 {
         return no_evidence();
@@ -2174,7 +2369,7 @@ fn bound_stream_evidence(
         pass,
         stub,
         target,
-        in bounds
+        in bounds,
     )
         .is_some()
     {
@@ -2194,7 +2389,7 @@ fn matching_stream_method(
     pass: u8,
     stub: StreamTarget,
     target: u32,
-    in bounds: Bounds
+    in bounds: Bounds,
 ) -> Option[FnR] {
     let expected = match stream_method(
         in a,
@@ -2205,7 +2400,7 @@ fn matching_stream_method(
         in member,
         pass,
         stub,
-        in bounds
+        in bounds,
     ) {
         Option::Some(method) => method,
         Option::None => return Option::None,
@@ -2219,7 +2414,7 @@ fn matching_stream_method(
         in member,
         pass,
         stream_target(target),
-        in bounds
+        in bounds,
     ) {
         Option::Some(method) => method,
         Option::None => return Option::None,
@@ -2252,7 +2447,7 @@ fn stream_callee_evidence(
     callee: u32,
     in vars: Vars,
     span: u64,
-    inout search: StreamSearch
+    inout search: StreamSearch,
 ) -> Option[ChunkSeq[Evidence]] {
     let evidence = match callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span) {
         Result::Ok(evs) => evs,
@@ -2263,7 +2458,7 @@ fn stream_callee_evidence(
     while let Option::Some(i) = next_trait_row(in tr.bounds_by_owner, inout rows) {
         if let Option::Some(bound) = tr.bounds.try_get(i) {
             if bound.owner == callee {
-                let carried = evidence_at(in evidence, selected.len());
+                let carried = evidence_at(in evidence.as_slice(), selected.len());
                 let verified = stream_poll_evidence(
                     inout p,
                     in a,
@@ -2276,7 +2471,7 @@ fn stream_callee_evidence(
                     in vars,
                     carried,
                     span,
-                    inout search
+                    inout search,
                 );
                 if verified.poll == NONE32 {
                     return Option::None;
@@ -2300,7 +2495,7 @@ fn stream_poll_evidence(
     in vars: Vars,
     carried: Evidence,
     span: u64,
-    inout search: StreamSearch
+    inout search: StreamSearch,
 ) -> Evidence {
     let decl = trait_at(in tr, trait_index(in tr, bound.trait_name));
     let method = names.lookup(in STREAM_NEXT.as_bytes());
@@ -2328,11 +2523,11 @@ fn stream_poll_evidence(
         in bounds,
         bound.trait_name,
         application,
-        stub
+        stub,
     );
     if expected.name == NONE32
         || receiver == NONE32
-        || mode_of(inout types, in names, in world, receiver, in bounds) == TyMode::Linear
+        || mode_of(in types, in names, in world, receiver, in bounds) == TyMode::Linear
     {
         return no_evidence();
     }
@@ -2346,15 +2541,13 @@ fn stream_poll_evidence(
         TyPass::Inout,
         expected,
         target,
-        in bounds
+        in bounds,
     ) {
         Option::Some(method) => method,
         Option::None => return no_evidence(),
     };
     let item = stream_item(in names, in types, actual.result);
-    if item == NONE32
-        || mode_of(inout types, in names, in world, item, in bounds) == TyMode::Linear
-    {
+    if item == NONE32 || mode_of(in types, in names, in world, item, in bounds) == TyMode::Linear {
         return no_evidence();
     }
     if carried.poll != NONE32 {
@@ -2371,7 +2564,7 @@ fn stream_poll_evidence(
         target,
         receiver,
         evidence_scope(carried, span),
-        inout search
+        inout search,
     );
     // Forward the exact verified poll rather than revisiting a nested model.
     Evidence { conf: carried.conf, poll, scope: NONE64 }
@@ -2388,12 +2581,12 @@ fn stream_instance(
     target: u32,
     receiver: u32,
     span: u64,
-    inout search: StreamSearch
+    inout search: StreamSearch,
 ) -> u32 {
     if search.remaining == 0 {
         return NONE32;
     }
-    search.remaining = wrapping_sub(search.remaining, 1);
+    search.remaining = search.remaining -% 1;
     let method = match fn_of(in a, target) {
         Option::Some(method) => method,
         Option::None => return NONE32,
@@ -2401,7 +2594,7 @@ fn stream_instance(
     if method.generic_count == 0 {
         return target;
     }
-    if wrapping_add(p.depth, search.active.len()) >= MAX_MONO_DEPTH {
+    if (p.depth +% search.active.len()) >= MAX_MONO_DEPTH {
         return NONE32;
     }
     let key = wrapping_shl_u64(w(target), SYMBOL_WORD_BITS) | w(receiver);
@@ -2426,7 +2619,7 @@ fn stream_instance(
         target,
         in vars,
         span,
-        inout search
+        inout search,
     );
     let _ = search.active.pop();
     match proof {
@@ -2446,7 +2639,7 @@ fn visit_stream_pact(
     ctx: u32,
     caller: FnR,
     call: TraitCall,
-    in caller_vars: Vars
+    in caller_vars: Vars,
 ) {
     let receiver = substitute(inout types, call.recv, in caller_vars);
     let mut carried = no_evidence();
@@ -2462,7 +2655,7 @@ fn visit_stream_pact(
             caller,
             receiver,
             call,
-            in caller_vars
+            in caller_vars,
         );
         conf_fn(in tr, carried.conf, call.method)
     } else {
@@ -2475,7 +2668,7 @@ fn visit_stream_pact(
     } else {
         let mut search = StreamSearch {
             active: ChunkSeq::new[u64](),
-            remaining: MAX_MONO_INSTANCES
+            remaining: MAX_MONO_INSTANCES,
         };
         stream_instance(
             inout p,
@@ -2488,7 +2681,7 @@ fn visit_stream_pact(
             target,
             receiver,
             evidence_scope(carried, call.s0),
-            inout search
+            inout search,
         )
     };
     push_rename(
@@ -2499,7 +2692,7 @@ fn visit_stream_pact(
         call.site,
         selected,
         first_pass(in a, target),
-        selected != target
+        selected != target,
     );
 }
 
@@ -2510,7 +2703,7 @@ fn carried_stream_evidence(
     ctx: u32,
     call: TraitCall,
     receiver: u32,
-    in vars: Vars
+    in vars: Vars,
 ) -> Evidence {
     let param = types.name(call.recv);
     let application = if call.stream_bound == NONE32 {
@@ -2533,7 +2726,7 @@ fn visit(
     in world: World,
     ctx: u32,
     fsym: u32,
-    in vars: Vars
+    in vars: Vars,
 ) -> Result[Unit, MissingEvidence] {
     let f = match fn_of(in a, fsym) {
         Option::Some(v) => v,
@@ -2544,7 +2737,7 @@ fn visit(
         if cur == 0 {
             break;
         }
-        let ci = wrapping_sub(w(cur), 1);
+        let ci = w(cur) -% 1;
         cur = n32(u64_at(in p.tc_next, ci));
         let c = match r#out.calls.try_get(ci) {
             Option::Some(v) => v,
@@ -2565,7 +2758,7 @@ fn visit(
                 ctx,
                 f,
                 c,
-                in vars
+                in vars,
             );
         } else if c.stub {
             let recv = substitute(inout types, c.recv, in vars);
@@ -2580,7 +2773,7 @@ fn visit(
                     ctx,
                     c,
                     recv,
-                    in vars
+                    in vars,
                 );
                 if carried.poll != NONE32 {
                     let origin = conf_fn(in tr, carried.conf, c.method);
@@ -2592,7 +2785,7 @@ fn visit(
                         c.site,
                         carried.poll,
                         first_pass(in a, origin),
-                        carried.poll != origin
+                        carried.poll != origin,
                     );
                     continue;
                 }
@@ -2613,7 +2806,7 @@ fn visit(
                     in tr.conf_gens,
                     w(cr.g0),
                     w(cr.gn),
-                    inout hv
+                    inout hv,
                 );
                 let evs = match callee_evidence(
                     in p,
@@ -2622,7 +2815,7 @@ fn visit(
                     ctx,
                     target,
                     in hv,
-                    evidence_scope(selected, c.s0)
+                    evidence_scope(selected, c.s0),
                 ) {
                     Result::Ok(evs) => evs,
                     Result::Err(missing) => return Result::Err(missing),
@@ -2635,7 +2828,7 @@ fn visit(
                     in types,
                     target,
                     in hv,
-                    in evs
+                    in evs,
                 );
                 push_rename(inout p, ctx, c.s0, c.s1, c.site, name, first_pass(in a, target), true);
             } else {
@@ -2647,7 +2840,7 @@ fn visit(
                     c.site,
                     target,
                     first_pass(in a, target),
-                    false
+                    false,
                 );
             }
         } else if !needs_instance(in tr, c.target) {
@@ -2659,7 +2852,7 @@ fn visit(
                 c.site,
                 c.target,
                 first_pass(in a, c.target),
-                false
+                false,
             );
         }
     }
@@ -2668,7 +2861,7 @@ fn visit(
         if gcur == 0 {
             break;
         }
-        let gi = wrapping_sub(w(gcur), 1);
+        let gi = w(gcur) -% 1;
         gcur = n32(u64_at(in p.gc_next, gi));
         let g = match r#out.gcalls.try_get(gi) {
             Option::Some(v) => v,
@@ -2684,7 +2877,7 @@ fn visit(
         let mut args = vars_new();
         let mut closed = true;
         for k in 0..g.vn {
-            match r#out.pairs.try_get(wrapping_add(g.v0, k)) {
+            match r#out.pairs.try_get(g.v0 +% k) {
                 Option::Some(pr) => {
                     let t = substitute(inout types, pr.ty, in vars);
                     // A type argument the first check left open (the
@@ -2715,7 +2908,7 @@ fn visit(
             TraitCallSite::Explicit,
             name,
             first_pass(in a, g.callee),
-            true
+            true,
         );
     }
     let mut next_coercion = u32_at(in p.co_head, w(fsym));
@@ -2723,7 +2916,7 @@ fn visit(
         if next_coercion == 0 {
             break;
         }
-        let ci = wrapping_sub(w(next_coercion), 1);
+        let ci = w(next_coercion) -% 1;
         next_coercion = u32_at(in p.co_next, ci);
         let co = match r#out.cos.try_get(ci) {
             Option::Some(v) => v,
@@ -2755,7 +2948,7 @@ fn dyn_vtable(
     inout types: Types,
     object: u32,
     ty: u32,
-    site: u64
+    site: u64,
 ) -> Result[Unit, MissingEvidence] {
     for vi in 0..p.plan.vtabs.len() {
         match p.plan.vtabs.try_get(vi) {
@@ -2777,7 +2970,7 @@ fn dyn_vtable(
     let t = trait_at(in tr, ti);
     let t0 = p.plan.thunks.len();
     for k in 0..w(t.mn) {
-        let m = u32_at(in tr.methods, wrapping_add(w(t.m0), k));
+        let m = u32_at(in tr.methods, w(t.m0) +% k);
         let (generated, conf) = if is_stream_trait(in names, trait_name) {
             let conf = select_conf_application(in tr, inout types, trait_name, inner, m, ty, site);
             (conf_fn(in tr, conf, m), conf)
@@ -2797,7 +2990,7 @@ fn dyn_vtable(
                 in tr.conf_gens,
                 w(cr.g0),
                 w(cr.gn),
-                inout hv
+                inout hv,
             );
             let evs = match callee_evidence(in p, in tr, inout types, 0, generated, in hv, 0) {
                 Result::Ok(evs) => evs,
@@ -2808,7 +3001,7 @@ fn dyn_vtable(
             generated
         };
         let mut buf = ChunkSeq::new[u8]();
-        vtable_stub_text(inout names, trait_name, m, inout buf);
+        vtable_stub_text(in names, trait_name, m, inout buf);
         buf.push(DOLLAR);
         key_segment(in types, in names, ty, inout buf);
         let mut name = names.intern(in buf.as_slice());
@@ -2820,17 +3013,11 @@ fn dyn_vtable(
                 break;
             }
         }
-        p.plan.thunks.push(Thunk {
-            name: name,
-            trait_name: trait_name,
-            method: m,
-            self_ty: ty,
-            application: inner,
-            target: target
-        });
+        p.plan.thunks
+            .push(Thunk { name, trait_name, method: m, self_ty: ty, application: inner, target });
     }
-    let tn = wrapping_sub(p.plan.thunks.len(), t0);
-    p.plan.vtabs.push(VTab { object: object, self_ty: ty, t0: t0, tn: tn });
+    let tn = p.plan.thunks.len() -% t0;
+    p.plan.vtabs.push(VTab { object, self_ty: ty, t0, tn });
     Result::Ok(())
 }
 
@@ -2877,12 +3064,12 @@ pub fn mono_plan(
     in r#out: TraitCalls,
     inout names: Names,
     inout types: Types,
-    in world: World
+    in world: World,
 ) -> Result[MonoPlan, MonoFailure] {
     let mut plan = mono_plan_new();
     plan.active = true;
     let mut p = Planner {
-        plan: plan,
+        plan,
         index: mono_index_new(),
         work: ChunkSeq::new[u32](),
         depths: ChunkSeq::new[u64](),
@@ -2893,13 +3080,13 @@ pub fn mono_plan(
         gc_head: ChunkSeq::new[u32](),
         gc_next: ChunkSeq::new[u64](),
         co_head: ChunkSeq::new[u32](),
-        co_next: ChunkSeq::new[u32]()
+        co_next: ChunkSeq::new[u32](),
     };
     for ci in 0..r#out.calls.len() {
         match r#out.calls.try_get(ci) {
             Option::Some(c) => {
                 p.tc_next.push(widen_u64(u32_at(in p.tc_head, w(c.caller))));
-                set_by_symbol(inout p.tc_head, c.caller, n32(wrapping_add(ci, 1)));
+                set_by_symbol(inout p.tc_head, c.caller, n32(ci +% 1));
             },
             Option::None => p.tc_next.push(0),
         }
@@ -2908,7 +3095,7 @@ pub fn mono_plan(
         match r#out.gcalls.try_get(gi) {
             Option::Some(g) => {
                 p.gc_next.push(widen_u64(u32_at(in p.gc_head, w(g.caller))));
-                set_by_symbol(inout p.gc_head, g.caller, n32(wrapping_add(gi, 1)));
+                set_by_symbol(inout p.gc_head, g.caller, n32(gi +% 1));
             },
             Option::None => p.gc_next.push(0),
         }
@@ -2922,7 +3109,7 @@ pub fn mono_plan(
             break;
         }
         let link = n32(ci);
-        ci = wrapping_sub(ci, 1);
+        ci = ci -% 1;
         if let Option::Some(co) = r#out.cos.try_get(ci) {
             let _ = p.co_next.try_set(ci, u32_at(in p.co_head, w(co.caller)));
             set_by_symbol(inout p.co_head, co.caller, link);
@@ -2951,7 +3138,7 @@ pub fn mono_plan(
             in world,
             0,
             f.name,
-            in empty
+            in empty,
         );
         if let Result::Err(missing) = visited {
             return Result::Err(MonoFailure::MissingBound(missing));
@@ -2967,8 +3154,8 @@ pub fn mono_plan(
         }
         let ctx = u32_at(in p.work, wi);
         p.depth = u64_at(in p.depths, wi);
-        wi = wrapping_add(wi, 1);
-        let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
+        wi = wi +% 1;
+        let inst = inst_at(in p.plan, w(ctx) -% 1);
         let vars = inst_vars(in p.plan, ctx);
         let visited = visit(
             inout p,
@@ -2980,7 +3167,7 @@ pub fn mono_plan(
             in world,
             ctx,
             inst.origin,
-            in vars
+            in vars,
         );
         if let Result::Err(missing) = visited {
             return Result::Err(MonoFailure::MissingBound(missing));
@@ -3003,6 +3190,978 @@ pub fn mono_plan(
     let mut result = done;
     sort_renames(inout result.renames);
     Result::Ok(sink result)
+}
+
+const CANONICAL_BRAND_NAME: Str = "Canonical";
+const CANONICAL_BRAND_PREFIX: Str = "$canonical_";
+const BRANDED_COLLECTION_PREFIX: Str = "$branded_";
+const CACHE_BTREE_NAME: Str = "CacheBTree";
+const FLAT_TABLE_NAME: Str = "FlatTable";
+const ORD_TRAIT_NAME: Str = "Ord";
+const HASH_TRAIT_NAME: Str = "Hash";
+const ASSOC_EQ_NAME: Str = "$assoc_eq";
+const DYN_TYPE_NAME: Str = "dyn";
+const MAX_BRAND_NORM_DEPTH: u64 = 64;
+
+fn base_name_eq(in names: Names, sym: u32, in want: Str) -> bool {
+    if sym == NONE32 {
+        return false;
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    names.write(sym, inout buf);
+    let mut start: u64 = 0;
+    for i in 0..buf.len() {
+        let b = buf.try_get(i).unwrap_or(0);
+        if b == DOLLAR || b == COLON {
+            start = i +% 1;
+        } else if b == 95 && i +% 1 < buf.len() && buf.try_get(i +% 1).unwrap_or(0) == 95 {
+            start = i +% 2;
+        }
+    }
+    let want_bytes = want.as_bytes();
+    if (buf.len() -% start) != want_bytes.len() {
+        return false;
+    }
+    for i in 0..want_bytes.len() {
+        if buf.try_get(start +% i).unwrap_or(0) != want_bytes.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prefixed_sym(inout names: Names, in prefix: Str, sym: u32) -> u32 {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in prefix.as_bytes());
+    names.write(sym, inout buf);
+    names.intern(in buf.as_slice())
+}
+
+fn starts_with_bytes(in names: Names, sym: u32, in prefix: Str) -> bool {
+    if sym == NONE32 {
+        return false;
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    names.write(sym, inout buf);
+    let p = prefix.as_bytes();
+    if buf.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if buf.try_get(i).unwrap_or(0) != p.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn canonical_brand_matches(
+    in names: Names,
+    in types: Types,
+    brand_ty: u32,
+    in trait_base: Str,
+    key_ty: u32,
+) -> bool {
+    let bn = types.node(brand_ty);
+    if bn.kind != TyKind::Named || bn.n < 1 {
+        return false;
+    }
+    if types.arg(brand_ty, 0) != key_ty {
+        return false;
+    }
+    if !starts_with_bytes(in names, bn.name, in CANONICAL_BRAND_PREFIX) {
+        return false;
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    names.write(bn.name, inout buf);
+    let plen = CANONICAL_BRAND_PREFIX.as_bytes().len();
+    let mut start = plen;
+    for i in plen..buf.len() {
+        let b = buf.try_get(i).unwrap_or(0);
+        if b == DOLLAR || b == COLON {
+            start = i +% 1;
+        } else if b == 95 && i +% 1 < buf.len() && buf.try_get(i +% 1).unwrap_or(0) == 95 {
+            start = i +% 2;
+        }
+    }
+    let want = trait_base.as_bytes();
+    if (buf.len() -% start) != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if buf.try_get(start +% i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn saturate_trait_type(
+    in tr: TraitInfo,
+    inout types: Types,
+    trait_name: u32,
+    trait_type: u32,
+) -> u32 {
+    let ti = trait_index(in tr, trait_name);
+    if ti == NONE64 {
+        return trait_type;
+    }
+    let decl = trait_at(in tr, ti);
+    if decl.gn == 0 {
+        return trait_type;
+    }
+    let pos_count = if trait_type == NONE32 {
+        0
+    } else {
+        types.arity(trait_type)
+    };
+    let mut args = ChunkSeq::new[u32]();
+    let mut vars = vars_new();
+    let empty_es = ChunkSeq::new[EffNode]();
+    let empty_ea = ChunkSeq::new[u32]();
+    for k in 0..pos_count {
+        let mut arg = types.arg(trait_type, k);
+        if k < w(decl.gn) {
+            if let Option::Some(gp) = tr.trait_generics.try_get(w(decl.g0) +% k) {
+                if gp.row && types.kind(arg) == TyKind::Named && types.arity(arg) == 0 {
+                    let r = types.mk_row(in empty_es, in empty_ea, types.name(arg) +% 1);
+                    arg = types.row_type(r);
+                }
+                vars.set(gp.name, arg);
+            }
+        }
+        args.push(arg);
+    }
+    if pos_count < w(decl.gn) {
+        let mut all_have_defaults = true;
+        for k in pos_count..w(decl.gn) {
+            if u32_at(in tr.trait_gen_defaults, w(decl.g0) +% k) == NONE32 {
+                all_have_defaults = false;
+                break;
+            }
+        }
+        if all_have_defaults {
+            for k in pos_count..w(decl.gn) {
+                let def_ty = u32_at(in tr.trait_gen_defaults, w(decl.g0) +% k);
+                let inst = substitute(inout types, def_ty, in vars);
+                if let Option::Some(gp) = tr.trait_generics.try_get(w(decl.g0) +% k) {
+                    vars.set(gp.name, inst);
+                }
+                args.push(inst);
+            }
+        }
+    }
+    if args.is_empty() {
+        NONE32
+    } else {
+        types.named(trait_name, in args)
+    }
+}
+
+pub fn saturate_all_trait_defaults(inout tr: TraitInfo, inout types: Types) {
+    if tr.traits.is_empty() {
+        return;
+    }
+    for ci in 0..tr.confs.len() {
+        if let Option::Some(c) = tr.confs.try_get(ci) {
+            let sat = saturate_trait_type(in tr, inout types, c.trait_name, c.trait_type);
+            if sat != c.trait_type {
+                let mut updated = c;
+                updated.trait_type = sat;
+                let _ = tr.confs.try_set(ci, updated);
+            }
+        }
+    }
+    for bi in 0..tr.bounds.len() {
+        if let Option::Some(b) = tr.bounds.try_get(bi) {
+            let sat = saturate_trait_type(in tr, inout types, b.trait_name, b.trait_type);
+            if sat != b.trait_type {
+                let mut updated = b;
+                updated.trait_type = sat;
+                let _ = tr.bounds.try_set(bi, updated);
+            }
+        }
+    }
+}
+
+pub fn ensure_branded_collection_adts(inout names: Names, inout world: World) {
+    let orig_len = world.adts.len();
+    for ai in 0..orig_len {
+        let adt = world.adt(n32(ai));
+        if adt.gn != 2 {
+            continue;
+        }
+        if !base_name_eq(in names, adt.name, in CACHE_BTREE_NAME)
+            && !base_name_eq(in names, adt.name, in FLAT_TABLE_NAME)
+        {
+            continue;
+        }
+        let branded = prefixed_sym(inout names, in BRANDED_COLLECTION_PREFIX, adt.name);
+        if u32_at(in world.by_name, w(branded)) != 0 {
+            continue;
+        }
+        let ga = n32(world.generics.len());
+        for gi in 0..w(adt.gn) {
+            let g = world.generic(w(adt.ga) +% gi);
+            world.generics.push(g);
+        }
+        let m_sym = names.intern(in "$brand_m".as_bytes());
+        world.generics.push(Generic { name: m_sym, bound: TyMode::Copy, row: false });
+        let idx = n32(world.adts.len());
+        world.adts.push(Adt {
+            name: branded,
+            mode: adt.mode,
+            ga,
+            gn: adt.gn +% 1,
+            va: adt.va,
+            vn: adt.vn,
+            is_enum: adt.is_enum,
+            tile: adt.tile,
+            span_zero: true,
+        });
+        set_by_symbol(inout world.by_name, branded, idx +% 1);
+    }
+}
+
+fn find_adt_defaults(in tr: TraitInfo, name: u32) -> Option[AdtDefaultRow] {
+    for i in 0..tr.adt_defaults.len() {
+        if let Option::Some(row) = tr.adt_defaults.try_get(i) {
+            if row.name == name {
+                return Option::Some(row);
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn normalize_brand_type(
+    in tr: TraitInfo,
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    ty: u32,
+) -> u32 {
+    normalize_brand_type_depth(in tr, inout names, inout types, in world, ty, 0)
+}
+
+fn normalize_brand_type_depth(
+    in tr: TraitInfo,
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    ty: u32,
+    depth: u64,
+) -> u32 {
+    if ty == NONE32 || depth >= MAX_BRAND_NORM_DEPTH {
+        return ty;
+    }
+    let node = types.node(ty);
+    let next = depth +% 1;
+    if node.kind == TyKind::Named {
+        if node.n == 2 && names.spells(node.name, in CANONICAL_BRAND_NAME.as_bytes()) {
+            let tr_ty = types.arg(ty, 0);
+            let self_ty = normalize_brand_type_depth(
+                in tr,
+                inout names,
+                inout types,
+                in world,
+                types.arg(ty, 1),
+                next,
+            );
+            let tr_node = types.node(tr_ty);
+            if tr_node.kind == TyKind::Named {
+                let brand_sym = prefixed_sym(inout names, in CANONICAL_BRAND_PREFIX, tr_node.name);
+                let mut new_args = ChunkSeq::new[u32]();
+                new_args.push(self_ty);
+                for j in 0..w(tr_node.n) {
+                    new_args.push(normalize_brand_type_depth(
+                        in tr,
+                        inout names,
+                        inout types,
+                        in world,
+                        types.arg(tr_ty, j),
+                        next,
+                    ));
+                }
+                return types.named(brand_sym, in new_args);
+            }
+            return ty;
+        }
+        if names.spells(node.name, in PROJECTION_TYPE_NAME.as_bytes())
+            || names.spells(node.name, in ASSOC_EQ_NAME.as_bytes())
+            || names.spells(node.name, in DYN_TYPE_NAME.as_bytes())
+        {
+            return ty;
+        }
+        let mut args = ChunkSeq::new[u32]();
+        let mut changed = false;
+        for i in 0..w(node.n) {
+            let a0 = types.arg(ty, i);
+            let a1 = normalize_brand_type_depth(
+                in tr,
+                inout names,
+                inout types,
+                in world,
+                a0,
+                next,
+            );
+            args.push(a1);
+            changed = changed || a1 != a0;
+        }
+        if args.len() == 3
+            && (base_name_eq(in names, node.name, in CACHE_BTREE_NAME)
+                || base_name_eq(in names, node.name, in FLAT_TABLE_NAME))
+        {
+            let is_btree = base_name_eq(in names, node.name, in CACHE_BTREE_NAME);
+            let k_ty = u32_at(in args, 0);
+            let v_ty = u32_at(in args, 1);
+            let m_ty = u32_at(in args, 2);
+            let is_canon = if is_btree {
+                canonical_brand_matches(in names, in types, m_ty, in ORD_TRAIT_NAME, k_ty)
+            } else {
+                canonical_brand_matches(in names, in types, m_ty, in HASH_TRAIT_NAME, k_ty)
+            };
+            if is_canon {
+                let mut two = ChunkSeq::new[u32]();
+                two.push(k_ty);
+                two.push(v_ty);
+                return types.named(node.name, in two);
+            }
+            let branded = prefixed_sym(inout names, in BRANDED_COLLECTION_PREFIX, node.name);
+            return types.named(branded, in args);
+        }
+        if let Option::Some(def_row) = find_adt_defaults(in tr, node.name) {
+            if args.len() < w(def_row.dn) {
+                let mut all_ok = true;
+                for k in args.len()..w(def_row.dn) {
+                    if u32_at(in tr.adt_gen_defaults, w(def_row.d0) +% k) == NONE32 {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    let adt_slot = u32_at(in world.by_name, w(node.name));
+                    if adt_slot != 0 {
+                        let adt = world.adt(adt_slot -% 1);
+                        let mut vars = vars_new();
+                        for k in 0..args.len() {
+                            if k < w(adt.gn) {
+                                vars.set(world.generic(w(adt.ga) +% k).name, u32_at(in args, k));
+                            }
+                        }
+                        for k in args.len()..w(def_row.dn) {
+                            let def_ty = u32_at(in tr.adt_gen_defaults, w(def_row.d0) +% k);
+                            let sub = substitute(inout types, def_ty, in vars);
+                            let norm = normalize_brand_type_depth(
+                                in tr,
+                                inout names,
+                                inout types,
+                                in world,
+                                sub,
+                                next,
+                            );
+                            if k < w(adt.gn) {
+                                vars.set(world.generic(w(adt.ga) +% k).name, norm);
+                            }
+                            args.push(norm);
+                        }
+                        return types.named(node.name, in args);
+                    }
+                }
+            }
+        }
+        return if changed {
+            types.named(node.name, in args)
+        } else {
+            ty
+        };
+    }
+    if node.kind == TyKind::Tuple {
+        let mut args = ChunkSeq::new[u32]();
+        let mut changed = false;
+        for i in 0..w(node.n) {
+            let a0 = types.arg(ty, i);
+            let a1 = normalize_brand_type_depth(
+                in tr,
+                inout names,
+                inout types,
+                in world,
+                a0,
+                next,
+            );
+            args.push(a1);
+            changed = changed || a1 != a0;
+        }
+        return if changed { types.tuple(in args) } else { ty };
+    }
+    if node.kind == TyKind::Fn {
+        let mut args = ChunkSeq::new[u32]();
+        let mut passes = ChunkSeq::new[u8]();
+        let mut changed = false;
+        for i in 0..w(node.n) {
+            let a0 = types.arg(ty, i);
+            let a1 = normalize_brand_type_depth(
+                in tr,
+                inout names,
+                inout types,
+                in world,
+                a0,
+                next,
+            );
+            args.push(a1);
+            passes.push(types.param_pass(ty, i));
+            changed = changed || a1 != a0;
+        }
+        let r1 = normalize_brand_type_depth(
+            in tr,
+            inout names,
+            inout types,
+            in world,
+            node.r,
+            next,
+        );
+        changed = changed || r1 != node.r;
+        return if changed {
+            types.mk_with(
+                node.kind,
+                node.mode,
+                node.name,
+                in args,
+                in passes,
+                r1,
+                node.r2,
+                node.lit,
+            )
+        } else {
+            ty
+        };
+    }
+    ty
+}
+
+fn contains_infer(in types: Types, ty: u32) -> bool {
+    if ty == NONE32 {
+        return true;
+    }
+    let k = types.kind(ty);
+    if k == TyKind::Infer {
+        return true;
+    }
+    if k == TyKind::Named || k == TyKind::Tuple {
+        for i in 0..types.arity(ty) {
+            if contains_infer(in types, types.arg(ty, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_brand_mismatch(
+    in tr: TraitInfo,
+    in names: Names,
+    in types: Types,
+    formal: u32,
+    actual: u32,
+) -> bool {
+    if formal == actual || formal == NONE32 || actual == NONE32 {
+        return false;
+    }
+    if contains_infer(in types, formal) || contains_infer(in types, actual) {
+        return false;
+    }
+    let fn_node = types.node(formal);
+    let ac_node = types.node(actual);
+    if fn_node.kind != TyKind::Named || ac_node.kind != TyKind::Named {
+        return false;
+    }
+    let f_branded = starts_with_bytes(in names, fn_node.name, in BRANDED_COLLECTION_PREFIX);
+    let a_branded = starts_with_bytes(in names, ac_node.name, in BRANDED_COLLECTION_PREFIX);
+    if f_branded != a_branded {
+        let f_coll = base_name_eq(in names, fn_node.name, in CACHE_BTREE_NAME)
+            || base_name_eq(in names, fn_node.name, in FLAT_TABLE_NAME);
+        let a_coll = base_name_eq(in names, ac_node.name, in CACHE_BTREE_NAME)
+            || base_name_eq(in names, ac_node.name, in FLAT_TABLE_NAME);
+        if f_coll && a_coll {
+            return true;
+        }
+    }
+    if fn_node.name == ac_node.name && find_adt_defaults(in tr, fn_node.name).is_some() {
+        return true;
+    }
+    false
+}
+
+fn find_matching_conf_for_infer(
+    in tr: TraitInfo,
+    inout types: Types,
+    trait_name: u32,
+    recv: u32,
+    span: u64,
+) -> u64 {
+    let selected = select_conf_application(
+        in tr,
+        inout types,
+        trait_name,
+        NONE32,
+        NONE32,
+        recv,
+        span,
+    );
+    if selected != NONE64 {
+        return selected;
+    }
+    for pass in 0..2 {
+        let mut rows = trait_cursor(in tr.confs_by_trait, trait_name, tr.confs.len());
+        while let Option::Some(ci) = next_trait_row(in tr.confs_by_trait, inout rows) {
+            let c = conf_at(in tr, ci);
+            let canonical = c.model == NONE32;
+            if canonical != (pass == 0) {
+                continue;
+            }
+            if c.trait_name != trait_name {
+                continue;
+            }
+            if c.gn == 0 {
+                if evidence_matches(in tr, in types, c.self_ty, recv) {
+                    return ci;
+                }
+            } else {
+                let mut cv = vars_new();
+                if bind_type_parameters(
+                    inout types,
+                    c.self_ty,
+                    recv,
+                    in tr.conf_gens,
+                    w(c.g0),
+                    w(c.gn),
+                    inout cv,
+                ) {
+                    return ci;
+                }
+            }
+        }
+    }
+    NONE64
+}
+
+pub fn infer_bound_trait_generics(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    caller: u32,
+    callee: u32,
+    in gnames: ChunkSeq[u32],
+    span: u64,
+    inout vars: Vars,
+) {
+    let mut rows = trait_cursor(in tr.bounds_by_owner, callee, tr.bounds.len());
+    while let Option::Some(bi) = next_trait_row(in tr.bounds_by_owner, inout rows) {
+        let b = match tr.bounds.try_get(bi) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if b.owner != callee {
+            continue;
+        }
+        let recv = vars.get(b.param);
+        if recv == NONE32 || types.kind(recv) == TyKind::Infer {
+            continue;
+        }
+        // First check if `recv` is a generic parameter of `caller` with a matching bound.
+        let mut matched_caller_bound = false;
+        if types.kind(recv) == TyKind::Named && types.arity(recv) == 0 {
+            let recv_sym = types.name(recv);
+            let mut crows = trait_cursor(in tr.bounds_by_owner, caller, tr.bounds.len());
+            while let Option::Some(cbi) = next_trait_row(in tr.bounds_by_owner, inout crows) {
+                let cb = match tr.bounds.try_get(cbi) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                if cb.owner == caller && cb.param == recv_sym && cb.trait_name == b.trait_name {
+                    matched_caller_bound = true;
+                    if b.trait_type != NONE32 && cb.trait_type != NONE32 {
+                        let _ = bind_type_parameters(
+                            inout types,
+                            b.trait_type,
+                            cb.trait_type,
+                            in gnames,
+                            0,
+                            gnames.len(),
+                            inout vars,
+                        );
+                    }
+                    for ai in 0..tr.bound_assocs.len() {
+                        if let Option::Some(ba) = tr.bound_assocs.try_get(ai) {
+                            if ba.owner == callee
+                                && ba.param == b.param
+                                && ba.trait_name == b.trait_name
+                            {
+                                for cai in 0..tr.bound_assocs.len() {
+                                    if let Option::Some(cba) = tr.bound_assocs.try_get(cai) {
+                                        if cba.owner == caller
+                                            && cba.param == recv_sym
+                                            && cba.assoc == ba.assoc
+                                        {
+                                            let _ = bind_type_parameters(
+                                                inout types,
+                                                ba.ty,
+                                                cba.ty,
+                                                in gnames,
+                                                0,
+                                                gnames.len(),
+                                                inout vars,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if matched_caller_bound {
+            continue;
+        }
+        // Concrete receiver: infer from the matching conformance.
+        let ci = find_matching_conf_for_infer(in tr, inout types, b.trait_name, recv, span);
+        if ci == NONE64 {
+            continue;
+        }
+        let c = conf_at(in tr, ci);
+        let mut cv = vars_new();
+        if c.gn > 0 {
+            let _ = bind_type_parameters(
+                inout types,
+                c.self_ty,
+                recv,
+                in tr.conf_gens,
+                w(c.g0),
+                w(c.gn),
+                inout cv,
+            );
+        }
+        if b.trait_type != NONE32 && c.trait_type != NONE32 {
+            let actual_tt = if c.gn > 0 {
+                substitute(inout types, c.trait_type, in cv)
+            } else {
+                c.trait_type
+            };
+            let _ = bind_type_parameters(
+                inout types,
+                b.trait_type,
+                actual_tt,
+                in gnames,
+                0,
+                gnames.len(),
+                inout vars,
+            );
+        }
+        for ai in 0..tr.bound_assocs.len() {
+            if let Option::Some(ba) = tr.bound_assocs.try_get(ai) {
+                if ba.owner == callee && ba.param == b.param && ba.trait_name == b.trait_name {
+                    let actual_assoc = instantiate_associated(
+                        in tr,
+                        in names,
+                        inout types,
+                        ci,
+                        ba.assoc,
+                        recv,
+                        NONE32,
+                    );
+                    if actual_assoc != NONE32 {
+                        let _ = bind_type_parameters(
+                            inout types,
+                            ba.ty,
+                            actual_assoc,
+                            in gnames,
+                            0,
+                            gnames.len(),
+                            inout vars,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_conf_gen(in tr: TraitInfo, g0: u32, gn: u32, sym: u32) -> bool {
+    for i in 0..w(gn) {
+        if u32_at(in tr.conf_gens, w(g0) +% i) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn adt_pkg_of(in tr: TraitInfo, in mod_pkgs: ChunkSeq[u32], sym: u32) -> u32 {
+    for i in 0..tr.adt_origins.len() {
+        if let Option::Some(row) = tr.adt_origins.try_get(i) {
+            if row.name == sym {
+                return u32_at(in mod_pkgs, w(row.mod_idx));
+            }
+        }
+    }
+    NONE32
+}
+
+fn covers_local_type(
+    in tr: TraitInfo,
+    in types: Types,
+    in mod_pkgs: ChunkSeq[u32],
+    impl_pkg: u32,
+    ty: u32,
+    g0: u32,
+    gn: u32,
+) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = types.node(ty);
+    if node.kind == TyKind::Named {
+        if node.n == 0 && is_conf_gen(in tr, g0, gn, node.name) {
+            return false;
+        }
+        let owner_pkg = adt_pkg_of(in tr, in mod_pkgs, node.name);
+        if owner_pkg == impl_pkg {
+            return true;
+        }
+        for i in 0..w(node.n) {
+            let arg = types.arg(ty, i);
+            let anode = types.node(arg);
+            if anode.kind == TyKind::Named
+                && anode.n == 0
+                && is_conf_gen(in tr, g0, gn, anode.name)
+            {
+                return false;
+            }
+            if covers_local_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            let arg = types.arg(ty, i);
+            let anode = types.node(arg);
+            if anode.kind == TyKind::Named
+                && anode.n == 0
+                && is_conf_gen(in tr, g0, gn, anode.name)
+            {
+                return false;
+            }
+            if covers_local_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn types_can_overlap(
+    in tr: TraitInfo,
+    in types: Types,
+    t1: u32,
+    g0_1: u32,
+    gn_1: u32,
+    t2: u32,
+    g0_2: u32,
+    gn_2: u32,
+    inout b1: Vars,
+    inout b2: Vars,
+    depth: u64,
+) -> bool {
+    if depth >= MAX_BRAND_NORM_DEPTH {
+        return true;
+    }
+    let n1 = types.node(t1);
+    let n2 = types.node(t2);
+    if n1.kind == TyKind::Named && n1.n == 0 && is_conf_gen(in tr, g0_1, gn_1, n1.name) {
+        let prev = b1.get(n1.name);
+        if prev != NONE32 {
+            return types_can_overlap(
+                in tr,
+                in types,
+                prev,
+                g0_1,
+                gn_1,
+                t2,
+                g0_2,
+                gn_2,
+                inout b1,
+                inout b2,
+                depth +% 1,
+            );
+        }
+        b1.set(n1.name, t2);
+        return true;
+    }
+    if n2.kind == TyKind::Named && n2.n == 0 && is_conf_gen(in tr, g0_2, gn_2, n2.name) {
+        let prev = b2.get(n2.name);
+        if prev != NONE32 {
+            return types_can_overlap(
+                in tr,
+                in types,
+                t1,
+                g0_1,
+                gn_1,
+                prev,
+                g0_2,
+                gn_2,
+                inout b1,
+                inout b2,
+                depth +% 1,
+            );
+        }
+        b2.set(n2.name, t1);
+        return true;
+    }
+    if t1 == t2 {
+        return true;
+    }
+    if n1.kind != n2.kind || n1.name != n2.name || n1.n != n2.n {
+        return false;
+    }
+    if n1.kind == TyKind::Named || n1.kind == TyKind::Tuple {
+        for i in 0..w(n1.n) {
+            if !types_can_overlap(
+                in tr,
+                in types,
+                types.arg(t1, i),
+                g0_1,
+                gn_1,
+                types.arg(t2, i),
+                g0_2,
+                gn_2,
+                inout b1,
+                inout b2,
+                depth +% 1,
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if n1.kind == TyKind::Row {
+        let r1 = types.row(n1.r2);
+        let r2 = types.row(n2.r2);
+        if r1.tail != 0 || r2.tail != 0 {
+            return true;
+        }
+        return evidence_matches(in tr, in types, t1, t2);
+    }
+    false
+}
+
+pub fn check_coherence_stage2(
+    in tr: TraitInfo,
+    in names: Names,
+    in types: Types,
+    in mod_pkgs: ChunkSeq[u32],
+    generated_pkg: u32,
+    inout err: ChunkSeq[u8],
+) -> bool {
+    let check_orphans = !mod_pkgs.is_empty();
+    for i in 0..tr.confs.len() {
+        let ci = conf_at(in tr, i);
+        if ci.model != NONE32 {
+            continue;
+        }
+        if check_orphans && ci.mod_idx != NONE32 && w(ci.mod_idx) < mod_pkgs.len() {
+            let impl_pkg = u32_at(in mod_pkgs, w(ci.mod_idx));
+            if impl_pkg != generated_pkg {
+                let ti = trait_index(in tr, ci.trait_name);
+                let trait_pkg = if ti != NONE64 {
+                    let tmod = trait_at(in tr, ti).mod_idx;
+                    if tmod != NONE32 && w(tmod) < mod_pkgs.len() {
+                        u32_at(in mod_pkgs, w(tmod))
+                    } else {
+                        NONE32
+                    }
+                } else {
+                    NONE32
+                };
+                if trait_pkg != impl_pkg
+                    && !covers_local_type(
+                        in tr,
+                        in types,
+                        in mod_pkgs,
+                        impl_pkg,
+                        ci.self_ty,
+                        ci.g0,
+                        ci.gn,
+                    )
+                {
+                    err.extend(in "E0605: PACT0101 orphan canonical implementation of ".as_bytes());
+                    names.write(ci.trait_name, inout err);
+                    err.extend(in "; use a named model instead\n".as_bytes());
+                    return false;
+                }
+            }
+        }
+        for j in (i +% 1)..tr.confs.len() {
+            let cj = conf_at(in tr, j);
+            if cj.model != NONE32 || cj.trait_name != ci.trait_name {
+                continue;
+            }
+            if check_orphans
+                && ci.mod_idx != NONE32
+                && cj.mod_idx != NONE32
+                && w(ci.mod_idx) < mod_pkgs.len()
+                && w(cj.mod_idx) < mod_pkgs.len()
+            {
+                let pi = u32_at(in mod_pkgs, w(ci.mod_idx));
+                let pj = u32_at(in mod_pkgs, w(cj.mod_idx));
+                if pi == generated_pkg || pj == generated_pkg {
+                    continue;
+                }
+            }
+            let mut b1 = vars_new();
+            let mut b2 = vars_new();
+            if types_can_overlap(
+                in tr,
+                in types,
+                ci.self_ty,
+                ci.g0,
+                ci.gn,
+                cj.self_ty,
+                cj.g0,
+                cj.gn,
+                inout b1,
+                inout b2,
+                0,
+            ) {
+                let tt_overlap = ci.trait_type == NONE32
+                    || cj.trait_type == NONE32
+                    || types_can_overlap(
+                        in tr,
+                        in types,
+                        ci.trait_type,
+                        ci.g0,
+                        ci.gn,
+                        cj.trait_type,
+                        cj.g0,
+                        cj.gn,
+                        inout b1,
+                        inout b2,
+                        0,
+                    );
+                if tt_overlap {
+                    err.extend(
+                        in "E0605: PACT0102 overlapping canonical implementations of ".as_bytes()
+                    );
+                    names.write(ci.trait_name, inout err);
+                    err.push(10);
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 test {
@@ -3029,7 +4188,7 @@ test {
             cap_count: 0,
             owner: name,
             ext_start: 0,
-            ext_count: 0
+            ext_count: 0,
         });
         set_by_symbol(inout a.fn_by_key, name, n32(a.fns.len()));
     }
@@ -3079,7 +4238,7 @@ test {
                         in plan,
                         if nested { n32(i) } else { 0 },
                         s,
-                        s +% 1
+                        s +% 1,
                     ) else {
                         return false;
                     };
@@ -3087,7 +4246,7 @@ test {
                         in plan,
                         if nested { n32(i) } else { 0 },
                         s +% 1,
-                        s +% 2
+                        s +% 2,
                     ) else {
                         return false;
                     };
@@ -3119,19 +4278,20 @@ test {
         let mut tr = trait_info_new(true);
         for i in 0..4 {
             let key = if i == 1 { 5u32 } else { 1u32 };
-            tr.traits.push(TraitRow { name: key, m0: n32(i), mn: 1, g0: 0, gn: 0 });
+            tr.traits.push(TraitRow { name: key, mod_idx: 0, m0: n32(i), mn: 1, g0: 0, gn: 0 });
             tr.methods.push(2);
             tr.stubs.push(10 +% n32(i));
             tr.bounds.push(BoundRow { owner: key, param: 2, trait_name: key, trait_type: NONE32 });
             tr.confs.push(ConfRow {
                 trait_name: key,
                 trait_type: NONE32,
+                mod_idx: 0,
                 model: NONE32,
                 self_ty: 1,
                 g0: 0,
                 gn: 0,
                 f0: n32(i),
-                fnn: 1
+                fnn: 1,
             });
             tr.cf_method.push(2);
             tr.cf_fn.push(20 +% n32(i));
@@ -3177,7 +4337,7 @@ test {
                 site: TraitCallSite::Explicit,
                 target: n32(i),
                 pass0: 0,
-                inst: true
+                inst: true,
             });
         }
         sort_renames(inout plan.renames);

@@ -1,36 +1,60 @@
-// `vesper build --codegen verified` in Vesper (#1886): the verified code
+// `vesper build --codegen verified` in Vesper: the verified code
 // generator's target, summary and executable, split out of lib.ves so each
-// file stays inside the self-host checker corpus's token limit (#2919).
+// file stays inside the self-host checker corpus's token limit.
 use @vesper/driver-front::host::{HostSession};
-use @vesper/driver::{Options, slot_output, slot_target, slot_linker, has, with_extension};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
-use @vesper-std/fs::{
-    IoError, write_path, remove_file, set_permissions, arch, arch_x86_64, arch_aarch64
-};
-use @vesper/verified-codegen::{compile_bytes};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
-use @vesper/driver-front::{
-    error, error_word, io_error_text, is_failure, pass_failed, print, stdout_stream,
-    step_verified_input, step_with, text, value
+use @vesper-std/fs::{
+    IoError,
+    arch,
+    arch_aarch64,
+    arch_x86_64,
+    remove_file,
+    set_permissions,
+    write_path,
 };
-use super::{link_with, unpack};
+use @vesper/driver::{Options, has, slot_linker, slot_output, slot_target, with_extension};
+use @vesper/driver-front::{
+    error,
+    error_word,
+    io_error_text,
+    is_failure,
+    pass_failed,
+    print,
+    stdout_stream,
+    step_verified_input,
+    step_with,
+    text,
+    value,
+};
+use @vesper/verified-codegen::compile_bytes;
+use self::emit::word_at;
 use self::windows_link::windows_link;
-use self::emit::{word_at};
-// The target words and error text are @vesper/verified-input's (#6558);
+use super::{link_with, unpack};
+// The target words and error text are @vesper/verified-input's;
 // lib.ves reads `starts_with` and `contains` through here.
 pub use @vesper/verified-input::target::{contains, starts_with};
 use @vesper/verified-input::target::{
-    TARGET_ARCH_STRIDE, VERIFIED_AARCH64, VERIFIED_LINUX, VERIFIED_MACOS, VERIFIED_WINDOWS,
-    VERIFIED_X86_64, arch_name, error_message, host_target, os_name, triple_target
+    TARGET_ARCH_STRIDE,
+    VERIFIED_AARCH64,
+    VERIFIED_LINUX,
+    VERIFIED_MACOS,
+    VERIFIED_WINDOWS,
+    VERIFIED_X86_64,
+    arch_name,
+    error_message,
+    host_target,
+    os_name,
+    triple_target,
 };
 
 // The first word of the `VerifiedInput` step's text: the code generator's
-// input follows (`verified_build_input` in
-// crates/vesper-hybrid/src/swap/verified_codegen.rs), or the artifact Rust's
-// code generator built (the swap is off, or the program does not encode).
+// input follows (`verified_build_input`), or the artifact the session's
+// own code generator built (the program does not
+// encode).
 const VERIFIED_PORT_INPUT: u64 = 0;
 const VERIFIED_RUST_BUILT: u64 = 1;
-// The text's header: that word, then (Rust's build) the code size and the
+// The text's header: that word, then (the session's build) the code size and the
 // artifact's byte length.
 const VERIFIED_WORD_BYTES: u64 = 8;
 // The newline byte that ends a summary line.
@@ -68,19 +92,19 @@ fn verified_target(in o: Options, inout message: ChunkSeq[u8]) -> u64 {
     triple_target(in triple.as_slice(), inout message)
 }
 
-// The code generator's `error: <display>\n` summary, reported as Rust's
+// The code generator's `error: <display>\n` summary, reported as
 // `decode_build` and `VerifiedError`'s display print it.
 fn verified_error(in summary: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
     let m = error_message(in summary);
     error(in m.as_slice())
 }
 
-// `<path>: <io error>`, as Rust's build reports a failed write.
+// `<path>: <io error>`, the report of a failed write.
 fn path_failed(in path: Slice[u8], failed: u64) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
     m.extend(in path);
     m.extend(in ": ".as_bytes());
-    let t = io_error_text(wrapping_sub(failed, 2));
+    let t = io_error_text(failed -% 2);
     m.extend(in t.as_slice());
     error(in m.as_slice())
 }
@@ -96,7 +120,7 @@ fn write_bytes_to(in path: Slice[u8], in bytes: Slice[u8]) -> u64 eff [Ffi[StdFs
     }
 }
 
-// Remove `path`, ignoring a failure (the Rust build's `let _ =`).
+// Remove `path`, ignoring a failure.
 fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
     let name = match String::from_utf8(in path) {
         Option::Some(p) => p,
@@ -112,15 +136,13 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
 }
 
 // `--codegen verified`: the target is parsed here, the session checks the
-// program and encodes it (the `verified_codegen` swap's input), and
-// @vesper/verified-codegen builds it (a program the input cannot hold, or
-// the swap off, comes back built by Rust's code generator); the
+// program and encodes it (the verified code generator's input), and
+// @vesper/verified-codegen builds it (a program the input cannot hold
+// comes back built by the session's code generator); the
 // executable is written here, or the Mach-O or COFF object is written and
 // linked (`verified_codegen::build_command`).
-pub fn verified_build(
-    inout s: HostSession,
-    in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[HybridDriver]] {
+pub fn verified_build(inout s: HostSession, in o: Options) -> i64
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut target_error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = verified_target(in o, inout target_error);
     let target_arch = wrapping_u8(target / TARGET_ARCH_STRIDE);
@@ -144,9 +166,9 @@ pub fn verified_build(
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if word_at(in b, 0) == VERIFIED_RUST_BUILT {
         write_u64(inout code, word_at(in b, VERIFIED_WORD_BYTES));
-        let len = word_at(in b, wrapping_mul(2, VERIFIED_WORD_BYTES));
-        let start = wrapping_mul(3, VERIFIED_WORD_BYTES);
-        bytes.extend(in b[start..wrapping_add(start, len)]);
+        let len = word_at(in b, 2 *% VERIFIED_WORD_BYTES);
+        let start = 3 *% VERIFIED_WORD_BYTES;
+        bytes.extend(in b[start..start +% len]);
     } else {
         let start = VERIFIED_WORD_BYTES;
         let words = compile_bytes(in b[start..b.len()]);
@@ -213,7 +235,7 @@ pub fn verified_build(
             in linker.as_slice(),
             in object.as_slice(),
             in path.as_slice(),
-            false
+            false,
         );
         remove_quietly(in object.as_slice());
         if linked == 1 {
@@ -224,7 +246,7 @@ pub fn verified_build(
             m.extend(in "could not invoke linker '".as_bytes());
             m.extend(in linker.as_slice());
             m.extend(in "': ".as_bytes());
-            let t = io_error_text(wrapping_sub(linked, 2));
+            let t = io_error_text(linked -% 2);
             m.extend(in t.as_slice());
             return error(in m.as_slice());
         }

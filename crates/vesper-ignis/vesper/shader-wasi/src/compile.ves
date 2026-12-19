@@ -1,26 +1,35 @@
 //! The DXC component response and the host-side DXIL verification boundary.
 
+use @vesper-std/hash::blake3::{Digest, blake3};
 use @vesper/ignis-shader::cache::{
     ShaderCacheError,
     ShaderCacheKey,
     ShaderLayoutSelection,
-    VerifiedShader,
-    shader_syntax,
     ShaderSyntax,
+    VerifiedShader,
     memoized_shader_cache_key,
-    shader_syntax_hits,
-    shader_query_digest,
     set_shader_diagnostics,
+    shader_query_digest,
+    shader_syntax,
+    shader_syntax_hits,
     verify_shader_for_cache,
 };
-use @vesper/ignis-shader::metadata::WireField;
-use @vesper-std/hash::blake3::{Digest, blake3};
-use super::runtime::{
-    ShaderGuestError, run_shader_component, shader_component_header_valid, shader_input_fits
-};
 use @vesper/ignis-shader::dxc_protocol::{
-    PROTOCOL_VERSION, RESPONSE_OK, RESPONSE_ERROR, MAX_RESPONSE_DIAGNOSTICS, RESPONSE_HEADER_BYTES,
-    encode_dxc_response, dxc_source_start, MAX_REQUEST_BYTES
+    MAX_REQUEST_BYTES,
+    MAX_RESPONSE_DIAGNOSTICS,
+    PROTOCOL_VERSION,
+    RESPONSE_ERROR,
+    RESPONSE_HEADER_BYTES,
+    RESPONSE_OK,
+    dxc_source_start,
+    encode_dxc_response,
+};
+use @vesper/ignis-shader::metadata::WireField;
+use super::runtime::{
+    ShaderGuestError,
+    run_shader_component,
+    shader_component_header_valid,
+    shader_input_fits,
 };
 
 const FIRST_DIGIT: u8 = 48;
@@ -50,13 +59,10 @@ struct DxcOutput {
 
 fn nibble(byte: u8) -> Option[u64] {
     if byte >= FIRST_DIGIT && byte <= LAST_DIGIT {
-        return Option::Some(wrapping_sub(widen_u64(byte), widen_u64(FIRST_DIGIT)));
+        return Option::Some(widen_u64(byte) -% widen_u64(FIRST_DIGIT));
     }
     if byte >= FIRST_HEX_LETTER && byte <= LAST_HEX_LETTER {
-        return Option::Some(wrapping_add(
-            wrapping_sub(widen_u64(byte), widen_u64(FIRST_HEX_LETTER)),
-            HEX_LETTER_VALUE
-        ));
+        return Option::Some((widen_u64(byte) -% widen_u64(FIRST_HEX_LETTER)) +% HEX_LETTER_VALUE);
     }
     Option::None
 }
@@ -67,10 +73,10 @@ fn decode_hex(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
     }
     let mut output = ChunkSeq::new[u8]();
     for i in 0..(bytes.len() / HEX_DIGITS_PER_BYTE) {
-        let start = wrapping_mul(i, HEX_DIGITS_PER_BYTE);
+        let start = i *% HEX_DIGITS_PER_BYTE;
         let high = nibble(bytes.try_get(start)?)?;
-        let low = nibble(bytes.try_get(wrapping_add(start, 1))?)?;
-        output.push(wrapping_u8(wrapping_add(wrapping_mul(high, HEX_RADIX), low)));
+        let low = nibble(bytes.try_get(start +% 1)?)?;
+        output.push(wrapping_u8((high *% HEX_RADIX) +% low));
     }
     Option::Some(output)
 }
@@ -79,9 +85,9 @@ fn diagnostic_end(in bytes: Slice[u8]) -> Option[u64] {
     let mut length = 0;
     for i in 1..RESPONSE_HEADER_BYTES {
         let digit = nibble(bytes.try_get(i)?)?;
-        length = wrapping_add(wrapping_mul(length, HEX_RADIX), digit);
+        length = (length *% HEX_RADIX) +% digit;
     }
-    let end = wrapping_add(RESPONSE_HEADER_BYTES, length);
+    let end = RESPONSE_HEADER_BYTES +% length;
     if length > MAX_RESPONSE_DIAGNOSTICS || end > bytes.len() {
         return Option::None;
     }
@@ -104,8 +110,7 @@ fn decode_response(in response: Slice[u8]) -> Result[DxcOutput, ShaderCompileErr
             Result::Err(ShaderCompileError::CompilationFailed(diagnostics)),
         Option::Some(status) if status == RESPONSE_OK && end < response.len() => {
             match decode_hex(in response[end..response_end]) {
-                Option::Some(dxil) =>
-                    Result::Ok(DxcOutput { dxil: dxil, diagnostics: diagnostics }),
+                Option::Some(dxil) => Result::Ok(DxcOutput { dxil, diagnostics }),
                 Option::None => Result::Err(ShaderCompileError::InvalidResponse),
             }
         },
@@ -122,7 +127,7 @@ pub fn compile_verified_shader(
     shader_kind: u64,
     layout: ShaderLayoutSelection,
     in names: Slice[u8],
-    in fields: Slice[WireField]
+    in fields: Slice[WireField],
 ) -> Result[VerifiedCompilation, ShaderCompileError] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
     let response = match run_shader_component(in component, request, fuel) {
         Result::Ok(bytes) => bytes,
@@ -135,15 +140,14 @@ pub fn compile_verified_shader(
         shader_kind,
         layout,
         in names,
-        in fields
+        in fields,
     )?;
     let DxcOutput { dxil, diagnostics } = output;
     match verify_shader_for_cache(key, sink dxil, shader_kind, layout, in names, in fields) {
         Result::Ok(shader) => {
             let mut shader = shader;
             match set_shader_diagnostics(inout shader, in diagnostics.as_slice()) {
-                Result::Ok(_) =>
-                    Result::Ok(VerifiedCompilation { shader: shader, diagnostics: diagnostics }),
+                Result::Ok(_) => Result::Ok(VerifiedCompilation { shader, diagnostics }),
                 Result::Err(error) => Result::Err(ShaderCompileError::VerificationFailed(error)),
             }
         },
@@ -159,7 +163,7 @@ pub fn shader_component_key(
     shader_kind: u64,
     layout: ShaderLayoutSelection,
     in names: Slice[u8],
-    in fields: Slice[WireField]
+    in fields: Slice[WireField],
 ) -> Result[ShaderCacheKey, ShaderCompileError] {
     if request.len() > MAX_REQUEST_BYTES {
         return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
@@ -170,7 +174,7 @@ pub fn shader_component_key(
 }
 
 pub copy struct CompilerIdentity {
-    digest: Digest
+    digest: Digest,
 }
 
 /// All declarations in one immutable module expansion share this input.
@@ -193,7 +197,7 @@ pub fn shader_request_key(
     shader_kind: u64,
     layout: ShaderLayoutSelection,
     in names: Slice[u8],
-    in fields: Slice[WireField]
+    in fields: Slice[WireField],
 ) -> Result[ShaderCacheKey, ShaderCompileError] {
     if request.len() > MAX_REQUEST_BYTES {
         return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
@@ -210,7 +214,7 @@ pub fn shader_request_key(
         shader_kind,
         layout,
         in names,
-        in fields
+        in fields,
     ) {
         Result::Ok(value) => Result::Ok(value),
         Result::Err(error) => Result::Err(ShaderCompileError::VerificationFailed(error)),
@@ -235,7 +239,7 @@ fn test_shader_query_invalidation() -> bool {
         5,
         layout,
         in "".as_bytes(),
-        in fields.as_slice()
+        in fields.as_slice(),
     ) else {
         return false;
     };
@@ -246,7 +250,7 @@ fn test_shader_query_invalidation() -> bool {
         5,
         layout,
         in "".as_bytes(),
-        in fields.as_slice()
+        in fields.as_slice(),
     ) else {
         return false;
     };
@@ -257,7 +261,7 @@ fn test_shader_query_invalidation() -> bool {
         0,
         layout,
         in "".as_bytes(),
-        in fields.as_slice()
+        in fields.as_slice(),
     ) else {
         return false;
     };
@@ -268,7 +272,7 @@ fn test_shader_query_invalidation() -> bool {
         5,
         layout,
         in "".as_bytes(),
-        in fields.as_slice()
+        in fields.as_slice(),
     ) else {
         return false;
     };
@@ -279,7 +283,7 @@ fn test_shader_query_invalidation() -> bool {
         5,
         layout,
         in "".as_bytes(),
-        in fields.as_slice()
+        in fields.as_slice(),
     ) else {
         return false;
     };

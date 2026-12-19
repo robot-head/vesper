@@ -1,50 +1,52 @@
-// @vesper/check-tensor-types: the checker half of src/tensor_types (shape
-// inference, kinds, dimensions) in Vesper (self-hosting wave SH2, lane 14,
-// #1186). Rust stays the default checker; nothing here replaces Rust code.
+// @vesper/check-tensor-types: the checker half of the tensor types (shape
+// inference, kinds, dimensions) and their elaboration to core syntax.
+// @vesper/check-diagnostics and @vesper/check-lower-input call
+// `elaborate_module` on a parsed module.
 //
-// The entry `check_tensor_types` takes one `in Str` input from
-// tests/self_host_check_tensor_types.rs: the source text, the wire
-// diagnostics and the checked wires of `tensor_types::wire::check` (the
-// Bridge layout checker stays in Rust). It parses the source with
-// @vesper/ast and returns the report text (`pack_text`) the Rust side
-// prints from `tensor_types::active` and `tensor_types::analyze`.
+// The harness entry `check_tensor_types` takes one `in Str` input: the
+// source text, the wire diagnostics and the checked wires of
+// `tensor_types::wire::check`, which the caller supplies. It parses the
+// source with @vesper/ast and returns the report text (`pack_text`) that
+// `report` writes.
 
-use @vesper/ast::{Ast};
-use @vesper/ast::lower::{lower_source};
-use @vesper/check-data::input::{Reader};
-use @vesper/check-data::{pack_text};
-use @vesper/check-data::util::{push_decimal, add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper-std/intern::{symbol_from_id};
-use self::state::{
-    St,
-    st_new,
-    put,
-    put_dim,
-    put_ty,
-    cmp_names,
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::Ast;
+use @vesper/ast::lower::lower_source;
+use @vesper/check-data::pack_text;
+use @vesper/check-data::input::Reader;
+use @vesper/check-data::util::{
+    add,
+    inc,
+    n32,
+    push_decimal,
+    return_vector,
+    take_vector,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
 };
-use self::kinds::{
-    Cx,
-    Ob,
-    cx_new,
-    active,
-    mark_blocks,
-    set32,
-    at32,
-};
-use self::infer::{
-    analyze,
-};
-use self::ast_input::{read_ast};
-use self::elaborate::{elaborate_report};
+use self::state::{St, st_new, put, put_dim, put_ty, cmp_names};
+use self::ast_input::read_ast;
+use self::elaborate::elaborate_report;
 use self::elaborate_ast::{Elaborated, elaborate_ast};
-use self::wire::{check_wires};
+use self::infer::analyze;
+use self::kinds::{Cx, Ob, active, at32, cx_new, mark_blocks, set32};
+use self::wire::check_wires;
 
 use self::codes::{
-    NONE, KD_DIM, KD_DTYPE, OB_EVEN, WIRE_QUANTIZED, WIRE_MISMATCH, PASS_IN, PASS_INOUT, NEWLINE,
-    SPACE
+    KD_DIM,
+    KD_DTYPE,
+    NEWLINE,
+    NONE,
+    OB_EVEN,
+    PASS_IN,
+    PASS_INOUT,
+    SPACE,
+    WIRE_MISMATCH,
+    WIRE_QUANTIZED,
 };
-use self::infer::{put_ob};
+use self::infer::put_ob;
 
 // Input words are 8 bytes; a byte string is padded to a whole word.
 const WORD_BYTES: u64 = 8;
@@ -55,14 +57,10 @@ fn read_bytes(inout reader: Reader, in bytes: Slice[u8], inout r#out: ChunkSeq[u
     let n = reader.word(in bytes);
     let start = reader.pos;
     for i in 0..n {
-        let byte = bytes.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let byte = bytes.try_get(start +% i).unwrap_or(0);
         r#out.push(byte);
     }
-    reader
-        .pos = wrapping_add(
-            start,
-            wrapping_mul(wrapping_add(n, WORD_PAD) / WORD_BYTES, WORD_BYTES)
-        );
+    reader.pos = start +% (((n +% WORD_PAD) / WORD_BYTES) *% WORD_BYTES);
 }
 
 fn put_kind(inout r#out: ChunkSeq[u8], kind: u8) {
@@ -85,12 +83,12 @@ fn sort_names(in state: St, inout names: ChunkSeq[u32]) {
             if j == 0 {
                 break;
             }
-            let prev = u32_at(in names, wrapping_sub(j, 1));
+            let prev = u32_at(in names, j -% 1);
             if cmp_names(in state, prev, name) <= 0 {
                 break;
             }
             let ok = names.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok2 = names.try_set(j, name);
     }
@@ -107,7 +105,7 @@ fn contains(in list: ChunkSeq[u32], value: u32) -> bool {
 
 // The report: `inactive`, or `active` then one `D` line per diagnostic,
 // one `K` line per ADT's kinds and one `S` block per signature (sorted by
-// name, as Rust's `BTreeMap`s iterate).
+// name).
 fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
     put(inout r#out, in "active\n");
     for i in 0.. state.diag_codes.len() {
@@ -126,11 +124,15 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         r#out.push(NEWLINE);
     }
     let mut names = ChunkSeq::new[u32]();
+    names.resize(ctx.adt_kind_rows.len(), NONE);
+    let mut used = 0u64;
     for i in 0..ctx.adt_kind_rows.len() {
         if u32_at(in ctx.adt_kind_rows, i) != NONE {
-            names.push(wrapping_u32(i));
+            let _ = names.try_set(used, wrapping_u32(i));
+            used = used +% 1;
         }
     }
+    names.truncate(used);
     sort_names(in state, inout names);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
@@ -143,18 +145,22 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
                 inout r#out,
                 u8_at(
                     in ctx.adt_kind_values,
-                    wrapping_add(widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row))), k)
-                )
+                    widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row))) +% k,
+                ),
             );
         }
         r#out.push(NEWLINE);
     }
-    let mut sigs = ChunkSeq::new[u32]();
+    let mut sigs = names;
+    sigs.resize(ctx.sig_rows.len(), NONE);
+    used = 0;
     for i in 0..ctx.sig_rows.len() {
         if u32_at(in ctx.sig_rows, i) != NONE {
-            sigs.push(wrapping_u32(i));
+            let _ = sigs.try_set(used, wrapping_u32(i));
+            used = used +% 1;
         }
     }
+    sigs.truncate(used);
     sort_names(in state, inout sigs);
     for i in 0..sigs.len() {
         let name = u32_at(in sigs, i);
@@ -166,19 +172,16 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         for generic_idx in 0..widen_u64(u32_at(in ctx.sig_generic_counts, row)) {
             put(inout r#out, in " G ");
             state.names.write(
-                u32_at(in ctx.sig_generic_names, wrapping_add(generics_start, generic_idx)),
-                inout r#out
+                u32_at(in ctx.sig_generic_names, generics_start +% generic_idx),
+                inout r#out,
             );
             r#out.push(SPACE);
-            put_kind(
-                inout r#out,
-                u8_at(in ctx.sig_generic_kinds, wrapping_add(generics_start, generic_idx))
-            );
+            put_kind(inout r#out, u8_at(in ctx.sig_generic_kinds, generics_start +% generic_idx));
             r#out.push(NEWLINE);
         }
         let params_start = widen_u64(u32_at(in ctx.sig_param_starts, row));
         for param_idx in 0..widen_u64(u32_at(in ctx.sig_param_counts, row)) {
-            let pass = u8_at(in ctx.sig_param_passes, wrapping_add(params_start, param_idx));
+            let pass = u8_at(in ctx.sig_param_passes, params_start +% param_idx);
             if pass == PASS_IN {
                 put(inout r#out, in " P In ");
             } else if pass == PASS_INOUT {
@@ -186,11 +189,7 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
             } else {
                 put(inout r#out, in " P Sink ");
             }
-            put_ty(
-                in state,
-                inout r#out,
-                u32_at(in ctx.sig_param_tys, wrapping_add(params_start, param_idx))
-            );
+            put_ty(in state, inout r#out, u32_at(in ctx.sig_param_tys, params_start +% param_idx));
             r#out.push(NEWLINE);
         }
         put(inout r#out, in " R ");
@@ -205,7 +204,7 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
         }
         let obs_start = widen_u64(u32_at(in ctx.sig_ob_starts, row));
         for k in 0..widen_u64(u32_at(in ctx.sig_ob_counts, row)) {
-            let ob = match ctx.obs.try_get(wrapping_add(obs_start, k)) {
+            let ob = match ctx.obs.try_get(obs_start +% k) {
                 Option::Some(entry) => entry,
                 Option::None => Ob { kind: OB_EVEN, dim: 0, multiple: 0, reason: 0 },
             };
@@ -217,7 +216,7 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
 }
 
 // Interns every AST symbol into the checker's names (`St.ast_names`).
-fn map_names(inout state: St, in ast: Ast) {
+fn map_names(inout state.{ast_names, names}: St, in ast: Ast) {
     for i in 0..ast.names.len() {
         let mut text = String::new();
         let ok = ast.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout text);
@@ -226,55 +225,71 @@ fn map_names(inout state: St, in ast: Ast) {
     }
 }
 
+fn read_wire_diagnostics(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout state.{
+        diag_codes,
+        diag_ends,
+        diag_msg_ends,
+        diag_msg_starts,
+        diag_starts,
+        diag_text,
+        names,
+        vectors.bytes
+    }: St,
+    inout ctx.{wire_msg_ends, wire_msg_starts, wire_status, wire_text}: Cx,
+) {
+    let diag_count = reader.word(in bytes);
+    for _ in 0..diag_count {
+        let code = reader.word(in bytes);
+        let start = reader.word(in bytes);
+        let end = reader.word(in bytes);
+        state.diag_codes.push(wrapping_u32(code));
+        state.diag_starts.push(start);
+        state.diag_ends.push(end);
+        state.diag_msg_starts.push(state.diag_text.len());
+        read_bytes(inout reader, in bytes, inout state.diag_text);
+        state.diag_msg_ends.push(state.diag_text.len());
+    }
+    let wire_count = reader.word(in bytes);
+    let mut name = take_vector[u8](inout state.vectors.bytes);
+    for _ in 0..wire_count {
+        name.clear();
+        read_bytes(inout reader, in bytes, inout name);
+        let wire_name = state.names.intern(in name.as_slice());
+        let has_format = reader.word(in bytes);
+        if has_format == 1 {
+            // The quantized entry carries a message field but never reports it.
+            name.clear();
+            read_bytes(inout reader, in bytes, inout name);
+            set32(inout ctx.wire_status, wire_name, WIRE_QUANTIZED);
+        } else {
+            let row = wrapping_u32(ctx.wire_msg_starts.len());
+            ctx.wire_msg_starts.push(ctx.wire_text.len());
+            read_bytes(inout reader, in bytes, inout ctx.wire_text);
+            ctx.wire_msg_ends.push(ctx.wire_text.len());
+            set32(inout ctx.wire_status, wire_name, row +% WIRE_MISMATCH);
+        }
+    }
+    return_vector[u8](inout state.vectors.bytes, sink name);
+}
+
 fn setup_and_analyze(in input: Str) -> (bool, St, Cx, Ast) {
     let bytes = input.as_bytes();
     let mut reader = Reader { pos: 0 };
     let source_len = reader.word(in bytes);
     let source_start = WORD_BYTES;
-    let lowered = lower_source(in input[source_start..wrapping_add(source_start, source_len)]);
-    reader
-        .pos = wrapping_add(
-            source_start,
-            wrapping_mul(wrapping_add(source_len, WORD_PAD) / WORD_BYTES, WORD_BYTES)
-        );
+    let lowered = lower_source(in input[source_start..(source_start +% source_len)]);
+    reader.pos = source_start +% (((source_len +% WORD_PAD) / WORD_BYTES) *% WORD_BYTES);
     let mut state = st_new();
     map_names(inout state, in lowered.ast);
     let mut ctx = cx_new(inout state);
     if !active(inout state, in lowered.ast) {
         return (false, state, ctx, lowered.ast);
     }
-    let diag_count = reader.word(in bytes);
-    for i in 0..diag_count {
-        let code = reader.word(in bytes);
-        let start = reader.word(in bytes);
-        let end = reader.word(in bytes);
-        let mut message = ChunkSeq::new[u8]();
-        read_bytes(inout reader, in bytes, inout message);
-        state.diag_codes.push(wrapping_u32(code));
-        state.diag_starts.push(start);
-        state.diag_ends.push(end);
-        state.diag_msg_starts.push(state.diag_text.len());
-        state.diag_text.extend(in message.as_slice());
-        state.diag_msg_ends.push(state.diag_text.len());
-    }
-    let wire_count = reader.word(in bytes);
-    for i in 0..wire_count {
-        let mut name = ChunkSeq::new[u8]();
-        read_bytes(inout reader, in bytes, inout name);
-        let wire_name = state.names.intern(in name.as_slice());
-        let has_format = reader.word(in bytes);
-        let mut message = ChunkSeq::new[u8]();
-        read_bytes(inout reader, in bytes, inout message);
-        if has_format == 1 {
-            set32(inout ctx.wire_status, wire_name, WIRE_QUANTIZED);
-        } else {
-            let row = wrapping_u32(ctx.wire_msg_starts.len());
-            ctx.wire_msg_starts.push(ctx.wire_text.len());
-            ctx.wire_text.extend(in message.as_slice());
-            ctx.wire_msg_ends.push(ctx.wire_text.len());
-            set32(inout ctx.wire_status, wire_name, wrapping_add(row, WIRE_MISMATCH));
-        }
-    }
+    read_wire_diagnostics(inout reader, in bytes, inout state, inout ctx);
+
     analyze(inout state, inout ctx, in lowered.ast);
     (true, state, ctx, lowered.ast)
 }
@@ -315,38 +330,8 @@ pub fn check_tensor_types_diags_bytes(in names: Str, in bytes: Slice[u8]) -> Chu
         r#out.push(0);
         return r#out;
     }
-    let diag_count = reader.word(in bytes);
-    for _ in 0..diag_count {
-        let code = reader.word(in bytes);
-        let start = reader.word(in bytes);
-        let end = reader.word(in bytes);
-        let mut message = ChunkSeq::new[u8]();
-        read_bytes(inout reader, in bytes, inout message);
-        state.diag_codes.push(wrapping_u32(code));
-        state.diag_starts.push(start);
-        state.diag_ends.push(end);
-        state.diag_msg_starts.push(state.diag_text.len());
-        state.diag_text.extend(in message.as_slice());
-        state.diag_msg_ends.push(state.diag_text.len());
-    }
-    let wire_count = reader.word(in bytes);
-    for _ in 0..wire_count {
-        let mut name = ChunkSeq::new[u8]();
-        read_bytes(inout reader, in bytes, inout name);
-        let wire_name = state.names.intern(in name.as_slice());
-        let has_format = reader.word(in bytes);
-        let mut message = ChunkSeq::new[u8]();
-        read_bytes(inout reader, in bytes, inout message);
-        if has_format == 1 {
-            set32(inout ctx.wire_status, wire_name, WIRE_QUANTIZED);
-        } else {
-            let row = wrapping_u32(ctx.wire_msg_starts.len());
-            ctx.wire_msg_starts.push(ctx.wire_text.len());
-            ctx.wire_text.extend(in message.as_slice());
-            ctx.wire_msg_ends.push(ctx.wire_text.len());
-            set32(inout ctx.wire_status, wire_name, wrapping_add(row, WIRE_MISMATCH));
-        }
-    }
+    read_wire_diagnostics(inout reader, in bytes, inout state, inout ctx);
+
     analyze(inout state, inout ctx, in ast);
     r#out.push(1);
     let n = state.diag_codes.len();
@@ -357,7 +342,7 @@ pub fn check_tensor_types_diags_bytes(in names: Str, in bytes: Slice[u8]) -> Chu
         r#out.push(u64_at(in state.diag_ends, i));
         let msg_start = u64_at(in state.diag_msg_starts, i);
         let msg_end = u64_at(in state.diag_msg_ends, i);
-        let mut msg_text = ChunkSeq::with_capacity[u8](wrapping_sub(msg_end, msg_start));
+        let mut msg_text = ChunkSeq::with_capacity[u8](msg_end -% msg_start);
         for k in msg_start..msg_end {
             msg_text.push(u8_at(in state.diag_text, k));
         }
@@ -371,18 +356,18 @@ pub fn check_tensor_types_diags_bytes(in names: Str, in bytes: Slice[u8]) -> Chu
 pub enum TensorStage {
     // The module uses no tensor type: it is checked as it is.
     NoTensors,
-    // It uses them, but this port does not carry it through (a diagnostic of the
-    // shape pass, a wire struct or item it does not lay out): Rust elaborates it.
+    // It uses them, but this package does not carry it through (a diagnostic of
+    // the shape pass, a wire struct or item it does not lay out): callers decline it.
     TensorRefused,
-    // The shape pass found diagnostics: they are the whole answer, as in Rust's
-    // `tensor_types::check` (the core checker does not run).
+    // The shape pass found diagnostics: they are the whole answer (the core
+    // checker does not run).
     TensorDiagnosed(TensorDiagnostics),
-    // The lowered module Rust's `check_core` runs on, and where its synthetic
+    // The lowered module the core checker runs on, and where its synthetic
     // spans point.
-    TensorLowered(Elaborated)
+    TensorLowered(Elaborated),
 }
 
-// The shape pass's diagnostics, in Rust's order: one row per index of each
+// The shape pass's diagnostics, in report order: one row per index of each
 // column. A code is the number after `E0` (`E0763` is 763); a message is
 // `text[msg_starts[i]..msg_ends[i]]`.
 pub struct TensorDiagnostics {
@@ -391,10 +376,10 @@ pub struct TensorDiagnostics {
     ends: ChunkSeq[u64],
     msg_starts: ChunkSeq[u64],
     msg_ends: ChunkSeq[u64],
-    text: ChunkSeq[u8]
+    text: ChunkSeq[u8],
 }
 
-// `tensor_types::check` as far as the Vesper chain follows it: the module `a`
+// `tensor_types::check` as far as this package follows it: the module `a`
 // when it uses tensor types and the shape pass has no diagnostic, lowered to core
 // syntax; with diagnostics, those are the answer.
 pub fn elaborate_module(in a: Ast) -> TensorStage {
@@ -406,8 +391,8 @@ pub fn elaborate_module(in a: Ast) -> TensorStage {
     }
     // The parser already lowers constants into const$NAME functions and
     // rewrites their uses. The constants table is for source lookup only.
-    // Like Rust, elaborate the adapters with the other function items.
-    if a.m_uses.len() != 0 || a.type_aliases.len() != 0 {
+    // The adapters are elaborated with the other function items.
+    if !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
         return TensorStage::TensorRefused;
     }
     mark_blocks(in state, inout ctx, in a);
@@ -415,14 +400,14 @@ pub fn elaborate_module(in a: Ast) -> TensorStage {
         return TensorStage::TensorRefused;
     }
     analyze(inout state, inout ctx, in a);
-    if state.diag_codes.len() != 0 {
+    if !state.diag_codes.is_empty() {
         return TensorStage::TensorDiagnosed(TensorDiagnostics {
             codes: replace(inout state.diag_codes, sink ChunkSeq::new[u32]()),
             starts: replace(inout state.diag_starts, sink ChunkSeq::new[u64]()),
             ends: replace(inout state.diag_ends, sink ChunkSeq::new[u64]()),
             msg_starts: replace(inout state.diag_msg_starts, sink ChunkSeq::new[u64]()),
             msg_ends: replace(inout state.diag_msg_ends, sink ChunkSeq::new[u64]()),
-            text: replace(inout state.diag_text, sink ChunkSeq::new[u8]())
+            text: replace(inout state.diag_text, sink ChunkSeq::new[u8]()),
         });
     }
     let lowered = elaborate_ast(in a, in state, in ctx);

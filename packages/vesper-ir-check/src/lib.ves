@@ -1,34 +1,51 @@
-// @vesper/ir-check: `src/ir_check.rs` (state-token evidence and the
+// @vesper/ir-check: the IR check (state-token evidence and the
 // ownership abstract interpretation over Place IR: `validate`, `evidence`,
-// `Flow`) over the @vesper/check-data tables (self-hosting SH2 lane 5,
-// #1177). The census translation (SH1 lane 15, #1130) promoted to a
-// package; it matched Rust on every corpus world and five mutants of each
-// (190,875 diagnostics) at 0.57x of its time.
+// `Flow`) over the @vesper/check-data tables. It reports the ownership and
+// state-token diagnostics of each function's Place IR; the checker
+// pipeline reads them through
+// @vesper/check-lower-input.
 //
 // The IR is decoded into flat tables (instructions, an operand pool, a
 // pattern pool); a dataflow `State` is a set of sorted rows, and the
 // per-block incoming states live in one append-only pool (a `ChunkSeq` of
-// structs that own sequences cannot be indexed in place until element
-// borrows land, SH2 lane 1).
+// structs that own sequences cannot be indexed
+// in place).
 //
 // - `validate_into`: `validate`, the kept (deduplicated) diagnostics.
-// - `ir_check_words`: the hybrid build's entry: the diagnostics as words
-//   (read back by `decode_diagnostics` in tests/common/check_words.rs).
+// - `ir_check_words`: the checker pipeline's entry (used by
+//   @vesper/check-lower-input): the diagnostics as words.
 // - `check_ir_text` / `check_ir_words`: the harness entries
-//   (tests/hybrid_ir_check.rs).
+//   (`check_ir_text` writes one diagnostic per line).
 
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{
-    add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w, stage2_heap_mark,
-    stage2_heap_reset
-};
-use @vesper/check-data::names::{Names, OUT_INITIALIZE};
-use @vesper/check-data::types::{
-    Types, default_type, substitute, vars_new, zero_slots, TyKind, TyMode, TyPass
-};
-use @vesper/check-data::world::{Bounds, Known, World, bounds_new, constructor, field_step, mode_of};
 use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_clone, diags_new};
 use @vesper/check-data::input::{Ctx, Reader, ctx_new, extend_ctx, read_ctx};
+use @vesper/check-data::names::{Names, OUT_INITIALIZE};
+use @vesper/check-data::types::{
+    TyKind,
+    TyMode,
+    TyPass,
+    Types,
+    default_type,
+    substitute,
+    vars_new,
+    zero_slots,
+};
+use @vesper/check-data::util::{
+    add,
+    fold,
+    inc,
+    inc32,
+    n32,
+    push_decimal,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
+use @vesper/check-data::world::{Bounds, Known, World, bounds_new, constructor, field_step, mode_of};
 
 // Constants cannot be imported across modules yet (check-data gap 1); these
 // copies equal check-data's.
@@ -58,7 +75,7 @@ fn sym(in name_map: ChunkSeq[u32], index: u64) -> u32 {
     u32_at(in name_map, index)
 }
 
-// src/ir_check.rs: state-token evidence and the ownership abstract
+// The IR check: state-token evidence and the ownership abstract
 // interpretation over Place IR (`validate`, `evidence`, `Flow`). The IR is
 // decoded into flat tables (instructions, an operand pool, a pattern pool);
 // a dataflow `State` is a set of sorted rows, and the per-block incoming
@@ -85,7 +102,7 @@ pub fn paths_new() -> Paths {
         nodes: ChunkSeq::new[PathNode](),
         hashes: ChunkSeq::new[u64](),
         slots: zero_slots(1024),
-        mask: 1023
+        mask: 1023,
     };
     paths.nodes.push(PathNode { parent: 0, last: 0, len: 0 });
     paths.hashes.push(0);
@@ -104,10 +121,10 @@ impl Paths {
         self.node(path).len
     }
 
-    fn grow(inout self) {
-        let cap = wrapping_mul(add(self.mask, 1), 2);
+    fn grow(inout self.{mask, slots, hashes}) {
+        let cap = add(self.mask, 1) *% 2;
         let mut slots = zero_slots(cap);
-        let mask = wrapping_sub(cap, 1);
+        let mask = cap -% 1;
         for id in 1..self.hashes.len() {
             let mut pos = u64_at(in self.hashes, id) & mask;
             loop {
@@ -139,10 +156,10 @@ impl Paths {
         }
         let id = n32(self.nodes.len());
         let len = inc32(self.len(parent));
-        self.nodes.push(PathNode { parent: parent, last: sym, len: len });
+        self.nodes.push(PathNode { parent, last: sym, len });
         self.hashes.push(hash);
         let ok = self.slots.try_set(pos, id);
-        if wrapping_mul(self.nodes.len(), 2) > self.mask {
+        if (self.nodes.len() *% 2) > self.mask {
             self.grow();
         }
         id
@@ -188,7 +205,7 @@ impl Paths {
         inout names: Names,
         in world: World,
         ty: u32,
-        path: u32
+        path: u32,
     ) -> u32 {
         if path == 0 {
             return ty;
@@ -199,13 +216,13 @@ impl Paths {
             return NONE32;
         }
         let is_index_step = names.size(node.last) > 0 && names.byte(node.last, 0) == 91;
-        field_step(inout types, inout names, in world, base, node.last, is_index_step)
+        field_step(inout types, in names, in world, base, node.last, is_index_step)
     }
 }
 
 // A place is root symbol * 2^32 + path id.
 fn place(root: u32, path: u32) -> u64 {
-    wrapping_add(wrapping_mul(w(root), 4294967296), w(path))
+    (w(root) *% 4294967296) +% w(path)
 }
 
 fn place_root(place: u64) -> u32 {
@@ -220,6 +237,8 @@ fn place_path(place: u64) -> u32 {
 
 const OP_NONE: u8 = 0;
 const OP_READ: u8 = 1;
+// A `Read`'s operands: the root, then its pass.
+const READ_PASS_OFFSET: u64 = 1;
 // The top bit of a read's projection count adds a permission word before
 // each path. Older producers supply one permission for the entire read.
 pub const MIXED_PROJECTIONS: u64 = 9223372036854775808;
@@ -235,7 +254,7 @@ fn read_mode(operand: u64, uniform: u8) -> u8 {
     if mode == 0 {
         uniform
     } else {
-        wrapping_u8(wrapping_sub(mode, 1))
+        wrapping_u8(mode -% 1)
     }
 }
 
@@ -362,7 +381,7 @@ impl Program {
                 tok_out: 0,
                 flags: 0,
                 op: 0,
-                operand_start: 0
+                operand_start: 0,
             },
         }
     }
@@ -380,7 +399,7 @@ impl Program {
                 inst_start: 0,
                 inst_count: 0,
                 term: 4,
-                term_start: 0
+                term_start: 0,
             },
         }
     }
@@ -406,7 +425,7 @@ fn read_path(
     in bytes: Slice[u8],
     in name_map: ChunkSeq[u32],
     inout paths: Paths,
-    base: u32
+    base: u32,
 ) -> u32 {
     let n = reader.word(in bytes);
     let mut path = base;
@@ -424,7 +443,7 @@ fn read_pattern(
     inout reader: Reader,
     in bytes: Slice[u8],
     in name_map: ChunkSeq[u32],
-    inout patterns: ChunkSeq[u64]
+    inout patterns: ChunkSeq[u64],
 ) -> u64 {
     let kind = reader.word(in bytes);
     let s0 = reader.word(in bytes);
@@ -462,7 +481,7 @@ fn read_pattern(
         let qualifier = if qual_word == 0 {
             NONE32
         } else {
-            sym(in name_map, wrapping_sub(qual_word, 1))
+            sym(in name_map, qual_word -% 1)
         };
         let short = sym(in name_map, reader.word(in bytes));
         let n = reader.word(in bytes);
@@ -510,7 +529,7 @@ fn read_permissions(
     inout program.{invalid_projection, operands, paths}: Program,
     base: u32,
     path_count: u64,
-    projected: bool
+    projected: bool,
 ) {
     let mut exclusive = false;
     for i in 0..path_count {
@@ -539,8 +558,8 @@ fn read_op(
     inout reader: Reader,
     in bytes: Slice[u8],
     in name_map: ChunkSeq[u32],
-    inout program: Program,
-    op: u8
+    inout program.{invalid_projection, operands, paths, patterns}: Program,
+    op: u8,
 ) {
     if op == OP_READ {
         let root = sym(in name_map, reader.word(in bytes));
@@ -578,7 +597,7 @@ fn read_op(
                 inout program,
                 base,
                 path_count,
-                projected
+                projected,
             );
         }
     } else if op == OP_BIND {
@@ -629,7 +648,7 @@ pub fn read_program(
     in bytes: Slice[u8],
     in names: Names,
     in name_map: ChunkSeq[u32],
-    in type_map: ChunkSeq[u32]
+    in type_map: ChunkSeq[u32],
 ) -> Program {
     let mut program = Program {
         invalid_projection: false,
@@ -680,20 +699,13 @@ pub fn read_program(
                     inout program,
                     0,
                     count,
-                    true
+                    true,
                 );
             }
             let ty = u32_at(in type_map, reader.word(in bytes));
             let s0 = reader.word(in bytes);
             let s1 = reader.word(in bytes);
-            program.params.push(ParamRow {
-                permissions: permissions,
-                name: name,
-                pass: pass,
-                ty: ty,
-                s0: s0,
-                s1: s1
-            });
+            program.params.push(ParamRow { permissions, name, pass, ty, s0, s1 });
         }
         let bound_start = n32(program.operands.len());
         let bound_count = reader.word(in bytes);
@@ -741,17 +753,8 @@ pub fn read_program(
                 let op = wrapping_u8(reader.word(in bytes));
                 let operand_start = n32(program.operands.len());
                 read_op(inout reader, in bytes, in name_map, inout program, op);
-                program.insts.push(Inst {
-                    dest: dest,
-                    ty: ty,
-                    s0: s0,
-                    s1: s1,
-                    tok_in: tok_in,
-                    tok_out: tok_out,
-                    flags: flags,
-                    op: op,
-                    operand_start: operand_start
-                });
+                program.insts
+                    .push(Inst { dest, ty, s0, s1, tok_in, tok_out, flags, op, operand_start });
             }
             let term = wrapping_u8(reader.word(in bytes));
             let term_start = n32(program.operands.len());
@@ -777,29 +780,29 @@ pub fn read_program(
                 program.operands.push(reader.word(in bytes));
             }
             program.blocks.push(Blk {
-                entry: entry,
-                in_start: in_start,
+                entry,
+                in_start,
                 in_count: n32(in_count),
-                out_tok: out_tok,
+                out_tok,
                 param_start: block_param_start,
                 param_count: n32(block_param_count),
-                inst_start: inst_start,
+                inst_start,
                 inst_count: n32(inst_count),
-                term: term,
-                term_start: term_start
+                term,
+                term_start,
             });
         }
         program.fns.push(FnRow {
-            param_start: param_start,
+            param_start,
             param_count: n32(param_count),
-            bound_start: bound_start,
+            bound_start,
             bound_count: n32(bound_count),
-            capture_start: capture_start,
+            capture_start,
             capture_count: n32(capture_count),
-            value_ty_start: value_ty_start,
+            value_ty_start,
             value_ty_count: n32(value_ty_count),
-            block_start: block_start,
-            block_count: n32(block_count)
+            block_start,
+            block_count: n32(block_count),
         });
     }
     program
@@ -833,17 +836,17 @@ fn e0411(inout diags: Diags, in msg: Str, s0: u64, s1: u64) {
 
 fn sorted_insert(inout sorted: ChunkSeq[u64], value: u64) {
     sorted.push(value);
-    let mut i = wrapping_sub(sorted.len(), 1);
+    let mut i = sorted.len() -% 1;
     loop {
         if i == 0 {
             break;
         }
-        let prev = u64_at(in sorted, wrapping_sub(i, 1));
+        let prev = u64_at(in sorted, i -% 1);
         if prev <= value {
             break;
         }
         let ok = sorted.try_set(i, prev);
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
     }
     let ok = sorted.try_set(i, value);
 }
@@ -855,7 +858,7 @@ fn charge(inout work: u64) -> bool {
     if work == 0 {
         return false;
     }
-    work = wrapping_sub(work, 1);
+    work = work -% 1;
     true
 }
 
@@ -866,7 +869,7 @@ fn charge_name(in names: Names, name: u32, inout text: u64) -> bool {
     if n > MAX_CAUSE_NAME || n > text {
         return false;
     }
-    text = wrapping_sub(text, n);
+    text = text -% n;
     true
 }
 
@@ -878,7 +881,7 @@ fn sorted_contains(in sorted: ChunkSeq[u32], value: u32) -> bool {
         if lo >= hi {
             return false;
         }
-        let mid = wrapping_shr_u64(wrapping_add(lo, hi), 1);
+        let mid = wrapping_shr_u64(lo +% hi, 1);
         let mid_value = u32_at(in sorted, mid);
         if mid_value == value {
             return true;
@@ -898,7 +901,7 @@ fn set_insert(inout set: ChunkSeq[u32], value: u32) -> bool {
         if lo >= hi {
             break;
         }
-        let mid = wrapping_shr_u64(wrapping_add(lo, hi), 1);
+        let mid = wrapping_shr_u64(lo +% hi, 1);
         let mid_value = u32_at(in set, mid);
         if mid_value == value {
             return false;
@@ -910,13 +913,13 @@ fn set_insert(inout set: ChunkSeq[u32], value: u32) -> bool {
         }
     }
     set.push(value);
-    let mut i = wrapping_sub(set.len(), 1);
+    let mut i = set.len() -% 1;
     loop {
         if i <= lo {
             break;
         }
-        let ok = set.try_set(i, u32_at(in set, wrapping_sub(i, 1)));
-        i = wrapping_sub(i, 1);
+        let ok = set.try_set(i, u32_at(in set, i -% 1));
+        i = i -% 1;
     }
     let ok = set.try_set(lo, value);
     true
@@ -929,11 +932,11 @@ const PHI_TOKEN_RADIX: u64 = 4294967296;
 const PHI_UNMATCHED: u64 = 18446744073709551615;
 
 fn phi_edge(source: u64, token: u64) -> u64 {
-    wrapping_add(wrapping_mul(source, PHI_TOKEN_RADIX), token)
+    (source *% PHI_TOKEN_RADIX) +% token
 }
 
 fn phi_at(in program: Program, block: Blk, index: u64) -> u64 {
-    let at = add(w(block.in_start), wrapping_mul(index, PHI_PAIR_WORDS));
+    let at = add(w(block.in_start), index *% PHI_PAIR_WORDS);
     phi_edge(program.op(at), program.op(inc(at)))
 }
 
@@ -943,7 +946,7 @@ fn define_token(inout sparse: ChunkSeq[u32], inout prefix: u64, token: u32) -> b
     let id = w(token);
     if id < prefix {
         false
-    } else if id == prefix && sparse.len() == 0 {
+    } else if id == prefix && sparse.is_empty() {
         prefix = inc(prefix);
         true
     } else {
@@ -972,7 +975,7 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                 value_ty_start: 0,
                 value_ty_count: 0,
                 block_start: 0,
-                block_count: 0
+                block_count: 0,
             },
         };
         defs.clear();
@@ -1004,7 +1007,7 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                                 inout diags,
                                 "instruction uses stale or invalid state-token evidence",
                                 inst.s0,
-                                inst.s1
+                                inst.s1,
                             );
                         }
                         if is_action && !define_token(inout defs, inout prefix, inst.tok_out) {
@@ -1019,7 +1022,7 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                         inout diags,
                         "pure instruction unexpectedly defines state evidence",
                         inst.s0,
-                        inst.s1
+                        inst.s1,
                     );
                 }
             }
@@ -1055,7 +1058,7 @@ pub fn evidence(in program: Program, inout diags: Diags) {
                     in matched,
                     in outgoing,
                     inout successors,
-                    inout diags
+                    inout diags,
                 );
                 break;
             }
@@ -1071,7 +1074,7 @@ fn check_unordered_phis(
     in matched: ChunkSeq[u64],
     in outgoing: ChunkSeq[u32],
     inout successors: ChunkSeq[u32],
-    inout diags: Diags
+    inout diags: Diags,
 ) {
     let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut edge_blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1112,7 +1115,7 @@ fn check_unordered_phis(
     }
 }
 
-// src/ir_check.rs, part 2: the ownership dataflow (`Flow`).
+// The ownership dataflow (`Flow`).
 
 pub copy struct SlotS {
     permissions: u32,
@@ -1153,7 +1156,7 @@ pub fn state_new() -> State {
         slots: ChunkSeq::new[SlotS](),
         moved: ChunkSeq::new[u64](),
         values: ChunkSeq::new[ValS](),
-        loans: ChunkSeq::new[Loan]()
+        loans: ChunkSeq::new[Loan](),
     }
 }
 
@@ -1165,11 +1168,11 @@ const NOVAL: ValS = ValS {
     consumed: false,
     loan_pass: NO_LOAN_PASS,
     loan_start: 0,
-    loan_count: 0
+    loan_count: 0,
 };
 
 fn key(rank: u32, path: u32) -> u64 {
-    wrapping_add(wrapping_mul(w(rank), 4294967296), w(path))
+    (w(rank) *% 4294967296) +% w(path)
 }
 
 impl State {
@@ -1217,7 +1220,7 @@ impl State {
             if lo >= hi {
                 break;
             }
-            let mid = wrapping_shr_u64(wrapping_add(lo, hi), 1);
+            let mid = wrapping_shr_u64(lo +% hi, 1);
             let mid_rank = self.slot_at(mid).rank;
             if mid_rank == rank {
                 return mid;
@@ -1238,7 +1241,7 @@ impl State {
             if lo >= hi {
                 break;
             }
-            let mid = wrapping_shr_u64(wrapping_add(lo, hi), 1);
+            let mid = wrapping_shr_u64(lo +% hi, 1);
             let mid_id = self.val_at(mid).id;
             if mid_id == id {
                 return mid;
@@ -1260,13 +1263,13 @@ impl State {
         } else {
             let pos = found & 9223372036854775807;
             self.slots.push(slot);
-            let mut i = wrapping_sub(self.slots.len(), 1);
+            let mut i = self.slots.len() -% 1;
             loop {
                 if i <= pos {
                     break;
                 }
-                let ok = self.slots.try_set(i, self.slot_at(wrapping_sub(i, 1)));
-                i = wrapping_sub(i, 1);
+                let ok = self.slots.try_set(i, self.slot_at(i -% 1));
+                i = i -% 1;
             }
             let ok = self.slots.try_set(pos, slot);
         }
@@ -1281,19 +1284,19 @@ impl State {
         } else {
             let pos = found & 9223372036854775807;
             self.values.push(val);
-            let mut i = wrapping_sub(self.values.len(), 1);
+            let mut i = self.values.len() -% 1;
             loop {
                 if i <= pos {
                     break;
                 }
-                let ok = self.values.try_set(i, self.val_at(wrapping_sub(i, 1)));
-                i = wrapping_sub(i, 1);
+                let ok = self.values.try_set(i, self.val_at(i -% 1));
+                i = i -% 1;
             }
             let ok = self.values.try_set(pos, val);
         }
     }
 
-    pub fn set_val_at(inout self, i: u64, val: ValS) {
+    pub fn set_val_at(inout self.{values}, i: u64, val: ValS) {
         let ok = self.values.try_set(i, val);
     }
 
@@ -1306,7 +1309,7 @@ impl State {
             if lo >= hi {
                 break;
             }
-            let mid = wrapping_shr_u64(wrapping_add(lo, hi), 1);
+            let mid = wrapping_shr_u64(lo +% hi, 1);
             if u64_at(in self.moved, mid) < first_key {
                 lo = inc(mid);
             } else {
@@ -1345,15 +1348,15 @@ impl State {
         if lo == hi {
             return;
         }
-        let n = wrapping_sub(hi, lo);
+        let n = hi -% lo;
         for i in hi..self.moved.len() {
-            let ok = self.moved.try_set(wrapping_sub(i, n), u64_at(in self.moved, i));
+            let ok = self.moved.try_set(i -% n, u64_at(in self.moved, i));
         }
-        self.moved.truncate(wrapping_sub(self.moved.len(), n));
+        self.moved.truncate(self.moved.len() -% n);
     }
 
     // `moved.retain(|q| !q.starts_with(path))`.
-    pub fn moved_retain_not_under(inout self, in paths: Paths, rank: u32, path: u32) {
+    pub fn moved_retain_not_under(inout self.{moved}, in paths: Paths, rank: u32, path: u32) {
         let mut kept: u64 = 0;
         for i in 0..self.moved.len() {
             let moved_key = u64_at(in self.moved, i);
@@ -1420,7 +1423,7 @@ pub fn pool_new() -> Pool {
         values: ChunkSeq::new[ValS](),
         loans: ChunkSeq::new[Loan](),
         stored_index: ChunkSeq::new[u32](),
-        stored: ChunkSeq::new[Stored]()
+        stored: ChunkSeq::new[Stored](),
     }
 }
 
@@ -1464,7 +1467,7 @@ impl Pool {
         if stored_index == 0 {
             return;
         }
-        let record = match self.stored.try_get(w(wrapping_sub(stored_index, 1))) {
+        let record = match self.stored.try_get(w(stored_index -% 1)) {
             Option::Some(row) => row,
             Option::None => Stored {
                 slot_start: 0,
@@ -1474,11 +1477,10 @@ impl Pool {
                 value_start: 0,
                 value_count: 0,
                 loan_start: 0,
-                loan_count: 0
+                loan_count: 0,
             },
         };
-        state
-            .slots
+        state.slots
             .extend(in self.slots[record.slot_start..add(record.slot_start, record.slot_count)]);
         state.moved.extend(
             in self.moved[record.moved_start..add(record.moved_start, record.moved_count)]
@@ -1486,8 +1488,7 @@ impl Pool {
         state.values.extend(
             in self.values[record.value_start..add(record.value_start, record.value_count)]
         );
-        state
-            .loans
+        state.loans
             .extend(in self.loans[record.loan_start..add(record.loan_start, record.loan_count)]);
     }
 }
@@ -1521,12 +1522,12 @@ pub fn origins_new() -> Origins {
         slot_s1: ChunkSeq::new[u64](),
         slot_is_param: ChunkSeq::new[u8](),
         touched_values: ChunkSeq::new[u32](),
-        touched_slots: ChunkSeq::new[u32]()
+        touched_slots: ChunkSeq::new[u32](),
     }
 }
 
 impl Origins {
-    fn clear(inout self) {
+    fn clear(inout self.{slot_state, touched_slots, touched_values, value_state}) {
         for i in 0..self.touched_values.len() {
             let ok = self.value_state.try_set(w(u32_at(in self.touched_values, i)), 0);
         }
@@ -1537,7 +1538,7 @@ impl Origins {
         self.touched_slots.clear();
     }
 
-    fn ensure_v(inout self, id: u32) {
+    fn ensure_v(inout self.{value_s0, value_s1, value_state}, id: u32) {
         if w(id) >= self.value_state.len() {
             let n = inc(w(id));
             self.value_state.resize(n, 0);
@@ -1546,7 +1547,7 @@ impl Origins {
         }
     }
 
-    fn ensure_s(inout self, rank: u32) {
+    fn ensure_s(inout self.{slot_is_param, slot_s0, slot_s1, slot_state}, rank: u32) {
         if w(rank) >= self.slot_state.len() {
             let n = inc(w(rank));
             self.slot_state.resize(n, 0);
@@ -1556,7 +1557,13 @@ impl Origins {
         }
     }
 
-    fn value(inout self, id: u32, has_span: bool, s0: u64, s1: u64) {
+    fn value(
+        inout self.{touched_values, value_s0, value_s1, value_state},
+        id: u32,
+        has_span: bool,
+        s0: u64,
+        s1: u64,
+    ) {
         self.ensure_v(id);
         let state = u8_at(in self.value_state, w(id));
         if state == 0 {
@@ -1573,7 +1580,13 @@ impl Origins {
         }
     }
 
-    fn slot(inout self, rank: u32, s0: u64, s1: u64, param: bool) {
+    fn slot(
+        inout self.{slot_is_param, slot_s0, slot_s1, slot_state, touched_slots},
+        rank: u32,
+        s0: u64,
+        s1: u64,
+        param: bool,
+    ) {
         self.ensure_s(rank);
         let state = u8_at(in self.slot_state, w(rank));
         if state == 0 {
@@ -1610,12 +1623,15 @@ pub struct Flow {
     reservable: ChunkSeq[u32],
     // The values a `match` terminator inspects (`scrutinees`), sorted.
     scrutinees: ChunkSeq[u32],
-    // The function values `func` calls indirectly (`callees`, #1242), sorted.
+    // The function values `func` calls indirectly (`callees`), sorted.
     callees: ChunkSeq[u32],
     // The element view `try_get` values whose match binds `in`, and those
     // that bind `inout` (`element_views`), sorted.
     views_in: ChunkSeq[u32],
     views_inout: ChunkSeq[u32],
+    // The values read `inout`: a match scrutinee among them lends its place
+    // `inout` to the arms' bindings (`match inout e`, §4.3).
+    inout_reads: ChunkSeq[u32],
     origins: Origins,
     pulse_left: Option[(u64, u64)],
     pulse_right: Option[(u64, u64)],
@@ -1641,6 +1657,7 @@ pub fn flow_new() -> Flow {
         callees: ChunkSeq::new[u32](),
         views_in: ChunkSeq::new[u32](),
         views_inout: ChunkSeq::new[u32](),
+        inout_reads: ChunkSeq::new[u32](),
         origins: origins_new(),
         pulse_left: Option::None,
         pulse_right: Option::None,
@@ -1650,7 +1667,7 @@ pub fn flow_new() -> Flow {
         witness_touched: ChunkSeq::new[u32](),
         diags: diags_new(),
         message: ChunkSeq::new[u8](),
-        modes: ChunkSeq::new[u8]()
+        modes: ChunkSeq::new[u8](),
     }
 }
 
@@ -1667,18 +1684,18 @@ pub copy struct Cause {
 const NOCAUSE: Cause = Cause { kind: 0, id: 0, s0: 0, s1: 0, label: 0 };
 
 fn value_cause(id: u32) -> Cause {
-    Cause { kind: 1, id: id, s0: 0, s1: 0, label: 0 }
+    Cause { kind: 1, id, s0: 0, s1: 0, label: 0 }
 }
 
 fn value_cause_as(id: u32, label: u8) -> Cause {
-    Cause { kind: 1, id: id, s0: 0, s1: 0, label: label }
+    Cause { kind: 1, id, s0: 0, s1: 0, label }
 }
 
 fn slot_cause(rank: u32) -> Cause {
     Cause { kind: 2, id: rank, s0: 0, s1: 0, label: 0 }
 }
 
-fn push_label(inout diags: Diags, label: u8, param: bool) {
+fn push_label(inout diags.{text}: Diags, label: u8, param: bool) {
     if label == 1 {
         diags.text.extend(in "this IR read requests the conflicting access".as_bytes());
     } else if label == 2 {
@@ -1697,7 +1714,13 @@ fn push_label(inout diags: Diags, label: u8, param: bool) {
 }
 
 impl Flow {
-    fn mode(inout self, inout types: Types, in names: Names, in world: World, ty: u32) -> u8 {
+    fn mode(
+        inout self.{modes, bounds},
+        in types: Types,
+        in names: Names,
+        in world: World,
+        ty: u32,
+    ) -> u8 {
         let at = w(ty);
         if at < self.modes.len() {
             let known = u8_at(in self.modes, at);
@@ -1705,7 +1728,7 @@ impl Flow {
                 return known;
             }
         }
-        let mode = mode_of(inout types, in names, in world, ty, in self.bounds);
+        let mode = mode_of(in types, in names, in world, ty, in self.bounds);
         for _ in self.modes.len()..inc(at) {
             self.modes.push(MODE_UNKNOWN);
         }
@@ -1714,7 +1737,7 @@ impl Flow {
     }
 
     // `Flow::error`: E0410 with the message in `self.message`.
-    fn error(inout self, s0: u64, s1: u64) {
+    fn error(inout self.{diags, message}, s0: u64, s1: u64) {
         let code_start = self.diags.open("E0410");
         let msg_start = self.diags.text.len();
         self.diags.text.extend(in self.message.as_slice());
@@ -1729,7 +1752,7 @@ impl Flow {
                     id: 0,
                     s0: u64_at(in self.origins.value_s0, w(cause.id)),
                     s1: u64_at(in self.origins.value_s1, w(cause.id)),
-                    label: cause.label
+                    label: cause.label,
                 };
             }
             return NOCAUSE;
@@ -1745,7 +1768,7 @@ impl Flow {
                     },
                     s0: u64_at(in self.origins.slot_s0, w(cause.id)),
                     s1: u64_at(in self.origins.slot_s1, w(cause.id)),
-                    label: 4
+                    label: 4,
                 };
             }
             return NOCAUSE;
@@ -1773,7 +1796,7 @@ impl Flow {
                 a: label_start,
                 b: self.diags.text.len(),
                 start: first_span.s0,
-                stop: first_span.s1
+                stop: first_span.s1,
             });
             label_count = 1;
         }
@@ -1790,7 +1813,7 @@ impl Flow {
                 a: label_start,
                 b: self.diags.text.len(),
                 start: second_span.s0,
-                stop: second_span.s1
+                stop: second_span.s1,
             });
             label_count = inc32(label_count);
         }
@@ -1799,7 +1822,7 @@ impl Flow {
         } else {
             self.diags.close(code_start, msg_start, "", s0, s1);
         }
-        let last = wrapping_sub(self.diags.rows.len(), 1);
+        let last = self.diags.rows.len() -% 1;
         let row = self.diags.row(last);
         let ok = self.diags.rows.try_set(
             last,
@@ -1812,17 +1835,17 @@ impl Flow {
                 start: row.start,
                 stop: row.stop,
                 ra: rel_start,
-                rn: label_count
-            }
+                rn: label_count,
+            },
         );
     }
 
-    fn say(inout self, in text: Str) {
+    fn say(inout self.{message}, in text: Str) {
         self.message.clear();
         self.message.extend(in text.as_bytes());
     }
 
-    fn say_id(inout self, in prefix: Str, id: u32, in suffix: Str) {
+    fn say_id(inout self.{message}, in prefix: Str, id: u32, in suffix: Str) {
         self.message.clear();
         self.message.extend(in prefix.as_bytes());
         self.message.push(37);
@@ -1830,7 +1853,7 @@ impl Flow {
         self.message.extend(in suffix.as_bytes());
     }
 
-    fn say_name(inout self, in names: Names, in prefix: Str, name: u32, in suffix: Str) {
+    fn say_name(inout self.{message}, in names: Names, in prefix: Str, name: u32, in suffix: Str) {
         self.message.clear();
         self.message.extend(in prefix.as_bytes());
         names.write(name, inout self.message);
@@ -1838,12 +1861,12 @@ impl Flow {
     }
 
     fn say_place(
-        inout self,
+        inout self.{message},
         in names: Names,
         in paths: Paths,
         in prefix: Str,
         place: u64,
-        in suffix: Str
+        in suffix: Str,
     ) {
         self.message.clear();
         self.message.extend(in prefix.as_bytes());
@@ -1852,7 +1875,12 @@ impl Flow {
         self.message.extend(in suffix.as_bytes());
     }
 
-    fn note_consume(inout self, id: u32, s0: u64, s1: u64) {
+    fn note_consume(
+        inout self.{has_witness, witness_s0, witness_s1, witness_touched, origins},
+        id: u32,
+        s0: u64,
+        s1: u64,
+    ) {
         if s0 < s1 && self.origins.has_value(id) {
             if w(id) >= self.has_witness.len() {
                 let n = inc(w(id));
@@ -1869,7 +1897,7 @@ impl Flow {
         }
     }
 
-    fn clear_consumes(inout self) {
+    fn clear_consumes(inout self.{has_witness, witness_touched}) {
         for i in 0..self.witness_touched.len() {
             let ok = self.has_witness.try_set(w(u32_at(in self.witness_touched, i)), 0);
         }
@@ -1879,12 +1907,12 @@ impl Flow {
     pub fn consume(
         inout self,
         inout state: State,
-        inout types: Types,
+        in types: Types,
         in names: Names,
         in world: World,
         id: u32,
         s0: u64,
-        s1: u64
+        s1: u64,
     ) {
         let val_index = state.find_val(id);
         if val_index >= 9223372036854775808 {
@@ -1893,7 +1921,7 @@ impl Flow {
             return;
         }
         let val = state.val_at(val_index);
-        if self.mode(inout types, in names, in world, val.ty) == TyMode::Copy {
+        if self.mode(in types, in names, in world, val.ty) == TyMode::Copy {
             return;
         }
         if !val.owned {
@@ -1903,7 +1931,7 @@ impl Flow {
                 s1,
                 value_cause(id),
                 NOCAUSE,
-                "A borrowed non-copy temporary cannot transfer ownership to an owned value."
+                "A borrowed non-copy temporary cannot transfer ownership to an owned value.",
             );
         }
         if val.consumed {
@@ -1913,7 +1941,7 @@ impl Flow {
                     id: 0,
                     s0: u64_at(in self.witness_s0, w(id)),
                     s1: u64_at(in self.witness_s1, w(id)),
-                    label: 3
+                    label: 3,
                 }
             } else {
                 NOCAUSE
@@ -1924,7 +1952,7 @@ impl Flow {
                 s1,
                 value_cause(id),
                 prior,
-                "A non-copy IR temporary may be consumed only once on an execution path."
+                "A non-copy IR temporary may be consumed only once on an execution path.",
             );
         }
         if val.owned && !val.consumed {
@@ -1939,12 +1967,12 @@ impl Flow {
                 consumed: true,
                 loan_pass: NO_LOAN_PASS,
                 loan_start: 0,
-                loan_count: 0
-            }
+                loan_count: 0,
+            },
         );
     }
 
-    fn release(inout self, inout state: State, id: u32) -> bool {
+    fn release(in self, inout state: State, id: u32) -> bool {
         let val_index = state.find_val(id);
         if val_index >= 9223372036854775808 {
             return false;
@@ -1959,8 +1987,8 @@ impl Flow {
                 consumed: true,
                 loan_pass: NO_LOAN_PASS,
                 loan_start: 0,
-                loan_count: 0
-            }
+                loan_count: 0,
+            },
         );
         true
     }
@@ -1981,7 +2009,7 @@ impl Flow {
             if lo >= hi {
                 return false;
             }
-            let mid = wrapping_shr_u64(wrapping_add(lo, hi), 1);
+            let mid = wrapping_shr_u64(lo +% hi, 1);
             let mid_id = u32_at(in self.reservable, mid);
             if mid_id == id {
                 return true;
@@ -2004,7 +2032,7 @@ impl Flow {
         place: u64,
         pass: u8,
         s0: u64,
-        s1: u64
+        s1: u64,
     ) {
         let root = place_root(place);
         let path = place_path(place);
@@ -2023,7 +2051,7 @@ impl Flow {
                 s1,
                 slot_cause(rank),
                 NOCAUSE,
-                "A moved place cannot be used again until ownership is re-established."
+                "A moved place cannot be used again until ownership is re-established.",
             );
         }
         let found_ty = program.paths.field_type(inout types, inout names, in world, slot.ty, path);
@@ -2032,7 +2060,7 @@ impl Flow {
         } else {
             found_ty
         };
-        let place_mode = self.mode(inout types, in names, in world, ty);
+        let place_mode = self.mode(in types, in names, in world, ty);
         let exclusive = pass == TyPass::Inout
             || (pass == TyPass::Sink && place_mode != TyMode::Copy);
         for vi in 0.. state.values.len() {
@@ -2071,7 +2099,7 @@ impl Flow {
                         s1,
                         value_cause_as(val.id, 1),
                         slot_cause(rank),
-                        "Overlapping access must respect the shared or exclusive permission of each active loan."
+                        "Overlapping access must respect the shared or exclusive permission of each active loan.",
                     );
                 }
             }
@@ -2093,7 +2121,7 @@ impl Flow {
                     in program.paths,
                     "IR access to '",
                     place,
-                    "' exceeds the declared projections"
+                    "' exceeds the declared projections",
                 );
                 self.error(s0, s1);
                 return;
@@ -2106,7 +2134,7 @@ impl Flow {
                 s1,
                 slot_cause(rank),
                 NOCAUSE,
-                "Shared parameters do not grant mutation permission."
+                "Shared parameters do not grant mutation permission.",
             );
         }
         if pass == TyPass::Sink && place_mode != TyMode::Copy {
@@ -2117,17 +2145,17 @@ impl Flow {
                     s1,
                     slot_cause(rank),
                     NOCAUSE,
-                    "Borrowed parameters do not transfer ownership to this function."
+                    "Borrowed parameters do not transfer ownership to this function.",
                 );
             }
-            if path != 0 && self.mode(inout types, in names, in world, slot.ty) == TyMode::Linear {
+            if path != 0 && self.mode(in types, in names, in world, slot.ty) == TyMode::Linear {
                 self.say("IR must destructure a linear aggregate before moving fields");
                 self.caused(
                     s0,
                     s1,
                     slot_cause(rank),
                     NOCAUSE,
-                    "Consume the full linear aggregate through its supported destructuring rules."
+                    "Consume the full linear aggregate through its supported destructuring rules.",
                 );
             }
             state.moved_insert(rank, path);
@@ -2138,17 +2166,17 @@ impl Flow {
     fn activate(
         inout self,
         in state: State,
-        inout types: Types,
+        in types: Types,
         in names: Names,
         known: Known,
         in program: Program,
         args_start: u64,
         s0: u64,
-        s1: u64
+        s1: u64,
     ) {
         let n = program.op(args_start);
         for i in 0..n {
-            let inout_id = n32(program.op(add(args_start, add(2, wrapping_mul(i, 2)))));
+            let inout_id = n32(program.op(add(args_start, add(2, i *% 2))));
             let inout_index = state.find_val(inout_id);
             if inout_index >= 9223372036854775808 {
                 continue;
@@ -2158,8 +2186,8 @@ impl Flow {
                 continue;
             }
             for j in 0..n {
-                let arg_pass = wrapping_u8(program.op(add(args_start, inc(wrapping_mul(j, 2)))));
-                let arg_id = n32(program.op(add(args_start, add(2, wrapping_mul(j, 2)))));
+                let arg_pass = wrapping_u8(program.op(add(args_start, inc(j *% 2))));
+                let arg_id = n32(program.op(add(args_start, add(2, j *% 2))));
                 let arg_index = state.find_val(arg_id);
                 if arg_index >= 9223372036854775808 {
                     continue;
@@ -2184,7 +2212,7 @@ impl Flow {
                             && place_root(inout_loan.location) == place_root(arg_loan.location)
                             && program.paths.overlaps(
                                 place_path(inout_loan.location),
-                                place_path(arg_loan.location)
+                                place_path(arg_loan.location),
                             )
                         {
                             found = arg_loan.location;
@@ -2205,8 +2233,7 @@ impl Flow {
                         }
                         written = true;
                         names.write(place_root(inout_loan.location), inout self.message);
-                        program
-                            .paths
+                        program.paths
                             .write(in names, place_path(inout_loan.location), inout self.message);
                     }
                     self.message.extend(in "' while its argument loan '".as_bytes());
@@ -2218,7 +2245,7 @@ impl Flow {
                         s1,
                         value_cause_as(arg_id, 2),
                         NOCAUSE,
-                        "A reserved inout loan becomes exclusive when its call runs, so no argument of the same call may borrow its place."
+                        "A reserved inout loan becomes exclusive when its call runs, so no argument of the same call may borrow its place.",
                     );
                 }
             }
@@ -2236,7 +2263,7 @@ fn is_scalar_type(in types: Types, known: Known, ty: u32) -> bool {
     node.kind == TyKind::Named && node.n == 0 && known.is_scalar(node.name)
 }
 
-// src/ir_check.rs, part 3: bind, frame, end, the instruction transfer,
+// The transfer functions: bind, frame, end, the instruction transfer,
 // merge, the worklist and `validate`.
 
 impl Flow {
@@ -2250,7 +2277,7 @@ impl Flow {
         pat: u64,
         ty: u32,
         origin: u32,
-        pass: u8
+        pass: u8,
     ) {
         let kind = program.pat(pat);
         let s0 = program.pat(inc(pat));
@@ -2260,13 +2287,13 @@ impl Flow {
             state.put_slot(SlotS {
                 permissions: NONE32,
                 rank: program.rank_of(name),
-                name: name,
-                ty: ty,
-                pass: pass
+                name,
+                ty,
+                pass,
             });
         } else if kind == 0 {
             if pass == TyPass::Sink
-                && self.mode(inout types, in names, in world, ty) == TyMode::Linear
+                && self.mode(in types, in names, in world, ty) == TyMode::Linear
             {
                 self.say("IR wildcard discards a linear value");
                 self.caused(
@@ -2274,7 +2301,7 @@ impl Flow {
                     s1,
                     value_cause(origin),
                     NOCAUSE,
-                    "Linear components must be consumed rather than discarded by a wildcard."
+                    "Linear components must be consumed rather than discarded by a wildcard.",
                 );
             }
         } else if kind == 2 {
@@ -2295,7 +2322,7 @@ impl Flow {
                         child,
                         types.arg(ty, i),
                         origin,
-                        pass
+                        pass,
                     );
                 }
             }
@@ -2313,14 +2340,14 @@ impl Flow {
                 };
                 let n = program.pat(add(pat, 5));
                 for i in 0..n {
-                    let field_name = n32(program.pat(add(add(pat, 6), wrapping_mul(i, 2))));
-                    let child = program.pat(add(add(pat, 7), wrapping_mul(i, 2)));
+                    let field_name = n32(program.pat(add(add(pat, 6), i *% 2)));
+                    let child = program.pat(add(add(pat, 7), i *% 2));
                     let field_index = world.find_field(variant, field_name);
                     if field_index != NONE32 {
                         let field_ty = substitute(
                             inout types,
                             world.field(w(field_index)).ty,
-                            in vars
+                            in vars,
                         );
                         self.bind(
                             inout state,
@@ -2331,7 +2358,7 @@ impl Flow {
                             child,
                             field_ty,
                             origin,
-                            pass
+                            pass,
                         );
                     }
                 }
@@ -2349,15 +2376,15 @@ impl Flow {
     }
 
     fn live_linear_slot(
-        inout self,
+        inout self.{bounds, modes},
         in state: State,
-        inout types: Types,
+        in types: Types,
         in names: Names,
         in world: World,
-        slot: SlotS
+        slot: SlotS,
     ) -> bool {
         slot.pass == TyPass::Sink
-            && self.mode(inout types, in names, in world, slot.ty) == TyMode::Linear
+            && self.mode(in types, in names, in world, slot.ty) == TyMode::Linear
             && !state.moved_has(slot.rank, 0)
     }
 
@@ -2379,16 +2406,16 @@ impl Flow {
     fn frame(
         inout self,
         in state: State,
-        inout types: Types,
+        in types: Types,
         in names: Names,
         in world: World,
         s0: u64,
         s1: u64,
-        end: bool
+        end: bool,
     ) {
         for i in 0.. state.slots.len() {
             let slot = state.slot_at(i);
-            if self.live_linear_slot(in state, inout types, in names, in world, slot)
+            if self.live_linear_slot(in state, in types, in names, in world, slot)
                 && !self.external_has(slot.name)
             {
                 if end {
@@ -2396,28 +2423,28 @@ impl Flow {
                         in names,
                         "linear place '",
                         slot.name,
-                        "' remains live at IR return"
+                        "' remains live at IR return",
                     );
                     self.caused(
                         s0,
                         s1,
                         slot_cause(slot.rank),
                         NOCAUSE,
-                        "Each owned linear place must be consumed on every returning path."
+                        "Each owned linear place must be consumed on every returning path.",
                     );
                 } else {
                     self.say_name(
                         in names,
                         "abortable effect may abandon linear place '",
                         slot.name,
-                        "'"
+                        "'",
                     );
                     self.caused(
                         s0,
                         s1,
                         slot_cause(slot.rank),
                         NOCAUSE,
-                        "An abortable operation must not abandon a live owned linear place."
+                        "An abortable operation must not abandon a live owned linear place.",
                     );
                 }
             }
@@ -2426,7 +2453,7 @@ impl Flow {
             let val = state.val_at(i);
             if val.owned
                 && !val.consumed
-                && self.mode(inout types, in names, in world, val.ty) == TyMode::Linear
+                && self.mode(in types, in names, in world, val.ty) == TyMode::Linear
             {
                 if end {
                     self.say_id("linear temporary ", val.id, " remains live at IR return");
@@ -2435,7 +2462,7 @@ impl Flow {
                         s1,
                         value_cause(val.id),
                         NOCAUSE,
-                        "Each owned linear temporary must be consumed on every returning path."
+                        "Each owned linear temporary must be consumed on every returning path.",
                     );
                 } else if !self.paired_child(val.id, s0, s1) {
                     self.say_id("abortable effect may abandon linear temporary ", val.id, "");
@@ -2444,7 +2471,7 @@ impl Flow {
                         s1,
                         value_cause(val.id),
                         NOCAUSE,
-                        "An abortable operation must not abandon a live owned linear temporary."
+                        "An abortable operation must not abandon a live owned linear temporary.",
                     );
                 }
             }
@@ -2456,20 +2483,20 @@ impl Flow {
     fn args(
         inout self,
         inout state: State,
-        inout types: Types,
+        in types: Types,
         in names: Names,
         in world: World,
         in program: Program,
         args_start: u64,
         s0: u64,
-        s1: u64
+        s1: u64,
     ) {
         let n = program.op(args_start);
         for i in 0..n {
-            let pass = wrapping_u8(program.op(add(args_start, inc(wrapping_mul(i, 2)))));
-            let val_id = n32(program.op(add(args_start, add(2, wrapping_mul(i, 2)))));
+            let pass = wrapping_u8(program.op(add(args_start, inc(i *% 2))));
+            let val_id = n32(program.op(add(args_start, add(2, i *% 2))));
             if pass == TyPass::Sink {
-                self.consume(inout state, inout types, in names, in world, val_id, s0, s1);
+                self.consume(inout state, in types, in names, in world, val_id, s0, s1);
             } else {
                 let released = self.release(inout state, val_id);
             }
@@ -2500,7 +2527,7 @@ impl Flow {
         inout names: Names,
         in world: World,
         in program: Program,
-        inst: Inst
+        inst: Inst,
     ) {
         let known = world.k;
         let operand_start = w(inst.operand_start);
@@ -2522,7 +2549,7 @@ impl Flow {
                 let slot_index = state.find_slot(program.rank_of(root));
                 if slot_index < 9223372036854775808
                     && state.slot_at(slot_index).pass != TyPass::Sink
-                    && self.mode(inout types, in names, in world, inst.ty) != TyMode::Copy
+                    && self.mode(in types, in names, in world, inst.ty) != TyMode::Copy
                 {
                     pass = TyPass::In;
                 }
@@ -2557,18 +2584,17 @@ impl Flow {
                         place(root, path),
                         read_mode(operand, pass),
                         s0,
-                        s1
+                        s1,
                     );
                 }
             }
             if pass != TyPass::Sink {
                 owned = false;
-                // A borrowed scrutinee lends its place to the arms'
-                // bindings, which the checker keeps from conflicting with
-                // any write (§4.3); it takes no value loan.
-                if read_pass != TyPass::Sink
-                    && (read_pass != TyPass::In || !self.scrutinee(inst.dest))
-                {
+                // A borrowed scrutinee (`in`, or `inout` in `match inout e`)
+                // lends its place to the arms' bindings, which the checker
+                // keeps from conflicting with any write (§4.3); it takes no
+                // value loan, so the place is free again once the match ends.
+                if read_pass != TyPass::Sink && !self.scrutinee(inst.dest) {
                     loan_pass = pass;
                     loan_from = add(operand_start, 4);
                     loan_count = path_count;
@@ -2591,10 +2617,12 @@ impl Flow {
                 TyPass::In
             } else if sorted_contains(in self.views_inout, value) {
                 TyPass::Inout
+            } else if borrowed && sorted_contains(in self.inout_reads, value) {
+                TyPass::Inout
             } else if borrowed {
                 TyPass::In
             } else {
-                self.consume(inout state, inout types, in names, in world, value, s0, s1);
+                self.consume(inout state, in types, in names, in world, value, s0, s1);
                 TyPass::Sink
             };
             self.bind(
@@ -2606,7 +2634,7 @@ impl Flow {
                 program.op(inc(operand_start)),
                 ty,
                 value,
-                pass
+                pass,
             );
         } else if inst.op == OP_WRITE {
             let value = n32(program.op(operand_start));
@@ -2614,7 +2642,7 @@ impl Flow {
             let path = n32(program.op(add(operand_start, 2)));
             let write_mode = program.op(add(operand_start, WRITE_MODE_OFFSET));
             let assign = write_mode != 0;
-            self.consume(inout state, inout types, in names, in world, value, s0, s1);
+            self.consume(inout state, in types, in names, in world, value, s0, s1);
             let rank = program.rank_of(root);
             if assign && state.find_slot(rank) < 9223372036854775808 {
                 state.moved_retain_not_under(in program.paths, rank, path);
@@ -2628,7 +2656,7 @@ impl Flow {
                 place(root, path),
                 TyPass::Inout,
                 s0,
-                s1
+                s1,
             );
             let slot_index = state.find_slot(rank);
             if slot_index < 9223372036854775808 {
@@ -2637,7 +2665,7 @@ impl Flow {
                     inout names,
                     in world,
                     state.slot_at(slot_index).ty,
-                    path
+                    path,
                 );
                 let field_ty = if found_ty == NONE32 {
                     types.infer
@@ -2645,7 +2673,7 @@ impl Flow {
                     found_ty
                 };
                 if write_mode != w(OUT_INITIALIZE)
-                    && self.mode(inout types, in names, in world, field_ty) == TyMode::Linear
+                    && self.mode(in types, in names, in world, field_ty) == TyMode::Linear
                 {
                     self.say("IR assignment overwrites a linear obligation");
                     self.caused(
@@ -2653,19 +2681,19 @@ impl Flow {
                         s1,
                         slot_cause(rank),
                         NOCAUSE,
-                        "Overwriting an owned linear obligation would discard it."
+                        "Overwriting an owned linear obligation would discard it.",
                     );
                 }
             }
         } else if inst.op == OP_CONSUME1 {
             self.consume(
                 inout state,
-                inout types,
+                in types,
                 in names,
                 in world,
                 n32(program.op(operand_start)),
                 s0,
-                s1
+                s1,
             );
         } else if inst.op == OP_BINARY {
             let is_cmp = program.op(operand_start) != 0;
@@ -2690,14 +2718,14 @@ impl Flow {
                                 consumed: true,
                                 loan_pass: NO_LOAN_PASS,
                                 loan_start: 0,
-                                loan_count: 0
-                            }
+                                loan_count: 0,
+                            },
                         );
                         done = true;
                     }
                 }
                 if !done {
-                    self.consume(inout state, inout types, in names, in world, val_id, s0, s1);
+                    self.consume(inout state, in types, in names, in world, val_id, s0, s1);
                 }
             }
         } else if inst.op == OP_CONSUME_N {
@@ -2705,12 +2733,12 @@ impl Flow {
             for j in 0..n {
                 self.consume(
                     inout state,
-                    inout types,
+                    in types,
                     in names,
                     in world,
                     n32(program.op(add(inc(operand_start), j))),
                     s0,
-                    s1
+                    s1,
                 );
             }
         } else if inst.op == OP_VECTOR {
@@ -2718,7 +2746,7 @@ impl Flow {
             for j in 0..n {
                 let val_id = n32(program.op(add(inc(operand_start), j)));
                 if !self.release(inout state, val_id) {
-                    self.consume(inout state, inout types, in names, in world, val_id, s0, s1);
+                    self.consume(inout state, in types, in names, in world, val_id, s0, s1);
                 }
             }
         } else if inst.op == OP_SEQ || inst.op == OP_CALL {
@@ -2727,34 +2755,16 @@ impl Flow {
             if inst.op == OP_SEQ && (inst.flags & (F_VIEW_IN | F_VIEW_INOUT)) != 0 {
                 owned = false;
             }
-            self.activate(
-                in state,
-                inout types,
-                in names,
-                known,
-                in program,
-                operand_start,
-                s0,
-                s1
-            );
-            self.args(
-                inout state,
-                inout types,
-                in names,
-                in world,
-                in program,
-                operand_start,
-                s0,
-                s1
-            );
+            self.activate(in state, in types, in names, known, in program, operand_start, s0, s1);
+            self.args(inout state, in types, in names, in world, in program, operand_start, s0, s1);
             if inst.op == OP_CALL && (inst.flags & F_EFFECTFUL) != 0 {
-                self.frame(in state, inout types, in names, in world, s0, s1, false);
+                self.frame(in state, in types, in names, in world, s0, s1, false);
             }
         } else if inst.op == OP_PROJECT {
             let val_id = n32(program.op(operand_start));
             let val_index = state.find_val(val_id);
             if val_index < 9223372036854775808
-                && self.mode(inout types, in names, in world, state.val_at(val_index).ty)
+                && self.mode(in types, in names, in world, state.val_at(val_index).ty)
                     == TyMode::Linear
             {
                 self.say("projection would abandon a temporary linear aggregate");
@@ -2763,28 +2773,28 @@ impl Flow {
                     s1,
                     value_cause(val_id),
                     NOCAUSE,
-                    "A linear aggregate must retain all of its ownership obligations when destructured."
+                    "A linear aggregate must retain all of its ownership obligations when destructured.",
                 );
             }
-            self.consume(inout state, inout types, in names, in world, val_id, s0, s1);
+            self.consume(inout state, in types, in names, in world, val_id, s0, s1);
         } else if inst.op == OP_INDEX {
             self.consume(
                 inout state,
-                inout types,
+                in types,
                 in names,
                 in world,
                 n32(program.op(operand_start)),
                 s0,
-                s1
+                s1,
             );
             self.consume(
                 inout state,
-                inout types,
+                in types,
                 in names,
                 in world,
                 n32(program.op(inc(operand_start))),
                 s0,
-                s1
+                s1,
             );
         } else if inst.op == OP_INDIRECT {
             let callee = n32(program.op(operand_start));
@@ -2810,46 +2820,46 @@ impl Flow {
                         consumed: true,
                         loan_pass: NO_LOAN_PASS,
                         loan_start: 0,
-                        loan_count: 0
-                    }
+                        loan_count: 0,
+                    },
                 );
             } else {
-                self.consume(inout state, inout types, in names, in world, callee, s0, s1);
+                self.consume(inout state, in types, in names, in world, callee, s0, s1);
             }
             self.activate(
                 in state,
-                inout types,
+                in types,
                 in names,
                 known,
                 in program,
                 inc(operand_start),
                 s0,
-                s1
+                s1,
             );
             self.args(
                 inout state,
-                inout types,
+                in types,
                 in names,
                 in world,
                 in program,
                 inc(operand_start),
                 s0,
-                s1
+                s1,
             );
             if effectful {
-                self.frame(in state, inout types, in names, in world, s0, s1, false);
+                self.frame(in state, in types, in names, in world, s0, s1, false);
             }
         } else if inst.op == OP_TRY {
             self.consume(
                 inout state,
-                inout types,
+                in types,
                 in names,
                 in world,
                 n32(program.op(operand_start)),
                 s0,
-                s1
+                s1,
             );
-            self.frame(in state, inout types, in names, in world, s0, s1, false);
+            self.frame(in state, in types, in names, in world, s0, s1, false);
         } else if inst.op == OP_MOVES || inst.op == OP_HANDLE {
             let n = program.op(operand_start);
             for j in 0..n {
@@ -2862,28 +2872,28 @@ impl Flow {
                     program.op(add(inc(operand_start), j)),
                     TyPass::Sink,
                     s0,
-                    s1
+                    s1,
                 );
             }
         }
         if (inst.flags & F_ABORT) != 0 {
-            self.frame(in state, inout types, in names, in world, s0, s1, false);
+            self.frame(in state, in types, in names, in world, s0, s1, false);
         }
         if inst.op == OP_HANDLE {
             let n = program.op(operand_start);
             if program.op(add(inc(operand_start), n)) != 0 {
                 self.consume(
                     inout state,
-                    inout types,
+                    in types,
                     in names,
                     in world,
                     n32(program.op(add(add(operand_start, 2), n))),
                     s0,
-                    s1
+                    s1,
                 );
             }
             if (inst.flags & F_EFFECTFUL) != 0 {
-                self.frame(in state, inout types, in names, in world, s0, s1, false);
+                self.frame(in state, in types, in names, in world, s0, s1, false);
             }
         }
         let ty = if inst.op == OP_BIND || inst.op == OP_WRITE {
@@ -2897,18 +2907,18 @@ impl Flow {
                 let operand = program.op(add(loan_from, j));
                 state.loans.push(Loan {
                     location: place(n32(program.op(operand_start)), n32(operand)),
-                    pass: read_mode(operand, loan_pass)
+                    pass: read_mode(operand, loan_pass),
                 });
             }
         }
         state.put_val(ValS {
             id: inst.dest,
-            ty: ty,
-            owned: owned,
+            ty,
+            owned,
             consumed: false,
-            loan_pass: loan_pass,
-            loan_start: loan_start,
-            loan_count: n32(loan_count)
+            loan_pass,
+            loan_start,
+            loan_count: n32(loan_count),
         });
     }
 
@@ -2920,11 +2930,11 @@ impl Flow {
         inout self,
         inout r#out: State,
         in incoming: State,
-        inout types: Types,
+        in types: Types,
         in names: Names,
         in world: World,
         s0: u64,
-        s1: u64
+        s1: u64,
     ) -> bool {
         let slots = r#out.slots.len();
         let moved = r#out.moved.len();
@@ -2940,47 +2950,47 @@ impl Flow {
                 let old_slot = r#out.slot_at(slot_index);
                 let old_live = self.live_linear_slot(
                     in r#out,
-                    inout types,
+                    in types,
                     in names,
                     in world,
-                    old_slot
+                    old_slot,
                 );
                 let new_live = self.live_linear_slot(
                     in incoming,
-                    inout types,
+                    in types,
                     in names,
                     in world,
-                    slot
+                    slot,
                 );
                 if old_live != new_live {
                     self.say_name(
                         in names,
                         "linear place '",
                         slot.name,
-                        "' has inconsistent ownership at a CFG join"
+                        "' has inconsistent ownership at a CFG join",
                     );
                     self.caused(
                         s0,
                         s1,
                         slot_cause(slot.rank),
                         NOCAUSE,
-                        "Ownership of a linear place must agree on the incoming control-flow edges."
+                        "Ownership of a linear place must agree on the incoming control-flow edges.",
                     );
                 }
             } else {
-                if self.live_linear_slot(in incoming, inout types, in names, in world, slot) {
+                if self.live_linear_slot(in incoming, in types, in names, in world, slot) {
                     self.say_name(
                         in names,
                         "linear place '",
                         slot.name,
-                        "' survives only one CFG edge"
+                        "' survives only one CFG edge",
                     );
                     self.caused(
                         s0,
                         s1,
                         slot_cause(slot.rank),
                         NOCAUSE,
-                        "An owned linear place cannot disappear on another incoming control-flow edge."
+                        "An owned linear place cannot disappear on another incoming control-flow edge.",
                     );
                 }
                 r#out.put_slot(slot);
@@ -3027,19 +3037,19 @@ impl Flow {
                 cursor = inc(cursor);
                 if old_val.owned
                     && old_val.consumed != val.consumed
-                    && self.mode(inout types, in names, in world, old_val.ty) == TyMode::Linear
+                    && self.mode(in types, in names, in world, old_val.ty) == TyMode::Linear
                 {
                     self.say_id(
                         "linear temporary ",
                         val.id,
-                        " has inconsistent ownership at a CFG join"
+                        " has inconsistent ownership at a CFG join",
                     );
                     self.caused(
                         s0,
                         s1,
                         value_cause(val.id),
                         NOCAUSE,
-                        "Ownership of a linear temporary must agree on incoming control-flow edges."
+                        "Ownership of a linear temporary must agree on incoming control-flow edges.",
                     );
                 }
                 let consumed = old_val.consumed || val.consumed;
@@ -3051,7 +3061,7 @@ impl Flow {
                         consumed: true,
                         loan_pass: NO_LOAN_PASS,
                         loan_start: 0,
-                        loan_count: 0
+                        loan_count: 0,
                     });
                 } else {
                     self.merged_values.push(old_val);
@@ -3070,13 +3080,13 @@ impl Flow {
                     owned: val.owned,
                     consumed: val.consumed,
                     loan_pass: val.loan_pass,
-                    loan_start: loan_start,
-                    loan_count: val.loan_count
+                    loan_start,
+                    loan_count: val.loan_count,
                 });
             }
             kept = cursor;
         }
-        if self.merged_values.len() == 0 {
+        if self.merged_values.is_empty() {
             return changed;
         }
         self.merged_values.extend(in r#out.values[kept..r#out.values.len()]);
@@ -3085,13 +3095,18 @@ impl Flow {
         changed
     }
 
-    fn origins_build(inout self, in names: Names, in program: Program, func: FnRow) {
+    fn origins_build(
+        inout self.{origins, pulse_left, pulse_right},
+        in names: Names,
+        in program: Program,
+        func: FnRow,
+    ) {
         self.origins.clear();
         self.pulse_left = Option::None;
         self.pulse_right = Option::None;
         let mut work = MAX_CAUSE_WORK;
         let mut text = MAX_CAUSE_TEXT;
-        // Rust's `try_build` charges one unit of work per parameter, block,
+        // The build charges one unit of work per parameter, block,
         // block parameter, instruction and pattern node, and a name's bytes
         // against the text budget (a name over 1,024 bytes fails at once);
         // at the first exhausted limit it keeps no origins at all.
@@ -3139,15 +3154,15 @@ impl Flow {
                     pending.clear();
                     pending.push(program.op(inc(w(inst.operand_start))));
                     loop {
-                        if pending.len() == 0 || !ok {
+                        if pending.is_empty() || !ok {
                             break;
                         }
                         if !charge(inout work) {
                             ok = false;
                             break;
                         }
-                        let pat_pos = u64_at(in pending, wrapping_sub(pending.len(), 1));
-                        pending.truncate(wrapping_sub(pending.len(), 1));
+                        let pat_pos = u64_at(in pending, pending.len() -% 1);
+                        pending.truncate(pending.len() -% 1);
                         let kind = program.pat(pat_pos);
                         if kind == 1 {
                             let name = n32(program.pat(add(pat_pos, 3)));
@@ -3159,7 +3174,7 @@ impl Flow {
                                 program.rank_of(name),
                                 program.pat(inc(pat_pos)),
                                 program.pat(add(pat_pos, 2)),
-                                false
+                                false,
                             );
                         } else if kind == 2 {
                             let n = program.pat(add(pat_pos, 3));
@@ -3177,9 +3192,7 @@ impl Flow {
                                     ok = false;
                                     break;
                                 }
-                                pending.push(
-                                    program.pat(add(add(pat_pos, 7), wrapping_mul(child_index, 2)))
-                                );
+                                pending.push(program.pat(add(add(pat_pos, 7), child_index *% 2)));
                             }
                         }
                     }
@@ -3201,7 +3214,7 @@ impl Flow {
         inout pool: Pool,
         inout state: State,
         inout edge: State,
-        inout next: State
+        inout next: State,
     ) {
         if func.block_count == 0 {
             return;
@@ -3209,7 +3222,7 @@ impl Flow {
         self.bounds = bounds_new();
         self.modes.clear();
         for i in 0..w(func.bound_count) {
-            let bound_at = add(w(func.bound_start), wrapping_mul(i, 2));
+            let bound_at = add(w(func.bound_start), i *% 2);
             self.bounds.set(n32(program.op(bound_at)), wrapping_u8(program.op(inc(bound_at))));
         }
         self.external.clear();
@@ -3221,6 +3234,7 @@ impl Flow {
         self.scrutinees.clear();
         self.views_in.clear();
         self.views_inout.clear();
+        self.inout_reads.clear();
         self.callees.clear();
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
@@ -3228,7 +3242,7 @@ impl Flow {
                 let n = program.op(w(block.term_start));
                 let added = set_insert(
                     inout self.scrutinees,
-                    n32(program.op(add(inc(w(block.term_start)), n)))
+                    n32(program.op(add(inc(w(block.term_start)), n))),
                 );
             }
             for ii in 0..w(block.inst_count) {
@@ -3239,6 +3253,12 @@ impl Flow {
                     let added = set_insert(inout self.views_inout, inst.dest);
                 }
                 let operand_start = w(inst.operand_start);
+                if inst.op == OP_READ
+                    && wrapping_u8(program.op(add(operand_start, READ_PASS_OFFSET)))
+                        == TyPass::Inout
+                {
+                    let added = set_insert(inout self.inout_reads, inst.dest);
+                }
                 let args_start = if inst.op == OP_INDIRECT {
                     let added = set_insert(inout self.callees, n32(program.op(operand_start)));
                     inc(operand_start)
@@ -3249,12 +3269,10 @@ impl Flow {
                 };
                 let n = program.op(args_start);
                 for j in 0..n {
-                    if wrapping_u8(program.op(add(args_start, inc(wrapping_mul(j, 2)))))
-                        == TyPass::Inout
-                    {
+                    if wrapping_u8(program.op(add(args_start, inc(j *% 2)))) == TyPass::Inout {
                         let added = set_insert(
                             inout self.reservable,
-                            n32(program.op(add(args_start, add(2, wrapping_mul(j, 2)))))
+                            n32(program.op(add(args_start, add(2, j *% 2)))),
                         );
                     }
                 }
@@ -3281,7 +3299,7 @@ impl Flow {
                 rank: program.rank_of(param_row.name),
                 name: param_row.name,
                 ty: param_row.ty,
-                pass: param_row.pass
+                pass: param_row.pass,
             });
         }
         if !terminal_entry {
@@ -3294,10 +3312,8 @@ impl Flow {
         queue.push(0);
         let ok0 = queued.try_set(0, 1);
         let mut visits: u64 = 0;
-        let limit = if wrapping_mul(w(func.block_count), DATAFLOW_VISITS_PER_BLOCK)
-            > MIN_DATAFLOW_VISITS
-        {
-            wrapping_mul(w(func.block_count), DATAFLOW_VISITS_PER_BLOCK)
+        let limit = if (w(func.block_count) *% DATAFLOW_VISITS_PER_BLOCK) > MIN_DATAFLOW_VISITS {
+            w(func.block_count) *% DATAFLOW_VISITS_PER_BLOCK
         } else {
             MIN_DATAFLOW_VISITS
         };
@@ -3340,14 +3356,14 @@ impl Flow {
             if block.term == TERM_RETURN {
                 self.consume(
                     inout state,
-                    inout types,
+                    in types,
                     in names,
                     in world,
                     n32(program.op(term_start)),
                     s0,
-                    s1
+                    s1,
                 );
-                self.frame(in state, inout types, in names, in world, s0, s1, true);
+                self.frame(in state, in types, in names, in world, s0, s1, true);
             }
             targets(in program, block, inout successors);
             for e in 0..successors.len() {
@@ -3362,7 +3378,7 @@ impl Flow {
                         }
                         let arg = n32(program.op(add(add(term_start, 2), j)));
                         let param = n32(program.op(add(w(target_block.param_start), j)));
-                        self.consume(inout edge, inout types, in names, in world, arg, s0, s1);
+                        self.consume(inout edge, in types, in names, in world, arg, s0, s1);
                         edge.put_val(ValS {
                             id: param,
                             ty: param_type(in program, func, param),
@@ -3370,14 +3386,14 @@ impl Flow {
                             consumed: false,
                             loan_pass: NO_LOAN_PASS,
                             loan_start: 0,
-                            loan_count: 0
+                            loan_count: 0,
                         });
                     }
                 }
                 let had = pool.has(w(target));
                 if had {
                     pool.load(w(target), inout next);
-                    if self.merge(inout next, in edge, inout types, in names, in world, s0, s1) {
+                    if self.merge(inout next, in edge, in types, in names, in world, s0, s1) {
                         pool.store(w(target), in next);
                         if u8_at(in queued, w(target)) == 0 {
                             queue.push(target);
@@ -3398,7 +3414,7 @@ impl Flow {
 
 fn param_type(in program: Program, func: FnRow, id: u32) -> u32 {
     for i in 0..w(func.value_ty_count) {
-        let pair_at = add(w(func.value_ty_start), wrapping_mul(i, 2));
+        let pair_at = add(w(func.value_ty_start), i *% 2);
         if n32(program.op(pair_at)) == id {
             return n32(program.op(inc(pair_at)));
         }
@@ -3417,7 +3433,7 @@ pub fn validate_digest(
     inout pool: Pool,
     inout state: State,
     inout edge: State,
-    inout next: State
+    inout next: State,
 ) -> u64 {
     let kept = validate_into(
         inout types,
@@ -3428,7 +3444,7 @@ pub fn validate_digest(
         inout pool,
         inout state,
         inout edge,
-        inout next
+        inout next,
     );
     let mut hash = DIAG_HASH_SEED;
     for i in 0..kept.len() {
@@ -3450,7 +3466,7 @@ pub fn validate_into(
     inout pool: Pool,
     inout state: State,
     inout edge: State,
-    inout next: State
+    inout next: State,
 ) -> ChunkSeq[u64] {
     flow.diags.clear();
     evidence(in program, inout flow.diags);
@@ -3467,7 +3483,7 @@ pub fn validate_into(
                 value_ty_start: 0,
                 value_ty_count: 0,
                 block_start: 0,
-                block_count: 0
+                block_count: 0,
             },
         };
         flow.function(
@@ -3479,7 +3495,7 @@ pub fn validate_into(
             inout pool,
             inout state,
             inout edge,
-            inout next
+            inout next,
         );
     }
     kept_rows(in flow.diags)
@@ -3508,10 +3524,10 @@ fn kept_rows(in diags: Diags) -> ChunkSeq[u64] {
             diags.fold_range(
                 fold(fold(DIAG_HASH_SEED, row.start), row.stop),
                 row.code_a,
-                row.msg_a
+                row.msg_a,
             ),
             row.msg_a,
-            row.msg_b
+            row.msg_b,
         );
         let mut pos = row_key & mask;
         loop {
@@ -3542,22 +3558,22 @@ fn same_key(in diags: Diags, i: u64, j: u64) -> bool {
             first_row.code_a,
             first_row.msg_a,
             second_row.code_a,
-            second_row.msg_a
+            second_row.msg_a,
         )
         && same_range(
             in diags,
             first_row.msg_a,
             first_row.msg_b,
             second_row.msg_a,
-            second_row.msg_b
+            second_row.msg_b,
         )
 }
 
 fn same_range(in diags: Diags, a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
-    if wrapping_sub(a1, a0) != wrapping_sub(b1, b0) {
+    if (a1 -% a0) != (b1 -% b0) {
         return false;
     }
-    for i in 0..wrapping_sub(a1, a0) {
+    for i in 0..(a1 -% a0) {
         if u8_at(in diags.text, add(a0, i)) != u8_at(in diags.text, add(b0, i)) {
             return false;
         }
@@ -3567,12 +3583,12 @@ fn same_range(in diags: Diags, a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
 
 // Bytes `a..b` of `text` after their length, eight per word, little-endian.
 fn put_range(inout r#out: ChunkSeq[u64], in text: ChunkSeq[u8], a: u64, b: u64) {
-    r#out.push(wrapping_sub(b, a));
+    r#out.push(b -% a);
     let mut acc: u64 = 0;
     let mut filled: u32 = 0;
     for i in a..b {
-        acc = acc | wrapping_shl_u64(widen_u64(u8_at(in text, i)), wrapping_mul(filled, 8));
-        filled = wrapping_add(filled, 1);
+        acc = acc | wrapping_shl_u64(widen_u64(u8_at(in text, i)), filled *% 8);
+        filled = filled +% 1;
         if filled == 8 {
             r#out.push(acc);
             acc = 0;
@@ -3640,11 +3656,11 @@ fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (
                 inout pool,
                 inout state,
                 inout edge,
-                inout next
+                inout next,
             );
         }
         fi = inc(fi);
-        if wrapping_sub(stage2_heap_mark(), base) >= FLOW_SCRATCH_BYTES {
+        if (stage2_heap_mark() -% base) >= FLOW_SCRATCH_BYTES {
             break;
         }
     }
@@ -3652,8 +3668,8 @@ fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (
     // overlap. No part of the returned rows points into the flow state.
     let top = stage2_heap_mark();
     let high = diags_clone(in flow.diags);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if top < base || need > wrapping_sub(top, base) {
+    let need = (stage2_heap_mark()) -% top;
+    if top < base || need > (top -% base) {
         return (fi, high);
     }
     stage2_heap_reset(base);
@@ -3664,7 +3680,7 @@ fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (
 pub fn standalone_ir_check(
     inout reader: Reader,
     in input: Slice[u8],
-    inout ctx: Ctx
+    inout ctx: Ctx,
 ) -> ChunkSeq[u64] {
     if stage2_heap_mark() == 0 {
         return ir_check_task(inout reader, in input, inout ctx);
@@ -3684,7 +3700,7 @@ pub fn standalone_ir_check(
     r#out
 }
 
-// The hybrid task: the world and the program; the diagnostics as words.
+// The checker task: the world and the program; the diagnostics as words.
 pub fn ir_check_words(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let mut ctx = read_ctx(inout reader, in input);
@@ -3692,7 +3708,7 @@ pub fn ir_check_words(in input: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // The program part of `ir_check_words` over a context already read, `reader` at
-// the name ranks (the hybrid's encode-once input, SH4 lane 2, #1276).
+// the name ranks (an input encoded once and checked in parts).
 pub fn ir_check_task(inout reader: Reader, in input: Slice[u8], inout ctx: Ctx) -> ChunkSeq[u64] {
     let program = read_program(inout reader, in input, in ctx.names, in ctx.nmap, in ctx.tmap);
     let mut flow = flow_new();
@@ -3709,15 +3725,15 @@ pub fn ir_check_task(inout reader: Reader, in input: Slice[u8], inout ctx: Ctx) 
         inout pool,
         inout state,
         inout edge,
-        inout next
+        inout next,
     );
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_diags(in flow.diags, in kept, inout r#out);
     r#out
 }
 
-// One part of an input that arrives in parts (self-hosting SH4 lane 2,
-// #1276): `extend_ctx` adds the part's names, types, ADTs and effects to
+// One part of an input that arrives in parts: `extend_ctx` adds the
+// part's names, types, ADTs and effects to
 // `ctx`, then the IR check of the part's program, as `ir_check_words` writes
 // it.
 pub fn ir_check_part(inout ctx: Ctx, in part: Slice[u8]) -> ChunkSeq[u64] {
@@ -3726,7 +3742,7 @@ pub fn ir_check_part(inout ctx: Ctx, in part: Slice[u8]) -> ChunkSeq[u64] {
     ir_check_task(inout reader, in part, inout ctx)
 }
 
-// The harness entry of `ir_check_part` (tests/self_host_swap_inputs.rs): a
+// The harness entry of `ir_check_part`: a
 // count, then each part as a byte length and its bytes padded to words;
 // returns each part's answer as a word count and the words.
 pub fn check_ir_parts(in input: Str) -> ChunkSeq[u64] {
@@ -3738,16 +3754,12 @@ pub fn check_ir_parts(in input: Str) -> ChunkSeq[u64] {
     for i in 0..n {
         let len = reader.word(in bytes);
         let start = reader.pos;
-        let answer = ir_check_part(inout ctx, in bytes[start..wrapping_add(start, len)]);
+        let answer = ir_check_part(inout ctx, in bytes[start..(start +% len)]);
         r#out.push(answer.len());
         for j in 0..answer.len() {
             r#out.push(u64_at(in answer, j));
         }
-        reader
-            .pos = wrapping_add(
-                start,
-                wrapping_shl_u64(wrapping_shr_u64(wrapping_add(len, 7), 3), 3)
-            );
+        reader.pos = start +% wrapping_shl_u64(wrapping_shr_u64(len +% 7, 3), 3);
     }
     r#out
 }
@@ -3763,8 +3775,8 @@ fn put_text(inout r#out: ChunkSeq[u8], in text: ChunkSeq[u8], a: u64, b: u64) {
     }
 }
 
-// The diagnostics as text, one line each, the format of `rust_text` in
-// tests/hybrid_ir_check.rs: `code start-end message`, then each related
+// The diagnostics as text, one line each:
+// `code start-end message`, then each related
 // label as ` [start-end message]`, then ` help: text` when there is help.
 pub fn check_ir_text(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
@@ -3785,7 +3797,7 @@ pub fn check_ir_text(in input: Str) -> ChunkSeq[u64] {
         inout pool,
         inout state,
         inout edge,
-        inout next
+        inout next,
     );
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..kept.len() {

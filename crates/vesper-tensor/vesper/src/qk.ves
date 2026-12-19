@@ -3,8 +3,8 @@
 // `quantize_row_q4_K_ref`, `make_qkx2_quants` and `dequantize_row_q4_K`.
 // Every operation is FP32 in the C source's order, without fused
 // multiply-add, so the bytes equal llama.cpp's.
-use self::num::{encode_fp16, decode_fp16, half_at, is_finite, u64_zero};
-use self::ocp::{nearest_int};
+use self::num::{encode_fp16, decode_fp16, half_at, is_finite, is_zero, u64_zero};
+use self::ocp::nearest_int;
 
 // Q4_K block layout (GGML `block_q4_K`): binary16 `d` at 0 and `dmin` at 2,
 // 12 bytes of packed 6-bit scales and minimums, then 128 bytes of nibbles.
@@ -43,26 +43,21 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 }
 
 // GGML `get_scale_min_k4`: the 6-bit scale and minimum of sub-block `j`.
-pub fn scale_min(
-    j: u64,
-    in scales: Slice[u8]
-) -> (u8, u8) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+pub fn scale_min(j: u64, in scales: Slice[u8]) -> (u8, u8)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if j < 4 {
         (scales[j] & K_SCALE_MASK, scales[j + 4] & K_SCALE_MASK)
     } else {
         (
             (scales[j + 4] & NIBBLE) | ((scales[j - 4] >> 6) << 4),
-            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4)
+            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
         )
     }
 }
 
 // Dequantizes one 144-byte block into `out[at..at + 256]`.
-pub fn dequantize_block(
-    in block: Slice[u8],
-    inout r#out: Slice[u32],
-    at: u64
-) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+pub fn dequantize_block(in block: Slice[u8], inout r#out: Slice[u32], at: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let d = half_at(in block, 0);
     let dmin = half_at(in block, 2);
     for j in u64_zero()..4 {
@@ -101,7 +96,7 @@ pub fn make_qkx2(
     rmin: f32,
     rdelta: f32,
     nstep: i32,
-    use_mad: bool
+    use_mad: bool,
 ) -> (u32, u32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let n = x.len();
     let mut min = f(in x, 0);
@@ -123,7 +118,8 @@ pub fn make_qkx2(
     if min > 0.0 {
         min = 0.0;
     }
-    if max == min {
+    // A zero-width interval has only one representable level.
+    if max <= min {
         for i in 0..n {
             l.set(i, 0);
         }
@@ -199,7 +195,7 @@ pub fn quantize_block(
     at: u64,
     inout r#out: ChunkSeq[u8],
     inout s: Slice[u8],
-    inout w: Slice[u32]
+    inout w: Slice[u32],
 ) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     // s: l = s[0..256], laux = s[256..288], packed = s[288..300].
     // w: weights = w[0..32], scales = w[32..40], mins = w[40..48].
@@ -217,7 +213,7 @@ pub fn quantize_block(
             w.set(i, to_bits_f32(av_x + abs(f(in x, sub + i))));
         }
         let lo = SUB * j;
-        let (sb, mb) = make_qkx2_quants_split(in x[sub..sub + SUB], inout w, inout s, lo);
+        let (sb, mb) = make_qkx2_quants_split(in x[sub..sub + SUB], in w, inout s, lo);
         w.set(W_SCALES + j, sb);
         w.set(W_MINS + j, mb);
         let scale = from_bits_f32(sb);
@@ -263,7 +259,7 @@ pub fn quantize_block(
     for j in u64_zero()..8 {
         let (sc, m) = scale_min(j, in s[(S_PACKED)..S_PACKED_END]);
         let d = d_all * widen_f32(sc);
-        if d != 0.0 {
+        if !is_zero(d) {
             let dm = dmin_all * widen_f32(m);
             for ii in u64_zero()..32 {
                 let q = clamp_i32(nearest_int((f(in x, at + SUB * j + ii) + dm) / d), 0, Q4_MAX);
@@ -294,9 +290,9 @@ fn min_u8(a: u8, b: u8) -> u8 {
 // `s[S_LAUX..S_PACKED]`.
 fn make_qkx2_quants_split(
     in sub: Slice[u32],
-    inout w: Slice[u32],
+    in w: Slice[u32],
     inout s: Slice[u8],
-    lo: u64
+    lo: u64,
 ) -> (u32, u32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     make_qkx2(
         Q4_MAX,
@@ -307,6 +303,6 @@ fn make_qkx2_quants_split(
         -1.0,
         0.1,
         20,
-        false
+        false,
     )
 }

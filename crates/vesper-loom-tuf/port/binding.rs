@@ -749,6 +749,8 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_preflight_roles(limits: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_publish_checkpoint(fd: i64, data: *mut u64, staging: *mut u64, destination: *mut u64, directory: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_read_checkpoint(fd: i64, limit: i64, bytes: *mut u64, exceeded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_relative_path(path: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_add(state: *mut u64, file: i64, doc: i64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_start(result: *mut u64, wire: *mut u64, current_root: i64, max_roots: i64, max_roles: i64) -> i64;
@@ -765,6 +767,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_stage_diagnose(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, progress: *mut u64, diagnostic: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_stage_next(plan: *mut u64, limits: *mut u64, target: *mut u64, document: i64, missing: i64, checkpoint_due: *mut u64, pending: *mut u64, path: *mut u64, updates: *mut u64, update_ends: *mut u64, stamp: *mut u64, snapshot: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_stage_progress(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, progress: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_staging_name(name: *mut u64, prefix: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_state_checksum(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_target_diagnostic(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64, data: *mut u64, downloaded: i64, target_limit: i64) -> i64;
     fn vesper_loom_tuf_tuf_update_progress(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64) -> i64;
@@ -775,6 +778,49 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_verify_artifact(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64, data: *mut u64, target_limit: i64) -> i64;
     fn vesper_loom_tuf_tuf_verify_ed25519_quorum(payload: i64, role_keyids: i64, threshold: i64, pubkeys: i64, sigs: i64) -> i64;
     fn vesper_loom_tuf_tuf_verify_role_quorum(payload: i64, role_keyids: i64, threshold: i64, key_ids: i64, key_kinds: i64, key_flat: i64, key_lens: i64, sig_ids: i64, sig_flat: i64, sig_lens: i64) -> i64;
+    fn vesper_loom_tuf_BYTE_BACKSLASH() -> i64;
+    fn vesper_loom_tuf_BYTE_COLON() -> i64;
+    fn vesper_loom_tuf_BYTE_COMMA() -> i64;
+    fn vesper_loom_tuf_BYTE_CR() -> i64;
+    fn vesper_loom_tuf_BYTE_DASH() -> i64;
+    fn vesper_loom_tuf_BYTE_DOT() -> i64;
+    fn vesper_loom_tuf_BYTE_EQUALS() -> i64;
+    fn vesper_loom_tuf_BYTE_LBRACE() -> i64;
+    fn vesper_loom_tuf_BYTE_LBRACKET() -> i64;
+    fn vesper_loom_tuf_BYTE_LF() -> i64;
+    fn vesper_loom_tuf_BYTE_LOWER_A() -> i64;
+    fn vesper_loom_tuf_BYTE_LOWER_F() -> i64;
+    fn vesper_loom_tuf_BYTE_LOWER_T() -> i64;
+    fn vesper_loom_tuf_BYTE_LOWER_Z() -> i64;
+    fn vesper_loom_tuf_BYTE_NINE() -> i64;
+    fn vesper_loom_tuf_BYTE_PLUS() -> i64;
+    fn vesper_loom_tuf_BYTE_QUESTION() -> i64;
+    fn vesper_loom_tuf_BYTE_RBRACE() -> i64;
+    fn vesper_loom_tuf_BYTE_RBRACKET() -> i64;
+    fn vesper_loom_tuf_BYTE_SLASH() -> i64;
+    fn vesper_loom_tuf_BYTE_SPACE() -> i64;
+    fn vesper_loom_tuf_BYTE_STAR() -> i64;
+    fn vesper_loom_tuf_BYTE_TAB() -> i64;
+    fn vesper_loom_tuf_BYTE_UNDERSCORE() -> i64;
+    fn vesper_loom_tuf_BYTE_UPPER_A() -> i64;
+    fn vesper_loom_tuf_BYTE_UPPER_F() -> i64;
+    fn vesper_loom_tuf_BYTE_UPPER_Z() -> i64;
+    fn vesper_loom_tuf_BYTE_ZERO() -> i64;
+    fn vesper_loom_tuf_CASE_DIFF() -> i64;
+    fn vesper_loom_tuf_DEC_BASE() -> i64;
+    fn vesper_loom_tuf_EXP_NANO_DIGITS() -> i64;
+    fn vesper_loom_tuf_HEX_PAIR_STRIDE() -> i64;
+    fn vesper_loom_tuf_META_ENTRY_WORDS() -> i64;
+    fn vesper_loom_tuf_META_HEAD_WORDS() -> i64;
+    fn vesper_loom_tuf_META_OK() -> i64;
+    fn vesper_loom_tuf_POW10_19() -> i64;
+    fn vesper_loom_tuf_ROOT_NUM_CONSISTENT() -> i64;
+    fn vesper_loom_tuf_ROOT_NUM_HEAD_WORDS() -> i64;
+    fn vesper_loom_tuf_ROOT_NUM_VERSION() -> i64;
+    fn vesper_loom_tuf_ROOT_OK() -> i64;
+    fn vesper_loom_tuf_TGT_ENTRY_WORDS() -> i64;
+    fn vesper_loom_tuf_TGT_HEAD_WORDS() -> i64;
+    fn vesper_loom_tuf_TGT_OK() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `loom_tuf`.
@@ -1133,6 +1179,27 @@ pub fn tuf_preflight_roles(limits: &[u64], names: &[u8], name_ends: &[u64], docs
     raw as u64
 }
 
+/// Calls `tuf_publish_checkpoint` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_publish_checkpoint`).
+pub fn tuf_publish_checkpoint(fd: i32, data: &[u8], staging: &[u8], destination: &[u8], directory: &[u8]) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_publish_checkpoint` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice(staging, |view_staging| vesper_port_abi::with_slice(destination, |view_destination| vesper_port_abi::with_slice(directory, |view_directory| unsafe { vesper_loom_tuf_tuf_publish_checkpoint(fd as i64, view_data, view_staging, view_destination, view_directory) }))));
+    raw as u64
+}
+
+/// Calls `tuf_read_checkpoint` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_read_checkpoint`).
+pub fn tuf_read_checkpoint(fd: i32, limit: u64, bytes: &mut Vec<u8>, exceeded: &mut bool) -> u64 {
+    let mut arg_exceeded = [0u64; <bool as Abi>::WORDS];
+    Abi::put(&*exceeded, &mut arg_exceeded);
+    // SAFETY: `vesper_loom_tuf_tuf_read_checkpoint` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq_mut(RUNTIME, bytes, |seq_bytes| unsafe { vesper_loom_tuf_tuf_read_checkpoint(fd as i64, limit as i64, seq_bytes, arg_exceeded.as_mut_ptr()) });
+    *exceeded = <bool as Abi>::get(&arg_exceeded);
+    raw as u64
+}
+
 /// Calls `tuf_relative_path` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_relative_path`).
 pub fn tuf_relative_path(path: &str) -> u64 {
     // SAFETY: `vesper_loom_tuf_tuf_relative_path` has exactly this signature in the export ABI; every
@@ -1282,6 +1349,15 @@ pub fn tuf_stage_progress(bootstrap: &[u8], stamp: &[u8], snapshot: &[u8], clock
     raw != 0
 }
 
+/// Calls `tuf_staging_name` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_staging_name`).
+pub fn tuf_staging_name(name: &[u8], prefix: &str) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_staging_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_str(prefix, |view_prefix| unsafe { vesper_loom_tuf_tuf_staging_name(view_name, view_prefix) }));
+    raw != 0
+}
+
 /// Calls `tuf_state_checksum` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_state_checksum`).
 pub fn tuf_state_checksum(schema_version: u64, timestamp_version: u64, snapshot_version: u64, repo_id: &[u8], bootstrap_sha256: &[u8], verified_at: &[u8], roots_flat: &[u8], root_lens: &[u64], role_names_flat: &[u8], role_name_lens: &[u64], role_versions: &[u64]) -> Vec<u8> {
     // SAFETY: `vesper_loom_tuf_tuf_state_checksum` has exactly this signature in the export ABI; every
@@ -1370,5 +1446,392 @@ pub fn tuf_verify_role_quorum(payload: &[u8], role_keyids: &[u8], threshold: u64
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(payload, |seq_payload| vesper_port_abi::with_seq(role_keyids, |seq_role_keyids| vesper_port_abi::with_seq(key_ids, |seq_key_ids| vesper_port_abi::with_seq(key_kinds, |seq_key_kinds| vesper_port_abi::with_seq(key_flat, |seq_key_flat| vesper_port_abi::with_seq(key_lens, |seq_key_lens| vesper_port_abi::with_seq(sig_ids, |seq_sig_ids| vesper_port_abi::with_seq(sig_flat, |seq_sig_flat| vesper_port_abi::with_seq(sig_lens, |seq_sig_lens| unsafe { vesper_loom_tuf_tuf_verify_role_quorum(seq_payload as i64, seq_role_keyids as i64, threshold as i64, seq_key_ids as i64, seq_key_kinds as i64, seq_key_flat as i64, seq_key_lens as i64, seq_sig_ids as i64, seq_sig_flat as i64, seq_sig_lens as i64) })))))))));
+    raw as u64
+}
+
+/// Calls `BYTE_BACKSLASH` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_BACKSLASH`).
+pub fn BYTE_BACKSLASH() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_BACKSLASH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_BACKSLASH() };
+    raw as u8
+}
+
+/// Calls `BYTE_COLON` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_COLON`).
+pub fn BYTE_COLON() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_COLON` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_COLON() };
+    raw as u8
+}
+
+/// Calls `BYTE_COMMA` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_COMMA`).
+pub fn BYTE_COMMA() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_COMMA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_COMMA() };
+    raw as u8
+}
+
+/// Calls `BYTE_CR` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_CR`).
+pub fn BYTE_CR() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_CR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_CR() };
+    raw as u8
+}
+
+/// Calls `BYTE_DASH` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_DASH`).
+pub fn BYTE_DASH() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_DASH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_DASH() };
+    raw as u8
+}
+
+/// Calls `BYTE_DOT` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_DOT`).
+pub fn BYTE_DOT() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_DOT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_DOT() };
+    raw as u8
+}
+
+/// Calls `BYTE_EQUALS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_EQUALS`).
+pub fn BYTE_EQUALS() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_EQUALS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_EQUALS() };
+    raw as u8
+}
+
+/// Calls `BYTE_LBRACE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LBRACE`).
+pub fn BYTE_LBRACE() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LBRACE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LBRACE() };
+    raw as u8
+}
+
+/// Calls `BYTE_LBRACKET` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LBRACKET`).
+pub fn BYTE_LBRACKET() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LBRACKET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LBRACKET() };
+    raw as u8
+}
+
+/// Calls `BYTE_LF` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LF`).
+pub fn BYTE_LF() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LF` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LF() };
+    raw as u8
+}
+
+/// Calls `BYTE_LOWER_A` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LOWER_A`).
+pub fn BYTE_LOWER_A() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LOWER_A` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LOWER_A() };
+    raw as u8
+}
+
+/// Calls `BYTE_LOWER_F` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LOWER_F`).
+pub fn BYTE_LOWER_F() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LOWER_F` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LOWER_F() };
+    raw as u8
+}
+
+/// Calls `BYTE_LOWER_T` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LOWER_T`).
+pub fn BYTE_LOWER_T() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LOWER_T` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LOWER_T() };
+    raw as u8
+}
+
+/// Calls `BYTE_LOWER_Z` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_LOWER_Z`).
+pub fn BYTE_LOWER_Z() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_LOWER_Z` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_LOWER_Z() };
+    raw as u8
+}
+
+/// Calls `BYTE_NINE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_NINE`).
+pub fn BYTE_NINE() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_NINE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_NINE() };
+    raw as u8
+}
+
+/// Calls `BYTE_PLUS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_PLUS`).
+pub fn BYTE_PLUS() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_PLUS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_PLUS() };
+    raw as u8
+}
+
+/// Calls `BYTE_QUESTION` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_QUESTION`).
+pub fn BYTE_QUESTION() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_QUESTION` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_QUESTION() };
+    raw as u8
+}
+
+/// Calls `BYTE_RBRACE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_RBRACE`).
+pub fn BYTE_RBRACE() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_RBRACE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_RBRACE() };
+    raw as u8
+}
+
+/// Calls `BYTE_RBRACKET` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_RBRACKET`).
+pub fn BYTE_RBRACKET() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_RBRACKET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_RBRACKET() };
+    raw as u8
+}
+
+/// Calls `BYTE_SLASH` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_SLASH`).
+pub fn BYTE_SLASH() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_SLASH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_SLASH() };
+    raw as u8
+}
+
+/// Calls `BYTE_SPACE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_SPACE`).
+pub fn BYTE_SPACE() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_SPACE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_SPACE() };
+    raw as u8
+}
+
+/// Calls `BYTE_STAR` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_STAR`).
+pub fn BYTE_STAR() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_STAR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_STAR() };
+    raw as u8
+}
+
+/// Calls `BYTE_TAB` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_TAB`).
+pub fn BYTE_TAB() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_TAB` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_TAB() };
+    raw as u8
+}
+
+/// Calls `BYTE_UNDERSCORE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_UNDERSCORE`).
+pub fn BYTE_UNDERSCORE() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_UNDERSCORE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_UNDERSCORE() };
+    raw as u8
+}
+
+/// Calls `BYTE_UPPER_A` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_UPPER_A`).
+pub fn BYTE_UPPER_A() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_UPPER_A` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_UPPER_A() };
+    raw as u8
+}
+
+/// Calls `BYTE_UPPER_F` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_UPPER_F`).
+pub fn BYTE_UPPER_F() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_UPPER_F` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_UPPER_F() };
+    raw as u8
+}
+
+/// Calls `BYTE_UPPER_Z` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_UPPER_Z`).
+pub fn BYTE_UPPER_Z() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_UPPER_Z` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_UPPER_Z() };
+    raw as u8
+}
+
+/// Calls `BYTE_ZERO` of the Vesper library `loom_tuf` (`vesper_loom_tuf_BYTE_ZERO`).
+pub fn BYTE_ZERO() -> u8 {
+    // SAFETY: `vesper_loom_tuf_BYTE_ZERO` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_BYTE_ZERO() };
+    raw as u8
+}
+
+/// Calls `CASE_DIFF` of the Vesper library `loom_tuf` (`vesper_loom_tuf_CASE_DIFF`).
+pub fn CASE_DIFF() -> u8 {
+    // SAFETY: `vesper_loom_tuf_CASE_DIFF` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_CASE_DIFF() };
+    raw as u8
+}
+
+/// Calls `DEC_BASE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_DEC_BASE`).
+pub fn DEC_BASE() -> u64 {
+    // SAFETY: `vesper_loom_tuf_DEC_BASE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_DEC_BASE() };
+    raw as u64
+}
+
+/// Calls `EXP_NANO_DIGITS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_EXP_NANO_DIGITS`).
+pub fn EXP_NANO_DIGITS() -> u64 {
+    // SAFETY: `vesper_loom_tuf_EXP_NANO_DIGITS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_EXP_NANO_DIGITS() };
+    raw as u64
+}
+
+/// Calls `HEX_PAIR_STRIDE` of the Vesper library `loom_tuf` (`vesper_loom_tuf_HEX_PAIR_STRIDE`).
+pub fn HEX_PAIR_STRIDE() -> u64 {
+    // SAFETY: `vesper_loom_tuf_HEX_PAIR_STRIDE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_HEX_PAIR_STRIDE() };
+    raw as u64
+}
+
+/// Calls `META_ENTRY_WORDS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_META_ENTRY_WORDS`).
+pub fn META_ENTRY_WORDS() -> u64 {
+    // SAFETY: `vesper_loom_tuf_META_ENTRY_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_META_ENTRY_WORDS() };
+    raw as u64
+}
+
+/// Calls `META_HEAD_WORDS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_META_HEAD_WORDS`).
+pub fn META_HEAD_WORDS() -> u64 {
+    // SAFETY: `vesper_loom_tuf_META_HEAD_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_META_HEAD_WORDS() };
+    raw as u64
+}
+
+/// Calls `META_OK` of the Vesper library `loom_tuf` (`vesper_loom_tuf_META_OK`).
+pub fn META_OK() -> u64 {
+    // SAFETY: `vesper_loom_tuf_META_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_META_OK() };
+    raw as u64
+}
+
+/// Calls `POW10_19` of the Vesper library `loom_tuf` (`vesper_loom_tuf_POW10_19`).
+pub fn POW10_19() -> u64 {
+    // SAFETY: `vesper_loom_tuf_POW10_19` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_POW10_19() };
+    raw as u64
+}
+
+/// Calls `ROOT_NUM_CONSISTENT` of the Vesper library `loom_tuf` (`vesper_loom_tuf_ROOT_NUM_CONSISTENT`).
+pub fn ROOT_NUM_CONSISTENT() -> u64 {
+    // SAFETY: `vesper_loom_tuf_ROOT_NUM_CONSISTENT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_ROOT_NUM_CONSISTENT() };
+    raw as u64
+}
+
+/// Calls `ROOT_NUM_HEAD_WORDS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_ROOT_NUM_HEAD_WORDS`).
+pub fn ROOT_NUM_HEAD_WORDS() -> u64 {
+    // SAFETY: `vesper_loom_tuf_ROOT_NUM_HEAD_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_ROOT_NUM_HEAD_WORDS() };
+    raw as u64
+}
+
+/// Calls `ROOT_NUM_VERSION` of the Vesper library `loom_tuf` (`vesper_loom_tuf_ROOT_NUM_VERSION`).
+pub fn ROOT_NUM_VERSION() -> u64 {
+    // SAFETY: `vesper_loom_tuf_ROOT_NUM_VERSION` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_ROOT_NUM_VERSION() };
+    raw as u64
+}
+
+/// Calls `ROOT_OK` of the Vesper library `loom_tuf` (`vesper_loom_tuf_ROOT_OK`).
+pub fn ROOT_OK() -> u64 {
+    // SAFETY: `vesper_loom_tuf_ROOT_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_ROOT_OK() };
+    raw as u64
+}
+
+/// Calls `TGT_ENTRY_WORDS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_TGT_ENTRY_WORDS`).
+pub fn TGT_ENTRY_WORDS() -> u64 {
+    // SAFETY: `vesper_loom_tuf_TGT_ENTRY_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_TGT_ENTRY_WORDS() };
+    raw as u64
+}
+
+/// Calls `TGT_HEAD_WORDS` of the Vesper library `loom_tuf` (`vesper_loom_tuf_TGT_HEAD_WORDS`).
+pub fn TGT_HEAD_WORDS() -> u64 {
+    // SAFETY: `vesper_loom_tuf_TGT_HEAD_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_TGT_HEAD_WORDS() };
+    raw as u64
+}
+
+/// Calls `TGT_OK` of the Vesper library `loom_tuf` (`vesper_loom_tuf_TGT_OK`).
+pub fn TGT_OK() -> u64 {
+    // SAFETY: `vesper_loom_tuf_TGT_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_TGT_OK() };
     raw as u64
 }

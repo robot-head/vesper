@@ -2,28 +2,33 @@
 // read and split the source, highlight it, resolve its callouts against the
 // checker's facts, lay out the card and write it.
 use self::args::Args;
-use self::cache::{cache_key, key_hex};
-use self::store::{Cache, cache_empty, open_cache, publish_cache};
-use self::facts::{highlight_and_pins, highlighted_empty};
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, error_text};
 use @vesper-std/process::monotonic_nanos;
 use @vesper/chroma-kit::compiler::{path_error, read_whole, size_of, write_text, write_to_stdout};
 use @vesper/shot-core::callouts::{Pins, pins_empty};
 use @vesper/shot-core::card_font::open_card_font;
-use @vesper/shot-core::text::NO_OFFSET;
-use @vesper/shot-core::ucd::first_unshaped;
 use @vesper/shot-core::directives::{
-    CALLOUT_QUERY, THEME_DAWN, THEME_DUSK, ShotDocument, document_empty, parse_shot_source
+    CALLOUT_QUERY,
+    ShotDocument,
+    THEME_DAWN,
+    THEME_DUSK,
+    document_empty,
+    parse_shot_source,
 };
 use @vesper/shot-core::font::{Font, font_empty};
 use @vesper/shot-core::limits::MAX_SOURCE_BYTES;
-use @vesper/shot-core::scene::{Scene, build_code_card_scene, scene_empty};
 use @vesper/shot-core::png::encode_png;
 use @vesper/shot-core::raster::paint_scene;
+use @vesper/shot-core::scene::{Scene, build_code_card_scene, scene_empty};
 use @vesper/shot-core::svg::render_svg;
+use @vesper/shot-core::text::NO_OFFSET;
+use @vesper/shot-core::ucd::first_unshaped;
 use @vesper/tool-kit::{json_bool, json_string, push_decimal};
-use self::args::{byte};
+use self::args::byte;
+use self::cache::{cache_key, key_hex};
+use self::facts::{highlight_and_pins, highlighted_empty};
+use self::store::{Cache, cache_empty, open_cache, publish_cache};
 
 const DEFAULT_DPI: u64 = 4;
 // `ShotLimits::default().max_raster_pixels`: 64 Mi pixels.
@@ -70,12 +75,12 @@ fn is_separator(b: u8, windows: bool) -> bool {
 fn file_name_range(in path: Slice[u8], inout from: u64, inout to: u64) {
     let windows = os() == os_windows();
     let mut end = path.len();
-    while end > 0 && is_separator(byte(in path, wrapping_sub(end, 1)), windows) {
-        end = wrapping_sub(end, 1);
+    while end > 0 && is_separator(byte(in path, end -% 1), windows) {
+        end = end -% 1;
     }
     let mut start = end;
-    while start > 0 && is_separator(byte(in path, wrapping_sub(start, 1)), windows) == false {
-        start = wrapping_sub(start, 1);
+    while start > 0 && is_separator(byte(in path, start -% 1), windows) == false {
+        start = start -% 1;
     }
     from = start;
     to = end;
@@ -91,12 +96,12 @@ fn extension_range(in path: Slice[u8], inout from: u64, inout to: u64) {
     // `..` and `.` have no extension; a name with only a leading dot has none.
     let mut at = name_to;
     while at > name_from {
-        at = wrapping_sub(at, 1);
+        at = at -% 1;
         if byte(in path, at) == DOT {
             if at == name_from {
                 return;
             }
-            from = wrapping_add(at, 1);
+            from = at +% 1;
             to = name_to;
             return;
         }
@@ -105,42 +110,37 @@ fn extension_range(in path: Slice[u8], inout from: u64, inout to: u64) {
 
 fn same_range(in path: Slice[u8], from: u64, to: u64, in text: Str) -> bool {
     let want = text.as_bytes();
-    if wrapping_sub(to, from) != want.len() {
+    if (to -% from) != want.len() {
         return false;
     }
     let mut i: u64 = 0;
     while i < want.len() {
-        if byte(in path, wrapping_add(from, i)) != byte(in want, i) {
+        if byte(in path, from +% i) != byte(in want, i) {
             return false;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     true
 }
 
 // `U+` is followed by at least four uppercase hex digits.
 fn push_code_point(inout r#out: ChunkSeq[u8], value: u64) {
-    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut rest = value;
-    while rest > 0 || digits.len() < MIN_CODE_POINT_DIGITS {
-        let d = rest % HEX_BASE;
-        digits.push(wrapping_u8(wrapping_add(
-            d,
-            if d < DECIMAL_BASE {
-                ZERO_CHAR
-            } else {
-                UPPER_A_OFFSET
-            }
-        )));
-        rest = rest / HEX_BASE;
+    let mut place: u64 = 1;
+    for i in 1..MIN_CODE_POINT_DIGITS {
+        place = place *% HEX_BASE;
     }
-    let mut i = digits.len();
-    while i > 0 {
-        i = wrapping_sub(i, 1);
-        r#out.push(match digits.try_get(i) {
-            Option::Some(b) => b,
-            Option::None => 0,
-        });
+    while place <= value / HEX_BASE {
+        place = place *% HEX_BASE;
+    }
+    while place != 0 {
+        let d = (value / place) % HEX_BASE;
+        let base = if d < DECIMAL_BASE {
+            ZERO_CHAR
+        } else {
+            UPPER_A_OFFSET
+        };
+        r#out.push(wrapping_u8(d +% base));
+        place = place / HEX_BASE;
     }
 }
 
@@ -153,10 +153,8 @@ fn theme_id(theme: u64) -> Str {
 }
 
 // Runs the tool: false, with the error's text in `failure`.
-pub fn render_card(
-    in args: Args,
-    inout failure: ChunkSeq[u8]
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
+pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
     let output = args.output.as_slice();
     let mut ext_from: u64 = 0;
     let mut ext_to: u64 = 0;
@@ -236,7 +234,7 @@ pub fn render_card(
     }
     let mut font = font_empty();
     let reason = open_card_font(inout font);
-    if reason.len() != 0 {
+    if !reason.is_empty() {
         failure.extend(in "shot font: ".as_bytes());
         failure.extend(in reason.as_bytes());
         return false;
@@ -263,7 +261,7 @@ pub fn render_card(
         format == FORMAT_PNG,
         dpi,
         args.embed_font,
-        in font
+        in font,
     );
     let mut key_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     key_hex(in key, inout key_text);
@@ -274,7 +272,7 @@ pub fn render_card(
         format == FORMAT_PNG,
         in key_text.as_slice(),
         inout cache,
-        inout failure
+        inout failure,
     ) {
         return false;
     }
@@ -298,15 +296,12 @@ pub fn render_card(
             dpi,
             in font,
             inout scene,
-            inout failure
+            inout failure,
         ) {
             return false;
         }
         if format == FORMAT_PNG {
-            let pixels = wrapping_mul(
-                wrapping_mul(scene.width_px, dpi),
-                wrapping_mul(scene.height_px, dpi)
-            );
+            let pixels = (scene.width_px *% dpi) *% (scene.height_px *% dpi);
             if pixels > MAX_RASTER_PIXELS {
                 failure.extend(in "shot limit exceeded: raster pixels".as_bytes());
                 return false;
@@ -321,7 +316,7 @@ pub fn render_card(
         }
     }
     let elapsed = match monotonic_nanos() {
-        Option::Some(t) => wrapping_sub(t, started),
+        Option::Some(t) => t -% started,
         Option::None => 0,
     };
     match write_text(in output, in image.as_slice()) {
@@ -350,7 +345,7 @@ pub fn render_card(
         if cache.hit {
             line.extend(in JSON_NULL.as_bytes());
         } else if format == FORMAT_PNG {
-            push_decimal(inout line, wrapping_mul(scene.height_px, dpi));
+            push_decimal(inout line, scene.height_px *% dpi);
         } else {
             push_decimal(inout line, scene.height_px);
         }
@@ -368,7 +363,7 @@ pub fn render_card(
         if cache.hit {
             line.extend(in JSON_NULL.as_bytes());
         } else if format == FORMAT_PNG {
-            push_decimal(inout line, wrapping_mul(scene.width_px, dpi));
+            push_decimal(inout line, scene.width_px *% dpi);
         } else {
             push_decimal(inout line, scene.width_px);
         }

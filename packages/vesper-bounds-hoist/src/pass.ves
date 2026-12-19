@@ -1,25 +1,41 @@
-// The pass: `bounds_hoist::run` on a `@vesper/place-ir` program. Each
+// The pass on a `@vesper/place-ir` program. Each
 // function goes through `hoist_function`'s steps in order; every decision
 // is made by plans.ves on the function as it stands (encoded afresh after
 // each rewrite), and rewrite.ves applies it to the tables.
 
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{Types, TyPass};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::{TyPass, Types};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir::{InstRow, Program, put_program, read_program};
-use self::fun::{Fun, add, inc, insert, n32, read_fun, u32_at, u64_at, u8_at, w};
+use @vesper/place-ir::codes::{Op, Tag};
 use self::encode::{POOL_GUARD, TypeCache, encode_fun, type_cache};
+use self::fun::{Fun, add, inc, insert, n32, read_fun, u32_at, u64_at, u8_at, w};
 use self::hoists::{HOIST_NONE, entry_view_rows};
 use self::plans::{
-    BoundRow, CountedPlan, Lin, LoopPlan, compared_list, counted_plan, dominated_list, fail_lin,
-    next_loop, order_list
+    BoundRow,
+    CountedPlan,
+    Lin,
+    LoopPlan,
+    compared_list,
+    counted_plan,
+    dominated_list,
+    fail_lin,
+    next_loop,
+    order_list,
 };
 use self::rewrite::{
-    Convert, Fresh, Guards, convert_new, copy_loop, fresh_new, has_access, make_unchecked,
-    pool_entry, prog_inst
+    Convert,
+    Fresh,
+    Guards,
+    convert_new,
+    copy_loop,
+    fresh_new,
+    has_access,
+    make_unchecked,
+    pool_entry,
+    prog_inst,
 };
-use @vesper/place-ir::codes::{Op, Tag};
 
 const O_VALUE: u64 = 0;
 const O_LOCAL: u64 = 1;
@@ -33,7 +49,7 @@ pub struct Ctx2 {
     infer: u32,
 }
 
-fn fun_of(in p: Program, inout t: Types, in names: Names, inout cx: Ctx2, fi: u64) -> Fun {
+fn fun_of(in p: Program, inout t: Types, in names: Names, inout cx.{tc}: Ctx2, fi: u64) -> Fun {
     let bytes = encode_fun(in p, inout t, in names, inout cx.tc, fi);
     read_fun(in bytes.as_slice())
 }
@@ -61,7 +77,7 @@ fn prog_place(in f: Fun, inout p: Program, inout names: Names, place: u32) -> (u
     let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let n = comps.len();
     for i in 0..n {
-        let s = symbol(in f, inout names, u32_at(in comps, wrapping_sub(wrapping_sub(n, 1), i)));
+        let s = symbol(in f, inout names, u32_at(in comps, (n -% 1) -% i));
         syms.push(s);
     }
     // an existing path with these names, else a new one
@@ -84,7 +100,7 @@ fn prog_place(in f: Fun, inout p: Program, inout names: Names, place: u32) -> (u
     (root, pi)
 }
 
-fn sink_value(inout p: Program, v: u64) {
+fn sink_value(inout p.{ops, tags}: Program, v: u64) {
     p.put(TyPass::Sink, Tag::Raw);
     p.put(v, Tag::Value);
     p.put(0, Tag::OptName);
@@ -100,31 +116,19 @@ fn guard_inst(
     tin: u64,
     tout: u64,
     a: u64,
-    n: u64
+    n: u64,
 ) -> InstRow {
-    InstRow {
-        dest: n32(dest),
-        ty: ty,
-        s0: s0,
-        s1: s1,
-        has_token: 1,
-        tin: tin,
-        tout: tout,
-        fallible: 0,
-        op: Op::Seq,
-        a: a,
-        n: n
-    }
+    InstRow { dest: n32(dest), ty, s0, s1, has_token: 1, tin, tout, fallible: 0, op: Op::Seq, a, n }
 }
 
 fn read_row(
-    inout p: Program,
+    inout p.{ops, tags}: Program,
     dest: u64,
     ty: u32,
     s0: u64,
     s1: u64,
     tok: u64,
-    root: u32
+    root: u32,
 ) -> InstRow {
     let a = p.ops.len();
     p.put(w(root), 1);
@@ -133,36 +137,44 @@ fn read_row(
     p.put(0, Tag::Raw);
     InstRow {
         dest: n32(dest),
-        ty: ty,
-        s0: s0,
-        s1: s1,
+        ty,
+        s0,
+        s1,
         has_token: 1,
         tin: tok,
         tout: tok,
         fallible: 0,
         op: Op::Read,
-        a: a,
-        n: 4
+        a,
+        n: 4,
     }
 }
 
-fn const_row(inout p: Program, dest: u64, ty: u32, s0: u64, s1: u64, lo: u64, hi: u64) -> InstRow {
+fn const_row(
+    inout p.{ops, tags}: Program,
+    dest: u64,
+    ty: u32,
+    s0: u64,
+    s1: u64,
+    lo: u64,
+    hi: u64,
+) -> InstRow {
     let a = p.ops.len();
     p.put(0, Tag::Raw);
     p.put(lo, Tag::Raw);
     p.put(hi, Tag::Raw);
     InstRow {
         dest: n32(dest),
-        ty: ty,
-        s0: s0,
-        s1: s1,
+        ty,
+        s0,
+        s1,
         has_token: 0,
         tin: 0,
         tout: 0,
         fallible: 0,
         op: Op::Const,
-        a: a,
-        n: 3
+        a,
+        n: 3,
     }
 }
 
@@ -171,17 +183,17 @@ fn out_token(in p: Program, fi: u64, b: u64) -> u64 {
     let fr = p.function(fi);
     let bk = p.block(add(fr.b0, b));
     let ni = p.op(inc(bk.ha));
-    p.op(add(add(bk.ha, 2), wrapping_mul(ni, 2)))
+    p.op(add(add(bk.ha, 2), ni *% 2))
 }
 
 // `clone_loop`: the counted loop `plan` of `f` (function `fi`).
 fn clone_loop(
     inout p: Program,
-    inout names: Names,
-    inout cx: Ctx2,
+    in names: Names,
+    in cx: Ctx2,
     fi: u64,
     in f: Fun,
-    in plan: CountedPlan
+    in plan: CountedPlan,
 ) {
     let mut fresh = fresh_new(in p, fi);
     let fr = p.function(fi);
@@ -196,9 +208,7 @@ fn clone_loop(
     let bound_sym = n32(p.op(p.inst(add(hb.i0, 2)).a));
     let lo = fresh.value(cx.u64_ty);
     let hi = fresh.value(cx.u64_ty);
-    let mut g = Guards {
-        rows: ChunkSeq::new[InstRow](),
-    };
+    let mut g = Guards { rows: ChunkSeq::new[InstRow]() };
     // A count-down loop's index runs over `0..s`, `s` as it stands here.
     if plan.head.down {
         let r1 = const_row(inout p, lo, cx.u64_ty, s0, s1, 0, 0);
@@ -232,7 +242,7 @@ fn clone_loop(
             Option::Some(x) => x,
             Option::None => fail_lin(),
         };
-        // a scaled form's scale (#2022), before the terms
+        // a scaled form's scale, before the terms
         let mut scale = NONE64;
         if form.scale != 0 {
             scale = fresh.value(cx.u64_ty);
@@ -322,16 +332,7 @@ fn clone_loop(
         let guard = fresh.value(cx.bool_ty);
         let input = token;
         token = if last { guard_token } else { fresh.token() };
-        guards.push(guard_inst(
-            guard,
-            cx.bool_ty,
-            s0,
-            s1,
-            input,
-            token,
-            a,
-            wrapping_sub(p.ops.len(), a)
-        ));
+        guards.push(guard_inst(guard, cx.bool_ty, s0, s1, input, token, a, p.ops.len() -% a));
         previous = guard;
     }
     for q in 0..guards.len() {
@@ -357,7 +358,7 @@ fn clone_loop(
         guard_token,
         inout fresh,
         in conv,
-        cx.infer
+        cx.infer,
     );
 }
 
@@ -365,10 +366,10 @@ fn clone_loop(
 fn guard_and_copy(
     inout p: Program,
     inout names: Names,
-    inout cx: Ctx2,
+    in cx: Ctx2,
     fi: u64,
     in f: Fun,
-    in lp: LoopPlan
+    in lp: LoopPlan,
 ) {
     let mut fresh = fresh_new(in p, fi);
     let fr = p.function(fi);
@@ -378,9 +379,7 @@ fn guard_and_copy(
     let s1 = first.s1;
     let before = out_token(in p, fi, w(lp.pre));
     let guard_token = fresh.token();
-    let mut g = Guards {
-        rows: ChunkSeq::new[InstRow](),
-    };
+    let mut g = Guards { rows: ChunkSeq::new[InstRow]() };
     let lo = fresh.value(cx.u64_ty);
     let c0 = const_row(inout p, lo, cx.u64_ty, s0, s1, 0, 0);
     g.rows.push(c0);
@@ -444,16 +443,7 @@ fn guard_and_copy(
         } else {
             fresh.token()
         };
-        guards.push(guard_inst(
-            guard,
-            cx.bool_ty,
-            s0,
-            s1,
-            input,
-            token,
-            a,
-            wrapping_sub(p.ops.len(), a)
-        ));
+        guards.push(guard_inst(guard, cx.bool_ty, s0, s1, input, token, a, p.ops.len() -% a));
         previous = guard;
     }
     for q in 0..guards.len() {
@@ -479,7 +469,7 @@ fn guard_and_copy(
         guard_token,
         inout fresh,
         in conv,
-        cx.infer
+        cx.infer,
     );
 }
 
@@ -489,7 +479,7 @@ pub fn hoist_function(
     inout t: Types,
     inout names: Names,
     inout cx: Ctx2,
-    fi: u64
+    fi: u64,
 ) -> u64 {
     let (count, _) = hoist_one(inout p, inout t, inout names, inout cx, fi);
     count
@@ -502,7 +492,7 @@ fn hoist_one(
     inout t: Types,
     inout names: Names,
     inout cx: Ctx2,
-    fi: u64
+    fi: u64,
 ) -> (u64, bool) {
     if !has_access(in p, in names, fi) {
         return (0, false);
@@ -531,7 +521,7 @@ fn hoist_one(
         }
         let plan = counted_plan(in f);
         if plan.ok {
-            clone_loop(inout p, inout names, inout cx, fi, in f, in plan);
+            clone_loop(inout p, in names, in cx, fi, in f, in plan);
             versioned = inc(versioned);
             f = fun_of(in p, inout t, in names, inout cx, fi);
         }
@@ -547,7 +537,7 @@ fn hoist_one(
             break;
         }
         let base = p.function(fi).bc;
-        guard_and_copy(inout p, inout names, inout cx, fi, in f, in lp);
+        guard_and_copy(inout p, inout names, in cx, fi, in f, in lp);
         for b in base..p.function(fi).bc {
             let new = insert(inout tried, n32(b));
         }
@@ -558,29 +548,33 @@ fn hoist_one(
     if dominated.len() > 0 {
         make_unchecked(inout p, in names, fi, in dominated);
     }
-    (versioned, versioned != 0 || compared.len() != 0 || dominated.len() != 0)
+    (versioned, versioned != 0 || !compared.is_empty() || !dominated.is_empty())
 }
 
 // Stage 2 copies records on an inout field write. Move the live records
 // together before discarding a visit's temporary graph. Any rewrite,
 // including an update to an instruction in place, keeps its allocations.
-fn retain_visit(inout p: Program, inout c: Ctx, inout cx: Ctx2) {
+fn retain_visit(
+    inout p.{path_syms}: Program,
+    inout c.{names.mask, types.work}: Ctx,
+    inout cx.{tc.s_u64}: Ctx2,
+) {
     p.respine();
     c.names.respine();
     c.types.respine();
     cx.tc.respine();
 }
 
-// `bounds_hoist::run` on the program of `input` (the words of
-// tests/common/ir_words.rs `program_only_input`): the hoisted program as
+// The pass on the program of `input` (a program-only input in
+// words): the hoisted program as
 // `put_program` words.
 pub fn hoist_words(in input: Str) -> ChunkSeq[u64] {
     hoist_bytes(in input.as_bytes())
 }
 
-// `bounds_hoist::run` on the program input of tests/common/ir_words.rs
-// (names, types, the world, the program section): the `put_program` words
-// of the hoisted program. The hybrid's `hoist` hook calls it.
+// The pass on a program input in words (names, types, the world, the
+// program section): the `put_program` words of the hoisted program, the
+// byte entry of `hoist_program`.
 pub fn hoist_bytes(in b: Slice[u8]) -> ChunkSeq[u64] {
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in b);
@@ -591,9 +585,9 @@ pub fn hoist_bytes(in b: Slice[u8]) -> ChunkSeq[u64] {
     o
 }
 
-// `bounds_hoist::run` on a program already in tables (the library IR
-// pipeline of @vesper/library-ir, #2662): how many loops it versioned.
-pub fn hoist_program(inout p: Program, inout c: Ctx) -> u64 {
+// The pass on a program already in tables (the library IR
+// pipeline of @vesper/library-ir): how many loops it versioned.
+pub fn hoist_program(inout p: Program, inout c.{names, types}: Ctx) -> u64 {
     let (next, versioned) = hoist_until(inout p, inout c, 0, 0);
     versioned
 }
@@ -603,14 +597,19 @@ pub fn hoist_program(inout p: Program, inout c: Ctx) -> u64 {
 // function's index and the loops versioned. A caller under Stage 2's
 // self-built heap, which frees nothing by itself, can compact the program
 // between calls (@vesper/library-ir's `library_walk_calls_input`).
-pub fn hoist_until(inout p: Program, inout c: Ctx, from: u64, limit: u64) -> (u64, u64) {
+pub fn hoist_until(
+    inout p: Program,
+    inout c.{names, types}: Ctx,
+    from: u64,
+    limit: u64,
+) -> (u64, u64) {
     let s_bool = c.names.intern(in "bool".as_bytes());
     let u64_ty = c.types.named0(c.types.s_u64);
     let bool_ty = c.types.named0(s_bool);
     let mut cx = Ctx2 {
         tc: type_cache(in c.names, in c.types),
-        u64_ty: u64_ty,
-        bool_ty: bool_ty,
+        u64_ty,
+        bool_ty,
         infer: c.types.infer,
     };
     let mut versioned: u64 = 0;
@@ -636,8 +635,8 @@ pub fn hoist_until(inout p: Program, inout c: Ctx, from: u64, limit: u64) -> (u6
             // Reset here, outside retain_visit, so no inout cell is freed.
             let top = stage2_heap_mark();
             retain_visit(inout p, inout c, inout cx);
-            let used = wrapping_sub(stage2_heap_mark(), top);
-            if used < wrapping_sub(top, mark) {
+            let used = stage2_heap_mark() -% top;
+            if used < (top -% mark) {
                 stage2_heap_reset(mark);
                 retain_visit(inout p, inout c, inout cx);
             }

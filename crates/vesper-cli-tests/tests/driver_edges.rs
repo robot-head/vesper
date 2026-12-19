@@ -1,11 +1,7 @@
-//! Driver edge cases that crates/vesper-hybrid/tests held as differentials
-//! against the Rust compiler (#6802, slice H3b of #6798), written as plain
-//! expectations so they outlive it: the output-path and write errors of
-//! `build --target wasm32-wasip2`, the refusals the wasm backend prints, the
-//! write error of `emit`, a full stdout, `fmt` and `verify` usage text, and
-//! how `vesper <tool>` finds a `vesper-<tool>` program. Every expectation is
-//! what the Rust compiler printed when the hybrid's tests compared against
-//! it, so the Stage 2 vesper under test keeps the same behavior.
+//! Driver edge cases the replays in tests/cli cannot hold: the wasm output path
+//! errors that need a missing directory, the write error of `emit`, a full
+//! stdout, `fmt` reading standard input, library build options whose object the
+//! test reads, and how `vesper <tool>` finds a `vesper-<tool>` program.
 //!
 //! The broader corpus differentials (`check`, `emit`, package load, library
 //! builds) are covered by crates/vesper-stage2-gate/tests/cli_front.rs and
@@ -14,7 +10,6 @@
 mod support;
 
 use std::{
-    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -23,8 +18,6 @@ use std::{
 
 /// The component target.
 const WASM_TARGET: &str = "wasm32-wasip2";
-/// The prefix of every wasm backend refusal.
-const WASM_REFUSAL_PREFIX: &str = "vesper: wasm32-wasip2: ";
 /// Exit status of a refused build.
 const REFUSED: i32 = 1;
 /// The program every path-error probe builds.
@@ -34,24 +27,12 @@ const MAIN_SOURCE: &str = "fn main() -> i64 { 42 }";
 const STAGE_PREFIX: &str = ".vesper-tmp-";
 /// The staging counter of the first output.
 const FIRST_STAGE_INDEX: u32 = 0;
-/// Layers of the nested-struct export: the leaf scalar counts toward the WIT
-/// type depth, so the deepest accepted entry is `Layer30`.
-const NESTED_LAYERS: u32 = 32;
-const DEEPEST_ACCEPTED_LAYER: u32 = 30;
-const FIRST_REFUSED_LAYER: u32 = 31;
-/// The branches that push a function past the wasm backend's block limit.
-const BLOCK_LIMIT_BRANCHES: usize = 1400;
-/// The backend's limit, as the diagnostic prints it.
-const BLOCK_LIMIT: u32 = 4096;
 /// A full device, where every write fails with ENOSPC.
 #[cfg(target_os = "linux")]
 const FULL_DEVICE: &str = "/dev/full";
 /// The message ENOSPC prints.
 #[cfg(target_os = "linux")]
 const NO_SPACE: &str = "No space left on device";
-/// The usage line of `vesper fmt --help` and `vesper verify --help`.
-const FMT_USAGE: &str = "Usage: vesper fmt [PATH...] [--recovery | --proof-comments]";
-const VERIFY_USAGE: &str = "Usage: vesper verify SOURCE_OR_PACKAGE";
 
 struct Scratch(PathBuf);
 
@@ -91,17 +72,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn wasm_build(dir: &Path, output: &Path, input: &Path, no_opt: bool) -> Output {
-    let mut command = vesper_in(dir);
-    command
-        .args(["build", "--target", WASM_TARGET, "-o"])
-        .arg(output);
-    if no_opt {
-        command.arg("--no-opt");
-    }
-    command.arg(input).output().unwrap()
-}
-
 /// The sorted names directly under `dir`.
 fn names(dir: &Path) -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(dir)
@@ -110,32 +80,6 @@ fn names(dir: &Path) -> Vec<String> {
         .collect();
     found.sort();
     found
-}
-
-/// An output path that is not a file leaves the tree alone and fails with
-/// the compiler's error: no component, no temporary file, the directory that
-/// was in the way untouched.
-#[cfg(unix)]
-#[test]
-fn wasm_output_paths_that_name_no_file_fail_without_a_trace() {
-    const KEEP: &str = "preserve me";
-    let scratch = Scratch::new("wasm-output-path");
-    let input = scratch.write("main.ves", MAIN_SOURCE);
-    let occupied = scratch.0.join("occupied");
-    fs::create_dir(&occupied).unwrap();
-    let marker = occupied.join("keep");
-    fs::write(&marker, KEEP).unwrap();
-    for path in ["", ".", "..", "/", "child/..", "occupied"] {
-        let output = wasm_build(&scratch.0, Path::new(path), &input, false);
-        assert_eq!(output.status.code(), Some(REFUSED), "{path:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{path:?}: {output:?}");
-        assert!(
-            stderr(&output).starts_with("vesper: "),
-            "{path:?}: {output:?}"
-        );
-        assert_eq!(fs::read_to_string(&marker).unwrap(), KEEP, "{path:?}");
-        assert_eq!(names(&scratch.0), ["main.ves", "occupied"], "{path:?}");
-    }
 }
 
 /// A missing parent directory fails opening the staged temporary, and the
@@ -161,190 +105,9 @@ fn wasm_output_in_a_missing_directory_names_the_staged_file() {
     assert_eq!(names(&scratch.0), ["main.ves"]);
 }
 
-fn assert_refusal(dir: &Path, input: &Path, no_opt: bool) -> String {
-    let out = dir.join("out.wasm");
-    let output = wasm_build(dir, &out, input, no_opt);
-    assert_eq!(output.status.code(), Some(REFUSED), "{output:?}");
-    assert!(!out.exists(), "a refused build wrote its component");
-    stderr(&output)
-}
-
-/// Exported types nested past the WIT depth limit, and `Unit` inside an
-/// exported aggregate, are refused with the type that ends the walk; a nest
-/// exactly at the depth limit builds.
-#[test]
-fn wasm_refuses_deep_and_unit_exports() {
-    let scratch = Scratch::new("wasm-export-depth");
-    // The leaf scalar counts toward the WIT type depth.
-    let mut nested = String::from("struct Layer0 { leaf: u64 }\n");
-    for level in 1..NESTED_LAYERS {
-        writeln!(nested, "struct Layer{level} {{ next: Layer{} }}", level - 1).unwrap();
-    }
-    let cases = [
-        (
-            format!("{nested}fn main(x: Layer{DEEPEST_ACCEPTED_LAYER}) -> u64 {{ 42 }}"),
-            None,
-        ),
-        (
-            format!("{nested}fn main(x: Layer{FIRST_REFUSED_LAYER}) -> u64 {{ 42 }}"),
-            Some("recursive or too deeply nested type u64"),
-        ),
-        (
-            "fn main(a: (Unit, u64)) -> u64 { 42 }".to_owned(),
-            Some("Unit inside an exported aggregate"),
-        ),
-    ];
-    for (source, refusal) in cases {
-        let input = scratch.write("main.ves", &source);
-        for no_opt in [false, true] {
-            expect_export(&scratch.0, &input, no_opt, refusal, &source);
-        }
-    }
-}
-
-/// A recursive exported type is refused with its name, alone and next to a
-/// `Unit` aggregate.
-#[test]
-fn wasm_refuses_recursive_exports() {
-    let scratch = Scratch::new("wasm-export-recursive");
-    let recursive = "struct Node { next: Option[Box[Node]] }\n";
-    let cases = [
-        (
-            format!("{recursive}fn main(x: Option[Node]) -> u64 {{ 42 }}"),
-            "recursive or too deeply nested type Node",
-        ),
-        (
-            format!("{recursive}fn main(a: (Unit, u64), b: Option[Node]) -> u64 {{ 42 }}"),
-            "Unit inside an exported aggregate",
-        ),
-    ];
-    for (source, refusal) in cases {
-        let input = scratch.write("main.ves", &source);
-        for no_opt in [false, true] {
-            expect_export(&scratch.0, &input, no_opt, Some(refusal), &source);
-        }
-    }
-}
-
-/// Builds `input` for wasm and checks it either builds (`None`) or is
-/// refused with the export type refusal `refusal`.
-fn expect_export(dir: &Path, input: &Path, no_opt: bool, refusal: Option<&str>, source: &str) {
-    match refusal {
-        Some(refusal) => {
-            let text = assert_refusal(dir, input, no_opt);
-            assert_eq!(
-                text.lines().next().unwrap(),
-                format!("{WASM_REFUSAL_PREFIX}unsupported ExportType: {refusal}"),
-                "{source}"
-            );
-        }
-        None => {
-            let out = dir.join("out.wasm");
-            let output = wasm_build(dir, &out, input, no_opt);
-            assert!(output.status.success(), "{source}: {output:?}");
-            assert!(out.is_file());
-            fs::remove_file(out).unwrap();
-        }
-    }
-}
-
-/// Names that collapse to the same WIT name, empty variants and duplicate
-/// cases are refused by the component encoder with its own message, and a
-/// first-class continuation by the lowering.
-#[test]
-fn wasm_refuses_what_wit_cannot_name() {
-    /// A refusal printed whole, or one that only starts with the message.
-    enum Refusal {
-        Wit(&'static str),
-        Lowering(&'static str),
-    }
-    let scratch = Scratch::new("wasm-wit");
-    let cases = [
-        (
-            "fn main(foo_bar: u64, foo__bar: u64) -> u64 { wrapping_add(foo_bar, foo__bar) }",
-            Refusal::Wit("encoding: program WIT: param `foo-bar` is defined more than once"),
-        ),
-        (
-            "enum Example { CaseA, Case_A }
-             enum Empty {}
-             struct FooBar { x: u64 }
-             struct Foo_Bar { y: u64 }
-             fn main(e: Example, z: Empty, a: FooBar, b: Foo_Bar) -> u64 { wrapping_add(a.x, b.y) }",
-            Refusal::Wit("encoding: program WIT: name `foo-bar` is defined more than once"),
-        ),
-        (
-            "enum Empty {}
-             fn main(x: Empty, foo_bar: u64, foo__bar: u64) -> u64 { 42 }",
-            Refusal::Wit("encoding: program WIT: empty variant"),
-        ),
-        (
-            "enum Example { FooBar, Foo_Bar }
-             fn main(a: Example, foo_bar: u64, foo__bar: u64) -> u64 { 42 }",
-            Refusal::Wit("encoding: program WIT: duplicate case `foo-bar`"),
-        ),
-        (
-            "struct Main { n: u64 } fn main(x: Main) -> u64 { x.n }",
-            Refusal::Wit("encoding: program WIT: duplicate name `main`"),
-        ),
-        (
-            "linear effect Ask { fn ask() -> i64; }
-             fn main(foo_bar: u64, foo__bar: u64) -> i64 {
-                 handle Ask in { Ask::ask() } with {
-                     return x => x,
-                     ask(k) => { let j = k; j(7) },
-                 }
-             }",
-            Refusal::Lowering("unsupported FirstClassContinuation in "),
-        ),
-    ];
-    for (source, refusal) in cases {
-        let input = scratch.write("main.ves", source);
-        for no_opt in [false, true] {
-            let text = assert_refusal(&scratch.0, &input, no_opt);
-            let detail = text.strip_prefix(WASM_REFUSAL_PREFIX).unwrap_or_else(|| {
-                panic!("{source}: not a wasm refusal: {text}");
-            });
-            match &refusal {
-                Refusal::Wit(message) => assert_eq!(detail.trim_end(), *message, "{source}"),
-                Refusal::Lowering(message) => {
-                    assert!(detail.starts_with(message), "{source}: {text}");
-                }
-            }
-        }
-    }
-}
-
-/// A function past the backend's block limit is refused by name, whether it
-/// is the entry or an earlier function.
-#[test]
-fn wasm_refuses_a_function_past_the_block_limit() {
-    let scratch = Scratch::new("wasm-block-limit");
-    let branches = "if x { n = wrapping_add(n, 1); }\n".repeat(BLOCK_LIMIT_BRANCHES);
-    let body = format!("let mut n: u64 = 0;\n{branches}n");
-    let entry_limit = format!("fn main(in x: bool) -> u64 {{ {body} }}\n");
-    let earlier_operation = format!(
-        "fn large(x: bool) -> u64 {{ {body} }}\n\
-         fn main(in x: bool) -> u64 {{\n\
-             let mut s = ChunkSeq::new[u64]();\n\
-             s.push(1);\n\
-             wrapping_add(s.len(), large(x))\n\
-         }}\n"
-    );
-    for (source, function) in [(entry_limit, "main"), (earlier_operation, "large")] {
-        let input = scratch.write("main.ves", &source);
-        // The unoptimized graph reaches the bound without timing the
-        // optimizer on a deliberately oversized function.
-        let text = assert_refusal(&scratch.0, &input, true);
-        assert_eq!(
-            text.lines().next().unwrap(),
-            format!("{WASM_REFUSAL_PREFIX}limit: {function}: more than {BLOCK_LIMIT} blocks")
-        );
-    }
-}
-
 /// An object written over a directory fails (exit 1, nothing written); written
-/// to a file it is an ELF object. Rust prints the OS error, `Is a directory`;
-/// Stage 2 names the output and says it could not write the object.
+/// to a file it is an ELF object. The error names the output and says it
+/// could not write the object.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn emit_object_reports_write_errors_and_writes_an_object() {
@@ -386,8 +149,7 @@ fn emit_cst_to_a_full_stdout_fails() {
 }
 
 /// The text commands fail when their output cannot be written: no silent
-/// success on a full stdout. (Rust panics with exit 101 and the OS error;
-/// Stage 2 exits 101 without a message.)
+/// success on a full stdout.
 #[cfg(target_os = "linux")]
 #[test]
 fn text_commands_to_a_full_stdout_fail() {
@@ -401,49 +163,6 @@ fn text_commands_to_a_full_stdout_fail() {
             .output()
             .unwrap();
         assert!(!output.status.success(), "{args:?}: {output:?}");
-    }
-}
-
-fn run_in_scratch(args: &[&str]) -> (Option<i32>, String, String) {
-    let scratch = Scratch::new("usage");
-    let output = vesper_in(&scratch.0).args(args).output().unwrap();
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr(&output),
-    )
-}
-
-/// `fmt --help` names `--proof-comments`, the mode a formatter that checks
-/// proof comments has.
-#[test]
-fn fmt_help_lists_proof_comments() {
-    for flag in ["--help", "-h"] {
-        let (status, stdout, stderr) = run_in_scratch(&["fmt", flag]);
-        assert_eq!(status, Some(0), "{stderr}");
-        assert!(stdout.starts_with(FMT_USAGE), "{stdout}");
-        assert!(stdout.contains("Proof-comment mode formats"), "{stdout}");
-    }
-}
-
-/// `verify` without `--format` or `--extract-lean` runs the native verifier;
-/// its help names the extraction mode and a bare call asks for a source.
-#[test]
-fn verify_default_mode_asks_for_a_source() {
-    for flag in ["--help", "-h"] {
-        let (status, stdout, stderr) = run_in_scratch(&["verify", flag]);
-        assert_eq!(status, Some(0), "{stderr}");
-        assert!(stdout.starts_with(VERIFY_USAGE), "{stdout}");
-        assert!(
-            stdout.contains("--extract-lean (alias --extract)"),
-            "{stdout}"
-        );
-    }
-    for args in [&["verify"][..], &["verify", "--json"]] {
-        let (status, stdout, stderr) = run_in_scratch(args);
-        assert_eq!(status, Some(REFUSED));
-        assert_eq!(stdout, "");
-        assert_eq!(stderr, "vesper: verify requires a source file\n");
     }
 }
 
@@ -647,7 +366,7 @@ const FMT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 #[cfg(target_os = "linux")]
 const MESSY: &[u8] = b"fn main() -> i64 {   1 }\n";
 #[cfg(target_os = "linux")]
-const CANONICAL: &[u8] = b"fn main() -> i64 {\n    1\n}\n";
+const CANONICAL: &[u8] = b"fn main() -> i64 { 1 }\n";
 
 /// The `vesper fmt` fixture: canonical, noncanonical, damaged, oversized and
 /// non-UTF-8 sources, skipped and symlinked directories, and on Unix names
@@ -773,7 +492,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &[],
         code: 1,
-        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 }\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 }\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (16 files, 11 formatted, 0 need formatting, 3 errors)\n",
+        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 } at line 1, column 7\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 } at line 3, column 1\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (16 files, 11 formatted, 0 need formatting, 3 errors)\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[
             "..ves",
@@ -792,14 +511,14 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--check"],
         code: 1,
-        stdout: "fmt: needs_format ./..ves\nfmt: needs_format ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 }\nfmt: needs_format ./big.ves\nfmt: needs_format ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 }\nfmt: needs_format ./ro.ves\nfmt: needs_format ./names/q\"\\\t\u{1}é.ves\nfmt: needs_format ./names/�.ves\nfmt: needs_format ./sub/c.ves\nfmt: needs_format ./sub/a/e.ves\nfmt: needs_format ./sub/deep/d.ves\nfmt: needs_format ./targets/y.ves\nfmt: error (16 files, 0 formatted, 11 need formatting, 3 errors)\n",
+        stdout: "fmt: needs_format ./..ves\nfmt: needs_format ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 } at line 1, column 7\nfmt: needs_format ./big.ves\nfmt: needs_format ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 } at line 3, column 1\nfmt: needs_format ./ro.ves\nfmt: needs_format ./names/q\"\\\t\u{1}é.ves\nfmt: needs_format ./names/�.ves\nfmt: needs_format ./sub/c.ves\nfmt: needs_format ./sub/a/e.ves\nfmt: needs_format ./sub/deep/d.ves\nfmt: needs_format ./targets/y.ves\nfmt: error (16 files, 0 formatted, 11 need formatting, 3 errors)\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["--json"],
         code: 1,
-        stdout: "{\"check\":false,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./..ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 }\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"formatted\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 }\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./ro.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/�.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/deep/d.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./targets/y.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":11,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./..ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"formatted\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 } at line 3, column 1\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./ro.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/�.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/deep/d.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./targets/y.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":11,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[
             "..ves",
@@ -818,7 +537,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 }\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"needs_format\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 }\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":11,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":3,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"path\":\"./bad.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":262145,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./big.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":262144,\"mode\":\"source\",\"output_bytes\":1,\"path\":\"./edge.ves\",\"status\":\"needs_format\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"error\":\"cannot format source: Syntax { offset: 29 } at line 3, column 1\",\"path\":\"./rec.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":11,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[],
     },
@@ -843,14 +562,14 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--recovery", "--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":1,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":27,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":6,\"mode\":\"recovery\",\"output_bytes\":6,\"path\":\"./bad.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262145,\"mode\":\"recovery\",\"output_bytes\":262145,\"path\":\"./big.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262144,\"mode\":\"recovery\",\"output_bytes\":262144,\"path\":\"./edge.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":29,\"mode\":\"recovery\",\"output_bytes\":31,\"path\":\"./rec.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":27,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"recovery\",\"needs_format\":10,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":1,\"file_count\":16,\"files\":[{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./..ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./a.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":23,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":6,\"mode\":\"recovery\",\"output_bytes\":6,\"path\":\"./bad.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262145,\"mode\":\"recovery\",\"output_bytes\":262145,\"path\":\"./big.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":262144,\"mode\":\"recovery\",\"output_bytes\":262144,\"path\":\"./edge.ves\",\"status\":\"unchanged\",\"width\":100},{\"error\":\"fmt input must be UTF-8\",\"path\":\"./latin.ves\",\"status\":\"error\"},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":29,\"mode\":\"recovery\",\"output_bytes\":31,\"path\":\"./rec.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./ro.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./names/�.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":false,\"check\":true,\"edits\":0,\"input_bytes\":23,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"path\":\"./targets/y.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"recovery\",\"needs_format\":10,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 1 file(s) could not be formatted\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["."],
         code: 1,
-        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 }\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 }\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (16 files, 11 formatted, 0 need formatting, 3 errors)\n",
+        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 } at line 1, column 7\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 } at line 3, column 1\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (16 files, 11 formatted, 0 need formatting, 3 errors)\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[
             "..ves",
@@ -869,7 +588,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["./"],
         code: 1,
-        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 }\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 }\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (16 files, 11 formatted, 0 need formatting, 3 errors)\n",
+        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 } at line 1, column 7\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 } at line 3, column 1\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (16 files, 11 formatted, 0 need formatting, 3 errors)\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[
             "..ves",
@@ -888,7 +607,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &[".", "sub"],
         code: 1,
-        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 }\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 }\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (20 files, 11 formatted, 0 need formatting, 3 errors)\n",
+        stdout: "fmt: formatted ./..ves\nfmt: formatted ./a.ves\nfmt: error ./bad.ves: cannot format source: Syntax { offset: 6 } at line 1, column 7\nfmt: formatted ./big.ves\nfmt: formatted ./edge.ves\nfmt: error ./latin.ves: fmt input must be UTF-8\nfmt: error ./rec.ves: cannot format source: Syntax { offset: 29 } at line 3, column 1\nfmt: formatted ./ro.ves\nfmt: formatted ./names/q\"\\\t\u{1}é.ves\nfmt: formatted ./names/�.ves\nfmt: formatted ./sub/c.ves\nfmt: formatted ./sub/a/e.ves\nfmt: formatted ./sub/deep/d.ves\nfmt: formatted ./targets/y.ves\nfmt: error (20 files, 11 formatted, 0 need formatting, 3 errors)\n",
         stderr: "vesper: 3 file(s) could not be formatted\n",
         rewritten: &[
             "..ves",
@@ -921,7 +640,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["sub//", "--json"],
         code: 0,
-        stdout: "{\"check\":false,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub//deep/d.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":3,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//c.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//a/e.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub//deep/d.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":3,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["sub/a/e.ves", "sub/c.ves", "sub/deep/d.ves"],
     },
@@ -935,7 +654,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["sub", "--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":true,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":3,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":0,\"file_count\":4,\"files\":[{\"changed\":false,\"check\":true,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/b.ves\",\"status\":\"unchanged\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/c.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/a/e.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"sub/deep/d.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":3,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
@@ -956,21 +675,21 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["--json", "a.ves"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["a.ves"],
     },
     FmtCase {
         args: &["--json", "--check", "a.ves"],
         code: 1,
-        stdout: "{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["--recovery", "--json", "a.ves"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"edits\":1,\"input_bytes\":25,\"mode\":\"recovery\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["a.ves"],
     },
@@ -984,7 +703,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["a.ves", "b.ves", "--json"],
         code: 0,
-        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":1,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"a.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":1,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["a.ves"],
     },
@@ -998,7 +717,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["b.ves", "--json"],
         code: 0,
-        stdout: "{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"unchanged\",\"width\":100}\n",
+        stdout: "{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"unchanged\",\"width\":100}\n",
         stderr: "",
         rewritten: &[],
     },
@@ -1006,20 +725,20 @@ const FMT_CASES: &[FmtCase] = &[
         args: &["bad.ves"],
         code: 1,
         stdout: "",
-        stderr: "vesper: cannot format source: Syntax { offset: 6 }\n",
+        stderr: "vesper: cannot format source: Syntax { offset: 6 } at line 1, column 7\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["bad.ves", "--json"],
         code: 1,
-        stdout: "{\"error\":\"cannot format source: Syntax { offset: 6 }\",\"schema_version\":1,\"status\":\"error\"}\n",
-        stderr: "vesper: cannot format source: Syntax { offset: 6 }\n",
+        stdout: "{\"error\":\"cannot format source: Syntax { offset: 6 } at line 1, column 7\",\"schema_version\":1,\"status\":\"error\"}\n",
+        stderr: "vesper: cannot format source: Syntax { offset: 6 } at line 1, column 7\n",
         rewritten: &[],
     },
     FmtCase {
         args: &["bad.ves", "a.ves"],
         code: 1,
-        stdout: "fmt: error bad.ves: cannot format source: Syntax { offset: 6 }\nfmt: formatted a.ves\nfmt: error (2 files, 1 formatted, 0 need formatting, 1 errors)\n",
+        stdout: "fmt: error bad.ves: cannot format source: Syntax { offset: 6 } at line 1, column 7\nfmt: formatted a.ves\nfmt: error (2 files, 1 formatted, 0 need formatting, 1 errors)\n",
         stderr: "vesper: 1 file(s) could not be formatted\n",
         rewritten: &["a.ves"],
     },
@@ -1027,7 +746,7 @@ const FMT_CASES: &[FmtCase] = &[
         args: &["rec.ves"],
         code: 1,
         stdout: "",
-        stderr: "vesper: cannot format source: Syntax { offset: 29 }\n",
+        stderr: "vesper: cannot format source: Syntax { offset: 29 } at line 3, column 1\n",
         rewritten: &[],
     },
     FmtCase {
@@ -1089,7 +808,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["..ves", "--json"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["..ves"],
     },
@@ -1110,7 +829,7 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["missing.ves", "b.ves", "--json"],
         code: 1,
-        stdout: "{\"check\":false,\"errors\":1,\"file_count\":2,\"files\":[{\"error\":\"No such file or directory (os error 2)\",\"path\":\"missing.ves\",\"status\":\"error\"},{\"changed\":false,\"check\":false,\"input_bytes\":27,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":1,\"file_count\":2,\"files\":[{\"error\":\"No such file or directory (os error 2)\",\"path\":\"missing.ves\",\"status\":\"error\"},{\"changed\":false,\"check\":false,\"input_bytes\":23,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"b.ves\",\"status\":\"unchanged\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"error\",\"width\":100}\n",
         stderr: "vesper: 1 file(s) could not be formatted\n",
         rewritten: &[],
     },
@@ -1164,17 +883,17 @@ const FMT_CASES: &[FmtCase] = &[
         rewritten: &[],
     },
     FmtCase {
-        args: &["-"],
+        args: &["-x"],
         code: 1,
         stdout: "",
-        stderr: "vesper: unknown fmt option '-'\n",
+        stderr: "vesper: unknown fmt option '-x'\n",
         rewritten: &[],
     },
     FmtCase {
-        args: &["-", "--json"],
+        args: &["-x", "--json"],
         code: 1,
-        stdout: "{\"error\":\"unknown fmt option '-'\",\"schema_version\":1,\"status\":\"error\"}\n",
-        stderr: "vesper: unknown fmt option '-'\n",
+        stdout: "{\"error\":\"unknown fmt option '-x'\",\"schema_version\":1,\"status\":\"error\"}\n",
+        stderr: "vesper: unknown fmt option '-x'\n",
         rewritten: &[],
     },
     FmtCase {
@@ -1264,14 +983,14 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["names", "--json"],
         code: 0,
-        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/�.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":2,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"check\":false,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"formatted\",\"width\":100},{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/�.ves\",\"status\":\"formatted\",\"width\":100}],\"formatted\":2,\"mode\":\"source\",\"needs_format\":0,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["names/q\"\\\t\u{1}é.ves", "names/�.ves"],
     },
     FmtCase {
         args: &["names", "--check", "--json"],
         code: 1,
-        stdout: "{\"check\":true,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"path\":\"names/�.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":2,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stdout: "{\"check\":true,\"errors\":0,\"file_count\":2,\"files\":[{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/q\\\"\\\\\\t\\u0001é.ves\",\"status\":\"needs_format\",\"width\":100},{\"changed\":true,\"check\":true,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"path\":\"names/�.ves\",\"status\":\"needs_format\",\"width\":100}],\"formatted\":0,\"mode\":\"source\",\"needs_format\":2,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
         stderr: "vesper: source is not canonically formatted\n",
         rewritten: &[],
     },
@@ -1285,320 +1004,86 @@ const FMT_CASES: &[FmtCase] = &[
     FmtCase {
         args: &["ro.ves", "--json"],
         code: 0,
-        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":27,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
+        stdout: "{\"changed\":true,\"check\":false,\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"formatted\",\"width\":100}\n",
         stderr: "",
         rewritten: &["ro.ves"],
     },
-];
-
-/// What a read-only command prints for one argument vector.
-struct Answer {
-    args: &'static [&'static str],
-    code: i32,
-    stdout: &'static str,
-    stderr: &'static str,
-}
-
-fn seed_graph_tree(dir: &Path) {
-    let lock = serde_json::json!({
-        "schema_version": 1,
-        "roots": ["@acme/app"],
-        "packages": [
-            {
-                "name": "@acme/app",
-                "version": "1.0.0",
-                "source": { "kind": "path", "path": "." },
-                "digest": "0".repeat(64),
-                "features": [],
-                "capability_ceiling": ["Fail"],
-                "required_capabilities": ["Fail"],
-                "forbid_unsafe_ffi": true,
-                "dependencies": [
-                    {
-                        "package": "@acme/lib",
-                        "requirement": "^1.0",
-                        "allowed_capabilities": ["Fail"],
-                        "requested_features": ["std"]
-                    }
-                ],
-                "system_dependencies": []
-            },
-            {
-                "name": "@acme/lib",
-                "version": "1.2.0",
-                "source": { "kind": "path", "path": "lib" },
-                "digest": "1".repeat(64),
-                "features": ["std"],
-                "capability_ceiling": ["Fail"],
-                "required_capabilities": [],
-                "forbid_unsafe_ffi": true,
-                "dependencies": [],
-                "system_dependencies": []
-            }
-        ],
-        "system_packages": []
-    });
-    fs::write(
-        dir.join("Loom.lock"),
-        serde_json::to_vec_pretty(&lock).unwrap(),
-    )
-    .unwrap();
-    fs::write(dir.join("bad.lock"), "{not-json").unwrap();
-    // A snapshot in the `Solution` schema that validates, with a native
-    // dependency, an unused native selection and an unreachable package,
-    // and one that does not (a root the selections do not meet).
-    let valid = serde_json::json!({
-        "schema_version": 1,
-        "roots": [{ "name": "@acme/app", "version": "^1" }],
-        "packages": [
-            {
-                "manifest": {
-                    "package": {
-                        "name": "@acme/app",
-                        "version": "1.0.0",
-                        "edition": "2026",
-                        "capability_ceiling": ["Fail", "Net"]
-                    },
-                    "dependencies": {
-                        "@acme/lib": { "version": "^1.2", "effects": ["Fail", "Net"], "features": ["std"] }
-                    },
-                    "features": {
-                        "default": { "enables_effects": ["Fail"], "sys_deps": ["zlib ^1.2"] }
-                    }
-                },
-                "features": ["default"]
-            },
-            {
-                "manifest": {
-                    "package": {
-                        "name": "@acme/lib",
-                        "version": "1.2.0",
-                        "edition": "2026",
-                        "capability_ceiling": ["Fail", "Net"]
-                    },
-                    "features": { "std": { "enables_effects": ["Net"] } }
-                }
-            },
-            {
-                "manifest": {
-                    "package": { "name": "@acme/unused", "version": "0.1.0", "edition": "2026" }
-                }
-            }
-        ],
-        "system_packages": [
-            { "name": "zlib", "version": "1.2.13" },
-            { "name": "libc", "version": "0.2.0" }
-        ]
-    });
-    fs::write(
-        dir.join("valid.lock"),
-        serde_json::to_vec_pretty(&valid).unwrap(),
-    )
-    .unwrap();
-    let mut invalid = valid;
-    invalid["roots"][0]["version"] = serde_json::json!("^9");
-    fs::write(
-        dir.join("invalid.lock"),
-        serde_json::to_vec(&invalid).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        dir.join("empty.lock"),
-        r#"{"schema_version":1,"roots":[],"packages":[],"system_packages":[]}"#,
-    )
-    .unwrap();
-}
-
-/// `vesper graph` over a lock snapshot fixture: help, argument errors, the
-/// text, JSON and DOT reports, package filters, inverted edges and the
-/// refusals of a damaged, empty or invalid snapshot.
-#[test]
-fn graph_answers_every_vector() {
-    let scratch = Scratch::new("graph");
-    seed_graph_tree(&scratch.0);
-    let mut failures = vec![];
-    for case in GRAPH_CASES {
-        let output = vesper_in(&scratch.0).args(case.args).output().unwrap();
-        let got = (
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr(&output),
-        );
-        let want = (
-            Some(case.code),
-            case.stdout.to_owned(),
-            case.stderr.to_owned(),
-        );
-        if got != want {
-            failures.push(format!("{:?}:\n  want {want:?}\n  got  {got:?}", case.args));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-const GRAPH_CASES: &[Answer] = &[
-    Answer {
-        args: &["graph", "--help"],
+    FmtCase {
+        args: &["--check", "--diff", "a.ves"],
+        code: 1,
+        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 { 1 }\nfmt: needs_format\n",
+        stderr: "vesper: source is not canonically formatted\n",
+        rewritten: &[],
+    },
+    FmtCase {
+        args: &["--diff", "a.ves"],
+        code: 1,
+        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 { 1 }\nfmt: needs_format\n",
+        stderr: "vesper: source is not canonically formatted\n",
+        rewritten: &[],
+    },
+    FmtCase {
+        args: &["--diff", "b.ves"],
         code: 0,
-        stdout: "Usage: vesper graph [Loom.lock] [--package @org/name] [--invert] [--json|--dot]\n\nInspect declared snapshot metadata without resolving, executing or modifying files.\n--package selects a reachable package and its dependency closure.\n--invert follows dependents instead, and reverses drawn arrows.\n--json emits the versioned inspection report; --dot emits Graphviz DOT.\n",
+        stdout: "fmt: unchanged\n",
         stderr: "",
+        rewritten: &[],
     },
-    Answer {
-        args: &["graph", "-h"],
+    FmtCase {
+        args: &["--diff", "--json", "a.ves"],
+        code: 1,
+        stdout: "{\"changed\":true,\"check\":true,\"diff\":\"--- a/a.ves\\n+++ b/a.ves\\n@@ -1 +1 @@\\n-fn main() -> i64 {   1 }\\n+fn main() -> i64 { 1 }\\n\",\"input_bytes\":25,\"mode\":\"source\",\"output_bytes\":23,\"schema_version\":1,\"status\":\"needs_format\",\"width\":100}\n",
+        stderr: "vesper: source is not canonically formatted\n",
+        rewritten: &[],
+    },
+    FmtCase {
+        args: &["--check", "--diff", "a.ves", "b.ves"],
+        code: 1,
+        stdout: "--- a/a.ves\n+++ b/a.ves\n@@ -1 +1 @@\n-fn main() -> i64 {   1 }\n+fn main() -> i64 { 1 }\nfmt: needs_format a.ves\nfmt: needs_format (2 files, 0 formatted, 1 need formatting, 0 errors)\n",
+        stderr: "vesper: source is not canonically formatted\n",
+        rewritten: &[],
+    },
+    FmtCase {
+        args: &["--exclude", "sub", "--check", "sub"],
         code: 0,
-        stdout: "Usage: vesper graph [Loom.lock] [--package @org/name] [--invert] [--json|--dot]\n\nInspect declared snapshot metadata without resolving, executing or modifying files.\n--package selects a reachable package and its dependency closure.\n--invert follows dependents instead, and reverses drawn arrows.\n--json emits the versioned inspection report; --dot emits Graphviz DOT.\n",
+        stdout: "fmt: unchanged (0 files, 0 formatted, 0 need formatting, 0 errors)\n",
         stderr: "",
+        rewritten: &[],
     },
-    Answer {
-        args: &["graph", "--unknown"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: unknown graph option '--unknown'\n",
-    },
-    Answer {
-        args: &["graph", "--package"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: --package requires a package name\n",
-    },
-    Answer {
-        args: &["graph", "--package", "@acme/app", "--package", "@acme/lib"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: --package may only be specified once\n",
-    },
-    Answer {
-        args: &["graph", "--package", "bad", "--json", "--dot"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: invalid package name 'bad'; use @org/name or reserved std/name\n",
-    },
-    Answer {
-        args: &["graph", "--json", "--dot"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: --json and --dot cannot be combined\n",
-    },
-    Answer {
-        args: &["graph", "Loom.lock", "bad.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: graph accepts one solution snapshot\n",
-    },
-    Answer {
-        args: &["graph", "missing.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: missing.lock: No such file or directory (os error 2)\n",
-    },
-    Answer {
-        args: &["graph", "bad.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: bad.lock: invalid lockfile: key must be a string at line 1 column 2\n",
-    },
-    Answer {
-        args: &["graph", "empty.lock"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: snapshot must declare at least one root\n",
-    },
-    Answer {
-        args: &["graph", "empty.lock", "--json"],
-        code: 1,
-        stdout: "{\n  \"error\": {\n    \"diagnostics\": [],\n    \"kind\": \"invalid_snapshot\",\n    \"message\": \"snapshot must declare at least one root\"\n  },\n  \"schema_version\": 1,\n  \"status\": \"error\"\n}\n",
-        stderr: "vesper: snapshot must declare at least one root\n",
-    },
-    Answer {
-        args: &["graph"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "Loom.lock", "--json"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "Loom.lock", "--dot"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "--package", "@acme/lib", "--invert"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "--package", "@acme/missing", "--json"],
-        code: 1,
-        stdout: "",
-        stderr: "vesper: Loom.lock: invalid lockfile: unknown field `capability_ceiling`, expected `manifest` or `features` at line 4 column 26\n",
-    },
-    Answer {
-        args: &["graph", "valid.lock"],
-        code: 0,
-        stdout: "Package graph (declared metadata; dependencies)\nCapability requirements describe the full validated snapshot, including when filtered.\n@acme/app 1.0.0 [root]\n  features: [default]\n  declared ceiling: [Fail, Net]\n  required capabilities: [Fail, Net]\n  forbid unsafe FFI: true\n@acme/lib 1.2.0\n  features: [std]\n  declared ceiling: [Fail, Net]\n  required capabilities: [Fail, Net]\n  forbid unsafe FFI: true\nDependency constraints (dependent -> dependency):\n  @acme/app -> @acme/lib: ^1.2; ceiling [Fail, Net]; requested features [std]\n  @acme/app -> native zlib 1.2.13: ^1.2\nUnreachable packages excluded: @acme/unused\nUnused native selections excluded: [libc]\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--json"],
-        code: 0,
-        stdout: "{\n  \"schema_version\": 1,\n  \"status\": \"graph\",\n  \"basis\": \"declared_metadata\",\n  \"direction\": \"dependencies\",\n  \"focus\": null,\n  \"snapshot_roots\": [\n    \"@acme/app\"\n  ],\n  \"packages\": {\n    \"@acme/app\": {\n      \"version\": \"1.0.0\",\n      \"features\": [\n        \"default\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": true\n    },\n    \"@acme/lib\": {\n      \"version\": \"1.2.0\",\n      \"features\": [\n        \"std\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": false\n    }\n  },\n  \"system_packages\": {\n    \"zlib\": \"1.2.13\"\n  },\n  \"dependencies\": [\n    {\n      \"dependent\": \"@acme/app\",\n      \"dependency\": \"@acme/lib\",\n      \"requirement\": \"^1.2\",\n      \"allowed_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"requested_features\": [\n        \"std\"\n      ]\n    }\n  ],\n  \"system_dependencies\": [\n    {\n      \"package\": \"@acme/app\",\n      \"system\": \"zlib\",\n      \"requirement\": \"^1.2\"\n    }\n  ],\n  \"unused_packages\": [\n    \"@acme/unused\"\n  ],\n  \"unused_system_packages\": [\n    \"libc\"\n  ]\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--dot"],
-        code: 0,
-        stdout: "digraph vesper {\n  graph [label=\"Declared metadata: dependencies\"];\n  \"pkg:@acme/app\" [shape=box, label=\"@acme/app 1.0.0 [root]\\nfeatures: [default]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=2];\n  \"pkg:@acme/lib\" [shape=box, label=\"@acme/lib 1.2.0\\nfeatures: [std]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=1];\n  \"sys:zlib\" [shape=ellipse, label=\"native zlib 1.2.13\"];\n  \"pkg:@acme/app\" -> \"pkg:@acme/lib\" [label=\"@acme/app requires @acme/lib\\nrequirement: ^1.2\\nceiling: [Fail, Net]\\nrequested features: [std]\"];\n  \"pkg:@acme/app\" -> \"sys:zlib\" [label=\"@acme/app requires native zlib\\nrequirement: ^1.2\"];\n}\n",
-        stderr: "",
-    },
-    Answer {
+    FmtCase {
         args: &[
-            "graph",
-            "valid.lock",
-            "--package",
-            "@acme/lib",
-            "--invert",
-            "--dot",
+            "--check",
+            "--exclude",
+            "sub/deep",
+            "--exclude",
+            "./sub/a/",
+            "sub",
         ],
-        code: 0,
-        stdout: "digraph vesper {\n  graph [label=\"Declared metadata: dependents\"];\n  \"pkg:@acme/app\" [shape=box, label=\"@acme/app 1.0.0 [root]\\nfeatures: [default]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=2];\n  \"pkg:@acme/lib\" [shape=box, label=\"@acme/lib 1.2.0\\nfeatures: [std]\\ndeclared: [Fail, Net]\\nrequired: [Fail, Net]\", peripheries=1];\n  \"sys:zlib\" [shape=ellipse, label=\"native zlib 1.2.13\"];\n  \"pkg:@acme/lib\" -> \"pkg:@acme/app\" [label=\"@acme/app requires @acme/lib\\nrequirement: ^1.2\\nceiling: [Fail, Net]\\nrequested features: [std]\"];\n  \"sys:zlib\" -> \"pkg:@acme/app\" [label=\"@acme/app requires native zlib\\nrequirement: ^1.2\"];\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--package", "@acme/app", "--json"],
-        code: 0,
-        stdout: "{\n  \"schema_version\": 1,\n  \"status\": \"graph\",\n  \"basis\": \"declared_metadata\",\n  \"direction\": \"dependencies\",\n  \"focus\": \"@acme/app\",\n  \"snapshot_roots\": [\n    \"@acme/app\"\n  ],\n  \"packages\": {\n    \"@acme/app\": {\n      \"version\": \"1.0.0\",\n      \"features\": [\n        \"default\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": true\n    },\n    \"@acme/lib\": {\n      \"version\": \"1.2.0\",\n      \"features\": [\n        \"std\"\n      ],\n      \"capability_ceiling\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"required_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"forbid_unsafe_ffi\": true,\n      \"is_root\": false\n    }\n  },\n  \"system_packages\": {\n    \"zlib\": \"1.2.13\"\n  },\n  \"dependencies\": [\n    {\n      \"dependent\": \"@acme/app\",\n      \"dependency\": \"@acme/lib\",\n      \"requirement\": \"^1.2\",\n      \"allowed_capabilities\": [\n        \"Fail\",\n        \"Net\"\n      ],\n      \"requested_features\": [\n        \"std\"\n      ]\n    }\n  ],\n  \"system_dependencies\": [\n    {\n      \"package\": \"@acme/app\",\n      \"system\": \"zlib\",\n      \"requirement\": \"^1.2\"\n    }\n  ],\n  \"unused_packages\": [\n    \"@acme/unused\"\n  ],\n  \"unused_system_packages\": [\n    \"libc\"\n  ]\n}\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--package", "@acme/lib"],
-        code: 0,
-        stdout: "Package graph (declared metadata; dependencies)\nfocus: @acme/lib\nCapability requirements describe the full validated snapshot, including when filtered.\n@acme/lib 1.2.0\n  features: [std]\n  declared ceiling: [Fail, Net]\n  required capabilities: [Fail, Net]\n  forbid unsafe FFI: true\nDependency constraints (dependent -> dependency):\nUnreachable packages excluded: @acme/unused\nUnused native selections excluded: [libc]\n",
-        stderr: "",
-    },
-    Answer {
-        args: &["graph", "valid.lock", "--package", "@acme/unused", "--json"],
         code: 1,
-        stdout: "{\n  \"error\": {\n    \"diagnostics\": [],\n    \"kind\": \"unknown_package\",\n    \"message\": \"package '@acme/unused' is not reachable from the snapshot roots\"\n  },\n  \"schema_version\": 1,\n  \"status\": \"error\"\n}\n",
-        stderr: "vesper: package '@acme/unused' is not reachable from the snapshot roots\n",
+        stdout: "fmt: needs_format sub/c.ves\nfmt: needs_format (2 files, 0 formatted, 1 need formatting, 0 errors)\n",
+        stderr: "vesper: source is not canonically formatted\n",
+        rewritten: &[],
     },
-    Answer {
-        args: &["graph", "invalid.lock"],
+    FmtCase {
+        args: &["--exclude"],
         code: 1,
         stdout: "",
-        stderr: "vesper: invalid snapshot: 1 validation diagnostic(s)\n",
+        stderr: "vesper: fmt option '--exclude' needs a value\n",
+        rewritten: &[],
     },
-    Answer {
-        args: &["graph", "invalid.lock", "--json"],
+    FmtCase {
+        args: &["--exclude-from", "missing.txt"],
         code: 1,
-        stdout: "{\n  \"error\": {\n    \"diagnostics\": [\n      {\n        \"code\": \"version_mismatch\",\n        \"message\": \"1.0.0 does not satisfy ^9\",\n        \"package\": \"@acme/app\",\n        \"subject\": \"root\"\n      }\n    ],\n    \"kind\": \"invalid_snapshot\",\n    \"message\": \"invalid snapshot: 1 validation diagnostic(s)\"\n  },\n  \"schema_version\": 1,\n  \"status\": \"error\"\n}\n",
-        stderr: "vesper: invalid snapshot: 1 validation diagnostic(s)\n",
+        stdout: "",
+        stderr: "vesper: cannot read exclusion file missing.txt\n",
+        rewritten: &[],
+    },
+    FmtCase {
+        args: &["--diff", "bad.ves"],
+        code: 1,
+        stdout: "",
+        stderr: "vesper: cannot format source: Syntax { offset: 6 } at line 1, column 7\n",
+        rewritten: &[],
     },
 ];
 

@@ -1,14 +1,14 @@
-//! Wave-seven OTAP columns: resources and scopes with attributes, span kind,
+//! OTAP columns: resources and scopes with attributes, span kind,
 //! trace state, dropped counts, events and links, histogram sum/min/max and
 //! data-point attributes, logs; upstream delta and quasi-delta id encodings;
-//! dictionaries of the new columns; automatic batch splitting; and the PII
-//! boundary across every new attribute set.
+//! dictionaries of these columns; automatic batch splitting; and the PII
+//! boundary across every one of these attribute sets.
 
 use arrow_array::{
-    ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray, Int32Array,
-    RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, types::UInt8Type,
+    types::UInt8Type, ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray,
+    Int32Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt16Array, UInt8Array,
 };
-use arrow_ipc::{MessageHeader, root_as_message, writer::StreamWriter};
+use arrow_ipc::{root_as_message, writer::StreamWriter, MessageHeader};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use core::num::NonZeroU64;
 use std::sync::Arc;

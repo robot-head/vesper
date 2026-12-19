@@ -1,22 +1,22 @@
-//! The Stage 2 port builder (bootstrap switch slice 3, lane E, #2666).
+//! The Stage 2 port builder.
 //!
 //! `vesper-port-builder.wasm` (`//:vesper-port-builder.wasm`) is
 //! packages/vesper-port-builder built by Stage 2 and composed with the
 //! Cranelift component, so the pinned wasmtime CLI runs it with nothing
 //! else. It writes `vesper build --lib`'s three outputs for a port package,
-//! or declines some of them; a declined port is built by the Rust compiler
-//! instead, so the outputs never mix the two compilers.
+//! or declines some of them; a declined port is built by the fallback
+//! compiler instead, so the outputs never mix the two compilers.
 //!
 //! [`BUILDER_ENV`] turns it on for [`crate::Port::build`];
-//! `vesper-port-build` (src/bin) does the same for
-//! tools/bazel/vesper_port.bzl under `--config=stage2-ports`. The Vesper
+//! the `--port-object` mode of packages/vesper-stage2-driver (Vesper, #7783)
+//! does the same for tools/bazel/vesper_port.bzl. The Vesper
 //! backend gate (`VESPER_STAGE2_BACKEND=sh7`) rejects declines instead of
 //! falling back.
 use backend::Backend;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Path of `vesper-port-builder.wasm`: try it before the Rust compiler.
+/// Path of `vesper-port-builder.wasm`: try it before the fallback compiler.
 pub const BUILDER_ENV: &str = "VESPER_PORT_BUILDER";
 /// The wasmtime CLI that runs the builder ([`WASMTIME_FALLBACK_ENV`], then
 /// `wasmtime` on `PATH`, when unset).
@@ -30,8 +30,8 @@ const SERIAL_VERSION: &str = "vesper-stage2-serial 0.1.0";
 pub const VERBOSE_ENV: &str = "VESPER_PORT_BUILDER_VERBOSE";
 
 /// crates/vesper-port-harness/stage2_objects.bzl: the libraries whose Stage 2
-/// object is byte-identical with the Rust compiler's, which
-/// tools/bazel/vesper_port.bzl builds with the builder by default (#2834).
+/// object reproduces, which tools/bazel/vesper_port.bzl builds with the
+/// builder by default.
 const DEFAULT_OBJECTS_FILE: &str = include_str!("../stage2_objects.bzl");
 /// The line that opens the list in [`DEFAULT_OBJECTS_FILE`].
 const DEFAULT_OBJECTS_OPEN: &str = "STAGE2_OBJECTS = [";
@@ -49,8 +49,8 @@ pub fn default_objects() -> Vec<&'static str> {
 }
 
 /// The libraries whose Stage 2 object is identical but is only checked on a
-/// schedule (`STAGE2_SCHEDULED_OBJECTS`): Bazel keeps building them with the
-/// Rust compiler.
+/// schedule (`STAGE2_SCHEDULED_OBJECTS`): Bazel builds them with the shipped
+/// compiler.
 pub fn scheduled_objects() -> Vec<&'static str> {
     objects_listed_under(SCHEDULED_OBJECTS_OPEN)
 }
@@ -104,24 +104,28 @@ const BUILT: u64 = 0;
 /// reservation.
 const MEMORY_RESERVATION_OPTION: &str = "memory-reservation";
 /// The address space Wasmtime reserves for each linear memory of the port
-/// and exe builders: the exe builder's 16 GiB memory64 ceiling, above the
-/// port builder's 8 GiB heap. Reserving it commits no RAM. Under Wasmtime's
+/// builder and precompiled tools. Reserving it commits no RAM. Under Wasmtime's
 /// smaller default, a 64-bit heap that grows past its reservation moves:
 /// Wasmtime copies the whole accessible heap into a new mapping, so both are
-/// resident for a moment and the copy commits every page. hybrid_driver's
-/// first port-builder process peaked at 13.2 GB that way, for an 8 GiB heap
-/// (#6459).
+/// resident for a moment and the copy commits every page: an 8 GiB heap can
+/// peak at about 13 GB that way.
 pub const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The raw, single-threaded executable builder has a private 35-bit heap.
+const EXE_RESERVATION_BYTES: u64 = 1 << 35;
 
 /// The Wasmtime options that reserve [`MEMORY_RESERVATION_BYTES`] for each
 /// linear memory, on a 64-bit host (none on a 32-bit one, whose address
 /// space cannot hold it). A precompiled component must be compiled with the
 /// same options it runs with: Wasmtime refuses to load it otherwise.
 pub fn memory_reservation_args() -> Vec<String> {
+    reservation_args(MEMORY_RESERVATION_BYTES)
+}
+
+fn reservation_args(bytes: u64) -> Vec<String> {
     if cfg!(target_pointer_width = "64") {
         vec![
             "-O".to_string(),
-            format!("{MEMORY_RESERVATION_OPTION}={MEMORY_RESERVATION_BYTES}"),
+            format!("{MEMORY_RESERVATION_OPTION}={bytes}"),
         ]
     } else {
         Vec::new()
@@ -224,6 +228,14 @@ fn check_serial_version(version: &[u8]) -> Result<(), String> {
 /// Start each raw builder phase on the selected host. An explicit serial
 /// selection must never run another engine, even for an explicit Request.
 pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, String> {
+    builder_with_reservation(runtime, backend, MEMORY_RESERVATION_BYTES)
+}
+
+fn builder_with_reservation(
+    runtime: &Path,
+    backend: Backend,
+    bytes: u64,
+) -> Result<Command, String> {
     if let Some(serial) = serial_path(backend) {
         let canonical = |path: &Path| {
             path.canonicalize()
@@ -255,13 +267,13 @@ pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, Stri
     }
     // Keep Wasmtime's reservation identical across compilation and execution.
     let mut command = Command::new(runtime);
-    command.arg("run").args(memory_reservation_args());
+    command.arg("run").args(reservation_args(bytes));
     Ok(command)
 }
 
 /// Run the builder on one port. `Ok` holds what it built or declined; an
 /// `Err` is a failure to run it at all (missing CLI, trap, unreadable
-/// status), which callers also answer with the Rust compiler.
+/// status), which callers also answer with the fallback compiler.
 pub fn build(r: &Request<'_>) -> Result<Outcome, String> {
     let backend = Backend::from_environment()?;
     backend.verify_builder(r.builder)?;
@@ -670,7 +682,7 @@ mod tests {
 
 /// Path of `vesper-exe-builder.wasm` (`//:vesper-exe-builder.wasm`):
 /// packages/vesper-exe-builder built by Stage 2 and composed with the
-/// Cranelift component (Stage 2 retirement slice 4e, #2752).
+/// Cranelift component.
 pub const EXE_BUILDER_ENV: &str = "VESPER_EXE_BUILDER";
 
 /// The object reason of a run that trapped in native-lib
@@ -688,17 +700,17 @@ const EXE_OBJECT_PHASE: &str = "object";
 const EXE_GENERICS_PHASE: &str = "generics";
 const EXE_BATCHED_OBJECT_PHASE: &str = "object-batched";
 const EXE_BATCH_PROTOCOL: &str = "generic-batches-v1";
+// What a `generics` run reports (`BATCHES_MORE` and `BATCHES_DONE` of
+// @vesper/exe-builder).
+const EXE_BATCHES_MORE: &str = "generic-batches-more";
+const EXE_BATCHES_DONE: &str = "generic-batches-done";
 const EXE_INLINE_SUFFIX: &str = ".inline";
 const EXE_WORDS_SUFFIX: &str = ".words";
 const EXE_FACTS_SUFFIX: &str = ".facts";
 const EXE_INSTANCE_CURSOR_SUFFIX: &str = ".instance-cursor";
-const EXE_INSTANCE_BATCH_SUFFIX: &str = ".instance-batch";
 const EXE_INSTANCES_SUFFIX: &str = ".instances";
-const INSTANCE_BATCH_HEADER_WORDS: usize = 6;
-const INSTANCE_BATCH_ROW_WORDS: u64 = 4;
-const INSTANCE_WORD_BYTES: usize = size_of::<u64>();
 
-/// The exe builder's phases after `request`, in order (#2931): each is one
+/// The exe builder's phases after `request`, in order: each is one
 /// run of the builder that reads the files the phases before it parked
 /// beside the object. A package whose whole build outgrows Stage 2's 4 GiB
 /// memory in one run is built this way.
@@ -714,14 +726,13 @@ pub const EXE_PHASES: [&str; 8] = [
 ];
 
 /// The files the phases park beside the object (`<object><suffix>`).
-pub const EXE_PHASE_SUFFIXES: [&str; 8] = [
+pub const EXE_PHASE_SUFFIXES: [&str; 7] = [
     ".walk",
     EXE_INLINE_SUFFIX,
     EXE_WORDS_SUFFIX,
     EXE_FACTS_SUFFIX,
     ".main",
     EXE_INSTANCE_CURSOR_SUFFIX,
-    EXE_INSTANCE_BATCH_SUFFIX,
     EXE_INSTANCES_SUFFIX,
 ];
 
@@ -770,7 +781,7 @@ fn wait_for_profiled_exe(
 }
 
 /// The native Stage 2 runner (crates/vesper-stage2-runner) for an exe
-/// builder built as a threaded core module (#7626). When set, every exe
+/// builder built as a threaded core module. When set, every exe
 /// builder run goes to it instead of the wasmtime CLI: the object phase's
 /// `parallel_for` then runs on worker threads.
 pub const EXE_RUNNER_ENV: &str = "VESPER_STAGE2_RUNNER";
@@ -783,7 +794,7 @@ const RUNNER_MAX_THREADS: &str = "--max-threads";
 const RUNNER_MEMORY_RESERVATION: &str = "--memory-reservation";
 // The builder is our own compiler, so a trap is a bug to fix rather than
 // a guest to contain. Without epoch checks a threaded module runs about a
-// fifth faster (#7168); after a trap the runner still sets the trap flag,
+// fifth faster; after a trap the runner still sets the trap flag,
 // wakes the pool and stops parked workers, and a busy worker ends when its
 // function does.
 const RUNNER_NO_EPOCH_INTERRUPTS: &str = "--no-epoch-interrupts";
@@ -850,7 +861,13 @@ impl ExeHost {
     ) -> Result<Command, String> {
         match self {
             Self::Wasmtime => {
-                let mut command = builder_command(wasmtime, backend)?;
+                let mut command =
+                    builder_with_reservation(wasmtime, backend, EXE_RESERVATION_BYTES)?;
+                if is_precompiled(builder) {
+                    command
+                        .args(WASMTIME_NO_CACHE)
+                        .arg(WASMTIME_ALLOW_PRECOMPILED);
+                }
                 for (key, value) in env {
                     command.arg("--env").arg(format!("{key}={value}"));
                 }
@@ -903,6 +920,70 @@ pub struct ExeRequest<'a> {
     pub scratch: &'a Path,
 }
 
+/// Set to [`EXE_PRECOMPILE_OFF`], this runs every exe builder phase from the
+/// raw module, which Wasmtime then JIT-compiles on each run. Otherwise a
+/// build compiles the module once ([`precompile_exe_builder`]).
+pub const EXE_PRECOMPILE_ENV: &str = "VESPER_STAGE2_EXE_PRECOMPILE";
+/// The value of [`EXE_PRECOMPILE_ENV`] that keeps the raw module.
+const EXE_PRECOMPILE_OFF: &str = "0";
+/// The file extension of a module `wasmtime compile` wrote.
+const PRECOMPILED_EXTENSION: &str = "cwasm";
+/// The precompiled exe builder's name in a build's scratch directory.
+const EXE_PRECOMPILED_NAME: &str = "vesper-exe-builder.cwasm";
+/// Wasmtime's flags for a precompiled module: no compilation cache, and the
+/// permission to load a module that was not compiled by this run.
+const WASMTIME_NO_CACHE: [&str; 2] = ["-C", "cache=n"];
+const WASMTIME_ALLOW_PRECOMPILED: &str = "--allow-precompiled";
+
+fn is_precompiled(builder: &Path) -> bool {
+    builder
+        .extension()
+        .is_some_and(|extension| extension == PRECOMPILED_EXTENSION)
+}
+
+/// Compile the exe builder once for the whole build, in the scratch
+/// directory, with the memory reservation the phases run it with (Wasmtime
+/// refuses a module compiled with other options). One build runs the builder
+/// ten to twenty times, and each run of the raw module would compile all of
+/// it again.
+///
+/// The caller has already checked the raw module (`Backend::verify_builder`),
+/// so the result carries that provenance. `None` keeps the raw module: on the
+/// serial SH7 host and the threaded runner, which load their own formats,
+/// when [`EXE_PRECOMPILE_ENV`] turns it off, and when the compile fails (the
+/// raw module runs the same, only slower).
+fn precompile_exe_builder(r: &ExeRequest<'_>, backend: Backend) -> Option<PathBuf> {
+    if is_precompiled(r.builder)
+        || std::env::var(EXE_PRECOMPILE_ENV).as_deref() == Ok(EXE_PRECOMPILE_OFF)
+        || serial_path(backend).is_some()
+        || ExeHost::from_environment(backend).ok()? != ExeHost::Wasmtime
+    {
+        return None;
+    }
+    let output = r.scratch.join(EXE_PRECOMPILED_NAME);
+    let compiled = std::fs::create_dir_all(r.scratch)
+        .map_err(|e| format!("{}: {e}", r.scratch.display()))
+        .and_then(|()| discard_previous(&output))
+        .and_then(|()| {
+            let mut command = Command::new(r.wasmtime);
+            command
+                .arg("compile")
+                .args(WASMTIME_NO_CACHE)
+                .args(reservation_args(EXE_RESERVATION_BYTES))
+                .arg("-o")
+                .arg(&output)
+                .arg(r.builder);
+            crate::run(&mut command, r.wasmtime)
+        });
+    match compiled {
+        Ok(()) => Some(output),
+        Err(e) => {
+            eprintln!("the exe builder was not precompiled, running it as is: {e}");
+            None
+        }
+    }
+}
+
 /// What the exe builder did with one package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExeOutcome {
@@ -947,16 +1028,6 @@ fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String>
     })
 }
 
-/// A link plan `vesper-port-build --stage2-object` wrote: its object paths
-/// are relative to the workspace the package came from, found under
-/// `workspace` here.
-pub fn parse_workspace_link_plan(
-    text: &str,
-    workspace: &Path,
-) -> Result<Vec<ExeLinkInput>, String> {
-    parse_link_plan_with(text, |path| Ok(workspace.join(path)))
-}
-
 fn parse_link_plan_with(
     text: &str,
     object_path: impl Fn(&str) -> Result<PathBuf, String>,
@@ -999,12 +1070,21 @@ fn read_link_plan(path: &Path, base: &Path) -> Result<Vec<ExeLinkInput>, String>
 /// it parked, one run each (`EXE_PHASES`). An `Err` is a failure to run it
 /// at all (missing CLI, a trap before native-lib, unreadable status).
 pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
-    Backend::from_environment()?.verify_builder(r.builder)?;
-    let whole = run_exe_builder(r, None)?;
+    let backend = Backend::from_environment()?;
+    backend.verify_builder(r.builder)?;
+    let precompiled = precompile_exe_builder(r, backend);
+    let request = ExeRequest {
+        builder: precompiled.as_deref().unwrap_or(r.builder),
+        ..r.clone()
+    };
+    let r = &request;
+    // One copy of the package serves the whole run and every phase after it.
+    let package = materialize_exe_package(r)?;
+    let whole = run_exe_builder_for(r, None, &package)?;
     if whole.object != EXE_OBJECT_TRAPPED {
         return Ok(whole);
     }
-    finish_exe_phases(r, whole)
+    finish_exe_phases(r, &package, whole)
 }
 
 /// Run the shipping front end through lowering and persist its native request.
@@ -1013,22 +1093,30 @@ pub fn park_executable_request(r: &ExeRequest<'_>) -> Result<ExeOutcome, String>
     run_exe_builder(r, Some(EXE_REQUEST_PHASE))
 }
 
-fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
-    let result = run_exe_phases(r, outcome);
+fn finish_exe_phases(
+    r: &ExeRequest<'_>,
+    package: &Path,
+    outcome: ExeOutcome,
+) -> Result<ExeOutcome, String> {
+    let result = run_exe_phases(r, package, outcome);
     for suffix in EXE_PHASE_SUFFIXES {
         remove_exe_sidecar(r.object, suffix);
     }
     result
 }
 
-fn run_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+fn run_exe_phases(
+    r: &ExeRequest<'_>,
+    package: &Path,
+    mut outcome: ExeOutcome,
+) -> Result<ExeOutcome, String> {
     let mut batches = false;
     for phase in EXE_PHASES {
         if phase == EXE_OBJECT_PHASE && batches {
-            outcome = run_exe_instance_batches(r)?;
+            outcome = run_exe_instance_batches(r, package)?;
             break;
         }
-        outcome = run_exe_builder(r, Some(phase))?;
+        outcome = run_exe_builder_for(r, Some(phase), package)?;
         if outcome.object != EXE_OBJECT_PARKED {
             break;
         }
@@ -1065,82 +1153,32 @@ fn exe_sidecar(object: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
-    use std::fs::{self, File};
-    use std::io::{self, Read, Write};
-
-    let cursor = exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
-    let batch = exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
-    let instances = exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
-    let package = materialize_exe_package(r)?;
-    let mut merged =
-        File::create(&instances).map_err(|e| format!("{}: {e}", instances.display()))?;
-    let mut first = 0_u64;
-    let mut expected_total = None;
+// The `generics` phase until it reports the last batch merged into
+// `<object>.instances`: the exe builder reads its own cursor, checks each
+// batch and appends it (@vesper/exe-builder `generics_phase`), so the host
+// only reruns it. The result is the `object-batched` phase's, or the first
+// run that did not park.
+fn run_exe_instance_batches(r: &ExeRequest<'_>, package: &Path) -> Result<ExeOutcome, String> {
+    // A cursor left by an earlier build would resume the middle of this one.
+    remove_exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
+    remove_exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
     loop {
-        fs::write(&cursor, first.to_le_bytes())
-            .map_err(|e| format!("{}: {e}", cursor.display()))?;
-        remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
-        let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), &package)?;
+        let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), package)?;
         if outcome.object != EXE_OBJECT_PARKED {
             return Ok(outcome);
         }
-        let invalid = || {
-            format!(
-                "{}: invalid generic specialization batch at {first}",
-                batch.display()
-            )
-        };
-        let mut source = File::open(&batch).map_err(|e| format!("{}: {e}", batch.display()))?;
-        let mut header = [0; INSTANCE_BATCH_HEADER_WORDS * INSTANCE_WORD_BYTES];
-        source
-            .read_exact(&mut header)
-            .map_err(|e| format!("{}: {e}", batch.display()))?;
-        let mut fields = [0; INSTANCE_BATCH_HEADER_WORDS];
-        for (field, word) in fields
-            .iter_mut()
-            .zip(header.as_chunks::<INSTANCE_WORD_BYTES>().0)
-        {
-            *field = u64::from_le_bytes(*word);
+        match outcome.error.trim() {
+            EXE_BATCHES_MORE => {}
+            EXE_BATCHES_DONE => {
+                return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), package);
+            }
+            other => {
+                return Err(format!(
+                    "{}: the generics phase answered {other:?}",
+                    r.object.display()
+                ));
+            }
         }
-        let [total, start, next, plan_words, view_words, nested_words] = fields;
-        if start != first
-            || next < start
-            || next > total
-            || (next == start && next != total)
-            || expected_total.is_some_and(|expected| expected != total)
-        {
-            return Err(invalid());
-        }
-        let remaining = (next - start)
-            .checked_mul(INSTANCE_BATCH_ROW_WORDS)
-            .and_then(|words| words.checked_add(plan_words))
-            .and_then(|words| words.checked_add(view_words))
-            .and_then(|words| words.checked_add(nested_words))
-            .and_then(|words| words.checked_mul(INSTANCE_WORD_BYTES as u64))
-            .ok_or_else(invalid)?;
-        let len = source
-            .metadata()
-            .map_err(|e| format!("{}: {e}", batch.display()))?
-            .len();
-        if len.checked_sub(header.len() as u64) != Some(remaining) {
-            return Err(invalid());
-        }
-        merged
-            .write_all(&header)
-            .map_err(|e| format!("{}: {e}", instances.display()))?;
-        let copied = io::copy(&mut source, &mut merged)
-            .map_err(|e| format!("{}: {e}", instances.display()))?;
-        if copied != remaining {
-            return Err(invalid());
-        }
-        if next == total {
-            drop(merged);
-            remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
-            return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), &package);
-        }
-        expected_total = Some(total);
-        first = next;
     }
 }
 
@@ -1367,7 +1405,7 @@ pub fn unix_libraries(
 /// package files and their dependencies) into the native executable `exe`: the exe
 /// builder's object (phased, see [`build_executable`]), then
 /// [`link_executable`]. `Err` says why no executable was made, including the
-/// exe builder's decline (#2931 front-end trap, native-lib refusals, #2918).
+/// exe builder's decline (a front-end trap or a native-lib refusal).
 pub fn build_shipped(
     builder: &Path,
     wasmtime: &Path,
@@ -1390,9 +1428,17 @@ pub fn build_shipped(
     // Resetting the guest heap does not return its committed pages to
     // Wasmtime. Give the shipping front end and each native phase its own
     // process so their resident memory never has to fit together.
-    let parked = park_executable_request(&request)?;
+    let backend = Backend::from_environment()?;
+    backend.verify_builder(request.builder)?;
+    let precompiled = precompile_exe_builder(&request, backend);
+    let request = ExeRequest {
+        builder: precompiled.as_deref().unwrap_or(request.builder),
+        ..request
+    };
+    let staged = materialize_exe_package(&request)?;
+    let parked = run_exe_builder_for(&request, Some(EXE_REQUEST_PHASE), &staged)?;
     let built = if parked.object == EXE_OBJECT_PARKED {
-        finish_exe_phases(&request, parked)?
+        finish_exe_phases(&request, &staged, parked)?
     } else {
         parked
     };
@@ -1427,6 +1473,116 @@ mod host_tests {
             let host = ExeHost::select(runner, None, Backend::Cranelift).unwrap();
             assert_eq!(host, ExeHost::Wasmtime);
         }
+    }
+
+    #[test]
+    fn only_the_raw_executable_builder_reserves_the_larger_heap() {
+        let compiler = builder_command(Path::new("wasmtime"), Backend::Cranelift).unwrap();
+        let exe = ExeHost::Wasmtime
+            .command(
+                Path::new("wasmtime"),
+                Backend::Cranelift,
+                Path::new("/sandbox"),
+                &[],
+                Path::new("exe-builder.wasm"),
+            )
+            .unwrap();
+        let expected = |bytes| {
+            let mut prefix = vec![String::from("run")];
+            prefix.extend(reservation_args(bytes));
+            prefix
+        };
+        assert_eq!(args(&compiler), expected(MEMORY_RESERVATION_BYTES));
+        assert!(args(&exe).starts_with(&expected(EXE_RESERVATION_BYTES)));
+    }
+
+    #[test]
+    fn a_precompiled_executable_builder_is_loaded_without_the_cache() {
+        let command = |builder: &str| {
+            ExeHost::Wasmtime
+                .command(
+                    Path::new("wasmtime"),
+                    Backend::Cranelift,
+                    Path::new("/sandbox"),
+                    &[],
+                    Path::new(builder),
+                )
+                .unwrap()
+        };
+        let load = [
+            WASMTIME_NO_CACHE[0],
+            WASMTIME_NO_CACHE[1],
+            WASMTIME_ALLOW_PRECOMPILED,
+        ]
+        .map(String::from);
+        let precompiled = args(&command("exe-builder.cwasm"));
+        assert!(precompiled.windows(3).any(|w| w == load), "{precompiled:?}");
+        // The reservation it was compiled with is the one it runs with.
+        assert!(
+            precompiled.starts_with(&[
+                String::from("run"),
+                String::from("-O"),
+                format!("{MEMORY_RESERVATION_OPTION}={EXE_RESERVATION_BYTES}"),
+            ]) || !cfg!(target_pointer_width = "64")
+        );
+        let raw = args(&command("exe-builder.wasm"));
+        assert!(
+            !raw.iter().any(|a| a == WASMTIME_ALLOW_PRECOMPILED),
+            "{raw:?}"
+        );
+    }
+
+    fn request<'a>(
+        dir: &'a Path,
+        wasmtime: &'a Path,
+        builder: &'a Path,
+        scratch: &'a Path,
+    ) -> ExeRequest<'a> {
+        ExeRequest {
+            builder,
+            wasmtime,
+            package: dir,
+            target: "x86_64-unknown-linux-gnu",
+            object: dir,
+            scratch,
+        }
+    }
+
+    #[test]
+    fn a_builder_that_cannot_be_precompiled_runs_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("exe-builder.wasm");
+        let scratch = dir.path().join("scratch");
+        let missing = dir.path().join("missing-runtime");
+        let r = request(dir.path(), &missing, &builder, &scratch);
+        assert_eq!(precompile_exe_builder(&r, Backend::Cranelift), None);
+        // Nothing precompiles a module that is one already.
+        let cwasm = dir.path().join("exe-builder.cwasm");
+        let r = request(dir.path(), &missing, &cwasm, &scratch);
+        assert_eq!(precompile_exe_builder(&r, Backend::Cranelift), None);
+    }
+
+    #[test]
+    fn the_wasmtime_cli_precompiles_the_executable_builder_it_then_runs() {
+        // Needs the pinned CLI: the Bazel test supplies it.
+        let Some(wasmtime) = std::env::var_os(WASMTIME_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let builder = dir.path().join("exe-builder.wasm");
+        std::fs::write(
+            &builder,
+            wat::parse_str(r#"(module (memory 1) (func (export "_start")))"#).unwrap(),
+        )
+        .unwrap();
+        let scratch = dir.path().join("scratch");
+        let r = request(dir.path(), &wasmtime, &builder, &scratch);
+        let compiled = precompile_exe_builder(&r, Backend::Cranelift).unwrap();
+        assert_eq!(compiled, scratch.join(EXE_PRECOMPILED_NAME));
+        let mut command = ExeHost::Wasmtime
+            .command(&wasmtime, Backend::Cranelift, dir.path(), &[], &compiled)
+            .unwrap();
+        crate::run(&mut command, &wasmtime).unwrap();
     }
 
     #[test]
@@ -1601,33 +1757,6 @@ mod link_tests {
         assert_eq!(
             parse_link_plan("lib alpha x\n", base).unwrap_err(),
             "malformed link plan line \"lib alpha x\""
-        );
-    }
-
-    #[test]
-    fn workspace_link_plans_name_objects_under_the_workspace() {
-        let workspace = Path::new("/work/vesper");
-        assert_eq!(
-            parse_workspace_link_plan(
-                "lib c d\nlib vesper_cranelift_sys s\nobj packages/vesper-std/hash/sys/c/b3-glue.c\n",
-                workspace
-            )
-            .unwrap(),
-            [
-                ExeLinkInput::Library {
-                    name: "c".to_string(),
-                    statically: false,
-                },
-                ExeLinkInput::Library {
-                    name: "vesper_cranelift_sys".to_string(),
-                    statically: true,
-                },
-                ExeLinkInput::Object(workspace.join("packages/vesper-std/hash/sys/c/b3-glue.c")),
-            ]
-        );
-        assert_eq!(
-            parse_workspace_link_plan("path packages/x.c\n", workspace).unwrap_err(),
-            "malformed link plan line \"path packages/x.c\""
         );
     }
 

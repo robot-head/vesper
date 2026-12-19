@@ -1,19 +1,31 @@
 use @vesper/check-data::util::{add, inc, n32, w};
-use @vesper/check-data::world::{Variant};
-use @vesper/native-backend::scalar::{NO_VALUE};
+use @vesper/check-data::world::Variant;
+use @vesper/native-backend::scalar::NO_VALUE;
 use @vesper/place-ir::{Pat, Tag};
-use @vesper/place-ir-lower::lower::{L};
+use @vesper/place-ir-lower::lower::L;
 use self::abi::{
-    ENUM_TAG_CELLS, ScalarKind, enum_cells, product_adt, enum_field_cells, enum_variant,
-    instantiated_field_type, is_aggregate, product_count, product_field_type, scalar_kind,
-    struct_variant
+    ENUM_TAG_CELLS,
+    ScalarKind,
+    enum_cells,
+    enum_field_cells,
+    enum_variant,
+    instantiated_field_type,
+    is_aggregate,
+    is_wide,
+    product_adt,
+    product_count,
+    product_field_type,
+    scalar_kind,
+    struct_variant,
 };
 
 pub const LITERAL_WORDS: u64 = 3;
 pub const PATTERN_HEADER_WORDS: u64 = 3;
 pub const NAMED_FIELD_HEADER_WORDS: u64 = 1 + PATTERN_HEADER_WORDS;
 pub const LITERAL_PATTERN_WORDS: u64 = PATTERN_HEADER_WORDS + LITERAL_WORDS;
-pub const RANGE_PATTERN_WORDS: u64 = PATTERN_HEADER_WORDS
+pub const RANGE_PATTERN_INCLUSIVE: u64 = PATTERN_HEADER_WORDS;
+pub const RANGE_PATTERN_FIRST: u64 = PATTERN_HEADER_WORDS + 1;
+pub const RANGE_PATTERN_WORDS: u64 = RANGE_PATTERN_FIRST
     + LITERAL_PATTERN_WORDS
     + LITERAL_PATTERN_WORDS;
 pub const CONSTRUCTOR_PATTERN_NAME: u64 = PATTERN_HEADER_WORDS;
@@ -25,7 +37,7 @@ pub fn is_test_pattern(kind: u64) -> bool {
 }
 
 pub fn pattern_payload(in low: L, at: u64, end: u64) -> u64 {
-    if end < at || wrapping_sub(end, at) < PATTERN_HEADER_WORDS {
+    if end < at || (end -% at) < PATTERN_HEADER_WORDS {
         return NO_VALUE;
     }
     let extra = match low.program.op(at) {
@@ -33,17 +45,17 @@ pub fn pattern_payload(in low: L, at: u64, end: u64) -> u64 {
         Pat::Bind | Pat::Tuple => 1,
         Pat::Literal => LITERAL_WORDS,
         Pat::Range => {
-            let first = add(at, PATTERN_HEADER_WORDS);
+            let first = add(at, RANGE_PATTERN_FIRST);
             let last = add(first, LITERAL_PATTERN_WORDS);
-            if wrapping_sub(end, at) < RANGE_PATTERN_WORDS
+            if (end -% at) < RANGE_PATTERN_WORDS
                 || low.program.op(first) != Pat::Literal
                 || low.program.op(last) != Pat::Literal
             {
                 return NO_VALUE;
             }
-            add(LITERAL_PATTERN_WORDS, LITERAL_PATTERN_WORDS)
+            add(1, add(LITERAL_PATTERN_WORDS, LITERAL_PATTERN_WORDS))
         },
-        Pat::Constructor => wrapping_sub(CONSTRUCTOR_PATTERN_FIELDS, PATTERN_HEADER_WORDS),
+        Pat::Constructor => CONSTRUCTOR_PATTERN_FIELDS -% PATTERN_HEADER_WORDS,
         _ => return NO_VALUE,
     };
     let next = add(add(at, PATTERN_HEADER_WORDS), extra);
@@ -55,17 +67,30 @@ pub copy struct MatchArm {
     tests: u64,
 }
 
-pub fn match_arm(in low: L, pattern: u64, end: u64, tagged: bool) -> MatchArm {
+pub fn match_arm(
+    inout fields: ChunkSeq[u64],
+    in low: L,
+    pattern: u64,
+    end: u64,
+    tagged: bool,
+) -> MatchArm {
     let invalid = MatchArm { target: NO_VALUE, tests: 0 };
     let mut at = pattern;
-    let mut fields = ChunkSeq::new[bool]();
-    fields.push(false);
+    // Keep a remaining count and a named-field flag per open parent,
+    // independent of the number of sibling fields.
+    fields.clear();
+    let mut remaining: u64 = 1;
+    let mut named = false;
     let mut tests: u64 = 0;
     loop {
-        let named = match fields.pop() {
-            Option::Some(named) => named,
-            Option::None => break,
-        };
+        if remaining == 0 {
+            remaining = match fields.pop() {
+                Option::Some(count) => count,
+                Option::None => break,
+            };
+            named = fields.pop() == Option::Some(1);
+        }
+        remaining = remaining -% 1;
         if named {
             if at >= end || low.program.tag(at) != Tag::Name {
                 return invalid;
@@ -85,11 +110,16 @@ pub fn match_arm(in low: L, pattern: u64, end: u64, tagged: bool) -> MatchArm {
                 PATTERN_HEADER_WORDS
             };
             let count = low.program.op(add(at, count_at));
-            if count > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
+            if count > (end -% next) / PATTERN_HEADER_WORDS {
                 return invalid;
             }
-            for _ in 0..count {
-                fields.push(named_children);
+            if count != 0 {
+                if remaining != 0 {
+                    fields.push(if named { 1 } else { 0 });
+                    fields.push(remaining);
+                }
+                named = named_children;
+                remaining = count;
             }
         }
         if is_test_pattern(kind) || (tagged && kind == Pat::Constructor) {
@@ -100,7 +130,7 @@ pub fn match_arm(in low: L, pattern: u64, end: u64, tagged: bool) -> MatchArm {
     if at >= end || low.program.tag(at) != Tag::Block {
         invalid
     } else {
-        MatchArm { target: at, tests: tests }
+        MatchArm { target: at, tests }
     }
 }
 
@@ -118,7 +148,7 @@ fn constructor_fields(
     first_cell: u64,
     pattern: u64,
     end: u64,
-    inout children: ChunkSeq[EnumPatternField]
+    inout children: ChunkSeq[EnumPatternField],
 ) -> u64 {
     let mut at = pattern_payload(in low, pattern, end);
     if at == NO_VALUE {
@@ -134,7 +164,7 @@ fn constructor_fields(
             return NO_VALUE;
         }
         let field = w(low.ctx.world.find_field(variant, n32(low.program.op(at))));
-        let position = wrapping_sub(field, first);
+        let position = field -% first;
         if position >= w(variant.fc) {
             return NO_VALUE;
         }
@@ -162,7 +192,7 @@ fn tuple_fields(
     first_cell: u64,
     pattern: u64,
     end: u64,
-    inout children: ChunkSeq[EnumPatternField]
+    inout children: ChunkSeq[EnumPatternField],
 ) -> u64 {
     let count = low.program.op(add(pattern, PATTERN_HEADER_WORDS));
     let mut at = pattern_payload(in low, pattern, end);
@@ -191,7 +221,7 @@ fn payload_pattern(
     cell: u64,
     pattern: u64,
     end: u64,
-    inout children: ChunkSeq[EnumPatternField]
+    inout children: ChunkSeq[EnumPatternField],
 ) -> u64 {
     let next = pattern_payload(in low, pattern, end);
     if next == NO_VALUE {
@@ -212,13 +242,13 @@ fn payload_pattern(
                 cell,
                 pattern,
                 end,
-                inout children
+                inout children,
             );
         }
         if kind != ScalarKind::Enum {
             return NO_VALUE;
         }
-        children.push(EnumPatternField { value: cell, kind: kind, ty: ty, pattern: pattern });
+        children.push(EnumPatternField { value: cell, kind, ty, pattern });
         return match enum_pattern(in low, ty, cell, pattern, end, inout children) {
             Option::Some((after, _)) => after,
             Option::None => NO_VALUE,
@@ -230,7 +260,7 @@ fn payload_pattern(
     {
         return NO_VALUE;
     }
-    children.push(EnumPatternField { value: cell, kind: kind, ty: ty, pattern: pattern });
+    children.push(EnumPatternField { value: cell, kind, ty, pattern });
     next
 }
 
@@ -240,7 +270,7 @@ fn enum_pattern(
     first_child: u64,
     pattern: u64,
     end: u64,
-    inout children: ChunkSeq[EnumPatternField]
+    inout children: ChunkSeq[EnumPatternField],
 ) -> Option[(u64, u64)] {
     if pattern >= end || low.program.op(pattern) != Pat::Constructor {
         return Option::None;
@@ -257,7 +287,7 @@ fn enum_pattern(
         add(first_child, ENUM_TAG_CELLS),
         pattern,
         end,
-        inout children
+        inout children,
     );
     if next == NO_VALUE {
         Option::None
@@ -272,7 +302,7 @@ pub fn enum_pattern_fields(
     first_child: u64,
     pattern: u64,
     end: u64,
-    inout children: ChunkSeq[EnumPatternField]
+    inout children: ChunkSeq[EnumPatternField],
 ) -> Option[u64] {
     if scalar_kind(in low, ty) == ScalarKind::Enum {
         if let Option::Some((next, ordinal)) = enum_pattern(
@@ -281,7 +311,7 @@ pub fn enum_pattern_fields(
             first_child,
             pattern,
             end,
-            inout children
+            inout children,
         ) {
             if next == end {
                 return Option::Some(ordinal);
@@ -309,11 +339,7 @@ copy struct TagArm {
     count: u64,
 }
 
-fn covers_tags(
-    in tags: ChunkSeq[u64],
-    in arms: ChunkSeq[TagArm],
-    in tests: ChunkSeq[TagTest]
-) -> bool {
+fn covers_tags(in tags: Slice[u64], in arms: Slice[TagArm], in tests: Slice[TagTest]) -> bool {
     for i in 0..arms.len() {
         let arm = match arms.try_get(i) {
             Option::Some(arm) => arm,
@@ -344,23 +370,24 @@ fn cover_variants(
     inout tags: ChunkSeq[u64],
     in arms: ChunkSeq[TagArm],
     in tests: ChunkSeq[TagTest],
-    inout budget: u64
+    inout budget: u64,
 ) -> bool {
     if budget == 0 {
         return false;
     }
-    budget = wrapping_sub(budget, 1);
+    budget = budget -% 1;
     let slot = match queue.try_get(index) {
         Option::Some(slot) => slot,
-        Option::None => return covers_tags(in tags, in arms, in tests),
+        Option::None =>
+            return covers_tags(in tags.as_slice(), in arms.as_slice(), in tests.as_slice()),
     };
     let saved = queue.len();
     if scalar_kind(in low, slot.ty) != ScalarKind::Enum {
         let mut cell = slot.cell;
         for i in 0..product_count(in low, slot.ty) {
             let ty = product_field_type(in low, slot.ty, i);
-            if is_aggregate(scalar_kind(in low, ty)) {
-                queue.push(TagSlot { ty: ty, cell: cell });
+            if is_aggregate(scalar_kind(in low, ty)) && !is_wide(scalar_kind(in low, ty)) {
+                queue.push(TagSlot { ty, cell });
             }
             cell = add(cell, enum_field_cells(in low, ty));
         }
@@ -371,7 +398,7 @@ fn cover_variants(
             inout tags,
             in arms,
             in tests,
-            inout budget
+            inout budget,
         );
         queue.resize(saved, slot);
         return covered;
@@ -386,8 +413,8 @@ fn cover_variants(
         for i in 0..w(variant.fc) {
             let field = low.ctx.world.field(add(w(variant.fa), i));
             let ty = instantiated_field_type(in low, slot.ty, field.ty);
-            if is_aggregate(scalar_kind(in low, ty)) {
-                queue.push(TagSlot { ty: ty, cell: cell });
+            if is_aggregate(scalar_kind(in low, ty)) && !is_wide(scalar_kind(in low, ty)) {
+                queue.push(TagSlot { ty, cell });
             }
             cell = add(cell, enum_field_cells(in low, ty));
         }
@@ -398,7 +425,7 @@ fn cover_variants(
             inout tags,
             in arms,
             in tests,
-            inout budget
+            inout budget,
         ) {
             return false;
         }
@@ -407,12 +434,19 @@ fn cover_variants(
     true
 }
 
-pub fn nested_match_covers(in low: L, ty: u32, start: u64, end: u64, count: u64) -> bool {
+pub fn nested_match_covers(
+    inout fields: ChunkSeq[u64],
+    in low: L,
+    ty: u32,
+    start: u64,
+    end: u64,
+    count: u64,
+) -> bool {
     let mut pattern = start;
     let mut arms = ChunkSeq::new[TagArm]();
     let mut tests = ChunkSeq::new[TagTest]();
     for _ in 0..count {
-        let shape = match_arm(in low, pattern, end, true);
+        let shape = match_arm(inout fields, in low, pattern, end, true);
         if shape.target == NO_VALUE {
             return false;
         }
@@ -426,13 +460,13 @@ pub fn nested_match_covers(in low: L, ty: u32, start: u64, end: u64, count: u64)
             0,
             pattern,
             shape.target,
-            inout children
+            inout children,
         ) {
             Option::Some(ordinal) => ordinal,
             Option::None => return false,
         };
         let first = tests.len();
-        tests.push(TagTest { cell: 0, ordinal: ordinal });
+        tests.push(TagTest { cell: 0, ordinal });
         let mut tag_only = true;
         for i in 0..children.len() {
             let child = match children.try_get(i) {
@@ -454,14 +488,14 @@ pub fn nested_match_covers(in low: L, ty: u32, start: u64, end: u64, count: u64)
             }
         }
         if tag_only {
-            arms.push(TagArm { first: first, count: wrapping_sub(tests.len(), first) });
+            arms.push(TagArm { first, count: tests.len() -% first });
         } else {
             tests.resize(first, TagTest { cell: 0, ordinal: 0 });
         }
         pattern = inc(shape.target);
     }
     let mut queue = ChunkSeq::new[TagSlot]();
-    queue.push(TagSlot { ty: ty, cell: 0 });
+    queue.push(TagSlot { ty, cell: 0 });
     let mut tags = ChunkSeq::new[u64]();
     tags.resize(enum_cells(in low, ty), NO_VALUE);
     let mut budget = MAX_COVERAGE_STATES;

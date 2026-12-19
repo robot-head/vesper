@@ -1,0 +1,185 @@
+"""Read and judge the Stage 2 wasm probes of tests/wasm-probes (#8345).
+
+A probe is one `.probe` file, the whole `src/lib.ves` of a package (not `.ves`, so that
+`vesper fmt` and the lint leave the programs as they were written), or a directory
+with a `probe.txt`, a workspace whose root package is `wrap`. The text of a file
+probe starts with `//` lines, the text of `probe.txt` is all such lines
+(without the slashes). The lines that start with a word and a colon say what
+the probe checks:
+
+- `expect: N` builds and answers N from `main`; `expect: trap` builds and traps; `expect: nonzero`
+  builds and answers any number above zero.
+- `refused: TEXT` is refused by the Stage 2 build with a diagnostic holding TEXT (give several
+  lines to require several texts).
+- `package: PATH` builds the repository package at PATH instead of the probe's own `wrap` package.
+- `gap: #N` marks a known Stage 2 gap: the probe must still not give its
+  expected result, and fails when it starts to (remove the line then).
+- `heap: PAGES` builds the program with a Stage 2 heap of PAGES wasm pages (the wide, memory64 layout).
+- `fuel: N` runs `main` with N units of Wasmtime fuel instead of the default.
+- `dir: GUEST` runs `main` with a fresh empty host directory preopened as GUEST (give several lines for several
+  preopens, in this order), `dir: GUEST = SUBDIR` preopens a copy of SUBDIR of the probe's directory instead.
+- `left: GUEST/PATH = TEXT` requires the file at PATH under a preopen to hold exactly TEXT after the run
+  (a PATH that ends in `/` must be a directory), `missing: GUEST/PATH` that nothing is there.
+- `stdout: TEXT` and `stderr: TEXT` require the guest to have written exactly TEXT (`\n` stands for a line feed, `\\` for a
+  backslash) to its standard output, not counting the answer line that Wasmtime prints last, and to its standard error.
+- `same: PROBE` requires the probe to build to the same component bytes as the probe PROBE (a `.probe` file path under
+  tests/wasm-probes, without the extension).
+- `runs: GUEST/PATH = N` requires the component the run left at PATH to build into a program whose `main` answers N.
+- `deps: @vesper/NAME` adds the compiler package packages/vesper-NAME as a dependency,
+  `deps: @vesper-std/NAME` the library packages/vesper-std/NAME, and `deps: PACKAGE=PATH`
+  a package whose directory (relative to the repository) is not named after it.
+
+Every other line is a comment.
+"""
+
+PROBE_ROOT = "tests/wasm-probes"
+DIRECTORY_MARKER = "probe.txt"
+SOURCE_EXTENSION = ".probe"
+REFUSED = "refused: "
+TRAP = "trap"
+_COMMENT = "//"
+# The directive names of a probe header.
+EXPECT = "expect"
+REFUSED_TAG = "refused"
+GAP = "gap"
+DEPS = "deps"
+FUEL = "fuel"
+HEAP = "heap"
+PACKAGE = "package"
+DIR = "dir"
+LEFT = "left"
+MISSING = "missing"
+RUNS = "runs"
+SAME = "same"
+STDOUT = "stdout"
+STDERR = "stderr"
+NONZERO = "nonzero"
+_VALUE_TAGS = [EXPECT, GAP, FUEL, HEAP, PACKAGE, STDOUT, STDERR]
+_LIST_TAGS = [DEPS, REFUSED_TAG, DIR, LEFT, MISSING, RUNS, SAME]
+_COMPILER_PREFIX = "@vesper/"
+_LIBRARY_PREFIX = "@vesper-std/"
+_COMPILER_PACKAGE_DIRECTORY = "packages/vesper-"
+_LIBRARY_DIRECTORY = "packages/vesper-std/"
+_PATH_SEPARATOR = "="
+
+def parse_probe(text: str, comments: bool = True) -> dict:
+    """The directives of a probe: expect, gap, fuel, heap, package, stdout, stderr (each str or None); refused, deps, dir, left, missing, runs, same (lists)."""
+    probe = {EXPECT: None, REFUSED_TAG: [], GAP: None, FUEL: None, HEAP: None, PACKAGE: None, STDOUT: None, STDERR: None, DEPS: [], DIR: [], LEFT: [], MISSING: [], RUNS: [], SAME: []}
+    for line in text.splitlines():
+        line = line.strip()
+        if comments:
+            if not line.startswith(_COMMENT):
+                break
+            line = line.removeprefix(_COMMENT).strip()
+        key, separator, value = line.partition(":")
+        value = value.strip()
+        if not separator:
+            continue
+        if key in _LIST_TAGS:
+            probe[key].append(value)
+        elif key in _VALUE_TAGS:
+            probe[key] = value
+    return probe
+
+def split_assignment(value: str) -> tuple:
+    """`NAME = REST` of a `dir` or `left` line as (NAME, REST); REST is empty without the `=`."""
+    name, _, rest = value.partition(_PATH_SEPARATOR)
+    return (name.strip(), rest.strip())
+
+def locate(guests: list[str], path: str) -> tuple:
+    """The (index, relative path) of `path` under the preopen with the longest guest name that holds it, or (-1, "")."""
+    best, relative, length = -1, "", -1
+    for index, guest in enumerate(guests):
+        if path.startswith(guest + "/") and len(guest) > length:
+            best, relative, length = index, path.removeprefix(guest + "/"), len(guest)
+    return (best, relative)
+
+def dependency_directory(dep: str) -> str:
+    """The directory of a dependency of a file probe, relative to the repository."""
+    package, separator, path = dep.partition(_PATH_SEPARATOR)
+    if separator:
+        return path
+    if package.startswith(_COMPILER_PREFIX):
+        return _COMPILER_PACKAGE_DIRECTORY + package.removeprefix(_COMPILER_PREFIX)
+    if package.startswith(_LIBRARY_PREFIX):
+        return _LIBRARY_DIRECTORY + package.removeprefix(_LIBRARY_PREFIX)
+    fail("a probe dependency is @vesper/NAME, @vesper-std/NAME or PACKAGE=PATH, not " + dep)
+
+def manifest(stem: str, deps: list[str]) -> str:
+    """The Loom.toml of a file probe; each dependency is a package under /repo."""
+    text = '[package]\nname = "@vesper-test/%s"\nversion = "0.1.0"\nedition = "2026"\n' % stem
+    if deps:
+        text += "\n[dependencies]\n"
+    for dep in deps:
+        text += '"%s" = { version = "^0.1", path = "/repo/%s" }\n' % (dep.partition(_PATH_SEPARATOR)[0], dependency_directory(dep))
+    return text
+
+def answer_line(stdout: str) -> tuple:
+    """The (printed text, answer) of a run's standard output: Wasmtime prints the answer on the last line."""
+    body = stdout.removesuffix("\n")
+    cut = body.rfind("\n") + 1
+    return (body[:cut], body[cut:].strip())
+
+def unescape(text: str) -> str:
+    """`text` with `\\n` read as a line feed and `\\\\` as a backslash."""
+    return text.replace("\\\\", "\x00").replace("\\n", "\n").replace("\x00", "\\")
+
+def show(text: str) -> str:
+    """`text` on one line, with line feeds written out."""
+    return text.replace("\n", "\\n")
+
+def judge_streams(probe: dict, printed: str, errors: str) -> str:
+    """The failure message when the guest's printed text or standard error is not what `stdout:` or `stderr:` says, or the empty string."""
+    if probe[STDOUT] != None and printed != unescape(probe[STDOUT]):
+        return "wrote %s to stdout, not %s" % (show(printed), show(unescape(probe[STDOUT])))
+    if probe[STDERR] != None and errors != unescape(probe[STDERR]):
+        return "wrote %s to stderr, not %s" % (show(errors), show(unescape(probe[STDERR])))
+    return ""
+
+def outcome(refusal: str, ran_ok: bool, printed: str) -> str:
+    """What a probe did: the refusal text with its prefix, the answer, or `trap`."""
+    if refusal.strip():
+        return REFUSED + refusal.strip()
+    return answer_line(printed)[1] if ran_ok else TRAP
+
+def judge(probe: dict, got: str) -> str:
+    """The failure message of a probe that got `got`, or the empty string."""
+    gap = probe[GAP]
+    refused = probe[REFUSED_TAG]
+    if refused:
+        matched = got.startswith(REFUSED) and all([text in got for text in refused])
+    elif probe[EXPECT] == NONZERO:
+        matched = got.isdigit() and int(got) > 0
+    else:
+        matched = got == probe[EXPECT]
+    if gap != None:
+        if matched:
+            return "now behaves as expected: remove its `gap: %s` line" % gap
+        return ""
+    if matched:
+        return ""
+    wanted = ("refused with " + " and ".join(refused)) if refused else str(probe[EXPECT])
+    return "expected %s, got %s" % (wanted, got)
+
+def probe_paths(tracked: list[str]) -> list[tuple]:
+    """Each probe of the tracked paths as (name, path): a directory probe's directory, or a file."""
+    directories = {}
+    for path in tracked:
+        if path.startswith(PROBE_ROOT + "/") and path.endswith("/" + DIRECTORY_MARKER):
+            directories[path.removesuffix("/" + DIRECTORY_MARKER)] = True
+    found = []
+    for path in sorted(tracked):
+        if not path.startswith(PROBE_ROOT + "/"):
+            continue
+        if path.endswith("/" + DIRECTORY_MARKER):
+            directory = path.removesuffix("/" + DIRECTORY_MARKER)
+            found.append((directory.removeprefix(PROBE_ROOT + "/"), directory))
+        elif path.endswith(SOURCE_EXTENSION) and not _inside(path, directories):
+            found.append((path.removeprefix(PROBE_ROOT + "/").removesuffix(SOURCE_EXTENSION), path))
+    return found
+
+def _inside(path: str, directories: dict) -> bool:
+    for directory in directories:
+        if path.startswith(directory + "/"):
+            return True
+    return False

@@ -1,0 +1,344 @@
+// Module infer of @vesper/pact (see lib.ves): `infer.rs`, the inference
+// context and first-order unification of types, modes, rows and brands.
+//
+// A context is a `ChunkSeq[u64]` of slots: `kind | (value + 1) << 3`, value
+// 0 meaning unbound. Cloning a context copies its words.
+//
+// Unification results: 0 success, 1 mismatch, 2 ambiguous (rigid
+// projections with inference variables), 3 duplicate label (key in
+// s.dkey).
+use self::{S};
+use self::fold::{cx_val, occurs, resolve};
+use self::term::{
+    add,
+    dec,
+    field_a,
+    field_b,
+    flags,
+    g_row,
+    inc,
+    intern,
+    intern_with_kids,
+    is_inf,
+    k_list,
+    kd_brand,
+    kd_mode,
+    kd_row,
+    kd_type,
+    kid,
+    kid_count,
+    kind_of,
+    l_eff,
+    label_key,
+    none,
+    set_word,
+    t_ctor,
+    t_proj,
+    t_var,
+    tag_of,
+    var_arg,
+    vidx,
+    vinf,
+    word_at,
+};
+
+pub fn new_var(inout cx: ChunkSeq[u64], kind: u64) -> u64 {
+    let i = cx.len();
+    cx.push(kind);
+    vinf(i)
+}
+
+pub fn clone_cx(in cx: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut c = ChunkSeq::with_capacity[u64](add(cx.len(), 4));
+    c.extend(in cx.as_slice());
+    c
+}
+
+// Fresh variables for the kinds in the slist `kinds`, as a list node.
+pub fn fresh_args(inout s: S, inout cx: ChunkSeq[u64], kinds: u64) -> u64 {
+    let n = kid_count(in s, kinds);
+    let from = s.tmp.len();
+    for i in 0..n {
+        let k = kid(in s, kinds, i);
+        let v = new_var(inout cx, k);
+        let a = var_arg(inout s, k, v);
+        s.tmp.push(a);
+    }
+    intern_with_kids(inout s, k_list(), 0, 0, 0, from)
+}
+
+fn bind(inout cx: ChunkSeq[u64], i: u64, value: u64) {
+    let w = word_at(in cx, i);
+    set_word(inout cx, i, (w & 7) | (inc(value) << 3));
+}
+
+pub fn unify_args(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    let n = kid_count(in s, a);
+    if n != kid_count(in s, b) {
+        return 1;
+    }
+    for i in 0..n {
+        let x = kid(in s, a, i);
+        let y = kid(in s, b, i);
+        let r = unify_arg(inout s, inout cx, x, y);
+        if r != 0 {
+            return r;
+        }
+    }
+    0
+}
+
+// Kind classes of argument tags: 0 type, 1 mode, 2 row, 3 brand, 4 cap.
+fn class(tag: u64) -> u64 {
+    kind_of(tag)
+}
+
+pub fn unify_arg(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    let ka = class(tag_of(in s, a));
+    if ka != class(tag_of(in s, b)) {
+        return 1;
+    }
+    if ka == kd_type() {
+        unify_ty(inout s, inout cx, a, b)
+    } else if ka == kd_mode() {
+        unify_mode(inout s, inout cx, a, b)
+    } else if ka == kd_row() {
+        unify_row(inout s, inout cx, a, b)
+    } else if ka == kd_brand() {
+        unify_brand(inout s, inout cx, a, b)
+    } else if a == b {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn unify_trait_ref(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    if field_a(in s, a) != field_a(in s, b) {
+        return 1;
+    }
+    let x = field_b(in s, a);
+    let y = field_b(in s, b);
+    let r = unify_ty(inout s, inout cx, x, y);
+    if r != 0 {
+        return r;
+    }
+    unify_args(inout s, inout cx, a, b)
+}
+
+fn shallow(in s: S, in cx: ChunkSeq[u64], t: u64) -> u64 {
+    let mut t = t;
+    loop {
+        if tag_of(in s, t) != t_var() {
+            return t;
+        }
+        let v = cx_val(in cx, field_a(in s, t));
+        if v == none() || tag_of(in s, v) > 3 {
+            return t;
+        }
+        t = v;
+    }
+}
+
+fn bind_ty(inout s: S, inout cx: ChunkSeq[u64], x: u64, other: u64) -> u64 {
+    let value = resolve(inout s, in cx, other);
+    if value == 0 {
+        return 3;
+    }
+    if occurs(in s, value, x) {
+        return 1;
+    }
+    bind(inout cx, x, value);
+    0
+}
+
+pub fn unify_ty(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    let a = shallow(in s, in cx, a);
+    let b = shallow(in s, in cx, b);
+    let ta = tag_of(in s, a);
+    let tb = tag_of(in s, b);
+    if ta == t_var() && is_inf(field_a(in s, a)) {
+        if tb == t_var() && field_a(in s, b) == field_a(in s, a) {
+            return 0;
+        }
+        let x = vidx(field_a(in s, a));
+        return bind_ty(inout s, inout cx, x, b);
+    }
+    if tb == t_var() && is_inf(field_a(in s, b)) {
+        let x = vidx(field_a(in s, b));
+        return bind_ty(inout s, inout cx, x, a);
+    }
+    if ta == t_var() && tb == t_var() {
+        return if a == b { 0 } else { 1 };
+    }
+    if ta == t_ctor() && tb == t_ctor() {
+        if field_a(in s, a) != field_a(in s, b) {
+            return 1;
+        }
+        return unify_args(inout s, inout cx, a, b);
+    }
+    if ta == t_proj() && tb == t_proj() {
+        // Rigid projections are not injective: only identity succeeds.
+        let p1 = resolve(inout s, in cx, a);
+        if p1 == 0 {
+            return 3;
+        }
+        let p2 = resolve(inout s, in cx, b);
+        if p2 == 0 {
+            return 3;
+        }
+        if p1 == p2 {
+            return 0;
+        }
+        if ((flags(in s, p1) | flags(in s, p2)) & 4) != 0 {
+            return 2;
+        }
+        return 1;
+    }
+    1
+}
+
+fn unify_var_term(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64, vtag: u64) -> u64 {
+    let ra = resolve(inout s, in cx, a);
+    let rb = resolve(inout s, in cx, b);
+    if ra == rb {
+        return 0;
+    }
+    if tag_of(in s, ra) == vtag && is_inf(field_a(in s, ra)) {
+        bind(inout cx, vidx(field_a(in s, ra)), rb);
+        return 0;
+    }
+    if tag_of(in s, rb) == vtag && is_inf(field_a(in s, rb)) {
+        bind(inout cx, vidx(field_a(in s, rb)), ra);
+        return 0;
+    }
+    1
+}
+
+pub fn unify_mode(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    unify_var_term(inout s, inout cx, a, b, 5)
+}
+
+pub fn unify_brand(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    unify_var_term(inout s, inout cx, a, b, 9)
+}
+
+// Whether row r has a label with key k.
+fn has_key(in s: S, r: u64, k: u64) -> bool {
+    let n = kid_count(in s, r);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return false;
+        }
+        if label_key(in s, kid(in s, r, i)) == k {
+            return true;
+        }
+        i = inc(i);
+    }
+}
+
+// The labels of r whose keys are not in other, as a row with tail t.
+fn only(inout s: S, r: u64, other: u64, t: u64) -> u64 {
+    let from = s.tmp.len();
+    let n = kid_count(in s, r);
+    for i in 0..n {
+        let l = kid(in s, r, i);
+        if !has_key(in s, other, label_key(in s, l)) {
+            s.tmp.push(l);
+        }
+    }
+    intern_with_kids(inout s, g_row(), t, 0, 0, from)
+}
+
+fn bind_row(inout s: S, inout cx: ChunkSeq[u64], x: u64, row: u64) -> u64 {
+    let r = resolve(inout s, in cx, row);
+    if r == 0 {
+        return 3;
+    }
+    if occurs(in s, r, x) {
+        return 1;
+    }
+    bind(inout cx, x, r);
+    0
+}
+
+// Row unification keyed by effect identity; open rows are solved by
+// binding inference tails, sharing a fresh tail when both need extension.
+pub fn unify_row(inout s: S, inout cx: ChunkSeq[u64], a: u64, b: u64) -> u64 {
+    let a = resolve(inout s, in cx, a);
+    if a == 0 {
+        return 3;
+    }
+    let b = resolve(inout s, in cx, b);
+    if b == 0 {
+        return 3;
+    }
+    let na = kid_count(in s, a);
+    let nb = kid_count(in s, b);
+    for i in 0..na {
+        let la = kid(in s, a, i);
+        let k = label_key(in s, la);
+        for j in 0..nb {
+            let lb = kid(in s, b, j);
+            if label_key(in s, lb) == k {
+                if tag_of(in s, la) == l_eff() && tag_of(in s, lb) == l_eff() {
+                    let r = unify_args(inout s, inout cx, la, lb);
+                    if r != 0 {
+                        return r;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // Unifying label arguments may have bound a tail: start over.
+    let a2 = resolve(inout s, in cx, a);
+    if a2 == 0 {
+        return 3;
+    }
+    let b2 = resolve(inout s, in cx, b);
+    if b2 == 0 {
+        return 3;
+    }
+    if a2 != a || b2 != b {
+        return unify_row(inout s, inout cx, a2, b2);
+    }
+    let ta = field_a(in s, a);
+    let tb = field_a(in s, b);
+    let oa = only(inout s, a, b, none());
+    let ob = only(inout s, b, a, none());
+    let empty_a = kid_count(in s, oa) == 0;
+    let empty_b = kid_count(in s, ob) == 0;
+    if ta == none() && tb == none() {
+        return if empty_a && empty_b { 0 } else { 1 };
+    }
+    if ta != none() && ta == tb {
+        return if empty_a && empty_b { 0 } else { 1 };
+    }
+    let ia = ta != none() && is_inf(ta);
+    let ib = tb != none() && is_inf(tb);
+    if ia && (empty_a || ib) {
+        if empty_a {
+            let r = only(inout s, b, a, tb);
+            return bind_row(inout s, inout cx, vidx(ta), r);
+        }
+        if empty_b {
+            let r = only(inout s, a, b, ta);
+            return bind_row(inout s, inout cx, vidx(tb), r);
+        }
+        let fresh = new_var(inout cx, 2);
+        let rb = only(inout s, b, a, fresh);
+        let r1 = bind_row(inout s, inout cx, vidx(ta), rb);
+        if r1 != 0 {
+            return r1;
+        }
+        let ra = only(inout s, a, b, fresh);
+        return bind_row(inout s, inout cx, vidx(tb), ra);
+    }
+    if ib && empty_b {
+        let r = only(inout s, a, b, ta);
+        return bind_row(inout s, inout cx, vidx(tb), r);
+    }
+    1
+}

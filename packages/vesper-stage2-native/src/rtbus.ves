@@ -4,16 +4,29 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, w};
 use @vesper/native-backend::scalar::{CONSTANT, NO_VALUE};
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
 use @vesper/place-ir-lower::ast::{Cl, FnR, Hd};
-use @vesper/place-ir-lower::lower::{L};
+use @vesper/place-ir-lower::lower::L;
 use self::abi::{ScalarKind, scalar_kind};
-use self::call_abi::{CallArguments};
+use self::call_abi::CallArguments;
 use self::call_graph::{
-    ARGUMENT_VALUE, CallGraph, PLAIN_READ_WORDS, READ_PATH, TailOperation, TailPeer, call_argument,
-    call_arity, only_returned_instruction, tail_call, tail_operation
+    ARGUMENT_VALUE,
+    CallGraph,
+    PLAIN_READ_WORDS,
+    READ_PATH,
+    TailOperation,
+    TailPeer,
+    call_argument,
+    call_arity,
+    only_returned_instruction,
+    tail_call,
+    tail_operation,
 };
 use self::native::{Function, READ_PASS, scalar_argument};
 use self::realtime::{
-    REALTIME_EFFECT, bounded_realtime, ordered_control, primitive_operator, realtime_row
+    REALTIME_EFFECT,
+    bounded_realtime,
+    ordered_control,
+    primitive_operator,
+    realtime_row,
 };
 
 const RTBUS: Str = "RtBus";
@@ -56,7 +69,7 @@ pub fn selected_operation(
     in low: L,
     op: TailOperation,
     caller: FnR,
-    inst: InstRow
+    inst: InstRow,
 ) -> TailOperation {
     if let Option::Some(peer) = op.peer {
         if (inst.op == Op::Indirect && caller.name == low.ast.function(peer.clause).name)
@@ -83,7 +96,7 @@ pub fn resume_value(
     op: TailOperation,
     inst: InstRow,
     block: u64,
-    inout m: Function
+    inout m: Function,
 ) -> u64 {
     let arg = call_argument(inst.a, 0);
     let kind = scalar_kind(in low, reply_type(in low, op));
@@ -97,13 +110,13 @@ pub fn resume_value(
     scalar_argument(in low, arg, kind, block, inout m)
 }
 
-fn local_row(in low: L, f: FnR, in graph: CallGraph) -> Option[FnRow] {
+fn local_row(in low: L, f: FnR, inout graph: CallGraph) -> Option[FnRow] {
     let number = u32_at(in graph.rows, w(f.name));
     if number == 0 || !f.has_body || f.ext_count != 0 || f.generic_count != 0 {
         return Option::None;
     }
-    let row = low.program.function(wrapping_sub(w(number), 1));
-    if row.bc == 0 || !ordered_control(in low, row) {
+    let row = low.program.function(w(number) -% 1);
+    if row.bc == 0 || !ordered_control(in low, row, inout graph.control) {
         return Option::None;
     }
     Option::Some(row)
@@ -155,19 +168,19 @@ fn callback_index(
     inst: InstRow,
     op: TailOperation,
     role: u8,
-    in graph: CallGraph
+    inout graph: CallGraph,
 ) -> u64 {
     let target = low.ast.fn_index(n32(low.program.op(inst.a)));
     if target >= low.ast.fns.len() {
         return NO_VALUE;
     }
     let f = low.ast.function(target);
-    if realtime_row(in low, f.effects) && bounded_realtime(in low, f, in graph) {
+    if realtime_row(in low, f.effects) && bounded_realtime(in low, f, inout graph) {
         return target;
     }
     if role == Role::Body
         && rtbus_row(in low, f.effects)
-        && checked_body(in low, f, op, Role::Callback, in graph)
+        && checked_body(in low, f, op, Role::Callback, inout graph)
     {
         return target;
     }
@@ -177,8 +190,8 @@ fn callback_index(
 // A routed body can call a callback; a callback cannot call back into another
 // routed body. Ordinary Realtime callees use the existing acyclic verifier.
 // Each operation clause can only return the reply via one tail resumption.
-fn checked_body(in low: L, f: FnR, op: TailOperation, role: u8, in graph: CallGraph) -> bool {
-    let row = match local_row(in low, f, in graph) {
+fn checked_body(in low: L, f: FnR, op: TailOperation, role: u8, inout graph: CallGraph) -> bool {
+    let row = match local_row(in low, f, inout graph) {
         Option::Some(row) => row,
         Option::None => return false,
     };
@@ -277,7 +290,7 @@ fn checked_body(in low: L, f: FnR, op: TailOperation, role: u8, in graph: CallGr
                     {
                         continue;
                     }
-                    let target = callback_index(in low, inst, op, role, in graph);
+                    let target = callback_index(in low, inst, op, role, inout graph);
                     if target == NO_VALUE {
                         return false;
                     }
@@ -296,7 +309,7 @@ fn checked_body(in low: L, f: FnR, op: TailOperation, role: u8, in graph: CallGr
     }
 }
 
-fn proven_route(in low: L, h: Hd, in graph: CallGraph) -> Option[TailOperation] {
+fn proven_route(in low: L, h: Hd, inout graph: CallGraph) -> Option[TailOperation] {
     if h.has_state
         || h.label != 0
         || h.arg_ty_count != 0
@@ -337,8 +350,14 @@ fn proven_route(in low: L, h: Hd, in graph: CallGraph) -> Option[TailOperation] 
     if primary.captures.count != 0
         || peer.captures.count != 0
         || primary.clause == peer.clause
-        || !checked_body(in low, low.ast.function(primary.clause), primary, Role::Clause, in graph)
-        || !checked_body(in low, low.ast.function(peer.clause), peer, Role::Clause, in graph)
+        || !checked_body(
+            in low,
+            low.ast.function(primary.clause),
+            primary,
+            Role::Clause,
+            inout graph,
+        )
+        || !checked_body(in low, low.ast.function(peer.clause), peer, Role::Clause, inout graph)
     {
         return Option::None;
     }
@@ -353,17 +372,17 @@ pub fn lower_rtbus(
     body: u64,
     ret: u64,
     inout m: Function,
-    inout graph: CallGraph
+    inout graph: CallGraph,
 ) -> u64 {
     if m.handler.is_some()
         || m.operation.is_some()
         || m.selector.is_some()
         || m.public_route.is_some()
-        || m.region.scope.loans.len() != 0
+        || !m.region.scope.loans.is_empty()
     {
         return NO_VALUE;
     }
-    let route = match proven_route(in low, h, in graph) {
+    let route = match proven_route(in low, h, inout graph) {
         Option::Some(route) => route,
         Option::None => return NO_VALUE,
     };
@@ -377,9 +396,9 @@ pub fn lower_rtbus(
             low.ast.function(ret),
             low.ast.clause(h.return_clause),
             f.result,
-            in graph
+            in graph,
         )
-        || !checked_body(in low, f, route, Role::Body, in graph)
+        || !checked_body(in low, f, route, Role::Body, inout graph)
     {
         return NO_VALUE;
     }

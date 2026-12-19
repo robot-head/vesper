@@ -1,31 +1,34 @@
-// `textDocument/codeAction` of the Rust-free session (#6625, slice 7): the
-// `code_actions` arm of `Session::request` (src/lsp/session.rs) up to the
+// `textDocument/codeAction` of the session: the
+// `code_actions` arm of `Session::request` up to the
 // point the lint engine's fixes are needed.
 //
-// Answered here: the negotiation error, every parameter error in Rust's
-// order, a kind filter that selects no supported action (`[]`), the error of a
+// Answered here: the negotiation error, every parameter error in the
+// session's order, a kind filter that selects no supported action (`[]`), the error of a
 // rejected buffer, and the empty answer of a document the Vesper checker and
 // the Vesper lint engine both accept with no finding and nothing skipped
-// (Rust's `prepare` then has no edit: no candidate, no action). A document
+// (`prepare` then has no edit: no candidate, no action). A document
 // with checked lexical sugar matches can offer independent quick fixes.
 // Never send mutually exclusive choices as source.fixAll.
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-lower-input::{interface_scalar_only};
-use @vesper/front::diag::{diags_new};
+use @vesper/check-lower-input::interface_scalar_only;
+use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_handle, k_lower};
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
 use @vesper/lint-engine::{SugarImportFix, lexical_sugar_choices, lint_source};
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp-features::{
+    SELECTION_ACCEPTED,
+    SELECTION_REFUSED,
+    default_index_limits,
+    lsp_selection_refusal,
+};
 use @vesper/lsp-features::json::{put, put_i64, put_string};
 use @vesper/lsp-features::nav::{cursor, index_new, put_source_range};
-use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp::commands::{SESSION_CODE_ACTIONS, get, kind_is, token};
-use @vesper/lsp-features::{
-    SELECTION_ACCEPTED, SELECTION_REFUSED, default_index_limits, lsp_selection_refusal
-};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, analysis_unavailable, document_uri, find_document, invalid_params};
-use self::lens::{read_range};
-use self::navigation::{snapshot_error};
+use self::lens::read_range;
+use self::navigation::snapshot_error;
 use self::publish::{DOCUMENT_BOUND_BYTES, Standing, analyze};
 
 // `Session::code_actions` refusing a client without literal actions and
@@ -49,7 +52,7 @@ const POSITION_WORDS: u64 = 4;
 // `kind_matches(offered, requested)`.
 fn kind_matches(in offered: Str, in requested: Slice[u8]) -> bool {
     let o = offered.as_bytes();
-    if requested.len() == 0 {
+    if requested.is_empty() {
         return true;
     }
     if o.len() < requested.len() {
@@ -64,14 +67,14 @@ fn kind_matches(in offered: Str, in requested: Slice[u8]) -> bool {
 }
 
 // The `quickfix` and `source.fixAll.vesper` selection of `context.only`:
-// false with Rust's error in `result` when the filter is malformed.
+// false with the parameter error in `result` when the filter is malformed.
 fn read_only(
     in doc: Doc,
     in body: Slice[u8],
     only: u64,
     inout quickfix: bool,
     inout fix_all: bool,
-    inout result: ChunkSeq[u8]
+    inout result: ChunkSeq[u8],
 ) -> bool {
     if !kind_is(in doc, only, Kind::Array) {
         invalid_params(inout result, in "context.only must be an array".as_bytes());
@@ -79,19 +82,19 @@ fn read_only(
     }
     let end = token(in doc, only).next;
     let mut count: u64 = 0;
-    let mut j = wrapping_add(only, 1);
+    let mut j = only +% 1;
     loop {
         if j >= end {
             break;
         }
-        count = wrapping_add(count, 1);
+        count = count +% 1;
         j = token(in doc, j).next;
     }
     if count > MAX_ACTION_KIND_FILTERS {
         invalid_params(inout result, in "too many action kind filters".as_bytes());
         return false;
     }
-    j = wrapping_add(only, 1);
+    j = only +% 1;
     loop {
         if j >= end {
             break;
@@ -163,7 +166,7 @@ fn lint_clean(in text: Slice[u8]) -> bool {
     true
 }
 
-fn word_u32(in words: ChunkSeq[u64], at: u64) -> u32 {
+fn word_u32(in words: Slice[u64], at: u64) -> u32 {
     wrapping_u32(words.try_get(at).unwrap_or(0))
 }
 
@@ -173,7 +176,7 @@ fn sugar_actions(
     in uri: Slice[u8],
     version: i64,
     in positions: ChunkSeq[u64],
-    inout result: ChunkSeq[u8]
+    inout result: ChunkSeq[u8],
 ) -> bool {
     if text.len() > DOCUMENT_BOUND_BYTES {
         return false;
@@ -186,14 +189,24 @@ fn sugar_actions(
     let mut index = index_new(sink source, in limits);
     let mut first: u64 = 0;
     let mut last: u64 = 0;
-    if !cursor(inout index, word_u32(in positions, 0), word_u32(in positions, 1), inout first)
-        || !cursor(inout index, word_u32(in positions, 2), word_u32(in positions, 3), inout last)
+    if !cursor(
+        inout index,
+        word_u32(in positions.as_slice(), 0),
+        word_u32(in positions.as_slice(), 1),
+        inout first,
+    )
+        || !cursor(
+            inout index,
+            word_u32(in positions.as_slice(), 2),
+            word_u32(in positions.as_slice(), 3),
+            inout last,
+        )
     {
         return false;
     }
     let mut text_pool = ChunkSeq::new[u8]();
     let choices = lexical_sugar_choices(in text, first, last, inout text_pool);
-    if choices.len() == 0 {
+    if choices.is_empty() {
         return false;
     }
     let pool = text_pool.as_slice();
@@ -242,7 +255,7 @@ pub fn package_actions(
     in selection: PackageSelection,
     in plan: SugarImportFix,
     in accepted: Slice[bool],
-    inout result: ChunkSeq[u8]
+    inout result: ChunkSeq[u8],
 ) -> bool {
     let source = match String::from_utf8(in selection.text.as_slice()) {
         Option::Some(v) => v,
@@ -269,7 +282,7 @@ pub fn package_actions(
                     inout actions,
                     inout index,
                     choice.import_start,
-                    choice.import_end
+                    choice.import_end,
                 ) {
                     return false;
                 }
@@ -314,13 +327,13 @@ pub fn code_action_result(
     flags: u64,
     package_lookup: bool,
     inout selected: Option[PackageSelection],
-    inout result: ChunkSeq[u8]
+    inout result: ChunkSeq[u8],
 ) -> u64 {
     if (flags & SESSION_CODE_ACTIONS) == 0 {
         return analysis_unavailable(
             inout result,
             in MESSAGE_CLIENT_CAPABILITY.as_bytes(),
-            in DATA_CLIENT_CAPABILITY.as_bytes()
+            in DATA_CLIENT_CAPABILITY.as_bytes(),
         );
     }
     let mut uri = ChunkSeq::new[u8]();
@@ -351,16 +364,16 @@ pub fn code_action_result(
     if !found.ok {
         return invalid_params(inout result, in "document URI is not open".as_bytes());
     }
-    let text_end = wrapping_add(found.text_at, found.text_len);
+    let text_end = found.text_at +% found.text_len;
     let text = docs[found.text_at..text_end];
     let mut refusal = ChunkSeq::new[u8]();
     let selection = lsp_selection_refusal(
         in text,
-        word_u32(in positions, 0),
-        word_u32(in positions, 1),
-        word_u32(in positions, 2),
-        word_u32(in positions, 3),
-        inout refusal
+        word_u32(in positions.as_slice(), 0),
+        word_u32(in positions.as_slice(), 1),
+        word_u32(in positions.as_slice(), 2),
+        word_u32(in positions.as_slice(), 3),
+        inout refusal,
     );
     if selection == SELECTION_REFUSED {
         return invalid_params(inout result, in refusal.as_slice());
@@ -384,8 +397,18 @@ pub fn code_action_result(
         let mut index = index_new(sink source, in default_index_limits());
         let mut first: u64 = 0;
         let mut last: u64 = 0;
-        if cursor(inout index, word_u32(in positions, 0), word_u32(in positions, 1), inout first)
-            && cursor(inout index, word_u32(in positions, 2), word_u32(in positions, 3), inout last)
+        if cursor(
+            inout index,
+            word_u32(in positions.as_slice(), 0),
+            word_u32(in positions.as_slice(), 1),
+            inout first,
+        )
+            && cursor(
+                inout index,
+                word_u32(in positions.as_slice(), 2),
+                word_u32(in positions.as_slice(), 3),
+                inout last,
+            )
         {
             let mut bytes = ChunkSeq::new[u8]();
             bytes.extend(in text);
@@ -394,7 +417,7 @@ pub fn code_action_result(
                 text: bytes,
                 version: found.version,
                 first,
-                last
+                last,
             });
         }
         return Answer::AnsDeclined;
@@ -417,7 +440,7 @@ pub fn code_action_result(
     if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
         return Answer::AnsDeclined;
     }
-    // Rust's `prepare` also compares the document's interface with its
+    // `prepare` also compares the document's interface with its
     // candidate's, which it refuses for any type it cannot export.
     let lowered = lower_source(in source.as_str());
     if !interface_scalar_only(lowered.ast) {
@@ -445,7 +468,7 @@ test {
             in "file:///t.ves".as_bytes(),
             17,
             in positions,
-            inout result
+            inout result,
         ) {
             return false;
         }

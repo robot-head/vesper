@@ -5,7 +5,7 @@
 //! plans, [`fork`] models copy-on-write snapshot forks with per-clone nonce
 //! reseeding, and [`host`] executes userfaultfd lazy restore and gated KVM
 //! and Windows WHPX guests where the host supports them.
-//! Wave seven adds zero-copy `UFFDIO_CONTINUE` over a sealed shared memfd and
+//! It also provides zero-copy `UFFDIO_CONTINUE` over a sealed shared memfd and
 //! hot-set prefetch ([`hotset`]), fork clones that remap the snapshot
 //! `MAP_PRIVATE` (`mapped_fork`, Linux) with hardware-plus-OS clone entropy
 //! ([`entropy`]), the VirtIO MMIO block/net/vsock and VMGENID device models
@@ -316,12 +316,17 @@ pub struct SlotSnapshot {
     pub slot: MemorySlot,
     pub pages: Vec<PageMapping>,
 }
+#[cfg(feature = "vesper-port")]
+type SlotMappings = binding::SnapshotMappings;
+#[cfg(not(feature = "vesper-port"))]
+type SlotMappings = Vec<PageMapping>;
+
 #[derive(Debug)]
-struct ValidatedSlot {
+struct ValidatedSlot<Mappings = SlotMappings> {
     slot: MemorySlot,
     guest: PageRange,
     host: PageRange,
-    pages: Vec<PageMapping>,
+    pages: Mappings,
 }
 
 /// Construction is the only way to create a resolvable map. No mutable metadata
@@ -331,48 +336,24 @@ struct ValidatedSlot {
 pub struct SnapshotMap {
     slots: Vec<ValidatedSlot>,
     #[cfg(feature = "vesper-port")]
-    lookup: Vec<u64>,
+    lookup: crate::binding::SnapshotIndex,
     limits: Limits,
 }
 impl SnapshotMap {
     pub fn validate(input: &[SlotSnapshot], limits: Limits) -> Result<Self, Error> {
         #[cfg(feature = "vesper-port")]
         {
-            snapshot_port::validate(input, limits)?;
-            let mut slots = Vec::with_capacity(input.len());
-            for entry in input {
-                let slot = entry.slot;
-                slots.push(ValidatedSlot {
-                    slot,
-                    guest: PageRange::new(slot.guest_start, slot.byte_len)?,
-                    host: PageRange::new(slot.host_virtual_start, slot.byte_len)?,
-                    pages: entry.pages.clone(),
-                });
-            }
-            // snapshot_locate accepts four words per validated slot.
-            let lookup = slots
-                .iter()
-                .flat_map(|s| {
-                    [
-                        s.slot.vm_id,
-                        u64::from(s.slot.slot_id),
-                        s.guest.start(),
-                        s.guest.end(),
-                    ]
-                })
-                .collect();
-            Ok(Self {
-                slots,
-                lookup,
-                limits,
-            })
+            snapshot_port::validate(input, limits)
         }
         #[cfg(not(feature = "vesper-port"))]
         Self::rust_validate(input, limits).map(|slots| Self { slots, limits })
     }
 
     #[cfg(any(test, not(feature = "vesper-port")))]
-    fn rust_validate(input: &[SlotSnapshot], limits: Limits) -> Result<Vec<ValidatedSlot>, Error> {
+    fn rust_validate(
+        input: &[SlotSnapshot],
+        limits: Limits,
+    ) -> Result<Vec<ValidatedSlot<Vec<PageMapping>>>, Error> {
         limits.validate()?;
         if input.is_empty() {
             return Err(Error::EmptyLayout);
@@ -444,7 +425,7 @@ impl SnapshotMap {
                 }
             }
         }
-        let mut slots: Vec<ValidatedSlot> = Vec::with_capacity(input.len());
+        let mut slots: Vec<ValidatedSlot<Vec<PageMapping>>> = Vec::with_capacity(input.len());
         for entry in input {
             let s = entry.slot;
             let guest = PageRange::rust_new(s.guest_start, s.byte_len)?;
@@ -505,15 +486,19 @@ impl SnapshotMap {
                 .map_err(|_| Error::Overflow)?;
             (slot, index, fault_gpa - fault_gpa % PAGE_SIZE_4K)
         };
-        let (action, bytes) = match slot.pages.get(index).ok_or(Error::IncompleteMappings)? {
+        #[cfg(feature = "vesper-port")]
+        let mapping = slot.mapping(index)?;
+        #[cfg(not(feature = "vesper-port"))]
+        let mapping = *slot.pages.get(index).ok_or(Error::IncompleteMappings)?;
+        let (action, bytes) = match mapping {
             PageMapping::Zero => (UffdPageAction::ZeroPage4K, Box::new([0; PAGE_BYTES])),
             PageMapping::ReadOnlyCas(p) => (
-                UffdPageAction::ContinueSharedCas { identity: *p },
-                read_page(store, *p, self.limits.blob_bytes)?,
+                UffdPageAction::ContinueSharedCas { identity: p },
+                read_page(store, p, self.limits.blob_bytes)?,
             ),
             PageMapping::PrivateCow(p) => (
-                UffdPageAction::CopyPrivateCow { identity: *p },
-                read_page(store, *p, self.limits.blob_bytes)?,
+                UffdPageAction::CopyPrivateCow { identity: p },
+                read_page(store, p, self.limits.blob_bytes)?,
             ),
         };
         Ok(ResolvedPage {

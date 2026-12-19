@@ -3,20 +3,31 @@
 // authority.rs (`bind_source`, `derive_inner`), the audit of each expanded
 // function (`check_authority`), and the provenance table.
 use self::classify::{parameterized, fn_node, function_ids};
-use self::scope::{extend_range, D_OP, def_name};
-use self::authority::{
-    effect_index, has_effect, EffectSets, NAME_OVERFLOW, NAME_RUNTIME, REQ_OVERFLOW, REQ_RUNTIME
-};
-use @vesper/ast::{Ast, none};
-use @vesper/ast::hir_json::{function_header};
-use @vesper/json-doc::json::{put, put_string, put_u64};
 use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
-use self::expand::{NONE, Rows, field, rows_of, toks_of};
-use self::render::{Expanded, INV_SPAN, INV_WORDS, MAP_GENERATED, identity_map, function_name};
-use self::report::{
-    Evidence, PROVENANCE_SCHEMA, SOURCE_SCHEMA, put_canonical_digest, put_hash, put_span
+use @vesper/ast::{Ast, none};
+use @vesper/ast::hir_json::function_header;
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper/lean-extract::markers::mark_function;
+use self::authority::{
+    EffectSets,
+    NAME_OVERFLOW,
+    NAME_RUNTIME,
+    REQ_OVERFLOW,
+    REQ_RUNTIME,
+    effect_index,
+    has_effect,
 };
-use @vesper/lean-extract::markers::{mark_function};
+use self::expand::{NONE, Rows, field, rows_of, toks_of};
+use self::render::{Expanded, INV_SPAN, INV_WORDS, MAP_GENERATED, function_name, identity_map};
+use self::report::{
+    Evidence,
+    PROVENANCE_SCHEMA,
+    SOURCE_SCHEMA,
+    put_canonical_digest,
+    put_hash,
+    put_span,
+};
+use self::scope::{D_OP, def_name, extend_range};
 
 const AUTHORITY_DOMAIN: Str = "vesper.forge.compiler-authority/1";
 const FUN_SPAN: u64 = 0;
@@ -43,21 +54,21 @@ fn word(in w: Slice[u64], i: u64) -> u64 {
 fn put_header(
     inout dst: ChunkSeq[u8],
     in a: Ast,
-    in ids: ChunkSeq[u32],
+    in ids: Slice[u32],
     in w: Slice[u64],
     in src: Slice[u8],
     in r: Rows,
-    fi: u64
+    fi: u64,
 ) -> bool {
     if r.funs != ids.len() {
         return false;
     }
     let f = fn_node(in a, ids.try_get(fi).unwrap_or(none()));
-    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-    let first = word(in w, wrapping_add(row, FUN_FIRST_NAME));
-    let count = word(in w, wrapping_add(row, FUN_NAME_COUNT));
-    let start = wrapping_add(r.names_at, wrapping_mul(first, NAME_WORDS));
-    let stop = wrapping_add(start, wrapping_mul(count, NAME_WORDS));
+    let row = r.funs_at +% (fi *% FUN_WORDS);
+    let first = word(in w, row +% FUN_FIRST_NAME);
+    let count = word(in w, row +% FUN_NAME_COUNT);
+    let start = r.names_at +% (first *% NAME_WORDS);
+    let stop = start +% (count *% NAME_WORDS);
     if start > stop || stop > w.len() {
         return false;
     }
@@ -139,14 +150,14 @@ fn functions_by_name(in x: Expanded) -> ChunkSeq[u64] {
             if j == 0 {
                 break;
             }
-            let a = field(order, wrapping_sub(j, 1));
+            let a = field(order, j -% 1);
             let b = field(order, j);
             if field(x.fn_item, a) <= field(x.fn_item, b) {
                 break;
             }
-            order.try_set(wrapping_sub(j, 1), b);
+            order.try_set(j -% 1, b);
             order.try_set(j, a);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
     }
     order
@@ -157,7 +168,7 @@ fn put_fail(inout out_: ChunkSeq[u8], in name: Str) {
     let mut ty = ChunkSeq::new[u8]();
     put(
         inout ty,
-        in "[\"vesper.forge.authority-type/1\",{\"kind\":\"named\",\"package\":0,\"name\":"
+        in "[\"vesper.forge.authority-type/1\",{\"kind\":\"named\",\"package\":0,\"name\":",
     );
     put_string(inout ty, in name.as_bytes());
     put(inout ty, in ",\"args\":[]}]");
@@ -185,13 +196,13 @@ fn put_requirements(inout out_: ChunkSeq[u8], in x: Expanded, in sets: EffectSet
             }
             let name = def_name(
                 in x.effects.paths,
-                field(x.effects.names, field(x.effects.owners, i))
+                field(x.effects.names, field(x.effects.owners, i)),
             );
             put(inout out_, in "{\"effect\":{\"package\":1,\"name\":");
             put_string(inout out_, in name.as_slice());
             put(inout out_, in "},\"args\":[");
             let lo = field(x.effects.boundaries, i);
-            let hi = field(x.effects.boundaries, wrapping_add(i, 1));
+            let hi = field(x.effects.boundaries, i +% 1);
             extend_range(inout out_, in x.effects.arguments.as_slice(), lo, hi);
             put(inout out_, in "]}");
             comma = true;
@@ -215,7 +226,7 @@ fn graph_version(
     in source: Slice[u8],
     in expanded: Slice[u8],
     in identity: Slice[u8],
-    in order: Slice[u64]
+    in order: Slice[u64],
 ) {
     let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout json, in "[");
@@ -253,11 +264,7 @@ fn graph_version(
                 put(inout json, in ",");
             }
             put(inout json, in "{\"Call\":");
-            put_def_id(
-                inout json,
-                PACKAGE_SOURCE_ID,
-                field(x.fn_item, field(x.calls, wrapping_add(first, e)))
-            );
+            put_def_id(inout json, PACKAGE_SOURCE_ID, field(x.fn_item, field(x.calls, first +% e)));
             put(inout json, in "}");
         }
         put(inout json, in "]}");
@@ -283,7 +290,7 @@ fn identity_of(
     in h_s: Slice[u64],
     in h_e: Slice[u64],
     in order: Slice[u64],
-    digest: bool
+    digest: bool,
 ) -> u64 {
     let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout json, in "[");
@@ -294,29 +301,29 @@ fn identity_of(
     put_digest_array(inout json, in source);
     put(
         inout json,
-        in ",{\"schema_version\":1,\"packages\":[{\"id\":0,\"name\":\"@vesper/builtin\",\"dependencies\":[]},{\"id\":1,\"name\":"
+        in ",{\"schema_version\":1,\"packages\":[{\"id\":0,\"name\":\"@vesper/builtin\",\"dependencies\":[]},{\"id\":1,\"name\":",
     );
     put_string(inout json, in package);
     put(inout json, in ",\"dependencies\":[0]}],\"definitions\":[");
     put(
         inout json,
-        in "{\"id\":{\"package\":0,\"item\":0},\"path\":\"Fail\",\"kind\":\"Effect\",\"visibility\":\"Public\"},"
+        in "{\"id\":{\"package\":0,\"item\":0},\"path\":\"Fail\",\"kind\":\"Effect\",\"visibility\":\"Public\"},",
     );
     put(
         inout json,
-        in "{\"id\":{\"package\":0,\"item\":1},\"path\":\"Fail::raise\",\"kind\":\"EffectOp\",\"visibility\":\"Public\"},"
+        in "{\"id\":{\"package\":0,\"item\":1},\"path\":\"Fail::raise\",\"kind\":\"EffectOp\",\"visibility\":\"Public\"},",
     );
     put(
         inout json,
-        in "{\"id\":{\"package\":0,\"item\":2},\"path\":\"wrapping_add\",\"kind\":\"Function\",\"visibility\":\"Public\"},"
+        in "{\"id\":{\"package\":0,\"item\":2},\"path\":\"wrapping_add\",\"kind\":\"Function\",\"visibility\":\"Public\"},",
     );
     put(
         inout json,
-        in "{\"id\":{\"package\":0,\"item\":3},\"path\":\"wrapping_mul\",\"kind\":\"Function\",\"visibility\":\"Public\"},"
+        in "{\"id\":{\"package\":0,\"item\":3},\"path\":\"wrapping_mul\",\"kind\":\"Function\",\"visibility\":\"Public\"},",
     );
     put(
         inout json,
-        in "{\"id\":{\"package\":0,\"item\":4},\"path\":\"wrapping_sub\",\"kind\":\"Function\",\"visibility\":\"Public\"}"
+        in "{\"id\":{\"package\":0,\"item\":4},\"path\":\"wrapping_sub\",\"kind\":\"Function\",\"visibility\":\"Public\"}",
     );
     let offset = x.effects.by_rank.len();
     for rank in 0..offset {
@@ -332,8 +339,8 @@ fn identity_of(
             put(inout json, in ",\"kind\":\"Effect\",\"visibility\":\"Public\"}");
         }
     }
-    let total = wrapping_add(x.fn_name_s.len(), x.mac_item.len());
-    for item in offset..wrapping_add(offset, total) {
+    let total = x.fn_name_s.len() +% x.mac_item.len();
+    for item in offset..(offset +% total) {
         put(inout json, in ",{\"id\":");
         put_def_id(inout json, PACKAGE_SOURCE_ID, item);
         put(inout json, in ",\"path\":");
@@ -400,7 +407,7 @@ pub fn binding_metadata(
     in w: Slice[u64],
     in x: Expanded,
     in adts: Slice[u8],
-    params: u64
+    params: u64,
 ) -> Option[u64] {
     let r = rows_of(in w);
     let t = toks_of(in w, r, source.len());
@@ -410,20 +417,20 @@ pub fn binding_metadata(
     let mut plain = identity_map();
     for fi in 0..r.funs {
         starts.push(headers.len());
-        if !put_header(inout headers, in a, in ids, in w, in source, in r, fi) {
+        if !put_header(inout headers, in a, in ids.as_slice(), in w, in source, in r, fi) {
             return Option::None;
         }
         ends.push(headers.len());
         if !x.ok {
-            let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+            let row = r.funs_at +% (fi *% FUN_WORDS);
             let mut ns = 0u64;
             let mut ne = 0u64;
             if !function_name(
                 in t,
-                word(in w, wrapping_add(row, FUN_SPAN)),
-                word(in w, wrapping_add(row, wrapping_add(FUN_SPAN, 1))),
+                word(in w, row +% FUN_SPAN),
+                word(in w, row +% (FUN_SPAN +% 1)),
                 inout ns,
-                inout ne
+                inout ne,
             ) {
                 return Option::None;
             }
@@ -449,7 +456,7 @@ pub fn binding_metadata(
             in starts.as_slice(),
             in ends.as_slice(),
             in order.as_slice(),
-            false
+            false,
         )
     } else {
         identity_of(
@@ -462,11 +469,11 @@ pub fn binding_metadata(
             in starts.as_slice(),
             in ends.as_slice(),
             in order.as_slice(),
-            false
+            false,
         )
     };
-    let storage = wrapping_add(headers.len(), wrapping_mul(params, PARAMETER_HEADER_BYTES));
-    Option::Some(wrapping_add(size, wrapping_mul(HEADER_WALKS, storage)))
+    let storage = headers.len() +% (params *% PARAMETER_HEADER_BYTES);
+    Option::Some(size +% (HEADER_WALKS *% storage))
 }
 
 // ------------------------------------------------------------- the audits
@@ -494,14 +501,14 @@ fn put_audit(inout out_: ChunkSeq[u8], in x: Expanded, fi: u64, in version: Slic
             if n > 0 {
                 put(inout out_, in ",");
             }
-            n = wrapping_add(n, 1);
+            n = n +% 1;
             put(inout out_, in "{\"expansion\":");
             put_expansion_id(inout out_, e);
             put(inout out_, in ",\"macro_def\":");
             put_def_id(inout out_, PACKAGE_SOURCE_ID, field(x.mac_item, field(x.ex_def, e)));
             put(
                 inout out_,
-                in ",\"macro_policy_version\":1,\"caller\":1,\"caller_ceiling_version\":1}"
+                in ",\"macro_policy_version\":1,\"caller\":1,\"caller_ceiling_version\":1}",
             );
         }
     }
@@ -512,7 +519,7 @@ fn put_audit(inout out_: ChunkSeq[u8], in x: Expanded, fi: u64, in version: Slic
             if m > 0 {
                 put(inout out_, in ",");
             }
-            m = wrapping_add(m, 1);
+            m = m +% 1;
             put(inout out_, in "{\"token\":");
             put_u64(inout out_, field(x.op_token, op));
             put(inout out_, in ",\"operation\":");
@@ -523,7 +530,7 @@ fn put_audit(inout out_: ChunkSeq[u8], in x: Expanded, fi: u64, in version: Slic
                 if q > 0 {
                     put(inout out_, in ",");
                 }
-                put_expansion_id(inout out_, field(x.op_exps, wrapping_add(first, q)));
+                put_expansion_id(inout out_, field(x.op_exps, first +% q));
             }
             put(inout out_, in "],\"requirements\":[");
             put_requirements(inout out_, in x, in x.requirements, op);
@@ -537,7 +544,7 @@ fn put_audit(inout out_: ChunkSeq[u8], in x: Expanded, fi: u64, in version: Slic
             if k > 0 {
                 put(inout out_, in ",");
             }
-            k = wrapping_add(k, 1);
+            k = k +% 1;
             put_use(inout out_, in x, op);
         }
     }
@@ -552,19 +559,15 @@ fn put_record(
     in source: Slice[u8],
     in w: Slice[u64],
     in r: Rows,
-    e: u64
+    e: u64,
 ) {
-    let irow = wrapping_add(r.invs_at, wrapping_mul(e, INV_WORDS));
+    let irow = r.invs_at +% (e *% INV_WORDS);
     put(inout out_, in "{\"ordinal\":");
     put_u64(inout out_, e);
     put(inout out_, in ",\"macro\":");
     put_string(inout out_, in source[field(x.inv_name_s, e)..field(x.inv_name_e, e)]);
     put(inout out_, in ",\"invocation\":");
-    put_range(
-        inout out_,
-        word(in w, wrapping_add(irow, INV_SPAN)),
-        word(in w, wrapping_add(irow, wrapping_add(INV_SPAN, 1)))
-    );
+    put_range(inout out_, word(in w, irow +% INV_SPAN), word(in w, irow +% (INV_SPAN +% 1)));
     put(inout out_, in ",\"host_function\":");
     let host = field(x.ex_fn, e);
     put_string(inout out_, in source[field(x.fn_name_s, host)..field(x.fn_name_e, host)]);
@@ -575,7 +578,7 @@ fn put_record(
             if n > 0 {
                 put(inout out_, in ",");
             }
-            n = wrapping_add(n, 1);
+            n = n +% 1;
             put_range(inout out_, field(x.m_es, i), field(x.m_ee, i));
         }
     }
@@ -600,7 +603,7 @@ fn put_function_digest(
     in r: Rows,
     in source_hash: Slice[u8],
     in expanded_hash: Slice[u8],
-    fi: u64
+    fi: u64,
 ) {
     let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout json, in "{\"source_blake3\":\"");
@@ -620,7 +623,7 @@ fn put_function_digest(
             if n > 0 {
                 put(inout json, in ",");
             }
-            n = wrapping_add(n, 1);
+            n = n +% 1;
             put_record(inout json, in x, in source, in w, in r, e);
         }
     }
@@ -638,7 +641,7 @@ fn put_table(
     in order: Slice[u64],
     in source_hash: Slice[u8],
     in expanded_hash: Slice[u8],
-    inout evidence: Evidence
+    inout evidence.{markers}: Evidence,
 ) {
     put(inout out_, in "{\"schema\":");
     put_string(inout out_, in PROVENANCE_SCHEMA.as_bytes());
@@ -674,7 +677,7 @@ fn put_table(
                 if n > 0 {
                     put(inout out_, in ",");
                 }
-                n = wrapping_add(n, 1);
+                n = n +% 1;
                 put_u64(inout out_, e);
             }
         }
@@ -688,13 +691,13 @@ fn put_table(
             in r,
             in source_hash,
             in expanded_hash,
-            fi
+            fi,
         );
-        if evidence.markers.module_digest.len() == 0 && hosts_any(in x, fi) {
+        if evidence.markers.module_digest.is_empty() && hosts_any(in x, fi) {
             mark_function(
                 inout evidence.markers,
                 in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)],
-                in out_[digest_start..out_.len()]
+                in out_[digest_start..out_.len()],
             );
         }
         put(inout out_, in "\"}");
@@ -741,7 +744,7 @@ pub fn put_macro_success(
     in adts: Slice[u8],
     in w: Slice[u64],
     in x: Expanded,
-    inout evidence: Evidence
+    inout evidence: Evidence,
 ) -> bool {
     let r = rows_of(in w);
     let ids = function_ids(in a);
@@ -752,7 +755,7 @@ pub fn put_macro_success(
     let mut h_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..r.funs {
         h_s.push(headers.len());
-        if !put_header(inout headers, in a, in ids, in w, in source, in r, fi) {
+        if !put_header(inout headers, in a, in ids.as_slice(), in w, in source, in r, fi) {
             return false;
         }
         h_e.push(headers.len());
@@ -769,7 +772,7 @@ pub fn put_macro_success(
         in h_s.as_slice(),
         in h_e.as_slice(),
         in order.as_slice(),
-        true
+        true,
     );
     let mut version: ChunkSeq[u8] = ChunkSeq::new[u8]();
     graph_version(
@@ -779,7 +782,7 @@ pub fn put_macro_success(
         in source,
         in expanded,
         in identity.as_slice(),
-        in order.as_slice()
+        in order.as_slice(),
     );
     let mut source_hash: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_hash(inout source_hash, in original);
@@ -796,7 +799,7 @@ pub fn put_macro_success(
         in order.as_slice(),
         in source_hash.as_slice(),
         in expanded_hash.as_slice(),
-        inout evidence
+        inout evidence,
     );
     put_canonical_digest(inout evidence.markers.module_digest, in unsigned.as_slice());
     put(inout out_, in "{\"schema\":");
@@ -834,15 +837,15 @@ pub fn put_macro_success(
             if n > 0 {
                 put(inout out_, in ",");
             }
-            n = wrapping_add(n, 1);
-            let irow = wrapping_add(r.invs_at, wrapping_mul(e, INV_WORDS));
+            n = n +% 1;
+            let irow = r.invs_at +% (e *% INV_WORDS);
             put(inout out_, in "{\"macro\":");
             put_string(inout out_, in source[field(x.inv_name_s, e)..field(x.inv_name_e, e)]);
             put(inout out_, in ",\"invocation\":");
             put_range(
                 inout out_,
-                word(in w, wrapping_add(irow, INV_SPAN)),
-                word(in w, wrapping_add(irow, wrapping_add(INV_SPAN, 1)))
+                word(in w, irow +% INV_SPAN),
+                word(in w, irow +% (INV_SPAN +% 1)),
             );
             put(inout out_, in ",\"scope\":\"expanded_function\",\"audit\":");
             out_.extend(in audit.as_slice());
@@ -861,7 +864,7 @@ pub fn put_macro_success(
         in order.as_slice(),
         in source_hash.as_slice(),
         in expanded_hash.as_slice(),
-        inout evidence
+        inout evidence,
     );
     out_.extend(in signed_table.as_slice());
     evidence.table = signed_table;

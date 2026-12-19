@@ -1,12 +1,18 @@
-use self::proto_message::{parse_message, Message};
-use self::proto_presence::{
-    resolve_scalar_presence, field_presence, FieldPresence, ResolvedPresence
-};
 use self::proto_compile::{
-    compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema, compile_dynamic_fields
+    compile_dynamic_fields,
+    compile_dynamic_schema,
+    compile_mixed_schema,
+    compile_scalar_schema,
 };
-use self::proto_dynamic::{Kind as DynamicKind};
-use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode, wire_type};
+use self::proto_dynamic::Kind as DynamicKind;
+use self::proto_message::{Message, parse_message};
+use self::proto_presence::{
+    FieldPresence,
+    ResolvedPresence,
+    field_presence,
+    resolve_scalar_presence,
+};
+use self::proto_scalar_codec::{ScalarField, ScalarKind, ScalarValue, decode, encode, wire_type};
 
 const NEWLINE: u8 = 10;
 const DECIMAL_BASE: u64 = 10;
@@ -30,7 +36,7 @@ pub fn append_qualified_name(inout output: ChunkSeq[u8], in name: Slice[u8], lim
                 continue;
             },
         };
-        if output.len() > limit || escape.len() > wrapping_sub(limit, output.len()) {
+        if output.len() > limit || escape.len() > (limit -% output.len()) {
             return false;
         }
         output.extend(in escape.as_bytes());
@@ -56,23 +62,10 @@ pub struct EmittedMessage {
 }
 
 pub fn emit_decimal(inout output: ChunkSeq[u8], value: u64) {
-    let mut digits = ChunkSeq::new[u8]();
-    let mut remaining = value;
-    loop {
-        digits.push(wrapping_add(ASCII_ZERO, wrapping_u8(remaining % DECIMAL_BASE)));
-        remaining = remaining / DECIMAL_BASE;
-        if remaining == 0 {
-            break;
-        }
+    if value >= DECIMAL_BASE {
+        emit_decimal(inout output, value / DECIMAL_BASE);
     }
-    let mut index = digits.len();
-    while index > 0 {
-        index = wrapping_sub(index, 1);
-        match digits.try_get(index) {
-            Option::Some(digit) => output.push(digit),
-            Option::None => (),
-        }
-    }
+    output.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL_BASE));
 }
 
 fn scalar_variant(kind: ScalarKind) -> String {
@@ -94,9 +87,9 @@ fn scalar_variant(kind: ScalarKind) -> String {
 fn emit_dynamic_kind(inout output: ChunkSeq[u8], kind: DynamicKind) {
     match kind {
         DynamicKind::Bytes => output.extend(in "Kind::Bytes".as_bytes()),
-        DynamicKind::Text => output.extend(in "Kind::Text".as_bytes()),
-        DynamicKind::Scalar(kind) => {
-            output.extend(in "Kind::Scalar(ScalarKind::".as_bytes());
+        DynamicKind::ProtoText => output.extend(in "Kind::ProtoText".as_bytes()),
+        DynamicKind::ProtoScalar(kind) => {
+            output.extend(in "Kind::ProtoScalar(ScalarKind::".as_bytes());
             let variant = scalar_variant(kind);
             output.extend(in variant.as_bytes());
             output.extend(in ")".as_bytes());
@@ -112,7 +105,7 @@ pub fn emit_scalar_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     let schema = match compile_scalar_schema(in source, max_source_bytes, max_fields) {
         Option::Some(value) => value,
@@ -174,7 +167,7 @@ pub fn emit_mixed_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     let schema = match compile_mixed_schema(in source, max_source_bytes, max_fields) {
         Option::Some(value) => value,
@@ -239,7 +232,7 @@ pub fn emit_dynamic_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     let schema = match compile_dynamic_schema(in source, max_source_bytes, max_fields) {
         Option::Some(value) => value,
@@ -307,12 +300,12 @@ const EDITIONS_VARINT_WIRE: u64 = 0;
 
 fn editions_family(kind: DynamicKind) -> EditionsWireFamily {
     match kind {
-        DynamicKind::Scalar(scalar) => if wire_type(scalar) == EDITIONS_VARINT_WIRE {
+        DynamicKind::ProtoScalar(scalar) => if wire_type(scalar) == EDITIONS_VARINT_WIRE {
             EditionsWireFamily::EditionsVarint
         } else {
             EditionsWireFamily::EditionsFixed
         },
-        DynamicKind::Text | DynamicKind::Bytes => EditionsWireFamily::EditionsDelimited,
+        DynamicKind::ProtoText | DynamicKind::Bytes => EditionsWireFamily::EditionsDelimited,
     }
 }
 
@@ -329,34 +322,34 @@ const DOUBLE_TYPE: Str = "double";
 
 fn typed_slot(kind: DynamicKind, in spelling: Slice[u8]) -> TypedSlot {
     match kind {
-        DynamicKind::Text | DynamicKind::Bytes => TypedSlot {
+        DynamicKind::ProtoText | DynamicKind::Bytes => TypedSlot {
             ty: "ByteRange",
             read: "ByteRange { start: item.start, end: item.end }",
             bits: "0",
             fallback: "ByteRange { start: 0, end: 0 }",
             bytes: true,
         },
-        DynamicKind::Scalar(scalar) => match scalar {
+        DynamicKind::ProtoScalar(scalar) => match scalar {
             ScalarKind::ProtoBool => TypedSlot {
                 ty: "bool",
                 read: "item.scalar != 0",
                 bits: "if value { 1 } else { 0 }",
                 fallback: "false",
-                bytes: false
+                bytes: false,
             },
             ScalarKind::I32 | ScalarKind::S32 | ScalarKind::SFixed32 => TypedSlot {
                 ty: "i32",
                 read: "wrapping_i32(item.scalar)",
                 bits: "widen_u64(wrapping_u32(value))",
                 fallback: "0",
-                bytes: false
+                bytes: false,
             },
             ScalarKind::I64 | ScalarKind::S64 | ScalarKind::SFixed64 => TypedSlot {
                 ty: "i64",
                 read: "wrapping_i64(item.scalar)",
                 bits: "wrapping_u64(value)",
                 fallback: "0",
-                bytes: false
+                bytes: false,
             },
             ScalarKind::Fixed32 | ScalarKind::U32 => if spelling.eq(in FLOAT_TYPE.as_bytes()) {
                 TypedSlot {
@@ -364,7 +357,7 @@ fn typed_slot(kind: DynamicKind, in spelling: Slice[u8]) -> TypedSlot {
                     read: "from_bits_f32(wrapping_u32(item.scalar))",
                     bits: "widen_u64(to_bits_f32(value))",
                     fallback: "from_bits_f32(0)",
-                    bytes: false
+                    bytes: false,
                 }
             } else {
                 TypedSlot {
@@ -372,7 +365,7 @@ fn typed_slot(kind: DynamicKind, in spelling: Slice[u8]) -> TypedSlot {
                     read: "wrapping_u32(item.scalar)",
                     bits: "widen_u64(value)",
                     fallback: "0",
-                    bytes: false
+                    bytes: false,
                 }
             },
             ScalarKind::Fixed64 | ScalarKind::U64 => if spelling.eq(in DOUBLE_TYPE.as_bytes()) {
@@ -381,7 +374,7 @@ fn typed_slot(kind: DynamicKind, in spelling: Slice[u8]) -> TypedSlot {
                     read: "from_bits_f64(item.scalar)",
                     bits: "to_bits_f64(value)",
                     fallback: "from_bits_f64(0)",
-                    bytes: false
+                    bytes: false,
                 }
             } else {
                 TypedSlot {
@@ -389,7 +382,7 @@ fn typed_slot(kind: DynamicKind, in spelling: Slice[u8]) -> TypedSlot {
                     read: "item.scalar",
                     bits: "value",
                     fallback: "0",
-                    bytes: false
+                    bytes: false,
                 }
             },
         },
@@ -414,7 +407,7 @@ fn emit_mixed_record(
     in schema: Slice[self::proto_dynamic::Field],
     in presences: Slice[ResolvedPresence],
     collections: bool,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[Origin]] {
     let name = normalized[message.name_start..message.name_end];
     let mut origins = ChunkSeq::new[Origin]();
@@ -435,7 +428,7 @@ fn emit_mixed_record(
         message.name_end,
         start,
         output.len(),
-        0
+        0,
     ));
     output.extend(in " {\n".as_bytes());
     for field in message.fields.as_slice() {
@@ -444,7 +437,7 @@ fn emit_mixed_record(
             if item.number == field.number {
                 break;
             }
-            slot = wrapping_add(slot, 1);
+            slot = slot +% 1;
         }
         let item = match schema.try_get(slot) {
             Option::Some(value) => value,
@@ -460,7 +453,7 @@ fn emit_mixed_record(
                 field.optional,
                 Option::None,
                 Option::None,
-                Option::None
+                Option::None,
             )
         };
         let implicit = match presence {
@@ -479,7 +472,7 @@ fn emit_mixed_record(
             field.name_end,
             generated,
             output.len(),
-            field.number
+            field.number,
         ));
         output.extend(in ": ".as_bytes());
         if field.repeated {
@@ -496,10 +489,10 @@ fn emit_mixed_record(
             start: field.name_start,
             end: field.name_end,
             number: field.number,
-            slot: slot,
-            implicit: implicit,
+            slot,
+            implicit,
             repeated: field.repeated,
-            shape: shape
+            shape,
         });
         if output.len() > max_output_bytes {
             return Option::None;
@@ -527,7 +520,12 @@ fn emit_mixed_record(
         in ") { Option::Some(value) => value, Option::None => return Option::None };\n".as_bytes()
     );
     if collections
-        && !emit_mixed_collection_reads(inout output, in normalized, in record, max_output_bytes)
+        && !emit_mixed_collection_reads(
+            inout output,
+            in normalized,
+            in record.as_slice(),
+            max_output_bytes,
+        )
     {
         return Option::None;
     }
@@ -618,8 +616,8 @@ fn emit_mixed_record(
 fn emit_mixed_collection_reads(
     inout output: ChunkSeq[u8],
     in source: Slice[u8],
-    in record: ChunkSeq[MixedRecordField],
-    max_output_bytes: u64
+    in record: Slice[MixedRecordField],
+    max_output_bytes: u64,
 ) -> bool {
     for field in record {
         if field.repeated {
@@ -657,7 +655,7 @@ fn emit_mixed_collection_reads(
 fn emit_mixed_slot_assignment(
     inout output: ChunkSeq[u8],
     in source: Slice[u8],
-    in field: MixedRecordField
+    in field: MixedRecordField,
 ) {
     if field.repeated {
         output.extend(in "    for value in message.pb_".as_bytes());
@@ -725,7 +723,7 @@ pub fn emit_editions_mixed_origins(
     in presences: Slice[ResolvedPresence],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[EmittedMessage] {
     if source.len() != normalized.len() || source.len() > max_source_bytes {
         return Option::None;
@@ -746,7 +744,7 @@ pub fn emit_editions_mixed_origins(
         in schema.as_slice(),
         in presences,
         in packed.as_slice(),
-        max_output_bytes
+        max_output_bytes,
     )
 }
 
@@ -758,7 +756,7 @@ pub fn emit_planned_editions_codec(
     in schema: Slice[self::proto_dynamic::Field],
     in presences: Slice[ResolvedPresence],
     in packed: Slice[bool],
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[EmittedMessage] {
     let first_family = match schema.try_get(0) {
         Option::Some(value) => editions_family(value.kind),
@@ -822,7 +820,7 @@ pub fn emit_planned_editions_codec(
             if item.number == field.number {
                 break;
             }
-            slot = wrapping_add(slot, 1);
+            slot = slot +% 1;
         }
         output.extend(in "\npub fn ".as_bytes());
         output.extend(in "proto_".as_bytes());
@@ -869,18 +867,18 @@ pub fn emit_planned_editions_codec(
         in schema,
         in presences,
         collections,
-        max_output_bytes
+        max_output_bytes,
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    Option::Some(EmittedMessage { source: output, origins: origins })
+    Option::Some(EmittedMessage { source: output, origins })
 }
 
 fn emit_mixed_collection_wrappers(
     inout output: ChunkSeq[u8],
     in name: Slice[u8],
-    in packed: Slice[bool]
+    in packed: Slice[bool],
 ) {
     output.extend(in "\npub fn proto_".as_bytes());
     output.extend(in name);
@@ -919,7 +917,7 @@ pub fn emit_framed_dynamic_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     if source.len() > max_source_bytes {
         return Option::None;
@@ -932,7 +930,7 @@ pub fn emit_framed_dynamic_codec(
         in source,
         max_source_bytes,
         max_fields,
-        max_output_bytes
+        max_output_bytes,
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -975,7 +973,7 @@ pub fn emit_typed_scalar_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     emit_typed_codec(in source, max_source_bytes, max_fields, max_output_bytes, false)
 }
@@ -986,7 +984,7 @@ pub fn emit_typed_mixed_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     emit_typed_codec(in source, max_source_bytes, max_fields, max_output_bytes, true)
 }
@@ -997,7 +995,7 @@ pub fn emit_framed_typed_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
     max_fields: u64,
-    max_output_bytes: u64
+    max_output_bytes: u64,
 ) -> Option[ChunkSeq[u8]] {
     if source.len() > max_source_bytes {
         return Option::None;
@@ -1010,7 +1008,7 @@ pub fn emit_framed_typed_codec(
         in source,
         max_source_bytes,
         max_fields,
-        max_output_bytes
+        max_output_bytes,
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -1062,7 +1060,7 @@ fn emit_typed_codec(
     max_source_bytes: u64,
     max_fields: u64,
     max_output_bytes: u64,
-    mixed: bool
+    mixed: bool,
 ) -> Option[ChunkSeq[u8]] {
     if source.len() > max_source_bytes {
         return Option::None;
@@ -1100,7 +1098,7 @@ fn emit_typed_codec(
         max_source_bytes,
         max_fields,
         mixed,
-        false
+        false,
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -1303,25 +1301,25 @@ pub fn origin(
     source_end: u64,
     generated_start: u64,
     generated_end: u64,
-    field_number: u64
+    field_number: u64,
 ) -> Origin {
     for byte in source[position.offset..source_start] {
         if byte == NEWLINE {
-            position.line = wrapping_add(position.line, 1);
+            position.line = position.line +% 1;
             position.column = 1;
         } else {
-            position.column = wrapping_add(position.column, 1);
+            position.column = position.column +% 1;
         }
     }
     position.offset = source_start;
     Origin {
-        generated_start: generated_start,
-        generated_end: generated_end,
-        source_start: source_start,
-        source_end: source_end,
+        generated_start,
+        generated_end,
+        source_start,
+        source_end,
         source_line: position.line,
         source_byte_column: position.column,
-        field_number: field_number
+        field_number,
     }
 }
 
@@ -1368,7 +1366,7 @@ pub fn emit_message(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
 pub fn emit_with_origins(
     in source: Slice[u8],
     max_source_bytes: u64,
-    max_fields: u64
+    max_fields: u64,
 ) -> Option[EmittedMessage] {
     let fields = ChunkSeq::new[ResolvedPresence]();
     emit_record_origins(
@@ -1378,14 +1376,14 @@ pub fn emit_with_origins(
         max_source_bytes,
         max_fields,
         false,
-        false
+        false,
     )
 }
 
 pub fn emit_mixed_with_origins(
     in source: Slice[u8],
     max_source_bytes: u64,
-    max_fields: u64
+    max_fields: u64,
 ) -> Option[EmittedMessage] {
     let fields = ChunkSeq::new[ResolvedPresence]();
     emit_record_origins(
@@ -1395,7 +1393,7 @@ pub fn emit_mixed_with_origins(
         max_source_bytes,
         max_fields,
         true,
-        false
+        false,
     )
 }
 
@@ -1404,7 +1402,7 @@ pub fn emit_mixed_with_origins(
 pub fn emit_editions_origins(
     in source: Slice[u8],
     max_source_bytes: u64,
-    max_fields: u64
+    max_fields: u64,
 ) -> Option[EmittedMessage] {
     let fields = ChunkSeq::new[ResolvedPresence]();
     emit_record_origins(
@@ -1414,7 +1412,7 @@ pub fn emit_editions_origins(
         max_source_bytes,
         max_fields,
         false,
-        true
+        true,
     )
 }
 
@@ -1423,7 +1421,7 @@ pub fn emit_editions_presence_origins(
     in normalized: Slice[u8],
     in fields: Slice[ResolvedPresence],
     max_source_bytes: u64,
-    max_fields: u64
+    max_fields: u64,
 ) -> Option[EmittedMessage] {
     if source.len() != normalized.len() {
         return Option::None;
@@ -1435,7 +1433,7 @@ pub fn emit_editions_presence_origins(
         max_source_bytes,
         max_fields,
         false,
-        true
+        true,
     )
 }
 
@@ -1446,7 +1444,7 @@ fn emit_record_origins(
     max_source_bytes: u64,
     max_fields: u64,
     mixed: bool,
-    editions: bool
+    editions: bool,
 ) -> Option[EmittedMessage] {
     if source.len() > max_source_bytes {
         return Option::None;
@@ -1476,7 +1474,7 @@ fn emit_record_origins(
         message.name_end,
         message_start,
         output.len(),
-        0
+        0,
     ));
     output.extend(in " {\n".as_bytes());
     for field in message.fields.as_slice() {
@@ -1498,7 +1496,7 @@ fn emit_record_origins(
             field.name_end,
             generated_start,
             output.len(),
-            field.number
+            field.number,
         ));
         let implicit = if editions {
             let resolved = if presences.len() > 0 {
@@ -1509,7 +1507,7 @@ fn emit_record_origins(
                     field.optional,
                     Option::None,
                     Option::None,
-                    Option::None
+                    Option::None,
                 )
             };
             match resolved {
@@ -1534,7 +1532,7 @@ fn emit_record_origins(
         }
     }
     output.extend(in "}\n".as_bytes());
-    Option::Some(EmittedMessage { source: output, origins: origins })
+    Option::Some(EmittedMessage { source: output, origins })
 }
 
 test {
@@ -1565,11 +1563,11 @@ test {
         includes(
             in output.as_slice(),
             in "decode_dynamic_frame(in fields.as_slice(), in bytes, start, max_bytes, max_fields, max_values)"
-                .as_bytes()
+                .as_bytes(),
         )
             && includes(
                 in output.as_slice(),
-                in "make_tail(decoded.tail_start, bytes.len())".as_bytes()
+                in "make_tail(decoded.tail_start, bytes.len())".as_bytes(),
             )
             && includes(in output.as_slice(), in "Option::Some((decoded.values, tail))".as_bytes())
             && emit_framed_dynamic_codec(in source.as_bytes(), 128, 1, 1) == Option::None
@@ -1583,19 +1581,20 @@ test {
         };
         includes(
             in output.as_slice(),
-            in "number: 1, kind: Kind::Scalar(ScalarKind::ProtoBool), repeated: false".as_bytes()
+            in "number: 1, kind: Kind::ProtoScalar(ScalarKind::ProtoBool), repeated: false"
+                .as_bytes(),
         )
             && includes(
                 in output.as_slice(),
-                in "number: 2, kind: Kind::Bytes, repeated: false".as_bytes()
+                in "number: 2, kind: Kind::Bytes, repeated: false".as_bytes(),
             )
             && includes(
                 in output.as_slice(),
-                in "number: 3, kind: Kind::Text, repeated: true".as_bytes()
+                in "number: 3, kind: Kind::ProtoText, repeated: true".as_bytes(),
             )
             && includes(
                 in output.as_slice(),
-                in "in values, in data, max_bytes, max_fields, max_values".as_bytes()
+                in "in values, in data, max_bytes, max_fields, max_values".as_bytes(),
             )
             && emit_dynamic_codec(in source.as_bytes(), 128, 3, 1) == Option::None
     }
@@ -1608,20 +1607,20 @@ test {
         };
         includes(
             in output.as_slice(),
-            in "read_delimited(in bytes, start, max_bytes, false)".as_bytes()
+            in "read_delimited(in bytes, start, max_bytes, false)".as_bytes(),
         )
             && includes(
                 in output.as_slice(),
-                in "let prefix = write_varint(payload.len())".as_bytes()
+                in "let prefix = write_varint(payload.len())".as_bytes(),
             )
             && includes(
                 in output.as_slice(),
-                in "wrapping_sub(max_frame_bytes, prefix.len())".as_bytes()
+                in "wrapping_sub(max_frame_bytes, prefix.len())".as_bytes(),
             )
             && includes(
                 in output.as_slice(),
                 in "proto_M_decode_typed(in bytes[frame.start..frame.end], max_bytes, max_fields, max_items)"
-                    .as_bytes()
+                    .as_bytes(),
             )
             && includes(in output.as_slice(), in "Option::Some((message, tail))".as_bytes())
             && emit_framed_typed_codec(in source.as_bytes(), 128, 2, 1) == Option::None
@@ -1637,11 +1636,11 @@ test {
             && includes(in output.as_slice(), in "pub pb_flag: Option[bool]".as_bytes())
             && includes(
                 in output.as_slice(),
-                in "for value in message.pb_counts.as_slice()".as_bytes()
+                in "for value in message.pb_counts.as_slice()".as_bytes(),
             )
             && includes(
                 in output.as_slice(),
-                in "pb_counts.push(wrapping_u32(item.value))".as_bytes()
+                in "pb_counts.push(wrapping_u32(item.value))".as_bytes(),
             )
             && emit_typed_mixed_codec(in source.as_bytes(), 128, 2, 1) == Option::None
     }
@@ -1707,7 +1706,7 @@ test {
             || !includes(in output.as_slice(), in "to_bits_f64(value)".as_bytes())
             || !includes(
                 in output.as_slice(),
-                in "from_bits_f32(wrapping_u32(item.value))".as_bytes()
+                in "from_bits_f32(wrapping_u32(item.value))".as_bytes(),
             )
             || !includes(in output.as_slice(), in "from_bits_f64(item.value)".as_bytes())
         {
@@ -1721,7 +1720,7 @@ test {
         let mut values = ChunkSeq::new[ScalarValue]();
         values.push(ScalarValue {
             number: 1,
-            value: widen_u64(to_bits_f32(from_bits_f32(f32_bits)))
+            value: widen_u64(to_bits_f32(from_bits_f32(f32_bits))),
         });
         values.push(ScalarValue { number: 2, value: to_bits_f64(from_bits_f64(f64_bits)) });
         let bytes = match encode(in schema.as_slice(), in values.as_slice(), 14, 2) {

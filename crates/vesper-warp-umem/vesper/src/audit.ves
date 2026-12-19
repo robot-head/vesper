@@ -1,10 +1,19 @@
-use self::types::{LocationCounts, AuditError};
-use self::util::{at, at32, shr};
-use self::soft::{Nic};
 use self::driver::{
-    L_FREE, L_FILL_POSTED, L_APP_RX, L_APP_TX, L_TX_LIVE, L_TX_RETIRED, L_TX_LEAKED, L_IN_FLIGHT,
-    L_LEAKED, loc_of, Device
+    Device,
+    L_APP_RX,
+    L_APP_TX,
+    L_FILL_POSTED,
+    L_FREE,
+    L_IN_FLIGHT,
+    L_LEAKED,
+    L_TX_LEAKED,
+    L_TX_LIVE,
+    L_TX_RETIRED,
+    loc_of,
 };
+use self::soft::Nic;
+use self::types::{AuditError, LocationCounts};
+use self::util::{at, at32, shr};
 
 // ---------------------------------------------------------------------------
 // Conservation accounting (src/accounting.rs). Counts are an 11-element
@@ -51,19 +60,19 @@ pub fn accounting_apply(inout counts: ChunkSeq[u32], kind: u32) -> bool {
     let e = endpoints(widen_u64(kind));
     let from = shr(e, 8);
     let to = e & 255;
-    let have = at32(in counts, from);
+    let have = at32(in counts.as_slice(), from);
     if have == 0 {
         return false;
     }
     counts.try_set(from, have -% 1);
-    counts.try_set(to, at32(in counts, to) +% 1);
+    counts.try_set(to, at32(in counts.as_slice(), to) +% 1);
     true
 }
 
 fn sum(in counts: ChunkSeq[u32]) -> u64 {
     let mut s: u64 = 0;
     for i in 0..counts.len() {
-        s = s +% widen_u64(at32(in counts, i));
+        s = s +% widen_u64(at32(in counts.as_slice(), i));
     }
     s
 }
@@ -74,7 +83,7 @@ pub fn accounting_check(total: u32, in counts: ChunkSeq[u32]) -> Option[AuditErr
     if actual != widen_u64(total) {
         return Option::Some(AuditError::TotalMismatch { expected: total, actual });
     }
-    let leaked = at32(in counts, LOC_LEAKED);
+    let leaked = at32(in counts.as_slice(), LOC_LEAKED);
     if leaked != 0 {
         return Option::Some(AuditError::Leaked { count: leaked, first_chunk: Option::None });
     }
@@ -85,7 +94,7 @@ impl Device {
     fn leaked_error(in self, count: u32) -> AuditError {
         let mut first: Option[u32] = Option::None;
         for c in 0..widen_u64(self.nic.config.frame_count) {
-            let here = at(in self.table, c);
+            let here = at(in self.table.as_slice(), c);
             if here == L_LEAKED || here == L_TX_LEAKED {
                 first = Option::Some(wrapping_u32(c));
                 break;
@@ -97,7 +106,7 @@ impl Device {
     fn pending_leaked(in self) -> u32 {
         let mut n: u32 = 0;
         for c in 0..widen_u64(self.nic.config.frame_count) {
-            if at(in self.table, c) == L_TX_LEAKED {
+            if at(in self.table.as_slice(), c) == L_TX_LEAKED {
                 n = n +% 1;
             }
         }
@@ -151,7 +160,7 @@ fn first(inout slot: Option[AuditError], e: AuditError) {
 
 fn loc_in(in table: ChunkSeq[u64], total: u32, chunk: u32) -> u64 {
     if chunk < total {
-        at(in table, widen_u64(chunk))
+        at(in table.as_slice(), widen_u64(chunk))
     } else {
         L_FREE
     }
@@ -164,7 +173,7 @@ fn visit(
     chunk: u32,
     loc: u64,
     inout seen: ChunkSeq[u8],
-    inout fault: Option[AuditError]
+    inout fault: Option[AuditError],
 ) {
     let here = loc_in(in table, total, chunk);
     let ok = if loc <= 3 {
@@ -175,7 +184,7 @@ fn visit(
     if !ok {
         first(
             inout fault,
-            AuditError::Misplaced { chunk, device: wrapping_u32(loc), driver: loc_of(here) }
+            AuditError::Misplaced { chunk, device: wrapping_u32(loc), driver: loc_of(here) },
         );
     }
     mark(inout seen, chunk, inout fault);
@@ -187,7 +196,7 @@ fn visit_kernel(
     in table: ChunkSeq[u64],
     total: u32,
     inout seen: ChunkSeq[u8],
-    inout fault: Option[AuditError]
+    inout fault: Option[AuditError],
 ) {
     for i in 0..widen_u64(n.fill.len()) {
         match n.chunk_of(n.base_of(n.fill.committed_a(wrapping_u32(i)))) {
@@ -196,7 +205,7 @@ fn visit_kernel(
         }
     }
     for i in 0..n.rx_pool.len() {
-        match n.chunk_of(at(in n.rx_pool, i)) {
+        match n.chunk_of(at(in n.rx_pool.as_slice(), i)) {
             Option::Some(c) => visit(in table, total, c, 2, inout seen, inout fault),
             Option::None => (),
         }
@@ -218,7 +227,7 @@ fn visit_kernel(
         if j >= n.nic_tx.len() {
             break;
         }
-        match n.chunk_of(at(in n.nic_tx, j)) {
+        match n.chunk_of(at(in n.nic_tx.as_slice(), j)) {
             Option::Some(c) => visit(in table, total, c, 7, inout seen, inout fault),
             Option::None => (),
         }
@@ -286,7 +295,7 @@ fn audit_clean(inout d.{epoch, stamp, free, nic, table}: Device, total: u32) -> 
     let epoch = next_epoch(inout d, total);
     let mut marks: u64 = 0;
     for i in 0..d.free.len() {
-        let chunk = at32(in d.free, i);
+        let chunk = at32(in d.free.as_slice(), i);
         if loc_in(in d.table, total, chunk) != L_FREE {
             return false;
         }
@@ -297,7 +306,7 @@ fn audit_clean(inout d.{epoch, stamp, free, nic, table}: Device, total: u32) -> 
         }
     }
     for c in 0..widen_u64(total) {
-        let here = at(in d.table, c);
+        let here = at(in d.table.as_slice(), c);
         // A driver-held chunk needs no stamp: the free list claims only
         // `L_FREE` chunks and the device side only posted ones, so nothing
         // else can claim it, and the table holds each chunk once.
@@ -320,7 +329,7 @@ fn kernel_one(
     chunk: u32,
     rx: bool,
     inout stamp: ChunkSeq[u32],
-    epoch: u32
+    epoch: u32,
 ) -> u64 {
     let here = loc_in(in table, total, chunk);
     let ok = if rx { rx_held(here) } else { tx_held(here) };
@@ -339,7 +348,7 @@ fn kernel_clean(
     in table: ChunkSeq[u64],
     total: u32,
     inout stamp: ChunkSeq[u32],
-    epoch: u32
+    epoch: u32,
 ) -> u64 {
     let bad: u64 = 18446744073709551615;
     let mut marks: u64 = 0;
@@ -356,7 +365,7 @@ fn kernel_clean(
         }
     }
     for i in 0..n.rx_pool.len() {
-        match n.chunk_of(at(in n.rx_pool, i)) {
+        match n.chunk_of(at(in n.rx_pool.as_slice(), i)) {
             Option::Some(c) => {
                 let k = kernel_one(in table, total, c, true, inout stamp, epoch);
                 if k == bad {
@@ -396,7 +405,7 @@ fn kernel_clean(
         if j >= n.nic_tx.len() {
             break;
         }
-        match n.chunk_of(at(in n.nic_tx, j)) {
+        match n.chunk_of(at(in n.nic_tx.as_slice(), j)) {
             Option::Some(c) => {
                 let k = kernel_one(in table, total, c, false, inout stamp, epoch);
                 if k == bad {
@@ -442,14 +451,14 @@ pub fn xsk_audit_counts(
         nic_tx: kernel.nic_tx,
         comp: kernel.completion_ring,
         in_flight: driver.in_flight,
-        leaked: driver.leaked
+        leaked: driver.leaked,
     };
     let rx_side = (kernel.fill_ring +% kernel.nic_rx) +% kernel.rx_ring;
     if rx_side != driver.fill_posted {
         return Result::Err(AuditError::SideMismatch {
             side: 1,
             driver: driver.fill_posted,
-            device: rx_side
+            device: rx_side,
         });
     }
     let tx_side = (kernel.tx_ring +% kernel.nic_tx) +% kernel.completion_ring;
@@ -457,7 +466,7 @@ pub fn xsk_audit_counts(
         return Result::Err(AuditError::SideMismatch {
             side: 2,
             driver: driver.tx_posted,
-            device: tx_side
+            device: tx_side,
         });
     }
     if audit_clean(inout d, total) {
@@ -478,7 +487,7 @@ pub fn xsk_audit_counts(
         mark(inout d.seen, chunk, inout fault);
     }
     for c in 0..widen_u64(total) {
-        let here = at(in d.table, c);
+        let here = at(in d.table.as_slice(), c);
         if here == L_APP_RX || here == L_APP_TX || here == L_IN_FLIGHT || here == L_LEAKED {
             mark(inout d.seen, wrapping_u32(c), inout fault);
         }

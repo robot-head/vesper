@@ -1,15 +1,15 @@
 // RFC 9000 sections 10.2 and 20.1. The clock for a TLS failure is
 // the authenticated packet's arrival time, never the certificate clock.
 use self::channel::{Channel, Progress};
-use self::space::{CloseSignal, SpaceError, receive_closing};
-use self::crypto_path::close_packet;
-use @vesper/warp::{FrameErr, HdrErr, recovery_rtt_pto_base_ns};
 use @vesper/crypto::CryptoError;
+use @vesper/warp::{FrameErr, HdrErr, recovery_rtt_pto_base_ns};
 use @vesper/warp-crypto::WcErr;
-use self::{QuicTls, HandshakeError, ConnectionPhase};
-use self::wire::WireError;
-use self::params::{MIN_UDP_PAYLOAD, VARINT_MAX, TransportParameterError};
+use self::{ConnectionPhase, HandshakeError, QuicTls};
+use self::crypto_path::close_packet;
 use self::mux::{add_ns, quiet_period};
+use self::params::{MIN_UDP_PAYLOAD, TransportParameterError, VARINT_MAX};
+use self::space::{CloseSignal, SpaceError, receive_closing};
+use self::wire::WireError;
 
 pub const CRYPTO_FRAME: u64 = 0x06;
 const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
@@ -34,7 +34,7 @@ pub copy struct HandshakeClose {
     frame_type: u64,
     expires_ns: u64,
     repeat_ns: u64,
-    pending: bool
+    pending: bool,
 }
 
 pub fn active() -> HandshakeClose {
@@ -44,11 +44,15 @@ pub fn active() -> HandshakeClose {
         frame_type: 0,
         expires_ns: 0,
         repeat_ns: 0,
-        pending: false
+        pending: false,
     }
 }
 
-pub fn channel_close(inout c: Channel, code: u64, now_ns: u64) -> bool {
+pub fn channel_close(
+    inout c.{failure, progress, opened, path.recovery.rtt}: Channel,
+    code: u64,
+    now_ns: u64,
+) -> bool {
     if !c.opened
         || c.progress == Progress::ChannelDone
         || c.progress == Progress::ChannelFailed
@@ -63,13 +67,25 @@ pub fn channel_close(inout c: Channel, code: u64, now_ns: u64) -> bool {
         frame_type: CRYPTO_FRAME,
         expires_ns: add_ns(now_ns, quiet_period(period)),
         repeat_ns: now_ns,
-        pending: true
+        pending: true,
     };
     c.progress = Progress::ChannelFailed;
     true
 }
 
-pub fn peer(inout c: Channel, signal: CloseSignal, now_ns: u64) {
+pub fn peer(
+    inout c.{
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        progress,
+        path.recovery.rtt
+    }: Channel,
+    signal: CloseSignal,
+    now_ns: u64,
+) {
     if c.progress != Progress::ChannelFailed {
         let period = recovery_rtt_pto_base_ns(in c.path.recovery.rtt);
         c.failure.code = signal.code;
@@ -81,7 +97,7 @@ pub fn peer(inout c: Channel, signal: CloseSignal, now_ns: u64) {
     c.failure.pending = false;
 }
 
-pub fn expired(inout f: HandshakeClose, now_ns: u64) -> bool {
+pub fn expired(inout f.{pending, phase, expires_ns}: HandshakeClose, now_ns: u64) -> bool {
     if now_ns >= f.expires_ns {
         f.pending = false;
         f.phase = ConnectionPhase::Terminated;
@@ -89,12 +105,22 @@ pub fn expired(inout f: HandshakeClose, now_ns: u64) -> bool {
     f.phase != ConnectionPhase::Closing
 }
 
-fn sent(inout c: Channel, now_ns: u64) {
+fn sent(inout c.{failure.pending, failure.repeat_ns, path.recovery.rtt}: Channel, now_ns: u64) {
     c.failure.pending = false;
     c.failure.repeat_ns = add_ns(now_ns, recovery_rtt_pto_base_ns(in c.path.recovery.rtt));
 }
 
-fn reject(inout c: Channel, code: u64) {
+fn reject(
+    inout c.{
+        failure,
+        opened,
+        path.recovery.rtt,
+        progress,
+        handshake.numbers.r#state.last_received_ns,
+        initial.numbers.r#state.last_received_ns
+    }: Channel,
+    code: u64,
+) {
     let initial = c.initial.numbers.state.last_received_ns;
     let handshake = c.handshake.numbers.state.last_received_ns;
     let now = if handshake > initial {
@@ -105,11 +131,30 @@ fn reject(inout c: Channel, code: u64) {
     let _ = channel_close(inout c, code, now);
 }
 
-pub fn reject_binder(inout c: Channel) {
+pub fn reject_binder(
+    inout c.{
+        failure,
+        handshake.numbers.r#state.last_received_ns,
+        initial.numbers.r#state.last_received_ns,
+        opened,
+        path.recovery.rtt,
+        progress
+    }: Channel
+) {
     reject(inout c, CRYPTO_ERROR +% DECRYPT_ERROR);
 }
 
-pub fn wire_failure(inout c: Channel, problem: Option[WireError]) eff [Fail[WireError]] {
+pub fn wire_failure(
+    inout c.{
+        failure,
+        handshake.numbers.r#state.last_received_ns,
+        initial.numbers.r#state.last_received_ns,
+        opened,
+        path.recovery.rtt,
+        progress
+    }: Channel,
+    problem: Option[WireError],
+) eff [Fail[WireError]] {
     let error = match problem {
         Option::Some(e) => e,
         Option::None => {
@@ -130,8 +175,15 @@ pub fn wire_failure(inout c: Channel, problem: Option[WireError]) eff [Fail[Wire
 }
 
 pub fn params_failure(
-    inout c: Channel,
-    problem: Option[TransportParameterError]
+    inout c.{
+        failure,
+        handshake.numbers.r#state.last_received_ns,
+        initial.numbers.r#state.last_received_ns,
+        opened,
+        path.recovery.rtt,
+        progress
+    }: Channel,
+    problem: Option[TransportParameterError],
 ) eff [Fail[TransportParameterError]] {
     let error = match problem {
         Option::Some(e) => e,
@@ -143,7 +195,17 @@ pub fn params_failure(
     Fail::raise(error);
 }
 
-pub fn tls_failure(inout c: Channel, problem: Option[HandshakeError]) eff [Fail[HandshakeError]] {
+pub fn tls_failure(
+    inout c.{
+        failure,
+        handshake.numbers.r#state.last_received_ns,
+        initial.numbers.r#state.last_received_ns,
+        opened,
+        path.recovery.rtt,
+        progress
+    }: Channel,
+    problem: Option[HandshakeError],
+) eff [Fail[HandshakeError]] {
     let error = match problem {
         Option::Some(e) => e,
         Option::None => {
@@ -169,10 +231,34 @@ pub fn tls_failure(inout c: Channel, problem: Option[HandshakeError]) eff [Fail[
 // certificate and a server rejecting Finished know the peer has installed
 // Handshake keys. Prefer that authenticated level once available.
 pub fn send(
-    inout c: Channel,
+    inout c.{
+        failure.expires_ns,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        path.handshake.cipher,
+        path.handshake.next_pn,
+        path.handshake.sealer,
+        path.handshake.space,
+        path.initial.cipher,
+        path.initial.next_pn,
+        path.initial.sealer,
+        path.initial.space,
+        path.recovery.rtt,
+        failure.code,
+        failure.frame_type,
+        installed,
+        path.handshake.retired,
+        path.initial.retired,
+        peer,
+        secrets.client,
+        secrets.server,
+        source,
+        token
+    }: Channel,
     in tls: QuicTls,
     now_ns: u64,
-    inout dst: Slice[u8]
+    inout dst: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[FrameErr], Fail[HdrErr], Fail[WcErr]] {
     if expired(inout c.failure, now_ns) || !c.failure.pending || now_ns < c.failure.repeat_ns {
         return 0;
@@ -188,7 +274,7 @@ pub fn send(
                 c.failure.code,
                 c.failure.frame_type,
                 0,
-                inout dst
+                inout dst,
             )
         } else {
             close_packet(
@@ -200,7 +286,7 @@ pub fn send(
                 c.failure.code,
                 c.failure.frame_type,
                 0,
-                inout dst
+                inout dst,
             )
         }
     } else if !c.path.initial.retired {
@@ -214,7 +300,7 @@ pub fn send(
                 c.failure.code,
                 c.failure.frame_type,
                 0,
-                inout dst
+                inout dst,
             )
         } else {
             close_packet(
@@ -226,7 +312,7 @@ pub fn send(
                 c.failure.code,
                 c.failure.frame_type,
                 MIN_UDP_PAYLOAD,
-                inout dst
+                inout dst,
             )
         }
     } else {
@@ -237,12 +323,28 @@ pub fn send(
 }
 
 pub fn receive(
-    inout c: Channel,
+    inout c.{
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        handshake.numbers,
+        initial.numbers,
+        path.recovery.rtt,
+        progress,
+        failure.repeat_ns,
+        installed,
+        path.handshake.retired,
+        path.initial.retired,
+        secrets.client,
+        secrets.server
+    }: Channel,
     in tls: QuicTls,
     initial: bool,
     in destination: Slice[u8],
     inout bytes: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
     let signal = if initial && !c.path.initial.retired {
         if tls.server {
@@ -250,14 +352,14 @@ pub fn receive(
                 inout c.initial.numbers,
                 in c.secrets.client.as_slice(),
                 inout bytes,
-                in destination
+                in destination,
             )
         } else {
             receive_closing(
                 inout c.initial.numbers,
                 in c.secrets.server.as_slice(),
                 inout bytes,
-                in destination
+                in destination,
             )
         }
     } else if !initial && c.installed && !c.path.handshake.retired {
@@ -266,14 +368,14 @@ pub fn receive(
                 inout c.handshake.numbers,
                 in tls.hs.client.as_slice(),
                 inout bytes,
-                in destination
+                in destination,
             )
         } else {
             receive_closing(
                 inout c.handshake.numbers,
                 in tls.hs.server.as_slice(),
                 inout bytes,
-                in destination
+                in destination,
             )
         }
     } else {

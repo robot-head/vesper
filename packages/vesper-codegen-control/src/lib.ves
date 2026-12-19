@@ -1,28 +1,27 @@
 // @vesper/codegen-control: native lowering of closures, handlers, effects,
-// `dyn` and sessions in Vesper (self-hosting wave SH4 lane 10, #1284).
+// `dyn` and sessions.
 //
-// Part 1 ports the decisions of the family that do not emit code, each
-// checked against the Rust compiler over the corpus
-// (tests/self_host_codegen_control.rs):
+// The decisions of the family that do not emit code:
 //
 // - session.ves: `native_session::plan`, the validated effect bindings and
 //   data-frame layout of a native session entry.
 // - freshness.ves: `native_session::check_data_base_freshness`, the check
 //   that no data-frame address loaded before a park is used after it.
+// - tables.ves: the tables of functions, parameters and declarations
+//   they read.
 //
 // Emission (closure tags and invocation, handler inlining, `perform`,
-// trace effects, `Fail` exits, vtables, session parks) goes through the
-// lent Cranelift builders of SH4 lane 1 (#1275) and lands after its first
-// pull request. docs/parallel-results/self-host-codegen-control.md has the
-// plan for it and the gaps found so far.
+// trace effects, `Fail` exits, vtables, session parks) is
+// @vesper/codegen-control-emit's, which reaches Cranelift through the
+// shim.
 
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{n32, u32_at, w};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-layout::{layouts_new};
-use self::tables::{read_tables};
+use @vesper/check-data::util::{n32, u32_at, w};
+use @vesper/check-layout::layouts_new;
 use self::freshness::freshness_text;
 use self::session::{EffBinding, OpBinding, planner_new};
+use self::tables::read_tables;
 
 // Task "sessions": the function and effect-declaration sections
 // (tables.ves), then cases: an entry name and its bindings, each an effect
@@ -55,21 +54,13 @@ pub fn control_session_plans(in input: Str) -> ChunkSeq[u64] {
                 let cancel_ctor = r.word(in b) == 0;
                 let x = r.word(in b);
                 let cancel = if cancel_ctor { u32_at(in c.nmap, x) } else { 0 };
-                ops.push(OpBinding {
-                    op: op,
-                    read: read,
-                    value: value,
-                    error: error,
-                    cancel_ctor: cancel_ctor,
-                    cancel: cancel,
-                    code: x
-                });
+                ops.push(OpBinding { op, read, value, error, cancel_ctor, cancel, code: x });
             }
-            bindings.push(EffBinding { eff_name: eff_name, a: a, n: n32(on) });
+            bindings.push(EffBinding { eff_name, a, n: n32(on) });
         }
         let m = ls.mark();
-        let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if p.plan(
+        let start = o.len();
+        if !p.plan(
             inout ls,
             inout c.types,
             inout c.names,
@@ -78,10 +69,9 @@ pub fn control_session_plans(in input: Str) -> ChunkSeq[u64] {
             entry,
             in bindings,
             in ops,
-            inout line
+            inout o,
         ) {
-            o.extend(in line.as_slice());
-        } else {
+            o.truncate(start);
             o.extend(in "err ".as_bytes());
             o.extend(in p.err.as_slice());
         }

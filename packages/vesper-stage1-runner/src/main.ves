@@ -172,29 +172,21 @@ fn empty_ran() -> Ran {
     Ran { ok: false, stdout: ChunkSeq::new[u8](), stderr: ChunkSeq::new[u8]() }
 }
 
-// Run `command` to completion into `ran`.
-fn run_to_end(sink command: ProcCommand, inout ran: Ran) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+// Run `command` to completion.
+fn finish(sink command: ProcCommand) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
     handle Fail[IoError] in {
         let done = output(sink command);
         let Output { status, stdout, stderr } = done;
-        ran.ok = success(status);
-        ran.stdout = stdout;
-        ran.stderr = stderr;
-        true
+        Ran { ok: success(status), stdout, stderr }
     } with {
         return v => v,
         raise(e, _) => {
-            ran.ok = false;
-            ran.stderr.extend(in error_text(e).as_slice());
-            false
+            let mut ran = empty_ran();
+            let message = error_text(e);
+            ran.stderr.extend(in message.as_slice());
+            ran
         },
     }
-}
-
-fn finish(sink command: ProcCommand) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
-    let mut ran = empty_ran();
-    run_to_end(sink command, inout ran);
-    ran
 }
 
 fn fail_run(in what: Str, in subject: Slice[u8], in ran: Ran) -> bool eff [Ffi[StdFs]] {
@@ -214,7 +206,7 @@ fn word_of(in bytes: Slice[u8], inout word: u64) -> bool {
     }
     let mut acc: u64 = 0;
     for i in 0..WORD_BYTES {
-        let shift = wrapping_u32(wrapping_mul(i, BYTE_BITS));
+        let shift = wrapping_u32(i *% BYTE_BITS);
         let byte = widen_u64(bytes.try_get(i).unwrap_or(0)) & BYTE_MASK;
         acc = acc | wrapping_shl_u64(byte, shift);
     }
@@ -226,7 +218,7 @@ fn word_of(in bytes: Slice[u8], inout word: u64) -> bool {
 fn push_signed(inout r#out: ChunkSeq[u8], word: u64) {
     if wrapping_shr_u64(word, SIGN_SHIFT) != 0 {
         r#out.push(MINUS);
-        push_decimal(inout r#out, wrapping_sub(0, word));
+        push_decimal(inout r#out, 0 -% word);
     } else {
         push_decimal(inout r#out, word);
     }
@@ -252,8 +244,8 @@ fn decimal_line(
 ) -> bool eff [Ffi[StdFs]] {
     let text = ran.stdout.as_slice();
     let mut end = text.len();
-    while end > 0 && text.try_get(wrapping_sub(end, 1)).unwrap_or(0) == LINE_FEED {
-        end = wrapping_sub(end, 1);
+    while end > 0 && text.try_get(end -% 1).unwrap_or(0) == LINE_FEED {
+        end = end -% 1;
     }
     if end == 0 {
         return fail_with("no result printed: ", in what);
@@ -297,7 +289,7 @@ struct Setup {
 // What a program's text is made of besides the frontend: its input and entry.
 struct Program {
     name: ChunkSeq[u8],
-    entry: Str,
+    entry: ChunkSeq[u8],
     input: ChunkSeq[u8],
     probe: ChunkSeq[u8],
 }
@@ -326,9 +318,10 @@ fn program_text(
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in before.as_bytes());
     r#out.extend(in setup.frontend.as_slice());
-    r#out.extend(in source_module(in program.input.as_slice()).as_slice());
+    let module = source_module(in program.input.as_slice());
+    r#out.extend(in module.as_slice());
     r#out.extend(in program.probe.as_slice());
-    r#out.extend(in program.entry.as_bytes());
+    r#out.extend(in program.entry.as_slice());
     r#out.extend(in main_text);
     r#out
 }
@@ -345,7 +338,8 @@ fn write_package(
     }
     let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
     manifest.extend(in MANIFEST_HEAD.as_bytes());
-    manifest.extend(in join(in setup.root.as_slice(), FS_PACKAGE).as_slice());
+    let fs_package = join(in setup.root.as_slice(), FS_PACKAGE);
+    manifest.extend(in fs_package.as_slice());
     manifest.extend(in MANIFEST_TAIL.as_bytes());
     let manifest_path = join(in directory, PACKAGE_MANIFEST);
     if !write_file(in manifest_path.as_slice(), in manifest.as_slice()) {
@@ -431,10 +425,8 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     if !decimal_line(in evaluated, in name, inout line) {
         return false;
     }
-    if !write_file(
-        in named(in evidence, in name, EVALUATED_SUFFIX).as_slice(),
-        in line.as_slice()
-    ) {
+    let evaluated_path = named(in evidence, in name, EVALUATED_SUFFIX);
+    if !write_file(in evaluated_path.as_slice(), in line.as_slice()) {
         return false;
     }
     // Cranelift: the object, then the executable's result.
@@ -456,10 +448,8 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     if !result_line(in ran, in name, inout native_line) {
         return false;
     }
-    if !write_file(
-        in named(in evidence, in name, RESULT_SUFFIX).as_slice(),
-        in native_line.as_slice()
-    ) {
+    let result_path = named(in evidence, in name, RESULT_SUFFIX);
+    if !write_file(in result_path.as_slice(), in native_line.as_slice()) {
         return false;
     }
     // The verified backend: a refusal is recorded, not fatal.
@@ -471,10 +461,8 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
         true
     );
     if !verified.ok {
-        return write_file(
-            in named(in evidence, in name, UNAVAILABLE_SUFFIX).as_slice(),
-            in verified.stderr.as_slice()
-        );
+        let unavailable_path = named(in evidence, in name, UNAVAILABLE_SUFFIX);
+        return write_file(in unavailable_path.as_slice(), in verified.stderr.as_slice());
     }
     let verified_run = run_executable(in verified_build.as_slice());
     if !verified_run.ok {
@@ -488,16 +476,12 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     if !read_file(in verified_build.as_slice(), inout executable) {
         return false;
     }
-    if !write_file(
-        in named(in evidence, in name, VERIFIED_SUFFIX).as_slice(),
-        in executable.as_slice()
-    ) {
+    let verified_path = named(in evidence, in name, VERIFIED_SUFFIX);
+    if !write_file(in verified_path.as_slice(), in executable.as_slice()) {
         return false;
     }
-    write_file(
-        in named(in evidence, in name, VERIFIED_RESULT_SUFFIX).as_slice(),
-        in verified_line.as_slice()
-    )
+    let verified_result_path = named(in evidence, in name, VERIFIED_RESULT_SUFFIX);
+    write_file(in verified_result_path.as_slice(), in verified_line.as_slice())
 }
 
 // The names in `NAME STATUS` lines.
@@ -512,13 +496,13 @@ fn corpus_names(in listing: Slice[u8], inout names: ChunkSeq[u8], inout ends: Ch
                 names.extend(in listing[start..stop]);
                 ends.push(names.len());
             }
-            start = wrapping_add(at, 1);
+            start = at +% 1;
             stop = start;
             in_name = true;
         } else if in_name && byte == SPACE {
             in_name = false;
         } else if in_name {
-            stop = wrapping_add(at, 1);
+            stop = at +% 1;
         }
     }
 }
@@ -537,21 +521,22 @@ fn corpus_program(in setup: Setup, in name: Slice[u8]) -> bool eff [Ffi[StdProce
     owned.extend(in name);
     measure(
         in setup,
-        in Program { name: owned, entry: PARSE_ENTRY, input, probe: ChunkSeq::new[u8]() }
+        in Program { name: owned, entry: copy_of(PARSE_ENTRY), input, probe: ChunkSeq::new[u8]() }
     )
 }
 
 // The byte-class probe: the frontend with the probe's source after it.
 fn probe_program(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
     let mut probe: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !read_file(in join(in setup.root.as_slice(), PROBE_SOURCE).as_slice(), inout probe) {
+    let probe_path = join(in setup.root.as_slice(), PROBE_SOURCE);
+    if !read_file(in probe_path.as_slice(), inout probe) {
         return false;
     }
     measure(
         in setup,
         in Program {
             name: copy_of(PROBE_NAME),
-            entry: PROBE_ENTRY,
+            entry: copy_of(PROBE_ENTRY),
             input: ChunkSeq::new[u8](),
             probe,
         }
@@ -560,7 +545,8 @@ fn probe_program(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
 
 fn measure_all(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
     let mut listing: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !read_file(in join(in setup.root.as_slice(), CORPUS_LIST).as_slice(), inout listing) {
+    let list_path = join(in setup.root.as_slice(), CORPUS_LIST);
+    if !read_file(in list_path.as_slice(), inout listing) {
         return false;
     }
     let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -651,29 +637,29 @@ fn push_node(inout level: Level, in name: Slice[u8], start: u64) {
     level.starts.push(start);
 }
 
-fn node_name(in level: Level, i: u64) -> Slice[u8] {
+fn push_node_name(inout buf: ChunkSeq[u8], in level: Level, i: u64) {
     let from = if i == 0 {
         0
     } else {
-        level.ends.try_get(wrapping_sub(i, 1)).unwrap_or(0)
+        level.ends.try_get(i -% 1).unwrap_or(0)
     };
     let to = level.ends.try_get(i).unwrap_or(from);
-    level.names[from..to]
+    buf.extend(in level.names[from..to]);
 }
 
 // `{name}(i)` of node `i`.
 fn push_call(inout buf: ChunkSeq[u8], in level: Level, i: u64) {
-    buf.extend(in node_name(in level, i));
+    push_node_name(inout buf, in level, i);
     buf.extend(in "(i)".as_bytes());
 }
 
 // The dispatch over nodes `lo..hi` of `level` on the index `i`.
 fn push_tree(inout buf: ChunkSeq[u8], in level: Level, lo: u64, hi: u64) {
-    if wrapping_sub(hi, lo) == 1 {
+    if (hi -% lo) == 1 {
         push_call(inout buf, in level, lo);
         return;
     }
-    let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+    let mid = lo +% ((hi -% lo) / 2);
     buf.extend(in "if i < ".as_bytes());
     push_decimal(inout buf, level.starts.try_get(mid).unwrap_or(0));
     buf.extend(in " { ".as_bytes());
@@ -698,8 +684,8 @@ fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut start: u64 = 0;
     let mut leaf: u64 = 0;
     while start < total {
-        let end = if wrapping_add(start, LEAF_BYTES) < total {
-            wrapping_add(start, LEAF_BYTES)
+        let end = if (start +% LEAF_BYTES) < total {
+            start +% LEAF_BYTES
         } else {
             total
         };
@@ -714,7 +700,7 @@ fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
             if k != 0 {
                 buf.push(COMMA);
             }
-            let at = wrapping_add(start, k);
+            let at = start +% k;
             let value = if at < end {
                 match bytes.try_get(at) {
                     Option::Some(b) => widen_u64(b),
@@ -729,8 +715,8 @@ fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         push_decimal(inout buf, start);
         buf.extend(in "] }\n".as_bytes());
         push_node(inout level, in name.as_slice(), start);
-        start = wrapping_add(start, LEAF_BYTES);
-        leaf = wrapping_add(leaf, 1);
+        start = start +% LEAF_BYTES;
+        leaf = leaf +% 1;
     }
     let mut depth: u64 = 0;
     while level.ends.len() > 1 {
@@ -739,8 +725,8 @@ fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         let mut lo: u64 = 0;
         let mut group: u64 = 0;
         while lo < count {
-            let hi = if wrapping_add(lo, FAN_OUT) < count {
-                wrapping_add(lo, FAN_OUT)
+            let hi = if (lo +% FAN_OUT) < count {
+                lo +% FAN_OUT
             } else {
                 count
             };
@@ -758,10 +744,10 @@ fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
             buf.extend(in " }\n".as_bytes());
             push_node(inout next, in name.as_slice(), level.starts.try_get(lo).unwrap_or(0));
             lo = hi;
-            group = wrapping_add(group, 1);
+            group = group +% 1;
         }
         level = next;
-        depth = wrapping_add(depth, 1);
+        depth = depth +% 1;
     }
     buf.extend(in "fn source_len() -> i64 { ".as_bytes());
     push_decimal(inout buf, total);
@@ -771,7 +757,7 @@ fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         in " { -1 } else { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { "
             .as_bytes()
     );
-    if level.ends.len() == 0 {
+    if level.ends.is_empty() {
         buf.extend(in "-1".as_bytes());
     } else {
         push_call(inout buf, in level, 0);

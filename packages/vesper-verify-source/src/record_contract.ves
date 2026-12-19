@@ -1,46 +1,70 @@
+use @vesper/check-data::util::{return_vector, take_vector};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VACUOUS, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts, checkpoint, rewind, uncovered};
+use @vesper/front::kinds::{k_eof, k_int, k_lower, k_suffixed_int, k_upper};
+use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::parse::integer_word;
+use @vesper/front::util::{integer_suffix_start, w32};
+use @vesper/sugar::driver::original_span_words;
+use self::affine_state::{
+    Arena,
+    Inequality,
+    WORD_MAX,
+    combine,
+    contradiction_with_receipts,
+    literal,
+    negate,
+    new,
+    variable,
+};
 use self::boolean_contract::{
-    Parser, Report, advance, kind, take_word, spells, unlocated, erase_span
+    Parser,
+    Report,
+    advance,
+    erase_span,
+    kind,
+    spells,
+    take_word,
+    unlocated,
 };
 use self::record_layout::{
-    CancelDecl, Layout, Name, Rank, Shape, CANCEL, NO_FIELD, name, append, signature
+    CANCEL,
+    CancelDecl,
+    Layout,
+    NO_FIELD,
+    Name,
+    Rank,
+    Shape,
+    append,
+    name,
+    signature,
 };
-use self::affine_state::{
-    Arena, Inequality, new, variable, literal, combine, contradiction_with_receipts, negate,
-    WORD_MAX
-};
-use @vesper/coma::receipt_stream::{Receipts, checkpoint, rewind, uncovered};
 use self::record_place::{Exit, Outcome, OutcomeContract, Recursion, RecursionContracts};
 use self::scalar_view::{begins_view, take_view};
-use @vesper/front::lex::{token_sym, token_end};
-use @vesper/front::kinds::{k_lower, k_upper, k_eof, k_int, k_suffixed_int};
-use @vesper/front::util::{w32, integer_suffix_start};
-use @vesper/front::parse::integer_word;
-use @vesper/coma::contract::{INVALID, VERIFIED, UNKNOWN, VACUOUS, REFUTED};
-use @vesper/check-lower-input::lowered_from_source;
-use @vesper/sugar::driver::original_span_words;
 copy struct Expr {
     value: u64,
     root: u32,
     old: bool,
     math: bool,
-    shape: u64
+    shape: u64,
 }
 
 copy struct ErrorBinding {
     symbol: u32,
-    value: u64
+    value: u64,
 }
 
 fn atom(
     inout p: Parser,
     in src: Slice[u8],
     in layout: Layout,
-    in entry: ChunkSeq[u64],
-    in current: ChunkSeq[u64],
+    in entry: Slice[u64],
+    in current: Slice[u64],
     post: bool,
     error: Option[ErrorBinding],
     top: u64,
-    inout arena: Arena
+    inout arena: Arena,
 ) -> Option[Expr] {
     let old = take_word(inout p, in src, in "old");
     if old && (!post || !take_word(inout p, in src, in "(")) {
@@ -89,10 +113,10 @@ fn atom(
                 }
                 return Option::Some(Expr {
                     value: binding.value,
-                    root: root,
+                    root,
                     old: false,
-                    math: math,
-                    shape: NO_FIELD
+                    math,
+                    shape: NO_FIELD,
                 });
             },
             Option::None => {},
@@ -137,7 +161,7 @@ fn atom(
     if math && (shape != NO_FIELD || !take_view(inout p, in src)) {
         return Option::None;
     }
-    Option::Some(Expr { value: term, root: root, old: old, math: math, shape: shape })
+    Option::Some(Expr { value: term, root, old, math, shape })
 }
 
 fn expr(
@@ -149,18 +173,18 @@ fn expr(
     post: bool,
     error: Option[ErrorBinding],
     top: u64,
-    inout a: Arena
+    inout a: Arena,
 ) -> Option[Expr] {
     let mut x = match atom(
         inout p,
         in src,
         in layout,
-        in entry,
-        in current,
+        in entry.as_slice(),
+        in current.as_slice(),
         post,
         error,
         top,
-        inout a
+        inout a,
     ) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -174,12 +198,12 @@ fn expr(
             inout p,
             in src,
             in layout,
-            in entry,
-            in current,
+            in entry.as_slice(),
+            in current.as_slice(),
             post,
             error,
             top,
-            inout a
+            inout a,
         ) {
             Option::Some(v) => v,
             Option::None => return Option::None,
@@ -197,10 +221,10 @@ fn expr(
 
 fn field(
     in layout: Layout,
-    in entry: ChunkSeq[u64],
-    in current: ChunkSeq[u64],
+    in entry: Slice[u64],
+    in current: Slice[u64],
     x: Expr,
-    member: u64
+    member: u64,
 ) -> u64 {
     for i in 0..layout.slots.len() {
         match layout.slots.try_get(i) {
@@ -227,7 +251,7 @@ fn formula(
     error: Option[ErrorBinding],
     top: u64,
     inout a: Arena,
-    inout goals: ChunkSeq[Inequality]
+    inout goals: ChunkSeq[Inequality],
 ) -> bool {
     loop {
         let x = match expr(
@@ -239,7 +263,7 @@ fn formula(
             post,
             error,
             top,
-            inout a
+            inout a,
         ) {
             Option::Some(v) => v,
             Option::None => return false,
@@ -258,7 +282,7 @@ fn formula(
             post,
             error,
             top,
-            inout a
+            inout a,
         ) {
             Option::Some(v) => v,
             Option::None => return false,
@@ -272,17 +296,29 @@ fn formula(
             }
             for s in layout.slots {
                 if s.root.sym == x.root {
-                    let lhs = field(in layout, in entry, in current, x, s.field);
-                    let rhs = field(in layout, in entry, in current, y, s.field);
+                    let lhs = field(
+                        in layout,
+                        in entry.as_slice(),
+                        in current.as_slice(),
+                        x,
+                        s.field,
+                    );
+                    let rhs = field(
+                        in layout,
+                        in entry.as_slice(),
+                        in current.as_slice(),
+                        y,
+                        s.field,
+                    );
                     if lhs == NO_FIELD || rhs == NO_FIELD {
                         return false;
                     }
-                    goals.push(Inequality { lhs: lhs, rhs: rhs, strict: false });
+                    goals.push(Inequality { lhs, rhs, strict: false });
                     goals.push(Inequality { lhs: rhs, rhs: lhs, strict: false });
                 }
             }
         } else {
-            goals.push(Inequality { lhs: x.value, rhs: y.value, strict: strict });
+            goals.push(Inequality { lhs: x.value, rhs: y.value, strict });
             if equal {
                 goals.push(Inequality { lhs: y.value, rhs: x.value, strict: false });
             }
@@ -300,20 +336,20 @@ copy struct Clause {
     start: u64,
     end: u64,
     outcome: Outcome,
-    binder: Option[u32]
+    binder: Option[u32],
 }
 
 copy struct PeerRoutine {
     name: Name,
     body: u64,
-    end: u64
+    end: u64,
 }
 
 // A shared induction template requires identical signatures and contracts.
 // The file verifier checks each matching routine independently as the root.
 fn header_matches(in p: Parser, in src: Slice[u8], first: u64, end: u64, candidate: u64) -> bool {
     for i in first..end {
-        let other = wrapping_add(candidate, wrapping_sub(i, first));
+        let other = candidate +% (i -% first);
         if other >= p.tokens.start.len() || token_end(in p.tokens, other) == 0 {
             return false;
         }
@@ -331,7 +367,7 @@ fn compatible_peers(
     in src: Slice[u8],
     root: Name,
     first: u64,
-    end: u64
+    end: u64,
 ) -> ChunkSeq[PeerRoutine] {
     let saved = p.pos;
     let saved_end = p.last_end;
@@ -345,7 +381,7 @@ fn compatible_peers(
             if let Option::Some(peer) = name(inout p, k_lower()) {
                 if peer.sym != root.sym && header_matches(in p, in src, first, end, p.pos) {
                     let before = p.pos;
-                    p.pos = wrapping_add(p.pos, wrapping_sub(end, first));
+                    p.pos = p.pos +% (end -% first);
                     if spells(in p, in src, in "{") {
                         pending = Option::Some(peer);
                         body = w32(in p.tokens.start, p.pos);
@@ -355,15 +391,15 @@ fn compatible_peers(
                 }
             }
         } else if take_word(inout p, in src, in "{") {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if take_word(inout p, in src, in "}") {
             if depth == 0 {
                 break;
             }
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 if let Option::Some(peer) = pending {
-                    peers.push(PeerRoutine { name: peer, body: body, end: p.last_end });
+                    peers.push(PeerRoutine { name: peer, body, end: p.last_end });
                     pending = Option::None;
                 }
             }
@@ -394,16 +430,16 @@ fn recursion_contracts(
     inout p: Parser,
     in src: Slice[u8],
     in layout: Layout,
-    in clauses: ChunkSeq[Clause]
+    in clauses: Slice[Clause],
 ) -> Option[RecursionContracts] {
     let slots = layout.slots.len();
-    let error_column = wrapping_add(slots, slots);
-    let mut template = new(wrapping_add(error_column, 1));
-    let mut old = ChunkSeq::new[u64]();
-    let mut current = ChunkSeq::new[u64]();
+    let error_column = slots +% slots;
+    let mut template = new(error_column +% 1);
+    let mut old = take_vector[u64](inout p.work.words);
+    let mut current = take_vector[u64](inout p.work.words);
     for i in 0..slots {
         old.push(variable(inout template, i)?);
-        current.push(variable(inout template, wrapping_add(i, slots))?);
+        current.push(variable(inout template, i +% slots)?);
     }
     let error = variable(inout template, error_column)?;
     let top = literal(inout template, WORD_MAX);
@@ -412,7 +448,7 @@ fn recursion_contracts(
         p.pos = clause.pos;
         let mut goals = ChunkSeq::new[Inequality]();
         let binder = match clause.binder {
-            Option::Some(symbol) => Option::Some(ErrorBinding { symbol: symbol, value: error }),
+            Option::Some(symbol) => Option::Some(ErrorBinding { symbol, value: error }),
             Option::None => Option::None,
         };
         if !formula(
@@ -425,15 +461,17 @@ fn recursion_contracts(
             binder,
             top,
             inout template,
-            inout goals
+            inout goals,
         )
             || p.pos != clause.end_pos
         {
             return Option::None;
         }
-        posts.push(OutcomeContract { outcome: clause.outcome, goals: goals });
+        posts.push(OutcomeContract { outcome: clause.outcome, goals });
     }
-    Option::Some(RecursionContracts { template: template, posts: posts })
+    return_vector[u64](inout p.work.words, sink old);
+    return_vector[u64](inout p.work.words, sink current);
+    Option::Some(RecursionContracts { template, posts })
 }
 
 fn verify_exits(
@@ -442,12 +480,12 @@ fn verify_exits(
     in layout: Layout,
     in entry: ChunkSeq[u64],
     in pre: ChunkSeq[Inequality],
-    in clauses: ChunkSeq[Clause],
-    in exits: ChunkSeq[Exit],
+    in clauses: Slice[Clause],
+    in exits: Slice[Exit],
     inout a: Arena,
     top: u64,
     budget: u64,
-    inout tape: Receipts
+    inout tape: Receipts,
 ) -> Report {
     let mut proved = ChunkSeq::new[bool]();
     proved.resize(clauses.len(), false);
@@ -465,8 +503,7 @@ fn verify_exits(
                 let mut goals = ChunkSeq::new[Inequality]();
                 let error = match clause.binder {
                     Option::Some(symbol) => match exit.error {
-                        Option::Some(value) =>
-                            Option::Some(ErrorBinding { symbol: symbol, value: value }),
+                        Option::Some(value) => Option::Some(ErrorBinding { symbol, value }),
                         Option::None => return unlocated(INVALID),
                     },
                     Option::None => Option::None,
@@ -481,7 +518,7 @@ fn verify_exits(
                     error,
                     top,
                     inout a,
-                    inout goals
+                    inout goals,
                 )
                     || p.pos != clause.end_pos
                 {
@@ -495,13 +532,13 @@ fn verify_exits(
                         Option::Some(negate(q)),
                         in src[clause.start..clause.end],
                         budget,
-                        inout tape
+                        inout tape,
                     );
                     if status != VERIFIED {
-                        return Report { status: status, start: clause.start, end: clause.end };
+                        return Report { status, start: clause.start, end: clause.end };
                     }
                 }
-                if goals.len() == 0 {
+                if goals.is_empty() {
                     uncovered(inout tape);
                 } else {
                     let marked = proved.try_set(i, true);
@@ -525,7 +562,7 @@ pub fn verify(
     expand_errdefer: bool,
     budget: u64,
     inout erased: ChunkSeq[u8],
-    inout fn_name: ChunkSeq[u8]
+    inout fn_name: ChunkSeq[u8],
 ) -> Report {
     let mut tape = @vesper/coma::receipt_stream::disabled();
     verify_with_receipts(
@@ -537,7 +574,7 @@ pub fn verify(
         budget,
         inout erased,
         inout fn_name,
-        inout tape
+        inout tape,
     )
 }
 
@@ -550,7 +587,7 @@ pub fn verify_with_receipts(
     budget: u64,
     inout erased: ChunkSeq[u8],
     inout fn_name: ChunkSeq[u8],
-    inout tape: Receipts
+    inout tape: Receipts,
 ) -> Report {
     let start = w32(in p.tokens.start, p.pos);
     let public = take_word(inout p, in src, in "pub");
@@ -577,7 +614,7 @@ pub fn verify_with_receipts(
     let mut a = new(layout.slots.len());
     let zero = literal(inout a, 0);
     let top = literal(inout a, WORD_MAX);
-    let mut entry = ChunkSeq::new[u64]();
+    let mut entry = take_vector[u64](inout p.work.words);
     let mut pre = ChunkSeq::new[Inequality]();
     for i in 0..layout.slots.len() {
         let v = match variable(inout a, i) {
@@ -673,7 +710,7 @@ pub fn verify_with_receipts(
         }
         let pos = p.pos;
         let placeholder = match binder {
-            Option::Some(symbol) => Option::Some(ErrorBinding { symbol: symbol, value: zero }),
+            Option::Some(symbol) => Option::Some(ErrorBinding { symbol, value: zero }),
             Option::None => Option::None,
         };
         let mut goals = ChunkSeq::new[Inequality]();
@@ -687,7 +724,7 @@ pub fn verify_with_receipts(
             placeholder,
             top,
             inout a,
-            inout goals
+            inout goals,
         ) {
             return unlocated(INVALID);
         }
@@ -695,16 +732,16 @@ pub fn verify_with_receipts(
             pre.extend(in goals.as_slice());
         } else {
             clauses.push(Clause {
-                pos: pos,
+                pos,
                 end_pos: p.pos,
                 start: at,
                 end: p.last_end,
-                outcome: outcome,
-                binder: binder
+                outcome,
+                binder,
             });
         }
     }
-    if clauses.len() == 0 {
+    if clauses.is_empty() {
         return unlocated(INVALID);
     }
     let body_token = p.pos;
@@ -712,9 +749,9 @@ pub fn verify_with_receipts(
     let mut depth = 0u64;
     loop {
         if take_word(inout p, in src, in "{") {
-            depth = wrapping_add(depth, 1);
+            depth = depth +% 1;
         } else if take_word(inout p, in src, in "}") {
-            depth = wrapping_sub(depth, 1);
+            depth = depth -% 1;
             if depth == 0 {
                 break;
             }
@@ -782,7 +819,7 @@ pub fn verify_with_receipts(
         Option::None,
         in src[start..body],
         budget,
-        inout tape
+        inout tape,
     );
     if feasible != REFUTED {
         return unlocated(
@@ -811,7 +848,7 @@ pub fn verify_with_receipts(
         body,
         inout exits,
         inout tape,
-        Recursion::Concrete
+        Recursion::Concrete,
     );
     let mut inductive = false;
     if checked.status == UNKNOWN && layout.rank != Option::None {
@@ -819,7 +856,7 @@ pub fn verify_with_receipts(
             inout p,
             in src,
             in layout,
-            in clauses
+            in clauses.as_slice(),
         ) {
             rewind(inout tape, before_walk);
             exits.clear();
@@ -839,7 +876,7 @@ pub fn verify_with_receipts(
                 body,
                 inout exits,
                 inout tape,
-                Recursion::Sample
+                Recursion::Sample,
             );
             let sample = if sampled.status == VERIFIED {
                 verify_exits(
@@ -848,12 +885,12 @@ pub fn verify_with_receipts(
                     in layout,
                     in entry,
                     in pre,
-                    in clauses,
-                    in exits,
+                    in clauses.as_slice(),
+                    in exits.as_slice(),
                     inout a,
                     top,
                     budget,
-                    inout tape
+                    inout tape,
                 )
             } else {
                 sampled
@@ -880,7 +917,7 @@ pub fn verify_with_receipts(
                     body,
                     inout exits,
                     inout tape,
-                    Recursion::Induction(sink contracts)
+                    Recursion::Induction(sink contracts),
                 );
             }
         }
@@ -890,17 +927,17 @@ pub fn verify_with_receipts(
         checked.status = UNKNOWN;
     }
     if checked.status != VERIFIED {
-        if mappings.len() != 0 && checked.start >= body && checked.end > checked.start {
+        if !mappings.is_empty() && checked.start >= body && checked.end > checked.start {
             let (original_start, original_end) = original_span_words(
                 in mappings,
-                wrapping_add(base, wrapping_sub(checked.start, body)),
-                wrapping_add(base, wrapping_sub(checked.end, body))
+                base +% (checked.start -% body),
+                base +% (checked.end -% body),
             );
             if original_start >= base && original_end <= typed_end {
                 return Report {
                     status: checked.status,
-                    start: wrapping_add(body, wrapping_sub(original_start, base)),
-                    end: wrapping_add(body, wrapping_sub(original_end, base))
+                    start: body +% (original_start -% base),
+                    end: body +% (original_end -% base),
                 };
             }
             return unlocated(checked.status);
@@ -913,13 +950,14 @@ pub fn verify_with_receipts(
         in layout,
         in entry,
         in pre,
-        in clauses,
-        in exits,
+        in clauses.as_slice(),
+        in exits.as_slice(),
         inout a,
         top,
         budget,
-        inout tape
+        inout tape,
     );
+    return_vector[u64](inout p.work.words, sink entry);
     if posts.status != VERIFIED {
         if inductive && posts.status == REFUTED {
             rewind(inout tape, before_walk);

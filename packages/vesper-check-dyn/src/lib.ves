@@ -1,5 +1,5 @@
-// @vesper/check-dyn: `src/dyn_fn.rs` and `src/dyn_trait.rs` in Vesper
-// (self-hosting wave SH2, lane 11, #1183). Both are syntactic passes over
+// @vesper/check-dyn: the checker's `dyn_fn` and `dyn_trait` passes in
+// Vesper. Both are syntactic passes over
 // the surface AST that run before type checking, as in
 // `pact_frontend::check_package_with`:
 //
@@ -14,19 +14,31 @@
 //
 // The tree is @vesper/ast's (a module parsed by the Vesper front end),
 // names are its interned symbols, types are compared and printed through
-// @vesper/check-data's `Types`. Rust stays the default; nothing here
-// replaces Rust code.
+// @vesper/check-data's `Types`. The entries at the end of this file take
+// a module as words and answer the lowered module and its diagnostics.
 
-use @vesper/ast::lower::{lower_source};
-use @vesper/ast::dump::{dump_ast};
-use @vesper/ast::words::{WordReader, word_reader, read_ast_words, put_ast_words};
-use @vesper/check-data::{pack_text};
-use @vesper/check-data::util::{put_text_words};
+use @vesper/ast::dump::dump_ast;
+use @vesper/ast::lower::lower_source;
+use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
+use @vesper/check-data::pack_text;
+use @vesper/check-data::util::{put_text_words, return_vector, take_vector};
 use self::core::{
-    D, d_new, w, inc, u32_at, u64_at, u8_at, put, put_u64, put_sym, sym_cmp, sort_syms, display_into
+    D,
+    d_new,
+    display_into,
+    inc,
+    put,
+    put_sym,
+    put_u64,
+    sort_syms,
+    sym_cmp,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
 };
-use self::fnobj::{uses_fn_objects, lower_fn_objects, relocate};
-use self::dyntrait::{uses_dyn, lower_dyn};
+use self::dyntrait::{lower_dyn, uses_dyn};
+use self::fnobj::{lower_fn_objects, relocate, uses_fn_objects};
 
 const NONE: u32 = 4294967295;
 
@@ -81,36 +93,36 @@ fn put_origins(inout r#out: ChunkSeq[u8], in ctx: D) {
     put_u64(inout r#out, n);
     r#out.push(10);
     for i in 0..n {
-        let at = wrapping_mul(i, 3);
+        let at = i *% 3;
         put_span_line(
             inout r#out,
             in "O",
             u64_at(in ctx.origins, at),
             u64_at(in ctx.origins, inc(at)),
-            u64_at(in ctx.origins, wrapping_add(at, 2))
+            u64_at(in ctx.origins, at +% 2),
         );
     }
-    let mut probes = ChunkSeq::new[u64]();
+
     if ctx.base > 0 {
-        probes.push(wrapping_sub(ctx.base, 1));
+        put_probe(inout r#out, in ctx, ctx.base -% 1);
     }
-    probes.push(ctx.base);
+    put_probe(inout r#out, in ctx, ctx.base);
     for i in 0..n {
-        let synth_start = u64_at(in ctx.origins, wrapping_mul(i, 3));
-        probes.push(synth_start);
-        probes.push(inc(synth_start));
+        let synth_start = u64_at(in ctx.origins, i *% 3);
+        put_probe(inout r#out, in ctx, synth_start);
+        put_probe(inout r#out, in ctx, inc(synth_start));
     }
-    probes.push(ctx.next_span);
-    for i in 0..probes.len() {
-        let probe = u64_at(in probes, i);
-        let (start, end) = relocate(in ctx, probe, inc(probe));
-        put_span_line(inout r#out, in "R", probe, start, end);
-    }
+    put_probe(inout r#out, in ctx, ctx.next_span);
+}
+
+fn put_probe(inout r#out: ChunkSeq[u8], in ctx: D, probe: u64) {
+    let (start, end) = relocate(in ctx, probe, inc(probe));
+    put_span_line(inout r#out, in "R", probe, start, end);
 }
 
 // The `params` rows in (owner, generic) text order.
 fn put_params(inout r#out: ChunkSeq[u8], inout ctx: D) {
-    let mut rows = ChunkSeq::new[u64]();
+    let mut rows = take_vector[u64](inout ctx.vectors.words);
     for i in 0..ctx.param_owner.len() {
         if u8_at(in ctx.param_live, i) == 1 {
             rows.push(i);
@@ -124,11 +136,11 @@ fn put_params(inout r#out: ChunkSeq[u8], inout ctx: D) {
             if j == 0 {
                 break;
             }
-            let prev_row = u64_at(in rows, wrapping_sub(j, 1));
+            let prev_row = u64_at(in rows, j -% 1);
             let owner_order = sym_cmp(
                 in ctx.ast,
                 u32_at(in ctx.param_owner, prev_row),
-                u32_at(in ctx.param_owner, row)
+                u32_at(in ctx.param_owner, row),
             );
             let order = if owner_order != 0 {
                 owner_order
@@ -136,14 +148,14 @@ fn put_params(inout r#out: ChunkSeq[u8], inout ctx: D) {
                 sym_cmp(
                     in ctx.ast,
                     u32_at(in ctx.param_generic, prev_row),
-                    u32_at(in ctx.param_generic, row)
+                    u32_at(in ctx.param_generic, row),
                 )
             };
             if order <= 0 {
                 break;
             }
             let ok = rows.try_set(j, prev_row);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok = rows.try_set(j, row);
     }
@@ -157,49 +169,43 @@ fn put_params(inout r#out: ChunkSeq[u8], inout ctx: D) {
         display_into(inout ctx, u32_at(in ctx.param_trait, row), inout r#out);
         r#out.push(10);
     }
+    return_vector[u64](inout ctx.vectors.words, sink rows);
 }
 
 fn put_forwards(inout r#out: ChunkSeq[u8], in ctx: D) {
     let n = ctx.forwards.len() / 10;
     for i in 0..n {
-        let at = wrapping_mul(i, 10);
+        let at = i *% 10;
         put(inout r#out, in "F ");
         put_sym(in ctx.ast, inout r#out, wrapping_u32(u64_at(in ctx.forwards, at)));
         for k in 1..3 {
             r#out.push(32);
-            put_u64(inout r#out, u64_at(in ctx.forwards, wrapping_add(at, k)));
+            put_u64(inout r#out, u64_at(in ctx.forwards, at +% k));
         }
-        if u64_at(in ctx.forwards, wrapping_add(at, 3)) == 1 {
+        if u64_at(in ctx.forwards, at +% 3) == 1 {
             put(inout r#out, in " N ");
-            put_sym(
-                in ctx.ast,
-                inout r#out,
-                wrapping_u32(u64_at(in ctx.forwards, wrapping_add(at, 4)))
-            );
+            put_sym(in ctx.ast, inout r#out, wrapping_u32(u64_at(in ctx.forwards, at +% 4)));
         } else {
             put(inout r#out, in " M ");
-            put_u64(inout r#out, u64_at(in ctx.forwards, wrapping_add(at, 5)));
+            put_u64(inout r#out, u64_at(in ctx.forwards, at +% 5));
             r#out.push(32);
-            put_u64(inout r#out, u64_at(in ctx.forwards, wrapping_add(at, 6)));
+            put_u64(inout r#out, u64_at(in ctx.forwards, at +% 6));
             r#out.push(32);
-            put_sym(
-                in ctx.ast,
-                inout r#out,
-                wrapping_u32(u64_at(in ctx.forwards, wrapping_add(at, 4)))
-            );
+            put_sym(in ctx.ast, inout r#out, wrapping_u32(u64_at(in ctx.forwards, at +% 4)));
         }
         for k in 7..10 {
             r#out.push(32);
-            put_u64(inout r#out, u64_at(in ctx.forwards, wrapping_add(at, k)));
+            put_u64(inout r#out, u64_at(in ctx.forwards, at +% k));
         }
         r#out.push(10);
     }
 }
 
-fn put_boxed(inout r#out: ChunkSeq[u8], inout ctx: D) {
+fn put_boxed(inout r#out: ChunkSeq[u8], in ctx: D) {
     let mut sorted = ChunkSeq::with_capacity[u32](ctx.boxed.len());
+    sorted.resize(ctx.boxed.len(), 0);
     for i in 0..ctx.boxed.len() {
-        sorted.push(u32_at(in ctx.boxed, i));
+        let _ = sorted.try_set(i, u32_at(in ctx.boxed, i));
     }
     sort_syms(in ctx.ast, inout sorted);
     for i in 0..sorted.len() {
@@ -235,7 +241,7 @@ fn run(in source: Str, base: u64, force: bool, inout r#out: ChunkSeq[u8]) {
         r#out.push(10);
     }
     let first_diag = ctx.diags.len();
-    let uses = uses_dyn(inout ctx);
+    let uses = uses_dyn(in ctx);
     put(inout r#out, in "dyn uses=");
     put_bool(inout r#out, uses);
     if uses || force {
@@ -249,7 +255,7 @@ fn run(in source: Str, base: u64, force: bool, inout r#out: ChunkSeq[u8]) {
         }
         put_params(inout r#out, inout ctx);
         put_forwards(inout r#out, in ctx);
-        put_boxed(inout r#out, inout ctx);
+        put_boxed(inout r#out, in ctx);
     } else {
         r#out.push(10);
     }
@@ -274,24 +280,24 @@ pub fn check_dyn_count(in source: Str, base: u64, flags: u64) -> u64 {
     if (uses_fn_objects(in ctx) || force) && !lower_fn_objects(inout ctx) {
         return ctx.diags.len();
     }
-    if uses_dyn(inout ctx) || force {
+    if uses_dyn(in ctx) || force {
         let ok = lower_dyn(inout ctx);
     }
-    wrapping_add(wrapping_add(ctx.diags.len(), ctx.ast.exprs.len()), ctx.origins.len())
+    ((ctx.diags.len() +% ctx.ast.exprs.len()) +% ctx.origins.len())
 }
 
-// ------------------------------------------------- the hybrid swap (#1976)
+// ------------------------------------------------- the word entries
 //
-// The hybrid's `dyn_fn::lower` and `dyn_trait::lower` swaps send the
-// module the Rust checker holds as the `ast` section of the `parse_words`
-// stream (tests/common/ast_words.rs) and read back the outcome:
+// A caller of `dyn_fn::lower` or `dyn_trait::lower` sends the module it
+// holds as the `ast` section of the `parse_words` stream and reads back
+// the outcome:
 //
 //   ok                     1 when the pass lowered the module, else 0
 //   diagnostics            count, then per diagnostic its code, message,
 //                          span start and end, help and related labels
 //                          (count, then start, end and message each), the
-//                          texts as `put_text_words` (check_words.rs
-//                          `decode_diagnostics` reads this)
+//                          texts as `put_text_words` writes
+//                          them)
 //   when ok:
 //     ast                  the lowered module's `ast` section
 //     dyn_fn               end of the synthetic spans, the origin count,
@@ -305,7 +311,7 @@ pub fn check_dyn_count(in source: Str, base: u64, flags: u64) -> u64 {
 // Symbols index the names of the lowered `ast` section.
 
 fn put_diag_words(inout r#out: ChunkSeq[u64], in ctx: D, from: u64) {
-    r#out.push(wrapping_sub(ctx.diags.len(), from));
+    r#out.push(ctx.diags.len() -% from);
     for i in from..ctx.diags.len() {
         let diag = ctx.diags.row(i);
         put_text_words(inout r#out, in ctx.diags.text[diag.code_a..diag.msg_a]);
@@ -315,7 +321,7 @@ fn put_diag_words(inout r#out: ChunkSeq[u64], in ctx: D, from: u64) {
         put_text_words(inout r#out, in ctx.diags.text[diag.help_a..diag.end]);
         r#out.push(widen_u64(diag.rn));
         for k in 0..widen_u64(diag.rn) {
-            match ctx.diags.rel.try_get(wrapping_add(widen_u64(diag.ra), k)) {
+            match ctx.diags.rel.try_get(widen_u64(diag.ra) +% k) {
                 Option::Some(label) => {
                     r#out.push(label.start);
                     r#out.push(label.stop);
@@ -347,7 +353,7 @@ pub fn dyn_fn_bytes(in input: Slice[u8], base: u64) -> ChunkSeq[u64] {
     if !ok {
         return r#out;
     }
-    r#out.reserve(wrapping_add(wrapping_mul(ctx.ast.exprs.len(), 8), 1024));
+    r#out.reserve((ctx.ast.exprs.len() *% 8) +% 1024);
     put_ast_words(inout r#out, in ctx.ast);
     r#out.push(ctx.next_span);
     let n = ctx.origins.len() / 3;
@@ -368,7 +374,7 @@ pub fn dyn_trait_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     if !ok {
         return r#out;
     }
-    r#out.reserve(wrapping_add(wrapping_mul(ctx.ast.exprs.len(), 8), 1024));
+    r#out.reserve((ctx.ast.exprs.len() *% 8) +% 1024);
     put_ast_words(inout r#out, in ctx.ast);
     let mut live: u64 = 0;
     for i in 0..ctx.param_owner.len() {
@@ -388,8 +394,9 @@ pub fn dyn_trait_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
         r#out.push(u64_at(in ctx.forwards, i));
     }
     let mut sorted = ChunkSeq::with_capacity[u32](ctx.boxed.len());
+    sorted.resize(ctx.boxed.len(), 0);
     for i in 0..ctx.boxed.len() {
-        sorted.push(u32_at(in ctx.boxed, i));
+        let _ = sorted.try_set(i, u32_at(in ctx.boxed, i));
     }
     // `sort_syms` also drops repeats.
     sort_syms(in ctx.ast, inout sorted);
