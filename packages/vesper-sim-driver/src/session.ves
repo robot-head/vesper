@@ -10,6 +10,7 @@
 // value that does not conform to its type) stops the session with the
 // declined status; the caller then reports that the session is not ported.
 use self::decode::{DECLINED, DECODED, decode, float_bits};
+use self::expect::{Recorded, identity_mismatch, put_debug_journal, put_debug_source};
 use self::validate::{
     ACT_CANCEL_REQUESTED,
     ACT_CLOCK,
@@ -104,16 +105,19 @@ use @vesper/simpulse::{
     kernel_complete_io,
     kernel_finish,
     kernel_is_complete,
+    kernel_mismatch,
     kernel_new,
     kernel_next_task,
     kernel_now_ns,
     kernel_out_at,
     kernel_out_len,
     kernel_park_io,
+    kernel_replay,
     kernel_request_cancel,
     kernel_schedule_io,
     kernel_sleep,
     kernel_spawn,
+    kernel_unconsumed,
     kernel_yield_task,
 };
 use @vesper/sim-host::{SimHost, SimStep, handle_line};
@@ -146,7 +150,11 @@ const WAIT_SCRIPT: u64 = 2;
 const WAIT_EXTERNAL: u64 = 3;
 
 // `Ret.code` of the kernel: ok.
+// The version of the SimPulse journal (`JOURNAL_VERSION`).
+const JOURNAL_VERSION: u64 = 1;
 const KERNEL_OK: u64 = 0;
+// `Code::ReplayMismatch` of the kernel.
+const KERNEL_REPLAY_MISMATCH: u64 = 10;
 // The wake reasons of the kernel (`Wake`).
 const WAKE_START: u64 = 0;
 const WAKE_YIELD: u64 = 1;
@@ -225,6 +233,8 @@ const U64_BITS: u64 = 64;
 const TRUE_TEXT: Str = "true";
 const FALSE_TEXT: Str = "false";
 
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const OPEN_BRACE: u8 = 123;
@@ -273,6 +283,11 @@ pub struct Sess {
     waits: u64,
     // The command's message when the session stops.
     error: ChunkSeq[u8],
+    // What a replay checks the run against, and how far it has got in the
+    // recorded source trace.
+    expected: Recorded,
+    replaying: bool,
+    trace_cursor: u64,
 }
 
 // The scenario's seed.
@@ -671,10 +686,251 @@ fn resume_request(i: u64, in wire: Slice[u8], inout request: ChunkSeq[u8]) {
     put_text(inout request, in "}}");
 }
 
+// A replay's recording must be of this run: the identity, the seed and the
+// journal's version. True with the command's error in `message` when not.
+pub fn sess_replay_mismatch(
+    in z: Sess,
+    in identity: Slice[u8],
+    inout message: ChunkSeq[u8]
+) -> bool {
+    if !z.replaying {
+        return false;
+    }
+    if identity_mismatch(in identity, in z.expected, inout message) {
+        return true;
+    }
+    if z.expected.seed != scenario_seed(in z.s) {
+        put_text(inout message, in "Recording(\"journal seed differs\")");
+        return true;
+    }
+    if z.expected.journal_version != JOURNAL_VERSION {
+        put_text(inout message, in "Simulator(UnsupportedVersion(");
+        put_u64(inout message, z.expected.journal_version);
+        put_text(inout message, in "))");
+        return true;
+    }
+    false
+}
+
+// What a kernel error ends the run in: a replay's mismatch with the recorded
+// journal is the command's error (`interrupt`: behind the words of an
+// interrupted run), anything else is declined.
+fn kernel_error(
+    inout error: ChunkSeq[u8],
+    in kernel: Kernel,
+    in expected: Recorded,
+    replaying: bool,
+    code: u64,
+    value: u64,
+    interrupt: bool,
+) -> u64 {
+    if !replaying || code != KERNEL_REPLAY_MISMATCH {
+        return STEP_DECLINED;
+    }
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout detail, in "Simulator(ReplayMismatch { index: ");
+    put_u64(inout detail, value);
+    put_text(inout detail, in ", expected: ");
+    match expected.events.try_get(value) {
+        Option::Some(recorded) => {
+            put_text(inout detail, in "Some(");
+            put_debug_journal(inout detail, recorded);
+            detail.push(CLOSE_PAREN);
+        },
+        Option::None => put_text(inout detail, in "None"),
+    }
+    put_text(inout detail, in ", actual: ");
+    put_debug_journal(inout detail, kernel_mismatch(in kernel));
+    put_text(inout detail, in " })");
+    if interrupt {
+        return stop(inout error, in kernel, in detail.as_slice());
+    }
+    error.clear();
+    error.extend(in detail.as_slice());
+    STEP_STOP
+}
+
+fn kernel_fail(inout z.{error, expected, kernel, replaying}: Sess, r: Ret, interrupt: bool) -> u64 {
+    kernel_error(
+        inout z.error,
+        in z.kernel,
+        in z.expected,
+        z.replaying,
+        r.code,
+        r.value,
+        interrupt,
+    )
+}
+
+// A source event, recorded; a replay first checks it against the recorded
+// trace.
+fn emit(
+    inout z.{error, expected.trace, kernel, replaying, trace, trace_cursor}: Sess,
+    sink event: ChunkSeq[u8]
+) -> u64 {
+    if z.replaying {
+        let at = z.trace_cursor;
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let matches = match z.expected.trace.try_get(at) {
+            Option::Some(recorded) => same(in recorded.as_slice(), in event.as_slice()),
+            Option::None => false,
+        };
+        if !matches {
+            put_text(inout detail, in "TraceMismatch { index: ");
+            put_u64(inout detail, at);
+            put_text(inout detail, in ", expected: ");
+            match z.expected.trace.try_get(at) {
+                Option::Some(recorded) => {
+                    put_text(inout detail, in "Some(");
+                    put_debug_source(inout detail, in recorded.as_slice());
+                    detail.push(CLOSE_PAREN);
+                },
+                Option::None => put_text(inout detail, in "None"),
+            }
+            put_text(inout detail, in ", actual: ");
+            put_debug_source(inout detail, in event.as_slice());
+            put_text(inout detail, in " }");
+            return stop(inout z.error, in z.kernel, in detail.as_slice());
+        }
+        z.trace_cursor = at +% 1;
+    }
+    z.trace.push(sink event);
+    STEP_OK
+}
+
+// The end of a replay: the whole recording must have been consumed, and the
+// outputs must be the recorded ones.
+fn finish_checks(inout z: Sess) -> u64 {
+    if !z.replaying {
+        return STEP_OK;
+    }
+    let unconsumed = kernel_unconsumed(in z.kernel);
+    if unconsumed != 0 {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "Simulator(ReplayUnconsumed { remaining: ");
+        put_u64(inout detail, unconsumed);
+        put_text(inout detail, in " })");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let left = z.expected.trace.len() -% z.trace_cursor;
+    if left != 0 {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "TraceUnconsumed { remaining: ");
+        put_u64(inout detail, left);
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    let mut best = NONE;
+    for i in 0..z.names.len() {
+        if !z.has_output.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let name = sess_text(in z.names, i);
+        if output_matches(in z, in name.as_slice(), i) {
+            continue;
+        }
+        if best == NONE
+            || name_less(in name.as_slice(), in sess_text(in z.names, best).as_slice())
+        {
+            best = i;
+        }
+    }
+    let mut task: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if best != NONE {
+        task = sess_text(in z.names, best);
+    } else {
+        // A recorded output no task produced (the recorded keys are sorted).
+        for k in 0..z.expected.out_keys.len() {
+            let key = sess_text(in z.expected.out_keys, k);
+            let mut produced = false;
+            for i in 0..z.names.len() {
+                if z.has_output.try_get(i).unwrap_or(false)
+                    && same(in sess_text(in z.names, i).as_slice(), in key.as_slice())
+                {
+                    produced = true;
+                }
+            }
+            if !produced {
+                task = key;
+                break;
+            }
+        }
+        if task.is_empty() && !all_produced(in z) {
+            return STEP_DECLINED;
+        }
+    }
+    if best != NONE || !task.is_empty() {
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout detail, in "OutputMismatch { task: ");
+        put_debug_str(inout detail, in task.as_slice(), 0, task.len());
+        put_text(inout detail, in " }");
+        return stop(inout z.error, in z.kernel, in detail.as_slice());
+    }
+    STEP_OK
+}
+
+pub fn sess_finish(inout z: Sess) -> u64 {
+    let step = finish_checks(inout z);
+    if step == STEP_STOP {
+        SESSION_STOPPED
+    } else if step == STEP_DECLINED {
+        SESSION_DECLINED
+    } else {
+        SESSION_COMPLETE
+    }
+}
+
+// Whether the recorded output of task `i` is the one it produced.
+fn output_matches(in z: Sess, in name: Slice[u8], i: u64) -> bool {
+    for k in 0..z.expected.out_keys.len() {
+        if same(in sess_text(in z.expected.out_keys, k).as_slice(), in name) {
+            return same(
+                in sess_text(in z.expected.out_values, k).as_slice(),
+                in sess_text(in z.outputs, i).as_slice(),
+            );
+        }
+    }
+    false
+}
+
+// Whether every recorded output belongs to a task that produced one.
+fn all_produced(in z: Sess) -> bool {
+    for k in 0..z.expected.out_keys.len() {
+        let key = sess_text(in z.expected.out_keys, k);
+        let mut produced = false;
+        for i in 0..z.names.len() {
+            if z.has_output.try_get(i).unwrap_or(false)
+                && same(in sess_text(in z.names, i).as_slice(), in key.as_slice())
+            {
+                produced = true;
+            }
+        }
+        if !produced {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `a` orders before `b` byte by byte (`String`'s order).
+fn name_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
 // Spawn the tasks: SimPulse task `i + 1` is task `i` of the scenario.
 fn spawn_tasks(
     inout z.{
         completion,
+        error,
+        expected,
         has_output,
         journal,
         kernel,
@@ -685,19 +941,28 @@ fn spawn_tasks(
         owner,
         pending_arguments,
         pending_binding,
+        replaying,
         s,
         script_at,
         submissions,
         wait,
         wait_step,
     }: Sess,
-) -> bool {
+) -> u64 {
     let tasks = sfield(in z.s, root(in z.s), in MEMBER_TASKS, POS_SCENARIO_TASKS);
     for i in 0..items(in z.s, tasks) {
         let r = kernel_spawn(inout z.kernel);
         sync(inout z.journal, in z.kernel);
         if r.code != KERNEL_OK {
-            return false;
+            return kernel_error(
+                inout z.error,
+                in z.kernel,
+                in z.expected,
+                z.replaying,
+                r.code,
+                r.value,
+                false,
+            );
         }
         let node = item(in z.s, tasks, i);
         z.names.push(sink text_of(in z.s, sfield(in z.s, node, in "name", POS_TASK_NAME)));
@@ -714,7 +979,7 @@ fn spawn_tasks(
         z.outputs.push(sink ChunkSeq::new[u8]());
         z.has_output.push(false);
     }
-    true
+    STEP_OK
 }
 
 // A session over the facts `f` of the checked program, whose host `host`
@@ -726,6 +991,8 @@ pub fn sess_new(
     sink bound: Bindings,
     sink host: SimHost,
     seed: u64,
+    sink expected: Recorded,
+    replaying: bool,
 ) -> Sess {
     let world = field(in f, root(in f), in MEMBER_LOADED);
     let adts = field(in f, world, in MEMBER_ADTS);
@@ -755,7 +1022,11 @@ pub fn sess_new(
         bound,
         adts,
         functions,
-        kernel: kernel_new(seed),
+        kernel: if replaying {
+            kernel_replay(seed, in expected.events.as_slice())
+        } else {
+            kernel_new(seed)
+        },
         host,
         max_operations,
         max_virtual,
@@ -780,12 +1051,19 @@ pub fn sess_new(
         dispatches: 0,
         waits: 0,
         error: ChunkSeq::new[u8](),
+        expected,
+        replaying,
+        trace_cursor: 0,
     }
 }
 
 // Run the session to its end.
 pub fn sess_run(inout z: Sess) -> u64 {
-    if !spawn_tasks(inout z) {
+    let spawned = spawn_tasks(inout z);
+    if spawned == STEP_STOP {
+        return SESSION_STOPPED;
+    }
+    if spawned != STEP_OK {
         return SESSION_DECLINED;
     }
     loop {
@@ -801,6 +1079,18 @@ pub fn sess_run(inout z: Sess) -> u64 {
         let next = kernel_next_task(inout z.kernel);
         sync(inout z.journal, in z.kernel);
         if next.code != KERNEL_OK {
+            let failed = kernel_error(
+                inout z.error,
+                in z.kernel,
+                in z.expected,
+                z.replaying,
+                next.code,
+                next.task,
+                true,
+            );
+            if failed == STEP_STOP {
+                return SESSION_STOPPED;
+            }
             return SESSION_DECLINED;
         }
         if next.task == 0 {
@@ -1009,7 +1299,10 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
         let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
         open_event(inout event, in "start", in z, i);
         close_event(inout event);
-        z.trace.push(sink event);
+        let emitted = emit(inout z, sink event);
+        if emitted != STEP_OK {
+            return emitted;
+        }
         let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if !begin_request(inout z, i, inout request) {
             return STEP_DECLINED;
@@ -1074,7 +1367,10 @@ fn dispatch(inout z: Sess, next: Next) -> u64 {
         put_text(inout event, in "null");
     }
     close_event(inout event);
-    z.trace.push(sink event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
     for w in 0..d.write_indexes.len() {
         let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_text(inout request, in "{\"write\":{\"machine\":");
@@ -1178,14 +1474,17 @@ fn complete_task(inout z: Sess, i: u64, task: u64, in doc: Doc, value: u64) -> u
     put_member(inout event, in "value");
     event.extend(in encoded.as_slice());
     close_event(inout event);
-    z.trace.push(sink event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
     let _ = z.outputs.try_set(i, sink encoded);
     let _ = z.has_output.try_set(i, true);
     set(inout z.owner, i, OWNER_DONE);
     let r = kernel_finish(inout z.kernel, task, true);
     sync(inout z.journal, in z.kernel);
     if r.code != KERNEL_OK {
-        return STEP_DECLINED;
+        return kernel_fail(inout z, r, true);
     }
     // A script entry left over is an error once the task is done.
     let script = sfield(in z.s, task_node(in z, i), in MEMBER_SCRIPT, POS_TASK_SCRIPT);
@@ -1288,7 +1587,10 @@ fn operation(
     put_member(inout event, in "arguments");
     event.extend(in arguments.as_slice());
     close_event(inout event);
-    z.trace.push(sink event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
     let at_ns = kernel_now_ns(in z.kernel);
     if action == ACT_CLOCK || action == ACT_CANCEL_REQUESTED {
         // The response is known at once: resume the machine with it.
@@ -1318,7 +1620,10 @@ fn operation(
         put_member(inout resume_event, in "outcome");
         put_text(inout resume_event, in "null");
         close_event(inout resume_event);
-        z.trace.push(sink resume_event);
+        let emitted = emit(inout z, sink resume_event);
+        if emitted != STEP_OK {
+            return emitted;
+        }
         let mut resume: ChunkSeq[u8] = ChunkSeq::new[u8]();
         resume_request(i, in wire.as_slice(), inout resume);
         if !call(inout z.host, in resume.as_slice(), inout next_reply) {
@@ -1333,7 +1638,7 @@ fn operation(
         let r = kernel_yield_task(inout z.kernel, task, true);
         sync(inout z.journal, in z.kernel);
         if r.code != KERNEL_OK {
-            return STEP_DECLINED;
+            return kernel_fail(inout z, r, true);
         }
         z.waits = z.waits +% 1;
         return STEP_OK;
@@ -1343,7 +1648,7 @@ fn operation(
         let r = kernel_sleep(inout z.kernel, task, true, duration);
         sync(inout z.journal, in z.kernel);
         if r.code != KERNEL_OK {
-            return STEP_DECLINED;
+            return kernel_fail(inout z, r, true);
         }
         set(inout z.completion, i, r.value);
         z.waits = z.waits +% 1;
@@ -1357,7 +1662,7 @@ fn operation(
         let r = kernel_park_io(inout z.kernel, task, true);
         sync(inout z.journal, in z.kernel);
         if r.code != KERNEL_OK {
-            return STEP_DECLINED;
+            return kernel_fail(inout z, r, true);
         }
         set(inout z.completion, i, r.value);
         z.waits = z.waits +% 1;
@@ -1507,7 +1812,7 @@ fn script_operation(
     let r = kernel_schedule_io(inout z.kernel, task, true, delay, rk, rv);
     sync(inout z.journal, in z.kernel);
     if r.code != KERNEL_OK {
-        return STEP_DECLINED;
+        return kernel_fail(inout z, r, true);
     }
     set(inout z.completion, i, r.value);
     let _ = bump(inout z.script_at, i);
@@ -1530,11 +1835,14 @@ fn submitted(inout z: Sess, i: u64, task: u64) -> u64 {
     let mut event: ChunkSeq[u8] = ChunkSeq::new[u8]();
     open_event(inout event, in "cancel_requested", in z, i);
     close_event(inout event);
-    z.trace.push(sink event);
+    let emitted = emit(inout z, sink event);
+    if emitted != STEP_OK {
+        return emitted;
+    }
     let r = kernel_request_cancel(inout z.kernel, task);
     sync(inout z.journal, in z.kernel);
     if r.code != KERNEL_OK {
-        return STEP_DECLINED;
+        return kernel_fail(inout z, r, true);
     }
     STEP_OK
 }
