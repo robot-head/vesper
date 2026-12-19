@@ -32,6 +32,7 @@ use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes, run_ch
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/sugar::driver::ForgeRegion;
 use @vesper/test-runner::expect_error::verify_expect_error;
+use @vesper/test-runner::util::push_decimal;
 use @vesper/test-runner::words::{put_flag, put_text, put_word};
 use super::tests::function_name;
 
@@ -462,6 +463,8 @@ fn outcome_of(sink answer: RunOutput) -> Outcome {
 pub enum Negative {
     // The expectation was met: the message, `matched CODE`.
     NegativeMatched(ChunkSeq[u8]),
+    // The checker answered and the expectation was not met: the message.
+    NegativeFailed(ChunkSeq[u8]),
     // The Vesper checker does not answer the isolated function.
     NegativeDeclined,
 }
@@ -483,6 +486,12 @@ const RESULT_OUTCOME: u64 = 1;
 const STATUS_OK: u64 = 0;
 // What a missing result word reads as: neither a success status nor a match.
 const RESULT_MISSING: u64 = 1;
+// `verify_expect_error`'s outcomes after a match.
+const OUTCOME_NO_DIAGNOSTICS: u64 = 1;
+const OUTCOME_UNEXPECTED_PARSE_ERROR: u64 = 2;
+const OUTCOME_CODE_MISMATCH: u64 = 3;
+const OUTCOME_PRIMARY_SPAN_MISMATCH: u64 = 4;
+const OUTCOME_MESSAGE_MISMATCH: u64 = 5;
 
 fn push_text(inout bytes: ChunkSeq[u8], in s: Str) {
     bytes.extend(in s.as_bytes());
@@ -547,6 +556,30 @@ fn verify_input(
     input
 }
 
+// What an unmet expectation of `code` reports: the checker's `count`
+// diagnostics did not hold it as asked.
+fn unmet_message(outcome: u64, in code: Slice[u8], count: u64) -> ChunkSeq[u8] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_text(inout message, in "expected ");
+    message.extend(in code);
+    if outcome == OUTCOME_NO_DIAGNOSTICS {
+        push_text(inout message, in ", but the checker reported no diagnostics");
+    } else if outcome == OUTCOME_CODE_MISMATCH {
+        push_text(inout message, in ", but the checker reported ");
+        push_decimal(inout message, count);
+        push_text(inout message, in " diagnostic(s) with other codes");
+    } else if outcome == OUTCOME_UNEXPECTED_PARSE_ERROR {
+        push_text(inout message, in ", but the checker reported an unexpected parse error");
+    } else if outcome == OUTCOME_PRIMARY_SPAN_MISMATCH {
+        push_text(inout message, in ", but its primary span did not match");
+    } else if outcome == OUTCOME_MESSAGE_MISMATCH {
+        push_text(inout message, in ", but its message did not match");
+    } else {
+        push_text(inout message, in ", but its related span did not match");
+    }
+    message
+}
+
 // `check_isolated_item` of the module item `item` and `verify_expect_error`:
 // the module without the `expect_error` functions `drop` lists plus that
 // one, checked, and the diagnostics verified against `spec`.
@@ -573,14 +606,19 @@ pub fn run_negative(
     };
     let input = verify_input(in text.as_bytes(), in spec, count, in fields.as_slice());
     let words = verify_expect_error(in input.as_slice());
-    // The status word, then the outcome. A failed expectation is a
-    // declined, as a rule the checker does not cover
-    // is, rather than reported
-    // as a failure.
+    // The status word, then the outcome. A status that is not OK is an
+    // answer the verifier could not give: a decline.
     let status = words.try_get(RESULT_STATUS).unwrap_or(RESULT_MISSING);
     let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
-    if status != STATUS_OK || outcome != OUTCOME_MATCHED {
+    if status != STATUS_OK {
         return Negative::NegativeDeclined;
+    }
+    if outcome != OUTCOME_MATCHED {
+        return Negative::NegativeFailed(unmet_message(
+            outcome,
+            in read_text(in spec, 0).as_slice(),
+            count,
+        ));
     }
     let spec_code = read_text(in spec, 0);
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
