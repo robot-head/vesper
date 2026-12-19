@@ -461,6 +461,63 @@ fn record_answers_like_the_rust_session() {
 }
 
 #[test]
+fn object_cancelled_outcome_records_as_cancelled() {
+    let f = Fixture::new();
+    f.write("pipeline.ves", PIPELINE_PROGRAM);
+    let mut input = None;
+    for line in RECORD_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        if case["status"].as_i64() == Some(0) {
+            let mut scenario =
+                serde_json::from_str::<serde_json::Value>(case["input"].as_str().unwrap()).unwrap();
+            let mut found = false;
+            if let Some(tasks) = scenario["tasks"].as_array_mut() {
+                for task in tasks {
+                    if let Some(script) = task["script"].as_array_mut() {
+                        for entry in script {
+                            if entry["outcome"].as_str() == Some("cancelled") {
+                                entry["outcome"] = serde_json::json!({"cancelled": null});
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+            }
+            if found {
+                input = Some(serde_json::to_string(&scenario).unwrap());
+                break;
+            }
+        }
+    }
+    let input = input.expect("a successful golden scenario with a cancelled outcome");
+    f.write("scenario.json", &input);
+    let output = f.sim(&["record", "pipeline.ves", "scenario.json", "REC"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let recording = fs::read_to_string(f.0.join("REC")).unwrap();
+    assert!(recording.contains("\"outcome\":\"cancelled\""));
+    assert!(!recording.contains("\"cancelled\":{\"code\":null"));
+}
+
+#[test]
+fn fractional_identity_value_reports_not_ported() {
+    let f = Fixture::new();
+    f.write("fraction.ves", "fn main(x: f64) -> u64 { 0 }");
+    f.write(
+        "scenario.json",
+        r#"{"format":"vesper-sim-scenario","version":1,"seed":1,"limits":{"max_operations_per_task":64,"max_virtual_ns":1000000,"max_dispatches":256},"runtime":{"fuel":1000000,"optimize":true},"bindings":[],"tasks":[{"name":"t","entry":"main","arguments":[0.5]}]}"#,
+    );
+    assert_eq!(
+        failed(&f.sim(&["record", "fraction.ves", "scenario.json"])),
+        NOT_PORTED
+    );
+}
+
+#[test]
 fn replay_is_not_ported_yet() {
     let f = Fixture::new();
     f.write("pipeline.ves", PIPELINE_PROGRAM);
