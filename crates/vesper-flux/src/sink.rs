@@ -161,6 +161,7 @@ pub struct SinkRecovery {
     pub rolled_back: usize,
 }
 
+#[cfg(test)]
 const RECORD_TAG: u8 = 1;
 const OUTPUT_TAG: u8 = 2;
 /// One per committed epoch, carrying the delta's width, so an empty delta
@@ -229,9 +230,11 @@ fn decode_record(b: &[u8]) -> Result<CommitRecord, Error> {
         ),
     })
 }
+#[cfg(test)]
 fn encode_output(epoch: u64, row: &Row, weight: i64) -> Result<Vec<u8>, Error> {
     crate::port::sink_encode_output(epoch, row, weight, MAX_VALUE)
 }
+#[cfg(test)]
 fn encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
     crate::port::sink_encode_epoch(epoch, width)
 }
@@ -412,13 +415,9 @@ impl<D: CrashMedium> QuarrySink<D> {
     fn load(&mut self) -> Result<usize, Error> {
         let limits = self.limits;
         let rows = self.db()?.scan().map_err(dberr)?;
-        let recovered = if cfg!(feature = "vesper-quarry-scan") {
-            scan_candidate(&rows, limits)
-        } else {
-            scan_records(&rows, limits)
-        };
+        let recovered = scan_candidate(&rows, limits);
         #[cfg(test)]
-        assert_eq!(scan_candidate(&rows, limits), scan_records(&rows, limits));
+        assert_eq!(recovered, scan_records(&rows, limits));
         let (record, outputs) = recovered?;
         self.record = record;
         Ok(outputs)
@@ -475,6 +474,44 @@ impl<D: CrashMedium> QuarrySink<D> {
         }
     }
 
+    /// Vesper plans every write and decides between commit, abort and
+    /// checkpoint.
+    fn plan_vesper(
+        db: &mut Db<D>,
+        txn: &mut Txn,
+        at: Option<RecordId>,
+        record: &CommitRecord,
+        outputs: &[(u64, ZSet)],
+        next_count: &mut u64,
+    ) -> (Result<RecordId, Error>, bool) {
+        use crate::port::binding::{self, SinkDecision};
+        let mut cursor = binding::sk_begin();
+        let written = Self::write_planned(&mut cursor, db, txn, at, record, outputs);
+        let decision = binding::sk_settle(&cursor, written.is_ok(), CHECKPOINT_EVERY, next_count);
+        let result = match decision {
+            SinkDecision::Abort => written.and(Err(Error::Storage("sink record"))),
+            _ => written,
+        };
+        (result, decision == SinkDecision::CommitThenCheckpoint)
+    }
+
+    /// The Rust reference the differential tests and the timing test
+    /// compare the plan with.
+    #[cfg(test)]
+    fn plan_reference(
+        db: &mut Db<D>,
+        txn: &mut Txn,
+        at: Option<RecordId>,
+        record: &CommitRecord,
+        outputs: &[(u64, ZSet)],
+        next_count: &mut u64,
+    ) -> (Result<RecordId, Error>, bool) {
+        let result = Self::commit_txn(db, txn, at, record, outputs);
+        *next_count += 1;
+        (result, next_count.is_multiple_of(CHECKPOINT_EVERY))
+    }
+
+    #[cfg(test)]
     fn commit_txn(
         db: &mut Db<D>,
         txn: &mut Txn,
@@ -500,10 +537,11 @@ impl<D: CrashMedium> QuarrySink<D> {
         }
     }
 
-    fn commit_with_plan<const VESPER: bool>(
+    fn commit_with_plan(
         &mut self,
         record: &CommitRecord,
         outputs: &[(u64, ZSet)],
+        plan: PlanFn<D>,
     ) -> Result<(), Error> {
         let previous = self.record;
         check_commit(previous.as_ref().map(|(_, r)| r), record, outputs)?;
@@ -511,22 +549,7 @@ impl<D: CrashMedium> QuarrySink<D> {
         let db = self.db()?;
         let mut txn = db.begin().map_err(dberr)?;
         let at = previous.map(|(id, _)| id);
-        let (written, checkpoint) = if VESPER {
-            use crate::port::binding::{self, SinkDecision};
-            let mut cursor = binding::sk_begin();
-            let written = Self::write_planned(&mut cursor, db, &mut txn, at, record, outputs);
-            let decision =
-                binding::sk_settle(&cursor, written.is_ok(), CHECKPOINT_EVERY, &mut next_count);
-            let result = match decision {
-                SinkDecision::Abort => written.and(Err(Error::Storage("sink record"))),
-                _ => written,
-            };
-            (result, decision == SinkDecision::CommitThenCheckpoint)
-        } else {
-            let result = Self::commit_txn(db, &mut txn, at, record, outputs);
-            next_count += 1;
-            (result, next_count.is_multiple_of(CHECKPOINT_EVERY))
-        };
+        let (written, checkpoint) = plan(db, &mut txn, at, record, outputs, &mut next_count);
         let id = match written {
             Ok(id) => id,
             Err(e) => {
@@ -550,7 +573,7 @@ impl<D: CrashMedium> CommitSink for QuarrySink<D> {
         Ok(self.record.map(|(_, r)| r))
     }
     fn commit(&mut self, record: &CommitRecord, outputs: &[(u64, ZSet)]) -> Result<(), Error> {
-        self.commit_with_plan::<{ cfg!(feature = "vesper-quarry-txn") }>(record, outputs)
+        self.commit_with_plan(record, outputs, Self::plan_vesper)
     }
     fn crash(&mut self) -> Result<(), Error> {
         let dev = self
@@ -599,6 +622,17 @@ impl<D: CrashMedium> CommitSink for QuarrySink<D> {
 
 type Recovered<I> = (Option<(I, CommitRecord)>, usize);
 
+/// One transaction's writes and its commit or abort and checkpoint decision.
+type PlanFn<D> = fn(
+    &mut Db<D>,
+    &mut Txn,
+    Option<RecordId>,
+    &CommitRecord,
+    &[(u64, ZSet)],
+    &mut u64,
+) -> (Result<RecordId, Error>, bool);
+
+#[cfg(test)]
 fn scan_records<I: Copy>(rows: &[(I, Vec<u8>)], limits: Limits) -> Result<Recovered<I>, Error> {
     let mut record = None;
     let mut outputs = 0usize;
@@ -873,14 +907,15 @@ mod tests {
                 (epoch, ZSet::from_cells(1, cells))
             })
             .collect();
-        fn measure<const VESPER: bool>(outputs: &[(u64, ZSet)]) -> f64 {
+        fn measure(outputs: &[(u64, ZSet)], plan: PlanFn<SimDevice>) -> f64 {
             let (mut sink, _) =
                 QuarrySink::open(SimDevice::new(), DbLimits::default(), Limits::default()).unwrap();
             let start = std::time::Instant::now();
             for entry in outputs {
-                sink.commit_with_plan::<VESPER>(
+                sink.commit_with_plan(
                     &sample_record(1, entry.0, 2),
                     std::slice::from_ref(entry),
+                    plan,
                 )
                 .unwrap();
             }
@@ -895,10 +930,10 @@ mod tests {
         }
         let mut ratios = [0.0; SAMPLES];
         for ratio in &mut ratios {
-            let a = measure::<false>(&outputs);
-            let b = measure::<true>(&outputs);
-            let b2 = measure::<true>(&outputs);
-            let a2 = measure::<false>(&outputs);
+            let a = measure(&outputs, QuarrySink::<SimDevice>::plan_reference);
+            let b = measure(&outputs, QuarrySink::<SimDevice>::plan_vesper);
+            let b2 = measure(&outputs, QuarrySink::<SimDevice>::plan_vesper);
+            let a2 = measure(&outputs, QuarrySink::<SimDevice>::plan_reference);
             *ratio = (b + b2) / (a + a2);
         }
         ratios.sort_by(f64::total_cmp);
