@@ -30,7 +30,7 @@ pub enum TransmitOutcome {
 /// `Result<Sent, NetError>` from `Network::send`, without the payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
-    TooLarge(u64),
+    PayloadTooLarge(u64),
     InFlightFull,
     InboxFull,
     InFlight(u64, u64),
@@ -40,7 +40,7 @@ pub enum SendOutcome {
 /// `Option<Arrival>` from `Network::arrive`, without the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArriveOutcome {
-    Unknown,
+    UnknownMessage,
     Delivered(u64),
     Queued,
     Dropped(u8),
