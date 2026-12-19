@@ -31,7 +31,16 @@
 // expected decline, #7324). Such a row must still differ; when the compiler
 // starts to answer it, the replay says so and fails, and the token goes.
 use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, create_dir_all, is_executable, kind_file, read, write, write_stderr};
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    is_executable,
+    kind_file,
+    read,
+    remove_file,
+    write,
+    write_stderr,
+};
 use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir, walk};
 use @vesper-std/process::cwd;
 use @vesper-test/blackbox::{
@@ -107,6 +116,8 @@ const PATH_SEPARATOR: u8 = 58;
 const KIND_TEXT: u8 = 116;
 // A file the run changed whose content the recording does not keep (a built program).
 const KIND_ANY: u8 = 120;
+// In a row's files, in place of a length: the file was removed.
+const REMOVED_MARK: u8 = 68;
 const HEAD_BYTES: u64 = 4;
 // An ELF header up to and including `e_machine`, and a Mach-O header up to its CPU type.
 const ELF_HEAD_BYTES: u64 = 20;
@@ -252,6 +263,16 @@ fn put_file(in location: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     }
 }
 
+// Removes a file; one that is not there is already as recorded.
+fn remove_quietly(in location: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_file(in location);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
 // Writes the recorded files into `dir`.
 fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut at: u64 = 0;
@@ -263,7 +284,12 @@ fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
         }
         let (a, b) = next_text(in files, inout at);
         let (c, d) = next_text(in files, inout at);
-        let size = parse_decimal(in files[c..d]);
+        let removed = d == c +% 1 && byte(in files, c) == REMOVED_MARK;
+        let size = if removed {
+            0
+        } else {
+            parse_decimal(in files[c..d])
+        };
         let end = at +% size;
         if end > n {
             return false;
@@ -275,7 +301,11 @@ fn put_files(in dir: Str, in files: Slice[u8]) -> bool eff [Ffi[StdFs]] {
             Option::Some(rel) => location.push_str(in rel.as_str()),
             Option::None => return false,
         }
-        ok = ok && put_file(in location.as_str(), in files[at..end]);
+        if removed {
+            remove_quietly(in location.as_str());
+        } else {
+            ok = ok && put_file(in location.as_str(), in files[at..end]);
+        }
         at = end;
     }
     ok
