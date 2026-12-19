@@ -142,7 +142,7 @@ impl Shape<'_> {
 /// Distance between `a` and `b` (GJK), or penetration depth (EPA) as a
 /// negative distance, with the contact normal and witness points.
 pub fn separation(a: &Shape, b: &Shape) -> Result<Separation, GjkError> {
-    { separation_port(a, b) }
+    separation_port(a, b)
 }
 
 /// The port's shape kinds (`kind` in the port's module gjk).

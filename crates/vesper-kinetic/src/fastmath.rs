@@ -37,56 +37,56 @@ pub const F32_MAX_ULP: u64 = 1;
 
 /// `e^x` (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn exp(x: f64) -> f64 {
-    { crate::port::fastmath_exp(x) }
+    crate::port::fastmath_exp(x)
 }
 
 /// Natural logarithm (binary64), within [`F64_MAX_ULP`] of the correctly
 /// rounded value.
 pub fn log(x: f64) -> f64 {
-    { crate::port::fastmath_log(x) }
+    crate::port::fastmath_log(x)
 }
 
 /// Sine (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn sin(x: f64) -> f64 {
-    { crate::port::fastmath_sin(x) }
+    crate::port::fastmath_sin(x)
 }
 
 /// Cosine (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn cos(x: f64) -> f64 {
-    { crate::port::fastmath_cos(x) }
+    crate::port::fastmath_cos(x)
 }
 
 /// `atan2(y, x)` (binary64), within [`F64_MAX_ULP`] of the correctly rounded
 /// value, C99 Annex F special values.
 pub fn atan2(y: f64, x: f64) -> f64 {
-    { crate::port::fastmath_atan2(y, x) }
+    crate::port::fastmath_atan2(y, x)
 }
 
 // ----- binary32 --------------------------------------------------------------
 
 /// `e^x` (binary32), within [`F32_MAX_ULP`] of the correctly rounded value.
 pub fn expf(x: f32) -> f32 {
-    { f32::from_bits(crate::port::fastmath_expf(x.to_bits())) }
+    f32::from_bits(crate::port::fastmath_expf(x.to_bits()))
 }
 
 /// Natural logarithm (binary32).
 pub fn logf(x: f32) -> f32 {
-    { f32::from_bits(crate::port::fastmath_logf(x.to_bits())) }
+    f32::from_bits(crate::port::fastmath_logf(x.to_bits()))
 }
 
 /// Sine (binary32).
 pub fn sinf(x: f32) -> f32 {
-    { f32::from_bits(crate::port::fastmath_sinf(x.to_bits())) }
+    f32::from_bits(crate::port::fastmath_sinf(x.to_bits()))
 }
 
 /// Cosine (binary32).
 pub fn cosf(x: f32) -> f32 {
-    { f32::from_bits(crate::port::fastmath_cosf(x.to_bits())) }
+    f32::from_bits(crate::port::fastmath_cosf(x.to_bits()))
 }
 
 /// `atan2(y, x)` (binary32).
 pub fn atan2f(y: f32, x: f32) -> f32 {
-    { f32::from_bits(crate::port::fastmath_atan2f(y.to_bits(), x.to_bits())) }
+    f32::from_bits(crate::port::fastmath_atan2f(y.to_bits(), x.to_bits()))
 }
 
 /// Distance between `a` and `b` in steps between adjacent binary64 values

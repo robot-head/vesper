@@ -143,7 +143,7 @@ impl Colorer {
     /// islands in colour order, each listing constraint indices in the stable
     /// visiting order.
     pub fn color(&mut self, constraints: &[ConstraintBodies]) -> Result<(), ColoringError> {
-        { self.color_port(constraints) }
+        self.color_port(constraints)
     }
 
     /// The port-backed build of [`Colorer::color`]: the Vesper port
@@ -286,7 +286,7 @@ impl MultiColorer {
     /// Colour the constraints given by `bodies` and `offsets`
     /// (`offsets.len()` is the constraint count plus one).
     pub fn color(&mut self, bodies: &[BodyId], offsets: &[u32]) -> Result<(), ColoringError> {
-        { self.color_port(bodies, offsets) }
+        self.color_port(bodies, offsets)
     }
 
     /// The port-backed build of [`MultiColorer::color`] (vesper/src/coloring.ves).

@@ -28,19 +28,19 @@ pub const MORTON64_AXIS_MAX: u32 = (1 << MORTON64_AXIS_BITS) - 1;
 /// Spread the low 21 bits of `v` so bit `i` lands on bit `3i`.
 #[inline]
 pub fn spread21(v: u32) -> u64 {
-    { crate::port::lbvh_spread21(v) }
+    crate::port::lbvh_spread21(v)
 }
 
 /// Inverse of [`spread21`].
 #[inline]
 pub fn compact21(code: u64) -> u32 {
-    { crate::port::lbvh_compact21(code) }
+    crate::port::lbvh_compact21(code)
 }
 
 /// 63-bit Morton code of three 21-bit coordinates (`x` on bit 0).
 #[inline]
 pub fn morton64(x: u32, y: u32, z: u32) -> u64 {
-    { crate::port::lbvh_morton64(x, y, z) }
+    crate::port::lbvh_morton64(x, y, z)
 }
 
 /// Decode a [`morton64`] code.
@@ -265,7 +265,7 @@ impl Lbvh {
                 capacity: self.capacity,
             });
         }
-        { self.build_port(boxes) }
+        self.build_port(boxes)
     }
 
     /// The port-backed build of [`Lbvh::build`] after the capacity check

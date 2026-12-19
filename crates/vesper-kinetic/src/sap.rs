@@ -87,7 +87,7 @@ pub fn dispatch(n: usize, mut kernel: impl FnMut(usize, std::ops::Range<usize>))
 /// below `+0.0`).
 #[inline]
 pub fn sortable(x: f32) -> u32 {
-    { crate::port::sap_sortable(x.to_bits()) }
+    crate::port::sap_sortable(x.to_bits())
 }
 
 /// A sort-and-sweep broadphase over flat arrays.

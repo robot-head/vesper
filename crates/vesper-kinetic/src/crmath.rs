@@ -37,7 +37,7 @@ use std::cell::RefCell;
 /// How often this thread's calls hit the evaluator's precision cap
 /// (expected: never). The port does not count, so its build reports 0.
 pub fn precision_cap_hits() -> u64 {
-    { 0 }
+    0
 }
 
 // The port keeps pi and ln 2 in a per-thread cache this module lends it
@@ -85,7 +85,7 @@ pair!(cos, cosf, crmath_cos, crmath_cosf, "cosine");
 
 /// Correctly rounded `atan2(y, x)` (binary64), C99 Annex F special values.
 pub fn atan2(y: f64, x: f64) -> f64 {
-    { with_cache(|c| crate::port::crmath_atan2(y, x, c)) }
+    with_cache(|c| crate::port::crmath_atan2(y, x, c))
 }
 
 /// Correctly rounded `atan2(y, x)` (binary32), C99 Annex F special values.

@@ -237,7 +237,7 @@ impl RigidWorld {
         let margin = f64::from(self.config.contact_margin);
         let target = 0.5 * margin;
         let (sa0, sb0) = (self.bodies[a], self.bodies[b]);
-        { self.ccd_pair_port(a, b, &sa0, &sb0, margin, target, mu, cfg, va, vb) }
+        self.ccd_pair_port(a, b, &sa0, &sb0, margin, target, mu, cfg, va, vb)
     }
 
     #[allow(clippy::too_many_arguments)]
