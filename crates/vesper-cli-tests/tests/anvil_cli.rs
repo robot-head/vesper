@@ -104,7 +104,6 @@ fn property_result(temp: &TempDir) -> Value {
 }
 
 #[test]
-#[ignore = "the Vesper test engine has no verdict cache yet (#8555)"]
 fn property_cache_follows_the_selected_model() {
     let manifest =
         "[package]\nname = \"@test/model-cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
@@ -146,7 +145,6 @@ test { @test(cases = 4) fn prop_model(n: i64) -> bool { helper(n) } }
 }
 
 #[test]
-#[ignore = "the Vesper test engine has no verdict cache yet (#8555)"]
 fn property_cache_tracks_reachable_functions_in_packages() {
     let manifest = "[package]\nname = \"@test/cache\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
     let source = r#"
@@ -202,7 +200,6 @@ test {
 }
 
 #[test]
-#[ignore = "the Vesper test engine has no verdict cache yet (#8555)"]
 fn standalone_negative_cache_tracks_type_declarations() {
     let temp = TempDir::new(&[("suite.ves", ANVIL_SUITE)]);
     let run = || {

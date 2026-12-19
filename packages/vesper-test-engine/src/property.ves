@@ -21,10 +21,20 @@ use @vesper/run::{
     evaluate_args,
     int_val,
 };
-use @vesper/run-input::checked_ir_bytes;
+use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
 use super::tests::{PIN_ARG_WORDS, PIN_BOOL, PIN_INT};
+use super::verdicts::{
+    VERDICT_PROPERTY,
+    VerdictCache,
+    key_name,
+    key_new,
+    lookup,
+    put_number,
+    put_part,
+    store,
+};
 
 pub const DEFAULT_PROPERTY_CASES: u64 = 64;
 const DEFAULT_PROPERTY_SEED: u64 = 0x00c0ffee;
@@ -67,6 +77,8 @@ copy enum Carrier {
 
 pub enum PropertyResult {
     PropertyDone(bool, ChunkSeq[u8], bool, ChunkSeq[u8]),
+    // The message of a passing verdict the cache kept.
+    PropertyCached(ChunkSeq[u8]),
     PropertyDeclined,
 }
 
@@ -537,7 +549,8 @@ pub fn run_property(
     cases_n: u64,
     fuel: u64,
     in pins: Slice[u8],
-) -> PropertyResult {
+    in cache: VerdictCache,
+) -> PropertyResult eff [Ffi[StdFs]] {
     let bindings = empty_bindings();
     let bytes = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
         Result::Ok(b) => b,
@@ -547,6 +560,22 @@ pub fn run_property(
         Option::Some(c) => c,
         Option::None => return PropertyResult::PropertyDeclined,
     };
+    // The verdict of the same program, declarations, count, fuel and pins.
+    let mut verdict_name = String::new();
+    if !cache.dir.is_empty() && !cache.declarations.is_empty() {
+        let mut key = key_new(VERDICT_PROPERTY);
+        put_part(inout key, in entry.as_bytes());
+        put_number(inout key, cases_n);
+        put_number(inout key, fuel);
+        put_part(inout key, in pins);
+        let code = entry_code_bytes(inout l, in entry);
+        put_part(inout key, in code.as_slice());
+        put_part(inout key, in cache.declarations.as_slice());
+        verdict_name = key_name(in key.as_slice());
+        if let Option::Some(message) = lookup(in cache.dir.as_slice(), in verdict_name.as_str()) {
+            return PropertyResult::PropertyCached(message);
+        }
+    }
     let total_cases = if cases_n > 0 {
         cases_n
     } else {
@@ -636,5 +665,8 @@ pub fn run_property(
     push_str(inout ok_msg, in "ok (");
     push_decimal(inout ok_msg, generated_run);
     push_str(inout ok_msg, in " case(s))");
+    if !verdict_name.is_empty() {
+        store(in cache.dir.as_slice(), in verdict_name.as_str(), in ok_msg.as_slice());
+    }
     PropertyResult::PropertyDone(true, ok_msg, false, ChunkSeq::new[u8]())
 }
