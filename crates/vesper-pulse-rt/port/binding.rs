@@ -200,6 +200,7 @@ impl<'a> FinishedRef<'a> {
 
 const _: () = assert!(<Check as Abi>::WORDS == 3);
 const _: () = assert!(<Reason as Abi>::WORDS == 1);
+const _: () = assert!(<i64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_pulse_rt_seq_new(capacity: i64, stride: i64) -> i64;
@@ -208,7 +209,10 @@ unsafe extern "C" {
     fn vesper_pulse_rt_Finished_drop(value: *mut u64) -> i64;
     fn vesper_pulse_rt_descriptor_check(result: *mut u64, descriptor: *mut u64) -> i64;
     fn vesper_pulse_rt_reason_message(r: *mut u64) -> i64;
+    fn vesper_pulse_rt_run_typed_v2(entry: i64, frame_bytes: i64, effects: i64, reads: i64, descriptor: i64, len: i64) -> i64;
+    fn vesper_pulse_rt_run_v2(entry: i64, frame_bytes: i64, effects: i64, reads: i64) -> i64;
     fn vesper_pulse_rt_session_finish(result: *mut u64, descriptor: *mut u64, has_descriptor: i64, status: i64, result_word: i64, data: *mut u64) -> i64;
+    fn vesper_pulse_rt_session_run(result: *mut u64, handle: i64, descriptor: *mut u64, has_descriptor: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `pulse_rt`.
@@ -244,6 +248,24 @@ pub fn reason_message(r: Reason) -> Vec<u8> {
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `run_typed_v2` of the Vesper library `pulse_rt` (`vesper_pulse_rt_run_typed_v2`).
+pub fn run_typed_v2(entry: u64, frame_bytes: u64, effects: u64, reads: u64, descriptor: u64, len: u64) -> i64 {
+    // SAFETY: `vesper_pulse_rt_run_typed_v2` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_rt_run_typed_v2(entry as i64, frame_bytes as i64, effects as i64, reads as i64, descriptor as i64, len as i64) };
+    raw
+}
+
+/// Calls `run_v2` of the Vesper library `pulse_rt` (`vesper_pulse_rt_run_v2`).
+pub fn run_v2(entry: u64, frame_bytes: u64, effects: u64, reads: u64) -> i64 {
+    // SAFETY: `vesper_pulse_rt_run_v2` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_pulse_rt_run_v2(entry as i64, frame_bytes as i64, effects as i64, reads as i64) };
+    raw
+}
+
 /// Calls `session_finish` of the Vesper library `pulse_rt` (`vesper_pulse_rt_session_finish`).
 pub fn session_finish(descriptor: &[u8], has_descriptor: bool, status: u64, result_word: u64, data: &[u8]) -> Finished {
     let mut result = [0u64; 3];
@@ -251,5 +273,15 @@ pub fn session_finish(descriptor: &[u8], has_descriptor: bool, status: u64, resu
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(descriptor, |view_descriptor| vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_pulse_rt_session_finish(result.as_mut_ptr(), view_descriptor, has_descriptor as i64, status as i64, result_word as i64, view_data) }));
+    unsafe { Finished::from_words(&result[0..]) }
+}
+
+/// Calls `session_run` of the Vesper library `pulse_rt` (`vesper_pulse_rt_session_run`).
+pub fn session_run(handle: u64, descriptor: &[u8], has_descriptor: bool) -> Finished {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_pulse_rt_session_run` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(descriptor, |view_descriptor| unsafe { vesper_pulse_rt_session_run(result.as_mut_ptr(), handle as i64, view_descriptor, has_descriptor as i64) });
     unsafe { Finished::from_words(&result[0..]) }
 }
