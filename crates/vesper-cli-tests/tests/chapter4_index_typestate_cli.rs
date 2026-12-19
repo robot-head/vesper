@@ -735,6 +735,21 @@ fn an_early_return_after_a_state_preserving_call_keeps_the_primitive_transition(
 }
 
 #[test]
+fn a_try_before_an_explicit_return_is_an_early_exit_of_an_advancing_body() {
+    // `maybe?` can leave before `record` runs, so the declared advance is not
+    // reached on that path even though the explicit `return` is.
+    let source = with_transition(
+        "fn step[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)], maybe: Option[u64]) -> Option[u64] {
+        let _ = maybe?;
+        self.record();
+        return Option::Some(0);
+    }",
+        "step(Option::Some(1))",
+    );
+    not_accepted(&source);
+}
+
+#[test]
 fn a_return_inside_a_closure_does_not_leave_the_function() {
     let source = with_transition(
         "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {
