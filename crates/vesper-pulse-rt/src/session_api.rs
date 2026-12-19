@@ -308,6 +308,24 @@ pub extern "C" fn pulse_rt_input_fd() -> i64 {
     stdin_descriptor()
 }
 
+/// 1 when `fd` (a descriptor `pulse_rt_input_fd` led to) is a regular file,
+/// which the runner reads at an offset; anything else is read in order.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_input_is_file(fd: i32) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::{mem::ManuallyDrop, os::fd::FromRawFd};
+        // SAFETY: the runner passes a descriptor it holds open; the `File` is
+        // never dropped, so the descriptor stays open.
+        let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        u64::from(file.metadata().is_ok_and(|m| m.is_file()))
+    }
+    #[cfg(windows)]
+    {
+        u64::from(crate::input_windows::is_file(fd))
+    }
+}
+
 /// What `pulse_rt_input_fd` returns for no input.
 #[cfg(any(test, windows))]
 const NO_INPUT: i64 = -1;

@@ -1,5 +1,5 @@
 //! The input calls the Vesper session runner makes through libc on Unix, for
-//! Windows (#8316). The runner reads a session's input with `dup`, `lseek`,
+//! Windows (#8316). The runner reads a session's input with `dup`,
 //! `read`, `pread` and `poll`; `vesper/input-windows.vsys` binds those names
 //! to these functions, which hold the handles in a table and number them like
 //! descriptors. A failure sets the thread's last error to the Win32 code, which
@@ -23,8 +23,6 @@ const FAILED: i64 = -1;
 const INVALID_HANDLE: u32 = 6;
 /// What `poll` reports: a Windows pipe read blocks, so nothing waits.
 const NOT_SUPPORTED: u32 = 50;
-/// `ESPIPE`: the number the runner compares against for a handle that cannot seek.
-const ESPIPE: u32 = 29;
 
 unsafe extern "system" {
     fn SetLastError(code: u32);
@@ -136,14 +134,9 @@ pub unsafe extern "C" fn pulse_rt_win_pread(fd: i32, buf: *mut u8, len: usize, o
     }
 }
 
-/// `lseek(fd, 0, SEEK_CUR)`: 0 for a regular file, `ESPIPE` for anything else.
-#[unsafe(no_mangle)]
-pub extern "C" fn pulse_rt_win_seek(fd: i32, _offset: i64, _whence: i32) -> i64 {
-    match with_file(fd, |f| f.metadata().is_ok_and(|m| m.is_file())) {
-        Some(true) => 0,
-        Some(false) => fail(ESPIPE),
-        None => fail(INVALID_HANDLE),
-    }
+/// Whether `fd` is a regular file.
+pub(crate) fn is_file(fd: i32) -> bool {
+    with_file(fd, |f| f.metadata().is_ok_and(|m| m.is_file())).unwrap_or(false)
 }
 
 /// `poll` has nothing to wait for here.
