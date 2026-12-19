@@ -720,6 +720,21 @@ fn a_state_preserving_update_is_no_transition() {
 }
 
 #[test]
+fn an_early_return_after_a_state_preserving_call_keeps_the_primitive_transition() {
+    let source = with_transition(
+        "fn settle[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @n]) {}
+    fn step[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+        self.settle();
+        self.pkts = self.pkts +% 1;
+        return;
+    }",
+        "step()",
+    );
+    accept(&source);
+    runs_to(&source, "1");
+}
+
+#[test]
 fn a_return_inside_a_closure_does_not_leave_the_function() {
     let source = with_transition(
         "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {

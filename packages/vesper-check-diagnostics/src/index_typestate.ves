@@ -847,7 +847,11 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
     // The callee's generics: written out, or read off the states.
     let mut sub = empty_sub();
     if !method_gens.is_empty() {
-        if list_len(in a, e.b) == list_len(in a, f.generics) {
+        // Binders of the enclosing impl are never written at a call: with any
+        // of them the call is inferred, or not followed.
+        if list_len(in a, e.b) == list_len(in a, f.generics)
+            && list_len(in a, f.generics) == method_gens.len()
+        {
             // Every written index must be well formed for its binder, in the
             // caller's scope (the gates' own rule), before it is erased.
             for i in 0..list_len(in a, f.generics) {
@@ -1407,6 +1411,52 @@ fn stateful(in a: Ast) -> Option[ChunkSeq[u64]] {
     Option::Some(states)
 }
 
+// Whether some update parameter named `name` of the module's functions
+// changes its indices (a `~>` to the same indices leaves them as they were).
+fn callee_may_advance(in a: Ast, name: u32) -> bool {
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        if f.name != name {
+            continue;
+        }
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            if is_update(in a, unwrap_ghost_type(in a, p.ty))
+                && update_changes_indices(in a, p.ty)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn update_changes_indices(in a: Ast, ty: u32) -> bool {
+    let inner = unwrap_ghost_type(in a, ty);
+    let pre = type_at(in a, pre_of(in a, inner));
+    let post = type_at(in a, post_of(in a, inner));
+    if list_len(in a, pre.b) != list_len(in a, post.b) {
+        return true;
+    }
+    let none_yet = empty_sub();
+    for j in 0..list_len(in a, pre.b) {
+        let mut before = ChunkSeq::new[u64]();
+        let mut after = ChunkSeq::new[u64]();
+        if !encode(in a, list_at(in a, pre.b, j), in none_yet, inout before)
+            || !encode(in a, list_at(in a, post.b, j), in none_yet, inout after)
+            || before.len() != after.len()
+        {
+            return true;
+        }
+        for k in 0..before.len() {
+            if u64_at(in before, k) != u64_at(in after, k) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The status of one function's walk, and how many stateful type nodes it
 // placed.
 fn body_calls_followed(in a: Ast, f: FnNode, in followed_names: ChunkSeq[u64]) -> bool {
@@ -1422,14 +1472,20 @@ fn body_calls_followed(in a: Ast, f: FnNode, in followed_names: ChunkSeq[u64]) -
         let target = expr_at(in a, x.a);
         if target.kind == EX_FIELD {
             let recv = expr_at(in a, target.a);
-            if recv.kind == EX_NAME && contains(in followed_names, widen_u64(recv.a)) {
+            if recv.kind == EX_NAME
+                && contains(in followed_names, widen_u64(recv.a))
+                && callee_may_advance(in a, target.b)
+            {
                 return true;
             }
         }
         for k in 0..list_len(in a, x.c) {
             let arg = argument(in a, list_at(in a, x.c, k));
             let ax = expr_at(in a, unwrap_ghost_expr(in a, arg.expr));
-            if ax.kind == EX_NAME && contains(in followed_names, widen_u64(ax.a)) {
+            if ax.kind == EX_NAME
+                && contains(in followed_names, widen_u64(ax.a))
+                && (target.kind != EX_NAME || callee_may_advance(in a, target.a))
+            {
                 return true;
             }
         }

@@ -175,7 +175,6 @@ fn migrate_rejects_bad_inputs_with_typed_messages() {
     assert!(!Path::new(out).join("macro.ves").exists());
 }
 
-
 #[test]
 fn migrate_usage_modes_handles_four_axis_bounds_and_mixed_specs() {
     let temp = Temp::new();

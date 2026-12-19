@@ -512,7 +512,6 @@ fn wasm_builds(source: &str) {
     assert!(out.exists(), "no component was written");
 }
 
-
 #[test]
 fn move_capturing_lent_closure_conflicts_with_sibling_read() {
     rejects(
@@ -525,5 +524,20 @@ fn main() -> u64 {
 }
 "#,
         "E0302",
+    );
+}
+
+#[test]
+fn copy_capturing_lent_closure_does_not_conflict_with_sibling_read() {
+    runs(
+        r#"copy struct Token { id: u64 }
+fn consume(sink t: Token) -> u64 { let Token { id } = t; id }
+fn combine(f: fn() -> u64, n: u64) -> u64 { wrapping_add(f(), n) }
+fn main() -> u64 {
+    let tok = Token { id: 9 };
+    combine(|| consume(sink tok), tok.id)
+}
+"#,
+        18,
     );
 }
