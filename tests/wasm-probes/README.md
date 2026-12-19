@@ -22,6 +22,7 @@ Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by 
     preopens, in order); `// dir: GUEST = SUBDIR` preopens a copy of SUBDIR of the probe's directory (a directory probe) instead.
   - `// left: GUEST/PATH = TEXT` requires that file to hold exactly TEXT after the run (PATH ending in `/` must be a
     directory), and `// missing: GUEST/PATH` requires that nothing is there.
+  - `// runs: GUEST/PATH = N` runs the component the probe's run left at PATH and requires its `main` to answer N.
   - `// deps: @vesper/NAME` makes `packages/vesper-NAME` a dependency, `@vesper-std/NAME` makes
     `packages/vesper-std/NAME` one, and `PACKAGE=PATH` names the directory of a package that is not
     called after it.
