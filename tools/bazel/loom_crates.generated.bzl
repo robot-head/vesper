@@ -605,6 +605,10 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "core_package",
+            directory = "vesper/core",
+        ),
+        struct(
             name = "present_package",
             directory = "vesper/present",
             deps = [
