@@ -862,3 +862,839 @@ fn main() -> u64 {
         )
     });
 }
+
+#[test]
+fn colorless_modal_and_effect_polymorphic_source_fold() {
+    const CH7_2_SEED_PROGRAMS: &[&str] = &[
+        r#"pub trait Source[r: eff = []] {
+    type Item: mod linear;
+    fn next(inout self) -> Option[Self::Item] eff [r];
+}
+pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
+    inout src: S,
+    sink init: Acc,
+    f: fn(sink Acc, sink T) -> Acc eff [r2],
+) -> Acc eff [r1 | r2]
+where
+    S: Source[r1, Item = T],
+{
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => { acc = f(sink acc, sink item); },
+            Option::None => break acc,
+        }
+    }
+}
+copy struct Counter { cur: u64, end: u64 }
+impl Source for Counter {
+    type Item = u64;
+    fn next(inout self) -> Option[u64] {
+        if self.cur < self.end {
+            let v = self.cur;
+            self.cur = wrapping_add(v, 1);
+            Option::Some(v)
+        } else {
+            Option::None
+        }
+    }
+}
+fn add_u64(sink a: u64, sink b: u64) -> u64 { wrapping_add(a, b) }
+fn main() -> u64 {
+    let mut c = Counter { cur: 1, end: 7 };
+    fold_source(inout c, 21, add_u64)
+}"#,
+        r#"pub trait Source[r: eff = []] {
+    type Item: mod linear;
+    fn next(inout self) -> Option[Self::Item] eff [r];
+}
+pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
+    inout src: S,
+    sink init: Acc,
+    f: fn(sink Acc, sink T) -> Acc eff [r2],
+) -> Acc eff [r1 | r2]
+where
+    S: Source[r1, Item = T],
+{
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => { acc = f(sink acc, sink item); },
+            Option::None => break acc,
+        }
+    }
+}
+linear struct Token { weight: u64 }
+linear struct Ledger { total: u64 }
+copy struct Mint { left: u64 }
+impl Source for Mint {
+    type Item = Token;
+    fn next(inout self) -> Option[Token] {
+        if self.left == 0 {
+            Option::None
+        } else {
+            let w = wrapping_mul(self.left, 7);
+            self.left = wrapping_sub(self.left, 1);
+            Option::Some(Token { weight: w })
+        }
+    }
+}
+fn settle(sink l: Ledger, sink t: Token) -> Ledger {
+    let Ledger { total } = l;
+    let Token { weight } = t;
+    Ledger { total: wrapping_add(total, weight) }
+}
+fn main() -> u64 {
+    let mut m = Mint { left: 3 };
+    let settled = fold_source(inout m, sink Ledger { total: 0 }, settle);
+    let Ledger { total } = settled;
+    total
+}"#,
+        r#"effect Pull { fn delta() -> u64; }
+effect Metric { fn bonus() -> u64; }
+pub trait Source[r: eff = []] {
+    type Item: mod linear;
+    fn next(inout self) -> Option[Self::Item] eff [r];
+}
+pub fn fold_source[S, T, Acc, r1: eff, r2: eff](
+    inout src: S,
+    sink init: Acc,
+    f: fn(sink Acc, sink T) -> Acc eff [r2],
+) -> Acc eff [r1 | r2]
+where
+    S: Source[r1, Item = T],
+{
+    let mut acc = init;
+    loop {
+        match src.next() {
+            Option::Some(item) => { acc = f(sink acc, sink item); },
+            Option::None => break acc,
+        }
+    }
+}
+copy struct PullSrc { left: u64 }
+impl Source[[Pull]] for PullSrc {
+    type Item = u64;
+    fn next(inout self) -> Option[u64] eff [Pull] {
+        if self.left == 0 {
+            Option::None
+        } else {
+            self.left = wrapping_sub(self.left, 1);
+            Option::Some(Pull::delta())
+        }
+    }
+}
+fn step_metric(sink a: u64, sink b: u64) -> u64 eff [Metric] {
+    wrapping_add(wrapping_add(a, b), Metric::bonus())
+}
+fn main() -> u64 {
+    let mut s = PullSrc { left: 3 };
+    handle Metric in {
+        handle Pull in {
+            fold_source(inout s, 0, step_metric)
+        } with {
+            return v => v,
+            delta(k) => k(12),
+        }
+    } with {
+        return sum => sum,
+        bonus(k) => k(2),
+    }
+}"#,
+    ];
+    const CH7_2_SEED_ANSWERS: &[&str] = &["42", "42", "42"];
+    with_large_stack(|| {
+        check_answers("ch7-2-pact", CH7_2_SEED_PROGRAMS, CH7_2_SEED_ANSWERS, &[]);
+    });
+}
+
+#[test]
+fn colorless_modal_and_effect_polymorphic_checker_and_formatter() {
+    with_large_stack(|| {
+        check_package(
+            "fmt",
+            r#"use @vesper/fmt::{ FmtFail, format };
+const MAX_B: u64 = 65536;
+const MAX_T: u64 = 4096;
+const MAX_N: u64 = 65536;
+const MAX_D: u64 = 24;
+const MAX_W: u64 = 4194304;
+fn same_fmt(in messy: Str, in canonical: Str) -> bool {
+    handle Fail[FmtFail] in {
+        let a = format(in messy, MAX_B, MAX_B, MAX_T, MAX_N, MAX_D, MAX_W);
+        let b = format(in canonical, MAX_B, MAX_B, MAX_T, MAX_N, MAX_D, MAX_W);
+        a.as_slice().eq(in b.as_slice())
+    } with {
+        return ok => ok,
+        raise(_e, _) => false,
+    }
+}
+fn main() -> u64 {
+    let ok1 = same_fmt(
+        in "pub trait Source[r:eff=[]]{type Item:mod linear;fn next(inout self)->Option[Self::Item] eff[r];}",
+        in "pub trait Source[r: eff = []] {\n    type Item: mod linear;\n    fn next(inout self) -> Option[Self::Item] eff [r];\n}\n"
+    );
+    let ok2 = same_fmt(
+        in "pub fn fold_source[S,T,Acc,r1:eff,r2:eff](inout src:S,sink init:Acc,f:fn(sink Acc,sink T)->Acc eff[r2])->Acc eff[r1|r2] where S:Source[r1,Item=T]{init}",
+        in "pub fn fold_source[S, T, Acc, r1: eff, r2: eff](\n    inout src: S,\n    sink init: Acc,\n    f: fn(sink Acc, sink T) -> Acc eff [r2]\n) -> Acc eff [r1 | r2]\nwhere\n    S: Source[r1, Item = T]\n{\n    init\n}\n"
+    );
+    let mut mask: u64 = 0;
+    if ok1 { mask = mask | 1; }
+    if ok2 { mask = mask | 2; }
+    mask
+}"#,
+            "3",
+        );
+
+        const EXPECTED_CHECKER_MASK: u64 = 255;
+        let stem = "check-diagnostics-ch7-2";
+        let component = build(
+            stem,
+            &manifest(stem, &[], &["check-data", "check-diagnostics"]),
+            r#"use @vesper/check-data::util::{ stage2_heap_mark, stage2_heap_reset };
+use @vesper/check-diagnostics::{ CheckedFields, DeferredFields, checked_fields, checked_fields_deferred };
+const CODE_OFFSET: u64 = 16;
+const CODE_LEN: u64 = 5;
+const CODE_END: u64 = 21;
+fn is_clean(in src: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields_deferred(in src) {
+        DeferredFields::CleanModule(_) => true,
+        DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+fn has_code(in src: Str, in code: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields(in src) {
+        CheckedFields::Fields(count, bytes) => {
+            let mut matched = count == 1 && bytes.len() >= CODE_END;
+            if matched {
+                let want = code.as_bytes();
+                for i in 0..CODE_LEN {
+                    if bytes.try_get(wrapping_add(CODE_OFFSET, i)) != want.try_get(i) {
+                        matched = false;
+                    }
+                }
+            }
+            matched
+        },
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+fn main() -> u64 {
+    let p_copy = is_clean(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } copy struct Counter { cur: u64, end: u64 } impl Source for Counter { type Item = u64; fn next(inout self) -> Option[u64] { if self.cur < self.end { let v = self.cur; self.cur = wrapping_add(v, 1); Option::Some(v) } else { Option::None } } } fn add_u64(sink a: u64, sink b: u64) -> u64 { wrapping_add(a, b) } fn main() -> u64 { let mut c = Counter { cur: 1, end: 4 }; fold_source(inout c, 36, add_u64) }"
+    );
+    let p_linear = is_clean(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } linear struct Token { val: u64 } linear struct Ledger { sum: u64 } copy struct OneToken { done: bool } impl Source for OneToken { type Item = Token; fn next(inout self) -> Option[Token] { if self.done { Option::None } else { self.done = true; Option::Some(Token { val: 42 }) } } } fn absorb(sink l: Ledger, sink t: Token) -> Ledger { let Ledger { sum } = l; let Token { val } = t; Ledger { sum: wrapping_add(sum, val) } } fn main() -> u64 { let mut s = OneToken { done: false }; let settled = fold_source(inout s, sink Ledger { sum: 0 }, absorb); let Ledger { sum } = settled; sum }"
+    );
+    let p_eff = is_clean(
+        in "effect Tick { fn tick() -> u64; } effect Audit { fn note(x: u64); } pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } pub fn fold_source[S, T, Acc, r1: eff, r2: eff](inout src: S, sink init: Acc, f: fn(sink Acc, sink T) -> Acc eff [r2]) -> Acc eff [r1 | r2] where S: Source[r1, Item = T] { let mut acc = init; loop { match src.next() { Option::Some(item) => { acc = f(sink acc, sink item); }, Option::None => break acc, } } } copy struct TickSrc { left: u64 } impl Source[[Tick]] for TickSrc { type Item = u64; fn next(inout self) -> Option[u64] eff [Tick] { if self.left == 0 { Option::None } else { self.left = wrapping_sub(self.left, 1); Option::Some(Tick::tick()) } } } fn audit_add(sink acc: u64, sink item: u64) -> u64 eff [Audit] { Audit::note(item); wrapping_add(acc, item) } fn run() -> u64 eff [Tick, Audit] { let mut s = TickSrc { left: 2 }; fold_source(inout s, 0, audit_add) }"
+    );
+    let n_601 = has_code(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } fn bad[S](inout src: S) where S: Source[Missing = u64] {}",
+        in "E0601"
+    );
+    let n_606_bnd = has_code(
+        in "pub trait CopySource[r: eff = []] { type Item: mod copy; fn next(inout self) -> Option[Self::Item] eff [r]; } linear struct Token { id: u64 } fn bad[S](inout src: S) where S: CopySource[Item = Token] {}",
+        in "E0606"
+    );
+    let n_606_impl = has_code(
+        in "pub trait CopySource[r: eff = []] { type Item: mod copy; fn next(inout self) -> Option[Self::Item] eff [r]; } linear struct Token { id: u64 } copy struct BadSrc {} impl CopySource for BadSrc { type Item = Token; fn next(inout self) -> Option[Token] { Option::None } }",
+        in "E0606"
+    );
+    let n_608 = has_code(
+        in "pub trait Source[r: eff = []] { type Item: mod linear; fn next(inout self) -> Option[Self::Item] eff [r]; } copy struct BoolSrc {} impl Source for BoolSrc { type Item = bool; fn next(inout self) -> Option[bool] { Option::None } } fn need_u64[S](inout src: S) -> Option[u64] where S: Source[Item = u64] { src.next() } fn main() -> u64 { let mut s = BoolSrc {}; let _ = need_u64(inout s); 0 }",
+        in "E0608"
+    );
+    let n_402 = has_code(
+        in "linear struct Guard { id: u64 } fn release(sink g: Guard) -> u64 { let Guard { id } = g; id } fn run_open[r1: eff, r2: eff](both: fn() eff [r1 | r2]) -> u64 eff [r1 | r2] { let g = Guard { id: 7 }; both(); release(sink g) }",
+        in "E0402"
+    );
+    let mut mask: u64 = 0;
+    if p_copy { mask = mask | 1; }
+    if p_linear { mask = mask | 2; }
+    if p_eff { mask = mask | 4; }
+    if n_601 { mask = mask | 8; }
+    if n_606_bnd { mask = mask | 16; }
+    if n_606_impl { mask = mask | 32; }
+    if n_608 { mask = mask | 64; }
+    if n_402 { mask = mask | 128; }
+    mask
+}"#,
+        )
+        .unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
+        let got = support::run(
+            &component,
+            &Ctx {
+                fuel: Some(u64::MAX),
+                ..Ctx::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("run {stem}: {e}"));
+        assert_eq!(got, EXPECTED_CHECKER_MASK);
+    });
+}
+
+#[test]
+fn chapter7_2_stream_source_and_manuscript_matrix() {
+    const EXPECTED_MATRIX_ANSWER: u64 = 42;
+    with_large_stack(|| {
+        let stem = "ch7-2-stream-matrix";
+        let component = build(
+            stem,
+            &manifest(stem, &["stream"], &[]),
+            r#"use @vesper-std/stream::{
+    LinearOnceSource, Source, counter, fold_source, linear_once_source, range_source, seq_source, stream_source, take
+};
+
+effect Net {
+    fn recv_frame() -> u64;
+}
+
+effect Cancel {
+    fn is_cancelled() -> bool;
+}
+
+effect Storage {
+    fn append_wal(bytes: u64);
+}
+
+copy struct IoError {
+    code: u64,
+}
+
+linear struct Token {
+    weight: u64,
+}
+
+linear struct Ledger {
+    sum: u64,
+}
+
+copy struct TileSample {
+    value: u64,
+}
+
+struct TiledSource {
+    seq: ChunkSeq[TileSample],
+    idx: u64,
+}
+
+impl Source for TiledSource {
+    type Item = u64;
+
+    fn next(inout self) -> Option[u64] {
+        if self.idx < self.seq.len() {
+            let i = self.idx;
+            self.idx = wrapping_add(i, 1);
+            match self.seq.try_get(i) {
+                Option::Some(row) => Option::Some(row.value),
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        }
+    }
+}
+
+linear struct TcpFrame {
+    payload: u64,
+}
+
+struct WriteTxn {
+    committed: u64,
+}
+
+copy struct TcpFrameSource {
+    remaining: u64,
+}
+
+impl Source[[Net, Cancel]] for TcpFrameSource {
+    type Item = TcpFrame;
+
+    fn next(inout self) -> Option[TcpFrame] eff [Net, Cancel] {
+        if Cancel::is_cancelled() || self.remaining == 0 {
+            Option::None
+        } else {
+            self.remaining = wrapping_sub(self.remaining, 1);
+            Option::Some(TcpFrame { payload: Net::recv_frame() })
+        }
+    }
+}
+
+fn add_u64(sink acc: u64, sink item: u64) -> u64 {
+    wrapping_add(acc, item)
+}
+
+fn add_i64_to_u64(sink acc: u64, sink item: i64) -> u64 {
+    wrapping_add(acc, wrapping_u64(item))
+}
+
+fn absorb_token(sink ledger: Ledger, sink tok: Token) -> Ledger {
+    let Ledger { sum } = ledger;
+    let Token { weight } = tok;
+    Ledger { sum: wrapping_add(sum, weight) }
+}
+
+fn commit_frame(
+    sink txn: WriteTxn,
+    sink frame: TcpFrame
+) -> WriteTxn eff [Storage, Fail[IoError]] {
+    let WriteTxn { committed } = txn;
+    let TcpFrame { payload } = frame;
+    if payload == 0 {
+        Fail::raise(IoError { code: 1 })
+    } else {
+        Storage::append_wal(payload);
+        WriteTxn { committed: wrapping_add(committed, payload) }
+    }
+}
+
+fn sum_any_u64_source[S](inout src: S) -> u64
+where
+    S: Source[Item = u64]
+{
+    fold_source(inout src, 0, add_u64)
+}
+
+fn main() -> u64 {
+    let mut r = range_source(1, 4);
+    let s1 = sum_any_u64_source(inout r);
+
+    let mut once_tok = linear_once_source(sink Token { weight: 6 });
+    let settled = fold_source(inout once_tok, sink Ledger { sum: 0 }, absorb_token);
+    let LinearOnceSource { item: rem_tok } = once_tok;
+    let _drained: bool = match rem_tok {
+        Option::Some(Token { weight: _w }) => false,
+        Option::None => true,
+    };
+    let Ledger { sum: s2 } = settled;
+
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(4);
+    xs.push(5);
+    let mut seq_src = seq_source(sink xs);
+    let s3 = sum_any_u64_source(inout seq_src);
+
+    let mut st_src = stream_source(sink take(counter(2), 2));
+    let s4 = fold_source(inout st_src, 0, add_i64_to_u64);
+
+    let mut tiles = ChunkSeq::new[TileSample]();
+    tiles.push(TileSample { value: 3 });
+    tiles.push(TileSample { value: 3 });
+    let mut tile_src = TiledSource { seq: tiles, idx: 0 };
+    let s5 = sum_any_u64_source(inout tile_src);
+
+    let mut tcp = TcpFrameSource { remaining: 2 };
+    let s6 = handle Storage in {
+        handle Cancel in {
+            handle Net in {
+                handle Fail[IoError] in {
+                    let txn = fold_source(inout tcp, sink WriteTxn { committed: 0 }, commit_frame);
+                    let WriteTxn { committed } = txn;
+                    committed
+                } with {
+                    return ok => ok,
+                    raise(_err, _k) => 0,
+                }
+            } with {
+                return v => v,
+                recv_frame(k) => k(5),
+            }
+        } with {
+            return v => v,
+            is_cancelled(k) => k(false),
+        }
+    } with {
+        return v => v,
+        append_wal(_b, k) => k(()),
+    };
+
+    wrapping_add(
+        wrapping_add(wrapping_add(s1, s2), wrapping_add(s3, s4)),
+        wrapping_add(s5, s6)
+    )
+}"#,
+        )
+        .unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
+        let got = support::run(
+            &component,
+            &Ctx {
+                fuel: Some(u64::MAX),
+                ..Ctx::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("run {stem}: {e}"));
+        assert_eq!(got, EXPECTED_MATRIX_ANSWER);
+    });
+}
+
+#[test]
+fn chapter7_3_model_brands_coherence_and_lean_extraction() {
+    const EXPECTED_BRAND_AND_DYN_ANSWER: u64 = 42;
+    const EXPECTED_DOWNSTREAM_MODEL_ANSWER: u64 = 42;
+    const EXPECTED_DIAG_AND_LEAN_MASK: u64 = 63;
+
+    with_large_stack(|| {
+        // 1. Cross-package model brand import, [T-ModelBrand] equivalence on user ADTs
+        //    and @vesper-std/collections::{CacheBTree, FlatTable}, lexical `use model`,
+        //    and existential `in`/`inout`/`sink dyn`, `Box[dyn Trait]`, and `dyn Fn`.
+        let brand_dir = fresh("ch7-3-brands");
+        write_probe(
+            &brand_dir.join("brands"),
+            "[package]\nname = \"@test/brands\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            r#"pub model ReverseOrd: Ord for u64 {
+    fn cmp(in self, in other: u64) -> Ordering {
+        other.cmp(in self)
+    }
+}
+"#,
+        );
+        write_probe(
+            &brand_dir.join("wrap"),
+            concat!(
+                "[package]\nname = \"@vesper-test/ch7-3-brands\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+                "[dependencies]\n",
+                "\"@test/brands\" = { version = \"^0.1\", path = \"/out/brands\" }\n",
+                "\"@vesper-std/collections\" = { version = \"^0.1\", path = \"/repo/packages/vesper-std/collections\" }\n",
+            ),
+            r#"use @test/brands::{ReverseOrd};
+use @vesper-std/collections::btree::{CacheBTree, btree_new};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+
+pub struct MiniTree[K, V, M = Canonical[Ord, K]] {
+    key: K,
+    val: V,
+}
+
+fn read_mini_canonical(in t: MiniTree[u64, u64, Canonical[Ord, u64]]) -> u64 {
+    t.val
+}
+
+fn read_mini_default(in t: MiniTree[u64, u64]) -> u64 {
+    read_mini_canonical(in t)
+}
+
+fn read_mini_reverse(in t: MiniTree[u64, u64, ReverseOrd]) -> u64 {
+    t.val
+}
+
+fn btree_len_canonical(in t: CacheBTree[u64, u64, Canonical[Ord, u64]]) -> u64 {
+    t.len()
+}
+
+fn table_len_canonical(in t: FlatTable[u64, u64, Canonical[Hash, u64]]) -> u64 {
+    t.len()
+}
+
+fn is_ordered[T: Ord](in a: T, in b: T) -> bool {
+    a.cmp(in b) == Ordering::Less
+}
+
+pub trait Meter {
+    fn read(in self) -> u64;
+    fn bump(inout self, d: u64);
+    fn take_val(sink self) -> u64;
+}
+
+copy struct Dial {
+    n: u64,
+}
+
+impl Meter for Dial {
+    fn read(in self) -> u64 { self.n }
+    fn bump(inout self, d: u64) { self.n = wrapping_add(self.n, d); }
+    fn take_val(sink self) -> u64 { self.n }
+}
+
+fn meter_peek[M: Meter](in m: M) -> u64 { m.read() }
+fn meter_bump[M: Meter](inout m: M, d: u64) { m.bump(d); }
+fn meter_sink[M: Meter](sink m: M) -> u64 { m.take_val() }
+gen fn single_val(v: u64) -> u64 { yield v; }
+fn consume_boxed_stream(sink b: Box[dyn Stream[u64]]) -> u64 {
+    let mut sum: u64 = 0;
+    for v in b {
+        sum = wrapping_add(sum, v);
+    }
+    sum
+}
+fn run_cb(in f: dyn Fn(u64) -> u64, x: u64) -> u64 { f(x) }
+
+fn main() -> u64 {
+    let m_def: MiniTree[u64, u64] = MiniTree { key: 1, val: 10 };
+    let m_rev: MiniTree[u64, u64, ReverseOrd] = MiniTree { key: 1, val: 11 };
+
+    let mut bt = btree_new[u64, u64]();
+    let _ = bt.insert(1, 100);
+    let bt_n = btree_len_canonical(in bt);
+
+    let mut ft = flat_table_new[u64, u64]();
+    let _ = ft.insert(1, 200);
+    let ft_n = table_len_canonical(in ft);
+
+    let asc = is_ordered(in 1u64, in 2u64);
+    let desc = {
+        use model ReverseOrd;
+        is_ordered(in 2u64, in 1u64)
+    };
+    let ord_score: u64 = if asc && desc { 2 } else { 0 };
+
+    let mut dial = Dial { n: 4 };
+    meter_bump(inout dial, 3);
+    let d1 = meter_peek(in dial);
+    let d2 = meter_sink(sink dial);
+    let boxed: Box[dyn Stream[u64]] = Box::new(single_val(2));
+    let d3 = consume_boxed_stream(sink boxed);
+    let offset: u64 = 1;
+    let d4 = run_cb(|v: u64| wrapping_add(v, offset), 0);
+
+    let brands_sum = wrapping_add(
+        wrapping_add(read_mini_default(in m_def), read_mini_reverse(in m_rev)),
+        wrapping_add(wrapping_add(bt_n, ft_n), ord_score)
+    );
+    let dyn_sum = wrapping_add(wrapping_add(d1, d2), wrapping_add(d3, d4));
+    wrapping_add(brands_sum, dyn_sum)
+}"#,
+        );
+        let brand_wasm =
+            build_dir(&brand_dir).unwrap_or_else(|e| panic!("stage A on ch7-3-brands failed: {e}"));
+        let _ = std::fs::remove_dir_all(&brand_dir);
+        let brand_got = support::run(
+            &brand_wasm,
+            &Ctx {
+                fuel: Some(u64::MAX),
+                ..Ctx::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("run ch7-3-brands: {e}"));
+        assert_eq!(brand_got, EXPECTED_BRAND_AND_DYN_ANSWER);
+
+        // 2. Stage 2 brand mismatch rejection (`E0200`) and canonical overlap rejection (`E0605: PACT0102`).
+        let mismatch_err = build(
+            "ch7-3-brand-mismatch",
+            &manifest("ch7-3-brand-mismatch", &["collections"], &[]),
+            r#"use @vesper-std/collections::btree::{CacheBTree};
+pub model ReverseOrd: Ord for u64 {
+    fn cmp(in self, in other: u64) -> Ordering { other.cmp(in self) }
+}
+fn want_canonical(in t: CacheBTree[u64, u64]) -> u64 { t.len() }
+fn bad(in rev: CacheBTree[u64, u64, ReverseOrd]) -> u64 { want_canonical(in rev) }
+fn main() -> u64 { 0 }"#,
+        )
+        .expect_err("expected brand mismatch to be rejected by Stage A");
+        assert!(
+            mismatch_err.contains("E0200"),
+            "expected E0200 on brand mismatch, got: {mismatch_err}"
+        );
+
+        let overlap_err = build(
+            "ch7-3-overlap",
+            &manifest("ch7-3-overlap", &[], &[]),
+            r#"pub trait Tag { fn tag(in self) -> u64; }
+copy struct Wrap[T] { v: T }
+impl[T] Tag for Wrap[T] { fn tag(in self) -> u64 { 1 } }
+impl Tag for Wrap[u64] { fn tag(in self) -> u64 { 2 } }
+fn main() -> u64 { 0 }"#,
+        )
+        .expect_err("expected overlapping canonical impls to be rejected by Stage A");
+        assert!(
+            overlap_err.contains("E0605") && overlap_err.contains("PACT0102"),
+            "expected E0605 / PACT0102 on overlapping canonical impls, got: {overlap_err}"
+        );
+
+        // 3. Multi-package Covered-First Orphan Rule in Stage 2 (`E0605: PACT0101` on canonical
+        //    `impl`, accepted on named `model`).
+        let orphan_dir = fresh("ch7-3-orphan");
+        write_probe(
+            &orphan_dir.join("pkg_trait"),
+            "[package]\nname = \"@test/pkg-trait\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            "pub trait ForeignMetric {\n    fn score(in self) -> u64;\n}\n",
+        );
+        write_probe(
+            &orphan_dir.join("pkg_type"),
+            "[package]\nname = \"@test/pkg-type\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+            "pub copy struct ForeignPoint {\n    pub x: u64,\n}\n",
+        );
+        let orphan_manifest = concat!(
+            "[package]\nname = \"@vesper-test/ch7-3-orphan\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n",
+            "[dependencies]\n",
+            "\"@test/pkg-trait\" = { version = \"^0.1\", path = \"/out/pkg_trait\" }\n",
+            "\"@test/pkg-type\" = { version = \"^0.1\", path = \"/out/pkg_type\" }\n",
+        );
+        write_probe(
+            &orphan_dir.join("wrap"),
+            orphan_manifest,
+            r#"use @test/pkg-trait::{ForeignMetric};
+use @test/pkg-type::{ForeignPoint};
+impl ForeignMetric for ForeignPoint {
+    fn score(in self) -> u64 { self.x }
+}
+fn main() -> u64 { 0 }"#,
+        );
+        let orphan_err = build_dir(&orphan_dir)
+            .expect_err("expected orphan canonical impl to be rejected by Stage A");
+        assert!(
+            orphan_err.contains("E0605") && orphan_err.contains("PACT0101"),
+            "expected E0605 / PACT0101 on orphan canonical impl, got: {orphan_err}"
+        );
+
+        write_probe(
+            &orphan_dir.join("wrap"),
+            orphan_manifest,
+            r#"use @test/pkg-trait::{ForeignMetric};
+use @test/pkg-type::{ForeignPoint};
+pub model LocalPointMetric: ForeignMetric for ForeignPoint {
+    fn score(in self) -> u64 { self.x }
+}
+fn eval_metric[T: ForeignMetric](in p: T) -> u64 { p.score() }
+fn main() -> u64 {
+    use model LocalPointMetric;
+    eval_metric(in ForeignPoint { x: 42 })
+}"#,
+        );
+        let model_wasm = build_dir(&orphan_dir)
+            .unwrap_or_else(|e| panic!("expected downstream named model to succeed: {e}"));
+        let _ = std::fs::remove_dir_all(&orphan_dir);
+        let model_got = support::run(
+            &model_wasm,
+            &Ctx {
+                fuel: Some(u64::MAX),
+                ..Ctx::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("run downstream named model: {e}"));
+        assert_eq!(model_got, EXPECTED_DOWNSTREAM_MODEL_ANSWER);
+
+        // 4. @vesper/check-diagnostics [T-ModelBrand] & ADT bounds + @vesper/lean-extract
+        //    `trait` -> `class` and `impl`/`model` -> `instance` verification.
+        let diag_lean_stem = "ch7-3-diag-and-lean";
+        let diag_lean_wasm = build(
+            diag_lean_stem,
+            &manifest(
+                diag_lean_stem,
+                &[],
+                &["check-data", "check-diagnostics", "check-lower-input", "lean-extract"],
+            ),
+            r#"use @vesper/check-data::util::{ stage2_heap_mark, stage2_heap_reset };
+use @vesper/check-diagnostics::{ CheckedFields, DeferredFields, checked_fields, checked_fields_deferred };
+use @vesper/check-lower-input::{ lean_lower_input_bytes_with_pact };
+use @vesper/lean-extract::{ extract_text_bytes_from_lowering };
+
+const CODE_OFFSET: u64 = 16;
+const CODE_LEN: u64 = 5;
+const CODE_END: u64 = 21;
+
+fn is_clean(in src: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields_deferred(in src) {
+        DeferredFields::CleanModule(_) => true,
+        DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+
+fn has_code(in src: Str, in code: Str) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = match checked_fields(in src) {
+        CheckedFields::Fields(count, bytes) => {
+            let mut matched = count >= 1 && bytes.len() >= CODE_END;
+            if matched {
+                let want = code.as_bytes();
+                for i in 0..CODE_LEN {
+                    if bytes.try_get(wrapping_add(CODE_OFFSET, i)) != want.try_get(i) {
+                        matched = false;
+                    }
+                }
+            }
+            matched
+        },
+        _ => false,
+    };
+    stage2_heap_reset(mark);
+    ok
+}
+
+fn bytes_contains(in hay: Slice[u8], in needle_str: Str) -> bool {
+    let needle = needle_str.as_bytes();
+    if needle.len() == 0 {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let limit = wrapping_add(wrapping_sub(hay.len(), needle.len()), 1);
+    for start in 0..limit {
+        let mut eq = true;
+        for j in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, j)) != needle.try_get(j) {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() -> u64 {
+    let ok_brand_eq = is_clean(
+        in "pub struct Tree[K, V, M = Canonical[Ord, K]] { k: K, v: V } fn f(in t: Tree[u64, u64, Canonical[Ord, u64]]) -> u64 { t.v } fn g(in t: Tree[u64, u64]) -> u64 { f(in t) }"
+    );
+    let ok_brand_mismatch = has_code(
+        in "pub struct Tree[K, V, M = Canonical[Ord, K]] { k: K, v: V } pub model Rev: Ord for u64 { fn cmp(in self, in other: u64) -> Ordering { other.cmp(in self) } } fn f(in t: Tree[u64, u64]) -> u64 { t.v } fn g(in t: Tree[u64, u64, Rev]) -> u64 { f(in t) }",
+        in "E0200"
+    );
+    let ok_adt_bound = is_clean(
+        in "pub trait Key { fn id(in self) -> u64; } copy struct K1 { x: u64 } impl Key for K1 { fn id(in self) -> u64 { self.x } } struct Holder[K: Key] { key: K } fn read(in h: Holder[K1]) -> u64 { h.key.id() }"
+    );
+    let bad_adt_bound = has_code(
+        in "pub trait Key { fn id(in self) -> u64; } copy struct Bad { x: u64 } struct Holder[K: Key] { key: K } fn make(b: Bad) -> Holder[Bad] { Holder { key: b } }",
+        in "E0608"
+    );
+
+    let lean_src = "copy struct Uuid { bits: u64 }\npub trait WireCodec {\n    type Wire: mod copy;\n    fn encode(in self) -> Self::Wire;\n    fn tag(in self) -> u64;\n}\nimpl WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn tag(in self) -> u64 { 1 }\n}\npub model BigEndianUuidCodec: WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn tag(in self) -> u64 { 2 }\n}\nfn main() -> u64 { 0 }\n";
+    let mut lean_class_ok = false;
+    let mut lean_inst_ok = false;
+    if let Option::Some(input_bytes) = lean_lower_input_bytes_with_pact(in lean_src) {
+        let (ok, lean_bytes) = extract_text_bytes_from_lowering(in input_bytes.as_slice());
+        if ok {
+            let slice = lean_bytes.as_slice();
+            lean_class_ok = bytes_contains(in slice, in "class «WireCodec» («Self» : Type) where")
+                && bytes_contains(in slice, in "«Wire» : Type");
+            lean_inst_ok = bytes_contains(in slice, in "instance   : («WireCodec» «Uuid») :=")
+                && bytes_contains(in slice, in "instance «BigEndianUuidCodec»  : («WireCodec» «Uuid») :=");
+        }
+    }
+
+    let mut mask: u64 = 0;
+    if ok_brand_eq { mask = mask | 1; }
+    if ok_brand_mismatch { mask = mask | 2; }
+    if ok_adt_bound { mask = mask | 4; }
+    if bad_adt_bound { mask = mask | 8; }
+    if lean_class_ok { mask = mask | 16; }
+    if lean_inst_ok { mask = mask | 32; }
+    mask
+}"#,
+        )
+        .unwrap_or_else(|e| panic!("stage A on {diag_lean_stem}: {e}"));
+        let diag_lean_got = support::run(
+            &diag_lean_wasm,
+            &Ctx {
+                fuel: Some(u64::MAX),
+                ..Ctx::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("run {diag_lean_stem}: {e}"));
+        assert_eq!(diag_lean_got, EXPECTED_DIAG_AND_LEAN_MASK);
+    });
+}
