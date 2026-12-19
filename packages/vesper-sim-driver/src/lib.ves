@@ -32,13 +32,17 @@ use @vesper/tool-kit::{
     same,
     utf8_error,
 };
+use self::expect::{READ_DECLINED, READ_FAILED, read_recording, recorded_new};
 use self::record::{identity_json, recording_text, report_text};
 use self::session::{
     SESSION_DECLINED,
+    SESSION_COMPLETE,
     SESSION_STOPPED,
     scenario_seed,
+    sess_finish,
     sess_error,
     sess_new,
+    sess_replay_mismatch,
     sess_run,
 };
 use self::validate::{
@@ -88,6 +92,9 @@ const MAX_SCENARIO_BYTES: u64 = 1048576;
 // The longest source the command reads: the Rust one has no bound, so this is
 // far past any file a person writes.
 const MAX_SOURCE_BYTES: u64 = 1073741824;
+// The largest recording this reads.
+const MAX_RECORDING_BYTES: u64 = 1073741824;
+const REPLAY_MATCHED: Str = "replay matched the recording\n";
 
 // What the arguments ask for.
 enum Command {
@@ -262,8 +269,8 @@ pub fn sim_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs], Ffi[
         Command::Usage => fail(in USAGE.as_bytes()),
         Command::Record(source, scenario, recording) =>
             session(in source.as_slice(), in scenario.as_slice(), false, in recording),
-        Command::Replay(source, scenario, _) =>
-            session(in source.as_slice(), in scenario.as_slice(), true, Option::None),
+        Command::Replay(source, scenario, recording) =>
+            session(in source.as_slice(), in scenario.as_slice(), true, Option::Some(recording)),
     }
 }
 
@@ -315,8 +322,29 @@ fn session(
         return fail(in error.as_slice());
     }
     // A replay reads its recording before it validates the scenario.
+    let mut expected = recorded_new();
     if replay {
-        return fail(in NOT_YET.as_bytes());
+        let mut recorded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        match recording {
+            Option::Some(path) => {
+                if !read_text(
+                    in path.as_slice(),
+                    MAX_RECORDING_BYTES,
+                    inout recorded,
+                    inout error
+                ) {
+                    return fail(in error.as_slice());
+                }
+            },
+            Option::None => return fail(in USAGE.as_bytes()),
+        }
+        let read = read_recording(in recorded.as_slice(), inout expected, inout error);
+        if read == READ_FAILED {
+            return fail(in error.as_slice());
+        }
+        if read == READ_DECLINED {
+            return fail(in NOT_YET.as_bytes());
+        }
     }
     let f = parse(in facts.as_slice());
     let s = parse(in scenario.as_slice());
@@ -338,12 +366,27 @@ fn session(
         return fail(in NOT_YET.as_bytes());
     }
     let seed = scenario_seed(in s);
-    let mut z = sess_new(sink f, sink s, sink t, sink bound, sink host, seed);
+    let mut z = sess_new(
+        sink f,
+        sink s,
+        sink t,
+        sink bound,
+        sink host,
+        seed,
+        sink expected,
+        replay
+    );
     let mut identity: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !identity_json(in z, in source.as_slice(), inout identity, inout error) {
         return fail(in error.as_slice());
     }
-    let ended = sess_run(inout z);
+    if sess_replay_mismatch(in z, in identity.as_slice(), inout error) {
+        return fail(in error.as_slice());
+    }
+    let mut ended = sess_run(inout z);
+    if ended == SESSION_COMPLETE && replay {
+        ended = sess_finish(inout z);
+    }
     if ended == SESSION_DECLINED {
         return fail(in NOT_YET.as_bytes());
     }
@@ -352,6 +395,11 @@ fn session(
     }
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     report_text(in z, inout report);
+    if replay {
+        report.extend(in REPLAY_MATCHED.as_bytes());
+        let _ = print(in report.as_slice());
+        return EXIT_OK;
+    }
     match recording {
         Option::Some(path) => {
             let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();

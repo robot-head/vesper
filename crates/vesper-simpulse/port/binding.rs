@@ -403,6 +403,7 @@ unsafe extern "C" {
     fn vesper_simpulse_Workers_drop(value: *mut u64) -> i64;
     fn vesper_simpulse_kernel_cancel_requested(k: *mut u64, task: i64) -> i64;
     fn vesper_simpulse_kernel_complete_io(result: *mut u64, k: *mut u64, completion: i64, rk: i64, rv: i64) -> i64;
+    fn vesper_simpulse_kernel_ev(result: *mut u64, kind: i64, task: i64, completion: i64, a: i64, b: i64, rk: i64, rv: i64) -> i64;
     fn vesper_simpulse_kernel_finish(result: *mut u64, k: *mut u64, task: i64, own: i64) -> i64;
     fn vesper_simpulse_kernel_is_complete(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_mismatch(result: *mut u64, k: *mut u64) -> i64;
@@ -460,6 +461,16 @@ pub fn kernel_complete_io(k: &mut Kernel, completion: u64, rk: u64, rv: u64) -> 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_simpulse_kernel_complete_io(result.as_mut_ptr(), k.words.as_mut_ptr(), completion as i64, rk as i64, rv as i64) };
     <Ret as Abi>::get(&result[0..])
+}
+
+/// Calls `kernel_ev` of the Vesper library `simpulse` (`vesper_simpulse_kernel_ev`).
+pub fn kernel_ev(kind: u64, task: u64, completion: u64, a: u64, b: u64, rk: u64, rv: u64) -> Ev {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_simpulse_kernel_ev` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_ev(result.as_mut_ptr(), kind as i64, task as i64, completion as i64, a as i64, b as i64, rk as i64, rv as i64) };
+    <Ev as Abi>::get(&result[0..])
 }
 
 /// Calls `kernel_finish` of the Vesper library `simpulse` (`vesper_simpulse_kernel_finish`).

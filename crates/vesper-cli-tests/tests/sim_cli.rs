@@ -460,22 +460,83 @@ fn record_answers_like_the_rust_session() {
     assert!(cases >= MIN_RECORD_CASES, "{cases}");
 }
 
+/// Recordings written by the Rust `vesper-sim` for the pipeline scenario
+/// (and a changed one), altered in the journal, the trace, the outputs, the
+/// identity and the version fields, with what the Rust `vesper-sim replay`
+/// printed for each recording and the scenario it was run with. The digest
+/// of the executable that wrote a recording is `<EXECUTABLE>`: it is the
+/// digest of the running executable, which this test learns by recording.
+const REPLAY_CASES: &str = include_str!("../../../tests/fixtures/sim/replay.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 153).
+const MIN_REPLAY_CASES: usize = 140;
+
+/// The stand-in for the executable's digest in the golden.
+const EXECUTABLE_PLACEHOLDER: &str = "<EXECUTABLE>";
+
+/// The start of the error for a recording that serde refuses (a shape this
+/// port does not read yet).
+const RECORDING_SYNTAX: &str = "vesper-sim: Recording(\"";
+
 #[test]
-fn replay_is_not_ported_yet() {
+fn replay_answers_like_the_rust_session() {
     let f = Fixture::new();
     f.write("pipeline.ves", PIPELINE_PROGRAM);
-    let scenario = RECORD_CASES
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|case| case["status"].as_i64() == Some(0))
-        .unwrap()["input"]
-        .as_str()
+    // The digest of this executable: the one any recording it writes holds.
+    let first: serde_json::Value =
+        serde_json::from_str(REPLAY_CASES.lines().next().unwrap()).unwrap();
+    f.write("scenario.json", first["scenario"].as_str().unwrap());
+    let recorded = f.sim(&["record", "pipeline.ves", "scenario.json", "REC"]);
+    assert_eq!(recorded.status.code(), Some(0), "{recorded:?}");
+    let digest = fs::read_to_string(f.0.join("REC"))
         .unwrap()
+        .split(EXECUTABLE_DIGEST_KEY)
+        .nth(1)
+        .unwrap()[..DIGEST_HEX_LENGTH]
         .to_string();
-    f.write("scenario.json", &scenario);
-    f.write("recording.json", "{}");
-    assert_eq!(
-        failed(&f.sim(&["replay", "pipeline.ves", "scenario.json", "recording.json"])),
-        NOT_PORTED
-    );
+    let mut cases = 0;
+    let mut answered = 0;
+    for line in REPLAY_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let scenario = case["scenario"].as_str().unwrap();
+        f.write("scenario.json", scenario);
+        f.write(
+            "recording.json",
+            &case["recording"]
+                .as_str()
+                .unwrap()
+                .replace(EXECUTABLE_PLACEHOLDER, &digest),
+        );
+        let output = f.sim(&["replay", "pipeline.ves", "scenario.json", "recording.json"]);
+        let expected_stderr = case["stderr"]
+            .as_str()
+            .unwrap()
+            .replace(EXECUTABLE_PLACEHOLDER, &digest);
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        // A recording serde refuses is declined.
+        let unread = expected_stderr.starts_with(RECORDING_SYNTAX)
+            && !expected_stderr.contains("unsupported recording")
+            && !expected_stderr.contains("journal seed differs");
+        if unread {
+            assert_eq!(stderr, NOT_PORTED, "{scenario} {line}");
+        } else {
+            assert_eq!(
+                output.status.code().map(i64::from),
+                case["status"].as_i64(),
+                "{line}"
+            );
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                case["stdout"].as_str().unwrap(),
+                "{line}"
+            );
+            // The digest this executable computes stands where the Rust
+            // executable's did.
+            assert_eq!(stderr, expected_stderr, "{line}");
+            answered += 1;
+        }
+        cases += 1;
+    }
+    assert!(cases >= MIN_REPLAY_CASES, "{cases}");
+    assert!(answered >= MIN_REPLAY_CASES - 20, "{answered}");
 }
