@@ -1339,7 +1339,8 @@ fn main() -> u64 {
 fn chapter7_3_model_brands_coherence_and_lean_extraction() {
     const EXPECTED_BRAND_AND_DYN_ANSWER: u64 = 42;
     const EXPECTED_DOWNSTREAM_MODEL_ANSWER: u64 = 42;
-    const EXPECTED_DIAG_AND_LEAN_MASK: u64 = 63;
+    const EXPECTED_DIAG_AND_LEAN_MASK: u64 = 2047;
+    const EXPECTED_STATIC_TRAIT_ANSWER: u64 = 194;
 
     with_large_stack(|| {
         // 1. Cross-package model brand import, [T-ModelBrand] equivalence on user ADTs
@@ -1662,7 +1663,26 @@ fn main() -> u64 {
         in "E0608"
     );
 
-    let lean_src = "copy struct Uuid { bits: u64 }\npub trait WireCodec {\n    type Wire: mod copy;\n    fn encode(in self) -> Self::Wire;\n    fn tag(in self) -> u64;\n}\nimpl WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn tag(in self) -> u64 { 1 }\n}\npub model BigEndianUuidCodec: WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn tag(in self) -> u64 { 2 }\n}\nfn main() -> u64 { 0 }\n";
+    let lean_src = "copy struct Uuid { bits: u64 }\npub trait WireCodec {\n    type Wire: mod copy;\n    fn encode(in self) -> Self::Wire;\n    fn decode(w: Self::Wire) -> Self;\n    fn magic() -> u64;\n}\nimpl WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }\n    fn magic() -> u64 { 1 }\n}\npub model BigEndianUuidCodec: WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }\n    fn magic() -> u64 { 2 }\n}\nfn main() -> u64 {\n    let a = Uuid::decode(7);\n    let b = BigEndianUuidCodec::decode(4);\n    let c = WireCodec::decode[Uuid](9);\n    let d: Uuid = WireCodec::decode(5);\n    a.bits +% b.bits +% c.bits +% d.bits\n}\n";
+    let static_calls_src = "copy struct Uuid { bits: u64 }\npub trait WireCodec {\n    type Wire: mod copy;\n    fn encode(in self) -> Self::Wire;\n    fn decode(w: Self::Wire) -> Self;\n    fn magic() -> u64;\n}\nimpl WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }\n    fn magic() -> u64 { 1 }\n}\npub model BigEndianUuidCodec: WireCodec for Uuid {\n    type Wire = u64;\n    fn encode(in self) -> u64 { self.bits }\n    fn decode(w: u64) -> Self { Uuid { bits: w +% Self::magic() } }\n    fn magic() -> u64 { 2 }\n}\nfn round_trip[T: WireCodec](in x: T) -> T {\n    let _ = T::magic();\n    T::decode(x.encode())\n}\nfn decode_via_trait[T: WireCodec](w: T::Wire) -> T {\n    WireCodec::decode[T](w)\n}\nfn main() -> u64 {\n    let a = Uuid::decode(7);\n    let b = { use model BigEndianUuidCodec; Uuid::decode(3) };\n    let c = BigEndianUuidCodec::decode(4);\n    let d = WireCodec::decode[Uuid](9);\n    let e: Uuid = WireCodec::decode(5);\n    let f = round_trip(in a);\n    let g = decode_via_trait[Uuid](6);\n    b.bits +% c.bits +% d.bits +% e.bits +% f.bits +% g.bits\n}\n";
+    let ok_static_calls = is_clean(in lean_src) && is_clean(in static_calls_src);
+    let bad_static_dot = has_code(
+        in "pub trait WireCodec { fn decode(w: u64) -> Self; } copy struct Uuid { bits: u64 } impl WireCodec for Uuid { fn decode(w: u64) -> Self { Uuid { bits: w } } } fn f(in u: Uuid) -> Uuid { u.decode(1) }",
+        in "E0608"
+    );
+    let bad_static_dyn = has_code(
+        in "pub trait WireCodec { fn encode(in self) -> u64; fn decode(w: u64) -> Self; } fn f(in b: dyn WireCodec) -> u64 { 0 }",
+        in "E0630"
+    );
+    let bad_static_self_mismatch = has_code(
+        in "pub trait Zero { fn zero() -> Self; } copy struct S { x: u64 } impl Zero for S { fn zero(in self) -> S { self } }",
+        in "E0602"
+    );
+    let bad_static_unconstrained_self = has_code(
+        in "pub trait Tag { fn tag() -> u64; } copy struct S { x: u64 } impl Tag for S { fn tag() -> u64 { 1 } } fn f() -> u64 { Tag::tag() }",
+        in "E0607"
+    );
+
     let mut lean_class_ok = false;
     let mut lean_inst_ok = false;
     if let Option::Some(input_bytes) = lean_lower_input_bytes_with_pact(in lean_src) {
@@ -1670,7 +1690,9 @@ fn main() -> u64 {
         if ok {
             let slice = lean_bytes.as_slice();
             lean_class_ok = bytes_contains(in slice, in "class «WireCodec» («Self» : Type) where")
-                && bytes_contains(in slice, in "«Wire» : Type");
+                && bytes_contains(in slice, in "«Wire» : Type")
+                && bytes_contains(in slice, in "«decode» : («Wire» → «Self»)")
+                && bytes_contains(in slice, in "«magic» : _root_.«UInt64»");
             lean_inst_ok = bytes_contains(in slice, in "instance   : («WireCodec» «Uuid») :=")
                 && bytes_contains(in slice, in "instance «BigEndianUuidCodec»  : («WireCodec» «Uuid») :=");
         }
@@ -1683,6 +1705,11 @@ fn main() -> u64 {
     if bad_adt_bound { mask = mask | 8; }
     if lean_class_ok { mask = mask | 16; }
     if lean_inst_ok { mask = mask | 32; }
+    if ok_static_calls { mask = mask | 64; }
+    if bad_static_dot { mask = mask | 128; }
+    if bad_static_dyn { mask = mask | 256; }
+    if bad_static_self_mismatch { mask = mask | 512; }
+    if bad_static_unconstrained_self { mask = mask | 1024; }
     mask
 }"#,
         )
@@ -1696,5 +1723,142 @@ fn main() -> u64 {
         )
         .unwrap_or_else(|e| panic!("run {diag_lean_stem}: {e}"));
         assert_eq!(diag_lean_got, EXPECTED_DIAG_AND_LEAN_MASK);
+
+        // 5. Stage 2 static trait functions (`Type::method`, `use model` + `Type::method`,
+        //    `Model::method`, `Self::method`, generic `T::method`, `Trait::method[Type]`,
+        //    return-type-inferred `Trait::method`, generic conformances, and E0620 / dot rejection).
+        let static_wasm = build(
+            "ch7-3-static-trait-fns",
+            &manifest("ch7-3-static-trait-fns", &[], &[]),
+            r#"pub trait WireCodec {
+    type Wire: mod copy;
+    fn encode(in self) -> Self::Wire;
+    fn decode(w: Self::Wire) -> Self;
+    fn magic() -> u64;
+}
+
+pub trait Zero {
+    fn zero() -> Self;
+    fn tag() -> u64;
+}
+
+copy struct Uuid {
+    bits: u64,
+}
+
+impl WireCodec for Uuid {
+    type Wire = u64;
+    fn encode(in self) -> u64 { self.bits }
+    fn decode(w: u64) -> Self { Uuid { bits: wrapping_add(w, Self::magic()) } }
+    fn magic() -> u64 { 10 }
+}
+
+pub model BigEndianUuidCodec: WireCodec for Uuid {
+    type Wire = u64;
+    fn encode(in self) -> u64 { self.bits }
+    fn decode(w: u64) -> Self { Uuid { bits: wrapping_add(w, Self::magic()) } }
+    fn magic() -> u64 { 20 }
+}
+
+impl Zero for Uuid {
+    fn zero() -> Self { Uuid { bits: 3 } }
+    fn tag() -> u64 { 5 }
+}
+
+copy struct Wrap[T] {
+    inner: T,
+}
+
+impl[T: Zero] Zero for Wrap[T] {
+    fn zero() -> Self { Wrap { inner: T::zero() } }
+    fn tag() -> u64 { wrapping_add(T::tag(), 1) }
+}
+
+fn round_trip[T: WireCodec](in x: T) -> T {
+    T::decode(x.encode())
+}
+
+fn decode_via_trait[T: WireCodec](w: T::Wire) -> T {
+    WireCodec::decode[T](w)
+}
+
+fn decode_u64_wire[T: WireCodec[Wire = u64]](w: u64) -> T {
+    T::decode(w)
+}
+
+fn main() -> u64 {
+    let u1 = Uuid::decode(1);
+    let u2 = {
+        use model BigEndianUuidCodec;
+        Uuid::decode(2)
+    };
+    let u3 = BigEndianUuidCodec::decode(3);
+    let m1 = BigEndianUuidCodec::magic();
+    let u4 = round_trip(in Uuid { bits: 4 });
+    let u5 = {
+        use model BigEndianUuidCodec;
+        round_trip(in Uuid { bits: 5 })
+    };
+    let u6 = WireCodec::decode[Uuid](6);
+    let u7: Uuid = WireCodec::decode(7);
+    let u8 = decode_via_trait[Uuid](8);
+    let u9 = decode_u64_wire[Uuid](9);
+    let w_zero = Zero::zero[Wrap[Uuid]]();
+    let w_tag = Zero::tag[Wrap[Uuid]]();
+
+    let s1 = wrapping_add(wrapping_add(u1.bits, u2.bits), wrapping_add(u3.bits, m1));
+    let s2 = wrapping_add(wrapping_add(u4.bits, u5.bits), wrapping_add(u6.bits, u7.bits));
+    let s3 = wrapping_add(wrapping_add(u8.bits, u9.bits), wrapping_add(w_zero.inner.bits, w_tag));
+    wrapping_add(wrapping_add(s1, s2), s3)
+}"#,
+        )
+        .unwrap_or_else(|e| panic!("stage A on ch7-3-static-trait-fns failed: {e}"));
+        let static_got = support::run(
+            &static_wasm,
+            &Ctx {
+                fuel: Some(u64::MAX),
+                ..Ctx::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("run ch7-3-static-trait-fns: {e}"));
+        assert_eq!(static_got, EXPECTED_STATIC_TRAIT_ANSWER);
+
+        let dyn_static_err = build(
+            "ch7-3-static-dyn-reject",
+            &manifest("ch7-3-static-dyn-reject", &[], &[]),
+            r#"pub trait WireCodec {
+    fn encode(in self) -> u64;
+    fn decode(w: u64) -> Self;
+}
+fn bad(in x: Box[dyn WireCodec]) -> u64 { 0 }
+fn main() -> u64 { 0 }"#,
+        )
+        .expect_err("expected Box[dyn WireCodec] with static method to be rejected by Stage A");
+        assert!(
+            dyn_static_err.contains("E0630"),
+            "expected E0630 on Box[dyn WireCodec], got: {dyn_static_err}"
+        );
+
+        let dot_static_err = build(
+            "ch7-3-static-dot-reject",
+            &manifest("ch7-3-static-dot-reject", &[], &[]),
+            r#"pub trait WireCodec {
+    fn decode(w: u64) -> Self;
+}
+copy struct Uuid { bits: u64 }
+impl WireCodec for Uuid {
+    fn decode(w: u64) -> Self { Uuid { bits: w } }
+}
+fn main() -> u64 {
+    let u = Uuid { bits: 1 };
+    let v = u.decode(2);
+    v.bits
+}"#,
+        )
+        .expect_err("expected dot-call on static trait function to be rejected by Stage A");
+        assert!(
+            !dot_static_err.is_empty(),
+            "expected non-empty error on dot-call of static trait function"
+        );
     });
 }
