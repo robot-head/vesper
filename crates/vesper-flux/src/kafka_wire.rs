@@ -1034,10 +1034,6 @@ pub(crate) fn decode_records(
 // Compression
 // ----------------------------------------------------------------------
 
-#[cfg(not(feature = "vesper-kafka-codecs"))]
-pub(crate) use rust_codecs::{compress, decompress};
-
-#[cfg(feature = "vesper-kafka-codecs")]
 pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
     use crate::port::binding as port;
     Ok(match codec {
@@ -1051,7 +1047,6 @@ pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> 
     })
 }
 
-#[cfg(feature = "vesper-kafka-codecs")]
 pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
     use crate::port::binding::{
         self as port, vesper__flux_2compression__CompressionError as CodecError,
@@ -1072,8 +1067,9 @@ pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<
     })
 }
 
-// Keep the differential and timing arms independent of the selected client.
-#[cfg(any(test, not(feature = "vesper-kafka-codecs")))]
+// The Rust crates stay as independent oracles for the differential and
+// timing tests.
+#[cfg(test)]
 mod rust_codecs {
     use super::*;
     const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
