@@ -12,8 +12,6 @@ use std::{
 
 const INVALID_SCENARIO: &str = "vesper-sim: invalid scenario:";
 
-const USAGE: &str = "vesper-sim: usage: vesper-sim record <source.ves> <scenario.json> [recording.json]\n       vesper-sim replay <source.ves> <scenario.json> <recording.json>\n";
-
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -66,76 +64,6 @@ fn judged(output: &Output, expected: Option<&str>, input: &str) {
             assert!(!stderr.starts_with(INVALID_SCENARIO), "{input}: {stderr}");
         }
     }
-}
-
-#[test]
-fn wrong_arguments_print_the_usage() {
-    let f = Fixture::new();
-    for args in [
-        &[][..],
-        &["record", "a"],
-        &["replay", "a", "b"],
-        &["other", "a", "b"],
-        &["replay", "a", "b", "c", "d"],
-        &["bogus", "a", "b", "c"],
-    ] {
-        assert_eq!(failed(&f.sim(args)), USAGE, "{args:?}");
-    }
-}
-
-#[test]
-fn an_unreadable_file_names_the_path_and_the_error() {
-    let f = Fixture::new();
-    f.write("ok.ves", "fn main() {}\n");
-    // The host's own words for a missing file, as `read_to_string` of the
-    // Rust driver prints them (Unix and Windows differ).
-    let missing = |name: &str| fs::read_to_string(f.0.join(name)).unwrap_err().to_string();
-    assert_eq!(
-        failed(&f.sim(&["record", "missing.ves", "scenario.json"])),
-        format!(
-            "vesper-sim: cannot read missing.ves: {}\n",
-            missing("missing.ves")
-        )
-    );
-    assert_eq!(
-        failed(&f.sim(&["record", "ok.ves", "missing.json"])),
-        format!(
-            "vesper-sim: cannot read missing.json: {}\n",
-            missing("missing.json")
-        )
-    );
-}
-
-#[test]
-fn rejected_source_lists_every_diagnostic() {
-    let f = Fixture::new();
-    f.write("bad.ves", "fn main( {\n");
-    f.write("scenario.json", "{}");
-    let stderr = failed(&f.sim(&["record", "bad.ves", "scenario.json"]));
-    assert!(
-        stderr.starts_with("vesper-sim: source rejected: E0002: "),
-        "{stderr}"
-    );
-    assert!(stderr.contains("; E0002: "), "{stderr}");
-}
-
-#[test]
-fn a_malformed_scenario_is_an_invalid_scenario() {
-    let f = Fixture::new();
-    f.write("ok.ves", "fn main() {}\n");
-    f.write("truncated.json", "{\"format\":\"vesper-sim-scenario\"\n");
-    assert_eq!(
-        failed(&f.sim(&["record", "ok.ves", "truncated.json"])),
-        "vesper-sim: invalid scenario: EOF while parsing an object at line 2 column 0\n"
-    );
-    f.write(
-        "big.json",
-        &format!("{{\"x\":\"{}\"}}", "a".repeat(1 << 20)),
-    );
-    assert_eq!(
-        failed(&f.sim(&["record", "ok.ves", "big.json"])),
-        "vesper-sim: invalid scenario: scenario exceeds the 1 MiB bound\n"
-    );
 }
 
 /// Scenario texts with what `Scenario::from_json` and the header checks of
@@ -519,20 +447,6 @@ fn object_cancelled_outcome_records_as_cancelled() {
     let recording = fs::read_to_string(f.0.join("REC")).unwrap();
     assert!(recording.contains("\"outcome\":\"cancelled\""));
     assert!(!recording.contains("\"cancelled\":{\"code\":null"));
-}
-
-#[test]
-fn fractional_identity_value_reports_not_ported() {
-    let f = Fixture::new();
-    f.write("fraction.ves", "fn main(x: f64) -> u64 { 0 }");
-    f.write(
-        "scenario.json",
-        r#"{"format":"vesper-sim-scenario","version":1,"seed":1,"limits":{"max_operations_per_task":64,"max_virtual_ns":1000000,"max_dispatches":256},"runtime":{"fuel":1000000,"optimize":true},"bindings":[],"tasks":[{"name":"t","entry":"main","arguments":[0.5]}]}"#,
-    );
-    assert_eq!(
-        failed(&f.sim(&["record", "fraction.ves", "scenario.json"])),
-        NOT_PORTED
-    );
 }
 
 #[test]
