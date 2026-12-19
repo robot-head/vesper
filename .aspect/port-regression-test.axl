@@ -61,6 +61,32 @@ def _mock_silicon(ctx, cwd, argv):
     _tests(ctx, [failed], [passed])
     return 101
 
+def _mock_ignis(ctx, cwd, argv):
+    suites = ["planner", "multi_backend", "lifecycle"]
+    if "--no-run" in argv:
+        suite = argv[argv.index("--test") + 1]
+        contains(suite, suites)
+        contains("--message-format=json-render-diagnostics", argv)
+        contains("vesper-port-divergent", argv)
+        mode = ctx.std.env.var("VESPER_TEST_ARTIFACT_MODE")
+        ctx.std.io.stdout.write("null\n")
+        topics = [(["bin"], suite), (["test"], "unrelated")]
+        if mode != "missing":
+            topics.append((["test"], suite))
+        if mode == "duplicate":
+            topics.append((["test"], suite))
+        for kind, name in topics:
+            ctx.std.io.stdout.write(json.encode({
+                "reason": "compiler-artifact", "executable": "/path with spaces/" + suite,
+                "target": {"kind": kind, "name": name},
+            }) + "\n")
+    elif "--test" in argv:
+        equal(argv[-4:], ["--test", "divergence", "--", "--nocapture"])
+        for suite in suites:
+            equal(ctx.std.env.var("VESPER_IGNIS_DIVERGENT_" + suite.upper()), "/path with spaces/" + suite)
+        ctx.std.fs.write(cwd + "/checked", "")
+    return 0
+
 def _mock_resonance(ctx, cwd, tool, argv):
     if tool == "cargo":
         if "vesper-port-divergent" not in argv:
@@ -120,7 +146,7 @@ def mock_port_regression(ctx, cwd, variant, tool, argv):
             ctx.std.io.stdout.write("unexpected prefix before warp_wan: transcript differs\n")
         return 101
     return {
-        "simpulse": _mock_simpulse, "silicon": _mock_silicon, "harness": _mock_harness,
+        "simpulse": _mock_simpulse, "silicon": _mock_silicon, "ignis": _mock_ignis, "harness": _mock_harness,
     }[variant](ctx, cwd, argv)
 
 def _ports(ctx, workspace, launcher):
@@ -163,6 +189,15 @@ def _ports(ctx, workspace, launcher):
     equal(result.stdout, "Detected divergent sim-session port (link)\n")
     contains("unexpected prefix before warp_wan:", result.stderr)
 
+    ignis = ["crate", "ignis", "check"]
+    marker = root + "/checked"
+    run("ignis", ignis, env = {"VESPER_TEST_ARTIFACT_MODE": ""})
+    equal(ctx.std.fs.exists(marker), True)
+    ctx.std.fs.remove_file(marker)
+    for mode, message in [("duplicate", "multiple executables"), ("missing", "every selected test suite")]:
+        contains(message, run("ignis", ignis, 1, {"VESPER_TEST_ARTIFACT_MODE": mode}).stderr)
+        equal(ctx.std.fs.exists(marker), False)
+
     audio = root + "/audio.log"
     for mode, status, calls in [("normal", 0, 3), ("no-findings", 0, 3), ("unexpected", 1, 1),
                                 ("crash", 1, 1), ("panic", 1, 1), ("bare-error", 1, 1),
@@ -179,13 +214,14 @@ def _ports(ctx, workspace, launcher):
 
 def _harness(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
-    for path in ["/scripts/port-harness-plan.json", "/scripts/port-abi-plan.json"]:
+    for path in ["/scripts/port-harness-plan.json", "/scripts/port-harness-sh7-plan.json", "/scripts/port-abi-plan.json"]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
     plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-plan.json"))
     for module in ["port-checks.axl", "port-special-checks.axl"]:
         ctx.std.fs.remove_file(root + "/.aspect/" + module)
     stubs = [_SUITE_STUB]
-    for shard in plan:
+    sh7_plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-sh7-plan.json"))
+    for shard in plan + [sh7_plan]:
         for suite in shard:
             _, crate, kind = suite["task"]
             name = (crate + "_" + kind).replace("-", "_")
@@ -245,6 +281,16 @@ def _harness(ctx, workspace, launcher):
     write_fixture(ctx, candidate, "candidate")
     sh7["VESPER_SH7_COMPILER"] = candidate
     contains("resonance test-port|" + candidate, run(sh7).stdout)
+    def with_candidate(output):
+        return [line.partition("|")[0] for line in output.splitlines() if "|" + candidate in line]
+
+    # The suites Bazel tests with the shipped compiler run only for the candidate.
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-prism vesper-ignis"
+    equal(with_candidate(run(sh7).stdout), ["prism test-port", "ignis check"])
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "all"
+    equal(with_candidate(run(sh7).stdout), [item for shard in plan for item in selected(shard)] + selected(sh7_plan))
+    contains("ignis check|" + candidate, run(sh7).stdout)
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-resonance"
     sh7["VESPER_PORT_COMPILER"] = candidate
     contains("distinct from the reference", run(sh7, 1).stderr)
 
