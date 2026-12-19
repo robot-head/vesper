@@ -7,6 +7,8 @@ mod support;
 
 const FILE: &str = "tests/fixtures/sim_fibers/cancel.ves";
 const SEED: &str = "42";
+/// What `vesper fuzz --mpk` says when the host has no protection keys.
+const NO_HARDWARE: &str = "hardware isolation unavailable";
 
 fn run(file: &str, options: &[&str]) -> (bool, String) {
     let output = support::vesper()
@@ -126,6 +128,49 @@ fn shared_accesses_and_successful_replay() {
     );
     let (ok, text) = run(file, &["--replay", "0,0,1,1,0"]);
     assert!(ok, "{text}");
+}
+
+#[test]
+fn live_native_shadow_is_strict_about_hardware_and_divergence() {
+    const SHADOW: &str = "tests/fixtures/sim_fibers/shadow.ves";
+    let check = |options: &[&str]| {
+        let out = support::vesper()
+            .args([
+                "fuzz",
+                SHADOW,
+                "--target",
+                "replacement",
+                "--execs",
+                "2",
+                "--mpk",
+            ])
+            .args(options)
+            .output()
+            .unwrap();
+        text(&out)
+    };
+    let (ok, text) = check(&[]);
+    assert!(
+        !ok && text.contains("--mpk requires --differential"),
+        "{text}"
+    );
+    let (ok, text) = check(&["--differential", "replacement"]);
+    assert!(
+        !ok && text.contains("--mpk requires distinct replacement and legacy functions"),
+        "{text}"
+    );
+    let (ok, text) = check(&["--differential", "legacy"]);
+    if text.contains(NO_HARDWARE) {
+        assert!(!ok, "{text}");
+        assert!(!text.contains("both sides ran"), "{text}");
+    } else {
+        assert!(
+            ok && text.contains("target coverage buffer write-protected"),
+            "{text}"
+        );
+        let (ok, text) = check(&["--differential", "divergent"]);
+        assert!(!ok && text.contains("divergence"), "{text}");
+    }
 }
 
 #[test]
