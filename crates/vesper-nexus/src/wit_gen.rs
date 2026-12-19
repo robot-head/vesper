@@ -1061,7 +1061,7 @@ impl Model {
             }
             let _ = writeln!(
                 out,
-                "linear struct {} {{\n    rep_idx: u32,\n    generation: u32\n}}",
+                "linear struct {} {{\n    rep_idx: u32,\n    generation: u32,\n}}",
                 upper_camel(&r.wit)
             );
         }
@@ -1773,7 +1773,7 @@ fn write_block(out: &mut String, body: &[String]) {
     }
     out.push('\n');
     out.push_str(&body.join(",\n"));
-    out.push_str("\n}\n");
+    out.push_str(",\n}\n");
 }
 
 fn push_comment(out: &mut String, indent: &str, line: &str) {
