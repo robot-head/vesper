@@ -342,7 +342,11 @@ fn main() -> u64 {
 #[test]
 fn tier1_receiverless_static_trait_functions_run() {
     assert_accepted("ch7_3_static_trait_fns", STATIC_TRAIT_FN_PROGRAM);
-    assert_run_prints("ch7_3_static_trait_fns_run", STATIC_TRAIT_FN_PROGRAM, EXPECTED_42);
+    assert_run_prints(
+        "ch7_3_static_trait_fns_run",
+        STATIC_TRAIT_FN_PROGRAM,
+        EXPECTED_42,
+    );
 }
 
 #[test]

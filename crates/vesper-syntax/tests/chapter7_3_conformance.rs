@@ -203,10 +203,16 @@ pub fn run_all() -> Uuid {
     assert_eq!(wire_trait.name, "WireCodec");
     assert_eq!(wire_trait.methods.len(), 3);
     assert_eq!(wire_trait.methods[FIRST_INDEX].name, "encode");
-    assert_eq!(wire_trait.methods[FIRST_INDEX].params[FIRST_INDEX].name, "self");
+    assert_eq!(
+        wire_trait.methods[FIRST_INDEX].params[FIRST_INDEX].name,
+        "self"
+    );
     assert_eq!(wire_trait.methods[SECOND_INDEX].name, "decode");
     assert_eq!(wire_trait.methods[SECOND_INDEX].params.len(), 1);
-    assert_eq!(wire_trait.methods[SECOND_INDEX].params[FIRST_INDEX].name, "w");
+    assert_eq!(
+        wire_trait.methods[SECOND_INDEX].params[FIRST_INDEX].name,
+        "w"
+    );
     assert_eq!(wire_trait.methods[THIRD_INDEX].name, "magic");
     assert!(wire_trait.methods[THIRD_INDEX].params.is_empty());
 }
