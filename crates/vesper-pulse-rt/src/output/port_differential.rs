@@ -3,7 +3,7 @@
 //! accept the same output, exit status and failure text on the same frames.
 use super::{Outputs, finish, reference};
 use crate::pulse::Completed;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
@@ -282,6 +282,45 @@ fn emit(rng: &mut Rng, value: &Value, noisy: bool, out: &mut String) {
     }
 }
 
+/// Rewrite nodes of a serialized descriptor into the other forms serde reads:
+/// a struct as a sequence of its fields, a unit variant under its own key as
+/// null. Each node changes with one chance in two, so the forms mix.
+fn other_forms(rng: &mut Rng, value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(|v| other_forms(rng, v)).collect()),
+        Value::String(name) if (name == "Bool" || name == "Unit") && rng.chance(2) => {
+            json!({ name.as_str(): null })
+        }
+        Value::Object(map) => {
+            let members: Vec<(String, Value)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), other_forms(rng, v)))
+                .collect();
+            let keys: Vec<&str> = members.iter().map(|(k, _)| k.as_str()).collect();
+            let field = |name: &str| {
+                members
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(Value::Null)
+            };
+            if rng.chance(2) {
+                if keys.len() == 2 && keys.contains(&"result") && keys.contains(&"failures") {
+                    return json!([field("result"), field("failures")]);
+                }
+                if keys.len() == 3 && keys.contains(&"name") && keys.contains(&"shape") {
+                    return json!([field("name"), field("offset"), field("shape")]);
+                }
+                if keys.len() == 2 && keys.contains(&"signed") && keys.contains(&"bits") {
+                    return json!([field("signed"), field("bits")]);
+                }
+            }
+            Value::Object(members.into_iter().collect())
+        }
+        other => other.clone(),
+    }
+}
+
 /// The ways a descriptor is written: as serde_json writes it, pretty, and
 /// shuffled with escapes and members of no meaning.
 fn renderings(rng: &mut Rng, outputs: &SessionOutputs) -> Vec<Vec<u8>> {
@@ -292,11 +331,17 @@ fn renderings(rng: &mut Rng, outputs: &SessionOutputs) -> Vec<Vec<u8>> {
     space(rng, &mut shuffled);
     let mut noisy = String::new();
     emit(rng, &value, true, &mut noisy);
+    let mut mixed = String::new();
+    let other = other_forms(rng, &value);
+    space(rng, &mut mixed);
+    emit(rng, &other, false, &mut mixed);
     vec![
         serde_json::to_vec(outputs).unwrap(),
         serde_json::to_vec_pretty(outputs).unwrap(),
         shuffled.into_bytes(),
         noisy.into_bytes(),
+        serde_json::to_vec(&other).unwrap(),
+        mixed.into_bytes(),
     ]
 }
 
@@ -459,22 +504,33 @@ fn port_refuses_at_the_rust_nesting_limit() {
     assert_eq!(tally.differences, 0);
 }
 
-/// Forms serde_json reads that the compiler never writes. The Vesper decoder
-/// declines them (see its module comment), so they are named here instead of
-/// being left to chance.
+/// Forms serde_json reads that the compiler never writes: a struct as a
+/// sequence, a unit variant as `{"Bool":null}`. The random renderings mix
+/// them in; these name the plain cases.
 #[test]
-fn port_declines_the_forms_no_producer_writes() {
+fn port_reads_the_forms_no_producer_writes() {
     for text in [
         &br#"{"result":null,"failures":[]}"#[..],
         br#"[null,[]]"#,
+        br#" [ null , [ ] ] "#,
         br#"{"result":["r",0,"Bool"],"failures":[]}"#,
         br#"{"result":{"name":"r","offset":0,"shape":{"Bool":null}},"failures":[]}"#,
+        br#"{"result":{"name":"r","offset":0,"shape":{"Unit":null}},"failures":[]}"#,
+        br#"{"result":["r",0,{"Integer":[true,32]}],"failures":[]}"#,
+        br#"{"result":["r",0,{"Integer":{"signed":true,"bits":32}}],"failures":[]}"#,
+        br#"[["r",0,{"Product":[["a",0,"Unit"]]}],[["f",8,{"Enum":[["V",[]]]}]]]"#,
+        // Refused by serde as well: too few, too many, wrong null.
+        br#"[null]"#,
+        br#"[null,[],1]"#,
+        br#"{"result":["r",0],"failures":[]}"#,
+        br#"{"result":["r",0,"Bool",1],"failures":[]}"#,
+        br#"{"result":{"name":"r","offset":0,"shape":{"Bool":1}},"failures":[]}"#,
+        br#"{"result":["r",0,{"Integer":[true]}],"failures":[]}"#,
+        br#"{"result":["r",0,{"Integer":[true,32,1]}],"failures":[]}"#,
     ] {
         let rust = reference::parse(text).is_ok();
         let port = Outputs::parse(text).is_ok();
-        let expected = text == br#"{"result":null,"failures":[]}"#;
-        assert_eq!(port, expected, "{}", String::from_utf8_lossy(text));
-        assert!(rust, "{}", String::from_utf8_lossy(text));
+        assert_eq!(port, rust, "{}", String::from_utf8_lossy(text));
     }
 }
 

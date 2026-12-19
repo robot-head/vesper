@@ -11,9 +11,9 @@
 //! The decoder follows the Rust build's serde_json reading (any key order,
 //! unknown keys ignored, duplicate known keys refused, the same escapes, the
 //! same 128-level nesting limit, UTF-8 checked where a string is read, not in
-//! a member it ignores). It declines the two forms
-//! of that reading no producer emits: a struct written as an array, and a
-//! unit variant written as `{"Bool":null}`.
+//! a member it ignores). It also reads the two forms no producer emits: a
+//! struct written as an array of its fields, and a unit variant written as
+//! `{"Bool":null}`.
 
 /// A slot with no entry: the descriptor's `result` is null.
 const NONE: u32 = 4294967295;
@@ -30,6 +30,7 @@ const WORD_BYTES: u64 = 8;
 const WORD_BITS: u64 = 64;
 const DECIMAL_RADIX: u64 = 10;
 const HEX_RADIX: u64 = 16;
+const HEX_DIGIT_BITS: u64 = 4;
 const HEX_DIGITS_PER_ESCAPE: u64 = 4;
 const ALL_BITS: u64 = 18446744073709551615;
 const U32_MAX: u64 = 4294967295;
@@ -753,6 +754,18 @@ fn read_name(in input: Slice[u8], inout c: Cursor, inout o: Outputs) -> Run eff 
 }
 
 fn parse_integer(in input: Slice[u8], inout c: Cursor, inout s: Slot) -> Unit eff [Fail[Refusal]] {
+    // serde also reads a struct variant from a sequence: [signed, bits].
+    if peek(in input, inout c) == ASCII_LBRACKET {
+        c.at = c.at +% 1;
+        enter(inout c);
+        s.signed = read_bool(in input, inout c);
+        expect(in input, inout c, ASCII_COMMA);
+        s.bits = read_u32(in input, inout c);
+        expect(in input, inout c, ASCII_RBRACKET);
+        leave(inout c);
+        s.shape = SHAPE_INTEGER;
+        return;
+    }
     expect(in input, inout c, ASCII_LBRACE);
     enter(inout c);
     let mut key = ChunkSeq::new[u8]();
@@ -873,6 +886,15 @@ fn parse_shape(
     expect(in input, inout c, ASCII_COLON);
     if same(in word.as_slice(), in VARIANT_INTEGER) {
         parse_integer(in input, inout c, inout s);
+    } else if same(in word.as_slice(), in VARIANT_BOOL) {
+        // serde reads a unit variant under a key as null.
+        peek(in input, inout c);
+        literal(in input, inout c, in LITERAL_NULL);
+        s.shape = SHAPE_BOOL;
+    } else if same(in word.as_slice(), in VARIANT_UNIT) {
+        peek(in input, inout c);
+        literal(in input, inout c, in LITERAL_NULL);
+        s.shape = SHAPE_UNIT;
     } else if same(in word.as_slice(), in VARIANT_PRODUCT) {
         let fields = parse_slots(in input, inout c, inout o);
         s.shape = SHAPE_PRODUCT;
@@ -891,9 +913,25 @@ fn parse_shape(
 }
 
 fn parse_slot(in input: Slice[u8], inout c: Cursor, inout o: Outputs) -> Slot eff [Fail[Refusal]] {
+    let mut s = blank_slot();
+    // serde also reads a struct from a sequence: [name, offset, shape].
+    if peek(in input, inout c) == ASCII_LBRACKET {
+        c.at = c.at +% 1;
+        enter(inout c);
+        peek(in input, inout c);
+        let name = read_name(in input, inout c, inout o);
+        s.name_at = name.first;
+        s.name_len = name.count;
+        expect(in input, inout c, ASCII_COMMA);
+        s.offset = read_u32(in input, inout c);
+        expect(in input, inout c, ASCII_COMMA);
+        parse_shape(in input, inout c, inout o, inout s);
+        expect(in input, inout c, ASCII_RBRACKET);
+        leave(inout c);
+        return s;
+    }
     expect(in input, inout c, ASCII_LBRACE);
     enter(inout c);
-    let mut s = blank_slot();
     let mut key = ChunkSeq::new[u8]();
     let mut started = false;
     let mut have_name = false;
@@ -935,6 +973,20 @@ fn parse_slot(in input: Slice[u8], inout c: Cursor, inout o: Outputs) -> Slot ef
     s
 }
 
+fn parse_result(
+    in input: Slice[u8],
+    inout c: Cursor,
+    inout o: Outputs
+) -> Unit eff [Fail[Refusal]] {
+    if peek(in input, inout c) == ASCII_LOWER_N {
+        literal(in input, inout c, in LITERAL_NULL);
+    } else {
+        let s = parse_slot(in input, inout c, inout o);
+        o.result = narrow32(o.slots.len());
+        o.slots.push(s);
+    }
+}
+
 fn parse_outputs(in input: Slice[u8]) -> Outputs eff [Fail[Refusal]] {
     let mut o = Outputs {
         names: ChunkSeq::new[u8](),
@@ -945,6 +997,23 @@ fn parse_outputs(in input: Slice[u8]) -> Outputs eff [Fail[Refusal]] {
         failures_count: 0,
     };
     let mut c = Cursor { at: 0, depth: 0 };
+    // serde also reads the descriptor from a sequence: [result, failures].
+    if peek(in input, inout c) == ASCII_LBRACKET {
+        c.at = c.at +% 1;
+        enter(inout c);
+        parse_result(in input, inout c, inout o);
+        expect(in input, inout c, ASCII_COMMA);
+        let failures = parse_slots(in input, inout c, inout o);
+        o.failures_first = failures.first;
+        o.failures_count = failures.count;
+        expect(in input, inout c, ASCII_RBRACKET);
+        leave(inout c);
+        skip_ws(in input, inout c);
+        if c.at < input.len() {
+            refuse(Reason::Trailing);
+        }
+        return o;
+    }
     expect(in input, inout c, ASCII_LBRACE);
     enter(inout c);
     let mut key = ChunkSeq::new[u8]();
@@ -960,13 +1029,7 @@ fn parse_outputs(in input: Slice[u8]) -> Outputs eff [Fail[Refusal]] {
                 refuse(Reason::Duplicate);
             }
             have_result = true;
-            if peek(in input, inout c) == ASCII_LOWER_N {
-                literal(in input, inout c, in LITERAL_NULL);
-            } else {
-                let s = parse_slot(in input, inout c, inout o);
-                o.result = narrow32(o.slots.len());
-                o.slots.push(s);
-            }
+            parse_result(in input, inout c, inout o);
         } else if same(in key.as_slice(), in KEY_FAILURES) {
             if have_failures {
                 refuse(Reason::Duplicate);
@@ -1037,7 +1100,7 @@ fn push_quoted(inout r#out: ChunkSeq[u8], in s: Slice[u8]) {
             r#out.push(ASCII_LOWER_U);
             r#out.push(ASCII_ZERO);
             r#out.push(ASCII_ZERO);
-            r#out.push(hex_digit(widen_u64(b) >> 4));
+            r#out.push(hex_digit(widen_u64(b) >> HEX_DIGIT_BITS));
             r#out.push(hex_digit(widen_u64(b) & (HEX_RADIX -% 1)));
         } else {
             r#out.push(b);
