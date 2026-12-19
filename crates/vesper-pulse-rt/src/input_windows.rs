@@ -5,7 +5,7 @@
 //! descriptors. A failure sets the thread's last error to the Win32 code, which
 //! the runner reads as an errno the way a libc call's is read.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::File,
     io::{self, Read},
     os::windows::fs::FileExt,
@@ -13,6 +13,8 @@ use std::{
 
 thread_local! {
     static FILES: RefCell<Vec<Option<File>>> = const { RefCell::new(Vec::new()) };
+    /// The number of the handle the runner last duplicated its input from.
+    static SOURCE: Cell<Option<i64>> = const { Cell::new(None) };
 }
 
 /// Failure return of every call here.
@@ -45,6 +47,17 @@ pub(crate) fn register(file: File) -> i64 {
         files.push(Some(file));
         (files.len() - 1) as i64
     })
+}
+
+/// Hold `file` as the handle the runner duplicates its input from, closing
+/// the one a previous session left: a thread holds one source at a time.
+pub(crate) fn register_source(file: File) -> i64 {
+    if let Some(previous) = SOURCE.with(Cell::take) {
+        pulse_rt_win_close(previous as i32);
+    }
+    let fd = register(file);
+    SOURCE.with(|s| s.set(Some(fd)));
+    fd
 }
 
 fn with_file<R>(fd: i32, call: impl FnOnce(&File) -> R) -> Option<R> {

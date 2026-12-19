@@ -293,7 +293,7 @@ fn fail(text: String) -> u64 {
 /// process's stdin, or -1 when a test gives the session no input.
 ///
 /// On Windows this registers a handle for `input_windows`' stand-ins, which
-/// number the handles they hold.
+/// number the handles they hold and keep one such source per thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn pulse_rt_input_fd() -> i64 {
     #[cfg(test)]
@@ -325,7 +325,7 @@ fn stdin_descriptor() -> i64 {
         .as_handle()
         .try_clone_to_owned()
         .map_or(NO_INPUT, |h| {
-            crate::input_windows::register(std::fs::File::from(h))
+            crate::input_windows::register_source(std::fs::File::from(h))
         })
 }
 
@@ -338,7 +338,7 @@ fn descriptor_of(file: &File) -> i64 {
 #[cfg(all(test, windows))]
 fn descriptor_of(file: &File) -> i64 {
     file.try_clone()
-        .map_or(NO_INPUT, crate::input_windows::register)
+        .map_or(NO_INPUT, crate::input_windows::register_source)
 }
 
 /// Make a session: check the driver preference, install `effects` parking
