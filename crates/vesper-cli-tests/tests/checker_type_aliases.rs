@@ -699,7 +699,6 @@ fn main() -> u64 { half(0) }",
     );
 }
 
-
 #[test]
 fn nonzero_u64_alias_and_typed_value_enum_in_type_position() {
     accepted_source(

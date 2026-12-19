@@ -193,9 +193,7 @@ fn a_shared_or_pattern_body_reports_each_diagnostic_once() {
 fn nested_or_pattern_products_have_a_budget() {
     let zeros = vec!["0"; 20].join(", ");
     let choices = vec!["0 | 1"; 20].join(", ");
-    let source = format!(
-        "fn main() -> u64 {{ match ({zeros}) {{ ({choices}) => 7, _ => 0 }} }}"
-    );
+    let source = format!("fn main() -> u64 {{ match ({zeros}) {{ ({choices}) => 7, _ => 0 }} }}");
     rejects(&source, "E0214");
 }
 
