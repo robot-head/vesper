@@ -29,5 +29,9 @@ Run them with `aspect acceptance test-wasm-probes` (`-- --only TEXT` selects by 
 - A **directory probe** has a `probe.txt` (the same lines without the slashes) and a workspace
   whose root package is `wrap/`, with its dependencies beside it.
 
+`aspect acceptance test-stage2-fixed-point` also uses the probes of `compiler-packages/`. It builds Stage 2 from the
+committed seed (stage A, then stage B with A when the seed is stale), checks that the last stage rebuilds itself byte
+for byte, and builds each of those probes with every stage of the chain, which must give the same bytes.
+
 An expected answer is the recorded behaviour of the program. Change one only when the compiler's
 behaviour changed on purpose.
