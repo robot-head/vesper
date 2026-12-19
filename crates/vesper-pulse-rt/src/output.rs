@@ -1,13 +1,12 @@
 //! What a session reports when it ends: the output descriptor the compiler
 //! emits next to `main`, and the result or failure payload it describes. Both
 //! are read and rendered in Vesper (`vesper/src/lib.ves`, #8316). The Rust
-//! renderer they replace is the differential reference under `cfg(test)`.
+//! renderer they replace is the differential reference. This module is only
+//! built for tests: it holds the Rust reference run.
 use crate::{port::vesper as port, pulse::Completed};
 use std::io::Write;
 
-#[cfg(test)]
-mod port_differential;
-#[cfg(test)]
+pub(crate) mod port_differential;
 mod reference;
 
 /// A descriptor Vesper accepted.
@@ -31,7 +30,8 @@ impl Outputs {
     }
 
     /// Whether the session declares failure types, and so needs the fallible
-    /// scheduler.
+    /// scheduler. (The Vesper runner reads this from the descriptor itself; only the Rust
+    /// reference run asks.)
     pub(crate) fn has_failures(&self) -> bool {
         self.failures != 0
     }
@@ -45,10 +45,7 @@ pub(crate) fn finish(
     outputs: Option<&Outputs>,
     out: &mut impl Write,
 ) -> Result<i32, String> {
-    let (descriptor, has_descriptor) = match outputs {
-        Some(outputs) => (outputs.bytes.as_slice(), true),
-        None => (&[][..], false),
-    };
+    let (descriptor, has_descriptor) = bytes(outputs);
     let finished = port::session_finish(
         descriptor,
         has_descriptor,
@@ -56,6 +53,17 @@ pub(crate) fn finish(
         done.result,
         &done.data,
     );
+    report(&finished, out)
+}
+
+fn bytes(outputs: Option<&Outputs>) -> (&[u8], bool) {
+    match outputs {
+        Some(outputs) => (outputs.bytes.as_slice(), true),
+        None => (&[][..], false),
+    }
+}
+
+fn report(finished: &port::Finished, out: &mut impl Write) -> Result<i32, String> {
     let view = finished.as_ref();
     let error = view.error();
     if !error.is_empty() {
