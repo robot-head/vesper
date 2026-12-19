@@ -536,3 +536,54 @@ fn port_waits_for_a_nonblocking_input_like_the_rust_runner() {
     // The first read waited and got the producer's bytes.
     assert_eq!(seen[1].1.first().map(|r| r.1), Some(5));
 }
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn eventfd(initval: u32, flags: i32) -> i32;
+}
+
+/// A descriptor that can seek but cannot be read at an offset (an eventfd) is
+/// read in order by both runners: only a regular file is read positionally.
+#[cfg(target_os = "linux")]
+#[test]
+fn port_reads_a_seekable_non_file_in_order_like_the_rust_runner() {
+    use std::os::fd::FromRawFd;
+    const COUNTER: u32 = 5;
+    const COUNTER_BYTES: u64 = 8;
+    let script = Script {
+        ops: vec![Op::Read {
+            len: COUNTER_BYTES,
+            dest: 0,
+        }],
+        status: exit::COMPLETE,
+        result: 1,
+    };
+    let mut seen = Vec::new();
+    for run in [reference as Runner, port as Runner] {
+        // SAFETY: `eventfd` returns a new descriptor this test owns.
+        let fd = unsafe { eventfd(COUNTER, 0) };
+        assert!(fd >= 0, "an eventfd");
+        // SAFETY: by the line above.
+        let file = unsafe { File::from_raw_fd(fd) };
+        SCRIPT.with(|s| *s.borrow_mut() = Some(script.clone()));
+        LOG.with(|log| log.borrow_mut().clear());
+        let mut line = Vec::new();
+        // SAFETY: `scripted` follows the fiber ABI.
+        let ending = unsafe {
+            run(
+                scripted,
+                MAX_FRAME_BYTES as u32,
+                1,
+                None,
+                Some(file),
+                &mut line,
+            )
+        };
+        seen.push((
+            ending.map_err(without_fiber_id),
+            LOG.with(|l| l.borrow().clone()),
+        ));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[1].1.first().map(|r| r.1), Some(COUNTER_BYTES));
+}
