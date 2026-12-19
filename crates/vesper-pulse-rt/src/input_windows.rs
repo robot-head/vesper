@@ -40,10 +40,15 @@ fn fail_io(e: &io::Error) -> i64 {
     fail(e.raw_os_error().map_or(INVALID_HANDLE, |c| c as u32))
 }
 
-/// Hold `file` and return its number.
+/// Hold `file` and return its number: the lowest vacant slot, so a thread that
+/// runs many sessions keeps a small table.
 pub(crate) fn register(file: File) -> i64 {
     FILES.with(|f| {
         let mut files = f.borrow_mut();
+        if let Some(i) = files.iter().position(Option::is_none) {
+            files[i] = Some(file);
+            return i as i64;
+        }
         files.push(Some(file));
         (files.len() - 1) as i64
     })
@@ -66,6 +71,19 @@ fn with_file<R>(fd: i32, call: impl FnOnce(&File) -> R) -> Option<R> {
             .ok()
             .and_then(|i| f.borrow().get(i).and_then(Option::as_ref).map(call))
     })
+}
+
+/// The `len` bytes at `ptr`. An empty native sequence has a null pointer,
+/// which a slice may not have even when empty.
+///
+/// # Safety
+/// `ptr` holds `len` writable bytes when `len` is not 0.
+unsafe fn writable<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
+    // SAFETY: by the contract above.
+    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
 }
 
 /// `fcntl(fd, F_DUPFD_CLOEXEC, 0)`: a second number for the same handle.
@@ -97,7 +115,7 @@ pub extern "C" fn pulse_rt_win_close(fd: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pulse_rt_win_read(fd: i32, buf: *mut u8, len: usize) -> i64 {
     // SAFETY: by the contract above.
-    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let buf = unsafe { writable(buf, len) };
     match with_file(fd, |f| (&*f).read(buf)) {
         Some(Ok(n)) => n as i64,
         Some(Err(e)) => fail_io(&e),
@@ -110,7 +128,7 @@ pub unsafe extern "C" fn pulse_rt_win_read(fd: i32, buf: *mut u8, len: usize) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pulse_rt_win_pread(fd: i32, buf: *mut u8, len: usize, offset: i64) -> i64 {
     // SAFETY: by the contract above.
-    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let buf = unsafe { writable(buf, len) };
     match with_file(fd, |f| f.seek_read(buf, offset as u64)) {
         Some(Ok(n)) => n as i64,
         Some(Err(e)) => fail_io(&e),
