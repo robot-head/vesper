@@ -10,10 +10,11 @@ use crate::{
     output,
     output::port_differential::{Rng, outputs},
     pulse,
-    session_api::{CAPTURE, Capture},
+    session_api::{CAPTURE, Capture, DRIVER_OVERRIDE},
 };
 use std::{
     cell::RefCell,
+    ffi::OsString,
     fs::File,
     io::{self, Write},
     rc::Rc,
@@ -586,4 +587,100 @@ fn port_reads_a_seekable_non_file_in_order_like_the_rust_runner() {
     }
     assert_eq!(seen[0], seen[1]);
     assert_eq!(seen[1].1.first().map(|r| r.1), Some(COUNTER_BYTES));
+}
+
+/// What the replaced runner did with `VESPER_PULSE_DRIVER`: the error text of
+/// opening the driver it named, or none when one started.
+fn reference_driver_error(value: Option<&OsString>) -> Option<String> {
+    use vesper_pulse::select::{Preference, SelectError, open};
+    let preference = match value.cloned().map(OsString::into_string) {
+        None => Ok(Preference::Auto),
+        Some(Ok(text)) => Preference::parse(&text),
+        Some(Err(raw)) => Err(SelectError::UnknownDriver(
+            raw.to_string_lossy().into_owned(),
+        )),
+    };
+    preference
+        .and_then(|p| open::<()>(DRIVER_ENTRIES, p).map(drop))
+        .err()
+        .map(|e| e.to_string())
+}
+
+fn driver_values() -> Vec<Option<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut values: Vec<Option<OsString>> = vec![None];
+    for text in [
+        "",
+        "  ",
+        "auto",
+        " AUTO ",
+        "Auto\t",
+        "epoll",
+        " EPOLL\t",
+        "ePoLl",
+        "io_uring",
+        "IO_URING",
+        "io-uring",
+        "URING",
+        "uring ",
+        "kqueue",
+        "KQueue",
+        "iocp",
+        "IOCP",
+        "bogus",
+        "poll(2)",
+        "e\"poll",
+        "back\\slash",
+        "ep\nol",
+        "\u{a0}epoll\u{a0}",
+        "\u{2003}auto\u{2003}",
+        "\u{200b}",
+        "\u{e9}poll",
+        "\u{1f642}",
+        "epol",
+        "epoll2",
+        "io uring",
+        "auto auto",
+    ] {
+        values.push(Some(OsString::from(text)));
+    }
+    values.push(Some(OsString::from_vec(vec![0x66, 0xff, 0x6f])));
+    values.push(Some(OsString::from_vec(vec![0xff])));
+    values.push(Some(OsString::from_vec(b" epoll\xff".to_vec())));
+    values.push(Some(OsString::from("x".repeat(5000))));
+    values
+}
+
+/// `VESPER_PULSE_DRIVER` checked by the Vesper runner (the real entry
+/// point) against the open the Rust runner did: the same refusal text, or
+/// the session runs.
+#[test]
+fn port_checks_the_driver_variable_like_the_rust_runner() {
+    let script = Script {
+        ops: vec![Op::Yield],
+        status: exit::COMPLETE,
+        result: 1,
+    };
+    let mut refused = 0;
+    let mut cases = 0u64;
+    for value in driver_values() {
+        SCRIPT.with(|s| *s.borrow_mut() = Some(script.clone()));
+        LOG.with(|log| log.borrow_mut().clear());
+        DRIVER_OVERRIDE.with(|o| *o.borrow_mut() = Some(value.clone()));
+        let mut line = Vec::new();
+        // SAFETY: `scripted` follows the fiber ABI.
+        let ran = unsafe { port(scripted, MAX_FRAME_BYTES as u32, 1, None, None, &mut line) };
+        DRIVER_OVERRIDE.with(|o| *o.borrow_mut() = None);
+        match reference_driver_error(value.as_ref()) {
+            Some(expected) => {
+                refused += 1;
+                assert_eq!(ran.as_ref().err(), Some(&expected), "{value:?}");
+            }
+            None => assert!(ran.is_ok(), "{value:?}: {ran:?}"),
+        }
+        cases += 1;
+    }
+    assert!(refused > 10, "most values are refused");
+    // `aspect ci flip-gate` reads exactly this four-word line.
+    println!("flip-gate differential differences=0 cases={cases}");
 }
