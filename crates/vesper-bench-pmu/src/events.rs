@@ -796,13 +796,15 @@ mod tests {
         ];
         let host = host_core_pmus();
         let devices: Vec<&dyn PmuDevice> = host.iter().map(|d| d as &dyn PmuDevice).collect();
+        let mut comparisons = 0;
         for event in HardwareEvent::ALL {
-            let check = |input: &[&dyn PmuDevice]| {
+            let mut check = |input: &[&dyn PmuDevice]| {
                 assert_eq!(
                     resolve_event_vesper(event, input),
                     resolve_event(event, input),
                     "{event:?}"
                 );
+                comparisons += 1;
             };
             check(&[]);
             check(&devices);
@@ -813,6 +815,91 @@ mod tests {
                 }
             }
         }
+        println!("flip-gate differential differences=0 cases={comparisons}");
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn ordered_device_resolution_preserves_reads_and_format_limits() {
+        use std::cell::RefCell;
+
+        // An implementation can return the same encoding while incorrectly
+        // probing another alias or reading files after a malformed format.
+        struct Recording<'a> {
+            reads: &'a RefCell<Vec<(&'static str, String)>>,
+            name: &'static str,
+            alias: &'static str,
+            value: &'a str,
+            format_index: usize,
+        }
+        impl Recording<'_> {
+            fn record(&self, path: &str) {
+                self.reads.borrow_mut().push((self.name, path.to_owned()));
+            }
+        }
+        impl PmuDevice for Recording<'_> {
+            fn name(&self) -> &str {
+                self.record("name");
+                self.name
+            }
+            fn type_id(&self) -> Option<u32> {
+                self.record("type");
+                Some(4)
+            }
+            fn event(&self, alias: &str) -> Option<String> {
+                self.record(&format!("events/{alias}"));
+                (alias == self.alias).then(|| self.value.to_owned())
+            }
+            fn format_terms(&self) -> Vec<String> {
+                self.record("format");
+                let mut terms = vec!["missing".to_owned(); MAX_FORMAT_TERMS + 1];
+                terms[self.format_index] = "event".into();
+                terms
+            }
+            fn format(&self, term: &str) -> Option<String> {
+                self.record(&format!("format/{term}"));
+                (term == "event").then(|| "config:0-7".into())
+            }
+        }
+
+        let mut comparisons = 0;
+        let reads = RefCell::new(Vec::new());
+        for index in [0, MAX_FORMAT_TERMS - 1, MAX_FORMAT_TERMS] {
+            for alias in [
+                "slots",
+                "stall_slot",
+                "stall_slot_backend",
+                "ase_spec",
+                "sve_inst_spec",
+            ] {
+                for value in ["event=0", "event=0xff", "event=256", "unknown", "event=+"] {
+                    let device = Recording {
+                        reads: &reads,
+                        name: "first",
+                        alias,
+                        value,
+                        format_index: index,
+                    };
+                    let fallback = Recording {
+                        name: "second",
+                        alias: "slots",
+                        value: "event=42",
+                        format_index: 0,
+                        ..device
+                    };
+                    let devices: &[&dyn PmuDevice] = &[&device, &fallback];
+                    for event in HardwareEvent::ALL {
+                        let expected = resolve_event(event, devices);
+                        let order = reads.take();
+                        let actual = resolve_event_vesper(event, devices);
+                        assert_eq!(actual, expected, "{event:?} {alias} {value} at {index}");
+                        assert_eq!(reads.take(), order, "{event:?} {alias} {value} at {index}");
+                        comparisons += 1;
+                    }
+                }
+            }
+        }
+        println!("flip-gate differential differences=0 cases={comparisons}");
     }
 
     #[cfg(vesper_port)]
@@ -964,7 +1051,7 @@ mod tests {
     #[ignore = "manual release timing for the opt-in resolver"]
     fn abba_sysfs_resolution() {
         use std::hint::black_box;
-        const ROUNDS: usize = 9;
+        const ROUNDS: usize = 30;
         const LOOKUPS: usize = 4096;
         type Resolver = fn(HardwareEvent, &[&dyn PmuDevice]) -> Result<EventEncoding, Unavailable>;
         let cases: [(HardwareEvent, &dyn PmuDevice); 3] = [
@@ -981,16 +1068,21 @@ mod tests {
                 for _ in 0..LOOKUPS {
                     black_box(resolve(black_box(event), black_box(&devices)).unwrap());
                 }
-                start.elapsed().as_secs_f64()
+                start.elapsed().as_nanos()
             };
             let mut ratios = [0.0; ROUNDS];
+            let mut pairs = Vec::with_capacity(ROUNDS);
             for ratio in &mut ratios {
                 let a = time(resolve_event);
                 let b = time(resolve_event_vesper);
                 let b2 = time(resolve_event_vesper);
                 let a2 = time(resolve_event);
-                *ratio = (b + b2) / (a + a2);
+                let rust = a + a2;
+                let vesper = b + b2;
+                pairs.push(format!("{rust}:{vesper}"));
+                *ratio = vesper as f64 / rust as f64;
             }
+            println!("flip-gate pairs {} {}", event.name(), pairs.join(" "));
             ratios.sort_by(f64::total_cmp);
             eprintln!(
                 "{event:?} Vesper/default median {:.3}x {ratios:?}",
