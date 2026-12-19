@@ -409,6 +409,8 @@ unsafe extern "C" {
     fn vesper_simpulse_kernel_new(result: *mut u64, seed: i64) -> i64;
     fn vesper_simpulse_kernel_next_task(result: *mut u64, k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_now_ns(k: *mut u64) -> i64;
+    fn vesper_simpulse_kernel_out_at(result: *mut u64, k: *mut u64, i: i64) -> i64;
+    fn vesper_simpulse_kernel_out_len(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_park_io(result: *mut u64, k: *mut u64, task: i64, own: i64) -> i64;
     fn vesper_simpulse_kernel_pending_count(k: *mut u64) -> i64;
     fn vesper_simpulse_kernel_replay(result: *mut u64, seed: i64, events: *mut u64) -> i64;
@@ -518,6 +520,27 @@ pub fn kernel_now_ns(k: &Kernel) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_simpulse_kernel_now_ns(arg_k.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `kernel_out_at` of the Vesper library `simpulse` (`vesper_simpulse_kernel_out_at`).
+pub fn kernel_out_at(k: &Kernel, i: u64) -> Ev {
+    let mut result = [0u64; 7];
+    let mut arg_k = k.words;
+    // SAFETY: `vesper_simpulse_kernel_out_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_out_at(result.as_mut_ptr(), arg_k.as_mut_ptr(), i as i64) };
+    <Ev as Abi>::get(&result[0..])
+}
+
+/// Calls `kernel_out_len` of the Vesper library `simpulse` (`vesper_simpulse_kernel_out_len`).
+pub fn kernel_out_len(k: &Kernel) -> u64 {
+    let mut arg_k = k.words;
+    // SAFETY: `vesper_simpulse_kernel_out_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simpulse_kernel_out_len(arg_k.as_mut_ptr()) };
     raw as u64
 }
 
@@ -726,6 +749,16 @@ impl Kernel {
     /// `kernel_now_ns` (`vesper_simpulse_kernel_now_ns`).
     pub fn now_ns(&self) -> u64 {
         kernel_now_ns(self)
+    }
+
+    /// `kernel_out_at` (`vesper_simpulse_kernel_out_at`).
+    pub fn out_at(&self, i: u64) -> Ev {
+        kernel_out_at(self, i)
+    }
+
+    /// `kernel_out_len` (`vesper_simpulse_kernel_out_len`).
+    pub fn out_len(&self) -> u64 {
+        kernel_out_len(self)
     }
 
     /// `kernel_park_io` (`vesper_simpulse_kernel_park_io`).
