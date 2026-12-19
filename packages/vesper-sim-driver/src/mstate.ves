@@ -144,6 +144,25 @@ const FAIL_APPEND: u64 = 0;
 const FAIL_FLUSH: u64 = 1;
 const FAIL_SEND: u64 = 2;
 const FAILURE_RULE_WORDS: u64 = 4;
+
+// The packed records of the model: (endpoint, process) pairs, (from, to,
+// delay) link delays, (network, endpoint, process) owners and (max in flight,
+// max inbox, max message bytes) network limits.
+const OWNER_PAIR_WORDS: u64 = 2;
+const OWNER_PAIR_ENDPOINT: u64 = 0;
+const OWNER_PAIR_PROCESS: u64 = 1;
+const DELAY_WORDS: u64 = 3;
+const DELAY_FROM: u64 = 0;
+const DELAY_TO: u64 = 1;
+const DELAY_VALUE: u64 = 2;
+const OWNER_WORDS: u64 = 3;
+const OWNER_NET: u64 = 0;
+const OWNER_ENDPOINT: u64 = 1;
+const OWNER_PROCESS: u64 = 2;
+const NET_LIMIT_WORDS: u64 = 3;
+const NET_LIMIT_IN_FLIGHT: u64 = 0;
+const NET_LIMIT_INBOX: u64 = 1;
+const NET_LIMIT_BYTES: u64 = 2;
 const NAME_APPEND: Str = "append";
 const NAME_FLUSH: Str = "flush";
 const NAME_SEND: Str = "send";
@@ -609,13 +628,14 @@ fn log_box_new(max_records: u64, max_bytes: u64, max_record_bytes: u64) -> LogBo
 // Insert `delay` triples ascending by (from, to); a later entry for the
 // same pair replaces the earlier one, as the map the Rust session builds.
 fn put_delay(inout delays: ChunkSeq[u64], from: u64, to: u64, delay: u64) {
-    let count = delays.len() / 3;
+    let count = delays.len() / DELAY_WORDS;
     let mut at = count;
     for i in 0..count {
-        let f = word(in delays.as_slice(), i *% 3);
-        let t = word(in delays.as_slice(), (i *% 3) +% 1);
+        let base = i *% DELAY_WORDS;
+        let f = word(in delays.as_slice(), base +% DELAY_FROM);
+        let t = word(in delays.as_slice(), base +% DELAY_TO);
         if f == from && t == to {
-            let _ = delays.try_set((i *% 3) +% 2, delay);
+            let _ = delays.try_set(base +% DELAY_VALUE, delay);
             return;
         }
         if at == count && (f > from || (f == from && t > to)) {
@@ -624,30 +644,34 @@ fn put_delay(inout delays: ChunkSeq[u64], from: u64, to: u64, delay: u64) {
     }
     let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..at {
-        next.push(word(in delays.as_slice(), i *% 3));
-        next.push(word(in delays.as_slice(), (i *% 3) +% 1));
-        next.push(word(in delays.as_slice(), (i *% 3) +% 2));
+        copy_record(inout next, in delays.as_slice(), i *% DELAY_WORDS, DELAY_WORDS);
     }
     next.push(from);
     next.push(to);
     next.push(delay);
     for i in at..count {
-        next.push(word(in delays.as_slice(), i *% 3));
-        next.push(word(in delays.as_slice(), (i *% 3) +% 1));
-        next.push(word(in delays.as_slice(), (i *% 3) +% 2));
+        copy_record(inout next, in delays.as_slice(), i *% DELAY_WORDS, DELAY_WORDS);
     }
     delays = next;
+}
+
+// Append the `width` words of `column` that start at `from`.
+fn copy_record(inout next: ChunkSeq[u64], in column: Slice[u64], from: u64, width: u64) {
+    for k in 0..width {
+        next.push(word(in column, from +% k));
+    }
 }
 
 // Insert (endpoint, process) ascending by endpoint; a later process owns
 // an endpoint two of them name.
 fn put_owner(inout pairs: ChunkSeq[u64], endpoint: u64, process: u64) {
-    let count = pairs.len() / 2;
+    let count = pairs.len() / OWNER_PAIR_WORDS;
     let mut at = count;
     for i in 0..count {
-        let e = word(in pairs.as_slice(), i *% 2);
+        let base = i *% OWNER_PAIR_WORDS;
+        let e = word(in pairs.as_slice(), base +% OWNER_PAIR_ENDPOINT);
         if e == endpoint {
-            let _ = pairs.try_set((i *% 2) +% 1, process);
+            let _ = pairs.try_set(base +% OWNER_PAIR_PROCESS, process);
             return;
         }
         if at == count && e > endpoint {
@@ -656,14 +680,12 @@ fn put_owner(inout pairs: ChunkSeq[u64], endpoint: u64, process: u64) {
     }
     let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..at {
-        next.push(word(in pairs.as_slice(), i *% 2));
-        next.push(word(in pairs.as_slice(), (i *% 2) +% 1));
+        copy_record(inout next, in pairs.as_slice(), i *% OWNER_PAIR_WORDS, OWNER_PAIR_WORDS);
     }
     next.push(endpoint);
     next.push(process);
     for i in at..count {
-        next.push(word(in pairs.as_slice(), i *% 2));
-        next.push(word(in pairs.as_slice(), (i *% 2) +% 1));
+        copy_record(inout next, in pairs.as_slice(), i *% OWNER_PAIR_WORDS, OWNER_PAIR_WORDS);
     }
     pairs = next;
 }
@@ -736,11 +758,13 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
             }
         }
         let mut endpoints: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for i in 0..(pairs.len() / 2) {
-            endpoints.push(word(in pairs.as_slice(), i *% 2));
+        for i in 0..(pairs.len() / OWNER_PAIR_WORDS) {
+            let base = i *% OWNER_PAIR_WORDS;
+            let endpoint = word(in pairs.as_slice(), base +% OWNER_PAIR_ENDPOINT);
+            endpoints.push(endpoint);
             owners.push(n);
-            owners.push(word(in pairs.as_slice(), i *% 2));
-            owners.push(word(in pairs.as_slice(), (i *% 2) +% 1));
+            owners.push(endpoint);
+            owners.push(word(in pairs.as_slice(), base +% OWNER_PAIR_PROCESS));
         }
         let mut delays: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let links = sfield(in s, spec, in "links", POS_NET_LINKS);
@@ -879,12 +903,12 @@ fn put_net(inout m.{nets}: Model, i: u64, sink b: NetBox) {
 
 // The process that owns `endpoint` of network `net`.
 fn owner_of(in m: Model, net: u64, endpoint: u64) -> u64 {
-    for i in 0..(m.owners.len() / 3) {
-        let at = i *% 3;
-        if word(in m.owners.as_slice(), at) == net
-            && word(in m.owners.as_slice(), at +% 1) == endpoint
+    for i in 0..(m.owners.len() / OWNER_WORDS) {
+        let at = i *% OWNER_WORDS;
+        if word(in m.owners.as_slice(), at +% OWNER_NET) == net
+            && word(in m.owners.as_slice(), at +% OWNER_ENDPOINT) == endpoint
         {
-            return word(in m.owners.as_slice(), at +% 2);
+            return word(in m.owners.as_slice(), at +% OWNER_PROCESS);
         }
     }
     NONE
@@ -1329,7 +1353,10 @@ pub fn op_net_send(
             put_text(inout o.message, in "MessageTooLarge { bytes: ");
             put_decimal(inout o.message, bytes);
             put_text(inout o.message, in ", limit: ");
-            put_decimal(inout o.message, word(in m.net_limits.as_slice(), (net *% 3) +% 2));
+            put_decimal(
+                inout o.message,
+                word(in m.net_limits.as_slice(), (net *% NET_LIMIT_WORDS) +% NET_LIMIT_BYTES),
+            );
             put_text(inout o.message, in " }");
             return;
         },
@@ -1337,7 +1364,10 @@ pub fn op_net_send(
             put_net(inout m, net, sink b);
             begin_error(inout o, in name.as_slice(), STEP_BUDGET);
             put_text(inout o.message, in "InFlightFull { limit: ");
-            put_decimal(inout o.message, word(in m.net_limits.as_slice(), net *% 3));
+            put_decimal(
+                inout o.message,
+                word(in m.net_limits.as_slice(), (net *% NET_LIMIT_WORDS) +% NET_LIMIT_IN_FLIGHT),
+            );
             put_text(inout o.message, in " }");
             return;
         },
@@ -1347,7 +1377,10 @@ pub fn op_net_send(
             put_text(inout o.message, in "InboxFull { endpoint: ");
             put_decimal(inout o.message, to);
             put_text(inout o.message, in ", limit: ");
-            put_decimal(inout o.message, word(in m.net_limits.as_slice(), (net *% 3) +% 1));
+            put_decimal(
+                inout o.message,
+                word(in m.net_limits.as_slice(), (net *% NET_LIMIT_WORDS) +% NET_LIMIT_INBOX),
+            );
             put_text(inout o.message, in " }");
             return;
         },

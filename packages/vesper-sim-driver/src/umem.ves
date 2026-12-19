@@ -129,6 +129,8 @@ pub struct Umem {
     st_len: ChunkSeq[u64],
     st_flow: ChunkSeq[u64],
     st_dcid: ChunkSeq[u64],
+    // Whether the staged datagram's header parsed (a connection ID may be any u64).
+    st_has_dcid: ChunkSeq[bool],
     held_lease: ChunkSeq[u64],
     // The leases, in id order: a retired lease stays with `ls_alive` false.
     ls_id: ChunkSeq[u64],
@@ -143,6 +145,7 @@ pub struct Umem {
     ls_pto: ChunkSeq[u64],
     ls_flow: ChunkSeq[u64],
     ls_dcid: ChunkSeq[u64],
+    ls_has_dcid: ChunkSeq[bool],
     ls_acked: ChunkSeq[bool],
     ls_alive: ChunkSeq[bool],
     ls_owner: ChunkSeq[u64],
@@ -459,6 +462,7 @@ pub fn umem_new(
         st_len: ChunkSeq::new[u64](),
         st_flow: ChunkSeq::new[u64](),
         st_dcid: ChunkSeq::new[u64](),
+        st_has_dcid: ChunkSeq::new[bool](),
         held_lease: ChunkSeq::new[u64](),
         ls_id: ChunkSeq::new[u64](),
         ls_task: ChunkSeq::new[u64](),
@@ -472,6 +476,7 @@ pub fn umem_new(
         ls_pto: ChunkSeq::new[u64](),
         ls_flow: ChunkSeq::new[u64](),
         ls_dcid: ChunkSeq::new[u64](),
+        ls_has_dcid: ChunkSeq::new[bool](),
         ls_acked: ChunkSeq::new[bool](),
         ls_alive: ChunkSeq::new[bool](),
         ls_owner: ChunkSeq::new[u64](),
@@ -493,7 +498,8 @@ pub fn umem_new(
         u.dg_head.push(ChunkSeq::new[u8]());
         u.st_len.push(0);
         u.st_flow.push(NO_VALUE);
-        u.st_dcid.push(NO_VALUE);
+        u.st_dcid.push(0);
+        u.st_has_dcid.push(false);
         u.held_lease.push(0);
     }
     Option::Some(u)
@@ -785,15 +791,19 @@ pub fn umem_recycle(inout u: Umem, task: u64, frame: Frame, inout err: ChunkSeq[
     }
 }
 
-// The connection ID of the datagram in `chunk`, NO_VALUE for a header that
-// does not parse.
-fn origin_dcid(in u: Umem, chunk: u64) -> u64 {
+// The connection ID of the datagram in `chunk`, None for a header that does
+// not parse.
+fn origin_dcid(in u: Umem, chunk: u64) -> Option[u64] {
     match u.dg_head.try_get(chunk) {
         Option::Some(head) => {
             let (status, _, dcid, _) = parse_short_header(in head.as_slice());
-            if status == QUIC_OK { dcid } else { NO_VALUE }
+            if status == QUIC_OK {
+                Option::Some(dcid)
+            } else {
+                Option::None
+            }
         },
-        Option::None => NO_VALUE,
+        Option::None => Option::None,
     }
 }
 
@@ -842,7 +852,8 @@ pub fn umem_turn_around(
     set(inout u.fr_len, frame.chunk, tx_len);
     set(inout u.st_len, frame.chunk, tx_len);
     set(inout u.st_flow, frame.chunk, flow);
-    set(inout u.st_dcid, frame.chunk, dcid);
+    set(inout u.st_dcid, frame.chunk, dcid.unwrap_or(0));
+    set_flag(inout u.st_has_dcid, frame.chunk, dcid.is_some());
     ERR_NONE
 }
 
@@ -910,6 +921,7 @@ pub fn umem_submit(
     u.ls_pto.push(pto_at);
     u.ls_flow.push(at(in u.st_flow.as_slice(), frame.chunk));
     u.ls_dcid.push(at(in u.st_dcid.as_slice(), frame.chunk));
+    u.ls_has_dcid.push(flag(in u.st_has_dcid.as_slice(), frame.chunk));
     u.ls_acked.push(false);
     u.ls_alive.push(true);
     u.ls_owner.push(OWNER_PACED);
@@ -1156,6 +1168,7 @@ pub fn umem_on_ack(
         if !flag(in u.ls_alive.as_slice(), k)
             || !flag(in u.ls_launched.as_slice(), k)
             || flag(in u.ls_acked.as_slice(), k)
+            || !flag(in u.ls_has_dcid.as_slice(), k)
             || at(in u.ls_dcid.as_slice(), k) != dcid
         {
             continue;
