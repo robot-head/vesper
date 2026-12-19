@@ -29,6 +29,7 @@ use self::{
     GHOST_ARG_OPERATOR,
     GHOST_EXPR_OPERATOR,
     GHOST_LET_OPERATOR,
+    GHOST_TYPE_NAME,
     GHOST_DECL_NAME,
 };
 use @vesper-std/arena::idx_from_raw;
@@ -159,17 +160,83 @@ fn type_mentions_symbol(in a: Ast, id: u32, symbol: u32) -> bool {
     false
 }
 
+fn unwrap_ghost_param_type(in a: Ast, id: u32) -> (bool, u32) {
+    let ty = type_at(in a, id);
+    if ty.kind == TYPE_NAMED
+        && spells(in a, ty.a, in GHOST_TYPE_NAME)
+        && list_len(in a, ty.b) == 1
+    {
+        (true, list_at(in a, ty.b, 0))
+    } else {
+        (false, id)
+    }
+}
+
+fn is_direct_later_witness(
+    in a: Ast,
+    f_is_proof: bool,
+    call: ExprNode,
+    param: ParamNode,
+    clock: u32
+) -> bool {
+    if list_len(in a, call.c) != 1 {
+        return false;
+    }
+    let Option::Some(arg) = a.args.at(w(list_at(in a, call.c, 0))) else {
+        return false;
+    };
+    let mut arg_expr = expr_at(in a, arg.expr);
+    if arg_expr.kind == EX_UNARY && spells(in a, arg_expr.a, in GHOST_ARG_OPERATOR) {
+        arg_expr = expr_at(in a, arg_expr.b);
+    }
+    if arg_expr.kind != EX_NAME || arg_expr.a != param.name {
+        return false;
+    }
+    let (param_erased, inner_id) = unwrap_ghost_param_type(in a, param.ty);
+    if !f_is_proof && !param_erased {
+        return false;
+    }
+    let inner = type_at(in a, inner_id);
+    inner.kind == TYPE_NAMED
+        && spells(in a, inner.a, in LATER_TYPE_NAME)
+        && list_len(in a, inner.b) == 2
+        && type_name(in a, list_at(in a, inner.b, 0)) == clock
+        && !type_mentions_symbol(in a, list_at(in a, inner.b, 1), clock)
+}
+
+fn fn_is_proof_decl(in a: Ast, f: FnNode) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(w(u32_at(in a.m_bounds, i))) {
+            if b.owner == f.name {
+                if let Option::Some(tr) = a.trait_refs.at(w(b.trait_ref)) {
+                    if spells(in a, tr.name, in GHOST_DECL_NAME) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 // At `@0`, forcing `Later[k, T]` is sound iff `k: clock` is universally
-// quantified on `f` and absent from every ambient assumption in scope.
+// quantified on `f` and absent from every ambient assumption in scope
+// (other than a single consumed `@0` `Later[k, T]` witness parameter itself).
 fn fresh_ghost_clock(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> bool {
     if !clock_bound(in a, f.name, clock) {
         return false;
     }
+    let is_proof = fn_is_proof_decl(in a, f);
+    let mut witness_params: u64 = 0;
     for i in 0..list_len(in a, f.params) {
         let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) else {
             return false;
         };
         if type_mentions_symbol(in a, param.ty, clock) {
+            if witness_params == 0 && is_direct_later_witness(in a, is_proof, call, param, clock) {
+                witness_params = witness_params +% 1;
+                continue;
+            }
             return false;
         }
     }

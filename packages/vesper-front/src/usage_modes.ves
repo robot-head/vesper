@@ -2,7 +2,7 @@
 // comments, opaque sugar and script CLI ranges in their original positions.
 use self::{Diags, P};
 use self::diag::diags_new;
-use self::kinds::{k_affine, k_at, k_at_at, k_colon, k_copy, k_fn, k_linear, k_lower};
+use self::kinds::{k_affine, k_at, k_at_at, k_colon, k_copy, k_fn, k_linear, k_lower, k_plus};
 use self::lex::{
     lex_sugar_with_limits,
     max_diagnostics,
@@ -115,7 +115,8 @@ fn append(
     row.opaque = opaque_node(kind);
     if !stack.is_empty() {
         let depth = stack.len() -% 1;
-        let mut parent = stack.try_get(depth)
+        let mut parent = stack
+            .try_get(depth)
             .unwrap_or(OpenNode { kind: 0, last: NO_ENTRY, opaque: false });
         row.parent = parent.kind;
         row.opaque = row.opaque || parent.opaque;
@@ -224,8 +225,13 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
             && word_at(in bytes, mark.start, bound_len) == bound_word
         {
             let mode = entry(in rows.as_slice(), mark.next);
-            if usage(mode.kind) != NO_QUALIFIER {
+            if usage(mode.kind) != NO_QUALIFIER || mode.kind == NodeKind::GenericModeAxis {
                 erase(in bytes, mark, inout edits);
+            }
+        } else if mark.kind == NodeKind::TypeModeSpec {
+            let target = spec_target(in rows.as_slice(), mark);
+            if target.previous != NO_ENTRY || target.end != 0 {
+                lift_usage_from_spec(in bytes, in rows.as_slice(), i, mark, target, inout edits);
             }
         } else if mark.kind == widen_u32(k_at()) && mark.parent == NodeKind::TypeNode {
             let previous = entry(in rows.as_slice(), mark.previous);
@@ -260,6 +266,63 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
         }
     }
     edits
+}
+
+fn spec_target(in rows: Slice[Entry], spec: Entry) -> Entry {
+    let previous = entry(in rows, spec.previous);
+    if spec.parent == NodeKind::TypeNode && previous.kind == widen_u32(k_fn()) {
+        return previous;
+    }
+    let annotation = if previous.kind == NodeKind::ScriptCliRange {
+        entry(in rows, previous.previous)
+    } else {
+        previous
+    };
+    if annotation.kind == NodeKind::TypeNode {
+        let colon = entry(in rows, annotation.previous);
+        if colon.kind == widen_u32(k_colon()) && colon.previous != NO_ENTRY {
+            return entry(in rows, colon.previous);
+        }
+    }
+    ABSENT
+}
+
+fn lift_usage_from_spec(
+    in bytes: Slice[u8],
+    in rows: Slice[Entry],
+    spec_index: u64,
+    spec: Entry,
+    target: Entry,
+    inout edits: ChunkSeq[Edit],
+) {
+    let first_idx = spec_index +% 1;
+    let marker = entry(in rows, first_idx);
+    if marker.kind != widen_u32(k_at()) && marker.kind != widen_u32(k_at_at()) {
+        return;
+    }
+    let mut cur_idx = marker.next;
+    while cur_idx != NO_ENTRY {
+        let item = entry(in rows, cur_idx);
+        let qual = usage(item.kind);
+        if qual != NO_QUALIFIER {
+            edits.push(Edit { start: target.start, end: target.start, qualifier: qual });
+            let prev = entry(in rows, item.previous);
+            let next = entry(in rows, item.next);
+            if next.kind == widen_u32(k_plus()) && next.next != NO_ENTRY {
+                let after = entry(in rows, next.next);
+                edits.push(Edit { start: item.start, end: after.start, qualifier: NO_QUALIFIER });
+            } else if prev.kind == widen_u32(k_plus()) {
+                edits.push(Edit { start: prev.start, end: item.end, qualifier: NO_QUALIFIER });
+            } else {
+                move_usage(in bytes, marker, item, target, inout edits);
+                // Avoid duplicate leading insertion from move_usage.
+                edits.truncate(edits.len() -% 1);
+                let _ = spec;
+            }
+            return;
+        }
+        cur_idx = item.next;
+    }
 }
 
 const NO_EDIT: Edit = Edit { start: 0, end: 0, qualifier: NO_QUALIFIER };
