@@ -549,3 +549,213 @@ fn front_end_parses_under_wasmtime_and_vwasm() {
         let _ = std::fs::remove_dir_all(&pkg);
     });
 }
+
+/// file-system calls.
+struct Host {
+    wasi: wasmtime_wasi::WasiCtx,
+    table: wasmtime_wasi::ResourceTable,
+}
+
+impl wasmtime_wasi::WasiView for Host {
+    fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
+        wasmtime_wasi::WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+/// Calls the entry `main` of `component` in `store` and returns its `u64`.
+fn call_main(
+    store: &mut wasmtime::Store<Host>,
+    linker: &wasmtime::component::Linker<Host>,
+    component: &wasmtime::component::Component,
+) -> u64 {
+    use wasmtime::component::Val;
+    let instance = linker
+        .instantiate(&mut *store, component)
+        .expect("instantiate");
+    let iface = instance
+        .get_export_index(&mut *store, None, ENTRY_INTERFACE)
+        .expect("entry interface");
+    let main = instance
+        .get_export_index(&mut *store, Some(&iface), "main")
+        .expect("main");
+    let func = instance.get_func(&mut *store, main).expect("main func");
+    let mut results = [Val::U64(0)];
+    func.call(&mut *store, &[], &mut results)
+        .expect("call main");
+    match results[0] {
+        Val::U64(x) => x,
+        ref other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+/// `replace_path`, then a raw `vstd_fs_sync_dir` of its directory.
+const SYNC_MAIN: &str = r#"use @vesper-std/fs::{ IoError, replace_path };
+
+fn run_replace() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        replace_path(in "/work/out.bin".as_bytes(), in "ok".as_bytes());
+        0
+    } with {
+        return v => v,
+        raise(e, _k) => wrapping_add(1_000_000, widen_u64(e.kind)),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    let r = run_replace();
+    if r != 0 {
+        return r;
+    }
+    let mut err: u64 = 0;
+    let s = StdFs::vstd_fs_sync_dir(in "/work".as_bytes(), inout err);
+    if s != 0 {
+        return wrapping_add(2_000_000, err);
+    }
+    0
+}
+"#;
+
+/// [`SYNC_MAIN`]'s answer when `replace_path` fails: 1,000,000 plus the
+/// `IoError` kind.
+const REPLACE_FAILED: u64 = 1_000_000;
+/// [`SYNC_MAIN`]'s answer when `vstd_fs_sync_dir` fails: 2,000,000 plus its
+/// error word.
+const SYNC_DIR_FAILED: u64 = 2_000_000;
+/// Linux's EIO, the errno of the injected failure.
+const EIO: u64 = 5;
+
+#[test]
+fn sync_dir_invokes_descriptor_sync_and_propagates_errors() {
+    with_large_stack(sync_dir_checks);
+}
+
+fn sync_dir_checks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use wasmtime::component::{Component, Linker, Resource};
+    use wasmtime_wasi::filesystem::WasiFilesystemView;
+    use wasmtime_wasi::p2::bindings::sync::filesystem::types::{
+        Descriptor, DescriptorType, ErrorCode, Host as TypesHost, HostDescriptor,
+    };
+
+    let component_bytes = build_std("sync-observe", FS, SYNC_MAIN);
+    let base = fresh("sync-dir-observe");
+
+    let run_with_sync_hook = |fail_on_call: Option<usize>| -> (u64, usize, Vec<DescriptorType>) {
+        let mut c = wasmtime::Config::new();
+        c.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&c).expect("engine");
+        let component = Component::new(&engine, &component_bytes).expect("component");
+        let mut linker = Linker::<Host>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).expect("wasi");
+        linker.allow_shadowing(true);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let kinds_hook = Arc::clone(&kinds);
+        linker
+            .instance("wasi:filesystem/types@0.2.12")
+            .expect("filesystem types instance")
+            .func_wrap(
+                "[method]descriptor.sync",
+                move |mut caller: wasmtime::StoreContextMut<'_, Host>,
+                      (desc,): (Resource<Descriptor>,)|
+                      -> wasmtime::Result<(Result<(), ErrorCode>,)> {
+                    let n = calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut fs_view = WasiFilesystemView::filesystem(caller.data_mut());
+                    let kind = HostDescriptor::stat(&mut fs_view, Resource::new_borrow(desc.rep()))
+                        .expect("stat descriptor before sync")
+                        .type_;
+                    kinds_hook.lock().unwrap().push(kind);
+                    if fail_on_call == Some(n) {
+                        return Ok((Err(ErrorCode::Io),));
+                    }
+                    match HostDescriptor::sync(&mut fs_view, desc) {
+                        Ok(()) => Ok((Ok(()),)),
+                        Err(err) => {
+                            let code = TypesHost::convert_error_code(&mut fs_view, err)?;
+                            // Windows FlushFileBuffers denies directory handles with ERROR_ACCESS_DENIED.
+                            if cfg!(windows)
+                                && kind == DescriptorType::Directory
+                                && code == ErrorCode::Access
+                            {
+                                return Ok((Ok(()),));
+                            }
+                            Ok((Err(code),))
+                        }
+                    }
+                },
+            )
+            .expect("shadow descriptor.sync");
+
+        let mut b = wasmtime_wasi::WasiCtxBuilder::new();
+        b.preopened_dir(&base, "/work", wasmtime_wasi::FsPerms::ReadWrite)
+            .expect("preopen");
+        let mut store = wasmtime::Store::new(
+            &engine,
+            Host {
+                wasi: b.build(),
+                table: wasmtime_wasi::ResourceTable::new(),
+            },
+        );
+        let got = call_main(&mut store, &linker, &component);
+        let recorded = kinds.lock().unwrap().clone();
+        (got, calls.load(Ordering::SeqCst), recorded)
+    };
+
+    // Pass 1: replace_path syncs the temp file (call 1) and parent dir (call 2),
+    // then direct vstd_fs_sync_dir syncs `/work` (call 3).
+    let (ok_got, ok_calls, ok_kinds) = run_with_sync_hook(None);
+    assert_eq!(ok_got, 0);
+    assert_eq!(ok_calls, 3);
+    assert_eq!(
+        ok_kinds,
+        vec![
+            DescriptorType::RegularFile,
+            DescriptorType::Directory,
+            DescriptorType::Directory,
+        ]
+    );
+    assert_eq!(std::fs::read(base.join("out.bin")).unwrap(), b"ok");
+
+    // Pass 2: inject EIO on call 2 (replace_path's directory sync after file sync + rename)
+    // and verify replace_path surfaces IoError instead of acknowledging success.
+    let (dir_fail_got, dir_fail_calls, dir_fail_kinds) = run_with_sync_hook(Some(2));
+    assert_eq!(dir_fail_calls, 2);
+    assert_eq!(
+        dir_fail_kinds,
+        vec![DescriptorType::RegularFile, DescriptorType::Directory]
+    );
+    assert!(
+        (REPLACE_FAILED..SYNC_DIR_FAILED).contains(&dir_fail_got),
+        "expected Fail[IoError] from replace_path dir sync failure, got {dir_fail_got}"
+    );
+
+    // Pass 3: let replace_path succeed (calls 1..=2) and fail call 3 (direct
+    // StdFs::vstd_fs_sync_dir) with ErrorCode::Io; verify non-zero status and EIO errno (5).
+    let (raw_fail_got, raw_fail_calls, raw_fail_kinds) = run_with_sync_hook(Some(3));
+    assert_eq!(raw_fail_calls, 3);
+    assert_eq!(
+        raw_fail_kinds,
+        vec![
+            DescriptorType::RegularFile,
+            DescriptorType::Directory,
+            DescriptorType::Directory,
+        ]
+    );
+    assert!(
+        raw_fail_got >= SYNC_DIR_FAILED,
+        "expected vstd_fs_sync_dir failure, got {raw_fail_got}"
+    );
+    let err_word = raw_fail_got - SYNC_DIR_FAILED;
+    assert_eq!(
+        err_word >> 32,
+        EIO,
+        "expected Linux EIO (5), got err_word={err_word:#x}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
