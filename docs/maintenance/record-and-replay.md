@@ -148,8 +148,16 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   path, a kind letter, a decimal length and the content, ended by NUL bytes.
   Kind `t` is text and must equal the recording. Kind `b` is a binary (an
   object, an executable, an archive) and must begin with the recorded four
-  bytes and hold each recorded symbol-like string. Interfaces, lock files and
-  manifests are text.
+  bytes and hold each recorded name: the symbols and strings of the file, not
+  the compiler's version notes. Kind `x` is a file that must exist and whose
+  content is not kept (a built program). Interfaces, lock files and manifests
+  are text. A row with an `o` token, empty or not, also requires that no other
+  file in the scratch directory was created or changed, so a lock file that
+  must stay as it was, or must not appear, is checked.
+
+A run that did not exit by itself (a signal, a timeout) never matches a
+recorded status. A session whose steps are not consecutive from 1 fails the
+replay.
 
 A program that a build produced is recorded as a stub that runs the real
 program, so a test that builds an executable and runs it yields a session:

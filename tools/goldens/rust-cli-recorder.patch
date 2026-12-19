@@ -200,10 +200,10 @@ index 00000000..9132c692
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
 new file mode 100644
-index 00000000..36971afe
+index 00000000..cce646b4
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,728 @@
 +//! Command-line recorder (used only at the `rust-compiler-final` tag or a
 +//! checkout of main): a stand-in for the programs a cli test runs. One binary
 +//! plays three parts, chosen by its own file name:
@@ -271,11 +271,26 @@ index 00000000..36971afe
 +const EXEC_BITS: u32 = 0o111;
 +const KIND_TEXT: u8 = b't';
 +const KIND_BINARY: u8 = b'b';
++const KIND_ANY: u8 = b'x';
 +const HEAD_BYTES: usize = 4;
 +const NEEDLE_MIN: usize = 5;
 +const NEEDLE_MAX: usize = 48;
 +const NEEDLE_COUNT: usize = 96;
 +const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
++const ELF_CLASS_OFFSET: usize = 4;
++const ELF_CLASS_64: u8 = 2;
++const ELF_SECTION_TABLE_OFFSET: usize = 0x28;
++const ELF_SECTION_SIZE_OFFSET: usize = 0x3a;
++const ELF_SECTION_COUNT_OFFSET: usize = 0x3c;
++const ELF_SECTION_NAMES_OFFSET: usize = 0x3e;
++const SECTION_OFFSET: usize = 0x18;
++const SECTION_LENGTH: usize = 0x20;
++/// The sections whose strings are the program's own names.
++const NAME_SECTIONS: [&str; 4] = [".strtab", ".dynstr", ".rodata", ".rodata.str1.1"];
++const ARCHIVE_MAGIC: &[u8] = b"!<arch>\n";
++const ARCHIVE_HEADER: usize = 60;
++const ARCHIVE_SIZE_AT: usize = 48;
++const ARCHIVE_SIZE_LEN: usize = 10;
 +const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
 +const SIGNAL_ABORT: i32 = 6;
 +const SHARED_LIBRARY_SUFFIXES: [&str; 2] = [".so", ".dylib"];
@@ -466,10 +481,8 @@ index 00000000..36971afe
 +    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'@')
 +}
 +
-+/// The first bytes of a binary file, then the symbol-like strings in it
-+/// (sorted, no more than `NEEDLE_COUNT`, spread over the whole set).
-+fn fingerprint(data: &[u8]) -> Vec<u8> {
-+    let mut found = BTreeSet::new();
++/// The identifier-like names in `data` (a symbol table or a string table).
++fn names_in(data: &[u8], found: &mut BTreeSet<Vec<u8>>) {
 +    let mut at = 0;
 +    while at < data.len() {
 +        if is_symbol_byte(data[at]) {
@@ -477,12 +490,100 @@ index 00000000..36971afe
 +                .iter()
 +                .position(|b| !is_symbol_byte(*b))
 +                .map_or(data.len(), |n| at + n);
-+            if (NEEDLE_MIN..=NEEDLE_MAX).contains(&(end - at)) {
-+                found.insert(data[at..end].to_vec());
++            let name = &data[at..end];
++            if (NEEDLE_MIN..=NEEDLE_MAX).contains(&name.len())
++                && (name[0].is_ascii_alphabetic() || name[0] == b'_')
++            {
++                found.insert(name.to_vec());
 +            }
 +            at = end;
 +        } else {
 +            at += 1;
++        }
++    }
++}
++
++fn le_u16(data: &[u8], at: usize) -> Option<usize> {
++    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as usize)
++}
++
++fn le_u32(data: &[u8], at: usize) -> Option<usize> {
++    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
++}
++
++fn le_u64(data: &[u8], at: usize) -> Option<usize> {
++    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?) as usize)
++}
++
++/// The bytes of the sections of a 64-bit little-endian ELF file that hold the
++/// program's own names and strings; the compiler's version note, the debug
++/// sections and the code are left out.
++fn elf_name_sections(data: &[u8]) -> Option<Vec<&[u8]>> {
++    if data.get(..ELF_MAGIC.len())? != ELF_MAGIC || *data.get(ELF_CLASS_OFFSET)? != ELF_CLASS_64 {
++        return None;
++    }
++    let table = le_u64(data, ELF_SECTION_TABLE_OFFSET)?;
++    let size = le_u16(data, ELF_SECTION_SIZE_OFFSET)?;
++    let count = le_u16(data, ELF_SECTION_COUNT_OFFSET)?;
++    let names = le_u16(data, ELF_SECTION_NAMES_OFFSET)?;
++    let header = |i: usize| -> Option<(usize, usize, usize)> {
++        let at = table + i * size;
++        Some((
++            le_u32(data, at)?,
++            le_u64(data, at + SECTION_OFFSET)?,
++            le_u64(data, at + SECTION_LENGTH)?,
++        ))
++    };
++    let (_, names_at, names_len) = header(names)?;
++    let name_table = data.get(names_at..names_at.checked_add(names_len)?)?;
++    let mut parts = Vec::new();
++    for i in 0..count {
++        let (name, at, len) = header(i)?;
++        let label = name_table.get(name..)?;
++        let label = &label[..label.iter().position(|b| *b == 0)?];
++        if NAME_SECTIONS.iter().any(|s| s.as_bytes() == label) {
++            parts.push(data.get(at..at.checked_add(len)?)?);
++        }
++    }
++    Some(parts)
++}
++
++/// The symbol names of an archive's index (the first member, `/`).
++fn archive_names(data: &[u8], found: &mut BTreeSet<Vec<u8>>) -> bool {
++    if !data.starts_with(ARCHIVE_MAGIC) {
++        return false;
++    }
++    let member = ARCHIVE_MAGIC.len();
++    let Some(size) = data
++        .get(member + ARCHIVE_SIZE_AT..member + ARCHIVE_SIZE_AT + ARCHIVE_SIZE_LEN)
++        .and_then(|d| std::str::from_utf8(d).ok())
++        .and_then(|d| d.trim().parse::<usize>().ok())
++    else {
++        return true;
++    };
++    let body = member + ARCHIVE_HEADER;
++    let Some(index) = data.get(body..body + size) else {
++        return true;
++    };
++    if let Some(count) = index
++        .get(..4)
++        .map(|d| u32::from_be_bytes(d.try_into().unwrap()) as usize)
++        && let Some(names) = index.get(4 + count * 4..)
++    {
++        names_in(names, found);
++    }
++    true
++}
++
++/// The first bytes of a binary file, then the names the program defines or
++/// uses (sorted, no more than `NEEDLE_COUNT`, spread over the whole set). The
++/// compiler's version strings are not among them.
++fn fingerprint(data: &[u8]) -> Vec<u8> {
++    let mut found = BTreeSet::new();
++    if !archive_names(data, &mut found) {
++        match elf_name_sections(data) {
++            Some(parts) => parts.iter().for_each(|p| names_in(p, &mut found)),
++            None => names_in(data, &mut found),
 +        }
 +    }
 +    let all: Vec<_> = found.into_iter().collect();
@@ -560,7 +661,8 @@ index 00000000..36971afe
 +
 +    // The scratch directory.
 +    let mut roots: Vec<PathBuf> = Vec::new();
-+    let own = (!matches!(role, Role::Compiler)).then(|| exe.clone());
++    // Only a built program's own path names its scratch directory: a tool is installed elsewhere.
++    let own = matches!(role, Role::Stub).then(|| exe.clone());
 +    for candidate in args
 +        .iter()
 +        .map(PathBuf::from)
@@ -738,19 +840,29 @@ index 00000000..36971afe
 +                        .collect::<Vec<_>>(),
 +                )
 +            }) {
-+                let Some(data) = &e.data else { continue };
-+                if e.rel.ends_with(REAL_SUFFIX)
-+                    || e.awkward
-+                    || (e.executable && is_program(root.as_ref().unwrap(), e))
-+                {
++                // The real program behind a stub is the recorder's own file.
++                if e.rel.ends_with(REAL_SUFFIX) {
 +                    continue;
 +                }
++                let skipped = e.awkward || (e.executable && is_program(root.as_ref().unwrap(), e));
++                let data = match &e.data {
++                    Some(data) if !skipped => data,
++                    _ => {
++                        // The file changed, and its content is not kept.
++                        outputs.extend_from_slice(e.rel.as_bytes());
++                        outputs.extend_from_slice(&[0, KIND_ANY, 0]);
++                        outputs.extend_from_slice(b"0");
++                        outputs.push(0);
++                        continue;
++                    }
++                };
 +                let text = std::str::from_utf8(data).is_ok() && !data.contains(&0);
 +                let (kind, content) = if text {
 +                    if data.len() > TEXT_OUTPUT_LIMIT {
-+                        continue;
++                        (KIND_ANY, Vec::new())
++                    } else {
++                        (KIND_TEXT, norm(data))
 +                    }
-+                    (KIND_TEXT, norm(data))
 +                } else {
 +                    (KIND_BINARY, fingerprint(data))
 +                };
@@ -794,7 +906,8 @@ index 00000000..36971afe
 +                hex(&norm(&output.stdout)),
 +                hex(&norm(&output.stderr))
 +            );
-+            if !outputs.is_empty() {
++            // A run in a scratch directory always says which files it wrote, none included.
++            if root.is_some() {
 +                let _ = write!(row, " o{}", hex(&outputs).trim_start_matches('s'));
 +            }
 +            row.push('\n');

@@ -31,8 +31,8 @@
 // expected decline, #7324). Such a row must still differ; when the compiler
 // starts to answer it, the replay says so and fails, and the token goes.
 use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, create_dir_all, is_executable, read, write, write_stderr};
-use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir};
+use @vesper-std/fs::{IoError, create_dir_all, is_executable, kind_file, read, write, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir, walk};
 use @vesper-std/process::cwd;
 use @vesper-test/blackbox::{
     Captured,
@@ -69,8 +69,6 @@ const SCRATCH_PARENT: Str = "/tmp";
 const TIMEOUT_MS: u64 = 120000;
 const CAPTURE_BYTES: u64 = 4194304;
 const STDIN_TIMEOUT_MS: u64 = 10000;
-// The status of a run that did not exit by itself (a signal, a timeout), as the recorder writes it.
-const ABNORMAL_STATUS: i64 = 255;
 // How a replayed row ended: its output was the recorded one, it was not, or the
 // row could not be run at all (no scratch directory, fixture files not written,
 // compiler not started), which says nothing about the compiler.
@@ -107,6 +105,8 @@ const SESSION_FIRST_STEP: u64 = 1;
 const EXEC_NAME: Str = "exec";
 const PATH_SEPARATOR: u8 = 58;
 const KIND_TEXT: u8 = 116;
+// A file the run changed whose content the recording does not keep (a built program).
+const KIND_ANY: u8 = 120;
 const HEAD_BYTES: u64 = 4;
 const SOURCE_SUFFIX: Str = ".ves";
 // The argument tokens of a row: argv, files, stdin.
@@ -389,9 +389,10 @@ fn same_output(
     if output.truncated {
         return false;
     }
-    let status = match output.completion {
-        Completion::Exited(s) => if s.exited { s.code } else { ABNORMAL_STATUS },
-        _ => ABNORMAL_STATUS,
+    // A run that did not exit by itself (a signal, a timeout) has no status to match.
+    let (exited, status) = match output.completion {
+        Completion::Exited(s) => (s.exited, s.code),
+        _ => (false, 0),
     };
     let (a, b) = result_at(in text, in ix, c, RESULT_STATUS);
     let (e, f) = result_at(in text, in ix, c, RESULT_STDOUT);
@@ -400,7 +401,7 @@ fn same_output(
     let expected_err = decode_bytes(in text[g..h]);
     let got_out = normalise(in output.stdout_bytes.as_slice(), in dir, in repo);
     let got_err = normalise(in output.stderr_bytes.as_slice(), in dir, in repo);
-    let status_same = wrapping_u64(status) == decode_word(in text[a..b]);
+    let status_same = exited && wrapping_u64(status) == decode_word(in text[a..b]);
     let out_same = status_only || got_out.as_slice().eq(in expected_out.as_slice());
     let err_same = status_only || got_err.as_slice().eq(in expected_err.as_slice());
     if report && !(status_same && out_same && err_same) {
@@ -588,10 +589,118 @@ fn output_file_matches(
     }
 }
 
+// The regular files under `dir`: each as its relative path, a NUL, its length
+// in decimal, a NUL and its bytes.
+fn snapshot(in dir: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let mut packed = ChunkSeq::new[u8]();
+        let listing = walk(in dir);
+        for k in 0..entry_count(in listing) {
+            if entry_kind(in listing, k) == kind_file() {
+                if let Option::Some(rel) = entry_path(in listing, k) {
+                    let mut location = String::new();
+                    location.push_str(in dir);
+                    location.push_str(in "/");
+                    location.push_str(in rel.as_str());
+                    if let Option::Some(data) = read_file(in location.as_str()) {
+                        packed.extend(in rel.as_bytes());
+                        packed.push(NUL);
+                        append_decimal(inout packed, data.len());
+                        packed.push(NUL);
+                        packed.extend(in data.as_slice());
+                    }
+                }
+            }
+        }
+        packed
+    } with {
+        return found => found,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The bytes of the file `rel` in a snapshot, or `None` when it has none.
+fn snapshot_file(in packed: Slice[u8], in rel: Slice[u8]) -> Option[Slice[u8]] {
+    let mut at: u64 = 0;
+    loop {
+        if at >= packed.len() {
+            return Option::None;
+        }
+        let (p, q) = next_text(in packed, inout at);
+        let (m, o) = next_text(in packed, inout at);
+        let end = at +% parse_decimal(in packed[m..o]);
+        if end > packed.len() {
+            return Option::None;
+        }
+        if packed[p..q].eq(in rel) {
+            return Option::Some(packed[at..end]);
+        }
+        at = end;
+    }
+}
+
+// Whether the recorded outputs name the file `rel`.
+fn records_name(in all: Slice[u8], in rel: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    loop {
+        if at >= all.len() {
+            return false;
+        }
+        let (p, q) = next_text(in all, inout at);
+        let (_k, _l) = next_text(in all, inout at);
+        let (m, o) = next_text(in all, inout at);
+        let end = at +% parse_decimal(in all[m..o]);
+        if end > all.len() {
+            return false;
+        }
+        if all[p..q].eq(in rel) {
+            return true;
+        }
+        at = end;
+    }
+}
+
+// Whether every file the run created or changed (against the snapshot before
+// it) is one of the recorded outputs: a run that wrote nothing leaves
+// every file as it was.
+fn changes_recorded(
+    in before: Slice[u8],
+    in after: Slice[u8],
+    in all: Slice[u8],
+    report: bool,
+) -> bool eff [Ffi[StdFs]] {
+    let mut at: u64 = 0;
+    let mut recorded = true;
+    loop {
+        if at >= after.len() {
+            break;
+        }
+        let (p, q) = next_text(in after, inout at);
+        let (m, o) = next_text(in after, inout at);
+        let end = at +% parse_decimal(in after[m..o]);
+        if end > after.len() {
+            return false;
+        }
+        let unchanged = match snapshot_file(in before, in after[p..q]) {
+            Option::Some(was) => was.eq(in after[at..end]),
+            Option::None => false,
+        };
+        if !unchanged && !records_name(in all, in after[p..q]) {
+            recorded = false;
+            if report {
+                note_output(in after[p..q]);
+            }
+        }
+        at = end;
+    }
+    recorded
+}
+
 // Whether the files the row's run wrote are the recorded outputs.
 fn outputs_match(
     in dir: Str,
     in repo: Str,
+    in before: Slice[u8],
     in text: Slice[u8],
     in ix: Index,
     c: Call,
@@ -604,7 +713,8 @@ fn outputs_match(
     let packed = decode_bytes(in text[a..b]);
     let all = packed.as_slice();
     let mut at: u64 = 0;
-    let mut matched = true;
+    let after = snapshot(in dir);
+    let mut matched = changes_recorded(in before, in after.as_slice(), in all, report);
     loop {
         if at >= all.len() {
             break;
@@ -625,13 +735,15 @@ fn outputs_match(
             Option::None => return false,
         }
         let same = match read_file(in location.as_str()) {
-            Option::Some(got) => output_file_matches(
-                in all[at..end],
-                byte(in all, k),
-                in got.as_slice(),
-                in dir,
-                in repo,
-            ),
+            Option::Some(got) =>
+                byte(in all, k) == KIND_ANY
+                    || output_file_matches(
+                        in all[at..end],
+                        byte(in all, k),
+                        in got.as_slice(),
+                        in dir,
+                        in repo,
+                    ),
             Option::None => false,
         };
         if !same {
@@ -691,6 +803,12 @@ fn replay_in(
         program = found;
         named = bare;
     }
+    let (oa, ob) = marked_result(in text, in ix, c, OUTPUTS_MARK);
+    let before = if oa < ob {
+        snapshot(in directory.as_str())
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let spec = match command(
         in program.as_str(),
         in directory.as_str(),
@@ -714,7 +832,17 @@ fn replay_in(
                 named,
                 report,
             );
-            if same && outputs_match(in directory.as_str(), in repo, in text, in ix, c, report) {
+            if same
+                && outputs_match(
+                    in directory.as_str(),
+                    in repo,
+                    before.as_slice(),
+                    in text,
+                    in ix,
+                    c,
+                    report,
+                )
+            {
                 OUTCOME_MATCHED
             } else {
                 OUTCOME_DIFFERED
@@ -857,10 +985,23 @@ fn replay_unit(
         ));
         return;
     }
+    let id = ids.try_get(i).unwrap_or(0);
     if step != SESSION_FIRST_STEP {
+        // A session that lacks its first step has no row to start it.
+        let mut started = false;
+        for j in 0..ids.len() {
+            if ids.try_get(j).unwrap_or(0) == id
+                && steps.try_get(j).unwrap_or(0) == SESSION_FIRST_STEP
+            {
+                started = true;
+            }
+        }
+        if !started {
+            rows.push(i);
+            outcomes.push(OUTCOME_FAILED);
+        }
         return;
     }
-    let id = ids.try_get(i).unwrap_or(0);
     match open(in SCRATCH_PARENT) {
         Result::Ok(scratch) => {
             let mut next = SESSION_FIRST_STEP;
@@ -885,6 +1026,13 @@ fn replay_unit(
                     report,
                 ));
                 next = next +% 1;
+            }
+            // A row after a missing step is not replayed: it fails the replay.
+            for j in 0..ids.len() {
+                if ids.try_get(j).unwrap_or(0) == id && steps.try_get(j).unwrap_or(0) >= next {
+                    rows.push(j);
+                    outcomes.push(OUTCOME_FAILED);
+                }
             }
             close(sink scratch);
         },
