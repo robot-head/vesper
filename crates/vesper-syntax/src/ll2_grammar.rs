@@ -1317,6 +1317,18 @@ pub fn normative_ll2_grammar() -> Grammar {
             vec![t("|"), t("LowerIdent"), n("EffRowVarTail")],
         ),
         p("TypeArgPipeOpt", vec![]),
+        p(
+            "LabeledRowArg",
+            vec![
+                t("LowerIdent"),
+                t(":"),
+                t("UpperIdent"),
+                n("TypeArgsOpt"),
+                n("RowTailOpt"),
+            ],
+        ),
+        p("RowTailOpt", vec![t("|"), t("LowerIdent")]),
+        p("RowTailOpt", vec![]),
         p("EffTypeArg", vec![t("LowerIdent")]),
         p("EffTypeArg", vec![t("["), n("EffRowOpt"), t("]")]),
         p("IndexArg", vec![t("("), n("Expr"), t(")")]),
