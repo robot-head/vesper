@@ -13014,6 +13014,7 @@ end Vesper.UnifiedTypeTheory
 ```
 ]
 
+#block(breakable: false)[
 === A.4 Operational Ghost Erasure Extension
 <app-a-4>
 
@@ -13034,4 +13035,5 @@ That first extension is a big-step equivalence for a terminating fragment. `lean
 - `recursive_count_with_ghosts`, `stateful_handler_with_ghosts`, and `annotations_cannot_terminate_loop` exercise terminating recursion, linear handler state, and runtime divergence with annotations.
 
 This bridge is a checked operational instrumentation model, not a surface-language elaboration. Captured ghost tokens, dependent heap predicates, clocked ghost recursion, and the production compiler translation remain outside its scope. The earlier `eraseGhostBindings` lemma is only a list-level fact and is not evidence for these operational claims.
+]
 ]
