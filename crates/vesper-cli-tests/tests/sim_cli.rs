@@ -648,3 +648,48 @@ fn model_sessions_replay_like_the_rust_session() {
     assert!(cases >= MIN_REPLAY_MODEL_CASES, "{cases}");
     assert!(answered >= MIN_REPLAY_MODEL_CASES - 20, "{answered}");
 }
+
+/// What the Rust `vesper-sim --sim` printed and its exit status for the source
+/// fibers of tests/fixtures/sim_fibers under many options (DPOR, `--compare`,
+/// workers, seeds, limits, replayed schedules) and for wrong arguments.
+const FIBERS_CASES: &str = include_str!("../../../tests/fixtures/sim/fibers.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 149).
+const MIN_FIBERS_CASES: usize = 140;
+
+#[test]
+fn source_fibers_explore_like_the_rust_session() {
+    let mut cases = 0;
+    for line in FIBERS_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let args: Vec<&str> = case["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let output = support::vesper()
+            .arg("sim")
+            .arg("--sim")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(case["status"].as_i64().unwrap() as i32),
+            "{args:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            case["stdout"].as_str().unwrap(),
+            "{args:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            case["stderr"].as_str().unwrap(),
+            "{args:?}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_FIBERS_CASES, "{cases}");
+}
