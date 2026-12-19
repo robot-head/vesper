@@ -420,17 +420,35 @@ pub fn run_lower_input_pass_two_of(in source: Str, in a: Ast) -> Option[PassTwoR
     Option::Some(PassTwoRun { text: m.text, words: run.words, calls: run.calls })
 }
 
+// `run_lower_input_pass_two_of` for a package's merged module, whose front end
+// result may also be its plain conformance module (traits and models, no bounded
+// functions). The test engine lowers through @vesper/place-ir-lower, as it does
+// a module the plain front end typed (`run_lowering_of` does not look at the
+// element views either).
+pub fn run_lower_input_package_of(in source: Str, in a: Ast) -> Option[PassTwoRun] {
+    let mut m = match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::CleanModule(m) => m,
+        _ => return Option::None,
+    };
+    let run = run_lowering_pact_kind(in m, true)?;
+    Option::Some(PassTwoRun { text: m.text, words: run.words, calls: run.calls })
+}
+
 // The checked Pact module carries its elaborated calls and their source
 // offsets. Lower those calls after optimization using the same injected
 // answers as the front end. Unresolved dispatch cannot be interpreted.
 pub fn run_lowering_pact(in m: InjectedModule) -> Option[RunLowering] {
+    run_lowering_pact_kind(in m, false)
+}
+
+fn run_lowering_pact_kind(in m: InjectedModule, views_ok: bool) -> Option[RunLowering] {
     if !m.second && !m.plain {
         return Option::None;
     }
     let mut code = PRODUCED;
     let mut t = typed_injected(in m, inout code)?;
     let input = lower_typed(inout t);
-    if input.element_views || !input.views.is_empty() {
+    if !views_ok && (input.element_views || !input.views.is_empty()) {
         return Option::None;
     }
     Option::Some(RunLowering { words: input.words, calls: input.calls })
@@ -2394,6 +2412,10 @@ const REASON_TENSOR: Str = "post-checks tensor";
 // A module of pass 2 (instances of bounded functions) whose post-checks report
 // a diagnostic: its spans belong to the instances' text, not the source.
 const REASON_MONOMORPHIZED: Str = "post-checks monomorphized";
+// How many bytes of the first rows follow that reason.
+const MONO_DETAIL_BYTES: u64 = 400;
+const BYTE_SPACE: u8 = 32;
+const BYTE_DELETE: u8 = 127;
 // `checked_fields`' decline for a clean front end.
 const REASON_CLEAN: Str = "post-checks";
 // A module with `use` imports that was appended to (its spans do not index
@@ -3260,7 +3282,20 @@ fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> Chec
     ) {
         CheckedFields::Fields(count, bytes) => {
             if count != 0 && m.second {
-                return post_declined(REASON_MONOMORPHIZED);
+                // The first rows' text says what the instances' checks found.
+                let mut why = ChunkSeq::new[u8]();
+                why.extend(in REASON_MONOMORPHIZED.as_bytes());
+                why.push(BYTE_SPACE);
+                for k in 0..bytes.len() {
+                    let b = bytes.try_get(k).unwrap_or(0);
+                    if k >= MONO_DETAIL_BYTES {
+                        break;
+                    }
+                    if b >= BYTE_SPACE && b < BYTE_DELETE {
+                        why.push(b);
+                    }
+                }
+                return CheckedFields::Declined(why);
             }
             if count != 0 && m.tensor {
                 return post_declined(REASON_TENSOR);
