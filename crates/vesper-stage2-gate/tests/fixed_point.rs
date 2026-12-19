@@ -1,8 +1,8 @@
 //! The native-object checks of the Stage 2 chain, booted from the committed
-//! seed with no Rust compiler (#1397, #2671). The fixed point itself (the seed
-//! builds today's `@vesper/stage2`, which must rebuild itself byte for byte, and
-//! every compiler package must come out the same from each Stage 2 of the
-//! chain) is `aspect acceptance test-stage2-fixed-point` (#8345).
+//! seed with no Rust compiler. The fixed point itself (the seed builds the
+//! current `@vesper/stage2`, which must rebuild itself byte for byte, and every
+//! compiler package must come out the same from each Stage 2 of the chain) is
+//! `aspect acceptance test-stage2-fixed-point`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "support/native_borrowed.rs"]
 mod native_borrowed;
