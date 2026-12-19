@@ -51,6 +51,11 @@ pub use crate::binding::wit_vesper;
 /// bytes exposed by its `as_ref()` view.
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::binding::{GeneratedWit, wit_bindings};
+/// Inspect the generator's status. Unsupported items carry their
+/// construct and context. Name collisions identify both declarations.
+/// Parse and world selection errors return the status alone.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::binding::{WitDiagnostic, wit_diagnostic};
 
 /// Return the first missing interface or function of the selected world.
 /// An empty result means the export names and kinds matched. This lookup
