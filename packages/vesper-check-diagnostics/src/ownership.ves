@@ -1344,8 +1344,37 @@ fn ordinary_record(in ck: Ck, ty: u32) -> Option[Variant] {
     }
 }
 
+// The name expression a pure field path (`p.more`, `a.b.c`) starts from, or NONE32.
+fn field_path_name(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        let kind = ck.ex_kind(at);
+        if kind == E_NAME {
+            return at;
+        }
+        if kind != E_FIELD {
+            return NONE32;
+        }
+        at = ck.ex_x(at);
+    }
+    NONE32
+}
+
 fn mark_unique_move(in ck: Ck, inout returns: ChunkSeq[u8], container: Ex, operand: u32) {
     let taken = ck.ex(operand);
+    // A field of a local (`return Found(d, p.more)`) leaves the frame with the
+    // field when nothing else in the call mentions the local.
+    if taken.kind == E_FIELD {
+        let name = field_path_name(in ck, operand);
+        if name != NONE32
+            && ck.ex(name).y == 0
+            && !names_inside(in ck, ck.ex_x(name), container.start, taken.start)
+            && !names_inside(in ck, ck.ex_x(name), taken.end, container.end)
+        {
+            mark(inout returns, operand);
+        }
+        return;
+    }
     if taken.kind == E_NAME
         && taken.y == 0
         && !names_inside(in ck, taken.x, container.start, taken.start)
@@ -1419,8 +1448,8 @@ fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
     }
     let callee = ck.ex(value.x);
     // A constructor (`Result::Ok(Inv { .. })`) hands its operands to the
-    // value returned: a bare name or a complete record among them leaves the
-    // frame with it.
+    // value returned: a bare name, a field of a local or a complete record among
+    // them leaves the frame with it.
     if callee.kind == E_NAME
         && fn_index(in ck, callee.x) == NONE32
         && constructor(in ck.ctx.world, NONE32, callee.z) != NONE64
@@ -1431,7 +1460,7 @@ fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
                 continue;
             }
             let operand = ck.ex(arg.expr);
-            if operand.kind == E_NAME {
+            if operand.kind == E_NAME || operand.kind == E_FIELD {
                 mark_unique_move(in ck, inout returns, value, arg.expr);
             } else if operand.kind == E_STRUCT {
                 mark_returned_record(in ck, inout returns, arg.expr, operand, value);
@@ -3666,7 +3695,7 @@ fn bound_inside(in ck: Ck, root: u32, site: u64, start: u64, end: u64) -> bool {
 // A marked return operand has no successor in the function. Closures and
 // handlers can delimit other scopes.
 fn returns_from_function(in ck: Ck, moved: Ex, function_end: u64) -> bool {
-    if moved.kind != E_NAME || function_end == NONE64 {
+    if (moved.kind != E_NAME && moved.kind != E_FIELD) || function_end == NONE64 {
         return false;
     }
     let mut next = ck.next_enclosing(0, moved.start, moved.end);
