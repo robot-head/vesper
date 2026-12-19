@@ -70,6 +70,11 @@ const NODE_ITEM: u64 = 201;
 const NODE_EXPR: u64 = 202;
 const NODE_PATTERN: u64 = 203;
 const NODE_TYPE: u64 = 204;
+// The nodes after the surface macros, from `ScriptCliAttribute` to
+// `QuotientMethodAttribute`: attributes, lint blocks, clocks, ghost terms,
+// refinements, `ensures` and `where` clauses and quotients.
+const NODE_FIRST_EXTENSION: u64 = 227;
+const NODE_LAST_EXTENSION: u64 = 253;
 // The surface CST's sugar and expression macro nodes
 // (`parser::is_sugar_node`, `SURFACE_MACRO_*`).
 const NODE_SUGAR_ITEM: u64 = 208;
@@ -86,6 +91,9 @@ const NODE_TAGGED_LITERAL: u64 = 223;
 const NODE_SURFACE_MACRO_DECL: u64 = 224;
 const NODE_SURFACE_MACRO_CALL: u64 = 225;
 const NODE_SURFACE_MACRO_ARG: u64 = 226;
+// The contract clauses of a signature: `ensures` and a `where` predicate.
+const NODE_ENSURES_CLAUSE: u64 = 243;
+const NODE_WHERE_PREDICATE: u64 = 244;
 
 const K_WHITESPACE: u8 = 0;
 const K_COMMENT: u8 = 1;
@@ -312,6 +320,7 @@ const ENTRY_INDENT_SHIFT: u64 = 33;
 // The ASCII bytes the layout reads or writes.
 const LF: u8 = 10;
 const CR: u8 = 13;
+const HORIZONTAL_TAB: u8 = 9;
 const SPACE: u8 = 32;
 const SLASH: u8 = 47;
 const MAX_DOC_DEPTH: u64 = 256;
@@ -484,10 +493,8 @@ fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail
 
 // A leaf without a source range: `HardLine`, `SoftLineOrSpace`,
 // `SoftLineOrEmpty`, `Text(" ")` or `Text("\n")`.
-fn push_leaf(
-    inout d.{a, b, depth, kind, max_nodes, w, width}: Doc,
-    kind: u8,
-) -> u64 eff [Fail[FmtFail]] {
+fn push_leaf(inout d.{a, b, depth, kind, max_nodes, w, width}: Doc, kind: u8) -> u64
+    eff [Fail[FmtFail]] {
     begin(inout d);
     let width = if kind == D_HARD || kind == D_NEWLINE {
         NONE
@@ -523,12 +530,8 @@ fn push_concat(inout d: Doc, in ids: Slice[u32]) -> u64 eff [Fail[FmtFail]] {
     push_concat_range(inout d, in ids, 0, ids.len())
 }
 
-fn push_concat_range(
-    inout d: Doc,
-    in ids: Slice[u32],
-    start: u64,
-    end: u64,
-) -> u64 eff [Fail[FmtFail]] {
+fn push_concat_range(inout d: Doc, in ids: Slice[u32], start: u64, end: u64) -> u64
+    eff [Fail[FmtFail]] {
     begin(inout d);
     let n = end -% start;
     if n > d.max_nodes {
@@ -603,12 +606,8 @@ fn push_frame(in d: Doc, inout frames: ChunkSeq[u64], id: u64, flat: bool) eff [
 // `Document::following_width`: the width of what follows on the current
 // line, from the top of the pending stack, until a line break or until it
 // passes `remaining`.
-fn following_width(
-    inout d: Doc,
-    in src: Slice[u8],
-    in pending: Slice[u64],
-    remaining: u64,
-) -> u64 eff [Fail[FmtFail]] {
+fn following_width(inout d: Doc, in src: Slice[u8], in pending: Slice[u64], remaining: u64) -> u64
+    eff [Fail[FmtFail]] {
     let mut width: u64 = 0;
     // Frames: node, flat flag and the next child index of a Concat.
     let mut frames = ChunkSeq::with_capacity[u64](16);
@@ -826,9 +825,10 @@ const STEP_OPERATOR: u8 = 1;
 const STEP_POSTFIX: u8 = 2;
 const STEP_OPERAND: u8 = 3;
 const MAX_NESTING: u64 = 24;
-// The widest receiver that keeps its first `.step` on its line (`a.b()`, as
-// rustfmt's tab width).
-const CHAIN_ROOT_WIDTH: u64 = 4;
+// The widest receiver that keeps its first `.step` on its line (`self.rows
+// .push(..)`: rustfmt keeps a root up to its tab width, this keeps one up to
+// two).
+const CHAIN_ROOT_WIDTH: u64 = 8;
 
 fn tok_kind(in t: Tokens, i: u64) -> u8 {
     match t.kind.try_get(i) {
@@ -1034,12 +1034,8 @@ fn lex_hard(in src: Slice[u8]) -> Tokens eff [Fail[FmtFail]] {
 // `guarded_lex(source, limits, work, allow_macros)` (the sugar surface
 // lexer, so a backtick is a token). Without `allow_macros`, macro syntax
 // is `OpaqueMacro`.
-fn gate(
-    in src: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-    allow_macros: bool,
-) -> Tokens eff [Fail[FmtFail]] {
+fn gate(in src: Slice[u8], in lim: Limits, inout w: Work, allow_macros: bool) -> Tokens
+    eff [Fail[FmtFail]] {
     charge(inout w, src.len());
     if src.len() > HARD_SOURCE_BYTES {
         fail(E_INPUT);
@@ -1257,6 +1253,12 @@ const G_EMPTY: u8 = 2;
 const G_OPERATOR: u8 = 3;
 const G_RETURN: u8 = 4;
 const G_HARD: u8 = 5;
+// A break before the clause of a signature (`where`, `ensures`), as weak as a
+// return type's (`RETURN_BREAK_LEVEL`) but in the same line, so the clauses
+// move together.
+const G_CLAUSE: u8 = 8;
+const CLAUSE_WHERE: Str = "where";
+const CLAUSE_ENSURES: Str = "ensures";
 // Only from the sugar layout: a single space that never breaks.
 const G_SPACE: u8 = 6;
 const G_ARM_BODY: u8 = 7;
@@ -1593,13 +1595,8 @@ fn chain_finish(
     chain = new_chain();
 }
 
-fn layout_continuation(
-    inout d: Doc,
-    lead: u64,
-    content: u64,
-    level: u8,
-    arm: bool,
-) -> u64 eff [Fail[FmtFail]] {
+fn layout_continuation(inout d: Doc, lead: u64, content: u64, level: u8, arm: bool) -> u64
+    eff [Fail[FmtFail]] {
     if lead == NONE {
         content
     } else {
@@ -1793,7 +1790,9 @@ fn table_rows(in src: Slice[u8], in at: Atoms, start: u64, end: u8, indent: u64)
             widths.push(0);
         }
         let last = counts.len() -% 1;
-        let _ = counts.try_set(last, counts[last] +% 1);
+        // The Stage 2 body hook refuses an index; `word` reads through `try_get`.
+        let count = word(in counts.as_slice(), last) +% 1;
+        let _ = counts.try_set(last, count);
         // The element: a sign and its number, or one atom, then its comma.
         let first = i;
         if akind(in at, i) == K_MINUS {
@@ -1802,23 +1801,27 @@ fn table_rows(in src: Slice[u8], in at: Atoms, start: u64, end: u8, indent: u64)
         i = i +% 1;
         // The element and its `, ` in the output.
         let element = w32(in at.end.as_slice(), i -% 1) -% w32(in at.start.as_slice(), first);
-        let _ = widths.try_set(last, widths[last] +% element +% TABLE_SEPARATOR_WIDTH);
+        let width = word(in widths.as_slice(), last) +% element +% TABLE_SEPARATOR_WIDTH;
+        let _ = widths.try_set(last, width);
         if akind(in at, i) == K_COMMA {
             i = i +% 1;
         }
     }
     let rows = counts.len();
-    if rows < MIN_TABLE_ROWS || counts[0] < MIN_TABLE_COLUMNS {
+    let row_counts = counts.as_slice();
+    let row_widths = widths.as_slice();
+    let first_count = word(in row_counts, 0);
+    if rows < MIN_TABLE_ROWS || first_count < MIN_TABLE_COLUMNS {
         return false;
     }
     for r in 0..rows {
         // A row that does not fit its line wraps, so the output would not
         // be a table the next time.
-        if widths[r] +% indent > LINE_WIDTH {
+        if word(in row_widths, r) +% indent > LINE_WIDTH {
             return false;
         }
-        let columns = counts[r];
-        if columns > counts[0] || columns < counts[0] && (r +% 1) < rows {
+        let columns = word(in row_counts, r);
+        if columns > first_count || columns < first_count && (r +% 1) < rows {
             return false;
         }
     }
@@ -1869,6 +1872,19 @@ fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFai
 // `affine` after `.`, `fn` or `let`, or before an infix operator or `?`,
 // spaces as a name; so do `copy (`, `copy [` and `affine (` except after
 // `@` or `@@` (`fn @copy (u64)`).
+// Whether atom `pos` is the `where` or `ensures` that opens a clause of an
+// item's signature.
+fn is_clause_word(in src: Slice[u8], in at: Atoms, pos: u64) -> bool {
+    // A field or a parameter named `ensures` has its type after a colon.
+    if akind(in at, pos) != K_LOWER || akind(in at, pos +% 1) == K_COLON {
+        return false;
+    }
+    let s = w32(in at.start.as_slice(), pos);
+    let e = w32(in at.end.as_slice(), pos);
+    text_is(in src, s, e, in CLAUSE_WHERE.as_bytes())
+        || text_is(in src, s, e, in CLAUSE_ENSURES.as_bytes())
+}
+
 fn word_used_as_name(has_prev: bool, prev: u8, c: u8, next: u8) -> bool {
     let modal = c == K_COPY || c == K_AFFINE;
     (c == K_EFFECT || c == K_HANDLE || modal)
@@ -1878,6 +1894,53 @@ fn word_used_as_name(has_prev: bool, prev: u8, c: u8, next: u8) -> bool {
             || modal
                 && (next == K_L_PAREN || next == K_L_BRACKET)
                 && !(has_prev && (prev == K_AT || prev == K_AT_AT)))
+}
+
+// The contextual words that lead a loop head or a clause. The lexer reads
+// them as plain names, but a `(` or `[` after one that starts a statement or
+// stands in an item's header opens its operand or pattern, not a call or an
+// index: `while (a +% 1) == n`, `Eq for (T0, T1)`.
+const WORD_WHILE: Str = "while";
+const WORD_FOR: Str = "for";
+const WORD_WHERE: Str = "where";
+const WORD_ENSURES: Str = "ensures";
+const WORD_BREAK: Str = "break";
+
+fn clause_word(in src: Slice[u8], s: u64, e: u64) -> bool {
+    text_is(in src, s, e, in WORD_WHILE.as_bytes())
+        || text_is(in src, s, e, in WORD_FOR.as_bytes())
+        || text_is(in src, s, e, in WORD_WHERE.as_bytes())
+        || text_is(in src, s, e, in WORD_ENSURES.as_bytes())
+        || text_is(in src, s, e, in WORD_BREAK.as_bytes())
+}
+
+// Whether the word at `word` names something (`fn while(..)`, `x.for(..)`,
+// `m::where(..)`), so a `(` after it is a call's.
+fn names_a_callee(in at: Atoms, word: u64) -> bool {
+    if word == 0 {
+        return false;
+    }
+    let before = akind(in at, word -% 1);
+    before == K_DOT || before == K_COLON_COLON || before == K_FN
+}
+
+// The attributes that mark the declaration after them: a lint level
+// (`@allow(name)`, `@warn(name)`, `@deny(name)`), `@must_inspect`,
+// `@trusted` and `@proof`. Each stands on a line of its own.
+const ATTRIBUTE_ALLOW: Str = "allow";
+const ATTRIBUTE_WARN: Str = "warn";
+const ATTRIBUTE_DENY: Str = "deny";
+const ATTRIBUTE_MUST_INSPECT: Str = "must_inspect";
+const ATTRIBUTE_TRUSTED: Str = "trusted";
+const ATTRIBUTE_PROOF: Str = "proof";
+
+fn declaration_attribute(in src: Slice[u8], s: u64, e: u64) -> bool {
+    text_is(in src, s, e, in ATTRIBUTE_ALLOW.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_WARN.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_DENY.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_MUST_INSPECT.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_TRUSTED.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_PROOF.as_bytes())
 }
 
 // `Tagged`: how a tagged sugar call lays out its braces. `TAG_NO`: not a
@@ -2028,6 +2091,126 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
     } else {
         NONE
     }
+}
+
+// The widest `fn` or `struct` item that stays on one line: a function with
+// no parameters and one expression for a body (`fn zero() -> u64 { 0 }`), or
+// a struct with one field (`struct Id { value: u64 }`).
+const SHORT_ITEM_WIDTH: u64 = 50;
+// A struct field's name, colon and type.
+const SHORT_STRUCT_FIELD_TOKENS: u64 = 3;
+const SHORT_ITEM_WHERE: Str = "where";
+const SHORT_ITEM_ENSURES: Str = "ensures";
+
+// Where a short item starting at `start` (its `fn` or `struct`) ends: the
+// index of its closing `}` (NONE: it is not short), when its one-line width
+// is at most SHORT_ITEM_WIDTH, it has no comment, statement, nested block,
+// separator, `where` or effect clause, and it is the whole of its line.
+fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
+    let n = at.kind.len();
+    let function = akind(in at, start) == K_FN;
+    let mut i = start +% 1;
+    // The name, and a function's empty parameter list.
+    if i >= n || akind(in at, i) != (if function { K_LOWER } else { K_UPPER }) {
+        return NONE;
+    }
+    i = i +% 1;
+    if function {
+        if akind(in at, i) != K_L_PAREN || akind(in at, i +% 1) != K_R_PAREN {
+            return NONE;
+        }
+        i = i +% 2;
+    }
+    // The header's width as the formatter writes it, not the source's.
+    let mut width: u64 = 0;
+    for j in start..i {
+        if j > start && spaced(akind(in at, j -% 1), akind(in at, j), false) {
+            width = width +% 1;
+        }
+        width = width
+            +% chars(in src, w32(in at.start.as_slice(), j), w32(in at.end.as_slice(), j));
+    }
+    let mut prev = akind(in at, i -% 1);
+    let mut unary = false;
+    let mut depth: u64 = 0;
+    let mut body = false;
+    let mut tokens: u64 = 0;
+    loop {
+        if i >= n {
+            return NONE;
+        }
+        let kind = akind(in at, i);
+        let sugar = match at.sgap.try_get(i) {
+            Option::Some(g) => g,
+            Option::None => SGAP_NONE,
+        };
+        if kind == K_COMMENT
+            || kind == K_BLOCK_COMMENT
+            || kind == K_SEMI
+            || kind == K_LET
+            || kind == K_EFF
+            || sugar != SGAP_NONE
+            || kind == K_COMMA && depth == (if body { 1 } else { 0 })
+            || depth == 0
+                && !body
+                && kind == K_LOWER
+                && (text_is(
+                    in src,
+                    w32(in at.start.as_slice(), i),
+                    w32(in at.end.as_slice(), i),
+                    in SHORT_ITEM_WHERE.as_bytes(),
+                )
+                    || text_is(
+                        in src,
+                        w32(in at.start.as_slice(), i),
+                        w32(in at.end.as_slice(), i),
+                        in SHORT_ITEM_ENSURES.as_bytes(),
+                    ))
+        {
+            return NONE;
+        }
+        if spaced(prev, kind, unary) {
+            width = width +% 1;
+        }
+        width = width
+            +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
+        if width > SHORT_ITEM_WIDTH {
+            return NONE;
+        }
+        unary = (kind == K_MINUS || kind == K_BANG || kind == K_TILDE)
+            && !(prev != K_EOF && ends_operand(prev));
+        if kind == K_L_BRACE {
+            if body || depth != 0 {
+                return NONE;
+            }
+            body = true;
+            depth = 1;
+            tokens = 0;
+        } else if kind == K_R_BRACE {
+            if !body || depth != 1 || tokens == 0 {
+                return NONE;
+            }
+            break;
+        } else if kind == K_L_PAREN || kind == K_L_BRACKET {
+            depth = depth +% 1;
+            tokens = tokens +% 1;
+        } else if kind == K_R_PAREN || kind == K_R_BRACKET {
+            if depth <= (if body { 1 } else { 0 }) {
+                return NONE;
+            }
+            depth = depth -% 1;
+            tokens = tokens +% 1;
+        } else {
+            tokens = tokens +% 1;
+        }
+        prev = kind;
+        i = i +% 1;
+    }
+    // A struct's one field has a name and a type.
+    if !function && tokens < SHORT_STRUCT_FIELD_TOKENS {
+        return NONE;
+    }
+    i
 }
 
 // Whether a space separates two tokens on one line, for the width estimates
@@ -2266,13 +2449,8 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
 
 // The flat width of `line[from..to]` after `base` columns, or NONE when one
 // of them holds a line break.
-fn span_width(
-    in d: Doc,
-    in line: ChunkSeq[u32],
-    from: u64,
-    to: u64,
-    base: u64,
-) -> u64 eff [Fail[FmtFail]] {
+fn span_width(in d: Doc, in line: ChunkSeq[u32], from: u64, to: u64, base: u64) -> u64
+    eff [Fail[FmtFail]] {
     let mut total = base;
     for i in from..to {
         let w = width_at(in d, w32(in line.as_slice(), i));
@@ -2988,6 +3166,19 @@ fn delimited(
     (node, params, grouping)
 }
 
+// A line comment on the line of a block's last expression, which has no `;` or
+// `,` after it: the comment ends the line and the block closes right after.
+fn last_arm_comment(in at: Atoms, pos: u64, has_prev: bool, prev: u8) -> bool {
+    akind(in at, pos) == K_COMMENT
+        && (aflags(in at, pos) & ATOM_SAME_LINE) != 0
+        && has_prev
+        && prev != K_SEMI
+        && prev != K_COMMA
+        && prev != K_L_BRACE
+        && prev != K_COMMENT
+        && akind(in at, pos +% 1) == K_R_BRACE
+}
+
 fn sequence(
     in at: Atoms,
     inout pos: u64,
@@ -3022,12 +3213,16 @@ fn sequence(
     let mut has_prev = false;
     let mut prev: u8 = 0;
     let mut previous_block = false;
+    // The previous atom starts a statement of a block.
+    let mut previous_starts_statement = false;
     let mut attribute_args = false;
     let mut after_attribute = false;
     let mut previous_unary = false;
     // The line holds a parenthesized operand, which breaks inside its
     // parentheses.
     let mut line_grouped = false;
+    // The item's `where` and `ensures` clauses have begun.
+    let mut in_clauses = false;
     let mut previous_ends_operand = false;
     let mut package = false;
     // Inside the head of an `if`, `match`, `for` or `while` at this level,
@@ -3089,7 +3284,11 @@ fn sequence(
                 || prev == K_SEMI
                 || prev == K_COMMENT
                 || prev == K_BLOCK_COMMENT);
-        let short_if_close = if starts_short_if {
+        // An item that stays on one line (`fn zero() -> u64 { 0 }`).
+        let starts_short_item = short_close == NONE && items && (c == K_FN || c == K_STRUCT);
+        let short_if_close = if starts_short_item {
+            short_item(in at, pos, in src)
+        } else if starts_short_if {
             let close = short_if_else(in at, pos, end, in src);
             let next = close +% 1;
             if close == NONE
@@ -3174,6 +3373,23 @@ fn sequence(
         } else if prev == K_LOWER && c == K_BANG && !glued {
             // `ensures !done`: a unary `!`, not a macro call's.
             G_SPACE
+        } else if prev == K_LOWER
+            && (c == K_L_PAREN || c == K_L_BRACKET)
+            && (previous_starts_statement || (aflags(in at, pos -% 1) & ATOM_ITEM) != 0)
+            && !names_a_callee(in at, pos -% 1)
+            && clause_word(
+                in src,
+                w32(in at.start.as_slice(), pos -% 1),
+                w32(in at.end.as_slice(), pos -% 1),
+            )
+        {
+            // A loop statement's head or an item's clause, not a call of a
+            // function that has such a name (`wrapping_add(break(), for(4))`).
+            G_SPACE
+        } else if prev == K_AT_AT && akind(in at, pos +% 1) == K_PLUS {
+            // `@@ linear + portable` overrides the whole set of axes; glued,
+            // `@@linear + portable` reads as `(@@linear) + portable`.
+            G_SPACE
         } else if prev == K_TILDE && c == K_GT && glued
             || in_type && c == K_L_PAREN && (prev == K_COPY || prev == K_AFFINE || prev == K_LINEAR)
         {
@@ -3188,6 +3404,11 @@ fn sequence(
             }
         } else if previous_unary || package {
             G_NONE
+        } else if items
+            && ends_operand(prev)
+            && (c == K_EFF || is_clause_word(in src, in at, pos))
+        {
+            G_CLAUSE
         } else if list && has_prev && prev == K_SEMI {
             G_SOFT
         } else if has_prev {
@@ -3254,10 +3475,16 @@ fn sequence(
         let near_comment = c == K_COMMENT
             || c == K_BLOCK_COMMENT
             || has_prev && prev == K_BLOCK_COMMENT;
+        // A hard break after a block or a `;` starts a statement, so the `}`
+        // before it is no operand of a leading `!`, `-` or `~`.
+        if spacing == G_HARD && !(has_prev && (prev == K_COMMENT || prev == K_BLOCK_COMMENT)) {
+            previous_ends_operand = false;
+        }
         if spacing == G_HARD {
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
             line_start = indent;
+            in_clauses = false;
             // A multi-line item is followed by one blank line, before the
             // comments that lead the next item.
             // A comment after the item's `}` on its line moves to a line of
@@ -3282,9 +3509,12 @@ fn sequence(
                 inout d,
                 if own_line { D_HARD } else { D_SOFT_SPACE },
             )));
-        } else if trailing_comment && block && prev == K_COMMA {
-            // The comment after a match arm's comma is outside the arm, so it
-            // cannot make the arm break after its `=>`.
+        } else if block
+            && (trailing_comment && prev == K_COMMA || last_arm_comment(in at, pos, has_prev, prev))
+        {
+            // The comment after a match arm's comma, or after the last arm
+            // that has none, is outside the arm, so it cannot make the arm
+            // break after its `=>`.
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
             line_start = indent;
@@ -3293,6 +3523,18 @@ fn sequence(
             line.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
         } else if (spacing == G_SOFT || spacing == G_SPACE) && (!is_block || soft_block) {
             line.push(wrapping_u32(push_leaf(inout d, D_SPACE)));
+        } else if spacing == G_CLAUSE {
+            // The clauses form one group after the header, so they move to
+            // lines of their own together.
+            if !in_clauses {
+                concat_group(inout line, inout breaks, inout d, inout output);
+                line_grouped = false;
+                line_start = indent;
+                in_clauses = true;
+            }
+            let lead = push_leaf(inout d, D_SOFT_SPACE);
+            breaks.push(LayoutBreak { offset: line.len(), level: RETURN_BREAK_LEVEL });
+            line.push(wrapping_u32(lead));
         } else if spacing == G_RETURN {
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
@@ -3369,7 +3611,8 @@ fn sequence(
                 || text_is(in src, cs, ce, in "case".as_bytes())
                 || text_is(in src, cs, ce, in "derive".as_bytes())
                 || text_is(in src, cs, ce, in "export".as_bytes())
-                || text_is(in src, cs, ce, in "fip".as_bytes()));
+                || text_is(in src, cs, ce, in "fip".as_bytes())
+                || declaration_attribute(in src, cs, ce));
         let empty_block = is_block && akind(in at, pos +% 1) == K_R_BRACE;
         let block_items = items && is_block && !item_fn;
         if c == K_FN {
@@ -3457,6 +3700,7 @@ fn sequence(
         }
         previous_block = is_block;
         decl_head = !is_block && c != K_SEMI && (decl_head || c == K_STRUCT || c == K_ENUM);
+        previous_starts_statement = starts_statement;
         previous_lines = is_block && !soft_block && !empty_block;
         after_attribute = attribute_args && c == K_L_PAREN
             || attribute
@@ -3507,13 +3751,36 @@ fn sequence(
 
 // The significant tokens of a parsed token table, with the blank-line and
 // glued flags the layout reads.
-// Record which layout rules apply to the token's immediate CST parent.
+// Record which layout rules apply to each token: those of the nearest
+// enclosing item, expression, pattern or type node. The nodes the parser adds
+// around attributes, refinements, ghost terms, clocks and the like
+// (`NODE_FIRST_EXTENSION` to `NODE_LAST_EXTENSION`) hold their tokens' layout
+// in common with the node they sit in.
+fn layout_flag(node: u64, enclosing: u8) -> u8 {
+    // An `ensures` clause and a `where` predicate lay out as expressions
+    // (#8375), though they sit in the extension range.
+    if node == NODE_EXPR || node == NODE_ENSURES_CLAUSE || node == NODE_WHERE_PREDICATE {
+        ATOM_EXPR
+    } else if node == NODE_PATTERN {
+        ATOM_EXPR | ATOM_PATTERN
+    } else if node == NODE_TYPE {
+        ATOM_TYPE
+    } else if node == NODE_ITEM {
+        ATOM_ITEM
+    } else if node >= NODE_FIRST_EXTENSION && node <= NODE_LAST_EXTENSION {
+        enclosing
+    } else {
+        0
+    }
+}
+
 fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::with_capacity[u8](n +% 1);
     for _ in 0..n {
         r#out.push(0);
     }
-    let mut stack = ChunkSeq::new[u32]();
+    // The layout flag of each open node.
+    let mut stack = ChunkSeq::new[u8]();
     for i in 0..ev.len() {
         let e = u32_at(in ev.as_slice(), i);
         if e == EV_FINISH {
@@ -3522,23 +3789,17 @@ fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
                 stack.truncate(depth -% 1);
             }
         } else if e >= EV_START_BASE {
-            stack.push(wrapping_u32(e -% EV_START_BASE));
+            let depth = stack.len();
+            let enclosing = if depth > 0 {
+                stack.try_get(depth -% 1).unwrap_or(0)
+            } else {
+                0
+            };
+            stack.push(layout_flag(e -% EV_START_BASE, enclosing));
         } else {
             let depth = stack.len();
             if depth > 0 {
-                let parent = u32_at(in stack.as_slice(), depth -% 1);
-                let flag = if parent == NODE_EXPR {
-                    ATOM_EXPR
-                } else if parent == NODE_PATTERN {
-                    ATOM_EXPR | ATOM_PATTERN
-                } else if parent == NODE_TYPE {
-                    ATOM_TYPE
-                } else if parent == NODE_ITEM {
-                    ATOM_ITEM
-                } else {
-                    0
-                };
-                r#out.try_set(e, flag);
+                r#out.try_set(e, stack.try_get(depth -% 1).unwrap_or(0));
             }
         }
     }
@@ -4427,12 +4688,8 @@ fn macro_parse(in src: Slice[u8], ml: MacroLimits) -> MacroSource eff [Fail[FmtF
 
 // `macro_source::syntax`: the expression macro profile parsed by the
 // strict macro parser, then laid out over its recovery CST.
-fn macro_syntax(
-    in src: Slice[u8],
-    in t: Tokens,
-    in lim: Limits,
-    inout w: Work,
-) -> Pass eff [Fail[FmtFail]] {
+fn macro_syntax(in src: Slice[u8], in t: Tokens, in lim: Limits, inout w: Work) -> Pass
+    eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let mut ml = profile_limits(src.len(), ntok, in lim);
     // The stage's work is charged twice, here and for the recovery parse.
@@ -4558,12 +4815,8 @@ fn has_macro_node(in nodes: Slice[u64]) -> bool {
 // `surface::syntax` with `opaque`: a source in the macro profile. Its
 // surface parse runs the expression macro check; without sugar it goes to
 // the strict macro parser instead.
-fn once_macro(
-    in src: Slice[u8],
-    in t: Tokens,
-    in lim: Limits,
-    inout w: Work,
-) -> Pass eff [Fail[FmtFail]] {
+fn once_macro(in src: Slice[u8], in t: Tokens, in lim: Limits, inout w: Work) -> Pass
+    eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let test_block = contains_test_block(in src, in t);
     charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
@@ -4751,7 +5004,7 @@ fn wrapped(
     let mut start = 0u64;
     let mut next = 0u64;
     let mut prefix = indent.len() +% MARKER.len();
-    while(prefix +% (flat.len() -% start)) > LINE_WIDTH && next < breaks.len() {
+    while (prefix +% (flat.len() -% start)) > LINE_WIDTH && next < breaks.len() {
         let mut best = next;
         let mut chosen = match breaks.try_get(next) {
             Option::Some(b) => b,
@@ -4788,11 +5041,94 @@ fn wrapped(
     output.extend(in flat[start..flat.len()]);
 }
 
-pub fn format_comments(
-    in source: Str,
-    max_input: u64,
-    max_output: u64,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+// Whether only blanks lie between the start of `pos`'s line and `pos`.
+fn starts_source_line(in src: Slice[u8], pos: u64) -> bool {
+    let mut k = pos;
+    loop {
+        if k == 0 {
+            return true;
+        }
+        let b = src.try_get(k -% 1).unwrap_or(LF);
+        if b == LF {
+            return true;
+        }
+        if b != SPACE && b != CR && b != HORIZONTAL_TAB {
+            return false;
+        }
+        k = k -% 1;
+    }
+}
+
+// The byte ranges `// fmt: off` ... `// fmt: on` leaves as written, as
+// (start, end) pairs: from the marker's end to the matching `// fmt: on`, the
+// closer of the delimiter it sits in, or the end of the source.
+fn fmt_off_ranges(in src: Slice[u8], in t: Tokens) -> ChunkSeq[u64] {
+    let mut ranges = ChunkSeq::new[u64]();
+    let n = t.kind.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let s = tok_start(in t, i);
+        if tok_kind(in t, i) == K_COMMENT
+            && starts_source_line(in src, s)
+            && text_is(in src, s, tok_end(in t, i), in FMT_OFF.as_bytes())
+        {
+            let mut depth: u64 = 0;
+            let mut j = i +% 1;
+            let mut stop = src.len();
+            loop {
+                if j >= n {
+                    break;
+                }
+                let k = tok_kind(in t, j);
+                if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
+                    depth = depth +% 1;
+                } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
+                    if depth == 0 {
+                        stop = tok_start(in t, j);
+                        break;
+                    }
+                    depth = depth -% 1;
+                } else if depth == 0
+                    && k == K_COMMENT
+                    && starts_source_line(in src, tok_start(in t, j))
+                    && text_is(in src, tok_start(in t, j), tok_end(in t, j), in FMT_ON.as_bytes())
+                {
+                    stop = tok_start(in t, j);
+                    break;
+                }
+                j = j +% 1;
+            }
+            ranges.push(tok_end(in t, i));
+            ranges.push(stop);
+            i = j;
+            continue;
+        }
+        i = i +% 1;
+    }
+    ranges
+}
+
+// Whether `pos` lies inside one of `ranges`.
+fn in_fmt_off(in ranges: ChunkSeq[u64], pos: u64) -> bool {
+    let mut r: u64 = 0;
+    loop {
+        if r >= ranges.len() {
+            return false;
+        }
+        let lo = ranges.try_get(r).unwrap_or(0);
+        let hi = ranges.try_get(r +% 1).unwrap_or(0);
+        if pos >= lo && pos < hi {
+            return true;
+        }
+        r = r +% 2;
+    }
+}
+
+pub fn format_comments(in source: Str, max_input: u64, max_output: u64) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     let src = source.as_bytes();
     if src.len() > max_input {
         fail(E_INPUT);
@@ -4822,11 +5158,12 @@ pub fn format_comments(
                 }),
         }
     };
+    let off = fmt_off_ranges(in src, in t);
     let mut output = ChunkSeq::new[u8]();
     let mut copied = 0u64;
     for i in 0..t.kind.len() {
         let marker = tok_start(in t, i);
-        if marker < copied || tok_kind(in t, i) != K_COMMENT {
+        if marker < copied || tok_kind(in t, i) != K_COMMENT || in_fmt_off(in off, marker) {
             continue;
         }
         let c = match clause(in src, marker) {
@@ -5000,6 +5337,39 @@ fn next_token(in t: Tokens, i: u64) -> u64 {
             return j;
         }
         j = j +% 1;
+    }
+}
+
+// `format_with_proof_comments`: `format`, then the standalone `// @verify`
+// comments of its output wrapped to the same ribbon, in one call. Text the
+// comment pass cannot lex keeps the layout `format` gave it.
+pub fn format_with_proof_comments(
+    in source: Str,
+    max_input_bytes: u64,
+    max_output_bytes: u64,
+    max_tokens: u64,
+    max_doc_nodes: u64,
+    max_depth: u64,
+    max_work: u64,
+) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+    let formatted = format(
+        in source,
+        max_input_bytes,
+        max_output_bytes,
+        max_tokens,
+        max_doc_nodes,
+        max_depth,
+        max_work,
+    );
+    let text = match String::from_utf8(in formatted.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return formatted,
+    };
+    handle Fail[FmtFail] in {
+        format_comments(in text.as_str(), max_input_bytes, max_output_bytes)
+    } with {
+        return v => v,
+        raise(_e, _) => formatted,
     }
 }
 
@@ -5406,13 +5776,8 @@ fn sort_items(inout rows: ChunkSeq[u32], in u: Uses, inout w: Work) eff [Fail[Fm
 
 // The statements `a..b` merged by module, with sorted names and modules, one
 // per line.
-fn write_run(
-    inout r#out: ChunkSeq[u8],
-    in u: Uses,
-    a: u64,
-    b: u64,
-    inout w: Work,
-) eff [Fail[FmtFail]] {
+fn write_run(inout r#out: ChunkSeq[u8], in u: Uses, a: u64, b: u64, inout w: Work)
+    eff [Fail[FmtFail]] {
     let mut order = ChunkSeq::new[u32]();
     for s in a..b {
         order.push(wrapping_u32(s));
@@ -5474,11 +5839,8 @@ fn write_run(
 
 // `src` with each run of its `use` statements normalized, or nothing when
 // every run already is.
-fn normalize_uses(
-    in src: Slice[u8],
-    in t: Tokens,
-    inout w: Work,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+fn normalize_uses(in src: Slice[u8], in t: Tokens, inout w: Work) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     let u = collect_uses(in src, in t);
     let count = u.first.len();
     let mut r#out = ChunkSeq::new[u8]();
@@ -5546,12 +5908,8 @@ fn same_source_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // (`list_commas`), which only the layout's own output shows, so the output's
 // layout is read for the commas it needs, and the source with them laid out
 // again until none is left.
-fn format_work(
-    in src: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-    normalize: bool,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+fn format_work(in src: Slice[u8], in lim: Limits, inout w: Work, normalize: bool) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
@@ -5612,11 +5970,8 @@ struct Round {
 }
 
 // The comma edits applied to `text`, in order of their offsets.
-fn apply_edits(
-    in text: Slice[u8],
-    in edits: Slice[u32],
-    inout w: Work,
-) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+fn apply_edits(in text: Slice[u8], in edits: Slice[u32], inout w: Work) -> ChunkSeq[u8]
+    eff [Fail[FmtFail]] {
     let count = edits.len() / EDIT_WORDS;
     charge(inout w, text.len());
     let mut order = ChunkSeq::new[u32]();
@@ -6079,12 +6434,8 @@ fn proof_format_limits() -> Limits {
 // `format_with_capture` with a capture: `format`, projecting the first
 // pass. A projection error comes back in the result; a formatter error is
 // raised.
-fn capture(
-    in original: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-    in pl: ProofLimits,
-) -> Verified eff [Fail[FmtFail]] {
+fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLimits) -> Verified
+    eff [Fail[FmtFail]] {
     if original.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
@@ -6448,12 +6799,8 @@ fn recovery_lex(in src: Slice[u8], in lim: Limits, inout w: Work) -> Tokens eff 
 }
 
 // `recovery::snapshot`: `parse_recovery` with `parser_limits`.
-fn recovery_snapshot(
-    in src: Slice[u8],
-    ntok: u64,
-    in lim: Limits,
-    inout w: Work,
-) -> Recovered eff [Fail[FmtFail]] {
+fn recovery_snapshot(in src: Slice[u8], ntok: u64, in lim: Limits, inout w: Work) -> Recovered
+    eff [Fail[FmtFail]] {
     if lim.max_depth == 0 {
         fail(E_DEPTH);
     }
@@ -6498,11 +6845,8 @@ fn recovery_snapshot(
 
 // `top_level_starts`: the start of every significant token outside all
 // delimiters, in order. A mismatched closer is `Syntax`.
-fn top_level_starts(
-    in t: Tokens,
-    in lim: Limits,
-    inout w: Work,
-) -> ChunkSeq[u64] eff [Fail[FmtFail]] {
+fn top_level_starts(in t: Tokens, in lim: Limits, inout w: Work) -> ChunkSeq[u64]
+    eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
     let max_depth = min64(lim.max_depth, MAX_NESTING);
     charge(inout w, cmul(ntok, SIZE_USIZE));
@@ -6578,11 +6922,8 @@ struct Formatted {
     r#out: ChunkSeq[u8],
 }
 
-fn format_declaration(
-    in piece: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-) -> Formatted eff [Fail[FmtFail]] {
+fn format_declaration(in piece: Slice[u8], in lim: Limits, inout w: Work) -> Formatted
+    eff [Fail[FmtFail]] {
     handle Fail[FmtFail] in {
         Formatted { ok: true, r#out: format_work(in piece, in lim, inout w, false) }
     } with {
@@ -6794,11 +7135,8 @@ fn inventory_equal(
     true
 }
 
-fn recovery_run(
-    in src: Slice[u8],
-    in lim: Limits,
-    inout w: Work,
-) -> RecoveryFormat eff [Fail[FmtFail]] {
+fn recovery_run(in src: Slice[u8], in lim: Limits, inout w: Work) -> RecoveryFormat
+    eff [Fail[FmtFail]] {
     let before_tokens = recovery_lex(in src, in lim, inout w);
     let before = recovery_snapshot(in src, before_tokens.kind.len(), in lim, inout w);
     let first = recovery_once(in src, in before, in before_tokens, in lim, inout w);
@@ -6903,7 +7241,7 @@ fn recovery_check(
     {
         fail(E_IDEMPOTENT);
     }
-    ! same_text(in src, 0, src.len(), in r#out, 0, r#out.len())
+    !same_text(in src, 0, src.len(), in r#out, 0, r#out.len())
 }
 
 // `format_recovery_source(source, limits)`: the proposal, or the error in
@@ -6974,7 +7312,8 @@ test {
     const TEST_MAX_DEPTH: u64 = 24;
     const TEST_MAX_WORK: u64 = 4194304;
 
-    fn formats_equal(in messy: Str, in canonical: Str) -> bool {
+    // Whether `messy` formats to exactly `canonical`.
+    fn formats_to(in messy: Str, in canonical: Str) -> bool {
         handle Fail[FmtFail] in {
             let a = format(
                 in messy,
@@ -6985,16 +7324,7 @@ test {
                 TEST_MAX_DEPTH,
                 TEST_MAX_WORK,
             );
-            let b = format(
-                in canonical,
-                TEST_MAX_BYTES,
-                TEST_MAX_BYTES,
-                TEST_MAX_TOKENS,
-                TEST_MAX_NODES,
-                TEST_MAX_DEPTH,
-                TEST_MAX_WORK,
-            );
-            same_text(in a.as_slice(), 0, a.len(), in b.as_slice(), 0, b.len())
+            same_text(in a.as_slice(), 0, a.len(), in canonical.as_bytes(), 0, canonical.len())
         } with {
             return ok => ok,
             raise(_e, _) => false,
@@ -7118,6 +7448,13 @@ test {
         }
     }
 
+    fn test_a_comment_after_the_last_match_arm_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2 // other\n    }\n}\n",
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2 // other\n    }\n}\n",
+        )
+    }
+
     // `source` formatted with the test limits, exactly `expected`.
     fn formats_to(in source: Str, in expected: Str) -> bool {
         handle Fail[FmtFail] in {
@@ -7212,14 +7549,72 @@ test {
         }
     }
 
-    fn test_ch3_four_axis_struct_decls() -> bool {
-        formats_equal(
-            in "linear+lifo struct Guard{id:u64}",
-            in "linear + lifo struct Guard { id: u64 }\n",
+    fn formats_with_proof_comments(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format_with_proof_comments(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_proof_comments_are_wrapped_with_the_rest_of_the_file() -> bool {
+        formats_with_proof_comments(
+            in "fn f(x:u64)->u64 {\n    x\n}\n// @verify ensures result ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS\n// @verify     || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)\n",
+            in "fn f(x: u64) -> u64 {\n    x\n}\n// @verify ensures result\n// @verify     ==> !(reps.len() != steps.len() || steps.len() == 0 || steps.len() > MAX_STEPS\n// @verify         || steps.len() > budget || columns == 0 || columns > MAX_COLUMNS)\n",
         )
-            && formats_equal(
+    }
+
+    fn test_proof_comments_in_a_fmt_off_region_stay_as_written() -> bool {
+        formats_with_proof_comments(
+            in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result==0\n    0\n}\n",
+            in "fn f() -> u64 {\n    // fmt: off\n    // @verify ensures result==0\n    // fmt: on\n    // @verify ensures result == 0\n    0\n}\n",
+        )
+    }
+
+    fn test_a_short_item_stays_on_one_line() -> bool {
+        formats_verbatim(
+            in "fn zero() -> u64 {\n    0\n}\nstruct Guard {\n    id: u64\n}\n",
+            in "fn zero() -> u64 { 0 }\nstruct Guard { id: u64 }\n",
+        )
+            && formats_verbatim(
+                in "fn name(x: u64) -> u64 { x }\nstruct Pair { a: u64, b: u64 }\nstruct Trail { a: u64, }\nfn stmt() -> u64 { let a = 1; a }\n",
+                in "fn name(x: u64) -> u64 {\n    x\n}\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\n\nstruct Trail {\n    a: u64,\n}\n\nfn stmt() -> u64 {\n    let a = 1;\n    a\n}\n",
+            )
+    }
+
+    fn test_extra_whitespace_in_a_short_header_is_not_counted() -> bool {
+        formats_short(
+            in "fn                                                  zero()   ->   u64   {   0   }\n",
+            in "fn zero() -> u64 { 0 }\n",
+        )
+    }
+
+    fn test_a_chain_keeps_a_receiver_of_eight_columns_on_its_line() -> bool {
+        formats_verbatim(
+            in "fn f() -> u64 {\n    q.plan.push(Node { kind: 2, a: b.kind, b: plan, c: rhs, d: on, e: 0, f: none(), g: none(), h: 1 });\n    0\n}\n",
+            in "fn f() -> u64 {\n    q.plan.push(Node {\n        kind: 2,\n        a: b.kind,\n        b: plan,\n        c: rhs,\n        d: on,\n        e: 0,\n        f: none(),\n        g: none(),\n        h: 1\n    });\n    0\n}\n",
+        )
+    }
+
+    fn test_ch3_four_axis_struct_decls() -> bool {
+        formats_to(
+            in "linear+lifo struct Guard{id:u64}",
+            in "linear + lifo struct Guard {\n    id: u64\n}\n",
+        )
+            && formats_to(
                 in "pinned+uncontended struct Cell{value:u64}",
-                in "pinned + uncontended struct Cell { value: u64 }\n",
+                in "pinned + uncontended struct Cell {\n    value: u64\n}\n",
             )
     }
 
@@ -7270,32 +7665,137 @@ test {
     }
 
     fn test_ch3_ghost_struct_and_at_zero() -> bool {
-        formats_equal(
+        formats_to(
             in "ghost linear struct DmaSlotPerm[@slot:u32]{}",
             in "ghost linear struct DmaSlotPerm[@slot: u32] {}\n",
         )
-            && formats_equal(
+            && formats_to(
                 in "fn use_perm(@0 p:DmaSlotPerm[0])->u64{let @0 q=p;0}",
-                in "fn use_perm(@0 p: DmaSlotPerm[0]) -> u64 { let @0 q = p; 0 }\n",
+                in "fn use_perm(@0 p: DmaSlotPerm[0]) -> u64 {\n    let @0 q = p;\n    0\n}\n",
             )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_clauses(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK,
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_where_and_ensures_move_to_lines_of_their_own_when_the_header_is_long() -> bool {
+        formats_clauses(
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64 where first_argument < second_argument ensures result >= first_argument && result <= second_argument { first_argument }\n",
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64\n    where first_argument < second_argument\n    ensures result >= first_argument && result <= second_argument {\n    first_argument\n}\n",
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x { x }\n",
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x {\n    x\n}\n",
+            )
+    }
+
+    fn test_an_effect_row_wraps_before_the_parameters() -> bool {
+        formats_clauses(
+            in "fn open_longer_name(in path: Slice[u8], limit: u64) -> Opened eff [Ffi[StdFs], Fail[FmtStop], Alloc] { 0 }\n",
+            in "fn open_longer_name(in path: Slice[u8], limit: u64) -> Opened\n    eff [Ffi[StdFs], Fail[FmtStop], Alloc] {\n    0\n}\n",
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 eff [Alloc] { x }\n",
+                in "fn short(x: u64) -> u64 eff [Alloc] {\n    x\n}\n",
+            )
+    }
+
+    fn test_a_field_named_ensures_is_not_a_clause() -> bool {
+        formats_clauses(
+            in "struct Contract { requires: u32, ensures: u32 }\n",
+            in "struct Contract {\n    requires: u32,\n    ensures: u32\n}\n",
+        )
     }
 
     fn test_ch3_field_at_at_mode_override() -> bool {
-        formats_equal(
+        formats_to(
             in "struct Boxed{raw:u64 @@ linear+portable}",
-            in "struct Boxed { raw: u64 @@linear + portable }\n",
+            in "struct Boxed {\n    raw: u64 @@ linear + portable\n}\n",
         )
+            && formats_to(
+                in "struct Boxed{raw:u64 @@copy}",
+                in "struct Boxed {\n    raw: u64 @@copy\n}\n",
+            )
     }
 
     fn test_ch3_generic_mode_bound_and_capsule() -> bool {
-        formats_equal(
+        formats_to(
             in "fn send[T:mod portable+uncontended](sink x:T)->Capsule[T]{Capsule::seal(x)}",
-            in "fn send[T: mod portable + uncontended](sink x: T) -> Capsule[T] { Capsule::seal(x) }\n",
+            in "fn send[T: mod portable + uncontended](sink x: T) -> Capsule[T] {\n    Capsule::seal(x)\n}\n",
         )
-            && formats_equal(
+            && formats_to(
                 in "fn recv[T:mod portable+uncontended](sink c:Capsule[T])->T{Capsule::open(c)}",
-                in "fn recv[T: mod portable + uncontended](sink c: Capsule[T]) -> T { Capsule::open(c) }\n",
+                in "fn recv[T: mod portable + uncontended](sink c: Capsule[T]) -> T {\n    Capsule::open(c)\n}\n",
             )
+    }
+
+    // A leading `!`, `-` or `~` after a block or a `;` is unary.
+    fn test_unary_operator_after_a_block() -> bool {
+        formats_to(
+            in "fn f(x:bool)->bool{if x{return true;}\n!x}",
+            in "fn f(x: bool) -> bool {\n    if x {\n        return true;\n    }\n    !x\n}\n",
+        )
+            && formats_to(
+                in "fn f(x:i64)->i64{loop{break;}\n-x}",
+                in "fn f(x: i64) -> i64 {\n    loop {\n        break;\n    }\n    -x\n}\n",
+            )
+            && formats_to(in "fn f(x:i64)->i64{x-1}", in "fn f(x: i64) -> i64 {\n    x - 1\n}\n")
+    }
+
+    // `while`, `for` and `where` keep the space before their `(`; a call of a
+    // function with such a name does not get one.
+    fn test_keywords_before_a_parenthesis() -> bool {
+        formats_to(
+            in "fn f(n:u64){while(n+%1)<2{break;}}",
+            in "fn f(n: u64) {\n    while (n +% 1) < 2 {\n        break;\n    }\n}\n",
+        )
+            && formats_to(
+                in "impl [A:Eq,B:Eq] Eq for(A,B){}",
+                in "impl [A: Eq, B: Eq] Eq for (A, B) {}\n",
+            )
+            && formats_to(
+                in "fn for(x:i64)->i64{x}\nfn break()->i64{3}\nfn f()->i64{wrapping_add(break(),for(4))}",
+                in "fn for(x: i64) -> i64 {\n    x\n}\n\nfn break() -> i64 {\n    3\n}\n\nfn f() -> i64 {\n    wrapping_add(break(), for(4))\n}\n",
+            )
+    }
+
+    // An attribute that marks a declaration stands on a line of its own.
+    fn test_declaration_attributes_take_their_own_line() -> bool {
+        formats_to(in "@allow(unused) fn f(){}", in "@allow(unused)\nfn f() {}\n")
+            && formats_to(
+                in "@must_inspect pub fn f()->u64{1}",
+                in "@must_inspect\npub fn f() -> u64 {\n    1\n}\n",
+            )
+            && formats_to(in "@trusted fn f(){}", in "@trusted\nfn f() {}\n")
+            && formats_to(
+                in "fn f(x:u64)->u64{let q=@allow(unused){x};q}",
+                in "fn f(x: u64) -> u64 {\n    let q = @allow(unused) {\n        x\n    };\n    q\n}\n",
+            )
+    }
+
+    // The item after an item with a lint attribute is set off by a blank line.
+    fn test_lint_attribute_starts_an_item() -> bool {
+        formats_to(
+            in "fn a(){let x=1;let y=x;}\n@deny(unused) fn b(){}",
+            in "fn a() {\n    let x = 1;\n    let y = x;\n}\n\n@deny(unused)\nfn b() {}\n",
+        )
     }
 
     // `canonical` is the exact output, not another input that formats alike.
