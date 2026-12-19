@@ -10,6 +10,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+const INVALID_SCENARIO: &str = "vesper-sim: invalid scenario:";
+
 const USAGE: &str = "vesper-sim: usage: vesper-sim record <source.ves> <scenario.json> [recording.json]\n       vesper-sim replay <source.ves> <scenario.json> <recording.json>\n";
 
 struct Fixture(PathBuf);
@@ -46,6 +48,24 @@ fn failed(output: &Output) -> String {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+/// Checks the answer to a scenario the decode and the checks judged: the
+/// `expected` error text, or (`None`) anything but an invalid-scenario error,
+/// because a valid scenario goes on to run (version 1) or to the answer of the
+/// part of the session not ported yet.
+fn judged(output: &Output, expected: Option<&str>, input: &str) {
+    match expected {
+        Some(message) => assert_eq!(
+            failed(output),
+            format!("vesper-sim: invalid scenario: {message}\n"),
+            "{input}"
+        ),
+        None => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.starts_with(INVALID_SCENARIO), "{input}: {stderr}");
+        }
+    }
 }
 
 #[test]
@@ -150,14 +170,10 @@ fn scenario_decode_answers_like_serde_json() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "ok.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "ok.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
@@ -188,14 +204,10 @@ fn model_answers_like_the_rust_session() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "ok.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "ok.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
@@ -227,14 +239,10 @@ fn model_scenarios_validate_like_the_rust_session() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "model.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "model.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
@@ -268,14 +276,10 @@ fn warp_answers_like_the_rust_session() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "xdp.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "xdp.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
@@ -303,14 +307,10 @@ fn xdp_bindings_validate_like_the_rust_session() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "xdp.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "xdp.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
@@ -341,14 +341,10 @@ fn validate_answers_like_the_rust_session() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "validate.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "validate.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
@@ -383,16 +379,103 @@ fn host_values_answer_like_the_rust_session() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
-        let expected = match case["expected"].as_str() {
-            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
-            None => NOT_PORTED.to_string(),
-        };
-        assert_eq!(
-            failed(&f.sim(&["record", "values.ves", "scenario.json"])),
-            expected,
-            "{input}"
+        judged(
+            &f.sim(&["record", "values.ves", "scenario.json"]),
+            case["expected"].as_str(),
+            input,
         );
         cases += 1;
     }
     assert!(cases >= MIN_VALUES_CASES, "{cases}");
+}
+
+/// The program `record.jsonl` runs: two source tasks under SimPulse with a
+/// virtual clock, sleeps, yields and scripted network I/O.
+const PIPELINE_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/pipeline.ves");
+
+/// Version 1 scenarios (the pipeline scenario with random mutations: seeds,
+/// arguments, delays, outcomes, responses, script entries removed or
+/// repeated, limits, fuel, cancellation, task entries) and what the Rust
+/// `vesper-sim record pipeline.ves scenario.json REC` printed and wrote for
+/// each. The recording keeps everything but `executable_sha256`, which binds
+/// the running executable and so differs.
+const RECORD_CASES: &str = include_str!("../../../tests/fixtures/sim/record.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 150).
+const MIN_RECORD_CASES: usize = 140;
+
+/// The digest line a recording carries for the executable that wrote it.
+const EXECUTABLE_DIGEST_KEY: &str = "\"executable_sha256\": \"";
+
+/// The length of a SHA-256 digest in hex.
+const DIGEST_HEX_LENGTH: usize = 64;
+
+/// The recording with its executable digest replaced by `X`, which must be a
+/// SHA-256 digest in hex.
+fn masked(recording: &str) -> String {
+    let start = recording.find(EXECUTABLE_DIGEST_KEY).unwrap() + EXECUTABLE_DIGEST_KEY.len();
+    let digest = &recording[start..start + DIGEST_HEX_LENGTH];
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
+    format!(
+        "{}X{}",
+        &recording[..start],
+        &recording[start + DIGEST_HEX_LENGTH..]
+    )
+}
+
+#[test]
+fn record_answers_like_the_rust_session() {
+    let f = Fixture::new();
+    f.write("pipeline.ves", PIPELINE_PROGRAM);
+    let mut cases = 0;
+    for line in RECORD_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let _ = fs::remove_file(f.0.join("REC"));
+        let output = f.sim(&["record", "pipeline.ves", "scenario.json", "REC"]);
+        assert_eq!(
+            output.status.code().map(i64::from),
+            case["status"].as_i64(),
+            "{input}"
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            case["stdout"].as_str().unwrap(),
+            "{input}"
+        );
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            case["stderr"].as_str().unwrap(),
+            "{input}"
+        );
+        let recording = fs::read_to_string(f.0.join("REC")).ok();
+        assert_eq!(
+            recording.as_deref().map(masked).as_deref(),
+            case["recording"].as_str(),
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_RECORD_CASES, "{cases}");
+}
+
+#[test]
+fn replay_is_not_ported_yet() {
+    let f = Fixture::new();
+    f.write("pipeline.ves", PIPELINE_PROGRAM);
+    let scenario = RECORD_CASES
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|case| case["status"].as_i64() == Some(0))
+        .unwrap()["input"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.write("scenario.json", &scenario);
+    f.write("recording.json", "{}");
+    assert_eq!(
+        failed(&f.sim(&["replay", "pipeline.ves", "scenario.json", "recording.json"])),
+        NOT_PORTED
+    );
 }
