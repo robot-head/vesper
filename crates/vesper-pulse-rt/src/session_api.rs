@@ -19,8 +19,9 @@ use vesper_fiber_abi::{
     evidence::{EvidenceRegistry, EvidenceVector, Installation},
     fiber::{EntryFn, Exit, Outcome},
 };
+use vesper_pulse::driver::DriverKind;
 
-/// Slots the readiness driver this runtime used to open was sized for.
+/// Slots of the readiness driver started to check `VESPER_PULSE_DRIVER`.
 const DRIVER_ENTRIES: u32 = 64;
 
 /// What a start or a resume reports.
@@ -359,8 +360,116 @@ fn descriptor_of(file: &File) -> i64 {
         .map_or(NO_INPUT, crate::input_windows::register_source)
 }
 
-/// Make a session: check the driver preference, install `effects` parking
-/// handlers and make the fiber. Returns its handle, or 0 with the reason in `pulse_rt_last_error`.
+/// `pulse_rt_driver_env` flags above the 32 bits of text length.
+const DRIVER_ENV_NOT_UNICODE: u64 = 1 << 32;
+const DRIVER_ENV_UNSET: u64 = 1 << 33;
+
+#[cfg(test)]
+thread_local! {
+    /// What a test sets `VESPER_PULSE_DRIVER` to for the session it runs
+    /// (`Some(None)` is unset); the process's environment is shared.
+    pub(crate) static DRIVER_OVERRIDE: RefCell<Option<Option<std::ffi::OsString>>> =
+        const { RefCell::new(None) };
+}
+
+fn driver_env_value() -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Some(value) = DRIVER_OVERRIDE.with(|o| o.borrow().clone()) {
+        return value;
+    }
+    std::env::var_os(vesper_pulse::select::DRIVER_ENV)
+}
+
+/// Copy `VESPER_PULSE_DRIVER` out as `exit_data` does. A value that is text
+/// comes back trimmed; one that is not is lossy and flagged
+/// `DRIVER_ENV_NOT_UNICODE`; a variable that is not set returns
+/// `DRIVER_ENV_UNSET`.
+///
+/// # Safety
+/// `buf` holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_driver_env(buf: *mut u8, cap: usize) -> u64 {
+    match driver_env_value().map(std::ffi::OsString::into_string) {
+        None => DRIVER_ENV_UNSET,
+        Some(Ok(text)) => copy_out(text.trim().as_bytes(), buf, cap),
+        Some(Err(raw)) => {
+            copy_out(raw.to_string_lossy().as_bytes(), buf, cap) | DRIVER_ENV_NOT_UNICODE
+        }
+    }
+}
+
+/// Copy `text` out as Rust's `{:?}` writes a string, quotes included.
+///
+/// # Safety
+/// `text` holds `text_len` bytes of UTF-8 and `buf` holds `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pulse_rt_debug_quote(
+    text: *const u8,
+    text_len: usize,
+    buf: *mut u8,
+    cap: usize,
+) -> u64 {
+    let bytes: &[u8] = if text_len == 0 {
+        &[]
+    } else {
+        // SAFETY: by the contract above.
+        unsafe { std::slice::from_raw_parts(text, text_len) }
+    };
+    copy_out(
+        format!("{:?}", String::from_utf8_lossy(bytes)).as_bytes(),
+        buf,
+        cap,
+    )
+}
+
+/// The `index`th driver the host tries in order, as a code 1 to 4 (the
+/// order of `DriverKind::ALL`), or 0 past the last.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_host_driver(index: u64) -> u64 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| vesper_pulse::select::host_order().get(i))
+        .and_then(|kind| DriverKind::ALL.iter().position(|k| k == kind))
+        .map_or(0, |at| at as u64 + 1)
+}
+
+/// What `pulse_rt_driver_start` returns.
+const DRIVER_STARTED: u64 = 0;
+const DRIVER_NOT_COMPILED: u64 = 1;
+const DRIVER_FAILED: u64 = 2;
+
+/// Start the driver with code `kind` and drop it. A failure's text is in
+/// `pulse_rt_last_error`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pulse_rt_driver_start(kind: u64) -> u64 {
+    use vesper_pulse::select::{AnyDriver, SelectError};
+    let Some(kind) = usize::try_from(kind)
+        .ok()
+        .and_then(|k| k.checked_sub(1))
+        .and_then(|k| DriverKind::ALL.get(k).copied())
+    else {
+        fail("unknown pulse driver code".into());
+        return DRIVER_FAILED;
+    };
+    match catch_unwind(|| AnyDriver::<()>::start(kind, DRIVER_ENTRIES).map(drop)) {
+        Ok(Ok(())) => DRIVER_STARTED,
+        Ok(Err(SelectError::NotCompiled(_))) => DRIVER_NOT_COMPILED,
+        Ok(Err(SelectError::Unavailable(skipped))) => {
+            fail(skipped.error.to_string());
+            DRIVER_FAILED
+        }
+        Ok(Err(other)) => {
+            fail(other.to_string());
+            DRIVER_FAILED
+        }
+        Err(_) => {
+            fail("starting the driver panicked".into());
+            DRIVER_FAILED
+        }
+    }
+}
+
+/// Make a session: install `effects` parking handlers and make the fiber. Returns its handle, or 0 with the reason in `pulse_rt_last_error`.
 ///
 /// # Safety
 /// `entry` must remain mapped and obey the fiber ABI v2 contract; the sizes
@@ -368,9 +477,6 @@ fn descriptor_of(file: &File) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pulse_rt_session_open(entry: u64, frame_bytes: u64, effects: u64) -> u64 {
     let open = || -> Result<Box<Session>, String> {
-        // A session is one fiber, so no driver multiplexes its reads; opening
-        // one still reports a bad `VESPER_PULSE_DRIVER` as it always did.
-        vesper_pulse::select::open_from_env::<()>(DRIVER_ENTRIES).map_err(|e| e.to_string())?;
         let handlers: Vec<_> = (1..=effects as u32).map(Installation::parking).collect();
         let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &handlers)
             .map_err(|e| e.to_string())?;
