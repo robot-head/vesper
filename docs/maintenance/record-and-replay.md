@@ -141,7 +141,8 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   differently.
 - `c<id>.<step>` chains the rows of one test. The rows share one scratch
   directory and replay in step order, and each row's `files` holds only what
-  changed since the previous row ended.
+  changed since the previous row ended, and a file the test removed is a
+  removal entry that the replay applies before the row runs.
 - `cwd` is `$R` for the repository, `$S` for the scratch directory and
   `$S/<dir>` for a directory below it.
 - `o<outputs>` lists the files the run created or changed: for each, its
