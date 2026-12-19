@@ -7,8 +7,7 @@
 //! each test folds the `Debug` text of every result, in order, into a
 //! SHA-256 digest and compares it with the digest the Rust build gave on
 //! the same inputs, recorded in `tests/data/port_differential.sha256` at
-//! the last commit with the Rust implementation (see the lane report,
-//! docs/parallel-results/rust-exit-aegis.md). The inputs are generated
+//! the last commit with the Rust implementation. The inputs are generated
 //! from fixed seeds, so the digest covers exactly the cases the paired
 //! differential compared. `AEGIS_DIFFERENTIAL_RECORD=1` prints the
 //! digests instead of checking them.

@@ -43,7 +43,7 @@
 //!
 //! The two arms are two builds of this example, in separate worker
 //! processes: before #1069 replaced the Rust kernels they were the Rust
-//! build and the `vesper-port` build (docs/parallel-results/port-p3b-flux.md);
+//! build and the `vesper-port` build;
 //! now build it at two revisions to compare them. Each worker runs one batch
 //! of the workload per request on stdin; the driver times each request with
 //! `vesper-bench`'s `run_abba`, so both arms carry the same pipe round trip.
