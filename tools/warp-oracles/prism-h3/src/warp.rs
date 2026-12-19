@@ -17,9 +17,9 @@ use vesper_warp::stream::{Priority, Role, StreamError, stream_id};
 use vesper_warp_shard::SlotHandle;
 use vesper_warp_umem::XskBackend;
 
-use crate::error::Code;
-use crate::priority::MAX_URGENCY;
-use crate::transport::{ReadOutcome, Transport, TransportError};
+use vesper_prism_h3::error::Code;
+use vesper_prism_h3::priority::MAX_URGENCY;
+use vesper_prism_h3::transport::{ReadOutcome, Transport, TransportError};
 
 /// Per-connection discovery state that outlives one adapter borrow.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

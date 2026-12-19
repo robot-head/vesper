@@ -7,11 +7,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use oracle_prism_h3::warp::{PeerStreams, WarpTransport};
 use vesper_prism_h3::client::{ClientConnection, ClientEvent, ClientRequest};
 use vesper_prism_h3::connection::{Event, H3Config, Response, ServerConnection, Session};
 use vesper_prism_h3::qpack::Field;
 use vesper_prism_h3::session::{DatagramPath, SessionEvent};
-use vesper_prism_h3::warp::{PeerStreams, WarpTransport};
 use vesper_warp::endpoint::{Discard, EndpointConfig, RxOutcome, TxTap, WarpEndpoint};
 use vesper_warp::handshake::tls::FixedTime;
 use vesper_warp::handshake::tls::rustls::RootCertStore;
@@ -27,9 +27,12 @@ use vesper_warp_umem::{SoftNic, SoftNicMode, UmemConfig};
 
 const MS: u64 = 1_000_000;
 const ALPN: &[u8] = b"h3";
-const TEST_CA: &[u8] = include_bytes!("fixtures/test-ca.der");
-const SERVER_CERT: &[u8] = include_bytes!("fixtures/server.der");
-const SERVER_KEY: &[u8] = include_bytes!("fixtures/server.key.der");
+const TEST_CA: &[u8] =
+    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/test-ca.der");
+const SERVER_CERT: &[u8] =
+    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.der");
+const SERVER_KEY: &[u8] =
+    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.key.der");
 const NOW_SECS: u64 = 1_893_456_000;
 
 #[derive(Default)]
@@ -594,11 +597,9 @@ fn urgent_first(streams: StreamConfig) {
     assert_eq!(order, [ids[1], ids[0]]);
 }
 
-#[cfg(feature = "vesper-endpoint")]
-#[path = "support/endpoint.rs"]
+#[path = "../../../../crates/vesper-prism-h3/tests/support/endpoint.rs"]
 mod endpoint;
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn webtransport_over_vesper_endpoint() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -609,7 +610,6 @@ fn webtransport_over_vesper_endpoint() {
     session_exchange(resumed);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 fn session_exchange(mut net: endpoint::Pair) {
     const POLLS: usize = 2_000;
     const SESSION_LIMIT: u64 = 2;
