@@ -1,6 +1,5 @@
 //! Vesper Kinetic (design §36): bit-deterministic physics host library.
 //!
-//! * `detfloat` (feature `detfloat-audit`): the §36.5 DetFloat auditor over real Cranelift IR.
 //! * [`morton`]: branchless 30-bit 3D Morton codes (optional BMI2 path).
 //! * [`coloring`]: deterministic greedy constraint-graph colouring.
 //! * [`tile`] and [`world`]: AoSoA rigid-body tiles and a fixed-timestep XPBD
@@ -39,8 +38,6 @@ pub mod articulation;
 pub mod coloring;
 pub mod couple;
 pub mod crmath;
-#[cfg(feature = "detfloat-audit")]
-pub mod detfloat;
 pub mod diff;
 pub mod fastmath;
 pub mod gjk;
@@ -60,8 +57,7 @@ pub mod world;
 // dependent use it. The package `vesper-kinetic` is the port-backed build,
 // whose build script links the Vesper port in vesper/ and sets
 // cfg(vesper_port); the ported modules then forward to it. See "Crates the
-// compiler links" in docs/maintenance/porting-a-crate.md and
-// docs/parallel-results/port-p3b-kinetic.md.
+// compiler links" in docs/maintenance/porting-a-crate.md.
 #[cfg(vesper_port)]
 mod port;
 
@@ -88,8 +84,6 @@ pub use articulation::{
 };
 pub use coloring::{BodyId, Colorer, ColoringError, ConstraintBodies, MultiColorer};
 pub use couple::{CoupledError, CoupledWorld, CouplingConfig};
-#[cfg(feature = "detfloat-audit")]
-pub use detfloat::{AuditError, DetFloatPolicy, ReductionOrder, VerifierFinding, audit};
 pub use morton::MortonError;
 pub use rigid::{
     CcdConfig, ColliderShape, ContactManifold, GroundPlane, JointDrive, JointKind, RigidBody,

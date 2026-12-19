@@ -10,16 +10,15 @@
 //! # Method
 //!
 //! Each call evaluates the function in exact integer fixed-point arithmetic
-//! (vesper/src/bignum.ves in the port build, `num-bigint` in the seed
-//! build) with a rigorous absolute error bound, then rounds both ends of the
-//! error interval. When both ends round to the same float, that float is the
-//! correctly rounded result (rounding is monotone). Otherwise the
-//! precision is doubled and the evaluation repeated (Ziv's strategy, as in
+//! (vesper/src/bignum.ves) with a rigorous absolute error bound, then rounds
+//! both ends of the error interval. When both ends round to the same float,
+//! that float is the correctly rounded result (rounding is monotone). Otherwise
+//! the precision is doubled and the evaluation repeated (Ziv's strategy, as in
 //! MPFR). No hardware floating-point instruction influences the result: the
 //! inputs are decoded into integers, every intermediate is an integer, and the
 //! final rounding is integer code. The only exact cases (`exp(0)`, `log(1)`,
-//! `sin(0)`, `cos(0)` and the Annex F specials) are handled before the loop;
-//! by the Lindemann–Weierstrass theorem every other finite input has a
+//! `sin(0)`, `cos(0)` and the Annex F specials) are handled before the loop; by
+//! the Lindemann–Weierstrass theorem every other finite input has a
 //! transcendental, hence non-dyadic, result, so the loop terminates.
 //!
 //! This is a multiprecision evaluator, not a port of CORE-MATH: binding
@@ -31,27 +30,10 @@
 //! cross-architecture output hash.
 
 // The port-backed build calls the Vesper port (vesper/src/crmath.ves over
-// vesper/src/bignum.ves); the seed build calls the frozen Rust evaluator in
-// seed/src/engine/crmath.rs (SH6 lane 9, #1404).
+// vesper/src/bignum.ves).
 
 #[cfg(vesper_port)]
 use std::cell::RefCell;
-
-/// Symbols under which Vesper code calls these functions. The DetFloat
-/// auditor accepts calls to them (see
-/// `crate::detfloat::DetFloatPolicy::with_correctly_rounded_math`).
-pub const SYMBOLS: &[&str] = &[
-    "vesper_crmath_sin",
-    "vesper_crmath_cos",
-    "vesper_crmath_atan2",
-    "vesper_crmath_exp",
-    "vesper_crmath_log",
-    "vesper_crmath_sinf",
-    "vesper_crmath_cosf",
-    "vesper_crmath_atan2f",
-    "vesper_crmath_expf",
-    "vesper_crmath_logf",
-];
 
 /// How often this thread's calls hit the evaluator's precision cap
 /// (expected: never). The port does not count, so its build reports 0.

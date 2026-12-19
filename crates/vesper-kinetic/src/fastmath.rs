@@ -25,9 +25,7 @@
 //! half a binary32 ULP plus the (much smaller) binary64 error; they almost
 //! always return the correctly rounded value.
 
-// The port-backed build calls the Vesper port (vesper/src/fastmath.ves);
-// the seed build calls the frozen Rust engine in
-// seed/src/engine/fastmath.rs.
+// The port-backed build calls the Vesper port (vesper/src/fastmath.ves).
 
 /// Largest distance, in binary64 ULPs (steps between adjacent floats), from
 /// a binary64 function's result to the correctly rounded result.
@@ -36,22 +34,6 @@ pub const F64_MAX_ULP: u64 = 1;
 /// Largest distance, in binary32 ULPs, from a binary32 function's result to
 /// the correctly rounded result.
 pub const F32_MAX_ULP: u64 = 1;
-
-/// Symbols under which Vesper code calls these functions (the DetFloat
-/// auditor accepts them, see
-/// `crate::detfloat::DetFloatPolicy::with_fast_deterministic_math`).
-pub const SYMBOLS: &[&str] = &[
-    "vesper_fastmath_sin",
-    "vesper_fastmath_cos",
-    "vesper_fastmath_atan2",
-    "vesper_fastmath_exp",
-    "vesper_fastmath_log",
-    "vesper_fastmath_sinf",
-    "vesper_fastmath_cosf",
-    "vesper_fastmath_atan2f",
-    "vesper_fastmath_expf",
-    "vesper_fastmath_logf",
-];
 
 /// `e^x` (binary64), within [`F64_MAX_ULP`] of the correctly rounded value.
 pub fn exp(x: f64) -> f64 {
