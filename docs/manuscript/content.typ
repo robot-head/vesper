@@ -9196,7 +9196,7 @@ theorem retraction_cancels (w : Int) : w + (-w) = 0
     [#link(<ch-37>)[Chapter 40]], [Vesper Aura (Native UI Framework)], [`@vesper/aura` (`packages/vesper-aura`, `.vsys` for GTK 4 / WinUI 3 / SwiftUI): view-delta calculus, `UiThread`, `SimAura`],
     [#link(<ch-38>)[Chapter 41]], [Vesper Ignis (Tri-Backend 3D Engine)], [`@vesper/ignis` (`packages/vesper-ignis`, `.vsys` for Vulkan 1.4 / D3D12 / Metal 4): WASI Slang, committed SPIR-V, static hazard barriers],
     [#link(<ch-39>)[Chapter 42]], [Vesper Kinetic (Deterministic Physics)], [`@vesper/kinetic` (`crates/vesper-kinetic/vesper`): `eff [DetFloat]`, graph-colored SIMD XPBD, Morton LBVH, rollback],
-    [#link(<ch-40>)[Chapter 43]], [Vesper Resonance (Realtime DSP & Control)], [`@vesper/resonance` (`crates/vesper-resonance/vesper`): `@realtime`, wait-free SPSC rings, automatic PDC delay graphs],
+    [#link(<ch-40>)[Chapter 43]], [Vesper Resonance (Realtime DSP & Control)], [`@vesper/resonance` (`packages/vesper-resonance`): `@realtime`, wait-free SPSC rings, automatic PDC delay graphs],
     [#link(<ch-41>)[Chapter 44]], [Vesper Tensor (Shape-Checked ML & LLM)], [`@vesper/tensor` (`crates/vesper-tensor/vesper`, `@vesper/egraph` fusion): monomial shapes, `wire struct` quantization, `KvPageLease` GQA],
   ),
   kind: table,
@@ -9947,7 +9947,7 @@ theorem morton_10bit_injective (x y z x' y' z' : Nat)
 <ch-40>
 #chapter-deck[Callback Effect Restrictions, Event Timing, Parameter Rings, and Delay Compensation]
 
-*Vesper Resonance* (`@vesper/resonance`, self-hosted in `crates/vesper-resonance/vesper`) covers digital signal processing (DSP), audio/MIDI through CoreAudio, PipeWire, and WASAPI/ASIO, and 1–10 kHz robotics/EtherCAT control loops. The kernel render loop, PID controller, DSP graph, schedule compiler, and confinement verifier are written in Vesper. `@realtime` and `eff [Realtime]` restrict callback effects, while stack bounds, floating-point subnormal controls, sample-accurate events, SPSC parameter rings, and plugin delay compensation (PDC) address separate execution constraints. These contracts do not by themselves establish hard real-time deadlines on a target system.
+*Vesper Resonance* (`@vesper/resonance`, self-hosted in `packages/vesper-resonance`) covers digital signal processing (DSP), audio/MIDI through CoreAudio, PipeWire, and WASAPI/ASIO, and 1–10 kHz robotics/EtherCAT control loops. The kernel render loop, PID controller, DSP graph, schedule compiler, and confinement verifier are written in Vesper. `@realtime` and `eff [Realtime]` restrict callback effects, while stack bounds, floating-point subnormal controls, sample-accurate events, SPSC parameter rings, and plugin delay compensation (PDC) address separate execution constraints. These contracts do not by themselves establish hard real-time deadlines on a target system.
 
 === 43.1 Hard-Realtime Allocation Freedom, FPU Determinism, and Graph Guarantees
 <ch-40-1>
@@ -10067,7 +10067,7 @@ theorem pdc_paths_equal {d : Dag} (h : Compensated d) {s t k₁ k₂ : Nat}
 
 === 43.5 Self-Hosted Non-Blocking Effect Verifier and Automatic PDC Graph Compiler (`@vesper/resonance`)
 <ch-40-5>
-`@vesper/resonance` (`crates/vesper-resonance/vesper`) implements the `@realtime` transitive effect-row and affine-drop auditor (restricting callbacks to `Realtime`, `ConstDenorm`, `RtBus`, `Isa`, and `Mmio`), Kahn topological DAG scheduling with automatic Plugin Delay Compensation (`max_in_lat - out_latency[src]`, verified equal-latency across parallel paths by `pdc_paths_equal` while rejecting unguarded feedback cycles without an explicit $z^(-1)$ unit delay), SVF/biquad audio kernels, and anti-windup PID torque controllers.
+`@vesper/resonance` (`packages/vesper-resonance`) implements the `@realtime` transitive effect-row and affine-drop auditor (restricting callbacks to `Realtime`, `ConstDenorm`, `RtBus`, `Isa`, and `Mmio`), Kahn topological DAG scheduling with automatic Plugin Delay Compensation (`max_in_lat - out_latency[src]`, verified equal-latency across parallel paths by `pdc_paths_equal` while rejecting unguarded feedback cycles without an explicit $z^(-1)$ unit delay), SVF/biquad audio kernels, and anti-windup PID torque controllers.
 
 
 == 44. Vesper Tensor: Shape-Checked Compute and Paged-KV Inference
