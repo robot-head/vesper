@@ -10,6 +10,7 @@ Run from the repository root. Uppercase arguments denote paths to the named tool
 | --- | --- |
 | `bazel build //:cli_wasm //:port_builder //:vesper_shipped_compiler` | A composed CLI, a Stage 2 builder and the shipped native executable. |
 | `aspect manuscript test` | Structural checks on the evidence tasks. |
+| `aspect manuscript arena-evidence -- tests/fixtures/lean_extract/arena/allocate_once.ves LEAN WASMTIME CLI.wasm` | Check both linked allocator symbols against the original and optimized extractions. General lowering and dynamic requests require the Chapter 1 gate and the additional proof in item 10. |
 | `aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm` | Byte equality for the WAL core, source and listing correspondence, and kernel replay. |
 | `aspect manuscript wal-native -- WASMTIME CLI.wasm AARCH64_GCC QEMU` | Plain and optimized Linux binaries and negative controls. Set `WAL_ARM_SYSROOT` to the cross sysroot. AArch64 execution here uses emulation. |
 | `aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN CANDIDATE.wasm CORE.wasm WAC` | A compiler fixed point, matched CLI core and composition, and the WAL comparison across generations. |
