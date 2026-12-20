@@ -6,7 +6,7 @@ An open item requires additional implementation or proof. A recheck requires ind
 
 | Gap | Status | Evidence and outstanding requirement |
 | --- | --- | --- |
-| 1 | Open | The enclosing implementation, method selection and receiver paths use supplied expression reads and field projections. Connect aggregate and inherited restrictions to parser output, scope operations, those inputs and every crossing. |
+| 1 | Open | The enclosing implementation, method selection and field paths rooted at `self` use the checker’s expression and declaration tables. Connect aggregate and inherited restrictions to parser output, scope operations, generic field projections and every crossing. |
 | 2 | Open | Nested slice checks and guarded Wasm requests share a byte coverage predicate. The emitted prefix test compares translated ranges for slices of a matching base path. The join proof covers recorded origins tested by these calls. Derive every source loan, branch origin and AST read, and connect field lenses and joined loans to layout and machine bounds on all paths and targets. |
 | 3 | Open | Derive scoped access coverage and independence through layout, lowering and scheduling on every backend. |
 | 4 | Open | Extend handler and CPS correspondence to arbitrary captures, state and scheduler cancellation. |
