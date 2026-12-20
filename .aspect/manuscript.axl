@@ -422,6 +422,8 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaBuffer.lean",
     ],
     _BUFFERED_PROOFS: [
+        "packages/vesper-egraph/proofs/ArenaSpillStores.lean",
+        "packages/vesper-egraph/proofs/ArenaSpillConversion.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -460,6 +462,7 @@ _HELPERS = {
     "ModalCorrespondence": [
         "packages/vesper-check-diagnostics/ModalLookup.lean",
         "packages/vesper-check-diagnostics/ModalResolution.lean",
+        "packages/vesper-check-diagnostics/ModalMethods.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/FissionLocation.lean",
@@ -615,7 +618,8 @@ _MODAL_ROWS = "packages/vesper-check-diagnostics/src/modal_rows.ves"
 _MODAL_STATE = "packages/vesper-check-diagnostics/src/modal_state.ves"
 _ESCROW_VIEWS = "packages/vesper-check-diagnostics/src/fission_views.ves"
 _ESCROW_DRIVER = "packages/vesper-check-diagnostics/src/fission.ves"
-_MODAL_TYPES = ["AdtNode", "TypeAliasNode", "ItemNode", "FnNode", "ParamNode", "TypeNode", "ListRef"]
+_MODAL_TYPES = ["AdtNode", "TypeAliasNode", "ItemNode", "ImplNode", "FnNode", "ParamNode", "TypeNode", "ListRef"]
+_METHOD_TAG = "TYPE_NAMED"
 
 # Lift AST reads as functions of their remaining arguments. The loop, its
 # return value and the order of all reads come from the production driver.
@@ -639,7 +643,39 @@ def _slice_loop(driver):
     start = "fn " + _SLICE_SCAN + "("
     return _arena_bind(body, start + "in a: Ast,", "\n".join(adapters) + "\npub " + start + ", ".join(bindings) + ",")
 
+_MODAL_RESOLVER = "packages/vesper-check-diagnostics/src/modal_resolve.ves"
+
+def _method_bindings(resolver):
+    wrapper = _checker_piece(resolver, "fn method(", "const SELF_NAME:")
+    inputs = ["a.impls.items", "a.types.items", "a.lists.items", "a.pool", "a.fns.items"]
+    arguments = ["in " + arg + ".as_slice()" for arg in inputs] + ["owner", "name", "none()"]
+    expected = "fn method(in a: Ast, owner: u32, name: u32) -> u32 {\n    method_row(\n        "
+    expected += ",\n        ".join(arguments) + ",\n    )\n}"
+    dispatch = _checker_piece(resolver, "pub fn resolve(", "pub fn check_arguments(")
+    binding = "id = method(in a, owner, target.b);\n            if id != none() {\n                receiver = 1;\n            }"
+    return wrapper.strip() == expected and dispatch.count(binding) == 1
+
+_METHOD_TESTS = [
+    "test_method_qualifies",
+    "test_method_skips_bad_pool_id_and_prefers_first",
+    "test_method_does_not_cross_span",
+    "test_method_ignores_unnamed_owner",
+    "test_method_misses_missing_owner",
+    "test_method_misses_missing_name",
+]
+
+def _method_controls(ctx, tool, prefix, directory, source):
+    args = prefix + ["test", source, "--filter", "test_method_", "--json"]
+    result = json.decode(capture(ctx, tool, args, directory))
+    _require(result["passed"] and result["failed"] == 0, "Method resolution control failed")
+    files = result["files"]
+    _require(len(files) == 1 and files[0]["file"] == source, "Unexpected method control input")
+    passed = [test["name"] for test in files[0]["tests"] if test["passed"]]
+    _require(sorted(passed) == sorted(_METHOD_TESTS), "Incomplete method resolution controls")
+
 def _modal_input(ctx, root, artifacts, source):
+    resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
+    _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
     driver = ctx.std.fs.read_to_string(root + "/" + _ESCROW_DRIVER)
     for binding in [
         "let start = number(in a, bounds.b);\n            lo = parent_bound(start, lo);\n            hi = parent_bound(start, hi);\n            at = parent.a;",
@@ -652,10 +688,14 @@ def _modal_input(ctx, root, artifacts, source):
     # The standalone extractor needs a single source file. Only remove
     # the import lines whose definitions we actually supply.
     getters = ctx.std.fs.read_to_string(root + "/" + _MODAL_ROWS)
-    imports = "use @vesper/ast::{" + ", ".join(sorted(_MODAL_TYPES)) + "};\n"
+    imports = "use @vesper/ast::{\n    " + ",\n    ".join(sorted(_MODAL_TYPES + [_METHOD_TAG])) + ",\n};\n"
     imports += "use self::modal_state::{Local, Value};\nuse self::modal_transfer::{ITEM_FUNCTION, ModalBits, first_match};\n"
     _require(getters.startswith(imports), "Unexpected modal row dependencies")
     parts = _ast_records(ctx, root, _MODAL_TYPES)
+    ast = ctx.std.fs.read_to_string(root + "/" + _AST_ROWS)
+    tags = [line for line in ast.splitlines() if line.startswith("pub const " + _METHOD_TAG + ": u8 = ")]
+    _require(len(tags) == 1 and tags[0].endswith(";"), "Missing or ambiguous method owner tag")
+    parts.append(tags[0])
     parts.extend(_copy_records(ctx, root, _MODAL_STATE, ["Value", "Local"]))
     parts.extend([ctx.std.fs.read_to_string(root + "/" + source), getters[len(imports):]])
     parts.append(ctx.std.fs.read_to_string(root + "/" + _ESCROW_VIEWS))
@@ -9678,12 +9718,13 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif spec.module == _FORGE_MODULE:
         source = _forge_input(ctx, root, artifacts, source)
         directory = artifacts
-    argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
+    prefix = ["run", "--dir", ".", vesper] if wasmtime else []
+    argv = prefix + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
     if spec.module in [_EXCHANGE_MODULE, _LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
-        report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
+        report_args = prefix + ["emit", "--emit", "lean-report", source]
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
@@ -9695,6 +9736,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
             ctx.std.fs.write(artifacts + "/" + _LOOM_REPORT, report)
             return _loom_module(report, generated)
         if spec.module == _MODAL_MODULE:
+            _method_controls(ctx, tool, prefix, directory, source)
             ctx.std.fs.write(artifacts + "/" + _MODAL_REPORT, report)
             return _slice_module(report, generated)
         if spec.module == _EXPORT_MODULE:
@@ -10293,6 +10335,14 @@ def _test_resume(ctx, root):
         _require(not _resume_bound(mutation), "Accepted a changed resume path")
 
 def _test(ctx):
+    resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
+    _require(_method_bindings(resolver), "Method binding projection does not match the resolver")
+    for original, changed in [
+        ("in a.impls.items.as_slice()", "in a.types.items.as_slice()"),
+        ("method(in a, owner, target.b)", "method(in a, target.b, owner)"),
+        ("receiver = 1;", "receiver = 0;"),
+    ]:
+        _require(not _method_bindings(resolver.replace(original, changed)), "Accepted changed resolver binding " + changed)
     _test_resume(ctx, ctx.std.env.aspect_root_dir())
     test_string_view(ctx, ctx.std.env.aspect_root_dir())
     _test_outline()
@@ -11030,6 +11080,41 @@ _RESUME_DEPS = {
     ],
     _SESSION + "Headroom.rebase": [_SESSION + "Headroom", _SESSION + "Capacity"],
     _SESSION + "Staged.chain": [_SESSION + "PreservedInput.chain", _SESSION + "Staged"],
+    _SESSION + "zero_store": [
+        _SESSION + "make_constant", _SESSION + "write_field", _SESSION + "zeroStore",
+        _PLAN_EMISSION + "clearWord", _PLAN_EMISSION + "clearFuel",
+        _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL, _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
+    ],
+    _SESSION + "zero_stores": [
+        _SESSION + "zero_store", _SESSION + "zeroStores", _PLAN_EMISSION + "clearWords",
+    ],
+    _SESSION + "address_capacity": [
+        _SESSION + "Capacity", _TRANSFER + "Generated", _TRANSFER + "InRange",
+    ],
+    _SESSION + "spill_cleared": [
+        _SESSION + "address_capacity", _SESSION + "zero_stores", _PLAN_EMISSION + "spill_address_generated",
+        _PLAN_EMISSION + "finishSpillFuel", _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
+    ],
+    _SESSION + "spill_store": [
+        _SESSION + "write_field", _SESSION + "written", _PLAN_EMISSION + "spill_pointer",
+        _RESUME_EMITTED + "body_coerce" + _ARENA_FUEL, _RESUME_EMITTED + "temp" + _ARENA_FUEL,
+    ],
+    _SESSION + "spill_published": [
+        _SESSION + "spill_store", _SESSION + "store_state", _SESSION + "record", _TEMPORARY + "ensured_types",
+        _PLAN_EMISSION + "spill_defined", _TEMPORARY + "Defined", _TEMPORARY + "writeTemp",
+        _RESUME_EMITTED + "body_coerce" + _ARENA_FUEL, _RESUME_EMITTED + "temp" + _ARENA_FUEL,
+    ],
+    _SESSION + "spill_conversion": [
+        _SESSION + "spillConversion", _RESUME_EMITTED + "body_coerce" + _ARENA_FUEL,
+        _RESUME_EMITTED + "value_type", _RESUME_EMITTED + "is_wide_kind",
+        _RESUME_EMITTED + "ins_sextend" + _ARENA_FUEL, _RESUME_EMITTED + "ins_uextend" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_ireduce" + _ARENA_FUEL, _RESUME_EMITTED + "coerce" + _ARENA_FUEL,
+    ],
+    _SESSION + "spill_local_value": [
+        _SESSION + "spill_conversion", _SESSION + "spill_cleared", _SESSION + "spill_published",
+        _SESSION + "ConvertedSpill", _TEMPORARY + "use_local",
+        _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+    ],
     _SESSION + "stage_write": [
         _SESSION + "Headroom.rebase", _SESSION + "write_field", _SESSION + "stored_headroom",
         _SESSION + "store_tables", _SESSION + "plainFlags", _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
@@ -19379,6 +19464,25 @@ _DEPENDENCIES = {
         _MODAL + "target_unshadowed": ["Vesper.name_target", _MODAL + "may_resolve_free", _MODAL + "spelled_first_exact"],
         _MODAL + "target_missing": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "spelledFirst"],
         _MODAL + "target_signature": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "typed_signature"],
+        _MODAL + "interval_search_exact": ["Vesper.first_match", _MODAL + "firstUsable"],
+        _MODAL + "method_scan_exact": [
+            "Vesper.method_scan", "Vesper.method_probe", "Vesper.method_entry", _MODAL + "direct_table_scan",
+        ],
+        _MODAL + "impl_scan_exact": [
+            "Vesper.impl_scan", "Vesper.impl_probe", "Vesper.impl_entry", _MODAL + "direct_table_scan",
+        ],
+        _MODAL + "method_entry_exact": ["Vesper.method_entry", _MODAL + "spelledMethod", _MODAL + "TextTable.spell"],
+        _MODAL + "impl_entry_exact": [
+            "Vesper.impl_entry", _MODAL + "spelledImpl", _MODAL + "method_entry_exact",
+            _MODAL + "method_scan_exact", _MODAL + "interval_search_exact",
+        ],
+        _MODAL + "method_row_exact": [
+            "Vesper.method_row", _MODAL + "impl_entry_exact", _MODAL + "impl_scan_exact", _MODAL + "interval_search_exact",
+        ],
+        _MODAL + "method_signature": [
+            "Vesper.method_row", _MODAL + "method_row_exact", _MODAL + "function_signature_exact",
+            _MODAL + "signature_selection", _MODAL + "packed_signature",
+        ],
         _MODAL + "push_local_exact": ["Vesper.push_local"],
         _MODAL + "record_alias_exact": ["Vesper.record_alias"],
         _MODAL + "close_exact": ["Vesper.end_locals"],

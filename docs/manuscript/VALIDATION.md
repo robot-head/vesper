@@ -10,6 +10,7 @@ Run from the repository root. Uppercase arguments denote paths to the named tool
 | --- | --- |
 | `bazel build //:cli_wasm //:port_builder //:vesper_shipped_compiler` | A composed CLI, a Stage 2 builder and the shipped native executable. |
 | `aspect manuscript test` | Structural checks on the evidence tasks. |
+| `WASMTIME run --dir . CLI.wasm test packages/vesper-check-diagnostics --filter test_method_ --json` | The package tests cover receiver selection and argument crossings. This package run remains unverified. Independently, `aspect manuscript chapter-one` runs six controls on the generated `ModalRows.ves` for owner matching, duplicate order, missing rows, list bounds and absent names. It audits `method_row_exact` and `method_signature` for arbitrary input tables under the stated spelling and width assumptions. |
 | `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only nested_projections_through_an_inferred_callback` | Both projections checked. Disjoint returns 42 and overlapping fails with E0301. |
 | `WASMTIME run --dir . CLI.wasm check examples/rejected/error_unwind.ves --json` | One E0402 on the abortable call while `tx` is live. |
 | `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_wal_exits_preserve_ownership` | The WAL executable returns zero and unwinding past the owner fails with E0402. |
