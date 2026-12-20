@@ -147,11 +147,13 @@ use @vesper/check-diagnostics::{
     injected_answers,
     names_beacon_types,
     option_try_module,
+    option_try_plain_module,
     recheck_pact_bodies,
     source_params,
     struct_update_lowering_module,
     telemetry_injected_module,
     use_spans,
+    view_args_first_module,
     view_args_lowering_module,
 };
 use @vesper/check-diagnostics::gate_diagnostic::OUT_CODE;
@@ -4250,6 +4252,51 @@ fn expression_type_rows_plain(
 
 fn bridge_typing(in source: Str, in a: Ast, first: bool, inout why: u64) -> Option[Typed] {
     let mut code = PRODUCED;
+    match bridge_typing_of(in source, in a, first, inout why, inout code) {
+        Option::Some(t) => return Option::Some(t),
+        Option::None => {},
+    }
+    // The reference checker rewrites the module before it lowers it: a
+    // `ChunkSeq` place passed to a shared `Slice` borrows the whole slice, then
+    // an early-returning `?` on an Option becomes a match. Each round types the
+    // module again and applies the rewrite its decline names.
+    let mut current = bridge_rewritten(in source, in a, first, code)?;
+    for round in 0..BRIDGE_REWRITE_ROUNDS {
+        code = PRODUCED;
+        match bridge_typing_of(in source, in current, first, inout why, inout code) {
+            Option::Some(t) => return Option::Some(t),
+            Option::None => {},
+        }
+        current = bridge_rewritten(in source, in current, first, code)?;
+    }
+    Option::None
+}
+
+// The view arguments and the `?` rewrites the Bridge's typing may ask for.
+const BRIDGE_REWRITE_ROUNDS: u64 = 2;
+
+// The module the typing decline `code` asks for, or None.
+fn bridge_rewritten(in source: Str, in a: Ast, first: bool, code: u64) -> Option[Ast] {
+    if code == DECLINED_VIEW_ARGS {
+        return view_args_first_module(in source, in a, first);
+    }
+    if code != DECLINED_OPTION_TRY {
+        return Option::None;
+    }
+    if first {
+        option_try_plain_module(in source, in a)
+    } else {
+        option_try_module(in source, in a)
+    }
+}
+
+fn bridge_typing_of(
+    in source: Str,
+    in a: Ast,
+    first: bool,
+    inout why: u64,
+    inout code: u64,
+) -> Option[Typed] {
     // The first Bridge pass leaves a call's slice arguments open, so the
     // checker reports them and skips the functions that call them; it still
     // types the arguments it reaches (`check::check`'s `expression_types`
