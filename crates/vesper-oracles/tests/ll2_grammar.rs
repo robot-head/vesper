@@ -2285,131 +2285,82 @@ mod tests {
         assert!(grammar.checked_predictions().is_none());
     }
 
+    // The constants of the tests below (chapter 2, 3, 7.2 and 7.3 of the manuscript).
+    const MIN_LL2_NONTERMINALS: usize = 100;
+    const MIN_LL2_PRODUCTIONS: usize = 200;
+    const SCRIPT_FILE_NONTERMINAL: &str = "ScriptFile";
+    const MODULE_NONTERMINAL: &str = "Module";
+    const UTF8_BOM_TERMINAL: &str = "UTF8BOM";
+    const SHEBANG_TERMINAL: &str = "ShebangLine";
+    const INNER_DOC_LINE_TERMINAL: &str = "InnerDocLine";
+    const EXCLUSIVE_RANGE_TERMINAL: &str = "..";
+    const INCLUSIVE_RANGE_TERMINAL: &str = "..=";
+    const EXPECTED_LL2_LOOKAHEAD: usize = 2;
+    const EXPECTED_MODE_AXIS_TERMINALS: [&str; 9] = [
+        "copy",
+        "affine",
+        "linear",
+        "portable",
+        "pinned",
+        "uncontended",
+        "contended",
+        "unordered",
+        "lifo",
+    ];
+
+    fn has_production(grammar: &Grammar, lhs: &str, rhs: &[Symbol]) -> bool {
+        grammar
+            .productions
+            .iter()
+            .any(|prod| prod.lhs == lhs && prod.rhs.as_slice() == rhs)
+    }
+
+    /// The predictions of `BracketPostfixTail` agree with what the parser did
+    /// with `f[OPERAND](x)`. Each row of the fixture was recorded from the
+    /// Rust parser and lexer before they were deleted: the operand, the
+    /// two-token lookahead after `[` as grammar terminals, the production
+    /// symbol the grammar must select, whether the callee was an index
+    /// expression, the number of type arguments and the name of the first.
     #[test]
-    fn bracket_predictions_agree_with_the_parser() {
-        use crate::ast::{ExprKind, Item, Statement};
-        use crate::lexer::{TokenKind, lex};
-        use crate::parser::parse;
+    fn bracket_predictions_agree_with_the_recorded_parser() {
         const BRACKET: &str = "BracketPostfixTail";
         const INDEX: &str = "PostfixIndex";
         const PRIMITIVE: &str = "PrimType";
-        const UPPER: &str = "UpperIdent";
-        const DYN: &str = "dyn";
-        const LOWER: &str = "LowerIdent";
-        const INTEGER: &str = "IntLit";
-        const EFFECT: &str = "eff";
+        const FIELDS: usize = 7;
+        const FIELD_NAMES: usize = 1;
+        const FIELD_EXPECTED: usize = 3;
+        const FIELD_INDEXED: usize = 4;
+        const FIELD_TYPES: usize = 5;
+        const FIELD_FIRST_TYPE: usize = 6;
+        const FIXTURE: &str = include_str!("fixtures/ll2_bracket_agreement.tsv");
+        const MIN_ROWS: usize = 35;
         let grammar = normative_ll2_grammar();
         let predictions = grammar.checked_predictions().expect("invalid LL(2) table");
-        for (operand, expected) in [
-            ("k", n(INDEX)),
-            ("eff", n(INDEX)),
-            ("r#eff", n(INDEX)),
-            ("1", n(INDEX)),
-            ("eff /* row */ k", t(EFFECT)),
-            ("eff [Log]", t(EFFECT)),
-            ("@k", t("@")),
-            ("@16", t("@")),
-            ("@(k + 1)", t("@")),
-            ("io: Log | k", n("LabeledRowArg")),
-            ("u8", n(PRIMITIVE)),
-            ("u16le", n(PRIMITIVE)),
-            ("u32le", n(PRIMITIVE)),
-            ("u64le", n(PRIMITIVE)),
-            ("u16be", n(PRIMITIVE)),
-            ("u32be", n(PRIMITIVE)),
-            ("u64be", n(PRIMITIVE)),
-            ("u8be", n(INDEX)),
-            ("f32", n(PRIMITIVE)),
-            ("f64", n(PRIMITIVE)),
-            ("f32::from_bits(1)", n(INDEX)),
-            ("f64 /* bits */ ::from_bits(2)", n(INDEX)),
-            ("dyn self::Trait", n("DynType")),
-            ("dyn m::Trait", n("DynType")),
-            ("u64, eff k", n(PRIMITIVE)),
-            ("T", t(UPPER)),
-            ("Box[T]", t(UPPER)),
-            ("[u8; 4]", n("BracketType")),
-            ("fn(u8) -> u8", n("FnType")),
-            ("linear fn() -> u64", n("FnType")),
-            ("self::m::T", n("UseRoot")),
-            ("dyn Trait", n("DynType")),
-            ("dyn", n(INDEX)),
-            ("(T)", n(INDEX)),
-            ("k + T", n(INDEX)),
-        ] {
-            let source = format!("fn test_case() {{ f[{operand}](x); }}");
-            let (tokens, errors) = lex(&source);
-            assert!(errors.is_empty(), "{source}: {errors:?}");
-            let mut tokens = tokens.iter().filter(|token| !token.kind.trivia());
-            tokens
-                .find(|token| token.kind == TokenKind::LBracket)
-                .unwrap();
-            let look: Vec<_> = tokens.take(LOOKAHEAD_K + 1).collect();
-            let pair = &look[..LOOKAHEAD_K];
-            let mut names = Vec::new();
-            for (i, token) in pair.iter().enumerate() {
-                let spelling = &source[token.span.start..token.span.end];
-                let class = match token.kind {
-                    TokenKind::Upper => UPPER,
-                    TokenKind::Lower
-                        if spelling == DYN
-                            && i == 0
-                            && (pair[1].kind == TokenKind::Upper
-                                || (matches!(
-                                    pair[1].kind,
-                                    TokenKind::Lower | TokenKind::SelfKw
-                                ) && look
-                                    .get(LOOKAHEAD_K)
-                                    .is_some_and(|token| token.kind == TokenKind::ColonColon))) =>
-                    {
-                        DYN
-                    }
-                    TokenKind::Lower if crate::parser::argument_type_name(spelling) => spelling,
-                    TokenKind::Lower => LOWER,
-                    TokenKind::Int => INTEGER,
-                    TokenKind::Eff
-                        if i == 0
-                            && !matches!(pair[1].kind, TokenKind::LBracket | TokenKind::Lower) =>
-                    {
-                        LOWER
-                    }
-                    _ => spelling,
-                };
-                names.push(class);
-            }
+        let mut rows = 0;
+        for line in FIXTURE.lines() {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), FIELDS, "{line}");
+            let operand = fields[0];
+            let names = [fields[FIELD_NAMES], fields[FIELD_NAMES + 1]];
             let selected = predictions
                 .select(BRACKET, &names)
-                .and_then(|prod| prod.rhs.first());
-            assert_eq!(selected, Some(&expected), "{source}");
-            let parsed = parse(&source);
-            assert!(
-                parsed.diagnostics.is_empty(),
-                "{source}: {:?}",
-                parsed.diagnostics
-            );
-            let Item::Function(function) = &parsed.module.items[0] else {
-                panic!("{source}")
-            };
-            let ExprKind::Block { statements, .. } = &function.body.as_ref().unwrap().kind else {
-                panic!("{source}")
-            };
-            let Statement::Expr(call) = &statements[0] else {
-                panic!("{source}")
-            };
-            let ExprKind::Call { callee, types, .. } = &call.kind else {
-                panic!("{source}")
-            };
-            if expected == n(PRIMITIVE) {
-                assert_eq!(types[0].name(), names[0], "{source}");
-            }
-            let indexed = expected == n(INDEX);
+                .and_then(|prod| prod.rhs.first())
+                .map(|symbol| format!("{symbol:?}"));
             assert_eq!(
-                matches!(callee.kind, ExprKind::Index(..)),
-                indexed,
-                "{source}"
+                selected.as_deref(),
+                Some(fields[FIELD_EXPECTED]),
+                "{operand}"
             );
-            assert_eq!(types.is_empty(), indexed, "{source}");
+            let expected = fields[FIELD_EXPECTED];
+            let indexed = expected == format!("{:?}", n(INDEX));
+            if expected == format!("{:?}", n(PRIMITIVE)) {
+                assert_eq!(fields[FIELD_FIRST_TYPE], names[0], "{operand}");
+            }
+            assert_eq!(fields[FIELD_INDEXED] == "true", indexed, "{operand}");
+            assert_eq!(fields[FIELD_TYPES] == "0", indexed, "{operand}");
+            rows += 1;
         }
+        assert!(rows >= MIN_ROWS, "{rows} rows");
     }
 
     #[test]
@@ -2426,5 +2377,455 @@ mod tests {
         assert!(ambiguous.checked_predictions().is_none());
         assert_eq!(report.conflicts.len(), 1);
         assert_eq!(report.conflicts[0].nonterminal, "S");
+    }
+
+    // from chapter2_e2e_suite.rs
+    #[test]
+    fn ll2_grammar_is_valid_with_zero_conflicts() {
+        let report = normative_ll2_grammar().verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar must have 0 conflicts and be well-formed: {report:?}"
+        );
+        assert!(report.conflicts.is_empty());
+    }
+
+    // from chapter2_e2e_suite.rs
+    #[test]
+    fn ll2_grammar_has_no_undefined_unreachable_or_unproductive_nonterminals() {
+        let report = normative_ll2_grammar().verify_ll2();
+        assert!(report.undefined_nonterminals.is_empty());
+        assert!(report.unreachable_nonterminals.is_empty());
+        assert!(report.unproductive_nonterminals.is_empty());
+        assert!(report.nonterminal_count > MIN_LL2_NONTERMINALS);
+        assert!(report.production_count > MIN_LL2_PRODUCTIONS);
+    }
+
+    // from chapter2_e2e_suite.rs
+    #[test]
+    fn ll2_grammar_covers_script_file_and_shebang() {
+        let grammar = normative_ll2_grammar();
+        assert_eq!(START_SYMBOL, SCRIPT_FILE_NONTERMINAL);
+        assert_eq!(grammar.start, SCRIPT_FILE_NONTERMINAL);
+        assert!(grammar.nonterminals().contains(SCRIPT_FILE_NONTERMINAL));
+
+        let script_prods: Vec<_> = grammar
+            .productions
+            .iter()
+            .filter(|prod| prod.lhs == SCRIPT_FILE_NONTERMINAL)
+            .collect();
+        assert!(
+            !script_prods.is_empty(),
+            "expected productions for `{SCRIPT_FILE_NONTERMINAL}`"
+        );
+        assert!(
+            script_prods.iter().any(|prod| {
+                prod.rhs
+                    .iter()
+                    .any(|sym| matches!(sym, Symbol::NonTerminal(nt) if *nt == MODULE_NONTERMINAL))
+            }),
+            "`{SCRIPT_FILE_NONTERMINAL}` must reference `{MODULE_NONTERMINAL}`"
+        );
+        let header_nonterminals: std::collections::BTreeSet<&str> = script_prods
+            .iter()
+            .flat_map(|prod| prod.rhs.iter())
+            .filter_map(|sym| match sym {
+                Symbol::NonTerminal(nt) if *nt != MODULE_NONTERMINAL => Some(*nt),
+                _ => None,
+            })
+            .collect();
+        let header_terminals: std::collections::BTreeSet<&str> = grammar
+            .productions
+            .iter()
+            .filter(|prod| {
+                prod.lhs == SCRIPT_FILE_NONTERMINAL || header_nonterminals.contains(prod.lhs)
+            })
+            .flat_map(|prod| prod.rhs.iter())
+            .filter_map(|sym| match sym {
+                Symbol::Terminal(t) => Some(*t),
+                Symbol::NonTerminal(_) => None,
+            })
+            .collect();
+        for required in [UTF8_BOM_TERMINAL, SHEBANG_TERMINAL, INNER_DOC_LINE_TERMINAL] {
+            assert!(
+                header_terminals.contains(required),
+                "`{SCRIPT_FILE_NONTERMINAL}` header productions must reference `{required}`, got {header_terminals:?}"
+            );
+        }
+    }
+
+    // from chapter2_e2e_suite.rs
+    #[test]
+    fn ll2_grammar_covers_exclusive_and_inclusive_range_patterns() {
+        let grammar = normative_ll2_grammar();
+        let pattern_prods: Vec<_> = grammar
+            .productions
+            .iter()
+            .filter(|prod| prod.lhs.contains("Pat"))
+            .collect();
+        let inclusive_range_lhs: std::collections::BTreeSet<&str> = pattern_prods
+            .iter()
+            .filter(|prod| {
+                prod.rhs
+                    .iter()
+                    .any(|sym| matches!(sym, Symbol::Terminal(t) if *t == INCLUSIVE_RANGE_TERMINAL))
+            })
+            .map(|prod| prod.lhs)
+            .collect();
+        assert!(
+            !inclusive_range_lhs.is_empty(),
+            "LL(2) pattern productions must cover inclusive `{INCLUSIVE_RANGE_TERMINAL}` range patterns"
+        );
+        let has_exclusive_on_same_lhs = pattern_prods.iter().any(|prod| {
+            inclusive_range_lhs.contains(prod.lhs)
+                && prod
+                    .rhs
+                    .iter()
+                    .any(|sym| matches!(sym, Symbol::Terminal(t) if *t == EXCLUSIVE_RANGE_TERMINAL))
+        });
+        assert!(
+            has_exclusive_on_same_lhs,
+            "LL(2) range-pattern nonterminal(s) {inclusive_range_lhs:?} must cover exclusive `{EXCLUSIVE_RANGE_TERMINAL}` range patterns"
+        );
+    }
+
+    // from chapter2_e2e_suite.rs
+    #[test]
+    fn ll2_grammar_defines_core_chapter2_nonterminals() {
+        let nonterminals = normative_ll2_grammar().nonterminals();
+        for expected in ["Module", "Item", "Expr", "Pat", "Type"] {
+            assert!(
+                nonterminals.contains(expected),
+                "expected core nonterminal `{expected}` in normative LL(2) grammar"
+            );
+        }
+    }
+
+    // from chapter3_conformance.rs
+    #[test]
+    fn normative_ll2_grammar_chapter3_productions_are_conflict_free() {
+        let grammar = normative_ll2_grammar();
+        let report = grammar.verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar check failed: {report:?}"
+        );
+        assert!(report.conflicts.is_empty());
+        assert!(report.undefined_nonterminals.is_empty());
+        assert!(report.unreachable_nonterminals.is_empty());
+        assert!(report.unproductive_nonterminals.is_empty());
+
+        assert!(has_production(
+            &grammar,
+            "ParamBound",
+            &[Symbol::Terminal("mod"), Symbol::NonTerminal("ModeAxis")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "ParamBound",
+            &[Symbol::NonTerminal("ModeAxis")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "ParamBound",
+            &[
+                Symbol::NonTerminal("Path"),
+                Symbol::NonTerminal("TypeArgsOpt")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "AtAtModeOpt",
+            &[Symbol::Terminal("@@"), Symbol::NonTerminal("ModeSpec")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "GhostItem",
+            &[Symbol::Terminal("fn"), Symbol::NonTerminal("FnTail")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "GhostMod",
+            &[Symbol::Terminal("ghost")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "GhostMod",
+            &[Symbol::Terminal("@0")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "PubItem",
+            &[
+                Symbol::NonTerminal("GhostMod"),
+                Symbol::NonTerminal("GhostItem")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "GhostOpt",
+            &[Symbol::NonTerminal("GhostMod")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "GhostExpr",
+            &[
+                Symbol::NonTerminal("GhostMod"),
+                Symbol::NonTerminal("PrimaryExpr")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "FnAtModeOpt",
+            &[Symbol::Terminal("@"), Symbol::NonTerminal("ModeSpecOpt")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "ModeSpecOpt",
+            &[Symbol::NonTerminal("ModeSpec")]
+        ));
+        assert!(has_production(
+            &grammar,
+            "Arg",
+            &[
+                Symbol::NonTerminal("GhostMod"),
+                Symbol::NonTerminal("PassMode"),
+                Symbol::NonTerminal("Expr"),
+                Symbol::NonTerminal("ArgPlaceOpt")
+            ]
+        ));
+    }
+
+    // from chapter3_e2e_syntax.rs
+    #[test]
+    fn t1_ll2_normative_grammar_is_valid_with_zero_conflicts() {
+        assert_eq!(LOOKAHEAD_K, EXPECTED_LL2_LOOKAHEAD);
+        let grammar = normative_ll2_grammar();
+        assert_eq!(grammar.start, START_SYMBOL);
+        let report = grammar.verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar must have 0 conflicts and 0 unreachable/undefined/unproductive symbols: {report:#?}"
+        );
+        assert!(report.undefined_nonterminals.is_empty());
+        assert!(report.unreachable_nonterminals.is_empty());
+        assert!(report.unproductive_nonterminals.is_empty());
+        assert!(report.conflicts.is_empty());
+    }
+
+    // from chapter3_e2e_syntax.rs
+    #[test]
+    fn t1_ll2_mode_axis_contains_all_nine_chapter3_terminals() {
+        let grammar = normative_ll2_grammar();
+        let mut terminals = Vec::new();
+        for prod in &grammar.productions {
+            if prod.lhs == "ModeAxis" || prod.lhs == "UsageMode" {
+                for sym in &prod.rhs {
+                    if let Symbol::Terminal(term) = sym {
+                        terminals.push(*term);
+                    }
+                }
+            }
+        }
+        for expected in EXPECTED_MODE_AXIS_TERMINALS {
+            assert!(
+                terminals.contains(&expected),
+                "missing Chapter 3 mode terminal `{expected}` in ModeAxis/UsageMode"
+            );
+        }
+    }
+
+    // from chapter3_e2e_syntax.rs
+    #[test]
+    fn t1_ll2_mode_spec_supports_plus_separated_axes() {
+        let grammar = normative_ll2_grammar();
+        let has_mode_spec = grammar.productions.iter().any(|p| {
+            p.lhs == "ModeSpec"
+                && p.rhs
+                    == vec![
+                        Symbol::NonTerminal("ModeAxis"),
+                        Symbol::NonTerminal("ModeSpecTail"),
+                    ]
+        });
+        let has_plus_tail = grammar.productions.iter().any(|p| {
+            p.lhs == "ModeSpecTail"
+                && p.rhs
+                    == vec![
+                        Symbol::Terminal("+"),
+                        Symbol::NonTerminal("ModeAxis"),
+                        Symbol::NonTerminal("ModeSpecTail"),
+                    ]
+        });
+        assert!(has_mode_spec);
+        assert!(has_plus_tail);
+    }
+
+    // from chapter3_e2e_syntax.rs
+    #[test]
+    fn t1_ll2_grammar_contains_param_bound_and_at_at_and_refinement_binders() {
+        let grammar = normative_ll2_grammar();
+        let has_mod_bound = grammar
+            .productions
+            .iter()
+            .any(|p| p.lhs == "ParamBound" && p.rhs.first() == Some(&Symbol::Terminal("mod")));
+        let has_at_at = grammar
+            .productions
+            .iter()
+            .any(|p| p.lhs == "AtAtModeOpt" && p.rhs.first() == Some(&Symbol::Terminal("@@")));
+        let has_refinement_param = grammar
+            .productions
+            .iter()
+            .any(|p| p.lhs == "TypeParam" && p.rhs.first() == Some(&Symbol::Terminal("@")));
+        assert!(has_mod_bound);
+        assert!(has_at_at);
+        assert!(has_refinement_param);
+    }
+
+    // from chapter3_e2e_syntax.rs
+    #[test]
+    fn t1_ll2_grammar_contains_ghost_item_and_let_ghost_productions() {
+        let grammar = normative_ll2_grammar();
+        let nts = grammar.nonterminals();
+        assert!(nts.contains("GhostItem"));
+        assert!(nts.contains("GhostOpt"));
+        assert!(nts.contains("LetStmt"));
+
+        let has_ghost_struct = grammar
+            .productions
+            .iter()
+            .any(|p| p.lhs == "GhostItem" && p.rhs.first() == Some(&Symbol::Terminal("struct")));
+        let has_ghost_measure = grammar
+            .productions
+            .iter()
+            .any(|p| p.lhs == "GhostItem" && p.rhs.first() == Some(&Symbol::Terminal("measure")));
+        let has_let_ghost = grammar.productions.iter().any(|p| {
+            p.lhs == "LetStmt"
+                && p.rhs.len() >= 2
+                && p.rhs[0] == Symbol::Terminal("let")
+                && p.rhs[1] == Symbol::NonTerminal("GhostOpt")
+        });
+        assert!(has_ghost_struct);
+        assert!(has_ghost_measure);
+        assert!(has_let_ghost);
+    }
+
+    // from chapter7_2_conformance.rs
+    #[test]
+    fn normative_ll2_grammar_chapter7_2_productions_are_conflict_free() {
+        let grammar = normative_ll2_grammar();
+        let report = grammar.verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar check failed: {report:?}"
+        );
+        assert!(report.conflicts.is_empty());
+        assert!(report.undefined_nonterminals.is_empty());
+        assert!(report.unreachable_nonterminals.is_empty());
+        assert!(report.unproductive_nonterminals.is_empty());
+
+        assert!(has_production(
+            &grammar,
+            "LowerTypeParamKind",
+            &[
+                Symbol::Terminal("eff"),
+                Symbol::NonTerminal("EffDefaultOpt")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "EffDefaultOpt",
+            &[
+                Symbol::Terminal("="),
+                Symbol::NonTerminal("EffDefaultValue")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "TraitItem",
+            &[
+                Symbol::Terminal("type"),
+                Symbol::Terminal("UpperIdent"),
+                Symbol::NonTerminal("ParamBoundsOpt"),
+                Symbol::Terminal(";")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "TypeArg",
+            &[
+                Symbol::Terminal("UpperIdent"),
+                Symbol::Terminal("="),
+                Symbol::NonTerminal("Type")
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "EffRowVarTail",
+            &[
+                Symbol::Terminal("|"),
+                Symbol::Terminal("LowerIdent"),
+                Symbol::NonTerminal("EffRowVarTail")
+            ]
+        ));
+    }
+
+    // from chapter7_3_conformance.rs
+    #[test]
+    fn normative_ll2_grammar_chapter7_3_productions_are_conflict_free() {
+        let grammar = normative_ll2_grammar();
+        let report = grammar.verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar check failed: {report:?}"
+        );
+        assert!(report.conflicts.is_empty());
+        assert!(report.undefined_nonterminals.is_empty());
+        assert!(report.unreachable_nonterminals.is_empty());
+        assert!(report.unproductive_nonterminals.is_empty());
+
+        assert!(has_production(
+            &grammar,
+            "TypeParam",
+            &[
+                Symbol::Terminal("UpperIdent"),
+                Symbol::NonTerminal("ParamBoundsOpt"),
+                Symbol::NonTerminal("TypeDefaultOpt"),
+            ]
+        ));
+        assert!(has_production(
+            &grammar,
+            "TypeDefaultOpt",
+            &[Symbol::Terminal("="), Symbol::NonTerminal("Type")]
+        ));
+        assert!(has_production(&grammar, "TypeDefaultOpt", &[]));
+    }
+
+    // from grammar.rs
+    #[test]
+    fn normative_ll2_grammar_is_machine_verified_conflict_free() {
+        let report = normative_ll2_grammar().verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar check failed: {report:?}"
+        );
+        assert!(report.nonterminal_count > 100);
+        assert!(report.production_count > 200);
+    }
+
+    // from chapter2_conformance.rs
+    #[test]
+    fn script_file_is_the_start_symbol_and_the_grammar_verifies() {
+        // Machine-verified LL(2) grammar check with START_SYMBOL = "ScriptFile".
+        assert_eq!(START_SYMBOL, "ScriptFile");
+        let grammar = normative_ll2_grammar();
+        let report = grammar.verify_ll2();
+        assert!(
+            report.is_valid_ll2(),
+            "normative LL(2) grammar failed verification:\n{report:?}"
+        );
+        assert!(report.undefined_nonterminals.is_empty());
+        assert!(report.unreachable_nonterminals.is_empty());
+        assert!(report.unproductive_nonterminals.is_empty());
+        assert!(report.conflicts.is_empty());
     }
 }
