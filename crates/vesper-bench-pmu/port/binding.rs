@@ -686,6 +686,8 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_attr(result: *mut u64, config: i64, leader: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_delta(enabled_before: i64, running_before: i64, before: *mut u64, enabled_after: i64, running_after: i64, after: *mut u64, delta: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_page_count(offset: i64, raw: i64, width: i64) -> i64;
+    fn vesper_bench_pmu_pmu_page_status(caps: i64, index: i64, width: i64, arm: i64) -> i64;
     fn vesper_bench_pmu_pmu_parse_event(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
@@ -863,6 +865,24 @@ pub fn pmu_group_delta(enabled_before: u64, running_before: u64, before: &[u64],
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(before, |view_before| vesper_port_abi::with_slice(after, |view_after| vesper_port_abi::with_slice_mut(delta, |view_delta| unsafe { vesper_bench_pmu_pmu_group_delta(enabled_before as i64, running_before as i64, view_before, enabled_after as i64, running_after as i64, view_after, view_delta) })));
+    raw as u32
+}
+
+/// Calls `pmu_page_count` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_page_count`).
+pub fn pmu_page_count(offset: u64, raw: u64, width: u16) -> u64 {
+    // SAFETY: `vesper_bench_pmu_pmu_page_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = unsafe { vesper_bench_pmu_pmu_page_count(offset as i64, raw as i64, width as i64) };
+    raw_ as u64
+}
+
+/// Calls `pmu_page_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_page_status`).
+pub fn pmu_page_status(caps: u64, index: u32, width: u16, arm: bool) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_page_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_page_status(caps as i64, index as i64, width as i64, arm as i64) };
     raw as u32
 }
 
