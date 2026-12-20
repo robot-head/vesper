@@ -29,7 +29,12 @@ const PATTERN_STRIDE: u64 = 31;
 const PAGE_BYTES: u64 = 16384;
 const HEADER_SLOT: u64 = 32;
 const HEADER_MAGIC: &[u8; 8] = b"QRYWAL01";
-const HEADER_CRC_AT: usize = 24;
+const HEADER_MAGIC_LEN: usize = HEADER_MAGIC.len();
+const HEADER_SEQ_AT: usize = HEADER_MAGIC_LEN;
+const HEADER_BASE_AT: usize = HEADER_SEQ_AT + WORD_BYTES;
+const HEADER_CRC_AT: usize = HEADER_BASE_AT + WORD_BYTES;
+const WORD_BYTES: usize = 8;
+const CRC_BYTES: usize = 4;
 const MAX_LOG_BYTES: [u64; 4] = [600, 4_000, 100_000, 1 << 40];
 const MAX_SMALL_IMAGE: u64 = 90;
 const MAX_ID: u64 = 6;
@@ -99,11 +104,11 @@ fn pattern(count: u64, seed: u64) -> Vec<u8> {
 /// A valid header slot.
 fn header(seq: u64, base: u64) -> Vec<u8> {
     let mut h = vec![0u8; HEADER_SLOT as usize];
-    h[..8].copy_from_slice(HEADER_MAGIC);
-    h[8..16].copy_from_slice(&seq.to_le_bytes());
-    h[16..24].copy_from_slice(&base.to_le_bytes());
+    h[..HEADER_MAGIC_LEN].copy_from_slice(HEADER_MAGIC);
+    h[HEADER_SEQ_AT..HEADER_BASE_AT].copy_from_slice(&seq.to_le_bytes());
+    h[HEADER_BASE_AT..HEADER_CRC_AT].copy_from_slice(&base.to_le_bytes());
     let crc = crc32c(&h[..HEADER_CRC_AT]);
-    h[HEADER_CRC_AT..HEADER_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+    h[HEADER_CRC_AT..HEADER_CRC_AT + CRC_BYTES].copy_from_slice(&crc.to_le_bytes());
     h
 }
 
