@@ -278,3 +278,38 @@ fn a_tape_past_its_limit_is_a_typed_error() {
         Err(DiffError::TapeTooLarge)
     );
 }
+
+#[test]
+fn the_loss_adds_each_component_pair_before_accumulating() {
+    // `loss += seed_pos * x + seed_vel * v` per component, in this grouping:
+    // the cancelling 1e16 pair must not be absorbed by the running sum.
+    let scene = DiffScene {
+        particles: vec![DiffParticle {
+            pos: [1.0e16, -1.0e16, 0.0],
+            vel: [0.0, 1.0, 0.0],
+            inv_mass: 0.0,
+        }],
+        constraints: Vec::new(),
+        gravity: [0.0; 3],
+        dt: 1.0 / 60.0,
+        substeps: 1,
+        ticks: 0,
+    };
+    let g = gradients_with(
+        &scene,
+        &DiffOptions::default(),
+        &[[1.0, 1.0, 0.0]],
+        &[[0.0, 1.0, 0.0]],
+    )
+    .unwrap();
+    let mut want = 0.0;
+    for (sp, x, sv, v) in [
+        (1.0, 1.0e16, 0.0, 0.0),
+        (1.0, -1.0e16, 1.0, 1.0),
+        (0.0, 0.0, 0.0, 0.0),
+    ] {
+        want += sp * x + sv * v;
+    }
+    assert_eq!(g.gradients.loss.to_bits(), f64::to_bits(want));
+    assert_eq!(want, 0.0);
+}
