@@ -228,7 +228,7 @@ impl<T> fmt::Debug for RegionSlotArena<T> {
 }
 
 fn successor(current: u64) -> Option<u64> {
-    current.checked_add(1)
+    crate::port_binding::arena_successor(current)
 }
 
 fn mint_id(counter: &AtomicU64) -> Result<ArenaId, ArenaError> {
@@ -290,6 +290,17 @@ fn key_index<T>(entries: &[Entry<T>], key: ArenaKey<T>) -> Result<usize, ArenaEr
     }
 }
 fn request_entries<T>(payload_slots: usize) -> Result<usize, ArenaError> {
+    crate::port_binding::arena_request_entries(
+        payload_slots as u64,
+        size_of::<Entry<T>>() as u64,
+        isize::MAX as u64,
+    )
+    .map(|entries| entries as usize)
+    .ok_or(AllocError::SizeOverflow.into())
+}
+
+#[cfg(test)]
+fn request_entries_reference<T>(payload_slots: usize) -> Result<usize, ArenaError> {
     if payload_slots > u32::MAX as usize {
         return Err(AllocError::SizeOverflow.into());
     }
@@ -315,7 +326,7 @@ impl<B: ChunkBacking> Region<B> {
         items: usize,
     ) -> Result<RegionSlotArena<T>, ArenaError> {
         let layout = Layout::new::<Entry<T>>();
-        if layout.size() > HARD_MAX_ARENA_ENTRY_BYTES {
+        if !crate::port_binding::arena_entry_layout_valid(layout.size() as u64) {
             return Err(ArenaError::UnsupportedEntryLayout);
         }
         let count = request_entries::<T>(items)?;
@@ -599,5 +610,39 @@ mod tests {
             Err(ArenaError::StaleKey)
         );
         assert_eq!(region.arena_get(&owner, key).unwrap(), "value");
+    }
+
+    #[test]
+    fn vesper_arena_helpers_match_reference() {
+        for v in [0u64, 1, 42, u64::MAX - 1, u64::MAX] {
+            assert_eq!(successor(v), v.checked_add(1), "successor {v}");
+        }
+        for slots in [
+            0usize,
+            1,
+            16,
+            1024,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+        ] {
+            assert_eq!(
+                request_entries::<u64>(slots),
+                request_entries_reference::<u64>(slots),
+                "slots {slots}"
+            );
+        }
+        for bytes in [
+            0u64,
+            1,
+            HARD_MAX_ARENA_ENTRY_BYTES as u64,
+            HARD_MAX_ARENA_ENTRY_BYTES as u64 + 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                crate::port_binding::arena_entry_layout_valid(bytes),
+                bytes <= HARD_MAX_ARENA_ENTRY_BYTES as u64,
+                "bytes {bytes}"
+            );
+        }
     }
 }
