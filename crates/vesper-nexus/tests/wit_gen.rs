@@ -1132,6 +1132,28 @@ fn independent_scopes_do_not_consume_dependency_depth() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn ambiguous_world_diagnostic_keeps_every_qualified_name() {
+    use std::fmt::Write;
+
+    const PACKAGE_BYTES: usize = 65_536;
+    const WORLDS: usize = 260;
+    let mut source = format!("package ex:{};", "a".repeat(PACKAGE_BYTES));
+    for i in 0..WORLDS {
+        write!(source, " world w{i} {{}}").unwrap();
+    }
+    let WitGenError::World(expected) = generate(&source, None).unwrap_err() else {
+        panic!("expected the public ambiguous-world error");
+    };
+    let actual = wit_diagnostic(source.as_bytes(), "");
+    let view = actual.as_ref();
+    assert_eq!(view.status(), WIT_WORLD);
+    assert!(expected.len() > PACKAGE_BYTES * WORLDS);
+    assert_eq!(view.message().as_slice().len(), expected.len());
+    assert!(view.message().as_slice() == expected.as_bytes());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn generated_lengths_follow_expanded_guest_and_host_names() {
     use std::fmt::Write;
 
