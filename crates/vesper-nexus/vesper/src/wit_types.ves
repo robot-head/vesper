@@ -11,6 +11,7 @@ use self::wit::{
     CR,
     DASH,
     Document,
+    EXCLUDED_TYPE,
     FLAGS,
     FUNCTION,
     IDENT,
@@ -48,6 +49,7 @@ use self::wit::{
     type_reference,
 };
 use self::wit_check::{LIST, MAP};
+use self::wit_messages::reject;
 
 pub const COPY: u8 = 0;
 pub const AFFINE: u8 = 1;
@@ -337,6 +339,12 @@ fn path(
 }
 
 pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
+    let id = find_type(in b, in doc, owner, name);
+    check(id != NONE);
+    id
+}
+
+fn find_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
     let mut current = owner;
     let mut wanted = name;
     for depth in 0..doc.scopes.len() {
@@ -353,8 +361,81 @@ pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u6
                 return i;
             }
         }
-        check(target != NONE);
+        if target == NONE {
+            return NONE;
+        }
         current = target;
+    }
+    Fail::raise(PARSE)
+}
+
+pub copy enum Reference {
+    Declaration,
+    Signature,
+    Import,
+}
+
+// Type declarations are ordered before function names enter the namespace.
+pub fn resolve_reference(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    name: Cursor,
+    source: Reference,
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
+    let id = find_type(in b, in doc, owner, name);
+    if id != NONE {
+        return id;
+    }
+    for hidden in doc.hidden_types.as_slice() {
+        if hidden.owner == owner && same(in b, hidden.name, name) {
+            reject(inout message, in EXCLUDED_TYPE);
+        }
+    }
+    match source {
+        Reference::Declaration => {
+            text(inout message, in "type `");
+        },
+        _ => {
+            let members = scope(in doc, owner).members;
+            for i in members.pos..members.end {
+                let m = item(in doc, i);
+                if m.kind == FUNCTION && same(in b, m.name, name) {
+                    if let Reference::Import = source {
+                        text(inout message, in "cannot import function `");
+                        raw(in b, name, inout message);
+                        reject(inout message, in "`");
+                    }
+                    text(inout message, in "cannot use function `");
+                    raw(in b, name, inout message);
+                    reject(inout message, in "` as a type");
+                }
+            }
+            text(inout message, in "name `");
+        },
+    }
+    raw(in b, name, inout message);
+    text(inout message, in "` does not exist");
+    if let Reference::Declaration = source {
+        if !named(in b, name, in "float32") && !named(in b, name, in "float64") {
+            return Fail::raise(PARSE);
+        }
+        text(inout message, in "\nthe `");
+        raw(in b, name, inout message);
+        text(inout message, in "` type has been renamed to `");
+        text(
+            inout message,
+            in if named(in b, name, in "float32") {
+                "f32"
+            } else {
+                "f64"
+            }
+        );
+        text(
+            inout message,
+            in "` and is no longer accepted, but the `WIT_REQUIRE_F32_F64=0` environment variable can be used to temporarily disable this error"
+        );
     }
     Fail::raise(PARSE)
 }
@@ -389,6 +470,7 @@ fn dependencies(
     id: u64,
     inout heads: ChunkSeq[u64],
     inout edges: ChunkSeq[Dependent],
+    inout message: ChunkSeq[u8],
 ) -> u64 eff [Fail[u64]] {
     let m = item(in doc, id);
     let start = edges.len();
@@ -401,7 +483,14 @@ fn dependencies(
         let t = token(in doc, c);
         c.pos = c.pos +% 1;
         if type_reference(in doc, m.kind, t, c, inout depth) {
-            let target = lookup(in b, in doc, m.owner, t.text);
+            let target = resolve_reference(
+                in b,
+                in doc,
+                m.owner,
+                t.text,
+                Reference::Declaration,
+                inout message
+            );
             // Handles are emitted before any aggregate definitions.
             if item(in doc, target).kind != RESOURCE {
                 let next = heads.try_get(target).unwrap_or(NONE);
@@ -498,6 +587,7 @@ pub fn declaration_order(
     in b: Slice[u8],
     in doc: Document,
     in members: Slice[u64],
+    inout message: ChunkSeq[u8],
 ) -> ChunkSeq[u64] eff [Fail[u64]] {
     let mut heads = ChunkSeq::with_capacity[u64](doc.items.len());
     heads.resize(doc.items.len(), NONE);
@@ -513,7 +603,7 @@ pub fn declaration_order(
         positions.try_set(i, pos);
         let m = item(in doc, i);
         if (m.kind >= RECORD && m.kind <= VARIANT) || m.kind == ALIAS {
-            let n = dependencies(in b, in doc, i, inout heads, inout edges);
+            let n = dependencies(in b, in doc, i, inout heads, inout edges, inout message);
             counts.try_set(pos, n);
             pending = pending +% 1;
         }
@@ -523,7 +613,31 @@ pub fn declaration_order(
         while cursor < counts.len() && counts.try_get(cursor).unwrap_or(NONE) != 0 {
             cursor = cursor +% 1;
         }
-        check(cursor < counts.len());
+        if cursor == counts.len() {
+            // Report the first unresolved dependency in declaration order.
+            for pos in 0..members.len() {
+                if counts.try_get(pos).unwrap_or(NONE) == NONE {
+                    continue;
+                }
+                let m = item(in doc, members.try_get(pos).unwrap_or(NONE));
+                let mut c = m.body;
+                let mut depth: u64 = 0;
+                while c.pos < c.end {
+                    let t = token(in doc, c);
+                    c.pos = c.pos +% 1;
+                    if type_reference(in doc, m.kind, t, c, inout depth) {
+                        let target = lookup(in b, in doc, m.owner, t.text);
+                        let index = positions.try_get(target).unwrap_or(NONE);
+                        if index != NONE && counts.try_get(index).unwrap_or(NONE) != NONE {
+                            text(inout message, in "type `");
+                            raw(in b, t.text, inout message);
+                            reject(inout message, in "` depends on itself");
+                        }
+                    }
+                }
+            }
+            return Fail::raise(PARSE);
+        }
         let id = members.try_get(cursor).unwrap_or(NONE);
         order.push(id);
         counts.try_set(cursor, NONE);
