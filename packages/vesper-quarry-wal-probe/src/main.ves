@@ -20,7 +20,16 @@
 // counters of the log and the length of its file; the bytes of the file
 // follow at the end.
 use @vesper-std/fs::{IoError, read_path};
-use @vesper/quarry-device::{FileId, FsDevice, close, len, open, read_at, set_len, write_at};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_len,
+    device_of_fs,
+    device_read_at,
+    device_set_len,
+    device_write_at,
+    open,
+};
 use @vesper/quarry-wal::{
     DbError,
     LogRecord,
@@ -196,7 +205,7 @@ fn word_hex(in words: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     match words.try_get(i) {
         Option::Some(w) => {
             let mut k: u64 = 0;
-            while (k +% 1) < w.len() {
+            while(k +% 1) < w.len() {
                 let high = hex_value(w.try_get(k).unwrap_or(0));
                 let low = hex_value(w.try_get(k +% 1).unwrap_or(0));
                 bytes.push(wrapping_u8((high *% 16) +% low));
@@ -305,9 +314,9 @@ fn push_state(inout text: ChunkSeq[u8], in st: Probe) {
     text.push(LINE_FEED);
 }
 
-fn push_length(inout text: ChunkSeq[u8], in device: FsDevice) eff [Ffi[QuarryOs]] {
+fn push_length(inout text: ChunkSeq[u8], in device: Device) eff [Ffi[QuarryOs]] {
     text.extend(in "wal_len=".as_bytes());
-    match len(in device, FileId::Wal) {
+    match device_len(in device, FileId::Wal) {
         Result::Ok(n) => push_number(inout text, n),
         Result::Err(_) => text.push(UNKNOWN_FILE),
     }
@@ -384,12 +393,12 @@ fn word_record_name(in words: ChunkSeq[ChunkSeq[u8]]) -> Str {
 fn command(
     inout st: Probe,
     inout text: ChunkSeq[u8],
-    in device: FsDevice,
+    inout device: Device,
     in words: ChunkSeq[ChunkSeq[u8]],
 ) eff [Ffi[QuarryOs]] {
     if word_is(in words, 0, in CMD_CREATE) {
         text.extend(in CMD_CREATE.as_bytes());
-        match create(in device, word_number(in words, 1)) {
+        match create(inout device, word_number(in words, 1)) {
             Result::Ok(w) => {
                 st.log = w;
                 st.has_log = true;
@@ -451,7 +460,7 @@ fn command(
             inout header.as_slice_mut(),
         );
         let at = word_number(in words, 1) *% HEADER_SLOT;
-        match write_at(in device, FileId::Wal, at, in header.as_slice()) {
+        match device_write_at(inout device, FileId::Wal, at, in header.as_slice()) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => {
                 text.extend(in " err ".as_bytes());
@@ -464,7 +473,12 @@ fn command(
     if word_is(in words, 0, in CMD_WRITE) {
         text.extend(in CMD_WRITE.as_bytes());
         let data = pattern(word_number(in words, 2), word_number(in words, 3));
-        match write_at(in device, FileId::Wal, word_number(in words, 1), in data.as_slice()) {
+        match device_write_at(
+            inout device,
+            FileId::Wal,
+            word_number(in words, 1),
+            in data.as_slice()
+        ) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => {
                 text.extend(in " err ".as_bytes());
@@ -476,7 +490,7 @@ fn command(
     }
     if word_is(in words, 0, in CMD_SET_LEN) {
         text.extend(in CMD_SET_LEN.as_bytes());
-        match set_len(in device, FileId::Wal, word_number(in words, 1)) {
+        match device_set_len(inout device, FileId::Wal, word_number(in words, 1)) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => {
                 text.extend(in " err ".as_bytes());
@@ -488,7 +502,7 @@ fn command(
     }
     // The rest act on the log.
     if st.has_log {
-        operate(inout st.log, inout text, in device, in words);
+        operate(inout st.log, inout text, inout device, in words);
     } else {
         text.extend(in word_name(in words).as_bytes());
         push_message(inout text, in NO_LOG);
@@ -526,7 +540,7 @@ fn word_name(in words: ChunkSeq[ChunkSeq[u8]]) -> Str {
 fn operate(
     inout log: Wal,
     inout text: ChunkSeq[u8],
-    in device: FsDevice,
+    inout device: Device,
     in words: ChunkSeq[ChunkSeq[u8]],
 ) eff [Ffi[QuarryOs]] {
     text.extend(in word_name(in words).as_bytes());
@@ -539,17 +553,17 @@ fn operate(
         release(inout log, word_number(in words, 1));
         text.extend(in " ok\n".as_bytes());
     } else if word_is(in words, 0, in CMD_FLUSH_TO) {
-        match flush_to(in device, inout log, word_number(in words, 1)) {
+        match flush_to(inout device, inout log, word_number(in words, 1)) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => push_failure(inout text, in e),
         }
     } else if word_is(in words, 0, in CMD_FLUSH) {
-        match flush(in device, inout log) {
+        match flush(inout device, inout log) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => push_failure(inout text, in e),
         }
     } else if word_is(in words, 0, in CMD_TRUNCATE) {
-        match truncate(in device, inout log) {
+        match truncate(inout device, inout log) {
             Result::Ok(_) => text.extend(in " ok\n".as_bytes()),
             Result::Err(e) => push_failure(inout text, in e),
         }
@@ -568,15 +582,15 @@ fn operate(
     }
 }
 
-fn push_file(inout text: ChunkSeq[u8], in device: FsDevice) eff [Ffi[QuarryOs]] {
+fn push_file(inout text: ChunkSeq[u8], in device: Device) eff [Ffi[QuarryOs]] {
     text.extend(in "file wal ".as_bytes());
-    match len(in device, FileId::Wal) {
+    match device_len(in device, FileId::Wal) {
         Result::Ok(n) => {
             push_number(inout text, n);
             text.push(SPACE);
             let mut bytes = ChunkSeq::new[u8]();
             bytes.resize(n, 0);
-            match read_at(in device, FileId::Wal, 0, inout bytes) {
+            match device_read_at(in device, FileId::Wal, 0, inout bytes) {
                 Result::Ok(_) => push_bytes_hex(inout text, in bytes.as_slice()),
                 Result::Err(e) => text.extend(in e.text.as_slice()),
             }
@@ -601,8 +615,8 @@ fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[QuarryOs
     if line.len() > 0 {
         lines.push(sink line);
     }
-    let device = match open(in dir) {
-        Result::Ok(device) => device,
+    let mut device = match open(in dir) {
+        Result::Ok(fs) => device_of_fs(sink fs),
         Result::Err(e) => {
             text.extend(in "open err ".as_bytes());
             text.extend(in e.text.as_slice());
@@ -624,7 +638,7 @@ fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[QuarryOs
                 let words = split_words(in l.as_slice());
                 push_number(inout text, i +% 1);
                 text.push(SPACE);
-                command(inout st, inout text, in device, in words);
+                command(inout st, inout text, inout device, in words);
                 push_state(inout text, in st);
                 push_length(inout text, in device);
             },
@@ -632,7 +646,6 @@ fn run_script(in dir: Slice[u8], in script: Slice[u8]) -> bool eff [Ffi[QuarryOs
         }
     }
     push_file(inout text, in device);
-    close(sink device);
     print(in text.as_slice())
 }
 
