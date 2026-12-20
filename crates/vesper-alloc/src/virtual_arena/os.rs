@@ -113,7 +113,12 @@ impl Reservation {
         }
         #[cfg(all(windows, not(miri)))]
         {
-            let target = end.next_multiple_of(COMMIT_STEP).min(self.len);
+            let target = crate::port_binding::virtual_commit_target(
+                end as u64,
+                self.len as u64,
+                COMMIT_STEP as u64,
+            )
+            .expect("commit target fits in u64") as usize;
             // SAFETY: `[committed, target)` lies inside our reservation.
             if !unsafe { imp::commit(self.base, self.committed, target) } {
                 return false;
@@ -122,7 +127,12 @@ impl Reservation {
         }
         #[cfg(not(all(windows, not(miri))))]
         {
-            self.committed = end.next_multiple_of(VIRTUAL_PAGE).min(self.len);
+            self.committed = crate::port_binding::virtual_commit_target(
+                end as u64,
+                self.len as u64,
+                VIRTUAL_PAGE as u64,
+            )
+            .expect("commit target fits in u64") as usize;
         }
         true
     }
@@ -134,10 +144,14 @@ impl Reservation {
     ///
     /// No live reference may point into `[from, committed)`.
     pub unsafe fn release_tail(&mut self, from: usize) {
-        let start = from.next_multiple_of(VIRTUAL_PAGE).min(self.len);
-        if start >= self.committed {
+        let Some(start) = crate::port_binding::virtual_release_tail_start(
+            from as u64,
+            self.committed as u64,
+            self.len as u64,
+        ) else {
             return;
-        }
+        };
+        let start = start as usize;
         match self.kind {
             VirtualBackingKind::GlobalAllocator => {}
             _ => {
@@ -179,32 +193,40 @@ impl Drop for Reservation {
 #[cfg(all(target_os = "linux", not(miri)))]
 fn smaps_anon_huge(addr: usize, len: usize) -> Option<usize> {
     let text = std::fs::read_to_string("/proc/self/smaps").ok()?;
-    let end = addr.checked_add(len)?;
+    smaps_anon_huge_from_str(&text, addr, len)
+}
+
+#[cfg(any(test, all(target_os = "linux", not(miri))))]
+fn smaps_anon_huge_from_str(text: &str, addr: usize, len: usize) -> Option<usize> {
+    addr.checked_add(len)?;
     let mut inside = false;
     let mut found = false;
-    let mut total = 0usize;
+    let mut total = 0u64;
     for line in text.lines() {
         let first = line.split_whitespace().next().unwrap_or("");
         if let Some((lo, hi)) = first.split_once('-')
             && let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
         {
-            inside = lo < end && addr < hi;
+            inside = crate::port_binding::smaps_range_overlaps(
+                lo as u64,
+                hi as u64,
+                addr as u64,
+                len as u64,
+            );
             found |= inside;
             continue;
         }
         if inside && let Some(rest) = line.strip_prefix("AnonHugePages:") {
-            let kb: usize = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            total = total.checked_add(kb.checked_mul(1024)?)?;
+            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+            total = crate::port_binding::smaps_accumulate_kb(total, kb)?;
         }
     }
-    found.then_some(total)
+    found.then_some(total as usize)
 }
 
 #[cfg(all(unix, not(miri)))]
 mod imp {
-    use super::{
-        HUGE_PAGE, HugePageStatus, Reserved, VIRTUAL_PAGE, VirtualArenaError, VirtualBackingKind,
-    };
+    use super::{HugePageStatus, Reserved, VIRTUAL_PAGE, VirtualArenaError, VirtualBackingKind};
     use std::ptr::NonNull;
 
     fn page_size() -> usize {
@@ -241,19 +263,24 @@ mod imp {
         huge_hint: bool,
         guard_page: bool,
     ) -> Result<Reserved, VirtualArenaError> {
-        let (guard_offset, guard_len, mapping_len) = if guard_page {
-            let page = page_size().max(VIRTUAL_PAGE);
-            let guard_offset = len
-                .checked_next_multiple_of(page)
-                .ok_or(VirtualArenaError::SizeOverflow)?;
-            let mapping_len = guard_offset
-                .checked_add(page)
-                .filter(|n| *n <= isize::MAX as usize)
-                .ok_or(VirtualArenaError::SizeOverflow)?;
-            (guard_offset, page, mapping_len)
+        let page = if guard_page {
+            page_size().max(VIRTUAL_PAGE)
         } else {
-            (len, 0, len)
+            VIRTUAL_PAGE
         };
+        let layout = crate::port_binding::virtual_reserve_layout(
+            len as u64,
+            page as u64,
+            huge_hint,
+            guard_page,
+            isize::MAX as u64,
+        );
+        if !layout.ok {
+            return Err(VirtualArenaError::SizeOverflow);
+        }
+        let guard_offset = layout.guard_offset as usize;
+        let guard_len = layout.guard_len as usize;
+        let mapping_len = layout.mapping_len as usize;
 
         let (base, huge) = if !huge_hint {
             let p = map(mapping_len).ok_or(VirtualArenaError::ReserveFailed)?;
@@ -261,14 +288,21 @@ mod imp {
         } else {
             // Over-reserve by one huge page, then trim both ends so the base is
             // 2 MiB aligned.
-            let padded = mapping_len
-                .checked_add(HUGE_PAGE)
-                .ok_or(VirtualArenaError::SizeOverflow)?;
+            let padded = layout.padded_len as usize;
             let raw = map(padded).ok_or(VirtualArenaError::ReserveFailed)?;
             let raw_addr = raw.as_ptr() as usize;
-            let aligned = raw_addr.next_multiple_of(HUGE_PAGE);
-            let head = aligned - raw_addr;
-            let tail = padded - head - mapping_len;
+            let trim = crate::port_binding::virtual_huge_trim(
+                raw_addr as u64,
+                padded as u64,
+                mapping_len as u64,
+            );
+            if !trim.ok {
+                // SAFETY: unmapping the mapping we just created.
+                unsafe { libc::munmap(raw.as_ptr().cast(), padded) };
+                return Err(VirtualArenaError::SizeOverflow);
+            }
+            let head = trim.head as usize;
+            let tail = trim.tail as usize;
             // SAFETY: both trimmed pieces lie inside the mapping just created and
             // nothing refers to them.
             unsafe {
@@ -387,19 +421,17 @@ mod imp {
         huge_hint: bool,
         guard_page: bool,
     ) -> Result<Reserved, VirtualArenaError> {
-        let mapping_len = if guard_page {
-            len.checked_add(VIRTUAL_PAGE)
-                .filter(|n| *n <= isize::MAX as usize)
-                .ok_or(VirtualArenaError::SizeOverflow)?
-        } else {
-            len
-        };
-        // Windows can only MEM_RELEASE the entire original reservation.
-        // Keep both addresses and commit only the aligned usable prefix.
-        let mapping_len = mapping_len
-            .checked_add(if huge_hint { HUGE_PAGE } else { 0 })
-            .filter(|n| *n <= isize::MAX as usize)
-            .ok_or(VirtualArenaError::SizeOverflow)?;
+        let layout = crate::port_binding::virtual_reserve_layout(
+            len as u64,
+            VIRTUAL_PAGE as u64,
+            huge_hint,
+            guard_page,
+            isize::MAX as u64,
+        );
+        if !layout.ok || layout.padded_len > isize::MAX as u64 {
+            return Err(VirtualArenaError::SizeOverflow);
+        }
+        let mapping_len = layout.padded_len as usize;
         // SAFETY: reserves fresh address space at a system-chosen address.
         let p = unsafe {
             VirtualAlloc(
@@ -613,5 +645,148 @@ mod imp {
                 Layout::from_size_align_unchecked(len, VIRTUAL_PAGE),
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HUGE_PAGE, VIRTUAL_PAGE, smaps_anon_huge_from_str};
+
+    #[test]
+    fn vesper_os_helpers_match_reference() {
+        for len in [0u64, VIRTUAL_PAGE as u64, 65536, 128 * 1024] {
+            for step in [VIRTUAL_PAGE as u64, 65536] {
+                for end in [0u64, 1, 4095, 4096, 65535, 65536, len, u64::MAX] {
+                    let expected = end.checked_next_multiple_of(step).map(|n| n.min(len));
+                    assert_eq!(
+                        crate::port_binding::virtual_commit_target(end, len, step),
+                        expected,
+                        "end={end} len={len} step={step}"
+                    );
+                }
+            }
+            for committed in [0u64, VIRTUAL_PAGE as u64, len] {
+                for from in [0u64, 1, 4095, 4096, len, u64::MAX] {
+                    let expected = from
+                        .checked_next_multiple_of(VIRTUAL_PAGE as u64)
+                        .map(|n| n.min(len))
+                        .filter(|&start| start < committed);
+                    assert_eq!(
+                        crate::port_binding::virtual_release_tail_start(from, committed, len),
+                        expected,
+                        "from={from} committed={committed} len={len}"
+                    );
+                }
+            }
+        }
+
+        for len in [
+            VIRTUAL_PAGE as u64,
+            4097,
+            HUGE_PAGE as u64,
+            isize::MAX as u64,
+        ] {
+            for page_size in [VIRTUAL_PAGE as u64, 16384] {
+                for huge_hint in [false, true] {
+                    for guard_page in [false, true] {
+                        let page = page_size.max(VIRTUAL_PAGE as u64);
+                        let expected = (|| {
+                            let guard_offset = len.checked_next_multiple_of(page)?;
+                            let guard_len = if guard_page { page } else { 0 };
+                            let mapping_len = guard_offset
+                                .checked_add(guard_len)
+                                .filter(|&n| n <= isize::MAX as u64)?;
+                            let padded_len = if huge_hint {
+                                mapping_len.checked_add(HUGE_PAGE as u64)?
+                            } else {
+                                mapping_len
+                            };
+                            Some((guard_offset, guard_len, mapping_len, padded_len))
+                        })();
+                        let got = crate::port_binding::virtual_reserve_layout(
+                            len,
+                            page_size,
+                            huge_hint,
+                            guard_page,
+                            isize::MAX as u64,
+                        );
+                        let got_opt = got.ok.then_some((
+                            got.guard_offset,
+                            got.guard_len,
+                            got.mapping_len,
+                            got.padded_len,
+                        ));
+                        assert_eq!(
+                            got_opt, expected,
+                            "len={len} page={page_size} huge={huge_hint} guard={guard_page}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for raw in [
+            0u64,
+            4096,
+            HUGE_PAGE as u64,
+            HUGE_PAGE as u64 + 4096,
+            u64::MAX,
+        ] {
+            let mapping_len = 8192u64;
+            let padded = mapping_len + HUGE_PAGE as u64;
+            let got = crate::port_binding::virtual_huge_trim(raw, padded, mapping_len);
+            let expected = raw
+                .checked_next_multiple_of(HUGE_PAGE as u64)
+                .and_then(|aligned| {
+                    let head = aligned - raw;
+                    let tail = padded.checked_sub(head)?.checked_sub(mapping_len)?;
+                    Some((head, tail))
+                });
+            assert_eq!(
+                got.ok.then_some((got.head, got.tail)),
+                expected,
+                "raw={raw}"
+            );
+        }
+
+        // smaps range overlap & KB accumulator
+        for (lo, hi, addr, len, expect) in [
+            (0x1000u64, 0x3000, 0x2000, 0x1000, true),
+            (0x1000, 0x2000, 0x2000, 0x1000, false),
+            (0x3000, 0x4000, 0x2000, 0x1000, false),
+            (0x1000, 0x5000, 0x2000, 0x1000, true),
+            (0, 10, u64::MAX, 1, false),
+        ] {
+            assert_eq!(
+                crate::port_binding::smaps_range_overlaps(lo, hi, addr, len),
+                expect
+            );
+        }
+        assert_eq!(
+            crate::port_binding::smaps_accumulate_kb(1024, 2),
+            Some(3072)
+        );
+        assert_eq!(crate::port_binding::smaps_accumulate_kb(u64::MAX, 1), None);
+
+        let fixture = "\
+1000-2000 rw-p 00000000 00:00 0\n\
+AnonHugePages:      2048 kB\n\
+2000-4000 rw-p 00000000 00:00 0\n\
+AnonHugePages:      4096 kB\n\
+5000-6000 rw-p 00000000 00:00 0\n\
+AnonHugePages:      8192 kB\n";
+        assert_eq!(
+            smaps_anon_huge_from_str(fixture, 0x1800, 0x1000),
+            Some(6144 * 1024)
+        );
+        assert_eq!(smaps_anon_huge_from_str(fixture, 0x7000, 0x1000), None);
+        assert_eq!(
+            smaps_anon_huge_from_str(
+                "1000-2000 rw-p 00000000 00:00 0\nAnonHugePages: 18446744073709551615 kB\n",
+                0x1000,
+                0x1000
+            ),
+            None
+        );
     }
 }
