@@ -285,3 +285,173 @@ fn abba_reverse_cursor() {
     );
     assert_eq!(actual.close(), oracle.close());
 }
+
+fn lineage_recording(base: u64, count: u64, moves: usize) -> Bundle {
+    let layouts = ChronoLayouts::new();
+    // Keep event sequences independent of IDs near u64::MAX.
+    let first_seq = if base == 1 { 1 } else { 20 };
+    let mut bundle = Bundle {
+        first_seq,
+        next_seq: first_seq,
+        evicted_records: first_seq - 1,
+        records: Vec::new(),
+        snapshots: Vec::new(),
+        redactions: Vec::new(),
+        metadata: Vec::new(),
+    };
+    let mut push = |id: u64, kind: HopKind| {
+        let mut payload = vec![0; crate::wire::OBLIGATION_RECORD_BYTES];
+        let seq = bundle.next_seq;
+        kind.to_record(id, u32::MAX - seq as u32)
+            .encode(&layouts, &mut payload)
+            .unwrap();
+        bundle.records.push(RecordedEvent {
+            lamport_seq: seq,
+            fiber_id: u64::MAX - seq,
+            time_ns: seq,
+            effect_id: EFFECT_OBLIGATION,
+            op_tag: 0,
+            digest: false,
+            payload,
+        });
+        bundle.next_seq += 1;
+    };
+    if base > 1 {
+        for id in [7, 2, 5, 2] {
+            push(id, HopKind::SinkMove);
+        }
+    }
+    for n in 0..count {
+        let id = base + n;
+        let parent = match n {
+            0 if base == 1 => None,
+            0 => Some(7),
+            3 if base > 1 => Some(4),
+            _ => Some(id - 1),
+        };
+        push(id, HopKind::Mint { parent });
+        for i in 0..moves {
+            push(
+                id,
+                match i % 3 {
+                    0 => HopKind::ChannelHandoff { to_fiber: u64::MAX },
+                    1 => HopKind::Projection { place_hash: id },
+                    _ => HopKind::SinkMove,
+                },
+            );
+        }
+        if n.is_multiple_of(2) {
+            push(
+                id,
+                if n.is_multiple_of(4) {
+                    HopKind::Leak
+                } else {
+                    HopKind::UnpackDischarge
+                },
+            );
+        }
+    }
+    bundle
+}
+
+#[test]
+fn borrowed_lineage_matches_reference() {
+    let mut cases = 0;
+    for (base, count) in [(1, 0), (1, 129), (12, 0), (12, 65), (u64::MAX - 8, 8)] {
+        for moves in [0, 1, ancestry::BATCH_HOPS - 1, ancestry::BATCH_HOPS * 2] {
+            let bundle = lineage_recording(base, count, moves);
+            let session = ReplaySession::from_bundle(bundle.clone()).unwrap();
+            let cursor = session.cursor();
+            for id in
+                (base..base + count).chain([0, 1, 2, 4, 5, 7, base - 1, base + count, u64::MAX])
+            {
+                let expected = session.lineage().chain(id).map_err(ReplayError::from);
+                let got = session.query_linear_lineage(id);
+                assert_eq!(got, expected);
+                let needed = if let Ok(chain) = &got {
+                    assert!(std::ptr::eq(*chain, expected.unwrap()));
+                    chain.len() * OBLIGATION_HOP_BYTES
+                } else {
+                    0
+                };
+                assert_eq!(
+                    session.provenance(id),
+                    session.lineage().provenance(id).map_err(ReplayError::from)
+                );
+                cases += 2;
+                for capacity in [0, needed.saturating_sub(1), needed, needed + 9] {
+                    let mut out = vec![0xa5; capacity];
+                    let mut oracle = out.clone();
+                    assert_eq!(
+                        session.query_linear_lineage_into(id, &mut out),
+                        session.encode_reference(id, &mut oracle)
+                    );
+                    assert_eq!(out, oracle, "base={base} id={id} capacity={capacity}");
+                    cases += 1;
+                }
+                assert_eq!(session.cursor(), cursor);
+            }
+            assert_eq!(session.close(), bundle);
+        }
+    }
+    println!("flip-gate differential differences=0 cases={cases}");
+}
+
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_lineage_lookup() {
+    use crate::port_differential::{batch_benchmark, report};
+    use std::hint::black_box;
+    const LAST: u64 = 128;
+    let session = ReplaySession::from_bundle(lineage_recording(1, LAST, 2)).unwrap();
+    let run = |reference: bool| {
+        let id = black_box(LAST);
+        let (chain, ancestry) = if reference {
+            (
+                session.lineage().chain(id).unwrap(),
+                session.lineage().provenance(id).unwrap(),
+            )
+        } else {
+            (
+                session.query_linear_lineage(id).unwrap(),
+                session.provenance(id).unwrap(),
+            )
+        };
+        (black_box(chain).len() + black_box(ancestry).chains.len()) as u64
+    };
+    assert_eq!(run(true), run(false));
+    report(
+        "lineage_lookup",
+        batch_benchmark(),
+        || run(true),
+        || run(false),
+    );
+    session.close();
+}
+
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_lineage_wire() {
+    use crate::port_differential::{batch_benchmark, report};
+    use std::hint::black_box;
+    const HOPS: usize = ancestry::BATCH_HOPS + 1;
+    let session = ReplaySession::from_bundle(lineage_recording(1, 1, HOPS - 2)).unwrap();
+    let mut oracle = vec![0; HOPS * OBLIGATION_HOP_BYTES];
+    let mut actual = oracle.clone();
+    assert_eq!(
+        session.encode_reference(1, &mut oracle),
+        session.query_linear_lineage_into(1, &mut actual)
+    );
+    assert_eq!(actual, oracle);
+    report(
+        "lineage_wire",
+        batch_benchmark(),
+        || session.encode_reference(1, black_box(&mut oracle)).unwrap() as u64,
+        || {
+            session
+                .query_linear_lineage_into(1, black_box(&mut actual))
+                .unwrap() as u64
+        },
+    );
+    session.close();
+}
