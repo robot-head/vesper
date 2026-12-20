@@ -9,6 +9,11 @@ _GRAMMAR = "packages/vesper-grammar-check"
 _ORACLE = "crates/vesper-oracles/tests/ll2_grammar.rs"
 _MANIFEST = '[package]\nname = "@vesper-test/frontend-parity"\nversion = "0.1.0"\nedition = "2026"\n'
 _ENTRY = "vesper:program/entry@0.1.0#main"
+_LOAN_SUITES = ["two_phase_arguments", "two_phase_borrows"]
+_TEST_BLOCK = "\ntest {"
+_REFUSAL = "@test(expect_error = E"
+_RESULT = "main() == "
+_MAIN = "fn main()"
 _SET = "fn put(inout n: u64, v: u64) { n = v; } "
 _CASES = {
     "receiver": ("fn f(inout s: ChunkSeq[u64]) { s.push(s.len()); }", 0),
@@ -68,6 +73,51 @@ def _grammar(ctx, root, runtime, work):
         fail("LL(2) check failed with " + result)
     ctx.std.io.stdout.write("%d productions match and their prediction sets are disjoint\n" % len(rows))
 
+def _loan_fixture(name, text):
+    # Stage 2 omits test blocks in a normal build. Move only the rejected
+    # declaration into the module and retain the expected diagnostic.
+    body, marker, tests = text.partition(_TEST_BLOCK)
+    tests = tests.strip()
+    if not marker or not tests.endswith("}") or tests.count("@test") != 1 or body.count(_MAIN) != 1:
+        fail("Unexpected loan fixture structure in " + name)
+    annotation, _, declaration = tests[:-1].partition("\n")
+    if annotation.startswith(_REFUSAL):
+        code = annotation[len(_REFUSAL):].split(",")[0].removesuffix(")")
+        return (body + "\n" + declaration, "E" + code, None)
+    if annotation != "@test" or declaration.count(_RESULT) != 1:
+        fail("Missing loan fixture result in " + name)
+    return (body, None, int(declaration.split(_RESULT)[1].split("}")[0].strip()))
+
+def _loans(ctx, root, runtime, work, adapter, checker, original):
+    fs = ctx.std.fs
+    for suite in _LOAN_SUITES:
+        folder = root + "/tests/vesper/" + suite
+        files = sorted([e.path.rsplit("/", 1)[-1] for e in fs.read_dir(folder) if e.path.endswith(".ves")])
+        manifest = json.decode(fs.read_to_string(folder + "/converted.json"))
+        if not files or len(files) != manifest["cases"]:
+            fail("Incomplete loan corpus in " + suite)
+        for filename in files:
+            name = suite + "-" + filename
+            source, code, result = _loan_fixture(name, fs.read_to_string(folder + "/" + filename))
+            program = source.replace(_MAIN, "pub " + _MAIN)
+            target = name + "-stage2"
+            err = _compile(ctx, runtime, work, target, program)
+            if code:
+                if code not in err.split():
+                    fail("%s: expected %s from Stage 2, got %s" % (name, code, err or "success"))
+            else:
+                if err:
+                    fail(name + ": " + err)
+                actual = capture(ctx, runtime, ["run", "--invoke", _ENTRY, target + ".wasm"], work).strip()
+                if actual != str(result):
+                    fail("%s: expected %s, got %s" % (name, result, actual))
+            first = checker.replace(json.encode(original), json.encode(source))
+            if first == checker:
+                fail("Stage 1 fixture substitution failed for " + name)
+            expected = int(code[1:]) if code else 0
+            _run_adapter(ctx, runtime, work, name, adapter + first, expected)
+            ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+
 def _parity(ctx):
     if len(ctx.args.tool_args) != 1:
         fail("pass the Stage 2 compiler component")
@@ -92,6 +142,7 @@ def _parity(ctx):
     original = checker.split(marker, 1)[1].split('"', 2)[1]
     if not original or checker.count(original) != 1:
         fail("expected a unique checker_source fixture")
+    _loans(ctx, root, runtime, work, adapter, checker, original)
     for name, (source, expected) in _CASES.items():
         err = _compile(ctx, runtime, work, name + "-stage2", source + " pub fn main() -> u64 { 0 }")
         if (not expected and err) or (expected and ("E0" + str(expected)) not in err):
