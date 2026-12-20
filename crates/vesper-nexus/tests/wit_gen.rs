@@ -326,6 +326,25 @@ fn resource_handle_aliases_match_public_resolution_at_its_depth_limit() {
         )
         .unwrap();
         compare_port(&direct, "", &generate(&direct, None).unwrap());
+        if depth > PUBLIC_DEPTH {
+            // Registration visits each imported interface's declarations
+            // before its functions, then moves to the next interface.
+            for earlier in [false, true] {
+                let mut grouped = source.clone();
+                if earlier {
+                    write!(grouped, " type handle = own<{previous}>;").unwrap();
+                }
+                write!(
+                    grouped,
+                    " resource other; read: func(x: borrow<{previous}>); }}"
+                )
+                .unwrap();
+                grouped.push_str(
+                    " interface second { resource item; } world w { import store; import second; }",
+                );
+                compare_port(&grouped, "", &generate(&grouped, None).unwrap());
+            }
+        }
         write!(source, " }} interface api {{ use store.{{{previous} as position}}; read: func(x: borrow<position>) -> position; }} world w {{ import api; }}").unwrap();
         compare_port(&source, "", &generate(&source, None).unwrap());
     }
