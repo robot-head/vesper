@@ -25,7 +25,6 @@ pub(crate) enum ForkFault {
     AlreadyReseeded,
 }
 
-#[cfg(feature = "vesper-port")]
 impl From<ForkFault> for crate::fork::ForkError {
     fn from(error: ForkFault) -> Self {
         match error {
