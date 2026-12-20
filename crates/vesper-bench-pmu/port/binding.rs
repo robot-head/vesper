@@ -695,6 +695,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_table_add(table: *mut u64, name: *mut u64, text: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_table_encode(result: *mut u64, table: *mut u64, text: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_table_new(result: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_take_window(state: *mut u64, token: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_ALREADY_ACTIVE() -> i64;
     fn vesper_bench_pmu_EXHAUSTED() -> i64;
     fn vesper_bench_pmu_GROUP_DUPLICATE_ID() -> i64;
@@ -953,6 +954,15 @@ pub fn pmu_table_new() -> EventTable {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_bench_pmu_pmu_table_new(result.as_mut_ptr()) };
     unsafe { EventTable::from_words(&result[0..]) }
+}
+
+/// Calls `pmu_take_window` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_take_window`).
+pub fn pmu_take_window(state: &mut repr::WindowState, token: &repr::WindowToken, owner: u64) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_take_window` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_take_window((state as *mut repr::WindowState).cast::<u64>(), (token as *const repr::WindowToken).cast_mut().cast::<u64>(), owner as i64) };
+    raw as u32
 }
 
 /// Calls `ALREADY_ACTIVE` of the Vesper library `bench_pmu` (`vesper_bench_pmu_ALREADY_ACTIVE`).

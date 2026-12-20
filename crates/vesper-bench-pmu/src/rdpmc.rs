@@ -349,20 +349,19 @@ pub struct RdpmcCounters {
     // Mappings drop (unmap) before the FDs close.
     pages: [Mapping; COUNTER_PAIR],
     _fds: [OwnedFd; COUNTER_PAIR],
-    origin: u64,
-    generation: u64,
-    active: Option<u64>,
-    process: libc::pid_t,
-    thread: libc::pid_t,
+    session: crate::session::Session,
     _thread_bound: PhantomData<Rc<()>>,
 }
 /// Authority for one window; neither Clone nor publicly minted.
 pub struct RdpmcSnapshot {
-    origin: u64,
-    generation: u64,
-    counts: [u64; COUNTER_PAIR],
+    ticket: crate::session::Ticket,
     start: Instant,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+fn current_owner() -> u64 {
+    let (process, thread) = identity();
+    (u64::from(process as u32) << u32::BITS) | u64::from(thread as u32)
 }
 
 impl RdpmcCounters {
@@ -379,34 +378,20 @@ impl RdpmcCounters {
             ));
         }
         let pages = [map(&leader)?, map(&member)?];
-        let (process, thread) = identity();
         let counters = Self {
             pages,
             _fds: [leader, member],
-            origin,
-            generation: 0,
-            active: None,
-            process,
-            thread,
+            session: crate::session::Session::new(origin, current_owner()),
             _thread_bound: PhantomData,
         };
-        counters.read()?;
+        Self::read(&counters.pages)?;
         Ok(counters)
     }
-    fn read(&self) -> Result<[Reading; COUNTER_PAIR], Unavailable> {
+    fn read(pages: &[Mapping; COUNTER_PAIR]) -> Result<[Reading; COUNTER_PAIR], Unavailable> {
         Ok([
-            read_page(&self.pages[CYCLES_SLOT], rdpmc)?,
-            read_page(&self.pages[INSTRUCTIONS_SLOT], rdpmc)?,
+            read_page(&pages[CYCLES_SLOT], rdpmc)?,
+            read_page(&pages[INSTRUCTIONS_SLOT], rdpmc)?,
         ])
-    }
-    fn check_owner(&self) -> Result<(), Unavailable> {
-        if identity() != (self.process, self.thread) {
-            return Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning process/thread",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -426,28 +411,21 @@ impl WindowObserver for RdpmcCounters {
     type Observation = CounterDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<RdpmcSnapshot, Unavailable> {
-        self.check_owner()?;
-        if self.active.is_some() {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "before_window",
-            ));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Unavailable::new(UnavailableReason::Exhausted, "window generation"))?;
-        let start = Instant::now();
-        let readings = self.read()?;
-        self.generation = generation;
-        self.active = Some(generation);
+        let (start, ticket) =
+            self.session
+                .begin(current_owner(), "owning process/thread", || {
+                    let start = Instant::now();
+                    let readings = Self::read(&self.pages)?;
+                    Ok((
+                        start,
+                        [
+                            readings[CYCLES_SLOT].count,
+                            readings[INSTRUCTIONS_SLOT].count,
+                        ],
+                    ))
+                })?;
         Ok(RdpmcSnapshot {
-            origin: self.origin,
-            generation,
-            counts: [
-                readings[CYCLES_SLOT].count,
-                readings[INSTRUCTIONS_SLOT].count,
-            ],
+            ticket,
             start,
             _thread_bound: PhantomData,
         })
@@ -457,20 +435,13 @@ impl WindowObserver for RdpmcCounters {
         token: RdpmcSnapshot,
         _: WindowCompletion,
     ) -> Result<CounterDelta, Unavailable> {
-        self.check_owner()?;
-        if token.origin != self.origin || self.active != Some(token.generation) {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "after_window",
-            ));
-        }
-        self.active = None;
-        let readings = self.read()?;
+        self.session.take(Some(current_owner()), &token.ticket)?;
+        let readings = Self::read(&self.pages)?;
         let nanos = u64::try_from(token.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         fully_scheduled(&readings)?;
         checked_delta(
             Provider::LinuxRdpmc,
-            token.counts,
+            token.ticket.counts,
             [
                 readings[CYCLES_SLOT].count,
                 readings[INSTRUCTIONS_SLOT].count,
