@@ -198,6 +198,12 @@ fn smaps_anon_huge(addr: usize, len: usize) -> Option<usize> {
 
 #[cfg(any(test, all(target_os = "linux", not(miri))))]
 fn smaps_anon_huge_from_str(text: &str, addr: usize, len: usize) -> Option<usize> {
+    crate::port_binding::smaps_anon_huge_bytes(text.as_bytes(), addr as u64, len as u64)
+        .map(|total| total as usize)
+}
+
+#[cfg(test)]
+fn smaps_anon_huge_from_str_reference(text: &str, addr: usize, len: usize) -> Option<usize> {
     addr.checked_add(len)?;
     let mut inside = false;
     let mut found = false;
@@ -650,7 +656,9 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{HUGE_PAGE, VIRTUAL_PAGE, smaps_anon_huge_from_str};
+    use super::{
+        HUGE_PAGE, VIRTUAL_PAGE, smaps_anon_huge_from_str, smaps_anon_huge_from_str_reference,
+    };
 
     #[test]
     fn vesper_os_helpers_match_reference() {
@@ -788,5 +796,41 @@ AnonHugePages:      8192 kB\n";
             ),
             None
         );
+
+        let diff_cases = [
+            ("", 0x1000usize, 0x1000usize),
+            (fixture, 0x1800, 0x1000),
+            (fixture, 0x2000, 0x1000),
+            (fixture, 0x7000, 0x1000),
+            (fixture, usize::MAX, 1),
+            (
+                "1000-2000 rw-p 0 0 0\r\nAnonHugePages:\t 512 kB\r\n",
+                0x1000,
+                0x1000,
+            ),
+            (
+                "1000-2000 rw-p 0 0 0\nAnonHugePages: not-a-number kB\n",
+                0x1000,
+                0x1000,
+            ),
+            (
+                "bad-range rw-p 0 0 0\n1000-2000 rw-p 0 0 0\nAnonHugePages: 4 kB\n",
+                0x1000,
+                0x100,
+            ),
+            ("A000-B000 rw-p 0 0 0\nAnonHugePages: 8kB\n", 0xa000, 0x100),
+            (
+                "1000-2000 rw-p 0 0 0\nAnonHugePages: 18446744073709551615 kB\n",
+                0x1000,
+                0x1000,
+            ),
+        ];
+        for (text, addr, len) in diff_cases {
+            assert_eq!(
+                smaps_anon_huge_from_str(text, addr, len),
+                smaps_anon_huge_from_str_reference(text, addr, len),
+                "smaps diff addr={addr:#x} len={len:#x} text={text:?}"
+            );
+        }
     }
 }

@@ -724,3 +724,206 @@ pub fn smaps_accumulate_kb(total_bytes: u64, kb: u64) -> Option[u64] {
 pub fn virtual_vec_alloc_bytes(cap: u64, elem_size: u64) -> Option[u64] {
     checked_mul_u64(cap, elem_size)
 }
+
+const BYTE_NL: u8 = 10;
+const BYTE_CR: u8 = 13;
+const BYTE_TAB: u8 = 9;
+const BYTE_SPACE: u8 = 32;
+const BYTE_DASH: u8 = 45;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_F: u8 = 70;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_F: u8 = 102;
+const BYTE_LOWER_K: u8 = 107;
+const BYTE_UPPER_B: u8 = 66;
+const HEX_DIGIT_ALPHA_BASE: u8 = 10;
+const HEX_BASE: u64 = 16;
+const DEC_BASE: u64 = 10;
+const ANON_HUGE_PREFIX: Str = "AnonHugePages:";
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR
+}
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn hex_digit(b: u8) -> Option[u64] {
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        Option::Some(widen_u64(b -% BYTE_ZERO))
+    } else if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+        Option::Some(widen_u64((b -% BYTE_LOWER_A) +% HEX_DIGIT_ALPHA_BASE))
+    } else if b >= BYTE_UPPER_A && b <= BYTE_UPPER_F {
+        Option::Some(widen_u64((b -% BYTE_UPPER_A) +% HEX_DIGIT_ALPHA_BASE))
+    } else {
+        Option::None
+    }
+}
+
+fn parse_hex_range(
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    inout lo_out: u64,
+    inout hi_out: u64
+) -> bool {
+    let mut i = start;
+    while i < end && is_ascii_ws(byte_at(in bytes, i)) {
+        i = i +% 1;
+    }
+    let tok_start = i;
+    while i < end && !is_ascii_ws(byte_at(in bytes, i)) {
+        i = i +% 1;
+    }
+    let tok_end = i;
+    let mut dash = tok_start;
+    let mut found_dash = false;
+    while dash < tok_end {
+        if byte_at(in bytes, dash) == BYTE_DASH {
+            found_dash = true;
+            break;
+        }
+        dash = dash +% 1;
+    }
+    if !found_dash || dash == tok_start || dash +% 1 >= tok_end {
+        return false;
+    }
+    let mut lo: u64 = 0;
+    let mut p = tok_start;
+    while p < dash {
+        let d = match hex_digit(byte_at(in bytes, p)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if lo > (U64_MAX -% d) / HEX_BASE {
+            return false;
+        }
+        lo = lo *% HEX_BASE +% d;
+        p = p +% 1;
+    }
+    let mut hi: u64 = 0;
+    p = dash +% 1;
+    while p < tok_end {
+        let d = match hex_digit(byte_at(in bytes, p)) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if hi > (U64_MAX -% d) / HEX_BASE {
+            return false;
+        }
+        hi = hi *% HEX_BASE +% d;
+        p = p +% 1;
+    }
+    lo_out = lo;
+    hi_out = hi;
+    true
+}
+
+fn starts_with_anon_huge(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let plen = ANON_HUGE_PREFIX.len();
+    if end -% start < plen {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < plen {
+        let want = match ANON_HUGE_PREFIX.try_byte_at(i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if byte_at(in bytes, start +% i) != want {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn parse_kb_value(in bytes: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let mut s = start;
+    let mut e = end;
+    while s < e && is_ascii_ws(byte_at(in bytes, s)) {
+        s = s +% 1;
+    }
+    while e > s && is_ascii_ws(byte_at(in bytes, e -% 1)) {
+        e = e -% 1;
+    }
+    if e -% s >= 2
+        && byte_at(in bytes, e -% 2) == BYTE_LOWER_K
+        && byte_at(in bytes, e -% 1) == BYTE_UPPER_B
+    {
+        e = e -% 2;
+        while e > s && is_ascii_ws(byte_at(in bytes, e -% 1)) {
+            e = e -% 1;
+        }
+    }
+    if s == e {
+        return Option::None;
+    }
+    let mut val: u64 = 0;
+    let mut i = s;
+    while i < e {
+        let b = byte_at(in bytes, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return Option::None;
+        }
+        let d = widen_u64(b -% BYTE_ZERO);
+        if val > (U64_MAX -% d) / DEC_BASE {
+            return Option::None;
+        }
+        val = val *% DEC_BASE +% d;
+        i = i +% 1;
+    }
+    Option::Some(val)
+}
+
+/// Sums `AnonHugePages` bytes across `/proc/self/smaps` entries overlapping
+/// `[addr, addr + len)`. Returns `None` when no matching entry exists,
+/// `addr + len` overflows, or a matching `AnonHugePages:` line is malformed
+/// or overflows `u64`.
+pub fn smaps_anon_huge_bytes(in bytes: Slice[u8], addr: u64, len: u64) -> Option[u64] {
+    if len > U64_MAX -% addr {
+        return Option::None;
+    }
+    let n = bytes.len();
+    let mut pos: u64 = 0;
+    let mut inside = false;
+    let mut found = false;
+    let mut total: u64 = 0;
+    let plen = ANON_HUGE_PREFIX.len();
+    while pos < n {
+        let line_start = pos;
+        let mut line_end = pos;
+        while line_end < n && byte_at(in bytes, line_end) != BYTE_NL {
+            line_end = line_end +% 1;
+        }
+        pos = if line_end < n { line_end +% 1 } else { n };
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        if parse_hex_range(in bytes, line_start, line_end, inout lo, inout hi) {
+            inside = smaps_range_overlaps(lo, hi, addr, len);
+            if inside {
+                found = true;
+            }
+        } else if inside && starts_with_anon_huge(in bytes, line_start, line_end) {
+            let kb = match parse_kb_value(in bytes, line_start +% plen, line_end) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            total = match smaps_accumulate_kb(total, kb) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+        }
+    }
+    if found {
+        Option::Some(total)
+    } else {
+        Option::None
+    }
+}
