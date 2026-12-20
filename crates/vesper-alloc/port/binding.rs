@@ -946,6 +946,7 @@ unsafe extern "C" {
     fn vesper_alloc_slab_slot_offset(result: *mut u64, slot_index: i64, stride: i64, size: i64) -> i64;
     fn vesper_alloc_slab_validate_slot(expected_pool: i64, key_pool: i64, slot_exists: i64, slot_live: i64, slot_generation: i64, key_generation: i64) -> i64;
     fn vesper_alloc_smaps_accumulate_kb(result: *mut u64, total_bytes: i64, kb: i64) -> i64;
+    fn vesper_alloc_smaps_anon_huge_bytes(result: *mut u64, bytes: *mut u64, addr: i64, len: i64) -> i64;
     fn vesper_alloc_smaps_range_overlaps(lo: i64, hi: i64, addr: i64, len: i64) -> i64;
     fn vesper_alloc_tiled_capacity(result: *mut u64, rows: i64, width: i64) -> i64;
     fn vesper_alloc_tiled_column_bytes(result: *mut u64, elem_size: i64, width: i64) -> i64;
@@ -1645,6 +1646,16 @@ pub fn smaps_accumulate_kb(total_bytes: u64, kb: u64) -> Option<u64> {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_alloc_smaps_accumulate_kb(result.as_mut_ptr(), total_bytes as i64, kb as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `smaps_anon_huge_bytes` of the Vesper library `alloc` (`vesper_alloc_smaps_anon_huge_bytes`).
+pub fn smaps_anon_huge_bytes(bytes: &[u8], addr: u64, len: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_alloc_smaps_anon_huge_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_alloc_smaps_anon_huge_bytes(result.as_mut_ptr(), view_bytes, addr as i64, len as i64) });
     <Option<u64> as Abi>::get(&result[0..])
 }
 
