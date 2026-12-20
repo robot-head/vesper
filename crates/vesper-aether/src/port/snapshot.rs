@@ -1,13 +1,15 @@
 //! Snapshot metadata adapter. Keep the ABI conversion bounded, including
 //! for a private slot with one million zero pages. Do not read any CAS files
 //! or materialize mappings until both validation passes succeed.
+#[cfg(test)]
+use crate::Permission;
 use crate::binding::{
     snapshot_index_build, snapshot_index_empty, snapshot_index_query, snapshot_limits,
     snapshot_mapping_at, snapshot_mappings_append, snapshot_mappings_new, snapshot_pages,
     snapshot_slot,
 };
 use crate::port_types::{SnapshotBlob, SnapshotLimits, SnapshotPage, SnapshotSlot};
-use crate::{CasPage, Error, Limits, PageMapping, Permission, SlotSnapshot};
+use crate::{CasPage, Error, Limits, PageMapping, SlotSnapshot};
 use vesper_loom_cas::{Domain, ObjectKind};
 
 const BATCH_PAGES: usize = 256;
@@ -27,25 +29,6 @@ impl From<Limits> for SnapshotLimits {
             guest_bytes: limits.guest_bytes,
             blob_bytes: limits.blob_bytes,
             pair_checks: limits.pair_checks as u64,
-        }
-    }
-}
-
-impl From<CasPage> for SnapshotBlob {
-    fn from(page: CasPage) -> Self {
-        let digest = page.object.digest.as_bytes();
-        let [a, b, c, d] = digest.as_chunks::<{ size_of::<u64>() }>().0 else {
-            unreachable!("BLAKE3 identity has four words")
-        };
-        Self {
-            artifact_blob: page.object.domain == Domain::Artifact
-                && page.object.kind == ObjectKind::Blob,
-            length: page.object_len,
-            offset: page.offset,
-            digest0: u64::from_le_bytes(*a),
-            digest1: u64::from_le_bytes(*b),
-            digest2: u64::from_le_bytes(*c),
-            digest3: u64::from_le_bytes(*d),
         }
     }
 }
@@ -71,45 +54,6 @@ impl TryFrom<SnapshotBlob> for CasPage {
             object_len: blob.length,
             offset: blob.offset,
         })
-    }
-}
-
-impl From<PageMapping> for SnapshotPage {
-    fn from(page: PageMapping) -> Self {
-        match page {
-            PageMapping::Zero => Self::Zero,
-            PageMapping::PrivateCow(page) => Self::PrivateCow(page.into()),
-            PageMapping::ReadOnlyCas(page) => Self::ReadOnly(page.into()),
-        }
-    }
-}
-
-impl From<&SlotSnapshot> for SnapshotSlot {
-    fn from(entry: &SlotSnapshot) -> Self {
-        let s = entry.slot;
-        Self {
-            vm_id: s.vm_id,
-            slot_id: s.slot_id,
-            guest: s.guest_start,
-            host: s.host_virtual_start,
-            length: s.byte_len,
-            pages: entry.pages.len() as u64,
-            shared: match s.permission {
-                Permission::Private => None,
-                Permission::ReadOnlyCas {
-                    object,
-                    object_len,
-                    offset,
-                } => Some(
-                    CasPage {
-                        object,
-                        object_len,
-                        offset,
-                    }
-                    .into(),
-                ),
-            },
-        }
     }
 }
 

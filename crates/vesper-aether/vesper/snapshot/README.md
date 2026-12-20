@@ -56,6 +56,12 @@ Only an in-range private page absent from this list resolves to zero.
 
 ## Portable hot-set manifests
 
+The public snapshot manifest encoder and hot-set bundle checks use Vesper
+in both Cargo configurations. Rust retains CAS reads and writes. The
+manifest identifies the guest layout independently of the restore address.
+Run `aspect ci flip-gate -- aether-bundle --portable` to compare the
+encoder and metadata checks against their Rust test oracles.
+
 After validating the map, emit one `snapshot_manifest_header` followed
 by a `snapshot_manifest_slot` and one or more `snapshot_manifest_pages`
 batches for each slot. Append the returned byte count from each call
