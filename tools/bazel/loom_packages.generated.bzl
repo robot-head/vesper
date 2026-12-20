@@ -66,6 +66,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-cli",
     "packages/vesper-cli-commands",
     "packages/vesper-cli-engine-commands",
+    "packages/vesper-cli-platform",
     "packages/vesper-cli-progress",
     "packages/vesper-clif",
     "packages/vesper-codegen-aggregates",
