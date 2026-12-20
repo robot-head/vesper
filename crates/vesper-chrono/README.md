@@ -47,8 +47,8 @@ instruction decoder, the CoreSight formatter, whole-buffer PT and ETE decoding,
 the PT code-image geometry and parts of the timeline, ring and capture modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
 below; the Rust versions remain the defaults there. Rust supplies file reads,
-child launch and reaping, the default capture session guard, and the default
-discovery and replay paths.
+child launch and reaping, the default capture session guard, discovery,
+and replay callbacks. Vesper selects replay windows and cursor positions.
 
 ## Lens reverse watchpoints
 
@@ -282,6 +282,12 @@ and resumption. `restore` uses the Rust checks.
 
 ## Replay from checkpoints
 
+`ReplaySession` accepts a sealed recording or an in-memory `Bundle`.
+Vesper checks seek bounds, selects snapshot epochs and plans step-back.
+The host lends event payloads and image bytes to the caller's callbacks
+directly from the original bundle. The session exposes the full timeline
+and obligation ancestry and returns the original bundle on close.
+
 `replay::vesper::ReplaySession::open_bundle` authenticates the recording,
 builds the timeline and indexes obligation chains in Vesper. Pass the
 sealed bytes, the 32-byte bundle key and `replay::vesper::bundle_limits()`
@@ -300,14 +306,13 @@ event for an effect the caller models.
 The SimPulse differential compares both replay strategies at every cursor
 position, including reverse writes, lineage and step-back. The regression
 suite checks history gaps, redaction, malformed images, callback failure,
-payload boundaries and authentication failures. The default Rust
-`ReplaySession` also supports returning the opened bundle on close
-and querying full ancestry.
+payload boundaries and authentication failures.
 
 `port_differential::abba_checkpoint_replay` restores 32 snapshots and
 replays 64 events of 32 bytes after each snapshot. It includes transfer to
-the Rust callbacks and excludes authentication and index construction. The
-Vesper replay is much slower than Rust on this workload.
+the Rust callbacks and excludes authentication and index construction.
+`port_differential::abba_borrowed_replay` measures the same workload
+with borrowed event and snapshot bytes.
 
 ## Write tracking
 

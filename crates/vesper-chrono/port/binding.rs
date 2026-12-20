@@ -2508,12 +2508,16 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_redact_value(policy: *mut u64, value: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_batch(session: *mut u64, start: i64, last: i64, payload: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_cursor(result: *mut u64, session: *mut u64) -> i64;
+    fn vesper_chrono_chrono_replay_cursor_at(result: *mut u64, timeline: *mut u64, seq: i64) -> i64;
     fn vesper_chrono_chrono_replay_first(session: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_lineage(session: *mut u64, id: i64, capacity: i64, fail: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_open(result: *mut u64, bytes: *mut u64, key: *mut u64, limits: *mut u64, index_detail: *mut u64, fail: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_plan(result: *mut u64, session: *mut u64, seq: i64, snapshots: i64, image: *mut u64) -> i64;
+    fn vesper_chrono_chrono_replay_previous(result: *mut u64, first: i64, current: i64) -> i64;
     fn vesper_chrono_chrono_replay_reverse(result: *mut u64, session: *mut u64, place: i64) -> i64;
     fn vesper_chrono_chrono_replay_seek(result: *mut u64, session: *mut u64, seq: i64) -> i64;
+    fn vesper_chrono_chrono_replay_seek_cursor(result: *mut u64, timeline: *mut u64, first: i64, next: i64, seq: i64) -> i64;
+    fn vesper_chrono_chrono_replay_window(result: *mut u64, timeline: *mut u64, redactions: *mut u64, first: i64, next: i64, seq: i64, snapshots: i64) -> i64;
     fn vesper_chrono_chrono_same_park(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_chrono_chrono_stack_displacement(result: *mut u64, original: *mut u64, rebuilt: *mut u64, fixed: i64) -> i64;
     fn vesper_chrono_chrono_timeline(result: *mut u64) -> i64;
@@ -2912,6 +2916,17 @@ pub fn chrono_replay_cursor(session: &vesper__chrono__replay__ReplaySession) -> 
     <vesper__chrono_2bundle__wire__TraceCursor as Abi>::get(&result[0..])
 }
 
+/// Calls `chrono_replay_cursor_at` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_cursor_at`).
+pub fn chrono_replay_cursor_at(timeline: &vesper__chrono__timeline__ChronoTimelineIndex, seq: u64) -> vesper__chrono_2bundle__wire__TraceCursor {
+    let mut result = [0u64; 2];
+    let mut arg_timeline = timeline.words;
+    // SAFETY: `vesper_chrono_chrono_replay_cursor_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_replay_cursor_at(result.as_mut_ptr(), arg_timeline.as_mut_ptr(), seq as i64) };
+    <vesper__chrono_2bundle__wire__TraceCursor as Abi>::get(&result[0..])
+}
+
 /// Calls `chrono_replay_first` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_first`).
 pub fn chrono_replay_first(session: &vesper__chrono__replay__ReplaySession) -> u64 {
     let mut arg_session = session.words;
@@ -2965,6 +2980,16 @@ pub fn chrono_replay_plan(session: &vesper__chrono__replay__ReplaySession, seq: 
     <vesper__chrono__replay__ReplayWindow as Abi>::get(&result[0..])
 }
 
+/// Calls `chrono_replay_previous` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_previous`).
+pub fn chrono_replay_previous(first: u64, current: u64) -> Result<u64, u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_chrono_chrono_replay_previous` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_replay_previous(result.as_mut_ptr(), first as i64, current as i64) };
+    <Result<u64, u32> as Abi>::get(&result[0..])
+}
+
 /// Calls `chrono_replay_reverse` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_reverse`).
 pub fn chrono_replay_reverse(session: &mut vesper__chrono__replay__ReplaySession, place: u64) -> Result<vesper__chrono_2bundle__wire__TraceCursor, u32> {
     let mut result = [0u64; 3];
@@ -2983,6 +3008,28 @@ pub fn chrono_replay_seek(session: &mut vesper__chrono__replay__ReplaySession, s
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_replay_seek(result.as_mut_ptr(), session.words.as_mut_ptr(), seq as i64) };
     <Result<vesper__chrono_2bundle__wire__TraceCursor, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_replay_seek_cursor` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_seek_cursor`).
+pub fn chrono_replay_seek_cursor(timeline: &vesper__chrono__timeline__ChronoTimelineIndex, first: u64, next: u64, seq: u64) -> Result<vesper__chrono_2bundle__wire__TraceCursor, u32> {
+    let mut result = [0u64; 3];
+    let mut arg_timeline = timeline.words;
+    // SAFETY: `vesper_chrono_chrono_replay_seek_cursor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_replay_seek_cursor(result.as_mut_ptr(), arg_timeline.as_mut_ptr(), first as i64, next as i64, seq as i64) };
+    <Result<vesper__chrono_2bundle__wire__TraceCursor, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_replay_window` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_window`).
+pub fn chrono_replay_window(timeline: &vesper__chrono__timeline__ChronoTimelineIndex, redactions: &[vesper__chrono_2bundle__redact__RedactionEntry], first: u64, next: u64, seq: u64, snapshots: bool) -> vesper__chrono__replay__ReplayWindow {
+    let mut result = [0u64; 6];
+    let mut arg_timeline = timeline.words;
+    // SAFETY: `vesper_chrono_chrono_replay_window` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(redactions, |view_redactions| unsafe { vesper_chrono_chrono_replay_window(result.as_mut_ptr(), arg_timeline.as_mut_ptr(), view_redactions, first as i64, next as i64, seq as i64, snapshots as i64) });
+    <vesper__chrono__replay__ReplayWindow as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_same_park` of the Vesper library `chrono` (`vesper_chrono_chrono_same_park`).

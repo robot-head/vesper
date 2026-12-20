@@ -9,6 +9,8 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(all(test, vesper_port))]
+mod differential;
 #[cfg(vesper_port)]
 pub mod vesper;
 
@@ -104,6 +106,7 @@ pub trait Replayer {
 
 #[must_use = "a ReplaySession must be closed with close()"]
 pub struct ReplaySession {
+    planner: vesper::borrowed::Planner,
     bundle: Bundle,
     timeline: ChronoTimelineIndex,
     lineage: ObligationLineage,
@@ -177,6 +180,7 @@ impl ReplaySession {
             }
         }
         let mut session = Self {
+            planner: vesper::borrowed::Planner::new(&bundle),
             bundle,
             timeline,
             lineage,
@@ -191,6 +195,11 @@ impl ReplaySession {
     }
 
     fn cursor_at(&self, lamport_seq: u64) -> TraceCursor {
+        self.planner.cursor_at(lamport_seq)
+    }
+
+    #[cfg(test)]
+    fn cursor_at_reference(&self, lamport_seq: u64) -> TraceCursor {
         TraceCursor {
             epoch_id: self
                 .timeline
@@ -215,10 +224,16 @@ impl ReplaySession {
 
     /// Move the cursor to a retained record (or to `next_seq`, the end).
     pub fn seek(&mut self, lamport_seq: u64) -> Result<TraceCursor, ReplayError> {
+        self.cursor = self.planner.seek(&self.bundle, lamport_seq)?;
+        Ok(self.cursor)
+    }
+
+    #[cfg(test)]
+    fn seek_reference(&mut self, lamport_seq: u64) -> Result<TraceCursor, ReplayError> {
         if lamport_seq < self.bundle.first_seq || lamport_seq > self.bundle.next_seq {
             return Err(ReplayError::SeqOutOfRange { lamport_seq });
         }
-        self.cursor = self.cursor_at(lamport_seq);
+        self.cursor = self.cursor_at_reference(lamport_seq);
         Ok(self.cursor)
     }
 
@@ -301,6 +316,17 @@ impl ReplaySession {
         lamport_seq: u64,
         use_snapshots: bool,
     ) -> Result<R::State, ReplayError> {
+        self.planner
+            .state_at_from(&self.bundle, replayer, lamport_seq, use_snapshots)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_at_from_reference<R: Replayer>(
+        &self,
+        replayer: &R,
+        lamport_seq: u64,
+        use_snapshots: bool,
+    ) -> Result<R::State, ReplayError> {
         if lamport_seq >= self.bundle.next_seq {
             return Err(ReplayError::SeqOutOfRange { lamport_seq });
         }
@@ -372,14 +398,23 @@ impl ReplaySession {
         &mut self,
         replayer: &R,
     ) -> Result<(TraceCursor, R::State), ReplayError> {
+        self.planner
+            .step_back(&self.bundle, replayer, &mut self.cursor)
+    }
+
+    #[cfg(test)]
+    fn step_back_reference<R: Replayer>(
+        &mut self,
+        replayer: &R,
+    ) -> Result<(TraceCursor, R::State), ReplayError> {
         let target = self
             .cursor
             .lamport_seq
             .checked_sub(1)
             .filter(|seq| *seq >= self.bundle.first_seq)
             .ok_or(ReplayError::AtStart)?;
-        let state = self.state_at(replayer, target)?;
-        self.cursor = self.cursor_at(target);
+        let state = self.state_at_from_reference(replayer, target, true)?;
+        self.cursor = self.cursor_at_reference(target);
         Ok((self.cursor, state))
     }
 
