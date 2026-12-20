@@ -975,4 +975,63 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_slab_layout() {
+        const EPOCHS: usize = 9;
+        const PASSES: usize = 50_000;
+        const SIZES: [usize; 8] = [0, 8, 24, 64, 192, 512, 4096, 16384];
+        const ALIGNS: [usize; 4] = [1, 8, 16, 64];
+        let cfg = SlabConfig::default();
+        let run_rust = || {
+            let start = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..PASSES {
+                for &s in &SIZES {
+                    for &a in &ALIGNS {
+                        if let Ok(c) = class_for_reference(s, a) {
+                            acc = acc.wrapping_add(c);
+                        }
+                    }
+                }
+                if cfg.validate_reference().is_ok() {
+                    acc = acc.wrapping_add(1);
+                }
+            }
+            std::hint::black_box(acc);
+            start.elapsed().as_nanos() as f64
+        };
+        let run_vesper = || {
+            let start = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..PASSES {
+                for &s in &SIZES {
+                    for &a in &ALIGNS {
+                        if let Ok(c) = class_for(s, a) {
+                            acc = acc.wrapping_add(c);
+                        }
+                    }
+                }
+                if cfg.validate().is_ok() {
+                    acc = acc.wrapping_add(1);
+                }
+            }
+            std::hint::black_box(acc);
+            start.elapsed().as_nanos() as f64
+        };
+        let _ = run_rust();
+        let _ = run_vesper();
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for _ in 0..EPOCHS {
+            let a1 = run_rust();
+            let b1 = run_vesper();
+            let b2 = run_vesper();
+            let a2 = run_rust();
+            ratios.push((b1 + b2) / (a1 + a2));
+        }
+        ratios.sort_by(|x, y| x.total_cmp(y));
+        let median = ratios[EPOCHS / 2];
+        println!("slab_layout ABBA median={median:.3}x ratios={ratios:?}");
+    }
 }
