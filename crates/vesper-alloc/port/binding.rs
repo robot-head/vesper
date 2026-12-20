@@ -562,6 +562,7 @@ const _: () = assert!(<FlatGroupsPlan as Abi>::WORDS == 3);
 const _: () = assert!(<Grown as Abi>::WORDS == 8);
 const _: () = assert!(<Mark as Abi>::WORDS == 4);
 const _: () = assert!(<Option<Fault> as Abi>::WORDS == 5);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Placed as Abi>::WORDS == 5);
 const _: () = assert!(<Result<Span, Fault> as Abi>::WORDS == 5);
 const _: () = assert!(<Result<View, Fault> as Abi>::WORDS == 6);
@@ -582,6 +583,9 @@ unsafe extern "C" {
     fn vesper_alloc_seq_free(seq: i64) -> i64;
     fn vesper_alloc_live_allocations() -> i64;
     fn vesper_alloc_Book_drop(value: *mut u64) -> i64;
+    fn vesper_alloc_arena_entry_layout_valid(entry_bytes: i64) -> i64;
+    fn vesper_alloc_arena_request_entries(result: *mut u64, payload_slots: i64, entry_size: i64, isize_max: i64) -> i64;
+    fn vesper_alloc_arena_successor(result: *mut u64, current: i64) -> i64;
     fn vesper_alloc_book_alloc(result: *mut u64, b: *mut u64, size: i64, align: i64, kind: i64, fin: i64, lin: i64, fresh_base: i64, fresh_cap: i64) -> i64;
     fn vesper_alloc_book_alloc_elems(result: *mut u64, b: *mut u64, cap: i64, esize: i64, align: i64, edrop: i64, elin: i64, fresh_base: i64, fresh_cap: i64) -> i64;
     fn vesper_alloc_book_alloc_raw(result: *mut u64, b: *mut u64, size: i64, align: i64, fresh_base: i64, fresh_cap: i64) -> i64;
@@ -614,6 +618,10 @@ unsafe extern "C" {
     fn vesper_alloc_slab_class_bytes(idx: i64) -> i64;
     fn vesper_alloc_slab_class_for(result: *mut u64, size: i64, align: i64, isize_max: i64) -> i64;
     fn vesper_alloc_slab_config_validate(max_slabs: i64, max_live_blocks: i64, key_size: i64, key_align: i64, isize_max: i64) -> i64;
+    fn vesper_alloc_tiled_capacity(result: *mut u64, rows: i64, width: i64) -> i64;
+    fn vesper_alloc_tiled_column_bytes(result: *mut u64, elem_size: i64, width: i64) -> i64;
+    fn vesper_alloc_tiled_layout_validate(width: i64, a_size: i64, a_align: i64, b_size: i64, b_align: i64, usize_bytes: i64, tile_size: i64, tile_align: i64, isize_max: i64) -> i64;
+    fn vesper_alloc_tiled_width_valid(width: i64) -> i64;
     fn vesper_alloc_virtual_arena_config_validate(result: *mut u64, reserve_bytes: i64, max_allocations: i64, isize_max: i64) -> i64;
     fn vesper_alloc_virtual_arena_plan_alloc(result: *mut u64, cursor: i64, reserved: i64, len: i64, align: i64, alloc_count: i64, max_allocations: i64) -> i64;
 }
@@ -628,6 +636,35 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_alloc_live_allocations() }
+}
+
+/// Calls `arena_entry_layout_valid` of the Vesper library `alloc` (`vesper_alloc_arena_entry_layout_valid`).
+pub fn arena_entry_layout_valid(entry_bytes: u64) -> bool {
+    // SAFETY: `vesper_alloc_arena_entry_layout_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_arena_entry_layout_valid(entry_bytes as i64) };
+    raw != 0
+}
+
+/// Calls `arena_request_entries` of the Vesper library `alloc` (`vesper_alloc_arena_request_entries`).
+pub fn arena_request_entries(payload_slots: u64, entry_size: u64, isize_max: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_alloc_arena_request_entries` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_arena_request_entries(result.as_mut_ptr(), payload_slots as i64, entry_size as i64, isize_max as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `arena_successor` of the Vesper library `alloc` (`vesper_alloc_arena_successor`).
+pub fn arena_successor(current: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_alloc_arena_successor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_arena_successor(result.as_mut_ptr(), current as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
 }
 
 /// Calls `book_alloc` of the Vesper library `alloc` (`vesper_alloc_book_alloc`).
@@ -947,6 +984,44 @@ pub fn slab_config_validate(max_slabs: u64, max_live_blocks: u64, key_size: u64,
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_alloc_slab_config_validate(max_slabs as i64, max_live_blocks as i64, key_size as i64, key_align as i64, isize_max as i64) };
     raw as u32
+}
+
+/// Calls `tiled_capacity` of the Vesper library `alloc` (`vesper_alloc_tiled_capacity`).
+pub fn tiled_capacity(rows: u64, width: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_alloc_tiled_capacity` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_tiled_capacity(result.as_mut_ptr(), rows as i64, width as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `tiled_column_bytes` of the Vesper library `alloc` (`vesper_alloc_tiled_column_bytes`).
+pub fn tiled_column_bytes(elem_size: u64, width: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_alloc_tiled_column_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_tiled_column_bytes(result.as_mut_ptr(), elem_size as i64, width as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `tiled_layout_validate` of the Vesper library `alloc` (`vesper_alloc_tiled_layout_validate`).
+pub fn tiled_layout_validate(width: u64, a_size: u64, a_align: u64, b_size: u64, b_align: u64, usize_bytes: u64, tile_size: u64, tile_align: u64, isize_max: u64) -> u32 {
+    // SAFETY: `vesper_alloc_tiled_layout_validate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_tiled_layout_validate(width as i64, a_size as i64, a_align as i64, b_size as i64, b_align as i64, usize_bytes as i64, tile_size as i64, tile_align as i64, isize_max as i64) };
+    raw as u32
+}
+
+/// Calls `tiled_width_valid` of the Vesper library `alloc` (`vesper_alloc_tiled_width_valid`).
+pub fn tiled_width_valid(width: u64) -> bool {
+    // SAFETY: `vesper_alloc_tiled_width_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_tiled_width_valid(width as i64) };
+    raw != 0
 }
 
 /// Calls `virtual_arena_config_validate` of the Vesper library `alloc` (`vesper_alloc_virtual_arena_config_validate`).
