@@ -293,9 +293,9 @@ fn find_matching_delim(
 fn band_precedence(in src: Slice[u8], start: u64, end: u64) -> u64 {
     if slice_eq(in src, start, end, in "logical_or") {
         PREC_LOGICAL_OR
-    } else if slice_eq(in src, start, end, in "logical_and") {
+    } else if slice_eq(in src, start, end, in "logical_and") || slice_eq(in src, start, end, in "logical") {
         PREC_LOGICAL_AND
-    } else if slice_eq(in src, start, end, in "comparison") {
+    } else if slice_eq(in src, start, end, in "compare") || slice_eq(in src, start, end, in "comparison") {
         PREC_COMPARISON
     } else if slice_eq(in src, start, end, in "pipeline") {
         PREC_PIPELINE
@@ -647,11 +647,6 @@ fn emit_one_rule(
     let items = parse_pattern_items(in src, in toks, pat_start, pat_end);
     if items.is_empty() || pattern_has_placeholder(in src, in items) {
         // Placeholder `_` sibling arms share the primary arm's Lean notation.
-        if !pattern_has_placeholder(in src, in items) {
-            return;
-        }
-    }
-    if pattern_has_placeholder(in src, in items) {
         return;
     }
 
@@ -689,31 +684,95 @@ fn emit_one_rule(
         return;
     }
 
-    if has_raise && slice_eq(in src, sugar_name.start, sugar_name.end, in "ensure") {
-        let mut holes = ChunkSeq::new[PatItem]();
-        for k in 0..items.len() {
-            let it =
+    let third = items.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+    if is_infix && !has_try && items.len() >= 3 && third.hole_kind == HOLE_IDENT {
+        let lhs = items.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let callee =
+            items.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(let __piped := $");
+        put_slice(inout r#out, in src, lhs.start, lhs.end);
+        put_str(inout r#out, in "; $");
+        put_slice(inout r#out, in src, callee.start, callee.end);
+        put_str(inout r#out, in " __piped");
+        for k in 3..items.len() {
+            let arg_it =
                 items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
-            if it.kind == PAT_ITEM_HOLE {
-                holes.push(it);
+            if arg_it.kind == PAT_ITEM_HOLE {
+                put_str(inout r#out, in " $");
+                put_slice(inout r#out, in src, arg_it.start, arg_it.end);
+                if arg_it.hole_kind == HOLE_ARGS {
+                    r#out.push(BYTE_STAR);
+                }
             }
         }
-        if holes.len() == 3 {
-            let cond =
-                holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
-            let err =
-                holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
-            let rest =
-                holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
-            put_str(inout r#out, in "`(if $");
-            put_slice(inout r#out, in src, cond.start, cond.end);
-            put_str(inout r#out, in " then $");
-            put_slice(inout r#out, in src, rest.start, rest.end);
-            put_str(inout r#out, in " else «Effect_Fail».«raise» $");
-            put_slice(inout r#out, in src, err.start, err.end);
-            put_str(inout r#out, in ")\n");
-            return;
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    let mut holes = ChunkSeq::new[PatItem]();
+    for k in 0..items.len() {
+        let it = items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        if it.kind == PAT_ITEM_HOLE {
+            holes.push(it);
         }
+    }
+
+    if has_raise && slice_eq(in src, sugar_name.start, sugar_name.end, in "ensure") && holes.len() == 3 {
+        let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let err = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let rest = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(if $");
+        put_slice(inout r#out, in src, cond.start, cond.end);
+        put_str(inout r#out, in " then $");
+        put_slice(inout r#out, in src, rest.start, rest.end);
+        put_str(inout r#out, in " else «Effect_Fail».«raise» $");
+        put_slice(inout r#out, in src, err.start, err.end);
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    if slice_eq(in src, sugar_name.start, sugar_name.end, in "assert_because") && holes.len() == 3 {
+        let cond = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let lemma = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let rest = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(have _ : $");
+        put_slice(inout r#out, in src, cond.start, cond.end);
+        put_str(inout r#out, in " := by exact $");
+        put_slice(inout r#out, in src, lemma.start, lemma.end);
+        put_str(inout r#out, in "; $");
+        put_slice(inout r#out, in src, rest.start, rest.end);
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    if slice_eq(in src, sugar_name.start, sugar_name.end, in "ghost_calc") && holes.len() == 4 {
+        let lhs = holes.try_get(0).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let mid = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let bound = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let rest = holes.try_get(3).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(let __mid := $");
+        put_slice(inout r#out, in src, mid.start, mid.end);
+        put_str(inout r#out, in "; have _ : $");
+        put_slice(inout r#out, in src, lhs.start, lhs.end);
+        put_str(inout r#out, in " = __mid := by decide; have _ : __mid <= $");
+        put_slice(inout r#out, in src, bound.start, bound.end);
+        put_str(inout r#out, in " := by decide; $");
+        put_slice(inout r#out, in src, rest.start, rest.end);
+        put_str(inout r#out, in ")\n");
+        return;
+    }
+
+    if slice_eq(in src, sugar_name.start, sugar_name.end, in "while_verified") && holes.len() >= 3 {
+        let inv = holes.try_get(1).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        let body_hole = holes
+            .try_get(holes.len() -% 1)
+            .unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+        put_str(inout r#out, in "`(have _ : $");
+        put_slice(inout r#out, in src, inv.start, inv.end);
+        put_str(inout r#out, in " := by decide; $");
+        put_slice(inout r#out, in src, body_hole.start, body_hole.end);
+        put_str(inout r#out, in ")\n");
+        return;
     }
 
     if let Option::Some(app) = detect_direct_app(
@@ -759,11 +818,8 @@ fn emit_one_rule(
     put_str(inout r#out, in "\n");
 }
 
-// Synthesize `Notations.lean` bytes for all `@lean_notation` `sugar`
-// declarations in `src` (empty when none are declared).
-pub fn extract_notations_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
+fn append_notations_body(inout body: ChunkSeq[u8], in src: Slice[u8]) -> u64 {
     let toks = lex_notations(in src);
-    let mut body = ChunkSeq::new[u8]();
     let mut emitted_decls: u64 = 0;
     let mut i: u64 = 0;
     while add(i, 4) < toks.len() {
@@ -856,7 +912,10 @@ pub fn extract_notations_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
         emitted_decls = inc(emitted_decls);
         i = inc(close_decl);
     }
+    emitted_decls
+}
 
+fn wrap_notations_module(in body: ChunkSeq[u8], emitted_decls: u64) -> ChunkSeq[u8] {
     if emitted_decls == 0 {
         return ChunkSeq::new[u8]();
     }
@@ -867,6 +926,53 @@ pub fn extract_notations_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
     );
     r#out.extend(in body.as_slice());
     put_str(inout r#out, in "\nend Vesper\n");
+    r#out
+}
+
+// Synthesize `Notations.lean` bytes for all `@lean_notation` `sugar`
+// declarations in `src` (empty when none are declared).
+pub fn extract_notations_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    let count = append_notations_body(inout body, in src);
+    wrap_notations_module(in body, count)
+}
+
+// Synthesize a unified `Notations.lean` module across all surface `.ves`
+// sources of a package (empty when no module declares `@lean_notation`).
+pub fn extract_package_notations_bytes(in sources: Slice[ChunkSeq[u8]]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    let mut total: u64 = 0;
+    for i in 0..sources.len() {
+        if let Option::Some(module_src) = sources.try_get(i) {
+            total = add(total, append_notations_body(inout body, in module_src.as_slice()));
+        }
+    }
+    wrap_notations_module(in body, total)
+}
+
+// Attach `import <notations_module>` immediately after `import Std\n` in an
+// extracted Lean 4 module (`Specs.lean` / `Proofs.lean` / single-file extract)
+// when `notations_module` is non-empty.
+pub fn attach_notations_import(in lean_module: Slice[u8], in notations_module: Str) -> ChunkSeq[u8] {
+    let mod_bytes = notations_module.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    if mod_bytes.is_empty() {
+        r#out.extend(in lean_module);
+        return r#out;
+    }
+    let anchor = "import Std\n".as_bytes();
+    if lean_module.len() >= anchor.len() && slice_eq(in lean_module, 0, anchor.len(), in "import Std\n") {
+        r#out.extend(in anchor);
+        put_str(inout r#out, in "import ");
+        r#out.extend(in mod_bytes);
+        r#out.push(BYTE_LF);
+        r#out.extend(in lean_module[anchor.len()..lean_module.len()]);
+        return r#out;
+    }
+    put_str(inout r#out, in "import ");
+    r#out.extend(in mod_bytes);
+    r#out.push(BYTE_LF);
+    r#out.extend(in lean_module);
     r#out
 }
 
