@@ -48,6 +48,7 @@ use self::wit_types::{
     Claim,
     Origin,
     TYPE_SPACE,
+    claim_module,
     UNDEFINED,
     camel,
     claim,
@@ -77,6 +78,7 @@ pub struct Plan {
     block_names: ChunkSeq[Claim],
     operation_names: ChunkSeq[Claim],
     active: u64,
+    flag_user: u64,
     row: ChunkSeq[u8],
     output: ChunkSeq[u8],
 }
@@ -147,6 +149,7 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
         block_names: ChunkSeq::new[Claim](),
         operation_names: ChunkSeq::new[Claim](),
         active: 0,
+        flag_user: doc.items.len(),
         row: ChunkSeq::new[u8](),
         output: ChunkSeq::new[u8](),
     };
@@ -215,12 +218,14 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
     p
 }
 
-fn ordered_members(in doc: Document, inout p: Plan) -> ChunkSeq[u64] eff [Fail[u64]] {
+fn ordered_members(
+    in b: Slice[u8],
+    in doc: Document,
+    inout p.{imports, exports, claims, active}: Plan
+) -> ChunkSeq[u64] eff [Fail[u64]] {
     let mut members = ChunkSeq::new[u64]();
-    let mut seen = ChunkSeq::new[bool]();
-    for i in 0..doc.scopes.len() {
-        seen.push(false);
-    }
+    let mut seen = ChunkSeq::with_capacity[bool](doc.scopes.len());
+    seen.resize(doc.scopes.len(), false);
     for i in 0..(p.imports.len() +% p.exports.len()) {
         let id = if i < p.imports.len() {
             p.imports.try_get(i).unwrap_or(doc.selected)
@@ -230,14 +235,24 @@ fn ordered_members(in doc: Document, inout p: Plan) -> ChunkSeq[u64] eff [Fail[u
         if !seen.try_get(id).unwrap_or(true) {
             seen.try_set(id, true);
             let s = scope(in doc, id);
+            if !s.world {
+                claim_module(in b, inout p.claims, id, s.name);
+            }
             for j in s.members.pos..s.members.end {
-                let extension = item(in doc, j).extension;
+                let m = item(in doc, j);
+                let extension = m.extension;
                 // Every setter has a validated getter. The resolved pair
                 // starts with the getter, even across a world include.
-                if extension == SETTER {
+                if extension == SETTER || extension == INLINE_EXPORT {
                     continue;
                 }
-                if extension != NORMAL && extension != FLAGS {
+                // Import extensions precede resource and type checks on exports.
+                // The world also contains direct exports, checked in operation.
+                if i < p.imports.len()
+                    && m.kind != EXPORT_FUNC
+                    && extension != NORMAL
+                    && extension != FLAGS
+                {
                     p.active = j;
                     return Fail::raise(UNSUPPORTED);
                 }
@@ -319,6 +334,10 @@ fn operation(
     inout p.{claims, output, modes, row, active, operation_names}: Plan,
 ) eff [Fail[u64]] {
     docs(in b, m.docs, in INDENT, inout p.output);
+    // Check export extensions after imports and guest resource checks.
+    if m.extension != NORMAL {
+        Fail::raise(UNSUPPORTED);
+    }
     text(inout p.output, in "    fn ");
     let start = p.output.len();
     op_name(in b, m, inout p.output);
@@ -509,6 +528,9 @@ fn block(
     text(inout p.output, in " {\n");
     for i in s.members.pos..s.members.end {
         let m = item(in doc, i);
+        if m.extension == SETTER {
+            continue;
+        }
         if m.kind == FUNCTION
             || (!guest && m.kind >= CONSTRUCTOR && m.kind <= STATIC)
             || (guest && m.kind == EXPORT_FUNC)
@@ -578,7 +600,7 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         in "`. Do not edit.\n// WIT own<T> is a linear handle passed `sink`; borrow<T> is an `in` projection.\n",
     );
     docs(in b, selected.docs, in "", inout p.output);
-    let members = ordered_members(in doc, inout p);
+    let members = ordered_members(in b, in doc, inout p);
     resources(in b, in doc, in members.as_slice(), inout p);
     let order = declaration_order(in b, in doc, in members.as_slice());
     p.declarations = visible(
@@ -588,6 +610,7 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         in p.imports.as_slice(),
         in p.exports.as_slice(),
         inout p.active,
+        inout p.flag_user,
     );
     for i in p.declarations.as_slice() {
         p.active = i;

@@ -187,7 +187,7 @@ To run the upstream WIT comparison, set `VESPER_WIT_UI` to the absolute `tests/u
 
 For the component dependency's corpus, set `VESPER_WIT_COMPAT_UI` to the `tests/ui` directory of `wit-parser` 0.263.0 and run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_compat_sources --ignored`. This independent test requires its own path and checks 226 files and 273 selections against the Nexus resolver. Its interpretation of `@external-id` on worlds, interfaces and includes differs from the fixture directory's classification.
 
-For binding generation on component fixtures, set `VESPER_WIT_COMPONENT_TESTS` to the `tests` directory of `wit-component` 0.263.0 and run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_component_sources --ignored`. The test treats each of the 362 WIT files in the directory tree as a standalone source. It compares 267 generated binding pairs and 324 failure codes across 591 selections. Structured diagnostic details are outside this comparison.
+For binding generation on component fixtures, set `VESPER_WIT_COMPONENT_TESTS` to the `tests` directory of `wit-component` 0.263.0 and run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_component_sources --ignored`. The test treats each of the 362 WIT files in the directory tree as a standalone source. It compares 267 generated binding pairs and 324 failures across 591 selections. The diagnostic checks cover 108 parse errors, 47 selection errors, 163 unsupported constructs with their item names and six name collisions with both declaration labels.
 
 ## Reproduce the scalar differential
 
