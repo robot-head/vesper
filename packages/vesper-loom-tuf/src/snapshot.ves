@@ -7,7 +7,7 @@
 use self::tuf_safe_component;
 use self::errors::{TufError, error_of, error_with, fail};
 use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_file, kind_symlink};
-use @vesper-std/fs::sys::{os_canonicalize, os_close, os_error_word, os_file_id, os_list, os_metadata, os_open_nofollow, os_read};
+use @vesper-std/fs::sys::{LIST_TOO_MANY, os_canonicalize, os_close, os_error_word, os_file_id, os_list_limited, os_metadata, os_open_nofollow, os_read};
 
 // The superuser's uid, and the group and world write bits of a mode.
 const ROOT_UID: u64 = 0;
@@ -15,6 +15,7 @@ const GROUP_OTHER_WRITE_BITS: u32 = 18;
 const BYTE_SLASH: u8 = 47;
 const BYTE_DOT: u8 = 46;
 const READ_STEP: u64 = 65536;
+const MAX_BYTES: u64 = 18446744073709551615;
 const UID_MASK: u64 = 4294967295;
 
 // The metadata files of a snapshot: names and contents, in listing order.
@@ -219,7 +220,9 @@ fn read_entry(
         os_close(fd);
         return fail(in "repository entry is not a regular file");
     }
-    let limit = ceiling +% 1;
+    // One byte past the ceiling shows that the file is too long; a ceiling of
+    // every byte needs no probe.
+    let limit = if ceiling == MAX_BYTES { ceiling } else { ceiling +% 1 };
     let mut total: u64 = 0;
     let mut chunk = ChunkSeq::new[u8]();
     loop {
@@ -282,7 +285,14 @@ fn walk_directory(
     let mut names = ChunkSeq::new[u8]();
     let mut ends = ChunkSeq::new[u64]();
     let mut kinds = ChunkSeq::new[u32]();
-    if os_list(in dir, in "".as_bytes(), inout names, inout ends, inout kinds, inout err) != 0 {
+    // Enumeration stops once the entry budget is spent, so an oversized
+    // directory is never listed whole.
+    let room = if files < limits.files { limits.files -% files } else { 0 };
+    let listed = os_list_limited(in dir, in "".as_bytes(), room, inout names, inout ends, inout kinds, inout err);
+    if listed == LIST_TOO_MANY {
+        return fail(in "repository entry count exceeds limit");
+    }
+    if listed != 0 {
         return Result::Err(io_error(err));
     }
     let mut start: u64 = 0;

@@ -57,6 +57,35 @@ fn word(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)
 }
 
+const ORDER_LESS: u64 = 0;
+const ORDER_EQUAL: u64 = 1;
+const ORDER_GREATER: u64 = 2;
+
+// Bytewise order of `strings[a0..a1]` against `strings[b0..b1]`: whether the
+// first sorts before, equal to or after the second.
+fn compare_names(in strings: Slice[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let na = a1 -% a0;
+    let nb = b1 -% b0;
+    let common = if na < nb { na } else { nb };
+    for i in 0..common {
+        let x = strings.try_get(a0 +% i).unwrap_or(0);
+        let y = strings.try_get(b0 +% i).unwrap_or(0);
+        if x < y {
+            return ORDER_LESS;
+        }
+        if x > y {
+            return ORDER_GREATER;
+        }
+    }
+    if na < nb {
+        ORDER_LESS
+    } else if na > nb {
+        ORDER_GREATER
+    } else {
+        ORDER_EQUAL
+    }
+}
+
 fn span(in bytes: Slice[u8], start: u64, end: u64) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     if start <= end && end <= bytes.len() {
@@ -144,14 +173,59 @@ pub fn ck_decode(in bytes: Slice[u8], checkpoint_bytes: u64) -> Result[Columns, 
     let mut names = ChunkSeq::new[u8]();
     let mut name_lens = ChunkSeq::new[u64]();
     let mut versions = ChunkSeq::new[u64]();
-    // Role names are kept sorted by name in the wire; keep that order.
+    // Roles are keyed by name, so they are held in name order, as a map keeps
+    // them: a stored checkpoint whose object lists them in another order
+    // decodes to the same checkpoint, and a repeated name keeps its last version.
+    let mut order = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut ranks = ChunkSeq::new[u64]();
     for k in 0..role_count {
         let s = word(in role_spans.as_slice(), k *% CK_ROLE_SPAN_WORDS);
         let e = word(in role_spans.as_slice(), k *% CK_ROLE_SPAN_WORDS +% 1);
-        let name = span(in strings, s, e);
+        starts.push(s);
+        ends.push(e);
+        ranks.push(word(in role_vers.as_slice(), k));
+        let mut at = order.len();
+        let mut replaced = false;
+        // Insertion sort: walk back past every name that sorts after this one.
+        while at > 0 && !replaced {
+            let before = word(in order.as_slice(), at -% 1);
+            let way = compare_names(
+                in strings,
+                word(in starts.as_slice(), before),
+                word(in ends.as_slice(), before),
+                s,
+                e,
+            );
+            if way == ORDER_EQUAL {
+                let _ = ranks.try_set(before, word(in ranks.as_slice(), k));
+                replaced = true;
+            } else if way == ORDER_GREATER {
+                at = at -% 1;
+            } else {
+                break;
+            }
+        }
+        if !replaced {
+            order.push(k);
+            let mut shift = order.len() -% 1;
+            while shift > at {
+                let _ = order.try_set(shift, word(in order.as_slice(), shift -% 1));
+                shift = shift -% 1;
+            }
+            let _ = order.try_set(at, k);
+        }
+    }
+    let mut names = ChunkSeq::new[u8]();
+    let mut name_lens = ChunkSeq::new[u64]();
+    let mut versions = ChunkSeq::new[u64]();
+    for i in 0..order.len() {
+        let k = word(in order.as_slice(), i);
+        let name = span(in strings, word(in starts.as_slice(), k), word(in ends.as_slice(), k));
         names.extend(in name.as_slice());
         name_lens.push(name.len());
-        versions.push(word(in role_vers.as_slice(), k));
+        versions.push(word(in ranks.as_slice(), k));
     }
     let out_words = header.as_slice();
     Result::Ok(Columns {
