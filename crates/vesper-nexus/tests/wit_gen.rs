@@ -1012,7 +1012,7 @@ fn world_include_rejects_cycles_unknown_targets_and_collisions() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn world_include_limits_apply_after_expansion() {
+fn world_includes_share_declarations_across_expanded_worlds() {
     use std::fmt::Write;
 
     const SCOPES: usize = 256;
@@ -1037,9 +1037,18 @@ fn world_include_limits_apply_after_expansion() {
     let full = chain(SCOPES, false);
     compare_port(&full, TARGET, &generate(&full, Some(TARGET)).unwrap());
     let large = chain(EXPANDING, true);
-    generate(&large, Some(TARGET)).unwrap();
-    for emit in [wit_vesper, wit_rust] {
-        assert_eq!(emit(large.as_bytes(), TARGET), Err(WIT_TOO_LARGE));
+    for selector in [TARGET, "w45", "w90"] {
+        compare_port(&large, selector, &generate(&large, Some(selector)).unwrap());
+    }
+
+    // Renames and the new type owner apply only to their own include path.
+    const FORK: &str = "package ex:fork;
+        world base { type handle = string; export read: func(h: handle); }
+        world left { include base with { handle as first, read as fetch } }
+        world right { include base with { handle as second, read as load } }
+        world child { include left; include right; }";
+    for selector in ["base", "left", "right", "child"] {
+        compare_port(FORK, selector, &generate(FORK, Some(selector)).unwrap());
     }
 }
 

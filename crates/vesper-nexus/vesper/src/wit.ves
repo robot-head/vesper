@@ -121,7 +121,13 @@ pub copy struct HiddenType {
 
 pub const EXCLUDED_TYPE: Str = "found a reference to a type which is excluded due to its feature not being activated";
 
+pub copy struct MemberRef {
+    index: u64,
+    owner: u64,
+}
+
 pub struct Document {
+    expanded: ChunkSeq[MemberRef],
     hidden_types: ChunkSeq[HiddenType],
     packages: ChunkSeq[PackageName],
     current: u64,
@@ -770,7 +776,32 @@ fn until(in doc: Document, inout c: Cursor, kind: u8) -> Cursor eff [Fail[u64]] 
     Cursor { pos, end: c.pos -% 1 }
 }
 
+pub fn member_count(in doc: Document) -> u64 {
+    if doc.expanded.is_empty() {
+        doc.items.len()
+    } else {
+        doc.expanded.len()
+    }
+}
+
+fn dereference(in items: Slice[Member], entry: MemberRef) -> Member eff [Fail[u64]] {
+    let mut m = match items.try_get(entry.index) {
+        Option::Some(value) => value,
+        Option::None => return Fail::raise(PARSE),
+    };
+    m.inherited = m.inherited || m.owner != entry.owner;
+    m.owner = entry.owner;
+    m
+}
+
 pub fn item(in doc: Document, n: u64) -> Member eff [Fail[u64]] {
+    if !doc.expanded.is_empty() {
+        let entry = match doc.expanded.try_get(n) {
+            Option::Some(value) => value,
+            Option::None => return Fail::raise(PARSE),
+        };
+        return dereference(in doc.items.as_slice(), entry);
+    }
     match doc.items.try_get(n) {
         Option::Some(m) => m,
         Option::None => Fail::raise(PARSE),
@@ -1288,18 +1319,23 @@ fn finish_world(inout doc: Document, start: u64) eff [Fail[u64]] {
     }
 }
 
-// A world can include declarations from later worlds. Resolve each once,
-// then copy the local members first and the included ones in source order.
+// Each world owns an ordered range of references. An include shares the
+// declaration unless it changes the name, resource prefix or signature.
 struct Expansion {
     ranges: ChunkSeq[Cursor],
     items: ChunkSeq[Member],
+    refs: ChunkSeq[MemberRef],
 }
 
-fn included(in expansion: Expansion, index: u64) -> Member eff [Fail[u64]] {
-    match expansion.items.try_get(index) {
+fn member_ref(in expansion: Expansion, index: u64) -> MemberRef eff [Fail[u64]] {
+    match expansion.refs.try_get(index) {
         Option::Some(m) => m,
         Option::None => Fail::raise(PARSE),
     }
+}
+
+fn included(in expansion: Expansion, index: u64) -> Member eff [Fail[u64]] {
+    dereference(in expansion.items.as_slice(), member_ref(in expansion, index))
 }
 
 copy struct Rename {
@@ -1430,7 +1466,8 @@ fn merge_world(
         }
     }
     for i in range.pos..range.end {
-        let mut m = included(in expansion, i);
+        let original = included(in expansion, i);
+        let mut m = original;
         m.owner = directive.owner;
         m.inherited = true;
         if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
@@ -1448,7 +1485,7 @@ fn merge_world(
         // Merge identical interfaces. Validate function names after expansion.
         let mut duplicate = false;
         if m.kind == IMPORT || m.kind == EXPORT {
-            for j in start..expansion.items.len() {
+            for j in start..expansion.refs.len() {
                 let prior = included(in expansion, j);
                 if m.kind == prior.kind && m.target == prior.target {
                     duplicate = true;
@@ -1457,7 +1494,18 @@ fn merge_world(
             }
         }
         if !duplicate {
-            append_member(inout expansion.items, m);
+            if expansion.refs.len() -% start >= MAX_ITEMS {
+                return Fail::raise(TOO_LARGE);
+            }
+            let mut index = member_ref(in expansion, i).index;
+            if m.name.pos != original.name.pos
+                || m.prefix.pos != original.prefix.pos
+                || m.body.pos != original.body.pos
+            {
+                index = expansion.items.len();
+                append_member(inout expansion.items, m);
+            }
+            expansion.refs.push(MemberRef { index, owner: directive.owner });
         }
     }
 }
@@ -1484,11 +1532,13 @@ fn expand_scope(
             expand_scope(in b, inout doc, inout expansion, target, inout message);
         }
     }
-    let start = expansion.items.len();
+    let start = expansion.refs.len();
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if m.kind != INCLUDE {
+            let index = expansion.items.len();
             append_member(inout expansion.items, m);
+            expansion.refs.push(MemberRef { index, owner: id });
         }
     }
     for i in members.pos..members.end {
@@ -1497,7 +1547,7 @@ fn expand_scope(
             merge_world(in b, inout doc, inout expansion, start, m, inout message);
         }
     }
-    expansion.ranges.try_set(id, Cursor { pos: start, end: expansion.items.len() });
+    expansion.ranges.try_set(id, Cursor { pos: start, end: expansion.refs.len() });
 }
 
 fn expand_worlds(
@@ -1508,6 +1558,7 @@ fn expand_worlds(
     let mut expansion = Expansion {
         ranges: ChunkSeq::new[Cursor](),
         items: ChunkSeq::new[Member](),
+        refs: ChunkSeq::new[MemberRef](),
     };
     for i in 0..doc.scopes.len() {
         expansion.ranges.push(Cursor { pos: NONE, end: NONE });
@@ -1521,6 +1572,7 @@ fn expand_worlds(
         doc.scopes.try_set(i, s);
     }
     swap(inout doc.items, inout expansion.items);
+    swap(inout doc.expanded, inout expansion.refs);
 }
 
 fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [Fail[u64]] {
@@ -1953,6 +2005,7 @@ fn document(
     inout message: ChunkSeq[u8]
 ) -> Document eff [Fail[u64]] {
     Document {
+        expanded: ChunkSeq::new[MemberRef](),
         hidden_types: ChunkSeq::new[HiddenType](),
         packages: ChunkSeq::new[PackageName](),
         current,
