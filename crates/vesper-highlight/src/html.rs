@@ -10,7 +10,6 @@
 //! conventions depend on the browser and OS. Hover rows become `title`
 //! attributes (not copied with a selection).
 use crate::Highlight;
-#[cfg(any(not(vesper_port), test))]
 use crate::css::class_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +88,9 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
         const HTML_GUTTER_OVERHEAD_BYTES: usize = 64;
         const HTML_SPAN_TAG_BASE_BYTES: usize = 64;
         const HTML_CR_SPAN_MAX_BYTES: usize = 40;
+        const HTML_ESCAPE_AMP_EXTRA: usize = 4;
+        const HTML_ESCAPE_LT_GT_EXTRA: usize = 3;
+        const HTML_ESCAPE_QUOTE_EXTRA: usize = 5;
         const HTML_NO_HOVER: u32 = u32::MAX;
 
         let lines = crate::port::html_count_lines(src.as_bytes()) as usize;
@@ -120,22 +122,48 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
             .map(|s| s.hover_sym_id.unwrap_or(HTML_NO_HOVER))
             .collect();
 
+        let gutter_cap = if opts.line_numbers {
+            lines.saturating_mul(HTML_GUTTER_OVERHEAD_BYTES + width)
+        } else {
+            0
+        };
         let mut cap = HTML_HEADER_BASE_BYTES
             + HTML_ATTR_OVERHEAD_BYTES
             + theme_bytes.len() * HTML_ESCAPE_MAX_FACTOR
-            + lines.saturating_mul(HTML_GUTTER_OVERHEAD_BYTES + width);
+            + gutter_cap;
         for sp in &h.spans {
             let text = &src.as_bytes()[sp.start..sp.end];
-            let breaks = text.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
-            let hover_len = sp
-                .hover_sym_id
-                .and_then(|id| h.hovers.get(id as usize))
-                .map_or(0, |r| r.text.len());
-            let open_cap = HTML_SPAN_TAG_BASE_BYTES + hover_len * HTML_ESCAPE_MAX_FACTOR;
+            let mut cr_count = 0usize;
+            let mut lf_count = 0usize;
+            let mut escape_extra = 0usize;
+            for &b in text {
+                match b {
+                    b'\r' => cr_count += 1,
+                    b'\n' => lf_count += 1,
+                    b'&' => escape_extra += HTML_ESCAPE_AMP_EXTRA,
+                    b'<' | b'>' => escape_extra += HTML_ESCAPE_LT_GT_EXTRA,
+                    b'"' => escape_extra += HTML_ESCAPE_QUOTE_EXTRA,
+                    _ => {}
+                }
+            }
+            let span_cap = if class_name(sp.class).is_some() {
+                let hover_len = sp
+                    .hover_sym_id
+                    .and_then(|id| h.hovers.get(id as usize))
+                    .map_or(0, |r| r.text.len());
+                let open_cap = HTML_SPAN_TAG_BASE_BYTES + hover_len * HTML_ESCAPE_MAX_FACTOR;
+                cr_count
+                    .saturating_add(lf_count)
+                    .saturating_add(1)
+                    .saturating_mul(open_cap)
+            } else {
+                0
+            };
             cap = cap
-                .saturating_add(text.len() * HTML_ESCAPE_MAX_FACTOR)
-                .saturating_add(breaks.saturating_add(1).saturating_mul(open_cap))
-                .saturating_add(breaks.saturating_mul(HTML_CR_SPAN_MAX_BYTES));
+                .saturating_add(text.len())
+                .saturating_add(escape_extra)
+                .saturating_add(cr_count.saturating_mul(HTML_CR_SPAN_MAX_BYTES))
+                .saturating_add(span_cap);
         }
         let mut dst = vec![0u8; cap];
         let n = crate::port::html_render(
@@ -158,6 +186,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
             &mut dst,
         ) as usize;
         dst.truncate(n);
+        dst.shrink_to_fit();
         String::from_utf8(dst).expect("valid utf-8 after HTML rendering")
     }
     #[cfg(not(vesper_port))]
@@ -472,5 +501,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn html_render_newline_heavy_unstyled_does_not_overallocate() {
+        let src = "\n".repeat(10_000);
+        let h = Highlight {
+            spans: vec![crate::HighlightSpan::new(
+                0,
+                src.len(),
+                crate::VesperTokenClass::Whitespace,
+            )],
+            hovers: vec![],
+            tier: crate::Tier::Lossless0,
+            fallback: None,
+        };
+        let opts = HtmlOptions {
+            theme: None,
+            line_numbers: false,
+        };
+        let out = render(&src, &h, &opts);
+        assert_eq!(out, render_reference(&src, &h, &opts));
+        assert!(
+            out.capacity() <= out.len() * 4 + 256,
+            "unexpected excess capacity: len={}, cap={}",
+            out.len(),
+            out.capacity()
+        );
     }
 }
