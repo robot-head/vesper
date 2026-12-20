@@ -759,15 +759,15 @@ impl<'a> vesper__kinetic__engine__WorldRef<'a> {
 /// Owned handle of a Vesper `vesper__kinetic__rigid_1world__RigidWorld` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_kinetic_vesper__kinetic__rigid_1world__RigidWorld_drop`.
 pub struct vesper__kinetic__rigid_1world__RigidWorld {
-    words: [u64; 79],
+    words: [u64; 98],
 }
 
 impl vesper__kinetic__rigid_1world__RigidWorld {
     /// # Safety
     /// `words` must hold a `vesper__kinetic__rigid_1world__RigidWorld` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 79];
-        owned.copy_from_slice(&words[..79]);
+        let mut owned = [0u64; 98];
+        owned.copy_from_slice(&words[..98]);
         Self { words: owned }
     }
 
@@ -919,24 +919,48 @@ impl<'a> vesper__kinetic__rigid_1world__RigidWorldRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[28]) }
     }
+    pub fn ccd_on(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[29..])
+    }
+    pub fn ccd_fraction(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[30..])
+    }
+    pub fn ccd_iterations(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[31..])
+    }
+    pub fn ccd_resweep(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[32..])
+    }
+    pub fn ccd_hits(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[33..])
+    }
+    pub fn ccd_resweeps(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[34..])
+    }
     pub fn scratch(&self) -> vesper__kinetic__rigid_1world__ScratchRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__kinetic__rigid_1world__ScratchRef { words: &w[29..79] }
+        vesper__kinetic__rigid_1world__ScratchRef { words: &w[35..98] }
     }
 }
 
 /// Owned handle of a Vesper `vesper__kinetic__rigid_1world__Scratch` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_kinetic_vesper__kinetic__rigid_1world__Scratch_drop`.
 pub struct vesper__kinetic__rigid_1world__Scratch {
-    words: [u64; 50],
+    words: [u64; 63],
 }
 
 impl vesper__kinetic__rigid_1world__Scratch {
     /// # Safety
     /// `words` must hold a `vesper__kinetic__rigid_1world__Scratch` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 50];
-        owned.copy_from_slice(&words[..50]);
+        let mut owned = [0u64; 63];
+        owned.copy_from_slice(&words[..63]);
         Self { words: owned }
     }
 
@@ -1080,97 +1104,149 @@ impl<'a> vesper__kinetic__rigid_1world__ScratchRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[26]) }
     }
-    pub fn saved_jf(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+    pub fn asleep(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[27]) }
     }
-    pub fn asleep(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn ticks_work(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[28]) }
     }
-    pub fn ticks_work(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn woken(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
     }
-    pub fn woken(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn island(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
     }
-    pub fn island(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn island_awake(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[31]) }
     }
-    pub fn island_awake(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn is_dyn(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[32]) }
     }
-    pub fn is_dyn(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn quiet(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[33]) }
     }
-    pub fn quiet(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+    pub fn edge_a(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[34]) }
     }
-    pub fn edge_a(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn edge_b(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[35]) }
     }
-    pub fn edge_b(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn deferred(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[36]) }
     }
-    pub fn deferred(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn toi_s(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[37]) }
     }
-    pub fn empty_u(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+    pub fn toi_ab(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[38]) }
     }
-    pub fn solve(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+    pub fn toi_pose(&self) -> vesper_port_abi::SeqRef<'a, f32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[39]) }
     }
-    pub fn verts_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn toi_order(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[40]) }
     }
-    pub fn verts_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn toi_tmp(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[41]) }
     }
-    pub fn shape_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ov_has(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[42]) }
     }
-    pub fn shape_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ov_s(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[43]) }
     }
-    pub fn gjk_out(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ov_pose(&self) -> vesper_port_abi::SeqRef<'a, f32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[44]) }
     }
-    pub fn probe(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ccd_poses(&self) -> vesper_port_abi::SeqRef<'a, f32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[45]) }
     }
-    pub fn cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ccd_local(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[46]) }
     }
-    pub fn kept(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ccd_va(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[47]) }
     }
-    pub fn out_cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ccd_vb(&self) -> vesper_port_abi::SeqRef<'a, f64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[48]) }
     }
-    pub fn out_normal(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+    pub fn ccd_out(&self) -> vesper_port_abi::SeqRef<'a, f32> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[49]) }
+    }
+    pub fn ccd_out_s(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[50]) }
+    }
+    pub fn empty_u(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[51]) }
+    }
+    pub fn solve(&self) -> vesper_port_abi::SeqRef<'a, f32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[52]) }
+    }
+    pub fn verts_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[53]) }
+    }
+    pub fn verts_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[54]) }
+    }
+    pub fn shape_a(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[55]) }
+    }
+    pub fn shape_b(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[56]) }
+    }
+    pub fn gjk_out(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[57]) }
+    }
+    pub fn probe(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[58]) }
+    }
+    pub fn cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[59]) }
+    }
+    pub fn kept(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[60]) }
+    }
+    pub fn out_cands(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[61]) }
+    }
+    pub fn out_normal(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[62]) }
     }
 }
 
@@ -1768,12 +1844,16 @@ unsafe extern "C" {
     fn vesper_kinetic_rigid_world_joint_force(result: *mut u64, w: *mut u64, i: i64) -> i64;
     fn vesper_kinetic_rigid_world_joint_state_into(w: *mut u64, i: i64, dst: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_kinetic_energy(w: *mut u64) -> f64;
+    fn vesper_kinetic_rigid_world_last_ccd_hits(w: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_last_ccd_resweeps(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_layer_count(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_len(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_manifold_count(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_new(result: *mut u64, cfg: *mut u64, max_manifolds: i64, colliders: *mut u64, pool: *mut u64, bodies: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_read_body(w: *mut u64, i: i64, dst: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_read_manifold(w: *mut u64, m: i64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_set_ccd(w: *mut u64, on: i64, fraction: i64, iterations: i64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_set_ccd_resweep(w: *mut u64, on: i64) -> i64;
     fn vesper_kinetic_rigid_world_set_gyroscopic(w: *mut u64, on: i64) -> i64;
     fn vesper_kinetic_rigid_world_set_joint_drive(w: *mut u64, i: i64, drive: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_set_joint_friction(w: *mut u64, i: i64, bits: i64, fail: *mut u64) -> i64;
@@ -2626,6 +2706,26 @@ pub fn rigid_world_kinetic_energy(w: &vesper__kinetic__rigid_1world__RigidWorld)
     raw
 }
 
+/// Calls `rigid_world_last_ccd_hits` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_last_ccd_hits`).
+pub fn rigid_world_last_ccd_hits(w: &vesper__kinetic__rigid_1world__RigidWorld) -> u64 {
+    let mut arg_w = w.words;
+    // SAFETY: `vesper_kinetic_rigid_world_last_ccd_hits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_rigid_world_last_ccd_hits(arg_w.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `rigid_world_last_ccd_resweeps` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_last_ccd_resweeps`).
+pub fn rigid_world_last_ccd_resweeps(w: &vesper__kinetic__rigid_1world__RigidWorld) -> u64 {
+    let mut arg_w = w.words;
+    // SAFETY: `vesper_kinetic_rigid_world_last_ccd_resweeps` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_rigid_world_last_ccd_resweeps(arg_w.as_mut_ptr()) };
+    raw as u64
+}
+
 /// Calls `rigid_world_layer_count` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_layer_count`).
 pub fn rigid_world_layer_count(w: &vesper__kinetic__rigid_1world__RigidWorld) -> u64 {
     let mut arg_w = w.words;
@@ -2658,7 +2758,7 @@ pub fn rigid_world_manifold_count(w: &vesper__kinetic__rigid_1world__RigidWorld)
 
 /// Calls `rigid_world_new` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_new`).
 pub fn rigid_world_new(cfg: &[u32], max_manifolds: u64, colliders: &[u32], pool: &[u32], bodies: &[u32]) -> Result<vesper__kinetic__rigid_1world__RigidWorld, crate::port::RigidFailure> {
-    let mut result = [0u64; 79];
+    let mut result = [0u64; 98];
     let mut fail = [0u64; 5];
     // SAFETY: `vesper_kinetic_rigid_world_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -2689,6 +2789,29 @@ pub fn rigid_world_read_manifold(w: &vesper__kinetic__rigid_1world__RigidWorld, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_rigid_world_read_manifold(arg_w.as_mut_ptr(), m as i64, view_dst) });
     raw != 0
+}
+
+/// Calls `rigid_world_set_ccd` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_set_ccd`).
+pub fn rigid_world_set_ccd(w: &mut vesper__kinetic__rigid_1world__RigidWorld, on: bool, fraction: u32, iterations: u32) -> Result<(), crate::port::RigidFailure> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_kinetic_rigid_world_set_ccd` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_rigid_world_set_ccd(w.words.as_mut_ptr(), on as i64, fraction as i64, iterations as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::RigidFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_rigid_world_set_ccd"),
+    }
+}
+
+/// Calls `rigid_world_set_ccd_resweep` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_set_ccd_resweep`).
+pub fn rigid_world_set_ccd_resweep(w: &mut vesper__kinetic__rigid_1world__RigidWorld, on: bool) -> () {
+    // SAFETY: `vesper_kinetic_rigid_world_set_ccd_resweep` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_rigid_world_set_ccd_resweep(w.words.as_mut_ptr(), on as i64) };
+    { let _ = raw; }
 }
 
 /// Calls `rigid_world_set_gyroscopic` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_set_gyroscopic`).
@@ -3095,12 +3218,11 @@ pub fn soft_tetrahedral_box(origin_x: u32, origin_y: u32, origin_z: u32, cell: u
 }
 
 /// Calls `soft_world_hash_into` of the Vesper library `kinetic` (`vesper_kinetic_soft_world_hash_into`).
-pub fn soft_world_hash_into(w: &vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
-    let mut arg_w = w.words;
+pub fn soft_world_hash_into(w: &mut vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
     // SAFETY: `vesper_kinetic_soft_world_hash_into` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_soft_world_hash_into(arg_w.as_mut_ptr(), view_dst) });
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_soft_world_hash_into(w.words.as_mut_ptr(), view_dst) });
     raw != 0
 }
 

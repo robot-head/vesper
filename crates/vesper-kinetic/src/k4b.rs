@@ -5,8 +5,8 @@ use crate::gjk::GjkError;
 use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES, Rng};
 use crate::port::{self, RigidFailure};
 use crate::rigid::{
-    ColliderShape, GroundPlane, JointDrive, JointKind, RigidBody, RigidCollider, RigidConfig,
-    RigidError, RigidJoint, RigidMaterial, RigidWorld, SleepConfig,
+    CcdConfig, ColliderShape, GroundPlane, JointDrive, JointKind, RigidBody, RigidCollider,
+    RigidConfig, RigidError, RigidJoint, RigidMaterial, RigidWorld, SleepConfig,
 };
 
 type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
@@ -597,6 +597,16 @@ fn run_both_in(
             port::rigid_world_layer_count(vesper),
             rust.last_layer_count() as u64,
             "{label}: layers"
+        );
+        assert_eq!(
+            port::rigid_world_last_ccd_hits(vesper),
+            rust.last_ccd_hits() as u64,
+            "{label}: ccd hits"
+        );
+        assert_eq!(
+            port::rigid_world_last_ccd_resweeps(vesper),
+            rust.last_ccd_resweeps() as u64,
+            "{label}: ccd resweeps"
         );
         assert_manifolds(rust, vesper, &label);
         assert_same(rust, vesper, &label);
@@ -1747,4 +1757,171 @@ fn failed_steps_keep_joint_state() {
         Some(0.0f32.to_bits())
     );
     assert_same(&rust, &vesper, "after the failed step");
+}
+
+/// The reason code of `set_ccd`'s refusal (rigid_world.ves `CONFIG_CCD`) and
+/// its Rust text.
+const CONFIG_CCD: u8 = 10;
+const CCD_REASON: &str = "ccd motion_fraction must be positive and max_iterations >= 1";
+/// Ticks of the fast scenes.
+const CCD_TICKS: usize = 30;
+/// Speed of the bodies fired at the ground and the wall, and their spin.
+const FIRE_SPEED: f32 = 60.0;
+const FIRE_SPIN: f32 = 25.0;
+/// Where the thin wall stands, and its half thickness.
+const WALL_X: f32 = 3.0;
+const WALL_HALF_THICKNESS: f32 = 0.05;
+
+fn ccd_both(rust: &mut RigidWorld, vesper: &mut Vr, config: Option<CcdConfig>, resweep: bool) {
+    let r = rust.set_ccd(config);
+    let c = config.unwrap_or_default();
+    let v = port::rigid_world_set_ccd(
+        vesper,
+        config.is_some(),
+        c.motion_fraction.to_bits(),
+        c.max_iterations,
+    );
+    match (r, v) {
+        (Ok(()), Ok(())) => {}
+        (Err(r), Err(RigidFailure::InvalidConfig(CONFIG_CCD))) => {
+            assert_eq!(r, RigidError::InvalidConfig(CCD_REASON));
+        }
+        (r, v) => panic!("set_ccd: {r:?} vs {v:?}"),
+    }
+    rust.set_ccd_resweep(resweep);
+    port::rigid_world_set_ccd_resweep(vesper, resweep);
+}
+
+/// A thin static wall, then bodies of every shape fired at the ground and
+/// the wall, spinning.
+fn fast_scene(rng: &mut Rng, n: usize, kinds: u64) -> Vec<RigidBody> {
+    let mut bodies = vec![RigidBody::new([WALL_X, 2.0, 0.0], 0.0, [0.0; 3], 1)];
+    for i in 0..n {
+        let mut b = RigidBody::new(
+            [
+                rng.small(2) - 1.0,
+                1.0 + rng.small(2).abs() * 2.0,
+                rng.small(2),
+            ],
+            1.0,
+            [1.0; 3],
+            rng.below(kinds) as u32,
+        );
+        b.layer_mask = 1;
+        b.orientation = quaternion(rng);
+        b.vel = [
+            FIRE_SPEED * (0.25 + rng.small(2).abs()),
+            -FIRE_SPEED * rng.small(2).abs(),
+            rng.small(3),
+        ];
+        b.ang_vel = [
+            FIRE_SPIN * rng.small(1),
+            FIRE_SPIN * rng.small(1),
+            FIRE_SPIN * rng.small(1),
+        ];
+        if i % 4 == 3 {
+            b.vel[0] = -b.vel[0];
+        }
+        bodies.push(b);
+    }
+    bodies
+}
+
+/// The shape colliders with the thin wall as collider `len()`.
+fn ccd_colliders() -> Vec<RigidCollider> {
+    let mut all = shape_colliders();
+    all.push(RigidCollider {
+        shape: ColliderShape::Box {
+            half_extents: [WALL_HALF_THICKNESS, 2.0, 2.0],
+        },
+        material: RigidMaterial {
+            static_friction: 0.5,
+            dynamic_friction: 0.5,
+            restitution: 0.25,
+            rolling_friction: 0.0,
+        },
+    });
+    all
+}
+
+fn ccd_worlds(seed: u64, config: CcdConfig, resweep: bool) -> (RigidWorld, Vr) {
+    let all = ccd_colliders();
+    let wall = (all.len() - 1) as u32;
+    let kinds = wall as u64;
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut bodies = fast_scene(&mut rng, 4 + (seed as usize % 5), kinds);
+    bodies[0].collider = wall;
+    let (mut rust, mut vesper) = construct(base_config(), &bodies, &all).unwrap();
+    ccd_both(&mut rust, &mut vesper, Some(config), resweep);
+    (rust, vesper)
+}
+
+#[test]
+fn ccd_worlds_step_identically() {
+    let configs = [
+        CcdConfig::default(),
+        CcdConfig {
+            motion_fraction: 0.1,
+            max_iterations: 4,
+        },
+        CcdConfig {
+            motion_fraction: 0.25,
+            max_iterations: 1,
+        },
+    ];
+    let (mut hits, mut resweeps) = (0, 0);
+    for seed in 0..SEEDS {
+        for (k, config) in configs.into_iter().enumerate() {
+            for resweep in [false, true] {
+                let (mut rust, mut vesper) = ccd_worlds(seed, config, resweep);
+                let why = format!("ccd seed {seed} config {k} resweep {resweep}");
+                for t in 0..CCD_TICKS {
+                    let failed = run_both_in(&mut rust, &mut vesper, 1, &format!("{why} tick {t}"));
+                    hits += rust.last_ccd_hits();
+                    resweeps += rust.last_ccd_resweeps();
+                    if failed.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(hits > 0, "some contact must be built at a time of impact");
+    assert!(resweeps > 0, "some impact must be re-swept");
+}
+
+#[test]
+fn ccd_configuration_and_sleep_agree() {
+    let (mut rust, mut vesper) = ccd_worlds(1, CcdConfig::default(), false);
+    for config in [
+        CcdConfig {
+            motion_fraction: 0.0,
+            ..CcdConfig::default()
+        },
+        CcdConfig {
+            motion_fraction: f32::NAN,
+            ..CcdConfig::default()
+        },
+        CcdConfig {
+            max_iterations: 0,
+            ..CcdConfig::default()
+        },
+    ] {
+        ccd_both(&mut rust, &mut vesper, Some(config), true);
+        assert_same(&rust, &vesper, "refused ccd configuration");
+    }
+    // CCD with sleeping, joints and a later switch-off.
+    sleep_both(&mut rust, &mut vesper, Some(settle(SLEEP_AFTER)));
+    let mut joint = RigidJoint::ball(1, Some(2), [0.0; 3], [0.0; 3]);
+    joint.collide_connected = true;
+    assert!(add_joint_both(&mut rust, &mut vesper, joint, "ccd joint"));
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, CCD_TICKS, "ccd with joints"),
+        None
+    );
+    ccd_both(&mut rust, &mut vesper, None, false);
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, CCD_TICKS, "ccd off"),
+        None
+    );
 }
