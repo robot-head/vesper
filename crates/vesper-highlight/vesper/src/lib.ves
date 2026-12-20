@@ -2013,12 +2013,18 @@ pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
     json_write_escaped_range(in src, 0, src.len(), inout dst, 0)
 }
 
-pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
-    let n = src.len();
-    let mut out_len: u64 = 0;
-    let mut i: u64 = 0;
+fn html_write_escaped_range(
+    in src: Slice[u8],
+    start: u64,
+    end: u64,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let limit = if end <= src.len() { end } else { src.len() };
+    let mut out_len = out_start;
+    let mut i = start;
     loop {
-        if i >= n {
+        if i >= limit {
             break;
         }
         let b = wire_g8(in src, i);
@@ -2063,6 +2069,10 @@ pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
         }
     }
     out_len
+}
+
+pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
+    html_write_escaped_range(in src, 0, src.len(), inout dst, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -2911,4 +2921,298 @@ pub fn brand_verify_prism_geometry(
         return BRAND_GEOM_EXCEEDS_V_CONE;
     }
     BRAND_GEOM_OK
+
+// ---------------------------------------------------------------- html render
+
+const HTML_PRE_OPEN: Str = "<pre class=\"vc\"";
+const HTML_THEME_ATTR: Str = " data-vesper-theme=\"";
+const HTML_TIER_0_ATTR: Str = " data-vc-tier=\"0\"";
+const HTML_TIER_1_ATTR: Str = " data-vc-tier=\"1\"";
+const HTML_CODE_OPEN: Str = "><code>";
+const HTML_CODE_CLOSE: Str = "</code></pre>\n";
+const HTML_GUTTER_OPEN: Str = "<span class=\"vc-gutter\" aria-hidden=\"true\">";
+const HTML_GUTTER_CLOSE: Str = " </span>";
+const HTML_SPAN_OPEN: Str = "<span class=\"";
+const HTML_LIVE_LINEAR_CLASS: Str = " vc-lin-live";
+const HTML_TITLE_ATTR: Str = " title=\"";
+const HTML_SPAN_CLOSE: Str = "</span>";
+const HTML_CR_CRLF: Str = "<span class=\"vc-cr\">&#13;</span>";
+const HTML_CR_BR: Str = "<span class=\"vc-cr vc-cr-br\">&#13;</span>";
+const HTML_SPACE_BYTE: u8 = 32;
+const HTML_QUOTE_BYTE: u8 = 34;
+const HTML_GT_BYTE: u8 = 62;
+
+fn html_class_name(class_id: u16) -> Str {
+    if class_id == TC_KEYWORD_CONTROL {
+        return "vc-k";
+    }
+    if class_id == TC_MODAL_SPECIFIER {
+        return "vc-m";
+    }
+    if class_id == TC_PASS_MODE_IN {
+        return "vc-i";
+    }
+    if class_id == TC_PASS_MODE_INOUT {
+        return "vc-io";
+    }
+    if class_id == TC_PASS_MODE_SINK {
+        return "vc-s";
+    }
+    if class_id == TC_LINEAR_BINDING {
+        return "vc-l";
+    }
+    if class_id == TC_FIELD_LEAF_MUT {
+        return "vc-fm";
+    }
+    if class_id == TC_FIELD_LEAF_READ {
+        return "vc-fr";
+    }
+    if class_id == TC_EFFECT_LINEAR {
+        return "vc-el";
+    }
+    if class_id == TC_EFFECT_ABORTABLE {
+        return "vc-ea";
+    }
+    if class_id == TC_TYPE_NOMINAL {
+        return "vc-t";
+    }
+    if class_id == TC_WIRE_ENDIAN_SCALAR {
+        return "vc-w";
+    }
+    if class_id == TC_FUNCTION_IDENT {
+        return "vc-f";
+    }
+    if class_id == TC_LITERAL_SCALAR {
+        return "vc-n";
+    }
+    if class_id == TC_DOC_PROOF_ANCHOR {
+        return "vc-p";
+    }
+    if class_id == TC_PUNCT_LIGATURE {
+        return "vc-o";
+    }
+    if class_id == TC_COMMENT_TRIVIA {
+        return "vc-c";
+    }
+    ""
+}
+
+fn html_write_gutter(
+    line: u64,
+    width: u64,
+    line_numbers: bool,
+    inout dst: Slice[u8],
+    out_start: u64
+) -> u64 {
+    if !line_numbers {
+        return out_start;
+    }
+    let mut out_len = json_write_str(in HTML_GUTTER_OPEN, inout dst, out_start);
+    let n_len = html_decimal_width(line);
+    let mut pad = n_len;
+    loop {
+        if pad >= width {
+            break;
+        }
+        dst.try_set(out_len, HTML_SPACE_BYTE);
+        out_len = out_len +% 1;
+        pad = pad +% 1;
+    }
+    out_len = json_write_u64_dec(line, inout dst, out_len);
+    json_write_str(in HTML_GUTTER_CLOSE, inout dst, out_len)
+}
+
+fn html_write_open_tag(
+    class_id: u16,
+    is_live_linear: bool,
+    hover_id: u32,
+    in hover_texts: Slice[u8],
+    in hover_text_starts: Slice[u32],
+    in hover_text_ends: Slice[u32],
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let mut out_len = json_write_str(in HTML_SPAN_OPEN, inout dst, out_start);
+    out_len = json_write_str(in html_class_name(class_id), inout dst, out_len);
+    if is_live_linear {
+        out_len = json_write_str(in HTML_LIVE_LINEAR_CLASS, inout dst, out_len);
+    }
+    dst.try_set(out_len, HTML_QUOTE_BYTE);
+    out_len = out_len +% 1;
+    let hover_idx = widen_u64(hover_id);
+    if hover_id != JSON_NO_HOVER_U32
+        && hover_idx < hover_text_starts.len()
+        && hover_idx < hover_text_ends.len()
+    {
+        let h_start = widen_u64(facts_g32(in hover_text_starts, hover_idx));
+        let h_end = widen_u64(facts_g32(in hover_text_ends, hover_idx));
+        out_len = json_write_str(in HTML_TITLE_ATTR, inout dst, out_len);
+        out_len = html_write_escaped_range(in hover_texts, h_start, h_end, inout dst, out_len);
+        dst.try_set(out_len, HTML_QUOTE_BYTE);
+        out_len = out_len +% 1;
+    }
+    dst.try_set(out_len, HTML_GT_BYTE);
+    (out_len +% 1)
+}
+
+fn html_find_break_from(in src: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut i = start;
+    loop {
+        if i >= end {
+            return FACTS_NONE;
+        }
+        let b = wire_g8(in src, i);
+        if b == ESC_CR || b == ESC_LF {
+            return i;
+        }
+        i = i +% 1;
+    }
+    FACTS_NONE
+}
+
+fn html_write_segment(
+    in src: Slice[u8],
+    seg_start: u64,
+    seg_end: u64,
+    has_term: bool,
+    term: u8,
+    is_crlf: bool,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    if has_term && term == ESC_CR {
+        let out_len = html_write_escaped_range(
+            in src,
+            seg_start,
+            seg_end -% 1,
+            inout dst,
+            out_start
+        );
+        if is_crlf {
+            json_write_str(in HTML_CR_CRLF, inout dst, out_len)
+        } else {
+            json_write_str(in HTML_CR_BR, inout dst, out_len)
+        }
+    } else {
+        html_write_escaped_range(in src, seg_start, seg_end, inout dst, out_start)
+    }
+}
+
+pub fn html_render(
+    in src: Slice[u8],
+    has_theme: bool,
+    in theme: Slice[u8],
+    tier: u8,
+    line_numbers: bool,
+    in span_starts: Slice[u32],
+    in span_ends: Slice[u32],
+    in span_classes: Slice[u32],
+    in span_live_linear: Slice[u8],
+    in span_hovers: Slice[u32],
+    in hover_texts: Slice[u8],
+    in hover_text_starts: Slice[u32],
+    in hover_text_ends: Slice[u32],
+    inout dst: Slice[u8],
+) -> u64 {
+    let src_len = src.len();
+    let count = span_starts.len();
+    if span_ends.len() != count
+        || span_classes.len() != count
+        || span_live_linear.len() != count
+        || span_hovers.len() != count
+    {
+        return 0;
+    }
+    let lines = html_count_lines(in src);
+    let width = html_decimal_width(lines);
+    let mut out_len = json_write_str(in HTML_PRE_OPEN, inout dst, 0);
+    if has_theme {
+        out_len = json_write_str(in HTML_THEME_ATTR, inout dst, out_len);
+        out_len = html_write_escaped_range(in theme, 0, theme.len(), inout dst, out_len);
+        dst.try_set(out_len, HTML_QUOTE_BYTE);
+        out_len = out_len +% 1;
+    }
+    if tier == 0 {
+        out_len = json_write_str(in HTML_TIER_0_ATTR, inout dst, out_len);
+    } else {
+        out_len = json_write_str(in HTML_TIER_1_ATTR, inout dst, out_len);
+    }
+    out_len = json_write_str(in HTML_CODE_OPEN, inout dst, out_len);
+    let mut line: u64 = 1;
+    if src_len != 0 {
+        out_len = html_write_gutter(line, width, line_numbers, inout dst, out_len);
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let s_start = widen_u64(facts_g32(in span_starts, i));
+        let s_end = widen_u64(facts_g32(in span_ends, i));
+        let limit = if s_end <= src_len { s_end } else { src_len };
+        let class_id = wrapping_u16(widen_u64(facts_g32(in span_classes, i)));
+        let has_span_tag = class_id != TC_WHITESPACE && class_id <= TC_COMMENT_TRIVIA;
+        let is_live = wire_g8(in span_live_linear, i) != 0;
+        let hover_id = facts_g32(in span_hovers, i);
+        let mut pos = s_start;
+        loop {
+            if pos >= limit {
+                break;
+            }
+            let brk = html_find_break_from(in src, pos, limit);
+            let has_term = brk != FACTS_NONE;
+            let seg_end = if has_term { brk +% 1 } else { limit };
+            let term = if has_term { wire_g8(in src, brk) } else { 0 };
+            let has_next = seg_end < src_len;
+            let next_byte = if has_next {
+                wire_g8(in src, seg_end)
+            } else {
+                0
+            };
+            let is_crlf = html_is_crlf(has_term, term, has_next, next_byte);
+            if has_span_tag {
+                out_len = html_write_open_tag(
+                    class_id,
+                    is_live,
+                    hover_id,
+                    in hover_texts,
+                    in hover_text_starts,
+                    in hover_text_ends,
+                    inout dst,
+                    out_len,
+                );
+                out_len = html_write_segment(
+                    in src,
+                    pos,
+                    seg_end,
+                    has_term,
+                    term,
+                    is_crlf,
+                    inout dst,
+                    out_len
+                );
+                out_len = json_write_str(in HTML_SPAN_CLOSE, inout dst, out_len);
+            } else {
+                out_len = html_write_segment(
+                    in src,
+                    pos,
+                    seg_end,
+                    has_term,
+                    term,
+                    is_crlf,
+                    inout dst,
+                    out_len
+                );
+            }
+            pos = seg_end;
+            if html_is_line_end(has_term, term, is_crlf) {
+                line = line +% 1;
+                if pos < src_len {
+                    out_len = html_write_gutter(line, width, line_numbers, inout dst, out_len);
+                }
+            }
+        }
+        i = i +% 1;
+    }
+    json_write_str(in HTML_CODE_CLOSE, inout dst, out_len)
 }
