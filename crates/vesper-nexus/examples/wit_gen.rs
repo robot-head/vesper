@@ -11,8 +11,8 @@
 fn print_native(source: &str, world: Option<&str>, rust: bool) {
     use std::io::Write;
     use vesper_nexus::wit_gen::{
-        WIT_PARSE, WIT_WORLD, WitGenError, wit_bindings, wit_bindings_for, wit_diagnostic,
-        wit_diagnostic_for,
+        MAX_WIT_BYTES, WIT_COLLISION, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD,
+        WitGenError, wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for,
     };
 
     let source = source.as_bytes();
@@ -21,7 +21,18 @@ fn print_native(source: &str, world: Option<&str>, rust: bool) {
         None => wit_bindings(source, ""),
     };
     let bindings = result.unwrap_or_else(|status| {
-        if matches!(status, WIT_PARSE | WIT_WORLD) {
+        if status == WIT_TOO_LARGE && source.len() > MAX_WIT_BYTES {
+            let error = WitGenError::TooLarge {
+                len: source.len(),
+                max: MAX_WIT_BYTES,
+            };
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        if matches!(
+            status,
+            WIT_PARSE | WIT_WORLD | WIT_UNSUPPORTED | WIT_COLLISION
+        ) {
             let diagnostic = match world {
                 Some(selector) => wit_diagnostic_for(source, selector),
                 None => wit_diagnostic(source, ""),
@@ -29,12 +40,11 @@ fn print_native(source: &str, world: Option<&str>, rust: bool) {
             let message = diagnostic.as_ref().message();
             if !message.as_slice().is_empty() {
                 let detail = String::from_utf8_lossy(message.as_slice()).into_owned();
-                let error = if status == WIT_WORLD {
-                    WitGenError::World(detail)
-                } else {
-                    WitGenError::Parse(detail)
-                };
-                eprintln!("{error}");
+                match status {
+                    WIT_WORLD => eprintln!("{}", WitGenError::World(detail)),
+                    WIT_PARSE => eprintln!("{}", WitGenError::Parse(detail)),
+                    _ => eprintln!("{detail}"),
+                }
                 std::process::exit(1)
             }
         }
