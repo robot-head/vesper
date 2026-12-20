@@ -607,8 +607,13 @@ fn resource(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) ef
     }
 }
 
-fn member(in b: Slice[u8], inout doc: Document, inout c: Cursor, world: bool, docs: Cursor)
-    eff [Fail[u64]] {
+fn member(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout c: Cursor,
+    world: bool,
+    docs: Cursor
+) eff [Fail[u64]] {
     let first = token(in doc, c);
     let key = first.text;
     let mut m = Member {
@@ -791,8 +796,12 @@ pub fn type_reference(
 
 // A parent's signature tokens can be shared by several includes. Copy
 // only bodies that actually change.
-fn rename_body(in b: Slice[u8], inout doc: Document, m: Member, in rules: Slice[Rename]) -> Cursor
-    eff [Fail[u64]] {
+fn rename_body(
+    in b: Slice[u8],
+    inout doc: Document,
+    m: Member,
+    in rules: Slice[Rename]
+) -> Cursor eff [Fail[u64]] {
     if m.kind == USE || m.kind == DEPENDENCY || m.kind == ENUM || m.extension == FLAGS {
         return m.body;
     }
@@ -900,8 +909,12 @@ fn merge_world(
     }
 }
 
-fn expand_scope(in b: Slice[u8], inout doc: Document, inout expansion: Expansion, id: u64)
-    eff [Fail[u64]] {
+fn expand_scope(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout expansion: Expansion,
+    id: u64
+) eff [Fail[u64]] {
     let state = expansion.ranges.try_get(id).unwrap_or(empty());
     if state.pos != NONE {
         return;
@@ -986,8 +999,13 @@ fn numeric(in b: Slice[u8], id: Cursor) -> bool {
     true
 }
 
-fn suffix(in b: Slice[u8], in doc: Document, inout c: Cursor, marker: u8, start: u64) -> Cursor
-    eff [Fail[u64]] {
+fn suffix(
+    in b: Slice[u8],
+    in doc: Document,
+    inout c: Cursor,
+    marker: u8,
+    start: u64
+) -> Cursor eff [Fail[u64]] {
     if c.pos == c.end || token(in doc, c).kind != marker {
         return Cursor { pos: start, end: start };
     }
@@ -1091,7 +1109,7 @@ fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
         }
         return before(in b, since.pre, current.pre);
     }
-    !before(in b, current.build, since.build)
+    ! before(in b, current.build, since.build)
 }
 
 // The host generator uses the resolver's default empty feature set.
@@ -1270,15 +1288,58 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
     }
 }
 
-pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
-    let mut doc = Document {
+fn document(in b: Slice[u8], current: u64) -> Document eff [Fail[u64]] {
+    Document {
         packages: ChunkSeq::new[PackageName](),
-        current: ROOT_PACKAGE,
+        current,
         tokens: lex(in b),
         items: ChunkSeq::new[Member](),
         scopes: ChunkSeq::new[Scope](),
         selected: NONE,
+    }
+}
+
+// A world selector is a WIT use path. Resolve escapes and trivia before
+// matching it against canonical package names. NONE denotes a plain name
+// because a selector has no enclosing package.
+fn selector(in b: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut key = ChunkSeq::new[u8]();
+    if b.is_empty() {
+        return key;
+    }
+    let mut doc = document(in b, NONE);
+    let mut c = Cursor { pos: 0, end: doc.tokens.len() };
+    let path = use_path(in b, inout doc, inout c);
+    check(c.pos == c.end);
+    if path.package == NONE {
+        key.extend(in b[path.name.pos..path.name.end]);
+    } else {
+        write_name(in b, package_name(in doc, path.package), path.name, inout key);
+    }
+    key
+}
+
+fn select_world(in b: Slice[u8], in doc: Document, in world: Str) -> u64 eff [Fail[u64]] {
+    let key = selector(in world.as_bytes());
+    let name = match String::from_utf8(in key.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return NONE,
     };
+    let mut selected = NONE;
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.world && matches(in b, in doc, s, in name.as_str()) {
+            if selected != NONE {
+                return NONE;
+            }
+            selected = i;
+        }
+    }
+    selected
+}
+
+pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
+    let mut doc = document(in b, ROOT_PACKAGE);
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
     check(named(in b, keyword(in doc, inout c), in "package"));
     let _ = package_header(in b, inout doc, inout c);
@@ -1379,17 +1440,13 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
             break;
         }
     }
-    let mut ambiguous = false;
-    for i in 0..doc.scopes.len() {
-        let s = scope(in doc, i);
-        if s.world && matches(in b, in doc, s, in world) {
-            ambiguous = ambiguous || doc.selected != NONE;
-            doc.selected = i;
-        }
-    }
-    if ambiguous {
-        doc.selected = NONE;
-    }
+    // A bad selector is a world error only if the source package is valid.
+    doc.selected = handle Fail[u64] in {
+        select_world(in b, in doc, in world)
+    } with {
+        return id => id,
+        raise(_, _) => NONE,
+    };
     validate_package(in b, in doc);
     if doc.selected == NONE {
         return Fail::raise(WORLD);

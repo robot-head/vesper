@@ -71,6 +71,50 @@ fn compare_port(wit: &str, world: &str, expected: &WitBindings) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn wit_world_selectors_parse_escaped_identifiers_and_trivia() {
+    const SOURCE: &str = "package %package:%interface@1.2.3;
+        world %world { export run: func(); }
+        world other {}";
+    for (selector, missing) in [
+        ("%world", "run"),
+        (" %other /* selected */", ""),
+        ("%package:%interface/%world", "run"),
+        ("%package /* ns */ : %interface / %world @1.2.3", "run"),
+    ] {
+        let expected = generate(SOURCE, Some(selector)).unwrap();
+        compare_diagnostic(SOURCE, selector, None);
+        compare_port(SOURCE, selector, &expected);
+        assert_exports(SOURCE, selector, "(component)", missing);
+    }
+    for selector in [
+        "world",
+        "package:interface/world@1.2.3",
+        "%package:%interface/world",
+        "%world extra",
+        "%world@1.2.3",
+        "/* no name */",
+        "%other /*",
+    ] {
+        let failure = generate(SOURCE, Some(selector)).unwrap_err();
+        assert!(matches!(failure, WitGenError::World(_)), "{selector}");
+        compare_diagnostic(SOURCE, selector, Some(&failure));
+        assert_eq!(
+            wit_bindings(SOURCE.as_bytes(), selector).unwrap_err(),
+            WIT_WORLD
+        );
+        assert_eq!(
+            wit_missing_export(SOURCE.as_bytes(), selector, b"(component)"),
+            Err(WIT_WORLD)
+        );
+    }
+    let invalid = "package ex:test; world main { export bad: func(arg: missing); }";
+    let failure = generate(invalid, Some("%")).unwrap_err();
+    assert!(matches!(failure, WitGenError::Parse(_)));
+    compare_diagnostic(invalid, "%", Some(&failure));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_validates_the_package_before_world_selection() {
     for declaration in [
         "world alt { type id = u32; import id: func(); }",
