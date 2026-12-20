@@ -1,5 +1,5 @@
 use super::hosted::emit_hosted_entry;
-use super::jit::jit_package;
+use super::jit::{jit_package, run_stream_source};
 use super::verified_emit::park_emit_request;
 // `vesper check`, `vesper run`, `vesper jit`, `vesper emit` and `vesper
 // build` of a single source file: the compile commands' front
@@ -54,7 +54,11 @@ use @vesper/driver-front::{
     world_decls,
     write_output,
 };
-use @vesper/driver-front::front::{source_has_pub_fn, source_names_tensor};
+use @vesper/driver-front::front::{
+    source_has_pub_fn,
+    source_names_tensor,
+    source_needs_package_checker,
+};
 use @vesper/driver-front::host::{
     HostSession,
     dh_close,
@@ -482,6 +486,16 @@ fn emit_lean_checked(inout s: HostSession, in o: Options, in proofs: Slice[u8]) 
     write_output(inout s, in o, in module.as_slice())
 }
 
+fn evaluation_result(ok: bool, sink text: ChunkSeq[u8]) -> i64 eff [Ffi[StdFs]] {
+    if !ok {
+        return error(in text.as_slice());
+    }
+    let mut line = text;
+    line.extend(in "\n".as_bytes());
+    print(stdout_stream(), in line.as_slice());
+    0
+}
+
 // A command on a checked input, including a JIT entry executed in this process.
 fn checked_command(
     inout s: HostSession,
@@ -501,6 +515,21 @@ fn checked_command(
     ] {
     if o.command == cmd_build() {
         return build_checked(inout s, in o, in source, held, inout ui);
+    }
+    if held
+        && (o.command == cmd_run() || o.command == cmd_jit())
+        && source_needs_package_checker(in source, false)
+    {
+        let path = value(in o, slot_input());
+        let entry = value(in o, slot_entry());
+        if let Option::Some((ok, text)) = run_stream_source(
+            in path.as_slice(),
+            in source,
+            in entry.as_slice(),
+            in o,
+        ) {
+            return evaluation_result(ok, sink text);
+        }
     }
     if o.command == cmd_run() {
         return pass(inout s, step_run());
@@ -539,13 +568,7 @@ fn checked_command(
             o.optimize,
             in o,
         );
-        if !ok {
-            return error(in text.as_slice());
-        }
-        let mut line = text;
-        line.extend(in "\n".as_bytes());
-        print(stdout_stream(), in line.as_slice());
-        return 0;
+        return evaluation_result(ok, sink text);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in "hir") {
         return emit_hir(inout s, in o);
