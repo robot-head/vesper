@@ -547,6 +547,10 @@ fn wit_wasi_signature_errors_precede_capability_collisions() {
 #[test]
 fn wit_interface_diagnostics_keep_the_failing_context() {
     for (source, status) in [
+        ("package foo:foo; interface maps { resource thing; type index = map<u32, string>; }
+          world w { import maps; export maps; }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface handles { resource thing; }
+          world w { import handles; export handles; }", WIT_UNSUPPORTED),
         ("package foo:foo; interface dep { record rec { x: u32 } }
           world w { export local: interface { use dep.{rec}; } }", WIT_UNSUPPORTED),
         ("package foo:foo; interface dep { resource r; }
