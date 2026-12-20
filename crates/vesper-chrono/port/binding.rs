@@ -1602,6 +1602,168 @@ impl Abi for vesper__chrono__lineage__StoredHop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__mutable_1lineage__ChainStatus {
+    Live,
+    Discharged,
+    Leaked,
+}
+
+impl Abi for vesper__chrono__mutable_1lineage__ChainStatus {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__mutable_1lineage__ChainStatus::Live => {
+                out[0] = 0;
+            }
+            vesper__chrono__mutable_1lineage__ChainStatus::Discharged => {
+                out[0] = 1;
+            }
+            vesper__chrono__mutable_1lineage__ChainStatus::Leaked => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__mutable_1lineage__ChainStatus::Live,
+            1 => vesper__chrono__mutable_1lineage__ChainStatus::Discharged,
+            2 => vesper__chrono__mutable_1lineage__ChainStatus::Leaked,
+            tag => panic!("invalid vesper__chrono__mutable_1lineage__ChainStatus tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__mutable_1lineage__LineageChange {
+    Mint(u64),
+    Append,
+    RememberEvicted,
+    OutOfOrder(u64),
+    Unknown,
+    DoubleMint,
+    NonMonotonic(u64),
+    AfterPrefix(u64),
+    UnknownParent(u64),
+    Exhausted,
+    AfterTerminal,
+}
+
+impl Abi for vesper__chrono__mutable_1lineage__LineageChange {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__mutable_1lineage__LineageChange::Mint(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::Append => {
+                out[0] = 1;
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::RememberEvicted => {
+                out[0] = 2;
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::OutOfOrder(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::Unknown => {
+                out[0] = 4;
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::DoubleMint => {
+                out[0] = 5;
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::NonMonotonic(f0) => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::AfterPrefix(f0) => {
+                out[0] = 7;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::UnknownParent(f0) => {
+                out[0] = 8;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::Exhausted => {
+                out[0] = 9;
+            }
+            vesper__chrono__mutable_1lineage__LineageChange::AfterTerminal => {
+                out[0] = 10;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__mutable_1lineage__LineageChange::Mint(Abi::get(&words[1..])),
+            1 => vesper__chrono__mutable_1lineage__LineageChange::Append,
+            2 => vesper__chrono__mutable_1lineage__LineageChange::RememberEvicted,
+            3 => vesper__chrono__mutable_1lineage__LineageChange::OutOfOrder(Abi::get(&words[1..])),
+            4 => vesper__chrono__mutable_1lineage__LineageChange::Unknown,
+            5 => vesper__chrono__mutable_1lineage__LineageChange::DoubleMint,
+            6 => vesper__chrono__mutable_1lineage__LineageChange::NonMonotonic(Abi::get(&words[1..])),
+            7 => vesper__chrono__mutable_1lineage__LineageChange::AfterPrefix(Abi::get(&words[1..])),
+            8 => vesper__chrono__mutable_1lineage__LineageChange::UnknownParent(Abi::get(&words[1..])),
+            9 => vesper__chrono__mutable_1lineage__LineageChange::Exhausted,
+            10 => vesper__chrono__mutable_1lineage__LineageChange::AfterTerminal,
+            tag => panic!("invalid vesper__chrono__mutable_1lineage__LineageChange tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__chrono__mutable_1lineage__MintId {
+    Exact(u64),
+    SuccessorOf(u64),
+}
+
+impl Abi for vesper__chrono__mutable_1lineage__MintId {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__chrono__mutable_1lineage__MintId::Exact(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__chrono__mutable_1lineage__MintId::SuccessorOf(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__chrono__mutable_1lineage__MintId::Exact(Abi::get(&words[1..])),
+            1 => vesper__chrono__mutable_1lineage__MintId::SuccessorOf(Abi::get(&words[1..])),
+            tag => panic!("invalid vesper__chrono__mutable_1lineage__MintId tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__mutable_1lineage__RecordFacts { pub id: u64, pub seq: u64, pub tag: u8, pub parent: Option<u64>, pub parent_retained: bool, pub prior_tag: Option<u8>, pub creation_evicted: bool, pub last_seq: Option<u64>, pub allow_truncated: bool, pub base: Option<u64>, pub largest_evicted: u64, pub next_id: u64 }
+
+impl Abi for vesper__chrono__mutable_1lineage__RecordFacts {
+    const WORDS: usize = 16;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.id, &mut out[0..]);
+        Abi::put(&self.seq, &mut out[1..]);
+        Abi::put(&self.tag, &mut out[2..]);
+        Abi::put(&self.parent, &mut out[3..]);
+        Abi::put(&self.parent_retained, &mut out[5..]);
+        Abi::put(&self.prior_tag, &mut out[6..]);
+        Abi::put(&self.creation_evicted, &mut out[8..]);
+        Abi::put(&self.last_seq, &mut out[9..]);
+        Abi::put(&self.allow_truncated, &mut out[11..]);
+        Abi::put(&self.base, &mut out[12..]);
+        Abi::put(&self.largest_evicted, &mut out[14..]);
+        Abi::put(&self.next_id, &mut out[15..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__mutable_1lineage__RecordFacts { id: Abi::get(&words[0..]), seq: Abi::get(&words[1..]), tag: Abi::get(&words[2..]), parent: Abi::get(&words[3..]), parent_retained: Abi::get(&words[5..]), prior_tag: Abi::get(&words[6..]), creation_evicted: Abi::get(&words[8..]), last_seq: Abi::get(&words[9..]), allow_truncated: Abi::get(&words[11..]), base: Abi::get(&words[12..]), largest_evicted: Abi::get(&words[14..]), next_id: Abi::get(&words[15..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__chrono__replay__ReplayWindow { pub err_code: u32, pub err_seq: u64, pub has_snapshot: bool, pub snapshot_idx: u64, pub from_seq: u64, pub to_seq: u64 }
 
 impl Abi for vesper__chrono__replay__ReplayWindow {
@@ -2455,6 +2617,10 @@ const _: () = assert!(<vesper__chrono__ipt__Tnt as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono__lineage__HopKind as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono__lineage__ObligationHop as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__chrono__lineage__StoredHop as Abi>::WORDS == 6);
+const _: () = assert!(<vesper__chrono__mutable_1lineage__ChainStatus as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono__mutable_1lineage__LineageChange as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__chrono__mutable_1lineage__MintId as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__chrono__mutable_1lineage__RecordFacts as Abi>::WORDS == 16);
 const _: () = assert!(<vesper__chrono__replay__ReplayWindow as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__chrono__timeline__InOutWriteEvent as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__chrono__timeline__Link as Abi>::WORDS == 3);
@@ -2488,6 +2654,11 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_index_snapshot(index: *mut u64, epoch: *mut u64) -> i64;
     fn vesper_chrono_chrono_index_write(index: *mut u64, write: *mut u64) -> i64;
     fn vesper_chrono_chrono_last_writer(result: *mut u64, index: *mut u64, place: i64, before: i64) -> i64;
+    fn vesper_chrono_chrono_lineage_audit(tags: *mut u64) -> i64;
+    fn vesper_chrono_chrono_lineage_change(result: *mut u64, facts: *mut u64) -> i64;
+    fn vesper_chrono_chrono_lineage_mint_id(result: *mut u64, next: i64, base: *mut u64, truncated: i64, largest: i64) -> i64;
+    fn vesper_chrono_chrono_lineage_select(ids: *mut u64, tags: *mut u64, leaks: i64) -> i64;
+    fn vesper_chrono_chrono_lineage_status(result: *mut u64, tag: i64) -> i64;
     fn vesper_chrono_chrono_mint(result: *mut u64, recorder: *mut u64, fiber: i64, time_ns: i64, span: i64, parent: *mut u64) -> i64;
     fn vesper_chrono_chrono_nearest_snapshot(result: *mut u64, index: *mut u64, seq: i64) -> i64;
     fn vesper_chrono_chrono_open_epoch(result: *mut u64, bytes: *mut u64, key: *mut u64, limits: *mut u64, epoch: i64, detail: *mut u64, image: *mut u64) -> i64;
@@ -2688,6 +2859,58 @@ pub fn chrono_last_writer(index: &vesper__chrono__timeline__ChronoTimelineIndex,
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_last_writer(result.as_mut_ptr(), arg_index.as_mut_ptr(), place as i64, before as i64) };
     <vesper__chrono__timeline__TimelineQuery as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_lineage_audit` of the Vesper library `chrono` (`vesper_chrono_chrono_lineage_audit`).
+pub fn chrono_lineage_audit(tags: &[u8]) -> bool {
+    // SAFETY: `vesper_chrono_chrono_lineage_audit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tags, |view_tags| unsafe { vesper_chrono_chrono_lineage_audit(view_tags) });
+    raw != 0
+}
+
+/// Calls `chrono_lineage_change` of the Vesper library `chrono` (`vesper_chrono_chrono_lineage_change`).
+pub fn chrono_lineage_change(facts: vesper__chrono__mutable_1lineage__RecordFacts) -> vesper__chrono__mutable_1lineage__LineageChange {
+    let mut result = [0u64; 2];
+    let mut arg_facts = [0u64; <vesper__chrono__mutable_1lineage__RecordFacts as Abi>::WORDS];
+    Abi::put(&facts, &mut arg_facts);
+    // SAFETY: `vesper_chrono_chrono_lineage_change` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_lineage_change(result.as_mut_ptr(), arg_facts.as_mut_ptr()) };
+    <vesper__chrono__mutable_1lineage__LineageChange as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_lineage_mint_id` of the Vesper library `chrono` (`vesper_chrono_chrono_lineage_mint_id`).
+pub fn chrono_lineage_mint_id(next: u64, base: Option<u64>, truncated: bool, largest: u64) -> vesper__chrono__mutable_1lineage__MintId {
+    let mut result = [0u64; 2];
+    let mut arg_base = [0u64; <Option<u64> as Abi>::WORDS];
+    Abi::put(&base, &mut arg_base);
+    // SAFETY: `vesper_chrono_chrono_lineage_mint_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_lineage_mint_id(result.as_mut_ptr(), next as i64, arg_base.as_mut_ptr(), truncated as i64, largest as i64) };
+    <vesper__chrono__mutable_1lineage__MintId as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_lineage_select` of the Vesper library `chrono` (`vesper_chrono_chrono_lineage_select`).
+pub fn chrono_lineage_select(ids: &[u64], tags: &[u8], leaks: bool) -> Vec<u64> {
+    // SAFETY: `vesper_chrono_chrono_lineage_select` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice(tags, |view_tags| unsafe { vesper_chrono_chrono_lineage_select(view_ids, view_tags, leaks as i64) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `chrono_lineage_status` of the Vesper library `chrono` (`vesper_chrono_chrono_lineage_status`).
+pub fn chrono_lineage_status(tag: u8) -> vesper__chrono__mutable_1lineage__ChainStatus {
+    let mut result = [0u64; 1];
+    // SAFETY: `vesper_chrono_chrono_lineage_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_lineage_status(result.as_mut_ptr(), tag as i64) };
+    <vesper__chrono__mutable_1lineage__ChainStatus as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_mint` of the Vesper library `chrono` (`vesper_chrono_chrono_mint`).

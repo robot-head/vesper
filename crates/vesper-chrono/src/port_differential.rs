@@ -267,7 +267,12 @@ impl<F: FnMut() -> u64> BenchCase for Arm<F> {
     }
 }
 
-fn report(name: &str, run: RunConfig, rust: impl FnMut() -> u64, port: impl FnMut() -> u64) {
+pub(crate) fn report(
+    name: &str,
+    run: RunConfig,
+    rust: impl FnMut() -> u64,
+    port: impl FnMut() -> u64,
+) {
     let report = run_abba(run, &mut Arm(rust), &mut Arm(port)).expect("ABBA run");
     let pairs = report.pairs();
     let line: Vec<String> = pairs
@@ -497,7 +502,7 @@ fn abba_reverse_watch() {
     report("reverse_watch", batch_benchmark(), baseline, candidate);
 }
 
-fn batch_benchmark() -> RunConfig {
+pub(crate) fn batch_benchmark() -> RunConfig {
     RunConfig {
         epochs: 30,
         warmup_epochs: 2,
