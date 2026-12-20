@@ -20,6 +20,8 @@ mod frontier;
 /// The adapters to the Vesper library `flux` (vesper/), where the Z-set
 /// kernels, the frontier, the accumulator and the CDC decoder run.
 mod port;
+#[cfg(test)]
+mod security_abba;
 mod zset;
 
 pub use circuit::{
