@@ -55,7 +55,14 @@ use @vesper/driver-front::{
     write_output,
 };
 use @vesper/driver-front::front::{source_has_pub_fn, source_names_tensor};
-use @vesper/driver-front::host::{HostSession, dh_close, dh_set_diagnostic_dawn};
+use @vesper/driver-front::host::{
+    HostSession,
+    dh_close,
+    dh_has_vsys,
+    dh_report_checked_package,
+    dh_set_diagnostic_dawn,
+};
+use @vesper/driver-front::load::source_os;
 use @vesper/driver-front::world::{
     function,
     function_count,
@@ -76,8 +83,11 @@ use @vesper/exe-builder::object::{
     object_from_request,
     parked_text,
 };
+use @vesper/export-build::foreign_inputs_with_discovery;
 use @vesper/lean-extract::{extract_checked_report, extract_text_bytes_from_lowering};
 use @vesper/run-input::JIT_ENTRY_ARGUMENTS;
+use @vesper/stage2::stage2_lower_dir_for_evaluation;
+use @vesper/stage2::loader::PackageGraph;
 use super::bpf::build_bpf;
 use super::build::{
     BuildUi,
@@ -396,11 +406,8 @@ fn build_checked(
 // module of a one-module package. A file that cannot be read or a scratch
 // directory that cannot be written ends the process as a failed print
 // does (`BUILD_IO_FAILED`).
-fn lib_checked(
-    inout s: HostSession,
-    in o: Options,
-    inout ui: BuildUi
-) -> i64 eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[CodegenProgress]] {
+fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
+    eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[CodegenProgress]] {
     let input = value(in o, slot_input());
     let scratch = scratch_directory();
     let status = handle Fail[IoError] in {
@@ -437,11 +444,8 @@ fn lib_checked(
 // module, then the Lean extraction in Vesper (@vesper/lean-extract). A module
 // the host does not lower is a not-yet; the extractor's refusals are its
 // own (a string `len`, a SIMD load, a `bit_xor` operator, ...).
-fn emit_lean_checked(
-    inout s: HostSession,
-    in o: Options,
-    in proofs: Slice[u8]
-) -> i64 eff [Ffi[StdFs]] {
+fn emit_lean_checked(inout s: HostSession, in o: Options, in proofs: Slice[u8]) -> i64
+    eff [Ffi[StdFs]] {
     let flags: [u8; 1] = [EMIT_LEAN_LOWER_INPUT];
     let r = step_with(inout s, step_emit_lean(), in flags[0..1]);
     if is_failure(r) {
@@ -486,14 +490,15 @@ fn checked_command(
     in proofs: Slice[u8],
     held: bool,
     inout ui: BuildUi,
-) -> i64 eff [
-    Ffi[StdFs],
-    NativeTerminal,
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[RunHost],
-    Ffi[CodegenProgress]
-] {
+) -> i64
+    eff [
+        Ffi[StdFs],
+        NativeTerminal,
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[RunHost],
+        Ffi[CodegenProgress]
+    ] {
     if o.command == cmd_build() {
         return build_checked(inout s, in o, in source, held, inout ui);
     }
@@ -569,9 +574,55 @@ fn checked_command(
     error(in BACKEND_NOT_YET.as_bytes())
 }
 
+// A retry requires a complete typed result. Report Stage 2 diagnostics on
+// failure, or preserve the initial decline if the compiler cannot answer.
+fn retry_package_check(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
+    // The compiler loader installs width intrinsics and sugar policy metadata
+    // absent from the driver's merged module. Load the whole package afresh.
+    let path = value(in o, slot_input());
+    let target = value(in o, slot_target());
+    let os = match source_os(has(in o, slot_target()), in target.as_slice()) {
+        Option::Some(name) => name,
+        Option::None => return pass_failed(in s, code),
+    };
+    let mut graph: Option[PackageGraph] = Option::None;
+    let sources = match foreign_inputs_with_discovery(
+        in path.as_slice(),
+        in os.as_slice(),
+        in target.as_slice(),
+        inout graph,
+    ) {
+        Option::Some(found) => found,
+        Option::None => return pass_failed(in s, code),
+    };
+    if dh_has_vsys(in s) && sources.is_empty() {
+        return pass_failed(in s, code);
+    }
+    let mut why = ChunkSeq::new[u8]();
+    let lowered = stage2_lower_dir_for_evaluation(
+        in path.as_slice(),
+        in os.as_slice(),
+        in sources,
+        in graph,
+        false,
+        inout why,
+    );
+    if !why.is_empty() {
+        return error(in why.as_slice());
+    }
+    if lowered.is_none() {
+        return pass_failed(in s, code);
+    }
+    if dh_report_checked_package(in s, in path.as_slice()) {
+        0
+    } else {
+        pass_failed(in s, code)
+    }
+}
+
 // The exit code of a compile command, through the front.
-pub fn front_command()
-    -> u64 eff [
+pub fn front_command() -> u64
+    eff [
         Ffi[StdFs],
         Ffi[StdEnv],
         Ffi[StdProcess],
@@ -623,6 +674,7 @@ pub fn front_command()
             }
             let code = match front {
                 FrontEnd::FrontDone(c) => c,
+                FrontEnd::FrontPackageCheck(c) => retry_package_check(in s, in o, c),
                 FrontEnd::FrontBpf(source) => {
                     build_progress(inout ui, Event::BuildVizCodegen);
                     park_build_frame(inout ui);
