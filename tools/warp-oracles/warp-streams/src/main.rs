@@ -43,6 +43,20 @@ const SF_HANDSHAKE_DONE: u64 = 10;
 const SF_NEW_CONNECTION_ID: u64 = 11;
 const SF_RETIRE_CONNECTION_ID: u64 = 12;
 const SF_NEW_TOKEN: u64 = 13;
+// The tags of a received frame in an `on_frame` row and its flag bits; the replay reads the same numbers.
+const PF_STREAM: u64 = 0;
+const PF_RESET_STREAM: u64 = 1;
+const PF_STOP_SENDING: u64 = 2;
+const PF_MAX_STREAM_DATA: u64 = 3;
+const PF_STREAM_DATA_BLOCKED: u64 = 4;
+const PF_MAX_DATA: u64 = 5;
+const PF_MAX_STREAMS: u64 = 6;
+const PF_DATA_BLOCKED: u64 = 7;
+const PF_STREAMS_BLOCKED: u64 = 8;
+const PF_CRYPTO: u64 = 9;
+const PF_HANDSHAKE_DONE: u64 = 10;
+const FLAG_FIN: u64 = 1;
+const FLAG_LENGTH: u64 = 2;
 // The numbers of the golden's serialization of an error, a state, a refused configuration or parameter change
 // and a polled event; the replay in tests/goldens/warp-streams reads the same numbers.
 const SE_UNKNOWN_STREAM: u64 = 0;
@@ -466,73 +480,90 @@ impl Rec {
                 let fin = self.rng.chance(12);
                 let has_length = !self.rng.chance(10);
                 (
-                    vec![0, id, offset, u64::from(fin) | (u64::from(has_length) << 1)],
+                    vec![
+                        PF_STREAM,
+                        id,
+                        offset,
+                        if fin { FLAG_FIN } else { 0 } | if has_length { FLAG_LENGTH } else { 0 },
+                    ],
                     self.rng.bytes(len),
                 )
             }
             45..=52 => (
-                vec![1, id, self.error_code(), self.rng.below(300)],
+                vec![PF_RESET_STREAM, id, self.error_code(), self.rng.below(300)],
                 Vec::new(),
             ),
-            53..=58 => (vec![2, id, self.error_code()], Vec::new()),
+            53..=58 => (vec![PF_STOP_SENDING, id, self.error_code()], Vec::new()),
             59..=68 => {
                 let k = self.known.get(&id).copied().unwrap_or_default();
-                (vec![3, id, k.credit + self.rng.below(200)], Vec::new())
+                (
+                    vec![PF_MAX_STREAM_DATA, id, k.credit + self.rng.below(200)],
+                    Vec::new(),
+                )
             }
-            69..=71 => (vec![4, id, self.rng.below(500)], Vec::new()),
+            69..=71 => (
+                vec![PF_STREAM_DATA_BLOCKED, id, self.rng.below(500)],
+                Vec::new(),
+            ),
             72..=79 => {
                 self.peer_data += self.rng.below(400);
-                (vec![5, self.peer_data], Vec::new())
+                (vec![PF_MAX_DATA, self.peer_data], Vec::new())
             }
             80..=86 => {
                 let uni = self.rng.below(2);
                 self.peer_streams[uni as usize] += self.rng.below(3);
-                (vec![6, uni, self.peer_streams[uni as usize]], Vec::new())
+                (
+                    vec![PF_MAX_STREAMS, uni, self.peer_streams[uni as usize]],
+                    Vec::new(),
+                )
             }
-            87..=89 => (vec![7, self.rng.below(900)], Vec::new()),
-            90..=92 => (vec![8, self.rng.below(2), self.rng.below(12)], Vec::new()),
-            93..=96 => (vec![9, self.rng.below(40)], {
+            87..=89 => (vec![PF_DATA_BLOCKED, self.rng.below(900)], Vec::new()),
+            90..=92 => (
+                vec![PF_STREAMS_BLOCKED, self.rng.below(2), self.rng.below(12)],
+                Vec::new(),
+            ),
+            93..=96 => (vec![PF_CRYPTO, self.rng.below(40)], {
                 let k = self.rng.pick(&[1usize, 9, 33]);
                 self.rng.bytes(k)
             }),
-            _ => (vec![10], Vec::new()),
+            _ => (vec![PF_HANDSHAKE_DONE], Vec::new()),
         };
         let frame = match words[0] {
-            0 => Frame::Stream(vesper_warp::frame::StreamFrame {
+            PF_STREAM => Frame::Stream(vesper_warp::frame::StreamFrame {
                 stream_id: words[1],
                 offset: words[2],
                 data: &data,
-                fin: words[3] & 1 != 0,
-                has_length: words[3] & 2 != 0,
+                fin: words[3] & FLAG_FIN != 0,
+                has_length: words[3] & FLAG_LENGTH != 0,
             }),
-            1 => Frame::ResetStream {
+            PF_RESET_STREAM => Frame::ResetStream {
                 stream_id: words[1],
                 error_code: words[2],
                 final_size: words[3],
             },
-            2 => Frame::StopSending {
+            PF_STOP_SENDING => Frame::StopSending {
                 stream_id: words[1],
                 error_code: words[2],
             },
-            3 => Frame::MaxStreamData {
+            PF_MAX_STREAM_DATA => Frame::MaxStreamData {
                 stream_id: words[1],
                 max: words[2],
             },
-            4 => Frame::StreamDataBlocked {
+            PF_STREAM_DATA_BLOCKED => Frame::StreamDataBlocked {
                 stream_id: words[1],
                 limit: words[2],
             },
-            5 => Frame::MaxData(words[1]),
-            6 => Frame::MaxStreams {
+            PF_MAX_DATA => Frame::MaxData(words[1]),
+            PF_MAX_STREAMS => Frame::MaxStreams {
                 uni: words[1] == 1,
                 max: words[2],
             },
-            7 => Frame::DataBlocked(words[1]),
-            8 => Frame::StreamsBlocked {
+            PF_DATA_BLOCKED => Frame::DataBlocked(words[1]),
+            PF_STREAMS_BLOCKED => Frame::StreamsBlocked {
                 uni: words[1] == 1,
                 limit: words[2],
             },
-            9 => Frame::Crypto {
+            PF_CRYPTO => Frame::Crypto {
                 offset: words[1],
                 data: &data,
             },
@@ -552,19 +583,19 @@ impl Rec {
     /// Remembers what an accepted frame told about a stream.
     fn learn(&mut self, words: &[u64], len: u64) {
         match words[0] {
-            0 => {
+            PF_STREAM => {
                 let id = words[1];
                 self.note(id);
                 let k = self.known.entry(id).or_default();
                 if words[2] == k.next_offset {
                     k.next_offset += len;
                 }
-                if words[3] & 1 != 0 {
+                if words[3] & FLAG_FIN != 0 {
                     k.fin_sent = true;
                 }
             }
-            1 | 2 | 4 => self.note(words[1]),
-            3 => {
+            PF_RESET_STREAM | PF_STOP_SENDING | PF_STREAM_DATA_BLOCKED => self.note(words[1]),
+            PF_MAX_STREAM_DATA => {
                 let id = words[1];
                 self.note(id);
                 let k = self.known.entry(id).or_default();
