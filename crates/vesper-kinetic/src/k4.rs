@@ -1,6 +1,7 @@
 //! Differential tests of the Vesper soft world (`vesper/src/soft_world.ves`)
 //! against the Rust `SoftWorld`. Every comparison must show 0 differences.
 
+use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES};
 use crate::port::{self, SoftFailure};
 use crate::soft::{SoftConfig, SoftConstraint, SoftError, SoftParticle, SoftWorld};
 
@@ -172,11 +173,11 @@ fn assert_same(rust: &mut SoftWorld, vesper: &mut Vs, why: &str) {
             "{why}: particle {i}"
         );
     }
-    let mut hash = [0u8; 64];
+    let mut hash = [0u8; BOTH_DIGESTS_BYTES];
     assert!(port::soft_world_hash_into(vesper, &mut hash));
     let want = rust.hash();
-    assert_eq!(hash[..32], want.sha256, "{why}: sha256");
-    assert_eq!(hash[32..], want.blake3, "{why}: blake3");
+    assert_eq!(hash[..BLAKE3_OFFSET], want.sha256, "{why}: sha256");
+    assert_eq!(hash[BLAKE3_OFFSET..], want.blake3, "{why}: blake3");
     assert_eq!(
         port::soft_world_volume(vesper).to_bits(),
         rust.volume().to_bits(),

@@ -14,8 +14,8 @@ const BODY_WORDS: usize = 10;
 const TILE_WORDS: usize = BODY_WORDS * TILE_WIDTH;
 // One digest, both digests (SHA-256 then BLAKE3) and where the second starts.
 const DIGEST_BYTES: usize = 32;
-const BOTH_DIGESTS_BYTES: usize = 2 * DIGEST_BYTES;
-const BLAKE3_OFFSET: usize = DIGEST_BYTES;
+pub(crate) const BOTH_DIGESTS_BYTES: usize = 2 * DIGEST_BYTES;
+pub(crate) const BLAKE3_OFFSET: usize = DIGEST_BYTES;
 const SEEDS: u64 = 24;
 
 struct Rng(u64);
