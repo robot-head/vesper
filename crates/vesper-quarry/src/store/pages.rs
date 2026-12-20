@@ -4408,3 +4408,6 @@ mod internal_differential {
         );
     }
 }
+
+#[cfg(test)]
+mod vesper_catalog_differential;

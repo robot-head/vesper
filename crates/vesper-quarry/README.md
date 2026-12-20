@@ -327,6 +327,13 @@ scans is run on both over a `SimDevice` by
 `src/store/log/vesper_differential.rs`, which requires equal results, log
 state, device state and log file bytes.
 
+`Meta` (the catalog: tables, columns, secondary indexes) and the free-space map
+page are `packages/vesper-quarry-catalog` (`@vesper/quarry-catalog`), with the
+catalog as parallel arrays and the tables and indexes iterated in name order.
+`src/store/pages/vesper_catalog_differential.rs` encodes and decodes generated
+catalogs, free sets and corrupted pages on both and requires equal page
+fingerprints, decoded values and error messages.
+
 ### Log format
 
 The log starts with two 32-byte header slots (`QRYWAL01`, generation, base LSN,
