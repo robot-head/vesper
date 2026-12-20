@@ -5,8 +5,8 @@ use crate::gjk::GjkError;
 use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES, Rng};
 use crate::port::{self, RigidFailure};
 use crate::rigid::{
-    ColliderShape, GroundPlane, RigidBody, RigidCollider, RigidConfig, RigidError, RigidMaterial,
-    RigidWorld,
+    ColliderShape, GroundPlane, JointDrive, JointKind, RigidBody, RigidCollider, RigidConfig,
+    RigidError, RigidJoint, RigidMaterial, RigidWorld,
 };
 
 type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
@@ -52,6 +52,26 @@ const COLLIDER_REASONS: [&str; 4] = [
     "box half extents must be positive",
     "capsule radius must be positive, half height >= 0",
 ];
+/// The `InvalidJoint` reasons by code (joint_setup.ves `JOINT_*`, from 1).
+const JOINT_REASONS: [&str; 16] = [
+    "joint names an unknown body",
+    "joint links a body to itself",
+    "joint links two static bodies",
+    "joint anchors must be finite",
+    "joint compliance must be finite and >= 0",
+    "too many joints",
+    "hinge axes must be finite and non-zero",
+    "hinge limits must satisfy -pi <= lo <= hi <= pi",
+    "prismatic axis must be finite and non-zero",
+    "prismatic limits must be finite with lo <= hi",
+    "no such joint",
+    "drives need a hinge or prismatic joint",
+    "drive target must be finite, compliance and damping >= 0, max_force > 0",
+    "joint friction needs a hinge or prismatic joint",
+    "joint friction must be finite and >= 0",
+    "unknown joint kind",
+];
+
 const BODY_FIELDS: [&str; 9] = [
     "position or velocity",
     "inv_mass",
@@ -78,6 +98,10 @@ fn rigid_error(e: RigidFailure) -> RigidError {
         RigidFailure::UnknownCollider { body, collider } => {
             RigidError::UnknownCollider { body, collider }
         }
+        RigidFailure::InvalidJoint { joint, reason } => RigidError::InvalidJoint {
+            joint,
+            reason: JOINT_REASONS[reason as usize - 1],
+        },
         other => panic!("unexpected failure {other:?}"),
     }
 }
@@ -204,6 +228,7 @@ fn assert_same(rust: &RigidWorld, vesper: &Vr, why: &str) {
         rust.angular_momentum().map(f64::to_bits),
         "{why}: angular momentum"
     );
+    assert_joints(rust, vesper, why);
     let want = rust.hash();
     let (sha, b3) = vesper_hashes(vesper);
     assert_eq!(sha, want.sha256, "{why}: sha256");
@@ -732,4 +757,477 @@ fn velocity_changes_and_failures_agree() {
     }
     assert!(port::rigid_world_apply_velocity_change(&mut vesper, 0, &[0; 5]).is_err());
     run_both(rust, vesper, STEP_TICKS, "after velocity changes");
+}
+
+/// Words of a joint as `rigid_world_add_joint` takes them (joint_setup.ves
+/// `JOINT_INPUT_WORDS`) and the offsets this test writes.
+const JOINT_INPUT_WORDS: usize = 21;
+const JOINT_IN_B: usize = 1;
+const JOINT_IN_KIND: usize = 2;
+const JOINT_IN_ANCHOR_A: usize = 3;
+const JOINT_IN_ANCHOR_B: usize = 6;
+const JOINT_IN_COMPLIANCE: usize = 9;
+const JOINT_IN_ANG_COMPLIANCE: usize = 10;
+const JOINT_IN_COLLIDE_CONNECTED: usize = 11;
+const JOINT_IN_AXIS_A: usize = 12;
+const JOINT_IN_AXIS_B: usize = 15;
+const JOINT_IN_HAS_LIMITS: usize = 18;
+const JOINT_IN_LO: usize = 19;
+const JOINT_IN_HI: usize = 20;
+const JOINT_KIND_BALL: u32 = 0;
+const JOINT_KIND_HINGE: u32 = 1;
+const JOINT_KIND_PRISMATIC: u32 = 2;
+/// The kind tag no joint has.
+const JOINT_KIND_UNKNOWN: u32 = 3;
+/// Words of a drive for `rigid_world_set_joint_drive`.
+const DRIVE_WORDS: usize = 5;
+const DRIVE_NONE: u32 = 0;
+const DRIVE_VELOCITY: u32 = 1;
+const DRIVE_POSITION: u32 = 2;
+/// The kind tag no drive has.
+const DRIVE_UNKNOWN: u32 = 3;
+const DRIVE_TARGET: usize = 1;
+const DRIVE_COMPLIANCE: usize = 2;
+const DRIVE_DAMPING: usize = 3;
+const DRIVE_MAX_FORCE: usize = 4;
+/// Words of `rigid_world_joint_state_into`: coordinate and rate.
+const JOINT_STATE_WORDS: usize = 2;
+/// Ticks of the joint scenes, and the bodies of the chain.
+const JOINT_TICKS: usize = 60;
+const CHAIN_BODIES: usize = 5;
+/// The joint index that does not exist.
+const NO_JOINT: usize = 99;
+
+fn vec_bits(v: [f32; 3]) -> [u32; 3] {
+    v.map(f32::to_bits)
+}
+
+fn joint_words(j: &RigidJoint) -> [u32; JOINT_INPUT_WORDS] {
+    let mut w = [0u32; JOINT_INPUT_WORDS];
+    w[0] = j.a;
+    w[JOINT_IN_B] = j.b.unwrap_or(NO_BODY);
+    w[JOINT_IN_ANCHOR_A..JOINT_IN_ANCHOR_A + VEC3_WORDS].copy_from_slice(&vec_bits(j.anchor_a));
+    w[JOINT_IN_ANCHOR_B..JOINT_IN_ANCHOR_B + VEC3_WORDS].copy_from_slice(&vec_bits(j.anchor_b));
+    w[JOINT_IN_COMPLIANCE] = j.compliance.to_bits();
+    w[JOINT_IN_ANG_COMPLIANCE] = j.angular_compliance.to_bits();
+    w[JOINT_IN_COLLIDE_CONNECTED] = u32::from(j.collide_connected);
+    let limits = match j.kind {
+        JointKind::Ball => {
+            w[JOINT_IN_KIND] = JOINT_KIND_BALL;
+            None
+        }
+        JointKind::Hinge {
+            axis_a,
+            axis_b,
+            limits,
+        } => {
+            w[JOINT_IN_KIND] = JOINT_KIND_HINGE;
+            w[JOINT_IN_AXIS_A..JOINT_IN_AXIS_A + VEC3_WORDS].copy_from_slice(&vec_bits(axis_a));
+            w[JOINT_IN_AXIS_B..JOINT_IN_AXIS_B + VEC3_WORDS].copy_from_slice(&vec_bits(axis_b));
+            limits
+        }
+        JointKind::Prismatic { axis_a, limits } => {
+            w[JOINT_IN_KIND] = JOINT_KIND_PRISMATIC;
+            w[JOINT_IN_AXIS_A..JOINT_IN_AXIS_A + VEC3_WORDS].copy_from_slice(&vec_bits(axis_a));
+            limits
+        }
+    };
+    if let Some([lo, hi]) = limits {
+        w[JOINT_IN_HAS_LIMITS] = 1;
+        w[JOINT_IN_LO] = lo.to_bits();
+        w[JOINT_IN_HI] = hi.to_bits();
+    }
+    w
+}
+
+fn drive_words(d: Option<JointDrive>) -> [u32; DRIVE_WORDS] {
+    let mut w = [0u32; DRIVE_WORDS];
+    match d {
+        None => w[0] = DRIVE_NONE,
+        Some(JointDrive::Velocity { target, max_force }) => {
+            w[0] = DRIVE_VELOCITY;
+            w[DRIVE_TARGET] = target.to_bits();
+            w[DRIVE_MAX_FORCE] = max_force.to_bits();
+        }
+        Some(JointDrive::Position {
+            target,
+            compliance,
+            damping,
+            max_force,
+        }) => {
+            w[0] = DRIVE_POSITION;
+            w[DRIVE_TARGET] = target.to_bits();
+            w[DRIVE_COMPLIANCE] = compliance.to_bits();
+            w[DRIVE_DAMPING] = damping.to_bits();
+            w[DRIVE_MAX_FORCE] = max_force.to_bits();
+        }
+    }
+    w
+}
+
+/// Adds `joint` to both worlds and checks that they answer alike.
+fn add_joint_both(rust: &mut RigidWorld, vesper: &mut Vr, joint: RigidJoint, why: &str) -> bool {
+    let r = rust.add_joint(joint);
+    let v = port::rigid_world_add_joint(vesper, &joint_words(&joint));
+    match (r, v) {
+        (Ok(i), Ok(())) => {
+            assert_eq!(i as u64 + 1, port::rigid_world_joint_count(vesper), "{why}");
+            true
+        }
+        (Err(r), Err(v)) => {
+            assert_eq!(r, rigid_error(v), "{why}");
+            false
+        }
+        (r, v) => panic!("{why}: {r:?} vs {v:?}"),
+    }
+}
+
+fn assert_joints(rust: &RigidWorld, vesper: &Vr, why: &str) {
+    assert_eq!(
+        port::rigid_world_joint_count(vesper),
+        rust.joint_count() as u64,
+        "{why}: joints"
+    );
+    for i in 0..rust.joint_count() {
+        assert_eq!(
+            port::rigid_world_joint_force(vesper, i as u64),
+            rust.joint_force(i).map(f32::to_bits),
+            "{why}: joint {i} force"
+        );
+        let mut state = [0u32; JOINT_STATE_WORDS];
+        let has = port::rigid_world_joint_state_into(vesper, i as u64, &mut state);
+        assert_eq!(has, rust.joint_coordinate(i).is_some(), "{why}: joint {i}");
+        if has {
+            assert_eq!(
+                state,
+                [
+                    rust.joint_coordinate(i).unwrap().to_bits(),
+                    rust.joint_rate(i).unwrap().to_bits()
+                ],
+                "{why}: joint {i} coordinate and rate"
+            );
+        }
+    }
+    let past = rust.joint_count() as u64;
+    assert!(!port::rigid_world_joint_state_into(
+        vesper,
+        past,
+        &mut [0; JOINT_STATE_WORDS]
+    ));
+    assert_eq!(port::rigid_world_joint_force(vesper, past), None);
+}
+
+/// A static anchor and a chain of dynamic bodies hanging from it, joined by
+/// every kind.
+fn chain_bodies(rng: &mut Rng) -> Vec<RigidBody> {
+    (0..CHAIN_BODIES)
+        .map(|i| {
+            let mut b = RigidBody::new(
+                [1.2 * i as f32, 4.0, 0.0],
+                if i == 0 { 0.0 } else { 1.0 },
+                [1.0, 1.0, 1.0],
+                (i % 2) as u32,
+            );
+            b.layer_mask = 1;
+            b.orientation = quaternion(rng);
+            b.ang_vel = [rng.small(1), rng.small(1), rng.small(1)];
+            b
+        })
+        .collect()
+}
+
+fn chain_joints() -> Vec<RigidJoint> {
+    let hinge = |a, b, limits| RigidJoint {
+        a,
+        b,
+        anchor_a: [0.6, 0.0, 0.0],
+        anchor_b: [-0.6, 0.0, 0.0],
+        kind: JointKind::Hinge {
+            axis_a: [0.0, 0.0, 2.0],
+            axis_b: [0.0, 0.0, 1.0],
+            limits,
+        },
+        compliance: 0.0,
+        angular_compliance: 0.0,
+        collide_connected: false,
+    };
+    let mut ball = RigidJoint::ball(1, Some(2), [0.6, 0.0, 0.0], [-0.6, 0.0, 0.0]);
+    ball.compliance = 1.0e-4;
+    ball.angular_compliance = 1.0e-3;
+    let prismatic = RigidJoint {
+        a: 2,
+        b: Some(3),
+        anchor_a: [0.6, 0.0, 0.0],
+        anchor_b: [-0.6, 0.0, 0.0],
+        kind: JointKind::Prismatic {
+            axis_a: [1.0, 0.0, 0.0],
+            limits: Some([-0.25, 0.5]),
+        },
+        compliance: 0.0,
+        angular_compliance: 0.0,
+        collide_connected: true,
+    };
+    let mut world_hinge = hinge(4, None, None);
+    world_hinge.anchor_b = [4.8, 4.0, 0.0];
+    vec![
+        hinge(0, Some(1), Some([-0.5, 0.75])),
+        ball,
+        prismatic,
+        world_hinge,
+    ]
+}
+
+fn chain_worlds(seed: u64) -> (RigidWorld, Vr) {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let bodies = chain_bodies(&mut rng);
+    let (mut rust, mut vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+    for (k, joint) in chain_joints().into_iter().enumerate() {
+        assert!(add_joint_both(
+            &mut rust,
+            &mut vesper,
+            joint,
+            &format!("seed {seed} joint {k}")
+        ));
+    }
+    (rust, vesper)
+}
+
+#[test]
+fn joint_chains_step_identically() {
+    for seed in 0..SEEDS {
+        let (rust, vesper) = chain_worlds(seed);
+        assert_joints(&rust, &vesper, "before");
+        let (rust, failed) = run_both(rust, vesper, JOINT_TICKS, &format!("chain {seed}"));
+        assert_eq!(failed, None, "chain {seed}");
+        assert!(rust.joint_force(0).unwrap() != 0.0, "chain {seed}");
+    }
+}
+
+#[test]
+fn joint_drives_and_friction_agree() {
+    let drives = [
+        Some(JointDrive::Velocity {
+            target: 2.0,
+            max_force: 30.0,
+        }),
+        Some(JointDrive::Position {
+            target: 0.5,
+            compliance: 1.0e-3,
+            damping: 0.5,
+            max_force: 80.0,
+        }),
+        None,
+        Some(JointDrive::Position {
+            target: -0.25,
+            compliance: 0.0,
+            damping: 0.0,
+            max_force: 10.0,
+        }),
+    ];
+    for seed in 0..SEEDS {
+        let (mut rust, mut vesper) = chain_worlds(seed);
+        // Joint 1 is a ball: only the hinges and the prismatic joint take drives.
+        for (i, joint) in [0usize, 2, 3].into_iter().enumerate() {
+            let d = drives[(seed as usize + i) % drives.len()];
+            let r = rust.set_joint_drive(joint, d);
+            let v = port::rigid_world_set_joint_drive(&mut vesper, joint as u64, &drive_words(d));
+            assert_eq!(r, v.map_err(rigid_error), "seed {seed} drive {joint}");
+            let friction = [0.0, 0.5, 2.0][(seed as usize + i) % 3];
+            assert_eq!(
+                rust.set_joint_friction(joint, friction),
+                port::rigid_world_set_joint_friction(&mut vesper, joint as u64, friction.to_bits())
+                    .map_err(rigid_error),
+                "seed {seed} friction {joint}"
+            );
+        }
+        // Clearing a drive and a zero friction are fine on the ball joint.
+        let ball_drive = port::rigid_world_set_joint_drive(&mut vesper, 1, &drive_words(None));
+        assert_eq!(
+            rust.set_joint_drive(1, None),
+            ball_drive.map_err(rigid_error)
+        );
+        let ball_friction = port::rigid_world_set_joint_friction(&mut vesper, 1, 0.0f32.to_bits());
+        assert_eq!(
+            rust.set_joint_friction(1, 0.0),
+            ball_friction.map_err(rigid_error)
+        );
+        let (_, failed) = run_both(rust, vesper, JOINT_TICKS, &format!("drives {seed}"));
+        assert_eq!(failed, None, "drives {seed}");
+    }
+}
+
+#[test]
+fn joint_failures_agree() {
+    let (mut rust, mut vesper) = chain_worlds(1);
+    let base = chain_joints()[0];
+    let nan = f32::NAN;
+    let hinge = |axis_a, axis_b, limits| RigidJoint {
+        kind: JointKind::Hinge {
+            axis_a,
+            axis_b,
+            limits,
+        },
+        ..base
+    };
+    let prismatic = |axis_a, limits| RigidJoint {
+        kind: JointKind::Prismatic { axis_a, limits },
+        ..base
+    };
+    let z = [0.0, 0.0, 1.0];
+    let x = [1.0, 0.0, 0.0];
+    let bad_joints: Vec<(&str, RigidJoint)> = vec![
+        (
+            "unknown a",
+            RigidJoint {
+                a: CHAIN_BODIES as u32,
+                ..base
+            },
+        ),
+        (
+            "unknown b",
+            RigidJoint {
+                b: Some(CHAIN_BODIES as u32),
+                ..base
+            },
+        ),
+        (
+            "self link",
+            RigidJoint {
+                a: 1,
+                b: Some(1),
+                ..base
+            },
+        ),
+        (
+            "both static",
+            RigidJoint {
+                a: 0,
+                b: None,
+                ..base
+            },
+        ),
+        (
+            "anchor a",
+            RigidJoint {
+                anchor_a: [nan, 0.0, 0.0],
+                ..base
+            },
+        ),
+        (
+            "anchor b",
+            RigidJoint {
+                anchor_b: [0.0, f32::INFINITY, 0.0],
+                ..base
+            },
+        ),
+        (
+            "negative compliance",
+            RigidJoint {
+                compliance: -1.0,
+                ..base
+            },
+        ),
+        (
+            "nan angular compliance",
+            RigidJoint {
+                angular_compliance: nan,
+                ..base
+            },
+        ),
+        ("zero hinge axis", hinge([0.0; 3], z, None)),
+        ("nan hinge axis", hinge(z, [nan, 0.0, 1.0], None)),
+        ("hinge limits out of range", hinge(z, z, Some([-4.0, 1.0]))),
+        ("hinge limits reversed", hinge(z, z, Some([1.0, 0.0]))),
+        ("prismatic axis", prismatic([0.0; 3], None)),
+        ("prismatic limits", prismatic(x, Some([1.0, -1.0]))),
+        (
+            "prismatic infinite limit",
+            prismatic(x, Some([0.0, f32::INFINITY])),
+        ),
+    ];
+    for (why, joint) in bad_joints {
+        assert!(!add_joint_both(&mut rust, &mut vesper, joint, why), "{why}");
+        assert_joints(&rust, &vesper, why);
+    }
+    // An unknown kind tag is not a Rust value: the Vesper side refuses it.
+    let mut words = joint_words(&base);
+    words[JOINT_IN_KIND] = JOINT_KIND_UNKNOWN;
+    assert!(port::rigid_world_add_joint(&mut vesper, &words).is_err());
+    assert!(port::rigid_world_add_joint(&mut vesper, &words[1..]).is_err());
+
+    let position = |target, compliance, damping, max_force| {
+        Some(JointDrive::Position {
+            target,
+            compliance,
+            damping,
+            max_force,
+        })
+    };
+    let velocity = |target, max_force| Some(JointDrive::Velocity { target, max_force });
+    let drives = [
+        (NO_JOINT, None),
+        (1, velocity(1.0, 1.0)),
+        (0, velocity(nan, 1.0)),
+        (0, velocity(1.0, 0.0)),
+        (0, velocity(1.0, nan)),
+        (0, position(0.0, -1.0, 0.0, 1.0)),
+        (0, position(0.0, 0.0, f32::INFINITY, 1.0)),
+        (2, position(0.0, nan, 0.0, 1.0)),
+        (2, position(0.0, 0.0, 0.0, f32::INFINITY)),
+    ];
+    for (i, d) in drives {
+        let r = rust.set_joint_drive(i, d);
+        let v = port::rigid_world_set_joint_drive(&mut vesper, i as u64, &drive_words(d));
+        assert_eq!(r, v.map_err(rigid_error), "drive {i} {d:?}");
+    }
+    let mut unknown = drive_words(None);
+    unknown[0] = DRIVE_UNKNOWN;
+    assert!(port::rigid_world_set_joint_drive(&mut vesper, 0, &unknown).is_err());
+    assert!(port::rigid_world_set_joint_drive(&mut vesper, 0, &unknown[1..]).is_err());
+
+    for (i, friction) in [
+        (NO_JOINT, 1.0),
+        (1, 1.0),
+        (0, -1.0),
+        (0, nan),
+        (2, f32::INFINITY),
+    ] {
+        assert_eq!(
+            rust.set_joint_friction(i, friction),
+            port::rigid_world_set_joint_friction(&mut vesper, i as u64, friction.to_bits())
+                .map_err(rigid_error),
+            "friction {i} {friction}"
+        );
+    }
+    assert_joints(&rust, &vesper, "after the failures");
+    let (_, failed) = run_both(rust, vesper, JOINT_TICKS, "after joint failures");
+    assert_eq!(failed, None);
+}
+
+#[test]
+fn connected_bodies_do_not_collide_unless_asked() {
+    // Two overlapping boxes: joined without collisions they make no
+    // manifold between them; joined with collisions they do.
+    for collide_connected in [false, true] {
+        let bodies = vec![
+            RigidBody::new([0.0, 3.0, 0.0], 1.0, [1.0; 3], 1),
+            RigidBody::new([0.5, 3.0, 0.0], 1.0, [1.0; 3], 1),
+        ];
+        let config = RigidConfig {
+            ground: None,
+            ..base_config()
+        };
+        let (mut rust, mut vesper) = construct(config, &bodies, &colliders()).unwrap();
+        let mut joint = RigidJoint::ball(0, Some(1), [0.25, 0.0, 0.0], [-0.25, 0.0, 0.0]);
+        joint.collide_connected = collide_connected;
+        assert!(add_joint_both(&mut rust, &mut vesper, joint, "pair"));
+        let (rust, failed) = run_both(
+            rust,
+            vesper,
+            STEP_TICKS,
+            &format!("pair {collide_connected}"),
+        );
+        assert_eq!(failed, None);
+        assert_eq!(!rust.manifolds().is_empty(), collide_connected);
+    }
 }
