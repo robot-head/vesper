@@ -64,7 +64,7 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
-use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::{Args, cmd_check, cmd_jit, exclusive, parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
@@ -99,7 +99,12 @@ use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_DECLINED, RUN_OK};
-use @vesper/run-input::{lowered_entry_error, run_checked, run_checked_observed};
+use @vesper/run-input::{
+    lowered_entry_error,
+    lowered_jit_entry_error,
+    run_checked,
+    run_checked_observed,
+};
 use self::check::{CH_LF, report_text};
 use self::front::{
     expanded_source,
@@ -147,6 +152,8 @@ const WHY_RUN_PURE_NO_WORLD: Str = "run: a pure run has no world";
 const WHY_RUN_INPUT_NOT_PRODUCED: Str = "run: the lowering input was not produced";
 const WHY_RUN_SOURCE_MATCHES: Str = "run: the source matches could not be expanded";
 const WHY_RUN_LOWER_SKIPPED: Str = "run: a function was skipped by the lowering or the IR optimizer declined";
+// Source JIT execution ignores the evaluator's --fuel option.
+const GENERATOR_JIT_FUEL: u64 = 18446744073709551615;
 const WHY_RUN_ENTRY_NOT_UTF8: Str = "run: the entry name is not UTF-8";
 const WHY_PACKAGE_TESTS_INCLUDED: Str = "package check: tests are included";
 const WHY_PACKAGE_TEXT_NOT_UTF8: Str = "package check: the joined source is not UTF-8";
@@ -1233,8 +1240,7 @@ pub fn dh_interface_projections(
 fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
     let mut publics: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..parsed.m_public.len() {
-        let (from, to) = parsed
-            .names
+        let (from, to) = parsed.names
             .span(symbol_from_id(parsed.m_public.try_get(i).unwrap_or(none())));
         for k in from..to {
             publics.push(parsed.names.text_byte(k).unwrap_or(0));
@@ -1358,12 +1364,8 @@ fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, 
     Option::Some((resolved.text, resolved.module, run))
 }
 
-fn run_program_with(
-    inout s: HostSession,
-    print: bool,
-    pure: bool,
-    observe: bool
-) -> i64 eff [Ffi[StdFs]] {
+fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
+    eff [Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
     } else {
@@ -1390,6 +1392,9 @@ fn run_program_with(
     };
     // The collected world gives the entry's error; a module it declines (an
     // unused trait, say) gives it from the lowering below.
+    // Generator frames are absent from the declaration collector. Check
+    // source JIT entries against the lowered functions instead.
+    let generator_jit = s.command == cmd_jit() && has_generator(in parsed);
     let mut entry_checked = false;
     match decls_bytes_of(in text.as_str(), sink parsed) {
         Option::Some(d) => {
@@ -1398,12 +1403,12 @@ fn run_program_with(
                 return declined(inout s, WHY_RUN_PURE_EFFECTS);
             }
             let message = run_entry_error(in w, in s.entry.as_slice());
-            if !message.is_empty() {
+            if !generator_jit && !message.is_empty() {
                 s.text.clear();
                 s.text.extend(in message.as_bytes());
                 return PASS_FAILED;
             }
-            entry_checked = true;
+            entry_checked = !generator_jit;
         },
         Option::None => {
             if pure {
@@ -1433,7 +1438,11 @@ fn run_program_with(
         Option::None => return declined(inout s, WHY_RUN_ENTRY_NOT_UTF8),
     };
     if !entry_checked {
-        let message = lowered_entry_error(in l, in entry.as_str());
+        let message = if generator_jit {
+            lowered_jit_entry_error(in l, in entry.as_str())
+        } else {
+            lowered_entry_error(in l, in entry.as_str())
+        };
         if !message.is_empty() {
             s.text.clear();
             s.text.extend(in message.as_bytes());
@@ -1447,18 +1456,19 @@ fn run_program_with(
         s.observed_truncated = answer.truncated;
         return finish_run(inout s, print, answer.status, in answer.message.as_slice());
     }
-    let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), s.fuel);
+    let fuel = if generator_jit {
+        GENERATOR_JIT_FUEL
+    } else {
+        s.fuel
+    };
+    let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), fuel);
     finish_run(inout s, print, answer.status, in answer.message.as_slice())
 }
 
 // The session's answer of a finished evaluation: its value's text (printed
 // when `print`), or its error or decline as the pass's failure.
-fn finish_run(
-    inout s: HostSession,
-    print: bool,
-    status: u64,
-    in message: Slice[u8]
-) -> i64 eff [Ffi[StdFs]] {
+fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[u8]) -> i64
+    eff [Ffi[StdFs]] {
     if status == RUN_OK {
         if !print {
             s.text.clear();
@@ -2434,9 +2444,7 @@ fn check_joined_package(
 
 const NO_HEAP_MARK: u64 = 0;
 
-pub fn dh_heap_mark() -> u64 {
-    stage2_heap_mark()
-}
+pub fn dh_heap_mark() -> u64 { stage2_heap_mark() }
 
 pub fn dh_heap_reset(mark: u64) {
     if mark != NO_HEAP_MARK {
@@ -3371,9 +3379,7 @@ impl HostSession {
 }
 
 // The driver parses a standalone source itself.
-pub fn dh_front_begin() -> u32 {
-    FRONT_IN_DRIVER
-}
+pub fn dh_front_begin() -> u32 { FRONT_IN_DRIVER }
 
 // `text` on stdout as the command's output: `PASS_DONE`, or `PASS_FAILED` with
 // the write error (`No space left on device (os error 28)`) as the session's
