@@ -266,18 +266,7 @@ impl LogRecord {
             DECODE_TOO_LONG => return Err(corrupt("log byte string too long")),
             _ => return Err(corrupt("truncated log record")),
         }
-        let [
-            tag,
-            txn,
-            prev,
-            page,
-            undo_next,
-            slot,
-            b1_off,
-            b1_len,
-            b2_off,
-            b2_len,
-        ] = meta;
+        let [tag, txn, prev, page, undo_next, slot, b1_off, b1_len, b2_off, b2_len] = meta;
         let b1 = payload[b1_off as usize..(b1_off + b1_len) as usize].to_vec();
         match tag {
             TAG_PAGE_IMAGE => Ok(Self::PageImage { page, bytes: b1 }),

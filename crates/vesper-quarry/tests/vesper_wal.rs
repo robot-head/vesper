@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_quarry::device::{Device, FileId, FsDevice};
 use vesper_quarry::page::crc32c;
-use vesper_quarry::wal::{LogRecord, Scan, TailDefect, Wal, scan};
+use vesper_quarry::wal::{scan, LogRecord, Scan, TailDefect, Wal};
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const PROBE: &str = "packages/vesper-quarry-wal-probe";

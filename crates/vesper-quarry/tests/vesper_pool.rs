@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vesper_quarry::page::{PAGE_SIZE, SlottedPage};
+use vesper_quarry::page::{SlottedPage, PAGE_SIZE};
 use vesper_quarry::pool::{BufferPool, ExclusivePin, PageImage, PoolLimits, SharedPin};
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
