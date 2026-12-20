@@ -1,9 +1,58 @@
 //! Contact gradients for rigid boxes, capsules (any orientation) and convex
 //! hulls, checked against central finite differences.
 
+use std::cell::RefCell;
+
 use vesper_kinetic::rigid_diff::{
-    DiffRigidBody, DiffRigidScene, DiffRigidState, DiffShape, RigidDiffError, gradients, simulate,
+    DiffRigidBody, DiffRigidScene, DiffRigidState, DiffShape, RigidDiffError, RigidGradients,
+    gradients as port_gradients, simulate as port_simulate,
 };
+
+/// The first `simulate` and `gradients` answer of every test, as the Rust
+/// model returned them (`test kind Debug`, one per line).
+const RECORDED: &str = include_str!("data/diff_rigid.golden");
+
+thread_local!(static ANSWERED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
+
+/// Compares the first answer of `kind` in this test with the recorded one.
+fn replay(kind: &'static str, got: &str) {
+    let first = ANSWERED.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let first = !seen.contains(&kind);
+        if first {
+            seen.push(kind);
+        }
+        first
+    });
+    if !first {
+        return;
+    }
+    let name = std::thread::current()
+        .name()
+        .unwrap_or_default()
+        .to_string();
+    let prefix = format!("{name} {kind} ");
+    let want = RECORDED
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no recorded {kind} answer for {name}"));
+    assert_eq!(got, want, "{name}: {kind} differs from the recorded answer");
+}
+
+fn simulate(scene: &DiffRigidScene) -> Result<Vec<DiffRigidState>, RigidDiffError> {
+    let got = port_simulate(scene);
+    replay("simulate", &format!("{got:?}"));
+    got
+}
+
+fn gradients(
+    scene: &DiffRigidScene,
+    seeds: &[DiffRigidState],
+) -> Result<RigidGradients, RigidDiffError> {
+    let got = port_gradients(scene, seeds);
+    replay("gradients", &format!("{got:?}"));
+    got
+}
 
 fn quat(axis: [f64; 3], angle: f64) -> [f64; 4] {
     let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
