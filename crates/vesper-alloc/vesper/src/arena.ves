@@ -1,0 +1,207 @@
+// Pure-logic validation and layout math for VirtualArena
+// (crates/vesper-alloc/src/virtual_arena.rs) and RegionFlatTable
+// (crates/vesper-alloc/src/region/flat.rs).
+
+pub const VIRTUAL_PAGE: u64 = 4096;
+pub const VIRTUAL_MAX_ALLOCATIONS: u64 = 4294967295;
+
+pub const VA_INIT_OK: u32 = 0;
+pub const VA_INIT_ZERO_RESERVE: u32 = 1;
+pub const VA_INIT_BAD_MAX_ALLOCS: u32 = 2;
+pub const VA_INIT_SIZE_OVERFLOW: u32 = 3;
+
+pub const VA_ALLOC_OK: u32 = 0;
+pub const VA_ALLOC_INVALID_ALIGN: u32 = 1;
+pub const VA_ALLOC_TOO_MANY_ALLOCS: u32 = 2;
+pub const VA_ALLOC_SIZE_OVERFLOW: u32 = 3;
+pub const VA_ALLOC_EXHAUSTED: u32 = 4;
+
+pub const FLAT_LIVE_PER_GROUP: u64 = 14;
+pub const FLAT_MAX_GROUP_BYTES: u64 = 65536;
+const FLAT_TAG_SHIFT: u64 = 57;
+const U64_MAX: u64 = 18446744073709551615;
+const HIGH_BIT_U64: u64 = 9223372036854775808;
+
+/// Outcome of validating a `VirtualArenaConfig`.
+pub copy struct VirtualArenaInit {
+    status: u32,
+    reserved: u64,
+}
+
+/// Outcome of planning a `VirtualArena::alloc_bytes` request.
+pub copy struct VirtualAllocPlan {
+    status: u32,
+    start: u64,
+    end: u64,
+    available: u64,
+}
+
+/// Outcome of computing the group count for a `RegionFlatTable`.
+pub copy struct FlatGroupsPlan {
+    ok: bool,
+    groups: u64,
+    max_entries: u64,
+}
+
+fn is_power_of_two_u64(x: u64) -> bool {
+    x != 0 && (x & (x -% 1)) == 0
+}
+
+fn next_multiple_pow2(value: u64, align: u64) -> Option[u64] {
+    let mask = align -% 1;
+    if value > U64_MAX -% mask {
+        return Option::None;
+    }
+    Option::Some((value +% mask) & (mask ^ U64_MAX))
+}
+
+fn next_power_of_two_u64(x: u64) -> u64 {
+    if x <= 1 {
+        return 1;
+    }
+    if x > HIGH_BIT_U64 {
+        return 0;
+    }
+    let mut p: u64 = 1;
+    while p < x {
+        p = p +% p;
+    }
+    p
+}
+
+/// Validates `VirtualArenaConfig` and returns the page-rounded reservation size.
+pub fn virtual_arena_config_validate(
+    reserve_bytes: u64,
+    max_allocations: u64,
+    isize_max: u64,
+) -> VirtualArenaInit {
+    if reserve_bytes == 0 {
+        return VirtualArenaInit {
+            status: VA_INIT_ZERO_RESERVE,
+            reserved: 0,
+        };
+    }
+    if max_allocations == 0 || max_allocations > VIRTUAL_MAX_ALLOCATIONS {
+        return VirtualArenaInit {
+            status: VA_INIT_BAD_MAX_ALLOCS,
+            reserved: 0,
+        };
+    }
+    let reserved = match next_multiple_pow2(reserve_bytes, VIRTUAL_PAGE) {
+        Option::Some(n) if n <= isize_max => n,
+        _ => {
+            return VirtualArenaInit {
+                status: VA_INIT_SIZE_OVERFLOW,
+                reserved: 0,
+            };
+        },
+    };
+    VirtualArenaInit {
+        status: VA_INIT_OK,
+        reserved,
+    }
+}
+
+/// Checks alignment, allocation cap, overflow, and remaining space for
+/// `VirtualArena::alloc_bytes`.
+pub fn virtual_arena_plan_alloc(
+    cursor: u64,
+    reserved: u64,
+    len: u64,
+    align: u64,
+    alloc_count: u64,
+    max_allocations: u64,
+) -> VirtualAllocPlan {
+    if !is_power_of_two_u64(align) || align > VIRTUAL_PAGE {
+        return VirtualAllocPlan {
+            status: VA_ALLOC_INVALID_ALIGN,
+            start: 0,
+            end: 0,
+            available: 0,
+        };
+    }
+    if alloc_count >= max_allocations {
+        return VirtualAllocPlan {
+            status: VA_ALLOC_TOO_MANY_ALLOCS,
+            start: 0,
+            end: 0,
+            available: 0,
+        };
+    }
+    let start = match next_multiple_pow2(cursor, align) {
+        Option::Some(s) => s,
+        Option::None => {
+            return VirtualAllocPlan {
+                status: VA_ALLOC_SIZE_OVERFLOW,
+                start: 0,
+                end: 0,
+                available: 0,
+            };
+        },
+    };
+    if len > U64_MAX -% start {
+        return VirtualAllocPlan {
+            status: VA_ALLOC_SIZE_OVERFLOW,
+            start: 0,
+            end: 0,
+            available: 0,
+        };
+    }
+    let end = start +% len;
+    if end > reserved {
+        let available = if reserved > start {
+            reserved -% start
+        } else {
+            0
+        };
+        return VirtualAllocPlan {
+            status: VA_ALLOC_EXHAUSTED,
+            start,
+            end,
+            available,
+        };
+    }
+    VirtualAllocPlan {
+        status: VA_ALLOC_OK,
+        start,
+        end,
+        available: reserved -% start,
+    }
+}
+
+/// Extracts the 7-bit control tag from a 64-bit hash (`flat::tag`).
+pub fn flat_tag(hash: u64) -> u8 {
+    wrapping_u8(hash >> FLAT_TAG_SHIFT)
+}
+
+/// Computes the power-of-two group count needed for `entries` (`flat::groups_for`).
+pub fn flat_groups_for(entries: u64, max_groups: u64) -> FlatGroupsPlan {
+    let max_entries = FLAT_LIVE_PER_GROUP *% max_groups;
+    if entries > max_entries {
+        return FlatGroupsPlan {
+            ok: false,
+            groups: 0,
+            max_entries,
+        };
+    }
+    let rem = entries % FLAT_LIVE_PER_GROUP;
+    let base = (entries / FLAT_LIVE_PER_GROUP) +% (if rem != 0 { 1 } else { 0 });
+    let need = if base == 0 { 1 } else { base };
+    FlatGroupsPlan {
+        ok: true,
+        groups: next_power_of_two_u64(need),
+        max_entries,
+    }
+}
+
+/// Validates that a `RegionFlatTable` group size and alignment are supported.
+pub fn flat_layout_valid(group_bytes: u64, group_align: u64, isize_max: u64) -> bool {
+    if group_bytes == 0 || group_bytes > FLAT_MAX_GROUP_BYTES {
+        return false;
+    }
+    if !is_power_of_two_u64(group_align) {
+        return false;
+    }
+    let mask = group_align -% 1;
+    mask <= isize_max && group_bytes <= isize_max -% mask
+}

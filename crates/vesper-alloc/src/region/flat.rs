@@ -3,6 +3,7 @@
 
 use super::{Region, RegionId, RegionVec};
 use crate::{AllocError, ChunkBacking, HandleError, OwnerError, RegionError};
+#[cfg(test)]
 use std::alloc::Layout;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
@@ -253,6 +254,11 @@ fn hash_key<K: Hash>(key: &K) -> u64 {
 }
 
 fn tag(hash: u64) -> u8 {
+    crate::port_binding::flat_tag(hash)
+}
+
+#[cfg(test)]
+fn tag_reference(hash: u64) -> u8 {
     (hash >> 57) as u8
 }
 
@@ -296,6 +302,18 @@ fn vacancy<K, V>(groups: &[Group<K, V>], hash: u64) -> Slot {
 }
 
 fn groups_for(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
+    let plan = crate::port_binding::flat_groups_for(entries as u64, max_groups as u64);
+    if !plan.ok {
+        return Err(FlatError::CapacityLimit {
+            requested: entries,
+            max: plan.max_entries as usize,
+        });
+    }
+    Ok(plan.groups as usize)
+}
+
+#[cfg(test)]
+fn groups_for_reference(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
     let max = LIVE_PER_GROUP * max_groups;
     if entries > max {
         return Err(FlatError::CapacityLimit {
@@ -310,6 +328,18 @@ fn groups_for(entries: usize, max_groups: usize) -> Result<usize, FlatError> {
 }
 
 fn validate_layout<K, V>() -> Result<(), FlatError> {
+    if !crate::port_binding::flat_layout_valid(
+        size_of::<Group<K, V>>() as u64,
+        align_of::<Group<K, V>>() as u64,
+        isize::MAX as u64,
+    ) {
+        return Err(FlatError::UnsupportedEntryLayout);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_layout_reference<K, V>() -> Result<(), FlatError> {
     let bytes = size_of::<Group<K, V>>();
     if bytes == 0
         || bytes > HARD_MAX_FLAT_GROUP_BYTES
@@ -668,5 +698,55 @@ impl<R: ChunkBacking> Region<R> {
             },
             error: error.error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_flat_helpers_match_reference() {
+        for h in [
+            0u64,
+            1,
+            1 << 56,
+            1 << 57,
+            0x7f << 57,
+            0xfe00_0000_0000_0000,
+            u64::MAX,
+            0x0123_4567_89ab_cdef,
+        ] {
+            assert_eq!(tag(h), tag_reference(h), "hash {h:#x}");
+        }
+
+        for max_groups in [1usize, 2, 16, 1024, HARD_MAX_FLAT_GROUPS] {
+            for entries in [
+                0usize,
+                1,
+                13,
+                14,
+                15,
+                28,
+                29,
+                max_groups * LIVE_PER_GROUP,
+                max_groups * LIVE_PER_GROUP + 1,
+            ] {
+                assert_eq!(
+                    groups_for(entries, max_groups),
+                    groups_for_reference(entries, max_groups),
+                    "entries={entries} max_groups={max_groups}"
+                );
+            }
+        }
+
+        assert_eq!(
+            validate_layout::<u64, u64>(),
+            validate_layout_reference::<u64, u64>()
+        );
+        assert_eq!(
+            validate_layout::<u8, [u8; 4096]>(),
+            validate_layout_reference::<u8, [u8; 4096]>()
+        );
     }
 }
