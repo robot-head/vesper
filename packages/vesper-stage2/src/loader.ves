@@ -3,6 +3,13 @@
 // `@vesper/check-names-packages::assembly_begin`.
 
 use @vesper/ast::lower::lower_source;
+use @vesper/check-collect::{
+    CoreTraitScope,
+    bind_core_traits,
+    bound_core_bytes,
+    core_trait_scope,
+    core_trait_suffix,
+};
 use @vesper/check-collect::floats::{float_defined_mask, float_source_masks, float_uses_mask};
 use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
@@ -111,7 +118,14 @@ pub fn lint_derived_source(in source: Slice[u8], in compiled: Slice[u8]) -> bool
     }
     let mut extra = ChunkSeq::new[u8]();
     append_derived(in source, inout extra);
-    !extra.is_empty() && compiled[(source.len() +% 1)..compiled.len()].eq(in extra.as_slice())
+    if extra.is_empty() {
+        return false;
+    }
+    let mut scope = core_trait_scope();
+    let _ = builtin_trait_use(in source, inout scope);
+    scope.suffix = core_trait_suffix(in source, 0);
+    let bound = bound_core_bytes(in extra.as_slice(), scope);
+    compiled[(source.len() +% 1)..compiled.len()].eq(in bound.as_slice())
 }
 
 fn put_str(inout o: ChunkSeq[u8], in s: Slice[u8]) {
@@ -1101,8 +1115,11 @@ fn resolved_deps(in base: Slice[u8], in deps: Slice[DepSpec]) -> ChunkSeq[DepSpe
 // Appends to `deps` the dependencies a root package's override directory
 // for package `name` adds (`stage2-override/<name>/Loom.toml`, read only by
 // Stage 2): the packages its override modules use.
-fn override_deps(in pkgs: Slice[PkgNode], in name: Slice[u8], inout deps: ChunkSeq[DepSpec])
-    eff [Ffi[StdFs]] {
+fn override_deps(
+    in pkgs: Slice[PkgNode],
+    in name: Slice[u8],
+    inout deps: ChunkSeq[DepSpec]
+) eff [Ffi[StdFs]] {
     let root = match pkgs.try_get(0) {
         Option::Some(p) => {
             let mut d = ChunkSeq::new[u8]();
@@ -1309,8 +1326,10 @@ fn has_mod(in mods: Slice[ModEntry], pkg_idx: u64, in segs: Slice[ChunkSeq[u8]])
 // there is no call to expand. A call that the loader rejects (a path
 // that leaves the package, a missing file) stays as it is, so the checker
 // reports the unknown `include_str`.
-fn expand_includes(in pkg_dir: Slice[u8], in s: Slice[u8]) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+fn expand_includes(
+    in pkg_dir: Slice[u8],
+    in s: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let n = s.len();
     let mut r#out = ChunkSeq::new[u8]();
     let mut copied: u64 = 0;
@@ -1417,8 +1436,11 @@ fn string_literal_end(in s: Slice[u8], start: u64) -> u64 {
 // The literal for the call whose name ends at `end`, which moves one past
 // its `)`: `None` when it is not a call with a string literal, or when the
 // loader would reject it.
-fn include_call(in pkg_dir: Slice[u8], in s: Slice[u8], inout end: u64) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+fn include_call(
+    in pkg_dir: Slice[u8],
+    in s: Slice[u8],
+    inout end: u64
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut j = skip_spaces(in s, end);
     if byte_at(in s, j) != 40 || j >= s.len() {
         return Option::None;
@@ -2870,7 +2892,9 @@ fn is_string_prelude_static(in tok: Slice[u8]) -> bool {
 }
 
 // The byte of `:`.
-fn colon_byte() -> u8 { 58 }
+fn colon_byte() -> u8 {
+    58
+}
 
 // Whether the code of `src` (not its comments or string literals) needs
 // the string prelude, as `needs_prelude` decides: a
@@ -3672,8 +3696,9 @@ fn scan_dir_mods(
 // (`Assembled::vsys`), in load order, joined to their package
 // directories with `@TARGET@`, `@OS@` and `@ARCH@` kept; None when the graph
 // does not load.
-pub fn package_graph_vsys_paths(in root_dir: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]]
-    eff [Ffi[StdFs]] {
+pub fn package_graph_vsys_paths(
+    in root_dir: Slice[u8]
+) -> Option[ChunkSeq[ChunkSeq[u8]]] eff [Ffi[StdFs]] {
     match discover_package_graph(in root_dir) {
         Option::Some(graph) => Option::Some(discovered_vsys_paths(in graph)),
         Option::None => Option::None,
@@ -4362,8 +4387,10 @@ fn encode_graph_with_overlays(
 // accidentally discover a scratch directory's package or dependencies.
 const STANDALONE_PACKAGE: Str = "@single/program";
 
-pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+pub fn standalone_lint_graph(
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if path.eq(in GENERATED_PRELUDE_FILE.as_bytes()) {
         return Option::None;
     }
@@ -4425,11 +4452,15 @@ fn finish_graph(
     share = share && !added_secrets;
     let sp_segs = prelude_segments(in mods);
     let mut sp_src = ChunkSeq::new[u8]();
-    let needs_builtins = (traits || share) && graph_builtin_traits_wanted(in mods.as_slice());
+    let (needs_builtins, scope) = if traits || share {
+        graph_builtin_traits_wanted(in mods.as_slice())
+    } else {
+        (false, core_trait_scope())
+    };
     share = share && !needs_builtins;
     let with_builtins = traits && needs_builtins;
     if with_builtins {
-        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src);
+        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src, scope);
     }
     // The checker's order (`World::collect`): the width
     // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
@@ -4447,7 +4478,7 @@ fn finish_graph(
     let streaming = append_streaming_prelude(in mods.as_slice(), inout sp_src);
     share = share && !streaming;
     if with_builtins {
-        append_builtin_prelude(inout sp_src);
+        append_builtin_prelude(scope, inout sp_src);
     }
     collect_mod_files(
         inout index,
@@ -4514,20 +4545,28 @@ fn append_root_secret_operations(inout mods: ChunkSeq[ModEntry], inout base: u64
     false
 }
 
-fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> bool {
+fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, CoreTraitScope) {
     let mut any_named = false;
+    let mut any_declared = false;
+    let mut any_derives = false;
+    let mut scope = core_trait_scope();
     for mi in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(mi) {
             let mark = stage2_heap_mark();
-            let (named, declared) = builtin_trait_use(in m.text.as_slice());
+            let (named, declared, derives) = builtin_trait_use(in m.text.as_slice(), inout scope);
             stage2_heap_reset(mark);
-            if declared {
-                return false;
-            }
             any_named = any_named || named;
+            any_declared = any_declared || declared;
+            any_derives = any_derives || derives;
         }
     }
-    any_named
+    if any_derives && (scope.eq || scope.ord || scope.hash) {
+        for m in mods {
+            scope.suffix = core_trait_suffix(in m.text.as_slice(), scope.suffix);
+        }
+        return (true, scope);
+    }
+    (any_named && !any_declared, scope)
 }
 
 // Appends the derived conformances to each module, then moves the file
@@ -4537,6 +4576,7 @@ fn add_derived_conformances(
     inout mods: ChunkSeq[ModEntry],
     inout base_off: u64,
     inout extra: ChunkSeq[u8],
+    scope: CoreTraitScope,
 ) {
     let mut lens = ChunkSeq::new[u64]();
     lens.resize(files.len(), 0);
@@ -4547,7 +4587,7 @@ fn add_derived_conformances(
                 append_derived(in m.text.as_slice(), inout extra);
                 if extra.len() > 0 {
                     m.text.push(10);
-                    m.text.extend(in extra.as_slice());
+                    bind_core_traits(in extra.as_slice(), scope, inout m.text);
                     extra.clear();
                 }
                 let _ = lens.try_set(m.file, m.text.len());
@@ -5460,9 +5500,10 @@ fn prepare_sugar_graph_in_scratch(
                                             );
                                             let mut declaration = ChunkSeq::new[u8]();
                                             declaration.extend(
-                                                in source.text[
-                                                    row.declaration_start..row.declaration_end
-                                                ]
+                                                in source
+                                                    .text[
+                                                        row.declaration_start..row.declaration_end
+                                                    ]
                                             );
 
                                             declaration_spans.push(BootstrapDeclarationRange {
@@ -5893,7 +5934,7 @@ test {
         {
             return false;
         }
-        !overlay_range(
+        ! overlay_range(
             inout files,
             inout mods,
             in edits.as_slice(),
@@ -5952,7 +5993,8 @@ test {
         let mut why = ChunkSeq::new[u8]();
         if !prepare_contracts(inout source, in none.as_slice(), inout why)
             || source.len() != good.len()
-            || !source.as_slice()
+            || !source
+                .as_slice()
                 .eq(in "pub fn identity(x:bool)->bool                   {x}".as_bytes())
         {
             return false;
