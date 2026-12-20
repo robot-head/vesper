@@ -3,7 +3,7 @@ pub use @vesper/warp-umem::{UmemConfig};
 use @vesper/warp-umem::config_validate;
 use @vesper/warp-xdp-codec::{ADDRESS_STRIDE, DESCRIPTOR_BYTES, ring_bytes, write_desc};
 use @vesper/warp-xdp-codec::datagram::UNAVAILABLE as NONE;
-use self::queue::{Layout, completion, fill, receive, replay_queue, send};
+use self::queue::{Layout, completion, fill, receive, pending, replay_queue, send, send_frame};
 const PASSED: Str = "AF_XDP descriptor replay passed\n";
 const STDOUT: i32 = 1;
 pub const ACQUIRE: i32 = 2;
@@ -667,6 +667,31 @@ pub fn xdp_submit(
     reserve_frame(inout socket.frames, inout socket.available, i, state)
 }
 
+// Sends a prepared Ethernet frame unchanged. A false result has no effect on
+// the TX ring or the frame table.
+pub fn xdp_send_frame(inout socket: Socket, in frame: Slice[u8]) -> bool
+    eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let i = free(in socket);
+    if i == NONE
+        || !send_frame(
+            in socket.tx,
+            socket.tx_layout,
+            in socket.memory,
+            i *% widen_u64(socket.config.frame_size),
+            socket.config,
+            in frame,
+        )
+    {
+        return false;
+    }
+    reserve_frame(inout socket.frames, inout socket.available, i, Frame::Outbound)
+}
+
+// Whether a receive descriptor waits to be read.
+pub fn xdp_rx_pending(in socket: Socket) -> bool eff [Ffi[Atomic]] {
+    pending(in socket.rx, socket.rx_layout)
+}
+
 const NEED_WAKEUP: u32 = 1;
 const EAGAIN: u32 = 11;
 const EBUSY: u32 = 16;
@@ -881,6 +906,7 @@ fn report(in message: Slice[u8]) -> bool eff [Ffi[XdpSys]] {
 pub fn replay_report() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     replay()
         && self::queue::replay_leases()
+        && self::queue::replay_raw_frame()
         && self::queue::replay_configured()
         && report(in PASSED.as_bytes())
 }

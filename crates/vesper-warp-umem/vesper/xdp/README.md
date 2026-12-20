@@ -77,6 +77,24 @@ Use this operation in place of the driver wake. Close both instances
 with `xdp_close`. The Prism H3 `:live_differential` target exercises this
 path alongside real Linux UDP with IPv4 and IPv6.
 
+## XDP redirect
+
+`@vesper/warp-xdp-redirect` loads the program that feeds a live socket. Call
+`xdp_redirect_udp(socket.fd, ifindex, queue, port)` with the descriptor and
+the interface index of a bound socket. It creates an `XSKMAP` with one
+entry, stores the socket in it, loads an XDP program through `bpf(2)` and
+attaches it to the interface in generic (skb) mode through a BPF link.
+Queue 0 is the only queue it serves. The program redirects unfragmented
+IPv4/UDP datagrams with no IP options and the given destination port and
+passes every other packet to the stack. `redirect_program` in the codec
+package builds the instructions, and its tests compare them with the bytes
+the Rust backend loaded. `xdp_redirect_close` detaches the program and
+closes its three descriptors. A refusal reports `RedirectError` with the step,
+named by `redirect_step_text`, and the errno.
+
+`xdp_send_frame` publishes a prepared Ethernet frame unchanged, and
+`xdp_rx_pending` reports whether a receive descriptor waits to be read.
+
 ## Smoke test
 
 Run `aspect acceptance test-host-packages --compiler /path/to/vesper` on
@@ -110,3 +128,24 @@ Exit 77 means the live AF_XDP socket is unavailable, for example when
 `socket(AF_XDP, ...)` returns `EPERM` without privileges. Exit 1 reports a
 replay or setup error.
 The replay cannot establish live queue behavior or throughput.
+
+## Live loopback test
+
+The `live` package runs the whole path on `lo`. It opens the socket,
+attaches the redirect program to a free UDP port and checks, in order:
+
+1. A kernel UDP datagram to that port arrives through the receive ring with
+   the sender's port.
+2. A reply to the port from the sender's address returns through the same
+   loop after its completion.
+3. A fresh frame from another source port does the same.
+4. An IPv4 frame with options and a non-initial fragment, both to the
+   program's port, are not redirected.
+5. Every frame is accounted for after the program is detached.
+
+Exit 0 prints `AF_XDP live loopback passed`. Exit 77 means the host refused
+AF_XDP or the BPF program. `aspect acceptance test-host-packages` runs it
+with the other probes. The kernel drops packets from 127.0.0.0/8 that arrive
+on `lo` without a route attached, so frames the test sends are redirected
+back into the socket by the same program. The sender asks the kernel for no
+UDP checksum because loopback leaves it to hardware.
