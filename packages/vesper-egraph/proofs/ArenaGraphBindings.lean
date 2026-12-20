@@ -206,33 +206,34 @@ structure NestedLocalRow where
   lane : UInt64
   kind : UInt64
   size : UInt64
-  tree : U
+  treeStart : UInt64
+  treeLength : UInt64
   ptr : Ty
   names : U
   rest : Words
 
 abbrev LocalAnswer := Unit × Body × SessionBuilder × Words × U
-abbrev SlotTail := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → U → UInt64 →
+abbrev SlotTail := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
   Bool → Ty → SessionBuilder → U → Body → Words → LocalAnswer
 
 def throughBinding (search : LocalSearch) (seed : Seeds) (tail : SlotTail) (k : Nat)
     (r : NestedLocalRow) (body : Body) (b : SessionBuilder) :=
   openGraphLocals6 (lookupLocalAt search k) (initializedAt seed k) tail r.index r.stop r.key
-    r.name r.lane r.kind r.size r.tree r.ptr b r.names body r.rest
+    r.name r.lane r.kind r.size r.treeStart r.treeLength r.ptr b r.names body r.rest
 
 noncomputable def bindingFuel (k : Nat) (r : NestedLocalRow) (body : Body) (b : SessionBuilder) :
     Option LocalAnswer :=
   «$block_Body::graph_locals_6$fuel» k r.index r.stop r.key r.name r.lane r.kind r.size
-    r.tree r.ptr b r.names body r.rest
+    r.treeStart r.treeLength r.ptr b r.names body r.rest
 
 def throughSlot (tail : SlotTail) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (body : Body) (b : SessionBuilder) :=
-  tail r.index r.stop r.key r.lane r.kind r.size r.tree slot fresh r.ptr b r.names body r.rest
+  tail r.index r.stop r.key r.lane r.kind r.size r.treeStart r.treeLength slot fresh r.ptr b r.names body r.rest
 
 noncomputable def slotFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (body : Body) (b : SessionBuilder) : Option LocalAnswer :=
-  «$block_Body::graph_locals_13$fuel» k r.index r.stop r.key r.lane r.kind r.size
-    r.tree slot fresh r.ptr b r.names body r.rest
+  «$block_Body::graph_locals_9$fuel» k r.index r.stop r.key r.lane r.kind r.size
+    r.treeStart r.treeLength slot fresh r.ptr b r.names body r.rest
 
 abbrev nestedFlag : UInt64 := 65536
 
@@ -263,15 +264,15 @@ theorem bind_new (body : Body) (b next : SessionBuilder) (r : NestedLocalRow) (n
   · intro tail
     cases enabled : body.optimize <;>
       simp only [throughBinding,openGraphLocals6,hit,absentOffset,beq_self_eq_true,ite_true,
-        initial,enabled,Bool.false_eq_true,ite_false,new_slot_exact,throughSlot,zeroBinding,
-        localRegister,Bool.false_and,Bool.true_and] <;> rfl
+        initial,commit_helpers b next step.helpers,enabled,Bool.false_eq_true,ite_false,new_slot_exact,throughSlot,zeroBinding,
+        localRegister,localBinding,slotBody,Bool.false_and,Bool.true_and] <;> rfl
   · cases enabled : body.optimize <;>
       simp only [bindingFuel,«$block_Body::graph_locals_6$fuel»,actual,absentOffset,
         Option.bind_eq_bind,Option.bind_some,beq_self_eq_true,ite_true,
-        «$block_Body::graph_locals_11$fuel»,raw,enabled,Bool.false_eq_true,ite_false,
-        «$block_Body::graph_locals_14$fuel»,«$block_Body::graph_locals_15$fuel»,
-        «$block_Body::graph_locals_16$fuel»,new_slot_exact,slotFuel,zeroBinding,
-        localRegister,Bool.false_and,Bool.true_and] <;> rfl
+        «$block_Body::graph_locals_7$fuel»,raw,commit_helpers b next step.helpers,enabled,Bool.false_eq_true,ite_false,
+        «$block_Body::graph_locals_10$fuel»,«$block_Body::graph_locals_11$fuel»,
+        «$block_Body::graph_locals_12$fuel»,new_slot_exact,slotFuel,zeroBinding,
+        localRegister,localBinding,slotBody,Bool.false_and,Bool.true_and] <;> rfl
 
 
 def promoteRegister (body : Body) (r : NestedLocalRow) (slot : UInt64) :=
@@ -304,13 +305,13 @@ theorem bind_existing (body : Body) (b : SessionBuilder) (r : NestedLocalRow)
   have flag : nestedFlag = 65536 := rfl
   simp only [throughBinding,openGraphLocals6,bindingFuel,«$block_Body::graph_locals_6$fuel»,
     hit,actual,Option.bind_eq_bind,Option.bind_some,neq,Bool.false_eq_true,ite_false,
-    «$block_Body::graph_locals_12$fuel»,«$block_Body::graph_locals_17$fuel»,
+    «$block_Body::graph_locals_8$fuel»,«$block_Body::graph_locals_13$fuel»,
+    «$block_Body::graph_locals_14$fuel»,«$block_Body::graph_locals_15$fuel»,
+    «$block_Body::graph_locals_16$fuel»,«$block_Body::graph_locals_17$fuel»,
     «$block_Body::graph_locals_18$fuel»,«$block_Body::graph_locals_19$fuel»,
     «$block_Body::graph_locals_20$fuel»,«$block_Body::graph_locals_21$fuel»,
     «$block_Body::graph_locals_22$fuel»,«$block_Body::graph_locals_23$fuel»,
-    «$block_Body::graph_locals_24$fuel»,«$block_Body::graph_locals_25$fuel»,
-    «$block_Body::graph_locals_26$fuel»,«$block_Body::graph_locals_27$fuel»,
-    «$block_Body::graph_locals_28$fuel»,throughSlot,slotFuel,reusedBinding,promoteRegister,flag]
+    «$block_Body::graph_locals_24$fuel»,throughSlot,slotFuel,reusedBinding,promoteRegister,flag]
   cases bind : (at64 body.sbound slot != 0) <;>
     simp only [Bool.false_eq_true,ite_false,Bool.false_and,ite_true,Bool.true_and] <;>
     try exact ⟨fun _ => rfl,trivial⟩
@@ -395,5 +396,401 @@ theorem graph_binding (search : LocalSearch) (seed : Seeds) (r : NestedLocalRow)
       · subst key
         rfl
       · rfl
+
+abbrev fieldsSlotFlag : UInt64 := 524288
+abbrev LocalBindingStep := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+  UInt64 → UInt64 → UInt64 → Ty → SessionBuilder → U → Body → Words → LocalAnswer
+
+-- Keep the cursor in the original word array, including a wrapping tree skip.
+def decodedLocal (i stop : UInt64) (ptr : Ty) (names : U) (w : Words) : NestedLocalRow :=
+  let (name,w) := «Words::next» w
+  let (lane,w) := «Words::next» w
+  let (kind,w) := «Words::next» w
+  let row : NestedLocalRow := ⟨i,stop,i,name,lane,kind,0,w.«at»,0,ptr,names.push name,w⟩
+  if kind &&& fieldsSlotFlag != 0 then
+    let (size,w) := «Words::next» w
+    let (length,w) := «Words::next» w
+    { row with
+      size := size
+      treeStart := w.«at»
+      treeLength := length
+      rest := { w with «at» := w.«at» + length } }
+  else row
+
+def applyLocal (step : LocalBindingStep) (r : NestedLocalRow) (body : Body) (b : SessionBuilder) :=
+  step r.index r.stop r.key r.name r.lane r.kind r.size r.treeStart r.treeLength r.ptr b r.names body r.rest
+
+theorem decode_local (i stop : UInt64) (more : i < stop) (ptr : Ty) (names : U) (w : Words)
+    (body : Body) (b : SessionBuilder) (k : Nat) :
+    let row := decodedLocal i stop ptr names w
+    (∀ step, openGraphLocals1 step i stop ptr b names body w = applyLocal step row body b) ∧
+      «$block_Body::graph_locals_1$fuel» (k+3) i stop ptr b names body w = bindingFuel k row body b := by
+  let kind := («Words::next» («Words::next» («Words::next» w).2).2).1
+  cases flag : kind &&& fieldsSlotFlag != 0 <;>
+    simp only [kind,fieldsSlotFlag] at flag <;>
+    simp only [openGraphLocals1,decodedLocal,fieldsSlotFlag,flag,decide_eq_true more,
+      Bool.false_eq_true,ite_true,ite_false,«$block_Body::graph_locals_1$fuel»,
+      «$block_Body::graph_locals_2$fuel»,«$block_Body::graph_locals_4$fuel»,
+      «$block_Body::graph_locals_5$fuel»] <;> exact ⟨fun _ => rfl,rfl⟩
+
+theorem local_stop (i stop : UInt64) (done : ¬i < stop) (ptr : Ty) (names : U) (w : Words)
+    (body : Body) (b : SessionBuilder) (k : Nat) :
+    (∀ step, openGraphLocals1 step i stop ptr b names body w = ((),body,b,w,names)) ∧
+    «$block_Body::graph_locals_1$fuel» (k+2) i stop ptr b names body w = some ((),body,b,w,names) := by
+  simp only [openGraphLocals1,decide_eq_false done,Bool.false_eq_true,ite_false,
+    «$block_Body::graph_locals_1$fuel»,«$block_Body::graph_locals_3$fuel»]
+  exact ⟨fun _ => rfl,rfl⟩
+
+theorem graph_local_step (search : LocalSearch) (seed : Seeds)
+    (i stop : UInt64) (more : i < stop) (ptr : Ty) (names : U) (w : Words)
+    (body : Body) (b : SessionBuilder) (lanes : Nat) (scope : Scoped body)
+    (small : body.snames.size < 2^64)
+    (space : (∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some («Words::next» w).1) →
+      body.svar.size+1 < 2^64 ∧ RegisterRoom b (lanes+1)) :
+    let r := decodedLocal i stop ptr names w
+    ∃ answer, InstalledBinding search seed r body b lanes answer ∧
+      ∃ depth bound, ∀ k ≥ bound,
+        (∀ tail, openGraphLocals1 (openGraphLocals6 (lookupLocalAt search k) (initializedAt seed k) tail)
+          i stop ptr b names body w = throughSlot tail r answer.slot answer.fresh answer.body answer.builder) ∧
+        «$block_Body::graph_locals_1$fuel» (k+depth+3) i stop ptr b names body w =
+          slotFuel k r answer.slot answer.fresh answer.body answer.builder := by
+  intro r
+  have name : r.name = («Words::next» w).1 := by
+    dsimp only [r,decodedLocal]
+    split <;> rfl
+  obtain ⟨answer,installed⟩ := graph_binding search seed r body b lanes scope small (by rw [name]; exact space)
+  obtain ⟨depth,bound,equations⟩ := installed.equations
+  refine ⟨answer,installed,depth,bound,?_⟩
+  intro k hk
+  obtain ⟨opened,fuel⟩ := decode_local i stop more ptr names w body b (k+depth)
+  constructor
+  · intro tail
+    rw [opened]
+    have boundStep := (equations k hk).1 tail
+    unfold throughBinding at boundStep
+    unfold applyLocal
+    exact boundStep
+  · rw [fuel]
+    exact (equations k hk).2
+
+abbrev productLane : UInt64 := 5
+abbrev localKindMask : UInt64 := 65535
+abbrev dropSlotFlag : UInt64 := 262144
+abbrev SpillResult := Unit × Body × SessionBuilder
+abbrev SpillAction := Body → SessionBuilder → Ty → UInt64 → SpillResult
+abbrev DropTail := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+  Ty → SessionBuilder → U → Body → Words → Bool → LocalAnswer
+
+def appendLocal (body : Body) (r : NestedLocalRow) (slot : UInt64) :=
+  { body with
+    locals := body.locals.push (at32 body.svar slot)
+    kinds := body.kinds.push (r.kind &&& localKindMask)
+    addresses := body.addresses.push (at32 body.saddr slot) }
+
+def needsSpill (body : Body) (r : NestedLocalRow) (slot : UInt64) :=
+  (r.lane != productLane) && (at64 body.sreg slot == 0) && (at32 body.saddr slot == invalid)
+
+def commitSpill (body : Body) (b : SessionBuilder) (r : NestedLocalRow) (slot : UInt64)
+    (out : SpillResult) : SpillResult :=
+  let state := out.2.1
+  ((),{ body with
+    addresses := state.addresses
+    kinds := state.kinds
+    locals := state.locals
+    optimize := state.optimize
+    saddr := body.saddr.setIfInBounds slot.toNat (at32 state.addresses r.key) },
+    commitRaw b out.2.2)
+
+def dropNeeded (r : NestedLocalRow) (fresh : Bool) := fresh && (r.kind &&& dropSlotFlag != 0)
+
+def toDrop (tail : DropTail) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool) (out : SpillResult) :=
+  tail r.index r.stop r.kind r.size r.treeStart r.treeLength slot r.ptr out.2.2 r.names out.2.1 r.rest
+    (dropNeeded r fresh)
+
+def spillLocal (spill : SpillAction) (r : NestedLocalRow) (slot : UInt64) (body : Body)
+    (b : SessionBuilder) : SpillResult :=
+  let extended := appendLocal body r slot
+  if needsSpill body r slot then commitSpill extended b r slot (spill extended b r.ptr r.key)
+  else ((),extended,b)
+
+theorem spill_path (spill : SpillAction) (tail : DropTail) (r : NestedLocalRow)
+    (slot : UInt64) (fresh : Bool) (body : Body) (b : SessionBuilder) :
+    throughSlot (openGraphLocals9 spill tail) r slot fresh body b =
+      toDrop tail r slot fresh (spillLocal spill r slot body b) := by
+  cases lane : r.lane != productLane <;>
+    cases register : at64 body.sreg slot == 0 <;>
+    cases addr : at32 body.saddr slot == invalid <;>
+    cases fresh <;>
+    simp only [productLane] at lane <;>
+    simp only [throughSlot,openGraphLocals9,toDrop,spillLocal,appendLocal,needsSpill,
+      productLane,localKindMask,dropNeeded,dropSlotFlag,lane,register,addr,Bool.false_eq_true,ite_true,ite_false] <;> rfl
+
+noncomputable def dropFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (out : SpillResult) : Option LocalAnswer :=
+  «$block_Body::graph_locals_36$fuel» k r.index r.stop r.kind r.size r.treeStart r.treeLength slot
+    r.ptr out.2.2 r.names out.2.1 r.rest (dropNeeded r fresh)
+
+noncomputable def spillFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (body : Body)
+    (b : SessionBuilder) : Option SpillResult :=
+  let extended := appendLocal body r slot
+  if needsSpill body r slot then
+    («Body::spill$fuel» (m := Option) k extended b r.ptr r.key).map (commitSpill extended b r slot)
+  else some ((),extended,b)
+
+theorem spill_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (body : Body) (b : SessionBuilder) :
+    slotFuel (k+5) r slot fresh body b =
+      if needsSpill body r slot then
+        «$block_Body::graph_locals_31$fuel» k r.index r.stop r.key r.kind r.size r.treeStart
+          r.treeLength slot fresh r.ptr b r.names (appendLocal body r slot) r.rest
+      else
+        «$block_Body::graph_locals_32$fuel» k r.index r.stop r.kind r.size r.treeStart
+          r.treeLength slot fresh r.ptr b r.names (appendLocal body r slot) r.rest := by
+  unfold slotFuel needsSpill
+  rw [«$block_Body::graph_locals_9$fuel»]
+  dsimp only
+  cases lane : r.lane != productLane
+  · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_26$fuel»]
+    rfl
+  · rw [ite_eq_left rfl,«$block_Body::graph_locals_25$fuel»]
+    dsimp only
+    rw [«$block_Body::graph_locals_27$fuel»]
+    cases register : at64 body.sreg slot == 0
+    · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_29$fuel»]
+      rfl
+    · rw [ite_eq_left rfl,«$block_Body::graph_locals_28$fuel»]
+      dsimp only
+      rw [«$block_Body::graph_locals_30$fuel»]
+      rfl
+
+theorem drop_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (body : Body) (b : SessionBuilder) :
+    «$block_Body::graph_locals_33$fuel» (k+2) r.index r.stop r.kind r.size r.treeStart
+      r.treeLength slot fresh r.ptr b r.names body r.rest =
+        dropFuel k r slot fresh ((),body,b) := by
+  cases fresh <;> rw [«$block_Body::graph_locals_33$fuel»]
+  · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_35$fuel»]
+    rfl
+  · rw [ite_eq_left rfl,«$block_Body::graph_locals_34$fuel»]
+    rfl
+
+theorem spill_report (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (body : Body) (b : SessionBuilder) :
+    slotFuel (k+8) r slot fresh body b =
+      (spillFuel (k+2) r slot body b).bind (dropFuel k r slot fresh) := by
+  rw [spill_test (k+3)]
+  unfold spillFuel
+  dsimp only
+  split
+  · rw [«$block_Body::graph_locals_31$fuel»]
+    cases «Body::spill$fuel» (m := Option) (k+2) (appendLocal body r slot) b r.ptr r.key with
+    | none => simp only [Option.bind_eq_bind,Option.bind_none,Option.map_none]
+    | some out =>
+      obtain ⟨_,state,next⟩ := out
+      simp only [Option.bind_eq_bind,Option.bind_some,Option.map_some]
+      exact drop_test k r slot fresh _ _
+  · rw [«$block_Body::graph_locals_32$fuel»]
+    exact drop_test k r slot fresh _ _
+
+theorem graph_local_spill (search : LocalSearch) (seed : Seeds)
+    (i stop : UInt64) (more : i < stop) (ptr : Ty) (names : U) (w : Words)
+    (body : Body) (b : SessionBuilder) (lanes : Nat) (scope : Scoped body)
+    (small : body.snames.size < 2^64)
+    (space : (∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some («Words::next» w).1) →
+      body.svar.size+1 < 2^64 ∧ RegisterRoom b (lanes+1)) :
+    let r := decodedLocal i stop ptr names w
+    ∃ answer, InstalledBinding search seed r body b lanes answer ∧
+      ∃ depth bound, ∀ k ≥ bound,
+        (∀ spill tail, openGraphLocals1 (openGraphLocals6 (lookupLocalAt search (k+8))
+          (initializedAt seed (k+8)) (openGraphLocals9 spill tail)) i stop ptr b names body w =
+          toDrop tail r answer.slot answer.fresh (spillLocal spill r answer.slot answer.body answer.builder)) ∧
+        «$block_Body::graph_locals_1$fuel» (k+8+depth+3) i stop ptr b names body w =
+          (spillFuel (k+2) r answer.slot answer.body answer.builder).bind
+            (dropFuel k r answer.slot answer.fresh) := by
+  intro r
+  obtain ⟨answer,installed,depth,bound,step⟩ :=
+    graph_local_step search seed i stop more ptr names w body b lanes scope small space
+  refine ⟨answer,installed,depth,bound,?_⟩
+  intro k hk
+  obtain ⟨opened,fuel⟩ := step (k+8) (Nat.le_trans hk (Nat.le_add_right k 8))
+  constructor
+  · intro spill tail
+    rw [opened,spill_path]
+  · rw [fuel,spill_report]
+
+abbrev NextLocal := UInt64 → UInt64 → Ty → SessionBuilder → U → Body → Words → LocalAnswer
+abbrev TreeStep := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Ty → SessionBuilder → U →
+  Body → Words → LocalAnswer
+
+def treeSteps (seed : TreeStep) (done : NextLocal) : Nat → TreeStep
+  | 0 => seed
+  | k+1 => openGraphLocals43 (treeSteps seed done k) done
+
+def appendTreeWord (body : Body) (w : Words) (start i : UInt64) :=
+  { body with field_trees := body.field_trees.push («Words::arg» w (start+i)) }
+
+def copyTree (w : Words) (start : UInt64) : Nat → UInt64 → Body → Body
+  | 0, _, body => body
+  | n+1, i, body => copyTree w start n (i+1) (appendTreeWord body w start i)
+
+-- A tree iteration visits the test, the append and the increment blocks.
+def treeDepth : Nat → Nat
+  | 0 => 2
+  | n+1 => treeDepth n + 3
+
+theorem tree_exact (seed : TreeStep) (done : NextLocal) (r : NestedLocalRow)
+    (body : Body) (b : SessionBuilder) (i : UInt64) (n k : Nat)
+    (count : i.toNat + n = r.treeLength.toNat) :
+    let out := copyTree r.rest r.treeStart n i body
+    treeSteps seed done (k+n+1) i r.treeLength r.index r.stop r.treeStart r.ptr b r.names body r.rest =
+      done r.index r.stop r.ptr b r.names out r.rest ∧
+    «$block_Body::graph_locals_43$fuel» (m := Option) (k+treeDepth n) i r.treeLength r.index
+      r.stop r.treeStart r.ptr b r.names body r.rest =
+      «$block_Body::graph_locals_42$fuel» k r.index r.stop r.ptr b r.names out r.rest := by
+  induction n generalizing i body with
+  | zero =>
+    have stop : ¬i < r.treeLength := by rw [UInt64.lt_iff_toNat_lt]; omega
+    constructor
+    · simp only [treeSteps,copyTree,openGraphLocals43,decide_eq_false stop,
+        Bool.false_eq_true,ite_false]
+      rfl
+    · rw [treeDepth,«$block_Body::graph_locals_43$fuel»,decide_eq_false stop,
+        ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_45$fuel»]
+      rfl
+  | succ n ih =>
+    have more : i < r.treeLength := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have next : (i+1).toNat + n = r.treeLength.toNat := by
+      rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := r.treeLength.toNat_lt; omega)]
+      omega
+    obtain ⟨opened,fuel⟩ := ih (appendTreeWord body r.rest r.treeStart i) (i+1) next
+    constructor
+    · rw [treeSteps]
+      simp only [openGraphLocals43,decide_eq_true more,ite_true]
+      exact opened
+    · rw [treeDepth,← Nat.add_assoc,«$block_Body::graph_locals_43$fuel»]
+      rw [decide_eq_true more,ite_eq_left rfl,«$block_Body::graph_locals_44$fuel»,
+        «$block_Body::graph_locals_46$fuel»]
+      exact fuel
+
+def registerDrop (body : Body) (slot : UInt64) :=
+  { body with
+    fn_locals := body.fn_locals.push (at32 body.svar slot)
+    fn_addresses := body.fn_addresses.push (at32 body.saddr slot)
+    drops := body.drops.push body.fn_locals.size.toUInt64 }
+
+def registerFields (body : Body) (r : NestedLocalRow) (slot : UInt64) :=
+  let slots := body.field_slots.push body.fn_locals.size.toUInt64
+  let slots := (slots.push r.size).push body.field_trees.size.toUInt64
+  { registerDrop body slot with
+    field_slots := (slots.push r.treeLength).push (UInt64.ofInt (Int.ofNat invalid.toNat)) }
+
+def finishLocal (body : Body) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool) :=
+  if dropNeeded r fresh then
+    if r.kind &&& fieldsSlotFlag != 0 then
+      copyTree r.rest r.treeStart r.treeLength.toNat 0 (registerFields body r slot)
+    else registerDrop body slot
+  else body
+
+def finishDepth (r : NestedLocalRow) (fresh : Bool) :=
+  if dropNeeded r fresh then
+    if r.kind &&& fieldsSlotFlag != 0 then 3 + treeDepth r.treeLength.toNat + 3
+    else 6
+  else 4
+
+def finishAt (seed : TreeStep) (tail : NextLocal) (k : Nat) :=
+  let next := openGraphLocals39 tail
+  let done := openGraphLocals42 next
+  openGraphLocals36 (treeSteps seed done k) done next
+
+theorem finish_local (seed : TreeStep) (tail : NextLocal) (k : Nat) (r : NestedLocalRow)
+    (slot : UInt64) (fresh : Bool) (body : Body) (b : SessionBuilder) :
+    let out := finishLocal body r slot fresh
+    toDrop (finishAt seed tail (k+r.treeLength.toNat+1)) r slot fresh ((),body,b) =
+      tail (r.index+1) r.stop r.ptr b r.names out r.rest ∧
+    dropFuel (k+finishDepth r fresh) r slot fresh ((),body,b) =
+      «$block_Body::graph_locals_1$fuel» k (r.index+1) r.stop r.ptr b r.names out r.rest := by
+  intro out
+  unfold toDrop finishAt dropFuel
+  dsimp only
+  unfold out finishLocal finishDepth
+  cases drop : dropNeeded r fresh
+  · constructor
+    · rfl
+    · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_36$fuel»,
+        ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_38$fuel»,
+        «$block_Body::graph_locals_39$fuel»,«$block_Body::graph_locals_47$fuel»]
+      rfl
+  · simp only [ite_true]
+    cases fields : r.kind &&& fieldsSlotFlag != 0
+    · constructor
+      · unfold openGraphLocals36
+        dsimp only
+        rw [fields]
+        rfl
+      · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_36$fuel»,ite_eq_left rfl,
+          «$block_Body::graph_locals_37$fuel»]
+        dsimp only
+        rw [fields,ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_41$fuel»,
+          «$block_Body::graph_locals_42$fuel»]
+        rfl
+    · simp only [ite_true]
+      constructor
+      · unfold openGraphLocals36
+        dsimp only
+        rw [fields]
+        exact (tree_exact seed (openGraphLocals42 (openGraphLocals39 tail)) r
+          (registerFields body r slot) b 0 r.treeLength.toNat k (by simp)).1
+      · rw [← Nat.add_assoc,← Nat.add_assoc,«$block_Body::graph_locals_36$fuel»,ite_eq_left rfl,
+          «$block_Body::graph_locals_37$fuel»]
+        dsimp only
+        rw [fields,ite_eq_left rfl,«$block_Body::graph_locals_40$fuel»]
+        exact (tree_exact seed (openGraphLocals42 (openGraphLocals39 tail)) r
+          (registerFields body r slot) b 0 r.treeLength.toNat (k+3) (by simp)).2
+
+def continueLocal (tail : NextLocal) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (out : SpillResult) :=
+  tail (r.index+1) r.stop r.ptr out.2.2 r.names (finishLocal out.2.1 r slot fresh) r.rest
+
+noncomputable def continueFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
+    (out : SpillResult) : Option LocalAnswer :=
+  «$block_Body::graph_locals_1$fuel» k (r.index+1) r.stop r.ptr out.2.2 r.names
+    (finishLocal out.2.1 r slot fresh) r.rest
+
+theorem graph_local_iteration (search : LocalSearch) (seed : Seeds)
+    (i stop : UInt64) (more : i < stop) (ptr : Ty) (names : U) (w : Words)
+    (body : Body) (b : SessionBuilder) (lanes : Nat) (scope : Scoped body)
+    (small : body.snames.size < 2^64)
+    (space : (∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some («Words::next» w).1) →
+      body.svar.size+1 < 2^64 ∧ RegisterRoom b (lanes+1)) :
+    let r := decodedLocal i stop ptr names w
+    ∃ answer, InstalledBinding search seed r body b lanes answer ∧
+      ∃ depth bound, ∀ k ≥ bound,
+        let m := k + finishDepth r answer.fresh
+        (∀ spill trees tail, openGraphLocals1 (openGraphLocals6 (lookupLocalAt search (m+8))
+          (initializedAt seed (m+8)) (openGraphLocals9 spill
+            (finishAt trees tail (k+r.treeLength.toNat+1)))) i stop ptr b names body w =
+          continueLocal tail r answer.slot answer.fresh
+            (spillLocal spill r answer.slot answer.body answer.builder)) ∧
+        «$block_Body::graph_locals_1$fuel» (m+8+depth+3) i stop ptr b names body w =
+          (spillFuel (m+2) r answer.slot answer.body answer.builder).bind
+            (continueFuel k r answer.slot answer.fresh) := by
+  intro r
+  obtain ⟨answer,installed,depth,bound,step⟩ :=
+    graph_local_spill search seed i stop more ptr names w body b lanes scope small space
+  refine ⟨answer,installed,depth,bound,?_⟩
+  intro k hk m
+  obtain ⟨opened,fuel⟩ := step m (Nat.le_trans hk (Nat.le_add_right k _))
+  constructor
+  · intro spill trees tail
+    rw [opened]
+    exact (finish_local trees tail k r answer.slot answer.fresh _ _).1
+  · rw [fuel]
+    cases spillFuel (m+2) r answer.slot answer.body answer.builder with
+    | none => rfl
+    | some out =>
+      obtain ⟨_,state,next⟩ := out
+      let done : NextLocal := fun _ _ _ builder localNames st words => ((),st,builder,words,localNames)
+      let trees : TreeStep := fun _ _ j endIx _ => done j endIx
+      exact (finish_local trees done k r answer.slot answer.fresh state next).2
 
 end Resumption.Vesper.Scalar

@@ -190,8 +190,8 @@ theorem cache_done (seed : CacheLoop) (table : TableSeeds) (s : Ssa) (f : Func) 
   exact ⟨rfl,rfl⟩
 
 theorem cache_step (seed : CacheLoop) (table : TableSeeds) (s t : Ssa) (f : Func)
-    (v x b origin p : UInt32) (ne : b ≠ origin) (pred : parent t b = p) (valid : p ≠ invalid)
-    (save : Stable (fun n => defineAt table n s v x b)
+    (v x b origin p : UInt32) (ne : b ≠ origin) (pred : parent s b = p) (valid : p ≠ invalid)
+    (saved : Defined s t v b x) (save : Stable (fun n => defineAt table n s v x b)
       (fun n => «Ssa::def_var$fuel» n s v x b) ((),t))
     (out : Ssa)
     (next : Stable (fun n => cacheAt seed table n x origin p f t v)
@@ -211,12 +211,12 @@ theorem cache_step (seed : CacheLoop) (table : TableSeeds) (s t : Ssa) (f : Func
     dsimp only
     rw [cacheAt]
     simp only [openLocal5,diff,missing_word,pred,present,Bool.false_eq_true,ite_false,
-      (write (m+cachePrefix) (by omega)).1]
+      (write (m+cachePrefix) (by omega)).1,saved.frame]
     exact (run (m+cachePrefix) (by omega)).1
   · simp only [«$block_Ssa::use_var_nonlocal_5$fuel»,«$block_Ssa::use_var_nonlocal_8$fuel»,
       «$block_Ssa::use_var_nonlocal_9$fuel»,«$block_Ssa::use_var_nonlocal_12$fuel»,
       «$block_Ssa::use_var_nonlocal_13$fuel»,diff,missing_word,pred,present,Bool.false_eq_true,
-      ite_false,(write (m+cacheTail) (by omega)).2,Option.bind_eq_bind,Option.bind_some]
+      ite_false,(write (m+cacheTail) (by omega)).2,saved.frame,Option.bind_eq_bind,Option.bind_some]
     exact (run m (by omega)).2
 
 structure Cached (s t : Ssa) : Prop where
@@ -240,9 +240,9 @@ theorem cache_cons (seed : CacheLoop) (table : TableSeeds) (f : Func)
   obtain ⟨room,kept,added⟩ := cache_room space saved
   obtain ⟨out,h,run⟩ := next t room kept
   obtain ⟨calls,results⟩ := saved_stacks saved
-  have parent' : parent t b = p := by unfold parent; rw [kept]; exact pred
+
   exact ⟨out,⟨h.calls.trans calls,h.results.trans results,h.added.trans added⟩,
-    cache_step seed table s t f v x b origin p e parent' live write out run⟩
+    cache_step seed table s t f v x b origin p e pred live saved write out run⟩
 
 theorem cache_exact (seed : CacheLoop) (table : TableSeeds) (f : Func) (v x origin : UInt32)
     {s t : Ssa} {b : UInt32} {n : Nat} (path : Reaches v x origin s b t n)
