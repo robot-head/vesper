@@ -136,7 +136,10 @@ is written `$S` and the repository `$R`, in the arguments and in the output.
 The replay makes a fresh scratch directory, writes the files, runs `$VESPER`
 there with the same arguments and working directory, and requires the same
 status, stdout and stderr. A row that differs is named on standard error
-(`cli row 7 differs`).
+(`cli row 7 differs`). The replay sets `VESPER_NO_TEST_CACHE=1`, so a
+`vesper test` row neither reads nor writes the verdict cache under the home
+directory, which every replay shares. A Rust test that depends on the cache
+across runs stays Rust.
 
 ### Programs and output files
 
