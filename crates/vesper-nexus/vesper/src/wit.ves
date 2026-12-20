@@ -2,7 +2,9 @@
 // source; signature and aggregate bodies are ranges in the token table.
 use self::binary::{Cursor, MAX_BINARY, named};
 use self::module::same;
-use self::wit_check::{signature_body, type_body, validate as validate_package};
+use self::wit_check::{
+    Edge, dependency_cycle, signature_body, type_body, validate as validate_package
+};
 use self::wit_messages::{
     NAME, reject, selector_error, selector_prefix, syntax_error, write_number, write_scalar
 };
@@ -15,7 +17,7 @@ pub const UNSUPPORTED: u64 = 4;
 pub const COLLISION: u64 = 5;
 pub const MAX_ITEMS: u64 = 4096;
 const MAX_TOKENS: u64 = 131072;
-const MAX_SCOPES: u64 = 256;
+const MAX_EXPANDED_REFS: u64 = 1048576;
 pub const IDENT: u8 = 1;
 pub const NUMBER: u8 = 2;
 pub const KEYWORD: u8 = 3;
@@ -898,7 +900,7 @@ fn package_id(
             }
         }
     }
-    if doc.packages.len() >= MAX_SCOPES {
+    if doc.packages.len() >= MAX_ITEMS {
         return Fail::raise(TOO_LARGE);
     }
     let id = doc.packages.len();
@@ -1498,7 +1500,9 @@ fn merge_world(
             }
         }
         if !duplicate {
-            if expansion.refs.len() -% start >= MAX_ITEMS {
+            if expansion.refs.len() -% start >= MAX_ITEMS
+                || expansion.refs.len() >= MAX_EXPANDED_REFS
+            {
                 return Fail::raise(TOO_LARGE);
             }
             let mut index = member_ref(in expansion, i).index;
@@ -1540,6 +1544,9 @@ fn expand_scope(
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if m.kind != INCLUDE {
+            if expansion.refs.len() >= MAX_EXPANDED_REFS {
+                return Fail::raise(TOO_LARGE);
+            }
             let index = expansion.items.len();
             append_member(inout expansion.items, m);
             expansion.refs.push(MemberRef { index, owner: id });
@@ -1841,53 +1848,6 @@ fn same_text(in b: Slice[u8], a: Cursor, in spec: Slice[u8], d: Cursor) -> bool 
         }
     }
     true
-}
-
-copy struct Edge {
-    source: u64,
-    target: u64,
-}
-
-const UNSEEN: u8 = 0;
-const VISITING: u8 = 1;
-const RESOLVED: u8 = 2;
-
-fn visit_dependency(
-    id: u64,
-    in edges: Slice[Edge],
-    inout states: ChunkSeq[u8]
-) -> u64 eff [Fail[u64]] {
-    let state = states.try_get(id).unwrap_or(VISITING);
-    check(state != VISITING);
-    if state == RESOLVED {
-        return NONE;
-    }
-    states.try_set(id, VISITING);
-    for edge in edges {
-        if edge.source == id {
-            if states.try_get(edge.target).unwrap_or(UNSEEN) == VISITING {
-                return id;
-            }
-            let cycle = visit_dependency(edge.target, in edges, inout states);
-            if cycle != NONE {
-                return cycle;
-            }
-        }
-    }
-    states.try_set(id, RESOLVED);
-    NONE
-}
-
-fn dependency_cycle(count: u64, in edges: Slice[Edge]) -> u64 eff [Fail[u64]] {
-    let mut states = ChunkSeq::with_capacity[u8](count);
-    states.resize(count, UNSEEN);
-    for i in 0..count {
-        let cycle = visit_dependency(i, in edges, inout states);
-        if cycle != NONE {
-            return cycle;
-        }
-    }
-    NONE
 }
 
 fn duplicate_alias(in b: Slice[u8], name: Cursor, inout message: ChunkSeq[u8]) eff [Fail[u64]] {
@@ -2227,7 +2187,7 @@ pub fn parse_request(
             doc.current = ROOT_PACKAGE;
             continue;
         }
-        if doc.scopes.len() +% aliases.len() >= MAX_SCOPES {
+        if doc.scopes.len() +% aliases.len() >= MAX_ITEMS {
             return Fail::raise(TOO_LARGE);
         }
         let key = token(in doc, c);
@@ -2319,7 +2279,7 @@ pub fn parse_request(
             }
         }
         if !enabled {
-            if gated.len() < MAX_SCOPES {
+            if gated.len() < MAX_ITEMS {
                 gated.push(Path { package: doc.current, name });
             }
             for i in pos..doc.items.len() {
