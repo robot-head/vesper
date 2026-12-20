@@ -301,8 +301,11 @@ there with the same arguments and working directory, and requires the same
 status, stdout and stderr. A row that differs is named on standard error
 (`cli row 7 differs`). The replay sets `VESPER_NO_TEST_CACHE=1`, so a
 `vesper test` row neither reads nor writes the verdict cache under the home
-directory, which every replay shares. A Rust test that depends on the cache
-across runs stays Rust.
+directory, which every replay shares. The `tests/cli/anvil-cache` executable
+uses `@vesper-test/blackbox` directly. Each case gives the compiler a fresh
+home directory and shares it across that case's steps. The replay checks
+the reported engine and verdict after edits to selected models, reachable
+functions and type declarations.
 
 ### Programs and output files
 
