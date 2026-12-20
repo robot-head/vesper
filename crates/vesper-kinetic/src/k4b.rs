@@ -589,3 +589,14 @@ fn box_piles_step_identically() {
         assert_eq!(failed, None, "pile {seed}");
     }
 }
+
+#[test]
+fn signed_zero_identity_frame_is_not_kept() {
+    // `-0.0 == 0.0`: the frame is the identity and leaves the hash alone.
+    let mut rng = Rng(11);
+    let mut bodies = scene(&mut rng, 3);
+    bodies[0].inertia_frame = [-0.0, 0.0, -0.0, 1.0];
+    let (rust, vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+    assert_same(&rust, &vesper, "signed zero frame");
+    run_both(rust, vesper, STEP_TICKS, "signed zero frame");
+}
