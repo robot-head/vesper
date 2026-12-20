@@ -1092,6 +1092,74 @@ fn independent_scopes_do_not_consume_dependency_depth() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn source_tables_scale_with_the_bounded_wit_input() {
+    use std::fmt::Write;
+
+    const WIDTH: usize = 4097;
+    const ELEMENTS: usize = 65537;
+    let mut source = String::from("package ex:large; world selected { export ping: func(); }");
+    for i in 0..WIDTH {
+        write!(source, " world w{i} {{}}").unwrap();
+    }
+    source.push_str(" interface types {");
+    for i in 0..WIDTH {
+        write!(source, " type t{i} = u8;").unwrap();
+    }
+    source.push_str(" record wide {");
+    for i in 0..WIDTH {
+        write!(source, " field{i}: u8,").unwrap();
+    }
+    source.push_str(" } type many = tuple<");
+    source.push_str(&"u8,".repeat(ELEMENTS));
+    source.push_str(">; }");
+    assert!(source.len() < MAX_WIT_BYTES);
+    let world = "selected";
+    compare_port(&source, world, &generate(&source, Some(world)).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn renames_across_worlds_do_not_share_a_declaration_quota() {
+    use std::fmt::Write;
+
+    const WIDTH: usize = 64;
+    let mut source = String::from("package ex:renames; world base {");
+    for i in 0..WIDTH {
+        write!(source, " export op{i}: func();").unwrap();
+    }
+    source.push_str(" }");
+    for world in 0..WIDTH {
+        write!(source, " world w{world} {{ include base with {{").unwrap();
+        for i in 0..WIDTH {
+            write!(source, " op{i} as step{world}x{i},").unwrap();
+        }
+        source.push_str(" } }");
+    }
+    let world = "w63";
+    compare_port(&source, world, &generate(&source, Some(world)).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repeated_world_includes_share_ranges_but_keep_selected_ownership() {
+    use std::fmt::Write;
+
+    const MEMBERS: usize = 512;
+    const COPIES: usize = 2048;
+    let mut source = String::from("package ex:copies; world base { type arg = u32;");
+    for i in 0..MEMBERS {
+        write!(source, " export op{i}: func(x: arg);").unwrap();
+    }
+    source.push_str(" }");
+    for i in 0..COPIES {
+        write!(source, " world w{i} {{ include base; }}").unwrap();
+    }
+    let world = "w2047";
+    compare_port(&source, world, &generate(&source, Some(world)).unwrap());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn deep_interface_uses_keep_the_import_and_export_order() {
     use std::fmt::Write;
 

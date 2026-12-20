@@ -15,8 +15,9 @@ pub const PARSE: u64 = 2;
 pub const WORLD: u64 = 3;
 pub const UNSUPPORTED: u64 = 4;
 pub const COLLISION: u64 = 5;
-pub const MAX_ITEMS: u64 = 4096;
-const MAX_TOKENS: u64 = 131072;
+// Each source token consumes at least one byte. Only rewriting a
+// renamed type can add tokens without consuming more source.
+const MAX_EXPANDED_TOKENS: u64 = MAX_BINARY;
 const MAX_EXPANDED_REFS: u64 = 1048576;
 pub const IDENT: u8 = 1;
 pub const NUMBER: u8 = 2;
@@ -713,9 +714,6 @@ fn lex(
             check(first != END && first != IDENT && first != NUMBER && first != KEYWORD);
             pos = pos +% 1;
         }
-        if tokens.len() >= MAX_TOKENS {
-            return Fail::raise(TOO_LARGE);
-        }
         tokens.push(Token { kind, text: Cursor { pos: start, end: pos }, docs });
     }
     tokens
@@ -900,9 +898,6 @@ fn package_id(
             }
         }
     }
-    if doc.packages.len() >= MAX_ITEMS {
-        return Fail::raise(TOO_LARGE);
-    }
     let id = doc.packages.len();
     doc.packages.push(v);
     id
@@ -1022,15 +1017,8 @@ fn missing_scope(
     Fail::raise(PARSE);
 }
 
-fn add(inout doc.{items}: Document, member: Member) eff [Fail[u64]] {
-    append_member(inout doc.items, member);
-}
-
-fn append_member(inout items: ChunkSeq[Member], member: Member) eff [Fail[u64]] {
-    if items.len() >= MAX_ITEMS {
-        Fail::raise(TOO_LARGE);
-    }
-    items.push(member);
+fn add(inout doc.{items}: Document, member: Member) {
+    doc.items.push(member);
 }
 
 fn operation_name(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
@@ -1321,7 +1309,7 @@ fn finish_world(inout doc: Document, start: u64) eff [Fail[u64]] {
     }
 }
 
-// Each world owns an ordered range of references. An include shares the
+// A world references declarations in order. An include shares the
 // declaration unless it changes the name, resource prefix or signature.
 struct Expansion {
     ranges: ChunkSeq[Cursor],
@@ -1395,7 +1383,7 @@ fn rename_body(in b: Slice[u8], inout doc: Document, m: Member, in rules: Slice[
             let name = rename(in b, in rules, t.text, true);
             if name.pos != t.text.pos {
                 if start == doc.tokens.len() {
-                    if start +% (m.body.end -% m.body.pos) > MAX_TOKENS {
+                    if start +% (m.body.end -% m.body.pos) > MAX_EXPANDED_TOKENS {
                         return Fail::raise(TOO_LARGE);
                     }
                     for i in m.body.pos..index {
@@ -1442,9 +1430,6 @@ fn merge_world(
         }
         expect(in doc, inout c, KEYWORD);
         let replacement = ident(in doc, inout c);
-        if rules.len() >= MAX_ITEMS {
-            return Fail::raise(TOO_LARGE);
-        }
         let mut found = false;
         for i in range.pos..range.end {
             let m = included(in expansion, i);
@@ -1496,9 +1481,8 @@ fn merge_world(
             }
         }
         if !duplicate {
-            if expansion.refs.len() -% start >= MAX_ITEMS
-                || expansion.refs.len() >= MAX_EXPANDED_REFS
-            {
+            // Every stored declaration has at least one reference.
+            if expansion.refs.len() >= MAX_EXPANDED_REFS {
                 return Fail::raise(TOO_LARGE);
             }
             let mut index = member_ref(in expansion, i).index;
@@ -1507,7 +1491,7 @@ fn merge_world(
                 || m.body.pos != original.body.pos
             {
                 index = expansion.items.len();
-                append_member(inout expansion.items, m);
+                expansion.items.push(m);
             }
             expansion.refs.push(MemberRef { index, owner: directive.owner });
         }
@@ -1530,7 +1514,7 @@ fn expand_scope(
                 return Fail::raise(TOO_LARGE);
             }
             let index = expansion.items.len();
-            append_member(inout expansion.items, m);
+            expansion.items.push(m);
             expansion.refs.push(MemberRef { index, owner: id });
         }
     }
@@ -1557,7 +1541,25 @@ fn expand_worlds(
     for i in 0..doc.scopes.len() {
         expansion.ranges.push(Cursor { pos: NONE, end: NONE });
     }
+    // Repeated plain includes have identical inherited members. The
+    // selected world keeps its own owner for generated paths. Hidden
+    // types require per-owner validation even in unselected worlds.
+    let mut copies = ChunkSeq::with_capacity[u64](doc.scopes.len());
+    copies.resize(doc.scopes.len(), NONE);
     for i in order {
+        let members = scope(in doc, i).members;
+        if i != doc.selected && doc.hidden_types.is_empty() && members.end == members.pos +% 1 {
+            let m = item(in doc, members.pos);
+            if m.kind == INCLUDE && m.body.pos == m.body.end {
+                let prior = copies.try_get(m.target).unwrap_or(NONE);
+                if prior != NONE {
+                    let range = expansion.ranges.try_get(prior).unwrap_or(empty());
+                    expansion.ranges.try_set(i, range);
+                    continue;
+                }
+                copies.try_set(m.target, i);
+            }
+        }
         expand_scope(in b, inout doc, inout expansion, i, inout message);
     }
     for i in 0..doc.scopes.len() {
@@ -2172,9 +2174,6 @@ pub fn parse_request(
             doc.current = ROOT_PACKAGE;
             continue;
         }
-        if doc.scopes.len() +% aliases.len() >= MAX_ITEMS {
-            return Fail::raise(TOO_LARGE);
-        }
         let key = token(in doc, c);
         let enabled = attributes(in b, in doc, inout c, inout message);
         let tag = keyword(in doc, inout c);
@@ -2255,7 +2254,7 @@ pub fn parse_request(
                         {
                             reject(inout message, in EXCLUDED_TYPE);
                         }
-                        if enabled && doc.hidden_types.len() < MAX_ITEMS {
+                        if enabled {
                             doc.hidden_types.push(HiddenType { owner: m.owner, name: m.name });
                         }
                     }
@@ -2264,9 +2263,7 @@ pub fn parse_request(
             }
         }
         if !enabled {
-            if gated.len() < MAX_ITEMS {
-                gated.push(Path { package: doc.current, name });
-            }
+            gated.push(Path { package: doc.current, name });
             for i in pos..doc.items.len() {
                 let kind = item(in doc, i).kind;
                 if kind <= VARIANT || kind == ALIAS {
@@ -2294,7 +2291,6 @@ pub fn parse_request(
     if !has_header {
         missing_header(inout message);
     }
-    resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
     // A bad selector is a world error only if the source package is valid.
     let mut selection = ChunkSeq::new[u8]();
     doc.selected = handle Fail[u64] in {
@@ -2303,6 +2299,7 @@ pub fn parse_request(
         return id => id,
         raise(_, _) => NONE,
     };
+    resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
     validate_package(in b, in doc, inout message);
     if doc.selected == NONE {
         swap(inout message, inout selection);
