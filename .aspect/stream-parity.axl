@@ -3,6 +3,9 @@
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 
 _FIXTURES = "tests/fixtures/verified_streams"
+_CLI_FIXTURES = "tests/cli/stream-parity"
+_GENERATORS = {"delegation": _FIXTURES, "delegated_owner": _CLI_FIXTURES, "captures": _CLI_FIXTURES}
+_DISPATCH = {"tagged": _FIXTURES, "dispatch": _CLI_FIXTURES}
 _REGION_FLAGS = "tests/fixtures/verified_codegen/region_flags.ves"
 _STREAM = "packages/vesper-std/stream/src/lib.ves"
 _MANIFEST = '[package]\nname = "@vesper-test/traces"\nedition = "2026"\nversion = "0.1.0"\n'
@@ -37,13 +40,51 @@ def _native(ctx, cli, work, source, target = None, component = None, emulator = 
     if component:
         runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
         prefix = ["run", "--allow-precompiled", "--dir", work + "::.", component, "build"]
-        check(ctx, runtime, prefix + args + ["case/src/lib.ves", "-o", name], work)
+        check(ctx, runtime, prefix + args + [source.removeprefix(work + "/"), "-o", name], work)
     else:
         check(ctx, cli, ["build"] + args + [source, "-o", output], work)
     check(ctx, "chmod", ["+x", output], work)
     status = command(ctx, emulator, [output], work).status() if emulator else command(ctx, output, [], work).status()
     if status.code != _EXPECTED:
         fail("%s returned %s, expected %s" % (output, status.code, _EXPECTED))
+
+def _entry_checks(ctx, cli):
+    work = scratch_dir(ctx, "stream-entry-")
+    source = work + "/entry.ves"
+    generator = "gen fn values() -> u64 { yield 1; }\n"
+    invalid = "executable main must take no arguments and return an integer or Unit"
+    for entry, diagnostic in [
+        ("", "missing main function"),
+        ("fn main(x: u64) -> u64 { x }", invalid),
+        ("fn main() -> bool { true }", invalid),
+    ]:
+        ctx.std.fs.write(source, generator + entry)
+        result = command(ctx, cli, ["build", source, "-o", "entry"], work).stderr("piped").spawn().wait_with_output()
+        if result.status.success or diagnostic not in result.stderr:
+            fail("Expected %s, got %s" % (diagnostic, result.stderr))
+
+def _case(ctx, name, body):
+    work = scratch_dir(ctx, "stream-" + name + "-")
+    package = work + "/case"
+    file = package + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(package + "/src")
+    ctx.std.fs.write(package + "/Loom.toml", _MANIFEST)
+    ctx.std.fs.write(file, body)
+    return work, package, file
+
+def _wasm(ctx, cli, runtime, work, package):
+    wasm = work + "/case.wasm"
+    check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
+    return capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
+
+def _verified(ctx, cli, component, work, source):
+    _native(ctx, cli, work, source, _HOST, component)
+    ctx.std.io.stdout.write(source + ": verified x86-64 agrees\n")
+    for target, key in _EMULATORS.items():
+        emulator = ctx.std.env.var(key)
+        if emulator:
+            _native(ctx, cli, work, source, target, component, emulator)
+            ctx.std.io.stdout.write(source + ": verified " + target + " agrees\n")
 
 def _trace(count, width, right, start = 40):
     """Derive expected pairs independently from the two finite input lengths."""
@@ -87,12 +128,15 @@ def _parity(ctx):
     cli = root_path(root, ctx.args.tool_args[0])
     component = root_path(root, ctx.args.tool_args[1]) if len(ctx.args.tool_args) == 2 else None
     runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    _entry_checks(ctx, cli)
     if component:
         cache = scratch_dir(ctx, "stream-cli-")
         check(ctx, runtime, ["compile", "-o", "cli.cwasm", component], cache)
         component = cache + "/cli.cwasm"
     cases = {
         "delegation": None,
+        "delegated_owner": None,
+        "captures": None,
         "nested": None,
         "unsigned": None,
         "empty": (0, 2, 3),
@@ -111,44 +155,40 @@ def _parity(ctx):
         "interleaved": None,
     }
     for name, params in cases.items():
-        work = scratch_dir(ctx, "stream-" + name + "-")
-        package = work + "/case"
-        fs.create_dir_all(package + "/src")
-        fs.write(package + "/Loom.toml", _MANIFEST)
-        file = package + "/src/lib.ves"
-        body = _trace(*params) if params else fs.read_to_string(root + "/" + _FIXTURES + "/" + name + ".ves")
-        nested = name != "delegation"
+        directory = _GENERATORS.get(name, _FIXTURES)
+        body = _trace(*params) if params else fs.read_to_string(root + "/" + directory + "/" + name + ".ves")
+        nested = name not in _GENERATORS
         if nested:
             body = _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + body
-        fs.write(file, body)
+        work, package, file = _case(ctx, name, body)
         value = capture(ctx, cli, ["run", package if nested else file], work).strip()
         if value != str(_EXPECTED):
             fail(name + ": evaluator returned " + value)
         _native(ctx, cli, work, package)
-        wasm = work + "/case.wasm"
-        check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
-        actual = capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
+        actual = _wasm(ctx, cli, runtime, work, package)
         if actual != value:
             fail(name + ": Wasm returned " + actual)
         ctx.std.io.stdout.write(name + ": evaluator, native and Wasm agree\n")
-        _native(ctx, cli, work, file, _HOST, component)
-        ctx.std.io.stdout.write(name + ": verified x86-64 agrees\n")
-        for target, key in _EMULATORS.items():
-            emulator = ctx.std.env.var(key)
-            if emulator:
-                _native(ctx, cli, work, file, target, component, emulator)
-                ctx.std.io.stdout.write(name + ": verified " + target + " agrees\n")
+        _verified(ctx, cli, component, work, file)
+        if name in _GENERATORS:
+            _native(ctx, cli, work, file)
+            _verified(ctx, cli, component, work, package)
+    # Both Stage 2 backends lower tagged dynamic objects before dispatch.
+    for name, directory in _DISPATCH.items():
+        body = fs.read_to_string(root + "/" + directory + "/" + name + ".ves")
+        work, package, file = _case(ctx, name, body)
+        actual = _wasm(ctx, cli, runtime, work, package)
+        if actual != str(_EXPECTED):
+            fail(name + ": Wasm returned " + actual)
+        _verified(ctx, cli, component, work, file)
+        _verified(ctx, cli, component, work, package)
     # Branching on a flag returned through the region heap requires a
     # boolean range certificate on the caller's side of the load.
     work = scratch_dir(ctx, "region-flags-")
     fs.create_dir_all(work + "/case/src")
     file = work + "/case/src/lib.ves"
     fs.copy(root + "/" + _REGION_FLAGS, file)
-    _native(ctx, cli, work, file, _HOST, component)
-    for target, key in _EMULATORS.items():
-        emulator = ctx.std.env.var(key)
-        if emulator:
-            _native(ctx, cli, work, file, target, component, emulator)
+    _verified(ctx, cli, component, work, file)
     ctx.std.io.stdout.write("Verified region flag branches preserve both values\n")
     # A resource test for the verified heap. Running this many iterations
     # through the evaluator would dominate the differential suite.
