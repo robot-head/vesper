@@ -18,6 +18,12 @@ _REFUSAL = "@test(expect_error = E"
 _RESULT = "main() == "
 _MAX_U64 = "18446744073709551615"
 _MAIN = "fn main()"
+# The standalone checker fixture divides out check_main's two byte offsets.
+# Keep them here so the gate compares the complete diagnostic transport.
+_CODE_ONLY = " / wrapping_u64(result_code_scale())"
+_OFFSET_RADIX = 65536
+_CODE_RADIX = _OFFSET_RADIX * _OFFSET_RADIX
+_DIAGNOSTIC_DIGITS = 4
 _SET = "fn put(inout n: u64, v: u64) { n = v; } "
 _CASES = {
     "receiver": ("fn f(inout s: ChunkSeq[u64]) { s.push(s.len()); }", 0),
@@ -42,13 +48,38 @@ def _compile(ctx, runtime, work, name, src):
         fail("no artifact or diagnostic for " + name)
     return err
 
+def _diagnostic(name, err, expected):
+    if not expected and not err:
+        return 0
+    # Typechecking prints "at start..end" and linearity prints
+    # "(in fn name, bytes start..end)". Refuse multiple diagnostics.
+    codes = []
+    spans = []
+    for word in err.split():
+        if word.startswith("E") and len(word[1:]) == _DIAGNOSTIC_DIGITS and word[1:].isdigit():
+            codes.append(int(word[1:]))
+        start, sep, end = word.removesuffix(")").partition("..")
+        if sep and start.isdigit() and end.isdigit():
+            spans.append((int(start), int(end)))
+    if not expected or codes != [expected] or len(spans) != 1:
+        fail("%s: expected diagnostic %s from Stage 2, got %s" % (name, expected, err or "success"))
+    start, end = spans[0]
+    if start > end or end >= _OFFSET_RADIX:
+        fail("%s: invalid Stage 2 span %s..%s" % (name, start, end))
+    return expected * _CODE_RADIX + start * _OFFSET_RADIX + end
+
+def _describe(result):
+    if not result:
+        return "success"
+    return "code %d at %d..%d" % (result // _CODE_RADIX, (result // _OFFSET_RADIX) % _OFFSET_RADIX, result % _OFFSET_RADIX)
+
 def _run_adapter(ctx, runtime, work, name, src, expected):
     err = _compile(ctx, runtime, work, name, src)
     if err:
         fail(name + " adapter failed: " + err)
     result = capture(ctx, runtime, ["run", "--invoke", _ENTRY, name + ".wasm"], work).strip()
     if result != str(expected):
-        fail("%s: Stage 1 returned %s, expected %s" % (name, result, expected))
+        fail("%s: Stage 1 returned %s, expected %s" % (name, _describe(int(result)), _describe(expected)))
 
 def _grammar(ctx, root, runtime, work):
     """Check every production against Rust, without depending on its verifier."""
@@ -125,25 +156,21 @@ def _converted(ctx, root, runtime, work, adapter, checker, original, suites):
         for filename in files:
             name = suite + "-" + filename
             source, code, result = _fixture(name, fs.read_to_string(folder + "/" + filename))
-            program = source.replace(_MAIN, "pub " + _MAIN)
+            # Negative cases must use identical bytes in both stages.
+            program = source if code else source.replace(_MAIN, "pub " + _MAIN)
             target = name + "-stage2"
             err = _compile(ctx, runtime, work, target, program)
-            if code:
-                if code not in err.split():
-                    fail("%s: expected %s from Stage 2, got %s" % (name, code, err or "success"))
-            else:
-                if err:
-                    fail(name + ": " + err)
+            expected = _diagnostic(name, err, int(code[1:]) if code else 0)
+            if not code:
                 actual = capture(ctx, runtime, ["run", "--invoke", _ENTRY, target + ".wasm"], work).strip()
                 if actual != result:
                     fail("%s: expected %s, got %s" % (name, result, actual))
             first = checker.replace(json.encode(original), json.encode(source))
-            _tree(ctx, root, runtime, work, name, adapter, first)
             if first == checker:
                 fail("Stage 1 fixture substitution failed for " + name)
-            expected = int(code[1:]) if code else 0
+            _tree(ctx, root, runtime, work, name, adapter, first)
             _run_adapter(ctx, runtime, work, name, adapter + first, expected)
-            ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+            ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, _describe(expected)))
 
 def _parity(ctx):
     suites = [_CHAPTER_TWO] + _SUITES
@@ -168,6 +195,9 @@ def _parity(ctx):
     adapter = "\n".join([fs.read_to_string(path) for path in sources]) + "\n"
     _run_adapter(ctx, runtime, work, "brackets", adapter + fs.read_to_string(root + "/" + _PARSER), 0)
     checker = fs.read_to_string(root + "/" + _CHECKER)
+    if checker.count(_CODE_ONLY) != 1:
+        fail("checker fixture must expose the packed diagnostic")
+    checker = checker.replace(_CODE_ONLY, "")
     marker = "fn checker_source() -> Str {"
     original = checker.split(marker, 1)[1].split('"', 2)[1]
     if not original or checker.count(original) != 1:
@@ -177,11 +207,10 @@ def _parity(ctx):
         return 0
     for name, (source, expected) in _CASES.items():
         err = _compile(ctx, runtime, work, name + "-stage2", source + " pub fn main() -> u64 { 0 }")
-        if (not expected and err) or (expected and ("E0" + str(expected)) not in err):
-            fail("%s: expected %s from Stage 2, got %s" % (name, expected, err or "success"))
+        diagnostic = _diagnostic(name, err, expected)
         _tree(ctx, root, runtime, work, name, adapter, checker.replace(original, source))
-        _run_adapter(ctx, runtime, work, name, adapter + checker.replace(original, source), expected)
-        ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
+        _run_adapter(ctx, runtime, work, name, adapter + checker.replace(original, source), diagnostic)
+        ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, _describe(diagnostic)))
     return 0
 
 test_frontend_parity = task(
