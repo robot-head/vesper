@@ -1434,13 +1434,13 @@ fn pt_and_ete_header_pairs_match_rust() {
             );
         }
         assert_eq!(
-            trace::decode_packets(&bytes, false),
             ipt::decode_packets(&bytes),
+            ipt::PtDecoder::new(&bytes).collect(),
             "PT {bytes:02x?}"
         );
         assert_eq!(
-            trace::decode_elements(&bytes, false),
             ete::decode_elements(&bytes),
+            ete::EteDecoder::new(&bytes).collect(),
             "ETE {bytes:02x?}"
         );
     }
@@ -1456,10 +1456,10 @@ fn abba_trace_decoders() {
         pt.extend_from_slice(&[0x02, 0x23, 0x19, 1, 2, 3, 4, 5, 6, 7, 0x2d, 1, 2, 0x1e]);
         arm.extend_from_slice(&[0x04, 0x02, 0x01, 0x9a, 0x10, 0, 0, 0, 0xda, 0xf7]);
     }
-    let packets = ipt::decode_packets(&pt).unwrap();
-    let elements = ete::decode_elements(&arm).unwrap();
-    assert_eq!(trace::decode_packets(&pt, false).unwrap(), packets);
-    assert_eq!(trace::decode_elements(&arm, false).unwrap(), elements);
+    let packets = |bytes: &[u8]| ipt::PtDecoder::new(bytes).collect::<Result<Vec<_>, _>>();
+    let elements = |bytes: &[u8]| ete::EteDecoder::new(bytes).collect::<Result<Vec<_>, _>>();
+    assert_eq!(ipt::decode_packets(&pt).unwrap(), packets(&pt).unwrap());
+    assert_eq!(ete::decode_elements(&arm).unwrap(), elements(&arm).unwrap());
     let run = RunConfig {
         epochs: 30,
         warmup_epochs: 2,
@@ -1471,18 +1471,14 @@ fn abba_trace_decoders() {
     report(
         "pt",
         run,
+        || packets(black_box(&pt)).unwrap().len() as u64,
         || ipt::decode_packets(black_box(&pt)).unwrap().len() as u64,
-        || trace::decode_packets(black_box(&pt), false).unwrap().len() as u64,
     );
     report(
         "ete",
         run,
+        || elements(black_box(&arm)).unwrap().len() as u64,
         || ete::decode_elements(black_box(&arm)).unwrap().len() as u64,
-        || {
-            trace::decode_elements(black_box(&arm), false)
-                .unwrap()
-                .len() as u64
-        },
     );
 }
 
