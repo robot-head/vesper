@@ -576,7 +576,7 @@ a zero fill without allocating a page. On Linux x86-64 the
 blob before it copies one page.
 
 The portable hot-set constructors and AHS1 encoder use
-[@vesper/aether-hotset](../hotset/src/lib.ves) with `vesper-port`.
+[@vesper/aether-hotset](../hotset/src/lib.ves) by default.
 For each batch of faults, `hotset_record` keeps the first distinct
 pages up to the requested limit and emits them in ascending order.
 The caller can prepend that result to the next batch. A bitmap tracks
