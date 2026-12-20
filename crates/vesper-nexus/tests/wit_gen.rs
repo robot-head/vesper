@@ -348,11 +348,7 @@ fn check_wit_sources(
         for selector in &cases {
             let selected = (!selector.is_empty()).then_some(selector.as_str());
             let generated = generate(&source, selected);
-            // Parser UI fixtures also check structured diagnostics. Component
-            // fixtures compare binding generation and its failure codes.
-            if matches!(corpus, Corpus::ParserUi) {
-                compare_diagnostic(&source, selector, generated.as_ref().err());
-            }
+            compare_diagnostic(&source, selector, generated.as_ref().err());
             let status = match generated {
                 Ok(expected) => {
                     compare_port(&source, selector, &expected);
@@ -544,6 +540,30 @@ fn wit_wasi_signature_errors_precede_capability_collisions() {
         let failure = generate(source, Some(world)).unwrap_err();
         compare_diagnostic(source, world, Some(&failure));
         assert_eq!(wit_bindings(source.as_bytes(), world).err(), Some(code));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_interface_diagnostics_keep_the_failing_context() {
+    for (source, status) in [
+        ("package foo:foo; interface dep { record rec { x: u32 } }
+          world w { export local: interface { use dep.{rec}; } }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface dep { resource r; }
+          world w { export dep; export local: interface { use dep.{r}; } }", WIT_UNSUPPORTED),
+        ("package foo:foo; interface dep { flags bits { set } type mask = bits; read: func() -> mask; }
+          world w { export dep; }", WIT_UNSUPPORTED),
+        ("package foo:foo; world w { import first: func() -> future<u32>; export later: async func(); }", WIT_UNSUPPORTED),
+        ("package foo:foo; world w { import a:b/api@0.1.0; import a:b/api@0.1.1; }
+          package a:b@0.1.0 { interface api { resource r; } }
+          package a:b@0.1.1 { interface api { resource r; } }", WIT_COLLISION),
+        ("package foo:foo; world w { import a:b/api@0.1.0; import a:b/api@0.1.1; }
+          package a:b@0.1.0 { interface api {} }
+          package a:b@0.1.1 { interface api {} }", WIT_COLLISION),
+    ] {
+        let failure = generate(source, None).unwrap_err();
+        compare_diagnostic(source, "", Some(&failure));
+        assert_eq!(wit_bindings(source.as_bytes(), "").unwrap_err(), status);
     }
 }
 
