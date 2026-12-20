@@ -308,6 +308,22 @@ impl ObligationLineage {
         })
     }
 
+    /// Replay keeps the validated chains here and lends only parent IDs
+    /// to Vesper. Retained mint IDs are consecutive in map order.
+    pub(crate) fn replay_parents(&self) -> (ObligationId, Vec<ObligationId>) {
+        let parents = self
+            .chains
+            .values()
+            .map(|chain| chain[0].kind.aux())
+            .collect();
+        (self.base.unwrap_or_default(), parents)
+    }
+
+    /// Borrow the existing storage after the replay index resolves an ID.
+    pub(crate) fn retained_hops(&self, id: ObligationId) -> &[ObligationHop] {
+        &self.chains[&id]
+    }
+
     /// This obligation's own chain, starting with its mint.
     pub fn chain(&self, id: ObligationId) -> Result<&[ObligationHop], LineageError> {
         if self.truncated.contains(&id) {
