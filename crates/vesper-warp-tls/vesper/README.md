@@ -1,15 +1,15 @@
 # Warp TLS in Vesper
 
-`@vesper/warp-tls` is a Vesper implementation of QUIC TLS 1.3 for Vesper Warp. The `vesper-warp-tls` crate's default `rustls-compat` feature keeps the rustls-based API; the `vesper-endpoint` feature selects this implementation.
+`@vesper/warp-tls` is a Vesper implementation of QUIC TLS 1.3 for Vesper Warp. The `vesper-warp-tls` crate's default `vesper-endpoint` feature selects this implementation; the `rustls-compat` feature adds the rustls-based API.
 
 ## Direct use
 
-Loom consumers import `@vesper/warp-tls`. Cargo consumers can enable `vesper-endpoint` on `vesper-warp-tls` and import `vesper_warp_tls::endpoint`. Disable default features to omit rustls and the Rust Warp crypto crate. The standalone build links the Vesper implementation to `vesper-crypto-sys` through the generated ABI. Bazel consumers can depend on `//crates/vesper-warp-tls:standalone_port`. Both builds check the committed binding against compiler output.
+Loom consumers import `@vesper/warp-tls`. Cargo consumers import `vesper_warp_tls::endpoint`, which the default features provide. The default build omits rustls and the Rust Warp crypto crate; `rustls-compat` adds them. The standalone build links the Vesper implementation to `vesper-crypto-sys` through the generated ABI. Bazel consumers can depend on `//crates/vesper-warp-tls:standalone_port`. Both builds check the committed binding against compiler output.
 
 [The direct consumer test](../tests/endpoint_standalone.rs) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate and confirms the handshake with a protected packet. It runs each supported cipher and checks cleanup after each connection.
 
 ```text
-cargo test -p vesper-warp-tls --no-default-features --features vesper-endpoint --test endpoint_standalone
+cargo test -p vesper-warp-tls --test endpoint_standalone
 bazel test --config=stage2-ports //crates/vesper-warp-tls:endpoint_standalone
 ```
 
@@ -376,4 +376,4 @@ The package checker needs `warp_keys.vsys` to match the lifecycle declarations i
 
 The optional `parameter_round_trip_abba` test times decode and canonical re-encode on client and server fixtures. Run it with `-c opt --test_arg=--ignored --test_arg=parameter_round_trip_abba --test_arg=--nocapture --test_output=all` on the same target. Each leg runs 100,000 client and server pairs. The measurement excludes the handshake and packet processing.
 
-The test-only self-signed Ed25519 certificate is for `warp.test` at the fixed fixture time. Its seed is public test data. The rustls implementation stays the default because some profiles and error paths lack differential coverage.
+The test-only self-signed Ed25519 certificate is for `warp.test` at the fixed fixture time. Its seed is public test data. The rustls API is available under `rustls-compat` for the Rust Warp endpoint and its comparisons.
