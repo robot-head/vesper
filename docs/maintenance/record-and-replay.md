@@ -196,6 +196,10 @@ directory of its own, holding the case's files, whose status, output and written
 answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
 The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
 banner, so the tool replays run on x86_64 Linux.
+`tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
+x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
+that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
+no run row). It also links the object of `box_fail_exit` with its allocation counter and runs it.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
@@ -366,7 +370,9 @@ When the Rust tests never reach an edge, add a test at the tag that calls the
 exports at that edge and merge its trimmed rows. The recorder patch carries
 such tests, for example `vesper-ebpf`'s `tests/record_depth.rs` and a
 `vesper-serde` test that reads the float boundaries in
-`tools/goldens/serde-float-boundaries.txt`.
+`tools/goldens/serde-float-boundaries.txt`. `tools/goldens/kinetic-record-depth.patch`
+adds `vesper-kinetic`'s `tests/record_depth.rs`, which calls the exports the
+Rust engine never reaches (it makes the crate's `port` module public).
 
 A result or handle with private fields records nothing the replay can read.
 Make the fields `pub` in the library when the replay must check them.
