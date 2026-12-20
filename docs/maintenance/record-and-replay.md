@@ -112,8 +112,8 @@ splices into every program that calls `sin_f64`, `cos_f64`, `sin_f32` or
 pi/2. The package defines that text itself, as the last bytes of
 `src/main.ves`, and runs it:
 
-- `src/tables.ves` holds rows of an argument, its reference sine and its
-  reference cosine (patterns of bits): small and medium angles, the
+- `data/trig.calls` holds rows of an argument, its reference sine and its
+  reference cosine (patterns of bits), each with the result `n0`, no mismatches: small and medium angles, the
   Cody-Waite to Payne-Hanek threshold, large and extreme values, worst cases
   near multiples of pi/2 (references from a 1984-bit reduction), every power
   of two from 2^20 to 2^1023, and `f32` values. Every row is checked for the

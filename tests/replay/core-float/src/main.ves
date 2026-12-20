@@ -4,29 +4,27 @@
 // the end of this file; the test `prelude_is_the_checker_source` holds it byte for byte to the text
 // the checker splices into every program that calls these functions
 // (@vesper/check-collect `float_source_masks`), so what runs here is what ships.
-// Every table row is within one ulp of its reference for the argument and for its negation.
+// Every recorded row is within one ulp of its reference for the argument and for its negation.
 // `vesper test tests/replay/core-float` runs it; see docs/maintenance/record-and-replay.md.
 
 use @vesper-std/bytes::views::{ends_with, find};
 use @vesper/check-collect::floats::float_source_masks;
-use self::tables::{
-    f32_large_and_extreme,
-    large_and_extreme,
-    powers_of_two,
-    small_and_medium,
-    threshold_boundary,
-    worst_cases,
-};
+use @vesper-test/golden::{Call, Index, arg, call, call_count, decode_word, index, matches, name, push_word};
 
 // The reference may differ from the result by this many ulps.
 const MAX_ULP_ERROR: u64 = 1;
 // The sign bit of f64 and f32 patterns.
 const SIGN_F64: u64 = 9223372036854775808;
 const SIGN_F32: u32 = 2147483648;
-// The words of one table row: the argument, the reference sine and the reference cosine.
-const ROW_WORDS: u64 = 3;
-// What a table that cannot be read counts as.
-const INDEX_FAILED: u64 = 18446744073709551615;
+// Every bit of an f64 and of an f32 pattern set.
+const ALL_BITS_F64: u64 = 18446744073709551615;
+const ALL_BITS_F32: u64 = 4294967295;
+// The places of the arguments of a recorded row: the argument, the reference sine and cosine.
+const ARG_VALUE: u64 = 0;
+const ARG_SIN: u64 = 1;
+const ARG_COS: u64 = 2;
+// The mismatches a recorded row must give.
+const NO_MISMATCH: u64 = 0;
 // The patterns of the special values: +inf, -inf and the canonical quiet NaN.
 const INF_F64: u64 = 9218868437227405312;
 const NEG_INF_F64: u64 = 18442240474082181120;
@@ -45,7 +43,7 @@ const COS_F32_BIT: u64 = 128;
 // The position of a pattern in the order of the floats: a monotone map to an unsigned integer.
 fn ordered64(bits: u64) -> u64 {
     if (bits & SIGN_F64) != 0 {
-        bits ^ 18446744073709551615
+        bits ^ ALL_BITS_F64
     } else {
         bits | SIGN_F64
     }
@@ -64,7 +62,7 @@ fn close64(got: f64, want_bits: u64) -> bool {
 fn ordered32(bits: u32) -> u64 {
     let wide = widen_u64(bits);
     if (bits & SIGN_F32) != 0 {
-        wide ^ 4294967295
+        wide ^ ALL_BITS_F32
     } else {
         wide | widen_u64(SIGN_F32)
     }
@@ -107,125 +105,69 @@ fn bad_rows_f32(arg: u64, sin_ref: u64, cos_ref: u64) -> u64 {
     bad
 }
 
-// Mismatching rows of `tables::small_and_medium` (a failed index counts every row).
-fn bad_small_and_medium() -> u64 eff [Fail[RuntimeError]] {
-    let t = small_and_medium();
-    let mut bad: u64 = 0;
-    for i in 0..13 {
-        let at = i *% ROW_WORDS;
-        bad = bad +% bad_rows_f64(t[at], t[at +% 1], t[at +% 2]);
-    }
-    bad
+fn golden() -> Str {
+    include_str("data/trig.calls")
 }
 
-fn failures_small_and_medium() -> u64 {
-    handle Fail[RuntimeError] in {
-        bad_small_and_medium()
-    } with {
-        return x => x,
-        raise(e, k) => INDEX_FAILED,
-    }
+fn arg_bits(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
 }
 
-// Mismatching rows of `tables::threshold_boundary` (a failed index counts every row).
-fn bad_threshold_boundary() -> u64 eff [Fail[RuntimeError]] {
-    let t = threshold_boundary();
-    let mut bad: u64 = 0;
-    for i in 0..6 {
-        let at = i *% ROW_WORDS;
-        bad = bad +% bad_rows_f64(t[at], t[at +% 1], t[at +% 2]);
-    }
-    bad
+// Whether the call's text is `function`.
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
 }
 
-fn failures_threshold_boundary() -> u64 {
-    handle Fail[RuntimeError] in {
-        bad_threshold_boundary()
-    } with {
-        return x => x,
-        raise(e, k) => INDEX_FAILED,
+// Replaying a function of the golden: every recorded row of it gives the recorded number of
+// mismatches (none), and there are at least `least` of them (so an emptied golden cannot pass).
+fn replay(in function: Str, double: bool, least: u64) -> bool {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if !is_call_of(in text, c, in function) {
+            continue;
+        }
+        seen = seen +% 1;
+        let x = arg_bits(in text, in ix, c, ARG_VALUE);
+        let sin_ref = arg_bits(in text, in ix, c, ARG_SIN);
+        let cos_ref = arg_bits(in text, in ix, c, ARG_COS);
+        let bad = if double { bad_rows_f64(x, sin_ref, cos_ref) } else { bad_rows_f32(x, sin_ref, cos_ref) };
+        let mut got = ChunkSeq::new[u8]();
+        push_word(inout got, bad);
+        all_match = all_match && matches(in text, in ix, c, true, in got.as_slice());
     }
+    all_match && seen >= least
 }
 
-// Mismatching rows of `tables::large_and_extreme` (a failed index counts every row).
-fn bad_large_and_extreme() -> u64 eff [Fail[RuntimeError]] {
-    let t = large_and_extreme();
-    let mut bad: u64 = 0;
-    for i in 0..13 {
-        let at = i *% ROW_WORDS;
-        bad = bad +% bad_rows_f64(t[at], t[at +% 1], t[at +% 2]);
-    }
-    bad
-}
+// small_and_medium_angles_within_1_ulp
+const FN_SMALL_AND_MEDIUM: Str = "trig_small_and_medium";
+const LEAST_SMALL_AND_MEDIUM: u64 = 13;
 
-fn failures_large_and_extreme() -> u64 {
-    handle Fail[RuntimeError] in {
-        bad_large_and_extreme()
-    } with {
-        return x => x,
-        raise(e, k) => INDEX_FAILED,
-    }
-}
+// cody_waite_to_payne_hanek_threshold_boundary_within_1_ulp
+const FN_THRESHOLD_BOUNDARY: Str = "trig_threshold_boundary";
+const LEAST_THRESHOLD_BOUNDARY: u64 = 6;
 
-// Mismatching rows of `tables::worst_cases` (a failed index counts every row).
-fn bad_worst_cases() -> u64 eff [Fail[RuntimeError]] {
-    let t = worst_cases();
-    let mut bad: u64 = 0;
-    for i in 0..9 {
-        let at = i *% ROW_WORDS;
-        bad = bad +% bad_rows_f64(t[at], t[at +% 1], t[at +% 2]);
-    }
-    bad
-}
+// large_and_extreme_f64_values_within_1_ulp
+const FN_LARGE_AND_EXTREME: Str = "trig_large_and_extreme";
+const LEAST_LARGE_AND_EXTREME: u64 = 13;
 
-fn failures_worst_cases() -> u64 {
-    handle Fail[RuntimeError] in {
-        bad_worst_cases()
-    } with {
-        return x => x,
-        raise(e, k) => INDEX_FAILED,
-    }
-}
+// worst_case_near_multiples_of_pi_over_2_within_1_ulp (references from the 1984-bit reduction)
+const FN_WORST_CASES: Str = "trig_worst_cases";
+const LEAST_WORST_CASES: u64 = 9;
 
-// Mismatching rows of `tables::powers_of_two` (a failed index counts every row).
-fn bad_powers_of_two() -> u64 eff [Fail[RuntimeError]] {
-    let t = powers_of_two();
-    let mut bad: u64 = 0;
-    for i in 0..1004 {
-        let at = i *% ROW_WORDS;
-        bad = bad +% bad_rows_f64(t[at], t[at +% 1], t[at +% 2]);
-    }
-    bad
-}
+// all_large_powers_of_two_f64_within_1_ulp
+const FN_POWERS_OF_TWO: Str = "trig_powers_of_two";
+const LEAST_POWERS_OF_TWO: u64 = 1004;
 
-fn failures_powers_of_two() -> u64 {
-    handle Fail[RuntimeError] in {
-        bad_powers_of_two()
-    } with {
-        return x => x,
-        raise(e, k) => INDEX_FAILED,
-    }
-}
+// large_and_extreme_f32_values_within_1_ulp
+const FN_F32_LARGE_AND_EXTREME: Str = "trig_f32_large_and_extreme";
+const LEAST_F32_LARGE_AND_EXTREME: u64 = 112;
 
-// Mismatching rows of `tables::f32_large_and_extreme` (a failed index counts every row).
-fn bad_f32_large_and_extreme() -> u64 eff [Fail[RuntimeError]] {
-    let t = f32_large_and_extreme();
-    let mut bad: u64 = 0;
-    for i in 0..112 {
-        let at = i *% ROW_WORDS;
-        bad = bad +% bad_rows_f32(t[at], t[at +% 1], t[at +% 2]);
-    }
-    bad
-}
-
-fn failures_f32_large_and_extreme() -> u64 {
-    handle Fail[RuntimeError] in {
-        bad_f32_large_and_extreme()
-    } with {
-        return x => x,
-        raise(e, k) => INDEX_FAILED,
-    }
-}
 
 // The text of the prelude: the last bytes of this file, as long as the checker's.
 fn own_source() -> Str {
@@ -310,6 +252,16 @@ fn pio2_part(i: u64) -> Str {
 }
 
 const WORD_COUNT: u64 = 21;
+// The bytes the shift scan looks at.
+const BYTE_LESS: u8 = 60;
+const BYTE_GREATER: u8 = 62;
+const BYTE_PERCENT: u8 = 37;
+const BYTE_SPACE: u8 = 32;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+// A shift by this many bits or more is not total.
+const WORD_BITS: u64 = 64;
 const PIO2_PART_COUNT: u64 = 3;
 
 fn byte_at(in text: Slice[u8], at: u64) -> u8 {
@@ -317,7 +269,7 @@ fn byte_at(in text: Slice[u8], at: u64) -> u8 {
 }
 
 fn is_digit(b: u8) -> bool {
-    b >= 48 && b <= 57
+    b >= BYTE_ZERO && b <= BYTE_NINE
 }
 
 // Whether every shift in `text` is total (`<<%`, `>>%`) or has a literal amount below 64.
@@ -325,11 +277,11 @@ fn shifts_are_total(in text: Slice[u8]) -> bool {
     let n = text.len();
     for i in 0..n {
         let b = byte_at(in text, i);
-        if (b != 60 && b != 62) || byte_at(in text, i +% 1) != b {
+        if (b != BYTE_LESS && b != BYTE_GREATER) || byte_at(in text, i +% 1) != b {
             continue;
         }
         let mut j = i +% 2;
-        if byte_at(in text, j) == 37 {
+        if byte_at(in text, j) == BYTE_PERCENT {
             continue;
         }
         skip_spaces(in text, inout j);
@@ -340,10 +292,10 @@ fn shifts_are_total(in text: Slice[u8]) -> bool {
             if !is_digit(d) {
                 break;
             }
-            amount = amount *% 10 +% widen_u64(d -% 48);
+            amount = amount *% DECIMAL_BASE +% widen_u64(d -% BYTE_ZERO);
             j = j +% 1;
         }
-        if j == first || amount >= 64 {
+        if j == first || amount >= WORD_BITS {
             return false;
         }
     }
@@ -352,7 +304,7 @@ fn shifts_are_total(in text: Slice[u8]) -> bool {
 
 fn skip_spaces(in text: Slice[u8], inout j: u64) {
     loop {
-        if byte_at(in text, j) != 32 {
+        if byte_at(in text, j) != BYTE_SPACE {
             break;
         }
         j = j +% 1;
@@ -367,32 +319,32 @@ test {
 
     @test
     fn test_small_and_medium() -> bool {
-        failures_small_and_medium() == 0
+        replay(in FN_SMALL_AND_MEDIUM, true, LEAST_SMALL_AND_MEDIUM)
     }
 
     @test
     fn test_threshold_boundary() -> bool {
-        failures_threshold_boundary() == 0
+        replay(in FN_THRESHOLD_BOUNDARY, true, LEAST_THRESHOLD_BOUNDARY)
     }
 
     @test
     fn test_large_and_extreme() -> bool {
-        failures_large_and_extreme() == 0
+        replay(in FN_LARGE_AND_EXTREME, true, LEAST_LARGE_AND_EXTREME)
     }
 
     @test
     fn test_worst_cases() -> bool {
-        failures_worst_cases() == 0
+        replay(in FN_WORST_CASES, true, LEAST_WORST_CASES)
     }
 
     @test
     fn test_powers_of_two() -> bool {
-        failures_powers_of_two() == 0
+        replay(in FN_POWERS_OF_TWO, true, LEAST_POWERS_OF_TWO)
     }
 
     @test
     fn test_f32_large_and_extreme() -> bool {
-        failures_f32_large_and_extreme() == 0
+        replay(in FN_F32_LARGE_AND_EXTREME, false, LEAST_F32_LARGE_AND_EXTREME)
     }
 
     @test
