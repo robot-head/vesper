@@ -14,6 +14,8 @@ const BODY_WORDS: usize = 10;
 /// Bytes of the snapshot header.
 const HEADER_BYTES: usize = 48;
 const SEEDS: u64 = 8;
+// Word of the packed configuration that says whether a ground plane exists.
+const GROUND_FLAG_WORD: usize = 5;
 
 fn record(b: &Body) -> [u32; BODY_WORDS] {
     [
@@ -446,6 +448,10 @@ fn construction_failures_agree() {
     assert!(port::world_new(&words, max, 1, &records, &radii, partial_joint).is_err());
     let partial_body = &records[..records.len() - 1];
     assert!(port::world_new(&words, max, 1, partial_body, &radii, &joint_words).is_err());
+    // The ground flag is 0 or 1.
+    let mut bad_flag = words;
+    bad_flag[GROUND_FLAG_WORD] = 2;
+    assert!(port::world_new(&bad_flag, max, 1, &records, &radii, &joint_words).is_err());
 }
 
 #[test]
