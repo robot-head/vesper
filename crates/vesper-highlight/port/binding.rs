@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn vesper_highlight_html_find_line_break(src: *mut u64) -> i64;
     fn vesper_highlight_html_is_crlf(has_term: i64, term: i64, has_next: i64, next_byte: i64) -> i64;
     fn vesper_highlight_html_is_line_end(has_term: i64, term: i64, is_crlf: i64) -> i64;
+    fn vesper_highlight_html_render(src: *mut u64, has_theme: i64, theme: *mut u64, tier: i64, line_numbers: i64, span_starts: *mut u64, span_ends: *mut u64, span_classes: *mut u64, span_live_linear: *mut u64, span_hovers: *mut u64, hover_texts: *mut u64, hover_text_starts: *mut u64, hover_text_ends: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_hex_bytes(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_render(theme: *mut u64, tier: i64, has_fallback: i64, fb_kind: *mut u64, fb_code: *mut u64, fb_has_msg: i64, fb_msg: *mut u64, fb_has_span: i64, fb_start: i64, fb_end: i64, span_starts: *mut u64, span_lens: *mut u64, span_meta: *mut u64, span_hovers: *mut u64, hover_starts: *mut u64, hover_ends: *mut u64, hover_texts: *mut u64, hover_text_starts: *mut u64, hover_text_ends: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_string_escape(src: *mut u64, dst: *mut u64) -> i64;
@@ -311,6 +312,15 @@ pub fn html_is_line_end(has_term: bool, term: u8, is_crlf: bool) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_html_is_line_end(has_term as i64, term as i64, is_crlf as i64) };
     raw != 0
+}
+
+/// Calls `html_render` of the Vesper library `highlight` (`vesper_highlight_html_render`).
+pub fn html_render(src: &[u8], has_theme: bool, theme: &[u8], tier: u8, line_numbers: bool, span_starts: &[u32], span_ends: &[u32], span_classes: &[u32], span_live_linear: &[u8], span_hovers: &[u32], hover_texts: &[u8], hover_text_starts: &[u32], hover_text_ends: &[u32], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_html_render` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice(theme, |view_theme| vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_ends, |view_span_ends| vesper_port_abi::with_slice(span_classes, |view_span_classes| vesper_port_abi::with_slice(span_live_linear, |view_span_live_linear| vesper_port_abi::with_slice(span_hovers, |view_span_hovers| vesper_port_abi::with_slice(hover_texts, |view_hover_texts| vesper_port_abi::with_slice(hover_text_starts, |view_hover_text_starts| vesper_port_abi::with_slice(hover_text_ends, |view_hover_text_ends| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_html_render(view_src, has_theme as i64, view_theme, tier as i64, line_numbers as i64, view_span_starts, view_span_ends, view_span_classes, view_span_live_linear, view_span_hovers, view_hover_texts, view_hover_text_starts, view_hover_text_ends, view_dst) })))))))))));
+    raw as u64
 }
 
 /// Calls `json_hex_bytes` of the Vesper library `highlight` (`vesper_highlight_json_hex_bytes`).
