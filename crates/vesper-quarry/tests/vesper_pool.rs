@@ -37,16 +37,23 @@ const FRAME_CHOICES: [u64; 6] = [0, 1, 2, 3, 4, 257];
 const PIN_CHOICES: [u64; 6] = [0, 1, 2, 4, 8, 5_000];
 const CHOICES: u64 = 40;
 
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_MUL_1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_MUL_2: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT_3: u32 = 31;
+
 /// SplitMix64.
 struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MUL_1);
+        z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MUL_2);
+        z ^ (z >> SPLITMIX_SHIFT_3)
     }
     /// Uniform in `lo..=hi`.
     fn range(&mut self, lo: u64, hi: u64) -> u64 {

@@ -29,7 +29,12 @@ const PATTERN_STRIDE: u64 = 31;
 const PAGE_BYTES: u64 = 16384;
 const HEADER_SLOT: u64 = 32;
 const HEADER_MAGIC: &[u8; 8] = b"QRYWAL01";
-const HEADER_CRC_AT: usize = 24;
+const HEADER_MAGIC_LEN: usize = HEADER_MAGIC.len();
+const HEADER_SEQ_AT: usize = HEADER_MAGIC_LEN;
+const HEADER_BASE_AT: usize = HEADER_SEQ_AT + WORD_BYTES;
+const HEADER_CRC_AT: usize = HEADER_BASE_AT + WORD_BYTES;
+const WORD_BYTES: usize = 8;
+const CRC_BYTES: usize = 4;
 const MAX_LOG_BYTES: [u64; 4] = [600, 4_000, 100_000, 1 << 40];
 const MAX_SMALL_IMAGE: u64 = 90;
 const MAX_ID: u64 = 6;
@@ -41,16 +46,23 @@ const OVERSIZE_IMAGE: u64 = 16_400;
 const NEAR_END: u64 = u64::MAX - 1;
 const CHOICES: u64 = 40;
 
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_MUL_1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_MUL_2: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT_3: u32 = 31;
+
 /// SplitMix64.
 struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MUL_1);
+        z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MUL_2);
+        z ^ (z >> SPLITMIX_SHIFT_3)
     }
     /// Uniform in `lo..=hi`.
     fn range(&mut self, lo: u64, hi: u64) -> u64 {
@@ -99,11 +111,11 @@ fn pattern(count: u64, seed: u64) -> Vec<u8> {
 /// A valid header slot.
 fn header(seq: u64, base: u64) -> Vec<u8> {
     let mut h = vec![0u8; HEADER_SLOT as usize];
-    h[..8].copy_from_slice(HEADER_MAGIC);
-    h[8..16].copy_from_slice(&seq.to_le_bytes());
-    h[16..24].copy_from_slice(&base.to_le_bytes());
+    h[..HEADER_MAGIC_LEN].copy_from_slice(HEADER_MAGIC);
+    h[HEADER_SEQ_AT..HEADER_BASE_AT].copy_from_slice(&seq.to_le_bytes());
+    h[HEADER_BASE_AT..HEADER_CRC_AT].copy_from_slice(&base.to_le_bytes());
     let crc = crc32c(&h[..HEADER_CRC_AT]);
-    h[HEADER_CRC_AT..HEADER_CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+    h[HEADER_CRC_AT..HEADER_CRC_AT + CRC_BYTES].copy_from_slice(&crc.to_le_bytes());
     h
 }
 
@@ -577,6 +589,11 @@ fn generate(seed: u64, dir: &Path) -> (String, String) {
 
 #[test]
 fn vesper_wal_matches_the_rust_wal_on_scripts() {
+    // The probe's system bindings are the Linux ones.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: the probe binds Linux system calls");
+        return;
+    }
     let compiler = match compiler() {
         Ok(path) => path,
         Err(why) => {
