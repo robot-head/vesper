@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
+const RUNFILES_DIR_ENV: &str = "TEST_SRCDIR";
+const RUNFILES_WORKSPACE_ENV: &str = "TEST_WORKSPACE";
 const PROBE: &str = "packages/vesper-quarry-txn-probe";
 const SCRIPTS: u64 = 400;
 const STEPS: u64 = 120;
@@ -31,6 +33,32 @@ const NEXT_TXN: u64 = 1;
 const MIN_SERIALIZATION_FAILURES: usize = 50;
 const MIN_CONFLICTS: usize = 50;
 const MIN_EDGES: usize = 200;
+
+// The script vocabulary, shared by the interpreter and the generator (and
+// by the probe's decoder).
+const CMD_LIMITS: &str = "limits";
+const CMD_NEXT: &str = "next";
+const CMD_SLACK: &str = "slack";
+const CMD_VISIBLE: &str = "visible";
+const CMD_BEGIN: &str = "begin";
+const CMD_INSERT: &str = "insert";
+const CMD_WRITE: &str = "write";
+const CMD_SIREAD: &str = "siread";
+const CMD_EDGES: &str = "edges";
+const CMD_COMMIT: &str = "commit";
+const CMD_ABORT: &str = "abort";
+const CMD_REFRESH: &str = "refresh";
+const CMD_PRUNE: &str = "prune";
+const MODE_SSI: &str = "ssi";
+const MODE_SNAP: &str = "snap";
+const OP_PUT: &str = "put";
+const OP_DEL: &str = "del";
+const TARGET_ROW: &str = "row";
+const TARGET_TABLE: &str = "table";
+const TARGET_RANGE: &str = "range";
+const WORD_OK: &str = "ok";
+const WORD_FAIL: &str = "fail";
+const WORD_NONE: &str = "-";
 
 /// SplitMix64.
 struct Rng(u64);
@@ -67,10 +95,19 @@ fn compiler() -> Result<PathBuf, String> {
 }
 
 fn package() -> PathBuf {
-    for base in [
+    let mut bases = vec![
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
         PathBuf::from("."),
-    ] {
+        PathBuf::from("../.."),
+    ];
+    // Under Bazel the data files sit in the runfiles tree.
+    if let (Some(dir), Some(workspace)) = (
+        std::env::var_os(RUNFILES_DIR_ENV),
+        std::env::var_os(RUNFILES_WORKSPACE_ENV),
+    ) {
+        bases.push(Path::new(&dir).join(workspace));
+    }
+    for base in bases {
         let dir = base.join(PROBE);
         if dir.is_dir() {
             return std::fs::canonicalize(dir).unwrap();
@@ -262,23 +299,23 @@ impl Run {
         let words: Vec<&str> = line.split_whitespace().collect();
         let num = |i: usize| -> u64 { words[i].parse().unwrap() };
         let result = match words[0] {
-            "limits" => {
+            CMD_LIMITS => {
                 self.max_active = num(1) as usize;
                 self.max_writes = num(2) as usize;
                 "ok".to_string()
             }
-            "next" => {
+            CMD_NEXT => {
                 self.txns.next_txn = num(1);
                 "ok".to_string()
             }
             // The Vesper table's arena rebuild threshold: no Rust counterpart.
-            "slack" => "ok".to_string(),
-            "visible" => {
+            CMD_SLACK => "ok".to_string(),
+            CMD_VISIBLE => {
                 self.txns.visible_ts = num(1);
                 "ok".to_string()
             }
-            "begin" => {
-                let isolation = if words[1] == "ssi" {
+            CMD_BEGIN => {
+                let isolation = if words[1] == MODE_SSI {
                     Isolation::Serializable
                 } else {
                     Isolation::Snapshot
@@ -287,22 +324,22 @@ impl Run {
                     format!("ok {id}:{snap}")
                 })
             }
-            "insert" => outcome(
+            CMD_INSERT => outcome(
                 self.txns
                     .insert_row(num(1), num(2) as u32, &parse_row(words[3]), self.max_writes),
                 |rowid| format!("ok {rowid}"),
             ),
-            "write" => self.write(&words),
-            "siread" => {
+            CMD_WRITE => self.write(&words),
+            CMD_SIREAD => {
                 let id = num(1);
                 let r = match words[2] {
-                    "row" => {
+                    TARGET_ROW => {
                         let (tid, rowid) = (num(3) as u32, num(4));
                         self.txns.siread(id, |r: &mut Reads| {
                             r.rows.insert((tid, rowid));
                         })
                     }
-                    "table" => {
+                    TARGET_TABLE => {
                         let tid = num(3) as u32;
                         self.txns.siread(id, |r: &mut Reads| {
                             r.tables.insert(tid);
@@ -317,13 +354,13 @@ impl Run {
                 };
                 outcome(r, |ser| format!("ok {}", if ser { "ser" } else { "snap" }))
             }
-            "edges" => {
-                let newer: BTreeSet<u64> = if words[2] == "-" {
+            CMD_EDGES => {
+                let newer: BTreeSet<u64> = if words[2] == WORD_NONE {
                     BTreeSet::new()
                 } else {
                     words[2].split(',').map(|w| w.parse().unwrap()).collect()
                 };
-                let locked: Vec<(u32, u64)> = if words[3] == "-" {
+                let locked: Vec<(u32, u64)> = if words[3] == WORD_NONE {
                     Vec::new()
                 } else {
                     words[3]
@@ -337,13 +374,13 @@ impl Run {
                 self.txns.read_edges(num(1), &newer, &locked);
                 "ok".to_string()
             }
-            "commit" => self.commit(&words),
-            "abort" => outcome(self.txns.abort(num(1)), |()| "ok".to_string()),
-            "refresh" => {
+            CMD_COMMIT => self.commit(&words),
+            CMD_ABORT => outcome(self.txns.abort(num(1)), |()| "ok".to_string()),
+            CMD_REFRESH => {
                 self.txns.refresh_visible(num(1));
                 "ok".to_string()
             }
-            "prune" => {
+            CMD_PRUNE => {
                 self.txns.prune();
                 "ok".to_string()
             }
@@ -356,7 +393,7 @@ impl Run {
     fn write(&mut self, words: &[&str]) -> String {
         let num = |i: usize| -> u64 { words[i].parse().unwrap() };
         let (id, tid, rowid) = (num(1), num(2) as u32, num(3));
-        let put = words[4] == "put";
+        let put = words[4] == OP_PUT;
         let (new, check) = if put {
             (Some(parse_row(words[5])), 6)
         } else {
@@ -366,7 +403,7 @@ impl Run {
             Err(f) => fault_text(f),
             Ok(Lock::Done) => "ok done".to_string(),
             Ok(Lock::Check(_)) => {
-                if words[check] == "ok" {
+                if words[check] == WORD_OK {
                     self.txns
                         .finish_write(id, tid, rowid, new, parse_row(words[check + 1]));
                     "ok written".to_string()
@@ -381,7 +418,7 @@ impl Run {
     fn commit(&mut self, words: &[&str]) -> String {
         let num = |i: usize| -> u64 { words[i].parse().unwrap() };
         let (id, ts, lsn, end) = (num(1), num(2), num(3), num(4));
-        let group_ok = words[5] == "ok";
+        let group_ok = words[5] == WORD_OK;
         match self.txns.is_read_only(id) {
             Err(f) => fault_text(f),
             Ok(true) => outcome(self.txns.commit_read_only(id, end), |snap| {
@@ -474,39 +511,51 @@ impl Generator {
     }
     fn line(&mut self) -> String {
         match self.rng.range(0, 99) {
-            0 if self.rng.chance(50) => format!("slack {}", self.rng.range(0, 24)),
+            0 if self.rng.chance(50) => format!("{CMD_SLACK} {}", self.rng.range(0, 24)),
             0 => format!(
-                "limits {} {}",
+                "{CMD_LIMITS} {} {}",
                 self.rng.range(1, DEFAULT_MAX_ACTIVE as u64),
                 self.rng.range(1, 6)
             ),
             1..=14 => {
                 self.began += 1;
-                let iso = if self.rng.chance(75) { "ssi" } else { "snap" };
-                format!("begin {iso}")
+                let iso = if self.rng.chance(75) {
+                    MODE_SSI
+                } else {
+                    MODE_SNAP
+                };
+                format!("{CMD_BEGIN} {iso}")
             }
-            15..=24 => format!("insert {} {} {}", self.id(), self.tid(), self.row()),
+            15..=24 => format!("{CMD_INSERT} {} {} {}", self.id(), self.tid(), self.row()),
             25..=44 => {
                 let (id, tid, rowid) = (self.id(), self.tid(), self.rowid());
                 let check = if self.rng.chance(85) {
-                    format!("ok {}", self.row())
+                    format!("{WORD_OK} {}", self.row())
                 } else {
-                    "fail".to_string()
+                    WORD_FAIL.to_string()
                 };
                 if self.rng.chance(75) {
-                    format!("write {id} {tid} {rowid} put {} {check}", self.row())
+                    format!(
+                        "{CMD_WRITE} {id} {tid} {rowid} {OP_PUT} {} {check}",
+                        self.row()
+                    )
                 } else {
-                    format!("write {id} {tid} {rowid} del {check}")
+                    format!("{CMD_WRITE} {id} {tid} {rowid} {OP_DEL} {check}")
                 }
             }
-            45..=54 => format!("siread {} row {} {}", self.id(), self.tid(), self.rowid()),
-            55..=58 => format!("siread {} table {}", self.id(), self.tid()),
+            45..=54 => format!(
+                "{CMD_SIREAD} {} {TARGET_ROW} {} {}",
+                self.id(),
+                self.tid(),
+                self.rowid()
+            ),
+            55..=58 => format!("{CMD_SIREAD} {} {TARGET_TABLE} {}", self.id(), self.tid()),
             59..=66 => {
                 let lo = self.rng.range(0, SMALL_NUMBERS);
                 let hi = self.rng.range(lo, SMALL_NUMBERS);
                 let col = self.rng.range(0, COLUMNS - 1);
                 format!(
-                    "siread {} range {} {col} u{lo} u{hi}",
+                    "{CMD_SIREAD} {} {TARGET_RANGE} {} {col} u{lo} u{hi}",
                     self.id(),
                     self.tid()
                 )
@@ -520,28 +569,32 @@ impl Generator {
                     .collect();
                 let join = |v: Vec<String>| {
                     if v.is_empty() {
-                        "-".to_string()
+                        WORD_NONE.to_string()
                     } else {
                         v.join(",")
                     }
                 };
-                format!("edges {} {} {}", self.id(), join(newer), join(locked))
+                format!("{CMD_EDGES} {} {} {}", self.id(), join(newer), join(locked))
             }
             73..=88 => {
                 self.ts += 1;
                 self.lsn += self.rng.range(1, 3);
-                let group = if self.rng.chance(90) { "ok" } else { "fail" };
+                let group = if self.rng.chance(90) {
+                    WORD_OK
+                } else {
+                    WORD_FAIL
+                };
                 format!(
-                    "commit {} {} {} {} {group}",
+                    "{CMD_COMMIT} {} {} {} {} {group}",
                     self.id(),
                     self.ts,
                     self.lsn,
                     self.ts - 1
                 )
             }
-            89..=93 => format!("abort {}", self.id()),
-            94..=97 => format!("refresh {}", self.rng.range(0, self.lsn + 1)),
-            _ => "prune".to_string(),
+            89..=93 => format!("{CMD_ABORT} {}", self.id()),
+            94..=97 => format!("{CMD_REFRESH} {}", self.rng.range(0, self.lsn + 1)),
+            _ => CMD_PRUNE.to_string(),
         }
     }
 }
@@ -570,7 +623,7 @@ fn vesper_txns_match_the_rust_table_on_scripts() {
         Ok(path) => path,
         Err(why) => {
             assert!(
-                std::env::var_os("TEST_SRCDIR").is_none(),
+                std::env::var_os(RUNFILES_DIR_ENV).is_none(),
                 "no shipped compiler under Bazel: {why}"
             );
             eprintln!("skipped: {why}");
