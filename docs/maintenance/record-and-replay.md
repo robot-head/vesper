@@ -281,6 +281,13 @@ whose array length names an enum member, and bounds checks in emitted CLIF.
 On POSIX systems it also replaces a lockfile and an interface with 255-byte
 names, parses both outputs as JSON and checks for leftover temporary files.
 
+`tests/cli/check-fixtures` reads the capability-effect and tensor fixtures
+from the repository. It checks the accepted filenames, diagnostic codes
+and spans, and the tensor messages and source fragments. The evaluator and
+JIT must both print each accepted capability program's recorded result.
+The replay checks the source of `lean/CapabilityEffects.lean` and runs Lean
+when `VESPER_LEAN` names the absolute path to the executable.
+
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
