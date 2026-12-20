@@ -322,6 +322,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-warp-cache",
     "packages/vesper-warp-crypto",
     "packages/vesper-warp-retry",
+    "packages/vesper-warp-streams",
     "packages/vesper-warp-tls",
     "packages/vesper-warp-udp",
     "packages/vesper-warp-umem",
