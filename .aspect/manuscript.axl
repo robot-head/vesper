@@ -437,6 +437,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaPredMachine.lean",
         "packages/vesper-egraph/proofs/ArenaConstantPool.lean",
         "packages/vesper-egraph/proofs/ArenaMissingValue.lean",
+        "packages/vesper-egraph/proofs/ArenaPredEdges.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
@@ -502,6 +503,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalDispatch.lean",
         "packages/vesper-check-diagnostics/ModalCrossing.lean",
         "packages/vesper-check-diagnostics/ModalArgument.lean",
+        "packages/vesper-check-diagnostics/ModalAccess.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -1117,6 +1119,57 @@ _FIELD_TESTS = """test {
     fn test_method_unexpected_marker() -> bool { visit_probe(8, 1, false, false, 12, 8, TyPass::In) }
     fn test_method_ghost_context() -> bool { visit_probe(7, 0, true, false, 1, 8, TyPass::In) }
 
+    fn read_guard(in s: ReadState, id: u64) -> bool { s.stack.len() != 0 && id == 0 }
+    fn read_consume(inout s: ReadState, id: u64, e: ExprNode, pass: u8) {
+        s.loop_floor = s.loop_floor +% 1;
+    }
+    fn read_probe(bits: u64, pass: u8, borrowed: bool, ghost: bool, context: bool, capture: bool, expected: u64, reason: u32) -> bool {
+        let mut state = ReadState {
+            locals: ChunkSeq::new[Local](),
+            stack: ChunkSeq::new[u64](),
+            error: Option::None,
+            loop_floor: 0,
+            usage: ChunkSeq::new[Obligation](),
+            capture_from: if capture { 1 } else { 0 },
+            closed_ghost: false,
+            captures: 0,
+        };
+        let empty = local_read(in read_guard, in read_consume, 99, inout state, 0, cross_read(7), context, pass);
+        if empty.bits != 0 || state.loop_floor != 0 { return false; }
+        local_bind(inout state, 99, 5, plain(99, bits), ghost, borrowed);
+        let stack = !borrowed && (bits & MODE_LIFO_BIT) != 0;
+        let limited = !borrowed && (bits & LIMITED) != 0;
+        if (state.stack.len() != 0) != stack || (state.usage.len() != 0) != limited { return false; }
+        let v = local_read(in read_guard, in read_consume, 99, inout state, 0, cross_read(7), context, pass);
+        let correct = match state.error {
+            None => reason == 0,
+            Some(d) => match d.reason {
+                GateReason::Lifo => reason == 1,
+                GateReason::ModeMismatch => reason == 2,
+                GateReason::GhostLeak => reason == 3,
+                GateReason::GhostEffect => reason == 4,
+                _ => false,
+            },
+        };
+        correct && v.bits == expected && state.loop_floor == 1
+            && (state.stack.len() != 0) == (stack && pass != TyPass::Sink)
+            && state.captures == if capture { bits } else { 0 }
+    }
+    fn test_method_read_usage() -> bool {
+        read_probe(MODE_LINEAR_BIT | MODE_PINNED_BIT, TyPass::In, false, false, false, true, MODE_PINNED_BIT, 0)
+    }
+    fn test_method_read_borrow() -> bool {
+        read_probe(MODE_AFFINE_BIT | MODE_PINNED_BIT, TyPass::In, true, false, false, false, EXTERNAL | MODE_PINNED_BIT, 0)
+    }
+    fn test_method_read_borrowed_lifo() -> bool {
+        read_probe(MODE_LIFO_BIT, TyPass::Sink, true, false, false, false, EXTERNAL | MODE_LIFO_BIT, 1)
+    }
+    fn test_method_read_capture() -> bool { read_probe(MODE_LIFO_BIT, TyPass::In, false, false, false, true, MODE_LIFO_BIT, 1) }
+    fn test_method_read_pop() -> bool { read_probe(MODE_LIFO_BIT, TyPass::Sink, false, false, false, false, MODE_LIFO_BIT, 0) }
+    fn test_method_read_exclusive() -> bool { read_probe(MODE_CONTENDED_BIT, TyPass::Inout, false, false, false, false, MODE_CONTENDED_BIT, 2) }
+    fn test_method_read_ghost() -> bool { read_probe(0, TyPass::In, false, true, false, false, 0, 3) }
+    fn test_method_read_effect() -> bool { read_probe(OWNED, TyPass::Sink, false, false, true, false, OWNED, 4) }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -1172,6 +1225,14 @@ _METHOD_TESTS = [
     "test_method_erased_receiver",
     "test_method_unexpected_marker",
     "test_method_ghost_context",
+    "test_method_read_usage",
+    "test_method_read_borrow",
+    "test_method_read_borrowed_lifo",
+    "test_method_read_capture",
+    "test_method_read_pop",
+    "test_method_read_exclusive",
+    "test_method_read_ghost",
+    "test_method_read_effect",
     "test_method_graph_tuple",
     "test_method_graph_alias",
     "test_method_graph_parameter",
@@ -1777,6 +1838,38 @@ def _argument_input(ctx, root, ast):
     ])
     return "\n".join(parts)
 
+_MODAL_USAGE = "packages/vesper-check-diagnostics/src/modal_usage.ves"
+
+def _local_input(ctx, root):
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    usage = ctx.std.fs.read_to_string(root + "/" + _MODAL_USAGE)
+    ghost = ctx.std.fs.read_to_string(root + "/" + _GENERATED["GhostCorrespondence"].source)
+    flow = _checker_piece(state, "pub struct Flow {", "pub fn fail(")
+    fields = ["locals", "stack", "error", "loop_floor", "usage", "capture_from", "closed_ghost", "captures"]
+    parts = [
+        _checker_piece(usage, "pub copy struct Obligation {", "pub fn acquire("),
+        "pub struct ReadState {",
+    ]
+    for name in fields:
+        matches = [line for line in flow.splitlines() if line.startswith("    " + name + ": ")]
+        _require(len(matches) == 1, "Missing local read field " + name)
+        parts.append(matches[0])
+    parts.extend(["}", _checker_piece(ghost, "pub fn runtime_leak(", "pub fn runtime_slot(")])
+    acquire = _checker_piece(usage, "pub fn acquire(", "pub fn consume(")
+    parts.append(_arena_bind(acquire, "s.{usage, locals}: Flow", "s: ReadState"))
+    bind = _checker_piece(state, "pub fn bind(", "pub fn find_local(")
+    bind = _arena_bind(bind, "s.{locals, stack, usage}: Flow,", "s: ReadState, missing: u32,")
+    bind = _arena_bind(bind, "pub fn bind(", "pub fn local_bind(")
+    parts.append(_arena_bind(bind, "none()", "missing"))
+    marker = "pub fn read(inout s: Flow,"
+    _require(state.count(marker) == 1, "Missing local read")
+    args = "pub fn local_read(in active: fn(in ReadState, u64) -> bool, in consume: fn(inout ReadState, u64, ExprNode, u8), missing: u32, inout s: ReadState,"
+    read = args + state.partition(marker)[2]
+    read = _arena_bind(read, "active_guard(in s,", "active(in s,")
+    read = _arena_bind(read, "plain(0)", "plain(missing, 0)")
+    parts.append(read.replace("fail(inout s,", "fail(inout s.error,"))
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1820,6 +1913,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_dispatch_input(ctx, root, resolver))
     parts.append(_crossing_input(ctx, root))
     parts.append(_argument_input(ctx, root, ast))
+    parts.append(_local_input(ctx, root))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -9719,38 +9813,45 @@ fn main() -> u64 {
     if branches.ssa.pred(then_block, 0) != instruction || branches.ssa.pred(else_block, 0) != instruction {
         return 73;
     }
-    // Both incoming blocks define two variables. Only the differing one needs a parameter.
+    // Both incoming blocks define three variables. Two retained parameters force edge-list relocation.
     let join = branches.create_block();
     let uniform = branches.declare_var(TyCode::I64);
     let differing = branches.declare_var(TyCode::I64);
+    let reversed = branches.declare_var(TyCode::I64);
     branches.position = then_block;
     branches.def_var(uniform, low);
     branches.def_var(differing, high);
+    branches.def_var(reversed, low);
     branches.jump(join, in empty_args.as_slice());
     let left_jump = branches.last;
     branches.position = else_block;
     branches.def_var(uniform, low);
     branches.def_var(differing, low);
+    branches.def_var(reversed, high);
     branches.jump(join, in empty_args.as_slice());
     let right_jump = branches.last;
     branches.position = join;
     let merged = branches.use_var(uniform);
     let retained = branches.use_var(differing);
-    if !branches.ok() || branches.f.nparams(join) != 2 || branches.ssa.npreds(join) != 2 {
+    let other = branches.use_var(reversed);
+    if !branches.ok() || branches.f.nparams(join) != 3 || branches.ssa.npreds(join) != 2 {
         return 190;
     }
     branches.seal_block(join);
-    if !branches.ok() || !branches.ssa.is_sealed(join) || branches.f.nparams(join) != 1
+    if !branches.ok() || !branches.ssa.is_sealed(join) || branches.f.nparams(join) != 2
         || branches.f.resolve(merged) != low || branches.f.param(join, 0) != retained
         || branches.f.val(retained).b != 0 || branches.f.resolve(retained) != retained
+        || branches.f.param(join, 1) != other || branches.f.val(other).b != 1
         || branches.ssa.results.len() != 0 || branches.ssa.call_kind.len() != 0
         || branches.ssa.call_a.len() != 0 || branches.ssa.call_b.len() != 0 { return 191; }
     let left_edge = branches.f.dest(branches.f.dest_id(left_jump, 0));
     let right_edge = branches.f.dest(branches.f.dest_id(right_jump, 0));
-    if left_edge.an != 1 || right_edge.an != 1 || u32_at(in branches.f.args, w(left_edge.a0)) != high
-        || u32_at(in branches.f.args, w(right_edge.a0)) != low { return 192; }
+    if left_edge.an != 2 || right_edge.an != 2 || u32_at(in branches.f.args, w(left_edge.a0)) != high
+        || u32_at(in branches.f.args, w(right_edge.a0)) != low
+        || u32_at(in branches.f.args, w(left_edge.a0) +% 1) != low
+        || u32_at(in branches.f.args, w(right_edge.a0) +% 1) != high { return 192; }
     branches.seal_block(join);
-    if branches.f.nparams(join) != 1 || branches.f.dest(branches.f.dest_id(right_jump, 0)).an != 1 {
+    if branches.f.nparams(join) != 2 || branches.f.dest(branches.f.dest_id(right_jump, 0)).an != 2 {
         return 193;
     }
     // With no incoming definitions the resolver emits a typed zero for each pending read.
@@ -13287,6 +13388,7 @@ _GRAPH_RUN = _MODAL + "GraphRun."
 _MODAL_DISPATCH = _MODAL + "Dispatch."
 _MODAL_CROSSING = _MODAL + "Crossing."
 _MODAL_ARGUMENT = _MODAL + "Argument."
+_MODAL_ACCESS = _MODAL + "Access."
 _CROSSING = [
     _MODAL + "type_paths", _MODAL + "field_inputs", _MODAL + "source_paths",
     _MODAL + "emitted_defaults", "Vesper.crossing_defaults", "Vesper.crossing_conflict",
@@ -14206,6 +14308,42 @@ _RESUME_DEPS = {
     _TEMPORARY + "queue_missing": [
         _TEMPORARY + "queue_result", _TEMPORARY + "collected_value", _TEMPORARY + "collect_trim",
         _TEMPORARY + "lookup_missing", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "relocate_args": [
+        _TRANSFER + "copyPreds", _TEMPORARY + "installEdge",
+        _RESUME_EMITTED + "$block_Func::append_dest_arg_7" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "append_edge": [
+        _TEMPORARY + "relocate_args", _TEMPORARY + "growEdge", _TRANSFER + "addPred",
+        _RESUME_EMITTED + "Func::append_dest_arg" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "edge_sequence": [
+        _TRANSFER + "pred_add", _TEMPORARY + "growEdge", _RESUME_EMITTED + "Func::dest",
+    ],
+    _TEMPORARY + "send_edges": [
+        _TEMPORARY + "pool_index", _TEMPORARY + "append_edge", _TEMPORARY + "sendEdges",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_30" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "send_preds": [
+        _TEMPORARY + "send_edges", _TEMPORARY + "sendPreds", _TEMPORARY + "sendPred",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_27" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "finish_tally": [
+        _TEMPORARY + "finish_missing", _TEMPORARY + "finish_same", _TEMPORARY + "send_preds",
+        _TEMPORARY + "finishTally", _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_3" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "lookup_result": [
+        _TEMPORARY + "tally_loop", _TEMPORARY + "finish_tally", _TEMPORARY + "lookupResult",
+        _RESUME_EMITTED + "Ssa::finish_predecessors_lookup" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "fits_step": [_TEMPORARY + "FitsTally", _TEMPORARY + "includePred"],
+    _TEMPORARY + "fits_scan": [_TEMPORARY + "fits_step", _TEMPORARY + "pool_index", _TEMPORARY + "tally"],
+    _TEMPORARY + "lookup_conflict": [
+        _TEMPORARY + "fits_scan", _TEMPORARY + "lookup_result", _TEMPORARY + "sendPreds",
+    ],
+    _TEMPORARY + "queue_conflict": [
+        _TEMPORARY + "queue_result", _TEMPORARY + "lookup_conflict", _TEMPORARY + "collected_value",
+        _TEMPORARY + "collect_trim", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
     ],
     _TEMPORARY + "queue_shape": [
         _TEMPORARY + "pendingCalls", _TEMPORARY + "lookupCall", _RESUME_EMITTED + "Ssa::pred",
@@ -22968,6 +23106,23 @@ _DEPENDENCIES = {
         _MODAL_ARGUMENT + "paired_visit": [
             _MODAL_ARGUMENT + "bind_exact", _MODAL_ARGUMENT + "paired_slot", _MODAL_ARGUMENT + "visit_exact",
         ],
+        _MODAL_ACCESS + "read_value": ["Vesper.$block_local_read_63", _MODAL_ACCESS + "limited", _MODAL_ACCESS + "value"],
+        _MODAL_ACCESS + "order_error": [_MODAL_ACCESS + "read_value", _MODAL_CROSSING + "first_error"],
+        _MODAL_ACCESS + "pop_exact": ["Vesper.$block_local_read_48", _MODAL_ACCESS + "order_error", _MODAL_ACCESS + "popState"],
+        _MODAL_ACCESS + "guarded_exact": [_MODAL_ACCESS + "pop_exact", _MODAL_ACCESS + "protect"],
+        _MODAL_ACCESS + "contention_exact": [_MODAL_ACCESS + "guarded_exact", _MODAL_ACCESS + "contention"],
+        _MODAL_ACCESS + "capture_exact": [_MODAL_ACCESS + "contention_exact", _MODAL_ACCESS + "capture"],
+        _MODAL_ACCESS + "effect_exact": [_MODAL_ACCESS + "capture_exact", _MODAL_ACCESS + "ghostEffect"],
+        _MODAL_ACCESS + "access_exact": [_MODAL_ACCESS + "effect_exact", "Vesper.runtime_leak", _MODAL_ACCESS + "access"],
+        _MODAL_ACCESS + "read_exact": ["Vesper.local_read", _MODAL_ACCESS + "access_exact", "Vesper.plain"],
+        _MODAL_ACCESS + "returned_value": [_MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "value"],
+        _MODAL_ACCESS + "bind_exact": [
+            "Vesper.local_bind", "Vesper.acquire", _MODAL + "push_local_exact", _MODAL_ACCESS + "install",
+        ],
+        _MODAL_ACCESS + "bound_read": [
+            _MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "bind_exact", _MODAL + "binding_shadows", _MODAL + "binding_installed",
+        ],
+        _MODAL_ACCESS + "restriction_read": [_MODAL_ACCESS + "returned_value", _MODAL + "has", _MODAL + "restriction"],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -24631,7 +24786,7 @@ def _bootstrap_evidence(ctx):
                 _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
                 _MODAL_USAGE, _MODAL_GRAPH, _MODAL_QUERIES,
                 _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE, _INTERNER, _MODAL_CALLS,
-                _MODAL_GATE, _MODAL_BUILTINS, _MODAL_GHOST, _GENERATED["GhostCorrespondence"].source,
+                _MODAL_GATE, _MODAL_BUILTINS, _MODAL_GHOST, _GENERATED["GhostCorrespondence"].source, _MODAL_USAGE,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
