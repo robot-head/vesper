@@ -276,6 +276,11 @@ for `data/inc.golden` and checks that the receiver read precedes the
 update in the extracted definition. A Rust test file can be removed when
 the Vesper suite covers all of its invocations, outputs and assertions.
 
+`tests/cli/compiler-output` checks array diagnostics, formatting, a package
+whose array length names an enum member, and bounds checks in emitted CLIF.
+On POSIX systems it also replaces a lockfile and an interface with 255-byte
+names, parses both outputs as JSON and checks for leftover temporary files.
+
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
