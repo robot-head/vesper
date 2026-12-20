@@ -300,6 +300,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-verify-source/kernel-audit",
     "packages/vesper-vesperw",
     "packages/vesper-vsys",
+    "packages/vesper-warp-streams",
     "packages/vesper-wasm-backend",
     "packages/vesper-wasm-input",
     "packages/vesper-wit-component",
