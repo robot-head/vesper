@@ -5,7 +5,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
+            deps = [
+                "//crates/vesper-vault:port_package",
+                "//packages/vesper-crypto:package",
+            ],
         ),
     ],
     "crates/vesper-aether": [
