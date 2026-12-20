@@ -405,6 +405,37 @@ fn wit_external_ids_validate_strings_and_reject_duplicate_function_metadata() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_trailing_tuple_commas_preserve_arity_and_nested_bindings() {
+    const SOURCE: &str = "package ex:tuples;
+        interface api {
+            record pair { field: tuple<u32, string,> }
+            run: func(arg: tuple<option<bool>, option<tuple<u32,>>,>)
+                -> tuple<result<u32, pair>, tuple<f32, u32,>,>;
+        }
+        world main {
+            import api;
+            export single: func() -> tuple<u32,>;
+            export many: func(pair: tuple<string, s32,>) -> tuple<option<bool>, result,>;
+        }";
+    let expected = generate(SOURCE, None).unwrap();
+    compare_port(SOURCE, "", &expected);
+    compare_port(&SOURCE.replace(",>", ">"), "", &expected);
+    for invalid in [
+        "tuple<>",
+        "tuple<,>",
+        "tuple<u32,,>",
+        "option<u32,>",
+        "result<u32,>",
+    ] {
+        let source = format!("package a:b; world w {{ export run: func() -> {invalid}; }}");
+        let failure = generate(&source, None).unwrap_err();
+        assert!(matches!(failure, WitGenError::Parse(_)), "{invalid}");
+        compare_diagnostic(&source, "", Some(&failure));
+    }
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
