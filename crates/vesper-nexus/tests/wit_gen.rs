@@ -49,6 +49,15 @@ fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
         }
     };
     assert_eq!(d.status(), expected, "{world}: {wit}");
+    if let Some(error @ (WitGenError::Unsupported { .. } | WitGenError::NameCollision { .. })) =
+        failure
+    {
+        assert_eq!(
+            d.message().as_slice(),
+            error.to_string().as_bytes(),
+            "{world}: {wit}"
+        );
+    }
     fn read(bytes: &[u8]) -> &str {
         std::str::from_utf8(bytes).unwrap()
     }
