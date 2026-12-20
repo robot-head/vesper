@@ -21,6 +21,10 @@ const NODE_ENUM: u64 = 5;
 const NODE_BOX: u64 = 6;
 // A scalar box has no vtable and owns only its block.
 const NODE_SCALAR_BOX: u64 = 7;
+// A plain box with one child tree. A handle occupies the first word,
+// while an aggregate starts at the block address.
+const NODE_BOX_HANDLE: u64 = 8;
+const NODE_BOX_INLINE: u64 = 9;
 // `codegen_swap::ty_code(types::I64)`: a sequence handle's word.
 const TY_CODE_HANDLE: u64 = 4;
 // A `NODE_SEQ`'s flags: its elements need a drop, they are aggregates, and
@@ -194,16 +198,6 @@ impl Gen {
     fn body_seq_elements(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
         let boxed = self.is_box(elem);
-        let scalar_box = boxed && !self.body_box_dyn(elem);
-        if scalar_box {
-            let payload = default_type(inout self.ctx.types, self.ctx.types.arg(elem, 0));
-            if !self.body_register(payload)
-                || type_needs_drop(inout self.ctx, payload)
-                || contains_box(inout self.ctx, payload)
-            {
-                return false;
-            }
-        }
         if !boxed && contains_box(inout self.ctx, elem) {
             return false;
         }
@@ -246,11 +240,35 @@ impl Gen {
         r#out.push(self.body_display_hash(elem));
         r#out.push(if aggregate { ELEMENT_IS_AGGREGATE } else { 0 });
         r#out.push(scalar_ty);
-        if scalar_box {
-            r#out.push(NODE_SCALAR_BOX);
-            return true;
+        !needs || self.body_drop_tree(elem, inout r#out)
+    }
+
+    fn body_plain_box_tree(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        if self.drop_depth >= MAX_DROP_TREE_DEPTH {
+            return false;
         }
-        ! needs || self.body_drop_tree(elem, inout r#out)
+        let payload = default_type(inout self.ctx.types, self.ctx.types.arg(t, 0));
+        let handle = self.is_box(payload) || self.body_seq_type(payload);
+        if !handle {
+            if contains_box(inout self.ctx, payload) {
+                return false;
+            }
+            if !type_needs_drop(inout self.ctx, payload) {
+                r#out.push(NODE_SCALAR_BOX);
+                return self.body_register(payload);
+            }
+        }
+        r#out.push(
+            if handle {
+                NODE_BOX_HANDLE
+            } else {
+                NODE_BOX_INLINE
+            }
+        );
+        self.drop_depth = add(self.drop_depth, 1);
+        let ok = self.body_drop_tree(payload, inout r#out);
+        self.drop_depth = self.drop_depth -% 1;
+        ok
     }
 
     // `encode_drop_tree_world` of a value of type `t` that owns something:
@@ -263,6 +281,9 @@ impl Gen {
         if self.body_box_dyn(d) {
             r#out.push(NODE_BOX);
             return true;
+        }
+        if self.is_box(d) {
+            return self.body_plain_box_tree(d, inout r#out);
         }
         if self.body_string_type(d) {
             r#out.push(NODE_STR);
