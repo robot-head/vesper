@@ -10,7 +10,8 @@ use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
 #[cfg(not(target_arch = "wasm32"))]
 use vesper_nexus::wit_gen::{
     WIT_COLLISION, WIT_COMPONENT, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD,
-    WitBindings, wit_bindings, wit_diagnostic, wit_missing_export, wit_rust, wit_vesper,
+    WitBindings, wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for,
+    wit_missing_export, wit_rust, wit_vesper,
 };
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
@@ -382,7 +383,13 @@ fn check_wit_sources(
                     parse += 1;
                     WIT_PARSE
                 }
-                Err(WitGenError::World(_)) => {
+                Err(WitGenError::World(detail)) => {
+                    let diagnostic = wit_diagnostic(source.as_bytes(), selector);
+                    assert_eq!(
+                        diagnostic.as_ref().message().as_slice(),
+                        detail.as_bytes(),
+                        "{path:?} {selector:?}"
+                    );
                     world += 1;
                     WIT_WORLD
                 }
@@ -592,6 +599,44 @@ fn wit_interface_diagnostics_keep_the_failing_context() {
         compare_diagnostic(source, "", Some(&failure));
         assert_eq!(wit_bindings(source.as_bytes(), "").unwrap_err(), status);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_explicit_empty_selector_preserves_package_validation_and_diagnostics() {
+    let source = "package app:root@1.0.0; world main {}
+        package dep:api@2.0.0 { world w {} }
+        package dep:api@1.0.0 { world w {} }";
+    compare_port(source, "", &generate(source, None).unwrap());
+    let explicit = wit_bindings_for(source.as_bytes(), "main").unwrap();
+    assert_eq!(explicit.as_ref().world().as_slice(), b"app:root/main@1.0.0");
+    for selector in [
+        "",
+        " /* empty */ ",
+        "unknown",
+        "dep:api/w",
+        "dep:api/w@3.0.0",
+        "dep:api/unknown@1.0.0",
+        "missing:pkg/name",
+    ] {
+        let Err(WitGenError::World(detail)) = generate(source, Some(selector)) else {
+            panic!("expected a world selection error for {selector:?}");
+        };
+        assert_eq!(
+            wit_bindings_for(source.as_bytes(), selector).unwrap_err(),
+            WIT_WORLD
+        );
+        let diagnostic = wit_diagnostic_for(source.as_bytes(), selector);
+        assert_eq!(diagnostic.as_ref().status(), WIT_WORLD);
+        assert_eq!(
+            diagnostic.as_ref().message().as_slice(),
+            detail.as_bytes(),
+            "{selector:?}"
+        );
+    }
+    let invalid = b"package app:root; world broken { import invalid: func(; }";
+    assert_eq!(wit_bindings_for(invalid, "").unwrap_err(), WIT_PARSE);
+    assert_eq!(wit_diagnostic_for(invalid, "").as_ref().status(), WIT_PARSE);
 }
 
 fn golden(name: &str) -> PathBuf {
