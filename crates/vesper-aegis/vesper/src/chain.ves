@@ -10,7 +10,7 @@ use self::der_cert::{
     parse_spki_ec_key,
     parse_spki_key_bits,
 };
-use self::error::{AttestError, ParseError};
+use self::error::{AttestError, ParseError, WHAT_PEM_MALFORMED, WHAT_PEM_NO_CERTIFICATES};
 use self::pki_der::{byte_at, wget};
 use self::pem::{decode_pem_certificates, decode_pem_public_key};
 use self::pki_path::{
@@ -53,8 +53,6 @@ use self::what_policy::{
     WP_LEAF_KEY_CURVE,
     WP_LEAF_KEY_NOT_EC,
     WP_LEAF_KEY_SPKI,
-    WP_PEM_MALFORMED,
-    WP_PEM_NO_CERTIFICATES,
     WP_PKI_BARE,
     WP_PKI_LEAF,
     WP_PKI_ROOT,
@@ -306,7 +304,8 @@ pub fn ec_from_raw_xy(curve: Curve, in xy: Slice[u8]) -> EcPublicKey eff [Fail[A
 // Build from an uncompressed SEC1 point (as in CCA realm tokens).
 pub fn ec_from_sec1(curve: Curve, in sec1: Slice[u8]) -> EcPublicKey eff [Fail[AttestError]] {
     if sec1.len() != (SEC1_PREFIX_LEN +% (EC_POINT_COORDINATES *% curve_scalar_len(curve)))
-        || byte_at(in sec1, 0) != SEC1_UNCOMPRESSED_WORD {
+        || byte_at(in sec1, 0) != SEC1_UNCOMPRESSED_WORD
+    {
         Fail::raise(key_error(WP_KEY_SEC1_POINT));
     }
     let mut copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](sec1.len());
@@ -317,8 +316,12 @@ pub fn ec_from_sec1(curve: Curve, in sec1: Slice[u8]) -> EcPublicKey eff [Fail[A
 // Verify a fixed-width `r || s` ECDSA signature (SHA-256 for P-256, SHA-384
 // for P-384). The curve-point check is done by the crypto shim. `what` is the
 // text code of the `BadSignature` error.
-pub fn ec_verify_fixed(in key: EcPublicKey, in message: Slice[u8], in r_s: Slice[u8], what: u64)
-    eff [Fail[AttestError], Ffi[Crypto]] {
+pub fn ec_verify_fixed(
+    in key: EcPublicKey,
+    in message: Slice[u8],
+    in r_s: Slice[u8],
+    what: u64
+) eff [Fail[AttestError], Ffi[Crypto]] {
     if !ecdsa_verify(curve_fixed_alg(key.curve), in key.sec1.as_slice(), in message, in r_s) {
         Fail::raise(AttestError::AeBadSignature(what));
     }
@@ -364,7 +367,10 @@ fn ec_key_from_spki(
         },
         Option::None => {},
     }
-    ec_from_sec1(parsed, in spki_der[wget(in o, SPKI_EC_OUT_BITS_START)..wget(in o, SPKI_EC_OUT_BITS_END)])
+    ec_from_sec1(
+        parsed,
+        in spki_der[wget(in o, SPKI_EC_OUT_BITS_START)..wget(in o, SPKI_EC_OUT_BITS_END)]
+    )
 }
 
 // Decode a DER `SubjectPublicKeyInfo` holding an uncompressed P-256 or P-384
@@ -380,8 +386,12 @@ pub fn parse_spki_ec(in spki_der: Slice[u8]) -> EcPublicKey eff [Fail[AttestErro
     )
 }
 
-fn leaf_key_from_spki(in leaf: Slice[u8], s: u64, e: u64, curve: Curve) -> EcPublicKey
-    eff [Fail[AttestError]] {
+fn leaf_key_from_spki(
+    in leaf: Slice[u8],
+    s: u64,
+    e: u64,
+    curve: Curve
+) -> EcPublicKey eff [Fail[AttestError]] {
     ec_key_from_spki(
         in leaf[s..e],
         Option::Some(curve),
@@ -564,7 +574,14 @@ pub fn verify_chain(
     curve: Curve,
 ) -> EcPublicKey eff [Fail[AttestError], Ffi[Crypto]] {
     let none = der_list_new();
-    let (s, e) = verify_path(in leaf, in intermediates, in root, now_ns, in none, RevocationScope::RsNone);
+    let (s, e) = verify_path(
+        in leaf,
+        in intermediates,
+        in root,
+        now_ns,
+        in none,
+        RevocationScope::RsNone
+    );
     leaf_key_from_spki(in leaf, s, e, curve)
 }
 
@@ -643,7 +660,11 @@ fn raw_cert(in der: Slice[u8]) -> ChunkSeq[u64] eff [Fail[AttestError]] {
     let status = parse_raw_cert(in der, inout res.as_slice_mut());
     if status != RAW_CERT_OK {
         // Unknown parts read as the outer one (`RAW_CERT_ERR_OUTER` = 1).
-        let part = if status <= RAW_CERT_ERR_LAST { status } else { 1 };
+        let part = if status <= RAW_CERT_ERR_LAST {
+            status
+        } else {
+            1
+        };
         Fail::raise(chain_text(WP_CERT_DER +% part));
     }
     res
@@ -653,8 +674,10 @@ fn raw_cert(in der: Slice[u8]) -> ChunkSeq[u64] eff [Fail[AttestError]] {
 // valid signature by `issuer`'s key, with one of the path algorithms. No
 // validity-period or extension checks: this is for pinned CA certificates,
 // which webpki will not verify as end entities.
-pub fn verify_issued_by(in child: Slice[u8], in issuer: Slice[u8])
-    eff [Fail[AttestError], Ffi[Crypto]] {
+pub fn verify_issued_by(
+    in child: Slice[u8],
+    in issuer: Slice[u8]
+) eff [Fail[AttestError], Ffi[Crypto]] {
     let c = raw_cert(in child);
     let i = raw_cert(in issuer);
     let cw = c.as_slice();
@@ -669,7 +692,9 @@ pub fn verify_issued_by(in child: Slice[u8], in issuer: Slice[u8])
             if k >= n {
                 break;
             }
-            if byte_at(in child, wget(in cw, RAW_CERT_ISSUER) +% k) != byte_at(in issuer, wget(in iw, RAW_CERT_SUBJECT) +% k) {
+            if byte_at(in child, wget(in cw, RAW_CERT_ISSUER) +% k)
+                != byte_at(in issuer, wget(in iw, RAW_CERT_SUBJECT) +% k)
+            {
                 same = false;
                 break;
             }
@@ -689,8 +714,16 @@ pub fn verify_issued_by(in child: Slice[u8], in issuer: Slice[u8])
         Fail::raise(chain_text(WP_ISSUER_SPKI));
     }
     let bw = bits.as_slice();
-    let (ka_s, ka_e) = sequence_contents(in issuer, wget(in iw, RAW_CERT_SPKI_ALG), wget(in iw, RAW_CERT_SPKI_ALG +% 1));
-    let (sa_s, sa_e) = sequence_contents(in child, wget(in cw, RAW_CERT_SIG_ALG), wget(in cw, RAW_CERT_SIG_ALG +% 1));
+    let (ka_s, ka_e) = sequence_contents(
+        in issuer,
+        wget(in iw, RAW_CERT_SPKI_ALG),
+        wget(in iw, RAW_CERT_SPKI_ALG +% 1)
+    );
+    let (sa_s, sa_e) = sequence_contents(
+        in child,
+        wget(in cw, RAW_CERT_SIG_ALG),
+        wget(in cw, RAW_CERT_SIG_ALG +% 1)
+    );
     // `sig_verify` takes every range in one blob: child, then issuer.
     let mut blob: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](child.len() +% issuer.len());
     blob.extend(in child);
@@ -727,7 +760,11 @@ pub fn pem_certificates(in pem: Slice[u8]) -> DerList eff [Fail[AttestError]] {
     let mut cap = PEM_INIT_CERT_CAP;
     loop {
         let mut spans = words(cap *% PEM_SPAN_STRIDE);
-        let res = decode_pem_certificates(in pem, inout der.as_slice_mut(), inout spans.as_slice_mut());
+        let res = decode_pem_certificates(
+            in pem,
+            inout der.as_slice_mut(),
+            inout spans.as_slice_mut()
+        );
         let status = res & PEM_STATUS_MASK;
         if status == PEM_STATUS_OK {
             let count = res >> PEM_STATUS_SHIFT;
@@ -745,10 +782,10 @@ pub fn pem_certificates(in pem: Slice[u8]) -> DerList eff [Fail[AttestError]] {
             return list;
         }
         if status == PEM_STATUS_EMPTY {
-            Fail::raise(AttestError::AeParse(ParseError::PePem(WP_PEM_NO_CERTIFICATES)));
+            Fail::raise(AttestError::AeParse(ParseError::PePem(WHAT_PEM_NO_CERTIFICATES)));
         }
         if status != PEM_STATUS_TOO_SMALL {
-            Fail::raise(AttestError::AeParse(ParseError::PePem(WP_PEM_MALFORMED)));
+            Fail::raise(AttestError::AeParse(ParseError::PePem(WHAT_PEM_MALFORMED)));
         }
         cap = cap *% 2;
     }
