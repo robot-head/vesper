@@ -12,6 +12,7 @@ use self::wit::{
     expect,
     eat,
     UNSUPPORTED,
+    PARSE,
     TOO_LARGE,
     COLLISION,
     USE,
@@ -108,14 +109,16 @@ fn visit(
     from_export: bool,
     inout graph: ChunkSeq[Dependency],
     inout p.{imports, exports}: Plan,
-) eff [Fail[u64]] {
+) -> bool eff [Fail[u64]] {
     let mut d = dependency(in graph.as_slice(), id);
     check(!d.visiting);
     let expose = exporting && d.export_requested;
     let require = from_export && !expose;
-    check(!(expose && d.required) && !(require && d.exported));
+    if (expose && d.required) || (require && d.exported) {
+        return false;
+    }
     if (expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
-        return;
+        return true;
     }
     d.visiting = true;
     graph.try_set(id, d);
@@ -124,7 +127,9 @@ fn visit(
         let m = item(in doc, i);
         if m.kind == USE {
             let target = m.target;
-            visit(in doc, target, expose, from_export, inout graph, inout p);
+            if !visit(in doc, target, expose, from_export, inout graph, inout p) {
+                return false;
+            }
         }
     }
     d.visiting = false;
@@ -137,9 +142,31 @@ fn visit(
         p.imports.push(id);
     }
     graph.try_set(id, d);
+    true
 }
 
-pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
+pub fn plan(
+    in b: Slice[u8],
+    in doc: Document,
+    selected: u64,
+    inout message: ChunkSeq[u8]
+) -> Plan eff [Fail[u64]] {
+    match resolve_plan(in doc, selected) {
+        Result::Ok(p) => p,
+        Result::Err(m) => {
+            text(inout message, in "interface `");
+            if m.extension == INLINE_EXPORT {
+                raw(in b, m.name, inout message);
+            } else {
+                qualified(in b, in doc, scope(in doc, m.target), inout message);
+            }
+            text(inout message, in "` transitively depends on an interface in incompatible ways");
+            Fail::raise(PARSE)
+        },
+    }
+}
+
+fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fail[u64]] {
     let mut p = Plan {
         imports: ChunkSeq::new[u64](),
         exports: ChunkSeq::new[u64](),
@@ -194,30 +221,26 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == IMPORT {
-            visit(in doc, m.target, false, false, inout graph, inout p);
+            check(visit(in doc, m.target, false, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == USE {
             let target = m.target;
-            visit(in doc, target, false, false, inout graph, inout p);
+            check(visit(in doc, target, false, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
-        if m.extension == INLINE_EXPORT {
-            visit(in doc, m.target, true, true, inout graph, inout p);
-        }
-    }
-    for i in world.members.pos..world.members.end {
-        let m = item(in doc, i);
-        if m.kind == EXPORT {
-            visit(in doc, m.target, true, true, inout graph, inout p);
+        if (m.extension == INLINE_EXPORT || m.kind == EXPORT)
+            && !visit(in doc, m.target, true, true, inout graph, inout p)
+        {
+            return Result::Err(m);
         }
     }
     p.imports.push(selected);
-    p
+    Result::Ok(p)
 }
 
 fn ordered_members(
@@ -610,7 +633,10 @@ fn lower_declaration(
 }
 
 pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
-    let mut p = plan(in doc, doc.selected);
+    let mut p = match resolve_plan(in doc, doc.selected) {
+        Result::Ok(resolved) => resolved,
+        Result::Err(_) => return Fail::raise(PARSE),
+    };
     emit(in b, in doc, inout p);
     p
 }

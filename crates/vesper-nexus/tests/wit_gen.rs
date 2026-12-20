@@ -295,14 +295,7 @@ fn wit_resources_resolve_through_plain_aliases() {
 #[ignore = "set VESPER_WIT_UI to the wit-parser 0.261.0 tests/ui directory"]
 fn upstream_wit_single_sources() {
     let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
-    check_wit_sources(
-        root.into(),
-        Corpus::ParserUi {
-            parse_messages: 158,
-        },
-        222,
-        (44, 163, 38, 21, 0),
-    );
+    check_wit_sources(root.into(), Corpus::ParserUi, 222, (44, 163, 38, 21, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,14 +306,7 @@ fn upstream_wit_compat_sources() {
     // resolver remains the oracle, even for inputs under parse-fail.
     let root = std::env::var_os("VESPER_WIT_COMPAT_UI")
         .expect("set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory");
-    check_wit_sources(
-        root.into(),
-        Corpus::ParserUi {
-            parse_messages: 159,
-        },
-        226,
-        (48, 164, 40, 21, 0),
-    );
+    check_wit_sources(root.into(), Corpus::ParserUi, 226, (48, 164, 40, 21, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -357,7 +343,7 @@ fn upstream_wit_wasmtime_sources() {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum Corpus {
-    ParserUi { parse_messages: usize },
+    ParserUi,
     Recursive,
 }
 
@@ -371,7 +357,7 @@ fn check_wit_sources(
     use std::fs;
     let mut files = Vec::new();
     let mut dirs = vec![root.clone()];
-    if matches!(corpus, Corpus::ParserUi { .. }) {
+    if matches!(corpus, Corpus::ParserUi) {
         dirs.push(root.join("parse-fail"));
     }
     while let Some(dir) = dirs.pop() {
@@ -390,7 +376,6 @@ fn check_wit_sources(
     assert_eq!(files.len(), count, "{root:?}");
     let (mut accepted, mut parse, mut world, mut unsupported) = (0, 0, 0, 0);
     let mut collisions = 0;
-    let mut parse_details = 0;
     for path in files {
         let source = fs::read_to_string(&path).unwrap();
         let mut resolve = wit_parser::Resolve::default();
@@ -410,15 +395,11 @@ fn check_wit_sources(
                 }
                 Err(WitGenError::Parse(detail)) => {
                     let diagnostic = wit_diagnostic(source.as_bytes(), selector);
-                    let message = diagnostic.as_ref().message();
-                    if !message.as_slice().is_empty() {
-                        assert_eq!(
-                            message.as_slice(),
-                            detail.as_bytes(),
-                            "{path:?} {selector:?}"
-                        );
-                        parse_details += 1;
-                    }
+                    assert_eq!(
+                        diagnostic.as_ref().message().as_slice(),
+                        detail.as_bytes(),
+                        "{path:?} {selector:?}"
+                    );
                     parse += 1;
                     WIT_PARSE
                 }
@@ -450,11 +431,6 @@ fn check_wit_sources(
             }
         }
     }
-    let expected_details = match corpus {
-        Corpus::ParserUi { parse_messages } => parse_messages,
-        Corpus::Recursive => parse,
-    };
-    assert_eq!(parse_details, expected_details, "{root:?}");
     assert_eq!(
         (accepted, parse, world, unsupported, collisions),
         expected_counts,
@@ -723,6 +699,12 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
         "package a:b; package x:y {} package x:y {}",
         "package a:b; package x:y { package x:z {} }",
         "package a:b; interface a { type t = missing; }",
+        "package a:b; interface a { type t = u32; }
+            interface b { use a.{t}; } interface c { use b.{t}; }
+            world w { export a; export c; }",
+        "package a:b; interface a { type t = u32; }
+            interface b { use a.{t}; }
+            world w { export a; export anon: interface { use a.{t}; use b.{t as u}; } }",
         "interface a { type t = list<u32 type next = u8 }",
         "interface a { type t = list<u32,> }",
         "package a:b; interface a { type t = list<option<u8>, u32>; }",
