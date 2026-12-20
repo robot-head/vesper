@@ -184,15 +184,32 @@ fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn wit_identifier_limit_counts_the_name_without_its_escape() {
-    const MAX_IDENTIFIER_BYTES: usize = 256;
-    let name = "a".repeat(MAX_IDENTIFIER_BYTES);
-    let source = format!("package ex:test; world %{name} {{}}");
-    compare_port(&source, &name, &generate(&source, Some(&name)).unwrap());
-    let longer = format!("package ex:test; world %{name}a {{}}");
-    assert!(generate(&longer, None).is_ok());
+fn wit_long_identifiers_are_bounded_by_source_and_output_size() {
+    use std::fmt::Write;
+
+    for len in [256, 257, 4096] {
+        let name = "a".repeat(len);
+        let source = format!("package ex:test; world %{name} {{ export %{name}: func(); }}");
+        compare_port(&source, &name, &generate(&source, Some(&name)).unwrap());
+    }
+    let prefix = "package ex:test; world %";
+    let suffix = " {}";
+    let name = "a".repeat(MAX_WIT_BYTES - prefix.len() - suffix.len());
+    let source = format!("{prefix}{name}{suffix}");
+    compare_port(&source, "", &generate(&source, None).unwrap());
+
+    // Each resource repeats the qualified interface name in the guest output.
+    const NAME_BYTES: usize = 65536;
+    const RESOURCES: usize = 129;
+    let interface = "a".repeat(NAME_BYTES);
+    let mut source = format!("package ex:test; interface {interface} {{");
+    for i in 0..RESOURCES {
+        write!(source, " resource r{i};").unwrap();
+    }
+    write!(source, " }} world w {{ import {interface}; }}").unwrap();
+    assert!(source.len() < MAX_WIT_BYTES);
     assert_eq!(
-        wit_bindings(longer.as_bytes(), "").unwrap_err(),
+        wit_bindings(source.as_bytes(), "").unwrap_err(),
         WIT_TOO_LARGE
     );
 }
