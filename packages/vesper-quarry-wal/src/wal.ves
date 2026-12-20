@@ -10,7 +10,15 @@
 // first torn, mismatching or out-of-sequence frame. The header, frame and
 // space-accounting arithmetic is the `wal` module of @vesper/quarry.
 use self::error::{DbError, DbErrorKind, db_error, from_device};
-use @vesper/quarry-device::{FileId, FsDevice, len, read_at, set_len, sync, write_at};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_len as dev_len,
+    device_read_at,
+    device_set_len as dev_set_len,
+    device_sync as dev_sync,
+    device_write_at,
+};
 use @vesper/quarry::wal::{
     check_reserve,
     decode_header,
@@ -142,47 +150,50 @@ fn tail_defect(code: u64) -> TailDefect {
 }
 
 // Device calls with their failures as `DbError`.
-fn device_len(in dev: FsDevice, file: FileId) -> Result[u64, DbError] eff [Ffi[QuarryOs]] {
-    match len(in dev, file) {
+fn device_len(in dev: Device, file: FileId) -> Result[u64, DbError] eff [Ffi[QuarryOs]] {
+    match dev_len(in dev, file) {
         Result::Ok(n) => Result::Ok(n),
         Result::Err(failure) => Result::Err(from_device(sink failure)),
     }
 }
 
 fn device_read(
-    in dev: FsDevice,
+    in dev: Device,
     file: FileId,
     offset: u64,
     inout buf: ChunkSeq[u8],
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
-    match read_at(in dev, file, offset, inout buf) {
+    match device_read_at(in dev, file, offset, inout buf) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(failure) => Result::Err(from_device(sink failure)),
     }
 }
 
 fn device_write(
-    in dev: FsDevice,
+    inout dev: Device,
     file: FileId,
     offset: u64,
     in data: Slice[u8],
 ) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
-    match write_at(in dev, file, offset, in data) {
+    match device_write_at(inout dev, file, offset, in data) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(failure) => Result::Err(from_device(sink failure)),
     }
 }
 
-fn device_set_len(in dev: FsDevice, file: FileId, length: u64) -> Result[bool, DbError]
-    eff [Ffi[QuarryOs]] {
-    match set_len(in dev, file, length) {
+fn device_set_len(
+    inout dev: Device,
+    file: FileId,
+    length: u64
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match dev_set_len(inout dev, file, length) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(failure) => Result::Err(from_device(sink failure)),
     }
 }
 
-fn device_sync(in dev: FsDevice, file: FileId) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
-    match sync(in dev, file) {
+fn device_sync(inout dev: Device, file: FileId) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    match dev_sync(inout dev, file) {
         Result::Ok(done) => Result::Ok(done),
         Result::Err(failure) => Result::Err(from_device(sink failure)),
     }
@@ -202,7 +213,7 @@ fn slot_header(in file: Slice[u8], slot: u64) -> ChunkSeq[u64] {
 
 // Reads the active header and all valid frames. `Ok(None)` means there is no
 // valid header at all (a never-initialized or destroyed log).
-pub fn scan(in dev: FsDevice, max_bytes: u64) -> Result[Option[Scan], DbError] eff [Ffi[QuarryOs]] {
+pub fn scan(in dev: Device, max_bytes: u64) -> Result[Option[Scan], DbError] eff [Ffi[QuarryOs]] {
     let file_len = device_len(in dev, FileId::Wal)?;
     if file_len < HEADER_BYTES {
         return Result::Ok(Option::None);
@@ -305,13 +316,13 @@ pub fn nothing_scanned() -> Scan {
     }
 }
 
-pub fn create(in dev: FsDevice, max_bytes: u64) -> Result[Wal, DbError] eff [Ffi[QuarryOs]] {
-    device_set_len(in dev, FileId::Wal, 0)?;
+pub fn create(inout dev: Device, max_bytes: u64) -> Result[Wal, DbError] eff [Ffi[QuarryOs]] {
+    device_set_len(inout dev, FileId::Wal, 0)?;
     let first = header_bytes(FIRST_GENERATION, FIRST_LSN);
-    device_write(in dev, FileId::Wal, 0, in first.as_slice())?;
+    device_write(inout dev, FileId::Wal, 0, in first.as_slice())?;
     let empty = zeroed(HEADER_SLOT);
-    device_write(in dev, FileId::Wal, HEADER_SLOT, in empty.as_slice())?;
-    device_sync(in dev, FileId::Wal)?;
+    device_write(inout dev, FileId::Wal, HEADER_SLOT, in empty.as_slice())?;
+    device_sync(inout dev, FileId::Wal)?;
     Result::Ok(wal_at(FIRST_GENERATION, FIRST_LSN, FIRST_LSN, HEADER_BYTES, max_bytes))
 }
 
@@ -381,12 +392,12 @@ pub fn append(inout wal: Wal, in record: LogRecord) -> Result[u64, DbError] {
 }
 
 // Writes and syncs everything buffered.
-pub fn flush(in dev: FsDevice, inout wal: Wal) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+pub fn flush(inout dev: Device, inout wal: Wal) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     if wal.buffer.is_empty() {
         return Result::Ok(true);
     }
-    device_write(in dev, FileId::Wal, wal.end_offset, in wal.buffer.as_slice())?;
-    device_sync(in dev, FileId::Wal)?;
+    device_write(inout dev, FileId::Wal, wal.end_offset, in wal.buffer.as_slice())?;
+    device_sync(inout dev, FileId::Wal)?;
     wal.end_offset = wal.end_offset +% wal.buffer.len();
     wal.buffer = ChunkSeq::new[u8]();
     wal.durable_lsn = wal.next_lsn -% 1;
@@ -394,10 +405,13 @@ pub fn flush(in dev: FsDevice, inout wal: Wal) -> Result[bool, DbError] eff [Ffi
 }
 
 // The WAL rule: a page with `page_lsn` may be written only after this.
-pub fn flush_to(in dev: FsDevice, inout wal: Wal, lsn: u64) -> Result[bool, DbError]
-    eff [Ffi[QuarryOs]] {
+pub fn flush_to(
+    inout dev: Device,
+    inout wal: Wal,
+    lsn: u64
+) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
     if lsn > wal.durable_lsn {
-        flush(in dev, inout wal)?;
+        flush(inout dev, inout wal)?;
     }
     Result::Ok(true)
 }
@@ -405,8 +419,8 @@ pub fn flush_to(in dev: FsDevice, inout wal: Wal, lsn: u64) -> Result[bool, DbEr
 // Starts a new empty generation at `next_lsn`. Callers must have made every
 // page durable first. Crash-safe: until the new header is durable the old
 // one wins; afterwards old frames fail the generation check.
-pub fn truncate(in dev: FsDevice, inout wal: Wal) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
-    flush(in dev, inout wal)?;
+pub fn truncate(inout dev: Device, inout wal: Wal) -> Result[bool, DbError] eff [Ffi[QuarryOs]] {
+    flush(inout dev, inout wal)?;
     let seq = wal.seq +% 1;
     if seq == 0 {
         return Result::Err(db_error(DbErrorKind::DbOverflow, in "log generation"));
@@ -414,10 +428,10 @@ pub fn truncate(in dev: FsDevice, inout wal: Wal) -> Result[bool, DbError] eff [
     // Generation 1 lives in slot 0, 2 in slot 1, 3 in slot 0, ...
     let slot = (((seq % HEADER_SLOTS) +% 1) % HEADER_SLOTS) *% HEADER_SLOT;
     let header = header_bytes(seq, wal.next_lsn);
-    device_write(in dev, FileId::Wal, slot, in header.as_slice())?;
-    device_sync(in dev, FileId::Wal)?;
-    device_set_len(in dev, FileId::Wal, HEADER_BYTES)?;
-    device_sync(in dev, FileId::Wal)?;
+    device_write(inout dev, FileId::Wal, slot, in header.as_slice())?;
+    device_sync(inout dev, FileId::Wal)?;
+    device_set_len(inout dev, FileId::Wal, HEADER_BYTES)?;
+    device_sync(inout dev, FileId::Wal)?;
     wal.seq = seq;
     wal.base_lsn = wal.next_lsn;
     wal.end_offset = HEADER_BYTES;
