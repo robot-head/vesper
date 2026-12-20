@@ -317,6 +317,16 @@ says nothing about whether a real filesystem, kernel or disk honours `fsync`.
 Quarry does not reuse the `wal-frame-v1` model of `@vesper/sim-session`: that model
 logs checked source values for the CEK evaluator, not byte pages.
 
+The table store's log (`store/log.rs`: two log regions, a ping-pong header and
+commit groups of page images, page diffs and commits) is `StoreRecord`,
+`scan` and `StoreLog` in `packages/vesper-quarry-store-log`
+(`@vesper/quarry-store-log`), over the `Device` struct of
+`@vesper/quarry-device` (the file device or the simulated one). A script of
+appends, flushes, region switches, crashes, torn and junk log tails and recovery
+scans is run on both over a `SimDevice` by
+`src/store/log/vesper_differential.rs`, which requires equal results, log
+state, device state and log file bytes.
+
 ### Log format
 
 The log starts with two 32-byte header slots (`QRYWAL01`, generation, base LSN,
