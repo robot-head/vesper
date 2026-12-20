@@ -297,7 +297,7 @@ fn upstream_wit_single_sources() {
     let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
     check_wit_sources(
         root.into(),
-        Corpus::ParserUi { parse_messages: 17 },
+        Corpus::ParserUi { parse_messages: 53 },
         222,
         (44, 163, 38, 21, 0),
     );
@@ -313,7 +313,7 @@ fn upstream_wit_compat_sources() {
         .expect("set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory");
     check_wit_sources(
         root.into(),
-        Corpus::ParserUi { parse_messages: 17 },
+        Corpus::ParserUi { parse_messages: 53 },
         226,
         (48, 164, 40, 21, 0),
     );
@@ -695,6 +695,11 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
         "package a:b; world w;",
         "package a:b; world {}",
         "package a:b; /* unclosed",
+        "package a:b; world w { import bad: func(; }",
+        "package a:b; interface api { f: func(a: string, a: u32); }",
+        "package a:b; interface api { resource r; f: func() -> option<borrow<r>>; }",
+        "package a:b; interface api { prop: get(); }",
+        "package a:b; interface api { enum empty {} }",
         "package app:root; world w { import missing; }",
         "package app:root; world w { import dep:api/missing@1.0.0; }",
         "package app:root; world w { import dep:api/missing; } package dep:api {}",
@@ -715,6 +720,17 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
             "{source}"
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_empty_result_setter_is_valid_in_an_unselected_interface() {
+    let source = "package a:b; interface api { p: get() -> u32; p: set(value: u32) -> result; }
+        world using { import api; } world other {}";
+    let error = generate(source, Some("using")).unwrap_err();
+    assert!(matches!(error, WitGenError::Unsupported { .. }));
+    compare_diagnostic(source, "using", Some(&error));
+    compare_port(source, "other", &generate(source, Some("other")).unwrap());
 }
 
 fn golden(name: &str) -> PathBuf {
