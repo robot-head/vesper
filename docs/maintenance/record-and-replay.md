@@ -134,9 +134,21 @@ pi/2. The package defines that text itself, as the last bytes of
   fail with an arithmetic overflow.
 - `test_special_values` covers the signed zeros, NaN and the infinities.
 
+- `test_transcendental_closures` holds the sources the checker writes for each
+  transcendental (`float_source_masks`) to begin with the function itself,
+  declare it once, and for sine and cosine carry the two kernels and the
+  reduction once each.
+
 The rows are the answers of the Rust standard library's `sin` and `cos`,
-recorded once from the Rust crate. A built-in call of the same functions is
-not replayed here (issue 8793).
+recorded once from the Rust crate.
+
+The reference semantics of the other float intrinsics are Vesper programs, run
+by `vesper test --engines all`: `tests/vesper/float_reference` holds the nine
+math operations on signed zeros, NaN payloads, infinities and subnormals, the
+single rounding of `fma`, narrowing and widening, the checked and saturating
+float to integer conversions at their bounds, and integers converted with ties
+to even; `tests/vesper/integer_reference` holds checked narrowing, wrapping
+and widening conversions and the byte order functions.
 
 ## Diagnostic replays
 
