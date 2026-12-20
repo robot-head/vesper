@@ -37,16 +37,23 @@ const MAX_LENGTH: u64 = 90_000;
 const REGION_KIBS: [u64; 6] = [1, 2, 4, 16, 40, 64];
 const CHOICES: u64 = 100;
 
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_SHIFT_1: u32 = 30;
+const SPLITMIX_MUL_1: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_SHIFT_2: u32 = 27;
+const SPLITMIX_MUL_2: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT_3: u32 = 31;
+
 /// SplitMix64.
 struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> SPLITMIX_SHIFT_1)).wrapping_mul(SPLITMIX_MUL_1);
+        z = (z ^ (z >> SPLITMIX_SHIFT_2)).wrapping_mul(SPLITMIX_MUL_2);
+        z ^ (z >> SPLITMIX_SHIFT_3)
     }
     /// Uniform in `lo..=hi`.
     fn range(&mut self, lo: u64, hi: u64) -> u64 {
@@ -483,7 +490,10 @@ fn choose(rng: &mut Rng, run: &Run) -> String {
         35..=46 => "flush".to_string(),
         47..=51 => format!(
             "flush_to {}",
-            rng.range(log.durable_lsn.saturating_sub(1), log.next_lsn + 1)
+            rng.range(
+                log.durable_lsn.saturating_sub(1),
+                log.next_lsn.saturating_add(1)
+            )
         ),
         52..=57 => "switch".to_string(),
         58..=63 => "dropprev".to_string(),
@@ -547,6 +557,11 @@ fn generate(seed: u64) -> (String, String) {
 
 #[test]
 fn vesper_store_log_matches_the_rust_log_on_scripts() {
+    // The probe's system bindings are the Linux ones.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: the probe binds Linux system calls");
+        return;
+    }
     let compiler = match compiler() {
         Ok(path) => path,
         Err(why) => {
