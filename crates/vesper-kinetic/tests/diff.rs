@@ -4,10 +4,33 @@
 #![allow(clippy::needless_range_loop)]
 
 use vesper_kinetic::diff::{
-    DiffConstraint, DiffError, DiffParticle, DiffScene, gradients, simulate,
+    DiffConstraint, DiffError, DiffOptions, DiffParticle, DiffScene, FinalState, Gradients,
+    gradients_with, simulate_with,
 };
 use vesper_kinetic::{Body, DistanceConstraint, SphereCollider, World, WorldConfig};
 use vesper_tensor::host::Storage;
+
+mod replay_support;
+
+/// The first `simulate` and `gradients` answer of every test, as the Rust
+/// model returned them.
+const RECORDED: &str = include_str!("data/diff.golden");
+
+fn simulate(scene: &DiffScene) -> Result<FinalState, DiffError> {
+    let got = simulate_with(scene, &DiffOptions::default());
+    replay_support::replay(RECORDED, "simulate", &format!("{got:?}"));
+    got
+}
+
+fn gradients(
+    scene: &DiffScene,
+    seed_pos: &[[f64; 3]],
+    seed_vel: &[[f64; 3]],
+) -> Result<Gradients, DiffError> {
+    let got = gradients_with(scene, &DiffOptions::default(), seed_pos, seed_vel);
+    replay_support::replay(RECORDED, "gradients", &format!("{:?}", got.clone()));
+    got.map(|c| c.gradients)
+}
 
 fn chain() -> DiffScene {
     let mut particles = vec![DiffParticle {
@@ -242,4 +265,16 @@ fn malformed_scenes_are_typed_errors() {
     );
     let s = chain();
     assert_eq!(gradients(&s, &[], &[]), Err(DiffError::SeedLength));
+}
+
+#[test]
+fn a_tape_past_its_limit_is_a_typed_error() {
+    // 6000 ticks of 64 substeps record more than MAX_TAPE operations.
+    let mut s = chain();
+    s.ticks = 6000;
+    s.substeps = 64;
+    assert_eq!(
+        simulate_with(&s, &DiffOptions::default()),
+        Err(DiffError::TapeTooLarge)
+    );
 }
