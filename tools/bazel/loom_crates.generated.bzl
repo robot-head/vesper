@@ -380,7 +380,6 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:tls_package",
                 "//crates/vesper-flux:wire_package",
             ],
-            vsys = ["tcp-linux.vsys"],
         ),
         struct(
             name = "client_package",
@@ -405,6 +404,14 @@ LOOM_CRATES = {
             name = "pulse_package",
             directory = "vesper/pulse",
             deps = ["//crates/vesper-pulse/vesper:package"],
+            vsys = [
+                "clock-linux.vsys",
+                "clock-macos.vsys",
+                "clock-windows.vsys",
+                "tcp-linux.vsys",
+                "tcp-macos.vsys",
+                "tcp-windows.vsys",
+            ],
         ),
         struct(
             name = "records_package",
