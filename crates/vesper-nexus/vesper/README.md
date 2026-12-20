@@ -193,6 +193,8 @@ Each source token consumes at least one byte. Tables for packages, scopes, alias
 
 Guest and host text grow in managed byte sequences as declarations are emitted. The generator checks combined fragment lengths against the native ABI slice size before appending. Both complete texts must fit in memory. The type traversal budget bounds repeated expansion of shared aliases independently of the size of the generated file.
 
+Resource validation follows the entire alias chain. Binding generation follows the public generator's 64-link resource alias limit, counting both `use` and `type` aliases. A longer chain can produce an additional resource handle and destructor for an intermediate alias. [The resource alias issue](https://github.com/robot-head/vesper/issues/8774) tracks this behavior.
+
 The reader reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
 
 An empty selector passed to `wit_bindings` or `wit_diagnostic` requests the package's only world. Use `wit_bindings_for` and `wit_diagnostic_for` for an explicit selector. These entry points reject an empty selector after validating the source package.

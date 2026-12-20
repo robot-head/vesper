@@ -305,6 +305,47 @@ fn wit_resources_resolve_through_plain_aliases() {
     compare_port(source, "", &generate(source, None).unwrap());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resource_handle_aliases_match_public_resolution_at_its_depth_limit() {
+    use std::fmt::Write;
+
+    const PUBLIC_DEPTH: usize = 64;
+    for depth in [PUBLIC_DEPTH - 1, PUBLIC_DEPTH, PUBLIC_DEPTH + 1] {
+        let mut source = String::from("package ex:handles; interface store { resource cursor;");
+        let mut previous = String::from("cursor");
+        for i in 0..depth {
+            let next = format!("t{i}");
+            write!(source, " type {next} = {previous};").unwrap();
+            previous = next;
+        }
+        let mut direct = source.clone();
+        write!(
+            direct,
+            " read: func(x: borrow<{previous}>) -> own<{previous}>; }} world w {{ import store; }}"
+        )
+        .unwrap();
+        compare_port(&direct, "", &generate(&direct, None).unwrap());
+        write!(source, " }} interface api {{ use store.{{{previous} as position}}; read: func(x: borrow<position>) -> position; }} world w {{ import api; }}").unwrap();
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    let mut uses = String::from("package ex:chain; interface i0 { resource t0; }");
+    for i in 1..=PUBLIC_DEPTH {
+        let prior = i - 1;
+        write!(
+            uses,
+            " interface i{i} {{ use i{prior}.{{t{prior} as t{i}}}; }}"
+        )
+        .unwrap();
+    }
+    write!(uses, " interface api {{ use i{PUBLIC_DEPTH}.{{t{PUBLIC_DEPTH} as position}}; read: func(x: borrow<position>); }}").unwrap();
+    let imported = format!("{uses} world w {{ import api; }}");
+    compare_port(&imported, "", &generate(&imported, None).unwrap());
+    let exported = format!("{uses} world w {{ export api; }}");
+    let error = generate(&exported, None).unwrap_err();
+    compare_diagnostic(&exported, "", Some(&error));
+}
+
 /// The upstream directory also contains multi-file packages. The Nexus
 /// entry points take one UTF-8 source, so exercise every standalone file.
 #[cfg(not(target_arch = "wasm32"))]
