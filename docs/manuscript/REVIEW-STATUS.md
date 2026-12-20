@@ -15,7 +15,7 @@ An open item requires additional implementation or proof. A recheck requires ind
 | 7 | Open | Derive exchange authorization, path accuracy and representation from dependent calls and heap permissions. |
 | 8 | Open | Prove checked ghost relevance, termination and trace preservation through each backend. |
 | 9 | Open | Connect the monadic extractor and lawful lifting lemmas to arbitrary accepted programs. |
-| 10 | Open | Prove general lowering preserves allocation results, charges and alignment for all requests, including dynamic ones. The linked allocator and register proofs cover parts of this chain. |
+| 10 | Open | `single_build_agreement` proves agreement between direct and general result construction for straight-line instructions. The allocator, register and builder proofs still need to compose through general lowering for all requests, including dynamic ones, preserving results, charges and alignment. |
 | 11 | Recheck | Verify each §1.1 attribution and borrowed idea against its primary publication or manual. |
 | 12 | Open | Relate all return, failure and cancellation edges to scheduler arrivals with the actual operation, scope and owners. |
 | 13 | Open | Establish complete capture and owner resolution at every suspension, including aliases into mutable state. |
@@ -26,7 +26,7 @@ An open item requires additional implementation or proof. A recheck requires ind
 | 18 | Open | Prove linear exhaustion for compiled programs with general indices, latent effects and actual execution evidence. |
 | 19 | Recheck | Distinguish ownership, stationary loans, caught failure and the typed reaper in §§1.3–1.4. |
 | 20 | Open | Show that schedulers and drivers supply valid frames, leases and completions on every supported target. |
-| 21 | Open | Prove full grammar, contextual token and recovery equivalence through the reference parser, export and execution. |
+| 21 | Open | The lookup, parser, event, editor, infix and cast proofs cover extraction and field updates. The negation check still needs correspondence to integer classification. Prove full grammar, contextual token and recovery equivalence through the reference parser, export and execution. |
 | 22 | Open | Derive the effect graph and coverage for compiled bindings, callbacks, host imports and downstream effects. |
 | 23 | Open | Authenticate Loom layouts and identities, establish release coverage and prove emitted ABI correspondence. |
 | 24 | Open | Establish self-hosting and executable refinement across all release artifacts. |

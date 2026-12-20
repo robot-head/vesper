@@ -4660,6 +4660,76 @@ end
 section
 
 
+-- commit_node and commit_rest return projected inout fields. The caller
+-- keeps every other field from the input state.
+def nodeFields (l v : L) : L :=
+  { l with
+    ge := v.ge, gids := v.gids, gn := v.gn, gs := v.gs, usedsys := v.usedsys,
+    clist := v.clist, ea := v.ea, eb := v.eb, flist := v.flist, hasn := v.hasn,
+    nc := v.nc, nf := v.nf, nfirst := v.nfirst, nrow := v.nrow, pname := v.pname,
+    psel := v.psel, rrow := v.rrow }
+
+def restFields (l v : L) : L :=
+  { l with
+    gl := v.gl, snaps := v.snaps, gn := v.gn, k := v.k, np := v.np, pname := v.pname,
+    reach := v.reach, rootf := v.rootf, sysof := v.sysof, usedsys := v.usedsys }
+
+theorem commit_step (f : Nat) (l : L) (n i na da dn : UInt64) :
+    commitLoop (f + 1) n i na da dn l =
+      if decide (i < n) then
+        commitLoop f n (i + 1) na da dn (nodeFields l (storeNode f l i).2)
+      else ((), restFields l (storeRest f l da dn na).2) := by
+  rw [commitLoop]
+  rfl
+
+theorem commit_check (f : Nat) (l : L) (n i na da dn : UInt64) :
+    «$block_commit_1$fuel» (m := Option) (f + finishBlockCost) n i na da dn l =
+      if decide (i < n) then
+        («commit_node$fuel» (m := Option) f l i).bind (fun r =>
+          «$block_commit_4$fuel» f n i na da dn (nodeFields l r.2))
+      else («commit_rest$fuel» (m := Option) f l da dn na).bind (fun r => some ((), restFields l r.2)) := by
+  rfl
+
+def withoutEdges (l : L) := { l with ge := #[], gs := #[], usedsys := #[] }
+
+theorem store_frame (action : L → UInt64 → L)
+    (preserves : ∀ l i, withoutEdges (action l i) = withoutEdges l)
+    (l : L) (i : UInt64) (n : Nat) :
+    withoutEdges (storeMany action l i n) = withoutEdges l := by
+  induction n generalizing l i with
+  | zero => rfl
+  | succ n ih => rw [storeMany, ih, preserves]
+
+theorem node_write (l v : L) (d : GNode) (eq : withoutEdges v = withoutEdges l) :
+    nodeFields l { v with gn := v.gn.push d } = { v with gn := v.gn.push d } := by
+  have result := congrArg (fun b => nodeFields b { v with gn := v.gn.push d }) eq.symm
+  exact result
+
+theorem node_fields (l : L) (p : UInt64) :
+    nodeFields l (snapshotNode l p) = snapshotNode l p := by
+  unfold snapshotNode
+  split
+  · let r := addIds l (requirements l p)
+    let v := addIds r (features r p)
+    let atSys := sw v.nfirst (add (mul p nodeStride) spanNativeAt)
+    let systems := sw v.nfirst (add (mul p nodeStride) spanNativeCount)
+    let edges := storeMany (fun w => pushDependency w (beginEdge v p)) v 0 (edgeCount v p).toNat
+    let both := storeMany (fun w => pushNative w atSys) edges 0 systems.toNat
+    have eq : withoutEdges both = withoutEdges v := by
+      unfold both edges
+      rw [store_frame (fun w => pushNative w atSys) (fun _ _ => rfl),
+        store_frame (fun w => pushDependency w (beginEdge v p)) (fun _ _ => rfl)]
+    have start (l : L) (ids : List UInt64) (v : L) : nodeFields (addIds l ids) v = nodeFields l v := rfl
+    rw [← start l (requirements l p), ← start r (features r p)]
+    unfold copyFeatures copyEdges copySystems appendNode
+    exact node_write v both _ eq
+  · rfl
+
+theorem rest_fields {l out : L} {na nn da dn : UInt64}
+    (done : saved l out na nn da dn) : restFields l out = out := by
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := done
+  rfl
+
 def savedRun (l out : L) (na da dn : UInt64) :=
   saved l out na (l.gn.size.toUInt64 - na) da dn
 
@@ -4674,13 +4744,10 @@ theorem save_nodes (l : L) (n i na da dn : UInt64) (left : Nat)
     subst i
     obtain ⟨out, done, ⟨k, run⟩, j, check⟩ := save_rest l da dn na
     refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
-    · rw [← Nat.add_assoc, commitLoop]
-      simp only [openJ1, decide_eq_false (UInt64.lt_irrefl n), run]
-      rfl
-    · rw [← Nat.add_assoc]
-      simp only [«$block_commit_1$fuel», «$block_commit_3$fuel»,
-        decide_eq_false (UInt64.lt_irrefl n), check]
-      rfl
+    · rw [← Nat.add_assoc, commit_step, decide_eq_false (UInt64.lt_irrefl n)]
+      simp only [Bool.false_eq_true, ↓reduceIte, run, rest_fields done]
+    · rw [← Nat.add_assoc, commit_check, decide_eq_false (UInt64.lt_irrefl n)]
+      simp only [Bool.false_eq_true, ↓reduceIte, check, Option.bind, rest_fields done]
   | succ left ih =>
     have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
     obtain ⟨out, done, tail⟩ := ih (snapshotNode l i) (i + 1) (by rw [successor lt]; omega)
@@ -4689,13 +4756,13 @@ theorem save_nodes (l : L) (n i na da dn : UInt64) (left : Nat)
     let k := x + y
     refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + loopBodyCost, fun f => ?_⟩
     · have r := rx (f + k) (by unfold k; omega)
-      rw [← Nat.add_assoc, commitLoop]
-      simp only [openJ1, decide_eq_true lt, r]
+      rw [← Nat.add_assoc, commit_step, decide_eq_true lt, ite_eq_left rfl, r]
+      simp only [node_fields]
       exact ry (f + k) (by unfold k; omega)
     · have r := cx (f + k + 1) (by unfold k; omega)
-      rw [← Nat.add_assoc]
-      simp only [«$block_commit_1$fuel», «$block_commit_2$fuel», «$block_commit_4$fuel»,
-        decide_eq_true lt, r, Bind.bind, Option.bind]
+      rw [← Nat.add_assoc, show f + k + loopBodyCost = f + k + 1 + finishBlockCost from rfl,
+        commit_check, decide_eq_true lt, ite_eq_left rfl, r]
+      simp only [Option.bind, node_fields, «$block_commit_4$fuel»]
       exact cy (f + k) (by unfold k; omega)
 
 theorem save_snapshot (l : L) (da dn : UInt64) :
@@ -4782,18 +4849,8 @@ end
 section
 
 
-def withoutEdges (l : L) := { l with ge := #[], gs := #[], usedsys := #[] }
-
 def graphView (l : L) :=
   { withoutEdges l with gn := #[], gids := #[], gl := #[], diags := #[] }
-
-theorem store_frame (action : L → UInt64 → L)
-    (preserves : ∀ l i, withoutEdges (action l i) = withoutEdges l)
-    (l : L) (i : UInt64) (n : Nat) :
-    withoutEdges (storeMany action l i n) = withoutEdges l := by
-  induction n generalizing l i with
-  | zero => rfl
-  | succ n ih => rw [storeMany, ih, preserves]
 
 theorem edge_frame (l : L) (p ra rn fa : UInt64) :
     ∃ d, graphView (copyEdges l p ra rn fa) = graphView l ∧
@@ -6221,9 +6278,9 @@ theorem keep_diags (l : L) (i : UInt64) (n : Nat) :
       rfl
     · rfl
 
-theorem commit_diags (l out : L) (da dn : UInt64)
+theorem commit_saved (l out : L) (da dn : UInt64)
     (run : Both (fun f => runCommit f l da dn) (fun f => «commit$fuel» f l da dn) ((), out)) :
-    out.diags = l.diags := by
+    savedRun (storeMany snapshotNode l 0 l.np.toNat) out l.gn.size.toUInt64 da dn := by
   obtain ⟨o, saved, both⟩ := save_snapshot l da dn
   obtain ⟨i, r⟩ := run.code
   obtain ⟨j, q⟩ := both.code
@@ -6231,7 +6288,28 @@ theorem commit_diags (l out : L) (da dn : UInt64)
   specialize q i
   rw [Nat.add_comm, q] at r
   cases r
-  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := saved
+  exact saved
+
+theorem commit_fields (l out : L) (da dn : UInt64)
+    (run : Both (fun f => runCommit f l da dn) (fun f => «commit$fuel» f l da dn) ((), out)) :
+    restFields (nodeFields l out) out = out := by
+  have frame (b : L) (i : UInt64) (n : Nat) :
+      nodeFields (storeMany snapshotNode b i n) out = nodeFields b out := by
+    induction n generalizing b i with
+    | zero => rfl
+    | succ n ih =>
+      rw [storeMany, ih]
+      have step := congrArg (fun x => nodeFields x out) (node_fields b i)
+      exact step.symm
+  rw [← frame l 0 l.np.toNat]
+  obtain ⟨_, _, _, _, _, _, _, eq⟩ := commit_saved l out da dn run
+  rw [eq]
+  rfl
+
+theorem commit_diags (l out : L) (da dn : UInt64)
+    (run : Both (fun f => runCommit f l da dn) (fun f => «commit$fuel» f l da dn) ((), out)) :
+    out.diags = l.diags := by
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := commit_saved l out da dn run
   exact keep_diags l 0 l.np.toNat
 
 def runFinish (o : OtherOrders) (f : Nat) := openz (runDiagnostics o f) (runCommit f)
@@ -6249,12 +6327,12 @@ theorem finish_both (o : OtherOrders) (l sorted out : L) (da dn : UInt64)
   · have r := rx (f + k) (by unfold k; omega)
     have t := ry (f + k) (by unfold k; omega)
     simp only [runFinish, openz, r, t]
-    rfl
+    exact congrArg (fun v => ((), v)) (commit_fields sorted out da dn commit)
   · have r := cx (f + k) (by unfold k; omega)
     have t := cy (f + k) (by unfold k; omega)
     rw [← Nat.add_assoc]
     simp only [«finish_snapshot$fuel», Bind.bind, Option.bind, r, t]
-    rfl
+    exact congrArg (fun v => some ((), v)) (commit_fields sorted out da dn commit)
 
 end
 
@@ -7695,6 +7773,62 @@ section
 
 def prepareCode (f : Nat) := openZ (universeCode f) (denseCode f) (runInitialize f)
 
+def denseFields (b l : L) : L :=
+  { b with
+    clist := l.clist, cmap := l.cmap, flist := l.flist
+    fmap := l.fmap, marks := l.marks, k := l.k }
+
+theorem dense_loop_fields (caps : Bool) (b : L) (i n k : UInt64) (f : Nat)
+    (fuel : k.toNat - i.toNat < f) :
+    let out := (denseLoop f i k n caps b).2
+    denseFields b out = out := by
+  induction f generalizing b i n with
+  | zero => omega
+  | succ f ih =>
+    rw [denseLoop]
+    by_cases lt : i < k
+    · have before : i.toNat < k.toNat := lt
+      have next : k.toNat - (i + 1).toNat < f := by rw [successor lt]; omega
+      cases yes : sbool b.marks i
+      · simp only [openn1, decide_eq_true lt, yes]
+        exact ih b (i + 1) n next
+      · cases caps <;> simp only [openn1, decide_eq_true lt, yes]
+        · exact ih (denseAdd false b i n) (i + 1) (inc n) next
+        · exact ih (denseAdd true b i n) (i + 1) (inc n) next
+    · simp only [openn1, decide_eq_false lt]
+      rfl
+
+theorem dense_fields {b l : L} {caps : Bool} {n : UInt64}
+    (run : Both (fun f => denseCode f b caps) (fun f => «dense$fuel» f b caps) (n, l)) :
+    denseFields b l = l := by
+  obtain ⟨j, code⟩ := run.code
+  let f := b.k.toNat + 1 + j
+  have eq : denseLoop f 0 b.k 0 caps b = (n, l) := code (b.k.toNat + 1)
+  have h := dense_loop_fields caps b 0 0 b.k f (by unfold f; omega)
+  rw [eq] at h
+  exact h
+
+theorem prepare_step (mark : L → Bool → Unit × L) (denseFn : L → Bool → UInt64 × L)
+    (initFn : L → UInt64 → Unit × L) (b : L) :
+    openZ mark denseFn initFn b b.np =
+      let x := (mark b true).2
+      let c := denseFn x true
+      let y := (mark { denseFields x c.2 with nc := c.1 } false).2
+      let l := denseFn y false
+      ((), (initFn { denseFields y l.2 with nf := l.1 } b.np).2) := by
+  rfl
+
+theorem prepare_check {m : Type → Type} [Monad m] [VesperDiverge m] (f : Nat) (b : L) :
+    «initialize_universes$fuel» (m := m) (f + 1) b b.np = (do
+      let x ← «mark_universe$fuel» f b true
+      let c ← «dense$fuel» f x.2 true
+      let y ← «mark_universe$fuel» f { denseFields x.2 c.2 with nc := c.1 } false
+      let l ← «dense$fuel» f y.2 false
+      let out ← «initialize_rows$fuel» f { denseFields y.2 l.2 with nf := l.1 } b.np
+      pure ((), out.2)) := by
+  rfl
+
+
 theorem prepare_both (b x c y l : L) (nc nf : UInt64)
     (a : Both (fun f => universeCode f b true) (fun f => «mark_universe$fuel» f b true) ((), x))
     (d : Both (fun f => denseCode f x true) (fun f => «dense$fuel» f x true) (nc, c))
@@ -7715,7 +7849,7 @@ theorem prepare_both (b x c y l : L) (nc nf : UInt64)
     specialize rm (f + k) (by unfold k; omega)
     specialize rn (f + k) (by unfold k; omega)
     specialize rp (f + k) (by unfold k; omega)
-    simp only [prepareCode, openZ, ri, rj, rm, rn, rp]
+    simp only [prepareCode, prepare_step, ri, rj, dense_fields d, rm, rn, dense_fields g, rp]
     rfl
   · specialize ci (f + k) (by unfold k; omega)
     specialize cj (f + k) (by unfold k; omega)
@@ -7723,7 +7857,7 @@ theorem prepare_both (b x c y l : L) (nc nf : UInt64)
     specialize cn (f + k) (by unfold k; omega)
     specialize cp (f + k) (by unfold k; omega)
     rw [← Nat.add_assoc]
-    simp only [«initialize_universes$fuel», Bind.bind, Option.bind, ci, cj, cm, cn, cp]
+    simp only [prepare_check, ci, cj, cm, cn, cp, dense_fields d, dense_fields g, Bind.bind, Option.bind]
     rfl
 
 end
