@@ -335,7 +335,9 @@ When the Rust tests never reach an edge, add a test at the tag that calls the
 exports at that edge and merge its trimmed rows. The recorder patch carries
 such tests, for example `vesper-ebpf`'s `tests/record_depth.rs` and a
 `vesper-serde` test that reads the float boundaries in
-`tools/goldens/serde-float-boundaries.txt`.
+`tools/goldens/serde-float-boundaries.txt`. `tools/goldens/kinetic-record-depth.patch`
+adds `vesper-kinetic`'s `tests/record_depth.rs`, which calls the exports the
+Rust engine never reaches (it makes the crate's `port` module public).
 
 A result or handle with private fields records nothing the replay can read.
 Make the fields `pub` in the library when the replay must check them.
