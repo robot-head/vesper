@@ -10,7 +10,7 @@ can fail.
 | --- | --- | --- |
 | Library tests of a port crate | every call the tests made into the Vesper package, with its result | `crates/<name>/replay`, or `tests/goldens/<name>` and `tests/replay/<name>` for a library with no crate left |
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
-| Parser tests of `vesper-syntax` | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
+| Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`
@@ -105,8 +105,8 @@ mismatch, not exhausted fuel.
 
 ## Syntax replays
 
-The tests of the `vesper-syntax` parser are replayed as parse digests, not as
-the assertions they made on the Rust syntax tree. `tests/replay/syntax-1` and
+The parser tests are replays of parse digests recorded from the Rust parser,
+not assertions on a Rust syntax tree. `tests/replay/syntax-1` and
 `tests/replay/syntax-2` hold the sources the tests fed to the parser entries,
 with the limits they passed, and for each the digest of the rows that the Rust
 parser's table twin gave: `parse_core_cst`, `parse_surface_cst`,
@@ -171,6 +171,11 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
   (the Vesper AST holds the specialised function); issue 8769.
 - Not replayed: what a test asserted about the sharing of green nodes between
   two syntax trees.
+- The unit tests of the pieces around the parser are `test` blocks of the
+  Vesper packages: the test attributes in `packages/vesper-test-runner/src/attrs.ves`,
+  the usage-mode migration in `packages/vesper-front/src/usage_modes.ves`, and the
+  sugar matcher, template renderer and scope abort channels in
+  `packages/vesper-sugar/src/lib.ves`.
 
 ## Command-line replays
 
