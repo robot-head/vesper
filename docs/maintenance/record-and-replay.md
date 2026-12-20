@@ -94,6 +94,10 @@ A package's sources and the files it embeds with `include_str` are limited to
 library, as `tests/executable/fmt-glue` does for `fmt` and `fmt-large-1` to
 `fmt-large-4`.
 
+A golden larger than that stays one package when its `main` reads it from `$VESPER_REPO` at run
+time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
+scenario decode, validation and fiber suites that way.
+
 ## Mutants
 
 A replay that no change can fail proves nothing. `mutants.json` beside a
@@ -200,6 +204,10 @@ banner, so the tool replays run on x86_64 Linux.
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
 no run row). It also links the object of `box_fail_exit` with its allocation counter and runs it.
+`tests/cli/stage2-exe-2` holds the other command-line cases of that test: the `build` argument errors,
+`run` options and refusals, `emit` of objects for several `main` shapes, split optimizer flags
+and bare-metal triples, `check --json` on a package with thousands of names, `migrate --usage-modes`,
+single-file builds, and `build --lib` with its interface and binding.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
