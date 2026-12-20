@@ -85,8 +85,8 @@ non-empty `VESPER_NO_TEST_CACHE`. The key of a property test is a BLAKE3 digest 
 An `expect_error` test is keyed on its kind, entry, expectation and the exact
 source text, because the spans an expectation names are matched byte for byte.
 
-An expectation the checker answers but does not meet is a failing test (engine
-`checker`); only a checker that gives no answer declines.
+An expectation the checker does not meet is a decline, as a rule the checker does not
+cover is; only a matched expectation is kept.
 
 ## Known gaps
 
