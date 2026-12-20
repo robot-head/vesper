@@ -28,7 +28,7 @@
 //!
 //! By default the Rust implementation runs. With the `vesper-port` feature, the rings, the
 //! software NIC, the driver and the auditor run in the Vesper build of
-//! `vesper/src/` through the generated `port/binding.rs`; the wrappers in
+//! `packages/vesper-warp-umem/src/` through the generated `port/binding.rs`; the wrappers in
 //! `src/port/` keep the UMEM bytes (lent to Vesper in place on every call
 //! that touches them) and the linear owners with their drop ledger. The
 //! AF_XDP backend has no Vesper build and is absent from that build.
