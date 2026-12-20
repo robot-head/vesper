@@ -28,7 +28,7 @@ An open item requires additional implementation or proof. A recheck requires ind
 | 20 | Open | Show that schedulers and drivers supply valid frames, leases and completions on every supported target. |
 | 21 | Open | The lookup, parser, event, editor, infix and cast proofs cover extraction and field updates. The negation check still needs correspondence to integer classification. Prove full grammar, contextual token and recovery equivalence through the reference parser, export and execution. |
 | 22 | Open | Derive the effect graph and coverage for compiled bindings, callbacks, host imports and downstream effects. |
-| 23 | Open | Authenticate Loom layouts and identities, establish release coverage and prove emitted ABI correspondence. |
+| 23 | Open | `scheduled_snapshot` links the generated visit queue to the committed graph for decoded inputs with valid storage. Authenticate layouts and identities, establish release coverage and prove emitted ABI correspondence. |
 | 24 | Open | Establish self-hosting and executable refinement across all release artifacts. |
 | 25 | Recheck | Exercise all seven cases of the executable WAL transaction, including the projected call and handled failure. |
 | 26 | Recheck | Check E0402 for skipped ownership at handler joins, including outer owners, separately from E0301. |

@@ -7850,7 +7850,6 @@ theorem prepare_both (b x c y l : L) (nc nf : UInt64)
     specialize rn (f + k) (by unfold k; omega)
     specialize rp (f + k) (by unfold k; omega)
     simp only [prepareCode, prepare_step, ri, rj, dense_fields d, rm, rn, dense_fields g, rp]
-    rfl
   · specialize ci (f + k) (by unfold k; omega)
     specialize cj (f + k) (by unfold k; omega)
     specialize cm (f + k) (by unfold k; omega)
@@ -16334,6 +16333,314 @@ theorem schedule_complete (o : OtherOrders) (ok : ScheduleInputs b deps systems)
   · exact Nat.le_trans (Nat.le_add_right _ _) (queue_cost trace ok)
 
 end
+
+-- The cursor in a previous row need not point into the live prefix of
+-- the next row. Each refresh appends a new suffix and replaces one row.
+section
+
+variable {b v l w out : L} {m : Man} {p q i j : UInt64} {es : List SEdge}
+
+theorem stored_span (nodes : NodeSpace b) (inside : p < b.np) :
+    sw b.nfirst (spanCell p 0) = dependencyStart b p ∧
+    sw b.nfirst (spanCell p 1) = degree b p := by
+  rw [word_read, word_read, spanCell, spanCell,
+    (cell_exact nodes.fits inside (by decide : (0 : UInt64) < nodeStride)).1,
+    (cell_exact nodes.fits inside (by decide : (1 : UInt64) < nodeStride)).1]
+  simp only [UInt64.toNat_zero, UInt64.toNat_one, Nat.add_zero, dependencyStart, degree, and_self]
+
+theorem kept_span (fixed : ScheduleFixed b out) (nodes : NodeSpace b)
+    (rows : VisitRows b p l m es out) (inside : q < b.np) (diff : p ≠ q) :
+    dependencyStart out q = dependencyStart b q ∧ degree out q = degree b q := by
+  have np : out.np = b.np := by rw [fixed.frame]; rfl
+  obtain ⟨a, n⟩ := stored_span fixed.nodes (p := q) (by rwa [np])
+  rw [← a, ← n, rows.earlier q 0 inside diff (by decide), rows.earlier q 1 inside diff (by decide)]
+  exact stored_span nodes inside
+
+theorem installed_span (fixed : ScheduleFixed b out) (rows : VisitRows b p l m es out)
+    (inside : p < b.np) :
+    (dependencyStart out p).toNat = b.ea.size ∧ (degree out p).toNat = (liveIndices l m 0).length := by
+  have np : out.np = b.np := by rw [fixed.frame]; rfl
+  obtain ⟨a, n⟩ := stored_span fixed.nodes (p := p) (by rwa [np])
+  rw [first_cell] at a
+  rw [← a, ← n]
+  exact ⟨rows.position, rows.length⟩
+
+theorem slot_growth (fixed : ScheduleFixed b out) (nodes : NodeSpace b)
+    (rows : VisitRows b p l m es out) (n : Nat) (bound : n ≤ b.np.toNat) :
+    slots out n ≤ slots b n + if p.toNat < n then (degree out p).toNat else 0 := by
+  induction n with
+  | zero => simp [slots]
+  | succ n ih =>
+    have inside : n.toUInt64 < b.np := by
+      rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_ofNat_of_lt' (Nat.lt_trans bound b.np.toNat_lt)]
+      exact bound
+    have prev := ih (by omega)
+    rw [slots, slots, rows.flags _ inside]
+    by_cases same : p = n.toUInt64
+    · have pos : p.toNat = n := by
+        rw [same, UInt64.toNat_ofNat_of_lt' (Nat.lt_trans bound b.np.toNat_lt)]
+      rw [ite_eq_right (show ¬p.toNat < n by omega), Nat.add_zero] at prev
+      rw [ite_eq_left same, ite_eq_left rfl, ← same, ite_eq_left (show p.toNat < n + 1 by omega)]
+      omega
+    · have eq : (p.toNat < n + 1) = (p.toNat < n) := by
+        have ne : p.toNat ≠ n := by
+          intro h
+          apply same
+          rw [← h]
+          exact UInt64.ofNat_toNat.symm
+        apply propext
+        omega
+      rw [ite_eq_right same, (kept_span fixed nodes rows inside same).2]
+      simp only [eq]
+      omega
+
+theorem live_source {i k : UInt64} (hit : k ∈ liveIndices l m i) :
+    ∃ r, r < m.dep_n ∧ k = depIndex m r := by
+  by_cases lt : i < m.dep_n
+  · have before : i.toNat < m.dep_n.toNat := lt
+    rw [liveIndices.eq_def, ite_eq_left lt] at hit
+    dsimp only at hit
+    split at hit
+    · rcases List.mem_cons.mp hit with same | rest
+      · exact ⟨i, lt, same⟩
+      · exact live_source rest
+    · exact live_source hit
+  · rw [liveIndices.eq_def, ite_eq_right lt] at hit
+    contradiction
+termination_by m.dep_n.toNat - i.toNat
+decreasing_by all_goals rw [successor lt]; omega
+
+end
+
+section
+
+variable {b l v out : L} {m : Man} {p q i j : UInt64} {es : List SEdge}
+
+-- Input spans are decoded offsets. They are checked independently of which
+-- optional dependencies the scheduler eventually activates.
+def DecodedEdges (b : L) :=
+  ∀ p m, p < b.np → Selected b p m → ∀ i, i < m.dep_n →
+    ∃ d : Dep, m.dep_at.toNat + i.toNat < UInt64.size ∧
+      b.deps[m.dep_at.toNat + i.toNat]? = some d ∧
+      d.name.toNat < b.pof.size ∧ ValidSpan b (budgetSpan d)
+
+structure RetainedEdges (b : L) : Prop where
+  runs : slots b b.np.toNat ≤ b.ea.size
+  links : ∀ q j, active b q → j < degree b q →
+    ∃ d, Slot b q j d ∧ d.name.toNat < b.pof.size ∧ ValidSpan b (budgetSpan d)
+
+theorem decoded_next (fixed : ScheduleFixed b out) (ok : DecodedEdges b) : DecodedEdges out := by
+  rw [fixed.frame]
+  intro q row inside selected k lk
+  obtain ⟨d, fit, item, name, span⟩ := ok q row inside selected k lk
+  exact ⟨d, fit, item, name, ⟨span.extent, span.limit, span.targets⟩⟩
+
+theorem refresh_links (fixed : ScheduleFixed b out) (nodes : NodeSpace b)
+    (old : RetainedEdges b) (ok : DecodedEdges b) (inputs : VisitInputs b p m)
+    (rows : VisitRows b p l m es out) (live : active out q) (index : j < degree out q) :
+    ∃ d, Slot out q j d ∧ d.name.toNat < out.pof.size ∧ ValidSpan out (budgetSpan d) := by
+  have np : out.np = b.np := by rw [fixed.frame]; rfl
+  have inside : q < b.np := np ▸ live.1
+  have data : out.deps = b.deps := by rw [fixed.frame]; rfl
+  by_cases same : p = q
+  · subst q
+    obtain ⟨start, width⟩ := installed_span fixed rows inside
+    have bound : j.toNat < (liveIndices l m 0).length := by rw [← width]; exact index
+    let k := (liveIndices l m 0)[j.toNat]
+    have get : out.ea[(dependencyStart out p).toNat + j.toNat]? = some k := by
+      rw [start, ← Array.getElem?_toList, rows.dependencies,
+        List.getElem?_append_right (by simp), Array.length_toList, Nat.add_sub_cancel_left]
+      exact List.getElem?_eq_getElem bound
+    obtain ⟨r, lt, eq⟩ := live_source (show k ∈ liveIndices l m 0 from List.getElem_mem bound)
+    obtain ⟨d, fit, item, name, span⟩ := ok p m inside inputs.selected r lt
+    have pos : k.toNat = m.dep_at.toNat + r.toNat := by
+      rw [eq]
+      change (m.dep_at + r).toNat = _
+      rw [UInt64.toNat_add, Nat.mod_eq_of_lt fit]
+    refine ⟨d, ⟨k, get, by rw [data, pos, item]⟩, ?_⟩
+    rw [fixed.frame]
+    exact ⟨name, ⟨span.extent, span.limit, span.targets⟩⟩
+  · obtain ⟨start, width⟩ := kept_span fixed nodes rows inside same
+    rw [width] at index
+    have flag := live.2
+    rw [rows.flags q inside, ite_eq_right same] at flag
+    obtain ⟨d, ⟨k, get, item⟩, name, span⟩ := old.links q j ⟨inside, flag⟩ index
+    have bound := (Array.getElem?_eq_some_iff.mp get).choose
+    refine ⟨d, ⟨k, ?_, by rw [data, item]⟩, ?_⟩
+    · rw [start, ← Array.getElem?_toList, rows.dependencies,
+        List.getElem?_append_left (by rwa [Array.length_toList]), Array.getElem?_toList, get]
+    · rw [fixed.frame]
+      exact ⟨name, ⟨span.extent, span.limit, span.targets⟩⟩
+
+theorem retained_next (fixed : ScheduleFixed b out) (nodes : NodeSpace b)
+    (old : RetainedEdges b) (ok : DecodedEdges b) (inputs : VisitInputs b p m)
+    (result : VisitResult b p m out) : RetainedEdges out := by
+  cases result with
+  | cached start =>
+    obtain ⟨_, frame, _⟩ := cached_frame start
+    rw [frame]
+    refine ⟨?_, ?_⟩
+    · have sum (n : Nat) : slots { visitReached b p with
+          pool := out.pool, diags := out.diags, frow := out.frow, work := out.work } n = slots b n := by
+        induction n with
+        | zero => rfl
+        | succ n ih => rw [slots, slots, ih]; rfl
+      rw [sum]
+      exact old.runs
+    · intro q j live index
+      obtain ⟨d, item, name, span⟩ := old.links q j live index
+      exact ⟨d, item, name, ⟨span.extent, span.limit, span.targets⟩⟩
+  | @refreshed _ _ _ out _ _ _ _ _ _ rows _ _ _ _ _ _ _ =>
+    refine ⟨?_, fun _ _ => refresh_links fixed nodes old ok inputs rows⟩
+    have inside := inputs.features.defaults.inside
+    have limit := slot_growth fixed nodes rows b.np.toNat (Nat.le_refl _)
+    have np : out.np = b.np := by rw [fixed.frame]; rfl
+    have len := congrArg List.length rows.dependencies
+    simp only [Array.length_toList, List.length_append] at len
+    rw [ite_eq_left (show p.toNat < b.np.toNat from inside), (installed_span fixed rows inside).2] at limit
+    rw [np, len]
+    exact Nat.le_trans limit (Nat.add_le_add_right old.runs _)
+
+end
+
+section
+
+variable {b out : L} {i : UInt64} {deps systems : Nat}
+
+structure BeforeVisits (b : L) : Prop where
+  decoded : DecodedEdges b
+  capacity : budget b < UInt64.size
+  rows : b.rrow.size = b.np.toNat * b.nc.toNat
+  flags : b.queued.size = b.np.toNat
+  clear : ∀ q, q < b.np → sbool b.queued q = false
+  scratch : Scratch b
+
+theorem before_next (fixed : ScheduleFixed b out) (ready : BeforeVisits b) : BeforeVisits out := by
+  refine ⟨decoded_next fixed ready.decoded, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [fixed.frame]
+    exact ready.capacity
+  · rw [fixed.rrow, fixed.frame]
+    exact ready.rows
+  · rw [fixed.frame]
+    exact ready.flags
+  · rw [fixed.frame]
+    exact ready.clear
+  · rw [fixed.frame]
+    exact ⟨ready.scratch.empty, ready.scratch.limit, ready.scratch.columns⟩
+
+theorem retained_initial (ok : ScheduleInputs b deps systems) (fresh : ∀ q, sbool b.reach q = false) :
+    RetainedEdges b := by
+  have off (q : UInt64) (inside : q < b.np) : sbool b.hasn q = false :=
+    (ok.saved.flags q inside).trans (fresh q)
+  have noSlots (n : Nat) (bound : n ≤ b.np.toNat) : slots b n = 0 := by
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      have inside : n.toUInt64 < b.np := by
+        rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_ofNat_of_lt' (Nat.lt_trans bound b.np.toNat_lt)]
+        exact bound
+      rw [slots, ih (by omega), off n.toUInt64 inside]
+      rfl
+  refine ⟨by rw [noSlots _ (Nat.le_refl _)]; exact Nat.zero_le _, ?_⟩
+  intro q _ live _
+  exact False.elim (Bool.noConfusion ((off q live.1).symm.trans live.2))
+
+theorem retained_queue (run : QueueVisits i b out) (ok : ScheduleInputs b deps systems)
+    (ready : BeforeVisits b) (old : RetainedEdges b) : BeforeVisits out ∧ RetainedEdges out := by
+  induction run with
+  | done => exact ⟨ready, old⟩
+  | @next i l v out m lt advance inputs result step tail ih =>
+    obtain ⟨row, okRow, d, s, _⟩ := ok.packageAt _ (queue_read ok lt)
+    have first : man l (sw l.psel (sw l.queue i)) = m := manifest_read rfl inputs.selected
+    have second : man l (sw l.psel (sw l.queue i)) = row := manifest_read rfl okRow.selected
+    rw [← first.symm.trans second] at d s
+    exact ih (next_schedule ok step d s) (before_next step.fixed ready)
+      (retained_next step.fixed ok.nodes old ready.decoded inputs result)
+
+theorem retained_table (ok : ScheduleInputs b deps systems) (edges : RetainedEdges b) : Table b := by
+  refine ⟨ok.nodes.flags, ok.nodes.layout, ?_, edges.runs, ?_, ?_⟩
+  · rw [ok.nodes.layout]; exact ok.nodes.fits
+  · exact Nat.lt_of_le_of_lt (Nat.le_add_right _ _) ok.edgeRoom
+  intro p j live index
+  obtain ⟨d, slot, name, _⟩ := edges.links p j live index
+  exact ⟨d, slot, name⟩
+
+theorem retained_declarations (ok : ScheduleInputs b deps systems) (ready : BeforeVisits b)
+    (edges : RetainedEdges b) : Declarations b := by
+  refine ⟨retained_table ok edges, ready.capacity, ready.rows, ready.flags, fun p h => ready.clear p h.1,
+    ready.scratch, ?_, ?_, ?_⟩
+  · intro p live
+    obtain ⟨m, inputs, _⟩ := ok.packageAt p live.1
+    exact ⟨m, inputs.selected⟩
+  · intro p m live selected
+    obtain ⟨row, inputs, _⟩ := ok.packageAt p live.1
+    have first : man b (sw b.psel p) = m := manifest_read rfl selected
+    have second : man b (sw b.psel p) = row := manifest_read rfl inputs.selected
+    rw [first.symm.trans second]
+    exact inputs.rows.ceiling.packed
+  · intro p q j d link
+    obtain ⟨item, ⟨idx, get, found⟩, _, span⟩ := edges.links p j link.1 link.2.2.1
+    obtain ⟨k, eq, read⟩ := link.2.2.2.1
+    have same := Option.some.inj (get.symm.trans eq)
+    subst k
+    rw [← Option.some.inj (found.symm.trans read)]
+    exact span
+
+theorem scheduled_graph (o : OtherOrders) (ok : ScheduleInputs b deps systems)
+    (fresh : ∀ q, sbool b.reach q = false) (ready : BeforeVisits b) :
+    ∃ out, QueueVisits 0 b out ∧ Declarations out ∧
+      (∀ p q, (p,q) ∈ edges out ↔ outgoing out p q) ∧
+      (∀ q, sbool out.reach q = true ↔ q ∈ out.queue.toList) ∧
+      (∀ q, q < out.np → sbool out.reach q = true → equalFeatures out q) ∧
+      Both (fun f => scheduleCode o f b) (fun f => «run_visits$fuel» f b) ((), out) := by
+  obtain ⟨v, run, final, reaches, settled, _, code⟩ := schedule_complete o ok fresh
+  obtain ⟨room, kept⟩ := retained_queue run ok ready (retained_initial ok fresh)
+  have graph := retained_declarations final room kept
+  exact ⟨v, run, graph, actual_edges graph.table, reaches, settled, code⟩
+
+end
+
+-- The two calls at the end of solve share one input state and a common
+-- sufficient fuel bound. The second call sees the first call's output.
+theorem scheduled_snapshot {b : L} {deps systems : Nat} (o : OtherOrders) (da : UInt64)
+    (ok : ScheduleInputs b deps systems) (fresh : ∀ q, sbool b.reach q = false)
+    (ready : BeforeVisits b) (space : roomForNodes b)
+    (room : ∀ v, Both (fun f => scheduleCode o f b) (fun f => «run_visits$fuel» f b) ((), v) →
+      da.toNat ≤ v.diags.size ∧ reportRoom v da) :
+    ∃ v added out s, QueueVisits 0 b v ∧ Declarations v ∧
+      (∀ p q, (p,q) ∈ edges v ↔ outgoing v p q) ∧
+      (∀ q, sbool v.reach q = true ↔ q ∈ v.queue.toList) ∧
+      (∀ q, q < v.np → sbool v.reach q = true → equalFeatures v q) ∧
+      produced v added ∧ warningCoverage v added ∧ exactSnapshot v out ∧
+      out.snaps = v.snaps.push s ∧ s.diag_at = da ∧
+      (s.graph = true ↔ v.diags.toList.drop da.toNat = [] ∧ added = []) ∧
+      (noEscalation (shownDiags out s) ↔ noEscalation (v.diags.toList.drop da.toNat) ∧
+        ∃ solution, ReleaseContract.Checked (declarationGraph v) solution) ∧
+      Both (fun f => runComplete o f (scheduleCode o f b).2 da)
+        (fun f => («run_visits$fuel» (m := Option) f b).bind (fun r => «complete_snapshot$fuel» f r.2 da))
+        ((), out) := by
+  obtain ⟨v, trace, valid, graph, reaches, settled, visit⟩ := scheduled_graph o ok fresh ready
+  have preserved {i : UInt64} {l out : L} (run : QueueVisits i l out)
+      (fits : roomForNodes l) : roomForNodes out := by
+    induction run with
+    | done => exact fits
+    | next _ _ _ _ step _ ih =>
+      apply ih
+      rw [step.fixed.frame]
+      exact fits
+  have nodes := preserved trace space
+  obtain ⟨start, reportsFit⟩ := room v visit
+  obtain ⟨added, out, s, reports, _, warnings, complete, snapshot, saved, offset, _, _, present, decision⟩ :=
+    checked_complete valid nodes o da start reportsFit
+  obtain ⟨i, ri, ci⟩ := visit.bound
+  obtain ⟨j, rj, cj⟩ := complete.bound
+  let k := i + j
+  refine ⟨v, added, out, s, trace, valid, graph, reaches, settled, reports, warnings, snapshot,
+    saved, offset, present, decision, ⟨k, fun f => ?_⟩, k, fun f => ?_⟩
+  · rw [ri (f + k) (by unfold k; omega)]
+    exact rj _ (by unfold k; omega)
+  · rw [ci (f + k) (by unfold k; omega)]
+    exact cj _ (by unfold k; omega)
 
 end
 
