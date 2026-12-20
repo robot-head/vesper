@@ -63,7 +63,8 @@ pub fn port_new(
     if len == 0 || periods == 0 {
         return Result::Err[OutputPort, PortError](PortError::BadShape);
     }
-    let mut free = ChunkSeq::new[ChunkSeq[u32]]();
+    // Every queue holds at most `periods` entries, so the realtime side never grows one.
+    let mut free = ChunkSeq::with_capacity[ChunkSeq[u32]](periods);
     for _p in 0..periods {
         let mut buf = ChunkSeq::new[u32]();
         for _i in 0..len {
@@ -76,8 +77,8 @@ pub fn port_new(
         channels,
         frames,
         free,
-        arrived: ChunkSeq::new[Committed](),
-        ready: ChunkSeq::new[Committed](),
+        arrived: ChunkSeq::with_capacity[Committed](periods),
+        ready: ChunkSeq::with_capacity[Committed](periods),
         audit: Audit { issued: 0, committed: 0, silenced: 0, leaked: 0 },
     })
 }
@@ -166,9 +167,15 @@ pub fn abandon(inout port: OutputPort, sink l: BufferLease) {
     port.audit.leaked = wrapping_add(port.audit.leaked, 1);
 }
 
+// Whether `port` issued `l`: the same identity and the same period shape, so a lease of another
+// port that happens to share an id is still refused when its buffer would not fit.
+fn issued_here(in port: OutputPort, in l: BufferLease) -> bool {
+    l.port == port.id && l.channels == port.channels && l.frames == port.frames
+}
+
 // Commit a fully written period; an incomplete one, or one issued by another port, is handed back.
 pub fn commit(inout port: OutputPort, sink l: BufferLease) -> Result[Unit, BufferLease] {
-    if !lease_complete(l.written, l.frames) || l.port != port.id {
+    if !lease_complete(l.written, l.frames) || !issued_here(in port, in l) {
         return Result::Err[Unit, BufferLease](l);
     }
     let BufferLease { data, port: _issuer, channels: _c, frames: _f, written: _w } = l;
@@ -189,7 +196,7 @@ pub fn emergency_silence_and_commit(
     inout port: OutputPort,
     sink l: BufferLease,
 ) -> Result[Unit, BufferLease] {
-    if l.port != port.id {
+    if !issued_here(in port, in l) {
         return Result::Err[Unit, BufferLease](l);
     }
     let BufferLease { data, port: _issuer, channels, frames: _f, written } = l;
