@@ -474,6 +474,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalProjection.lean",
         "packages/vesper-check-diagnostics/ModalFieldValue.lean",
         "packages/vesper-check-diagnostics/ModalDecode.lean",
+        "packages/vesper-check-diagnostics/ModalTyped.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/FissionLocation.lean",
@@ -759,6 +760,49 @@ _FIELD_TESTS = """test {
     fn test_method_nonnamed_wrapper() -> bool { query_probe(2, 2, 0) }
     fn test_method_missing_type() -> bool { query_probe(99, 99, 0) }
 
+    fn probe_graph(t: u32, p: u32, alias: u32) -> u64 {
+        if alias == 99 && t == 7 {
+            if p == 99 { MODE_PINNED_BIT } else { MODE_CONTENDED_BIT }
+        } else { 0 }
+    }
+
+    fn probe_mentions(t: u32, name: u32) -> bool { t == 7 && name == 11 }
+
+    fn scope_probe(params: u32) -> u64 {
+        let mut rows = ChunkSeq::new[GenericNode]();
+        let mut lists = ChunkSeq::new[ListRef]();
+        let mut pool = ChunkSeq::new[u32]();
+        rows.push(GenericNode { name: 10, bound: 0, row: false });
+        rows.push(GenericNode { name: 11, bound: 0, row: false });
+        lists.push(ListRef { first: 0, len: 1 });
+        lists.push(ListRef { first: 0, len: 2 });
+        pool.push(0);
+        pool.push(1);
+        scoped_facts(in lists, in pool, 99, in rows, in probe_graph, in probe_mentions, 7, params)
+    }
+
+    fn test_method_scope_absent() -> bool { scope_probe(99) == MODE_PINNED_BIT }
+    fn test_method_scope_after_end() -> bool { scope_probe(0) == MODE_CONTENDED_BIT }
+    fn test_method_scope_hit() -> bool { scope_probe(1) == (EXTERNAL | MODE_CONTENDED_BIT) }
+
+    fn probe_base(t: u32) -> u32 { t }
+    fn probe_marks(t: u32) -> u64 { if t == 0 { MODE_AFFINE_BIT | MODE_PINNED_BIT } else { 0 } }
+    fn probe_scope(t: u32, p: u32) -> u64 {
+        if p == 99 { if t == 0 { OWNED } else { MODE_LIFO_BIT } } else { 0 }
+    }
+
+    fn test_method_typed_payload() -> bool {
+        let mut types = ChunkSeq::new[TypeNode]();
+        let mut lists = ChunkSeq::new[ListRef]();
+        let mut pool = ChunkSeq::new[u32]();
+        types.push(TypeNode { kind: TYPE_NAMED, a: 5, b: 0, c: 0, d: 0 });
+        types.push(TypeNode { kind: TYPE_NAMED, a: 7, b: 0, c: 0, d: 0 });
+        lists.push(ListRef { first: 0, len: 1 });
+        pool.push(1);
+        let v = typed(in lists, in pool, 99, in types, 5, in probe_base, in probe_marks, in probe_scope, 0);
+        v.name == 5 && v.ty == 0 && v.bits == (OWNED | MODE_AFFINE_BIT) && v.payload == 7 && v.payload_bits == MODE_LIFO_BIT
+    }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -773,6 +817,10 @@ _METHOD_TESTS = [
     "test_method_field_after_end",
     "test_method_field_wrong_owner",
     "test_method_field_unknown_expression",
+    "test_method_scope_absent",
+    "test_method_scope_after_end",
+    "test_method_scope_hit",
+    "test_method_typed_payload",
     "test_method_nested_annotations",
     "test_method_nonnamed_wrapper",
     "test_method_missing_type",
@@ -976,7 +1024,7 @@ def _field_read(scan):
 
 _MODAL_BINDERS = "packages/vesper-check-diagnostics/src/index_binders.ves"
 _MODAL_AXES = "packages/vesper-check-diagnostics/src/modes_4axis.ves"
-_PROJECTION_FLAGS = ["MODE_PINNED_BIT", "MODE_CONTENDED_BIT", "MODE_LIFO_BIT"]
+_PROJECTION_FLAGS = ["MODE_PINNED_BIT", "MODE_CONTENDED_BIT", "MODE_LIFO_BIT", "MODE_LINEAR_BIT", "MODE_AFFINE_BIT"]
 _PROJECTION_MASKS = ["EXTERNAL", "OWNED", "RESTRICTED", "ERASED"]
 
 def _projection_constants(ctx, root, source, names):
@@ -1073,6 +1121,46 @@ def _decode_input(ctx, root, ast):
         parts.append(body)
     return "\n".join(parts)
 
+_MODAL_USAGE = "packages/vesper-check-diagnostics/src/modal_usage.ves"
+_MODAL_GRAPH = "packages/vesper-check-diagnostics/src/modal_graph.ves"
+
+def _typed_input(ctx, root):
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    graph = ctx.std.fs.read_to_string(root + "/" + _MODAL_GRAPH)
+    parts = _projection_constants(ctx, root, _MODAL_USAGE, ["LIMITED"])
+    parts.extend([
+        "fn apply_scoped(in f: fn(u32, u32) -> u64, t: u32, p: u32) -> u64 { f(t,p) }",
+        "fn apply_facts(in f: fn(u32, u32, u32) -> u64, t: u32, p: u32, a: u32) -> u64 { f(t,p,a) }",
+    ])
+    fact = "in graph_query: fn(u32, u32, u32) -> u64,"
+    facts = _checker_piece(graph, "pub fn facts(", "// During the declaration fixed point")
+    facts = _arena_bind(facts, "in a: Ast, in graph: ChunkSeq[u64],", fact + " missing: u32,")
+    facts = _arena_bind(facts, "field_facts(in a, in graph,", "apply_facts(in graph_query,")
+    parts.append(facts.replace("none()", "missing"))
+    inputs = "in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,"
+    scoped = _checker_piece(state, "pub fn scoped_facts(", "pub fn typed(")
+    scoped = _arena_bind(scoped, "in a: Ast, in g: ChunkSeq[u64],", inputs + " in rows: ChunkSeq[GenericNode], " + fact + " in occurs: fn(u32, u32) -> bool,")
+    scoped = _arena_bind(scoped, "field_facts(in a, in g,", "apply_facts(in graph_query,")
+    scoped = _arena_bind(scoped, "facts(in a, in g,", "facts(in graph_query, missing,")
+    scoped = _arena_bind(scoped, "mentions(in a,", "apply_mentions(in occurs,")
+    scoped = _arena_bind(scoped, "generic_name(in a,", "generic_name(in rows, in lists, in pool, missing,")
+    scoped = _arena_bind(scoped, "none()", "missing")
+    parts.append(scoped.replace("list_len(in a,", "list_len(in lists,"))
+    typed = _checker_piece(state, "pub fn typed(", "pub fn bind(")
+    params = inputs + " in types: ChunkSeq[TypeNode], capsule: u32, in base_query: fn(u32) -> u32, in marks: fn(u32) -> u64, in scope_query: fn(u32, u32) -> u64,"
+    typed = typed.replace("in a: Ast, in g: ChunkSeq[u64],", params)
+    typed = _arena_bind(typed, "scoped_type(in a, in g,", "scoped_type(in lists, in pool, missing, in types, capsule, in base_query, in marks, in scope_query,")
+    typed = _arena_bind(typed, "plain(scoped_facts(", "plain(missing, scoped_facts(")
+    typed = _arena_bind(typed, "symbol(in a, CAPSULE)", "capsule")
+    typed = _arena_bind(typed, "annotation(in a,", "apply_bits(in marks,")
+    typed = _arena_bind(typed, "list_at(in a,", "list_at(in lists, in pool, missing,")
+    typed = _arena_bind(typed, "type_at(in a,", "receiver_type(in types,")
+    typed = typed.replace("none()", "missing")
+    typed = typed.replace("type_name(in a,", "type_name(in types, missing,")
+    typed = typed.replace("base_type(in a,", "apply_symbol(in base_query,")
+    parts.append(typed.replace("scoped_facts(in a, in g,", "apply_scoped(in scope_query,"))
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1108,6 +1196,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_modal_fields(ctx, root, ast))
     parts.append(_project_input(ctx, root, ast))
     parts.append(_decode_input(ctx, root, ast))
+    parts.append(_typed_input(ctx, root))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -2288,15 +2377,64 @@ def _query_signature(name):
         return common + [_BODY_INDEX, _IMPL_TYPES], result
     return ["«TypeNode»"] + common + [_IMPL_TYPES], result
 
+_SCOPE_QUERY = "scoped_facts"
+_SCOPE_BLOCK = "$block_" + _SCOPE_QUERY + "_"
+_SCOPE_INIT = _SCOPE_BLOCK + "0"
+_SCOPE_PLAIN = _SCOPE_BLOCK + "1"
+_SCOPE_GENERIC = _SCOPE_BLOCK + "2"
+_SCOPE_START = _SCOPE_BLOCK + "3"
+_SCOPE_LOOP = _SCOPE_BLOCK + "5"
+_SCOPE_TEST = _SCOPE_BLOCK + "6"
+_SCOPE_DONE = _SCOPE_BLOCK + "7"
+_SCOPE_FOUND = _SCOPE_BLOCK + "8"
+_SCOPE_MORE = _SCOPE_BLOCK + "9"
+_SCOPE_NEXT = _SCOPE_BLOCK + "10"
+_SCOPE_BUMP = _SCOPE_BLOCK + "12"
+_SCOPE_EDGES = {
+    _SCOPE_QUERY: [_SCOPE_INIT],
+    _SCOPE_INIT: [_SCOPE_PLAIN, _SCOPE_GENERIC],
+    _SCOPE_PLAIN: [],
+    _SCOPE_GENERIC: [_SCOPE_START],
+    _SCOPE_START: [_SCOPE_LOOP],
+    _SCOPE_LOOP: [_SCOPE_TEST, _SCOPE_DONE],
+    _SCOPE_TEST: [_SCOPE_FOUND, _SCOPE_MORE],
+    _SCOPE_DONE: [],
+    _SCOPE_FOUND: [],
+    _SCOPE_MORE: [_SCOPE_NEXT],
+    _SCOPE_NEXT: [_SCOPE_BUMP],
+    _SCOPE_BUMP: [_SCOPE_LOOP],
+}
+_SCOPE_FACTS = "(" + _BODY_INDEX + " → (" + _BODY_INDEX + " → " + _PROJECTION_BITS + "))"
+_SCOPE_ARGS = [_IMPL_LISTS, _BODY_INDEX, _PROJECTION_MENTIONS, _IMPL_POOL, _PROJECTION_GENERIC_ROWS, _BODY_INDEX]
+
+def _scope_signature(name):
+    if name == _SCOPE_QUERY:
+        return [_IMPL_LISTS, _IMPL_POOL, _BODY_INDEX, _PROJECTION_GENERIC_ROWS,
+                _SCOPE_FACTS, _PROJECTION_MENTIONS, _BODY_INDEX, _BODY_INDEX], _TABLE_WORD
+    if name == _SCOPE_PLAIN:
+        return [_SCOPE_FACTS, _BODY_INDEX, _BODY_INDEX], _TABLE_WORD
+    if name in [_SCOPE_DONE, _SCOPE_FOUND]:
+        return [_TABLE_WORD], _TABLE_WORD
+    if name in [_SCOPE_INIT, _SCOPE_GENERIC, _SCOPE_START]:
+        return [_BODY_INDEX, _SCOPE_FACTS] + _SCOPE_ARGS, _TABLE_WORD
+    return _IMPL_INDICES + [_TABLE_WORD, _BODY_INDEX] + _SCOPE_ARGS, _TABLE_WORD
+
+def _scope_blocks(generated):
+    formals = ["lists", "pool", "missing", "rows", "graph_query", "occurs", "t", "generics"]
+    simple = [_SCOPE_INIT, _SCOPE_PLAIN, _SCOPE_GENERIC, _SCOPE_START, _SCOPE_DONE, _SCOPE_FOUND]
+    return _open_blocks(generated, _SCOPE_EDGES, simple, [_SCOPE_QUERY],
+                        _scope_signature, {_SCOPE_QUERY: (formals, sorted(formals))})
+
 def _slice_module(report, generated):
     names = _FIELD_SCAN_EDGES.keys() + _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
     names.extend(_PROJECTION_EDGES.keys())
     names.extend(_FIELD_VALUE_EDGES.keys())
     names.extend(_QUERY_EDGES.keys())
+    names.extend(_SCOPE_EDGES.keys())
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
-    fuel = [owner + ": fuel" for owner in sorted(_PROJECTION_ENTRIES + _QUERY_ENTRIES + [_IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
+    fuel = [owner + ": fuel" for owner in sorted(_PROJECTION_ENTRIES + _QUERY_ENTRIES + [_SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     fused = {name: _BASE_QUERY for name in _QUERY_EDGES if name.startswith(_BASE_BLOCK)}
     proof = _proof_report(report, generated, sorted(names), fuel, fused)
     receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
@@ -2307,7 +2445,7 @@ def _slice_module(report, generated):
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
     queries = _open_blocks(generated, _QUERY_EDGES, [_BASE_PLAIN, _BASE_END, _MARK_END], _QUERY_ENTRIES,
                            _query_signature, _QUERY_PLACEMENT, recursive = True)
-    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), _value_blocks(generated), queries, equations])
+    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), _value_blocks(generated), queries, _scope_blocks(generated), equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -12347,7 +12485,12 @@ _RESUME_DEPS = {
     ],
     _SESSION + "SpillFrame.chain": [_PLAN_EMISSION + "RetainsValues.chain", _SESSION + "SpillFrame"],
     _SESSION + "ConversionFrame.same": [_SESSION + "ConversionFrame"],
-    _SESSION + "ConversionFrame.chain": [_SESSION + "SpillFrame.chain", _SESSION + "ConversionFrame"],
+    _SESSION + "RowCost.chain": [_SESSION + "RowCost"],
+    _SESSION + "RowCost.weaken": [_SESSION + "RowCost"],
+    _SESSION + "ConversionFrame.chain": [
+        _SESSION + "SpillFrame.chain", _SESSION + "ConversionFrame", _SESSION + "RowCost.chain",
+    ],
+    _SESSION + "ConversionFrame.weaken": [_SESSION + "ConversionFrame", _SESSION + "RowCost.weaken"],
     _SESSION + "generated_frame": [
         _PLAN_EMISSION + "generated_values", _PLAN_EMISSION + "emitted_names", _PLAN_EMISSION + "emitted_slots",
         _TRANSFER + "Generated", _SESSION + "SpillFrame",
@@ -12375,7 +12518,12 @@ _RESUME_DEPS = {
     _SESSION + "planned_slots": [_SESSION + "spill_type", _PLAN_EMISSION + "slot_create", _PLAN_EMISSION + "planSlot"],
     _SESSION + "local_spill_ready": [_SESSION + "local_spill_slots"],
     _SESSION + "local_spill_slots": [_SESSION + "local_spill_sources"],
+    _SESSION + "restore_room": [
+        _SESSION + "SpillRoom", _SESSION + "RowCost", _PLAN_EMISSION + "reserved_next",
+        _TEMPORARY + "saved_stacks", _TEMPORARY + "writeTemp", _PLAN_EMISSION + "RegisterRoom",
+    ],
     _SESSION + "local_spill_sources": [
+        _SESSION + "restore_room", _SESSION + "spill_store", _SESSION + "RowCost.chain",
         _SESSION + "SpillFrame.sources", _SESSION + "read_sources", _SESSION + "written_sources",
         _SESSION + "SpillFrame.chain", _SESSION + "store_frame",
         _SESSION + "cleared_slots", _SESSION + "written_slots", _PLAN_EMISSION + "ensured_slots",
@@ -12406,7 +12554,16 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "RegisterStep", _SESSION + "SpillInput", _SESSION + "freshSpillRows",
         _SESSION + "spillCost", _PLAN_EMISSION + "spillWidth",
     ],
+    _SESSION + "reduce_room": [_PLAN_EMISSION + "RegisterRoom", _PLAN_EMISSION + "Reserved"],
+    _SESSION + "read_room": [
+        _PLAN_EMISSION + "RegisterRoom", _TEMPORARY + "same_index", _TEMPORARY + "ensured_types",
+        _TRANSFER + "ensure_ready", _TEMPORARY + "afterUse",
+    ],
+    _SESSION + "remaining_spill": [
+        _SESSION + "SpillRoom", _SESSION + "RemainingRoom", _SESSION + "read_room", _SESSION + "spillCost",
+    ],
     _SESSION + "row_ready": [
+        _SESSION + "remaining_spill", _SESSION + "reduce_room",
         _SESSION + "fresh_input", _PLAN_EMISSION + "InstalledBinding",
         _SESSION + "read_input", _SESSION + "RowResources", _SESSION + "local_spill_sources", _SESSION + "reuse_input",
         _PLAN_EMISSION + "RegisterStep.slots", _SESSION + "SlotGrowth",
@@ -12419,6 +12576,14 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "finish_frame",
         _SESSION + "row_ready", _SESSION + "finish_widths", _SESSION + "GraphResources",
         _PLAN_EMISSION + "LocalResources", _PLAN_EMISSION + "decodedLocal",
+    ],
+    _SESSION + "initial_resources": [
+        _SESSION + "GraphResources", _SESSION + "reduce_room", _SESSION + "RowResources",
+        _PLAN_EMISSION + "RegisterStep.ready", _SESSION + "localGroups",
+    ],
+    _SESSION + "graph_locals_budget": [
+        _SESSION + "initial_resources", _SESSION + "graph_locals_ready", _PLAN_EMISSION + "RegisterRoom",
+        _RESUME_EMITTED + "Body::graph_locals" + _ARENA_FUEL,
     ],
     _SESSION + "graph_locals_ready": [
         _SESSION + "graph_resources", _PLAN_EMISSION + "graph_locals", _SESSION + "GraphResources",
@@ -20879,6 +21044,24 @@ _DEPENDENCIES = {
         _MODAL + "base_success": [_MODAL + "Decode", _MODAL + "base_step"],
         _MODAL + "query_exact": [_MODAL + "query_decode", _MODAL + "base_success", _MODAL + "wrapper_decode"],
         _MODAL + "declared_restriction": [_MODAL + "query_exact", _MODAL + "field_projection_restriction"],
+        _MODAL + "scope_loop": [
+            _MODAL + "scopeSteps", _MODAL + "scopeMatch", "Vesper.generic_name",
+            "Vesper.$block_scoped_facts_5$fuel", "Vesper.TableEquations.open_$block_scoped_facts_6",
+        ],
+        _MODAL + "scope_exact": [
+            _MODAL + "scope_loop", _MODAL + "scopeValue", "Vesper.facts", "Vesper.scoped_facts$fuel",
+            "Vesper.TableEquations.open_scoped_facts",
+        ],
+        _MODAL + "scoped_type_exact": [
+            _MODAL + "typedResult", _MODAL + "limitedMask", "Vesper.scoped_type", "Vesper.plain", "Vesper.type_name",
+        ],
+        _MODAL + "typed_exact": [_MODAL + "scoped_type_exact", _MODAL + "scope_exact", "Vesper.typed"],
+        _MODAL + "typed_facts": [_MODAL + "typed_exact", _MODAL + "scopeValue", "Vesper.list_len"],
+        _MODAL + "field_bits": [_MODAL + "typed_facts", _MODAL + "initialField"],
+        _MODAL + "graph_projection": [
+            _MODAL + "field_bits", _MODAL + "query_exact", _MODAL + "field_initialization",
+            _MODAL + "projection_restriction", _MODAL + "queriedType",
+        ],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -22477,6 +22660,7 @@ def _bootstrap_evidence(ctx):
             sources = sources + [
                 _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
                 _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
+                _MODAL_USAGE, _MODAL_GRAPH,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:

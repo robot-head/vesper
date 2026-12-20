@@ -179,6 +179,64 @@ theorem SlotGrowth.chain {b mid last : SessionBuilder} {n : Nat}
   refine ⟨xs ++ ys,by rw [Array.size_append]; omega,?_⟩
   rw [second,first,Array.map_append,Array.append_assoc]
 
+-- RegisterRoom counts initializer groups. Round up the widest spill
+-- and reserve a separate group for a possible new binding.
+abbrev spillGroups := (freshSpillRows + initializerBudget - 1) / initializerBudget
+abbrev localGroups := spillGroups + 1
+
+def RemainingRoom (b out : SessionBuilder) : Prop :=
+  ∀ n, RegisterRoom b (n+spillGroups) → RegisterRoom out n
+
+theorem reduce_room {b : SessionBuilder} {n m : Nat} (room : RegisterRoom b n) (le : m ≤ n) :
+    RegisterRoom b m := by
+  have names := room.names
+  have r := room.reserve
+  have count := r.arithmetic
+  obtain ⟨ready,writable,inside,insts,vals,args,results⟩ := room.rows
+  refine ⟨⟨ready,writable,inside,?_,?_,?_,?_⟩,by omega,{r with arithmetic := by omega},
+    room.idle,room.stack⟩ <;> unfold initializerBudget at * <;> omega
+
+theorem read_room {b : SessionBuilder} {n : Nat} (room : RegisterRoom b n) :
+    RegisterRoom (commitRaw b (afterUse b)) n := by
+  obtain ⟨ready,write,ssa,results⟩ := ensure_ready b.raw room.rows.writable room.rows.ready
+  obtain ⟨saved,insts,pos⟩ := ensured b.raw
+  obtain ⟨_,_,inside,count,vals,args,limit⟩ := room.rows
+  simp only [state] at inside count vals args limit
+  refine ⟨⟨⟨ready.1,ready.2⟩,⟨write.position,write.openBlock,write.fits⟩,?_,?_,?_,?_,?_⟩,
+    ?_,?_,?_,?_⟩
+  · change (ensure b.raw).position.toNat < (ensure b.raw).f.blocks.size
+    rw [pos,saved.blocks]; exact inside
+  · change (ensure b.raw).f.insts.size + _ ≤ _
+    rw [insts]; exact count
+  · change (ensure b.raw).f.vals.size + _ ≤ _
+    rw [saved.vals]; exact vals
+  · change (ensure b.raw).f.args.size + _ < _
+    rw [saved.args]; exact args
+  · change (ensure b.raw).f.results.size + _ ≤ _
+    rw [results]; exact limit
+  · change (ensure b.raw).var_types.size + n + 1 < _
+    rw [(ensured_types b.raw).1]; exact room.names
+  · change Reserved (cleared (ensure b.raw).ssa) n
+    rw [ssa]
+    have r := room.reserve
+    have t := r.table
+    exact ⟨⟨⟨t.shape.aligned,t.shape.power,t.shape.spare⟩,same_index (s := b.raw.ssa) rfl t.indexed,t.growth⟩,
+      r.bounded,r.enough,r.arithmetic,r.vacantSlots,r.balance⟩
+  · change (ensure b.raw).ssa.call_kind.size = 0
+    rw [ssa,room.idle]
+  · change (ensure b.raw).ssa.results.size < 2^64
+    rw [ssa]; exact room.stack
+
+theorem remaining_spill (b out : SessionBuilder) (x : Value)
+    (cost : SpillRoom (commitRaw b (afterUse b)) out (spillCost (commitRaw b (afterUse b)) x)) :
+    RemainingRoom b out := by
+  intro n room
+  apply cost n (spillGroups-1)
+  · unfold spillCost spillWords spillWidth
+    split <;> decide
+  · rw [Nat.add_assoc,show spillGroups-1+1 = spillGroups by decide]
+    exact read_room room
+
 theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     (answer : BindingResult) (widths : LocalWidths answer.body r.key.toNat)
     {search : LocalSearch} {body : Body} {b : SessionBuilder} {lanes : Nat}
@@ -187,7 +245,7 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     (typed : r.ptr.code ≠ invalid) (capacity : b.raw.f.slots.size < invalid.toNat)
     (ok : RowResources r answer lanes) :
     ∃ out : SpillResult, LocalWidths out.2.1 (r.key.toNat+1) ∧ SlotGrowth b 1 out.2.2 ∧
-      PreservesSources answer.builder.raw out.2.2.raw ∧
+      PreservesSources answer.builder.raw out.2.2.raw ∧ RemainingRoom answer.builder out.2.2 ∧
       ∃ bound, ∀ k ≥ bound, spillFuel k r answer.slot answer.body answer.builder = some out := by
   have before : answer.builder.raw.f.slots = b.raw.f.slots := by
     have binding := installed.binding
@@ -234,19 +292,23 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     have cost : spillCost next x = spillCost answer.builder x := by
       unfold spillCost spillWords
       rw [ty]
-    obtain ⟨state,address,_,_,descriptor,keeps,bound,run⟩ :=
+    obtain ⟨state,address,_,_,descriptor,keeps,budget,bound,run⟩ :=
       local_spill_sources s seed ext answer.builder r.ptr r.key x valid source typed
         (by rw [cost]; exact ready) (by rw [count]; exact slots)
     refine ⟨commitSpill ext answer.builder r answer.slot ((),spillAddress ext r.key address,state),
-      ⟨pushed.vars,?_,pushed.kinds⟩,?_,keeps,bound,?_⟩
+      ⟨pushed.vars,?_,pushed.kinds⟩,?_,keeps,?_,bound,?_⟩
     · simp only [commitSpill,spillAddress,Array.size_setIfInBounds,pushed.addresses]
     · refine ⟨#[(value_type next x).1],Nat.le_refl _,?_⟩
       change state.raw.f.slots = _
       simp only [descriptor,before,Array.map_singleton,Array.append_singleton,localDescriptor,next]
+    · intro n room
+      have tail := remaining_spill answer.builder state x budget n room
+      exact ⟨tail.rows,tail.names,tail.reserve,tail.idle,tail.stack⟩
     intro k hk
     simp only [spillFuel,need,ite_true,show appendLocal answer.body r answer.slot = ext from rfl,run k hk]
     rfl
-  · refine ⟨((),ext,answer.builder),pushed,⟨#[],Nat.zero_le _,?_⟩,fun _ _ h => h,0,?_⟩
+  · refine ⟨((),ext,answer.builder),pushed,⟨#[],Nat.zero_le _,?_⟩,fun _ _ h => h,
+      fun _ h => reduce_room h (Nat.le_add_right _ _),0,?_⟩
     · simpa using before
     intro k _
     simp only [spillFuel,need,Bool.false_eq_true,ite_false,ext]
@@ -264,8 +326,45 @@ def GraphResources (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (stop
       ∀ answer, InstalledBinding search seed r body b lanes answer →
         RowResources r answer lanes ∧
         ∀ out k, spillFuel k r answer.slot answer.body answer.builder = some out →
+          RemainingRoom answer.builder out.2.2 →
           GraphResources search seed ptr stop n (i+1) r.names r.rest
             (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2
+
+theorem initial_resources (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty)
+    (stop : UInt64) (n : Nat) (i : UInt64) (names : U) (w : Words) (body : Body) (b : SessionBuilder)
+    (room : RegisterRoom b (n*localGroups)) :
+    GraphResources search seed ptr stop n i names w body b := by
+  induction n generalizing i names w body b with
+  | zero => trivial
+  | succ n ih =>
+    rw [GraphResources]
+    let lanes := n*localGroups + spillGroups
+    have full : RegisterRoom b (lanes+1) := by
+      rw [Nat.succ_mul] at room
+      unfold lanes
+      rw [Nat.add_assoc]
+      exact room
+    refine ⟨lanes,fun _ => full,?_⟩
+    intro answer installed
+    have next : RegisterRoom answer.builder lanes := by
+      have binding := installed.binding
+      split at binding
+      · exact binding.2.ready
+      · rw [binding.2]; exact reduce_room full (Nat.le_succ _)
+    constructor
+    · intro _
+      have enough : freshSpillRows ≤ initializerBudget * lanes + followingRows := by
+        have minimum : freshSpillRows ≤ initializerBudget * spillGroups + followingRows := by decide
+        have mul := Nat.mul_le_mul_left initializerBudget (Nat.le_add_left spillGroups (n*localGroups))
+        unfold lanes
+        omega
+      split
+      · exact enough
+      · have names := next.names
+        obtain ⟨ready,write,inside,insts,vals,args,results⟩ := next.rows
+        refine ⟨⟨ready,write,inside,?_,?_,?_,?_⟩,next.idle,next.stack,next.reserve.table,?_⟩ <;> omega
+    · intro out _ _ charged
+      exact ih _ _ _ _ _ (charged _ next)
 
 theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds)
     (ptr : Ty) (stop : UInt64) (n : Nat) (i : UInt64) (names : U) (w : Words)
@@ -310,7 +409,7 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
           unfold r decodedLocal; dsimp only; split <;> rfl
         rw [name] at miss
         exact miss) installed
-    obtain ⟨out,next,growth,keeps,q,run⟩ :=
+    obtain ⟨out,next,growth,keeps,budget,q,run⟩ :=
       row_ready s seed r answer aligned installed bound (by rw [ptrEq]; exact typed) (by omega) input
     have preserved : ScopeSources (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2 := by
       intro v atV
@@ -325,7 +424,7 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
       rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
     rw [key,← inc] at next
     exact ⟨out,q,run,ih _ _ _ _ _ preserved remaining (finish_widths _ _ r answer.slot answer.fresh next)
-      (by rw [inc]; omega) (tail out q (run q (Nat.le_refl _))) post
+      (by rw [inc]; omega) (tail out q (run q (Nat.le_refl _)) budget) post
       (fun last more => done last (growth.chain more))⟩
 
 theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (names : U)
@@ -343,5 +442,20 @@ theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar
         some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
   exact graph_locals search seed ptr names w body b scope small width _
     (graph_resources s search seed ptr _ _ 0 _ _ _ _ sources typed capacity empty (by simp) room _ (fun _ h => h))
+
+theorem graph_locals_budget (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (names : U)
+    (w : Words) (body : Body) (b : SessionBuilder) (scope : Scoped body)
+    (empty : LocalWidths body 0) (sources : ScopeSources body b) (typed : ptr.code ≠ invalid)
+    (capacity : b.raw.f.slots.size + («Words::next» w).1.toNat ≤ invalid.toNat)
+    (small : body.snames.size + («Words::next» w).1.toNat < 2^64)
+    (width : body.svar.size + («Words::next» w).1.toNat < 2^64)
+    (room : RegisterRoom b ((«Words::next» w).1.toNat * localGroups)) :
+    let stop := («Words::next» w).1
+    ∃ state builder, SlotGrowth b stop.toNat builder ∧ Scoped state ∧ state.svar.size ≤ body.svar.size + stop.toNat ∧
+      state.snames.size ≤ body.snames.size + stop.toNat ∧
+      ∃ bound, ∀ k ≥ bound, «Body::graph_locals$fuel» (m := Option) k body b ptr w names =
+        some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
+  exact graph_locals_ready s search seed ptr names w body b scope empty sources typed capacity small width
+    (initial_resources search seed ptr _ _ _ _ _ _ _ room)
 
 end Resumption.Vesper.Session
