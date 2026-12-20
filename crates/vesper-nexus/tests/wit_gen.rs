@@ -482,6 +482,34 @@ fn wit_named_interface_paths_resolve_before_world_selection() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_wasi_signature_errors_precede_capability_collisions() {
+    let source = "package wasi:io@0.2.0;
+        interface error { resource error { to-debug-string: func() -> string; } }
+        interface poll {
+            resource pollable;
+            poll: func(input: list<borrow<pollable>>) -> list<u32>;
+        }
+        world imports { import error; import poll; }
+        interface fs { resource file; file-drop: func(); }
+        world collision { import error; }
+        world both { import fs; import error; }
+        world unsupported { import fs; import poll; }
+        world destructor { import fs; }";
+    for (world, code) in [
+        ("imports", WIT_UNSUPPORTED),
+        ("collision", WIT_COLLISION),
+        ("both", WIT_COLLISION),
+        ("unsupported", WIT_UNSUPPORTED),
+        ("destructor", WIT_COLLISION),
+    ] {
+        let failure = generate(source, Some(world)).unwrap_err();
+        compare_diagnostic(source, world, Some(&failure));
+        assert_eq!(wit_bindings(source.as_bytes(), world).err(), Some(code));
+    }
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

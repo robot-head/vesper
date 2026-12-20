@@ -45,11 +45,14 @@ use self::wit_types::{
     EXPORT_SPACE,
     LINEAR,
     Names,
+    Claim,
     Origin,
     TYPE_SPACE,
     UNDEFINED,
     camel,
     claim,
+    spelling_claim,
+    check_claims,
     claim_parameter,
     declaration_order,
     definition,
@@ -71,6 +74,8 @@ pub struct Plan {
     modes: ChunkSeq[u8],
     declarations: ChunkSeq[u64],
     claims: Names,
+    block_names: ChunkSeq[Claim],
+    operation_names: ChunkSeq[Claim],
     active: u64,
     row: ChunkSeq[u8],
     output: ChunkSeq[u8],
@@ -139,6 +144,8 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
         modes: ChunkSeq::new[u8](),
         declarations: ChunkSeq::new[u64](),
         claims: names(),
+        block_names: ChunkSeq::new[Claim](),
+        operation_names: ChunkSeq::new[Claim](),
         active: 0,
         row: ChunkSeq::new[u8](),
         output: ChunkSeq::new[u8](),
@@ -309,7 +316,7 @@ fn operation(
     m: Member,
     s: Scope,
     guest: bool,
-    inout p.{claims, output, modes, row, active}: Plan,
+    inout p.{claims, output, modes, row, active, operation_names}: Plan,
 ) eff [Fail[u64]] {
     docs(in b, m.docs, in INDENT, inout p.output);
     text(inout p.output, in "    fn ");
@@ -322,11 +329,19 @@ fn operation(
             field.push(UNDERSCORE);
         }
         field.extend(in p.output[start..p.output.len()]);
-        p.claims.current = Origin::ExportField(p.active);
-        claim(inout p.claims, EXPORT_SPACE, in field.as_slice());
+        p.operation_names.push(spelling_claim(
+            inout p.claims,
+            Origin::ExportField(p.active),
+            EXPORT_SPACE,
+            in field.as_slice()
+        ));
     } else {
-        p.claims.current = Origin::Operation(p.active);
-        claim(inout p.claims, m.owner, in p.output[start..p.output.len()]);
+        p.operation_names.push(spelling_claim(
+            inout p.claims,
+            Origin::Operation(p.active),
+            m.owner,
+            in p.output[start..p.output.len()]
+        ));
     }
     let mut c = m.body;
     expect(in doc, inout c, LPAREN);
@@ -402,13 +417,21 @@ fn operation(
     text(inout p.output, in ";\n");
 }
 
-fn destructor(in b: Slice[u8], m: Member, inout p.{claims, output, active}: Plan) eff [Fail[u64]] {
+fn destructor(
+    in b: Slice[u8],
+    m: Member,
+    inout p.{claims.text, output, active, operation_names}: Plan
+) {
     text(inout p.output, in "    // Drops the handle; rejected while a borrow is live.\n    fn ");
     let start = p.output.len();
     snake(in b, m.name, false, inout p.output);
     text(inout p.output, in "_drop");
-    p.claims.current = Origin::Destructor(p.active);
-    claim(inout p.claims, m.owner, in p.output[start..p.output.len()]);
+    p.operation_names.push(spelling_claim(
+        inout p.claims,
+        Origin::Destructor(p.active),
+        m.owner,
+        in p.output[start..p.output.len()]
+    ));
     text(inout p.output, in "(sink ");
     snake(in b, m.name, true, inout p.output);
     text(inout p.output, in ": ");
@@ -416,7 +439,13 @@ fn destructor(in b: Slice[u8], m: Member, inout p.{claims, output, active}: Plan
     text(inout p.output, in ");\n");
 }
 
-fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan) eff [Fail[u64]] {
+fn block(
+    in b: Slice[u8],
+    in doc: Document,
+    id: u64,
+    guest: bool,
+    inout p.{active, block_names, claims, modes, operation_names, output, row}: Plan
+) eff [Fail[u64]] {
     let s = scope(in doc, id);
     if guest {
         // Rust checks re-exported resources only after lowering imports.
@@ -458,12 +487,17 @@ fn block(in b: Slice[u8], in doc: Document, id: u64, guest: bool, inout p: Plan)
     if !s.world && guest {
         text(inout p.output, in "Export");
     }
-    p.claims.current = if guest {
+    let origin = if guest {
         Origin::Exported(id)
     } else {
         Origin::Imported(id)
     };
-    claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
+    p.block_names.push(spelling_claim(
+        inout p.claims,
+        origin,
+        TYPE_SPACE,
+        in p.output[start..p.output.len()]
+    ));
     if !guest {
         if p.row.len() > 0 {
             text(inout p.row, in ", ");
@@ -578,6 +612,10 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         let id = p.exports.try_get(i).unwrap_or(doc.selected);
         block(in b, in doc, id, true, inout p);
     }
+    // Signature errors take priority over generated name collisions.
+    // Check effects and traits before checking operations and export fields.
+    check_claims(inout p.claims, in p.block_names.as_slice());
+    check_claims(inout p.claims, in p.operation_names.as_slice());
     if p.output.len() > MAX_OUTPUT {
         return Fail::raise(TOO_LARGE);
     }
