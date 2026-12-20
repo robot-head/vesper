@@ -1,0 +1,514 @@
+// @vesper/kinetic::rigid_world: the typed rigid world (src/rigid.rs
+// `RigidWorld`): the state, the construction checks, the canonical hash and
+// the diagnostics. The tick comes with the collision and solve stages.
+//
+// A body is held as the solver's packed f32 record (solve.ves `BODY`, 22
+// words), so the substep solver reads it without a copy; its collider and
+// layer mask are separate u32 columns.
+
+use self::hash::{HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, Hashers, hashers_new};
+use self::RigidFailure;
+
+const U64_MAX: u64 = 0xffffffffffffffff;
+// The empty sum of f64 in Rust (`Iterator::sum`) is -0.0.
+const F64_NEG_ZERO: u64 = 0x8000000000000000;
+const F32_EXPONENT_MASK: u32 = 0x7f800000;
+const HALF_U32: u64 = 2147483647;
+
+// Words of a body record in the solver (`BODY` in solve.ves) and the offsets
+// of its fields: position, orientation, velocity, angular velocity, inverse
+// mass, inverse inertia, inertia frame and the frame flag.
+const BODY_WORDS: u64 = 22;
+const BODY_X: u64 = 0;
+const BODY_Q: u64 = 3;
+const BODY_V: u64 = 7;
+const BODY_W: u64 = 10;
+const BODY_INV_MASS: u64 = 13;
+const BODY_INV_INERTIA: u64 = 14;
+const BODY_FRAME: u64 = 17;
+const BODY_FRAME_FLAG: u64 = 21;
+
+// Words of a body in `new`: position (3), orientation (4), velocity (3),
+// angular velocity (3), inverse mass, inverse inertia (3), collider, layer
+// mask, inertia frame (4).
+const BODY_INPUT_WORDS: u64 = 23;
+const IN_POS: u64 = 0;
+const IN_Q: u64 = 3;
+const IN_VEL: u64 = 7;
+const IN_ANG: u64 = 10;
+const IN_INV_MASS: u64 = 13;
+const IN_INV_INERTIA: u64 = 14;
+const IN_COLLIDER: u64 = 17;
+const IN_LAYER: u64 = 18;
+const IN_FRAME: u64 = 19;
+
+// Words of a collider in `new`: kind, three shape parameters, then the
+// material (static friction, dynamic friction, restitution, rolling
+// friction).
+const COLLIDER_WORDS: u64 = 8;
+pub const KIND_SPHERE: u32 = 0;
+pub const KIND_BOX: u32 = 1;
+pub const KIND_CAPSULE: u32 = 2;
+const COL_KIND: u64 = 0;
+const COL_P0: u64 = 1;
+const COL_P1: u64 = 2;
+const COL_P2: u64 = 3;
+const COL_MATERIAL: u64 = 4;
+
+// The configuration words of `new`: dt, substeps, gravity (3), ground
+// present (0 or 1), ground height, the ground material (4), contact margin,
+// broadphase (0 lbvh).
+pub const CONFIG_WORDS: u64 = 13;
+const CFG_DT: u64 = 0;
+const CFG_SUBSTEPS: u64 = 1;
+const CFG_GRAVITY: u64 = 2;
+const CFG_HAS_GROUND: u64 = 5;
+const CFG_GROUND_HEIGHT: u64 = 6;
+const CFG_GROUND_MATERIAL: u64 = 7;
+const CFG_MARGIN: u64 = 11;
+const CFG_BROADPHASE: u64 = 12;
+const MAX_SUBSTEPS: u32 = 64;
+
+// `InvalidConfig` reason codes.
+pub const CONFIG_DT: u8 = 1;
+pub const CONFIG_SUBSTEPS: u8 = 2;
+pub const CONFIG_GRAVITY: u8 = 3;
+pub const CONFIG_MARGIN: u8 = 4;
+pub const CONFIG_GROUND: u8 = 5;
+pub const CONFIG_TOO_MANY: u8 = 6;
+pub const CONFIG_SHAPE: u8 = 7;
+pub const CONFIG_BROADPHASE: u8 = 8;
+// `InvalidCollider` reason codes.
+pub const COLLIDER_MATERIAL: u8 = 1;
+pub const COLLIDER_SPHERE: u8 = 2;
+pub const COLLIDER_BOX: u8 = 3;
+pub const COLLIDER_CAPSULE: u8 = 4;
+pub const COLLIDER_KIND: u8 = 5;
+// `InvalidBody` field codes.
+pub const FIELD_POSITION_OR_VELOCITY: u8 = 1;
+pub const FIELD_INV_MASS: u8 = 2;
+pub const FIELD_INV_INERTIA: u8 = 3;
+pub const FIELD_ORIENTATION: u8 = 4;
+pub const FIELD_INERTIA_FRAME: u8 = 5;
+pub const FIELD_FRAME_NOT_UNIT: u8 = 6;
+pub const FIELD_NOT_UNIT: u8 = 7;
+pub const FIELD_VELOCITY_CHANGE: u8 = 8;
+pub const FIELD_VELOCITY_CHANGE_STATIC: u8 = 9;
+
+// The tolerance of the unit-quaternion checks (src/rigid.rs UNIT_QUAT_TOL).
+const UNIT_QUAT_TOL: f64 = 0.0001;
+
+// The bytes "frame" (an extension record of the hash stream) packed
+// little-endian in a u64; the stream uses its first FRAME_TAG_BYTES bytes.
+const FRAME_TAG: u64 = 0x656d617266;
+const FRAME_TAG_BYTES: u64 = 5;
+const TAG_BUFFER_BYTES: u64 = 8;
+// Bytes of a body's hash record: 19 words.
+const RECORD_WORDS: u64 = 19;
+// Leading solver-record words that the hash stream takes (position to
+// inverse inertia), before the collider and the layer mask.
+const HASH_BODY_FIELDS: u64 = 17;
+const WORD_BYTES: u64 = 4;
+const HASH_HEADER_BYTES: u64 = 16;
+const HASHES_BYTES: u64 = 64;
+// Header: tick (8), bodies (4), manifolds (4), BLAKE3 (32).
+const HEADER_BYTES: u64 = 48;
+const HEADER_MANIFOLD_OFFSET: u64 = 12;
+const HASH_BYTES: u64 = 32;
+const BLAKE3_OFFSET: u64 = 16;
+
+// A deterministic XPBD rigid-body world.
+pub struct RigidWorld {
+    dt: u32,
+    substeps: u32,
+    gravity_x: u32,
+    gravity_y: u32,
+    gravity_z: u32,
+    has_ground: bool,
+    ground_height: u32,
+    ground_material: ChunkSeq[u32],
+    contact_margin: u32,
+    max_manifolds: u64,
+    tick: u64,
+    // BODY_WORDS f32 per body, then the collider and layer columns.
+    bodies: ChunkSeq[f32],
+    collider_of: ChunkSeq[u32],
+    layer_of: ChunkSeq[u32],
+    // COLLIDER_WORDS words per collider.
+    colliders: ChunkSeq[u32],
+    manifolds: u64,
+    layers: u64,
+}
+
+fn raise_rigid(e: RigidFailure) eff [Fail[RigidFailure]] {
+    Fail::raise(e);
+}
+
+fn zeros_u32(n: u64) -> ChunkSeq[u32] {
+    let mut s: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    s.resize(n, 0);
+    s
+}
+
+fn word(in s: Slice[u32], i: u64) -> u32 {
+    s.try_get(i).unwrap_or(0)
+}
+
+fn f(bits: u32) -> f32 {
+    from_bits_f32(bits)
+}
+
+fn finite_bits(bits: u32) -> bool {
+    (bits & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
+}
+
+// A finite, non-negative f32 (`v.is_finite() && v >= 0.0`).
+fn finite_nonneg(bits: u32) -> bool {
+    finite_bits(bits) && f(bits) >= 0.0
+}
+
+fn finite_pos(bits: u32) -> bool {
+    finite_bits(bits) && f(bits) > 0.0
+}
+
+fn all_finite(in w: Slice[u32], at: u64, n: u64) -> bool {
+    let mut ok = true;
+    for k in 0..n {
+        if !finite_bits(word(in w, at +% k)) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+// `validate_material` over the four words at `at`.
+fn material_ok(in w: Slice[u32], at: u64) -> bool {
+    finite_nonneg(word(in w, at))
+        && finite_nonneg(word(in w, at +% 1))
+        && finite_nonneg(word(in w, at +% 3))
+        && finite_nonneg(word(in w, at +% 2))
+        && f(word(in w, at +% 2)) <= 1.0
+}
+
+// The Rust sum of the four squared f64 components of a quaternion held as
+// f32 bits, starting from the empty sum -0.0.
+fn quat_norm2(in w: Slice[u32], at: u64) -> f64 {
+    let mut sum = from_bits_f64(F64_NEG_ZERO);
+    for k in 0..4 {
+        let x = widen_f64(f(word(in w, at +% k)));
+        sum = sum + (x * x);
+    }
+    sum
+}
+
+fn abs64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn sqrt32(x: f32) -> f32 {
+    nearest_f32(sqrt(widen_f64(x)))
+}
+
+// `normalize_q` of the four f32 bits at `at`, into `dst` at `to`.
+fn normalize_into(in w: Slice[u32], at: u64, inout dst: Slice[f32], to: u64) {
+    let q0 = f(word(in w, at));
+    let q1 = f(word(in w, at +% 1));
+    let q2 = f(word(in w, at +% 2));
+    let q3 = f(word(in w, at +% 3));
+    let n = sqrt32((((q0 * q0) + (q1 * q1)) + (q2 * q2)) + (q3 * q3));
+    if !(n > 0.0) {
+        dst.try_set(to, 0.0);
+        dst.try_set(to +% 1, 0.0);
+        dst.try_set(to +% 2, 0.0);
+        dst.try_set(to +% 3, 1.0);
+        return;
+    }
+    let s = 1.0 / n;
+    dst.try_set(to, q0 * s);
+    dst.try_set(to +% 1, q1 * s);
+    dst.try_set(to +% 2, q2 * s);
+    dst.try_set(to +% 3, q3 * s);
+}
+
+fn raise_body(i: u64, field: u8) eff [Fail[RigidFailure]] {
+    Fail::raise(RigidFailure::InvalidBody { body: wrapping_usize(i), field });
+}
+
+fn raise_collider(c: u64, reason: u8) eff [Fail[RigidFailure]] {
+    Fail::raise(RigidFailure::InvalidCollider { collider: wrapping_usize(c), reason });
+}
+
+// `RigidWorld::new`: validates the configuration (`cfg`), the colliders
+// (`cw`, COLLIDER_WORDS words each) and the bodies (`bw`, BODY_INPUT_WORDS
+// words each), then stores them.
+pub fn new(
+    in cfg: Slice[u32],
+    max_manifolds: u64,
+    in cw: Slice[u32],
+    in bw: Slice[u32]
+) -> RigidWorld eff [Fail[RigidFailure]] {
+    if cfg.len() != CONFIG_WORDS
+        || word(in cfg, CFG_HAS_GROUND) > 1
+        || cw.len() % COLLIDER_WORDS != 0
+        || bw.len() % BODY_INPUT_WORDS != 0
+    {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_SHAPE));
+    }
+    let dt = word(in cfg, CFG_DT);
+    let substeps = word(in cfg, CFG_SUBSTEPS);
+    if !finite_pos(dt) {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_DT));
+    }
+    if substeps == 0 || substeps > MAX_SUBSTEPS {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_SUBSTEPS));
+    }
+    if !all_finite(in cfg, CFG_GRAVITY, 3) {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_GRAVITY));
+    }
+    if !finite_nonneg(word(in cfg, CFG_MARGIN)) {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_MARGIN));
+    }
+    let has_ground = word(in cfg, CFG_HAS_GROUND) != 0;
+    if has_ground
+        && !(finite_bits(word(in cfg, CFG_GROUND_HEIGHT))
+            && material_ok(in cfg, CFG_GROUND_MATERIAL))
+    {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_GROUND));
+    }
+    let n = bw.len() / BODY_INPUT_WORDS;
+    let kinds = cw.len() / COLLIDER_WORDS;
+    if n > HALF_U32 || max_manifolds > HALF_U32 {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_TOO_MANY));
+    }
+    if word(in cfg, CFG_BROADPHASE) != 0 {
+        raise_rigid(RigidFailure::InvalidConfig(CONFIG_BROADPHASE));
+    }
+    for c in 0..kinds {
+        let base = c *% COLLIDER_WORDS;
+        if !material_ok(in cw, base +% COL_MATERIAL) {
+            raise_collider(c, COLLIDER_MATERIAL);
+        }
+        let kind = word(in cw, base +% COL_KIND);
+        let p0 = word(in cw, base +% COL_P0);
+        let p1 = word(in cw, base +% COL_P1);
+        let p2 = word(in cw, base +% COL_P2);
+        if kind == KIND_SPHERE {
+            if !finite_pos(p0) {
+                raise_collider(c, COLLIDER_SPHERE);
+            }
+        } else if kind == KIND_BOX {
+            if !(finite_pos(p0) && finite_pos(p1) && finite_pos(p2)) {
+                raise_collider(c, COLLIDER_BOX);
+            }
+        } else if kind == KIND_CAPSULE {
+            // p0 is the half height, p1 the radius.
+            if !(finite_pos(p1) && finite_nonneg(p0)) {
+                raise_collider(c, COLLIDER_CAPSULE);
+            }
+        } else {
+            raise_collider(c, COLLIDER_KIND);
+        }
+    }
+    let mut bodies: ChunkSeq[f32] = ChunkSeq::with_capacity[f32](n *% BODY_WORDS);
+    bodies.resize(n *% BODY_WORDS, 0.0);
+    let mut collider_of = zeros_u32(n);
+    let mut layer_of = zeros_u32(n);
+    for i in 0..n {
+        let base = i *% BODY_INPUT_WORDS;
+        let at = i *% BODY_WORDS;
+        if !(all_finite(in bw, base +% IN_POS, 3)
+            && all_finite(in bw, base +% IN_VEL, 3)
+            && all_finite(in bw, base +% IN_ANG, 3))
+        {
+            raise_body(i, FIELD_POSITION_OR_VELOCITY);
+        }
+        let inv_mass = word(in bw, base +% IN_INV_MASS);
+        if !finite_nonneg(inv_mass) {
+            raise_body(i, FIELD_INV_MASS);
+        }
+        if !(finite_nonneg(word(in bw, base +% IN_INV_INERTIA))
+            && finite_nonneg(word(in bw, base +% IN_INV_INERTIA +% 1))
+            && finite_nonneg(word(in bw, base +% IN_INV_INERTIA +% 2)))
+        {
+            raise_body(i, FIELD_INV_INERTIA);
+        }
+        if !all_finite(in bw, base +% IN_Q, 4) {
+            raise_body(i, FIELD_ORIENTATION);
+        }
+        if !all_finite(in bw, base +% IN_FRAME, 4) {
+            raise_body(i, FIELD_INERTIA_FRAME);
+        }
+        if abs64(quat_norm2(in bw, base +% IN_FRAME) - 1.0) > UNIT_QUAT_TOL {
+            raise_body(i, FIELD_FRAME_NOT_UNIT);
+        }
+        if abs64(quat_norm2(in bw, base +% IN_Q) - 1.0) > UNIT_QUAT_TOL {
+            raise_body(i, FIELD_NOT_UNIT);
+        }
+        let collider = word(in bw, base +% IN_COLLIDER);
+        if widen_u64(collider) >= kinds {
+            Fail::raise(RigidFailure::UnknownCollider { body: wrapping_usize(i), collider });
+        }
+        let fixed = f(inv_mass) == 0.0;
+        for k in 0..3 {
+            bodies.try_set(at +% BODY_X +% k, f(word(in bw, base +% IN_POS +% k)));
+            if fixed {
+                bodies.try_set(at +% BODY_V +% k, 0.0);
+                bodies.try_set(at +% BODY_W +% k, 0.0);
+                bodies.try_set(at +% BODY_INV_INERTIA +% k, 0.0);
+            } else {
+                bodies.try_set(at +% BODY_V +% k, f(word(in bw, base +% IN_VEL +% k)));
+                bodies.try_set(at +% BODY_W +% k, f(word(in bw, base +% IN_ANG +% k)));
+                bodies.try_set(
+                    at +% BODY_INV_INERTIA +% k,
+                    f(word(in bw, base +% IN_INV_INERTIA +% k))
+                );
+            }
+        }
+        bodies.try_set(at +% BODY_INV_MASS, f(inv_mass));
+        normalize_into(in bw, base +% IN_Q, inout bodies.as_slice_mut(), at +% BODY_Q);
+        // The frame is kept only when it is not the identity.
+        let identity = word(in bw, base +% IN_FRAME) == 0
+            && word(in bw, base +% IN_FRAME +% 1) == 0
+            && word(in bw, base +% IN_FRAME +% 2) == 0
+            && word(in bw, base +% IN_FRAME +% 3) == 0x3f800000;
+        if identity {
+            bodies.try_set(at +% BODY_FRAME +% 3, 1.0);
+            bodies.try_set(at +% BODY_FRAME_FLAG, 0.0);
+        } else {
+            normalize_into(in bw, base +% IN_FRAME, inout bodies.as_slice_mut(), at +% BODY_FRAME);
+            bodies.try_set(at +% BODY_FRAME_FLAG, 1.0);
+        }
+        collider_of.try_set(i, collider);
+        layer_of.try_set(i, word(in bw, base +% IN_LAYER));
+    }
+    let mut colliders = zeros_u32(cw.len());
+    for k in 0..cw.len() {
+        colliders.try_set(k, word(in cw, k));
+    }
+    let mut ground_material = zeros_u32(4);
+    for k in 0..4 {
+        ground_material.try_set(k, word(in cfg, CFG_GROUND_MATERIAL +% k));
+    }
+    RigidWorld {
+        dt,
+        substeps,
+        gravity_x: word(in cfg, CFG_GRAVITY),
+        gravity_y: word(in cfg, CFG_GRAVITY +% 1),
+        gravity_z: word(in cfg, CFG_GRAVITY +% 2),
+        has_ground,
+        ground_height: word(in cfg, CFG_GROUND_HEIGHT),
+        ground_material,
+        contact_margin: word(in cfg, CFG_MARGIN),
+        max_manifolds,
+        tick: 0,
+        bodies,
+        collider_of,
+        layer_of,
+        colliders,
+        manifolds: 0,
+        layers: 0,
+    }
+}
+
+fn body_word(in b: ChunkSeq[f32], i: u64, k: u64) -> f32 {
+    b.try_get((i *% BODY_WORDS) +% k).unwrap_or(0.0)
+}
+
+impl RigidWorld {
+    pub fn tick(in self) -> u64 {
+        self.tick
+    }
+
+    pub fn len(in self) -> u64 {
+        self.collider_of.len()
+    }
+
+    // Body `i`'s bits in the input layout (BODY_INPUT_WORDS words) into
+    // `dst`; false when `i` is past the end or `dst` has another length.
+    pub fn read_body(in self, i: u64, inout dst: Slice[u32]) -> bool {
+        if i >= self.len() || dst.len() != BODY_INPUT_WORDS {
+            return false;
+        }
+        for k in 0..3 {
+            dst.try_set(IN_POS +% k, to_bits_f32(body_word(in self.bodies, i, BODY_X +% k)));
+            dst.try_set(IN_VEL +% k, to_bits_f32(body_word(in self.bodies, i, BODY_V +% k)));
+            dst.try_set(IN_ANG +% k, to_bits_f32(body_word(in self.bodies, i, BODY_W +% k)));
+            dst.try_set(
+                IN_INV_INERTIA +% k,
+                to_bits_f32(body_word(in self.bodies, i, BODY_INV_INERTIA +% k))
+            );
+        }
+        for k in 0..4 {
+            dst.try_set(IN_Q +% k, to_bits_f32(body_word(in self.bodies, i, BODY_Q +% k)));
+            dst.try_set(IN_FRAME +% k, to_bits_f32(body_word(in self.bodies, i, BODY_FRAME +% k)));
+        }
+        dst.try_set(IN_INV_MASS, to_bits_f32(body_word(in self.bodies, i, BODY_INV_MASS)));
+        dst.try_set(IN_COLLIDER, self.collider_of.try_get(i).unwrap_or(0));
+        dst.try_set(IN_LAYER, self.layer_of.try_get(i).unwrap_or(0));
+        true
+    }
+
+    // SHA-256 then BLAKE3 of the canonical state (`RigidWorld::hash`)
+    // into `dst` (HASHES_BYTES bytes); false for another length.
+    pub fn hash_into(in self, inout dst: Slice[u8]) -> bool {
+        if dst.len() != HASHES_BYTES {
+            return false;
+        }
+        let mut h = hashers_new();
+        let mut header: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASH_HEADER_BYTES);
+        header.resize(HASH_HEADER_BYTES, 0);
+        let _ = header.try_write_u64_le(HEADER_TICK_OFFSET, self.tick);
+        let _ = header.try_write_u64_le(HEADER_COUNT_OFFSET, self.len());
+        h.feed(in header.as_slice());
+        let n = self.len();
+        let mut record: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](RECORD_WORDS *% WORD_BYTES);
+        record.resize(RECORD_WORDS *% WORD_BYTES, 0);
+        for i in 0..n {
+            // x, q, v, w, inverse mass, inverse inertia: words 0..17 of the
+            // solver record except the gap before the inertia.
+            let mut at = 0;
+            for k in 0..HASH_BODY_FIELDS {
+                let _ = record.try_write_u32_le(
+                    at *% WORD_BYTES,
+                    to_bits_f32(body_word(in self.bodies, i, k))
+                );
+                at = at +% 1;
+            }
+            let _ = record.try_write_u32_le(
+                HASH_BODY_FIELDS *% WORD_BYTES,
+                self.collider_of.try_get(i).unwrap_or(0)
+            );
+            let _ = record.try_write_u32_le(
+                (HASH_BODY_FIELDS +% 1) *% WORD_BYTES,
+                self.layer_of.try_get(i).unwrap_or(0)
+            );
+            h.feed(in record.as_slice());
+        }
+        // The inertia frames that are not the identity.
+        let mut tag = zeros_u8(TAG_BUFFER_BYTES);
+        let _ = tag.try_write_u64_le(0, FRAME_TAG);
+        let mut index = zeros_u8(8);
+        let mut bits = zeros_u8(WORD_BYTES);
+        for i in 0..n {
+            if body_word(in self.bodies, i, BODY_FRAME_FLAG) != 0.0 {
+                h.feed(in tag.as_slice()[0..FRAME_TAG_BYTES]);
+                let _ = index.try_write_u64_le(0, i);
+                h.feed(in index.as_slice());
+                for k in 0..4 {
+                    let _ = bits.try_write_u32_le(
+                        0,
+                        to_bits_f32(body_word(in self.bodies, i, BODY_FRAME +% k))
+                    );
+                    h.feed(in bits.as_slice());
+                }
+            }
+        }
+        h.finish_into(inout dst)
+    }
+}
+
+fn zeros_u8(n: u64) -> ChunkSeq[u8] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
+    s.resize(n, 0);
+    s
+}
