@@ -7,7 +7,7 @@
 //! arguments, `->`, `ok` or `err`, and the tokens of the result. A `new` row starts a connection; rows are in
 //! the order the calls were made.
 //!
-//! Usage: `oracle-record-warp-streams OUT.calls [SESSIONS] [OPS]`
+//! Usage: `oracle-warp-streams OUT.calls [SESSIONS] [OPS]`
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -19,8 +19,8 @@ use vesper_warp::stream::{
     StreamSet, TransportError,
 };
 
-const DEFAULT_SESSIONS: usize = 6;
-const DEFAULT_OPS: usize = 1400;
+const DEFAULT_SESSIONS: usize = 30;
+const DEFAULT_OPS: usize = 300;
 const SEED: u64 = 0x5eed_5712_ea45_0001;
 /// A state row follows every this many operations.
 const STATE_EVERY: usize = 9;
@@ -906,7 +906,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .expect("usage: oracle-record-warp-streams OUT.calls [SESSIONS] [OPS]");
+        .expect("usage: oracle-warp-streams OUT.calls [SESSIONS] [OPS]");
     let sessions = args
         .next()
         .map_or(DEFAULT_SESSIONS, |s| s.parse().expect("SESSIONS"));
