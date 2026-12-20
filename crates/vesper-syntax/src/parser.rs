@@ -549,20 +549,6 @@ fn parse_module_with_limits(
     )
 }
 
-/// A typed sugar hole is detached from its macro declarations. Check its
-/// grammar here; the whole-module surface pass owns macro identity and arity.
-pub(crate) fn parse_sugar_fragment(source: &str) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(
-        source,
-        ParseLimits::default(),
-        false,
-        true,
-        None,
-        false,
-        SyntaxMode::Lossless,
-    )
-}
-
 /// Preserve nested phrase operands and block bodies for template binding analysis.
 /// This private representation never reaches type checking or execution.
 pub(crate) fn parse_template_scopes(source: &str) -> Result<Parse, lexer::LexLimit> {
