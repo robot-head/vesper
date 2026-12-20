@@ -158,13 +158,17 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
   `ast_dump` of `@vesper/ast` for the same source (the dump's byte length, the
   count of tokens the lowering consumed out of step with the front end, which
   must be 0, then the dump packed eight bytes to a word). Only parses with the
-  default limits are recorded. A `declined_ast_dump` row
-  is a source whose Rust module the Vesper AST does not give; the replay
+  default limits are recorded. An `ast_package_dump <source> n<mode>` row does
+  the same for the package parses: mode 0 is `parse_for_package` and mode 1 is
+  `parse_expanded_package`, which keep constant array lengths and value enums
+  as the package resolver binds them, where `parse` leaves array lengths
+  symbolic and `ast_dump` expands them. A `declined_ast_dump` row is a source
+  whose Rust module the standalone Vesper AST does not give; the replay
   requires its digest to differ, and fails when it starts to match: rename the
-  row (the sources are generator functions, closures with a return type and
-  an expression body, integer literals past their range when negated, value
-  enums and constants, trait associated types and repeated region
-  parameters; issue 8769).
+  row. The sources are the ten with constants, value enums or array lengths
+  (their package rows match), four with generators (the lowered constructors
+  are named and numbered differently) and one with repeated region parameters
+  (the Vesper AST holds the specialised function); issue 8769.
 - Not replayed: what a test asserted about the sharing of green nodes between
   two syntax trees.
 
