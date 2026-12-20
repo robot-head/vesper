@@ -218,6 +218,8 @@ const KIND_BOX: u64 = 2;
 const KIND_HULL: u64 = 3;
 const SCENE_HEADER_WORDS: usize = 10;
 const SCENE_SHAPE_HEADER: usize = 6;
+/// Index of the body-floats offset in the word header (`SU_BODY_FLOATS`).
+const SCENE_BODY_FLOATS: usize = 5;
 
 /// The scene as the port's flat columns: numbers (`sf`) and words (`su`).
 fn port_columns(scene: &DiffRigidScene) -> (Vec<f64>, Vec<u64>) {
@@ -267,7 +269,7 @@ fn port_columns(scene: &DiffRigidScene) -> (Vec<f64>, Vec<u64>) {
             }
         }
     }
-    su[5] = sf.len() as u64;
+    su[SCENE_BODY_FLOATS] = sf.len() as u64;
     su.extend(records);
     for b in &scene.bodies {
         sf.extend(b.pos);
