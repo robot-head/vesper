@@ -297,7 +297,9 @@ fn upstream_wit_single_sources() {
     let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
     check_wit_sources(
         root.into(),
-        Corpus::ParserUi { parse_messages: 93 },
+        Corpus::ParserUi {
+            parse_messages: 116,
+        },
         222,
         (44, 163, 38, 21, 0),
     );
@@ -313,7 +315,9 @@ fn upstream_wit_compat_sources() {
         .expect("set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory");
     check_wit_sources(
         root.into(),
-        Corpus::ParserUi { parse_messages: 93 },
+        Corpus::ParserUi {
+            parse_messages: 116,
+        },
         226,
         (48, 164, 40, 21, 0),
     );
@@ -706,6 +710,13 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
         "package a:b; interface api { resource r { x: get() -> u32; x: static func(); } }",
         "package a:b; world w { import x: get() -> u32; export x: set(v: u32); }",
         "package a:b; interface api { enum empty {} }",
+        "package a:b; @deprecated() interface api {}",
+        "package a:b; @since(feature = missing) world w {}",
+        "package a:b@1.1.0; @since(version = 1.2.0) world w {}",
+        "package a:b; interface api { resource r { async constructor(); } }",
+        "package a:b; interface api { prop: async get() -> u32; }",
+        "package a:b; interface api {} world api {}",
+        "package a:b; use api as x; interface api {} interface x {}",
         "package app:root; world w { import missing; }",
         "package app:root; world w { import dep:api/missing@1.0.0; }",
         "package app:root; world w { import dep:api/missing; } package dep:api {}",
