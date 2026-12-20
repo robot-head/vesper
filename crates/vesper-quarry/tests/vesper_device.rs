@@ -6,15 +6,18 @@
 //! directory. The transcript (the result of each operation, the lengths of
 //! both files after it, and the bytes of both files at the end) must be equal.
 //! The script includes reads past the end, writes beyond the end, truncation,
-//! reopenings and a second open of the locked directory.
+//! reopenings, a second open of the locked directory, and reopenings with
+//! `O_DIRECT` (`prefer`, `require`) with block-aligned reads and writes. The
+//! text of OS errors is not compared for direct modes.
 //!
 //! The compiler is `VESPER_COMPILER`, else `vesper` on `PATH`. Without one
 //! the test says so and passes, unless it runs under Bazel (`TEST_SRCDIR` is
 //! set).
+#![cfg(target_os = "linux")]
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vesper_quarry::device::{Device, FileId, FsDevice};
+use vesper_quarry::device::{Device, DirectIo, DirectMode, FileId, FsDevice};
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const PROBE: &str = "packages/vesper-quarry-device-probe";
@@ -48,7 +51,14 @@ const LEN_AT_CHOICE: u64 = READ_LAST + 1;
 const SETLEN_AT_CHOICE: u64 = LEN_AT_CHOICE + 1;
 const SYNC_AT_CHOICE: u64 = SETLEN_AT_CHOICE + 1;
 const REOPEN_AT_CHOICE: u64 = SYNC_AT_CHOICE + 1;
-const CHOICES: u64 = REOPEN_AT_CHOICE + 2;
+const SECOND_AT_CHOICE: u64 = REOPEN_AT_CHOICE + 1;
+const ALIGNED_WRITE_CHOICE: u64 = SECOND_AT_CHOICE + 1;
+const ALIGNED_READ_CHOICE: u64 = ALIGNED_WRITE_CHOICE + 1;
+const ALIGNED_SETLEN_CHOICE: u64 = ALIGNED_READ_CHOICE + 1;
+const CHOICES: u64 = 16;
+const BLOCK: u64 = 4096;
+const MAX_BLOCK_OFFSET: u64 = 3;
+const MAX_BLOCKS: u64 = 2;
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_SHIFT_1: u32 = 30;
@@ -177,13 +187,37 @@ impl Run {
             CMD_REOPEN => {
                 // The old device is dropped first, which releases the lock.
                 self.device = None;
-                let result = FsDevice::open(&self.dir);
+                let mode = match w.get(1).copied() {
+                    Some("prefer") => Some(DirectMode::Prefer),
+                    Some("require") => Some(DirectMode::Require),
+                    Some(_) => Some(DirectMode::Off),
+                    None => None,
+                };
+                let result = FsDevice::open_with(&self.dir, mode.unwrap_or(DirectMode::Off));
                 match result {
                     Ok(device) => {
+                        let direct = match device.direct_io() {
+                            DirectIo::Off => "off",
+                            DirectIo::Active => "active",
+                            DirectIo::Unavailable(_) => "unavailable",
+                        };
                         self.device = Some(device);
-                        self.transcript.push_str("reopen ok\n");
+                        match mode {
+                            Some(_) => writeln!(self.transcript, "reopen ok direct={direct}"),
+                            None => writeln!(self.transcript, "reopen ok"),
+                        }
+                        .unwrap();
                     }
-                    Err(e) => writeln!(self.transcript, "reopen err {e}").unwrap(),
+                    Err(e) => {
+                        // The OS error text is not compared for direct modes.
+                        match mode {
+                            Some(_) => {
+                                self.device = Some(FsDevice::open(&self.dir).unwrap());
+                                self.transcript.push_str("reopen err\n");
+                            }
+                            None => writeln!(self.transcript, "reopen err {e}").unwrap(),
+                        }
+                    }
                 }
             }
             CMD_SECOND => {
@@ -259,7 +293,26 @@ fn choose(rng: &mut Rng) -> String {
         SETLEN_AT_CHOICE => format!("{CMD_SETLEN} {file} {}", rng.range(0, MAX_LENGTH)),
         SYNC_AT_CHOICE => format!("{CMD_SYNC} {file}"),
         REOPEN_AT_CHOICE => CMD_REOPEN.to_string(),
-        _ => CMD_SECOND.to_string(),
+        SECOND_AT_CHOICE => CMD_SECOND.to_string(),
+        ALIGNED_WRITE_CHOICE => format!(
+            "{CMD_WRITE} {file} {} {} {}",
+            BLOCK * rng.range(0, MAX_BLOCK_OFFSET),
+            BLOCK * rng.range(0, MAX_BLOCKS),
+            rng.range(0, 255)
+        ),
+        ALIGNED_READ_CHOICE => format!(
+            "{CMD_READ} {file} {} {}",
+            BLOCK * rng.range(0, MAX_BLOCK_OFFSET),
+            BLOCK * rng.range(0, MAX_BLOCKS)
+        ),
+        ALIGNED_SETLEN_CHOICE => format!(
+            "{CMD_SETLEN} {file} {}",
+            BLOCK * rng.range(0, MAX_BLOCK_OFFSET)
+        ),
+        _ => format!(
+            "{CMD_REOPEN} {}",
+            ["off", "prefer", "require"][rng.range(0, 2) as usize]
+        ),
     }
 }
 

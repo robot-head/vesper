@@ -1,306 +1,51 @@
-// @vesper/quarry-device: `FsDevice` of crates/vesper-quarry/src/device.rs in
-// Vesper. Two files in one directory, `quarry.data` and `quarry.wal`, behind
-// an exclusive `flock` on `quarry.lock`; positional reads and writes; `sync`
-// is `fsync`. A directory that did not exist is created with its parents and
-// the names are made durable by syncing the directory and the parent of
-// each directory created.
-const DATA_FILE: Str = "quarry.data";
-const WAL_FILE: Str = "quarry.wal";
-const LOCK_FILE: Str = "quarry.lock";
-const PATH_SEPARATOR: u8 = 47;
-const FILE_MODE: i64 = 438;
-// 0o777: the umask restricts it, as `create_dir_all` does.
-const DIRECTORY_MODE: u32 = 511;
-const CHUNK: u64 = 65536;
-const DECIMAL_BASE: u64 = 10;
-const DIGIT_ZERO: u8 = 48;
-const NAME_REFUSED: u32 = 22;
-
-// The two files of one store.
-pub copy enum FileId {
-    // 16 KiB slotted pages at `page_id * PAGE_SIZE`.
-    Data,
-    // Write-ahead log: two header slots, then checked frames.
-    Wal,
-}
-
-pub copy enum ErrorKind {
-    ShortRead,
-    Locked,
-    Io,
-}
-
-// `DeviceError`, with its `Display` text.
-pub affine struct DeviceError {
-    pub kind: ErrorKind,
-    pub text: ChunkSeq[u8],
-}
-
-pub affine struct FsDevice {
-    pub data: i32,
-    pub wal: i32,
-    pub lock: i32,
-}
-
-fn push_number(inout buf: ChunkSeq[u8], value: u64) {
-    if value >= DECIMAL_BASE {
-        push_number(inout buf, value / DECIMAL_BASE);
-    }
-    buf.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
-}
-
-fn error_of(kind: ErrorKind, in text: Str) -> DeviceError {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in text.as_bytes());
-    DeviceError { kind, text: bytes }
-}
-
-fn short_read() -> DeviceError {
-    error_of(ErrorKind::ShortRead, in "read past end of file")
-}
-
-fn locked() -> DeviceError {
-    error_of(ErrorKind::Locked, in "store is locked by another open handle")
-}
-
-// `I/O error: {call} failed with errno {errno}`.
-fn io_error(in call: Str, errno: u32) -> DeviceError {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in "I/O error: ".as_bytes());
-    bytes.extend(in call.as_bytes());
-    bytes.extend(in " failed with errno ".as_bytes());
-    push_number(inout bytes, widen_u64(errno));
-    DeviceError { kind: ErrorKind::Io, text: bytes }
-}
-
-fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
-    let mut path = ChunkSeq::new[u8]();
-    path.extend(in dir);
-    path.push(PATH_SEPARATOR);
-    path.extend(in name.as_bytes());
-    path
-}
-
-fn open_path(in path: Slice[u8], flags: i32) -> Result[i32, DeviceError] eff [Ffi[QuarryOs]] {
-    match QuarryOs::open(in path, flags | QuarryOs::O_CLOEXEC, FILE_MODE) {
-        Result::Ok((fd, code)) => {
-            if fd < 0 {
-                return Result::Err(io_error(in "open", code));
-            }
-            Result::Ok(fd)
-        },
-        Result::Err(_) => Result::Err(io_error(in "open", NAME_REFUSED)),
-    }
-}
-
-fn open_file(in dir: Slice[u8], in name: Str) -> Result[i32, DeviceError] eff [Ffi[QuarryOs]] {
-    let path = join(in dir, in name);
-    open_path(in path.as_slice(), QuarryOs::O_RDWR | QuarryOs::O_CREAT)
-}
-
-fn close_fd(fd: i32) eff [Ffi[QuarryOs]] {
-    if fd >= 0 {
-        let _ = QuarryOs::close(fd);
-    }
-}
-
-// Whether `mkdir` made the directory (it did not exist).
-fn make_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    match QuarryOs::mkdir(in path, DIRECTORY_MODE) {
-        Result::Ok((made, code)) => {
-            if made >= 0 {
-                return Result::Ok(true);
-            }
-            if code == QuarryOs::EEXIST {
-                return Result::Ok(false);
-            }
-            Result::Err(io_error(in "mkdir", code))
-        },
-        Result::Err(_) => Result::Err(io_error(in "mkdir", NAME_REFUSED)),
-    }
-}
-
-fn sync_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let fd = open_path(in path, QuarryOs::O_RDONLY | QuarryOs::O_DIRECTORY)?;
-    let synced = sync_fd(fd);
-    close_fd(fd);
-    synced
-}
-
-fn sync_fd(fd: i32) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    loop {
-        let (r, code) = QuarryOs::fsync(fd);
-        if r >= 0 {
-            return Result::Ok(true);
-        }
-        if code != QuarryOs::EINTR {
-            return Result::Err(io_error(in "fsync", code));
-        }
-    }
-}
-
-// Opens the store directory `dir`, creating it and the files.
-pub fn open(in dir: Slice[u8]) -> Result[FsDevice, DeviceError] eff [Ffi[QuarryOs]] {
-    // The directories made here, outermost first, ended by `dir` itself.
-    let mut made = ChunkSeq::new[u64]();
-    let mut prefix = ChunkSeq::new[u8]();
-    for i in 0..dir.len() {
-        let byte = dir.try_get(i).unwrap_or(0);
-        if byte == PATH_SEPARATOR && i > 0 {
-            if make_directory(in prefix.as_slice())? {
-                made.push(prefix.len());
-            }
-        }
-        prefix.push(byte);
-    }
-    if make_directory(in dir)? {
-        made.push(dir.len());
-    }
-    let lock = open_file(in dir, in LOCK_FILE)?;
-    let (locked_now, code) = QuarryOs::flock(lock, QuarryOs::LOCK_EXCLUSIVE_NOWAIT);
-    if locked_now < 0 {
-        close_fd(lock);
-        if code == QuarryOs::EWOULDBLOCK {
-            return Result::Err(locked());
-        }
-        return Result::Err(io_error(in "flock", code));
-    }
-    let data = match open_file(in dir, in DATA_FILE) {
-        Result::Ok(fd) => fd,
-        Result::Err(e) => {
-            close_fd(lock);
-            return Result::Err(e);
-        },
-    };
-    let wal = match open_file(in dir, in WAL_FILE) {
-        Result::Ok(fd) => fd,
-        Result::Err(e) => {
-            close_fd(data);
-            close_fd(lock);
-            return Result::Err(e);
-        },
-    };
-    let device = FsDevice { data, wal, lock };
-    match sync_names(in dir, in made.as_slice()) {
-        Result::Ok(_) => Result::Ok(device),
-        Result::Err(e) => {
-            close(sink device);
-            Result::Err(e)
-        },
-    }
-}
-
-// Syncs `dir` and the parent of every directory created, where `made` holds
-// the length of each created directory's path.
-fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceError]
-    eff [Ffi[QuarryOs]] {
-    sync_directory(in dir)?;
-    for length in made {
-        let mut parent = length;
-        while parent > 0 && dir.try_get(parent -% 1).unwrap_or(0) != PATH_SEPARATOR {
-            parent = parent -% 1;
-        }
-        // The parent is the path before the last separator (`/` for a
-        // top-level directory); a relative path with none has no parent.
-        if parent > 1 {
-            sync_directory(in dir[0..parent -% 1])?;
-        } else if parent == 1 {
-            sync_directory(in dir[0..1])?;
-        }
-    }
-    Result::Ok(true)
-}
-
-// Releases the files and the lock.
-pub fn close(sink device: FsDevice) {
-    let FsDevice { data, wal, lock } = device;
-    close_fd(data);
-    close_fd(wal);
-    close_fd(lock);
-}
-
-fn fd_of(in device: FsDevice, file: FileId) -> i32 {
-    match file {
-        FileId::Data => device.data,
-        FileId::Wal => device.wal,
-    }
-}
-
-pub fn len(in device: FsDevice, file: FileId) -> Result[u64, DeviceError] eff [Ffi[QuarryOs]] {
-    let (end, code) = QuarryOs::lseek(fd_of(in device, file), 0, QuarryOs::SEEK_END);
-    if end < 0 {
-        return Result::Err(io_error(in "lseek", code));
-    }
-    Result::Ok(wrapping_u64(end))
-}
-
-fn seek(fd: i32, offset: u64) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let (at, code) = QuarryOs::lseek(fd, wrapping_i64(offset), QuarryOs::SEEK_SET);
-    if at < 0 {
-        return Result::Err(io_error(in "lseek", code));
-    }
-    Result::Ok(true)
-}
-
-// Fills `buf` exactly or fails with `ShortRead`.
-pub fn read_at(
-    in device: FsDevice,
-    file: FileId,
-    offset: u64,
-    inout buf: ChunkSeq[u8],
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let fd = fd_of(in device, file);
-    seek(fd, offset)?;
-    let count = buf.len();
-    let mut have: u64 = 0;
-    while have < count {
-        let (n, code) = QuarryOs::read(fd, inout buf[have..count]);
-        if n < 0 {
-            if code == QuarryOs::EINTR {
-                continue;
-            }
-            return Result::Err(io_error(in "read", code));
-        }
-        if n == 0 {
-            return Result::Err(short_read());
-        }
-        have = have +% wrapping_u64(n);
-    }
-    Result::Ok(true)
-}
-
-pub fn write_at(
-    in device: FsDevice,
-    file: FileId,
-    offset: u64,
-    in data: Slice[u8],
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let fd = fd_of(in device, file);
-    seek(fd, offset)?;
-    let mut sent: u64 = 0;
-    while sent < data.len() {
-        let (n, code) = QuarryOs::write(fd, in data[sent..data.len()]);
-        if n < 0 {
-            if code == QuarryOs::EINTR {
-                continue;
-            }
-            return Result::Err(io_error(in "write", code));
-        }
-        sent = sent +% wrapping_u64(n);
-    }
-    Result::Ok(true)
-}
-
-pub fn set_len(in device: FsDevice, file: FileId, length: u64) -> Result[bool, DeviceError]
-    eff [Ffi[QuarryOs]] {
-    let (r, code) = QuarryOs::ftruncate(fd_of(in device, file), wrapping_i64(length));
-    if r < 0 {
-        return Result::Err(io_error(in "ftruncate", code));
-    }
-    Result::Ok(true)
-}
-
-// Makes every earlier write and length change of `file` durable.
-pub fn sync(in device: FsDevice, file: FileId) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    sync_fd(fd_of(in device, file))
-}
+// @vesper/quarry-device: the byte devices under the Quarry store, the Vesper
+// twins of `FsDevice` and `SimDevice` in crates/vesper-quarry/src/device.rs.
+// `FsDevice` is two files in one directory behind an exclusive lock;
+// `SimDevice` is a deterministic in-memory crash/fsync model.
+pub use self::types::{DeviceError, ErrorKind, FileId};
+pub use self::fs::{
+    DirectIo,
+    DirectMode,
+    FsDevice,
+    close,
+    direct_io,
+    direct_reason,
+    len,
+    open,
+    open_with,
+    read_at,
+    set_len,
+    sync,
+    write_at,
+};
+pub use self::device::{
+    Device,
+    device_len,
+    device_of_fs,
+    device_of_sim,
+    device_read_at,
+    device_set_len,
+    device_sync,
+    device_write_at,
+};
+pub use self::sim::{
+    CrashChoice,
+    SimDevice,
+    SimStats,
+    sim_bytes,
+    sim_corrupt,
+    sim_crash,
+    sim_crash_after,
+    sim_crash_tearing,
+    sim_crashed,
+    sim_last_pending_write_bytes,
+    sim_last_pending_write_offset,
+    sim_len,
+    sim_new,
+    sim_pending,
+    sim_read_at,
+    sim_set_len,
+    sim_stats,
+    sim_sync,
+    sim_write_at,
+};
