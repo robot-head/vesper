@@ -104,7 +104,7 @@ mismatch, not exhausted fuel.
 
 ## Command-line replays
 
-Each package under `tests/cli/` holds `data/cli.calls` and a `main` that calls
+Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
 `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
 `@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
 test file only while some of its tests are not
@@ -121,6 +121,18 @@ directory of its own, holding the case's files, whose status, output and written
 answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
 The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
 banner, so the tool replays run on x86_64 Linux.
+
+The verified-codegen replay
+checks the RV64 ELF header on every host. On Linux it also runs the binary
+when `qemu-riscv64` or `qemu-riscv64-static` is available on `PATH`.
+On x86-64 Linux it builds and runs the multi-module token runner and the
+tagged-stream fixture with the default optimizations and with `--no-opt`.
+
+Some tests assert a property of the output directly through
+`@vesper-test/blackbox`. For example, `tests/cli/lean-borrows` emits Lean
+for `data/inc.golden` and checks that the receiver read precedes the
+update in the extracted definition. A Rust test file can be removed when
+the Vesper suite covers all of its invocations, outputs and assertions.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C

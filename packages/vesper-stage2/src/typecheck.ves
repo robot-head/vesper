@@ -97,6 +97,7 @@ use @vesper/place-ir-lower::ast::{
     FnR,
     Hd,
     MATCH_OR_LIMIT,
+    MATCH_WRITABLE,
     PT_MUTABLE,
     PathR,
     Pm,
@@ -412,6 +413,7 @@ const PLACE_SECOND_ARG: u64 = 1;
 copy struct ConstantTypeFault {
     start: u64,
     end: u64,
+    literal_alias: bool,
 }
 
 enum UpdateError: _ {
@@ -2556,7 +2558,12 @@ fn check_labeled_effect(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[u32] {
 }
 
 // Each place receives the other operand, so a one-way coercion is insufficient.
-fn check_swap_types(inout tc: Tc, left: u32, right: u32, site: Ex) {
+fn check_swap_types(
+    inout tc.{callable_fault, types, world.k}: Tc,
+    left: u32,
+    right: u32,
+    site: Ex
+) {
     if !compatible(in tc.types, tc.world.k, left, right)
         || !compatible(in tc.types, tc.world.k, right, left)
     {
@@ -3535,7 +3542,26 @@ fn check_projection_fields(
     }
 }
 
+fn check_shared_box_write(inout tc: Tc, in a: Ast, id: u64, owner: bool) {
+    let mut place = a.ex(id);
+    while place.kind == X_FIELD || place.kind == X_INDEX {
+        place = a.ex(place.a);
+    }
+    let slot = sequence_binding(in tc, place);
+    if slot != NONE64 {
+        if let Option::Some(binding) = tc.env.try_get(slot) {
+            // A payload binding is local, with no projected parameter row.
+            if binding.pass == TyPass::In && (owner || binding.projected_param == NONE64) {
+                projection_fault(inout tc, place, ProjectionError::ReadOnly);
+            }
+        }
+    }
+}
+
 fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
+    if pass == TyPass::Inout {
+        check_shared_box_write(inout tc, in a, id, false);
+    }
     if a.projs.is_empty() || tc.projection_fault.is_some() || id == tc.projection_child {
         return;
     }
@@ -6646,6 +6672,24 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             } else {
                 check_owned_expr(inout tc, in a, val, exp)
             };
+            // A hint on `let y = x` constrains the same literal as x. If
+            // distinct uses have settled x and y to different integer kinds,
+            // binding y at its hint below would silently change x's kind.
+            // Only the final run has stable hints for the whole chain.
+            if !tc.lit_probe
+                && hint != NONE32
+                && vt != hint
+                && is_int_ty(in tc, vt)
+                && a.ex(val).kind == X_NAME
+                && tc.constant_type_fault.is_none()
+            {
+                let site = a.ex(val);
+                tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                    start: site.s0,
+                    end: site.s1,
+                    literal_alias: true,
+                });
+            }
             if base && vt != tc.never_ty {
                 if tc.types.kind(vt) != TyKind::Named
                     || tc.types.name(vt) != owner
@@ -6849,6 +6893,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         tc.sequence_match_subject = e.a;
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
         tc.sequence_match_subject = previous_subject;
+        let node = tc.types.node(vt);
+        let boxed = tc.world.box_active
+            && node.kind == TyKind::Named
+            && node.name == tc.world.k.box_
+            && node.n == 1;
+        if e.c == MATCH_WRITABLE {
+            check_shared_box_write(inout tc, in a, e.a, true);
+        }
         if !tc.sugar.policies.regions.is_empty() {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
@@ -6873,6 +6925,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             let base = tc.env.len();
             push_scope(inout tc);
             bind_pat(inout tc, in a, pt, vt);
+            if boxed && e.c != MATCH_WRITABLE && a.pt(pt).kind == Pat::Constructor {
+                for slot in base..tc.env.len() {
+                    if let Option::Some(local) = tc.env.try_get_mut(slot) {
+                        local.pass = TyPass::In;
+                    }
+                }
+            }
             if !a.first_match_row(e, i) {
                 if tc.or_pattern_fault.is_none()
                     && !match_bindings_agree(in tc, base, in bindings.as_slice())
@@ -8324,7 +8383,11 @@ fn check_fixed_constant_initializer(inout tc: Tc, in a: Ast, f: FnR, actual: u32
         && a.ex(value.b).kind == X_LITERAL
         && conv_target_type(inout tc, n32(value.a)) == actual
     {
-        tc.constant_type_fault = Option::Some(ConstantTypeFault { start: value.s0, end: value.s1 });
+        tc.constant_type_fault = Option::Some(ConstantTypeFault {
+            start: value.s0,
+            end: value.s1,
+            literal_alias: false,
+        });
     }
 }
 
@@ -9457,8 +9520,12 @@ pub fn typecheck_ast_traits(
         nmap: ChunkSeq::new[u32](),
     };
     if let Option::Some(fault) = tc.constant_type_fault {
-        region_errors
-            .extend(in "E0200 fixed literal kind differs from the constant's type at ".as_bytes());
+        let message = if fault.literal_alias {
+            "E0200 conflicting integer kinds for aliases of the same literal at "
+        } else {
+            "E0200 fixed literal kind differs from the constant's type at "
+        };
+        region_errors.extend(in message.as_bytes());
         push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.end);
@@ -9728,7 +9795,12 @@ fn is_known_static_head(inout tc: Tc, in a: Ast, head: u32) -> bool {
         || tc.names.spells(head, in "char".as_bytes())
 }
 
-fn infer_self_from_stub_result(inout tc: Tc, in a: Ast, stub_sym: u32, expected: u32) -> u32 {
+fn infer_self_from_stub_result(
+    inout tc.{names, types, world.k}: Tc,
+    in a: Ast,
+    stub_sym: u32,
+    expected: u32
+) -> u32 {
     if stub_sym == NONE32 || tc.types.kind(expected) == TyKind::Infer {
         return NONE32;
     }

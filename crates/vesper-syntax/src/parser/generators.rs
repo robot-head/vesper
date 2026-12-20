@@ -460,6 +460,7 @@ impl Parser<'_> {
         &mut self,
         start: usize,
         owner: Option<(&Type, &[Generic])>,
+        impl_bounds: &[TraitBoundSyntax],
     ) -> Function {
         let mode_span = self.span();
         let mode = self.mode().unwrap_or(Mode::Affine);
@@ -471,7 +472,8 @@ impl Parser<'_> {
         let old_values = self.bound_values.mark();
         let bound_start = self.trait_bounds.len();
         let mut header = self.function_header_with_default(Type::Infer);
-        let bounds = self.trait_bounds[bound_start..].to_vec();
+        let mut bounds = self.trait_bounds[bound_start..].to_vec();
+        bounds.extend_from_slice(impl_bounds);
         if let Some((owner, _)) = owner
             && let Some(receiver) = header.params.first_mut()
             && receiver.name == "self"
@@ -579,14 +581,6 @@ impl Parser<'_> {
                 }
             }
         }
-        if owner.is_some_and(|(_, generics)| !generics.is_empty()) {
-            self.diagnostic(Diagnostic::new(
-                "E0002",
-                "generator methods on generic receivers require generic implementation lowering",
-                span,
-            ));
-            return constructor;
-        }
         for param in &constructor.params {
             if param.pass == Pass::Inout || is_view(&param.ty) || !param.projections.is_empty() {
                 self.diagnostic(Diagnostic::new(
@@ -626,11 +620,15 @@ impl Parser<'_> {
         while self.bound_values.contains(&state_name) {
             state_name.push('_');
         }
-        let state_type = Type::Named(state_name.clone(), frame_arguments(&constructor.generics));
+        // The constructor stays in the impl. Its lifted frame and entry
+        // points are top-level items and must bind both sets of parameters.
+        let mut frame_generics = owner.map_or_else(Vec::new, |(_, params)| params.to_vec());
+        frame_generics.extend_from_slice(&constructor.generics);
+        let state_type = Type::Named(state_name.clone(), frame_arguments(&frame_generics));
         // Copy captures can stay in frame fields even when the stream itself is linear.
         let straight = if constructor.params.iter().all(|p| {
-            is_direct_generator_capture(&p.ty, &constructor.generics, &self.record_fields)
-                || is_copy_generator_capture(&p.ty, &constructor.generics)
+            is_direct_generator_capture(&p.ty, &frame_generics, &self.record_fields)
+                || is_copy_generator_capture(&p.ty, &frame_generics)
         }) {
             split_steps(body.clone(), suspensions)
                 .and_then(|mut steps| plan_slots(&mut steps).ok().map(|slots| (steps, slots)))
@@ -659,7 +657,7 @@ impl Parser<'_> {
                 flow::Header {
                     state_type: state_type.clone(),
                     params: &constructor.params,
-                    generics: &constructor.generics,
+                    generics: &frame_generics,
                     item_type,
                     effects,
                     mode,
@@ -696,19 +694,15 @@ impl Parser<'_> {
             &span,
             |ty| {
                 straight_captures
-                    || is_direct_generator_capture(ty, &constructor.generics, &self.record_fields)
+                    || is_direct_generator_capture(ty, &frame_generics, &self.record_fields)
             },
         );
-        adt.generics = constructor.generics.clone();
+        adt.generics = frame_generics.clone();
         self.function_results
             .known
             .insert(format!("{state_name}::{}", next.name), next.result.clone());
-        if !constructor.generics.is_empty() {
-            let variables: Vec<_> = constructor
-                .generics
-                .iter()
-                .map(|g| g.name.clone())
-                .collect();
+        if !frame_generics.is_empty() {
+            let variables: Vec<_> = frame_generics.iter().map(|g| g.name.clone()).collect();
             self.function_results
                 .frame_parameters
                 .insert(state_name.clone(), variables.clone());
@@ -726,11 +720,7 @@ impl Parser<'_> {
         let mut methods = vec![next];
         let mut conformances = Vec::new();
         if mode == Mode::Linear {
-            if !known_linear_item(
-                &constructor.result,
-                &constructor.generics,
-                &self.record_fields,
-            ) {
+            if !known_linear_item(&constructor.result, &frame_generics, &self.record_fields) {
                 methods.push(drain_method(
                     state_type.clone(),
                     methods[0].effects.clone(),
@@ -749,8 +739,7 @@ impl Parser<'_> {
                 methods.push(exhaust_method(&adt, state_type.clone(), &span));
             }
         } else {
-            conformances =
-                stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
+            conformances = stream_conformances(&state_type, &frame_generics, &methods[0], &span);
             if owner.is_none()
                 && self.source.contains("try_next")
                 && let Some(instance) = conformances
@@ -812,7 +801,7 @@ impl Parser<'_> {
         self.extra_items.push(Item::Adt(adt));
         self.extra_items.push(Item::Impl {
             ty: state_type,
-            generics: constructor.generics.clone(),
+            generics: frame_generics,
             methods,
         });
         self.extra_items

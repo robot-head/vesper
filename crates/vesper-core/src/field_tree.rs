@@ -37,6 +37,14 @@ pub struct LocalId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldIdx(pub u16);
 
+/// A box payload is a child of its owner, distinct from every numeric field.
+/// In particular, no field index is reserved as a dereference sentinel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlaceElem {
+    Field(FieldIdx),
+    DerefBox,
+}
+
 /// Prefix tree representing disjoint field projections (`broker.{index, metrics.counters}`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FieldTree {
@@ -45,8 +53,8 @@ pub enum FieldTree {
     Empty,
     /// Entire place or sub-place selected.
     Whole,
-    /// Strict nonempty subtree selection keyed by [`FieldIdx`].
-    Fields(BTreeMap<FieldIdx, FieldTree>),
+    /// Strict nonempty subtree selection keyed by projection step.
+    Fields(BTreeMap<PlaceElem, FieldTree>),
 }
 
 /// Projection target for a call argument (`local.tree`).
@@ -112,13 +120,25 @@ impl FieldTree {
     /// children). Inserting a deeper path under an existing `Whole` leaves
     /// `Whole` unchanged.
     pub fn insert_path(&mut self, path: &[FieldIdx]) -> Result<(), FieldTreeError> {
+        self.insert_steps(path.iter().copied().map(PlaceElem::Field))
+    }
+
+    /// Select a place that may cross any number of owned box boundaries.
+    pub fn insert_place(&mut self, path: &[PlaceElem]) -> Result<(), FieldTreeError> {
+        self.insert_steps(path.iter().copied())
+    }
+
+    fn insert_steps(
+        &mut self,
+        path: impl ExactSizeIterator<Item = PlaceElem>,
+    ) -> Result<(), FieldTreeError> {
         if path.len() > MAX_TREE_DEPTH {
             return Err(FieldTreeError::DepthLimitExceeded {
                 max_depth: MAX_TREE_DEPTH,
             });
         }
         let mut cursor = self;
-        for &field in path {
+        for field in path {
             match cursor {
                 Self::Whole => return Ok(()),
                 Self::Empty => {
@@ -293,7 +313,7 @@ impl FieldTree {
 enum View<'a> {
     Empty,
     Whole,
-    Fields(&'a BTreeMap<FieldIdx, FieldTree>),
+    Fields(&'a BTreeMap<PlaceElem, FieldTree>),
 }
 
 fn charge_work(remaining: &mut usize, cost: usize) -> Result<(), FieldTreeError> {
@@ -334,7 +354,34 @@ pub fn check_call_projections(args: &[(PassMode, PlaceProjection)]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PlaceElem::{DerefBox, Field};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn boxed_payload_keeps_its_owner_and_sibling_permissions() {
+        let owner = FieldTree::from_paths(&[&[FieldIdx(0)]]).unwrap();
+        let mut left = FieldTree::Empty;
+        let mut right = FieldTree::Empty;
+        left.insert_place(&[Field(FieldIdx(0)), DerefBox, Field(FieldIdx(0))])
+            .unwrap();
+        right
+            .insert_place(&[Field(FieldIdx(0)), DerefBox, Field(FieldIdx(1))])
+            .unwrap();
+        assert_eq!(left.is_disjoint(&right), Ok(true));
+        assert_eq!(left.is_disjoint(&owner), Ok(false));
+        assert_eq!(left.union(&right).unwrap().is_subset_of(&owner), Ok(true));
+        let mut payload = FieldTree::Empty;
+        payload
+            .insert_place(&[Field(FieldIdx(0)), DerefBox])
+            .unwrap();
+        assert_eq!(left.is_subset_of(&payload), Ok(true));
+        assert_eq!(payload.is_subset_of(&left), Ok(false));
+        let deep = vec![DerefBox; MAX_TREE_DEPTH + 1];
+        assert!(matches!(
+            payload.insert_place(&deep),
+            Err(FieldTreeError::DepthLimitExceeded { .. })
+        ));
+    }
 
     #[test]
     fn broker_field_tree_disjointness_and_narrowing() {
@@ -574,7 +621,7 @@ mod tests {
         // Manually construct a depth = MAX_TREE_DEPTH + 1 tree to verify operations reject it.
         let mut over_deep = FieldTree::Whole;
         for _ in 0..=MAX_TREE_DEPTH {
-            over_deep = FieldTree::Fields(BTreeMap::from([(FieldIdx(0), over_deep)]));
+            over_deep = FieldTree::Fields(BTreeMap::from([(Field(FieldIdx(0)), over_deep)]));
         }
         assert_eq!(
             over_deep.is_disjoint(&over_deep),
@@ -600,15 +647,18 @@ mod tests {
     fn disjoint_wide_trees_respect_work_limit() {
         let mut left_children = BTreeMap::new();
         for leaf in 0u16..400 {
-            left_children.insert(FieldIdx(leaf), FieldTree::Whole);
+            left_children.insert(Field(FieldIdx(leaf)), FieldTree::Whole);
         }
         let mut left_root = BTreeMap::new();
         let mut right_root = BTreeMap::new();
         for parent in 0u16..400 {
-            left_root.insert(FieldIdx(parent), FieldTree::Fields(left_children.clone()));
+            left_root.insert(
+                Field(FieldIdx(parent)),
+                FieldTree::Fields(left_children.clone()),
+            );
             right_root.insert(
-                FieldIdx(parent),
-                FieldTree::Fields(BTreeMap::from([(FieldIdx(999), FieldTree::Whole)])),
+                Field(FieldIdx(parent)),
+                FieldTree::Fields(BTreeMap::from([(Field(FieldIdx(999)), FieldTree::Whole)])),
             );
         }
         let left = FieldTree::Fields(left_root);
@@ -627,21 +677,21 @@ mod tests {
             })
         );
 
-        let half: BTreeMap<FieldIdx, FieldTree> = (0u16..35_000)
-            .map(|i| (FieldIdx(i), FieldTree::Empty))
+        let half: BTreeMap<PlaceElem, FieldTree> = (0u16..35_000)
+            .map(|i| (Field(FieldIdx(i)), FieldTree::Empty))
             .collect();
         let wide_empty = FieldTree::Fields(BTreeMap::from([
-            (FieldIdx(0), FieldTree::Fields(half.clone())),
-            (FieldIdx(1), FieldTree::Fields(half)),
+            (Field(FieldIdx(0)), FieldTree::Fields(half.clone())),
+            (Field(FieldIdx(1)), FieldTree::Fields(half)),
         ]));
         let two_parents = FieldTree::Fields(BTreeMap::from([
             (
-                FieldIdx(0),
-                FieldTree::Fields(BTreeMap::from([(FieldIdx(0), FieldTree::Empty)])),
+                Field(FieldIdx(0)),
+                FieldTree::Fields(BTreeMap::from([(Field(FieldIdx(0)), FieldTree::Empty)])),
             ),
             (
-                FieldIdx(1),
-                FieldTree::Fields(BTreeMap::from([(FieldIdx(0), FieldTree::Empty)])),
+                Field(FieldIdx(1)),
+                FieldTree::Fields(BTreeMap::from([(Field(FieldIdx(0)), FieldTree::Empty)])),
             ),
         ]));
         assert_eq!(

@@ -2069,7 +2069,7 @@ impl<'a> Parser<'a> {
         }
         if self.at_generator_item(0) {
             return Some((
-                Item::Function(Box::new(self.generator_function(start, None))),
+                Item::Function(Box::new(self.generator_function(start, None, &[]))),
                 public,
             ));
         }
@@ -2341,7 +2341,7 @@ impl<'a> Parser<'a> {
                         if self.at_word(0, "pub") {
                             self.bump_token();
                         }
-                        self.generator_function(start, Some((&ty, &generics)))
+                        self.generator_function(start, Some((&ty, &generics)), &bounds)
                     } else {
                         self.method(&generics)
                     });

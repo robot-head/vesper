@@ -339,6 +339,49 @@ ghost measure size[T](in xs: List[T]) -> u64 { 0 }
 }
 
 #[test]
+fn group09_generic_generator_method_lifts_impl_and_method_parameters() {
+    let parsed = parse_ok(
+        r#"
+copy struct Cursor[T: mod copy] { value: T }
+impl [T: mod copy + Ord] Cursor[T] {
+    gen fn items[U: mod copy](in self, other: U) -> U { yield other; }
+}
+"#,
+    );
+    let (constructor, frame) = parsed
+        .module
+        .items
+        .iter()
+        .find_map(|item| {
+            let Item::Impl { ty, methods, .. } = item else {
+                return None;
+            };
+            (ty.name() == "Cursor").then(|| (&methods[0], methods[0].result.name()))
+        })
+        .expect("missing generator constructor");
+    assert_eq!(constructor.generics.len(), 1);
+    assert_eq!(constructor.generics[0].name, "U");
+    let params = parsed
+        .module
+        .items
+        .iter()
+        .find_map(|item| {
+            let Item::Impl { ty, generics, .. } = item else {
+                return None;
+            };
+            (ty.name() == frame).then_some(generics)
+        })
+        .expect("missing generator frame impl");
+    assert_eq!(
+        params.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+        ["T", "U"]
+    );
+    assert!(parsed.module.trait_bounds.iter().any(|b| {
+        b.owner == format!("{frame}::next") && b.param == "T" && b.trait_ref.name == "Ord"
+    }));
+}
+
+#[test]
 fn group09_generators_and_yield() {
     parse_ok(
         r#"
