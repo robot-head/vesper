@@ -184,7 +184,8 @@ The native reader applies these limits independently.
 | Source including identifiers | 1 MiB |
 | Tokens including copies for renamed types | 1,048,576 |
 | Member references across all expanded scopes | 1,048,576 |
-| Parsed or generated type depth | 100 |
+| Parsed type depth per declaration | 100 |
+| Generated type traversal frames | Number of tokens |
 | Generated output per language | 8 MiB |
 
 Each source token consumes at least one byte. Tables for packages, scopes, aliases and declarations grow as the reader consumes tokens. Each declaration stored during world expansion contributes at least one member reference. Unselected worlds containing the same single unmodified include share a range of references when no types are hidden by feature gates. The selected world retains its own range for binding names.
