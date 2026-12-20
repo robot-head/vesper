@@ -207,6 +207,12 @@ The recorders are patches to the tag, not part of main:
   `vesper-port-abi`, makes `vesper-port-harness` instrument a library's
   generated binding so every `pub fn` reports its arguments and result, and
   adds `vesper-glue`, which trims, merges and generates replay glue.
+- `tools/goldens/rust-recorder-fail-rows.patch` applies on top of it for a
+  library whose functions raise several `Fail` rows. The recorder keeps the
+  user row of a generated error enum and drops the builtin `RuntimeError` and
+  `ArithOverflow` rows, and `vesper-glue` lets a builtin row escape to a
+  handler that fails the replay, so a recorded call that starts to raise one
+  is a mismatch.
 - `tools/goldens/rust-cli-recorder.patch` adds `vesper-cli-shim`, which stands
   in for the compiler, for `cc` and `ar`, and for the programs a build
   produces, and appends one row per run, and `vesper-cli-record`, which runs
