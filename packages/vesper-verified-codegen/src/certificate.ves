@@ -75,6 +75,7 @@ use self::machine::{
     PackedText,
     T_DIV0,
     T_OVERFLOW,
+    WORD_RAW,
     WORD_SIGNED,
     WORD_UNSIGNED,
     catchable_traps,
@@ -1203,7 +1204,17 @@ fn variant_copy(
     }
 }
 
+// A typed read can reinterpret a machine word. Copy exact values and guards
+// only if the source range proves that this read leaves the value unchanged.
+fn preserves_word(in facts: ChunkSeq[u64], index: u64, mode: u8) -> bool {
+    let key = loc(L_OUT, index);
+    mode == WORD_RAW
+        || (mode == WORD_UNSIGNED && supports(in facts, key, K_U64))
+        || (mode == WORD_SIGNED && supports(in facts, key, K_I64))
+}
+
 fn variant_transfer(
+    in facts: ChunkSeq[u64],
     in state: Slice[VariantFact],
     in r: Lir,
     negative: bool,
@@ -1229,7 +1240,7 @@ fn variant_transfer(
         || t == LIR_READ_OUT;
     let src = if t == LIR_LOAD_IN {
         loc(L_IN, r.f2)
-    } else if t == LIR_LOAD_OUT {
+    } else if t == LIR_LOAD_OUT || (t == LIR_READ_OUT && preserves_word(in facts, r.f2, r.op)) {
         loc(L_OUT, r.f2)
     } else if t == LIR_STORE_IN || t == LIR_STORE_OUT || t == LIR_MOVE {
         loc(L_SLOT, r.f2)
@@ -1382,7 +1393,7 @@ fn variant_check_node(in t: FlatTable[u64, u64], in c: Cert, f: u64, pc: u64, in
         return true;
     }
     let negative = signed_has(in c, f, pc);
-    let after = variant_transfer(in all[lo..hi], in r, negative);
+    let after = variant_transfer(in facts, in all[lo..hi], in r, negative);
     if r.tag == LIR_CONST {
         let nlo = ann_lo(in c, f, next);
         let nhi = ann_hi(in c, f, next);
@@ -2950,7 +2961,7 @@ fn analyse(
                 let neg = t == LIR_CONST
                     && r.f2 >= TWO_63
                     && set_contains(in g.signed, (f << 32) | pc);
-                sv = variant_transfer(in sv.as_slice(), in r, neg);
+                sv = variant_transfer(in sf, in sv.as_slice(), in r, neg);
             }
             if t == LIR_JUMP {
                 let target = label_row(in g.labels, f, r.f1);

@@ -805,26 +805,58 @@ private theorem VariantState.compare_holds {state : VariantState} {memory output
       | inl same => subst test; exact tested
       | inr already => exact retained.2.2 test already
 
-def transferVariant (state : VariantState) : Lir → VariantState
+/-- A typed word read is a copy when the source already fits that interpretation. -/
+def preservesWord (facts : Facts) (index : Nat) (mode : WordRead) : Bool :=
+  match mode.kind with
+  | none => true
+  | some kind => supports facts (.out index) kind
+
+theorem preserved_word_eq {memory : Store} (ranges : Holds facts memory)
+    (checked : preservesWord facts index mode = true) :
+    mode.value (memory (.out index)) = memory (.out index) := by
+  cases mode with
+  | raw => rfl
+  | unsigned =>
+    have fits : InRange .u64 (memory (.out index)) := supports_sound ranges checked
+    apply Int.emod_eq_of_lt fits.1
+    simp only [InRange, Kind.hi, Kind.lo] at fits
+    unfold W
+    omega
+  | signed => exact (toS_mod_eq _).mpr (supports_sound ranges checked)
+
+def transferVariant (facts : Facts) (state : VariantState) : Lir → VariantState
   | .const d value => { state.forgetWrite (.slot d) with values := writeExactValue state.values (.slot d) value }
   | .move d a => state.copy (.slot a) (.slot d)
   | .storeOut index src => state.copy (.slot src) (.out index)
   | .loadIn dst index => state.copy (.inn index) (.slot dst)
   | .loadOut dst index => state.copy (.out index) (.slot dst)
+  | .readOut dst index mode =>
+    if preservesWord facts index mode then state.copy (.out index) (.slot dst)
+    else state.forgetWrite (.slot dst)
   | .storeIn index src => state.copy (.slot src) (.inn index)
   | .compare .eq .u64 d a b => state.compare d a b
   | .arith _ _ d _ _ | .wrapping _ _ d _ _ | .bitwise _ _ d _ _ | .neg _ d _
   | .not d _ | .compare _ _ d _ _ | .farith _ d _ _ | .fneg d _
-  | .fcompare _ d _ _ | .loadPtr d _ _ _ | .readOut d _ _ => state.forgetWrite (.slot d)
+  | .fcompare _ d _ _ | .loadPtr d _ _ _ => state.forgetWrite (.slot d)
   | .scope _ _ => state
   | _ => {}
 
 theorem transfer_variant_sound {state : VariantState} {memory output : Store}
-    (before : state.holds memory) (step : lirStep row memory = .ok output) :
-    (transferVariant state row).holds output := by
+    (ranges : Holds facts memory) (before : state.holds memory)
+    (step : lirStep row memory = .ok output) :
+    (transferVariant facts state row).holds output := by
   have empty : ({} : VariantState).holds output := by simp [VariantState.holds, HoldsValues]
   cases row
   all_goals try exact empty
+  case readOut d index mode =>
+    simp only [lirStep, Res.ok.injEq] at step
+    subst output
+    simp only [transferVariant]
+    split
+    next checked =>
+      rw [preserved_word_eq ranges checked]
+      exact VariantState.copy_holds before
+    next => exact VariantState.forgotten_write_holds before
   case const d value =>
     simp only [lirStep, Res.ok.injEq] at step
     subst output
@@ -908,7 +940,7 @@ private theorem extended_facts_hold {before : Facts} {refined : Annotation} {mem
 
 def checkVariantDataEdge (row : Lir) (before : Facts) (incoming : VariantState)
     (after : Annotation) (required : VariantState) : Bool :=
-  let guarded := transferVariant incoming row
+  let guarded := transferVariant before incoming row
   match row with
   | .const d value => checkConst before d value after &&
     checkVariantJoinWith guarded (transfer before row) (factsOf after) required
@@ -921,7 +953,7 @@ theorem checked_variant_data_edge_holds {memory output : Store} {incoming requir
     (checked : checkVariantDataEdge row before incoming after required = true)
     (step : lirStep row memory = .ok output) :
     HoldsAnnotation after output ∧ required.holds output := by
-  have guarded := transfer_variant_sound variant step
+  have guarded := transfer_variant_sound values variant step
   cases row
   case const d value =>
     simp only [checkVariantDataEdge, Bool.and_eq_true] at checked
@@ -934,6 +966,16 @@ theorem checked_variant_data_edge_holds {memory output : Store} {incoming requir
     simp only [checkVariantDataEdge, Bool.and_eq_true] at checked
     have ranges := transfer_sound values checked.1.1 step
     exact ⟨entailment_sound checked.1.2 ranges, checked_variant_join_holds guarded ranges checked.2⟩
+
+private def readsGuardedTag (source : Kind) (mode : WordRead) : Bool :=
+  checkVariantDataEdge (.readOut 0 0 mode) (factsOf [(.out 0, source)])
+    {guards := [⟨.out 0, 2, .out 1, .bool⟩]} []
+    {guards := [⟨.slot 0, 2, .out 1, .bool⟩]}
+
+example : readsGuardedTag .u8 .unsigned = true := by decide
+example : readsGuardedTag .i64 .signed = true := by decide
+example : readsGuardedTag .i64 .unsigned = false := by decide
+example : readsGuardedTag .u64 .signed = false := by decide
 
 /-- Check the normal branch edges with separate refinements and require
 distinct physical row destinations before using either refinement. -/
@@ -2164,6 +2206,7 @@ end Vesper.CodegenFlowValidation
 #print axioms Vesper.CodegenFlowValidation.VariantFacts.tag_test_refines_fallthrough
 #print axioms Vesper.CodegenFlowValidation.VariantFacts.checked_nonzero_payloads
 #print axioms Vesper.CodegenFlowValidation.VariantFacts.checked_zero_payloads
+#print axioms Vesper.CodegenFlowValidation.VariantFacts.preserved_word_eq
 #print axioms Vesper.CodegenFlowValidation.VariantFacts.transfer_variant_sound
 #print axioms Vesper.CodegenFlowValidation.VariantFacts.checked_variant_branch_sound
 #print axioms Vesper.CodegenFlowValidation.VariantFacts.checked_variant_data_edge_holds
