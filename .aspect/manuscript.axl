@@ -468,6 +468,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalMethods.lean",
         "packages/vesper-check-diagnostics/ModalReceiver.lean",
         "packages/vesper-check-diagnostics/ModalImplOwner.lean",
+        "packages/vesper-check-diagnostics/ModalFieldType.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/FissionLocation.lean",
@@ -692,7 +693,46 @@ def _method_bindings(resolver):
     binding = "id = method(in a, owner, target.b);\n            if id != none() {\n                receiver = 1;\n            }"
     return wrapper.strip() == expected and dispatch.count(binding) == 1
 
+_FIELD_TESTS = """test {
+    fn field_probe(owner: u32, key: u32) -> u32 {
+        let mut adts = ChunkSeq::new[AdtNode]();
+        let mut variants = ChunkSeq::new[VariantNode]();
+        let mut fields = ChunkSeq::new[FieldNode]();
+        let mut lists = ChunkSeq::new[ListRef]();
+        let mut pool = ChunkSeq::new[u32]();
+        adts.push(AdtNode { name: 2, mode: 0, generics: 0, variants: 0, is_enum: true, tiled: false, tile_width: 0, wire: false, start: 0, end: 0 });
+        variants.push(VariantNode { name: 3, fields: 1, named: true });
+        variants.push(VariantNode { name: 4, fields: 2, named: true });
+        fields.push(FieldNode { name: 6, ty: 7, modality: 0, temperature: 0 });
+        fields.push(FieldNode { name: 6, ty: 8, modality: 0, temperature: 0 });
+        fields.push(FieldNode { name: 9, ty: 10, modality: 0, temperature: 0 });
+        lists.push(ListRef { first: 0, len: 3 });
+        lists.push(ListRef { first: 3, len: 1 });
+        lists.push(ListRef { first: 4, len: 2 });
+        pool.push(51);
+        pool.push(0);
+        pool.push(1);
+        pool.push(41);
+        pool.push(0);
+        pool.push(1);
+        pool.push(2);
+        field_type(in adts, in variants, in fields, in lists, in pool, 99, owner, key)
+    }
+
+    fn test_method_field_order() -> bool { field_probe(2, 6) == 7 }
+    fn test_method_field_after_end() -> bool { field_probe(2, 9) == 99 }
+    fn test_method_field_wrong_owner() -> bool { field_probe(3, 6) == 99 }
+    fn test_method_field_unknown_expression() -> bool {
+        let exprs = ChunkSeq::new[ExprNode]();
+        receiver_expr(in exprs, 0).kind == 0
+    }
+}"""
+
 _METHOD_TESTS = [
+    "test_method_field_order",
+    "test_method_field_after_end",
+    "test_method_field_wrong_owner",
+    "test_method_field_unknown_expression",
     "test_method_qualifies",
     "test_method_skips_bad_pool_id_and_prefers_first",
     "test_method_does_not_cross_span",
@@ -731,11 +771,14 @@ def _method_crossings(ctx, tool, prefix, directory):
                          "Wrong receiver crossing diagnostic in " + file)
 
 def _method_controls(ctx, tool, prefix, directory, source):
-    args = prefix + ["test", source, "--filter", "test_method_", "--json"]
+    tests = "ReceiverChecks.ves"
+    original = ctx.std.fs.read_to_string(directory + "/" + source)
+    ctx.std.fs.write(directory + "/" + tests, original + "\n" + _FIELD_TESTS + "\n")
+    args = prefix + ["test", tests, "--filter", "test_method_", "--json"]
     result = json.decode(capture(ctx, tool, args, directory))
     _require(result["passed"] and result["failed"] == 0, "Method resolution control failed")
     files = result["files"]
-    _require(len(files) == 1 and files[0]["file"] == source, "Unexpected method control input")
+    _require(len(files) == 1 and files[0]["file"] == tests, "Unexpected method control input")
     passed = [test["name"] for test in files[0]["tests"] if test["passed"]]
     _require(sorted(passed) == sorted(_METHOD_TESTS), "Incomplete method resolution controls")
     _method_crossings(ctx, tool, prefix, directory)
@@ -832,6 +875,47 @@ def _impl_source(ctx, root, ast, resolver):
     owner = _arena_bind(owner, "type_name(in a,", "type_name(in types, missing,")
     return "\n".join([length, element, type_name, owner]).replace("none()", "missing")
 
+_MODAL_PATTERNS = "packages/vesper-check-diagnostics/src/modal_patterns.ves"
+_MODAL_UNKNOWN = "packages/vesper-check-diagnostics/src/unknown_types.ves"
+
+# Project the Arena.get_or bindings checked in _impl_source. The fallback
+# record comes from the caller, including every unknown node tag.
+def _modal_get_or(source, table, node, index):
+    marker = table + ".get_or(\n        idx_from_raw[" + node + "](" + index + "),\n        "
+    head, found, tail = source.strip().partition(marker)
+    end = ",\n    )\n}"
+    _require(found and tail.endswith(end), "Changed modal arena read for " + node)
+    fallback = tail[:-len(end)]
+    return head + "match " + table + ".try_get(widen_u64(" + index + ")) {\n" + "        Some(row) => row,\n        None => " + fallback + ",\n    }\n}"
+
+def _modal_fields(ctx, root, ast):
+    reads = ctx.std.fs.read_to_string(root + "/" + _MODAL_UNKNOWN)
+    patterns = ctx.std.fs.read_to_string(root + "/" + _MODAL_PATTERNS)
+    parts = _ast_records(ctx, root, ["VariantNode", "FieldNode"])
+    expr = _checker_piece(ast, "pub fn expr_at(", "pub fn pat_at(")
+    expr = _arena_bind(expr, "pub fn expr_at(in a: Ast,", "pub fn receiver_expr(in exprs: ChunkSeq[ExprNode],")
+    expr = _arena_bind(expr, "read_expr(in a.exprs,", "read_expr(in exprs,")
+    expr = _arena_bind(expr, "Arena[ExprNode]", "ChunkSeq[ExprNode]")
+    parts.append(_modal_get_or(expr, "exprs", "ExprNode", "i"))
+    for name, end, table, node, index in [
+        ("adt_node", "pub fn effect_decl_node(", "adts", "AdtNode", "wrapping_u32(i)"),
+        ("variant_node", "pub fn field_node(", "variants", "VariantNode", "i"),
+        ("field_node", "// The checker's symbol", "fields", "FieldNode", "i"),
+    ]:
+        read = _checker_piece(reads, "pub fn " + name + "(", end)
+        read = _arena_bind(read, "in a: Ast,", "in " + table + ": ChunkSeq[" + node + "], missing: u32,")
+        read = _arena_bind(read, "a." + table + ".get_or(", table + ".get_or(")
+        parts.append(_modal_get_or(read, table, node, index).replace("none()", "missing"))
+    scan = _checker_piece(patterns, "pub fn field_type(", "pub fn generic_field(")
+    scan = _arena_bind(scan, "in a: Ast,", "in adts: ChunkSeq[AdtNode], in variants: ChunkSeq[VariantNode], in fields: ChunkSeq[FieldNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
+    scan = _arena_bind(scan, "a.adts.len()", "adts.len()")
+    for name, table in [("adt_node", "adts"), ("variant_node", "variants"), ("field_node", "fields")]:
+        scan = _arena_bind(scan, name + "(in a,", name + "(in " + table + ", missing,")
+    scan = scan.replace("list_len(in a,", "list_len(in lists,")
+    scan = scan.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
+    parts.append(_arena_bind(scan, "none()", "missing"))
+    return "\n\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -864,6 +948,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_slice_projection(driver))
     parts.append(_receiver_source(ctx, root, ast, resolver))
     parts.append(_impl_source(ctx, root, ast, resolver))
+    parts.append(_modal_fields(ctx, root, ast))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -1782,12 +1867,88 @@ _SLICE_COMPARISON_BLOCKS = {
     _SLICE_REAP: list(range(7)) + list(range(8, 11)),
 }
 
+_FIELD_TYPE_READ = "field_type"
+_FIELD_SCAN_BLOCK = "$block_" + _FIELD_TYPE_READ + "_"
+_FIELD_SCAN_HIT = _FIELD_SCAN_BLOCK + "13"
+_FIELD_SCAN_END = _FIELD_SCAN_BLOCK + "3"
+_FIELD_SCAN_ADTS = _FIELD_SCAN_BLOCK + "1"
+_FIELD_SCAN_OWNER = _FIELD_SCAN_BLOCK + "2"
+_FIELD_SCAN_MATCH = _FIELD_SCAN_BLOCK + "4"
+_FIELD_SCAN_SKIP = _FIELD_SCAN_BLOCK + "5"
+_FIELD_SCAN_MORE = _FIELD_SCAN_BLOCK + "6"
+_FIELD_SCAN_VARIANTS = _FIELD_SCAN_BLOCK + "7"
+_FIELD_SCAN_VARIANT = _FIELD_SCAN_BLOCK + "8"
+_FIELD_SCAN_NEXT = _FIELD_SCAN_BLOCK + "9"
+_FIELD_SCAN_FIELDS = _FIELD_SCAN_BLOCK + "10"
+_FIELD_SCAN_FIELD = _FIELD_SCAN_BLOCK + "11"
+_FIELD_SCAN_ADVANCE = _FIELD_SCAN_BLOCK + "12"
+_FIELD_SCAN_MISS = _FIELD_SCAN_BLOCK + "14"
+_FIELD_SCAN_BUMP = _FIELD_SCAN_BLOCK + "15"
+_FIELD_SCAN_INC_FIELD = _FIELD_SCAN_BLOCK + "17"
+_FIELD_SCAN_INC_VARIANT = _FIELD_SCAN_BLOCK + "18"
+_FIELD_SCAN_INC_ADT = _FIELD_SCAN_BLOCK + "19"
+_FIELD_SCAN_START = _FIELD_SCAN_BLOCK + "0"
+_FIELD_SCAN_EDGES = {
+    _FIELD_SCAN_HIT: [],
+    _FIELD_SCAN_END: [],
+    _FIELD_SCAN_ADTS: [_FIELD_SCAN_OWNER, _FIELD_SCAN_END],
+    _FIELD_SCAN_OWNER: [_FIELD_SCAN_MATCH, _FIELD_SCAN_SKIP],
+    _FIELD_SCAN_MATCH: [_FIELD_SCAN_VARIANTS],
+    _FIELD_SCAN_SKIP: [_FIELD_SCAN_MORE],
+    _FIELD_SCAN_MORE: [_FIELD_SCAN_INC_ADT],
+    _FIELD_SCAN_VARIANTS: [_FIELD_SCAN_VARIANT, _FIELD_SCAN_NEXT],
+    _FIELD_SCAN_VARIANT: [_FIELD_SCAN_FIELDS],
+    _FIELD_SCAN_NEXT: [_FIELD_SCAN_MORE],
+    _FIELD_SCAN_FIELDS: [_FIELD_SCAN_FIELD, _FIELD_SCAN_ADVANCE],
+    _FIELD_SCAN_FIELD: [_FIELD_SCAN_HIT, _FIELD_SCAN_MISS],
+    _FIELD_SCAN_ADVANCE: [_FIELD_SCAN_INC_VARIANT],
+    _FIELD_SCAN_MISS: [_FIELD_SCAN_BUMP],
+    _FIELD_SCAN_BUMP: [_FIELD_SCAN_INC_FIELD],
+    _FIELD_SCAN_INC_FIELD: [_FIELD_SCAN_FIELDS],
+    _FIELD_SCAN_INC_VARIANT: [_FIELD_SCAN_VARIANTS],
+    _FIELD_SCAN_INC_ADT: [_FIELD_SCAN_ADTS],
+    _FIELD_SCAN_START: [_FIELD_SCAN_ADTS],
+    _FIELD_TYPE_READ: [_FIELD_SCAN_START],
+}
+_FIELD_NODE_TYPE = "«FieldNode»"
+_FIELD_ADT_TYPE = "«AdtNode»"
+_FIELD_VARIANT_TYPE = "«VariantNode»"
+_FIELD_ADTS = "(_root_.«Array» " + _FIELD_ADT_TYPE + ")"
+_FIELD_VARIANTS = "(_root_.«Array» " + _FIELD_VARIANT_TYPE + ")"
+_FIELD_ROWS = "(_root_.«Array» " + _FIELD_NODE_TYPE + ")"
+_FIELD_ARGS = [_FIELD_ADTS, _BODY_INDEX, _FIELD_ROWS, _IMPL_LISTS, _BODY_INDEX, _BODY_INDEX, _IMPL_POOL, _FIELD_VARIANTS]
+_VARIANT_ARGS = _IMPL_INDICES + _IMPL_INDICES + [_FIELD_ADT_TYPE] + _FIELD_ARGS
+
+def _field_signature(name):
+    if name == _FIELD_TYPE_READ:
+        return [_FIELD_ADTS, _FIELD_VARIANTS, _FIELD_ROWS, _IMPL_LISTS, _IMPL_POOL, _BODY_INDEX, _BODY_INDEX, _BODY_INDEX], _BODY_INDEX
+    if name == _FIELD_SCAN_START:
+        return _FIELD_ARGS, _BODY_INDEX
+    if name == _FIELD_SCAN_END:
+        return [_BODY_INDEX], _BODY_INDEX
+    if name == _FIELD_SCAN_HIT:
+        return [_FIELD_NODE_TYPE], _BODY_INDEX
+    if name == _FIELD_SCAN_MATCH:
+        return _IMPL_INDICES + [_FIELD_ADT_TYPE] + _FIELD_ARGS, _BODY_INDEX
+    if name in [_FIELD_SCAN_VARIANTS, _FIELD_SCAN_VARIANT, _FIELD_SCAN_ADVANCE, _FIELD_SCAN_INC_VARIANT]:
+        return _VARIANT_ARGS, _BODY_INDEX
+    if name in [_FIELD_SCAN_FIELDS, _FIELD_SCAN_FIELD, _FIELD_SCAN_MISS, _FIELD_SCAN_BUMP, _FIELD_SCAN_INC_FIELD]:
+        return _IMPL_INDICES + _IMPL_INDICES + _IMPL_INDICES + [_FIELD_ADT_TYPE, _FIELD_VARIANT_TYPE] + _FIELD_ARGS, _BODY_INDEX
+    return _IMPL_INDICES + _FIELD_ARGS, _BODY_INDEX
+
+def _field_blocks(generated):
+    formals = ["adts", "variants", "fields", "lists", "pool", "missing", "owner", "field"]
+    actuals = ["adts", "field", "fields", "lists", "missing", "owner", "pool", "variants"]
+    simple = [_FIELD_SCAN_END, _FIELD_SCAN_HIT, _FIELD_SCAN_START]
+    return _open_blocks(generated, _FIELD_SCAN_EDGES, simple, [_FIELD_TYPE_READ],
+                        _field_signature, {_FIELD_TYPE_READ: (formals, actuals)})
+
 def _slice_module(report, generated):
-    names = _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
+    names = _FIELD_SCAN_EDGES.keys() + _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
-    fuel = [owner + ": fuel" for owner in sorted([_IMPL_OWNER] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
+    fuel = [owner + ": fuel" for owner in sorted([_IMPL_OWNER, _FIELD_TYPE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     proof = _proof_report(report, generated, sorted(names), fuel)
     receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
                             _receiver_signature, _RECEIVER_BINDINGS, recursive = True)
@@ -1795,7 +1956,7 @@ def _slice_module(report, generated):
     initial = ["base", "expr_at", "number", "range", "slice_range"]
     equations = _open_blocks(generated, _SLICE_EDGES, [_SLICE_INIT, _SLICE_DONE], [_SLICE_SCAN],
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
-    return "\n".join([proof, receiver, _impl_blocks(generated), equations])
+    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -19931,6 +20092,29 @@ _DEPENDENCIES = {
         _MODAL + "target_unshadowed": ["Vesper.name_target", _MODAL + "may_resolve_free", _MODAL + "spelled_first_exact"],
         _MODAL + "target_missing": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "spelledFirst"],
         _MODAL + "target_signature": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "typed_signature"],
+        _MODAL + "field_loop": [
+            _MODAL + "fieldSteps", _MODAL + "declaredField", "Vesper.field_node", "Vesper.list_at",
+            "Vesper.$block_field_type_10$fuel", "Vesper.TableEquations.open_$block_field_type_11",
+        ],
+        _MODAL + "variant_loop": [
+            _MODAL + "variantSteps", _MODAL + "variantField", _MODAL + "field_loop", "Vesper.variant_node",
+            "Vesper.$block_field_type_7$fuel", "Vesper.TableEquations.open_$block_field_type_8",
+        ],
+        _MODAL + "adt_field_loop": [
+            _MODAL + "adtSteps", _MODAL + "fieldDeclaration", _MODAL + "variant_loop", "Vesper.adt_node",
+            "Vesper.$block_field_type_1$fuel", "Vesper.TableEquations.open_$block_field_type_2",
+        ],
+        _MODAL + "field_type_exact": [
+            _MODAL + "adt_field_loop", "Vesper.field_type$fuel", "Vesper.TableEquations.open_field_type",
+        ],
+        _MODAL + "receiver_expr_exact": ["Vesper.receiver_expr", "Vesper.read_expr", _MODAL + "missingExpr"],
+        _MODAL + "receiver_variant_exact": ["Vesper.variant_node"],
+        _MODAL + "receiver_field_exact": ["Vesper.field_node", _MODAL + "unknownModality"],
+        _MODAL + "receiver_adt_exact": ["Vesper.adt_node"],
+        _MODAL + "self_projection": [
+            _MODAL + "field_type_exact", _MODAL + "receiver_expr_exact", _MODAL + "enclosing_receiver",
+            "Vesper.type_name", "Vesper.self_owner$fuel",
+        ],
         _MODAL + "method_membership": [
             _MODAL + "innerSteps", _MODAL + "containsMethod", "Vesper.list_at",
             "Vesper.$block_impl_owner_7$fuel", "Vesper.TableEquations.open_$block_impl_owner_8",
@@ -21460,6 +21644,7 @@ def _bootstrap_evidence(ctx):
         if name == "ModalCorrespondence":
             sources = sources + [
                 _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
+                _MODAL_PATTERNS, _MODAL_UNKNOWN,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
