@@ -1,5 +1,5 @@
 //! Stage 2's native executables against `vesper build`: each fixture
-//! package under tests/stage2_executable is
+//! package under tests/fixtures/stage2_executable is
 //! built into an object by `vesper-exe-builder.wasm` (packages/vesper-exe-builder
 //! built by Stage 2 and composed with the Cranelift component) under the
 //! pinned wasmtime CLI, and linked as `vesper build` links one
@@ -43,7 +43,7 @@ mod package_jit;
 #[path = "stage2_executable/windows_unwind.rs"]
 mod windows_unwind;
 
-/// The fixtures, by directory under tests/stage2_executable, and whether
+/// The fixtures, by directory under tests/fixtures/stage2_executable, and whether
 /// their exit status is defined (a Unit `main` leaves the return register
 /// as it is, so only its object is compared).
 const FIXTURES: &[(&str, bool)] = &[
@@ -136,6 +136,9 @@ const OBJECT_DECLINES: &[&str] = &[
     "a phase parked its result (the next phase did not run)",
 ];
 
+/// The fixture packages, from the crate directory.
+const FIXTURES_FROM_CRATE: &str = "../../tests/fixtures/stage2_executable";
+
 fn fixtures() -> PathBuf {
     // Cargo runs tests in the crate directory; Bazel in the package's
     // runfiles directory.
@@ -143,12 +146,12 @@ fn fixtures() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
         PathBuf::from("."),
     ] {
-        let dir = base.join("tests/stage2_executable");
+        let dir = base.join(FIXTURES_FROM_CRATE);
         if dir.is_dir() {
             return std::fs::canonicalize(dir).unwrap();
         }
     }
-    panic!("no tests/stage2_executable beside the test")
+    panic!("no {FIXTURES_FROM_CRATE} beside the test")
 }
 
 fn bazel() -> bool {
@@ -2928,7 +2931,7 @@ fn rust_free_vesper_build_matches_rust() {
     report_cli_comparisons(FIXTURES.len());
 }
 
-/// Single source files under tests/stage2_executable/single that the Stage 2
+/// Single source files under tests/fixtures/stage2_executable/single that the Stage 2
 /// `vesper build` builds, and whether their exit status is defined
 /// (a Unit `main` leaves the return register as it is, so only its object is
 /// compared).
