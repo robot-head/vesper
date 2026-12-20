@@ -54,7 +54,9 @@ use self::wit::{
     token,
 };
 use self::wit_emit::plan;
-use self::wit_types::{declaration_order, lookup, resource_type};
+use self::wit_host::function_name;
+use self::wit_messages::{NAME, reject, syntax_error};
+use self::wit_types::{declaration_order, lookup, raw, resource_type, text};
 
 const MAX_FLAGS: u64 = 32;
 const MAX_TYPE_DEPTH: u64 = 100;
@@ -70,8 +72,8 @@ const OWN: Str = "own";
 const BORROW: Str = "borrow";
 const RESULT: Str = "result";
 
-fn canonical(in b: Slice[u8], inout word: Cursor) -> u8 {
-    while word.pos < word.end {
+fn canonical(in b: Slice[u8], inout word.{pos}: Cursor, end: u64) -> u8 {
+    while word.pos < end {
         let ch = b.try_get(word.pos).unwrap_or(0);
         word.pos = word.pos +% 1;
         if ch != DASH {
@@ -89,8 +91,8 @@ fn equivalent(in b: Slice[u8], first: Cursor, second: Cursor) -> bool {
     let mut x = first;
     let mut y = second;
     while x.pos < x.end && y.pos < y.end {
-        let left = canonical(in b, inout x);
-        let right = canonical(in b, inout y);
+        let left = canonical(in b, inout x, first.end);
+        let right = canonical(in b, inout y, second.end);
         if left != right {
             return false;
         }
@@ -163,14 +165,22 @@ fn read_type(
     owner: u64,
     in borrowed: Slice[bool],
     depth: u64,
+    inout message: ChunkSeq[u8],
 ) -> bool eff [Fail[u64]] {
-    check(depth < MAX_TYPE_DEPTH);
+    if depth >= MAX_TYPE_DEPTH {
+        reject(inout message, in "type nesting too deep");
+    }
+    if c.pos == c.end {
+        syntax_error(in b, in doc, c, in "a type", inout message);
+    }
     let t = token(in doc, c);
     if eat(in doc, inout c, IDENT) {
         let target = lookup(in b, in doc, owner, t.text);
         return borrowed.try_get(target).unwrap_or(false);
     }
-    expect(in doc, inout c, KEYWORD);
+    if !eat(in doc, inout c, KEYWORD) {
+        syntax_error(in b, in doc, c, in "a type", inout message);
+    }
     let word = t.text;
     if contains(in PRIMITIVES, in b[word.pos..word.end]) {
         return false;
@@ -178,8 +188,23 @@ fn read_type(
     let borrow = named(in b, word, in BORROW);
     if borrow || named(in b, word, in OWN) {
         expect(in doc, inout c, OPEN);
-        let id = lookup(in b, in doc, owner, ident(in doc, inout c));
-        let _ = resource_type(in b, in doc, id);
+        if c.pos == c.end || token(in doc, c).kind != IDENT {
+            syntax_error(in b, in doc, c, in NAME, inout message);
+        }
+        let name = ident(in doc, inout c);
+        let id = lookup(in b, in doc, owner, name);
+        let valid = handle Fail[u64] in {
+            let _ = resource_type(in b, in doc, id);
+            true
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        if !valid {
+            text(inout message, in "type `");
+            raw(in b, name, inout message);
+            reject(inout message, in "` used in a handle must be a resource");
+        }
         expect(in doc, inout c, CLOSE);
         return borrow;
     }
@@ -191,9 +216,12 @@ fn read_type(
     }
     let nested = depth +% 1;
     if named(in b, word, in TUPLE) {
+        if token(in doc, c).kind == CLOSE {
+            reject(inout message, in "empty tuple");
+        }
         let mut found = false;
         loop {
-            if read_type(in b, in doc, inout c, owner, in borrowed, nested) {
+            if read_type(in b, in doc, inout c, owner, in borrowed, nested, inout message) {
                 found = true;
             }
             if !eat(in doc, inout c, COMMA) || token(in doc, c).kind == CLOSE {
@@ -210,19 +238,26 @@ fn read_type(
     let omitted = result && eat(in doc, inout c, UNDERSCORE);
     if map {
         let key = token(in doc, c);
-        check(key.kind == KEYWORD && contains(in MAP_KEYS, in b[key.text.pos..key.text.end]));
+        if key.kind != KEYWORD || !contains(in MAP_KEYS, in b[key.text.pos..key.text.end]) {
+            reject(
+                inout message,
+                in "invalid map key type: map keys must be bool, u8, u16, u32, u64, s8, s16, s32, s64, char, or string"
+            );
+        }
         c.pos = c.pos +% 1;
     } else if !omitted {
-        found = read_type(in b, in doc, inout c, owner, in borrowed, nested);
+        found = read_type(in b, in doc, inout c, owner, in borrowed, nested, inout message);
     }
     if map || omitted || (result && token(in doc, c).kind == COMMA) {
         expect(in doc, inout c, COMMA);
-        if read_type(in b, in doc, inout c, owner, in borrowed, nested) {
+        if read_type(in b, in doc, inout c, owner, in borrowed, nested, inout message) {
             found = true;
         }
     } else if list && eat(in doc, inout c, COMMA) {
         let size = token(in doc, c).text;
-        expect(in doc, inout c, NUMBER);
+        if !eat(in doc, inout c, NUMBER) {
+            syntax_error(in b, in doc, c, in "fixed-length", inout message);
+        }
         let mut value: u64 = 0;
         for i in size.pos..size.end {
             value = value *% RADIX +% widen_u64(b.try_get(i).unwrap_or(ZERO) -% ZERO);
@@ -245,13 +280,37 @@ fn fields(
     m: Member,
     params: bool,
     in borrowed: Slice[bool],
+    inout message: ChunkSeq[u8],
 ) -> Fields eff [Fail[u64]] {
     let mut names = ChunkSeq::new[Cursor]();
     let mut found = false;
     while body.pos < body.end && (!params || token(in doc, body).kind != RPAREN) {
+        if token(in doc, body).kind != IDENT {
+            syntax_error(in b, in doc, body, in NAME, inout message);
+        }
         let name = ident(in doc, inout body);
         for other in names.as_slice() {
-            check(!equivalent(in b, name, other));
+            if equivalent(in b, name, other) {
+                if params {
+                    text(inout message, in "param `");
+                    raw(in b, name, inout message);
+                    reject(inout message, in "` is defined more than once");
+                }
+                if m.kind == RECORD {
+                    text(inout message, in "duplicate field `");
+                    raw(in b, name, inout message);
+                } else {
+                    let label = if m.extension == FLAGS { "flag" } else { "case" };
+                    text(inout message, in label);
+                    text(inout message, in " `");
+                    raw(in b, name, inout message);
+                    text(inout message, in "` conflicts with previous ");
+                    text(inout message, in label);
+                    text(inout message, in " `");
+                    raw(in b, other, inout message);
+                }
+                reject(inout message, in "`");
+            }
         }
         if names.len() >= MAX_ITEMS {
             return Fail::raise(TOO_LARGE);
@@ -259,11 +318,11 @@ fn fields(
         names.push(name);
         if params || m.kind == RECORD {
             expect(in doc, inout body, COLON);
-            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0) {
+            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0, inout message) {
                 found = true;
             }
         } else if m.kind == VARIANT && eat(in doc, inout body, LPAREN) {
-            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0) {
+            if read_type(in b, in doc, inout body, m.owner, in borrowed, 0, inout message) {
                 found = true;
             }
             expect(in doc, inout body, RPAREN);
@@ -275,20 +334,35 @@ fn fields(
     Fields { count: names.len(), borrowed: found }
 }
 
-fn signature(in b: Slice[u8], in doc: Document, m: Member, in borrowed: Slice[bool])
-    eff [Fail[u64]] {
+fn signature(
+    in b: Slice[u8],
+    in doc: Document,
+    m: Member,
+    in borrowed: Slice[bool],
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
     if m.extension == INLINE {
         return;
     }
     let mut c = m.body;
-    expect(in doc, inout c, LPAREN);
-    let args = fields(in b, in doc, inout c, m, true, in borrowed);
+    if !eat(in doc, inout c, LPAREN) {
+        syntax_error(in b, in doc, c, in "'('", inout message);
+    }
+    let args = fields(in b, in doc, inout c, m, true, in borrowed, inout message);
+    if c.pos == c.end {
+        syntax_error(in b, in doc, c, in NAME, inout message);
+    }
     expect(in doc, inout c, RPAREN);
     let returns = c.pos != c.end;
     if m.extension == GETTER {
-        check(args.count == 0 && returns);
-    } else if m.extension == SETTER {
-        check(args.count == 1);
+        if args.count != 0 {
+            reject(inout message, in "getters cannot have parameters");
+        }
+        if !returns {
+            reject(inout message, in "getters must return a value");
+        }
+    } else if m.extension == SETTER && args.count != 1 {
+        reject(inout message, in "setters must have exactly one parameter");
     }
     if !returns {
         return;
@@ -297,23 +371,50 @@ fn signature(in b: Slice[u8], in doc: Document, m: Member, in borrowed: Slice[bo
     expect(in doc, inout c, CLOSE);
     if m.extension == SETTER || m.kind == CONSTRUCTOR {
         let mut args = c;
-        check(named(in b, token(in doc, args).text, in RESULT));
-        expect(in doc, inout args, KEYWORD);
-        expect(in doc, inout args, OPEN);
+        let result = named(in b, token(in doc, args).text, in RESULT)
+            && eat(in doc, inout args, KEYWORD);
         if m.extension == SETTER {
-            expect(in doc, inout args, UNDERSCORE);
-            expect(in doc, inout args, COMMA);
+            if !result
+                || (args.pos != args.end
+                    && (!eat(in doc, inout args, OPEN)
+                        || !eat(in doc, inout args, UNDERSCORE)
+                        || !eat(in doc, inout args, COMMA)))
+            {
+                reject(
+                    inout message,
+                    in "if a setter return type is declared it must be a `result` with no `ok` type"
+                );
+            }
         } else {
-            check(same(in b, ident(in doc, inout args), m.prefix));
+            if !result {
+                reject(
+                    inout message,
+                    in "if a constructor return type is declared it must be a `result`"
+                );
+            }
+            if !eat(in doc, inout args, OPEN)
+                || token(in doc, args).kind != IDENT
+                || !same(in b, ident(in doc, inout args), m.prefix)
+            {
+                reject(inout message, in "the `ok` type must be the resource being constructed");
+            }
         }
     }
-    check(!read_type(in b, in doc, inout c, m.owner, in borrowed, 0));
+    if read_type(in b, in doc, inout c, m.owner, in borrowed, 0, inout message) {
+        text(inout message, in "function `");
+        function_name(in b, m, inout message);
+        reject(
+            inout message,
+            in "` returns a type which contains a `borrow<T>` which is not supported"
+        );
+    }
     check(c.pos == c.end);
 }
 
-pub fn validate(in b: Slice[u8], in doc: Document) eff [Fail[u64]] {
+pub fn validate(in b: Slice[u8], in doc: Document, inout message: ChunkSeq[u8]) eff [Fail[u64]] {
     let mut members = ChunkSeq::new[u64]();
-    let mut borrowed = ChunkSeq::new[bool]();
+    let mut borrowed = ChunkSeq::with_capacity[bool](doc.items.len());
+    borrowed.resize(doc.items.len(), false);
     for i in 0..doc.items.len() {
         let m = item(in doc, i);
         if m.kind == USE || m.kind == DEPENDENCY {
@@ -323,22 +424,44 @@ pub fn validate(in b: Slice[u8], in doc: Document) eff [Fail[u64]] {
         } else if (m.kind >= RECORD && m.kind <= VARIANT) || m.kind == ALIAS {
             members.push(i);
         }
-        borrowed.push(false);
     }
     let order = declaration_order(in b, in doc, in members.as_slice());
     for id in order.as_slice() {
         let m = item(in doc, id);
         let mut body = m.body;
         if m.kind == ALIAS && m.extension != FLAGS {
-            let found = read_type(in b, in doc, inout body, m.owner, in borrowed.as_slice(), 0);
+            let found = read_type(
+                in b,
+                in doc,
+                inout body,
+                m.owner,
+                in borrowed.as_slice(),
+                0,
+                inout message
+            );
             borrowed.try_set(id, found);
         } else {
-            let info = fields(in b, in doc, inout body, m, false, in borrowed.as_slice());
-            if m.kind == ENUM || m.kind == VARIANT {
-                check(info.count > 0);
+            let info = fields(
+                in b,
+                in doc,
+                inout body,
+                m,
+                false,
+                in borrowed.as_slice(),
+                inout message
+            );
+            if info.count == 0 && (m.kind == ENUM || m.kind == VARIANT) {
+                reject(
+                    inout message,
+                    in if m.kind == ENUM {
+                        "empty enum"
+                    } else {
+                        "empty variant"
+                    }
+                );
             }
-            if m.extension == FLAGS {
-                check(info.count <= MAX_FLAGS);
+            if m.extension == FLAGS && info.count > MAX_FLAGS {
+                reject(inout message, in "cannot have more than 32 flags");
             }
             borrowed.try_set(id, info.borrowed);
         }
@@ -352,7 +475,7 @@ pub fn validate(in b: Slice[u8], in doc: Document) eff [Fail[u64]] {
             let m = item(in doc, i);
             exports = exports || m.kind == EXPORT || m.extension == INLINE_EXPORT;
             if m.kind == FUNCTION || method(m) || m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
-                signature(in b, in doc, m, in borrowed.as_slice());
+                signature(in b, in doc, m, in borrowed.as_slice(), inout message);
             }
         }
         // Preparing the selected world checks its own dependency graph.
