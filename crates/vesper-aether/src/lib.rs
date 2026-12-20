@@ -39,11 +39,14 @@ mod rng_binding;
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/entropy_binding.rs"]
 mod entropy_binding;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/artifact_binding.rs"]
 mod artifact_binding;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "port/artifact.rs"]
+mod artifact_port;
 #[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 #[path = "port/types.rs"]
 mod port_types;
@@ -556,20 +559,17 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use artifact_port::read_artifact as read_page;
 #[cfg(all(
     any(unix, windows),
-    not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
+    not(all(target_os = "linux", target_arch = "x86_64"))
 ))]
 use rust_read_page as read_page;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
-use snapshot_port::read_artifact as read_page;
 
 #[cfg(all(
     any(unix, windows),
-    any(
-        test,
-        not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
-    )
+    any(test, not(all(target_os = "linux", target_arch = "x86_64")))
 ))]
 fn rust_read_page(
     store: &Store,
@@ -628,10 +628,7 @@ fn rust_read_page(
 }
 #[cfg(all(
     any(unix, windows),
-    any(
-        test,
-        not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
-    )
+    any(test, not(all(target_os = "linux", target_arch = "x86_64")))
 ))]
 fn safe_metadata(metadata: &std::fs::Metadata) -> bool {
     if !metadata.is_file()
