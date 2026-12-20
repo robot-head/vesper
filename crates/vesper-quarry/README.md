@@ -331,6 +331,15 @@ Records (`wal::LogRecord`): `PageImage` (full page before its first change
 after a checkpoint, or a new page), `Insert`, `Update` (before and after slot
 images), `Compensation` (redo-only, with `undo_next`), `Commit`, `End`.
 
+`packages/vesper-quarry-wal` (`@vesper/quarry-wal`) is the log in Vesper over
+`@vesper/quarry-device`: the records and their codec, `scan`, and `Wal` with
+`reserve`, `release`, `append`, `flush`, `flush_to` and `truncate`, plus the
+`DbError` type of the store. `tests/vesper_wal.rs` runs generated scripts of
+appends of every record kind, flushes, truncations, reservations, scans and
+resumes, edits of the log file (torn tails, damaged frames and headers) and
+headers with exhausted generation or LSN counters on both and requires equal
+results, counters, scans and file bytes.
+
 ### Protocol
 
 - **Steal / no-force.** Changes go to an exclusive pin's staged page; the
