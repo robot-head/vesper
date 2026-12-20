@@ -1055,16 +1055,27 @@ fn world_includes_share_declarations_across_expanded_worlds() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wit_reader_enforces_its_source_and_depth_limits() {
-    let nested = format!(
-        "package a:b; world w {{ export f: func(x: {}u8{}); }}",
-        "option<".repeat(64),
-        ">".repeat(64)
-    );
+    const TYPE_DEPTH: usize = 100;
+    let nested = |depth| {
+        format!(
+            "package a:b; world w {{ export f: func(x: {}u8{}); }}",
+            "option<".repeat(depth),
+            ">".repeat(depth)
+        )
+    };
+    for depth in [64, TYPE_DEPTH - 1] {
+        let source = nested(depth);
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    let too_deep = nested(TYPE_DEPTH);
+    let error = generate(&too_deep, None).unwrap_err();
+    assert!(matches!(error, WitGenError::Parse(_)));
+    compare_diagnostic(&too_deep, "", Some(&error));
     let at_limit = "package a:b; world w {}";
     let source = at_limit.to_owned() + &" ".repeat(MAX_WIT_BYTES - at_limit.len());
     compare_port(&source, "", &generate(&source, None).unwrap());
     for emit in [wit_vesper, wit_rust] {
-        assert_eq!(emit(nested.as_bytes(), ""), Err(WIT_TOO_LARGE));
+        assert_eq!(emit(too_deep.as_bytes(), ""), Err(WIT_PARSE));
         assert_eq!(emit(b"package a:b; world w {} // \xff", ""), Err(WIT_PARSE));
         assert_eq!(emit(b"package a:b; world w {} /*", ""), Err(WIT_PARSE));
     }

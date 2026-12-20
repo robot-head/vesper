@@ -49,7 +49,7 @@ use self::wit::{
     type_name,
     type_reference,
 };
-use self::wit_check::{LIST, MAP};
+use self::wit_check::{LIST, MAP, MAX_TYPE_DEPTH};
 use self::wit_messages::reject;
 
 pub const COPY: u8 = 0;
@@ -60,7 +60,7 @@ pub const UNDEFINED: u8 = 4;
 pub const TYPE_SPACE: u64 = NONE;
 pub const EXPORT_SPACE: u64 = NONE -% 1;
 const MODULE_SPACE: u64 = EXPORT_SPACE -% 1;
-const MAX_DEPTH: u64 = 64;
+const MAX_DEPENDENCY_DEPTH: u64 = 64;
 const CASE_OFFSET: u8 = LOWER_A -% UPPER_A;
 const KEYWORDS: Str = "as async await box break const continue crate do dyn else enum extern false final fn for gen if impl in let loop macro match mod move mut override priv pub ref return self static struct super trait true try type typeof unsafe unsized use virtual where while yield";
 const VESPER_KEYWORDS: Str = "copy eff effect handle inout linear model out resume sink state with";
@@ -514,7 +514,7 @@ fn expose(
     if seen.try_get(id).unwrap_or(true) {
         return;
     }
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPENDENCY_DEPTH {
         Fail::raise(TOO_LARGE);
     }
     seen.try_set(id, true);
@@ -672,6 +672,13 @@ pub fn unsupported_type(in b: Slice[u8], name: Cursor) -> bool {
         || named(in b, name, in "future")
 }
 
+// A nested tuple, option or result increases syntax depth. An alias
+// expands another declaration without introducing a type constructor.
+copy struct TypeDepth {
+    nesting: u64,
+    aliases: u64,
+}
+
 fn type_arg(
     in b: Slice[u8],
     in doc: Document,
@@ -679,11 +686,14 @@ fn type_arg(
     in modes: Slice[u8],
     inout c: Cursor,
     inout dst: ChunkSeq[u8],
-    depth: u64,
+    depth: TypeDepth,
     target: u8,
     at: u64,
 ) -> u8 eff [Fail[u64]] {
-    if depth >= MAX_DEPTH || dst.len() > MAX_OUTPUT {
+    if depth.nesting >= MAX_TYPE_DEPTH
+        || depth.aliases >= MAX_DEPENDENCY_DEPTH
+        || dst.len() > MAX_OUTPUT
+    {
         return Fail::raise(TOO_LARGE);
     }
     let local = token(in doc, c).kind == IDENT;
@@ -765,7 +775,7 @@ fn type_arg(
                         in modes,
                         inout c,
                         inout dst,
-                        depth +% 1,
+                        TypeDepth { nesting: depth.nesting +% 1, aliases: depth.aliases },
                         target,
                         at,
                     );
@@ -808,7 +818,7 @@ fn named_type(
     name: Cursor,
     target: u8,
     at: u64,
-    depth: u64,
+    depth: TypeDepth,
     inout dst: ChunkSeq[u8],
 ) -> u8 eff [Fail[u64]] {
     let id = lookup(in b, in doc, owner, name);
@@ -826,7 +836,7 @@ fn named_type(
             in modes,
             inout c,
             inout dst,
-            depth +% 1,
+            TypeDepth { nesting: depth.nesting, aliases: depth.aliases +% 1 },
             target,
             at,
         );
@@ -845,7 +855,17 @@ pub fn value_type(
     inout c: Cursor,
     inout dst: ChunkSeq[u8],
 ) -> u8 eff [Fail[u64]] {
-    type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, VESPER, owner)
+    type_arg(
+        in b,
+        in doc,
+        owner,
+        in modes,
+        inout c,
+        inout dst,
+        TypeDepth { nesting: 0, aliases: 0 },
+        VESPER,
+        owner
+    )
 }
 
 pub fn rust_type(
@@ -857,7 +877,17 @@ pub fn rust_type(
     target: u8,
     inout dst: ChunkSeq[u8],
 ) eff [Fail[u64]] {
-    let mode = type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, target, owner);
+    let mode = type_arg(
+        in b,
+        in doc,
+        owner,
+        in modes,
+        inout c,
+        inout dst,
+        TypeDepth { nesting: 0, aliases: 0 },
+        target,
+        owner
+    );
     check(mode != UNDEFINED);
 }
 
