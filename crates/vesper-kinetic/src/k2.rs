@@ -139,7 +139,7 @@ fn assert_same_tiles(
 #[test]
 fn tiles_agree_with_rust() {
     for seed in 1..=SEEDS {
-        let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         for n in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 100] {
             let bodies = raw_bodies(&mut rng, n);
             let rust = TiledBodies::from_bodies(&bodies);
@@ -247,7 +247,7 @@ fn same_error(rust: &RustRollbackError, vesper: &RollbackError) {
 #[test]
 fn ring_agrees_with_rust() {
     for seed in 1..=SEEDS {
-        let mut rng = Rng(seed * 0x2545_f491_4f6c_dd1d);
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let n = 1 + rng.below(40) as usize;
         let capacity = 1 + rng.below(4);
         let mut w = world(&mut rng, n);
