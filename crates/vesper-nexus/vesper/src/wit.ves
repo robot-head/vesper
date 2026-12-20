@@ -3,7 +3,9 @@
 use self::binary::{Cursor, MAX_BINARY, named};
 use self::module::same;
 use self::wit_check::{alias_body, validate as validate_package};
-use self::wit_messages::{NAME, reject, selector_error, selector_prefix, syntax_error, write_scalar};
+use self::wit_messages::{
+    NAME, reject, selector_error, selector_prefix, syntax_error, write_number, write_scalar
+};
 use self::wit_types::{raw, text};
 
 pub const TOO_LARGE: u64 = 1;
@@ -331,6 +333,13 @@ const UPPER_F: u8 = 70;
 const LOWER_F: u8 = 102;
 pub const HEX: u64 = 16;
 const MAX_SCALAR: u64 = 0x10ffff;
+const MAX_ESCAPE_VALUE: u64 = 0xffffffff;
+const MAX_TWO_BYTE_SCALAR: u64 = 0x7ff;
+const MAX_THREE_BYTE_SCALAR: u64 = 0xffff;
+const TWO_BYTES: u64 = 2;
+const THREE_BYTES: u64 = 3;
+const FOUR_BYTES: u64 = 4;
+const UNEXPECTED_EOF: Str = "unexpected end of file";
 const FIRST_SURROGATE: u64 = 0xd800;
 const LAST_SURROGATE: u64 = 0xdfff;
 
@@ -346,41 +355,117 @@ fn hex_digit(x: u8) -> u64 {
     }
 }
 
+fn invalid_character(
+    in b: Slice[u8],
+    pos: u64,
+    in reason: Str,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    if pos == b.len() {
+        reject(inout message, in UNEXPECTED_EOF);
+    }
+    text(inout message, in reason);
+    message.push(APOSTROPHE);
+    let code = b.try_get(pos).unwrap_or(END);
+    if code == LF || code == CR || code == TAB {
+        message.push(ESCAPE);
+        message.push(
+            if code == LF {
+                ESCAPE_LF
+            } else if code == CR {
+                ESCAPE_CR
+            } else {
+                ESCAPE_TAB
+            }
+        );
+    } else if let Option::Some(source) = String::from_utf8(in b) {
+        if let Option::Some(pair) = source.next_char(pos) {
+            let (_, next) = pair;
+            if code == ESCAPE || code == APOSTROPHE {
+                message.push(ESCAPE);
+            }
+            message.extend(in b[pos..next]);
+        }
+    }
+    message.push(APOSTROPHE);
+    Fail::raise(PARSE);
+}
+
+fn required_hex(in b: Slice[u8], pos: u64, inout message: ChunkSeq[u8]) -> u64 eff [Fail[u64]] {
+    let value = hex_digit(b.try_get(pos).unwrap_or(END));
+    if value == NONE {
+        invalid_character(in b, pos, in "invalid hex digit ", inout message);
+    }
+    value
+}
+
 // A Unicode escape names one scalar. Check the bound at each digit so
 // arbitrarily long runs of leading zeroes cannot wrap an invalid value.
-fn unicode_escape(in b: Slice[u8], inout pos: u64) eff [Fail[u64]] {
-    check(b.try_get(pos).unwrap_or(END) == LBRACE);
+fn unicode_escape(
+    in b: Slice[u8],
+    inout pos: u64,
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
+    if b.try_get(pos).unwrap_or(END) != LBRACE {
+        if pos == b.len() {
+            reject(inout message, in UNEXPECTED_EOF);
+        }
+        reject(inout message, in "expected character '{'");
+    }
     pos = pos +% 1;
-    let mut value = hex_digit(b.try_get(pos).unwrap_or(END));
-    check(value != NONE);
+    let mut value = required_hex(in b, pos, inout message);
     pos = pos +% 1;
     loop {
         let x = b.try_get(pos).unwrap_or(END);
-        if x == RBRACE {
-            check(b.try_get(pos -% 1).unwrap_or(END) != UNDERSCORE);
-            pos = pos +% 1;
+        if pos == b.len() {
+            reject(inout message, in UNEXPECTED_EOF);
+        }
+        if x != UNDERSCORE && hex_digit(x) == NONE {
+            if b.try_get(pos -% 1).unwrap_or(END) == UNDERSCORE {
+                reject(inout message, in "trailing underscore in number");
+            }
             break;
         }
         if x != UNDERSCORE {
-            let d = hex_digit(x);
-            check(d != NONE);
-            value = value *% HEX +% d;
-            check(value <= MAX_SCALAR);
+            value = value *% HEX +% hex_digit(x);
+            if value > MAX_ESCAPE_VALUE {
+                reject(inout message, in "number is too big to fit in a u32");
+            }
         }
         pos = pos +% 1;
     }
-    check(value < FIRST_SURROGATE || value > LAST_SURROGATE);
+    if value > MAX_SCALAR || (value >= FIRST_SURROGATE && value <= LAST_SURROGATE) {
+        text(inout message, in "invalid unicode value 0x");
+        write_number(value, HEX, inout message);
+        return Fail::raise(PARSE);
+    }
+    if b.try_get(pos).unwrap_or(END) != RBRACE {
+        reject(inout message, in "expected character '}'");
+    }
+    pos = pos +% 1;
+    if value <= widen_u64(DELETE) {
+        1
+    } else if value <= MAX_TWO_BYTE_SCALAR {
+        TWO_BYTES
+    } else if value <= MAX_THREE_BYTE_SCALAR {
+        THREE_BYTES
+    } else {
+        FOUR_BYTES
+    }
 }
 
 // Adjacent two-digit escapes can jointly encode a multibyte character.
 // Raw text and the other escapes already begin and end at scalar boundaries.
-fn escaped_bytes(in b: Slice[u8], inout pos: u64) -> ChunkSeq[u8] eff [Fail[u64]] {
+fn escaped_bytes(
+    in b: Slice[u8],
+    inout pos: u64,
+    inout message: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Fail[u64]] {
     let mut bytes = ChunkSeq::new[u8]();
     loop {
         let hi = hex_digit(b.try_get(pos).unwrap_or(END));
         pos = pos +% 1;
-        let lo = hex_digit(b.try_get(pos).unwrap_or(END));
-        check(hi != NONE && lo != NONE);
+        let lo = required_hex(in b, pos, inout message);
         bytes.push(wrapping_u8(hi *% HEX +% lo));
         pos = pos +% 1;
         if b.try_get(pos).unwrap_or(END) != ESCAPE
@@ -393,24 +478,102 @@ fn escaped_bytes(in b: Slice[u8], inout pos: u64) -> ChunkSeq[u8] eff [Fail[u64]
     bytes
 }
 
+const UTF8_PAIR: u8 = 0xc2;
+const UTF8_TRIPLE: u8 = 0xe0;
+const UTF8_SURROGATE: u8 = 0xed;
+const UTF8_QUAD: u8 = 0xf0;
+const UTF8_LAST: u8 = 0xf4;
+const CONTINUATION: u8 = 0x80;
+const CONTINUATION_END: u8 = 0xbf;
+const UTF8_PLANE_BOUNDARY: u8 = 0x90;
+const UTF8_SURROGATE_BOUNDARY: u8 = 0xa0;
+
+// Only visited for a run rejected by String::from_utf8. The diagnostic
+// counts bytes before the invalid sequence in the decoded literal.
+fn invalid_bytes(
+    in bytes: Slice[u8],
+    offset: u64,
+    final_run: bool,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut pos: u64 = 0;
+    while pos < bytes.len() {
+        let lead = bytes.try_get(pos).unwrap_or(END);
+        if widen_u32(lead) <= DELETE {
+            pos = pos +% 1;
+            continue;
+        }
+        let mut count: u64 = 1;
+        let mut incomplete = false;
+        if lead >= UTF8_PAIR && lead <= UTF8_LAST {
+            let width = if lead >= UTF8_QUAD {
+                FOUR_BYTES
+            } else if lead >= UTF8_TRIPLE {
+                THREE_BYTES
+            } else {
+                TWO_BYTES
+            };
+            while count < width {
+                if pos +% count == bytes.len() {
+                    incomplete = final_run;
+                    break;
+                }
+                let x = bytes.try_get(pos +% count).unwrap_or(END);
+                if x < CONTINUATION || x > CONTINUATION_END {
+                    break;
+                }
+                if count == 1
+                    && ((lead == UTF8_TRIPLE && x < UTF8_SURROGATE_BOUNDARY)
+                        || (lead == UTF8_SURROGATE && x >= UTF8_SURROGATE_BOUNDARY)
+                        || (lead == UTF8_QUAD && x < UTF8_PLANE_BOUNDARY)
+                        || (lead == UTF8_LAST && x >= UTF8_PLANE_BOUNDARY))
+                {
+                    break;
+                }
+                count = count +% 1;
+            }
+            if count == width {
+                pos = pos +% width;
+                continue;
+            }
+        }
+        text(inout message, in "invalid UTF-8: ");
+        if incomplete {
+            text(inout message, in "incomplete utf-8 byte sequence");
+        } else {
+            text(inout message, in "invalid utf-8 sequence of ");
+            write_number(count, RADIX, inout message);
+            text(inout message, in " bytes");
+        }
+        text(inout message, in " from index ");
+        write_number(offset +% pos, RADIX, inout message);
+        break;
+    }
+    Fail::raise(PARSE);
+}
+
 // The binding model uses WIT names, not external IDs. Validate the
 // literal without storing its decoded text or treating it as WIT tokens.
-fn string_literal(in b: Slice[u8], inout pos: u64) eff [Fail[u64]] {
+fn string_literal(in b: Slice[u8], inout pos: u64, inout message: ChunkSeq[u8]) eff [Fail[u64]] {
+    let mut decoded: u64 = 0;
     pos = pos +% 1;
     loop {
         let x = b.try_get(pos).unwrap_or(END);
-        check(x >= SPACE);
+        if x < SPACE {
+            invalid_character(in b, pos, in "invalid string character ", inout message);
+        }
         pos = pos +% 1;
         if x == QUOTE {
             return;
         }
         if x != ESCAPE {
+            decoded = decoded +% 1;
             continue;
         }
         let code = b.try_get(pos).unwrap_or(END);
         if code == ESCAPE_UNICODE {
             pos = pos +% 1;
-            unicode_escape(in b, inout pos);
+            decoded = decoded +% unicode_escape(in b, inout pos, inout message);
         } else if code == QUOTE
             || code == ESCAPE
             || code == APOSTROPHE
@@ -419,11 +582,21 @@ fn string_literal(in b: Slice[u8], inout pos: u64) eff [Fail[u64]] {
             || code == ESCAPE_CR
         {
             pos = pos +% 1;
+            decoded = decoded +% 1;
         } else {
-            let bytes = escaped_bytes(in b, inout pos);
-            if let Option::None = String::from_utf8(in bytes.as_slice()) {
-                Fail::raise(PARSE);
+            if hex_digit(code) == NONE {
+                invalid_character(in b, pos, in "invalid string escape ", inout message);
             }
+            let bytes = escaped_bytes(in b, inout pos, inout message);
+            if let Option::None = String::from_utf8(in bytes.as_slice()) {
+                invalid_bytes(
+                    in bytes.as_slice(),
+                    decoded,
+                    b.try_get(pos).unwrap_or(END) == QUOTE,
+                    inout message
+                );
+            }
+            decoded = decoded +% bytes.len();
         }
     }
 }
@@ -473,7 +646,7 @@ fn lex(
             }
             Fail::raise(PARSE);
         } else if first == QUOTE {
-            string_literal(in b, inout pos);
+            string_literal(in b, inout pos, inout message);
         } else if first == PERCENT || letter(first) {
             if first == PERCENT {
                 pos = pos +% 1;
@@ -1520,7 +1693,9 @@ fn attributes(
             syntax_error(in b, in doc, c, in "'('", inout message);
         }
         if named(in b, name, in "external-id") {
-            expect(in doc, inout c, QUOTE);
+            if !eat(in doc, inout c, QUOTE) {
+                syntax_error(in b, in doc, c, in "a string literal", inout message);
+            }
             expect(in doc, inout c, RPAREN);
             external_ids = external_ids +% 1;
             continue;

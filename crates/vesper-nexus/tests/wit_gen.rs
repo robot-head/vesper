@@ -27,7 +27,10 @@ fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
     let expected = match failure {
         None => 0,
         Some(WitGenError::TooLarge { .. }) => WIT_TOO_LARGE,
-        Some(WitGenError::Parse(_)) => WIT_PARSE,
+        Some(WitGenError::Parse(detail)) => {
+            assert_eq!(d.message().as_slice(), detail.as_bytes(), "{world}: {wit}");
+            WIT_PARSE
+        }
         Some(WitGenError::World(detail)) => {
             assert_eq!(d.message().as_slice(), detail.as_bytes(), "{world}: {wit}");
             WIT_WORLD
@@ -161,17 +164,6 @@ fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
         let error = generate(&source, None).unwrap_err();
         assert!(matches!(error, WitGenError::Parse(_)), "{ch:?}");
         compare_diagnostic(&source, "", Some(&error));
-        let WitGenError::Parse(detail) = error else {
-            unreachable!()
-        };
-        assert_eq!(
-            wit_diagnostic(source.as_bytes(), "")
-                .as_ref()
-                .message()
-                .as_slice(),
-            detail.as_bytes(),
-            "{ch:?}"
-        );
         let error = generate(SOURCE, Some(&selector)).unwrap_err();
         assert!(matches!(error, WitGenError::World(_)), "{ch:?}");
         compare_diagnostic(SOURCE, &selector, Some(&error));
@@ -393,13 +385,7 @@ fn check_wit_sources(
                     accepted += 1;
                     continue;
                 }
-                Err(WitGenError::Parse(detail)) => {
-                    let diagnostic = wit_diagnostic(source.as_bytes(), selector);
-                    assert_eq!(
-                        diagnostic.as_ref().message().as_slice(),
-                        detail.as_bytes(),
-                        "{path:?} {selector:?}"
-                    );
+                Err(WitGenError::Parse(_)) => {
                     parse += 1;
                     WIT_PARSE
                 }
@@ -472,6 +458,17 @@ fn wit_external_ids_validate_strings_and_reject_duplicate_function_metadata() {
         r#"@external-id("\q")"#,
         r#"@external-id("\fe")"#,
         r#"@external-id("\c3x\a9")"#,
+        r#"@external-id("x\c3\a9\fe")"#,
+        r#"@external-id("\u{1f980}\e2\82")"#,
+        r#"@external-id("\e2\82x")"#,
+        r#"@external-id("\e0\9f\80")"#,
+        r#"@external-id("\ed\a0\80")"#,
+        r#"@external-id("\f0\8f\80\80")"#,
+        r#"@external-id("\f4\90\80\80")"#,
+        r#"@external-id("\f0\9f\a6x")"#,
+        r#"@external-id("\u0041")"#,
+        r#"@external-id("\u{41g}")"#,
+        r#"@external-id("\0g")"#,
         r#"@external-id("\u{}")"#,
         r#"@external-id("\u{01_}")"#,
         r#"@external-id("\u{d800}")"#,
