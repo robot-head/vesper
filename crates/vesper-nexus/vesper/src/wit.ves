@@ -1352,8 +1352,10 @@ fn write_name(in b: Slice[u8], p: PackageName, name: Cursor, inout dst: ChunkSeq
     dst.extend(in b[p.ns.pos..p.ns.end]);
     dst.push(COLON);
     dst.extend(in b[p.name.pos..p.name.end]);
-    dst.push(SLASH);
-    dst.extend(in b[name.pos..name.end]);
+    if name.pos < name.end {
+        dst.push(SLASH);
+        dst.extend(in b[name.pos..name.end]);
+    }
     if p.version.pos < p.version.end {
         dst.push(AT);
         dst.extend(in b[p.version.pos..p.version.end]);
@@ -1487,10 +1489,11 @@ fn select_package(
     in b: Slice[u8],
     in doc: Document,
     in spec: Slice[u8],
-    p: PackageName
+    p: PackageName,
+    inout message: ChunkSeq[u8],
 ) -> u64 eff [Fail[u64]] {
     let mut fallback = NONE;
-    let mut ambiguous = false;
+    let mut second = NONE;
     for i in 0..doc.packages.len() {
         let candidate = package_name(in doc, i);
         if same_text(in b, candidate.ns, in spec, p.ns)
@@ -1499,30 +1502,112 @@ fn select_package(
             if same_text(in b, candidate.version, in spec, p.version) {
                 return i;
             }
-            ambiguous = fallback != NONE;
-            fallback = i;
+            // Resolver package keys sort by semantic version.
+            if fallback == NONE
+                || released(in b, candidate.release, package_name(in doc, fallback).release)
+            {
+                second = fallback;
+                fallback = i;
+            } else if second == NONE
+                || released(in b, candidate.release, package_name(in doc, second).release)
+            {
+                second = i;
+            }
         }
     }
-    if ambiguous || p.version.pos != p.version.end {
-        NONE
+    if fallback == NONE || p.version.pos != p.version.end {
+        message.extend(in "unknown package `".as_bytes());
+        write_name(in spec, p, empty(), inout message);
+        message.extend(in "`".as_bytes());
+        return NONE;
+    }
+    if second != NONE {
+        let left = package_name(in doc, fallback).version;
+        let right = package_name(in doc, second).version;
+        message.extend(in "package name `".as_bytes());
+        write_name(in spec, p, empty(), inout message);
+        message.extend(in "` is available at both versions ".as_bytes());
+        message.extend(in b[left.pos..left.end]);
+        message.extend(in " and ".as_bytes());
+        message.extend(in b[right.pos..right.end]);
+        message.extend(in " but which is not specified".as_bytes());
+        return NONE;
+    }
+    fallback
+}
+
+fn world_error(
+    in b: Slice[u8],
+    in doc: Document,
+    pkg: u64,
+    in spec: Slice[u8],
+    name: Cursor,
+    multiple: bool,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let p = package_name(in doc, pkg);
+    if name.pos < name.end {
+        message.extend(in "World `".as_bytes());
+        message.extend(in spec[name.pos..name.end]);
+        message.extend(in "` not found in package `".as_bytes());
+        write_name(in b, p, empty(), inout message);
+        message.extend(in "`".as_bytes());
+    } else if multiple {
+        message.extend(in "There are multiple worlds in `".as_bytes());
+        write_name(in b, p, empty(), inout message);
+        message.extend(in "`; one must be explicitly chosen:".as_bytes());
+        for i in 0..doc.scopes.len() {
+            let s = scope(in doc, i);
+            if s.world && s.package == pkg {
+                message.extend(in "\n  ".as_bytes());
+                write_name(in b, p, s.name, inout message);
+                if message.len() > MAX_OUTPUT {
+                    message.clear();
+                    return;
+                }
+            }
+        }
     } else {
-        fallback
+        message.extend(in "The main package `".as_bytes());
+        write_name(in b, p, empty(), inout message);
+        message.extend(in "` contains no worlds".as_bytes());
     }
 }
 
 // Parse the WIT use path once and compare spans directly, including
 // escaped identifiers whose source spelling starts with a percent sign.
-fn select_world(in b: Slice[u8], in doc: Document, in world: Str) -> u64 eff [Fail[u64]] {
+fn select_world(
+    in b: Slice[u8],
+    in doc: Document,
+    in world: Str,
+    explicit: bool,
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
     let spec = world.as_bytes();
     let mut pkg = ROOT_PACKAGE;
     let mut name = empty();
-    if spec.len() >= 1 {
+    if explicit || spec.len() >= 1 {
         let mut reader = document(in spec, NONE);
         let mut c = Cursor { pos: 0, end: reader.tokens.len() };
+        if c.end == 0 {
+            message.extend(in "failed to parse world specifier `".as_bytes());
+            message.extend(in spec);
+            message.extend(in "`: expected an identifier or string, found eof".as_bytes());
+            return NONE;
+        }
         let path = use_path(in spec, inout reader, inout c);
         check(c.pos == c.end);
         if path.package != NONE {
-            pkg = select_package(in b, in doc, in spec, package_name(in reader, path.package));
+            pkg = select_package(
+                in b,
+                in doc,
+                in spec,
+                package_name(in reader, path.package),
+                inout message
+            );
+            if pkg == NONE {
+                return NONE;
+            }
         }
         name = path.name;
     }
@@ -1534,15 +1619,29 @@ fn select_world(in b: Slice[u8], in doc: Document, in world: Str) -> u64 eff [Fa
             && (name.pos == name.end || same_text(in b, s.name, in spec, name))
         {
             if selected != NONE {
+                world_error(in b, in doc, pkg, in spec, name, true, inout message);
                 return NONE;
             }
             selected = i;
         }
     }
+    if selected == NONE {
+        world_error(in b, in doc, pkg, in spec, name, false, inout message);
+    }
     selected
 }
 
 pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
+    let mut message = ChunkSeq::new[u8]();
+    parse_request(in b, in world, false, inout message)
+}
+
+pub fn parse_request(
+    in b: Slice[u8],
+    in world: Str,
+    explicit: bool,
+    inout message: ChunkSeq[u8]
+) -> Document eff [Fail[u64]] {
     let mut doc = document(in b, ROOT_PACKAGE);
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
     check(named(in b, keyword(in doc, inout c), in "package"));
@@ -1645,14 +1744,16 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
         }
     }
     // A bad selector is a world error only if the source package is valid.
+    let mut selection = ChunkSeq::new[u8]();
     doc.selected = handle Fail[u64] in {
-        select_world(in b, in doc, in world)
+        select_world(in b, in doc, in world, explicit, inout selection)
     } with {
         return id => id,
         raise(_, _) => NONE,
     };
     validate_package(in b, in doc);
     if doc.selected == NONE {
+        swap(inout message, inout selection);
         return Fail::raise(WORLD);
     }
     doc

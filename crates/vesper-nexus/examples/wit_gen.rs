@@ -5,22 +5,50 @@
 //! ```
 //!
 //! `--native` uses the bounded Vesper reader and emitter. A rejection
-//! reports the native WIT status. The default uses wit-parser diagnostics.
+//! reports the available input diagnostic or the native WIT status.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn print_native(source: &str, world: Option<&str>, rust: bool) {
     use std::io::Write;
-    use vesper_nexus::wit_gen::{wit_rust, wit_vesper};
+    use vesper_nexus::wit_gen::{
+        WIT_PARSE, WIT_WORLD, WitGenError, wit_bindings, wit_bindings_for, wit_diagnostic,
+        wit_diagnostic_for,
+    };
 
-    let emit = if rust { wit_rust } else { wit_vesper };
-    let bytes = emit(source.as_bytes(), world.unwrap_or_default()).unwrap_or_else(|status| {
+    let source = source.as_bytes();
+    let result = match world {
+        Some(selector) => wit_bindings_for(source, selector),
+        None => wit_bindings(source, ""),
+    };
+    let bindings = result.unwrap_or_else(|status| {
+        if matches!(status, WIT_PARSE | WIT_WORLD) {
+            let diagnostic = match world {
+                Some(selector) => wit_diagnostic_for(source, selector),
+                None => wit_diagnostic(source, ""),
+            };
+            let message = diagnostic.as_ref().message();
+            if !message.as_slice().is_empty() {
+                let detail = String::from_utf8_lossy(message.as_slice()).into_owned();
+                let error = if status == WIT_WORLD {
+                    WitGenError::World(detail)
+                } else {
+                    WitGenError::Parse(detail)
+                };
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
         eprintln!("native WIT generation failed with status {status}");
         std::process::exit(1)
     });
-    std::io::stdout().write_all(&bytes).unwrap_or_else(|error| {
-        eprintln!("writing bindings failed: {error}");
-        std::process::exit(1)
-    });
+    let view = bindings.as_ref();
+    let bytes = if rust { view.rust() } else { view.vesper() };
+    std::io::stdout()
+        .write_all(bytes.as_slice())
+        .unwrap_or_else(|error| {
+            eprintln!("writing bindings failed: {error}");
+            std::process::exit(1)
+        });
 }
 
 fn main() {
