@@ -10066,7 +10066,7 @@ def _evidence_rows(source):
         _require(citation == (i % _EVIDENCE_COLUMNS == 0) and cell not in ["[]", "[],"],
                  "Missing citation or scope at evidence cell " + str(i + 1))
 
-def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
+def _publication_inputs(ctx, root, pdf, typst):
     audits, listings = {}, []
     source = ctx.std.fs.read_to_string(root + _CONTENT)
     _evidence_rows(source)
@@ -10081,12 +10081,24 @@ def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
     _require(wal in [block.strip() for block in blocks], "Published §1.4 listing differs from " + _WAL_SOURCE)
     matrix_count = _matrix_theorems(ctx, root, publication["matrix"], audits)
+    return struct(audits = audits, blocks = blocks, lean_blocks = len(listings), matrix_count = matrix_count)
+
+def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
+    inputs = _publication_inputs(ctx, root, pdf, typst)
+    audits = inputs.audits
     # Keep the full PDF object dump and extracted XML out of memory during
     # Lean compilation and kernel replay.
     if wasmtime:
         _standalone_audit(ctx, root, audits, lean, vesper, wasmtime)
     else:
         _audit_sources(ctx, root, audits, lean, vesper)
+    result = _pdf_layout(ctx, root, pdf, inputs)
+    result["audited_lean_modules"] = len(audits)
+    result["audited_matrix_theorems"] = inputs.matrix_count
+    return result
+
+def _pdf_layout(ctx, root, pdf, inputs):
+    blocks = inputs.blocks
     dump = capture(ctx, "qpdf", ["--json", "--json-key=pages", "--json-key=outlines", "--json-key=qpdf", "--json-stream-data=none", pdf], root)
     document = _document(json.decode(dump))
     xml = capture(ctx, "pdftohtml", ["-q", "-i", "-xml", "-noroundcoord", "-zoom", "1", "-nomerge", "-stdout", pdf], root)
@@ -10099,10 +10111,21 @@ def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
         "pages": len(document.sizes), "parts": len(_PARTS), "chapters": 44, "appendices": _APPENDICES,
         "bookmarks": document.bookmarks, "links": document.links, "code_blocks_preserved": len(blocks),
         "embedded_fonts": fonts, "layout_errors": errors,
-        "audited_lean_modules": len(audits),
-        "audited_matrix_theorems": matrix_count,
-        "lean_blocks": len(listings),
+        "lean_blocks": inputs.lean_blocks,
     }
+
+def _check_layout(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    pdf = root + "/website/vesper-specification.pdf"
+    inputs = _publication_inputs(ctx, root, pdf, "typst")
+    ctx.std.io.stdout.write(json.encode(_pdf_layout(ctx, root, pdf, inputs)) + "\n")
+    return 0
+
+check_layout = task(
+    kind = "check-layout", group = ["manuscript"],
+    summary = "Check published PDF layout and listings without certifying Lean proofs",
+    implementation = _check_layout,
+)
 
 def _run(ctx):
     root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()

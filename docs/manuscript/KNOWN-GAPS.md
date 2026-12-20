@@ -96,11 +96,13 @@ grammar including error recovery and contextual tokens, are open. Not every
 manuscript example has a parser test.
 
 **Generators (Chapter 5).** General correspondence for all generator bodies
-is open. In standalone Stage 2, dynamic trait iteration, general linear
-captures and items, inferred and non-copy inline captures, generic enclosing
-scopes and generic receivers lack lowering support. Full type inference,
-suspension in other expression positions and general iterator loops are
-open. The TextMate grammar does not recognize a bare `yield;`.
+is open. Standalone Stage 2 supports tagged stream polling, inferred copy
+captures and copy-bounded generic receivers. General linear captures and
+items, non-copy inline captures and arbitrary generic enclosing scopes
+still need cross-backend evidence. The verified backend must establish
+the same poll order, write-back and destruction behavior for every tag.
+Full type inference, suspension in other expression positions and general
+iterator loops are open.
 
 **Continuation fission (Chapter 6).** This chapter is a proposed extension.
 `lean/ContinuationFission.lean` assumes installed loans and a correct terminal
