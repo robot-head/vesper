@@ -186,6 +186,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-prism-router",
     "packages/vesper-prism-target",
     "packages/vesper-prism-warp-live",
+    "packages/vesper-prism-warp-live-check",
     "packages/vesper-prism-warp-peer",
     "packages/vesper-prologue",
     "packages/vesper-proof-audit",
