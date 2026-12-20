@@ -3,6 +3,7 @@
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 
 _CHECKER = "tests/fixtures/self_host/checker_lending.ves"
+_AST = "tests/fixtures/self_host/ast_parity.ves"
 _PARSER = "tests/fixtures/self_host/parser_brackets.ves"
 _COMPILER = "packages/vesper-compiler/src"
 _GRAMMAR = "packages/vesper-grammar-check"
@@ -88,6 +89,25 @@ def _loan_fixture(name, text):
         fail("Missing loan fixture result in " + name)
     return (body, None, int(declaration.split(_RESULT)[1].split("}")[0].strip()))
 
+def _tree(ctx, root, runtime, work, name, adapter, first):
+    # Enum constructors share a namespace across the linked packages.
+    for variant in ["ShapeBracket", "ArrayBracket", "ProjectionBracket"]:
+        adapter = adapter.replace(variant, "StageOne" + variant)
+    fs = ctx.std.fs
+    fs.create_dir_all(work + "/tree/src")
+    dependencies = "".join(['"@vesper/%s" = { version = "^0.1", path = "/repo/packages/vesper-%s" }\n' % (pkg, pkg) for pkg in ["front", "ast"]])
+    fs.write(work + "/tree/Loom.toml", _MANIFEST + "[dependencies]\n" + dependencies)
+    fs.write(work + "/tree/src/lib.ves", fs.read_to_string(root + "/" + _AST) + "\n" + adapter + first.partition("pub fn main()")[0])
+    out = name + "-tree.wasm"
+    check(ctx, runtime, ["run", "--allow-precompiled", "--dir", work + "::/out", "--dir", root + "::/repo", "--dir", root + "::.", "--env", "VESPER_STAGE2_CORE=1", "stage.cwasm", "/out/tree", "/out/" + out], work)
+    error = fs.try_read_to_string(work + "/" + out + ".err.txt") or ""
+    if error:
+        fail(name + ": " + error)
+    result = capture(ctx, runtime, ["run", "--invoke", _ENTRY, out], work).strip()
+    if result != "0":
+        fail("%s: tree mismatch %s" % (name, result))
+    ctx.std.io.stdout.write(name + ": events and AST words agree\n")
+
 def _loans(ctx, root, runtime, work, adapter, checker, original):
     fs = ctx.std.fs
     for suite in _LOAN_SUITES:
@@ -112,6 +132,7 @@ def _loans(ctx, root, runtime, work, adapter, checker, original):
                 if actual != str(result):
                     fail("%s: expected %s, got %s" % (name, result, actual))
             first = checker.replace(json.encode(original), json.encode(source))
+            _tree(ctx, root, runtime, work, name, adapter, first)
             if first == checker:
                 fail("Stage 1 fixture substitution failed for " + name)
             expected = int(code[1:]) if code else 0
@@ -147,6 +168,7 @@ def _parity(ctx):
         err = _compile(ctx, runtime, work, name + "-stage2", source + " pub fn main() -> u64 { 0 }")
         if (not expected and err) or (expected and ("E0" + str(expected)) not in err):
             fail("%s: expected %s from Stage 2, got %s" % (name, expected, err or "success"))
+        _tree(ctx, root, runtime, work, name, adapter, checker.replace(original, source))
         _run_adapter(ctx, runtime, work, name, adapter + checker.replace(original, source), expected)
         ctx.std.io.stdout.write("%s: stages agree (%s)\n" % (name, expected))
     return 0
