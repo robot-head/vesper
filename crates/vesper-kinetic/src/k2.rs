@@ -18,20 +18,27 @@ const BOTH_DIGESTS_BYTES: usize = 2 * DIGEST_BYTES;
 const BLAKE3_OFFSET: usize = DIGEST_BYTES;
 const SEEDS: u64 = 24;
 
+// The xorshift64 generator's shift counts.
+const XORSHIFT_LEFT_1: u32 = 13;
+const XORSHIFT_RIGHT: u32 = 7;
+const XORSHIFT_LEFT_2: u32 = 17;
+// Low bits dropped when a draw becomes a 32-bit word.
+const WORD_SHIFT: u32 = 17;
+
 struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
+        self.0 ^= self.0 << XORSHIFT_LEFT_1;
+        self.0 ^= self.0 >> XORSHIFT_RIGHT;
+        self.0 ^= self.0 << XORSHIFT_LEFT_2;
         self.0
     }
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
     fn word(&mut self) -> u32 {
-        (self.next() >> 17) as u32
+        (self.next() >> WORD_SHIFT) as u32
     }
 }
 
