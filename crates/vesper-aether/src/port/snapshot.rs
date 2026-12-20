@@ -198,7 +198,7 @@ impl crate::SnapshotMap {
 
 // Read from the object path supplied by Loom, including non-UTF-8 roots.
 // Only the Vesper reader can expose a page after whole-blob validation.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "vesper-port", target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn read_artifact(
     store: &vesper_loom_cas::Store,
     page: CasPage,
@@ -232,6 +232,7 @@ pub(super) fn read_artifact(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "vesper-port")]
     use std::hint::black_box;
 
     use super::*;
@@ -450,6 +451,78 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_differential() {
+        let limits = Limits::default();
+        let mut cases = 0;
+        let object = blob_id(Domain::Artifact, b"snapshot gate");
+        for count in [1, 2, BATCH_PAGES - 1, BATCH_PAGES, BATCH_PAGES + 1] {
+            for backing in [None, Some(object)] {
+                let base = slot(backing, count);
+                let last = base.slot.byte_len - PAGE_SIZE_4K;
+                let aligned_max = u64::MAX - (PAGE_SIZE_4K - 1);
+                for guest in [0, 1, PAGE_SIZE_4K, aligned_max - last, u64::MAX] {
+                    for host in [0, 1, last, aligned_max, u64::MAX] {
+                        for length in [0, 1, base.slot.byte_len, last, u64::MAX] {
+                            let mut current = base.clone();
+                            current.slot.guest_start = guest;
+                            current.slot.host_virtual_start = host;
+                            current.slot.byte_len = length;
+                            compare(&[current], limits);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let slots = shuffled_slots();
+        let rust = SnapshotMap::rust_validate(&slots, limits).unwrap();
+        let map = SnapshotMap::validate(&slots, limits).unwrap();
+        for vm in [0, 1, 2, 3, 4, u64::MAX] {
+            for entry in &rust {
+                let id = entry.slot.slot_id;
+                let expected = rust
+                    .iter()
+                    .find(|row| row.slot.vm_id == vm && row.slot.slot_id == id);
+                let got = map.locate(vm, SnapshotQuery::SlotId(id));
+                assert_eq!(
+                    got.map(|(row, _, _)| row.slot),
+                    expected.map(|row| row.slot).ok_or(Error::UnknownFault)
+                );
+                cases += 1;
+                for addr in [
+                    entry.guest.start().wrapping_sub(1),
+                    entry.guest.start(),
+                    entry.guest.start() + PAGE_SIZE_4K,
+                    entry.guest.end() - 1,
+                    entry.guest.end(),
+                    u64::MAX,
+                ] {
+                    let expected = rust
+                        .iter()
+                        .find(|row| row.slot.vm_id == vm && row.guest.contains(addr))
+                        .map(|row| {
+                            let index = ((addr - row.guest.start()) / PAGE_SIZE_4K) as usize;
+                            (
+                                row.slot,
+                                index,
+                                addr - addr % PAGE_SIZE_4K,
+                                row.pages[index],
+                            )
+                        })
+                        .ok_or(Error::UnknownFault);
+                    let got = map.locate(vm, SnapshotQuery::Fault(addr)).and_then(
+                        |(row, index, aligned)| Ok((row.slot, index, aligned, row.mapping(index)?)),
+                    );
+                    assert_eq!(got, expected);
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 12_002);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
     fn shuffled_index_preserves_original_rows_for_both_queries() {
         let slots = shuffled_slots();
         let limits = Limits::default();
@@ -522,6 +595,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_snapshot_fault_lookup() {
@@ -564,6 +638,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "vesper-port")]
     #[test]
     #[ignore = "benchmark, run in release with --ignored --nocapture"]
     fn abba_snapshot_map() {
@@ -593,7 +668,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    test,
+    feature = "vesper-port",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
 mod artifact_tests {
     use super::*;
     use crate::artifact_binding::{ArtifactError, read_artifact_page};
