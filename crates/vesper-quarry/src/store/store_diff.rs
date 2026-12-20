@@ -77,16 +77,24 @@ const OPEN_PAGES_WORD: usize = 2;
 const OPEN_LOG_BYTES: usize = 3;
 const ARG_VALUE: usize = 1;
 
+/// SplitMix64 increment, multipliers and shifts.
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const SPLITMIX_MUL_A: u64 = 0xBF58_476D_1CE4_E5B9;
+const SPLITMIX_MUL_B: u64 = 0x94D0_49BB_1331_11EB;
+const SPLITMIX_SHIFT_A: u32 = 30;
+const SPLITMIX_SHIFT_B: u32 = 27;
+const SPLITMIX_SHIFT_C: u32 = 31;
+
 /// SplitMix64.
 struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        z = (z ^ (z >> SPLITMIX_SHIFT_A)).wrapping_mul(SPLITMIX_MUL_A);
+        z = (z ^ (z >> SPLITMIX_SHIFT_B)).wrapping_mul(SPLITMIX_MUL_B);
+        z ^ (z >> SPLITMIX_SHIFT_C)
     }
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
@@ -413,14 +421,23 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Scalar-type codes of the transcript's `m{...}` line: the codes the Vesper
+/// catalog (`meta_column_type`) reports for a column.
+const SCALAR_CODE_U64: u64 = 0;
+const SCALAR_CODE_I64: u64 = 1;
+const SCALAR_CODE_F64: u64 = 2;
+const SCALAR_CODE_BOOL: u64 = 3;
+const SCALAR_CODE_TEXT: u64 = 4;
+const SCALAR_CODE_BYTES: u64 = 5;
+
 fn type_code(t: ScalarType) -> u64 {
     match t {
-        ScalarType::U64 => 0,
-        ScalarType::I64 => 1,
-        ScalarType::F64 => 2,
-        ScalarType::Bool => 3,
-        ScalarType::Text => 4,
-        ScalarType::Bytes => 5,
+        ScalarType::U64 => SCALAR_CODE_U64,
+        ScalarType::I64 => SCALAR_CODE_I64,
+        ScalarType::F64 => SCALAR_CODE_F64,
+        ScalarType::Bool => SCALAR_CODE_BOOL,
+        ScalarType::Text => SCALAR_CODE_TEXT,
+        ScalarType::Bytes => SCALAR_CODE_BYTES,
     }
 }
 
