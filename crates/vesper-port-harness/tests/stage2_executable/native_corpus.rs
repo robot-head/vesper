@@ -21,8 +21,9 @@ const REJECTED: i32 = 1;
 const WRAP_ENTRY: &str = "-Wl,--wrap=main";
 const ENTRY_DRIVER: &str = "../../tests/fixtures/stage2_executable/entry.c";
 // Historical Rust objects can call the handler runtime. This archive must
-// match the host reference compiler and must never supply candidate symbols.
+// match the reference compiler and target and must never supply candidate symbols.
 const REFERENCE_FIBER_ABI: &str = "VESPER_REFERENCE_FIBER_ABI";
+const ARM_REFERENCE_FIBER_ABI: &str = "VESPER_AARCH64_REFERENCE_FIBER_ABI";
 
 fn emit_command(compiler: &Path, target: &str, source: &Path, output: &Path) -> Command {
     let mut command = Command::new(compiler);
@@ -169,13 +170,17 @@ fn compare_programs(
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(ENTRY_DRIVER))
             .arg(WRAP_ENTRY)
             .arg(object);
-        if cross.is_none()
-            && object == reference
-            && let Some(archive) = super::env_path(REFERENCE_FIBER_ABI)
+        let archive_env = if cross.is_some() {
+            ARM_REFERENCE_FIBER_ABI
+        } else {
+            REFERENCE_FIBER_ABI
+        };
+        if object == reference
+            && let Some(archive) = super::env_path(archive_env)
         {
             if !archive.is_file() {
                 return Err(format!(
-                    "{REFERENCE_FIBER_ABI} is not a file: {}",
+                    "{archive_env} is not a file: {}",
                     archive.display()
                 ));
             }
