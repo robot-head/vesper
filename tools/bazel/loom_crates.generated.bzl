@@ -108,74 +108,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-aura-gtk": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//crates/vesper-aura:port_package"],
-            vsys = [
-                "gio-linux.vsys",
-                "glib-linux.vsys",
-                "gobject-linux.vsys",
-                "gtk-linux.vsys",
-                "libc-linux.vsys",
-            ],
-        ),
-        struct(
-            name = "anvil_package",
-            directory = "vesper/anvil",
-            deps = ["//packages/vesper-std/fs:package"],
-            vsys = [
-                "glib-linux.vsys",
-                "gtk-linux.vsys",
-                "host-linux.vsys",
-                "object-linux.vsys",
-            ],
-        ),
-        struct(
-            name = "consumer_package",
-            directory = "vesper/anvil/consumer",
-            deps = [
-                "//packages/vesper-anvil/blackbox:package",
-                "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fs:package",
-            ],
-        ),
-        struct(
-            name = "probe_package",
-            directory = "vesper/probe",
-            deps = [
-                "//crates/vesper-aura-gtk:port_package",
-                "//crates/vesper-aura:port_package",
-                "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fs:package",
-            ],
-        ),
-    ],
-    "crates/vesper-aura": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-        struct(
-            name = "kitchen-sink_package",
-            directory = "vesper/examples/kitchen-sink",
-            deps = [
-                "//crates/vesper-aura:port_package",
-                "//crates/vesper-aura:winui-probe_package",
-            ],
-        ),
-        struct(
-            name = "winui-probe_package",
-            directory = "vesper/winui-probe",
-            deps = ["//crates/vesper-aura:port_package"],
-            vsys = [
-                "com-windows.vsys",
-                "package-graph-windows.vsys",
-                "winrt-windows.vsys",
-            ],
-        ),
-    ],
     "crates/vesper-beacon-arrow": [
         struct(
             name = "port_package",
@@ -397,12 +329,6 @@ LOOM_CRATES = {
             vsys = ["perf.vsys"],
         ),
     ],
-    "crates/vesper-crucible": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-ebpf": [
         struct(
             name = "port_package",
@@ -605,6 +531,11 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "core_package",
+            directory = "vesper/core",
+            deps = ["//crates/vesper-ignis-shader:core_package"],
+        ),
+        struct(
             name = "present_package",
             directory = "vesper/present",
             deps = [
@@ -727,8 +658,8 @@ LOOM_CRATES = {
             name = "winui-acceptance_package",
             directory = "vesper/winui-acceptance",
             deps = [
-                "//crates/vesper-aura:winui-probe_package",
                 "//crates/vesper-ignis:windows_package",
+                "//packages/vesper-aura/winui-probe:package",
             ],
         ),
     ],
@@ -736,7 +667,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-std/sort:package"],
+            deps = [
+                "//packages/vesper-std/hash:package",
+                "//packages/vesper-std/sort:package",
+            ],
         ),
     ],
     "crates/vesper-loom-cas": [
@@ -762,17 +696,6 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-        ),
-    ],
-    "crates/vesper-loom-tuf": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-crypto:package",
-                "//packages/vesper-std/fs:package",
-                "//packages/vesper-std/unicode:package",
-            ],
         ),
     ],
     "crates/vesper-migrate": [

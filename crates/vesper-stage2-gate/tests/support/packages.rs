@@ -1006,6 +1006,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
     ),
     (
+        "vesper-aura",
+        "@vesper/aura, Aura's keyed view reconciler, patch planner, retained recording backend and simulated focus and WCAG audit (manuscript 40.3), built under Stage 2 as a dependency of the native Aura backends; its Rust tests are replayed from tests/goldens/aura (the Rust crate retired)",
+    ),
+    (
+        "vesper-aura-gtk",
+        "@vesper/aura-gtk, Aura's GTK 4 backend over .vsys bindings to GTK, GLib, GObject, GIO and libc (manuscript 40.3): needs GTK 4, Xvfb and a D-Bus session, so its checks are the probe in packages/vesper-aura-gtk/probe (`aspect ci test-gtk-aura`) in the Aura GTK 4 workflow",
+    ),
+    (
         "vesper-aura-swiftui",
         "@vesper/aura-swiftui, Aura's macOS SwiftUI backend over the `AuraSwiftHost` vsys (manuscript 40.3): needs the Swift host, so its checks are the native probe in packages/vesper-aura-swiftui/probe on the macOS runners",
     ),
@@ -1048,6 +1056,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-pact",
         "@vesper/pact, canonical trait goals, tabled resolution, coherence and derivation checking in Vesper, built under Stage 2 as a dependency of @vesper/check-pact; its Rust tests are replayed from tests/goldens/pact (the Rust crate retired)",
+    ),
+    (
+        "vesper-crucible",
+        "@vesper/crucible, the choice tape, SplitMix64 generator, shrinker, fuzzer and schedule search of Vesper Crucible, built under Stage 2 as a dependency of @vesper/sim-driver, @vesper/verify-source, @vesper/tool-fuzz-kit, @vesper/coma and @vesper/sundance; its Rust tests are replayed from tests/goldens/crucible (the Rust crate retired)",
     ),
     (
         "vesper-span",

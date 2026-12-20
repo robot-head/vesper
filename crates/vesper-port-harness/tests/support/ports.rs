@@ -37,11 +37,9 @@ pub const VESPER: Source = Source::Path("vesper");
 pub const PORTS: &[Port] = &[
     ("vesper-aegis", "aegis", VESPER, None, B),
     ("vesper-alloc", "alloc", VESPER, None, B),
-    ("vesper-aura", "aura", VESPER, None, B),
     ("vesper-beacon", "beacon", VESPER, CRATE_PORT, B),
     ("vesper-bench", "bench", VESPER, CRATE_PORT, B),
     ("vesper-chorus", "chorus", VESPER, None, B),
-    ("vesper-crucible", "crucible", VESPER, None, B),
     ("vesper-ebpf", "ebpf", VESPER, CRATE_PORT, B),
     ("vesper-flux", "flux", VESPER, None, B),
     ("vesper-forge", "forge", VESPER, None, B),
