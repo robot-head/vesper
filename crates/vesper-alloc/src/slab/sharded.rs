@@ -80,8 +80,28 @@ impl Default for ShardedSlabConfig {
     }
 }
 
+const SHARDED_CFG_OK: u32 = 0;
+const SHARDED_CFG_BAD_SHARDS: u32 = 1;
+const SHARDED_CFG_BAD_SLABS_PER_SHARD: u32 = 2;
+
 impl ShardedSlabConfig {
     pub fn validate(self) -> Result<(), SlabError> {
+        match crate::port_binding::sharded_slab_config_validate(
+            self.shards as u64,
+            self.max_slabs_per_shard as u64,
+            self.remote_batch as u64,
+        ) {
+            SHARDED_CFG_OK => Ok(()),
+            SHARDED_CFG_BAD_SHARDS => Err(SlabError::InvalidConfig("shards must be 1..=256")),
+            SHARDED_CFG_BAD_SLABS_PER_SHARD => Err(SlabError::InvalidConfig(
+                "max_slabs_per_shard must be 1..=4096",
+            )),
+            _ => Err(SlabError::InvalidConfig("remote_batch must be 1..=4096")),
+        }
+    }
+
+    #[cfg(test)]
+    fn validate_reference(self) -> Result<(), SlabError> {
         if self.shards == 0 || self.shards > MAX_SHARDS {
             return Err(SlabError::InvalidConfig("shards must be 1..=256"));
         }
@@ -931,5 +951,26 @@ impl fmt::Debug for ShardBlock {
             .field("generation", &self.generation)
             .field("len", &self.len)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_sharded_config_matches_reference() {
+        for shards in [0usize, 1, 4, 256, 257] {
+            for max_slabs_per_shard in [0usize, 1, 16, 4096, 4097] {
+                for remote_batch in [0usize, 1, 64, 4096, 4097] {
+                    let cfg = ShardedSlabConfig {
+                        shards,
+                        max_slabs_per_shard,
+                        remote_batch,
+                    };
+                    assert_eq!(cfg.validate(), cfg.validate_reference(), "{cfg:?}");
+                }
+            }
+        }
     }
 }
