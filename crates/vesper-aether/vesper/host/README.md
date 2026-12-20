@@ -601,8 +601,8 @@ Vesper runner and links the KVM, device, artifact, entropy and RNG objects into 
 integration tests. It supplies `VESPER_AETHER_KVM` and includes the
 runner tests normally ignored by Cargo. Its `:host_port` test library
 enables `vesper-port`, `kvm` and `uffd` without the Rust KVM crates.
-Both this suite and the `:port` library use the [clone entropy
-package](../entropy/README.md). The default crate keeps the Rust mixer.
+The suite, the `:port` library and the default Linux x86-64 build use
+the [Vesper clone entropy package](../entropy/README.md).
 
 ```
 bazel test --config=stage2-ports //crates/vesper-aether:host_port_tests
