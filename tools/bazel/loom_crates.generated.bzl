@@ -557,6 +557,7 @@ LOOM_CRATES = {
         struct(
             name = "core_package",
             directory = "vesper/core",
+            deps = ["//crates/vesper-ignis-shader:core_package"],
         ),
         struct(
             name = "present_package",
