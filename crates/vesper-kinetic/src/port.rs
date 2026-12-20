@@ -31,3 +31,14 @@ pub enum EngineError {
     SweepTooLarge { body: usize },
     InvalidMaterial(u8),
 }
+
+/// The failures of the Vesper soft world (`SoftFailure` in vesper/src/lib.ves).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SoftFailure {
+    InvalidConfig(u8),
+    InvalidParticle { particle: usize },
+    InvalidConstraint { constraint: usize, reason: u8 },
+    Coloring(ColoringError),
+    NonFinite { particle: usize },
+    TickOverflow,
+}
