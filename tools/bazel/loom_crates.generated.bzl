@@ -834,11 +834,4 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-vault": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
-        ),
-    ],
 }
