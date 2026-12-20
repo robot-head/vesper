@@ -298,7 +298,7 @@ fn upstream_wit_single_sources() {
     check_wit_sources(
         root.into(),
         Corpus::ParserUi {
-            parse_messages: 128,
+            parse_messages: 154,
         },
         222,
         (44, 163, 38, 21, 0),
@@ -316,7 +316,7 @@ fn upstream_wit_compat_sources() {
     check_wit_sources(
         root.into(),
         Corpus::ParserUi {
-            parse_messages: 128,
+            parse_messages: 155,
         },
         226,
         (48, 164, 40, 21, 0),
@@ -722,6 +722,12 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
         "package a:b; world a { import x: func(); } world b { include a with { y as z } }",
         "package a:b; package x:y {} package x:y {}",
         "package a:b; package x:y { package x:z {} }",
+        "package a:b; interface a { type t = missing; }",
+        "package a:b; interface a { type t = u; type u = t; }",
+        "package a:b; interface a { f: func(); x: func() -> f; }",
+        "package a:b; interface a { f: func(x: missing); }",
+        "package a:b; interface a { use b.{f}; } interface b { f: func(); }",
+        "package a:b; interface a { @unstable(feature = off) type x = u32; type y = x; }",
         "package app:root; world w { import missing; }",
         "package app:root; world w { import dep:api/missing@1.0.0; }",
         "package app:root; world w { import dep:api/missing; } package dep:api {}",
