@@ -733,6 +733,49 @@ fn wit_empty_result_setter_is_valid_in_an_unselected_interface() {
     compare_port(source, "other", &generate(source, Some("other")).unwrap());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_validates_explicit_constructor_results_before_selecting_the_world() {
+    for result in ["result<t, string>", "result<own<t>, string>", "reply"] {
+        let source = format!(
+            "package ex:resources; interface api {{
+            type reply = result<t, string>;
+            resource t {{ constructor(key: string) -> {result}; }}
+        }} world other {{}}"
+        );
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    for result in [
+        "result",
+        "result<_, string>",
+        "result<borrow<t>, string>",
+        "result<other, string>",
+        "result<alias, string>",
+        "indirect",
+        "u32",
+    ] {
+        let source = format!(
+            "package ex:resources; interface api {{
+            resource other;
+            type alias = t;
+            type reply = result<t, string>;
+            type indirect = reply;
+            resource t {{ constructor() -> {result}; }}
+        }} world unused {{}}"
+        );
+        let Err(WitGenError::Parse(detail)) = generate(&source, None) else {
+            panic!("expected a constructor error for {result}");
+        };
+        let diagnostic = wit_diagnostic(source.as_bytes(), "");
+        assert_eq!(diagnostic.as_ref().status(), WIT_PARSE);
+        assert_eq!(
+            diagnostic.as_ref().message().as_slice(),
+            detail.as_bytes(),
+            "{result}"
+        );
+    }
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
