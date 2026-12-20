@@ -6,17 +6,26 @@
 
 use std::path::PathBuf;
 use vesper_nexus::guests::{BLOB_PLUGIN, scenario};
-use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
+use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitBindings, WitGenError, generate_reference};
 #[cfg(not(target_arch = "wasm32"))]
 use vesper_nexus::wit_gen::{
     WIT_COLLISION, WIT_COMPONENT, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD,
-    WitBindings, wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for,
-    wit_missing_export, wit_rust, wit_vesper,
+    wit_bindings, wit_bindings_for, wit_diagnostic, wit_diagnostic_for, wit_missing_export,
+    wit_rust, wit_vesper,
 };
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
 const KV_WIT: &str = include_str!("wit/kv.wit");
 const HANDLES_WIT: &str = include_str!("wit/handles.wit");
+
+// Check the public API independently of which implementation it selects.
+// The expected bytes and typed errors always come from wit-parser.
+fn generate(source: &str, world: Option<&str>) -> Result<WitBindings, WitGenError> {
+    let reference = generate_reference(source, world);
+    let public = vesper_nexus::wit_gen::generate(source, world);
+    assert_eq!(public, reference, "public generator for {world:?}");
+    reference
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
@@ -529,6 +538,8 @@ fn check_wit_sources(
         expected_counts,
         "{root:?}"
     );
+    let selections = accepted + parse + world + unsupported + collisions;
+    println!("flip-gate differential differences=0 cases={selections}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1397,14 +1408,14 @@ fn abba_wit_bindings() {
     use std::hint::black_box;
     use std::time::Instant;
 
-    const ROUNDS: usize = 7;
+    const ROUNDS: usize = 30;
     const SAMPLES: usize = 16;
     const SOURCES: [&str; 3] = [PLUGIN_WIT, KV_WIT, HANDLES_WIT];
     let reference = || {
         let start = Instant::now();
         for _ in 0..SAMPLES {
             for source in SOURCES {
-                black_box(generate(black_box(source), None).unwrap());
+                black_box(generate_reference(black_box(source), None).unwrap());
             }
         }
         start.elapsed()
@@ -1434,12 +1445,15 @@ fn abba_wit_bindings() {
     };
     let compare = |name: &str, run: &dyn Fn() -> std::time::Duration| {
         let mut ratios = Vec::with_capacity(ROUNDS);
+        let mut pairs = Vec::with_capacity(ROUNDS);
         for _ in 0..ROUNDS {
-            let first = run();
-            let rust = reference() + reference();
-            let vesper = first + run();
+            let first = reference();
+            let vesper = run() + run();
+            let rust = first + reference();
+            pairs.push(format!("{}:{}", rust.as_nanos(), vesper.as_nanos()));
             ratios.push(vesper.as_secs_f64() / rust.as_secs_f64());
         }
+        println!("flip-gate pairs {name} {}", pairs.join(" "));
         ratios.sort_by(f64::total_cmp);
         println!(
             "{name} median={:.3}x range=[{:.3}, {:.3}]",
