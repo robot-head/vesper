@@ -162,6 +162,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-proof-audit",
     "packages/vesper-quarry-device",
     "packages/vesper-quarry-device-probe",
+    "packages/vesper-quarry-sim-probe",
     "packages/vesper-run",
     "packages/vesper-run-host",
     "packages/vesper-run-input",
