@@ -262,7 +262,7 @@ const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// A package with `.vsys` imports: `build --tee` refuses it as the reference
 /// compiler does (a link and a measurement cannot run under WASI, so the
 /// refusals are what the gate compares).
-const VSYS_PACKAGE: &str = "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout";
+const VSYS_PACKAGE: &str = "tests/fixtures/stage2_executable/vsys_stdout";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// The programs `build --codegen verified` compiles.
@@ -4408,7 +4408,7 @@ edition = "2026"
 
         // The TUF graph includes crypto and Unicode dependencies. Its file
         // report fits the function budget even when the joined graph does not.
-        let fetch = lint(&repo(), "crates/vesper-loom-tuf/vesper/src/fetch.ves");
+        let fetch = lint(&repo(), "packages/vesper-loom-tuf/src/fetch.ves");
         assert!(fetch.contains("\"status\": \"checked\""), "{fetch}");
         assert!(fetch.contains("\"skipped\": []"), "{fetch}");
         assert!(fetch.contains("\"unavailable\": []"), "{fetch}");

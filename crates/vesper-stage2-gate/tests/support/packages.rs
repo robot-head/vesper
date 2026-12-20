@@ -546,6 +546,10 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
+        "vesper-chroma-wasm",
+        "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",
+    ),
+    (
         "vesper-native-lib",
         "both object entry points run in WASI_PROBES with CodegenProgress",
     ),
@@ -1002,6 +1006,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
     ),
     (
+        "vesper-aura",
+        "@vesper/aura, Aura's keyed view reconciler, patch planner, retained recording backend and simulated focus and WCAG audit (manuscript 40.3), built under Stage 2 as a dependency of the native Aura backends; its Rust tests are replayed from tests/goldens/aura (the Rust crate retired)",
+    ),
+    (
+        "vesper-aura-gtk",
+        "@vesper/aura-gtk, Aura's GTK 4 backend over .vsys bindings to GTK, GLib, GObject, GIO and libc (manuscript 40.3): needs GTK 4, Xvfb and a D-Bus session, so its checks are the probe in packages/vesper-aura-gtk/probe (`aspect ci test-gtk-aura`) in the Aura GTK 4 workflow",
+    ),
+    (
         "vesper-aura-swiftui",
         "@vesper/aura-swiftui, Aura's macOS SwiftUI backend over the `AuraSwiftHost` vsys (manuscript 40.3): needs the Swift host, so its checks are the native probe in packages/vesper-aura-swiftui/probe on the macOS runners",
     ),
@@ -1056,6 +1068,22 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-semver",
         "@vesper/semver, interface comparison, projection subsets and the release-version policy in Vesper, built under Stage 2 as a dependency of @vesper/semver-core, @vesper/tool-semver, @vesper/tool-publish and @vesper/doc-engine; its Rust tests are replayed from tests/goldens/semver (#7820, the Rust crate retired)",
+    ),
+    (
+        "vesper-shadow",
+        "@vesper/shadow, the SplitMix64 generator, the shadow run, case inputs and the byte shrinker of differential shadowing in Vesper, run by its own `vesper test` unit tests (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-isolation",
+        "@vesper/isolation, hardware memory-protection domains (protection keys on x86-64 and AArch64), regions with revocable rights, and fork-based fault containment in Vesper, replayed by the native executable tests/executable/isolation (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-resonance",
+        "@vesper/resonance, the SVF kernel, PID controller, delay-compensated graph runner and schedule compiler, confinement verifier, parameter events, SIMD tile kernels, lease frames and delay slabs of Vesper Resonance in Vesper, a dependency of @vesper/backend-checks, @vesper/fusion-api and @vesper/resonance-rt; its Rust tests are replayed from tests/goldens/resonance and its realtime verifier check is `aspect acceptance test-resonance-realtime` (the Rust crate retired)",
+    ),
+    (
+        "vesper-resonance-rt",
+        "@vesper/resonance-rt, the retirement ring and mailbox, the output port with its linear buffer leases, and the ConstDenorm scope of Resonance in Vesper, run by its own `vesper test` unit tests",
     ),
     (
         "vesper-serde",

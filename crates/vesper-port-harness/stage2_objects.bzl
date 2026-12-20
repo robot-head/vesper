@@ -20,7 +20,6 @@ STAGE2_OBJECTS = [
     "alloc",
     "arrays",
     "atoms",
-    "aura",
     "beacon",
     "bbr",
     "bench",
@@ -54,7 +53,6 @@ STAGE2_OBJECTS = [
     "router",
     "simpulse",
     "widen",
-    "resonance",
 ]
 
 # Libraries whose Stage 2 object builds and reproduces but
