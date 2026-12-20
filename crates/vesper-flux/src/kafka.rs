@@ -1,8 +1,9 @@
 //! Kafka source, sink, producer and consumer group for the Flux cluster,
 //! over a small synchronous wire client of its own (`kafka_wire.rs`,
-//! `kafka_client.rs`): TLS through rustls, SASL PLAIN and SCRAM through
-//! `rsasl`, v2 record batches with gzip/snappy/lz4/zstd, read-committed
-//! fetches, and the idempotent-producer, transaction and group APIs.
+//! `kafka_client.rs`): TLS 1.3 and SASL PLAIN and SCRAM through Vesper
+//! (`@vesper/flux-tls`, `@vesper/flux-sasl`), v2 record batches with
+//! gzip/snappy/lz4/zstd, read-committed fetches, and the idempotent-producer,
+//! transaction and group APIs.
 //!
 //! # Source: offsets are part of the checkpoint
 //!

@@ -10,6 +10,9 @@
 //! or range failures can reject a computation whose final mathematical result fits.
 #![deny(unsafe_code)]
 
+// The Vesper port calls the crypto shim (SASL SCRAM).
+extern crate vesper_crypto_sys;
+
 mod circuit;
 #[cfg(test)]
 mod differential;
