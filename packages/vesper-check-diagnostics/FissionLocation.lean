@@ -1,7 +1,7 @@
 namespace Vesper.ModalCorrespondence
 open TableEquations
 
-abbrev SliceExpr := UInt32 → ExprNode
+abbrev SliceExpr := ReadExpr
 abbrev SliceNumber := UInt32 → Option UInt64
 abbrev SliceRange := ExprNode → Option ExprNode
 abbrev SliceResume := Option UInt64 → UInt32 → Option UInt64 →
@@ -125,34 +125,156 @@ theorem located_bytes
       hit.1, hit.2, other⟩
   exact Bool.false_ne_true (clear.symm.trans both)
 
-/-- For two same-owner captures, one exclusive, the forward prefix test
-suffices. The other direction may contribute any result. -/
+abbrev SliceInterval := ExprNode → Option Interval
+
+/-- A result of the generated partial program is stable for every sufficiently
+large fuel bound. No particular machine cutoff is part of the statement. -/
+def Settles {α : Type} (run : Nat → Option α) (result : α) : Prop :=
+  ∃ need, ∀ n ≥ need, run n = some result
+
+/-- Equal paths from distinct expression occurrences. Source spans and
+expression indices may differ at every node. -/
+inductive SharedBase (read : SliceExpr) (interval : SliceInterval) : UInt32 → UInt32 → Prop where
+  | name {i j : UInt32} : interval (read i) = none →
+      (read i).kind = exprNameTag → (read j).kind = exprNameTag →
+      (read i).a = (read j).a → SharedBase read interval i j
+  | field {i j : UInt32} : interval (read i) = none →
+      (read i).kind = exprFieldTag → (read j).kind = exprFieldTag →
+      (read i).b = (read j).b → SharedBase read interval (read i).a (read j).a →
+      SharedBase read interval i j
+  | slice {i j : UInt32} {bounds : Interval} : interval (read i) = some bounds → interval (read j) = some bounds →
+      SharedBase read interval (read i).a (read j).a → SharedBase read interval i j
+
+variable {interval : SliceInterval}
+
+private def samePathFuel : Nat := 16
+
+theorem shared_base (path : SharedBase read interval i j) (num : SliceNumber)
+    (rangeOf : SliceRange) :
+    Settles (fun n => «same$fuel» (m := Option) n read num rangeOf interval i j) true := by
+  induction path with
+  | name absent left right id =>
+    refine ⟨samePathFuel, ?_⟩
+    intro n hn
+    obtain ⟨m, rfl⟩ : ∃ m, n = m + samePathFuel := ⟨n - samePathFuel, by omega⟩
+    simp [samePathFuel, «same$fuel», «$block_same_0$fuel», apply_expr_at,
+      apply_interval, absent, «$block_same_3$fuel», «$block_same_1$fuel», left, right,
+      «$block_same_14$fuel», exprNameTag, «$block_same_17$fuel», id, «$block_same_19$fuel»,
+      «$block_same_20$fuel», «$block_same_22$fuel», «$block_same_16$fuel»]
+  | field absent left right id _ ih =>
+    obtain ⟨k, hk⟩ := ih
+    refine ⟨k + samePathFuel, ?_⟩
+    intro n hn
+    obtain ⟨m, rfl⟩ : ∃ m, n = m + samePathFuel := ⟨n - samePathFuel, by omega⟩
+    simp [samePathFuel, «same$fuel», «$block_same_0$fuel», apply_expr_at,
+      apply_interval, absent, «$block_same_3$fuel», «$block_same_1$fuel», left, right,
+      «$block_same_14$fuel», exprFieldTag, «$block_same_18$fuel», id, «$block_same_19$fuel»,
+      «$block_same_21$fuel», «$block_same_23$fuel», «$block_same_25$fuel»]
+    rw [«$block_same_26$fuel»]
+    have stable (extra : Nat) := hk (m + extra) (by omega)
+    simp [stable, «$block_same_28$fuel», «$block_same_22$fuel»,
+      «$block_same_16$fuel»]
+  | slice left right _ ih =>
+    obtain ⟨k, hk⟩ := ih
+    refine ⟨k + samePathFuel, ?_⟩
+    intro n hn
+    obtain ⟨m, rfl⟩ : ∃ m, n = m + samePathFuel := ⟨n - samePathFuel, by omega⟩
+    simp [samePathFuel, «same$fuel», «$block_same_0$fuel», apply_expr_at,
+      apply_interval, left, right, «$block_same_2$fuel», «$block_same_5$fuel»,
+      «$block_same_7$fuel», «$block_same_9$fuel»]
+    rw [«$block_same_10$fuel»]
+    have stable (extra : Nat) := hk (m + extra) (by omega)
+    simp [stable, «$block_same_12$fuel»]
+
+theorem located_scan (l : LocatedByte base stride read num rangeOf i u x) :
+    ∃ bounds, rangeOf (read i) = some bounds ∧
+      Settles (fun n => «slice_location$fuel» (m := Option) n read num rangeOf
+        (read i).a bounds) u := by
+  obtain ⟨bounds, ps, _, m, _, _, _, slice, path, lc, _⟩ := l
+  have result := fun extra => (path_location _ _ _ path bounds (fun _ _ _ _ _ _ => u) extra).2
+  rw [result m] at lc
+  refine ⟨bounds, slice, parentFuel ps.length + 2, ?_⟩
+  intro n hn
+  obtain ⟨extra, rfl⟩ : ∃ extra, n = parentFuel ps.length + extra + 2 :=
+    ⟨n - (parentFuel ps.length + 2), by omega⟩
+  exact (result extra).trans lc
+
+private def prefixFuel : Nat := 6
+
+theorem prefix_ranges (l : LocatedByte base stride read num rangeOf i u x)
+    (r : LocatedByte base stride read num rangeOf j v y)
+    (path : SharedBase read interval u.base v.base) :
+    Settles (fun n => «prefix$fuel» (m := Option) n read num rangeOf interval i j)
+      (reap_ranges u.lo u.hi v.lo v.hi) := by
+  obtain ⟨p, left, a, first⟩ := located_scan l
+  obtain ⟨q, right, b, second⟩ := located_scan r
+  obtain ⟨c, eq⟩ := shared_base path num rangeOf
+  refine ⟨max (max a b) c + prefixFuel, ?_⟩
+  intro n hn
+  obtain ⟨m, rfl⟩ : ∃ m, n = m + prefixFuel := ⟨n - prefixFuel, by omega⟩
+  have scanL (extra : Nat) := first (m + extra) (by omega)
+  have scanR (extra : Nat) := second (m + extra) (by omega)
+  have shared (extra : Nat) := eq (m + extra) (by omega)
+  simp [prefixFuel, «prefix$fuel», «$block_prefix_0$fuel», apply_expr_at,
+    apply_slice_range, left, right, «$block_prefix_2$fuel», «$block_prefix_5$fuel»,
+    scanL, scanR, shared, «$block_prefix_7$fuel», «$block_prefix_9$fuel»]
+
+private def reapPlaceFuel : Nat := 8
+
+/-- Coverage of the forward test is sufficient even when the reverse
+direction is short-circuited. Missing captures follow a separate rule. -/
 theorem reap_bytes (current prior : ReapCapture) (missing : UInt32)
     (l : LocatedByte base stride read num rangeOf current.place u x)
     (r : LocatedByte base stride read num rangeOf prior.place v y)
     (owner : current.owner = prior.owner)
     (exclusive : current.exclusive = true ∨ prior.exclusive = true)
-    (reverse : Bool)
-    (accepted : reap_conflict current prior missing
-      (reap_ranges u.lo u.hi v.lo v.hi || reverse) = false) :
+    (path : SharedBase read interval u.base v.base) (overlap : Bool)
+    (tested : Settles (fun n => «reap_places$fuel» (m := Option) n read num rangeOf
+      interval missing current.place prior.place) overlap)
+    (accepted : reap_conflict current prior missing overlap = false) :
     x.address ≠ y.address := by
-  have no := ((reap_separation _ _ _ _ exclusive accepted).2 owner).2.2
-  exact located_bytes l r (Bool.or_eq_false_iff.mp no).1
+  obtain ⟨first, second, no⟩ := (reap_separation _ _ _ _ exclusive accepted).2 owner
+  obtain ⟨a, prefixTest⟩ := prefix_ranges l r path
+  obtain ⟨b, result⟩ := tested
+  apply located_bytes l r
+  cases hit : reap_ranges u.lo u.hi v.lo v.hi
+  · rfl
+  let m := max a b
+  have forward (extra : Nat) := prefixTest (m + extra) (by unfold m; omega)
+  have out := result (m + reapPlaceFuel) (by unfold m; omega)
+  simp [reapPlaceFuel, «reap_places$fuel», «$block_reap_places_0$fuel», first, second,
+    «$block_reap_places_2$fuel», «$block_reap_places_3$fuel», «$block_reap_places_5$fuel»,
+    «$block_reap_places_6$fuel», forward, hit, «$block_reap_places_8$fuel»,
+    «$block_reap_places_10$fuel», no] at out
 
-/-- A join can select any recorded origin of the result. The direct
-test at that place uses the two prefix directions, with both slices
-resolved against the same backing place. -/
+/-- The driver evaluates the two directions with short-circuit disjunction. -/
+def DirectResult (read : SliceExpr) (num : SliceNumber) (rangeOf : SliceRange)
+    (interval : SliceInterval) (i j : UInt32) (out : Bool) : Prop :=
+  Settles (fun n => do
+    let forward ← «prefix$fuel» (m := Option) n read num rangeOf interval i j
+    if forward then pure true else «prefix$fuel» n read num rangeOf interval j i) out
+
+/-- A join can select any recorded origin of the result, even when the
+chosen expression and the outstanding loan use distinct AST nodes. -/
 theorem branch_bytes (arms : Array ViewOrigin) (direct : UInt32 → Bool)
     (source : UInt32) (fits : arms.size < UInt64.size)
     (accepted : branchOverlap arms direct source = false)
     (arm : Fin arms.size) (chosen : arms[arm].result = source)
     (l : LocatedByte base stride read num rangeOf i u x)
     (r : LocatedByte base stride read num rangeOf arms[arm].place v y)
-    (reverse : Bool)
-    (tested : direct arms[arm].place = (reap_ranges u.lo u.hi v.lo v.hi || reverse)) :
+    (path : SharedBase read interval u.base v.base)
+    (tested : DirectResult read num rangeOf interval i arms[arm].place (direct arms[arm].place)) :
     x.address ≠ y.address := by
   have no := ((escrow_branch_exact arms direct source fits).mp accepted).2 arm chosen
-  rw [tested] at no
-  exact located_bytes l r (Bool.or_eq_false_iff.mp no).1
+  obtain ⟨a, prefixTest⟩ := prefix_ranges l r path
+  obtain ⟨b, result⟩ := tested
+  apply located_bytes l r
+  cases hit : reap_ranges u.lo u.hi v.lo v.hi
+  · rfl
+  have out := result (max a b) (by omega)
+  have forward := prefixTest (max a b) (by omega)
+  dsimp only at out forward
+  rw [forward, hit, no] at out
+  exact Option.some.inj out
 
 end Vesper.ModalCorrespondence
