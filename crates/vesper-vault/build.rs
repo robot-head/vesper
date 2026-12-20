@@ -33,8 +33,8 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // aead_limits: AES-256-GCM record limit shrinks to 10 frames.
     (
         "aead_limits",
-        "AeadKind::Aes256Gcm => AES256_RECORD_LIMIT,",
-        "AeadKind::Aes256Gcm => 10,",
+        "AeadKind::Aes256 => AES256_RECORD_LIMIT,",
+        "AeadKind::Aes256 => 10,",
     ),
     // aead_seal: wire header writes sequence + 1 instead of ticket_seq.
     (
