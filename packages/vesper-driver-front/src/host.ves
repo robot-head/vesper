@@ -217,6 +217,7 @@ pub struct HostSession {
     source: ChunkSeq[u8],
     graph: ChunkSeq[u8],
     packaged: bool,
+    retry_package_check: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
@@ -262,6 +263,7 @@ pub fn host_session_new() -> HostSession {
         source: ChunkSeq::new[u8](),
         graph: ChunkSeq::new[u8](),
         packaged: false,
+        retry_package_check: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
@@ -1233,8 +1235,7 @@ pub fn dh_interface_projections(
 fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
     let mut publics: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..parsed.m_public.len() {
-        let (from, to) = parsed
-            .names
+        let (from, to) = parsed.names
             .span(symbol_from_id(parsed.m_public.try_get(i).unwrap_or(none())));
         for k in from..to {
             publics.push(parsed.names.text_byte(k).unwrap_or(0));
@@ -1358,12 +1359,8 @@ fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, 
     Option::Some((resolved.text, resolved.module, run))
 }
 
-fn run_program_with(
-    inout s: HostSession,
-    print: bool,
-    pure: bool,
-    observe: bool
-) -> i64 eff [Ffi[StdFs]] {
+fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
+    eff [Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
     } else {
@@ -1453,12 +1450,8 @@ fn run_program_with(
 
 // The session's answer of a finished evaluation: its value's text (printed
 // when `print`), or its error or decline as the pass's failure.
-fn finish_run(
-    inout s: HostSession,
-    print: bool,
-    status: u64,
-    in message: Slice[u8]
-) -> i64 eff [Ffi[StdFs]] {
+fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[u8]) -> i64
+    eff [Ffi[StdFs]] {
     if status == RUN_OK {
         if !print {
             s.text.clear();
@@ -1482,6 +1475,7 @@ fn finish_run(
 // message as the session's text.
 impl HostSession {
     pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+        self.retry_package_check = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
             || which == STEP_CHECK_USES
@@ -2399,7 +2393,16 @@ fn graph_package_names(
 // @vesper/check-lower-input decide a package the front end finds clean);
 // `NOT_YET` when the checker declines the module.
 fn check_package(
-    inout s.{count, explain, fields, merged, text, graph, include_tests}: HostSession
+    inout s.{
+        count,
+        explain,
+        fields,
+        merged,
+        text,
+        graph,
+        include_tests,
+        retry_package_check
+    }: HostSession
 ) -> i64 {
     if s.include_tests {
         return declined(inout s, WHY_PACKAGE_TESTS_INCLUDED);
@@ -2409,15 +2412,16 @@ fn check_package(
 }
 
 fn check_joined_package(
-    inout s.{count, explain, fields, text, merged}: HostSession,
+    inout s.{count, explain, fields, text, merged, retry_package_check}: HostSession,
     in joined: Slice[u8],
 ) -> i64 {
     let text = match String::from_utf8(in joined) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_PACKAGE_TEXT_NOT_UTF8),
     };
+    let mut retry = false;
     let fields = match s.merged.try_get(0) {
-        Option::Some(merged) => checked_all_of(in text.as_str(), in merged),
+        Option::Some(merged) => checked_all_for_graph(in text.as_str(), in merged, inout retry),
         Option::None => return declined_text(inout s.text, s.explain, in WHY_PACKAGE_NOT_MERGED),
     };
     match fields {
@@ -2427,6 +2431,7 @@ fn check_joined_package(
             PASS_DONE
         },
         CheckedFields::Declined(reason) => {
+            s.retry_package_check = retry;
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -2434,9 +2439,7 @@ fn check_joined_package(
 
 const NO_HEAP_MARK: u64 = 0;
 
-pub fn dh_heap_mark() -> u64 {
-    stage2_heap_mark()
-}
+pub fn dh_heap_mark() -> u64 { stage2_heap_mark() }
 
 pub fn dh_heap_reset(mark: u64) {
     if mark != NO_HEAP_MARK {
@@ -2525,6 +2528,14 @@ pub fn dh_lint_compiler_input(in s: HostSession) -> Option[ChunkSeq[u8]] {
     let mut encoded = ChunkSeq::with_capacity[u8](size);
     encoded.extend(in graph[at..(at +% size)]);
     Option::Some(encoded)
+}
+
+pub fn dh_retry_package_check(in s: HostSession) -> bool {
+    s.retry_package_check
+        && s.packaged
+        && s.command == cmd_check()
+        && !s.include_tests
+        && !s.exclusive
 }
 
 // A standalone file above the seed's aggregate budget still passes the
@@ -3004,6 +3015,7 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
 // does not cover, a rewrite or collision error, diagnostics), is `NOT_YET`.
 fn vsys_run(
     inout s.{
+        retry_package_check,
         explain,
         text,
         command,
@@ -3050,10 +3062,12 @@ fn vsys_run(
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeDeclined(code) => {
+            s.retry_package_check = bridge_needs_frontend(code);
             return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
         },
     };
-    match checked_all_of(in source.as_str(), in lowered) {
+    let mut retry = false;
+    match checked_all_for_graph(in source.as_str(), in lowered, inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
                 if s.explain {
@@ -3070,19 +3084,37 @@ fn vsys_run(
             }
         },
         CheckedFields::Declined(reason) => {
+            s.retry_package_check = retry;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
+    report_checked_package(in name.as_slice(), s.json);
+    PASS_DONE
+}
+
+pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if s.vsys {
+        let name = match graph_root_name(in s.graph.as_slice()) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        report_checked_package(in name.as_slice(), s.json);
+    } else {
+        report_checked_package(in path, s.json);
+    }
+    true
+}
+
+fn report_checked_package(in name: Slice[u8], json: bool) eff [Ffi[StdFs]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if s.json {
+    if json {
         line.extend(in VSYS_CHECK_JSON.as_bytes());
     } else {
         line.extend(in VSYS_CHECKED.as_bytes());
-        line.extend(in name.as_slice());
+        line.extend(in name);
         line.push(CH_LF);
     }
     dh_print(STREAM_STDOUT, in line.as_slice());
-    PASS_DONE
 }
 
 const VSYS_CHECK_JSON: Str = "[]\n";
@@ -3371,9 +3403,7 @@ impl HostSession {
 }
 
 // The driver parses a standalone source itself.
-pub fn dh_front_begin() -> u32 {
-    FRONT_IN_DRIVER
-}
+pub fn dh_front_begin() -> u32 { FRONT_IN_DRIVER }
 
 // `text` on stdout as the command's output: `PASS_DONE`, or `PASS_FAILED` with
 // the write error (`No space left on device (os error 28)`) as the session's
