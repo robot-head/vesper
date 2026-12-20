@@ -15,6 +15,8 @@ pub const EOF_TERMINAL: &str = "$";
 /// Start nonterminal of the Vesper surface grammar.
 pub const START_SYMBOL: &str = "ScriptFile";
 
+const PASS_MODE: &str = "PassMode";
+
 /// A grammar symbol: either a terminal token class/literal or a nonterminal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Symbol {
@@ -1136,12 +1138,13 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ParamTypeOpt", vec![]),
         p("StrongUpdateOpt", vec![t("~>"), n("Type")]),
         p("StrongUpdateOpt", vec![]),
-        p("PassModeOpt", vec![n("PassMode")]),
+        p("PassModeOpt", vec![n(PASS_MODE)]),
         p("PassModeOpt", vec![]),
-        p("PassMode", vec![t("in")]),
-        p("PassMode", vec![t("inout")]),
-        p("PassMode", vec![t("out")]),
-        p("PassMode", vec![t("sink")]),
+        p(PASS_MODE, vec![t("in")]),
+        p(PASS_MODE, vec![t("inout")]),
+        p(PASS_MODE, vec![t("out")]),
+        p(PASS_MODE, vec![t("sink")]),
+        p(PASS_MODE, vec![t("escrow")]),
         p("PlaceTree", vec![n("BorrowModeOpt"), n("PlaceTreeBody")]),
         p("BorrowModeOpt", vec![t("in")]),
         p("BorrowModeOpt", vec![t("inout")]),
@@ -1850,10 +1853,10 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ArgListTail", vec![t(","), n("ArgListOpt")]),
         p("ArgListTail", vec![]),
         // `ghost`/`@0` in an argument is parsed via `GhostExpr` inside `Expr` (or `GhostMod PassMode Expr`).
-        p("Arg", vec![n("PassMode"), n("Expr"), n("ArgPlaceOpt")]),
+        p("Arg", vec![n(PASS_MODE), n("Expr"), n("ArgPlaceOpt")]),
         p(
             "Arg",
-            vec![n("GhostMod"), n("PassMode"), n("Expr"), n("ArgPlaceOpt")],
+            vec![n("GhostMod"), n(PASS_MODE), n("Expr"), n("ArgPlaceOpt")],
         ),
         p("Arg", vec![n("Expr"), n("ArgPlaceOpt")]),
         p(
@@ -1888,7 +1891,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         p(
             "ParenExprTail",
             vec![
-                n("PassMode"),
+                n(PASS_MODE),
                 n("Expr"),
                 t(")"),
                 t("."),
@@ -2313,6 +2316,20 @@ mod tests {
             .productions
             .iter()
             .any(|prod| prod.lhs == lhs && prod.rhs.as_slice() == rhs)
+    }
+
+    #[test]
+    fn pass_mode_predictions_select_the_keyword() {
+        const LOWER: &str = "LowerIdent";
+        let grammar = normative_ll2_grammar();
+        let table = grammar.checked_predictions().unwrap();
+        for keyword in ["in", "inout", "out", "sink", "escrow"] {
+            let selected = table.select(PASS_MODE, &[keyword, LOWER]).unwrap();
+            assert_eq!(selected.rhs, [t(keyword)]);
+            assert!(table.select(PASS_MODE, &[keyword]).is_none());
+        }
+        assert!(table.select(PASS_MODE, &[LOWER, ":"]).is_none());
+        assert!(table.select(PASS_MODE, &["escrowed", LOWER]).is_none());
     }
 
     /// The predictions of `BracketPostfixTail` agree with what the parser did

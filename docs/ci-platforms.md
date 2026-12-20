@@ -30,7 +30,6 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, and tests tagged `stage2_gate` |
 | Stage 2 runner tests | Tests tagged `stage2_runner` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
-| Aura GTK tests | `//crates/vesper-aura-gtk/...`, which builds GTK 4 from source |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
 | Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; then it starts Platforms for the pull request |
@@ -118,8 +117,9 @@ hand (`AGENTS.md`); leave hand dispatches to a maintainer.
 The native jobs run only host-specific coverage, with Cargo:
 
 - macOS: the direct-fiber ABI tests, the Pulse runtime and its kqueue
-  host-driver and pool tests, the temporary-directory symlink regression of
-  `vesper-loom-tuf`, and Mach-O executables built and run on Apple silicon
+  host-driver and pool tests, the host replay of `@vesper/loom-tuf` (snapshots
+  under the system symlinks of the temporary directory, sockets, locks), and
+  Mach-O executables built and run on Apple silicon
   (`aspect ci test-native-executables`).
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
   host-driver and pool tests, Windows-specific `vesper-alloc` tests, and COFF

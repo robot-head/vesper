@@ -568,33 +568,70 @@ impl<D: CrashMedium> CommitSink for QuarrySink<D> {
     fn outputs(&mut self) -> Result<Vec<(u64, ZSet)>, Error> {
         let limits = self.limits;
         let rows = self.db()?.scan().map_err(dberr)?;
-        let mut by_epoch: BTreeMap<u64, (usize, Vec<(Row, i64)>)> = BTreeMap::new();
-        for (_, bytes) in &rows {
-            if bytes.first() == Some(&EPOCH_TAG) {
-                let (epoch, width) = decode_epoch(bytes, limits)?;
-                by_epoch.entry(epoch).or_default().0 = width;
-            }
+        if cfg!(feature = "vesper-quarry-outputs") {
+            output_candidate(&rows, limits)
+        } else {
+            output_records(&rows, limits)
         }
-        for (_, bytes) in &rows {
-            if bytes.first() == Some(&OUTPUT_TAG) {
-                let (epoch, row, weight) = decode_output(bytes, limits)?;
-                match by_epoch.get_mut(&epoch) {
-                    Some((width, rows)) if *width == row.len() => rows.push((row, weight)),
-                    _ => return Err(Error::Storage("sink output width")),
-                }
-            }
-        }
-        let unbounded = Limits {
-            max_input_entries: usize::MAX,
-            max_rows: usize::MAX,
-            max_work: usize::MAX,
-            ..limits
-        };
-        by_epoch
-            .into_iter()
-            .map(|(e, (width, rows))| Ok((e, ZSet::consolidate(width, &rows, unbounded)?)))
-            .collect()
     }
+}
+
+fn output_candidate<I>(rows: &[(I, Vec<u8>)], limits: Limits) -> Result<Vec<(u64, ZSet)>, Error> {
+    const HEADER_WORDS: usize = 3;
+    let mut bytes = Vec::new();
+    let mut ends = Vec::with_capacity(rows.len());
+    for (_, row) in rows {
+        bytes.extend_from_slice(row);
+        ends.push(bytes.len() as u64);
+    }
+    let mut headers = Vec::new();
+    let cells =
+        crate::port::binding::sk_outputs(&bytes, &ends, limits.max_columns as u64, &mut headers)
+            .map_err(crate::port::sink_error)?;
+    let (entries, tail) = headers.as_chunks::<HEADER_WORDS>();
+    if !tail.is_empty() {
+        return Err(Error::Storage("sink record"));
+    }
+    let mut result = Vec::with_capacity(entries.len());
+    let mut start = 0;
+    for &[epoch, width, end] in entries {
+        let end = end as usize;
+        result.push((
+            epoch,
+            ZSet::from_cells(width as usize, cells[start..end].to_vec()),
+        ));
+        start = end;
+    }
+    Ok(result)
+}
+
+fn output_records<I>(rows: &[(I, Vec<u8>)], limits: Limits) -> Result<Vec<(u64, ZSet)>, Error> {
+    let mut by_epoch: BTreeMap<u64, (usize, Vec<(Row, i64)>)> = BTreeMap::new();
+    for (_, bytes) in rows {
+        if bytes.first() == Some(&EPOCH_TAG) {
+            let (epoch, width) = decode_epoch(bytes, limits)?;
+            by_epoch.entry(epoch).or_default().0 = width;
+        }
+    }
+    for (_, bytes) in rows {
+        if bytes.first() == Some(&OUTPUT_TAG) {
+            let (epoch, row, weight) = decode_output(bytes, limits)?;
+            match by_epoch.get_mut(&epoch) {
+                Some((width, rows)) if *width == row.len() => rows.push((row, weight)),
+                _ => return Err(Error::Storage("sink output width")),
+            }
+        }
+    }
+    let unbounded = Limits {
+        max_input_entries: usize::MAX,
+        max_rows: usize::MAX,
+        max_work: usize::MAX,
+        ..limits
+    };
+    by_epoch
+        .into_iter()
+        .map(|(e, (width, rows))| Ok((e, ZSet::consolidate(width, &rows, unbounded)?)))
+        .collect()
 }
 
 type Recovered<I> = (Option<(I, CommitRecord)>, usize);
@@ -796,6 +833,7 @@ mod tests {
             vec![OUTPUT_TAG],
             vec![EPOCH_TAG],
         ];
+        let mut scans = 0;
         for len in 0..=4 {
             for mut code in 0..cases.len().pow(len) {
                 let rows: Vec<_> = (0..len)
@@ -806,24 +844,71 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(
+                    output_candidate(&rows, limits),
+                    output_records(&rows, limits),
+                    "{rows:?}"
+                );
+                assert_eq!(
                     scan_candidate(&rows, limits),
                     scan_records(&rows, limits),
                     "{rows:?}"
                 );
+                scans += 1;
             }
         }
+        println!("flip-gate differential differences=0 cases={scans}");
+    }
+
+    #[test]
+    #[ignore = "manual ABBA timing in an optimized build"]
+    fn output_abba() {
+        compare_quarry("outputs", output_records, output_candidate);
+    }
+
+    #[test]
+    fn output_epochs_preserve_unsigned_order_empty_sets_and_wide_weights() {
+        let mut rows = Vec::new();
+        for epoch in [u64::MAX, 0, 1 << 63, 1] {
+            for weight in [i64::MAX, 1, -1] {
+                rows.push(((), encode_output_ref(epoch, &vec![5], weight).unwrap()));
+            }
+            for weight in [1, -1] {
+                rows.push(((), encode_output_ref(epoch, &vec![-2], weight).unwrap()));
+            }
+            rows.push(((), encode_epoch_ref(epoch, 1).unwrap()));
+        }
+        rows.push(((), encode_epoch_ref(2, 0).unwrap()));
+        let limits = Limits::default();
+        let expected = output_records(&rows, limits).unwrap();
+        assert_eq!(output_candidate(&rows, limits).unwrap(), expected);
+        rows.push(((), encode_output_ref(0, &vec![5], 1).unwrap()));
+        assert_eq!(output_candidate(&rows, limits), Err(Error::Overflow));
+        rows.push(((), vec![OUTPUT_TAG]));
+        assert_eq!(
+            output_candidate(&rows, limits),
+            Err(Error::Storage("sink output"))
+        );
     }
 
     #[test]
     #[ignore = "manual ABBA timing in an optimized build"]
     fn recovery_abba() {
+        compare_quarry("recovery", scan_records, scan_candidate);
+    }
+
+    type Scan<T> = fn(&[(usize, Vec<u8>)], Limits) -> Result<T, Error>;
+
+    fn compare_quarry<T: PartialEq + std::fmt::Debug>(
+        operation: &str,
+        reference: Scan<T>,
+        candidate: Scan<T>,
+    ) {
         use std::hint::black_box;
         use std::time::Instant;
         const EPOCHS: u64 = 512;
         const ROWS: i64 = 8;
         const SAMPLES: usize = 9;
         const REPETITIONS: usize = 8;
-        type Scan = fn(&[(usize, Vec<u8>)], Limits) -> Result<Recovered<usize>, Error>;
         let mut rows = Vec::new();
         for epoch in 0..EPOCHS {
             for value in 0..ROWS {
@@ -836,26 +921,31 @@ mod tests {
         }
         rows.push((rows.len(), encode_record_ref(&sample_record(1, EPOCHS, 2))));
         let limits = Limits::default();
-        let expected = scan_records(&rows, limits).unwrap();
-        assert_eq!(scan_candidate(&rows, limits).unwrap(), expected);
-        let measure = |scan: Scan| {
+        let expected = reference(&rows, limits).unwrap();
+        assert_eq!(candidate(&rows, limits).unwrap(), expected);
+        let measure = |scan: Scan<T>| {
             let start = Instant::now();
             for _ in 0..REPETITIONS {
                 black_box(scan(black_box(&rows), limits).unwrap());
             }
-            start.elapsed().as_secs_f64()
+            start.elapsed().as_nanos()
         };
         let mut ratios = [0.0; SAMPLES];
+        let mut pairs = Vec::with_capacity(SAMPLES);
         for ratio in &mut ratios {
-            let a = measure(scan_records);
-            let b = measure(scan_candidate);
-            let b2 = measure(scan_candidate);
-            let a2 = measure(scan_records);
-            *ratio = (b + b2) / (a + a2);
+            let a = measure(reference);
+            let b = measure(candidate);
+            let b2 = measure(candidate);
+            let a2 = measure(reference);
+            let rust = a + a2;
+            let vesper = b + b2;
+            *ratio = vesper as f64 / rust as f64;
+            pairs.push(format!("{rust}:{vesper}"));
         }
+        println!("flip-gate pairs {operation} {}", pairs.join(" "));
         ratios.sort_by(f64::total_cmp);
         eprintln!(
-            "Quarry recovery over {} entries, Vesper/Rust median {:.3}x, samples {ratios:?}",
+            "Quarry {operation} over {} entries, Vesper/Rust median {:.3}x, samples {ratios:?}",
             rows.len(),
             ratios[SAMPLES / 2]
         );
