@@ -29,11 +29,16 @@ unsafe extern "C" {
     fn vesper_highlight_ansi_render(src: *mut u64, starts: *mut u64, ends: *mut u64, classes: *mut u64, live_linear: *mut u64, rgb_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_ansi_strip(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_brand_verify_prism_geometry(channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64) -> i64;
+    fn vesper_highlight_color_apca_lc(text: i64, background: i64) -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
     fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
     fn vesper_highlight_color_hex_channels(hex: i64) -> i64;
+    fn vesper_highlight_color_linear_to_srgb(x_bits: i64) -> i64;
+    fn vesper_highlight_color_oklch_to_srgb(l_bits: i64, c_bits: i64, hue_bits: i64, out_rgb: *mut u64) -> i64;
     fn vesper_highlight_color_quantize(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_color_relative_luminance_from_lin(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
+    fn vesper_highlight_color_srgb_to_linear(c_bits: i64) -> i64;
+    fn vesper_highlight_color_srgb_to_oklch(hex: i64, out_lch: *mut u64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_stylesheet(dusk_hexes: *mut u64, dawn_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_vars(hexes: *mut u64, dst: *mut u64) -> i64;
@@ -116,6 +121,15 @@ pub fn brand_verify_prism_geometry(channel_gap_px: u16, center_width_px: u16, ro
     raw as u8
 }
 
+/// Calls `color_apca_lc` of the Vesper library `highlight` (`vesper_highlight_color_apca_lc`).
+pub fn color_apca_lc(text: u32, background: u32) -> u64 {
+    // SAFETY: `vesper_highlight_color_apca_lc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_apca_lc(text as i64, background as i64) };
+    raw as u64
+}
+
 /// Calls `color_channels_hex` of the Vesper library `highlight` (`vesper_highlight_color_channels_hex`).
 pub fn color_channels_hex(r: u8, g: u8, b: u8) -> u32 {
     // SAFETY: `vesper_highlight_color_channels_hex` has exactly this signature in the export ABI; every
@@ -143,6 +157,24 @@ pub fn color_hex_channels(hex: u32) -> u32 {
     raw as u32
 }
 
+/// Calls `color_linear_to_srgb` of the Vesper library `highlight` (`vesper_highlight_color_linear_to_srgb`).
+pub fn color_linear_to_srgb(x_bits: u64) -> u64 {
+    // SAFETY: `vesper_highlight_color_linear_to_srgb` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_linear_to_srgb(x_bits as i64) };
+    raw as u64
+}
+
+/// Calls `color_oklch_to_srgb` of the Vesper library `highlight` (`vesper_highlight_color_oklch_to_srgb`).
+pub fn color_oklch_to_srgb(l_bits: u64, c_bits: u64, hue_bits: u64, out_rgb: &mut [u64]) -> bool {
+    // SAFETY: `vesper_highlight_color_oklch_to_srgb` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_rgb, |view_out_rgb| unsafe { vesper_highlight_color_oklch_to_srgb(l_bits as i64, c_bits as i64, hue_bits as i64, view_out_rgb) });
+    raw != 0
+}
+
 /// Calls `color_quantize` of the Vesper library `highlight` (`vesper_highlight_color_quantize`).
 pub fn color_quantize(r_bits: u64, g_bits: u64, b_bits: u64) -> u32 {
     // SAFETY: `vesper_highlight_color_quantize` has exactly this signature in the export ABI; every
@@ -159,6 +191,24 @@ pub fn color_relative_luminance_from_lin(r_bits: u64, g_bits: u64, b_bits: u64) 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_color_relative_luminance_from_lin(r_bits as i64, g_bits as i64, b_bits as i64) };
     raw as u64
+}
+
+/// Calls `color_srgb_to_linear` of the Vesper library `highlight` (`vesper_highlight_color_srgb_to_linear`).
+pub fn color_srgb_to_linear(c_bits: u64) -> u64 {
+    // SAFETY: `vesper_highlight_color_srgb_to_linear` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_srgb_to_linear(c_bits as i64) };
+    raw as u64
+}
+
+/// Calls `color_srgb_to_oklch` of the Vesper library `highlight` (`vesper_highlight_color_srgb_to_oklch`).
+pub fn color_srgb_to_oklch(hex: u32, out_lch: &mut [u64]) -> bool {
+    // SAFETY: `vesper_highlight_color_srgb_to_oklch` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_lch, |view_out_lch| unsafe { vesper_highlight_color_srgb_to_oklch(hex as i64, view_out_lch) });
+    raw != 0
 }
 
 /// Calls `css_hex6` of the Vesper library `highlight` (`vesper_highlight_css_hex6`).
