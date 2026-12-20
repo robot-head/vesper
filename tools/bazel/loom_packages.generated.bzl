@@ -160,6 +160,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-preludes",
     "packages/vesper-prologue",
     "packages/vesper-proof-audit",
+    "packages/vesper-quarry-tree",
+    "packages/vesper-quarry-tree-probe",
     "packages/vesper-run",
     "packages/vesper-run-host",
     "packages/vesper-run-input",

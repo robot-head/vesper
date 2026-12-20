@@ -38,6 +38,8 @@ mod index;
 mod log;
 mod pages;
 mod shared;
+#[cfg(test)]
+mod vesper_tree;
 
 pub use btree::TreeShape;
 

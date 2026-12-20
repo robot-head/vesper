@@ -926,7 +926,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-std/hash:package"],
+            deps = [
+                "//packages/vesper-quarry-tree:package",
+                "//packages/vesper-std/hash:package",
+            ],
         ),
     ],
     "crates/vesper-resonance": [
