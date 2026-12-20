@@ -766,12 +766,14 @@ pub(crate) fn sink_encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Err
     binding::sk_encode_epoch(epoch, w(width)).map_err(sink_error)
 }
 
+#[cfg(test)]
 pub(crate) fn sink_decode_epoch(b: &[u8], max_columns: usize) -> Result<(u64, usize), Error> {
     let (epoch, width) = binding::sk_decode_epoch(b, w(max_columns)).map_err(sink_error)?;
     let width = usize::try_from(width).map_err(|_| Error::Overflow)?;
     Ok((epoch, width))
 }
 
+#[cfg(test)]
 pub(crate) fn sink_decode_output(
     b: &[u8],
     max_columns: usize,
