@@ -6,13 +6,28 @@
 //   write FILE OFFSET COUNT SEED   write COUNT bytes: byte i is SEED + 31 * i
 //   setlen FILE LENGTH
 //   sync FILE
-//   reopen                     close the device and open it again
+//   reopen [MODE]              close the device and open it again (MODE is
+//                              off, prefer or require: direct I/O)
 //   second                     open the directory while the device is open
 //
 // Each line prints `N NAME ok ...` or `N NAME err MESSAGE`; the lengths of both
 // files follow, and the bytes of both files at the end.
 use @vesper-std/fs::{IoError, read_path};
-use @vesper/quarry-device::{FileId, FsDevice, close, len, open, read_at, set_len, sync, write_at};
+use @vesper/quarry-device::{
+    DirectIo,
+    DirectMode,
+    FileId,
+    FsDevice,
+    close,
+    direct_io,
+    len,
+    open,
+    open_with,
+    read_at,
+    set_len,
+    sync,
+    write_at,
+};
 use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, parse_decimal, print};
 
 const EXIT_OK: u64 = 0;
@@ -156,12 +171,43 @@ fn command(
         // The old device is closed first, as dropping it does.
         let mut keep = device;
         close(sink keep);
-        match open(in dir) {
+        // `reopen MODE` asks for `off`, `prefer` or `require` direct I/O.
+        let moded = words.len() > 1;
+        let mode = if word_is(in words, 1, in "require") {
+            DirectMode::Require
+        } else if word_is(in words, 1, in "prefer") {
+            DirectMode::Prefer
+        } else {
+            DirectMode::Off
+        };
+        match open_with(in dir, mode) {
             Result::Ok(fresh) => {
                 device = fresh;
-                text.extend(in " ok\n".as_bytes());
+                text.extend(in " ok".as_bytes());
+                if moded {
+                    text.extend(in " direct=".as_bytes());
+                    match direct_io(in device) {
+                        DirectIo::Off => text.extend(in "off".as_bytes()),
+                        DirectIo::Active => text.extend(in "active".as_bytes()),
+                        DirectIo::Unavailable => text.extend(in "unavailable".as_bytes()),
+                    }
+                }
+                text.push(LINE_FEED);
             },
-            Result::Err(e) => push_failure(inout text, in e.text.as_slice()),
+            Result::Err(e) => {
+                if moded {
+                    // The OS error text is not compared for direct modes.
+                    text.extend(in " err\n".as_bytes());
+                    // `device` was closed above; reopen buffered so the
+                    // script can go on.
+                    match open(in dir) {
+                        Result::Ok(plain) => device = plain,
+                        Result::Err(_) => {},
+                    }
+                } else {
+                    push_failure(inout text, in e.text.as_slice());
+                }
+            },
         }
         return;
     }
