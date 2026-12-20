@@ -1,15 +1,43 @@
-// @vesper/quarry::leaf: validation of a B+Tree PAX leaf (`leaf_decode` in
+// @vesper/quarry-tree::leaf: validation of a B+Tree PAX leaf (`leaf_decode` in
 // `src/store/pages.rs`): the heap offset, the right sibling, the directory
 // permutation, the occupancy bitmap, tombstone flags, values (finite
 // floats, 0/1 booleans, heap bounds, UTF-8 text), key order, tombstones
 // without values, disjoint heap values and zeroed free slots, in the order
 // the Rust decoder checked them. The Rust wrapper has already checked the
 // header and capacity (`layout_of`).
+use self::page_format::{
+    BITMAP_ROUND,
+    BITMAP_SHIFT,
+    BYTE_MASK,
+    COL_TRIPLE,
+    FSM_PAGE,
+    HDR_CAPACITY,
+    HDR_COUNT,
+    HDR_FREE_OFFSET,
+    HDR_KIND,
+    HDR_LEVEL,
+    HDR_NCOLS,
+    HDR_PAGE_ID,
+    HDR_SIBLING,
+    HDR_TYPES,
+    KIND_LEAF,
+    LAYOUT_COLS,
+    LAYOUT_COL_PAIR,
+    LAYOUT_DIR,
+    LAYOUT_END,
+    LAYOUT_KEYS,
+    LAYOUT_TOMB,
+    LAYOUT_USED,
+    LEAF_LEVEL,
+    LEAF_MAX_COLS,
+    VAR_COL_PAIR,
+};
+use self::PAGE_SIZE;
 
-use self::gc::g64;
+pub fn g64(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
 
-const PAGE_SIZE: u64 = 16384;
-const FSM_PAGE: u64 = 1;
 const HIGH_BITS: u64 = 9259542123273814144;
 // 0x8080808080808080
 const EXP_MASK: u64 = 9218868437227405312;
@@ -53,7 +81,7 @@ fn g8(in s: Slice[u8], i: u64) -> u8 {
 }
 
 // Fixed width of a column of type tag `t` (4: an (offset, length) pair).
-fn width(t: u64) -> u64 {
+pub fn width(t: u64) -> u64 {
     if t == 4 {
         1
     } else if t == 5 || t == 6 {
@@ -208,26 +236,26 @@ pub fn check(
         at = at +% (c *% width(t));
     }
     let end = at;
-    let heap = rd16(in b, 22);
+    let heap = rd16(in b, HDR_FREE_OFFSET);
     if heap < end || heap > PAGE_SIZE {
-        return 1;
+        return LEAF_CHECK_HEAP_OFFSET;
     }
     let sib = rd32(in b, 28);
     if sib != 0 && (sib <= FSM_PAGE || sib == rd64(in b, 8)) {
-        return 2;
+        return LEAF_CHECK_SIBLING;
     }
     seen.fill(0);
     mask.fill(0);
     for pos in 0..n {
         let s = rd16(in b, dir +% (2 *% pos));
         if s >= c || g8(in seen, s) != 0 {
-            return 3;
+            return LEAF_CHECK_DIRECTORY;
         }
         seen.try_set(s, 1);
     }
     for s in 0..c {
         if bit(in b, used, s) != (g8(in seen, s) != 0) {
-            return 4;
+            return LEAF_CHECK_OCCUPANCY;
         }
     }
     let mut overlap = false;
@@ -240,17 +268,17 @@ pub fn check(
         let kt = rd64(in b, ko +% 8);
         let tf = get(in b, tomb +% s);
         if tf > 1 {
-            return 5;
+            return LEAF_CHECK_TOMBSTONE_FLAG;
         }
         if tf == 1 {
             // A tombstone: no values to read, then key order, then no
             // column may hold a value.
             if pos > 0 && (pr > kr || (pr == kr && pt >= kt)) {
-                return 10;
+                return LEAF_CHECK_KEY_ORDER;
             }
             for k in 0..ncols {
                 if !bit(in b, g64(in cols, k *% 3), s) {
-                    return 11;
+                    return LEAF_CHECK_TOMBSTONE_VALUES;
                 }
             }
         } else {
@@ -266,11 +294,11 @@ pub fn check(
                 let t = g64(in cols, kb +% 2);
                 if t == 3 {
                     if (rd64(in b, data +% (8 *% s)) & EXP_MASK) == EXP_MASK {
-                        return 6;
+                        return LEAF_CHECK_NON_FINITE_FLOAT;
                     }
                 } else if t == 4 {
                     if get(in b, data +% s) > 1 {
-                        return 7;
+                        return LEAF_CHECK_BOOLEAN;
                     }
                 } else if t == 5 || t == 6 {
                     let vo = data +% (4 *% s);
@@ -278,10 +306,10 @@ pub fn check(
                     let len = rd16(in b, vo +% 2);
                     if len != 0 {
                         if off < heap || (off +% len) > PAGE_SIZE {
-                            return 8;
+                            return LEAF_CHECK_VALUE_OUTSIDE_HEAP;
                         }
                         if t == 5 && !utf8_ok(in b, off, off +% len) {
-                            return 9;
+                            return LEAF_CHECK_NOT_UTF8;
                         }
                         if mark(inout mask, off, len) {
                             overlap = true;
@@ -290,14 +318,14 @@ pub fn check(
                 }
             }
             if pos > 0 && (pr > kr || (pr == kr && pt >= kt)) {
-                return 10;
+                return LEAF_CHECK_KEY_ORDER;
             }
         }
         pr = kr;
         pt = kt;
     }
     if overlap {
-        return 12;
+        return LEAF_CHECK_HEAP_OVERLAP;
     }
     // Zeroed free slots (13): every failure is the same status, so the
     // check goes key by key and then column by column. `used` matches
@@ -306,7 +334,7 @@ pub fn check(
         if g8(in seen, s) == 0 {
             let ko = keys +% (16 *% s);
             if (rd64(in b, ko) | rd64(in b, ko +% 8)) != 0 || get(in b, tomb +% s) != 0 {
-                return 13;
+                return LEAF_CHECK_FREE_SLOT;
             }
         }
     }
@@ -321,7 +349,7 @@ pub fn check(
                 free = free & (wrapping_shl_u64(one, wrapping_u32(tail)) -% 1);
             }
             if (get(in b, nulls +% j) & free) != 0 {
-                return 13;
+                return LEAF_CHECK_FREE_SLOT;
             }
         }
         let data = g64(in cols, kb +% 1);
@@ -337,7 +365,7 @@ pub fn check(
                     get(in b, at)
                 };
                 if v != 0 {
-                    return 13;
+                    return LEAF_CHECK_FREE_SLOT;
                 }
             }
         }
@@ -345,16 +373,13 @@ pub fn check(
     0
 }
 
-const OFF_COUNT: u64 = 20;
-const OFF_FREE_OFFSET: u64 = 22;
+// Byte offset of the heap-start field in the leaf header.
 const DIR_STRIDE: u64 = 2;
 const KEY_STRIDE: u64 = 16;
 const KEY_TS_OFF: u64 = 8;
 const VAR_CELL_STRIDE: u64 = 4;
 const VAR_LEN_OFF: u64 = 2;
-const VAR_COL_PAIR: u64 = 2;
 const SHIFT_BYTE: u64 = 8;
-const BYTE_MASK: u64 = 255;
 
 fn wr16(inout b: Slice[u8], at: u64, v: u64) {
     b.try_set(at, wrapping_u8(v & BYTE_MASK));
@@ -365,7 +390,7 @@ fn wr16(inout b: Slice[u8], at: u64, v: u64) {
 // Returns `(pos << 1) | 1` if found, or `(ins_pos << 1)` if absent.
 pub fn search(in b: Slice[u8], dir: u64, keys: u64, rowid: u64, inv_ts: u64) -> u64 {
     let mut lo: u64 = 0;
-    let mut hi: u64 = rd16(in b, OFF_COUNT);
+    let mut hi: u64 = rd16(in b, HDR_COUNT);
     loop {
         if lo >= hi {
             break;
@@ -388,7 +413,7 @@ pub fn search(in b: Slice[u8], dir: u64, keys: u64, rowid: u64, inv_ts: u64) -> 
 
 // Heap bytes held by removed versions (`PAGE_SIZE - heap_start - heap_live`).
 pub fn garbage(in b: Slice[u8], dir: u64, in var_cols: Slice[u64]) -> u64 {
-    let n = rd16(in b, OFF_COUNT);
+    let n = rd16(in b, HDR_COUNT);
     let nvar = var_cols.len() >> 1;
     let mut live: u64 = 0;
     let mut pos: u64 = 0;
@@ -413,7 +438,7 @@ pub fn garbage(in b: Slice[u8], dir: u64, in var_cols: Slice[u64]) -> u64 {
         }
         pos = pos +% 1;
     }
-    let hstart = rd16(in b, OFF_FREE_OFFSET);
+    let hstart = rd16(in b, HDR_FREE_OFFSET);
     ((PAGE_SIZE -% hstart) -% live)
 }
 
@@ -426,7 +451,7 @@ pub fn compact(
     in var_cols: Slice[u64],
     inout scratch: Slice[u8],
 ) {
-    let n = rd16(in b, OFF_COUNT);
+    let n = rd16(in b, HDR_COUNT);
     let nvar = var_cols.len() >> 1;
     let mut top: u64 = PAGE_SIZE;
     let mut pos: u64 = 0;
@@ -460,15 +485,12 @@ pub fn compact(
         pos = pos +% 1;
     }
     let _ = b.try_copy_from(end_off, in scratch[end_off..PAGE_SIZE]);
-    wr16(inout b, OFF_FREE_OFFSET, top);
+    wr16(inout b, HDR_FREE_OFFSET, top);
 }
 
 const LEAF_HEADER_FIXED: u64 = 34;
 const LEAF_MAX_CAP_HI: u64 = 4096;
-const BITMAP_ROUND: u64 = 7;
-const BITMAP_SHIFT: u64 = 3;
 const BIT_MASK_7: u64 = 7;
-const COL_TRIPLE: u64 = 3;
 const COL_DATA_OFF: u64 = 1;
 const COL_WIDTH_OFF: u64 = 2;
 const FIXED_U64_WIDTH: u64 = 8;
@@ -535,7 +557,7 @@ pub fn remove(
     in cols: Slice[u64],
     pos: u64,
 ) {
-    let n = rd16(in b, OFF_COUNT);
+    let n = rd16(in b, HDR_COUNT);
     let s = rd16(in b, dir +% (DIR_STRIDE *% pos));
     let kbase = keys +% (KEY_STRIDE *% s);
     let _ = b.try_write_u64_le(kbase, 0);
@@ -576,7 +598,7 @@ pub fn remove(
         k = k +% 1;
     }
     wr16(inout b, dir +% (DIR_STRIDE *% last), 0);
-    wr16(inout b, OFF_COUNT, last);
+    wr16(inout b, HDR_COUNT, last);
     if last == 0 {
         let mut z = end_off;
         loop {
@@ -593,7 +615,7 @@ pub fn remove(
             b.try_set(z, 0);
             z = z +% 1;
         }
-        wr16(inout b, OFF_FREE_OFFSET, PAGE_SIZE);
+        wr16(inout b, HDR_FREE_OFFSET, PAGE_SIZE);
     }
 }
 
@@ -605,15 +627,18 @@ pub fn remove(
 // COL_VAR (`a`, `b` = heap offset and length on read, pool offset and
 // length on write). `cols` is the same `(nulls, data, width)` triple per
 // column that `remove` takes.
-const COL_NULL: u64 = 0;
-const COL_FIXED: u64 = 1;
-const COL_VAR: u64 = 2;
-const ENTRY_HEAD_WORDS: u64 = 3;
-const ENTRY_COL_WORDS: u64 = 3;
-const ENTRY_COL_A: u64 = 1;
-const ENTRY_COL_B: u64 = 2;
-const ENTRY_TOMB: u64 = 2;
-const ENTRY_TS: u64 = 1;
+pub const COL_NULL: u64 = 0;
+pub const COL_FIXED: u64 = 1;
+pub const COL_VAR: u64 = 2;
+// Words of one entry: the head, then `COL_WORDS` per column.
+pub const HEAD_WORDS: u64 = 3;
+pub const ENTRY_ROWID: u64 = 0;
+pub const ENTRY_INV_TS: u64 = 1;
+pub const ENTRY_TOMB: u64 = 2;
+pub const COL_WORDS: u64 = 3;
+pub const COL_KIND: u64 = 0;
+pub const COL_FIRST: u64 = 1;
+pub const COL_LENGTH: u64 = 2;
 const VAR_LEN_CELL: u64 = 2;
 const FIXED_BOOL_WIDTH: u64 = 1;
 
@@ -626,7 +651,7 @@ fn set_bit(inout b: Slice[u8], base: u64, i: u64) {
 }
 
 fn entry_stride(ncols: u64) -> u64 {
-    ENTRY_HEAD_WORDS +% (ENTRY_COL_WORDS *% ncols)
+    HEAD_WORDS +% (COL_WORDS *% ncols)
 }
 
 // Writes the entry at `flat[entry_at..]` into physical `slot`, sets its
@@ -646,7 +671,7 @@ fn write_one(
     let mut top = top_in;
     let kbase = keys +% (KEY_STRIDE *% slot);
     let _ = b.try_write_u64_le(kbase, g64(in flat, entry_at));
-    let _ = b.try_write_u64_le(kbase +% KEY_TS_OFF, g64(in flat, entry_at +% ENTRY_TS));
+    let _ = b.try_write_u64_le(kbase +% KEY_TS_OFF, g64(in flat, entry_at +% ENTRY_INV_TS));
     b.try_set(tomb +% slot, wrapping_u8(g64(in flat, entry_at +% ENTRY_TOMB)));
     set_bit(inout b, used, slot);
     let ncols = cols.len() / COL_TRIPLE;
@@ -655,10 +680,10 @@ fn write_one(
         let nulls = g64(in cols, cb);
         let data = g64(in cols, cb +% COL_DATA_OFF);
         let width = g64(in cols, cb +% COL_WIDTH_OFF);
-        let vb = (entry_at +% ENTRY_HEAD_WORDS) +% (ENTRY_COL_WORDS *% c);
+        let vb = (entry_at +% HEAD_WORDS) +% (COL_WORDS *% c);
         let kind = g64(in flat, vb);
-        let a = g64(in flat, vb +% ENTRY_COL_A);
-        let len = g64(in flat, vb +% ENTRY_COL_B);
+        let a = g64(in flat, vb +% COL_FIRST);
+        let len = g64(in flat, vb +% COL_LENGTH);
         if kind == COL_NULL {
             set_bit(inout b, nulls, slot);
         } else {
@@ -706,17 +731,17 @@ pub fn insert(
     in flat: Slice[u64],
     in pool: Slice[u8],
 ) -> u64 {
-    let n = rd16(in b, OFF_COUNT);
+    let n = rd16(in b, HDR_COUNT);
     if n >= c {
         return 0;
     }
-    let mut hstart = rd16(in b, OFF_FREE_OFFSET);
+    let mut hstart = rd16(in b, HDR_FREE_OFFSET);
     if (hstart -% end_off) < need {
         if ((hstart -% end_off) +% garbage(in b, dir, in var_cols)) < need {
             return 0;
         }
         compact(inout b, dir, end_off, in var_cols, inout scratch);
-        hstart = rd16(in b, OFF_FREE_OFFSET);
+        hstart = rd16(in b, HDR_FREE_OFFSET);
     }
     let mut slot = c;
     for s in 0..c {
@@ -729,7 +754,7 @@ pub fn insert(
         return 0;
     }
     let top = write_one(inout b, used, keys, tomb, in cols, in flat, in pool, slot, 0, hstart);
-    wr16(inout b, OFF_FREE_OFFSET, top);
+    wr16(inout b, HDR_FREE_OFFSET, top);
     let mut k = n;
     loop {
         if k <= pos {
@@ -741,7 +766,7 @@ pub fn insert(
         k = prev;
     }
     wr16(inout b, dir +% (DIR_STRIDE *% pos), slot);
-    wr16(inout b, OFF_COUNT, n +% 1);
+    wr16(inout b, HDR_COUNT, n +% 1);
     1
 }
 
@@ -796,43 +821,33 @@ pub fn read_entries(
         let at = pos *% stride;
         let is_tomb = get(in b, tomb +% slot);
         let _ = r#out.try_set(at, rd64(in b, kbase));
-        let _ = r#out.try_set(at +% ENTRY_TS, rd64(in b, kbase +% KEY_TS_OFF));
+        let _ = r#out.try_set(at +% ENTRY_INV_TS, rd64(in b, kbase +% KEY_TS_OFF));
         let _ = r#out.try_set(at +% ENTRY_TOMB, is_tomb);
         for c in 0..ncols {
             let cb = c *% COL_TRIPLE;
             let nulls = g64(in cols, cb);
             let data = g64(in cols, cb +% COL_DATA_OFF);
             let width = g64(in cols, cb +% COL_WIDTH_OFF);
-            let vb = (at +% ENTRY_HEAD_WORDS) +% (ENTRY_COL_WORDS *% c);
+            let vb = (at +% HEAD_WORDS) +% (COL_WORDS *% c);
             if is_tomb == 0 && !bit(in b, nulls, slot) {
                 if width == FIXED_U64_WIDTH {
                     let _ = r#out.try_set(vb, COL_FIXED);
-                    let _ = r#out.try_set(vb +% ENTRY_COL_A, rd64(in b, data +% (width *% slot)));
+                    let _ = r#out.try_set(vb +% COL_FIRST, rd64(in b, data +% (width *% slot)));
                 } else if width == FIXED_BOOL_WIDTH {
                     let _ = r#out.try_set(vb, COL_FIXED);
-                    let _ = r#out.try_set(vb +% ENTRY_COL_A, get(in b, data +% slot));
+                    let _ = r#out.try_set(vb +% COL_FIRST, get(in b, data +% slot));
                 } else {
                     let cell = data +% (VAR_CELL_STRIDE *% slot);
                     let _ = r#out.try_set(vb, COL_VAR);
-                    let _ = r#out.try_set(vb +% ENTRY_COL_A, rd16(in b, cell));
-                    let _ = r#out.try_set(vb +% ENTRY_COL_B, rd16(in b, cell +% VAR_LEN_CELL));
+                    let _ = r#out.try_set(vb +% COL_FIRST, rd16(in b, cell));
+                    let _ = r#out.try_set(vb +% COL_LENGTH, rd16(in b, cell +% VAR_LEN_CELL));
                 }
             }
         }
     }
 }
 
-const OFF_PAGE_ID: u64 = 8;
-const OFF_KIND: u64 = 24;
-const OFF_LEVEL: u64 = 25;
-const OFF_CAPACITY: u64 = 26;
-const OFF_SIBLING: u64 = 28;
-const OFF_NCOLS: u64 = 32;
-const OFF_TYPES: u64 = 34;
-const KIND_LEAF_U64: u64 = 19;
-const LEAF_LEVEL_U64: u64 = 0;
 const LEAF_BUILD_SPARE: u64 = 4;
-const U64_BYTES: u64 = 8;
 
 fn wr32(inout b: Slice[u8], at: u64, v: u64) {
     let _ = b.try_write_u32_le(at, wrapping_u32(v));
@@ -879,21 +894,21 @@ pub fn build(
     if (layout_end(in type_tags, c) +% var_bytes) > PAGE_SIZE {
         return 0;
     }
-    let sib = if get(in b, OFF_KIND) == KIND_LEAF_U64 {
-        rd32(in b, OFF_SIBLING)
+    let sib = if get(in b, HDR_KIND) == KIND_LEAF {
+        rd32(in b, HDR_SIBLING)
     } else {
         0
     };
     zero_page(inout b);
-    wr64(inout b, OFF_PAGE_ID, id);
-    b.try_set(OFF_KIND, wrapping_u8(KIND_LEAF_U64));
-    b.try_set(OFF_LEVEL, wrapping_u8(LEAF_LEVEL_U64));
-    wr32(inout b, OFF_SIBLING, sib);
+    wr64(inout b, HDR_PAGE_ID, id);
+    b.try_set(HDR_KIND, wrapping_u8(KIND_LEAF));
+    b.try_set(HDR_LEVEL, wrapping_u8(LEAF_LEVEL));
+    wr32(inout b, HDR_SIBLING, sib);
     let ncols = type_tags.len();
-    wr16(inout b, OFF_NCOLS, ncols);
-    let _ = b.try_copy_from(OFF_TYPES, in type_tags);
-    wr16(inout b, OFF_CAPACITY, c);
-    let mut at = OFF_TYPES +% ncols;
+    wr16(inout b, HDR_NCOLS, ncols);
+    let _ = b.try_copy_from(HDR_TYPES, in type_tags);
+    wr16(inout b, HDR_CAPACITY, c);
+    let mut at = HDR_TYPES +% ncols;
     at = at +% (at & 1);
     let bm = (c +% BITMAP_ROUND) >> BITMAP_SHIFT;
     let dir = at;
@@ -942,8 +957,8 @@ pub fn build(
         wr16(inout b, dir +% (DIR_STRIDE *% ei), ei);
         ei = ei +% 1;
     }
-    wr16(inout b, OFF_COUNT, n);
-    wr16(inout b, OFF_FREE_OFFSET, top);
+    wr16(inout b, HDR_COUNT, n);
+    wr16(inout b, HDR_FREE_OFFSET, top);
     1
 }
 
@@ -1026,36 +1041,28 @@ pub fn split_candidates(in sizes: Slice[u64], leaf_max: u64) -> ChunkSeq[u64] {
     ks
 }
 
-const LAYOUT_DIR_OFF: u64 = 0;
-const LAYOUT_USED_OFF: u64 = 1;
-const LAYOUT_KEYS_OFF: u64 = 2;
-const LAYOUT_TOMB_OFF: u64 = 3;
-const LAYOUT_END_OFF: u64 = 4;
-const LAYOUT_COLS_OFF: u64 = 5;
-const LAYOUT_COL_PAIR: u64 = 2;
-
 pub fn layout(in type_tags: Slice[u8], c: u64, inout dst: Slice[u64]) {
     let ncols = type_tags.len();
     let mut at = LEAF_HEADER_FIXED +% ncols;
     at = at +% (at & 1);
-    dst.try_set(LAYOUT_DIR_OFF, at);
+    dst.try_set(LAYOUT_DIR, at);
     let bm = (c +% BITMAP_ROUND) >> BITMAP_SHIFT;
     at = at +% (DIR_STRIDE *% c);
-    dst.try_set(LAYOUT_USED_OFF, at);
+    dst.try_set(LAYOUT_USED, at);
     at = at +% bm;
-    dst.try_set(LAYOUT_KEYS_OFF, at);
+    dst.try_set(LAYOUT_KEYS, at);
     at = at +% (KEY_STRIDE *% c);
-    dst.try_set(LAYOUT_TOMB_OFF, at);
+    dst.try_set(LAYOUT_TOMB, at);
     at = at +% c;
     for i in 0..ncols {
-        let base = LAYOUT_COLS_OFF +% (i *% LAYOUT_COL_PAIR);
+        let base = LAYOUT_COLS +% (i *% LAYOUT_COL_PAIR);
         dst.try_set(base, at);
         at = at +% bm;
         dst.try_set(base +% 1, at);
         let w = width(widen_u64(g8(in type_tags, i)));
         at = at +% (c *% w);
     }
-    dst.try_set(LAYOUT_END_OFF, at);
+    dst.try_set(LAYOUT_END, at);
 }
 
 const ENTRY_FIXED_OVERHEAD: u64 = 20;
@@ -1070,17 +1077,29 @@ pub fn entry_bytes(in type_tags: Slice[u8], var_len: u64) -> u64 {
     ((ENTRY_FIXED_OVERHEAD +% fixed) +% (ncols +% var_len))
 }
 
-const LEAF_NCOLS_AT_U64: u64 = 32;
-const LEAF_TYPES_AT_U64: u64 = 34;
-const LEAF_MAX_COLS_U64: u64 = 128;
 const TAG_MIN_U64: u64 = 1;
 const TAG_MAX_U64: u64 = 6;
-const LEAF_BAD_NCOLS: u64 = 18446744073709551615;
-const LEAF_BAD_TYPE: u64 = 18446744073709551614;
+// Status codes of `check`: 0 is a valid leaf.
+pub const LEAF_CHECK_HEAP_OFFSET: u64 = 1;
+pub const LEAF_CHECK_SIBLING: u64 = 2;
+pub const LEAF_CHECK_DIRECTORY: u64 = 3;
+pub const LEAF_CHECK_OCCUPANCY: u64 = 4;
+pub const LEAF_CHECK_TOMBSTONE_FLAG: u64 = 5;
+pub const LEAF_CHECK_NON_FINITE_FLOAT: u64 = 6;
+pub const LEAF_CHECK_BOOLEAN: u64 = 7;
+pub const LEAF_CHECK_VALUE_OUTSIDE_HEAP: u64 = 8;
+pub const LEAF_CHECK_NOT_UTF8: u64 = 9;
+pub const LEAF_CHECK_KEY_ORDER: u64 = 10;
+pub const LEAF_CHECK_TOMBSTONE_VALUES: u64 = 11;
+pub const LEAF_CHECK_HEAP_OVERLAP: u64 = 12;
+pub const LEAF_CHECK_FREE_SLOT: u64 = 13;
+
+pub const LEAF_BAD_NCOLS: u64 = 18446744073709551615;
+pub const LEAF_BAD_TYPE: u64 = 18446744073709551614;
 
 pub fn read_types(in b: Slice[u8], inout tags: Slice[u8]) -> u64 {
-    let n = rd16(in b, LEAF_NCOLS_AT_U64);
-    if n == 0 || n > LEAF_MAX_COLS_U64 {
+    let n = rd16(in b, HDR_NCOLS);
+    if n == 0 || n > LEAF_MAX_COLS {
         return LEAF_BAD_NCOLS;
     }
     let mut i: u64 = 0;
@@ -1088,7 +1107,7 @@ pub fn read_types(in b: Slice[u8], inout tags: Slice[u8]) -> u64 {
         if i >= n {
             break;
         }
-        let raw = g8(in b, LEAF_TYPES_AT_U64 +% i);
+        let raw = g8(in b, HDR_TYPES +% i);
         let t = widen_u64(raw);
         if t < TAG_MIN_U64 || t > TAG_MAX_U64 {
             return LEAF_BAD_TYPE;

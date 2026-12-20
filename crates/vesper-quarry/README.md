@@ -520,7 +520,11 @@ pages, on the same `Device` crash model as `durable::Db`, with its own WAL.
   `(rowid, !commit_ts)` and a tombstone bitmap. A free-space bitmap (page 1)
   records free pages; freed pages and leaf slots are reused, and leaf heaps
   are compacted when tombstoned or collected versions leave garbage. Rows are
-  at most 4,096 encoded bytes.
+  at most 4,096 encoded bytes. The page layer and the tree operations (insert,
+  remove, split, merge, rebalance, visit, structure check) also exist as the
+  Vesper package `@vesper/quarry-tree` over a `Pager` trait; the
+  `store::vesper_tree` test replays generated scripts on both trees and
+  compares every result and every page.
 * **MVCC.** `begin` takes a snapshot at the newest durable commit. Writes are
   buffered per transaction (deferred update, no steal) under no-wait
   record-level locks on `(table, rowid)`; a lock held by another transaction,
