@@ -190,7 +190,6 @@ The native reader applies these limits independently.
 | Members per expanded world | 4,096 |
 | Member references across all expanded scopes | 1,048,576 |
 | Parsed or generated type depth | 100 |
-| Alias or export dependency traversal depth | 64 |
 | Generated output per language | 8 MiB |
 
 It reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
