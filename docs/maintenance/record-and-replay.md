@@ -1,8 +1,8 @@
 # Record and replay
 
-The Rust tests of ported crates and of the command-line tool are not kept as
-Rust. Their cases were recorded once, from the Rust tests at the
-`rust-compiler-final` tag, as golden files, and Vesper packages replay them.
+Vesper packages replay library and command-line tests from golden files.
+Most recordings use the Rust tests at the `rust-compiler-final` tag.
+The provenance header in a recording identifies its source.
 `aspect acceptance test-goldens` runs every replay and checks that each one
 can fail.
 
@@ -287,6 +287,12 @@ and spans, and the tensor messages and source fragments. The evaluator and
 JIT must both print each accepted capability program's recorded result.
 The replay checks the source of `lean/CapabilityEffects.lean` and runs Lean
 when `VESPER_LEAN` names the absolute path to the executable.
+
+`tests/cli/checker-language` checks the shipped compiler's full diagnostics
+and execution results for type aliases, patterns, enums, loops and tuples.
+The 42 alias calls and 53 language calls include multi-package fixtures.
+The value enum import uses a relative path to a sibling package so the
+replay can restore both packages in one scratch directory.
 
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
