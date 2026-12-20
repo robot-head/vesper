@@ -1050,6 +1050,11 @@ fn world_includes_share_declarations_across_expanded_worlds() {
     };
     let full = chain(SCOPES, false);
     compare_port(&full, TARGET, &generate(&full, Some(TARGET)).unwrap());
+    let too_deep = chain(SCOPES + 1, false);
+    assert_eq!(
+        wit_bindings(too_deep.as_bytes(), TARGET).unwrap_err(),
+        WIT_TOO_LARGE
+    );
     let large = chain(EXPANDING, true);
     for selector in [TARGET, "w45", "w90"] {
         compare_port(&large, selector, &generate(&large, Some(selector)).unwrap());
@@ -1064,6 +1069,28 @@ fn world_includes_share_declarations_across_expanded_worlds() {
     for selector in ["base", "left", "right", "child"] {
         compare_port(FORK, selector, &generate(FORK, Some(selector)).unwrap());
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn independent_scopes_do_not_consume_dependency_depth() {
+    use std::fmt::Write;
+
+    const WIDTH: usize = 257;
+    let mut source = String::from("package ex:root;");
+    for index in 0..WIDTH {
+        write!(source, " world w{index} {{}}").unwrap();
+    }
+    compare_port(&source, "w256", &generate(&source, Some("w256")).unwrap());
+    for index in 0..WIDTH {
+        write!(source, " package ex:p{index} {{ world main {{}} }}").unwrap();
+    }
+    let selector = "ex:p256/main";
+    compare_port(
+        &source,
+        selector,
+        &generate(&source, Some(selector)).unwrap(),
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
