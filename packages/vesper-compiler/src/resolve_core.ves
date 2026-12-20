@@ -219,6 +219,17 @@ fn c_type(at: i64, depth: i64) -> CTypeAt eff [Fail[CheckError], Fail[Diag], Fai
             CTypeAt { ty: CType { tag: c_function_tag(), at: t.start }, next: sig.body }
         } else if t.kind == lparen_kind() && c_kind(t.end) == rparen_kind() {
             CTypeAt { ty: CType { tag: c_unit_tag(), at: 0 }, next: c_next(t.end) }
+        } else if t.kind == lparen_kind() {
+            let left = c_type(t.end, depth + 1);
+            let right = c_type(c_take(left.next, comma_kind()), depth + 1);
+            if left.ty.tag != c_int_tag() || right.ty.tag != c_int_tag() {
+                let unsupported = c_unsupported(c_rule_type(), at);
+            }
+            let masks = c_allowed(left.ty) * c_kind_radix() + c_allowed(right.ty);
+            CTypeAt {
+                ty: CType { tag: c_pair_tag(), at: masks },
+                next: c_take(right.next, rparen_kind())
+            }
         } else if t.kind == upper_kind() || t.kind == lower_kind() {
             let builtin = t.end - t.start > word_bytes()
                 && (word(t.start, t.start + word_bytes()) == arith_word_head()
@@ -248,6 +259,7 @@ fn c_type(at: i64, depth: i64) -> CTypeAt eff [Fail[CheckError], Fail[Diag], Fai
             };
             if c_kind(t.end) == lbracket_kind()
                 && (c_word(at, c_slice_word())
+                    || c_word(at, option_word())
                     || (t.end - t.start > word_bytes()
                         && word(t.start, t.start + word_bytes()) == c_chunk_seq_head()
                         && word(t.start + word_bytes(), t.end) == c_chunk_seq_tail()))
@@ -263,6 +275,8 @@ fn c_type(at: i64, depth: i64) -> CTypeAt eff [Fail[CheckError], Fail[Diag], Fai
                     ty: CType {
                         tag: if c_word(at, c_slice_word()) {
                             c_slice_tag()
+                        } else if c_word(at, option_word()) {
+                            c_option_tag()
                         } else {
                             c_sequence_tag()
                         },
@@ -350,6 +364,37 @@ fn c_params_end(
 }
 
 // @verify ensures result.effects >= 0 ==> result.body == c_row_end(result.effects)
+// A single explicit type parameter is represented by its declaration offset.
+fn c_type_binder(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let open = c_next(c_next(c_function_head(at)));
+    if c_kind(open) == lbracket_kind() {
+        let binder = c_next(open);
+        let end = c_take(c_take(binder, upper_kind()), rbracket_kind());
+        binder
+    } else {
+        -1
+    }
+}
+
+fn c_bound_type(
+    at: i64,
+    cursor: i64
+) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if c_kind(cursor) == eof_kind() {
+        false
+    } else {
+        let d = c_decl(cursor);
+        if at >= d.end {
+            c_bound_type(at, d.end)
+        } else if d.kind == fn_kind() {
+            let binder = c_type_binder(c_fn_at(d.start));
+            binder >= 0 && c_name(c_token(binder), c_token(at))
+        } else {
+            false
+        }
+    }
+}
+
 fn c_signature(
     at: i64,
     named: bool,
@@ -357,6 +402,11 @@ fn c_signature(
 ) -> CSignature eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let next = c_take(c_function_head(at), fn_kind());
     let next = if named { c_next(next) } else { next };
+    let next = if named && c_kind(next) == lbracket_kind() {
+        c_next(c_next(c_type_binder(at)))
+    } else {
+        next
+    };
     let next = if c_kind(next) == at_kind() {
         c_next(c_next(next))
     } else {
@@ -484,8 +534,10 @@ fn c_valid_type(
 ) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if depth > c_max_type_depth() {
         c_unsupported(c_rule_recursion(), start)
+    } else if ty.tag == c_option_tag() {
+        c_valid_type(c_type(ty.at, depth + 1).ty, start, end, depth + 1)
     } else if ty.tag == c_nominal_tag() {
-        if c_find(c_token(ty.at), c_any_adt_kind(), 0) < 0 {
+        if !c_bound_type(ty.at, 0) && c_find(c_token(ty.at), c_any_adt_kind(), 0) < 0 {
             c_error(c_e_type_arity(), start, end)
         } else {
             0
@@ -654,6 +706,9 @@ fn c_compatible(
     if depth > c_max_type_depth() {
         let limit = c_limit(0);
         false
+    } else if expected.tag == c_pair_tag() && actual.tag == c_pair_tag() {
+        let shared = expected.at & actual.at;
+        shared / c_kind_radix() != 0 && shared % c_kind_radix() != 0
     } else if expected.tag == c_function_tag() && actual.tag == c_function_tag() {
         let en = c_function_named(expected.at);
         let an = c_function_named(actual.at);
