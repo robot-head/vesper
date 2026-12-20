@@ -433,12 +433,15 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaPredQueue.lean",
         "packages/vesper-egraph/proofs/ArenaParamShift.lean",
         "packages/vesper-egraph/proofs/ArenaAlias.lean",
+        "packages/vesper-egraph/proofs/ArenaPredScan.lean",
+        "packages/vesper-egraph/proofs/ArenaPredMachine.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
         "packages/vesper-egraph/proofs/ArenaFrameReservation.lean",
         "packages/vesper-egraph/proofs/ArenaFrameSpills.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBytes.lean",
+        "packages/vesper-egraph/proofs/ArenaFrameCallers.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -494,6 +497,8 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalGraphRun.lean",
         "packages/vesper-check-diagnostics/ModalNominal.lean",
         "packages/vesper-check-diagnostics/ModalSpelling.lean",
+        "packages/vesper-check-diagnostics/ModalDispatch.lean",
+        "packages/vesper-check-diagnostics/ModalCrossing.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -948,6 +953,110 @@ _FIELD_TESTS = """test {
     fn test_method_spelling_last() -> bool { spelling_probe(2, in "RegionSeq") }
     fn test_method_spelling_missing() -> bool { spelling_probe(3, in "") }
 
+    fn dispatch_read(id: u32) -> ExprNode {
+        ExprNode { kind: if id == 0 { EX_NAME } else { EX_FIELD }, start: 0, end: 0, a: id, b: id, c: 0, d: 0, e: 0 }
+    }
+
+    fn dispatch_place(x: ExprNode) -> Option[Value] {
+        if x.a == 1 { return Option::None; }
+        let mut value = plain(99, 0);
+        if x.a == 2 { value.name = 11; }
+        Option::Some(value)
+    }
+
+    fn dispatch_owner(x: ExprNode) -> u32 { if x.a == 3 { 12 } else { 99 } }
+    fn dispatch_method(owner: u32, key: u32) -> u32 {
+        if owner == 11 && key == 2 { 20 } else if owner == 12 && key == 3 { 21 } else { 99 }
+    }
+
+    fn dispatch_step(inout n: u32, id: u32, ghost: bool, pass: u8) -> Value {
+        n = n +% 1;
+        let mut value = plain(99, 8);
+        if ghost && pass == TyPass::In { value.callable = id; }
+        value
+    }
+
+    fn dispatch_probe(id: u32, sealed: bool, expect: u32, count: u64, visits: u32) -> bool {
+        let mut n: u32 = 0;
+        let (selected, receiver, indirect) = resolve[u32](
+            in dispatch_read, in dispatch_place, in dispatch_owner, in dispatch_method,
+            in dispatch_step, 99, inout n, dispatch_read(id), true, sealed,
+        );
+        selected == expect && receiver == count && n == visits
+            && indirect.bits == if visits == 0 { 0 } else { 8 }
+    }
+
+    fn test_method_dispatch_free() -> bool { dispatch_probe(0, false, 0, 0, 1) }
+    fn test_method_dispatch_no_place() -> bool { dispatch_probe(1, false, 1, 0, 1) }
+    fn test_method_dispatch_typed() -> bool { dispatch_probe(2, false, 20, 1, 0) }
+    fn test_method_dispatch_self() -> bool { dispatch_probe(3, true, 21, 1, 0) }
+    fn test_method_dispatch_miss() -> bool { dispatch_probe(4, false, 4, 0, 1) }
+    fn test_method_dispatch_sealed() -> bool { dispatch_probe(4, true, 99, 0, 0) }
+
+    fn call_probe(id: u32, seal_name: u32, open_name: u32, expect: u32, count: u64, visits: u32) -> bool {
+        let mut n: u32 = 0;
+        let (selected, receiver, indirect) = dispatch_call[u32](
+            in dispatch_read, in dispatch_place, in dispatch_owner, in dispatch_method,
+            in dispatch_step, 99, inout n, seal_name, open_name, dispatch_read(id), true,
+        );
+        selected == expect && receiver == count && n == visits
+            && indirect.bits == if visits == 0 { 0 } else { 8 }
+    }
+
+    fn test_method_call_seal() -> bool { call_probe(0, 0, 99, 99, 0, 0) }
+    fn test_method_call_open() -> bool { call_probe(0, 99, 0, 99, 0, 0) }
+    fn test_method_call_unsealed() -> bool { call_probe(0, 99, 99, 0, 0, 1) }
+    fn test_method_call_unresolved_field() -> bool { call_probe(4, 99, 99, 4, 0, 1) }
+    fn test_method_call_field() -> bool { call_probe(3, 3, 3, 21, 1, 0) }
+
+    fn cross_read(id: u32) -> ExprNode {
+        ExprNode { kind: EX_NAME, start: id, end: id +% 1, a: 0, b: 0, c: 0, d: 0, e: 0 }
+    }
+    fn cross_required(f: FnNode, ty: u32) -> u64 {
+        if ty == 0 { MODE_PORTABLE_BIT } else { 0 }
+    }
+    fn cross_marks(ty: u32) -> u64 { if ty == 3 { MODE_CONTENDED_BIT } else { 0 } }
+    fn cross_facts(ty: u32, generics: u32) -> u64 {
+        if ty == 2 && generics == 0 { MODE_LIFO_BIT } else { 0 }
+    }
+    fn cross_foreign(effects: u32) -> bool { effects == 1 }
+
+    fn cross_probe(bits: u64, ty: u32, pass: u8, receiver: bool, effects: u32, prior: bool) -> u64 {
+        let mut lists = ChunkSeq::new[ListRef]();
+        lists.push(ListRef { first: 0, len: 1 });
+        let f = FnNode { name: 0, fip: false, generics: 0, params: 0, result: 0, effects, body: 0, start: 0, end: 0 };
+        let p = ParamNode { name: 0, pass, projections: 0, projection_passes: 0, ty, start: 0, end: 0 };
+        let mut v = plain(99, bits);
+        v.ty = ty;
+        let mut error: Option[GateDiagnostic] = Option::None;
+        if prior { fail(inout error, GateReason::GhostLeak, cross_read(5)); }
+        argument_crossing(
+            in cross_facts, in cross_marks, 1, 99, in lists, in cross_required, in cross_foreign,
+            in cross_read, inout error, receiver, f, p, v, pass, cross_read(7), 11,
+        );
+        match error {
+            Option::None => 0,
+            Option::Some(d) => match d.reason {
+                GateReason::GhostLeak if d.start == 5 && d.end == 6 => d.start,
+                GateReason::Lifo if d.start == 7 && d.end == 8 => d.start,
+                GateReason::ModeMismatch if d.start == 11 && d.end == 12 => d.start,
+                _ => 99,
+            },
+        }
+    }
+
+    fn test_method_cross_prior() -> bool { cross_probe(MODE_PINNED_BIT, 0, TyPass::In, false, 0, true) == 5 }
+    fn test_method_cross_receiver() -> bool { cross_probe(MODE_PINNED_BIT, 0, TyPass::In, true, 0, false) == 0 }
+    fn test_method_cross_argument() -> bool { cross_probe(MODE_PINNED_BIT, 0, TyPass::In, false, 0, false) == 11 }
+    fn test_method_cross_lifo() -> bool { cross_probe(MODE_LIFO_BIT, 1, TyPass::Sink, false, 0, false) == 7 }
+    fn test_method_cross_retained() -> bool { cross_probe(MODE_LIFO_BIT, 2, TyPass::Sink, false, 0, false) == 0 }
+    fn test_method_cross_foreign() -> bool { cross_probe(MODE_LIFO_BIT, 2, TyPass::Sink, false, 1, false) == 7 }
+    fn test_method_cross_foreign_read() -> bool { cross_probe(MODE_LIFO_BIT, 2, TyPass::In, false, 1, false) == 0 }
+    fn test_method_cross_confirmed() -> bool { cross_probe(MODE_CONTENDED_BIT, 3, TyPass::Inout, false, 0, false) == 11 }
+    fn test_method_cross_unknown() -> bool { cross_probe(MODE_CONTENDED_BIT, 99, TyPass::Inout, false, 0, false) == 11 }
+    fn test_method_cross_inferred() -> bool { cross_probe(MODE_CONTENDED_BIT, 1, TyPass::Inout, false, 0, false) == 0 }
+    fn test_method_cross_both() -> bool { cross_probe(MODE_LIFO_BIT | MODE_PINNED_BIT, 0, TyPass::Sink, false, 0, false) == 7 }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -971,6 +1080,28 @@ _METHOD_TESTS = [
     "test_method_spelling_empty",
     "test_method_spelling_last",
     "test_method_spelling_missing",
+    "test_method_dispatch_free",
+    "test_method_dispatch_no_place",
+    "test_method_dispatch_typed",
+    "test_method_dispatch_self",
+    "test_method_dispatch_miss",
+    "test_method_dispatch_sealed",
+    "test_method_call_seal",
+    "test_method_call_open",
+    "test_method_call_unsealed",
+    "test_method_call_unresolved_field",
+    "test_method_call_field",
+    "test_method_cross_prior",
+    "test_method_cross_receiver",
+    "test_method_cross_argument",
+    "test_method_cross_lifo",
+    "test_method_cross_retained",
+    "test_method_cross_foreign",
+    "test_method_cross_foreign_read",
+    "test_method_cross_confirmed",
+    "test_method_cross_unknown",
+    "test_method_cross_inferred",
+    "test_method_cross_both",
     "test_method_graph_tuple",
     "test_method_graph_alias",
     "test_method_graph_parameter",
@@ -1448,6 +1579,79 @@ def _spelling_input(ctx, root):
     # Keep this generated record distinct from LookupExtract's arena Interner.
     return pieces.replace("Interner", "ModalInterner")
 
+_MODAL_CALLS = "packages/vesper-check-diagnostics/src/modal_calls.ves"
+
+def _dispatch_input(ctx, root, resolver):
+    # Resolve observes the AST and graph through readers. Only visit can
+    # change the caller's flow, which stays polymorphic and inout here.
+    types = ctx.std.fs.read_to_string(root + "/" + _CHECK_TYPES_SOURCE)
+    passes = _checker_piece(types, "pub enum TyPass: _ {", "pub copy struct TypeNode {")
+    body = _checker_piece(resolver, "pub fn resolve(", "pub fn check_arguments(")
+    args = """pub fn resolve[S](
+    in read: fn(u32) -> ExprNode,
+    in project: fn(ExprNode) -> Option[Value],
+    in fallback: fn(ExprNode) -> u32,
+    in lookup: fn(u32, u32) -> u32,
+    in step: fn(inout S, u32, bool, u8) -> Value,
+    missing: u32,
+    inout s: S,"""
+    body = _arena_bind(body, "pub fn resolve(\n    in a: Ast,\n    in g: ChunkSeq[u64],\n    inout s: Flow,", args)
+    body = _arena_bind(body, "expr_at(in a, e.a)", "read(e.a)")
+    body = _arena_bind(body, "expr_at(in a, target.a)", "read(target.a)")
+    body = _arena_bind(body, "place(in a, in g, in s, x)", "project(x)")
+    body = _arena_bind(body, "self_owner(in a, s.owner, x)", "fallback(x)")
+    body = _arena_bind(body, "method(in a, owner, target.b)", "lookup(owner, target.b)")
+    body = body.replace("none()", "missing")
+    body = _arena_bind(body, "plain(0)", "plain(missing, 0)")
+    body = _arena_bind(body, "visit(in a, in g, inout s,", "step(inout s,")
+    source = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
+    call = _checker_piece(source, "pub fn call(", "    let mut f = fn_node(in a, id);")
+    head = "pub fn call(\n    in a: Ast,\n    in g: ChunkSeq[u64],\n    inout s: Flow,\n    site: u32,"
+    call = _arena_bind(call, head, args.replace("resolve[S]", "dispatch_call[S]") + "\n    seal_name: u32,\n    open_name: u32,")
+    call = _arena_bind(call, ") -> Value {", ") -> (u32, u64, Value) {")
+    call = _arena_bind(call, "expr_at(in a, e.a)", "read(e.a)")
+    call = _arena_bind(call, "symbol(in a, SEAL)", "seal_name")
+    call = _arena_bind(call, "symbol(in a, OPEN)", "open_name")
+    call = _arena_bind(call, "resolve(in a, in g, inout s,", "resolve[S](in read, in project, in fallback, in lookup, in step, missing, inout s,")
+    return passes + "\n" + body + "\n" + call.replace("none()", "missing") + "\n    (id, receiver, indirect)\n}"
+
+_MODAL_GATE = "packages/vesper-check-diagnostics/src/gate_diagnostic.ves"
+_MODAL_BUILTINS = "packages/vesper-check-diagnostics/src/modal_builtins.ves"
+
+def _crossing_input(ctx, root):
+    gate = ctx.std.fs.read_to_string(root + "/" + _MODAL_GATE)
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    builtins = ctx.std.fs.read_to_string(root + "/" + _MODAL_BUILTINS)
+    calls = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
+    fail = _checker_piece(state, "pub fn fail(", "pub fn plain(")
+    fail = _arena_bind(fail, "inout s.{error}: Flow", "inout error: Option[GateDiagnostic]")
+    fail = fail.replace("s.error", "error")
+    queries = "in scoped: fn(u32, u32) -> u64, in annotation: fn(u32) -> u64, caller_generics: u32, missing: u32,"
+    test = _checker_piece(builtins, "pub fn definitely_contended(", "pub fn destination(")
+    test = _arena_bind(test, "in a: Ast, in g: ChunkSeq[u64], in s: Flow,", queries)
+    test = _arena_bind(test, "fn_node(in a, s.owner).generics", "caller_generics")
+    test = _arena_bind(test, "scoped_facts(in a, in g,", "scoped(")
+    test = _arena_bind(test, "annotation(in a,", "annotation(")
+    body = _checker_piece(calls, "        let required = if self_arg", "        for j in 0..list_len(in a, f.generics)")
+    body = _arena_bind(body, "list_len(in a,", "list_len(in lists,")
+    body = _arena_bind(body, "annotation(in a,", "annotation(")
+    body = _arena_bind(body, "requirements(in a, in g,", "requirements(")
+    body = _arena_bind(body, "scoped_facts(in a, in g,", "scoped(")
+    body = _arena_bind(body, "has_ffi_effect(in a,", "has_ffi_effect(")
+    body = _arena_bind(body, "definitely_contended(in a, in g, in s,", "definitely_contended(in scoped, in annotation, caller_generics, missing,")
+    body = _arena_bind(body, "expr_at(in a, arg.expr)", "read(arg_expr)")
+    return "\n".join([
+        _checker_piece(gate, "pub copy enum GateReason {", "// These signatures need the source CFG"),
+        _checker_piece(gate, "pub fn reject_gate(", "pub fn reject_bound_marker("),
+        fail, test.replace("none()", "missing"),
+        "pub fn argument_crossing(" + queries,
+        "    in lists: ChunkSeq[ListRef], in requirements: fn(FnNode, u32) -> u64,",
+        "    in has_ffi_effect: fn(u32) -> bool, in read: fn(u32) -> ExprNode,",
+        "    inout s: Option[GateDiagnostic], self_arg: bool, f: FnNode, p: ParamNode,",
+        "    v: Value, pass: u8, e: ExprNode, arg_expr: u32,",
+        ") {", body, "}",
+    ])
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1488,6 +1692,8 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_graph_input(ctx, root, ast))
     parts.append(_nominal_input(ctx, root))
     parts.append(_spelling_input(ctx, root))
+    parts.append(_dispatch_input(ctx, root, resolver))
+    parts.append(_crossing_input(ctx, root))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -8733,6 +8939,17 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
         || blocks.raw.f.val(p2).b != first_row || blocks.raw.f.val(p2).ty != TyCode::I8 { return false; }
     blocks.raw.f.change_to_alias(p3, p2);
     if blocks.raw.f.val(p3).a != p0 || blocks.raw.f.resolve(invalid()) != invalid() { return false; }
+    // Resolve two equal inputs through an alias and ignore a trailing self edge.
+    let repeated = blocks.raw.append_block_param(first_row, TyCode::I64);
+    pending.declare_block_predecessor(first_row, 53);
+    pending.results.push(p3);
+    pending.results.push(p0);
+    pending.results.push(repeated);
+    pending.push_call(CALL_FINISH, repeated, first_row);
+    if pending.run_state_machine(inout blocks.raw.f, 0, TyCode::I64) != p0
+        || pending.results.len() != 1 || u32_at(in pending.results, 0) != separate
+        || pending.call_kind.len() != 0 || pending.call_a.len() != 0 || pending.call_b.len() != 0
+        || blocks.raw.f.resolve(repeated) != p0 || blocks.raw.f.nparams(first_row) != 1 { return false; }
     blocks.raw.fail("rejected spill slot");
     let rejected_slot = create_stack_slot(inout blocks, WORD_BYTES, SLOT_ALIGN_SHIFT);
     if rejected_slot.id != invalid() || blocks.raw.f.slots.len() != before_read +% 1 { return false; }
@@ -9376,6 +9593,40 @@ fn main() -> u64 {
     if branches.ssa.pred(then_block, 0) != instruction || branches.ssa.pred(else_block, 0) != instruction {
         return 73;
     }
+    // Both incoming blocks define two variables. Only the differing one needs a parameter.
+    let join = branches.create_block();
+    let uniform = branches.declare_var(TyCode::I64);
+    let differing = branches.declare_var(TyCode::I64);
+    branches.position = then_block;
+    branches.def_var(uniform, low);
+    branches.def_var(differing, high);
+    branches.jump(join, in empty_args.as_slice());
+    let left_jump = branches.last;
+    branches.position = else_block;
+    branches.def_var(uniform, low);
+    branches.def_var(differing, low);
+    branches.jump(join, in empty_args.as_slice());
+    let right_jump = branches.last;
+    branches.position = join;
+    let merged = branches.use_var(uniform);
+    let retained = branches.use_var(differing);
+    if !branches.ok() || branches.f.nparams(join) != 2 || branches.ssa.npreds(join) != 2 {
+        return 190;
+    }
+    branches.seal_block(join);
+    if !branches.ok() || !branches.ssa.is_sealed(join) || branches.f.nparams(join) != 1
+        || branches.f.resolve(merged) != low || branches.f.param(join, 0) != retained
+        || branches.f.val(retained).b != 0 || branches.f.resolve(retained) != retained
+        || branches.ssa.results.len() != 0 || branches.ssa.call_kind.len() != 0
+        || branches.ssa.call_a.len() != 0 || branches.ssa.call_b.len() != 0 { return 191; }
+    let left_edge = branches.f.dest(branches.f.dest_id(left_jump, 0));
+    let right_edge = branches.f.dest(branches.f.dest_id(right_jump, 0));
+    if left_edge.an != 1 || right_edge.an != 1 || u32_at(in branches.f.args, w(left_edge.a0)) != high
+        || u32_at(in branches.f.args, w(right_edge.a0)) != low { return 192; }
+    branches.seal_block(join);
+    if branches.f.nparams(join) != 1 || branches.f.dest(branches.f.dest_id(right_jump, 0)).an != 1 {
+        return 193;
+    }
     let mut same_target = new_builder(sig, in abi.as_slice());
     let from_common = same_target.create_block();
     same_target.position = from_common;
@@ -9599,8 +9850,23 @@ _FRAME_ENTRIES = {
     "S": "allocate_spill", "V": "allocate_vector_spill",
     "W": "write_instruction",
     "R": "runtime_word",
+    "G": "x_saves", "Z": "x_spill",
 }
 _FRAME_REGIONS = [
+    ("G", "G4", [("G3", "G4"), ("G1", "G3"), ("G2", "G3"), ("G0", "G1 G2"), ("G", "G0")]),
+    ("G4", "G4", [
+        ("G13", ""), ("G11", "G13"), ("G12", "G13"), ("G6", "G11 G12"), ("G10", "G4"),
+        ("G9", "G10"), ("G7", "G9"), ("G8", "G9"), ("G5", "G7 G8"), ("G4", "G5 G6"),
+    ]),
+    ("Z", "Z7", [
+        ("Z6", "Z7"), ("Z4", "Z6"), ("Z5", "Z6"), ("Z3", "Z4 Z5"),
+        ("Z1", "Z3"), ("Z2", "Z3"), ("Z0", "Z1 Z2"), ("Z", "Z0"),
+    ]),
+    ("Z7", "Z7", [
+        ("Z18", ""), ("Z17", ""), ("Z20", "Z17"), ("Z19", "Z20"), ("Z15", "Z18 Z19"),
+        ("Z16", "Z17"), ("Z9", "Z15 Z16"), ("Z10", "Z9"), ("Z14", "Z7"), ("Z12", "Z14"),
+        ("Z11", "Z12"), ("Z8", "Z10 Z11"), ("Z7", "Z8 Z9"),
+    ]),
     ("R6", "", [("R6", "")]),
     ("R", "R6 R7", [
         ("R5", "R6"), ("R4", "R7"), ("R3", "R4 R5"),
@@ -9787,6 +10053,82 @@ def _frame_width(source, constants):
         result.append("    if " + " || ".join(["op == " + tag for tag in tags]) + " { return " + value + "; }")
     _require(rows[-3].strip().startswith("_ => ") and rows[-3].strip().endswith(","), "Missing store width default")
     return "\n".join(result + ["    " + rows[-3].strip()[len("_ => "):-1], "}"])
+
+def _frame_bounds(scalar, arm, x86):
+    # Keep the register and save loops and both results of the Arm
+    # descending stack-argument check. The caller supplies the record
+    # stream and masks selected by liveness analysis.
+    limit = _resume_part(scalar, "    let limit = if allow_relocations", "    let mut frame = match frame_layout")
+    windows = _resume_part(scalar, "    let slots = if record.right > WIN64_ARGUMENTS", "    let start = index -% record.right;")
+    sysv = _resume_part(scalar, "    if gp_arguments > ARGUMENTS {", "    let start = index -% record.right;")
+    _require("|| record.right > MAX_ARGUMENTS" in _frame_function(scalar, "prepare_win64_call") and
+             "|| gp_arguments > MAX_ARGUMENTS" in _frame_function(scalar, "prepare_sysv_call"), "Changed call argument limits")
+    _require("stack_argument_fits(r.right, r.extra)" in arm, "Changed Arm stack argument validation")
+    stack = _resume_part(arm, "            let end = r.right +% (r.extra / BYTE_BITS);", "        }\n        let last = last_read")
+    stack = _arena_bind(stack, "return r#out;", "return Option::None;")
+    register = _frame_function(x86, "register_bit").replace("UNASSIGNED", "X_UNASSIGNED")
+    masks = _resume_part(scalar, "    let xmm_saves = callee_save_mask", "    let mut local_frame =")
+    saved = _resume_part(scalar, "            let mut slots: u64 = 0;", "            saved_masks.push(saved);")
+    spills = _resume_part(scalar, "            let mut slot = spill_ends.len();", "            Location::Spill(wrapping_u32(offset))")
+    return "\n".join([
+        _element_constant(x86, "pub const ARGUMENTS"),
+        _element_constant(x86, "pub const WIN64_ARGUMENTS"),
+        _element_constant(x86, "pub const DISP32_MAX"),
+        _element_constant(x86, "pub const STACK_PROBE_INTERVAL"),
+        _element_constant(x86, "pub const REGISTER_CODES"),
+        _element_constant(x86, "pub const ALL_REGISTER_CODES"),
+        _resume_part(x86, "pub const WIN64_NONVOLATILE_XMM_MASK: u32", "\n"),
+        _resume_part(x86, "pub const UNASSIGNED: u8 =", "\n").replace("UNASSIGNED", "X_UNASSIGNED"),
+        _element_constant(scalar, "pub const MAX_ARGUMENTS"),
+        _resume_part(scalar, "pub const MAX_PROBED_FRAME: u64 =", ";") + ";",
+        _element_constant(scalar, "pub const NEVER_READ"),
+        _element_constant(arm, "const MAX_ARGUMENT_BYTES"),
+        _resume_part(arm, "const FIRST_CALLEE_REGISTER: u32 =", "\n"),
+        "pub fn arm_arg_limit() -> u64 { MAX_ARGUMENT_BYTES }",
+        "pub fn x_arg_limit() -> u64 { MAX_ARGUMENTS }",
+        _frame_function(arm, "scalar_width"),
+        _frame_function(arm, "stack_argument_fits"),
+        "pub fn arm_arguments(in r: Record, old: u64, limit: u64) -> Option[(u64, u64)] {",
+        "    let mut outgoing_bytes = old;",
+        "    let mut stack_limit = limit;",
+        stack,
+        "    Option::Some((outgoing_bytes, stack_limit))",
+        "}",
+        "pub fn arm_callee(callee_mask: u32) -> u64 {",
+        _resume_part(arm, "    let callee_slots = if callee_mask", "    let callee_bytes = align_up(callee_slots"),
+        "    callee_slots",
+        "}",
+        "pub fn x_limit_for(allow_relocations: bool) -> u64 {",
+        limit,
+        "    limit",
+        "}",
+        "pub fn win_arguments(in record: Record, old: u64) -> u64 {",
+        "    let mut outgoing = old;",
+        windows.replace("frame.outgoing", "outgoing"),
+        "    outgoing",
+        "}",
+        "pub fn sysv_arguments(gp_arguments: u64, old: u64) -> u64 {",
+        "    let mut outgoing = old;",
+        sysv.replace("frame.outgoing", "outgoing"),
+        "    outgoing",
+        "}",
+        register,
+        "pub fn x_saves(in frame: FrameLayout, saved: u32, old: u64) -> u64 {",
+        _resume_part(scalar, "    let register_codes = if frame.floating", "    let spill_base = frame.outgoing"),
+        "    let mut save_slots = old;",
+        saved,
+        "    save_slots",
+        "}",
+        "pub fn saved_bytes(callee_save_mask: u32) -> (u64, u64) {",
+        masks,
+        "    (callee_gp_bytes, callee_xmm_bytes)",
+        "}",
+        "pub fn x_spill(in frame: FrameLayout, inout spill_ends: ChunkSeq[u64], value: u64, end: u64) -> Option[u32] {",
+        _resume_part(scalar, "    let spill_base = frame.outgoing", "    let mut spill_ends ="),
+        spills,
+        "    Option::Some(wrapping_u32(offset))",
+        "}",
+    ])
 
 # Project the total little-endian branch on a well-typed byte view.
 # The receiver is the view itself. The machine heap and aliased views
@@ -10095,7 +10437,17 @@ pub fn main() -> i32 {
         if let Option::Some(simple) = x_use(in active, 0, 0, 0, 0, false) {
             if simple.frame_size != 40 || simple.local_frame != 0 { return 21; }
         } else { return 22; }
+        let mut ends = ChunkSeq::new[u64]();
+        if let Option::Some(_) = x_spill(in active, inout ends, 1, 5) { return 48; }
         active.limit = 152;
+        if x_spill(in active, inout ends, 1, 5).unwrap_or(0) != 40 { return 49; }
+        if x_spill(in active, inout ends, 5, 7).unwrap_or(0) != 48 { return 50; }
+        if x_spill(in active, inout ends, 6, 8).unwrap_or(0) != 40 || ends.len() != 2 { return 51; }
+        if x_saves(in active, 0xffffffff, 0) != 16 || x_saves(in active, 0, 3) != 3 { return 52; }
+        active.floating = true;
+        if x_saves(in active, 0xffffffff, 0) != 32 { return 53; }
+        let (gp, xmm) = saved_bytes(0x80000001);
+        if gp != 8 || xmm != 16 { return 54; }
         active.outgoing = 16;
         if let Option::Some(moved) = x_use(in active, 10, 1, 0, 0, true) {
             if moved.frame_size != 152 || moved.local_frame != 32 { return 23; }
@@ -10150,6 +10502,17 @@ pub fn main() -> i32 {
         }
         if !write_agrees(size, NO_VALUE, 0x04030201) { return 47; }
     }
+    let call = Record { op: 0, left: 0, right: 2, extra: 0 };
+    if win_arguments(in call, 0) != 32 || win_arguments(in call, 64) != 64
+        || sysv_arguments(6, 0) != 0 || sysv_arguments(7, 0) != 16
+        || sysv_arguments(x_arg_limit(), 0) != 4096 { return 55; }
+    if x_limit_for(false) != 4096 || x_limit_for(true) != 2147479503 { return 56; }
+    let top = Record { op: 0, left: 0, right: 4088, extra: 64 };
+    if !stack_argument_fits(top.right, top.extra) || stack_argument_fits(4089, 64)
+        || stack_argument_fits(4096, 8) || stack_argument_fits(0, 0) { return 57; }
+    let (area, next) = arm_arguments(in top, 0, arm_arg_limit()).unwrap_or((0, 0));
+    if area != 4096 || next != 4088 || arm_callee(0x80000) != 1 { return 58; }
+    if let Option::Some(_) = arm_arguments(in top, area, next) { return 59; }
     let mut data_word = ChunkSeq::new[u8]();
     if checked_word(inout data_word, 0, 0x01020304) || data_word.len() != 0 { return 38; }
     data_word.push(0x55);
@@ -10190,6 +10553,7 @@ def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
     source += "\n" + _frame_displacements(scalar, arm, x86)
     source += "\n" + _frame_reservations(scalar, arm, x86)
     source += "\n" + _frame_bytes(runtime, byte_util)
+    source += "\n" + _frame_bounds(scalar, arm, x86)
     ctx.std.fs.write(artifacts + "/" + _FRAME_SOURCE, source)
     ctx.std.fs.write(artifacts + "/" + _FRAME_CONTROL, source + _FRAME_MAIN)
     for flags in [[], ["--no-opt"]]:
@@ -12741,6 +13105,8 @@ _CUT_DECISIONS = [
 _LINEAR = "Vesper.LinearCorrespondence."
 _MODAL = "Vesper.ModalCorrespondence."
 _GRAPH_RUN = _MODAL + "GraphRun."
+_MODAL_DISPATCH = _MODAL + "Dispatch."
+_MODAL_CROSSING = _MODAL + "Crossing."
 _CROSSING = [
     _MODAL + "type_paths", _MODAL + "field_inputs", _MODAL + "source_paths",
     _MODAL + "emitted_defaults", "Vesper.crossing_defaults", "Vesper.crossing_conflict",
@@ -13570,6 +13936,47 @@ _RESUME_DEPS = {
     _TEMPORARY + "finish_same": [
         _TEMPORARY + "remove_param", _TEMPORARY + "link_alias",
         _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_23" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "tally_loop": [
+        _TEMPORARY + "alias_target", _TEMPORARY + "tally", _TEMPORARY + "includePred",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_1" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "tally_common": [
+        _TEMPORARY + "tally", _TEMPORARY + "includePred", _TEMPORARY + "resultValue",
+    ],
+    _TEMPORARY + "lookup_common": [
+        _TEMPORARY + "tally_loop", _TEMPORARY + "tally_common", _TEMPORARY + "finish_same",
+        _RESUME_EMITTED + "Ssa::finish_predecessors_lookup" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "pop_call": [
+        _TEMPORARY + "trim_call", _TEMPORARY + "read_last", _TEMPORARY + "pushCall",
+        _RESUME_EMITTED + "$block_Ssa::run_state_machine_1" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "machine_read": [
+        _TEMPORARY + "pop_call", _TEMPORARY + "local_hit", _TEMPORARY + "Machine",
+        _RESUME_EMITTED + "$block_Ssa::run_state_machine_13" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "machine_finish": [
+        _TEMPORARY + "pop_call", _TEMPORARY + "Machine",
+        _RESUME_EMITTED + "$block_Ssa::run_state_machine_14" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "stack_read": [_TEMPORARY + "seek_keys", _TEMPORARY + "valueAt"],
+    _TEMPORARY + "machine_queue": [
+        _TEMPORARY + "machine_read", _TEMPORARY + "stack_read", _TEMPORARY + "pendingCalls", _TEMPORARY + "collectValues",
+    ],
+    _TEMPORARY + "collect_size": [_TEMPORARY + "collectValues"],
+    _TEMPORARY + "collect_entry": [_TEMPORARY + "collect_size", _TEMPORARY + "collectValues"],
+    _TEMPORARY + "collect_trim": [_TEMPORARY + "collect_size", _TEMPORARY + "collectValues"],
+    _TEMPORARY + "collected_start": [_TEMPORARY + "collect_size", _TEMPORARY + "predStart"],
+    _TEMPORARY + "collected_value": [
+        _TEMPORARY + "collect_entry", _TEMPORARY + "collected_start", _TEMPORARY + "resultValue",
+    ],
+    _TEMPORARY + "collected_lookup": [
+        _TEMPORARY + "collected_value", _TEMPORARY + "collect_trim", _TEMPORARY + "lookup_common",
+    ],
+    _TEMPORARY + "queue_complete": [
+        _TEMPORARY + "queue_begin", _TEMPORARY + "machine_queue", _TEMPORARY + "machine_finish",
+        _TEMPORARY + "collected_lookup", _TEMPORARY + "pop_local", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
     ],
     _TEMPORARY + "queue_shape": [
         _TEMPORARY + "pendingCalls", _TEMPORARY + "lookupCall", _RESUME_EMITTED + "Ssa::pred",
@@ -15134,6 +15541,27 @@ _RESUME_DEPS = {
     _FRAME + "prologue_patch": [
         _FRAME + "patched", _FRAME + "store_head", _FRAME + "spill_adjust", _FRAME + "arm_spills",
     ],
+    _FRAME + "argument_limits": [_FRAME + "arm_arg_limit", _FRAME + "x_arg_limit"],
+    _FRAME + "stack_argument": [_FRAME + "stack_argument_fits", _FRAME + "scalar_width"],
+    _FRAME + "arm_outgoing": [_FRAME + "arm_arguments", _FRAME + "stack_argument"],
+    _FRAME + "callee_count": [_FRAME + "arm_callee"],
+    _FRAME + "signed_frame_limit": [_FRAME + "x_limit_for"],
+    _FRAME + "outgoing_slots": [_FRAME + "round_stack"],
+    _FRAME + "win_outgoing": [_FRAME + "win_arguments", _FRAME + "outgoing_slots"],
+    _FRAME + "sysv_outgoing": [_FRAME + "sysv_arguments", _FRAME + "outgoing_slots"],
+    _FRAME + "save_scan": [_FRAME + "gSteps", _FRAME + "FrameBlocks.openG4", _FRAME + "next_index"],
+    _FRAME + "save_count": [_FRAME + "FrameBlocks.openG", _FRAME + "save_scan"],
+    _FRAME + "pop_bound": [_FRAME + "count_ones_u64"],
+    _FRAME + "callee_masks": [_FRAME + "saved_bytes", _FRAME + "pop_bound"],
+    _FRAME + "count_index": [_FRAME + "SpillCount"],
+    _FRAME + "can_grow": [_FRAME + "x_rounded", _FRAME + "count_index", _FRAME + "sum64"],
+    _FRAME + "spill_scan": [_FRAME + "FrameBlocks.openZ7", _FRAME + "zSteps", _FRAME + "next_index", _FRAME + "can_grow"],
+    _FRAME + "spill_length": [_FRAME + "FrameBlocks.openZ", _FRAME + "count_index", _FRAME + "spill_scan"],
+    _FRAME + "arm_call_bound": [_FRAME + "ArmCalls", _FRAME + "arm_outgoing", _FRAME + "argument_limits"],
+    _FRAME + "arm_caller": [_FRAME + "arm_call_bound", _FRAME + "callee_count", _FRAME + "spill_stack"],
+    _FRAME + "x_call_bound": [_FRAME + "XCalls", _FRAME + "win_outgoing", _FRAME + "sysv_outgoing", _FRAME + "argument_limits"],
+    _FRAME + "x_counts": [_FRAME + "XAllocation", _FRAME + "save_count", _FRAME + "spill_length"],
+    _FRAME + "x_caller": [_FRAME + "signed_frame_limit", _FRAME + "x86_frame", _FRAME + "x_call_bound", _FRAME + "x_counts", _FRAME + "count_index", _FRAME + "callee_masks", _FRAME + "x_stack"],
     _FRAME + "graph_placement": [
         _SESSION + "SlotGrowth", _SESSION + "localDescriptor", _FRAME + "descriptor_placement",
         _FRAME + "header_complete", _FRAME + "descriptor",
@@ -22248,6 +22676,46 @@ _DEPENDENCIES = {
             _MODAL + "lookup_nominal", _MODAL + "nominal_row_exact",
         ],
         _GRAPH_RUN + "graph_registered": [_GRAPH_RUN + "graph_read", _GRAPH_RUN + "spelling_at"],
+        _MODAL_DISPATCH + "resolve_exact": [
+            "Vesper.resolve", _MODAL_DISPATCH + "candidate", _MODAL_DISPATCH + "finish",
+            _MODAL_DISPATCH + "inPass", _MODAL + "exprFieldTag",
+        ],
+        _MODAL_DISPATCH + "call_exact": [
+            "Vesper.dispatch_call", "Vesper.resolve", _MODAL_DISPATCH + "capsuleCall", _MODAL + "exprNameTag",
+        ],
+        _MODAL_DISPATCH + "named_call": [_MODAL_DISPATCH + "call_exact", _MODAL_DISPATCH + "resolve_exact"],
+        _MODAL_DISPATCH + "registered_method": [
+            _GRAPH_RUN + "text_unique", _GRAPH_RUN + "text_registered", _MODAL + "method_row_exact",
+        ],
+        _MODAL_DISPATCH + "registered_call": [
+            _MODAL_DISPATCH + "call_exact", _MODAL_DISPATCH + "resolve_exact", _MODAL_DISPATCH + "registered_method",
+        ],
+        _MODAL_DISPATCH + "path_dispatch": [
+            _MODAL_DISPATCH + "call_exact", _MODAL_DISPATCH + "resolve_exact", _MODAL + "initialized_place",
+            _MODAL + "self_projection", _MODAL + "receiver_expr_exact", "Vesper.method_row",
+        ],
+        _MODAL_CROSSING + "first_error": ["Vesper.fail", "Vesper.reject_gate", _MODAL_CROSSING + "record"],
+        _MODAL_CROSSING + "contended_exact": ["Vesper.definitely_contended", _MODAL_CROSSING + "contended", _MODAL + "layout"],
+        _MODAL_CROSSING + "mode_exact": [
+            "Vesper.$block_argument_crossing_24", _MODAL_CROSSING + "contended_exact", _MODAL_CROSSING + "first_error",
+            _MODAL_CROSSING + "exclusive", "Vesper.call_conflict",
+        ],
+        _MODAL_CROSSING + "diagnostic_exact": [
+            "Vesper.$block_argument_crossing_15", _MODAL_CROSSING + "mode_exact", _MODAL_CROSSING + "first_error",
+        ],
+        _MODAL_CROSSING + "order_exact": [
+            "Vesper.$block_argument_crossing_12", _MODAL_CROSSING + "diagnostic_exact",
+            _MODAL_CROSSING + "foreignOrder", "Vesper.loses_order",
+        ],
+        _MODAL_CROSSING + "required_exact": [
+            "Vesper.$block_argument_crossing_6", _MODAL_CROSSING + "order_exact", _GRAPH_RUN + "actual_layout",
+        ],
+        _MODAL_CROSSING + "check_exact": [
+            "Vesper.argument_crossing", _MODAL_CROSSING + "required_exact", _MODAL_CROSSING + "demand",
+        ],
+        _MODAL_CROSSING + "rejected": [_MODAL_CROSSING + "check_exact", _MODAL + "callRejected"],
+        _MODAL_CROSSING + "preserved": [_MODAL_CROSSING + "check_exact", _MODAL_CROSSING + "record"],
+        _MODAL_CROSSING + "argument_origins": [_MODAL_CROSSING + "rejected", _MODAL + "call_origins"],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -23848,7 +24316,8 @@ def _bootstrap_evidence(ctx):
                 _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
                 _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
                 _MODAL_USAGE, _MODAL_GRAPH, _MODAL_QUERIES,
-                _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE, _INTERNER,
+                _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE, _INTERNER, _MODAL_CALLS,
+                _MODAL_GATE, _MODAL_BUILTINS,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
