@@ -115,6 +115,22 @@ fn c_literal_primary(
         c_result(CType { tag: c_unit_tag(), at: 0 }, c_next(t.end), env, t.start, c_next(t.end), -1)
     } else if t.kind == lparen_kind() {
         let value = c_expr(t.end, env, usage, row, loans, depth + 1, false);
+        if c_kind(value.next) == comma_kind() {
+            let other = c_expr(c_next(value.next), value.env, usage, row, loans, depth + 1, false);
+            if value.ty.tag < c_literal_base() || other.ty.tag < c_literal_base() {
+                let unsupported = c_unsupported(c_rule_expression(), at);
+            }
+            let end = c_take(other.next, rparen_kind());
+            let masks = c_allowed(value.ty) * c_kind_radix() + c_allowed(other.ty);
+            return c_result(
+                CType { tag: c_pair_tag(), at: masks },
+                end,
+                other.env,
+                t.start,
+                end,
+                -1
+            );
+        }
         let end = c_take(value.next, rparen_kind());
         c_result(value.ty, end, value.env, t.start, end, value.place)
     } else if t.kind == minus_kind()
@@ -168,6 +184,66 @@ fn c_wrapping_operands(
     c_result(ty, end, constrained, name.start, end, -1)
 }
 
+// Packed identifier chunks use the lexer's six-byte word layout.
+fn c_widen_u64_length() -> i64 {
+    9
+}
+
+fn c_wrapping_u64_length() -> i64 {
+    12
+}
+
+fn c_as_slice_length() -> i64 {
+    8
+}
+
+fn c_widen_prefix() -> i64 {
+    0x776964656e5f
+}
+
+fn c_wrapping_u64_tail() -> i64 {
+    0x6e675f753634
+}
+
+fn c_u64_conversion(
+    name: Tok,
+    env: CEnv,
+    row: i64,
+    loans: CEnv,
+    depth: i64,
+    widen: bool
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let first = c_take(name.end, lparen_kind());
+    let arg = c_expr(first, env, c_consume_use(), row, loans, depth + 1, false);
+    let end = c_take(
+        if c_kind(arg.next) == comma_kind() {
+            c_next(arg.next)
+        } else {
+            arg.next
+        },
+        rparen_kind()
+    );
+    let target = CType { tag: c_int_tag(), at: u64_word() };
+    let ty = if widen && arg.ty.tag >= c_literal_base() && c_same(target, arg.ty, 0) {
+        target
+    } else {
+        c_default_literal(arg.ty)
+    };
+    let valid = if !c_integer(ty)
+        || (widen
+            && ty.at != u8_word()
+            && ty.at != u16_word()
+            && ty.at != u32_word()
+            && ty.at != u64_word()
+            && ty.at != usize_word())
+    {
+        c_error(c_e_type_mismatch(), arg.start, arg.end)
+    } else {
+        0
+    };
+    c_result(target, end, arg.env, name.start, end, -1)
+}
+
 fn c_name_primary(
     at: i64,
     env: CEnv,
@@ -198,7 +274,20 @@ fn c_name_primary(
         c_wrapping_operands(t, env, row, loans, depth)
     } else {
         let f = c_find(t, fn_kind(), 0);
-        if f < 0 {
+        let widen = c_literal_name(t, c_widen_u64_length(), c_widen_prefix(), u64_word(), 0);
+        if f < 0
+            && c_kind(t.end) == lparen_kind()
+            && (widen
+                || c_literal_name(
+                    t,
+                    c_wrapping_u64_length(),
+                    wrapping_word_head(),
+                    c_wrapping_u64_tail(),
+                    0
+                ))
+        {
+            c_u64_conversion(t, env, row, loans, depth, widen)
+        } else if f < 0 {
             let error = c_error(c_e_unknown_name(), t.start, t.end);
             c_result(CType { tag: c_unit_tag(), at: 0 }, t.end, env, t.start, t.end, -1)
         } else {
@@ -711,6 +800,28 @@ fn c_postfix_use(
     let k = c_kind(value.next);
     if k == dot_kind()
         && value.ty.tag == c_sequence_tag()
+        && c_literal_name(
+            c_token(c_next(value.next)),
+            c_as_slice_length(),
+            c_as_slice_head(),
+            c_as_slice_tail(),
+            0
+        )
+    {
+        let open = c_next(c_next(value.next));
+        let end = c_take(c_take(open, lparen_kind()), rparen_kind());
+        c_result(
+            CType { tag: c_slice_tag(), at: value.ty.at },
+            end,
+            value.env,
+            value.start,
+            end,
+            value.place
+        )
+    } else if k == dot_kind()
+        && (value.ty.tag == c_sequence_tag()
+            || (value.ty.tag == c_slice_tag()
+                && c_index_method(c_next(value.next), c_try_get_method())))
         && (c_index_method(c_next(value.next), c_try_get_method())
             || c_index_method(c_next(value.next), c_try_set_method())
             || c_word(c_next(value.next), c_get_method())

@@ -412,10 +412,16 @@ pub const REPLACE_OPERATION: Str = "replace";
 const CHUNK_SEQ_FINISH_OPERATION: Str = "ChunkSeq::finish";
 const PLACE_SECOND_ARG: u64 = 1;
 
+enum ConstantFaultKind: _ {
+    FixedKind = 0,
+    ConflictingUses = 1,
+    LiteralRange = 2,
+}
+
 copy struct ConstantTypeFault {
     start: u64,
     end: u64,
-    literal_alias: bool,
+    kind: u8,
 }
 
 enum UpdateError: _ {
@@ -818,7 +824,7 @@ fn note_lit_use(inout tc: Tc, pid: u64, ty: u32) {
 
 // Adds a hint for each open binding whose uses settled to exactly one kind
 // other than the default (`settled_kinds`); whether any was added.
-fn settle_lit_hints(inout tc: Tc) -> bool {
+fn settle_lit_hints(inout tc: Tc, in a: Ast) -> bool {
     let mut added = false;
     for i in 0..tc.lit_uses.len() {
         let u = match tc.lit_uses.try_get(i) {
@@ -848,6 +854,13 @@ fn settle_lit_hints(inout tc: Tc) -> bool {
         if one && first {
             tc.lit_hints.push(LitUse { pid: u.pid, ty: u.ty });
             added = true;
+        } else if first && !one && tc.constant_type_fault.is_none() {
+            let site = a.pt(u.pid);
+            tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                start: site.s0,
+                end: site.s1,
+                kind: ConstantFaultKind::ConflictingUses,
+            });
         }
     }
     added
@@ -6714,8 +6727,21 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 tc.constant_type_fault = Option::Some(ConstantTypeFault {
                     start: site.s0,
                     end: site.s1,
-                    literal_alias: true,
+                    kind: ConstantFaultKind::ConflictingUses,
                 });
+            }
+            if !tc.lit_probe && hint != NONE32 && tc.constant_type_fault.is_none() {
+                let site = a.ex(val);
+                if site.kind == X_LITERAL
+                    && (site.a == Lit::Int || site.a == Lit::WideInt)
+                    && !literal_fits(in tc, in a, val, hint)
+                {
+                    tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                        start: site.s0,
+                        end: site.s1,
+                        kind: ConstantFaultKind::LiteralRange,
+                    });
+                }
             }
             if base && vt != tc.never_ty {
                 if tc.types.kind(vt) != TyKind::Named
@@ -8419,7 +8445,7 @@ fn check_fixed_constant_initializer(inout tc: Tc, in a: Ast, f: FnR, actual: u32
         tc.constant_type_fault = Option::Some(ConstantTypeFault {
             start: value.s0,
             end: value.s1,
-            literal_alias: false,
+            kind: ConstantFaultKind::FixedKind,
         });
     }
 }
@@ -8753,6 +8779,7 @@ fn check_fn_with_literal_typing(
     if tc.lit_open.is_empty() || !tc.lit_mismatch {
         return;
     }
+    let mut settled_fault = constant_type_fault;
     for _round in 0..LITERAL_PROBE_ROUNDS {
         undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
         undo_trait_calls(inout tc, n_tcalls);
@@ -8773,7 +8800,12 @@ fn check_fn_with_literal_typing(
         tc.unresolved_call_fault = unresolved_call_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
-        if !settle_lit_hints(inout tc) {
+        let before = tc.constant_type_fault;
+        if !settle_lit_hints(inout tc, in a) {
+            // Ignore provisional conflicts until the hints reach a fixed point.
+            if before.is_none() {
+                settled_fault = tc.constant_type_fault;
+            }
             break;
         }
     }
@@ -8784,7 +8816,7 @@ fn check_fn_with_literal_typing(
     tc.region_fault = region_fault;
     tc.range_fault = range_fault;
     tc.sequence_view_fault = sequence_view_fault;
-    tc.constant_type_fault = constant_type_fault;
+    tc.constant_type_fault = settled_fault;
     tc.update_fault = update_fault;
     tc.guard_fault = guard_fault;
     tc.unary_fault = unary_fault;
@@ -9553,8 +9585,10 @@ pub fn typecheck_ast_traits(
         nmap: ChunkSeq::new[u32](),
     };
     if let Option::Some(fault) = tc.constant_type_fault {
-        let message = if fault.literal_alias {
+        let message = if fault.kind == ConstantFaultKind::ConflictingUses {
             "E0200 conflicting integer kinds for aliases of the same literal at "
+        } else if fault.kind == ConstantFaultKind::LiteralRange {
+            "E0209 integer literal is outside the inferred kind's range at "
         } else {
             "E0200 fixed literal kind differs from the constant's type at "
         };
