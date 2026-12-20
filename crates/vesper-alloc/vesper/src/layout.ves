@@ -172,3 +172,147 @@ pub fn arena_request_entries(payload_slots: u64, entry_size: u64, isize_max: u64
 pub fn arena_entry_layout_valid(entry_bytes: u64) -> bool {
     entry_bytes <= HARD_MAX_ARENA_ENTRY_BYTES
 }
+
+// `arena_key_slot_index` status codes.
+pub const ARENA_SLOT_OK: u32 = 0;
+pub const ARENA_SLOT_FOREIGN: u32 = 1;
+pub const ARENA_SLOT_STALE: u32 = 2;
+
+// `tiled_seq_plan_reserve` status codes.
+pub const TILED_RESERVE_OK: u32 = 0;
+pub const TILED_RESERVE_OVERFLOW: u32 = 1;
+pub const TILED_RESERVE_LENGTH_LIMIT: u32 = 2;
+
+/// Outcome of `arena_key_slot_index`.
+pub copy struct ArenaSlotCheck {
+    status: u32,
+    index: u64,
+}
+
+/// Outcome of `tiled_seq_plan_reserve`.
+pub copy struct TiledReservePlan {
+    status: u32,
+    tiles_to_add: u64,
+    cold_to_add: u64,
+}
+
+/// Plans additional slots to reserve for `RegionSlotArena::arena_reserve`.
+/// Returns `None` on overflow or when `live + additional` exceeds arena limits.
+pub fn arena_plan_reserve(
+    live: u64,
+    entries_len: u64,
+    additional: u64,
+    entry_size: u64,
+    isize_max: u64,
+) -> Option[u64] {
+    match checked_add_u64(live, additional) {
+        Option::Some(required_live) => {
+            match arena_request_entries(required_live, entry_size, isize_max) {
+                Option::Some(_) => {
+                    let payload_len = if entries_len > 0 { entries_len -% 1 } else { 0 };
+                    let vacant = if payload_len > live {
+                        payload_len -% live
+                    } else {
+                        0
+                    };
+                    let new_slots = if additional > vacant {
+                        additional -% vacant
+                    } else {
+                        0
+                    };
+                    Option::Some(new_slots)
+                },
+                Option::None => Option::None,
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// Validates arena identity and computes the entry vector index (`slot + 1`).
+pub fn arena_key_slot_index(
+    expected_id: u64,
+    key_id: u64,
+    key_slot: u64,
+    entries_len: u64,
+) -> ArenaSlotCheck {
+    if key_id != expected_id {
+        return ArenaSlotCheck {
+            status: ARENA_SLOT_FOREIGN,
+            index: 0,
+        };
+    }
+    match checked_add_u64(key_slot, 1) {
+        Option::Some(index) if index < entries_len => ArenaSlotCheck {
+            status: ARENA_SLOT_OK,
+            index,
+        },
+        _ => ArenaSlotCheck {
+            status: ARENA_SLOT_STALE,
+            index: 0,
+        },
+    }
+}
+
+/// Plans additional tiles and cold entries for `Tiled::reserve`.
+pub fn tiled_seq_plan_reserve(
+    len: u64,
+    additional: u64,
+    max_len: u64,
+    cur_tiles: u64,
+    width: u64,
+) -> TiledReservePlan {
+    match checked_add_u64(len, additional) {
+        Option::Some(want) => {
+            if want > max_len {
+                return TiledReservePlan {
+                    status: TILED_RESERVE_LENGTH_LIMIT,
+                    tiles_to_add: 0,
+                    cold_to_add: 0,
+                };
+            }
+            match tiled_capacity(want, width) {
+                Option::Some(tiles) => {
+                    let tiles_to_add = if tiles > cur_tiles {
+                        tiles -% cur_tiles
+                    } else {
+                        0
+                    };
+                    TiledReservePlan {
+                        status: TILED_RESERVE_OK,
+                        tiles_to_add,
+                        cold_to_add: want -% len,
+                    }
+                },
+                Option::None => TiledReservePlan {
+                    status: TILED_RESERVE_OVERFLOW,
+                    tiles_to_add: 0,
+                    cold_to_add: 0,
+                },
+            }
+        },
+        Option::None => TiledReservePlan {
+            status: TILED_RESERVE_OVERFLOW,
+            tiles_to_add: 0,
+            cold_to_add: 0,
+        },
+    }
+}
+
+/// Computes the number of initialized lanes in `tile_index` of a `Tiled` sequence.
+pub fn tiled_tile_len(len: u64, tile_index: u64, tile_count: u64, width: u64) -> Option[u64] {
+    if tile_index >= tile_count || !tiled_width_valid(width) {
+        return Option::None;
+    }
+    match checked_mul_u64(tile_index, width) {
+        Option::Some(start) => {
+            if start >= len {
+                Option::Some(0)
+            } else {
+                let rem = len -% start;
+                Option::Some(if rem < width { rem } else { width })
+            }
+        },
+        Option::None => Option::None,
+    }
+}

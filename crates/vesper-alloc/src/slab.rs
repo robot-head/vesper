@@ -259,7 +259,41 @@ fn class_for_reference(size: usize, align: usize) -> Result<usize, SlabError> {
         .position(|class| *class >= size.max(1) && *class % align == 0)
         .ok_or(SlabError::UnsupportedLayout { size, align })
 }
+const SLAB_SLOT_FOREIGN: u32 = 1;
+const SLAB_SLOT_STALE: u32 = 2;
+
 fn validate<B: ChunkBacking>(id: SlabId, state: &State<B>, key: SlabKey) -> Result<(), SlabError> {
+    let slot = state
+        .slabs
+        .get(key.slab as usize)
+        .and_then(|slab| slab.slots.get(key.slot as usize));
+    let (slot_exists, slot_live, slot_generation) = match slot {
+        Some(s) => (true, s.live, s.generation),
+        None => (false, false, 0),
+    };
+    match crate::port_binding::slab_validate_slot(
+        id.0,
+        key.pool.0,
+        slot_exists,
+        slot_live,
+        slot_generation,
+        key.generation,
+    ) {
+        SLAB_SLOT_FOREIGN => Err(SlabError::Foreign {
+            expected: id,
+            found: key.pool,
+        }),
+        SLAB_SLOT_STALE => Err(SlabError::Stale),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+fn validate_reference<B: ChunkBacking>(
+    id: SlabId,
+    state: &State<B>,
+    key: SlabKey,
+) -> Result<(), SlabError> {
     if id != key.pool {
         return Err(SlabError::Foreign {
             expected: id,
@@ -276,6 +310,7 @@ fn validate<B: ChunkBacking>(id: SlabId, state: &State<B>, key: SlabKey) -> Resu
     }
     Ok(())
 }
+
 fn release<B: ChunkBacking>(
     id: SlabId,
     state: &mut State<B>,
@@ -289,9 +324,16 @@ fn release<B: ChunkBacking>(
     slot.live = false;
     slot.next = slab.free;
     slab.free = Some(key.slot);
-    state.stats.live_blocks -= 1;
-    state.stats.requested_bytes -= slot.requested;
-    state.stats.occupied_bytes -= state.classes[slab.class].bytes;
+    let stats = crate::port_binding::slab_release_stats(
+        state.stats.live_blocks as u64,
+        state.stats.requested_bytes as u64,
+        state.stats.occupied_bytes as u64,
+        slot.requested as u64,
+        state.classes[slab.class].bytes as u64,
+    );
+    state.stats.live_blocks = stats.live_blocks as usize;
+    state.stats.requested_bytes = stats.requested_bytes as usize;
+    state.stats.occupied_bytes = stats.occupied_bytes as usize;
     if was_full {
         // Provisioning reserves for *all* this class's slabs; local free never
         // grows this vector and never invokes the backing/global allocator.
@@ -418,9 +460,7 @@ impl<B: ChunkBacking> ShardSlab<B> {
                 limit: self.inner.config.max_live_blocks,
             });
         }
-        let next = state
-            .next_generation
-            .checked_add(1)
+        let next = crate::port_binding::arena_successor(state.next_generation)
             .ok_or(SlabError::ExhaustedGenerations)?;
         if state.classes[class].available.is_empty() {
             if state.slabs.len() >= self.inner.config.max_slabs {
@@ -481,13 +521,12 @@ impl<B: ChunkBacking> ShardSlab<B> {
         let slab = &mut state.slabs[slab_index];
         let slot_index = slab.free.ok_or(SlabError::Stale)?;
         let stride = SLAB_SIZE_CLASSES[class];
-        let offset = (slot_index as usize)
-            .checked_mul(stride)
-            .ok_or(SlabError::SizeOverflow)?;
-        let end = offset.checked_add(size).ok_or(SlabError::SizeOverflow)?;
-        if end > SLAB_BYTES {
+        let slot_loc =
+            crate::port_binding::slab_slot_offset(slot_index as u64, stride as u64, size as u64);
+        if !slot_loc.ok {
             return Err(SlabError::SizeOverflow);
         }
+        let offset = slot_loc.offset as usize;
         let slot = &mut slab.slots[slot_index as usize];
         slab.free = slot.next;
         slot.live = true;
@@ -500,10 +539,18 @@ impl<B: ChunkBacking> ShardSlab<B> {
             state.classes[class].available.pop();
         }
         state.next_generation = next;
-        state.stats.successful_allocations += 1;
-        state.stats.live_blocks += 1;
-        state.stats.requested_bytes += size;
-        state.stats.occupied_bytes += stride;
+        let stats = crate::port_binding::slab_alloc_stats(
+            state.stats.successful_allocations,
+            state.stats.live_blocks as u64,
+            state.stats.requested_bytes as u64,
+            state.stats.occupied_bytes as u64,
+            size as u64,
+            stride as u64,
+        );
+        state.stats.successful_allocations = stats.successful_allocations;
+        state.stats.live_blocks = stats.live_blocks as usize;
+        state.stats.requested_bytes = stats.requested_bytes as usize;
+        state.stats.occupied_bytes = stats.occupied_bytes as usize;
         // SAFETY: uniquely allocated nonoverlapping live slot, valid size.
         unsafe { ptr.as_ptr().write_bytes(0, size) };
         Ok(SlabBlock {
@@ -562,7 +609,12 @@ impl<B: ChunkBacking> ShardSlab<B> {
                 error,
             });
         }
-        if size <= block.capacity && block.ptr.as_ptr().addr().is_multiple_of(align) {
+        if crate::port_binding::slab_resize_in_place_ok(
+            size as u64,
+            block.capacity as u64,
+            block.ptr.as_ptr().addr() as u64,
+            align as u64,
+        ) {
             let result = (|| {
                 let mut state = self
                     .inner
@@ -822,6 +874,105 @@ mod tests {
                 cfg.validate_reference(),
                 "validate({max_slabs}, {max_live_blocks})"
             );
+        }
+
+        // slab_validate_slot
+        for expected_pool in [0u64, 1, 2] {
+            for key_pool in [0u64, 1] {
+                for slot_exists in [false, true] {
+                    for slot_live in [false, true] {
+                        for (slot_gen, key_gen) in [(0, 0), (1, 1), (1, 2), (u64::MAX, u64::MAX)] {
+                            let got = crate::port_binding::slab_validate_slot(
+                                expected_pool,
+                                key_pool,
+                                slot_exists,
+                                slot_live,
+                                slot_gen,
+                                key_gen,
+                            );
+                            let expected = if expected_pool != key_pool {
+                                SLAB_SLOT_FOREIGN
+                            } else if !slot_exists
+                                || !slot_live
+                                || slot_gen != key_gen
+                                || key_gen == 0
+                            {
+                                SLAB_SLOT_STALE
+                            } else {
+                                0
+                            };
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
+        }
+        // Keep validate_reference exercised via a live ShardSlab pool.
+        let pool = ShardSlab::new(SlabConfig::default()).unwrap();
+        let block = pool.allocate(16, 8).unwrap();
+        {
+            let state = pool.inner.state.borrow();
+            assert_eq!(
+                validate(pool.id(), &state, block.key()),
+                validate_reference(pool.id(), &state, block.key())
+            );
+        }
+        drop(block);
+
+        // slab_slot_offset
+        for slot_index in [0usize, 1, 7, 4096, usize::MAX] {
+            for stride in [8usize, 64, 16384, usize::MAX] {
+                for size in [0usize, 1, 8, stride.min(16384), usize::MAX] {
+                    let got = crate::port_binding::slab_slot_offset(
+                        slot_index as u64,
+                        stride as u64,
+                        size as u64,
+                    );
+                    let expected = slot_index
+                        .checked_mul(stride)
+                        .and_then(|off| off.checked_add(size).map(|end| (off, end)))
+                        .filter(|&(_, end)| end <= SLAB_BYTES);
+                    let got_opt = got.ok.then_some((got.offset as usize, got.end as usize));
+                    assert_eq!(got_opt, expected, "si={slot_index} st={stride} sz={size}");
+                }
+            }
+        }
+
+        // slab_alloc_stats & slab_release_stats
+        let a = crate::port_binding::slab_alloc_stats(5, 2, 32, 64, 24, 32);
+        assert_eq!(
+            (
+                a.successful_allocations,
+                a.live_blocks,
+                a.requested_bytes,
+                a.occupied_bytes
+            ),
+            (6, 3, 56, 96)
+        );
+        let r = crate::port_binding::slab_release_stats(3, 56, 96, 24, 32);
+        assert_eq!(
+            (r.live_blocks, r.requested_bytes, r.occupied_bytes),
+            (2, 32, 64)
+        );
+
+        // slab_resize_in_place_ok
+        for size in [0usize, 16, 32, 33] {
+            for cap in [16usize, 32] {
+                for addr in [0usize, 8, 16, 24] {
+                    for align in [1usize, 8, 16, 32] {
+                        assert_eq!(
+                            crate::port_binding::slab_resize_in_place_ok(
+                                size as u64,
+                                cap as u64,
+                                addr as u64,
+                                align as u64,
+                            ),
+                            size <= cap && addr.is_multiple_of(align),
+                            "sz={size} cap={cap} addr={addr} al={align}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
