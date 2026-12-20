@@ -4042,6 +4042,38 @@ const ARGUMENT_WORDS: u64 = 4;
 const ARGUMENT_VALUE: u64 = 1;
 const ARGUMENT_ROOT: u64 = 2;
 const ARGUMENT_PATH: u64 = 3;
+const STR_LEN_LABEL: Str = "Str(Len)";
+const LITERAL_WORDS: u64 = 3;
+
+// A literal immediately borrowed for its byte length needs no runtime
+// storage. The name table contains the decoded UTF-8, including any NUL.
+// Give the literal no slot so other consumers still fail closed.
+fn literal_length(in lw: Lw, literal: InstRow, next: u64, end: u64) -> Option[u64] {
+    if literal.op != Op::Const
+        || literal.n != LITERAL_WORDS
+        || next >= end
+        || lw.op(literal.a) != Lit::String
+    {
+        return Option::None;
+    }
+    let read = lw.p.inst(next);
+    let first = add(read.a, POOL_HEADER_WORDS);
+    if read.op != Op::Seq
+        || read.n != POOL_HEADER_WORDS +% ARGUMENT_WORDS
+        || lw.op(inc(read.a)) != 1
+        || lw.op(first) != widen_u64(TyPass::In)
+        || lw.op(add(first, ARGUMENT_VALUE)) != w(literal.dest)
+        || lw.op(add(first, ARGUMENT_ROOT)) != 0
+        || lw.c.types.name(read.ty) != lw.sy.u64_
+    {
+        return Option::None;
+    }
+    let row = lw.p.pool_row(lw.op(read.a));
+    if row.kind != PoolKind::MakeSeq || !lw.c.names.spells(row.label, in STR_LEN_LABEL.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(lw.c.names.size(n32(lw.op(inc(literal.a)))))
+}
 
 fn replace_slot(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     let first = add(ins.a, POOL_HEADER_WORDS);
@@ -4827,6 +4859,9 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         let b = lw.p.block(add(f.b0, k));
         for j in 0..b.ic {
             let ins = lw.p.inst(add(b.i0, j));
+            if literal_length(in lw, ins, add(b.i0, inc(j)), add(b.i0, b.ic)).is_some() {
+                continue;
+            }
             let ty = if ins.op == Op::Bind
                 || ins.op == Op::Write
                 || ins.op == Op::Unit
@@ -4943,8 +4978,20 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         }
         let tail = tail_self_call(in lw, in fl, in plan, k);
         let b = lw.p.block(add(f.b0, k));
+        let mut folded = false;
         for j in 0..b.ic {
+            if folded {
+                folded = false;
+                continue;
+            }
             let ins = lw.p.inst(add(b.i0, j));
+            let next = add(b.i0, inc(j));
+            if let Option::Some(len) = literal_length(in lw, ins, next, add(b.i0, b.ic)) {
+                let (dst, _) = value(in lw, in fl, w(lw.p.inst(next).dest));
+                push(inout fl, lir(LIR_CONST, 0, 0, dst, len, 0));
+                folded = true;
+                continue;
+            }
             if tail && inc(j) == b.ic {
                 // A self call in tail position is a loop.
                 let n = lw.op(inc(ins.a));
