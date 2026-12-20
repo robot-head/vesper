@@ -1620,6 +1620,21 @@ impl Abi for vesper__chrono__replay__ReplayWindow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__replay__ReverseCursor { pub found: bool, pub cursor: vesper__chrono_2bundle__wire__TraceCursor, pub probes: u32 }
+
+impl Abi for vesper__chrono__replay__ReverseCursor {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.found, &mut out[0..]);
+        Abi::put(&self.cursor, &mut out[1..]);
+        Abi::put(&self.probes, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__replay__ReverseCursor { found: Abi::get(&words[0..]), cursor: Abi::get(&words[1..]), probes: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__chrono__timeline__InOutWriteEvent { pub lamport_seq: u64, pub fiber_id: u64, pub place_hash: u64, pub span_id: u32 }
 
 impl Abi for vesper__chrono__timeline__InOutWriteEvent {
@@ -2456,6 +2471,7 @@ const _: () = assert!(<vesper__chrono__lineage__HopKind as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono__lineage__ObligationHop as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__chrono__lineage__StoredHop as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__chrono__replay__ReplayWindow as Abi>::WORDS == 6);
+const _: () = assert!(<vesper__chrono__replay__ReverseCursor as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__chrono__timeline__InOutWriteEvent as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__chrono__timeline__Link as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__chrono__timeline__SnapshotEpoch as Abi>::WORDS == 3);
@@ -2515,6 +2531,7 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_replay_plan(result: *mut u64, session: *mut u64, seq: i64, snapshots: i64, image: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_previous(result: *mut u64, first: i64, current: i64) -> i64;
     fn vesper_chrono_chrono_replay_reverse(result: *mut u64, session: *mut u64, place: i64) -> i64;
+    fn vesper_chrono_chrono_replay_reverse_cursor(result: *mut u64, timeline: *mut u64, writes: *mut u64, before: i64) -> i64;
     fn vesper_chrono_chrono_replay_seek(result: *mut u64, session: *mut u64, seq: i64) -> i64;
     fn vesper_chrono_chrono_replay_seek_cursor(result: *mut u64, timeline: *mut u64, first: i64, next: i64, seq: i64) -> i64;
     fn vesper_chrono_chrono_replay_window(result: *mut u64, timeline: *mut u64, redactions: *mut u64, first: i64, next: i64, seq: i64, snapshots: i64) -> i64;
@@ -2998,6 +3015,17 @@ pub fn chrono_replay_reverse(session: &mut vesper__chrono__replay__ReplaySession
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_replay_reverse(result.as_mut_ptr(), session.words.as_mut_ptr(), place as i64) };
     <Result<vesper__chrono_2bundle__wire__TraceCursor, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_replay_reverse_cursor` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_reverse_cursor`).
+pub fn chrono_replay_reverse_cursor(timeline: &vesper__chrono__timeline__ChronoTimelineIndex, writes: &[u64], before: u64) -> vesper__chrono__replay__ReverseCursor {
+    let mut result = [0u64; 4];
+    let mut arg_timeline = timeline.words;
+    // SAFETY: `vesper_chrono_chrono_replay_reverse_cursor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(writes, |view_writes| unsafe { vesper_chrono_chrono_replay_reverse_cursor(result.as_mut_ptr(), arg_timeline.as_mut_ptr(), view_writes, before as i64) });
+    <vesper__chrono__replay__ReverseCursor as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_replay_seek` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_seek`).

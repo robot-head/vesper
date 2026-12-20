@@ -58,11 +58,13 @@ pub(super) mod borrowed {
     use crate::redact::RedactionTarget;
     use crate::timeline::vesper::{ChronoTimelineIndex, SnapshotEpoch, new_index, record_snapshot};
 
-    /// Retain only snapshot metadata. Event payloads and snapshot images
+    /// Retain only search metadata. Event payloads and snapshot images
     /// remain in the caller's bundle, including on close.
     pub(crate) struct Planner {
         timeline: ChronoTimelineIndex,
         redactions: Vec<Redaction>,
+        // Scalar slices cross the ABI without packing every event per query.
+        writes: std::collections::HashMap<u64, Vec<u64>>,
     }
 
     impl Planner {
@@ -109,7 +111,34 @@ pub(super) mod borrowed {
             Self {
                 timeline,
                 redactions,
+                writes: std::collections::HashMap::new(),
             }
+        }
+
+        pub(crate) fn index_write(&mut self, place_hash: u64, seq: u64) {
+            self.writes.entry(place_hash).or_default().push(seq);
+        }
+
+        pub(crate) fn reverse(
+            &self,
+            place_hash: u64,
+            before_seq: u64,
+        ) -> (Result<TraceCursor, ReplayError>, u32) {
+            let writes = self.writes.get(&place_hash).map_or(&[][..], Vec::as_slice);
+            let result = crate::port::vesper::chrono_replay_reverse_cursor(
+                &self.timeline,
+                writes,
+                before_seq,
+            );
+            let cursor = if result.found {
+                Ok(result.cursor.into())
+            } else {
+                Err(ReplayError::NoEarlierWrite {
+                    place_hash,
+                    before_seq,
+                })
+            };
+            (cursor, result.probes)
         }
 
         pub(crate) fn cursor_at(&self, seq: u64) -> TraceCursor {

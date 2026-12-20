@@ -18,6 +18,7 @@ use super::timeline::{
     SnapshotEpoch,
     find_last_writer_before_probed,
     nearest_snapshot,
+    nearest_snapshot_probed,
     new_index,
     record_inout_write,
     record_snapshot,
@@ -254,6 +255,45 @@ pub fn step_back(
         Result::Err(error) => Result::Err(error),
         Result::Ok(seq) => seek(inout s, seq),
     }
+}
+
+pub copy struct ReverseCursor {
+    pub found: bool,
+    pub cursor: TraceCursor,
+    pub probes: u32,
+}
+
+// The host lends one place's ordered sequence numbers in place. Count
+// both searches and skip the snapshot lookup when there is no earlier write.
+pub fn reverse_cursor(
+    in timeline: ChronoTimelineIndex,
+    in writes: Slice[u64],
+    before: u64,
+) -> ReverseCursor {
+    let mut lo: u64 = 0;
+    let mut hi = writes.len();
+    let mut probes: u32 = 0;
+    while lo < hi {
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        probes = probes +% 1;
+        if writes.try_get(mid).unwrap_or(0) < before {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        let cursor = TraceCursor { epoch_id: 0, lamport_seq: before };
+        return ReverseCursor { found: false, cursor, probes };
+    }
+    let lamport_seq = writes.try_get(lo -% 1).unwrap_or(0);
+    let (found, snapshot, count) = nearest_snapshot_probed(
+        in timeline.snapshots.as_slice(),
+        lamport_seq,
+    );
+    let epoch_id = if found { snapshot.epoch_id } else { 0 };
+    let cursor = TraceCursor { epoch_id, lamport_seq };
+    ReverseCursor { found: true, cursor, probes: probes +% count }
 }
 
 pub fn reverse_watch_inout(
