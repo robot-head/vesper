@@ -296,6 +296,15 @@ The 42 alias calls and 53 language calls include multi-package fixtures.
 The value enum import uses a relative path to a sibling package so the
 replay can restore both packages in one scratch directory.
 
+`tests/cli/regions` checks allocation and rewind, region arguments,
+payload ownership and sequence growth. It also checks capability names
+in documentation and interfaces, lint spans and file contents after
+`--fix`, and the source locations of unsupported storage operations.
+Failed extraction and verified builds must leave no partial output.
+Set `VESPER_REPO` and either `VESPER` for the native compiler or both
+`WASMTIME_BIN` and `VESPER_REGIONS_CWASM` for a locally precompiled Wasm
+compiler. Use absolute paths for these variables.
+
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
