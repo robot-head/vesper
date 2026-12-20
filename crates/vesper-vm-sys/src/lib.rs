@@ -10,8 +10,28 @@ pub const STATUS_OK: i32 = 0;
 /// Status code indicating a syscall failed.
 pub const STATUS_ERR: i32 = -1;
 
+/// Status code indicating a caller-provided read buffer was too small to hold
+/// the full payload (the prefix was copied and `total_bytes` gives the full
+/// byte length needed).
+pub const STATUS_TRUNCATED: i32 = 1;
+
 /// Error code representing no OS error (or an unavailable raw error code).
 pub const ZERO_ERRNO: i32 = 0;
+
+/// Result of a C-ABI buffer read (`vesper_vm_read_proc_self_smaps`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmReadResult {
+    /// Number of bytes written into the caller buffer (`0` on error).
+    pub bytes_read: usize,
+    /// Full byte length of the source payload (`0` on error).
+    pub total_bytes: usize,
+    /// [`STATUS_OK`] on complete copy, [`STATUS_TRUNCATED`] when `cap < total_bytes`,
+    /// or [`STATUS_ERR`] on OS read failure.
+    pub code: i32,
+    /// OS error code ([`ZERO_ERRNO`] on success or truncation).
+    pub errno: i32,
+}
 
 /// Result of a mapping or reservation syscall (`mmap` / `VirtualAlloc`).
 #[repr(C)]
@@ -438,6 +458,199 @@ pub fn read_proc_self_smaps() -> Result<Vec<u8>, i32> {
     std::fs::read(PROC_SELF_SMAPS_PATH).map_err(|err| err.raw_os_error().unwrap_or(ZERO_ERRNO))
 }
 
+/// C-ABI entry point for [`page_size`].
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vesper_vm_page_size() -> VmPageSize {
+    page_size()
+}
+
+/// C-ABI entry point for [`mmap_anon_rw`].
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vesper_vm_mmap_anon_rw(len: usize) -> VmMapResult {
+    mmap_anon_rw(len)
+}
+
+/// C-ABI entry point for [`munmap`].
+///
+/// # Safety
+///
+/// Same preconditions as [`munmap`].
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_munmap(addr: usize, len: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { munmap(addr, len) }
+}
+
+/// C-ABI entry point for [`mprotect_none`].
+///
+/// # Safety
+///
+/// Same preconditions as [`mprotect_none`].
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_mprotect_none(addr: usize, len: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { mprotect_none(addr, len) }
+}
+
+/// C-ABI entry point for [`madvise_dontneed`].
+///
+/// # Safety
+///
+/// Same preconditions as [`madvise_dontneed`].
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_madvise_dontneed(addr: usize, len: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { madvise_dontneed(addr, len) }
+}
+
+/// C-ABI entry point for [`madvise_free`].
+///
+/// # Safety
+///
+/// Same preconditions as [`madvise_free`].
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_madvise_free(addr: usize, len: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { madvise_free(addr, len) }
+}
+
+/// C-ABI entry point for [`madvise_hugepage`].
+///
+/// # Safety
+///
+/// Same preconditions as [`madvise_hugepage`].
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_madvise_hugepage(addr: usize, len: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { madvise_hugepage(addr, len) }
+}
+
+/// C-ABI buffer-based reader for `/proc/self/smaps`.
+///
+/// Copies up to `cap` bytes into `dst` (when `dst` is non-null and `cap > 0`).
+/// Returns [`STATUS_OK`] if the full file fit in `dst`, [`STATUS_TRUNCATED`] if
+/// `cap < total_bytes` (so callers can retry with a buffer of at least
+/// `total_bytes`), or [`STATUS_ERR`] with the OS `errno` on read failure.
+///
+/// # Safety
+///
+/// When `cap > 0`, `dst` must either be null (to query `total_bytes` without
+/// copying) or point to `cap` writable bytes owned by the caller.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_read_proc_self_smaps(dst: *mut u8, cap: usize) -> VmReadResult {
+    match read_proc_self_smaps() {
+        Ok(bytes) => {
+            let total_bytes = bytes.len();
+            let copy_len = if dst.is_null() {
+                0
+            } else {
+                total_bytes.min(cap)
+            };
+            if copy_len > 0 {
+                // SAFETY: caller guarantees `dst` is valid for `cap >= copy_len` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, copy_len);
+                }
+            }
+            let code = if copy_len == total_bytes {
+                STATUS_OK
+            } else {
+                STATUS_TRUNCATED
+            };
+            VmReadResult {
+                bytes_read: copy_len,
+                total_bytes,
+                code,
+                errno: ZERO_ERRNO,
+            }
+        }
+        Err(errno) => VmReadResult {
+            bytes_read: 0,
+            total_bytes: 0,
+            code: STATUS_ERR,
+            errno,
+        },
+    }
+}
+
+/// C-ABI entry point for [`virtual_reserve`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vesper_vm_virtual_reserve(len: usize) -> VmMapResult {
+    virtual_reserve(len)
+}
+
+/// C-ABI entry point for [`virtual_commit`].
+///
+/// # Safety
+///
+/// Same preconditions as [`virtual_commit`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_virtual_commit(
+    addr: usize,
+    len: usize,
+    protect: u32,
+) -> VmMapResult {
+    // SAFETY: forwarded from caller contract.
+    unsafe { virtual_commit(addr, len, protect) }
+}
+
+/// C-ABI entry point for [`virtual_protect`].
+///
+/// # Safety
+///
+/// Same preconditions as [`virtual_protect`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_virtual_protect(
+    addr: usize,
+    len: usize,
+    new_protect: u32,
+) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { virtual_protect(addr, len, new_protect) }
+}
+
+/// C-ABI entry point for [`virtual_decommit`].
+///
+/// # Safety
+///
+/// Same preconditions as [`virtual_decommit`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_virtual_decommit(addr: usize, len: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { virtual_decommit(addr, len) }
+}
+
+/// C-ABI entry point for [`virtual_release`].
+///
+/// # Safety
+///
+/// Same preconditions as [`virtual_release`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vesper_vm_virtual_release(addr: usize) -> VmStatus {
+    // SAFETY: forwarded from caller contract.
+    unsafe { virtual_release(addr) }
+}
+
+/// C-ABI entry point for [`virtual_query`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vesper_vm_virtual_query(addr: usize) -> VmQueryResult {
+    virtual_query(addr)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -532,6 +745,49 @@ mod tests {
         assert!(!bytes.is_empty());
         assert!(
             bytes
+                .windows(b"AnonHugePages:".len())
+                .any(|w| w == b"AnonHugePages:")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_c_abi_entry_points_round_trip() {
+        const SMALL_CAP: usize = 16;
+        const EXTRA_SLACK: usize = 65536;
+
+        let page = super::vesper_vm_page_size();
+        assert_eq!(page.errno, super::ZERO_ERRNO);
+        assert!(page.bytes > 0);
+
+        let mapped = super::vesper_vm_mmap_anon_rw(page.bytes);
+        assert_eq!(mapped.errno, super::ZERO_ERRNO);
+        assert_ne!(mapped.addr, 0);
+        // SAFETY: unmapping the exact page mapped via `vesper_vm_mmap_anon_rw`.
+        let unmapped = unsafe { super::vesper_vm_munmap(mapped.addr, page.bytes) };
+        assert_eq!(unmapped.code, super::STATUS_OK);
+
+        // SAFETY: null destination queries total byte length without writing.
+        let probed = unsafe { super::vesper_vm_read_proc_self_smaps(std::ptr::null_mut(), 0) };
+        assert_eq!(probed.code, super::STATUS_TRUNCATED);
+        assert_eq!(probed.bytes_read, 0);
+        assert!(probed.total_bytes > SMALL_CAP);
+
+        let mut small = [0u8; SMALL_CAP];
+        // SAFETY: `small` provides `SMALL_CAP` writable bytes.
+        let trunc = unsafe { super::vesper_vm_read_proc_self_smaps(small.as_mut_ptr(), SMALL_CAP) };
+        assert_eq!(trunc.code, super::STATUS_TRUNCATED);
+        assert_eq!(trunc.bytes_read, SMALL_CAP);
+        assert!(trunc.total_bytes > SMALL_CAP);
+
+        let mut full = vec![0u8; probed.total_bytes + EXTRA_SLACK];
+        // SAFETY: `full` provides `full.len()` writable bytes.
+        let ok = unsafe { super::vesper_vm_read_proc_self_smaps(full.as_mut_ptr(), full.len()) };
+        assert_eq!(ok.code, super::STATUS_OK);
+        assert_eq!(ok.errno, super::ZERO_ERRNO);
+        assert_eq!(ok.bytes_read, ok.total_bytes);
+        assert!(
+            full[..ok.bytes_read]
                 .windows(b"AnonHugePages:".len())
                 .any(|w| w == b"AnonHugePages:")
         );
