@@ -82,6 +82,11 @@ A Vesper scheduler implements [`QuantumScheduler[T]`](src/batch.ves). The token 
 
 Trace entries follow dispatch order. A terminal event also fills that job's outcome slot in input order. If `remaining` is nonzero, pass a fresh trace buffer to `lifecycle::resume_scheduled` with the same registry, scheduler and outcomes. The change in `epoch` gives the number of trace entries written. After cancellation discard the scheduler's pending queue. The scoped batch API uses the same driver with `round_robin_queue()`.
 
+The native `RoundRobin` host API uses this FIFO through the generated binding.
+Job zero is an ordinary job. Admissions and preemptions append to the back,
+including when the queue wraps and then grows. The `nexus-runnable-queue`
+gate compares the public scheduler against the Rust fallback.
+
 `wasm_run_plan` admits a batch and drives it from up to 65,536 recorded choices. Use `u64::MAX` for idle. Running out of choices while jobs remain also triggers fallback. Supply one outcome per request and one notification byte per choice. `PLAN_PREEMPTED` and `PLAN_FINISHED` report token callbacks. Idle and unused choices receive `PLAN_NONE`. A short trace leaves the batch active for `wasm_dispatch` or `wasm_cancel`.
 
 `wasm_replay` executes a recorded sequence of decisions and checks the job, tenant, slice, status, result and cumulative fuel at every step. Start from a fresh host with the same guest and initial state. Replay executes guest operations, so discard the host if a mismatch occurs. The tests compare priority, round-robin and broken scheduler traces against Wasmtime. They also replay decisions from three serialized SimPulse journals.
