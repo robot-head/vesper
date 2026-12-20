@@ -424,6 +424,9 @@ _ARENA_PROOFS = {
     _BUFFERED_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaSpillStores.lean",
         "packages/vesper-egraph/proofs/ArenaSpillConversion.lean",
+        "packages/vesper-egraph/proofs/ArenaSpillSteps.lean",
+        "packages/vesper-egraph/proofs/ArenaSpillFlow.lean",
+        "packages/vesper-egraph/proofs/ArenaSpillSource.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -463,6 +466,8 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalLookup.lean",
         "packages/vesper-check-diagnostics/ModalResolution.lean",
         "packages/vesper-check-diagnostics/ModalMethods.lean",
+        "packages/vesper-check-diagnostics/ModalReceiver.lean",
+        "packages/vesper-check-diagnostics/ModalImplOwner.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/FissionLocation.lean",
@@ -629,19 +634,51 @@ _SLICE_IMPORTS = {
     "slice_range": ("ExprNode", "Option[ExprNode]", 1),
 }
 
-def _slice_loop(driver):
-    body = _checker_piece(driver, "copy struct SliceLocation {", "fn prefix(")
+_SLICE_SIDES = 2
+_SLICE_SAME = "same"
+_SLICE_PREFIX = "prefix"
+_SLICE_REAP = "reap_places"
+_SLICE_INTERVAL = "interval"
+_SLICE_INDEX_TAG = "EX_INDEX"
+
+def _slice_projection(driver):
+    tags = [line for line in driver.splitlines() if line.startswith("const " + _SLICE_INDEX_TAG + ": u8 = ")]
+    _require(len(tags) == 1 and tags[0].endswith(";"), "Missing or ambiguous projection index tag")
+    parts = [tags[0]]
+    parts.append(_checker_piece(driver, "copy struct Interval {", "fn slice_range("))
     bindings = []
-    adapters = []
-    for name, (arg, result, uses) in _SLICE_IMPORTS.items():
+    readers = _SLICE_IMPORTS | {_SLICE_INTERVAL: ("ExprNode", "Option[Interval]", _SLICE_SIDES)}
+    for name, (arg, result, _) in readers.items():
         signature = "fn(" + arg + ") -> " + result
         bindings.append("in " + name + ": " + signature)
-        adapters.append("fn apply_" + name + "(in f: " + signature + ", x: " + arg + ") -> " + result + " { f(x) }")
-        call = name + "(in a, "
-        _require(body.count(call) == uses, "Unexpected parent projection read " + name)
-        body = body.replace(call, "apply_" + name + "(in " + name + ", ")
-    start = "fn " + _SLICE_SCAN + "("
-    return _arena_bind(body, start + "in a: Ast,", "\n".join(adapters) + "\npub " + start + ", ".join(bindings) + ",")
+        parts.append("fn apply_" + name + "(in f: " + signature + ", x: " + arg + ") -> " + result + " { f(x) }")
+    args = ", ".join(["in " + name for name in _SLICE_IMPORTS]) + ", "
+    full_args = args + "in " + _SLICE_INTERVAL + ", "
+    scan_reads = {key: uses for key, (_, _, uses) in _SLICE_IMPORTS.items()}
+    same_reads = {"expr_at": _SLICE_SIDES, _SLICE_INTERVAL: _SLICE_SIDES}
+    prefix_reads = {"expr_at": _SLICE_SIDES, "slice_range": _SLICE_SIDES}
+    prefix_calls = {_SLICE_SCAN: _SLICE_SIDES, _SLICE_SAME: _SLICE_SIDES, _SLICE_PREFIX: 1}
+    for name, start, end, reads, calls in [
+        (_SLICE_SAME, "fn same(", "copy struct SliceLocation {", same_reads, {_SLICE_SAME: _SLICE_SIDES}),
+        (_SLICE_SCAN, "copy struct SliceLocation {", "fn prefix(", scan_reads, {}),
+        (_SLICE_PREFIX, "fn prefix(", "fn view_of(", prefix_reads, prefix_calls),
+        (_SLICE_REAP, "fn reap_places(", "fn capture_place(", {}, {_SLICE_PREFIX: _SLICE_SIDES}),
+    ]:
+        body = _checker_piece(driver, start, end)
+        parameters = bindings[:-1] if name == _SLICE_SCAN else bindings
+        if name == _SLICE_REAP:
+            _require(body.count("none()") == _SLICE_SIDES, "Unexpected missing place test")
+            body = body.replace("none()", "missing")
+            parameters = bindings + ["missing: u32"]
+        signature = "fn " + name + "("
+        body = _arena_bind(body, signature + "in a: Ast,", "pub " + signature + ", ".join(parameters) + ",")
+        for target, uses in (reads | calls).items():
+            call = target + "(in a, "
+            _require(body.count(call) == uses, "Unexpected " + name + " projection call " + target)
+            replacement = "apply_" + target + "(in " + target + ", " if target in reads else target + "(" + (args if target == _SLICE_SCAN else full_args)
+            body = body.replace(call, replacement)
+        parts.append(body)
+    return "\n\n".join(parts)
 
 _MODAL_RESOLVER = "packages/vesper-check-diagnostics/src/modal_resolve.ves"
 
@@ -664,6 +701,35 @@ _METHOD_TESTS = [
     "test_method_misses_missing_name",
 ]
 
+_METHOD_CROSSING_CODE = "E1596"
+_METHOD_REJECTED = 1
+
+def _method_crossings(ctx, tool, prefix, directory):
+    # Keep the callee spelling fixed across an unrelated implementation,
+    # an untyped self receiver, and one of its fields.
+    target = "struct A { v: u64 } impl A { fn use_it(in self, n: u64%s) {} "
+    caller = "fn apply(in self, n: u64 @ pinned) { self."
+    cases = {
+        "typed": ("} struct B { v: u64 } impl B { fn use_it(in self, n: u64 @ pinned) {} } fn apply(in a: A, n: u64 @ pinned) { a.", " }"),
+        "self": (caller, " } }"),
+        "field": ("} struct B { inner: A } impl B { " + caller + "inner.", " } }"),
+    }
+    for kind, (body, end) in cases.items():
+        for accepted in [True, False]:
+            before = (target % (" @ pinned" if accepted else "")) + body + "use_it("
+            file = "Receiver_" + kind + ("_ok.ves" if accepted else "_bad.ves")
+            ctx.std.fs.write(directory + "/" + file, before + "n);" + end + "\n")
+            job = command(ctx, tool, prefix + ["check", file, "--json"], directory)
+            result = job.stdout("piped").stderr("piped").spawn().wait_with_output()
+            diagnostics = json.decode(result.stdout)
+            if accepted:
+                _require(result.status.success and diagnostics == [], "Valid receiver crossing rejected in " + file)
+            else:
+                _require(result.status.code == _METHOD_REJECTED and len(diagnostics) == 1, "Expected one receiver rejection in " + file)
+                issue = diagnostics[0]
+                _require(issue["code"] == _METHOD_CROSSING_CODE and issue["span"] == {"start": len(before), "end": len(before) + 1},
+                         "Wrong receiver crossing diagnostic in " + file)
+
 def _method_controls(ctx, tool, prefix, directory, source):
     args = prefix + ["test", source, "--filter", "test_method_", "--json"]
     result = json.decode(capture(ctx, tool, args, directory))
@@ -672,6 +738,99 @@ def _method_controls(ctx, tool, prefix, directory, source):
     _require(len(files) == 1 and files[0]["file"] == source, "Unexpected method control input")
     passed = [test["name"] for test in files[0]["tests"] if test["passed"]]
     _require(sorted(passed) == sorted(_METHOD_TESTS), "Incomplete method resolution controls")
+    _method_crossings(ctx, tool, prefix, directory)
+
+_MODAL_PROJECTION = "packages/vesper-check-diagnostics/src/modal_projection.ves"
+_RECEIVER_TAGS = ["EX_NAME", "EX_FIELD"]
+_RECEIVER_PLACE = "place"
+_RECEIVER_SELF = "self_owner"
+_RECEIVER_ENTRIES = [_RECEIVER_PLACE, _RECEIVER_SELF]
+
+# Keep the recursive descent and branch order intact. The AST and generic
+# field operations remain explicit function inputs to the generated rows.
+def _receiver_source(ctx, root, ast, resolver):
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    lookup = _checker_piece(state, "pub fn find_local(", "fn active_guard(")
+    _require(lookup.strip() == "pub fn find_local(in s: Flow, name: u32) -> u64 {\n    local_row(in s.locals, name)\n}", "Changed modal local search")
+    projection = ctx.std.fs.read_to_string(root + "/" + _MODAL_PROJECTION)
+    place = _checker_piece(projection, "pub fn place(", "pub fn element_bits(")
+    place = _arena_bind(place, "in a: Ast, in g: ChunkSeq[u64], in s: Flow,",
+                        "in expr_at: fn(u32) -> ExprNode, in project_field: fn(Value, u32) -> Value, in locals: ChunkSeq[Local],")
+    place = _arena_bind(place, "s.locals.try_get(find_local(in s,", "locals.try_get(local_row(in locals,")
+    place = _arena_bind(place, "place(in a, in g, in s, expr_at(in a,", "place(in expr_at, in project_field, in locals, apply_expr_at(in expr_at,")
+    place = _arena_bind(place, "project_field(in a, in g,", "apply_project_field(in project_field,")
+    owner = _checker_piece(resolver, "fn self_owner(", "pub fn resolve(")
+    owner = _arena_bind(owner, "fn self_owner(in a: Ast,", "pub fn self_owner(in expr_at: fn(u32) -> ExprNode, in impl_owner: fn(u32) -> u32, in field_type: fn(u32, u32) -> u32, in type_name: fn(u32) -> u32, self_name: u32, missing: u32,")
+    owner = _arena_bind(owner, "symbol(in a, SELF_NAME)", "self_name")
+    owner = _arena_bind(owner, "impl_owner(in a,", "apply_symbol(in impl_owner,")
+    owner = _arena_bind(owner, "self_owner(in a, owner, expr_at(in a,", "self_owner(in expr_at, in impl_owner, in field_type, in type_name, self_name, missing, owner, apply_expr_at(in expr_at,")
+    owner = _arena_bind(owner, "field_type(in a,", "apply_field_type(in field_type,")
+    owner = _arena_bind(owner, "type_name(in a,", "apply_symbol(in type_name,")
+    dispatch = _checker_piece(resolver, "pub fn resolve(", "pub fn check_arguments(")
+    start = "if target.kind == EX_FIELD {\n        let x = expr_at(in a, target.a);\n        if let Option::Some(value) = place(in a, in g, in s, x) {\n"
+    stop = "\n        }\n    }\n    if !seal && receiver == 0 {"
+    before, found, tail = dispatch.partition(start)
+    body, closed, _ = tail.partition(stop)
+    _require(found and closed and before.endswith("let mut indirect = plain(0);\n    "), "Missing receiver branch")
+    body = _arena_bind(body, "self_owner(in a, s.owner, x)", "apply_owner(in fallback, x)")
+    body = _arena_bind(body, "method(in a, owner, target.b)", "apply_field_type(in method, owner, target.b)")
+    parts = []
+    for tag in _RECEIVER_TAGS:
+        values = [line for line in ast.splitlines() if line.startswith("pub const " + tag + ": u8 = ")]
+        _require(len(values) == 1 and values[0].endswith(";"), "Missing receiver tag " + tag)
+        parts.append(values[0])
+    parts.extend([
+        "fn apply_symbol(in f: fn(u32) -> u32, x: u32) -> u32 { f(x) }",
+        "fn apply_owner(in f: fn(ExprNode) -> u32, x: ExprNode) -> u32 { f(x) }",
+        "fn apply_field_type(in f: fn(u32, u32) -> u32, x: u32, k: u32) -> u32 { f(x,k) }",
+        "fn apply_project_field(in f: fn(Value, u32) -> Value, x: Value, k: u32) -> Value { f(x,k) }",
+        place,
+        owner.replace("none()", "missing"),
+        "pub fn select_method(in fallback: fn(ExprNode) -> u32, in method: fn(u32, u32) -> u32, value: Value, x: ExprNode, target: ExprNode, missing: u32) -> (u32, u64) {",
+        "let mut id = missing;",
+        "let mut receiver: u64 = 0;",
+        body.replace("none()", "missing"),
+        "(id, receiver)\n}",
+    ])
+    return "\n".join(parts)
+
+# Project the owner scan over its four active tables. Inline only the
+# checked raw-index operations of Arena and the AST's fallback type.
+def _impl_source(ctx, root, ast, resolver):
+    arena = ctx.std.fs.read_to_string(root + "/" + _INDEX_ARENA)
+    for binding in [
+        "pub fn idx_from_raw[T](raw: u32) -> Idx[T] {\n    Idx { raw }\n}",
+        "pub fn len(in self) -> u64 {\n        self.items.len()\n    }",
+        "pub fn at(in self, k: u64) -> Option[T] {\n        self.items.try_get(k)\n    }",
+        "pub fn get(in self, i: Idx[T]) -> Option[T] {\n        self.items.try_get(widen_u64(i.raw))\n    }",
+        "pub fn get_or(in self, i: Idx[T], fallback: T) -> T {\n        match self.items.try_get(widen_u64(i.raw)) {\n            Option::Some(v) => v,\n            Option::None => fallback,\n        }\n    }",
+    ]:
+        _require(arena.count(binding) == 1, "Changed owner arena read " + binding)
+    length = _checker_piece(ast, "pub fn list_len(", "// Word ")
+    element = _checker_piece(ast, "pub fn list_at(", "pub fn expr_at(")
+    for_read = "a.lists.get(idx_from_raw[ListRef](list))"
+    array_read = "lists.try_get(widen_u64(list))"
+    length = _arena_bind(length, "in a: Ast,", "in lists: ChunkSeq[ListRef],")
+    length = _arena_bind(length, for_read, array_read)
+    element = _arena_bind(element, "in a: Ast,", "in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
+    element = _arena_bind(element, for_read, array_read)
+    element = _arena_bind(element, "a.pool.try_get(", "pool.try_get(")
+    fallback = _checker_piece(ast, "pub fn type_at(", "pub fn lit_at(").strip()
+    marker = "pub fn type_at(in a: Ast, i: u32) -> TypeNode {\n    a.types.get_or(idx_from_raw[TypeNode](i), "
+    end = ")\n}"
+    _require(fallback.startswith(marker) and fallback.endswith(end), "Changed owner type read")
+    default = fallback[len(marker):-len(end)]
+    type_name = _checker_piece(ast, "pub fn type_name(", "pub fn item_count(")
+    type_name = _arena_bind(type_name, "in a: Ast,", "in types: ChunkSeq[TypeNode], missing: u32,")
+    type_name = _arena_bind(type_name, "type_at(in a, t)", "match types.try_get(widen_u64(t)) { Some(ty) => ty, None => " + default + ", }")
+    owner = _checker_piece(resolver, "fn impl_owner(", "// The type of a receiver")
+    owner = _arena_bind(owner, "fn impl_owner(in a: Ast,", "pub fn impl_owner(in impls: ChunkSeq[ImplNode], in types: ChunkSeq[TypeNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
+    owner = _arena_bind(owner, "a.impls.len()", "impls.len()")
+    owner = _arena_bind(owner, "a.impls.at(i)", "impls.try_get(i)")
+    owner = _arena_bind(owner, "list_len(in a,", "list_len(in lists,")
+    owner = _arena_bind(owner, "list_at(in a,", "list_at(in lists, in pool, missing,")
+    owner = _arena_bind(owner, "type_name(in a,", "type_name(in types, missing,")
+    return "\n".join([length, element, type_name, owner]).replace("none()", "missing")
 
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
@@ -702,7 +861,9 @@ def _modal_input(ctx, root, artifacts, source):
     parts.extend([ctx.std.fs.read_to_string(root + "/" + source), getters[len(imports):]])
     parts.append(ctx.std.fs.read_to_string(root + "/" + _ESCROW_VIEWS))
     parts.extend(_ast_records(ctx, root, ["ExprNode"]))
-    parts.append(_slice_loop(driver))
+    parts.append(_slice_projection(driver))
+    parts.append(_receiver_source(ctx, root, ast, resolver))
+    parts.append(_impl_source(ctx, root, ast, resolver))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -1264,7 +1425,7 @@ _ARENA_SIMPLE_BLOCKS = [
 
 _BLOCK_ABBREV = "abbrev «$block_"
 
-def _open_blocks(executable, successors, simple, entries, signature, entry_bindings = {}):
+def _open_blocks(executable, successors, simple, entries, signature, entry_bindings = {}, recursive = False):
     # Reuse every emitted binder, result type and right-hand side verbatim.
     # Give only the outgoing block names fresh continuation parameters.
     # These equations are separate from verify's unmodified proof module.
@@ -1282,7 +1443,7 @@ def _open_blocks(executable, successors, simple, entries, signature, entry_bindi
             continue
         _require(close and name not in signatures, "Duplicate or malformed executable block " + name)
         expected_modifier = "@[simp] " if name in simple else "  partial "
-        if name in entries or nullary:
+        if (name in entries and not recursive) or nullary:
             expected_modifier = ""
         _require(modifier == expected_modifier, "Unexpected declaration shape for " + name)
         params, sep, body = equation.partition(" := ")
@@ -1332,7 +1493,7 @@ def _open_blocks(executable, successors, simple, entries, signature, entry_bindi
         # The publication blocks depend on the proof module's noncomputable
         # AST operations. Only the emitted right-hand side is opened here.
         uses_ast = name in _PASS_SUCCESSORS or name in _SPEC_SUCCESSORS or name in _SPEC_CHECK_SUCCESSORS
-        modifier = "noncomputable " if uses_ast or name in _PLAN_SUCCESSORS else ""
+        modifier = "noncomputable " if uses_ast or name in _PLAN_SUCCESSORS or recursive else ""
         lines.append(modifier + "def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
 
@@ -1460,13 +1621,181 @@ def _slice_signature(name):
     cursor = [_SLICE_OPTION, _BODY_INDEX, _SLICE_OPTION]
     return cursor if name == _SLICE_DONE else cursor + _SLICE_READERS, _SLICE_RESULT
 
+_RECV_BLOCK = "$block_" + _RECEIVER_PLACE + "_"
+_SELF_BLOCK = "$block_" + _RECEIVER_SELF + "_"
+_RECV_VALUE = _RECV_BLOCK + "5"
+_RECV_NONE = _RECV_BLOCK + "3"
+_RECV_NO_LOCAL = _RECV_BLOCK + "4"
+_RECV_UNBOUND = _RECV_BLOCK + "6"
+_RECV_LOCAL = _RECV_BLOCK + "1"
+_RECV_PROJECT = _RECV_BLOCK + "12"
+_RECV_NO_FIELD = _RECV_BLOCK + "10"
+_RECV_NO_BASE = _RECV_BLOCK + "11"
+_RECV_NO_VALUE = _RECV_BLOCK + "13"
+_RECV_OTHER = _RECV_BLOCK + "9"
+_RECV_START = _RECV_BLOCK + "0"
+_RECV_FIELD = _RECV_BLOCK + "2"
+_RECV_DESCEND = _RECV_BLOCK + "8"
+_SELF_IMPL = _SELF_BLOCK + "4"
+_SELF_TYPE = _SELF_BLOCK + "14"
+_SELF_NONE = _SELF_BLOCK + "10"
+_SELF_NO_OWNER = _SELF_BLOCK + "13"
+_SELF_NO_MEMBER = _SELF_BLOCK + "16"
+_SELF_NO_TYPE = _SELF_BLOCK + "15"
+_SELF_MEMBER = _SELF_BLOCK + "11"
+_SELF_NO_BASE = _SELF_BLOCK + "12"
+_SELF_UNKNOWN = _SELF_BLOCK + "9"
+_SELF_START = _SELF_BLOCK + "0"
+_SELF_NAME = _SELF_BLOCK + "1"
+_SELF_OTHER = _SELF_BLOCK + "2"
+_SELF_SELF = _SELF_BLOCK + "3"
+_SELF_CHECK = _SELF_BLOCK + "5"
+_SELF_FIELD = _SELF_BLOCK + "6"
+_SELF_DESCEND = _SELF_BLOCK + "8"
+_RECV_LOCAL_TYPE = "«Local»"
+_RECV_LOCALS = "(_root_.«Array» " + _RECV_LOCAL_TYPE + ")"
+_RECV_VALUE_TYPE = "«Value»"
+_RECV_RESULT = "(_root_.«Option» " + _RECV_VALUE_TYPE + ")"
+_RECV_PROJECT_TYPE = "(" + _RECV_VALUE_TYPE + " → (" + _BODY_INDEX + " → " + _RECV_VALUE_TYPE + "))"
+_RECV_LOOKUP = "(" + _BODY_INDEX + " → " + _BODY_INDEX + ")"
+_RECV_MEMBER = "(" + _BODY_INDEX + " → " + _RECV_LOOKUP + ")"
+_RECV_ARGS = [_SLICE_READ, _RECV_LOCALS, _RECV_PROJECT_TYPE, _SLICE_NODE]
+_SELF_ARGS = [_SLICE_READ, _RECV_MEMBER, _RECV_LOOKUP, _BODY_INDEX, _BODY_INDEX, _BODY_INDEX, _RECV_LOOKUP, _SLICE_NODE]
+_RECEIVER_BLOCKS = {
+    _RECV_VALUE: ([_RECV_LOCAL_TYPE], []),
+    _RECV_NONE: ([], []),
+    _RECV_NO_LOCAL: ([], [_RECV_NONE]),
+    _RECV_UNBOUND: ([], [_RECV_NO_LOCAL]),
+    _RECV_LOCAL: ([_RECV_LOCALS, _SLICE_NODE], [_RECV_VALUE, _RECV_UNBOUND]),
+    _RECV_PROJECT: ([_RECV_VALUE_TYPE, _RECV_PROJECT_TYPE, _SLICE_NODE], []),
+    _RECV_NO_FIELD: ([], [_RECV_NONE]),
+    _RECV_NO_BASE: ([], [_RECV_NO_FIELD]),
+    _RECV_NO_VALUE: ([], [_RECV_NO_BASE]),
+    _RECV_OTHER: ([], [_RECV_NO_FIELD]),
+    _RECV_START: (_RECV_ARGS, [_RECV_LOCAL, _RECV_FIELD]),
+    _RECV_FIELD: (_RECV_ARGS, [_RECV_DESCEND, _RECV_OTHER]),
+    _RECV_DESCEND: (_RECV_ARGS, [_RECEIVER_PLACE, _RECV_PROJECT, _RECV_NO_VALUE]),
+    _RECEIVER_PLACE: ([_SLICE_READ, _RECV_PROJECT_TYPE, _RECV_LOCALS, _SLICE_NODE], [_RECV_START]),
+    _SELF_IMPL: ([_RECV_LOOKUP, _BODY_INDEX], []),
+    _SELF_TYPE: ([_BODY_INDEX, _RECV_LOOKUP], []),
+    _SELF_NONE: ([_BODY_INDEX], []),
+    _SELF_NO_OWNER: ([_BODY_INDEX], [_SELF_NONE]),
+    _SELF_NO_MEMBER: ([_BODY_INDEX], [_SELF_NO_OWNER]),
+    _SELF_NO_TYPE: ([_BODY_INDEX], [_SELF_NO_MEMBER]),
+    _SELF_MEMBER: ([_BODY_INDEX, _RECV_MEMBER, _BODY_INDEX, _RECV_LOOKUP, _SLICE_NODE], [_SELF_TYPE, _SELF_NO_TYPE]),
+    _SELF_NO_BASE: ([_BODY_INDEX], [_SELF_NO_OWNER]),
+    _SELF_UNKNOWN: ([_BODY_INDEX], [_SELF_NONE]),
+    _SELF_START: (_SELF_ARGS, [_SELF_NAME, _SELF_OTHER]),
+    _SELF_NAME: (_SELF_ARGS, [_SELF_SELF]),
+    _SELF_OTHER: (_SELF_ARGS, [_SELF_SELF]),
+    _SELF_SELF: (_SELF_ARGS + [_TABLE_BOOL], [_SELF_IMPL, _SELF_CHECK]),
+    _SELF_CHECK: (_SELF_ARGS, [_SELF_FIELD]),
+    _SELF_FIELD: (_SELF_ARGS, [_SELF_DESCEND, _SELF_UNKNOWN]),
+    _SELF_DESCEND: (_SELF_ARGS, [_RECEIVER_SELF, _SELF_MEMBER, _SELF_NO_BASE]),
+    _RECEIVER_SELF: ([_SLICE_READ, _RECV_LOOKUP, _RECV_MEMBER, _RECV_LOOKUP, _BODY_INDEX, _BODY_INDEX, _BODY_INDEX, _SLICE_NODE], [_SELF_START]),
+}
+_RECEIVER_EDGES = {name: block[1] for name, block in _RECEIVER_BLOCKS.items()}
+_RECEIVER_SIMPLE = [_RECV_VALUE, _RECV_LOCAL, _RECV_PROJECT, _SELF_IMPL, _SELF_TYPE, _SELF_NONE, _SELF_NO_OWNER, _SELF_NO_MEMBER, _SELF_NO_TYPE, _SELF_MEMBER, _SELF_NO_BASE, _SELF_UNKNOWN]
+_RECEIVER_BINDINGS = {
+    _RECEIVER_PLACE: (
+        ["expr_at", "project_field", "locals", "x"],
+        ["expr_at", "locals", "project_field", "x"],
+    ),
+    _RECEIVER_SELF: (
+        ["expr_at", "impl_owner", "field_type", "type_name", "self_name", "missing", "owner", "x"],
+        ["expr_at", "field_type", "impl_owner", "missing", "owner", "self_name", "type_name", "x"],
+    ),
+}
+
+def _receiver_signature(name):
+    returns_value = name == _RECEIVER_PLACE or name.startswith(_RECV_BLOCK)
+    return _RECEIVER_BLOCKS[name][0], _RECV_RESULT if returns_value else _BODY_INDEX
+
+_IMPL_OWNER = "impl_owner"
+_IMPL_BLOCK = "$block_" + _IMPL_OWNER + "_"
+_IMPL_FOUND = _IMPL_BLOCK + "10"
+_IMPL_NONE = _IMPL_BLOCK + "3"
+_IMPL_LOOP = _IMPL_BLOCK + "1"
+_IMPL_READ = _IMPL_BLOCK + "2"
+_IMPL_ADVANCE = _IMPL_BLOCK + "4"
+_IMPL_LIST = _IMPL_BLOCK + "5"
+_IMPL_MISSING = _IMPL_BLOCK + "6"
+_IMPL_METHOD = _IMPL_BLOCK + "7"
+_IMPL_CHECK = _IMPL_BLOCK + "8"
+_IMPL_NEXT = _IMPL_BLOCK + "9"
+_IMPL_SKIP = _IMPL_BLOCK + "11"
+_IMPL_MORE = _IMPL_BLOCK + "12"
+_IMPL_BUMP = _IMPL_BLOCK + "14"
+_IMPL_INC = _IMPL_BLOCK + "15"
+_IMPL_START = _IMPL_BLOCK + "0"
+_IMPL_EDGES = {
+    _IMPL_FOUND: [],
+    _IMPL_NONE: [],
+    _IMPL_LOOP: [_IMPL_READ, _IMPL_NONE],
+    _IMPL_READ: [_IMPL_LIST, _IMPL_MISSING],
+    _IMPL_ADVANCE: [_IMPL_INC],
+    _IMPL_LIST: [_IMPL_METHOD],
+    _IMPL_MISSING: [_IMPL_ADVANCE],
+    _IMPL_METHOD: [_IMPL_CHECK, _IMPL_NEXT],
+    _IMPL_CHECK: [_IMPL_FOUND, _IMPL_SKIP],
+    _IMPL_NEXT: [_IMPL_ADVANCE],
+    _IMPL_SKIP: [_IMPL_MORE],
+    _IMPL_MORE: [_IMPL_BUMP],
+    _IMPL_BUMP: [_IMPL_METHOD],
+    _IMPL_INC: [_IMPL_LOOP],
+    _IMPL_START: [_IMPL_LOOP],
+    _IMPL_OWNER: [_IMPL_START],
+}
+_IMPL_NODE = "«ImplNode»"
+_IMPL_TYPES = "(_root_.«Array» «TypeNode»)"
+_IMPL_ROWS = "(_root_.«Array» " + _IMPL_NODE + ")"
+_IMPL_LISTS = "(_root_.«Array» «ListRef»)"
+_IMPL_POOL = "(_root_.«Array» " + _BODY_INDEX + ")"
+_IMPL_ARGUMENTS = [_BODY_INDEX, _IMPL_ROWS, _IMPL_LISTS, _BODY_INDEX, _IMPL_POOL, _IMPL_TYPES]
+_IMPL_INDICES = [_TABLE_WORD, _TABLE_WORD]
+_IMPL_LIST_ARGS = _IMPL_INDICES + [_IMPL_NODE] + _IMPL_ARGUMENTS
+
+def _impl_signature(name):
+    if name == _IMPL_OWNER:
+        return [_IMPL_ROWS, _IMPL_TYPES, _IMPL_LISTS, _IMPL_POOL, _BODY_INDEX, _BODY_INDEX], _BODY_INDEX
+    if name == _IMPL_START:
+        return _IMPL_ARGUMENTS, _BODY_INDEX
+    if name == _IMPL_NONE:
+        return [_BODY_INDEX], _BODY_INDEX
+    if name == _IMPL_FOUND:
+        return [_IMPL_NODE, _BODY_INDEX, _IMPL_TYPES], _BODY_INDEX
+    if name == _IMPL_LIST:
+        return _IMPL_LIST_ARGS, _BODY_INDEX
+    if name in [_IMPL_METHOD, _IMPL_CHECK, _IMPL_SKIP, _IMPL_MORE, _IMPL_BUMP]:
+        return _IMPL_INDICES + _IMPL_LIST_ARGS, _BODY_INDEX
+    return _IMPL_INDICES + _IMPL_ARGUMENTS, _BODY_INDEX
+
+def _impl_blocks(generated):
+    formals = ["impls", "types", "lists", "pool", "missing", "id"]
+    actuals = ["id", "impls", "lists", "missing", "pool", "types"]
+    return _open_blocks(generated, _IMPL_EDGES, [_IMPL_NONE, _IMPL_FOUND, _IMPL_START], [_IMPL_OWNER],
+                        _impl_signature, {_IMPL_OWNER: (formals, actuals)})
+
+_SLICE_COMPARISON_BLOCKS = {
+    _SLICE_SAME: list(range(13)) + list(range(14, 29)),
+    _SLICE_PREFIX: list(range(10)) + list(range(11, 20)),
+    _SLICE_REAP: list(range(7)) + list(range(8, 11)),
+}
+
 def _slice_module(report, generated):
-    proof = _proof_report(report, generated, _SLICE_EDGES.keys(), [_SLICE_SCAN + ": fuel"])
+    names = _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
+    for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
+        names.append(owner)
+        names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
+    fuel = [owner + ": fuel" for owner in sorted([_IMPL_OWNER] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
+    proof = _proof_report(report, generated, sorted(names), fuel)
+    receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
+                            _receiver_signature, _RECEIVER_BINDINGS, recursive = True)
     entries = ["expr_at", "number", "slice_range", "base", "range"]
     initial = ["base", "expr_at", "number", "range", "slice_range"]
     equations = _open_blocks(generated, _SLICE_EDGES, [_SLICE_INIT, _SLICE_DONE], [_SLICE_SCAN],
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
-    return "\n".join([proof, equations])
+    return "\n".join([proof, receiver, _impl_blocks(generated), equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -11150,6 +11479,73 @@ _RESUME_DEPS = {
         _SESSION + "ConvertedSpill", _TEMPORARY + "use_local",
         _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
     ],
+    _SESSION + "SpillInput.weaken": [_SESSION + "reduce_capacity", _SESSION + "SpillInput"],
+    _SESSION + "spill_type": [_TEMPORARY + "operand_type", _SESSION + "SpillInput"],
+    _SESSION + "spill_step": [_TRANSFER + "Generated", _PLAN_EMISSION + "emitted_names", _SESSION + "SpillInput"],
+    _SESSION + "spill_convert": [
+        _SESSION + "converted", _SESSION + "spill_step", _RESUME_EMITTED + "ins_convert" + _ARENA_FUEL,
+    ],
+    _SESSION + "immediate_path": [
+        _SESSION + "NarrowImmediate.data", _SESSION + "NarrowImmediate.run", _TRANSFER + "no_error",
+        _RESUME_EMITTED + "Builder::binary_imm" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::one" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_band_imm" + _ARENA_FUEL, _RESUME_EMITTED + "ins_ishl_imm" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_sshr_imm" + _ARENA_FUEL,
+    ],
+    _SESSION + "spill_immediate": [
+        _SESSION + "unary_exact", _SESSION + "spill_step", _SESSION + "immediate_path", _TRANSFER + "accepted_value",
+    ],
+    _SESSION + "spill_cast": [
+        _SESSION + "spill_convert", _SESSION + "SpillCast.run", _RESUME_EMITTED + "ins_ireduce" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_sextend" + _ARENA_FUEL, _RESUME_EMITTED + "ins_uextend" + _ARENA_FUEL,
+    ],
+    _SESSION + "scalar_conversion": [
+        _SESSION + "scalarConversion", _SESSION + "shiftAmount", _RESUME_EMITTED + "coerce" + _ARENA_FUEL,
+        _RESUME_EMITTED + "kind_bits", _RESUME_EMITTED + "kind_mask", _RESUME_EMITTED + "kind_unsigned",
+    ],
+    _SESSION + "narrow_valid": [_RESUME_EMITTED + "narrow_type", _RESUME_EMITTED + "invalid"],
+    _SESSION + "scalar_ready": [
+        _SESSION + "scalar_conversion", _SESSION + "spill_type", _SESSION + "spill_cast",
+        _SESSION + "spill_immediate", _SESSION + "narrow_valid", _SESSION + "SpillInput.weaken",
+    ],
+    _SESSION + "conversion_ready": [
+        _SESSION + "scalar_ready", _SESSION + "spill_cast", _SESSION + "spill_type",
+        _SESSION + "ConvertedSpill", _SESSION + "spillConversion",
+    ],
+    _SESSION + "generated_frame": [_PLAN_EMISSION + "emitted_names", _TRANSFER + "Generated", _SESSION + "SpillFrame"],
+    _SESSION + "store_frame": [_SESSION + "record", _SESSION + "store_state", _TEMPORARY + "ensured_types"],
+    _SESSION + "SpillFrame.transport": [_SESSION + "SpillFrame", _SESSION + "SpillInput"],
+    _SESSION + "clear_input": [
+        _SESSION + "make_constant", _SESSION + "generated_frame", _SESSION + "store_frame",
+        _TRANSFER + "typed_one", _SESSION + "zero_store", _SESSION + "SpillFrame.transport",
+    ],
+    _SESSION + "slot_input": [
+        _PLAN_EMISSION + "spill_allocation", _PLAN_EMISSION + "slot_create", _SESSION + "spill_type",
+    ],
+    _SESSION + "address_input": [
+        _PLAN_EMISSION + "address_generated", _SESSION + "address_capacity", _SESSION + "generated_frame",
+    ],
+    _SESSION + "local_spill_ready": [
+        _TEMPORARY + "use_local", _SESSION + "slot_input", _SESSION + "address_input",
+        _SESSION + "zero_stores", _SESSION + "clear_input", _SESSION + "conversion_ready",
+        _SESSION + "spill_published", _SESSION + "spill_conversion", _PLAN_EMISSION + "spill_execution",
+        _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+    ],
+    _SESSION + "read_input": [
+        _TRANSFER + "ensured", _TRANSFER + "ensure_ready", _TEMPORARY + "ensured_types", _TEMPORARY + "same_index",
+        _SESSION + "spill_type", _TEMPORARY + "afterUse", _RESUME_EMITTED + "Func::append_block",
+    ],
+    _SESSION + "row_ready": [
+        _SESSION + "read_input", _SESSION + "RowResources", _SESSION + "local_spill_ready",
+        _PLAN_EMISSION + "appendLocal", _PLAN_EMISSION + "commitSpill", _PLAN_EMISSION + "spillFuel",
+        _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
+    ],
+    _SESSION + "graph_resources": [
+        _SESSION + "row_ready", _SESSION + "GraphResources", _PLAN_EMISSION + "LocalResources",
+    ],
+    _SESSION + "graph_locals_ready": [
+        _SESSION + "graph_resources", _PLAN_EMISSION + "graph_locals", _SESSION + "GraphResources",
+        _RESUME_EMITTED + "Body::graph_locals" + _ARENA_FUEL,
+    ],
     _SESSION + "stage_write": [
         _SESSION + "Headroom.rebase", _SESSION + "write_field", _SESSION + "stored_headroom",
         _SESSION + "store_tables", _SESSION + "plainFlags", _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
@@ -19488,11 +19884,22 @@ _DEPENDENCIES = {
             _MODAL + "LocatedByte", _MODAL + "path_location", _MODAL + "chain_allows",
             _MODAL + "reap_dynamic_bounds", "Vesper.ScopedMemory.SliceByte.apart",
         ],
+        _MODAL + "shared_base": [
+            _MODAL + "SharedBase", _MODAL + "Settles", "Vesper." + _SLICE_SAME + _ARENA_FUEL,
+            "Vesper.apply_interval", "Vesper.apply_expr_at",
+        ],
+        _MODAL + "located_scan": [_MODAL + "LocatedByte", _MODAL + "path_location", _MODAL + "Settles"],
+        _MODAL + "prefix_ranges": [
+            _MODAL + "located_scan", _MODAL + "shared_base", "Vesper." + _SLICE_PREFIX + _ARENA_FUEL,
+            "Vesper.apply_slice_range", "Vesper.reap_ranges",
+        ],
         _MODAL + "reap_bytes": [
-            _MODAL + "located_bytes", _MODAL + "reap_separation", "Vesper.reap_conflict",
+            _MODAL + "located_bytes", _MODAL + "reap_separation", _MODAL + "prefix_ranges",
+            "Vesper." + _SLICE_REAP + _ARENA_FUEL, "Vesper.reap_conflict",
         ],
         _MODAL + "branch_bytes": [
-            _MODAL + "located_bytes", _MODAL + "escrow_branch_exact", "Vesper.matching_origin",
+            _MODAL + "located_bytes", _MODAL + "escrow_branch_exact", _MODAL + "prefix_ranges",
+            _MODAL + "DirectResult", "Vesper.matching_origin",
         ],
         _MODAL + "parent_exact": ["Vesper.parent_bound"],
         _MODAL + "chain_exact": [_MODAL + "parentChain", _MODAL + "parent_exact"],
@@ -19520,6 +19927,43 @@ _DEPENDENCIES = {
         _MODAL + "target_unshadowed": ["Vesper.name_target", _MODAL + "may_resolve_free", _MODAL + "spelled_first_exact"],
         _MODAL + "target_missing": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "spelledFirst"],
         _MODAL + "target_signature": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "typed_signature"],
+        _MODAL + "method_membership": [
+            _MODAL + "innerSteps", _MODAL + "containsMethod", "Vesper.list_at",
+            "Vesper.$block_impl_owner_7$fuel", "Vesper.TableEquations.open_$block_impl_owner_8",
+        ],
+        _MODAL + "enclosing_loop": [
+            _MODAL + "implSteps", _MODAL + "enclosingOwner", _MODAL + "method_membership",
+            "Vesper.$block_impl_owner_1$fuel", "Vesper.TableEquations.open_$block_impl_owner_1",
+        ],
+        _MODAL + "impl_owner_exact": [
+            _MODAL + "enclosing_loop", "Vesper.impl_owner$fuel", "Vesper.TableEquations.open_impl_owner",
+        ],
+        _MODAL + "method_list_length": ["Vesper.list_len"],
+        _MODAL + "method_list_entry": ["Vesper.list_at", _MODAL + "method_list_length"],
+        _MODAL + "impl_type_name": ["Vesper.type_name", _MODAL + "namedTag"],
+        _MODAL + "method_membership_exact": [
+            _MODAL + "method_list_entry", _MODAL + "method_list_length", _MODAL + "declaresMethod",
+        ],
+        _MODAL + "owner_of_method": [
+            _MODAL + "impl_owner_exact", _MODAL + "method_membership_exact", _MODAL + "impl_type_name",
+            _MODAL + "firstOwner",
+        ],
+        _MODAL + "enclosing_receiver": [
+            _MODAL + "owner_path", _MODAL + "owner_of_method", _MODAL + "receiverOwner",
+        ],
+        _MODAL + "place_path": [
+            _MODAL + "placeSteps", _MODAL + "receiverPlace", "Vesper.local_row",
+            "Vesper.place$fuel", "Vesper.TableEquations.open_place", "Vesper.TableEquations.open_$block_place_8",
+        ],
+        _MODAL + "owner_path": [
+            _MODAL + "ownerSteps", _MODAL + "receiverOwner", "Vesper.self_owner$fuel",
+            "Vesper.TableEquations.open_self_owner", "Vesper.TableEquations.open_$block_self_owner_8",
+        ],
+        _MODAL + "select_method_exact": ["Vesper.select_method", "Vesper.apply_field_type", "Vesper.apply_owner"],
+        _MODAL + "receiver_method": [
+            _MODAL + "place_path", _MODAL + "owner_path", _MODAL + "select_method_exact",
+            _MODAL + "method_row_exact", "Vesper.method_row",
+        ],
         _MODAL + "interval_search_exact": ["Vesper.first_match", _MODAL + "firstUsable"],
         _MODAL + "method_scan_exact": [
             "Vesper.method_scan", "Vesper.method_probe", "Vesper.method_entry", _MODAL + "direct_table_scan",
@@ -21010,7 +21454,10 @@ def _bootstrap_evidence(ctx):
                 "crates/vesper-forge-runner/src/quote_session.rs",
             ]
         if name == "ModalCorrespondence":
-            sources = sources + [_AST_ROWS, _MODAL_STATE, _MODAL_ROWS, _ESCROW_VIEWS, _ESCROW_DRIVER]
+            sources = sources + [
+                _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
+                _ESCROW_VIEWS, _ESCROW_DRIVER,
+            ]
         for path in sources:
             inputs[path] = root + "/" + path
             hashes[path] = _file_hash(ctx, inputs[path])
