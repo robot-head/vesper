@@ -63,6 +63,32 @@ theorem finish_widths (body : Body) (n : Nat) (r : NestedLocalRow) (slot : UInt6
 abbrev freshSpillRows :=
   spillTailCost + spillWideBytes.toNat / spillWordBytes.toNat * clearCost + 1 + exitSlots
 
+theorem source_input (b : SessionBuilder) (x : Value) (budget : Nat)
+    (rows : RoomFor b budget) (room : freshSpillRows ≤ budget)
+    (live : Live b.raw x.id) (table : ReadyTable b.raw.ssa) (names : b.raw.var_types.size < invalid.toNat) :
+    SpillInput x (spillCost b x) (x,b) := by
+  have count : spillWords b x ≤ spillWideBytes.toNat / spillWordBytes.toNat := by
+    unfold spillWords spillWidth
+    split <;> decide
+  have cost : spillCost b x + exitSlots ≤ budget := by
+    apply Nat.le_trans _ room
+    unfold spillCost freshSpillRows
+    have := Nat.mul_le_mul_right clearCost count
+    omega
+  refine ⟨⟨rows.ready,rows.writable,rows.inside,live.valid,?_,?_,?_,?_⟩,
+    live.type,live,table,names⟩
+  all_goals dsimp only
+  · have h : b.raw.f.insts.size + budget ≤ invalid.toNat := rows.insts
+    omega
+  · have h : b.raw.f.args.size + 2 * budget < 2^32 := rows.args
+    omega
+  · have h : b.raw.f.vals.size + budget ≤ invalid.toNat := rows.vals
+    unfold exitSlots at cost
+    omega
+  · have h : b.raw.f.results.size + budget ≤ 2^32 := rows.results
+    unfold exitSlots at cost
+    omega
+
 theorem fresh_input {s : Scalar.Seeds} {b next : SessionBuilder} {lane : UInt64}
     {lanes : Nat} (step : RegisterStep s b next lane lanes)
     (room : freshSpillRows ≤ initializerBudget * lanes + followingRows) :
@@ -77,38 +103,67 @@ theorem fresh_input {s : Scalar.Seeds} {b next : SessionBuilder} {lane : UInt64}
     · simp only [step.names,widen,step.fresh,Array.getElem?_push_size]
     · rw [step.pos]
       exact saved.read
-  have count : spillWords next x ≤ spillWideBytes.toNat / spillWordBytes.toNat := by
-    unfold spillWords spillWidth
-    split <;> decide
-  have cost : spillCost next x + exitSlots ≤ initializerBudget * lanes + followingRows := by
-    apply Nat.le_trans _ room
-    unfold spillCost freshSpillRows
-    have := Nat.mul_le_mul_right clearCost count
-    omega
-  have names := step.ready.names
-  refine ⟨x,name,⟨rows.ready,rows.writable,rows.inside,live.valid,?_,?_,?_,?_⟩,
-    live.type,live,step.ready.reserve.table,?_⟩
-  all_goals dsimp only
-  · have h : next.raw.f.insts.size + (initializerBudget * lanes + followingRows) ≤ invalid.toNat := rows.insts
-    omega
-  · have h : next.raw.f.args.size + 2 * (initializerBudget * lanes + followingRows) < 2^32 := rows.args
-    omega
-  · have h : next.raw.f.vals.size + (initializerBudget * lanes + followingRows) ≤ invalid.toNat := rows.vals
-    unfold exitSlots at cost
-    omega
-  · have h : next.raw.f.results.size + (initializerBudget * lanes + followingRows) ≤ 2^32 := rows.results
-    unfold exitSlots at cost
-    omega
-  · omega
+  exact ⟨x,name,source_input next x _ rows room live step.ready.reserve.table (by have := step.ready.names; omega)⟩
+
+def ScopeSources (body : Body) (b : SessionBuilder) : Prop :=
+  ∀ v ∈ body.svar, ∃ id, SourceAt b.raw v id
+
+theorem binding_sources {search : LocalSearch} {seed : Scalar.Seeds} {r : NestedLocalRow}
+    {body : Body} {b : SessionBuilder} {lanes : Nat} {answer : BindingResult}
+    (sources : ScopeSources body b)
+    (space : (∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some r.name) →
+      RegisterRoom b (lanes+1))
+    (installed : InstalledBinding search seed r body b lanes answer) :
+    ScopeSources answer.body answer.builder := by
+  have binding := installed.binding
+  split at binding
+  · rename_i fresh
+    have step := binding.2
+    have room := space (installed.fresh.mp fresh)
+    rw [binding.1]
+    intro v atV
+    change v ∈ body.svar.push (nextVar b.raw) at atV
+    rcases Array.mem_push.mp atV with old | rfl
+    · obtain ⟨id,src⟩ := sources v old
+      have name : LocalName b.raw v id :=
+        ⟨room.rows.ready,room.rows.writable,room.idle,room.stack,src.declared,src.read,src.live.valid.1⟩
+      obtain ⟨next,live⟩ := step.preserve name src.live
+      exact ⟨id,next.declared,next.read,live⟩
+    · obtain ⟨id,live,typed,stored⟩ := step.bound
+      refine ⟨id,⟨⟨(lane_type r.lane).code,?_,typed⟩,?_,live⟩⟩
+      · simp only [step.names,widen,step.fresh,Array.getElem?_push_size]
+      · rw [step.pos]; exact stored.read
+  · rw [binding.1,binding.2]
+    unfold reusedBinding
+    split <;> exact sources
+
+structure ReuseSpace (b : SessionBuilder) : Prop where
+  rows : RoomFor b freshSpillRows
+  idle : b.raw.ssa.call_kind.size = 0
+  stack : b.raw.ssa.results.size < 2^64
+  table : ReadyTable b.raw.ssa
+  names : b.raw.var_types.size < invalid.toNat
+
+theorem reuse_input (body : Body) (b : SessionBuilder) (slot : UInt64)
+    (valid : slot.toNat < body.svar.size) (sources : ScopeSources body b) (ok : ReuseSpace b) :
+    ∃ x : Value, LocalName b.raw (at32 body.svar slot) x.id ∧
+      SpillInput x (spillCost b x) (x,b) := by
+  have found : at32 body.svar slot = body.svar[slot.toNat] := by
+    simp only [at32,«$block_at32_0»,Array.getElem?_eq_getElem valid]
+    rfl
+  rw [found]
+  obtain ⟨id,src⟩ := sources _ (Array.getElem_mem valid)
+  let x := Value.mk id
+  have name : LocalName b.raw body.svar[slot.toNat] x.id :=
+    ⟨ok.rows.ready,ok.rows.writable,ok.idle,ok.stack,src.declared,src.read,src.live.valid.1⟩
+  exact ⟨x,name,source_input b x freshSpillRows ok.rows (Nat.le_refl _) src.live ok.table ok.names⟩
 
 -- Each emitted graph starts with fresh local arrays. A row requiring a
 -- spill reads the variable of the chosen slot at the just-appended index.
 def RowResources (r : NestedLocalRow) (answer : BindingResult) (lanes : Nat) : Prop :=
   needsSpill answer.body r answer.slot = true →
-    r.ptr.code ≠ invalid ∧ answer.builder.raw.f.slots.size < invalid.toNat ∧
     if answer.fresh then freshSpillRows ≤ initializerBudget * lanes + followingRows
-    else ∃ x : Value, LocalName answer.builder.raw (at32 answer.body.svar answer.slot) x.id ∧
-      SpillInput x (spillCost answer.builder x) (x,answer.builder)
+    else ReuseSpace answer.builder
 
 def localDescriptor (ty : Ty) : SlotData := ⟨spillWidth ty,spillAlignShift⟩
 
@@ -128,8 +183,11 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     (answer : BindingResult) (widths : LocalWidths answer.body r.key.toNat)
     {search : LocalSearch} {body : Body} {b : SessionBuilder} {lanes : Nat}
     (installed : InstalledBinding search seed r body b lanes answer)
+    (sources : ScopeSources answer.body answer.builder)
+    (typed : r.ptr.code ≠ invalid) (capacity : b.raw.f.slots.size < invalid.toNat)
     (ok : RowResources r answer lanes) :
     ∃ out : SpillResult, LocalWidths out.2.1 (r.key.toNat+1) ∧ SlotGrowth b 1 out.2.2 ∧
+      PreservesSources answer.builder.raw out.2.2.raw ∧
       ∃ bound, ∀ k ≥ bound, spillFuel k r answer.slot answer.body answer.builder = some out := by
   have before : answer.builder.raw.f.slots = b.raw.f.slots := by
     have binding := installed.binding
@@ -142,7 +200,8 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
   have pushed : LocalWidths ext (r.key.toNat+1) := by
     constructor <;> simp only [ext,appendLocal,Array.size_push,widths.vars,widths.addresses,widths.kinds]
   by_cases need : needsSpill answer.body r answer.slot = true
-  · obtain ⟨typed,slots,resources⟩ := ok need
+  · have resources := ok need
+    have slots : answer.builder.raw.f.slots.size < invalid.toNat := by rw [before]; exact capacity
     have sourceReady : ∃ x : Value,
         LocalName answer.builder.raw (at32 answer.body.svar answer.slot) x.id ∧
         SpillInput x (spillCost answer.builder x) (x,answer.builder) := by
@@ -161,7 +220,7 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
           rfl
         rw [localId]
         exact fresh_input binding.2 resources
-      · exact resources
+      · exact reuse_input _ _ _ installed.live sources resources
     obtain ⟨x,source,input⟩ := sourceReady
     have variableAt : (var_at ext.locals r.key).id = at32 answer.body.svar answer.slot := by
       change at32 (answer.body.locals.push (at32 answer.body.svar answer.slot)) r.key = _
@@ -175,11 +234,11 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     have cost : spillCost next x = spillCost answer.builder x := by
       unfold spillCost spillWords
       rw [ty]
-    obtain ⟨state,address,_,_,descriptor,bound,run⟩ :=
-      local_spill_slots s seed ext answer.builder r.ptr r.key x valid source typed
+    obtain ⟨state,address,_,_,descriptor,keeps,bound,run⟩ :=
+      local_spill_sources s seed ext answer.builder r.ptr r.key x valid source typed
         (by rw [cost]; exact ready) (by rw [count]; exact slots)
     refine ⟨commitSpill ext answer.builder r answer.slot ((),spillAddress ext r.key address,state),
-      ⟨pushed.vars,?_,pushed.kinds⟩,?_,bound,?_⟩
+      ⟨pushed.vars,?_,pushed.kinds⟩,?_,keeps,bound,?_⟩
     · simp only [commitSpill,spillAddress,Array.size_setIfInBounds,pushed.addresses]
     · refine ⟨#[(value_type next x).1],Nat.le_refl _,?_⟩
       change state.raw.f.slots = _
@@ -187,7 +246,7 @@ theorem row_ready (s : ParkSeeds) (seed : Scalar.Seeds) (r : NestedLocalRow)
     intro k hk
     simp only [spillFuel,need,ite_true,show appendLocal answer.body r answer.slot = ext from rfl,run k hk]
     rfl
-  · refine ⟨((),ext,answer.builder),pushed,⟨#[],Nat.zero_le _,?_⟩,0,?_⟩
+  · refine ⟨((),ext,answer.builder),pushed,⟨#[],Nat.zero_le _,?_⟩,fun _ _ h => h,0,?_⟩
     · simpa using before
     intro k _
     simp only [spillFuel,need,Bool.false_eq_true,ite_false,ext]
@@ -211,6 +270,8 @@ def GraphResources (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (stop
 theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds)
     (ptr : Ty) (stop : UInt64) (n : Nat) (i : UInt64) (names : U) (w : Words)
     (body : Body) (b : SessionBuilder)
+    (sources : ScopeSources body b) (typed : ptr.code ≠ invalid)
+    (capacity : b.raw.f.slots.size + n ≤ invalid.toNat)
     (widths : LocalWidths body i.toNat) (count : i.toNat + n = stop.toNat)
     (room : GraphResources search seed ptr stop n i names w body b) :
     ∀ post : SessionBuilder → Prop, (∀ last, SlotGrowth b n last → post last) →
@@ -240,17 +301,37 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
         split
         · exact ⟨widths.vars,widths.addresses,widths.kinds⟩
         · exact widths
-    obtain ⟨out,next,growth,q,run⟩ := row_ready s seed r answer aligned installed input
+    have ptrEq : r.ptr = ptr := by unfold r decodedLocal; dsimp only; split <;> rfl
+    have bound : ScopeSources answer.body answer.builder :=
+      binding_sources sources (by
+        intro miss
+        apply space
+        have name : r.name = («Words::next» w).1 := by
+          unfold r decodedLocal; dsimp only; split <;> rfl
+        rw [name] at miss
+        exact miss) installed
+    obtain ⟨out,next,growth,keeps,q,run⟩ :=
+      row_ready s seed r answer aligned installed bound (by rw [ptrEq]; exact typed) (by omega) input
+    have preserved : ScopeSources (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2 := by
+      intro v atV
+      rw [(finish_frame _ _ _ _).vars,(spill_frame _ _ _ _ _ out (run q (Nat.le_refl _))).vars] at atV
+      obtain ⟨id,src⟩ := bound v atV
+      exact ⟨id,keeps v id src⟩
+    have remaining : out.2.2.raw.f.slots.size + n ≤ invalid.toNat := by
+      obtain ⟨tys,size,eq⟩ := growth
+      rw [eq,Array.size_append,Array.size_map]
+      omega
     have inc : (i+1).toNat = i.toNat+1 := by
       rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
     rw [key,← inc] at next
-    exact ⟨out,q,run,ih _ _ _ _ _ (finish_widths _ _ r answer.slot answer.fresh next)
+    exact ⟨out,q,run,ih _ _ _ _ _ preserved remaining (finish_widths _ _ r answer.slot answer.fresh next)
       (by rw [inc]; omega) (tail out q (run q (Nat.le_refl _))) post
       (fun last more => done last (growth.chain more))⟩
 
 theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (names : U)
     (w : Words) (body : Body) (b : SessionBuilder) (scope : Scoped body)
-    (empty : LocalWidths body 0)
+    (empty : LocalWidths body 0) (sources : ScopeSources body b) (typed : ptr.code ≠ invalid)
+    (capacity : b.raw.f.slots.size + («Words::next» w).1.toNat ≤ invalid.toNat)
     (small : body.snames.size + («Words::next» w).1.toNat < 2^64)
     (width : body.svar.size + («Words::next» w).1.toNat < 2^64)
     (room : GraphResources search seed ptr («Words::next» w).1 («Words::next» w).1.toNat
@@ -261,6 +342,6 @@ theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar
       ∃ bound, ∀ k ≥ bound, «Body::graph_locals$fuel» (m := Option) k body b ptr w names =
         some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
   exact graph_locals search seed ptr names w body b scope small width _
-    (graph_resources s search seed ptr _ _ _ _ _ _ _ empty (by simp) room _ (fun _ h => h))
+    (graph_resources s search seed ptr _ _ 0 _ _ _ _ sources typed capacity empty (by simp) room _ (fun _ h => h))
 
 end Resumption.Vesper.Session

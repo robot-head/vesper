@@ -428,6 +428,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaSpillFlow.lean",
         "packages/vesper-egraph/proofs/ArenaSpillSource.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
+        "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -471,6 +472,8 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalImplOwner.lean",
         "packages/vesper-check-diagnostics/ModalFieldType.lean",
         "packages/vesper-check-diagnostics/ModalProjection.lean",
+        "packages/vesper-check-diagnostics/ModalFieldValue.lean",
+        "packages/vesper-check-diagnostics/ModalDecode.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/FissionLocation.lean",
@@ -696,7 +699,10 @@ def _method_bindings(resolver):
     return wrapper.strip() == expected and dispatch.count(binding) == 1
 
 _FIELD_TESTS = """test {
-    fn field_probe(owner: u32, key: u32) -> u32 {
+    fn probe_typed(ty: u32) -> Value { plain(99, widen_u64(ty)) }
+    fn probe_bits(ty: u32) -> u64 { if ty == 7 { MODE_PINNED_BIT } else { 0 } }
+
+    fn field_probe(owner: u32, key: u32, value: bool) -> u64 {
         let mut adts = ChunkSeq::new[AdtNode]();
         let mut variants = ChunkSeq::new[VariantNode]();
         let mut fields = ChunkSeq::new[FieldNode]();
@@ -717,13 +723,42 @@ _FIELD_TESTS = """test {
         pool.push(41);
         pool.push(0);
         pool.push(1);
-        pool.push(2);
-        field_type(in adts, in variants, in fields, in lists, in pool, 99, owner, key)
+        if value {
+            return field_value(in adts, in variants, in fields, in lists, in pool, 99,
+                in probe_typed, in probe_bits, owner, key).bits;
+        }
+        widen_u64(field_type(in adts, in variants, in fields, in lists, in pool, 99, owner, key))
     }
 
-    fn test_method_field_order() -> bool { field_probe(2, 6) == 7 }
-    fn test_method_field_after_end() -> bool { field_probe(2, 9) == 99 }
-    fn test_method_field_wrong_owner() -> bool { field_probe(3, 6) == 99 }
+    fn test_method_field_order() -> bool { field_probe(2, 6, false) == 7 }
+    fn test_method_field_after_end() -> bool { field_probe(2, 9, false) == 99 }
+    fn test_method_field_wrong_owner() -> bool { field_probe(3, 6, false) == 99 }
+    fn test_method_field_initialization() -> bool { field_probe(2, 6, true) == (7 | MODE_PINNED_BIT) }
+    fn test_method_field_absent() -> bool { field_probe(2, 9, true) == EXTERNAL }
+    fn test_method_field_unknown_owner() -> bool { field_probe(3, 6, true) == EXTERNAL }
+    fn query_probe(t: u32, base: u32, marks: u64) -> bool {
+        let mut types = ChunkSeq::new[TypeNode]();
+        let mut lists = ChunkSeq::new[ListRef]();
+        let mut pool = ChunkSeq::new[u32]();
+        let mut lits = ChunkSeq::new[Lit]();
+        types.push(TypeNode { kind: TYPE_NAMED, a: 5, b: 0, c: 0, d: 0 });
+        types.push(TypeNode { kind: TYPE_NAMED, a: 4, b: 1, c: 0, d: 0 });
+        types.push(TypeNode { kind: 0, a: 4, b: 0, c: 0, d: 0 });
+        types.push(TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 });
+        lists.push(ListRef { first: 0, len: 1 });
+        lists.push(ListRef { first: 1, len: 2 });
+        pool.push(1);
+        pool.push(2);
+        pool.push(3);
+        lits.push(Lit { kind: 0, neg: false, bits: MODE_PINNED_BIT, hi: 0 });
+        base_type(in types, in lists, in pool, 99, 4, 5, 6, t) == base
+            && annotation(in types, in lists, in pool, 99, 4, 5, 6, in lits, t) == marks
+    }
+
+    fn test_method_nested_annotations() -> bool { query_probe(0, 2, ERASED | MODE_PINNED_BIT) }
+    fn test_method_nonnamed_wrapper() -> bool { query_probe(2, 2, 0) }
+    fn test_method_missing_type() -> bool { query_probe(99, 99, 0) }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -732,9 +767,15 @@ _FIELD_TESTS = """test {
 
 _METHOD_TESTS = [
     "test_method_field_order",
+    "test_method_field_initialization",
+    "test_method_field_absent",
+    "test_method_field_unknown_owner",
     "test_method_field_after_end",
     "test_method_field_wrong_owner",
     "test_method_field_unknown_expression",
+    "test_method_nested_annotations",
+    "test_method_nonnamed_wrapper",
+    "test_method_missing_type",
     "test_method_qualifies",
     "test_method_skips_bad_pool_id_and_prefers_first",
     "test_method_does_not_cross_span",
@@ -912,20 +953,31 @@ def _modal_fields(ctx, root, ast):
         read = _arena_bind(read, "in a: Ast,", "in " + table + ": ChunkSeq[" + node + "], missing: u32,")
         read = _arena_bind(read, "a." + table + ".get_or(", table + ".get_or(")
         parts.append(_modal_get_or(read, table, node, index).replace("none()", "missing"))
-    scan = _checker_piece(patterns, "pub fn field_type(", "pub fn generic_field(")
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    plain = _checker_piece(state, "pub fn plain(", "// Generic binders shadow")
+    plain = _arena_bind(plain, "plain(bits: u64)", "plain(missing: u32, bits: u64)")
+    parts.append(plain.replace("none()", "missing"))
+    read_type = _checker_piece(patterns, "pub fn field_type(", "pub fn generic_field(")
+    read_value = _checker_piece(patterns, "pub fn field_value(", "// A field whose declared")
+    read_value = _arena_bind(read_value, "in g: ChunkSeq[u64],", "in type_value: fn(u32) -> Value, in type_bits: fn(u32) -> u64,")
+    read_value = _arena_bind(read_value, "typed(in a, in g,", "apply_type(in type_value,")
+    read_value = _arena_bind(read_value, "annotation(in a,", "apply_bits(in type_bits,")
+    read_value = _arena_bind(read_value, "plain(EXTERNAL)", "plain(missing, EXTERNAL)")
+    parts.extend([_field_read(_arena_bind(read_type, "none()", "missing")), _field_read(read_value)])
+    return "\n\n".join(parts)
+
+def _field_read(scan):
     scan = _arena_bind(scan, "in a: Ast,", "in adts: ChunkSeq[AdtNode], in variants: ChunkSeq[VariantNode], in fields: ChunkSeq[FieldNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
     scan = _arena_bind(scan, "a.adts.len()", "adts.len()")
     for name, table in [("adt_node", "adts"), ("variant_node", "variants"), ("field_node", "fields")]:
         scan = _arena_bind(scan, name + "(in a,", name + "(in " + table + ", missing,")
     scan = scan.replace("list_len(in a,", "list_len(in lists,")
-    scan = scan.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
-    parts.append(_arena_bind(scan, "none()", "missing"))
-    return "\n\n".join(parts)
+    return scan.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
 
 _MODAL_BINDERS = "packages/vesper-check-diagnostics/src/index_binders.ves"
 _MODAL_AXES = "packages/vesper-check-diagnostics/src/modes_4axis.ves"
 _PROJECTION_FLAGS = ["MODE_PINNED_BIT", "MODE_CONTENDED_BIT", "MODE_LIFO_BIT"]
-_PROJECTION_MASKS = ["EXTERNAL", "OWNED", "RESTRICTED"]
+_PROJECTION_MASKS = ["EXTERNAL", "OWNED", "RESTRICTED", "ERASED"]
 
 def _projection_constants(ctx, root, source, names):
     lines = ctx.std.fs.read_to_string(root + "/" + source).splitlines()
@@ -982,6 +1034,45 @@ def _project_input(ctx, root, ast):
     parts.append(body)
     return "\n".join(parts)
 
+def _decode_input(ctx, root, ast):
+    axes = ctx.std.fs.read_to_string(root + "/" + _MODAL_AXES)
+    parts = _ast_records(ctx, root, ["Lit"])
+    lit = _checker_piece(ast, "pub fn lit_at(", "// The name of a Named type").strip()
+    start = "pub fn lit_at(in a: Ast, i: u32) -> Lit {\n    a.lits.get_or(idx_from_raw[Lit](i), "
+    end = ")\n}"
+    _require(lit.startswith(start) and lit.endswith(end), "Changed literal read")
+    parts.append("pub fn lit_at(in lits: ChunkSeq[Lit], i: u32) -> Lit {\n    match lits.try_get(widen_u64(i)) { Some(row) => row, None => " + lit[len(start):-len(end)] + ", }\n}")
+    mask = _checker_piece(axes, "pub fn mask(", "pub fn bound(")
+    mask = _arena_bind(mask, "in a: Ast,", "in types: ChunkSeq[TypeNode], in lits: ChunkSeq[Lit],")
+    mask = _arena_bind(mask, "lit_at(in a, type_at(in a,", "lit_at(in lits, receiver_type(in types,")
+    parts.append(mask)
+    wrap = _checker_piece(axes, "fn wrapper(", "pub fn base_type(")
+    names = ["modes", "ghost", "measure"]
+    symbols = ", ".join([name + ": u32" for name in names])
+    wrap = _arena_bind(wrap, "in a: Ast,", symbols + ",")
+    for name, symbol in zip(names, ["MODE_SPEC_TYPE_NAME", "GHOST_TYPE_NAME", "GHOST_MEASURE_TYPE_NAME"]):
+        wrap = _arena_bind(wrap, "symbol(in a, " + symbol + ")", name)
+    parts.append(wrap)
+    base = _checker_piece(axes, "pub fn base_type(", "pub fn annotation(")
+    marks = "pub fn annotation("
+    _require(axes.count(marks) == 1, "Unexpected annotation query")
+    annotation = marks + axes.partition(marks)[2]
+    common = "in types: ChunkSeq[TypeNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32, " + symbols + ","
+    args = "in types, in lists, in pool, missing, " + ", ".join(names) + ","
+    for body, name, extra, values in [
+        (base, "base_type", "", ""),
+        (annotation, "annotation", " in lits: ChunkSeq[Lit],", " in lits,"),
+    ]:
+        body = _arena_bind(body, "in a: Ast,", common + extra)
+        body = _arena_bind(body, "type_at(in a,", "receiver_type(in types,")
+        body = _arena_bind(body, "wrapper(in a,", "wrapper(" + ", ".join(names) + ",")
+        body = body.replace(name + "(in a,", name + "(" + args + values)
+        body = body.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
+        if extra:
+            body = _arena_bind(body, "mask(in a,", "mask(in types, in lits,")
+        parts.append(body)
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1016,6 +1107,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_impl_source(ctx, root, ast, resolver))
     parts.append(_modal_fields(ctx, root, ast))
     parts.append(_project_input(ctx, root, ast))
+    parts.append(_decode_input(ctx, root, ast))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -2123,21 +2215,99 @@ def _project_blocks(generated):
     bindings = {_GENERIC_SCAN: (header, header), _PROJECT_SCAN: (formals, actuals)}
     return _open_blocks(generated, _PROJECTION_EDGES, _PROJECTION_SIMPLE, _PROJECTION_ENTRIES, _projection_signature, bindings)
 
+_FIELD_VALUE_READ = "field_value"
+_FIELD_VALUE_EDGES = {
+    name.replace(_FIELD_TYPE_READ, _FIELD_VALUE_READ): [
+        target.replace(_FIELD_TYPE_READ, _FIELD_VALUE_READ) for target in targets
+    ]
+    for name, targets in _FIELD_SCAN_EDGES.items()
+}
+
+def _value_signature(name):
+    original = name.replace(_FIELD_VALUE_READ, _FIELD_TYPE_READ)
+    params, _ = _field_signature(original)
+    if original == _FIELD_TYPE_READ:
+        params = [_FIELD_ADTS, _FIELD_VARIANTS, _FIELD_ROWS, _IMPL_LISTS, _IMPL_POOL,
+                  _BODY_INDEX, _PROJECTION_TYPED, _PROJECTION_BITS, _BODY_INDEX, _BODY_INDEX]
+    elif original == _FIELD_SCAN_HIT:
+        params = [_FIELD_NODE_TYPE, _PROJECTION_BITS, _PROJECTION_TYPED]
+    elif original != _FIELD_SCAN_END:
+        _require(params[-1] == _FIELD_VARIANTS, "Changed field scan arguments")
+        params = params[:-1] + [_PROJECTION_BITS, _PROJECTION_TYPED, _FIELD_VARIANTS]
+    return params, _RECV_VALUE_TYPE
+
+def _value_blocks(generated):
+    formals = ["adts", "variants", "fields", "lists", "pool", "missing", "type_value", "type_bits", "owner", "field"]
+    actuals = sorted(formals)
+    simple = [name.replace(_FIELD_TYPE_READ, _FIELD_VALUE_READ) for name in [_FIELD_SCAN_END, _FIELD_SCAN_HIT, _FIELD_SCAN_START]]
+    return _open_blocks(generated, _FIELD_VALUE_EDGES, simple, [_FIELD_VALUE_READ],
+                        _value_signature, {_FIELD_VALUE_READ: (formals, actuals)})
+
+_BASE_QUERY = "base_type"
+_MARK_QUERY = "annotation"
+_QUERY_ENTRIES = [_BASE_QUERY, _MARK_QUERY]
+_BASE_BLOCK = "$block_" + _BASE_QUERY + "_"
+_MARK_BLOCK = "$block_" + _MARK_QUERY + "_"
+_BASE_BLOCK_COUNT = 4
+_MARK_BLOCK_COUNT = 5
+_BASE_START, _BASE_END, _BASE_PLAIN, _BASE_STEP = [_BASE_BLOCK + str(i) for i in range(_BASE_BLOCK_COUNT)]
+_MARK_START, _MARK_END, _MARK_PLAIN, _MARK_MODE, _MARK_GHOST = [_MARK_BLOCK + str(i) for i in range(_MARK_BLOCK_COUNT)]
+_QUERY_EDGES = {
+    _BASE_QUERY: [_BASE_START],
+    _BASE_START: [_BASE_PLAIN, _BASE_STEP],
+    _BASE_PLAIN: [_BASE_END],
+    _BASE_STEP: [_BASE_QUERY, _BASE_END],
+    _BASE_END: [],
+    _MARK_QUERY: [_MARK_START],
+    _MARK_START: [_MARK_PLAIN, _MARK_MODE, _MARK_GHOST],
+    _MARK_PLAIN: [_MARK_END],
+    _MARK_MODE: [_MARK_QUERY, _MARK_END],
+    _MARK_GHOST: [_MARK_QUERY, _MARK_END],
+    _MARK_END: [],
+}
+_QUERY_LITS = "(_root_.«Array» «Lit»)"
+_QUERY_FORMALS = ["types", "lists", "pool", "missing", "modes", "ghost", "measure"]
+_QUERY_PLACEMENT = {
+    _BASE_QUERY: (_QUERY_FORMALS + ["t"], sorted(_QUERY_FORMALS + ["t"])),
+    _MARK_QUERY: (_QUERY_FORMALS + ["lits", "t"], sorted(_QUERY_FORMALS + ["lits", "t"])),
+}
+
+def _query_signature(name):
+    marks = name == _MARK_QUERY or name.startswith(_MARK_BLOCK)
+    result = _TABLE_WORD if marks else _BODY_INDEX
+    if name in [_BASE_END, _BASE_PLAIN, _MARK_END]:
+        return [result], result
+    if name == _MARK_PLAIN:
+        return [], result
+    literals = [_QUERY_LITS] if marks else []
+    symbols = [_BODY_INDEX, _BODY_INDEX, _BODY_INDEX]
+    if name in _QUERY_ENTRIES:
+        return [_IMPL_TYPES, _IMPL_LISTS, _IMPL_POOL, _BODY_INDEX] + symbols + literals + [_BODY_INDEX], result
+    common = [_BODY_INDEX, _IMPL_LISTS] + literals + symbols + [_IMPL_POOL]
+    if name in [_MARK_START, _BASE_START]:
+        return common + [_BODY_INDEX, _IMPL_TYPES], result
+    return ["«TypeNode»"] + common + [_IMPL_TYPES], result
+
 def _slice_module(report, generated):
     names = _FIELD_SCAN_EDGES.keys() + _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
     names.extend(_PROJECTION_EDGES.keys())
+    names.extend(_FIELD_VALUE_EDGES.keys())
+    names.extend(_QUERY_EDGES.keys())
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
-    fuel = [owner + ": fuel" for owner in sorted(_PROJECTION_ENTRIES + [_IMPL_OWNER, _FIELD_TYPE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
-    proof = _proof_report(report, generated, sorted(names), fuel)
+    fuel = [owner + ": fuel" for owner in sorted(_PROJECTION_ENTRIES + _QUERY_ENTRIES + [_IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
+    fused = {name: _BASE_QUERY for name in _QUERY_EDGES if name.startswith(_BASE_BLOCK)}
+    proof = _proof_report(report, generated, sorted(names), fuel, fused)
     receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
                             _receiver_signature, _RECEIVER_BINDINGS, recursive = True)
     entries = ["expr_at", "number", "slice_range", "base", "range"]
     initial = ["base", "expr_at", "number", "range", "slice_range"]
     equations = _open_blocks(generated, _SLICE_EDGES, [_SLICE_INIT, _SLICE_DONE], [_SLICE_SCAN],
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
-    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), equations])
+    queries = _open_blocks(generated, _QUERY_EDGES, [_BASE_PLAIN, _BASE_END, _MARK_END], _QUERY_ENTRIES,
+                           _query_signature, _QUERY_PLACEMENT, recursive = True)
+    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), _value_blocks(generated), queries, equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -8697,8 +8867,10 @@ _FRAME_CFG = "packages/vesper-cranelift-native/src/machine_cfg.ves"
 _FRAME_INPUTS = [_FRAME_SCALAR, _FRAME_ARM, _FRAME_CFG]
 _FRAME_SOURCE = "NativeFrames.ves"
 _FRAME_REPORT = "NativeFrames.lean-report"
-_FRAME_ENTRIES = {"X": "frame_layout", "A": "arm_layout", "M": "header_slots"}
+_FRAME_ENTRIES = {"X": "frame_layout", "A": "arm_layout", "M": "header_slots", "P": "prefix_of"}
 _FRAME_REGIONS = [
+    ("P", "P1", [("P0", "P1"), ("P", "P0")]),
+    ("P1", "P1", [("P3", ""), ("P4", "P1"), ("P2", "P4"), ("P1", "P2 P3")]),
     ("X", "X1", [
         ("X0", "X1"),
         ("X", "X0"),
@@ -8791,6 +8963,63 @@ def _frame_module(report, executable):
     _require(proof.startswith(header), "Unexpected native frame import")
     return "\n".join(["namespace NativeFrames", proof[len(header):], blocks, "end NativeFrames", ""])
 
+_FRAME_SAVE = "let prefix = m.words.len();"
+_FRAME_TRUNCATE = "m.words.truncate(prefix);"
+_FRAME_RESTART = "m.words = prefix_of(in linear, prefix);"
+_FRAME_SET_RESULT = "set_u64(inout m.words, RETURN_VALUE, NO_VALUE);"
+_FRAME_CHOICE = "if labeled_cfg(inout m, in f, block) &&"
+_FRAME_ACCESSES = [
+    "set_u64(inout m.words, ARGUMENT_COUNT, arity);",
+    _FRAME_SAVE,
+    _FRAME_SET_RESULT,
+    "return one_program(in m.words, true);",
+    "set_u64(inout m.words, RETURN_VALUE, low);",
+    _FRAME_SET_RESULT,
+    _FRAME_TRUNCATE,
+    _FRAME_SET_RESULT,
+    "return one_program(in m.words, m.relocations);",
+    "let linear = copy_u64s(in m.words);",
+    _FRAME_RESTART,
+    _FRAME_SET_RESULT,
+    _FRAME_CHOICE + " m.words.len() < linear.len() {",
+    "words: copy_u64s(in m.words),",
+]
+
+def _frame_accesses(cfg):
+    program = _resume_part(cfg, "pub fn integer_program(", "// `windows_program`:")
+    accesses = [line.strip() for line in program.splitlines() if "m.words" in line]
+    _require(accesses == _FRAME_ACCESSES, "Changed machine word access in integer_program")
+
+# Both CFG restarts retain the saved header, including the linear fallback.
+def _frame_tail(cfg, machine, func, util):
+    _frame_accesses(cfg)
+    copy = _resume_part(util, "pub fn copy_seq[T: mod copy](", "\n}") + "\n}"
+    reset = _resume_part(cfg, _FRAME_TRUNCATE, "m.relocations = false;")
+    candidate = _resume_part(cfg, _FRAME_CHOICE, "// `windows_program`:")
+    candidate = _arena_bind(candidate, "labeled_cfg(inout m, in f, block)", "labeled")
+    candidate = _arena_bind(candidate, "\n    }\n    one_program(", "\n    one_program(")
+    windows = _resume_part(cfg, "pub fn windows_program(", "// The hosted program")
+    windows = _arena_bind(windows, "pub fn windows_program(in f: Func, t: Target, in decls: Decls) -> Program {\n    let mut p = integer_program(in f, t, in decls, CC_WINDOWS);", "pub fn windows_finish(sink p: Program) -> Program {")
+    return "\n".join([
+        _element_constant(machine, "pub const ABSENT"),
+        _element_constant(machine, "pub const WINDOWS_ABI"),
+        _element_constant(machine, "pub const ARGUMENT_COUNT"),
+        _element_constant(machine, "pub const RETURN_VALUE"),
+        _resume_part(func, "pub const NONE: u32 = ", "\n"),
+        _resume_part(cfg, "pub struct Program {", "\n}") + "\n}",
+        _element_constant(cfg, "pub const DECLINE_NONE"),
+        copy.replace("[T: mod copy]", "").replace("[T]", "[u64]"),
+        _resume_part(machine, "pub fn copy_u64s(", "pub fn copy_u8s("),
+        _resume_part(cfg, "fn one_program(", "fn set_u32("),
+        _resume_part(cfg, "fn prefix_of(", "// `integer_program`:"),
+        windows,
+        "pub fn reset_frame(inout m: Machine, prefix: u64) {",
+        reset,
+        "}",
+        "pub fn choose_program(in m: Machine, sink linear: ChunkSeq[u64], linear_relocations: bool, relocations: bool, labeled: bool) -> Program {",
+        _arena_bind(candidate, "m.relocations", "relocations"),
+    ])
+
 # The encoders share the scalar record reader, alignment primitive and
 # FrameSlot. Only the layout structure and its entry point need renaming.
 def _frame_source(scalar, arm, cfg, machine, func):
@@ -8862,6 +9091,25 @@ pub fn main() -> i32 {
         Option::Some(x) => x,
         Option::None => { return 1; },
     };
+    let declared = m.words.len();
+    let _ = m.append(STACK_SLOT, 32, 8, 0);
+    let linear = copy_u64s(in m.words);
+    let restored = prefix_of(in linear, declared);
+    if restored.len() != declared || u64_at(in restored.as_slice(), HEADER_WORDS) != STACK_SLOT { return 9; }
+    reset_frame(inout m, declared);
+    let preserved = choose_program(in m, copy_u64s(in m.words), false, false, true);
+    let single = windows_finish(sink preserved);
+    if single.has_fallback || single.words.len() != declared
+        || u64_at(in single.words.as_slice(), HEADER_WORDS) != STACK_SLOT { return 12; }
+    let declined = choose_program(in m, copy_u64s(in linear), false, true, false);
+    if declined.has_fallback || declined.words.len() != linear.len() { return 13; }
+    let selected = choose_program(in m, sink linear, false, true, true);
+    let windows = windows_finish(sink selected);
+    if !windows.has_fallback || windows.words.len() != declared || windows.fallback.len() != declared +% RECORD_WORDS { return 10; }
+    if u64_at(in windows.words.as_slice(), ARGUMENT_COUNT) != WINDOWS_ABI
+        || u64_at(in windows.fallback.as_slice(), ARGUMENT_COUNT) != WINDOWS_ABI
+        || u64_at(in windows.words.as_slice(), RETURN_VALUE) != NO_VALUE
+        || u64_at(in windows.fallback.as_slice(), HEADER_WORDS) != STACK_SLOT { return 11; }
     let _ = m.append(0, 0, 0, 0);
     let data = m.words.as_slice();
     if let Option::Some(x) = frame_layout(in data, 4, 40) {
@@ -8888,6 +9136,8 @@ pub fn main() -> i32 {
 def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
     scalar, arm, cfg = [ctx.std.fs.read_to_string(root + "/" + src) for src in _FRAME_INPUTS]
     source = _frame_source(scalar, arm, cfg, machine, func)
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
+    source += "\n" + _frame_tail(cfg, machine, func, util)
     ctx.std.fs.write(artifacts + "/" + _FRAME_SOURCE, source)
     ctx.std.fs.write(artifacts + "/" + _FRAME_CONTROL, source + _FRAME_MAIN)
     for flags in [[], ["--no-opt"]]:
@@ -11232,6 +11482,16 @@ def _check_resume(ctx, root):
     return adapter
 
 def _test_resume(ctx, root):
+    cfg = ctx.std.fs.read_to_string(root + "/" + _FRAME_CFG)
+    _frame_accesses(cfg)
+    for bad in [
+        cfg.replace(_FRAME_SAVE, "let prefix = HEADER_WORDS;"),
+        cfg.replace(_FRAME_TRUNCATE, "m.words.truncate(HEADER_WORDS);"),
+        cfg.replace(_FRAME_RESTART, "m.words = prefix_of(in linear, HEADER_WORDS);"),
+        cfg.replace(_FRAME_SET_RESULT, "set_u64(inout m.words, HEADER_WORDS, NO_VALUE);"),
+    ]:
+        error, _ = catch(_frame_accesses, bad)
+        _require(error, "Accepted a changed machine slot prefix")
     body = ctx.std.fs.read_to_string(root + "/" + _SCALAR_EMITTER_BODY)
     _park_call_path(body)
     for mutation in [
@@ -12077,7 +12337,28 @@ _RESUME_DEPS = {
         _SESSION + "scalar_ready", _SESSION + "spill_cast", _SESSION + "spill_type",
         _SESSION + "ConvertedSpill", _SESSION + "spillConversion",
     ],
-    _SESSION + "generated_frame": [_PLAN_EMISSION + "emitted_names", _TRANSFER + "Generated", _SESSION + "SpillFrame"],
+    _PLAN_EMISSION + "RetainsValues.chain": [_PLAN_EMISSION + "RetainsValues"],
+    _PLAN_EMISSION + "generated_values": [
+        _PLAN_EMISSION + "RetainsValues", _TRANSFER + "Generated.values", _RESUME_EMITTED + "Func::value_type",
+    ],
+    _PLAN_EMISSION + "RegisterStep.preserve": [
+        _PLAN_EMISSION + "RegisterStep.bound", _PLAN_EMISSION + "RegisterStep.prior",
+        _TEMPORARY + "Defined.keeps", _TEMPORARY + "LocalName",
+    ],
+    _SESSION + "SpillFrame.chain": [_PLAN_EMISSION + "RetainsValues.chain", _SESSION + "SpillFrame"],
+    _SESSION + "ConversionFrame.same": [_SESSION + "ConversionFrame"],
+    _SESSION + "ConversionFrame.chain": [_SESSION + "SpillFrame.chain", _SESSION + "ConversionFrame"],
+    _SESSION + "generated_frame": [
+        _PLAN_EMISSION + "generated_values", _PLAN_EMISSION + "emitted_names", _PLAN_EMISSION + "emitted_slots",
+        _TRANSFER + "Generated", _SESSION + "SpillFrame",
+    ],
+    _SESSION + "SpillFrame.sources": [_SESSION + "SpillFrame", _SESSION + "PreservesSources", _SESSION + "SourceAt"],
+    _SESSION + "read_sources": [
+        _TRANSFER + "ensure_ready", _TEMPORARY + "ensured_types", _TEMPORARY + "cleared_read", _TEMPORARY + "afterUse",
+    ],
+    _SESSION + "written_sources": [
+        _TEMPORARY + "Defined.keeps", _TEMPORARY + "writeTemp", _TRANSFER + "narrow", _SESSION + "SourceAt",
+    ],
     _SESSION + "store_frame": [_SESSION + "record", _SESSION + "store_state", _TEMPORARY + "ensured_types"],
     _SESSION + "SpillFrame.transport": [_SESSION + "SpillFrame", _SESSION + "SpillInput"],
     _SESSION + "clear_input": [
@@ -12093,7 +12374,10 @@ _RESUME_DEPS = {
     ],
     _SESSION + "planned_slots": [_SESSION + "spill_type", _PLAN_EMISSION + "slot_create", _PLAN_EMISSION + "planSlot"],
     _SESSION + "local_spill_ready": [_SESSION + "local_spill_slots"],
-    _SESSION + "local_spill_slots": [
+    _SESSION + "local_spill_slots": [_SESSION + "local_spill_sources"],
+    _SESSION + "local_spill_sources": [
+        _SESSION + "SpillFrame.sources", _SESSION + "read_sources", _SESSION + "written_sources",
+        _SESSION + "SpillFrame.chain", _SESSION + "store_frame",
         _SESSION + "cleared_slots", _SESSION + "written_slots", _PLAN_EMISSION + "ensured_slots",
         _SESSION + "planned_slots", _TEMPORARY + "writeTemp",
         _TEMPORARY + "use_local", _SESSION + "slot_input", _SESSION + "address_input",
@@ -12108,20 +12392,31 @@ _RESUME_DEPS = {
     _SESSION + "finish_widths": [
         _SESSION + "LocalWidths", _PLAN_EMISSION + "finishLocal", _PLAN_EMISSION + "copyTree",
     ],
+    _SESSION + "source_input": [
+        _SESSION + "freshSpillRows", _SESSION + "spillCost", _SESSION + "SpillInput", _PLAN_EMISSION + "spillWidth",
+    ],
+    _SESSION + "binding_sources": [
+        _PLAN_EMISSION + "RegisterStep.preserve", _PLAN_EMISSION + "InstalledBinding", _SESSION + "ScopeSources",
+    ],
+    _SESSION + "reuse_input": [
+        _SESSION + "ReuseSpace", _SESSION + "source_input", _SESSION + "ScopeSources", _RESUME_EMITTED + "at32",
+    ],
     _SESSION + "fresh_input": [
+        _SESSION + "source_input",
         _PLAN_EMISSION + "RegisterStep", _SESSION + "SpillInput", _SESSION + "freshSpillRows",
         _SESSION + "spillCost", _PLAN_EMISSION + "spillWidth",
     ],
     _SESSION + "row_ready": [
         _SESSION + "fresh_input", _PLAN_EMISSION + "InstalledBinding",
-        _SESSION + "read_input", _SESSION + "RowResources", _SESSION + "local_spill_slots",
+        _SESSION + "read_input", _SESSION + "RowResources", _SESSION + "local_spill_sources", _SESSION + "reuse_input",
         _PLAN_EMISSION + "RegisterStep.slots", _SESSION + "SlotGrowth",
         _PLAN_EMISSION + "appendLocal", _PLAN_EMISSION + "commitSpill", _PLAN_EMISSION + "spillFuel",
         _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
     ],
     _SESSION + "SlotGrowth.chain": [_SESSION + "SlotGrowth", _SESSION + "localDescriptor"],
     _SESSION + "graph_resources": [
-        _SESSION + "SlotGrowth.chain",
+        _SESSION + "SlotGrowth.chain", _SESSION + "binding_sources", _PLAN_EMISSION + "spill_frame",
+        _PLAN_EMISSION + "finish_frame",
         _SESSION + "row_ready", _SESSION + "finish_widths", _SESSION + "GraphResources",
         _PLAN_EMISSION + "LocalResources", _PLAN_EMISSION + "decodedLocal",
     ],
@@ -13547,6 +13842,27 @@ _RESUME_DEPS = {
     _FRAME + "spill_placement": [
         _PLAN_EMISSION + "spill_allocation", _FRAME + "descriptor_placement", _FRAME + "header_complete",
         _FRAME + "descriptor",
+    ],
+    _FRAME + "copied": [_FRAME + "copy_u64s", _FRAME + "copy_seq"],
+    _FRAME + "prefix_scan": [_FRAME + "FrameBlocks.openP1", _FRAME + "next_index", _FRAME + "u64_at"],
+    _FRAME + "prefix_exact": [_FRAME + "FrameBlocks.openP", _FRAME + "prefix_scan"],
+    _FRAME + "slot_update": [_FRAME + "set_u64", _FRAME + "SlotPrefix"],
+    _FRAME + "slot_extract": [_FRAME + "SlotPrefix"],
+    _FRAME + "slots_preserved": [
+        _FRAME + "EmittedWords", _FRAME + "Machine::append", _FRAME + "reset_frame",
+        _FRAME + "copied", _FRAME + "slot_update", _FRAME + "slot_extract", _FRAME + "prefix_exact",
+    ],
+    _FRAME + "single_slots": [_FRAME + "slots_preserved", _FRAME + "one_program"],
+    _FRAME + "choice_slots": [_FRAME + "single_slots", _FRAME + "choose_program", _FRAME + "slots_preserved"],
+    _FRAME + "windows_slots": [_FRAME + "slot_update", _FRAME + "windows_finish"],
+    _FRAME + "image_slots": [
+        _FRAME + "Images", _FRAME + "single_slots", _FRAME + "choice_slots", _FRAME + "windows_slots",
+    ],
+    _FRAME + "graph_images": [_FRAME + "graph_placement", _FRAME + "image_slots"],
+    _FRAME + "spill_images": [_FRAME + "spill_placement", _FRAME + "image_slots", _PLAN_EMISSION + "slot_create"],
+    _SESSION + "local_frame": [
+        _SESSION + "local_spill_slots", _FRAME + "spill_images", _PLAN_EMISSION + "ensured_slots",
+        _FRAME + "PhysicalSpill", _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
     ],
     _FRAME + "graph_placement": [
         _SESSION + "SlotGrowth", _SESSION + "localDescriptor", _FRAME + "descriptor_placement",
@@ -20547,6 +20863,43 @@ _DEPENDENCIES = {
         _MODAL + "target_unshadowed": ["Vesper.name_target", _MODAL + "may_resolve_free", _MODAL + "spelled_first_exact"],
         _MODAL + "target_missing": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "spelledFirst"],
         _MODAL + "target_signature": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "typed_signature"],
+        _MODAL + "query_word": [_MODAL + "QueryTables.arena", _MODAL + "Arena.word", "Vesper.list_at"],
+        _MODAL + "query_mask": [_MODAL + "QueryTables.arena", "Vesper.mask", "Vesper.lit_at"],
+        _MODAL + "query_wrapper": [_MODAL + "Arena.wrapper", "Vesper.wrapper"],
+        _MODAL + "base_step": [
+            _MODAL + "baseSteps", _MODAL + "query_wrapper", _MODAL + "query_word", "Vesper.base_type$fuel",
+            "Vesper.TableEquations.open_$block_base_type_3",
+        ],
+        _MODAL + "mark_step": [
+            _MODAL + "markSteps", _MODAL + "query_wrapper", _MODAL + "query_word", _MODAL + "query_mask",
+            "Vesper.annotation$fuel", "Vesper.TableEquations.open_$block_annotation_3",
+            "Vesper.TableEquations.open_$block_annotation_4",
+        ],
+        _MODAL + "query_decode": [_MODAL + "QueriesAgree", _MODAL + "Decode", _MODAL + "base_step", _MODAL + "mark_step"],
+        _MODAL + "base_success": [_MODAL + "Decode", _MODAL + "base_step"],
+        _MODAL + "query_exact": [_MODAL + "query_decode", _MODAL + "base_success", _MODAL + "wrapper_decode"],
+        _MODAL + "declared_restriction": [_MODAL + "query_exact", _MODAL + "field_projection_restriction"],
+        _MODAL + "field_value_loop": [
+            _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
+            "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
+        ],
+        _MODAL + "variant_value_loop": [
+            _MODAL + "valueVariantSteps", _MODAL + "variantField", _MODAL + "field_value_loop",
+            "Vesper.$block_field_value_7$fuel", "Vesper.TableEquations.open_$block_field_value_8",
+        ],
+        _MODAL + "adt_value_loop": [
+            _MODAL + "valueAdtSteps", _MODAL + "valueFieldDeclaration", _MODAL + "variant_value_loop",
+            _MODAL + "absentField", "Vesper.plain", "Vesper.$block_field_value_1$fuel",
+            "Vesper.TableEquations.open_$block_field_value_2",
+        ],
+        _MODAL + "field_value_exact": [
+            _MODAL + "adt_value_loop", "Vesper.field_value$fuel", "Vesper.TableEquations.open_field_value",
+        ],
+        _MODAL + "field_initialization": [
+            _MODAL + "field_value_exact", _MODAL + "fieldDeclaration", _MODAL + "initialField",
+        ],
+        _MODAL + "field_projection_restriction": [_MODAL + "field_initialization", _MODAL + "projection_restriction"],
+        _MODAL + "initialized_place": [_MODAL + "place_projection", _MODAL + "field_value_exact"],
         _MODAL + "binder_loop": [
             _MODAL + "genericSearch", _MODAL + "binderList", "Vesper.adt_node",
             "Vesper.$block_adt_generics_1$fuel", "Vesper.TableEquations.open_$block_adt_generics_2",

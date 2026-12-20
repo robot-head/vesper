@@ -1,6 +1,34 @@
 namespace Resumption.Vesper.Session
 open Transfer ResumeEquations Scalar Temporaries
 
+structure SpillFrame (b c : Builder) : Prop where
+  ssa : c.ssa = b.ssa
+  names : c.var_types = b.var_types
+  position : c.position = b.position
+  values : RetainsValues b.f c.f
+
+theorem SpillFrame.chain {a b c : Builder} (fst : SpillFrame a b) (snd : SpillFrame b c) :
+    SpillFrame a c :=
+  ⟨snd.ssa.trans fst.ssa,snd.names.trans fst.names,snd.position.trans fst.position,
+    fst.values.chain snd.values⟩
+
+structure ConversionFrame (b c : Builder) : Prop extends SpillFrame b c where
+  slots : c.f.slots = b.f.slots
+
+theorem ConversionFrame.same (b : Builder) : ConversionFrame b b :=
+  ⟨⟨rfl,rfl,rfl,fun _ h => ⟨h,rfl⟩⟩,rfl⟩
+
+theorem ConversionFrame.chain {a b c : Builder} (fst : ConversionFrame a b)
+    (snd : ConversionFrame b c) : ConversionFrame a c :=
+  ⟨fst.toSpillFrame.chain snd.toSpillFrame,snd.slots.trans fst.slots⟩
+
+theorem generated_frame (b : Builder) (d : InstData) (ty : UInt32) (args : I) :
+    let out := oneAnswer (builtArgs b d args ty)
+    Generated b d args ty out → ConversionFrame b out.2 := by
+  intro out gen
+  exact ⟨⟨gen.preserves.ssa,emitted_names _ _ _ _,gen.preserves.position,generated_values gen⟩,
+    emitted_slots _ _ _ _⟩
+
 theorem written_slots (b : SessionBuilder) (ptr v : Value) (off : Int32) :
     (written b ptr v off plainFlags).2.raw.f.slots = b.raw.f.slots :=
   (placed_slots (ensure (withArgs b.raw #[v.id,ptr.id]))
@@ -236,9 +264,9 @@ abbrev scalarCost : Nat := 2
 
 theorem scalar_ready (s : ArithmeticSeeds) (b : SessionBuilder) (ptr x : Value) (kind : UInt64)
     (opt : Bool) (n : Nat) (ok : SpillInput ptr (n+scalarCost) (x,b)) :
-    ∃ out, SpillInput ptr n (bindValue b out) ∧ out.2.f.slots = b.raw.f.slots ∧
+    ∃ out, SpillInput ptr n (bindValue b out) ∧ ConversionFrame b.raw out.2 ∧
       ∃ bound, ∀ k ≥ bound, «coerce$fuel» (m := Option) k b x kind opt = some (bindValue b out) := by
-  suffices ∃ out, SpillInput ptr n (bindValue b out) ∧ out.2.f.slots = b.raw.f.slots ∧
+  suffices ∃ out, SpillInput ptr n (bindValue b out) ∧ ConversionFrame b.raw out.2 ∧
       ∃ bound, ∀ k ≥ bound, scalarConversion k b x kind opt = some (bindValue b out) by
     obtain ⟨out,valid,slots,q,run⟩ := this
     refine ⟨out,valid,slots,q+10,?_⟩
@@ -249,47 +277,47 @@ theorem scalar_ready (s : ArithmeticSeeds) (b : SessionBuilder) (ptr x : Value) 
   have raw (out : UInt32 × Builder) : commitRaw b (bindValue b out).2 = (bindValue b out).2 := rfl
   simp only [scalarConversion,spill_type b ptr x _ ok,sameRaw]
   split
-  · exact ⟨_,same,rfl,0,fun _ _ => rfl⟩
+  · exact ⟨_,same,ConversionFrame.same _,0,fun _ _ => rfl⟩
   split
-  · exact ⟨_,same,rfl,0,fun _ _ => rfl⟩
+  · exact ⟨_,same,ConversionFrame.same _,0,fun _ _ => rfl⟩
   split
-  · obtain ⟨low,_,p,reduce⟩ :=
+  · obtain ⟨low,first,p,reduce⟩ :=
       spill_cast s .reduce b ptr x (n+1) _ (narrow_valid (kind_bits kind)) ok
     let cut := bindValue b (convertAnswer b.raw SpillCast.reduce.op (narrow_type (kind_bits kind)).code x.id)
     split
-    · obtain ⟨valid,_,q,extend⟩ :=
+    · obtain ⟨valid,second,q,extend⟩ :=
         spill_cast s .unsigned cut.2 ptr cut.1 n ty_i64 (by decide) low
       refine ⟨_,valid,?_,max p q,?_⟩
-      · simp only [cut,convertAnswer,bindValue,emitted_slots]
+      · exact (generated_frame _ _ _ _ first).chain (generated_frame _ _ _ _ second)
       intro k hk
       unfold cut at extend
       simp only [reduce (k+3) (by omega),Option.bind_eq_bind,Option.bind_some,raw,
         extend (k+2) (by omega)]
       rfl
-    · obtain ⟨valid,_,q,extend⟩ :=
+    · obtain ⟨valid,second,q,extend⟩ :=
         spill_cast s .signed cut.2 ptr cut.1 n ty_i64 (by decide) low
       refine ⟨_,valid,?_,max p q,?_⟩
-      · simp only [cut,convertAnswer,bindValue,emitted_slots]
+      · exact (generated_frame _ _ _ _ first).chain (generated_frame _ _ _ _ second)
       intro k hk
       unfold cut at extend
       simp only [reduce (k+3) (by omega),Option.bind_eq_bind,Option.bind_some,raw,
         extend (k+2) (by omega)]
       rfl
   split
-  · obtain ⟨valid,_,q,run⟩ := spill_immediate s .mask b ptr x (kind_mask kind) n
+  · obtain ⟨valid,second,q,run⟩ := spill_immediate s .mask b ptr x (kind_mask kind) n
       (ok.weaken (by unfold scalarCost; omega))
     refine ⟨_,valid,?_,q,?_⟩
-    · simp only [emitted_slots]
+    · exact generated_frame _ _ _ _ second
     intro k hk
     simp only [run (k+1) (by omega)]
     rfl
-  · obtain ⟨high,_,p,left⟩ := spill_immediate s .left b ptr x (shiftAmount kind) (n+1) ok
+  · obtain ⟨high,first,p,left⟩ := spill_immediate s .left b ptr x (shiftAmount kind) (n+1) ok
     let shifted := unaryResult b x (NarrowImmediate.left.data b.raw x.id (shiftAmount kind))
       («Builder::ty_of» b.raw x.id)
-    obtain ⟨valid,_,q,right⟩ :=
+    obtain ⟨valid,second,q,right⟩ :=
       spill_immediate s .signedRight shifted.2 ptr shifted.1 (shiftAmount kind) n high
     refine ⟨_,valid,?_,max p q,?_⟩
-    · simp only [shifted,unaryResult,bindValue,emitted_slots]
+    · exact (generated_frame _ _ _ _ first).chain (generated_frame _ _ _ _ second)
     intro k hk
     unfold shifted unaryResult at right
     simp only [left k (by omega),Option.bind_eq_bind,Option.bind_some,raw,right k (by omega)]
@@ -301,10 +329,10 @@ abbrev spillConversionCost : Nat := scalarCost + 1
 theorem conversion_ready (s : ArithmeticSeeds) (body : Body) (key : UInt64)
     (b : SessionBuilder) (ptr x : Value)
     (ok : SpillInput ptr (storeOperands+spillConversionCost) (x,b)) :
-    ∃ out, ConvertedSpill body key b ptr x out ∧ out.2.raw.f.slots = b.raw.f.slots := by
+    ∃ out, ConvertedSpill body key b ptr x out ∧ ConversionFrame b.raw out.2.raw := by
   let kind := at64 body.kinds key
   let opt := body.optimize
-  suffices ∃ out, SpillInput ptr storeOperands out ∧ out.2.raw.f.slots = b.raw.f.slots ∧
+  suffices ∃ out, SpillInput ptr storeOperands out ∧ ConversionFrame b.raw out.2.raw ∧
       ∃ bound, ∀ k ≥ bound, spillConversion k b x kind opt = some out by
     obtain ⟨out,valid,slots,run⟩ := this
     exact ⟨out,⟨valid.value.valid,valid.pointer,valid.space,valid.table,valid.names,run⟩,slots⟩
@@ -313,36 +341,36 @@ theorem conversion_ready (s : ArithmeticSeeds) (body : Body) (key : UInt64)
   have raw (out : UInt32 × Builder) : commitRaw b (bindValue b out).2 = (bindValue b out).2 := rfl
   simp only [spillConversion,spill_type b ptr x _ ok,sameRaw]
   split
-  · exact ⟨_,same,rfl,0,fun _ _ => rfl⟩
+  · exact ⟨_,same,ConversionFrame.same _,0,fun _ _ => rfl⟩
   split
   · split
     · split
-      · obtain ⟨valid,_,p,run⟩ := spill_cast s .signed b ptr x storeOperands ty_i128
+      · obtain ⟨valid,second,p,run⟩ := spill_cast s .signed b ptr x storeOperands ty_i128
           (by decide) (ok.weaken (by decide))
         refine ⟨_,valid,?_,p,?_⟩
-        · simp only [bindValue,convertAnswer,emitted_slots]
+        · exact generated_frame _ _ _ _ second
         intro k hk
         have step := run (k+1) (by omega)
         unfold SpillCast.run at step
         simp only [step]
         rfl
-      · obtain ⟨valid,_,p,run⟩ := spill_cast s .unsigned b ptr x storeOperands ty_i128
+      · obtain ⟨valid,second,p,run⟩ := spill_cast s .unsigned b ptr x storeOperands ty_i128
           (by decide) (ok.weaken (by decide))
         refine ⟨_,valid,?_,p,?_⟩
-        · simp only [bindValue,convertAnswer,emitted_slots]
+        · exact generated_frame _ _ _ _ second
         intro k hk
         have step := run (k+1) (by omega)
         unfold SpillCast.run at step
         simp only [step]
         rfl
-    · exact ⟨_,same,rfl,0,fun _ _ => rfl⟩
+    · exact ⟨_,same,ConversionFrame.same _,0,fun _ _ => rfl⟩
   split
-  · obtain ⟨low,_,p,run⟩ := spill_cast s .reduce b ptr x (storeOperands+scalarCost)
+  · obtain ⟨low,first,p,run⟩ := spill_cast s .reduce b ptr x (storeOperands+scalarCost)
       ty_i64 (by decide) ok
     let cut := bindValue b (convertAnswer b.raw SpillCast.reduce.op ty_i64.code x.id)
     obtain ⟨out,valid,slots,q,narrowing⟩ := scalar_ready s cut.2 ptr cut.1 kind opt storeOperands low
     refine ⟨_,valid,?_,max p q,?_⟩
-    · simpa only [cut,bindValue,convertAnswer,emitted_slots] using slots
+    · exact (generated_frame _ _ _ _ first).chain slots
     intro k hk
     have step := run (k+1) (by omega)
     unfold SpillCast.run at step
