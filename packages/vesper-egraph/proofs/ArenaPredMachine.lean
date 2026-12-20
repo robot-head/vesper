@@ -205,38 +205,35 @@ theorem collected_lookup (s : Ssa) (f : Func) (dest sentinel target : UInt32) (v
 abbrev machineEntryDepth : Nat := 2
 abbrev machineExitDepth : Nat := 3
 
-theorem queue_complete (r : Resolver) (s : Ssa) (f : Func) (dest sentinel var ty target : UInt32)
+theorem queue_result (r : Resolver) (s : Ssa) (f : Func) (dest sentinel var ty target : UInt32)
     (values : Nat → UInt32) (idle : s.call_kind.size = 0) (a : s.call_a.size = 0) (b : s.call_b.size = 0)
-    (space : s.results.size + (predCount s dest).toNat < 2^64)
     (hits : ∀ j < (predCount s dest).toNat,
       valueAt s (edgeKey s f dest var j) = values j ∧ values j ≠ invalid)
-    (diff : target ≠ sentinel)
-    (agree : ∀ j < (predCount s dest).toNat,
-      aliasTarget f (values j) = sentinel ∨ aliasTarget f (values j) = target)
-    (hit : ∃ j < (predCount s dest).toNat, aliasTarget f (values j) = target) :
+    (next : Ssa) (g : Func) (empty : next.call_kind.size = 0) (small : next.results.size < 2^64)
+    (lookup : ∃ q, ∀ k ≥ q, «Ssa::finish_predecessors_lookup$fuel» (m := Option)
+      k (collected s dest values) f sentinel dest = some (target,next,g)) :
     ∃ q, ∀ k ≥ q, (do
       let (_,queued) ← «Ssa::begin_predecessors_lookup$fuel» (m := Option) k s sentinel dest
       «Ssa::run_state_machine$fuel» (m := Option) k queued f var ty) =
-      some (target,s,linkAlias (removedParam f sentinel) sentinel target) := by
-  let g := linkAlias (removedParam f sentinel) sentinel target
+      some (target,next,g) := by
   let ready := collected s dest values
   let finish := pushCall s finishCall sentinel dest
-  have exit : Machine (pushed s target) g var ty (target,s,g) := by
+  have exit : Machine (pushed next target) g var ty (target,next,g) := by
     refine ⟨machineExitDepth,?_⟩
     intro k hk
     obtain ⟨m,rfl⟩ := Nat.exists_eq_add_of_le' hk
-    exact (pop_local r s g var ty target idle (by omega) m).2
+    exact (pop_local r next g var ty target empty small m).2
   have room : CallRoom ready := ⟨a.trans idle.symm,b.trans idle.symm,by
     change s.call_kind.size + 1 < 2^64
     rw [idle]
     decide⟩
-  have last := machine_finish ready f sentinel dest var ty target s g (target,s,g) room
-    (collected_lookup s f dest sentinel target values space diff agree hit) exit
+  have last := machine_finish ready f sentinel dest var ty target next g (target,next,g) room
+    lookup exit
   have count : (predCount s dest).toNat < 2^32 := by
     unfold predCount
     rw [widen]
     exact UInt32.toNat_lt _
-  have reads : Machine (pendingCalls finish dest (predCount s dest).toNat) f var ty (target,s,g) := by
+  have reads : Machine (pendingCalls finish dest (predCount s dest).toNat) f var ty (target,next,g) := by
     apply machine_queue r finish f dest var ty values
     · simp only [finish,pushCall,Array.size_push,a,idle]
     · simp only [finish,pushCall,Array.size_push,b,idle]
@@ -253,5 +250,21 @@ theorem queue_complete (r : Resolver) (s : Ssa) (f : Func) (dest sentinel var ty
   obtain ⟨m,rfl⟩ := Nat.exists_eq_add_of_le' (show machineEntryDepth ≤ k by omega)
   rw [beginRun _ (by omega)]
   exact run m (by omega)
+
+theorem queue_complete (r : Resolver) (s : Ssa) (f : Func) (dest sentinel var ty target : UInt32)
+    (values : Nat → UInt32) (idle : s.call_kind.size = 0) (a : s.call_a.size = 0) (b : s.call_b.size = 0)
+    (space : s.results.size + (predCount s dest).toNat < 2^64)
+    (hits : ∀ j < (predCount s dest).toNat,
+      valueAt s (edgeKey s f dest var j) = values j ∧ values j ≠ invalid)
+    (diff : target ≠ sentinel)
+    (agree : ∀ j < (predCount s dest).toNat,
+      aliasTarget f (values j) = sentinel ∨ aliasTarget f (values j) = target)
+    (hit : ∃ j < (predCount s dest).toNat, aliasTarget f (values j) = target) :
+    ∃ q, ∀ k ≥ q, (do
+      let (_,queued) ← «Ssa::begin_predecessors_lookup$fuel» (m := Option) k s sentinel dest
+      «Ssa::run_state_machine$fuel» (m := Option) k queued f var ty) =
+      some (target,s,linkAlias (removedParam f sentinel) sentinel target) := by
+  exact queue_result r s f dest sentinel var ty target values idle a b hits s _ idle (by omega)
+    (collected_lookup s f dest sentinel target values space diff agree hit)
 
 end Resumption.Vesper.Temporaries

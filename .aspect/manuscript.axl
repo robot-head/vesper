@@ -435,6 +435,8 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaAlias.lean",
         "packages/vesper-egraph/proofs/ArenaPredScan.lean",
         "packages/vesper-egraph/proofs/ArenaPredMachine.lean",
+        "packages/vesper-egraph/proofs/ArenaConstantPool.lean",
+        "packages/vesper-egraph/proofs/ArenaMissingValue.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
@@ -499,6 +501,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalSpelling.lean",
         "packages/vesper-check-diagnostics/ModalDispatch.lean",
         "packages/vesper-check-diagnostics/ModalCrossing.lean",
+        "packages/vesper-check-diagnostics/ModalArgument.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -1057,6 +1060,63 @@ _FIELD_TESTS = """test {
     fn test_method_cross_inferred() -> bool { cross_probe(MODE_CONTENDED_BIT, 1, TyPass::Inout, false, 0, false) == 0 }
     fn test_method_cross_both() -> bool { cross_probe(MODE_LIFO_BIT | MODE_PINNED_BIT, 0, TyPass::Sink, false, 0, false) == 7 }
 
+    fn binding_probe(receiver: u64, paired: bool, i: u64, expected_expr: u32, expected_ty: u32, expected_pass: u8) -> bool {
+        let mut lists = ChunkSeq::new[ListRef]();
+        lists.push(ListRef { first: 0, len: 1 });
+        lists.push(ListRef { first: 1, len: 2 });
+        let mut pool = ChunkSeq::new[u32]();
+        pool.push(0);
+        if paired {
+            pool.push(2);
+            pool.push(17);
+        } else {
+            pool.push(0);
+            pool.push(1);
+        }
+        let mut args = ChunkSeq::new[ArgNode]();
+        args.push(ArgNode { pass: TyPass::In, explicit: false, expr: 19, projections: 0 });
+        let mut parameters = ChunkSeq::new[ParamNode]();
+        parameters.push(ParamNode { name: 2, pass: TyPass::Inout, projections: 0, projection_passes: 0, ty: 10, start: 0, end: 0 });
+        parameters.push(ParamNode { name: 3, pass: TyPass::Sink, projections: 0, projection_passes: 0, ty: 12, start: 0, end: 0 });
+        let (own, arg, p) = bind_argument(
+            in lists, in pool, 99, in args, in parameters, dispatch_read(7), dispatch_read(8), receiver, 1, 2, paired, i,
+        );
+        own == (i < receiver) && arg.expr == expected_expr && p.ty == expected_ty && p.pass == expected_pass
+    }
+
+    fn test_method_receiver_slot() -> bool { binding_probe(1, false, 0, 7, 10, TyPass::Inout) }
+    fn test_method_after_receiver() -> bool { binding_probe(1, false, 1, 19, 12, TyPass::Sink) }
+    fn test_method_pair_slot() -> bool { binding_probe(0, true, 0, 19, 17, TyPass::Sink) }
+    fn test_method_slot_missing() -> bool { binding_probe(0, false, 2, 99, 99, 0) }
+
+    fn marker_read(id: u32) -> ExprNode {
+        ExprNode { kind: if id == 1 { EX_UNARY } else { EX_NAME }, start: id, end: 2, a: 3, b: 0, c: 0, d: 0, e: 0 }
+    }
+    fn marker_annotation(id: u32) -> u64 { if id == 7 { ERASED } else { 0 } }
+    fn marker_reject(inout n: u32, reason: GateReason, ex: ExprNode) {
+        n = match reason { GateReason::GhostLeak => 10 +% ex.start, _ => 20, };
+    }
+    fn marker_step(inout n: u32, id: u32, ghost: bool, pass: u8) -> Value {
+        n = n +% 1;
+        plain(id, if ghost { 8 } else { 0 })
+    }
+    fn visit_probe(ty: u32, id: u32, ghost: bool, own: bool, count: u32, bits: u64, expect: u8) -> bool {
+        let mut n: u32 = 0;
+        let arg = ArgNode { pass: TyPass::Sink, explicit: true, expr: id, projections: 0 };
+        let p = ParamNode { name: 2, pass: TyPass::In, projections: 0, projection_passes: 0, ty, start: 0, end: 0 };
+        let (pass, v) = visit_argument[u32](
+            in marker_read, in marker_annotation, 3, 99, in marker_reject, in marker_step, inout n, ghost, own, arg, p,
+        );
+        pass == expect && n == count && v.name == id && v.bits == bits
+    }
+
+    fn test_method_missing_formal() -> bool { visit_probe(99, 0, false, false, 1, 0, TyPass::Sink) }
+    fn test_method_marked_formal() -> bool { visit_probe(7, 1, false, false, 1, 8, TyPass::In) }
+    fn test_method_unmarked_erased() -> bool { visit_probe(7, 0, false, false, 11, 0, TyPass::In) }
+    fn test_method_erased_receiver() -> bool { visit_probe(7, 0, false, true, 1, 0, TyPass::In) }
+    fn test_method_unexpected_marker() -> bool { visit_probe(8, 1, false, false, 12, 8, TyPass::In) }
+    fn test_method_ghost_context() -> bool { visit_probe(7, 0, true, false, 1, 8, TyPass::In) }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -1102,6 +1162,16 @@ _METHOD_TESTS = [
     "test_method_cross_unknown",
     "test_method_cross_inferred",
     "test_method_cross_both",
+    "test_method_receiver_slot",
+    "test_method_after_receiver",
+    "test_method_pair_slot",
+    "test_method_slot_missing",
+    "test_method_missing_formal",
+    "test_method_marked_formal",
+    "test_method_unmarked_erased",
+    "test_method_erased_receiver",
+    "test_method_unexpected_marker",
+    "test_method_ghost_context",
     "test_method_graph_tuple",
     "test_method_graph_alias",
     "test_method_graph_parameter",
@@ -1652,6 +1722,61 @@ def _crossing_input(ctx, root):
         ") {", body, "}",
     ])
 
+_MODAL_GHOST = "packages/vesper-check-diagnostics/src/ghost.ves"
+
+def _argument_input(ctx, root, ast):
+    calls = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
+    reads = ctx.std.fs.read_to_string(root + "/" + _MODAL_UNKNOWN)
+    ghost = ctx.std.fs.read_to_string(root + "/" + _MODAL_GHOST)
+    transfer = ctx.std.fs.read_to_string(root + "/" + _GENERATED["GhostCorrespondence"].source)
+    parts = _ast_records(ctx, root, ["ArgNode"])
+    parts.extend(_projection_constants(ctx, root, _MODAL_GHOST, ["PAIR_WORDS"]))
+    tags = [line for line in ast.splitlines() if line.startswith("pub const EX_UNARY: u8 = ")]
+    _require(len(tags) == 1 and tags[0].endswith(";"), "Missing unary expression tag")
+    parts.extend(tags)
+    for text, name, end, table, node, index in [
+        (ghost, "argument", "fn stripped(", "args", "ArgNode", "id"),
+        (reads, "param_node", "pub fn variant_node(", "params", "ParamNode", "i"),
+    ]:
+        read = _checker_piece(text, "pub fn " + name + "(", end)
+        read = _arena_bind(read, "in a: Ast,", "in " + table + ": ChunkSeq[" + node + "], missing: u32,")
+        read = _arena_bind(read, "a." + table + ".get_or(", table + ".get_or(")
+        parts.append(_modal_get_or(read, table, node, index).replace("none()", "missing"))
+    body = _checker_piece(calls, "        let self_arg = i < receiver;", "        let proof = marked(")
+    body = body.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
+    body = _arena_bind(body, "argument(in a,", "argument(in args, missing,")
+    body = _arena_bind(body, "param_node(in a,", "param_node(in parameters, missing,")
+    parts.extend([
+        "pub fn bind_argument(in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,",
+        "    in args: ChunkSeq[ArgNode], in parameters: ChunkSeq[ParamNode],",
+        "    target: ExprNode, e: ExprNode, receiver: u64, params: u32, words: u64, paired: bool, i: u64,",
+        ") -> (bool, ArgNode, ParamNode) {",
+        body.replace("none()", "missing"),
+        "    (self_arg, arg, p)\n}",
+    ])
+    marked = _checker_piece(ghost, "pub fn marked(", "fn contains(")
+    marked = _arena_bind(marked, "in a: Ast, e: u32, in op: Str", "in read: fn(u32) -> ExprNode, e: u32, op: u32")
+    marked = _arena_bind(marked, "expr_at(in a, e)", "read(e)")
+    marked = _arena_bind(marked, "symbol(in a, op)", "op")
+    erased = _checker_piece(ghost, "pub fn erased(", "pub fn argument(")
+    erased = _arena_bind(erased, "in a: Ast,", "in annotation: fn(u32) -> u64,")
+    erased = _arena_bind(erased, "annotation(in a, ty)", "annotation(ty)")
+    visit = _checker_piece(calls, "        let proof = marked(", "        if id == none() {")
+    visit = _arena_bind(visit, "marked(in a, arg.expr, GHOST_ARG_OPERATOR)", "marked(in read, arg.expr, marker)")
+    visit = visit.replace("erased(in a,", "erased(in annotation,")
+    visit = _arena_bind(visit, "fail(inout s, GateReason::GhostLeak, expr_at(in a, arg.expr))", "reject(inout s, GateReason::GhostLeak, read(arg.expr))")
+    visit = _arena_bind(visit, "visit(in a, in g, inout s,", "step(inout s,")
+    parts.extend([
+        marked, erased, _checker_piece(transfer, "pub fn proof_argument(", "pub fn runtime_leak("),
+        "pub fn visit_argument[S](in read: fn(u32) -> ExprNode, in annotation: fn(u32) -> u64, marker: u32, missing: u32,",
+        "    in reject: fn(inout S, GateReason, ExprNode), in step: fn(inout S, u32, bool, u8) -> Value,",
+        "    inout s: S, ghost: bool, self_arg: bool, arg: ArgNode, p: ParamNode,",
+        ") -> (u8, Value) {",
+        visit.replace("none()", "missing"),
+        "    (pass, v)\n}",
+    ])
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1694,6 +1819,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_spelling_input(ctx, root))
     parts.append(_dispatch_input(ctx, root, resolver))
     parts.append(_crossing_input(ctx, root))
+    parts.append(_argument_input(ctx, root, ast))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -9627,6 +9753,58 @@ fn main() -> u64 {
     if branches.f.nparams(join) != 1 || branches.f.dest(branches.f.dest_id(right_jump, 0)).an != 1 {
         return 193;
     }
+    // With no incoming definitions the resolver emits a typed zero for each pending read.
+    let mut zeros = new_builder(sig, in abi.as_slice());
+    let origin = zeros.create_block();
+    zeros.position = origin;
+    let mut sample = ChunkSeq::new[u8]();
+    sample.resize(VECTOR_BYTES, 0);
+    let _ = sample.try_set(VECTOR_BYTES -% 1, 1);
+    let nonzero = zeros.f.insert_constant(in sample.as_slice());
+    let mut types = ChunkSeq::new[u32]();
+    types.push(TY_I64);
+    types.push(TY_I128);
+    types.push(TY_F32);
+    types.push(TY_F64);
+    types.push(vector(TY_I32, F32X4_LOG2));
+    types.push(vector(TY_I64, F64X2_LOG2));
+    types.push(vector(TY_F32, F32X4_LOG2));
+    types.push(vector(TY_F64, F64X2_LOG2));
+    let mut pending_values = ChunkSeq::new[u32]();
+    for k in 0..types.len() {
+        let id = zeros.declare_var(u32_at(in types, k));
+        let read = zeros.use_var(id);
+        pending_values.push(read);
+    }
+    zeros.seal_block(origin);
+    if !zeros.ok() || zeros.f.nparams(origin) != 0 || zeros.ssa.results.len() != 0
+        || zeros.f.constants.len() != 2 || nonzero != 0 || zeros.f.bytes.len() != VECTOR_BYTES *% 2 {
+        return 194;
+    }
+    for k in 0..types.len() {
+        let read = u32_at(in pending_values, k);
+        let answer = zeros.f.resolve(read);
+        if answer == read || answer == invalid() || zeros.f.value_type(answer) != u32_at(in types, k) {
+            return 195;
+        }
+    }
+    for k in 0..VECTOR_BYTES {
+        if zeros.f.bytes.try_get(VECTOR_BYTES +% k).unwrap_or(1) != 0 { return 196; }
+    }
+    let _ = sample.try_set(VECTOR_BYTES -% 1, 0);
+    if zeros.f.insert_constant(in sample.as_slice()) != 1 || zeros.f.constants.len() != 2 { return 197; }
+    // A loop carrying only the unresolved parameter also needs a zero, before the jump.
+    let back = zeros.create_block();
+    zeros.position = back;
+    let counter = zeros.declare_var(TY_I64);
+    let circular = zeros.use_var(counter);
+    zeros.jump(back, in empty_args.as_slice());
+    let back_jump = zeros.last;
+    zeros.seal_block(back);
+    let first_zero = zeros.f.first_inst(back);
+    if !zeros.ok() || zeros.f.nparams(back) != 0 || zeros.f.inst(first_zero).cat != Cat::Iconst
+        || zeros.f.inst(first_zero).imm != 0 || zeros.f.inst(first_zero).next != back_jump
+        || zeros.f.resolve(circular) != zeros.f.result(first_zero, 0) { return 198; }
     let mut same_target = new_builder(sig, in abi.as_slice());
     let from_common = same_target.create_block();
     same_target.position = from_common;
@@ -12998,6 +13176,7 @@ def _test(ctx):
         _require(error != None, "Invalid evidence row accepted")
     _require(_WAL_FENCE + wal + "\n```" in manuscript, "§1.4 must reproduce the transaction source")
     work = scratch_dir(ctx, "vesper-manuscript-tests-")
+    _test_release_match(ctx, work)
     ctx.std.fs.create_dir_all(work + "/lean")
     ctx.std.fs.write(work + "/lean/Example.lean", "theorem actual : True := by trivial\n")
     source = "```lean\n-- lean/Example.lean\ntheorem missing : True := by trivial\n```\n"
@@ -13107,6 +13286,7 @@ _MODAL = "Vesper.ModalCorrespondence."
 _GRAPH_RUN = _MODAL + "GraphRun."
 _MODAL_DISPATCH = _MODAL + "Dispatch."
 _MODAL_CROSSING = _MODAL + "Crossing."
+_MODAL_ARGUMENT = _MODAL + "Argument."
 _CROSSING = [
     _MODAL + "type_paths", _MODAL + "field_inputs", _MODAL + "source_paths",
     _MODAL + "emitted_defaults", "Vesper.crossing_defaults", "Vesper.crossing_conflict",
@@ -13974,9 +14154,58 @@ _RESUME_DEPS = {
     _TEMPORARY + "collected_lookup": [
         _TEMPORARY + "collected_value", _TEMPORARY + "collect_trim", _TEMPORARY + "lookup_common",
     ],
+    _TEMPORARY + "queue_result": [
+        _TEMPORARY + "queue_begin", _TEMPORARY + "machine_queue", _TEMPORARY + "machine_finish",
+        _TEMPORARY + "pop_local", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
     _TEMPORARY + "queue_complete": [
+        _TEMPORARY + "queue_result",
         _TEMPORARY + "queue_begin", _TEMPORARY + "machine_queue", _TEMPORARY + "machine_finish",
         _TEMPORARY + "collected_lookup", _TEMPORARY + "pop_local", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "compare_bytes": [
+        _TEMPORARY + "pool_index", _TEMPORARY + "compareBytes", _TEMPORARY + "poolByte",
+        _RESUME_EMITTED + "$block_Func::same_bytes_5" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "same_bytes": [
+        _TEMPORARY + "compare_bytes", _TEMPORARY + "sameBytes", _RESUME_EMITTED + "Func::same_bytes" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "append_bytes": [
+        _TEMPORARY + "pool_index", _TEMPORARY + "appendBytes",
+        _RESUME_EMITTED + "$block_Func::push_bytes_1" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "pool_append": [
+        _TEMPORARY + "append_bytes", _TEMPORARY + "poolAppend", _RESUME_EMITTED + "Func::push_bytes" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "scan_pool": [
+        _TEMPORARY + "pool_append", _TEMPORARY + "same_bytes", _TEMPORARY + "scanPool",
+        _RESUME_EMITTED + "$block_Func::insert_constant_1" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "insert_constant": [
+        _TEMPORARY + "scan_pool", _TEMPORARY + "insertConstant", _RESUME_EMITTED + "Func::insert_constant" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "append_suffix": [_TEMPORARY + "appendBytes", _TEMPORARY + "poolByte"],
+    _TEMPORARY + "appended_data": [_TEMPORARY + "append_suffix", _TEMPORARY + "appendConstant"],
+    _TEMPORARY + "compared_range": [_TEMPORARY + "compareBytes", _TEMPORARY + "pool_index"],
+    _TEMPORARY + "same_range": [_TEMPORARY + "compared_range", _TEMPORARY + "sameBytes"],
+    _TEMPORARY + "first_constant": [_TEMPORARY + "poolMiss", _TEMPORARY + "pool_index", _TEMPORARY + "scanPool"],
+    _TEMPORARY + "single_packed": [_TRANSFER + "packed", _RESUME_EMITTED + "Func::push_args" + _ARENA_FUEL],
+    _TEMPORARY + "emit_zero": [
+        _TEMPORARY + "single_packed", _TEMPORARY + "insert_constant", _TEMPORARY + "emittedZero",
+        _RESUME_OPEN + "Zero", _RESUME_EMITTED + "emit_zero" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "finish_missing": [
+        _TEMPORARY + "emit_zero", _TEMPORARY + "finish_same", _TEMPORARY + "missingLookup",
+        _RESUME_EMITTED + "$block_Ssa::finish_predecessors_lookup_3" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "tally_self": [_TEMPORARY + "pool_index", _TEMPORARY + "includePred", _TEMPORARY + "tally"],
+    _TEMPORARY + "lookup_missing": [
+        _TEMPORARY + "tally_self", _TEMPORARY + "tally_loop", _TEMPORARY + "finish_missing",
+        _RESUME_EMITTED + "Ssa::finish_predecessors_lookup" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "queue_missing": [
+        _TEMPORARY + "queue_result", _TEMPORARY + "collected_value", _TEMPORARY + "collect_trim",
+        _TEMPORARY + "lookup_missing", _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
     ],
     _TEMPORARY + "queue_shape": [
         _TEMPORARY + "pendingCalls", _TEMPORARY + "lookupCall", _RESUME_EMITTED + "Ssa::pred",
@@ -22716,6 +22945,29 @@ _DEPENDENCIES = {
         _MODAL_CROSSING + "rejected": [_MODAL_CROSSING + "check_exact", _MODAL + "callRejected"],
         _MODAL_CROSSING + "preserved": [_MODAL_CROSSING + "check_exact", _MODAL_CROSSING + "record"],
         _MODAL_CROSSING + "argument_origins": [_MODAL_CROSSING + "rejected", _MODAL + "call_origins"],
+        _MODAL_ARGUMENT + "argument_read": ["Vesper.argument", _MODAL_ARGUMENT + "missingArg"],
+        _MODAL_ARGUMENT + "parameter_read": ["Vesper.param_node", _MODAL_ARGUMENT + "missingParam"],
+        _MODAL_ARGUMENT + "bind_exact": [
+            "Vesper.bind_argument", "Vesper.parameter_word", _MODAL_ARGUMENT + "argument_read",
+            _MODAL_ARGUMENT + "parameter_read", _MODAL + "query_word",
+        ],
+        _MODAL_ARGUMENT + "span_length": [_MODAL + "method_list_length", _MODAL + "QueryTables.arena"],
+        _MODAL_ARGUMENT + "supplied_argument": [_MODAL + "list_from_reads", _MODAL_ARGUMENT + "actual"],
+        _MODAL_ARGUMENT + "declaration_slot": [_MODAL + "list_from_reads", _MODAL_ARGUMENT + "span_length"],
+        _MODAL_ARGUMENT + "paired_slot": [
+            _MODAL + "lowering_parameters", _MODAL + "signature_count", _MODAL + "parameter_offset",
+            _MODAL_ARGUMENT + "span_length",
+        ],
+        _MODAL_ARGUMENT + "marker_exact": ["Vesper.marked", _MODAL_ARGUMENT + "markedArg"],
+        _MODAL_ARGUMENT + "erased_exact": ["Vesper.erased", _MODAL_ARGUMENT + "erasedParam"],
+        _MODAL_ARGUMENT + "visit_exact": [
+            "Vesper.visit_argument", "Vesper.proof_argument", _MODAL_ARGUMENT + "marker_exact",
+            _MODAL_ARGUMENT + "erased_exact", _MODAL_ARGUMENT + "argumentFlow", _MODAL_ARGUMENT + "argumentPass",
+        ],
+        _MODAL_ARGUMENT + "receiver_slot": [_MODAL_ARGUMENT + "bind_exact", _MODAL_ARGUMENT + "actual"],
+        _MODAL_ARGUMENT + "paired_visit": [
+            _MODAL_ARGUMENT + "bind_exact", _MODAL_ARGUMENT + "paired_slot", _MODAL_ARGUMENT + "visit_exact",
+        ],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -24224,10 +24476,91 @@ wal_native = task(
 _STAGE_PACKAGE = "packages/vesper-stage2"
 _STAGE_SEED = "bootstrap/stage2-seed/stage2.wasm"
 _WIDE_HEAP = "VESPER_STAGE2_HEAP_PAGES=262144"
+_EXE_HEAP = "VESPER_STAGE2_HEAP_PAGES=524288"
+_PORT_HEAP = "VESPER_STAGE2_HEAP_PAGES=131072"
+_CLI_CORE = "cli_wasm_core.wasm"
+_CLI_PACKAGE = "packages/vesper-cli"
+_STAGE_A = "A.wasm"
+_STAGE_B = "B.wasm"
+_STAGE_C = "C.wasm"
+_BAZEL_STAGES = {_STAGE_A: "stage2_compiler_stage2.wasm", _STAGE_B: "stage2_compiler_stage2b.wasm"}
+_RELEASE_BUILDERS = {
+    _CLI_CORE: (_CLI_PACKAGE, _WIDE_HEAP),
+    "vesper-exe-builder.wasm": ("packages/vesper-exe-builder", _EXE_HEAP),
+    "vesper-port-builder.wasm": ("packages/vesper-port-builder", _PORT_HEAP),
+}
+_RELEASE_INPUTS = ["WASMTIME", "BAZEL_BIN"]
+_RELEASE_USAGE = "aspect manuscript release-builders -- " + " ".join(_RELEASE_INPUTS)
 
 def _check_inputs(expected, actual):
     for key, value in expected.items():
         _require(value == actual.get(key), "Input mismatch for " + key)
+
+def _build_component(ctx, root, wasmtime, chain, stage, package, output, heap):
+    capture(ctx, wasmtime, [
+        "run", "--dir", root + "::.", "--dir", chain + "::/out",
+        "--env", heap, "--argv0", "stage2", stage, package, "/out/" + output, "main",
+    ], chain)
+    path = chain + "/" + output
+    if not ctx.std.fs.exists(path) or not ctx.std.fs.metadata(path).size:
+        error = ctx.std.fs.try_read_to_string(path + ".err.txt")
+        fail("No %s: %s" % (output, error or "missing or empty output"))
+    return path
+
+def _build_generations(ctx, root, wasmtime, chain):
+    stage = root + "/" + _STAGE_SEED
+    hashes = {_STAGE_SEED: _file_hash(ctx, stage)}
+    for output in [_STAGE_A, _STAGE_B, _STAGE_C]:
+        stage = _build_component(ctx, root, wasmtime, chain, stage, _STAGE_PACKAGE, output, _WIDE_HEAP)
+        hashes[output] = _file_hash(ctx, stage)
+    _require(hashes[_STAGE_B] == hashes[_STAGE_C], "Stage 2 did not reach a fixed point")
+    capture(ctx, "cmp", [chain + "/" + _STAGE_B, stage], chain)
+    return stage, hashes
+
+def _release_match(ctx, work, supplied, rebuilt):
+    _require(ctx.std.fs.exists(supplied) and ctx.std.fs.metadata(supplied).size, "Missing or empty release input " + supplied)
+    digest = _file_hash(ctx, rebuilt)
+    _require(_file_hash(ctx, supplied) == digest, "Release mismatch: " + supplied + " differs from " + rebuilt)
+    capture(ctx, "cmp", [supplied, rebuilt], work)
+    return digest
+
+def _test_release_match(ctx, work):
+    supplied, rebuilt = work + "/supplied", work + "/rebuilt"
+    ctx.std.fs.write(rebuilt, "abc")
+    for value in [None, "", "abd", "abcd"]:
+        if value != None:
+            ctx.std.fs.write(supplied, value)
+        error, _ = catch(_release_match, ctx, work, supplied, rebuilt)
+        _require(error != None and supplied in str(error), "Accepted absent or changed release input")
+    ctx.std.fs.copy(rebuilt, supplied)
+    _require(_release_match(ctx, work, supplied, rebuilt) == _file_hash(ctx, rebuilt), "Incorrect release digest")
+
+def _release_builders(ctx):
+    if len(ctx.args.tool_args) != len(_RELEASE_INPUTS):
+        ctx.std.process.exit(2, _RELEASE_USAGE)
+    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
+    wasmtime, bazel = [root_path(cwd, path) for path in ctx.args.tool_args]
+    chain = scratch_dir(ctx, "manuscript-builders-")
+    _, hashes = _build_generations(ctx, root, wasmtime, chain)
+    hashes["wasmtime"] = _file_hash(ctx, wasmtime)
+    for generation, name in _BAZEL_STAGES.items():
+        hashes[name] = _release_match(ctx, chain, bazel + "/" + name, chain + "/" + generation)
+    # Bazel uses B. Compare its actual products with A's and the fixed point's.
+    for name, (package, heap) in _RELEASE_BUILDERS.items():
+        hashes[name] = _file_hash(ctx, bazel + "/" + name)
+        for generation in [_STAGE_A, _STAGE_C]:
+            output = generation + "-" + name
+            rebuilt = _build_component(ctx, root, wasmtime, chain, chain + "/" + generation, package, output, heap)
+            hashes[output] = _release_match(ctx, chain, bazel + "/" + name, rebuilt)
+            _require(hashes[name] == hashes[output], "Changed release input " + name)
+    ctx.std.io.stdout.write(json.encode(hashes) + "\n")
+    return 0
+
+release_builders = task(
+    kind = "release-builders", group = ["manuscript"],
+    summary = "Compare Stage 2, CLI core, executable and port builders with fresh self-hosted builds",
+    implementation = _release_builders, args = {"tool_args": args.trailing_var_args(description = _RELEASE_USAGE)},
+)
 
 def _bootstrap_evidence(ctx):
     if len(ctx.args.tool_args) != len(_BOOTSTRAP_INPUTS):
@@ -24235,33 +24568,14 @@ def _bootstrap_evidence(ctx):
     root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
     wasmtime, cli, lean, candidate, core, wac = [root_path(cwd, value) for value in ctx.args.tool_args]
     chain = scratch_dir(ctx, "manuscript-bootstrap-")
-    stage = root + "/" + _STAGE_SEED
-    hashes = {_STAGE_SEED: _file_hash(ctx, stage)}
-    for name in ["A", "B", "C"]:
-        output = name + ".wasm"
-        capture(ctx, wasmtime, [
-            "run", "--dir", root + "::.", "--dir", chain + "::/out",
-            "--env", _WIDE_HEAP, "--argv0", "stage2", stage, _STAGE_PACKAGE, "/out/" + output, "main",
-        ], chain)
-        stage = chain + "/" + output
-        if not ctx.std.fs.exists(stage):
-            error = stage + ".err.txt"
-            fail("No stage %s: %s" % (name, ctx.std.fs.read_to_string(error) if ctx.std.fs.exists(error) else "missing output"))
-        hashes[output] = _file_hash(ctx, stage)
-    _require(hashes["B.wasm"] == hashes["C.wasm"], "Stage 2 did not reach a fixed point")
-    capture(ctx, "cmp", [chain + "/B.wasm", stage], chain)
+    stage, hashes = _build_generations(ctx, root, wasmtime, chain)
     # Build the extractor with C and compare the uncomposed CLI with the
     # Bazel input. WAC can reorder component imports, so check its output
     # by comparing every extracted file, with both CLI hashes recorded.
-    rebuilt = chain + "/cli_wasm_core.wasm"
+    rebuilt = _build_component(ctx, root, wasmtime, chain, stage, _CLI_PACKAGE, _CLI_CORE, _WIDE_HEAP)
     composed = chain + "/vesper-cli.wasm"
     receipt = root + "/tools/receipt-component/vesper-receipt-checker.wasm"
     foreign_stub = root + "/tools/foreign-denied/vesper-foreign-denied.wasm"
-    capture(ctx, wasmtime, [
-        "run", "--dir", root + "::.", "--dir", chain + "::/out",
-        "--env", _WIDE_HEAP, "--argv0", "stage2", stage, "packages/vesper-cli", "/out/cli_wasm_core.wasm", "main",
-    ], chain)
-    _require(ctx.std.fs.exists(rebuilt), "Fixed-point compiler did not produce the CLI core")
     supplied_hash = _file_hash(ctx, core)
     rebuilt_hash = _file_hash(ctx, rebuilt)
     _require(supplied_hash == rebuilt_hash,
@@ -24270,7 +24584,7 @@ def _bootstrap_evidence(ctx):
     capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "--plug", foreign_stub, "-o", composed], chain)
     inputs = {
         "wasmtime": wasmtime, "wac": wac, "receipt": receipt, "foreign_stub": foreign_stub,
-        "cli_wasm_core.wasm": rebuilt, "recomposed.wasm": composed, "cli.wasm": cli,
+        _CLI_CORE: rebuilt, "recomposed.wasm": composed, "cli.wasm": cli,
     }
     for key, path in inputs.items():
         hashes[key] = _file_hash(ctx, path)
@@ -24317,7 +24631,7 @@ def _bootstrap_evidence(ctx):
                 _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
                 _MODAL_USAGE, _MODAL_GRAPH, _MODAL_QUERIES,
                 _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE, _INTERNER, _MODAL_CALLS,
-                _MODAL_GATE, _MODAL_BUILTINS,
+                _MODAL_GATE, _MODAL_BUILTINS, _MODAL_GHOST, _GENERATED["GhostCorrespondence"].source,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
@@ -24373,9 +24687,9 @@ def _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, generati
     # Grant the compiler only the standalone package and its output directory.
     run = ["run", "--dir", guest + "::."]
     if chain:
-        _check_inputs({"cli.wasm": hashes["cli.wasm"], "C.wasm": hashes["stage2.wasm"], _WAL_SOURCE: hashes[_WAL_SOURCE]}, generations)
+        _check_inputs({"cli.wasm": hashes["cli.wasm"], _STAGE_C: hashes["stage2.wasm"], _WAL_SOURCE: hashes[_WAL_SOURCE]}, generations)
         first = "first.wasm"
-        capture(ctx, wasmtime, run + ["--env", "VESPER_STAGE2_CORE=1", chain + "/A.wasm", "examples/wal", first], work)
+        capture(ctx, wasmtime, run + ["--env", "VESPER_STAGE2_CORE=1", chain + "/" + _STAGE_A, "examples/wal", first], work)
         capture(ctx, "cmp", [guest + "/" + first, candidate], work)
         hashes.update(generations)
     capture(ctx, wasmtime, run + ["--env", "VESPER_STAGE2_CORE=1", stage, "examples/wal", _WAL_CANDIDATE], work)
