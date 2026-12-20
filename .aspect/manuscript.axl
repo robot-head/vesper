@@ -7066,6 +7066,37 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
         Option::Some(slot) => if slot.size != WIDE_BYTES || slot.align_shift != SLOT_ALIGN_SHIFT { return false; },
         Option::None => return false,
     };
+    // Wide spills clear both words before storing the full value.
+    let narrow_start = n32(blocks.raw.f.insts.len());
+    // The product initializer follows the wide store.
+    let wide_end = narrow_start -% 1;
+    if blocks.raw.f.inst(wide_end).cat != Cat::Iconst { return false; }
+    let wide_addr = wide_end -% 6;
+    let wide_ptr = blocks.raw.f.result(wide_addr, 0);
+    if blocks.raw.f.inst(wide_addr).cat != Cat::StackAddr || wide_ptr == invalid()
+        || blocks.raw.f.inst(wide_end -% 5).cat != Cat::Iconst || blocks.raw.f.inst(wide_end -% 5).imm != 0
+        || blocks.raw.f.inst(wide_end -% 4).cat != Cat::Store || blocks.raw.f.inst(wide_end -% 4).offset != 0
+        || blocks.raw.f.inst(wide_end -% 3).cat != Cat::Iconst || blocks.raw.f.inst(wide_end -% 3).imm != 0
+        || blocks.raw.f.inst(wide_end -% 2).cat != Cat::Store || blocks.raw.f.inst(wide_end -% 2).offset != 8
+        || blocks.raw.f.inst(wide_end -% 1).cat != Cat::Store || blocks.raw.f.inst(wide_end -% 1).offset != 0
+        || blocks.raw.f.arg(wide_end -% 4, 1) != wide_ptr || blocks.raw.f.arg(wide_end -% 2, 1) != wide_ptr
+        || blocks.raw.f.arg(wide_end -% 1, 1) != wide_ptr { return false; }
+    // Spill a register explicitly. Its single-word slot must leave the wide address intact.
+    let wide_binding = at32(in graph.addresses.as_slice(), 2);
+    graph.spill(inout blocks, ty_i64(), 0);
+    if !blocks.raw.ok() || blocks.raw.f.slots.len() != 2 || at32(in graph.addresses.as_slice(), 0) == invalid()
+        || at32(in graph.addresses.as_slice(), 2) != wide_binding || n32(blocks.raw.f.insts.len()) != narrow_start +% 4
+        || blocks.raw.f.inst(narrow_start).cat != Cat::StackAddr || blocks.raw.f.inst(narrow_start).ent != 1
+        || blocks.raw.f.inst(narrow_start +% 1).cat != Cat::Iconst || blocks.raw.f.inst(narrow_start +% 1).imm != 0
+        || blocks.raw.f.inst(narrow_start +% 2).cat != Cat::Store || blocks.raw.f.inst(narrow_start +% 2).offset != 0
+        || blocks.raw.f.inst(narrow_start +% 3).cat != Cat::Store || blocks.raw.f.inst(narrow_start +% 3).offset != 0 { return false; }
+    match blocks.raw.f.slots.try_get(1) {
+        Option::Some(slot) => if slot.size != WORD_BYTES || slot.align_shift != SLOT_ALIGN_SHIFT { return false; },
+        Option::None => return false,
+    };
+    blocks.raw.fail("rejected spill slot");
+    let rejected_slot = create_stack_slot(inout blocks, WORD_BYTES, SLOT_ALIGN_SHIFT);
+    if rejected_slot.id != invalid() || blocks.raw.f.slots.len() != 2 { return false; }
     graph.snames.push(10);
     graph.sslots.push(2);
     if graph.lookup(10) != 2 { return false; }
@@ -12397,6 +12428,59 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "$block_Body::spill_0" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_Body::spill_1" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_Body::spill_2" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "clear_step": [
+        _PLAN_EMISSION + "clearWord", _PLAN_EMISSION + "before_end", _RESUME_OPEN + "Spill4",
+        _RESUME_EMITTED + "ty_i64",
+    ],
+    _PLAN_EMISSION + "clear_report": [
+        _PLAN_EMISSION + "clearFuel", _PLAN_EMISSION + "before_end",
+        _RESUME_EMITTED + "$block_Body::spill_4" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_7" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_8" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL, _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "clear_stop": [
+        _RESUME_EMITTED + "$block_Body::spill_4" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_6" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Body::spill_5" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "clear_exact": [
+        _PLAN_EMISSION + "clear_stop", _PLAN_EMISSION + "clear_report",
+        _PLAN_EMISSION + "clearWords", _PLAN_EMISSION + "clearDepth",
+    ],
+    _PLAN_EMISSION + "clear_slot": [
+        _PLAN_EMISSION + "clear_exact", _PLAN_EMISSION + "spillWidth", _PLAN_EMISSION + "clearWords",
+    ],
+    _PLAN_EMISSION + "spill_end": [
+        _RESUME_OPEN + "Spill4", _PLAN_EMISSION + "finishSpill", _PLAN_EMISSION + "bindPointer",
+        _PLAN_EMISSION + "spillAddress", _RESUME_EMITTED + "declare_var",
+    ],
+    _PLAN_EMISSION + "finish_spill_report": [
+        _PLAN_EMISSION + "finishSpillFuel", _PLAN_EMISSION + "bindPointer", _PLAN_EMISSION + "spillAddress",
+        _RESUME_EMITTED + "$block_Body::spill_5" + _ARENA_FUEL,
+        _RESUME_EMITTED + "body_coerce" + _ARENA_FUEL, _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
+        _RESUME_EMITTED + "def_var" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "spill_address_set": [_PLAN_EMISSION + "spillAddress"],
+    _PLAN_EMISSION + "spill_writes": [
+        _PLAN_EMISSION + "clear_slot", _PLAN_EMISSION + "finish_spill_report",
+        _PLAN_EMISSION + "finishSpillFuel", _PLAN_EMISSION + "clearWords",
+    ],
+    _PLAN_EMISSION + "spill_execution": [
+        _PLAN_EMISSION + "spill_start_report", _PLAN_EMISSION + "spill_writes",
+        _PLAN_EMISSION + "planSlot", _PLAN_EMISSION + "spillBudget", _PLAN_EMISSION + "spillWords",
+        _RESUME_EMITTED + "use_var" + _ARENA_FUEL, _RESUME_EMITTED + "ins_stack_addr" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "spill_pointer": [
+        _PLAN_EMISSION + "finishSpillFuel", _PLAN_EMISSION + "savePointer", _PLAN_EMISSION + "bindPointer",
+        _RESUME_EMITTED + "temp" + _ARENA_FUEL, _RESUME_EMITTED + "def_var" + _ARENA_FUEL,
+        _RESUME_EMITTED + "body_coerce" + _ARENA_FUEL, _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "spill_defined": [
+        _TEMPORARY + "temp_stored", _TEMPORARY + "declaration", _PLAN_EMISSION + "spill_address_set",
+        _PLAN_EMISSION + "savePointer", _RESUME_EMITTED + "temp" + _ARENA_FUEL,
     ],
     _PLAN_EMISSION + "graph_binding": [
         _PLAN_EMISSION + "InstalledBinding", _PLAN_EMISSION + "initialize_register", _PLAN_EMISSION + "bind_new",
@@ -17954,6 +18038,7 @@ _DEPENDENCIES = {
         _ARENA + "key_unpack": ["Vesper.key_pair", _ARENA + "index_widen"],
         _ARENA + "solver_arity": ["Vesper.arena_arity", _ARENA + "solverArity"],
         _ARENA + "solver_operands": [
+            _ARENA + "afterUnion", _ARENA + "afterSelection",
             _ARENA + "solver_arity", _ARENA + "graphSearch", _ARENA + "graphWord", "Vesper.key_pair", "Vesper.pop_pending",
         ] + ["Vesper." + key + _ARENA_FUEL for key in [
             _ARENA_SEARCH, "egraph_new", "EGraph::add", "EGraph::union", "EGraph::rebuild", "EGraph::process_unions",
