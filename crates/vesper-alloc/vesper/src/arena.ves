@@ -342,7 +342,7 @@ pub fn virtual_arena_plan_extend(
     additional: u64,
     reserved: u64,
 ) -> VirtualExtendPlan {
-    if handle_index +% 1 != allocs_len {
+    if handle_index == U64_MAX || handle_index +% 1 != allocs_len {
         return VirtualExtendPlan {
             status: VA_EXTEND_NOT_TIP,
             end: 0,
@@ -353,6 +353,14 @@ pub fn virtual_arena_plan_extend(
     if has_mark && mark_allocs > handle_index {
         return VirtualExtendPlan {
             status: VA_EXTEND_PROTECTED,
+            end: 0,
+            new_end: 0,
+            available: 0,
+        };
+    }
+    if len > U64_MAX -% start {
+        return VirtualExtendPlan {
+            status: VA_EXTEND_SIZE_OVERFLOW,
             end: 0,
             new_end: 0,
             available: 0,
@@ -503,8 +511,10 @@ pub fn virtual_chunk_hole_action(
     if len == 0 {
         return HOLE_NOOP;
     }
-    let joins_prev = has_prev && prev_start +% prev_len == start;
-    let joins_next = has_next && start +% len == next_start;
+    let joins_prev = has_prev
+        && prev_len <= U64_MAX -% prev_start
+        && prev_start +% prev_len == start;
+    let joins_next = has_next && len <= U64_MAX -% start && start +% len == next_start;
     if joins_prev && joins_next {
         HOLE_MERGE_BOTH
     } else if joins_prev {
@@ -527,7 +537,7 @@ pub fn virtual_chunk_take_hole(
 ) -> VirtualHoleSplit {
     match virtual_align_offset(base, hole_start, align) {
         Option::Some(at) => {
-            if size > U64_MAX -% at {
+            if size > U64_MAX -% at || hole_len > U64_MAX -% hole_start {
                 return VirtualHoleSplit {
                     fits: false,
                     at: 0,
@@ -654,4 +664,143 @@ pub fn flat_first_vacant_lane(control_lo: u64, control_hi: u64) -> Option[u64] {
         hi_lane = hi_lane +% 1;
     }
     Option::None
+}
+
+// Windows commit granularity in `src/virtual_arena/os.rs` (64 KiB).
+pub const VIRTUAL_COMMIT_STEP: u64 = 65536;
+
+// Bytes per kibibyte in `/proc/self/smaps`.
+const BYTES_PER_KB: u64 = 1024;
+
+/// Guard-page and huge-page-padded mapping dimensions for `os::imp::reserve`.
+pub copy struct VirtualReserveLayout {
+    ok: bool,
+    guard_offset: u64,
+    guard_len: u64,
+    mapping_len: u64,
+    padded_len: u64,
+}
+
+/// Leading and trailing trim lengths to align a huge-page mapping.
+pub copy struct VirtualHugeTrim {
+    ok: bool,
+    head: u64,
+    tail: u64,
+}
+
+/// Rounds `end` up to a multiple of `step` and clamps to `len`.
+pub fn virtual_commit_target(end: u64, len: u64, step: u64) -> Option[u64] {
+    match checked_next_multiple(end, step) {
+        Option::Some(rounded) => Option::Some(if rounded < len { rounded } else { len }),
+        Option::None => Option::None,
+    }
+}
+
+/// Computes the page-aligned start offset for `Reservation::release_tail`,
+/// returning `None` when nothing remains to release.
+pub fn virtual_release_tail_start(from: u64, committed: u64, len: u64) -> Option[u64] {
+    match checked_next_multiple(from, VIRTUAL_PAGE) {
+        Option::Some(rounded) => {
+            let start = if rounded < len { rounded } else { len };
+            if start >= committed {
+                Option::None
+            } else {
+                Option::Some(start)
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// Computes guard-page offset, total mapping length, and optional huge-page
+/// padded length for `os::imp::reserve`.
+pub fn virtual_reserve_layout(
+    len: u64,
+    page_size: u64,
+    huge_hint: bool,
+    guard_page: bool,
+    isize_max: u64,
+) -> VirtualReserveLayout {
+    let fail = VirtualReserveLayout {
+        ok: false,
+        guard_offset: 0,
+        guard_len: 0,
+        mapping_len: 0,
+        padded_len: 0,
+    };
+    let page = if page_size > VIRTUAL_PAGE {
+        page_size
+    } else {
+        VIRTUAL_PAGE
+    };
+    match checked_next_multiple(len, page) {
+        Option::None => fail,
+        Option::Some(guard_offset) => {
+            let guard_len = if guard_page { page } else { 0 };
+            if guard_len > U64_MAX -% guard_offset {
+                fail
+            } else {
+                let mapping_len = guard_offset +% guard_len;
+                let extra = if huge_hint { VIRTUAL_HUGE_PAGE } else { 0 };
+                if mapping_len > isize_max || extra > U64_MAX -% mapping_len {
+                    fail
+                } else {
+                    VirtualReserveLayout {
+                        ok: true,
+                        guard_offset,
+                        guard_len,
+                        mapping_len,
+                        padded_len: mapping_len +% extra,
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Computes head and tail trim sizes to align `raw_addr` up to `VIRTUAL_HUGE_PAGE`.
+pub fn virtual_huge_trim(raw_addr: u64, padded: u64, mapping_len: u64) -> VirtualHugeTrim {
+    let fail = VirtualHugeTrim {
+        ok: false,
+        head: 0,
+        tail: 0,
+    };
+    match next_multiple_pow2(raw_addr, VIRTUAL_HUGE_PAGE) {
+        Option::None => fail,
+        Option::Some(aligned) => {
+            let head = aligned -% raw_addr;
+            if head > padded || mapping_len > padded -% head {
+                fail
+            } else {
+                VirtualHugeTrim {
+                    ok: true,
+                    head,
+                    tail: (padded -% head) -% mapping_len,
+                }
+            }
+        },
+    }
+}
+
+/// True when `[lo, hi)` overlaps `[addr, addr + len)`.
+pub fn smaps_range_overlaps(lo: u64, hi: u64, addr: u64, len: u64) -> bool {
+    if len > U64_MAX -% addr {
+        return false;
+    }
+    let end = addr +% len;
+    lo < end && addr < hi
+}
+
+/// Adds `kb * 1024` bytes to `total_bytes`, returning `None` on overflow.
+pub fn smaps_accumulate_kb(total_bytes: u64, kb: u64) -> Option[u64] {
+    match checked_mul_u64(kb, BYTES_PER_KB) {
+        Option::Some(bytes) if bytes <= U64_MAX -% total_bytes =>
+            Option::Some(total_bytes +% bytes),
+        _ => Option::None,
+    }
+}
+
+/// Computes `cap * elem_size` bytes for `VirtualArena::vec_with_capacity`.
+pub fn virtual_vec_alloc_bytes(cap: u64, elem_size: u64) -> Option[u64] {
+    checked_mul_u64(cap, elem_size)
 }
