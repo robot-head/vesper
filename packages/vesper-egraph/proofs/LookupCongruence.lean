@@ -95,37 +95,6 @@ theorem bump_depth {p u : P} {i : UInt64} (path : ToOperator i p u) :
   | here => unfold afterBump; split <;> rfl
   | next _ _ _ ih => exact ih
 
-theorem first_depth {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix} {x : Ex}
-    (first : FirstOperand p pipe r post x q) : q.depth = p.depth := by
-  unfold FirstOperand at first
-  split at first
-  · obtain ⟨_, _, path, _, _, result, _⟩ := first
-    exact (wrapper_depth result).1.trans (bump_depth path)
-  · exact (wrapper_depth first).1
-
-theorem first_same {p q u : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix}
-    {x y : Ex} {a b : InnerBinary} {ea eb : InnerExpr} (room : CoreRoom p) (agree : Deeper p a b)
-    (one : FirstOperand p pipe {r with recursive := a, expr := ea} post x q)
-    (two : FirstOperand p pipe {r with recursive := b, expr := eb} post y u) :
-    (x,q) = (y,u) := by
-  unfold FirstOperand at one two
-  split at one
-  next unary =>
-    rw [ite_eq_left unary] at two
-    obtain ⟨i, v, path, _, read, result, rfl⟩ := one
-    obtain ⟨j, w, _, _, scan, other, rfl⟩ := two
-    have bump := (Prod.mk.inj (settles_unique _ read scan)).2
-    rw [← bump] at other
-    have same := wrapper_same result other fun fit => by
-      refine agree (bodyState (afterBump i)) ?_ (room_skip path room) unaryPower.toUInt8
-      rw [← bump_depth path]
-      exact body_deeper fit
-    obtain ⟨rfl, rfl⟩ := Prod.mk.inj same
-    rfl
-  next plain =>
-    rw [ite_eq_right plain] at two
-    exact wrapper_same one two (fun _ => rfl)
-
 theorem error_depth {r : InfixInputs} (labels : LabelPass) (skip : Skipping)
     (handler : ErrorHandler r.report r.error) (p : P) (msg : String) :
     (r.error p msg).2.depth = p.depth := by
@@ -137,6 +106,42 @@ theorem error_depth {r : InfixInputs} (labels : LabelPass) (skip : Skipping)
   split
   · exact (halt_depth stopped).1
   · rfl
+
+theorem first_depth {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix} {x : Ex}
+    (labels : LabelPass) (skip : Skipping) (handler : ErrorHandler r.report r.error)
+    (first : FirstOperand p pipe r post x q) : q.depth = p.depth := by
+  unfold FirstOperand at first
+  split at first
+  · obtain ⟨_, _, body, path, _, _, result, rfl, _⟩ := first
+    have depth := (wrapper_depth result).1.trans (bump_depth path)
+    unfold afterWide
+    split
+    · exact (error_depth labels skip handler body wideMessage).trans depth
+    · exact depth
+  · exact (wrapper_depth first).1
+
+theorem first_same {p q u : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix}
+    {x y : Ex} {a b : InnerBinary} {ea eb : InnerExpr} (room : CoreRoom p) (agree : Deeper p a b)
+    (one : FirstOperand p pipe {r with recursive := a, expr := ea} post x q)
+    (two : FirstOperand p pipe {r with recursive := b, expr := eb} post y u) :
+    (x,q) = (y,u) := by
+  unfold FirstOperand at one two
+  split at one
+  next unary =>
+    rw [ite_eq_left unary] at two
+    obtain ⟨i, v, body, path, _, read, result, rfl, rfl⟩ := one
+    obtain ⟨j, w, body', _, _, scan, other, rfl, rfl⟩ := two
+    have bump := (Prod.mk.inj (settles_unique _ read scan)).2
+    rw [← bump] at other ⊢
+    have same := wrapper_same result other fun fit => by
+      refine agree (bodyState (afterBump i)) ?_ (room_skip path room) unaryPower.toUInt8
+      rw [← bump_depth path]
+      exact body_deeper fit
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj same
+    rfl
+  next plain =>
+    rw [ite_eq_right plain] at two
+    exact wrapper_same one two (fun _ => rfl)
 
 theorem record_depth {p q : P} {report : ReportLimit} (e : Ex)
     (halt : Exhausted p depthKind p.max_depth report q) : (recordedDepth p q e).2.depth = p.depth := by
@@ -323,8 +328,8 @@ theorem binary_pair_same {labels labels' : LabelPass} {skip skip' : Skipping} {b
   obtain ⟨rhs, u, first, path⟩ := two
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (first_same room agree start first)
   exact trace_same handler calls (prefix_room calls suffixes room start)
-    (deeper_mono agree (UInt64.le_of_eq (first_depth start).symm))
-    (expr_mono expr (UInt64.le_of_eq (first_depth start).symm)) trace path
+    (deeper_mono agree (UInt64.le_of_eq (first_depth (r := {r with recursive := a, expr := ea}) labels skip handler start).symm))
+    (expr_mono expr (UInt64.le_of_eq (first_depth (r := {r with recursive := a, expr := ea}) labels skip handler start).symm)) trace path
 
 
 theorem binary_same {labels labels' : LabelPass} {skip skip' : Skipping} {base base' : Shifter}
