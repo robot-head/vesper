@@ -115,6 +115,83 @@ fn wit_world_selectors_parse_escaped_identifiers_and_trivia() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn wit_bom_is_consumed_once_at_the_start_of_each_input() {
+    let source = format!("\u{feff}{KV_WIT}");
+    for selector in [
+        "",
+        "\u{feff}%plugin-kv",
+        "\u{feff}vesper:kv/plugin-kv@0.2.0",
+    ] {
+        let expected = generate(&source, (!selector.is_empty()).then_some(selector)).unwrap();
+        compare_port(&source, selector, &expected);
+        assert_exports(&source, selector, KV_GUEST, "");
+    }
+    for prefix in [" \u{feff}", "\u{feff}\u{feff}"] {
+        let input = format!("{prefix}{KV_WIT}");
+        let failure = generate(&input, None).unwrap_err();
+        assert!(matches!(failure, WitGenError::Parse(_)));
+        compare_diagnostic(&input, "", Some(&failure));
+        let selector = format!("{prefix}plugin-kv");
+        let failure = generate(KV_WIT, Some(&selector)).unwrap_err();
+        assert!(matches!(failure, WitGenError::World(_)));
+        compare_diagnostic(KV_WIT, &selector, Some(&failure));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
+    const SOURCE: &str = "package ex:test; world main {}";
+    let forbidden = ('\0'..='\u{1f}')
+        .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+        .chain('\u{7f}'..='\u{9f}')
+        .chain('\u{202a}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}')
+        .chain([
+            '\u{149}', '\u{673}', '\u{f77}', '\u{f79}', '\u{17a3}', '\u{17a4}', '\u{17b4}',
+            '\u{17b5}',
+        ]);
+    for ch in forbidden {
+        let source = format!("{SOURCE} // {ch}");
+        let selector = format!("main /* {ch} */");
+        let error = generate(&source, None).unwrap_err();
+        assert!(matches!(error, WitGenError::Parse(_)), "{ch:?}");
+        compare_diagnostic(&source, "", Some(&error));
+        let error = generate(SOURCE, Some(&selector)).unwrap_err();
+        assert!(matches!(error, WitGenError::World(_)), "{ch:?}");
+        compare_diagnostic(SOURCE, &selector, Some(&error));
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{ch:?}");
+            assert_eq!(emit(SOURCE.as_bytes(), &selector), Err(WIT_WORLD), "{ch:?}");
+        }
+    }
+    let allowed = "/* \t\n\r\u{a0}\u{2029}\u{202f}\u{2065}\u{206a}\u{feff} 🦀 */";
+    let source = format!("{SOURCE} {allowed}");
+    let selector = format!("{allowed} main");
+    compare_port(
+        &source,
+        &selector,
+        &generate(&source, Some(&selector)).unwrap(),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_identifier_limit_counts_the_name_without_its_escape() {
+    const MAX_IDENTIFIER_BYTES: usize = 256;
+    let name = "a".repeat(MAX_IDENTIFIER_BYTES);
+    let source = format!("package ex:test; world %{name} {{}}");
+    compare_port(&source, &name, &generate(&source, Some(&name)).unwrap());
+    let longer = format!("package ex:test; world %{name}a {{}}");
+    assert!(generate(&longer, None).is_ok());
+    assert_eq!(
+        wit_bindings(longer.as_bytes(), "").unwrap_err(),
+        WIT_TOO_LARGE
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_validates_the_package_before_world_selection() {
     for declaration in [
         "world alt { type id = u32; import id: func(); }",
