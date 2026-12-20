@@ -15,6 +15,8 @@ use self::{
     xdp_retire,
     xdp_retire_owner,
     xdp_replay_socket,
+    xdp_rx_pending,
+    xdp_send_frame,
     xdp_close,
     Socket,
     REPLAY_FD,
@@ -29,6 +31,7 @@ use @vesper/warp-xdp-codec::{
     DESCRIPTOR_BYTES,
     LENGTH_OFFSET,
     ring_bytes,
+    write_desc,
     xdp_receive,
     xdp_slot,
     xdp_transmit,
@@ -173,6 +176,49 @@ pub fn send(
 
 // The caller recycles the returned frame base even on a dropped packet
 // (length zero). An empty queue or invalid UMEM address returns NONE.
+// Publishes a prepared Ethernet frame as it is, at the headroom of the chunk
+// at `address`. The datagram codec only builds well-formed frames; this carries
+// the layouts a filter must pass on.
+pub fn send_frame(
+    in ring: XdpRing,
+    layout: Layout,
+    in memory: XdpRing,
+    address: u64,
+    config: UmemConfig,
+    in frame: Slice[u8],
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let size = widen_u64(config.frame_size);
+    let offset = widen_u64(config.headroom);
+    if address >= memory.length
+        || (address & (size -% 1)) != 0
+        || size > memory.length -% address
+        || frame.try_get(0) == Option::None
+        || frame.len() > size -% offset
+    {
+        return false;
+    }
+    let at = match cursor(in ring, layout, DESCRIPTOR_BYTES, true) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let start = address +% offset;
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(DESCRIPTOR_BYTES, 0);
+    if !write_desc(inout bytes.as_slice_mut(), 0, start, wrapping_u32(frame.len()), 0) {
+        return false;
+    }
+    let _ = XdpSys::memcpy(memory.address +% start, in frame);
+    let _ = XdpSys::memcpy(at.slot, in bytes.as_slice());
+    Atomic::store(at.counter, at.next, RELEASE);
+    true
+}
+
+// Whether the kernel has published a receive descriptor that nothing has
+// read yet; reading changes no index.
+pub fn pending(in ring: XdpRing, layout: Layout) -> bool eff [Ffi[Atomic]] {
+    cursor(in ring, layout, DESCRIPTOR_BYTES, false) != Option::None
+}
+
 pub fn receive(
     in ring: XdpRing,
     layout: Layout,
@@ -423,6 +469,88 @@ fn exercise_leases(inout source: Socket, inout target: Socket) -> bool
         && remaining.held == 0
         && remaining.leased == 1
         && !xdp_complete(inout source)
+}
+
+// A prepared frame crosses a replayed queue pair byte for byte and shows as
+// pending until it is read; an empty or oversize frame is refused untouched.
+const RAW_FRAME_BYTES: u64 = 61;
+const RAW_FRAME_STEP: u64 = 7;
+const RAW_FRAME_SEED: u64 = 3;
+const BYTE_MASK: u64 = 255;
+
+fn raw_frame() -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    for i in 0..RAW_FRAME_BYTES {
+        frame.push(wrapping_u8((i *% RAW_FRAME_STEP +% RAW_FRAME_SEED) & BYTE_MASK));
+    }
+    frame
+}
+
+fn exercise_raw_frame(inout source: Socket, inout target: Socket) -> bool
+    eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let frame = raw_frame();
+    let empty = ChunkSeq::new[u8]();
+    let mut oversize = ChunkSeq::new[u8]();
+    oversize.resize(widen_u64(source.config.frame_size) +% 1, 0);
+    if xdp_rx_pending(in target)
+        || xdp_send_frame(inout source, in empty.as_slice())
+        || xdp_send_frame(inout source, in oversize.as_slice())
+        || xdp_counts(in source).tx != 0
+        || !xdp_fill(inout target)
+        || !xdp_send_frame(inout source, in frame.as_slice())
+        || !replay_forward(in source, in target)
+        || !xdp_rx_pending(in target)
+    {
+        return false;
+    }
+    let at = match cursor(in target.rx, target.rx_layout, DESCRIPTOR_BYTES, false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut desc = ChunkSeq::new[u8]();
+    desc.resize(DESCRIPTOR_BYTES, 0);
+    XdpSys::bcopy(at.slot, inout desc.as_slice_mut());
+    let address = desc.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let n = widen_u64(desc.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
+    if n != frame.len() || address >= target.memory.length || n > target.memory.length -% address {
+        return false;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    got.resize(n, 0);
+    XdpSys::bcopy(target.memory.address +% address, inout got.as_slice_mut());
+    let mut remote = ChunkSeq::new[u8]();
+    remote.resize(size(in TEST_LOCAL.as_bytes()), 0);
+    let mut body = ChunkSeq::new[u8]();
+    body.resize(n, 0);
+    // The bytes are not a datagram, so the read drops them and frees the slot.
+    equal(in got.as_slice(), in frame.as_slice())
+        && xdp_complete(inout source)
+        && xdp_read(
+            inout target,
+            in TEST_REMOTE.as_bytes(),
+            inout remote.as_slice_mut(),
+            inout body.as_slice_mut(),
+        ) == 0
+        && !xdp_rx_pending(in target)
+        && xdp_counts(in source).free == widen_u64(source.config.frame_count)
+}
+
+pub fn replay_raw_frame() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let mut source = match xdp_replay_socket() {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut target = match xdp_replay_socket() {
+        Option::Some(s) => s,
+        Option::None => {
+            xdp_close(sink source);
+            return false;
+        },
+    };
+    let ok = exercise_raw_frame(inout source, inout target);
+    xdp_close(sink source);
+    xdp_close(sink target);
+    ok
 }
 
 pub fn replay_leases() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
