@@ -69,6 +69,17 @@ use std::{fmt, marker::PhantomData, rc::Rc};
 
 pub mod alloc;
 pub mod events;
+#[cfg(any(
+    all(test, vesper_port),
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod session;
 
 #[cfg(vesper_port)]
 #[rustfmt::skip]
