@@ -33,7 +33,22 @@ const REOPEN_CHANCE: u32 = 80;
 const EVEN_CHANCE: u32 = 500;
 const LIKELY_CHANCE: u32 = 300;
 const RARE_CHANCE: u32 = 100;
-const CHOICES: u64 = 13;
+const TERM_FIRST: u64 = 0;
+const TERM_LAST: u64 = 1;
+const APPEND_FIRST: u64 = 2;
+const APPEND_LAST: u64 = 4;
+const TRUNCATE_CHOICE: u64 = 5;
+const SYNC_CHOICE: u64 = 6;
+const INSTALL_CHOICE: u64 = 7;
+const PERSIST_FIRST: u64 = 8;
+const PERSIST_LAST: u64 = 9;
+// Choice 10 is the crash that damages a file; it is the fallback arm.
+const STASH_FIRST: u64 = 11;
+const STASH_LAST: u64 = 12;
+const CHOICES: u64 = STASH_LAST + 1;
+const TEAR_KIND: u64 = 0;
+const GARBAGE_KIND: u64 = 1;
+const DAMAGE_KINDS: u64 = 3;
 const GARBAGE_BYTE: u8 = 0xab;
 const MAX_GARBAGE: u64 = 40;
 const SEED_STRIDE: u64 = 7919;
@@ -321,7 +336,7 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
             .collect()
     };
     match rng.range(0, CHOICES - 1) {
-        0 | 1 => {
+        TERM_FIRST..=TERM_LAST => {
             let term = s.term + rng.range(0, 2);
             let vote = if rng.chance(EVEN_CHANCE) {
                 None
@@ -330,10 +345,12 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
             };
             format!("term {term} {}", vote_word(vote))
         }
-        2..=4 => format!("append{}", words(&batch(rng, tail_term.max(s.term)))),
-        5 => format!("truncate {}", rng.range(0, last + 1)),
-        6 => "sync".to_string(),
-        7 => {
+        APPEND_FIRST..=APPEND_LAST => {
+            format!("append{}", words(&batch(rng, tail_term.max(s.term))))
+        }
+        TRUNCATE_CHOICE => format!("truncate {}", rng.range(0, last + 1)),
+        SYNC_CHOICE => "sync".to_string(),
+        INSTALL_CHOICE => {
             let full = s.full_log();
             let at = rng.range(s.snapshot_index, last);
             let image = &full[..at as usize];
@@ -344,7 +361,7 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
             let suffix = &full[at as usize..];
             format!("install {at} {term}{} |{}", words(image), words(suffix))
         }
-        8 | 9 => {
+        PERSIST_FIRST..=PERSIST_LAST => {
             let name = if rng.chance(EVEN_CHANCE) {
                 "persist"
             } else {
@@ -379,7 +396,7 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
                 words(&target.log)
             )
         }
-        11 | 12 => {
+        STASH_FIRST..=STASH_LAST => {
             // What a crash between two writes of one operation leaves: the
             // file as it was before, put back later.
             let name = FILES[rng.range(0, FILES.len() as u64 - 1) as usize];
@@ -394,9 +411,9 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
             // A crash, then a reopening.
             let name = FILES[rng.range(0, FILES.len() as u64 - 1) as usize];
             let len = std::fs::metadata(run.file(name)).map_or(0, |m| m.len());
-            match rng.range(0, 2) {
-                0 => format!("tear {name} {}", rng.range(0, len)),
-                1 => format!("garbage {name} {}", rng.range(1, MAX_GARBAGE)),
+            match rng.range(0, DAMAGE_KINDS - 1) {
+                TEAR_KIND => format!("tear {name} {}", rng.range(0, len)),
+                GARBAGE_KIND => format!("garbage {name} {}", rng.range(1, MAX_GARBAGE)),
                 _ => format!(
                     "corrupt {name} {} {}",
                     rng.range(0, len.max(1) - 1),
@@ -424,6 +441,11 @@ fn generate(seed: u64, dir: &Path) -> (String, String) {
 
 #[test]
 fn vesper_log_matches_the_rust_log_on_scripts() {
+    // The probe's system bindings are the Linux ones.
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: the probe binds Linux system calls");
+        return;
+    }
     let compiler = match compiler() {
         Ok(path) => path,
         Err(why) => {
