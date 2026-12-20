@@ -546,7 +546,7 @@ across clones. It holds the validated region table and PVH memory map.
 Clones have independent RAM. Vesper resolves each whole guest access
 before copying or clearing any bytes and decodes little-endian words
 directly from RAM. Reads, writes and zero fills cannot cross regions,
-even if adjacent. The VM generation device lends the resolved
+even if adjacent. By default the VM generation device lends the resolved
 range to Vesper. Its owned `VmGenIdState` keeps the current identifier,
 all published epoch and authority pairs, and the notification state.
 Increasing epochs append to the history. An out-of-order publication
