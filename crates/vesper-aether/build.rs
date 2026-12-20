@@ -56,11 +56,10 @@ fn main() {
         ("aarch64", "macos") => Some("aarch64-macos"),
         _ => None,
     };
-    // Rust remains the default host. Only the explicit Linux x86-64
-    // Vesper port + KVM or userfaultfd needs the Linux syscall bindings.
-    if cfg!(all(
-        feature = "vesper-port",
-        any(feature = "kvm", feature = "uffd")
+    // Linux x86-64 userfaultfd uses the Vesper host ABI. KVM remains opt-in.
+    if cfg!(any(
+        feature = "uffd",
+        all(feature = "kvm", feature = "vesper-port")
     )) && arch == "x86_64"
         && os == "linux"
     {

@@ -290,7 +290,7 @@ of 4 KiB, or 2 MiB for huge pages, up to 1 GiB. The caller owns the
 descriptor on success. After filling the file and removing writable
 shared mappings, call `snapshot_seal(fd)` to apply and verify the four
 seals, or `snapshot_seals(fd)` to query them. Errors identify the
-operation and errno. The `vesper-port,uffd` adapter uses these calls
+operation and errno. The Linux x86-64 `uffd` adapter uses these calls
 for `SealedMemfd`, with Rust retaining the page source.
 
 For an immutable resident source, `SealedMemfd::from_source` calls
@@ -406,7 +406,7 @@ The host returns `PvhBootError::RestoreUnavailable` if the required fault
 mode or huge-page allocation is unavailable. The single-threaded
 [runner](../kvm/README.md) retains its fork-based helper.
 
-Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
+On Linux x86-64, selecting `uffd` routes `host::probe_userfaultfd`,
 `host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
 Vesper. This path works without the `kvm` feature. Rust adopts the
 registered mapping and userfaultfd on success. On drop, it calls
@@ -480,7 +480,7 @@ the final count and races for the last, possibly empty batch.
 The synchronous batch API also serves as the oracle for synthetic
 event and simultaneous-stop tests.
 
-For `vesper-port,uffd`, `MinorRegion` and resident `LazyRegion` sources
+With `uffd` on Linux x86-64, `MinorRegion` and resident `LazyRegion` sources
 start a [Vesper reader thread](src/reader.ves) with `start_reader`.
 Pass live userfaultfd and eventfd descriptors, both nonblocking.
 MINOR takes a null table and a count of zero. For MISSING, pass a
@@ -592,8 +592,9 @@ Run the ABI tests with a configured port compiler.
 
 ```
 cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
-cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib linux_host::uffd
-VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
+cargo +1.100.0 test -p vesper-aether --features uffd --lib linux_host::uffd
+VESPER_REQUIRE_UFFD=1 aspect ci flip-gate -- aether-uffd --portable
+VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features uffd --test uffd --test shared_memfd --test huge_memfd -- --show-output
 ```
 
 On Linux x86-64, the Bazel `:host_port_tests` suite builds the shipped
@@ -778,4 +779,8 @@ orchestration, VMM thread setup and seccomp installation involve Rust.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
-Linux host, and the default crate does not link the host ABI.
+Linux host. The separate `aether-uffd` gate exercises fault routing, COPY
+staging and atomic page access. Run the [standalone recording comparison](../kvm/README.md)
+with `VESPER_AETHER_KVM` pointing to the built runner. Set
+`VESPER_REQUIRE_HUGEPAGES=1` to require actual 2 MiB backing. Without
+reserved huge pages, only the fallback and failure paths can run.
