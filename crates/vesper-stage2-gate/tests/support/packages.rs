@@ -1002,6 +1002,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
     ),
     (
+        "vesper-aura",
+        "@vesper/aura, Aura's keyed view reconciler, patch planner, retained recording backend and simulated focus and WCAG audit (manuscript 40.3), built under Stage 2 as a dependency of the native Aura backends; its Rust tests are replayed from tests/goldens/aura (the Rust crate retired)",
+    ),
+    (
+        "vesper-aura-gtk",
+        "@vesper/aura-gtk, Aura's GTK 4 backend over .vsys bindings to GTK, GLib, GObject, GIO and libc (manuscript 40.3): needs GTK 4, Xvfb and a D-Bus session, so its checks are the probe in packages/vesper-aura-gtk/probe (`aspect ci test-gtk-aura`) in the Aura GTK 4 workflow",
+    ),
+    (
         "vesper-aura-swiftui",
         "@vesper/aura-swiftui, Aura's macOS SwiftUI backend over the `AuraSwiftHost` vsys (manuscript 40.3): needs the Swift host, so its checks are the native probe in packages/vesper-aura-swiftui/probe on the macOS runners",
     ),

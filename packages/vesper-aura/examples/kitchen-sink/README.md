@@ -5,7 +5,7 @@ The demo runs in a native WinUI 3 window. It requires Windows x64 and the Window
 From the repository root, build and launch it in PowerShell.
 
 ```powershell
-vesper build crates/vesper-aura/vesper/examples/kitchen-sink -o aura-kitchen-sink.exe
+vesper build packages/vesper-aura/examples/kitchen-sink -o aura-kitchen-sink.exe
 Start-Process .\aura-kitchen-sink.exe -Wait
 ```
 
