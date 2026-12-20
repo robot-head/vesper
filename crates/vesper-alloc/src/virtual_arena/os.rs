@@ -192,11 +192,12 @@ impl Drop for Reservation {
 /// Sums `AnonHugePages` over the smaps entries that overlap `[addr, addr+len)`.
 #[cfg(all(target_os = "linux", not(miri)))]
 fn smaps_anon_huge(addr: usize, len: usize) -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/self/smaps").ok()?;
-    smaps_anon_huge_from_str(&text, addr, len)
+    let bytes = vesper_vm_sys::read_proc_self_smaps().ok()?;
+    crate::port_binding::smaps_anon_huge_bytes(&bytes, addr as u64, len as u64)
+        .map(|total| total as usize)
 }
 
-#[cfg(any(test, all(target_os = "linux", not(miri))))]
+#[cfg(test)]
 fn smaps_anon_huge_from_str(text: &str, addr: usize, len: usize) -> Option<usize> {
     crate::port_binding::smaps_anon_huge_bytes(text.as_bytes(), addr as u64, len as u64)
         .map(|total| total as usize)
@@ -236,31 +237,20 @@ mod imp {
     use std::ptr::NonNull;
 
     fn page_size() -> usize {
-        // SAFETY: sysconf has no preconditions.
-        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if n <= 0 { VIRTUAL_PAGE } else { n as usize }
+        let page = vesper_vm_sys::page_size();
+        if page.bytes == 0 {
+            VIRTUAL_PAGE
+        } else {
+            page.bytes
+        }
     }
 
     fn map(len: usize) -> Option<NonNull<u8>> {
-        #[cfg(target_os = "linux")]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        #[cfg(not(target_os = "linux"))]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-        // SAFETY: anonymous private mapping at a kernel-chosen address.
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                flags,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
+        let res = vesper_vm_sys::mmap_anon_rw(len);
+        if res.errno != vesper_vm_sys::ZERO_ERRNO || res.addr == 0 {
             None
         } else {
-            NonNull::new(p.cast())
+            NonNull::new(res.addr as *mut u8)
         }
     }
 
@@ -304,7 +294,7 @@ mod imp {
             );
             if !trim.ok {
                 // SAFETY: unmapping the mapping we just created.
-                unsafe { libc::munmap(raw.as_ptr().cast(), padded) };
+                unsafe { vesper_vm_sys::munmap(raw.as_ptr().addr(), padded) };
                 return Err(VirtualArenaError::SizeOverflow);
             }
             let head = trim.head as usize;
@@ -313,10 +303,10 @@ mod imp {
             // nothing refers to them.
             unsafe {
                 if head > 0 {
-                    libc::munmap(raw.as_ptr().cast(), head);
+                    vesper_vm_sys::munmap(raw.as_ptr().addr(), head);
                 }
                 if tail > 0 {
-                    libc::munmap(raw.as_ptr().add(head + mapping_len).cast(), tail);
+                    vesper_vm_sys::munmap(raw.as_ptr().add(head + mapping_len).addr(), tail);
                 }
             }
             // SAFETY: `head < padded`, so the pointer stays inside the mapping.
@@ -324,12 +314,12 @@ mod imp {
             #[cfg(target_os = "linux")]
             let huge = {
                 // SAFETY: advisory call over the usable prefix of our own mapping.
-                let rc = unsafe { libc::madvise(base.as_ptr().cast(), len, libc::MADV_HUGEPAGE) };
-                if rc == 0 {
+                let status = unsafe { vesper_vm_sys::madvise_hugepage(base.as_ptr().addr(), len) };
+                if status.code == vesper_vm_sys::STATUS_OK {
                     HugePageStatus::Advised
                 } else {
                     HugePageStatus::Refused {
-                        errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                        errno: status.errno,
                     }
                 }
             };
@@ -341,16 +331,12 @@ mod imp {
         if guard_page {
             // SAFETY: `[guard_offset, guard_offset + guard_len)` is the
             // host-page-aligned trailing page inside our owned mapping.
-            let rc = unsafe {
-                libc::mprotect(
-                    base.as_ptr().add(guard_offset).cast(),
-                    guard_len,
-                    libc::PROT_NONE,
-                )
+            let status = unsafe {
+                vesper_vm_sys::mprotect_none(base.as_ptr().add(guard_offset).addr(), guard_len)
             };
-            if rc != 0 {
+            if status.code != vesper_vm_sys::STATUS_OK {
                 // SAFETY: unmapping the mapping we just created.
-                unsafe { libc::munmap(base.as_ptr().cast(), mapping_len) };
+                unsafe { vesper_vm_sys::munmap(base.as_ptr().addr(), mapping_len) };
                 return Err(VirtualArenaError::ReserveFailed);
             }
         }
@@ -368,25 +354,25 @@ mod imp {
     /// `[start, end)` lies in our mapping with no live borrows.
     pub unsafe fn release(base: NonNull<u8>, start: usize, end: usize) {
         // SAFETY: caller contract.
-        let ptr = unsafe { base.as_ptr().add(start) };
+        let addr = unsafe { base.as_ptr().add(start) }.addr();
         let len = end - start;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // SAFETY: caller contract; madvise does not unmap.
-            let rc = unsafe { libc::madvise(ptr.cast(), len, libc::MADV_FREE) };
-            if rc == 0 {
+            let status = unsafe { vesper_vm_sys::madvise_free(addr, len) };
+            if status.code == vesper_vm_sys::STATUS_OK {
                 return;
             }
         }
         // SAFETY: caller contract.
-        unsafe { libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED) };
+        unsafe { vesper_vm_sys::madvise_dontneed(addr, len) };
     }
 
     /// # Safety
     /// `base`/`len` are exactly a range returned by `reserve`.
     pub unsafe fn unreserve(base: NonNull<u8>, len: usize, _kind: VirtualBackingKind) {
         // SAFETY: caller contract.
-        unsafe { libc::munmap(base.as_ptr().cast(), len) };
+        unsafe { vesper_vm_sys::munmap(base.as_ptr().addr(), len) };
     }
 }
 
@@ -395,32 +381,11 @@ mod imp {
     use super::{
         HUGE_PAGE, HugePageStatus, Reserved, VIRTUAL_PAGE, VirtualArenaError, VirtualBackingKind,
     };
-    use std::ffi::c_void;
     use std::ptr::NonNull;
-
-    const MEM_COMMIT: u32 = 0x1000;
-    const MEM_RESERVE: u32 = 0x2000;
-    const MEM_DECOMMIT: u32 = 0x4000;
-    const MEM_RELEASE: u32 = 0x8000;
-    const PAGE_NOACCESS: u32 = 0x01;
-    const PAGE_READWRITE: u32 = 0x04;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn VirtualAlloc(
-            address: *mut c_void,
-            size: usize,
-            allocation_type: u32,
-            protect: u32,
-        ) -> *mut c_void;
-        fn VirtualProtect(
-            address: *mut c_void,
-            size: usize,
-            new_protect: u32,
-            old_protect: *mut u32,
-        ) -> i32;
-        fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
-    }
+    use vesper_vm_sys::{
+        PAGE_NOACCESS, PAGE_READWRITE, STATUS_OK, ZERO_ERRNO, virtual_commit, virtual_decommit,
+        virtual_protect, virtual_release, virtual_reserve,
+    };
 
     pub fn reserve(
         len: usize,
@@ -438,17 +403,12 @@ mod imp {
             return Err(VirtualArenaError::SizeOverflow);
         }
         let mapping_len = layout.padded_len as usize;
-        // SAFETY: reserves fresh address space at a system-chosen address.
-        let p = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                mapping_len,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-            )
-        };
+        let res = virtual_reserve(mapping_len);
+        if res.errno != ZERO_ERRNO || res.addr == 0 {
+            return Err(VirtualArenaError::ReserveFailed);
+        }
         let allocation_base =
-            NonNull::new(p.cast::<u8>()).ok_or(VirtualArenaError::ReserveFailed)?;
+            NonNull::new(res.addr as *mut u8).ok_or(VirtualArenaError::ReserveFailed)?;
         let p = if huge_hint {
             let offset = allocation_base.as_ptr().align_offset(HUGE_PAGE);
             // SAFETY: u8 stride, power-of-two alignment and HUGE_PAGE slack.
@@ -460,18 +420,17 @@ mod imp {
             // SAFETY: `[len, len + VIRTUAL_PAGE)` is the trailing guard page
             // inside our owned reservation. Commit and explicitly mark it
             // `PAGE_NOACCESS` via `VirtualProtect` so out-of-bounds writes trap.
-            let guard_ptr = unsafe { p.as_ptr().add(len).cast::<c_void>() };
-            let committed =
-                unsafe { VirtualAlloc(guard_ptr, VIRTUAL_PAGE, MEM_COMMIT, PAGE_NOACCESS) };
-            let mut old_protect: u32 = 0;
-            let protected = if !committed.is_null() {
-                unsafe { VirtualProtect(guard_ptr, VIRTUAL_PAGE, PAGE_NOACCESS, &mut old_protect) }
+            let guard_addr = unsafe { p.as_ptr().add(len) }.addr();
+            let committed = unsafe { virtual_commit(guard_addr, VIRTUAL_PAGE, PAGE_NOACCESS) };
+            let protected_ok = if committed.errno == ZERO_ERRNO && committed.addr != 0 {
+                unsafe { virtual_protect(guard_addr, VIRTUAL_PAGE, PAGE_NOACCESS) }.code
+                    == STATUS_OK
             } else {
-                0
+                false
             };
-            if committed.is_null() || protected == 0 {
+            if !protected_ok {
                 // SAFETY: releasing the reservation we just created.
-                unsafe { VirtualFree(allocation_base.as_ptr().cast(), 0, MEM_RELEASE) };
+                unsafe { virtual_release(allocation_base.as_ptr().addr()) };
                 return Err(VirtualArenaError::ReserveFailed);
             }
         }
@@ -496,64 +455,43 @@ mod imp {
     /// `[start, end)` lies inside the reservation at `base`.
     pub unsafe fn commit(base: NonNull<u8>, start: usize, end: usize) -> bool {
         // SAFETY: caller contract.
-        let ptr = unsafe { base.as_ptr().add(start) };
+        let addr = unsafe { base.as_ptr().add(start) }.addr();
         // SAFETY: commits pages of our own reservation.
-        let p = unsafe { VirtualAlloc(ptr.cast(), end - start, MEM_COMMIT, PAGE_READWRITE) };
-        !p.is_null()
+        let res = unsafe { virtual_commit(addr, end - start, PAGE_READWRITE) };
+        res.errno == ZERO_ERRNO && res.addr != 0
     }
 
     /// # Safety
     /// `[start, end)` lies inside the committed reservation, no live borrows.
     pub unsafe fn release(base: NonNull<u8>, start: usize, end: usize) {
         // SAFETY: caller contract.
-        let ptr = unsafe { base.as_ptr().add(start) };
+        let addr = unsafe { base.as_ptr().add(start) }.addr();
         // SAFETY: decommits pages of our own reservation.
-        unsafe { VirtualFree(ptr.cast(), end - start, MEM_DECOMMIT) };
+        unsafe { virtual_decommit(addr, end - start) };
     }
 
     /// # Safety
     /// `base` is exactly a reservation from `reserve`.
     pub unsafe fn unreserve(base: NonNull<u8>, _len: usize, _kind: VirtualBackingKind) {
-        // SAFETY: caller contract; MEM_RELEASE requires size 0.
-        unsafe { VirtualFree(base.as_ptr().cast(), 0, MEM_RELEASE) };
+        // SAFETY: caller contract.
+        unsafe { virtual_release(base.as_ptr().addr()) };
     }
 
     #[cfg(test)]
     mod tests {
         use super::super::{COMMIT_STEP, Reservation};
         use super::*;
+        use vesper_vm_sys::{MEM_COMMIT, MEM_FREE, MEM_RESERVE, MemoryBasicInfo, virtual_query};
 
-        const MEM_FREE: u32 = 0x10000;
-
-        // The Win32 MEMORY_BASIC_INFORMATION layout. The partition field
-        // is present on 64-bit Windows only.
-        #[repr(C)]
-        #[derive(Default)]
-        struct MemoryInfo {
-            base: usize,
-            allocation_base: usize,
-            allocation_protect: u32,
-            #[cfg(target_pointer_width = "64")]
-            partition_id: u16,
-            region_size: usize,
-            state: u32,
-            protect: u32,
-            kind: u32,
-        }
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualQuery(address: *const c_void, info: *mut MemoryInfo, len: usize) -> usize;
-        }
-
-        fn query(address: usize) -> MemoryInfo {
-            let mut info = MemoryInfo::default();
-            let size = size_of::<MemoryInfo>();
-            // SAFETY: VirtualQuery inspects the mapping without reading
-            // the target memory, including for free and inaccessible pages.
-            let written = unsafe { VirtualQuery(address as *const c_void, &mut info, size) };
-            assert_eq!(written, size, "{}", std::io::Error::last_os_error());
-            info
+        fn query(address: usize) -> MemoryBasicInfo {
+            let res = virtual_query(address);
+            assert_eq!(
+                res.bytes_written,
+                size_of::<MemoryBasicInfo>(),
+                "{}",
+                std::io::Error::from_raw_os_error(res.errno)
+            );
+            res.info
         }
 
         #[test]
