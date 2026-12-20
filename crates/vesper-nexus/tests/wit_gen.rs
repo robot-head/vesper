@@ -442,6 +442,46 @@ fn wit_trailing_tuple_commas_preserve_arity_and_nested_bindings() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_named_interface_paths_resolve_before_world_selection() {
+    let source = "package foo:foo;
+        interface store { read: func(); }
+        world multi-import { import primary: store; import backup: store; }
+        world multi-export { export primary: store; export backup: store; }
+        world mixed { import store; import cache: store; }
+        world qualified { import local: pkg:dep/store@1.0.0; }
+        world valid { import store; }
+        package pkg:dep@1.0.0 { interface store { read: func(); } }";
+    for world in [
+        "",
+        "multi-import",
+        "multi-export",
+        "mixed",
+        "qualified",
+        "valid",
+    ] {
+        let result = generate(source, (!world.is_empty()).then_some(world));
+        match world {
+            "" => assert!(matches!(result, Err(WitGenError::World(_)))),
+            "valid" => compare_port(source, world, result.as_ref().unwrap()),
+            _ => assert!(
+                matches!(result, Err(WitGenError::Unsupported { .. })),
+                "{result:?}"
+            ),
+        }
+        compare_diagnostic(source, world, result.as_ref().err());
+    }
+    for target in ["unknown", "valid", "pkg:dep/missing"] {
+        let source = format!(
+            "package foo:foo; world invalid {{ import local: {target}; }} world valid {{}}"
+        );
+        let error = generate(&source, Some("valid")).unwrap_err();
+        assert!(matches!(error, WitGenError::Parse(_)));
+        compare_diagnostic(&source, "valid", Some(&error));
+    }
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
