@@ -7,7 +7,7 @@ An open item requires additional implementation or proof. A recheck requires ind
 | Gap | Status | Evidence and outstanding requirement |
 | --- | --- | --- |
 | 1 | Open | Method lookup and signature selection use the supplied receiver name and arena rows. Connect aggregate and inherited restrictions to parser output, scope operations, receiver inference and every crossing. |
-| 2 | Open | Relate disjoint path lenses and joined loans to machine bounds and byte offsets on every path. |
+| 2 | Open | Nested slice checks and guarded Wasm requests share a byte coverage predicate. The join proof covers recorded origins when the direct prefix test uses the translated ranges. Derive every source loan, branch origin and prefix binding, and connect field lenses and joined loans to layout and machine bounds on all paths and targets. |
 | 3 | Open | Derive scoped access coverage and independence through layout, lowering and scheduling on every backend. |
 | 4 | Open | Extend handler and CPS correspondence to arbitrary captures, state and scheduler cancellation. |
 | 5 | Open | Verify target allocation, evidence spills, aliases and unwind paths against the actual switch images. |
