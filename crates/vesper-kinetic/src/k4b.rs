@@ -6,7 +6,7 @@ use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES, Rng};
 use crate::port::{self, RigidFailure};
 use crate::rigid::{
     ColliderShape, GroundPlane, JointDrive, JointKind, RigidBody, RigidCollider, RigidConfig,
-    RigidError, RigidJoint, RigidMaterial, RigidWorld,
+    RigidError, RigidJoint, RigidMaterial, RigidWorld, SleepConfig,
 };
 
 type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
@@ -229,6 +229,18 @@ fn assert_same(rust: &RigidWorld, vesper: &Vr, why: &str) {
         "{why}: angular momentum"
     );
     assert_joints(rust, vesper, why);
+    assert_eq!(
+        port::rigid_world_sleeping_count(vesper),
+        rust.sleeping_count() as u64,
+        "{why}: sleeping"
+    );
+    for i in 0..rust.len() {
+        assert_eq!(
+            port::rigid_world_is_asleep(vesper, i as u64),
+            rust.is_asleep(i),
+            "{why}: body {i} asleep"
+        );
+    }
     let want = rust.hash();
     let (sha, b3) = vesper_hashes(vesper);
     assert_eq!(sha, want.sha256, "{why}: sha256");
@@ -510,33 +522,44 @@ fn run_both(
     ticks: usize,
     why: &str,
 ) -> (RigidWorld, Option<RigidError>) {
+    let failed = run_both_in(&mut rust, &mut vesper, ticks, why);
+    (rust, failed)
+}
+
+/// `run_both` on worlds the caller keeps.
+fn run_both_in(
+    rust: &mut RigidWorld,
+    vesper: &mut Vr,
+    ticks: usize,
+    why: &str,
+) -> Option<RigidError> {
     for t in 0..ticks {
         let r = rust.step();
-        let v = port::rigid_world_step(&mut vesper);
+        let v = port::rigid_world_step(vesper);
         let label = format!("{why} tick {t}");
         match (r, v) {
             (Ok(_), Ok(())) => {}
             (Err(r), Err(v)) => {
                 assert_eq!(r, tick_error(v), "{label}: error");
-                assert_same(&rust, &vesper, &label);
-                return (rust, Some(r));
+                assert_same(rust, vesper, &label);
+                return Some(r);
             }
             (r, v) => panic!("{label}: results differ: {r:?} vs {v:?}"),
         }
         assert_eq!(
-            port::rigid_world_manifold_count(&vesper),
+            port::rigid_world_manifold_count(vesper),
             rust.manifolds().len() as u64,
             "{label}: manifolds"
         );
         assert_eq!(
-            port::rigid_world_layer_count(&vesper),
+            port::rigid_world_layer_count(vesper),
             rust.last_layer_count() as u64,
             "{label}: layers"
         );
-        assert_manifolds(&rust, &vesper, &label);
-        assert_same(&rust, &vesper, &label);
+        assert_manifolds(rust, vesper, &label);
+        assert_same(rust, vesper, &label);
     }
-    (rust, None)
+    None
 }
 
 #[test]
@@ -1229,5 +1252,246 @@ fn connected_bodies_do_not_collide_unless_asked() {
         );
         assert_eq!(failed, None);
         assert_eq!(!rust.manifolds().is_empty(), collide_connected);
+    }
+}
+
+/// The reason code of `set_sleeping`'s refusal (rigid_world.ves
+/// `CONFIG_SLEEP`) and its Rust text.
+const CONFIG_SLEEP: u8 = 9;
+const SLEEP_REASON: &str = "sleep thresholds must be finite and >= 0, ticks >= 1";
+/// Ticks of the sleeping scenes, and the quiet ticks an island needs.
+const SLEEP_SCENE_TICKS: usize = 90;
+const SLEEP_AFTER: u32 = 6;
+
+fn sleep_both(rust: &mut RigidWorld, vesper: &mut Vr, config: Option<SleepConfig>) {
+    let r = rust.set_sleeping(config);
+    let c = config.unwrap_or_default();
+    let v = port::rigid_world_set_sleeping(
+        vesper,
+        config.is_some(),
+        c.linear_threshold.to_bits(),
+        c.angular_threshold.to_bits(),
+        c.ticks,
+    );
+    match (r, v) {
+        (Ok(()), Ok(())) => {}
+        (Err(r), Err(RigidFailure::InvalidConfig(CONFIG_SLEEP))) => {
+            assert_eq!(r, RigidError::InvalidConfig(SLEEP_REASON));
+        }
+        (r, v) => panic!("set_sleeping: {r:?} vs {v:?}"),
+    }
+}
+
+fn settle(ticks: u32) -> SleepConfig {
+    SleepConfig {
+        linear_threshold: 0.5,
+        angular_threshold: 0.5,
+        ticks,
+    }
+}
+
+#[test]
+fn sleeping_worlds_step_identically() {
+    let mut slept = 0;
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let bodies = scene(&mut rng, 5 + (seed as usize % 7));
+        let config = RigidConfig {
+            substeps: 1 + rng.below(4) as u32,
+            ..base_config()
+        };
+        let (mut rust, mut vesper) = construct(config, &bodies, &colliders()).unwrap();
+        sleep_both(
+            &mut rust,
+            &mut vesper,
+            Some(settle(1 + (seed as u32 % 3) * SLEEP_AFTER)),
+        );
+        let (rust, failed) = run_both(rust, vesper, SLEEP_SCENE_TICKS, &format!("sleep {seed}"));
+        assert_eq!(failed, None, "sleep {seed}");
+        slept += rust.sleeping_count();
+    }
+    assert!(slept > 0, "some body must fall asleep");
+}
+
+#[test]
+fn sleeping_piles_wake_identically() {
+    // A column rests until it sleeps; a velocity change then wakes one body
+    // and its island wakes with it.
+    let bodies: Vec<RigidBody> = (0..STACK_BODIES)
+        .map(|i| {
+            let mut b = RigidBody::new(
+                [0.0, 0.5 + 0.95 * i as f32, 0.0],
+                1.0,
+                [1.0, 1.0, 1.0],
+                (i % 2) as u32,
+            );
+            b.layer_mask = 1;
+            b
+        })
+        .collect();
+    let (mut again, mut vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+    sleep_both(&mut again, &mut vesper, Some(settle(SLEEP_AFTER)));
+    assert_eq!(
+        run_both_in(&mut again, &mut vesper, SLEEP_SCENE_TICKS, "settle"),
+        None
+    );
+    let asleep = again.sleeping_count();
+    assert!(asleep > 0, "the column must sleep");
+    again.wake(0);
+    port::rigid_world_wake(&mut vesper, 0);
+    assert_same(&again, &vesper, "after the wake");
+    let kick = [0.0f32, 3.0, 0.0, 0.0, 0.0, 0.0];
+    let words: Vec<u32> = kick.iter().map(|x| x.to_bits()).collect();
+    again
+        .apply_velocity_change(STACK_BODIES - 1, [0.0, 3.0, 0.0], [0.0; 3])
+        .unwrap();
+    port::rigid_world_apply_velocity_change(&mut vesper, (STACK_BODIES - 1) as u64, &words)
+        .unwrap();
+    assert_same(&again, &vesper, "after the kick");
+    assert_eq!(
+        run_both_in(&mut again, &mut vesper, 1, "the tick after the kick"),
+        None
+    );
+    assert!(
+        again.sleeping_count() < asleep,
+        "the kick must wake an island"
+    );
+    let (_, failed) = run_both(again, vesper, SLEEP_SCENE_TICKS, "after the kick");
+    assert_eq!(failed, None);
+}
+
+#[test]
+fn sleeping_joints_and_configuration_agree() {
+    for seed in 0..SEEDS {
+        let (mut rust, mut vesper) = chain_worlds(seed);
+        sleep_both(&mut rust, &mut vesper, Some(settle(SLEEP_AFTER)));
+        let (_, failed) = run_both(
+            rust,
+            vesper,
+            SLEEP_SCENE_TICKS,
+            &format!("sleeping chain {seed}"),
+        );
+        assert_eq!(failed, None);
+    }
+    let (mut rust, mut vesper) = chain_worlds(2);
+    for config in [
+        SleepConfig {
+            linear_threshold: -1.0,
+            ..settle(1)
+        },
+        SleepConfig {
+            angular_threshold: f32::NAN,
+            ..settle(1)
+        },
+        SleepConfig {
+            linear_threshold: f32::INFINITY,
+            ..settle(1)
+        },
+        settle(0),
+    ] {
+        sleep_both(&mut rust, &mut vesper, Some(config));
+        assert_same(&rust, &vesper, "refused sleep configuration");
+    }
+    // Turning sleeping on and off again wakes everything and keeps the hash.
+    sleep_both(&mut rust, &mut vesper, Some(settle(1)));
+    assert_same(&rust, &vesper, "sleep on");
+    sleep_both(&mut rust, &mut vesper, None);
+    assert_same(&rust, &vesper, "sleep off");
+    // Waking past the last body changes nothing.
+    rust.wake(CHAIN_BODIES);
+    port::rigid_world_wake(&mut vesper, CHAIN_BODIES as u64);
+    assert_same(&rust, &vesper, "wake past the end");
+}
+
+/// Speed and spin below which nothing moves: every body is quiet at once.
+const ALWAYS_QUIET: f32 = 50.0;
+const QUICK_SLEEP_TICKS: usize = 12;
+
+fn quiet(ticks: u32) -> SleepConfig {
+    SleepConfig {
+        linear_threshold: ALWAYS_QUIET,
+        angular_threshold: ALWAYS_QUIET,
+        ticks,
+    }
+}
+
+#[test]
+fn woken_islands_fall_asleep_again_identically() {
+    // With one quiet tick enough, an island woken by a kick sleeps again in
+    // the same step, and only the bodies that were still asleep lose their
+    // velocity.
+    let bodies: Vec<RigidBody> = (0..STACK_BODIES)
+        .map(|i| {
+            let mut b = RigidBody::new(
+                [0.0, 0.5 + 0.95 * i as f32, 0.0],
+                1.0,
+                [1.0, 1.0, 1.0],
+                (i % 2) as u32,
+            );
+            b.layer_mask = 1;
+            b
+        })
+        .collect();
+    let (mut rust, mut vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+    sleep_both(&mut rust, &mut vesper, Some(quiet(1)));
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, QUICK_SLEEP_TICKS, "quiet"),
+        None
+    );
+    assert!(rust.sleeping_count() > 0);
+    for body in [0, STACK_BODIES - 1] {
+        let kick = [0.25f32, 0.0, 0.0];
+        rust.apply_velocity_change(body, kick, [0.0; 3]).unwrap();
+        let words: Vec<u32> = kick.iter().chain(&[0.0; 3]).map(|x| x.to_bits()).collect();
+        port::rigid_world_apply_velocity_change(&mut vesper, body as u64, &words).unwrap();
+        assert_eq!(
+            run_both_in(&mut rust, &mut vesper, QUICK_SLEEP_TICKS, "kicked"),
+            None
+        );
+    }
+}
+
+#[test]
+fn joint_edits_wake_their_bodies() {
+    let (mut rust, mut vesper) = chain_worlds(3);
+    sleep_both(&mut rust, &mut vesper, Some(quiet(2)));
+    let sleepers = |rust: &RigidWorld| rust.sleeping_count();
+    assert_eq!(
+        run_both_in(&mut rust, &mut vesper, QUICK_SLEEP_TICKS, "quiet chain"),
+        None
+    );
+    assert!(sleepers(&rust) > 0);
+    // Each edit wakes the joint's bodies at once, before the next step.
+    let edits: [&dyn Fn(&mut RigidWorld, &mut Vr); 3] = [
+        &|r, v| {
+            assert_eq!(
+                r.set_joint_friction(0, 1.0),
+                port::rigid_world_set_joint_friction(v, 0, 1.0f32.to_bits()).map_err(rigid_error)
+            );
+        },
+        &|r, v| {
+            let drive = Some(JointDrive::Velocity {
+                target: 1.0,
+                max_force: 5.0,
+            });
+            assert_eq!(
+                r.set_joint_drive(2, drive),
+                port::rigid_world_set_joint_drive(v, 2, &drive_words(drive)).map_err(rigid_error)
+            );
+        },
+        &|r, v| {
+            let joint = RigidJoint::ball(1, Some(4), [0.0; 3], [0.0; 3]);
+            assert!(add_joint_both(r, v, joint, "added at run time"));
+        },
+    ];
+    for (k, edit) in edits.into_iter().enumerate() {
+        assert_eq!(
+            run_both_in(&mut rust, &mut vesper, QUICK_SLEEP_TICKS, "resettle"),
+            None
+        );
+        let before = rust.sleeping_count();
+        edit(&mut rust, &mut vesper);
+        assert_same(&rust, &vesper, &format!("edit {k}"));
+        assert!(rust.sleeping_count() <= before, "edit {k}");
     }
 }
