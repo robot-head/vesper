@@ -127,10 +127,6 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
   unit: `r<prefix hex>.<unit hex>.<count hex>.<suffix hex>`. The glue builds
   the text from whole pieces, because `String::from_utf8` of a megabyte costs
   many times its size in memory.
-- A call named `declined_<entry>` is one the front end does not answer as the
-  Rust parser did. The replay requires its digest to differ, and fails when it
-  starts to match: rename the call. The suffixed integer literals out of their
-  type's range are declined this way (issue 8721).
 - A test must fit the fuel of one run (`--fuel 400000000`). `replay_shard`
   replays every n-th call of a function, so `parse_tables` is 16 tests and the
   limited core parse 4.
