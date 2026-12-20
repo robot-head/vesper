@@ -438,9 +438,11 @@ theorem local_scope {search : LocalSearch} {seed : Seeds} {r : NestedLocalRow}
 
 -- Resource requirements for the remaining rows. Each binding needs space
 -- only on a miss. Spill termination concerns one call, never the locals loop.
-def LocalResources (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt64) :
+-- Thread a postcondition through reachable rows. Taking it to be True
+-- recovers the traversal guarantee without any final-state restriction.
+def LocalResources (post : SessionBuilder → Prop) (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt64) :
     Nat → UInt64 → U → Words → Body → SessionBuilder → Prop
-  | 0, _, _, _, _, _ => True
+  | 0, _, _, _, _, b => post b
   | n+1, i, names, w, body, b =>
     let r := decodedLocal i stop ptr names w
     ∃ lanes,
@@ -448,7 +450,7 @@ def LocalResources (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt
         RegisterRoom b (lanes+1)) ∧
       ∀ answer, InstalledBinding search seed r body b lanes answer →
         ∃ out bound, (∀ k ≥ bound, spillFuel k r answer.slot answer.body answer.builder = some out) ∧
-          LocalResources search seed ptr stop n (i+1) r.names r.rest
+          LocalResources post search seed ptr stop n (i+1) r.names r.rest
             (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2
 
 def localPacket (ptr : Ty) (stop : UInt64) : Nat → UInt64 → U → Words → Words × U
@@ -461,15 +463,15 @@ theorem local_rows (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt
     (n : Nat) (i : UInt64) (names : U) (w : Words) (body : Body) (b : SessionBuilder)
     (count : i.toNat + n = stop.toNat) (scope : Scoped body)
     (small : body.snames.size + n < 2^64) (width : body.svar.size + n < 2^64)
-    (room : LocalResources search seed ptr stop n i names w body b) :
-    ∃ state builder, Scoped state ∧ state.svar.size ≤ body.svar.size + n ∧
+    (post : SessionBuilder → Prop) (room : LocalResources post search seed ptr stop n i names w body b) :
+    ∃ state builder, post builder ∧ Scoped state ∧ state.svar.size ≤ body.svar.size + n ∧
       state.snames.size ≤ body.snames.size + n ∧
       ∃ bound, ∀ k ≥ bound,
         «$block_Body::graph_locals_1$fuel» (m := Option) k i stop ptr b names body w =
           some ((),state,builder,localPacket ptr stop n i names w) := by
   induction n generalizing i names w body b with
   | zero =>
-    refine ⟨body,b,scope,Nat.le_refl _,Nat.le_refl _,2,?_⟩
+    refine ⟨body,b,room,scope,Nat.le_refl _,Nat.le_refl _,2,?_⟩
     intro k hk
     have done : ¬i < stop := by rw [UInt64.lt_iff_toNat_lt]; omega
     rw [← Nat.sub_add_cancel hk]
@@ -496,12 +498,12 @@ theorem local_rows (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt
       split
       · exact Nat.le_of_eq (Array.size_push _)
       · omega
-    obtain ⟨state,builder,final,vs,ns,tail,loop⟩ :=
+    obtain ⟨state,builder,kept,final,vs,ns,tail,loop⟩ :=
       ih (i+1) r.names r.rest next out.2.2 (by
         rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
         omega) valid (by omega) (by omega) rest
     let cost := finishDepth r answer.fresh + 8 + depth + 3
-    refine ⟨state,builder,final,by omega,by omega,max start (max limit tail) + cost,?_⟩
+    refine ⟨state,builder,kept,final,by omega,by omega,max start (max limit tail) + cost,?_⟩
     intro k hk
     let j := k - cost
     have enough : j ≥ max start (max limit tail) := by unfold j; omega
@@ -518,18 +520,18 @@ theorem graph_locals (search : LocalSearch) (seed : Seeds) (ptr : Ty) (names : U
     (w : Words) (body : Body) (b : SessionBuilder) (scope : Scoped body)
     (small : body.snames.size + («Words::next» w).1.toNat < 2^64)
     (width : body.svar.size + («Words::next» w).1.toNat < 2^64)
-    (room : LocalResources search seed ptr («Words::next» w).1 («Words::next» w).1.toNat
+    (post : SessionBuilder → Prop) (room : LocalResources post search seed ptr («Words::next» w).1 («Words::next» w).1.toNat
       0 names («Words::next» w).2 body b) :
     let stop := («Words::next» w).1
-    ∃ state builder, Scoped state ∧ state.svar.size ≤ body.svar.size + stop.toNat ∧
+    ∃ state builder, post builder ∧ Scoped state ∧ state.svar.size ≤ body.svar.size + stop.toNat ∧
       state.snames.size ≤ body.snames.size + stop.toNat ∧
       ∃ bound, ∀ k ≥ bound, «Body::graph_locals$fuel» (m := Option) k body b ptr w names =
         some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
   intro stop
-  obtain ⟨state,builder,valid,vs,ns,bound,run⟩ :=
+  obtain ⟨state,builder,kept,valid,vs,ns,bound,run⟩ :=
     local_rows search seed ptr stop stop.toNat 0 names («Words::next» w).2 body b
-      (Nat.zero_add _) scope small width room
-  refine ⟨state,builder,valid,vs,ns,bound+2,?_⟩
+      (Nat.zero_add _) scope small width post room
+  refine ⟨state,builder,kept,valid,vs,ns,bound+2,?_⟩
   intro k hk
   rw [← Nat.sub_add_cancel (show 2 ≤ k by omega)]
   simp only [«Body::graph_locals$fuel»,«$block_Body::graph_locals_0$fuel»]
