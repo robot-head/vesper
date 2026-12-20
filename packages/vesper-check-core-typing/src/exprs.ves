@@ -235,6 +235,7 @@ const CONST_TIME_EFFECT: Str = "ConstTime";
 const REALTIME_EFFECT: Str = "Realtime";
 const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
+const TEST_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
@@ -809,6 +810,7 @@ pub struct Ck {
     inst_args: ChunkSeq[u32],
     // The function being checked (its `fns` index).
     current: u32,
+    zero_alloc_test: bool,
     checked_functions: ChunkSeq[CheckedFunction],
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
     // scans without a record copy per entry (a package checks thousands).
@@ -1149,6 +1151,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         insts: inst_rows_clone(in ck.insts.as_slice()),
         inst_args: copy_seq[u32](in ck.inst_args),
         current: ck.current,
+        zero_alloc_test: ck.zero_alloc_test,
         checked_functions: checked_function_rows_clone(in ck.checked_functions.as_slice()),
         checked_spans: copy_seq[u64](in ck.checked_spans),
         checked_index: span_index_clone(in ck.checked_index),
@@ -1614,6 +1617,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         insts: ChunkSeq::new[Inst](),
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
+        zero_alloc_test: false,
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
         checked_index: empty_span_index(),
@@ -6337,6 +6341,10 @@ fn failure_requests(inout ck: Ck, ex: Ex) {
 // by the capability checker (E0720). Check only resolved heap primitives,
 // never a user method with the same name or a bounded region operation.
 pub fn check_realtime_allocation(inout ck: Ck, ex: Ex) {
+    if ck.zero_alloc_test {
+        error(inout ck, TEST_ALLOCATION, ex.start, ex.end);
+        return;
+    }
     let sig = ck.fsig(ck.current);
     if sig.inst_count == 0 {
         return;
@@ -11692,6 +11700,18 @@ pub fn free_typing_garbage(base: u64, sink ck: Ck) -> Ck {
 // heap mark taken before `ck` and its context were built (nothing the caller
 // still reads may be allocated above it); `NO_HEAP_MARK` disables this.
 pub fn check_exprs_from(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck, base: u64) {
+    let empty = ChunkSeq::new[u64]();
+    check_exprs_with_budgets(inout reader, in bytes, inout ck, base, in empty.as_slice());
+}
+
+// The caller keeps these declaration offsets below the compaction mark.
+pub fn check_exprs_with_budgets(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    inout ck: Ck,
+    base: u64,
+    in zero_alloc: Slice[u64],
+) {
     read_fns(inout reader, in bytes, inout ck);
     let method_count = reader.word(in bytes);
     for i in 0..method_count {
@@ -11744,7 +11764,15 @@ pub fn check_exprs_from(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck,
             let name = u32_at(in names, i);
             let start = u64_at(in spans, i *% 2);
             let end = u64_at(in spans, inc(i *% 2));
+            ck.zero_alloc_test = false;
+            for offset in zero_alloc {
+                if offset == start {
+                    ck.zero_alloc_test = true;
+                    break;
+                }
+            }
             check_function(inout ck, name, start, end, u32_at(in bodies, i), u32_at(in firsts, i));
+            ck.zero_alloc_test = false;
             let sig_index = fn_index(in ck, name);
             if !ck.skip
                 && sig_index != NONE32
