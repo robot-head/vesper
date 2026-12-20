@@ -93,6 +93,10 @@ A package's sources and the files it embeds with `include_str` are limited to
 library, as `tests/executable/fmt-glue` does for `fmt` and `fmt-large-1` to
 `fmt-large-4`.
 
+A golden larger than that stays one package when its `main` reads it from `$VESPER_REPO` at run
+time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
+scenario decode, validation and fiber suites that way.
+
 ## Mutants
 
 A replay that no change can fail proves nothing. `mutants.json` beside a
