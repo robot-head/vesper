@@ -26,18 +26,22 @@ def _library(text):
         sections.append(text[text.index(start):text.index(end)])
     return "\n".join(sections)
 
-def _native(ctx, cli, work, source, verified, component = None, expected = _EXPECTED):
-    output = work + ("/verified" if verified else "/native")
-    args = ["--codegen", "verified"] if verified else []
+def _build(ctx, cli, work, component, args):
     if component:
         runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
-        check(ctx, runtime, [
-            "run", "--allow-precompiled", "--dir", work + "::.", component, "build",
-            "--target", "x86_64-unknown-linux-gnu", "--codegen", "verified",
-            "case/src/lib.ves", "-o", "verified",
-        ], work)
+        check(ctx, runtime, ["run", "--allow-precompiled", "--dir", work + "::.", component, "build"] + args, work)
     else:
-        check(ctx, cli, ["build"] + args + [source, "-o", output], work)
+        check(ctx, cli, ["build"] + args, work)
+
+def _native(ctx, cli, work, source, verified, component = None, expected = _EXPECTED, optimize = True):
+    output = work + ("/verified" if verified else "/native")
+    args = ["--codegen", "verified"] if verified else []
+    if not optimize:
+        args.append("--no-opt")
+    if component:
+        args.extend(["--target", "x86_64-unknown-linux-gnu"])
+        source = "case/src/lib.ves"
+    _build(ctx, cli, work, component, args + [source, "-o", "verified" if component else output])
     check(ctx, "chmod", ["+x", output], work)
     status = command(ctx, output, [], work).status()
     if status.code != expected:
@@ -72,6 +76,32 @@ def _trace(count, width, right):
     ])
     return "\n".join(lines)
 
+def _tagged(ctx, root, cli, component, runtime):
+    fs = ctx.std.fs
+    tagged = fs.read_to_string(root + "/" + _FIXTURES + "/tagged.ves")
+    delegation = fs.read_to_string(root + "/" + _FIXTURES + "/delegation.ves")
+    entry = "pub fn main() -> u64"
+    if tagged.count(entry) != 1 or delegation.count(entry) != 1:
+        fail("Expected one main function per stream fixture")
+    mixed = "\n".join([
+        tagged.replace(entry, "fn tagged() -> u64"),
+        delegation.replace(entry, "fn delegated() -> u64"),
+        entry + " { if tagged() == 42 && delegated() == 42 { 42 } else { 0 } }",
+    ])
+    for name, body in [("tagged", tagged), ("mixed", mixed)]:
+        work = scratch_dir(ctx, "stream-" + name + "-")
+        fs.create_dir_all(work + "/case/src")
+        fs.write(work + "/case/Loom.toml", _MANIFEST)
+        file = work + "/case/src/lib.ves"
+        fs.write(file, body)
+        _build(ctx, cli, work, component, ["--target", "wasm32-wasip2", "case", "-o", "case.wasm"])
+        value = capture(ctx, runtime, ["run", "--invoke", "main()", "case.wasm"], work).strip()
+        if value != str(_EXPECTED):
+            fail(name + ": Wasm returned " + value)
+        for optimize in [True, False]:
+            _native(ctx, cli, work, file, True, component, optimize = optimize)
+        ctx.std.io.stdout.write(name + ": Wasm and both verified optimization modes agree\n")
+
 def _parity(ctx):
     if len(ctx.args.tool_args) not in (1, 2):
         fail("Pass the shipped Linux CLI and optionally a rebuilt CLI component for verified builds")
@@ -84,6 +114,7 @@ def _parity(ctx):
         cache = scratch_dir(ctx, "stream-cli-")
         check(ctx, runtime, ["compile", "-o", "cli.cwasm", component], cache)
         component = cache + "/cli.cwasm"
+    _tagged(ctx, root, cli, component, runtime)
     cases = {
         "delegation": None,
         "nested": None,
