@@ -22,6 +22,25 @@ use vesper_quarry::pool::{BufferPool, ExclusivePin, PageImage, PoolLimits, Share
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const PROBE: &str = "packages/vesper-quarry-pool-probe";
+const CMD_COUNT: &str = "count";
+const CMD_EVICT: &str = "evict";
+const CMD_FIXS: &str = "fixs";
+const CMD_FIXX: &str = "fixx";
+const CMD_INFO: &str = "info";
+const CMD_INSTALL: &str = "install";
+const CMD_PAGE: &str = "page";
+const CMD_PDECODE: &str = "pdecode";
+const CMD_PININSERT: &str = "pininsert";
+const CMD_PINSERT: &str = "pinsert";
+const CMD_PINUPDATE: &str = "pinupdate";
+const CMD_POOL: &str = "pool";
+const CMD_PREAD: &str = "pread";
+const CMD_PUPDATE: &str = "pupdate";
+const CMD_UNPINA: &str = "unpina";
+const CMD_UNPIND: &str = "unpind";
+const CMD_UNPINS: &str = "unpins";
+const CMD_VIEWS: &str = "views";
+const CMD_VIEWX: &str = "viewx";
 const SCRIPTS: u64 = 150;
 const STEPS: u64 = 70;
 const SEED_STRIDE: u64 = 7919;
@@ -168,7 +187,7 @@ impl Run {
         let name = w[0];
         write!(self.transcript, "{name}").unwrap();
         match name {
-            "pool" => {
+            CMD_POOL => {
                 let limits = PoolLimits {
                     frames: num(2) as usize,
                     pins: num(3) as usize,
@@ -181,12 +200,12 @@ impl Run {
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
             }
-            "page" => {
+            CMD_PAGE => {
                 self.put_page(num(1) as usize, SlottedPage::new(num(2), num(3) as u32));
                 self.transcript.push_str(" ok\n");
             }
-            "pinsert" | "pupdate" | "pread" | "pdecode" => self.page_step(name, &w),
-            "count" => match &self.pools[num(1) as usize] {
+            CMD_PINSERT | CMD_PUPDATE | CMD_PREAD | CMD_PDECODE => self.page_step(name, &w),
+            CMD_COUNT => match &self.pools[num(1) as usize] {
                 Some(p) => writeln!(
                     self.transcript,
                     " ok capacity={} resident={} pins={}",
@@ -206,21 +225,21 @@ impl Run {
         let idx = num(1) as usize;
         let mut page = self.pages[idx].clone();
         match name {
-            "pinsert" => match page.insert(&pattern(num(3), num(2))) {
+            CMD_PINSERT => match page.insert(&pattern(num(3), num(2))) {
                 Ok(slot) => {
                     write!(self.transcript, " ok {slot} {}", page_text(&page)).unwrap();
                     self.put_page(idx, page);
                 }
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
-            "pupdate" => match page.update(num(2) as u16, &pattern(num(4), num(3))) {
+            CMD_PUPDATE => match page.update(num(2) as u16, &pattern(num(4), num(3))) {
                 Ok(()) => {
                     write!(self.transcript, " ok {}", page_text(&page)).unwrap();
                     self.put_page(idx, page);
                 }
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
-            "pread" => match page.read(num(2) as u16) {
+            CMD_PREAD => match page.read(num(2) as u16) {
                 Ok(r) => writeln!(self.transcript, " ok {}", hex(r)).unwrap(),
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
@@ -248,7 +267,7 @@ impl Run {
             return;
         };
         match name {
-            "install" => {
+            CMD_INSTALL => {
                 let idx = num(2) as usize;
                 let image = self.images[idx]
                     .clone()
@@ -258,7 +277,7 @@ impl Run {
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
             }
-            "evict" => match pool.evict(num(2)) {
+            CMD_EVICT => match pool.evict(num(2)) {
                 Ok(image) => {
                     let idx = num(3) as usize;
                     writeln!(
@@ -272,7 +291,7 @@ impl Run {
                 }
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
-            "info" => match pool.info(num(2)) {
+            CMD_INFO => match pool.info(num(2)) {
                 Ok(f) => writeln!(
                     self.transcript,
                     " ok id={} generation={} shared={} exclusive={} lsn={} has_dirty={} dirty={}",
@@ -287,21 +306,21 @@ impl Run {
                 .unwrap(),
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
-            "fixs" => match pool.fix_shared(num(2)) {
+            CMD_FIXS => match pool.fix_shared(num(2)) {
                 Ok(pin) => {
                     self.shared.push(pin);
                     self.transcript.push_str(" ok\n");
                 }
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
-            "fixx" => match pool.fix_exclusive(num(2)) {
+            CMD_FIXX => match pool.fix_exclusive(num(2)) {
                 Ok(pin) => {
                     self.exclusive.push(pin);
                     self.transcript.push_str(" ok\n");
                 }
                 Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
             },
-            "unpins" => match self.shared.pop() {
+            CMD_UNPINS => match self.shared.pop() {
                 Some(pin) => match pool.unpin_clean(pin) {
                     Ok(()) => self.transcript.push_str(" ok\n"),
                     Err(failed) => {
@@ -311,7 +330,7 @@ impl Run {
                 },
                 None => self.transcript.push_str(" err no pin\n"),
             },
-            "views" => match self.shared.pop() {
+            CMD_VIEWS => match self.shared.pop() {
                 Some(pin) => {
                     match pool.view_shared(&pin) {
                         Ok(page) => write!(self.transcript, " ok {}", page_text(page)).unwrap(),
@@ -333,35 +352,35 @@ impl Run {
             return;
         };
         match name {
-            "unpina" => match pool.unpin_aborted(pin) {
+            CMD_UNPINA => match pool.unpin_aborted(pin) {
                 Ok(()) => self.transcript.push_str(" ok\n"),
                 Err(failed) => {
                     writeln!(self.transcript, " err {}", failed.error).unwrap();
                     self.exclusive.push(failed.pin);
                 }
             },
-            "unpind" => match pool.unpin_dirty(pin, num(2)) {
+            CMD_UNPIND => match pool.unpin_dirty(pin, num(2)) {
                 Ok(()) => self.transcript.push_str(" ok\n"),
                 Err(failed) => {
                     writeln!(self.transcript, " err {}", failed.error).unwrap();
                     self.exclusive.push(failed.pin);
                 }
             },
-            "viewx" => {
+            CMD_VIEWX => {
                 match pool.view_exclusive(&pin) {
                     Ok(page) => write!(self.transcript, " ok {}", page_text(page)).unwrap(),
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
                 self.exclusive.push(pin);
             }
-            "pininsert" => {
+            CMD_PININSERT => {
                 match pool.insert(&mut pin, &pattern(num(3), num(2))) {
                     Ok(slot) => writeln!(self.transcript, " ok {slot}").unwrap(),
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
                 self.exclusive.push(pin);
             }
-            "pinupdate" => {
+            CMD_PINUPDATE => {
                 match pool.update(&mut pin, num(2) as u16, &pattern(num(4), num(3))) {
                     Ok(()) => self.transcript.push_str(" ok\n"),
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
@@ -391,45 +410,49 @@ fn choose(rng: &mut Rng) -> String {
     let idx = rng.range(0, PAGE_SLOTS as u64 - 1);
     match rng.range(0, CHOICES - 1) {
         0 => format!(
-            "pool {which} {} {}",
+            "{CMD_POOL} {which} {} {}",
             FRAME_CHOICES[rng.range(0, FRAME_CHOICES.len() as u64 - 1) as usize],
             PIN_CHOICES[rng.range(0, PIN_CHOICES.len() as u64 - 1) as usize]
         ),
-        1..=3 => format!("install {which} {idx}"),
-        4 | 5 => format!("evict {which} {page_id} {idx}"),
-        6 => format!("info {which} {page_id}"),
-        7 => format!("count {which}"),
-        8..=10 => format!("fixs {which} {page_id}"),
-        11..=14 => format!("fixx {which} {page_id}"),
-        15 | 16 => format!("unpins {which}"),
-        17 => format!("unpina {which}"),
-        18..=21 => format!("unpind {which} {}", rng.range(0, MAX_LSN)),
-        22 => format!("views {which}"),
-        23 => format!("viewx {which}"),
+        1..=3 => format!("{CMD_INSTALL} {which} {idx}"),
+        4 | 5 => format!("{CMD_EVICT} {which} {page_id} {idx}"),
+        6 => format!("{CMD_INFO} {which} {page_id}"),
+        7 => format!("{CMD_COUNT} {which}"),
+        8..=10 => format!("{CMD_FIXS} {which} {page_id}"),
+        11..=14 => format!("{CMD_FIXX} {which} {page_id}"),
+        15 | 16 => format!("{CMD_UNPINS} {which}"),
+        17 => format!("{CMD_UNPINA} {which}"),
+        18..=21 => format!("{CMD_UNPIND} {which} {}", rng.range(0, MAX_LSN)),
+        22 => format!("{CMD_VIEWS} {which}"),
+        23 => format!("{CMD_VIEWX} {which}"),
         24..=27 => format!(
-            "pininsert {which} {} {}",
+            "{CMD_PININSERT} {which} {} {}",
             rng.range(0, 255),
             record_len(rng)
         ),
         28 | 29 => format!(
-            "pinupdate {which} {} {} {}",
+            "{CMD_PINUPDATE} {which} {} {} {}",
             rng.range(0, 5),
             rng.range(0, 255),
             record_len(rng)
         ),
-        30 | 31 => format!("pinsert {idx} {} {}", rng.range(0, 255), record_len(rng)),
+        30 | 31 => format!(
+            "{CMD_PINSERT} {idx} {} {}",
+            rng.range(0, 255),
+            record_len(rng)
+        ),
         32 => format!(
-            "pupdate {idx} {} {} {}",
+            "{CMD_PUPDATE} {idx} {} {} {}",
             rng.range(0, 5),
             rng.range(0, 255),
             record_len(rng)
         ),
-        33 => format!("pread {idx} {}", rng.range(0, 5)),
-        34 => format!("pdecode {idx} {}", rng.range(0, 60)),
-        35 => format!("pdecode {idx} {PAGE_SIZE}"),
-        36 => format!("page {idx} {page_id} {}", rng.range(0, 3)),
+        33 => format!("{CMD_PREAD} {idx} {}", rng.range(0, 5)),
+        34 => format!("{CMD_PDECODE} {idx} {}", rng.range(0, 60)),
+        35 => format!("{CMD_PDECODE} {idx} {PAGE_SIZE}"),
+        36 => format!("{CMD_PAGE} {idx} {page_id} {}", rng.range(0, 3)),
         _ => format!(
-            "pinsert {idx} {} {}",
+            "{CMD_PINSERT} {idx} {} {}",
             rng.range(0, 255),
             rng.range(1, MAX_RECORD)
         ),
@@ -441,7 +464,7 @@ fn generate(seed: u64) -> (String, String) {
     let mut run = Run::new();
     for which in 0..POOLS {
         run.step(format!(
-            "pool {which} {} {}",
+            "{CMD_POOL} {which} {} {}",
             rng.range(1, 4),
             rng.range(2, 8)
         ));

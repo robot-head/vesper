@@ -22,6 +22,24 @@ use vesper_quarry::wal::{LogRecord, Scan, TailDefect, Wal, scan};
 
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const PROBE: &str = "packages/vesper-quarry-wal-probe";
+const CMD_COMMIT: &str = "commit";
+const CMD_COMP: &str = "comp";
+const CMD_CREATE: &str = "create";
+const CMD_DECODE: &str = "decode";
+const CMD_END: &str = "end";
+const CMD_FLUSH: &str = "flush";
+const CMD_FLUSHTO: &str = "flushto";
+const CMD_HEADER: &str = "header";
+const CMD_INSERT: &str = "insert";
+const CMD_PAGEIMAGE: &str = "pageimage";
+const CMD_RELEASE: &str = "release";
+const CMD_RESERVE: &str = "reserve";
+const CMD_RESUME: &str = "resume";
+const CMD_SCAN: &str = "scan";
+const CMD_SETLEN: &str = "setlen";
+const CMD_TRUNCATE: &str = "truncate";
+const CMD_UPDATE: &str = "update";
+const CMD_WRITE: &str = "write";
 const SCRIPTS: u64 = 120;
 const STEPS: u64 = 60;
 const SEED_STRIDE: u64 = 7919;
@@ -265,8 +283,8 @@ impl Run {
         let num = |i: usize| w[i].parse::<u64>().unwrap();
         let name = w[0];
         match name {
-            "create" => {
-                write!(self.transcript, "create").unwrap();
+            CMD_CREATE => {
+                write!(self.transcript, "{CMD_CREATE}").unwrap();
                 let result = Wal::create(&mut self.device, num(1));
                 match result {
                     Ok(wal) => {
@@ -276,8 +294,8 @@ impl Run {
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
             }
-            "scan" => {
-                write!(self.transcript, "scan").unwrap();
+            CMD_SCAN => {
+                write!(self.transcript, "{CMD_SCAN}").unwrap();
                 match scan(&mut self.device, num(1)) {
                     Ok(found) => {
                         self.scan_text(found.as_ref());
@@ -286,8 +304,8 @@ impl Run {
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
             }
-            "resume" => {
-                write!(self.transcript, "resume").unwrap();
+            CMD_RESUME => {
+                write!(self.transcript, "{CMD_RESUME}").unwrap();
                 match &self.last {
                     Some(s) => {
                         self.wal = Some(Wal::resume(s, num(1)));
@@ -296,8 +314,8 @@ impl Run {
                     None => self.transcript.push_str(" err no scan\n"),
                 }
             }
-            "decode" => {
-                write!(self.transcript, "decode").unwrap();
+            CMD_DECODE => {
+                write!(self.transcript, "{CMD_DECODE}").unwrap();
                 let payload: Vec<u8> = (0..w.get(1).map_or(0, |h| h.len()) / 2)
                     .map(|i| u8::from_str_radix(&w[1][2 * i..2 * i + 2], 16).unwrap())
                     .collect();
@@ -306,8 +324,8 @@ impl Run {
                     Err(e) => writeln!(self.transcript, " err {e}").unwrap(),
                 }
             }
-            "header" => {
-                write!(self.transcript, "header").unwrap();
+            CMD_HEADER => {
+                write!(self.transcript, "{CMD_HEADER}").unwrap();
                 let result = self.device.write_at(
                     FileId::Wal,
                     num(1) * HEADER_SLOT,
@@ -315,15 +333,15 @@ impl Run {
                 );
                 self.outcome(result, String::new());
             }
-            "write" => {
-                write!(self.transcript, "write").unwrap();
+            CMD_WRITE => {
+                write!(self.transcript, "{CMD_WRITE}").unwrap();
                 let result = self
                     .device
                     .write_at(FileId::Wal, num(1), &pattern(num(2), num(3)));
                 self.outcome(result, String::new());
             }
-            "setlen" => {
-                write!(self.transcript, "setlen").unwrap();
+            CMD_SETLEN => {
+                write!(self.transcript, "{CMD_SETLEN}").unwrap();
                 let result = self.device.set_len(FileId::Wal, num(1));
                 self.outcome(result, String::new());
             }
@@ -342,18 +360,18 @@ impl Run {
             return;
         };
         let record = match name {
-            "pageimage" => Some(LogRecord::PageImage {
+            CMD_PAGEIMAGE => Some(LogRecord::PageImage {
                 page: num(1),
                 bytes: pattern(num(3), num(2)),
             }),
-            "insert" => Some(LogRecord::Insert {
+            CMD_INSERT => Some(LogRecord::Insert {
                 txn: num(1),
                 prev: num(2),
                 page: num(3),
                 slot: num(4) as u16,
                 after: pattern(num(6), num(5)),
             }),
-            "update" => Some(LogRecord::Update {
+            CMD_UPDATE => Some(LogRecord::Update {
                 txn: num(1),
                 prev: num(2),
                 page: num(3),
@@ -361,7 +379,7 @@ impl Run {
                 before: pattern(num(6), num(5)),
                 after: pattern(num(8), num(7)),
             }),
-            "comp" => Some(LogRecord::Compensation {
+            CMD_COMP => Some(LogRecord::Compensation {
                 txn: num(1),
                 prev: num(2),
                 page: num(3),
@@ -369,11 +387,11 @@ impl Run {
                 image: pattern(num(6), num(5)),
                 undo_next: num(7),
             }),
-            "commit" => Some(LogRecord::Commit {
+            CMD_COMMIT => Some(LogRecord::Commit {
                 txn: num(1),
                 prev: num(2),
             }),
-            "end" => Some(LogRecord::End {
+            CMD_END => Some(LogRecord::End {
                 txn: num(1),
                 prev: num(2),
             }),
@@ -387,14 +405,14 @@ impl Run {
             return;
         }
         let result = match name {
-            "reserve" => wal.reserve(num(1), num(2)),
-            "release" => {
+            CMD_RESERVE => wal.reserve(num(1), num(2)),
+            CMD_RELEASE => {
                 wal.release(num(1));
                 Ok(())
             }
-            "flush" => wal.flush(&mut self.device),
-            "flushto" => wal.flush_to(&mut self.device, num(1)),
-            "truncate" => wal.truncate(&mut self.device),
+            CMD_FLUSH => wal.flush(&mut self.device),
+            CMD_FLUSHTO => wal.flush_to(&mut self.device, num(1)),
+            CMD_TRUNCATE => wal.truncate(&mut self.device),
             other => panic!("unknown operation {other}"),
         };
         self.outcome(result, String::new());
@@ -437,7 +455,7 @@ fn record_line(rng: &mut Rng) -> String {
             } else {
                 PAGE_BYTES
             };
-            format!("pageimage {page} {seed} {len}")
+            format!("{CMD_PAGEIMAGE} {page} {seed} {len}")
         }
         1 => {
             let len = if rng.range(0, 19) == 0 {
@@ -445,7 +463,7 @@ fn record_line(rng: &mut Rng) -> String {
             } else {
                 image_len(rng)
             };
-            format!("insert {txn} {prev} {page} {slot} {seed} {len}")
+            format!("{CMD_INSERT} {txn} {prev} {page} {slot} {seed} {len}")
         }
         2 => {
             let (before, after) = if rng.range(0, 19) == 0 {
@@ -454,19 +472,19 @@ fn record_line(rng: &mut Rng) -> String {
                 (image_len(rng), image_len(rng))
             };
             format!(
-                "update {txn} {prev} {page} {slot} {seed} {before} {} {after}",
+                "{CMD_UPDATE} {txn} {prev} {page} {slot} {seed} {before} {} {after}",
                 seed + 1
             )
         }
         3 => {
             let len = image_len(rng);
             format!(
-                "comp {txn} {prev} {page} {slot} {seed} {len} {}",
+                "{CMD_COMP} {txn} {prev} {page} {slot} {seed} {len} {}",
                 rng.range(0, MAX_ID)
             )
         }
-        4 => format!("commit {txn} {prev}"),
-        _ => format!("end {txn} {prev}"),
+        4 => format!("{CMD_COMMIT} {txn} {prev}"),
+        _ => format!("{CMD_END} {txn} {prev}"),
     }
 }
 
@@ -527,47 +545,51 @@ fn choose(rng: &mut Rng, steps: u64) -> String {
     let limit = MAX_LOG_BYTES[rng.range(0, MAX_LOG_BYTES.len() as u64 - 1) as usize];
     match rng.range(0, CHOICES - 1) {
         0..=17 => record_line(rng),
-        18..=21 => "flush".to_string(),
-        22 => format!("flushto {}", rng.range(0, steps + 2)),
-        23 | 24 => "truncate".to_string(),
-        25 => format!("reserve {} {}", rng.range(0, 300), rng.range(0, 300)),
-        26 => format!("release {}", rng.range(0, 400)),
-        27..=29 => format!("scan {limit}"),
-        30 => format!("resume {limit}"),
+        18..=21 => CMD_FLUSH.to_string(),
+        22 => format!("{CMD_FLUSHTO} {}", rng.range(0, steps + 2)),
+        23 | 24 => CMD_TRUNCATE.to_string(),
+        25 => format!("{CMD_RESERVE} {} {}", rng.range(0, 300), rng.range(0, 300)),
+        26 => format!("{CMD_RELEASE} {}", rng.range(0, 400)),
+        27..=29 => format!("{CMD_SCAN} {limit}"),
+        30 => format!("{CMD_RESUME} {limit}"),
         31 => format!(
-            "write {} {} {}",
+            "{CMD_WRITE} {} {} {}",
             rng.range(0, MAX_FILE_OFFSET),
             rng.range(0, MAX_FILE_WRITE),
             rng.range(0, 255)
         ),
-        32 => format!("setlen {}", rng.range(0, MAX_FILE_LENGTH)),
-        33 => format!("create {limit}"),
-        34 => format!("decode {}", payload_hex(rng)),
+        32 => format!("{CMD_SETLEN} {}", rng.range(0, MAX_FILE_LENGTH)),
+        33 => format!("{CMD_CREATE} {limit}"),
+        34 => format!("{CMD_DECODE} {}", payload_hex(rng)),
         35 => format!(
-            "header {} {} {}",
+            "{CMD_HEADER} {} {} {}",
             rng.range(0, 1),
             rng.range(0, 9),
             rng.range(0, 9)
         ),
         36 => format!(
-            "header {} {} {}",
+            "{CMD_HEADER} {} {} {}",
             rng.range(0, 1),
             NEAR_END,
             rng.range(0, 1) + NEAR_END
         ),
         37 => format!(
-            "header {} {} {}",
+            "{CMD_HEADER} {} {} {}",
             rng.range(0, 1),
             u64::MAX,
             rng.range(1, 3)
         ),
         38 => format!(
-            "header {} {} {}",
+            "{CMD_HEADER} {} {} {}",
             rng.range(0, 1),
             rng.range(1, 3),
             NEAR_END
         ),
-        _ => format!("reserve {} {}", u64::MAX - rng.range(0, 3), rng.range(0, 5)),
+        _ => format!(
+            "{CMD_RESERVE} {} {}",
+            u64::MAX - rng.range(0, 3),
+            rng.range(0, 5)
+        ),
     }
 }
 
@@ -575,15 +597,15 @@ fn generate(seed: u64, dir: &Path) -> (String, String) {
     let mut rng = Rng(seed);
     let mut run = Run::new(dir);
     run.step(format!(
-        "create {}",
+        "{CMD_CREATE} {}",
         MAX_LOG_BYTES[rng.range(0, MAX_LOG_BYTES.len() as u64 - 1) as usize]
     ));
     for step in 0..STEPS {
         let line = choose(&mut rng, step);
         run.step(line);
     }
-    run.step("flush".to_string());
-    run.step(format!("scan {}", MAX_LOG_BYTES[2]));
+    run.step(CMD_FLUSH.to_string());
+    run.step(format!("{CMD_SCAN} {}", MAX_LOG_BYTES[2]));
     run.finish()
 }
 
