@@ -952,11 +952,10 @@ fn flatten(
             let elem = lw.c.types.arg(ty, 0);
             let kind = scalar_kind(lw.sy, lw.c.types.node(elem).name);
             if kind == K_I64 || kind == K_U64 {
-                push_word(inout lw, in path, emit, K_U64);
-                for _ in 0..INLINE_SEQ_CAPACITY {
-                    push_word(inout lw, in path, emit, kind);
+                for _ in 0..SEQ_WORDS {
+                    push_word(inout lw, in path, emit, K_U64);
                 }
-                return INLINE_SEQ_WORDS;
+                return SEQ_WORDS;
             }
         }
         if n == lw.sy.region_box {
@@ -4068,8 +4067,10 @@ fn index_op(
 // The Seq pool also encodes replace on ordinary value slots. Its first
 // evaluated argument holds the old value and its place is the destination.
 const REPLACE_LABEL: Str = "Replace";
-const INLINE_SEQ_CAPACITY: u64 = 8;
-const INLINE_SEQ_WORDS: u64 = INLINE_SEQ_CAPACITY +% 1;
+// A sequence value carries its length, heap word index and capacity.
+const SEQ_BASE: u64 = 1;
+const SEQ_CAPACITY: u64 = 2;
+const SEQ_WORDS: u64 = 3;
 const SEQ_NEW_LABEL: Str = "New";
 const SEQ_PUSH_LABEL: Str = "Push";
 const SEQ_GET_LABEL: Str = "TryGet";
@@ -4108,9 +4109,68 @@ fn replace_slot(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     copy_words(inout fl, slot, new_value, shape.n);
 }
 
-// Inline integer sequences occupy a length word followed by initialized slots.
-// Select a slot using checked branches so no dynamic frame address escapes.
-fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff [Fail[VErr]] {
+// Grow the last heap allocation in place. If another buffer intervenes,
+// reserve geometric space and copy the initialized prefix. The heap pin
+// keeps escaping batches live when an enclosing region closes.
+fn sequence_push(
+    in lw: Lw,
+    inout fl.{f.name, max_rows, next_label, next_slot, rows}: Fl,
+    len: u64,
+    item: u64,
+) eff [Fail[VErr]] {
+    let base = add(len, SEQ_BASE);
+    let cap = add(len, SEQ_CAPACITY);
+    let one_word = word(in lw, inout fl, 1);
+    let next_len = add_u64(in lw, inout fl, len, one_word);
+    let test = alloc(in lw, inout fl, 1);
+    let write = fresh(inout fl);
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, test, len, cap));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, write, 0));
+    let globals = word(in lw, inout fl, 0);
+    let top = load_heap_word(in lw, inout fl, globals, G_TOP);
+    let header = word(in lw, inout fl, GLOBALS);
+    let first = add_u64(in lw, inout fl, top, header);
+    let end = add_u64(in lw, inout fl, base, len);
+    let limit = word(in lw, inout fl, HEAP_WORDS -% GLOBALS);
+    let after = add_u64(in lw, inout fl, top, one_word);
+    let commit = fresh(inout fl);
+    push(inout fl, lir(LIR_MOVE, 0, 0, cap, next_len, 0));
+    push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, test, end, first));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, commit, 0));
+    let grown = add_u64(in lw, inout fl, len, next_len);
+    let proposed = add_u64(in lw, inout fl, top, grown);
+    let exact = fresh(inout fl);
+    push(inout fl, lir(LIR_COMPARE, C_LE, K_U64, test, proposed, limit));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, exact, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, cap, grown, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, exact, 0, 0));
+    push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, after, top, cap));
+    region_bound(in lw, inout fl, after, limit);
+    let index = word(in lw, inout fl, 0);
+    let repeat = fresh(inout fl);
+    let copied = fresh(inout fl);
+    push(inout fl, lir(LIR_LABEL, 0, 0, repeat, 0, 0));
+    push(inout fl, lir(LIR_COMPARE, C_LT, K_U64, test, index, len));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, copied, 0));
+    let from_ptr = add_u64(in lw, inout fl, base, index);
+    let to_ptr = add_u64(in lw, inout fl, first, index);
+    let element = load_heap_word(in lw, inout fl, from_ptr, 0);
+    store_ptr(inout fl, to_ptr, 0, element);
+    push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, index, index, one_word));
+    push(inout fl, lir(LIR_JUMP, 0, 0, repeat, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, copied, 0, 0));
+    push(inout fl, lir(LIR_MOVE, 0, 0, base, first, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, commit, 0, 0));
+    region_bound(in lw, inout fl, after, limit);
+    store_ptr(inout fl, globals, G_TOP, after);
+    store_ptr(inout fl, globals, G_PIN, after);
+    push(inout fl, lir(LIR_LABEL, 0, 0, write, 0, 0));
+    let tail = add_u64(in lw, inout fl, base, len);
+    store_ptr(inout fl, tail, 0, item);
+    push(inout fl, lir(LIR_MOVE, 0, 0, len, next_len, 0));
+}
+
+fn heap_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff [Fail[VErr]] {
     let count = lw.op(inc(ins.a));
     if ins.n != add(POOL_HEADER_WORDS, count *% ARGUMENT_WORDS) {
         return false;
@@ -4141,7 +4201,7 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
     }
     let (src, shape) = value(in lw, in fl, v);
     let (dst, result) = value_of(inout lw, inout fl, w(ins.dest), ins.ty);
-    if shape.n != INLINE_SEQ_WORDS {
+    if shape.n != SEQ_WORDS {
         Fail::raise(err(E_INVALID, tx("invalid sequence shape")));
     }
     if length {
@@ -4165,15 +4225,7 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
         if target.n != shape.n {
             Fail::raise(err(E_INVALID, tx("invalid push destination")));
         }
-        for i in 0..INLINE_SEQ_CAPACITY {
-            let next = fresh(inout fl);
-            status_is(inout fl, slot, i, tmp, next);
-            copy_words(inout fl, add(inc(slot), i), arg, 1);
-            push(inout fl, lir(LIR_CONST, 0, 0, slot, inc(i), 0));
-            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
-            push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
-        }
-        push(inout fl, lir(LIR_TRAP, T_OVERFLOW, 0, 0, 0, 0));
+        sequence_push(in lw, inout fl, slot, arg);
     } else {
         let mut some = NONE;
         let mut none = NONE;
@@ -4190,14 +4242,9 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
         push(inout fl, lir(LIR_CONST, 0, 0, inc(dst), 0, 0));
         push(inout fl, lir(LIR_COMPARE, C_LT, K_U64, tmp, arg, src));
         push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, tmp, done, 0));
-        for i in 0..INLINE_SEQ_CAPACITY {
-            let next = fresh(inout fl);
-            status_is(inout fl, arg, i, tmp, next);
-            push(inout fl, lir(LIR_CONST, 0, 0, dst, some, 0));
-            copy_words(inout fl, inc(dst), add(inc(src), i), 1);
-            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
-            push(inout fl, lir(LIR_LABEL, 0, 0, next, 0, 0));
-        }
+        let ptr = add_u64(in lw, inout fl, add(src, SEQ_BASE), arg);
+        push(inout fl, lir(LIR_CONST, 0, 0, dst, some, 0));
+        push(inout fl, lir(LIR_LOAD_PTR, WORD_UNSIGNED, 0, inc(dst), ptr, 0));
     }
     push(inout fl, lir(LIR_LABEL, 0, 0, done, 0, 0));
     true
@@ -4216,7 +4263,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
             replace_slot(inout lw, inout fl, ins);
             return;
         }
-        if row.kind == PoolKind::MakeSeq && inline_seq(inout lw, inout fl, ins, row.label) {
+        if row.kind == PoolKind::MakeSeq && heap_seq(inout lw, inout fl, ins, row.label) {
             return;
         }
     }
