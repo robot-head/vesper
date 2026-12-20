@@ -280,7 +280,7 @@ fn wit_resources_resolve_through_plain_aliases() {
 #[ignore = "set VESPER_WIT_UI to the wit-parser 0.261.0 tests/ui directory"]
 fn upstream_wit_single_sources() {
     let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
-    check_wit_sources(root.into(), 222, (44, 163, 38, 21));
+    check_wit_sources(root.into(), Corpus::ParserUi, 222, (44, 163, 38, 21, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -291,17 +291,45 @@ fn upstream_wit_compat_sources() {
     // resolver remains the oracle, even for inputs under parse-fail.
     let root = std::env::var_os("VESPER_WIT_COMPAT_UI")
         .expect("set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory");
-    check_wit_sources(root.into(), 226, (48, 164, 40, 21));
+    check_wit_sources(root.into(), Corpus::ParserUi, 226, (48, 164, 40, 21, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize, usize, usize)) {
+#[test]
+#[ignore = "set VESPER_WIT_COMPONENT_TESTS to the wit-component 0.263.0 tests directory"]
+fn upstream_wit_component_sources() {
+    let root = std::env::var_os("VESPER_WIT_COMPONENT_TESTS")
+        .expect("set VESPER_WIT_COMPONENT_TESTS to the wit-component 0.263.0 tests directory");
+    check_wit_sources(root.into(), Corpus::Component, 362, (267, 108, 47, 163, 6));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum Corpus {
+    ParserUi,
+    Component,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_wit_sources(
+    root: PathBuf,
+    corpus: Corpus,
+    count: usize,
+    expected_counts: (usize, usize, usize, usize, usize),
+) {
     use std::fs;
     let mut files = Vec::new();
-    for dir in [root.clone(), root.join("parse-fail")] {
+    let mut dirs = vec![root.clone()];
+    if matches!(corpus, Corpus::ParserUi) {
+        dirs.push(root.join("parse-fail"));
+    }
+    while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "wit") {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if matches!(corpus, Corpus::Component) && kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "wit") {
                 files.push(path);
             }
         }
@@ -309,6 +337,7 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
     files.sort();
     assert_eq!(files.len(), count, "{root:?}");
     let (mut accepted, mut parse, mut world, mut unsupported) = (0, 0, 0, 0);
+    let mut collisions = 0;
     for path in files {
         let source = fs::read_to_string(&path).unwrap();
         let mut resolve = wit_parser::Resolve::default();
@@ -319,7 +348,11 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
         for selector in &cases {
             let selected = (!selector.is_empty()).then_some(selector.as_str());
             let generated = generate(&source, selected);
-            compare_diagnostic(&source, selector, generated.as_ref().err());
+            // Parser UI fixtures also check structured diagnostics. Component
+            // fixtures compare binding generation and its failure codes.
+            if matches!(corpus, Corpus::ParserUi) {
+                compare_diagnostic(&source, selector, generated.as_ref().err());
+            }
             let status = match generated {
                 Ok(expected) => {
                     compare_port(&source, selector, &expected);
@@ -338,6 +371,10 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
                     unsupported += 1;
                     WIT_UNSUPPORTED
                 }
+                Err(WitGenError::NameCollision { .. }) => {
+                    collisions += 1;
+                    WIT_COLLISION
+                }
                 Err(error) => panic!("{path:?} {selector:?}: {error}"),
             };
             assert_eq!(
@@ -355,7 +392,7 @@ fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize
         }
     }
     assert_eq!(
-        (accepted, parse, world, unsupported),
+        (accepted, parse, world, unsupported, collisions),
         expected_counts,
         "{root:?}"
     );
