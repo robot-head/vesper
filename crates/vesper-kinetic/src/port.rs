@@ -56,3 +56,21 @@ pub enum ArticulationFailure {
     NonFinite { link: usize },
     TickOverflow,
 }
+
+/// The failures of the Vesper rigid world (`RigidFailure` in vesper/src/lib.ves).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RigidFailure {
+    InvalidConfig(u8),
+    InvalidCollider { collider: usize, reason: u8 },
+    InvalidBody { body: usize, field: u8 },
+    UnknownCollider { body: usize, collider: u32 },
+    ManifoldOverflow { capacity: usize },
+    Narrowphase { a: usize, b: usize, error: u8 },
+    Coloring(ColoringError),
+    Lbvh(LbvhError),
+    SweepAndPrune(SapError),
+    TickOverflow,
+    NonFinite { body: usize },
+    InvalidJoint { joint: usize, reason: u8 },
+    InvalidThreads(usize),
+}

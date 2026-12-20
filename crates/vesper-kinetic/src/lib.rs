@@ -60,6 +60,8 @@ mod k3;
 #[cfg(test)]
 mod k4;
 #[cfg(test)]
+mod k4b;
+#[cfg(test)]
 mod k5;
 
 // The Vesper package in vesper/ holds the kernels; build.rs links it and
