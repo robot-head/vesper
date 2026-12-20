@@ -43,12 +43,11 @@ effects, answers time-travel queries and tracks the provenance of linear obligat
 
 `build.rs` links the `@vesper/chrono` package in [`vesper/`](vesper) into
 every build, and the modules it backs forward to Vesper, including the x86
-instruction decoder, the CoreSight formatter, the PT code-image geometry and
-parts of the timeline, ring and capture modules. Further Vesper paths
+instruction decoder, the CoreSight formatter, whole-buffer PT and ETE decoding,
+the PT code-image geometry and parts of the timeline, ring and capture modules. Further Vesper paths
 are opt-in through `*_vesper` functions and `vesper` submodules, described
 below; the Rust versions remain the defaults there. Rust supplies file reads,
-child launch and reaping, the default capture session guard, and the default
-discovery and replay paths.
+child launch and reaping, and the default discovery and replay paths.
 
 ## Lens reverse watchpoints
 
@@ -106,6 +105,10 @@ constructor registers the arena with `@vesper/chrono-watch`. Vesper arms
 the mapping, scans for written pages, rearms it and releases the watch
 before Rust unmaps the region. Rust owns the mapping and immutable page
 snapshots. All three constructors use the same epoch and replay API.
+With the Vesper port linked, all three merge the sorted page indices with
+pending shards from interrupted snapshots in `@vesper/chrono-arena`.
+Run `aspect ci flip-gate -- chrono-dirty-shards` to compare that merge
+with the Rust bitmap scan and exercise the checkpoint and replay tests.
 `arena::probe_write_tracking` exercises the available mechanisms.
 
 To require both asynchronous paths on Linux x86-64 or AArch64, set
@@ -148,11 +151,14 @@ for the reference had the following SHA-256 digests.
 | libvulkan_lvp.so | 1,201,287 | `e50da6c31077f2f255daf5494c9bd903092b367ea1739b21cfe32469661f7c59` |
 | libLLVM.so.22.1 | 17,320,409 | `ec38027999722196fd214aa7648caa5b8e27b20ee253e2ca3114d48d5f376288` |
 
-The opt-in `trace::decode_packets` and `trace::decode_elements` calls accept
-the same byte streams as the Rust PT and ETE decoders. Set `resync` to
-start at the first synchronization packet. Their differential tests
-compare every two-byte prefix, synchronized continuations and streams
-from the independent encoders in `tests/ipt.rs` and `tests/ete.rs`.
+`ipt::decode_packets` and `ete::decode_elements` use Vesper for strict
+whole-buffer decoding. For incremental decoding, the Rust iterators
+`PtDecoder` and `EteDecoder` yield one item at a time. To start at the
+first synchronization packet, pass `true` for `resync` to
+`trace::decode_packets` or `trace::decode_elements`.
+The differential tests compare full results against the iterators for
+every two-byte prefix, synchronized continuations and streams from the
+independent encoders in `tests/ipt.rs` and `tests/ete.rs`.
 
 To replay a recorded Intel PT stream, set `VESPER_LLDB_INTELPT` to
 [LLDB's intelpt-trace directory at llvmorg-20.1.8](https://github.com/llvm/llvm-project/tree/llvmorg-20.1.8/lldb/test/API/commands/trace/intelpt-trace)
@@ -195,11 +201,11 @@ AUX head and copies directly into the caller's result. The Vesper wait
 loop observes only the named child with `waitid(WNOWAIT)`. On exit,
 it disables the event before the final snapshot. It closes the descriptor
 on setup errors and releases both mappings before closing a successful
-session. Rust launches and reaps the child in both paths. In
-`capture_command`, Rust also owns the release pipe, collection loop and
-session guard. In `capture_command_vesper`, Vesper sends the release
-newline, closes the pipe, grows the payload, preserves loss notifications
-across drains and releases the session on success or error.
+session. Rust launches and reaps the child. Both `capture_command` and
+`capture_command_vesper` use Vesper to send the release newline, close
+the pipe, grow the payload, preserve loss notifications across drains and
+release the session on success or error. The data ring reader leaves an
+incomplete record at the tail until its full body is published.
 
 The differential suite uses real child processes with generated rings
 and file-backed mappings to cover data-only loss events, wraps, overruns,

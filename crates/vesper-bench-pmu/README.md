@@ -28,9 +28,9 @@ Vesper packages under [`vesper/`](vesper):
   `vesper/src-linux`) holds hardware-counter math, generic event encodings,
   sysfs format parsing, perf group-read decoding and the perf mmap seqlock
   reads. `build.rs` links its event encoder, `@vesper/bench-pmu-port`
-  (`port/events_port`), into the crate. The opt-in
-  `resolve_event_vesper` resolves sysfs events through Vesper; the default
-  resolver is Rust. The extended-event decoder accepts the kernel group
+  (`port/events_port`), into the crate. The public `resolve_event` and
+  `resolve_event_vesper` names share the Vesper resolver. Rust supplies
+  device callbacks and keeps the earlier resolver as a test oracle. The extended-event decoder accepts the kernel group
   header and one through eight value/ID pairs and checks the whole input
   before writing caller storage.
 - `@vesper/bench-alloc` ([`vesper/alloc`](vesper/alloc)) folds
@@ -43,6 +43,18 @@ Vesper packages under [`vesper/`](vesper):
   and Vesper observers on pinned hardware counters.
 
 ## Group-read provider
+
+On supported Linux hosts, `PerfGroup` and `PerfEventSet` send the kernel
+read buffer to `@vesper/bench-pmu-port`. Vesper checks the size, time
+fields and event IDs before publishing values in request order. The fixed
+pair also requires distinct, nonzero requested IDs. Vesper computes the
+extended event deltas. Rust owns the descriptors and window lifecycle.
+
+Run `aspect ci flip-gate -- bench-pmu-group` for deterministic comparisons
+against the Rust test oracles. On a host that permits hardware events,
+`cargo test --locked --release -p vesper-bench-pmu --lib linux::extended_tests::live_group_parity -- --exact --ignored`
+compares both decoders on identical kernel reads over 64 windows. This
+test fails if the hardware counters cannot be opened or fully scheduled.
 
 `PerfGroup::open()` creates one current-thread cycles/instructions perf-event
 group, then the safe `WindowObserver` implementation enables/disables it around
