@@ -1,0 +1,77 @@
+"""Run stream traces on the evaluator, native executable and Wasm component."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_FIXTURES = "tests/fixtures/verified_streams"
+_STREAM = "packages/vesper-std/stream/src/lib.ves"
+_MANIFEST = '[package]\nname = "@vesper-test/traces"\nedition = "2026"\nversion = "0.1.0"\n'
+_EXPECTED = 42
+# The single-module evaluator needs the implementations without unrelated
+# effects. Take the declarations directly from the library, including impls.
+_SECTIONS = [
+    ("pub trait Stream[", "pub trait EffStream["),
+    ("pub struct Counter {", "pub affine struct SeqStream["),
+    ("pub affine struct Take[", "pub affine struct Skip["),
+    ("pub affine struct Zip[", "pub affine struct Peekable["),
+    ("pub affine struct Chunks[", "pub affine struct IntersperseSeq["),
+]
+
+def _library(text):
+    sections = []
+    for start, end in _SECTIONS:
+        if text.count(start) != 1 or text.count(end) != 1 or text.index(end) <= text.index(start):
+            fail("Cannot locate standard stream declaration " + start)
+        sections.append(text[text.index(start):text.index(end)])
+    return "\n".join(sections)
+
+def _native(ctx, cli, work, source, verified):
+    output = work + ("/verified" if verified else "/native")
+    args = ["--codegen", "verified"] if verified else []
+    check(ctx, cli, ["build"] + args + [source, "-o", output], work)
+    check(ctx, "chmod", ["+x", output], work)
+    status = command(ctx, output, [], work).status()
+    if status.code != _EXPECTED:
+        fail("%s returned %s" % (output, status.code))
+
+def _parity(ctx):
+    if len(ctx.args.tool_args) != 1:
+        fail("Pass the shipped Linux CLI path")
+    root = ctx.std.env.current_dir()
+    fs = ctx.std.fs
+    cli = root_path(root, ctx.args.tool_args[0])
+    runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    for name in ["delegation", "nested"]:
+        work = scratch_dir(ctx, "stream-" + name + "-")
+        package = work + "/case"
+        fs.create_dir_all(package + "/src")
+        fs.write(package + "/Loom.toml", _MANIFEST)
+        file = package + "/src/lib.ves"
+        body = fs.read_to_string(root + "/" + _FIXTURES + "/" + name + ".ves")
+        nested = name == "nested"
+        if nested:
+            body = _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + body
+        fs.write(file, body)
+        value = capture(ctx, cli, ["run", package if nested else file], work).strip()
+        if value != str(_EXPECTED):
+            fail(name + ": evaluator returned " + value)
+        _native(ctx, cli, work, package, False)
+        wasm = work + "/case.wasm"
+        check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
+        actual = capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
+        if actual != value:
+            fail(name + ": Wasm returned " + actual)
+        ctx.std.io.stdout.write(name + ": evaluator, native and Wasm agree\n")
+        if not nested:
+            _native(ctx, cli, work, file, True)
+            ctx.std.io.stdout.write(name + ": verified executable agrees\n")
+        else:
+            ctx.std.io.stdout.write("Nested verified execution remains open in #8578 (ChunkSeq)\n")
+    return 0
+
+test_stream_parity = task(
+    kind = "test-stream-parity",
+    group = ["ci"],
+    summary = "Check stream order and repeated exhaustion on Linux",
+    implementation = _parity,
+    args = {"tool_args": args.trailing_var_args(description = "Shipped CLI executable")},
+)
