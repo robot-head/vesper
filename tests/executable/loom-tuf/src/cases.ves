@@ -9,6 +9,8 @@
 // blob as `@<id>`. See docs/maintenance/record-and-replay.md.
 use @vesper/loom-tuf::{
     Attempt,
+    BaseUrl,
+    TufError,
     Limits,
     Request,
     Script,
@@ -20,14 +22,22 @@ use @vesper/loom-tuf::{
     ck_decode,
     ck_encode,
     new_script,
+    parse_base_url,
+    source_network,
     script_step,
     source_local,
     source_script,
+    store_close,
+    store_create,
+    store_load,
+    store_open,
     tuf_sha256_hex,
+    update,
     verify,
 };
 use @vesper-std/fs::sys::{os_close, os_create_dir_mode, os_create_private, os_remove_dir, os_write};
 use self::check::{Report, check, say};
+use self::serve::{finish_server, start_server};
 use self::files::{bytes_of, make_dir, path_of, remove_tree, scratch, write_file};
 
 const BYTE_NEWLINE: u8 = 10;
@@ -45,6 +55,7 @@ const DECIMAL: u64 = 10;
 const HEX_RADIX: u64 = 16;
 const DIR_MODE: u32 = 493;
 const BYTE_SLASH: u8 = 47;
+const LOOPBACK_MS: u64 = 5000;
 
 // Where every blob of a golden lives: its id, and the span of its data.
 pub struct Blobs {
@@ -382,6 +393,145 @@ fn compare(inout report: Report, number: u64, in attempt: Attempt, in expect: Ex
     }
 }
 
+// The same request through the durable path with a fresh store: the answer
+// is the verifier's, and the store then holds exactly the last progress the
+// verifier reported (nothing when it reported none).
+fn durable_case(
+    inout report: Report,
+    number: u64,
+    in request: Request,
+    in metadata_dir: Slice[u8],
+    in targets_dir: Slice[u8],
+    in root: Slice[u8],
+    in expect: Expect,
+) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let directory = path_of(in root, in "store");
+    let created = store_create(in directory.as_slice());
+    let store = match created {
+        Result::Ok(opened) => opened,
+        Result::Err(error) => {
+            failure(inout report, number, in "store create", in error.message.as_slice(), in "ok".as_bytes());
+            return;
+        },
+    };
+    let mut source = source_local(in metadata_dir, in targets_dir);
+    let outcome = update(in request, inout source, sink store);
+    match outcome {
+        Result::Ok(verified) => {
+            if !expect.ok {
+                failure(inout report, number, in "durable succeeded", in verified.sha256.as_slice(), in expect.message.as_slice());
+                return;
+            }
+            let state = state_hash(in verified.checkpoint.as_slice(), request.limits.checkpoint_bytes);
+            check(inout report, same(in state.as_slice(), in expect.state.as_slice()) && verified.length == expect.length, in "durable result");
+        },
+        Result::Err(error) => {
+            if expect.ok || !same(in error.message.as_slice(), in expect.message.as_slice()) {
+                failure(inout report, number, in "durable error", in error.message.as_slice(), in expect.message.as_slice());
+                return;
+            }
+            check(inout report, true, in "durable error");
+        },
+    }
+    // The lock was released: the store reopens, and holds the progress.
+    let reopened = match store_open(in directory.as_slice()) {
+        Result::Ok(again) => again,
+        Result::Err(error) => {
+            // Nothing was committed: open refuses a store with no checkpoint.
+            check(inout report, same(in expect.progress.as_slice(), in "-".as_bytes()), in "durable store without progress");
+            return;
+        },
+    };
+    let mut held = reopened;
+    let loaded = store_load(in held, request.limits.checkpoint_bytes);
+    store_close(inout held);
+    match loaded {
+        Result::Ok(Option::Some(wire)) => {
+            let state = state_hash(in wire.as_slice(), request.limits.checkpoint_bytes);
+            check(inout report, same(in state.as_slice(), in expect.progress.as_slice()), in "durable state is the last progress");
+        },
+        Result::Ok(Option::None) => {
+            check(inout report, same(in expect.progress.as_slice(), in "-".as_bytes()), in "durable state absent without progress");
+        },
+        Result::Err(error) => {
+            failure(inout report, number, in "store load", in error.message.as_slice(), in "ok".as_bytes());
+        },
+    }
+}
+
+// Whether some recorded request failed instead of being answered.
+fn has_error_step(in script: Script) -> bool {
+    for i in 0..script.outcomes.len() {
+        if script.outcomes.try_get(i).unwrap_or(0) == OUTCOME_ERROR {
+            return true;
+        }
+    }
+    false
+}
+
+fn base_url(port: u64, in suffix: Str) -> Result[BaseUrl, TufError] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "http://127.0.0.1:".as_bytes());
+    push_port(inout text, port);
+    text.extend(in suffix.as_bytes());
+    parse_base_url(in text.as_slice())
+}
+
+fn push_port(inout text: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    if rest == 0 {
+        digits.push(BYTE_ZERO);
+    }
+    while rest > 0 {
+        digits.push(BYTE_ZERO +% wrapping_u8(rest % DECIMAL));
+        rest = rest / DECIMAL;
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k = k -% 1;
+        text.push(digits.try_get(k).unwrap_or(0));
+    }
+}
+
+// The same network case over real loopback sockets: a forked server answers
+// the recorded requests, the verifier fetches them over TCP and gets the
+// recorded answer.
+fn loopback_case(
+    inout report: Report,
+    number: u64,
+    in request: Request,
+    in script: Script,
+    in expect: Expect,
+    limit: u64,
+) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    let server = match start_server(in script) {
+        Option::Some(s) => s,
+        Option::None => {
+            failure(inout report, number, in "loopback server", in "".as_bytes(), in "started".as_bytes());
+            return;
+        },
+    };
+    let metadata = match base_url(server.port, in "/m") {
+        Result::Ok(u) => u,
+        Result::Err(error) => {
+            failure(inout report, number, in "metadata url", in error.message.as_slice(), in "ok".as_bytes());
+            return;
+        },
+    };
+    let targets = match base_url(server.port, in "/t") {
+        Result::Ok(u) => u,
+        Result::Err(error) => {
+            failure(inout report, number, in "targets url", in error.message.as_slice(), in "ok".as_bytes());
+            return;
+        },
+    };
+    let mut source = source_network(sink metadata, sink targets, LOOPBACK_MS, LOOPBACK_MS);
+    let attempt = verify(in request, inout source);
+    compare(inout report, number, in attempt, in expect, limit);
+    check(inout report, finish_server(in server), in "loopback server answered every request");
+}
+
 // Replay every case of `text`; the number of cases.
 pub fn replay(inout report: Report, in text: Slice[u8], first: u64) -> u64 eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
     let blobs = index_blobs(in text);
@@ -508,6 +658,9 @@ fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64
         compare(inout report, number, in attempt, in expect, limits.checkpoint_bytes);
         check(inout report, source.script.mismatch.len() == 0, in "script followed");
         check(inout report, source.script.next == steps, in "script consumed");
+        if expect.ok && !has_error_step(in source.script) {
+            loopback_case(inout report, number, in request, in source.script, in expect, limits.checkpoint_bytes);
+        }
     } else {
         if !absent_metadata {
             let _ = make_dir(in metadata_dir.as_slice());
@@ -529,6 +682,9 @@ fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64
         let mut source = source_local(in metadata_dir.as_slice(), in targets_dir.as_slice());
         let attempt = verify(in request, inout source);
         compare(inout report, number, in attempt, in expect, limits.checkpoint_bytes);
+        if !has_previous {
+            durable_case(inout report, number, in request, in metadata_dir.as_slice(), in targets_dir.as_slice(), in root.as_slice(), in expect);
+        }
     }
     remove_tree(in root.as_slice());
     pos
