@@ -652,7 +652,61 @@ fn scope_id(in b: Slice[u8], in doc: Document, path: Path) -> u64 eff [Fail[u64]
             return i;
         }
     }
-    Fail::raise(PARSE)
+    NONE
+}
+
+copy struct MissingScope {
+    source: u64,
+    path: Path,
+    world: bool,
+}
+
+fn missing_scope(
+    in b: Slice[u8],
+    in doc: Document,
+    missing: MissingScope,
+    in gated: Slice[Path],
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let path = missing.path;
+    let p = package_name(in doc, path.package);
+    if !p.declared {
+        message.extend(in "package '".as_bytes());
+        write_name(in b, p, empty(), inout message);
+        message.extend(in "' not found. known packages:\n    ".as_bytes());
+        write_name(in b, package_name(in doc, ROOT_PACKAGE), empty(), inout message);
+    } else if missing.source == path.package {
+        for hidden in gated {
+            if hidden.package == path.package && same(in b, path.name, hidden.name) {
+                if missing.world {
+                    message.extend(
+                        in "found a reference to a world which is excluded due to its feature not being activated"
+                            .as_bytes()
+                    );
+                } else {
+                    message.extend(
+                        in "found a reference to a interface which is excluded due to its feature not being activated"
+                            .as_bytes()
+                    );
+                }
+                Fail::raise(PARSE);
+            }
+        }
+        message.extend(in "interface or world `".as_bytes());
+        message.extend(in b[path.name.pos..path.name.end]);
+        message.extend(in "` does not exist".as_bytes());
+    } else {
+        if missing.world {
+            message.extend(in "world '".as_bytes());
+        } else {
+            message.extend(in "interface '".as_bytes());
+        }
+        message.extend(in b[path.name.pos..path.name.end]);
+        message.extend(in "' not found in package '".as_bytes());
+        write_name(in b, p, empty(), inout message);
+        message.push(APOSTROPHE);
+    }
+    Fail::raise(PARSE);
 }
 
 fn add(inout doc.{items}: Document, member: Member) eff [Fail[u64]] {
@@ -1397,15 +1451,26 @@ fn check_dependencies(count: u64, in edges: Slice[Edge]) eff [Fail[u64]] {
 
 // Resolve names once before world expansion so copied members retain
 // the original interface identity even if two packages use the same name.
-fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) eff [Fail[u64]] {
+fn resolve_uses(
+    in b: Slice[u8],
+    inout doc: Document,
+    in aliases: Slice[Alias],
+    in gated: Slice[Path],
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
     let mut edges = ChunkSeq::new[Edge]();
     let mut dependencies = ChunkSeq::new[Edge]();
+    let mut foreign: Option[MissingScope] = Option::None;
     for a in aliases {
         for i in 0..doc.scopes.len() {
             let s = scope(in doc, i);
             check(s.package != a.owner || !same(in b, a.name, s.name));
         }
         let id = scope_id(in b, in doc, a.path);
+        if id == NONE {
+            let missing = MissingScope { source: a.owner, path: a.path, world: false };
+            missing_scope(in b, in doc, missing, in gated, inout message);
+        }
         if a.owner != a.path.package {
             // A qualified file-level use names an interface. A
             // dependency world is selected by its full include path.
@@ -1437,8 +1502,32 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
             edges.push(Edge { source, target: path.package });
         }
         m.target = scope_id(in b, in doc, path);
+        if m.target == NONE {
+            // Resolve local names before linking packages, then report
+            // missing dependencies before errors in the root package.
+            let missing = MissingScope { source, path, world: m.kind == INCLUDE };
+            if source == path.package {
+                missing_scope(in b, in doc, missing, in gated, inout message);
+            }
+            if let Option::Some(first) = foreign {
+                if source == ROOT_PACKAGE || first.source != ROOT_PACKAGE {
+                    continue;
+                }
+            }
+            foreign = Option::Some(missing);
+            continue;
+        }
         let s = scope(in doc, m.target);
-        check(s.world == (m.kind == INCLUDE));
+        if s.world != (m.kind == INCLUDE) {
+            message.extend(in "name `".as_bytes());
+            message.extend(in b[name.pos..name.end]);
+            if s.world {
+                message.extend(in "` is defined as a world, not an interface".as_bytes());
+            } else {
+                message.extend(in "` is defined as an interface, not a world".as_bytes());
+            }
+            Fail::raise(PARSE);
+        }
         if uses {
             dependencies.push(Edge { source: m.owner, target: m.target });
             m.prefix = s.name;
@@ -1446,6 +1535,9 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
             m.name = s.name;
         }
         doc.items.try_set(i, m);
+    }
+    if let Option::Some(missing) = foreign {
+        missing_scope(in b, in doc, missing, in gated, inout message);
     }
     for i in 0..doc.packages.len() {
         check(package_name(in doc, i).declared);
@@ -1618,6 +1710,11 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     parse_request(in b, in world, false, inout message)
 }
 
+fn missing_header(inout message: ChunkSeq[u8]) eff [Fail[u64]] {
+    message.extend(in "no `package` header was found in any WIT file for this package".as_bytes());
+    Fail::raise(PARSE);
+}
+
 pub fn parse_request(
     in b: Slice[u8],
     in world: Str,
@@ -1626,10 +1723,25 @@ pub fn parse_request(
 ) -> Document eff [Fail[u64]] {
     let mut doc = document(in b, ROOT_PACKAGE);
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
-    check(named(in b, keyword(in doc, inout c), in "package"));
-    let _ = package_header(in b, inout doc, inout c);
-    expect(in doc, inout c, SEMI);
+    if c.end == 0 {
+        missing_header(inout message);
+    }
+    let mut has_header = false;
+    if named(in b, token(in doc, c).text, in "package") {
+        let _ = keyword(in doc, inout c);
+        let _ = package_header(in b, inout doc, inout c);
+        has_header = eat(in doc, inout c, SEMI);
+    }
+    if !has_header {
+        // Single-file syntax is checked before the resolver requires a
+        // root package. Reserve its slot while parsing nested packages.
+        c.pos = 0;
+        doc.packages.clear();
+        let mut stub = empty();
+        let _ = package_id(in b, inout doc, inout stub, empty(), empty(), true);
+    }
     let mut aliases = ChunkSeq::new[Alias]();
+    let mut gated = ChunkSeq::new[Path]();
     while c.pos < c.end {
         if doc.current != ROOT_PACKAGE && eat(in doc, inout c, RBRACE) {
             doc.current = ROOT_PACKAGE;
@@ -1694,6 +1806,9 @@ pub fn parse_request(
             }
         }
         if !enabled {
+            if gated.len() < MAX_SCOPES {
+                gated.push(Path { package: doc.current, name });
+            }
             for i in pos..doc.items.len() {
                 let kind = item(in doc, i).kind;
                 check(kind > VARIANT && kind != ALIAS);
@@ -1713,12 +1828,15 @@ pub fn parse_request(
         });
     }
     check(doc.current == ROOT_PACKAGE);
+    if !has_header {
+        missing_header(inout message);
+    }
     for t in doc.tokens.as_slice() {
         if t.kind == IDENT && t.text.end -% t.text.pos > MAX_IDENT {
             return Fail::raise(TOO_LARGE);
         }
     }
-    resolve_uses(in b, inout doc, in aliases.as_slice());
+    resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
     for i in 0..doc.items.len() {
         if item(in doc, i).kind == INCLUDE {
             expand_worlds(in b, inout doc);
