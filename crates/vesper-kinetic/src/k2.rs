@@ -11,7 +11,11 @@ use crate::world::{DistanceConstraint, SphereCollider, World, WorldConfig};
 /// Words of one body record, in the canonical hash order.
 const BODY_WORDS: usize = 10;
 /// A tile holds ten columns of `TILE_WIDTH` lanes.
-const TILE_WORDS: usize = 10 * TILE_WIDTH;
+const TILE_WORDS: usize = BODY_WORDS * TILE_WIDTH;
+// One digest, both digests (SHA-256 then BLAKE3) and where the second starts.
+const DIGEST_BYTES: usize = 32;
+const BOTH_DIGESTS_BYTES: usize = 2 * DIGEST_BYTES;
+const BLAKE3_OFFSET: usize = DIGEST_BYTES;
 const SEEDS: u64 = 24;
 
 struct Rng(u64);
@@ -106,10 +110,16 @@ fn rust_words(tiles: &TiledBodies) -> Vec<u32> {
     out
 }
 
-fn vesper_hash(v: &port::vesper__kinetic__tile__TiledBodies, tick: u64) -> ([u8; 32], [u8; 32]) {
-    let mut out = [0u8; 64];
+fn vesper_hash(
+    v: &port::vesper__kinetic__tile__TiledBodies,
+    tick: u64,
+) -> ([u8; DIGEST_BYTES], [u8; DIGEST_BYTES]) {
+    let mut out = [0u8; BOTH_DIGESTS_BYTES];
     assert!(port::tiled_bodies_hash(v, tick, &mut out));
-    (out[..32].try_into().unwrap(), out[32..].try_into().unwrap())
+    (
+        out[..BLAKE3_OFFSET].try_into().unwrap(),
+        out[BLAKE3_OFFSET..].try_into().unwrap(),
+    )
 }
 
 fn assert_same_tiles(
