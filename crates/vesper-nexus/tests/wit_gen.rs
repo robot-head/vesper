@@ -193,7 +193,7 @@ fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn wit_long_identifiers_are_bounded_by_source_and_output_size() {
+fn wit_long_identifiers_and_repeated_names_match_the_generator() {
     use std::fmt::Write;
 
     for len in [256, 257, 4096] {
@@ -217,10 +217,9 @@ fn wit_long_identifiers_are_bounded_by_source_and_output_size() {
     }
     write!(source, " }} world w {{ import {interface}; }}").unwrap();
     assert!(source.len() < MAX_WIT_BYTES);
-    assert_eq!(
-        wit_bindings(source.as_bytes(), "").unwrap_err(),
-        WIT_TOO_LARGE
-    );
+    let expected = generate(&source, None).unwrap();
+    assert!(expected.vesper.len() > NAME_BYTES * RESOURCES);
+    compare_port(&source, "", &expected);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1088,6 +1087,37 @@ fn independent_scopes_do_not_consume_dependency_depth() {
         selector,
         &generate(&source, Some(selector)).unwrap(),
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn generated_lengths_follow_expanded_guest_and_host_names() {
+    use std::fmt::Write;
+
+    const NAME_BYTES: usize = 45_000;
+    const LARGE_TEXT: usize = 16 * 1024 * 1024;
+    let name = "a".repeat(NAME_BYTES);
+    for (import, members) in [(true, 390), (false, 50)] {
+        let mut source = format!("package a:b; interface {name} {{");
+        for i in 0..members {
+            if import {
+                write!(source, " resource r{i};").unwrap();
+            } else {
+                write!(source, " op{i}: func();").unwrap();
+            }
+        }
+        let direction = if import { "import" } else { "export" };
+        write!(source, " }} world w {{ {direction} {name}; }}").unwrap();
+        assert!(source.len() < MAX_WIT_BYTES);
+        let expected = generate(&source, None).unwrap();
+        let large = if import {
+            &expected.vesper
+        } else {
+            &expected.rust
+        };
+        assert!(large.len() > LARGE_TEXT);
+        compare_port(&source, "", &expected);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
