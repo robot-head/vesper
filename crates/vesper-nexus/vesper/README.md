@@ -160,6 +160,8 @@ The integration test checks 128,000 operations against the Rust table and an ind
 
 ## WIT bindings
 
+The reader validates `@external-id("…")` string metadata using the Nexus `wit-parser` 0.261 rules. Escapes may represent Unicode scalars or UTF-8 byte sequences. Generated declarations and export lookup use the declared WIT names.
+
 The source and the world selector each accept one leading UTF-8 byte order mark. The reader checks the complete input for forbidden Unicode characters, including inside comments. An invalid source produces `WIT_PARSE`. An invalid selector on a valid package produces `WIT_WORLD`. The native reader uses an empty selector for automatic selection.
 
 A WIT source can declare dependency packages in top-level `package ns:name@version { … }` blocks after its root header. The reader resolves qualified paths in interface imports, exports, type uses, file aliases and world includes. Declarations may follow their users. A dependency path must name the exact version, including prerelease and build suffixes. A short world selector and the empty selector search the root. A qualified selector can name a dependency world and omit the version when there is an exact unversioned package or a single matching version. The reader rejects missing packages, dependency cycles and nested package blocks inside other package blocks. It handles at most 256 packages and 256 combined scope and alias declarations from one source. It does not load external WIT files.
@@ -177,6 +179,8 @@ The lookup resolves local instances built from exports and one level of nested c
 `tests/wit_gen.rs` compares both outputs to the Rust generator and six checked-in golden files. It exercises the generated host code with Wasmtime, compares acceptance and successful outputs for 600 deterministic mutations and 289 pairs of package and stability versions, and covers shared record chains, selected worlds, nested signatures, keywords and typed rejections. Run the ignored `abba_wit_bindings` test to time both targets over the plugin, KV and handles fixtures. The native test measures both the separate entry points and a single combined call.
 
 To run the upstream WIT comparison, set `VESPER_WIT_UI` to the absolute `tests/ui` directory from the pinned `wit-parser` 0.261.0 source. Run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_single_sources --ignored` with the Vesper build of the crate. This test reads 222 standalone WIT files directly in that directory and its `parse-fail` subdirectory. It runs the default selector and every resolved root world. The 266 comparisons cover 44 generated pairs of binding texts, 163 parse errors, 38 selection errors and 21 unsupported inputs. All 21 compare the exact item and construct with Rust. Separate fixtures compare both declaration labels in name collisions, including the implicit method receiver. The test excludes multi-file package directories.
+
+For the component dependency's additional corpus, also set `VESPER_WIT_COMPAT_UI` to the `tests/ui` directory of `wit-parser` 0.263.0. The same test checks 226 files and 273 selections against the Nexus resolver. Its interpretation of `@external-id` on worlds, interfaces and includes differs from the fixture directory's classification.
 
 ## Reproduce the scalar differential
 

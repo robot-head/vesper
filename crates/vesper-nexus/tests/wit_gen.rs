@@ -279,10 +279,18 @@ fn wit_resources_resolve_through_plain_aliases() {
 #[test]
 #[ignore = "set VESPER_WIT_UI to the wit-parser 0.261.0 tests/ui directory"]
 fn upstream_wit_single_sources() {
-    use std::{env, fs};
-    const FILES: usize = 222;
-    const EXPECTED: (usize, usize, usize, usize) = (44, 163, 38, 21);
-    let root = PathBuf::from(env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui"));
+    let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
+    check_wit_sources(root.into(), 222, (44, 163, 38, 21));
+    // The component dependency's fixtures add external IDs. The Nexus
+    // resolver remains the oracle, even for inputs under parse-fail.
+    if let Some(root) = std::env::var_os("VESPER_WIT_COMPAT_UI") {
+        check_wit_sources(root.into(), 226, (48, 164, 40, 21));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_wit_sources(root: PathBuf, count: usize, expected_counts: (usize, usize, usize, usize)) {
+    use std::fs;
     let mut files = Vec::new();
     for dir in [root.clone(), root.join("parse-fail")] {
         for entry in fs::read_dir(dir).unwrap() {
@@ -293,7 +301,7 @@ fn upstream_wit_single_sources() {
         }
     }
     files.sort();
-    assert_eq!(files.len(), FILES);
+    assert_eq!(files.len(), count, "{root:?}");
     let (mut accepted, mut parse, mut world, mut unsupported) = (0, 0, 0, 0);
     for path in files {
         let source = fs::read_to_string(&path).unwrap();
@@ -340,7 +348,61 @@ fn upstream_wit_single_sources() {
             }
         }
     }
-    assert_eq!((accepted, parse, world, unsupported), EXPECTED);
+    assert_eq!(
+        (accepted, parse, world, unsupported),
+        expected_counts,
+        "{root:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_external_ids_preserve_declared_binding_names() {
+    // Nexus uses wit-parser 0.261 semantics for metadata, including on
+    // worlds and includes. External IDs do not rename WIT exports.
+    const SOURCE: &str = r#"package ex:test@1.0.0;
+        @external-id("external:iface") interface api {
+            @external-id("\u{1_f980}") record pair { x: u32, y: u32 }
+            @external-id("\c3\a9") call: func(arg: pair);
+        }
+        @external-id("other") world base {
+            @external-id("a\"b\\c\n\t\r\'") import api;
+            @since(version = 1.0.0) @external-id("/* not a comment */") export run: func();
+        }
+        world child { @external-id("parent") include base; }"#;
+    for selector in ["base", "child"] {
+        let expected = generate(SOURCE, Some(selector)).unwrap();
+        compare_port(SOURCE, selector, &expected);
+        assert_exports(SOURCE, selector, "(component)", "run");
+    }
+    let failure = generate(SOURCE, None).unwrap_err();
+    assert!(matches!(failure, WitGenError::World(_)));
+    compare_diagnostic(SOURCE, "", Some(&failure));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_external_ids_validate_strings_and_reject_duplicate_function_metadata() {
+    for attribute in [
+        r#"@external-id(foo)"#,
+        r#"@external-id("x") @external-id("y")"#,
+        r#"@external-id("\q")"#,
+        r#"@external-id("\fe")"#,
+        r#"@external-id("\c3x\a9")"#,
+        r#"@external-id("\u{}")"#,
+        r#"@external-id("\u{01_}")"#,
+        r#"@external-id("\u{d800}")"#,
+        r#"@external-id("\u{110000}")"#,
+        r#"@external-id("\u{10000000000000000}")"#,
+        r#"@external-id("unterminated)"#,
+        "@external-id(\"line\nbreak\")",
+    ] {
+        let source = format!("package a:b; world w {{ {attribute} import f: func(); }}");
+        let error = generate(&source, None).unwrap_err();
+        assert!(matches!(error, WitGenError::Parse(_)), "{attribute}");
+        compare_diagnostic(&source, "", Some(&error));
+        assert_eq!(wit_bindings(source.as_bytes(), "").unwrap_err(), WIT_PARSE);
+    }
 }
 
 fn golden(name: &str) -> PathBuf {
