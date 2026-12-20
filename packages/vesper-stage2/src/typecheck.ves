@@ -297,6 +297,7 @@ copy struct Binding {
     open: u64,
 }
 
+const EXTEND_SEQUENCE: Str = "extend";
 const EXTEND_FROM_SLICE: Str = "extend_from_slice";
 
 fn sequence_binding(in tc: Tc, expr: Ex) -> u64 {
@@ -365,7 +366,7 @@ fn check_sequence_unborrowed(inout tc: Tc, site: Ex) {
     }
 }
 
-fn check_region_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
+fn check_sequence_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
     let source = a.ex(arg);
     let mut base = arg;
     if source.kind == X_CALL {
@@ -391,7 +392,7 @@ fn check_region_extension(inout tc: Tc, in a: Ast, target: u64, arg: u64) {
             return;
         }
     }
-    projection_fault(inout tc, source, ProjectionError::Overlapping);
+    projection_fault(inout tc, source, ProjectionError::SelfExtension);
 }
 
 // One kind a use of an open binding settled to, or the hint it gives.
@@ -466,6 +467,7 @@ enum ProjectionError: _ {
     TupleIndex = 15,
     FrozenSequence = 16,
     LiveSequenceView = 17,
+    SelfExtension = 18,
 }
 
 copy struct ProjectionFault {
@@ -4819,7 +4821,11 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
         && call_argument_is_place(in tc, in a, value)
         && projected_argument_pass(in tc, in a, pass, ty) == TyPass::Sink
     {
-        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink, NONE32));
+        if borrowed_match_place(in tc, in a, value) {
+            projection_fault(inout tc, site, ProjectionError::Moving);
+        } else {
+            tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink, NONE32));
+        }
     }
 }
 
@@ -8067,16 +8073,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             let chunk = tname == tc.world.k.chunk_seq || regional;
                             for ai in 0..e.n {
                                 let av = call_arg_expr(in a, e, ai);
-                                if regional
-                                    && (is_op(in tc, mname, in "extend")
-                                        || is_op(in tc, mname, in EXTEND_FROM_SLICE))
+                                if chunk
+                                    && (is_op(in tc, mname, in EXTEND_SEQUENCE)
+                                        || (regional && is_op(in tc, mname, in EXTEND_FROM_SLICE)))
                                 {
-                                    check_region_extension(inout tc, in a, ce.a, av);
+                                    check_sequence_extension(inout tc, in a, ce.a, av);
                                 }
                                 let pt = seq_arg_goal(inout tc, bt, mname, ai, e.n);
                                 let at = check_expr(inout tc, in a, av, pt);
                                 if regional
-                                    && (is_op(in tc, mname, in "extend")
+                                    && (is_op(in tc, mname, in EXTEND_SEQUENCE)
                                         || is_op(in tc, mname, in EXTEND_FROM_SLICE))
                                 {
                                     let source = tc.types.name(at);
@@ -8140,7 +8146,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 tc.bool_ty
                             } else if is_op(in tc, mname, in "push")
                                 || is_op(in tc, mname, in "clear")
-                                || is_op(in tc, mname, in "extend")
+                                || is_op(in tc, mname, in EXTEND_SEQUENCE)
                                 || (regional && is_op(in tc, mname, in EXTEND_FROM_SLICE))
                                 || is_op(in tc, mname, in "resize")
                                 || is_op(in tc, mname, in "truncate")
@@ -9597,6 +9603,8 @@ pub fn typecheck_ast_traits(
             "E0300 a projected parameter requires a place at "
         } else if fault.kind == ProjectionError::Overlapping {
             "E0301 overlapping projected argument loans at "
+        } else if fault.kind == ProjectionError::SelfExtension {
+            "E0301 extend cannot read from the sequence it writes at "
         } else if fault.kind == ProjectionError::InvalidPath {
             "E0300 invalid projected parameter field at "
         } else if fault.kind == ProjectionError::DuplicatePath {
