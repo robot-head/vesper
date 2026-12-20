@@ -256,7 +256,50 @@ fn read_counts(fd: &OwnedFd, ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavail
     }
     decode(&bytes[..read as usize], ids)
 }
-fn delta(before: Counts, after: Counts) -> Result<CounterDelta, Unavailable> {
+#[cfg(vesper_port)]
+fn delta_vesper(before: Counts, after: Counts) -> Result<CounterDelta, Unavailable> {
+    const NOT_SCHEDULED: u32 = 6;
+    const REGRESSION: u32 = 7;
+    const NO_EVENTS: u32 = 8;
+    let delta = binding::pmu_pair_delta(
+        before.cycles,
+        before.instructions,
+        before.enabled,
+        before.running,
+        after.cycles,
+        after.instructions,
+        after.enabled,
+        after.running,
+    );
+    let (reason, operation) = match delta.status.get() {
+        0 => {
+            return Ok(CounterDelta {
+                provider: Provider::LinuxGroupRead,
+                cycles: delta.cycles,
+                instructions: delta.instructions,
+                enabled: delta.nanos,
+                running: delta.nanos,
+                _thread_bound: PhantomData,
+            });
+        }
+        REGRESSION => (UnavailableReason::CounterRegression, "counter delta"),
+        NOT_SCHEDULED => (
+            UnavailableReason::NotFullyScheduled,
+            "window enabled/running",
+        ),
+        NO_EVENTS => (UnavailableReason::NoEvents, "window hardware events"),
+        _ => (UnavailableReason::InvalidMetadata, "counter delta"),
+    };
+    Err(Unavailable::new(reason, operation))
+}
+
+#[cfg(not(vesper_port))]
+use delta_rust as delta;
+#[cfg(vesper_port)]
+use delta_vesper as delta;
+
+#[cfg(any(test, not(vesper_port)))]
+fn delta_rust(before: Counts, after: Counts) -> Result<CounterDelta, Unavailable> {
     let subtract = |a: u64, b: u64| {
         a.checked_sub(b)
             .ok_or_else(|| Unavailable::new(UnavailableReason::CounterRegression, "counter delta"))
@@ -1001,6 +1044,86 @@ mod extended_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(vesper_port)]
+    #[test]
+    fn fixed_delta_boundaries() {
+        let values = [0, 1, 2, 1 << 63, u64::MAX - 1, u64::MAX];
+        let mut snapshots = Vec::new();
+        for cycles in values {
+            for instructions in values {
+                for enabled in values {
+                    for running in values {
+                        snapshots.push(Counts {
+                            cycles,
+                            instructions,
+                            enabled,
+                            running,
+                        });
+                    }
+                }
+            }
+        }
+        let fields = |d: CounterDelta| (d.provider, d.cycles, d.instructions, d.enabled, d.running);
+        let mut cases = 0;
+        for &before in &snapshots {
+            for &after in &snapshots {
+                assert_eq!(
+                    delta_vesper(before, after).map(fields),
+                    delta_rust(before, after).map(fields),
+                    "{before:?} -> {after:?}"
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 1_679_616);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "release ABBA timing without kernel reads"]
+    fn abba_fixed_delta() {
+        use std::{hint::black_box, time::Instant};
+        const ROUNDS: usize = 30;
+        const SAMPLES: u64 = 500_000;
+        const WARMUP: u64 = 10_000;
+        fn arm<const VESPER: bool>(samples: u64) -> u128 {
+            let start = Instant::now();
+            for _ in 0..samples {
+                let before = black_box(Counts {
+                    cycles: 101,
+                    instructions: 307,
+                    enabled: 17,
+                    running: 11,
+                });
+                let after = black_box(Counts {
+                    cycles: 130,
+                    instructions: 407,
+                    enabled: 59,
+                    running: 53,
+                });
+                let result = if VESPER {
+                    delta_vesper(before, after)
+                } else {
+                    delta_rust(before, after)
+                };
+                black_box(result.unwrap());
+            }
+            start.elapsed().as_nanos()
+        }
+        arm::<false>(WARMUP);
+        arm::<true>(WARMUP);
+        let mut pairs = Vec::new();
+        for _ in 0..ROUNDS {
+            let a = arm::<false>(SAMPLES);
+            let b = arm::<true>(SAMPLES);
+            let c = arm::<true>(SAMPLES);
+            let d = arm::<false>(SAMPLES);
+            pairs.push(format!("{}:{}", a + d, b + c));
+        }
+        println!("\nflip-gate pairs fixed_delta {}", pairs.join(" "));
+    }
+
     fn wire(words: [u64; 7]) -> Vec<u8> {
         words.into_iter().flat_map(u64::to_le_bytes).collect()
     }
