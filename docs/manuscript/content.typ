@@ -284,7 +284,7 @@ Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 
 === 2.1 Deterministic Lookahead Design Invariants
 <ch-2-1>
 
-These six invariants govern the deterministic two-token lookahead of #link(<ch-2-2>)[Section 2.2], whose left-factored productions are machine-verified to have zero `FIRST_2`/`FOLLOW_2` conflicts by `crates/vesper-oracles/tests/ll2_grammar.rs` and exercised by `crates/vesper-syntax/tests/chapter2_conformance.rs` and `crates/vesper-syntax/tests/chapter2_e2e_suite.rs`:
+These six invariants govern the deterministic two-token lookahead of #link(<ch-2-2>)[Section 2.2], whose left-factored productions are machine-verified to have zero `FIRST_2`/`FOLLOW_2` conflicts by `crates/vesper-oracles/tests/ll2_grammar.rs` and exercised by the parse replays `tests/replay/syntax-1` to `tests/replay/syntax-4`:
 
 + Type parameters and type arguments use `[...]` in place of `<...>`, and lexical rules partition `UpperIdent` (nominal types, traits, effects, enum variants, named models) from `LowerIdent` (values, functions, fields, lexical capability labels, effect-row variables, clock binders). Case alone does not separate lower-case effect-row or clock arguments from index expressions, so explicit markers handle that boundary.
 + Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @len, @cap]`), separating refinement index expressions from `UpperIdent` type arguments and explicit `eff` row arguments in *LL(1)*.
