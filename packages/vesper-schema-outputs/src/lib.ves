@@ -17,6 +17,7 @@ use @vesper-codegen/protobuf-contract::{GUEST_MAX_MAP_RECORDS, MAP_OUTPUT_PATH, 
 use @vesper-codegen/protobuf-contract::source_map::{DecodedMap, decode_map, find_generated};
 use @vesper-std/fs::{IoError, kind_dir, kind_file, read_nofollow_limit, symlink_metadata_path};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
+use @vesper/span::{Error as SpanError, Limits, Position, line_table, offset, position};
 
 pub struct ProtobufMount {
     pub module: String,
@@ -146,10 +147,8 @@ fn read_entry(
     Option::Some(opened.bytes)
 }
 
-fn read_output(
-    in output: Slice[u8],
-    max_bytes: u64
-) -> Option[OutputSources] eff [Ffi[StdFs], Fail[IoError]] {
+fn read_output(in output: Slice[u8], max_bytes: u64) -> Option[OutputSources]
+    eff [Ffi[StdFs], Fail[IoError]] {
     if symlink_metadata_path(in output).kind != kind_dir() {
         return Option::None;
     }
@@ -405,11 +404,123 @@ pub fn load_protobuf_mounts(
     Result::Ok(mounts)
 }
 
+// Each span line stores two u64 byte offsets, excluding the line ending.
+const LINE_RECORD_BYTES: usize = 16;
+const LINE_WORDS: u64 = 2;
+
+// The editor lends its snapshot and indexing limits. Never round a cursor
+// inside a surrogate pair to a nearby generated declaration.
+pub fn preview_at(
+    in mounts: Slice[SchemaMount],
+    in module: Str,
+    in preview: Str,
+    cursor: Position,
+    in limits: Limits,
+) -> Option[SchemaOrigin] {
+    handle Fail[SpanError] in {
+        let lines = line_table(in preview, in limits, LINE_RECORD_BYTES);
+        let at = offset(in preview, in lines.as_slice(), limits.max_work, cursor);
+        preview_origin(in mounts, in module, in preview, widen_u64(at))
+    } with {
+        return value => value,
+        raise(_error, _) => Option::None,
+    }
+}
+
+// Resolve only against the input mounted by the caller. A guest path never
+// grants permission to open a host file or to construct a file URI.
+pub fn definition_position(
+    in origin: SchemaOrigin,
+    in path: Str,
+    in source: Str,
+    in limits: Limits,
+) -> Option[Position] {
+    if !origin.path.as_bytes().eq(in path.as_bytes())
+        || origin.line == 0
+        || origin.byte_column == 0
+    {
+        return Option::None;
+    }
+    handle Fail[SpanError] in {
+        let lines = line_table(in source, in limits, LINE_RECORD_BYTES);
+        if origin.line > lines.len() / LINE_WORDS {
+            Option::None
+        } else {
+            let index = (origin.line -% 1) *% LINE_WORDS;
+            let start = lines.try_get(index).unwrap_or(0);
+            let end = lines.try_get(index +% 1).unwrap_or(0);
+            let column = origin.byte_column -% 1;
+            if column > end -% start {
+                Option::None
+            } else {
+                Option::Some(position(
+                    in source,
+                    in lines.as_slice(),
+                    limits.max_work,
+                    narrow_usize(start +% column),
+                ))
+            }
+        }
+    } with {
+        return value => value,
+        raise(_error, _) => Option::None,
+    }
+}
+
 test {
     fn mount_source(in text: Str, sink map: Option[SchemaProvenance]) -> SchemaMount {
         let mut source = String::new();
         source.push_str(in text);
         SchemaMount { module: String::new(), source, source_map: map }
+    }
+
+    fn test_editor_coordinates() -> bool {
+        let limits = Limits {
+            max_source_bytes: 64,
+            max_lines: 4,
+            max_metadata_bytes: 64,
+            max_work: 128,
+            max_edits: 0,
+            max_output_bytes: 0,
+            max_diagnostics: 0,
+            max_labels: 0,
+            max_fixes: 0,
+            max_text_bytes: 0,
+        };
+        let encoded = "VSJM\x01\x07/in/doc\x01\x00\x08\x02\x03\x14#/operations/receive";
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in encoded.as_bytes());
+        let preview = "x\r\n😀y";
+        let map = match json_map(
+            sink bytes,
+            preview.len(),
+            in "/in/doc".as_bytes(),
+            in "types,consumer".as_bytes(),
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut mounts = ChunkSeq::new[SchemaMount]();
+        mounts.push(
+            sink mount_source(in preview, sink Option::Some(SchemaProvenance::JsonMap(map)))
+        );
+        let cursor = Position { line: 1, character: 2 };
+        let origin = match preview_at(in mounts.as_slice(), in "", in preview, cursor, in limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let target = match definition_position(in origin, in "/in/doc", in "x\r\néy", in limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let interior = Position { line: 1, character: 1 };
+        target.line == 1
+            && target.character == 1
+            && preview_at(in mounts.as_slice(), in "", in preview, interior, in limits).is_none()
+            && definition_position(in origin, in "/in/other", in "x\néy", in limits).is_none()
+            && definition_position(in origin, in "/in/doc", in "x\n😀", in limits).is_none()
+            && definition_position(in origin, in "/in/doc", in "x\na\nb", in limits).is_none()
+            && definition_position(in origin, in "/in/doc", in "x", in limits).is_none()
     }
 
     fn test_json_origin_preserves_pointer_and_excludes_end() -> bool {
@@ -420,14 +531,14 @@ test {
             sink bytes,
             8,
             in "/in/doc".as_bytes(),
-            in "types,consumer".as_bytes()
+            in "types,consumer".as_bytes(),
         ) {
             Option::Some(value) => value,
             Option::None => return false,
         };
         let mut mount = mount_source(
             in "12345678",
-            sink Option::Some(SchemaProvenance::JsonMap(map))
+            sink Option::Some(SchemaProvenance::JsonMap(map)),
         );
         mount.module.push_str(in "gen::events");
         let mut mounts = ChunkSeq::new[SchemaMount]();
@@ -456,7 +567,7 @@ test {
         };
         let mount = mount_source(
             in "0123456789012345678901234567890123456789",
-            sink Option::Some(SchemaProvenance::ProtobufMap(map))
+            sink Option::Some(SchemaProvenance::ProtobufMap(map)),
         );
         let message = match schema_origin(in mount, 16) {
             Option::Some(value) => value,
