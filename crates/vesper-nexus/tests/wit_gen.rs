@@ -131,6 +131,28 @@ fn wit_world_selectors_parse_escaped_identifiers_and_trivia() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn world_selectors_are_independent_of_the_source_byte_limit() {
+    const SOURCE: &str = "package ex:choice; world selected {}";
+    let trivia = " ".repeat(MAX_WIT_BYTES);
+    let selector = format!("{trivia}ex:choice/selected");
+    let expected = generate(SOURCE, Some(&selector)).unwrap();
+    compare_port(SOURCE, &selector, &expected);
+    let selected = wit_bindings_for(SOURCE.as_bytes(), &selector).unwrap();
+    assert_eq!(
+        selected.as_ref().world().as_slice(),
+        expected.world.as_bytes()
+    );
+    let missing = format!("{trivia}unknown");
+    let WitGenError::World(message) = generate(SOURCE, Some(&missing)).unwrap_err() else {
+        panic!("expected an unknown world");
+    };
+    let diagnostic = wit_diagnostic_for(SOURCE.as_bytes(), &missing);
+    assert_eq!(diagnostic.as_ref().status(), WIT_WORLD);
+    assert_eq!(diagnostic.as_ref().message().as_slice(), message.as_bytes());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_bom_is_consumed_once_at_the_start_of_each_input() {
     let source = format!("\u{feff}{KV_WIT}");
     for selector in [

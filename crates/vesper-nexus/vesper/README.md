@@ -196,7 +196,7 @@ Resource validation follows the entire alias chain. Binding generation follows t
 
 The reader reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
 
-An empty selector passed to `wit_bindings` or `wit_diagnostic` requests the package's only world. Use `wit_bindings_for` and `wit_diagnostic_for` for an explicit selector. These entry points reject an empty selector after validating the source package.
+The 1 MiB limit applies to the source package. The world selector is parsed separately. An empty selector passed to `wit_bindings` or `wit_diagnostic` requests the package's only world. Use `wit_bindings_for` and `wit_diagnostic_for` for an explicit selector. These entry points reject an empty selector after validating the source package.
 
 Use `wit_diagnostic` to inspect why a WIT declaration failed. Its owned result has a numeric `status` and six UTF-8 fields. A successful check has status zero. An unsupported declaration reports its `item` and `construct`, such as a resource method and its use of a list. A generated name collision reports the shared `name` and both source labels in `first` and `second`. The `message` field gives the parser or world selection detail, or the complete message for an unsupported construct or name collision. The tests compare each message byte for byte against the public generator on the two parser UI corpora and all Wasmtime and component fixtures. Unused fields and unavailable details are empty. The check analyzes the Vesper declaration plan. Use `wit_bindings` to check the output limits for both generated texts.
 
