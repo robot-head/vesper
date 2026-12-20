@@ -43,10 +43,12 @@ use self::solve::{
     joint_rate_of,
     qmul,
     no_body,
+    vdot,
     rotate,
     rotate_inv,
     solve as run_solve,
 };
+use self::sleep::{update_sleep_pass, wake_island_pass};
 use self::joint_setup::{
     IN_COLLIDE_CONNECTED,
     JOINT_DRIVE_KIND,
@@ -134,6 +136,7 @@ pub const CONFIG_GROUND: u8 = 5;
 pub const CONFIG_TOO_MANY: u8 = 6;
 pub const CONFIG_SHAPE: u8 = 7;
 pub const CONFIG_BROADPHASE: u8 = 8;
+pub const CONFIG_SLEEP: u8 = 9;
 // `InvalidCollider` reason codes.
 pub const COLLIDER_MATERIAL: u8 = 1;
 pub const COLLIDER_SPHERE: u8 = 2;
@@ -159,6 +162,13 @@ const UNIT_QUAT_TOL: f64 = 0.0001;
 const FRAME_TAG: u64 = 0x656d617266;
 const FRAME_TAG_BYTES: u64 = 5;
 const TAG_BUFFER_BYTES: u64 = 8;
+// The bytes "sleep" (the last extension record of the hash stream), packed
+// like FRAME_TAG, and the bytes of a body's record in it: the flag and the
+// quiet ticks.
+const SLEEP_TAG: u64 = 0x7065656c73;
+const SLEEP_TAG_BYTES: u64 = 5;
+const SLEEP_RECORD_BYTES: u64 = 5;
+const SLEEP_TICKS_OFFSET: u64 = 1;
 // Bytes of a body's hash record: 19 words.
 const RECORD_WORDS: u64 = 19;
 // Leading solver-record words that the hash stream takes (position to
@@ -198,6 +208,15 @@ pub struct RigidWorld {
     jf: ChunkSeq[f32],
     ju: ChunkSeq[u32],
     connected: ChunkSeq[u64],
+    // Sleeping (`set_sleeping`): whether it is on, the speed and spin
+    // thresholds (f32 bits), the quiet ticks an island needs, and each body
+    // asleep flag and quiet-tick count.
+    sleep_on: bool,
+    sleep_linear: u32,
+    sleep_angular: u32,
+    sleep_after: u32,
+    sleeping: ChunkSeq[u8],
+    quiet_ticks: ChunkSeq[u32],
     // Per-tick scratch, reserved or resized as the tick needs it.
     scratch: Scratch,
 }
@@ -231,7 +250,19 @@ pub struct Scratch {
     offsets: ChunkSeq[u32],
     sorted: ChunkSeq[u32],
     saved: ChunkSeq[f32],
+    // The sleep state of the tick in progress: the flags and quiet ticks, the
+    // flags before the sleep pass, the islands and their edges, the quiet
+    // bodies, and the pairs deferred to a waking island.
     asleep: ChunkSeq[u8],
+    ticks_work: ChunkSeq[u32],
+    woken: ChunkSeq[u8],
+    island: ChunkSeq[u32],
+    island_awake: ChunkSeq[u8],
+    is_dyn: ChunkSeq[u8],
+    quiet: ChunkSeq[u8],
+    edge_a: ChunkSeq[u32],
+    edge_b: ChunkSeq[u32],
+    deferred: ChunkSeq[u64],
     empty_u: ChunkSeq[u32],
     solve: ChunkSeq[f32],
     verts_a: ChunkSeq[f64],
@@ -523,6 +554,12 @@ pub fn new(
         jf: ChunkSeq::with_capacity[f32](0),
         ju: ChunkSeq::with_capacity[u32](0),
         connected: ChunkSeq::with_capacity[u64](0),
+        sleep_on: false,
+        sleep_linear: 0,
+        sleep_angular: 0,
+        sleep_after: 0,
+        sleeping: zeros_u8(n),
+        quiet_ticks: zeros_u32(n),
         scratch: scratch_new(n),
     }
 }
@@ -618,6 +655,20 @@ impl RigidWorld {
                     );
                     h.feed(in bits.as_slice());
                 }
+            }
+        }
+        if self.sleep_on {
+            let mut sleep_tag = zeros_u8(TAG_BUFFER_BYTES);
+            let _ = sleep_tag.try_write_u64_le(0, SLEEP_TAG);
+            h.feed(in sleep_tag.as_slice()[0..SLEEP_TAG_BYTES]);
+            let mut state = zeros_u8(SLEEP_RECORD_BYTES);
+            for i in 0..n {
+                state.try_set(0, self.sleeping.try_get(i).unwrap_or(0));
+                let _ = state.try_write_u32_le(
+                    SLEEP_TICKS_OFFSET,
+                    self.quiet_ticks.try_get(i).unwrap_or(0)
+                );
+                h.feed(in state.as_slice());
             }
         }
         h.finish_into(inout dst)
@@ -749,6 +800,15 @@ fn scratch_new(n: u64) -> Scratch {
         sorted: ChunkSeq::with_capacity[u32](0),
         saved: ChunkSeq::with_capacity[f32](n *% BODY_WORDS),
         asleep: zeros_u8(n),
+        ticks_work: zeros_u32(n),
+        woken: zeros_u8(n),
+        island: zeros_u32(n),
+        island_awake: zeros_u8(n),
+        is_dyn: zeros_u8(n),
+        quiet: zeros_u8(n),
+        edge_a: ChunkSeq::with_capacity[u32](0),
+        edge_b: ChunkSeq::with_capacity[u32](0),
+        deferred: ChunkSeq::with_capacity[u64](0),
         empty_u: ChunkSeq::with_capacity[u32](0),
         solve: ChunkSeq::with_capacity[f32](n *% SOLVE_SCRATCH_WORDS),
         verts_a: zeros_f64(MAX_CORE_POINTS *% POINT_COORDS),
@@ -1288,6 +1348,17 @@ impl RigidWorld {
             z: f(self.gravity_z),
         };
         let dt = f(self.dt);
+        self.scratch.asleep.clear();
+        self.scratch.asleep.resize(n, 0);
+        self.scratch.ticks_work.clear();
+        self.scratch.ticks_work.resize(n, 0);
+        self.scratch.deferred.clear();
+        if self.sleep_on {
+            for i in 0..n {
+                self.scratch.asleep.try_set(i, self.sleeping.try_get(i).unwrap_or(0));
+                self.scratch.ticks_work.try_set(i, self.quiet_ticks.try_get(i).unwrap_or(0));
+            }
+        }
         self.scratch.next_mf.clear();
         self.scratch.next_mu.clear();
         self.scratch.next_depths.clear();
@@ -1361,7 +1432,14 @@ impl RigidWorld {
             if self.is_connected(w) {
                 continue;
             }
+            if self.sleep_on && !self.active(a) && !self.active(b) {
+                self.scratch.deferred.push(k);
+                continue;
+            }
             self.collide_pair(a, b);
+        }
+        if self.sleep_on {
+            self.wake_islands();
         }
     }
 
@@ -1539,15 +1617,13 @@ impl RigidWorld {
         self.scratch.saved.extend(in self.bodies.as_slice());
         self.scratch.solve.clear();
         self.scratch.solve.resize(SOLVE_SCRATCH_WORDS *% n, 0.0);
-        self.scratch.asleep.clear();
-        self.scratch.asleep.resize(n, 0);
         run_solve(
             f(self.dt),
             self.substeps,
             f(self.gravity_x),
             f(self.gravity_y),
             f(self.gravity_z),
-            false,
+            self.sleep_on,
             self.gyroscopic,
             inout self.bodies.as_slice_mut(),
             in self.scratch.asleep.as_slice(),
@@ -1575,6 +1651,13 @@ impl RigidWorld {
         self.mu.extend(in self.scratch.next_mu.as_slice());
         self.depths.clear();
         self.depths.extend(in self.scratch.next_depths.as_slice());
+        if self.sleep_on {
+            self.update_sleep();
+            for i in 0..n {
+                self.sleeping.try_set(i, self.scratch.asleep.try_get(i).unwrap_or(0));
+                self.quiet_ticks.try_set(i, self.scratch.ticks_work.try_get(i).unwrap_or(0));
+            }
+        }
         self.layers = used;
         self.tick = self.tick +% 1;
     }
@@ -1645,6 +1728,7 @@ impl RigidWorld {
         self.bodies.try_set(at +% BODY_W, nw.x);
         self.bodies.try_set((at +% BODY_W) +% 1, nw.y);
         self.bodies.try_set((at +% BODY_W) +% 2, nw.z);
+        self.wake(body);
     }
 
     // The kinetic energy of the dynamic bodies (binary64).
@@ -1855,6 +1939,10 @@ impl RigidWorld {
         }
         self.jf.extend(in jf.as_slice());
         self.ju.extend(in ju.as_slice());
+        self.wake(widen_u64(word(in input, 0)));
+        if word(in input, 1) != no_body() {
+            self.wake(widen_u64(word(in input, 1)));
+        }
         let a = widen_u64(word(in input, 0));
         let b = word(in input, 1);
         if word(in input, IN_COLLIDE_CONNECTED) == 0 && b != no_body() {
@@ -1904,6 +1992,7 @@ impl RigidWorld {
         self.jf.try_set(at +% J_DAMPING, if live && !velocity { damping } else { 0.0 });
         self.jf.try_set(at +% J_MAX_FORCE, if live { max_force } else { 0.0 });
         self.ju.try_set((i *% JU_WORDS) +% JU_DRIVE, kind);
+        self.wake_joint(i);
     }
 
     // Sets joint `i`'s Coulomb friction (`set_joint_friction`), by its bits.
@@ -1920,6 +2009,7 @@ impl RigidWorld {
             raise_joint(i, JOINT_FRICTION_VALUE);
         }
         self.jf.try_set((i *% JOINT_WORDS) +% J_FRICTION, friction);
+        self.wake_joint(i);
     }
 
     // Joint `i`'s positional constraint force over the last substep
@@ -1961,5 +2051,202 @@ impl RigidWorld {
             ))
         );
         true
+    }
+}
+
+// `set_sleeping`'s thresholds are finite and at least 0, its ticks at least 1.
+fn sleep_config_ok(linear: f32, angular: f32, ticks: u32) -> bool {
+    finite_f32(linear) && linear >= 0.0 && finite_f32(angular) && angular >= 0.0 && ticks != 0
+}
+
+impl RigidWorld {
+    // Enables sleeping with the speed and spin thresholds and the quiet
+    // ticks (`set_sleeping(Some(..))`), or disables it; every body starts
+    // awake with no quiet ticks.
+    pub fn set_sleeping(
+        inout self,
+        on: bool,
+        linear: u32,
+        angular: u32,
+        ticks: u32
+    ) eff [Fail[RigidFailure]] {
+        if on && !sleep_config_ok(f(linear), f(angular), ticks) {
+            raise_rigid(RigidFailure::InvalidConfig(CONFIG_SLEEP));
+        }
+        self.sleep_on = on;
+        self.sleep_linear = linear;
+        self.sleep_angular = angular;
+        self.sleep_after = ticks;
+        for i in 0..self.len() {
+            self.sleeping.try_set(i, 0);
+            self.quiet_ticks.try_set(i, 0);
+        }
+    }
+
+    // Whether body `i` is asleep (false when sleeping is off).
+    pub fn is_asleep(in self, i: u64) -> bool {
+        self.sleep_on && self.sleeping.try_get(i).unwrap_or(0) != 0
+    }
+
+    // Number of bodies asleep.
+    pub fn sleeping_count(in self) -> u64 {
+        let mut count = 0;
+        if self.sleep_on {
+            for i in 0..self.len() {
+                if self.sleeping.try_get(i).unwrap_or(0) != 0 {
+                    count = count +% 1;
+                }
+            }
+        }
+        count
+    }
+
+    // Wakes body `i` (no effect past the last body).
+    pub fn wake(inout self, i: u64) {
+        if i < self.len() {
+            self.sleeping.try_set(i, 0);
+            self.quiet_ticks.try_set(i, 0);
+        }
+    }
+
+    // Wakes the bodies of joint `i`.
+    fn wake_joint(inout self, i: u64) {
+        let a = self.ju.try_get((i *% JU_WORDS) +% JU_A).unwrap_or(0);
+        let b = self.ju.try_get((i *% JU_WORDS) +% JU_B).unwrap_or(0);
+        self.wake(widen_u64(a));
+        if b != no_body() {
+            self.wake(widen_u64(b));
+        }
+    }
+
+    // Whether body `i` is dynamic and awake in the tick in progress.
+    fn active(in self, i: u64) -> bool {
+        get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS) > 0.0
+            && !(self.sleep_on && self.scratch.asleep.try_get(i).unwrap_or(0) != 0)
+    }
+
+    // The islands' inputs: which bodies are dynamic, which are quiet (with
+    // `quiet`) and the dynamic-dynamic manifolds and joints as edges.
+    fn fill_sleep_inputs(inout self, quiet: bool) {
+        let n = self.len();
+        let lin = f(self.sleep_linear);
+        let ang = f(self.sleep_angular);
+        let lin2 = lin * lin;
+        let ang2 = ang * ang;
+        self.scratch.is_dyn.clear();
+        self.scratch.is_dyn.resize(n, 0);
+        self.scratch.quiet.clear();
+        self.scratch.quiet.resize(n, 0);
+        self.scratch.island.clear();
+        self.scratch.island.resize(n, 0);
+        self.scratch.island_awake.clear();
+        self.scratch.island_awake.resize(n, 0);
+        for i in 0..n {
+            let dynamic = get_f(in self.bodies.as_slice(), (i *% BODY_WORDS) +% BODY_INV_MASS)
+                > 0.0;
+            self.scratch.is_dyn.try_set(i, if dynamic { 1 } else { 0 });
+            if quiet {
+                let v = get_v3(in self.bodies.as_slice(), i, BODY_V);
+                let w = get_v3(in self.bodies.as_slice(), i, BODY_W);
+                let still = dynamic
+                    && self.scratch.asleep.try_get(i).unwrap_or(0) == 0
+                    && vdot(v, v) < lin2
+                    && vdot(w, w) < ang2;
+                self.scratch.quiet.try_set(i, if still { 1 } else { 0 });
+            }
+        }
+        self.scratch.edge_a.clear();
+        self.scratch.edge_b.clear();
+        let manifolds = self.scratch.next_mu.len() / MU_WORDS;
+        for m in 0..manifolds {
+            let a = self.scratch.next_mu.try_get(m *% MU_WORDS).unwrap_or(0);
+            let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% 1).unwrap_or(0);
+            self.sleep_edge(a, b);
+        }
+        for j in 0..self.joint_count() {
+            let a = self.ju.try_get((j *% JU_WORDS) +% JU_A).unwrap_or(0);
+            let b = self.ju.try_get((j *% JU_WORDS) +% JU_B).unwrap_or(0);
+            self.sleep_edge(a, b);
+        }
+    }
+
+    // An edge between two dynamic bodies.
+    fn sleep_edge(inout self, a: u32, b: u32) {
+        if b == no_body() {
+            return;
+        }
+        let inv_a = get_f(in self.bodies.as_slice(), (widen_u64(a) *% BODY_WORDS) +% BODY_INV_MASS);
+        let inv_b = get_f(in self.bodies.as_slice(), (widen_u64(b) *% BODY_WORDS) +% BODY_INV_MASS);
+        if inv_a > 0.0 && inv_b > 0.0 {
+            self.scratch.edge_a.push(a);
+            self.scratch.edge_b.push(b);
+        }
+    }
+
+    // Wakes every island that holds an awake body, colliding the deferred
+    // pairs that woken bodies reach, until nothing more wakes.
+    fn wake_islands(inout self) eff [Fail[RigidFailure]] {
+        let mut again = true;
+        while again {
+            self.fill_sleep_inputs(false);
+            let woke = wake_island_pass(
+                in self.scratch.is_dyn.as_slice(),
+                in self.scratch.edge_a.as_slice(),
+                in self.scratch.edge_b.as_slice(),
+                inout self.scratch.island.as_slice_mut(),
+                inout self.scratch.island_awake.as_slice_mut(),
+                inout self.scratch.asleep.as_slice_mut(),
+                inout self.scratch.ticks_work.as_slice_mut(),
+            );
+            if woke {
+                let mut kept = 0;
+                let count = self.scratch.deferred.len();
+                for d in 0..count {
+                    let k = self.scratch.deferred.try_get(d).unwrap_or(0);
+                    let w = self.scratch.pairs.try_get(k).unwrap_or(0);
+                    let a = w >> PAIR_HIGH_SHIFT;
+                    let b = w & PAIR_LOW_MASK;
+                    if self.active(a) || self.active(b) {
+                        self.collide_pair(a, b);
+                    } else {
+                        self.scratch.deferred.try_set(kept, k);
+                        kept = kept +% 1;
+                    }
+                }
+                self.scratch.deferred.truncate(kept);
+            } else {
+                again = false;
+            }
+        }
+    }
+
+    // After a successful solve: counts quiet ticks and puts quiet islands to
+    // sleep, zeroing their velocities.
+    fn update_sleep(inout self) {
+        let n = self.len();
+        self.fill_sleep_inputs(true);
+        self.scratch.woken.clear();
+        self.scratch.woken.extend(in self.scratch.asleep.as_slice());
+        update_sleep_pass(
+            in self.scratch.is_dyn.as_slice(),
+            in self.scratch.quiet.as_slice(),
+            in self.scratch.edge_a.as_slice(),
+            in self.scratch.edge_b.as_slice(),
+            self.sleep_after,
+            inout self.scratch.island.as_slice_mut(),
+            inout self.scratch.island_awake.as_slice_mut(),
+            inout self.scratch.asleep.as_slice_mut(),
+            inout self.scratch.ticks_work.as_slice_mut(),
+        );
+        for i in 0..n {
+            if self.scratch.asleep.try_get(i).unwrap_or(0) != 0
+                && self.scratch.woken.try_get(i).unwrap_or(0) == 0
+            {
+                for k in 0..POINT_COORDS {
+                    self.bodies.try_set((i *% BODY_WORDS) +% BODY_V +% k, 0.0);
+                    self.bodies.try_set((i *% BODY_WORDS) +% BODY_W +% k, 0.0);
+                }
+            }
+        }
     }
 }
