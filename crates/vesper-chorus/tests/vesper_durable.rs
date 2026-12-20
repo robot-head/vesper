@@ -30,6 +30,9 @@ const VOTES: u64 = 3;
 const MAX_BATCH: u64 = 3;
 const PER_MILLE: u32 = 1000;
 const REOPEN_CHANCE: u32 = 80;
+const EVEN_CHANCE: u32 = 500;
+const LIKELY_CHANCE: u32 = 300;
+const RARE_CHANCE: u32 = 100;
 const CHOICES: u64 = 13;
 const GARBAGE_BYTE: u8 = 0xab;
 const MAX_GARBAGE: u64 = 40;
@@ -320,7 +323,7 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
     match rng.range(0, CHOICES - 1) {
         0 | 1 => {
             let term = s.term + rng.range(0, 2);
-            let vote = if rng.chance(500) {
+            let vote = if rng.chance(EVEN_CHANCE) {
                 None
             } else {
                 Some(rng.range(0, VOTES - 1) as u32)
@@ -335,32 +338,32 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
             let at = rng.range(s.snapshot_index, last);
             let image = &full[..at as usize];
             let mut term = image.last().map_or(0, |e| e.term);
-            if rng.chance(100) {
+            if rng.chance(RARE_CHANCE) {
                 term += 1;
             }
             let suffix = &full[at as usize..];
             format!("install {at} {term}{} |{}", words(image), words(suffix))
         }
         8 | 9 => {
-            let name = if rng.chance(500) {
+            let name = if rng.chance(EVEN_CHANCE) {
                 "persist"
             } else {
                 "persist_unsynced"
             };
             let full = s.full_log();
             let mut target = s.clone();
-            if rng.chance(300) {
+            if rng.chance(LIKELY_CHANCE) {
                 target.term += rng.range(1, 2);
                 target.voted_for = None;
             }
-            if rng.chance(300) {
+            if rng.chance(LIKELY_CHANCE) {
                 let at = rng.range(s.snapshot_index, last);
                 target.snapshot_index = at;
                 target.snapshot_image = full[..at as usize].to_vec();
                 target.snapshot_term = target.snapshot_image.last().map_or(0, |e| e.term);
                 target.log = full[at as usize..].to_vec();
             }
-            if rng.chance(500) {
+            if rng.chance(EVEN_CHANCE) {
                 let keep = rng.range(0, target.log.len() as u64) as usize;
                 target.log.truncate(keep);
                 let floor = target.log.last().map_or(target.snapshot_term, |e| e.term);
@@ -380,7 +383,11 @@ fn choose(run: &Run, rng: &mut SplitMix) -> String {
             // What a crash between two writes of one operation leaves: the
             // file as it was before, put back later.
             let name = FILES[rng.range(0, FILES.len() as u64 - 1) as usize];
-            let verb = if rng.chance(500) { "stash" } else { "restore" };
+            let verb = if rng.chance(EVEN_CHANCE) {
+                "stash"
+            } else {
+                "restore"
+            };
             format!("{verb} {name}")
         }
         _ => {
