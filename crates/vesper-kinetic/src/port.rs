@@ -42,3 +42,17 @@ pub enum SoftFailure {
     NonFinite { particle: usize },
     TickOverflow,
 }
+
+/// The failures of the Vesper articulation (`ArticulationFailure` in
+/// vesper/src/lib.ves). Reasons are codes where `ArticulationError` has
+/// `&'static str`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArticulationFailure {
+    InvalidConfig(u8),
+    InvalidLink { link: usize, reason: u8 },
+    TooManyLinks { links: usize },
+    UnknownLink { link: usize },
+    Singular { link: usize },
+    NonFinite { link: usize },
+    TickOverflow,
+}
