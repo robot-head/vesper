@@ -1,3 +1,6 @@
+mod lifecycle;
+use lifecycle::{Authority, Claim};
+
 use super::*;
 use crate::events::{EventEncoding, HardwareEvent, resolve_host_event};
 use std::{
@@ -331,14 +334,13 @@ impl PerfGroup {
         read_counts(&group.leader, group.ids)?;
         Ok(group)
     }
-    fn check_owner(&self) -> Result<(), Unavailable> {
-        if identity() != (self.process, self.thread) {
-            Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning process/thread",
-            ))
-        } else {
-            Ok(())
+    fn authority(&self) -> Authority {
+        Authority {
+            owner: (self.process, self.thread),
+            origin: self.origin,
+            generation: self.generation,
+            state: self.state,
+            groups: None,
         }
     }
     fn poison(&mut self) {
@@ -353,17 +355,7 @@ impl WindowObserver for PerfGroup {
     type Observation = CounterDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<Snapshot, Unavailable> {
-        self.check_owner()?;
-        if self.state != State::Disabled {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "before_window",
-            ));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Unavailable::new(UnavailableReason::Exhausted, "window generation"))?;
+        let generation = self.authority().begin(identity())?;
         let counts = match read_counts(&self.leader, self.ids) {
             Ok(c) => c,
             Err(e) => {
@@ -391,16 +383,15 @@ impl WindowObserver for PerfGroup {
         token: Snapshot,
         _: WindowCompletion,
     ) -> Result<CounterDelta, Unavailable> {
-        self.check_owner()?;
-        if token.origin != self.origin
-            || (token.process, token.thread) != (self.process, self.thread)
-            || self.state != State::Active(token.generation)
-        {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "after_window",
-            ));
-        }
+        self.authority().end(
+            identity(),
+            Claim {
+                origin: token.origin,
+                owner: (token.process, token.thread),
+                generation: token.generation,
+                samples: COUNTER_PAIR,
+            },
+        )?;
         if let Err(e) = control(&self.leader, PERF_EVENT_IOC_DISABLE) {
             self.poison();
             return Err(e);
@@ -692,14 +683,14 @@ impl PerfEventSet {
     pub fn unavailable(&self) -> &[(HardwareEvent, Unavailable)] {
         &self.unavailable
     }
-    fn check_owner(&self) -> Result<(), Unavailable> {
-        if identity() != (self.process, self.thread) {
-            return Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning process/thread",
-            ));
+    fn authority(&self) -> Authority {
+        Authority {
+            owner: (self.process, self.thread),
+            origin: self.origin,
+            generation: self.generation,
+            state: self.active.map_or(State::Disabled, State::Active),
+            groups: Some(self.groups.len()),
         }
-        Ok(())
     }
 }
 impl WindowObserver for PerfEventSet {
@@ -707,16 +698,7 @@ impl WindowObserver for PerfEventSet {
     type Observation = EventDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<EventSetToken, Unavailable> {
-        self.check_owner()?;
-        if self.active.is_some() {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "extended before_window",
-            ));
-        }
-        let generation = self.generation.checked_add(1).ok_or_else(|| {
-            Unavailable::new(UnavailableReason::Exhausted, "extended window generation")
-        })?;
+        let generation = self.authority().begin(identity())?;
         let mut counts = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
             counts.push(
@@ -739,18 +721,15 @@ impl WindowObserver for PerfEventSet {
         token: EventSetToken,
         _: WindowCompletion,
     ) -> Result<EventDelta, Unavailable> {
-        self.check_owner()?;
-        // A token from another set (or an earlier window) never touches
-        // these counters: same origin, current generation, same shape.
-        if token.origin != self.origin
-            || self.active != Some(token.generation)
-            || token.counts.len() != self.groups.len()
-        {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "extended after_window",
-            ));
-        }
+        self.authority().end(
+            identity(),
+            Claim {
+                origin: token.origin,
+                owner: (self.process, self.thread),
+                generation: token.generation,
+                samples: token.counts.len(),
+            },
+        )?;
         let mut values = Vec::new();
         for (group, before) in self.groups.iter().zip(token.counts) {
             let result = before.and_then(|before| {
@@ -1275,6 +1254,55 @@ mod authority_tests {
             _thread_bound: PhantomData,
         }
     }
+    #[test]
+    fn rejected_fixed_token_owner_preserves_live_generation() {
+        let mut group = group();
+        group.generation = 7;
+        group.state = State::Active(group.generation);
+        let mut wrong = token(&group, group.generation);
+        wrong.thread = !wrong.thread;
+        assert_eq!(
+            group.after_window(wrong, completion()).unwrap_err(),
+            Unavailable::new(UnavailableReason::ForeignOrStaleToken, "after_window")
+        );
+        assert_eq!(group.state, State::Active(group.generation));
+    }
+
+    #[test]
+    fn malformed_extended_shape_does_not_consume_the_real_token() {
+        let mut set = PerfEventSet::open_with(&[HardwareEvent::SimdOperations], |event| {
+            Err(Unavailable::new(
+                UnavailableReason::EventNotExposed,
+                event.name(),
+            ))
+        })
+        .unwrap();
+        let valid = set.before_window(invocation(), 1).unwrap();
+        let wrong = EventSetToken {
+            origin: valid.origin,
+            generation: valid.generation,
+            counts: vec![Err(Unavailable::new(
+                UnavailableReason::InvalidRead,
+                "fixture",
+            ))],
+            _thread_bound: PhantomData,
+        };
+        assert_eq!(
+            set.after_window(wrong, completion()).unwrap_err(),
+            Unavailable::new(
+                UnavailableReason::ForeignOrStaleToken,
+                "extended after_window"
+            )
+        );
+        assert_eq!(set.active, Some(valid.generation));
+        let delta = set.after_window(valid, completion()).unwrap();
+        assert!(matches!(
+            delta.get(HardwareEvent::SimdOperations),
+            Some(Err(_))
+        ));
+        assert_eq!(set.active, None);
+    }
+
     fn invocation() -> Invocation {
         Invocation {
             arm: vesper_bench::Arm::Baseline,
