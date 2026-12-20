@@ -1160,7 +1160,7 @@ tx.commit()
 === 5.3 Ordered Pomonoid Resource Grades (`eff [E @ g]`)
 <ch-5-3>
 
-Resource accounting separates cumulative work, peak live stack space, and exact timing observations. The standalone `resource_grade` helper (`crates/vesper-core`) implements checked finite arithmetic; it is not yet a source-level effect inference pass.
+Resource accounting separates cumulative work, peak live stack space, and exact timing observations. The `resource_grades` pass (`packages/vesper-check-diagnostics`) evaluates checked finite bounds; it is not yet a source-level effect inference pass.
 
 - For additive arena and fuel budgets (`Region`, `Fuel`), sequential costs add, branch bounds take the maximum, and a bounded loop multiplies its body bound by its trip count. Overflow or an unresolved interval rejects admission. A passing interval check alone does not justify deleting allocation checks: the inferred cost must also connect to the executing allocator and all control-flow paths.
 - For peak call-stack depth (`Stack`), sequential sibling calls reuse space and combine by `max`. A nested call retains its caller frame, giving `frame_self + callee_bound`. A finite loop reuses the body's peak space without multiplying by its trip count; recursion requires a separate depth argument.
