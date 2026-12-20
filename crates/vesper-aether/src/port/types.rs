@@ -550,7 +550,6 @@ pub(crate) enum SnapshotPage {
     ReadOnly(SnapshotBlob),
 }
 
-#[cfg(feature = "vesper-port")]
 impl From<SnapshotFault> for crate::Error {
     fn from(fault: SnapshotFault) -> Self {
         match fault {
