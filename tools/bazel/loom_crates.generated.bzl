@@ -1044,6 +1044,24 @@ LOOM_CRATES = {
             directory = "vesper/xdp/codec",
         ),
         struct(
+            name = "live_package",
+            directory = "vesper/xdp/live",
+            deps = [
+                "//crates/vesper-warp-tls:udp_package",
+                "//crates/vesper-warp-umem:redirect_package",
+                "//crates/vesper-warp-umem:transport_package",
+            ],
+        ),
+        struct(
+            name = "redirect_package",
+            directory = "vesper/xdp/redirect",
+            deps = ["//crates/vesper-warp-umem:codec_package"],
+            vsys = [
+                "bpf-linux-aarch64.vsys",
+                "bpf-linux-x86_64.vsys",
+            ],
+        ),
+        struct(
             name = "transport_package",
             directory = "vesper/xdp/transport",
             deps = [
