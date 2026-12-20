@@ -10,6 +10,7 @@ can fail.
 | --- | --- | --- |
 | Library tests of a port crate | every call the tests made into the Vesper package, with its result | `crates/<name>/replay`, or `tests/goldens/<name>` and `tests/replay/<name>` for a library with no crate left |
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
+| Parser tests of `vesper-syntax` | the digest of the rows each parser entry gave for every source the tests fed it | `tests/replay/syntax-1` and `syntax-2`, through `tests/replay/syntax-glue` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`
@@ -101,6 +102,45 @@ once, the replacement `to`, and the tests that must then fail (`fails`).
 `aspect acceptance test-goldens` applies each edit, runs the named tests, and
 restores the file. A mutant counts as caught only when the failure is a
 mismatch, not exhausted fuel.
+
+## Syntax replays
+
+The tests of the `vesper-syntax` parser are replayed as parse digests, not as
+the assertions they made on the Rust syntax tree. `tests/replay/syntax-1` and
+`tests/replay/syntax-2` hold the sources the tests fed to the parser entries,
+with the limits they passed, and for each the digest of the rows that the Rust
+parser's table twin gave: `parse_core_cst`, `parse_surface_cst`,
+`parse_template_cst`, `parse_recovery` and `macro_source::parse`. A call is the
+`@vesper/front` entry, the source and the packed limit words it takes:
+
+```
+parse_tables s20efbbbf666e206d61696e2829207b7d -> ok n813a07f40d967f2b
+parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok n8c648f1f09207536
+```
+
+- The result is `n<hex>`: the fold `acc * 1099511628211 + word` from the seed 7
+  over the words that the entry returns (the layouts are in
+  `packages/vesper-front/src/lib.ves`). A replay makes the call again and
+  compares the digest, so every token kind, node range, diagnostic and
+  recovery row of a source counts.
+- A source is an `s` token, or an `r` token for a source that repeats one
+  unit: `r<prefix hex>.<unit hex>.<count hex>.<suffix hex>`. The glue builds
+  the text from whole pieces, because `String::from_utf8` of a megabyte costs
+  many times its size in memory.
+- A call named `declined_<entry>` is one the front end does not answer as the
+  Rust parser did. The replay requires its digest to differ, and fails when it
+  starts to match: rename the call. The suffixed integer literals out of their
+  type's range are declined this way (issue 8721).
+- A test must fit the fuel of one run (`--fuel 400000000`). `replay_shard`
+  replays every n-th call of a function, so `parse_tables` is 16 tests and the
+  limited core parse 4.
+- Not recorded: the sources of the repository's own `.ves` files (they change
+  with the repository), calls with a parse depth other than the hard one (the
+  entries take no depth), and editor or macro limits that the packed words
+  cannot hold.
+- Not replayed: the `Module` of `parse`, the tokens of the lexer, the text of
+  a sugar expansion and the update kinds of an incremental parse, because no
+  table entry returns them.
 
 ## Command-line replays
 
