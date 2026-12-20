@@ -31,10 +31,24 @@ const CMD_READ: &str = "read";
 const CMD_WRITE: &str = "write";
 const CMD_SETLEN: &str = "setlen";
 const CMD_SYNC: &str = "sync";
+const VERB_AT: usize = 0;
+const FILE_AT: usize = 1;
+const OFFSET_AT: usize = 2;
+const LENGTH_AT: usize = 2;
+const COUNT_AT: usize = 3;
+const SEED_AT: usize = 4;
 const MAX_OFFSET: u64 = 300;
 const MAX_COUNT: u64 = 200;
 const MAX_LENGTH: u64 = 500;
-const CHOICES: u64 = 12;
+const WRITE_FIRST: u64 = 0;
+const WRITE_LAST: u64 = 3;
+const READ_FIRST: u64 = WRITE_LAST + 1;
+const READ_LAST: u64 = 6;
+const LEN_AT_CHOICE: u64 = READ_LAST + 1;
+const SETLEN_AT_CHOICE: u64 = LEN_AT_CHOICE + 1;
+const SYNC_AT_CHOICE: u64 = SETLEN_AT_CHOICE + 1;
+const REOPEN_AT_CHOICE: u64 = SYNC_AT_CHOICE + 1;
+const CHOICES: u64 = REOPEN_AT_CHOICE + 2;
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_SHIFT_1: u32 = 30;
@@ -153,13 +167,13 @@ impl Run {
         let w: Vec<&str> = line.split(' ').collect();
         let num = |i: usize| w[i].parse::<u64>().unwrap();
         let file = || {
-            if w.get(1) == Some(&FILE_WAL) {
+            if w.get(FILE_AT) == Some(&FILE_WAL) {
                 FileId::Wal
             } else {
                 FileId::Data
             }
         };
-        match w[0] {
+        match w[VERB_AT] {
             CMD_REOPEN => {
                 // The old device is dropped first, which releases the lock.
                 self.device = None;
@@ -182,19 +196,19 @@ impl Run {
                 self.outcome(CMD_LEN, result, shown);
             }
             CMD_READ => {
-                let mut buf = vec![0u8; num(3) as usize];
-                let result = self.device().read_at(file(), num(2), &mut buf);
+                let mut buf = vec![0u8; num(COUNT_AT) as usize];
+                let result = self.device().read_at(file(), num(OFFSET_AT), &mut buf);
                 self.outcome(CMD_READ, result, format!(" {}", hex(&buf)));
             }
             CMD_WRITE => {
-                let data: Vec<u8> = (0..num(3))
-                    .map(|i| (num(4) + PATTERN_STRIDE * i) as u8)
+                let data: Vec<u8> = (0..num(COUNT_AT))
+                    .map(|i| (num(SEED_AT) + PATTERN_STRIDE * i) as u8)
                     .collect();
-                let result = self.device().write_at(file(), num(2), &data);
+                let result = self.device().write_at(file(), num(OFFSET_AT), &data);
                 self.outcome(CMD_WRITE, result, String::new());
             }
             CMD_SETLEN => {
-                let result = self.device().set_len(file(), num(2));
+                let result = self.device().set_len(file(), num(LENGTH_AT));
                 self.outcome(CMD_SETLEN, result, String::new());
             }
             CMD_SYNC => {
@@ -230,21 +244,21 @@ fn choose(rng: &mut Rng) -> String {
         FILE_WAL
     };
     match rng.range(0, CHOICES - 1) {
-        0..=3 => format!(
+        WRITE_FIRST..=WRITE_LAST => format!(
             "write {file} {} {} {}",
             rng.range(0, MAX_OFFSET),
             rng.range(0, MAX_COUNT),
             rng.range(0, 255)
         ),
-        4..=6 => format!(
+        READ_FIRST..=READ_LAST => format!(
             "read {file} {} {}",
             rng.range(0, MAX_OFFSET),
             rng.range(0, MAX_COUNT)
         ),
-        7 => format!("{CMD_LEN} {file}"),
-        8 => format!("{CMD_SETLEN} {file} {}", rng.range(0, MAX_LENGTH)),
-        9 => format!("{CMD_SYNC} {file}"),
-        10 => CMD_REOPEN.to_string(),
+        LEN_AT_CHOICE => format!("{CMD_LEN} {file}"),
+        SETLEN_AT_CHOICE => format!("{CMD_SETLEN} {file} {}", rng.range(0, MAX_LENGTH)),
+        SYNC_AT_CHOICE => format!("{CMD_SYNC} {file}"),
+        REOPEN_AT_CHOICE => CMD_REOPEN.to_string(),
         _ => CMD_SECOND.to_string(),
     }
 }
