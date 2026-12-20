@@ -43,8 +43,34 @@ impl Default for SlabConfig {
         }
     }
 }
+const SLAB_CFG_OK: u32 = 0;
+const SLAB_CFG_TOO_MANY_SLABS: u32 = 1;
+const SLAB_CFG_SIZE_OVERFLOW: u32 = 2;
+
+const SLAB_CLASS_OK: u32 = 0;
+const SLAB_CLASS_INVALID_ALIGN: u32 = 1;
+const SLAB_CLASS_SIZE_OVERFLOW: u32 = 2;
+
 impl SlabConfig {
     pub fn validate(self) -> Result<(), SlabError> {
+        match crate::port_binding::slab_config_validate(
+            self.max_slabs as u64,
+            self.max_live_blocks as u64,
+            size_of::<SlabKey>() as u64,
+            align_of::<SlabKey>() as u64,
+            isize::MAX as u64,
+        ) {
+            SLAB_CFG_OK => Ok(()),
+            SLAB_CFG_TOO_MANY_SLABS => Err(SlabError::InvalidConfig("max_slabs exceeds 4096")),
+            SLAB_CFG_SIZE_OVERFLOW => Err(SlabError::SizeOverflow),
+            _ => Err(SlabError::InvalidConfig(
+                "max_live_blocks exceeds possible slab slots",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn validate_reference(self) -> Result<(), SlabError> {
         if self.max_slabs > 4096 {
             return Err(SlabError::InvalidConfig("max_slabs exceeds 4096"));
         }
@@ -213,6 +239,17 @@ fn fresh_id() -> Result<SlabId, SlabError> {
     allocate_id(&NEXT_POOL)
 }
 pub(crate) fn class_for(size: usize, align: usize) -> Result<usize, SlabError> {
+    let lookup = crate::port_binding::slab_class_for(size as u64, align as u64, isize::MAX as u64);
+    match lookup.status {
+        SLAB_CLASS_OK => Ok(lookup.class_index as usize),
+        SLAB_CLASS_INVALID_ALIGN => Err(SlabError::InvalidAlignment { align }),
+        SLAB_CLASS_SIZE_OVERFLOW => Err(SlabError::SizeOverflow),
+        _ => Err(SlabError::UnsupportedLayout { size, align }),
+    }
+}
+
+#[cfg(test)]
+fn class_for_reference(size: usize, align: usize) -> Result<usize, SlabError> {
     if !align.is_power_of_two() {
         return Err(SlabError::InvalidAlignment { align });
     }
@@ -714,5 +751,77 @@ mod tests {
         assert_eq!(pool.stats().unwrap(), before);
         assert_eq!(&*owner, b"live");
         pool.free(owner).unwrap();
+    }
+
+    #[test]
+    fn vesper_slab_layout_matches_reference() {
+        for (idx, &bytes) in SLAB_SIZE_CLASSES.iter().enumerate() {
+            assert_eq!(
+                crate::port_binding::slab_class_bytes(idx as u64),
+                bytes as u64,
+                "class {idx}"
+            );
+        }
+        assert_eq!(
+            crate::port_binding::slab_class_bytes(SLAB_SIZE_CLASSES.len() as u64),
+            0
+        );
+        assert_eq!(crate::port_binding::slab_class_bytes(u64::MAX), 0);
+
+        let sizes = [
+            0usize,
+            1,
+            7,
+            8,
+            9,
+            16,
+            63,
+            64,
+            128,
+            129,
+            256,
+            1024,
+            4096,
+            8192,
+            16384,
+            16385,
+            isize::MAX as usize - 7,
+            isize::MAX as usize,
+            usize::MAX,
+        ];
+        let aligns = [0usize, 1, 2, 3, 4, 6, 8, 16, 64, 4096, 16384, 32768];
+        for size in sizes {
+            for align in aligns {
+                assert_eq!(
+                    class_for(size, align),
+                    class_for_reference(size, align),
+                    "class_for({size}, {align})"
+                );
+            }
+        }
+
+        let configs = [
+            (0usize, 0usize),
+            (1, 0),
+            (1, 4),
+            (1, 8192),
+            (1, 8193),
+            (16, 65536),
+            (4096, 4096 * 8192),
+            (4096, 4096 * 8192 + 1),
+            (4097, 0),
+            (usize::MAX, 0),
+        ];
+        for (max_slabs, max_live_blocks) in configs {
+            let cfg = SlabConfig {
+                max_slabs,
+                max_live_blocks,
+            };
+            assert_eq!(
+                cfg.validate(),
+                cfg.validate_reference(),
+                "validate({max_slabs}, {max_live_blocks})"
+            );
+        }
     }
 }
