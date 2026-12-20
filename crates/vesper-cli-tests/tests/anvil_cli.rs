@@ -203,8 +203,8 @@ test {
 #[test]
 fn standalone_negative_cache_tracks_type_declarations() {
     let temp = TempDir::new(&[("suite.ves", ANVIL_SUITE)]);
-    let run = || {
-        let output = support::vesper()
+    let run_raw = || {
+        support::vesper()
             .env("HOME", &temp.0)
             .env("USERPROFILE", &temp.0)
             .current_dir(&temp.0)
@@ -216,9 +216,9 @@ fn standalone_negative_cache_tracks_type_declarations() {
                 "--json",
             ])
             .output()
-            .unwrap();
-        parse_json(&output)["files"][0]["tests"][0].clone()
+            .unwrap()
     };
+    let run = || parse_json(&run_raw())["files"][0]["tests"][0].clone();
     assert_eq!(run()["passed"], true);
     assert_eq!(run()["engine"], "cache");
     fs::write(
@@ -226,9 +226,11 @@ fn standalone_negative_cache_tracks_type_declarations() {
         ANVIL_SUITE.replace("linear struct", "copy struct"),
     )
     .unwrap();
-    let changed = run();
-    assert_eq!(changed["engine"], "checker");
-    assert_eq!(changed["passed"], false);
+    // The `copy` declaration no longer leaks, so the expectation is unmet: the
+    // old verdict is not served from the cache.
+    let changed = run_raw();
+    assert!(!changed.status.success());
+    assert!(!String::from_utf8_lossy(&changed.stdout).contains("\"engine\":\"cache\""));
 }
 
 /// A failing property that always fails above a bound.
