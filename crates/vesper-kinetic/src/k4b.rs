@@ -1,6 +1,7 @@
 //! Differential for the Vesper rigid world (vesper/src/rigid_world.ves)
 //! against `rigid::RigidWorld`: construction, validation, state and hash.
 
+use crate::gjk::GjkError;
 use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES, Rng};
 use crate::port::{self, RigidFailure};
 use crate::rigid::{
@@ -11,6 +12,17 @@ use crate::rigid::{
 type Vr = port::vesper__kinetic__rigid_1world__RigidWorld;
 
 const SEEDS: u64 = 12;
+/// Ticks each differential scene runs, and the bodies of the stacked scene.
+const STEP_TICKS: usize = 40;
+const STACK_BODIES: usize = 6;
+const PILE_SEEDS: u64 = 6;
+const PILE_BODIES: usize = 7;
+/// The narrowphase failures, by the code of `Narrowphase.error` minus one.
+const NARROW_ERRORS: [GjkError; 3] = [
+    GjkError::InvalidShape,
+    GjkError::NoConvergence,
+    GjkError::Degenerate,
+];
 /// Words of the packed configuration, collider and body inputs
 /// (`CONFIG_WORDS`, `COLLIDER_WORDS`, `BODY_INPUT_WORDS` in rigid_world.ves).
 const CONFIG_WORDS: usize = 13;
@@ -427,4 +439,153 @@ fn construction_failures_agree() {
         port::rigid_world_new(&other_phase, max, &cw, &bw).err(),
         Some(RigidFailure::InvalidConfig(CONFIG_BROADPHASE))
     );
+}
+
+/// Failures of the tick, as the Rust world reports them.
+fn tick_error(e: RigidFailure) -> RigidError {
+    match e {
+        RigidFailure::ManifoldOverflow { capacity } => RigidError::ManifoldOverflow { capacity },
+        RigidFailure::Narrowphase { a, b, error } => RigidError::Narrowphase {
+            a,
+            b,
+            error: NARROW_ERRORS[error as usize - 1],
+        },
+        RigidFailure::Coloring(e) => RigidError::Coloring(e),
+        RigidFailure::Lbvh(e) => RigidError::Lbvh(e),
+        RigidFailure::SweepAndPrune(e) => RigidError::SweepAndPrune(e),
+        RigidFailure::TickOverflow => RigidError::TickOverflow,
+        RigidFailure::NonFinite { body } => RigidError::NonFinite { body },
+        other => rigid_error(other),
+    }
+}
+
+/// Steps both worlds `ticks` times and compares everything observable after
+/// each step: the result, the bodies, the hashes, the manifold count and
+/// the colour layers.
+fn run_both(
+    mut rust: RigidWorld,
+    mut vesper: Vr,
+    ticks: usize,
+    why: &str,
+) -> (RigidWorld, Option<RigidError>) {
+    for t in 0..ticks {
+        let r = rust.step();
+        let v = port::rigid_world_step(&mut vesper);
+        let label = format!("{why} tick {t}");
+        match (r, v) {
+            (Ok(_), Ok(())) => {}
+            (Err(r), Err(v)) => {
+                assert_eq!(r, tick_error(v), "{label}: error");
+                assert_same(&rust, &vesper, &label);
+                return (rust, Some(r));
+            }
+            (r, v) => panic!("{label}: results differ: {r:?} vs {v:?}"),
+        }
+        assert_eq!(
+            port::rigid_world_manifold_count(&vesper),
+            rust.manifolds().len() as u64,
+            "{label}: manifolds"
+        );
+        assert_eq!(
+            port::rigid_world_layer_count(&vesper),
+            rust.last_layer_count() as u64,
+            "{label}: layers"
+        );
+        assert_same(&rust, &vesper, &label);
+    }
+    (rust, None)
+}
+
+#[test]
+fn rigid_worlds_step_identically() {
+    let mut touched = 0;
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let bodies = scene(&mut rng, 4 + (seed as usize % 9));
+        let config = RigidConfig {
+            ground: (seed % 4 != 3).then_some(base_config().ground.unwrap()),
+            gravity: [rng.small(2), -9.75, rng.small(1)],
+            substeps: 1 + rng.below(8) as u32,
+            ..base_config()
+        };
+        let (rust, vesper) = construct(config, &bodies, &colliders()).unwrap();
+        let (rust, failed) = run_both(rust, vesper, STEP_TICKS, &format!("seed {seed}"));
+        assert_eq!(failed, None, "seed {seed}");
+        touched += rust.manifolds().len();
+    }
+    assert!(touched > 0, "the scenes must make contacts");
+}
+
+#[test]
+fn stacked_bodies_step_identically() {
+    // A column of boxes and spheres resting on the ground exercises
+    // ground manifolds, pair manifolds and several colour layers.
+    let bodies: Vec<RigidBody> = (0..STACK_BODIES)
+        .map(|i| {
+            let mut b = RigidBody::new(
+                [0.0, 0.5 + 0.9 * i as f32, 0.0],
+                1.0,
+                [1.0, 1.0, 1.0],
+                (i % 2) as u32,
+            );
+            b.layer_mask = 1;
+            b
+        })
+        .collect();
+    let (rust, vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+    let (rust, failed) = run_both(rust, vesper, STEP_TICKS, "stack");
+    assert_eq!(failed, None);
+    assert!(rust.last_layer_count() > 1);
+}
+
+#[test]
+fn tick_failures_agree() {
+    let mut rng = Rng(7);
+    let bodies = scene(&mut rng, STACK_BODIES);
+    // Too few manifold slots for the contacts.
+    let tight = RigidConfig {
+        max_manifolds: 1,
+        ..base_config()
+    };
+    let (rust, vesper) = construct(tight, &bodies, &colliders()).unwrap();
+    let (_, failed) = run_both(rust, vesper, STEP_TICKS, "overflow");
+    assert!(matches!(failed, Some(RigidError::ManifoldOverflow { .. })));
+    // A body at the end of the finite range overflows the ground sweep or
+    // the state.
+    for field in 0..2 {
+        let mut launched = bodies.clone();
+        if field == 0 {
+            launched[1].pos[1] = f32::MAX;
+            launched[1].vel[1] = f32::MAX;
+        } else {
+            launched[2].vel[0] = f32::MAX;
+            launched[2].ang_vel[2] = f32::MAX;
+        }
+        let (rust, vesper) = construct(base_config(), &launched, &colliders()).unwrap();
+        let (_, failed) = run_both(rust, vesper, STEP_TICKS, &format!("launched {field}"));
+        assert!(failed.is_some(), "launched {field}");
+    }
+}
+#[test]
+fn box_piles_step_identically() {
+    // Boxes dropped in a tight pile: face contacts with several points,
+    // the merge and tolerance paths of the manifold builder.
+    for seed in 0..PILE_SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let bodies: Vec<RigidBody> = (0..PILE_BODIES)
+            .map(|i| {
+                let mut b = RigidBody::new(
+                    [rng.small(2), 0.3 + 0.4 * i as f32, rng.small(2)],
+                    1.0,
+                    [1.0, 1.0, 1.0],
+                    1,
+                );
+                b.orientation = quaternion(&mut rng);
+                b
+            })
+            .collect();
+        let (rust, vesper) = construct(base_config(), &bodies, &colliders()).unwrap();
+        let (_, failed) = run_both(rust, vesper, STEP_TICKS, &format!("pile {seed}"));
+        assert_eq!(failed, None, "pile {seed}");
+    }
 }
