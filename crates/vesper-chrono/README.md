@@ -105,6 +105,10 @@ constructor registers the arena with `@vesper/chrono-watch`. Vesper arms
 the mapping, scans for written pages, rearms it and releases the watch
 before Rust unmaps the region. Rust owns the mapping and immutable page
 snapshots. All three constructors use the same epoch and replay API.
+With the Vesper port linked, all three merge the sorted page indices with
+pending shards from interrupted snapshots in `@vesper/chrono-arena`.
+Run `aspect ci flip-gate -- chrono-dirty-shards` to compare that merge
+with the Rust bitmap scan and exercise the checkpoint and replay tests.
 `arena::probe_write_tracking` exercises the available mechanisms.
 
 To require both asynchronous paths on Linux x86-64 or AArch64, set
