@@ -28,6 +28,9 @@ unsafe extern "C" {
     fn vesper_highlight_live_allocations() -> i64;
     fn vesper_highlight_ansi_render(src: *mut u64, starts: *mut u64, ends: *mut u64, classes: *mut u64, live_linear: *mut u64, rgb_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_ansi_strip(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_emit_favicon_16_svg(fg_hex: i64, amber_hex: i64, cyan_hex: i64, iris_hex: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_emit_prism_mark_svg(mode: i64, fg_hex: i64, amber_hex: i64, cyan_hex: i64, iris_hex: i64, emerald_hex: i64, slate_hex: i64, channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64, evening_star_glint: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_brand_emit_wordmark_svg(mode: i64, fg_hex: i64, amber_hex: i64, cyan_hex: i64, iris_hex: i64, emerald_hex: i64, slate_hex: i64, channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64, evening_star_glint: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_brand_verify_prism_geometry(channel_gap_px: i64, center_width_px: i64, root_weight_px: i64, split_gap_px: i64) -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
     fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
@@ -104,6 +107,33 @@ pub fn ansi_strip(src: &[u8], dst: &mut [u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_ansi_strip(view_src, view_dst) }));
+    raw as u64
+}
+
+/// Calls `brand_emit_favicon_16_svg` of the Vesper library `highlight` (`vesper_highlight_brand_emit_favicon_16_svg`).
+pub fn brand_emit_favicon_16_svg(fg_hex: u32, amber_hex: u32, cyan_hex: u32, iris_hex: u32, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_brand_emit_favicon_16_svg` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_brand_emit_favicon_16_svg(fg_hex as i64, amber_hex as i64, cyan_hex as i64, iris_hex as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `brand_emit_prism_mark_svg` of the Vesper library `highlight` (`vesper_highlight_brand_emit_prism_mark_svg`).
+pub fn brand_emit_prism_mark_svg(mode: u8, fg_hex: u32, amber_hex: u32, cyan_hex: u32, iris_hex: u32, emerald_hex: u32, slate_hex: u32, channel_gap_px: u16, center_width_px: u16, root_weight_px: u16, split_gap_px: u16, evening_star_glint: bool, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_brand_emit_prism_mark_svg` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_brand_emit_prism_mark_svg(mode as i64, fg_hex as i64, amber_hex as i64, cyan_hex as i64, iris_hex as i64, emerald_hex as i64, slate_hex as i64, channel_gap_px as i64, center_width_px as i64, root_weight_px as i64, split_gap_px as i64, evening_star_glint as i64, view_dst) });
+    raw as u64
+}
+
+/// Calls `brand_emit_wordmark_svg` of the Vesper library `highlight` (`vesper_highlight_brand_emit_wordmark_svg`).
+pub fn brand_emit_wordmark_svg(mode: u8, fg_hex: u32, amber_hex: u32, cyan_hex: u32, iris_hex: u32, emerald_hex: u32, slate_hex: u32, channel_gap_px: u16, center_width_px: u16, root_weight_px: u16, split_gap_px: u16, evening_star_glint: bool, dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_brand_emit_wordmark_svg` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_brand_emit_wordmark_svg(mode as i64, fg_hex as i64, amber_hex as i64, cyan_hex as i64, iris_hex as i64, emerald_hex as i64, slate_hex as i64, channel_gap_px as i64, center_width_px as i64, root_weight_px as i64, split_gap_px as i64, evening_star_glint as i64, view_dst) });
     raw as u64
 }
 
