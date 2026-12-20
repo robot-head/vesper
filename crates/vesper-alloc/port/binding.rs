@@ -341,6 +341,20 @@ impl Abi for Placed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlabClassLookup { pub status: u32, pub class_index: u64 }
+
+impl Abi for SlabClassLookup {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.class_index, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        SlabClassLookup { status: Abi::get(&words[0..]), class_index: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Span { pub base: u64, pub from: u64, pub to: u64, pub pending: u64 }
 
 impl Abi for Span {
@@ -506,9 +520,11 @@ const _: () = assert!(<Placed as Abi>::WORDS == 5);
 const _: () = assert!(<Result<Span, Fault> as Abi>::WORDS == 5);
 const _: () = assert!(<Result<View, Fault> as Abi>::WORDS == 6);
 const _: () = assert!(<Result<u64, Fault> as Abi>::WORDS == 5);
+const _: () = assert!(<SlabClassLookup as Abi>::WORDS == 2);
 const _: () = assert!(<Span as Abi>::WORDS == 4);
 const _: () = assert!(<Stats as Abi>::WORDS == 7);
 const _: () = assert!(<View as Abi>::WORDS == 5);
+const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
@@ -541,6 +557,9 @@ unsafe extern "C" {
     fn vesper_alloc_book_try_range(result: *mut u64, b: *mut u64, slot: i64, serial: i64, kind: i64) -> i64;
     fn vesper_alloc_book_view(result: *mut u64, b: *mut u64, slot: i64, serial: i64, kind: i64) -> i64;
     fn vesper_alloc_config_check(result: *mut u64, c: *mut u64) -> i64;
+    fn vesper_alloc_slab_class_bytes(idx: i64) -> i64;
+    fn vesper_alloc_slab_class_for(result: *mut u64, size: i64, align: i64, isize_max: i64) -> i64;
+    fn vesper_alloc_slab_config_validate(max_slabs: i64, max_live_blocks: i64, key_size: i64, key_align: i64, isize_max: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `alloc`.
@@ -807,6 +826,34 @@ pub fn config_check(c: Cfg) -> Option<Fault> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_alloc_config_check(result.as_mut_ptr(), arg_c.as_mut_ptr()) };
     <Option<Fault> as Abi>::get(&result[0..])
+}
+
+/// Calls `slab_class_bytes` of the Vesper library `alloc` (`vesper_alloc_slab_class_bytes`).
+pub fn slab_class_bytes(idx: u64) -> u64 {
+    // SAFETY: `vesper_alloc_slab_class_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_slab_class_bytes(idx as i64) };
+    raw as u64
+}
+
+/// Calls `slab_class_for` of the Vesper library `alloc` (`vesper_alloc_slab_class_for`).
+pub fn slab_class_for(size: u64, align: u64, isize_max: u64) -> SlabClassLookup {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_alloc_slab_class_for` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_slab_class_for(result.as_mut_ptr(), size as i64, align as i64, isize_max as i64) };
+    <SlabClassLookup as Abi>::get(&result[0..])
+}
+
+/// Calls `slab_config_validate` of the Vesper library `alloc` (`vesper_alloc_slab_config_validate`).
+pub fn slab_config_validate(max_slabs: u64, max_live_blocks: u64, key_size: u64, key_align: u64, isize_max: u64) -> u32 {
+    // SAFETY: `vesper_alloc_slab_config_validate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_slab_config_validate(max_slabs as i64, max_live_blocks as i64, key_size as i64, key_align as i64, isize_max as i64) };
+    raw as u32
 }
 
 impl Book {
