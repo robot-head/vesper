@@ -428,12 +428,16 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaSpillFlow.lean",
         "packages/vesper-egraph/proofs/ArenaSpillSource.lean",
         "packages/vesper-egraph/proofs/ArenaGraphPrefix.lean",
+        "packages/vesper-egraph/proofs/ArenaParamGrowth.lean",
         "packages/vesper-egraph/proofs/ArenaDeferred.lean",
+        "packages/vesper-egraph/proofs/ArenaPredQueue.lean",
+        "packages/vesper-egraph/proofs/ArenaParamShift.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
         "packages/vesper-egraph/proofs/ArenaFrameReservation.lean",
         "packages/vesper-egraph/proofs/ArenaFrameSpills.lean",
+        "packages/vesper-egraph/proofs/ArenaFrameBytes.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -488,6 +492,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalMentions.lean",
         "packages/vesper-check-diagnostics/ModalGraphRun.lean",
         "packages/vesper-check-diagnostics/ModalNominal.lean",
+        "packages/vesper-check-diagnostics/ModalSpelling.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -912,6 +917,36 @@ _FIELD_TESTS = """test {
     }
     fn test_method_nominal_short_graph() -> bool { nominal_probe(11, false) == 0 }
 
+    fn view_probe(a: u64, b: u64) -> String {
+        let mut text = String::new();
+        text.push_str(in "βRegionSeq");
+        let mut result = String::new();
+        result.push_str(in text[a..b]);
+        result
+    }
+
+    fn spelling_probe(id: u32, in expected: Str) -> bool {
+        let mut text = String::new();
+        text.push_str(in "βRegionSeq");
+        let mut starts = ChunkSeq::new[u64]();
+        starts.push(0);
+        starts.push(2);
+        starts.push(2);
+        starts.push(11);
+        let mut hashes = ChunkSeq::new[u64]();
+        hashes.push(0);
+        hashes.push(0);
+        hashes.push(0);
+        let names = ModalInterner { text, starts, hashes, slots: ChunkSeq::new[u32](), mask: 0 };
+        let result = name_text(in names, id, in view_probe);
+        result.as_str() == expected
+    }
+
+    fn test_method_spelling_utf8() -> bool { spelling_probe(0, in "β") }
+    fn test_method_spelling_empty() -> bool { spelling_probe(1, in "") }
+    fn test_method_spelling_last() -> bool { spelling_probe(2, in "RegionSeq") }
+    fn test_method_spelling_missing() -> bool { spelling_probe(3, in "") }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -931,6 +966,10 @@ _METHOD_TESTS = [
     "test_method_nominal_special",
     "test_method_nominal_rows",
     "test_method_nominal_short_graph",
+    "test_method_spelling_utf8",
+    "test_method_spelling_empty",
+    "test_method_spelling_last",
+    "test_method_spelling_missing",
     "test_method_graph_tuple",
     "test_method_graph_alias",
     "test_method_graph_parameter",
@@ -1372,6 +1411,42 @@ def _nominal_input(ctx, root):
     parts.append(_arena_bind(body, spelling, "let n = apply_name(in spell, name);"))
     return "\n".join(parts)
 
+_INTERNER = "packages/vesper-std/intern/src/lib.ves"
+
+def _spelling_input(ctx, root):
+    source = ctx.std.fs.read_to_string(root + "/" + _INTERNER)
+    collect = ctx.std.fs.read_to_string(root + "/" + _MODAL_COLLECT)
+    axes = ctx.std.fs.read_to_string(root + "/" + _MODAL_AXES)
+    _require('pub const CAPSULE: Str = "Capsule";' in axes, "Changed modal capsule name")
+    symbol = _checker_piece(axes, "pub fn symbol(", "// The interner also holds literal text")
+    _require(symbol.strip() == """pub fn symbol(in a: Ast, in text: Str) -> u32 {
+    match a.names.lookup(in text) {
+        Option::Some(s) => s.id(),
+        Option::None => none(),
+    }
+}""", "Changed modal symbol conversion")
+    _require("    pub fn lookup(in self, in s: Str) -> Option[Symbol] {\n        self.lookup_view(in s.as_bytes())\n    }" in source and
+             "    pub fn id(self) -> u32 {\n        self.id\n    }" in source, "Changed symbol lookup or identifier")
+    body = _checker_piece(source, "    pub fn resolve_into(", "    // The symbol spelled by bytes")
+    view = "in view: fn(u64, u64) -> String"
+    body = _arena_bind(body, "sym: Symbol,", "sym: Symbol, " + view + ",")
+    body = _arena_bind(body, "self.text[a..b]", "view(a, b)")
+    text = _checker_piece(collect, "pub fn name_text(", "fn diag(")
+    text = _arena_bind(text, "in a: Ast, sym: u32", "in names: Interner, sym: u32, " + view)
+    text = _arena_bind(text, "a.names.resolve_into(symbol_from_id(sym),", "names.resolve_into(symbol_from_id(sym), in view,")
+    pieces = "\n".join([
+        _checker_piece(source, "pub copy struct Symbol {", "impl Eq for Symbol"),
+        _checker_piece(source, "pub fn symbol_from_id(", "impl Symbol {"),
+        _checker_piece(source, "pub struct Interner {", "// The hash `intern` uses"),
+        "impl Interner {",
+        _checker_piece(source, "    fn range(", "    // Whether symbol `id` spells"),
+        body,
+        "}",
+        text,
+    ])
+    # Keep this generated record distinct from LookupExtract's arena Interner.
+    return pieces.replace("Interner", "ModalInterner")
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1411,11 +1486,11 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_occurs_input(ctx, root, ast))
     parts.append(_graph_input(ctx, root, ast))
     parts.append(_nominal_input(ctx, root))
+    parts.append(_spelling_input(ctx, root))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
 
-_INTERNER = "packages/vesper-std/intern/src/lib.ves"
 _INDEX_ARENA = "packages/vesper-std/arena/src/lib.ves"
 
 def _whole_ast_record(source, name):
@@ -8624,6 +8699,27 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     if !blocks.raw.ssa.is_sealed(child) || blocks.raw.f.nparams(child) != 0
         || blocks.raw.ssa.undef.try_get(w(child)).unwrap_or(no_list()).ln != 0
         || blocks.raw.f.resolve(pending.id) != original.id || !blocks.raw.ok() { return false; }
+    // Interrupt a parameter list, then extend it twice. The old list must
+    // move once and the intervening block must keep its own parameter.
+    let first_row = blocks.raw.create_block();
+    let other_row = blocks.raw.create_block();
+    let p0 = blocks.raw.append_block_param(first_row, TyCode::I64);
+    let p1 = blocks.raw.append_block_param(first_row, TyCode::I32);
+    let separate = blocks.raw.append_block_param(other_row, TyCode::I8);
+    let p2 = blocks.raw.append_block_param(first_row, TyCode::I8);
+    let p3 = blocks.raw.append_block_param(first_row, TyCode::I64);
+    if !blocks.raw.ok() || blocks.raw.f.nparams(first_row) != 4 || blocks.raw.f.nparams(other_row) != 1
+        || blocks.raw.f.param(first_row, 0) != p0 || blocks.raw.f.param(first_row, 1) != p1
+        || blocks.raw.f.param(first_row, 2) != p2 || blocks.raw.f.param(first_row, 3) != p3
+        || blocks.raw.f.param(other_row, 0) != separate || blocks.raw.f.val(p2).b != 2 { return false; }
+    blocks.raw.f.remove_param(p1);
+    if blocks.raw.f.nparams(first_row) != 3 || blocks.raw.f.param(first_row, 0) != p0
+        || blocks.raw.f.param(first_row, 1) != p2 || blocks.raw.f.param(first_row, 2) != p3
+        || blocks.raw.f.val(p2).b != 1 || blocks.raw.f.val(p3).b != 2 { return false; }
+    blocks.raw.f.remove_param(p3);
+    blocks.raw.f.remove_param(invalid());
+    if blocks.raw.f.nparams(first_row) != 2 || blocks.raw.f.param(first_row, 1) != p2
+        || blocks.raw.f.nparams(other_row) != 1 || blocks.raw.f.param(other_row, 0) != separate { return false; }
     blocks.raw.fail("rejected spill slot");
     let rejected_slot = create_stack_slot(inout blocks, WORD_BYTES, SLOT_ALIGN_SHIFT);
     if rejected_slot.id != invalid() || blocks.raw.f.slots.len() != before_read +% 1 { return false; }
@@ -8747,6 +8843,19 @@ fn producer_probe() -> bool {
 
 _RESUME_MAIN = """
 fn constructor_probe() -> bool {
+    let mut queue = new_ssa();
+    queue.begin_predecessors_lookup(7, 0);
+    if queue.call_kind.len() != 1 || u32_at(in queue.call_kind, 0) != CALL_FINISH { return false; }
+    queue.declare_block_predecessor(1, 31);
+    queue.declare_block_predecessor(1, 42);
+    queue.begin_predecessors_lookup(8, 1);
+    if queue.call_kind.len() != 4 || queue.call_a.len() != 4 || queue.call_b.len() != 4
+        || u32_at(in queue.call_a, 0) != 7 || u32_at(in queue.call_kind, 1) != CALL_FINISH
+        || u32_at(in queue.call_a, 1) != 8 || u32_at(in queue.call_b, 1) != 1
+        || u32_at(in queue.call_kind, 2) != CALL_USE_VAR || u32_at(in queue.call_a, 2) != 42
+        || u32_at(in queue.call_kind, 3) != CALL_USE_VAR || u32_at(in queue.call_a, 3) != 31 {
+        return false;
+    }
     let mut args = ChunkSeq::new[AbiParam]();
     args.push(AbiParam { ty: 7, ext: 0 });
     args.push(AbiParam { ty: 4, ext: 2 });
@@ -9466,15 +9575,27 @@ _FRAME_SCALAR = "packages/vesper-native-backend/src/scalar.ves"
 _FRAME_ARM = "packages/vesper-native-backend/src/aarch64.ves"
 _FRAME_CFG = "packages/vesper-cranelift-native/src/machine_cfg.ves"
 _FRAME_X86 = "packages/vesper-native-backend/src/x86_64.ves"
-_FRAME_INPUTS = [_FRAME_SCALAR, _FRAME_ARM, _FRAME_CFG, _FRAME_X86]
+_FRAME_RUNTIME = "packages/vesper-run/src/machine.ves"
+_FRAME_BYTES = "packages/vesper-codegen-freestanding/src/util.ves"
+_FRAME_INPUTS = [_FRAME_SCALAR, _FRAME_ARM, _FRAME_CFG, _FRAME_X86, _FRAME_RUNTIME, _FRAME_BYTES]
 _FRAME_SOURCE = "NativeFrames.ves"
 _FRAME_REPORT = "NativeFrames.lean-report"
 _FRAME_ENTRIES = {
     "X": "frame_layout", "A": "arm_layout", "M": "header_slots", "P": "prefix_of",
     "I": "immediate", "D": "adjust_after_probes",
     "S": "allocate_spill", "V": "allocate_vector_spill",
+    "W": "write_instruction",
+    "R": "runtime_word",
 }
 _FRAME_REGIONS = [
+    ("R6", "", [("R6", "")]),
+    ("R", "R6 R7", [
+        ("R5", "R6"), ("R4", "R7"), ("R3", "R4 R5"),
+        ("R2", "R3"), ("R1", "R3"), ("R0", "R1 R2"), ("R", "R0"),
+    ]),
+    ("R7", "R6 R7", [("R9", "R6"), ("R10", "R7"), ("R8", "R10"), ("R7", "R8 R9")]),
+    ("W", "W1", [("W0", "W1"), ("W", "W0")]),
+    ("W1", "W1", [("W3", ""), ("W4", "W1"), ("W2", "W4"), ("W1", "W2 W3")]),
     ("S", "S1", [("S0", "S1"), ("S", "S0")]),
     ("S1", "S1", [
         ("S11", ""), ("S10", "S11"), ("S9", ""), ("S3", "S9 S10"), ("S4", ""),
@@ -9578,7 +9699,13 @@ def _frame_label(key):
     name = _FRAME_ENTRIES[key[0]]
     return name if len(key) == 1 else "$block_" + name + "_" + key[1:]
 
+_FRAME_DIRECT_WRITE = "$block_checked_word_0"
+_FRAME_STRUCTURED_WRITE = "$block_structured_word_0"
+
 def _frame_module(report, executable):
+    definitions = _arena_definitions(executable)
+    _require(_FRAME_DIRECT_WRITE in definitions and _FRAME_STRUCTURED_WRITE not in definitions,
+             "Expected both CFG and structured word-write extraction")
     names = sorted([_frame_label(k) for _, _, blocks in _FRAME_REGIONS for k, _ in blocks])
     proof = _proof_report(report, executable, names, [n + ": fuel" for n in sorted(_FRAME_ENTRIES.values())])
     blocks = _open_string_blocks(executable, names, _FRAME_REGIONS, _frame_label, "Vesper.FrameBlocks")
@@ -9648,6 +9775,47 @@ def _frame_width(source, constants):
     _require(rows[-3].strip().startswith("_ => ") and rows[-3].strip().endswith(","), "Missing store width default")
     return "\n".join(result + ["    " + rows[-3].strip()[len("_ => "):-1], "}"])
 
+# Project the total little-endian branch on a well-typed byte view.
+# The receiver is the view itself. The machine heap and aliased views
+# are outside this projection.
+def _frame_bytes(runtime, util):
+    write = _frame_function(runtime, "wide_op")
+    _require("if total {\n            return bool_val(inside);" in write, "Changed total wide-write result")
+    _require("value.tag == K_U32 || value.tag == K_U64" in runtime, "Changed unsigned sequence index")
+    loop = _resume_part(write, "    let inside = at <= view.len", "        if total {")
+    loop = _arena_bind(loop, "    if write {\n        if inside {", "        if inside {")
+    value = _resume_part(loop, "            let value = seq_index(", "            for k in 0..n {")
+    _require(value == "\n".join([
+        "            let value = seq_index(inout machine, val_at(in machine.arg_vals, 2));",
+        "            if machine.failed {",
+        "                return unit();",
+        "            }",
+    ]), "Changed well-typed word input")
+    loop = _arena_bind(loop, value, "            let value = widen_u64(word);")
+    loop = _arena_bind(loop, "if big { (n -% 1) -% k } else { k }", "k")
+    loop = _arena_bind(loop, "set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte });",
+                       "let _ = bytes.try_set(at +% k, wrapping_u8(byte));")
+    return "\n".join([
+        _element_constant(runtime, "const BITS_PER_BYTE"),
+        _element_constant(runtime, "pub const BYTE_MASK"),
+        _element_constant(runtime, "const WIDE_U32_BYTES"),
+        "pub fn runtime_word(inout bytes: ChunkSeq[u8], at: u64, word: u32) -> bool {",
+        "    let n = WIDE_U32_BYTES;",
+        loop.replace("view.len", "bytes.len()"),
+        "    inside",
+        "}",
+        _frame_function(util, "grow"),
+        _frame_function(util, "push32"),
+        "pub fn checked_word(inout bytes: ChunkSeq[u8], offset: u64, value: u32) -> bool {",
+        "    bytes.try_write_u32_le(offset, value)",
+        "}",
+        # last() takes the structured route, exercising the second emitter.
+        "pub fn structured_word(inout bytes: ChunkSeq[u8], offset: u64, value: u32) -> (bool, Option[u8]) {",
+        "    let ok = bytes.try_write_u32_le(offset, value);",
+        "    (ok, bytes.last())",
+        "}",
+    ])
+
 def _frame_reservations(scalar, arm, x86):
     # Inputs at the allocation boundary are the actual table lengths, saved
     # register byte counts and call flags. The location rewrite below the
@@ -9707,6 +9875,8 @@ def _frame_reservations(scalar, arm, x86):
         _frame_function(arm, "spill_offset"),
         _frame_function(arm, "allocate_spill"),
         _frame_function(arm, "allocate_vector_spill"),
+        _element_constant(arm, "const INSTRUCTION_BYTES"),
+        _frame_function(arm, "write_instruction"),
     ])
 
 def _frame_displacements(scalar, arm, x86):
@@ -9833,6 +10003,31 @@ def _frame_source(scalar, arm, cfg, machine, func):
 
 _FRAME_CONTROL = "NativeFramesControl.ves"
 _FRAME_MAIN = """
+fn write_agrees(size: u64, offset: u64, word: u32) -> bool {
+    let mut expected = ChunkSeq::new[u8]();
+    let mut actual = ChunkSeq::new[u8]();
+    let mut observed = ChunkSeq::new[u8]();
+    for i in 0..size {
+        let byte = wrapping_u8(i +% 1);
+        expected.push(byte);
+        actual.push(byte);
+        observed.push(byte);
+    }
+    let inside = runtime_word(inout expected, offset, word);
+    let wrote = checked_word(inout actual, offset, word);
+    let (saved, final_byte) = structured_word(inout observed, offset, word);
+    if inside != wrote || inside != saved || expected.len() != size
+        || actual.len() != size || observed.len() != size
+        || final_byte.unwrap_or(0) != expected.last().unwrap_or(0) { return false; }
+    for i in 0..size {
+        let want = expected.try_get(i).unwrap_or(0);
+        if actual.try_get(i).unwrap_or(0) != want || observed.try_get(i).unwrap_or(0) != want {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_slots(in slots: ChunkSeq[FrameSlot]) -> bool {
     let absent = FrameSlot { offset: 0, size: 0 };
     let narrow = slots.try_get(1).unwrap_or(absent);
@@ -9934,6 +10129,34 @@ pub fn main() -> i32 {
     if let Option::Some(_) = allocate_vector_spill(inout single, MAX_FRAME_BYTES -% 8, 2, 3) { return 37; }
     if arm_adjust(4095) != 0xd13fffff || arm_adjust(4096) != 0xd14007ff
         || arm_adjust(4097) != 0xd1400bff { return 18; }
+    for size in 0..10 {
+        for offset in 0..(size +% 2) {
+            if !write_agrees(size, offset, 0x01020304)
+                || !write_agrees(size, offset, 0xffffffff)
+                || !write_agrees(size, offset, 0) { return 46; }
+        }
+        if !write_agrees(size, NO_VALUE, 0x04030201) { return 47; }
+    }
+    let mut data_word = ChunkSeq::new[u8]();
+    if checked_word(inout data_word, 0, 0x01020304) || data_word.len() != 0 { return 38; }
+    data_word.push(0x55);
+    push32(inout data_word, 0x12345678);
+    if data_word.len() != 5 || data_word.try_get(1).unwrap_or(0) != 0x78
+        || data_word.try_get(4).unwrap_or(0) != 0x12 { return 39; }
+    if !checked_word(inout data_word, 1, 0xfedcba98) { return 40; }
+    let (past, old) = structured_word(inout data_word, 2, 0);
+    if past || old.unwrap_or(0) != 0xfe || checked_word(inout data_word, NO_VALUE, 0)
+        || data_word.try_get(0).unwrap_or(0) != 0x55 || data_word.try_get(1).unwrap_or(0) != 0x98
+        || data_word.try_get(2).unwrap_or(0) != 0xba || data_word.try_get(3).unwrap_or(0) != 0xdc
+        || data_word.try_get(4).unwrap_or(0) != 0xfe { return 41; }
+    let (ok, high) = structured_word(inout data_word, 1, 0x01020304);
+    if !ok || high.unwrap_or(0) != 1 || data_word.try_get(1).unwrap_or(0) != 4 { return 43; }
+    write_instruction(inout data_word, 0, 0xd14007ff);
+    if data_word.try_get(0).unwrap_or(0) != 0xff || data_word.try_get(1).unwrap_or(0) != 7
+        || data_word.try_get(2).unwrap_or(0) != 0x40 || data_word.try_get(3).unwrap_or(0) != 0xd1
+        || data_word.try_get(4).unwrap_or(0) != 1 { return 44; }
+    if !runtime_word(inout data_word, 1, 0x87654321) || data_word.try_get(4).unwrap_or(0) != 0x87
+        || runtime_word(inout data_word, 2, 0) || data_word.try_get(1).unwrap_or(0) != 0x21 { return 45; }
     let mut bytes = ChunkSeq::new[u8]();
     adjust_after_probes(inout bytes, ALU_SUB_EXTENSION, 0);
     adjust_after_probes(inout bytes, ALU_SUB_EXTENSION, 127);
@@ -9947,12 +10170,13 @@ pub fn main() -> i32 {
 """
 
 def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
-    scalar, arm, cfg, x86 = [ctx.std.fs.read_to_string(root + "/" + src) for src in _FRAME_INPUTS]
+    scalar, arm, cfg, x86, runtime, byte_util = [ctx.std.fs.read_to_string(root + "/" + src) for src in _FRAME_INPUTS]
     source = _frame_source(scalar, arm, cfg, machine, func)
     util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
     source += "\n" + _frame_tail(cfg, machine, func, util)
     source += "\n" + _frame_displacements(scalar, arm, x86)
     source += "\n" + _frame_reservations(scalar, arm, x86)
+    source += "\n" + _frame_bytes(runtime, byte_util)
     ctx.std.fs.write(artifacts + "/" + _FRAME_SOURCE, source)
     ctx.std.fs.write(artifacts + "/" + _FRAME_CONTROL, source + _FRAME_MAIN)
     for flags in [[], ["--no-opt"]]:
@@ -13226,10 +13450,21 @@ _RESUME_DEPS = {
         _TEMPORARY + "defined_again", _TEMPORARY + "same_index", _TEMPORARY + "TwoSlots",
     ],
     _SESSION + "deferred_live": [
-        _TRANSFER + "narrow", _TEMPORARY + "firstDeferred", _RESUME_EMITTED + "Func::value_type",
+        _TRANSFER + "narrow", _TEMPORARY + "growParams", _RESUME_EMITTED + "Func::value_type",
     ],
-    _SESSION + "first_miss_spill": [
-        _TEMPORARY + "first_deferred", _TEMPORARY + "deferred_builder", _SESSION + "source_input",
+    _TEMPORARY + "relocate_params": [
+        _TRANSFER + "copyPreds", _TEMPORARY + "installParam",
+        _RESUME_EMITTED + "$block_Func::append_param_7" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "append_params": [
+        _TEMPORARY + "relocate_params", _TEMPORARY + "growParams", _TRANSFER + "addPred",
+        _RESUME_EMITTED + "Func::append_param" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "parameter_sequence": [
+        _TRANSFER + "pred_add", _TEMPORARY + "growParams", _RESUME_EMITTED + "Func::blk",
+    ],
+    _SESSION + "deferred_spill": [
+        _TEMPORARY + "append_params", _TEMPORARY + "deferred_builder", _SESSION + "source_input",
         _SESSION + "deferred_room", _SESSION + "deferred_live", _SESSION + "deferred_table",
         _SESSION + "spill_after_read", _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
         _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
@@ -13289,6 +13524,29 @@ _RESUME_DEPS = {
     _SESSION + "initial_resources": [
         _SESSION + "GraphResources", _SESSION + "reduce_room", _SESSION + "RowResources",
         _PLAN_EMISSION + "RegisterStep.ready", _SESSION + "localGroups",
+    ],
+    _TEMPORARY + "push_call_exact": [_TEMPORARY + "pushCall", _RESUME_EMITTED + "Ssa::push_call"],
+    _TEMPORARY + "queue_loop": [
+        _TEMPORARY + "pendingCalls", _TEMPORARY + "push_call_exact", _RESUME_EMITTED + "Ssa::pred",
+        _RESUME_EMITTED + "$block_Ssa::begin_predecessors_lookup_1" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "queue_begin": [
+        _TEMPORARY + "queue_loop", _TEMPORARY + "push_call_exact", _TEMPORARY + "finishCall",
+        _RESUME_EMITTED + "Ssa::begin_predecessors_lookup" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "shift_loop": [
+        _TEMPORARY + "shiftParams", _TEMPORARY + "shorter",
+        _RESUME_EMITTED + "$block_Func::remove_param_5" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "remove_param": [
+        _TEMPORARY + "shift_loop", _TEMPORARY + "removedParam",
+        _RESUME_EMITTED + "Func::remove_param" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "shifted_entries": [
+        _TEMPORARY + "shiftParams", _TEMPORARY + "shiftParam", _TRANSFER + "inputAt", _TRANSFER + "access_at",
+    ],
+    _TEMPORARY + "queue_shape": [
+        _TEMPORARY + "pendingCalls", _TEMPORARY + "lookupCall", _RESUME_EMITTED + "Ssa::pred",
     ],
     _TEMPORARY + "defer_step": [
         _TEMPORARY + "Defined.frame", _TEMPORARY + "deferRead",
@@ -14830,6 +15088,25 @@ _RESUME_DEPS = {
     _FRAME + "spill_stack": [
         _FRAME + "arm_frame_bound", _FRAME + "arm_reserved", _FRAME + "trace_room",
         _FRAME + "spill_count_bound", _FRAME + "spill_total", _FRAME + "arm_stack",
+    ],
+    _FRAME + "patched": [
+        _FRAME + "FrameBlocks.openW", _FRAME + "FrameBlocks.openW1", _FRAME + "wSteps",
+        _FRAME + "masked_rotate32", _FRAME + "wrapping_shr_u32", _FRAME + "storeWord",
+    ],
+    _FRAME + "runtime_byte": [_FRAME + "wrapping_shr_u64"],
+    _FRAME + "runtime_write": [
+        _FRAME + "FrameBlocks.openR", _FRAME + "FrameBlocks.openR6", _FRAME + "FrameBlocks.openR7",
+        _FRAME + "runtimeSteps", _FRAME + "runtime_byte", _FRAME + "masked_rotate", _FRAME + "CheckedWord",
+    ],
+    _FRAME + "store_append": [_FRAME + "storeWord", _FRAME + "bytesOfWord"],
+    _FRAME + "store_head": [_FRAME + "storeWord", _FRAME + "bytesOfWord"],
+    _FRAME + "checked_write": [_FRAME + "checked_word", _FRAME + "CheckedWord"],
+    _FRAME + "structured_write": [_FRAME + "structured_word", _FRAME + "checked_word"],
+    _FRAME + "emit_word": [_FRAME + "push32", _FRAME + "grow", _FRAME + "checked_write", _FRAME + "store_append"],
+    _FRAME + "write_agreement": [_FRAME + "runtime_write", _FRAME + "checked_write", _FRAME + "structured_write"],
+    _FRAME + "prologue": [_FRAME + "emit_word", _FRAME + "arm_sub", _FRAME + "arm_adjust"],
+    _FRAME + "prologue_patch": [
+        _FRAME + "patched", _FRAME + "store_head", _FRAME + "spill_adjust", _FRAME + "arm_spills",
     ],
     _FRAME + "graph_placement": [
         _SESSION + "SlotGrowth", _SESSION + "localDescriptor", _FRAME + "descriptor_placement",
@@ -21927,6 +22204,24 @@ _DEPENDENCIES = {
         ],
         _GRAPH_RUN + "supplied_exact": [_GRAPH_RUN + "graph_read", _GRAPH_RUN + "configured", _GRAPH_RUN + "supplied"],
         _GRAPH_RUN + "nominal_origins": [_GRAPH_RUN + "supplied_exact", _GRAPH_RUN + "field_origins"],
+        _GRAPH_RUN + "spelling_at": [
+            "Vesper.name_text", "Vesper.ModalInterner::resolve_into", "Vesper.ModalInterner::range",
+            _GRAPH_RUN + "view", _MODAL + "TextTable.spell", "Vesper.ArenaCorrespondence.bytes_match",
+        ],
+        _GRAPH_RUN + "text_registered": [_GRAPH_RUN + "spelling_at", _INTER + "Registered"],
+        _GRAPH_RUN + "registered_range": [_GRAPH_RUN + "text_registered", _INTER + "Registered"],
+        _GRAPH_RUN + "start_valid": [_GRAPH_RUN + "registered_range", _INTER + "Active"],
+        _GRAPH_RUN + "spelling_view": [
+            _GRAPH_RUN + "start_valid", _GRAPH_RUN + "spelling_at", _INTER + "memory_view", _INTER + "SourceMemory",
+        ],
+        _GRAPH_RUN + "intern_spelling": [_GRAPH_RUN + "spelling_at", _INTER + "registered_step", _INTER + "registered_rank"],
+        _GRAPH_RUN + "text_unique": [_GRAPH_RUN + "text_registered", _INTER + "registered_rank", _MODAL + "TextTable.unique"],
+        _GRAPH_RUN + "capsule_lookup": [_GRAPH_RUN + "text_unique", _INTER + "lookup_complete", _INTER + "lookup_missing"],
+        _GRAPH_RUN + "declaration_read": [
+            _GRAPH_RUN + "capsule_lookup", _GRAPH_RUN + "nominal_value", _GRAPH_RUN + "spelling_at",
+            _MODAL + "lookup_nominal", _MODAL + "nominal_row_exact",
+        ],
+        _GRAPH_RUN + "graph_registered": [_GRAPH_RUN + "graph_read", _GRAPH_RUN + "spelling_at"],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -23527,7 +23822,7 @@ def _bootstrap_evidence(ctx):
                 _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
                 _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
                 _MODAL_USAGE, _MODAL_GRAPH, _MODAL_QUERIES,
-                _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE,
+                _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE, _INTERNER,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
