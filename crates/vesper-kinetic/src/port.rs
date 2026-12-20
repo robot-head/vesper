@@ -42,3 +42,14 @@ pub enum SoftFailure {
     NonFinite { particle: usize },
     TickOverflow,
 }
+
+/// The value of a call whose only failure is Vesper's builtin `RuntimeError`
+/// (an index out of range): the callers pass fixed-size batches, so valid
+/// calls never raise it and the port panics if one does.
+#[track_caller]
+pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("the Vesper port of vesper-kinetic failed: {e:?}"),
+    }
+}
