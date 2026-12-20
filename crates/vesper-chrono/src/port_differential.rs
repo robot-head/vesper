@@ -1622,6 +1622,16 @@ fn check_x86(bitness: u32, bytes: &[u8], ip: u64) -> Option<x86::Insn> {
     port
 }
 
+/// Frozen iced-x86 records start with the length, or zero for an invalid input.
+fn hash_x86(digest: &mut blake3::Hasher, decoded: Option<x86::Insn>) {
+    if let Some(insn) = decoded {
+        digest.update(&[insn.len, insn.flow as u8, u8::from(insn.far)]);
+        digest.update(&insn.target.to_le_bytes());
+    } else {
+        digest.update(&[0]);
+    }
+}
+
 #[test]
 fn x86_decoder_matches_seed_on_generated_streams() {
     let mut r = Rng(0x86_DEC0DE);
@@ -1632,13 +1642,9 @@ fn x86_decoder_matches_seed_on_generated_streams() {
         let structured = r.below(RANDOM_ONE_IN) != 0;
         let bytes = x86_case(&mut r, structured);
         let ip = IP_BASE + r.below(IP_SPREAD);
-        if let Some(insn) = check_x86(bitness, &bytes, ip) {
-            valid += 1;
-            digest.update(&[insn.len, insn.flow as u8, u8::from(insn.far)]);
-            digest.update(&insn.target.to_le_bytes());
-        } else {
-            digest.update(&[0]);
-        }
+        let decoded = check_x86(bitness, &bytes, ip);
+        valid += u64::from(decoded.is_some());
+        hash_x86(&mut digest, decoded);
     }
     // Frozen answers from iced-x86 1.21.0 (no options), including invalid
     // instructions. Keep an independent check even when the Rust and the
@@ -1778,8 +1784,9 @@ fn tracked_checkpoint_merges_pending_and_new_dirty_shards() {
 #[ignore = "set VESPER_CHRONO_LIBC to the recorded x86-64 libc ELF image"]
 fn x86_decoder_matches_iced_on_libc() {
     let path = std::env::var_os("VESPER_CHRONO_LIBC").expect("VESPER_CHRONO_LIBC is required");
-    verify_iced_image(
-        path,
+    let image = std::fs::read(path).expect("read VESPER_CHRONO_LIBC");
+    let (base, code) = verify_iced_image(
+        &image,
         &TextOracle {
             filename: "libc.so.6",
             base: 0x287c0,
@@ -1788,7 +1795,26 @@ fn x86_decoder_matches_iced_on_libc() {
             iced_digest: "59455547e0e8eb238b3972fefdf8917200eecce37a975695103b20a32825e506",
         },
     );
+
+    // iced-x86 1.21.0, DecoderOptions::NONE, fresh decoder at each byte
+    // offset and each available prefix length in ascending order. Include
+    // empty inputs and starts inside instructions, independent of the sweep.
+    const WINDOW_DIGEST: &str = "cafa20d8b60063549fe57a2c0b76d8dc49ec5fe59aef318078db54c6fef6f9d3";
+    let mut digest = blake3::Hasher::new();
+    let mut cases = 0usize;
+    for at in 0..code.len() {
+        let window = &code[at..(at + MAX_INSN_LEN).min(code.len())];
+        for len in 0..=window.len() {
+            let decoded = check_x86(ELF_BITNESS, &window[..len], base + at as u64);
+            hash_x86(&mut digest, decoded);
+            cases += 1;
+        }
+    }
+    assert_eq!(digest.finalize().to_hex().as_str(), WINDOW_DIGEST);
+    println!("flip-gate differential differences=0 cases={cases}");
 }
+
+const ELF_BITNESS: u32 = 64;
 
 struct TextOracle {
     filename: &'static str,
@@ -1798,11 +1824,9 @@ struct TextOracle {
     iced_digest: &'static str,
 }
 
-fn verify_iced_image(path: impl AsRef<std::path::Path>, fixture: &TextOracle) {
-    const BITNESS: u32 = 64;
+fn verify_iced_image<'a>(image: &'a [u8], fixture: &TextOracle) -> (u64, &'a [u8]) {
     let name = fixture.filename;
-    let image = std::fs::read(path).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let (base, code) = elf_text(&image).expect("expected ELF64 with a .text section");
+    let (base, code) = elf_text(image).expect("expected ELF64 with a .text section");
     assert_eq!(base, fixture.base, "{name}");
     assert_eq!(
         blake3::hash(code).to_hex().as_str(),
@@ -1814,10 +1838,9 @@ fn verify_iced_image(path: impl AsRef<std::path::Path>, fixture: &TextOracle) {
     for _ in 0..fixture.instructions {
         let bytes = &code[at..(at + MAX_INSN_LEN).min(code.len())];
         let ip = base + at as u64;
-        let insn = check_x86(BITNESS, bytes, ip)
+        let insn = check_x86(ELF_BITNESS, bytes, ip)
             .unwrap_or_else(|| panic!("{name} at {ip:#x} decoded successfully with iced-x86"));
-        digest.update(&[insn.len, insn.flow as u8, u8::from(insn.far)]);
-        digest.update(&insn.target.to_le_bytes());
+        hash_x86(&mut digest, Some(insn));
         at += usize::from(insn.len);
     }
     assert_eq!(at, code.len(), "{name}");
@@ -1826,6 +1849,11 @@ fn verify_iced_image(path: impl AsRef<std::path::Path>, fixture: &TextOracle) {
         fixture.iced_digest,
         "{name}"
     );
+    println!(
+        "flip-gate differential differences=0 cases={}",
+        fixture.instructions
+    );
+    (base, code)
 }
 
 /// Recorded independently with iced-x86 1.21.0 (DecoderOptions::NONE).
@@ -1881,7 +1909,9 @@ fn x86_decoder_matches_iced_on_linux_libraries() {
         std::env::var_os("VESPER_CHRONO_ELF_DIR").expect("VESPER_CHRONO_ELF_DIR is required"),
     );
     for fixture in CORPUS {
-        verify_iced_image(root.join(fixture.filename), fixture);
+        let image = std::fs::read(root.join(fixture.filename))
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture.filename));
+        verify_iced_image(&image, fixture);
     }
 }
 
