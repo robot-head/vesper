@@ -13,6 +13,9 @@ effects, answers time-travel queries and tracks the provenance of linear obligat
   reason.
 * `lineage::ObligationLineage`: monotonic obligation ids and full provenance
   chains (mint, sink moves, projections, handoffs, discharge, leak).
+  Vesper validates each transition, classifies chain status, selects live
+  and leaked obligations, and audits terminal ordering. The host keeps
+  the ordered chains and lends hop slices to callers.
 * `redact` and `bundle`: secret and `@pii` scrubbing before `.vchrono`
   serialization, and a keyed-BLAKE3-authenticated bundle format.
 * `replay::ReplaySession`: the linear `ChronoReplay` session: reverse watch,
