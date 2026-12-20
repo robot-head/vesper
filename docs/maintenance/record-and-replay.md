@@ -305,6 +305,13 @@ Set `VESPER_REPO` and either `VESPER` for the native compiler or both
 `WASMTIME_BIN` and `VESPER_REGIONS_CWASM` for a locally precompiled Wasm
 compiler. Use absolute paths for these variables.
 
+`tests/cli/region-backends` checks region escape and rewind diagnostics
+and runs two programs that exhaust their regions. On Unix, both native
+executables must exit with status 70 and report the region fault. The
+suite also compares displaced sequence growth with the evaluator, runs
+a package entry and checks that rejecting an entry with parameters
+leaves no executable.
+
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
