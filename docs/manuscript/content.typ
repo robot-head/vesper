@@ -231,8 +231,8 @@ A writer must release its pinned page whether a batch is corrupt, the counter is
 fn append_batch(
     inout broker.{index, metrics}: Broker,
     in config: u64,
-    inout store: Storage,
-    sink batch: RecordBatch
+    inout store.{binding, flushed, recycled, recycled_payload, fail_flush}: Storage,
+    sink batch: RecordBatch,
 ) -> Result[u64, IoError] {
     let tx = begin_txn(inout store, config);
     if !validate_crc(in batch) {
@@ -259,9 +259,9 @@ fn append_batch(
 }
 
 fn append_or_fail(
-    inout broker: Broker,
+    inout broker.{index, metrics, config}: Broker,
     inout store: Storage,
-    sink batch: RecordBatch
+    sink batch: RecordBatch,
 ) -> u64 eff [Fail[IoError]] {
     append_batch(inout broker, in broker.config, inout store, sink batch)?
 }

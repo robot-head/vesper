@@ -412,49 +412,45 @@ fn conformance(
     in ty: ChunkSeq[u8],
     in lhs: ChunkSeq[u8],
     in rhs: ChunkSeq[u8],
+    inout body: ChunkSeq[u8],
     tuple: bool,
 ) {
-    let mut body = ChunkSeq::new[u8]();
     let n = part_count(in lhs);
     if t == TRAIT_EQ {
+        for i in 0..n {
+            put(inout body, "if ");
+            put_pair_call(inout body, "Eq::eq", in lhs, in rhs, i);
+            put(inout body, " { ");
+        }
         put(inout body, "true");
-        for k in 0..n {
-            let i = (n -% 1) -% k;
-            let mut next = ChunkSeq::new[u8]();
-            put(inout next, "if ");
-            put_pair_call(inout next, "Eq::eq", in lhs, in rhs, i);
-            put(inout next, " { ");
-            next.extend(in body.as_slice());
-            put(inout next, " } else { false }");
-            body = next;
+        for _i in 0..n {
+            put(inout body, " } else { false }");
         }
     } else if t == TRAIT_ORD {
-        put(inout body, "Equal");
-        for k in 0..n {
-            let i = (n -% 1) -% k;
-            let mut next = ChunkSeq::new[u8]();
-            if k == 0 {
-                put_pair_call(inout next, "Ord::cmp", in lhs, in rhs, i);
-            } else {
-                put(inout next, "match ");
-                put_pair_call(inout next, "Ord::cmp", in lhs, in rhs, i);
-                put(inout next, " { Equal => ");
-                next.extend(in body.as_slice());
-                put(inout next, ", unequal => unequal }");
+        if n == 0 {
+            put(inout body, "Equal");
+        } else {
+            let last = n -% 1;
+            for i in 0..last {
+                put(inout body, "match ");
+                put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, i);
+                put(inout body, " { Equal => ");
             }
-            body = next;
+            put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, last);
+            for _i in 0..last {
+                put(inout body, ", unequal => unequal }");
+            }
         }
     } else {
+        for _i in 0..n {
+            put(inout body, HASH_MIX);
+            put(inout body, "(");
+        }
         put(inout body, FNV_OFFSET);
         for i in 0..n {
-            let mut next = ChunkSeq::new[u8]();
-            put(inout next, HASH_MIX);
-            put(inout next, "(");
-            next.extend(in body.as_slice());
-            put(inout next, ", Hash::hash(");
-            put_part(in lhs, i, inout next);
-            put(inout next, "))");
-            body = next;
+            put(inout body, ", Hash::hash(");
+            put_part(in lhs, i, inout body);
+            put(inout body, "))");
         }
     }
     put(inout r#out, "impl");
@@ -630,10 +626,27 @@ fn u64_of(in s: Slice[u64], i: u64) -> u64 {
     }
 }
 
+struct DeriveBuffers {
+    head: ChunkSeq[u8],
+    wheres: ChunkSeq[u8],
+    ty: ChunkSeq[u8],
+    lhs: ChunkSeq[u8],
+    rhs: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+}
+
 // Appends to `out` the conformance each empty builtin-trait impl of `src`
 // (`impl Ord for Point {}`, `impl[T] Eq for Pair[T] {}`) derives for a
 // struct `src` declares (`builtin_traits::items`, the derived part).
 pub fn append_derived(in src: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let mut buffers = DeriveBuffers {
+        head: ChunkSeq::new[u8](),
+        wheres: ChunkSeq::new[u8](),
+        ty: ChunkSeq::new[u8](),
+        lhs: ChunkSeq::new[u8](),
+        rhs: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+    };
     let t = tokens(in src);
     let n = tok_len(in t);
     for i in 0..n {
@@ -658,14 +671,19 @@ pub fn append_derived(in src: Slice[u8], inout r#out: ChunkSeq[u8]) {
         {
             continue;
         }
-        emit_struct_derivation(in src, in t, name_i, tr, inout r#out);
+        emit_struct_derivation(in src, in t, name_i, tr, inout buffers, inout r#out);
     }
-    append_attribute_derivations(in src, in t, inout r#out);
+    append_attribute_derivations(in src, in t, inout buffers, inout r#out);
 }
 
 // The AST lowers each attribute request to an empty conformance whose
 // span begins at the trait name inside the attribute.
-fn append_attribute_derivations(in src: Slice[u8], in t: Tokens, inout r#out: ChunkSeq[u8]) {
+fn append_attribute_derivations(
+    in src: Slice[u8],
+    in t: Tokens,
+    inout buffers: DeriveBuffers,
+    inout r#out: ChunkSeq[u8]
+) {
     let n = tok_len(in t);
     let mut has_attribute = false;
     for i in 0..n {
@@ -716,7 +734,7 @@ fn append_attribute_derivations(in src: Slice[u8], in t: Tokens, inout r#out: Ch
         for i in 0..n {
             let next = i +% 1;
             if tok_is(in src, in t, i, "struct") && tok_is(in src, in t, next, in name.as_str()) {
-                emit_struct_derivation(in src, in t, next, tr, inout r#out);
+                emit_struct_derivation(in src, in t, next, tr, inout buffers, inout r#out);
                 break;
             }
         }
@@ -728,6 +746,7 @@ fn emit_struct_derivation(
     in t: Tokens,
     name_i: u64,
     tr: u64,
+    inout buffers: DeriveBuffers,
     inout r#out: ChunkSeq[u8],
 ) {
     let d = find_struct(in src, in t, name_i);
@@ -735,29 +754,32 @@ fn emit_struct_derivation(
         return;
     }
     let gens = generic_names(in src, in t, d.gen_lo, d.gen_hi);
-    let mut ty = ChunkSeq::new[u8]();
-    tok_push(in src, in t, name_i, inout ty);
-    let mut head = ChunkSeq::new[u8]();
+    buffers.head.clear();
+    buffers.wheres.clear();
+    buffers.ty.clear();
+    buffers.lhs.clear();
+    buffers.rhs.clear();
+    buffers.body.clear();
+    tok_push(in src, in t, name_i, inout buffers.ty);
     if gens.len() > 0 {
-        ty.push(B_L_BRACKET);
+        buffers.ty.push(B_L_BRACKET);
         for gi in 0..gens.len() {
             if gi > 0 {
-                put(inout ty, ", ");
+                put(inout buffers.ty, ", ");
             }
-            tok_push(in src, in t, u64_of(in gens.as_slice(), gi), inout ty);
+            tok_push(in src, in t, u64_of(in gens.as_slice(), gi), inout buffers.ty);
         }
-        ty.push(B_R_BRACKET);
-        head.push(B_L_BRACKET);
+        buffers.ty.push(B_R_BRACKET);
+        buffers.head.push(B_L_BRACKET);
         for g in d.gen_lo..d.gen_hi {
             let b = tok_byte(in src, in t, g);
             if g > d.gen_lo && b != B_COMMA && b != B_COLON {
-                head.push(B_SPACE);
+                buffers.head.push(B_SPACE);
             }
-            tok_push(in src, in t, g, inout head);
+            tok_push(in src, in t, g, inout buffers.head);
         }
-        head.push(B_R_BRACKET);
+        buffers.head.push(B_R_BRACKET);
     }
-    let mut wheres = ChunkSeq::new[u8]();
     for gi in 0..gens.len() {
         let g = u64_of(in gens.as_slice(), gi);
         let mut mentioned = false;
@@ -769,25 +791,33 @@ fn emit_struct_derivation(
             }
         }
         if mentioned {
-            if wheres.len() > 0 {
-                put(inout wheres, ", ");
+            if buffers.wheres.len() > 0 {
+                put(inout buffers.wheres, ", ");
             }
-            tok_push(in src, in t, g, inout wheres);
-            put(inout wheres, ": ");
-            put_trait(inout wheres, tr);
+            tok_push(in src, in t, g, inout buffers.wheres);
+            put(inout buffers.wheres, ": ");
+            put_trait(inout buffers.wheres, tr);
         }
     }
-    let mut lhs = ChunkSeq::new[u8]();
-    let mut rhs = ChunkSeq::new[u8]();
     for f in 0..d.fields.len() {
         if f > 0 {
-            lhs.push(B_SEP);
-            rhs.push(B_SEP);
+            buffers.lhs.push(B_SEP);
+            buffers.rhs.push(B_SEP);
         }
-        put(inout lhs, "self.");
-        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout lhs);
-        put(inout rhs, "other.");
-        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout rhs);
+        put(inout buffers.lhs, "self.");
+        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout buffers.lhs);
+        put(inout buffers.rhs, "other.");
+        tok_push(in src, in t, u64_of(in d.fields.as_slice(), f), inout buffers.rhs);
     }
-    conformance(inout r#out, tr, in head, in wheres, in ty, in lhs, in rhs, false);
+    conformance(
+        inout r#out,
+        tr,
+        in buffers.head,
+        in buffers.wheres,
+        in buffers.ty,
+        in buffers.lhs,
+        in buffers.rhs,
+        inout buffers.body,
+        false
+    );
 }
