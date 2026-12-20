@@ -96,7 +96,8 @@ library, as `tests/executable/fmt-glue` does for `fmt` and `fmt-large-1` to
 
 A golden larger than that stays one package when its `main` reads it from `$VESPER_REPO` at run
 time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
-scenario decode, validation and fiber suites that way.
+scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
+its 706 record and replay session rows.
 
 ## Mutants
 
@@ -274,6 +275,16 @@ A result token `m<key>` marks a row whose output holds a measurement or a name
 that differs every run (a time, a process id). After each occurrence of the key
 the run of lowercase hexadecimal digits and hyphens is compared as one `#`; the
 recorded output already holds the `#`. An empty key masks every run of digits.
+
+A recording that `vesper sim record` writes holds the SHA-256 digest of the
+executable that wrote it (`"executable_sha256": "<64 hex digits>"`), which is
+different for every build. A row keeps it as `$X`. Before a row runs, each `$X`
+in a file it writes becomes the digest the recordings already in the directory
+hold (the first row of a session records one); after it runs, that digest in the
+output, in a written file or in a recorded file reads as `$X` again.
+The packages `tests/cli/sim-record*` and `tests/cli/sim-replay*` replay the record and
+replay suites of `vesper sim` this way, one package for each scenario family so that they run
+in parallel.
 
 A file whose recorded content is `NUL pad NUL head NUL fill NUL count NUL tail`
 is written as the head, the fill byte `count` times and the tail: the input of
