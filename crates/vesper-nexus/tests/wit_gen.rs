@@ -300,13 +300,36 @@ fn upstream_wit_compat_sources() {
 fn upstream_wit_component_sources() {
     let root = std::env::var_os("VESPER_WIT_COMPONENT_TESTS")
         .expect("set VESPER_WIT_COMPONENT_TESTS to the wit-component 0.263.0 tests directory");
-    check_wit_sources(root.into(), Corpus::Component, 362, (267, 108, 47, 163, 6));
+    check_wit_sources(root.into(), Corpus::Recursive, 362, (267, 108, 47, 163, 6));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "set VESPER_WIT_WASMTIME_SOURCES to the parent of the extracted Wasmtime crates"]
+fn upstream_wit_wasmtime_sources() {
+    const VERSION: &str = "51.0.1";
+    let root =
+        PathBuf::from(std::env::var_os("VESPER_WIT_WASMTIME_SOURCES").expect(
+            "set VESPER_WIT_WASMTIME_SOURCES to the parent of the extracted Wasmtime crates",
+        ));
+    for (name, files, expected) in [
+        ("wasmtime-internal-component-macro", 40, (40, 1, 3, 32, 0)),
+        ("wasmtime-wasi", 14, (0, 9, 1, 8, 0)),
+        ("wasmtime-wasi-io", 2, (0, 1, 0, 2, 0)),
+    ] {
+        check_wit_sources(
+            root.join(format!("{name}-{VERSION}")),
+            Corpus::Recursive,
+            files,
+            expected,
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 enum Corpus {
     ParserUi,
-    Component,
+    Recursive,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -327,7 +350,7 @@ fn check_wit_sources(
             let entry = entry.unwrap();
             let path = entry.path();
             let kind = entry.file_type().unwrap();
-            if matches!(corpus, Corpus::Component) && kind.is_dir() {
+            if matches!(corpus, Corpus::Recursive) && kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "wit") {
                 files.push(path);
