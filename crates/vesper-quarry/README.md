@@ -298,10 +298,15 @@ Unix the store directory and the parent of every directory the open created
 are synced). It holds an exclusive `File::try_lock` on `quarry.lock` for its
 lifetime, so a second open of the same directory fails with
 `DeviceError::Locked` instead of two stores writing one log.
-`packages/vesper-quarry-device` (`@vesper/quarry-device`) is the buffered
-`FsDevice` in Vesper; `tests/vesper_device.rs` runs generated scripts of reads,
-writes, truncations, syncs, reopenings and locked second opens on both and
-requires equal results, lengths and file bytes. `SimDevice` is a
+`packages/vesper-quarry-device` (`@vesper/quarry-device`) is `FsDevice` in
+Vesper, with `DirectMode` `Off`, `Prefer` and `Require` (block-aligned
+data-file reads and writes through an `O_DIRECT` handle and page aligned
+scratch memory); `tests/vesper_device.rs` runs generated scripts of reads,
+writes, truncations, syncs, reopenings (including `O_DIRECT` ones) and locked
+second opens on both and requires equal results, lengths and file bytes. Its
+`SimDevice` twin is checked by `tests/vesper_sim_device.rs` on generated
+scripts with crash points, every `CrashChoice`, torn log tails, bit rot and the
+file limit. `SimDevice` is a
 deterministic crash/fsync model: writes are visible at once and durable only
 after `sync` of that file. `crash(choice)` returns the medium after a power
 loss: `LoseUnsynced`, `KeepUnsynced`, or `Subset { seed }` (a seeded subset of
