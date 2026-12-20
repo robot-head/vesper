@@ -367,7 +367,7 @@ fn tetrahedral_boxes_agree() {
 #[test]
 fn soft_worlds_step_identically() {
     for seed in 1..=SEEDS {
-        let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let (mut particles, mut constraints) = mesh(&BoxParams {
             origin: [0.0, 0.5 + seed as f32 * 0.125, 0.0],
             cell: 0.25,

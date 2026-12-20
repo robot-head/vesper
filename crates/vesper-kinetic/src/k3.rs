@@ -320,7 +320,7 @@ fn run_ticks(rust: &mut World, vesper: &mut Vw, rng: &mut Rng, ticks: u64) -> u6
 #[test]
 fn worlds_step_identically() {
     for seed in 1..=SEEDS {
-        let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let (bodies, joints) = scene(&mut rng, 3 + (seed % 3) as i32);
         let (mut rust, mut vesper) =
             assert_same_construction(base_config(), &bodies, &colliders(), &joints)
@@ -518,7 +518,7 @@ fn empty_and_static_worlds_sum_to_negative_zero() {
 fn rollback_through_the_world_agrees() {
     use crate::rollback::SnapshotRing;
     for seed in 1..=SEEDS {
-        let mut rng = Rng(seed * 0x2545_f491_4f6c_dd1d);
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let (bodies, joints) = scene(&mut rng, 3);
         let (mut rust, mut vesper) =
             assert_same_construction(base_config(), &bodies, &colliders(), &joints).unwrap();
