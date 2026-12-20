@@ -1451,6 +1451,10 @@ fn woken_islands_fall_asleep_again_identically() {
     }
 }
 
+/// An edit applied to both worlds.
+trait JointEdit: Fn(&mut RigidWorld, &mut Vr) {}
+impl<F: Fn(&mut RigidWorld, &mut Vr)> JointEdit for F {}
+
 #[test]
 fn joint_edits_wake_their_bodies() {
     let (mut rust, mut vesper) = chain_worlds(3);
@@ -1462,7 +1466,7 @@ fn joint_edits_wake_their_bodies() {
     );
     assert!(sleepers(&rust) > 0);
     // Each edit wakes the joint's bodies at once, before the next step.
-    let edits: [&dyn Fn(&mut RigidWorld, &mut Vr); 3] = [
+    let edits: [&dyn JointEdit; 3] = [
         &|r, v| {
             assert_eq!(
                 r.set_joint_friction(0, 1.0),
