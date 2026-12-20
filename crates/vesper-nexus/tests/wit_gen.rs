@@ -1092,6 +1092,32 @@ fn independent_scopes_do_not_consume_dependency_depth() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn deep_interface_uses_keep_the_import_and_export_order() {
+    use std::fmt::Write;
+
+    const LAST: usize = 256;
+    let mut source =
+        String::from("package ex:chain; interface i0 { record t { x: u32 } root: func(x: t); }");
+    for i in 1..=LAST {
+        write!(source, " interface i{i} {{ use i{}.{{t}};", i - 1).unwrap();
+        if i == LAST {
+            source.push_str(" leaf: func(x: t);");
+        }
+        source.push_str(" }");
+    }
+    write!(source, " world inbound {{ import i{LAST}; }}").unwrap();
+    write!(source, " world outbound {{ export i{LAST}; }}").unwrap();
+    for selector in ["inbound", "outbound"] {
+        compare_port(
+            &source,
+            selector,
+            &generate(&source, Some(selector)).unwrap(),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_reader_enforces_its_source_and_depth_limits() {
     const TYPE_DEPTH: usize = 100;
     let nested = |depth| {
