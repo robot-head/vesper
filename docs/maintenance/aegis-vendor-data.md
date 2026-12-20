@@ -1,11 +1,11 @@
-# Real vendor samples
+# Vendor samples behind the Aegis replays
 
-Publicly published TDX and SEV-SNP evidence and collateral, used by
-`tests/vendor_samples.rs` to verify against the pinned vendor roots in
-`roots/` (see `src/roots.rs`). Every file comes from a published open-source
-package on crates.io or the Go module proxy, at the version given, rather than
-from the vendor endpoints (Intel PCS, AMD KDS). Files are byte-for-byte copies
-unless noted.
+The recorded replays under `tests/executable/aegis-*` hold bytes of publicly
+published TDX, SGX, SEV-SNP and Arm CCA evidence and collateral. Each sample
+comes from a published open-source package on crates.io or the Go module proxy,
+at the version given, rather than from the vendor endpoints (Intel PCS, AMD
+KDS). The bytes are copies unless noted; the table names the original file and
+its SHA-256.
 
 | File | Source (package, path) | Licence | SHA-256 |
 | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ and go-sev-guest, Google LLC; sev, the VirTEE project). These files are
 test fixtures redistributed under those licences; the vendor-signed bytes
 inside them are Intel's and AMD's.
 
-## Samples for `tests/vendor_samples_rest.rs`
+## More TDX, SGX, SEV-SNP and CCA samples
 
 Taken from the public GitHub repositories at the commits given, or from
 crates.io or the Go module proxy as noted. Byte-for-byte copies unless noted.
@@ -64,12 +64,12 @@ MIT for dcap-qvl (Phala Network). The vendor-signed bytes inside the SNP
 and TDX samples are AMD's and Intel's.
 
 No real AMD KDS CRL is bundled, because no published package or repository
-carries one. AMD revocation and the ARK CRL floor are tested with generated
-chains (`tests/revocation.rs`). There is no real Arm CCA silicon-vendor chain:
+carries one. AMD revocation and the ARK CRL floor are exercised with generated
+chains. There is no real Arm CCA silicon-vendor chain:
 the CCA samples are verified against TF-A's reference platform key and
 Veraison reference keys.
 
-## Samples for `tests/sgx_quote_v3.rs` and `tests/corim_cca.rs`
+## SGX quote v3 and CoRIM samples
 
 Taken from the public GitHub repositories at the commits given. Byte-for-byte
 copies. The Veraison
@@ -77,7 +77,7 @@ services files under `end-to-end/input/` are renamed with an `e2e-`
 prefix. The CoRIMs are CBOR; `signed-good-corim.cbor` is a COSE_Sign1
 CoRIM whose signer public key (the `x`/`y` of the JWK in the same
 repository's `corim/testcases/src/ec-p256.jwk`) is embedded in
-`tests/corim_cca.rs`.
+the CCA replay (`tests/executable/aegis-cca`).
 
 | File | Source | Licence | SHA-256 |
 | --- | --- | --- | --- |
@@ -120,5 +120,5 @@ repository's `corim/testcases/src/ec-p256.jwk`) is embedded in
 
 No real SEV-SNP report version 6 is bundled, since none is published in the
 projects above (or in VirTEE `snpguest` or Contrast), and no Venice ARK is
-bundled. `tests/snp_v6.rs` uses the Oak Genoa and Turin reports above
+bundled. The version 6 cases use the Oak Genoa and Turin reports above
 relabelled as version 6, plus generated chains.
