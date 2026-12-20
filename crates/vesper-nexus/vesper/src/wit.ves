@@ -978,14 +978,14 @@ fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [
     value
 }
 
-fn next_identifier(in b: Slice[u8], inout c: Cursor) -> Cursor {
-    let pos = c.pos;
-    while c.pos < c.end && b.try_get(c.pos).unwrap_or(END) != DOT {
-        c.pos = c.pos +% 1;
+fn next_identifier(in b: Slice[u8], inout at: u64, limit: u64) -> Cursor {
+    let pos = at;
+    while at < limit && b.try_get(at).unwrap_or(END) != DOT {
+        at = at +% 1;
     }
-    let end = c.pos;
-    if c.pos < c.end {
-        c.pos = c.pos +% 1;
+    let end = at;
+    if at < limit {
+        at = at +% 1;
     }
     Cursor { pos, end }
 }
@@ -1014,9 +1014,9 @@ fn suffix(
     check(t.text.pos == start && t.text.end > start +% 1);
     let result = Cursor { pos: start +% 1, end: t.text.end };
     check(b.try_get(result.end -% 1).unwrap_or(END) != DOT);
-    let mut remaining = result;
-    while remaining.pos < remaining.end {
-        let id = next_identifier(in b, inout remaining);
+    let mut at = result.pos;
+    while at < result.end {
+        let id = next_identifier(in b, inout at, result.end);
         check(id.pos < id.end && !contains(in RESERVED, in b[id.pos..id.end]));
         if marker == DASH && numeric(in b, id) && id.end > id.pos +% 1 {
             check(b.try_get(id.pos).unwrap_or(END) != ZERO);
@@ -1081,16 +1081,16 @@ fn identifier_before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
 }
 
 fn before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
-    let mut x = a;
-    let mut y = d;
-    while x.pos < x.end && y.pos < y.end {
-        let left = next_identifier(in b, inout x);
-        let right = next_identifier(in b, inout y);
+    let mut x = a.pos;
+    let mut y = d.pos;
+    while x < a.end && y < d.end {
+        let left = next_identifier(in b, inout x, a.end);
+        let right = next_identifier(in b, inout y, d.end);
         if !same(in b, left, right) {
             return identifier_before(in b, left, right);
         }
     }
-    x.pos == x.end && y.pos < y.end
+    x == a.end && y < d.end
 }
 
 fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
@@ -1169,29 +1169,13 @@ pub fn full_name(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSe
     }
 }
 
-fn matches(in b: Slice[u8], in doc: Document, s: Scope, in world: Str) -> bool eff [Fail[u64]] {
-    let end = world.as_bytes().len();
-    if end < 1 || named(in b, s.name, in world) {
-        return s.package == ROOT_PACKAGE;
-    }
-    let p = package_name(in doc, s.package);
-    let mut key = ChunkSeq::new[u8]();
-    write_name(in b, p, s.name, inout key);
-    let range = Cursor { pos: 0, end };
-    if end == key.len() {
-        return named(in key.as_slice(), range, in world);
-    }
-    // A versionless selector prefers the exact unversioned package.
-    // Otherwise only a unique matching version is unambiguous.
-    if p.version.pos == p.version.end
-        || key.len() != end +% 1 +% p.version.end -% p.version.pos
-        || !named(in key.as_slice(), range, in world)
-    {
+fn same_text(in b: Slice[u8], a: Cursor, in spec: Slice[u8], d: Cursor) -> bool {
+    let len = a.end -% a.pos;
+    if len != d.end -% d.pos {
         return false;
     }
-    for i in 0..doc.packages.len() {
-        let other = package_name(in doc, i);
-        if i != s.package && same(in b, p.ns, other.ns) && same(in b, p.name, other.name) {
+    for i in 0..len {
+        if b.try_get(a.pos +% i) != spec.try_get(d.pos +% i) {
             return false;
         }
     }
@@ -1220,6 +1204,14 @@ fn visit_dependency(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) 
         }
     }
     states.try_set(id, RESOLVED);
+}
+
+fn check_dependencies(count: u64, in edges: Slice[Edge]) eff [Fail[u64]] {
+    let mut states = ChunkSeq::with_capacity[u8](count);
+    states.resize(count, UNSEEN);
+    for i in 0..count {
+        visit_dependency(i, in edges, inout states);
+    }
 }
 
 // Resolve names once before world expansion so copied members retain
@@ -1271,21 +1263,11 @@ fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) 
         }
         doc.items.try_set(i, m);
     }
-    let mut states = ChunkSeq::new[u8]();
     for i in 0..doc.packages.len() {
         check(package_name(in doc, i).declared);
-        states.push(UNSEEN);
     }
-    for i in 0..doc.packages.len() {
-        visit_dependency(i, in edges.as_slice(), inout states);
-    }
-    let mut visited = ChunkSeq::new[u8]();
-    for i in 0..doc.scopes.len() {
-        visited.push(UNSEEN);
-    }
-    for i in 0..doc.scopes.len() {
-        visit_dependency(i, in dependencies.as_slice(), inout visited);
-    }
+    check_dependencies(doc.packages.len(), in edges.as_slice());
+    check_dependencies(doc.scopes.len(), in dependencies.as_slice());
 }
 
 fn document(in b: Slice[u8], current: u64) -> Document eff [Fail[u64]] {
@@ -1299,36 +1281,58 @@ fn document(in b: Slice[u8], current: u64) -> Document eff [Fail[u64]] {
     }
 }
 
-// A world selector is a WIT use path. Resolve escapes and trivia before
-// matching it against canonical package names. NONE denotes a plain name
-// because a selector has no enclosing package.
-fn selector(in b: Slice[u8]) -> ChunkSeq[u8] eff [Fail[u64]] {
-    let mut key = ChunkSeq::new[u8]();
-    if b.is_empty() {
-        return key;
+// A versionless selector prefers the exact unversioned package.
+// Otherwise only a unique matching version is unambiguous.
+fn select_package(
+    in b: Slice[u8],
+    in doc: Document,
+    in spec: Slice[u8],
+    p: PackageName
+) -> u64 eff [Fail[u64]] {
+    let mut fallback = NONE;
+    let mut ambiguous = false;
+    for i in 0..doc.packages.len() {
+        let candidate = package_name(in doc, i);
+        if same_text(in b, candidate.ns, in spec, p.ns)
+            && same_text(in b, candidate.name, in spec, p.name)
+        {
+            if same_text(in b, candidate.version, in spec, p.version) {
+                return i;
+            }
+            ambiguous = fallback != NONE;
+            fallback = i;
+        }
     }
-    let mut doc = document(in b, NONE);
-    let mut c = Cursor { pos: 0, end: doc.tokens.len() };
-    let path = use_path(in b, inout doc, inout c);
-    check(c.pos == c.end);
-    if path.package == NONE {
-        key.extend(in b[path.name.pos..path.name.end]);
+    if ambiguous || p.version.pos != p.version.end {
+        NONE
     } else {
-        write_name(in b, package_name(in doc, path.package), path.name, inout key);
+        fallback
     }
-    key
 }
 
+// Parse the WIT use path once and compare spans directly, including
+// escaped identifiers whose source spelling starts with a percent sign.
 fn select_world(in b: Slice[u8], in doc: Document, in world: Str) -> u64 eff [Fail[u64]] {
-    let key = selector(in world.as_bytes());
-    let name = match String::from_utf8(in key.as_slice()) {
-        Option::Some(value) => value,
-        Option::None => return NONE,
-    };
+    let spec = world.as_bytes();
+    let mut pkg = ROOT_PACKAGE;
+    let mut name = empty();
+    if spec.len() >= 1 {
+        let mut reader = document(in spec, NONE);
+        let mut c = Cursor { pos: 0, end: reader.tokens.len() };
+        let path = use_path(in spec, inout reader, inout c);
+        check(c.pos == c.end);
+        if path.package != NONE {
+            pkg = select_package(in b, in doc, in spec, package_name(in reader, path.package));
+        }
+        name = path.name;
+    }
     let mut selected = NONE;
     for i in 0..doc.scopes.len() {
         let s = scope(in doc, i);
-        if s.world && matches(in b, in doc, s, in name.as_str()) {
+        if s.world
+            && s.package == pkg
+            && (name.pos == name.end || same_text(in b, s.name, in spec, name))
+        {
             if selected != NONE {
                 return NONE;
             }
