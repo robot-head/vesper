@@ -7,6 +7,12 @@ use super::verified_emit::park_emit_request;
 // whole; `build` of a source file the front finds clean goes on to
 // build.ves (`build_single`); a command it leaves to a backend is not here
 // yet.
+use @vesper/ast::lower::lower_source;
+use @vesper-std/fs::{IoError, is_dir_path, process_id, read_path, remove_file};
+use @vesper/build-viz::Event;
+use @vesper/check-collect::has_generator;
+use @vesper/cli-engine-commands::emit_host_triple;
+use @vesper/cli-platform::native_effect;
 use @vesper/driver::{
     Options,
     cmd_build,
@@ -23,10 +29,6 @@ use @vesper/driver::{
     slot_output,
     slot_target,
 };
-use @vesper-std/fs::{IoError, is_dir_path, process_id, read_path, remove_file};
-use @vesper/build-viz::Event;
-use @vesper/cli-engine-commands::emit_host_triple;
-use @vesper/cli-platform::native_effect;
 use @vesper/driver-front::{
     FORMAT_LEAN,
     FORMAT_LEAN_REPORT,
@@ -476,6 +478,17 @@ fn emit_lean_checked(inout s: HostSession, in o: Options, in proofs: Slice[u8]) 
     write_output(inout s, in o, in module.as_slice())
 }
 
+// The declaration collector cannot encode generator frames. Only retry a
+// parsed generator module, preserving other source JIT errors.
+fn generator_module(in source: Slice[u8]) -> bool {
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let parsed = lower_source(in text.as_str());
+    parsed.p.d.code.is_empty() && has_generator(in parsed.ast)
+}
+
 fn evaluation_result(ok: bool, sink text: ChunkSeq[u8]) -> i64 eff [Ffi[StdFs]] {
     if !ok {
         return error(in text.as_slice());
@@ -536,6 +549,11 @@ fn checked_command(
             let entry = value(in o, slot_entry());
             let r = world_decls(inout s, in source, held);
             if is_failure(r) {
+                if held && generator_module(in source) {
+                    // Use the evaluator's checked effect arguments, including
+                    // scoped rows and residual callbacks across suspension.
+                    return pass(inout s, step_run());
+                }
                 return pass_failed(in s, r);
             }
             let world = world_of(text(in s));
