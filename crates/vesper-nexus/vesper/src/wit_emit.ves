@@ -15,6 +15,7 @@ use self::wit::{
     UNSUPPORTED,
     PARSE,
     TOO_LARGE,
+    NONE,
     COLLISION,
     USE,
     IMPORT,
@@ -94,6 +95,9 @@ copy struct Dependency {
     exported: bool,
     required: bool,
     visiting: bool,
+    parent: u64,
+    next: u64,
+    expose: bool,
 }
 
 fn dependency(in graph: Slice[Dependency], id: u64) -> Dependency eff [Fail[u64]] {
@@ -103,52 +107,63 @@ fn dependency(in graph: Slice[Dependency], id: u64) -> Dependency eff [Fail[u64]
     }
 }
 
-const MAX_INTERFACE_DEPTH: u64 = 256;
-
+// Save each suspended walk on its own interface. Its position and
+// export mode are local to this visit, even when another path imports it.
 fn visit(
     in doc: Document,
-    id: u64,
-    exporting: bool,
+    root: u64,
     from_export: bool,
-    depth: u64,
     inout graph: ChunkSeq[Dependency],
     inout p.{imports, exports}: Plan,
 ) -> bool eff [Fail[u64]] {
-    let mut d = dependency(in graph.as_slice(), id);
-    check(!d.visiting);
-    let expose = exporting && d.export_requested;
-    let require = from_export && !expose;
-    if (expose && d.required) || (require && d.exported) {
-        return false;
-    }
-    if (expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
-        return true;
-    }
-    if depth >= MAX_INTERFACE_DEPTH {
-        return Fail::raise(TOO_LARGE);
-    }
-    d.visiting = true;
-    graph.try_set(id, d);
-    let s = scope(in doc, id);
-    for i in s.members.pos..s.members.end {
-        let m = item(in doc, i);
-        if m.kind == USE {
-            let target = m.target;
-            if !visit(in doc, target, expose, from_export, depth +% 1, inout graph, inout p) {
+    let mut id = root;
+    let mut parent = NONE;
+    while id != NONE {
+        let mut d = dependency(in graph.as_slice(), id);
+        let members = scope(in doc, id).members;
+        if !d.visiting {
+            let exporting = parent == NONE || dependency(in graph.as_slice(), parent).expose;
+            d.expose = from_export && exporting && d.export_requested;
+            let require = from_export && !d.expose;
+            if (d.expose && d.required) || (require && d.exported) {
                 return false;
             }
+            if (d.expose && d.exported) || (require && d.required) || (!from_export && d.imported) {
+                id = parent;
+                continue;
+            }
+            d.visiting = true;
+            d.parent = parent;
+            d.next = members.pos;
         }
+        let mut child = NONE;
+        while d.next < members.end {
+            let m = item(in doc, d.next);
+            d.next = d.next +% 1;
+            if m.kind == USE {
+                child = m.target;
+                break;
+            }
+        }
+        if child != NONE {
+            graph.try_set(id, d);
+            check(!dependency(in graph.as_slice(), child).visiting);
+            parent = id;
+            id = child;
+            continue;
+        }
+        d.visiting = false;
+        d.required = d.required || (from_export && !d.expose);
+        if d.expose {
+            d.exported = true;
+            p.exports.push(id);
+        } else if !d.imported {
+            d.imported = true;
+            p.imports.push(id);
+        }
+        graph.try_set(id, d);
+        id = d.parent;
     }
-    d.visiting = false;
-    d.required = d.required || require;
-    if expose {
-        d.exported = true;
-        p.exports.push(id);
-    } else if !d.imported {
-        d.imported = true;
-        p.imports.push(id);
-    }
-    graph.try_set(id, d);
     true
 }
 
@@ -196,6 +211,9 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
             exported: false,
             required: false,
             visiting: false,
+            parent: NONE,
+            next: 0,
+            expose: false,
         });
     }
     let world = scope(in doc, selected);
@@ -228,20 +246,20 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == IMPORT {
-            check(visit(in doc, m.target, false, false, 0, inout graph, inout p));
+            check(visit(in doc, m.target, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == USE {
             let target = m.target;
-            check(visit(in doc, target, false, false, 0, inout graph, inout p));
+            check(visit(in doc, target, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if (m.extension == INLINE_EXPORT || m.kind == EXPORT)
-            && !visit(in doc, m.target, true, true, 0, inout graph, inout p)
+            && !visit(in doc, m.target, true, inout graph, inout p)
         {
             return Result::Err(m);
         }

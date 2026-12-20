@@ -185,7 +185,6 @@ The native reader applies these limits independently.
 | Tokens | 131,072 |
 | Packages | 4,096 |
 | Scopes and file-level aliases combined | 4,096 |
-| Interface traversal depth during emission | 256 |
 | Source members | 4,096 |
 | Distinct stored declarations after expansion | 4,096 |
 | Members per expanded world | 4,096 |
