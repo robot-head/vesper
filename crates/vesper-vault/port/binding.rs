@@ -7,26 +7,26 @@ use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AeadKind {
-    Aes256Gcm,
-    ChaCha20Poly1305,
+    Aes256,
+    ChaCha20,
 }
 
 impl Abi for AeadKind {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            AeadKind::Aes256Gcm => {
+            AeadKind::Aes256 => {
                 out[0] = 0;
             }
-            AeadKind::ChaCha20Poly1305 => {
+            AeadKind::ChaCha20 => {
                 out[0] = 1;
             }
         }
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => AeadKind::Aes256Gcm,
-            1 => AeadKind::ChaCha20Poly1305,
+            0 => AeadKind::Aes256,
+            1 => AeadKind::ChaCha20,
             tag => panic!("invalid AeadKind tag {tag} from Vesper"),
         }
     }
@@ -101,7 +101,7 @@ impl Abi for SealerSt {
 pub enum VaultErr {
     EpochExhaustedRekeyRequired,
     EpochSpaceExhausted,
-    BufferTooSmall,
+    FrameBufferTooSmall,
     ForeignTicket,
     CipherRejected,
     MalformedHeader,
@@ -124,7 +124,7 @@ impl Abi for VaultErr {
             VaultErr::EpochSpaceExhausted => {
                 out[0] = 1;
             }
-            VaultErr::BufferTooSmall => {
+            VaultErr::FrameBufferTooSmall => {
                 out[0] = 2;
             }
             VaultErr::ForeignTicket => {
@@ -168,7 +168,7 @@ impl Abi for VaultErr {
         match words[0] {
             0 => VaultErr::EpochExhaustedRekeyRequired,
             1 => VaultErr::EpochSpaceExhausted,
-            2 => VaultErr::BufferTooSmall,
+            2 => VaultErr::FrameBufferTooSmall,
             3 => VaultErr::ForeignTicket,
             4 => VaultErr::CipherRejected,
             5 => VaultErr::MalformedHeader,
