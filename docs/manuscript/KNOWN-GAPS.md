@@ -96,13 +96,12 @@ grammar including error recovery and contextual tokens, are open. Not every
 manuscript example has a parser test.
 
 **Generators (Chapter 5).** General correspondence for all generator bodies
-is open. Standalone Stage 2 supports tagged stream polling, inferred copy
-captures and copy-bounded generic receivers. General linear captures and
-items, non-copy inline captures and arbitrary generic enclosing scopes
-still need cross-backend evidence. The verified backend must establish
-the same poll order, write-back and destruction behavior for every tag.
-Full type inference, suspension in other expression positions and general
-iterator loops are open.
+is open. In standalone Stage 2, arbitrary linear captures and items beyond
+copy-bounded ADTs, full type inference, standalone checking of handlers that
+mutate outer bindings or trait-dispatched marked receivers, `ChunkSeq` lowering
+in `verified-codegen`, suspension in remaining expression positions, and general
+iterator loops remain open. The TextMate grammar does not recognize a bare
+`yield;`.
 
 **Continuation fission (Chapter 6).** This chapter is a proposed extension.
 `lean/ContinuationFission.lean` assumes installed loans and a correct terminal
