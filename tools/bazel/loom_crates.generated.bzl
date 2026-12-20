@@ -906,12 +906,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-resonance": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-silicon": [
         struct(
             name = "port_package",
