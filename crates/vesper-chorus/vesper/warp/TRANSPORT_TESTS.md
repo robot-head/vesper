@@ -50,4 +50,5 @@ configuration check and compare outcomes, not packet schedules.
 | replicated_log_converges_over_lossy_partitioned_warp_links | Seeds 1–6 run on 5, 5, 3, 7, 5 and 3 hosts. Each checks leadership, commitment, convergence, session fault counts, complete stream retirement and zero event drops. Together they exercise partition faults, rejection, packet loss and STREAM retransmission. |
 | replicated_log_is_deterministic_per_seed | Two five-host runs on seed 42 have identical summaries, including counters. Seed 43 changes the log digest. |
 | replicated_log_rejects_bad_configuration | Reject two hosts, eight hosts and an empty batch. Accept five hosts with 32 entries per batch. |
+| replicated_log_matches_the_recorded_rust_outcomes | Seeds 1 on 5 hosts, 3 on 7 hosts and 7 on 5 hosts compare with outcomes recorded from the Rust driver on the same seeds. The first two match its elections, leaders, votes granted, appends, proposals, partitioned links and commits exactly. All three check that every proposal commits. The packet schedule decides which RPCs a lost packet faults, so seed 7 follows a different term schedule and only the invariants are compared. |
 
