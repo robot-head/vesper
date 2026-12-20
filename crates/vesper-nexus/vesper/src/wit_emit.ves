@@ -94,7 +94,7 @@ copy struct Dependency {
     visiting: bool,
 }
 
-fn dependency(in graph: ChunkSeq[Dependency], id: u64) -> Dependency eff [Fail[u64]] {
+fn dependency(in graph: Slice[Dependency], id: u64) -> Dependency eff [Fail[u64]] {
     match graph.try_get(id) {
         Option::Some(d) => d,
         Option::None => Fail::raise(COLLISION),
@@ -109,7 +109,7 @@ fn visit(
     inout graph: ChunkSeq[Dependency],
     inout p.{imports, exports}: Plan,
 ) eff [Fail[u64]] {
-    let mut d = dependency(in graph, id);
+    let mut d = dependency(in graph.as_slice(), id);
     check(!d.visiting);
     let expose = exporting && d.export_requested;
     let require = from_export && !expose;
@@ -165,26 +165,22 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
         });
     }
     let world = scope(in doc, selected);
-    let mut imports = ChunkSeq::new[u64]();
-    let mut exports = ChunkSeq::new[u64]();
     let mut root_exports = false;
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == IMPORT || m.kind == EXPORT {
             let id = m.target;
-            let mut d = dependency(in graph, id);
+            let mut d = dependency(in graph.as_slice(), id);
             if m.kind == IMPORT {
                 if d.import_requested {
                     return Fail::raise(COLLISION);
                 }
                 d.import_requested = true;
-                imports.push(id);
             } else {
                 if d.export_requested {
                     return Fail::raise(COLLISION);
                 }
                 d.export_requested = true;
-                exports.push(id);
             }
             graph.try_set(id, d);
         }
@@ -195,8 +191,11 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
     }
     // Named imports precede world types, then dependencies introduced
     // only by exports. Types-only imports do not create a capability.
-    for id in imports.as_slice() {
-        visit(in doc, id, false, false, inout graph, inout p);
+    for i in world.members.pos..world.members.end {
+        let m = item(in doc, i);
+        if m.kind == IMPORT {
+            visit(in doc, m.target, false, false, inout graph, inout p);
+        }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
@@ -211,8 +210,11 @@ pub fn plan(in doc: Document, selected: u64) -> Plan eff [Fail[u64]] {
             visit(in doc, m.target, true, true, inout graph, inout p);
         }
     }
-    for id in exports.as_slice() {
-        visit(in doc, id, true, true, inout graph, inout p);
+    for i in world.members.pos..world.members.end {
+        let m = item(in doc, i);
+        if m.kind == EXPORT {
+            visit(in doc, m.target, true, true, inout graph, inout p);
+        }
     }
     p.imports.push(selected);
     p
@@ -332,6 +334,7 @@ fn operation(
     s: Scope,
     guest: bool,
     inout p.{claims, output, modes, row, active, operation_names}: Plan,
+    inout scratch: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     docs(in b, m.docs, in INDENT, inout p.output);
     // Check export extensions after imports and guest resource checks.
@@ -342,17 +345,17 @@ fn operation(
     let start = p.output.len();
     op_name(in b, m, inout p.output);
     if guest {
-        let mut field = ChunkSeq::new[u8]();
+        scratch.clear();
         if !s.world {
-            snake(in b, s.name, false, inout field);
-            field.push(UNDERSCORE);
+            snake(in b, s.name, false, inout scratch);
+            scratch.push(UNDERSCORE);
         }
-        field.extend(in p.output[start..p.output.len()]);
+        scratch.extend(in p.output[start..p.output.len()]);
         p.operation_names.push(spelling_claim(
             inout p.claims,
             Origin::ExportField(p.active),
             EXPORT_SPACE,
-            in field.as_slice()
+            in scratch.as_slice()
         ));
     } else {
         p.operation_names.push(spelling_claim(
@@ -382,15 +385,14 @@ fn operation(
         camel(in b, m.prefix, inout p.output);
         separator = true;
     }
-    let mut ty = ChunkSeq::new[u8]();
     loop {
         if eat(in doc, inout c, RPAREN) {
             break;
         }
         let param = ident(in doc, inout c);
         expect(in doc, inout c, COLON);
-        ty.clear();
-        let mode = value_type(in b, in doc, m.owner, in p.modes.as_slice(), inout c, inout ty);
+        scratch.clear();
+        let mode = value_type(in b, in doc, m.owner, in p.modes.as_slice(), inout c, inout scratch);
         if separator {
             text(inout p.output, in ", ");
         }
@@ -403,7 +405,7 @@ fn operation(
         snake(in b, param, true, inout p.output);
         claim_parameter(inout params, inout p.claims, param, in p.output[pos..p.output.len()]);
         text(inout p.output, in ": ");
-        p.output.extend(in ty.as_slice());
+        p.output.extend(in scratch.as_slice());
         separator = true;
         if !eat(in doc, inout c, COMMA) {
             expect(in doc, inout c, RPAREN);
@@ -463,7 +465,8 @@ fn block(
     in doc: Document,
     id: u64,
     guest: bool,
-    inout p.{active, block_names, claims, modes, operation_names, output, row}: Plan
+    inout p.{active, block_names, claims, modes, operation_names, output, row}: Plan,
+    inout scratch: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     let s = scope(in doc, id);
     if guest {
@@ -537,7 +540,7 @@ fn block(
             || (!guest && m.kind == IMPORT_FUNC)
         {
             p.active = i;
-            operation(in b, in doc, m, s, guest, inout p);
+            operation(in b, in doc, m, s, guest, inout p, inout scratch);
             if p.output.len() > MAX_OUTPUT {
                 Fail::raise(TOO_LARGE);
             }
@@ -568,12 +571,13 @@ fn lower_declaration(
     inout modes: ChunkSeq[u8],
     inout claims: Names,
     inout dst: ChunkSeq[u8],
+    inout scratch: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     let m = item(in doc, i);
     if m.kind == ALIAS {
         let mut c = m.body;
-        let mut alias = ChunkSeq::new[u8]();
-        let mode = value_type(in b, in doc, m.owner, in modes.as_slice(), inout c, inout alias);
+        scratch.clear();
+        let mode = value_type(in b, in doc, m.owner, in modes.as_slice(), inout c, inout scratch);
         check(c.pos == c.end);
         modes.try_set(i, mode);
     } else {
@@ -612,10 +616,20 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         inout p.active,
         inout p.flag_user,
     );
+    // Temporary alias, parameter type and export field spellings never overlap.
+    let mut scratch = ChunkSeq::new[u8]();
     for i in p.declarations.as_slice() {
         p.active = i;
         p.claims.current = Origin::Declared(i);
-        lower_declaration(in b, in doc, i, inout p.modes, inout p.claims, inout p.output);
+        lower_declaration(
+            in b,
+            in doc,
+            i,
+            inout p.modes,
+            inout p.claims,
+            inout p.output,
+            inout scratch
+        );
     }
     for i in 0..p.imports.len() {
         let id = p.imports.try_get(i).unwrap_or(doc.selected);
@@ -623,7 +637,7 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         for j in s.members.pos..s.members.end {
             let kind = item(in doc, j).kind;
             if kind == RESOURCE || kind == IMPORT_FUNC || kind == FUNCTION {
-                block(in b, in doc, id, false, inout p);
+                block(in b, in doc, id, false, inout p, inout scratch);
                 break;
             }
         }
@@ -633,7 +647,7 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
     }
     for i in 0..p.exports.len() {
         let id = p.exports.try_get(i).unwrap_or(doc.selected);
-        block(in b, in doc, id, true, inout p);
+        block(in b, in doc, id, true, inout p, inout scratch);
     }
     // Signature errors take priority over generated name collisions.
     // Check effects and traits before checking operations and export fields.
