@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use oracle_prism_h3::warp::{PeerStreams, WarpTransport};
 use vesper_prism::connection::{
     Connection, ConnectionLimits, RequestEvent, Response as PrismResponse,
 };
@@ -18,7 +19,6 @@ use vesper_prism_h3::frame::{self, Settings};
 use vesper_prism_h3::prism::{self, answer, serve};
 use vesper_prism_h3::qpack::Field;
 use vesper_prism_h3::transport::Transport;
-use vesper_prism_h3::warp::{PeerStreams, WarpTransport};
 use vesper_warp::endpoint::{
     ConnectionError, Discard, EndpointConfig, RxOutcome, TxTap, WarpEndpoint,
 };
@@ -35,14 +35,15 @@ use vesper_warp_shard::SlotHandle;
 use vesper_warp_umem::{SoftNic, SoftNicMode, UmemConfig};
 
 const MS: u64 = 1_000_000;
-#[cfg(feature = "vesper-endpoint")]
 const SETTLE_STEPS: u64 = 50;
-#[cfg(feature = "vesper-endpoint")]
 const CREDIT_WINDOW: usize = endpoint::wire::WINDOW as usize;
 const ALPN: &[u8] = b"h3";
-const TEST_CA: &[u8] = include_bytes!("fixtures/test-ca.der");
-const SERVER_CERT: &[u8] = include_bytes!("fixtures/server.der");
-const SERVER_KEY: &[u8] = include_bytes!("fixtures/server.key.der");
+const TEST_CA: &[u8] =
+    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/test-ca.der");
+const SERVER_CERT: &[u8] =
+    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.der");
+const SERVER_KEY: &[u8] =
+    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.key.der");
 /// 2030-01-01, inside the fixtures' validity.
 const NOW_SECS: u64 = 1_893_456_000;
 
@@ -222,7 +223,6 @@ impl Net {
         }
     }
 
-    #[cfg(feature = "vesper-endpoint")]
     fn server_t(&mut self) -> WarpTransport<'_, SoftNic, Discard, Wire> {
         WarpTransport {
             endpoint: &mut self.server,
@@ -541,11 +541,9 @@ fn http3_connection_errors_reach_the_peer_as_close_codes() {
     );
 }
 
-#[cfg(feature = "vesper-endpoint")]
-#[path = "support/endpoint.rs"]
+#[path = "../../../../crates/vesper-prism-h3/tests/support/endpoint.rs"]
 mod endpoint;
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_listener_agrees_with_hash_and_tile_lookup_after_reuse() {
     use vesper_prism_h3::endpoint::binding as tls;
@@ -613,7 +611,6 @@ fn vesper_listener_agrees_with_hash_and_tile_lookup_after_reuse() {
 
 /// Time application round trips on established connections. Neither
 /// handshake nor a kernel socket is inside either timed window.
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 #[ignore = "manual optimized ABBA of the two encrypted Transport implementations"]
 fn protected_stream_round_trip_abba() {
@@ -731,7 +728,6 @@ fn protected_stream_round_trip_abba() {
     );
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn same_handler_over_vesper_endpoint() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -791,7 +787,6 @@ fn same_handler_over_vesper_endpoint() {
     }
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn resumed_connection_reports_each_token_frame_and_validated_path() {
     use vesper_prism_h3::endpoint::{Cipher, ConnectionEvent as Lifecycle, ScheduledTransport};
@@ -835,7 +830,6 @@ fn resumed_connection_reports_each_token_frame_and_validated_path() {
     assert!(drain(&mut next.server).is_empty());
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_delivers_transport_events_and_credit() {
     use vesper_prism_h3::{
@@ -918,7 +912,6 @@ fn vesper_endpoint_delivers_transport_events_and_credit() {
     assert_eq!(net.client.open_bidi(), Err(TransportError::Closed));
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_stream_notifications_rearm_when_reads_release_credit() {
     use endpoint::wire::WINDOW;
@@ -955,7 +948,6 @@ fn vesper_stream_notifications_rearm_when_reads_release_credit() {
     assert_eq!(net.client.poll_stream_event(), None);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_matches_warp_priority_order_after_reprioritization() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -1023,7 +1015,6 @@ fn vesper_endpoint_matches_warp_priority_order_after_reprioritization() {
     }
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_keeps_pending_fin_until_ack_and_discards_unsent_reset_data() {
     use endpoint::{MTU, PKT_QUEUE as POLLS};
@@ -1076,7 +1067,6 @@ fn vesper_endpoint_keeps_pending_fin_until_ack_and_discards_unsent_reset_data() 
     );
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_stream_events_match_warp() {
     use vesper_prism_h3::endpoint::StreamEvent as Event;
@@ -1256,7 +1246,6 @@ fn vesper_endpoint_stream_events_match_warp() {
     }
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_transport_close_idle_and_stateless_reset() {
     use endpoint::wire::{MAX_IDLE_MS, MTU};
@@ -1312,7 +1301,6 @@ fn vesper_endpoint_transport_close_idle_and_stateless_reset() {
     }
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_lossy_service_and_close_match_warp() {
     use vesper_prism_h3::endpoint::{Cipher, CloseReason};
@@ -1413,7 +1401,6 @@ fn vesper_endpoint_lossy_service_and_close_match_warp() {
     );
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_drops_duplicate_packets_across_reordering() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -1456,7 +1443,6 @@ fn vesper_endpoint_drops_duplicate_packets_across_reordering() {
     assert_eq!(net.server.recv_datagram(), None);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_bbr_arms_the_next_datagram_deadline() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -1493,7 +1479,6 @@ fn vesper_endpoint_bbr_arms_the_next_datagram_deadline() {
     assert_eq!(net.client.bbr(net.now).unwrap().inflight, 0);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn unknown_server_address_does_not_consume_the_packet_number() {
     use vesper_prism_h3::endpoint::{
@@ -1521,7 +1506,6 @@ fn unknown_server_address_does_not_consume_the_packet_number() {
     );
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn nat_rebinding_rechecks_mtu_keeps_bbr_and_ignores_a_late_old_path() {
     use vesper_prism_h3::endpoint::{Cipher, ConnectionEvent};
@@ -1590,7 +1574,6 @@ fn nat_rebinding_rechecks_mtu_keeps_bbr_and_ignores_a_late_old_path() {
     assert!(net.server.bbr(net.now).unwrap().delivered >= prior);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
     use vesper_prism_h3::endpoint::{
@@ -1650,7 +1633,6 @@ fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
     assert!(net.client.key_update_permitted());
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_probes_the_latest_stream_credit_after_loss() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -1681,7 +1663,6 @@ fn vesper_endpoint_probes_the_latest_stream_credit_after_loss() {
     assert_eq!(net.client.write(id, b"x").unwrap(), 1);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_second_probe_uses_newest_grant_when_both_are_unacked() {
     use vesper_prism_h3::endpoint::Cipher;
@@ -1715,7 +1696,6 @@ fn vesper_endpoint_second_probe_uses_newest_grant_when_both_are_unacked() {
     assert_eq!(net.client.write(id, b"x").unwrap(), 1);
 }
 
-#[cfg(feature = "vesper-endpoint")]
 mod zero_rtt {
     use super::{
         NOW_SECS, TEST_CA,
@@ -1957,7 +1937,6 @@ mod zero_rtt {
     }
 }
 
-#[cfg(feature = "vesper-endpoint")]
 mod preferred {
     use super::endpoint::{Pair, wire::*};
     use std::{
