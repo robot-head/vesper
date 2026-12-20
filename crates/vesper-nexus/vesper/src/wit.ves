@@ -608,6 +608,34 @@ pub fn scope(in doc: Document, n: u64) -> Scope eff [Fail[u64]] {
 // can precede or follow their users in the same source. Intern package
 // names at first use and resolve declarations after parsing the file.
 const ROOT_PACKAGE: u64 = 0;
+const MAX_PACKAGE_DEPTH: u64 = 100;
+
+// The syntax depth limit is checked before package resolution. Count
+// enclosing blocks without recursively descending into an invalid package.
+fn nested_package(
+    in b: Slice[u8],
+    in doc: Document,
+    rest: Cursor,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let mut depth: u64 = 1;
+    let mut c = rest;
+    while c.pos < c.end && depth > 0 {
+        let t = token(in doc, c);
+        c.pos = c.pos +% 1;
+        if t.kind == LBRACE {
+            depth = depth +% 1;
+        } else if t.kind == RBRACE {
+            depth = depth -% 1;
+        } else if depth >= MAX_PACKAGE_DEPTH
+            && t.kind == KEYWORD
+            && named(in b, t.text, in "package")
+        {
+            reject(inout message, in "package nesting too deep");
+        }
+    }
+    reject(inout message, in "nested packages must be placed at the top-level");
+}
 
 copy struct PackageName {
     ns: Cursor,
@@ -655,10 +683,6 @@ fn package_id(
                 && same(in b, old.name, name)
                 && same(in b, old.version, v.version)
             {
-                if declaration {
-                    check(!old.declared);
-                    doc.packages.try_set(i, v);
-                }
                 return i;
             }
         }
@@ -671,11 +695,25 @@ fn package_id(
     id
 }
 
-fn package_header(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> u64 eff [Fail[u64]] {
+fn package_header(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout c: Cursor,
+    inout message: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
     let ns = ident(in doc, inout c);
     expect(in doc, inout c, COLON);
     let pkg = ident(in doc, inout c);
-    package_id(in b, inout doc, inout c, ns, pkg, true)
+    let id = package_id(in b, inout doc, inout c, ns, pkg, false);
+    let mut entry = package_name(in doc, id);
+    if entry.declared {
+        text(inout message, in "package `");
+        write_name(in b, entry, empty(), inout message);
+        reject(inout message, in "` is defined in two different locations");
+    }
+    entry.declared = true;
+    doc.packages.try_set(id, entry);
+    id
 }
 
 fn use_path(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> Path eff [Fail[u64]] {
@@ -1168,6 +1206,7 @@ fn merge_world(
     inout expansion: Expansion,
     start: u64,
     directive: Member,
+    inout message: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     let target = directive.target;
     let range = expansion.ranges.try_get(target).unwrap_or(empty());
@@ -1176,7 +1215,13 @@ fn merge_world(
     let mut c = directive.body;
     while c.pos < c.end {
         let original = ident(in doc, inout c);
-        check(named(in b, keyword(in doc, inout c), in "as"));
+        if c.pos == c.end
+            || token(in doc, c).kind != KEYWORD
+            || !named(in b, token(in doc, c).text, in "as")
+        {
+            syntax_error(in b, in doc, c, in "keyword `as`", inout message);
+        }
+        expect(in doc, inout c, KEYWORD);
         let replacement = ident(in doc, inout c);
         if rules.len() >= MAX_ITEMS {
             return Fail::raise(TOO_LARGE);
@@ -1194,7 +1239,11 @@ fn merge_world(
                 break;
             }
         }
-        check(found);
+        if !found {
+            text(inout message, in "no import or export kebab-name `");
+            raw(in b, original, inout message);
+            reject(inout message, in "`. Note that an ID does not support renaming");
+        }
         if c.pos < c.end {
             expect(in doc, inout c, COMMA);
         }
@@ -1236,7 +1285,8 @@ fn expand_scope(
     in b: Slice[u8],
     inout doc: Document,
     inout expansion: Expansion,
-    id: u64
+    id: u64,
+    inout message: ChunkSeq[u8]
 ) eff [Fail[u64]] {
     let state = expansion.ranges.try_get(id).unwrap_or(empty());
     if state.pos != NONE {
@@ -1250,7 +1300,7 @@ fn expand_scope(
         let m = item(in doc, i);
         if m.kind == INCLUDE {
             let target = m.target;
-            expand_scope(in b, inout doc, inout expansion, target);
+            expand_scope(in b, inout doc, inout expansion, target, inout message);
         }
     }
     let start = expansion.items.len();
@@ -1263,13 +1313,17 @@ fn expand_scope(
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if m.kind == INCLUDE {
-            merge_world(in b, inout doc, inout expansion, start, m);
+            merge_world(in b, inout doc, inout expansion, start, m, inout message);
         }
     }
     expansion.ranges.try_set(id, Cursor { pos: start, end: expansion.items.len() });
 }
 
-fn expand_worlds(in b: Slice[u8], inout doc: Document) eff [Fail[u64]] {
+fn expand_worlds(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
     let mut expansion = Expansion {
         ranges: ChunkSeq::new[Cursor](),
         items: ChunkSeq::new[Member](),
@@ -1278,7 +1332,7 @@ fn expand_worlds(in b: Slice[u8], inout doc: Document) eff [Fail[u64]] {
         expansion.ranges.push(Cursor { pos: NONE, end: NONE });
     }
     for i in 0..doc.scopes.len() {
-        expand_scope(in b, inout doc, inout expansion, i);
+        expand_scope(in b, inout doc, inout expansion, i, inout message);
     }
     for i in 0..doc.scopes.len() {
         let mut s = scope(in doc, i);
@@ -1558,27 +1612,42 @@ const UNSEEN: u8 = 0;
 const VISITING: u8 = 1;
 const RESOLVED: u8 = 2;
 
-fn visit_dependency(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff [Fail[u64]] {
+fn visit_dependency(
+    id: u64,
+    in edges: Slice[Edge],
+    inout states: ChunkSeq[u8]
+) -> u64 eff [Fail[u64]] {
     let state = states.try_get(id).unwrap_or(VISITING);
     check(state != VISITING);
     if state == RESOLVED {
-        return;
+        return NONE;
     }
     states.try_set(id, VISITING);
     for edge in edges {
         if edge.source == id {
-            visit_dependency(edge.target, in edges, inout states);
+            if states.try_get(edge.target).unwrap_or(UNSEEN) == VISITING {
+                return id;
+            }
+            let cycle = visit_dependency(edge.target, in edges, inout states);
+            if cycle != NONE {
+                return cycle;
+            }
         }
     }
     states.try_set(id, RESOLVED);
+    NONE
 }
 
-fn check_dependencies(count: u64, in edges: Slice[Edge]) eff [Fail[u64]] {
+fn dependency_cycle(count: u64, in edges: Slice[Edge]) -> u64 eff [Fail[u64]] {
     let mut states = ChunkSeq::with_capacity[u8](count);
     states.resize(count, UNSEEN);
     for i in 0..count {
-        visit_dependency(i, in edges, inout states);
+        let cycle = visit_dependency(i, in edges, inout states);
+        if cycle != NONE {
+            return cycle;
+        }
     }
+    NONE
 }
 
 fn duplicate_alias(in b: Slice[u8], name: Cursor, inout message: ChunkSeq[u8]) eff [Fail[u64]] {
@@ -1673,6 +1742,9 @@ fn resolve_uses(
             m.prefix = s.name;
         } else {
             m.name = s.name;
+            if m.kind == INCLUDE {
+                dependencies.push(Edge { source: m.owner, target: m.target });
+            }
         }
         doc.items.try_set(i, m);
     }
@@ -1682,8 +1754,18 @@ fn resolve_uses(
     for i in 0..doc.packages.len() {
         check(package_name(in doc, i).declared);
     }
-    check_dependencies(doc.packages.len(), in edges.as_slice());
-    check_dependencies(doc.scopes.len(), in dependencies.as_slice());
+    let package_cycle = dependency_cycle(doc.packages.len(), in edges.as_slice());
+    if package_cycle != NONE {
+        text(inout message, in "package `");
+        write_name(in b, package_name(in doc, package_cycle), empty(), inout message);
+        reject(inout message, in "` creates a dependency cycle");
+    }
+    let scope_cycle = dependency_cycle(doc.scopes.len(), in dependencies.as_slice());
+    if scope_cycle != NONE {
+        text(inout message, in "interface or world `");
+        raw(in b, scope(in doc, scope_cycle).name, inout message);
+        reject(inout message, in "` depends on itself");
+    }
 }
 
 fn document(
@@ -1885,7 +1967,7 @@ pub fn parse_request(
     let mut has_header = false;
     if named(in b, token(in doc, c).text, in "package") {
         let _ = keyword(in doc, inout c);
-        let _ = package_header(in b, inout doc, inout c);
+        let _ = package_header(in b, inout doc, inout c, inout message);
         has_header = eat(in doc, inout c, SEMI);
     }
     if !has_header {
@@ -1910,8 +1992,13 @@ pub fn parse_request(
         let enabled = attributes(in b, in doc, inout c, inout message);
         let tag = keyword(in doc, inout c);
         if named(in b, tag, in "package") {
-            check(doc.current == ROOT_PACKAGE && key.kind != AT);
-            let id = package_header(in b, inout doc, inout c);
+            if key.kind == AT {
+                reject(inout message, in "cannot place attributes on nested packages");
+            }
+            if doc.current != ROOT_PACKAGE {
+                nested_package(in b, in doc, c, inout message);
+            }
+            let id = package_header(in b, inout doc, inout c, inout message);
             doc.current = id;
             if !eat(in doc, inout c, LBRACE) {
                 syntax_error(in b, in doc, c, in "'{'", inout message);
@@ -2017,7 +2104,7 @@ pub fn parse_request(
     resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
     for i in 0..doc.items.len() {
         if item(in doc, i).kind == INCLUDE {
-            expand_worlds(in b, inout doc);
+            expand_worlds(in b, inout doc, inout message);
             break;
         }
     }
