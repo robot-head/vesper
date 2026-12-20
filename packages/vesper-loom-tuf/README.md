@@ -22,4 +22,4 @@ Linux x86-64, Linux AArch64 and macOS AArch64 are supported. The package links t
 
 ## Tests
 
-`tests/executable/loom-tuf` runs 186 recorded verifications of the former Rust verifier (local trees rebuilt on disk with their links and FIFOs, network answers scripted, and the network cases served again over loopback sockets), each also through the durable path, plus checks of the URL parser, the HTTP decoder, the store lock, permissions, write failures, process exit and working-directory changes. `tests/executable/loom-tuf-exports` replays 1,241 recorded calls of the pure `tuf_*` functions. Both list mutants in `mutants.json`.
+`tests/executable/loom-tuf` runs 186 recorded verifications (local trees rebuilt on disk with their links and FIFOs, network answers scripted, and the network cases served again over loopback sockets), each also through the durable path, plus checks of the URL parser, the HTTP decoder, the store lock, permissions, write failures, process exit and working-directory changes. `tests/executable/loom-tuf-exports` replays 1,241 recorded calls of the pure `tuf_*` functions. Both list mutants in `mutants.json`.

@@ -36,6 +36,24 @@ const DECIMAL: u64 = 10;
 const OCTET_MAX: u64 = 255;
 const BYTE_MASK: u64 = 255;
 const BYTE_BITS: u64 = 8;
+// Bytes of a path that a URL carries as `%XX`: controls, space, DEL, non-ASCII
+// and the characters the URL standard's path set encodes.
+const BYTE_SPACE: u8 = 32;
+const BYTE_DEL: u8 = 127;
+const BYTE_QUOTE: u8 = 34;
+const BYTE_LT: u8 = 60;
+const BYTE_GT: u8 = 62;
+const BYTE_BACKTICK: u8 = 96;
+const BYTE_LBRACE: u8 = 123;
+const BYTE_RBRACE: u8 = 125;
+const BYTE_PERCENT: u8 = 37;
+const BYTE_RPAREN: u8 = 41;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const HEX_DIGITS_BASE: u8 = 10;
+// `'A' - 10`: the offset from a nibble above 9 to its upper-case letter.
+const HEX_LETTER_OFFSET: u8 = 55;
+
 
 // Where a repository serves its files: `http://host[:port]/path`.
 pub struct BaseUrl {
@@ -92,10 +110,11 @@ fn percent_path(in raw: Slice[u8]) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
     for i in 0..raw.len() {
         let b = byte(in raw, i);
-        if b <= 32 || b >= 127 || b == 34 || b == 60 || b == 62 || b == 96 || b == 123 || b == 125 {
-            path.push(37);
-            path.push(hex_digit(b >> 4));
-            path.push(hex_digit(b & 15));
+        if b <= BYTE_SPACE || b >= BYTE_DEL || b == BYTE_QUOTE || b == BYTE_LT || b == BYTE_GT || b == BYTE_BACKTICK
+            || b == BYTE_LBRACE || b == BYTE_RBRACE {
+            path.push(BYTE_PERCENT);
+            path.push(hex_digit(b >> NIBBLE_BITS));
+            path.push(hex_digit(b & NIBBLE_MASK));
         } else {
             path.push(b);
         }
@@ -104,7 +123,7 @@ fn percent_path(in raw: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 fn hex_digit(n: u8) -> u8 {
-    if n < 10 { BYTE_ZERO +% n } else { 55 +% n }
+    if n < HEX_DIGITS_BASE { BYTE_ZERO +% n } else { HEX_LETTER_OFFSET +% n }
 }
 
 // Drop `.` and `..` segments of an absolute path, as the URL standard does.
@@ -408,7 +427,7 @@ fn io_error(in what: Str, in endpoint: Slice[u8], e: u32) -> TufError eff [Ffi[S
     text.extend(in detail.as_slice());
     text.extend(in " (os error ".as_bytes());
     push_decimal(inout text, widen_u64(e));
-    text.push(41);
+    text.push(BYTE_RPAREN);
     TufError { message: text }
 }
 
@@ -437,6 +456,35 @@ fn wait_ready(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[T
                 continue;
             }
             return Result::Err(e);
+        }
+        return Result::Ok(r > 0);
+    }
+}
+
+// Milliseconds on the monotonic clock.
+fn monotonic_millis() -> u64 eff [Ffi[TufSys]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let _ = TufSys::clock_gettime(TufSys::CLOCK_MONOTONIC, inout ts);
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// `wait_ready` with one deadline for the whole wait: a signal that interrupts
+// the poll costs only the time it took, not a fresh timeout.
+fn wait_until(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[TufSys]] {
+    let started = monotonic_millis();
+    loop {
+        let spent = monotonic_millis() -% started;
+        let left = if spent < millis { millis -% spent } else { 0 };
+        let mut entry = PollFd { fd, events, revents: 0 };
+        let (r, e) = TufSys::poll(inout entry, 1, poll_millis(left));
+        if r < 0 {
+            if e == TufSys::EINTR {
+                continue;
+            }
+            return Result::Err(e);
+        }
+        if r == 0 && spent < millis && left > MAX_POLL_MILLIS {
+            continue;
         }
         return Result::Ok(r > 0);
     }
@@ -477,7 +525,7 @@ pub fn tcp_connect(in resolved: Resolved, in endpoint: Slice[u8], connect_ms: u6
         }
         break;
     }
-    match wait_ready(fd, TufSys::POLLOUT, connect_ms) {
+    match wait_until(fd, TufSys::POLLOUT, connect_ms) {
         Result::Ok(true) => {},
         Result::Ok(false) => {
             os_close(fd);
