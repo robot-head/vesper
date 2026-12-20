@@ -1118,8 +1118,55 @@ fn deep_interface_uses_keep_the_import_and_export_order() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn transparent_aliases_do_not_consume_type_nesting_depth() {
+    use std::fmt::Write;
+
+    const LAST: usize = 128;
+    for base in ["u32", "string", "option<point>", "point"] {
+        let mut source = format!(
+            "package ex:chain; interface api {{ record point {{ x: u32 }} type t0 = {base};"
+        );
+        for i in 1..=LAST {
+            write!(source, " type t{i} = t{};", i - 1).unwrap();
+        }
+        write!(source, " read: func(x: t{LAST}) -> t{LAST}; }}").unwrap();
+        source.push_str(" world inbound { import api; } world outbound { export api; }");
+        for selector in ["inbound", "outbound"] {
+            compare_port(
+                &source,
+                selector,
+                &generate(&source, Some(selector)).unwrap(),
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_reader_enforces_its_source_and_depth_limits() {
+    use std::fmt::Write;
+
     const TYPE_DEPTH: usize = 100;
+    let wrapped = |depth| {
+        let mut source = String::from("package ex:chain; interface api { type t0 = u32;");
+        for i in 1..=depth {
+            write!(source, " type t{i} = option<t{}>;", i - 1).unwrap();
+        }
+        write!(
+            source,
+            " read: func() -> t{depth}; }} world w {{ import api; }}"
+        )
+        .unwrap();
+        source
+    };
+    let at_depth = wrapped(TYPE_DEPTH - 1);
+    compare_port(&at_depth, "", &generate(&at_depth, None).unwrap());
+    let beyond_depth = wrapped(TYPE_DEPTH);
+    assert!(generate(&beyond_depth, None).is_ok());
+    assert_eq!(
+        wit_bindings(beyond_depth.as_bytes(), "").err(),
+        Some(WIT_TOO_LARGE)
+    );
     let nested = |depth| {
         format!(
             "package a:b; world w {{ export f: func(x: {}u8{}); }}",
