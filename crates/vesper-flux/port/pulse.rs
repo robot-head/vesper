@@ -619,13 +619,7 @@ fn channel_handshake_propagates_timeout_and_pin_mismatch() {
     let (stream, _idle_server) = loopback();
     let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
     assert!(matches!(
-        channel::channel_open(
-            raw(&stream),
-            0,
-            HOST.as_bytes(),
-            &peer.der,
-            &peer.public
-        ),
+        channel::channel_open(raw(&stream), 0, HOST.as_bytes(), &peer.der, &peer.public),
         Err(ChannelError::ChannelTransport {
             error: ChannelSocketError::SocketTimeout
         })
