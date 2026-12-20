@@ -113,7 +113,15 @@ pub copy struct Version {
     build: Cursor,
 }
 
+pub copy struct HiddenType {
+    owner: u64,
+    name: Cursor,
+}
+
+pub const EXCLUDED_TYPE: Str = "found a reference to a type which is excluded due to its feature not being activated";
+
 pub struct Document {
+    hidden_types: ChunkSeq[HiddenType],
     packages: ChunkSeq[PackageName],
     current: u64,
     tokens: ChunkSeq[Token],
@@ -1554,12 +1562,13 @@ fn attributes(
     // On declarations that carry it the ID must be unique.
     if external_ids > 1 {
         let target = token(in doc, c);
-        check(
-            target.kind == KEYWORD
-                && (named(in b, target.text, in "world")
-                    || named(in b, target.text, in "interface")
-                    || named(in b, target.text, in "include"))
-        );
+        if target.kind != KEYWORD
+            || !(named(in b, target.text, in "world")
+                || named(in b, target.text, in "interface")
+                || named(in b, target.text, in "include"))
+        {
+            reject(inout message, in "cannot specify @external-id twice");
+        }
     }
     ! gated
 }
@@ -1774,6 +1783,7 @@ fn document(
     inout message: ChunkSeq[u8]
 ) -> Document eff [Fail[u64]] {
     Document {
+        hidden_types: ChunkSeq::new[HiddenType](),
         packages: ChunkSeq::new[PackageName](),
         current,
         tokens: lex(in b, current == NONE, inout message),
@@ -2060,12 +2070,18 @@ pub fn parse_request(
             if !keep {
                 // World type ids must be remapped before their stability
                 // annotations can be checked, even when gated out.
-                if is_world && enabled && doc.items.len() > start {
-                    let kind = item(in doc, start).kind;
-                    check(kind > USE && kind != ALIAS);
-                }
-                if doc.items.len() > start && item(in doc, start).kind == RESOURCE {
-                    check(doc.items.len() == start +% 1);
+                for i in start..doc.items.len() {
+                    let m = item(in doc, i);
+                    if m.kind <= USE || m.kind == ALIAS {
+                        if (enabled && is_world)
+                            || (m.kind == RESOURCE && doc.items.len() > start +% 1)
+                        {
+                            reject(inout message, in EXCLUDED_TYPE);
+                        }
+                        if enabled && doc.hidden_types.len() < MAX_ITEMS {
+                            doc.hidden_types.push(HiddenType { owner: m.owner, name: m.name });
+                        }
+                    }
                 }
                 discard(inout doc, start);
             }
@@ -2076,7 +2092,12 @@ pub fn parse_request(
             }
             for i in pos..doc.items.len() {
                 let kind = item(in doc, i).kind;
-                check(kind > VARIANT && kind != ALIAS);
+                if kind <= VARIANT || kind == ALIAS {
+                    reject(
+                        inout message,
+                        in "found a reference to a interface which is excluded due to its feature not being activated; this type is not gated by a feature but its interface is"
+                    );
+                }
             }
             discard(inout doc, pos);
             continue;
