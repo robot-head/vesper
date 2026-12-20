@@ -40,6 +40,8 @@ mod pages;
 mod shared;
 mod txns;
 #[cfg(test)]
+mod store_diff;
+#[cfg(test)]
 mod txns_diff;
 #[cfg(test)]
 mod vesper_tree;
