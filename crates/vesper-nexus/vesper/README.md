@@ -185,7 +185,7 @@ The lookup resolves local instances built from exports and one level of nested c
 
 To run the upstream WIT comparison, set `VESPER_WIT_UI` to the absolute `tests/ui` directory from the pinned `wit-parser` 0.261.0 source. Run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_single_sources --ignored` with the Vesper build of the crate. This test reads 222 standalone WIT files directly in that directory and its `parse-fail` subdirectory. It runs the default selector and every resolved root world. The 266 comparisons cover 44 generated pairs of binding texts, 163 parse errors, 38 selection errors and 21 unsupported inputs. All 21 compare the exact item and construct with Rust. Separate fixtures compare both declaration labels in name collisions, including the implicit method receiver. The test excludes multi-file package directories.
 
-For the component dependency's additional corpus, also set `VESPER_WIT_COMPAT_UI` to the `tests/ui` directory of `wit-parser` 0.263.0. The same test checks 226 files and 273 selections against the Nexus resolver. Its interpretation of `@external-id` on worlds, interfaces and includes differs from the fixture directory's classification.
+For the component dependency's corpus, set `VESPER_WIT_COMPAT_UI` to the `tests/ui` directory of `wit-parser` 0.263.0 and run `cargo +1.100.0 test -p vesper-nexus --test wit_gen -- upstream_wit_compat_sources --ignored`. This independent test requires its own path and checks 226 files and 273 selections against the Nexus resolver. Its interpretation of `@external-id` on worlds, interfaces and includes differs from the fixture directory's classification.
 
 ## Reproduce the scalar differential
 

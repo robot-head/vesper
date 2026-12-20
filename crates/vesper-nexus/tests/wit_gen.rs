@@ -281,11 +281,17 @@ fn wit_resources_resolve_through_plain_aliases() {
 fn upstream_wit_single_sources() {
     let root = std::env::var_os("VESPER_WIT_UI").expect("wit-parser tests/ui");
     check_wit_sources(root.into(), 222, (44, 163, 38, 21));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory"]
+fn upstream_wit_compat_sources() {
     // The component dependency's fixtures add external IDs. The Nexus
     // resolver remains the oracle, even for inputs under parse-fail.
-    if let Some(root) = std::env::var_os("VESPER_WIT_COMPAT_UI") {
-        check_wit_sources(root.into(), 226, (48, 164, 40, 21));
-    }
+    let root = std::env::var_os("VESPER_WIT_COMPAT_UI")
+        .expect("set VESPER_WIT_COMPAT_UI to the wit-parser 0.263.0 tests/ui directory");
+    check_wit_sources(root.into(), 226, (48, 164, 40, 21));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
