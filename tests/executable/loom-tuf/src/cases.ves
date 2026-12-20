@@ -14,6 +14,7 @@ use @vesper/loom-tuf::{
     Limits,
     Request,
     Script,
+    Source,
     OUTCOME_BODY,
     OUTCOME_ERROR,
     OUTCOME_MISSING,
@@ -36,7 +37,7 @@ use @vesper/loom-tuf::{
     verify,
 };
 use @vesper-std/fs::sys::{os_close, os_create_dir_mode, os_create_private, os_remove_dir, os_write};
-use self::check::{Report, check, say};
+use self::check::{Report, check, check_text, say};
 use self::serve::{finish_server, start_server};
 use self::files::{bytes_of, make_dir, path_of, remove_tree, scratch, write_file};
 
@@ -393,6 +394,20 @@ fn compare(inout report: Report, number: u64, in attempt: Attempt, in expect: Ex
     }
 }
 
+// A durable network update with a checkpoint of the caller's: its message.
+fn refused_previous(in request: Request, inout source: Source, in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
+    let directory = path_of(in root, in "refused");
+    let store = match store_create(in directory.as_slice()) {
+        Result::Ok(opened) => opened,
+        Result::Err(error) => return error.message,
+    };
+    match update(in request, inout source, sink store) {
+        Result::Ok(verified) => bytes_of(in "<updated>"),
+        Result::Err(error) => error.message,
+    }
+}
+
 // The same request through the durable path with a fresh store: the answer
 // is the verifier's, and the store then holds exactly the last progress the
 // verifier reported (nothing when it reported none).
@@ -400,8 +415,8 @@ fn durable_case(
     inout report: Report,
     number: u64,
     in request: Request,
-    in metadata_dir: Slice[u8],
-    in targets_dir: Slice[u8],
+    inout source: Source,
+    network: bool,
     in root: Slice[u8],
     in expect: Expect,
 ) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
@@ -414,7 +429,6 @@ fn durable_case(
             return;
         },
     };
-    let mut source = source_local(in metadata_dir, in targets_dir);
     let outcome = update(in request, inout source, sink store);
     match outcome {
         Result::Ok(verified) => {
@@ -433,6 +447,11 @@ fn durable_case(
             check(inout report, true, in "durable error");
         },
     }
+    // A failed network update leaves whatever root stages it committed on
+    // the way; there is no recorded answer for those.
+    if network && !expect.ok {
+        return;
+    }
     // The lock was released: the store reopens, and holds the progress.
     let reopened = match store_open(in directory.as_slice()) {
         Result::Ok(again) => again,
@@ -445,13 +464,17 @@ fn durable_case(
     let mut held = reopened;
     let loaded = store_load(in held, request.limits.checkpoint_bytes);
     store_close(inout held);
+        let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in expect.progress.as_slice());
     match loaded {
         Result::Ok(Option::Some(wire)) => {
             let state = state_hash(in wire.as_slice(), request.limits.checkpoint_bytes);
-            check(inout report, same(in state.as_slice(), in expect.progress.as_slice()), in "durable state is the last progress");
+            if !same(in state.as_slice(), in kept.as_slice()) {
+                failure(inout report, number, in "durable state", in state.as_slice(), in kept.as_slice());
+            }
         },
         Result::Ok(Option::None) => {
-            check(inout report, same(in expect.progress.as_slice(), in "-".as_bytes()), in "durable state absent without progress");
+            check(inout report, same(in kept.as_slice(), in "-".as_bytes()), in "durable state absent without progress");
         },
         Result::Err(error) => {
             failure(inout report, number, in "store load", in error.message.as_slice(), in "ok".as_bytes());
@@ -661,6 +684,16 @@ fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64
         if expect.ok && !has_error_step(in source.script) {
             loopback_case(inout report, number, in request, in source.script, in expect, limits.checkpoint_bytes);
         }
+        if !has_previous {
+            // The durable path over the same script, from its first step.
+            source.script.next = 0;
+            source.script.mismatch = ChunkSeq::new[u8]();
+            durable_case(inout report, number, in request, inout source, true, in root.as_slice(), in expect);
+        } else {
+            source.script.next = 0;
+            let refused = refused_previous(in request, inout source, in root.as_slice());
+            check_text(inout report, in "durable network update refuses a caller checkpoint", in refused.as_slice(), in "durable network update requires store-owned progress");
+        }
     } else {
         if !absent_metadata {
             let _ = make_dir(in metadata_dir.as_slice());
@@ -683,7 +716,8 @@ fn run_case(inout report: Report, in text: Slice[u8], in blobs: Blobs, from: u64
         let attempt = verify(in request, inout source);
         compare(inout report, number, in attempt, in expect, limits.checkpoint_bytes);
         if !has_previous {
-            durable_case(inout report, number, in request, in metadata_dir.as_slice(), in targets_dir.as_slice(), in root.as_slice(), in expect);
+            let mut durable_source = source_local(in metadata_dir.as_slice(), in targets_dir.as_slice());
+            durable_case(inout report, number, in request, inout durable_source, false, in root.as_slice(), in expect);
         }
     }
     remove_tree(in root.as_slice());
