@@ -284,6 +284,10 @@ and resumption. `restore` uses the Rust checks.
 
 `ReplaySession` accepts a sealed recording or an in-memory `Bundle`.
 Vesper checks seek bounds, selects snapshot epochs and plans step-back.
+For reverse watches the session indexes sequence numbers by place. Vesper
+binary-searches the selected place's writes and the snapshot epochs,
+counting comparisons in both searches. A failed lookup leaves the cursor
+unchanged.
 The host lends event payloads and image bytes to the caller's callbacks
 directly from the original bundle. The session exposes the full timeline
 and obligation ancestry and returns the original bundle on close.

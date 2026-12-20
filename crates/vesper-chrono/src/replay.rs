@@ -150,6 +150,7 @@ impl ReplaySession {
                 arena_cow_offset: offset as u64,
             })?;
         }
+        let mut planner = vesper::borrowed::Planner::new(&bundle);
         for record in &bundle.records {
             match record.effect_id {
                 EFFECT_INOUT_WRITE => {
@@ -161,6 +162,7 @@ impl ReplaySession {
                         place_hash: write.place_hash,
                         span_id: write.source_span_id,
                     })?;
+                    planner.index_write(write.place_hash, record.lamport_seq);
                 }
                 EFFECT_OBLIGATION => {
                     let decoded = ObligationRecord::decode(&layouts, &record.payload)
@@ -180,7 +182,7 @@ impl ReplaySession {
             }
         }
         let mut session = Self {
-            planner: vesper::borrowed::Planner::new(&bundle),
+            planner,
             bundle,
             timeline,
             lineage,
@@ -240,6 +242,15 @@ impl ReplaySession {
     /// `ChronoReplay::reverse_watch_inout`: move the cursor back to the last
     /// write to `place_hash` strictly before it. O(log N) in that place's writes.
     pub fn reverse_watch_inout(&mut self, place_hash: u64) -> Result<TraceCursor, ReplayError> {
+        self.cursor = self
+            .planner
+            .reverse(place_hash, self.cursor.lamport_seq)
+            .0?;
+        Ok(self.cursor)
+    }
+
+    #[cfg(test)]
+    fn reverse_watch_reference(&mut self, place_hash: u64) -> Result<TraceCursor, ReplayError> {
         let before_seq = self.cursor.lamport_seq;
         let (_, write) = self
             .timeline
@@ -248,7 +259,7 @@ impl ReplaySession {
                 place_hash,
                 before_seq,
             })?;
-        self.cursor = self.cursor_at(write.lamport_seq);
+        self.cursor = self.cursor_at_reference(write.lamport_seq);
         Ok(self.cursor)
     }
 

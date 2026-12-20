@@ -156,3 +156,132 @@ fn borrowed_replay_matches_reference() {
     }
     println!("flip-gate differential differences=0 cases={cases}");
 }
+
+fn watch_recording(count: u32, places: u64) -> Bundle {
+    let layouts = ChronoLayouts::new();
+    let mut bundle = Bundle {
+        first_seq: 1,
+        next_seq: u64::from(count) + 1,
+        evicted_records: 0,
+        records: Vec::new(),
+        snapshots: Vec::new(),
+        redactions: Vec::new(),
+        metadata: Vec::new(),
+    };
+    for span in 1..=count {
+        let seq = u64::from(span);
+        let place = if span == 1 { u64::MAX } else { seq % places };
+        let mut payload = vec![0; crate::wire::INOUT_WRITE_BYTES];
+        InoutWriteRecord {
+            place_hash: place,
+            source_span_id: span,
+        }
+        .encode(&layouts, &mut payload)
+        .unwrap();
+        bundle.records.push(RecordedEvent {
+            lamport_seq: seq,
+            fiber_id: seq,
+            time_ns: seq,
+            effect_id: EFFECT_INOUT_WRITE,
+            op_tag: 0,
+            digest: false,
+            payload,
+        });
+        if span.is_multiple_of(31) {
+            bundle.snapshots.push(RecordedSnapshot {
+                epoch_id: span,
+                start_lamport_seq: seq,
+                time_ns: seq,
+                image: Vec::new(),
+            });
+        }
+    }
+    bundle
+}
+
+// Count midpoint comparisons independently of Rust's partition_point,
+// which can make extra comparisons to avoid data-dependent branches.
+fn search_probes<T>(mut items: &[T], before: impl Fn(&T) -> bool) -> u32 {
+    let mut probes = 0;
+    while !items.is_empty() {
+        let (left, right) = items.split_at(items.len() / 2);
+        probes += 1;
+        items = if before(&right[0]) { &right[1..] } else { left };
+    }
+    probes
+}
+
+#[test]
+fn reverse_cursor_matches_reference() {
+    let mut cases = 0;
+    for (count, places) in [(0, 1), (1, 1), (32, 1), (257, 7), (4096, 64)] {
+        let bundle = watch_recording(count, places);
+        let mut actual = ReplaySession::from_bundle(bundle.clone()).unwrap();
+        let mut oracle = ReplaySession::from_bundle(bundle).unwrap();
+        for seq in 1..=actual.bundle().next_seq {
+            for place in [0, seq % places, places, u64::MAX] {
+                assert_eq!(actual.seek(seq), oracle.seek_reference(seq));
+                for _ in 0..3 {
+                    let before = oracle.cursor().lamport_seq;
+                    let expected = oracle.reverse_watch_reference(place);
+                    let writes = oracle.timeline().writes_to(place);
+                    let mut probes = search_probes(writes, |event| event.lamport_seq < before);
+                    let mut bound = usize::BITS - writes.len().leading_zeros();
+                    if let Ok(cursor) = &expected {
+                        let snapshots = oracle.timeline().snapshots();
+                        probes += search_probes(snapshots, |snap| {
+                            snap.start_lamport_seq <= cursor.lamport_seq
+                        });
+                        bound += usize::BITS - snapshots.len().leading_zeros();
+                    }
+                    let (got, cost) = actual.planner.reverse(place, before);
+                    assert_eq!(got, expected);
+                    assert_eq!(cost, probes);
+                    assert!(cost <= bound);
+                    assert_eq!(actual.reverse_watch_inout(place), expected);
+                    assert_eq!(actual.cursor(), oracle.cursor());
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(actual.close(), oracle.close());
+    }
+    println!("flip-gate differential differences=0 cases={cases}");
+}
+
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_reverse_cursor() {
+    use crate::port_differential::{batch_benchmark, report};
+    use std::hint::black_box;
+    const PLACES: u64 = 64;
+    const STEPS: usize = 16;
+    let bundle = watch_recording(16_384, PLACES);
+    let mut actual = ReplaySession::from_bundle(bundle.clone()).unwrap();
+    let mut oracle = ReplaySession::from_bundle(bundle).unwrap();
+    let end = actual.cursor();
+    let run = |session: &mut ReplaySession, reference: bool| {
+        let mut total = 0;
+        for place in 0..PLACES {
+            session.cursor = end;
+            for _ in 0..STEPS {
+                let hit = if reference {
+                    session.reverse_watch_reference(black_box(place))
+                } else {
+                    session.reverse_watch_inout(black_box(place))
+                }
+                .unwrap();
+                total += hit.lamport_seq + u64::from(hit.epoch_id);
+            }
+        }
+        total
+    };
+    assert_eq!(run(&mut oracle, true), run(&mut actual, false));
+    report(
+        "reverse_cursor",
+        batch_benchmark(),
+        || run(&mut oracle, true),
+        || run(&mut actual, false),
+    );
+    assert_eq!(actual.close(), oracle.close());
+}
