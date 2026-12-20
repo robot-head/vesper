@@ -145,9 +145,31 @@ theorem emitted_slots (b : Builder) (d : InstData) (args : I) (ty : UInt32) :
     (oneAnswer (builtArgs b d args ty)).2.f.slots = b.f.slots :=
   (built_slots (ensure (withArgs b args)) (operandRow b d args) ty).trans (ensured_slots (withArgs b args))
 
+def RetainsValues (before after : Func) : Prop :=
+  ∀ id, InRange id before.vals.size →
+    InRange id after.vals.size ∧ «Func::value_type» after id = «Func::value_type» before id
+
+theorem RetainsValues.chain {a b c : Func} (old : RetainsValues a b)
+    (new : RetainsValues b c) : RetainsValues a c := by
+  intro id valid
+  obtain ⟨mid,first⟩ := old id valid
+  obtain ⟨last,second⟩ := new id mid
+  exact ⟨last,second.trans first⟩
+
+theorem generated_values {b : Builder} {d : InstData} {args : I} {ty : UInt32}
+    {out : UInt32 × Builder} (gen : Generated b d args ty out) : RetainsValues b.f out.2.f := by
+  intro id valid
+  have kept : «Func::val» out.2.f id = «Func::val» b.f id := by
+    simp only [«Func::val»,«$block_Func::val_0»,widen,gen.values,Array.getElem?_push_lt valid.2,
+      Array.getElem?_eq_getElem valid.2]
+  refine ⟨⟨valid.1,?_⟩,?_⟩
+  · rw [gen.values,Array.size_push]; exact Nat.lt_succ_of_lt valid.2
+  · simp only [«Func::value_type»,«$block_Func::value_type_0»,kept]
+
 structure Made (start : SessionBuilder) (n : Nat) (ty : UInt32) (answer : Value × SessionBuilder) : Prop where
   remains : RoomFor answer.2 n
   ssa : answer.2.raw.ssa = start.raw.ssa
+  prior : RetainsValues start.raw.f answer.2.raw.f
   slots : answer.2.raw.f.slots = start.raw.f.slots
   names : answer.2.raw.var_types = start.raw.var_types
   position : answer.2.raw.position = start.raw.position
@@ -183,7 +205,8 @@ theorem constant_row (b : SessionBuilder) (n : Nat) (cat ty : UInt32)
     refine ⟨saved.preserves.ready,saved.preserves.writable,?_,?_,?_,?_,?_⟩ <;> dsimp only
     · rw [pos,len]; exact inside
     all_goals omega
-  exact ⟨saved,sufficient,saved.preserves.ssa,emitted_slots b.raw _ _ _,emitted_names b.raw _ _ _,pos,saved.valid,saved.kind,rfl⟩
+  exact ⟨saved,sufficient,saved.preserves.ssa,generated_values saved,
+    emitted_slots b.raw _ _ _,emitted_names b.raw _ _ _,pos,saved.valid,saved.kind,rfl⟩
 
 theorem constant_run (s : Seeds) (b : SessionBuilder) (n : Nat) (cat ty : UInt32)
     (room : RoomFor b (n+1)) (straight : Straight (row cat 0 ty)) :
@@ -302,7 +325,8 @@ theorem concat_zero (s : Seeds) (b : SessionBuilder) (lo hi : Value) (n : Nat)
     (id := (joinedZero b lo hi).1) room saved
   obtain ⟨q,run⟩ := single_exact b.raw cap.writable cap.ready small _ straight ty_i128.code
     #[lo.id,hi.id] (by change 2 < 2^64; decide) (by simp [low,high]) s.emit
-  refine ⟨⟨next,saved.preserves.ssa,emitted_slots b.raw _ _ _,emitted_names b.raw _ _ _,saved.preserves.position,
+  refine ⟨⟨next,saved.preserves.ssa,generated_values saved,
+    emitted_slots b.raw _ _ _,emitted_names b.raw _ _ _,saved.preserves.position,
     saved.valid,saved.kind,rfl⟩,q+7,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+7 := ⟨k-7,by omega⟩
@@ -368,7 +392,8 @@ theorem wide_zero (s : Seeds) (b : SessionBuilder) (n : Nat) (room : RoomFor b (
   have hiCtx := second.helpers.trans first.helpers
   have outCtx := last.helpers.trans hiCtx
   refine ⟨out,⟨last.remains,last.ssa.trans (second.ssa.trans first.ssa),
-    last.slots.trans (second.slots.trans first.slots),last.names.trans (second.names.trans first.names),last.position.trans (second.position.trans first.position),
+    first.prior.chain (second.prior.chain last.prior),last.slots.trans (second.slots.trans first.slots),
+    last.names.trans (second.names.trans first.names),last.position.trans (second.position.trans first.position),
     last.valid,last.typed,outCtx⟩,?_⟩
   exact wide_steps s b lo hi out first.helpers hiCtx outCtx (integer_zero s b (n+2) room)
     (integer_zero s lo.2 (n+1) first.remains) concat
@@ -471,9 +496,29 @@ structure RegisterStep (s : Seeds) (b next : SessionBuilder) (lane : UInt64) (n 
   fresh : (nextVar b.raw).toNat = b.raw.var_types.size
   pos : next.raw.position = b.raw.position
   names : next.raw.var_types = b.raw.var_types.push (lane_type lane).code
+  prior : RetainsValues b.raw.f next.raw.f
   slots : next.raw.f.slots = b.raw.f.slots
   bound : ∃ v, Live next.raw v ∧ (lane_type lane).code ≠ invalid ∧
     Defined b.raw.ssa next.raw.ssa (nextVar b.raw) b.raw.position v
+
+theorem RegisterStep.preserve {s : Seeds} {b next : SessionBuilder} {lane : UInt64} {n : Nat}
+    (step : RegisterStep s b next lane n) {var id : UInt32}
+    (name : LocalName b.raw var id) (live : Live b.raw id) :
+    LocalName next.raw var id ∧ Live next.raw id := by
+  obtain ⟨ty,atVar,typed⟩ := name.declared
+  have inside := (Array.getElem?_eq_some_iff.mp atVar).choose
+  have distinct : var ≠ nextVar b.raw := by
+    intro eq
+    rw [eq,widen,step.fresh] at inside
+    omega
+  obtain ⟨_,_,_,stored⟩ := step.bound
+  obtain ⟨valid,same⟩ := step.prior id live.valid
+  refine ⟨⟨step.ready.rows.ready,step.ready.rows.writable,step.ready.idle,step.ready.stack,
+    ⟨ty,?_,typed⟩,?_,name.live⟩,valid,?_⟩
+  · rw [step.names,Array.getElem?_push_lt inside,← Array.getElem?_eq_getElem inside,atVar]
+  · rw [step.pos,stored.keeps var b.raw.position (Or.inl distinct)
+      (by rw [name.read]; exact name.live),name.read]
+  · rw [same]; exact live.type
 
 theorem initialize_register (s : Seeds) (b : SessionBuilder) (lane : UInt64) (n : Nat)
     (room : RegisterRoom b (n+1)) : ∃ next, RegisterStep s b next lane n := by
@@ -512,7 +557,7 @@ theorem initialize_register (s : Seeds) (b : SessionBuilder) (lane : UInt64) (n 
     change «Func::value_type» mid.2.raw.f mid.1.id ≠ invalid
     rw [ok.typed]
     exact ty⟩
-  refine ⟨next,⟨?_,ok.helpers,step,fresh,pos,names,ok.slots,mid.1.id,live,ty,saved⟩⟩
+  refine ⟨next,⟨?_,ok.helpers,step,fresh,pos,names,ok.prior,ok.slots,mid.1.id,live,ty,saved⟩⟩
   have w := ok.remains.writable
   obtain ⟨ready,_,inside,insts,vals,args,results⟩ := ok.remains
   refine ⟨⟨ready,⟨w.position,w.openBlock,w.fits⟩,inside,insts,vals,args,results⟩,
