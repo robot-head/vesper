@@ -340,6 +340,16 @@ resumes, edits of the log file (torn tails, damaged frames and headers) and
 headers with exhausted generation or LSN counters on both and requires equal
 results, counters, scans and file bytes.
 
+`packages/vesper-quarry-pool` (`@vesper/quarry-pool`) holds the slotted page
+(`SlottedPage` with `insert_record`, `update_record`, `read_record`,
+`set_page_lsn`) and the buffer pool (`BufferPool` with `install`, `evict`,
+shared and exclusive pins, and `insert`/`update` through an exclusive pin).
+The owner id is passed in by the caller and the view functions return copies
+of the page. `tests/vesper_pool.rs` runs generated scripts of page edits, pins
+and releases over two pools, with every pin-limit, full-page, checksum and
+residency failure reachable, and requires equal results, page headers, CRCs
+and pool counters.
+
 ### Protocol
 
 - **Steal / no-force.** Changes go to an exclusive pin's staged page; the
