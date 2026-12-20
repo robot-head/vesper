@@ -15,6 +15,16 @@ use crate::port::vesper::{
 
 pub use crate::checkpoint::vesper::{BundleLimits, bundle_limits};
 
+pub(super) fn lineage_error(obligation_id: ObligationId, code: u32) -> ReplayError {
+    const UNKNOWN: u32 = 1;
+    const EVICTED: u32 = 2;
+    match code {
+        UNKNOWN => ReplayError::Lineage(LineageError::UnknownObligation { obligation_id }),
+        EVICTED => ReplayError::Lineage(LineageError::CreationEvicted { obligation_id }),
+        _ => ReplayError::Bundle(BundleError::LimitExceeded("scratch")),
+    }
+}
+
 /// Restore before reporting a history gap. Redacted snapshots must never
 /// reach the callback, even when the following records were also evicted.
 fn begin<R: Replayer>(
@@ -280,14 +290,8 @@ impl ReplaySession {
         obligation_id: ObligationId,
         scratch: &mut [u8],
     ) -> Result<usize, ReplayError> {
-        const UNKNOWN: u32 = 1;
-        const EVICTED: u32 = 2;
         let wire = chrono_replay_lineage(&self.native, obligation_id, scratch.len() as u64)
-            .map_err(|code| match code {
-                UNKNOWN => ReplayError::Lineage(LineageError::UnknownObligation { obligation_id }),
-                EVICTED => ReplayError::Lineage(LineageError::CreationEvicted { obligation_id }),
-                _ => ReplayError::Bundle(BundleError::LimitExceeded("scratch")),
-            })?;
+            .map_err(|code| lineage_error(obligation_id, code))?;
         scratch[..wire.len()].copy_from_slice(&wire);
         Ok(wire.len() / OBLIGATION_HOP_BYTES)
     }

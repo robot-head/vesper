@@ -511,6 +511,22 @@ impl Abi for vesper__chrono_2bundle__ring__SnapshotSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono_2bundle__wire__ObligationHopWire { pub lamport_seq: u64, pub fiber_id: u64, pub source_span_id: u32, pub hop_kind_tag: u8 }
+
+impl Abi for vesper__chrono_2bundle__wire__ObligationHopWire {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.lamport_seq, &mut out[0..]);
+        Abi::put(&self.fiber_id, &mut out[1..]);
+        Abi::put(&self.source_span_id, &mut out[2..]);
+        Abi::put(&self.hop_kind_tag, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono_2bundle__wire__ObligationHopWire { lamport_seq: Abi::get(&words[0..]), fiber_id: Abi::get(&words[1..]), source_span_id: Abi::get(&words[2..]), hop_kind_tag: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__chrono_2bundle__wire__TraceCursor { pub epoch_id: u32, pub lamport_seq: u64 }
 
 impl Abi for vesper__chrono_2bundle__wire__TraceCursor {
@@ -2444,6 +2460,7 @@ const _: () = assert!(<vesper__chrono_2bundle__redact__SecretSpan as Abi>::WORDS
 const _: () = assert!(<vesper__chrono_2bundle__ring__RecorderConfig as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__chrono_2bundle__ring__Slot as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono_2bundle__ring__SnapshotSlot as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono_2bundle__wire__ObligationHopWire as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__chrono_2bundle__wire__TraceCursor as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono__checkpoint__CheckpointFault as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__chrono__checkpoint__CheckpointLimits as Abi>::WORDS == 4);
@@ -2522,9 +2539,12 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_redact_field(policy: *mut u64, field: *mut u64) -> i64;
     fn vesper_chrono_chrono_redact_region(policy: *mut u64, region: *mut u64) -> i64;
     fn vesper_chrono_chrono_redact_value(policy: *mut u64, value: *mut u64) -> i64;
+    fn vesper_chrono_chrono_replay_ancestry(result: *mut u64, first: i64, parents: *mut u64, truncated: *mut u64, id: i64, ids: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_batch(session: *mut u64, start: i64, last: i64, payload: *mut u64) -> i64;
+    fn vesper_chrono_chrono_replay_chain(result: *mut u64, first: i64, count: i64, truncated: *mut u64, id: i64) -> i64;
     fn vesper_chrono_chrono_replay_cursor(result: *mut u64, session: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_cursor_at(result: *mut u64, timeline: *mut u64, seq: i64) -> i64;
+    fn vesper_chrono_chrono_replay_encode_hops(hops: *mut u64, remaining: i64, scratch: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_first(session: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_lineage(session: *mut u64, id: i64, capacity: i64, fail: *mut u64) -> i64;
     fn vesper_chrono_chrono_replay_open(result: *mut u64, bytes: *mut u64, key: *mut u64, limits: *mut u64, index_detail: *mut u64, fail: *mut u64) -> i64;
@@ -2912,6 +2932,16 @@ pub fn chrono_redact_value(policy: &mut vesper__chrono_2bundle__redact__Redactio
     raw as u32
 }
 
+/// Calls `chrono_replay_ancestry` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_ancestry`).
+pub fn chrono_replay_ancestry(first: u64, parents: &[u64], truncated: &[u64], id: u64, ids: &mut Vec<u64>) -> Result<u64, u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_chrono_chrono_replay_ancestry` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(parents, |view_parents| vesper_port_abi::with_slice(truncated, |view_truncated| vesper_port_abi::with_seq_mut(RUNTIME, ids, |seq_ids| unsafe { vesper_chrono_chrono_replay_ancestry(result.as_mut_ptr(), first as i64, view_parents, view_truncated, id as i64, seq_ids) })));
+    <Result<u64, u32> as Abi>::get(&result[0..])
+}
+
 /// Calls `chrono_replay_batch` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_batch`).
 pub fn chrono_replay_batch(session: &vesper__chrono__replay__ReplaySession, start: u64, last: u64, payload: &mut Vec<u8>) -> Vec<ReplayEvent> {
     let mut arg_session = session.words;
@@ -2920,6 +2950,16 @@ pub fn chrono_replay_batch(session: &vesper__chrono__replay__ReplaySession, star
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq_mut(RUNTIME, payload, |seq_payload| unsafe { vesper_chrono_chrono_replay_batch(arg_session.as_mut_ptr(), start as i64, last as i64, seq_payload) });
     unsafe { vesper_port_abi::seq_take::<ReplayEvent>(RUNTIME, raw as u64) }
+}
+
+/// Calls `chrono_replay_chain` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_chain`).
+pub fn chrono_replay_chain(first: u64, count: u64, truncated: &[u64], id: u64) -> Result<u64, u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_chrono_chrono_replay_chain` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(truncated, |view_truncated| unsafe { vesper_chrono_chrono_replay_chain(result.as_mut_ptr(), first as i64, count as i64, view_truncated, id as i64) });
+    <Result<u64, u32> as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_replay_cursor` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_cursor`).
@@ -2942,6 +2982,15 @@ pub fn chrono_replay_cursor_at(timeline: &vesper__chrono__timeline__ChronoTimeli
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_replay_cursor_at(result.as_mut_ptr(), arg_timeline.as_mut_ptr(), seq as i64) };
     <vesper__chrono_2bundle__wire__TraceCursor as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_replay_encode_hops` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_encode_hops`).
+pub fn chrono_replay_encode_hops(hops: &[vesper__chrono_2bundle__wire__ObligationHopWire], remaining: u64, scratch: &mut [u8]) -> bool {
+    // SAFETY: `vesper_chrono_chrono_replay_encode_hops` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(hops, |view_hops| vesper_port_abi::with_slice_mut(scratch, |view_scratch| unsafe { vesper_chrono_chrono_replay_encode_hops(view_hops, remaining as i64, view_scratch) }));
+    raw != 0
 }
 
 /// Calls `chrono_replay_first` of the Vesper library `chrono` (`vesper_chrono_chrono_replay_first`).

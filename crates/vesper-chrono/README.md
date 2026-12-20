@@ -292,6 +292,12 @@ The host lends event payloads and image bytes to the caller's callbacks
 directly from the original bundle. The session exposes the full timeline
 and obligation ancestry and returns the original bundle on close.
 
+Replay lends the validated mint parents and sorted truncated IDs to Vesper.
+Lineage queries borrow the original hop slices. Provenance lists the oldest
+retained ancestor first and identifies an evicted ancestor when present.
+The wire encoder checks capacity for the entire chain before writing
+batches of up to 64 hops, leaving a short destination untouched.
+
 `replay::vesper::ReplaySession::open_bundle` authenticates the recording,
 builds the timeline and indexes obligation chains in Vesper. Pass the
 sealed bytes, the 32-byte bundle key and `replay::vesper::bundle_limits()`

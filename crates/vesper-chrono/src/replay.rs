@@ -9,6 +9,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod ancestry;
 #[cfg(all(test, vesper_port))]
 mod differential;
 #[cfg(vesper_port)]
@@ -20,9 +21,11 @@ use crate::lineage::{
 };
 use crate::ring::FlightEvent;
 use crate::timeline::{ChronoError, ChronoTimelineIndex, InOutWriteEvent, SnapshotEpoch};
+#[cfg(test)]
+use crate::wire::ObligationHopWire;
 use crate::wire::{
     ChronoLayouts, EFFECT_INOUT_WRITE, EFFECT_OBLIGATION, InoutWriteRecord, OBLIGATION_HOP_BYTES,
-    ObligationHopWire, ObligationRecord, TraceCursor,
+    ObligationRecord, TraceCursor,
 };
 
 static LEAKED_SESSIONS: AtomicU64 = AtomicU64::new(0);
@@ -110,6 +113,7 @@ pub struct ReplaySession {
     bundle: Bundle,
     timeline: ChronoTimelineIndex,
     lineage: ObligationLineage,
+    ancestry: ancestry::Index,
     cursor: TraceCursor,
     closed: bool,
 }
@@ -185,6 +189,7 @@ impl ReplaySession {
             planner,
             bundle,
             timeline,
+            ancestry: ancestry::Index::new(&lineage),
             lineage,
             cursor: TraceCursor {
                 epoch_id: 0,
@@ -268,18 +273,27 @@ impl ReplaySession {
         &self,
         obligation_id: ObligationId,
     ) -> Result<&[ObligationHop], ReplayError> {
-        Ok(self.lineage.chain(obligation_id)?)
+        self.ancestry.chain(&self.lineage, obligation_id)
     }
 
     /// Full provenance including ancestors.
     pub fn provenance(&self, obligation_id: ObligationId) -> Result<Provenance, ReplayError> {
-        Ok(self.lineage.provenance(obligation_id)?)
+        self.ancestry.provenance(&self.lineage, obligation_id)
     }
 
     /// The lineage in the design's `ObligationHop` wire form, written into a
     /// caller-provided scratch buffer (the `RegionSlice` of §31.2). Returns the
     /// number of hops written; a short buffer is an error, not a truncation.
     pub fn query_linear_lineage_into(
+        &self,
+        obligation_id: ObligationId,
+        scratch: &mut [u8],
+    ) -> Result<usize, ReplayError> {
+        ancestry::encode(self.query_linear_lineage(obligation_id)?, scratch)
+    }
+
+    #[cfg(test)]
+    fn encode_reference(
         &self,
         obligation_id: ObligationId,
         scratch: &mut [u8],
