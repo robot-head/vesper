@@ -6870,6 +6870,38 @@ fn park_probe(buffer: bool, scalar: bool, len: u64, local: u64, issue: u32) -> b
     source.id == x.id && (len == 0 || (b.raw.f.arg(8, 0) == x.id && b.raw.f.arg(9, 1) == dst))
 }
 
+fn spill_conversion_probe(inout b: SessionBuilder, optimize: bool) -> bool {
+    let word = ins_iconst(inout b, ty_i64(), -1);
+    let before = b.raw.f.insts.len();
+    let same = body_coerce(inout b, word, 0, optimize);
+    if same.id != word.id || b.raw.f.insts.len() != before { return false; }
+    let signed = body_coerce(inout b, word, KIND_WIDE_I128, optimize);
+    if b.raw.f.inst(b.raw.last).op != Cv::Sextend || b.raw.f.arg(b.raw.last, 0) != word.id
+        || b.raw.f.value_type(signed.id) != TyCode::I128 { return false; }
+    let unsigned = body_coerce(inout b, word, KIND_WIDE_U128, optimize);
+    if b.raw.f.inst(b.raw.last).op != Cv::Uextend || b.raw.f.arg(b.raw.last, 0) != word.id
+        || b.raw.f.value_type(unsigned.id) != TyCode::I128 { return false; }
+    let already = body_coerce(inout b, unsigned, KIND_WIDE_I128, optimize);
+    if already.id != unsigned.id || b.raw.f.insts.len() != before +% 2 { return false; }
+    let first = n32(b.raw.f.insts.len());
+    let byte = body_coerce(inout b, signed, 1, optimize);
+    if b.raw.f.inst(first).op != Cv::Ireduce || b.raw.f.arg(first, 0) != signed.id
+        || b.raw.f.value_type(byte.id) != TyCode::I64 { return false; }
+    if optimize {
+        if b.raw.f.inst(first +% 1).op != Cv::Ireduce || b.raw.f.inst(b.raw.last).op != Cv::Uextend { return false; }
+    } else if b.raw.f.inst(b.raw.last).op != BinImm::BandImm || b.raw.f.inst(b.raw.last).imm != 255 {
+        return false;
+    }
+    let narrow = body_coerce(inout b, word, 6, optimize);
+    if b.raw.f.value_type(narrow.id) != TyCode::I64 { return false; }
+    if optimize {
+        if b.raw.f.inst(b.raw.last).op != Cv::Sextend { return false; }
+    } else if b.raw.f.inst(b.raw.last).op != BinImm::SshrImm || b.raw.f.inst(b.raw.last).imm != 56 {
+        return false;
+    }
+    b.raw.ok()
+}
+
 fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     if !park_probe(false, true, 9, 1, 6) || !park_probe(true, true, 8, 0, 9)
         || !park_probe(true, false, 0, 0, 8) || !park_probe(true, false, 9, 0, 12)
@@ -7149,6 +7181,7 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
         || graph.snames.len() != 4 || graph.lookup(10) != 2 || at64(in local_names.as_slice(), 5) != 10
         || at32(in graph.locals.as_slice(), 5) != at32(in graph.locals.as_slice(), 3)
         || at32(in graph.addresses.as_slice(), 2) != wide_binding || !blocks.raw.ok() { return false; }
+    if !spill_conversion_probe(inout blocks, false) || !spill_conversion_probe(inout blocks, true) { return false; }
     blocks.raw.fail("rejected spill slot");
     let rejected_slot = create_stack_slot(inout blocks, WORD_BYTES, SLOT_ALIGN_SHIFT);
     if rejected_slot.id != invalid() || blocks.raw.f.slots.len() != 2 { return false; }
