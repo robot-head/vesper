@@ -43,6 +43,32 @@ const SF_HANDSHAKE_DONE: u64 = 10;
 const SF_NEW_CONNECTION_ID: u64 = 11;
 const SF_RETIRE_CONNECTION_ID: u64 = 12;
 const SF_NEW_TOKEN: u64 = 13;
+// The numbers of the golden's serialization of an error, a state, a refused configuration or parameter change
+// and a polled event; the replay in tests/goldens/warp-streams reads the same numbers.
+const SE_UNKNOWN_STREAM: u64 = 0;
+const SE_NOT_WRITABLE: u64 = 1;
+const SE_NOT_READABLE: u64 = 2;
+const SE_STREAM_LIMIT: u64 = 3;
+const SE_FINISHED: u64 = 4;
+const SE_RESET: u64 = 5;
+const SE_BAD_ERROR_CODE: u64 = 6;
+const SE_BAD_PRIORITY: u64 = 7;
+const STATE_NONE: u64 = 0;
+const CFG_EMPTY_BUFFERS: u64 = 0;
+const CFG_CRYPTO_BUFFER_TOO_SMALL: u64 = 1;
+const CFG_LIMITS_OUT_OF_RANGE: u64 = 2;
+const CFG_TOO_MANY_STREAMS: u64 = 3;
+const CFG_TOO_FEW_TRACKED_FRAMES: u64 = 4;
+const PARAMS_REDUCED: u64 = 0;
+const PARAMS_LIMITS_OUT_OF_RANGE: u64 = 1;
+const PARAMS_STREAMS_OPEN: u64 = 2;
+const EVENT_NONE: u64 = 0;
+const EVENT_OPENED: u64 = 1;
+const EVENT_READABLE: u64 = 2;
+const EVENT_WRITABLE: u64 = 3;
+const EVENT_RESET: u64 = 4;
+const EVENT_STOP_SENDING: u64 = 5;
+const EVENT_FINISHED: u64 = 6;
 
 struct Rng(u64);
 
@@ -117,17 +143,17 @@ fn tokens(ts: &[Tok]) -> String {
 
 fn stream_error(e: StreamError) -> Vec<Tok> {
     let (tag, a, c) = match e {
-        StreamError::UnknownStream(id) => (0, id, 0),
-        StreamError::NotWritable(id) => (1, id, 0),
-        StreamError::NotReadable(id) => (2, id, 0),
-        StreamError::StreamLimit { uni } => (3, u64::from(uni), 0),
-        StreamError::Finished(id) => (4, id, 0),
+        StreamError::UnknownStream(id) => (SE_UNKNOWN_STREAM, id, 0),
+        StreamError::NotWritable(id) => (SE_NOT_WRITABLE, id, 0),
+        StreamError::NotReadable(id) => (SE_NOT_READABLE, id, 0),
+        StreamError::StreamLimit { uni } => (SE_STREAM_LIMIT, u64::from(uni), 0),
+        StreamError::Finished(id) => (SE_FINISHED, id, 0),
         StreamError::Reset {
             stream_id,
             error_code,
-        } => (5, stream_id, error_code),
-        StreamError::BadErrorCode => (6, 0, 0),
-        StreamError::BadPriority(u) => (7, u64::from(u), 0),
+        } => (SE_RESET, stream_id, error_code),
+        StreamError::BadErrorCode => (SE_BAD_ERROR_CODE, 0, 0),
+        StreamError::BadPriority(u) => (SE_BAD_PRIORITY, u64::from(u), 0),
     };
     vec![n(tag), n(a), n(c)]
 }
@@ -197,20 +223,20 @@ fn config_words(c: &StreamConfig) -> Vec<u64> {
 
 fn params_error(e: &str) -> u64 {
     match e {
-        "the server reduced a remembered transport parameter" => 0,
-        "peer stream limits out of range" => 1,
-        "peer transport parameters after streams were opened" => 2,
+        "the server reduced a remembered transport parameter" => PARAMS_REDUCED,
+        "peer stream limits out of range" => PARAMS_LIMITS_OUT_OF_RANGE,
+        "peer transport parameters after streams were opened" => PARAMS_STREAMS_OPEN,
         other => panic!("unknown parameter error {other}"),
     }
 }
 
 fn config_error(e: &str) -> u64 {
     match e {
-        "stream buffers must be non-empty" => 0,
-        "crypto_buffer must be at least 4096 bytes (RFC 9000 §7.5)" => 1,
-        "stream limits out of range" => 2,
-        "at most 65536 concurrent streams per direction" => 3,
-        "tracked_frames must hold at least one packet's frames" => 4,
+        "stream buffers must be non-empty" => CFG_EMPTY_BUFFERS,
+        "crypto_buffer must be at least 4096 bytes (RFC 9000 §7.5)" => CFG_CRYPTO_BUFFER_TOO_SMALL,
+        "stream limits out of range" => CFG_LIMITS_OUT_OF_RANGE,
+        "at most 65536 concurrent streams per direction" => CFG_TOO_MANY_STREAMS,
+        "tracked_frames must hold at least one packet's frames" => CFG_TOO_FEW_TRACKED_FRAMES,
         other => panic!("unknown configuration error {other}"),
     }
 }
@@ -326,13 +352,13 @@ impl Rec {
             "send_state",
             &[n(id)],
             true,
-            &[n(send.map_or(0, |s| s as u64 + 1))],
+            &[n(send.map_or(STATE_NONE, |s| STATE_NONE + 1 + s as u64))],
         );
         self.row(
             "recv_state",
             &[n(id)],
             true,
-            &[n(recv.map_or(0, |s| s as u64 + 1))],
+            &[n(recv.map_or(STATE_NONE, |s| STATE_NONE + 1 + s as u64))],
         );
     }
 
@@ -597,19 +623,19 @@ impl Rec {
     fn poll_event(&mut self) {
         let ev = self.set().poll_event();
         let (kind, a, c) = match ev {
-            None => (0, 0, 0),
-            Some(StreamEvent::Opened(id)) => (1, id, 0),
-            Some(StreamEvent::Readable(id)) => (2, id, 0),
-            Some(StreamEvent::Writable(id)) => (3, id, 0),
+            None => (EVENT_NONE, 0, 0),
+            Some(StreamEvent::Opened(id)) => (EVENT_OPENED, id, 0),
+            Some(StreamEvent::Readable(id)) => (EVENT_READABLE, id, 0),
+            Some(StreamEvent::Writable(id)) => (EVENT_WRITABLE, id, 0),
             Some(StreamEvent::Reset {
                 stream_id,
                 error_code,
-            }) => (4, stream_id, error_code),
+            }) => (EVENT_RESET, stream_id, error_code),
             Some(StreamEvent::StopSending {
                 stream_id,
                 error_code,
-            }) => (5, stream_id, error_code),
-            Some(StreamEvent::Finished(id)) => (6, id, 0),
+            }) => (EVENT_STOP_SENDING, stream_id, error_code),
+            Some(StreamEvent::Finished(id)) => (EVENT_FINISHED, id, 0),
         };
         self.row("poll_event", &[], true, &[n(kind), n(a), n(c)]);
     }
