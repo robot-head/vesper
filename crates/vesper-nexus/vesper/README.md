@@ -182,17 +182,14 @@ The native reader applies these limits independently.
 | Input or operation | Limit |
 | --- | ---: |
 | Source including identifiers | 1 MiB |
-| Tokens | 131,072 |
-| Packages | 4,096 |
-| Scopes and file-level aliases combined | 4,096 |
-| Source members | 4,096 |
-| Distinct stored declarations after expansion | 4,096 |
-| Members per expanded world | 4,096 |
+| Tokens including copies for renamed types | 1,048,576 |
 | Member references across all expanded scopes | 1,048,576 |
 | Parsed or generated type depth | 100 |
 | Generated output per language | 8 MiB |
 
-It reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
+Each source token consumes at least one byte. Tables for packages, scopes, aliases and declarations grow as the reader consumes tokens. Each declaration stored during world expansion contributes at least one member reference. Unselected worlds containing the same single unmodified include share a range of references when no types are hidden by feature gates. The selected world retains its own range for binding names.
+
+The reader reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
 
 An empty selector passed to `wit_bindings` or `wit_diagnostic` requests the package's only world. Use `wit_bindings_for` and `wit_diagnostic_for` for an explicit selector. These entry points reject an empty selector after validating the source package.
 
