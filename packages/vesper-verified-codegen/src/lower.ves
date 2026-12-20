@@ -438,6 +438,7 @@ pub struct Lw {
     sw: ChunkSeq[SWord],
     paths: ChunkSeq[u32],
     layout_work: ChunkSeq[ChunkSeq[LField]],
+    block_work: ChunkSeq[u64],
     // type id -> shape (a << 20 | n) + 1, or 0
     shapes: ChunkSeq[u64],
     // tuple element symbols "0", "1", ...
@@ -626,6 +627,7 @@ pub fn decode(
         sw: ChunkSeq::new[SWord](),
         paths: ChunkSeq::new[u32](),
         layout_work: ChunkSeq::new[ChunkSeq[LField]](),
+        block_work: ChunkSeq::new[u64](),
         shapes: ChunkSeq::new[u64](),
         digits: ChunkSeq::new[u32](),
         regions_active: false,
@@ -4842,7 +4844,7 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             }
         }
     }
-    let reached = reached_blocks(in lw, f);
+    let reached = reached_blocks(in lw.p, inout lw.block_work, f);
     for k in 0..f.bc {
         fl.block = k;
         if k > 0 {
@@ -5026,10 +5028,10 @@ fn visit_block(inout reached: ChunkSeq[bool], inout work: ChunkSeq[u64], target:
     }
 }
 
-fn reached_blocks(in lw: Lw, f: Fn) -> ChunkSeq[bool] {
+fn reached_blocks(in p: Program, inout work: ChunkSeq[u64], f: Fn) -> ChunkSeq[bool] {
     let mut reached = ChunkSeq::new[bool]();
     reached.resize(f.bc, false);
-    let mut work = ChunkSeq::new[u64]();
+    work.clear();
     visit_block(inout reached, inout work, 0);
     // A break or return can leave a chain of dead blocks ending in a loop
     // backedge. Do not feed that edge into the certificate's range join.
@@ -5038,19 +5040,23 @@ fn reached_blocks(in lw: Lw, f: Fn) -> ChunkSeq[bool] {
             Option::Some(block) => block,
             Option::None => break,
         };
-        let b = lw.p.block(add(f.b0, k));
+        let b = p.block(add(f.b0, k));
         let t = b.term;
         if t == Term::Jump {
-            visit_block(inout reached, inout work, lw.op(b.ta));
+            let target = u64_at(in p.ops, b.ta);
+            visit_block(inout reached, inout work, target);
         } else if t == Term::Branch {
-            visit_block(inout reached, inout work, lw.op(inc(b.ta)));
-            visit_block(inout reached, inout work, lw.op(add(b.ta, 2)));
+            let target = u64_at(in p.ops, inc(b.ta));
+            visit_block(inout reached, inout work, target);
+            let alternate = u64_at(in p.ops, add(b.ta, 2));
+            visit_block(inout reached, inout work, alternate);
         } else if t == Term::Match {
-            let n = lw.op(inc(b.ta));
+            let n = u64_at(in p.ops, inc(b.ta));
             let mut at = add(b.ta, 2);
             for i in 0..n {
-                at = pattern_end(in lw.p.ops, at, 0);
-                visit_block(inout reached, inout work, lw.op(at));
+                at = pattern_end(in p.ops, at, 0);
+                let target = u64_at(in p.ops, at);
+                visit_block(inout reached, inout work, target);
                 at = inc(at);
             }
         }
