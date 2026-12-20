@@ -110,7 +110,7 @@ The host publishes that count and the new record after Quarry commits,
 before it attempts the checkpoint. A checkpoint error can therefore
 follow a durable commit. The host retains the database handles and I/O.
 
-With `vesper-quarry-outputs`, Vesper reconstructs each epoch from the
+Vesper reconstructs each epoch from the
 scanned records. It reads declarations before output rows, checks row
 widths in scan order and consolidates weights in unsigned epoch order.
 The last declaration for each epoch determines its width. Empty epochs
