@@ -685,6 +685,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_attr(result: *mut u64, config: i64, leader: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_delta(enabled_before: i64, running_before: i64, before: *mut u64, enabled_after: i64, running_after: i64, after: *mut u64, delta: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_pair_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, start_enabled: i64, start_running: i64, cycles: i64, instructions: i64, enabled: i64, running: i64) -> i64;
     fn vesper_bench_pmu_pmu_parse_event(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
@@ -853,6 +854,16 @@ pub fn pmu_group_delta(enabled_before: u64, running_before: u64, before: &[u64],
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(before, |view_before| vesper_port_abi::with_slice(after, |view_after| vesper_port_abi::with_slice_mut(delta, |view_delta| unsafe { vesper_bench_pmu_pmu_group_delta(enabled_before as i64, running_before as i64, view_before, enabled_after as i64, running_after as i64, view_after, view_delta) })));
     raw as u32
+}
+
+/// Calls `pmu_pair_delta` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_pair_delta`).
+pub fn pmu_pair_delta(start_cycles: u64, start_instructions: u64, start_enabled: u64, start_running: u64, cycles: u64, instructions: u64, enabled: u64, running: u64) -> repr::WindowDelta {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_bench_pmu_pmu_pair_delta` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_pair_delta(result.as_mut_ptr(), start_cycles as i64, start_instructions as i64, start_enabled as i64, start_running as i64, cycles as i64, instructions as i64, enabled as i64, running as i64) };
+    vesper_port_abi::mirror_from_words::<repr::WindowDelta>(&result[0..])
 }
 
 /// Calls `pmu_parse_event` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_parse_event`).
