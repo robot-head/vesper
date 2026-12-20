@@ -1,7 +1,7 @@
 //! The Rust reference of Tier 0, built only without `cfg(vesper_port)` (the
-//! frozen seed package `vesper-highlight-seed`, the oracle of the Chroma wasm
-//! qualification): lossless CST classification of arbitrary or incomplete
-//! snippets.
+//! frozen seed package `vesper-highlight-seed`, the Rust reference that the
+//! records of tests/wasm-probes/chroma-guest were recorded from): lossless
+//! CST classification of arbitrary or incomplete snippets.
 //!
 //! The classifier walks the leaf tokens of the `vesper-syntax` rowan CST (the
 //! batch parser recovers from errors and keeps every byte) and assigns each
