@@ -432,6 +432,8 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
+        "packages/vesper-egraph/proofs/ArenaFrameReservation.lean",
+        "packages/vesper-egraph/proofs/ArenaFrameSpills.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -485,6 +487,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalOccurrences.lean",
         "packages/vesper-check-diagnostics/ModalMentions.lean",
         "packages/vesper-check-diagnostics/ModalGraphRun.lean",
+        "packages/vesper-check-diagnostics/ModalNominal.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -875,6 +878,40 @@ _FIELD_TESTS = """test {
         graph_probe(5, 99, 99) == (INVALID_FLOOR | MODE_PINNED_BIT | MODE_CONTENDED_BIT)
     }
 
+    fn probe_spelling(name: u32) -> String {
+        let mut text = String::new();
+        if name == 2 { text.push_str(in "RegionSeq"); }
+        if name == 3 { text.push_str(in "u128"); }
+        if name == 4 { text.push_str(in "String"); }
+        if name == 5 { text.push_str(in "Opaque"); }
+        text
+    }
+
+    fn nominal_probe(name: u32, populated: bool) -> u64 {
+        let mut adts = ChunkSeq::new[AdtNode]();
+        let mut aliases = ChunkSeq::new[TypeAliasNode]();
+        let mut graph = ChunkSeq::new[u64]();
+        adts.push(AdtNode { name: 10, mode: 0, generics: 0, variants: 0, is_enum: false, tiled: false, tile_width: 0, wire: false, start: 0, end: 0 });
+        aliases.push(TypeAliasNode { name: 10, params: 0, ty: 0, start: 0, end: 0 });
+        aliases.push(TypeAliasNode { name: 11, params: 0, ty: 0, start: 0, end: 0 });
+        if populated {
+            graph.push(MODE_LIFO_BIT);
+            graph.push(MODE_PINNED_BIT);
+            graph.push(MODE_CONTENDED_BIT);
+        }
+        nominal(in adts, in aliases, 99, 1, in probe_spelling, in graph, name)
+    }
+
+    fn test_method_region_sequence() -> bool { nominal_probe(2, false) == (EXTERNAL | MODE_PINNED_BIT) }
+    fn test_method_builtin_class() -> bool {
+        nominal_probe(3, false) == 0 && nominal_probe(4, false) == OWNED && nominal_probe(5, false) == EXTERNAL
+    }
+    fn test_method_nominal_special() -> bool { nominal_probe(99, false) == EXTERNAL && nominal_probe(1, false) == OWNED }
+    fn test_method_nominal_rows() -> bool {
+        nominal_probe(10, true) == MODE_LIFO_BIT && nominal_probe(11, true) == MODE_CONTENDED_BIT
+    }
+    fn test_method_nominal_short_graph() -> bool { nominal_probe(11, false) == 0 }
+
     fn test_method_field_unknown_expression() -> bool {
         let exprs = ChunkSeq::new[ExprNode]();
         receiver_expr(in exprs, 0).kind == 0
@@ -889,6 +926,11 @@ _METHOD_TESTS = [
     "test_method_field_after_end",
     "test_method_field_wrong_owner",
     "test_method_field_unknown_expression",
+    "test_method_region_sequence",
+    "test_method_builtin_class",
+    "test_method_nominal_special",
+    "test_method_nominal_rows",
+    "test_method_nominal_short_graph",
     "test_method_graph_tuple",
     "test_method_graph_alias",
     "test_method_graph_parameter",
@@ -1290,6 +1332,46 @@ def _graph_input(ctx, root, ast):
     body = body.replace("annotation(in a,", "apply_bits(in marks,")
     return "\n".join([tags[0], layout, body])
 
+_MODAL_NAMES = "packages/vesper-check-data/src/names.ves"
+_MODAL_COLLECT = "packages/vesper-check-collect/src/lib.ves"
+_MODAL_REGION_NAMES = [
+    "REGION_BOX_NAME", "REGION_REF_NAME", "REGION_SLICE_NAME", "REGION_SEQ_NAME",
+    "SLOT_ARENA_NAME", "NODE_ID_NAME", "WATERMARK_NAME",
+]
+
+def _nominal_input(ctx, root):
+    graph = ctx.std.fs.read_to_string(root + "/" + _MODAL_GRAPH)
+    names = ctx.std.fs.read_to_string(root + "/" + _MODAL_NAMES)
+    collect = ctx.std.fs.read_to_string(root + "/" + _MODAL_COLLECT)
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
+    parts = []
+    for path, labels in [
+        (_MODAL_NAMES, _MODAL_REGION_NAMES),
+        (_MODAL_AXES, ["BOX_NAME", "OPTION_NAME", "STRING_NAME", "SEQUENCE_NAME"]),
+        (_CHECK_TYPES_SOURCE, ["RESULT_NAME"]),
+    ]:
+        lines = ctx.std.fs.read_to_string(root + "/" + path).splitlines()
+        for label in labels:
+            matches = [line for line in lines if line.startswith("pub const " + label + ": Str = ")]
+            _require(len(matches) == 1 and matches[0].endswith(";"), "Missing nominal type name " + label)
+            parts.append(matches[0])
+    parts.extend([
+        _checker_piece(names, "pub fn region_storage_name(", "const REGION_USED_INDEX:"),
+        _checker_piece(collect, "pub fn is_scalar_text(", "// Bits of a vector element"),
+        _checker_piece(util, "pub fn u64_at(", "pub fn u8_at("),
+        "fn apply_name(in f: fn(u32) -> String, id: u32) -> String { f(id) }",
+    ])
+    body = _checker_piece(graph, "pub fn nominal(", "pub fn facts(")
+    args = "in adts: ChunkSeq[AdtNode], in aliases: ChunkSeq[TypeAliasNode], missing: u32, capsule: u32, in spell: fn(u32) -> String,"
+    body = _arena_bind(body, "in a: Ast,", args)
+    body = _arena_bind(body, "none()", "missing")
+    body = _arena_bind(body, "symbol(in a, CAPSULE)", "capsule")
+    body = _arena_bind(body, "in a.adts.items, in a.type_aliases.items,", "in adts, in aliases,")
+    # The lean extractor represents both String and its whole Str view as String.
+    spelling = "let text = name_text(in a, name);\n    let n = text.as_str();"
+    parts.append(_arena_bind(body, spelling, "let n = apply_name(in spell, name);"))
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -1328,6 +1410,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_typed_input(ctx, root))
     parts.append(_occurs_input(ctx, root, ast))
     parts.append(_graph_input(ctx, root, ast))
+    parts.append(_nominal_input(ctx, root))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -2727,11 +2810,15 @@ def _slice_module(report, generated):
     names.extend(_SCOPE_EDGES.keys())
     names.extend(_MENTION_EDGES.keys())
     names.extend(_FACT_EDGES.keys())
+    names.extend(_STRING_OMITTED)
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
-    fuel = [owner + ": fuel" for owner in sorted(_PROJECTION_ENTRIES + _QUERY_ENTRIES + [_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
+    entries = _PROJECTION_ENTRIES + _QUERY_ENTRIES + _STRING_LOOPS + _RECEIVER_ENTRIES
+    entries.extend([_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ])
+    fuel = [owner + ": fuel" for owner in sorted(entries + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     fused = {name: _BASE_QUERY for name in _QUERY_EDGES if name.startswith(_BASE_BLOCK)}
+    fused.update(_STRING_FUSED)
     proof = _proof_report(report, generated, sorted(names), fuel, fused)
     receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
                             _receiver_signature, _RECEIVER_BINDINGS, recursive = True)
@@ -3416,6 +3503,7 @@ _STRING_COUNT = "Str::char_count"
 _OWNED_COUNT = "String::char_count"
 _FROM_UTF8 = "String::from_utf8"
 _STRING_LOOPS = [_STRING_COUNT, _OWNED_COUNT, _FROM_UTF8]
+_STRING_FUSED = {"$block_" + _OWNED_COUNT + "_0": _OWNED_COUNT}
 _STRING_TOTAL = [
     owner + "::" + method for owner in ["Str", "String"]
     for method in ["char_at", "concat", "is_char_boundary", "next_char"]
@@ -7931,8 +8019,8 @@ _RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REG
 _RESUME_FUSED = {
     _resume_label("D0"): _RESUME_ENTRIES["D"],
     _resume_label("C0"): _RESUME_ENTRIES["C"],
-    "$block_" + _OWNED_COUNT + "_0": _OWNED_COUNT,
 }
+_RESUME_FUSED.update(_STRING_FUSED)
 _RESUME_FUSED.update({
     _resume_label(tag): _SESSION_ENTRIES[tag.rstrip(_DIGITS)]
     for tag in [
@@ -8516,7 +8604,16 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     let child = blocks.raw.position;
     if child == parent || blocks.raw.ssa.is_sealed(child)
         || blocks.raw.ssa.get_def(inherited.id, child) != invalid() { return false; }
+    let before_read = blocks.raw.f.slots.len();
+    prefix.spill(inout blocks, ty_i64(), 0);
     let pending = use_var(inout blocks, inherited);
+    let store = blocks.raw.last;
+    let pointer = var_at(in prefix.addresses, 0);
+    if !blocks.raw.ok() || blocks.raw.f.slots.len() != before_read +% 1
+        || blocks.raw.f.inst(store).cat != Cat::Store || blocks.raw.f.arg(store, 0) != pending.id
+        || pointer.id == invalid() || blocks.raw.f.arg(store, 1) != use_var(inout blocks, pointer).id {
+        return false;
+    }
     let waiting = blocks.raw.ssa.undef.try_get(w(child)).unwrap_or(no_list());
     if pending.id == invalid() || pending.id == original.id || waiting.ln != 1
         || u32_at(in blocks.raw.ssa.undef_pool, w(waiting.l0)) != inherited.id
@@ -8529,7 +8626,7 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
         || blocks.raw.f.resolve(pending.id) != original.id || !blocks.raw.ok() { return false; }
     blocks.raw.fail("rejected spill slot");
     let rejected_slot = create_stack_slot(inout blocks, WORD_BYTES, SLOT_ALIGN_SHIFT);
-    if rejected_slot.id != invalid() || blocks.raw.f.slots.len() != slots_before +% 1 { return false; }
+    if rejected_slot.id != invalid() || blocks.raw.f.slots.len() != before_read +% 1 { return false; }
     graph.pre_views.push(PREHEADER_NAMED | 10);
     for _ in 0..4 { graph.pre_views.push(0); }
     graph.pre_views.push(PREHEADER_NAMED | 42);
@@ -9375,8 +9472,20 @@ _FRAME_REPORT = "NativeFrames.lean-report"
 _FRAME_ENTRIES = {
     "X": "frame_layout", "A": "arm_layout", "M": "header_slots", "P": "prefix_of",
     "I": "immediate", "D": "adjust_after_probes",
+    "S": "allocate_spill", "V": "allocate_vector_spill",
 }
 _FRAME_REGIONS = [
+    ("S", "S1", [("S0", "S1"), ("S", "S0")]),
+    ("S1", "S1", [
+        ("S11", ""), ("S10", "S11"), ("S9", ""), ("S3", "S9 S10"), ("S4", ""),
+        ("S8", "S1"), ("S6", "S8"), ("S5", "S6"), ("S2", "S4 S5"), ("S1", "S2 S3"),
+    ]),
+    ("V", "V1", [("V0", "V1"), ("V", "V0")]),
+    ("V1", "V1", [
+        ("V14", ""), ("V13", "V14"), ("V12", ""), ("V3", "V12 V13"), ("V7", ""),
+        ("V11", "V1"), ("V9", "V11"), ("V8", "V9"), ("V6", "V7 V8"), ("V5", "V6"),
+        ("V4", "V6"), ("V2", "V4 V5"), ("V1", "V2 V3"),
+    ]),
     ("I", "I1", [("I0", "I1"), ("I", "I0")]),
     ("I1", "I1", [("I3", ""), ("I4", "I1"), ("I2", "I4"), ("I1", "I2 I3")]),
     ("D", "I", [
@@ -9538,6 +9647,67 @@ def _frame_width(source, constants):
         result.append("    if " + " || ".join(["op == " + tag for tag in tags]) + " { return " + value + "; }")
     _require(rows[-3].strip().startswith("_ => ") and rows[-3].strip().endswith(","), "Missing store width default")
     return "\n".join(result + ["    " + rows[-3].strip()[len("_ => "):-1], "}"])
+
+def _frame_reservations(scalar, arm, x86):
+    # Inputs at the allocation boundary are the actual table lengths, saved
+    # register byte counts and call flags. The location rewrite below the
+    # shifted save decision cannot change the selected areas or their sizes.
+    shifted = _resume_part(scalar, "    let mut local_frame = frame.outgoing;", "            if spills {")
+    rewrite = _resume_part(scalar, shifted, "    let callee_save_xmm_frame =")
+    for field in ["local_frame", "callee_save_frame", "stack_end", "frame.outgoing", "frame.size"]:
+        _require(field not in rewrite[len(shifted):], "Changed frame location rewrite " + field)
+    end = _resume_part(scalar, "    stack_end = callee_save_end(", "    for argument in register_arguments..arguments {")
+    size = _resume_part(scalar, "        frame_size: wrapping_u32(size),", "        saved_masks,")
+    x = [
+        _element_constant(scalar, "const SPILL_SLOT_BYTES"),
+        _element_constant(scalar, "const VECTOR_SLOT_BYTES"),
+        _resume_part(x86, "const DISP8_MIN_AS_DISP32:", "\n"),
+        _frame_function(x86, "fits_signed_byte"),
+        _frame_function(scalar, "callee_save_end"),
+        "struct XUse { local_frame: u64, frame_size: u32 }",
+        "pub fn x_use(in frame: FrameLayout, spills: u64, save_slots: u64, callee_gp_bytes: u64, callee_xmm_bytes: u64, has_calls: bool) -> Option[XUse] {",
+        _resume_part(scalar, "    let spill_base = frame.outgoing", "    let mut spill_ends ="),
+        _arena_bind(_resume_part(scalar, "    let mut stack_end = spill_base", "    let xmm_saves ="), "spill_ends.len()", "spills"),
+        shifted,
+        "        }",
+        "    }",
+        end,
+        "    Option::Some(XUse {",
+        size,
+        "        local_frame,",
+        "    })",
+        "}",
+    ]
+    a = [
+        _element_constant(arm, "const HOME_WORD_BYTES"),
+        _element_constant(arm, "const CALL_SAVE_REGISTERS"),
+        _frame_function(arm, "call_frame_bytes"),
+        "struct ArmUse { outgoing: u64, bytes: u64 }",
+        "pub fn arm_use(in frame: ArmLayout, outgoing_bytes: u64, frame_used: bool, homes: u32, home_candidates: u32, callee_slots: u64, darwin: bool, has_calls: bool) -> Option[ArmUse] {",
+        _resume_part(arm, "    let outgoing_bytes = align_up(outgoing_bytes,", "    let mut callee_mask ="),
+        _resume_part(arm, "    let callee_bytes = align_up(callee_slots", "    let callee = SavedRegisters"),
+        _resume_part(arm, "    let call_base = if frame_record", "    let link_slot ="),
+        _resume_part(arm, "    let frame_bytes = if has_calls", "        if callee_mask != 0 {"),
+        "        return Option::None;",
+        "    }",
+        "    Option::Some(ArmUse { outgoing: outgoing_bytes, bytes: frame_bytes })",
+        "}",
+        "pub fn arm_spills(frame_bytes: u64, spills: u64) -> u64 {",
+        _arena_bind(_resume_part(arm, "        let size = allocation_size(align_up(", "        let pages = size"), "spills.len()", "spills"),
+        "    size",
+        "}",
+    ]
+    _require("let adjusted = arithmetic_immediate(size).unwrap_or(0);" in arm and
+             "write_instruction(inout r#out, 0, stack_adjust(SUB_IMM, adjusted));" in arm,
+             "Changed Arm spill adjustment patch")
+    return "\n".join(x + a + [
+        _resume_part(arm, "const UNASSIGNED: u32 =", "\n"),
+        _resume_part(arm, "const SPILL_BASE: u32 =", "\n"),
+        _element_constant(arm, "const VECTOR_SPILL_CELLS"),
+        _frame_function(arm, "spill_offset"),
+        _frame_function(arm, "allocate_spill"),
+        _frame_function(arm, "allocate_vector_spill"),
+    ])
 
 def _frame_displacements(scalar, arm, x86):
     result = []
@@ -9711,6 +9881,17 @@ pub fn main() -> i32 {
         let past = Record { op: STACK_LOAD, left: 2, right: 9, extra: 64 };
         if local_displacement(in x, in wide, 32).unwrap_or(0) != 56 { return 14; }
         if let Option::Some(_) = local_displacement(in x, in past, 32) { return 15; }
+        let mut active = x;
+        active.used = true;
+        if let Option::Some(_) = x_use(in active, 1, 0, 0, 0, false) { return 20; }
+        if let Option::Some(simple) = x_use(in active, 0, 0, 0, 0, false) {
+            if simple.frame_size != 40 || simple.local_frame != 0 { return 21; }
+        } else { return 22; }
+        active.limit = 152;
+        active.outgoing = 16;
+        if let Option::Some(moved) = x_use(in active, 10, 1, 0, 0, true) {
+            if moved.frame_size != 152 || moved.local_frame != 32 { return 23; }
+        } else { return 24; }
     } else { return 3; }
     if let Option::Some(a) = arm_layout(in data, 4) {
         if a.size != 32 || !check_slots(in a.slots) { return 4; }
@@ -9718,6 +9899,13 @@ pub fn main() -> i32 {
         let past = Record { op: STACK_STORE_QWORD, left: 0, right: 2, extra: 9 };
         if arm_local(in a, in wide, 32) != 56 { return 16; }
         if let Option::Some(_) = arm_displacement(in a, in past) { return 17; }
+        if let Option::Some(caller) = arm_use(in a, 1, true, 0, 0, 1, true, true) {
+            if caller.bytes != 224 || caller.outgoing != 16 || arm_spills(caller.bytes, 1) != 240 { return 25; }
+        } else { return 26; }
+        if let Option::Some(leaf) = arm_use(in a, 0, false, 0, 1, 0, false, false) {
+            if leaf.bytes != 32 { return 27; }
+        } else { return 28; }
+        if let Option::Some(_) = arm_use(in a, MAX_FRAME_BYTES, true, 0, 0, 0, false, false) { return 29; }
     } else { return 5; }
     if let Option::Some(_) = frame_layout(in data, 4, 39) { return 6; }
     let mut bad = ChunkSeq::new[u64]();
@@ -9730,6 +9918,20 @@ pub fn main() -> i32 {
     let malformed = bad.as_slice();
     if let Option::Some(_) = frame_layout(in malformed, 1, 40) { return 7; }
     if let Option::Some(_) = arm_layout(in malformed, 1) { return 8; }
+    let mut cells = ChunkSeq::new[u64]();
+    let start = MAX_FRAME_BYTES -% 24;
+    let word = allocate_spill(inout cells, start, 1, 3).unwrap_or(UNASSIGNED);
+    if word != SPILL_BASE || spill_offset(start, word) != start { return 30; }
+    let pair = allocate_vector_spill(inout cells, start, 2, 5).unwrap_or(UNASSIGNED);
+    if pair != SPILL_BASE +% 1 || cells.len() != 3 || spill_offset(start, pair) != start +% 8 { return 31; }
+    if let Option::Some(_) = allocate_spill(inout cells, start, 2, 4) { return 32; }
+    if let Option::Some(_) = allocate_vector_spill(inout cells, start, 3, 6) { return 33; }
+    if allocate_spill(inout cells, start, 3, 7).unwrap_or(UNASSIGNED) != word { return 34; }
+    if allocate_vector_spill(inout cells, start, 5, 8).unwrap_or(UNASSIGNED) != pair { return 35; }
+    if cells.len() != 3 || arm_spills(start, cells.len()) != MAX_FRAME_BYTES { return 36; }
+    let mut single = ChunkSeq::new[u64]();
+    let _ = allocate_spill(inout single, MAX_FRAME_BYTES -% 8, 1, 2);
+    if let Option::Some(_) = allocate_vector_spill(inout single, MAX_FRAME_BYTES -% 8, 2, 3) { return 37; }
     if arm_adjust(4095) != 0xd13fffff || arm_adjust(4096) != 0xd14007ff
         || arm_adjust(4097) != 0xd1400bff { return 18; }
     let mut bytes = ChunkSeq::new[u8]();
@@ -9750,6 +9952,7 @@ def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
     util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
     source += "\n" + _frame_tail(cfg, machine, func, util)
     source += "\n" + _frame_displacements(scalar, arm, x86)
+    source += "\n" + _frame_reservations(scalar, arm, x86)
     ctx.std.fs.write(artifacts + "/" + _FRAME_SOURCE, source)
     ctx.std.fs.write(artifacts + "/" + _FRAME_CONTROL, source + _FRAME_MAIN)
     for flags in [[], ["--no-opt"]]:
@@ -12997,16 +13200,39 @@ _RESUME_DEPS = {
         _SESSION + "SpillRoom", _SESSION + "RowCost", _PLAN_EMISSION + "reserved_next",
         _TEMPORARY + "saved_stacks", _TEMPORARY + "writeTemp", _PLAN_EMISSION + "RegisterRoom",
     ],
-    _SESSION + "local_spill_sources": [
+    _SESSION + "spill_after_read": [
         _SESSION + "restore_room", _SESSION + "spill_store", _SESSION + "RowCost.chain",
-        _SESSION + "SpillFrame.sources", _SESSION + "read_sources", _SESSION + "written_sources",
+        _SESSION + "SpillFrame.sources", _SESSION + "written_sources",
         _SESSION + "SpillFrame.chain", _SESSION + "store_frame",
-        _SESSION + "cleared_slots", _SESSION + "written_slots", _PLAN_EMISSION + "ensured_slots",
+        _SESSION + "cleared_slots", _SESSION + "written_slots",
         _SESSION + "planned_slots", _TEMPORARY + "writeTemp",
-        _TEMPORARY + "use_local", _SESSION + "slot_input", _SESSION + "address_input",
+        _SESSION + "slot_input", _SESSION + "address_input",
         _SESSION + "zero_stores", _SESSION + "clear_input", _SESSION + "conversion_ready",
         _SESSION + "spill_published", _SESSION + "spill_conversion", _PLAN_EMISSION + "spill_execution",
         _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+    ],
+    _SESSION + "local_spill_sources": [
+        _SESSION + "spill_after_read", _SESSION + "read_sources", _PLAN_EMISSION + "ensured_slots",
+        _TEMPORARY + "use_local", _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "deferred_builder": [
+        _TEMPORARY + "deferred_resolver", _TEMPORARY + "effects_none", _TRANSFER + "ensure_layout",
+        _RESUME_EMITTED + "Builder::use_var" + _ARENA_FUEL,
+    ],
+    _SESSION + "deferred_room": [
+        _TRANSFER + "ensure_ready", _TRANSFER + "ensured", _SESSION + "withDeferred",
+    ],
+    _SESSION + "deferred_table": [
+        _TEMPORARY + "defined_again", _TEMPORARY + "same_index", _TEMPORARY + "TwoSlots",
+    ],
+    _SESSION + "deferred_live": [
+        _TRANSFER + "narrow", _TEMPORARY + "firstDeferred", _RESUME_EMITTED + "Func::value_type",
+    ],
+    _SESSION + "first_miss_spill": [
+        _TEMPORARY + "first_deferred", _TEMPORARY + "deferred_builder", _SESSION + "source_input",
+        _SESSION + "deferred_room", _SESSION + "deferred_live", _SESSION + "deferred_table",
+        _SESSION + "spill_after_read", _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
+        _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
     ],
     _SESSION + "read_input": [
         _TRANSFER + "ensured", _TRANSFER + "ensure_ready", _TEMPORARY + "ensured_types", _TEMPORARY + "same_index",
@@ -14559,6 +14785,52 @@ _RESUME_DEPS = {
     _FRAME + "deployed": [_FRAME + "StackRoom", _FRAME + "Placed", _FRAME + "Addresses"],
     _FRAME + "x_address": [_FRAME + "deployed", _FRAME + "x_slot"],
     _FRAME + "arm_address": [_FRAME + "deployed", _FRAME + "arm_slot"],
+    _FRAME + "round_stack": [_FRAME + "aligned_offset"],
+    _FRAME + "arm_extent": [_FRAME + "round_stack", _FRAME + "sum64", _FRAME + "call_frame_bytes"],
+    _FRAME + "arm_reserved": [_FRAME + "arm_use", _FRAME + "arm_extent"],
+    _FRAME + "arm_frame_bound": [_FRAME + "aSteps", _FRAME + "FrameBlocks.openA1", _FRAME + "round_stack"],
+    _FRAME + "page_room": [_FRAME + "aligned_offset", _FRAME + "allocation_size"],
+    _FRAME + "arm_extra": [_FRAME + "arm_spills", _FRAME + "round_stack", _FRAME + "sum64", _FRAME + "page_room"],
+    _FRAME + "arm_stack": [
+        _FRAME + "arm_frame_bound", _FRAME + "arm_reserved", _FRAME + "round_stack", _FRAME + "page_room",
+        _FRAME + "arm_extra", _FRAME + "StackRoom", _FRAME + "FrameBlocks.openA",
+    ],
+    _FRAME + "x_limit": [_FRAME + "$block_x_use_24", _FRAME + "XReserved"],
+    _FRAME + "x_rounded": [_FRAME + "round_stack", _FRAME + "sum64", _FRAME + "aligned_frame_size"],
+    _FRAME + "x_saved": [_FRAME + "$block_x_use_15", _FRAME + "callee_save_end", _FRAME + "x_rounded", _FRAME + "x_limit"],
+    _FRAME + "slot_scale": [_FRAME + "bounded"],
+    _FRAME + "x_selected": [_FRAME + "$block_x_use_6", _FRAME + "slot_scale", _FRAME + "x_saved", _FRAME + "XInputs"],
+    _FRAME + "x_stack": [_FRAME + "x_use", _FRAME + "x_selected", _FRAME + "StackRoom"],
+    _FRAME + "assigned_offset": [_FRAME + "spill_offset"],
+    _FRAME + "issue": [_FRAME + "Issued", _FRAME + "assigned_offset"],
+    _FRAME + "slot_count": [_FRAME + "Within"],
+    _FRAME + "spill_end": [_FRAME + "assigned_offset"],
+    _FRAME + "word_scan": [
+        _FRAME + "FrameBlocks.openS1", _FRAME + "spillSteps", _FRAME + "slot_count",
+        _FRAME + "issue", _FRAME + "spill_end",
+    ],
+    _FRAME + "vector_scan": [
+        _FRAME + "FrameBlocks.openV1", _FRAME + "spillSteps", _FRAME + "slot_count",
+        _FRAME + "issue", _FRAME + "spill_end",
+    ],
+    _FRAME + "word_allocate": [_FRAME + "FrameBlocks.openS", _FRAME + "word_scan"],
+    _FRAME + "vector_allocate": [_FRAME + "FrameBlocks.openV", _FRAME + "vector_scan"],
+    _FRAME + "trace_room": [_FRAME + "SpillTrace", _FRAME + "word_allocate", _FRAME + "vector_allocate"],
+    _FRAME + "rounded_limit": [_FRAME + "aligned_offset"],
+    _FRAME + "spill_request": [_FRAME + "slot_count", _FRAME + "arm_room", _FRAME + "rounded_limit"],
+    _FRAME + "spill_count_bound": [_FRAME + "slot_count"],
+    _FRAME + "spill_total": [
+        _FRAME + "arm_extra", _FRAME + "spill_request", _FRAME + "trace_room", _FRAME + "spill_count_bound",
+        _FRAME + "arm_spills", _FRAME + "rounded_limit", _FRAME + "allocation_size",
+    ],
+    _FRAME + "spill_adjust": [
+        _FRAME + "arm_sub", _FRAME + "spill_request", _FRAME + "trace_room", _FRAME + "arithmetic_immediate",
+        _FRAME + "arm_spills", _FRAME + "stack_adjust",
+    ],
+    _FRAME + "spill_stack": [
+        _FRAME + "arm_frame_bound", _FRAME + "arm_reserved", _FRAME + "trace_room",
+        _FRAME + "spill_count_bound", _FRAME + "spill_total", _FRAME + "arm_stack",
+    ],
     _FRAME + "graph_placement": [
         _SESSION + "SlotGrowth", _SESSION + "localDescriptor", _FRAME + "descriptor_placement",
         _FRAME + "header_complete", _FRAME + "descriptor",
@@ -21640,6 +21912,21 @@ _DEPENDENCIES = {
         _GRAPH_RUN + "field_run": [_GRAPH_RUN + "traverse_run", _MODAL + "query_arena", _MODAL + "lowering_traversal"],
         _GRAPH_RUN + "stable_unique": [_GRAPH_RUN + "Stable"],
         _GRAPH_RUN + "field_origins": [_GRAPH_RUN + "stable_unique", _GRAPH_RUN + "field_run", _MODAL + "type_paths"],
+        _GRAPH_RUN + "graph_word": ["Vesper.u64_at"],
+        _GRAPH_RUN + "region_class": ["Vesper.region_handle_name", "Vesper.region_storage_name", _MODAL + "regionHandles"],
+        _GRAPH_RUN + "scalar_class": ["Vesper.is_scalar_text", _MODAL + "scalarTypes"],
+        _GRAPH_RUN + "nominal_value": [
+            "Vesper.nominal", _GRAPH_RUN + "graph_word", _GRAPH_RUN + "region_class",
+            _GRAPH_RUN + "scalar_class", _MODAL + "builtin", _MODAL + "emittedIndex",
+        ],
+        _GRAPH_RUN + "graph_position": [
+            _MODAL + "nominal_row_exact", _MODAL + "lookup_exact", _MODAL + "nominal_position",
+        ],
+        _GRAPH_RUN + "graph_read": [
+            _GRAPH_RUN + "nominal_value", _GRAPH_RUN + "graph_position", _MODAL + "nominal_scan", _MODAL + "Input.read",
+        ],
+        _GRAPH_RUN + "supplied_exact": [_GRAPH_RUN + "graph_read", _GRAPH_RUN + "configured", _GRAPH_RUN + "supplied"],
+        _GRAPH_RUN + "nominal_origins": [_GRAPH_RUN + "supplied_exact", _GRAPH_RUN + "field_origins"],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
             "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
@@ -23240,6 +23527,7 @@ def _bootstrap_evidence(ctx):
                 _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
                 _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
                 _MODAL_USAGE, _MODAL_GRAPH, _MODAL_QUERIES,
+                _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
