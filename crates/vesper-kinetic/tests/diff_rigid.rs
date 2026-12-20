@@ -136,8 +136,44 @@ fn loss(s: &DiffRigidScene, seeds: &[DiffRigidState]) -> f64 {
     l
 }
 
+/// Components of a body's state whose value the unit-seed loss must repeat.
+const AGREE_COMPONENTS: [usize; 4] = [1, 6, 8, 10];
+
+/// `simulate` (the value-only kernel) and `gradients` (the dual kernel) run
+/// the same operations: a loss that picks one component equals it bit for bit.
+fn agree(s: &DiffRigidScene) {
+    let states = port_simulate(s).unwrap();
+    for (i, state) in states.iter().enumerate() {
+        let words: Vec<f64> = state
+            .pos
+            .iter()
+            .chain(&state.orientation)
+            .chain(&state.vel)
+            .chain(&state.ang_vel)
+            .copied()
+            .collect();
+        for k in AGREE_COMPONENTS {
+            let mut seed = vec![DiffRigidState::default(); states.len()];
+            let slot = match k {
+                0..3 => &mut seed[i].pos[k],
+                3..7 => &mut seed[i].orientation[k - 3],
+                7..10 => &mut seed[i].vel[k - 7],
+                _ => &mut seed[i].ang_vel[k - 10],
+            };
+            *slot = 1.0;
+            let g = port_gradients(s, &seed).unwrap();
+            assert_eq!(
+                g.loss.to_bits(),
+                words[k].to_bits(),
+                "body {i} component {k}: simulate and gradients disagree"
+            );
+        }
+    }
+}
+
 /// Compare every analytic derivative with a central difference.
 fn check(s: &DiffRigidScene, what: &str, kinds: [bool; 4]) -> usize {
+    agree(s);
     let seeds = seeds(s.bodies.len());
     let g = gradients(s, &seeds).unwrap();
     assert!((g.loss - loss(s, &seeds)).abs() < 1e-12 * (1.0 + g.loss.abs()));
