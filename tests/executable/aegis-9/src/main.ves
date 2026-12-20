@@ -45,7 +45,35 @@ const FN_PEM_CERTIFICATES: Str = "pem_certificates";
 const FN_VERIFY_ISSUED_BY: Str = "verify_issued_by";
 const FN_PINNED_DER: Str = "pinned_der";
 
-// The rows of each function a replay must hold at least, so an emptied golden cannot pass.
+// Recorded: 28 calls of trust_root_from_der.
+const LEAST_TRUST_ROOT: u64 = 14;
+// Recorded: 85 calls of verify_chain.
+const LEAST_VERIFY_CHAIN: u64 = 40;
+// Recorded: 117 calls of verify_chain_with_crls.
+const LEAST_VERIFY_CHAIN_CRLS: u64 = 58;
+// Recorded: 183 calls of verify_path.
+const LEAST_VERIFY_PATH: u64 = 90;
+// Recorded: 10 calls of crl_this_update.
+const LEAST_CRL_THIS_UPDATE: u64 = 5;
+// Recorded: 12 calls of ec_verify_fixed.
+const LEAST_EC_VERIFY_FIXED: u64 = 6;
+// Recorded: 12 calls of verify_by_certificate.
+const LEAST_VERIFY_BY_CERT: u64 = 6;
+// Recorded: 13 calls of ec_from_raw_xy.
+const LEAST_EC_FROM_RAW_XY: u64 = 6;
+// Recorded: 22 calls of ec_from_sec1.
+const LEAST_EC_FROM_SEC1: u64 = 11;
+// Recorded: 11 calls of parse_spki_ec.
+const LEAST_PARSE_SPKI_EC: u64 = 5;
+// Recorded: 20 calls of ec_public_key_from_pem.
+const LEAST_EC_FROM_PEM: u64 = 10;
+// Recorded: 13 calls of pem_certificates.
+const LEAST_PEM_CERTIFICATES: u64 = 6;
+// Recorded: 23 calls of verify_issued_by.
+const LEAST_VERIFY_ISSUED_BY: u64 = 11;
+// Recorded: 10 calls of pinned_der.
+const LEAST_PINNED_DER: u64 = 10;
+
 const FUNCTIONS: u64 = 14;
 const SLOT_TRUST_ROOT: u64 = 0;
 const SLOT_VERIFY_CHAIN: u64 = 1;
@@ -357,7 +385,7 @@ fn run_unit(
 fn ec_from_sec1_unchecked(curve: Curve, in sec1: Slice[u8]) -> EcPublicKey {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](sec1.len());
     bytes.extend(in sec1);
-    EcPublicKey { curve: curve, sec1: bytes }
+    EcPublicKey { curve, sec1: bytes }
 }
 
 fn check_unit(in text: Slice[u8], in ix: Index, c: Call, f: u64) -> bool eff [Ffi[Crypto]] {
@@ -372,80 +400,125 @@ fn check_unit(in text: Slice[u8], in ix: Index, c: Call, f: u64) -> bool eff [Ff
     matches(in text, in ix, c, did_return, in got.as_slice())
 }
 
-fn check_verify_path(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
-    let mut got = ChunkSeq::new[u8]();
-    let leaf = arg_bytes(in text, in ix, c, 0);
-    let inter_blob = arg_bytes(in text, in ix, c, 1);
-    let inter_ends = arg_words(in text, in ix, c, 2);
-    let root_der = arg_bytes(in text, in ix, c, 3);
-    let now = arg_word(in text, in ix, c, 4);
-    let crl_blob = arg_bytes(in text, in ix, c, 6);
-    let crl_ends = arg_words(in text, in ix, c, 7);
-    let scope = scope_of(arg_word(in text, in ix, c, 8));
-    let inter = der_list_of(in inter_blob.as_slice(), in inter_ends.as_slice());
-    let crls = der_list_of(in crl_blob.as_slice(), in crl_ends.as_slice());
-    let did_return = handle Fail[AttestError] in {
+// A byte range.
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+fn try_path(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call
+) -> Result[Span, AttestError] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        let leaf = arg_bytes(in text, in ix, c, 0);
+        let inter_blob = arg_bytes(in text, in ix, c, 1);
+        let inter_ends = arg_words(in text, in ix, c, 2);
+        let root_der = arg_bytes(in text, in ix, c, 3);
+        let now = arg_word(in text, in ix, c, 4);
+        let crl_blob = arg_bytes(in text, in ix, c, 6);
+        let crl_ends = arg_words(in text, in ix, c, 7);
+        let scope = scope_of(arg_word(in text, in ix, c, 8));
+        let inter = der_list_of(in inter_blob.as_slice(), in inter_ends.as_slice());
+        let crls = der_list_of(in crl_blob.as_slice(), in crl_ends.as_slice());
         let root = trust_root_from_der(in root_der.as_slice());
         let (s, e) = verify_path(in leaf.as_slice(), in inter, in root, now, in crls, scope);
-        push_word(inout got, s);
-        push_separator(inout got);
-        push_word(inout got, e);
-        true
+        Result::Ok[Span, AttestError](Span { start: s, end: e })
     } with {
         return v => v,
-        raise(e, _) => {
+        raise(e, _) => Result::Err[Span, AttestError](e),
+    }
+}
+
+fn check_verify_path(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_path(in text, in ix, c) {
+        Result::Ok(span) => {
+            push_word(inout got, span.start);
+            push_separator(inout got);
+            push_word(inout got, span.end);
+            true
+        },
+        Result::Err(e) => {
             put_error(inout got, e, false);
             false
         },
     };
     matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_trust_root(in der: Slice[u8]) -> Result[ChunkSeq[u8], AttestError] {
+    handle Fail[AttestError] in {
+        let root = trust_root_from_der(in der);
+        Result::Ok[ChunkSeq[u8], AttestError](root.der)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], AttestError](e),
+    }
 }
 
 fn check_trust_root(in text: Slice[u8], in ix: Index, c: Call) -> bool {
     let der = arg_bytes(in text, in ix, c, 0);
     let mut got = ChunkSeq::new[u8]();
-    let did_return = handle Fail[AttestError] in {
-        let root = trust_root_from_der(in der.as_slice());
-        push_bytes(inout got, in root.der.as_slice());
-        true
-    } with {
-        return v => v,
-        raise(e, _) => {
+    let did_return = match try_trust_root(in der.as_slice()) {
+        Result::Ok(kept) => {
+            push_bytes(inout got, in kept.as_slice());
+            true
+        },
+        Result::Err(e) => {
             put_error(inout got, e, false);
             false
         },
     };
     matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_crl_this_update(in der: Slice[u8]) -> Result[u64, AttestError] {
+    handle Fail[AttestError] in {
+        Result::Ok[u64, AttestError](crl_this_update(in der))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, AttestError](e),
+    }
 }
 
 fn check_crl_this_update(in text: Slice[u8], in ix: Index, c: Call) -> bool {
     let der = arg_bytes(in text, in ix, c, 0);
     let mut got = ChunkSeq::new[u8]();
-    let did_return = handle Fail[AttestError] in {
-        push_word(inout got, crl_this_update(in der.as_slice()));
-        true
-    } with {
-        return v => v,
-        raise(e, _) => {
+    let did_return = match try_crl_this_update(in der.as_slice()) {
+        Result::Ok(t) => {
+            push_word(inout got, t);
+            true
+        },
+        Result::Err(e) => {
             put_error(inout got, e, false);
             false
         },
     };
     matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn try_pem_certificates(in pem: Slice[u8]) -> Result[DerList, AttestError] {
+    handle Fail[AttestError] in {
+        Result::Ok[DerList, AttestError](pem_certificates(in pem))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[DerList, AttestError](e),
+    }
 }
 
 fn check_pem_certificates(in text: Slice[u8], in ix: Index, c: Call) -> bool {
     let pem = arg_bytes(in text, in ix, c, 0);
     let mut got = ChunkSeq::new[u8]();
-    let did_return = handle Fail[AttestError] in {
-        let list = pem_certificates(in pem.as_slice());
-        push_bytes(inout got, in list.blob.as_slice());
-        push_separator(inout got);
-        push_words(inout got, in list.ends.as_slice());
-        true
-    } with {
-        return v => v,
-        raise(e, _) => {
+    let did_return = match try_pem_certificates(in pem.as_slice()) {
+        Result::Ok(list) => {
+            push_bytes(inout got, in list.blob.as_slice());
+            push_separator(inout got);
+            push_words(inout got, in list.ends.as_slice());
+            true
+        },
+        Result::Err(e) => {
             put_error(inout got, e, false);
             false
         },
@@ -453,18 +526,27 @@ fn check_pem_certificates(in text: Slice[u8], in ix: Index, c: Call) -> bool {
     matches(in text, in ix, c, did_return, in got.as_slice())
 }
 
+fn try_pinned(at: u64) -> Result[ChunkSeq[u8], AttestError] eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        match pinned_at(at) {
+            Option::Some(p) => Result::Ok[ChunkSeq[u8], AttestError](pinned_der(p)),
+            Option::None => Result::Ok[ChunkSeq[u8], AttestError](ChunkSeq::new[u8]()),
+        }
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], AttestError](e),
+    }
+}
+
 fn check_pinned_der(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Crypto]] {
     let at = arg_word(in text, in ix, c, 0);
     let mut got = ChunkSeq::new[u8]();
-    let did_return = handle Fail[AttestError] in {
-        match pinned_at(at) {
-            Option::Some(p) => push_bytes(inout got, in pinned_der(p).as_slice()),
-            Option::None => {},
-        }
-        true
-    } with {
-        return v => v,
-        raise(e, _) => {
+    let did_return = match try_pinned(at) {
+        Result::Ok(der) => {
+            push_bytes(inout got, in der.as_slice());
+            true
+        },
+        Result::Err(e) => {
             put_error(inout got, e, false);
             false
         },
@@ -572,6 +654,20 @@ fn check_call(in text: Slice[u8], in ix: Index, c: Call, slot: u64) -> bool eff 
 // The least rows of each function a golden holds (see the counts at recording).
 fn least(slot: u64) -> u64 {
     match slot {
+        SLOT_TRUST_ROOT => LEAST_TRUST_ROOT,
+        SLOT_VERIFY_CHAIN => LEAST_VERIFY_CHAIN,
+        SLOT_VERIFY_CHAIN_CRLS => LEAST_VERIFY_CHAIN_CRLS,
+        SLOT_VERIFY_PATH => LEAST_VERIFY_PATH,
+        SLOT_CRL_THIS_UPDATE => LEAST_CRL_THIS_UPDATE,
+        SLOT_EC_VERIFY_FIXED => LEAST_EC_VERIFY_FIXED,
+        SLOT_VERIFY_BY_CERT => LEAST_VERIFY_BY_CERT,
+        SLOT_EC_FROM_RAW_XY => LEAST_EC_FROM_RAW_XY,
+        SLOT_EC_FROM_SEC1 => LEAST_EC_FROM_SEC1,
+        SLOT_PARSE_SPKI_EC => LEAST_PARSE_SPKI_EC,
+        SLOT_EC_FROM_PEM => LEAST_EC_FROM_PEM,
+        SLOT_PEM_CERTIFICATES => LEAST_PEM_CERTIFICATES,
+        SLOT_VERIFY_ISSUED_BY => LEAST_VERIFY_ISSUED_BY,
+        SLOT_PINNED_DER => LEAST_PINNED_DER,
         _ => 0,
     }
 }

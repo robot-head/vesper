@@ -50,12 +50,12 @@ pub use crate::binding::wit_vesper;
 /// generated texts in one native call. The returned object owns the
 /// bytes exposed by its `as_ref()` view.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::binding::{GeneratedWit, wit_bindings};
+pub use crate::binding::{GeneratedWit, wit_bindings, wit_bindings_for};
 /// Inspect the generator's status. Unsupported items carry their
 /// construct and context. Name collisions identify both declarations.
-/// Parse and world selection errors return the status alone.
+/// The `_for` entry points treat an empty selector as explicitly supplied.
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::binding::{WitDiagnostic, wit_diagnostic};
+pub use crate::binding::{WitDiagnostic, wit_diagnostic, wit_diagnostic_for};
 
 /// Return the first missing interface or function of the selected world.
 /// An empty result means the export names and kinds matched. This lookup
@@ -173,6 +173,12 @@ impl std::error::Error for WitGenError {}
 /// `plugin`, or a qualified one) of the single WIT package in `source`.
 /// `None` selects the package's only world.
 pub fn generate(source: &str, world: Option<&str>) -> Result<WitBindings, WitGenError> {
+    generate_reference(source, world)
+}
+
+/// The independent wit-parser implementation for differential and ABBA tests.
+#[doc(hidden)]
+pub fn generate_reference(source: &str, world: Option<&str>) -> Result<WitBindings, WitGenError> {
     if source.len() > MAX_WIT_BYTES {
         return Err(WitGenError::TooLarge {
             len: source.len(),

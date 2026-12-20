@@ -105,13 +105,77 @@ def initializedAt (s : Seeds) (k : Nat) := openZeroed (zeroAt s k) (localWrite s
 
 abbrev RoomFor (b : SessionBuilder) (n : Nat) := Available (state b (fun _ => 0)) n
 
+theorem ensured_slots (b : Builder) : (ensure b).f.slots = b.f.slots := by
+  unfold ensure
+  split
+  · rw [markAt,(mark_fields _ _ _ _).1]
+    unfold inserted
+    split
+    · rfl
+    · cases linked : («Func::blk» b.f b.position).inserted <;>
+        cases empty : b.f.llast == invalid <;>
+        simp only [invalid,«$block_invalid_0»,Id.run,pure] at empty <;>
+        simp only [«Func::append_block»,«$block_Func::append_block_0»,«$block_Func::append_block_2»,
+          «$block_Func::append_block_3»,linked,empty] <;> rfl
+  · rfl
+
+theorem appended_slots (f : Func) (i b : UInt32) :
+    («Func::append_inst» f i b).2.slots = f.slots := by
+  cases empty : («Func::blk» f b).last == invalid <;>
+    simp only [invalid,«$block_invalid_0»,Id.run,pure] at empty <;>
+    simp only [«Func::append_inst»,«$block_Func::append_inst_0»,empty] <;> rfl
+
+theorem source_slots (f : Func) (i b src : UInt32) :
+    let placed := («Func::append_inst» f i b).2
+    (if src != invalid then («Func::set_srcloc» placed i src).2 else placed).slots = f.slots := by
+  dsimp only
+  split <;> exact appended_slots f i b
+
+theorem built_slots (b : Builder) (d : InstData) (ty : UInt32) :
+    (builtOne b d ty).2.f.slots = b.f.slots := by
+  let first := «Func::make_inst» b.f d
+  exact source_slots (singleResult first.2 first.1 ty) first.1 b.position b.srcloc
+
+theorem placed_slots (b : Builder) (d : InstData) :
+    (Transfer.place b d).f.slots = b.f.slots := by
+  let first := «Func::make_inst» b.f d
+  exact source_slots (Transfer.noResults first.2 first.1) first.1 b.position b.srcloc
+
+theorem emitted_slots (b : Builder) (d : InstData) (args : I) (ty : UInt32) :
+    (oneAnswer (builtArgs b d args ty)).2.f.slots = b.f.slots :=
+  (built_slots (ensure (withArgs b args)) (operandRow b d args) ty).trans (ensured_slots (withArgs b args))
+
+def RetainsValues (before after : Func) : Prop :=
+  ∀ id, InRange id before.vals.size →
+    InRange id after.vals.size ∧ «Func::value_type» after id = «Func::value_type» before id
+
+theorem RetainsValues.chain {a b c : Func} (old : RetainsValues a b)
+    (new : RetainsValues b c) : RetainsValues a c := by
+  intro id valid
+  obtain ⟨mid,first⟩ := old id valid
+  obtain ⟨last,second⟩ := new id mid
+  exact ⟨last,second.trans first⟩
+
+theorem generated_values {b : Builder} {d : InstData} {args : I} {ty : UInt32}
+    {out : UInt32 × Builder} (gen : Generated b d args ty out) : RetainsValues b.f out.2.f := by
+  intro id valid
+  have kept : «Func::val» out.2.f id = «Func::val» b.f id := by
+    simp only [«Func::val»,«$block_Func::val_0»,widen,gen.values,Array.getElem?_push_lt valid.2,
+      Array.getElem?_eq_getElem valid.2]
+  refine ⟨⟨valid.1,?_⟩,?_⟩
+  · rw [gen.values,Array.size_push]; exact Nat.lt_succ_of_lt valid.2
+  · simp only [«Func::value_type»,«$block_Func::value_type_0»,kept]
+
 structure Made (start : SessionBuilder) (n : Nat) (ty : UInt32) (answer : Value × SessionBuilder) : Prop where
   remains : RoomFor answer.2 n
   ssa : answer.2.raw.ssa = start.raw.ssa
+  prior : RetainsValues start.raw.f answer.2.raw.f
+  slots : answer.2.raw.f.slots = start.raw.f.slots
   names : answer.2.raw.var_types = start.raw.var_types
   position : answer.2.raw.position = start.raw.position
   valid : InRange answer.1.id answer.2.raw.f.vals.size
   typed : «Func::value_type» answer.2.raw.f answer.1.id = ty
+  helpers : answer.2.helpers = start.helpers
 
 def constantValue (b : SessionBuilder) (cat ty : UInt32) :=
   oneAnswer (builtArgs b.raw (row cat 0 ty) #[] ty)
@@ -141,7 +205,8 @@ theorem constant_row (b : SessionBuilder) (n : Nat) (cat ty : UInt32)
     refine ⟨saved.preserves.ready,saved.preserves.writable,?_,?_,?_,?_,?_⟩ <;> dsimp only
     · rw [pos,len]; exact inside
     all_goals omega
-  exact ⟨saved,sufficient,saved.preserves.ssa,emitted_names b.raw _ _ _,pos,saved.valid,saved.kind⟩
+  exact ⟨saved,sufficient,saved.preserves.ssa,generated_values saved,
+    emitted_slots b.raw _ _ _,emitted_names b.raw _ _ _,pos,saved.valid,saved.kind,rfl⟩
 
 theorem constant_run (s : Seeds) (b : SessionBuilder) (n : Nat) (cat ty : UInt32)
     (room : RoomFor b (n+1)) (straight : Straight (row cat 0 ty)) :
@@ -260,8 +325,9 @@ theorem concat_zero (s : Seeds) (b : SessionBuilder) (lo hi : Value) (n : Nat)
     (id := (joinedZero b lo hi).1) room saved
   obtain ⟨q,run⟩ := single_exact b.raw cap.writable cap.ready small _ straight ty_i128.code
     #[lo.id,hi.id] (by change 2 < 2^64; decide) (by simp [low,high]) s.emit
-  refine ⟨⟨next,saved.preserves.ssa,emitted_names b.raw _ _ _,saved.preserves.position,
-    saved.valid,saved.kind⟩,q+7,?_⟩
+  refine ⟨⟨next,saved.preserves.ssa,generated_values saved,
+    emitted_slots b.raw _ _ _,emitted_names b.raw _ _ _,saved.preserves.position,
+    saved.valid,saved.kind,rfl⟩,q+7,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+7 := ⟨k-7,by omega⟩
   have ty : double scalar64 = ty_i128.code := by decide
@@ -279,6 +345,7 @@ theorem concat_zero (s : Seeds) (b : SessionBuilder) (lo hi : Value) (n : Nat)
     rfl
 
 theorem wide_steps (s : Seeds) (b : SessionBuilder) (lo hi out : Value × SessionBuilder)
+    (lowCtx : lo.2.helpers = b.helpers) (highCtx : hi.2.helpers = b.helpers) (outCtx : out.2.helpers = b.helpers)
     (a : Stable (fun k => integerAt s k b ty_i64 0) (fun k => «ins_iconst$fuel» k b ty_i64 0) lo)
     (c : Stable (fun k => integerAt s k lo.2 ty_i64 0) (fun k => «ins_iconst$fuel» k lo.2 ty_i64 0) hi)
     (d : Stable (fun k => concatAt s k hi.2 lo.1 hi.1) (fun k => «ins_iconcat$fuel» k hi.2 lo.1 hi.1) out) :
@@ -290,7 +357,7 @@ theorem wide_steps (s : Seeds) (b : SessionBuilder) (lo hi out : Value × Sessio
   rintro (_|k) h
   · omega
   have cast : Int64.ofInt (Int.ofNat (0:UInt64).toNat) = 0 := rfl
-  simp only [wideAt,openWideConst,«wide_const$fuel»,cast,(low (k+1) (by omega)).1,
+  simp only [wideAt,openWideConst,commit_helpers b lo.2 lowCtx,commit_helpers b hi.2 highCtx,commit_helpers b out.2 outCtx,«wide_const$fuel»,cast,(low (k+1) (by omega)).1,
     (high (k+1) (by omega)).1,(concat (k+1) (by omega)).1,(low k (by omega)).2,
     (high k (by omega)).2,(concat k (by omega)).2,Option.bind_eq_bind,Option.bind_some]
   exact ⟨rfl,rfl⟩
@@ -321,10 +388,15 @@ theorem wide_zero (s : Seeds) (b : SessionBuilder) (n : Nat) (room : RoomFor b (
   have second : Made lo.2 (n+1) scalar64 hi := (constant_row lo.2 (n+1) _ _ first.remains).2
   obtain ⟨valid,ty⟩ := preserved_low lo.2 lo.1 first.valid first.typed (n+1) first.remains
   obtain ⟨last,concat⟩ := concat_zero s hi.2 lo.1 hi.1 n second.remains valid second.valid ty
-  exact ⟨_,⟨last.remains,last.ssa.trans (second.ssa.trans first.ssa),
+  let out := combine hi.2 (joinedZero hi.2 lo.1 hi.1)
+  have hiCtx := second.helpers.trans first.helpers
+  have outCtx := last.helpers.trans hiCtx
+  refine ⟨out,⟨last.remains,last.ssa.trans (second.ssa.trans first.ssa),
+    first.prior.chain (second.prior.chain last.prior),last.slots.trans (second.slots.trans first.slots),
     last.names.trans (second.names.trans first.names),last.position.trans (second.position.trans first.position),
-    last.valid,last.typed⟩,wide_steps s b lo hi _ (integer_zero s b _ room)
-      (integer_zero s lo.2 _ first.remains) concat⟩
+    last.valid,last.typed,outCtx⟩,?_⟩
+  exact wide_steps s b lo hi out first.helpers hiCtx outCtx (integer_zero s b (n+2) room)
+    (integer_zero s lo.2 (n+1) first.remains) concat
 
 theorem lane_zeros (s : Seeds) (b : SessionBuilder) (lane : UInt64) (n : Nat)
     (room : RoomFor b (n+initializerBudget)) :
@@ -358,7 +430,7 @@ theorem lane_zeros (s : Seeds) (b : SessionBuilder) (lane : UInt64) (n : Nat)
     refine ⟨by decide,out,made,q+8,?_⟩
     intro k hk
     obtain ⟨m,rfl⟩ : ∃ m, k = m+8 := ⟨k-8,by omega⟩
-    simp only [zeroAt,openZeroOf,wideLane,«zero_of$fuel»,«$block_zero_of_0$fuel»,
+    simp only [zeroAt,openZeroOf,wideLane,commit_helpers b out.2 made.helpers,«zero_of$fuel»,«$block_zero_of_0$fuel»,
       «$block_zero_of_2$fuel»,«$block_zero_of_5$fuel»,«$block_zero_of_7$fuel»,
       beq_self_eq_true,ite_true,show ((4:UInt64) == 2) = false from rfl,
       show ((4:UInt64) == 3) = false from rfl,Bool.false_eq_true,ite_false,
@@ -398,7 +470,7 @@ def extendNames (b : SessionBuilder) (lane : UInt64) :=
   {b with raw := Temporaries.declared b.raw (lane_type lane).code}
 
 theorem initialize_one (s : Seeds) (b : SessionBuilder) (lane : UInt64) (mid : Value × SessionBuilder)
-    (last : SessionBuilder)
+    (last : SessionBuilder) (midCtx : mid.2.helpers = b.helpers) (lastCtx : last.helpers = b.helpers)
     (name : declare_var b (lane_type lane) = (⟨nextVar b.raw⟩,extendNames b lane))
     (zero : Stable (fun k => zeroAt s k (extendNames b lane) lane)
       (fun k => «zero_of$fuel» k (extendNames b lane) lane) mid)
@@ -411,19 +483,42 @@ theorem initialize_one (s : Seeds) (b : SessionBuilder) (lane : UInt64) (mid : V
   refine ⟨q+r+1,?_⟩
   rintro (_|k) hk
   · omega
-  simp only [initializedAt,openZeroed,«zeroed$fuel»,name,(make (k+1) (by omega)).1,
+  simp only [initializedAt,openZeroed,«zeroed$fuel»,name,commit_helpers b (extendNames b lane) rfl,commit_helpers b mid.2 midCtx,commit_helpers b last lastCtx,(make (k+1) (by omega)).1,
     (make k (by omega)).2,(save (k+1) (by omega)).1,(save k (by omega)).2,
     Option.bind_eq_bind,Option.bind_some]
   exact ⟨rfl,rfl⟩
 
 structure RegisterStep (s : Seeds) (b next : SessionBuilder) (lane : UInt64) (n : Nat) : Prop where
   ready : RegisterRoom next n
+  helpers : next.helpers = b.helpers
   run : Stable (fun k => initializedAt s k b lane)
     (fun k => «zeroed$fuel» k b lane) (nextVar b.raw,next)
   fresh : (nextVar b.raw).toNat = b.raw.var_types.size
   pos : next.raw.position = b.raw.position
   names : next.raw.var_types = b.raw.var_types.push (lane_type lane).code
-  bound : ∃ v, v ≠ invalid ∧ Defined b.raw.ssa next.raw.ssa (nextVar b.raw) b.raw.position v
+  prior : RetainsValues b.raw.f next.raw.f
+  slots : next.raw.f.slots = b.raw.f.slots
+  bound : ∃ v, Live next.raw v ∧ (lane_type lane).code ≠ invalid ∧
+    Defined b.raw.ssa next.raw.ssa (nextVar b.raw) b.raw.position v
+
+theorem RegisterStep.preserve {s : Seeds} {b next : SessionBuilder} {lane : UInt64} {n : Nat}
+    (step : RegisterStep s b next lane n) {var id : UInt32}
+    (name : LocalName b.raw var id) (live : Live b.raw id) :
+    LocalName next.raw var id ∧ Live next.raw id := by
+  obtain ⟨ty,atVar,typed⟩ := name.declared
+  have inside := (Array.getElem?_eq_some_iff.mp atVar).choose
+  have distinct : var ≠ nextVar b.raw := by
+    intro eq
+    rw [eq,widen,step.fresh] at inside
+    omega
+  obtain ⟨_,_,_,stored⟩ := step.bound
+  obtain ⟨valid,same⟩ := step.prior id live.valid
+  refine ⟨⟨step.ready.rows.ready,step.ready.rows.writable,step.ready.idle,step.ready.stack,
+    ⟨ty,?_,typed⟩,?_,name.live⟩,valid,?_⟩
+  · rw [step.names,Array.getElem?_push_lt inside,← Array.getElem?_eq_getElem inside,atVar]
+  · rw [step.pos,stored.keeps var b.raw.position (Or.inl distinct)
+      (by rw [name.read]; exact name.live),name.read]
+  · rw [same]; exact live.type
 
 theorem initialize_register (s : Seeds) (b : SessionBuilder) (lane : UInt64) (n : Nat)
     (room : RegisterRoom b (n+1)) : ∃ next, RegisterStep s b next lane n := by
@@ -457,8 +552,12 @@ theorem initialize_register (s : Seeds) (b : SessionBuilder) (lane : UInt64) (n 
     rw [original,pos] at definition
     exact definition
   obtain ⟨calls,stack⟩ := saved_stacks saved
-  have step := initialize_one s b lane mid next name zero write
-  refine ⟨next,⟨?_,step,fresh,pos,names,mid.1.id,ok.valid.1,saved⟩⟩
+  have step := initialize_one s b lane mid next ok.helpers ok.helpers name zero write
+  have live : Live next.raw mid.1.id := ⟨ok.valid,by
+    change «Func::value_type» mid.2.raw.f mid.1.id ≠ invalid
+    rw [ok.typed]
+    exact ty⟩
+  refine ⟨next,⟨?_,ok.helpers,step,fresh,pos,names,ok.prior,ok.slots,mid.1.id,live,ty,saved⟩⟩
   have w := ok.remains.writable
   obtain ⟨ready,_,inside,insts,vals,args,results⟩ := ok.remains
   refine ⟨⟨ready,⟨w.position,w.openBlock,w.fits⟩,inside,insts,vals,args,results⟩,
@@ -496,8 +595,8 @@ inductive RegisterRun (s : Seeds) : Body → SessionBuilder → _root_.List UInt
       (tail : RegisterRun s (addRegister body (nextVar b.raw)) mid rest final last) :
       RegisterRun s body b (lane :: rest) final last
 
-abbrev InitLoop := UInt64 → UInt64 → UInt64 → U → SessionBuilder → Body → Words →
-  U × Body × SessionBuilder × Words
+abbrev InitLoop := UInt64 → UInt64 → UInt64 → UInt64 → SessionBuilder → Body → Words →
+  (UInt64 × UInt64) × Body × SessionBuilder × Words
 
 def declaring (base : InitLoop) (s : Seeds) : Nat → InitLoop
   | 0 => base
@@ -506,14 +605,14 @@ def declaring (base : InitLoop) (s : Seeds) : Nat → InitLoop
 def declareAt (base : InitLoop) (s : Seeds) (k : Nat) := openRegisters (declaring base s k)
 
 theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
-    (span : i.toNat + n = stop.toNat) (lanes : U) (b : SessionBuilder) (body : Body)
+    (span : i.toNat + n = stop.toNat) (lanes : UInt64) (b : SessionBuilder) (body : Body)
     (w : Words) (room : RegisterRoom b n) :
     let rows := takeLanes n w
     ∃ final last, RegisterRun s body b rows.1 final last ∧
       Stable (fun k => declaring base s k stop i stop lanes b body w)
         (fun k => «$block_Body::declare_registers_1$fuel» k stop i stop lanes b body w)
-        (lanes ++ rows.1.toArray,finishRegisters final stop,last,rows.2) := by
-  induction n generalizing i lanes b body w with
+        ((stop,lanes),finishRegisters final stop,last,rows.2) := by
+  induction n generalizing i b body w with
   | zero =>
     refine ⟨body,b,.empty room,4,?_⟩
     intro k hk
@@ -527,7 +626,7 @@ theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
         «$block_Body::declare_registers_6$fuel»,«$block_Body::declare_registers_7$fuel»,
         decide_eq_false done,Bool.false_eq_true,ite_false,
         opt,Bool.not_true,Bool.not_false,ite_true,takeLanes,
-        Array.append_empty,finishRegisters,Bool.true_and,Bool.false_and] <;>
+        finishRegisters,Bool.true_and,Bool.false_and] <;>
       exact ⟨rfl,rfl⟩
   | succ n ih =>
     have more : i < stop := by rw [UInt64.lt_iff_toNat_lt]; omega
@@ -535,7 +634,7 @@ theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
       rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
     let head := «Words::next» w
     obtain ⟨mid,step⟩ := initialize_register s b head.1 n room
-    obtain ⟨final,last,tail,q,later⟩ := ih (i+1) (by omega) (lanes.push head.1) mid
+    obtain ⟨final,last,tail,q,later⟩ := ih (i+1) (by omega) mid
       (addRegister body (nextVar b.raw)) head.2 step.ready
     have first : RegisterStep s b mid head.1 (takeLanes n head.2).1.length := by
       rw [lane_count]; exact step
@@ -543,11 +642,6 @@ theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
     refine ⟨final,last,.step first tail,q+r+3,?_⟩
     intro k hk
     obtain ⟨m,rfl⟩ : ∃ m, k = m+3 := ⟨k-3,by omega⟩
-    have push : lanes ++ (takeLanes (n+1) w).1.toArray =
-        lanes.push head.1 ++ (takeLanes n head.2).1.toArray := by
-      apply Array.toList_inj.mp
-      simp [takeLanes,head]
-    rw [push]
     unfold head at run
     dsimp only
     rw [declaring]
@@ -558,7 +652,7 @@ theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
     have next := (later (m+2) (by omega)).1
     have fuel := (later m (by omega)).2
     simp only [head,addRegister] at next fuel
-    simp only [next,fuel,head,takeLanes]
+    simp only [next,fuel,takeLanes,commit_helpers b mid step.helpers]
     exact ⟨rfl,trivial⟩
 
 def decodedRegisters (w : Words) :=
@@ -571,19 +665,18 @@ theorem declare_exact (base : InitLoop) (s : Seeds) (b : SessionBuilder) (body :
     ∃ final last, RegisterRun s body b rows.1 final last ∧
       Stable (fun k => declareAt base s k body b w)
         (fun k => «Body::declare_registers$fuel» k body b w)
-        (rows.1.toArray,finishRegisters final («Words::next» w).1,last,rows.2) := by
+        (((«Words::next» w).1,(«Words::next» w).2.at),finishRegisters final («Words::next» w).1,last,rows.2) := by
   let header := «Words::next» w
   obtain ⟨final,last,run,q,done⟩ := register_loop base s header.1.toNat 0 header.1
-    (by rw [UInt64.toNat_zero,Nat.zero_add]) #[] b body header.2 room
+    (by rw [UInt64.toNat_zero,Nat.zero_add]) header.2.at b body header.2 room
   refine ⟨final,last,run,q+2,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+2 := ⟨k-2,by omega⟩
   have openRun := (done (m+2) (by omega)).1
   have fuel := (done m (by omega)).2
-  simp only [Array.empty_append,header] at openRun fuel
+  simp only [header] at openRun fuel
   simp only [declareAt,openRegisters,«Body::declare_registers$fuel»,
-    «$block_Body::declare_registers_0$fuel»,show Array.emptyWithCapacity (α := UInt64) 0 = #[] from rfl,
-    openRun,fuel,decodedRegisters]
+    «$block_Body::declare_registers_0$fuel»,openRun,fuel,decodedRegisters]
   exact ⟨rfl,trivial⟩
 
 theorem next_lane (args : U) (i : Nat) (x : UInt64) (fits : i < 2^64) (read : args[i]? = some x) :
@@ -611,6 +704,31 @@ theorem lane_slice (args : U) (i : Nat) (lanes : _root_.List UInt64)
 
 def registerPacket (before lanes after : U) : Words :=
   ⟨before ++ #[lanes.size.toUInt64] ++ lanes ++ after,before.size.toUInt64⟩
+
+theorem register_lane (before lanes after : U) (fits : before.size+1+lanes.size < 2^64)
+    (i : UInt64) :
+    let w := registerPacket before lanes after
+    let cursor : Words := ⟨w.args,(before.size+1+lanes.size).toUInt64⟩
+    (if i < lanes.size.toUInt64 then «Words::arg» cursor ((before.size+1).toUInt64 + i)
+      else 0) = (lanes[i.toNat]?).getD 0 := by
+  intro w cursor
+  have count : lanes.size.toUInt64.toNat = lanes.size := Nat.mod_eq_of_lt (by omega)
+  simp only [UInt64.lt_iff_toNat_lt,count]
+  split
+  · rename_i bound
+    have offset : ((before.size+1).toUInt64 + i).toNat = before.size+1+i.toNat := by
+      rw [UInt64.toNat_add,show (before.size+1).toUInt64.toNat = before.size+1 from
+        Nat.mod_eq_of_lt (by omega),Nat.mod_eq_of_lt (by omega)]
+    have cell : w.args[before.size+1+i.toNat]? = lanes[i.toNat]? := by
+      simp only [w,registerPacket]
+      rw [Array.getElem?_append_left (by simp; omega),
+        Array.getElem?_append_right (by simp)]
+      simp
+    simp only [«Words::arg»,«$block_Words::arg_0»,cursor,offset,cell]
+    cases lanes[i.toNat]? <;> rfl
+  · rename_i bound
+    rw [Array.getElem?_eq_none (by omega)]
+    rfl
 
 theorem register_header (before lanes after : U) (fits : before.size+1+lanes.size < 2^64) :
     let w := registerPacket before lanes after
@@ -653,8 +771,8 @@ def AlignedCaches (body : Body) :=
 theorem first_cell {s : Seeds} {body : Body} {b next : SessionBuilder}
     {lane : UInt64} {n : Nat} (step : RegisterStep s b next lane n) (aligned : AlignedCaches body) :
     ∃ v, RegisterCell (addRegister body (nextVar b.raw)) next body.registers.size lane (nextVar b.raw) v := by
-  obtain ⟨v,live,saved⟩ := step.bound
-  refine ⟨v,?_,?_,?_,?_,?_,live⟩
+  obtain ⟨v,live,_,saved⟩ := step.bound
+  refine ⟨v,?_,?_,?_,?_,?_,live.valid.1⟩
   · simp only [addRegister,Array.getElem?_push_size]
   · simp only [addRegister,← aligned.2,Array.getElem?_push_size]
   · simp only [addRegister,← aligned.1,Array.getElem?_push_size]
@@ -672,7 +790,7 @@ theorem next_cell {s : Seeds} {body : Body} {b next : SessionBuilder}
     intro same
     rw [same,widen,fresh] at range
     omega
-  obtain ⟨x,_,stored⟩ := step.bound
+  obtain ⟨x,_,_,stored⟩ := step.bound
   refine ⟨?_,?_,?_,?_,?_,cell.live⟩
   · simp only [addRegister,Array.getElem?_push,Nat.ne_of_lt (Array.getElem?_eq_some_iff.mp cell.register).choose,
       ite_false,cell.register]
@@ -825,7 +943,7 @@ theorem register_stream (base : InitLoop) (s : Seeds) (b : SessionBuilder) (body
     ∃ final last, InitializedRegisters body b lanes final last ∧
       Stable (fun k => declareAt base s k body b w)
         (fun k => «Body::declare_registers$fuel» k body b w)
-        (lanes,final,last,⟨w.args,(before.size+1+lanes.size).toUInt64⟩) := by
+        ((lanes.size.toUInt64,(before.size+1).toUInt64),final,last,⟨w.args,(before.size+1+lanes.size).toUInt64⟩) := by
   intro w
   obtain ⟨head,rows⟩ := register_header before lanes after fits
   have count : lanes.size.toUInt64.toNat = lanes.size := Nat.mod_eq_of_lt (by omega)
@@ -835,7 +953,7 @@ theorem register_stream (base : InitLoop) (s : Seeds) (b : SessionBuilder) (body
   unfold w at result
   rw [rows,head] at result
   obtain ⟨final,last,run,done⟩ := result
-  simp only [Array.toArray_toList] at done
+  dsimp only at done
   exact ⟨_,last,initial_layout run start (by omega),done⟩
 
 structure RegisterSite (a : Request) (lanes : U) (j k : UInt64) : Prop where

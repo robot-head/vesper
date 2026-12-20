@@ -1,3 +1,6 @@
+mod lifecycle;
+use lifecycle::{Authority, Claim};
+
 use super::*;
 use crate::events::{EventEncoding, HardwareEvent, resolve_host_event};
 use std::{
@@ -21,19 +24,24 @@ pub(crate) const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 /// `PERF_TYPE_HARDWARE` configs of the fixed pair every provider reads.
 pub(crate) const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 pub(crate) const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
-const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
-const PERF_FORMAT_ID: u64 = 1 << 2;
-const PERF_FORMAT_GROUP: u64 = 1 << 3;
-const READ_FORMAT: u64 = PERF_FORMAT_TOTAL_TIME_ENABLED
-    | PERF_FORMAT_TOTAL_TIME_RUNNING
-    | PERF_FORMAT_ID
-    | PERF_FORMAT_GROUP;
-/// perf_event_attr v0 flag bits, in the kernel's bitfield order.
-pub(crate) const ATTR_DISABLED: u64 = 1;
-pub(crate) const ATTR_PINNED: u64 = 1 << 2;
-pub(crate) const ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
-pub(crate) const ATTR_EXCLUDE_HV: u64 = 1 << 6;
+#[cfg(test)]
+pub(super) mod reference_flags {
+    pub(super) const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
+    pub(super) const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
+    pub(super) const PERF_FORMAT_ID: u64 = 1 << 2;
+    pub(super) const PERF_FORMAT_GROUP: u64 = 1 << 3;
+    pub(super) const READ_FORMAT: u64 = PERF_FORMAT_TOTAL_TIME_ENABLED
+        | PERF_FORMAT_TOTAL_TIME_RUNNING
+        | PERF_FORMAT_ID
+        | PERF_FORMAT_GROUP;
+    /// perf_event_attr v0 flag bits, in the kernel's bitfield order.
+    pub(super) const ATTR_DISABLED: u64 = 1;
+    pub(crate) const ATTR_PINNED: u64 = 1 << 2;
+    pub(crate) const ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
+    pub(crate) const ATTR_EXCLUDE_HV: u64 = 1 << 6;
+}
+#[cfg(test)]
+use reference_flags::*;
 /// `perf_event_open` targets: pid 0 is the calling thread, cpu -1 any CPU,
 /// group FD -1 a new group.
 pub(crate) const CURRENT_THREAD: libc::pid_t = 0;
@@ -43,8 +51,11 @@ pub(crate) const NO_GROUP: RawFd = -1;
 /// Layout of a `READ_FORMAT` read: the `nr`, `time_enabled` and
 /// `time_running` header words, then one `(value, id)` pair per event.
 const WORD_BYTES: usize = mem::size_of::<u64>();
+#[cfg(test)]
 const NR_WORD: usize = 0;
+#[cfg(test)]
 const TIME_ENABLED_WORD: usize = 1;
+#[cfg(test)]
 const TIME_RUNNING_WORD: usize = 2;
 const GROUP_HEADER_WORDS: usize = 3;
 const WORDS_PER_EVENT: usize = 2;
@@ -60,7 +71,7 @@ static NEXT_ORIGIN: AtomicU64 = AtomicU64::new(1);
 // Linux perf_event_attr version 0 (64 bytes), no pointers or padding with
 // uninitialized contents. Supported LE64 targets use this documented ABI.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Attr {
     pub(crate) event_type: u32,
     pub(crate) size: u32,
@@ -73,6 +84,40 @@ pub(crate) struct Attr {
     pub(crate) bp_type: u32,
     pub(crate) bp_addr: u64,
 }
+
+// The export ABI widens u32 fields to words. Narrow them back to the
+// kernel's v0 layout without changing any of the Vesper policy fields.
+impl From<binding::repr::PerfAttributes> for Attr {
+    fn from(record: binding::repr::PerfAttributes) -> Self {
+        Self {
+            event_type: record.event_type.get(),
+            size: record.size.get(),
+            config: record.config,
+            sample_period: record.sample_period,
+            sample_type: record.sample_type,
+            read_format: record.read_format,
+            flags: record.flags,
+            wakeup_events: record.wakeup_events.get(),
+            bp_type: record.bp_type.get(),
+            bp_addr: record.bp_addr,
+        }
+    }
+}
+
+fn group_attr_vesper(config: u64, leader: Option<RawFd>) -> Attr {
+    binding::pmu_group_attr(config, leader.is_none()).into()
+}
+
+fn encoded_attr_vesper(event: &EventEncoding, leader: Option<RawFd>) -> Attr {
+    binding::pmu_event_attr(
+        event.event_type,
+        event.config,
+        event.config1,
+        leader.is_none(),
+    )
+    .into()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Counts {
     cycles: u64,
@@ -130,6 +175,7 @@ pub(crate) fn identity() -> (libc::pid_t, libc::pid_t) {
         )
     }
 }
+#[cfg(test)]
 fn open_event_attr(config: u64, leader: Option<RawFd>) -> Attr {
     Attr {
         size: mem::size_of::<Attr>() as u32,
@@ -147,7 +193,7 @@ fn open_event_attr(config: u64, leader: Option<RawFd>) -> Attr {
 }
 
 fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = open_event_attr(config, leader);
+    let attr = group_attr_vesper(config, leader);
     // SAFETY: attr is the fully initialized v0 ABI, alive for syscall; pid0,
     // cpu-1 select current task on any CPU; supplied group FD is owned/alive.
     let fd = unsafe {
@@ -206,7 +252,48 @@ fn control(fd: &OwnedFd, request: libc::Ioctl) -> Result<(), Unavailable> {
         Ok(())
     }
 }
+
+// Status codes shared with port/events_port/src/lib.ves.
+const OK: u32 = 0;
+const LENGTH: u32 = 1;
+const METADATA: u32 = 2;
+const UNKNOWN_ID: u32 = 3;
+const DUPLICATE_ID: u32 = 4;
+const SIZE: u32 = 5;
+const NOT_SCHEDULED: u32 = 6;
+const REGRESSION: u32 = 7;
+
 fn decode(bytes: &[u8], ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavailable> {
+    let mut values = [0; COUNTER_PAIR];
+    let header = binding::pmu_decode_pair(bytes, &ids, &mut values).to_value();
+    if header.status == LENGTH {
+        return Err(Unavailable::new(
+            UnavailableReason::InvalidRead,
+            "group read length",
+        ));
+    }
+    if header.status == METADATA {
+        return Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "group read metadata",
+        ));
+    }
+    if header.status != OK {
+        return Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "group event IDs",
+        ));
+    }
+    Ok(Counts {
+        cycles: values[CYCLES_SLOT],
+        instructions: values[INSTRUCTIONS_SLOT],
+        enabled: header.enabled,
+        running: header.running,
+    })
+}
+
+#[cfg(test)]
+fn decode_rust(bytes: &[u8], ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavailable> {
     if bytes.len() != WORD_BYTES * PAIR_READ_WORDS {
         return Err(Unavailable::new(
             UnavailableReason::InvalidRead,
@@ -256,7 +343,50 @@ fn read_counts(fd: &OwnedFd, ids: [u64; COUNTER_PAIR]) -> Result<Counts, Unavail
     }
     decode(&bytes[..read as usize], ids)
 }
-fn delta(before: Counts, after: Counts) -> Result<CounterDelta, Unavailable> {
+#[cfg(vesper_port)]
+fn delta_vesper(before: Counts, after: Counts) -> Result<CounterDelta, Unavailable> {
+    const NOT_SCHEDULED: u32 = 6;
+    const REGRESSION: u32 = 7;
+    const NO_EVENTS: u32 = 8;
+    let delta = binding::pmu_pair_delta(
+        before.cycles,
+        before.instructions,
+        before.enabled,
+        before.running,
+        after.cycles,
+        after.instructions,
+        after.enabled,
+        after.running,
+    );
+    let (reason, operation) = match delta.status.get() {
+        0 => {
+            return Ok(CounterDelta {
+                provider: Provider::LinuxGroupRead,
+                cycles: delta.cycles,
+                instructions: delta.instructions,
+                enabled: delta.nanos,
+                running: delta.nanos,
+                _thread_bound: PhantomData,
+            });
+        }
+        REGRESSION => (UnavailableReason::CounterRegression, "counter delta"),
+        NOT_SCHEDULED => (
+            UnavailableReason::NotFullyScheduled,
+            "window enabled/running",
+        ),
+        NO_EVENTS => (UnavailableReason::NoEvents, "window hardware events"),
+        _ => (UnavailableReason::InvalidMetadata, "counter delta"),
+    };
+    Err(Unavailable::new(reason, operation))
+}
+
+#[cfg(not(vesper_port))]
+use delta_rust as delta;
+#[cfg(vesper_port)]
+use delta_vesper as delta;
+
+#[cfg(any(test, not(vesper_port)))]
+fn delta_rust(before: Counts, after: Counts) -> Result<CounterDelta, Unavailable> {
     let subtract = |a: u64, b: u64| {
         a.checked_sub(b)
             .ok_or_else(|| Unavailable::new(UnavailableReason::CounterRegression, "counter delta"))
@@ -331,14 +461,13 @@ impl PerfGroup {
         read_counts(&group.leader, group.ids)?;
         Ok(group)
     }
-    fn check_owner(&self) -> Result<(), Unavailable> {
-        if identity() != (self.process, self.thread) {
-            Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning process/thread",
-            ))
-        } else {
-            Ok(())
+    fn authority(&self) -> Authority {
+        Authority {
+            owner: (self.process, self.thread),
+            origin: self.origin,
+            generation: self.generation,
+            state: self.state,
+            groups: None,
         }
     }
     fn poison(&mut self) {
@@ -353,17 +482,7 @@ impl WindowObserver for PerfGroup {
     type Observation = CounterDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<Snapshot, Unavailable> {
-        self.check_owner()?;
-        if self.state != State::Disabled {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "before_window",
-            ));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Unavailable::new(UnavailableReason::Exhausted, "window generation"))?;
+        let generation = self.authority().begin(identity())?;
         let counts = match read_counts(&self.leader, self.ids) {
             Ok(c) => c,
             Err(e) => {
@@ -391,16 +510,15 @@ impl WindowObserver for PerfGroup {
         token: Snapshot,
         _: WindowCompletion,
     ) -> Result<CounterDelta, Unavailable> {
-        self.check_owner()?;
-        if token.origin != self.origin
-            || (token.process, token.thread) != (self.process, self.thread)
-            || self.state != State::Active(token.generation)
-        {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "after_window",
-            ));
-        }
+        self.authority().end(
+            identity(),
+            Claim {
+                origin: token.origin,
+                owner: (token.process, token.thread),
+                generation: token.generation,
+                samples: COUNTER_PAIR,
+            },
+        )?;
         if let Err(e) = control(&self.leader, PERF_EVENT_IOC_DISABLE) {
             self.poison();
             return Err(e);
@@ -439,6 +557,7 @@ impl Drop for PerfGroup {
 // Extended events (§41.1): L1D/LLC/branch/ref-cycles/SIMD/TMA where exposed.
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn open_encoded_attr(encoding: &EventEncoding, leader: Option<RawFd>) -> Attr {
     Attr {
         event_type: encoding.event_type,
@@ -458,7 +577,7 @@ fn open_encoded_attr(encoding: &EventEncoding, leader: Option<RawFd>) -> Attr {
 }
 
 fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = open_encoded_attr(encoding, leader);
+    let attr = encoded_attr_vesper(encoding, leader);
     // SAFETY: as open_event: initialized v0 attr alive for the call, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {
@@ -494,6 +613,28 @@ pub(crate) struct GroupCounts {
 }
 /// Decodes a `PERF_FORMAT_GROUP | ID | TOTAL_TIME_*` read of `ids.len()` events.
 pub(crate) fn decode_group(bytes: &[u8], ids: &[u64]) -> Result<GroupCounts, Unavailable> {
+    let mut values = vec![0; ids.len()];
+    let header = binding::pmu_decode_group(bytes, ids, &mut values).to_value();
+    let invalid = |what| Unavailable::new(UnavailableReason::InvalidMetadata, what);
+    match header.status {
+        OK => Ok(GroupCounts {
+            enabled: header.enabled,
+            running: header.running,
+            values,
+        }),
+        LENGTH => Err(Unavailable::new(
+            UnavailableReason::InvalidRead,
+            "extended group read length",
+        )),
+        METADATA => Err(invalid("extended group metadata")),
+        DUPLICATE_ID => Err(invalid("duplicate extended event ID")),
+        UNKNOWN_ID => Err(invalid("extended group event IDs")),
+        _ => Err(invalid("extended group status")),
+    }
+}
+
+#[cfg(test)]
+fn decode_group_rust(bytes: &[u8], ids: &[u64]) -> Result<GroupCounts, Unavailable> {
     let invalid = |what| Unavailable::new(UnavailableReason::InvalidMetadata, what);
     if ids.is_empty() || bytes.len() != WORD_BYTES * group_read_words(ids.len()) {
         return Err(Unavailable::new(
@@ -534,6 +675,38 @@ pub(crate) fn group_delta(
     before: &GroupCounts,
     after: &GroupCounts,
 ) -> Result<Vec<u64>, Unavailable> {
+    let mut delta = vec![0; before.values.len()];
+    match binding::pmu_group_delta(
+        before.enabled,
+        before.running,
+        &before.values,
+        after.enabled,
+        after.running,
+        &after.values,
+        &mut delta,
+    ) {
+        OK => Ok(delta),
+        NOT_SCHEDULED => Err(Unavailable::new(
+            UnavailableReason::NotFullyScheduled,
+            "extended event enabled/running",
+        )),
+        SIZE => Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "extended group size",
+        )),
+        REGRESSION => Err(Unavailable::new(
+            UnavailableReason::CounterRegression,
+            "extended event delta",
+        )),
+        _ => Err(Unavailable::new(
+            UnavailableReason::InvalidMetadata,
+            "extended delta status",
+        )),
+    }
+}
+
+#[cfg(test)]
+fn group_delta_rust(before: &GroupCounts, after: &GroupCounts) -> Result<Vec<u64>, Unavailable> {
     let sub = |a: u64, b: u64| {
         a.checked_sub(b).ok_or(Unavailable::new(
             UnavailableReason::CounterRegression,
@@ -692,14 +865,14 @@ impl PerfEventSet {
     pub fn unavailable(&self) -> &[(HardwareEvent, Unavailable)] {
         &self.unavailable
     }
-    fn check_owner(&self) -> Result<(), Unavailable> {
-        if identity() != (self.process, self.thread) {
-            return Err(Unavailable::new(
-                UnavailableReason::WrongProcessOrThread,
-                "owning process/thread",
-            ));
+    fn authority(&self) -> Authority {
+        Authority {
+            owner: (self.process, self.thread),
+            origin: self.origin,
+            generation: self.generation,
+            state: self.active.map_or(State::Disabled, State::Active),
+            groups: Some(self.groups.len()),
         }
-        Ok(())
     }
 }
 impl WindowObserver for PerfEventSet {
@@ -707,16 +880,7 @@ impl WindowObserver for PerfEventSet {
     type Observation = EventDelta;
     type Error = Unavailable;
     fn before_window(&mut self, _: Invocation, _: usize) -> Result<EventSetToken, Unavailable> {
-        self.check_owner()?;
-        if self.active.is_some() {
-            return Err(Unavailable::new(
-                UnavailableReason::InvalidState,
-                "extended before_window",
-            ));
-        }
-        let generation = self.generation.checked_add(1).ok_or_else(|| {
-            Unavailable::new(UnavailableReason::Exhausted, "extended window generation")
-        })?;
+        let generation = self.authority().begin(identity())?;
         let mut counts = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
             counts.push(
@@ -739,18 +903,15 @@ impl WindowObserver for PerfEventSet {
         token: EventSetToken,
         _: WindowCompletion,
     ) -> Result<EventDelta, Unavailable> {
-        self.check_owner()?;
-        // A token from another set (or an earlier window) never touches
-        // these counters: same origin, current generation, same shape.
-        if token.origin != self.origin
-            || self.active != Some(token.generation)
-            || token.counts.len() != self.groups.len()
-        {
-            return Err(Unavailable::new(
-                UnavailableReason::ForeignOrStaleToken,
-                "extended after_window",
-            ));
-        }
+        self.authority().end(
+            identity(),
+            Claim {
+                origin: token.origin,
+                owner: (self.process, self.thread),
+                generation: token.generation,
+                samples: token.counts.len(),
+            },
+        )?;
         let mut values = Vec::new();
         for (group, before) in self.groups.iter().zip(token.counts) {
             let result = before.and_then(|before| {
@@ -787,19 +948,13 @@ impl Drop for PerfEventSet {
 #[cfg(test)]
 mod extended_tests {
     use super::*;
-    const OK: u32 = 0;
-    const LENGTH: u32 = 1;
-    const METADATA: u32 = 2;
-    const UNKNOWN_ID: u32 = 3;
-    const DUPLICATE_ID: u32 = 4;
-    const SIZE: u32 = 5;
-    const NOT_SCHEDULED: u32 = 6;
-    const REGRESSION: u32 = 7;
 
     fn compare_read(bytes: &[u8], ids: &[u64]) {
         let mut values = vec![u64::MAX; ids.len()];
         let header = binding::pmu_decode_group(bytes, ids, &mut values).to_value();
-        match decode_group(bytes, ids) {
+        let expected = decode_group_rust(bytes, ids);
+        assert_eq!(decode_group(bytes, ids), expected);
+        match expected {
             Ok(read) => {
                 assert_eq!(header.status, OK);
                 assert_eq!(
@@ -825,8 +980,19 @@ mod extended_tests {
     #[test]
     fn vesper_extended_reads_cover_orders_truncation_and_bit_flips() {
         compare_read(&[], &[]);
+        let mut cases = 1;
         for n in 1..=MAX_GROUP_EVENTS {
             let ids: Vec<_> = (1..=n as u64).collect();
+            let mut compare = |data: &[u8]| {
+                compare_read(data, &ids);
+                cases += 1;
+                if n == COUNTER_PAIR {
+                    for requested in [[1, 2], [2, 1], [0, 1], [1, 0], [1, 1], [1, u64::MAX]] {
+                        assert_eq!(decode(data, requested), decode_rust(data, requested));
+                        cases += 1;
+                    }
+                }
+            };
             for offset in 0..n {
                 let mut raw = vec![n as u64, u64::MAX, u64::MAX];
                 for i in 0..n {
@@ -835,19 +1001,20 @@ mod extended_tests {
                 }
                 let mut bytes = words(&raw);
                 for len in 0..=bytes.len() {
-                    compare_read(&bytes[..len], &ids);
+                    compare(&bytes[..len]);
                 }
                 for i in 0..bytes.len() {
                     for bit in 0..u8::BITS {
                         bytes[i] ^= 1 << bit;
-                        compare_read(&bytes, &ids);
+                        compare(&bytes);
                         bytes[i] ^= 1 << bit;
                     }
                 }
                 bytes.push(0);
-                compare_read(&bytes, &ids);
+                compare(&bytes);
             }
         }
+        println!("flip-gate differential differences=0 cases={cases}");
     }
 
     #[test]
@@ -879,7 +1046,9 @@ mod extended_tests {
                     &b.values,
                     &mut values,
                 );
-                match group_delta(a, b) {
+                let expected = group_delta_rust(a, b);
+                assert_eq!(group_delta(a, b), expected);
+                match expected {
                     Ok(expected) => {
                         assert_eq!(status, OK);
                         assert_eq!(values, expected);
@@ -900,6 +1069,81 @@ mod extended_tests {
     }
     fn words(w: &[u64]) -> Vec<u8> {
         w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    #[ignore = "requires Linux perf_event_open hardware counters"]
+    fn live_group_parity() {
+        use std::io::Read;
+        const WINDOWS: usize = 64;
+        const WORK: usize = 4096;
+        let group = PerfGroup::open().unwrap();
+        let mut file = std::fs::File::from(group.leader.try_clone().unwrap());
+        let mut sample = || {
+            let mut bytes = [0; WORD_BYTES * PAIR_READ_WORDS];
+            assert_eq!(file.read(&mut bytes).unwrap(), bytes.len());
+            let fixed = decode_rust(&bytes, group.ids).unwrap();
+            assert_eq!(decode(&bytes, group.ids), Ok(fixed));
+            let extended = decode_group_rust(&bytes, &group.ids).unwrap();
+            assert_eq!(decode_group(&bytes, &group.ids).unwrap(), extended);
+            extended
+        };
+        let mut before = sample();
+        for _ in 0..WINDOWS {
+            control(&group.leader, PERF_EVENT_IOC_ENABLE).unwrap();
+            for i in 0..WORK {
+                std::hint::black_box(i);
+            }
+            control(&group.leader, PERF_EVENT_IOC_DISABLE).unwrap();
+            let after = sample();
+            let expected = group_delta_rust(&before, &after).unwrap();
+            assert!(expected.iter().all(|&v| v > 0));
+            assert_eq!(group_delta(&before, &after), Ok(expected));
+            before = after;
+        }
+    }
+
+    #[test]
+    #[ignore = "release ABBA timing"]
+    fn abba_group_read() {
+        use std::{hint::black_box, time::Instant};
+        const PAIRS: usize = 30;
+        const SAMPLES: usize = 20_000;
+        let ids = [11, 22];
+        let bytes = words(&[2, 100, 100, 12, 22, 34, 11]);
+        let before = decode_group_rust(&words(&[2, 10, 10, 3, 11, 1, 22]), &ids).unwrap();
+        let arm = |port: bool| {
+            let start = Instant::now();
+            for _ in 0..SAMPLES {
+                let data = black_box(bytes.as_slice());
+                let ids = black_box(ids);
+                let (pair, delta) = if port {
+                    let after = decode_group(data, &ids).unwrap();
+                    (
+                        decode(data, ids).unwrap(),
+                        group_delta(&before, &after).unwrap(),
+                    )
+                } else {
+                    let after = decode_group_rust(data, &ids).unwrap();
+                    (
+                        decode_rust(data, ids).unwrap(),
+                        group_delta_rust(&before, &after).unwrap(),
+                    )
+                };
+                black_box((pair, delta));
+            }
+            start.elapsed().as_nanos()
+        };
+        arm(false);
+        arm(true);
+        let mut pairs = Vec::with_capacity(PAIRS);
+        for _ in 0..PAIRS {
+            let first = arm(false);
+            let candidate = arm(true) + arm(true);
+            let reference = first + arm(false);
+            pairs.push(format!("{reference}:{candidate}"));
+        }
+        println!("flip-gate pairs group_read {}", pairs.join(" "));
     }
     #[test]
     fn group_reads_decode_in_id_order_and_reject_malformed_metadata() {
@@ -1001,6 +1245,86 @@ mod extended_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(vesper_port)]
+    #[test]
+    fn fixed_delta_boundaries() {
+        let values = [0, 1, 2, 1 << 63, u64::MAX - 1, u64::MAX];
+        let mut snapshots = Vec::new();
+        for cycles in values {
+            for instructions in values {
+                for enabled in values {
+                    for running in values {
+                        snapshots.push(Counts {
+                            cycles,
+                            instructions,
+                            enabled,
+                            running,
+                        });
+                    }
+                }
+            }
+        }
+        let fields = |d: CounterDelta| (d.provider, d.cycles, d.instructions, d.enabled, d.running);
+        let mut cases = 0;
+        for &before in &snapshots {
+            for &after in &snapshots {
+                assert_eq!(
+                    delta_vesper(before, after).map(fields),
+                    delta_rust(before, after).map(fields),
+                    "{before:?} -> {after:?}"
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 1_679_616);
+        println!("\nflip-gate differential differences=0 cases={cases}");
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "release ABBA timing without kernel reads"]
+    fn abba_fixed_delta() {
+        use std::{hint::black_box, time::Instant};
+        const ROUNDS: usize = 30;
+        const SAMPLES: u64 = 500_000;
+        const WARMUP: u64 = 10_000;
+        fn arm<const VESPER: bool>(samples: u64) -> u128 {
+            let start = Instant::now();
+            for _ in 0..samples {
+                let before = black_box(Counts {
+                    cycles: 101,
+                    instructions: 307,
+                    enabled: 17,
+                    running: 11,
+                });
+                let after = black_box(Counts {
+                    cycles: 130,
+                    instructions: 407,
+                    enabled: 59,
+                    running: 53,
+                });
+                let result = if VESPER {
+                    delta_vesper(before, after)
+                } else {
+                    delta_rust(before, after)
+                };
+                black_box(result.unwrap());
+            }
+            start.elapsed().as_nanos()
+        }
+        arm::<false>(WARMUP);
+        arm::<true>(WARMUP);
+        let mut pairs = Vec::new();
+        for _ in 0..ROUNDS {
+            let a = arm::<false>(SAMPLES);
+            let b = arm::<true>(SAMPLES);
+            let c = arm::<true>(SAMPLES);
+            let d = arm::<false>(SAMPLES);
+            pairs.push(format!("{}:{}", a + d, b + c));
+        }
+        println!("\nflip-gate pairs fixed_delta {}", pairs.join(" "));
+    }
+
     fn wire(words: [u64; 7]) -> Vec<u8> {
         words.into_iter().flat_map(u64::to_le_bytes).collect()
     }
@@ -1212,14 +1536,22 @@ mod tests {
             assert_eq!(bytes, native);
         }
 
+        let mut cases = 0;
         for leader in [None, Some(0), Some(17)] {
             let first = leader.is_none();
-            for config in [0, 1, 1 << 63, u64::MAX] {
+            let bits = (0..u64::BITS).map(|bit| 1u64 << bit);
+            for config in bits.chain([0, u64::MAX]) {
                 compare(
                     pmu_group_attr(config, first),
                     open_event_attr(config, leader),
                 );
+                assert_eq!(
+                    group_attr_vesper(config, leader),
+                    open_event_attr(config, leader)
+                );
                 let direct = crate::rdpmc::rdpmc_attr(config, leader);
+                assert_eq!(crate::rdpmc::rdpmc_attr_vesper(config, leader), direct);
+                cases += 2;
                 compare(pmu_rdpmc_attr(config, direct.bp_addr, first), direct);
                 for event_type in [0, 4, u32::MAX] {
                     for config1 in [0, 3, 1 << 63, u64::MAX] {
@@ -1234,10 +1566,59 @@ mod tests {
                             pmu_event_attr(event_type, config, config1, first),
                             open_encoded_attr(&event, leader),
                         );
+                        assert_eq!(
+                            encoded_attr_vesper(&event, leader),
+                            open_encoded_attr(&event, leader)
+                        );
+                        cases += 1;
                     }
                 }
             }
         }
+        println!("flip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
+    #[ignore = "release timing for Linux attribute construction"]
+    fn abba_perf_attributes() {
+        use std::{hint::black_box, time::Instant};
+        const ROUNDS: usize = 30;
+        const SAMPLES: u64 = 50_000;
+        let event = EventEncoding {
+            event: HardwareEvent::RefCycles,
+            event_type: 4,
+            config: 0x1234,
+            config1: 0x5678,
+            source: "fixture".into(),
+        };
+        let arm = |port: bool| {
+            let start = Instant::now();
+            for config in 0..SAMPLES {
+                let leader = black_box((config % 2 == 0).then_some(17));
+                let config = black_box(config);
+                let event = black_box(&event);
+                if port {
+                    black_box(group_attr_vesper(config, leader));
+                    black_box(crate::rdpmc::rdpmc_attr_vesper(config, leader));
+                    black_box(encoded_attr_vesper(event, leader));
+                } else {
+                    black_box(open_event_attr(config, leader));
+                    black_box(crate::rdpmc::rdpmc_attr(config, leader));
+                    black_box(open_encoded_attr(event, leader));
+                }
+            }
+            start.elapsed().as_nanos()
+        };
+        arm(false);
+        arm(true);
+        let mut pairs = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let first = arm(false);
+            let candidate = arm(true) + arm(true);
+            let reference = first + arm(false);
+            pairs.push(format!("{reference}:{candidate}"));
+        }
+        println!("flip-gate pairs attributes {}", pairs.join(" "));
     }
 }
 
@@ -1275,6 +1656,55 @@ mod authority_tests {
             _thread_bound: PhantomData,
         }
     }
+    #[test]
+    fn rejected_fixed_token_owner_preserves_live_generation() {
+        let mut group = group();
+        group.generation = 7;
+        group.state = State::Active(group.generation);
+        let mut wrong = token(&group, group.generation);
+        wrong.thread = !wrong.thread;
+        assert_eq!(
+            group.after_window(wrong, completion()).unwrap_err(),
+            Unavailable::new(UnavailableReason::ForeignOrStaleToken, "after_window")
+        );
+        assert_eq!(group.state, State::Active(group.generation));
+    }
+
+    #[test]
+    fn malformed_extended_shape_does_not_consume_the_real_token() {
+        let mut set = PerfEventSet::open_with(&[HardwareEvent::SimdOperations], |event| {
+            Err(Unavailable::new(
+                UnavailableReason::EventNotExposed,
+                event.name(),
+            ))
+        })
+        .unwrap();
+        let valid = set.before_window(invocation(), 1).unwrap();
+        let wrong = EventSetToken {
+            origin: valid.origin,
+            generation: valid.generation,
+            counts: vec![Err(Unavailable::new(
+                UnavailableReason::InvalidRead,
+                "fixture",
+            ))],
+            _thread_bound: PhantomData,
+        };
+        assert_eq!(
+            set.after_window(wrong, completion()).unwrap_err(),
+            Unavailable::new(
+                UnavailableReason::ForeignOrStaleToken,
+                "extended after_window"
+            )
+        );
+        assert_eq!(set.active, Some(valid.generation));
+        let delta = set.after_window(valid, completion()).unwrap();
+        assert!(matches!(
+            delta.get(HardwareEvent::SimdOperations),
+            Some(Err(_))
+        ));
+        assert_eq!(set.active, None);
+    }
+
     fn invocation() -> Invocation {
         Invocation {
             arm: vesper_bench::Arm::Baseline,

@@ -1,6 +1,6 @@
 # Flux Kafka packages and verification
 
-Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. The production Kafka driver is the Rust client, which uses Rust compression, TLS and SASL by default; the `vesper-kafka-codecs` feature selects Vesper compression and decompression for Kafka record batches. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Apart from the codecs, they run only in the tests and live checks described here.
+Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. The production Kafka driver is the Rust client over Rust sockets. It uses Vesper for TLS 1.3, SASL and the compression and decompression of Kafka record batches. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Apart from the codecs, TLS and SASL, they run only in the tests and live checks described here.
 
 | Package | Scope |
 | --- | --- |
@@ -10,8 +10,8 @@ Flux routes Kafka request framing, response parsing, the consumer protocol and r
 | `@vesper/flux-sasl` | Kafka PLAIN and non-channel-bound SCRAM-SHA-256/512. The caller sets the PBKDF2 work limit. |
 | `@vesper/flux-auth` | Kafka SASL handshake, correlation checks, PLAIN and SCRAM exchanges, and verification of the server response. The state machine owns the nonce. Pass the complete response without the length prefix to `auth_next`. An empty next request signals success. Discard the exchange on error. |
 | `@vesper/flux-tls` | Stream TLS 1.3 with X25519 and AES-128-GCM, optional ALPN, record fragmentation and key updates. Callers can pin a leaf and key or authenticate a chain against explicit trust anchors, a DNS name or IP address, and Unix time. |
-| `@vesper/flux-pulse` | Linux epoll I/O through Pulse on a host-connected TCP descriptor. The caller retains the descriptor and closes the Pulse handle before releasing it. |
-| `@vesper/flux-channel` | TLS over Pulse for one outstanding Kafka request at a time. Vesper performs the handshake and record I/O, bounds the response and checks correlation IDs. Call `channel_negotiate` to cache broker API ranges before `channel_authenticate` drives PLAIN or SCRAM. Unsupported API versions fail before transmission. Transport errors retire the stream. |
+| `@vesper/flux-pulse` | Sockets on Linux, macOS and Windows: dialing a broker (`tcp_open`, `tcp_close`, `tcp_now_ms`, `tcp_sleep_ms`) and transfers over a host-connected TCP descriptor. Linux moves the bytes through Pulse's epoll driver. macOS (`src-macos`) and Windows (`src-windows`) wait with `poll` and `WSAPoll` and transfer with `recv` and `send`. A Windows SOCKET is a kernel handle that fits 32 bits, so descriptors are `i32` on every system. The caller retains a borrowed descriptor and closes the handle before releasing it. |
+| `@vesper/flux-channel` | TLS over `@vesper/flux-pulse` sockets for one outstanding Kafka request at a time. Vesper performs the handshake and record I/O, bounds the response and checks correlation IDs. Call `channel_negotiate` to cache broker API ranges before `channel_authenticate` drives PLAIN or SCRAM. Unsupported API versions fail before transmission. Transport errors retire the stream. |
 
 For chain authentication, create a fresh store with `trust_store_new`, add
 externally trusted DER roots with `trust_store_anchor`, and supply CRLs
@@ -34,24 +34,24 @@ one attempt. Each socket operation still uses the channel's I/O timeout.
 The caller selects a connection for the returned node and handles transport
 failures by replacing that connection.
 
-`channel_dial` takes a resolved IPv4 or IPv6 address, port, scope ID, timeout, server name and trusted leaf and key. Vesper owns this nonblocking Linux socket through connection setup, TLS and retirement. `channel_open` also accepts a borrowed descriptor. After negotiation, use `channel_next_id` with a Flux encoder and `channel_request` to check its ID and receive the response body. This handles classic and flexible response headers and wraps the signed counter. The lower-level `channel_call` returns the response including its header and excluding the length prefix. The host calls `channel_close` before dropping the TCP stream. The channel makes a best-effort TLS close notification on a clean shutdown.
+`channel_dial` takes a resolved IPv4 or IPv6 address, port, scope ID, timeout, server name and trusted leaf and key. Vesper owns this nonblocking socket through connection setup, TLS and retirement. `channel_open` also accepts a borrowed descriptor. After negotiation, use `channel_next_id` with a Flux encoder and `channel_request` to check its ID and receive the response body. This handles classic and flexible response headers and wraps the signed counter. The lower-level `channel_call` returns the response including its header and excluding the length prefix. The host calls `channel_close` before dropping the TCP stream. The channel makes a best-effort TLS close notification on a clean shutdown.
 
 ## Durable checkpoint policy
 
-Enable `vesper-spine-policy` to accumulate whole signed batches, choose
-geometric merges, and select the next node to rewrite when a manifest
-would exceed the restore limits. The Vesper accumulator charges work
+Vesper accumulates whole signed batches, chooses geometric merges, and
+selects the next node to rewrite when a manifest would exceed the restore
+limits. The Vesper accumulator charges work
 before inserting each row. Its two-word weights let a subtraction negate
 the minimum signed 64-bit value before cancellations. The host
 validates executor identity, reads and writes CAS objects, and publishes
-the checkpoint only after validation. Without the feature Flux uses the
-row-at-a-time adapter and the Rust policy.
+the checkpoint only after validation. The Rust row-at-a-time policy is the
+test oracle.
 
-Run `cargo test -p vesper-flux --release --features vesper-spine-policy --lib --test checkpoints --test durable`
-and repeat without the feature. The differential tests cover 1,500 seeded
+Run `cargo test -p vesper-flux --release --lib --test checkpoints --test durable`.
+The differential tests cover 1,500 seeded
 spine states, 4,500 fold choices, and 3,960 signed-batch comparisons,
 including the remaining work budget on failure. For timing, run
-`cargo test -p vesper-flux --release --features vesper-spine-policy --lib -- --ignored --nocapture --test-threads=1`.
+`cargo test -p vesper-flux --release --lib -- --ignored --nocapture --test-threads=1`.
 The fold benchmark includes conversion to the Vesper word slice. The
 batch benchmark adds and subtracts the same 4,096-row set with warm row
 views. Neither benchmark includes CAS access.
@@ -64,8 +64,8 @@ The index tests independently build the little-endian headers, positions, owners
 
 ## Kafka sink batches
 
-`vesper-kafka-batches` includes progress recovery and groups weighted
-rows by output partition. The Vesper planner counts destinations, computes
+The sink recovers progress and groups weighted rows by output partition
+in Vesper. The Vesper planner counts destinations, computes
 exclusive ends and places each row in the next free slot of its partition.
 It preserves input order and marks each full batch and final partial batch.
 The adapter uses these indices to borrow the original cells. The host
@@ -79,8 +79,8 @@ partitions, excluding network and encoding.
 
 ## Kafka sink recovery
 
-Enable `vesper-kafka-progress` to validate the stable OffsetFetch result
-before resuming output. Rust passes the sorted map as partition IDs, signed
+The sink validates the stable OffsetFetch result in Vesper before resuming
+output. Rust passes the sorted map as partition IDs, signed
 offsets, concatenated metadata and exclusive field ends. The Vesper validator
 requires either an empty group or one entry for every partition. It checks
 the circuit tag before the epoch and partition bounds on each row, preserving
@@ -97,20 +97,20 @@ Kafka I/O and the publication transaction use the Rust host client.
 
 ## Quarry recovery
 
-Enable `vesper-quarry-scan` to validate recovered records in Vesper.
-Quarry runs its own rollback and returns the physical record IDs.
+Vesper validates recovered records. Quarry runs its own rollback and
+returns the physical record IDs.
 The scan borrows each record, keeps only its epoch, kind and width for
 validation, then returns the commit record index and output count.
-The Rust loader is the default and the comparison oracle.
+The Rust loader is the comparison oracle in tests.
 
-Enable `vesper-quarry-txn` to include the scan and use Vesper for the
-write order and the decision to abort, commit or checkpoint. The final
+Vesper also decides the write order and whether to abort, commit or
+checkpoint. The final
 insert or update must succeed before Vesper proposes a checkpoint count.
 The host publishes that count and the new record after Quarry commits,
 before it attempts the checkpoint. A checkpoint error can therefore
 follow a durable commit. The host retains the database handles and I/O.
 
-With `vesper-quarry-outputs`, Vesper reconstructs each epoch from the
+Vesper reconstructs each epoch from the
 scanned records. It reads declarations before output rows, checks row
 widths in scan order and consolidates weights in unsigned epoch order.
 The last declaration for each epoch determines its width. Empty epochs
@@ -133,11 +133,11 @@ scan operations separately from database I/O.
 | `end_to_end_over_files_with_kill_resume_and_rescale` | Uses the filesystem device and restores a checkpoint with a new worker count. |
 | `cluster_over_a_quarry_sink_survives_faults_at_many_steps` | Checks recovery during scheduled cluster failures. |
 
-Run `cargo test --release -p vesper-flux --features vesper-quarry-scan --lib --test sources_sinks`.
-For scan timing, run `cargo test --release -p vesper-flux --features vesper-quarry-scan --lib recovery_abba -- --ignored --nocapture`.
+Run `cargo test --release -p vesper-flux --lib --test sources_sinks`.
+For scan timing, run `cargo test --release -p vesper-flux --lib recovery_abba -- --ignored --nocapture`.
 Both timing arms operate on the same decoded database scan and exclude storage I/O.
 
-Run `cargo test --release -p vesper-flux --features vesper-quarry-txn --lib transaction_abba -- --ignored --nocapture`
+Run `cargo test --release -p vesper-flux --lib transaction_abba -- --ignored --nocapture`
 to time 32 transactions of eight rows on a fresh Quarry simulated device
 per arm. Each arm checks the recovered record and all outputs outside the timer.
 
@@ -145,18 +145,18 @@ per arm. Each arm checks the recovered record and all outputs outside the timer.
 
 `kafka-4.3.2.wire` contains one real PLAINTEXT exchange recorded on loopback from the SHA-512-verified Apache Kafka 4.3.2 release used by the Flux workflow. It contains 12 alternating request and response pairs, each frame including its big-endian signed 32-bit Kafka length. It contains no passwords or private keys.
 
-`replay_apache_kafka_4_3_2` in `src/kafka_compression_tests.rs` rebuilds all requests byte for byte. It checks API versions, topic creation, metadata, one Produce and Fetch pair per codec, and the final offset. To refresh the fixture, pass a recorder to `exercise_broker` against a fresh one-node KRaft broker and concatenate each request followed by its complete response. Preserve the fixture topic, client ID, timestamps and codec order. The Linux Pulse tests serve the same responses over plain TCP and a rustls TLS 1.3 loopback connection.
+`replay_apache_kafka_4_3_2` in `src/kafka_compression_tests.rs` rebuilds all requests byte for byte. It checks API versions, topic creation, metadata, one Produce and Fetch pair per codec, and the final offset. To refresh the fixture, pass a recorder to `exercise_broker` against a fresh one-node KRaft broker and concatenate each request followed by its complete response. Preserve the fixture topic, client ID, timestamps and codec order. The Pulse tests serve the same responses over plain TCP and a rustls TLS 1.3 loopback connection.
 
 ## Local checks
 
-With `vesper-kafka-codecs`, the source and sink use the same Vesper batch codecs as the standalone client. Rust is the independent compression oracle in tests. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
+The source and sink use the same Vesper batch codecs as the standalone client. The `flate2`, `lz4_flex`, `snap` and `zstd` crates are the independent compression oracles in tests only. The Xerial decoder distinguishes truncated framing from corrupt Snappy blocks and preserves the expansion limit when a prior block exceeds it.
 
 Run the crate unit tests for compression differentials and replay. The opt-in timing test measures encode plus decode on the same deterministic payload in Rust, Vesper, Vesper, Rust order.
 
 ```
 cargo test -p vesper-flux --lib
-cargo test --release -p vesper-flux --features vesper-kafka-codecs --lib
-cargo test --release -p vesper-flux --features vesper-kafka-codecs --test kafka -- --test-threads=1
+cargo test --release -p vesper-flux --lib
+cargo test --release -p vesper-flux --test kafka -- --test-threads=1
 cargo test --release -p vesper-flux --lib compression_abba -- --ignored --nocapture
 ```
 
