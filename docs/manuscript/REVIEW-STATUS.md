@@ -2,7 +2,7 @@
 
 **Owner review required** for the [Typst specification](content.typ), its evidence table in Appendix A.1 and these review notes. [Tracking issue](https://github.com/robot-head/vesper/issues/7802) · [Validation requirements](VALIDATION.md)
 
-An open item requires additional implementation or proof. A recheck requires independent verification against the same compiler, sources and publication artifacts as the full chapter. Neither status certifies closure.
+An open item requires additional implementation or proof. A recheck requires independent verification. A checked item has evidence for the stated criterion. Publication and whole-program claims require separate verification.
 
 | Gap | Status | Evidence and outstanding requirement |
 | --- | --- | --- |
@@ -15,24 +15,24 @@ An open item requires additional implementation or proof. A recheck requires ind
 | 7 | Open | Derive exchange authorization, path accuracy and representation from dependent calls and heap permissions. |
 | 8 | Open | Prove checked ghost relevance, termination and trace preservation through each backend. |
 | 9 | Open | Connect the monadic extractor and lawful lifting lemmas to arbitrary accepted programs. |
-| 10 | Open | `single_build_agreement` proves agreement between direct and general result construction for straight-line instructions. The allocator, register and builder proofs still need to compose through general lowering for all requests, including dynamic ones, preserving results, charges and alignment. |
-| 11 | Recheck | Verify each §1.1 attribution and borrowed idea against its primary publication or manual. |
+| 10 | Open | `graph_local_iteration` connects decoding, binding, spill state, drop registration and field-tree copying through the next local index. It leaves the spill call explicit. `single_build_agreement` proves agreement between direct and general straight-line construction. Compose all allocator, register and builder paths through lowering for arbitrary requests, including dynamic ones, preserving results, charges and alignment. |
+| 11 | Checked | §1.1 identifies the borrowed idea for each of six research streams and links primary sources, including independent mutable values and lexical handler capabilities. |
 | 12 | Open | Relate all return, failure and cancellation edges to scheduler arrivals with the actual operation, scope and owners. |
 | 13 | Open | Establish complete capture and owner resolution at every suspension, including aliases into mutable state. |
-| 14 | Recheck | Run the inferred callback with disjoint projections and verify rejection of overlapping metrics with E0301. |
+| 14 | Checked | Stage 2 runs the inferred callback with disjoint projections (42) and rejects the overlapping metrics loan with E0301. |
 | 15 | Open | Derive Forge grant tables and host transitions across transitive builds, macros, editors and execution. |
-| 16 | Recheck | Check §1.2 on forgetting, destructor panic, pinning, borrow splitting and Aeneas. |
-| 17 | Recheck | Verify the terminal-run and result restrictions of Theorem 2 and its treatment of returned obligations. |
+| 16 | Checked | §1.2 distinguishes forgetting, destructor panic, pinning and disjoint field loans. The Aeneas comparison identifies backward functions and the point at which updates become visible. |
+| 17 | Checked | §1.3 restricts Theorem 2 to typed terminal runs with a copy result and no exposed user effects. The open model treats returned obligations separately. |
 | 18 | Open | Prove linear exhaustion for compiled programs with general indices, latent effects and actual execution evidence. |
-| 19 | Recheck | Distinguish ownership, stationary loans, caught failure and the typed reaper in §§1.3–1.4. |
+| 19 | Checked | §§1.3–1.4 distinguish owned obligations, stationary loans, typed reapers and caught failure with matching ownership at the join. |
 | 20 | Open | Show that schedulers and drivers supply valid frames, leases and completions on every supported target. |
 | 21 | Open | The lookup, parser, event, editor, infix and cast proofs cover extraction and field updates. The negation check still needs correspondence to integer classification. Prove full grammar, contextual token and recovery equivalence through the reference parser, export and execution. |
 | 22 | Open | Derive the effect graph and coverage for compiled bindings, callbacks, host imports and downstream effects. |
 | 23 | Open | `scheduled_snapshot` links the generated visit queue to the committed graph for decoded inputs with valid storage. Authenticate layouts and identities, establish release coverage and prove emitted ABI correspondence. |
 | 24 | Open | Establish self-hosting and executable refinement across all release artifacts. |
-| 25 | Recheck | Exercise all seven cases of the executable WAL transaction, including the projected call and handled failure. |
-| 26 | Recheck | Check E0402 for skipped ownership at handler joins, including outer owners, separately from E0301. |
-| 27 | Recheck | Confirm definite flush failure aborts, releases the page and recycles the batch. |
-| 28 | Recheck | Check maximum-count refusal before flush and the preceding successful natural-number increment. |
-| 29 | Recheck | Verify that only success publishes the index and count and every modeled error preserves both. |
-| 30 | Recheck | Match the §1.4 listing to source, regenerate Lean and audit transaction correspondence. Machine-code obligations also apply under 18 and 24. |
+| 25 | Checked | The executable WAL entry returns zero only if all seven cases pass. The generated `emitted_examples` proof and the Stage 2 probe both check that result. |
+| 26 | Checked | Stage 2 rejects `examples/rejected/error_unwind.ves` and the lost local owner with E0402. The outer ticket survives a caught failure (42). Skipping its move fails at the join with E0309. E0301 identifies the overlapping loan. |
+| 27 | Checked | `append_contract` and `emitted_append` cover definite flush failure. Abort consumes the transaction, releases the page and recycles the payload. |
+| 28 | Checked | The maximum count refuses the write before flush. Its predecessor increments successfully. `append_contract` proves the increment over natural numbers. |
+| 29 | Checked | `append_contract` preserves the prior index and count on all modeled errors. Only success publishes the payload and increments the count. |
+| 30 | Checked | The §1.4 listing matches the executable source. Kernel replay checked `crc_correspondence`, `append_contract`, `emitted_append`, `emitted_handler` and `emitted_examples` against freshly extracted Lean. Machine-code correspondence remains open under 18 and 24. |

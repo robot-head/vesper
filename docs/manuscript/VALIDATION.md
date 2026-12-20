@@ -10,6 +10,12 @@ Run from the repository root. Uppercase arguments denote paths to the named tool
 | --- | --- |
 | `bazel build //:cli_wasm //:port_builder //:vesper_shipped_compiler` | A composed CLI, a Stage 2 builder and the shipped native executable. |
 | `aspect manuscript test` | Structural checks on the evidence tasks. |
+| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only nested_projections_through_an_inferred_callback` | Both projections checked. Disjoint returns 42 and overlapping fails with E0301. |
+| `WASMTIME run --dir . CLI.wasm check examples/rejected/error_unwind.ves --json` | One E0402 on the abortable call while `tx` is live. |
+| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_wal_exits_preserve_ownership` | The WAL executable returns zero and unwinding past the owner fails with E0402. |
+| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only result_propagation_stops_at_the_matching_handler` | All three cases checked. The outer ticket yields 42, the lost local gives E0402 and the skipped move gives E0309. |
+| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only fail_effect_calls_preserve_the_enclosing_obligations` | Four cases check the borrowed owner, skipped move and two ways of losing a local ticket. |
+| `aspect manuscript grammar-evidence -- LEAN` | Verify the 731 grammar rules, 78,358 decisions and 250 traces, including escrow and negative controls. Replay the 37 theorem roots. |
 | `WASMTIME run --dir . CLI.wasm test packages/vesper-loom-calculus/src/solve.ves --json` | All 34 solver tests pass, including `test_visit_queue`, where the snapshot contains two live edges after three edge writes. The Chapter 1 audit checks `scheduled_graph` and `scheduled_snapshot` for arbitrary valid inputs. |
 | `aspect manuscript arena-evidence -- tests/fixtures/lean_extract/arena/allocate_once.ves LEAN WASMTIME CLI.wasm` | Check both linked allocator symbols against the original and optimized extractions. General lowering and dynamic requests require the Chapter 1 gate and the additional proof in item 10. |
 | `aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm` | Byte equality for the WAL core, source and listing correspondence, and kernel replay. |
