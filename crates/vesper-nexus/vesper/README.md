@@ -186,9 +186,12 @@ The native reader applies these limits independently.
 | Member references across all expanded scopes | 1,048,576 |
 | Parsed type depth per declaration | 100 |
 | Generated type traversal frames | Number of tokens |
-| Generated output per language | 8 MiB |
+| Traversal steps per expanded type | 8,388,608 |
+| World selection diagnostic | 8 MiB |
 
 Each source token consumes at least one byte. Tables for packages, scopes, aliases and declarations grow as the reader consumes tokens. Each declaration stored during world expansion contributes at least one member reference. Unselected worlds containing the same single unmodified include share a range of references when no types are hidden by feature gates. The selected world retains its own range for binding names.
+
+Guest and host text grow in managed byte sequences as declarations are emitted. The generator checks combined fragment lengths against the native ABI slice size before appending. Both complete texts must fit in memory. The type traversal budget bounds repeated expansion of shared aliases independently of the size of the generated file.
 
 The reader reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. The public Rust generator uses the full WIT grammar and accepts some inputs beyond these native limits.
 
