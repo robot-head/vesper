@@ -1,4 +1,4 @@
-//! Compile the Vesper libraries `flux`, `flux_sasl` and `flux_tls` (the Loom
+//! Compile the Vesper libraries `flux`, `flux_sasl`, `flux_tls` and `flux_channel` (the Loom
 //! packages in vesper/) into static libraries and check the committed binding (see
 //! docs/maintenance/porting-a-crate.md).
 fn main() {
@@ -26,6 +26,10 @@ fn main() {
         .build();
     vesper_port_harness::Port::new("flux_tls", "vesper/tls")
         .binding("port/tls_binding.rs")
+        .build();
+    // The Kafka channel: sockets, TLS, SASL, framing and the cluster client.
+    vesper_port_harness::Port::new("flux_channel", "vesper/channel")
+        .binding("port/channel_binding.rs")
         .build();
 }
 

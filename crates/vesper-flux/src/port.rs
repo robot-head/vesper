@@ -38,6 +38,11 @@ pub(crate) mod sasl_binding;
 #[path = "../port/tls_binding.rs"]
 pub(crate) mod tls_binding;
 
+#[allow(unsafe_code, missing_docs, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/channel_binding.rs"]
+pub(crate) mod channel_binding;
+
 use binding::{CdcErr, CircErr, ClErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
 
 fn zset_error(e: ZErr) -> Error {
