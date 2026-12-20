@@ -1,4 +1,5 @@
 import ModalExtracted
+import ArenaParserProofs
 import ScopedMemory
 
 -- The generated verification module supplies total definitions and
