@@ -56,6 +56,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-check-regions-seqs",
     "packages/vesper-check-tensor-types",
     "packages/vesper-check-world",
+    "packages/vesper-chorus-durable",
+    "packages/vesper-chorus-durable-probe",
     "packages/vesper-chroma-kit",
     "packages/vesper-cli",
     "packages/vesper-cli-commands",
