@@ -1877,7 +1877,8 @@ pub fn foreign_target_refusal(
 // function of another architecture than the object `triple`: the error text
 // (`cpu::code_for`), or empty. The first call by program order is reported.
 pub fn foreign_cpu_refusal(in p: Program, in names: Names, in triple: Slice[u8]) -> ChunkSeq[u8] {
-    cpu_calls(in p, in names, in triple, in ChunkSeq::new[bool]())
+    let all = ChunkSeq::new[bool]();
+    cpu_calls(in p, in names, in triple, in all.as_slice())
 }
 
 // Only build an entry graph when a target mismatch actually exists. A
@@ -1901,7 +1902,11 @@ pub fn object_cpu_refusal(
             return refusal;
         }
     }
-    let mut todo = ChunkSeq::new[u64]();
+    // Mark a function on enqueue so each graph uses at most one slot.
+    let queued = p.fn_count();
+    let mut todo = ChunkSeq::with_capacity[u64](queued);
+    todo.resize(queued, 0);
+    let mut end: u64 = 0;
     let mut live = ChunkSeq::new[bool]();
     live.resize(p.insts.len(), false);
     for ri in 0..roots.len() {
@@ -1910,14 +1915,16 @@ pub fn object_cpu_refusal(
         if row == NONE64 {
             return refusal;
         }
-        todo.push(row);
-    }
-    while let Option::Some(fi) = todo.pop() {
-        let f = p.function(fi);
-        if rows.try_get(w(f.name)).unwrap_or(NONE64) == NONE64 {
-            continue;
+        if row != queued {
+            rows.try_set(name, queued);
+            todo.try_set(end, row);
+            end = end +% 1;
         }
-        rows.try_set(w(f.name), NONE64);
+    }
+    let mut at: u64 = 0;
+    while at < end {
+        let f = p.function(u64_at(in todo, at));
+        at = at +% 1;
         for bi in f.b0..(f.b0 +% f.bc) {
             let block = p.block(bi);
             for ii in block.i0..(block.i0 +% block.ic) {
@@ -1934,22 +1941,25 @@ pub fn object_cpu_refusal(
                     } else {
                         inst.a
                     };
-                    let row = rows.try_get(p.op(operand)).unwrap_or(NONE64);
-                    if row != NONE64 {
-                        todo.push(row);
+                    let symbol = p.op(operand);
+                    let row = rows.try_get(symbol).unwrap_or(NONE64);
+                    if row < queued {
+                        rows.try_set(symbol, queued);
+                        todo.try_set(end, row);
+                        end = end +% 1;
                     }
                 }
             }
         }
     }
-    cpu_calls(in p, in names, in triple, in live)
+    cpu_calls(in p, in names, in triple, in live.as_slice())
 }
 
 fn cpu_calls(
     in p: Program,
     in names: Names,
     in triple: Slice[u8],
-    in live: ChunkSeq[bool],
+    in live: Slice[bool],
 ) -> ChunkSeq[u8] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..p.insts.len() {
