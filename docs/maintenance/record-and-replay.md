@@ -107,6 +107,54 @@ once, the replacement `to`, and the tests that must then fail (`fails`).
 restores the file. A mutant counts as caught only when the failure is a
 mismatch, not exhausted fuel.
 
+## Float replays
+
+`tests/replay/core-float` replays the sine and cosine tests of `vesper-core`.
+The float prelude (`vesper.float.ieee754/1`) is Vesper text that the checker
+splices into every program that calls `sin_f64`, `cos_f64`, `sin_f32` or
+`cos_f32`: the functions, the fdlibm kernels and the Payne-Hanek reduction by
+pi/2. The package defines that text itself, as the last bytes of
+`src/main.ves`, and runs it:
+
+- `data/trig.calls` holds rows of an argument, its reference sine and its
+  reference cosine (patterns of bits), each with the result `n0`, no mismatches: small and medium angles, the
+  Cody-Waite to Payne-Hanek threshold, large and extreme values, worst cases
+  near multiples of pi/2 (references from a 1984-bit reduction), every power
+  of two from 2^20 to 2^1023, and `f32` values. Every row is checked for the
+  argument and for its negation, within one ulp.
+- `prelude_is_the_checker_source` holds the text at the end of `src/main.ves`
+  byte for byte to what `@vesper/check-collect` `float_source_masks` returns,
+  so the text that runs is the text that ships. `src/main.ves` is excluded
+  from `vesper fmt` for the same reason.
+- `test_rem_pio2_constants` looks for the 21 words of 2/pi and the three parts
+  of pi/2 in the reduction, as the 1344-bit and 1984-bit computations give
+  them. `test_rem_pio2_uses_only_total_shifts` requires every shift of the
+  reduction to be total (`<<%`, `>>%`) or by a literal below 64, so it cannot
+  fail with an arithmetic overflow.
+- `test_special_values` covers the signed zeros, NaN and the infinities.
+
+The rows are the answers of the Rust standard library's `sin` and `cos`,
+recorded once from the Rust crate. A built-in call of the same functions is
+not replayed here (issue 8793).
+
+## Diagnostic replays
+
+`tests/replay/core-diagnostics` replays the JSON that `serde_json` wrote for the
+`Diagnostic` of `vesper-core`. A call is `diagnostics_json` of `@vesper/driver`
+on a record stream (the layout its source describes: count, then per
+diagnostic the code, the message, the span, the related labels and the help),
+and its result is the compact JSON bytes:
+
+```
+diagnostics_json s0000000000000000 -> ok s5b5d
+```
+
+The rows cover the legacy shape (no `related` or `help` key), related labels
+and help each on their own, an empty help, every control character, the
+escapes of quote and backslash, two-, three- and four-byte UTF-8, the largest
+span, and several diagnostics in one array. The decoding of JSON into a
+`Diagnostic` has no Vesper counterpart: the driver only writes diagnostics.
+
 ## Syntax replays
 
 The parser tests are replays of parse digests recorded from the Rust parser,
