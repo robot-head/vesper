@@ -27,6 +27,7 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::{
     Names,
     REGION_DEFAULT_CAPACITY,
+    STREAM_STORAGE_PREFIX,
     function_region_name,
     region_identity,
 };
@@ -810,9 +811,13 @@ fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VEr
     for k in 1..whole.n {
         let _ = reads.try_set(k, READ_UNSET);
     }
+    let separate = starts_with(in lw.c.names, node.name, in STREAM_STORAGE_PREFIX);
+    let mut slot: u64 = 0;
     for vi in 0..w(adt.vn) {
         let v = lw.c.world.variant(add(w(adt.va), vi));
-        let mut slot: u64 = 0;
+        if !separate {
+            slot = 0;
+        }
         for fi in 0..w(v.fc) {
             let f = lw.c.world.field(add(w(v.fa), fi));
             let t = substitute(inout lw.c.types, f.ty, in vars);
@@ -1002,7 +1007,11 @@ fn flatten(
                 }
             }
             active.push(ty);
-            let mut widest: u64 = 0;
+            // Inout dispatch can place a signed frame state and an unsigned
+            // user field in the same word. Keep the synthetic variants in
+            // disjoint ranges so each word retains its kind across calls.
+            let separate = starts_with(in lw.c.names, n, in STREAM_STORAGE_PREFIX);
+            let mut payload_words: u64 = 0;
             for vi in 0..w(adt.vn) {
                 let v = lw.c.world.variant(add(w(adt.va), vi));
                 let mut words: u64 = 0;
@@ -1012,15 +1021,17 @@ fn flatten(
                     let m = flatten(inout lw, t, inout path, false, func, inc(depth), inout active);
                     words = add(words, m);
                 }
-                if words > widest {
-                    widest = words;
+                if separate {
+                    payload_words = add(payload_words, words);
+                } else if words > payload_words {
+                    payload_words = words;
                 }
             }
             let _ = active.pop();
             path.push(lw.sy.tag);
             push_word(inout lw, in path, emit, K_U64);
             let _ = path.pop();
-            for i in 0..widest {
+            for i in 0..payload_words {
                 path.push(lw.sy.payload);
                 let s = lw.digit(i);
                 path.push(s);
@@ -1028,7 +1039,7 @@ fn flatten(
                 let _ = path.pop();
                 let _ = path.pop();
             }
-            return inc(widest);
+            return inc(payload_words);
         }
         let mut total: u64 = 0;
         let v = lw.c.world.variant(w(adt.va));
@@ -1135,6 +1146,16 @@ fn variant_layout(
     let vars = adt_vars(in lw, adt, ty);
     let v = lw.c.world.variant(add(w(adt.va), found));
     let mut offset: u64 = 1;
+    if starts_with(in lw.c.names, node.name, in STREAM_STORAGE_PREFIX) {
+        for vi in 0..found {
+            let previous = lw.c.world.variant(add(w(adt.va), vi));
+            for fi in 0..w(previous.fc) {
+                let field = lw.c.world.field(add(w(previous.fa), fi));
+                let ty = substitute(inout lw.c.types, field.ty, in vars);
+                offset = add(offset, words_of(inout lw, ty, func));
+            }
+        }
+    }
     for fi in 0..w(v.fc) {
         let f = lw.c.world.field(add(w(v.fa), fi));
         let t = substitute(inout lw.c.types, f.ty, in vars);
@@ -4753,6 +4774,11 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
                 Fail::raise(err(E_INVALID, sink d));
             }
             let (src, vs) = value(in lw, in fl, v);
+            // Zero inactive variants before the selected payload as well
+            // as the trailing words below.
+            for k in written..lf.offset {
+                push(inout fl, lir(LIR_CONST, 0, 0, add(dst, k), 0, 0));
+            }
             copy_words(inout fl, add(dst, lf.offset), src, vs.n);
             if add(lf.offset, vs.n) > written {
                 written = add(lf.offset, vs.n);
