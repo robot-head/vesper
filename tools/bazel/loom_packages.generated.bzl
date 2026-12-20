@@ -125,6 +125,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ir-inline",
     "packages/vesper-ir-opt",
     "packages/vesper-ir-opt-policy",
+    "packages/vesper-isolation",
     "packages/vesper-json-doc",
     "packages/vesper-layout-runner",
     "packages/vesper-lean-extract",
