@@ -5,11 +5,11 @@
 //! `-sys` crate runs bindgen against kernel headers at build time, which the
 //! hermetic Bazel build cannot do. The numbers use the generic `_IOC` encoding
 //! shared by x86_64 and AArch64; this module is built only there. KVM goes
-//! through `kvm-ioctls` by default, or the Vesper host ABI with `vesper-port`.
+//! through the Vesper host ABI on Linux x86-64. Tests retain kvm-ioctls as an oracle.
 //! Every unsafe block states its invariant.
 #![allow(unsafe_code)]
 
-#[cfg(all(any(feature = "uffd", all(feature = "kvm", feature = "vesper-port")), target_arch = "x86_64"))]
+#[cfg(all(any(feature = "uffd", feature = "kvm"), target_arch = "x86_64"))]
 #[rustfmt::skip]
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/kvm_binding.rs"]
@@ -17,10 +17,7 @@ mod host_binding;
 
 // The Vesper host object uses libatomic for byte loads and stores on
 // mappings concurrently accessed by the fault server and touchers.
-#[cfg(all(
-    any(feature = "uffd", all(feature = "kvm", feature = "vesper-port")),
-    target_arch = "x86_64"
-))]
+#[cfg(all(any(feature = "uffd", feature = "kvm"), target_arch = "x86_64"))]
 #[link(name = "atomic")]
 unsafe extern "C" {}
 
@@ -2941,19 +2938,13 @@ const GUEST_VM_ID: u64 = 1;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 const PVH_VM_ID: u64 = 2;
 
-#[cfg(all(feature = "kvm", feature = "vesper-port", target_arch = "x86_64"))]
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 #[path = "port/kvm.rs"]
 mod kvm_port;
-#[cfg(all(feature = "kvm", feature = "vesper-port", target_arch = "x86_64"))]
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 pub use kvm_port::*;
 
-#[cfg(all(feature = "kvm", not(feature = "vesper-port"), target_arch = "x86_64"))]
-pub use kvm::*;
-#[cfg(all(
-    feature = "kvm",
-    any(test, not(feature = "vesper-port")),
-    target_arch = "x86_64"
-))]
+#[cfg(all(test, feature = "kvm", target_arch = "x86_64"))]
 mod kvm {
     use super::{GUEST_PORT, GUEST_VM_ID, PVH_VM_ID};
     use crate::host::{GuestRun, KvmError, PvhGuestRun, Unavailable};

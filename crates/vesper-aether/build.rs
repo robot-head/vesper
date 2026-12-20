@@ -56,13 +56,8 @@ fn main() {
         ("aarch64", "macos") => Some("aarch64-macos"),
         _ => None,
     };
-    // Linux x86-64 userfaultfd uses the Vesper host ABI. KVM remains opt-in.
-    if cfg!(any(
-        feature = "uffd",
-        all(feature = "kvm", feature = "vesper-port")
-    )) && arch == "x86_64"
-        && os == "linux"
-    {
+    // Linux x86-64 userfaultfd and KVM both use the Vesper host ABI by default.
+    if cfg!(any(feature = "uffd", feature = "kvm")) && arch == "x86_64" && os == "linux" {
         vesper_port_harness::Port::new("aether_kvm", "vesper/kvm-abi")
             .binding("port/kvm_binding.rs")
             .build();
