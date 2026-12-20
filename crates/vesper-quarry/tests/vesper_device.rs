@@ -22,6 +22,15 @@ const SCRIPTS: u64 = 60;
 const STEPS: u64 = 50;
 const SEED_STRIDE: u64 = 7919;
 const PATTERN_STRIDE: u64 = 31;
+const FILE_DATA: &str = "data";
+const FILE_WAL: &str = "wal";
+const CMD_REOPEN: &str = "reopen";
+const CMD_SECOND: &str = "second";
+const CMD_LEN: &str = "len";
+const CMD_READ: &str = "read";
+const CMD_WRITE: &str = "write";
+const CMD_SETLEN: &str = "setlen";
+const CMD_SYNC: &str = "sync";
 const MAX_OFFSET: u64 = 300;
 const MAX_COUNT: u64 = 200;
 const MAX_LENGTH: u64 = 500;
@@ -84,8 +93,8 @@ fn hex(bytes: &[u8]) -> String {
 
 fn file_word(file: FileId) -> &'static str {
     match file {
-        FileId::Data => "data",
-        FileId::Wal => "wal",
+        FileId::Data => FILE_DATA,
+        FileId::Wal => FILE_WAL,
     }
 }
 
@@ -144,14 +153,14 @@ impl Run {
         let w: Vec<&str> = line.split(' ').collect();
         let num = |i: usize| w[i].parse::<u64>().unwrap();
         let file = || {
-            if w.get(1) == Some(&"wal") {
+            if w.get(1) == Some(&FILE_WAL) {
                 FileId::Wal
             } else {
                 FileId::Data
             }
         };
         match w[0] {
-            "reopen" => {
+            CMD_REOPEN => {
                 // The old device is dropped first, which releases the lock.
                 self.device = None;
                 let result = FsDevice::open(&self.dir);
@@ -163,34 +172,34 @@ impl Run {
                     Err(e) => writeln!(self.transcript, "reopen err {e}").unwrap(),
                 }
             }
-            "second" => {
+            CMD_SECOND => {
                 let result = FsDevice::open(&self.dir);
-                self.outcome("second", result, String::new());
+                self.outcome(CMD_SECOND, result, String::new());
             }
-            "len" => {
+            CMD_LEN => {
                 let result = self.device().len(file());
                 let shown = result.as_ref().map_or(String::new(), |n| format!(" {n}"));
-                self.outcome("len", result, shown);
+                self.outcome(CMD_LEN, result, shown);
             }
-            "read" => {
+            CMD_READ => {
                 let mut buf = vec![0u8; num(3) as usize];
                 let result = self.device().read_at(file(), num(2), &mut buf);
-                self.outcome("read", result, format!(" {}", hex(&buf)));
+                self.outcome(CMD_READ, result, format!(" {}", hex(&buf)));
             }
-            "write" => {
+            CMD_WRITE => {
                 let data: Vec<u8> = (0..num(3))
                     .map(|i| (num(4) + PATTERN_STRIDE * i) as u8)
                     .collect();
                 let result = self.device().write_at(file(), num(2), &data);
-                self.outcome("write", result, String::new());
+                self.outcome(CMD_WRITE, result, String::new());
             }
-            "setlen" => {
+            CMD_SETLEN => {
                 let result = self.device().set_len(file(), num(2));
-                self.outcome("setlen", result, String::new());
+                self.outcome(CMD_SETLEN, result, String::new());
             }
-            "sync" => {
+            CMD_SYNC => {
                 let result = self.device().sync(file());
-                self.outcome("sync", result, String::new());
+                self.outcome(CMD_SYNC, result, String::new());
             }
             other => panic!("unknown operation {other}"),
         }
@@ -215,7 +224,11 @@ impl Run {
 }
 
 fn choose(rng: &mut Rng) -> String {
-    let file = if rng.range(0, 1) == 0 { "data" } else { "wal" };
+    let file = if rng.range(0, 1) == 0 {
+        FILE_DATA
+    } else {
+        FILE_WAL
+    };
     match rng.range(0, CHOICES - 1) {
         0..=3 => format!(
             "write {file} {} {} {}",
@@ -228,11 +241,11 @@ fn choose(rng: &mut Rng) -> String {
             rng.range(0, MAX_OFFSET),
             rng.range(0, MAX_COUNT)
         ),
-        7 => format!("len {file}"),
-        8 => format!("setlen {file} {}", rng.range(0, MAX_LENGTH)),
-        9 => format!("sync {file}"),
-        10 => "reopen".to_string(),
-        _ => "second".to_string(),
+        7 => format!("{CMD_LEN} {file}"),
+        8 => format!("{CMD_SETLEN} {file} {}", rng.range(0, MAX_LENGTH)),
+        9 => format!("{CMD_SYNC} {file}"),
+        10 => CMD_REOPEN.to_string(),
+        _ => CMD_SECOND.to_string(),
     }
 }
 
