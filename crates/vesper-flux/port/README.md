@@ -1,6 +1,6 @@
 # Flux Kafka packages and verification
 
-Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. The production Kafka driver is the Rust client, which uses Rust TLS and SASL and the Vesper compression and decompression for Kafka record batches. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Apart from the codecs, they run only in the tests and live checks described here.
+Flux routes Kafka request framing, response parsing, the consumer protocol and record wire formats through Vesper. The production Kafka driver is the Rust client over Rust sockets. It uses Vesper for TLS 1.3, SASL and the compression and decompression of Kafka record batches. The Vesper Kafka packages under [`../vesper`](../vesper) are listed below. Apart from the codecs, TLS and SASL, they run only in the tests and live checks described here.
 
 | Package | Scope |
 | --- | --- |
