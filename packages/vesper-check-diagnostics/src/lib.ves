@@ -283,7 +283,7 @@ use self::generators::{
 use self::ghost::project;
 use self::index_check::check_ghost;
 use self::index_typestate::{Typestate, surface_and_typestate, typestate};
-use self::modal_check::check_modal;
+use self::modal_check::{check_modal, rebuilt_ops};
 use self::modes_4axis::{has_ghost, has_modal, needs_capsule};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
@@ -4764,6 +4764,7 @@ fn checked_core(
     let inject_emit = standalone && needs_emit_effect(in a);
     let model_brands = needs_model_brands(in a);
     if has_contracts(in a) || inject_emit || model_brands {
+        let base = stage2_heap_mark();
         let mut prepared = ast_clone_in_heap(in a);
         if model_brands {
             elaborate_model_brands(inout prepared);
@@ -4784,14 +4785,8 @@ fn checked_core(
                 return ChunkSeq::new[u8]();
             }
         }
-        return checked_prepared(
-            in source,
-            in prepared,
-            standalone,
-            builtin_from,
-            scan_len,
-            inout d,
-        );
+        let tight = module_above_garbage(base, sink prepared);
+        return checked_prepared(in source, in tight, standalone, builtin_from, scan_len, inout d);
     }
     checked_prepared(in source, in a, standalone, builtin_from, scan_len, inout d)
 }
@@ -4804,6 +4799,7 @@ fn checked_prepared(
     scan_len: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
+    let base = stage2_heap_mark();
     match elaborate(in a, source.len(), true) {
         Fission::FissionRejected(rejection, more) => {
             report_fission(in a, inout d, rejection);
@@ -4814,10 +4810,14 @@ fn checked_prepared(
             }
             ChunkSeq::new[u8]()
         },
-        Fission::FissionChecked(module) =>
-            checked_expanded(in source, in module, standalone, builtin_from, scan_len, inout d),
-        Fission::FissionOrdinary =>
-            checked_expanded(in source, in a, standalone, builtin_from, scan_len, inout d),
+        Fission::FissionChecked(module) => {
+            let tight = module_above_garbage(base, sink module);
+            checked_expanded(in source, in tight, standalone, builtin_from, scan_len, inout d)
+        },
+        Fission::FissionOrdinary => {
+            free_stage_garbage(base);
+            checked_expanded(in source, in a, standalone, builtin_from, scan_len, inout d)
+        },
     }
 }
 
@@ -4831,11 +4831,16 @@ fn checked_expanded(
     scan_len: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
+    let base = stage2_heap_mark();
     match refine_surface(in a) {
-        Option::Some(rewritten) =>
-            checked_indexed(in source, in rewritten, standalone, builtin_from, scan_len, inout d),
-        Option::None =>
-            checked_indexed(in source, in a, standalone, builtin_from, scan_len, inout d),
+        Option::Some(rewritten) => {
+            let tight = module_above_garbage(base, sink rewritten);
+            checked_indexed(in source, in tight, standalone, builtin_from, scan_len, inout d)
+        },
+        Option::None => {
+            free_stage_garbage(base);
+            checked_indexed(in source, in a, standalone, builtin_from, scan_len, inout d)
+        },
     }
 }
 
@@ -4849,9 +4854,12 @@ fn checked_indexed(
     scan_len: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
+    let base = stage2_heap_mark();
     match typestate(in a) {
-        Typestate::TypestateErased(erased) =>
-            checked_gated(in source, in erased, standalone, builtin_from, scan_len, inout d),
+        Typestate::TypestateErased(erased) => {
+            let tight = module_above_garbage(base, sink erased);
+            checked_gated(in source, in tight, standalone, builtin_from, scan_len, inout d)
+        },
         Typestate::TypestateViolation(start, end) => {
             let row = new_diag(
                 inout d,
@@ -4863,8 +4871,25 @@ fn checked_indexed(
             d.rows.push(row);
             ChunkSeq::new[u8]()
         },
-        _ => checked_gated(in source, in a, standalone, builtin_from, scan_len, inout d),
+        _ => {
+            free_stage_garbage(base);
+            checked_gated(in source, in a, standalone, builtin_from, scan_len, inout d)
+        },
     }
+}
+
+// Rewinds the heap to `from`, keeping the modal check's proof operations.
+fn free_gate_garbage(from: u64, inout proof_ops: ChunkSeq[ExprNode]) {
+    if from == NO_HEAP_MARK {
+        return;
+    }
+    let top = stage2_heap_mark();
+    let high = rebuilt_ops(in proof_ops.as_slice());
+    if top < from || (stage2_heap_mark() -% top) > (top -% from) {
+        return;
+    }
+    stage2_heap_reset(from);
+    proof_ops = rebuilt_ops(in high.as_slice());
 }
 
 fn checked_gated(
@@ -4980,6 +5005,7 @@ fn checked_gated(
         },
         _ => {},
     }
+    let gates_from = stage2_heap_mark();
     if check_out_dest(in a, inout gate)
         || check_ghost(in a, inout gate)
         || (has_modal(in a) && check_modal(in a, inout gate, inout d.proof_ops))
@@ -5071,6 +5097,9 @@ fn checked_gated(
         }
         return ChunkSeq::new[u8]();
     }
+    // The gates only read the module: what they allocated, but the proof
+    // operations the modal check kept, is garbage.
+    free_gate_garbage(gates_from, inout d.proof_ops);
     checked_modal(in source, in a, standalone, builtin_from, scan_len, inout d)
 }
 
@@ -5088,7 +5117,9 @@ fn checked_modal(
 ) -> ChunkSeq[u8] {
     if has_modal(in a) {
         if has_ghost(in a) || needs_capsule(in a) {
-            let proof = project(in a, source.len(), false);
+            let base = stage2_heap_mark();
+            let built = project(in a, source.len(), false);
+            let proof = module_above_garbage(base, sink built);
             let reason = checked_projection(
                 in source,
                 in proof,
@@ -5103,7 +5134,9 @@ fn checked_modal(
             d.clean.pop();
             d.proof_ops.clear();
         }
-        let runtime = project(in a, source.len(), true);
+        let base = stage2_heap_mark();
+        let built = project(in a, source.len(), true);
+        let runtime = module_above_garbage(base, sink built);
         return checked_projection(
             in source,
             in runtime,
@@ -5332,8 +5365,10 @@ fn checked_lowered(
     }
     // Plain conformances are `impl` blocks of their types for core typing.
     if standalone && !builtins {
+        let base = stage2_heap_mark();
         match plain_conformance_module(in source, in a) {
-            Option::Some(plain) =>
+            Option::Some(built) => {
+                let plain = module_above_garbage(base, sink built);
                 return checked_typed(
                     in source,
                     in plain,
@@ -5345,15 +5380,18 @@ fn checked_lowered(
                     false,
                     NONE64,
                     inout d,
-                ),
-            Option::None => (),
+                );
+            },
+            Option::None => free_stage_garbage(base),
         }
     }
     // The first pass over the trait frontend's module, its trait calls
     // resolved by Pact (the resolver hook).
     if standalone {
+        let base = stage2_heap_mark();
         match pact_pass1_ast(in source, in a, builtin_from) {
-            Option::Some(first) =>
+            Option::Some(built) => {
+                let first = module_above_garbage(base, sink built);
                 return checked_typed(
                     in source,
                     in first,
@@ -5365,8 +5403,9 @@ fn checked_lowered(
                     false,
                     NONE64,
                     inout d,
-                ),
-            Option::None => (),
+                );
+            },
+            Option::None => free_stage_garbage(base),
         }
     }
     checked_typed(
@@ -7851,7 +7890,14 @@ pub fn bridge_conformance_probe(in source: Str, in a: Ast) -> Option[(Ast, Strin
 // that garbage, the heap is reset, and it is copied back, as
 // `free_superseded_run` does for typing answers. A heap that does not move
 // (`NO_HEAP_MARK`), or one the copy would overlap, keeps the garbage.
-fn module_above_garbage(base: u64, sink module: Ast) -> Ast {
+// Rewinds the heap to `base` when the stage that began there kept nothing.
+fn free_stage_garbage(base: u64) {
+    if base != NO_HEAP_MARK {
+        stage2_heap_reset(base);
+    }
+}
+
+pub fn module_above_garbage(base: u64, sink module: Ast) -> Ast {
     if base == NO_HEAP_MARK {
         return module;
     }
@@ -7874,9 +7920,13 @@ fn checked_package_injected(
     inout d: Diags,
 ) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
+    let base = stage2_heap_mark();
     match lowered_standalone_with_limit(in injection.padded.as_str(), injection.padded.len()) {
         ShellLowering::Lowered(lowered) => {
-            let (merged, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
+            let (built, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
+            // The prelude's lowering and the copy of the module the merge
+            // consumed are garbage for the rest of the check.
+            let merged = module_above_garbage(base, sink built);
             let reason = checked_core_tensors(
                 in text,
                 in merged,
