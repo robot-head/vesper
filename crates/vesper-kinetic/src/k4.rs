@@ -1,7 +1,7 @@
 //! Differential tests of the Vesper soft world (`vesper/src/soft_world.ves`)
 //! against the Rust `SoftWorld`. Every comparison must show 0 differences.
 
-use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES};
+use crate::k2::{BLAKE3_OFFSET, BOTH_DIGESTS_BYTES, Rng};
 use crate::port::{self, SoftFailure};
 use crate::soft::{SoftConfig, SoftConstraint, SoftError, SoftParticle, SoftWorld};
 
@@ -13,20 +13,6 @@ const KIND_DISTANCE: u32 = 0;
 const KIND_VOLUME: u32 = 1;
 const CONFIG_WORDS: usize = 8;
 const SEEDS: u64 = 6;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
 
 fn config_words(c: &SoftConfig) -> [u32; CONFIG_WORDS] {
     [

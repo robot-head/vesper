@@ -2,6 +2,7 @@
 //! solver, Morton-cell broadphase) against the Rust `World`. Every
 //! comparison must show 0 differences.
 
+use crate::k2::Rng;
 use crate::port::{self, EngineError};
 use crate::tile::Body;
 use crate::world::{
@@ -13,24 +14,6 @@ const BODY_WORDS: usize = 10;
 /// Bytes of the snapshot header.
 const HEADER_BYTES: usize = 48;
 const SEEDS: u64 = 8;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    /// Multiples of 1/16 in `[-lim, lim]`, exact in binary32.
-    fn small(&mut self, lim: i64) -> f32 {
-        (self.below(2 * lim as u64 * 16 + 1) as i64 - lim * 16) as f32 / 16.0
-    }
-}
 
 fn record(b: &Body) -> [u32; BODY_WORDS] {
     [
