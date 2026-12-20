@@ -605,7 +605,11 @@ fn vesper_txns_match_the_rust_table_on_scripts() {
         let (script, expected) = generate(seed);
         serialization += expected.matches("err serialization").count();
         conflicts += expected.matches("err conflict").count();
-        edges += expected.matches(" i{ ").count();
+        edges += expected
+            .split(" i{ ")
+            .skip(1)
+            .filter(|rest| !rest.starts_with('}'))
+            .count();
         let path = base.join("script.txt");
         std::fs::write(&path, &script).unwrap();
         let output = Command::new(&probe).arg(&path).output().unwrap();
