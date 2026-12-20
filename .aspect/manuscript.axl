@@ -427,6 +427,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaSpillSteps.lean",
         "packages/vesper-egraph/proofs/ArenaSpillFlow.lean",
         "packages/vesper-egraph/proofs/ArenaSpillSource.lean",
+        "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
         "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
@@ -469,6 +470,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalReceiver.lean",
         "packages/vesper-check-diagnostics/ModalImplOwner.lean",
         "packages/vesper-check-diagnostics/ModalFieldType.lean",
+        "packages/vesper-check-diagnostics/ModalProjection.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/FissionLocation.lean",
@@ -752,6 +754,7 @@ def _method_crossings(ctx, tool, prefix, directory):
     cases = {
         "typed": ("} struct B { v: u64 } impl B { fn use_it(in self, n: u64 @ pinned) {} } fn apply(in a: A, n: u64 @ pinned) { a.", " }"),
         "self": (caller, " } }"),
+        "generic": ("} struct Wrapper[T] { item: T } fn apply(in b: Wrapper[A], n: u64 @ pinned) { b.item.", " }"),
         "field": ("} struct B { inner: A } impl B { " + caller + "inner.", " } }"),
     }
     for kind, (body, end) in cases.items():
@@ -839,6 +842,13 @@ def _receiver_source(ctx, root, ast, resolver):
 
 # Project the owner scan over its four active tables. Inline only the
 # checked raw-index operations of Arena and the AST's fallback type.
+def _owner_type_default(ast):
+    fallback = _checker_piece(ast, "pub fn type_at(", "pub fn lit_at(").strip()
+    marker = "pub fn type_at(in a: Ast, i: u32) -> TypeNode {\n    a.types.get_or(idx_from_raw[TypeNode](i), "
+    end = ")\n}"
+    _require(fallback.startswith(marker) and fallback.endswith(end), "Changed owner type read")
+    return fallback[len(marker):-len(end)]
+
 def _impl_source(ctx, root, ast, resolver):
     arena = ctx.std.fs.read_to_string(root + "/" + _INDEX_ARENA)
     for binding in [
@@ -858,11 +868,7 @@ def _impl_source(ctx, root, ast, resolver):
     element = _arena_bind(element, "in a: Ast,", "in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
     element = _arena_bind(element, for_read, array_read)
     element = _arena_bind(element, "a.pool.try_get(", "pool.try_get(")
-    fallback = _checker_piece(ast, "pub fn type_at(", "pub fn lit_at(").strip()
-    marker = "pub fn type_at(in a: Ast, i: u32) -> TypeNode {\n    a.types.get_or(idx_from_raw[TypeNode](i), "
-    end = ")\n}"
-    _require(fallback.startswith(marker) and fallback.endswith(end), "Changed owner type read")
-    default = fallback[len(marker):-len(end)]
+    default = _owner_type_default(ast)
     type_name = _checker_piece(ast, "pub fn type_name(", "pub fn item_count(")
     type_name = _arena_bind(type_name, "in a: Ast,", "in types: ChunkSeq[TypeNode], missing: u32,")
     type_name = _arena_bind(type_name, "type_at(in a, t)", "match types.try_get(widen_u64(t)) { Some(ty) => ty, None => " + default + ", }")
@@ -916,6 +922,66 @@ def _modal_fields(ctx, root, ast):
     parts.append(_arena_bind(scan, "none()", "missing"))
     return "\n\n".join(parts)
 
+_MODAL_BINDERS = "packages/vesper-check-diagnostics/src/index_binders.ves"
+_MODAL_AXES = "packages/vesper-check-diagnostics/src/modes_4axis.ves"
+_PROJECTION_FLAGS = ["MODE_PINNED_BIT", "MODE_CONTENDED_BIT", "MODE_LIFO_BIT"]
+_PROJECTION_MASKS = ["EXTERNAL", "OWNED", "RESTRICTED"]
+
+def _projection_constants(ctx, root, source, names):
+    lines = ctx.std.fs.read_to_string(root + "/" + source).splitlines()
+    constants = []
+    for name in names:
+        hit = [line for line in lines if line.startswith("pub const " + name + ": u64 = ")]
+        _require(len(hit) == 1 and hit[0].endswith(";"), "Missing projection constant " + name)
+        constants.append(hit[0])
+    return constants
+
+def _project_input(ctx, root, ast):
+    binders = ctx.std.fs.read_to_string(root + "/" + _MODAL_BINDERS)
+    projection = ctx.std.fs.read_to_string(root + "/" + _MODAL_PROJECTION)
+    parts = _ast_records(ctx, root, ["GenericNode"])
+    parts.extend(_projection_constants(ctx, root, _GENERATED["BracketCorrespondence"].source, _PROJECTION_FLAGS))
+    parts.extend(_projection_constants(ctx, root, _MODAL_AXES, _PROJECTION_MASKS))
+    default = _owner_type_default(ast)
+    parts.extend([
+        "fn apply_field(in f: fn(u32, u32) -> Value, x: u32, k: u32) -> Value { f(x,k) }",
+        "fn apply_type(in f: fn(u32) -> Value, x: u32) -> Value { f(x) }",
+        "fn apply_mentions(in f: fn(u32, u32) -> bool, x: u32, k: u32) -> bool { f(x,k) }",
+        "fn apply_bits(in f: fn(u32) -> u64, x: u32) -> u64 { f(x) }",
+        "fn receiver_type(in types: ChunkSeq[TypeNode], i: u32) -> TypeNode {\n    match types.try_get(widen_u64(i)) { Some(ty) => ty, None => " + default + ", }\n}",
+    ])
+    params = _checker_piece(binders, "pub fn generic_name(", "pub fn ordinary(")
+    params = _arena_bind(params, "generic_name(in a: Ast,", "generic_name(in rows: ChunkSeq[GenericNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
+    params = _arena_bind(params, "a.generics.at(", "rows.try_get(")
+    params = _arena_bind(params, "list_at(in a,", "list_at(in lists, in pool, missing,")
+    params = _arena_bind(params, "none()", "missing")
+    params = _arena_bind(params, "adt_generics(in a: Ast,", "adt_generics(in adts: ChunkSeq[AdtNode], missing: u32,")
+    params = _arena_bind(params, "a.adts.len()", "adts.len()")
+    params = _arena_bind(params, "adt_node(in a,", "adt_node(in adts, missing,")
+    parts.append(params)
+    body = _checker_piece(projection, "pub fn project_field(", "// Look up a place")
+    inputs = [
+        "in rows: ChunkSeq[GenericNode]", "in types: ChunkSeq[TypeNode]", "in lists: ChunkSeq[ListRef]",
+        "in pool: ChunkSeq[u32]", "missing: u32", "in field_value: fn(u32, u32) -> Value",
+        "in params_for: fn(u32) -> u32", "in base_type: fn(u32) -> u32",
+        "in mentions: fn(u32, u32) -> bool", "in typed: fn(u32) -> Value", "in facts: fn(u32) -> u64",
+    ]
+    body = _arena_bind(body, "in a: Ast, in g: ChunkSeq[u64],", ", ".join(inputs) + ",")
+    body = _arena_bind(body, "field_value(in a, in g,", "apply_field(in field_value,")
+    body = _arena_bind(body, "adt_generics(in a,", "apply_symbol(in params_for,")
+    body = _arena_bind(body, "type_at(in a,", "receiver_type(in types,")
+    body = body.replace("base_type(in a,", "apply_symbol(in base_type,")
+    body = _arena_bind(body, "list_len(in a,", "list_len(in lists,")
+    body = _arena_bind(body, "generic_name(in a,", "generic_name(in rows, in lists, in pool, missing,")
+    body = _arena_bind(body, "list_at(in a,", "list_at(in lists, in pool, missing,")
+    body = _arena_bind(body, "none()", "missing")
+    body = _arena_bind(body, "mentions(in a,", "apply_mentions(in mentions,")
+    body = _arena_bind(body, "type_name(in a,", "type_name(in types, missing,")
+    body = _arena_bind(body, "typed(in a, in g,", "apply_type(in typed,")
+    body = _arena_bind(body, "facts(in a, in g,", "apply_bits(in facts,")
+    parts.append(body)
+    return "\n".join(parts)
+
 def _modal_input(ctx, root, artifacts, source):
     resolver = ctx.std.fs.read_to_string(root + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Changed method arena projection or receiver dispatch")
@@ -949,6 +1015,7 @@ def _modal_input(ctx, root, artifacts, source):
     parts.append(_receiver_source(ctx, root, ast, resolver))
     parts.append(_impl_source(ctx, root, ast, resolver))
     parts.append(_modal_fields(ctx, root, ast))
+    parts.append(_project_input(ctx, root, ast))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -1943,12 +2010,126 @@ def _field_blocks(generated):
     return _open_blocks(generated, _FIELD_SCAN_EDGES, simple, [_FIELD_TYPE_READ],
                         _field_signature, {_FIELD_TYPE_READ: (formals, actuals)})
 
+_GENERIC_SCAN = "adt_generics"
+_GENERIC_SCAN_BLOCK = "$block_" + _GENERIC_SCAN + "_"
+_GENERIC_SCAN_HIT = _GENERIC_SCAN_BLOCK + "4"
+_GENERIC_SCAN_END = _GENERIC_SCAN_BLOCK + "3"
+_GENERIC_SCAN_LOOP = _GENERIC_SCAN_BLOCK + "1"
+_GENERIC_SCAN_TEST = _GENERIC_SCAN_BLOCK + "2"
+_GENERIC_SCAN_MISS = _GENERIC_SCAN_BLOCK + "5"
+_GENERIC_SCAN_MORE = _GENERIC_SCAN_BLOCK + "6"
+_GENERIC_SCAN_NEXT = _GENERIC_SCAN_BLOCK + "8"
+_GENERIC_SCAN_START = _GENERIC_SCAN_BLOCK + "0"
+_PROJECT_SCAN = "project_field"
+_PROJECT_SCAN_BLOCK = "$block_" + _PROJECT_SCAN + "_"
+_PROJECT_SCAN_END = _PROJECT_SCAN_BLOCK + "16"
+_PROJECT_SCAN_OWNED = _PROJECT_SCAN_BLOCK + "14"
+_PROJECT_SCAN_PLAIN = _PROJECT_SCAN_BLOCK + "15"
+_PROJECT_SCAN_FINISH = _PROJECT_SCAN_BLOCK + "3"
+_PROJECT_SCAN_LOOP = _PROJECT_SCAN_BLOCK + "1"
+_PROJECT_SCAN_PARAM = _PROJECT_SCAN_BLOCK + "2"
+_PROJECT_SCAN_MENTION = _PROJECT_SCAN_BLOCK + "4"
+_PROJECT_SCAN_ABSENT = _PROJECT_SCAN_BLOCK + "5"
+_PROJECT_SCAN_MATCH = _PROJECT_SCAN_BLOCK + "6"
+_PROJECT_SCAN_DIRECT = _PROJECT_SCAN_BLOCK + "7"
+_PROJECT_SCAN_SKIP = _PROJECT_SCAN_BLOCK + "8"
+_PROJECT_SCAN_MORE = _PROJECT_SCAN_BLOCK + "9"
+_PROJECT_SCAN_REPLACE = _PROJECT_SCAN_BLOCK + "10"
+_PROJECT_SCAN_MERGE = _PROJECT_SCAN_BLOCK + "11"
+_PROJECT_SCAN_JOIN = _PROJECT_SCAN_BLOCK + "12"
+_PROJECT_SCAN_NEXT = _PROJECT_SCAN_BLOCK + "13"
+_PROJECT_SCAN_START = _PROJECT_SCAN_BLOCK + "0"
+_PROJECTION_EDGES = {
+    _GENERIC_SCAN_HIT: [],
+    _GENERIC_SCAN_END: [],
+    _GENERIC_SCAN_LOOP: [_GENERIC_SCAN_TEST, _GENERIC_SCAN_END],
+    _GENERIC_SCAN_TEST: [_GENERIC_SCAN_HIT, _GENERIC_SCAN_MISS],
+    _GENERIC_SCAN_MISS: [_GENERIC_SCAN_MORE],
+    _GENERIC_SCAN_MORE: [_GENERIC_SCAN_NEXT],
+    _GENERIC_SCAN_NEXT: [_GENERIC_SCAN_LOOP],
+    _GENERIC_SCAN_START: [_GENERIC_SCAN_LOOP],
+    _GENERIC_SCAN: [_GENERIC_SCAN_START],
+    _PROJECT_SCAN_END: [],
+    _PROJECT_SCAN_OWNED: [_PROJECT_SCAN_END],
+    _PROJECT_SCAN_PLAIN: [_PROJECT_SCAN_END],
+    _PROJECT_SCAN_FINISH: [_PROJECT_SCAN_OWNED, _PROJECT_SCAN_PLAIN],
+    _PROJECT_SCAN_LOOP: [_PROJECT_SCAN_PARAM, _PROJECT_SCAN_FINISH],
+    _PROJECT_SCAN_PARAM: [_PROJECT_SCAN_MENTION, _PROJECT_SCAN_ABSENT],
+    _PROJECT_SCAN_MENTION: [_PROJECT_SCAN_MATCH],
+    _PROJECT_SCAN_ABSENT: [_PROJECT_SCAN_MATCH],
+    _PROJECT_SCAN_MATCH: [_PROJECT_SCAN_DIRECT, _PROJECT_SCAN_SKIP],
+    _PROJECT_SCAN_DIRECT: [_PROJECT_SCAN_REPLACE, _PROJECT_SCAN_MERGE],
+    _PROJECT_SCAN_SKIP: [_PROJECT_SCAN_MORE],
+    _PROJECT_SCAN_MORE: [_PROJECT_SCAN_NEXT],
+    _PROJECT_SCAN_REPLACE: [_PROJECT_SCAN_JOIN],
+    _PROJECT_SCAN_MERGE: [_PROJECT_SCAN_JOIN],
+    _PROJECT_SCAN_JOIN: [_PROJECT_SCAN_MORE],
+    _PROJECT_SCAN_NEXT: [_PROJECT_SCAN_LOOP],
+    _PROJECT_SCAN_START: [_PROJECT_SCAN_LOOP],
+    _PROJECT_SCAN: [_PROJECT_SCAN_START],
+}
+_PROJECTION_SIMPLE = [
+    _GENERIC_SCAN_HIT, _GENERIC_SCAN_START, _PROJECT_SCAN_END, _PROJECT_SCAN_OWNED,
+    _PROJECT_SCAN_PLAIN, _PROJECT_SCAN_FINISH, _PROJECT_SCAN_START,
+]
+_PROJECTION_ENTRIES = [_GENERIC_SCAN, _PROJECT_SCAN]
+_PROJECTION_BITS = "(" + _BODY_INDEX + " → " + _TABLE_WORD + ")"
+_PROJECTION_MENTIONS = "(" + _BODY_INDEX + " → (" + _BODY_INDEX + " → " + _TABLE_BOOL + "))"
+_PROJECTION_GENERIC_ROWS = "(_root_.«Array» «GenericNode»)"
+_PROJECTION_TYPED = "(" + _BODY_INDEX + " → " + _RECV_VALUE_TYPE + ")"
+_PROJECTION_FIELD = "(" + _BODY_INDEX + " → " + _PROJECTION_TYPED + ")"
+_PROJECTION_ARGS = [
+    _RECV_LOOKUP, _PROJECTION_BITS, _IMPL_LISTS, _PROJECTION_MENTIONS, _BODY_INDEX, _RECV_VALUE_TYPE,
+    _IMPL_POOL, _PROJECTION_GENERIC_ROWS, _PROJECTION_TYPED, _IMPL_TYPES,
+]
+_PROJECTION_HEAD = _IMPL_INDICES + ["«TypeNode»"]
+_PROJECTION_BODY = [_RECV_VALUE_TYPE, _BODY_INDEX] + _PROJECTION_ARGS
+
+def _projection_signature(name):
+    if name in [_GENERIC_SCAN, _GENERIC_SCAN_START]:
+        return [_FIELD_ADTS, _BODY_INDEX, _BODY_INDEX], _BODY_INDEX
+    if name == _GENERIC_SCAN_END:
+        return [], _BODY_INDEX
+    if name == _GENERIC_SCAN_HIT:
+        return [_FIELD_ADT_TYPE], _BODY_INDEX
+    if name.startswith(_GENERIC_SCAN_BLOCK):
+        return _IMPL_INDICES + [_FIELD_ADTS, _BODY_INDEX, _BODY_INDEX], _BODY_INDEX
+    if name == _PROJECT_SCAN:
+        return [
+            _PROJECTION_GENERIC_ROWS, _IMPL_TYPES, _IMPL_LISTS, _IMPL_POOL, _BODY_INDEX, _PROJECTION_FIELD,
+            _RECV_LOOKUP, _RECV_LOOKUP, _PROJECTION_MENTIONS, _PROJECTION_TYPED, _PROJECTION_BITS, _RECV_VALUE_TYPE, _BODY_INDEX,
+        ], _RECV_VALUE_TYPE
+    if name == _PROJECT_SCAN_START:
+        return [
+            _RECV_LOOKUP, _PROJECTION_BITS, _PROJECTION_FIELD, _BODY_INDEX, _IMPL_LISTS,
+            _PROJECTION_MENTIONS, _BODY_INDEX, _RECV_VALUE_TYPE, _RECV_LOOKUP, _IMPL_POOL,
+            _PROJECTION_GENERIC_ROWS, _PROJECTION_TYPED, _IMPL_TYPES,
+        ], _RECV_VALUE_TYPE
+    if name in [_PROJECT_SCAN_PLAIN, _PROJECT_SCAN_END]:
+        return [_RECV_VALUE_TYPE], _RECV_VALUE_TYPE
+    if name in [_PROJECT_SCAN_OWNED, _PROJECT_SCAN_FINISH]:
+        return [_RECV_VALUE_TYPE, _RECV_VALUE_TYPE], _RECV_VALUE_TYPE
+    if name in [_PROJECT_SCAN_MENTION, _PROJECT_SCAN_ABSENT, _PROJECT_SCAN_MATCH, _PROJECT_SCAN_DIRECT]:
+        suffix = [_TABLE_BOOL] if name == _PROJECT_SCAN_MATCH else []
+        return _PROJECTION_HEAD + [_BODY_INDEX, _BODY_INDEX] + _PROJECTION_BODY + suffix, _RECV_VALUE_TYPE
+    if name in [_PROJECT_SCAN_REPLACE, _PROJECT_SCAN_MERGE]:
+        return _PROJECTION_HEAD + [_BODY_INDEX] + _PROJECTION_BODY, _RECV_VALUE_TYPE
+    return _PROJECTION_HEAD + _PROJECTION_BODY, _RECV_VALUE_TYPE
+
+def _project_blocks(generated):
+    header = ["adts", "missing", "name"]
+    formals = ["rows", "types", "lists", "pool", "missing", "field_value", "params_for", "base_type", "mentions", "typed", "facts", "owner", "key"]
+    actuals = ["base_type", "facts", "field_value", "key", "lists", "mentions", "missing", "owner", "params_for", "pool", "rows", "typed", "types"]
+    bindings = {_GENERIC_SCAN: (header, header), _PROJECT_SCAN: (formals, actuals)}
+    return _open_blocks(generated, _PROJECTION_EDGES, _PROJECTION_SIMPLE, _PROJECTION_ENTRIES, _projection_signature, bindings)
+
 def _slice_module(report, generated):
     names = _FIELD_SCAN_EDGES.keys() + _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
+    names.extend(_PROJECTION_EDGES.keys())
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
-    fuel = [owner + ": fuel" for owner in sorted([_IMPL_OWNER, _FIELD_TYPE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
+    fuel = [owner + ": fuel" for owner in sorted(_PROJECTION_ENTRIES + [_IMPL_OWNER, _FIELD_TYPE_READ] + _RECEIVER_ENTRIES + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     proof = _proof_report(report, generated, sorted(names), fuel)
     receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
                             _receiver_signature, _RECEIVER_BINDINGS, recursive = True)
@@ -1956,7 +2137,7 @@ def _slice_module(report, generated):
     initial = ["base", "expr_at", "number", "range", "slice_range"]
     equations = _open_blocks(generated, _SLICE_EDGES, [_SLICE_INIT, _SLICE_DONE], [_SLICE_SCAN],
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
-    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), equations])
+    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -8510,9 +8691,221 @@ def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func, b
         answer = capture(ctx, tool, prefix + ["run", _RESUME_CONTROL] + flags, artifacts).strip()
         _require(answer == _RESUME_CONTROL_RESULT, "Continuation regression failed at check " + answer)
 
+_FRAME_SCALAR = "packages/vesper-native-backend/src/scalar.ves"
+_FRAME_ARM = "packages/vesper-native-backend/src/aarch64.ves"
+_FRAME_CFG = "packages/vesper-cranelift-native/src/machine_cfg.ves"
+_FRAME_INPUTS = [_FRAME_SCALAR, _FRAME_ARM, _FRAME_CFG]
+_FRAME_SOURCE = "NativeFrames.ves"
+_FRAME_REPORT = "NativeFrames.lean-report"
+_FRAME_ENTRIES = {"X": "frame_layout", "A": "arm_layout", "M": "header_slots"}
+_FRAME_REGIONS = [
+    ("X", "X1", [
+        ("X0", "X1"),
+        ("X", "X0"),
+    ]),
+    ("X1", "X1", [
+        ("X29", ""),
+        ("X31", ""),
+        ("X30", "X31"),
+        ("X28", "X29 X30"),
+        ("X26", "X28"),
+        ("X27", "X28"),
+        ("X3", "X26 X27"),
+        ("X4", "X3"),
+        ("X17", ""),
+        ("X21", ""),
+        ("X25", "X1"),
+        ("X23", "X25"),
+        ("X22", "X23"),
+        ("X19", "X21 X22"),
+        ("X18", "X19"),
+        ("X16", "X17 X18"),
+        ("X14", "X16"),
+        ("X15", "X16"),
+        ("X13", "X14 X15"),
+        ("X11", "X13"),
+        ("X12", "X13"),
+        ("X10", "X11 X12"),
+        ("X8", "X10"),
+        ("X9", "X10"),
+        ("X6", "X8 X9"),
+        ("X5", "X6"),
+        ("X2", "X4 X5"),
+        ("X1", "X2 X3"),
+    ]),
+    ("A", "A1", [
+        ("A0", "A1"),
+        ("A", "A0"),
+    ]),
+    ("A1", "A1", [
+        ("A3", ""),
+        ("A4", "A3"),
+        ("A20", ""),
+        ("A24", ""),
+        ("A28", "A1"),
+        ("A26", "A28"),
+        ("A25", "A26"),
+        ("A22", "A24 A25"),
+        ("A21", "A22"),
+        ("A19", "A20 A21"),
+        ("A17", "A19"),
+        ("A18", "A19"),
+        ("A16", "A17 A18"),
+        ("A14", "A16"),
+        ("A15", "A16"),
+        ("A13", "A14 A15"),
+        ("A11", "A13"),
+        ("A12", "A13"),
+        ("A10", "A11 A12"),
+        ("A8", "A10"),
+        ("A9", "A10"),
+        ("A6", "A8 A9"),
+        ("A5", "A6"),
+        ("A2", "A4 A5"),
+        ("A1", "A2 A3"),
+    ]),
+    ("M", "M1", [
+        ("M0", "M1"),
+        ("M", "M0"),
+    ]),
+    ("M1", "M1", [
+        ("M4", ""),
+        ("M3", ""),
+        ("M8", "M1"),
+        ("M6", "M8"),
+        ("M5", "M6"),
+        ("M2", "M4 M5"),
+        ("M1", "M2 M3"),
+    ]),
+]
+
+def _frame_label(key):
+    name = _FRAME_ENTRIES[key[0]]
+    return name if len(key) == 1 else "$block_" + name + "_" + key[1:]
+
+def _frame_module(report, executable):
+    names = sorted([_frame_label(k) for _, _, blocks in _FRAME_REGIONS for k, _ in blocks])
+    proof = _proof_report(report, executable, names, [n + ": fuel" for n in sorted(_FRAME_ENTRIES.values())])
+    blocks = _open_string_blocks(executable, names, _FRAME_REGIONS, _frame_label, "Vesper.FrameBlocks")
+    header = "import «Std»\n"
+    _require(proof.startswith(header), "Unexpected native frame import")
+    return "\n".join(["namespace NativeFrames", proof[len(header):], blocks, "end NativeFrames", ""])
+
+# The encoders share the scalar record reader, alignment primitive and
+# FrameSlot. Only the layout structure and its entry point need renaming.
+def _frame_source(scalar, arm, cfg, machine, func):
+    alignment = _element_constant(scalar, "const STACK_ALIGNMENT")
+    header = _element_constant(scalar, "pub const HEADER_WORDS")
+    _require(alignment == _element_constant(arm, "const STACK_ALIGNMENT") and
+             header == _element_constant(machine, "pub const HEADER_WORDS"), "Native frame ABI mismatch")
+    for imported in ["FrameSlot", "STACK_SLOT", "align_up", "read_record"]:
+        _require(arm.count("\n    " + imported + ",\n") == 1, "Changed Arm frame import " + imported)
+    parts = [_element_constant(scalar, label) for label in [
+        "pub const STACK_SLOT", "const OP", "const LEFT", "const RIGHT", "const EXTRA",
+        "pub const RECORD_WORDS", "pub const NO_VALUE", "const RETURN_ADDRESS_BYTES",
+    ]]
+    parts.extend([
+        header,
+        alignment,
+        _resume_part(scalar, "pub copy struct Record {", "copy struct BranchArm {"),
+        _resume_part(scalar, "struct FrameLayout {", "copy enum Location {"),
+        _resume_part(scalar, "pub fn word_at(", "fn write_record("),
+        _resume_part(scalar, "pub fn align_up(", "fn last_read("),
+        _element_constant(arm, "pub const MAX_FRAME_BYTES"),
+        _resume_part(arm, "struct FrameLayout {", "copy struct SavedRegisters {").replace("FrameLayout", "ArmLayout"),
+        _resume_part(arm, "fn frame_layout(", "fn stack_displacement(").replace("FrameLayout", "ArmLayout").replace("frame_layout", "arm_layout"),
+        _resume_part(func, "pub copy struct SlotData {", "\n}") + "\n}",
+        _resume_part(func, "pub fn w(", "pub fn n32("),
+        _element_constant(machine, "pub const OP_STACK_SLOT"),
+        _element_constant(machine, "pub const INSTRUCTION_WORDS"),
+    ])
+    # append touches only arity and words. Keep both its writes and the
+    # lowering loop. A declined slot list has no successful machine image.
+    fields = _resume_part(machine, "pub struct Machine {", "\n}")
+    keep = ["    arity: u64,", "    words: ChunkSeq[u64],"]
+    _require(all([fields.count(field) == 1 for field in keep]), "Changed Machine frame fields")
+    loop = _resume_part(cfg, "    for k in 0..f.slots.len() {", "    set_u64(inout m.words, ARGUMENT_COUNT,")
+    loop = _arena_bind(loop, "declined_at(in m, DECLINE_SLOT_ALIGNMENT)", "Option::None")
+    parts.extend([
+        "struct Machine {",
+        "\n".join(keep),
+        "}\nimpl Machine {",
+        _resume_part(machine, "    pub fn append(inout self.{words, arity}", "    pub fn has_x86_shuffle("),
+        "}",
+        _resume_part(cfg, "const ALIGN_SHIFT_LIMIT: u32 = ", "\n"),
+        "pub fn header_slots(in slots: ChunkSeq[SlotData], sink m: Machine) -> Option[Machine] {",
+        loop.replace("f.slots", "slots").replace("self::func::SlotData", "SlotData"),
+        "    Option::Some(m)\n}",
+    ])
+    return "\n".join(parts)
+
+_FRAME_CONTROL = "NativeFramesControl.ves"
+_FRAME_MAIN = """
+fn check_slots(in slots: ChunkSeq[FrameSlot]) -> bool {
+    let absent = FrameSlot { offset: 0, size: 0 };
+    let narrow = slots.try_get(1).unwrap_or(absent);
+    let wide = slots.try_get(2).unwrap_or(absent);
+    slots.len() == 3 && narrow.offset == 8 && narrow.size == 8
+        && wide.offset == 16 && wide.size == 16
+}
+
+pub fn main() -> i32 {
+    let mut slots = ChunkSeq::new[SlotData]();
+    slots.push(SlotData { size: 3, align_shift: 0 });
+    slots.push(SlotData { size: 8, align_shift: 3 });
+    slots.push(SlotData { size: 16, align_shift: 3 });
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    words.push(0);
+    let initial = Machine { arity: 0, words };
+    let mut m = match header_slots(in slots, sink initial) {
+        Option::Some(x) => x,
+        Option::None => { return 1; },
+    };
+    let _ = m.append(0, 0, 0, 0);
+    let data = m.words.as_slice();
+    if let Option::Some(x) = frame_layout(in data, 4, 40) {
+        if x.size != 40 || !check_slots(in x.slots) { return 2; }
+    } else { return 3; }
+    if let Option::Some(a) = arm_layout(in data, 4) {
+        if a.size != 32 || !check_slots(in a.slots) { return 4; }
+    } else { return 5; }
+    if let Option::Some(_) = frame_layout(in data, 4, 39) { return 6; }
+    let mut bad = ChunkSeq::new[u64]();
+    bad.push(0);
+    bad.push(0);
+    bad.push(STACK_SLOT);
+    bad.push(8);
+    bad.push(3);
+    bad.push(0);
+    let malformed = bad.as_slice();
+    if let Option::Some(_) = frame_layout(in malformed, 1, 40) { return 7; }
+    if let Option::Some(_) = arm_layout(in malformed, 1) { return 8; }
+    42
+}
+"""
+
+def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
+    scalar, arm, cfg = [ctx.std.fs.read_to_string(root + "/" + src) for src in _FRAME_INPUTS]
+    source = _frame_source(scalar, arm, cfg, machine, func)
+    ctx.std.fs.write(artifacts + "/" + _FRAME_SOURCE, source)
+    ctx.std.fs.write(artifacts + "/" + _FRAME_CONTROL, source + _FRAME_MAIN)
+    for flags in [[], ["--no-opt"]]:
+        answer = capture(ctx, tool, prefix + ["run", _FRAME_CONTROL] + flags, artifacts).strip()
+        _require(answer == _RESUME_CONTROL_RESULT, "Native frame regression failed at check " + answer)
+    outputs = []
+    for mode in ["lean", "lean-report"]:
+        args = prefix + ["emit", "--emit", mode, _FRAME_SOURCE]
+        fresh = capture(ctx, tool, args, artifacts)
+        _require(fresh == capture(ctx, tool, args + ["--no-opt"], artifacts), "Native frame emission changed after optimization")
+        outputs.append(fresh)
+    executable, report = outputs
+    ctx.std.fs.write(artifacts + "/" + _FRAME_REPORT, report)
+    return _frame_module(report, executable)
+
 def _resume_extraction(ctx, root, artifacts, tool, prefix):
     sources = [ctx.std.fs.read_to_string(root + "/" + src) for src in _RESUME_SOURCES]
-    emitter, body, _, api, codes, _, _, types, builder, ssa, func = sources
+    emitter, body, _, api, codes, machine, _, types, builder, ssa, func = sources
     source = _resume_text(*sources)
     control = ctx.std.fs.read_to_string(root + "/" + _SESSION_CONTROL)
     source += "\n" + _resolver_text(ssa, func, types)
@@ -8548,7 +8941,8 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     unoptimized = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE, "--no-opt"], artifacts)
     _require(report == unoptimized, "Continuation reports differ after optimization")
     ctx.std.fs.write(artifacts + "/" + _RESUME_REPORT, report)
-    return _resume_module(report, executable)
+    frames = _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func)
+    return _resume_module(report, executable) + frames
 
 def _lookup_extraction(ctx, root, artifacts, tool, prefix):
     source = _lookup_input(ctx, root, artifacts)
@@ -10898,7 +11292,7 @@ def _test(ctx):
     error, _ = catch(validate_report, [theorem], mismatched, required)
     _require(error != None and "Expected kernel replay" in str(error), "Accepted a different audit schema")
     original_hashes = {"core": "a", "proof": "b"}
-    for file in [_ARENA_REPORT, _RESUME_LEAN, _RESUME_REPORT]:
+    for file in [_ARENA_REPORT, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT]:
         _require(file in _EXTRACTION_FILES, "Missing bootstrap evidence " + file)
         with_file = original_hashes | {file: "c"}
         for observed in [original_hashes, original_hashes | {file: "d"}]:
@@ -11335,6 +11729,7 @@ _ARENA_ARM_DEPS = {
 _SESSION = _RESUME_EMITTED + "Session."
 _TEMPORARY = _RESUME_EMITTED + "Temporaries."
 
+_FRAME = "NativeFrames.Vesper."
 _PLAN_EMISSION = _RESUME_EMITTED + "Scalar."
 _PLAN_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL
@@ -11664,11 +12059,21 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "kind_bits", _RESUME_EMITTED + "kind_mask", _RESUME_EMITTED + "kind_unsigned",
     ],
     _SESSION + "narrow_valid": [_RESUME_EMITTED + "narrow_type", _RESUME_EMITTED + "invalid"],
+    _PLAN_EMISSION + "ensured_slots": [_TRANSFER + "mark_fields", _RESUME_EMITTED + "Func::append_block"],
+    _PLAN_EMISSION + "appended_slots": [_RESUME_EMITTED + "Func::append_inst", _RESUME_EMITTED + "Func::blk"],
+    _PLAN_EMISSION + "source_slots": [_PLAN_EMISSION + "appended_slots", _RESUME_EMITTED + "Func::set_srcloc"],
+    _PLAN_EMISSION + "built_slots": [_PLAN_EMISSION + "source_slots", _TRANSFER + "singleResult"],
+    _PLAN_EMISSION + "placed_slots": [_PLAN_EMISSION + "source_slots", _TRANSFER + "noResults"],
+    _PLAN_EMISSION + "emitted_slots": [_PLAN_EMISSION + "built_slots", _PLAN_EMISSION + "ensured_slots"],
+    _SESSION + "written_slots": [_PLAN_EMISSION + "placed_slots", _PLAN_EMISSION + "ensured_slots"],
+    _SESSION + "cleared_slots": [_PLAN_EMISSION + "emitted_slots", _SESSION + "written_slots", _SESSION + "zeroStores"],
     _SESSION + "scalar_ready": [
+        _PLAN_EMISSION + "emitted_slots",
         _SESSION + "scalar_conversion", _SESSION + "spill_type", _SESSION + "spill_cast",
         _SESSION + "spill_immediate", _SESSION + "narrow_valid", _SESSION + "SpillInput.weaken",
     ],
     _SESSION + "conversion_ready": [
+        _PLAN_EMISSION + "emitted_slots",
         _SESSION + "scalar_ready", _SESSION + "spill_cast", _SESSION + "spill_type",
         _SESSION + "ConvertedSpill", _SESSION + "spillConversion",
     ],
@@ -11683,9 +12088,14 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "spill_allocation", _PLAN_EMISSION + "slot_create", _SESSION + "spill_type",
     ],
     _SESSION + "address_input": [
+        _PLAN_EMISSION + "emitted_slots",
         _PLAN_EMISSION + "address_generated", _SESSION + "address_capacity", _SESSION + "generated_frame",
     ],
-    _SESSION + "local_spill_ready": [
+    _SESSION + "planned_slots": [_SESSION + "spill_type", _PLAN_EMISSION + "slot_create", _PLAN_EMISSION + "planSlot"],
+    _SESSION + "local_spill_ready": [_SESSION + "local_spill_slots"],
+    _SESSION + "local_spill_slots": [
+        _SESSION + "cleared_slots", _SESSION + "written_slots", _PLAN_EMISSION + "ensured_slots",
+        _SESSION + "planned_slots", _TEMPORARY + "writeTemp",
         _TEMPORARY + "use_local", _SESSION + "slot_input", _SESSION + "address_input",
         _SESSION + "zero_stores", _SESSION + "clear_input", _SESSION + "conversion_ready",
         _SESSION + "spill_published", _SESSION + "spill_conversion", _PLAN_EMISSION + "spill_execution",
@@ -11698,12 +12108,20 @@ _RESUME_DEPS = {
     _SESSION + "finish_widths": [
         _SESSION + "LocalWidths", _PLAN_EMISSION + "finishLocal", _PLAN_EMISSION + "copyTree",
     ],
+    _SESSION + "fresh_input": [
+        _PLAN_EMISSION + "RegisterStep", _SESSION + "SpillInput", _SESSION + "freshSpillRows",
+        _SESSION + "spillCost", _PLAN_EMISSION + "spillWidth",
+    ],
     _SESSION + "row_ready": [
-        _SESSION + "read_input", _SESSION + "RowResources", _SESSION + "local_spill_ready",
+        _SESSION + "fresh_input", _PLAN_EMISSION + "InstalledBinding",
+        _SESSION + "read_input", _SESSION + "RowResources", _SESSION + "local_spill_slots",
+        _PLAN_EMISSION + "RegisterStep.slots", _SESSION + "SlotGrowth",
         _PLAN_EMISSION + "appendLocal", _PLAN_EMISSION + "commitSpill", _PLAN_EMISSION + "spillFuel",
         _RESUME_EMITTED + "Body::spill" + _ARENA_FUEL,
     ],
+    _SESSION + "SlotGrowth.chain": [_SESSION + "SlotGrowth", _SESSION + "localDescriptor"],
     _SESSION + "graph_resources": [
+        _SESSION + "SlotGrowth.chain",
         _SESSION + "row_ready", _SESSION + "finish_widths", _SESSION + "GraphResources",
         _PLAN_EMISSION + "LocalResources", _PLAN_EMISSION + "decodedLocal",
     ],
@@ -13096,6 +13514,43 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "continueLocal", _PLAN_EMISSION + "continueFuel",
         _PLAN_EMISSION + "spillFuel", _PLAN_EMISSION + "finishDepth",
         _RESUME_EMITTED + "$block_Body::graph_locals_1" + _ARENA_FUEL,
+    ],
+    _FRAME + "aligned_offset": [_FRAME + "align_up"],
+    _FRAME + "Packed.push": [_FRAME + "aligned_offset", _FRAME + "Packed", _FRAME + "read_record"],
+    _FRAME + "x86_room": [_FRAME + "aligned_offset", _FRAME + "aligned_frame_size"],
+    _FRAME + "arm_room": [_FRAME + "aligned_offset"],
+    _FRAME + "x86_scan": [
+        _FRAME + "xSteps", _FRAME + "FrameBlocks.openX1", _FRAME + "Packed.push",
+        _FRAME + "Packed.extend", _FRAME + "x86_room", _FRAME + "empty_packed",
+        _FRAME + "next_index", _FRAME + "stopped", _FRAME + "exhausted",
+    ],
+    _FRAME + "arm_scan": [
+        _FRAME + "aSteps", _FRAME + "FrameBlocks.openA1", _FRAME + "Packed.push",
+        _FRAME + "Packed.extend", _FRAME + "arm_room", _FRAME + "next_index",
+        _FRAME + "stopped", _FRAME + "exhausted",
+    ],
+    _FRAME + "x86_frame": [_FRAME + "FrameBlocks.openX", _FRAME + "x86_scan"],
+    _FRAME + "arm_frame": [_FRAME + "FrameBlocks.openA", _FRAME + "arm_scan"],
+    _FRAME + "header_push": [_FRAME + "Encoded", _FRAME + "slotWords"],
+    _FRAME + "header_scan": [
+        _FRAME + "FrameBlocks.openM1", _FRAME + "mSteps", _FRAME + "Machine::append",
+        _FRAME + "header_push", _FRAME + "next_index",
+    ],
+    _FRAME + "header_complete": [_FRAME + "FrameBlocks.openM", _FRAME + "header_scan"],
+    _FRAME + "header_record": [_FRAME + "SlotPrefix", _FRAME + "read_record", _FRAME + "word_at"],
+    _FRAME + "all_slots": [_FRAME + "header_record", _FRAME + "Complete"],
+    _FRAME + "frame_slot": [_FRAME + "all_slots", _FRAME + "header_record", _FRAME + "Packed"],
+    _FRAME + "native_frame": [_FRAME + "Layout", _FRAME + "x86_frame", _FRAME + "arm_frame"],
+    _FRAME + "descriptor_placement": [
+        _FRAME + "native_frame", _FRAME + "frame_slot", _FRAME + "Placed", _FRAME + "wrapping_shl_u64",
+    ],
+    _FRAME + "spill_placement": [
+        _PLAN_EMISSION + "spill_allocation", _FRAME + "descriptor_placement", _FRAME + "header_complete",
+        _FRAME + "descriptor",
+    ],
+    _FRAME + "graph_placement": [
+        _SESSION + "SlotGrowth", _SESSION + "localDescriptor", _FRAME + "descriptor_placement",
+        _FRAME + "header_complete", _FRAME + "descriptor",
     ],
     _PLAN_EMISSION + "slot_create": [
         _RESUME_EMITTED + "create_stack_slot", _RESUME_EMITTED + "Builder::stack_slot",
@@ -20092,6 +20547,30 @@ _DEPENDENCIES = {
         _MODAL + "target_unshadowed": ["Vesper.name_target", _MODAL + "may_resolve_free", _MODAL + "spelled_first_exact"],
         _MODAL + "target_missing": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "spelledFirst"],
         _MODAL + "target_signature": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "typed_signature"],
+        _MODAL + "binder_loop": [
+            _MODAL + "genericSearch", _MODAL + "binderList", "Vesper.adt_node",
+            "Vesper.$block_adt_generics_1$fuel", "Vesper.TableEquations.open_$block_adt_generics_2",
+        ],
+        _MODAL + "binders_exact": [
+            _MODAL + "binder_loop", "Vesper.adt_generics$fuel", "Vesper.TableEquations.open_adt_generics",
+        ],
+        _MODAL + "generic_name_exact": ["Vesper.generic_name", "Vesper.list_at"],
+        _MODAL + "receiver_type_exact": ["Vesper.receiver_type"],
+        _MODAL + "project_loop": [
+            _MODAL + "projectionSteps", _MODAL + "projectLoop", _MODAL + "projectBinding", _MODAL + "axisMask",
+            _MODAL + "projectionFinal", "Vesper.generic_name", "Vesper.$block_project_field_1$fuel",
+            "Vesper.TableEquations.open_$block_project_field_10", "Vesper.TableEquations.open_$block_project_field_11",
+            "Vesper.TableEquations.open_$block_project_field_14",
+        ],
+        _MODAL + "project_field_exact": [
+            _MODAL + "project_loop", "Vesper.project_field$fuel", "Vesper.TableEquations.open_project_field",
+        ],
+        _MODAL + "binding_restriction": [_MODAL + "projectBinding", _MODAL + "emitted_merge"],
+        _MODAL + "projection_restriction": [_MODAL + "project_field_exact", _MODAL + "binding_restriction"],
+        _MODAL + "projection_bits": [_MODAL + "projectionFinal", _MODAL + "layout", _MODAL + "has"],
+        _MODAL + "place_projection": [
+            _MODAL + "project_field_exact", _MODAL + "binders_exact", _MODAL + "receiver_expr_exact", _MODAL + "place_path",
+        ],
         _MODAL + "field_loop": [
             _MODAL + "fieldSteps", _MODAL + "declaredField", "Vesper.field_node", "Vesper.list_at",
             "Vesper.$block_field_type_10$fuel", "Vesper.TableEquations.open_$block_field_type_11",
@@ -21422,7 +21901,7 @@ _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
 _EXTRACTION_FILES = [
     _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT,
-    _LOOKUP_REPORT, _RESUME_LEAN, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
+    _LOOKUP_REPORT, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
 ] + LOOP_REPORTS
 
 def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
@@ -21621,7 +22100,7 @@ def _bootstrap_evidence(ctx):
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, ARENA_CLIF_SYNTAX, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL,
-                                 _SESSION_NATIVE, _SCALAR_PRODUCER, _SCALAR_BODY, _SCALAR_HOMES, _CHECK_UTIL, _RECORD_PROGRAM, _PLACE_CODES] + SLICE_SOURCES + _RESUME_SOURCES
+                                 _SESSION_NATIVE, _SCALAR_PRODUCER, _SCALAR_BODY, _SCALAR_HOMES, _CHECK_UTIL, _RECORD_PROGRAM, _PLACE_CODES] + SLICE_SOURCES + _RESUME_SOURCES + _FRAME_INPUTS
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _LOOM_MODULE:
@@ -21644,7 +22123,7 @@ def _bootstrap_evidence(ctx):
         if name == "ModalCorrespondence":
             sources = sources + [
                 _AST_ROWS, _INDEX_ARENA, _MODAL_STATE, _MODAL_ROWS, _MODAL_RESOLVER, _MODAL_PROJECTION,
-                _MODAL_PATTERNS, _MODAL_UNKNOWN,
+                _MODAL_PATTERNS, _MODAL_UNKNOWN, _MODAL_BINDERS, _MODAL_AXES, _GENERATED["BracketCorrespondence"].source,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
             ]
         for path in sources:
