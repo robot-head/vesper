@@ -84,19 +84,30 @@ const EVENT_RESET: u64 = 4;
 const EVENT_STOP_SENDING: u64 = 5;
 const EVENT_FINISHED: u64 = 6;
 
+// The xorshift64* generator: its three shifts, the multiplier of its output and the bits dropped to bound a draw.
+const RNG_SHIFT_LEFT_FIRST: u32 = 13;
+const RNG_SHIFT_RIGHT: u32 = 7;
+const RNG_SHIFT_LEFT_SECOND: u32 = 17;
+const RNG_MULTIPLIER: u64 = 0x2545_f491_4f6c_dd1d;
+const RNG_DISCARDED_LOW_BITS: u32 = 11;
+
 struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
         let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        x ^= x << RNG_SHIFT_LEFT_FIRST;
+        x ^= x >> RNG_SHIFT_RIGHT;
+        x ^= x << RNG_SHIFT_LEFT_SECOND;
         self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        x.wrapping_mul(RNG_MULTIPLIER)
     }
     fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { (self.next() >> 11) % n }
+        if n == 0 {
+            0
+        } else {
+            (self.next() >> RNG_DISCARDED_LOW_BITS) % n
+        }
     }
     fn chance(&mut self, percent: u64) -> bool {
         self.below(100) < percent
