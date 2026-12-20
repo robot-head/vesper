@@ -6,7 +6,8 @@ use self::wit_check::{
     Edge, dependency_order, signature_body, type_body, validate as validate_package
 };
 use self::wit_messages::{
-    NAME, reject, selector_error, selector_prefix, syntax_error, write_number, write_scalar
+    NAME, reject, selector_error, selector_prefix, syntax_error, version_error, write_number,
+    write_scalar
 };
 use self::wit_types::{raw, text};
 
@@ -1737,6 +1738,8 @@ fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
     ! before(in b, current.build, since.build)
 }
 
+const CONFLICTING_STABILITY: Str = "cannot specify both @since and @unstable";
+
 // The host generator uses the resolver's default empty feature set.
 // Parse gated declarations normally but omit them from the selected API.
 fn attributes(
@@ -1751,10 +1754,18 @@ fn attributes(
     let mut external_ids: u64 = 0;
     while eat(in doc, inout c, AT) {
         let name = ident(in doc, inout c);
+        let external = named(in b, name, in "external-id");
+        let unstable = named(in b, name, in "unstable");
+        let since = named(in b, name, in "since");
+        if !external && !unstable && !since && !named(in b, name, in "deprecated") {
+            text(inout message, in "unknown attribute `");
+            raw(in b, name, inout message);
+            reject(inout message, in "`");
+        }
         if !eat(in doc, inout c, LPAREN) {
             syntax_error(in b, in doc, c, in "'('", inout message);
         }
-        if named(in b, name, in "external-id") {
+        if external {
             if !eat(in doc, inout c, QUOTE) {
                 syntax_error(in b, in doc, c, in "a string literal", inout message);
             }
@@ -1767,9 +1778,19 @@ fn attributes(
         }
         let key = ident(in doc, inout c);
         expect(in doc, inout c, EQUAL);
-        if named(in b, name, in "unstable") {
-            check(!gated && !stable && named(in b, key, in "feature"));
+        if unstable {
+            if !named(in b, key, in "feature") {
+                text(inout message, in "expected `feature`, found `");
+                raw(in b, key, inout message);
+                reject(inout message, in "`");
+            }
             let _ = ident(in doc, inout c);
+            if gated {
+                reject(inout message, in "cannot specify @unstable twice");
+            }
+            if stable {
+                reject(inout message, in CONFLICTING_STABILITY);
+            }
             gated = true;
         } else {
             if !named(in b, key, in "version") {
@@ -1777,12 +1798,38 @@ fn attributes(
                 raw(in b, key, inout message);
                 reject(inout message, in "`");
             }
-            let start = token(in doc, c).text.pos;
-            let v = version(in b, in doc, inout c);
-            if named(in b, name, in "since") {
+            let before = c;
+            let parsed = handle Fail[u64] in {
+                version(in b, in doc, inout c)
+            } with {
+                return value => Option::Some(value),
+                raise(_, _) => Option::None,
+            };
+            let v = match parsed {
+                Option::Some(value) => value,
+                Option::None => {
+                    version_error(in b, in doc, before, inout message);
+                    Fail::raise(PARSE)
+                },
+            };
+            if since {
+                if stable {
+                    reject(inout message, in "cannot specify @since twice");
+                }
+                if gated {
+                    reject(inout message, in CONFLICTING_STABILITY);
+                }
                 let pkg = package_name(in doc, doc.current);
-                check(!stable && !gated && pkg.version.end > 0);
+                if pkg.version.end == 0 {
+                    text(inout message, in "package [");
+                    write_name(in b, pkg, empty(), inout message);
+                    reject(
+                        inout message,
+                        in "] contains a feature gate with a version specifier, so it must have a version"
+                    );
+                }
                 if !released(in b, v, pkg.release) {
+                    let start = token(in doc, before).text.pos;
                     text(inout message, in "feature gate cannot reference unreleased version ");
                     message.extend(in b[start..v.build.end]);
                     text(inout message, in " of package [");
@@ -1793,13 +1840,17 @@ fn attributes(
                 }
                 stable = true;
             } else {
-                check(!deprecated && named(in b, name, in "deprecated"));
+                if deprecated {
+                    reject(inout message, in "cannot specify @deprecated twice");
+                }
                 deprecated = true;
             }
         }
         expect(in doc, inout c, RPAREN);
     }
-    check(!deprecated || stable || gated);
+    if deprecated && !stable && !gated {
+        reject(inout message, in "cannot specify both @deprecated without @since or @unstable");
+    }
     // wit-parser 0.261 ignores this metadata on containers and includes.
     // On declarations that carry it the ID must be unique.
     if external_ids > 1 {

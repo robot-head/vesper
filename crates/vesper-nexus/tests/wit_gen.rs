@@ -4139,20 +4139,34 @@ fn wit_stability_and_version_errors_reject_invalid_packages() {
         "@since(version = 2.11.0)",
         "@since(version = 3.0.0)",
         "@since(version = 2.10.05)",
+        "@since(version = 02.0.0)",
+        "@since(version = 18446744073709551616.10.5)",
+        "@since(version = 2.10. 5)",
+        "@since(version = 2 .10.5)",
+        "@since(version = 2.10 .5)",
         "@since(version = 2. 10.5)",
         "@since(version = 2.10)",
         "@since(version = 1.0.0) @since(version = 1.0.0)",
         "@since(version = 1.0.0) @unstable(feature = test)",
+        "@unstable(feature = test) @since(version = 1.0.0)",
+        "@unstable(key = test)",
+        "@since(version = 1.0.0) @deprecated(version = 1.0.0) @deprecated(version = 1.0.0)",
         "@unstable(feature = test) @unstable(feature = active)",
         "@deprecated(version = 1.0.0)",
         "@bogus(version = 1.0.0)",
+        "@bogus",
     ] {
         let invalid = format!("package a:b@2.10.5; world w {{ {annotation} export run: func(); }}");
-        assert!(generate(&invalid, None).is_err(), "{invalid}");
+        let failure = generate(&invalid, None).unwrap_err();
+        assert!(matches!(failure, WitGenError::Parse(_)), "{invalid}");
+        compare_diagnostic(&invalid, "", Some(&failure));
         for emit in [wit_vesper, wit_rust] {
             assert_eq!(emit(invalid.as_bytes(), ""), Err(WIT_PARSE), "{invalid}");
         }
     }
+    let unversioned = "package a:b; world w { @since(version = 1.0.0) export run: func(); }";
+    let failure = generate(unversioned, None).unwrap_err();
+    compare_diagnostic(unversioned, "", Some(&failure));
 }
 
 /// Mode computation is linear in the number of types: a chain of records
