@@ -36,8 +36,8 @@ mod port_binding;
 mod port;
 
 /// Which build this is: `"vesper"` for `vesper-highlight` with cfg(vesper_port)
-/// (Tier 0's classes in Vesper), `"rust"` otherwise (the wasm32 guest and the
-/// Rust build `vesper-highlight-seed`).
+/// (Tier 0's classes in Vesper), `"rust"` otherwise (the Rust build
+/// `vesper-highlight-seed`).
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Live allocations of the port's runtime, for leak tests.
@@ -70,9 +70,6 @@ mod tier0;
 #[cfg(not(vesper_port))]
 mod tier0_reference;
 pub mod wire;
-
-#[cfg(target_arch = "wasm32")]
-mod wasm_abi;
 
 pub use facts::{
     EffectFact, FallbackReason, FieldLeafFact, Highlight, HoverEntry, LinearBindingFact,
