@@ -16,7 +16,7 @@ local `rustup` or system compiler is needed.
 
 ```sh
 bazel build //:vesper_shipped && bazel-bin/shipped/vesper --help
-bazel test //crates/vesper-span/...               # one crate, with its lints
+bazel test //crates/vesper-core/...               # one crate, with its lints
 bazel test --test_tag_filters=rustfmt //...       # formatting only
 bazel test --test_tag_filters=clippy //...        # Clippy only
 bazel run @rules_rust//:rustfmt                   # reformat every Rust target
@@ -162,20 +162,6 @@ Edit the crate's `BUILD.bazel` (see existing ones for examples):
 - `integration_compile_data`, `test_data_by_target` and `test_path_binaries`:
   narrow the compile-time and runtime inputs of individual targets.
 
-### GTK builds on Linux
-
-On Linux, `//crates/vesper-aura-gtk` enables the crate's `gtk` feature and
-builds GTK 4's X11 backend and its native dependencies from pinned Bazel
-Central Registry sources. The sys crates use those C libraries directly, with
-their `pkg-config` build scripts disabled. macOS and Windows keep the portable
-helpers without the GTK feature.
-
-```sh
-bazel test //crates/vesper-aura-gtk:vesper-aura-gtk_unit_test
-```
-
-Cargo builds with `--features gtk` need system GTK development libraries.
-
 ### How tests see their environment
 
 Tests run through a small launcher (`tools/bazel/test_launcher`) that does
@@ -217,7 +203,7 @@ mirror.bazel.build (`tools/bazel/cloud-downloader.cfg`), and
 `seed-github-archives` rebuilds the ones the mirror lacks from Git with
 `git archive`, which gives GitHub's exact bytes, and files them in the
 repository cache. Bazel still checks every archive against the hash its
-module pins. Pass targets (`-- //crates/vesper-span/...`) to check only their
+module pins. Pass targets (`-- //crates/vesper-core/...`) to check only their
 downloads; the default is `//...`.
 
 Every configuration also reads `tools/bazel/downloader.cfg`, which tries
@@ -231,7 +217,7 @@ each other; a test that reserves more than the budget runs alone. Add
 `--config=ci_opt` for optimized test binaries:
 
 ```sh
-bazel test --config=cloud //crates/vesper-span/...
+bazel test --config=cloud //crates/vesper-core/...
 bazel test --config=cloud --config=ci_opt //crates/vesper-stage2-gate/...
 ```
 
