@@ -16,6 +16,7 @@ use @vesper/check-collect::{
     TYPING_MODEL_USES,
     TYPING_OTHER_FRONTEND,
     TYPING_TRAIT,
+    checked_declarations,
     decls_bytes_of,
     has_generator,
     name_text,
@@ -64,7 +65,16 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
-use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::{
+    Args,
+    cmd_build,
+    cmd_check,
+    exclusive,
+    parse,
+    parsed_ok,
+    slot_entry,
+    slot_input,
+};
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
@@ -83,7 +93,16 @@ use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::target_triple;
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, DYN_TYPE_NAME, StmtNode, TYPE_NAMED, ast_clone_in_heap, none, type_at};
+use @vesper/ast::{
+    Ast,
+    DYN_TYPE_NAME,
+    StmtNode,
+    TYPE_NAMED,
+    ast_clone_in_heap,
+    find_local_trait_node,
+    none,
+    type_at,
+};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
     ensure_emit_effect,
@@ -603,6 +622,12 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             }
         };
         if has_generator(in parsed) {
+            // The native build reads only the entry signature here. The
+            // package backend lowers and checks the generator bodies.
+            if s.command == cmd_build() {
+                s.text = checked_declarations(sink parsed);
+                return PASS_DONE;
+            }
             return declined(inout s, WHY_WORLD_GENERATORS);
         }
         return match decls_bytes_of(in text.as_str(), sink parsed) {
@@ -877,15 +902,34 @@ fn lowering_module(in s: HostSession) -> Lowering {
     lowering_module_of(in s, true, false, true)
 }
 
-// A verified package must use the same resolved names, rebased spans and
-// rechecked optimizer rewrites as the interpreter. Foreign calls have no
-// verified lowering.
-pub fn dh_verified_package(in s: HostSession) -> Option[(String, Ast)] {
+pub const STREAM_TRAIT_NAME: Str = "Stream";
+
+// Generic adapters need checked Pact instances even without erased objects.
+pub fn needs_stream_front(in module: Ast) -> bool {
+    if has_dyn_type(in module) {
+        return true;
+    }
+    match module.names.lookup(in STREAM_TRAIT_NAME) {
+        Option::Some(name) => find_local_trait_node(in module, name.id()) != none(),
+        Option::None => false,
+    }
+}
+
+// Stream and generator packages use the resolved graph for specialization,
+// generator lowering and optimization. Other packages use the interpreter's
+// rechecked module. Both index the joined source for diagnostics.
+pub fn dh_verified_package(in s: HostSession) -> Option[(String, Option[Ast])] {
     if !s.packaged || s.vsys {
         return Option::None;
     }
+    if let Option::Some(module) = s.merged.try_get(0) {
+        if needs_stream_front(in module) || has_generator(in module) {
+            let text = session_text(in s)?;
+            return Option::Some((text, Option::None));
+        }
+    }
     match lowering_module(in s) {
-        Lowering::LowerModule(text, module) => Option::Some((text, module)),
+        Lowering::LowerModule(text, module) => Option::Some((text, Option::Some(module))),
         _ => Option::None,
     }
 }
@@ -1233,8 +1277,7 @@ pub fn dh_interface_projections(
 fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
     let mut publics: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..parsed.m_public.len() {
-        let (from, to) = parsed
-            .names
+        let (from, to) = parsed.names
             .span(symbol_from_id(parsed.m_public.try_get(i).unwrap_or(none())));
         for k in from..to {
             publics.push(parsed.names.text_byte(k).unwrap_or(0));
@@ -1358,12 +1401,8 @@ fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, 
     Option::Some((resolved.text, resolved.module, run))
 }
 
-fn run_program_with(
-    inout s: HostSession,
-    print: bool,
-    pure: bool,
-    observe: bool
-) -> i64 eff [Ffi[StdFs]] {
+fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
+    eff [Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
     } else {
@@ -1453,12 +1492,8 @@ fn run_program_with(
 
 // The session's answer of a finished evaluation: its value's text (printed
 // when `print`), or its error or decline as the pass's failure.
-fn finish_run(
-    inout s: HostSession,
-    print: bool,
-    status: u64,
-    in message: Slice[u8]
-) -> i64 eff [Ffi[StdFs]] {
+fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[u8]) -> i64
+    eff [Ffi[StdFs]] {
     if status == RUN_OK {
         if !print {
             s.text.clear();
@@ -2434,9 +2469,7 @@ fn check_joined_package(
 
 const NO_HEAP_MARK: u64 = 0;
 
-pub fn dh_heap_mark() -> u64 {
-    stage2_heap_mark()
-}
+pub fn dh_heap_mark() -> u64 { stage2_heap_mark() }
 
 pub fn dh_heap_reset(mark: u64) {
     if mark != NO_HEAP_MARK {
@@ -2512,7 +2545,7 @@ pub fn dh_same_lint_graph(in s: HostSession, in graph: Slice[u8]) -> bool {
 
 // Reuse the exact checked graph, including the target's selected dependencies.
 // The driver envelope starts with one length-prefixed Stage 2 input.
-pub fn dh_lint_compiler_input(in s: HostSession) -> Option[ChunkSeq[u8]] {
+pub fn dh_compiler_input(in s: HostSession) -> Option[ChunkSeq[u8]] {
     if !s.packaged || s.include_tests {
         return Option::None;
     }
@@ -3371,9 +3404,7 @@ impl HostSession {
 }
 
 // The driver parses a standalone source itself.
-pub fn dh_front_begin() -> u32 {
-    FRONT_IN_DRIVER
-}
+pub fn dh_front_begin() -> u32 { FRONT_IN_DRIVER }
 
 // `text` on stdout as the command's output: `PASS_DONE`, or `PASS_FAILED` with
 // the write error (`No space left on device (os error 28)`) as the session's
