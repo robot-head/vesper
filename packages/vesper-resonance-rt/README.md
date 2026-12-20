@@ -17,3 +17,9 @@ The protocol follows `lean/ResonanceSpsc.lean`. `parallel_for` runs sequentially
 * `commit` takes a fully written period and hands an incomplete one back. `emergency_silence_and_commit` zero-fills the unwritten frames. A lease from another port is always handed back.
 * `abandon` gives a lease up deliberately; the audit counts it as leaked and the buffer is not recycled.
 * `complete` is the driver side: it copies the oldest committed period out in commit order and recycles the buffer. `audit` returns the issued, committed, silenced and leaked counts.
+
+## Denormals and the stress test
+
+`eff [ConstDenorm]` is the language's flush-to-zero scope, so the package needs no register guard of its own: inside such a function subnormal floats read and write as zero, and the scope ends with the function. `denorm_tests.ves` checks the decaying IIR case.
+
+`spsc_stress_tests.ves` runs a producer and a consumer through `parallel_for`. The evaluator runs the two bodies one after the other and the JIT runs them on separate threads; the test asserts what every schedule keeps (no word lost, repeated or reordered).
