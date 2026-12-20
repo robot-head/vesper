@@ -13,6 +13,10 @@ use self::wit::{
     Document,
     EXCLUDED_TYPE,
     FLAGS,
+    IMPORT,
+    EXPORT,
+    EXPORT_FUNC,
+    DEPENDENCY,
     FUNCTION,
     IDENT,
     LF,
@@ -344,27 +348,31 @@ pub fn lookup(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u6
     id
 }
 
+fn local_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
+    let members = scope(in doc, owner).members;
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if (m.kind <= USE || m.kind == ALIAS) && same(in b, name, m.name) {
+            return i;
+        }
+    }
+    NONE
+}
+
 fn find_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> u64 eff [Fail[u64]] {
     let mut current = owner;
     let mut wanted = name;
     for depth in 0..doc.scopes.len() {
-        let members = scope(in doc, current).members;
-        let mut target = NONE;
-        for i in members.pos..members.end {
-            let m = item(in doc, i);
-            if (m.kind <= USE || m.kind == ALIAS) && same(in b, wanted, m.name) {
-                if m.kind == USE {
-                    target = m.target;
-                    wanted = m.body;
-                    break;
-                }
-                return i;
-            }
-        }
-        if target == NONE {
+        let id = local_type(in b, in doc, current, wanted);
+        if id == NONE {
             return NONE;
         }
-        current = target;
+        let m = item(in doc, id);
+        if m.kind != USE {
+            return id;
+        }
+        current = m.target;
+        wanted = m.body;
     }
     Fail::raise(PARSE)
 }
@@ -454,6 +462,155 @@ pub fn resource_type(in b: Slice[u8], in doc: Document, id: u64) -> Member eff [
         m = item(in doc, source);
     }
     Fail::raise(PARSE)
+}
+
+// Builder::dealias in the public generator counts both use and type
+// aliases. Compatibility applies only to generated resource identities.
+// Source validation above must still reach the actual resource.
+const PUBLIC_RESOURCE_ALIAS_DEPTH: u64 = 64;
+
+fn resource_binding(
+    in b: Slice[u8],
+    in doc: Document,
+    owner: u64,
+    name: Cursor
+) -> u64 eff [Fail[u64]] {
+    let mut current = owner;
+    let mut wanted = name;
+    let mut binding = NONE;
+    for depth in 0..member_count(in doc) {
+        let id = local_type(in b, in doc, current, wanted);
+        if id == NONE {
+            return NONE;
+        }
+        let m = item(in doc, id);
+        if depth == PUBLIC_RESOURCE_ALIAS_DEPTH {
+            binding = id;
+        }
+        if m.kind == RESOURCE {
+            return if binding == NONE { id } else { binding };
+        }
+        if m.kind == USE {
+            current = m.target;
+            wanted = m.body;
+        } else if m.kind == ALIAS && m.extension != FLAGS && m.body.end == m.body.pos +% 1 {
+            let next = token(in doc, m.body);
+            if next.kind != IDENT {
+                return NONE;
+            }
+            current = m.owner;
+            wanted = next.text;
+        } else {
+            return NONE;
+        }
+    }
+    NONE
+}
+
+pub fn resource_member(in doc: Document, id: u64) -> Member eff [Fail[u64]] {
+    let mut m = item(in doc, id);
+    m.kind = RESOURCE;
+    m
+}
+
+pub fn resource_order(
+    in b: Slice[u8],
+    in doc: Document,
+    in members: Slice[u64],
+    in imports: Slice[u64]
+) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut order = ChunkSeq::new[u64]();
+    let mut aliases: u64 = 0;
+    for id in members {
+        let m = item(in doc, id);
+        if m.kind == RESOURCE {
+            order.push(id);
+        }
+        if m.kind == USE || m.kind == ALIAS {
+            aliases = aliases +% 1;
+        }
+    }
+    if aliases <= PUBLIC_RESOURCE_ALIAS_DEPTH {
+        return order;
+    }
+    // An alias beyond the public depth becomes a distinct handle only
+    // when used by a signature or aggregate. Keep first-use order.
+    let mut seen = ChunkSeq::with_capacity[bool](member_count(in doc));
+    seen.resize(member_count(in doc), false);
+    for id in members {
+        let m = item(in doc, id);
+        if m.kind == EXPORT_FUNC || !has_id(in imports, m.owner) {
+            continue;
+        }
+        let handles = alias_handles(in b, in doc, m);
+        for target in handles.as_slice() {
+            if !seen.try_get(target).unwrap_or(true) {
+                seen.try_set(target, true);
+                order.push(target);
+            }
+        }
+    }
+    order
+}
+
+pub fn has_id(in ids: Slice[u64], wanted: u64) -> bool {
+    for id in ids {
+        if id == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+fn alias_handles(in b: Slice[u8], in doc: Document, m: Member) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut handles = ChunkSeq::new[u64]();
+    if m.kind == USE
+        || m.kind == DEPENDENCY
+        || m.kind == IMPORT
+        || m.kind == EXPORT
+        || m.extension == FLAGS
+        || (m.kind == ALIAS && m.body.end == m.body.pos +% 1)
+    {
+        return handles;
+    }
+    let mut c = m.body;
+    let mut depth: u64 = 0;
+    while c.pos < c.end {
+        let t = token(in doc, c);
+        c.pos = c.pos +% 1;
+        if type_reference(in doc, m.kind, t, c, inout depth) {
+            let target = resource_binding(in b, in doc, m.owner, t.text);
+            if target != NONE && item(in doc, target).kind != RESOURCE {
+                handles.push(target);
+            }
+        }
+    }
+    handles
+}
+
+pub fn new_export_handle(
+    in b: Slice[u8],
+    in doc: Document,
+    m: Member,
+    in resources: Slice[u64]
+) -> bool eff [Fail[u64]] {
+    if member_count(in doc) > PUBLIC_RESOURCE_ALIAS_DEPTH {
+        let handles = alias_handles(in b, in doc, m);
+        for target in handles.as_slice() {
+            if !has_id(in resources, target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn exports_resource(in b: Slice[u8], in doc: Document, m: Member) -> bool eff [Fail[u64]] {
+    if m.kind != USE && m.kind != ALIAS {
+        return m.kind == RESOURCE;
+    }
+    let id = resource_binding(in b, in doc, m.owner, m.name);
+    id != NONE && item(in doc, id).kind == RESOURCE
 }
 
 copy struct Dependent {
@@ -742,8 +899,8 @@ fn primitive(
     let borrow = named(in b, name, in "borrow");
     if borrow || named(in b, name, in "own") {
         expect(in doc, inout c, OPEN);
-        let id = lookup(in b, in doc, owner, ident(in doc, inout c));
-        let res = resource_type(in b, in doc, id);
+        let id = resource_binding(in b, in doc, owner, ident(in doc, inout c));
+        let res = resource_member(in doc, id);
         expect(in doc, inout c, CLOSE);
         path(in b, in doc, at, res, target, inout dst);
         return if borrow { BORROW } else { LINEAR };
@@ -844,6 +1001,9 @@ fn type_arg(
                 c = m.body;
                 check(token(in doc, c).kind != IDENT);
                 continue;
+            }
+            if m.kind == RESOURCE && member_count(in doc) > PUBLIC_RESOURCE_ALIAS_DEPTH {
+                m = resource_member(in doc, resource_binding(in b, in doc, owner, name));
             }
             path(in b, in doc, at, m, target, inout dst);
             actual = mode;
