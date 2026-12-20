@@ -289,7 +289,9 @@ The replay checks the source of `lean/CapabilityEffects.lean` and runs Lean
 when `VESPER_LEAN` names the absolute path to the executable.
 
 `tests/cli/checker-language` checks the shipped compiler's full diagnostics
-and execution results for type aliases, patterns, enums, loops and tuples.
+and execution results for type aliases, index typestate, patterns, enums,
+loops and tuples. The 86 typestate calls check which control-flow joins
+preserve an index and which transitions the checker rejects or declines.
 The 42 alias calls and 53 language calls include multi-package fixtures.
 The value enum import uses a relative path to a sibling package so the
 replay can restore both packages in one scratch directory.
