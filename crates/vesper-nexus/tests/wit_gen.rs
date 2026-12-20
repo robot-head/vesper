@@ -298,7 +298,7 @@ fn upstream_wit_single_sources() {
     check_wit_sources(
         root.into(),
         Corpus::ParserUi {
-            parse_messages: 154,
+            parse_messages: 158,
         },
         222,
         (44, 163, 38, 21, 0),
@@ -316,7 +316,7 @@ fn upstream_wit_compat_sources() {
     check_wit_sources(
         root.into(),
         Corpus::ParserUi {
-            parse_messages: 155,
+            parse_messages: 159,
         },
         226,
         (48, 164, 40, 21, 0),
@@ -723,6 +723,9 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
         "package a:b; package x:y {} package x:y {}",
         "package a:b; package x:y { package x:z {} }",
         "package a:b; interface a { type t = missing; }",
+        "interface a { type t = list<u32 type next = u8 }",
+        "interface a { type t = list<u32,> }",
+        "package a:b; interface a { type t = list<option<u8>, u32>; }",
         "package a:b; interface a { type t = u; type u = t; }",
         "package a:b; interface a { f: func(); x: func() -> f; }",
         "package a:b; interface a { f: func(x: missing); }",
