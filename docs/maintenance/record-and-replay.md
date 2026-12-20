@@ -161,7 +161,9 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   path, a kind letter, a decimal length and the content, ended by NUL bytes.
   Kind `t` is text (or any bytes) and must equal the recording. Kind `h` is
   a file kept as the FNV-1a hash of its bytes, sixteen hexadecimal digits, for
-  one too large to keep whole: it must hash the same. Kind `b` is a binary (an
+  one too large to keep whole: it must hash the same. Kind `d` is text whose
+  digit runs are masked (`#`) in the recording and in the run, for a file with
+  timings in it. Kind `b` is a binary (an
   object, an executable, an archive) and must begin with the recorded magic
   (for an ELF file through `e_machine`, for a Mach-O file through its CPU
   type, so a wrong target fails) and hold each recorded name: the symbols and strings of the file, not
