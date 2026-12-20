@@ -139,19 +139,22 @@ const OBJECT_DECLINES: &[&str] = &[
 /// The fixture packages, from the crate directory.
 const FIXTURES_FROM_CRATE: &str = "../../tests/fixtures/stage2_executable";
 
-fn fixtures() -> PathBuf {
-    // Cargo runs tests in the crate directory; Bazel in the package's
-    // runfiles directory.
+/// The crate directory: where Cargo runs the tests, or the package's runfiles
+/// directory under Bazel. Paths such as `../../packages` start here.
+fn crate_dir() -> PathBuf {
     for base in [
         Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
         PathBuf::from("."),
     ] {
-        let dir = base.join(FIXTURES_FROM_CRATE);
-        if dir.is_dir() {
-            return std::fs::canonicalize(dir).unwrap();
+        if base.join(FIXTURES_FROM_CRATE).is_dir() {
+            return std::fs::canonicalize(base).unwrap();
         }
     }
     panic!("no {FIXTURES_FROM_CRATE} beside the test")
+}
+
+fn fixtures() -> PathBuf {
+    std::fs::canonicalize(crate_dir().join(FIXTURES_FROM_CRATE)).unwrap()
 }
 
 fn bazel() -> bool {
@@ -977,6 +980,8 @@ fn stage2_cross_target_vsys_builds_match_rust() {
 }
 
 /// The Stage 2 `vesper` (packages/vesper-cli), relative to this crate.
+/// The repository's examples, from the crate directory.
+const EXAMPLES: &str = "../../examples";
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 const SH7_CLI_PACKAGE: &str = "../../target/sh7/packages/vesper-cli";
 const SH7_CLI_OUTPUT: &str = "../../target/flip-gate/vesper-sh7";
@@ -1871,9 +1876,8 @@ fn stage2_builds_the_rust_free_vesper() {
         return;
     };
     let wasmtime = stage2::builder_host().unwrap();
-    // The fixtures sit two levels below the crate.
     let sh7 = Backend::from_environment().unwrap() == Backend::Sh7;
-    let root = fixtures().join("../..");
+    let root = crate_dir();
     let package = root.join(if sh7 { SH7_CLI_PACKAGE } else { CLI_PACKAGE });
     let package = std::fs::canonicalize(&package)
         .unwrap_or_else(|e| panic!("cannot find CLI sources {}: {e}", package.display()));
@@ -2143,10 +2147,12 @@ fn continuation_fission_matches_reference() {
     let input = root.join("fission.ves");
     let guest = format!("{GUEST_ROOT}/fission.ves");
     let source =
-        std::fs::read_to_string(fixtures().join("../../../../examples/continuation_fission.ves"))
+        std::fs::read_to_string(crate_dir().join(EXAMPLES).join("continuation_fission.ves"))
             .unwrap();
     let batch = std::fs::read_to_string(
-        fixtures().join("../../../../examples/continuation_fission_batch.ves"),
+        crate_dir()
+            .join(EXAMPLES)
+            .join("continuation_fission_batch.ves"),
     )
     .unwrap();
     let stateful = batch
