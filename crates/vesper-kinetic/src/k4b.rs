@@ -34,6 +34,8 @@ const GROUND_FLAG_WORD: usize = 5;
 const KIND_SPHERE: u32 = 0;
 const KIND_BOX: u32 = 1;
 const KIND_CAPSULE: u32 = 2;
+const KIND_HULL: u32 = 3;
+const KIND_SEGMENT: u32 = 4;
 /// Packed `InvalidConfig` reasons that only the packed form can reach.
 const CONFIG_SHAPE: u8 = 7;
 const CONFIG_BROADPHASE: u8 = 8;
@@ -46,11 +48,16 @@ const CONFIG_REASONS: [&str; 6] = [
     "ground height or material",
     "too many bodies or manifolds",
 ];
-const COLLIDER_REASONS: [&str; 4] = [
+const COLLIDER_REASONS: [&str; 9] = [
     "material coefficients must be finite, >= 0, restitution <= 1",
     "sphere radius must be positive",
     "box half extents must be positive",
     "capsule radius must be positive, half height >= 0",
+    "unknown collider kind",
+    "convex hull needs 4 to 64 vertices",
+    "convex hull vertices must be finite",
+    "convex hull is flat",
+    "segment endpoints must be finite and radius positive",
 ];
 /// The `InvalidJoint` reasons by code (joint_setup.ves `JOINT_*`, from 1).
 const JOINT_REASONS: [&str; 16] = [
@@ -138,7 +145,9 @@ fn config_words(c: &RigidConfig) -> [u32; CONFIG_WORDS] {
     ]
 }
 
-fn collider_words(c: &RigidCollider) -> [u32; COLLIDER_WORDS] {
+/// The record of a collider; a hull's vertices and a segment's endpoints go
+/// to `pool`, which the record points into.
+fn collider_words(c: &RigidCollider, pool: &mut Vec<u32>) -> [u32; COLLIDER_WORDS] {
     let m = material_words(&c.material);
     let (kind, p) = match &c.shape {
         ColliderShape::Sphere { radius } => (KIND_SPHERE, [radius.to_bits(), 0, 0]),
@@ -154,7 +163,16 @@ fn collider_words(c: &RigidCollider) -> [u32; COLLIDER_WORDS] {
             half_height,
             radius,
         } => (KIND_CAPSULE, [half_height.to_bits(), radius.to_bits(), 0]),
-        other => panic!("shape not in this slice: {other:?}"),
+        ColliderShape::ConvexHull { vertices } => {
+            let at = pool.len() as u32;
+            pool.extend(vertices.iter().flat_map(|v| vec_bits(*v)));
+            (KIND_HULL, [at, vertices.len() as u32, 0])
+        }
+        ColliderShape::Segment { a, b, radius } => {
+            let at = pool.len() as u32;
+            pool.extend(vec_bits(*a).into_iter().chain(vec_bits(*b)));
+            (KIND_SEGMENT, [at, radius.to_bits(), 0])
+        }
     };
     [kind, p[0], p[1], p[2], m[0], m[1], m[2], m[3]]
 }
@@ -174,14 +192,30 @@ fn body_words(b: &RigidBody) -> [u32; BODY_INPUT_WORDS] {
     out.try_into().unwrap()
 }
 
+/// The collider records and the pool of their hull vertices and segment endpoints.
+fn collider_input(colliders: &[RigidCollider]) -> (Vec<u32>, Vec<u32>) {
+    let mut pool = Vec::new();
+    let words = colliders
+        .iter()
+        .flat_map(|c| collider_words(c, &mut pool))
+        .collect();
+    (words, pool)
+}
+
 fn vesper_rigid(
     config: &RigidConfig,
     bodies: &[RigidBody],
     colliders: &[RigidCollider],
 ) -> Result<Vr, RigidFailure> {
-    let cw: Vec<u32> = colliders.iter().flat_map(collider_words).collect();
+    let (cw, pool) = collider_input(colliders);
     let bw: Vec<u32> = bodies.iter().flat_map(body_words).collect();
-    port::rigid_world_new(&config_words(config), config.max_manifolds as u64, &cw, &bw)
+    port::rigid_world_new(
+        &config_words(config),
+        config.max_manifolds as u64,
+        &cw,
+        &pool,
+        &bw,
+    )
 }
 
 fn vesper_body(v: &Vr, i: u64) -> [u32; BODY_INPUT_WORDS] {
@@ -268,6 +302,9 @@ fn construct(
     }
 }
 
+/// Colliders of `colliders` that are spheres, boxes and capsules.
+const BASIC_COLLIDERS: u64 = 3;
+
 fn colliders() -> Vec<RigidCollider> {
     let material = |s: f32, d: f32, r: f32, roll: f32| RigidMaterial {
         static_friction: s,
@@ -309,9 +346,14 @@ fn quaternion(rng: &mut Rng) -> [f32; 4] {
 }
 
 fn scene(rng: &mut Rng, n: usize) -> Vec<RigidBody> {
+    scene_of(rng, n, BASIC_COLLIDERS)
+}
+
+/// `scene` with bodies on any of the first `kinds` colliders.
+fn scene_of(rng: &mut Rng, n: usize, kinds: u64) -> Vec<RigidBody> {
     (0..n)
         .map(|i| {
-            let collider = rng.below(3) as u32;
+            let collider = rng.below(kinds) as u32;
             let mut b = RigidBody::new(
                 [rng.small(4), rng.small(4) + 2.0, rng.small(4)],
                 if i % 5 == 4 {
@@ -474,23 +516,23 @@ fn construction_failures_agree() {
     assert!(construct(base_config(), &slightly_off, &colliders()).is_some());
     // Packed inputs that are not whole records, an unknown ground flag and
     // an unsupported broadphase are malformed.
-    let cw: Vec<u32> = colliders().iter().flat_map(collider_words).collect();
+    let (cw, pool) = collider_input(&colliders());
     let bw: Vec<u32> = bodies.iter().flat_map(body_words).collect();
     let words = config_words(&base_config());
     let max = base_config().max_manifolds as u64;
-    assert!(port::rigid_world_new(&words, max, &cw, &bw).is_ok());
-    assert!(port::rigid_world_new(&words, max, &cw[1..], &bw).is_err());
-    assert!(port::rigid_world_new(&words, max, &cw, &bw[1..]).is_err());
+    assert!(port::rigid_world_new(&words, max, &cw, &pool, &bw).is_ok());
+    assert!(port::rigid_world_new(&words, max, &cw[1..], &pool, &bw).is_err());
+    assert!(port::rigid_world_new(&words, max, &cw, &pool, &bw[1..]).is_err());
     let mut bad_flag = words;
     bad_flag[GROUND_FLAG_WORD] = 2;
     assert_eq!(
-        port::rigid_world_new(&bad_flag, max, &cw, &bw).err(),
+        port::rigid_world_new(&bad_flag, max, &cw, &pool, &bw).err(),
         Some(RigidFailure::InvalidConfig(CONFIG_SHAPE))
     );
     let mut other_phase = words;
     other_phase[CONFIG_WORDS - 1] = 1;
     assert_eq!(
-        port::rigid_world_new(&other_phase, max, &cw, &bw).err(),
+        port::rigid_world_new(&other_phase, max, &cw, &pool, &bw).err(),
         Some(RigidFailure::InvalidConfig(CONFIG_BROADPHASE))
     );
 }
@@ -1498,4 +1540,187 @@ fn joint_edits_wake_their_bodies() {
         assert_same(&rust, &vesper, &format!("edit {k}"));
         assert!(rust.sleeping_count() <= before, "edit {k}");
     }
+}
+
+/// The height of the point that lifts a flat hull by far less than the volume test sees.
+const SLIVER_THICKNESS: f32 = 1.0e-12;
+
+/// Vertices of the largest hull, on a sphere.
+const MAX_HULL_VERTICES: usize = 64;
+
+fn unit_sphere_points(n: usize) -> Vec<[f32; 3]> {
+    // A spiral over the sphere, rounded to binary32.
+    let golden = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    (0..n)
+        .map(|i| {
+            let y = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+            let r = (1.0 - y * y).sqrt();
+            let a = golden * i as f64;
+            [(r * a.cos()) as f32, y as f32, (r * a.sin()) as f32]
+        })
+        .collect()
+}
+
+/// The basic colliders, then hulls and segments.
+fn shape_colliders() -> Vec<RigidCollider> {
+    let material = RigidMaterial {
+        static_friction: 0.5,
+        dynamic_friction: 0.5,
+        restitution: 0.125,
+        rolling_friction: 0.0,
+    };
+    let mut all = colliders();
+    for shape in [
+        ColliderShape::ConvexHull {
+            vertices: vec![
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [-0.25, -0.5, 0.5],
+                [0.25, -0.5, 0.5],
+                [0.5, 0.5, 0.25],
+                [-0.5, 0.5, 0.5],
+            ],
+        },
+        ColliderShape::ConvexHull {
+            vertices: vec![
+                [0.0, 0.75, 0.0],
+                [-0.5, -0.25, -0.5],
+                [0.5, -0.25, -0.5],
+                [0.0, -0.25, 0.625],
+            ],
+        },
+        ColliderShape::ConvexHull {
+            vertices: unit_sphere_points(MAX_HULL_VERTICES)
+                .into_iter()
+                .map(|p| p.map(|x| x * 0.5))
+                .collect(),
+        },
+        ColliderShape::Segment {
+            a: [0.25, -0.5, 0.0],
+            b: [-0.25, 0.75, 0.125],
+            radius: 0.25,
+        },
+        ColliderShape::Segment {
+            a: [0.0, 0.125, 0.0],
+            b: [0.0, 0.125, 0.0],
+            radius: 0.375,
+        },
+    ] {
+        all.push(RigidCollider { shape, material });
+    }
+    all
+}
+
+#[test]
+fn hull_and_segment_worlds_step_identically() {
+    let all = shape_colliders();
+    let kinds = all.len() as u64;
+    let mut touched = 0;
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let bodies = scene_of(&mut rng, 5 + (seed as usize % 6), kinds);
+        let config = RigidConfig {
+            substeps: 1 + rng.below(4) as u32,
+            ..base_config()
+        };
+        let (rust, vesper) = construct(config, &bodies, &all).unwrap();
+        let (rust, failed) = run_both(rust, vesper, STEP_TICKS, &format!("shapes {seed}"));
+        assert_eq!(failed, None, "shapes {seed}");
+        touched += rust.manifolds().len();
+    }
+    assert!(touched > 0, "the scenes must make contacts");
+}
+
+#[test]
+fn shaped_colliders_mix_with_joints_and_sleep() {
+    let all = shape_colliders();
+    let bodies: Vec<RigidBody> = (0..all.len())
+        .map(|i| {
+            let mut b = RigidBody::new(
+                [0.9 * i as f32, 0.6 + 0.1 * i as f32, 0.0],
+                if i == 0 { 0.0 } else { 1.0 },
+                [1.0; 3],
+                i as u32,
+            );
+            b.layer_mask = 1;
+            b
+        })
+        .collect();
+    let (mut rust, mut vesper) = construct(base_config(), &bodies, &all).unwrap();
+    let mut joint = RigidJoint::ball(1, Some(3), [0.0; 3], [0.0; 3]);
+    joint.collide_connected = true;
+    assert!(add_joint_both(&mut rust, &mut vesper, joint, "shaped"));
+    sleep_both(&mut rust, &mut vesper, Some(settle(SLEEP_AFTER)));
+    let (_, failed) = run_both(rust, vesper, SLEEP_SCENE_TICKS, "shaped bodies");
+    assert_eq!(failed, None);
+}
+
+#[test]
+fn hull_and_segment_failures_agree() {
+    let vertices = unit_sphere_points(MAX_HULL_VERTICES + 1);
+    let cube = |s: f32| -> Vec<[f32; 3]> {
+        (0..8)
+            .map(|i| {
+                [
+                    if i & 1 == 0 { -s } else { s },
+                    if i & 2 == 0 { -s } else { s },
+                    if i & 4 == 0 { -s } else { s },
+                ]
+            })
+            .collect()
+    };
+    let flat = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.5, 0.25, 0.0],
+    ];
+    // Thickness far below the tolerance of the volume test.
+    let mut sliver = flat.clone();
+    sliver[4][2] = SLIVER_THICKNESS;
+    let mut with_nan = cube(1.0);
+    with_nan[3][1] = f32::NAN;
+    let mut with_inf = cube(1.0);
+    with_inf[5][2] = f32::INFINITY;
+    let hulls = [
+        vertices,
+        cube(1.0)[..3].to_vec(),
+        flat,
+        sliver,
+        with_nan,
+        with_inf,
+        Vec::new(),
+    ];
+    let mut broken: Vec<ColliderShape> = hulls
+        .into_iter()
+        .map(|vertices| ColliderShape::ConvexHull { vertices })
+        .collect();
+    for (a, b, radius) in [
+        ([0.0; 3], [1.0, 0.0, 0.0], 0.0),
+        ([0.0; 3], [1.0, 0.0, 0.0], -1.0),
+        ([f32::NAN, 0.0, 0.0], [1.0; 3], 0.5),
+        ([0.0; 3], [f32::INFINITY, 0.0, 0.0], 0.5),
+        ([0.0; 3], [1.0; 3], f32::NAN),
+    ] {
+        broken.push(ColliderShape::Segment { a, b, radius });
+    }
+    let bodies = [RigidBody::new([0.0, 1.0, 0.0], 1.0, [1.0; 3], 0)];
+    for shape in broken {
+        let c = [RigidCollider {
+            shape: shape.clone(),
+            material: RigidMaterial::default(),
+        }];
+        assert!(construct(base_config(), &bodies, &c).is_none(), "{shape:?}");
+    }
+    // A pool that does not hold the shapes its records name is malformed.
+    let (cw, pool) = collider_input(&shape_colliders());
+    let bw: Vec<u32> = bodies.iter().flat_map(body_words).collect();
+    let words = config_words(&base_config());
+    let max = base_config().max_manifolds as u64;
+    assert!(port::rigid_world_new(&words, max, &cw, &pool, &bw).is_ok());
+    assert!(port::rigid_world_new(&words, max, &cw, &pool[1..], &bw).is_err());
+    assert!(port::rigid_world_new(&words, max, &cw, &[], &bw).is_err());
 }

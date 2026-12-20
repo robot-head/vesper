@@ -1767,7 +1767,7 @@ unsafe extern "C" {
     fn vesper_kinetic_rigid_world_layer_count(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_len(w: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_manifold_count(w: *mut u64) -> i64;
-    fn vesper_kinetic_rigid_world_new(result: *mut u64, cfg: *mut u64, max_manifolds: i64, colliders: *mut u64, bodies: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_rigid_world_new(result: *mut u64, cfg: *mut u64, max_manifolds: i64, colliders: *mut u64, pool: *mut u64, bodies: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_read_body(w: *mut u64, i: i64, dst: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_read_manifold(w: *mut u64, m: i64, dst: *mut u64) -> i64;
     fn vesper_kinetic_rigid_world_set_gyroscopic(w: *mut u64, on: i64) -> i64;
@@ -2653,13 +2653,13 @@ pub fn rigid_world_manifold_count(w: &vesper__kinetic__rigid_1world__RigidWorld)
 }
 
 /// Calls `rigid_world_new` of the Vesper library `kinetic` (`vesper_kinetic_rigid_world_new`).
-pub fn rigid_world_new(cfg: &[u32], max_manifolds: u64, colliders: &[u32], bodies: &[u32]) -> Result<vesper__kinetic__rigid_1world__RigidWorld, crate::port::RigidFailure> {
+pub fn rigid_world_new(cfg: &[u32], max_manifolds: u64, colliders: &[u32], pool: &[u32], bodies: &[u32]) -> Result<vesper__kinetic__rigid_1world__RigidWorld, crate::port::RigidFailure> {
     let mut result = [0u64; 78];
     let mut fail = [0u64; 5];
     // SAFETY: `vesper_kinetic_rigid_world_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice(cfg, |view_cfg| vesper_port_abi::with_slice(colliders, |view_colliders| vesper_port_abi::with_slice(bodies, |view_bodies| unsafe { vesper_kinetic_rigid_world_new(result.as_mut_ptr(), view_cfg, max_manifolds as i64, view_colliders, view_bodies, fail.as_mut_ptr()) })));
+    let raw = vesper_port_abi::with_slice(cfg, |view_cfg| vesper_port_abi::with_slice(colliders, |view_colliders| vesper_port_abi::with_slice(pool, |view_pool| vesper_port_abi::with_slice(bodies, |view_bodies| unsafe { vesper_kinetic_rigid_world_new(result.as_mut_ptr(), view_cfg, max_manifolds as i64, view_colliders, view_pool, view_bodies, fail.as_mut_ptr()) }))));
     match fail[0] {
         0 => Ok(unsafe { vesper__kinetic__rigid_1world__RigidWorld::from_words(&result[0..]) }),
         1 => Err(<crate::port::RigidFailure as Abi>::get(&fail[1..])),
