@@ -1227,14 +1227,10 @@ fn wit_reader_enforces_its_source_and_depth_limits() {
         .unwrap();
         source
     };
-    let at_depth = wrapped(TYPE_DEPTH - 1);
-    compare_port(&at_depth, "", &generate(&at_depth, None).unwrap());
-    let beyond_depth = wrapped(TYPE_DEPTH);
-    assert!(generate(&beyond_depth, None).is_ok());
-    assert_eq!(
-        wit_bindings(beyond_depth.as_bytes(), "").err(),
-        Some(WIT_TOO_LARGE)
-    );
+    for depth in [TYPE_DEPTH - 1, TYPE_DEPTH, 160] {
+        let source = wrapped(depth);
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
     let nested = |depth| {
         format!(
             "package a:b; world w {{ export f: func(x: {}u8{}); }}",

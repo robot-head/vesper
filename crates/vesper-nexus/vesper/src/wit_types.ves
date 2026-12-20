@@ -50,7 +50,7 @@ use self::wit::{
     type_name,
     type_reference,
 };
-use self::wit_check::{LIST, MAP, MAX_TYPE_DEPTH};
+use self::wit_check::{LIST, MAP};
 use self::wit_messages::reject;
 
 pub const COPY: u8 = 0;
@@ -706,27 +706,16 @@ pub fn unsupported_type(in b: Slice[u8], name: Cursor) -> bool {
         || named(in b, name, in "future")
 }
 
-// Only tuple, option and result arguments increase generated type
-// depth. Plain alias chains are resolved iteratively in named_type.
-fn type_arg(
+fn primitive(
     in b: Slice[u8],
     in doc: Document,
     owner: u64,
-    in modes: Slice[u8],
+    name: Cursor,
     inout c: Cursor,
     inout dst: ChunkSeq[u8],
-    depth: u64,
     target: u8,
     at: u64,
 ) -> u8 eff [Fail[u64]] {
-    if depth >= MAX_TYPE_DEPTH || dst.len() > MAX_OUTPUT {
-        return Fail::raise(TOO_LARGE);
-    }
-    let local = token(in doc, c).kind == IDENT;
-    let name = type_name(in doc, inout c);
-    if local {
-        return named_type(in b, in doc, owner, in modes, name, target, at, depth, inout dst);
-    }
     if contains(in SCALARS, in b[name.pos..name.end]) {
         raw(in b, name, inout dst);
         return COPY;
@@ -756,83 +745,6 @@ fn type_arg(
         path(in b, in doc, at, res, target, inout dst);
         return if borrow { BORROW } else { LINEAR };
     }
-    let tuple = named(in b, name, in "tuple");
-    let result = named(in b, name, in "result");
-    if tuple || result || named(in b, name, in "option") {
-        text(
-            inout dst,
-            in if tuple {
-                "("
-            } else if result && target != VESPER {
-                "Result<"
-            } else if target != VESPER {
-                "Option<"
-            } else if result {
-                "Result["
-            } else {
-                "Option["
-            },
-        );
-        let mut mode = COPY;
-        if !eat(in doc, inout c, OPEN) {
-            check(result);
-            text(
-                inout dst,
-                in if target == VESPER {
-                    "Unit, Unit"
-                } else {
-                    "(), ()"
-                },
-            );
-        } else {
-            let mut count: u64 = 0;
-            loop {
-                if count > 0 {
-                    text(inout dst, in ", ");
-                }
-                if result && eat(in doc, inout c, UNDERSCORE) {
-                    check(count == 0);
-                    text(inout dst, in if target == VESPER { "Unit" } else { "()" });
-                } else {
-                    let nested = type_arg(
-                        in b,
-                        in doc,
-                        owner,
-                        in modes,
-                        inout c,
-                        inout dst,
-                        depth +% 1,
-                        target,
-                        at,
-                    );
-                    mode = combine(mode, nested);
-                }
-                count = count +% 1;
-                if !eat(in doc, inout c, COMMA) || (tuple && token(in doc, c).kind == CLOSE) {
-                    break;
-                }
-            }
-            expect(in doc, inout c, CLOSE);
-            if result && count == 1 {
-                text(inout dst, in if target == VESPER { ", Unit" } else { ", ()" });
-            }
-            if tuple && count == 1 && target != VESPER {
-                dst.push(COMMA);
-            }
-            check(tuple || count == 1 || (result && count == RESULT_ARITY));
-        }
-        text(
-            inout dst,
-            in if tuple {
-                ")"
-            } else if target != VESPER {
-                ">"
-            } else {
-                "]"
-            },
-        );
-        return mode;
-    }
     Fail::raise(PARSE)
 }
 
@@ -850,50 +762,178 @@ pub fn direct_alias(in b: Slice[u8], in doc: Document, m: Member) -> u64 eff [Fa
     }
 }
 
-fn named_type(
+copy struct AliasReturn {
+    owner: u64,
+    resume: Cursor,
+    mode: u8,
+}
+
+copy struct Arguments {
+    tuple: bool,
+    result: bool,
+    count: u64,
+    mode: u8,
+}
+
+copy enum TypeFrame {
+    Alias(AliasReturn),
+    Nested(Arguments),
+}
+
+// A frame consumes either a named reference or a type constructor.
+// Validated declarations form a DAG, so tokens on one active path are
+// distinct even if two arguments use the same alias.
+fn save(
+    inout frames: ChunkSeq[TypeFrame],
+    inout depth: u64,
+    limit: u64,
+    frame: TypeFrame
+) eff [Fail[u64]] {
+    if depth >= limit {
+        return Fail::raise(TOO_LARGE);
+    }
+    if depth == frames.len() {
+        frames.resize(depth +% 1, frame);
+    } else {
+        frames.try_set(depth, frame);
+    }
+    depth = depth +% 1;
+}
+
+fn type_arg(
     in b: Slice[u8],
     in doc: Document,
-    owner: u64,
-    in modes: Slice[u8],
-    name: Cursor,
-    target: u8,
     at: u64,
-    depth: u64,
+    in modes: Slice[u8],
+    inout c: Cursor,
     inout dst: ChunkSeq[u8],
+    target: u8,
 ) -> u8 eff [Fail[u64]] {
-    let id = lookup(in b, in doc, owner, name);
-    let mode = modes.try_get(id).unwrap_or(UNDEFINED);
-    check(mode != UNDEFINED);
-    let mut m = item(in doc, id);
-    for i in 0..member_count(in doc) {
-        let next = direct_alias(in b, in doc, m);
-        if next == NONE {
-            break;
+    let mut frames = ChunkSeq::with_capacity[TypeFrame](0);
+    let mut depth: u64 = 0;
+    let mut owner = at;
+    loop {
+        if dst.len() > MAX_OUTPUT {
+            return Fail::raise(TOO_LARGE);
         }
-        check(modes.try_get(next).unwrap_or(UNDEFINED) == mode);
-        m = item(in doc, next);
+        let local = token(in doc, c).kind == IDENT;
+        let name = type_name(in doc, inout c);
+        let mut actual = COPY;
+        if local {
+            let id = lookup(in b, in doc, owner, name);
+            let mode = modes.try_get(id).unwrap_or(UNDEFINED);
+            check(mode != UNDEFINED);
+            let mut m = item(in doc, id);
+            for i in 0..member_count(in doc) {
+                let next = direct_alias(in b, in doc, m);
+                if next == NONE {
+                    break;
+                }
+                check(modes.try_get(next).unwrap_or(UNDEFINED) == mode);
+                m = item(in doc, next);
+            }
+            if m.kind == ALIAS {
+                let ret = AliasReturn { owner, resume: c, mode };
+                save(inout frames, inout depth, doc.tokens.len(), TypeFrame::Alias(ret));
+                owner = m.owner;
+                c = m.body;
+                check(token(in doc, c).kind != IDENT);
+                continue;
+            }
+            path(in b, in doc, at, m, target, inout dst);
+            actual = mode;
+        } else {
+            let tuple = named(in b, name, in "tuple");
+            let result = named(in b, name, in "result");
+            if tuple || result || named(in b, name, in "option") {
+                text(
+                    inout dst,
+                    in if tuple {
+                        "("
+                    } else if result && target != VESPER {
+                        "Result<"
+                    } else if target != VESPER {
+                        "Option<"
+                    } else if result {
+                        "Result["
+                    } else {
+                        "Option["
+                    },
+                );
+                if eat(in doc, inout c, OPEN) {
+                    let mut args = Arguments { tuple, result, count: 0, mode: COPY };
+                    if result && eat(in doc, inout c, UNDERSCORE) {
+                        text(inout dst, in if target == VESPER { "Unit, " } else { "(), " });
+                        expect(in doc, inout c, COMMA);
+                        args.count = 1;
+                    }
+                    save(inout frames, inout depth, doc.tokens.len(), TypeFrame::Nested(args));
+                    continue;
+                }
+                check(result);
+                text(
+                    inout dst,
+                    in if target == VESPER {
+                        "Unit, Unit]"
+                    } else {
+                        "(), ()>"
+                    }
+                );
+            } else {
+                actual = primitive(in b, in doc, owner, name, inout c, inout dst, target, at);
+            }
+        }
+        loop {
+            if depth == 0 {
+                return actual;
+            }
+            depth = depth -% 1;
+            let frame = match frames.try_get(depth) {
+                Option::Some(value) => value,
+                Option::None => return Fail::raise(PARSE),
+            };
+            match frame {
+                TypeFrame::Alias(ret) => {
+                    check(c.pos == c.end && actual == ret.mode);
+                    owner = ret.owner;
+                    c = ret.resume;
+                },
+                TypeFrame::Nested(previous) => {
+                    let mut args = previous;
+                    args.mode = combine(args.mode, actual);
+                    args.count = args.count +% 1;
+                    if eat(in doc, inout c, COMMA)
+                        && !(args.tuple && token(in doc, c).kind == CLOSE)
+                    {
+                        text(inout dst, in ", ");
+                        save(inout frames, inout depth, doc.tokens.len(), TypeFrame::Nested(args));
+                        break;
+                    }
+                    expect(in doc, inout c, CLOSE);
+                    if args.result && args.count == 1 {
+                        text(inout dst, in if target == VESPER { ", Unit" } else { ", ()" });
+                    }
+                    if args.tuple && args.count == 1 && target != VESPER {
+                        dst.push(COMMA);
+                    }
+                    check(
+                        args.tuple || args.count == 1 || (args.result && args.count == RESULT_ARITY)
+                    );
+                    text(
+                        inout dst,
+                        in if args.tuple {
+                            ")"
+                        } else if target != VESPER {
+                            ">"
+                        } else {
+                            "]"
+                        }
+                    );
+                    actual = args.mode;
+                },
+            }
+        }
     }
-    if m.kind == ALIAS {
-        // Resolve names in the defining scope, then qualify paths relative
-        // to the target module. Aliases disappear from both source outputs.
-        let mut c = m.body;
-        check(token(in doc, c).kind != IDENT);
-        let actual = type_arg(
-            in b,
-            in doc,
-            m.owner,
-            in modes,
-            inout c,
-            inout dst,
-            depth,
-            target,
-            at,
-        );
-        check(c.pos == c.end && actual == mode);
-    } else {
-        path(in b, in doc, at, m, target, inout dst);
-    }
-    mode
 }
 
 pub fn value_type(
@@ -904,7 +944,7 @@ pub fn value_type(
     inout c: Cursor,
     inout dst: ChunkSeq[u8],
 ) -> u8 eff [Fail[u64]] {
-    type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, VESPER, owner)
+    type_arg(in b, in doc, owner, in modes, inout c, inout dst, VESPER)
 }
 
 pub fn rust_type(
@@ -916,7 +956,7 @@ pub fn rust_type(
     target: u8,
     inout dst: ChunkSeq[u8],
 ) eff [Fail[u64]] {
-    let mode = type_arg(in b, in doc, owner, in modes, inout c, inout dst, 0, target, owner);
+    let mode = type_arg(in b, in doc, owner, in modes, inout c, inout dst, target);
     check(mode != UNDEFINED);
 }
 
