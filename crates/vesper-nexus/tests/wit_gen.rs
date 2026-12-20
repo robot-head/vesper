@@ -1050,11 +1050,8 @@ fn world_includes_share_declarations_across_expanded_worlds() {
     };
     let full = chain(SCOPES, false);
     compare_port(&full, TARGET, &generate(&full, Some(TARGET)).unwrap());
-    let too_deep = chain(SCOPES + 1, false);
-    assert_eq!(
-        wit_bindings(too_deep.as_bytes(), TARGET).unwrap_err(),
-        WIT_TOO_LARGE
-    );
+    let deeper = chain(SCOPES + 1, false);
+    compare_port(&deeper, TARGET, &generate(&deeper, Some(TARGET)).unwrap());
     let large = chain(EXPANDING, true);
     for selector in [TARGET, "w45", "w90"] {
         compare_port(&large, selector, &generate(&large, Some(selector)).unwrap());

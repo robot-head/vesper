@@ -3,7 +3,7 @@
 use self::binary::{Cursor, MAX_BINARY, named};
 use self::module::same;
 use self::wit_check::{
-    Edge, dependency_cycle, signature_body, type_body, validate as validate_package
+    Edge, dependency_order, signature_body, type_body, validate as validate_package
 };
 use self::wit_messages::{
     NAME, reject, selector_error, selector_prefix, syntax_error, write_number, write_scalar
@@ -1525,21 +1525,7 @@ fn expand_scope(
     id: u64,
     inout message: ChunkSeq[u8]
 ) eff [Fail[u64]] {
-    let state = expansion.ranges.try_get(id).unwrap_or(empty());
-    if state.pos != NONE {
-        return;
-    }
-    // NONE..NONE is unseen. NONE..0 is already on the current path.
-    check(state.end == NONE);
-    expansion.ranges.try_set(id, Cursor { pos: NONE, end: 0 });
     let members = scope(in doc, id).members;
-    for i in members.pos..members.end {
-        let m = item(in doc, i);
-        if m.kind == INCLUDE {
-            let target = m.target;
-            expand_scope(in b, inout doc, inout expansion, target, inout message);
-        }
-    }
     let start = expansion.refs.len();
     for i in members.pos..members.end {
         let m = item(in doc, i);
@@ -1564,6 +1550,7 @@ fn expand_scope(
 fn expand_worlds(
     in b: Slice[u8],
     inout doc: Document,
+    in order: Slice[u64],
     inout message: ChunkSeq[u8]
 ) eff [Fail[u64]] {
     let mut expansion = Expansion {
@@ -1574,7 +1561,7 @@ fn expand_worlds(
     for i in 0..doc.scopes.len() {
         expansion.ranges.push(Cursor { pos: NONE, end: NONE });
     }
-    for i in 0..doc.scopes.len() {
+    for i in order {
         expand_scope(in b, inout doc, inout expansion, i, inout message);
     }
     for i in 0..doc.scopes.len() {
@@ -1867,6 +1854,7 @@ fn resolve_uses(
 ) eff [Fail[u64]] {
     let mut edges = ChunkSeq::new[Edge]();
     let mut dependencies = ChunkSeq::new[Edge]();
+    let mut includes = false;
     let mut foreign: Option[MissingScope] = Option::None;
     for a in aliases {
         for i in 0..doc.scopes.len() {
@@ -1943,6 +1931,7 @@ fn resolve_uses(
         } else {
             m.name = s.name;
             if m.kind == INCLUDE {
+                includes = true;
                 dependencies.push(Edge { source: m.owner, target: m.target });
             }
         }
@@ -1954,17 +1943,22 @@ fn resolve_uses(
     for i in 0..doc.packages.len() {
         check(package_name(in doc, i).declared);
     }
-    let package_cycle = dependency_cycle(doc.packages.len(), in edges.as_slice());
-    if package_cycle != NONE {
+    if let Result::Err(package_cycle) = dependency_order(doc.packages.len(), in edges.as_slice()) {
         text(inout message, in "package `");
         write_name(in b, package_name(in doc, package_cycle), empty(), inout message);
         reject(inout message, in "` creates a dependency cycle");
     }
-    let scope_cycle = dependency_cycle(doc.scopes.len(), in dependencies.as_slice());
-    if scope_cycle != NONE {
-        text(inout message, in "interface or world `");
-        raw(in b, scope(in doc, scope_cycle).name, inout message);
-        reject(inout message, in "` depends on itself");
+    match dependency_order(doc.scopes.len(), in dependencies.as_slice()) {
+        Result::Err(scope_cycle) => {
+            text(inout message, in "interface or world `");
+            raw(in b, scope(in doc, scope_cycle).name, inout message);
+            reject(inout message, in "` depends on itself");
+        },
+        Result::Ok(order) => {
+            if includes {
+                expand_worlds(in b, inout doc, in order.as_slice(), inout message);
+            }
+        },
     }
 }
 
@@ -2310,12 +2304,6 @@ pub fn parse_request(
         missing_header(inout message);
     }
     resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
-    for i in 0..doc.items.len() {
-        if item(in doc, i).kind == INCLUDE {
-            expand_worlds(in b, inout doc, inout message);
-            break;
-        }
-    }
     // A bad selector is a world error only if the source package is valid.
     let mut selection = ChunkSeq::new[u8]();
     doc.selected = handle Fail[u64] in {
