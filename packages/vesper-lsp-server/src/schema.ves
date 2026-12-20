@@ -1,0 +1,144 @@
+// The host binds virtual documents to the exact Loom plan and input
+// snapshots used to build them. Guest paths are never host URIs.
+use @vesper-codegen/outputs::{SchemaMount, definition_position, preview_at};
+use @vesper/lsp-features::default_index_limits;
+use @vesper/lsp-features::json::{put, put_range, put_string};
+use @vesper/lsp-features::nav::MAX_URI_BYTES;
+use @vesper/lsp-proof-run::source_documents::{Documents, text_by_uri};
+use @vesper/span::{Position, Range};
+
+pub struct SchemaView {
+    pub uri: String,
+    pub module: String,
+    pub input_path: String,
+    pub input_uri: String,
+    pub input_text: String,
+}
+
+pub struct SchemaViews {
+    pub mounts: ChunkSeq[SchemaMount],
+    pub views: ChunkSeq[SchemaView],
+}
+
+pub fn no_views() -> SchemaViews {
+    SchemaViews { mounts: ChunkSeq::new[SchemaMount](), views: ChunkSeq::new[SchemaView]() }
+}
+
+fn location(
+    in mounts: Slice[SchemaMount],
+    in view: SchemaView,
+    in docs: Documents,
+    in text: Slice[u8],
+    cursor: Position,
+    inout result: ChunkSeq[u8],
+) -> bool {
+    let limits = default_index_limits();
+    if view.input_uri.is_empty() || view.input_uri.len() > MAX_URI_BYTES {
+        return false;
+    }
+    let preview = match String::from_utf8(in text) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let origin = match preview_at(
+        in mounts,
+        in view.module.as_str(),
+        in preview.as_str(),
+        cursor,
+        in limits,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    // An unsaved edit in an open input invalidates the old map too.
+    let mut current = ChunkSeq::new[u8]();
+    if text_by_uri(in docs, in view.input_uri.as_bytes(), inout current)
+        && !current.as_slice().eq(in view.input_text.as_bytes())
+    {
+        return false;
+    }
+    let pos = match definition_position(
+        in origin,
+        in view.input_path.as_str(),
+        in view.input_text.as_str(),
+        in limits,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    put(inout result, in "{\"range\":");
+    put_range(inout result, Range { start: pos, end: pos });
+    put(inout result, in ",\"uri\":");
+    put_string(inout result, in view.input_uri.as_bytes());
+    put(inout result, in "}");
+    true
+}
+
+// Only ordinary documents fall through to lexical resolution. A stale
+// preview or a gap in the sidecar has no definition.
+pub fn schema_definition(
+    in schema: SchemaViews,
+    in docs: Documents,
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    cursor: Position,
+    inout result: ChunkSeq[u8],
+) -> bool {
+    for view in schema.views.as_slice() {
+        if view.uri.as_bytes().eq(in uri) {
+            if !location(
+                in schema.mounts.as_slice(),
+                in view,
+                in docs,
+                in text,
+                cursor,
+                inout result,
+            ) {
+                put(inout result, in "null");
+            }
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_unmapped_preview_does_not_fall_back_to_lexical_definition() -> bool {
+        let mut schema = no_views();
+        let uri = "vesper:/ledger.ves";
+        let mut name = String::new();
+        name.push_str(in uri);
+        schema.views.push(sink SchemaView {
+            uri: name,
+            module: String::new(),
+            input_path: String::new(),
+            input_uri: String::new(),
+            input_text: String::new(),
+        });
+        let docs = @vesper/lsp-proof-run::source_documents::documents();
+        let cursor = Position { line: 0, character: 0 };
+        let mut result = ChunkSeq::new[u8]();
+        let text = "fn entry() {}";
+        if schema_definition(
+            in schema,
+            in docs,
+            in "file:///ordinary.ves".as_bytes(),
+            in text.as_bytes(),
+            cursor,
+            inout result,
+        )
+            || !result.is_empty()
+        {
+            return false;
+        }
+        schema_definition(
+            in schema,
+            in docs,
+            in uri.as_bytes(),
+            in text.as_bytes(),
+            cursor,
+            inout result,
+        )
+            && result.as_slice().eq(in "null".as_bytes())
+    }
+}
