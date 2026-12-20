@@ -126,18 +126,123 @@ fn conflict(in b: Slice[u8], first: Member, second: Member) -> bool {
     }
     let pair = (first.extension == GETTER && second.extension == SETTER)
         || (second.extension == GETTER && first.extension == SETTER);
-    !(pair && first.kind == second.kind && same(in b, first.name, second.name))
+    !pair
 }
 
-fn names(in b: Slice[u8], in doc: Document, s: Scope) eff [Fail[u64]] {
+fn type_name(m: Member) -> bool {
+    m.kind <= USE || m.kind == ALIAS
+}
+
+fn inherited_conflict(
+    in b: Slice[u8],
+    s: Scope,
+    first: Member,
+    m: Member,
+    exact: bool,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let direction = if m.kind == EXPORT_FUNC {
+        "export"
+    } else {
+        "import"
+    };
+    text(inout message, in direction);
+    if exact {
+        text(inout message, in " of `");
+        function_name(in b, m, inout message);
+        text(inout message, in "` shadows previously ");
+        text(inout message, in direction);
+        reject(inout message, in "ed items");
+    }
+    text(inout message, in " `");
+    function_name(in b, m, inout message);
+    text(inout message, in "` in world `");
+    raw(in b, s.name, inout message);
+    text(inout message, in "` conflicts with ");
+    text(inout message, in direction);
+    text(inout message, in " `");
+    function_name(in b, first, inout message);
+    reject(inout message, in "` (names must be strongly unique)");
+}
+
+fn conflict_error(
+    in b: Slice[u8],
+    s: Scope,
+    first: Member,
+    m: Member,
+    inout message: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    if m.kind == IMPORT || m.kind == EXPORT {
+        if m.kind == EXPORT {
+            reject(inout message, in "interface cannot be exported more than once");
+        }
+        reject(inout message, in "interface cannot be imported more than once");
+    }
+    let same_name = same(in b, first.name, m.name)
+        && (!method(m) || (m.kind == first.kind && same(in b, first.prefix, m.prefix)))
+        && (first.extension == GETTER) == (m.extension == GETTER)
+        && (first.extension == SETTER) == (m.extension == SETTER);
+    if m.inherited {
+        inherited_conflict(in b, s, first, m, same_name, inout message);
+    }
+    if same_name {
+        if type_name(first) && type_name(m) {
+            text(inout message, in "name `");
+            raw(in b, m.name, inout message);
+            reject(inout message, in "` is defined more than once");
+        }
+        if s.world && !method(m) {
+            text(
+                inout message,
+                in if m.kind == EXPORT_FUNC {
+                    "export `"
+                } else {
+                    "import `"
+                }
+            );
+            function_name(in b, m, inout message);
+            text(inout message, in "` conflicts with prior ");
+            text(
+                inout message,
+                in if type_name(first) || type_name(m) {
+                    "type"
+                } else if first.extension == INLINE || first.extension == INLINE_EXPORT {
+                    "interface"
+                } else {
+                    "func"
+                }
+            );
+            reject(inout message, in " of same name");
+        }
+        text(inout message, in "duplicate name `");
+    } else {
+        text(inout message, in "name `");
+        function_name(in b, m, inout message);
+        text(inout message, in "` conflicts with previous name `");
+    }
+    function_name(in b, first, inout message);
+    reject(inout message, in "`");
+}
+
+fn names(in b: Slice[u8], in doc: Document, s: Scope, inout message: ChunkSeq[u8]) eff [Fail[u64]] {
     for i in s.members.pos..s.members.end {
         let m = item(in doc, i);
-        if method(m) && m.kind != CONSTRUCTOR {
-            check(!equivalent(in b, m.name, m.prefix));
+        if method(m) && m.kind != CONSTRUCTOR && equivalent(in b, m.name, m.prefix) {
+            text(inout message, in "name `");
+            function_name(in b, m, inout message);
+            text(inout message, in "` conflicts with previous name `");
+            raw(in b, m.prefix, inout message);
+            reject(inout message, in "`");
         }
         for j in s.members.pos..i {
-            check(!conflict(in b, item(in doc, j), m));
+            let first = item(in doc, j);
+            if conflict(in b, first, m) {
+                conflict_error(in b, s, first, m, inout message);
+            }
         }
+    }
+    for i in s.members.pos..s.members.end {
+        let m = item(in doc, i);
         if m.extension == SETTER {
             let mut found = false;
             for j in s.members.pos..s.members.end {
@@ -151,7 +256,28 @@ fn names(in b: Slice[u8], in doc: Document, s: Scope) eff [Fail[u64]] {
                     break;
                 }
             }
-            check(found);
+            if !found {
+                text(
+                    inout message,
+                    in if !s.world {
+                        "setter `"
+                    } else if m.kind == EXPORT_FUNC {
+                        "export `"
+                    } else {
+                        "import `"
+                    }
+                );
+                function_name(in b, m, inout message);
+                if s.world {
+                    text(inout message, in "` in world `");
+                    raw(in b, s.name, inout message);
+                }
+                text(inout message, in "` has no corresponding getter `");
+                let mut getter = m;
+                getter.extension = GETTER;
+                function_name(in b, getter, inout message);
+                reject(inout message, in "`");
+            }
         }
     }
 }
@@ -483,7 +609,7 @@ pub fn validate(in b: Slice[u8], in doc: Document, inout message: ChunkSeq[u8]) 
     }
     for id in 0..doc.scopes.len() {
         let s = scope(in doc, id);
-        names(in b, in doc, s);
+        names(in b, in doc, s, inout message);
         let mut exports = false;
         for i in s.members.pos..s.members.end {
             let m = item(in doc, i);
