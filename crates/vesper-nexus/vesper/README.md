@@ -160,6 +160,8 @@ The integration test checks 128,000 operations against the Rust table and an ind
 
 ## WIT bindings
 
+Both generators check an explicit constructor result `result<T, E>` against the resource being created. They emit only an owned handle as the return value. These bindings cannot represent a fallible constructor's error result.
+
 The reader validates `@external-id("…")` string metadata using the Nexus `wit-parser` 0.261 rules. Escapes may represent Unicode scalars or UTF-8 byte sequences. Generated declarations and export lookup use the declared WIT names.
 
 The source and the world selector each accept one leading UTF-8 byte order mark. The reader checks the complete input for forbidden Unicode characters, including inside comments. An invalid source produces `WIT_PARSE`. An invalid selector on a valid package produces `WIT_WORLD`. The native reader uses an empty selector for automatic selection.

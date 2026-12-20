@@ -776,6 +776,36 @@ fn wit_validates_explicit_constructor_results_before_selecting_the_world() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_explicit_constructor_results_keep_owned_handle_bindings() {
+    let fixture = |result: &str| {
+        format!(
+            "package ex:resources; interface api {{
+        type reply = result<t, string>;
+        resource t {{ constructor(key: string){result}; }}
+    }} world using {{ import api; }}"
+        )
+    };
+    // The public generator checks the result but emits only the owned handle.
+    let implicit = generate(&fixture(""), None).unwrap();
+    for result in [
+        " -> result<t, string>",
+        " -> result<own<t>, string>",
+        " -> reply",
+    ] {
+        let source = fixture(result);
+        let expected = generate(&source, None).unwrap();
+        assert_eq!(expected.vesper, implicit.vesper);
+        assert_eq!(expected.rust, implicit.rust);
+        compare_port(&source, "", &expected);
+    }
+    let source = fixture(" -> result<t, list<u8>>");
+    let error = generate(&source, None).unwrap_err();
+    assert!(matches!(error, WitGenError::Unsupported { .. }));
+    compare_diagnostic(&source, "", Some(&error));
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
