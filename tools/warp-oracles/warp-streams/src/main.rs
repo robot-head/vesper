@@ -28,6 +28,21 @@ const TOKEN_LEN: usize = 24;
 const STREAM_ID_UNI_BIT: u64 = 2;
 const STREAM_ID_INDEX_SHIFT: u32 = 2;
 const RESET_TOKEN_LEN: usize = 16;
+// The tags of a `SentFrame` in a `fill` or `commit` row; the replay in tests/goldens/warp-streams reads the same numbers.
+const SF_STREAM: u64 = 0;
+const SF_CRYPTO: u64 = 1;
+const SF_RESET_STREAM: u64 = 2;
+const SF_STOP_SENDING: u64 = 3;
+const SF_MAX_DATA: u64 = 4;
+const SF_MAX_STREAM_DATA: u64 = 5;
+const SF_MAX_STREAMS: u64 = 6;
+const SF_DATA_BLOCKED: u64 = 7;
+const SF_STREAM_DATA_BLOCKED: u64 = 8;
+const SF_STREAMS_BLOCKED: u64 = 9;
+const SF_HANDSHAKE_DONE: u64 = 10;
+const SF_NEW_CONNECTION_ID: u64 = 11;
+const SF_RETIRE_CONNECTION_ID: u64 = 12;
+const SF_NEW_TOKEN: u64 = 13;
 
 struct Rng(u64);
 
@@ -130,22 +145,26 @@ fn sent_words(frames: &PacketFrames) -> Vec<u64> {
                 offset,
                 len,
                 fin,
-            } => (0, stream_id, offset, u64::from(len), u64::from(fin)),
+            } => (SF_STREAM, stream_id, offset, u64::from(len), u64::from(fin)),
             SentFrame::Crypto { space, offset, len } => {
-                (1, space.index() as u64, offset, u64::from(len), 0)
+                (SF_CRYPTO, space.index() as u64, offset, u64::from(len), 0)
             }
-            SentFrame::ResetStream { stream_id } => (2, stream_id, 0, 0, 0),
-            SentFrame::StopSending { stream_id } => (3, stream_id, 0, 0, 0),
-            SentFrame::MaxData => (4, 0, 0, 0, 0),
-            SentFrame::MaxStreamData { stream_id } => (5, stream_id, 0, 0, 0),
-            SentFrame::MaxStreams { uni } => (6, u64::from(uni), 0, 0, 0),
-            SentFrame::DataBlocked { limit } => (7, limit, 0, 0, 0),
-            SentFrame::StreamDataBlocked { stream_id, limit } => (8, stream_id, limit, 0, 0),
-            SentFrame::StreamsBlocked { uni, limit } => (9, u64::from(uni), limit, 0, 0),
-            SentFrame::HandshakeDone => (10, 0, 0, 0, 0),
-            SentFrame::NewConnectionId { seq } => (11, seq, 0, 0, 0),
-            SentFrame::RetireConnectionId { seq } => (12, seq, 0, 0, 0),
-            SentFrame::NewToken => (13, 0, 0, 0, 0),
+            SentFrame::ResetStream { stream_id } => (SF_RESET_STREAM, stream_id, 0, 0, 0),
+            SentFrame::StopSending { stream_id } => (SF_STOP_SENDING, stream_id, 0, 0, 0),
+            SentFrame::MaxData => (SF_MAX_DATA, 0, 0, 0, 0),
+            SentFrame::MaxStreamData { stream_id } => (SF_MAX_STREAM_DATA, stream_id, 0, 0, 0),
+            SentFrame::MaxStreams { uni } => (SF_MAX_STREAMS, u64::from(uni), 0, 0, 0),
+            SentFrame::DataBlocked { limit } => (SF_DATA_BLOCKED, limit, 0, 0, 0),
+            SentFrame::StreamDataBlocked { stream_id, limit } => {
+                (SF_STREAM_DATA_BLOCKED, stream_id, limit, 0, 0)
+            }
+            SentFrame::StreamsBlocked { uni, limit } => {
+                (SF_STREAMS_BLOCKED, u64::from(uni), limit, 0, 0)
+            }
+            SentFrame::HandshakeDone => (SF_HANDSHAKE_DONE, 0, 0, 0, 0),
+            SentFrame::NewConnectionId { seq } => (SF_NEW_CONNECTION_ID, seq, 0, 0, 0),
+            SentFrame::RetireConnectionId { seq } => (SF_RETIRE_CONNECTION_ID, seq, 0, 0, 0),
+            SentFrame::NewToken => (SF_NEW_TOKEN, 0, 0, 0, 0),
         };
         w.extend_from_slice(&[tag, a, b, c, d]);
     }
