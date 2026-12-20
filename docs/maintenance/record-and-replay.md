@@ -121,6 +121,10 @@ directory of its own, holding the case's files, whose status, output and written
 answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
 The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
 banner, so the tool replays run on x86_64 Linux.
+`tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
+x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
+that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
+no run row). It also links the object of `box_fail_exit` with its allocation counter and runs it.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
