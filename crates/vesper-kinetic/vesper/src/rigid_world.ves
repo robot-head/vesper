@@ -107,6 +107,19 @@ const COLLIDER_WORDS: u64 = 8;
 pub const KIND_SPHERE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
 pub const KIND_CAPSULE: u32 = 2;
+// A hull's p0 is the offset of its vertices in the shape pool (three f32 each)
+// and p1 their count; a segment's p0 is the offset of its two endpoints and p1
+// its radius.
+pub const KIND_HULL: u32 = 3;
+pub const KIND_SEGMENT: u32 = 4;
+// Most hull vertices (src/rigid.rs MAX_HULL_VERTICES) and the least.
+const MAX_HULL_VERTICES: u64 = 64;
+const MIN_HULL_VERTICES: u64 = 4;
+// Words of a segment in the pool: its two endpoints.
+const SEGMENT_POOL_WORDS: u64 = 6;
+// `has_volume`: relative tolerance of the determinant, and the floor of the scale.
+const VOLUME_REL_TOL: f64 = 0.000000001;
+const VOLUME_SCALE_FLOOR: f64 = 0.000000000000000000000000000001;
 const COL_KIND: u64 = 0;
 const COL_P0: u64 = 1;
 const COL_P1: u64 = 2;
@@ -143,6 +156,10 @@ pub const COLLIDER_SPHERE: u8 = 2;
 pub const COLLIDER_BOX: u8 = 3;
 pub const COLLIDER_CAPSULE: u8 = 4;
 pub const COLLIDER_KIND: u8 = 5;
+pub const COLLIDER_HULL_COUNT: u8 = 6;
+pub const COLLIDER_HULL_VERTICES: u8 = 7;
+pub const COLLIDER_HULL_FLAT: u8 = 8;
+pub const COLLIDER_SEGMENT: u8 = 9;
 // `InvalidBody` field codes.
 pub const FIELD_POSITION_OR_VELOCITY: u8 = 1;
 pub const FIELD_INV_MASS: u8 = 2;
@@ -380,12 +397,14 @@ fn raise_collider(c: u64, reason: u8) eff [Fail[RigidFailure]] {
 }
 
 // `RigidWorld::new`: validates the configuration (`cfg`), the colliders
-// (`cw`, COLLIDER_WORDS words each) and the bodies (`bw`, BODY_INPUT_WORDS
+// (`cw`, COLLIDER_WORDS words each, with the vertices of their hulls and the
+// endpoints of their segments in `pool`) and the bodies (`bw`, BODY_INPUT_WORDS
 // words each), then stores them.
 pub fn new(
     in cfg: Slice[u32],
     max_manifolds: u64,
     in cw: Slice[u32],
+    in pool: Slice[u32],
     in bw: Slice[u32]
 ) -> RigidWorld eff [Fail[RigidFailure]] {
     if cfg.len() != CONFIG_WORDS
@@ -445,6 +464,27 @@ pub fn new(
             // p0 is the half height, p1 the radius.
             if !(finite_pos(p1) && finite_nonneg(p0)) {
                 raise_collider(c, COLLIDER_CAPSULE);
+            }
+        } else if kind == KIND_HULL {
+            let count = widen_u64(p1);
+            if count < MIN_HULL_VERTICES || count > MAX_HULL_VERTICES {
+                raise_collider(c, COLLIDER_HULL_COUNT);
+            }
+            if !pool_fits(in pool, widen_u64(p0), count *% POINT_COORDS) {
+                raise_rigid(RigidFailure::InvalidConfig(CONFIG_SHAPE));
+            }
+            if !all_finite(in pool, widen_u64(p0), count *% POINT_COORDS) {
+                raise_collider(c, COLLIDER_HULL_VERTICES);
+            }
+            if !has_volume(in pool, widen_u64(p0), count) {
+                raise_collider(c, COLLIDER_HULL_FLAT);
+            }
+        } else if kind == KIND_SEGMENT {
+            if !pool_fits(in pool, widen_u64(p0), SEGMENT_POOL_WORDS) {
+                raise_rigid(RigidFailure::InvalidConfig(CONFIG_SHAPE));
+            }
+            if !(finite_pos(p1) && all_finite(in pool, widen_u64(p0), SEGMENT_POOL_WORDS)) {
+                raise_collider(c, COLLIDER_SEGMENT);
             }
         } else {
             raise_collider(c, COLLIDER_KIND);
@@ -522,9 +562,20 @@ pub fn new(
         collider_of.try_set(i, collider);
         layer_of.try_set(i, word(in bw, base +% IN_LAYER));
     }
-    let mut colliders = zeros_u32(cw.len());
+    let mut colliders = zeros_u32(cw.len() +% pool.len());
     for k in 0..cw.len() {
         colliders.try_set(k, word(in cw, k));
+    }
+    // The pool follows the records; a shape's offset is made absolute.
+    for c in 0..kinds {
+        let kind = word(in cw, (c *% COLLIDER_WORDS) +% COL_KIND);
+        if kind == KIND_HULL || kind == KIND_SEGMENT {
+            let at = (c *% COLLIDER_WORDS) +% COL_P0;
+            colliders.try_set(at, wrapping_u32(widen_u64(word(in cw, at)) +% cw.len()));
+        }
+    }
+    for k in 0..pool.len() {
+        colliders.try_set(cw.len() +% k, word(in pool, k));
     }
     let mut ground_material = zeros_u32(4);
     for k in 0..4 {
@@ -932,6 +983,23 @@ fn bound_radius(in colliders: Slice[u32], collider: u64) -> f32 {
         p0
     } else if kind == KIND_CAPSULE {
         p0 + p1
+    } else if kind == KIND_HULL {
+        let mut longest: f32 = 0.0;
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let count = widen_u64(word(in colliders, base +% COL_P1));
+        for i in 0..count {
+            let r = pool_length(in colliders, at, i);
+            if r > longest {
+                longest = r;
+            }
+        }
+        longest
+    } else if kind == KIND_SEGMENT {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let la = pool_length(in colliders, at, 0);
+        let lb = pool_length(in colliders, at, 1);
+        let far = if la > lb { la } else { lb };
+        far + f(word(in colliders, base +% COL_P1))
     } else {
         sqrt32(((p0 * p0) + (p1 * p1)) + (p2 * p2))
     }
@@ -963,6 +1031,26 @@ fn world_core(
         put3(inout dst, 0, d3(c.x + lo.x, c.y + lo.y, c.z + lo.z));
         put3(inout dst, POINT_COORDS, d3(c.x + hi.x, c.y + hi.y, c.z + hi.z));
         return Core { n: CAPSULE_POINTS, r: p1 };
+    }
+    if kind == KIND_HULL {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let count = widen_u64(word(in colliders, base +% COL_P1));
+        for i in 0..count {
+            put_placed(inout dst, i, c, q, pool_vertex(in colliders, at, i));
+        }
+        return Core { n: count, r: 0.0 };
+    }
+    if kind == KIND_SEGMENT {
+        let at = widen_u64(word(in colliders, base +% COL_P0));
+        let a = pool_vertex(in colliders, at, 0);
+        let b = pool_vertex(in colliders, at, 1);
+        put_placed(inout dst, 0, c, q, a);
+        let mut n = 1;
+        if !(a.x == b.x && a.y == b.y && a.z == b.z) {
+            put_placed(inout dst, 1, c, q, b);
+            n = CAPSULE_POINTS;
+        }
+        return Core { n, r: widen_f64(f(word(in colliders, base +% COL_P1))) };
     }
     for i in 0..BOX_CORNERS {
         let sx = if (i & CORNER_X_BIT) == 0 { -p0 } else { p0 };
@@ -2249,4 +2337,63 @@ impl RigidWorld {
             }
         }
     }
+}
+
+// Whether `n` words of the pool start at `at`.
+fn pool_fits(in pool: Slice[u32], at: u64, n: u64) -> bool {
+    at <= pool.len() && n <= (pool.len() -% at)
+}
+
+// A pool vertex as binary64.
+fn pool_vertex(in w: Slice[u32], at: u64, i: u64) -> D3 {
+    let k = at +% (i *% POINT_COORDS);
+    d3(
+        widen_f64(f(word(in w, k))),
+        widen_f64(f(word(in w, k +% 1))),
+        widen_f64(f(word(in w, k +% 2)))
+    )
+}
+
+// `has_volume`: whether the `count` vertices at `at` span three dimensions.
+fn has_volume(in w: Slice[u32], at: u64, count: u64) -> bool {
+    let p0 = pool_vertex(in w, at, 0);
+    let mut scale = VOLUME_SCALE_FLOOR;
+    for k in 0..(count *% POINT_COORDS) {
+        scale = max64(scale, abs64(widen_f64(f(word(in w, at +% k)))));
+    }
+    for i in 1..count {
+        let a = pool_vertex(in w, at, i);
+        let da = d3(a.x - p0.x, a.y - p0.y, a.z - p0.z);
+        for j in (i +% 1)..count {
+            let b = pool_vertex(in w, at, j);
+            let db = d3(b.x - p0.x, b.y - p0.y, b.z - p0.z);
+            for k in (j +% 1)..count {
+                let c = pool_vertex(in w, at, k);
+                let dc = d3(c.x - p0.x, c.y - p0.y, c.z - p0.z);
+                let det3 = (da.x * ((db.y * dc.z) - (db.z * dc.y))
+                    - da.y * ((db.x * dc.z) - (db.z * dc.x)))
+                    + da.z * ((db.x * dc.y) - (db.y * dc.x));
+                if abs64(det3) > ((VOLUME_REL_TOL * scale) * scale) * scale {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The length of pool vertex `i` at `at` as binary32 (`length`).
+fn pool_length(in w: Slice[u32], at: u64, i: u64) -> f32 {
+    let k = at +% (i *% POINT_COORDS);
+    let x = f(word(in w, k));
+    let y = f(word(in w, k +% 1));
+    let z = f(word(in w, k +% 2));
+    sqrt32(((x * x) + (y * y)) + (z * z))
+}
+
+// Point `i` of `dst` as the body-frame point `local` placed at `c` with
+// orientation `q`.
+fn put_placed(inout dst: Slice[f64], i: u64, c: D3, q: Q4, local: D3) {
+    let r = rotate64(q, local);
+    put3(inout dst, i *% POINT_COORDS, d3(c.x + r.x, c.y + r.y, c.z + r.z));
 }
