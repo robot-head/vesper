@@ -297,7 +297,11 @@ uses `std::fs` (`quarry.data`, `quarry.wal`; `sync` is `File::sync_all`; on
 Unix the store directory and the parent of every directory the open created
 are synced). It holds an exclusive `File::try_lock` on `quarry.lock` for its
 lifetime, so a second open of the same directory fails with
-`DeviceError::Locked` instead of two stores writing one log. `SimDevice` is a
+`DeviceError::Locked` instead of two stores writing one log.
+`packages/vesper-quarry-device` (`@vesper/quarry-device`) is the buffered
+`FsDevice` in Vesper; `tests/vesper_device.rs` runs generated scripts of reads,
+writes, truncations, syncs, reopenings and locked second opens on both and
+requires equal results, lengths and file bytes. `SimDevice` is a
 deterministic crash/fsync model: writes are visible at once and durable only
 after `sync` of that file. `crash(choice)` returns the medium after a power
 loss: `LoseUnsynced`, `KeepUnsynced`, or `Subset { seed }` (a seeded subset of
