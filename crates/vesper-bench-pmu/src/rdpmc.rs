@@ -12,9 +12,8 @@
 //! No syscall runs between the two reads of a window. Hosts without a hardware
 //! PMU, or with RDPMC denied, report a typed [`Unavailable`].
 use crate::linux::{
-    ANY_CPU, ATTR_EXCLUDE_HV, ATTR_EXCLUDE_KERNEL, ATTR_PINNED, Attr, CURRENT_THREAD, NO_GROUP,
-    PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, PERF_FLAG_FD_CLOEXEC, event_id, identity,
-    next_origin, os_error,
+    ANY_CPU, Attr, CURRENT_THREAD, NO_GROUP, PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+    PERF_FLAG_FD_CLOEXEC, event_id, identity, next_origin, os_error,
 };
 use crate::{
     COUNTER_PAIR, CYCLES_SLOT, CounterDelta, INSTRUCTIONS_SLOT, Provider, Unavailable,
@@ -22,7 +21,6 @@ use crate::{
 };
 use std::{
     marker::PhantomData,
-    mem,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     ptr::NonNull,
     rc::Rc,
@@ -163,7 +161,14 @@ fn map(fd: &OwnedFd) -> Result<Mapping, Unavailable> {
         .ok_or_else(|| Unavailable::new(UnavailableReason::OsError, "perf mmap"))
 }
 
+pub(super) fn rdpmc_attr_vesper(config: u64, leader: Option<RawFd>) -> Attr {
+    crate::binding::pmu_rdpmc_attr(config, USER_ACCESS_CONFIG1, leader.is_none()).into()
+}
+
+#[cfg(test)]
 pub(super) fn rdpmc_attr(config: u64, leader: Option<RawFd>) -> Attr {
+    use crate::linux::reference_flags::{ATTR_EXCLUDE_HV, ATTR_EXCLUDE_KERNEL, ATTR_PINNED};
+    use std::mem;
     Attr {
         size: mem::size_of::<Attr>() as u32,
         config,
@@ -178,7 +183,7 @@ pub(super) fn rdpmc_attr(config: u64, leader: Option<RawFd>) -> Attr {
 }
 
 fn open(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = rdpmc_attr(config, leader);
+    let attr = rdpmc_attr_vesper(config, leader);
     // SAFETY: as in the group-read provider: initialized v0 attr, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {

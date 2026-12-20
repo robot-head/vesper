@@ -21,19 +21,24 @@ pub(crate) const PERF_FLAG_FD_CLOEXEC: u64 = 1 << 3;
 /// `PERF_TYPE_HARDWARE` configs of the fixed pair every provider reads.
 pub(crate) const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 pub(crate) const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
-const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
-const PERF_FORMAT_ID: u64 = 1 << 2;
-const PERF_FORMAT_GROUP: u64 = 1 << 3;
-const READ_FORMAT: u64 = PERF_FORMAT_TOTAL_TIME_ENABLED
-    | PERF_FORMAT_TOTAL_TIME_RUNNING
-    | PERF_FORMAT_ID
-    | PERF_FORMAT_GROUP;
-/// perf_event_attr v0 flag bits, in the kernel's bitfield order.
-pub(crate) const ATTR_DISABLED: u64 = 1;
-pub(crate) const ATTR_PINNED: u64 = 1 << 2;
-pub(crate) const ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
-pub(crate) const ATTR_EXCLUDE_HV: u64 = 1 << 6;
+#[cfg(test)]
+pub(super) mod reference_flags {
+    pub(super) const PERF_FORMAT_TOTAL_TIME_ENABLED: u64 = 1;
+    pub(super) const PERF_FORMAT_TOTAL_TIME_RUNNING: u64 = 1 << 1;
+    pub(super) const PERF_FORMAT_ID: u64 = 1 << 2;
+    pub(super) const PERF_FORMAT_GROUP: u64 = 1 << 3;
+    pub(super) const READ_FORMAT: u64 = PERF_FORMAT_TOTAL_TIME_ENABLED
+        | PERF_FORMAT_TOTAL_TIME_RUNNING
+        | PERF_FORMAT_ID
+        | PERF_FORMAT_GROUP;
+    /// perf_event_attr v0 flag bits, in the kernel's bitfield order.
+    pub(super) const ATTR_DISABLED: u64 = 1;
+    pub(crate) const ATTR_PINNED: u64 = 1 << 2;
+    pub(crate) const ATTR_EXCLUDE_KERNEL: u64 = 1 << 5;
+    pub(crate) const ATTR_EXCLUDE_HV: u64 = 1 << 6;
+}
+#[cfg(test)]
+use reference_flags::*;
 /// `perf_event_open` targets: pid 0 is the calling thread, cpu -1 any CPU,
 /// group FD -1 a new group.
 pub(crate) const CURRENT_THREAD: libc::pid_t = 0;
@@ -60,7 +65,7 @@ static NEXT_ORIGIN: AtomicU64 = AtomicU64::new(1);
 // Linux perf_event_attr version 0 (64 bytes), no pointers or padding with
 // uninitialized contents. Supported LE64 targets use this documented ABI.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Attr {
     pub(crate) event_type: u32,
     pub(crate) size: u32,
@@ -73,6 +78,40 @@ pub(crate) struct Attr {
     pub(crate) bp_type: u32,
     pub(crate) bp_addr: u64,
 }
+
+// The export ABI widens u32 fields to words. Narrow them back to the
+// kernel's v0 layout without changing any of the Vesper policy fields.
+impl From<binding::repr::PerfAttributes> for Attr {
+    fn from(record: binding::repr::PerfAttributes) -> Self {
+        Self {
+            event_type: record.event_type.get(),
+            size: record.size.get(),
+            config: record.config,
+            sample_period: record.sample_period,
+            sample_type: record.sample_type,
+            read_format: record.read_format,
+            flags: record.flags,
+            wakeup_events: record.wakeup_events.get(),
+            bp_type: record.bp_type.get(),
+            bp_addr: record.bp_addr,
+        }
+    }
+}
+
+fn group_attr_vesper(config: u64, leader: Option<RawFd>) -> Attr {
+    binding::pmu_group_attr(config, leader.is_none()).into()
+}
+
+fn encoded_attr_vesper(event: &EventEncoding, leader: Option<RawFd>) -> Attr {
+    binding::pmu_event_attr(
+        event.event_type,
+        event.config,
+        event.config1,
+        leader.is_none(),
+    )
+    .into()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Counts {
     cycles: u64,
@@ -130,6 +169,7 @@ pub(crate) fn identity() -> (libc::pid_t, libc::pid_t) {
         )
     }
 }
+#[cfg(test)]
 fn open_event_attr(config: u64, leader: Option<RawFd>) -> Attr {
     Attr {
         size: mem::size_of::<Attr>() as u32,
@@ -147,7 +187,7 @@ fn open_event_attr(config: u64, leader: Option<RawFd>) -> Attr {
 }
 
 fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = open_event_attr(config, leader);
+    let attr = group_attr_vesper(config, leader);
     // SAFETY: attr is the fully initialized v0 ABI, alive for syscall; pid0,
     // cpu-1 select current task on any CPU; supplied group FD is owned/alive.
     let fd = unsafe {
@@ -439,6 +479,7 @@ impl Drop for PerfGroup {
 // Extended events (§41.1): L1D/LLC/branch/ref-cycles/SIMD/TMA where exposed.
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn open_encoded_attr(encoding: &EventEncoding, leader: Option<RawFd>) -> Attr {
     Attr {
         event_type: encoding.event_type,
@@ -458,7 +499,7 @@ fn open_encoded_attr(encoding: &EventEncoding, leader: Option<RawFd>) -> Attr {
 }
 
 fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = open_encoded_attr(encoding, leader);
+    let attr = encoded_attr_vesper(encoding, leader);
     // SAFETY: as open_event: initialized v0 attr alive for the call, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {
@@ -1212,14 +1253,22 @@ mod tests {
             assert_eq!(bytes, native);
         }
 
+        let mut cases = 0;
         for leader in [None, Some(0), Some(17)] {
             let first = leader.is_none();
-            for config in [0, 1, 1 << 63, u64::MAX] {
+            let bits = (0..u64::BITS).map(|bit| 1u64 << bit);
+            for config in bits.chain([0, u64::MAX]) {
                 compare(
                     pmu_group_attr(config, first),
                     open_event_attr(config, leader),
                 );
+                assert_eq!(
+                    group_attr_vesper(config, leader),
+                    open_event_attr(config, leader)
+                );
                 let direct = crate::rdpmc::rdpmc_attr(config, leader);
+                assert_eq!(crate::rdpmc::rdpmc_attr_vesper(config, leader), direct);
+                cases += 2;
                 compare(pmu_rdpmc_attr(config, direct.bp_addr, first), direct);
                 for event_type in [0, 4, u32::MAX] {
                     for config1 in [0, 3, 1 << 63, u64::MAX] {
@@ -1234,10 +1283,59 @@ mod tests {
                             pmu_event_attr(event_type, config, config1, first),
                             open_encoded_attr(&event, leader),
                         );
+                        assert_eq!(
+                            encoded_attr_vesper(&event, leader),
+                            open_encoded_attr(&event, leader)
+                        );
+                        cases += 1;
                     }
                 }
             }
         }
+        println!("flip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
+    #[ignore = "release timing for Linux attribute construction"]
+    fn abba_perf_attributes() {
+        use std::{hint::black_box, time::Instant};
+        const ROUNDS: usize = 30;
+        const SAMPLES: u64 = 50_000;
+        let event = EventEncoding {
+            event: HardwareEvent::RefCycles,
+            event_type: 4,
+            config: 0x1234,
+            config1: 0x5678,
+            source: "fixture".into(),
+        };
+        let arm = |port: bool| {
+            let start = Instant::now();
+            for config in 0..SAMPLES {
+                let leader = black_box((config % 2 == 0).then_some(17));
+                let config = black_box(config);
+                let event = black_box(&event);
+                if port {
+                    black_box(group_attr_vesper(config, leader));
+                    black_box(crate::rdpmc::rdpmc_attr_vesper(config, leader));
+                    black_box(encoded_attr_vesper(event, leader));
+                } else {
+                    black_box(open_event_attr(config, leader));
+                    black_box(crate::rdpmc::rdpmc_attr(config, leader));
+                    black_box(open_encoded_attr(event, leader));
+                }
+            }
+            start.elapsed().as_nanos()
+        };
+        arm(false);
+        arm(true);
+        let mut pairs = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let first = arm(false);
+            let candidate = arm(true) + arm(true);
+            let reference = first + arm(false);
+            pairs.push(format!("{reference}:{candidate}"));
+        }
+        println!("flip-gate pairs attributes {}", pairs.join(" "));
     }
 }
 
