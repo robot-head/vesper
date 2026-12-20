@@ -28,7 +28,10 @@ fn compare_diagnostic(wit: &str, world: &str, failure: Option<&WitGenError>) {
         None => 0,
         Some(WitGenError::TooLarge { .. }) => WIT_TOO_LARGE,
         Some(WitGenError::Parse(_)) => WIT_PARSE,
-        Some(WitGenError::World(_)) => WIT_WORLD,
+        Some(WitGenError::World(detail)) => {
+            assert_eq!(d.message().as_slice(), detail.as_bytes(), "{world}: {wit}");
+            WIT_WORLD
+        }
         Some(WitGenError::Unsupported { item, construct }) => {
             unsupported = (item.as_str(), *construct);
             WIT_UNSUPPORTED
@@ -158,6 +161,17 @@ fn wit_disallowed_codepoints_are_checked_even_inside_comments() {
         let error = generate(&source, None).unwrap_err();
         assert!(matches!(error, WitGenError::Parse(_)), "{ch:?}");
         compare_diagnostic(&source, "", Some(&error));
+        let WitGenError::Parse(detail) = error else {
+            unreachable!()
+        };
+        assert_eq!(
+            wit_diagnostic(source.as_bytes(), "")
+                .as_ref()
+                .message()
+                .as_slice(),
+            detail.as_bytes(),
+            "{ch:?}"
+        );
         let error = generate(SOURCE, Some(&selector)).unwrap_err();
         assert!(matches!(error, WitGenError::World(_)), "{ch:?}");
         compare_diagnostic(SOURCE, &selector, Some(&error));
@@ -404,13 +418,7 @@ fn check_wit_sources(
                     parse += 1;
                     WIT_PARSE
                 }
-                Err(WitGenError::World(detail)) => {
-                    let diagnostic = wit_diagnostic(source.as_bytes(), selector);
-                    assert_eq!(
-                        diagnostic.as_ref().message().as_slice(),
-                        detail.as_bytes(),
-                        "{path:?} {selector:?}"
-                    );
+                Err(WitGenError::World(_)) => {
                     world += 1;
                     WIT_WORLD
                 }
@@ -644,6 +652,17 @@ fn wit_explicit_empty_selector_preserves_package_validation_and_diagnostics() {
         "dep:api/w@3.0.0",
         "dep:api/unknown@1.0.0",
         "missing:pkg/name",
+        "world",
+        "app:",
+        "app:root",
+        "app:root/",
+        "app:root/world",
+        "app:root/main@",
+        "app:root/main@1",
+        "app:root/main@1.a.0",
+        "app:root/main@1.2.03",
+        "main extra",
+        "main /*",
     ] {
         let Err(WitGenError::World(detail)) = generate(source, Some(selector)) else {
             panic!("expected a world selection error for {selector:?}");
@@ -671,6 +690,11 @@ fn wit_package_resolution_diagnostics_precede_selector_errors() {
     for source in [
         "",
         "world missing-header {}",
+        "not wit",
+        "package a:b; world w {",
+        "package a:b; world w;",
+        "package a:b; world {}",
+        "package a:b; /* unclosed",
         "package app:root; world w { import missing; }",
         "package app:root; world w { import dep:api/missing@1.0.0; }",
         "package app:root; world w { import dep:api/missing; } package dep:api {}",
