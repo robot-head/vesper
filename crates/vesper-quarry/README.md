@@ -334,6 +334,17 @@ catalog as parallel arrays and the tables and indexes iterated in name order.
 catalogs, free sets and corrupted pages on both and requires equal page
 fingerprints, decoded values and error messages.
 
+The durable record store (`durable.rs`: transactions over slotted pages, a
+steal/no-force buffer pool, redo, undo with compensation records, full-page
+images and sharp checkpoints) is `Db` in `packages/vesper-quarry-durable`
+(`@vesper/quarry-durable`), over `@vesper/quarry-wal`, `@vesper/quarry-pool`
+and the `Device` struct. Its transactions, page locks and rollback slack are
+columns of words, and a failed open hands the device back. `tests/vesper_durable.rs`
+runs generated scripts of transactions, evictions, limit failures, crashes at
+counted device operations, kept, lost and torn unsynced writes, corrupted files
+and reopens on both over a `SimDevice`, and requires equal results, recovery
+reports, store statistics, device counters and final file fingerprints.
+
 ### Log format
 
 The log starts with two 32-byte header slots (`QRYWAL01`, generation, base LSN,
