@@ -267,6 +267,8 @@ checks the RV64 ELF header on every host. On Linux it also runs the binary
 when `qemu-riscv64` or `qemu-riscv64-static` is available on `PATH`.
 On x86-64 Linux it builds and runs the multi-module token runner and the
 tagged-stream fixture with the default optimizations and with `--no-opt`.
+The token runner checks both boolean payloads after a lookahead call
+reuses the outgoing area and a second call consumes the next token.
 
 Some tests assert a property of the output directly through
 `@vesper-test/blackbox`. For example, `tests/cli/lean-borrows` emits Lean

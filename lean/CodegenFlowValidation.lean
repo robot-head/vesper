@@ -1346,23 +1346,47 @@ theorem checked_return_resumes (frame : Frame Store)
     call_preserves_continuation callChecked callerFacts
       (return_establishes_exit returnChecked calleeFacts)⟩
 
-def returnedGuardState (post : List GuardedRange) : VariantState :=
-  {guards := post.filterMap (remapGuard incomingAsOutgoing)}
+/-- Return restores the caller's slots and incoming words. Both ends of a
+guard must be restored: the callee supplies the outgoing words and heap. -/
+def savedLocation : Loc → Bool
+  | .slot _ | .inn _ => true
+  | .out _ | .heap _ => false
+
+def returnedGuardState (saved : VariantState) (post : List GuardedRange) : VariantState :=
+  {guards := (post.filterMap (remapGuard incomingAsOutgoing)) ++
+    saved.guards.filter (fun guard => savedLocation guard.tag && savedLocation guard.payload)}
+
+example : (returnedGuardState {guards := [
+    ⟨.slot 0, 0, .inn 1, .bool⟩, ⟨.out 0, 0, .slot 1, .bool⟩,
+    ⟨.slot 0, 0, .out 1, .bool⟩, ⟨.slot 0, 0, .heap 1, .bool⟩]}
+    [⟨.inn 0, 1, .inn 1, .bool⟩]).guards =
+    [⟨.out 0, 1, .out 1, .bool⟩, ⟨.slot 0, 0, .inn 1, .bool⟩] := by decide
 
 theorem checked_guarded_return_resumes (frame : Frame Store)
     (callChecked : checkCall before summary continuation = true)
     (returnChecked : checkReturn atReturn summary = true)
     (guardChecked : checkReturnGuards atReturn state post = true)
-    (continueChecked : checkVariantJoin (returnedGuardState post)
+    (continueChecked : checkVariantJoin (returnedGuardState saved post)
       (returnFacts before summary) needed = true)
     (callerFacts : Holds before frame.caller) (calleeFacts : Holds atReturn callee)
-    (guarded : state.holds callee) :
+    (callerGuarded : saved.holds frame.caller) (guarded : state.holds callee) :
     ∃ resumed, resumeSource frame (.halt callee) = .next frame.continuation resumed ∧
       HoldsAnnotation continuation resumed ∧ needed.holds resumed := by
   let resumed := returnOutput frame.caller callee
   have returned := return_establishes_exit returnChecked calleeFacts
-  have returnGuards : (returnedGuardState post).holds resumed := by
-    refine ⟨checked_return_guards guardChecked calleeFacts guarded, ?_, ?_⟩
+  have returnGuards : (returnedGuardState saved post).holds resumed := by
+    refine ⟨?_, ?_, ?_⟩
+    · intro guard member
+      rcases List.mem_append.mp member with published | retained
+      · exact checked_return_guards guardChecked calleeFacts guarded guard published
+      · obtain ⟨known, kept⟩ := List.mem_filter.mp retained
+        have restored (location : Loc) (safe : savedLocation location = true) :
+            resumed location = frame.caller location := by
+          cases location <;> first | rfl | cases safe
+        simp only [Bool.and_eq_true] at kept
+        unfold GuardedRange.holds
+        rw [restored guard.tag kept.1, restored guard.payload kept.2]
+        exact callerGuarded.1 guard known
     · simp [HoldsValues, returnedGuardState]
     · simp [returnedGuardState]
   exact ⟨resumed, rfl, call_preserves_continuation callChecked callerFacts returned,
@@ -1456,7 +1480,7 @@ def checkGuardedFrameNode (rows : List Lir) (labels : Labels) (entries : Nat →
         let required := variantAt certificate entry
         rangeChecked && required.values.isEmpty && required.tests.isEmpty &&
           checkIncomingGuards before state required.guards &&
-          (!hasOwnedReturn rows owner entry || checkVariantJoin (returnedGuardState (post entry))
+          (!hasOwnedReturn rows owner entry || checkVariantJoin (returnedGuardState state (post entry))
             (returnFacts before summary) (variantAt certificate (pc + 1)))
   | .ret =>
     match owner pc with
@@ -1668,7 +1692,7 @@ theorem checked_guarded_frame_return {certificate : VariantCertificate}
     (returnChecked : checkFrameNode rows labels entries owner certificate.ranges returnPc .ret = true)
     (guardChecked : checkReturnGuards (factsOf (annotation certificate.ranges returnPc))
       (variantAt certificate returnPc) post = true)
-    (continueChecked : checkVariantJoin (returnedGuardState post)
+    (continueChecked : checkVariantJoin (returnedGuardState (variantAt certificate callPc) post)
       (returnFacts (factsOf (annotation certificate.ranges callPc)) summary)
       (variantAt certificate (callPc + 1)) = true)
     (callerFacts : certificate.holds callPc caller)
@@ -1680,7 +1704,7 @@ theorem checked_guarded_frame_return {certificate : VariantCertificate}
     simpa [checkFrameNode, owned, summaryFound] using returnChecked
   exact checked_guarded_return_resumes ⟨callPc + 1, caller⟩
     (by simpa only [checkCall, returns] using callChecked.1.2) returned guardChecked continueChecked
-    (annotation_holds callerFacts.1) (annotation_holds returnedFacts.1) returnedFacts.2
+    (annotation_holds callerFacts.1) (annotation_holds returnedFacts.1) callerFacts.2 returnedFacts.2
 
 theorem validated_guarded_call_enters {certificate : VariantCertificate}
     (valid : validateGuardedFrameProgram rows labels entries owner post certificate = true)
