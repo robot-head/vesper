@@ -45,7 +45,13 @@ const PT: Codec<PtPacketAt, PtError> = Codec {
             PtDecoder::new(bytes).collect()
         }
     },
-    vesper: trace::decode_packets,
+    vesper: |bytes, resync| {
+        if resync {
+            trace::decode_packets(bytes, true)
+        } else {
+            vesper_chrono::ipt::decode_packets(bytes)
+        }
+    },
 };
 
 const ETE: Codec<EteElementAt, EteError> = Codec {
@@ -60,7 +66,13 @@ const ETE: Codec<EteElementAt, EteError> = Codec {
             EteDecoder::new(bytes).collect()
         }
     },
-    vesper: trace::decode_elements,
+    vesper: |bytes, resync| {
+        if resync {
+            trace::decode_elements(bytes, true)
+        } else {
+            vesper_chrono::ete::decode_elements(bytes)
+        }
+    },
 };
 
 impl<T: PartialEq + Debug, E: PartialEq + Debug> Codec<T, E> {
