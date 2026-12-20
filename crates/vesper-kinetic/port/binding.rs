@@ -5,6 +5,54 @@
 
 use vesper_port_abi::Abi;
 
+impl Abi for crate::port::ArticulationFailure {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port::ArticulationFailure::InvalidConfig(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::ArticulationFailure::InvalidLink { link: f0, reason: f1 } => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            crate::port::ArticulationFailure::TooManyLinks { links: f0 } => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::ArticulationFailure::UnknownLink { link: f0 } => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::ArticulationFailure::Singular { link: f0 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::ArticulationFailure::NonFinite { link: f0 } => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port::ArticulationFailure::TickOverflow => {
+                out[0] = 6;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port::ArticulationFailure::InvalidConfig(Abi::get(&words[1..])),
+            1 => crate::port::ArticulationFailure::InvalidLink { link: Abi::get(&words[1..]), reason: Abi::get(&words[2..]) },
+            2 => crate::port::ArticulationFailure::TooManyLinks { links: Abi::get(&words[1..]) },
+            3 => crate::port::ArticulationFailure::UnknownLink { link: Abi::get(&words[1..]) },
+            4 => crate::port::ArticulationFailure::Singular { link: Abi::get(&words[1..]) },
+            5 => crate::port::ArticulationFailure::NonFinite { link: Abi::get(&words[1..]) },
+            6 => crate::port::ArticulationFailure::TickOverflow,
+            tag => panic!("invalid ArticulationFailure tag {tag} from Vesper"),
+        }
+    }
+}
+
 impl Abi for crate::port::ColoringError {
     const WORDS: usize = 3;
     fn put(&self, out: &mut [u64]) {
@@ -288,6 +336,119 @@ impl Abi for crate::port::SoftFailure {
             5 => crate::port::SoftFailure::TickOverflow,
             tag => panic!("invalid SoftFailure tag {tag} from Vesper"),
         }
+    }
+}
+
+/// Owned handle of a Vesper `vesper__kinetic__articulated__Articulation` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_kinetic_vesper__kinetic__articulated__Articulation_drop`.
+pub struct vesper__kinetic__articulated__Articulation {
+    words: [u64; 16],
+}
+
+impl vesper__kinetic__articulated__Articulation {
+    /// # Safety
+    /// `words` must hold a `vesper__kinetic__articulated__Articulation` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 16];
+        owned.copy_from_slice(&words[..16]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__kinetic__articulated__ArticulationRef<'_> {
+        vesper__kinetic__articulated__ArticulationRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__kinetic__articulated__Articulation {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_kinetic_vesper__kinetic__articulated__Articulation_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__kinetic__articulated__Articulation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__kinetic__articulated__Articulation { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__kinetic__articulated__Articulation {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__kinetic__articulated__Articulation {}
+
+/// A borrowed view of a Vesper `vesper__kinetic__articulated__Articulation` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__kinetic__articulated__ArticulationRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__kinetic__articulated__ArticulationRef<'a> {
+    pub fn dt(&self) -> f64 {
+        let w: &'a [u64] = self.words;
+        <f64 as Abi>::get(&w[0..])
+    }
+    pub fn substeps(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[1..])
+    }
+    pub fn gravity(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn tick(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[3..])
+    }
+    pub fn lu(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn lf(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn sc(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+    pub fn mass(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[7]) }
+    }
+    pub fn com(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[8]) }
+    }
+    pub fn q(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[9]) }
+    }
+    pub fn qd(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[10]) }
+    }
+    pub fn qdd(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[11]) }
+    }
+    pub fn tau(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[12]) }
+    }
+    pub fn friction_tau(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[13]) }
+    }
+    pub fn drive_clamp(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[14]) }
+    }
+    pub fn saved(&self) -> vesper_port_abi::SeqRef<'a, f64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[15]) }
     }
 }
 
@@ -1004,6 +1165,7 @@ impl<'a> vesper__kinetic__tile__TiledBodiesRef<'a> {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
+const _: () = assert!(<crate::port::ArticulationFailure as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::ColoringError as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::ContactSearchError as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port::EngineError as Abi>::WORDS == 4);
@@ -1022,12 +1184,29 @@ unsafe extern "C" {
     fn vesper_kinetic_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_kinetic_seq_free(seq: i64) -> i64;
     fn vesper_kinetic_live_allocations() -> i64;
+    fn vesper_kinetic_vesper__kinetic__articulated__Articulation_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__engine__World_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__rollback__SnapshotRing_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__soft_1world__SoftMesh_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__soft_1world__SoftWorld_drop(value: *mut u64) -> i64;
     fn vesper_kinetic_vesper__kinetic__tile__TiledBodies_drop(value: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_com_world(a: *mut u64, link: i64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_energy(a: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_forward_dynamics(a: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_friction(a: *mut u64, link: i64) -> f64;
+    fn vesper_kinetic_articulation_hash_into(a: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_len(a: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_link_poses(a: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_new(result: *mut u64, dt: f64, substeps: i64, gx: f64, gy: f64, gz: f64, lu: *mut u64, lf: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_q(a: *mut u64, link: i64) -> f64;
+    fn vesper_kinetic_articulation_qd(a: *mut u64, link: i64) -> f64;
+    fn vesper_kinetic_articulation_qdd(a: *mut u64, link: i64) -> f64;
+    fn vesper_kinetic_articulation_set_drive(a: *mut u64, link: i64, present: i64, target_position: f64, target_velocity: f64, stiffness: f64, damping: f64, max_effort: f64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_set_joint_torque(a: *mut u64, link: i64, tau: f64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_set_state(a: *mut u64, link: i64, q: f64, qd: f64, fail: *mut u64) -> i64;
     fn vesper_kinetic_articulation_step(substeps: i64, dt: f64, lu: *mut u64, lf: *mut u64, q: *mut u64, qd: *mut u64, tau: *mut u64, qdd: *mut u64, friction_tau: *mut u64, drive_clamp: *mut u64, sc: *mut u64, gravity: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_step_world(a: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_kinetic_articulation_tick(a: *mut u64) -> i64;
     fn vesper_kinetic_ccd_pair_toi(poses: *mut u64, ka: i64, na: i64, ra: f64, kb: i64, nb: i64, rb: f64, local_pts: *mut u64, dt: f32, gx: f32, gy: f32, gz: f32, margin: f64, target: f64, mu: f64, max_iter: i64, va: *mut u64, vb: *mut u64, gjk_out: *mut u64, out_poses: *mut u64, out_s: *mut u64) -> i64;
     fn vesper_kinetic_colorer_color(a: *mut u64, b: *mut u64, capacity: i64, masks: *mut u64, keys: *mut u64, order: *mut u64, colors: *mut u64, offsets: *mut u64, sorted: *mut u64, fail: *mut u64) -> i64;
     fn vesper_kinetic_confirm_outcome_into_ticket(result: *mut u64, o: *mut u64) -> i64;
@@ -1169,12 +1348,197 @@ pub fn live_allocations() -> i64 {
     unsafe { vesper_kinetic_live_allocations() }
 }
 
+/// Calls `articulation_com_world` of the Vesper library `kinetic` (`vesper_kinetic_articulation_com_world`).
+pub fn articulation_com_world(a: &vesper__kinetic__articulated__Articulation, link: u64, dst: &mut [f64]) -> bool {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_com_world` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_articulation_com_world(arg_a.as_mut_ptr(), link as i64, view_dst) });
+    raw != 0
+}
+
+/// Calls `articulation_energy` of the Vesper library `kinetic` (`vesper_kinetic_articulation_energy`).
+pub fn articulation_energy(a: &vesper__kinetic__articulated__Articulation, dst: &mut [f64]) -> bool {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_energy` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_articulation_energy(arg_a.as_mut_ptr(), view_dst) });
+    raw != 0
+}
+
+/// Calls `articulation_forward_dynamics` of the Vesper library `kinetic` (`vesper_kinetic_articulation_forward_dynamics`).
+pub fn articulation_forward_dynamics(a: &mut vesper__kinetic__articulated__Articulation) -> Result<(), crate::port::ArticulationFailure> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_kinetic_articulation_forward_dynamics` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_forward_dynamics(a.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::ArticulationFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_articulation_forward_dynamics"),
+    }
+}
+
+/// Calls `articulation_friction` of the Vesper library `kinetic` (`vesper_kinetic_articulation_friction`).
+pub fn articulation_friction(a: &vesper__kinetic__articulated__Articulation, link: u64) -> f64 {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_friction` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_friction(arg_a.as_mut_ptr(), link as i64) };
+    raw
+}
+
+/// Calls `articulation_hash_into` of the Vesper library `kinetic` (`vesper_kinetic_articulation_hash_into`).
+pub fn articulation_hash_into(a: &vesper__kinetic__articulated__Articulation, dst: &mut [u8]) -> bool {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_hash_into` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_articulation_hash_into(arg_a.as_mut_ptr(), view_dst) });
+    raw != 0
+}
+
+/// Calls `articulation_len` of the Vesper library `kinetic` (`vesper_kinetic_articulation_len`).
+pub fn articulation_len(a: &vesper__kinetic__articulated__Articulation) -> u64 {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_len(arg_a.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `articulation_link_poses` of the Vesper library `kinetic` (`vesper_kinetic_articulation_link_poses`).
+pub fn articulation_link_poses(a: &vesper__kinetic__articulated__Articulation, dst: &mut [f64]) -> bool {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_link_poses` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_articulation_link_poses(arg_a.as_mut_ptr(), view_dst) });
+    raw != 0
+}
+
+/// Calls `articulation_new` of the Vesper library `kinetic` (`vesper_kinetic_articulation_new`).
+pub fn articulation_new(dt: f64, substeps: u32, gx: f64, gy: f64, gz: f64, lu: &[u64], lf: &[f64]) -> Result<vesper__kinetic__articulated__Articulation, crate::port::ArticulationFailure> {
+    let mut result = [0u64; 16];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_kinetic_articulation_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(lu, |view_lu| vesper_port_abi::with_slice(lf, |view_lf| unsafe { vesper_kinetic_articulation_new(result.as_mut_ptr(), dt, substeps as i64, gx, gy, gz, view_lu, view_lf, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(unsafe { vesper__kinetic__articulated__Articulation::from_words(&result[0..]) }),
+        1 => Err(<crate::port::ArticulationFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_articulation_new"),
+    }
+}
+
+/// Calls `articulation_q` of the Vesper library `kinetic` (`vesper_kinetic_articulation_q`).
+pub fn articulation_q(a: &vesper__kinetic__articulated__Articulation, link: u64) -> f64 {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_q` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_q(arg_a.as_mut_ptr(), link as i64) };
+    raw
+}
+
+/// Calls `articulation_qd` of the Vesper library `kinetic` (`vesper_kinetic_articulation_qd`).
+pub fn articulation_qd(a: &vesper__kinetic__articulated__Articulation, link: u64) -> f64 {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_qd` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_qd(arg_a.as_mut_ptr(), link as i64) };
+    raw
+}
+
+/// Calls `articulation_qdd` of the Vesper library `kinetic` (`vesper_kinetic_articulation_qdd`).
+pub fn articulation_qdd(a: &vesper__kinetic__articulated__Articulation, link: u64) -> f64 {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_qdd` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_qdd(arg_a.as_mut_ptr(), link as i64) };
+    raw
+}
+
+/// Calls `articulation_set_drive` of the Vesper library `kinetic` (`vesper_kinetic_articulation_set_drive`).
+pub fn articulation_set_drive(a: &mut vesper__kinetic__articulated__Articulation, link: u64, present: u32, target_position: f64, target_velocity: f64, stiffness: f64, damping: f64, max_effort: f64) -> Result<(), crate::port::ArticulationFailure> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_kinetic_articulation_set_drive` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_set_drive(a.words.as_mut_ptr(), link as i64, present as i64, target_position, target_velocity, stiffness, damping, max_effort, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::ArticulationFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_articulation_set_drive"),
+    }
+}
+
+/// Calls `articulation_set_joint_torque` of the Vesper library `kinetic` (`vesper_kinetic_articulation_set_joint_torque`).
+pub fn articulation_set_joint_torque(a: &mut vesper__kinetic__articulated__Articulation, link: u64, tau: f64) -> Result<(), crate::port::ArticulationFailure> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_kinetic_articulation_set_joint_torque` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_set_joint_torque(a.words.as_mut_ptr(), link as i64, tau, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::ArticulationFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_articulation_set_joint_torque"),
+    }
+}
+
+/// Calls `articulation_set_state` of the Vesper library `kinetic` (`vesper_kinetic_articulation_set_state`).
+pub fn articulation_set_state(a: &mut vesper__kinetic__articulated__Articulation, link: u64, q: f64, qd: f64) -> Result<(), crate::port::ArticulationFailure> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_kinetic_articulation_set_state` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_set_state(a.words.as_mut_ptr(), link as i64, q, qd, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::ArticulationFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_articulation_set_state"),
+    }
+}
+
 /// Calls `articulation_step` of the Vesper library `kinetic` (`vesper_kinetic_articulation_step`).
 pub fn articulation_step(substeps: u32, dt: f64, lu: &[u64], lf: &[f64], q: &mut [f64], qd: &mut [f64], tau: &[f64], qdd: &mut [f64], friction_tau: &mut [f64], drive_clamp: &mut [f64], sc: &mut [f64], gravity: &[f64]) -> u64 {
     // SAFETY: `vesper_kinetic_articulation_step` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(lu, |view_lu| vesper_port_abi::with_slice(lf, |view_lf| vesper_port_abi::with_slice_mut(q, |view_q| vesper_port_abi::with_slice_mut(qd, |view_qd| vesper_port_abi::with_slice(tau, |view_tau| vesper_port_abi::with_slice_mut(qdd, |view_qdd| vesper_port_abi::with_slice_mut(friction_tau, |view_friction_tau| vesper_port_abi::with_slice_mut(drive_clamp, |view_drive_clamp| vesper_port_abi::with_slice_mut(sc, |view_sc| vesper_port_abi::with_slice(gravity, |view_gravity| unsafe { vesper_kinetic_articulation_step(substeps as i64, dt, view_lu, view_lf, view_q, view_qd, view_tau, view_qdd, view_friction_tau, view_drive_clamp, view_sc, view_gravity) }))))))))));
+    raw as u64
+}
+
+/// Calls `articulation_step_world` of the Vesper library `kinetic` (`vesper_kinetic_articulation_step_world`).
+pub fn articulation_step_world(a: &mut vesper__kinetic__articulated__Articulation) -> Result<(), crate::port::ArticulationFailure> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_kinetic_articulation_step_world` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_step_world(a.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<crate::port::ArticulationFailure as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_kinetic_articulation_step_world"),
+    }
+}
+
+/// Calls `articulation_tick` of the Vesper library `kinetic` (`vesper_kinetic_articulation_tick`).
+pub fn articulation_tick(a: &vesper__kinetic__articulated__Articulation) -> u64 {
+    let mut arg_a = a.words;
+    // SAFETY: `vesper_kinetic_articulation_tick` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_articulation_tick(arg_a.as_mut_ptr()) };
     raw as u64
 }
 

@@ -59,6 +59,8 @@ mod k2;
 mod k3;
 #[cfg(test)]
 mod k4;
+#[cfg(test)]
+mod k5;
 
 // The Vesper package in vesper/ holds the kernels; build.rs links it and
 // the modules forward to it through the generated binding (port/binding.rs).
