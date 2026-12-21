@@ -10,6 +10,7 @@ can fail.
 | --- | --- | --- |
 | Library tests of a port crate | every call the tests made into the Vesper package, with its result | `crates/<name>/replay`, or `tests/goldens/<name>` and `tests/replay/<name>` for a library with no crate left |
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
+| Engines that run whole worlds (`@vesper/kinetic`) | scenes: the words that built an engine, the operations applied to it and the bytes it produced | `tests/executable/kinetic-engines` and `tests/executable/kinetic-diff`, built into executables |
 | Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
@@ -511,6 +512,11 @@ such tests, for example `vesper-ebpf`'s `tests/record_depth.rs` and a
 `tools/goldens/serde-float-boundaries.txt`. `tools/goldens/kinetic-record-depth.patch`
 adds `vesper-kinetic`'s `tests/record_depth.rs`, which calls the exports the
 Rust engine never reaches (it makes the crate's `port` module public).
+`tools/goldens/kinetic-engine-record.patch` records the engine scenes: each differential
+test of `vesper-kinetic` that builds a Vesper engine next to its Rust twin writes a tape of the
+construction words, the operations and the bytes the Rust engine produced, and the finite-difference
+tests write their calls into the tapes of the flat exports. A scene replay builds the engine
+from the words, applies the operations and compares every header, hash and call status.
 
 A result or handle with private fields records nothing the replay can read.
 Make the fields `pub` in the library when the replay must check them.
