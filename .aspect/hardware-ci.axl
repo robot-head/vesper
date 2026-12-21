@@ -3,10 +3,8 @@
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 
-# The Stage 2 compiler that emits the §14 source fixture's selected entry
-# (#7741) and that the ports build with (`VESPER_PORT_COMPILER`), now that
-# the Rust compiler is gone: the shipped compiler, whose native backend is
-# the Vesper one (@vesper/cranelift-native).
+# The compiler that emits the §14 source fixture's selected entry: the shipped
+# compiler, or the one `VESPER_PORT_COMPILER` names.
 _PORT_COMPILER_TARGET = "//:vesper_shipped_compiler"
 
 def _required(ctx, name):
@@ -35,61 +33,67 @@ install_scalable_qemu = task(
     implementation = _install_qemu,
 )
 
-def run_scalable_suite(run, target, linker, compiler, qemu = "", cpu = "", require = "", absent = False, root = "."):
-    prefix = "CARGO_TARGET_" + target.upper().replace("-", "_")
-    # `compiler` emits the §14 source fixture and builds the ports.
-    # The guest test binary supplies the scalable runtime import.
-    entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
-    obj = root + "/target/" + entry + ".o"
-    if not cpu:
-        run(compiler, ["emit", "crates/vesper-simd/tests/source.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj], {})
-    env = {prefix + "_LINKER": linker, "VESPER_PORT_COMPILER": compiler}
-    if cpu:
-        env[prefix + "_RUNNER"] = qemu + " -cpu " + cpu
-        env[require] = "0" if absent else "1"
-    args = ["test", "--locked", "--release", "--target", target]
-    flags = ["--", "--nocapture"] if cpu else ["--no-run"]
-    suite_env = dict(env)
-    suite_env[prefix + "_RUSTFLAGS"] = "--cfg vesper_scalable_source -C link-arg=" + obj
-    run("cargo", args + ["-p", "vesper-simd", "--test", "vvec"] + flags, suite_env)
+# The scalable runtime, the C driver that checks it and the source kernel the
+# driver also links.
+_SCALABLE_RUNTIME = "packages/vesper-simd-host/c/scalable.c"
+_SCALABLE_DRIVER = ".aspect/fixtures/simd-scalable.c"
+_SCALABLE_SOURCE = ".aspect/fixtures/simd-scalable.ves"
+_SCALABLE_CFLAGS = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
 
-def _scalable(ctx: TaskContext, build: bool) -> int:
+def run_scalable_suite(run, say, target, linker, qemu, cpus, without, out, compiler = "", root = "."):
+    """Cross-compile the driver with the runtime and run it at every CPU.
+
+    With a compiler, its object for the source kernel is linked in as well.
+    """
+    flags = list(_SCALABLE_CFLAGS)
+    sources = [root + "/" + _SCALABLE_DRIVER, root + "/" + _SCALABLE_RUNTIME]
+    if compiler:
+        entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
+        obj = out + "/" + entry + ".o"
+        run(compiler, ["emit", root + "/" + _SCALABLE_SOURCE, "--entry", entry, "--target", target, "--emit", "object", "-o", obj])
+        flags.append("-DSOURCE_KERNEL=" + entry)
+        sources.append(obj)
+    binary = out + "/simd-scalable"
+    run(linker, flags + sources + ["-o", binary])
+    emulator = qemu.split()
+
+    # Without the vector unit every entry point must report it missing.
+    for cpu, mode in [(cpu, "present") for cpu in cpus] + [(without, "absent")]:
+        say("::group::-cpu " + cpu + "\n")
+        run(emulator[0], emulator[1:] + ["-cpu", cpu, binary, mode])
+        say("::endgroup::\n")
+
+def _scalable(ctx: TaskContext, source: bool) -> int:
     root = ctx.std.env.aspect_root_dir()
-    target = _required(ctx, "TARGET")
-    linker = _required(ctx, "LINKER")
-    compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
-
-    def run(tool, args, env):
-        check(ctx, tool, args, root, env)
-
-    if build:
-        run_scalable_suite(run, target, linker, compiler, root = root)
-        return 0
-    qemu = _required(ctx, "QEMU")
-    require = _required(ctx, "REQUIRE")
-    for cpu in _required(ctx, "CPUS").split():
-        ctx.std.io.stdout.write("::group::-cpu " + cpu + "\n")
-        run_scalable_suite(run, target, linker, compiler, qemu, cpu, require, root = root)
-        ctx.std.io.stdout.write("::endgroup::\n")
-    # Without the vector unit the paths must refuse with typed errors.
-    without = _required(ctx, "WITHOUT")
-    ctx.std.io.stdout.write("::group::-cpu " + without + " (vector unit absent)\n")
-    run_scalable_suite(run, target, linker, compiler, qemu, without, require, absent = True, root = root)
-    ctx.std.io.stdout.write("::endgroup::\n")
+    compiler = ""
+    if source:
+        compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
+    run_scalable_suite(
+        lambda tool, args: check(ctx, tool, args, root),
+        ctx.std.io.stdout.write,
+        _required(ctx, "TARGET"),
+        _required(ctx, "LINKER"),
+        _required(ctx, "QEMU"),
+        _required(ctx, "CPUS").split(),
+        _required(ctx, "WITHOUT"),
+        scratch_dir(ctx, "vesper-scalable-"),
+        compiler = compiler,
+        root = root,
+    )
     return 0
-
-build_scalable_vectors = task(
-    kind = "build-scalable-vectors",
-    group = ["ci"],
-    summary = "Cross-compile both scalable vector test targets",
-    implementation = lambda ctx: _scalable(ctx, True),
-)
 
 test_scalable_vectors = task(
     kind = "test-scalable-vectors",
     group = ["ci"],
-    summary = "Run both vector test suites across all configured CPU variants",
+    summary = "Check the scalable vector runtime across all configured CPU variants",
     implementation = lambda ctx: _scalable(ctx, False),
+)
+
+test_scalable_source_kernel = task(
+    kind = "test-scalable-source-kernel",
+    group = ["ci"],
+    summary = "Link the emitted scalable source kernel and run it across all configured CPU variants",
+    implementation = lambda ctx: _scalable(ctx, True),
 )
 
 def prepare_kafka(run, hash_file, append, archive, directory, version, scala, checksum):
