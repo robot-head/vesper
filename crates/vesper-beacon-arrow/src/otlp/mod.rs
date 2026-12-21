@@ -14,12 +14,12 @@
 pub mod proto;
 
 use crate::otap::schema::{SPAN_ID_BYTES, TRACE_ID_BYTES};
-use crate::otap::{
-    AttributeValue, Attributes, EncodeError, Exemplar, ExpBuckets, ExpHistogramPoint,
-    HistogramPoint, LogRecord, MetricKey, MetricPoint, NumberPoint, NumberValue, OtapSpan,
-    Resource, ResourceGroup, Scope, buckets, exported_attributes, to_metric_groups,
-};
 use crate::otap::{be, error_message, schema, span_name};
+use crate::otap::{
+    buckets, exported_attributes, to_metric_groups, AttributeValue, Attributes, EncodeError,
+    Exemplar, ExpBuckets, ExpHistogramPoint, HistogramPoint, LogRecord, MetricKey, MetricPoint,
+    NumberPoint, NumberValue, OtapSpan, Resource, ResourceGroup, Scope,
+};
 use proto::*;
 use vesper_beacon::SpanStatus;
 
