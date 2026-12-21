@@ -5,7 +5,8 @@
 //! (`packages/vesper-std/unicode/conformance`), built with the `vesper` under
 //! test. It hashes the four transforms of five samples per Unicode scalar
 //! value (all 1,112,064, each alone, with a following acute accent, after
-//! `a`, before and after capital sigma) and checks the UCD's
+//! `a`, before and after capital sigma), hashes the alphabetic, numeric and
+//! white-space properties of every scalar value, and checks the UCD's
 //! `NormalizationTest.txt` invariants itself. The hashes must equal the ones
 //! computed here from the Rust implementations: 0 differences.
 //!
@@ -27,11 +28,7 @@ const ACUTE: char = '\u{301}';
 const SIGMA: char = '\u{3a3}';
 const PINNED_UNICODE: (u8, u8, u8) = (18, 0, 0);
 const CONFORMANCE_PACKAGE: &str = "packages/vesper-std/unicode/conformance";
-const TABLES: [&str; 3] = ["data_norm.ves", "data_case.ves", "data_ident.ves"];
-/// The bits of the class byte the runner hashes for each scalar value.
-const CLASS_ALPHABETIC: u8 = 1;
-const CLASS_NUMERIC: u8 = 2;
-const CLASS_WHITE_SPACE: u8 = 4;
+const TABLES: [&str; 3] = ["data_norm.ves", "data_case.ves", "data_props.ves"];
 const PACKAGE_SRC: &str = "packages/vesper-std/unicode/src";
 
 fn root() -> PathBuf {
@@ -62,17 +59,6 @@ fn scalar_hash(transform: impl Fn(&str) -> String) -> u64 {
         }
     }
     h
-}
-
-fn class_hash() -> u64 {
-    (0..=char::MAX as u32)
-        .filter_map(char::from_u32)
-        .fold(FNV_OFFSET, |h, c| {
-            let class = u8::from(c.is_alphabetic()) * CLASS_ALPHABETIC
-                + u8::from(c.is_numeric()) * CLASS_NUMERIC
-                + u8::from(c.is_whitespace()) * CLASS_WHITE_SPACE;
-            (h ^ u64::from(class)).wrapping_mul(FNV_PRIME)
-        })
 }
 
 /// What the runner printed, from one run shared by the tests.
@@ -134,13 +120,33 @@ fn scalar_sweep_matches_rust() {
     }
 }
 
+/// One byte per scalar value: 1 when `has` it, else 0.
+fn property_hash(has: fn(char) -> bool) -> u64 {
+    (0..=char::MAX as u32)
+        .filter_map(char::from_u32)
+        .fold(FNV_OFFSET, |h, c| {
+            (h ^ u64::from(has(c))).wrapping_mul(FNV_PRIME)
+        })
+}
+
+/// A `char` property and the runner's name for it.
+type Property = (&'static str, fn(char) -> bool);
+
 #[test]
-fn class_sweep_matches_rust() {
-    assert_eq!(
-        field(runner_output(), "classes", "bits"),
-        format!("{:016x}", class_hash()),
-        "the character class sweep differs from Rust"
-    );
+fn properties_match_rust() {
+    let report = runner_output();
+    let cases: [Property; 3] = [
+        ("alphabetic", char::is_alphabetic),
+        ("numeric", char::is_numeric),
+        ("white_space", char::is_whitespace),
+    ];
+    for (key, has) in cases {
+        assert_eq!(
+            field(report, "properties", key),
+            format!("{:016x}", property_hash(has)),
+            "the {key} property differs from Rust"
+        );
+    }
 }
 
 #[test]
