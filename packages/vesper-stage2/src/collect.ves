@@ -12,11 +12,13 @@ use @vesper/ast::{
     EffectDeclNode,
     EffectNode,
     EffectsNode,
+    ExprNode,
     FieldNode,
     FnNode,
     GenericNode,
     ImplNode,
     ItemNode,
+    Lit as SurfLit,
     ModelUseNode,
     ParamNode,
     TraitNode,
@@ -212,6 +214,26 @@ pub copy struct RegionDeclaration {
     end: u32,
 }
 
+pub const CONST_VAL_NONE: u64 = 0;
+pub const CONST_VAL_BOOL: u64 = 1;
+pub const CONST_VAL_UINT: u64 = 2;
+pub const CONST_VAL_INT: u64 = 3;
+const SURF_EXPR_LIT: u8 = 1;
+const SURF_EXPR_UNARY: u8 = 10;
+const SURF_LIT_INT: u8 = 1;
+const SURF_LIT_BOOL: u8 = 3;
+const MAX_U8: u64 = 255;
+const MAX_U16: u64 = 65535;
+const MAX_U32: u64 = 4294967295;
+const MAX_I8_POS: u64 = 127;
+const MAX_I8_NEG: u64 = 128;
+const MAX_I16_POS: u64 = 32767;
+const MAX_I16_NEG: u64 = 32768;
+const MAX_I32_POS: u64 = 2147483647;
+const MAX_I32_NEG: u64 = 2147483648;
+const MAX_I64_POS: u64 = 9223372036854775807;
+const MAX_I64_NEG: u64 = 9223372036854775808;
+
 pub copy struct ConstInfo {
     name: u32,
     mod_idx: u32,
@@ -222,6 +244,142 @@ pub copy struct ConstInfo {
     exported: bool,
     start: u32,
     end: u32,
+    val_kind: u64,
+    val_bits: u64,
+}
+
+fn unary_op_is(in ast: Ast, sym_id: u32, in expected: Str) -> bool {
+    let (lo, hi) = ast.names.span(symbol_from_id(sym_id));
+    let eb = expected.as_bytes();
+    if hi -% lo != eb.len() {
+        return false;
+    }
+    for i in 0..eb.len() {
+        if u8_at(in ast.names.text, lo +% i) != u8_at(in eb, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fold_uint_in_range(bits: u64, max_val: u64) -> (u64, u64) {
+    if bits <= max_val {
+        (CONST_VAL_UINT, bits)
+    } else {
+        (CONST_VAL_NONE, 0)
+    }
+}
+
+fn fold_int_in_range(neg: bool, bits: u64, max_pos: u64, max_neg: u64) -> (u64, u64) {
+    if neg {
+        if bits <= max_neg {
+            (CONST_VAL_INT, 0 -% bits)
+        } else {
+            (CONST_VAL_NONE, 0)
+        }
+    } else if bits <= max_pos {
+        (CONST_VAL_INT, bits)
+    } else {
+        (CONST_VAL_NONE, 0)
+    }
+}
+
+fn fold_const_scalar(
+    in ast: Ast,
+    in types: Types,
+    in world: World,
+    cty: u32,
+    init_id: u32,
+) -> (u64, u64) {
+    if init_id == ast_none() {
+        return (CONST_VAL_NONE, 0);
+    }
+    let nd = types.node(cty);
+    if nd.kind != TyKind::Named || nd.n != 0 {
+        return (CONST_VAL_NONE, 0);
+    }
+    let ty_sym = nd.name;
+    let e0 = match ast.exprs.get(idx_from_raw[ExprNode](init_id)) {
+        Option::Some(v) => v,
+        Option::None => return (CONST_VAL_NONE, 0),
+    };
+    let mut neg = false;
+    let mut invert_bool = false;
+    let lit_expr = if e0.kind == SURF_EXPR_UNARY {
+        if unary_op_is(in ast, e0.a, "-") {
+            neg = true;
+        } else if unary_op_is(in ast, e0.a, "!") {
+            invert_bool = true;
+        } else {
+            return (CONST_VAL_NONE, 0);
+        }
+        match ast.exprs.get(idx_from_raw[ExprNode](e0.b)) {
+            Option::Some(v) => v,
+            Option::None => return (CONST_VAL_NONE, 0),
+        }
+    } else {
+        e0
+    };
+    if lit_expr.kind != SURF_EXPR_LIT {
+        return (CONST_VAL_NONE, 0);
+    }
+    let lit = match ast.lits.get(idx_from_raw[SurfLit](lit_expr.a)) {
+        Option::Some(l) => l,
+        Option::None => return (CONST_VAL_NONE, 0),
+    };
+    if ty_sym == world.k.bool_ {
+        if lit.kind != SURF_LIT_BOOL || neg {
+            return (CONST_VAL_NONE, 0);
+        }
+        let b = if lit.bits != 0 { 1 } else { 0 };
+        let v = if invert_bool { b ^ 1 } else { b };
+        return (CONST_VAL_BOOL, v);
+    }
+    if lit.kind != SURF_LIT_INT || invert_bool || lit.hi != 0 {
+        return (CONST_VAL_NONE, 0);
+    }
+    let is_neg = if neg { !lit.neg } else { lit.neg };
+    if ty_sym == world.k.u8_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            fold_uint_in_range(lit.bits, MAX_U8)
+        };
+    }
+    if ty_sym == world.k.u16_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            fold_uint_in_range(lit.bits, MAX_U16)
+        };
+    }
+    if ty_sym == world.k.u32_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            fold_uint_in_range(lit.bits, MAX_U32)
+        };
+    }
+    if ty_sym == world.k.u64_ || ty_sym == world.k.usize_ {
+        return if is_neg {
+            (CONST_VAL_NONE, 0)
+        } else {
+            (CONST_VAL_UINT, lit.bits)
+        };
+    }
+    if ty_sym == world.k.i8_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I8_POS, MAX_I8_NEG);
+    }
+    if ty_sym == world.k.i16_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I16_POS, MAX_I16_NEG);
+    }
+    if ty_sym == world.k.i32_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I32_POS, MAX_I32_NEG);
+    }
+    if ty_sym == world.k.i64_ || ty_sym == world.k.isize_ {
+        return fold_int_in_range(is_neg, lit.bits, MAX_I64_POS, MAX_I64_NEG);
+    }
+    (CONST_VAL_NONE, 0)
 }
 
 pub struct CollectedProgram {
@@ -313,7 +471,8 @@ fn record_text_view(
         Option::None => return,
     };
     if view_signature(in program, method, target) {
-        program.world
+        program
+            .world
             .borrowed_text_targets
             .push(BorrowedTextTarget { method: method.name, target: target.name });
     }
@@ -361,7 +520,8 @@ pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u3
                     AtomicBuiltin::None
                 };
                 if atomic != AtomicBuiltin::None {
-                    program.world
+                    program
+                        .world
                         .atomic_targets
                         .push(AtomicTarget { function: f.name, operation: atomic });
                 }
@@ -1144,7 +1304,8 @@ pub fn collect_declarations(
                                 } else {
                                     wrapping_u8(widen_u64(f.modality) +% 1)
                                 };
-                                world.fields
+                                world
+                                    .fields
                                     .push(Field { name: fname, ty: fty, modality: mod_val });
                             }
                             world.variants.push(Variant { name: vname, fa, fc, named: v.named });
@@ -1362,6 +1523,13 @@ pub fn collect_declarations(
                                 inout cache,
                                 inout tmp,
                             );
+                            let (val_kind, val_bits) = fold_const_scalar(
+                                in m.ast,
+                                in types,
+                                in world,
+                                cty,
+                                c.initializer
+                            );
                             constants.push(ConstInfo {
                                 name: cname,
                                 mod_idx: n32(mi),
@@ -1372,6 +1540,8 @@ pub fn collect_declarations(
                                 exported: c.exported,
                                 start: c.start,
                                 end: c.end,
+                                val_kind,
+                                val_bits,
                             });
                         }
                     }
@@ -2305,21 +2475,22 @@ fn collect_aliases(
 }
 
 fn normalize_collected_aliases(
-    inout program.{
-        alias_error,
-        aliases,
-        eff_ops,
-        fns,
-        params,
-        tr.associated,
-        tr.confs,
-        types,
-        eff_decls,
-        eff_gens,
-        fn_generics,
-        tr.conf_gens,
-        world
-    }: CollectedProgram
+    inout program
+        .{
+            alias_error,
+            aliases,
+            eff_ops,
+            fns,
+            params,
+            tr.associated,
+            tr.confs,
+            types,
+            eff_decls,
+            eff_gens,
+            fn_generics,
+            tr.conf_gens,
+            world
+        }: CollectedProgram
 ) {
     if program.aliases.rows.is_empty() {
         return;
@@ -2420,13 +2591,14 @@ fn normalize_collected_aliases(
             for fi in 0..w(variant.fc) {
                 let index = w(variant.fa) +% fi;
                 let mut field = program.world.field(index);
-                field.ty = alias_type_or_mark(
-                    in program.aliases,
-                    inout program.types,
-                    field.ty,
-                    in bound,
-                    inout program.alias_error,
-                );
+                field
+                    .ty = alias_type_or_mark(
+                        in program.aliases,
+                        inout program.types,
+                        field.ty,
+                        in bound,
+                        inout program.alias_error,
+                    );
                 let _ = program.world.fields.try_set(index, field);
             }
         }
