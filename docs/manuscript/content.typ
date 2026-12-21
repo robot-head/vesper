@@ -4881,14 +4881,14 @@ Every routine of a listed file is emitted, whether or not Vesper calls it.
 
 ==== Multi-Target Fiber Context Switch and MPK Gate Showcase <sec:vasm-showcase>
 
-The listing below is a pooled one-shot fiber switch over an explicit `SwitchFrame`, for System V `x86_64` and `AArch64` AAPCS64 in a single `.vasm` file with one instruction per line. It saves and restores the callee-saved registers, the floating-point control state, and Intel MPK `PKRU` or Armv8.4 `PSTATE.DIT`. It assumes a CPU and kernel with protection keys (`OSPKE`) on `x86_64` and `FEAT_DIT` on AArch64; `wrpkru` and `msr dit` fault without them. It is a showcase of the format: the switch in `vesper-fiber-abi` (#link(<ch-14-5>)[Section 15.5]) passes bare stack pointers.
+The listing below is a pooled one-shot fiber switch over an explicit `SwitchFrame`, for System V `x86_64` and `AArch64` AAPCS64 in a single `.vasm` file with one instruction per line. It saves and restores the callee-saved registers, the floating-point control state, and Intel MPK `PKRU` or Armv8.4 `PSTATE.DIT`. It assumes a CPU and kernel with protection keys (`OSPKE`) on `x86_64` and `FEAT_DIT` on AArch64; `wrpkru` and `msr dit` fault without them. `SwitchFrame` is a `wire struct`, so its layout declares the alignment `1` that #link(<ch-15-2>)[Section 16.2] gives every wire struct. It is a showcase of the format: the switch in `vesper-fiber-abi` (#link(<ch-14-5>)[Section 15.5]) passes bare stack pointers.
 
 #_compact-listing[
 ```text
 //! Vesper Pulse pooled one-shot fiber context switch (`@vesper/fiber-abi`).
 module @vesper/fiber_abi::switch;
 
-layout SwitchFrame : wire self::SwitchFrame (size = 192, align = 16) {
+layout SwitchFrame : wire self::SwitchFrame (size = 192, align = 1) {
     g0      @ 0x00 : u64,   g1      @ 0x08 : u64,
     g2      @ 0x10 : u64,   g3      @ 0x18 : u64,
     g4      @ 0x20 : u64,   g5      @ 0x28 : u64,
