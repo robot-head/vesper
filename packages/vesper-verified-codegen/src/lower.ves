@@ -142,12 +142,16 @@ const G_PIN: u64 = 2;
 const G_LIVE: u64 = 3;
 const G_FREE: u64 = 4;
 const G_ROOT_BITS: u64 = 5;
-const GLOBALS: u64 = 6;
+// Only sequence storage survives closing the outermost region.
+const G_SEQ_TOP: u64 = 6;
+const GLOBALS: u64 = 7;
 // Both lists link blocks by header index. The payload starts after the
-// link and capacity. A null link ends a list.
+// link, previous sequence frontier and capacity. Keep capacity immediately
+// before the payload so in-place growth can update it. A null link ends a list.
 const BLOCK_LINK: u64 = 0;
-const BLOCK_CAP: u64 = 1;
-const BLOCK_HEADER: u64 = 2;
+const BLOCK_PREV_TOP: u64 = 1;
+const BLOCK_CAP: u64 = 2;
+const BLOCK_HEADER: u64 = 3;
 // Region header words: charged bytes, allocations, the previous innermost
 // header, the heap words in use when it opened, the capacity in bytes.
 const H_USED: u64 = 0;
@@ -3849,12 +3853,23 @@ fn region_close(
     let globals = word(in lw, inout fl, 0);
     let prev = load_heap_word(in lw, inout fl, header, H_PREV);
     store_ptr(inout fl, globals, G_INNER, prev);
+    // An outer allocation can pin storage across an inner close, but
+    // only sequence buffers can still be live after the last close.
+    let nested = fresh(inout fl);
+    let done = fresh(inout fl);
+    let last = alloc(in lw, inout fl, 1);
+    push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, last, prev, globals));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, last, nested, 0));
+    let frontier = load_heap_word(in lw, inout fl, globals, G_SEQ_TOP);
+    store_ptr(inout fl, globals, G_TOP, frontier);
+    store_ptr(inout fl, globals, G_PIN, frontier);
+    push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, nested, 0, 0));
     let start = load_heap_word(in lw, inout fl, header, H_START);
     let pin = load_heap_word(in lw, inout fl, globals, G_PIN);
     let keep = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_COMPARE, C_GT, K_U64, keep, pin, start));
     let use_start = fresh(inout fl);
-    let done = fresh(inout fl);
     push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, keep, use_start, 0));
     store_ptr(inout fl, globals, G_TOP, pin);
     push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
@@ -4373,6 +4388,10 @@ fn sequence_push(
     push(inout fl, lir(LIR_LABEL, 0, 0, exact, 0, 0));
     push(inout fl, lir(LIR_ARITH, OP_ADD, K_U64, after, payload, cap));
     region_bound(in lw, inout fl, after, limit);
+    // Save the physical predecessor only on a fresh bump. Reusing an
+    // interior block or extending the suffix preserves that predecessor.
+    let prior = load_heap_word(in lw, inout fl, globals, G_SEQ_TOP);
+    store_ptr(inout fl, block, BLOCK_PREV_TOP, prior);
     push(inout fl, lir(LIR_LABEL, 0, 0, attach, 0, 0));
     let live = load_heap_word(in lw, inout fl, globals, G_LIVE);
     store_ptr(inout fl, block, BLOCK_LINK, live);
@@ -4405,6 +4424,7 @@ fn sequence_push(
     push(inout fl, lir(LIR_LABEL, 0, 0, reserved, 0, 0));
     region_bound(in lw, inout fl, after, limit);
     store_ptr(inout fl, globals, G_TOP, after);
+    store_ptr(inout fl, globals, G_SEQ_TOP, after);
     store_ptr(inout fl, globals, G_PIN, after);
     push(inout fl, lir(LIR_LABEL, 0, 0, write, 0, 0));
     let tail = add_u64(in lw, inout fl, base, len);
@@ -5478,9 +5498,10 @@ fn sweep_sequences(
     let end = add_u64(in lw, inout fl, data_ptr, size);
     push(inout fl, lir(LIR_COMPARE, C_EQ, K_U64, test, end, frontier));
     push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, test, interior, 0));
-    push(inout fl, lir(LIR_ARITH, OP_SUB, K_U64, top, block, header));
-    store_ptr(inout fl, globals, G_TOP, top);
-    store_ptr(inout fl, globals, G_PIN, top);
+    let prior = load_heap_word(in lw, inout fl, block, BLOCK_PREV_TOP);
+    store_ptr(inout fl, globals, G_TOP, prior);
+    store_ptr(inout fl, globals, G_SEQ_TOP, prior);
+    store_ptr(inout fl, globals, G_PIN, prior);
     push(inout fl, lir(LIR_JUMP, 0, 0, scan, 0, 0));
     push(inout fl, lir(LIR_LABEL, 0, 0, interior, 0, 0));
     let free = load_heap_word(in lw, inout fl, globals, G_FREE);
