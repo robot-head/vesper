@@ -17,6 +17,8 @@ const STDOUT: i32 = 1;
 const SIGSEGV: i32 = 11;
 // The bits of a `waitpid` status that hold the signal that ended the child.
 const ENDING_SIGNAL: u64 = 127;
+// What ends a child that faults for ever.
+const HANG_SECONDS: u32 = 10;
 const PASSED: Str = "region fault checks passed\n";
 const OK: u64 = 0;
 const WORD_BYTES: u64 = 8;
@@ -200,7 +202,41 @@ fn sent_signal_still_ends_the_process() -> bool eff [Ffi[TrackedSys], Ffi[Thread
     passed
 }
 
+// A handler of the program's own that returns.
+fn earlier(sig: i32) {}
+
+// In a child of its own, so that the handler is there before the region's: a
+// sent `SIGSEGV` reaches it, and writes are still tracked afterwards.
+fn tracked_after_a_sent_signal() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let _ = ThreadSys::signal(SIGSEGV, earlier);
+    let _ = ThreadSys::alarm(HANG_SECONDS);
+    let mut region: u64 = 0;
+    if region_new(region_page_size(), inout region) != OK || region_arm(region) != OK {
+        return 1;
+    }
+    let _ = ThreadSys::raise(SIGSEGV);
+    let _ = ThreadSys::memset(region_base(region), 1, 1);
+    let mut pages = list(1);
+    if region_take_dirty(region, inout pages) != OK || pages.len() != 1 {
+        return 2;
+    }
+    0
+}
+
+fn earlier_handler_keeps_tracking() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let child = ThreadSys::fork();
+    if child == 0 {
+        ThreadSys::leave(wrapping_i32(wrapping_i64(tracked_after_a_sent_signal())));
+    }
+    let mut status: u64 = 0;
+    child > 0 && ThreadSys::waitpid(child, inout status, 0) == child && status == 0
+}
+
 fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    // First: its child must install its own handler before any region exists.
+    if !earlier_handler_keeps_tracking() {
+        return 4;
+    }
     if !simultaneous_faults_are_exact() {
         return 1;
     }
