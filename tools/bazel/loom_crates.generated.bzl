@@ -377,12 +377,6 @@ LOOM_CRATES = {
             directory = "vesper/wire",
         ),
     ],
-    "crates/vesper-forge-runner": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-forge": [
         struct(
             name = "port_package",
