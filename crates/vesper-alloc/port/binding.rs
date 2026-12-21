@@ -1884,6 +1884,12 @@ pub const ARENA_SLOT_OK: u32 = 0;
 
 pub const ARENA_SLOT_STALE: u32 = 2;
 
+pub const BTREE_ALLOC_GROW: u32 = 1;
+
+pub const BTREE_ALLOC_OOM: u32 = 2;
+
+pub const BTREE_ALLOC_REUSE: u32 = 0;
+
 pub const BTREE_B: u64 = 16;
 
 pub const BTREE_MAX_HEIGHT: u64 = 16;
@@ -1892,6 +1898,8 @@ pub const BTREE_MAX_LEN_LIMIT: u64 = 2147483647;
 
 pub const BTREE_MIN: u64 = 8;
 
+pub const BTREE_NONE: u64 = 4294967295;
+
 pub const BTREE_REBALANCE_BORROW_LEFT: u32 = 2;
 
 pub const BTREE_REBALANCE_BORROW_RIGHT: u32 = 0;
@@ -1899,6 +1907,12 @@ pub const BTREE_REBALANCE_BORROW_RIGHT: u32 = 0;
 pub const BTREE_REBALANCE_MERGE_LEFT: u32 = 3;
 
 pub const BTREE_REBALANCE_MERGE_RIGHT: u32 = 1;
+
+pub const BTREE_REMOVE_COLLAPSE_ROOT: u32 = 1;
+
+pub const BTREE_REMOVE_OK: u32 = 0;
+
+pub const BTREE_REMOVE_REBALANCE: u32 = 2;
 
 pub const FLAT_CONTROL_EMPTY: u64 = 128;
 
@@ -1933,6 +1947,14 @@ pub const SHARDED_CFG_BAD_SHARDS: u32 = 1;
 pub const SHARDED_CFG_BAD_SLABS_PER_SHARD: u32 = 2;
 
 pub const SHARDED_CFG_OK: u32 = 0;
+
+pub const SHARDED_FREE_FOREIGN_HEAP: u32 = 1;
+
+pub const SHARDED_FREE_LOCAL: u32 = 2;
+
+pub const SHARDED_FREE_REMOTE_FLUSH: u32 = 4;
+
+pub const SHARDED_FREE_REMOTE_PUSH: u32 = 3;
 
 pub const SHARDED_MAX_SHARDS: u64 = 256;
 
@@ -2005,6 +2027,8 @@ pub const VA_RESOLVE_STALE: u32 = 2;
 pub const VIRTUAL_CHUNK_ALIGN_SLACK: u64 = 64;
 
 pub const VIRTUAL_CHUNK_RESERVE_FACTOR: u64 = 2;
+
+pub const VIRTUAL_COMMIT_STEP: u64 = 65536;
 
 pub const VIRTUAL_HUGE_PAGE: u64 = 2097152;
 
