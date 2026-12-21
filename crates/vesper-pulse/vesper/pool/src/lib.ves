@@ -171,6 +171,7 @@ const W_SUBMITTED: u64 = 14;
 const W_PARKS: u64 = 15;
 const W_CORE: u64 = 16;
 const W_ABANDONED: u64 = 17;
+const W_FLIGHT: u64 = 18;
 
 const STATE_RUNNING: u64 = 0;
 const STATE_PARKED_CV: u64 = 1;
@@ -189,7 +190,15 @@ const R_ERRNO: u64 = 7;
 const R_BUFFER: u64 = 8;
 const R_LENGTH: u64 = 9;
 const R_STATE: u64 = 10;
-const RECORD_BYTES: u64 = 144;
+// The neighbours on the list of records whose requests one worker's driver holds.
+const R_FLIGHT_PREV: u64 = 18;
+const R_FLIGHT_NEXT: u64 = 19;
+const RECORD_BYTES: u64 = 160;
+
+// Words of a queue, whose nodes are linked through `R_NEXT`.
+const Q_HEAD: u64 = 0;
+const Q_TAIL: u64 = 1;
+const Q_LEN: u64 = 2;
 
 const KIND_START: u64 = 0;
 const KIND_YIELD: u64 = 1;
@@ -207,6 +216,9 @@ const T_EVENT: u64 = 4;
 const T_STOLEN: u64 = 5;
 const TRACE_BYTES: u64 = 48;
 
+// Words of the argument a worker thread starts with.
+const CTX_POOL: u64 = 0;
+const CTX_WORKER: u64 = 1;
 const CONTEXT_BYTES: u64 = 16;
 /// The token of the wake read: record addresses are multiples of eight.
 const WAKE_TOKEN: u64 = 1;
@@ -434,33 +446,33 @@ fn flag(value: bool) -> u64 {
 // --- queues (the lock is held) ------------------------------------------
 
 fn queue_len(queue: u64) -> u64 eff [Ffi[PoolSys]] {
-    nget(queue, 2)
+    nget(queue, Q_LEN)
 }
 
 fn queue_push(queue: u64, node: u64) eff [Ffi[PoolSys]] {
     nput(node, R_NEXT, 0);
-    let tail = nget(queue, 1);
+    let tail = nget(queue, Q_TAIL);
     if tail == 0 {
-        nput(queue, 0, node);
+        nput(queue, Q_HEAD, node);
     } else {
         nput(tail, R_NEXT, node);
     }
-    nput(queue, 1, node);
-    nput(queue, 2, nget(queue, 2) +% 1);
+    nput(queue, Q_TAIL, node);
+    nput(queue, Q_LEN, nget(queue, Q_LEN) +% 1);
 }
 
 /// The node at the front, or 0.
 fn queue_pop(queue: u64) -> u64 eff [Ffi[PoolSys]] {
-    let head = nget(queue, 0);
+    let head = nget(queue, Q_HEAD);
     if head == 0 {
         return 0;
     }
     let next = nget(head, R_NEXT);
-    nput(queue, 0, next);
+    nput(queue, Q_HEAD, next);
     if next == 0 {
-        nput(queue, 1, 0);
+        nput(queue, Q_TAIL, 0);
     }
-    nput(queue, 2, nget(queue, 2) -% 1);
+    nput(queue, Q_LEN, nget(queue, Q_LEN) -% 1);
     head
 }
 
@@ -657,6 +669,43 @@ fn free_record(record: u64) eff [Ffi[PoolSys]] {
     pool_free(record);
 }
 
+// The records whose requests a worker's driver holds. Only that worker touches
+// its list, which frees them when the driver ends without completing them.
+
+fn flight_add(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
+    let head = wget(base, worker, W_FLIGHT);
+    nput(record, R_FLIGHT_PREV, 0);
+    nput(record, R_FLIGHT_NEXT, head);
+    if head != 0 {
+        nput(head, R_FLIGHT_PREV, record);
+    }
+    wput(base, worker, W_FLIGHT, record);
+}
+
+fn flight_remove(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
+    let prev = nget(record, R_FLIGHT_PREV);
+    let next = nget(record, R_FLIGHT_NEXT);
+    if prev == 0 {
+        wput(base, worker, W_FLIGHT, next);
+    } else {
+        nput(prev, R_FLIGHT_NEXT, next);
+    }
+    if next != 0 {
+        nput(next, R_FLIGHT_PREV, prev);
+    }
+}
+
+fn flight_free(base: u64, worker: u64) eff [Ffi[PoolSys]] {
+    loop {
+        let record = wget(base, worker, W_FLIGHT);
+        if record == 0 {
+            break;
+        }
+        flight_remove(base, worker, record);
+        free_record(record);
+    }
+}
+
 /// Queue a runnable record on its home, or on `worker`.
 fn place_locked(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
     let home = nget(record, R_HOME);
@@ -829,8 +878,8 @@ pub fn pool_prepare(pool: Pool) eff [Ffi[PoolSys]] {
 /// The argument for the thread of `worker`.
 pub fn pool_thread_context(pool: Pool, worker: u64) -> usize eff [Ffi[PoolSys]] {
     let context = pool_alloc(CONTEXT_BYTES);
-    nput(context, 0, pool.base);
-    nput(context, 1, worker);
+    nput(context, CTX_POOL, pool.base);
+    nput(context, CTX_WORKER, worker);
     wrapping_usize(context)
 }
 
@@ -1118,8 +1167,8 @@ pub fn pool_worker(
     choice: PoolDriverChoice
 ) -> PoolWorker eff [Ffi[PoolSys], Ffi[PulseSys]] {
     let address = widen_u64(context);
-    let base = nget(address, 0);
-    let index = nget(address, 1);
+    let base = nget(address, CTX_POOL);
+    let index = nget(address, CTX_WORKER);
     pool_free(address);
     lock(base);
     let seed = hget(base, H_SEED);
@@ -1246,6 +1295,7 @@ fn harvest(inout w: PoolWorker, wait: bool) eff [Ffi[PoolSys], Ffi[PulseSys]] {
                 } else {
                     fibers = fibers +% 1;
                     let record = c.token;
+                    flight_remove(base, w.index, record);
                     nput(record, R_KIND, KIND_IO);
                     nput(record, R_OK, flag(c.ok));
                     nput(record, R_BYTES, c.bytes);
@@ -1606,6 +1656,7 @@ fn submit(
     unlock(base);
     match driver_submit(inout w, file, write, in buffer, offset, record) {
         Result::Ok(id) => {
+            flight_add(base, w.index, record);
             lock(base);
             let cancelled = hget(base, H_CANCELLED) != 0;
             unlock(base);
@@ -1714,6 +1765,7 @@ fn close_worker(inout w: PoolWorker) eff [Ffi[PoolSys], Ffi[PulseSys]] {
         }
     }
     driver_close(inout w);
+    flight_free(base, w.index);
     if w.has_reader {
         pool_close(w.reader);
         w.has_reader = false;
