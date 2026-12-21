@@ -660,14 +660,8 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-simpulse-journal",
         "tests/executable/simpulse-journal in aspect acceptance test-goldens",
     ),
-    (
-        "vesper-tempest-coordinator",
-        "the coordinator package in crates/vesper-tempest",
-    ),
-    (
-        "vesper-tempest-replica",
-        "the replica worker package in crates/vesper-tempest",
-    ),
+    ("vesper-tempest-coordinator", "tests/cli/tempest"),
+    ("vesper-tempest-replica", "tests/cli/tempest"),
     (
         "vesper-unicode-tables",
         "standalone Unicode table generator in packages/vesper-unicode-tables",
