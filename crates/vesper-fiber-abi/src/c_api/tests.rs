@@ -82,7 +82,10 @@ fn a_host_drives_a_fiber_through_its_parks() {
     assert_eq!(vesper_fiber_resume(fiber, RESUME_VALUE, 0, 1), KIND_FAULT);
     assert_eq!(vesper_fiber_resume(fiber, NONE, 0, 0), KIND_FAULT);
     assert_eq!(vesper_fiber_word(fiber, WORD_GENERATION), generation);
-    assert_eq!(vesper_fiber_resume(fiber, RESUME_VALUE, 0, 0), KIND_PARKED);
+    assert_eq!(
+        vesper_fiber_resume(fiber, RESUME_VALUE, 0, NONE),
+        KIND_PARKED
+    );
     assert_eq!(vesper_fiber_word(fiber, WORD_OP), u64::from(OP_READ));
     assert_eq!(vesper_fiber_word(fiber, WORD_ARG0), READ_LEN);
     assert_eq!(vesper_fiber_word(fiber, WORD_ARG1), READ_AT);
@@ -104,6 +107,7 @@ fn a_host_drives_a_fiber_through_its_parks() {
     );
     assert_eq!(vesper_fiber_word(fiber, WORD_EXIT_STATUS), exit::COMPLETE);
     assert_eq!(vesper_fiber_word(fiber, WORD_RESULT), 42);
+    assert_eq!(vesper_fiber_word(fiber, WORD_PARKS), 2);
     assert_eq!(vesper_fiber_word(fiber, WORD_FIBER_ID), id);
     assert_eq!(vesper_fiber_word(fiber, WORD_DATA_LEN), FRAME_BYTES);
     assert_eq!(read(fiber, 0), (OK, 42u64.to_le_bytes()));
@@ -175,4 +179,15 @@ fn a_fixed_base_places_the_stack() {
     let high = vesper_fiber_word(fiber, WORD_STACK_TOP);
     assert!(base <= low && low < high);
     assert_eq!(vesper_fiber_destroy(fiber), OK);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_regular_file_takes_positional_reads() {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let device = std::fs::File::open("/dev/null").unwrap();
+    assert_eq!(vesper_fiber_file_is_regular(file.as_raw_fd() as u64), 1);
+    assert_eq!(vesper_fiber_file_is_regular(device.as_raw_fd() as u64), 0);
+    assert_eq!(vesper_fiber_file_is_regular(u64::MAX), 0);
 }

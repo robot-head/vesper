@@ -47,6 +47,8 @@ pub const WORD_EXIT_STATUS: u64 = 9;
 pub const WORD_RESULT: u64 = 10;
 pub const WORD_STACK_BASE: u64 = 11;
 pub const WORD_STACK_TOP: u64 = 12;
+/// How often an exited fiber parked.
+pub const WORD_PARKS: u64 = 13;
 
 /// A `WORD_STATE` or `WORD_EVIDENCE_DEPTH` with no answer, and what
 /// `vesper_fiber_entry_park` returns when it cannot park.
@@ -315,17 +317,21 @@ pub extern "C" fn vesper_fiber_begin(handle: u64) -> u64 {
 }
 
 /// Answer a park with a value, an errno or a cancellation, naming the parked
-/// handler by its depth. A rejected resume leaves the fiber parked. Returns a
-/// `KIND_*`.
+/// handler by its depth, or `NONE` for whichever handler the park named. A
+/// rejected resume leaves the fiber parked. Returns a `KIND_*`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vesper_fiber_resume(handle: u64, kind: u64, value: u64, depth: u64) -> u64 {
     let k = match take(handle) {
         Some(Slot::Parked(k)) => k,
         other => return refuse(handle, other, "fiber is not parked"),
     };
-    let evidence = usize::try_from(depth)
-        .ok()
-        .and_then(|depth| k.fiber().evidence().identity(depth));
+    let evidence = if depth == NONE {
+        Some(k.request().evidence)
+    } else {
+        usize::try_from(depth)
+            .ok()
+            .and_then(|depth| k.fiber().evidence().identity(depth))
+    };
     let resumption = evidence.and_then(|evidence| match kind {
         RESUME_VALUE => Some(Resumption::value(evidence, value)),
         RESUME_ERROR => Some(Resumption::error(evidence, value)),
@@ -412,6 +418,7 @@ fn word(slot: &Slot, which: u64) -> u64 {
         WORD_RESULT => exit.map_or(0, |e| e.result),
         WORD_STACK_BASE => fiber.map_or(0, |f| f.stack_range().0),
         WORD_STACK_TOP => fiber.map_or(0, |f| f.stack_range().1),
+        WORD_PARKS => exit.map_or(0, |e| e.parks),
         _ => 0,
     }
 }
@@ -469,6 +476,32 @@ pub unsafe extern "C" fn vesper_fiber_data_write(
         // SAFETY: by this function's contract.
         unsafe { write_frame(frame, offset, bytes, len) }
     })
+}
+
+/// 1 when `file` (a descriptor, or a handle on Windows) is a regular file,
+/// which takes positional reads; 0 for a stream or anything else.
+#[unsafe(no_mangle)]
+pub extern "C" fn vesper_fiber_file_is_regular(file: u64) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let Ok(fd) = i32::try_from(file) else {
+            return 0;
+        };
+        // SAFETY: the `File` is never dropped, so the descriptor stays the
+        // caller's; a closed one only makes the query fail.
+        let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        u64::from(file.metadata().is_ok_and(|m| m.is_file()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        // SAFETY: as above, for a handle.
+        let file = ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_handle(file as usize as RawHandle)
+        });
+        u64::from(file.metadata().is_ok_and(|m| m.is_file()))
+    }
 }
 
 /// Copy the text of this thread's last failed call out: the length, copied
