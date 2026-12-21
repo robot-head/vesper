@@ -3,6 +3,17 @@
 use @vesper/chorus::simnet::{sm_chance, sm_next, sm_range};
 use @vesper/chorus-durable::{Entry, PersistentState, clone_state, full_log};
 
+// The step `mutate` draws, from 0 to `LAST_DRAW`: each named draw is one kind
+// of step, and every other one appends.
+const LAST_DRAW: u64 = 9;
+const DRAW_NEW_TERM: u64 = 0;
+const DRAW_VOTE: u64 = 1;
+const DRAW_REPLACE_SUFFIX: u64 = 2;
+const DRAW_REPLACE_SUFFIX_AGAIN: u64 = 3;
+const DRAW_COMPACT: u64 = 4;
+const DRAW_INSTALL: u64 = 5;
+const HALF_PER_MILLE: u64 = 500;
+
 fn copy_range(in log: Slice[Entry], from: u64, to: u64) -> ChunkSeq[Entry] {
     let mut copied = ChunkSeq::new[Entry]();
     for i in from..to {
@@ -48,17 +59,19 @@ fn newest_term(in log: Slice[Entry], at_least: u64) -> u64 {
 pub fn mutate(inout rng: u64, in s: PersistentState) -> PersistentState {
     let mut t = clone_state(in s);
     let mut full = full_log(in t);
-    let choice = sm_range(inout rng, 0, 9);
-    if choice == 0 {
+    let choice = sm_range(inout rng, 0, LAST_DRAW);
+    if choice == DRAW_NEW_TERM {
         t.term = t.term +% 1;
-        t.voted_for = if sm_chance(inout rng, 500) {
+        t.voted_for = if sm_chance(inout rng, HALF_PER_MILLE) {
             random_vote(inout rng)
         } else {
             Option::None
         };
-    } else if choice == 1 && !has_vote(t.voted_for) {
+    } else if choice == DRAW_VOTE && !has_vote(t.voted_for) {
         t.voted_for = random_vote(inout rng);
-    } else if (choice == 2 || choice == 3) && full.len() > t.snapshot_index {
+    } else if (choice == DRAW_REPLACE_SUFFIX || choice == DRAW_REPLACE_SUFFIX_AGAIN)
+        && full.len() > t.snapshot_index
+    {
         // A follower's conflicting suffix, replaced by a new leader's.
         let keep = sm_range(inout rng, t.snapshot_index, full.len());
         full.truncate(keep);
@@ -66,19 +79,19 @@ pub fn mutate(inout rng: u64, in s: PersistentState) -> PersistentState {
         let added = sm_range(inout rng, 0, 4);
         push_entries(inout full, t.term, added, inout rng);
         t.log = copy_range(in full.as_slice(), t.snapshot_index, full.len());
-    } else if choice == 4 && full.len() > t.snapshot_index +% 2 {
+    } else if choice == DRAW_COMPACT && full.len() > t.snapshot_index +% 2 {
         // Compaction of a committed prefix.
         let at = sm_range(inout rng, t.snapshot_index +% 1, full.len());
         t.snapshot_index = at;
         t.snapshot_term = entry_at(in full.as_slice(), at -% 1).term;
         t.snapshot_image = copy_range(in full.as_slice(), 0, at);
         t.log = copy_range(in full.as_slice(), at, full.len());
-    } else if choice == 5 {
+    } else if choice == DRAW_INSTALL {
         // InstallSnapshot from a leader past our snapshot. Log Matching
         // holds: either the image agrees with our log up to its point (we keep
         // the rest), or it ends in a newer leader's term (we keep nothing).
         let snap = t.snapshot_index;
-        if full.len() > snap +% 1 && sm_chance(inout rng, 500) {
+        if full.len() > snap +% 1 && sm_chance(inout rng, HALF_PER_MILLE) {
             let at = sm_range(inout rng, snap +% 1, full.len());
             t.snapshot_index = at;
             t.snapshot_term = entry_at(in full.as_slice(), at -% 1).term;
