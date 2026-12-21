@@ -4074,6 +4074,9 @@ const UNARY_WORDS: u64 = 2;
 const TRY_BYTE_LABEL: Str = "Str(TryByteAt)";
 const LITERAL_WORDS: u64 = 3;
 
+const READ_WORDS: u64 = 4;
+const READ_PROJECTIONS: u64 = 3;
+const READ_PASS: u64 = 2;
 const BINARY_WORDS: u64 = 3;
 const BINARY_RIGHT: u64 = 2;
 
@@ -4118,18 +4121,19 @@ fn literal_result(in lw: Lw, lhs: InstRow, rhs: InstRow, c: u8) -> bool {
         || (c == C_GE && order >= 0)
 }
 
-// Only fold a direct borrow of a decoded literal in this block. An
-// indexed read may have a constant offset and its u64 suffix.
+// Only lower a direct borrow of a decoded literal in this block. The
+// offset may be a constant with a u64 suffix or a whole local read.
 // Leave the literal without a slot so any other use still fails closed.
 fn literal_read(in lw: Lw, literal: InstRow, next: u64, end: u64) -> Option[u64] {
     if !string_literal(in lw, literal) || next >= end {
         return Option::None;
     }
     let operand = lw.p.inst(next);
-    let indexed = operand.op == Op::Const;
+    let local = operand.op == Op::Read;
+    let indexed = operand.op == Op::Const || local;
     let mut at = if indexed { inc(next) } else { next };
     let mut offset_value = w(operand.dest);
-    if indexed && at < end {
+    if indexed && !local && at < end {
         let suffix = lw.p.inst(at);
         if suffix.op == Op::Unary
             && suffix.n == UNARY_WORDS
@@ -4162,11 +4166,23 @@ fn literal_read(in lw: Lw, literal: InstRow, next: u64, end: u64) -> Option[u64]
     }
     if indexed {
         let second = add(first, ARGUMENT_WORDS);
-        if operand.n != LITERAL_WORDS
-            || lw.op(operand.a) != Lit::Int
-            || lw.c.types.name(operand.ty) != lw.sy.u64_
+        let root = lw.op(add(second, ARGUMENT_ROOT));
+        if local {
+            if operand.n != READ_WORDS
+                || lw.op(add(operand.a, READ_PROJECTIONS)) != 0
+                || lw.op(second) != widen_u64(TyPass::Sink)
+                || lw.op(add(operand.a, READ_PASS)) != widen_u64(TyPass::Sink)
+                || lw.p.path(lw.op(inc(operand.a))).n != 0
+                || root != inc(lw.op(operand.a))
+                || lw.p.path(lw.op(add(second, ARGUMENT_PATH))).n != 0
+            {
+                return Option::None;
+            }
+        } else if operand.n != LITERAL_WORDS || lw.op(operand.a) != Lit::Int || root != 0 {
+            return Option::None;
+        }
+        if lw.c.types.name(operand.ty) != lw.sy.u64_
             || lw.op(add(second, ARGUMENT_VALUE)) != offset_value
-            || lw.op(add(second, ARGUMENT_ROOT)) != 0
             || !lw.c.names.spells(row.label, in TRY_BYTE_LABEL.as_bytes())
         {
             return Option::None;
@@ -4179,6 +4195,19 @@ fn literal_read(in lw: Lw, literal: InstRow, next: u64, end: u64) -> Option[u64]
     Option::Some(at)
 }
 
+fn byte_option_tag(inout lw: Lw, in fl: Fl, read: InstRow, words: u64, ctor: u32) -> u64
+    eff [Fail[VErr]] {
+    let mut tag = NONE;
+    let mut layout = take_vector[LField](inout lw.layout_work);
+    if words != SCALAR_OPTION_WORDS
+        || !variant_layout(inout lw, read.ty, ctor, fl.f.name, inout tag, inout layout)
+    {
+        Fail::raise(err(E_INVALID, tx("invalid try_byte_at result")));
+    }
+    return_vector(inout lw.layout_work, sink layout);
+    tag
+}
+
 fn emit_literal_read(inout lw: Lw, inout fl: Fl, literal: InstRow, next: u64, at: u64)
     eff [Fail[VErr]] {
     let text = n32(lw.op(inc(literal.a)));
@@ -4189,8 +4218,32 @@ fn emit_literal_read(inout lw: Lw, inout fl: Fl, literal: InstRow, next: u64, at
         push(inout fl, lir(LIR_CONST, 0, 0, dst, len, 0));
         return;
     }
+    let index = lw.p.inst(next);
+    if index.op == Op::Read {
+        // Use the same bounded row emitter and equality tests as tuple
+        // indexing. The fallthrough returns None, including for u64::MAX.
+        let (slot, _) = value(in lw, in fl, w(index.dest));
+        let sy = lw.sy;
+        let some = byte_option_tag(inout lw, in fl, read, result.n, sy.some);
+        let none = byte_option_tag(inout lw, in fl, read, result.n, sy.none);
+        let tmp = compare_scratch(in lw, inout fl);
+        let done = fresh(inout fl);
+        for i in 0..len {
+            let miss = fresh(inout fl);
+            status_is(inout fl, slot, i, tmp, miss);
+            let byte = widen_u64(lw.c.names.byte(text, i));
+            push(inout fl, lir(LIR_CONST, 0, 0, dst, some, 0));
+            push(inout fl, lir(LIR_CONST, 0, 0, inc(dst), byte, 0));
+            push(inout fl, lir(LIR_JUMP, 0, 0, done, 0, 0));
+            push(inout fl, lir(LIR_LABEL, 0, 0, miss, 0, 0));
+        }
+        push(inout fl, lir(LIR_CONST, 0, 0, dst, none, 0));
+        push(inout fl, lir(LIR_CONST, 0, 0, inc(dst), 0, 0));
+        push(inout fl, lir(LIR_LABEL, 0, 0, done, 0, 0));
+        return;
+    }
     // The ordinary constant instruction still checks the offset's range.
-    let offset = lw.op(inc(lw.p.inst(next).a));
+    let offset = lw.op(inc(index.a));
     if at != inc(next) {
         // A u64 suffix is an identity here. Preserve its result slot.
         let (suffix_dst, _) = value(in lw, in fl, w(lw.p.inst(inc(next)).dest));
@@ -4198,14 +4251,7 @@ fn emit_literal_read(inout lw: Lw, inout fl: Fl, literal: InstRow, next: u64, at
     }
     let inside = offset < len;
     let ctor = if inside { lw.sy.some } else { lw.sy.none };
-    let mut tag = NONE;
-    let mut layout = take_vector[LField](inout lw.layout_work);
-    if result.n != SCALAR_OPTION_WORDS
-        || !variant_layout(inout lw, read.ty, ctor, fl.f.name, inout tag, inout layout)
-    {
-        Fail::raise(err(E_INVALID, tx("invalid try_byte_at result")));
-    }
-    return_vector(inout lw.layout_work, sink layout);
+    let tag = byte_option_tag(inout lw, in fl, read, result.n, ctor);
     let byte = if inside {
         widen_u64(lw.c.names.byte(text, offset))
     } else {
