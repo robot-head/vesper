@@ -32,6 +32,8 @@ const LF_LANES: usize = 29;
 const DRIVE_LANES: usize = 6;
 /// Lanes of a link pose: origin, then the rotation by rows.
 const POSE_LANES: usize = 12;
+const POSE_ORIGIN_OFFSET: usize = 0;
+const POSE_ROT_OFFSET: usize = VECTOR_LANES;
 const VECTOR_LANES: usize = 3;
 const ENERGY_LANES: usize = 2;
 const DIGEST_BYTES: usize = 32;
@@ -436,10 +438,12 @@ impl Articulation {
             .0
             .iter()
             .map(|c| {
-                (
-                    [c[0], c[1], c[2]],
-                    [[c[3], c[4], c[5]], [c[6], c[7], c[8]], [c[9], c[10], c[11]]],
-                )
+                let origin: V = std::array::from_fn(|j| c[POSE_ORIGIN_OFFSET + j]);
+                let rot: M3 = std::array::from_fn(|row| {
+                    let base = POSE_ROT_OFFSET + row * VECTOR_LANES;
+                    std::array::from_fn(|col| c[base + col])
+                });
+                (origin, rot)
             })
             .collect()
     }
