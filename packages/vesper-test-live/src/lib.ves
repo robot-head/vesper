@@ -7,7 +7,7 @@
 // `json_*` predicates test it. `check` reports a failed check on standard error and passes the
 // verdict on, so a test is a chain of `&&`.
 use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, read, write, write_stderr};
+use @vesper-std/fs::{IoError, create_dir_all, read, write, write_stderr};
 use @vesper-test/blackbox::{
     BlackBoxProc,
     Captured,
@@ -66,6 +66,9 @@ const BUILD_UI_VALUE: Str = "simple";
 const NO_TEST_CACHE_VARIABLE: Str = "VESPER_NO_TEST_CACHE";
 const NO_TEST_CACHE_VALUE: Str = "1";
 const PATH_VARIABLE: Str = "PATH";
+const TOOL_DIRECTORY: Str = "/bin";
+const TOOL_PACKAGE: Str = "/packages/vesper-tool-";
+const TOOL_PREFIX: Str = "/vesper-";
 const HOME_VARIABLE: Str = "HOME";
 const HOME_ASSIGNMENT: Str = "HOME=";
 const MISSING: u64 = 18446744073709551615;
@@ -106,6 +109,53 @@ pub fn number_text(n: u64) -> String {
         ordered.push(byte(in digits.as_slice(), digits.len() -% 1 -% k));
     }
     String::from_utf8(in ordered.as_slice()).unwrap_or(String::new())
+}
+
+// What the run printed on standard output and then on standard error.
+pub fn printed_text(in output: Captured) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in output.stdout_bytes.as_slice());
+    text.extend(in output.stderr_bytes.as_slice());
+    text
+}
+
+// How many times `needle` occurs in `data`, without overlapping.
+pub fn count_in(in data: Slice[u8], in needle: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    while i < data.len() {
+        if starts_with_at(in data, i, in needle) {
+            count = count +% 1;
+            i = i +% needle.len();
+        } else {
+            i = i +% 1;
+        }
+    }
+    count
+}
+
+// The rest of the line after the first (or, with `last`, the last) occurrence of `marker` in
+// `data`, without the line end; empty when there is none.
+pub fn after_marker(in data: Slice[u8], in marker: Str, last: bool) -> String {
+    let needle = marker.as_bytes();
+    let mut found = MISSING;
+    for i in 0..data.len() {
+        if starts_with_at(in data, i, in needle) && (last || found == MISSING) {
+            found = i;
+        }
+    }
+    if found == MISSING {
+        return String::new();
+    }
+    let start = found +% needle.len();
+    let mut end = start;
+    while end < data.len()
+        && byte(in data, end) != LINE_FEED
+        && byte(in data, end) != CARRIAGE_RETURN
+    {
+        end = end +% 1;
+    }
+    String::from_utf8(in data[start..end]).unwrap_or(String::new())
 }
 
 // Says on standard error what a failed check was; passes `ok` on.
@@ -180,7 +230,15 @@ fn command(in compiler: Str, in dir: Str, in words: Str, in env: Str) -> Option[
     let mut good = set_env(inout spec, in BUILD_UI_VARIABLE, in BUILD_UI_VALUE) == Result::Ok(());
     good = good
         && set_env(inout spec, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE) == Result::Ok(());
-    good = good && pass_variable(inout spec, in PATH_VARIABLE);
+    // The tools built into `dir/bin` come first on PATH, so `vesper <tool>` finds them.
+    let mut search = String::new();
+    search.push_str(in dir);
+    search.push_str(in TOOL_DIRECTORY);
+    if let Option::Some(inherited) = var(in PATH_VARIABLE) {
+        search.push_str(in ":");
+        search.push_str(in inherited.as_str());
+    }
+    good = good && set_env(inout spec, in PATH_VARIABLE, in search.as_str()) == Result::Ok(());
     if !contains(in env.as_bytes(), in HOME_ASSIGNMENT.as_bytes()) {
         good = good && set_env(inout spec, in HOME_VARIABLE, in dir) == Result::Ok(());
     }
@@ -246,6 +304,38 @@ pub fn start_words(
     match start_piped(sink spec) {
         Result::Ok(proc) => Option::Some(proc),
         Result::Err(_) => Option::None,
+    }
+}
+
+// Builds the tool `name` (`bench`, `fuzz`) of the repository `repo` into `dir`, where `vesper <tool>`
+// finds it for the runs of the compiler in `dir`.
+pub fn build_tool(in compiler: Str, in repo: Str, in dir: Str, in name: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut tools = String::new();
+    tools.push_str(in dir);
+    tools.push_str(in TOOL_DIRECTORY);
+    let mut words = String::new();
+    words.push_str(in "build ");
+    words.push_str(in repo);
+    words.push_str(in TOOL_PACKAGE);
+    words.push_str(in name);
+    words.push_str(in " -o ");
+    words.push_str(in tools.as_str());
+    words.push_str(in TOOL_PREFIX);
+    words.push_str(in name);
+    let made = handle Fail[IoError] in {
+        create_dir_all(in tools.as_str());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !made {
+        return false;
+    }
+    match run_words(in compiler, in dir, in words.as_str(), in "", in "".as_bytes()) {
+        Option::Some(output) => succeeded(in output),
+        Option::None => false,
     }
 }
 

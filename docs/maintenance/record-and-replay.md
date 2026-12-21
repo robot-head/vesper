@@ -370,7 +370,11 @@ directory with arguments and environment words, `printed` reads the JSON it prin
 positions separated by `.`). A measured value is checked for being present and positive, not for
 its value; a test that depends on the host takes either branch the host allows. The package has
 a marker file `data/<name>.live` so `aspect acceptance test-goldens` runs it like a replay.
-`tests/cli/bench-live` checks `vesper bench` and its code lens this way.
+`build_tool` builds a tool of the repository (`bench`, `fuzz`) into the scratch directory, which
+the runs put first on `PATH`, so `vesper <tool>` works without a tool beside the compiler under
+test. `tests/cli/bench-live` checks `vesper bench` and its code lens this way, and
+`tests/cli/sim-fibers-live` checks `vesper test --sim` and the `vesper fuzz --mpk` shadow, which
+needs protection-key hardware and otherwise must say so.
 
 ### Fixture directories
 
