@@ -92,4 +92,10 @@ const EDITS: &[(&str, &str, &str)] = &[
         "do_paired_sample_new(a, b, cmul(operations, WINDOWS_PER_ARM))",
         "do_paired_sample_new(a, b, cmul(operations, 3))",
     ),
+    // causal.rs: every predicted speedup is 100% too high.
+    (
+        "causal",
+        "let mut result = w_sub(w_u64(BP_SCALE), q);",
+        "let mut result = w_sub(w_u64(20000), q);",
+    ),
 ];
