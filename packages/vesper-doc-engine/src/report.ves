@@ -76,13 +76,13 @@ use self::codex::codex_page;
 use self::context::Job;
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::effects::{
+    declared_op,
     effect_decl,
     effect_decl_id,
     effect_decl_name,
     find_effect,
     is_effect_item,
     op_count,
-    op_id,
     sorted_effect_decls,
 };
 use self::emit::{
@@ -149,11 +149,10 @@ use self::walk::{
 // Function counts share the lexical preflight budget. Keep the report's
 // separate limit on the byte length of each name.
 const MAX_NAME_BYTES: u64 = 32;
-// How many effects a row names, effect declarations a module holds and
-// operations one effect declares.
+// Row and declaration limits. Operation signatures consume the same
+// function-token budget as ordinary functions.
 const MAX_ROW_EFFECTS: u64 = 4;
 const MAX_EFFECT_DECLS: u64 = 8;
-const MAX_EFFECT_OPS: u64 = 8;
 // The separator of an effect and its operation in a call path.
 const PATH_SEPARATOR: Str = "::";
 // `Limits::default().max_output_bytes`.
@@ -842,7 +841,7 @@ fn plain_function(in a: Ast, id: u32, op: bool, receiver: u32, search: bool) -> 
 // parameters and plain operations.
 fn plain_effect(in a: Ast, id: u32) -> bool {
     let e = effect_decl(in a, id);
-    if list_len(in a, e.generics) > MAX_GENERICS || op_count(in a, id) > MAX_EFFECT_OPS {
+    if list_len(in a, e.generics) > MAX_GENERICS || op_count(in a, id) > MAX_FUNCTIONS {
         return false;
     }
     let name = effect_decl_name(in a, id);
@@ -850,7 +849,7 @@ fn plain_effect(in a: Ast, id: u32) -> bool {
         return false;
     }
     for k in 0..op_count(in a, id) {
-        if !plain_function(in a, op_id(in a, id, k), true, none(), false) {
+        if !plain_function(in a, declared_op(in a, id, k), true, none(), false) {
             return false;
         }
     }
@@ -861,7 +860,7 @@ fn plain_effect(in a: Ast, id: u32) -> bool {
 fn effect_nodes(in a: Ast, id: u32) -> u64 {
     let mut count: u64 = 0;
     for k in 0..op_count(in a, id) {
-        count = count +% signature_nodes(in a, op_id(in a, id, k), none());
+        count = count +% signature_nodes(in a, declared_op(in a, id, k), none());
     }
     count
 }
@@ -879,18 +878,18 @@ fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search
     let n = a.m_items.len();
     let mut nodes: u64 = 0;
     let mut functions: u64 = 0;
-    let mut types: u64 = 0;
+    let mut concrete: u64 = 0;
+    let mut generic: u64 = 0;
     let mut effects: u64 = 0;
     for i in 0..n {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT {
-            types = types +% 1;
+            let decl = adt_node(in a, item.node);
             if search {
                 // The layout renderer needs concrete word sizes. Search
                 // needs only the modes of instantiated fields. Restrict
                 // field types to bounded trees without local ADT edges
                 // so the mode walk cannot expand an unbounded graph.
-                let decl = adt_node(in a, item.node);
                 if decl.wire || decl.tiled || list_len(in a, decl.generics) > MAX_GENERICS {
                     return false;
                 }
@@ -906,8 +905,17 @@ fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search
                         }
                     }
                 }
-            } else if types > max_types() || !plain_adt(in a, item.node) {
-                return false;
+            } else {
+                // Generic declarations have no layout until instantiated.
+                // Bound their metadata separately from concrete diagrams.
+                if list_len(in a, decl.generics) == 0 {
+                    concrete = concrete +% 1;
+                } else {
+                    generic = generic +% 1;
+                }
+                if concrete > max_types() || generic > max_types() || !plain_adt(in a, item.node) {
+                    return false;
+                }
             }
             continue;
         }
@@ -1007,7 +1015,7 @@ fn name_clash(in a: Ast) -> bool {
         set_add(inout seen, in name.as_bytes());
         let mut ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for k in 0..op_count(in a, id) {
-            let op = name_text(in a, fn_node(in a, op_id(in a, id, k)).name);
+            let op = name_text(in a, fn_node(in a, declared_op(in a, id, k)).name);
             if set_has(in ops.as_slice(), in op.as_bytes()) {
                 return true;
             }
@@ -1023,6 +1031,44 @@ fn fn_name(in a: Ast, id: u32) -> String {
 }
 
 const REAP_PREFIX: Str = "$reap$";
+
+fn insert_function(in a: Ast, inout order: ChunkSeq[u32], id: u32, in name: Slice[u8]) {
+    let mut at = order.len();
+    loop {
+        if at == 0 {
+            break;
+        }
+        let before = fn_name(in a, order.try_get(at -% 1).unwrap_or(none()));
+        if !bytes_less(in name, in before.as_bytes()) {
+            break;
+        }
+        at = at -% 1;
+    }
+    order.push(id);
+    // Shift the tail one place up, then drop the node in at `at`.
+    let mut k = order.len() -% 1;
+    loop {
+        if k <= at {
+            break;
+        }
+        let prev = order.try_get(k -% 1).unwrap_or(none());
+        let _ = order.try_set(k, prev);
+        k = k -% 1;
+    }
+    let _ = order.try_set(at, id);
+}
+
+// Compute the name order once per effect. Validation and lookup can
+// traverse the original declaration order without ranking operations.
+fn sorted_operations(in a: Ast, id: u32) -> ChunkSeq[u32] {
+    let mut operations = ChunkSeq::new[u32]();
+    for k in 0..op_count(in a, id) {
+        let op = declared_op(in a, id, k);
+        let op_name = fn_name(in a, op);
+        insert_function(in a, inout operations, op, in op_name.as_bytes());
+    }
+    operations
+}
 
 // The function nodes in name order (the `BTreeMap` of the checked world).
 fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
@@ -1040,29 +1086,7 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
         {
             continue;
         }
-        let mut at = order.len();
-        loop {
-            if at == 0 {
-                break;
-            }
-            let before = fn_name(in a, order.try_get(at -% 1).unwrap_or(none()));
-            if !bytes_less(in name.as_bytes(), in before.as_bytes()) {
-                break;
-            }
-            at = at -% 1;
-        }
-        order.push(item.node);
-        // Shift the tail one place up, then drop the node in at `at`.
-        let mut k = order.len() -% 1;
-        loop {
-            if k <= at {
-                break;
-            }
-            let prev = order.try_get(k -% 1).unwrap_or(none());
-            let _ = order.try_set(k, prev);
-            k = k -% 1;
-        }
-        let _ = order.try_set(at, item.node);
+        insert_function(in a, inout order, item.node, in name.as_bytes());
     }
     order
 }
@@ -1478,7 +1502,7 @@ fn op_function(in a: Ast, in name: Slice[u8]) -> u32 {
     let mut op: ChunkSeq[u8] = ChunkSeq::new[u8]();
     extend_range(inout op, in name, at +% PATH_SEPARATOR.len(), name.len());
     for k in 0..op_count(in a, decl) {
-        let id = op_id(in a, decl, k);
+        let id = declared_op(in a, decl, k);
         let f = fn_node(in a, id);
         let fname = name_text(in a, f.name);
         if bytes_equal(in fname.as_bytes(), in op.as_slice()) {
@@ -2218,7 +2242,11 @@ fn target_order(
         let id = effects.try_get(i).unwrap_or(none());
         insert_target(inout all, in a, make_target(TARGET_EFFECT, 0, id));
         for k in 0..op_count(in a, id) {
-            insert_target(inout all, in a, make_target(TARGET_OPERATION, id, op_id(in a, id, k)));
+            insert_target(
+                inout all,
+                in a,
+                make_target(TARGET_OPERATION, id, declared_op(in a, id, k)),
+            );
         }
     }
     for i in 0..a.m_items.len() {
@@ -2425,7 +2453,8 @@ fn put_effect_docs(
         put(inout o, in "],\"linear\":");
         put_bool(inout o, e.linear);
         put(inout o, in ",\"operations\":[");
-        for k in 0..op_count(in a, id) {
+        let operations = sorted_operations(in a, id);
+        for k in 0..operations.len() {
             if k != 0 {
                 o.push(JSON_COMMA);
             }
@@ -2436,7 +2465,7 @@ fn put_effect_docs(
                 in a,
                 in source,
                 in t,
-                op_id(in a, id, k),
+                operations.try_get(k).unwrap_or(none()),
                 none(),
             );
         }
