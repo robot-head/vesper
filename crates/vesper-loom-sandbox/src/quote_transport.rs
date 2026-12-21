@@ -1430,6 +1430,10 @@ mod port_differential {
     fn abba_ratio(port: impl Fn(), rust: impl Fn()) -> (f64, f64, f64) {
         const ROUNDS: usize = 40;
         const ITERS: usize = 500;
+        /// Reported interval bounds, in thousandths of the sorted ratios.
+        const PERCENTILE_LOW: usize = 25;
+        const PERCENTILE_HIGH: usize = 975;
+        const PERCENTILE_SCALE: usize = 1000;
         let time = |f: &dyn Fn()| {
             let t = Instant::now();
             for _ in 0..ITERS {
@@ -1450,8 +1454,8 @@ mod port_differential {
         let n = ratios.len();
         (
             ratios[n / 2],
-            ratios[(n * 25) / 1000],
-            ratios[(n * 975) / 1000],
+            ratios[(n * PERCENTILE_LOW) / PERCENTILE_SCALE],
+            ratios[(n * PERCENTILE_HIGH) / PERCENTILE_SCALE],
         )
     }
 
