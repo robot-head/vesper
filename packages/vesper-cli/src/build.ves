@@ -1683,6 +1683,55 @@ fn package_subsystem(in root: Slice[u8]) -> Result[u8, ChunkSeq[u8]] eff [Ffi[St
     }
 }
 
+// Verified codegen supplies one complete COFF object and no package link plan.
+// Append the suffix so even an output ending in .obj is distinct. Only
+// remove a file we created, including when the linker raises an I/O error.
+pub fn link_verified_windows(
+    in o: Options,
+    in root: Slice[u8],
+    package: bool,
+    in path: Slice[u8],
+    in bytes: Slice[u8],
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let subsystem = if package {
+        match package_subsystem(in root) {
+            Result::Ok(chosen) => chosen,
+            Result::Err(message) => return error(in message.as_slice()),
+        }
+    } else {
+        WindowsSubsystem::Console
+    };
+    let mut object = ChunkSeq::new[u8]();
+    object.extend(in path);
+    object.extend(in ".vesper.obj".as_bytes());
+    if !bridge_file(in object.as_slice(), in bytes) {
+        let mut message = str_bytes(in "cannot create verified object: ");
+        message.extend(in object.as_slice());
+        return error(in message.as_slice());
+    }
+    let linker = value(in o, slot_linker());
+    let host = os_name();
+    let (linked, failed_io, kind, os) = handle Fail[IoError] in {
+        link_windows(
+            in linker.as_slice(),
+            in object.as_slice(),
+            in path,
+            in "".as_bytes(),
+            in o,
+            eq(in host.as_bytes(), in OS_WINDOWS),
+            subsystem,
+        )
+    } with {
+        return status => (status, false, 0u32, 0u32),
+        raise(e, _) => (EXIT_FAILED, true, e.kind, e.os),
+    };
+    remove_quietly(in object.as_slice());
+    if failed_io {
+        Fail::raise(IoError { kind, os });
+    }
+    linked
+}
+
 // The Windows link of the one object: the MSVC-style link of
 // `object` into `path`. 0, or the failed command's status once its error
 // is printed.
@@ -2051,7 +2100,7 @@ fn build_package(in o: Options, inout ui: BuildUi) -> u64
             return unreadable;
         }
         // A readable source file never gets here from `main`: it is
-        // `is_single_file_build`, which the front checks before
+        // `is_front_build`, which the front checks before
         // `build_single` builds it.
         return not_yet_str(in NOT_YET_FILE);
     }
@@ -2066,11 +2115,9 @@ fn build_package(in o: Options, inout ui: BuildUi) -> u64
     )
 }
 
-// Whether `args` are a `vesper build` of one readable source file (not a
-// package, not `--lib`), which the compile commands' front checks before
-// `build_single` builds it. Anything else, errors and help included, is
-// `run_build`'s.
-pub fn is_single_file_build(in args: Args) -> bool eff [Ffi[StdFs]] {
+// A verified package needs the checked session's merged module just as
+// a single-file build needs its checked source.
+pub fn is_front_build(in args: Args) -> bool eff [Ffi[StdFs]] {
     let parsed = parse(in args);
     if parsed.status != parsed_ok() {
         return false;
@@ -2080,7 +2127,10 @@ pub fn is_single_file_build(in args: Args) -> bool eff [Ffi[StdFs]] {
         return false;
     }
     let input = value(in o, slot_input());
-    !is_package(in input.as_slice()) && is_file_path(in input.as_slice())
+    if is_package(in input.as_slice()) {
+        return !lib_mode(in o) && has(in o, slot_codegen());
+    }
+    is_file_path(in input.as_slice())
 }
 
 // `vesper build` of the checked source file `source`, as the package of that

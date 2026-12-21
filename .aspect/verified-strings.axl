@@ -1,0 +1,108 @@
+"""Check literal string lengths, indexed reads, comparisons and dynamic string refusal on Linux."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_FIXTURES = "tests/fixtures/verified_strings"
+_TARGET = "x86_64-unknown-linux-gnu"
+_CROSS = [
+    ("aarch64-unknown-linux-gnu", "QEMU_AARCH64"),
+    ("riscv64gc-unknown-linux-gnu", "QEMU_RISCV64"),
+]
+_EXPECTED = 42
+_REFUSAL = "verified codegen: unsupported String"
+
+# Each pair is ordered by decoded bytes. Exercise all three outcomes for
+# every operator, including equal spellings with different escape forms.
+def _comparisons():
+    pairs = [
+        ('""', '"a"'),
+        ('"a"', '"a\\x00"'),
+        ('"a\\x00b"', '"a\\x00c"'),
+        ('"z"', '"é"'),
+    ]
+    lines = ["pub fn main() -> u64 {"]
+    for op in ["==", "!=", "<", "<=", ">", ">="]:
+        checks = [('"*"', '"\\x2a"', op in ["==", "<=", ">="])]
+        for left, right in pairs:
+            checks.append((left, right, op in ["!=", "<", "<="]))
+            checks.append((right, left, op in ["!=", ">", ">="]))
+        for left, right, expected in checks:
+            expr = "%s %s %s" % (left, op, right)
+            mismatch = "!(%s)" % expr if expected else expr
+            lines.append("    if %s { return 0; }" % mismatch)
+    return "\n".join(lines + ["    %d" % _EXPECTED, "}", ""])
+
+def _source(ctx, root, case):
+    if case == "comparisons":
+        return _comparisons()
+    if case == "local":
+        return """fn byte_at(offset: u64) -> u8 {
+    "é\\x00*".try_byte_at(offset).unwrap_or(255)
+}
+
+fn empty(offset: u64) -> bool {
+    "".try_byte_at(offset).is_none()
+}
+
+pub fn main() -> u64 {
+    if byte_at(0) != 195 || byte_at(1) != 169 || byte_at(2) != 0
+        || byte_at(3) != 42 || byte_at(4) != 255
+        || byte_at(18446744073709551615) != 255 || !empty(0) {
+        return 0;
+    }
+    42
+}
+"""
+    if case == "borrowed":
+        return """fn same(in text: Str) -> bool { text == "abc" }
+pub fn main() -> u64 { if same(in "abc") { 42 } else { 0 } }
+"""
+    return ctx.std.fs.read_to_string(root + "/" + _FIXTURES + "/" + case + ".ves")
+
+def _strings(ctx):
+    if len(ctx.args.tool_args) != 1:
+        fail("Pass a native CLI or a precompiled Stage 2 CLI component")
+    root = ctx.std.env.current_dir()
+    cli = root_path(root, ctx.args.tool_args[0])
+    for case in ["length", "offsets", "local", "comparisons", "borrowed", "bytes"]:
+        work = scratch_dir(ctx, "verified-" + case + "-")
+        source = case + ".ves"
+        ctx.std.fs.write(work + "/" + source, _source(ctx, root, case))
+        runner = cli
+        prefix = []
+        if cli.endswith(".cwasm"):
+            runner = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+            prefix = ["run", "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", cli]
+        for mode, flags in [("optimized", []), ("unoptimized", ["--no-opt"])]:
+            result = capture(ctx, runner, prefix + ["run", source] + flags, work)
+            if result.strip() != str(_EXPECTED):
+                fail("%s %s evaluator result: %s" % (case, mode, result))
+            targets = [(_TARGET, None)]
+            for triple, variable in _CROSS:
+                emulator = ctx.std.env.var(variable)
+                if emulator:
+                    targets.append((triple, emulator))
+            for triple, emulator in targets:
+                name = mode + "-" + triple
+                output = work + "/" + name
+                argv = prefix + ["build", "--target", triple, "--codegen", "verified", source, "-o", name] + flags
+                if case in ["bytes", "borrowed"]:
+                    child = command(ctx, runner, argv, work)
+                    refused = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+                    if refused.status.code != 1 or _REFUSAL not in refused.stderr or ctx.std.fs.exists(output):
+                        fail("Unexpected %s result for %s: %s" % (case, name, refused.stderr))
+                    continue
+                check(ctx, runner, argv, work)
+                check(ctx, "chmod", ["+x", output], work)
+                program = command(ctx, emulator, [output], work) if emulator else command(ctx, output, [], work)
+                if program.status().code != _EXPECTED:
+                    fail(name + " verified string result disagrees with evaluator")
+    return 0
+
+test_verified_strings = task(
+    kind = "test-verified-strings",
+    group = ["ci"],
+    summary = "Compare literal byte lengths, indexed reads and comparisons with the evaluator and check dynamic string refusal",
+    implementation = _strings,
+    args = {"tool_args": args.trailing_var_args(description = "Native CLI or precompiled component")},
+)

@@ -1,4 +1,6 @@
+use @vesper/ast::contracts::has_contracts;
 use @vesper/ast::hir_json::module_json_words;
+use @vesper/ast::lower::lower_source;
 // @vesper/driver-front: the front of the compile commands' pass sequence.
 // It reads the
 // arguments, opens the host session, loads the input, parses and checks
@@ -21,6 +23,7 @@ use @vesper/driver::{
     cmd_check,
     cmd_emit,
     cmd_jit,
+    cmd_run,
     exclusive,
     has,
     is,
@@ -31,6 +34,7 @@ use @vesper/driver::{
     parsed_ok,
     record,
     record_format as driver_record_format,
+    slot_codegen,
     slot_entry,
     slot_format,
     slot_input,
@@ -47,6 +51,7 @@ use self::host::{
     dh_close,
     dh_front_begin,
     dh_has_vsys,
+    dh_retry_package_check,
     dh_set_vsys,
     dh_text,
     host_session_new,
@@ -72,7 +77,7 @@ use self::front::{
     cst_token_count,
     expanded_source,
     parse_front,
-    source_needs_wasm_package,
+    source_needs_package_checker,
 };
 use self::interface::interface_json;
 // `vesper emit --emit ir`.
@@ -236,6 +241,47 @@ pub fn load_input(
     load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
 }
 
+// Only check and run can use the source-level checker for ungraded
+// quotients and handler grades outside the native verifier's fragment.
+fn source_contracts_checked(in bytes: Slice[u8]) -> bool {
+    if @vesper/verify-source::boolean_contract::requires_source_proof(in bytes) {
+        return false;
+    }
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut lowered = lower_source(in text.as_str());
+    if lowered.p.t.limited || !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        return false;
+    }
+    if !@vesper/ast::contracts::ungraded_quotient(in lowered.ast)
+        && !(@vesper/ast::resource_grades::source_handler_grades(in lowered.ast)
+            && @vesper/verify-source::boolean_contract::outside_native_fragment(
+                in text.as_str(),
+                DEFAULT_SEARCH_BUDGET,
+            ))
+    {
+        return false;
+    }
+    @vesper/ast::contracts::elaborate(inout lowered.ast).is_none()
+}
+
+// A rejected proof stays rejected. Recover an independent source diagnostic
+// only when the complete file parses and the contract checker has a finding.
+fn rejected_source(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in bytes)?;
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.t.limited
+        || !lowered.p.d.code.is_empty()
+        || lowered.desync != 0
+        || !has_contracts(in lowered.ast)
+    {
+        return Option::None;
+    }
+    @vesper/check-diagnostics::rejected_contract_detail(in text.as_str(), in lowered.ast)
+}
+
 fn load_with_proofs(
     inout s: HostSession,
     in o: Options,
@@ -296,7 +342,16 @@ fn load_with_proofs(
                 source.truncate(0);
                 source.extend(in text.as_bytes());
             },
-            Preparation::RejectedContract => return error(in VERIFICATION_FAILED.as_bytes()),
+            Preparation::RejectedContract => {
+                if let Option::Some(message) = rejected_source(in source.as_slice()) {
+                    return error(in message.as_slice());
+                }
+                if !(o.command == cmd_check() || o.command == cmd_run())
+                    || !source_contracts_checked(in source.as_slice())
+                {
+                    return error(in VERIFICATION_FAILED.as_bytes());
+                }
+            },
             Preparation::OrdinarySource => {},
         }
         // `fs::read_to_string` of the file, which the driver has read: its
@@ -541,6 +596,7 @@ pub enum Opened {
 // the check with the source and whether the driver holds its parse.
 pub enum FrontEnd {
     FrontDone(i64),
+    FrontPackageCheck(i64),
     FrontBpf(ChunkSeq[u8]),
     FrontLib(bool),
     FrontChecked(ChunkSeq[u8], bool),
@@ -600,6 +656,8 @@ pub fn drive_front_for_package_jit(
 ) -> FrontEnd eff [Ffi[StdFs]] {
     drive_front_with_jit(inout s, in o, diagnostic_dawn, stage2_wasm, inout stats, true)
 }
+
+pub const CODEGEN_VERIFIED: Str = "verified";
 
 fn drive_front_with_jit(
     inout s: HostSession,
@@ -704,15 +762,37 @@ fn drive_front_with_jit(
         if checked_jit || (o.command == cmd_emit() && native_output(in o)) {
             return FrontEnd::FrontChecked(source, held);
         }
-        return FrontEnd::FrontDone(pass(inout s, step_vsys_run()));
+        let result = step(inout s, step_vsys_run());
+        if package_jit && result == fail_code() && dh_retry_package_check(in s) {
+            return FrontEnd::FrontPackageCheck(result);
+        }
+        if is_failure(result) {
+            return FrontEnd::FrontDone(pass_failed(in s, result));
+        }
+        return FrontEnd::FrontDone(0);
     }
     // Stage 2 checks erased streams and nested sequence borrows in the
     // package compiler before emitting the component.
-    let wasm_source = stage2_wasm && held && !lib && !package && c == cmd_build();
-    if wasm_source && source_needs_wasm_package(in source.as_slice()) {
+    let standalone = held && !lib && !package && c == cmd_build();
+    let wasm_source = stage2_wasm && standalone;
+    // A verified stream build runs check_library_front before tagged
+    // lowering. The single-file checker mistakes a borrowed poll for an
+    // escaping dyn parameter. Never defer unrelated verified programs.
+    let verified = standalone && is(in o, slot_codegen(), in CODEGEN_VERIFIED);
+    if (wasm_source || verified)
+        && source_needs_package_checker(in source.as_slice(), wasm_source)
+    {
         return FrontEnd::FrontChecked(source, held);
     }
     let r = check(inout s);
+    if package_jit && r == fail_code() && dh_retry_package_check(in s) {
+        // Package JIT reloads and checks the graph before verifying and evaluating it.
+        // Only retry a checker decline with no pending diagnostics.
+        if c == cmd_jit() {
+            return FrontEnd::FrontChecked(source, held);
+        }
+        return FrontEnd::FrontPackageCheck(r);
+    }
     // For a plain file Stage 2's check_frontend reports a checker decline
     // as fail_code(). The package compiler can resolve more programs,
     // including borrowed generator loops inside handlers. It must check

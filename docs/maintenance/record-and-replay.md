@@ -244,7 +244,7 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 
 ## Command-line replays
 
-Each package under `tests/cli/` holds `data/cli.calls` and a `main` that calls
+Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
 `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
 `@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
 test file only while some of its tests are not
@@ -261,6 +261,19 @@ directory of its own, holding the case's files, whose status, output and written
 answers of the Rust tool. A tool whose rows do not fit one package starts a session in each.
 The rows of `simd` name the x86_64 Linux host and those of `top` mask the digits of the host
 banner, so the tool replays run on x86_64 Linux.
+
+The verified-codegen replay
+checks the RV64 ELF header on every host. On Linux it also runs the binary
+when `qemu-riscv64` or `qemu-riscv64-static` is available on `PATH`.
+On x86-64 Linux it builds and runs the multi-module token runner and the
+tagged-stream fixture with the default optimizations and with `--no-opt`.
+
+Some tests assert a property of the output directly through
+`@vesper-test/blackbox`. For example, `tests/cli/lean-borrows` emits Lean
+for `data/inc.golden` and checks that the receiver read precedes the
+update in the extracted definition. A Rust test file can be removed when
+the Vesper suite covers all of its invocations, outputs and assertions.
+
 `tests/cli/stage2-exe-1` builds each fixture package of `tests/fixtures/stage2_executable` for
 x86_64 Linux with `vesper build` and runs the executable; its rows hold the exit status and output
 that the Rust compiler's executables gave (a Unit `main` leaves its status undefined, so `unit` has
@@ -270,6 +283,7 @@ no run row). It also links the object of `box_fail_exit` with its allocation cou
 and bare-metal triples, `check --json` on a package with thousands of names, `migrate --usage-modes`,
 single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/stage2-exe-3` replays the native corpus on x86_64 Linux: each source is emitted as an object, linked with `tests/fixtures/stage2_executable/entry.c` (which prints the result words of `main`) and run; a source whose Rust object needs the handler runtime is built with `vesper build` and run instead. The recorded object keeps its ELF header and the names `main` and `fmod`; the other symbol names belong to the backend that emitted them. The sources under `tests/fixtures/regions` and `verified_codegen` that need region operations are not recorded.
+`tests/cli/stage2-exe-4` replays the script launcher (`vesper [--aot|--jit] SCRIPT.ves`, `run`, loom fences, dependency and lock forms), `vesper jit` of source files and `vesper resolve --embed` (each run twice, with the rewritten script recorded). The sandbox tier and the standard-import scripts need a host and an environment that a row cannot hold and are not recorded.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
