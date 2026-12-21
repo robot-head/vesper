@@ -180,6 +180,9 @@ exercise the Vesper packages through their generated native bindings.
   `tests/executable/beacon-otap` replays recorded batches and compares each
   decoded record and error. Its `data/differences.sessions` holds damaged
   batches that arrow-rs answers differently, each with the reason.
+* `vesper/export` writes the OTLP trace, metrics and logs requests of a batch
+  held in the `vesper/otap` model, the model the decoder fills.
+  `tests/executable/beacon-otlp` checks each request byte for byte.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
