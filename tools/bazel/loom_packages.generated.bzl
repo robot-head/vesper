@@ -67,6 +67,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-chroma-kit",
     "packages/vesper-chroma-wasm",
     "packages/vesper-chrono-region",
+    "packages/vesper-chrono-region-check",
     "packages/vesper-chrono-tracked",
     "packages/vesper-chrono-tracked-async",
     "packages/vesper-chrono-tracked-async-check",
