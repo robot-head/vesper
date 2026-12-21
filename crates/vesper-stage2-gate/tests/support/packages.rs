@@ -546,7 +546,7 @@ const CHORUS_PROBES: &str = "the durable and replica probes in crates/vesper-cho
 const PRISM_PORTS: &str =
     "the Prism differential ports in vesper-port-harness/tests/support/ports.rs";
 const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
-const WARP_TLS: &str = "the transport dependencies in crates/vesper-warp-tls";
+const WARP_HAND_RUN: &str = "the hand-run suites in tools/warp-oracles";
 const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
 const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
 
@@ -631,23 +631,23 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-tempest-replica",
         "the replica worker package in crates/vesper-tempest",
     ),
-    ("vesper-vault", "the TLS builds in crates/vesper-warp-tls"),
-    ("vesper-warp", "the vesper-warp differential port"),
-    ("vesper-warp-bbr", WARP_TLS),
-    ("vesper-warp-cache", WARP_TLS),
-    ("vesper-warp-crypto", WARP_TLS),
-    ("vesper-warp-retry", WARP_TLS),
+    ("vesper-vault", H3_BUILDS),
+    ("vesper-warp", H3_BUILDS),
+    ("vesper-warp-bbr", H3_BUILDS),
+    ("vesper-warp-cache", WARP_HAND_RUN),
+    ("vesper-warp-crypto", H3_BUILDS),
+    ("vesper-warp-retry", WARP_HAND_RUN),
     ("vesper-warp-streams", "tests/goldens/warp-streams"),
-    ("vesper-warp-tls", WARP_TLS),
-    ("vesper-warp-udp", WARP_TLS),
-    ("vesper-warp-umem", "the vesper-warp-umem port tests"),
+    ("vesper-warp-tls", H3_BUILDS),
+    ("vesper-warp-udp", WARP_LIVE_HOST),
+    ("vesper-warp-umem", WARP_LIVE_HOST),
     ("vesper-warp-umem-xdp", XDP_HOST),
     ("vesper-warp-umem-xdp-live", XDP_HOST),
     (
         "vesper-warp-xdp",
         "the XDP dependency of the Prism H3 probes",
     ),
-    ("vesper-warp-xdp-codec", WARP_TLS),
+    ("vesper-warp-xdp-codec", WARP_LIVE_HOST),
     ("vesper-warp-xdp-redirect", XDP_HOST),
     (
         "vesper-chroma-wasm",
