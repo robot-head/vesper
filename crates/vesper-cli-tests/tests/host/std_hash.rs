@@ -7,8 +7,6 @@ const SUITE: &str = "std-hash";
 pub mod trace;
 use trace::Trace;
 
-#[path = "../support/mod.rs"]
-mod support;
 use std::{
     fs,
     path::PathBuf,
@@ -44,7 +42,11 @@ fn links_executables() -> bool {
             .is_ok_and(|o| o.status.success())
 }
 
-const STD: &str = "packages/vesper-std";
+const HASH_SYS: &str = "../../packages/vesper-std/hash/sys";
+
+fn hash_sys() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(HASH_SYS)
+}
 
 const FNV0: u64 = 14695981039346656037;
 
@@ -162,7 +164,7 @@ fn host_target() -> Option<(&'static str, &'static str)> {
 /// The C that hash-sys's `[package] objects` name for the host (the
 /// wrappers, in manifest order), read from its Loom.toml.
 fn host_c_objects() -> Vec<PathBuf> {
-    let dir = support::repo_root().join(STD).join("hash/sys");
+    let dir = hash_sys();
     let manifest = fs::read_to_string(dir.join("Loom.toml")).unwrap();
     let list = manifest.split("objects = [").nth(1).unwrap();
     let list = &list[..list.find(']').unwrap()];
@@ -311,8 +313,7 @@ fn sys_c_refuses_bad_keys_and_contexts() {
 #[test]
 fn vendored_c_is_the_crate_version() {
     let mut trace = Trace::default();
-    let header =
-        fs::read_to_string(support::repo_root().join(STD).join("hash/sys/c/blake3.h")).unwrap();
+    let header = fs::read_to_string(hash_sys().join("c/blake3.h")).unwrap();
     trace.bytes(header.as_bytes());
     trace.verdict("vendored_c_is_the_crate_version");
 }
