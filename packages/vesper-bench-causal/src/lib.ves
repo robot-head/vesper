@@ -124,7 +124,8 @@ pub fn causal_profiler(sink regions: CausalNames, sink progress: CausalNames) ->
 
 // Every thread of the profiler must have finished.
 pub fn causal_free(sink profiler: CausalProfiler) eff [Ffi[CausalSys]] {
-    shared_free(profiler.shared);
+    let CausalProfiler { shared, regions, progress } = profiler;
+    shared_free(shared);
 }
 
 // The word a new thread is handed; see `causal_thread`.
@@ -233,7 +234,8 @@ pub fn causal_thread(shared: u64) -> CausalThread eff [Ffi[CausalSys]] {
 
 // A thread that outlives an experiment starts the next one caught up, keeping
 // neither credit nor debt. The caller holds the lock.
-fn sync_generation(inout thread: CausalThread) eff [Ffi[CausalSys]] {
+fn sync_generation(inout thread.{generation, local_delay, shared}: CausalThread)
+    eff [Ffi[CausalSys]] {
     let generation = load_word(thread.shared, GENERATION);
     if generation != thread.generation {
         thread.generation = generation;
@@ -348,6 +350,17 @@ fn disarm(shared: u64) eff [Ffi[CausalSys]] {
     unlock(shared);
 }
 
+// The experiments finished, and where the schedule stands after the baseline
+// runs: the region and speedup of the current experiment, its repetition, and
+// whether the next run of the pair selects the region.
+copy struct Cursor {
+    step: u64,
+    region: u64,
+    speedup: u64,
+    repetition: u64,
+    selects: bool,
+}
+
 // The experiments of one profile: `repetitions` baseline runs with no region
 // selected, then `repetitions` pairs per (region, speedup). Each pair is a
 // baseline run and the selected run beside it, so drift in machine load
@@ -358,14 +371,7 @@ pub struct CausalSession {
     speedups: ChunkSeq[u64],
     repetitions: u64,
     regions: u64,
-    step: u64,
-    // Where the schedule stands after the baseline runs: the region and
-    // speedup of the current experiment, its repetition, and whether the next
-    // run of the pair selects the region.
-    region: u64,
-    speedup: u64,
-    repetition: u64,
-    selects: bool,
+    cursor: Cursor,
     started: u64,
     runs: ChunkSeq[ExperimentRun],
 }
@@ -388,11 +394,7 @@ pub fn causal_session(
         speedups: percents,
         repetitions,
         regions: profiler.regions.lens.len(),
-        step: 0,
-        region: 0,
-        speedup: 0,
-        repetition: 0,
-        selects: false,
+        cursor: Cursor { step: 0, region: 0, speedup: 0, repetition: 0, selects: false },
         started: 0,
         runs: ChunkSeq::new[ExperimentRun](),
     }
@@ -404,14 +406,14 @@ fn experiments(in session: CausalSession) -> u64 {
 
 // Arms the next experiment and starts its clock; false when none is left.
 pub fn causal_next(inout session: CausalSession) -> bool eff [Ffi[CausalSys], Ffi[StdProcess]] {
-    if session.step >= experiments(in session) {
+    if session.cursor.step >= experiments(in session) {
         return false;
     }
     let mut selected = NO_REGION;
     let mut percent: u64 = 0;
-    if session.step >= session.repetitions && session.selects {
-        selected = session.region;
-        percent = session.speedups.try_get(session.speedup).unwrap_or(0);
+    if session.cursor.step >= session.repetitions && session.cursor.selects {
+        selected = session.cursor.region;
+        percent = session.speedups.try_get(session.cursor.speedup).unwrap_or(0);
     }
     arm(session.shared, selected, percent);
     session.started = now();
@@ -426,32 +428,35 @@ pub fn causal_finish(inout session: CausalSession)
     let delay = causal_global_delay_nanos(session.shared);
     let progress = locked_word(session.shared, PROGRESS +% session.point);
     disarm(session.shared);
+    let next = following(in session);
     session.runs.push(experiment_run(elapsed, delay, progress));
-    advance(inout session);
+    session.cursor = next;
 }
 
-fn advance(inout session: CausalSession) {
-    let past_baselines = session.step >= session.repetitions;
-    session.step = session.step +% 1;
-    if !past_baselines {
-        return;
+// Where the schedule stands after the current experiment.
+fn following(in session: CausalSession) -> Cursor {
+    let mut next = session.cursor;
+    next.step = next.step +% 1;
+    if session.cursor.step < session.repetitions {
+        return next;
     }
-    if !session.selects {
-        session.selects = true;
-        return;
+    if !next.selects {
+        next.selects = true;
+        return next;
     }
-    session.selects = false;
-    session.repetition = session.repetition +% 1;
-    if session.repetition < session.repetitions {
-        return;
+    next.selects = false;
+    next.repetition = next.repetition +% 1;
+    if next.repetition < session.repetitions {
+        return next;
     }
-    session.repetition = 0;
-    session.speedup = session.speedup +% 1;
-    if session.speedup < session.speedups.len() {
-        return;
+    next.repetition = 0;
+    next.speedup = next.speedup +% 1;
+    if next.speedup < session.speedups.len() {
+        return next;
     }
-    session.speedup = 0;
-    session.region = session.region +% 1;
+    next.speedup = 0;
+    next.region = next.region +% 1;
+    next
 }
 
 // Turns virtual speedup off after a program that failed.
@@ -487,10 +492,22 @@ fn run_at(in session: CausalSession, index: u64) -> ExperimentRun {
         })
 }
 
+// What each selected run of the experiment at `first` predicts against the
+// baseline run before it.
+fn predictions_at(in session: CausalSession, first: u64) -> ChunkSeq[i64] eff [Fail[PortError]] {
+    let mut predictions = ChunkSeq::new[i64]();
+    for repetition in 0..session.repetitions {
+        let paired = run_at(in session, first +% repetition *% 2);
+        let run = run_at(in session, first +% repetition *% 2 +% 1);
+        predictions.push(predicted_bp(paired, run));
+    }
+    predictions
+}
+
 // The report of a session whose experiments have all finished; a session with
 // experiments left is `EmptyEvidence`.
 pub fn causal_report(sink session: CausalSession) -> CausalReport eff [Fail[PortError]] {
-    if session.step < experiments(in session) {
+    if session.cursor.step < experiments(in session) {
         Fail::raise(PortError::EmptyEvidence);
     }
     let mut baselines = ChunkSeq::new[ExperimentRun]();
@@ -505,13 +522,10 @@ pub fn causal_report(sink session: CausalSession) -> CausalReport eff [Fail[Port
             let first = session.repetitions
                 +% (region *% session.speedups.len() +% s) *% per_experiment;
             let mut runs = ChunkSeq::new[ExperimentRun]();
-            let mut predictions = ChunkSeq::new[i64]();
             for repetition in 0..session.repetitions {
-                let paired = run_at(in session, first +% repetition *% 2);
-                let run = run_at(in session, first +% repetition *% 2 +% 1);
-                predictions.push(predicted_bp(paired, run));
-                runs.push(run);
+                runs.push(run_at(in session, first +% repetition *% 2 +% 1));
             }
+            let predictions = predictions_at(in session, first);
             points.push(CausalPoint {
                 region,
                 speedup_pct: session.speedups.try_get(s).unwrap_or(0),
