@@ -3,17 +3,21 @@
 // Callers hold linear objects across these calls, so every operation that can
 // fail returns a `VkError` status (`Kind::Ok` on success) instead of raising.
 
+use @vesper/ignis-vulkan::shader::BindingKind;
 use @vesper/ignis-vulkan::translate::STAGE_ALL_COMMANDS;
 use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
 use self::device::{Device, family_for};
-use self::error::{Call, Kind, VkError, check, internal_status, status_ok, vk_kind};
+use self::error::{Call, Kind, VkError, check, fail_with, internal_status, status_ok, vk_kind};
 use self::layout::{
+    BIND_POINT_COMPUTE,
     BufferCopy,
     BufferImageCopy,
     COMMAND_BUFFER_ONE_TIME,
     CommandBufferBeginInfo,
     CommandBufferSubmitInfo,
     DependencyInfo,
+    DescriptorBufferInfo,
+    DescriptorImageInfo,
     Header,
     ImageMemoryBarrier2,
     MemoryBarrier2,
@@ -26,7 +30,11 @@ use self::layout::{
     St,
     SubmitInfo2,
     WORD_BYTES,
+    WriteDescriptorSet,
 };
+use self::pipeline::{ComputePipeline, descriptor_type};
+
+const PUSH_COMMAND: Str = "vkCmdPushDescriptorSetKHR";
 
 // `VK_TIMEOUT`, a success code that means the wait did not finish.
 const VK_TIMEOUT: i32 = 2;
@@ -97,7 +105,30 @@ pub copy struct Transition {
     pub barrier: Barrier,
 }
 
+// A descriptor of a dispatch: `range` bytes of a buffer from `offset`, or an
+// image view in `layout`. `Unbound` leaves its binding index empty.
+pub copy struct Binding {
+    pub kind: BindingKind,
+    pub resource: u64,
+    pub offset: u64,
+    pub range: u64,
+    pub layout: u32,
+}
+
+// A dispatch of `groups_x` by `groups_y` by `groups_z` workgroups. Its
+// descriptors are `bindings[first..first + count]` of the submission, pushed
+// at binding 0 onwards.
+pub copy struct Dispatch {
+    pub pipeline: ComputePipeline,
+    pub first: u64,
+    pub count: u64,
+    pub groups_x: u32,
+    pub groups_y: u32,
+    pub groups_z: u32,
+}
+
 pub copy enum Op {
+    Dispatch(Dispatch),
     Fill(Fill),
     Copy(BufferToBuffer),
     ToImage(ImageTransfer),
@@ -302,7 +333,64 @@ fn transition(command: u64, t: Transition)
     release(in s);
 }
 
-fn record(command: u64, in ops: Slice[Op])
+// Pushes `bindings[i]` at binding `i` of set 0.
+fn push_descriptors(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let push = match IgnisVk::load_vkCmdPushDescriptorSetKHR(d.device, in PUSH_COMMAND.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return fail_with(Kind::Vk, Call::LoadPushDescriptor, 0),
+    };
+    let infos_at = bindings.len() * WriteDescriptorSet::Bytes;
+    let mut s = block_new(infos_at + bindings.len() * DescriptorBufferInfo::Bytes);
+    let mut count: u64 = 0;
+    for i in 0..bindings.len() {
+        let binding = bindings[i];
+        match descriptor_type(binding.kind) {
+            Option::Some(kind) => {
+                let at = count * WriteDescriptorSet::Bytes;
+                let info_at = infos_at + count * DescriptorBufferInfo::Bytes;
+                put32(inout s, at, St::WriteDescriptorSet);
+                put32(inout s, at + WriteDescriptorSet::DstBinding, narrow_u32(i));
+                put32(inout s, at + WriteDescriptorSet::DescriptorCount, 1);
+                put32(inout s, at + WriteDescriptorSet::DescriptorType, kind);
+                if binding.kind == BindingKind::StorageBuffer {
+                    put64(inout s, info_at + DescriptorBufferInfo::Buffer, binding.resource);
+                    put64(inout s, info_at + DescriptorBufferInfo::Offset, binding.offset);
+                    put64(inout s, info_at + DescriptorBufferInfo::Range, binding.range);
+                    put64(inout s, at + WriteDescriptorSet::BufferInfo, addr(in s, info_at));
+                } else {
+                    put64(inout s, info_at + DescriptorImageInfo::ImageView, binding.resource);
+                    put32(inout s, info_at + DescriptorImageInfo::ImageLayout, binding.layout);
+                    put64(inout s, at + WriteDescriptorSet::ImageInfo, addr(in s, info_at));
+                }
+                count = count +% 1;
+            },
+            Option::None => {},
+        };
+    }
+    flush(in s);
+    IgnisVk::vkCmdPushDescriptorSetKHR(
+        push,
+        command,
+        BIND_POINT_COMPUTE,
+        g.pipeline.layout,
+        0,
+        narrow_u32(count),
+        s.base,
+    );
+    release(in s);
+}
+
+fn dispatch(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    IgnisVk::vkCmdBindPipeline(command, BIND_POINT_COMPUTE, g.pipeline.pipeline);
+    if g.count > 0 {
+        push_descriptors(in d, command, g, in bindings[g.first..g.first + g.count]);
+    }
+    IgnisVk::vkCmdDispatch(command, g.groups_x, g.groups_y, g.groups_z);
+}
+
+fn record(in d: Device, command: u64, in ops: Slice[Op], in bindings: Slice[Binding])
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(CommandBufferBeginInfo::Bytes);
     put32(inout s, 0, St::CommandBufferBeginInfo);
@@ -314,6 +402,7 @@ fn record(command: u64, in ops: Slice[Op])
     for i in 0..ops.len() {
         let op = ops[i];
         match op {
+            Op::Dispatch(g) => dispatch(in d, command, g, in bindings),
             Op::Fill(f) => fill_buffer(command, f),
             Op::Copy(c) => copy_buffer(command, c),
             Op::ToImage(t) => transfer(command, t, true),
@@ -375,13 +464,14 @@ pub fn submit(
     queue: Queue,
     command: u64,
     in ops: Slice[Op],
+    in bindings: Slice[Binding],
     in waits: Slice[Point],
     signal: Point,
 ) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
             handle Fail[VkError] in {
-                record(command, in ops);
+                record(in d, command, in ops, in bindings);
                 submit_recorded(queue, command, in waits, signal);
                 status_ok()
             } with {
