@@ -4,7 +4,7 @@ The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan ba
 
 | Module | What it holds |
 | --- | --- |
-| `device.ves` | instance creation with the optional Khronos validation and synchronization-validation layers, physical-device selection (Vulkan 1.3, timeline semaphores, synchronization2, dynamic rendering, push descriptors), queue families and device creation |
+| `device.ves` | instance creation with the optional Khronos validation and synchronization-validation layers, the window-system and external-handle extensions the device offers, physical-device selection (Vulkan 1.3, timeline semaphores, synchronization2, dynamic rendering, push descriptors), queue families and device creation |
 | `objects.ves` | linear `GpuBuffer`, `GpuTexture` with per-subresource layout tracking, and `CommandAllocator` with its buffers and split-barrier events |
 | `error.ves` | `VkError` and its kinds |
 | `layout.ves` | Vulkan structure offsets and flag values for LP64 |
