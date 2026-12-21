@@ -95,7 +95,33 @@ const TAG_SUCCESS: Str = "Success";
 const TAG_ERROR: Str = "Error";
 const TAG_CANCELLED: Str = "Cancelled";
 
+// How many members each struct has, and where each member stands in it: the
+// array spelling is read by position.
 const JOURNAL_MEMBERS: u64 = 3;
+const VERSION_INDEX: u64 = 0;
+const SEED_INDEX: u64 = 1;
+const EVENTS_INDEX: u64 = 2;
+// An enum value with a body is an object with its tag as the only key.
+const VARIANT_ENTRIES: u64 = 1;
+const RESULT_MEMBERS: u64 = 1;
+const RESULT_VALUE_INDEX: u64 = 0;
+// `Spawn`, `Yield`, `CancelRequested`, `Finish` and `ClockAdvance`, and a
+// `SubmitIo` object that leaves `scheduled` out.
+const PAIR_MEMBERS: u64 = 2;
+// `Dispatch`, `Sleep`, `TimerElapsed` and `SubmitIo`.
+const TRIPLE_MEMBERS: u64 = 3;
+const IO_COMPLETED_MEMBERS: u64 = 4;
+const TASK_INDEX: u64 = 0;
+const FROM_INDEX: u64 = 0;
+const TO_INDEX: u64 = 1;
+// `TimerElapsed` and `IoCompleted` hold `at_ns` after `completion`.
+const AT_INDEX: u64 = 1;
+const COMPLETION_INDEX: u64 = 1;
+const AT_AFTER_COMPLETION_INDEX: u64 = 2;
+const ROUND_INDEX: u64 = 2;
+const DEADLINE_INDEX: u64 = 2;
+const SCHEDULED_INDEX: u64 = 2;
+const RESULT_INDEX: u64 = 3;
 // `scheduled` is `(time, result)`.
 const SCHEDULED_WORDS: u64 = 2;
 const SCHEDULED_TIME: u64 = 0;
@@ -330,7 +356,7 @@ fn read_result(in d: Doc, node: u64, inout rk: u64, inout rv: u64) -> bool {
         rv = 0;
         return str_is(in d, node, in TAG_CANCELLED.as_bytes());
     }
-    if kind(in d, node) != OBJECT || entries(in d, node) != 1 {
+    if kind(in d, node) != OBJECT || entries(in d, node) != VARIANT_ENTRIES {
         return false;
     }
     let tag = entry_key(in d, node, 0);
@@ -340,16 +366,16 @@ fn read_result(in d: Doc, node: u64, inout rk: u64, inout rv: u64) -> bool {
         rv = 0;
         return kind(in d, body) == NULL;
     }
-    if !struct_of(in d, body, 1) {
+    if !struct_of(in d, body, RESULT_MEMBERS) {
         return false;
     }
     if str_is(in d, tag, in TAG_SUCCESS.as_bytes()) {
         rk = RESULT_SUCCESS;
-        return read_number(in d, body, 0, in MEMBER_BYTES, inout rv);
+        return read_number(in d, body, RESULT_VALUE_INDEX, in MEMBER_BYTES, inout rv);
     }
     rk = RESULT_ERROR;
     str_is(in d, tag, in TAG_ERROR.as_bytes())
-        && read_code(in d, member(in d, body, 0, in MEMBER_CODE), inout rv)
+        && read_code(in d, member(in d, body, RESULT_VALUE_INDEX, in MEMBER_CODE), inout rv)
 }
 
 // The kind a variant tag names, or NONE.
@@ -388,16 +414,16 @@ fn members_of(in d: Doc, which: u64, body: u64) -> u64 {
         || which == EV_CANCEL_REQUESTED
         || which == EV_CLOCK_ADVANCE
     {
-        2
+        PAIR_MEMBERS
     } else if which == EV_IO_COMPLETED {
-        4
+        IO_COMPLETED_MEMBERS
     } else if which == EV_SUBMIT_IO
         && kind(in d, body) == OBJECT
         && unique_field(in d, body, in MEMBER_SCHEDULED) == NONE
     {
-        2
+        PAIR_MEMBERS
     } else {
-        3
+        TRIPLE_MEMBERS
     }
 }
 
@@ -409,7 +435,7 @@ fn read_scheduled(
     inout rk: u64,
     inout rv: u64,
 ) -> bool {
-    let at = member(in d, body, 2, in MEMBER_SCHEDULED);
+    let at = member(in d, body, SCHEDULED_INDEX, in MEMBER_SCHEDULED);
     if at == NONE || kind(in d, at) == NULL {
         return true;
     }
@@ -423,7 +449,7 @@ fn read_scheduled(
 
 // Appends one event of a journal to `events`; false for any other value.
 pub fn read_event(in d: Doc, node: u64, inout events: ChunkSeq[Ev]) -> bool {
-    if kind(in d, node) != OBJECT || entries(in d, node) != 1 {
+    if kind(in d, node) != OBJECT || entries(in d, node) != VARIANT_ENTRIES {
         return false;
     }
     let which = kind_of(in d, entry_key(in d, node, 0));
@@ -438,28 +464,33 @@ pub fn read_event(in d: Doc, node: u64, inout events: ChunkSeq[Ev]) -> bool {
     let mut rk: u64 = 0;
     let mut rv: u64 = 0;
     let ok = if which == EV_CLOCK_ADVANCE {
-        read_number(in d, body, 0, in MEMBER_FROM, inout a)
-            && read_number(in d, body, 1, in MEMBER_TO, inout b)
-    } else if !read_number(in d, body, 0, in MEMBER_TASK, inout task) {
+        read_number(in d, body, FROM_INDEX, in MEMBER_FROM, inout a)
+            && read_number(in d, body, TO_INDEX, in MEMBER_TO, inout b)
+    } else if !read_number(in d, body, TASK_INDEX, in MEMBER_TASK, inout task) {
         false
     } else if which == EV_DISPATCH {
-        read_number(in d, body, 1, in MEMBER_AT, inout a)
-            && read_number(in d, body, 2, in MEMBER_ROUND, inout b)
+        read_number(in d, body, AT_INDEX, in MEMBER_AT, inout a)
+            && read_number(in d, body, ROUND_INDEX, in MEMBER_ROUND, inout b)
     } else if which == EV_SLEEP {
-        read_number(in d, body, 1, in MEMBER_COMPLETION, inout completion)
-            && read_number(in d, body, 2, in MEMBER_DEADLINE, inout a)
+        read_number(in d, body, COMPLETION_INDEX, in MEMBER_COMPLETION, inout completion)
+            && read_number(in d, body, DEADLINE_INDEX, in MEMBER_DEADLINE, inout a)
     } else if which == EV_SUBMIT_IO {
-        read_number(in d, body, 1, in MEMBER_COMPLETION, inout completion)
+        read_number(in d, body, COMPLETION_INDEX, in MEMBER_COMPLETION, inout completion)
             && read_scheduled(in d, body, inout a, inout b, inout rk, inout rv)
     } else if which == EV_TIMER_ELAPSED {
-        read_number(in d, body, 1, in MEMBER_COMPLETION, inout completion)
-            && read_number(in d, body, 2, in MEMBER_AT, inout a)
+        read_number(in d, body, COMPLETION_INDEX, in MEMBER_COMPLETION, inout completion)
+            && read_number(in d, body, AT_AFTER_COMPLETION_INDEX, in MEMBER_AT, inout a)
     } else if which == EV_IO_COMPLETED {
-        read_number(in d, body, 1, in MEMBER_COMPLETION, inout completion)
-            && read_number(in d, body, 2, in MEMBER_AT, inout a)
-            && read_result(in d, member(in d, body, 3, in MEMBER_RESULT), inout rk, inout rv)
+        read_number(in d, body, COMPLETION_INDEX, in MEMBER_COMPLETION, inout completion)
+            && read_number(in d, body, AT_AFTER_COMPLETION_INDEX, in MEMBER_AT, inout a)
+            && read_result(
+                in d,
+                member(in d, body, RESULT_INDEX, in MEMBER_RESULT),
+                inout rk,
+                inout rv,
+            )
     } else {
-        read_number(in d, body, 1, in MEMBER_AT, inout a)
+        read_number(in d, body, AT_INDEX, in MEMBER_AT, inout a)
     };
     if ok {
         events.push(kernel_ev(which, task, completion, a, b, rk, rv));
@@ -485,10 +516,10 @@ pub fn read_journal(in text: Slice[u8], inout events: ChunkSeq[Ev]) -> LoadedJou
     }
     let mut version: u64 = 0;
     let mut seed: u64 = 0;
-    let list = member(in d, top, 2, in MEMBER_EVENTS);
-    if !read_number(in d, top, 0, in MEMBER_VERSION, inout version)
+    let list = member(in d, top, EVENTS_INDEX, in MEMBER_EVENTS);
+    if !read_number(in d, top, VERSION_INDEX, in MEMBER_VERSION, inout version)
         || version > U32_MAX
-        || !read_number(in d, top, 1, in MEMBER_SEED, inout seed)
+        || !read_number(in d, top, SEED_INDEX, in MEMBER_SEED, inout seed)
         || list == NONE
         || kind(in d, list) != ARRAY
     {
