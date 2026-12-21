@@ -70,6 +70,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-chorus-sim",
     "packages/vesper-chroma-kit",
     "packages/vesper-chroma-wasm",
+    "packages/vesper-chrono-capture",
+    "packages/vesper-chrono-perf",
     "packages/vesper-cli",
     "packages/vesper-cli-commands",
     "packages/vesper-cli-engine-commands",
