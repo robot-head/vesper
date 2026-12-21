@@ -130,11 +130,9 @@ pub linear struct SyncFd {
     // Native: the exported semaphore and the fence of its submission.
     semaphore: u64,
     fence: u64,
-    // Bridged: the thread, its context, the write end it signals and the pipe
-    // that cancels it.
+    // Bridged: the thread, its context and the pipe that cancels it.
     thread: u64,
     context: u64,
-    ready_write: i32,
     cancel_read: i32,
     cancel_write: i32,
 }
@@ -156,7 +154,6 @@ copy struct Made {
     fence: u64,
     thread: u64,
     context: u64,
-    ready_write: i32,
     cancel_read: i32,
     cancel_write: i32,
     // A submission that could not be reclaimed still uses the timeline.
@@ -172,7 +169,6 @@ fn made_new() -> Made {
         fence: 0,
         thread: 0,
         context: 0,
-        ready_write: -1,
         cancel_read: -1,
         cancel_write: -1,
         still_used: false,
@@ -466,18 +462,15 @@ fn native_export(in d: Device, t: ExportTimeline, value: u64) -> Made
     made
 }
 
-// The bridge thread: waits for the timeline point, then writes a byte to the
-// ready pipe. Returns 0, the errno of the write, or the failing `VkResult`
-// sign-extended.
-fn bridge(context: u64) -> u64 eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
-    let mut device: u64 = 0;
-    let mut ready: u64 = 0;
-    let _ = IgnisHost::load(inout device, context +% Bridge::Device, WORD_BYTES);
-    let _ = IgnisHost::load(inout ready, context +% Bridge::Ready, WORD_BYTES);
+// Waits for the timeline point, then writes a byte to the ready pipe, unless
+// cancelled first. Returns 0, the errno of the write, or the failing
+// `VkResult` sign-extended.
+fn await_point(context: u64, device: u64, ready: i32) -> u64
+    eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
     loop {
         let rc = IgnisWsi::vkWaitSemaphores(device, context +% Bridge::WaitInfo, BRIDGE_SLICE_NS);
         if rc == 0 {
-            return widen_u64(wake_pipe_write(wrapping_i32(wrapping_i64(ready))));
+            return widen_u64(wake_pipe_write(ready));
         }
         if rc != VK_TIMEOUT {
             return wrapping_u64(widen_i64(rc));
@@ -486,6 +479,20 @@ fn bridge(context: u64) -> u64 eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]
             return 0;
         }
     }
+}
+
+// The bridge thread. It owns the ready pipe's write end and closes it on the
+// way out, so a wait that fails reads as end of file rather than as a point
+// still to come.
+fn bridge(context: u64) -> u64 eff [Ffi[IgnisHost], Ffi[IgnisWsi], Ffi[PulseSys]] {
+    let mut device: u64 = 0;
+    let mut ready: u64 = 0;
+    let _ = IgnisHost::load(inout device, context +% Bridge::Device, WORD_BYTES);
+    let _ = IgnisHost::load(inout ready, context +% Bridge::Ready, WORD_BYTES);
+    let write_end = wrapping_i32(wrapping_i64(ready));
+    let outcome = await_point(context, device, write_end);
+    close_fd(write_end);
+    outcome
 }
 
 fn put_context(inout s: Block, in d: Device, semaphore: u64, value: u64, ready: i32, cancel: i32)
@@ -560,7 +567,6 @@ fn bridged_export(in d: Device, semaphore: u64, value: u64) -> Made
     made.kind = SyncFdKind::Bridged;
     made.thread = thread;
     made.context = context;
-    made.ready_write = ready.write;
     made.cancel_read = cancel.read;
     made.cancel_write = cancel.write;
     made
@@ -637,7 +643,6 @@ pub fn sync_fd_export(
         fence: made.fence,
         thread: made.thread,
         context: made.context,
-        ready_write: made.ready_write,
         cancel_read: made.cancel_read,
         cancel_write: made.cancel_write,
     }
@@ -686,21 +691,10 @@ fn join_bridge(thread: u64, context: u64, cancel_write: i32) -> VkError
 // not destroyed under it.
 pub fn sync_fd_close(in d: Device, inout e: Exports, sink f: SyncFd, timeout_ns: u64) -> Closed
     eff [Ffi[IgnisWsi], Ffi[LibC], Ffi[PulseSys], Ffi[IgnisHost]] {
-    let SyncFd {
-        fd,
-        kind,
-        semaphore,
-        fence,
-        thread,
-        context,
-        ready_write,
-        cancel_read,
-        cancel_write,
-    } = f;
+    let SyncFd { fd, kind, semaphore, fence, thread, context, cancel_read, cancel_write } = f;
     let status = match kind {
         SyncFdKind::Bridged => {
             let joined = join_bridge(thread, context, cancel_write);
-            close_fd(ready_write);
             close_fd(cancel_read);
             close_fd(cancel_write);
             joined
@@ -715,7 +709,6 @@ pub fn sync_fd_close(in d: Device, inout e: Exports, sink f: SyncFd, timeout_ns:
             fence,
             thread,
             context,
-            ready_write,
             cancel_read,
             cancel_write,
         });
