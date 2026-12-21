@@ -1,18 +1,8 @@
 // Turn typed OTAP cells into unpadded Arrow buffers. The stream encoder
 // owns framing, compression and the final validation of the column tree.
-use self::{
-    Writer,
-    stream_new,
-    stream_schema,
-    stream_encode,
-    DICTIONARY,
-    RECORD,
-    MAX_BODY,
-    MAX_ROWS,
-    bitmap,
-};
+use self::{Writer, stream_new, stream_schema, stream_encode, DICTIONARY, RECORD, MAX_BODY, bitmap};
 use @vesper/beacon-arrow::proto::is_utf8;
-use self::flat::{BYTE, Error, LONG, SHORT, WORD, check};
+use self::flat::{BYTE, Error, LONG, PAIR_BYTES, SHORT, WORD, check};
 use self::schema::{BITS, Column, MAX_FIELDS, Type};
 
 const BATCH_LIMIT: u64 = 65536;
@@ -108,7 +98,12 @@ fn intern(inout d: Dictionaries, id: u64, in value: Slice[u8], limit: u64) -> u6
     if key >= limit {
         return limit;
     }
-    check(value.len() <= MAX_BODY -% d.arena.len());
+    // The writer keeps no more than a reader retains. A batch that would go
+    // over starts the stream again, as one past the entry limit does.
+    let retained = d.arena.len() +% (d.entries.len() +% 1) *% PAIR_BYTES;
+    if retained > MAX_BODY || value.len() > MAX_BODY -% retained {
+        return limit;
+    }
     d.entries.push(Entry { id, key, start: d.arena.len(), len: value.len(), hash });
     d.arena.extend(in value);
     let _ = d.slots.try_set(i, d.entries.len());
@@ -243,7 +238,6 @@ fn column(
     if variable {
         if list {
             let count = (cursor -% initial) / LONG;
-            check(count <= MAX_ROWS);
             let _ = b.mask(count, 0);
         }
         b.copy(in raw[initial..cursor]);
