@@ -173,6 +173,55 @@ pub struct Hart {
     pub cbom_block_bytes: Option[u64],
 }
 
+// The `cbom` block size of hart `h`, which must have Zicbom, or what it lacks.
+fn hart_block(in h: Hart) -> Result[u64, String] {
+    let mut detail = text_copy(in h.path);
+    if !h.has_extension(in "zicbom") {
+        push_text(inout detail, in " lacks Zicbom (");
+        push_isa(inout detail, in h);
+        push_text(inout detail, in ")");
+        return Result::Err[u64, String](detail);
+    }
+    let b = match h.cbom_block_bytes {
+        Option::Some(v) => v,
+        Option::None => {
+            push_text(inout detail, in " has no riscv,cbom-block-size");
+            return Result::Err[u64, String](detail);
+        },
+    };
+    if !is_power_of_two(b) {
+        push_text(inout detail, in " cbom block size ");
+        push_dec(inout detail, b);
+        return Result::Err[u64, String](detail);
+    }
+    Result::Ok[u64, String](b)
+}
+
+// What hart `h` says it implements.
+fn push_isa(inout detail: String, in h: Hart) {
+    match h.isa_extensions {
+        Option::Some(list) => {
+            push_text(inout detail, in "riscv,isa-extensions = [");
+            let mut first = true;
+            for e in list.as_slice() {
+                if !first {
+                    push_text(inout detail, in ", ");
+                }
+                first = false;
+                push_quoted(inout detail, in e.as_bytes());
+            }
+            push_text(inout detail, in "]");
+        },
+        Option::None => {
+            push_text(inout detail, in "riscv,isa = ");
+            match h.isa {
+                Option::Some(isa) => push_quoted(inout detail, in isa.as_bytes()),
+                Option::None => push_text(inout detail, in "\"\""),
+            }
+        },
+    }
+}
+
 // Where one output of a RISC-V platform controller lands. `cause` is None
 // for an output the tree marks 0xffffffff.
 pub copy struct HartTarget {
@@ -648,16 +697,24 @@ fn read_hart(in tree: DeviceTree, c: u64) -> Hart eff [Fail[DtbError]] {
     }
 }
 
+// Adds the non-empty `reg` ranges of node `id`. A `for` over a call inside
+// another loop would leave the linear checks of every package that depends on
+// this one unrun.
+fn insert_regions(inout memory: ChunkSeq[MemRange], in tree: DeviceTree, id: u64)
+    eff [Fail[DtbError]] {
+    for r in tree.reg_translated(id) {
+        if r.size > 0 {
+            insert_range(inout memory, r);
+        }
+    }
+}
+
 fn read_memory(in tree: DeviceTree) -> ChunkSeq[MemRange] eff [Fail[DtbError]] {
     let mut memory: ChunkSeq[MemRange] = ChunkSeq::new();
     let n = tree.node_count();
     for id in 0..n {
         if tree.prop_is(id, in "device_type", in "memory") && tree.enabled(id) {
-            for r in tree.reg_translated(id) {
-                if r.size > 0 {
-                    insert_range(inout memory, r);
-                }
-            }
+            insert_regions(inout memory, in tree, id);
         }
     }
     let count = memory.len();
@@ -697,6 +754,20 @@ fn dynamic_children(in tree: DeviceTree) -> ChunkSeq[u64] eff [Fail[DtbError]] {
     dynamic
 }
 
+// Appends one reservation for each `reg` range of node `c`.
+fn push_node_reservations(inout reservations: ChunkSeq[Reservation], in tree: DeviceTree, c: u64)
+    eff [Fail[DtbError]] {
+    for range in tree.reg_translated(c) {
+        reservations.push(Reservation {
+            range,
+            source: ReservationSource::FromNode {
+                path: tree.path(c),
+                no_map: tree.has_prop(c, in "no-map"),
+            },
+        });
+    }
+}
+
 // Static regions first, then the dynamic ones in tree order, each avoiding
 // everything placed before it.
 fn read_reservations(in tree: DeviceTree, in memory: ChunkSeq[MemRange]) -> ChunkSeq[Reservation]
@@ -720,15 +791,7 @@ fn read_reservations(in tree: DeviceTree, in memory: ChunkSeq[MemRange]) -> Chun
                 if !tree.enabled(c) {
                     continue;
                 }
-                for range in tree.reg_translated(c) {
-                    reservations.push(Reservation {
-                        range,
-                        source: ReservationSource::FromNode {
-                            path: tree.path(c),
-                            no_map: tree.has_prop(c, in "no-map"),
-                        },
-                    });
-                }
+                push_node_reservations(inout reservations, in tree, c);
             }
         },
         Option::None => {},
@@ -1097,6 +1160,33 @@ fn resolve(
     }
 }
 
+// Appends the interrupt line of each specifier of node `id` whose controller
+// is known.
+fn push_irq_lines(
+    inout lines: ChunkSeq[IrqLine],
+    in tree: DeviceTree,
+    in controllers: ChunkSeq[Controller],
+    id: u64,
+) eff [Fail[DtbError]] {
+    let found = tree.interrupts(id);
+    for intr in found.as_slice() {
+        let kind = match kind_of_node(in controllers.as_slice(), intr.ctl) {
+            Option::Some(k) => k,
+            Option::None => continue,
+        };
+        let number = match resolve(in tree, id, intr.ctl, kind, in intr.spec) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        lines.push(IrqLine {
+            device: tree.path(id),
+            controller: tree.path(intr.ctl),
+            number,
+            specifier: words_copy(in intr.spec.as_slice(), 0, intr.spec.len()),
+        });
+    }
+}
+
 fn read_irq_lines(in tree: DeviceTree, in controllers: ChunkSeq[Controller]) -> ChunkSeq[IrqLine]
     eff [Fail[DtbError]] {
     let mut lines: ChunkSeq[IrqLine] = ChunkSeq::new();
@@ -1105,22 +1195,7 @@ fn read_irq_lines(in tree: DeviceTree, in controllers: ChunkSeq[Controller]) -> 
         if !tree.enabled(id) {
             continue;
         }
-        for intr in tree.interrupts(id) {
-            let kind = match kind_of_node(in controllers.as_slice(), intr.ctl) {
-                Option::Some(k) => k,
-                Option::None => continue,
-            };
-            let number = match resolve(in tree, id, intr.ctl, kind, in intr.spec) {
-                Option::Some(v) => v,
-                Option::None => continue,
-            };
-            lines.push(IrqLine {
-                device: tree.path(id),
-                controller: tree.path(intr.ctl),
-                number,
-                specifier: words_copy(in intr.spec.as_slice(), 0, intr.spec.len()),
-            });
-        }
+        push_irq_lines(inout lines, in tree, in controllers, id);
     }
     lines
 }
@@ -1144,7 +1219,8 @@ fn hart_targets(
     in controllers: ChunkSeq[Controller],
 ) -> ChunkSeq[HartTarget] eff [Fail[DtbError]] {
     let mut targets: ChunkSeq[HartTarget] = ChunkSeq::new();
-    for intr in tree.interrupts(id) {
+    let found = tree.interrupts(id);
+    for intr in found.as_slice() {
         let hart = match hart_of_node(in controllers.as_slice(), intr.ctl) {
             Option::Some(h) => h,
             Option::None => {
@@ -2039,59 +2115,33 @@ impl Platform {
         }
     }
 
+    // The one block size every hart states. No method of `self` runs while
+    // the loop borrows the harts: that would leave the linear checks of every
+    // package that depends on this one unrun.
     fn zicbom_coherence(in self, id: u64) -> DmaCoherence eff [Fail[DtbError]] {
         if self.harts.is_empty() {
             let detail = string_of(in "no enabled harts");
             Fail::raise(self.cache_failure(id, in detail));
         }
         let mut block: u64 = 0;
-        for h in self.harts {
-            if !h.has_extension(in "zicbom") {
-                let mut detail = text_copy(in h.path);
-                push_text(inout detail, in " lacks Zicbom (");
-                match h.isa_extensions {
-                    Option::Some(list) => {
-                        push_text(inout detail, in "riscv,isa-extensions = [");
-                        let mut first = true;
-                        for e in list {
-                            if !first {
-                                push_text(inout detail, in ", ");
-                            }
-                            first = false;
-                            push_quoted(inout detail, in e.as_bytes());
-                        }
-                        push_text(inout detail, in "]");
-                    },
-                    Option::None => {
-                        push_text(inout detail, in "riscv,isa = ");
-                        match h.isa {
-                            Option::Some(isa) => push_quoted(inout detail, in isa.as_bytes()),
-                            Option::None => push_text(inout detail, in "\"\""),
-                        }
-                    },
-                }
-                push_text(inout detail, in ")");
-                Fail::raise(self.cache_failure(id, in detail));
-            }
-            let b = match h.cbom_block_bytes {
-                Option::Some(v) => v,
-                Option::None => {
-                    let mut detail = text_copy(in h.path);
-                    push_text(inout detail, in " has no riscv,cbom-block-size");
-                    Fail::raise(self.cache_failure(id, in detail))
+        let mut problem = String::new();
+        for h in self.harts.as_slice() {
+            match hart_block(in h) {
+                Result::Ok(b) => {
+                    if block != 0 && block != b {
+                        push_text(inout problem, in "harts disagree on riscv,cbom-block-size");
+                        break;
+                    }
+                    block = b;
                 },
-            };
-            if !is_power_of_two(b) {
-                let mut detail = text_copy(in h.path);
-                push_text(inout detail, in " cbom block size ");
-                push_dec(inout detail, b);
-                Fail::raise(self.cache_failure(id, in detail));
+                Result::Err(detail) => {
+                    push_text(inout problem, in detail.as_str());
+                    break;
+                },
             }
-            if block != 0 && block != b {
-                let detail = string_of(in "harts disagree on riscv,cbom-block-size");
-                Fail::raise(self.cache_failure(id, in detail));
-            }
-            block = b;
+        }
+        if !problem.is_empty() {
+            Fail::raise(self.cache_failure(id, in problem));
         }
         DmaCoherence::DmaZicbom { block_bytes: block }
     }
