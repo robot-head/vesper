@@ -2,6 +2,8 @@
 //!
 //! * [`abi`]: versioned `repr(C)` evidence/continuation layouts and offsets.
 //! * [`evidence`]: never-reused handler identities and owned evidence vectors.
+//! * `c_api` (direct-fiber targets): handle-based C calls over fibers and
+//!   evidence vectors, for hosts written in Vesper.
 //! * `fiber`, `stack`, `switch` (Linux x86_64/AArch64, macOS AArch64 and
 //!   Windows x86_64): pinned stacks, context switching and one-shot
 //!   continuations. Windows uses `stack_windows.rs` and `switch_windows.rs`.
@@ -27,6 +29,8 @@
 //! `vesper-native-encoder-tests`; its Cranelift twin is in
 //! `tools/cranelift-oracles/fiber-codegen`.
 pub mod abi;
+#[cfg(vesper_direct_fibers)]
+pub mod c_api;
 pub mod data;
 pub mod escrow;
 pub mod evidence;
