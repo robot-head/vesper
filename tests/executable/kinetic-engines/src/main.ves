@@ -4,6 +4,7 @@
 use @vesper/kinetic::{
     Articulation,
     ArticulationFailure,
+    ConfirmOutcome,
     CoupledFailure,
     CoupledWorld,
     EngineError,
@@ -40,6 +41,7 @@ use @vesper/kinetic::{
     rigid_world_step,
     rigid_world_wake,
     rollback_ticket_saved_tick,
+    snapshot_ring_confirm,
     soft_world_hash_into,
     soft_world_new,
     soft_world_step,
@@ -217,7 +219,7 @@ fn try_world(
     in records: Slice[u32],
     in radii: Slice[u32],
     in joints: Slice[u32],
-) -> Result[World, EngineError] {
+) -> Result[World, EngineError] eff [Alloc] {
     handle Fail[EngineError] in {
         Result::Ok[World, EngineError](world_new(
             in cfg,
@@ -233,7 +235,7 @@ fn try_world(
     }
 }
 
-fn try_step(inout w: World) -> Result[u64, EngineError] {
+fn try_step(inout w: World) -> Result[u64, EngineError] eff [Alloc] {
     handle Fail[EngineError] in {
         Result::Ok[u64, EngineError](world_step(inout w))
     } with {
@@ -242,7 +244,7 @@ fn try_step(inout w: World) -> Result[u64, EngineError] {
     }
 }
 
-fn world_dv_failed(inout w: World, body: u64, x: u32, y: u32, z: u32) -> bool {
+fn world_dv_failed(inout w: World, body: u64, x: u32, y: u32, z: u32) -> bool eff [Alloc] {
     let r = handle Fail[EngineError] in {
         Result::Ok[Unit, EngineError](world_apply_dv(inout w, body, x, y, z))
     } with {
@@ -273,7 +275,7 @@ fn world_material_failed(inout w: World, static_f: u32, dynamic_f: u32, restitut
     }
 }
 
-fn try_ring(in w: World) -> Result[SnapshotRing, RollbackError] {
+fn try_ring(in w: World) -> Result[SnapshotRing, RollbackError] eff [Alloc] {
     handle Fail[RollbackError] in {
         Result::Ok[SnapshotRing, RollbackError](world_new_ring(in w, RING_ID, RING_CAPACITY))
     } with {
@@ -291,11 +293,68 @@ fn try_capture(in w: World, inout ring: SnapshotRing) -> Result[RollbackTicket, 
     }
 }
 
-fn take_ticket(inout held: Option[RollbackTicket]) -> Option[RollbackTicket] {
-    replace(inout held, Option::None)
+// Each scene retains one checkpoint. Return its slot when displaced or at scene end.
+fn retire_ticket(
+    inout got: ChunkSeq[u8],
+    inout ring.{id, occupied, ticks}: SnapshotRing,
+    sink previous: Option[RollbackTicket],
+) {
+    match previous {
+        Option::None => {},
+        Option::Some(t) => {
+            match snapshot_ring_confirm(inout ring, sink t) {
+                ConfirmOutcome::Retired(_) => {},
+                ConfirmOutcome::Refused(ticket, _) => {
+                    // Every ticket belongs to this ring. A foreign ticket fails the replay.
+                    let RollbackTicket { saved_tick: _, ring_slot: _, ring_id: _ } = ticket;
+                    got.push(OUT_REFUSED);
+                },
+            }
+        },
+    }
 }
 
-fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+fn world_checkpoint(
+    inout got: ChunkSeq[u8],
+    inout world: World,
+    inout ring: SnapshotRing,
+    code: u32,
+    sink held: Option[RollbackTicket],
+) -> Option[RollbackTicket] {
+    if code == WORLD_OP_CAPTURE {
+        return match try_capture(in world, inout ring) {
+            Result::Err(_) => {
+                got.push(OUT_RING_FAILED);
+                held
+            },
+            Result::Ok(t) => {
+                push_u64_le(inout got, rollback_ticket_saved_tick(in t));
+                retire_ticket(inout got, inout ring, sink held);
+                Option::Some(t)
+            },
+        };
+    }
+    match held {
+        Option::None => {
+            got.push(OUT_NO_TICKET);
+            Option::None
+        },
+        Option::Some(t) => {
+            match world_rewind(inout world, inout ring, sink t) {
+                RewindOutcome::Restored(tick) => {
+                    push_u64_le(inout got, tick);
+                    Option::None
+                },
+                RewindOutcome::Refused(ticket, _) => {
+                    got.push(OUT_REFUSED);
+                    Option::Some(ticket)
+                },
+            }
+        },
+    }
+}
+
+fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) eff [Alloc] {
     let mut k: u64 = 0;
     let cfg = arg_u32(in text, in ix, c, inout k);
     let params = arg_u32(in text, in ix, c, inout k);
@@ -326,8 +385,17 @@ fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call)
                 },
                 Result::Ok(r) => {
                     let mut ring = r;
-                    let mut held: Option[RollbackTicket] = Option::None;
-                    play_world(inout got, inout world, inout ring, inout held, in ops.as_slice());
+                    let held: Option[RollbackTicket] = Option::None;
+                    let mut header = zero_bytes(WORLD_HEADER_BYTES);
+                    play_world(
+                        inout got,
+                        inout world,
+                        inout ring,
+                        inout header,
+                        in ops.as_slice(),
+                        0,
+                        sink held,
+                    );
                 },
             }
         },
@@ -338,11 +406,12 @@ fn play_world(
     inout got: ChunkSeq[u8],
     inout world: World,
     inout ring: SnapshotRing,
-    inout held: Option[RollbackTicket],
+    inout header: ChunkSeq[u8],
     in o: Slice[u32],
-) {
-    let mut header = zero_bytes(WORLD_HEADER_BYTES);
-    let mut at: u64 = 0;
+    start: u64,
+    sink held: Option[RollbackTicket],
+) eff [Alloc] {
+    let mut at = start;
     loop {
         if at >= o.len() {
             break;
@@ -374,35 +443,21 @@ fn play_world(
                 dynamic_f,
                 restitution,
             )));
-        } else if code == WORLD_OP_CAPTURE {
-            match try_capture(in world, inout ring) {
-                Result::Err(_) => {
-                    got.push(OUT_RING_FAILED);
-                },
-                Result::Ok(t) => {
-                    push_u64_le(inout got, rollback_ticket_saved_tick(in t));
-                    held = Option::Some(t);
-                },
-            }
         } else {
-            match take_ticket(inout held) {
-                Option::None => {
-                    got.push(OUT_NO_TICKET);
-                },
-                Option::Some(t) => {
-                    match world_rewind(inout world, inout ring, sink t) {
-                        RewindOutcome::Restored(tick) => {
-                            push_u64_le(inout got, tick);
-                        },
-                        RewindOutcome::Refused(t2, _) => {
-                            got.push(OUT_REFUSED);
-                            held = Option::Some(t2);
-                        },
-                    }
-                },
-            }
+            // Only checkpoint operations transfer the linear ticket.
+            let next = world_checkpoint(inout got, inout world, inout ring, code, sink held);
+            return play_world(
+                inout got,
+                inout world,
+                inout ring,
+                inout header,
+                in o,
+                at,
+                sink next,
+            );
         }
     }
+    retire_ticket(inout got, inout ring, sink held);
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +468,7 @@ fn try_soft(
     in cfg: Slice[u32],
     in particles: Slice[u32],
     in constraints: Slice[u32],
-) -> Result[SoftWorld, SoftFailure] {
+) -> Result[SoftWorld, SoftFailure] eff [Alloc] {
     handle Fail[SoftFailure] in {
         Result::Ok[SoftWorld, SoftFailure](soft_world_new(in cfg, in particles, in constraints))
     } with {
@@ -422,7 +477,7 @@ fn try_soft(
     }
 }
 
-fn soft_step_failed(inout w: SoftWorld) -> bool {
+fn soft_step_failed(inout w: SoftWorld) -> bool eff [Alloc] {
     let r = handle Fail[SoftFailure] in {
         Result::Ok[Unit, SoftFailure](soft_world_step(inout w))
     } with {
@@ -435,7 +490,7 @@ fn soft_step_failed(inout w: SoftWorld) -> bool {
     }
 }
 
-fn run_soft(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+fn run_soft(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) eff [Alloc] {
     let mut k: u64 = 0;
     let cfg = arg_u32(in text, in ix, c, inout k);
     let particles = arg_u32(in text, in ix, c, inout k);
@@ -452,7 +507,7 @@ fn run_soft(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) 
     }
 }
 
-fn play_soft(inout got: ChunkSeq[u8], inout world: SoftWorld, in o: Slice[u32]) {
+fn play_soft(inout got: ChunkSeq[u8], inout world: SoftWorld, in o: Slice[u32]) eff [Alloc] {
     let mut hash = zero_bytes(BOTH_HASH_BYTES);
     let mut at: u64 = 0;
     loop {
@@ -478,7 +533,7 @@ fn try_rigid(
     in colliders: Slice[u32],
     in pool: Slice[u32],
     in bodies: Slice[u32],
-) -> Result[RigidWorld, RigidFailure] {
+) -> Result[RigidWorld, RigidFailure] eff [Alloc] {
     handle Fail[RigidFailure] in {
         Result::Ok[RigidWorld, RigidFailure](rigid_world_new(
             in cfg,
@@ -500,7 +555,7 @@ fn rigid_failed(r: Result[Unit, RigidFailure]) -> bool {
     }
 }
 
-fn rigid_step_failed(inout w: RigidWorld) -> bool {
+fn rigid_step_failed(inout w: RigidWorld) -> bool eff [Alloc] {
     rigid_failed(
         handle Fail[RigidFailure] in {
             Result::Ok[Unit, RigidFailure](rigid_world_step(inout w))
@@ -522,7 +577,7 @@ fn rigid_velocity_failed(inout w: RigidWorld, body: u64, in dv: Slice[u32]) -> b
     )
 }
 
-fn rigid_joint_failed(inout w: RigidWorld, in words: Slice[u32]) -> bool {
+fn rigid_joint_failed(inout w: RigidWorld, in words: Slice[u32]) -> bool eff [Alloc] {
     rigid_failed(
         handle Fail[RigidFailure] in {
             Result::Ok[Unit, RigidFailure](rigid_world_add_joint(inout w, in words))
@@ -600,7 +655,7 @@ fn rigid_threads_failed(inout w: RigidWorld, threads: u64) -> bool {
     )
 }
 
-fn run_rigid(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+fn run_rigid(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) eff [Alloc] {
     let mut k: u64 = 0;
     let cfg = arg_u32(in text, in ix, c, inout k);
     let params = arg_u32(in text, in ix, c, inout k);
@@ -635,7 +690,8 @@ fn run_rigid(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call)
 }
 
 // Applies the rigid operation at `at` and advances `at` past it.
-fn rigid_op(inout got: ChunkSeq[u8], inout world: RigidWorld, in o: Slice[u32], inout at: u64) {
+fn rigid_op(inout got: ChunkSeq[u8], inout world: RigidWorld, in o: Slice[u32], inout at: u64)
+    eff [Alloc] {
     let code = read_word(in o, inout at);
     if code == RIGID_OP_STEP {
         got.push(status_byte(rigid_step_failed(inout world)));
@@ -698,7 +754,7 @@ fn try_couple(
     friction: u32,
     in rigid: RigidWorld,
     in soft: SoftWorld,
-) -> Result[CoupledWorld, CoupledFailure] {
+) -> Result[CoupledWorld, CoupledFailure] eff [Alloc] {
     handle Fail[CoupledFailure] in {
         Result::Ok[CoupledWorld, CoupledFailure](coupled_world_new(
             radius,
@@ -716,7 +772,7 @@ fn couple_step_failed(
     inout c: CoupledWorld,
     inout rigid: RigidWorld,
     inout soft: SoftWorld,
-) -> bool {
+) -> bool eff [Alloc] {
     let r = handle Fail[CoupledFailure] in {
         Result::Ok[Unit, CoupledFailure](coupled_world_step(inout c, inout rigid, inout soft))
     } with {
@@ -729,7 +785,7 @@ fn couple_step_failed(
     }
 }
 
-fn run_coupled(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+fn run_coupled(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) eff [Alloc] {
     let mut k: u64 = 0;
     let rigid_cfg = arg_u32(in text, in ix, c, inout k);
     let rigid_params = arg_u32(in text, in ix, c, inout k);
@@ -797,7 +853,7 @@ fn play_coupled(
     inout rigid: RigidWorld,
     inout soft: SoftWorld,
     in o: Slice[u32],
-) {
+) eff [Alloc] {
     let mut hash = zero_bytes(COUPLED_HASH_BYTES);
     let mut at: u64 = 0;
     loop {
@@ -810,7 +866,7 @@ fn play_coupled(
             got.push(status_byte(couple_step_failed(inout coupled, inout rigid, inout soft)));
         } else if code == COUPLED_OP_HASH {
             at = at +% 1;
-            coupled_world_hash_into(in coupled, in rigid, inout soft, inout hash.as_slice_mut());
+            coupled_world_hash_into(in coupled, in rigid, in soft, inout hash.as_slice_mut());
             push_all(inout got, in hash.as_slice());
         } else {
             rigid_op(inout got, inout rigid, in o, inout at);
@@ -850,7 +906,7 @@ fn try_articulation(
     in p: Slice[u32],
     in lu: Slice[u64],
     in lf: Slice[f64],
-) -> Result[Articulation, ArticulationFailure] {
+) -> Result[Articulation, ArticulationFailure] eff [Alloc] {
     let mut at: u64 = 0;
     let dt = read_f64(in p, inout at);
     let substeps = read_word(in p, inout at);
@@ -880,7 +936,7 @@ fn articulation_failed(r: Result[Unit, ArticulationFailure]) -> bool {
     }
 }
 
-fn articulation_step_failed(inout a: Articulation) -> bool {
+fn articulation_step_failed(inout a: Articulation) -> bool eff [Alloc] {
     articulation_failed(
         handle Fail[ArticulationFailure] in {
             Result::Ok[Unit, ArticulationFailure](articulation_step_world(inout a))
@@ -891,7 +947,7 @@ fn articulation_step_failed(inout a: Articulation) -> bool {
     )
 }
 
-fn articulation_forward_failed(inout a: Articulation) -> bool {
+fn articulation_forward_failed(inout a: Articulation) -> bool eff [Alloc] {
     articulation_failed(
         handle Fail[ArticulationFailure] in {
             Result::Ok[Unit, ArticulationFailure](articulation_forward_dynamics(inout a))
@@ -953,7 +1009,8 @@ fn articulation_drive_failed(
     )
 }
 
-fn run_articulation(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
+fn run_articulation(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call)
+    eff [Alloc] {
     let mut k: u64 = 0;
     let params = arg_u32(in text, in ix, c, inout k);
     let lu = arg_u32(in text, in ix, c, inout k);
@@ -972,7 +1029,8 @@ fn run_articulation(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c
     }
 }
 
-fn play_articulation(inout got: ChunkSeq[u8], inout art: Articulation, in o: Slice[u32]) {
+fn play_articulation(inout got: ChunkSeq[u8], inout art: Articulation, in o: Slice[u32])
+    eff [Alloc] {
     let mut hash = zero_bytes(ARTICULATION_HASH_BYTES);
     let mut at: u64 = 0;
     loop {
@@ -1021,14 +1079,26 @@ fn play_articulation(inout got: ChunkSeq[u8], inout art: Articulation, in o: Sli
 // ---------------------------------------------------------------------------
 // Replaying a scene kind: every recorded scene of it, and at least `least` of them.
 
-// Whether the scene produced the recorded bytes.
-fn scene_matches(in text: Slice[u8], in ix: Index, c: Call, in produced: Slice[u8]) -> bool {
-    let mut token = ChunkSeq::new[u8]();
+// Reuse the scene output and its encoded form across the calls in a replay.
+struct SceneBuffers {
+    produced: ChunkSeq[u8],
+    token: ChunkSeq[u8],
+}
+
+fn scene_matches(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in produced: Slice[u8],
+    inout token: ChunkSeq[u8],
+) -> bool {
+    token.clear();
     push_bytes(inout token, in produced);
     matches(in text, in ix, c, true, in token.as_slice())
 }
 
-fn run_scene(inout got: ChunkSeq[u8], in function: Str, in text: Slice[u8], in ix: Index, c: Call) {
+fn run_scene(inout got: ChunkSeq[u8], in function: Str, in text: Slice[u8], in ix: Index, c: Call)
+    eff [Alloc] {
     if function == SCENE_WORLD {
         run_world(inout got, in text, in ix, c);
     } else if function == SCENE_SOFT {
@@ -1042,19 +1112,27 @@ fn run_scene(inout got: ChunkSeq[u8], in function: Str, in text: Slice[u8], in i
     }
 }
 
-fn replay(in function: Str, least: u64) -> bool {
+fn replay(in function: Str, least: u64) -> bool eff [Alloc] {
     let recorded = golden();
     let text = recorded.as_bytes();
     let ix = index(in text);
+    let mut buffers = SceneBuffers { produced: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
     let mut seen: u64 = 0;
     let mut all_match = true;
     for i in 0..call_count(in ix) {
         let c = call(in ix, i);
         if is_call_of(in text, c, in function) {
             seen = seen +% 1;
-            let mut got = ChunkSeq::new[u8]();
-            run_scene(inout got, in function, in text, in ix, c);
-            all_match = all_match && scene_matches(in text, in ix, c, in got.as_slice());
+            buffers.produced.clear();
+            run_scene(inout buffers.produced, in function, in text, in ix, c);
+            all_match = all_match
+                && scene_matches(
+                    in text,
+                    in ix,
+                    c,
+                    in buffers.produced.as_slice(),
+                    inout buffers.token,
+                );
         }
     }
     all_match && seen >= least
@@ -1063,7 +1141,7 @@ fn replay(in function: Str, least: u64) -> bool {
 // The exit status of a replay that found a mismatch.
 const EXIT_MISMATCH: u64 = 1;
 
-pub fn main() -> u64 {
+pub fn main() -> u64 eff [Alloc] {
     let worlds = replay(in SCENE_WORLD, LEAST_WORLD);
     let softs = replay(in SCENE_SOFT, LEAST_SOFT);
     let rigids = replay(in SCENE_RIGID, LEAST_RIGID);
