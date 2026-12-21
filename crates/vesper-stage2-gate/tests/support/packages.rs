@@ -734,6 +734,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
     ),
     (
+        "vesper-bench-pmu",
+        "tests/goldens/bench-pmu replays it, and bench_kernel_cli::native_tool_options builds it into the native measurement driver",
+    ),
+    (
         "vesper-bench-run",
         "bench_kernel_cli::native_tool_options builds the native measurement driver",
     ),
