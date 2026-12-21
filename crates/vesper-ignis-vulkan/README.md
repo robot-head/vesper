@@ -173,6 +173,8 @@ reads back colors, visibility and the depth pyramid. Given the deferred shading
 stages, mesh shading lights in a second draw from an RGBA16F attachment on
 devices with dynamic rendering local reads. A validation layer older than
 1.3.276 does not know local reads, so the device does not offer them under it.
+The package also reads a scene
+from GDeflate pages of packed triangles, decompressed on the GPU.
 `vesper/display` presents its frames to a swapchain, draws
 one into an image exported as a DMA-BUF and reports a finished frame through a
 sync fd on a Pulse driver. `vesper/stream` reads scene and compressed page data through

@@ -9,11 +9,13 @@ use @vesper-std/env::arg_bytes;
 use @vesper-std/fs::{IoError, read_path, write_stdout};
 use @vesper/ignis-vulkan-device::device::{Device, Validation, close, config_default, open};
 use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
+use @vesper/ignis-vulkan-device::gdeflate::{batch_add, batch_new};
 use @vesper/ignis-vulkan-device::native::{
     NativeShaders,
     native_deferred_supported,
     native_supported,
 };
+use @vesper/ignis-vulkan-render::pages::{PagedScene, scene_from_pages};
 use @vesper/ignis-vulkan-render::renderer::{
     Receipt,
     Renderer,
@@ -53,16 +55,31 @@ const HALF: u8 = 128;
 // A full tile of instances and one in a second, partial tile.
 const TAIL_INSTANCES: u32 = 17;
 const LAST: u32 = 16;
-// The argument places of the native stages.
-const EXPAND_ARGUMENT: u64 = 1;
-const MESH_ARGUMENT: u64 = 2;
-const FRAGMENT_ARGUMENT: u64 = 3;
-// The stages of the deferred lighting build.
-const DEFERRED_ARGUMENT: u64 = 4;
-const COVER_ARGUMENT: u64 = 5;
-const RESOLVE_ARGUMENT: u64 = 6;
+// The arguments are the device probe's, the GDeflate byte and image kernels
+// and then the native stages, followed by the deferred lighting build.
+const GDEFLATE_ARGUMENT: u64 = 1;
+const EXPAND_ARGUMENT: u64 = 3;
+const MESH_ARGUMENT: u64 = 4;
+const FRAGMENT_ARGUMENT: u64 = 5;
+const DEFERRED_ARGUMENT: u64 = 6;
+const COVER_ARGUMENT: u64 = 7;
+const RESOLVE_ARGUMENT: u64 = 8;
+// A GDeflate page of one stored block: 32 lanes of words, taken in turn. The
+// first lane starts with the final-block flag, the block type and the length,
+// so its bytes sit above those bits.
+const PAGE_WORDS: u64 = 64;
+const PAGE_LANES: u64 = 32;
+const PAGE_WORD_BYTES: u64 = 4;
+const FINAL_STORED: u32 = 1;
+const STORED_LENGTH_AT: u32 = 3;
+const FIRST_LANE_FACTOR: u64 = 524288;
+const SECOND_ROUND_FACTOR: u64 = 256;
+const LOW_WORD: u64 = 0xffffffff;
+const HIGH_WORD_AT: u64 = 32;
+// A byte short of one packed triangle.
+const PARTIAL_TRIANGLE_BYTES: u64 = 47;
 // How far a channel of the native path may be from the compute path's.
-const CHANNEL_TOLERANCE: u8 = 2;
+const CHANNEL_TOLERANCE: u32 = 2;
 // A quiet NaN.
 const NAN_BITS: u32 = 0x7fc00000;
 
@@ -500,11 +517,10 @@ fn close_to(in pixels: Slice[u8], in expected: Slice[u8]) -> bool {
         return false;
     }
     for i in 0..pixels.len() {
-        let a = pixels.try_get(i).unwrap_or(0);
-        let b = expected.try_get(i).unwrap_or(0);
-        // `u8::abs_diff` is not in the compiler that builds this probe.
-        let apart = if a > b { a -% b } else { b -% a };
-        if apart > CHANNEL_TOLERANCE {
+        // Widened so that neither bound wraps.
+        let a = widen_u32(pixels.try_get(i).unwrap_or(0));
+        let b = widen_u32(expected.try_get(i).unwrap_or(0));
+        if a > b +% CHANNEL_TOLERANCE || b > a +% CHANNEL_TOLERANCE {
             return false;
         }
     }
@@ -683,6 +699,107 @@ fn check_deferred() -> bool
     ok
 }
 
+fn push_float(inout bytes: ChunkSeq[u8], value: f32) {
+    let at = bytes.len();
+    bytes.resize(at +% PAGE_WORD_BYTES, 0);
+    bytes.try_write_u32_le(at, to_bits_f32(value));
+}
+
+fn push_packed(inout bytes: ChunkSeq[u8], v: Vec3) {
+    push_float(inout bytes, v.x);
+    push_float(inout bytes, v.y);
+    push_float(inout bytes, v.z);
+}
+
+fn packed(t: Triangle) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_packed(inout bytes, t.a);
+    push_packed(inout bytes, t.b);
+    push_packed(inout bytes, t.c);
+    push_packed(inout bytes, t.albedo);
+    bytes
+}
+
+fn or_word(inout page: ChunkSeq[u8], word: u64, bits: u32) {
+    let at = word *% PAGE_WORD_BYTES;
+    let held = page.as_slice().try_read_u32_le(at).unwrap_or(0);
+    page.try_write_u32_le(at, held | bits);
+}
+
+// A page that stores `data`, which holds at most two bytes a lane.
+fn stored_page(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE_WORDS *% PAGE_WORD_BYTES, 0);
+    let length = wrapping_u32(data.len());
+    or_word(inout page, 0, FINAL_STORED | (length << STORED_LENGTH_AT));
+    for i in 0..data.len() {
+        let lane = i % PAGE_LANES;
+        let first = if lane == 0 { FIRST_LANE_FACTOR } else { 1 };
+        let round = if i < PAGE_LANES {
+            1
+        } else {
+            SECOND_ROUND_FACTOR
+        };
+        let byte = widen_u64(widen_u32(data.try_get(i).unwrap_or(0)));
+        let bits = byte *% first *% round;
+        or_word(inout page, lane, wrapping_u32(bits & LOW_WORD));
+        or_word(inout page, lane +% PAGE_LANES, wrapping_u32(bits >> HIGH_WORD_AT));
+    }
+    page
+}
+
+// A scene of the wall from one page that stores the first `length` bytes of its
+// triangle.
+fn paged(in d: Device, in kernel: Slice[u8], inout ids: SceneIds, length: u64) -> PagedScene
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut data = packed(back());
+    data.truncate(length);
+    let page = stored_page(in data.as_slice());
+    let mut pages = batch_new();
+    let added = batch_add(inout pages, in page.as_slice(), length);
+    if !is_ok(added) {
+        return PagedScene::PagesNotDecoded(added);
+    }
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    scene_from_pages(in d, in kernel, inout ids, in instances.as_slice(), in pages)
+}
+
+fn draws_page(in d: Device, in scene: Scene) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 1, 1), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = render(in d, inout r, in scene, 0.0);
+            let ok = expect(
+                render_ok(frame.status) && sample(in r, frame.receipt, centre(), BLUE) > HALF,
+                in "pages: a compressed page becomes a rendered scene",
+            );
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "pages: the renderer is created"),
+    }
+}
+
+fn check_pages(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let kernel = match argument_file(GDEFLATE_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return say(in "pages: no compiled kernel given, skipped"),
+    };
+    let mut ids = scene_ids();
+    let whole = packed(back()).len();
+    let partial = match paged(in d, in kernel.as_slice(), inout ids, PARTIAL_TRIANGLE_BYTES) {
+        PagedScene::PagesRefused(error) => error == SceneError::ShortStream,
+        _ => false,
+    };
+    let refused = expect(partial, in "pages: a partial triangle is refused");
+    match paged(in d, in kernel.as_slice(), inout ids, whole) {
+        PagedScene::PagesRead(scene) => draws_page(in d, in scene) && refused,
+        _ => expect(false, in "pages: the page is decoded and read"),
+    }
+}
+
 fn check_native(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
     match arg_bytes(EXPAND_ARGUMENT) {
         Option::Some(_) => {},
@@ -709,6 +826,7 @@ fn run() -> bool
     ok = check_pyramid(in d) && ok;
     ok = check_shadow(in d) && ok;
     ok = check_offscreen(in d) && ok;
+    ok = check_pages(in d) && ok;
     ok = check_native(in d) && ok;
     close(in d);
     ok = check_deferred() && ok;
