@@ -45,6 +45,7 @@ use ported as imp;
 
 /// The generated binding over `@vesper/warp-streams` (`packages/vesper-warp-streams`).
 #[allow(unsafe_code, dead_code, clippy::all)]
+#[rustfmt::skip]
 #[path = "../port/streams_binding.rs"]
 pub(crate) mod port_streams;
 
