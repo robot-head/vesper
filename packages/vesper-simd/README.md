@@ -1,0 +1,65 @@
+# @vesper/simd: SIMD scanner and scalable vectors
+
+This package implements the delimiter-count and XOR scanner of
+[manuscript §13](../../docs/manuscript/README.md) and the portable profile of
+§14.3's length-agnostic `u8` vectors.
+
+## Scanner
+
+`scan(in data, delimiter)` answers the number of bytes equal to `delimiter` and
+the XOR of all bytes. It loads whole 16-byte chunks as vectors when
+`Isa::supported[Baseline128]()` and takes the remaining bytes one at a time, so
+no load runs past the slice. Without Baseline128 it uses the scalar arm in
+`vvec`.
+
+`src/scanner.ves` also writes the scanner as a block program encoded by the
+Vesper native backend, with the C ABI
+`(const uint8_t *, uint64_t, uint8_t, uint8_t *) -> uint64_t` under the symbol
+`vesper_simd_scan_baseline128_v1`:
+
+- `scanner_code(target)` answers the machine code for x86-64 System V, AArch64
+  or Windows x64.
+- `emit_object(target, profile)` answers an x86_64 or AArch64 Linux ELF object,
+  and `metadata(target)` its ABI, codegen version, settings, enabled ISA flags,
+  vector width and tail strategy.
+
+The baseline is SSE3, SSSE3, SSE4.1 and SSE4.2 on x86-64 and NEON on AArch64;
+`check_features` and `profile_support` decide whether a host with given
+features runs it. Only `Baseline128` has code: `Avx2`, `Avx512`, `Sve2` and
+`Rvv1` answer `UnsupportedProfile`.
+
+## Vector profile
+
+`@vesper/simd::vector` is the portable reference for length-agnostic vectors:
+`Scalar::new(lanes)` (1 to 256), `LaneMask`, and `LaneVector` with masked loads
+and stores, comparisons, lane-wise operations and reductions. A strip may run
+past the end of a slice; an active lane past it is `OutOfBounds`.
+
+## Scalable hardware
+
+[`@vesper/simd-host`](../vesper-simd-host) is the AArch64 SVE and RISC-V
+Vector 1.0 runtime. Kernels written with `VVec[Sve2, u8]` compile to calls of
+its `vesper_scalable_u8`, so a program that runs one links that package. It
+also answers the running CPU's vector length, selects the RVV register group
+and scans a buffer in one block of vector instructions.
+
+## Checks
+
+```sh
+aspect acceptance test-goldens                 # tests/executable/simd
+aspect ci check-simd-lean-model                # lean/SimdScanner.lean
+aspect ci test-scalable-vectors                # the runtime under QEMU
+```
+
+The object acceptance runs build the emitter with the Stage 2 seed and run its
+objects against scalar references, with guard pages on x86-64 and under QEMU on
+AArch64:
+
+```sh
+aspect bootstrap stage2 -- run bootstrap/stage2-seed/stage2.wasm packages/vesper-simd-native /tmp/simd-native.wasm
+aspect acceptance test-simd-x86-64 -- --native-component /tmp/simd-native.wasm
+aspect acceptance test-simd-aarch64 -- --native-component /tmp/simd-native.wasm
+```
+
+The Lean model covers the scanner's algorithm and the bounds of its reads, not
+the native backend's instruction selection or machine code.

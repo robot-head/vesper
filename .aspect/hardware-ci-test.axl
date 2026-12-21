@@ -6,35 +6,31 @@ def _equal(actual, expected):
     if actual != expected:
         fail("Expected %r, got %r" % (expected, actual))
 
-def _vectors(target, require):
+def _vectors(target, entry):
     calls = []
 
-    def run(tool, args, env):
-        calls.append((tool, args, env))
+    def run(tool, args):
+        calls.append((tool, args))
 
     compiler = "/stage2/vesper"
-    run_scalable_suite(run, target, "test-linker", compiler)
-    run_scalable_suite(run, target, "test-linker", compiler, "qemu -L /toolchain", "cpu,vector=on", require)
-    run_scalable_suite(run, target, "test-linker", compiler, "qemu -L /toolchain", "cpu,vector=off", require, absent = True)
-    prefix = "CARGO_TARGET_" + target.replace("-", "_").upper()
-    base = ["test", "--locked", "--release", "--target", target]
-    tests = [["-p", "vesper-simd", "--test", "vvec"]]
-    entry = "mark_sve" if require == "VESPER_REQUIRE_SVE" else "mark_rvv"
-    obj = "./target/" + entry + ".o"
-    _equal(calls[:1], [
-        (compiler, ["emit", "crates/vesper-simd/tests/source.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj], {}),
-    ])
-    expected = []
-    for cpu in ["", "on", "off"]:
-        for args in tests:
-            env = {prefix + "_LINKER": "test-linker", "VESPER_PORT_COMPILER": compiler}
-            if cpu:
-                env[prefix + "_RUNNER"] = "qemu -L /toolchain -cpu cpu,vector=" + cpu
-                env[require] = "1" if cpu == "on" else "0"
-            if args == tests[0]:
-                env[prefix + "_RUSTFLAGS"] = "--cfg vesper_scalable_source -C link-arg=" + obj
-            expected.append(("cargo", base + args + (["--", "--nocapture"] if cpu else ["--no-run"]), env))
-    _equal(calls[1:], expected)
+    qemu = "qemu -L /toolchain"
+    cpus = ["cpu,vl=1", "cpu,vl=2"]
+    run_scalable_suite(run, lambda text: None, target, "test-linker", qemu, cpus, "cpu,vector=off", "/out")
+    run_scalable_suite(run, lambda text: None, target, "test-linker", qemu, cpus, "cpu,vector=off", "/out", compiler = compiler)
+    flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+    sources = ["./.aspect/fixtures/simd-scalable.c", "./packages/vesper-simd-host/c/scalable.c"]
+    obj = "/out/" + entry + ".o"
+    binary = "/out/simd-scalable"
+    runs = [
+        ("qemu", ["-L", "/toolchain", "-cpu", cpu, binary, mode])
+        for cpu, mode in [("cpu,vl=1", "present"), ("cpu,vl=2", "present"), ("cpu,vector=off", "absent")]
+    ]
+    runtime = [("test-linker", flags + sources + ["-o", binary])] + runs
+    kernel = [
+        (compiler, ["emit", "./.aspect/fixtures/simd-scalable.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj]),
+        ("test-linker", flags + ["-DSOURCE_KERNEL=" + entry] + sources + [obj, "-o", binary]),
+    ] + runs
+    _equal(calls, runtime + kernel)
 
 def _device(initial, statuses, discovered, expected, status, message = []):
     calls = []
@@ -79,8 +75,8 @@ def _kafka(expected, checksum):
     _equal(calls, plan)
 
 def _test(ctx: TaskContext) -> int:
-    _vectors("aarch64-unknown-linux-gnu", "VESPER_REQUIRE_SVE")
-    _vectors("riscv64gc-unknown-linux-gnu", "VESPER_REQUIRE_RVV")
+    _vectors("aarch64-unknown-linux-gnu", "mark_sve")
+    _vectors("riscv64gc-unknown-linux-gnu", "mark_rvv")
     modprobe = ["sudo", "modprobe", "udmabuf"]
     install = ["sudo", "apt-get", "install", "-y", "--no-install-recommends", "linux-modules-extra-test-kernel"]
     chmod = ["sudo", "chmod", "a+rw", "/dev/udmabuf"]
