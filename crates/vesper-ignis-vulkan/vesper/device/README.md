@@ -9,6 +9,7 @@ The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan ba
 | `host_copy.ves` | RGBA8 uploads and downloads with `VK_EXT_host_image_copy`, where the device has it |
 | `kernel.ves` | one waited dispatch of a compute kernel over storage buffers and an optional storage image |
 | `gdeflate.ves` | GDeflate pages decoded on the GPU into bytes or an RGBA8 texture, with the SPIR-V of `../../shaders/scene/gdeflate.slang` that the caller passes |
+| `material.ves` | one cooperative-matrix tile of latent samples decoded in FP16 on a subgroup, with the device's tile size, the SPIR-V of `../../shaders/scene/material.slang` that the caller passes, and typed refusal where the device has no tile |
 | `pipeline.ves` | compute pipelines with a push-descriptor set layout built from a shader's reflected bindings |
 | `graphics.ves` | graphics pipelines for dynamic rendering with color, depth and stencil attachments, and the recording of one draw |
 | `queue.ves` | timeline semaphores, recordings of dispatches, draws, fills, copies, buffer and image dependencies and split-barrier events, submission with waits and signals, and waiting |

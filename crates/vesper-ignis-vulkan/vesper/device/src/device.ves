@@ -34,6 +34,7 @@ use self::layout::{
     API_PATCH_MASK,
     Api,
     ApplicationInfo,
+    CooperativeMatrixFeatures,
     DeviceCreateInfo,
     DeviceQueueCreateInfo,
     DriverProperties,
@@ -56,6 +57,7 @@ use self::layout::{
     U32_BYTES,
     VALIDATION_FEATURE_SYNC,
     ValidationFeatures,
+    Vulkan11Features,
     Vulkan12Features,
     Vulkan13Features,
     WORD_BYTES,
@@ -80,6 +82,7 @@ const MEMORY_FD_EXTENSION: Str = "VK_KHR_external_memory_fd";
 const DMA_BUF_EXTENSION: Str = "VK_EXT_external_memory_dma_buf";
 const FOREIGN_QUEUE_EXTENSION: Str = "VK_EXT_queue_family_foreign";
 const HOST_IMAGE_COPY_EXTENSION: Str = "VK_EXT_host_image_copy";
+const COOPERATIVE_MATRIX_EXTENSION: Str = "VK_KHR_cooperative_matrix";
 // Room for one extension name and its NUL in a create block.
 const EXTENSION_SLOT: u64 = 40;
 const APPLICATION_NAME: Str = "vesper-ignis-vulkan";
@@ -162,6 +165,9 @@ pub const FLAG_SEMAPHORE_FD: u32 = 1024;
 pub const FLAG_DMA_BUF: u32 = 2048;
 // `VK_EXT_host_image_copy` is enabled, with its feature.
 pub const FLAG_HOST_IMAGE_COPY: u32 = 4096;
+// `VK_KHR_cooperative_matrix` is enabled, with FP16 storage and arithmetic and
+// the Vulkan memory model it needs.
+pub const FLAG_COOPERATIVE_MATRIX: u32 = 8192;
 
 // A Vulkan 1.3 device with synchronization2, timeline semaphores, dynamic
 // rendering and push descriptors.
@@ -568,12 +574,30 @@ enum FeatureBlock: _ {
     Vulkan12 = 240,
     Vulkan13 = 448,
     HostImageCopy = 528,
-    Bytes = 552,
+    Vulkan11 = 552,
+    CooperativeMatrix = 616,
+    Bytes = 640,
+}
+
+// Whether the queried features in `s` allow FP16 cooperative matrices.
+fn has_matrix_features(in s: Block) -> bool eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let matrix = get32(
+        in s,
+        FeatureBlock::CooperativeMatrix + CooperativeMatrixFeatures::CooperativeMatrix,
+    );
+    let storage = get32(in s, FeatureBlock::Vulkan11 + Vulkan11Features::StorageBuffer16BitAccess);
+    let uniform = get32(
+        in s,
+        FeatureBlock::Vulkan11 + Vulkan11Features::UniformAndStorageBuffer16BitAccess,
+    );
+    let half = get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::ShaderFloat16);
+    let model = get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::VulkanMemoryModel);
+    matrix != 0 && storage != 0 && uniform != 0 && half != 0 && model != 0
 }
 
 // The optional device extensions in `exts`, as device flags. Host image copy
-// also needs its feature.
-fn optional_flags(in exts: Listing, host_copy_feature: bool) -> u32
+// and cooperative matrices also need their features.
+fn optional_flags(in exts: Listing, host_copy_feature: bool, matrix_features: bool) -> u32
     eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let stride = EXTENSION_PROPERTIES_BYTES;
     let mut flags: u32 = 0;
@@ -593,6 +617,11 @@ fn optional_flags(in exts: Listing, host_copy_feature: bool) -> u32
         && has_name(in exts.block, exts.count, stride, in HOST_IMAGE_COPY_EXTENSION)
     {
         flags = flags | FLAG_HOST_IMAGE_COPY;
+    }
+    if matrix_features
+        && has_name(in exts.block, exts.count, stride, in COOPERATIVE_MATRIX_EXTENSION)
+    {
+        flags = flags | FLAG_COOPERATIVE_MATRIX;
     }
     flags
 }
@@ -642,6 +671,18 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         addr(in s, FeatureBlock::HostImageCopy),
     );
     put32(inout s, FeatureBlock::HostImageCopy, St::PhysicalDeviceHostImageCopyFeatures);
+    put64(
+        inout s,
+        FeatureBlock::HostImageCopy + Header::PNext,
+        addr(in s, FeatureBlock::Vulkan11),
+    );
+    put32(inout s, FeatureBlock::Vulkan11, St::Vulkan11Features);
+    put64(
+        inout s,
+        FeatureBlock::Vulkan11 + Header::PNext,
+        addr(in s, FeatureBlock::CooperativeMatrix),
+    );
+    put32(inout s, FeatureBlock::CooperativeMatrix, St::PhysicalDeviceCooperativeMatrixFeatures);
     flush(in s);
     IgnisVk::vkGetPhysicalDeviceFeatures2(physical, s.base);
     pull(inout s);
@@ -666,6 +707,7 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         FeatureBlock::HostImageCopy + HostImageCopyFeatures::HostImageCopy,
     )
         != 0;
+    let matrix_features = has_matrix_features(in s);
     release(in s);
     if timeline == 0 || sync2 == 0 || dynamic == 0 {
         why = Missing::RequiredFeature;
@@ -678,7 +720,7 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         EXTENSION_PROPERTIES_BYTES,
         in PUSH_DESCRIPTOR_EXTENSION,
     );
-    let optional = optional_flags(in exts, host_copy_feature);
+    let optional = optional_flags(in exts, host_copy_feature, matrix_features);
     release(in exts.block);
     if !push {
         why = Missing::PushDescriptor;
@@ -819,9 +861,11 @@ enum DeviceBlock: _ {
     Vulkan13 = 344,
     CreateInfo = 424,
     ExtensionPointers = 496,
-    ExtensionNames = 552,
-    HostImageCopy = 832,
-    Bytes = 856,
+    ExtensionNames = 560,
+    HostImageCopy = 880,
+    Vulkan11 = 904,
+    CooperativeMatrix = 968,
+    Bytes = 992,
 }
 
 // Distinct family indices among `families`, in order.
@@ -874,7 +918,38 @@ fn put_device_extensions(inout s: Block, flags: u32) -> u64
         put_extension(inout s, pointers, names, n, in HOST_IMAGE_COPY_EXTENSION);
         n = n + 1;
     }
+    if (flags & FLAG_COOPERATIVE_MATRIX) != 0 {
+        put_extension(inout s, pointers, names, n, in COOPERATIVE_MATRIX_EXTENSION);
+        n = n + 1;
+    }
     n
+}
+
+// Writes the feature structures of the optional flags in `flags` and returns
+// the address of the first, or 0 for none.
+fn put_optional_features(inout s: Block, flags: u32) -> u64
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut next: u64 = 0;
+    if (flags & FLAG_COOPERATIVE_MATRIX) != 0 {
+        let matrix: u64 = DeviceBlock::CooperativeMatrix;
+        put32(inout s, matrix, St::PhysicalDeviceCooperativeMatrixFeatures);
+        put32(inout s, matrix + CooperativeMatrixFeatures::CooperativeMatrix, 1);
+        let vulkan11: u64 = DeviceBlock::Vulkan11;
+        put32(inout s, vulkan11, St::Vulkan11Features);
+        put32(inout s, vulkan11 + Vulkan11Features::StorageBuffer16BitAccess, 1);
+        put32(inout s, vulkan11 + Vulkan11Features::UniformAndStorageBuffer16BitAccess, 1);
+        let chained = addr(in s, matrix);
+        put64(inout s, vulkan11 + Header::PNext, chained);
+        next = addr(in s, vulkan11);
+    }
+    if (flags & FLAG_HOST_IMAGE_COPY) != 0 {
+        let host: u64 = DeviceBlock::HostImageCopy;
+        put32(inout s, host, St::PhysicalDeviceHostImageCopyFeatures);
+        put32(inout s, host + HostImageCopyFeatures::HostImageCopy, 1);
+        put64(inout s, host + Header::PNext, next);
+        next = addr(in s, host);
+    }
+    next
 }
 
 // A device on `p` with the queues of `families` and the features Ignis
@@ -910,21 +985,18 @@ fn create_device(in p: Picked, families: Families) -> u64
     if (p.flags & FLAG_SEPARATE_DEPTH_STENCIL) != 0 {
         put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::SeparateDepthStencilLayouts, 1);
     }
+    if (p.flags & FLAG_COOPERATIVE_MATRIX) != 0 {
+        put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::ShaderFloat16, 1);
+        put32(inout s, DeviceBlock::Vulkan12 + Vulkan12Features::VulkanMemoryModel, 1);
+    }
     put32(inout s, DeviceBlock::Vulkan13, St::Vulkan13Features);
     put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::Synchronization2, 1);
     put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::DynamicRendering, 1);
     if (p.flags & FLAG_MAINTENANCE4) != 0 {
         put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::Maintenance4, 1);
     }
-    if (p.flags & FLAG_HOST_IMAGE_COPY) != 0 {
-        put64(
-            inout s,
-            DeviceBlock::Vulkan13 + Header::PNext,
-            addr(in s, DeviceBlock::HostImageCopy),
-        );
-        put32(inout s, DeviceBlock::HostImageCopy, St::PhysicalDeviceHostImageCopyFeatures);
-        put32(inout s, DeviceBlock::HostImageCopy + HostImageCopyFeatures::HostImageCopy, 1);
-    }
+    let optional = put_optional_features(inout s, p.flags);
+    put64(inout s, DeviceBlock::Vulkan13 + Header::PNext, optional);
     put32(inout s, DeviceBlock::CreateInfo, St::DeviceCreateInfo);
     put64(inout s, DeviceBlock::CreateInfo + Header::PNext, addr(in s, DeviceBlock::Vulkan12));
     put32(
