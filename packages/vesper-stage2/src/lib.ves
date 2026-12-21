@@ -294,8 +294,9 @@ const EXE_BUILDER_PACKAGE: Str = "packages/vesper-exe-builder";
 const THREADS_ENV: Str = "VESPER_STAGE2_THREADS";
 // Parallelism of this compilation, independent of the output's ABI.
 const JOBS_ENV: Str = "VESPER_STAGE2_JOBS";
+const INVALID_JOB_COUNT: Str = "expected a positive thread count within the compiler's capacity";
 const PREVIEW3_ENV: Str = "VESPER_STAGE2_WASIP3";
-// The exit code of a `THREADS_ENV` that is not a decimal count.
+// The exit code for an invalid worker count or job limit.
 const BAD_THREADS: u64 = 13;
 // The wasi:thread-spawn argument is a positive signed i32.
 const MAX_WORKER_INDEX: u64 = 2147483647;
@@ -502,15 +503,20 @@ pub fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: 
     write_sidecar(in out_wasm, in ".stage", in log.as_slice());
 }
 
-pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
+// Heap use varies with the active worker count. Keep it in the .stage
+// progress log so diagnostics are reproducible across schedules.
+fn error_text(in stage: Str, in detail: Slice[u8]) -> ChunkSeq[u8] {
     let mut msg = ChunkSeq::new[u8]();
     msg.extend(in "stage2 error (stage=".as_bytes());
     msg.extend(in stage.as_bytes());
-    msg.extend(in ", heap_mib=".as_bytes());
-    push_decimal(inout msg, stage2_heap_mark() >> 20);
     msg.extend(in "): ".as_bytes());
     msg.extend(in detail);
     msg.push(10);
+    msg
+}
+
+pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
+    let msg = error_text(in stage, in detail);
     write_sidecar(in out_wasm, in ".err.txt", in msg.as_slice());
 }
 
@@ -2981,6 +2987,11 @@ fn threads_of(in text: Slice[u8]) -> Option[u64] {
 }
 
 test {
+    fn test_diagnostics_exclude_worker_heap_usage() -> bool {
+        let msg = error_text(in "typecheck", in "missing binding".as_bytes());
+        msg.as_slice().eq(in "stage2 error (stage=typecheck): missing binding\n".as_bytes())
+    }
+
     fn test_worker_count_rejects_wrapping_inputs() -> bool {
         threads_of(in "".as_bytes()) == Option::Some(0)
             && threads_of(in "4".as_bytes()) == Option::Some(4)
@@ -3932,11 +3943,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::None => String::new(),
     };
     if let Option::Some(v) = var(in JOBS_ENV) {
-        let jobs = match threads_of(in v.as_bytes()) {
-            Option::Some(count) => count,
-            Option::None => return BAD_THREADS,
-        };
+        let jobs = threads_of(in v.as_bytes()).unwrap_or(0);
         if jobs == 0 || jobs > stage2_lanes() {
+            write_err_header(in out_wasm.as_str(), in JOBS_ENV, in INVALID_JOB_COUNT.as_bytes());
             return BAD_THREADS;
         }
         stage2_limit_lanes(jobs);
