@@ -28,6 +28,8 @@ mod codec;
 mod kafka;
 #[path = "kafka_bench.rs"]
 mod kafka_bench;
+#[path = "kafka_membership.rs"]
+mod membership;
 #[path = "kafka_producer.rs"]
 mod producer;
 pub use kafka::{
