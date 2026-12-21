@@ -4031,14 +4031,24 @@ const WIDEN_U8: Str = "widen_u8";
 const WIDEN_U32: Str = "widen_u32";
 const WIDEN_U64: Str = "widen_u64";
 
-// Unsigned scalars already occupy one zero-extended word. A move
-// preserves the original range for widening and identity conversions.
-fn unsigned_widen(in lw: Lw, op: u32, src: Sh, dst: Sh) -> bool {
+const WRAP_I64: Str = "wrapping_i64";
+const WRAP_U64: Str = "wrapping_u64";
+
+// A move preserves the source range fact. Only reinterpret signedness
+// at a direct return, where the caller uses the declared result kind.
+// Unsigned widening preserves the range even for later local uses.
+fn word_conversion(in lw: Lw, op: u32, src: Sh, dst: Sh, returned: bool) -> bool {
     if src.n != 1 || dst.n != 1 || lw.sword(src.a).pn != 0 || lw.sword(dst.a).pn != 0 {
         return false;
     }
     let from_kind = sh_kind(in lw, src, 0);
     let to_kind = sh_kind(in lw, dst, 0);
+    if returned && from_kind == K_I64 && to_kind == K_U64 {
+        return lw.c.names.spells(op, in WRAP_U64.as_bytes());
+    }
+    if returned && from_kind == K_U64 && to_kind == K_I64 {
+        return lw.c.names.spells(op, in WRAP_I64.as_bytes());
+    }
     if to_kind == K_U8 {
         return from_kind == K_U8 && lw.c.names.spells(op, in WIDEN_U8.as_bytes());
     }
@@ -4381,7 +4391,8 @@ fn inline_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff 
     true
 }
 
-fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fail[VErr]] {
+fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned: bool)
+    eff [Fail[VErr]] {
     let a = ins.a;
     let op = ins.op;
     let sy = lw.sy;
@@ -4545,7 +4556,7 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
         let (dst, ds) = value_of(inout lw, inout fl, dest, ins.ty);
         if o == sy.bang && k == K_BOOL {
             push(inout fl, lir(LIR_NOT, 0, 0, dst, x, 0));
-        } else if unsigned_widen(in lw, o, s, ds) {
+        } else if word_conversion(in lw, o, s, ds, returned) {
             push(inout fl, lir(LIR_MOVE, 0, 0, dst, x, 0));
         } else if o == sy.minus && k == K_F64 {
             push(inout fl, lir(LIR_FNEG, 0, 0, dst, x, 0));
@@ -5012,13 +5023,14 @@ fn define(inout lw: Lw, inout fl: Fl, v: u64, ty: u32) eff [Fail[VErr]] {
 }
 
 // `instruction`, tolerated in coverage mode.
-fn instruction_or_record(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fail[VErr]] {
+fn instruction_or_record(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned: bool)
+    eff [Fail[VErr]] {
     if !fl.tolerant {
-        instruction(inout lw, inout fl, in plan, ins);
+        instruction(inout lw, inout fl, in plan, ins, returned);
         return;
     }
     let e = handle Fail[VErr] in {
-        instruction(inout lw, inout fl, in plan, ins);
+        instruction(inout lw, inout fl, in plan, ins, returned);
         err(E_NONE, ChunkSeq::new[u8]())
     } with {
         return v => v,
@@ -5195,7 +5207,7 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
             if let Option::Some(at) = literal_read(in lw, ins, next, add(b.i0, b.ic)) {
                 if at != next {
                     let index = lw.p.inst(next);
-                    instruction(inout lw, inout fl, in plan, index);
+                    instruction(inout lw, inout fl, in plan, index, false);
                 }
                 emit_literal_read(inout lw, inout fl, ins, next, at);
                 resume_at = inc(at);
@@ -5225,7 +5237,8 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
                 push(inout fl, lir(LIR_JUMP, 0, 0, inc(me.label), 0, 0));
                 continue;
             }
-            instruction_or_record(inout lw, inout fl, in plan, ins);
+            let returned = inc(j) == b.ic && b.term == Term::Return && lw.op(b.ta) == w(ins.dest);
+            instruction_or_record(inout lw, inout fl, in plan, ins, returned);
         }
         if tail {
             continue;
