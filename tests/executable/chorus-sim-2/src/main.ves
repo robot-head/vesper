@@ -22,6 +22,19 @@ const FAILED_CONFIG_OF: u64 = 8;
 const FAILED_REFUSAL: u64 = 9;
 const FAILED_REMOVED_SERVERS: u64 = 10;
 
+// The seeds of each sweep.
+const QUORUM_SEEDS: u64 = 300;
+const SNAPSHOT_SEEDS: u64 = 400;
+const MEMBERSHIP_SEEDS: u64 = 400;
+const REMOVAL_SEEDS: u64 = 200;
+// The progress a sweep must make: entries committed per seed, and in all.
+const MIN_COMMITTED_PER_SEED: u64 = 5;
+const MIN_COMMITTED_WITH_SNAPSHOTS: u64 = 2000;
+const MIN_COMMITTED_WITH_CHANGES: u64 = 1200;
+// At most one removal run in this many has an election its removals do not
+// explain.
+const SEEDS_PER_EXTRA_ELECTION: u64 = 20;
+
 // The log command that carries a membership, as `CONFIG_FLAG` marks it.
 const CONFIG_BIT: u64 = 9223372036854775808;
 
@@ -49,7 +62,11 @@ fn sweep(nodes: u64, first: u64, count: u64) -> u64 eff [Ffi[DurableOs]] {
         partitioned = partitioned +% r.stats.partitioned;
         duplicated = duplicated +% r.stats.duplicated;
     }
-    if crashes == 0 || partitioned == 0 || duplicated == 0 || committed <= 5 *% count {
+    if crashes == 0
+        || partitioned == 0
+        || duplicated == 0
+        || committed <= MIN_COMMITTED_PER_SEED *% count
+    {
         return FAILED_SWEEP_PROGRESS;
     }
     0
@@ -59,7 +76,7 @@ fn undersized_quorum_is_caught(nodes: u64) -> u64 eff [Ffi[DurableOs]] {
     let mut cfg = default_cfg(nodes);
     cfg.quorum = QuorumKind::HalfFloor;
     let mut elections_broken: u64 = 0;
-    for seed in 0..300 {
+    for seed in 0..QUORUM_SEEDS {
         let r = run_cluster(seed, in cfg);
         if r.error.fault != RunFault::None {
             return FAILED_QUORUM;
@@ -113,7 +130,8 @@ fn tampered_journal_is_refused() -> u64 eff [Ffi[DurableOs]] {
     let mut journal = a.journal;
     journal.seed = journal.seed ^ 1;
     let r = replay_cluster(9, in cfg, in journal);
-    if r.error.fault != RunFault::Kernel {
+    // The error names the journal event that the replay diverged at.
+    if r.error.fault != RunFault::Kernel || r.error.value == 0 {
         return FAILED_REPLAY;
     }
     0
@@ -143,7 +161,7 @@ fn snapshots_catch_up_followers() -> u64 eff [Ffi[DurableOs]] {
     let mut installed: u64 = 0;
     let mut compactions: u64 = 0;
     let mut committed: u64 = 0;
-    for seed in 0..400 {
+    for seed in 0..SNAPSHOT_SEEDS {
         let r = run_cluster(seed, in cfg);
         if !clean(in r) {
             return FAILED_SNAPSHOTS;
@@ -153,7 +171,11 @@ fn snapshots_catch_up_followers() -> u64 eff [Ffi[DurableOs]] {
         compactions = compactions +% r.stats.compactions;
         committed = committed +% r.check.committed;
     }
-    if compactions == 0 || sent == 0 || installed == 0 || committed <= 2000 {
+    if compactions == 0
+        || sent == 0
+        || installed == 0
+        || committed <= MIN_COMMITTED_WITH_SNAPSHOTS
+    {
         return FAILED_SNAPSHOTS;
     }
     0
@@ -178,7 +200,7 @@ fn membership_changes_keep_safety() -> u64 eff [Ffi[DurableOs]] {
     let mut committed: u64 = 0;
     let mut grew: u64 = 0;
     let mut shrank: u64 = 0;
-    for seed in 0..400 {
+    for seed in 0..MEMBERSHIP_SEEDS {
         let r = run_cluster(seed, in cfg);
         if !clean(in r) {
             return FAILED_MEMBERSHIP;
@@ -198,7 +220,7 @@ fn membership_changes_keep_safety() -> u64 eff [Ffi[DurableOs]] {
             }
         }
     }
-    if changes == 0 || grew == 0 || shrank == 0 || committed <= 1200 {
+    if changes == 0 || grew == 0 || shrank == 0 || committed <= MIN_COMMITTED_WITH_CHANGES {
         return FAILED_MEMBERSHIP;
     }
     0
@@ -262,7 +284,7 @@ fn removed_servers_do_not_disrupt() -> u64 eff [Ffi[DurableOs]] {
     cfg.partitions = false;
     cfg.drop_per_mille = 0;
     cfg.duplicate_per_mille = 0;
-    let count: u64 = 200;
+    let count: u64 = REMOVAL_SEEDS;
     let mut extra: u64 = 0;
     let mut changes: u64 = 0;
     for seed in 0..count {
@@ -276,7 +298,7 @@ fn removed_servers_do_not_disrupt() -> u64 eff [Ffi[DurableOs]] {
             extra = extra +% (r.stats.leaders_elected -% expected);
         }
     }
-    if changes <= count || extra *% 20 > count {
+    if changes <= count || extra *% SEEDS_PER_EXTRA_ELECTION > count {
         return FAILED_REMOVED_SERVERS;
     }
     0
