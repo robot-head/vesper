@@ -49,6 +49,16 @@ const RUNTIME_INFO: u64 = 8;
 // frame register) and one two-byte slot for each unwind code.
 const HEADER: u64 = 4;
 const SLOT: u64 = 2;
+// The header's fields (version and flags, prologue size, code count, frame register) and the
+// bytes of a slot (the offset of the instruction end it describes, then the operation).
+const HEADER_VERSION: u64 = 0;
+const HEADER_PROLOGUE: u64 = 1;
+const HEADER_CODES: u64 = 2;
+const HEADER_FRAME: u64 = 3;
+const SLOT_OFFSET: u64 = 0;
+const SLOT_OPERATION: u64 = 1;
+// A row's three address cells each have one relocation.
+const ROW_RELOCATIONS: u64 = 3;
 const WORD: u64 = 8;
 const VECTOR: u64 = 16;
 const VERSION_ONE_NO_HANDLER: u8 = 1;
@@ -88,6 +98,8 @@ const REG_SHIFT: u8 = 3;
 const DISP8: u8 = 0x40;
 const DISP32: u8 = 0x80;
 const BYTE_RADIX: u64 = 256;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
 const MAX_I8: u64 = 127;
 
 // The words of one unwind row: where the function begins and ends in `.text`,
@@ -174,7 +186,7 @@ pub fn rows(in b: Slice[u8], in l: Layout) -> ChunkSeq[u64] eff [Fail[Refusal]] 
         }
     }
     // Each row owns three relocations: no more and no fewer.
-    if relocation_count(in b, in l, pdata) != count *% 3 {
+    if relocation_count(in b, in l, pdata) != count *% ROW_RELOCATIONS {
         refuse(Why::OrphanUnwindRelocations, relocation_count(in b, in l, pdata));
     }
     let mut next_info: u64 = 0;
@@ -190,7 +202,7 @@ pub fn rows(in b: Slice[u8], in l: Layout) -> ChunkSeq[u64] eff [Fail[Refusal]] 
         if info +% HEADER > programs.len() {
             refuse(Why::TruncatedUnwindInfo, info);
         }
-        let codes = read(in programs, info +% 2, 1);
+        let codes = read(in programs, info +% HEADER_CODES, 1);
         let used = HEADER +% codes *% SLOT;
         let length = (used +% RVA -% 1) / RVA *% RVA;
         next_info = info +% length;
@@ -314,10 +326,10 @@ fn validate(in code: Slice[u8], in record: Slice[u8]) eff [Fail[Refusal]] {
     if record.len() < HEADER {
         refuse(Why::MissingHeader, 0);
     }
-    let version = record.try_get(0).unwrap_or(0);
-    let length = widen_u64(record.try_get(1).unwrap_or(0));
-    let count = widen_u64(record.try_get(2).unwrap_or(0));
-    let frame = record.try_get(3).unwrap_or(0);
+    let version = record.try_get(HEADER_VERSION).unwrap_or(0);
+    let length = widen_u64(record.try_get(HEADER_PROLOGUE).unwrap_or(0));
+    let count = widen_u64(record.try_get(HEADER_CODES).unwrap_or(0));
+    let frame = record.try_get(HEADER_FRAME).unwrap_or(0);
     let mut end = length;
     if version != VERSION_ONE_NO_HANDLER || end >= code.len() || count == 0 || frame != 0 {
         refuse(Why::InvalidVersionFlagsPrologueSizeOrFrameRegister, end);
@@ -329,8 +341,8 @@ fn validate(in code: Slice[u8], in record: Slice[u8]) eff [Fail[Refusal]] {
     let mut saved = ChunkSeq::new[u64]();
     let mut allocated = false;
     while slot < count {
-        let at = widen_u64(record.try_get(HEADER +% slot *% SLOT).unwrap_or(0));
-        let operation = record.try_get(HEADER +% slot *% SLOT +% 1).unwrap_or(0);
+        let at = widen_u64(record.try_get(HEADER +% slot *% SLOT +% SLOT_OFFSET).unwrap_or(0));
+        let operation = record.try_get(HEADER +% slot *% SLOT +% SLOT_OPERATION).unwrap_or(0);
         slot = slot +% 1;
         if at == 0 || at != end {
             refuse(Why::UnwindCodesDoNotDescribeThePrologueInReverseOrder, at);
@@ -366,7 +378,7 @@ fn validate(in code: Slice[u8], in record: Slice[u8]) eff [Fail[Refusal]] {
             } else {
                 !is_nonvolatile(info)
             };
-            let key = widen_u64(op) *% 256 +% widen_u64(info);
+            let key = widen_u64(op) *% BYTE_RADIX +% widen_u64(info);
             let mut repeated = false;
             for k in 0..saved.len() {
                 if saved.try_get(k).unwrap_or(0) == key {
@@ -389,7 +401,7 @@ fn validate(in code: Slice[u8], in record: Slice[u8]) eff [Fail[Refusal]] {
             refuse(Why::UnexpectedUnwindOperation, widen_u64(operation));
         }
         let start = if slot < count {
-            widen_u64(record.try_get(HEADER +% slot *% SLOT).unwrap_or(0))
+            widen_u64(record.try_get(HEADER +% slot *% SLOT +% SLOT_OFFSET).unwrap_or(0))
         } else {
             0
         };
@@ -435,6 +447,21 @@ fn call_before(in code: Slice[u8], at: u64, indirect: bool) -> bool {
     }
 }
 
+// Where the displacement of the first `call [rip + rel32]` of the code lies, or
+// the length of the code when it holds none.
+pub fn first_indirect_call(in b: Slice[u8], in l: Layout) -> u64 eff [Fail[Refusal]] {
+    let text = find_section(in b, in l, TEXT);
+    let code = data(in b, in l, text);
+    let mut found = code.len();
+    for k in 0..relocation_count(in b, in l, text) {
+        let at = relocation_offset(in b, in l, text, k);
+        if call_before(in code, at, true) && at < found {
+            found = at;
+        }
+    }
+    found
+}
+
 // A PC-relative indirect call needs a local pointer cell, otherwise the
 // processor reads a function's opening bytes as an address. Checks both
 // relocation edges and the implicit addend, and returns the number of cells.
@@ -453,11 +480,11 @@ pub fn check_references(in b: Slice[u8], in l: Layout) -> u64 eff [Fail[Refusal]
             let prefix = REFERENCE_PREFIX.as_bytes().len();
             let mut target: u64 = 0;
             for k in (a +% prefix)..z {
-                let digit = widen_u64(b.try_get(k).unwrap_or(0)) -% 48;
-                if digit > 9 {
+                let digit = widen_u64(b.try_get(k).unwrap_or(0)) -% ASCII_ZERO;
+                if digit >= DECIMAL_BASE {
                     refuse(Why::ReferenceCellNameIsNotANumber, index);
                 }
-                target = target *% 10 +% digit;
+                target = target *% DECIMAL_BASE +% digit;
             }
             let cell = data(in b, in l, rdata);
             let at = value(in b, in l, index);
@@ -522,7 +549,7 @@ pub fn check_references(in b: Slice[u8], in l: Layout) -> u64 eff [Fail[Refusal]
             }
         }
         if cell < cells.len() {
-            if relocation_type(in b, in l, text, k) != RELOC_REL32 {
+            if relocation_type(in b, in l, text, k) != RELOC_REL32 || read(in code, at, RVA) != 0 {
                 refuse(Why::InvalidReferenceCellAccess, at);
             }
             let _ = used.try_set(cell, true);

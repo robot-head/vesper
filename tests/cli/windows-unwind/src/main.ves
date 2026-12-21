@@ -17,15 +17,8 @@ use @vesper-test/blackbox::{
     set_env,
 };
 use @vesper-test/blackbox::scratch::{close, open, path};
-use self::coff::{
-    Refusal,
-    describe,
-    find_section,
-    parse,
-    push_decimal,
-    raw_start,
-};
-use self::unwind::check_object;
+use self::coff::{Refusal, describe, find_section, parse, push_decimal, raw_start};
+use self::unwind::{check_object, first_indirect_call};
 
 const COMPILER_VARIABLE: Str = "VESPER";
 const REPO_VARIABLE: Str = "VESPER_REPO";
@@ -64,6 +57,9 @@ const CODE_TOUCH: u8 = 0x90;
 const RELOCATION_FIRST: u64 = 0;
 const CELL_BYTES: u64 = 4;
 const DAMAGED_COPIES: u64 = 5;
+// A displacement added to the cell an indirect call goes through.
+const CALL_TOUCH: u8 = 8;
+const DAMAGED_CALLS: u64 = 1;
 // Positions in an object are far below this, so a position never carries into the reason.
 const REASON_BASE: u64 = 4294967296;
 const EXIT_PASSED: u64 = 0;
@@ -206,6 +202,16 @@ fn damaged(in bytes: Slice[u8], at: u64, to: u8) -> ChunkSeq[u8] {
     copy
 }
 
+// A copy of an object with an indirect call, in which the displacement of the
+// call (the addend of its relocation) is changed: the call reads past its cell.
+// Must be refused. Returns 1 when it was refused, else 0.
+fn call_refused(in bytes: Slice[u8]) -> u64 eff [Fail[Refusal]] {
+    let l = parse(in bytes);
+    let code = raw_start(in bytes, in l, find_section(in bytes, in l, CODE_SECTION));
+    let at = first_indirect_call(in bytes, in l);
+    refused(in damaged(in bytes, code +% at, CALL_TOUCH).as_slice())
+}
+
 // Each damaged copy of `bytes` must be refused. Returns the copies that were not.
 fn undetected(in bytes: Slice[u8]) -> u64 eff [Fail[Refusal]] {
     let l = parse(in bytes);
@@ -246,6 +252,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let mut frames: u64 = 0;
     let mut references: u64 = 0;
     let mut sample = ChunkSeq::new[u8]();
+    let mut call_sample = ChunkSeq::new[u8]();
     let listing = fixtures();
     let mut at: u64 = 0;
     let all = listing.as_bytes();
@@ -269,6 +276,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
                             if name.as_str() == DAMAGE_FIXTURE {
                                 sample.extend(in object.as_slice());
                             }
+                            if counts.cells > 0 && call_sample.len() == 0 {
+                                call_sample.extend(in object.as_slice());
+                            }
                         },
                         Option::None => {
                             failures = failures +% 1;
@@ -286,7 +296,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     }
     close(sink scratch);
     let missed = handle Fail[Refusal] in {
-        undetected(in sample.as_slice())
+        undetected(in sample.as_slice()) +% DAMAGED_CALLS -% call_refused(in call_sample.as_slice())
     } with {
         return n => n,
         raise(_, _) => 1,
