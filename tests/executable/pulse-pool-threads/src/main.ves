@@ -25,6 +25,10 @@ use @vesper/pulse-pool::{
     pool_live,
     pool_new,
     pool_prepare,
+    pool_seeded,
+    pool_seeded_end,
+    pool_seeded_settle,
+    pool_seeded_turn,
     pool_settle,
     pool_spawn,
     pool_spawn_pinned,
@@ -44,6 +48,10 @@ const KIND_CANCELLER: u64 = 3;
 const KIND_PARENT: u64 = 4;
 const KIND_CHILD: u64 = 5;
 const KIND_SPIN: u64 = 6;
+/// Reads again whatever it is told, so a failing driver retires its worker.
+const KIND_STUBBORN: u64 = 7;
+/// Yields through cancellation, then finishes.
+const KIND_LATE: u64 = 8;
 
 const CANCELLED_WHILE_WAITING_FOR_IO: u8 = 2;
 const CANCELLED_WHILE_RUNNABLE: u8 = 1;
@@ -59,6 +67,10 @@ const IDLE_PAUSE_US: u32 = 120000;
 /// leaves these low bits free.
 const THREAD_INDEX_MASK: u64 = 15;
 const CANCELLER_YIELDS: u64 = 4;
+/// More turns than the other worker needs to retire first.
+const LATE_YIELDS: u64 = 40;
+const LATE_CHILD_TAG: u64 = 9;
+const ALWAYS_FAILS: u64 = 4294967295;
 
 const WORKER_LOOP: u64 = 0;
 const WORKER_OS: u64 = 1;
@@ -148,6 +160,17 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
             return PoolStep::PoolYield(next);
         }
         pool_cancel(spawner);
+        return PoolStep::PoolComplete(one(tag));
+    }
+    if fiber.w5 == KIND_STUBBORN {
+        return read_of(0, 0, in fiber);
+    }
+    if fiber.w5 == KIND_LATE {
+        if fiber.w1 > 0 {
+            let mut next = fiber;
+            next.w1 = fiber.w1 -% 1;
+            return PoolStep::PoolYield(next);
+        }
         return PoolStep::PoolComplete(one(tag));
     }
     if fiber.w5 == KIND_CHILD {
@@ -577,6 +600,53 @@ fn thief(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs
     let _ = pool_destroy(pool);
 }
 
+/// A spawner kept past its worker's retirement still starts children that run.
+fn retired_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    let pool = match pool_new(config_of(2, 0, false)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return,
+    };
+    let _ = pool_spawn_pinned(pool_spawner(pool), 0, in fiber_of(KIND_STUBBORN, 0, 0));
+    let _ = pool_spawn_pinned(pool_spawner(pool), 1, in fiber_of(KIND_LATE, 1, LATE_YIELDS));
+    let mut choices = ChunkSeq::new[PoolDriverChoice]();
+    choices.push(
+        PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay: 1, fail_polls: ALWAYS_FAILS }),
+    );
+    choices.push(PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay: 1, fail_polls: 0 }));
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    let mut kept = pool_spawner(pool);
+    loop {
+        match pool_seeded_turn(inout s) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let kind = turn.fiber.w5;
+                let last = turn.fiber.w1 == 0;
+                if kind == KIND_STUBBORN {
+                    kept = turn.spawner;
+                }
+                if kind == KIND_LATE && last {
+                    let _ = pool_spawn(kept, in fiber_of(KIND_CHILD, LATE_CHILD_TAG, 0));
+                }
+                let step = resume(sink turn);
+                pool_seeded_settle(inout s, task, sink step);
+            }
+        }
+    }
+    let report = pool_seeded_end(inout s);
+    for i in 0..report.completed.len() {
+        match report.completed.try_get(i) {
+            Option::Some(item) => {
+                if byte_of(in report, item, 0) == wrapping_u8(LATE_CHILD_TAG) {
+                    words(inout buf, in "retired spawner child ran");
+                }
+            }
+            Option::None => {}
+        }
+    }
+    let _ = pool_destroy(pool);
+}
+
 fn contended(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let mut config = config_of(8, 3, true);
     config.keep_results = false;
@@ -697,6 +767,7 @@ pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     idle_pool(inout buf);
     fan_out(inout buf, file);
     thief(inout buf);
+    retired_spawner(inout buf);
     contended(inout buf);
     files(inout buf, file);
     cancel_reads(inout buf);
