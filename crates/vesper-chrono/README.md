@@ -160,9 +160,12 @@ whole-buffer decoding. For incremental decoding, the Rust iterators
 `PtDecoder` and `EteDecoder` yield one item at a time. To start at the
 first synchronization packet, pass `true` for `resync` to
 `trace::decode_packets` or `trace::decode_elements`.
-The differential tests compare full results against the iterators for
-every two-byte prefix, synchronized continuations and streams from the
-independent encoders in `tests/ipt.rs` and `tests/ete.rs`.
+The Vesper tests in `tests/integration/chrono-host` compare full decoder
+results against the iterators for every two-byte prefix, synchronized
+continuations and streams from the independent encoders in
+`tests/host/ipt.rs` and `tests/host/ete.rs`. The host interns each complete
+packet vector or typed error in a shared table. Structural equality resolves
+hash collisions, so different results always receive distinct identifiers.
 
 To replay a recorded Intel PT stream, set `VESPER_LLDB_INTELPT` to
 [LLDB's intelpt-trace directory at llvmorg-20.1.8](https://github.com/llvm/llvm-project/tree/llvmorg-20.1.8/lldb/test/API/commands/trace/intelpt-trace)
@@ -278,8 +281,9 @@ The opt-in `checkpoint::vesper::{encode, decode}` adapter passes parked
 frames, journal entries, stack offsets and optional byte images to Vesper.
 Vesper writes version 2 and reads both versions, verifies the BLAKE3
 trailer, and returns the field and requested size on limit errors.
-`tests/checkpoint.rs` and `tests/image_checkpoint.rs` compare bytes and
-errors against Rust before restoring real fibers from the Vesper result.
+`tests/host/checkpoint.rs` and `tests/host/image_checkpoint.rs` capture
+both decoder results and restore real fibers from the Vesper result.
+The Vesper suite checks the bytes, errors and resumed execution.
 `vesper test crates/vesper-chrono/vesper/src/checkpoint.ves` exercises
 capture, eviction and Lamport position lookup in the Vesper recorder.
 `ActivationCheckpoint::restore_vesper` validates journal requests, data

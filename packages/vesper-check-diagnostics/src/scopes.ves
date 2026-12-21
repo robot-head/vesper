@@ -70,6 +70,8 @@ use @vesper/check-data::names::{
     WATERMARK_NAME,
 };
 const REGION_EFFECT: Str = "Region";
+const TILED_SEQ_NAME: Str = "TiledSeq";
+const TILED_REGION_ARITY: u64 = 2;
 const VECTOR_NAMESPACE: Str = "Vec::";
 const MASK_NAMESPACE: Str = "Mask::";
 pub const VECTOR_TYPE: Str = "Vec";
@@ -104,12 +106,7 @@ const PIPE: u8 = 124;
 const COMMA: u8 = 44;
 const QUOTE: u8 = 34;
 const APOSTROPHE: u8 = 39;
-// `'x'`: the closing apostrophe is two bytes after the opening one.
-const CHAR_CLOSE_OFFSET: u64 = 2;
-// `'\x'`: the escape's closing apostrophe is three bytes after the opening one.
-const ESCAPED_CHAR_CLOSE_OFFSET: u64 = 3;
-const CHAR_LITERAL_LEN: u64 = 3;
-const ESCAPED_CHAR_LITERAL_LEN: u64 = 4;
+const BYTE_PREFIX: u8 = 98;
 const SEMICOLON: u8 = 59;
 const USE_KEYWORD: Str = "use";
 const AS_KEYWORD: Str = "as";
@@ -442,7 +439,7 @@ test {
 
     fn test_outside_uses_skips_partial_words_and_trivia() -> bool {
         let a = @vesper/ast::ast_new();
-        let source = "use a::{B as T};\n// T\n\"T\\\" T\"\nxT TT T path::T T\n";
+        let source = "use a::{B as T};\n// T\n\"T\\\" T\"\nb'T' 'T' '\\'' xT TT T path::T T\n";
         let low = "x1 10 1 1x 1";
         outside_uses(
             in a,
@@ -630,7 +627,7 @@ fn next_candidate(in source: Slice[u8], at: u64, lo: u64, hi: u64) -> u64 {
     }
 }
 
-// How many times `word` occurs in the source, outside comments and strings,
+// How many times `word` occurs outside comments and quoted literals,
 // where no declaration declares `name` (the count stops at the first one when
 // `first_only`).
 fn outside_uses(
@@ -677,33 +674,28 @@ fn outside_uses(
             at = find_byte(in source, at, source.len(), NEWLINE);
             continue;
         }
-        if c == QUOTE {
+        // A byte literal's prefix can itself be the name being searched.
+        if c == BYTE_PREFIX {
+            let next = byte_at(in source, at +% 1);
+            if next == QUOTE || next == APOSTROPHE {
+                at = at +% 1;
+                continue;
+            }
+        }
+        if c == QUOTE || c == APOSTROPHE {
             at = at +% 1;
             while at < source.len() {
-                let next = match source[at..source.len()].find_either(QUOTE, BACKSLASH) {
+                let next = match source[at..source.len()].find_either(c, BACKSLASH) {
                     Option::Some(offset) => at +% offset,
                     Option::None => return uses,
                 };
                 at = next +% 1;
-                if byte_at(in source, next) == QUOTE {
+                if byte_at(in source, next) == c {
                     break;
                 }
                 at = at +% 1;
             }
             continue;
-        }
-        // A byte or char literal (`b'A'`, `'\n'`) spells no type.
-        if c == APOSTROPHE {
-            if byte_at(in source, at +% CHAR_CLOSE_OFFSET) == APOSTROPHE {
-                at = at +% CHAR_LITERAL_LEN;
-                continue;
-            }
-            if byte_at(in source, at +% 1) == BACKSLASH
-                && byte_at(in source, at +% ESCAPED_CHAR_CLOSE_OFFSET) == APOSTROPHE
-            {
-                at = at +% ESCAPED_CHAR_LITERAL_LEN;
-                continue;
-            }
         }
         if !ident_byte(c) {
             if c == OPEN_BRACKET {
@@ -1181,7 +1173,9 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
             continue;
         }
-        if !text_is(in a, t.a, REGION_BOX_NAME)
+        let tiled = text_is(in a, t.a, TILED_SEQ_NAME) && list_len(in a, t.b) == TILED_REGION_ARITY;
+        if !tiled
+            && !text_is(in a, t.a, REGION_BOX_NAME)
             && !text_is(in a, t.a, WATERMARK_NAME)
             && !text_is(in a, t.a, REGION_REF_NAME)
             && !text_is(in a, t.a, REGION_SLICE_NAME)
@@ -1191,16 +1185,18 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         {
             continue;
         }
-        let first = type_at(in a, list_at(in a, t.b, 0));
-        if first.kind != TYPE_ROW {
+        // TiledSeq[T, r] keeps the optional arena after the element type.
+        let position = if tiled { TILED_REGION_ARITY -% 1 } else { 0 };
+        let label = type_at(in a, list_at(in a, t.b, position));
+        if label.kind != TYPE_ROW {
             continue;
         }
         let e = a.effects.get_or(
-            idx_from_raw[EffectsNode](first.a),
+            idx_from_raw[EffectsNode](label.a),
             EffectsNode { instances: 0, tail: none() },
         );
         if e.tail != none() && list_len(in a, e.instances) == 0 {
-            rows.push(first.a);
+            rows.push(label.a);
         }
     }
     rows

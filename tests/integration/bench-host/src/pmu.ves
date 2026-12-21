@@ -1,0 +1,156 @@
+// The host measures real windows and records platform availability. A
+// refused observation carries no sample and cannot satisfy a counter test.
+use @vesper-test/host::trace::{Reader, number, frame, flag, text};
+
+const BOX_BYTES: u64 = 48;
+const THREAD_BYTES: u64 = 4096;
+const CANDIDATE_BYTES: u64 = 32;
+const OPERATIONS: u64 = 16;
+const EPOCHS: u64 = 3;
+const WINDOWS: u64 = 4;
+const WORD_BITS: u64 = 64;
+const X86: Str = "x86_64";
+const ARM: Str = "aarch64";
+const LINUX: Str = "linux";
+const MACOS: Str = "macos";
+const UNSUPPORTED: Str = "UnsupportedPlatform";
+const NO_DEVICE: Str = "NoHardwarePmu";
+const DENIED: Str = "PermissionDenied";
+const OS_ERROR: Str = "OsError";
+const MISSING: Str = "LibraryMissing";
+const OBSERVATIONS: Str = "observations";
+const NO_PROVIDER: Str = "open";
+const NO_SAMPLE: Str = "sample";
+const PERF: Str = "PMU";
+const USER: Str = "RDPMC";
+const APPLE: Str = "KPC";
+const EVENTS: Str = "EVENTS";
+const ALLOCATION: Str = "alloc";
+const PLATFORM: Str = "unsupported";
+
+fn windows(inout r: Reader, in data: Slice[u8], allocating: bool) -> bool {
+    let count = number(inout r, in data);
+    if count != (EPOCHS +% 1) *% WINDOWS {
+        return false;
+    }
+    for i in 0..count {
+        if !flag(inout r, in data, i < WINDOWS) {
+            return false;
+        }
+        let candidate = number(inout r, in data);
+        let allocations = number(inout r, in data);
+        let reallocations = number(inout r, in data);
+        let bytes = number(inout r, in data);
+        let zero = allocations == 0 && reallocations == 0;
+        if !flag(inout r, in data, zero) || candidate > 1 {
+            return false;
+        }
+        if i >= WINDOWS {
+            if allocating && candidate == 1 {
+                if allocations < OPERATIONS || bytes < OPERATIONS *% CANDIDATE_BYTES {
+                    return false;
+                }
+            } else if !zero {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn allocation(inout r: Reader, in data: Slice[u8]) -> bool {
+    flag(inout r, in data, true)
+        && number(inout r, in data) == 1
+        && number(inout r, in data) == BOX_BYTES
+        && number(inout r, in data) >= 1
+        && number(inout r, in data) < THREAD_BYTES
+        && windows(inout r, in data, false)
+        && windows(inout r, in data, true)
+}
+
+fn reason(in test_name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    let name = frame(inout r, in data);
+    let why = data[name.lo..name.hi];
+    if why.is_empty() {
+        return false;
+    }
+    let unsupported = why.eq(in UNSUPPORTED.as_bytes());
+    if test_name == PLATFORM {
+        return unsupported;
+    }
+    if test_name == USER {
+        let linux = text(inout r, in data, in LINUX);
+        let arch = frame(inout r, in data);
+        let x86 = data[arch.lo..arch.hi].eq(in X86.as_bytes());
+        let arm = data[arch.lo..arch.hi].eq(in ARM.as_bytes());
+        let bits = number(inout r, in data);
+        let little = number(inout r, in data);
+        let absent = number(inout r, in data);
+        let supported = linux && (x86 || arm) && bits == WORD_BITS && little == 1;
+        if little > 1 || absent > 1 || unsupported == supported {
+            return false;
+        }
+        return !linux
+            || !x86
+            || absent == 0
+            || why.eq(in NO_DEVICE.as_bytes())
+            || why.eq(in DENIED.as_bytes())
+            || why.eq(in OS_ERROR.as_bytes());
+    }
+    if test_name == APPLE {
+        let mac = text(inout r, in data, in MACOS);
+        let arm = text(inout r, in data, in ARM);
+        if mac && arm {
+            return !unsupported && !why.eq(in MISSING.as_bytes());
+        }
+        return unsupported;
+    }
+    test_name == PERF || test_name == EVENTS
+}
+
+pub fn pmu(in test_name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if test_name == ALLOCATION {
+        return allocation(inout r, in data);
+    }
+    let provider = test_name == PERF || test_name == USER || test_name == APPLE;
+    if !provider && test_name != PLATFORM && test_name != EVENTS {
+        return false;
+    }
+    let state = frame(inout r, in data);
+    let label = data[state.lo.. state.hi];
+    if label.eq(in NO_PROVIDER.as_bytes()) {
+        return reason(in test_name, inout r, in data);
+    }
+    if label.eq(in NO_SAMPLE.as_bytes()) {
+        let err = frame(inout r, in data);
+        return provider && err.hi > err.lo;
+    }
+    if !label.eq(in OBSERVATIONS.as_bytes())
+        || test_name == PLATFORM
+        || number(inout r, in data) != WINDOWS
+    {
+        return false;
+    }
+    if test_name == EVENTS {
+        let requested = number(inout r, in data);
+        if requested == 0 {
+            return false;
+        }
+        for _ in 0..WINDOWS {
+            if number(inout r, in data) != requested {
+                return false;
+            }
+        }
+        return true;
+    }
+    for _ in 0..WINDOWS {
+        let cycles = number(inout r, in data);
+        let instructions = number(inout r, in data);
+        let enabled = number(inout r, in data);
+        let running = number(inout r, in data);
+        if cycles == 0 || instructions == 0 || (test_name == PERF && enabled != running) {
+            return false;
+        }
+    }
+    true
+}

@@ -667,9 +667,9 @@ theorem reference_block_tail (data : List Byte) (d : Byte) :
 
 /-! ## Executable fixture semantics
 
-`lean/SimdScanner/Fixture.lean` drives `runFixture` from stdin for the Rust
-differential test `crates/vesper-simd/tests/model.rs`. It evaluates the
-*modeled machine program* `scan`, not the reference. The IO driver lives in that
+`lean/SimdScanner/Fixture.lean` drives `runFixture` from stdin for the
+Vesper differential test `tests/integration/simd/src/model.ves`. It evaluates
+the *modeled machine program* `scan`. The IO driver lives in that
 separate file so this audited module contains no `partial`/`unsafe` code. -/
 
 /-- Memory holding `bytes` at `base`; addresses outside read as `0xAA`, which a

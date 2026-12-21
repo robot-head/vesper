@@ -327,14 +327,45 @@ fn no_thread_storage(in ast: Ast) -> bool {
     !needs_box(in ast) && !needs_region(in ast)
 }
 
+pub copy enum CallbackSupport {
+    Independent,
+    UsesBox,
+    Unproven,
+}
+
+// Distinguish a reachable allocation through the built-in Box constructor
+// from an incomplete proof. A similarly named ADT suppresses the prelude.
+// Only classify a call reached by the retained-root walk, never an unrelated
+// declaration, a local type annotation, or a name in the module's symbol table.
+fn builtin_box_call(in ast: Ast, id: u32) -> bool {
+    let call = expr_at(in ast, id);
+    if call.kind != EX_CALL || list_len(in ast, call.c) != 1 {
+        return false;
+    }
+    let callee = expr_at(in ast, call.a);
+    callee.kind == EX_NAME
+        && (named(in ast, callee.a, in "Box::new")
+            || named(in ast, callee.a, in "Box::new_in_caller"))
+        && needs_box(in ast)
+}
+
 pub fn callbacks_supported(
     in ast: Ast,
     in state: S,
     in roots: ChunkSeq[u32],
     in direct_calls: ChunkSeq[u32],
 ) -> bool {
+    callback_support(in ast, in state, in roots, in direct_calls) == CallbackSupport::Independent
+}
+
+pub fn callback_support(
+    in ast: Ast,
+    in state: S,
+    in roots: ChunkSeq[u32],
+    in direct_calls: ChunkSeq[u32],
+) -> CallbackSupport {
     if roots.try_get(0) == Option::None {
-        return true;
+        return CallbackSupport::Independent;
     }
     let mut walk = Walk {
         definitions: ChunkSeq::new[u32](),
@@ -353,38 +384,41 @@ pub fn callbacks_supported(
     for id in ast.m_items.as_slice() {
         let item = match ast.items.get(idx_from_raw[ItemNode](id)) {
             Option::Some(item) => item,
-            Option::None => return false,
+            Option::None => return CallbackSupport::Unproven,
         };
         if item.kind == FN_ITEM {
             let f = match ast.fns.get(idx_from_raw[FnNode](item.node)) {
                 Option::Some(f) => f,
-                Option::None => return false,
+                Option::None => return CallbackSupport::Unproven,
             };
             walk.definitions.try_set(widen_u64(f.name), item.node);
         } else if item.kind == ITEM_CONSTANT {
             let c = match ast.constants.try_get(widen_u64(item.node)) {
                 Option::Some(c) => c,
-                Option::None => return false,
+                Option::None => return CallbackSupport::Unproven,
             };
             walk.constants.try_set(widen_u64(c.name), item.node);
         }
     }
     for name in roots.as_slice() {
         if !enqueue(in ast, inout walk, name) {
-            return false;
+            return CallbackSupport::Unproven;
         }
     }
     // Root ABI and declaration checks above apply to both proofs.
     if no_thread_storage(in ast) {
-        return true;
+        return CallbackSupport::Independent;
     }
     let mut index: u64 = 0;
     while index < walk.bodies.len() {
         let id = walk.bodies.try_get(index).unwrap_or(none());
         if id != none() && !visit(in ast, in state, inout walk, id) {
-            return false;
+            if builtin_box_call(in ast, id) {
+                return CallbackSupport::UsesBox;
+            }
+            return CallbackSupport::Unproven;
         }
         index = index +% 1;
     }
-    true
+    CallbackSupport::Independent
 }

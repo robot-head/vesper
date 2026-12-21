@@ -1,0 +1,217 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fs::{IoError, exists, read, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion};
+use @vesper-test/gate-commands::{Args, args, capture, join, option, push};
+use @vesper/json-doc::json::{
+    ARRAY,
+    failed,
+    item,
+    items,
+    kind,
+    parse,
+    root,
+    str_is,
+    u64_value,
+    unique_field,
+};
+use self::engines::signatures;
+use self::inventory::complete;
+
+const ROOT_ARG: u64 = 1;
+const SCRATCH_ARG: u64 = 2;
+const WASMTIME_ARG: u64 = 3;
+const FIRST_OPTION: u64 = 4;
+const ERROR_EXIT: u64 = 1;
+const REJECTED: i64 = 1;
+const GRANTED: Str = "granted";
+const DENIED: Str = "denied";
+const LOCAL: Str = "local";
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const EMIT: Str = "emit";
+const FORMAT: Str = "--emit";
+const OBJECT: Str = "object";
+const GOOD_OBJECT: Str = "granted.o";
+const BAD_OBJECT: Str = "denied.o";
+const SOURCE: Str = "denied/src/main.ves";
+const COPY_CALL: Str = "Wide::wide_result(which)";
+const ALLOC_CODE: Str = "E0401";
+const ALLOC_MESSAGE: Str = "E0401: unhandled effect 'Alloc'";
+const CODE: Str = "code";
+const FILE: Str = "file";
+const SPAN: Str = "span";
+const START: Str = "start";
+const END: Str = "end";
+const COPY_FAILED: Str = "Unexpected ownership or allocation effect for a wide result\n";
+const VSYS: Str = "tests/fixtures/stage2_executable/vsys_stdout";
+const PLAIN: Str = "plain_pkg";
+const BUILD: Str = "build";
+const TEE: Str = "--tee";
+const TARGET_OPTION: Str = "--target";
+const TARGET: Str = "x86_64-unknown-linux-gnu";
+const OUTPUT_OPTION: Str = "-o";
+const OUTPUT: Str = "tee.out";
+const DECLINE: Str = "not yet in the Rust-free vesper";
+const VSYS_CONFLICT: Str = "do not apply to packages with .vsys imports yet";
+const UNDEFINED_NAME: Str = "missing_symbol";
+const PACKAGES_FAILED: Str = "Compiler package inventory mismatch\n";
+const SIGNATURES_FAILED: Str = "Driver and standalone engine contract mismatch\n";
+const PLAIN_FAILED: Str = "Expected a package type error before TEE lowering\n";
+const VSYS_FAILED: Str = "Expected a .vsys import refusal before TEE lowering\n";
+
+// The caller supplies the pinned Wasmtime options and component.
+fn base() -> Option[Args] eff [Alloc, Ffi[StdEnv]] {
+    let mut command = args();
+    for i in FIRST_OPTION..arg_count() {
+        let word = arg(i)?;
+        push(inout command, in word.as_str());
+    }
+    Option::Some(command)
+}
+
+fn execute(in directory: Str, in command: Args) -> Option[Captured]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdProcess]] {
+    let runtime = arg(WASMTIME_ARG)?;
+    capture(in runtime.as_str(), in directory, in command)
+}
+
+fn exited(in result: Captured, code: i64) -> bool {
+    match result.completion {
+        Completion::Exited(status) => status.exited && status.code == code,
+        _ => false,
+    }
+}
+
+fn rejected(in result: Captured, in reason: Str) -> bool {
+    let errors = result.stderr_bytes.as_slice();
+    exited(in result, REJECTED)
+        && find(in errors, in reason.as_bytes()).is_some()
+        && find(in errors, in DECLINE.as_bytes()).is_none()
+}
+
+fn refusal(in directory: Str, in package: Str, in reason: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut cmd = match base() {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    push(inout cmd, in BUILD);
+    push(inout cmd, in package);
+    push(inout cmd, in TEE);
+    option(inout cmd, in TARGET_OPTION, in TARGET);
+    option(inout cmd, in OUTPUT_OPTION, in OUTPUT);
+    match execute(in directory, in cmd) {
+        Option::Some(output) => rejected(in output, in reason),
+        Option::None => false,
+    }
+}
+
+fn checked(in dir: Str, in package: Str, expected: u64) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut cmd = match base() {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    push(inout cmd, in CHECK);
+    push(inout cmd, in package);
+    push(inout cmd, in JSON);
+    let result = match execute(in dir, in cmd) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let doc = parse(in result.stdout_bytes.as_slice());
+    let list = root(in doc);
+    if failed(in doc) || kind(in doc, list) != ARRAY || items(in doc, list) != expected {
+        return false;
+    }
+    if expected == 0 {
+        return exited(in result, 0) && result.stderr_bytes.is_empty();
+    }
+    let diagnostic = item(in doc, list, 0);
+    let span = unique_field(in doc, diagnostic, in SPAN);
+    let source = read(in join(in dir, in SOURCE).as_str());
+    let start = match find(in source.as_slice(), in COPY_CALL.as_bytes()) {
+        Option::Some(pos) => pos,
+        Option::None => return false,
+    };
+    exited(in result, REJECTED)
+        && str_is(in doc, unique_field(in doc, diagnostic, in CODE), in ALLOC_CODE.as_bytes())
+        && str_is(in doc, unique_field(in doc, diagnostic, in FILE), in SOURCE.as_bytes())
+        && u64_value(in doc, unique_field(in doc, span, in START)) == Option::Some(start)
+        && u64_value(in doc, unique_field(in doc, span, in END))
+            == Option::Some(start +% COPY_CALL.len())
+}
+
+fn emitted(in dir: Str, in package: Str, in name: Str, allowed: bool) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut cmd = match base() {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    push(inout cmd, in EMIT);
+    push(inout cmd, in package);
+    option(inout cmd, in FORMAT, in OBJECT);
+    option(inout cmd, in TARGET_OPTION, in TARGET);
+    option(inout cmd, in OUTPUT_OPTION, in name);
+    let result = match execute(in dir, in cmd) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    let path = join(in dir, in name);
+    if allowed {
+        exited(in result, 0) && !read(in path.as_str()).is_empty()
+    } else {
+        rejected(in result, in ALLOC_MESSAGE) && !exists(in path.as_str())
+    }
+}
+
+fn copies(in dir: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    checked(in dir, in GRANTED, 0)
+        && checked(in dir, in DENIED, 1)
+        && checked(in dir, in LOCAL, 0)
+        && emitted(in dir, in GRANTED, in GOOD_OBJECT, true)
+        && emitted(in dir, in DENIED, in BAD_OBJECT, false)
+}
+
+fn contracts() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !complete() {
+        write_stderr(in PACKAGES_FAILED.as_bytes());
+        return ERROR_EXIT;
+    }
+    if !signatures() {
+        write_stderr(in SIGNATURES_FAILED.as_bytes());
+        return ERROR_EXIT;
+    }
+    let root = match arg(ROOT_ARG) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let scratch = match arg(SCRATCH_ARG) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    if !copies(in scratch.as_str()) {
+        write_stderr(in COPY_FAILED.as_bytes());
+        return ERROR_EXIT;
+    }
+    if !refusal(in scratch.as_str(), in PLAIN, in UNDEFINED_NAME) {
+        write_stderr(in PLAIN_FAILED.as_bytes());
+        return ERROR_EXIT;
+    }
+    if !refusal(in root.as_str(), in VSYS, in VSYS_CONFLICT) {
+        write_stderr(in VSYS_FAILED.as_bytes());
+        return ERROR_EXIT;
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        contracts()
+    } with {
+        return result => result,
+        raise(_, _) => ERROR_EXIT,
+    }
+}

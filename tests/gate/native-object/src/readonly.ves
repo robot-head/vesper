@@ -1,0 +1,209 @@
+// Validate a constant that follows a shorter one in the same section.
+// The internal symbol must have the right section and offset, and every
+// address relocation must point to its exact symbol index.
+use @vesper-std/fs::IoError;
+use @vesper-test/gate-commands::{ARGV_ZERO, guest, join, option, push, value, wasmtime};
+use self::build::{
+    DIRECTORIES,
+    HEAP,
+    OBJECT,
+    OUTPUT_DIR,
+    PRECOMPILED,
+    RESERVATION,
+    Run,
+    clear,
+    concat,
+    failed,
+    inspect,
+};
+use self::facts::{
+    BYTES,
+    FLAGS,
+    PAYLOAD,
+    READ_ONLY,
+    RELOCATION,
+    SECTION,
+    SECTION_ADDRESS,
+    SECTION_ALIGN,
+    SECTION_KIND,
+    SECTION_SIZE,
+    SYMBOL,
+    SYMBOL_ADDRESS,
+    SYMBOL_INDEX,
+    SYMBOL_LOCAL,
+    SYMBOL_SECTION,
+    TARGET_INDEX,
+    TRUE,
+    attribute,
+    field,
+    has,
+    header,
+    line,
+    named,
+    number,
+};
+use self::link::{command, link_run};
+use self::relocations::{
+    AMD64_REL32,
+    GOT_LOAD_PAGE21,
+    GOT_LOAD_PAGEOFF12,
+    MAC_TEXT,
+    PDATA,
+    TEXT,
+    XDATA,
+};
+use self::targets::{ELF_ARM, ELF_X86, MACH_ARM, MACH_X86, TARGETS, WINDOWS, darwin, symbol, triple};
+
+const ELF_DATA: Str = ".rodata";
+const MAC_DATA: Str = "__const";
+const WIN_DATA: Str = ".rdata";
+const ENTRY: Str = "native-readonly";
+const CONSTANT: Str = "constant_value";
+const CALLER: Str = "constant.c";
+const ALIGNMENT: u64 = 64;
+const PAD: Str = "706164";
+const ZERO: Str = "00";
+const CONTENTS: Str = "4142434445464748";
+const HEX_WIDTH: u64 = 2;
+const ARM_PAIR: u64 = 2;
+const UNWIND_RECORD: u64 = 3;
+const X86_GOTPCREL: Str = "elf:9";
+const ARM_ADR_GOT_PAGE: Str = "elf:311";
+const ARM_LD64_GOT_LO12_NC: Str = "elf:312";
+const MACH_X86_GOT_LOAD: Str = "macho:3:true:2";
+
+pub fn section(target: u64) -> Str {
+    if target == WINDOWS {
+        WIN_DATA
+    } else if darwin(target) {
+        MAC_DATA
+    } else {
+        ELF_DATA
+    }
+}
+
+fn kind(target: u64, index: u64) -> Str {
+    if target == ELF_ARM {
+        if index == 0 {
+            ARM_ADR_GOT_PAGE
+        } else {
+            ARM_LD64_GOT_LO12_NC
+        }
+    } else if target == MACH_ARM {
+        if index == 0 {
+            GOT_LOAD_PAGE21
+        } else {
+            GOT_LOAD_PAGEOFF12
+        }
+    } else if target == MACH_X86 {
+        MACH_X86_GOT_LOAD
+    } else if target == WINDOWS {
+        AMD64_REL32
+    } else {
+        X86_GOTPCREL
+    }
+}
+
+fn constant(in data: Slice[u8], target: u64) -> Option[u64] {
+    let part = section(target);
+    let name = symbol(target, in CONSTANT);
+    let mut payload = String::new();
+    payload.push_str(in PAD);
+    for _ in (PAD.len() / HEX_WIDTH)..ALIGNMENT {
+        payload.push_str(in ZERO);
+    }
+    payload.push_str(in CONTENTS);
+    if !has(in data, in SECTION, in part, SECTION_KIND, in READ_ONLY)
+        || attribute(in data, in SECTION, in part, SECTION_ALIGN)? != ALIGNMENT
+        || attribute(in data, in SECTION, in part, SECTION_SIZE)? != payload.len() / HEX_WIDTH
+        || !has(in data, in BYTES, in part, PAYLOAD, in payload.as_str())
+        || !has(in data, in SYMBOL, in name.as_str(), SYMBOL_LOCAL, in TRUE)
+        || !has(in data, in SYMBOL, in name.as_str(), SYMBOL_SECTION, in part)
+    {
+        return Option::None;
+    }
+    let base = attribute(in data, in SECTION, in part, SECTION_ADDRESS)?;
+    let address = attribute(in data, in SYMBOL, in name.as_str(), SYMBOL_ADDRESS)?;
+    if address < base || address -% base != ALIGNMENT {
+        return Option::None;
+    }
+    attribute(in data, in SYMBOL, in name.as_str(), SYMBOL_INDEX)
+}
+
+fn correct(in data: Slice[u8], target: u64) -> bool {
+    if !header(in data, target) {
+        return false;
+    }
+    let index = match constant(in data, target) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let text = if darwin(target) { MAC_TEXT } else { TEXT };
+    let expected: u64 = if target == ELF_ARM || target == MACH_ARM {
+        ARM_PAIR
+    } else {
+        1
+    };
+    let mut count: u64 = 0;
+    let mut unwind: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        if named(in row, in RELOCATION, in text) {
+            if number(in row, TARGET_INDEX) != Option::Some(index)
+                || !field(in row, FLAGS, in kind(target, count))
+            {
+                return false;
+            }
+            count = count +% 1;
+        }
+        if named(in row, in RELOCATION, in PDATA) {
+            unwind = unwind +% 1;
+        }
+        pos = stop +% 1;
+    }
+    count == expected
+        && (target != WINDOWS
+            || (unwind == UNWIND_RECORD
+                && attribute(in data, in SECTION, in XDATA, SECTION_SIZE).is_some()))
+}
+
+fn probe(in r: Run, target: u64) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in r.work.as_str(), in OBJECT);
+    clear(in path.as_str());
+    let mut cmd = wasmtime();
+    option(inout cmd, in HEAP, in RESERVATION);
+    push(inout cmd, in PRECOMPILED);
+    let mount = concat(in r.work.as_str(), in OUTPUT_DIR);
+    option(inout cmd, in DIRECTORIES, in mount.as_str());
+    option(inout cmd, in ARGV_ZERO, in ENTRY);
+    guest(inout cmd, in r.readonly.as_str());
+    push(inout cmd, in triple(target));
+    push(inout cmd, in OBJECT);
+    if value(in r.wasm.as_str(), in r.work.as_str(), in cmd) != Option::Some(0) {
+        return false;
+    }
+    let data = match inspect(in r, in OBJECT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if !correct(in data.as_slice(), target) {
+        return false;
+    }
+    if target == ELF_X86 {
+        let mut link = command(in r, in CALLER);
+        push(inout link, in OBJECT);
+        return link_run(in r, inout link, 0);
+    }
+    true
+}
+
+pub fn readonly(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for target in 0..TARGETS {
+        if !probe(in r, target) {
+            return failed(in ENTRY, in triple(target));
+        }
+    }
+    true
+}

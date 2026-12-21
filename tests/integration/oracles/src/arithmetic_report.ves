@@ -1,0 +1,321 @@
+// Check each worker schedule against independent counts and identities.
+// Rebuild the chronological digest from canonical program fingerprints
+// before comparing the two request and response transcripts.
+use @vesper-std/bytes::{push_u16_le, push_u64_le};
+use @vesper-std/bytes::views::find;
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-test/host::wire::{block, exact, word};
+use self::program::{CI, KINDS};
+
+const CORPUS: Str = "vesper.oracle42.corpus";
+const VERSION: u16 = 1;
+const SEED: u64 = 0;
+const NEGATIVES: u64 = 15;
+const MAX_SOURCE: u64 = 16384;
+const DIGEST: u64 = 32;
+const ID_AND_SIGN: u64 = 9;
+const MODES: u64 = 4;
+const MAX_WORK: u64 = 32;
+const IN_FLIGHT: u64 = 4;
+const SERIAL_SPAWNS: u64 = 5;
+const FAILURES: u64 = 8;
+const OPERATIONS: u64 = 6;
+const SHRINK_COUNTERS: u64 = 5;
+const EXTRA_FILES: u64 = 2;
+const MAX_ARTIFACTS: u64 = 16;
+const MAX_PATH: u64 = 256;
+const HIGH_BIT: u8 = 128;
+const COMPLETE: Str = "Complete";
+const VALID: Str = "Valid";
+const NEGATIVE: Str = "StaticNegative";
+const SERIAL: u64 = 1;
+const PARALLEL: u64 = 2;
+const BYSTANDER: Str = "keep original bytes";
+const INVALID_SETTINGS: u64 = 8;
+const INVALID_COMMANDS: u64 = 8;
+const TOOL_VERSION: Str = "ToolVersion";
+const IO: Str = "Io";
+const CRASH: Str = "Crash";
+const ARTIFACT: Str = "Artifact";
+const INVALID: Str = "InvalidConfig";
+const NONE: Str = "None";
+const EXPECTED_FIELDS: Str = r#"["case_id","error","partial"]"#;
+const REQUIRED: Str = "4.35.0";
+
+fn repeat(in t: Slice[u8], inout pos: u64, count: u64, expected: u64) -> Option[bool] {
+    for _counter in 0..count {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn same(in t: Slice[u8], inout pos: u64, width: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    Option::Some(a != b && (width == 0 || b -% a == width) && t[a..b].eq(in t[x..y]))
+}
+
+fn schedule(in t: Slice[u8], inout pos: u64, workers: u64) -> Option[bool] {
+    let all = CI +% NEGATIVES;
+    if word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != SEED
+        || !exact(in t, inout pos, in COMPLETE)?
+        || !exact(in t, inout pos, in "Ci128")?
+    {
+        return Option::Some(false);
+    }
+    for count in [CI, CI, CI, CI, NEGATIVES, NEGATIVES, all, all +% CI, CI] {
+        if word(in t, inout pos)? != count {
+            return Option::Some(false);
+        }
+    }
+    if !repeat(in t, inout pos, MODES, CI)? || !repeat(in t, inout pos, MODES, CI)? {
+        return Option::Some(false);
+    }
+    for count in [all, all, 1u64, workers] {
+        if word(in t, inout pos)? != count {
+            return Option::Some(false);
+        }
+    }
+    let cases = word(in t, inout pos)?;
+    let active = word(in t, inout pos)?;
+    let spawns = word(in t, inout pos)?;
+    let recycled = word(in t, inout pos)?;
+    Option::Some(
+        cases > 0
+            && cases <= MAX_WORK
+            && active > 0
+            && active <= workers *% IN_FLIGHT
+            && (workers != SERIAL || (spawns == SERIAL_SPAWNS && recycled == spawns -% 1))
+    )
+}
+
+fn report(in t: Slice[u8], inout pos: u64, workers: u64) -> Option[bool] {
+    if !schedule(in t, inout pos, workers)?
+        || !repeat(in t, inout pos, FAILURES, 0)?
+        || !repeat(in t, inout pos, KINDS, CI / KINDS)?
+    {
+        return Option::Some(false);
+    }
+    for _op in 0..OPERATIONS {
+        if word(in t, inout pos)? == 0 {
+            return Option::Some(false);
+        }
+    }
+    let values = word(in t, inout pos)?;
+    let overflows = word(in t, inout pos)?;
+    if values == 0 || values >= CI || overflows != CI -% values {
+        return Option::Some(false);
+    }
+    for count in [3u64, 2u64, 5u64, 2u64, 1u64, 1u64, 1u64] {
+        if word(in t, inout pos)? != count {
+            return Option::Some(false);
+        }
+    }
+    if !exact(in t, inout pos, in NONE)? || word(in t, inout pos)? == 0 {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    if find(in t[a..b], in REQUIRED.as_bytes()).is_none() {
+        return Option::Some(false);
+    }
+    for _platform in ["os", "arch"] {
+        if !same(in t, inout pos, 0)? {
+            return Option::Some(false);
+        }
+    }
+    for _digest in ["worker", "model", "driver"] {
+        if !same(in t, inout pos, DIGEST)? {
+            return Option::Some(false);
+        }
+    }
+    repeat(in t, inout pos, SHRINK_COUNTERS +% MODES +% MODES, 0)
+}
+
+fn corpus(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != NEGATIVES {
+        return Option::Some(false);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in CORPUS.as_bytes());
+    bytes.push(0);
+    push_u16_le(inout bytes, VERSION);
+    push_u64_le(inout bytes, CI);
+    push_u64_le(inout bytes, SEED);
+    let first = bytes.len() +% ID_AND_SIGN;
+    let count = CI +% NEGATIVES;
+    for id in 0..count {
+        let intent = if id < CI { VALID } else { NEGATIVE };
+        if word(in t, inout pos)? != id || !exact(in t, inout pos, in intent)? {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout pos)?;
+        let digest = t[a..b];
+        if digest.len() != DIGEST {
+            return Option::Some(false);
+        }
+        for _version in ["observed", "renumbered"] {
+            let (x, y) = block(in t, inout pos)?;
+            if !digest.eq(in t[x..y]) {
+                return Option::Some(false);
+            }
+        }
+        if id < CI {
+            for previous in 0..id {
+                let start = first +% previous *% (ID_AND_SIGN +% DIGEST);
+                if digest.eq(in bytes.as_slice()[start..(start +% DIGEST)]) {
+                    return Option::Some(false);
+                }
+            }
+        }
+        push_u64_le(inout bytes, id);
+        bytes.push(if id < CI { 0u8 } else { 1u8 });
+        bytes.extend(in digest);
+        if word(in t, inout pos)? > MAX_SOURCE {
+            return Option::Some(false);
+        }
+        if id < CI {
+            if !exact(in t, inout pos, in "module")? || word(in t, inout pos)? != 1 {
+                return Option::Some(false);
+            }
+        } else if !exact(in t, inout pos, in "rejected")? || word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    let (a, b) = block(in t, inout pos)?;
+    for _change in ["literal", "extra function"] {
+        let (x, y) = block(in t, inout pos)?;
+        if t[a..b].eq(in t[x..y]) || word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout pos)? != 0 || word(in t, inout pos)? != 0 {
+        return Option::Some(false);
+    }
+    let mut digest = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in bytes.as_slice()), inout digest);
+    let (first, last) = block(in t, inout pos)?;
+    Option::Some(t[first..last].eq(in digest.as_slice()))
+}
+
+fn artifacts(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !exact(in t, inout pos, in BYSTANDER)?
+        || word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != 0
+        || word(in t, inout pos)? > MAX_ARTIFACTS +% EXTRA_FILES
+    {
+        return Option::Some(false);
+    }
+    let total = word(in t, inout pos)?;
+    if total > word(in t, inout pos)?
+        || word(in t, inout pos)? != 1
+        || !exact(in t, inout pos, in COMPLETE)?
+        || word(in t, inout pos)? != CI
+    {
+        return Option::Some(false);
+    }
+    let count = word(in t, inout pos)?;
+    if count > MAX_ARTIFACTS {
+        return Option::Some(false);
+    }
+    for _artifact in 0..count {
+        let (a, b) = block(in t, inout pos)?;
+        if a == b || b -% a > MAX_PATH || word(in t, inout pos)? != 1 {
+            return Option::Some(false);
+        }
+        for i in a..b {
+            if t.try_get(i)? >= HIGH_BIT {
+                return Option::Some(false);
+            }
+        }
+        let (start, end) = block(in t, inout pos)?;
+        if t[start..end].eq(in "report.json".as_bytes())
+            || t[start..end].eq(in "failure.json".as_bytes())
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 1
+        {
+            return Option::Some(false);
+        }
+        let measured = word(in t, inout pos)?;
+        if measured != word(in t, inout pos)? || !same(in t, inout pos, DIGEST)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn runs(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !report(in t, inout pos, SERIAL)?
+        || !corpus(in t, inout pos)?
+        || !artifacts(in t, inout pos)?
+        || !report(in t, inout pos, PARALLEL)?
+    {
+        return Option::Some(false);
+    }
+    for _wire in ["corpus", "requests", "responses"] {
+        if !same(in t, inout pos, DIGEST)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn startup(in t: Slice[u8], inout pos: u64, lean: bool, artifact: bool) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    let reason = t[a..b];
+    if artifact {
+        if !reason.eq(in ARTIFACT.as_bytes()) {
+            return Option::Some(false);
+        }
+    } else if !reason.eq(in IO.as_bytes())
+        && !reason.eq(in TOOL_VERSION.as_bytes())
+        && !(lean && reason.eq(in CRASH.as_bytes()))
+    {
+        return Option::Some(false);
+    }
+    let (x, y) = block(in t, inout pos)?;
+    if t[x..y].eq(in COMPLETE.as_bytes()) || word(in t, inout pos)? != 0 {
+        return Option::Some(false);
+    }
+    if lean {
+        let (first, last) = block(in t, inout pos)?;
+        return Option::Some(first < last);
+    }
+    Option::Some(true)
+}
+
+pub fn preflight(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _bad in 0..INVALID_SETTINGS {
+        if !exact(in t, inout pos, in INVALID)? || !exact(in t, inout pos, in NONE)? {
+            return Option::Some(false);
+        }
+        for _empty in ["committed", "lean", "worker"] {
+            if word(in t, inout pos)? != 0 {
+                return Option::Some(false);
+            }
+        }
+    }
+    for _bad in 0..INVALID_COMMANDS {
+        if word(in t, inout pos)? != 0
+            || !exact(in t, inout pos, in EXPECTED_FIELDS)?
+            || !exact(in t, inout pos, in "\"invalid_config\"")?
+            || !exact(in t, inout pos, in "\"failed\"")?
+        {
+            return Option::Some(false);
+        }
+        for _empty in ["committed", "lean", "worker"] {
+            if word(in t, inout pos)? != 0 {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(
+        startup(in t, inout pos, true, false)?
+            && startup(in t, inout pos, true, false)?
+            && startup(in t, inout pos, false, false)?
+            && startup(in t, inout pos, false, true)?
+            && exact(in t, inout pos, in BYSTANDER)?
+    )
+}

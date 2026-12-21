@@ -2,7 +2,7 @@
 //! vesper/ over @vesper-std/fs, process and env, compiled by `vesper build
 //! --lib` and linked here under the `vesper-port` feature. It walks a
 //! package's `src/**`, reads every `.ves` file, spawns `cc --version` and
-//! writes its report atomically (tests/driver.rs).
+//! writes its report atomically (tests/host/driver.rs).
 
 // @vesper-std/fs, env and process call libc or kernel32 themselves.
 

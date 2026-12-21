@@ -1,0 +1,374 @@
+// The Rust simulator supplies owned tokens, virtual time, replay errors
+// and drop counts. Compare all of them before accepting a transition.
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper-test/host::wire::{block, exact, word};
+
+const SEEDED: Str = "seeded";
+const ROUNDS: Str = "rounds";
+const SEEDS: Str = "seeds";
+const VIRTUAL_CLOCK: Str = "virtual_clock";
+const ZERO_TIMER: Str = "zero_timer";
+const QUIESCENT: Str = "quiescent";
+const RACE: Str = "race";
+const DUPLICATE: Str = "duplicate";
+const MANUAL: Str = "manual";
+const TOKENS: Str = "tokens";
+const CORRUPT: Str = "corrupt";
+const REJECTED: Str = "rejected";
+const VERSIONS: Str = "versions";
+const RUNNING: Str = "running";
+const CANCELLED: Str = "cancelled";
+const OVERFLOW: Str = "overflow";
+const SIMULTANEOUS: Str = "simultaneous";
+const UNKNOWN_FIELDS: Str = "unknown_fields";
+const TIMER: Str = "Timer";
+const IO: Str = "Io";
+const CANCELLED_IO: Str = "Cancelled";
+const SUCCESS: Str = "Success";
+const UNKNOWN_COMPLETION: Str = "UnknownCompletion";
+const FOREIGN_TOKEN: Str = "ForeignToken";
+const CLOCK_OVERFLOW: Str = "ClockOverflow";
+const REPLAY_MISMATCH: Str = "ReplayMismatch";
+const UNCONSUMED: Str = "ReplayUnconsumed";
+const UNSUPPORTED: Str = "UnsupportedVersion";
+const INVALID: Str = "InvalidJournal";
+const STILL_RUNNING: Str = "TaskStillRunning";
+const FINISHED: Str = "TaskFinished";
+const WAITING_IO: Str = "WaitingIo";
+const ASLEEP: Str = "Sleeping";
+const ACTIVE: Str = "Running";
+const COMPLETION: Str = "IoCompleted";
+const DISPATCH: Str = "Dispatch";
+const DONE: Str = "Done";
+const ROUND_TASKS: u64 = 8;
+const ROUND_COUNT: u64 = 50;
+const ORDER_LEN: u64 = 16;
+const DAY_NS: u64 = 86400000000000;
+const VIRTUAL_YIELDS: u64 = 10;
+const LAST_TICK: u64 = 18446744073709551615;
+const DEADLINE: u64 = 10;
+const STOP_DELAY: u64 = 50;
+const TOGETHER: u64 = 3;
+const RETURNED_OWNERS: u64 = 2;
+const REPLAY_COPIES: u64 = 2;
+const BAD_VERSION: u64 = 2;
+const LABEL: u64 = 42;
+
+fn same(in data: Slice[u8], inout at: u64, start: u64, end: u64) -> Option[bool] eff [Alloc] {
+    let (a, b) = block(in data, inout at)?;
+    Option::Some(
+        end -% start == b -% a
+            && match_output(in data[a..b], in data[start..end], in "", false)
+                == GoldenVerdict::Matches
+    )
+}
+
+fn seeded(in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if word(in data, inout at)? != 1 {
+        return Option::None;
+    }
+    let (first, last) = block(in data, inout at)?;
+    let (start, end) = block(in data, inout at)?;
+    if !same(in data, inout at, start, end)? {
+        return Option::None;
+    }
+    for _ in 0..REPLAY_COPIES {
+        if word(in data, inout at)? != 1
+            || !same(in data, inout at, first, last)?
+            || !same(in data, inout at, start, end)?
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(word(in data, inout at)? == TOGETHER *% (REPLAY_COPIES +% 1))
+}
+
+fn rounds(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let initial = at;
+    let mut prior = word(in data, inout at)?;
+    for _ in 1..ROUND_TASKS {
+        let id = word(in data, inout at)?;
+        if id <= prior {
+            return Option::None;
+        }
+        prior = id;
+    }
+    for _ in 0..ROUND_COUNT {
+        let mut ids = initial;
+        // Match every spawned identifier exactly once in each dispatch
+        // block. Reading the block again keeps the comparison unordered.
+        let start = at;
+        for _ in 0..ROUND_TASKS {
+            let expected = word(in data, inout ids)?;
+            let mut occurrences: u64 = 0;
+            let mut pos = start;
+            for _ in 0..ROUND_TASKS {
+                if word(in data, inout pos)? == expected {
+                    occurrences = occurrences +% 1;
+                }
+            }
+            if occurrences != 1 {
+                return Option::None;
+            }
+            at = pos;
+        }
+        if word(in data, inout at)? != 0 {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn seeds(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let first = at;
+    for _ in 0..ORDER_LEN {
+        let _ = word(in data, inout at)?;
+    }
+    let next = at;
+    for _ in 0..ORDER_LEN {
+        let _ = word(in data, inout at)?;
+    }
+    Option::Some(!data[first..next].eq(in data[next..at]))
+}
+
+fn time(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == OVERFLOW {
+        return Option::Some(
+            word(in data, inout at)? == LAST_TICK
+                && exact(in data, inout at, in CLOCK_OVERFLOW)?
+                && word(in data, inout at)? == 0
+                && word(in data, inout at)? == 1
+        );
+    }
+    let timer = word(in data, inout at)?;
+    if name == VIRTUAL_CLOCK {
+        for _ in 0..(VIRTUAL_YIELDS +% 1) {
+            if word(in data, inout at)? != 0 {
+                return Option::None;
+            }
+        }
+        return Option::Some(
+            word(in data, inout at)? == DAY_NS
+                && exact(in data, inout at, in TIMER)?
+                && word(in data, inout at)? == timer
+        );
+    }
+    Option::Some(
+        word(in data, inout at)? == 0
+            && exact(in data, inout at, in TIMER)?
+            && word(in data, inout at)? == timer
+            && word(in data, inout at)? == 0
+    )
+}
+
+fn simultaneous(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != 0 {
+        return Option::None;
+    }
+    let mut ids = at;
+    for _ in 0..TOGETHER {
+        let _ = word(in data, inout at)?;
+    }
+    let mut due: u64 = 0;
+    loop {
+        let (a, b) = block(in data, inout at)?;
+        if DONE.as_bytes().eq(in data[a..b]) {
+            break;
+        }
+        let tick = word(in data, inout at)?;
+        if COMPLETION.as_bytes().eq(in data[a..b]) {
+            let id = word(in data, inout at)?;
+            if tick == DEADLINE {
+                if due >= TOGETHER || word(in data, inout ids)? != id {
+                    return Option::None;
+                }
+                due = due +% 1;
+            }
+        } else if DISPATCH.as_bytes().eq(in data[a..b]) {
+            if tick == DEADLINE {
+                if due != TOGETHER {
+                    return Option::None;
+                }
+                due = due +% 1;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(due == TOGETHER +% 1 && word(in data, inout at)? == 1)
+}
+
+fn cancelled(in data: Slice[u8], inout at: u64, id: u64) -> Option[bool] {
+    Option::Some(
+        exact(in data, inout at, in IO)?
+            && word(in data, inout at)? == id
+            && exact(in data, inout at, in CANCELLED_IO)?
+    )
+}
+
+fn io(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == MANUAL {
+        return Option::Some(
+            word(in data, inout at)? == 0
+                && word(in data, inout at)? == 0
+                && word(in data, inout at)? == 0
+        );
+    }
+    if name == CANCELLED {
+        for _ in 0..REPLAY_COPIES {
+            let id = word(in data, inout at)?;
+            if word(in data, inout at)? != STOP_DELAY
+                || !cancelled(in data, inout at, id)?
+                || word(in data, inout at)? != 1
+            {
+                return Option::None;
+            }
+        }
+        return Option::Some(word(in data, inout at)? == 1);
+    }
+    let request = word(in data, inout at)?;
+    if name == QUIESCENT {
+        for expected in [0, 0, 1, 0] {
+            if word(in data, inout at)? != expected {
+                return Option::None;
+            }
+        }
+        return Option::Some(
+            exact(in data, inout at, in WAITING_IO)?
+                && word(in data, inout at)? == request
+                && word(in data, inout at)? == LABEL
+        );
+    }
+    if name == RACE {
+        for expected in [1, 0, 0, 1, 0, 1] {
+            if word(in data, inout at)? != expected {
+                return Option::None;
+            }
+        }
+        return Option::Some(
+            exact(in data, inout at, in IO)?
+                && word(in data, inout at)? == request
+                && exact(in data, inout at, in SUCCESS)?
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == 1
+        );
+    }
+    if !exact(in data, inout at, in UNKNOWN_COMPLETION)?
+        || word(in data, inout at)? != request
+        || word(in data, inout at)? != 1
+    {
+        return Option::None;
+    }
+    let next = word(in data, inout at)?;
+    Option::Some(
+        exact(in data, inout at, in UNKNOWN_COMPLETION)?
+            && word(in data, inout at)? == next
+            && word(in data, inout at)? == 0
+            && cancelled(in data, inout at, next)?
+            && word(in data, inout at)? == 1
+    )
+}
+
+fn tokens(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == TOKENS
+        && (!exact(in data, inout at, in FOREIGN_TOKEN)? || word(in data, inout at)? != LABEL)
+    {
+        return Option::None;
+    }
+    let id = word(in data, inout at)?;
+    if name == TOKENS && !exact(in data, inout at, in ACTIVE)? {
+        return Option::None;
+    }
+    if !exact(in data, inout at, in STILL_RUNNING)? || word(in data, inout at)? != id {
+        return Option::None;
+    }
+    if name == TOKENS {
+        return Option::Some(word(in data, inout at)? == 1);
+    }
+    Option::Some(
+        word(in data, inout at)? == 0
+            && exact(in data, inout at, in FINISHED)?
+            && word(in data, inout at)? == id
+    )
+}
+
+fn mismatch(in data: Slice[u8], inout at: u64) -> Option[u64] {
+    if !exact(in data, inout at, in REPLAY_MISMATCH)? {
+        return Option::None;
+    }
+    word(in data, inout at)
+}
+
+fn journals(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == CORRUPT {
+        let timer = word(in data, inout at)?;
+        if word(in data, inout at)? != timer {
+            return Option::None;
+        }
+        let _ = mismatch(in data, inout at)?;
+        if word(in data, inout at)? != 0
+            || word(in data, inout at)? != 1
+            || !exact(in data, inout at, in ASLEEP)?
+            || word(in data, inout at)? != timer
+            || word(in data, inout at)? != DEADLINE
+            || word(in data, inout at)? != 0
+        {
+            return Option::None;
+        }
+        let _ = mismatch(in data, inout at)?;
+        return Option::Some(word(in data, inout at)? == 0 && word(in data, inout at)? == 1);
+    }
+    if name == REJECTED {
+        let _ = mismatch(in data, inout at)?;
+        return Option::Some(
+            word(in data, inout at)? == 0
+                && mismatch(in data, inout at)? == 0
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == RETURNED_OWNERS
+        );
+    }
+    if name == VERSIONS {
+        return Option::Some(
+            exact(in data, inout at, in UNCONSUMED)?
+                && word(in data, inout at)? == 1
+                && exact(in data, inout at, in UNSUPPORTED)?
+                && word(in data, inout at)? == BAD_VERSION
+                && exact(in data, inout at, in INVALID)?
+                && exact(in data, inout at, in INVALID)?
+        );
+    }
+    if name == UNKNOWN_FIELDS {
+        return exact(in data, inout at, in INVALID);
+    }
+    Option::None
+}
+
+pub fn kernel(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if name == SEEDED {
+        return seeded(in data, inout at);
+    }
+    if name == ROUNDS {
+        return rounds(in data, inout at);
+    }
+    if name == SEEDS {
+        return seeds(in data, inout at);
+    }
+    if name == VIRTUAL_CLOCK || name == ZERO_TIMER || name == OVERFLOW {
+        return time(in name, in data, inout at);
+    }
+    if name == SIMULTANEOUS {
+        return simultaneous(in data, inout at);
+    }
+    if name == QUIESCENT
+        || name == RACE
+        || name == DUPLICATE
+        || name == MANUAL
+        || name == CANCELLED
+    {
+        return io(in name, in data, inout at);
+    }
+    if name == TOKENS || name == RUNNING {
+        return tokens(in name, in data, inout at);
+    }
+    journals(in name, in data, inout at)
+}

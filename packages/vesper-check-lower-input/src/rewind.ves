@@ -158,20 +158,51 @@ fn callback_initializer(in low: L, callee: Ex) -> u64 {
     body
 }
 
-// A closed local callback can carry a brand without checkpointing or
-// constructing a sequence. Prove that it calls only known operations.
-fn callback_compatible(in low: L, callee: Ex, label: u32, owner: bool) -> bool {
+// A tuple binding, loop or match pattern, or nested formal can hide a
+// preceding let. Decline an ambiguous initializer instead of trusting
+// a same-named callback outside this scope.
+fn shadowed_callback(in ast: Ast, callee: Ex, after: u64) -> bool {
+    for i in 0..ast.pts.len() {
+        let pat = ast.pt(i);
+        if pat.kind == Pat::Bind && pat.a == callee.a && pat.s0 >= after && pat.s0 < callee.s0 {
+            return true;
+        }
+    }
+    for i in 0..ast.pms.len() {
+        let param = ast.param(i);
+        if param.name == n32(callee.a) && param.s0 >= after && param.s0 < callee.s0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_callback(in low: L, callee: Ex) -> Option[Ex] {
     let mut target = callee;
     while target.kind == X_NAME {
         let initializer = callback_initializer(in low, target);
         if initializer == NONE64 {
-            return false;
+            return Option::None;
         }
-        target = low.ast.ex(initializer);
+        let value = low.ast.ex(initializer);
+        if shadowed_callback(in low.ast, target, value.s1) {
+            return Option::None;
+        }
+        target = value;
     }
     if target.kind != X_CLOSURE {
-        return false;
+        return Option::None;
     }
+    Option::Some(target)
+}
+
+// A closed local callback can carry a brand without checkpointing or
+// constructing a sequence. Prove that it calls only known operations.
+fn callback_compatible(in low: L, callee: Ex, label: u32, owner: bool) -> bool {
+    let target = match local_callback(in low, callee) {
+        Option::Some(target) => target,
+        Option::None => return false,
+    };
     let nodes = match executed_calls(in low.ast, target.c) {
         Option::Some(all) => all,
         Option::None => return false,
@@ -850,6 +881,33 @@ fn contains_storage(in low: L, ty: u32, cap: u32) -> bool {
     false
 }
 
+// A closed projection can only return its arguments or parts of them.
+// Its result still goes through the ordinary young-binding analysis.
+// A write, nested closure, call or unknown operation needs a stronger
+// proof before it can be allowed to retain a handle across rewind.
+fn closed_projection(in low: L, callee: Ex) -> bool {
+    let target = match local_callback(in low, callee) {
+        Option::Some(target) => target,
+        Option::None => return false,
+    };
+    let mut state = free_names_new();
+    let (free, known) = closure_free_names(in low.ast, in low.ctx.names, inout state, target);
+    if !known || !free.is_empty() {
+        return false;
+    }
+    let nodes = match expression_nodes(in low.ast, target.c) {
+        Option::Some(all) => all,
+        Option::None => return false,
+    };
+    for i in 0..nodes.len() {
+        let kind = low.ast.ex(u64_at(in nodes, i)).kind;
+        if kind != X_NAME && kind != X_BLOCK && kind != X_FIELD && kind != X_TUPLE {
+            return false;
+        }
+    }
+    !nodes.is_empty()
+}
+
 fn publishes(in low: L, e: Ex, cap: u32) -> bool {
     // A closure can retain a handle even if its signature and effect
     // row omit the brand. Treat this as a write to hidden closure state.
@@ -889,6 +947,7 @@ fn publishes(in low: L, e: Ex, cap: u32) -> bool {
     if callee.kind != X_FIELD
         && branded(in low, callee, cap)
         && !(callee.kind == X_NAME && low.ast.fn_index(n32(callee.a)) < low.ast.fns.len())
+        && !closed_projection(in low, callee)
     {
         return true;
     }

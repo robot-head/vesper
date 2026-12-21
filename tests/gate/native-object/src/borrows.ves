@@ -1,0 +1,163 @@
+// Validate borrowed text/bytes ABIs on each supported target and exercise
+// the host calling convention with a C driver that owns the backing memory.
+use @vesper-std/fs::IoError;
+use @vesper-std/intern::interner_new;
+use @vesper-test/gate-commands::{args, join, push};
+use self::boxes::{OOM, WRAP_CALLOC, WRAP_FREE};
+use self::build::{DECLINE, OBJECT, Run, clear, emit, failed, fixture, inspect, load, rejected};
+use self::control::check;
+use self::facts::{SYMBOL, SYMBOL_UNDEFINED, TRUE, exported, has, header, line};
+use self::link::{MATH, add, command, link, link_run, object_name, replace, run};
+use self::targets::{DEFAULT, ELF_ARM, ELF_X86, MACH_ARM, TARGETS, symbol, triple};
+
+const COUNT: u64 = 12;
+const BODY: Str = "borrowed.probe";
+const CALLER: Str = "borrowed.c";
+const REALTIME: Str = "realtime_text";
+const CONSTTIME: Str = "consttime_text";
+const SIGNED: Str = "signed_text_index";
+const VECTOR_SOURCE: Str = "crates/vesper-simd/tests/source.ves";
+const SVE: Str = "mark_sve";
+const RVV: Str = "mark_rvv";
+const SCALABLE: Str = "vesper_scalable_u8";
+const BRIDGE: Str = "bridge";
+const BRIDGE_BODY: Str = "bridge.probe";
+const BRIDGE_CALLER: Str = "bridge.c";
+const CROSS: Str = "cross_edge";
+const STAGE: Str = "stage=";
+const UTF8: Str = "tests/fixtures/strings/utf8.ves";
+const UTF8_CALLER: Str = "utf8.c";
+const PROGRAM: Str = "utf8_fixture";
+const VALIDATE: Str = "validate";
+const DISCARD: Str = "discard_named";
+const ESCAPE: Str = "escape";
+const ESCAPING: Str = "escape-text.probe";
+const SHADOW: Str = "shadow-text.probe";
+const WRAPPED: Str = "wrapped-text.probe";
+pub const UNSUPPORTED: Str = "unsupported x86-64 ELF entry";
+pub const TEXT_ALLOCATION_FAILURE: i64 = 71;
+
+pub fn fresh_rejection(in r: Run, in name: Str, target: u64, in why: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in r.work.as_str(), in OBJECT);
+    clear(in path.as_str());
+    rejected(in r, in name, target, in OBJECT, in why)
+}
+
+pub fn accepted(in r: Run, in entry: Str, target: u64, in output: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !emit(in r, in entry, target, in output) {
+        return false;
+    }
+    let data = match inspect(in r, in output) {
+        Option::Some(report) => report,
+        Option::None => return false,
+    };
+    (header(in data.as_slice(), target) && exported(in data.as_slice(), target, in entry))
+        || failed(in entry, in triple(target))
+}
+
+fn matrix(in r: Run, target: u64) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut cmd = command(in r, in CALLER);
+    let list = include_str("data/borrowed.list").as_bytes();
+    let mut seen = interner_new();
+    let mut pos: u64 = 0;
+    while pos < list.len() {
+        let stop = line(in list, pos);
+        let name = match String::from_utf8(in list[pos..stop]) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let file = object_name(in name.as_str());
+        if name.is_empty()
+            || seen.lookup(in name.as_str()).is_some()
+            || !accepted(in r, in name.as_str(), target, in file.as_str())
+        {
+            return false;
+        }
+        let _ = seen.intern(in name.as_str());
+        push(inout cmd, in file.as_str());
+        pos = stop +% 1;
+    }
+    if seen.len() != COUNT {
+        return false;
+    }
+    push(inout cmd, in MATH);
+    target != ELF_X86 || link_run(in r, inout cmd, 0)
+}
+
+// A fixed-width substitute would not reference the scalable runtime import.
+fn scalable(in r: Run, target: u64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !fresh_rejection(in r, in RVV, target, in DECLINE) {
+        return false;
+    }
+    if target != ELF_ARM && target != MACH_ARM {
+        return fresh_rejection(in r, in SVE, target, in DECLINE);
+    }
+    if !emit(in r, in SVE, target, in OBJECT) {
+        return false;
+    }
+    let data = match inspect(in r, in OBJECT) {
+        Option::Some(report) => report,
+        Option::None => return false,
+    };
+    let name = symbol(target, in SCALABLE);
+    header(in data.as_slice(), target)
+        && has(in data.as_slice(), in SYMBOL, in name.as_str(), SYMBOL_UNDEFINED, in TRUE)
+}
+
+fn utf8(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut cmd = command(in r, in UTF8_CALLER);
+    if !replace(in r, in UTF8, in "fn main()", in "pub fn utf8_fixture()")
+        || !add(in r, inout cmd, in PROGRAM)
+        || !add(in r, inout cmd, in VALIDATE)
+    {
+        return false;
+    }
+    push(inout cmd, in WRAP_CALLOC);
+    push(inout cmd, in WRAP_FREE);
+    let mut flags = args();
+    if !link(in r, inout cmd) || !run(in r, in flags, 0) {
+        return false;
+    }
+    push(inout flags, in OOM);
+    if !run(in r, in flags, TEXT_ALLOCATION_FAILURE) {
+        return false;
+    }
+    load(in r, in ESCAPING);
+    if !fresh_rejection(in r, in ESCAPE, DEFAULT, in UNSUPPORTED) {
+        return false;
+    }
+    load(in r, in SHADOW);
+    if !fresh_rejection(in r, in VALIDATE, DEFAULT, in UNSUPPORTED) {
+        return false;
+    }
+    load(in r, in WRAPPED);
+    fresh_rejection(in r, in DISCARD, DEFAULT, in UNSUPPORTED)
+}
+
+pub fn borrows(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    load(in r, in BODY);
+    for target in 0..TARGETS {
+        if !matrix(in r, target) {
+            return failed(in BODY, in triple(target));
+        }
+    }
+    if !fresh_rejection(in r, in REALTIME, DEFAULT, in DECLINE)
+        || !fresh_rejection(in r, in CONSTTIME, DEFAULT, in DECLINE)
+        || !fresh_rejection(in r, in SIGNED, DEFAULT, in DECLINE)
+    {
+        return false;
+    }
+    fixture(in r, in VECTOR_SOURCE);
+    for target in 0..TARGETS {
+        if !scalable(in r, target) {
+            return failed(in VECTOR_SOURCE, in triple(target));
+        }
+    }
+    load(in r, in BRIDGE_BODY);
+    check(in r, in BRIDGE, in BRIDGE_CALLER)
+        && fresh_rejection(in r, in CROSS, DEFAULT, in STAGE)
+        && utf8(in r)
+}

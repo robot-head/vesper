@@ -1,0 +1,94 @@
+// The Wasmi host sends each guest return code or the complete host error.
+// Consume every result in order, including both sides of each limit.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::var;
+use @vesper-test/host::{CASE, transcript};
+use @vesper-test/host::trace::{Reader, complete, flag, frame, number, start, text};
+
+const WASI: Str = "runs_serial_wasi_with_a_memory64_heap";
+const MONOTONIC: Str = "monotonic_clock_returns_nondecreasing_unsigned_instants";
+const CLOCK_IMPORTS: Str = "rejects_unimplemented_clock_imports_and_incorrect_now_signature";
+const COMPONENT: Str = "rejects_a_general_component_even_when_its_first_module_is_runnable";
+const HEAP_LIMIT: Str = "enforces_the_bootstrap_linear_memory_limit";
+const STACK: Str = "allows_large_stage2_frames_while_bounding_the_value_stack";
+const VCL_IMPORT: Str = "rejects_even_an_unused_vcl_import";
+const SHARED_MEMORY: Str = "rejects_shared_memory_without_invoking_a_threaded_engine";
+const PAGES: u64 = 3;
+const SHALLOW_DEPTH: u64 = 64;
+const RESOLUTION_ERROR: Str = "unsupported import wasi:clocks/monotonic-clock@0.2.0#resolution";
+const WALL_CLOCK_ERROR: Str = "unsupported import wasi:clocks/wall-clock@0.2.0#now";
+const INSTANTIATION: Str = "instantiate:";
+const COMPOSITION_ERROR: Str = "unsupported composition";
+const STACK_ERROR: Str = "call stack exhausted";
+const VCL: Str = "vesper:cranelift/vcl@0.1.0";
+const VCL_DATA_NEW: Str = "vcl-data-new";
+const SHARED: Str = "shared";
+const THREADS: Str = "threads";
+
+fn returned(inout reader: Reader, in data: Slice[u8], value: u64) -> bool {
+    flag(inout reader, in data, true) && number(inout reader, in data) == value
+}
+
+fn check(in name: Str, inout reader: Reader, in data: Slice[u8]) -> bool {
+    if name == WASI {
+        return returned(inout reader, in data, PAGES);
+    }
+    if name == MONOTONIC {
+        return returned(inout reader, in data, 1);
+    }
+    if name == CLOCK_IMPORTS
+        && (!flag(inout reader, in data, false)
+            || !text(inout reader, in data, in RESOLUTION_ERROR)
+            || !flag(inout reader, in data, false)
+            || !text(inout reader, in data, in WALL_CLOCK_ERROR))
+    {
+        return false;
+    }
+    if name == COMPONENT && !returned(inout reader, in data, PAGES) {
+        return false;
+    }
+    if name == STACK && !returned(inout reader, in data, SHALLOW_DEPTH) {
+        return false;
+    }
+    if !flag(inout reader, in data, false) {
+        return false;
+    }
+    let message = frame(inout reader, in data);
+    let error = data[message.lo..message.hi];
+    if name == CLOCK_IMPORTS {
+        starts_with(in error, in INSTANTIATION.as_bytes())
+    } else if name == COMPONENT {
+        find(in error, in COMPOSITION_ERROR.as_bytes()).is_some()
+    } else if name == HEAP_LIMIT {
+        returned(inout reader, in data, PAGES)
+    } else if name == STACK {
+        find(in error, in STACK_ERROR.as_bytes()).is_some()
+    } else if name == VCL_IMPORT {
+        find(in error, in VCL.as_bytes()).is_some()
+            && find(in error, in VCL_DATA_NEW.as_bytes()).is_some()
+    } else if name == SHARED_MEMORY {
+        find(in error, in SHARED.as_bytes()).is_some()
+            || find(in error, in THREADS.as_bytes()).is_some()
+    } else {
+        false
+    }
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdProcess]] {
+    let name = match var(in CASE) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let data = match transcript() {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let mut reader = start();
+    if check(in name.as_str(), inout reader, in data.as_slice())
+        && complete(in reader, in data.as_slice())
+    {
+        0
+    } else {
+        1
+    }
+}

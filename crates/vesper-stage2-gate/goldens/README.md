@@ -8,30 +8,52 @@ One directory per suite (`cli_test_engine/`, `cli_front/`), one
 `case`, exit status, stdout, stderr. A stream is `=<escaped text>` when it is
 UTF-8 of at most 1,024 bytes (diagnostics and usage text, readable in a
 diff), else `blake3:<hex>:<length>`. Rows are sorted by case, so changes to
-different cases merge cleanly. `#` lines are provenance: `#recorded-by rust
-<commit> <date>` names the compiler the answers came from. The code is
-tests/support/goldens.rs; tests/goldens.rs tests it.
+different cases merge cleanly. A `#recorded-by rust <commit> <date>` header
+identifies the reference compiler.
+
+## Compare recorded answers
+
+Run `aspect acceptance test-engine` to check `vesper test` against the
+recorded answers and run the Anvil package. To select a standalone CLI
+component, use `aspect acceptance test-engine -- path/to/cli.wasm`.
+`VESPER_TEST_ENGINE_ONLY` selects commands by substring or selects the Anvil
+package with `anvil_package`. Set `VESPER_TEST_ENGINE_SHOW=1` to inspect the
+actual output. The summary reports declines separately from answers.
+`aspect ci tests test-engine` checks decline detection and output normalization.
+
+`aspect ci tests gate-answers` checks the answer format and recording modes.
+The CLI runners check the inline size limit and binary stream digests when
+they build the Anvil driver.
+
+Run `aspect acceptance test-front` for the front-end matrix. A standalone
+component is optional, as in `aspect acceptance test-front -- path/to/cli.wasm`.
+Set `VESPER_CLI_FRONT_ONLY` to a command family such as `check-json` or a
+helper group such as `forge`, `modes`, `wasm`, `components` or `facts` for a
+focused replay. `aspect ci tests gate-front` checks refusal classification
+and fixture discovery. `aspect acceptance test-front-lint` tests typed lint
+and `aspect acceptance test-front-wide` checks wide builds with Stage A.
 
 ## Change an answer on purpose
 
-Run the suite's test with `VESPER_GOLDEN_BLESS=1` (cargo, locally; Bazel runs
-in a copy). It rewrites the rows whose answers changed, adds the rows of new
-cases, drops the rows of removed cases, and prints the counts. Commit the file:
-the diff is the review. Without bless a case with no row fails, and so does a
-row whose case is gone.
+Set `VESPER_GOLDEN_BLESS=1` for a complete local run with
+`aspect acceptance test-engine` or `aspect acceptance test-front`. Filtered runs
+and output inspection leave the file untouched. Review the diff before
+committing it. The command updates changed rows, adds new answers and removes
+obsolete rows. Both runners keep existing rows for declined commands.
+A normal comparison fails on missing answers and obsolete rows.
 
 ## Re-record from the reference compiler
 
-The answers come from the Rust compiler at the tag `rust-compiler-final`.
-Build `vesper` there, then run the suite's `record_*_goldens` test with
+Build `vesper` at the tag `rust-compiler-final`. Set
 `VESPER_GOLDEN_RECORD=<path to that vesper>` and
-`VESPER_GOLDEN_PROVENANCE="rust <commit> <date>"`. The record test runs every
-case twice in different scratch directories and fails if an answer is not
-repeatable.
+`VESPER_GOLDEN_PROVENANCE="rust <commit> <date>"`, then run
+`aspect acceptance test-engine` or `aspect acceptance test-front`.
+The recorder runs each case twice in separate scratch directories and
+fails if an answer differs between runs.
 
 ## `wasm_seed/`: what the wasm builds of the compiler's packages answer
 
-`tests/wasm_seed_package_io.rs` compares the front end's parse tables with recorded digests:
+`aspect acceptance test-wasi-io` checks the front end's parse tables against recorded digests.
 
 - `front-parse-tables.digests`: for each file of the front end's corpus
   (`examples`, `packages/vesper-front/src`), the digest of the parse tables

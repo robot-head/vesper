@@ -1,0 +1,140 @@
+use self::support::{edit, expect, expect_bytes, read_repo};
+const OBJECTS: Str = "objects";
+const TRANSCRIPT: Str = "transcript";
+const SEED: Str = "seed";
+const VALID: Str = "true 10 true true blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const SYNTAX: Str = "Syntax";
+
+pub fn compared(in operation: Str, in a: Slice[u8], in b: Slice[u8], in expected: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input = ChunkSeq::new[u8]();
+    input.extend(in a);
+    input.push(0);
+    input.extend(in b);
+    expect_bytes(in operation, in input.as_slice(), in expected)
+}
+
+pub fn manifests() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let a = "fib obj1\ngcd obj2\n";
+    compared(in OBJECTS, in a.as_bytes(), in "gcd obj2\nfib obj1\n".as_bytes(), in "true")
+        && compared(
+            in OBJECTS,
+            in a.as_bytes(),
+            in "fib obj1\ngcd obj2-nondeterministic\n".as_bytes(),
+            in "ObjectNotReproducible { program: \"gcd\" }",
+        )
+        && compared(
+            in OBJECTS,
+            in a.as_bytes(),
+            in "fib obj1\n".as_bytes(),
+            in "CorpusShapeMismatch",
+        )
+        && expect(
+            in OBJECTS,
+            in "fib x\nfib x",
+            in "InvalidField { field: \"program\", reason: \"duplicate program\" }",
+        )
+        && expect(
+            in OBJECTS,
+            in "../escape x",
+            in "InvalidField { field: \"program\", reason: \"program names are bounded [A-Za-z0-9_.-] labels\" }",
+        )
+}
+
+pub fn transcripts() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let a = "fib 233\ngcd 21\n";
+    let invalid: [u8; 6] = [102, 0xff, 98, 32, 49, 10];
+    compared(
+        in TRANSCRIPT,
+        in a.as_bytes(),
+        in "gcd 21\nfib 233\n".as_bytes(),
+        in "true 25a6f73f6e9986da40a744bb08fad27dd5faf01175f07ca091015ddb6c6464bb\nfib 233\ngcd 21",
+    )
+        && compared(
+            in TRANSCRIPT,
+            in a.as_bytes(),
+            in "fib 233\ngcd 20\n".as_bytes(),
+            in "PathResultMismatch { program: \"gcd\", path_a: \"21\", path_b: \"20\" }",
+        )
+        && expect(in TRANSCRIPT, in "fib\n", in SYNTAX)
+        && expect_bytes(in TRANSCRIPT, in invalid[0..invalid.len()], in SYNTAX)
+        && expect(
+            in TRANSCRIPT,
+            in "fib 1\nfib 2\n",
+            in "InvalidField { field: \"transcript\", reason: \"duplicate program\" }",
+        )
+        && expect(
+            in TRANSCRIPT,
+            in "fib two words\n",
+            in "InvalidField { field: \"transcript\", reason: \"bad program name or result\" }",
+        )
+}
+
+pub fn seed_lock() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let good = include_str("src/seed.toml");
+    let unknown = edit(in good.as_bytes(), in "schema", in "unknown = 1\nschema");
+    let objects = edit(
+        in good.as_bytes(),
+        in "corpus_objects_b = \"blake3:c",
+        in "corpus_objects_b = \"blake3:e",
+    );
+    let diverged = edit(
+        in objects.as_slice(),
+        in "corpus_objects_identical = true",
+        in "corpus_objects_identical = false",
+    );
+    let binary = edit(
+        in good.as_bytes(),
+        in "seed_binary_b = \"blake3:a",
+        in "seed_binary_b = \"blake3:b",
+    );
+    let other = edit(
+        in binary.as_slice(),
+        in "seed_binary_identical = true",
+        in "seed_binary_identical = false",
+    );
+    let results = edit(
+        in good.as_bytes(),
+        in "path_b_results = \"blake3:d",
+        in "path_b_results = \"blake3:e",
+    );
+    let different = edit(
+        in results.as_slice(),
+        in "results_agree = true",
+        in "results_agree = false",
+    );
+    expect(in SEED, in good, in VALID)
+        && expect_bytes(
+            in SEED,
+            in objects.as_slice(),
+            in "InconsistentRecord { field: \"corpus_objects_identical\" }",
+        )
+        && expect_bytes(
+            in SEED,
+            in diverged.as_slice(),
+            in "ObjectNotReproducible { program: \"<corpus>\" }",
+        )
+        && expect_bytes(
+            in SEED,
+            in different.as_slice(),
+            in "PathResultMismatch { program: \"<corpus>\", path_a: \"blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\", path_b: \"blake3:eddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\" }",
+        )
+        && expect_bytes(in SEED, in other.as_slice(), in VALID)
+        && !unknown.is_empty()
+        && expect_bytes(in SEED, in unknown.as_slice(), in SYNTAX)
+}
+
+pub fn lineage() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes = read_repo(in "/bootstrap/stage0_seed.lock");
+    let expected = read_repo(in "/bootstrap/corpus/expected-status.txt");
+    expect_bytes(
+        in SEED,
+        in bytes.as_slice(),
+        in "true 10 true true blake3:238f6cb6ee2f4c3533a0346e5dd927efb034e169413e00b23052e68d57e6d750",
+    )
+        && expect_bytes(
+            in TRANSCRIPT,
+            in expected.as_slice(),
+            in "true 238f6cb6ee2f4c3533a0346e5dd927efb034e169413e00b23052e68d57e6d750\nackermann 9\ncollatz 111\ndivide_by_zero 42\nfactorial_overflow 7\nfib 233\ngcd 21\nlets_negative 181\nmax3 99\npow_mod 149\nsum_squares 54",
+        )
+}

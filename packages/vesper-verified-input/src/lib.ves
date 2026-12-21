@@ -19,7 +19,8 @@ use @vesper/ast::Ast;
 use @vesper/ast::generators::INLINE_GENERATOR_PREFIX;
 use @vesper/check-data::input::put_world;
 use @vesper/check-data::names::REGION_OPERATIONS;
-use @vesper/check-data::util::{put_text_words, return_vector, take_vector, u64_at, w};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-data::util::{n32, put_text_words, return_vector, take_vector, u64_at, w};
 use @vesper/check-lower-input::{
     TensorModule,
     lower_source_generators,
@@ -33,8 +34,9 @@ use @vesper/ir-opt::forward::forward_program_kept;
 use @vesper/ir-opt::view::type_classes;
 use @vesper/library-ir::tokens::thread_tokens;
 use @vesper/optimize::optimize_checked;
-use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types};
+use @vesper/place-ir::{Program, effect_word, put_names, put_program_section_by_name, put_types};
 use @vesper/place-ir-lower::ast::{Cl, Hd};
+use @vesper/place-ir-lower::effect_args::runtime_row;
 use @vesper/place-ir-lower::lower::{L, expression_free_names};
 use @vesper/place-ir::codes::{Pat, PoolKind};
 use @vesper/verified-codegen::compile_bytes;
@@ -352,6 +354,32 @@ fn verified_input_of(
     encode_program(sink l, in calls, in entry, arch, os, protocol, optimize_first, inout r#out)
 }
 
+// Stage 2 stores raw row IDs for top-level graph functions. The checked
+// frontend and nested functions already carry Row types. The verifier needs
+// a Row type in every program header, with all dispatch obligations intact.
+fn dispatch_rows(inout l.{ast, ctx.names, ctx.types, program}: L, native_limit: u64) {
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        let at = effect_word(in l.program.ops, f.ha);
+        let input = n32(u64_at(in l.program.ops, at));
+        let raw = l.ast.fn_index(f.name) < native_limit;
+        let row = if raw {
+            input
+        } else {
+            let ty = l.ctx.types.node(input);
+            if ty.kind != TyKind::Row {
+                continue;
+            }
+            ty.r2
+        };
+        let runtime = runtime_row(in l.ast, in l.ctx.names, inout l.ctx.types, row);
+        if raw || runtime != row {
+            let ty = l.ctx.types.row_type(runtime);
+            let _set = l.program.ops.try_set(at, w(ty));
+        }
+    }
+}
+
 fn encode_program(
     sink lowered: L,
     in calls: ChunkSeq[u64],
@@ -363,6 +391,8 @@ fn encode_program(
     inout r#out: ChunkSeq[u8],
 ) -> u64 {
     let mut l = lowered;
+    let native_limit = l.native_effect_row_limit;
+    dispatch_rows(inout l, native_limit);
     if optimize_first && !optimize(inout l) {
         return INPUT_OPTIMIZER_DECLINED;
     }
@@ -500,7 +530,7 @@ pub fn verified_executable(
     inout object: ChunkSeq[u8],
     inout code_size: ChunkSeq[u8],
     inout code: u64,
-) -> u64 {
+) -> u64 eff [Alloc] {
     let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let status = verified_input_of(
         in source,
@@ -533,7 +563,7 @@ pub fn verified_stream_executable(
     inout summary: ChunkSeq[u8],
     inout object: ChunkSeq[u8],
     inout code_size: ChunkSeq[u8],
-) -> u64 {
+) -> u64 eff [Alloc] {
     let mut input = ChunkSeq::new[u8]();
     // Read forwarding cannot handle boxes. Tagged streams have already
     // eliminated dynamic boxes, but the front end retains the source flag.
@@ -559,7 +589,7 @@ fn emit_verified(
     inout summary: ChunkSeq[u8],
     inout object: ChunkSeq[u8],
     inout code_size: ChunkSeq[u8],
-) -> u64 {
+) -> u64 eff [Alloc] {
     let words = compile_bytes(in input.as_slice());
     let at = unpack(in words.as_slice(), 0, inout summary);
     if starts_with(in summary.as_slice(), in "error: ".as_bytes()) {
@@ -589,7 +619,7 @@ fn emit_verified(
 // result protocol (a word), the entry's byte length (a word) and bytes, then
 // the source. The answer is the status word, then `compile_bytes`' words of
 // the input this builds (none unless built).
-pub fn verified_compile_case(in input: Str) -> ChunkSeq[u64] {
+pub fn verified_compile_case(in input: Str) -> ChunkSeq[u64] eff [Alloc] {
     let b = input.as_bytes();
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let arch = le_word(in b, 0);

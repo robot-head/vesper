@@ -1,0 +1,128 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::wire::{block, exact, word};
+use @vesper/json-doc::json::{Doc, item, items, root, str_is, unique_field};
+use self::fields::{BLAKE, SIZE, SOURCE_MANIFEST, document, equal, number, observed, string, text};
+use self::models::association;
+
+const SNAPSHOT: Str = "snapshot_tool";
+const REQUEST: Str = "request";
+const PRODUCER: Str = "producer_report";
+const PROJECTION: Str = "projection";
+const PATH: Str = "path";
+const ARTIFACTS: Str = "artifacts";
+const MANIFEST_FILES: u64 = 14;
+const DOMAIN: Str = "vesper.logos42.resource-source-bundle/1";
+const LEAN: Str = "lean/";
+const TOOL: Str = "tools/resource-model42/KernelSnapshot.lean";
+const MANIFEST: Str = "docs/rfcs/resource-model42-source-manifest.json";
+const SLASH: u8 = 47;
+
+fn published(
+    in d: Doc,
+    files: u64,
+    in name: Slice[u8],
+    in expected: Doc,
+    row: u64,
+) -> Option[bool] {
+    let mut seen = false;
+    for i in 0..items(in d, files) {
+        let file = item(in d, files, i);
+        if str_is(in d, unique_field(in d, file, in PATH), in name) {
+            if seen
+                || number(in d, file, in SIZE)? != number(in expected, row, in SIZE)?
+                || !equal(in d, file, in expected, row, in BLAKE)
+            {
+                return Option::Some(false);
+            }
+            seen = true;
+        }
+    }
+    Option::Some(seen)
+}
+
+fn join(in prefix: Slice[u8], in relative: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::with_capacity[u8](prefix.len() +% 1 +% relative.len());
+    name.extend(in prefix);
+    name.push(SLASH);
+    name.extend(in relative);
+    name
+}
+
+fn path(in prefix: Slice[u8], in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if starts_with(in source, in LEAN.as_bytes()) {
+        let mut name = join(in prefix, in "resource/sources/".as_bytes());
+        let start = LEAN.len();
+        name.extend(in source[start..source.len()]);
+        Option::Some(name)
+    } else if source.eq(in TOOL.as_bytes()) {
+        Option::Some(join(in prefix, in "resource/projector/KernelSnapshot.lean".as_bytes()))
+    } else if source.eq(in MANIFEST.as_bytes()) {
+        Option::Some(join(in prefix, in "resource/historical-source-manifest.json".as_bytes()))
+    } else {
+        Option::None
+    }
+}
+
+fn listed(in d: Doc, files: u64, in prefix: Slice[u8], in key: Str) -> Option[bool] {
+    let row = unique_field(in d, association(in d), in key);
+    let relative = string(in d, row, in PATH)?;
+    let name = join(in prefix, in relative.as_slice());
+    published(in d, files, in name.as_slice(), in d, row)
+}
+
+fn originals(in d: Doc, files: u64, in prefix: Slice[u8], in bundle: Doc) -> Option[bool] {
+    let top = root(in bundle);
+    let sources = unique_field(in bundle, top, in "files");
+    if number(in bundle, top, in "schema")? != 1
+        || !text(in bundle, top, in "domain", in DOMAIN)
+        || items(in bundle, sources) != MANIFEST_FILES
+    {
+        return Option::Some(false);
+    }
+    for i in 0..MANIFEST_FILES {
+        let row = item(in bundle, sources, i);
+        let source = string(in bundle, row, in PATH)?;
+        let name = path(in prefix, in source.as_slice())?;
+        if !published(in d, files, in name.as_slice(), in bundle, row)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        listed(in d, files, in prefix, in SNAPSHOT)?
+            && listed(in d, files, in prefix, in REQUEST)?
+            && listed(in d, files, in prefix, in PRODUCER)?
+            && listed(in d, files, in prefix, in PROJECTION)?
+    )
+}
+
+pub fn artifacts(in t: Slice[u8], inout pos: u64, in d: Doc) -> Option[bool] {
+    let resource = association(in d);
+    let tool = unique_field(in d, resource, in SNAPSHOT);
+    if word(in t, inout pos)? != number(in d, tool, in SIZE)?
+        || !observed(in t, inout pos, in d, tool, in BLAKE)?
+        || word(in t, inout pos)? == 0
+        || !observed(in t, inout pos, in d, resource, in SOURCE_MANIFEST)?
+        || !exact(in t, inout pos, in "preserve")?
+        || word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != 1
+    {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let files = unique_field(in d, root(in d), in ARTIFACTS);
+    if a == b || items(in d, files) > word(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    for i in 0..items(in d, files) {
+        let row = item(in d, files, i);
+        if exact(in t, inout pos, in "report.json")?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != number(in d, row, in SIZE)?
+            || !observed(in t, inout pos, in d, row, in BLAKE)?
+        {
+            return Option::Some(false);
+        }
+    }
+    let bundle = document(in t, inout pos)?;
+    originals(in d, files, in t[a..b], in bundle)
+}

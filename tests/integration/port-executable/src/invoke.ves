@@ -1,0 +1,236 @@
+// For run and check, Wasmtime invokes main directly. The trailing line
+// on its stdout carries the CLI return code, separate from the program's
+// output and from the status of the Wasmtime process itself.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fmt::{write_i64, write_u64_radix};
+use @vesper-std/fs::{IoError, create_dir, read, write};
+use @vesper-test/blackbox::{Captured, CommandSpec, Limits, add_arg, discard, prepare, run, set_env};
+use self::config::{CANDIDATE, OUTPUT, REFERENCE_CLI, child};
+use self::executable::{BUILD_UI, CAPTURE_BYTES, Interface, TIMEOUT_MS, WASMTIME, guest, status};
+
+const RUN: Str = "rust_free_run_matches_reference";
+const NAMES: Str = "rust_free_check_localizes_large_qualified_name_sets";
+const PREVIEW: Str = "usage_mode_preview_matches_rust_under_wasi";
+const GUEST_ROOT: Str = "/w";
+const NEWLINE: u8 = 10;
+const REFUSED: i64 = 1;
+const FILLER_NAMES: u64 = 4096;
+const DECIMAL: u64 = 10;
+const DIGITS: u64 = 4;
+const MANIFEST: Str = "[package]\nname = \"@fixture/diagnostic-names\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const CODE: Str = "use self::types::{Pair, Pair_long, Pear_long};\nfn first(value: Pair_long) -> Pair { value }\nfn second(value: Pair_long) -> Pear_long { value }\n";
+const TYPES: Str = "pub copy struct Pair { pub value: u64 }\npub copy struct Pair_long { pub value: u64 }\npub copy struct Pear_long { pub value: u64 }\n";
+const FIRST: Str = "@fixture/diagnostic-names::types::Pair";
+const SECOND: Str = "@fixture/diagnostic-names::types::Pair_long";
+const THIRD: Str = "@fixture/diagnostic-names::types::Pear_long";
+const SOURCE: Str = "fn id[T: mod copy + Ord](value: T) -> T { value }\n";
+const INPUT: Str = "usage-mode.ves";
+const NO_PERMISSIONS: Str = "vesper: cannot preserve source permissions on this host\n";
+
+struct Cli {
+    runtime: String,
+    compiler: String,
+    reference: String,
+    root: String,
+}
+
+pub fn invocation(in name: Str) -> bool {
+    name == RUN || name == NAMES || name == PREVIEW
+}
+
+fn add(inout spec.{process}: CommandSpec, in argument: Str) -> bool {
+    argument == "" || add_arg(inout spec, in argument) == Result::Ok(())
+}
+
+fn options(
+    inout spec.{process}: CommandSpec,
+    in suite: Str,
+    in path: Str,
+    in flag: Str,
+    in value: Str,
+) -> bool {
+    if suite == NAMES {
+        return add(inout spec, in "check")
+            && add(inout spec, in ".")
+            && add(inout spec, in "--json");
+    }
+    if suite == PREVIEW {
+        return add(inout spec, in "migrate")
+            && add(inout spec, in "--usage-modes")
+            && add(inout spec, in path)
+            && add(inout spec, in flag);
+    }
+    add(inout spec, in "run")
+        && add(inout spec, in path)
+        && add(inout spec, in flag)
+        && add(inout spec, in value)
+}
+
+fn launch(
+    in tool: Cli,
+    in suite: Str,
+    wasm: bool,
+    in input: Str,
+    in flag: Str,
+    in value: Str,
+) -> Option[Captured] eff [Alloc, Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let exe = if wasm {
+        tool.runtime.as_str()
+    } else {
+        tool.reference.as_str()
+    };
+    let mut spec = match prepare(in exe, in tool.root.as_str(), limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return Option::None,
+    };
+    let mode = if suite == PREVIEW {
+        Interface::Wasi
+    } else if suite == NAMES {
+        Interface::CurrentDir
+    } else {
+        Interface::Invoke
+    };
+    let root = if wasm { GUEST_ROOT } else { tool.root.as_str() };
+    let path = if input == "" {
+        String::new()
+    } else {
+        child(in root, in input)
+    };
+    let source = path.as_str();
+    if set_env(inout spec, in BUILD_UI, in "simple") != Result::Ok(())
+        || (wasm && !guest(inout spec, in tool.root.as_str(), in tool.compiler.as_str(), mode))
+        || !options(inout spec, in suite, in source, in flag, in value)
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(result) => Option::Some(result),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn qualified(in data: Slice[u8]) -> bool {
+    find(in data, in FIRST.as_bytes()).is_some()
+        && find(in data, in SECOND.as_bytes()).is_some()
+        && find(in data, in THIRD.as_bytes()).is_some()
+}
+
+fn compare(
+    in tool: Cli,
+    in suite: Str,
+    in input: Str,
+    in flag: Str,
+    in value: Str,
+    success: bool,
+) -> Option[bool] eff [Alloc, Ffi[StdProcess]] {
+    let mut expected = launch(in tool, in suite, false, in input, in flag, in value)?;
+    let actual = launch(in tool, in suite, true, in input, in flag, in value)?;
+    let code = status(in expected)?;
+    if (code == 0) != success || status(in actual)? != 0 {
+        return Option::Some(false);
+    }
+    if suite == NAMES && (code != REFUSED || !qualified(in expected.stdout_bytes.as_slice())) {
+        return Option::Some(false);
+    }
+    if suite != PREVIEW {
+        write_i64(inout expected.stdout_bytes, code);
+        expected.stdout_bytes.push(NEWLINE);
+    }
+    Option::Some(
+        actual.stdout_bytes.as_slice().eq(in expected.stdout_bytes.as_slice())
+            && actual.stderr_bytes.as_slice().eq(in expected.stderr_bytes.as_slice())
+    )
+}
+
+fn definitions() -> ChunkSeq[u8] eff [Alloc] {
+    let mut types = ChunkSeq::new[u8]();
+    types.extend(in TYPES.as_bytes());
+    for i in 0..FILLER_NAMES {
+        types.extend(in "pub fn filler_".as_bytes());
+        write_u64_radix(inout types, i, DECIMAL, DIGITS);
+        types.extend(in "() {}\n".as_bytes());
+    }
+    types
+}
+
+fn diagnostics(in tool: Cli) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let src = child(in tool.root.as_str(), in "src");
+    let manifest = child(in tool.root.as_str(), in "Loom.toml");
+    let main = child(in src.as_str(), in "main.ves");
+    let types = child(in src.as_str(), in "types.ves");
+    let body = definitions();
+    let ready = handle Fail[IoError] in {
+        create_dir(in src.as_str());
+        write(in manifest.as_str(), in MANIFEST.as_bytes());
+        write(in main.as_str(), in CODE.as_bytes());
+        write(in types.as_str(), in body.as_slice());
+    } with {
+        return _ => true,
+        raise(_, _) => false,
+    };
+    if !ready {
+        return Option::None;
+    }
+    compare(in tool, in NAMES, in "", in "", in "", false)
+}
+
+fn preview(in tool: Cli) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let file = child(in tool.root.as_str(), in INPUT);
+    let ready = handle Fail[IoError] in {
+        write(in file.as_str(), in SOURCE.as_bytes());
+    } with {
+        return _ => true,
+        raise(_, _) => false,
+    };
+    if !ready || !compare(in tool, in PREVIEW, in INPUT, in "", in "", true)? {
+        return Option::Some(false);
+    }
+    let result = launch(in tool, in PREVIEW, true, in INPUT, in "--write", in "")?;
+    let unchanged = handle Fail[IoError] in {
+        let current = read(in file.as_str());
+        current.as_slice().eq(in SOURCE.as_bytes())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    Option::Some(
+        unchanged
+            && status(in result).is_some()
+            && result.stdout_bytes.is_empty()
+            && result.stderr_bytes.as_slice().eq(in NO_PERMISSIONS.as_bytes())
+    )
+}
+
+pub fn exercise(in name: Str) -> Option[bool]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let tool = Cli {
+        runtime: var(in WASMTIME)?,
+        compiler: var(in CANDIDATE)?,
+        reference: var(in REFERENCE_CLI)?,
+        root: var(in OUTPUT)?,
+    };
+    if name == NAMES {
+        return diagnostics(in tool);
+    }
+    if name == PREVIEW {
+        return preview(in tool);
+    }
+    Option::Some(
+        compare(in tool, in RUN, in "", in "", in "", false)?
+            && compare(in tool, in RUN, in "", in "--help", in "", true)?
+            && compare(in tool, in RUN, in "", in "-h", in "", true)?
+            && compare(in tool, in RUN, in "hello", in "", in "", true)?
+            && compare(in tool, in RUN, in "hello/src/lib.ves", in "--no-ast-opt", in "", true)?
+            && compare(in tool, in RUN, in "hello", in "--no-ir-opt", in "", true)?
+            && compare(in tool, in RUN, in "hello", in "--no-opt", in "", true)?
+            && compare(in tool, in RUN, in "fib", in "", in "", true)?
+            && compare(in tool, in RUN, in "unit", in "--entry", in "nothing", true)?
+            && compare(in tool, in RUN, in "hello", in "--entry", in "missing", false)?
+            && compare(in tool, in RUN, in "hello", in "--entry", in "add", false)?
+            && compare(in tool, in RUN, in "hello", in "--fuel", in "1", false)?
+            && compare(in tool, in RUN, in "hello", in "--fuel", in "invalid", false)?
+    )
+}

@@ -1,8 +1,7 @@
-//! Under `vesper-port`, link the Vesper port in vesper/ and set
-//! cfg(vesper_port); see "Crates the compiler links" in
-//! docs/maintenance/porting-a-crate.md. Without it this package builds the
-//! Rust code, like the seed package (seed/), which has no build script.
+//! Link the Vesper eBPF object and check its generated Rust interface.
 fn main() {
+    // Only an explicitly linked reference enables the optional live comparisons.
+    println!("cargo:rustc-check-cfg=cfg(vesper_ebpf_reference)");
     println!("cargo:rerun-if-changed=build.rs");
     // The harness sets cfg(vesper_port); declare it either way.
     println!("cargo:rustc-check-cfg=cfg({})", vesper_port_harness::CFG);
@@ -12,7 +11,7 @@ fn main() {
     #[cfg(feature = "vesper-port-divergent")]
     let port = {
         // The edits in VESPER_EBPF_DIVERGENT (comma-separated indices
-        // into EDITS; port/check.sh groups edits that no test sees
+        // into EDITS; the port checks group edits that no test sees
         // together, so each group is one build); unset applies every
         // edit.
         println!("cargo:rerun-if-env-changed=VESPER_EBPF_DIVERGENT");
@@ -55,8 +54,8 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // 3 verifier.rs: refining `a > b` claims `a > b + 1` (unsound).
     (
-        "            x.umin = max_u64(x.umin, wrapping_add(y.umin, 1));\n",
-        "            x.umin = max_u64(x.umin, wrapping_add(y.umin, 2));\n",
+        "            x.umin = max_u64(x.umin, y.umin +% 1);\n",
+        "            x.umin = max_u64(x.umin, y.umin +% 2);\n",
     ),
     // 4 helpers.rs: tc programs may call bpf_xdp_adjust_head.
     (
@@ -70,8 +69,8 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // 6 callgraph.rs: a path may exceed the stack limit by one frame slot.
     (
-        "        if bytes > lim {\n",
-        "        if bytes > wrapping_add(lim, 8) {\n",
+        "        if bytes > widen_u64(limit) {\n",
+        "        if bytes > widen_u64(limit) +% 8 {\n",
     ),
     // 7 wire.rs: the decoder reads the source address from the destination.
     (
@@ -81,8 +80,8 @@ const EDITS: &[(&str, &str)] = &[
     // 8 verifier.rs (the exploration): a packet access may end one byte
     // past the range established against data_end (unsound).
     (
-        "            if p.var.smin < 0 || total < 0 || wrapping_add(total, ni) > range {\n",
-        "            if p.var.smin < 0 || total < 0 || wrapping_add(total, ni) > wrapping_add(range, 1) {\n",
+        "            if p.var.smin < 0 || total < 0 || (total +% ni) > range {\n",
+        "            if p.var.smin < 0 || total < 0 || (total +% ni) > range +% 1 {\n",
     ),
     // 9 btf.rs: an unknown kind 20 is read as a pointer.
     (

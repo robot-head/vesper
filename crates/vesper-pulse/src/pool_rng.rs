@@ -1,5 +1,4 @@
-//! SplitMix64, the pool's seedable stream: the Rust implementation (also the
-//! in-crate differential reference and what the compiler's seed copy runs),
+//! SplitMix64, the pool's seedable stream: the Rust implementation (the differential reference),
 //! or the Vesper port (vesper/src/pool_rng.ves) when build.rs sets
 //! cfg(vesper_port).
 #[cfg_attr(vesper_port, allow(dead_code))]

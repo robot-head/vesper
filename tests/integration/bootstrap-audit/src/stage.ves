@@ -1,0 +1,124 @@
+use @vesper-test/observations::observe;
+use self::support::{AUDITOR, expect, expect_bytes, read_repo};
+pub const STRICT: Str = "roundtrip true true parent true programs 11 cst 10 built 11 probe Some(7856525685952484840)\ncross Ok(())";
+const RECORD: Str = "stage record";
+const PARSE: Str = "stage parse";
+const VERIFY: Str = "stage verify";
+const COMPARE: Str = "stage compare";
+const MISMATCH: Str = "ResultMismatch { program: \"fib\" }";
+const FIB_DIGEST: Str = "Err(DigestMismatch { field: \"fib\" })";
+const CORPUS: Str = "CorpusMismatch";
+const COUNT: Str = "InvalidField(\"program count\")";
+const MAX_BYTES: u64 = 262144;
+pub const LOCK_DATA: Str = "stage toml";
+pub const BUILT: Str = "[{}]";
+pub const REFUSED: Str = "[{\"refusal\":\"unsupported Effect\"}]";
+pub const DRIFTED: Str = "[{\"result\":7}]";
+pub const CHECKSUM: Str = "7856525685952484840";
+
+pub fn committed() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes = read_repo(in "/bootstrap/stage1.lock");
+    expect_bytes(in PARSE, in bytes.as_slice(), in STRICT)
+        && expect(in "checksum", in "", in CHECKSUM)
+}
+
+pub fn cross_backend() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    expect(
+        in RECORD,
+        in BUILT,
+        in "roundtrip true true parent true programs 1 cst 1 built 1 probe None\ncross Ok(())",
+    )
+        && expect(in RECORD, in "[{\"verified_result\":43}]", in MISMATCH)
+        && expect(in RECORD, in "[{\"cranelift_result\":43}]", in MISMATCH)
+        && expect(
+            in RECORD,
+            in "[{\"refusal\":\"unsupported Enum\"}]",
+            in "roundtrip true true parent true programs 1 cst 1 built 0 probe None\ncross Err(BackendUnavailable { program: \"fib\", reason: \"unsupported Enum\" })",
+        )
+        && expect(in VERIFY, in "[{\"refusal\":\"unsupported Enum\"},{}]", in FIB_DIGEST)
+        && expect(
+            in VERIFY,
+            in "[{\"refusal\":\"unsupported Enum\"},{\"refusal\":\"different refusal\"}]",
+            in FIB_DIGEST,
+        )
+}
+
+pub fn evidence() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    expect(
+        in VERIFY,
+        in "[{},{\"seed\":\"changed seed\"}]",
+        in "Err(DigestMismatch { field: \"seed_binary\" })",
+    )
+        && expect(
+            in VERIFY,
+            in "[{},{\"parent_suffix\":\"\\n# a different parent\\n\"}]",
+            in "Err(DigestMismatch { field: \"parent_seed_lock\" })",
+        )
+        && expect(
+            in VERIFY,
+            in "[{},{\"frontend\":\"changed\"}]",
+            in "Err(DigestMismatch { field: \"frontend_sources\" })",
+        )
+        && expect(in VERIFY, in "[{},{\"name\":\"gcd\"}]", in "Err(CorpusMismatch)")
+        && expect(in VERIFY, in "[{},{\"source\":\"different source\"}]", in FIB_DIGEST)
+        && expect(in VERIFY, in "[{},{\"cranelift\":\"tampered\"}]", in FIB_DIGEST)
+        && expect(in VERIFY, in "[{},{\"verified\":\"tampered\"}]", in FIB_DIGEST)
+}
+
+pub fn invalid() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let invalid: [u8; 1] = [0xff];
+    let mut large = ChunkSeq::new[u8]();
+    let space: u8 = 32;
+    large.resize(MAX_BYTES +% 1, space);
+    let lock = match observe(in AUDITOR, in LOCK_DATA, in BUILT.as_bytes()) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let mut invalid_text = ChunkSeq::new[u8]();
+    invalid_text.extend(in "unknown = 1\n".as_bytes());
+    invalid_text.extend(in lock.as_slice());
+    expect_bytes(in PARSE, in invalid[0..invalid.len()], in "Syntax")
+        && expect_bytes(in PARSE, in large.as_slice(), in "TooLarge")
+        && expect_bytes(in PARSE, in invalid_text.as_slice(), in "Syntax")
+        && expect(in RECORD, in "[{\"count\":0}]", in COUNT)
+        && expect(
+            in RECORD,
+            in "[{\"count\":2}]",
+            in "InvalidField(\"program order or duplicate\")",
+        )
+        && expect(in RECORD, in "[{\"count\":1025}]", in COUNT)
+        && expect(in RECORD, in "[{\"parent\":\"not a seed lock\"}]", in "ParentInvalid")
+        && expect(in RECORD, in "[{\"seed\":\"\"}]", in "InvalidField(\"empty seed or frontend\")")
+        && expect(in RECORD, in "[{\"verified\":\"\"}]", in MISMATCH)
+        && expect(in RECORD, in "[{\"refusal\":\"\"}]", in "InvalidField(\"verified backend\")")
+}
+
+pub fn outcomes() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    expect(
+        in COMPARE,
+        in "[{\"refusal\":\"unsupported Effect\"},{\"refusal\":\"unsupported Effect\"}]",
+        in "current true improved [] stale []",
+    )
+        && expect(
+            in COMPARE,
+            in "[{\"refusal\":\"unsupported Effect\"},{}]",
+            in "current false improved [\"fib\"] stale []",
+        )
+        && expect(
+            in COMPARE,
+            in "[{},{\"refusal\":\"unsupported Effect\"}]",
+            in "Regression { program: \"fib\", reason: \"unsupported Effect\" }",
+        )
+        && expect(
+            in COMPARE,
+            in "[{},{\"seed\":\"seed 2\",\"frontend\":\"frontend 2\",\"result\":7,\"cranelift\":\"cranelift 2\",\"verified\":\"verified again\"}]",
+            in "current false improved [] stale [\"seed_binary\", \"frontend_sources\", \"fib.result\", \"fib.cranelift_artifact\", \"fib.verified\"]",
+        )
+        && expect(
+            in COMPARE,
+            in "[{},{\"target\":\"aarch64-unknown-linux-gnu\"}]",
+            in "TargetMismatch { locked: \"x86_64-unknown-linux-gnu\", measured: \"aarch64-unknown-linux-gnu\" }",
+        )
+        && expect(in COMPARE, in "[{},{\"name\":\"gcd\"}]", in CORPUS)
+        && expect(in COMPARE, in "[{},{\"source\":\"fn main() -> i64 { 2 }\"}]", in CORPUS)
+}

@@ -1,5 +1,6 @@
 // @export abi 4
-// TLS 1.3 over Linux Pulse. Kafka uses framed exchanges, HTTP/2 drives the byte stream.
+// TLS 1.3 or plaintext over platform sockets. Kafka uses framed exchanges.
+// HTTP/2 drives the byte stream.
 use @vesper/flux-auth::{AuthError, Mechanism, auth_start, auth_next};
 use @vesper/flux-pulse::{
     LENGTH_SIZE,
@@ -9,6 +10,7 @@ use @vesper/flux-pulse::{
     kafka_response_size,
     socket_attach,
     socket_close,
+    socket_effects,
     socket_read,
     socket_timeout,
     socket_write,
@@ -100,6 +102,14 @@ use @vesper/flux-wire::kafka_api::{
     resp_offset_fetch,
 };
 
+// The platform selects the capabilities for stream transfers, attaching
+// a borrowed descriptor and managing a channel with its own connection.
+socket_effects SocketIo SocketSetup SocketWrite ChannelIo {
+    Ffi[PulseSys],
+    Ffi[FluxTcp],
+    Alloc
+}
+
 const DISCOVERY_VERSION: i64 = 0;
 const CREATE_TOPIC_VERSION: i64 = 4;
 const LIST_OFFSETS_VERSION: i64 = 5;
@@ -150,13 +160,13 @@ pub struct Channel {
     plain: bool,
 }
 
-fn flush(inout channel.{client.outgoing, socket}: Channel) eff [Ffi[PulseSys], Fail[SocketError]] {
+fn flush(inout channel.{client.outgoing, socket}: Channel) eff [SocketWrite, Fail[SocketError]] {
     let records = tls_drain(inout channel.client);
     socket_write(inout channel.socket, in records.as_slice());
 }
 
 fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
-    eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    eff [SocketIo, Ffi[Crypto], Fail[TlsError], Fail[SocketError], Alloc] {
     if channel.plain {
         return socket_read(inout channel.socket, READ_CHUNK);
     }
@@ -171,7 +181,7 @@ fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
 }
 
 fn handshake(inout channel.{client, plain, socket}: Channel)
-    eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    eff [SocketIo, Ffi[Crypto], Fail[TlsError], Fail[SocketError], Alloc] {
     flush(inout channel);
     loop {
         if tls_connected(in channel.client) {
@@ -188,7 +198,7 @@ fn exchange(
     inout channel.{client, plain, socket}: Channel,
     in request: Slice[u8],
     max_response: u64,
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+) -> ChunkSeq[u8] eff [SocketIo, Ffi[Crypto], Fail[TlsError], Fail[SocketError], Alloc] {
     let correlation = kafka_request_id(in request);
     if channel.plain {
         socket_write(inout channel.socket, in request);
@@ -219,7 +229,7 @@ fn exchange(
 
 // Erase keys and release Pulse's driver and poller. The descriptor still
 // belongs to the caller. Attempt close_notify only on a clean shutdown.
-fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+fn retire(inout channel: Channel, notify: bool) eff [ChannelIo, Ffi[Crypto], Alloc] {
     let ready = handle Fail[TlsError] in {
         tls_close(inout channel.client);
         true
@@ -256,7 +266,7 @@ pub fn channel_set_timeout(inout channel: Channel, timeout_ms: i32) eff [Fail[Ch
     }
 }
 
-pub fn channel_close(inout channel: Channel) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto]] {
+pub fn channel_close(inout channel: Channel) eff [ChannelIo, Ffi[Crypto], Alloc] {
     retire(inout channel, true);
 }
 
@@ -277,7 +287,7 @@ pub fn channel_dial(
     in host: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8],
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut endpoints = endpoints_new();
     endpoints_add(inout endpoints, in ip, port, scope_id);
     secure_socket(in endpoints, timeout_ms, in host, in pinned_der, in pinned_public)
@@ -321,7 +331,7 @@ pub fn endpoints_new() -> Endpoints {
 }
 
 pub fn endpoints_add(inout endpoints: Endpoints, in ip: Slice[u8], port: u16, scope_id: u32)
-    eff [Fail[ChannelError]] {
+    eff [Fail[ChannelError], Alloc] {
     let ipv6 = ip.len() == IPV6_BYTES;
     if !ipv6 && (ip.len() != IPV4_BYTES || scope_id != 0) {
         Fail::raise(ChannelError::InvalidEndpoint);
@@ -405,7 +415,7 @@ fn secure_socket(
     in host: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8],
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut unused = trust_store_new(false);
     secure_socket_policy(
         in endpoints,
@@ -426,7 +436,7 @@ fn secure_socket_policy(
     in pinned_public: Slice[u8],
     inout trust: TrustStore,
     now: Option[u64],
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let fd = connect_any(in endpoints, timeout_ms);
     let mut channel = handle Fail[ChannelError] in {
         let mut attached = attach_policy(
@@ -464,7 +474,7 @@ pub fn channel_connect(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64,
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let channel = secure_socket(in endpoints, timeout_ms, in host, in pinned_der, in pinned_public);
     kafka_start(sink channel, in client, mechanism, in user, in password, max_rounds, max_response)
 }
@@ -482,7 +492,7 @@ pub fn channel_connect_trusted(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64,
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let channel = secure_socket_policy(
         in endpoints,
         timeout_ms,
@@ -496,7 +506,7 @@ pub fn channel_connect_trusted(
 }
 
 // How many trust anchors a PEM bundle holds.
-pub fn pem_anchors(in pem: Slice[u8]) -> u64 {
+pub fn pem_anchors(in pem: Slice[u8]) -> u64 eff [Alloc] {
     let mut trust = trust_store_new(false);
     trust_pem(inout trust, in pem)
 }
@@ -514,7 +524,7 @@ pub fn channel_connect_pem(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64,
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut trust = trust_store_new(false);
     if trust_pem(inout trust, in pem) == 0 {
         Fail::raise(ChannelError::ChannelTls { error: TlsError::BadConfiguration });
@@ -544,7 +554,7 @@ pub fn channel_connect_plain(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64,
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let fd = connect_any(in endpoints, timeout_ms);
     let attached: Result[Socket, SocketError] = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
@@ -579,7 +589,7 @@ fn kafka_start(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64,
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut channel = attached;
     let startup: Result[(), ChannelError] = handle Fail[ChannelError] in {
         let _ = channel_negotiate(inout channel, FIRST_CORRELATION, in client, max_response);
@@ -620,7 +630,7 @@ pub fn channel_open(
     in host: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8],
-) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut channel = stream_attach(
         fd,
         timeout_ms,
@@ -642,7 +652,7 @@ pub fn stream_attach(
     in alpn: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8],
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [SocketSetup, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut unused = trust_store_new(false);
     attach_policy(
         fd,
@@ -665,7 +675,7 @@ fn attach_policy(
     in pinned_public: Slice[u8],
     inout trust: TrustStore,
     now: Option[u64],
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [SocketSetup, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut socket = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
     } with {
@@ -712,7 +722,7 @@ pub fn stream_connected(in channel: Channel) -> bool {
 // Pass an empty slice until connected. Flush the pending flight or
 // application data and consume one read, including any TLS control traffic.
 pub fn stream_step(inout channel: Channel, in data: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+    eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     drive(inout channel, Operation::ChannelStream, in data, 0)
 }
 
@@ -738,7 +748,7 @@ pub fn channel_negotiate(
     correlation: i64,
     in client: Slice[u8],
     max_response: u64,
-) -> u64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> u64 eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let versions = handle Fail[KwErr] in {
         let request = req_api_versions(DISCOVERY_VERSION, correlation, in client);
         let reply = drive(
@@ -766,7 +776,7 @@ pub fn channel_call(
     inout channel: Channel,
     in request: Slice[u8],
     max_response: u64,
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[u8] eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     if channel.negotiated {
         let mut at = LENGTH_SIZE;
         let (key, version) = handle Fail[KwErr] in {
@@ -800,7 +810,7 @@ pub fn channel_request(
     inout channel: Channel,
     in request: Slice[u8],
     max_response: u64,
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[u8] eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     if !channel.negotiated {
         Fail::raise(ChannelError::DiscoveryRequired);
     }
@@ -838,7 +848,7 @@ pub fn routes_candidates(in routes: Client) -> ChunkSeq[i64] {
 }
 
 pub fn routes_endpoint(in routes: Client, node: i64, inout host: ChunkSeq[u8]) -> i64
-    eff [Fail[KwErr]] {
+    eff [Fail[KwErr], Alloc] {
     client_endpoint(in routes, node, inout host)
 }
 
@@ -872,7 +882,7 @@ pub fn channel_create_topic(
     in topic: Slice[u8],
     partitions: i64,
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     channel_replicated_topic(inout channel, in cid, in topic, partitions, 1, max_response);
 }
 
@@ -883,7 +893,7 @@ pub fn channel_replicated_topic(
     partitions: i64,
     replicas: i64,
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         if partitions <= 0 || partitions > wrapping_i64(I32_MAX) {
             Fail::raise(KwErr::InvalidFrame);
@@ -912,7 +922,7 @@ pub fn channel_list_offset(
     timestamp: i64,
     committed: bool,
     max_response: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         if partition < 0 || partition > wrapping_i64(I32_MAX) {
             Fail::raise(KwErr::InvalidFrame);
@@ -945,7 +955,7 @@ pub fn channel_delete_records(
     partition: i64,
     offset: i64,
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         if partition < 0 || partition > wrapping_i64(I32_MAX) || offset < 0 {
             Fail::raise(KwErr::InvalidFrame);
@@ -980,7 +990,7 @@ pub fn channel_release_source(
     binding: u64,
     committed: u64,
     max_response: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let offset = handle Fail[IndexError] in {
         let index = source_index_open(in bytes, in fingerprint, bindings, max_epochs);
         let position = source_committed(in index, Option::Some(committed), binding);
@@ -1005,7 +1015,7 @@ pub fn channel_fetch(
     max_response: u64,
     max_decoded: u64,
     in dictionary: Slice[u8],
-) -> Fetched eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> Fetched eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         if max_response == 0 || max_response > I32_MAX || partition < 0 || offset < 0 {
             Fail::raise(KwErr::InvalidFrame);
@@ -1052,7 +1062,7 @@ pub fn transaction_prepare(
     count: i64,
     base_ts: i64,
     max_ts: i64,
-) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+) -> ChunkSeq[u8] eff [Fail[KwErr], Alloc] {
     producer_prepare(inout producer, in topic, partition, in payload, codec, count, base_ts, max_ts)
 }
 
@@ -1063,7 +1073,7 @@ pub fn channel_init_producer(
     timeout_ms: i64,
     in cid: Slice[u8],
     max_response: u64,
-) -> Producer eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> Producer eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = req_init_producer(
             INIT_PRODUCER_VERSION,
@@ -1089,7 +1099,7 @@ pub fn channel_register_partition(
     partition: i64,
     in cid: Slice[u8],
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = producer_add_partition(
             in producer,
@@ -1114,7 +1124,7 @@ pub fn channel_register_offsets(
     in group: Slice[u8],
     in cid: Slice[u8],
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = producer_add_offsets(
             in producer,
@@ -1140,7 +1150,7 @@ pub fn channel_deliver(
     in batch: Slice[u8],
     in cid: Slice[u8],
     max_response: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = producer_deliver(
             in producer,
@@ -1168,7 +1178,7 @@ pub fn channel_commit_offsets(
     in numbers: Slice[i64],
     in cid: Slice[u8],
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = group_commit(
             in producer,
@@ -1194,7 +1204,7 @@ pub fn channel_end_transaction(
     commit: bool,
     in cid: Slice[u8],
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = producer_end(inout producer, channel_next_id(in channel), in cid, commit);
         if frame.try_get(0) != Option::None {
@@ -1228,7 +1238,7 @@ pub fn channel_finish_offsets(
     in cid: Slice[u8],
     max_response: u64,
     retry_ms: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let mut phase = OffsetPhase::RegisterGroup;
     let start = now_ms();
     let mut delay: u64 = 0;
@@ -1299,7 +1309,7 @@ fn check_coordinator(
     node: i64,
     max_response: u64,
     budget: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let found = channel_coordinator(
         inout channel,
         inout routes,
@@ -1336,7 +1346,7 @@ pub fn channel_join_group(
     in cid: Slice[u8],
     max_response: u64,
     retry_ms: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
@@ -1381,7 +1391,7 @@ pub fn channel_init_transaction(
     in cid: Slice[u8],
     max_response: u64,
     retry_ms: u64,
-) -> Producer eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> Producer eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
@@ -1420,7 +1430,7 @@ pub fn channel_add_partition(
     in cid: Slice[u8],
     max_response: u64,
     retry_ms: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
@@ -1456,7 +1466,7 @@ pub fn membership_new(
     in topics: Slice[u8],
     in lengths: Slice[u64],
     in partitions: Slice[i64],
-) -> Member eff [Fail[KwErr]] {
+) -> Member eff [Fail[KwErr], Alloc] {
     group_new(
         in group,
         has_instance,
@@ -1488,7 +1498,7 @@ pub fn channel_join(
     in cid: Slice[u8],
     max_response: u64,
     budget_ms: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     handle Fail[KwErr] in {
         let join = group_join(inout member, channel_next_id(in channel), in cid);
@@ -1515,7 +1525,7 @@ pub fn channel_heartbeat(
     inout member: Member,
     in cid: Slice[u8],
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = group_heartbeat(in member, channel_next_id(in channel), in cid);
         let reply = channel_request(inout channel, in frame.as_slice(), max_response);
@@ -1531,7 +1541,7 @@ pub fn channel_leave(
     in member: Member,
     in cid: Slice[u8],
     max_response: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     handle Fail[KwErr] in {
         let frame = group_leave(in member, channel_next_id(in channel), in cid);
         let reply = channel_request(inout channel, in frame.as_slice(), max_response);
@@ -1572,7 +1582,7 @@ pub fn channel_wait_leaders(
     expected: u64,
     max_response: u64,
     retry_ms: u64,
-) eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
@@ -1616,7 +1626,7 @@ pub fn channel_partition_endpoint(
     retry_ms: u64,
     inout host: ChunkSeq[u8],
     inout port: i64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     host.clear();
     port = 0;
     if partition < 0 || partition > wrapping_i64(I32_MAX) {
@@ -1660,7 +1670,7 @@ pub fn channel_wait_successor(
     failed_node: i64,
     max_response: u64,
     retry_ms: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     if partition < 0 || partition > wrapping_i64(I32_MAX) || failed_node < 0 {
         Fail::raise(ChannelError::InvalidEndpoint);
     }
@@ -1719,8 +1729,7 @@ pub fn channel_offset_fetch(
     max_response: u64,
     retry_ms: u64,
     inout response: ChunkSeq[u8],
-) -> ChunkSeq[i64]
-    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[i64] eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     let mut delay: u64 = 0;
     response.resize(0, 0);
@@ -1759,7 +1768,7 @@ pub fn channel_coordinator(
     kind: i64,
     max_response: u64,
     retry_ms: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[FluxClock], Ffi[Crypto], Fail[ChannelError], Alloc] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
@@ -1798,7 +1807,7 @@ pub fn channel_authenticate(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let result: Result[i64, AuthError] = handle Fail[AuthError] in {
         let mut request = ChunkSeq::new[u8]();
         let mut state = auth_start(
@@ -1835,7 +1844,7 @@ fn drive_transport(
     op: Operation,
     in request: Slice[u8],
     max_response: u64,
-) -> Result[ChunkSeq[u8], ChannelError] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError]] {
+) -> Result[ChunkSeq[u8], ChannelError] eff [SocketIo, Ffi[Crypto], Fail[TlsError], Alloc] {
     handle Fail[SocketError] in {
         if op == Operation::ChannelHandshake {
             if !channel.plain {
@@ -1862,7 +1871,7 @@ fn drive(
     op: Operation,
     in request: Slice[u8],
     max_response: u64,
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[u8] eff [ChannelIo, Ffi[Crypto], Fail[ChannelError], Alloc] {
     let outcome: Result[ChunkSeq[u8], ChannelError] = handle Fail[TlsError] in {
         drive_transport(inout channel, op, in request, max_response)
     } with {

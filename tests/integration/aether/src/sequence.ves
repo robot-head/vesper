@@ -1,0 +1,147 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::queue::{completed, ready};
+use self::virtqueue::FORMATS;
+
+const MESSAGES: Str = "vsock_seqpacket_preserves_message_boundaries";
+const TYPES: Str = "vsock_seqpacket_type_rules_and_credit";
+const LIMITS: Str = "vsock_seqpacket_unread_messages_are_bounded";
+const NEEDED: Str = "vsock_seqpacket_needs_the_feature";
+pub const REQUEST: u64 = 1;
+pub const RESPONSE: u64 = 2;
+pub const RST: u64 = 3;
+pub const RW: u64 = 5;
+pub const CREDIT: u64 = 6;
+pub const CONNECTED: Str = "Some(Connected)";
+pub const WOULD_BLOCK: Str = "Err(WouldBlock)";
+const WRONG: Str = "Err(WrongType)";
+const SEQPACKET: u64 = 2;
+const EOM: u64 = 1;
+const EOR: u64 = 2;
+const MESSAGE_BYTES: u64 = 6000;
+pub const HOST_BYTES: u64 = 4096;
+const PERIOD: u64 = 251;
+const MAX_MESSAGES: u64 = 256;
+
+fn packet(in t: Slice[u8], inout pos: u64, offset: u64, length: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != length {
+        return Option::Some(false);
+    }
+    for i in 0..length {
+        if t.try_get(a +% i)? != wrapping_u8((offset +% i) % PERIOD) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn outbound(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    loop {
+        let present = word(in t, inout pos)?;
+        if present == 0 {
+            break;
+        }
+        if present != 1 || word(in t, inout pos)? != CREDIT {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        word(in t, inout pos)? == RW
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == RW
+            && word(in t, inout pos)? == (EOM | EOR)
+            && packet(in t, inout pos, 0, HOST_BYTES)?
+            && packet(in t, inout pos, HOST_BYTES, MESSAGE_BYTES -% HOST_BYTES)?
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == EOM
+            && exact(in t, inout pos, in "0123")?
+            && exact(in t, inout pos, in "4567")?
+            && exact(in t, inout pos, in "89")?
+            && word(in t, inout pos)? == 2
+    )
+}
+
+fn reply(in t: Slice[u8], inout pos: u64, op: u64) -> Option[bool] {
+    Option::Some(completed(in t, inout pos, 0)? && word(in t, inout pos)? == op)
+}
+
+fn messages(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _format in 0..FORMATS {
+        if !ready(in t, inout pos)?
+            || !reply(in t, inout pos, RESPONSE)?
+            || word(in t, inout pos)? != SEQPACKET
+            || !completed(in t, inout pos, 0)?
+            || !completed(in t, inout pos, 0)?
+            || !exact(in t, inout pos, in "Ok(None)")?
+            || !completed(in t, inout pos, 0)?
+            || !completed(in t, inout pos, 0)?
+            || !exact(in t, inout pos, in "hello seqpacket")?
+            || word(in t, inout pos)? != 1
+            || !exact(in t, inout pos, in "second")?
+            || word(in t, inout pos)? != 0
+            || word(in t, inout pos)? != 2
+            || !exact(in t, inout pos, in WRONG)?
+            || !exact(in t, inout pos, in WRONG)?
+            || !outbound(in t, inout pos)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn limits(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)? || !reply(in t, inout pos, RESPONSE)? {
+        return Option::Some(false);
+    }
+    for _message in 0..MAX_MESSAGES {
+        if !completed(in t, inout pos, 0)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in CONNECTED)?
+            && completed(in t, inout pos, 0)?
+            && exact(in t, inout pos, in "None")?
+            && word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == RST
+    )
+}
+
+pub fn sequence(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == MESSAGES {
+        return messages(in t, inout pos);
+    }
+    if name == TYPES {
+        return Option::Some(
+            ready(in t, inout pos)?
+                && reply(in t, inout pos, RST)?
+                && reply(in t, inout pos, RST)?
+                && word(in t, inout pos)? == 0
+                && reply(in t, inout pos, RESPONSE)?
+                && reply(in t, inout pos, RST)?
+                && word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == REQUEST
+                && word(in t, inout pos)? == SEQPACKET
+                && completed(in t, inout pos, 0)?
+                && exact(in t, inout pos, in CONNECTED)?
+                && exact(in t, inout pos, in WOULD_BLOCK)?
+                && word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == EOM
+        );
+    }
+    if name == LIMITS {
+        return limits(in t, inout pos);
+    }
+    if name == NEEDED {
+        return Option::Some(
+            ready(in t, inout pos)?
+                && exact(in t, inout pos, in WRONG)?
+                && reply(in t, inout pos, RST)?
+                && reply(in t, inout pos, RESPONSE)?
+        );
+    }
+    Option::None
+}

@@ -1,0 +1,233 @@
+// The observer and the consumer exchange length-delimited binary fields.
+// Feed a real consumer both a matching replay and damaged observations.
+use @vesper-std/bytes::{push_u32_le, push_u64_le};
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, canonicalize};
+use @vesper-test/blackbox::{
+    Completion,
+    Limits,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    set_env,
+    start_piped,
+    write_bytes,
+};
+use @vesper-test/host::CASE;
+use @vesper-test/host::samples::{Occurs, Rule, accepts, checks, compare, expect, observe};
+
+const VERDICT: Str = "VESPER_NEXUS_VERDICT";
+const JOURNAL: Str = "pulse/a_recorded_journal_replays_the_same_schedule";
+const FAILURE: u64 = 1;
+const REJECTED: i64 = 1;
+const CAPTURE_BYTES: u64 = 16384;
+const DEADLINE_MS: u64 = 10000;
+const REPLAY: Str = "schedule";
+const SLICES: Str = "slices";
+const USAGE: Str = "usage";
+const LEAKS: Str = "run_with.live instances";
+
+fn part(inout data: ChunkSeq[u8], in value: Str) eff [Alloc] {
+    push_u64_le(inout data, value.as_bytes().len());
+    data.extend(in value.as_bytes());
+}
+
+fn put(inout data: ChunkSeq[u8], in label: Str, in actual: Str, in reference: Str) eff [Alloc] {
+    part(inout data, in label);
+    part(inout data, in actual);
+    part(inout data, in reference);
+}
+
+fn exact_frame_boundaries() -> bool eff [Alloc] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut rules = checks();
+    let mut failure = String::new();
+    expect(inout rules, in "count", in "2");
+    compare(inout rules, in "payload");
+    put(inout data, in "payload", in "a\0b", in "a\0b");
+    put(inout data, in "count", in "2", in "");
+    if !accepts(in rules, in data.as_slice(), inout failure) {
+        return false;
+    }
+    for n in 0..data.len() {
+        if accepts(in rules, in data[0..n], inout failure) {
+            return false;
+        }
+    }
+    data.push(0);
+    !accepts(in rules, in data.as_slice(), inout failure)
+}
+
+fn test_fields(in label: Str, in actual: Str, accepted: bool) -> bool eff [Alloc] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut rules = checks();
+    let mut failure = String::new();
+    expect(inout rules, in "count", in "1");
+    observe(inout rules, in "a", Rule::Different, in "", Occurs::Optional);
+    put(inout data, in "count", in "1", in "");
+    put(inout data, in label, in actual, in "a");
+    accepts(in rules, in data.as_slice(), inout failure) == accepted
+}
+
+fn all_occurrences_are_checked() -> bool eff [Alloc] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut rules = checks();
+    let mut failure = String::new();
+    observe(inout rules, in "value", Rule::Equal, in "", Occurs::Repeated);
+    put(inout data, in "value", in "v", in "v");
+    put(inout data, in "value", in "x", in "y");
+    put(inout data, in "value", in "z", in "z");
+    !accepts(in rules, in data.as_slice(), inout failure)
+}
+
+fn unordered(rule: Rule) -> bool eff [Alloc] {
+    let mut data = ChunkSeq::new[u8]();
+    let mut rules = checks();
+    let mut failure = String::new();
+    observe(inout rules, in "order", rule, in "", Occurs::Once);
+    put(inout data, in "order", in "None", in "");
+    !accepts(in rules, in data.as_slice(), inout failure)
+}
+
+const MEASUREMENT: Str = "measurement";
+const QUIET_NAN: u64 = 0x7ff8000000000000;
+const SINGLE_NAN: u32 = 0x7fc00000;
+const DECIMAL_BOUND: f64 = 0.1;
+
+fn measured(rule: Rule, in actual: Slice[u8], in reference: Str, expected: bool) -> bool
+    eff [Alloc] {
+    let mut data = ChunkSeq::new[u8]();
+    part(inout data, in MEASUREMENT);
+    push_u64_le(inout data, actual.len());
+    data.extend(in actual);
+    part(inout data, in reference);
+    let mut rules = checks();
+    let mut failure = String::new();
+    observe(inout rules, in MEASUREMENT, rule, in "", Occurs::Once);
+    accepts(in rules, in data.as_slice(), inout failure) == expected
+}
+
+fn float_bounds() -> bool eff [Alloc] {
+    let mut single = ChunkSeq::new[u8]();
+    let mut double = ChunkSeq::new[u8]();
+    push_u32_le(inout single, to_bits_f32(nearest_f32(DECIMAL_BOUND)));
+    push_u64_le(inout double, to_bits_f64(-1.0));
+    if !measured(Rule::AtMostFloat(DECIMAL_BOUND), in single.as_slice(), in "", true)
+        || !measured(Rule::AboveFloat(DECIMAL_BOUND), in single.as_slice(), in "", false)
+        || !measured(Rule::AboveFloat(0.0), in single.as_slice(), in "", true)
+        || !measured(Rule::AtLeastFloat(0.0), in single.as_slice(), in "unexpected", false)
+        || !measured(Rule::BelowFloat(0.0), in double.as_slice(), in "", true)
+        || !measured(Rule::BelowFloat(-1.0), in double.as_slice(), in "", false)
+        || !measured(Rule::AtLeastFloat(-1.0), in double.as_slice(), in "", true)
+        || !measured(Rule::AtMostFloat(0.0), in double[0..1], in "", false)
+    {
+        return false;
+    }
+    single.clear();
+    double.clear();
+    push_u32_le(inout single, SINGLE_NAN);
+    push_u64_le(inout double, QUIET_NAN);
+    measured(Rule::BelowFloat(0.0), in single.as_slice(), in "", false)
+        && measured(Rule::AtMostFloat(0.0), in double.as_slice(), in "", false)
+        && measured(Rule::AboveFloat(0.0), in double.as_slice(), in "", false)
+        && measured(Rule::AtLeastFloat(0.0), in single.as_slice(), in "", false)
+}
+
+fn controls() -> bool eff [Alloc] {
+    exact_frame_boundaries()
+        && float_bounds()
+        && test_fields(in "a", in "b", true)
+        && test_fields(in "a", in "a", false)
+        && test_fields(in "count", in "b", false)
+        && test_fields(in "extra", in "b", false)
+        && all_occurrences_are_checked()
+        && unordered(Rule::Less)
+        && unordered(Rule::AtMost)
+        && unordered(Rule::Greater)
+        && unordered(Rule::AtLeast)
+}
+
+fn journal(in schedule: Str, in leaks: Str, include_usage: bool) -> ChunkSeq[u8] eff [Alloc] {
+    let mut data = ChunkSeq::new[u8]();
+    put(inout data, in LEAKS, in "0", in "");
+    put(inout data, in LEAKS, in leaks, in "");
+    put(inout data, in "faults", in "0", in "");
+    put(inout data, in "replay status", in "Ok(())", in "");
+    put(inout data, in SLICES, in schedule, in REPLAY);
+    if include_usage {
+        put(inout data, in USAGE, in "[20]", in "[20]");
+    }
+    put(inout data, in "results", in "[Ok(8)]", in "[Ok(8)]");
+    data
+}
+
+fn verdict(in binary: Str, in directory: Str, in data: Slice[u8], in problem: Str) -> bool
+    eff [Alloc, Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in binary, in directory, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if set_env(inout spec, in CASE, in JOURNAL) != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut child = match start_piped(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let sent = write_bytes(inout child, in data, DEADLINE_MS);
+    end_input(inout child);
+    let output = match finish(sink child) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if sent != Result::Ok(()) || output.truncated || !output.stdout_bytes.is_empty() {
+        return false;
+    }
+    if let Completion::Exited(status) = output.completion {
+        if problem.is_empty() {
+            return status.exited && status.code == 0 && output.stderr_bytes.is_empty();
+        }
+        return status.exited
+            && status.code == REJECTED
+            && find(in output.stderr_bytes.as_slice(), in problem.as_bytes()) != Option::None;
+    }
+    false
+}
+
+fn check(in exe: Str) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = canonicalize(in exe);
+    let binary = match String::from_utf8(in path.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let current = canonicalize(in ".");
+    let working = match String::from_utf8(in current.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let dir = working.as_str();
+    let name = binary.as_str();
+    controls()
+        && verdict(in name, in dir, in journal(in REPLAY, in "0", true).as_slice(), in "")
+        && verdict(in name, in dir, in journal(in "changed", in "0", true).as_slice(), in SLICES)
+        && verdict(in name, in dir, in journal(in REPLAY, in "1", true).as_slice(), in LEAKS)
+        && verdict(in name, in dir, in journal(in REPLAY, in "0", false).as_slice(), in USAGE)
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = match var(in VERDICT) {
+        Option::Some(value) => value,
+        Option::None => return FAILURE,
+    };
+    let ok = handle Fail[IoError] in {
+        check(in binary.as_str())
+    } with {
+        return result => result,
+        raise(_, _) => false,
+    };
+    if ok { 0 } else { FAILURE }
+}

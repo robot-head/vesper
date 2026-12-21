@@ -15,6 +15,8 @@
 
 use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap};
 use @vesper/check-data::names::{
+    ALLOC_EFFECT,
+    ATOMIC_NEW,
     GENERATOR_EXHAUST_METHOD,
     GENERATOR_SUSPEND_WORD,
     Names,
@@ -58,6 +60,7 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{
     Adt,
     Bounds,
+    FOREIGN_EFFECT_PREFIX,
     Field,
     Generic,
     Known,
@@ -67,9 +70,22 @@ use @vesper/check-data::world::{
     bounds_new,
     constructor,
     field_step,
+    foreign_string_copy,
     generic_rows_clone,
     mode_of,
     set_by_symbol,
+};
+use self::allocation::{
+    CHUNK_CAPACITY,
+    HEAP_BOX_NEW as BOX_NEW,
+    REALTIME_EFFECT,
+    STRING_CAPACITY,
+    STRING_CONCAT,
+    STRING_UTF8,
+    STR_CONCAT,
+    TILED_CAPACITY,
+    TILED_NEW,
+    TILED_PUSH,
 };
 use self::floats::{float_call, float_unary_conversion, retype_float_literal, to_bits_method};
 use self::handler_groups::assign_group;
@@ -138,18 +154,21 @@ use self::regions::{
     region_active,
     region_annotation,
     region_capability,
+    region_declared,
     region_deref,
     region_op,
-    require_sequence_region,
+    require_capture_regions,
     row_label,
 };
 use self::relations::{
+    RowBuf,
     compatible,
     effects_include,
     infer,
     item,
     join_types,
     lit_of,
+    mk_fn,
     mk_lit,
     refine_annotation,
     row_buf,
@@ -232,10 +251,10 @@ const LATENT_PREFIX: Str = "$latent:";
 // The built-in capability effects (`capability_effects::Capability`) and
 // `Isa`.
 const CONST_TIME_EFFECT: Str = "ConstTime";
-const REALTIME_EFFECT: Str = "Realtime";
-const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
-const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
+const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test";
+const MISSING_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; add Alloc to the effect row";
+const CALLBACK_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in callback with a closed effect row";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
@@ -351,9 +370,6 @@ const ROTATE_RIGHT: Str = "rotate_right";
 // Entries of the literal-typing pair tables (`lt_uses`, `lt_hints`).
 const LT_PAIR: u64 = 2;
 
-// `literal_typing::PROBE_ROUNDS`: probe runs that may refine the hints.
-const PROBE_ROUNDS: u64 = 4;
-
 // The `pat` of a handler continuation's binding, whose function type is
 // not handled (`Bind`).
 const CONTINUATION: u32 = 4294967294;
@@ -425,17 +441,6 @@ pub fn stream_query(start: u64, end: u64) -> bool {
 // `ChunkSeq::finish(s)`: consumes an empty sequence.
 const SEQ_FINISH: Str = "ChunkSeq::finish";
 // The fip prelude's box constructors (`fip::BOX_NEW`, `BOX_NEW_IN_CALLER`).
-const BOX_NEW: Str = "Box::new";
-const ATOMIC_NEW: Str = "Atomic::new";
-const STRING_CAPACITY: Str = "String::with_capacity";
-const STRING_UTF8: Str = "String::from_utf8";
-const STRING_CONCAT: Str = "String::concat";
-const STR_CONCAT: Str = "Str::concat";
-// Flat 4-word record layout in `Ck.alloc_edges`: (caller, callee, start, end).
-const ALLOC_EDGE_CALLEE: u64 = 1;
-const ALLOC_EDGE_START: u64 = 2;
-const ALLOC_EDGE_END: u64 = 3;
-const ALLOC_EDGE_WORDS: u64 = 4;
 const BOX_NEW_IN_CALLER: Str = "Box::new_in_caller";
 // The prefix of a `dyn` parameter's hidden type parameter
 // (`dyn_trait::DYN_GENERIC`).
@@ -824,11 +829,14 @@ pub struct Ck {
     // The function being checked (its `fns` index).
     current: u32,
     zero_alloc: bool,
-    // Indexed by signature. Direct allocations are marked during checking and
-    // transitive zero-effect call edges are propagated once after convergence.
+    empty_row: bool,
+    reuse_box: bool,
+    // Indexed by signature. Grow the set monotonically across the existing
+    // inference rounds, including when callers precede a recursive callee.
     allocating: ChunkSeq[bool],
-    zero_alloc_fns: ChunkSeq[bool],
-    alloc_edges: ChunkSeq[u64],
+    allocation_changed: bool,
+    allocation_error_start: u64,
+    allocation_error_end: u64,
     checked_functions: ChunkSeq[CheckedFunction],
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
     // scans without a record copy per entry (a package checks thousands).
@@ -1170,9 +1178,12 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         inst_args: copy_seq[u32](in ck.inst_args),
         current: ck.current,
         zero_alloc: ck.zero_alloc,
+        empty_row: ck.empty_row,
+        reuse_box: ck.reuse_box,
         allocating: copy_seq[bool](in ck.allocating),
-        zero_alloc_fns: copy_seq[bool](in ck.zero_alloc_fns),
-        alloc_edges: copy_seq[u64](in ck.alloc_edges),
+        allocation_changed: ck.allocation_changed,
+        allocation_error_start: ck.allocation_error_start,
+        allocation_error_end: ck.allocation_error_end,
         checked_functions: checked_function_rows_clone(in ck.checked_functions.as_slice()),
         checked_spans: copy_seq[u64](in ck.checked_spans),
         checked_index: span_index_clone(in ck.checked_index),
@@ -1639,9 +1650,12 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
         zero_alloc: false,
+        empty_row: false,
+        reuse_box: false,
         allocating: ChunkSeq::new[bool](),
-        zero_alloc_fns: ChunkSeq::new[bool](),
-        alloc_edges: ChunkSeq::new[u64](),
+        allocation_changed: false,
+        allocation_error_start: NONE64,
+        allocation_error_end: NONE64,
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
         checked_index: empty_span_index(),
@@ -2714,10 +2728,10 @@ fn foreign(in ck: Ck, ty: u32) -> bool {
     if node.kind == TyKind::Named {
         let known = ck.ctx.world.k;
         let name = node.name;
-        if name == known.tiled_seq || name == known.dyn_ {
+        if name == known.dyn_ {
             return true;
         }
-        let object = boxed_object(in ck, ty);
+        let object = boxed_object(in ck.ctx, ty);
         if object != NONE32 {
             // A boxed trait object (`Box[dyn Trait[args]]`, §7.3) is typed
             // as a value; only its trait's arguments can be foreign. Other
@@ -2737,20 +2751,20 @@ fn foreign(in ck: Ck, ty: u32) -> bool {
 }
 
 // `dyn_trait::is_object`: `dyn Trait[args]`.
-fn is_object(in ck: Ck, ty: u32) -> bool {
-    let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == ck.ctx.world.k.dyn_ && node.n == 1
+fn is_object(in ctx: Ctx, ty: u32) -> bool {
+    let node = ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == ctx.world.k.dyn_ && node.n == 1
 }
 
 // `dyn_trait::boxed_object`: the object type of `Box[dyn Trait[args]]`, or
 // NONE32.
-fn boxed_object(in ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Named || node.name != ck.ctx.world.k.box_ || node.n != 1 {
+fn boxed_object(in ctx: Ctx, ty: u32) -> u32 {
+    let node = ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.name != ctx.world.k.box_ || node.n != 1 {
         return NONE32;
     }
-    let payload = item(in ck.ctx.types, w(node.a));
-    if is_object(in ck, payload) {
+    let payload = item(in ctx.types, w(node.a));
+    if is_object(in ctx, payload) {
         payload
     } else {
         NONE32
@@ -2870,7 +2884,19 @@ pub fn is_named(in ck: Ck, ty: u32, name: u32) -> bool {
 
 pub fn expect_type(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u64) {
     if !compatible(in ck.ctx.types, ck.ctx.world.k, expected, actual) {
-        mismatch(inout ck, expected, actual, start, end);
+        // A printed function signature omits its row. Report a lost
+        // capability before displaying two otherwise identical types.
+        let (_, missing) = unpermitted_effects(in ck, expected, actual);
+        match missing {
+            MissingCapability::MissingRegion => error(
+                inout ck,
+                "E0791 a coercion cannot erase a captured region capability",
+                start,
+                end,
+            ),
+            MissingCapability::MissingHeap => error(inout ck, CALLBACK_ALLOCATION, start, end),
+            MissingCapability::NoSpecificError => mismatch(inout ck, expected, actual, start, end),
+        }
     }
 }
 
@@ -3831,6 +3857,55 @@ fn same_effect_args(in ck: Ck, a: EffNode, b: EffNode) -> bool {
     true
 }
 
+// Given fn() eff [Park, e], the callback's unlabelled Park is provided
+// by the callee. Its synthetic origin must not turn it into a request in
+// e. Preserve the original type for checking, captures and lowering.
+// Only an exact unlabelled instance belongs to the fixed part of the row.
+fn callback_for_inference(inout ck: Ck, formal: u32, actual: u32) -> u32 {
+    let parameter = ck.ctx.types.node(formal);
+    if parameter.kind != TyKind::Fn {
+        return actual;
+    }
+    let fixed = ck.ctx.types.row(parameter.r2);
+    let callback = ck.ctx.types.node(actual);
+    if fixed.tail == 0 || fixed.n == 0 || callback.kind != TyKind::Fn {
+        return actual;
+    }
+    let row = ck.ctx.types.row(callback.r2);
+    let mut rest = RowBuf {
+        effects: ChunkSeq::new[EffNode](),
+        args: ChunkSeq::new[u32](),
+        tail: row.tail,
+    };
+    let mut changed = false;
+    for i in 0..w(row.n) {
+        let request = ck.ctx.types.effect_at(add(w(row.a), i));
+        let mut supplied = false;
+        if is_latent_request(in ck, request.label) && capability_source(in ck, request.label) == 0 {
+            for j in 0..w(fixed.n) {
+                let grant = ck.ctx.types.effect_at(add(w(fixed.a), j));
+                if grant.name == request.name
+                    && grant.label == 0
+                    && same_effect_args(in ck, grant, request)
+                {
+                    supplied = true;
+                    break;
+                }
+            }
+        }
+        if supplied {
+            changed = true;
+        } else {
+            rest.push(in ck.ctx.types, request);
+        }
+    }
+    if !changed {
+        return actual;
+    }
+    let tail = rest.finish(inout ck.ctx.types);
+    mk_fn(inout ck.ctx.types, actual, callback.r, tail, callback.mode)
+}
+
 // The argument target of a call of `sig`: `param_ty` with `sig`'s
 // capability labels, then each renamed to the caller's capability for
 // that effect (`cap_labels`).
@@ -3867,40 +3942,6 @@ fn capability_target(inout ck: Ck, sig: FnSig, param_ty: u32, in context: Vars) 
     return_vector[u32](inout ck.work.ids, sink from);
     return_vector[u32](inout ck.work.ids, sink to);
     return_vector[u32](inout ck.work.ids, sink args);
-    checked_result
-}
-
-// `rename_capabilities(ty, region_labels)`: each of `sig`'s capabilities
-// becomes the caller's capability for its instance (`resolve_effect`).
-fn region_target(inout ck: Ck, sig: FnSig, ty: u32) -> u32 {
-    let mut from: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-    let mut to: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-    for i in 0..w(sig.inst_count) {
-        let inst = ck.inst(add(w(sig.inst_start), i));
-        if ck.ctx.types.is_row_var_effect(inst.name) {
-            continue;
-        }
-        let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-        for j in 0..w(inst.arg_count) {
-            args.push(u32_at(in ck.inst_args, add(w(inst.arg_start), j)));
-        }
-        let request = Inst {
-            name: inst.name,
-            label: inst.label,
-            arg_start: 0,
-            arg_count: inst.arg_count,
-        };
-        let label = resolve_label(inout ck, request, in args);
-        if ck.skip {
-            return ty;
-        }
-        from.push(function_capability(inout ck, sig.name, i));
-        to.push(label);
-        return_vector[u32](inout ck.work.ids, sink args);
-    }
-    let checked_result = relabel(inout ck, ty, sig, RELABEL_RENAME, in from, in to);
-    return_vector[u32](inout ck.work.ids, sink from);
-    return_vector[u32](inout ck.work.ids, sink to);
     checked_result
 }
 
@@ -3973,6 +4014,10 @@ fn function_value(inout ck: Ck, sig: FnSig) -> u32 {
             args.push(u32_at(in ck.inst_args, add(w(inst.arg_start), j)));
         }
         effs.push(EffNode { label: latent, name: inst.name, a: arg_start, n: inst.arg_count });
+    }
+    if sig.inst_count == 0 && unhandled_allocation(in ck, sig.name) {
+        let name = ck.ctx.names.intern(in ALLOC_EFFECT.as_bytes());
+        effs.push(EffNode { label: 0, name, a: 0, n: 0 });
     }
     let row = ck.ctx.types.mk_row(in effs, in args, sig.row_tail);
     unknown_result(inout ck, sig);
@@ -4802,7 +4847,8 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             // A text view that no `let` binds as a view is E1531 where it is
             // typed.
             let plain_binding = !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND;
-            if loose_text_view(inout ck, stmt.value, plain_binding) {
+            let loose_text = loose_text_view(inout ck, stmt.value, plain_binding);
+            if loose_text {
                 ck.view_base_start = value_ex.start;
                 ck.view_base_end = value_ex.end;
             }
@@ -4836,7 +4882,15 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 refine_annotation(inout ck.ctx.types, ann, actual)
             };
             if ann == hole {
-                open_literal_bindings(inout ck, stmt.pat, actual);
+                if ck.pats.pat(stmt.pat).kind == P_BIND
+                    && integer_named(in ck, actual)
+                    && arithmetic_literals(in ck, stmt.value)
+                {
+                    ck.open_literal = true;
+                    ck.lt_open.push(stmt.pat);
+                } else {
+                    open_literal_bindings(inout ck, stmt.pat, actual);
+                }
             }
             if unresolved(in ck.ctx.types, let_ty) {
                 error(
@@ -4860,6 +4914,20 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     "E0210 let pattern must be irrefutable; use match",
                     pat_extra.start,
                     pat_extra.end,
+                );
+            }
+            // A shared whole slice borrows its source until the end of
+            // the binding's block. Reassignment would lose that loan.
+            if stmt.mutable
+                && !loose_text
+                && is_slice(in ck, let_ty)
+                && shared_view_base(in ck, stmt.value) != NONE32
+            {
+                error(
+                    inout ck,
+                    "E1521 a slice is a second-class borrow; bind its shared view with let",
+                    value_ex.start,
+                    value_ex.end,
                 );
             }
             let bound_view = !stmt.mutable
@@ -5140,6 +5208,25 @@ fn settle_hints(inout ck: Ck, in hints: ChunkSeq[u32]) -> ChunkSeq[u32] {
     next
 }
 
+// A scope cleanup forwards its tail via unannotated bindings. Arithmetic
+// on unsuffixed literals defaults to a named kind before the forwarding
+// uses are checked. Let those uses constrain it on the ordinary retry.
+fn arithmetic_literals(in ck: Ck, id: u32) -> bool {
+    let e = ck.ex(id);
+    if e.kind == E_INT {
+        return true;
+    }
+    if e.kind == E_BLOCK {
+        return e.x != NONE32 && arithmetic_literals(in ck, e.x);
+    }
+    e.kind == E_BINARY
+        && ((e.y >= B_ADD && e.y <= B_REM)
+            || (e.y >= B_WRAP_ADD && e.y <= B_WRAP_MUL)
+            || (e.y >= B_SAT_ADD && e.y <= B_SAT_MUL))
+        && arithmetic_literals(in ck, e.x)
+        && arithmetic_literals(in ck, e.z)
+}
+
 // `LiteralTyping::open_literal_bindings`: whether an unannotated `let`
 // binds a name to an integer literal type (directly or in a tuple).
 fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
@@ -5295,7 +5382,7 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     // A constructor pattern.
-    if boxed_object(in ck, ty) != NONE32 {
+    if boxed_object(in ck.ctx, ty) != NONE32 {
         fail(
             inout ck,
             "E0631 cannot unpack the boxed object $t: its value's type is known only to its vtable; call its methods or lend it to a `dyn` parameter",
@@ -6274,7 +6361,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let index = lookup(in ck, free);
         if index != NONE32 {
             let capture = binding(in ck, index);
-            require_sequence_region(inout ck, capture.ty);
+            require_capture_regions(inout ck, capture.ty);
         }
     }
     // `enter_function`: a frame of its own for `return`, no enclosing loop
@@ -6339,7 +6426,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         row_insts = resolved;
     }
     if !infer_row {
-        closure_observed(inout ck, frame.obs_start);
+        closure_observed(inout ck, frame.obs_start, ex);
     }
     ck.observed.truncate(frame.obs_start);
     if ck.skip {
@@ -6390,14 +6477,20 @@ fn failure_effects(inout ck: Ck, ex: Ex) {
 
 fn failure_requests(inout ck: Ck, ex: Ex) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if op_fails(inout ck.facts, ex.start, ex.end, true) {
+    let partial = op_fails(inout ck.facts, ex.start, ex.end, true);
+    let overflow = op_fails(inout ck.facts, ex.start, ex.end, false);
+    if partial || overflow {
+        ck.facts.followed.push(ex.start);
+        ck.facts.followed.push(ex.end);
+    }
+    if partial {
         let error_sym = ck.ctx.names.intern(in RUNTIME_ERROR.as_bytes());
         let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         args.push(ck.ctx.types.named(error_sym, in none));
         require_named(inout ck, FAIL_NAME, in args);
         return_vector[u32](inout ck.work.ids, sink args);
     }
-    if op_fails(inout ck.facts, ex.start, ex.end, false) {
+    if overflow {
         let overflow_sym = ck.ctx.names.intern(in ARITH_OVERFLOW.as_bytes());
         let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         args.push(ck.ctx.types.named(overflow_sym, in none));
@@ -6406,98 +6499,133 @@ fn failure_requests(inout ck: Ck, ex: Ex) {
     }
 }
 
-// Direct heap growth is forbidden in realtime callbacks (§43.1).
-// An explicit Alloc entry on such a callback is already rejected
-// by the capability checker (E0720). Check only resolved heap primitives,
-// never a user method with the same name or a bounded region operation.
-fn fn_forbids_realtime_alloc(in ck: Ck, fn_idx: u32) -> bool {
-    let sig = ck.fsig(fn_idx);
-    if sig.inst_count == 0 {
-        return false;
-    }
-    let realtime = ck.ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
-    if realtime == NONE32 {
-        return false;
-    }
+fn inferred_allocation(in ck: Ck, name: u32) -> bool {
+    !ck.allocating.is_empty()
+        && ck.allocating.try_get(w(fn_index(in ck, name))) == Option::Some(true)
+}
+
+fn unhandled_allocation(in ck: Ck, name: u32) -> bool {
+    ck.ctx.world.heap_users.try_get(w(name)).unwrap_or(0) != 0
+}
+
+fn builtin_alloc(in ck: Ck) -> u32 {
     let alloc = ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes());
-    let mut forbidden = false;
-    for i in 0..w(sig.inst_count) {
-        let name = ck.inst(add(w(sig.inst_start), i)).name;
-        if name == realtime {
-            forbidden = true;
-        } else if name == alloc {
-            return false;
+    if alloc != NONE32 {
+        let declaration = effect_decl(in ck, alloc);
+        if declaration.op_count != 0 || declaration.generic_count != 0 {
+            return NONE32;
         }
     }
-    forbidden
+    alloc
 }
 
-pub fn check_realtime_allocation(inout ck: Ck, ex: Ex) {
-    if ck.allocating.try_get(w(ck.current)) == Option::Some(false) {
-        let _ = ck.allocating.try_set(w(ck.current), true);
-    }
-    if ck.zero_alloc {
-        error(inout ck, FORBIDDEN_ALLOCATION, ex.start, ex.end);
-        return;
-    }
-    if fn_forbids_realtime_alloc(in ck, ck.current) {
-        error(inout ck, REALTIME_ALLOCATION, ex.start, ex.end);
-    }
-}
-
-fn propagate_realtime_allocations(inout ck: Ck) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut k: u64 = 0;
-        while k < ck.alloc_edges.len() {
-            let caller = u64_at(in ck.alloc_edges, k);
-            let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
-            if ck.allocating.try_get(callee) == Option::Some(true)
-                && ck.allocating.try_get(caller) == Option::Some(false)
-            {
-                let _ = ck.allocating.try_set(caller, true);
-                changed = true;
-            }
-            k = k +% ALLOC_EDGE_WORDS;
-        }
-    }
-    let mut k: u64 = 0;
-    while k < ck.alloc_edges.len() {
-        let caller = u64_at(in ck.alloc_edges, k);
-        let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
-        if ck.allocating.try_get(callee) == Option::Some(true) {
-            let is_zero = ck.zero_alloc_fns.try_get(caller) == Option::Some(true);
-            let is_rt = !is_zero && fn_forbids_realtime_alloc(in ck, n32(caller));
-            if is_zero || is_rt {
-                let start = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_START);
-                let end = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_END);
-                let code = if is_zero {
-                    FORBIDDEN_ALLOCATION
-                } else {
-                    REALTIME_ALLOCATION
-                };
-                error(inout ck, code, start, end);
-            }
-        }
-        k = k +% ALLOC_EDGE_WORDS;
-    }
-}
-
-fn has_realtime_function(in ck: Ck) -> bool {
-    let realtime = ck.ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
-    if realtime == NONE32 {
+fn grants_allocation(in ck: Ck, sig: FnSig) -> bool {
+    let alloc = builtin_alloc(in ck);
+    if alloc == NONE32 {
         return false;
     }
-    for i in 0..ck.fns.len() {
-        let sig = ck.fsig(n32(i));
-        for j in 0..w(sig.inst_count) {
-            if ck.inst(add(w(sig.inst_start), j)).name == realtime {
-                return true;
-            }
+    for i in 0..w(sig.inst_count) {
+        let effect = ck.inst(add(w(sig.inst_start), i));
+        if effect.name == alloc && effect.arg_count == 0 {
+            return true;
         }
     }
     false
+}
+
+fn allocation_error(inout ck: Ck, ex: Ex, in message: Str) {
+    if ck.allocation_error_start == ex.start && ck.allocation_error_end == ex.end {
+        return;
+    }
+    if ck.allocation_error_start == NONE64 {
+        ck.allocation_error_start = ex.start;
+        ck.allocation_error_end = ex.end;
+    }
+    error(inout ck, message, ex.start, ex.end);
+}
+
+fn handled_allocation(in ck: Ck) -> bool {
+    if ck.handler_caps.is_empty() {
+        return false;
+    }
+    let alloc = builtin_alloc(in ck);
+    for cap in ck.handler_caps.as_slice() {
+        if cap.name == alloc && cap.arg_count == 0 && is_handler_request(in ck, cap.label) {
+            return true;
+        }
+    }
+    false
+}
+
+fn realtime_row(in ck: Ck, sig: FnSig) -> bool {
+    let realtime = ck.ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
+    for i in 0..w(sig.inst_count) {
+        if ck.inst(add(w(sig.inst_start), i)).name == realtime {
+            return true;
+        }
+    }
+    false
+}
+
+// A covered effect is still heap traffic for zero_alloc, Realtime and
+// their callers, including a request discharged by a local handler.
+fn covered_allocation(in ck: Ck) -> bool {
+    let sig = ck.fsig(ck.current);
+    ((ck.zero_alloc || realtime_row(in ck, sig)) && grants_allocation(in ck, sig))
+        || handled_allocation(in ck)
+}
+
+// Charge each growth operation once the primitive or callee is resolved.
+// In a closure the request belongs to the latent row until invocation.
+pub fn check_allocation(inout ck: Ck, ex: Ex) {
+    charge_allocation(inout ck, ex, true);
+}
+
+fn charge_allocation(inout ck: Ck, ex: Ex, requested: bool) {
+    if let Option::Some(frame) = ck.frames.try_get(ck.frames.len() -% 1) {
+        if !requested {
+            return;
+        }
+        if !frame.infer
+            && !grants_allocation(in ck, ck.fsig(frame.sig))
+            && !handled_allocation(in ck)
+        {
+            allocation_error(inout ck, ex, MISSING_ALLOCATION);
+            return;
+        }
+        set_request(inout ck, ex);
+        let empty = ChunkSeq::new[u32]();
+        require_named(inout ck, ALLOC_EFFECT, in empty);
+        return;
+    }
+    if ck.allocating.try_get(w(ck.current)) == Option::Some(false) {
+        let _ = ck.allocating.try_set(w(ck.current), true);
+        ck.allocation_changed = true;
+    }
+    if ck.zero_alloc {
+        allocation_error(inout ck, ex, FORBIDDEN_ALLOCATION);
+        return;
+    }
+    let sig = ck.fsig(ck.current);
+    let unhandled = requested && !handled_allocation(in ck);
+    if unhandled
+        && sig.name != NONE32
+        && !ck.allocating.is_empty()
+        && !unhandled_allocation(in ck, sig.name)
+    {
+        set_by_symbol(inout ck.ctx.world.heap_users, sig.name, ck.current +% 1);
+        ck.allocation_changed = true;
+    }
+    if sig.inst_count == 0 && sig.row_tail == 0 && !ck.empty_row {
+        return;
+    }
+    if realtime_row(in ck, sig) {
+        allocation_error(inout ck, ex, REALTIME_ALLOCATION);
+        return;
+    }
+    if unhandled && !grants_allocation(in ck, sig) {
+        allocation_error(inout ck, ex, MISSING_ALLOCATION);
+    }
 }
 
 // `require_effect` of the unlabeled `name[args]`.
@@ -7879,6 +8007,25 @@ fn static_text_items(in ck: Ck, iter: Ex) -> bool {
     true
 }
 
+// In a mixed array an ordinary literal defaults to String, while a named
+// Str keeps its declared type. The tuple is heterogeneous, but the
+// static-text exception still excludes it in either element order.
+fn mixed_text_items(in ck: Ck, iter: Ex, ty: u32) -> bool {
+    if ck.ctx.types.kind(ty) != TyKind::Tuple || ck.ctx.types.arity(ty) != w(iter.n) {
+        return false;
+    }
+    let mut found_text = false;
+    for i in 0..w(iter.n) {
+        if ck.ex(ck.kid(add(w(iter.a), i))).kind != E_STRING {
+            if !is_str(in ck, ck.ctx.types.arg(ty, i)) {
+                return false;
+            }
+            found_text = true;
+        }
+    }
+    found_text
+}
+
 // `for b in [97, 255]`: unsuffixed elements take the kind of the loop
 // variable's uses (`literal_element`), as a range's bounds do, else their
 // default kind (`Checker::for_sequence`).
@@ -7969,6 +8116,10 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         let actual = expr(inout ck, ex.x);
         if !ck.skip && literal_tuple(in ck, iter) {
             return for_literal_array(inout ck, ex, iter, actual);
+        }
+        if !ck.skip && mixed_text_items(in ck, iter, actual) {
+            let text = named(inout ck, ck.ctx.world.k.str_);
+            return non_copy_view(inout ck, ex, text);
         }
         let element = if ck.skip {
             NONE32
@@ -8116,7 +8267,7 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     if f == NONE32 && pass == P_INOUT {
         f = boxed_stub(in ck, ty, method);
         if f != NONE32 {
-            let object = boxed_object(in ck, ty);
+            let object = boxed_object(in ck.ctx, ty);
             application = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
             inherent = false;
         }
@@ -9121,6 +9272,9 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 arg_count: eff.n,
             };
             set_request(inout ck, ex);
+            if eff.n == 0 && eff.name == builtin_alloc(in ck) && covered_allocation(in ck) {
+                check_allocation(inout ck, ex);
+            }
             if followed {
                 ck.effect_start = ex.start;
                 ck.effect_end = ex.end;
@@ -9202,21 +9356,27 @@ fn scoped_label(in ck: Ck, label: u32) -> bool {
     starts_with(in text, FNCAP_PREFIX) || starts_with(in text, HANDLER_CAP_PREFIX)
 }
 
-// `apply_args`' E0401 for a function argument: how many effects of the argument's
-// function type that the closed row of the parameter's function type does
-// not permit (by effect, and by label unless the parameter's has none).
-fn unpermitted_effects(in ck: Ck, target: u32, actual: u32) -> u64 {
+copy enum MissingCapability {
+    MissingRegion,
+    MissingHeap,
+    NoSpecificError,
+}
+
+// Count effects absent from the closed row, and identify the specific
+// capability error for the function type comparison.
+fn unpermitted_effects(in ck: Ck, target: u32, actual: u32) -> (u64, MissingCapability) {
     let want_node = ck.ctx.types.node(target);
     let have_node = ck.ctx.types.node(actual);
     if want_node.kind != TyKind::Fn || have_node.kind != TyKind::Fn {
-        return 0;
+        return (0, MissingCapability::NoSpecificError);
     }
     let want = ck.ctx.types.row(want_node.r2);
     if want.tail != 0 {
-        return 0;
+        return (0, MissingCapability::NoSpecificError);
     }
     let have = ck.ctx.types.row(have_node.r2);
     let mut count: u64 = 0;
+    let mut missing = MissingCapability::NoSpecificError;
     for i in 0..w(have.n) {
         let eff = ck.ctx.types.effect_at(add(w(have.a), i));
         let mut permitted = false;
@@ -9228,9 +9388,18 @@ fn unpermitted_effects(in ck: Ck, target: u32, actual: u32) -> u64 {
         }
         if !permitted {
             count = inc(count);
+            if eff.n == 0
+                && eff.name == ck.ctx.world.k.region
+                && eff.label != 0
+                && region_declared(in ck)
+            {
+                missing = MissingCapability::MissingRegion;
+            } else if eff.n == 0 && eff.name == builtin_alloc(in ck) {
+                missing = MissingCapability::MissingHeap;
+            }
         }
     }
-    count
+    (count, missing)
 }
 
 // `apply_args`' E0403 for an argument: the scoped capabilities of its type
@@ -9541,8 +9710,14 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         return value_call(inout ck, ex, expected);
     }
     if callee.kind == E_NAME && lookup(in ck, callee.x) == NONE32 && is_box_new(in ck, ex) {
-        if ex.n == 1 && ex.m <= 1 && is_qualified(in ck, callee.x, BOX_NEW) {
-            check_realtime_allocation(inout ck, ex);
+        // @fip discharges each direct Box::new against a consumed reuse
+        // slot. Closure bodies cannot spend the enclosing function's slot.
+        if ex.n == 1
+            && ex.m <= 1
+            && is_qualified(in ck, callee.x, BOX_NEW)
+            && (!ck.reuse_box || !ck.frames.is_empty())
+        {
+            check_allocation(inout ck, ex);
         }
         return box_call(inout ck, ex, expected);
     }
@@ -9609,16 +9784,37 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         && ex.m <= 1
         && is_qualified(in ck, callee.x, ATOMIC_NEW)
     {
-        check_realtime_allocation(inout ck, ex);
+        check_allocation(inout ck, ex);
     }
     if callee_index == NONE32 && is_qualified(in ck, callee.x, "ChunkSeq::new") {
         let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
-        return seq_new(inout ck, ex, false, expected);
+        return seq_new(inout ck, ex, false, expected, ck.ctx.world.k.chunk_seq);
     }
-    if callee_index == NONE32 && is_qualified(in ck, callee.x, "ChunkSeq::with_capacity") {
+    if callee_index == NONE32 && is_qualified(in ck, callee.x, CHUNK_CAPACITY) {
         // Its capacity is a value: it lends nothing.
         let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
-        return seq_new(inout ck, ex, true, expected);
+        return seq_new(inout ck, ex, true, expected, ck.ctx.world.k.chunk_seq);
+    }
+    if callee_index == NONE32
+        && (is_qualified(in ck, callee.x, TILED_NEW)
+            || is_qualified(in ck, callee.x, TILED_CAPACITY))
+    {
+        let capacity = is_qualified(in ck, callee.x, TILED_CAPACITY);
+        let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
+        return seq_new(inout ck, ex, capacity, expected, ck.ctx.world.k.tiled_seq);
+    }
+    if callee_index == NONE32 && is_qualified(in ck, callee.x, TILED_PUSH) && ex.n == 2 {
+        let base = actual_arg(in ck, ex, 0).expr;
+        let receiver = peek_type(inout ck, base);
+        if ck.ctx.types.name(receiver) == ck.ctx.world.k.tiled_seq {
+            if ck.ctx.types.arity(receiver) == 1 {
+                check_allocation(inout ck, ex);
+            }
+            let _ = expr(inout ck, base);
+            let element = ck.ctx.types.arg(receiver, 0);
+            let _ = expr_expected(inout ck, actual_arg(in ck, ex, 1).expr, element);
+            return ck.ctx.types.unit;
+        }
     }
     if callee_index == NONE32 && is_qualified(in ck, callee.x, SEQ_FINISH) {
         return seq_finish(inout ck, ex);
@@ -9774,9 +9970,22 @@ pub fn is_box_new(in ck: Ck, ex: Ex) -> bool {
             || is_qualified(in ck, callee.x, BOX_NEW_IN_CALLER))
 }
 
-// `Checker::fip_box_call`: a box of its one argument, expected as the
-// explicit type argument or the expected box's payload. Boxing a trait
-// object (`Box[dyn Trait]`) is not handled: `dyn` types are foreign.
+// Both a borrowed trait object and a boxed one retain only the capabilities
+// visible in the declared object type.
+fn object_erases_capability(in ck: Ck, target: u32, actual: u32) -> bool {
+    for i in 0..ck.alias_to.len() {
+        let cap = u32_at(in ck.alias_to, i);
+        if contains_capability(in ck, actual, cap) && !contains_capability(in ck, target, cap) {
+            return true;
+        }
+    }
+    false
+}
+
+const OBJECT_ERASURE: Str = "E0791 a trait object cannot erase a captured region capability";
+
+// A box of its one argument, checked against the explicit type argument
+// or the payload of the expected box.
 fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let box_sym = ck.ctx.world.k.box_;
@@ -9831,7 +10040,8 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     };
     // Boxing a trait object (§7.3): the box holds the concrete value.
     let callee = ck.ex(ex.x);
-    let boxing_object = is_object(in ck, inner_expected) && is_qualified(in ck, callee.x, BOX_NEW);
+    let boxing_object = is_object(in ck.ctx, inner_expected)
+        && is_qualified(in ck, callee.x, BOX_NEW);
     let boxed = ck.ctx.types.named1(box_sym, inner_expected);
     note(inout ck, if boxing_object { boxed } else { inner_expected });
     if ck.skip {
@@ -9847,21 +10057,11 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     if boxing_object {
         let concrete = default_type(inout ck.ctx.types, actual);
-        for i in 0..ck.alias_to.len() {
-            let cap = u32_at(in ck.alias_to, i);
-            if contains_capability(in ck, concrete, cap)
-                && !contains_capability(in ck, inner_expected, cap)
-            {
-                error(
-                    inout ck,
-                    "E0791 a trait object cannot erase a captured region capability",
-                    arg_ex.start,
-                    arg_ex.end,
-                );
-                return boxed;
-            }
+        if object_erases_capability(in ck, inner_expected, concrete) {
+            error(inout ck, OBJECT_ERASURE, arg_ex.start, arg_ex.end);
+            return boxed;
         }
-        if is_object(in ck, concrete) || is_dyn_generic(in ck, concrete) {
+        if is_object(in ck.ctx, concrete) || is_dyn_generic(in ck, concrete) {
             fail(
                 inout ck,
                 "E0631 cannot box a `dyn` value as $t: box the concrete value",
@@ -10097,7 +10297,7 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         inherent
     };
     if inherent == NONE32 && method_index != NONE32 {
-        let object = boxed_object(in ck, receiver_ty);
+        let object = boxed_object(in ck.ctx, receiver_ty);
         let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
         let stub = ck.fsig(method_index);
         return apply_specialized(inout ck, stub, ex, callee.x, expected, trait_ty);
@@ -10431,7 +10631,7 @@ fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
     if place_root(in ck, arg_ex.x) == NONE32 {
         return false;
     }
-    if boxed_object(in ck, elem_ty) == NONE32 {
+    if boxed_object(in ck.ctx, elem_ty) == NONE32 {
         // Any other element of a sequence or slice place is lent `inout`
         // in place (`Place::element`): the call borrows that element of
         // the sequence. An element of unknown type is not.
@@ -10446,22 +10646,26 @@ fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
 }
 
 // A boxed trait object's vtable stub. Its trait arguments are bound at the call.
-pub fn boxed_stub(in ck: Ck, receiver_ty: u32, method: u32) -> u32 {
-    let object = boxed_object(in ck, receiver_ty);
+pub fn boxed_stub_symbol(in ctx: Ctx, receiver_ty: u32, method: u32) -> u32 {
+    let object = boxed_object(in ctx, receiver_ty);
     if object == NONE32 {
         return NONE32;
     }
-    let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
-    let trait_node = ck.ctx.types.node(trait_ty);
+    let trait_ty = item(in ctx.types, w(ctx.types.node(object).a));
+    let trait_node = ctx.types.node(trait_ty);
     if trait_node.kind != TyKind::Named {
         return NONE32;
     }
     let mut stub = ChunkSeq::new[u8]();
     put(inout stub, VTABLE_STUB);
-    ck.ctx.names.write(trait_node.name, inout stub);
+    ctx.names.write(trait_node.name, inout stub);
     put(inout stub, VTABLE_STUB_SEPARATOR);
-    ck.ctx.names.write(method, inout stub);
-    let stub_sym = ck.ctx.names.lookup(in stub.as_slice());
+    ctx.names.write(method, inout stub);
+    ctx.names.lookup(in stub.as_slice())
+}
+
+pub fn boxed_stub(in ck: Ck, receiver_ty: u32, method: u32) -> u32 {
+    let stub_sym = boxed_stub_symbol(in ck.ctx, receiver_ty, method);
     if stub_sym == NONE32 {
         return NONE32;
     }
@@ -10565,25 +10769,20 @@ fn apply_specialized(
     }
     set_request(inout ck, ex);
     // Prelude constructors and concatenation grow a String in their
-    // bodies, which are outside the module's inference rounds. Record other
-    // zero-effect call edges so allocation propagation runs once after
-    // inference converges instead of re-checking every function per hop.
-    if !ck.allocating.is_empty() && sig.inst_count == 0 {
-        if is_qualified(in ck, sig.name, STRING_CAPACITY)
-            || is_qualified(in ck, sig.name, STRING_UTF8)
-            || is_qualified(in ck, sig.name, STRING_CONCAT)
-            || is_qualified(in ck, sig.name, STR_CONCAT)
-        {
-            check_realtime_allocation(inout ck, ex);
-        } else {
-            let callee = fn_index(in ck, sig.name);
-            if callee != NONE32 && ck.current != NONE32 {
-                ck.alloc_edges.push(w(ck.current));
-                ck.alloc_edges.push(w(callee));
-                ck.alloc_edges.push(ex.start);
-                ck.alloc_edges.push(ex.end);
-            }
-        }
+    // bodies, which are outside the module's inference rounds.
+    let grant = sig.inst_count != 0 && grants_allocation(in ck, sig);
+    // The ordinary effect checker already diagnoses a missing declared
+    // Alloc. Apply the physical budget as well if that request is covered.
+    if !grant && inferred_allocation(in ck, sig.name) {
+        charge_allocation(inout ck, ex, unhandled_allocation(in ck, sig.name));
+    } else if (grant && covered_allocation(in ck))
+        || (!grant
+            && (is_qualified(in ck, sig.name, STRING_CAPACITY)
+                || is_qualified(in ck, sig.name, STRING_UTF8)
+                || is_qualified(in ck, sig.name, STRING_CONCAT)
+                || is_qualified(in ck, sig.name, STR_CONCAT)))
+    {
+        check_allocation(inout ck, ex);
     }
     enter_regions(inout ck, sig, ex, false);
     if !ck.frames.is_empty() || handler_observing(in ck) {
@@ -10655,8 +10854,21 @@ fn has_row_type(in ck: Ck, ty: u32) -> bool {
     if node.kind == TyKind::Row {
         return true;
     }
-    if node.kind == TyKind::Fn && has_row_type(in ck, node.r) {
-        return true;
+    if node.kind == TyKind::Fn {
+        // A callback can use a labelled capability without exposing it in
+        // its arguments or result. Instantiate its row at the call site.
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let effect = ck.ctx.types.effect_at(add(w(row.a), i));
+            if effect.label != 0
+                && (effect.name == ck.ctx.world.k.region || effect.name == builtin_alloc(in ck))
+            {
+                return true;
+            }
+        }
+        if has_row_type(in ck, node.r) {
+            return true;
+        }
     }
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
         for i in 0..w(node.n) {
@@ -10826,6 +11038,11 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
     let result = apply_args(inout ck, sig, ex, NONE32, in types, inout vars);
     if ck.skip {
         return hole;
+    }
+    if ck.ctx.names.has_prefix(sig.effect, in FOREIGN_EFFECT_PREFIX.as_bytes())
+        && foreign_string_copy(in ck.ctx.types, in ck.ctx.names, ck.ctx.world.k, result)
+    {
+        check_allocation(inout ck, ex);
     }
     let nested = !ck.frames.is_empty() || handler_observing(in ck);
     let start = n32(ck.inst_args.len());
@@ -11216,7 +11433,7 @@ fn apply_args_loaned(
                     place = 0;
                 } else if ck.skip
                     || !is_seq_or_slice(in ck, base_ty)
-                    || boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32
+                    || boxed_object(in ck.ctx, seq_elem(in ck, base_ty)) == NONE32
                 {
                     ck.skip = true;
                     return hole;
@@ -11259,9 +11476,13 @@ fn apply_args_loaned(
         if (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_INDEX {
             ck.lent_element = arg_ex.start;
         }
-        // Only an explicit borrow is a place position of the rewrite
-        // (`element_paths::children`): an implicit argument reads the field.
-        if arg.explicit && (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_FIELD {
+        // A receiver and an explicit borrow are place positions of the
+        // element rewrite. Receiver lookup may have consumed the loan
+        // while probing its type. Ordinary implicit arguments read the field.
+        if (arg.explicit || (receiver != NONE32 && i == 0))
+            && (param.pass == P_IN || param.pass == P_INOUT)
+            && arg_ex.kind == E_FIELD
+        {
             ck.lent_field = arg_ex.start;
         }
         let checked_arg = if projected && place != NONE32 {
@@ -11327,7 +11548,17 @@ fn apply_args_loaned(
                 arg_ex.end,
             );
         }
-        infer(inout ck.ctx.types, known, param.ty, actual, in generics, inout vars);
+        // Pass one represents a dyn parameter by a hidden generic.
+        // Check its source-level obligation before trait lookup erases
+        // the parameter and its concrete argument.
+        if !ck.alias_to.is_empty()
+            && (is_dyn_generic(in ck, param.ty) || is_object(in ck.ctx, param.ty))
+            && object_erases_capability(in ck, param.ty, actual)
+        {
+            error(inout ck, OBJECT_ERASURE, arg_ex.start, arg_ex.end);
+        }
+        let inferred = callback_for_inference(inout ck, param.ty, actual);
+        infer(inout ck.ctx.types, known, param.ty, inferred, in generics, inout vars);
         for fi in 0..fixed_names.len() {
             restore_fixed_row(
                 inout ck,
@@ -11357,8 +11588,16 @@ fn apply_args_loaned(
             );
         }
         expect_type(inout ck, want, actual, arg_ex.start, arg_ex.end);
-        // One E0401 for each effect of the argument the parameter's row lacks.
-        for _ in 0..unpermitted_effects(in ck, target, actual) {
+        // Remaining effects without a more specific error from expect_type.
+        let (missing, specific) = unpermitted_effects(in ck, target, actual);
+        let reported = if specific != MissingCapability::NoSpecificError
+            && !compatible(in ck.ctx.types, known, want, actual)
+        {
+            1
+        } else {
+            0
+        };
+        for _ in reported..missing {
             error(
                 inout ck,
                 "E0401 function argument has unpermitted effects",
@@ -11380,7 +11619,7 @@ fn apply_args_loaned(
         // capabilities; they are instantiated like its row.
         enter_regions(inout ck, sig, ex, false);
         let target = if has_row_type(in ck, substituted) {
-            region_target(inout ck, sig, substituted)
+            capability_target(inout ck, sig, param.ty, in vars)
         } else {
             substituted
         };
@@ -11598,6 +11837,8 @@ fn run_body_once(
     let updates_mark = ck.struct_updates.len();
     ck.update_stale = false;
     ck.skip = sig_index == NONE32;
+    ck.allocation_error_start = NONE64;
+    ck.allocation_error_end = NONE64;
     ck.inout_loans = 0;
     begin_run(inout ck.facts, body);
     ck.env.truncate(0);
@@ -11763,16 +12004,18 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     if !ck.skip && ck.errors != 0 && ck.open_literal {
         let first_errors = ck.errors;
         let mut hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for round in 0..PROBE_ROUNDS {
-            if !ck.skip {
-                run_body(inout ck, sig_index, body, first, body_mark, in hints, true);
-                let next = settle_hints(inout ck, in hints);
-                let same = next.len() == hints.len();
-                hints = next;
-                if same {
-                    break;
-                }
+        // Hints grow monotonically, at most one per pattern. A use may
+        // constrain the previous link in an alias chain on each pass.
+        loop {
+            run_body(inout ck, sig_index, body, first, body_mark, in hints, true);
+            if ck.skip {
+                break;
             }
+            let next = settle_hints(inout ck, in hints);
+            if next.len() == hints.len() {
+                break;
+            }
+            hints = next;
         }
         if !ck.skip {
             let mut better = false;
@@ -11787,6 +12030,11 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     }
     if ck.skip {
         ck.r#out.truncate(mark);
+        // A subsequent, deferred operation cannot invalidate the resolved
+        // primitive or callee that already exceeded this function's budget.
+        if ck.allocation_error_start != NONE64 {
+            error(inout ck, MISSING_ALLOCATION, ck.allocation_error_start, ck.allocation_error_end);
+        }
         put(inout ck.r#out, "S ");
         put_u64(inout ck.r#out, start);
         ck.r#out.push(32);
@@ -11872,8 +12120,15 @@ pub fn free_typing_garbage(base: u64, sink ck: Ck) -> Ck {
 // heap mark taken before `ck` and its context were built (nothing the caller
 // still reads may be allocated above it); `NO_HEAP_MARK` disables this.
 pub fn check_exprs_from(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck, base: u64) {
-    let empty = ChunkSeq::new[u64]();
+    let empty = ChunkSeq::new[AllocationBudget]();
     check_exprs_with_budgets(inout reader, in bytes, inout ck, base, in empty.as_slice());
+}
+
+pub copy struct AllocationBudget {
+    start: u64,
+    zero_alloc: bool,
+    empty_row: bool,
+    reuse_box: bool,
 }
 
 // The caller keeps these declaration offsets below the compaction mark.
@@ -11882,7 +12137,7 @@ pub fn check_exprs_with_budgets(
     in bytes: Slice[u8],
     inout ck: Ck,
     base: u64,
-    in zero_alloc: Slice[u64],
+    in budgets: Slice[AllocationBudget],
 ) {
     read_fns(inout reader, in bytes, inout ck);
     let method_count = reader.word(in bytes);
@@ -11909,9 +12164,15 @@ pub fn check_exprs_with_budgets(
     // checked function's result changes. Over an input that already holds
     // the checked world's results, one round suffices.
     let out_mark = ck.r#out.len();
-    if !zero_alloc.is_empty() || has_realtime_function(in ck) {
+    let mut infer_alloc = !budgets.is_empty();
+    for sig in ck.fns.as_slice() {
+        if sig.inst_count != 0 || sig.row_tail != 0 {
+            infer_alloc = true;
+            break;
+        }
+    }
+    if infer_alloc {
         ck.allocating.resize(ck.fns.len(), false);
-        ck.zero_alloc_fns.resize(ck.fns.len(), false);
     }
     let mut round: u64 = 0;
     let mut compacted_at = stage2_heap_mark();
@@ -11935,27 +12196,26 @@ pub fn check_exprs_with_budgets(
         ck.call_vars.truncate(0);
         moves_clear(inout ck.moves);
         ck.lent_bodies.truncate(0);
-        ck.alloc_edges.truncate(0);
+        ck.allocation_changed = false;
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..fn_count {
             let name = u32_at(in names, i);
             let start = u64_at(in spans, i *% 2);
             let end = u64_at(in spans, inc(i *% 2));
             ck.zero_alloc = false;
-            for offset in zero_alloc {
-                if offset == start {
-                    ck.zero_alloc = true;
-                    break;
-                }
-            }
-            if ck.zero_alloc {
-                let zsig = fn_index(in ck, name);
-                if zsig != NONE32 {
-                    let _ = ck.zero_alloc_fns.try_set(w(zsig), true);
+            ck.empty_row = false;
+            ck.reuse_box = false;
+            for budget in budgets {
+                if budget.start == start {
+                    ck.zero_alloc = ck.zero_alloc || budget.zero_alloc;
+                    ck.empty_row = ck.empty_row || budget.empty_row;
+                    ck.reuse_box = ck.reuse_box || budget.reuse_box;
                 }
             }
             check_function(inout ck, name, start, end, u32_at(in bodies, i), u32_at(in firsts, i));
             ck.zero_alloc = false;
+            ck.empty_row = false;
+            ck.reuse_box = false;
             let sig_index = fn_index(in ck, name);
             if !ck.skip
                 && sig_index != NONE32
@@ -11987,7 +12247,7 @@ pub fn check_exprs_with_budgets(
             }
         }
         let rows_changed = rows_differ(in ck);
-        if updates.is_empty() && !rows_changed {
+        if updates.is_empty() && !rows_changed && !ck.allocation_changed {
             break;
         }
         if round > add(fn_count, INFERENCE_SLACK_ROUNDS) {
@@ -12011,9 +12271,6 @@ pub fn check_exprs_with_budgets(
             ck.row_spans.push(u64_at(in ck.next_spans, inc(i *% 2)));
             ck.row_types.push(u32_at(in ck.next_types, i));
         }
-    }
-    if !ck.allocating.is_empty() && !ck.alloc_edges.is_empty() {
-        propagate_realtime_allocations(inout ck);
     }
     ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
     index_uses(inout ck);

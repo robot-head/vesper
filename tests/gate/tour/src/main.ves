@@ -1,0 +1,220 @@
+// Lift the browser's exact core bytes with a world that has no imports.
+// Canonical lowering allocates the UTF-8 request with cabi_realloc and reads
+// the response pointer and length from the entry's result area.
+use @vesper-std/bytes::ascii::{APOSTROPHE, BACKSLASH};
+use @vesper-std/env::arg;
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+use @vesper/json-doc::json::{
+    Doc,
+    STRING,
+    failed,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    put_string,
+    root,
+    unique_field,
+};
+use @vesper/wit-component::wit_component_command;
+
+const RUNTIME: u64 = 1;
+const CORE: u64 = 2;
+const PARENT: u64 = 3;
+const FAILURE: u64 = 1;
+const TIMEOUT_MS: u64 = 180000;
+const CAPTURE: u64 = 1024 * 1024;
+const WORLD: Str = "package vesper:program@0.1.0; interface entry { main: func(request: string) -> string; } world program { export entry; }";
+const COMPONENT: Str = "tour.wasm";
+const PRECOMPILED: Str = "tour.cwasm";
+const COMPILE: Str = "compile";
+const OPTIONS: Str = "-O";
+const FAST: Str = "opt-level=0";
+const OUTPUT: Str = "-o";
+const RUN: Str = "run";
+const ALLOW: Str = "--allow-precompiled";
+const INVOKE: Str = "--invoke";
+const MAIN: Str = "main(";
+const END: Str = ")";
+const REQUEST: Str = "request";
+const RESPONSE: Str = "response";
+const NO_ADAPTER: Str = "Failed to lift the tour core with the import-free browser interface\n";
+const NO_ARTIFACT: Str = "Failed to precompile the browser tour\n";
+const MISMATCH: Str = "Browser tour response mismatch for ";
+const NEWLINE: Str = "\n";
+
+fn guest(
+    in runtime: Str,
+    in directory: Str,
+    compile: bool,
+    in invocation: Str,
+) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE };
+    let mut spec = match prepare(in runtime, in directory, limits) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return Option::None,
+    };
+    let valid = if compile {
+        add_arg(inout spec, in COMPILE) == Result::Ok(())
+            && add_arg(inout spec, in OPTIONS) == Result::Ok(())
+            && add_arg(inout spec, in FAST) == Result::Ok(())
+            && add_arg(inout spec, in COMPONENT) == Result::Ok(())
+            && add_arg(inout spec, in OUTPUT) == Result::Ok(())
+    } else {
+        add_arg(inout spec, in RUN) == Result::Ok(())
+            && add_arg(inout spec, in ALLOW) == Result::Ok(())
+            && add_arg(inout spec, in INVOKE) == Result::Ok(())
+            && add_arg(inout spec, in invocation) == Result::Ok(())
+    };
+    if !valid || add_arg(inout spec, in PRECOMPILED) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    let result = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    let status = match result.completion {
+        Completion::Exited(value) => value,
+        _ => return Option::None,
+    };
+    if result.truncated || !status.exited || status.code != 0 {
+        return Option::None;
+    }
+    Option::Some(result.stdout_bytes)
+}
+
+fn decoded(in doc: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    text
+}
+
+fn quoted_text(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut quoted = ChunkSeq::new[u8]();
+    put_string(inout quoted, in raw);
+    quoted
+}
+
+fn command(in request: Slice[u8]) -> ChunkSeq[u8] {
+    let mut call = ChunkSeq::new[u8]();
+    call.extend(in MAIN.as_bytes());
+    put_string(inout call, in request);
+    call.extend(in END.as_bytes());
+    call
+}
+
+// Wasmtime displays the returned JSON text as one WAVE string. WAVE
+// escapes apostrophes as well as quotes, including inside diagnostics.
+fn wave(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let quoted = quoted_text(in raw);
+    let mut expected = ChunkSeq::new[u8]();
+    for c in quoted.as_slice() {
+        if c == APOSTROPHE {
+            expected.push(BACKSLASH);
+        }
+        expected.push(c);
+    }
+    expected.extend(in NEWLINE.as_bytes());
+    expected
+}
+
+fn answer(in runtime: Str, in directory: Str, in request: Slice[u8], in response: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdProcess]] {
+    let call = command(in request);
+    let invocation = match String::from_utf8(in call.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    // Each invocation gets a fresh core instance.
+    match guest(in runtime, in directory, false, in invocation.as_str()) {
+        Option::Some(data) => {
+            let expected = wave(in response);
+            data.as_slice().eq(in expected.as_slice())
+        },
+        Option::None => false,
+    }
+}
+
+fn requests(in runtime: Str, in scratch: ScratchDir, in core: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut component = ChunkSeq::new[u8]();
+    let mut diagnostic = ChunkSeq::new[u8]();
+    if wit_component_command(in WORLD.as_bytes(), in core, inout component, inout diagnostic, true)
+        != 0
+    {
+        write_stderr(in NO_ADAPTER.as_bytes());
+        write_stderr(in diagnostic.as_slice());
+        return false;
+    }
+    match write_file(in scratch, in COMPONENT, in component.as_slice()) {
+        Result::Err(_) => return false,
+        Result::Ok(_) => (),
+    };
+    let directory = path(in scratch);
+    if let Option::None = guest(in runtime, in directory.as_str(), true, in "") {
+        write_stderr(in NO_ARTIFACT.as_bytes());
+        return false;
+    }
+    let cases = parse(in include_str("data/requests.golden").as_bytes());
+    let table = root(in cases);
+    if failed(in cases) || items(in cases, table) == 0 {
+        return false;
+    }
+    for i in 0..items(in cases, table) {
+        let row = item(in cases, table, i);
+        let input = unique_field(in cases, row, in REQUEST);
+        let output = unique_field(in cases, row, in RESPONSE);
+        if kind(in cases, input) != STRING || kind(in cases, output) != STRING {
+            return false;
+        }
+        let request = decoded(in cases, input);
+        let expected = decoded(in cases, output);
+        if !answer(
+            in runtime,
+            in directory.as_str(),
+            in request.as_slice(),
+            in expected.as_slice(),
+        ) {
+            write_stderr(in MISMATCH.as_bytes());
+            write_stderr(in request.as_slice());
+            write_stderr(in NEWLINE.as_bytes());
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let runtime = match arg(RUNTIME) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let core = match arg(CORE) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let parent = match arg(PARENT) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return FAILURE,
+    };
+    let passed = handle Fail[IoError] in {
+        let bytes = read(in core.as_str());
+        requests(in runtime.as_str(), in scratch, in bytes.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILURE
+    }
+}

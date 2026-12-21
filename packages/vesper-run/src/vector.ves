@@ -7,12 +7,25 @@
 // and the literal lane indices; the lane arithmetic works on the lanes' raw
 // bits as the reference evaluator does.
 
+use @vesper/check-data::names::Names;
 use @vesper/check-data::util::{add, inc, u8_at};
+use @vesper/place-ir::vector::{
+    FAMILY_ACTIVE,
+    FAMILY_IN_BOUNDS,
+    FAMILY_LOAD_MASKED,
+    FIRST_FAMILY,
+    INTRINSIC_FAMILY_SHIFT,
+    Scalable,
+    lane_op,
+    slice_op,
+};
 use self::arith::{K_I32, K_I64, K_U32, K_U64, K_U8};
 use self::machine::{
     F32_CANONICAL_NAN,
     F64_CANONICAL_NAN,
     M,
+    SITE_VECTOR,
+    SITE_VECTOR_IO,
     T_BOOL,
     T_F32,
     T_F64,
@@ -99,6 +112,7 @@ const VM_OR: u64 = 1;
 const VCV_TO_BITS: u64 = 0;
 const VCV_FROM_BITS: u64 = 1;
 const VCV_WIDEN: u64 = 2;
+const VCV_NARROW: u64 = 3;
 
 // The lane types.
 pub const VE_U8: u64 = 0;
@@ -123,6 +137,136 @@ const SIO_LANES: u64 = 3;
 const SIO_FLAGS: u64 = 4;
 const SIO_STORE: u64 = 1;
 const SIO_MASKED: u64 = 2;
+
+const QUERY_BASELINE: Str = "IsaSupported(Baseline128)";
+const QUERY_AVX2: Str = "IsaSupported(Avx2)";
+const QUERY_AVX512: Str = "IsaSupported(Avx512)";
+const QUERY_SVE2: Str = "IsaSupported(Sve2)";
+const QUERY_RVV1: Str = "IsaSupported(Rvv1)";
+
+// The portable evaluator executes every fixed-width profile lane by lane.
+// Native dispatch separately checks the code generator's target features.
+fn emulated_profile(in names: Names, label: u32) -> Option[bool] {
+    if names.spells(label, in QUERY_BASELINE.as_bytes())
+        || names.spells(label, in QUERY_AVX2.as_bytes())
+        || names.spells(label, in QUERY_AVX512.as_bytes())
+    {
+        return Option::Some(true);
+    }
+    if names.spells(label, in QUERY_SVE2.as_bytes())
+        || names.spells(label, in QUERY_RVV1.as_bytes())
+    {
+        return Option::Some(false);
+    }
+    Option::None
+}
+
+fn conversion_target(sub: u64, elem: u64) -> Option[u64] {
+    if sub == VCV_TO_BITS && (elem == VE_F32 || elem == VE_F64) {
+        return Option::Some(if elem == VE_F32 { VE_U32 } else { VE_U64 });
+    }
+    if sub == VCV_FROM_BITS && (elem == VE_U32 || elem == VE_U64) {
+        return Option::Some(if elem == VE_U32 { VE_F32 } else { VE_F64 });
+    }
+    if sub == VCV_WIDEN && elem == VE_F32 {
+        return Option::Some(VE_F64);
+    }
+    if sub == VCV_NARROW && elem == VE_F64 {
+        return Option::Some(VE_F32);
+    }
+    Option::None
+}
+
+// Map the Place IR families to the evaluator's site format. Load, Store
+// and StoreMasked are sequence instructions and have their own site kind.
+fn lane_codes(intrinsic: u64, elem: u64) -> Option[(u64, u64, u64)] {
+    let family = wrapping_shr_u64(intrinsic, INTRINSIC_FAMILY_SHIFT);
+    let code = if family >= FIRST_FAMILY && family <= FAMILY_LOAD_MASKED {
+        VI_SPLAT +% (family -% FIRST_FAMILY)
+    } else if family == FAMILY_IN_BOUNDS {
+        VI_IN_BOUNDS
+    } else if family == FAMILY_ACTIVE {
+        VI_ACTIVE
+    } else {
+        return Option::None;
+    };
+    let sub = intrinsic -% wrapping_shl_u64(family, INTRINSIC_FAMILY_SHIFT);
+    if code == VI_REDUCE {
+        // REDUCE_NAMES in the Place IR decoder indexes binary operations.
+        let mut index: u64 = 0;
+        for op in [VB_ADD, VB_XOR, VB_OR, VB_AND, VB_MIN, VB_MAX] {
+            if sub == index {
+                return Option::Some((code, op, elem));
+            }
+            index = inc(index);
+        }
+        return Option::None;
+    }
+    if code == VI_CONVERT {
+        let target = conversion_target(sub, elem)?;
+        return Option::Some((code, sub, target));
+    }
+    Option::Some((code, sub, elem))
+}
+
+// Only a completely decoded instruction contributes a row. If the shape
+// isn't supported, the machine declines the instruction at its use site.
+pub fn write_vector_site(
+    in names: Names,
+    label: u32,
+    global: u64,
+    io: bool,
+    inout words: ChunkSeq[u64],
+) -> bool {
+    if !io {
+        if let Option::Some(enabled) = emulated_profile(in names, label) {
+            words.push(global);
+            words.push(SITE_VECTOR);
+            words.push(VI_ISA_SUPPORTED);
+            words.push(if enabled { 1 } else { 0 });
+            for _ in VS_ELEM..VS_CONSTANTS {
+                words.push(0);
+            }
+            return true;
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    names.write(label, inout text);
+    if io {
+        if let Option::Some(op) = slice_op(in text) {
+            if op.scalable == Scalable::Fixed {
+                words.push(global);
+                words.push(SITE_VECTOR_IO);
+                words.push(op.elem);
+                words.push(op.lanes);
+                words.push((op.store *% SIO_STORE) | (op.masked *% SIO_MASKED));
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Option::Some(op) = lane_op(in text) {
+        if op.scalable == Scalable::Fixed {
+            if let Option::Some((code, sub, target)) = lane_codes(op.intrinsic, op.elem) {
+                words.push(global);
+                words.push(SITE_VECTOR);
+                words.push(code);
+                words.push(sub);
+                words.push(op.elem);
+                words.push(op.lanes);
+                words.push(target);
+                words.push(op.lanes);
+                words.push(op.constants.len());
+                for i in 0..op.constants.len() {
+                    words.push(op.constants.try_get(i).unwrap_or(0));
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const PREDICATED_OPERANDS: u64 = 4;
 const MASK_OR_VALUE: u64 = 2;
 const PREDICATED_VALUE: u64 = 3;

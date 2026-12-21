@@ -1,0 +1,149 @@
+// Validate timestamp bounds, the complete committed prefix and both
+// indexes independently at every crash point and WAL frame boundary.
+use @vesper-test/host::trace::{Reader, Span, frame, number, same, text};
+
+const BOUNDARY_CASE: Str = "every_crash_point_and_wal_record_boundary_recovers_a_committed_prefix";
+const REPEATED: Str = "crashes_during_recovery_recover_the_same_state";
+const CREATION: Str = "creation_crashes_at_every_operation_leave_a_usable_store";
+const SCANS: Str = "recovered_indexes";
+const NULL: Str = "Null";
+const CRASHED: Str = "Crashed";
+const INDEXES: u64 = 2;
+const MAX_ROWS: u64 = 300;
+const SEEDS: u64 = 2;
+const MIN_COMMITS: u64 = 6;
+const MIN_BOUNDARIES: u64 = 51;
+const MIN_RECHECKS: u64 = 21;
+const CREATION_OPERATIONS: u64 = 40;
+const CREATION_CHOICES: u64 = 3;
+
+const COMMIT: u64 = 1;
+const FAILURE: u64 = 2;
+const PINS: u64 = 3;
+const APPENDED: u64 = 4;
+const RECOVERED: u64 = 5;
+const BOUNDARIES: u64 = 6;
+const CRASH: u64 = 7;
+const CHECKED: u64 = 8;
+const ATOMIC: u64 = 9;
+
+fn index_scan(inout r: Reader, in data: Slice[u8]) -> bool {
+    let present = number(inout r, in data);
+    if present == 0 {
+        return true;
+    }
+    let count = number(inout r, in data);
+    if present != 1 || count > MAX_ROWS {
+        return false;
+    }
+    let mut expected = ChunkSeq::with_capacity[Span](count);
+    for _ in 0..count {
+        let null_key = text(inout r, in data, in NULL);
+        let row = frame(inout r, in data);
+        if row.lo == row.hi {
+            return false;
+        }
+        if !null_key {
+            expected.push(row);
+        }
+    }
+    if number(inout r, in data) != expected.len() {
+        return false;
+    }
+    for i in 0..expected.len() {
+        let row = match expected.try_get(i) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        let found = frame(inout r, in data);
+        if !data[row.lo..row.hi].eq(in data[found.lo..found.hi]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scans(inout r: Reader, in data: Slice[u8]) -> bool {
+    while r.pos < data.len() {
+        let ts = number(inout r, in data);
+        let durable = number(inout r, in data);
+        let appended = number(inout r, in data);
+        if ts < durable || (ts > durable && ts > appended) || !same(inout r, in data) {
+            return false;
+        }
+        for _ in 0..INDEXES {
+            if !index_scan(inout r, in data) {
+                return false;
+            }
+        }
+        if !r.valid || number(inout r, in data) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn store_crash(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == SCANS {
+        return scans(inout r, in data);
+    }
+    if name != BOUNDARY_CASE && name != REPEATED && name != CREATION {
+        return false;
+    }
+    let mut seeds = 0u64;
+    let mut images = false;
+    let mut redo = false;
+    let mut incomplete = false;
+    let mut previous = false;
+    let mut checked = 0u64;
+    while r.pos < data.len() {
+        let tag = number(inout r, in data);
+        if tag == COMMIT {
+            let ts = number(inout r, in data);
+            if ts != number(inout r, in data) +% 1 {
+                return false;
+            }
+        } else if tag == FAILURE {
+            if !text(inout r, in data, in CRASHED) {
+                return false;
+            }
+        } else if tag == PINS {
+            if number(inout r, in data) != 0 {
+                return false;
+            }
+        } else if name == BOUNDARY_CASE && tag == APPENDED {
+            if number(inout r, in data) < MIN_COMMITS {
+                return false;
+            }
+            seeds = seeds +% 1;
+        } else if name == BOUNDARY_CASE && tag == RECOVERED {
+            images = number(inout r, in data) > 0 || images;
+            redo = number(inout r, in data) > 0 || redo;
+            incomplete = number(inout r, in data) > 0 || incomplete;
+            previous = number(inout r, in data) == 1 || previous;
+        } else if name == BOUNDARY_CASE && tag == BOUNDARIES {
+            return seeds == SEEDS
+                && images
+                && redo
+                && incomplete
+                && previous
+                && number(inout r, in data) >= MIN_BOUNDARIES;
+        } else if name == REPEATED && tag == CRASH {
+            if number(inout r, in data) != 1 || !same(inout r, in data) {
+                return false;
+            }
+            checked = checked +% 1;
+        } else if name == REPEATED && tag == CHECKED {
+            return checked >= MIN_RECHECKS && number(inout r, in data) == checked;
+        } else if name == CREATION && tag == ATOMIC {
+            let first = number(inout r, in data);
+            if first > 1 || first != number(inout r, in data) {
+                return false;
+            }
+            checked = checked +% 1;
+        } else {
+            return false;
+        }
+    }
+    name == CREATION && checked == CREATION_OPERATIONS *% CREATION_CHOICES
+}

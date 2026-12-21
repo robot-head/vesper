@@ -30,8 +30,14 @@ use @vesper/ast::generators::{
     INLINE_GENERATOR_PREFIX,
 };
 use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
+use @vesper/check-core-typing::methods::{AS_BYTES, AS_SLICE, AS_SLICE_MUT, AS_STR};
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
+use @vesper/check-data::names::{
+    ALLOC_EFFECT,
+    GENERATOR_LOCAL_SLOT_PREFIX,
+    GENERATOR_STATE_FIELD,
+    Names,
+};
 use @vesper/check-data::rebase::{merge_tables, prefix};
 use @vesper/check-data::types::{
     EffNode,
@@ -241,6 +247,8 @@ pub enum LinearCode: _ {
     MatchLoan = 23,
     // E0402: an abortable checkpoint with an owned linear value live.
     AbortLive = 24,
+    // E0302: a closure cannot consume a capture shared with a sibling.
+    LentMove = 25,
 }
 
 copy struct Lb {
@@ -1704,9 +1712,43 @@ fn reserve_call_loan(
     add_argument_loan(inout lc, index, in path, exclusive);
 }
 
-fn reserve_place(in names: Names, inout lc: Lc, in a: Ast, id: u64, exclusive: bool, first: u64) {
+// Whole views borrow the receiver until the call returns. A scalar read or
+// a user method with the same spelling does not extend the receiver's loan.
+fn argument_source(in c: Ctx, in a: Ast, id: u64) -> u64 {
+    let mut source = id;
+    loop {
+        let value = a.ex(source);
+        if value.kind != X_CALL || value.n != 0 {
+            return source;
+        }
+        let callee = a.ex(value.a);
+        if callee.kind != X_FIELD {
+            return source;
+        }
+        let receiver = a.ex(callee.a);
+        let ty = c.world.expr_type(receiver.s0, receiver.s1);
+        if ty == NONE32 || c.types.kind(ty) != TyKind::Named {
+            return source;
+        }
+        let owner = c.types.name(ty);
+        let method = n32(callee.b);
+        let text = (owner == c.world.k.string || owner == c.world.k.str_)
+            && (c.names.spells(method, in AS_STR.as_bytes())
+                || c.names.spells(method, in AS_BYTES.as_bytes()));
+        let sequence = (owner == c.world.k.chunk_seq || owner == c.world.k.region_seq)
+            && (c.names.spells(method, in AS_SLICE.as_bytes())
+                || c.names.spells(method, in AS_SLICE_MUT.as_bytes()));
+        if !text && !sequence {
+            return source;
+        }
+        source = callee.a;
+    }
+}
+
+fn reserve_place(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, exclusive: bool, first: u64) {
     let mut path = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in names, inout lc, in a, id, inout path);
+    let source = argument_source(in c, in a, id);
+    let root = argument_place(in c.names, inout lc, in a, source, inout path);
     let index = find(in lc, root);
     if index != NONE64 {
         reserve_call_loan(inout lc, first, index, in path, a.ex(id), exclusive);
@@ -1729,7 +1771,8 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, fir
         return;
     }
     let mut prefix = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in c.names, inout lc, in a, id, inout prefix);
+    let source = argument_source(in c, in a, id);
+    let root = argument_place(in c.names, inout lc, in a, source, inout prefix);
     let index = find(in lc, root);
     if index == NONE64 {
         return;
@@ -3807,7 +3850,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
     let mut i: u64 = 0;
     if receiver != NONE64 {
         if param_count > 0 {
-            walk_parameter(inout c, inout lc, in a, receiver, param_start, loan_mark);
+            walk_parameter(inout c, inout lc, in a, e, receiver, param_start, loan_mark);
         } else {
             walk_arg(inout c, inout lc, in a, receiver, TyPass::In);
         }
@@ -3864,17 +3907,25 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
                 let param = a.param(add(param_start, i));
                 track_capture(in c, inout lc, a.ex(value), param.ty);
             }
-            walk_parameter(inout c, inout lc, in a, value, add(param_start, i), loan_mark);
+            walk_parameter(inout c, inout lc, in a, e, value, add(param_start, i), loan_mark);
         } else if !value_call
             || j >= c.types.arity(value_type)
-            || !walk_lent_closure(inout c, inout lc, in a, value, pass, c.types.arg(value_type, j))
+            || !walk_lent_closure(
+                inout c,
+                inout lc,
+                in a,
+                e,
+                value,
+                pass,
+                c.types.arg(value_type, j),
+            )
         {
             walk_arg(inout c, inout lc, in a, value, pass);
             if !lc.dead
                 && (pass == TyPass::Inout
                     || (pass == TyPass::In && !is_scalar_argument(in c, a.ex(value))))
             {
-                reserve_place(in c.names, inout lc, in a, value, pass == TyPass::Inout, loan_mark);
+                reserve_place(in c, inout lc, in a, value, pass == TyPass::Inout, loan_mark);
             }
         }
         i = inc(i);
@@ -4235,6 +4286,13 @@ fn resumptive_signature(
             }
             return_vector[u8](inout c.types.work.bytes, sink text);
             return false;
+        }
+        // The built-in heap grant can have no declaration. Its checked
+        // nullary row entry cannot dispatch an operation. Declared and
+        // labelled effects have already taken their own paths above.
+        // The helper's body and its callees still need verification.
+        if effect.n == 0 && c.names.spells(effect.name, in ALLOC_EFFECT.as_bytes()) {
+            continue;
         }
         if !is_capability_effect(in c.names, effect.name, inout text) {
             return_vector[u8](inout c.types.work.bytes, sink text);
@@ -4760,7 +4818,15 @@ fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> b
 
 // A literal passed directly to an `in` non-copy function parameter borrows
 // its lexical captures for the whole call, including argument evaluation.
-fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: u32) -> bool {
+fn walk_lent_closure(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    call: Ex,
+    id: u64,
+    pass: u8,
+    ty: u32,
+) -> bool {
     let closure = a.ex(id);
     if lc.dead
         || closure.kind != X_CLOSURE
@@ -4774,7 +4840,8 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
     if !known {
         return false;
     }
-    let written = lent_written_names(inout c, in lc, in a, closure);
+    let mut consumed = take_vector[u32](inout c.types.work.ids);
+    let written = lent_written_names(inout c, in lc, in a, closure, inout consumed);
     let places = lent_places(inout c, in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
@@ -4782,6 +4849,15 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
         if index != NONE64 {
             // A name the body writes is borrowed `inout` for the call (§4.2).
             let exclusive = name_in(in written, name);
+            if name_in(in consumed, name)
+                && !rebinds(in a, closure, name)
+                && sibling_use(in c, inout lc, in a, call, id, name)
+            {
+                let mut b = binding(in lc, index);
+                b.s0 = closure.s0;
+                b.s1 = closure.s1;
+                report(inout lc, LinearCode::LentMove, b);
+            }
             check_scoped_loan_root(inout lc, name, closure);
             use_name(inout lc, name, false, closure);
             // Lend the places the body uses (`p.a`, not all of `p`), so
@@ -4819,6 +4895,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
             return_vector[u64](inout c.types.work.words, sink used);
         }
     }
+    return_vector[u32](inout c.types.work.ids, sink consumed);
     true
 }
 
@@ -4918,10 +4995,69 @@ fn lent_written_root(in a: Ast, id: u64) -> u32 {
     }
 }
 
+// A scalar evaluated before the capture leaves no loan in the call. A
+// later read, or a second lexical capture, still needs the original value.
+fn sibling_use(
+    in c: Ctx,
+    inout lc.{free_names}: Lc,
+    in a: Ast,
+    call: Ex,
+    literal: u64,
+    name: u32,
+) -> bool {
+    let mut earlier = true;
+    for i in 0..call.n {
+        let id = lent_call_argument(in a, call, i);
+        if id == literal {
+            earlier = false;
+            continue;
+        }
+        if earlier && is_scalar_argument(in c, a.ex(id)) {
+            continue;
+        }
+        let (names, known) = expression_free_names(in a, in c.names, inout lc.free_names, id);
+        if known && name_in(in names, name) {
+            return true;
+        }
+    }
+    false
+}
+
+// A sink of a copy value transfers a copy. Only a non-copy root consumes
+// the complete captured binding.
+fn lent_access(
+    in c: Ctx,
+    in lc: Lc,
+    in a: Ast,
+    id: u64,
+    pass: u8,
+    inout written: ChunkSeq[u32],
+    inout consumed: ChunkSeq[u32],
+) {
+    if pass == TyPass::Inout {
+        push_lent_root(inout written, lent_written_root(in a, id));
+    } else if pass == TyPass::Sink && a.ex(id).kind == X_NAME {
+        let e = a.ex(id);
+        let ty = c.world.expr_type(e.s0, e.s1);
+        if ty != NONE32
+            && mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) != TyMode::Copy
+        {
+            push_lent_root(inout consumed, n32(e.a));
+        }
+    }
+}
+
 // The roots call `node` of a lent closure body writes: arguments of declared
 // `inout` parameters, the receiver of an `inout` method or of a mutating
 // sequence builtin, and arguments a function value takes `inout`.
-fn lent_call_written(inout c: Ctx, in lc: Lc, in a: Ast, node: Ex, inout r#out: ChunkSeq[u32]) {
+fn lent_call_written(
+    inout c: Ctx,
+    in lc: Lc,
+    in a: Ast,
+    node: Ex,
+    inout r#out: ChunkSeq[u32],
+    inout consumed: ChunkSeq[u32],
+) {
     let callee = a.ex(node.a);
     let mut receiver = NONE64;
     let mut name = NONE32;
@@ -4944,9 +5080,9 @@ fn lent_call_written(inout c: Ctx, in lc: Lc, in a: Ast, node: Ex, inout r#out: 
         let callee_ty = c.world.expr_type(callee.s0, callee.s1);
         if name == NONE32 && callee_ty != NONE32 && c.types.kind(callee_ty) == TyKind::Fn {
             for j in 0..min_u64(node.n, c.types.arity(callee_ty)) {
-                if c.types.param_pass(callee_ty, j) == TyPass::Inout {
-                    push_lent_root(inout r#out, lent_call_argument(in a, node, j));
-                }
+                let id = lent_call_argument(in a, node, j);
+                let pass = c.types.param_pass(callee_ty, j);
+                lent_access(in c, in lc, in a, id, pass, inout r#out, inout consumed);
             }
         }
         return;
@@ -4955,14 +5091,17 @@ fn lent_call_written(inout c: Ctx, in lc: Lc, in a: Ast, node: Ex, inout r#out: 
     let param_count = range & HALF_WORD_MASK;
     let mut i: u64 = 0;
     if receiver != NONE64 {
-        if param_count != 0 && a.param(param_start).pass == TyPass::Inout {
-            push_lent_root(inout r#out, lent_written_root(in a, receiver));
+        if param_count != 0 {
+            let pass = a.param(param_start).pass;
+            lent_access(in c, in lc, in a, receiver, pass, inout r#out, inout consumed);
         }
         i = 1;
     }
     for j in 0..node.n {
-        if i < param_count && a.param(add(param_start, i)).pass == TyPass::Inout {
-            push_lent_root(inout r#out, lent_call_argument(in a, node, j));
+        if i < param_count {
+            let id = lent_call_argument(in a, node, j);
+            let pass = a.param(add(param_start, i)).pass;
+            lent_access(in c, in lc, in a, id, pass, inout r#out, inout consumed);
         }
         i = inc(i);
     }
@@ -4974,15 +5113,21 @@ fn push_lent_root(inout r#out: ChunkSeq[u32], root: u32) {
     }
 }
 
-// The root name of argument `j` of call `node`.
-fn lent_call_argument(in a: Ast, node: Ex, j: u64) -> u32 {
-    lent_written_root(in a, a.x(add(add(node.b, j *% CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET)))
+// The expression for argument `j` of call `node`.
+fn lent_call_argument(in a: Ast, node: Ex, j: u64) -> u64 {
+    a.x(add(add(node.b, j *% CALL_ARG_WORDS), CALL_ARG_VALUE_OFFSET))
 }
 
 // The names a lent closure literal writes in its body: assignment targets
 // and the roots its calls write (`lent_call_written`, the same forms the
 // lowering's `closure_written_names` makes `inout` captures).
-fn lent_written_names(inout c: Ctx, in lc: Lc, in a: Ast, closure: Ex) -> ChunkSeq[u32] {
+fn lent_written_names(
+    inout c: Ctx,
+    in lc: Lc,
+    in a: Ast,
+    closure: Ex,
+    inout consumed: ChunkSeq[u32],
+) -> ChunkSeq[u32] {
     let mut written = ChunkSeq::new[u32]();
     let nodes = match expression_nodes(in a, closure.c) {
         Option::Some(found) => found,
@@ -4993,19 +5138,27 @@ fn lent_written_names(inout c: Ctx, in lc: Lc, in a: Ast, closure: Ex) -> ChunkS
         if node.kind == X_ASSIGN {
             push_lent_root(inout written, lent_written_root(in a, node.b));
         } else if node.kind == X_CALL {
-            lent_call_written(inout c, in lc, in a, node, inout written);
+            lent_call_written(inout c, in lc, in a, node, inout written, inout consumed);
         }
     }
     written
 }
 
-fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, first: u64) {
+fn walk_parameter(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    call: Ex,
+    id: u64,
+    param: u64,
+    first: u64,
+) {
     if lc.dead {
         return;
     }
     let pm = a.param(param);
     if pm.proj_count == 0 {
-        if walk_lent_closure(inout c, inout lc, in a, id, pm.pass, pm.ty) {
+        if walk_lent_closure(inout c, inout lc, in a, call, id, pm.pass, pm.ty) {
             return;
         }
         walk_arg(inout c, inout lc, in a, id, pm.pass);
@@ -6209,6 +6362,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(
             in "E0302: discarded linear value must be destructured or consumed".as_bytes()
         );
+    } else if fault.code == LinearCode::LentMove {
+        r#out.extend(in "E0302: a lent closure cannot consume '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "' while another argument uses it".as_bytes());
     } else if fault.code == LinearCode::CaptureMode {
         r#out.extend(in "E0310: a linear capture requires an owned linear closure".as_bytes());
     } else if fault.code == LinearCode::BorrowedField {

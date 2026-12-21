@@ -1,0 +1,102 @@
+use @vesper-std/bytes::{read_u16_le, read_u32_le, read_u64_le};
+use @vesper-test/host::wire::{block, word};
+
+const SPAN: Str = "span_and_config_match_rust";
+const DISCARD: Str = "discard_and_write_zeroes_match_rust";
+pub const SECTORS: u64 = 64;
+const READ_ONLY: u64 = 16;
+pub const SECTOR_BYTES: u64 = 512;
+const SPANS: u64 = 6;
+const CONFIG: u64 = 60;
+const BLOCK_SIZE: u64 = 20;
+const QUEUES: u64 = 34;
+const MAX_DISCARD: u64 = 36;
+const DISCARD_END: u64 = 56;
+pub const MAX_SECTORS: u32 = 65536;
+pub const QUEUE_COUNT: u16 = 4;
+pub const OK: u64 = 0;
+pub const IO_ERROR: u64 = 1;
+pub const UNSUPPORTED: u64 = 2;
+const COUNT: u64 = 8;
+const SEGMENT: u64 = 16;
+pub const FILLED: u8 = 0x5a;
+
+fn span(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _probe in 0..SPANS {
+        let sector = word(in t, inout pos)?;
+        let size = word(in t, inout pos)?;
+        let status = word(in t, inout pos)?;
+        let bytes = word(in t, inout pos)?;
+        let fits = size % SECTOR_BYTES == 0
+            && sector <= SECTORS
+            && size / SECTOR_BYTES <= SECTORS -% sector;
+        if (status == OK) != fits || bytes != size +% 1 {
+            return Option::Some(false);
+        }
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let cfg = t[a..b];
+    if cfg.len() != CONFIG
+        || read_u64_le(in cfg, 0)? != SECTORS
+        || widen_u64(read_u32_le(in cfg, BLOCK_SIZE)?) != SECTOR_BYTES
+        || read_u16_le(in cfg, QUEUES)? != QUEUE_COUNT
+        || read_u32_le(in cfg, MAX_DISCARD)? != MAX_SECTORS
+    {
+        return Option::Some(false);
+    }
+    let (x, y) = block(in t, inout pos)?;
+    if y -% x != CONFIG || read_u64_le(in t[x..y], 0)? != READ_ONLY {
+        return Option::Some(false);
+    }
+    for i in MAX_DISCARD..DISCARD_END {
+        if t.try_get(x +% i)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn discard(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for status in [
+        OK, IO_ERROR, IO_ERROR, UNSUPPORTED, UNSUPPORTED, OK, IO_ERROR, IO_ERROR, IO_ERROR,
+    ] {
+        if word(in t, inout pos)? != status {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout pos)?;
+        let (x, y) = block(in t, inout pos)?;
+        if y -% x != SECTORS *% SECTOR_BYTES || (b -% a) % SEGMENT != 0 || a == b {
+            return Option::Some(false);
+        }
+        // Both successful requests contain one segment. All failed requests
+        // must leave every byte intact, including multi-segment failures.
+        let mut first: u64 = 0;
+        let mut end: u64 = 0;
+        if status == OK {
+            let sector = read_u64_le(in t[a..b], 0)?;
+            let count = widen_u64(read_u32_le(in t[a..b], COUNT)?);
+            if b -% a != SEGMENT || count == 0 || sector >= SECTORS || count > SECTORS -% sector {
+                return Option::Some(false);
+            }
+            first = sector *% SECTOR_BYTES;
+            end = first +% count *% SECTOR_BYTES;
+        }
+        for i in 0..(y -% x) {
+            let expected: u8 = if i >= first && i < end { 0 } else { FILLED };
+            if t.try_get(x +% i)? != expected {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn disk(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == SPAN {
+        return span(in t, inout pos);
+    }
+    if name == DISCARD {
+        return discard(in t, inout pos);
+    }
+    Option::None
+}

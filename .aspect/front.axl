@@ -1,0 +1,199 @@
+"""Exercise the Wasm front-end through its CLI, including both streams and all recorded artifacts."""
+
+load("./lib/front-build.axl", "check_front_docs", "check_front_libraries", "check_front_verified", "check_front_wasm")
+load("./lib/front-call-modes.axl", "check_call_modes", "without_markers")
+load("./lib/front-components.axl", "build_front_cli", "check_front_components", "check_front_wide")
+load("./lib/front-corpus.axl", "front_declined", "missing_root")
+load("./lib/front-facts.axl", "check_front_facts", "check_front_top")
+load("./lib/front-forge.axl", "check_front_forge")
+load("./lib/front-generators.axl", "check_front_generators")
+load("./lib/front-judge.axl", "front_judge")
+load("./lib/front-lint.axl", "check_typed_lint")
+load("./lib/front-routes.axl", "check_front_routes")
+load("./lib/front-run.axl", "check_forge_count", "check_front_cases", "finish_front", "front_compare", "front_run")
+load("./lib/gate-answers.axl", "INLINE", "RECORD_ENV", "escape", "open_answers")
+load("./lib/gate-streams.axl", "build_driver")
+load("./lib/process.axl", "root_path", "scratch_dir")
+load("./lib/stage2-cli.axl", "stage2_cli")
+load("./wasm-probes.axl", "probe_compiler")
+
+_PREBUILT_CLI = "VESPER_STAGE2_PREBUILT_CLI"
+_FRONT_RESET = "front_reset=ok"
+_STAGE_SUFFIX = ".stage"
+_ONLY = "VESPER_CLI_FRONT_ONLY"
+_GENERATORS = "generators"
+_ROUTES = "routes"
+_COMPONENTS = "components"
+_LINT_CLI = "VESPER_STAGE2_LINT_CLI"
+_HELPERS = {
+    "libraries": check_front_libraries,
+    "wasm": check_front_wasm,
+    "verified": check_front_verified,
+    "modes": check_call_modes,
+    "forge": check_front_forge,
+    "docs": check_front_docs,
+    "facts": check_front_facts,
+    "top": check_front_top,
+}
+
+def _pass(ctx, run, repeat):
+    folder = run.work + ("/repeat" if repeat else "/first")
+    judge = front_judge(ctx, run, folder, repeat)
+    if run.only:
+        if run.only == _GENERATORS:
+            check_front_generators(ctx, judge)
+        elif run.only == _COMPONENTS:
+            check_front_components(ctx, judge)
+        elif run.only == _ROUTES:
+            check_front_routes(ctx, judge)
+        elif run.only in _HELPERS:
+            _HELPERS[run.only](ctx, judge)
+        else:
+            check_front_cases(ctx, run, folder)
+        return
+    if judge.checking:
+        check_front_generators(ctx, judge)
+        check_front_routes(ctx, judge)
+        check_front_components(ctx, judge)
+    forge = 0
+    for name, helper in _HELPERS.items():
+        count = helper(ctx, judge)
+        if name == "forge":
+            forge += count
+    forge += check_front_cases(ctx, run, folder, repeat)
+    if judge.checking:
+        check_forge_count(forge)
+
+def _reset(ctx, path):
+    if path:
+        log = ctx.std.fs.try_read_to_string(path + _STAGE_SUFFIX)
+        if log != None and _FRONT_RESET not in log:
+            fail("Missing front-end heap reset in " + path + _STAGE_SUFFIX)
+
+def _missing_repeat(families):
+    for family in families:
+        for case in family.rows:
+            if case not in family.seen:
+                return "Reference did not repeat %s in %s" % (case, family.path)
+    return ""
+
+def _test(ctx):
+    params = ctx.args.tool_args
+    if len(params) > 1:
+        fail("Expected at most one standalone CLI component")
+    root = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "cli-front-")
+    build_driver(ctx, root, work)
+    cli = None
+    if not ctx.std.env.var(RECORD_ENV):
+        _reset(ctx, root_path(root, params[0]) if params else ctx.std.env.var(_PREBUILT_CLI))
+        cli = stage2_cli(ctx, work, params[0] if params else None)
+    run = front_run(ctx, root, work, cli, only = ctx.std.env.var(_ONLY) or "")
+    _pass(ctx, run, False)
+    if run.reference:
+        for family in run.families.values():
+            family.seen.clear()
+        _pass(ctx, run, True)
+        missing = _missing_repeat(run.families.values())
+        if missing:
+            fail(missing)
+    finish_front(ctx, run)
+    return 0
+
+def _controls(ctx):
+    folder = scratch_dir(ctx, "missing-cli-corpus-root-")
+    if missing_root(ctx, folder) or not missing_root(ctx, folder + "/absent"):
+        fail("The front-end corpus requires every fixture root")
+    family = open_answers(ctx, folder + "/repeat.answers", provenance = "reference test")
+    key = "check source.ves"
+    row = (0, "=ok", "=")
+    if front_compare(family, key, row, False):
+        fail("Reference recording rejected the initial answer")
+    family.seen.clear()
+    if not _missing_repeat([family]):
+        fail("A missing second observation must reject recording")
+    if not front_compare(family, key, (0, "=changed", "="), True):
+        fail("A different second observation must reject recording")
+    if front_compare(family, key, row, True) or _missing_repeat([family]):
+        fail("Matching reference observations must be accepted")
+    for command, text in [
+        ("check", "not yet in the Rust-free vesper (#2922)"),
+        ("check", "this command's backend is not yet in the Rust-free vesper (#2922)"),
+        ("lint", "lint: not yet in the Rust-free vesper (#2831)"),
+        ("lint", "`vesper lint` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)"),
+    ]:
+        message = INLINE + escape("vesper: " + text + "\n")
+        if not front_declined((1, INLINE, message), [command]):
+            fail("Missed an exact refusal: " + text)
+        if front_declined((0, INLINE, message), [command]) or front_declined((1, "=output", message), [command]):
+            fail("Refusals require exit 1 and empty stdout")
+    for diagnostic in [
+        "[E0002] Error: expected identifier\n 1 │ fn broken( { // this operation is not available in legacy mode\nvesper: 1 syntax error(s)\n",
+        "vesper: not yet in the Rust-free vesper (#2922).ves: No such file or directory\n",
+    ]:
+        if front_declined((1, INLINE, INLINE + escape(diagnostic)), ["check"]):
+            fail("Incorrectly treated a source diagnostic as a handoff")
+    source = "fn f(inout x: X) { g(inout x.a, sink y, inout f()); }"
+    if without_markers(source) != "fn f(inout x: X) { g(x.a, y, inout f()); }":
+        fail("Call-mode inputs must retain formal parameters and complex expressions")
+    return 0
+
+test_front_controls = task(
+    kind = "gate-front",
+    group = ["ci", "tests"],
+    summary = "Check corpus discovery and precise front-end handoffs",
+    implementation = _controls,
+)
+
+test_front = task(
+    kind = "test-front",
+    group = ["acceptance"],
+    summary = "Replay the front-end corpus against the recorded CLI answers",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Standalone Stage 2 CLI component")},
+)
+
+def _typed_lint(ctx):
+    params = ctx.args.tool_args
+    if len(params) > 1:
+        fail("Expected at most one standalone CLI component")
+    work = scratch_dir(ctx, "front-lint-")
+    cli = stage2_cli(ctx, work, params[0] if params else None, prebuilt_env = _LINT_CLI)
+    check_typed_lint(ctx, ctx.std.env.current_dir(), work, cli)
+    return 0
+
+test_front_lint = task(
+    kind = "test-front-lint",
+    group = ["acceptance"],
+    summary = "Check typed package lint, catalog fallbacks, and graph diagnostic detail",
+    implementation = _typed_lint,
+    args = {"tool_args": args.trailing_var_args(description = "Standalone Stage 2 CLI component")},
+)
+
+def _wide(ctx):
+    params = ctx.args.tool_args
+    if len(params) > 1:
+        fail("Expected at most one Stage A compiler")
+    root = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "wide-targets-")
+    runtime, stage = probe_compiler(ctx, root, work, root_path(root, params[0]) if params else "")
+    build_driver(ctx, root, work)
+    wide = front_judge(ctx, struct(root = root, work = work, cli = [runtime], reference = ""), work + "/wide-targets")
+    check_front_wide(ctx, wide, stage)
+    component = build_front_cli(ctx, wide, stage)
+    _reset(ctx, component)
+    cli = stage2_cli(ctx, work, "", raw = component)
+    run = front_run(ctx, root, work, cli, only = "wasm")
+    judge = front_judge(ctx, run, work + "/targets")
+    check_front_components(ctx, judge)
+    check_front_wasm(ctx, judge)
+    finish_front(ctx, run)
+    return 0
+
+test_front_wide = task(
+    kind = "test-front-wide",
+    group = ["acceptance"],
+    summary = "Exercise wide compiler output, both WASI previews and all CLI component builds",
+    implementation = _wide,
+    args = {"tool_args": args.trailing_var_args(description = "Stage A compiler component")},
+)

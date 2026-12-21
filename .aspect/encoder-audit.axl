@@ -1,0 +1,76 @@
+"""Compare native encoders and bootstrap decisions with independent evidence."""
+
+load("./lib/anvil-observations.axl", "run_observations")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_DOUBLE = "--double-build"
+_DOUBLE_ARGS = 2
+_USAGE = "usage: aspect ci test-encoder-audit [-- --double-build RUST_COMPILER_FINAL_CHECKOUT]"
+_REFERENCE = "BootstrapDdc/Reference.lean"
+_LEAN = "VESPER_LEAN"
+
+def _reference(ctx, root, work):
+    # The model and corpus checks always run. The interpreter and C emitter
+    # need the Lean toolchain supplied by the Linux acceptance action.
+    tool = ctx.std.env.var(_LEAN) or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip()
+    if not tool:
+        ctx.std.io.stderr.write("Set VESPER_LEAN to exercise the Path B reference evaluator.\n")
+        return {}
+    lean = root_path(root, tool) if "/" in tool else ctx.std.process.which(tool)
+    if not lean:
+        fail("Cannot find " + tool)
+    env = {_LEAN: lean}
+    gcc = ctx.std.process.which("gcc")
+    if ctx.std.env.os() != "linux" or not gcc or "clang" in capture(ctx, gcc, ["--version"], root):
+        return env
+    prefix = capture(ctx, lean, ["--print-prefix"], root).strip()
+    library = prefix + "/lib/lean"
+    check(ctx, lean, ["-c", work + "/reference.c", _REFERENCE], root + "/lean")
+    check(ctx, gcc, ["-O2", "-I" + prefix + "/include", "-c", "reference.c", "-o", "reference.o"], work)
+    check(ctx, gcc, ["reference.o", "-L" + library, "-lleanshared", "-Wl,-rpath," + library, "-o", "reference"], work)
+    env["ANVIL_ARTIFACT_reference"] = work + "/reference"
+    return env
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    args = ctx.args.tool_args
+    if args and (len(args) != _DOUBLE_ARGS or args[0] != _DOUBLE):
+        fail(_USAGE)
+    run_observations(ctx, root, "tests/integration/native-encoder", {
+        "encoder": "//crates/vesper-native-encoder-tests:example/encoder-observe",
+    })
+    run_observations(ctx, root, "tests/integration/fiber-abi", {
+        "fiber": "//crates/vesper-fiber-abi:example/fiber-observe",
+    })
+    work = scratch_dir(ctx, "anvil-bootstrap-")
+    env = _reference(ctx, root, work)
+    # The bootstrap profile in this suite requires all eight DDC theorem
+    # reports and disallows Classical.choice. Use the same pinned Lean as
+    # the independent reference evaluator.
+    run_observations(ctx, root, "tests/cli/lean-models", {}, env)
+    if args:
+        # Only the rust-compiler-final checkout contains the Rust Stage 0
+        # compiler. Check its lock through the current production CLI.
+        lock = work + "/stage0_seed.lock"
+        checkout = root_path(root, args[1])
+        build = {
+            "OUT": lock,
+            "WORK": work + "/seed",
+        }
+        if _LEAN in env:
+            build[_LEAN] = env[_LEAN]
+        check(ctx, ctx.std.env.current_exe(), ["bootstrap", "run"], checkout, build)
+        env["VESPER_REPRODUCED_SEED"] = lock
+    run_observations(ctx, root, "tests/integration/bootstrap-audit", {
+        "auditor": "//crates/vesper-codegen-verified:example/auditor-observe",
+        "bootstrap": "//crates/vesper-codegen-verified:bin/vesper-bootstrap",
+    }, env)
+    return 0
+
+test_encoder_audit = task(
+    kind = "test-encoder-audit",
+    group = ["ci"],
+    summary = "Exercise machine encoders, unwind metadata and the bootstrap auditor through Anvil",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Optional --double-build with a rust-compiler-final checkout for Stage 0 reproducibility")},
+)

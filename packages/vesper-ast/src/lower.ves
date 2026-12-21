@@ -1958,8 +1958,15 @@ fn ghost_field_ahead(in l: L, offset: u64) -> bool {
 // `Parser::attr_paren_args`: a balanced `(...)` after `@test` or
 // `@test_case` or `@case`.
 fn attr_paren_args(inout l: L) {
+    let _ = test_settings(inout l);
+}
+
+const ZERO_ALLOC_SETTING: Str = "zero_alloc";
+
+fn test_settings(inout l: L) -> Option[bool] {
     expect(inout l, k_l_paren());
     let mut depth: u64 = 1;
+    let mut zero_alloc: Option[bool] = Option::None;
     loop {
         if depth == 0 || at(in l, k_eof()) || l.p.halted {
             break;
@@ -1968,9 +1975,16 @@ fn attr_paren_args(inout l: L) {
             depth = inc(depth);
         } else if at(in l, k_r_paren()) {
             depth = depth -% 1;
+        } else if depth == 1
+            && at_text(in l, 0, in ZERO_ALLOC_SETTING)
+            && nth(in l, 1) == k_eq()
+            && (nth(in l, 2) == k_true() || nth(in l, 2) == k_false())
+        {
+            zero_alloc = Option::Some(nth(in l, 2) == k_true());
         }
         bump(inout l);
     }
+    zero_alloc
 }
 
 // A trusted axiom's attribute (§4.5). Builds erase pinned axioms before
@@ -2014,16 +2028,21 @@ fn lint_attr(inout l: L) -> bool {
 }
 
 // `Parser::test_attr`.
-fn consume_test_attr(inout l: L) -> bool {
+fn consume_test_attr(inout l: L, inout zero_alloc: bool) -> bool {
     if at(in l, k_at())
         && (at_word(in l, 1, w_test())
             || at_word(in l, 1, w_test_case())
             || at_word(in l, 1, w_case()))
     {
+        let test = at_word(in l, 1, w_test());
         bump(inout l);
         bump(inout l);
         if at(in l, k_l_paren()) {
-            attr_paren_args(inout l);
+            if let Option::Some(setting) = test_settings(inout l) {
+                if test {
+                    zero_alloc = setting;
+                }
+            }
         }
         true
     } else {
@@ -2317,6 +2336,7 @@ fn declaration(inout l: L) -> u32 {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut zero_alloc = false;
     let mut realtime = false;
     let mut exported = false;
     let mut inspect = false;
@@ -2346,7 +2366,7 @@ fn declaration(inout l: L) -> u32 {
         if lint_attr(inout l) {
             continue;
         }
-        if consume_test_attr(inout l) {
+        if consume_test_attr(inout l, inout zero_alloc) {
             has_test_attr = true;
             continue;
         }
@@ -2580,6 +2600,9 @@ fn declaration(inout l: L) -> u32 {
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
         let f = function(inout l, false, fip);
+        if zero_alloc {
+            l.ast.zero_alloc.push(f);
+        }
         if realtime {
             realtime_callback(inout l, f, start);
         } else if public || fip || has_test_attr || inspect {
@@ -3041,6 +3064,9 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     } else {
         result
     };
+    let empty_row = at(in l, k_eff())
+        && nth(in l, 1) == k_l_bracket()
+        && nth(in l, 2) == k_r_bracket();
     let declared = effects(inout l);
     let effs = region_parameters_into_row(inout l, declared);
     if at_word(in l, 0, w_where()) {
@@ -3101,6 +3127,9 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         start: n32(start),
         end: n32(end),
     });
+    if empty_row && !op {
+        l.ast.empty_rows.push(f.raw());
+    }
     f.raw()
 }
 
@@ -8585,7 +8614,7 @@ test {
         false
     }
 
-    // Mirror the prediction witnesses in vesper-syntax/src/ll2_grammar.rs.
+    // Mirror the prediction witnesses in tests/integration/grammar/data/brackets.tsv.
     fn test_bracket_predictions() -> bool {
         call_shape(in "fn test_case() { f[k](x); }", EX_INDEX, 0)
             && call_shape(in "fn test_case() { f[eff](x); }", EX_INDEX, 0)

@@ -1,0 +1,204 @@
+// Encode the two raw command streams in the recorded-answer format. The
+// outer driver compares the returned fields with the row for this invocation.
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fmt::{write_hex_u64, write_u64};
+use @vesper-std/fs::{IoError, read, write, write_stdout};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/process::monotonic_nanos;
+
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+
+const DIRECTORY_ARG: u64 = 1;
+const PORTABLE: Str = "--portable";
+const DIRECT: Str = "--answer";
+const MEASURE: Str = "--measure";
+const UI_ENV: Str = "VESPER_BUILD_UI";
+const SIMPLE_UI: Str = "simple";
+const COMMAND_ARG: u64 = 2;
+const FIRST_ARG: u64 = 3;
+const COMMAND_TIMEOUT_MS: u64 = 600000;
+const STREAM_MAX: u64 = 64 * 1024 * 1024;
+const CAPTURE_FAILED: u64 = 125;
+const STDOUT: Str = "stdout";
+const STDERR: Str = "stderr";
+const INLINE_MAX: u64 = 1024;
+const TAB: u8 = 9;
+const LF: u8 = 10;
+const CR: u8 = 13;
+const BACKSLASH: u8 = 92;
+const FIRST_PRINTABLE: u8 = 32;
+const DELETE: u8 = 127;
+const UTF8_C1_LEAD: u8 = 194;
+const C1_FIRST: u8 = 128;
+const C1_LAST: u8 = 159;
+const HEX_DIGITS: u64 = 2;
+const INLINE: Str = "=";
+const PREFIX: Str = "blake3:";
+const SEPARATOR: Str = ":";
+
+fn inline_text(in data: Slice[u8], inout encoded: ChunkSeq[u8]) {
+    encoded.extend(in INLINE.as_bytes());
+    let mut i = 0;
+    loop {
+        if i >= data.len() {
+            break;
+        }
+        let b = data.try_get(i).unwrap_or(0);
+        i = i +% 1;
+        let next = data.try_get(i).unwrap_or(0);
+        let c1 = b == UTF8_C1_LEAD && next >= C1_FIRST && next <= C1_LAST;
+        if b == BACKSLASH {
+            encoded.extend(in "\\\\".as_bytes());
+        } else if b == TAB {
+            encoded.extend(in "\\t".as_bytes());
+        } else if b == LF {
+            encoded.extend(in "\\n".as_bytes());
+        } else if b == CR {
+            encoded.extend(in "\\r".as_bytes());
+        } else if b < FIRST_PRINTABLE || b == DELETE || c1 {
+            let code = if c1 { next } else { b };
+            encoded.extend(in "\\x".as_bytes());
+            write_hex_u64(inout encoded, widen_u64(code), HEX_DIGITS);
+            if c1 {
+                i = i +% 1;
+            }
+        } else {
+            encoded.push(b);
+        }
+    }
+}
+
+fn stream(in data: Slice[u8], inout encoded: ChunkSeq[u8]) {
+    if data.len() <= INLINE_MAX {
+        match String::from_utf8(in data) {
+            Option::Some(_) => {
+                inline_text(in data, inout encoded);
+                return;
+            },
+            Option::None => (),
+        }
+    }
+    let mut hex = String::new();
+    let digest = blake3(in data);
+    digest_hex(digest, inout hex);
+    let text = hex.as_str();
+    encoded.extend(in PREFIX.as_bytes());
+    encoded.extend(in text.as_bytes());
+    encoded.extend(in SEPARATOR.as_bytes());
+    write_u64(inout encoded, data.len());
+}
+
+fn encode_streams(in stdout: Slice[u8], in stderr: Slice[u8])
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let mut encoded = ChunkSeq::new[u8]();
+    stream(in stdout, inout encoded);
+    encoded.push(TAB);
+    stream(in stderr, inout encoded);
+    write_stdout(in encoded.as_slice());
+}
+
+fn encode() eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let stdout = read(in STDOUT);
+    let stderr = read(in STDERR);
+    encode_streams(in stdout.as_slice(), in stderr.as_slice());
+}
+
+// One child per invocation. Keeping the process handles here also bounds
+// the number of open files when the corpus has thousands of cases.
+fn capture() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let (direct, measure) = match arg(DIRECTORY_ARG) {
+        Option::Some(mode) => {
+            if mode.as_str() == PORTABLE {
+                let stdout = match self::portable::portable(sink read(in STDOUT), COMMAND_ARG) {
+                    Option::Some(data) => data,
+                    Option::None => return CAPTURE_FAILED,
+                };
+                let stderr = match self::portable::portable(sink read(in STDERR), COMMAND_ARG) {
+                    Option::Some(data) => data,
+                    Option::None => return CAPTURE_FAILED,
+                };
+                encode_streams(in stdout.as_slice(), in stderr.as_slice());
+                return 0u64;
+            }
+            (mode.as_str() == DIRECT, mode.as_str() == MEASURE)
+        },
+        Option::None => return CAPTURE_FAILED,
+    };
+    let offset = if direct || measure { 1u64 } else { 0u64 };
+    let directory = match arg(DIRECTORY_ARG +% offset) {
+        Option::Some(path) => path,
+        Option::None => return CAPTURE_FAILED,
+    };
+    let command = match arg(COMMAND_ARG +% offset) {
+        Option::Some(path) => path,
+        Option::None => return CAPTURE_FAILED,
+    };
+    let limits = Limits { timeout_ms: COMMAND_TIMEOUT_MS, capture_bytes_per_stream: STREAM_MAX };
+    let mut spec = match prepare(in command.as_str(), in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return CAPTURE_FAILED,
+    };
+    if set_env(inout spec, in UI_ENV, in SIMPLE_UI) != Result::Ok(()) {
+        discard(sink spec);
+        return CAPTURE_FAILED;
+    }
+    for i in (FIRST_ARG +% offset)..arg_count() {
+        let value = match arg(i) {
+            Option::Some(value) => value,
+            Option::None => {
+                discard(sink spec);
+                return CAPTURE_FAILED;
+            },
+        };
+        if add_arg(inout spec, in value.as_str()) != Result::Ok(()) {
+            discard(sink spec);
+            return CAPTURE_FAILED;
+        }
+    }
+    let start = if measure {
+        monotonic_nanos().unwrap_or(0)
+    } else {
+        0u64
+    };
+    let result = match run(sink spec) {
+        Result::Ok(result) => result,
+        Result::Err(_) => return CAPTURE_FAILED,
+    };
+    let status = match result.completion {
+        Completion::Exited(status) => status,
+        _ => return CAPTURE_FAILED,
+    };
+    if result.truncated || !status.exited {
+        return CAPTURE_FAILED;
+    }
+    if measure {
+        let finish = monotonic_nanos().unwrap_or(0);
+        if start == 0 || finish <= start {
+            return CAPTURE_FAILED;
+        }
+        let mut duration = ChunkSeq::new[u8]();
+        write_u64(inout duration, finish -% start);
+        write_stdout(in duration.as_slice());
+    } else if direct {
+        encode_streams(in result.stdout_bytes.as_slice(), in result.stderr_bytes.as_slice());
+    } else {
+        write(in STDOUT, in result.stdout_bytes.as_slice());
+        write(in STDERR, in result.stderr_bytes.as_slice());
+    }
+    wrapping_u64(status.code)
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let code = handle Fail[IoError] in {
+        if arg_count() > 1 {
+            capture()
+        } else {
+            encode();
+            0u64
+        }
+    } with {
+        return result => result,
+        raise(_, _) => CAPTURE_FAILED,
+    };
+    code
+}

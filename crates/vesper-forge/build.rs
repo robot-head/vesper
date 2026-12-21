@@ -10,7 +10,7 @@ fn main() {
     {
         let port = vesper_port_harness::Port::new("forge", "vesper").binding("port/binding.rs");
         // One divergent edit per ported area, one area at a time
-        // (`VESPER_FORGE_DIVERGE=parse`) or all of them; port/test-port.sh
+        // (`VESPER_FORGE_DIVERGE=parse`) or all of them; `aspect crate forge test-port`
         // asserts that the tests catch each one.
         #[cfg(feature = "vesper-port-divergent")]
         let port = {
@@ -26,13 +26,13 @@ fn main() {
 }
 
 /// The divergence checks, one per ported area (mirrored in BUILD.bazel and
-/// asserted by port/test-port.sh).
+/// asserted by `aspect crate forge test-port`).
 #[cfg(feature = "vesper-port-divergent")]
 const EDITS: &[(&str, &str, &str)] = &[
     // delimiters: a closing bracket may close any opening delimiter.
     (
         "delimiters",
-        "            if wrapping_add(top, Tk::Close) != k {",
+        "            if (top +% Tk::Close) != k {",
         "            if top == 0 {",
     ),
     // parse: `with` is no longer reserved, so it can name a binder.
@@ -45,7 +45,7 @@ const EDITS: &[(&str, &str, &str)] = &[
     // caller's `let` captures macro-generated references.
     (
         "resolve",
-        "            if rank <= sq(in ctx, wrapping_add(wrapping_mul(j, Ctx::Words), Ctx::Rank)) {",
+        "            if rank <= sq(in ctx, (j *% Ctx::Words) +% Ctx::Rank) {",
         "            if rank <= 18446744073709551615 {",
     ),
     // registry: package-private definitions are visible to dependents.

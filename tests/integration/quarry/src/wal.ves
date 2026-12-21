@@ -1,0 +1,273 @@
+// Exercise the log API with both valid and deliberately malformed data,
+// including headers at the edge of the sequence and base-LSN range.
+use @vesper-std/bytes::{push_u16_le, push_u32_le, push_u64_le};
+use @vesper-std/fmt::append_radix;
+use self::ops::{MAX_BYTE, PAGE_BYTES, number, pick, tagged};
+
+pub const WAL_CASES: u64 = 120;
+const STEPS: u64 = 60;
+const OPTIONS: u64 = 40;
+const MAX_SMALL_IMAGE: u64 = 90;
+const MAX_ID: u64 = 6;
+const MAX_SLOT: u64 = 70000;
+const MAX_OFFSET: u64 = 700;
+const MAX_WRITE: u64 = 40;
+const MAX_LENGTH: u64 = 900;
+const OVERSIZE: u64 = 16400;
+const MAX_WORD: u64 = 18446744073709551615;
+const NEAR_END: u64 = 18446744073709551614;
+const HUGE_LOG: u64 = 1099511627776;
+const SCAN_LIMIT: u64 = 100000;
+const PATTERN_STRIDE: u64 = 31;
+const HEX: u64 = 16;
+const HEX_DIGITS: u64 = 2;
+const PAGE: u8 = 1;
+const INSERT: u8 = 2;
+const UPDATE: u8 = 3;
+const COMPENSATION: u8 = 4;
+const COMMIT: u8 = 5;
+const END: u8 = 6;
+const RESERVE: Str = "reserve";
+const CREATE: Str = "create";
+const HEADER: Str = "header";
+const SCAN: Str = "scan";
+
+fn limit(inout state: u64) -> u64 {
+    match pick(inout state, 0, 3) {
+        0 => 600,
+        1 => 4000,
+        2 => SCAN_LIMIT,
+        _ => HUGE_LOG,
+    }
+}
+
+fn image_len(inout state: u64) -> u64 {
+    match pick(inout state, 0, 9) {
+        0 => PAGE_BYTES,
+        1 => 0,
+        _ => pick(inout state, 1, MAX_SMALL_IMAGE),
+    }
+}
+
+fn record(inout line: String, inout state: u64) {
+    let txn = pick(inout state, 0, MAX_ID);
+    let prev = pick(inout state, 0, MAX_ID);
+    let page = pick(inout state, 0, MAX_ID);
+    let slot = if pick(inout state, 0, 9) == 0 {
+        pick(inout state, 0, MAX_SLOT)
+    } else {
+        pick(inout state, 0, 9)
+    };
+    let seed = pick(inout state, 0, MAX_BYTE);
+    let tag = wrapping_u8(pick(inout state, 1, 6));
+    if tag == PAGE {
+        tagged(inout line, in "pageimage", page);
+        number(inout line, seed);
+        if pick(inout state, 0, 3) == 0 {
+            number(inout line, pick(inout state, 1, MAX_SMALL_IMAGE));
+        } else {
+            number(inout line, PAGE_BYTES);
+        }
+        return;
+    }
+    if tag == COMMIT || tag == END {
+        if tag == COMMIT {
+            tagged(inout line, in "commit", txn);
+        } else {
+            tagged(inout line, in "end", txn);
+        }
+        number(inout line, prev);
+        return;
+    }
+    let op = if tag == INSERT {
+        "insert"
+    } else if tag == UPDATE {
+        "update"
+    } else {
+        "comp"
+    };
+    tagged(inout line, in op, txn);
+    number(inout line, prev);
+    number(inout line, page);
+    number(inout line, slot);
+    number(inout line, seed);
+    if tag == INSERT {
+        let large = pick(inout state, 0, 19) == 0;
+        number(
+            inout line,
+            if large {
+                OVERSIZE *% 2
+            } else {
+                image_len(inout state)
+            },
+        );
+    } else if tag == UPDATE {
+        let large = pick(inout state, 0, 19) == 0;
+        number(
+            inout line,
+            if large {
+                OVERSIZE
+            } else {
+                image_len(inout state)
+            },
+        );
+        number(inout line, seed +% 1);
+        number(
+            inout line,
+            if large {
+                OVERSIZE
+            } else {
+                image_len(inout state)
+            },
+        );
+    } else {
+        number(inout line, image_len(inout state));
+        number(inout line, pick(inout state, 0, MAX_ID));
+    }
+}
+
+fn image(inout bytes: ChunkSeq[u8], len: u64, seed: u64) {
+    push_u32_le(inout bytes, wrapping_u32(len));
+    for i in 0..len {
+        bytes.push(wrapping_u8(seed +% PATTERN_STRIDE *% i));
+    }
+}
+
+fn raw(inout state: u64) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let tag = wrapping_u8(pick(inout state, 1, 6));
+    bytes.push(tag);
+    if tag == PAGE {
+        push_u64_le(inout bytes, pick(inout state, 0, MAX_ID));
+        let size = if pick(inout state, 0, 1) == 0 {
+            PAGE_BYTES
+        } else {
+            7
+        };
+        image(inout bytes, size, 3);
+    } else if tag == INSERT {
+        push_u64_le(inout bytes, 1);
+        push_u64_le(inout bytes, 0);
+        push_u64_le(inout bytes, 2);
+        push_u16_le(inout bytes, 3);
+        image(inout bytes, pick(inout state, 0, MAX_SMALL_IMAGE), 9);
+    } else if tag == UPDATE {
+        push_u64_le(inout bytes, 1);
+        push_u64_le(inout bytes, 2);
+        push_u64_le(inout bytes, 3);
+        push_u16_le(inout bytes, 4);
+        image(inout bytes, pick(inout state, 0, MAX_SMALL_IMAGE), 1);
+        image(inout bytes, pick(inout state, 0, MAX_SMALL_IMAGE), 2);
+    } else if tag == COMPENSATION {
+        push_u64_le(inout bytes, 5);
+        push_u64_le(inout bytes, 4);
+        push_u64_le(inout bytes, 3);
+        push_u64_le(inout bytes, 1);
+        push_u16_le(inout bytes, 2);
+        image(inout bytes, pick(inout state, 0, MAX_SMALL_IMAGE), 4);
+    } else if tag == COMMIT {
+        push_u64_le(inout bytes, 8);
+        push_u64_le(inout bytes, 7);
+    } else {
+        push_u64_le(inout bytes, 9);
+        push_u64_le(inout bytes, 8);
+    }
+    bytes
+}
+
+fn decode(inout line: String, inout state: u64) {
+    let bytes = raw(inout state);
+    let mode = pick(inout state, 0, 5);
+    let mut len = bytes.len();
+    let mut at = len;
+    let mut value = 0;
+    if mode == 0 {
+        len = pick(inout state, 0, len);
+    } else if mode == 1 {
+        len = len +% 1;
+        value = pick(inout state, 0, MAX_BYTE);
+    } else if mode == 2 {
+        at = pick(inout state, 0, len -% 1);
+        value = pick(inout state, 0, MAX_BYTE);
+    } else if mode == 3 {
+        at = 0;
+        value = pick(inout state, 0, 9);
+    }
+    line.push_str(in "decode ");
+    if len == 0 {
+        line.push_str(in "00");
+    }
+    for i in 0..len {
+        let b = if i == at {
+            value
+        } else {
+            widen_u64(bytes.try_get(i).unwrap_or(0))
+        };
+        append_radix(inout line, b, HEX, HEX_DIGITS);
+    }
+}
+
+fn step(inout line: String, inout state: u64, index: u64) {
+    let size = limit(inout state);
+    let op = pick(inout state, 0, OPTIONS -% 1);
+    if op <= 17 {
+        record(inout line, inout state);
+    } else if op <= 21 {
+        line.push_str(in "flush");
+    } else if op == 22 {
+        tagged(inout line, in "flushto", pick(inout state, 0, index +% 2));
+    } else if op <= 24 {
+        line.push_str(in "truncate");
+    } else if op == 25 {
+        tagged(inout line, in RESERVE, pick(inout state, 0, 300));
+        number(inout line, pick(inout state, 0, 300));
+    } else if op == 26 {
+        tagged(inout line, in "release", pick(inout state, 0, 400));
+    } else if op <= 29 {
+        tagged(inout line, in SCAN, size);
+    } else if op == 30 {
+        tagged(inout line, in "resume", size);
+    } else if op == 31 {
+        tagged(inout line, in "write", pick(inout state, 0, MAX_OFFSET));
+        number(inout line, pick(inout state, 0, MAX_WRITE));
+        number(inout line, pick(inout state, 0, MAX_BYTE));
+    } else if op == 32 {
+        tagged(inout line, in "setlen", pick(inout state, 0, MAX_LENGTH));
+    } else if op == 33 {
+        tagged(inout line, in CREATE, size);
+    } else if op == 34 {
+        decode(inout line, inout state);
+    } else if op <= 38 {
+        tagged(inout line, in HEADER, pick(inout state, 0, 1));
+        if op == 35 {
+            number(inout line, pick(inout state, 0, 9));
+            number(inout line, pick(inout state, 0, 9));
+        } else if op == 36 {
+            number(inout line, NEAR_END);
+            number(inout line, NEAR_END +% pick(inout state, 0, 1));
+        } else if op == 37 {
+            number(inout line, MAX_WORD);
+            number(inout line, pick(inout state, 1, 3));
+        } else {
+            number(inout line, pick(inout state, 1, 3));
+            number(inout line, NEAR_END);
+        }
+    } else {
+        tagged(inout line, in RESERVE, MAX_WORD -% pick(inout state, 0, 3));
+        number(inout line, pick(inout state, 0, 5));
+    }
+}
+
+pub fn wal(initial: u64) -> String {
+    let mut commands = String::new();
+    let mut state = initial;
+    tagged(inout commands, in CREATE, limit(inout state));
+    for index in 0..STEPS {
+        commands.push_str(in "\n");
+        step(inout commands, inout state, index);
+    }
+    commands.push_str(in "\nflush\n");
+    tagged(inout commands, in SCAN, SCAN_LIMIT);
+    commands.push_str(in "\n");
+    commands
+}

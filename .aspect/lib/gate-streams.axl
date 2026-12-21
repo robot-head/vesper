@@ -1,0 +1,88 @@
+"""Capture a CLI invocation and encode its raw streams for answer-file comparisons."""
+
+load("./bazel_exec.axl", "VESPER", "executable")
+load("./binary-fixture.axl", "write_bytes")
+load("./gate-answers.axl", "DIGEST", "INLINE", "escape", "stream_field")
+load("./process.axl", "capture", "check", "command")
+
+_CAPTURE_FAILED = 125
+_DRIVER = "tests/gate/engine-stream"
+_INLINE_MAX = 1024
+_CHANGED_INDEX = 7
+_HEX_CHARS = 64
+
+def build_driver(ctx, root, work):
+    """Compile the Vesper Anvil driver and check its encoding boundary."""
+    compiler = ctx.std.env.var("VESPER") or executable(ctx, root, VESPER)
+    check(ctx, compiler, ["build", _DRIVER, "-o", work + "/driver"], root)
+    check_stream_driver(ctx, work)
+
+def check_stream_driver(ctx, work):
+    """Exercise direct capture and byte-preserving normalization before comparing goldens."""
+    folder = work + "/stream-tests"
+    ctx.std.fs.create_dir_all(folder)
+    def encoded(out, err):
+        write_bytes(ctx, folder + "/stdout", out)
+        write_bytes(ctx, folder + "/stderr", err)
+        return capture(ctx, work + "/driver", [], folder).split("\t")
+    data = bytes("a" * (_INLINE_MAX + 1))
+    invalid = bytes([255, 254])
+    different = data[:_CHANGED_INDEX] + bytes("b") + data[_CHANGED_INDEX + 1:]
+    short, limit = encoded(bytes("error: x\n"), data[1:])
+    long, changed = encoded(data, different)
+    binary, repeat = encoded(invalid, data)
+    if short != "=error: x\\n" or limit != INLINE + "a" * _INLINE_MAX:
+        fail("Short UTF-8 streams must be escaped inline")
+    if long != repeat or long == changed or long == limit:
+        fail("Changing one byte or truncating the stream must change the answer")
+    for field, length in [(long, _INLINE_MAX + 1), (changed, _INLINE_MAX + 1), (binary, len(invalid))]:
+        prefix, digest, size = field.split(":")
+        if stream_field(field) != field or prefix + ":" != DIGEST or size != str(length) or len(digest) != _HEX_CHARS:
+            fail("Bad stream digest: " + field)
+
+    driver = work + "/driver"
+    original = '{"elapsed_ns":734,"path":"parent/child"}'
+    transformed = '{"elapsed_ns":0,"path":"$DIR"}'
+    raw = encoded(bytes(original), invalid)
+    normalized = capture(ctx, driver, ["--portable", "parent/child", "$DIR", "parent", "$REPO"], folder).split("\t")
+    if normalized != [INLINE + transformed, binary]:
+        fail("Portable comparison changed binary data, elapsed masking or path precedence")
+    child = spawn_direct(ctx, work, folder, [driver]).wait_with_output()
+    if direct_answer(child) != (0, INLINE + escape("\t".join(raw)), INLINE):
+        fail("Direct capture did not retain the exact two fields")
+    duration = capture(ctx, driver, ["--measure", folder, driver], folder)
+    if int(duration) <= 0:
+        fail("The benchmark driver did not report monotonic elapsed time")
+
+def spawn_driver(ctx, work, folder, cwd, argv):
+    """Use a fresh capture directory per live worker and preserve the child's cwd."""
+    ctx.std.fs.create_dir_all(folder)
+    return command(ctx, work + "/driver", [cwd] + argv, folder).stdout("piped").stderr("piped").spawn()
+
+def driver_answer(ctx, work, folder, status, normalize = None):
+    """Normalize text when requested before encoding bytes, including invalid UTF-8."""
+    if status.code in [None, _CAPTURE_FAILED]:
+        fail("CLI capture failed in " + folder)
+    fs = ctx.std.fs
+    if normalize:
+        path = folder + "/stdout"
+        text = fs.try_read_to_string(path)
+        if text != None and len(bytes(text)) == fs.metadata(path).size:
+            fs.write(path, normalize(text))
+    stdout, stderr = capture(ctx, work + "/driver", [], folder).split("\t")
+    return (status.code, stdout, stderr)
+
+def spawn_direct(ctx, work, cwd, argv):
+    """Encode in the child when neither stream needs postprocessing."""
+    return command(ctx, work + "/driver", ["--answer", cwd] + argv, work).stdout("piped").stderr("piped").spawn()
+
+def direct_answer(result):
+    """Reject capture failures and malformed responses instead of comparing them."""
+    fields = result.stdout.split("\t")
+    # A Wasmtime trap or a capture failure is never a compiler response.
+    if result.status.code not in [0, 1] or result.stderr or len(fields) != 2:
+        fail("CLI capture failed (exit %s): %s" % (result.status.code, result.stderr))
+    stdout, stderr = fields
+    if not stdout or not stderr:
+        fail("Missing encoded stream")
+    return (result.status.code, stdout, stderr)

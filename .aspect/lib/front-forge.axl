@@ -1,0 +1,144 @@
+"""Generate boundary inputs and replay every Forge program with its grant policies."""
+
+load("./binary-fixture.axl", "write_bytes")
+load("./front-judge.axl", "observed", "require_family", "settle", "spawn_front")
+load("./process.axl", "check", "memory_capped_workers", "run_pool")
+
+_INPUTS = "helper-forge-inputs"
+_PROGRAMS = "helper-forge-programs"
+_MIN_INPUTS = 1388
+_MIN_PROGRAMS = 284
+FORGE_ACTIONS = ["check", "expand", "lean", "migrate"]
+_PACKAGE = "@demo/forged"
+_SOURCE = "tests/fixtures/source_macros/keep.ves"
+_PLAIN = "tests/gate/front-forge-inputs.json"
+_POLICIES = "tests/gate/front-forge-policies.json"
+_GRANTS = "tests/gate/front-forge-programs.json"
+_LONG_IDENTIFIER = 300
+_TOO_MANY = 129
+_MAX_POLICY = 65536
+_MAX_SOURCE = 131072
+_LONG_PACKAGE = 256
+_NESTING = 100
+_INVALID_BYTE = bytes([255])
+_BATCH = 64
+_CASE_MIB = 512
+_RESERVE_MIB = 1024
+
+def forge_policy(macro, effects, ceiling):
+    grant = '{"name":"%s","effects":%s}' % (macro, json.encode(effects))
+    return '{"schema":"vesper.forge.policy/1","macro_emits":[%s],"caller_ceiling":%s}' % (grant, json.encode(ceiling))
+
+def _policies(ctx, folder):
+    fs = ctx.std.fs
+    texts = json.decode(fs.read_to_string(_POLICIES))
+    many = json.encode(["e" + str(i) for i in range(_TOO_MANY)])
+    macros = ",".join(['{"name":"m%d","effects":[]}' % i for i in range(_TOO_MANY)])
+    texts.update({
+        "valid": forge_policy("keep", ["Fail"], ["Fail"]),
+        "long_macro": '{"schema":"vesper.forge.policy/1","macro_emits":[{"name":"%s","effects":[]}]}' % ("x" * _LONG_IDENTIFIER),
+        "many_ceiling": '{"schema":"vesper.forge.policy/1","caller_ceiling":%s}' % many,
+        "many_effects": '{"schema":"vesper.forge.policy/1","macro_emits":[{"name":"m","effects":%s}]}' % many,
+        "many_macros": '{"schema":"vesper.forge.policy/1","macro_emits":[%s]}' % macros,
+        "oversized": '{"schema":"vesper.forge.policy/1","caller_ceiling":["%s"]}' % ("x" * _MAX_POLICY),
+    })
+    invalid = folder + "/policy_utf8.json"
+    write_bytes(ctx, invalid, b"{" + _INVALID_BYTE + b"}")
+    paths = [invalid]
+    for name, value in texts.items():
+        path = folder + "/policy_" + name + ".json"
+        fs.write(path, value)
+        paths.append(path)
+    return paths
+
+def forge_inputs(ctx, root, folder):
+    fs = ctx.std.fs
+    fs.create_dir_all(folder)
+    def put(name, text):
+        path = folder + "/" + name + ".ves"
+        fs.write(path, text)
+        return path
+    source = root + "/" + _SOURCE
+    unsupported = put("unsupported", "#[inline]\nfn main() -> i64 { 1 }\n")
+    invalid = folder + "/utf8.ves"
+    write_bytes(ctx, invalid, b"fn " + _INVALID_BYTE)
+    missing = folder + "/missing.ves"
+    link = folder + "/link.ves"
+    if ctx.std.env.os() != "windows":
+        check(ctx, "ln", ["-s", source, link], folder)
+    inputs = [
+        unsupported,
+        put("empty", ""),
+        invalid,
+        put("long_ident", "fn " + "a" * _LONG_IDENTIFIER + "() -> i64 { 1 }\n"),
+        put("limit", " " * _MAX_SOURCE),
+        put("over", " " * (_MAX_SOURCE + 1)),
+        put("sugar", "sugar s: call { rule (s!()) => {1} }\nfn main() -> i64 { 1 }\n"),
+        folder,
+        missing,
+        link,
+        source,
+    ]
+    plain = [put(name, text) for name, text in json.decode(fs.read_to_string(_PLAIN)).items()]
+    policies = _policies(ctx, folder)
+    cases = []
+    for action in FORGE_ACTIONS:
+        cmd = ["forge", action]
+        for path in inputs:
+            cases.append(cmd + [path])
+        for path in plain:
+            cases.append(cmd + [path])
+            cases.append(cmd + [path, "--package", _PACKAGE])
+        for package in ["", _PACKAGE]:
+            for path in [source, unsupported]:
+                cases.append(cmd + [path, "--package", package])
+        cases.append(cmd + [source, "--package", "p" * _LONG_PACKAGE])
+        for policy in policies:
+            for path in [source, unsupported]:
+                cases.append(cmd + [path, "--policy", policy])
+        cases.extend([cmd + [source, "--policy", missing], cmd + [source, "--policy", folder], cmd + [missing, "--policy", missing]])
+    return cases
+
+def forge_programs(ctx, folder):
+    fs = ctx.std.fs
+    fs.create_dir_all(folder)
+    data = json.decode(fs.read_to_string(_GRANTS))
+    nested = "(" * _NESTING + "42" + ",)" * _NESTING
+    data["programs"].append({
+        "name": "tuples_deep_nesting",
+        "source": "macro value()->expr{quote{" + nested + "}} fn target(){value!()}\n",
+        "grants": [],
+    })
+    cases = []
+    for item in data["programs"]:
+        prefix = folder + "/" + item["name"]
+        source = prefix + ".ves"
+        fs.write(source, item["source"])
+        policies = [[]]
+        for key in item["grants"]:
+            grant = data["grants"][key]
+            path = prefix + "." + grant["label"] + ".policy.json"
+            fs.write(path, forge_policy(grant["macro_name"], grant["emits"], grant["ceiling"]))
+            policies.append(["--policy", path])
+        for policy in policies:
+            for action in FORGE_ACTIONS:
+                cases.append(["forge", action, source] + policy)
+    return cases
+
+def _check(ctx, judge, family, cases, minimum):
+    workers = memory_capped_workers(ctx, judge.root, _CASE_MIB, _RESERVE_MIB) if judge.checking else 1
+    def spawn(_index, item, _log):
+        args, folder = item
+        return spawn_front(ctx, judge, judge.root, args, folder)
+    for start in range(0, len(cases), _BATCH):
+        batch = [(args, judge.run.work + "/forge-" + str(i)) for i, args in enumerate(cases[start:start + _BATCH])]
+        results = run_pool(ctx, batch, workers, spawn)
+        for (args, folder), result in zip(batch, results):
+            settle(ctx, judge, family, args, observed(ctx, folder, result))
+        ctx.std.io.stdout.write("%s: %d/%d\n" % (family, start + len(batch), len(cases)))
+    require_family(ctx, judge, family, minimum)
+
+def check_front_forge(ctx, judge):
+    _check(ctx, judge, _INPUTS, forge_inputs(ctx, judge.root, judge.directory + "/forge-inputs"), _MIN_INPUTS)
+    _check(ctx, judge, _PROGRAMS, forge_programs(ctx, judge.directory + "/forge-programs"), _MIN_PROGRAMS)
+    return judge.answered[_INPUTS] + judge.answered[_PROGRAMS]

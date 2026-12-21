@@ -5,9 +5,9 @@
 // Both front ends run this before lowering: Stage 2 over its typecheck's
 // call rows, the checked frontend over core typing's.
 
-use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, Types, default_type};
-use @vesper/check-data::util::{n32, return_vector, take_vector, w};
+use @vesper/check-data::names::{ALLOC_EFFECT, Names};
+use @vesper/check-data::types::{EffNode, TyKind, Types, default_type};
+use @vesper/check-data::util::{n32, return_vector, take_vector, u32_at, w};
 use self::ast::{Ast, Ef, Ex, Hd, X_CALL, X_NAME};
 
 const NONE32: u32 = 4294967295;
@@ -21,6 +21,58 @@ const CALL_ROW_END: u64 = 1;
 const CALL_ROW_VAR_COUNT: u64 = 2;
 // A variable's words: its name, then its type.
 const CALL_VAR_WORDS: u64 = 2;
+
+// Alloc is a checked permission. An operation-bearing effect with that
+// spelling, a label, or a type application still needs runtime dispatch.
+pub fn allocation_marker(in ast: Ast, in names: Names, effect: EffNode) -> bool {
+    if effect.label != 0
+        || effect.n != 0
+        || !names.spells(effect.name, in ALLOC_EFFECT.as_bytes())
+    {
+        return false;
+    }
+    let index = ast.effect_index(effect.name);
+    if index == NONE64 {
+        return true;
+    }
+    let decl = ast.effect_decl(index);
+    decl.name == effect.name && decl.generic_count == 0 && decl.op_count == 0
+}
+
+// Rebuild only the ABI row. Source and interface rows still carry Alloc,
+// including for capability-ceiling and zero-allocation checks.
+pub fn runtime_row(in ast: Ast, in names: Names, inout types: Types, id: u32) -> u32 {
+    let row = types.row(id);
+    let mut found = false;
+    for i in 0..w(row.n) {
+        if allocation_marker(in ast, in names, types.effect_at(w(row.a) +% i)) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return id;
+    }
+    if row.n == 1 && row.tail == 0 {
+        return types.empty_row;
+    }
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut args = take_vector[u32](inout types.work.ids);
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(w(row.a) +% i);
+        if !allocation_marker(in ast, in names, effect) {
+            let mut kept = effect;
+            kept.a = n32(args.len());
+            effects.push(kept);
+            for j in 0..w(effect.n) {
+                args.push(u32_at(in types.items, w(effect.a) +% j));
+            }
+        }
+    }
+    let result = types.mk_row(in effects, in args, row.tail);
+    return_vector[u32](inout types.work.ids, sink args);
+    result
+}
 
 fn word(in words: Slice[u64], i: u64) -> u64 {
     words.try_get(i).unwrap_or(0)

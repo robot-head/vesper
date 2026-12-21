@@ -1,5 +1,5 @@
 //! A worker's run queue: the owner pushes at the back, and the owner and
-//! thieves take from the front. The compiler's seed uses a segmented FIFO.
+//! thieves take from the front. The Rust reference uses a segmented FIFO.
 //! The Vesper port (vesper/src/pool_deque.ves, a lock-free ring of atomic
 //! slots) replaces it when build.rs sets cfg(vesper_port).
 //!

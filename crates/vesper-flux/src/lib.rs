@@ -42,7 +42,7 @@ pub use circuit::{circuit_plan_rounds, kafka_encode_batch, kafka_wire_rounds};
 pub use frontier::{Frontier, FrontierTicket, TicketError};
 
 /// Live allocations of the Vesper port's runtime, for leak tests
-/// (`tests/port_memory.rs`).
+/// (`tests/host/port_memory.rs`).
 #[doc(hidden)]
 pub fn port_live_allocations() -> i64 {
     port::live_allocations()

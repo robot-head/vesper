@@ -36,10 +36,10 @@ section.
 
 Counts are natural numbers here; the BPF program uses a 64-bit counter
 that would wrap after 2^64 SYNs from one source, which the model ignores.
-This is not a theorem about the Rust code or the emitted bytecode. A Rust
-test (`crates/vesper-ebpf/tests/lean_model.rs`) compiles this file, checks
-the axiom report, and compares the `#eval` fixture table at the end with
-the interpreter running the real program.
+The theorem concerns the model. The host adapter compiles this file and
+runs the real program in the interpreter. The test in
+`tests/integration/ebpf-host/src/lean_model.ves` checks the axiom report
+and compares the interpreter results with the `#eval` fixture table.
 -/
 
 namespace Vesper.EbpfFirewall

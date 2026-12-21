@@ -1,0 +1,60 @@
+// The outcome digest covers every feed, decode and origin-form parse.
+use @vesper-std/bytes::views::ends_with;
+use @vesper-std/fmt::append_radix;
+use @vesper-test/host::trace::{Reader, frame, number, text};
+
+const REQUESTS: Str = "malformed/mutated_requests_decode_or_fail_typed";
+const PIPELINES: Str = "malformed/mutated_pipelines_keep_the_connection_consistent";
+const LIMIT: Str = "malformed/unsatisfiable_in_flight_limit_is_a_typed_error";
+const QUEUE: Str = "malformed/a_never_empty_wire_queue_keeps_responses_in_order";
+const FNV_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const DECODE_DIGEST: u64 = 16759313125583877486;
+const FAILURE: Str = "Some(Decoder(AllocationFailed))";
+const MUTATIONS: u64 = 3000;
+const BATCH: u64 = 3;
+const FOLLOW_UPS: u64 = 1000;
+const DECIMAL: u64 = 10;
+const END_HEADERS: Str = "\r\n\r\n";
+
+fn response(inout r: Reader, in data: Slice[u8], index: u64) -> bool eff [Alloc] {
+    let wire = frame(inout r, in data);
+    let mut suffix = String::new();
+    suffix.push_str(in END_HEADERS);
+    append_radix(inout suffix, index, DECIMAL, 1);
+    r.valid && ends_with(in data[wire.lo..wire.hi], in suffix.as_bytes())
+}
+
+pub fn malformed(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool eff [Alloc] {
+    if name.as_bytes().eq(in REQUESTS.as_bytes()) {
+        let log = frame(inout r, in data);
+        let mut hash = FNV_BASIS;
+        for byte in data[log.lo..log.hi] {
+            hash = (hash ^ widen_u64(byte)) *% FNV_PRIME;
+        }
+        return hash == DECODE_DIGEST;
+    }
+    if name.as_bytes().eq(in PIPELINES.as_bytes()) {
+        for _ in 0..(MUTATIONS / BATCH) {
+            if number(inout r, in data) != BATCH {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name.as_bytes().eq(in LIMIT.as_bytes()) {
+        return text(inout r, in data, in FAILURE);
+    }
+    if name.as_bytes().eq(in QUEUE.as_bytes()) {
+        for index in 0..FOLLOW_UPS {
+            if index > 0 && !response(inout r, in data, index -% 1) {
+                return false;
+            }
+            if number(inout r, in data) != 0 {
+                return false;
+            }
+        }
+        return response(inout r, in data, FOLLOW_UPS -% 1);
+    }
+    false
+}

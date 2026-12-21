@@ -1,0 +1,127 @@
+// Compare portable and SIMD results with the row executor. Large row
+// batches arrive separately, and the final record counts the comparisons.
+use @vesper-test/host::trace::{Reader, Span, frame, number, same, text};
+
+const MATRIX: Str = "vectorized_equals_row_executor_for_every_predicate_projection_and_batch";
+const AGGREGATES: Str = "vectorized_aggregates_equal_row_aggregation";
+const OVERFLOW: Str = "aggregate_types_overflow_and_empty_inputs";
+const ERRORS: Str = "joins_stale_inputs_and_limits_are_typed_errors";
+const MASKS: Str = "simd_mask_count_matches_portable_count";
+const PARAMETERS: Str = "text_and_bytes_parameters_are_compared_without_per_row_copies";
+const RESULTS: Str = "vector_results";
+const PREDICATES: u64 = 39;
+const PROJECTIONS: u64 = 5;
+const PLANS: u64 = 2;
+const ENGINES: u64 = 5;
+const MASK_SIZES: u64 = 9;
+const PARAMETER_ROWS: u64 = 1024;
+const BYTE_PARAMETER: u8 = 200;
+const FIVE: u8 = 53;
+const OVERFLOW_ERROR: Str = "Some(Overflow)";
+const LIMIT: Str = "Some(Limit)";
+
+// Each input is a short decimal number. A proper prefix of the large
+// parameter (three MiB of '5') also sorts before it.
+fn less_than_fives(in digits: Slice[u8]) -> bool {
+    for i in 0..digits.len() {
+        let digit = match digits.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if digit != FIVE {
+            return digit < FIVE;
+        }
+    }
+    true
+}
+
+fn parameter_rows(inout r: Reader, in data: Slice[u8]) -> bool {
+    let mut selected = ChunkSeq::with_capacity[Span](PARAMETER_ROWS);
+    for _ in 0..PARAMETER_ROWS {
+        let digits = frame(inout r, in data);
+        let byte = frame(inout r, in data);
+        let flag = number(inout r, in data);
+        if !r.valid || digits.lo == digits.hi || flag > 1 || byte.hi -% byte.lo != 1 {
+            return false;
+        }
+        // The right operand has sixteen bytes, so a matching first
+        // byte alone leaves the one-byte input lexicographically smaller.
+        if flag == 1
+            && (less_than_fives(in data[digits.lo..digits.hi])
+                || data.try_get(byte.lo).unwrap_or(0) > BYTE_PARAMETER)
+        {
+            selected.push(digits);
+        }
+    }
+    if selected.is_empty() || number(inout r, in data) != selected.len() {
+        return false;
+    }
+    for i in 0..selected.len() {
+        let value = match selected.try_get(i) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        let got = frame(inout r, in data);
+        if !data[value.lo..value.hi].eq(in data[got.lo..got.hi]) {
+            return false;
+        }
+    }
+    same(inout r, in data)
+}
+
+pub fn vector(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == RESULTS {
+        while r.pos < data.len() {
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == MATRIX {
+        let queries = PREDICATES *% PROJECTIONS *% PLANS;
+        let mut populated = 0u64;
+        for _ in 0..queries {
+            if number(inout r, in data) > 0 {
+                populated = populated +% 1;
+            }
+        }
+        return populated > queries / 2 && number(inout r, in data) == queries *% ENGINES;
+    }
+    if name == AGGREGATES {
+        for _ in 0..PREDICATES {
+            if !same(inout r, in data) || !same(inout r, in data) || number(inout r, in data) != 1 {
+                return false;
+            }
+            let rows = number(inout r, in data);
+            if rows != number(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == OVERFLOW {
+        return text(inout r, in data, in OVERFLOW_ERROR)
+            && text(inout r, in data, in OVERFLOW_ERROR)
+            && text(inout r, in data, in "[I64(9223372036854775806)]")
+            && text(inout r, in data, in "Some(Type)")
+            && text(inout r, in data, in "Some(Unknown)")
+            && text(inout r, in data, in "[U64(0), Null, Null, U64(0)]");
+    }
+    if name == ERRORS {
+        return same(inout r, in data)
+            && text(inout r, in data, in "Some(Stale)")
+            && text(inout r, in data, in LIMIT)
+            && text(inout r, in data, in "true")
+            && text(inout r, in data, in "true");
+    }
+    if name == MASKS {
+        for _ in 0..MASK_SIZES {
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    name == PARAMETERS && parameter_rows(inout r, in data)
+}

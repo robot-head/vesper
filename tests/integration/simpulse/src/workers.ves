@@ -1,0 +1,214 @@
+// Read every worker transition from the generated simulator binding.
+// Missing picks, stale wakes and repeated retires cannot consume a task.
+use @vesper-test/host::wire::word;
+
+const STEAL_SCANS: u64 = 1000;
+const PIN_SCANS: u64 = 100;
+const STREAK: u64 = 3;
+const INJECTOR_PERIOD: u64 = 61;
+const TASKS: u64 = 96;
+const STEPS: u64 = 4;
+const WAKE_SCANS: u64 = 128;
+const OWNER: u64 = 2;
+const SLOT_AND_PIN: u64 = 2;
+const MAX_BATCH: u64 = 32;
+const HALF: u64 = 2;
+
+fn steals(in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    for size in [1, 2, 5, 65] {
+        if word(in data, inout at)? != size {
+            return Option::None;
+        }
+        let pinned = word(in data, inout at)?;
+        let slot = word(in data, inout at)?;
+        let first = word(in data, inout at)?;
+        let half = (size +% 1) / HALF;
+        let batch = if half < MAX_BATCH { half } else { MAX_BATCH };
+        let mut seen = ChunkSeq::new[bool]();
+        seen.resize(size +% SLOT_AND_PIN, false);
+        let mut picked: u64 = 0;
+        for _ in 0..STEAL_SCANS {
+            let task = word(in data, inout at)?;
+            if task == 0 {
+                continue;
+            }
+            let worker = word(in data, inout at)?;
+            let victim = word(in data, inout at)?;
+            let stolen = word(in data, inout at)?;
+            let fixed = word(in data, inout at)?;
+            if picked == 0 && (task != first || victim != 0 || stolen != batch) {
+                return Option::None;
+            }
+            if (task == pinned || task == slot)
+                && (worker != 0 || (fixed == 1) != (task == pinned))
+            {
+                return Option::None;
+            }
+            if seen.try_get(task -% 1)? || !seen.try_set(task -% 1, true) {
+                return Option::None;
+            }
+            picked = picked +% 1;
+            // Dispatch while busy, retire once, then try to retire again.
+            if word(in data, inout at)? != 0
+                || word(in data, inout at)? != 1
+                || word(in data, inout at)? != 0
+            {
+                return Option::None;
+            }
+        }
+        if picked != seen.len() {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn pins(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let pin = word(in data, inout at)?;
+    let displaced = word(in data, inout at)?;
+    let current = word(in data, inout at)?;
+    if word(in data, inout at)? != displaced
+        || word(in data, inout at)? != 1
+        || word(in data, inout at)? != 1
+    {
+        return Option::None;
+    }
+    let mut resumed: u64 = 0;
+    for _ in 0..PIN_SCANS {
+        let task = word(in data, inout at)?;
+        if task == 0 {
+            continue;
+        }
+        if word(in data, inout at)? != 0 {
+            return Option::None;
+        }
+        let pinned = word(in data, inout at)?;
+        if task == pin {
+            if pinned != 1 {
+                return Option::None;
+            }
+            resumed = resumed +% 1;
+        } else if task != current {
+            return Option::None;
+        }
+        if word(in data, inout at)? != 1 {
+            return Option::None;
+        }
+    }
+    Option::Some(resumed > 1)
+}
+
+fn hot_slot(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let injected = word(in data, inout at)?;
+    let local = word(in data, inout at)?;
+    for tick in 1..(INJECTOR_PERIOD +% 1) {
+        let slot = word(in data, inout at)?;
+        let expected = if tick == INJECTOR_PERIOD {
+            injected
+        } else if tick % (STREAK +% 1) == 0 {
+            local
+        } else {
+            slot
+        };
+        if word(in data, inout at)? != expected || word(in data, inout at)? != 1 {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn picks(in data: Slice[u8], inout at: u64, seed: u64) -> Option[(u64, u64)] eff [Alloc] {
+    if word(in data, inout at)? != seed || word(in data, inout at)? != 0 {
+        return Option::None;
+    }
+    let tasks = word(in data, inout at)?;
+    if tasks != TASKS {
+        return Option::None;
+    }
+    for i in 0..tasks {
+        if word(in data, inout at)? != i +% 1 {
+            return Option::None;
+        }
+    }
+    let mut slots = ChunkSeq::new[u64]();
+    slots.resize(tasks, STEPS);
+    let start = at;
+    for _ in 0..(TASKS *% STEPS) {
+        let task = word(in data, inout at)?;
+        let index = task -% 1;
+        let left = slots.try_get(index)?;
+        if left == 0 || !slots.try_set(index, left -% 1) {
+            return Option::None;
+        }
+        // Worker, victim and steal count are part of the compared trace.
+        let _ = word(in data, inout at)?;
+        let _ = word(in data, inout at)?;
+        let _ = word(in data, inout at)?;
+        if word(in data, inout at)? != 1 {
+            return Option::None;
+        }
+    }
+    Option::Some((start, at))
+}
+
+fn choices(in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let (a, b) = picks(in data, inout at, 42)?;
+    let (c, d) = picks(in data, inout at, 42)?;
+    let (e, f) = picks(in data, inout at, 42)?;
+    let (g, h) = picks(in data, inout at, 43)?;
+    Option::Some(data[a..b].eq(in data[c..d]) && !data[e..f].eq(in data[g..h]))
+}
+
+fn parked(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    for pinned in [1, 0] {
+        let id = word(in data, inout at)?;
+        for expected in [0, id, 1, 0] {
+            if word(in data, inout at)? != expected {
+                return Option::None;
+            }
+        }
+        for _ in 0..WAKE_SCANS {
+            if word(in data, inout at)? != 0 {
+                return Option::None;
+            }
+        }
+        for expected in [0, 0, 1, 0, id, pinned] {
+            if word(in data, inout at)? != expected {
+                return Option::None;
+            }
+        }
+        let worker = word(in data, inout at)?;
+        if pinned == 1 && worker != OWNER {
+            return Option::None;
+        }
+        if word(in data, inout at)? != 1 || word(in data, inout at)? != 0 {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+const STEALS: Str = "steals";
+const PINS: Str = "pins";
+const HOT_SLOT: Str = "hot_slot";
+const CHOICES: Str = "choices";
+const PARKED: Str = "parked";
+
+pub fn workers(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if name == STEALS {
+        return steals(in data, inout at);
+    }
+    if name == PINS {
+        return pins(in data, inout at);
+    }
+    if name == HOT_SLOT {
+        return hot_slot(in data, inout at);
+    }
+    if name == CHOICES {
+        return choices(in data, inout at);
+    }
+    if name == PARKED {
+        return parked(in data, inout at);
+    }
+    Option::None
+}

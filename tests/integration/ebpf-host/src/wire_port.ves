@@ -1,0 +1,235 @@
+use @vesper-std/bytes::{read_u16_be, read_u32_be, read_u64_le, read_u8};
+use @vesper-test/host::trace::{Reader, flag, frame, number};
+
+const FRAMES: Str = "frames_encode_and_decode_like_rust";
+const ALERTS: Str = "alerts_encode_and_decode_like_rust";
+const PREFIXES: Str = "every_length_and_random_bytes_decode_like_rust";
+const DECISIONS: Str = "reference_decisions_match_rust";
+
+// The wire layout is independent of host struct padding and endianness.
+const FRAME_BYTES: u64 = 54;
+const ALERT_BYTES: u64 = 16;
+const MAC_BYTES: u64 = 6;
+const ADDRESS_BYTES: u64 = 12;
+const ETHER_TYPE: u64 = 12;
+const VER_IHL: u64 = 14;
+const TOS: u64 = 15;
+const TOTAL_LEN: u64 = 16;
+const IDENT: u64 = 18;
+const FRAG_OFF: u64 = 20;
+const TTL: u64 = 22;
+const PROTO: u64 = 23;
+const IP_CHECKSUM: u64 = 24;
+const SRC_IPV4: u64 = 26;
+const DST_IPV4: u64 = 30;
+const SRC_PORT: u64 = 34;
+const DST_PORT: u64 = 36;
+const SEQ_NUM: u64 = 38;
+const ACK_NUM: u64 = 42;
+const DATA_OFFSET_FLAGS: u64 = 46;
+const WINDOW_SIZE: u64 = 48;
+const TCP_CHECKSUM: u64 = 50;
+const URGENT_PTR: u64 = 52;
+const ALERT_SOURCE: u64 = 0;
+const ALERT_PORT: u64 = 4;
+const ALERT_FLAGS: u64 = 6;
+const ALERT_RATE: u64 = 8;
+const FRAME_COUNT: u64 = 20000;
+const LENGTH_TRIALS: u64 = 2000;
+const DECISION_TRIALS: u64 = 50000;
+
+fn octet(in packet: Slice[u8], at: u64) -> u64 {
+    match read_u8(in packet, at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => return 0,
+    }
+}
+
+fn be16(in packet: Slice[u8], at: u64) -> u64 {
+    match read_u16_be(in packet, at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => return 0,
+    }
+}
+
+fn be32(in packet: Slice[u8], at: u64) -> u64 {
+    match read_u32_be(in packet, at) {
+        Option::Some(value) => widen_u64(value),
+        Option::None => return 0,
+    }
+}
+
+fn fields(inout r: Reader, in data: Slice[u8], in packet: Slice[u8], size: u64) -> bool {
+    if packet.len() < size {
+        return false;
+    }
+    if size == ALERT_BYTES {
+        let rate = match read_u64_le(in packet, ALERT_RATE) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        return number(inout r, in data) == be32(in packet, ALERT_SOURCE)
+            && number(inout r, in data) == be16(in packet, ALERT_PORT)
+            && number(inout r, in data) == be16(in packet, ALERT_FLAGS)
+            && number(inout r, in data) == rate;
+    }
+    let dst = frame(inout r, in data);
+    let src = frame(inout r, in data);
+    let mac = MAC_BYTES;
+    r.valid
+        && data[dst.lo..dst.hi].eq(in packet[0..MAC_BYTES])
+        && data[src.lo..src.hi].eq(in packet[mac..ADDRESS_BYTES])
+        && number(inout r, in data) == be16(in packet, ETHER_TYPE)
+        && number(inout r, in data) == octet(in packet, VER_IHL)
+        && number(inout r, in data) == octet(in packet, TOS)
+        && number(inout r, in data) == be16(in packet, TOTAL_LEN)
+        && number(inout r, in data) == be16(in packet, IDENT)
+        && number(inout r, in data) == be16(in packet, FRAG_OFF)
+        && number(inout r, in data) == octet(in packet, TTL)
+        && number(inout r, in data) == octet(in packet, PROTO)
+        && number(inout r, in data) == be16(in packet, IP_CHECKSUM)
+        && number(inout r, in data) == be32(in packet, SRC_IPV4)
+        && number(inout r, in data) == be32(in packet, DST_IPV4)
+        && number(inout r, in data) == be16(in packet, SRC_PORT)
+        && number(inout r, in data) == be16(in packet, DST_PORT)
+        && number(inout r, in data) == be32(in packet, SEQ_NUM)
+        && number(inout r, in data) == be32(in packet, ACK_NUM)
+        && number(inout r, in data) == be16(in packet, DATA_OFFSET_FLAGS)
+        && number(inout r, in data) == be16(in packet, WINDOW_SIZE)
+        && number(inout r, in data) == be16(in packet, TCP_CHECKSUM)
+        && number(inout r, in data) == be16(in packet, URGENT_PTR)
+}
+
+fn encoded(inout r: Reader, in data: Slice[u8], size: u64) -> bool {
+    if number(inout r, in data) != size {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < FRAME_COUNT {
+        let blob = frame(inout r, in data);
+        if !r.valid
+            || blob.hi -% blob.lo != size
+            || !fields(inout r, in data, in data[blob.lo..blob.hi], size)
+            || !flag(inout r, in data, true)
+            || !fields(inout r, in data, in data[blob.lo..blob.hi], size)
+        {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn prefixes(inout r: Reader, in data: Slice[u8], in bytes: Slice[u8], size: u64) -> bool {
+    if bytes.len() <= size {
+        return false;
+    }
+    let mut end: u64 = 0;
+    while end <= size +% 1 {
+        if end < size {
+            if !flag(inout r, in data, false)
+                || number(inout r, in data) != size
+                || number(inout r, in data) != end
+            {
+                return false;
+            }
+        } else if !flag(inout r, in data, true)
+            || !fields(inout r, in data, in bytes[0..end], size)
+        {
+            return false;
+        }
+        end = end +% 1;
+    }
+    true
+}
+
+fn lengths(inout r: Reader, in data: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < LENGTH_TRIALS {
+        let blob = frame(inout r, in data);
+        if !r.valid
+            || !prefixes(inout r, in data, in data[blob.lo..blob.hi], FRAME_BYTES)
+            || !prefixes(inout r, in data, in data[blob.lo..blob.hi], ALERT_BYTES)
+        {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+const IPV4: u64 = 0x0800;
+const TCP: u64 = 6;
+const IHL_MASK: u64 = 15;
+const MIN_IHL: u64 = 5;
+const IP_WORD_BYTES: u64 = 4;
+const MIN_TCP: u64 = 20;
+const TCP_FLAG_WORD: u64 = 12;
+const SYN: u64 = 2;
+const ACK: u64 = 16;
+const PASS: u64 = 2;
+const DROP: u64 = 1;
+
+fn counted(in packet: Slice[u8]) -> bool {
+    if packet.len() < FRAME_BYTES
+        || be16(in packet, ETHER_TYPE) != IPV4
+        || octet(in packet, PROTO) != TCP
+    {
+        return false;
+    }
+    let ihl = octet(in packet, VER_IHL) & IHL_MASK;
+    let tcp = VER_IHL +% ihl *% IP_WORD_BYTES;
+    if ihl < MIN_IHL || tcp +% MIN_TCP > packet.len() {
+        return false;
+    }
+    let flags = be16(in packet, tcp +% TCP_FLAG_WORD);
+    (flags & SYN) != 0 && (flags & ACK) == 0
+}
+
+fn decisions(inout r: Reader, in data: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < DECISION_TRIALS {
+        let blob = frame(inout r, in data);
+        let present = number(inout r, in data);
+        if !r.valid || present > 1 {
+            return false;
+        }
+        let before = if present == 1 {
+            number(inout r, in data)
+        } else {
+            0
+        };
+        let threshold = number(inout r, in data);
+        let action = number(inout r, in data);
+        if counted(in data[blob.lo..blob.hi]) {
+            let expected = before +% 1;
+            let verdict = if expected > threshold { DROP } else { PASS };
+            if action != verdict
+                || !flag(inout r, in data, true)
+                || number(inout r, in data) != expected
+            {
+                return false;
+            }
+        } else if action != PASS || !flag(inout r, in data, false) {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+pub fn wire_port(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == FRAMES {
+        return encoded(inout r, in data, FRAME_BYTES);
+    }
+    if name == ALERTS {
+        return encoded(inout r, in data, ALERT_BYTES);
+    }
+    if name == PREFIXES {
+        return lengths(inout r, in data);
+    }
+    if name == DECISIONS {
+        return decisions(inout r, in data);
+    }
+    false
+}

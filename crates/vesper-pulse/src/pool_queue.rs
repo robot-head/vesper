@@ -1,6 +1,5 @@
 //! The pool's pinned queue and the differential oracle for run queues.
-//! The order lives in a [`Fifo`]: the Rust one (also the in-crate differential
-//! reference and what the compiler's seed copy runs), or the Vesper port
+//! The order lives in a [`Fifo`]: the Rust one (the differential reference), or the Vesper port
 //! (vesper/src/pool_queue.ves) when build.rs sets cfg(vesper_port).
 //!
 //! The differential tests share a locked queue as a FIFO oracle. Stealable

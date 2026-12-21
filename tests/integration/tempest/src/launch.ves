@@ -1,0 +1,103 @@
+// Each coordinator gets a fresh directory so stale histories cannot satisfy
+// the next comparison.
+use @vesper-std/fmt::text::u64_to_string;
+use @vesper-std/fs::{IoError, read, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/host::trace::Span;
+
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const HISTORY: Str = "events.bin";
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+
+pub struct Programs {
+    pub parent: String,
+    pub replica: String,
+    pub driver: String,
+}
+
+fn matches(in output: Slice[u8], in expected: Slice[u8]) -> bool {
+    let mut end = output.len();
+    if end > 0 && output.try_get(end -% 1) == Option::Some(NEWLINE) {
+        end = end -% 1;
+        if end > 0 && output.try_get(end -% 1) == Option::Some(CARRIAGE_RETURN) {
+            end = end -% 1;
+        }
+    }
+    !expected.is_empty() && output[0..end].eq(in expected)
+}
+
+fn execute(
+    in p: Programs,
+    in directory: Str,
+    nodes: u64,
+    seed: u64,
+    in data: Slice[u8],
+    json: Span,
+    wire: Span,
+    rejected: bool,
+) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut cmd = match prepare(in p.driver.as_str(), in directory, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let count = u64_to_string(nodes);
+    let id = u64_to_string(seed);
+    if (!p.replica.is_empty() && add_arg(inout cmd, in p.replica.as_str()) != Result::Ok(()))
+        || add_arg(inout cmd, in count.as_str()) != Result::Ok(())
+        || add_arg(inout cmd, in id.as_str()) != Result::Ok(())
+        || (!rejected && add_arg(inout cmd, in HISTORY) != Result::Ok(()))
+    {
+        discard(sink cmd);
+        return false;
+    }
+    let result = match run(sink cmd) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let exited = match result.completion {
+        Completion::Exited(status) => status.exited && ((status.code != 0) == rejected),
+        _ => false,
+    };
+    if !exited || result.truncated {
+        write_stderr(in result.stderr_bytes.as_slice());
+        return false;
+    }
+    if rejected {
+        return result.stdout_bytes.is_empty();
+    }
+    let mut file = String::new();
+    file.push_str(in directory);
+    file.push_str(in "/");
+    file.push_str(in HISTORY);
+    let bytes = read(in file.as_str());
+    matches(in result.stdout_bytes.as_slice(), in data[json.lo..json.hi])
+        && !bytes.is_empty()
+        && bytes.as_slice().eq(in data[wire.lo..wire.hi])
+}
+
+pub fn replay(
+    in p: Programs,
+    nodes: u64,
+    seed: u64,
+    in data: Slice[u8],
+    json: Span,
+    wire: Span,
+    rejected: bool,
+) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in p.parent.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return false,
+    };
+    let directory = path(in scratch);
+    let result = handle Fail[IoError] in {
+        execute(in p, in directory.as_str(), nodes, seed, in data, json, wire, rejected)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && result
+}

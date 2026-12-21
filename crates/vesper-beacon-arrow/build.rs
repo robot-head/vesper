@@ -18,7 +18,7 @@ fn main() {
 const EDITS: &[(&str, &str)] = &[
     // spans.ves: every u64 column is shifted up by one row.
     (
-        "word(in wide, wrapping_add(base, i))",
-        "word(in wide, wrapping_add(base, wrapping_add(i, 1)))",
+        "word(in wide, base +% i)",
+        "word(in wide, base +% (i +% 1))",
     ),
 ];

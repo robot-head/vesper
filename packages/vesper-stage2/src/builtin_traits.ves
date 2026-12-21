@@ -7,7 +7,7 @@ use @vesper-std/core::core_traits_source as builtin_traits_source;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{ConfNode, TraitRefNode, TypeNode, none as ast_none};
 use @vesper/ast::lower::lower_source;
-use @vesper/check-collect::{CoreTraitScope, bind_core_traits};
+use @vesper/check-collect::{CoreTraitScope, bind_core_traits, core_helpers_used};
 
 const FNV_OFFSET: Str = "14695981039346656037";
 const HASH_MIX: Str = "vesper_builtin_hash_mix";
@@ -24,6 +24,7 @@ const B_PLUS: u8 = 43;
 const B_COMMA: u8 = 44;
 const B_SLASH: u8 = 47;
 const B_COLON: u8 = 58;
+const B_SEMI: u8 = 59;
 const B_AT: u8 = 64;
 const B_L_BRACKET: u8 = 91;
 const B_BACKSLASH: u8 = 92;
@@ -283,15 +284,36 @@ fn derive_at(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
         && tok_byte(in src, in t, i +% 2) == B_L_PAREN
 }
 
+// A use list can introduce a local spelling without a same-named
+// declaration anywhere in the graph (use @pkg::Marker as Eq).
+fn imported_name(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
+    if tok_is(in src, in t, i +% 1, "as") {
+        return false;
+    }
+    let mut j = i;
+    while j > 0 {
+        j = j -% 1;
+        let b = tok_byte(in src, in t, j);
+        if b == B_SEMI || b == B_R_BRACE || b == B_L_PAREN {
+            return false;
+        }
+        if tok_is(in src, in t, j, "use") {
+            return true;
+        }
+    }
+    false
+}
+
 // A derive attribute resolves against core even in a module declaring
 // a trait of the same name. Ordinary references retain lexical resolution.
 pub fn builtin_trait_use(
     in src: Slice[u8],
-    inout scope.{eq, ord, hash}: CoreTraitScope,
+    inout scope.{eq, ord, hash, ordering, helpers}: CoreTraitScope,
 ) -> (bool, bool, bool) {
     let mut named = false;
     let mut declared = false;
     let mut derives = false;
+    scope.helpers = scope.helpers || core_helpers_used(in src);
     let t = tokens(in src);
     for i in 0..tok_len(in t) {
         if derive_at(in src, in t, i) {
@@ -301,9 +323,11 @@ pub fn builtin_trait_use(
         if !is_builtin_name(in src, in t, i) {
             continue;
         }
-        if i > 0 && is_declaring(in src, in t, i -% 1) {
+        let imported = imported_name(in src, in t, i);
+        if i > 0 && (imported || is_declaring(in src, in t, i -% 1)) {
             declared = true;
-            if tok_is(in src, in t, i -% 1, "trait") {
+            scope.ordering = scope.ordering || tok_is(in src, in t, i, "Ordering");
+            if imported || tok_is(in src, in t, i -% 1, "trait") {
                 let tr = trait_of(in src, in t, i);
                 scope.eq = scope.eq || tr == TRAIT_EQ;
                 scope.ord = scope.ord || tr == TRAIT_ORD;
@@ -683,7 +707,21 @@ pub fn append_derived(in src: Slice[u8], inout r#out: ChunkSeq[u8]) {
         {
             continue;
         }
-        emit_struct_derivation(in src, in t, name_i, tr, inout buffers, inout r#out);
+        // A written empty impl names a local trait in this module only.
+        // A declaration in a different package cannot change its meaning.
+        let mut local = false;
+        for j in 0..n {
+            if trait_of(in src, in t, j) == tr
+                && ((j > 0 && tok_is(in src, in t, j -% 1, "trait"))
+                    || imported_name(in src, in t, j))
+            {
+                local = true;
+                break;
+            }
+        }
+        if !local {
+            emit_struct_derivation(in src, in t, name_i, tr, inout buffers, inout r#out);
+        }
     }
     append_attribute_derivations(in src, in t, inout buffers, inout r#out);
 }

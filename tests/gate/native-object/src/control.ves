@@ -1,0 +1,184 @@
+// Compile entries from the native corpus. Require each changed fixture
+// to contain the exact construct under examination.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/gate-commands::{join, push};
+use self::build::{
+    DATA,
+    DECLINE,
+    ERROR,
+    LINEAR,
+    OBJECT,
+    Run,
+    SOURCE,
+    concat,
+    emit,
+    failed,
+    load,
+    rejected,
+    source,
+};
+use self::link::{command, link_run, replace};
+use self::targets::DEFAULT;
+
+const PUBLIC: Str = "tests/fixtures/capability_effects/more/accept/resume_public.ves";
+const FAIL: Str = "tests/fixtures/lean_extract/multi_fail_contracts.ves";
+const NESTED: Str = "tests/fixtures/native_handlers/nested_forwarding.ves";
+const DISJOINT: Str = "tests/fixtures/seq/disjoint_slices.ves";
+const SCALED: Str = "tests/fixtures/loops/scaled_bounds.ves";
+const MAIN: Str = "fn main()";
+const MAIN_BOUNDARY: Str = "\nfn main()";
+const RUN_BOUNDARY: Str = "\nfn run()";
+const PUBLIC_TAIL: Str = "resume.tail";
+const SECRET_TAIL: Str = "secret.tail";
+const FAIL_TAIL: Str = "fail.tail";
+const SCALED_TAIL: Str = "scaled.tail";
+const PUBLIC_ENTRY: Str = "resume_probe";
+const SECRET_ENTRY: Str = "resume_secret_probe";
+const FAIL_ENTRY: Str = "multi_fail";
+const FORWARD: Str = "forwarding_probe";
+const LEXICAL: Str = "lexical_control";
+const SPLIT: Str = "disjoint_probe";
+const DRAIN: Str = "linear_probe";
+const STRIDE: Str = "scaled_probe";
+const LEXICAL_BODY: Str = "lexical.probe";
+const LINEARITY: Str = "stage=linearity";
+const LOAN: Str = "E0301";
+const SLICE: Str = "s[3..n]";
+const SPAN: Str = "in fn run, bytes ";
+const DOTS: Str = "..";
+const PUBLIC_CALLER: Str = "resume.c";
+const FAIL_CALLER: Str = "fail.c";
+const FORWARD_CALLER: Str = "forwarding.c";
+const OVERFLOW_CALLER: Str = "overflow.c";
+const LEXICAL_CALLER: Str = "lexical.c";
+const SPLIT_CALLER: Str = "disjoint.c";
+const LINEAR_CALLER: Str = "linear.c";
+const STRIDE_CALLER: Str = "scaled.c";
+
+pub fn check(in r: Run, in entry: Str, in caller: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut cmd = command(in r, in caller);
+    push(inout cmd, in OBJECT);
+    (emit(in r, in entry, DEFAULT, in OBJECT) && link_run(in r, inout cmd, 0))
+        || failed(in entry, in caller)
+}
+
+fn suffix(in r: Run, in path: Str, in boundary: Str, in tail: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let mut text = read(in path);
+    let at = match find(in text.as_slice(), in boundary.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return failed(in path, in boundary),
+    };
+    let file = join(in DATA, in tail);
+    let bytes = read(in file.as_str());
+    text.truncate(at +% 1);
+    text.extend(in bytes.as_slice());
+    source(in r, in text.as_slice());
+    true
+}
+
+fn handlers(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let unit = join(in r.work.as_str(), in SOURCE);
+    if !suffix(in r, in PUBLIC, in MAIN_BOUNDARY, in PUBLIC_TAIL)
+        || !check(in r, in PUBLIC_ENTRY, in PUBLIC_CALLER)
+        || !suffix(in r, in PUBLIC, in MAIN_BOUNDARY, in SECRET_TAIL)
+        || !rejected(in r, in SECRET_ENTRY, DEFAULT, in OBJECT, in DECLINE)
+        || !suffix(in r, in FAIL, in MAIN_BOUNDARY, in FAIL_TAIL)
+        || !check(in r, in FAIL_ENTRY, in FAIL_CALLER)
+    {
+        return false;
+    }
+    // Only the second addition after resumption overflows.
+    if !replace(in r, in NESTED, in MAIN, in "pub fn forwarding_probe()")
+        || !check(in r, in FORWARD, in FORWARD_CALLER)
+        || !replace(
+            in r,
+            in unit.as_str(),
+            in "resume(3) + 1",
+            in "resume(3) + 4611686018427387900",
+        )
+        || !check(in r, in FORWARD, in OVERFLOW_CALLER)
+    {
+        return false;
+    }
+    load(in r, in LEXICAL_BODY);
+    check(in r, in LEXICAL, in LEXICAL_CALLER)
+}
+
+fn conflict(in r: Run, in unit: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !replace(in r, in DISJOINT, in MAIN, in "pub fn disjoint_probe()")
+        || !replace(in r, in unit, in "inout high: Slice[u64]", in "in high: Slice[u64]")
+        || !replace(
+            in r,
+            in unit,
+            in "scale(inout high, 0, 100);",
+            in "let _high_len = high.len();",
+        )
+        || !replace(
+            in r,
+            in unit,
+            in "split(inout s[0..mid], inout s[mid..n]);",
+            in "split(inout s[0..mid], in s[3..n]);",
+        )
+        || !rejected(in r, in SPLIT, DEFAULT, in OBJECT, in LOAN)
+    {
+        return false;
+    }
+    let bytes = read(in unit);
+    let start = match find(in bytes.as_slice(), in SLICE.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let mut span = ChunkSeq::new[u8]();
+    span.extend(in SPAN.as_bytes());
+    write_u64(inout span, start);
+    span.extend(in DOTS.as_bytes());
+    write_u64(inout span, start +% SLICE.len());
+    let output = join(in r.work.as_str(), in OBJECT);
+    let file = concat(in output.as_str(), in ERROR);
+    let report = read(in file.as_str());
+    find(in report.as_slice(), in LINEARITY.as_bytes()).is_some()
+        && find(in report.as_slice(), in span.as_slice()).is_some()
+}
+
+fn sequences(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let unit = join(in r.work.as_str(), in SOURCE);
+    if !replace(in r, in DISJOINT, in MAIN, in "pub fn disjoint_probe()")
+        || !replace(
+            in r,
+            in unit.as_str(),
+            in "scale(inout low, 0, 10);",
+            in "scale(inout low, 18446744073709551615, 10);",
+        )
+        || !replace(
+            in r,
+            in unit.as_str(),
+            in "scale(inout high, 0, 100);",
+            in "scale(inout high, 18446744073709551615, 100);",
+        )
+        || !check(in r, in SPLIT, in SPLIT_CALLER)
+        || !conflict(in r, in unit.as_str())
+    {
+        return failed(in SPLIT, in DISJOINT);
+    }
+    if !replace(in r, in LINEAR, in MAIN, in "pub fn linear_probe()")
+        || !check(in r, in DRAIN, in LINEAR_CALLER)
+        || !replace(in r, in unit.as_str(), in "r.try_get(0)", in "peek(in r)")
+    {
+        return false;
+    }
+    let mut bytes = read(in unit.as_str());
+    bytes.extend(in "\nfn peek(in r: ChunkSeq[u64]) -> Option[u64] { r.try_get(0) }\n".as_bytes());
+    source(in r, in bytes.as_slice());
+    rejected(in r, in DRAIN, DEFAULT, in OBJECT, in DECLINE)
+        && suffix(in r, in SCALED, in RUN_BOUNDARY, in SCALED_TAIL)
+        && check(in r, in STRIDE, in STRIDE_CALLER)
+}
+
+pub fn control(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    handlers(in r) && sequences(in r)
+}

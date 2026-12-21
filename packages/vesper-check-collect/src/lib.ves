@@ -70,6 +70,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{
+    CORE_TRAIT_SOURCE_PREFIX,
     GENERATOR_STREAM_PACKAGE,
     NODE_ID_NAME,
     REGION_SEQ_NAME,
@@ -3300,27 +3301,47 @@ pub copy struct CoreTraitScope {
     pub eq: bool,
     pub ord: bool,
     pub hash: bool,
+    pub ordering: bool,
+    pub helpers: bool,
     pub suffix: u64,
 }
 
 pub fn core_trait_scope() -> CoreTraitScope {
-    CoreTraitScope { eq: false, ord: false, hash: false, suffix: 0 }
+    CoreTraitScope {
+        eq: false,
+        ord: false,
+        hash: false,
+        ordering: false,
+        helpers: false,
+        suffix: 0,
+    }
 }
 
-const CORE_TRAIT_PREFIX: Str = "VesperCore";
+const CORE_HELPER_PREFIX: Str = "vesperCore";
+const BUILTIN_HELPER: Str = "vesper_builtin_";
+
+pub fn core_helpers_used(in source: Slice[u8]) -> bool {
+    has_text(in source, BUILTIN_HELPER)
+}
 
 // Choose a prefix absent from every authored module, including modules
 // which refer to the name without declaring it. Source spans stay intact.
 pub fn core_trait_suffix(in source: Slice[u8], initial: u64) -> u64 {
-    let prefix = CORE_TRAIT_PREFIX.as_bytes();
+    let prefix = CORE_TRAIT_SOURCE_PREFIX.as_bytes();
+    let helper = CORE_HELPER_PREFIX.as_bytes();
     let mut suffix = initial;
     for i in 0..source.len() {
-        if source.try_get(i) != prefix.try_get(0)
-            || !starts_with_text(in source[i..source.len()], in prefix)
-        {
+        if source.try_get(i) != prefix.try_get(0) && source.try_get(i) != helper.try_get(0) {
             continue;
         }
-        let start = i +% prefix.len();
+        let remaining = source[i..source.len()];
+        let start = if starts_with_text(in remaining, in prefix) {
+            i +% prefix.len()
+        } else if starts_with_text(in remaining, in helper) {
+            i +% helper.len()
+        } else {
+            continue
+        };
         let mut end = start;
         while source.try_get(end) == Option::Some(UNDERSCORE) {
             end = end +% 1;
@@ -3348,7 +3369,7 @@ pub fn bound_core_bytes(in generated: Slice[u8], scope: CoreTraitScope) -> Chunk
 // The fixed prelude and generated impls contain core paths, trait headers
 // and where bounds. Generic parameter lists are copied from the author.
 pub fn bind_core_traits(in generated: Slice[u8], scope: CoreTraitScope, inout dest: ChunkSeq[u8]) {
-    if !scope.eq && !scope.ord && !scope.hash {
+    if !scope.eq && !scope.ord && !scope.hash && !scope.ordering && !scope.helpers {
         dest.extend(in generated);
         return;
     }
@@ -3376,6 +3397,19 @@ pub fn bind_core_traits(in generated: Slice[u8], scope: CoreTraitScope, inout de
             pos = pos +% 1;
         }
         let token = generated[start..pos];
+        // Bind the result type and its constructors as one definition.
+        // A same-named user type in an impl target or parameter is not a
+        // reference to the core ordering type.
+        let authored_type = follows(in generated, start, " for ")
+            || follows(in generated, start, "other: ");
+        let ordering = scope.ordering
+            && (token.eq(in "Ordering".as_bytes())
+                || token.eq(in "Less".as_bytes())
+                || token.eq(in "Equal".as_bytes())
+                || token.eq(in "Greater".as_bytes()));
+        let helper = scope.helpers
+            && starts_with_text(in token, in BUILTIN_HELPER.as_bytes())
+            && generated.try_get(pos) == Option::Some(b'(');
         // In `where Eq: Eq` the subject is authored and only the bound
         // names the core trait. Field names in generated bodies are also
         // copied from the author.
@@ -3387,13 +3421,20 @@ pub fn bind_core_traits(in generated: Slice[u8], scope: CoreTraitScope, inout de
         if token.eq(in "where".as_bytes()) {
             in_bounds = true;
         }
-        if reference
-            && ((scope.eq && token.eq(in "Eq".as_bytes()))
-                || (scope.ord && token.eq(in "Ord".as_bytes()))
-                || (scope.hash && token.eq(in "Hash".as_bytes())))
+        if !authored_type
+            && (helper
+                || ordering
+                || (reference
+                    && ((scope.eq && token.eq(in "Eq".as_bytes()))
+                        || (scope.ord && token.eq(in "Ord".as_bytes()))
+                        || (scope.hash && token.eq(in "Hash".as_bytes())))))
         {
             dest.extend(in generated[copied..start]);
-            dest.extend(in CORE_TRAIT_PREFIX.as_bytes());
+            if helper {
+                dest.extend(in CORE_HELPER_PREFIX.as_bytes());
+            } else {
+                dest.extend(in CORE_TRAIT_SOURCE_PREFIX.as_bytes());
+            }
             for _ in 0..scope.suffix {
                 dest.push(UNDERSCORE);
             }
@@ -3401,6 +3442,10 @@ pub fn bind_core_traits(in generated: Slice[u8], scope: CoreTraitScope, inout de
         }
     }
     dest.extend(in generated[copied..generated.len()]);
+}
+
+fn follows(in text: Slice[u8], pos: u64, in prefix: Str) -> bool {
+    pos >= prefix.len() && text[(pos -% prefix.len())..pos].eq(in prefix.as_bytes())
 }
 
 // Whether the text names a builtin trait or `Ordering` in a way that could

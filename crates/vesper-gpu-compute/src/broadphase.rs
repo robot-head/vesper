@@ -54,8 +54,8 @@ const SCAN: &str = concat!(
     include_str!("shaders/bp_scan.wgsl")
 );
 
-/// Every WGSL source of this module with its entry point: the sources the
-/// committed SPIR-V is compiled from (`tests/spirv.rs`).
+/// `tests/host/spirv.rs` compiles each WGSL source at its listed entry
+/// point for comparison with the committed SPIR-V.
 pub const SOURCES: [(&str, &str); 4] = [
     (KEYS_KERNEL.entry, KEYS),
     (SORT_KERNEL.entry, SORT),

@@ -1,0 +1,227 @@
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+use self::binary::{MAGNITUDE, NAN_FLOOR, bits, floats, value};
+
+const METADATA: Str = "gguf_py_metadata_parses_exactly";
+const DEQUANT: Str = "every_gguf_py_tensor_dequantizes_bit_identically_to_gguf_py";
+const QUANT: Str = "our_quantizers_produce_gguf_py_bytes";
+const FP8: Str = "fp8_codes_match_ml_dtypes";
+const Q4K: Str = "q4_k_quantizer_reconstructs_within_its_stored_step";
+const ROUNDTRIP: Str = "mxfp4_and_fp8_round_trips_and_rejections";
+const ROWS: Str = "every_format_rejects_misaligned_and_wrong_length_rows";
+const ARCH: Str = "Some(\"interop\")";
+const GREETING: Str = "Some(\"héllo ▁world\")";
+const UNSIGNED: Str = "Some(U32(4000000000))";
+const SIGNED: Str = "Some(I32(-7))";
+const FLOAT: Str = "Some(F32(0.15625))";
+const BOOLEAN: Str = "Some(Bool(true))";
+const LARGE: Str = "Some(U64(1099511627776))";
+const STRINGS: Str = "[\"a\", \"▁b\", \"<0x0A>\"]";
+const INTS: Str = "[1, 2, 3]";
+const TYPES: Str = "[(\"f32\", GgmlType(0)), (\"vec\", GgmlType(0)), (\"f16\", GgmlType(1)), (\"bf16\", GgmlType(30)), (\"q8_0\", GgmlType(8)), (\"q4_0\", GgmlType(2)), (\"mxfp4\", GgmlType(39)), (\"q4_k\", GgmlType(12))]";
+const SINGLE: Str = "F32";
+const BYTE: Str = "U8";
+const MX: Str = "Mxfp4";
+const K: Str = "Q4K";
+const E4: Str = "F8E4M3";
+const E5: Str = "F8E5M2";
+const WHOLE: Str = "Err(Shape(\"quantized rows need whole blocks\"))";
+const INVALID: Str = "Err(NonFinite)";
+const SCALE: Str = "Err(Shape(\"only FP8 matrices carry a scale\"))";
+const SHORT: Str = "Err(Shape(\"matrix byte length\"))";
+const SMALL_BLOCK: Str = "Err(QuantBlockAlignment { cols: 33, block: 32 })";
+const LARGE_BLOCK: Str = "Err(QuantBlockAlignment { cols: 257, block: 256 })";
+const DEQUANT_FORMATS: u64 = 7;
+const QUANT_FORMATS: u64 = 4;
+const GGUF_VERSION: u64 = 3;
+const GGUF_ALIGNMENT: u64 = 32;
+const MX_E8: u64 = 127;
+const BLOCK: u64 = 32;
+const BYTES_PER_SUPER: u64 = 144;
+const SUPER_BLOCKS: u64 = 8;
+const VALUES: u64 = 2048;
+const CHANNELS: u64 = 96;
+const CODES: u64 = 256;
+const MIN_VECTORS: u64 = 2000;
+const POSITIVE_MAX: u64 = 0x7e;
+const NEGATIVE_MAX: u64 = 0xfe;
+const SATURATED: u64 = 0x7b;
+const MIN_SCALE: u64 = 0x00200000;
+const TINY_SCALE: u64 = 0x00400000;
+const HUGE_SCALE: u64 = 0x7e800000;
+const ROUNDING: f32 = 0.06;
+const STEPS: f32 = 15.0;
+const ABSOLUTE: f32 = 0.001;
+const SCALE_ERROR: f32 = 0.000001;
+const MX_TOL: f32 = 0.0625;
+const FP_TOL: f32 = 0.125;
+const REJECTIONS: u64 = 5;
+const MATRIX_FORMATS: u64 = 5;
+
+fn metadata(inout r: Reader, in data: Slice[u8]) -> bool {
+    number(inout r, in data) == GGUF_VERSION
+        && number(inout r, in data) == GGUF_ALIGNMENT
+        && text(inout r, in data, in ARCH)
+        && text(inout r, in data, in GREETING)
+        && text(inout r, in data, in UNSIGNED)
+        && text(inout r, in data, in SIGNED)
+        && text(inout r, in data, in FLOAT)
+        && text(inout r, in data, in BOOLEAN)
+        && text(inout r, in data, in LARGE)
+        && text(inout r, in data, in STRINGS)
+        && text(inout r, in data, in INTS)
+        && text(inout r, in data, in TYPES)
+}
+
+fn fp8(inout r: Reader, in data: Slice[u8], in dtype: Str) -> bool {
+    if !text(inout r, in data, in SINGLE) {
+        return false;
+    }
+    for _ in 0..CODES {
+        let actual = number(inout r, in data);
+        let expected = number(inout r, in data);
+        if (wrapping_u32(expected) & MAGNITUDE) > NAN_FLOOR {
+            if (wrapping_u32(actual) & MAGNITUDE) <= NAN_FLOOR {
+                return false;
+            }
+        } else if actual != expected {
+            return false;
+        }
+    }
+    text(inout r, in data, in SINGLE)
+        && text(inout r, in data, in BYTE)
+        && number(inout r, in data) > MIN_VECTORS
+        && same(inout r, in data)
+        && text(inout r, in data, in dtype)
+        && same(inout r, in data)
+}
+
+fn reconstruction(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != SUPER_BLOCKS * BYTES_PER_SUPER {
+        return false;
+    }
+    let source = floats(inout r, in data, VALUES);
+    let decoded = floats(inout r, in data, VALUES);
+    for b in 0..(VALUES / BLOCK) {
+        let first = b *% BLOCK;
+        let mut lo: f32 = 0.0;
+        let mut hi = value(in data, source, first);
+        for j in 0..BLOCK {
+            let x = value(in data, source, first +% j);
+            if x < lo {
+                lo = x;
+            }
+            if x > hi {
+                hi = x;
+            }
+        }
+        let bound = 0.5 * ((hi - lo) / STEPS) + ROUNDING * (hi - lo) + ABSOLUTE;
+        for j in 0..BLOCK {
+            let k = first +% j;
+            if !(abs(value(in data, source, k) - value(in data, decoded, k)) <= bound) {
+                return false;
+            }
+        }
+    }
+    text(inout r, in data, in WHOLE) && text(inout r, in data, in INVALID)
+}
+
+fn channel(inout r: Reader, in data: Slice[u8], tol: f32) -> bool {
+    let source = floats(inout r, in data, CHANNELS);
+    let decoded = floats(inout r, in data, CHANNELS);
+    let scale = from_bits_f32(wrapping_u32(number(inout r, in data)));
+    for i in 0..CHANNELS {
+        let x = value(in data, source, i);
+        if !(abs(x - value(in data, decoded, i)) <= tol * abs(x) + SCALE_ERROR * scale) {
+            return false;
+        }
+    }
+    for _ in 0..REJECTIONS {
+        if !text(inout r, in data, in INVALID) {
+            return false;
+        }
+    }
+    true
+}
+
+fn roundtrip(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != MX_E8 {
+        return false;
+    }
+    let decoded = floats(inout r, in data, BLOCK);
+    let exact = floats(inout r, in data, BLOCK);
+    for i in 0..BLOCK {
+        if bits(in data, decoded, i) != to_bits_f32(value(in data, exact, i) + 0.0) {
+            return false;
+        }
+    }
+    text(inout r, in data, in INVALID)
+        && number(inout r, in data) == MIN_SCALE
+        && number(inout r, in data) == TINY_SCALE
+        && number(inout r, in data) == HUGE_SCALE
+        && channel(inout r, in data, MX_TOL)
+        && channel(inout r, in data, FP_TOL)
+        && text(inout r, in data, in SCALE)
+        && (wrapping_u32(number(inout r, in data)) & MAGNITUDE) == NAN_FLOOR
+        && flag(inout r, in data, false)
+}
+
+pub fn interop(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == METADATA {
+        return metadata(inout r, in data);
+    }
+    if name == DEQUANT {
+        for _ in 0..DEQUANT_FORMATS {
+            if !text(inout r, in data, in SINGLE)
+                || !same(inout r, in data)
+                || !same(inout r, in data)
+            {
+                return false;
+            }
+        }
+        return text(inout r, in data, in SINGLE)
+            && same(inout r, in data)
+            && text(inout r, in data, in MX)
+            && text(inout r, in data, in K);
+    }
+    if name == QUANT {
+        for _ in 0..QUANT_FORMATS {
+            if !text(inout r, in data, in SINGLE)
+                || !text(inout r, in data, in BYTE)
+                || !same(inout r, in data)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == FP8 {
+        return fp8(inout r, in data, in E4)
+            && fp8(inout r, in data, in E5)
+            && number(inout r, in data) == POSITIVE_MAX
+            && number(inout r, in data) == NEGATIVE_MAX
+            && number(inout r, in data) == SATURATED
+            && (wrapping_u32(number(inout r, in data)) & MAGNITUDE) > NAN_FLOOR;
+    }
+    if name == Q4K {
+        return reconstruction(inout r, in data);
+    }
+    if name == ROUNDTRIP {
+        return roundtrip(inout r, in data);
+    }
+    if name == ROWS {
+        if !(text(inout r, in data, in SMALL_BLOCK)
+            && text(inout r, in data, in SMALL_BLOCK)
+            && text(inout r, in data, in LARGE_BLOCK)
+            && text(inout r, in data, in SMALL_BLOCK))
+        {
+            return false;
+        }
+        for _ in 0..MATRIX_FORMATS {
+            if !text(inout r, in data, in SHORT) || !flag(inout r, in data, true) {
+                return false;
+            }
+        }
+        return same(inout r, in data);
+    }
+    false
+}

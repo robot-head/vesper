@@ -1,0 +1,171 @@
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+const RAW: Str = "raw_pointer_writes_reach_the_checkpoint_delta";
+const DISJOINT: Str = "async_wp_scans_disjoint_runs_past_one_scan_batch";
+const WATCH: Str = "vesper_async_watch_matches_live_rust_epochs_and_replay";
+const RESTORE: Str = "snapshot_epochs_rebuild_and_restore";
+const BOUNDS: Str = "bad_geometry_and_bounds_are_typed_errors";
+const RETRY: Str = "a_rejected_capture_hands_the_image_back_for_retry";
+const CHECKPOINT: Str = "shared_checkpoints_preserve_old_bytes_and_refresh_only_dirty_shards";
+const FIRST: Str = "[2, 4]";
+const THIRD: Str = "[0, 1, 5]";
+const MPROTECT: Str = "MprotectFaults";
+const ASYNC: Str = "AsyncWriteProtect";
+const ORDERED: Str = "[0, 1, 3]";
+const OS_FAILURE: Str = "Some(Os(";
+const EPOCH_MISMATCH: Str = "Err(Arena(EpochMismatch {";
+const BAD_GEOMETRY: Str = "Some(Arena(BadGeometry {";
+const OUTSIDE: Str = "Err(Arena(OutOfBounds {";
+const SHAPE: Str = "Err(Arena(ShapeMismatch))";
+const KEYFRAME: Str = "Err(Arena(NoKeyframe))";
+const REJECTED: Str = "Err(NotRecorded {";
+const MIN_FAULTS: u64 = 5;
+const SHARDS: u64 = 4;
+const ROUNDS: u64 = 6;
+const INTERVAL: u64 = 3;
+
+fn raw(inout r: Reader, in data: Slice[u8]) -> bool {
+    let result = number(inout r, in data) == 1
+        && text(inout r, in data, in FIRST)
+        && number(inout r, in data) == 0x42
+        && same(inout r, in data)
+        && flag(inout r, in data, true)
+        && text(inout r, in data, in THIRD)
+        && same(inout r, in data);
+    if !result {
+        return false;
+    }
+    let trap = text(inout r, in data, in MPROTECT);
+    let faults = number(inout r, in data);
+    !trap || faults >= MIN_FAULTS
+}
+
+fn disjoint(inout r: Reader, in data: Slice[u8]) -> bool {
+    let available = number(inout r, in data);
+    if available == 0 {
+        let reason = frame(inout r, in data);
+        return reason.hi > reason.lo;
+    }
+    let guest = number(inout r, in data);
+    if available != 1 || guest > 1 {
+        return false;
+    }
+    for _ in 0..(guest +% 1) {
+        if !text(inout r, in data, in ASYNC)
+            || !same(inout r, in data)
+            || !flag(inout r, in data, true)
+            || number(inout r, in data) != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn watch_run(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !text(inout r, in data, in ASYNC)
+        || !flag(inout r, in data, true)
+        || !text(inout r, in data, in ORDERED)
+        || number(inout r, in data) != 1
+        || number(inout r, in data) != 0
+        || number(inout r, in data) != SHARDS
+        || !flag(inout r, in data, true)
+    {
+        return false;
+    }
+    let length = number(inout r, in data);
+    let restored = frame(inout r, in data);
+    if length == 0 || length != restored.hi -% restored.lo {
+        return false;
+    }
+    for b in data[restored.lo..restored.hi] {
+        if b != 0 {
+            return false;
+        }
+    }
+    number(inout r, in data) == 42
+        && flag(inout r, in data, true)
+        && flag(inout r, in data, true)
+        && flag(inout r, in data, false)
+        && number(inout r, in data) == 1
+        && number(inout r, in data) == 0
+}
+
+fn watch(inout r: Reader, in data: Slice[u8]) -> bool {
+    let required = number(inout r, in data);
+    let available = number(inout r, in data);
+    if available == 0 {
+        return required == 0
+            && variant(inout r, in data, in OS_FAILURE)
+            && variant(inout r, in data, in OS_FAILURE);
+    }
+    required <= 1
+        && available == 1
+        && watch_run(inout r, in data)
+        && watch_run(inout r, in data)
+        && same(inout r, in data)
+}
+
+fn restore(inout r: Reader, in data: Slice[u8]) -> bool {
+    for i in 0..ROUNDS {
+        if !flag(inout r, in data, i == 0 || i == INTERVAL) {
+            return false;
+        }
+    }
+    if !same(inout r, in data) {
+        return false;
+    }
+    let rebuilt = number(inout r, in data);
+    let live = number(inout r, in data);
+    live == rebuilt
+        && flag(inout r, in data, true)
+        && number(inout r, in data) == 4
+        && number(inout r, in data) == 4
+        && same(inout r, in data)
+        && number(inout r, in data) == 5
+        && number(inout r, in data) == 1
+        && same(inout r, in data)
+        && same(inout r, in data)
+        && variant(inout r, in data, in EPOCH_MISMATCH)
+}
+
+pub fn tracked(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == RAW {
+        return raw(inout r, in data);
+    }
+    if name == DISJOINT {
+        return disjoint(inout r, in data);
+    }
+    if name == WATCH {
+        return watch(inout r, in data);
+    }
+    if name == RESTORE {
+        return restore(inout r, in data);
+    }
+    if name == BOUNDS {
+        return variant(inout r, in data, in BAD_GEOMETRY)
+            && flag(inout r, in data, true)
+            && flag(inout r, in data, true)
+            && number(inout r, in data) == 2
+            && variant(inout r, in data, in OUTSIDE)
+            && text(inout r, in data, in SHAPE)
+            && text(inout r, in data, in KEYFRAME);
+    }
+    if name == RETRY {
+        return variant(inout r, in data, in REJECTED)
+            && flag(inout r, in data, true)
+            && number(inout r, in data) == 1
+            && number(inout r, in data) == 2
+            && same(inout r, in data);
+    }
+    name == CHECKPOINT
+        && number(inout r, in data) == 1
+        && number(inout r, in data) == 2
+        && number(inout r, in data) == 9
+        && number(inout r, in data) == 7
+        && number(inout r, in data) == 3
+        && flag(inout r, in data, true)
+        && number(inout r, in data) == 7
+        && number(inout r, in data) == 8
+        && number(inout r, in data) == 9
+}

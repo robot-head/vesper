@@ -3,7 +3,7 @@
 //! Every function here is transcribed one-for-one in `lean/WarpBbr.lean`
 //! (`pacingDelay`, `edtStep`, `targetCwnd`, `sendAllowed`), where the
 //! monotonicity, clamp and send-guard statements are proved. The
-//! differential test `tests/lean_model.rs` runs the Lean definitions on the
+//! differential test `tests/integration/warp-bbr/src/lean_model.ves` runs the Lean definitions on the
 //! same inputs. The Lean proofs are about the Lean transcription, not a
 //! machine-checked statement about this Rust code.
 

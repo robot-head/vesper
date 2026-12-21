@@ -1,3 +1,5 @@
+use @vesper-std/core::mem::Alloc as Heap;
+
 // Helpers every table uses. Arithmetic on table indices stays far below
 // 2^32 and uses wrapping_* (checked `+` is a Fail effect).
 
@@ -242,12 +244,14 @@ const HEAP_ALIGNMENT: u64 = 8;
 // heap. Unlike parallel_for scratch, its allocations live until the caller
 // resets that heap. Each invocation owns exactly one preallocated slot.
 // Callbacks must budget their allocations against stage2_heap_room(), and
-// can leave None to request a serial retry in input order.
+// can leave None to request a serial retry in input order. The serial
+// paths grant the same heap access around each callback as the worker
+// pool grants from its reserved slabs.
 pub fn stage2_map[A, T: mod affine](
     in data: A,
     n: u64,
     lane_bytes: u64,
-    body: fn @copy(in A, u64) -> Option[T],
+    body: fn @copy(in A, u64) -> Option[T] eff [Alloc],
 ) -> ChunkSeq[Option[T]] {
     map_parts(in data, n, lane_bytes, body, false)
 }
@@ -259,7 +263,7 @@ pub fn stage2_scratch_map[A, T: mod affine](
     in data: A,
     n: u64,
     lane_bytes: u64,
-    body: fn @copy(in A, u64) -> Option[T],
+    body: fn @copy(in A, u64) -> Option[T] eff [Alloc],
 ) -> (ChunkSeq[Option[T]], u64) {
     let ceiling = stage2_heap_mark() +% stage2_heap_room();
     let result = map_parts(in data, n, lane_bytes, body, true);
@@ -274,7 +278,7 @@ fn map_parts[A, T: mod affine](
     in data: A,
     n: u64,
     lane_bytes: u64,
-    body: fn @copy(in A, u64) -> Option[T],
+    body: fn @copy(in A, u64) -> Option[T] eff [Alloc],
     temporary: bool,
 ) -> ChunkSeq[Option[T]] {
     let mut slots = ChunkSeq::with_capacity[Option[T]](n);
@@ -299,7 +303,12 @@ fn map_parts[A, T: mod affine](
         slots.clear();
     }
     for i in 0..n {
-        slots.push(sink body(in data, i));
+        let result = handle Heap in {
+            body(in data, i)
+        } with {
+            return value => value,
+        };
+        slots.push(sink result);
     }
     slots
 }
@@ -311,7 +320,7 @@ pub fn stage2_take_map[A, I: mod affine, T: mod affine](
     in data: A,
     sink items: ChunkSeq[Option[I]],
     lane_bytes: u64,
-    body: fn @copy(in A, sink Option[I]) -> Option[T],
+    body: fn @copy(in A, sink Option[I]) -> Option[T] eff [Alloc],
 ) -> ChunkSeq[Option[T]] {
     let n = items.len();
     let mut slots = ChunkSeq::with_capacity[Option[T]](n);
@@ -333,7 +342,7 @@ fn stage2_run_take_map[A, I: mod affine, T: mod affine](
     sink slots: ChunkSeq[Option[T]],
     n: u64,
     lane_bytes: u64,
-    body: fn @copy(in A, sink Option[I]) -> Option[T],
+    body: fn @copy(in A, sink Option[I]) -> Option[T] eff [Alloc],
     sink items: ChunkSeq[Option[I]],
 ) -> ChunkSeq[Option[T]] {
     let _ = n;
@@ -346,7 +355,7 @@ fn stage2_run_take_map[A, I: mod affine, T: mod affine](
 fn run_owned[A, I: mod affine, T: mod affine](
     in data: A,
     sink slots: ChunkSeq[Option[T]],
-    body: fn @copy(in A, sink Option[I]) -> Option[T],
+    body: fn @copy(in A, sink Option[I]) -> Option[T] eff [Alloc],
     sink items: ChunkSeq[Option[I]],
 ) -> ChunkSeq[Option[T]] {
     let mut queue = items;
@@ -354,7 +363,12 @@ fn run_owned[A, I: mod affine, T: mod affine](
     for i in 0..queue.len() {
         if let Option::Some(slot) = queue.try_get_mut(i) {
             let item = replace(inout slot, sink Option::None);
-            results.push(sink body(in data, sink item));
+            let result = handle Heap in {
+                body(in data, sink item)
+            } with {
+                return value => value,
+            };
+            results.push(sink result);
         }
     }
     results
@@ -367,13 +381,18 @@ fn stage2_run_map[A, T: mod affine](
     sink slots: ChunkSeq[Option[T]],
     n: u64,
     lane_bytes: u64,
-    body: fn @copy(in A, u64) -> Option[T],
+    body: fn @copy(in A, u64) -> Option[T] eff [Alloc],
 ) -> ChunkSeq[Option[T]] {
     let _ = lane_bytes;
     let mut results = slots;
     results.clear();
     for i in 0..n {
-        results.push(sink body(in data, i));
+        let result = handle Heap in {
+            body(in data, i)
+        } with {
+            return value => value,
+        };
+        results.push(sink result);
     }
     results
 }
@@ -383,7 +402,7 @@ fn stage2_run_scratch_map[A, T: mod affine](
     sink slots: ChunkSeq[Option[T]],
     n: u64,
     lane_bytes: u64,
-    body: fn @copy(in A, u64) -> Option[T],
+    body: fn @copy(in A, u64) -> Option[T] eff [Alloc],
 ) -> ChunkSeq[Option[T]] {
     stage2_run_map(in data, sink slots, n, lane_bytes, body)
 }

@@ -1,10 +1,6 @@
-//! Under `vesper-port`, link the Vesper port in vesper/ and set
-//! cfg(vesper_port); see "Crates the compiler links" in
-//! docs/maintenance/porting-a-crate.md. Without it this package builds the
-//! Rust code, like the seed package (seed/), which has no build script.
+//! Link the Vesper implementation and validate its generated bindings.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The harness sets cfg(vesper_port); declare it either way.
     println!("cargo:rustc-check-cfg=cfg({})", vesper_port_harness::CFG);
     let port = vesper_port_harness::Port::new("beacon", "vesper")
         .binding("port/binding.rs")
@@ -17,7 +13,7 @@ fn main() {
 }
 
 /// The divergence checks, one per ported module (mirrored in BUILD.bazel
-/// and asserted by scripts/test-port-harness.sh).
+/// and checked by the Anvil divergence suite).
 #[cfg(feature = "vesper-port-divergent")]
 const EDITS: &[(&str, &str)] = &[
     // histogram.rs: the last bin of each octave lands in the next octave.

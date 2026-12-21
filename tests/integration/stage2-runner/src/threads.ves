@@ -1,0 +1,173 @@
+// Check the runner's raw exit values, worker counts and trap messages.
+// Host timeouts also fail before a partial observation can reach us.
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::reader::{consume, natural};
+
+const SHARED: Str = "workers_share_the_world_memory_and_keep_their_own_scratch";
+const NO_EPOCH: Str = "workers_run_in_a_module_compiled_without_epoch_checks";
+const BAD_IMPORT: Str = "a_module_importing_vcl_does_not_link";
+const WORKER_TRAP: Str = "a_worker_trap_still_fails_the_run_without_epoch_checks";
+const MAIN_TRAP: Str = "a_trap_in_thread_zero_stops_pool_workers_without_epoch_checks";
+const WAKE: Str = "a_worker_trap_wakes_thread_zero_instead_of_deadlocking_it";
+const PARKED: Str = "parked_workers_are_released_when_thread_zero_returns";
+const LIMIT: Str = "spawn_past_the_thread_limit_fails";
+const GUEST_DECOMMIT: Str = "a_guest_can_decommit_its_slab_pages";
+const DECOMMIT: Str = "decommit_zeroes_pages_and_returns_them";
+const SINGLE: Str = "a_single_shared_memory_is_the_world_and_the_pool_is_stopped";
+
+const SUCCESS: Str = "ok\n";
+const FAILURE: Str = "err\n";
+const REJECTED_REQUESTS: Str = "err\nerr\nerr\n";
+const VCL: Str = "vesper:cranelift/vcl@0.1.0";
+const NEW_DATA: Str = "vcl-data-new";
+const UNREACHABLE: Str = "unreachable";
+const TRAPPED: Str = "trapped";
+const INTERRUPT: Str = "interrupt";
+const WORKERS: u64 = 3;
+const LIMIT_COUNT: u64 = 1;
+const PAGES: u64 = 1024;
+const RETURNED_KIB: u64 = 49152;
+
+fn has(in text: Slice[u8], in expected: Str) -> bool {
+    find(in text, in expected.as_bytes()).is_some()
+}
+
+fn returned(in trace: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let full = match natural(in trace, inout at) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let after = match natural(in trace, inout at) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    // Platforms without RSS observations report zero. Else at least
+    // 48 MiB of the 64 MiB footprint must have been returned.
+    if full != 0 && (full < after || full -% after < RETURNED_KIB) {
+        return false;
+    }
+    for page in 0..PAGES {
+        if trace.try_get(at +% page) != Option::Some(0) {
+            return false;
+        }
+    }
+    at = at +% PAGES;
+    consume(in trace, inout at, in REJECTED_REQUESTS) && at == trace.len()
+}
+
+const CACHED: Str = "cached_code_reuses_compilation_but_starts_a_fresh_pool";
+const REUSED: Str = "a_reused_module_has_fresh_shared_memory_and_thread_ids";
+const PASSES: u64 = 2;
+const SAMPLE: Str = "sample\n";
+const SUMMARY: Str = "end\n";
+
+fn fresh(exit: u64, started: u64) -> bool {
+    // Spawn assigns consecutive IDs from one. Each worker adds its own
+    // ID to world memory, leaving the main thread's scratch zero.
+    let mut expected: u64 = 0;
+    for worker in 0..WORKERS {
+        expected = expected +% worker +% 1;
+    }
+    exit == expected && started == WORKERS
+}
+
+// All durations are in nanoseconds. Check each sample in order as well as
+// the boundary between compilation and execution on each prepared run.
+fn repeated(in trace: Slice[u8], cached: bool) -> Option[bool] {
+    let mut at: u64 = 0;
+    for pass in 0..PASSES {
+        let mut wall: u64 = 0;
+        let mut cpu: u64 = 0;
+        if !cached {
+            loop {
+                let mut cursor = at;
+                if !consume(in trace, inout cursor, in SAMPLE) {
+                    break;
+                }
+                at = cursor;
+                let next_wall = natural(in trace, inout at)?;
+                let next_cpu = natural(in trace, inout at)?;
+                if next_wall < wall || next_cpu < cpu {
+                    return Option::Some(false);
+                }
+                wall = next_wall;
+                cpu = next_cpu;
+            }
+            if !consume(in trace, inout at, in SUMMARY) {
+                return Option::Some(false);
+            }
+        }
+        let exit = natural(in trace, inout at)?;
+        let started = natural(in trace, inout at)?;
+        if !fresh(exit, started) {
+            return Option::Some(false);
+        }
+        if !cached {
+            let elapsed = natural(in trace, inout at)?;
+            let execution_cpu = natural(in trace, inout at)?;
+            let compilation = natural(in trace, inout at)?;
+            let compile_cpu = natural(in trace, inout at)?;
+            if compilation > elapsed
+                || wall > elapsed -% compilation
+                || cpu > execution_cpu
+                || (pass != 0 && (compilation != 0 || compile_cpu != 0))
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    if cached {
+        let misses = natural(in trace, inout at)?;
+        let hits = natural(in trace, inout at)?;
+        if misses != 1 || hits != PASSES -% 1 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(at == trace.len())
+}
+
+pub fn thread_case(in name: Str, in trace: Slice[u8]) -> bool {
+    if name == CACHED || name == REUSED {
+        return repeated(in trace, name == CACHED) == Option::Some(true);
+    }
+    if name == DECOMMIT {
+        return returned(in trace);
+    }
+    let mut at: u64 = 0;
+    if consume(in trace, inout at, in FAILURE) {
+        let msg = trace[at..trace.len()];
+        if name == BAD_IMPORT {
+            return has(in msg, in VCL) && has(in msg, in NEW_DATA);
+        }
+        if name == PARKED {
+            return has(in msg, in INTERRUPT);
+        }
+        if name == WAKE {
+            return has(in msg, in TRAPPED) && has(in msg, in UNREACHABLE);
+        }
+        return (name == MAIN_TRAP || name == WORKER_TRAP || name == SINGLE)
+            && has(in msg, in UNREACHABLE);
+    }
+    at = 0;
+    if !consume(in trace, inout at, in SUCCESS) {
+        return false;
+    }
+    let exit = match natural(in trace, inout at) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let started = match natural(in trace, inout at) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if at != trace.len() {
+        return false;
+    }
+    if name == SHARED || name == NO_EPOCH {
+        return fresh(exit, started);
+    }
+    name == PARKED
+        || (name == LIMIT && started == LIMIT_COUNT)
+        || (name == GUEST_DECOMMIT && exit == 0)
+}

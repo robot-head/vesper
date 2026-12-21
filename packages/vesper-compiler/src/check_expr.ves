@@ -4,7 +4,7 @@ fn c_expr(
     at: i64,
     env: CEnv,
     usage: i64,
-    row: i64,
+    row: CEffects,
     loans: CEnv,
     depth: i64,
     restricted: bool,
@@ -58,7 +58,7 @@ fn c_primary(
     at: i64,
     env: CEnv,
     usage: i64,
-    row: i64,
+    row: CEffects,
     loans: CEnv,
     depth: i64,
     restricted: bool,
@@ -99,7 +99,7 @@ fn c_literal_primary(
     at: i64,
     env: CEnv,
     usage: i64,
-    row: i64,
+    row: CEffects,
     loans: CEnv,
     depth: i64,
     restricted: bool,
@@ -153,7 +153,7 @@ fn c_literal_primary(
     }
 }
 
-fn c_wrapping_operands(name: Tok, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_operator_operands(name: Tok, env: CEnv, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let first = c_take(name.end, lparen_kind());
     let left = c_expr(first, env, c_consume_use(), row, loans, depth + 1, false);
@@ -193,8 +193,14 @@ fn c_widen_prefix() -> i64 { 0x776964656e5f }
 
 fn c_wrapping_u64_tail() -> i64 { 0x6e675f753634 }
 
-fn c_u64_conversion(name: Tok, env: CEnv, row: i64, loans: CEnv, depth: i64, widen: bool) -> CExpr
-    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+fn c_u64_conversion(
+    name: Tok,
+    env: CEnv,
+    row: CEffects,
+    loans: CEnv,
+    depth: i64,
+    widen: bool,
+) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let first = c_take(name.end, lparen_kind());
     let arg = c_expr(first, env, c_consume_use(), row, loans, depth + 1, false);
     let end = c_take(
@@ -230,7 +236,7 @@ fn c_name_primary(
     at: i64,
     env: CEnv,
     usage: i64,
-    row: i64,
+    row: CEffects,
     loans: CEnv,
     depth: i64,
     restricted: bool,
@@ -244,8 +250,10 @@ fn c_name_primary(
     };
     let slot = c_lookup(env, t, env.count);
     if slot >= 0 {
+        let binding = c_slot(env, slot);
+        let valid = c_receiver_access(binding.name, t);
         c_result(
-            c_slot(env, slot).ty,
+            binding.ty,
             t.end,
             c_use(env, slot, usage, loans, t.start, t.end),
             t.start,
@@ -253,7 +261,7 @@ fn c_name_primary(
             slot,
         )
     } else if c_wrapping_name(t) && c_kind(t.end) == lparen_kind() {
-        c_wrapping_operands(t, env, row, loans, depth)
+        c_operator_operands(t, env, row, loans, depth)
     } else {
         let f = c_find(t, fn_kind(), 0);
         let widen = c_literal_name(t, c_widen_u64_length(), c_widen_prefix(), u64_word(), 0);
@@ -289,7 +297,7 @@ fn c_nominal_primary(
     at: i64,
     env: CEnv,
     usage: i64,
-    row: i64,
+    row: CEffects,
     loans: CEnv,
     depth: i64,
     restricted: bool,
@@ -344,29 +352,12 @@ fn c_nominal_primary(
     }
 }
 
-fn c_compare(left: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_compare(left: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let op = c_kind(left.next);
     if op == eq_eq_kind() || op == ne_kind() {
-        let right = c_order(
-            c_postfix(
-                c_primary(
-                    c_next(left.next),
-                    left.env,
-                    c_consume_use(),
-                    row,
-                    loans,
-                    depth + 1,
-                    false,
-                ),
-                row,
-                loans,
-                depth + 1,
-            ),
-            row,
-            loans,
-            depth + 1,
-        );
+        let operand = c_operator_operand(left, row, loans, depth);
+        let right = c_order(operand, row, loans, depth + 1);
         let valid = c_expect_type(left.ty, right.ty, left.start, right.end);
         let valid = if c_mode(left.ty, 0) == c_linear_mode() {
             c_error(c_e_linear_unconsumed(), left.start, right.end)
@@ -391,16 +382,36 @@ fn c_compare(left: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
     }
 }
 
-fn c_wrapping_sum(left: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_operator_operand(left: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let start = c_next(left.next);
+    let usage = c_callee_usage(start, c_consume_use());
+    c_postfix(
+        c_primary(start, left.env, usage, row, loans, depth + 1, false),
+        row,
+        loans,
+        depth + 1,
+    )
+}
+
+fn c_wrapping_product(left: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if c_kind(left.next) == wrap_mul_kind() {
+        let right = c_operator_operand(left, row, loans, depth);
+        let product = c_wrapping_result(left, right, left.start, right.next);
+        c_wrapping_product(product, row, loans, depth)
+    } else {
+        left
+    }
+}
+
+fn c_wrapping_sum(first: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let left = c_wrapping_product(first, row, loans, depth);
     let op = c_kind(left.next);
     if op == wrap_add_kind() || op == wrap_sub_kind() {
-        let right = c_postfix(
-            c_primary(c_next(left.next), left.env, c_consume_use(), row, loans, depth + 1, false),
-            row,
-            loans,
-            depth + 1,
-        );
+        let operand = c_operator_operand(left, row, loans, depth);
+        let right = c_wrapping_product(operand, row, loans, depth);
         let sum = c_wrapping_result(left, right, left.start, right.next);
         c_wrapping_sum(sum, row, loans, depth)
     } else {
@@ -408,17 +419,12 @@ fn c_wrapping_sum(left: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
     }
 }
 
-fn c_order(first: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_order(first: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let left = c_wrapping_sum(first, row, loans, depth);
     let op = c_kind(left.next);
     if op >= lt_kind() && op <= ge_kind() {
-        let operand = c_postfix(
-            c_primary(c_next(left.next), left.env, c_consume_use(), row, loans, depth + 1, false),
-            row,
-            loans,
-            depth + 1,
-        );
+        let operand = c_operator_operand(left, row, loans, depth);
         let right = c_wrapping_sum(operand, row, loans, depth);
         let valid = c_expect_type(left.ty, right.ty, left.start, right.end);
         let valid = if op >= lt_kind() && !c_integer(left.ty) && left.ty.tag != c_f64_tag() {
@@ -448,7 +454,7 @@ fn c_extend_method() -> i64 { 0x657874656e64 }
 
 // A mutable receiver is reserved before its arguments run. A read-only
 // method has no outstanding loan once its scalar result is returned.
-fn c_sequence_index_call(value: CExpr, row: i64, loans: CEnv, depth: i64, write: bool) -> CExpr
+fn c_sequence_index_call(value: CExpr, row: CEffects, loans: CEnv, depth: i64, write: bool) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let open = c_next(c_next(value.next));
     let arg = c_take(open, lparen_kind());
@@ -463,30 +469,19 @@ fn c_sequence_index_call(value: CExpr, row: i64, loans: CEnv, depth: i64, write:
     } else {
         value.env
     };
-    let receiver = CBinding {
-        name: c_token(value.start),
-        ty: CType { tag: 0, at: value.place },
-        pass: if write {
-            c_reserved_inout_pass()
-        } else {
-            c_in_pass()
-        },
-    };
-    let active = c_push(loans, receiver);
-    let index = c_expr(arg, env, c_consume_use(), row, active, depth + 1, false);
-    let valid = c_expect_type(
-        CType { tag: c_int_tag(), at: u64_word() },
-        index.ty,
-        index.start,
-        index.end,
-    );
+    let receiver = c_loan(value, if write { c_inout_pass() } else { c_in_pass() });
+    let reserved = c_push(loans, receiver);
+    let index = c_expr(arg, env, c_consume_use(), row, reserved, depth + 1, false);
+    let index_ty = CType { tag: c_int_tag(), at: u64_word() };
+    let valid = c_expect_type(index_ty, index.ty, index.start, index.end);
+    let indexed = c_constrain(index.env, index.ty, index_ty);
     let last = if write {
         let rhs = c_expr(
             c_take(index.next, comma_kind()),
-            index.env,
+            indexed,
             c_consume_use(),
             row,
-            active,
+            reserved,
             depth + 1,
             false,
         );
@@ -496,14 +491,20 @@ fn c_sequence_index_call(value: CExpr, row: i64, loans: CEnv, depth: i64, write:
         index
     };
     let end = c_take(last.next, rparen_kind());
+    let valid = c_activate_call(reserved, loans.count, c_empty());
+    let updated = if write {
+        c_constrain(last.env, last.ty, item)
+    } else {
+        indexed
+    };
     let method = c_next(value.next);
     let checked = c_word(method, c_get_method()) || c_word(method, c_set_method());
     let ty = if checked {
         let failure = CType { tag: c_runtime_error_tag(), at: 0 };
-        let valid = if !c_row_satisfies(row, failure) {
+        let valid = if !c_row_satisfies(row.failures, failure) {
             c_error(c_e_effect_without_row(), value.start, end)
         } else {
-            c_abort_frame(last.env, 0, value.start, end)
+            c_abort_frame(updated, 0, value.start, end)
         };
         if write {
             CType { tag: c_unit_tag(), at: 0 }
@@ -515,10 +516,10 @@ fn c_sequence_index_call(value: CExpr, row: i64, loans: CEnv, depth: i64, write:
     } else {
         CType { tag: c_option_tag(), at: value.ty.at }
     };
-    c_result(ty, end, last.env, value.start, end, -1)
+    c_result(ty, end, updated, value.start, end, -1)
 }
 
-fn c_sequence_call(value: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_sequence_call(value: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let method = c_next(value.next);
     let open = c_next(method);
@@ -560,14 +561,7 @@ fn c_sequence_call(value: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
         c_use(value.env, value.place, c_mutate_use(), loans, value.start, value.end)
     };
     let env = if push {
-        let reserved = c_push(
-            loans,
-            CBinding {
-                name: c_token(value.start),
-                ty: CType { tag: 0, at: value.place },
-                pass: c_reserved_inout_pass(),
-            },
-        );
+        let reserved = c_push(loans, c_loan(value, c_inout_pass()));
         let item = c_expr(arg, env, c_consume_use(), row, reserved, depth + 1, false);
         let next = if c_kind(item.next) == comma_kind() {
             c_next(item.next)
@@ -581,6 +575,12 @@ fn c_sequence_call(value: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
         };
         let expected = c_element_type(value.ty, 0);
         let valid = c_expect_type(expected, item.ty, item.start, item.end);
+        let valid = c_activate_call(reserved, loans.count, c_empty());
+        let valid = if !row.inferred && !row.alloc {
+            c_error(c_e_effect_without_row(), value.start, end)
+        } else {
+            0
+        };
         c_constrain(item.env, item.ty, expected)
     } else {
         env
@@ -598,10 +598,101 @@ fn c_method_receiver(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[Ari
     c_take(c_next(name), lparen_kind())
 }
 
+// The receiver may name one field or a set of fields. Keep the position
+// of each branch so reservations can refer to the declaration's tokens.
+fn c_receiver_set_end(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let end = c_take(at, lower_kind());
+    if c_kind(end) != comma_kind() {
+        c_take(end, rbrace_kind())
+    } else if c_kind(c_next(end)) == rbrace_kind() {
+        c_next(c_next(end))
+    } else {
+        c_receiver_set_end(c_next(end))
+    }
+}
+
+fn c_receiver_end(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let next = c_take(c_pass_next(at), self_kind());
+    if c_kind(next) != dot_kind() {
+        next
+    } else {
+        let projection = c_next(next);
+        if c_kind(projection) == lbrace_kind() {
+            c_receiver_set_end(c_next(projection))
+        } else {
+            c_take(projection, lower_kind())
+        }
+    }
+}
+
+fn c_first_branch(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let next = c_take(c_pass_next(at), self_kind());
+    if c_kind(next) != dot_kind() {
+        -1
+    } else if c_kind(c_next(next)) == lbrace_kind() {
+        c_next(c_next(next))
+    } else {
+        c_next(next)
+    }
+}
+
+fn c_follow_branch(at: i64, stop: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let next = c_next(at);
+    if next >= stop || c_kind(next) != comma_kind() || c_kind(c_next(next)) == rbrace_kind() {
+        -1
+    } else {
+        c_next(next)
+    }
+}
+
+fn c_branch_names(at: i64, stop: i64, field: Tok) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+    at >= 0
+        && (c_name(c_token(at), field) || c_branch_names(c_follow_branch(at, stop), stop, field))
+}
+
+fn c_validate_receiver(owner: Tok, at: i64, start: i64, end: i64) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let mut field = c_first_branch(at);
+    if field >= 0 {
+        let stop = c_receiver_end(at);
+        let decl = c_find(owner, struct_kind(), 0);
+        while field >= 0 {
+            let name = c_token(field);
+            let rest = c_follow_branch(field, stop);
+            let valid = if decl < 0 || !c_duplicate_field(name, c_next(c_decl(decl).body), true) {
+                c_error(c_e_invalid_place(), start, end)
+            } else if c_branch_names(rest, stop, name) {
+                c_error(c_e_loan_conflict(), start, end)
+            } else {
+                0
+            };
+            field = rest;
+        }
+    }
+    0
+}
+
+fn c_receiver_access(binding: Tok, name: Tok) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if binding.kind != self_kind() || c_kind(binding.end) != dot_kind() {
+        0
+    } else if c_kind(name.end) != dot_kind() {
+        c_error(c_e_outside_projection(), name.start, name.end)
+    } else {
+        let field = c_token(c_next(name.end));
+        let first = c_first_branch(binding.start);
+        if c_branch_names(first, c_receiver_end(binding.start), field) {
+            0
+        } else {
+            c_error(c_e_outside_projection(), name.start, field.end)
+        }
+    }
+}
+
 fn c_method_signature(at: i64) -> CSignature
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let receiver = c_method_receiver(at);
-    let next = c_take(c_pass_next(receiver), self_kind());
+    let next = c_receiver_end(receiver);
     let valid = if c_kind(receiver) == sink_kind() {
         c_unsupported(c_rule_item(), receiver)
     } else {
@@ -639,8 +730,10 @@ fn c_check_methods(owner: Tok, at: i64) -> i64
             name: c_token(c_pass_next(receiver)),
             ty,
             pass: c_pass(c_kind(receiver)),
+            branch: -1,
         };
         let end = c_group(sig.body, 0);
+        let valid = c_validate_receiver(owner, receiver, c_token(sig.body).start, end);
         let name = c_token(c_next(at));
         let valid = if c_method_find(end, name) >= 0 {
             c_error(c_e_reserved_type(), name.start, name.end)
@@ -660,7 +753,7 @@ fn c_check_methods(owner: Tok, at: i64) -> i64
     }
 }
 
-fn c_method_call(value: CExpr, field: Tok, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_method_call(value: CExpr, field: Tok, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let block = c_find(c_token(value.ty.at), impl_kind(), 0);
     let method = if block < 0 {
@@ -674,12 +767,34 @@ fn c_method_call(value: CExpr, field: Tok, row: i64, loans: CEnv, depth: i64) ->
         0
     };
     let sig = c_method_signature(method);
-    let mutable = c_kind(c_method_receiver(method)) == inout_kind();
-    let env = if mutable {
-        c_use(value.env, value.place, c_mutate_use(), loans, value.start, field.end)
-    } else {
-        value.env
-    };
+    let receiver = c_method_receiver(method);
+    let mutable = c_kind(receiver) == inout_kind();
+    let pass = if mutable { c_inout_pass() } else { c_in_pass() };
+    let stop = c_receiver_end(receiver);
+    let mut branch = c_first_branch(receiver);
+    let mut reserved = loans;
+    let mut env = value.env;
+    // The written place alone denotes the whole receiver. Each named
+    // branch extends that place and reserves only the corresponding field.
+    let mut more = true;
+    while more {
+        if mutable {
+            env = c_use_path(
+                env,
+                value.place,
+                c_mutate_use(),
+                loans,
+                value.start,
+                value.end,
+                branch,
+            );
+        }
+        reserved = c_push(reserved, c_projected_loan(value, pass, branch));
+        if branch >= 0 {
+            branch = c_follow_branch(branch, stop);
+        }
+        more = branch >= 0;
+    }
     let first = c_next(field.end);
     let end = c_group(field.end, 0);
     let valid = if c_arg_count(first) != c_param_count(sig.params, true) {
@@ -687,17 +802,18 @@ fn c_method_call(value: CExpr, field: Tok, row: i64, loans: CEnv, depth: i64) ->
     } else {
         0
     };
-    let receiver = CBinding {
-        name: c_token(value.start),
-        ty: CType { tag: 0, at: value.place },
-        pass: if mutable {
-            c_reserved_inout_pass()
-        } else {
-            c_in_pass()
-        },
-    };
-    let active = c_push(c_live_loans(loans, 0, c_empty()), receiver);
-    let args = c_args(first, sig.params, true, env, row, active, depth + 1, -1, -1);
+    let args = c_args(
+        first,
+        sig.params,
+        true,
+        env,
+        row,
+        reserved,
+        loans.count,
+        depth + 1,
+        c_empty(),
+        sig.result,
+    );
     let valid = c_require_row(sig.effects, row, args.env, value.start, end);
     c_result(sig.result, args.next, args.env, value.start, end, -1)
 }
@@ -715,8 +831,8 @@ fn c_named_field(at: i64, name: Tok) -> CType
 }
 
 // A scalar field read takes a snapshot. Writes and aggregate arguments
-// retain the root slot so they conflict with an outstanding reservation.
-fn c_project_field(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) -> CExpr
+// retain the root slot and the complete projection path.
+fn c_project_field(value: CExpr, usage: i64, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let field = c_token(c_next(value.next));
     let owner = c_find(c_token(value.ty.at), struct_kind(), 0);
@@ -728,7 +844,7 @@ fn c_project_field(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) 
     let ty = c_named_field(c_next(c_decl(owner).body), field);
     let valid = if c_mode(ty, 0) != c_copy_mode()
         && c_kind(field.end) != dot_kind()
-        && (usage != c_read_use() || c_kind(field.end) == eq_kind())
+        && (usage == c_consume_use() || c_kind(field.end) == eq_kind())
     {
         c_unsupported(c_rule_projection(), field.start)
     } else {
@@ -746,12 +862,35 @@ fn c_project_field(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) 
     }
 }
 
-fn c_postfix(value: CExpr, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_unwrap_or_length() -> i64 { 9 }
+
+fn c_unwrap_or_head() -> i64 { 0x756e77726170 }
+
+fn c_unwrap_or_tail() -> i64 { 0x5f6f72 }
+
+fn c_option_fallback(value: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let item = c_element_type(value.ty, 0);
+    let valid = if c_mode(item, 0) != c_copy_mode() {
+        c_unsupported(c_rule_projection(), value.next)
+    } else {
+        0
+    };
+    let open = c_next(c_next(value.next));
+    let start = c_take(open, lparen_kind());
+    let fallback = c_expr(start, value.env, c_consume_use(), row, loans, depth + 1, false);
+    let end = c_take(fallback.next, rparen_kind());
+    let valid = c_expect_type(item, fallback.ty, fallback.start, fallback.end);
+    let env = c_constrain(fallback.env, fallback.ty, item);
+    c_result(item, end, env, value.start, end, -1)
+}
+
+fn c_postfix(value: CExpr, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     c_postfix_use(value, c_consume_use(), row, loans, depth)
 }
 
-fn c_postfix_use(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_postfix_use(value: CExpr, usage: i64, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let k = c_kind(value.next);
     if k == dot_kind()
@@ -783,14 +922,27 @@ fn c_postfix_use(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) ->
             || c_word(c_next(value.next), c_get_method())
             || c_word(c_next(value.next), c_set_method()))
     {
-        c_sequence_index_call(
+        let indexed = c_sequence_index_call(
             value,
             row,
             loans,
             depth + 1,
             c_index_method(c_next(value.next), c_try_set_method())
                 || c_word(c_next(value.next), c_set_method()),
+        );
+        c_postfix_use(indexed, usage, row, loans, depth + 1)
+    } else if k == dot_kind()
+        && value.ty.tag == c_option_tag()
+        && c_literal_name(
+            c_token(c_next(value.next)),
+            c_unwrap_or_length(),
+            c_unwrap_or_head(),
+            c_unwrap_or_tail(),
+            0,
         )
+    {
+        let item = c_option_fallback(value, row, loans, depth + 1);
+        c_postfix_use(item, usage, row, loans, depth + 1)
     } else if k == dot_kind() && value.ty.tag == c_sequence_tag() {
         c_sequence_call(value, row, loans, depth + 1)
     } else if k == dot_kind()
@@ -820,12 +972,7 @@ fn c_postfix_use(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) ->
             -1
         };
         let open = if type_at >= 0 {
-            let parsed = c_type(type_at, depth + 1);
-            if c_mode(parsed.ty, 0) == c_linear_mode() {
-                c_unsupported(c_rule_generics(), type_at)
-            } else {
-                c_take(parsed.next, rbracket_kind())
-            }
+            c_group(value.next, 0)
         } else {
             value.next
         };
@@ -842,11 +989,7 @@ fn c_postfix_use(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) ->
         } else {
             -1
         };
-        let valid = if (binder < 0) != (type_at < 0) {
-            c_error(c_e_type_arity(), value.start, end)
-        } else {
-            0
-        };
+        let types = c_type_arguments(binder, type_at, value.start, end, depth + 1);
         let count = c_arg_count(c_take(open, lparen_kind()));
         let expected = c_param_count(sig.params, named);
         let valid = if count != expected {
@@ -860,21 +1003,20 @@ fn c_postfix_use(value: CExpr, usage: i64, row: i64, loans: CEnv, depth: i64) ->
             named,
             value.env,
             row,
-            c_live_loans(loans, 0, c_empty()),
+            loans,
+            loans.count,
             depth + 1,
-            binder,
-            type_at,
+            types,
+            sig.result,
         );
+        let valid = if args.ty.tag < 0 {
+            c_error(c_e_type_arity(), value.start, end)
+        } else {
+            0
+        };
         let effects = c_require_row(sig.effects, row, args.env, value.start, end);
         c_postfix(
-            c_result(
-                c_inst_type(sig.result, binder, type_at),
-                args.next,
-                args.env,
-                value.start,
-                end,
-                -1,
-            ),
+            c_result(args.ty, args.next, args.env, value.start, end, -1),
             row,
             loans,
             depth + 1,
@@ -925,6 +1067,73 @@ fn c_param_count(at: i64, named: bool) -> i64
     }
 }
 
+fn c_no_type_argument() -> CType {
+    CType { tag: -1, at: 0 }
+}
+
+// Keep type substitutions separate from value bindings. Omission leaves
+// each parameter open independently, while an explicit list must be full.
+fn c_type_arguments(first: i64, written: i64, start: i64, end: i64, depth: i64) -> CEnv
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let mut types = c_empty();
+    let mut binder = first;
+    let mut arg = written;
+    while binder >= 0 && c_kind(binder) != rbracket_kind() {
+        // Type bindings use the pass slot for the written argument offset.
+        // A negative offset denotes an omitted argument.
+        let offset = arg;
+        let ty = if arg < 0 {
+            c_no_type_argument()
+        } else {
+            if c_kind(arg) == rbracket_kind() {
+                let invalid = c_error(c_e_type_arity(), start, end);
+            }
+            let parsed = c_type(arg, depth);
+            if c_mode(parsed.ty, 0) == c_linear_mode() {
+                let unsupported = c_unsupported(c_rule_generics(), arg);
+            }
+            arg = if c_kind(parsed.next) == comma_kind() {
+                c_next(parsed.next)
+            } else {
+                parsed.next
+            };
+            parsed.ty
+        };
+        types = c_push(types, CBinding { name: c_token(binder), ty, pass: offset, branch: -1 });
+        binder = c_next_binder(binder);
+    }
+    if written >= 0 && (first < 0 || c_kind(arg) != rbracket_kind()) {
+        let invalid = c_error(c_e_type_arity(), start, end);
+    }
+    types
+}
+
+fn c_parameter_index(types: CEnv, ty: CType) -> i64
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if types.count != 0 && ty.tag == c_nominal_tag() {
+        c_lookup(types, c_token(ty.at), types.count)
+    } else {
+        -1
+    }
+}
+
+fn c_call_result(types: CEnv, result: CType) -> CType
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let mut i = 0;
+    while i < types.count {
+        if c_slot(types, i).ty.tag < 0 {
+            return c_no_type_argument();
+        }
+        i = i + 1;
+    }
+    let index = c_parameter_index(types, result);
+    if index < 0 {
+        c_container_type(types, result)
+    } else {
+        c_slot(types, index).ty
+    }
+}
+
 // A container holds the source offset of its element. Keep the call's
 // binder and actual with that offset until the element is inspected.
 // Each offset is below c_start_scale() by c_max_source_len(), so three
@@ -935,12 +1144,39 @@ fn c_inst_type(ty: CType, binder: i64, actual: i64) -> CType
         ty
     } else if ty.tag == c_nominal_tag() && c_name(c_token(ty.at), c_token(binder)) {
         c_type(actual, 0).ty
-    } else if ty.tag == c_option_tag() || ty.tag == c_sequence_tag() || ty.tag == c_slice_tag() {
+    } else if c_container(ty) {
         let scale = c_start_scale();
         let substitution = binder * scale + actual;
         CType { tag: ty.tag, at: substitution * scale + ty.at }
     } else {
         ty
+    }
+}
+
+fn c_container(ty: CType) -> bool {
+    ty.tag == c_option_tag() || ty.tag == c_sequence_tag() || ty.tag == c_slice_tag()
+}
+
+// Every supported container has one child. Resolve the binder of the
+// innermost element, which need not be the first parameter of the call.
+fn c_container_type(types: CEnv, ty: CType) -> CType
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if types.count == 0 || !c_container(ty) {
+        return ty;
+    }
+    let mut leaf = ty;
+    while c_container(leaf) {
+        leaf = c_element_type(leaf, 0);
+    }
+    let index = c_parameter_index(types, leaf);
+    if index < 0 {
+        return ty;
+    }
+    let binding = c_slot(types, index);
+    if binding.pass < 0 {
+        ty
+    } else {
+        c_inst_type(ty, binding.name.start, binding.pass)
     }
 }
 
@@ -956,27 +1192,70 @@ fn c_element_type(container: CType, depth: i64) -> CType
     }
 }
 
+// When inferring from a container, remember the actual element spelling
+// as well as its type. A nested call may already have substituted it.
+fn c_infer_container(types: CEnv, formal: CType, value: CExpr) -> CEnv
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if types.count == 0 || !c_container(formal) {
+        return types;
+    }
+    let mut expected = formal;
+    let mut actual = value.ty;
+    let mut offset = -1;
+    let scale = c_start_scale();
+    while c_container(expected) && expected.tag == actual.tag {
+        offset = c_mod(actual.at, scale);
+        if actual.at >= scale {
+            let substitution = c_div(actual.at, scale);
+            let source = c_type(offset, 0).ty;
+            if source.tag == c_nominal_tag()
+                && c_name(c_token(source.at), c_token(c_div(substitution, scale)))
+            {
+                offset = c_mod(substitution, scale);
+            }
+        }
+        expected = c_element_type(expected, 0);
+        actual = c_element_type(actual, 0);
+    }
+    let index = c_parameter_index(types, expected);
+    if index < 0 || offset < 0 {
+        return types;
+    }
+    let old = c_slot(types, index);
+    if old.pass >= 0 {
+        return types;
+    }
+    if old.ty.tag >= 0 {
+        let valid = c_expect_type(old.ty, actual, value.start, value.end);
+    }
+    if c_mode(actual, 0) == c_linear_mode() {
+        let unsupported = c_unsupported(c_rule_generics(), value.start);
+    }
+    let before = CEnv { slots: types.slots, count: index, moved: types.moved };
+    let changed = c_push(before, CBinding { name: old.name, ty: actual, pass: offset, branch: -1 });
+    CEnv { slots: changed.slots, count: types.count, moved: types.moved }
+}
+
+// A missing type argument is inferred from the value arguments. Retain
+// literal masks and their binding origins across generic calls, so a later
+// typed argument or the use of the result can settle the integer kind.
 fn c_args(
     at: i64,
     param: i64,
     named: bool,
     env: CEnv,
-    row: i64,
+    row: CEffects,
     loans: CEnv,
+    first: i64,
     depth: i64,
-    binder: i64,
-    actual: i64,
+    types: CEnv,
+    result: CType,
 ) -> CExpr eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(at) == rparen_kind() {
-        c_result(CType { tag: c_unit_tag(), at: 0 }, c_next(at), env, at, c_next(at), -1)
+        let valid = c_activate_call(loans, first, c_empty());
+        c_result(c_call_result(types, result), c_next(at), env, at, c_next(at), -1)
     } else {
         let p = c_param(param, named, 0);
-        let p = CParam {
-            name: p.name,
-            ty: c_inst_type(p.ty, binder, actual),
-            pass: p.pass,
-            next: p.next,
-        };
         let k = c_kind(at);
         let explicit = k == in_kind() || k == inout_kind() || k == sink_kind();
         let arg = c_pass_next(at);
@@ -992,12 +1271,27 @@ fn c_args(
             0
         };
         let value = c_expr(arg, env, p.pass, row, loans, depth + 1, false);
+        let types = c_infer_container(types, p.ty, value);
+        let index = c_parameter_index(types, p.ty);
+        let actual = if index < 0 {
+            c_container_type(types, p.ty)
+        } else {
+            c_slot(types, index).ty
+        };
+        let expected = if index >= 0 && actual.tag < 0 {
+            if c_mode(value.ty, 0) == c_linear_mode() {
+                let unsupported = c_unsupported(c_rule_generics(), value.start);
+            }
+            value.ty
+        } else {
+            actual
+        };
         let valid = if p.pass == c_inout_pass() && value.place < 0 {
             c_error(c_e_invalid_place(), value.start, value.end)
         } else {
             0
         };
-        let valid = if p.pass == c_inout_pass() && !c_compatible(value.ty, p.ty, 0) {
+        let valid = if p.pass == c_inout_pass() && !c_compatible(value.ty, expected, 0) {
             c_error(c_e_capability_escape(), value.start, value.end)
         } else {
             0
@@ -1007,7 +1301,7 @@ fn c_args(
         } else {
             0
         };
-        let valid = c_expect_type(p.ty, value.ty, value.start, value.end);
+        let valid = c_expect_type(expected, value.ty, value.start, value.end);
         let valid = if p.pass != c_sink_pass()
             && value.place < 0
             && c_mode(value.ty, 0) == c_linear_mode()
@@ -1017,28 +1311,25 @@ fn c_args(
             0
         };
         let scalar = value.ty.tag == c_bool_tag()
+            || value.ty.tag == c_unit_tag()
             || value.ty.tag == c_f64_tag()
             || c_integer(value.ty);
-        let valid = if value.place >= 0 {
-            c_arg_overlap(loans, 0, value.place, p.pass, scalar, value.start, value.end)
+        // Locating a field reads its base. Check the write permission
+        // against the entire projected place after evaluating its path.
+        let checked = if p.pass == c_inout_pass() {
+            c_use(value.env, value.place, c_mutate_use(), loans, value.start, value.end)
         } else {
-            0
+            value.env
         };
-        let loans = if value.place < 0 {
+        // Sinks transfer ownership at evaluation and scalar reads take a
+        // snapshot. Neither retains an address through the call.
+        let loans = if value.place < 0
+            || p.pass == c_sink_pass()
+            || (scalar && p.pass == c_in_pass())
+        {
             loans
         } else {
-            c_push(
-                loans,
-                CBinding {
-                    name: c_token(value.start),
-                    ty: CType { tag: 0, at: value.place },
-                    pass: if p.pass == c_inout_pass() {
-                        c_reserved_inout_pass()
-                    } else {
-                        p.pass
-                    },
-                },
-            )
+            c_push(loans, c_loan(value, p.pass))
         };
         let next = if c_kind(value.next) == comma_kind() {
             c_next(value.next)
@@ -1050,8 +1341,18 @@ fn c_args(
         } else {
             p.next
         };
-        let constrained = c_constrain(value.env, value.ty, p.ty);
-        c_args(next, next_param, named, constrained, row, loans, depth, binder, actual)
+        let constrained = c_constrain(checked, expected, value.ty);
+        let updated = if index < 0 {
+            types
+        } else {
+            let inferred = if c_open_literal(expected) {
+                c_join_type(expected, value.ty, expected.at, value.end)
+            } else {
+                expected
+            };
+            c_set_type(types, index, inferred)
+        };
+        c_args(next, next_param, named, constrained, row, loans, first, depth, updated, result)
     }
 }
 
@@ -1066,41 +1367,7 @@ fn c_argument_end(at: i64, last: i64) -> i64
     }
 }
 
-// Check the arguments that would be live together at activation. A scalar
-// read after an inout reservation is evaluated into a word before the call;
-// an aggregate, even a copy struct, still aliases the callee's argument.
-fn c_arg_overlap(
-    loans: CEnv,
-    i: i64,
-    slot: i64,
-    pass: i64,
-    scalar: bool,
-    start: i64,
-    end: i64,
-) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
-    if i == loans.count {
-        0
-    } else {
-        let b = c_slot(loans, i);
-        let snapshot = b.pass == c_reserved_inout_pass() && scalar && pass != c_inout_pass();
-        let active = if b.pass == c_reserved_inout_pass() {
-            c_inout_pass()
-        } else {
-            b.pass
-        };
-        let valid = if b.ty.at == slot
-            && !snapshot
-            && (pass != c_in_pass() || active != c_in_pass())
-        {
-            c_error(c_e_loan_conflict(), start, end)
-        } else {
-            0
-        };
-        c_arg_overlap(loans, i + 1, slot, pass, scalar, start, end)
-    }
-}
-
-fn c_assign(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
+fn c_assign(at: i64, env: CEnv, row: CEffects, loans: CEnv, depth: i64) -> CExpr
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let name = c_token(at);
     let slot = c_lookup(env, name, env.count);
@@ -1130,13 +1397,24 @@ fn c_assign(at: i64, env: CEnv, row: i64, loans: CEnv, depth: i64) -> CExpr
 fn c_place_shape(at: i64, end: i64) -> bool
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let t = c_token(at);
-    if t.kind == lower_kind() {
-        t.end == end
-    } else if t.kind == lparen_kind() && c_group(at, 0) == end {
-        c_place_shape(t.end, c_argument_end(t.end, 0))
+    if t.kind == lower_kind() || t.kind == self_kind() {
+        c_place_suffix(t.end, end)
+    } else if t.kind == lparen_kind() {
+        let inner = c_argument_end(t.end, 0);
+        c_kind(inner) == rparen_kind()
+            && c_place_shape(t.end, inner)
+            && c_place_suffix(c_next(inner), end)
     } else {
         false
     }
+}
+
+fn c_place_suffix(at: i64, end: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+    at == end
+        || (at < end
+            && c_kind(at) == dot_kind()
+            && c_kind(c_next(at)) == lower_kind()
+            && c_place_suffix(c_next(c_next(at)), end))
 }
 
 // Calling a function owns the callee, independently of the result's usage.

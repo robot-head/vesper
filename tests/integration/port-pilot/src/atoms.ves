@@ -1,0 +1,184 @@
+use @vesper-test/host::reader::{consume, fixture, natural};
+
+const WORD: Str = "u64_operations_match_rust_atomics";
+const FLAG: Str = "bool_operations_match_rust_atomics";
+const NARROW: Str = "narrow_and_signed_cells_wrap_at_their_own_width";
+const RING: Str = "ring_slots_are_rust_atomics_in_place";
+const RING_WORD: Str = "ring_u64_operations_match_rust_atomics";
+const RING_MIXED: Str = "ring_bool_and_narrow_slots_match_rust_atomics";
+const EDGE_STEPS: u64 = 4000;
+const RING_STEPS: u64 = 6000;
+const CAPACITY: u64 = 64;
+const WORD_OPS: u64 = 9;
+const FLAG_OPS: u64 = 7;
+const MIXED_OPS: u64 = 5;
+const STORE: u64 = 1;
+const MARK_STORE: u64 = 0;
+const NARROW_STORE: u64 = 3;
+const WIDTH_RESULTS: u64 = 8;
+const LINE_FEED: u8 = 10;
+const SLOT_STEP: u64 = 3;
+const CHANGED_SLOT: u64 = 5;
+const CHANGED_VALUE: u64 = 99;
+
+// A pair is a Vesper result and the independent Rust atomic result.
+// Check both lines and move the cursor only after a complete match.
+fn pair(in trace: Slice[u8], inout at: u64) -> bool {
+    let start = at;
+    for i in start..trace.len() {
+        if trace.try_get(i) == Option::Some(LINE_FEED) {
+            let mut next = i +% 1;
+            for j in start..next {
+                if trace.try_get(j) != trace.try_get(next) {
+                    return false;
+                }
+                next = next +% 1;
+            }
+            at = next;
+            return i > start;
+        }
+    }
+    false
+}
+
+fn operations(in trace: Slice[u8], inout at: u64, count: u64, ops: u64) -> bool {
+    for _ in 0..count {
+        let op = natural(in trace, inout at).unwrap_or(ops);
+        if op >= ops {
+            return false;
+        }
+        let store = if ops == MIXED_OPS {
+            op == MARK_STORE || op == NARROW_STORE
+        } else {
+            op == STORE
+        };
+        // Stores have no return. Every step also observes the final
+        // cell through its borrowed mirror, both cells in the mixed run.
+        if !store && !pair(in trace, inout at) {
+            return false;
+        }
+        if !pair(in trace, inout at) {
+            return false;
+        }
+        if ops == MIXED_OPS && !pair(in trace, inout at) {
+            return false;
+        }
+    }
+    true
+}
+
+fn narrow(in trace: Slice[u8], inout at: u64) -> bool {
+    for _ in 0..(EDGE_STEPS *% WIDTH_RESULTS) {
+        if !pair(in trace, inout at) {
+            return false;
+        }
+    }
+    consume(
+        in trace,
+        inout at,
+        in "250\n4\n4\n2147483647\n-2147483648\n-2147483648\nOk(-9223372036854775808)\nErr(9223372036854775807)\n9223372036854775807\n9\n",
+    )
+        && pair(in trace, inout at)
+}
+
+fn ring(in trace: Slice[u8], inout at: u64) -> bool {
+    if !consume(in trace, inout at, in "64\n63\n64\n64\n64\ntrue\n") {
+        return false;
+    }
+    for i in 0..CAPACITY {
+        let initial = i *% SLOT_STEP;
+        if natural(in trace, inout at) != Option::Some(initial)
+            || natural(in trace, inout at) != Option::Some(initial)
+            || natural(in trace, inout at) != Option::Some(initial +% 1)
+        {
+            return false;
+        }
+    }
+    for i in 0..CAPACITY {
+        let expected = if i == CHANGED_SLOT {
+            CHANGED_VALUE
+        } else {
+            i *% SLOT_STEP +% 1
+        };
+        if natural(in trace, inout at) != Option::Some(expected) {
+            return false;
+        }
+    }
+    natural(in trace, inout at) == Option::Some(CHANGED_VALUE)
+        && pair(in trace, inout at)
+        && consume(in trace, inout at, in "1007\ntrue\nfalse\n2147483647\n-2147483648\n64\n64\n")
+}
+
+pub fn atoms(in name: Str, in trace: Slice[u8]) -> Option[bool] {
+    let mut at: u64 = 0;
+    let valid = if name == WORD {
+        operations(in trace, inout at, EDGE_STEPS, WORD_OPS)
+    } else if name == FLAG {
+        operations(in trace, inout at, EDGE_STEPS, FLAG_OPS)
+    } else if name == RING_WORD {
+        if !operations(in trace, inout at, RING_STEPS, WORD_OPS) {
+            return Option::Some(false);
+        }
+        for _ in 0..CAPACITY {
+            if !pair(in trace, inout at) {
+                return Option::Some(false);
+            }
+        }
+        true
+    } else if name == RING_MIXED {
+        operations(in trace, inout at, RING_STEPS, MIXED_OPS)
+    } else if name == RING {
+        ring(in trace, inout at)
+    } else if name == NARROW {
+        narrow(in trace, inout at)
+    } else {
+        return Option::None;
+    };
+    // Last field is the live allocation delta, after the handle drops.
+    Option::Some(valid && natural(in trace, inout at) == Option::Some(0) && at == trace.len())
+}
+
+const HANDLE_CELLS_ARE_RUST_ATOMICS: Str = "handle_cells_are_rust_atomics";
+const DROPPING_A_HANDLE_FREES_ITS_CELLS: Str = "dropping_a_handle_frees_its_cells";
+const VESPER_AND_RUST_THREADS_RACE_ON_ONE_COUNTER: Str = "vesper_and_rust_threads_race_on_one_counter";
+const COMPARE_EXCHANGE_ELECTS_ONE_OWNER_ACROSS_LANGUAGES: Str = "compare_exchange_elects_one_owner_across_languages";
+const LATCH_TOGGLES_FROM_BOTH_LANGUAGES_KEEP_PARITY: Str = "latch_toggles_from_both_languages_keep_parity";
+const HANDLES_MOVE_AND_SHARE_ACROSS_THREADS: Str = "handles_move_and_share_across_threads";
+const DROPPING_A_RING_FREES_EVERY_SLOT: Str = "dropping_a_ring_frees_every_slot";
+const VESPER_AND_RUST_THREADS_RACE_ON_RING_SLOTS: Str = "vesper_and_rust_threads_race_on_ring_slots";
+const RING_HANDS_VALUES_ACROSS_LANGUAGES_EXACTLY_ONCE: Str = "ring_hands_values_across_languages_exactly_once";
+const RINGS_ARE_SEND_AND_SYNC: Str = "rings_are_send_and_sync";
+
+pub fn atoms_case(in name: Str) -> Option[String] eff [Alloc] {
+    if name == HANDLE_CELLS_ARE_RUST_ATOMICS {
+        return fixture(in "77\n0\nfalse\n41\n41\n42\ntrue\n-5\n77\n0\n");
+    }
+    if name == DROPPING_A_HANDLE_FREES_ITS_CELLS {
+        return fixture(in "0\n");
+    }
+    if name == VESPER_AND_RUST_THREADS_RACE_ON_ONE_COUNTER {
+        return fixture(in "160000\n0\n");
+    }
+    if name == COMPARE_EXCHANGE_ELECTS_ONE_OWNER_ACROSS_LANGUAGES {
+        return fixture(in "2000\n2000\n0\n");
+    }
+    if name == LATCH_TOGGLES_FROM_BOTH_LANGUAGES_KEEP_PARITY {
+        return fixture(in "false\n0\n");
+    }
+    if name == HANDLES_MOVE_AND_SHARE_ACROSS_THREADS {
+        return fixture(in "5\n0\n");
+    }
+    if name == DROPPING_A_RING_FREES_EVERY_SLOT {
+        return fixture(in "0\n");
+    }
+    if name == VESPER_AND_RUST_THREADS_RACE_ON_RING_SLOTS {
+        return fixture(in "30000\n5000\n5000\n0\n");
+    }
+    if name == RING_HANDS_VALUES_ACROSS_LANGUAGES_EXACTLY_ONCE {
+        return fixture(in "4000\n8002000\n0\n");
+    }
+    if name == RINGS_ARE_SEND_AND_SYNC {
+        return fixture(in "32\n");
+    }
+    Option::None
+}

@@ -1,0 +1,170 @@
+// The file exporter carries OTLP JSON from independent Go decoders. Compare
+// both signal families and the decoded Arrow columns on the reverse path.
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+use self::observations::{CUMULATIVE, GAUGE, SUM, pair, same};
+
+const INBOUND: Str = "collector-in";
+const INBOUND_TLS: Str = "collector-in-tls";
+const OUTBOUND: Str = "collector-out";
+const OUTBOUND_TLS: Str = "collector-out-tls";
+const STATUS_OK: u64 = 0;
+const UNAUTHENTICATED: Str = "Some(Unauthenticated)";
+const TRACE_STATE: Str = "vesper=1";
+const EVENT: Str = "vesper.accepted";
+const SERVICE: Str = "Some(Str(\"via-go-encoder\"))";
+const PLACEMENT: Str = "Some(Map([(\"region\", Str(\"eu-west\")), (\"zones\", Slice([Int(1), Int(2)]))]))";
+const DIGEST: Str = "Some(Bytes([0, 1, 98, 101, 97, 99, 111, 110, 255]))";
+const LARGEST: f64 = 1073741824.0;
+const PRIVATE: Str = "alice@example.com";
+const UNAUTHORIZED: Str = "intruder";
+
+fn trace_fields(in text: Slice[u8]) -> bool {
+    for value in [
+        "5ee500000000000000000000000000ab",
+        "\"spanId\":\"0000000000000001\"",
+        "\"parentSpanId\":\"0000000000000001\"",
+        "/arrow/a",
+        "/arrow/b",
+        "/arrow/c",
+        "/arrow/d",
+        "\"kind\":2",
+        "beacon-otap",
+        "vesper.interop",
+        "scope.kind",
+        "\"kvlistValue\"",
+        "\"arrayValue\"",
+        "\"bytesValue\":\"AAFiZWFjb27/\"",
+        "eu-west",
+        "otap log",
+        "vesper.login_failed",
+        "beacon-otlp",
+        "/otlp/a",
+        "otlp log",
+    ] {
+        if find(in text, in value.as_bytes()) == Option::None {
+            return false;
+        }
+    }
+    find(in text, in TRACE_STATE.as_bytes()) != Option::None
+        && find(in text, in EVENT.as_bytes()) != Option::None
+}
+
+fn exported(in text: Slice[u8], in scale: Slice[u8]) -> bool {
+    for value in [
+        "\"gauge\"",
+        "\"asInt\":\"7\"",
+        "\"asDouble\":1.5",
+        "\"isMonotonic\":true",
+        "\"exponentialHistogram\"",
+        "\"exemplars\"",
+        "\"sum\":555",
+        "\"min\":5",
+        "\"max\":500",
+        "rpc.method",
+        "otap.queue.depth",
+        "otap.bytes.sent",
+        "otap.rpc.duration",
+        "otap.rpc.size",
+        "otlp.queue.depth",
+        "otlp.bytes.sent",
+        "otlp.rpc.duration",
+        "otlp.rpc.size",
+        "[REDACTED]",
+    ] {
+        if find(in text, in value.as_bytes()) == Option::None {
+            return false;
+        }
+    }
+    trace_fields(in text)
+        && find(in text, in PRIVATE.as_bytes()) == Option::None
+        && find(in text, in UNAUTHORIZED.as_bytes()) == Option::None
+        && scale.len() > 0
+        && find(in text, in scale) != Option::None
+}
+
+fn inbound(in t: Slice[u8], inout at: u64, tls: bool) -> Option[bool] {
+    if word(in t, inout at)? != STATUS_OK
+        || word(in t, inout at)? != STATUS_OK
+        || word(in t, inout at)? != 1
+        || word(in t, inout at)? != STATUS_OK
+        || word(in t, inout at)? != STATUS_OK
+    {
+        return Option::Some(false);
+    }
+    if tls && !exact(in t, inout at, in UNAUTHENTICATED)? {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout at)?;
+    let (x, y) = block(in t, inout at)?;
+    Option::Some(exported(in t[a..b], in t[x..y]))
+}
+
+fn trace(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    self::columns::trace_id(in t, inout at, 0x5ee5000000000000, 0xab)
+}
+
+fn spans(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in SERVICE)?
+            && exact(in t, inout at, in SERVICE)?
+            && trace(in t, inout at)?
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in TRACE_STATE)?
+            && exact(in t, inout at, in EVENT)?
+            && word(in t, inout at)? == 0x22
+            && exact(in t, inout at, in "Some(Str(\"/go/a\"))")?
+            && exact(in t, inout at, in PLACEMENT)?
+            && exact(in t, inout at, in DIGEST)?
+            && exact(in t, inout at, in PLACEMENT)?
+    )
+}
+
+fn numbers(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in "go.hist")?
+            && word(in t, inout at)? == 3
+            && word(in t, inout at)? == 3
+            && trace(in t, inout at)?
+            && exact(in t, inout at, in "go.gauge")?
+            && word(in t, inout at)? == GAUGE
+            && exact(in t, inout at, in "Some(Int(7))")?
+            && exact(in t, inout at, in "Int(7)")?
+            && word(in t, inout at)? == 1
+            && trace(in t, inout at)?
+            && exact(in t, inout at, in "go.sum")?
+            && word(in t, inout at)? == SUM
+            && exact(in t, inout at, in "Some(Double(1.5))")?
+            && word(in t, inout at)? == 1
+            && word(in t, inout at)? == CUMULATIVE
+            && exact(in t, inout at, in "Double(1.5)")?
+    )
+}
+
+// The Go 0.165.0 encoder represents a zero minimum as null.
+fn exponential(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in "go.exp")?
+            && word(in t, inout at)? == 5
+            && word(in t, inout at)? == 1
+            && same(in t, inout at)?
+            && same(in t, inout at)?
+            && pair(in t, inout at)?
+            && exact(in t, inout at, in "None")?
+            && word(in t, inout at)? == to_bits_f64(LARGEST)
+            && exact(in t, inout at, in PLACEMENT)?
+            && exact(in t, inout at, in "Some(Str(\"go log\"))")?
+    )
+}
+
+pub fn collector(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == INBOUND || name == INBOUND_TLS {
+        return inbound(in t, inout at, name == INBOUND_TLS);
+    }
+    if name == OUTBOUND || name == OUTBOUND_TLS {
+        return Option::Some(
+            spans(in t, inout at)? && numbers(in t, inout at)? && exponential(in t, inout at)?
+        );
+    }
+    Option::None
+}

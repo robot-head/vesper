@@ -1,0 +1,137 @@
+// Anvil binds executable names. Each observation gets its own process,
+// scratch directory and optional binary input from the encoder under test.
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/anvil-artifacts::bin_artifact;
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+
+const PARENT: Str = "/tmp";
+const INPUT: Str = "packet";
+const TIMEOUT_MS: u64 = 30000;
+// The deep Strata sequence trace occupies just under 768 KiB.
+const CAPTURE_BYTES: u64 = 1048576;
+
+fn invoke(
+    in scratch: ScratchDir,
+    in binding: Str,
+    in request: Str,
+    in second: Str,
+) -> Option[Captured] eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let artifact = match bin_artifact(in binding) {
+        Result::Ok(exe) => exe,
+        Result::Err(_) => return Option::None,
+    };
+    let directory = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in artifact.path.as_str(), in directory.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if add_arg(inout spec, in request) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    if !second.is_empty() && add_arg(inout spec, in second) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn observation(
+    in scratch: ScratchDir,
+    in binding: Str,
+    in request: Str,
+    in second: Str,
+    in input: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !input.is_empty() {
+        if let Result::Err(_) = write_file(in scratch, in INPUT, in input) {
+            return Option::None;
+        }
+    }
+    let output = invoke(in scratch, in binding, in request, in second)?;
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == 0
+            && !output.truncated
+            && output.stderr_bytes.is_empty()
+        {
+            return Option::Some(output.stdout_bytes);
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in request.as_bytes());
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    Option::None
+}
+
+pub fn observe(in binding: Str, in request: Str, in input: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    observe_pair(in binding, in request, in "", in input)
+}
+
+// Filesystem probes take a workspace directory and an input path. An
+// empty second argument keeps the single-argument invocation.
+pub fn observe_pair(
+    in binding: Str,
+    in request: Str,
+    in second: Str,
+    in input: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return Option::None,
+    };
+    let result = observation(in scratch, in binding, in request, in second, in input);
+    if close(sink scratch) != Result::Ok(()) {
+        return Option::None;
+    }
+    result
+}
+
+pub fn exact(in binding: Str, in request: Str, in input: Slice[u8], in expected: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let actual = match observe(in binding, in request, in input) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if match_output(in actual.as_slice(), in expected.as_bytes(), in "", false)
+        == GoldenVerdict::Matches
+    {
+        return true;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in request.as_bytes());
+        write_stderr(in "\nexpected\n".as_bytes());
+        write_stderr(in expected.as_bytes());
+        write_stderr(in "received\n".as_bytes());
+        write_stderr(in actual.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+pub fn report(in label: Str, passed: bool) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        if !passed {
+            write_stderr(in "FAILED ".as_bytes());
+            write_stderr(in label.as_bytes());
+            write_stderr(in "\n".as_bytes());
+        }
+        passed
+    } with {
+        return result => result,
+        raise(_, _) => false,
+    }
+}

@@ -1,0 +1,162 @@
+// Independent wire oracle. The host CAS uses its typed object codec and
+// native BLAKE3. These bytes use the portable implementation and explicit
+// v1 domain contexts, entry tags, ordering, counts and lengths.
+use @vesper-std/bytes::{push_u16_le, push_u32_le, push_u64_le};
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_bytes};
+use self::corpus::field;
+
+pub const SOURCE: u8 = 1;
+pub const INTERFACE: u8 = 2;
+pub const ARTIFACT: u8 = 3;
+pub const BLOB: u8 = 1;
+pub const TREE: u8 = 2;
+pub const FILE: u8 = 1;
+pub const PROGRAM: u8 = 2;
+pub const DIRECTORY: u8 = 3;
+pub const MAGIC: Str = "VSPACK01";
+pub const TREE_MAGIC: Str = "VLTR";
+pub const VERSION: u32 = 1;
+pub const HASH_VERSION: u32 = 1;
+pub const ROOT: u64 = 16;
+pub const COUNT: u64 = 50;
+pub const FIRST: u64 = 54;
+pub const LENGTH: u64 = 88;
+pub const PAYLOAD: u64 = 96;
+pub const DIGEST: u64 = 2;
+pub const ID_LENGTH: u64 = 34;
+
+pub struct Record {
+    pub id: ChunkSeq[u8],
+    pub payload: ChunkSeq[u8],
+}
+
+pub struct Archive {
+    pub encoded: ChunkSeq[u8],
+    pub objects: u64,
+    pub size: u64,
+}
+
+fn context(domain: u8, kind: u8) -> Str {
+    if domain == SOURCE {
+        if kind == BLOB {
+            "vesper-loom-cas 2026-11 v1 source blob"
+        } else {
+            "vesper-loom-cas 2026-11 v1 source tree"
+        }
+    } else if domain == INTERFACE {
+        if kind == BLOB {
+            "vesper-loom-cas 2026-11 v1 interface blob"
+        } else {
+            "vesper-loom-cas 2026-11 v1 interface tree"
+        }
+    } else if kind == BLOB {
+        "vesper-loom-cas 2026-11 v1 artifact blob"
+    } else {
+        "vesper-loom-cas 2026-11 v1 artifact tree"
+    }
+}
+
+pub fn copy_bytes(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::with_capacity[u8](raw.len());
+    value.extend(in raw);
+    value
+}
+
+pub fn record(domain: u8, kind: u8, in raw: Slice[u8]) -> Record {
+    let mut id = ChunkSeq::with_capacity[u8](ID_LENGTH);
+    id.push(domain);
+    id.push(kind);
+    digest_bytes(blake3_derive_key(in context(domain, kind), in raw), inout id);
+    Record { id, payload: copy_bytes(in raw) }
+}
+
+pub fn tree(count: u64) -> ChunkSeq[u8] {
+    let mut payload: ChunkSeq[u8] = ChunkSeq::new();
+    payload.extend(in TREE_MAGIC.as_bytes());
+    push_u32_le(inout payload, VERSION);
+    push_u64_le(inout payload, count);
+    payload
+}
+
+pub fn edge(inout entries: ChunkSeq[u8], in name: Slice[u8], tag: u8, in child: Record, size: u64) {
+    push_u16_le(inout entries, wrapping_u16(name.len()));
+    entries.extend(in name);
+    entries.push(tag);
+    entries.extend(in child.id.as_slice()[(DIGEST)..ID_LENGTH]);
+    push_u64_le(inout entries, size);
+}
+
+pub fn file(inout entries: ChunkSeq[u8], in name: Str, in child: Record, executable: bool) {
+    let tag = if executable { PROGRAM } else { FILE };
+    edge(inout entries, in name.as_bytes(), tag, in child, child.payload.len());
+}
+
+pub fn directory(inout entries: ChunkSeq[u8], in name: Str, in child: Record) {
+    edge(inout entries, in name.as_bytes(), DIRECTORY, in child, 0);
+}
+
+pub fn archive(in root: Record, count: u64) -> Archive {
+    let mut encoded: ChunkSeq[u8] = ChunkSeq::new();
+    encoded.extend(in MAGIC.as_bytes());
+    push_u32_le(inout encoded, VERSION);
+    push_u32_le(inout encoded, HASH_VERSION);
+    encoded.extend(in root.id.as_slice());
+    push_u32_le(inout encoded, wrapping_u32(count));
+    Archive { encoded, objects: count, size: 0 }
+}
+
+pub fn member(inout pack.{encoded, size}: Archive, in value: Record) {
+    pack.encoded.extend(in value.id.as_slice());
+    field(inout pack.encoded, in value.payload.as_slice());
+    pack.size = pack.size +% value.payload.len();
+}
+
+pub fn single(domain: u8, kind: u8, in data: Slice[u8]) -> Archive {
+    let value = record(domain, kind, in data);
+    let mut pack = archive(in value, 1);
+    member(inout pack, in value);
+    pack
+}
+
+pub fn closure(domain: u8) -> Archive {
+    let blob = record(domain, BLOB, in "hello".as_bytes());
+    let mut child = tree(1);
+    file(inout child, in "file", in blob, true);
+    let leaf = record(domain, TREE, in child.as_slice());
+    let mut entries = tree(3);
+    directory(inout entries, in "a", in leaf);
+    directory(inout entries, in "b", in leaf);
+    file(inout entries, in "loose", in blob, false);
+    let root = record(domain, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 3);
+    member(inout pack, in blob);
+    member(inout pack, in leaf);
+    member(inout pack, in root);
+    pack
+}
+
+pub fn graph(domain: u8) -> Archive {
+    let mut text = copy_bytes(in "shared".as_bytes());
+    text.push(0);
+    text.extend(in "bytes".as_bytes());
+    let plain = record(domain, BLOB, in text.as_slice());
+    let mut data: ChunkSeq[u8] = ChunkSeq::new();
+    data.push(127);
+    data.extend(in "ELFopaque-not-executed\n{\"certificate\":\"not-a-proof\"}".as_bytes());
+    let binary = record(domain, BLOB, in data.as_slice());
+    let mut child = tree(2);
+    file(inout child, in "plain.txt", in plain, false);
+    file(inout child, in "run.bin", in binary, true);
+    let leaf = record(domain, TREE, in child.as_slice());
+    let mut entries = tree(3);
+    directory(inout entries, in "a", in leaf);
+    file(inout entries, in "middle.txt", in plain, false);
+    directory(inout entries, in "z", in leaf);
+    let root = record(domain, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 4);
+    member(inout pack, in plain);
+    member(inout pack, in binary);
+    member(inout pack, in leaf);
+    member(inout pack, in root);
+    pack
+}

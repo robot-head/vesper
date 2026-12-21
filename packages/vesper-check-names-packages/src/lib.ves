@@ -73,6 +73,7 @@ use self::state::{
     n32,
     no_help,
     none,
+    original_position,
     pair,
     push_sym,
     put,
@@ -82,7 +83,7 @@ use self::state::{
     st_new,
     w,
 };
-use @vesper/check-data::names::ARRAY_EXPANSION_LIMIT;
+use @vesper/check-data::names::{ARRAY_EXPANSION_LIMIT, GENERATED_PRELUDE_FILE};
 use self::constants::fold_package_constants;
 use self::load::{
     LARGE_SOURCE_SHARE,
@@ -306,6 +307,86 @@ test {
 
     fn test_owned_assembly_preserves_order_and_collision_diagnostics() -> bool {
         compare_assembly(false) && compare_assembly(true)
+    }
+
+    fn ordering_collision(in prelude: Str, accepts: bool) -> bool {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 3);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "other.ves");
+        fixture_word(inout graph, 128);
+        fixture_string(inout graph, in GENERATED_PRELUDE_FILE);
+        fixture_word(inout graph, 256);
+        fixture_word(inout graph, 3);
+        fixture_module(
+            inout graph,
+            0,
+            in "",
+            in "fn select(in x: Ordering) -> bool { match x { Less => true, Equal => false, Greater => false } }",
+        );
+        fixture_module(
+            inout graph,
+            1,
+            in "other",
+            in "enum Rule { Less, Equal, Greater } fn local() -> Rule { Less }",
+        );
+        fixture_module(inout graph, 2, in "intrinsics", in prelude);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        let mut a = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in a) != 0 {
+            return false;
+        }
+        let modules = assemble_all_bytes(inout a, in graph.as_slice());
+        let metadata = assembly_metadata(sink a);
+        modules.len() == 3 && metadata.diagnostics.is_empty() == accepts
+    }
+
+    fn test_unrelated_variants_do_not_hide_the_ordering_prelude() -> bool {
+        ordering_collision(in "copy enum Ordering { Less, Equal, Greater }", true)
+            && ordering_collision(in "copy enum Ordering { Other }", false)
+    }
+
+    fn test_checked_span_uses_file_base_and_source_mapping() -> bool {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "src/extra.ves");
+        fixture_word(inout graph, 128);
+        fixture_word(inout graph, 2);
+        fixture_module(inout graph, 0, in "", in "");
+        fixture_module(inout graph, 1, in "extra", in "fn expanded() {}");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        // One generated range 3..11 in file 1, authored at 3..7.
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 3);
+        fixture_word(inout graph, 11);
+        fixture_word(inout graph, 3);
+        fixture_word(inout graph, 7);
+        fixture_word(inout graph, 0);
+        let sources = diagnostic_sources(in graph.as_slice());
+        let (path, start, end) = match sources.locate(pair(1, 132), pair(1, 134)) {
+            Option::Some(location) => location,
+            Option::None => return false,
+        };
+        path.as_bytes().eq(in "src/extra.ves".as_bytes())
+            && start == 3
+            && end == 7
+            && sources.locate(pair(1, 127), pair(1, 130)).is_none()
+            && sources.locate(pair(1, 128), pair(2, 128)).is_none()
     }
 
     fn test_import_shells_preserve_empty_slots_and_module_identity() -> bool {
@@ -2076,6 +2157,49 @@ pub fn assemble_text(in input: Str) -> ChunkSeq[u64] {
     }
     r#out.extend(in dumps.as_slice());
     pack_text(in r#out)
+}
+
+// Decode the source table without reparsing any module. Stage 2 keys
+// checked spans by module, with the assembler's virtual offset in the
+// low word. A module's file index and its position in the virtual source
+// can both differ from its position in load order.
+pub struct DiagnosticSources {
+    loader: St,
+}
+
+pub fn diagnostic_sources(in input: Slice[u8]) -> DiagnosticSources {
+    let mut loader = st_new();
+    decode_bytes(inout loader, in input);
+    DiagnosticSources { loader }
+}
+
+impl DiagnosticSources {
+    pub fn locate(in self, start: u64, end: u64) -> Option[(String, u64, u64)] {
+        if start > end || hi(start) != hi(end) {
+            return Option::None;
+        }
+        let module = w(hi(start));
+        let file = self.loader.mod_file.try_get(module)?;
+        let base = self.loader.file_base.try_get(w(file))?;
+        let (first, last) = text_range(in self.loader, module);
+        let a = w(lo(start));
+        let b = w(lo(end));
+        if a < base || last < first || b -% base > last -% first {
+            return Option::None;
+        }
+        let display = self.loader.file_display.try_get(w(file))?;
+        let mut path = String::new();
+        if !self.loader.interner.resolve_into(symbol_from_id(display), inout path) {
+            return Option::None;
+        }
+        let from = original_position(in self.loader, file, a -% base, false);
+        let to = if a == b {
+            from
+        } else {
+            original_position(in self.loader, file, b -% base, true)
+        };
+        Option::Some((path, from, if to < from { from } else { to }))
+    }
 }
 
 // The number of modules the input names, for a quick check of the decoder.

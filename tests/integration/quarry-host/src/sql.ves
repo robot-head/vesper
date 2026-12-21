@@ -1,0 +1,286 @@
+// SQL semantics are checked independently of the host query implementation.
+use @vesper-test/host::trace::{Reader, frame, number, same, text};
+
+const TYPED: Str = "real_where_aliases_literals_and_typed_bindings";
+const OUTER: Str = "outer_join_null_extension_and_filter_placement";
+const SELF: Str = "self_joins_have_distinct_bound_identities_and_ast_dependencies";
+const TRUTH: Str = "sql_null_three_valued_logic_exhaustive";
+const PUSHDOWN: Str = "outer_join_pushdown_differential_for_many_predicates_and_null_inputs";
+const DDL: Str = "ddl_atomic_deterministic_and_stale_revision_or_content_rejected";
+const SYNTAX: Str = "unsupported_syntax_and_type_errors_are_explicit";
+const INVALID: Str = "data_rejection_is_atomic_and_empty_inputs_explicit";
+const SCALAR: Str = "all_scalar_types_and_finite_float_policy";
+const LIMITS: Str = "limits_fail_closed_at_parse_catalog_and_execution";
+const NESTED: Str = "nested_outer_joins_preserve_prior_nullable_columns";
+const BAG: Str = "joined_duplicates_are_bag_rows_and_null_never_equals_null";
+const CARTESIAN: Str = "cartesian_work_is_bounded_even_when_on_matches_nothing";
+const STAR: Str = "star_projection_bind_nullability_and_exact_sql_boundaries";
+const MALFORMED: Str = "malformed_and_excessive_inputs_fail_without_partial_catalog_changes";
+const BORROWED: Str = "rejected_row_updates_preserve_borrowed_inputs_for_recovery";
+const YES: Str = "true";
+const NO: Str = "false";
+const DATA: Str = "Some(Data)";
+const TYPE: Str = "Some(Type)";
+const UNKNOWN: Str = "Some(Unknown)";
+const DUPLICATE: Str = "Some(Duplicate)";
+const STALE: Str = "Some(Stale)";
+const LIMIT: Str = "Some(Limit)";
+const PARSE: Str = "Some(Syntax)";
+const MATCHED: Str = "I64(1)";
+const NULL: Str = "Null";
+const TRUE_VALUE: Str = "Bool(true)";
+const FALSE_VALUE: Str = "Bool(false)";
+const UNMATCHED: Str = "[[I64(2)], [I64(3)]]";
+const MASKS: u64 = 64;
+const JOIN_KINDS: u64 = 4;
+const PREDICATES: u64 = 14;
+const FALSE_ID: u64 = 0;
+const TRUE_ID: u64 = 1;
+const NULL_ID: u64 = 2;
+const TRUTH_VALUES: u64 = 3;
+const TRUTH_COLUMNS: u64 = 5;
+const DUPLICATE_ROWS: u64 = 6;
+const MATCHES: u64 = 4;
+const UNMATCHED_NULLS: u64 = 2;
+const INVALID_ROWS: u64 = 3;
+const SYNTAX_CASES: u64 = 9;
+const PARSE_AND_EXECUTION_LIMITS: u64 = 16;
+const MALFORMED_DDL: u64 = 6;
+const MALFORMED_SELECT: u64 = 7;
+const REJECTIONS: u64 = 6;
+
+// Both the original and the optimized plan must return the exact rows.
+fn both(inout r: Reader, in data: Slice[u8], in rows: Str) -> bool {
+    text(inout r, in data, in rows) && text(inout r, in data, in rows)
+}
+
+fn repeated(inout r: Reader, in data: Slice[u8], in value: Str, count: u64) -> bool {
+    for _ in 0..count {
+        if !text(inout r, in data, in value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn outer(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !both(
+        inout r,
+        in data,
+        in "[[I64(1), I64(10)], [I64(2), Null], [I64(3), Null], [Null, I64(30)]]",
+    )
+        || !both(inout r, in data, in "[[I64(1), I64(10)], [Null, I64(30)]]")
+        || !both(inout r, in data, in UNMATCHED)
+        || !both(inout r, in data, in "[[I64(1)]]")
+    {
+        return false;
+    }
+    // Nullable sides in INNER, LEFT, RIGHT, FULL order.
+    text(inout r, in data, in NO)
+        && text(inout r, in data, in NO)
+        && text(inout r, in data, in NO)
+        && text(inout r, in data, in YES)
+        && text(inout r, in data, in YES)
+        && text(inout r, in data, in NO)
+        && text(inout r, in data, in YES)
+        && text(inout r, in data, in YES)
+        && text(inout r, in data, in "Some(Left)")
+}
+
+fn result(known: bool, value: bool) -> Str {
+    if !known {
+        return NULL;
+    }
+    if value { TRUE_VALUE } else { FALSE_VALUE }
+}
+
+fn truth(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != TRUTH_VALUES *% TRUTH_VALUES {
+        return false;
+    }
+    for a in 0..TRUTH_VALUES {
+        for b in 0..TRUTH_VALUES {
+            let known = a != NULL_ID && b != NULL_ID;
+            let conjunction = result(
+                known || a == FALSE_ID || b == FALSE_ID,
+                a == TRUE_ID && b == TRUE_ID,
+            );
+            let disjunction = result(
+                known || a == TRUE_ID || b == TRUE_ID,
+                a == TRUE_ID || b == TRUE_ID,
+            );
+            let negation = result(a != NULL_ID, a == FALSE_ID);
+            let equality = result(known, a == b);
+            let absent = result(true, a == NULL_ID);
+            if number(inout r, in data) != TRUTH_COLUMNS
+                || !text(inout r, in data, in conjunction)
+                || !text(inout r, in data, in disjunction)
+                || !text(inout r, in data, in negation)
+                || !text(inout r, in data, in equality)
+                || !text(inout r, in data, in absent)
+            {
+                return false;
+            }
+        }
+    }
+    both(inout r, in data, in UNMATCHED) && both(inout r, in data, in "[]")
+}
+
+fn bag(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != DUPLICATE_ROWS {
+        return false;
+    }
+    let mut matched = 0u64;
+    let mut absent = 0u64;
+    for _ in 0..DUPLICATE_ROWS {
+        let first = frame(inout r, in data);
+        let second = frame(inout r, in data);
+        let left = data[first.lo..first.hi];
+        if left.eq(in MATCHED.as_bytes()) {
+            matched = matched +% 1;
+        }
+        if left.eq(in NULL.as_bytes()) && data[second.lo..second.hi].eq(in NULL.as_bytes()) {
+            absent = absent +% 1;
+        }
+    }
+    matched == MATCHES && absent == UNMATCHED_NULLS
+}
+
+fn malformed(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..MALFORMED_DDL {
+        if !text(inout r, in data, in YES) || !same(inout r, in data) {
+            return false;
+        }
+    }
+    repeated(inout r, in data, in PARSE, MALFORMED_SELECT)
+        && text(inout r, in data, in LIMIT)
+        && same(inout r, in data)
+        && text(inout r, in data, in LIMIT)
+        && same(inout r, in data)
+        && text(inout r, in data, in LIMIT)
+        && text(inout r, in data, in LIMIT)
+}
+
+fn borrowed(inout r: Reader, in data: Slice[u8]) -> bool {
+    for i in 0..REJECTIONS {
+        let expected = if i == 0 {
+            DATA
+        } else if i == 1 {
+            UNKNOWN
+        } else if i == 2 {
+            PARSE
+        } else {
+            LIMIT
+        };
+        if !text(inout r, in data, in expected)
+            || !same(inout r, in data)
+            || !same(inout r, in data)
+        {
+            return false;
+        }
+    }
+    same(inout r, in data) && text(inout r, in data, in "Text(\"recover me\")")
+}
+
+pub fn sql(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == TYPED {
+        return text(inout r, in data, in "person")
+            && text(inout r, in data, in NO)
+            && text(inout r, in data, in YES)
+            && both(inout r, in data, in "[[I64(2), Null], [I64(3), Null]]")
+            && !same(inout r, in data)
+            && text(inout r, in data, in DATA)
+            && text(inout r, in data, in TYPE)
+            && both(inout r, in data, in "[[I64(1)], [I64(2)]]");
+    }
+    if name == OUTER {
+        return outer(inout r, in data);
+    }
+    if name == SELF {
+        return text(inout r, in data, in "0")
+            && text(inout r, in data, in "1")
+            && text(inout r, in data, in "Some([0])")
+            && text(inout r, in data, in "[[I64(2), I64(2)]]")
+            && text(inout r, in data, in "Some(Ambiguous)")
+            && text(inout r, in data, in UNKNOWN)
+            && text(inout r, in data, in DUPLICATE)
+            && text(inout r, in data, in DUPLICATE);
+    }
+    if name == TRUTH {
+        return truth(inout r, in data);
+    }
+    if name == PUSHDOWN {
+        let count = MASKS *% JOIN_KINDS *% PREDICATES;
+        for _ in 0..count {
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == DDL {
+        return text(inout r, in data, in DUPLICATE)
+            && same(inout r, in data)
+            && text(inout r, in data, in DUPLICATE)
+            && same(inout r, in data)
+            && text(inout r, in data, in STALE)
+            && text(inout r, in data, in STALE)
+            && same(inout r, in data)
+            && text(inout r, in data, in STALE)
+            && text(inout r, in data, in "[\"people\", \"teams\"]");
+    }
+    if name == SYNTAX {
+        return repeated(inout r, in data, in PARSE, SYNTAX_CASES)
+            && repeated(inout r, in data, in TYPE, 3)
+            && text(inout r, in data, in UNKNOWN)
+            && text(inout r, in data, in TYPE)
+            && repeated(inout r, in data, in UNKNOWN, 3)
+            && text(inout r, in data, in DUPLICATE);
+    }
+    if name == INVALID {
+        for _ in 0..INVALID_ROWS {
+            if !text(inout r, in data, in DATA) || !same(inout r, in data) {
+                return false;
+            }
+        }
+        return text(inout r, in data, in DATA) && text(inout r, in data, in YES);
+    }
+    if name == SCALAR {
+        return text(inout r, in data, in DATA)
+            && text(inout r, in data, in "1")
+            && text(inout r, in data, in YES)
+            && text(inout r, in data, in TYPE);
+    }
+    if name == LIMITS {
+        return repeated(inout r, in data, in LIMIT, PARSE_AND_EXECUTION_LIMITS)
+            && same(inout r, in data)
+            && text(inout r, in data, in LIMIT);
+    }
+    if name == NESTED {
+        return number(inout r, in data) == 3
+            && repeated(inout r, in data, in YES, 3)
+            && both(
+                inout r,
+                in data,
+                in "[[I64(2), Null, Null], [I64(3), Null, Null], [Null, Null, Text(\"thirty\")], [Null, Null, Text(\"forty\")]]",
+            )
+            && same(inout r, in data);
+    }
+    if name == BAG {
+        return bag(inout r, in data);
+    }
+    if name == CARTESIAN {
+        return text(inout r, in data, in LIMIT);
+    }
+    if name == STAR {
+        return text(inout r, in data, in "[\"id\", \"team\", \"active\", \"name\"]")
+            && same(inout r, in data)
+            && text(inout r, in data, in YES)
+            && text(inout r, in data, in "[[Null]]")
+            && text(inout r, in data, in DATA);
+    }
+    if name == MALFORMED {
+        return malformed(inout r, in data);
+    }
+    name == BORROWED && borrowed(inout r, in data)
+}

@@ -1,0 +1,150 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::wire::{block, exact, word};
+
+const ADJACENT: Str = "accepts_adjacent_aligned_slots";
+const MALFORMED: Str = "rejects_each_malformed_region";
+const GAPS: Str = "rejects_overlaps_duplicates_and_capability_gaps";
+const GRID: Str = "overlap_check_matches_pairwise_definition";
+const SHARING: Str = "cross_vm_sharing_only_for_identical_read_only_ranges";
+const SNAPSHOT: Str = "snapshot_map_becomes_read_only_cas_and_private_slots";
+const ACCEPTED: Str = "Ok(())";
+const OVERLAP: Str = "Err(GuestOverlap { ";
+const CROSS: Str = "Err(CrossVmHostOverlap { ";
+const LENGTHS: u64 = 3;
+const STARTS: u64 = 4;
+const PAGE: u64 = 4096;
+const READ_ONLY: u64 = 2;
+const DIRTY: u64 = 1;
+
+fn malformed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for error in [
+        "Err(ZeroSized { slot: 3 })",
+        "Err(Unaligned { slot: 3 })",
+        "Err(Unaligned { slot: 3 })",
+        "Err(Unaligned { slot: 3 })",
+        "Err(Overflow { slot: 3 })",
+        "Err(Overflow { slot: 3 })",
+        "Err(NullHost { slot: 3 })",
+        "Err(UnknownFlags { slot: 3, flags: 4 })",
+        "Err(DirtyLogReadOnly { slot: 3 })",
+        "Err(SlotIdOutOfRange { slot: 32, max: 32 })",
+        "Err(GuestAddressTooWide { slot: 3, bits: 36 })",
+    ] {
+        if !exact(in t, inout pos, in error)? {
+            return Option::Some(false);
+        }
+    }
+    exact(in t, inout pos, in ACCEPTED)
+}
+
+fn gaps(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for error in [
+        "Err(GuestOverlap { a: 0, b: 1 })",
+        "Err(HostOverlap { a: 0, b: 1 })",
+        "Err(DuplicateSlot { slot: 4 })",
+        "Err(ReadOnlyUnsupported { slot: 0 })",
+        "Err(TooManyRegions { count: 3, max: 2 })",
+        "Err(Empty)",
+        "Err(InvalidLimits)",
+    ] {
+        if !exact(in t, inout pos, in error)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+// Spans are numbered in order of increasing start then increasing
+// positive length. Endpoints of half-open intervals may coincide.
+fn overlaps(a: u64, b: u64) -> bool {
+    let x = a / LENGTHS;
+    let y = b / LENGTHS;
+    x <= y +% (b % LENGTHS) && y <= x +% (a % LENGTHS)
+}
+
+fn variant(in t: Slice[u8], inout pos: u64, in prefix: Str) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    Option::Some(starts_with(in t[a..b], in prefix.as_bytes()))
+}
+
+fn grid(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let spans = STARTS *% LENGTHS;
+    for a in 0..spans {
+        for b in 0..spans {
+            for c in 0..spans {
+                let overlap = overlaps(a, b) || overlaps(a, c) || overlaps(b, c);
+                let ok = if overlap {
+                    variant(in t, inout pos, in OVERLAP)?
+                } else {
+                    exact(in t, inout pos, in ACCEPTED)?
+                };
+                if !ok {
+                    return Option::Some(false);
+                }
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn sharing(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout pos, in ACCEPTED)?
+            && exact(in t, inout pos, in "Err(DuplicateVm { vm_id: 1 })")?
+            && variant(in t, inout pos, in CROSS)?
+            && variant(in t, inout pos, in CROSS)?
+            && exact(
+                in t,
+                inout pos,
+                in "Err(CrossVmHostOverlap { vm_a: 1, slot_a: 0, vm_b: 5, slot_b: 0 })",
+            )?
+    )
+}
+
+fn snapshot(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    // Count, then (slot, flags, guest address, bytes, host address).
+    for expected in [
+        2u64,
+        0u64,
+        DIRTY,
+        0u64,
+        PAGE +% PAGE,
+        0x1000000u64,
+        1u64,
+        READ_ONLY,
+        0x100000u64,
+        PAGE,
+        0x2000000u64,
+    ] {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in ACCEPTED)?
+            && word(in t, inout pos)? == 0
+            && exact(in t, inout pos, in "Err(UnknownVm { vm_id: 10 })")?
+    )
+}
+
+pub fn slots(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == ADJACENT {
+        return exact(in t, inout pos, in "Ok((7, 3, true))");
+    }
+    if name == MALFORMED {
+        return malformed(in t, inout pos);
+    }
+    if name == GAPS {
+        return gaps(in t, inout pos);
+    }
+    if name == GRID {
+        return grid(in t, inout pos);
+    }
+    if name == SHARING {
+        return sharing(in t, inout pos);
+    }
+    if name == SNAPSHOT {
+        return snapshot(in t, inout pos);
+    }
+    Option::None
+}

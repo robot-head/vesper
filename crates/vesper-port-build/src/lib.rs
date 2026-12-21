@@ -3,7 +3,7 @@
 //! (`vesper/math`, modules `lib` and `scale`). build.rs compiles it with
 //! `vesper build --lib <package dir>`
 //! in Cargo; Bazel builds it with `vesper_port_object(package = ...)`.
-//! tests/package.rs checks the results through the generated binding.
+//! tests/host/package.rs calls the generated binding for the Vesper ABI suite.
 #![deny(unsafe_code)]
 pub use vesper_port_abi::ArithOverflow;
 

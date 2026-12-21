@@ -1,0 +1,350 @@
+// Resource limits are tested against both initialized and absent destinations.
+// Sweep both logical budgets through validation and publication.
+use @vesper-std/bytes::push_u64_le;
+use @vesper-test/observations::{observe, report};
+use self::corpus::field;
+use self::reject::{Batch, ERRORS, check_batch, query, start_batch};
+use self::suite::{CAS, Suite, check_bytes};
+use self::wire::{
+    Archive,
+    BLOB,
+    COUNT,
+    FILE,
+    ROOT,
+    SOURCE,
+    TREE,
+    archive,
+    closure,
+    directory,
+    edge,
+    file,
+    graph,
+    member,
+    record,
+    single,
+    tree,
+};
+
+const DEFAULT: u64 = 0;
+const PACK_BYTES: u64 = 1;
+const OBJECTS: u64 = 2;
+const DEPTH: u64 = 3;
+const ENTRIES: u64 = 4;
+const METADATA: u64 = 5;
+const WORK: u64 = 6;
+const LIMIT_TYPES: u64 = 7;
+const RESERVATION: u64 = 100000;
+const SPARSE: u64 = 536870912;
+const TINY_PACK: u64 = 1024;
+const LOW_DEPTH: u64 = 4;
+const FULL_DEPTH: u64 = 5;
+const LIMITED: Str = "Limit false true true\n";
+const INVALID: Str = "InvalidLimits false true true\n";
+const CHECK_LIMIT: Str = "transfer import limits";
+const SWEEP: Str = "transfer import sweep";
+const SWEEP_OK: Str = "Ok 4 true 4 true\n";
+const CAPS: u64 = 12;
+const ORIGINAL: Str = "transfer export original";
+const ORIGINAL_SHORT: Str = "transfer export original summary";
+
+fn setting(inout input: ChunkSeq[u8], limit: u64, cap: u64) {
+    push_u64_le(inout input, limit);
+    push_u64_le(inout input, cap);
+}
+
+fn probe(inout batch: Batch, in pack: Archive, limit: u64, cap: u64, in expected: Str) {
+    let raw = pack.encoded.as_slice();
+    let root = raw[(ROOT)..COUNT];
+    query(inout batch, limit, cap, in root, in root, in raw, in expected);
+}
+
+fn above_maximum(limit: u64) -> u64 {
+    if limit == PACK_BYTES {
+        return 268435457;
+    }
+    if limit == OBJECTS {
+        return 16385;
+    }
+    if limit == DEPTH {
+        return 129;
+    }
+    if limit == ENTRIES {
+        return 65537;
+    }
+    if limit == METADATA {
+        return 67108865;
+    }
+    2147483649
+}
+
+fn constrained(in pack: Archive, limit: u64, dag: bool) -> u64 {
+    if limit == PACK_BYTES {
+        return pack.encoded.len() -% 1;
+    }
+    if dag && limit == OBJECTS {
+        return pack.objects -% 1;
+    }
+    if dag && limit == ENTRIES {
+        return 4;
+    }
+    1
+}
+
+fn bounds(inout suite.{failed}: Suite, in pack: Archive)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let one = single(SOURCE, BLOB, in "x".as_bytes());
+    let shared = closure(SOURCE);
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout input, in pack.encoded.as_slice());
+    let mut batch = start_batch();
+    for limit in PACK_BYTES..LIMIT_TYPES {
+        let cap = constrained(in pack, limit, true);
+        setting(inout input, limit, cap);
+        probe(inout batch, in pack, limit, cap, in LIMITED);
+        probe(inout batch, in shared, limit, constrained(in shared, limit, false), in LIMITED);
+        probe(inout batch, in shared, limit, 0, in INVALID);
+        probe(inout batch, in shared, limit, above_maximum(limit), in INVALID);
+        probe(inout batch, in one, limit, 0, in INVALID);
+        probe(inout batch, in one, limit, above_maximum(limit), in INVALID);
+    }
+    probe(inout batch, in one, METADATA, RESERVATION, in LIMITED);
+    probe(inout batch, in one, WORK, RESERVATION, in LIMITED);
+    check_batch(inout suite, in CHECK_LIMIT, in batch);
+    check_bytes(
+        inout suite,
+        in ORIGINAL_SHORT,
+        in input.as_slice(),
+        in "true\nErr\nErr\nErr\nErr\nErr\nErr\n0 0\n",
+    );
+}
+
+fn cap(index: u64) -> u64 {
+    match index {
+        0 => 1,
+        1 => 64,
+        2 => 1024,
+        3 => 8192,
+        4 => 65536,
+        5 => 262144,
+        6 => 524288,
+        7 => 1048576,
+        8 => 2097152,
+        9 => 4194304,
+        10 => 8388608,
+        _ => 16777216,
+    }
+}
+
+fn sweep(in pack: Archive, limit: u64) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut failures = 0;
+    let mut successes = 0;
+    for i in 0..CAPS {
+        let mut batch = start_batch();
+        probe(inout batch, in pack, limit, cap(i), in "");
+        let data = match observe(in CAS, in SWEEP, in batch.packet.as_slice()) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        if data.as_slice().eq(in LIMITED.as_bytes()) {
+            failures = failures +% 1;
+        } else if data.as_slice().eq(in SWEEP_OK.as_bytes()) {
+            successes = successes +% 1;
+        } else {
+            return false;
+        }
+    }
+    failures > 0 && successes > 0
+}
+
+// A cached subtree is first reached by a short path. Its later occurrence
+// must still consume its complete height, including the referenced blob.
+fn deep(short_tail: bool) -> Archive {
+    let blob = record(SOURCE, BLOB, in "abc".as_bytes());
+    let mut data = tree(1);
+    file(inout data, in "data", in blob, false);
+    let tail = record(SOURCE, TREE, in data.as_slice());
+    let mut nested = tree(1);
+    directory(inout nested, in "tail", in tail);
+    let shared = record(SOURCE, TREE, in nested.as_slice());
+    let mut wrapped = tree(1);
+    directory(inout wrapped, in "shared", in shared);
+    let wrapper = record(SOURCE, TREE, in wrapped.as_slice());
+    let mut entries = tree(2);
+    if short_tail {
+        directory(inout entries, in "a-shallow", in tail);
+    } else {
+        directory(inout entries, in "a-shallow", in shared);
+    }
+    directory(inout entries, in "z-deep", in wrapper);
+    let root = record(SOURCE, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 5);
+    member(inout pack, in blob);
+    member(inout pack, in tail);
+    member(inout pack, in shared);
+    member(inout pack, in wrapper);
+    member(inout pack, in root);
+    pack
+}
+
+fn depth(inout suite.{failed}: Suite, in pack: Archive)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout input, in pack.encoded.as_slice());
+    setting(inout input, DEPTH, LOW_DEPTH);
+    setting(inout input, DEPTH, FULL_DEPTH);
+    check_bytes(
+        inout suite,
+        in ORIGINAL,
+        in input.as_slice(),
+        in "true\nLimit(depth)\nOk(true)\n0 0\n",
+    );
+    let mut batch = start_batch();
+    probe(inout batch, in pack, DEPTH, LOW_DEPTH, in "Limit(depth) false true true\n");
+    probe(inout batch, in pack, DEPTH, FULL_DEPTH, in "Ok true false false\n");
+    check_batch(inout suite, in ERRORS, in batch);
+}
+
+fn precedence(inout suite.{failed}: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let blob = record(SOURCE, BLOB, in "x".as_bytes());
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    setting(inout input, DEFAULT, 0);
+    field(inout input, in blob.id.as_slice());
+    field(inout input, in "not a pack".as_bytes());
+    setting(inout input, WORK, 0);
+    field(inout input, in blob.id.as_slice());
+    field(inout input, in "not a pack".as_bytes());
+    check_bytes(
+        inout suite,
+        in "transfer precedence",
+        in input.as_slice(),
+        in "InvalidPack(truncated header) true\nInvalidLimits(work) true\n",
+    );
+}
+
+fn source(inout suite.{failed}: Suite, in request: Str, in pack: Archive, in expected: Str)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout input, in pack.encoded.as_slice());
+    setting(inout input, DEFAULT, 0);
+    check_bytes(inout suite, in request, in input.as_slice(), in expected);
+}
+
+fn missing(inout suite.{failed}: Suite, in pack: Archive)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout input, in pack.encoded.as_slice());
+    setting(inout input, OBJECTS, 1);
+    setting(inout input, DEPTH, 1);
+    setting(inout input, ENTRIES, 1);
+    check_bytes(
+        inout suite,
+        in "transfer export missing",
+        in input.as_slice(),
+        in "true\nLimit(objects)\nLimit(depth)\nLimit(tree entries)\n0 0\n",
+    );
+}
+
+fn exact_limit(inout suite.{failed}: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let one = single(SOURCE, BLOB, in "abcd".as_bytes());
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout input, in one.encoded.as_slice());
+    setting(inout input, PACK_BYTES, one.encoded.len());
+    setting(inout input, METADATA, 1);
+    setting(inout input, WORK, 1);
+    setting(inout input, DEPTH, 0);
+    check_bytes(
+        inout suite,
+        in ORIGINAL,
+        in input.as_slice(),
+        in "true\nOk(true)\nLimit(metadata bytes)\nLimit(work)\nInvalidLimits(depth)\n0 0\n",
+    );
+    let mut narrow: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout narrow, in one.encoded.as_slice());
+    setting(inout narrow, PACK_BYTES, one.encoded.len() -% 1);
+    check_bytes(inout suite, in ORIGINAL_SHORT, in narrow.as_slice(), in "true\nErr\n0 0\n");
+}
+
+fn child_pack(wrong_size: bool, two: bool) -> Archive {
+    let blob = record(SOURCE, BLOB, in "abc".as_bytes());
+    let mut entries = tree(if two { 2 } else { 1 });
+    let size = if wrong_size { 4 } else { blob.payload.len() };
+    edge(inout entries, in "a".as_bytes(), FILE, in blob, size);
+    if two {
+        file(inout entries, in "b", in blob, false);
+    }
+    let root = record(SOURCE, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 2);
+    member(inout pack, in blob);
+    member(inout pack, in root);
+    pack
+}
+
+fn exports(inout suite.{failed}: Suite, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let damaged = single(SOURCE, BLOB, in "correct".as_bytes());
+    let mut input: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout input, in damaged.encoded.as_slice());
+    field(inout input, in "corrupt".as_bytes());
+    setting(inout input, DEFAULT, 0);
+    check_bytes(
+        inout suite,
+        in "transfer export corrupt",
+        in input.as_slice(),
+        in "true\nDigestMismatch(true,true)\ncorrupt\n0 0\n",
+    );
+    source(inout suite, in "transfer export directory summary", in damaged, in "true\nErr\n0 0\n");
+    let malformed = single(SOURCE, TREE, in "invalid tree bytes".as_bytes());
+    source(inout suite, in "transfer export raw summary", in malformed, in "Err\n0 0\n");
+    source(
+        inout suite,
+        in "transfer export raw",
+        in child_pack(true, false),
+        in "InvalidPack(tree file size mismatch)\n0 0\n",
+    );
+    let children = child_pack(false, false);
+    source(inout suite, in "transfer export missing summary", in children, in "true\nErr\n0 0\n");
+    if unix {
+        source(
+            inout suite,
+            in "transfer export link summary",
+            in children,
+            in "true\nErr\ntrue\n0 0\n",
+        );
+        source(
+            inout suite,
+            in "transfer export link summary",
+            in damaged,
+            in "true\nErr\ntrue\n0 0\n",
+        );
+    }
+    missing(inout suite, in child_pack(false, true));
+    let mut sparse: ChunkSeq[u8] = ChunkSeq::new();
+    let tiny = single(SOURCE, BLOB, in "tiny".as_bytes());
+    field(inout sparse, in tiny.encoded.as_slice());
+    push_u64_le(inout sparse, SPARSE);
+    setting(inout sparse, PACK_BYTES, TINY_PACK);
+    check_bytes(
+        inout suite,
+        in "transfer export sparse",
+        in sparse.as_slice(),
+        in "true\nLimit(object bytes)\n536870912\n0 0\n",
+    );
+}
+
+pub fn limits(inout suite.{failed}: Suite, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    precedence(inout suite);
+    exports(inout suite, unix);
+    exact_limit(inout suite);
+    depth(inout suite, in deep(true));
+    depth(inout suite, in deep(false));
+    let pack = graph(SOURCE);
+    bounds(inout suite, in pack);
+    if !report(in "metadata sweep", sweep(in pack, METADATA)) {
+        suite.failed = suite.failed +% 1;
+    }
+    if !report(in "work sweep", sweep(in pack, WORK)) {
+        suite.failed = suite.failed +% 1;
+    }
+}

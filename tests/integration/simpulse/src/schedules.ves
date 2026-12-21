@@ -1,0 +1,79 @@
+// SimPulse and Pulse each report the full dispatch stream. Each of the
+// seeded programs spawns once, then yields the same number of times.
+use @vesper-test/host::wire::word;
+
+pub const HOST: Str = "host_workers";
+const SEEDS: u64 = 16;
+const CHILDREN: u64 = 93;
+const BACKLOG: u64 = 12;
+const TASKS: u64 = CHILDREN + BACKLOG + 1;
+const VISITS: u64 = 8;
+const NO_VICTIM: u64 = 18446744073709551615;
+
+fn run(in data: Slice[u8], inout at: u64, workers: u64, seed: u64, slot: u64) -> Option[bool]
+    eff [Alloc] {
+    if word(in data, inout at)? != workers
+        || word(in data, inout at)? != seed
+        || word(in data, inout at)? != slot
+    {
+        return Option::None;
+    }
+    for _ in 0..(BACKLOG +% 1) {
+        let host = word(in data, inout at)?;
+        if host != word(in data, inout at)? {
+            return Option::None;
+        }
+    }
+    let count = word(in data, inout at)?;
+    if count != TASKS *% VISITS {
+        return Option::None;
+    }
+    let mut stolen: u64 = 0;
+    // One slot for the parent, every child and the injected backlog.
+    let mut remaining = ChunkSeq::new[u64]();
+    remaining.resize(count / VISITS, VISITS);
+    for _ in 0..count {
+        let task = word(in data, inout at)?;
+        let worker = word(in data, inout at)?;
+        let victim = word(in data, inout at)?;
+        if task != word(in data, inout at)?
+            || worker != word(in data, inout at)?
+            || worker >= workers
+        {
+            return Option::None;
+        }
+        let batch = word(in data, inout at)?;
+        let source = word(in data, inout at)?;
+        let expected = if batch == 0 { NO_VICTIM } else { source };
+        if victim != expected || word(in data, inout at)? != 1 {
+            return Option::None;
+        }
+        stolen = stolen +% batch;
+        let index = task -% 1;
+        let left = remaining.try_get(index)?;
+        if left == 0 || !remaining.try_set(index, left -% 1) {
+            return Option::None;
+        }
+    }
+    if word(in data, inout at)? != workers {
+        return Option::None;
+    }
+    let mut total: u64 = 0;
+    for _ in 0..workers {
+        total = total +% word(in data, inout at)?;
+    }
+    Option::Some(stolen == total)
+}
+
+pub fn schedules(in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    for workers in [1, 2, 5, 8] {
+        for seed in 0..SEEDS {
+            for slot in [0, 1] {
+                if !run(in data, inout at, workers, seed, slot)? {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    Option::Some(true)
+}

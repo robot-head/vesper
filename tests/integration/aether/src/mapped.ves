@@ -1,0 +1,108 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::shared::{pattern_page, same_page_pairs};
+
+const FORK: Str = "mapped_fork_clones_share_the_snapshot_and_reseed_privately";
+const ENTROPY: Str = "clone_entropy_mixes_hardware_and_os_sources";
+const BUNDLE: Str = "recorded_bundle_prefetches_a_relocated_snapshot";
+const MINOR: Str = "recorded_bundle_minor";
+const LOCKED: Str = "NotReseeded";
+const TICKET: Str = "Fork(TicketMismatch)";
+const INSTANCE: u64 = 0xfeed;
+const HOST_KHZ: u64 = 2000000;
+const DEVICES: u64 = 3;
+const KEY_BYTES: u64 = 32;
+const PAGES: u64 = 4;
+
+fn distinct(in t: Slice[u8], inout pos: u64, width: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    Option::Some(
+        a < b
+            && x < y
+            && (width == 0 || (b -% a == width && y -% x == width))
+            && !t[a..b].eq(in t[x..y])
+    )
+}
+
+fn clones(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !exact(in t, inout pos, in LOCKED)? || !exact(in t, inout pos, in TICKET)? {
+        return Option::Some(false);
+    }
+    let os = word(in t, inout pos)?;
+    let hw = word(in t, inout pos)?;
+    if (os != 1 && hw != 1) || !distinct(in t, inout pos, KEY_BYTES)? {
+        return Option::Some(false);
+    }
+    let first = word(in t, inout pos)?;
+    let second = word(in t, inout pos)?;
+    if first == second {
+        return Option::Some(false);
+    }
+    for epoch in [first, second] {
+        for expected in [epoch, epoch, INSTANCE, HOST_KHZ, DEVICES, 0u64] {
+            if word(in t, inout pos)? != expected {
+                return Option::Some(false);
+            }
+        }
+        if !pattern_page(in t, inout pos, 1)? {
+            return Option::Some(false);
+        }
+    }
+    if !pattern_page(in t, inout pos, 3)? {
+        return Option::Some(false);
+    }
+    let visible = word(in t, inout pos)?;
+    if visible == 1 {
+        let frame = word(in t, inout pos)?;
+        return Option::Some(word(in t, inout pos)? == frame && distinct(in t, inout pos, 0)?);
+    }
+    Option::Some(visible == 0)
+}
+
+fn relocated(in t: Slice[u8], inout pos: u64, minor: bool) -> Option[bool] {
+    if !minor {
+        // Original private writes, cold faults, recorded order and persisted hot set.
+        for expected in [7u64, 0u64, 1u64, 2u64, 1u64, 1u64, 2u64, 2u64, 1u64, 2u64, 1u64, 2u64] {
+            if word(in t, inout pos)? != expected {
+                return Option::Some(false);
+            }
+        }
+    }
+    if word(in t, inout pos)? != 2
+        || word(in t, inout pos)? != 2
+        || !same_page_pairs(in t, inout pos, PAGES)?
+    {
+        return Option::Some(false);
+    }
+    for expected in [2u64, 3u64, 0u64, 2u64] {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    if minor {
+        return Option::Some(word(in t, inout pos)? == 2);
+    }
+    Option::Some(word(in t, inout pos)? == 1 && word(in t, inout pos)? == 1)
+}
+
+pub fn mapped(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == FORK {
+        return clones(in t, inout pos);
+    }
+    if name == ENTROPY {
+        let os = word(in t, inout pos)?;
+        let required = word(in t, inout pos)?;
+        let hw = word(in t, inout pos)?;
+        return Option::Some(
+            os == 1
+                && hw <= 1
+                && required <= hw
+                && word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == 1
+        );
+    }
+    if name == BUNDLE || name == MINOR {
+        return relocated(in t, inout pos, name == MINOR);
+    }
+    Option::None
+}

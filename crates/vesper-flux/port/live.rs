@@ -1,7 +1,7 @@
 //! Manual, loopback-only interop of Vesper's encrypted channel, SASL
 //! and Kafka codecs against Apache Kafka.
 //! The Java classpath comes from the Apache binary release used by
-//! tests/kafka.rs. The broker, credentials and certificate live for one test.
+//! tests/host/kafka.rs. The broker, credentials and certificate live for one test.
 extern crate vesper_crypto_sys;
 extern crate vesper_flux; // links the existing Flux port and its hash objects
 

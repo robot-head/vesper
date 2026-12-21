@@ -202,10 +202,7 @@ pub fn percpu_value_len(value_size: u64, cpus: u64) -> Option[u64] {
         return Option::None;
     }
     let aligned = ((value_size +% pad) / PERCPU_VALUE_ALIGN) *% PERCPU_VALUE_ALIGN;
-    if cpus != 0 && aligned > U64_MAX / cpus {
-        return Option::None;
-    }
-    Option::Some(aligned *% cpus)
+    checked_mul_u64(aligned, cpus)
 }
 
 fn is_ws(c: u8) -> bool {
@@ -297,19 +294,20 @@ pub fn parse_possible_cpus(in text: Slice[u8]) -> Result[u64, RuntimeFault] {
 }
 
 // Number of possible CPUs read from `/sys/devices/system/cpu/possible`.
-pub fn possible_cpus() -> Result[u64, RuntimeFault] eff [Ffi[StdFs]] {
+pub fn possible_cpus() -> Result[u64, RuntimeFault] eff [Alloc, Ffi[StdFs]] {
     let read: Result[ChunkSeq[u8], IoError] = handle Fail[IoError] in {
         read_path(in POSSIBLE_CPUS_PATH.as_bytes())
     } with {
         return v => Result::Ok(v),
         raise(e, _) => Result::Err(e),
     };
-    let text = match read {
+    let text: ChunkSeq[u8] = match read {
         Result::Ok(bytes) => bytes,
         Result::Err(err) => {
             let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put(inout msg, "reading possible CPUs: ");
-            put_bytes(inout msg, in error_text(err).as_bytes());
+            let reason: Str = error_text(err);
+            put_bytes(inout msg, in reason.as_bytes());
             return Result::Err(RuntimeFault { kind: RUNTIME_FAULT_INVALID, errno: 0, text: msg });
         },
     };
@@ -317,7 +315,7 @@ pub fn possible_cpus() -> Result[u64, RuntimeFault] eff [Ffi[StdFs]] {
 }
 
 // `BPF_OBJ_GET_INFO_BY_FD`: map type, key size, and value size for `map_fd`.
-pub fn map_info(map_fd: i64) -> Result[MapInfo, RuntimeFault] eff [Ffi[EbpfSys]] {
+pub fn map_info(map_fd: i64) -> Result[MapInfo, RuntimeFault] eff [Alloc, Ffi[EbpfSys]] {
     let mut info: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](MAP_INFO_SIZE);
     info.resize(MAP_INFO_SIZE, 0);
     let mut pinned_info = Pinned { data: info };
@@ -346,7 +344,7 @@ pub fn map_info(map_fd: i64) -> Result[MapInfo, RuntimeFault] eff [Ffi[EbpfSys]]
 // per-CPU value buffers with 8-byte stride alignment times `possible_cpus()`,
 // and returns `Ok(None)` when the kernel reports `ENOENT`.
 pub fn map_lookup(map_fd: i64, in key: Slice[u8]) -> Result[Option[ChunkSeq[u8]], RuntimeFault]
-    eff [Ffi[EbpfSys], Ffi[StdFs]] {
+    eff [Alloc, Ffi[EbpfSys], Ffi[StdFs]] {
     let info = match map_info(map_fd) {
         Result::Ok(i) => i,
         Result::Err(f) => return Result::Err(f),
@@ -401,7 +399,7 @@ pub fn map_update(
     map_fd: i64,
     in key: Slice[u8],
     in value: Slice[u8],
-) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
+) -> Result[bool, RuntimeFault] eff [Alloc, Ffi[EbpfSys]] {
     let mut key_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](key.len());
     key_copy.extend(in key);
     let pinned_key = Pinned { data: key_copy };
@@ -427,7 +425,7 @@ pub fn prog_test_run_ctx(
     in packet: Slice[u8],
     has_ctx: bool,
     in ctx_in: Slice[u8],
-) -> Result[TestRun, RuntimeFault] eff [Ffi[EbpfSys]] {
+) -> Result[TestRun, RuntimeFault] eff [Alloc, Ffi[EbpfSys]] {
     let mut pkt_copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](packet.len());
     pkt_copy.extend(in packet);
     let pinned_pkt = Pinned { data: pkt_copy };
@@ -492,7 +490,7 @@ pub fn prog_test_run_ctx(
 
 // Run a loaded XDP program once over `packet` without a context buffer.
 pub fn prog_test_run(prog_fd: i64, in packet: Slice[u8]) -> Result[TestRun, RuntimeFault]
-    eff [Ffi[EbpfSys]] {
+    eff [Alloc, Ffi[EbpfSys]] {
     prog_test_run_ctx(prog_fd, in packet, false, in "".as_bytes())
 }
 
@@ -511,7 +509,7 @@ pub fn cpu_set_mask(cpu: u64) -> Option[ChunkSeq[u8]] {
 }
 
 // Pin the calling thread to `cpu` via `sched_setaffinity(2)`.
-pub fn pin_to_cpu(cpu: u64) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
+pub fn pin_to_cpu(cpu: u64) -> Result[bool, RuntimeFault] eff [Alloc, Ffi[EbpfSys]] {
     if EbpfSys::IS_LINUX == 0 {
         return Result::Err(fault_unavailable(ENOSYS));
     }
@@ -544,7 +542,8 @@ pub struct MappedRing {
 
 impl MappedRing {
     // Map ring buffer `map_fd` of `size` data bytes.
-    pub fn new(map_fd: i64, size: u64) -> Result[MappedRing, RuntimeFault] eff [Ffi[EbpfSys]] {
+    pub fn new(map_fd: i64, size: u64) -> Result[MappedRing, RuntimeFault]
+        eff [Alloc, Ffi[EbpfSys]] {
         if EbpfSys::IS_LINUX == 0 {
             return Result::Err(fault_unavailable(ENOSYS));
         }

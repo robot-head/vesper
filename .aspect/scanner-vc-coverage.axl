@@ -1,19 +1,21 @@
 """Measure the packaged verifier on the production scanner's generated Lean propositions."""
 
 load("./lib/bazel_exec.axl", "executable")
-load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir", "wasmtime_memory_args")
 load("./lib/strict-json.axl", "decode_object")
-load("./lib/verify-coverage.axl", "run_shipped_verdict")
+load("./lib/verify-coverage.axl", "REFUTED_POSTCONDITION", "run_shipped_verdict")
 
 _COMPILER = "packages/vesper-compiler/src/"
-_GENERATOR = "crates/vesper-oracles/tests/scanner_eof.rs"
+_GENERATOR = "crates/vesper-oracles/src/bin/scanner_vc.rs"
+_HARNESS = "crates/vesper-oracles/tests/host/scanner_eof.rs"
+_SCANNER = "tests/integration/scanner"
 _GENERATOR_TEST = "scanner_bounds_and_eof_follow_from_the_typed_package"
 _GENERATOR_CRATE = "vesper-oracles"
 _GENERATOR_TARGET = "scanner_eof"
 _SHIPPED_COMPILER = "//:vesper_shipped_compiler"
 _GENERATED_NAMESPACE = "Vesper.ParserEof.Source"
 _EXPORTER = "lean/ScannerVCExport.lean"
-_EXPECTED_CONDITIONS = 306
+_EXPECTED_CONDITIONS = 307
 _EXPECTED_FUNCTIONS = 33
 _DECLARATION = "private theorem "
 _UNSUPPORTED = "unsupported-translation"
@@ -58,18 +60,19 @@ def _test(ctx, root, work, wasmtime, cli, lean):
         premise != dict(name = "unsupportedPremise", unsupported = "unsupported constant HMul.hMul")):
         fail("Unexpected translation of scanner coverage controls: " + str((bounds, branches, constants, unsupported, premise)))
     control = _unit(bounds)
-    if run_shipped_verdict(ctx, work, wasmtime, cli, control, "control.ves")["status"] != _VERIFIED:
+    if run_shipped_verdict(ctx, work, wasmtime, cli, control, "control.ves", wasmtime_memory_args(ctx))["status"] != _VERIFIED:
         fail("The packaged verifier did not certify the integer control")
     wrong = control.replace("ensures x1 < x0", "ensures x1 >= x0")
-    refuted = run_shipped_verdict(ctx, work, wasmtime, cli, wrong, "control.ves")
-    if refuted["status"] != "refuted" or refuted.get("code") != "E0701":
+    refuted = run_shipped_verdict(ctx, work, wasmtime, cli, wrong, "control.ves", wasmtime_memory_args(ctx))
+    if refuted["status"] != "refuted" or refuted.get("code") != REFUTED_POSTCONDITION:
         fail("The packaged verifier did not refute the reversed postcondition")
 
 def _condition_rows(ctx, root, work, lean, binary):
     certificate = work + "/scan.lean"
     # The generator reads the checked front end from the shipped compiler's
     # `tool-facts`; no Rust compiler is built.
-    env = {"VESPER_EOF_CERTIFICATE": certificate, "VESPER_COMPILER": executable(ctx, root, _SHIPPED_COMPILER)}
+    compiler = executable(ctx, root, _SHIPPED_COMPILER)
+    env = {"VESPER_EOF_CERTIFICATE": certificate, "VESPER_COMPILER": compiler, "VESPER_PORT_COMPILER": compiler}
     if binary:
         result = capture(ctx, binary, ["--exact", _GENERATOR_TEST], root, env)
     else:
@@ -108,7 +111,7 @@ def _measure(ctx: TaskContext) -> int:
     cli_blob = capture(ctx, "git", ["hash-object", "--no-filters", "--", cli], root).strip()
     if not cli.endswith(".cwasm"):
         compiled = work + "/cli.cwasm"
-        check(ctx, wasmtime, ["compile", cli, "-o", compiled], root)
+        check(ctx, wasmtime, ["compile"] + wasmtime_memory_args(ctx) + [cli, "-o", compiled], root)
         cli = compiled
     check(ctx, lean, ["--root=lean", "-DwarningAsError=true", "-o", work + "/ScannerVCExport.olean", _EXPORTER], root)
     _test(ctx, root, work, wasmtime, cli, lean)
@@ -126,7 +129,7 @@ def _measure(ctx: TaskContext) -> int:
             status = _UNSUPPORTED
             reasons[name] = row["unsupported"]
         else:
-            report = run_shipped_verdict(ctx, work, wasmtime, cli, _unit(row), "condition.ves")
+            report = run_shipped_verdict(ctx, work, wasmtime, cli, _unit(row), "condition.ves", wasmtime_memory_args(ctx))
             status = report["status"]
         outcomes[status] = outcomes.get(status, 0) + 1
         statuses.append(status)
@@ -135,9 +138,15 @@ def _measure(ctx: TaskContext) -> int:
     sources = capture(ctx, "git", ["ls-files", "--"] + [
         _COMPILER + s + ".ves" for s in ["lexer", "cursor", "types_items", "expressions", "driver", "parse_*", "syntax_*"]
     ], root).splitlines()
-    sources.extend([_GENERATOR, _EXPORTER, ".aspect/scanner-vc-coverage.axl", ".aspect/lib/verify-coverage.axl"])
+    sources.extend(capture(ctx, "git", [
+        "ls-files", "--", "crates/vesper-oracles/src/bin/scanner_vc", _SCANNER + "/src",
+    ], root).splitlines())
+    sources.extend([
+        _GENERATOR, _HARNESS, _SCANNER + "/Loom.toml", "tests/integration/host/runner.rs",
+        _EXPORTER, ".aspect/scanner-vc-coverage.axl", ".aspect/lib/verify-coverage.axl",
+    ])
     ctx.std.io.stdout.write(json.encode(dict(
-        schema = "vesper.production-scanner-vcs/1", functions = functions, outcomes = outcomes,
+        schema = "vesper.production-scanner-vcs/2", functions = functions, outcomes = outcomes,
         denominator = len(rows), verified = outcomes.get(_VERIFIED, 0), unsupported_reasons = reasons,
         certificate_blob = capture(ctx, "git", ["hash-object", "--", certificate], root).strip(), cli_blob = cli_blob,
         generator_binary_blob = capture(ctx, "git", ["hash-object", "--no-filters", "--", args[1]], root).strip() if len(args) == 2 else None,

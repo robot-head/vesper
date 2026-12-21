@@ -1,5 +1,5 @@
-//! QEMU 8.2.2's output for the hypervisor script of `tests/aia_qemu.rs`,
-//! shared with `tests/lean.rs`, which checks that `lean/SiliconAia.lean`'s
+//! QEMU 8.2.2's output for the hypervisor script of `tests/host/aia_qemu.rs`,
+//! shared with `tests/host/lean.rs`, which checks that `lean/SiliconAia.lean`'s
 //! `qemuHyp` (the list its `hypTrace_matches_qemu` theorem proves the Lean
 //! model reproduces) is this same list.
 

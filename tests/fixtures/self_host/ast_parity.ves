@@ -1,18 +1,46 @@
 // The Stage 1 parser transports preorder nodes, source intervals and
 // one-based owners. Rebuild the event stream without using Stage 2 events.
 use @vesper/front::P as FrontParser;
-use @vesper/front::diag::diags_new;
-use @vesper/front::lex::{lex, max_diagnostics, token_count, token_end, token_kind, token_start};
-use @vesper/front::parse::{hard_depth, parse_tokens};
-use @vesper/front::tree::Event;
+use @vesper/ast::{
+    Ast,
+    EX_CALL,
+    EX_LITERAL,
+    LIT_INT,
+    LIT_WIDE_INT,
+    adt_at,
+    arg_at,
+    expr_at,
+    fn_node_at,
+    item_at,
+    item_count,
+    list_at,
+    list_len,
+    lit_at,
+    param_at,
+    symbol_eq_bytes,
+};
 use @vesper/ast::lower::lower_surface_parsed;
 use @vesper/ast::words::put_ast_words;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex, max_diagnostics, token_count, token_end, token_kind, token_start};
+use @vesper/front::parse::{hard_depth, parse_tokens, ranged_parser, ranged_reset};
+use @vesper/front::tree::Event;
 
 const PARSE_FAILURE: u64 = 1;
 const INVALID_TRANSPORT: u64 = 2;
 const EVENT_MISMATCH: u64 = 3;
 const LOWERING_DESYNC: u64 = 4;
 const WORD_MISMATCH: u64 = 5;
+const ITEM_MISMATCH: u64 = 6;
+const CALL_MISMATCH: u64 = 7;
+const INTEGER_MISMATCH: u64 = 8;
+const STAGE_ONE_FAILURE: u64 = 9;
+const ADT_ITEM: u8 = 1;
+const FUNCTION_ITEM: u8 = 2;
+const IMPL_ITEM: u8 = 4;
+const RADIX_PREFIX: i64 = 2;
+const RAW_NAME_PREFIX: i64 = 2;
+const WORD_BITS: u32 = 64;
 
 fn flat(in cells: Slice[i64], pos: u64) -> u64 {
     wrapping_u64(cells.try_get(pos).unwrap_or(-1))
@@ -24,61 +52,20 @@ fn parse_second(in source: Str) -> FrontParser {
     parse_tokens(in source.as_bytes(), sink tokens, sink d, max_diagnostics(), hard_depth())
 }
 
-fn rebuild(in cells: Slice[i64], inout parser: FrontParser) -> bool {
-    let tokens = flat(in cells, wrapping_u64(syntax_token_count_cell()));
-    let nodes = flat(in cells, wrapping_u64(syntax_node_count_cell()));
-    if tokens == 0 || tokens != token_count(in parser.t) || nodes == 0 {
-        return false;
-    }
-    let token_base = wrapping_u64(syntax_token_base());
-    let token_width = wrapping_u64(syntax_token_cells());
-    let node_base = wrapping_u64(syntax_node_base());
-    let node_width = wrapping_u64(syntax_node_cells());
-    let start = wrapping_u64(syntax_start_field());
-    let end = wrapping_u64(syntax_end_field());
-    let parent = wrapping_u64(syntax_parent_field());
-    // The interner and token text are shared only after all lexemes match.
-    for i in 0..tokens {
-        let row = token_base +% (i *% token_width);
-        if flat(in cells, row) != widen_u64(token_kind(in parser.t, i))
-            || flat(in cells, row +% start) != token_start(in parser.t, i)
-            || flat(in cells, row +% end) != token_end(in parser.t, i)
-        {
-            return false;
-        }
-    }
-    parser.ev.clear();
-    let mut owner: u64 = 0;
-    let mut next: u64 = 0;
-    let mut leaf: u64 = 0;
-    let mut pos: u64 = 0;
-    let eof = tokens -% 1;
-    while next < nodes || owner != 0 {
-        let child = node_base +% (next *% node_width);
-        let token = token_base +% (leaf *% token_width);
-        if next < nodes
-            && flat(in cells, child +% parent) == owner
-            && flat(in cells, child +% start) == pos
-        {
-            parser.ev.push(Event::NodeStartBase +% wrapping_u32(flat(in cells, child)));
-            next = next +% 1;
-            owner = next;
-        } else if owner == 0 {
-            return false;
-        } else if leaf < eof && flat(in cells, token +% parent) == owner {
-            parser.ev.push(wrapping_u32(leaf));
-            pos = flat(in cells, token +% end);
-            leaf = leaf +% 1;
-        } else {
-            let row = node_base +% ((owner -% 1) *% node_width);
-            if flat(in cells, row +% end) != pos {
-                return false;
-            }
-            parser.ev.push(Event::NodeFinish);
-            owner = flat(in cells, row +% parent);
-        }
-    }
-    leaf == eof && pos == parser.src.len()
+// Populate only the token and interner tables. The Stage 1 event stream
+// must not inherit parser decisions or diagnostics from Stage 2.
+fn empty_events(in source: Str) -> FrontParser {
+    let mut d = diags_new();
+    let tokens = lex(in source.as_bytes(), inout d);
+    let mut parser = ranged_parser(in source.as_bytes(), tokens.sym_start.len() +% 1, hard_depth());
+    ranged_reset(inout parser, sink tokens);
+    parser
+}
+
+fn serialized_ast(in a: Ast) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    put_ast_words(inout words, in a);
+    words
 }
 
 pub fn main() -> u64 {
@@ -98,7 +85,7 @@ pub fn main() -> u64 {
         return PARSE_FAILURE;
     }
     let source = checker_source();
-    let mut first = parse_second(in source);
+    let mut first = empty_events(in source);
     if !rebuild(in cells.as_slice(), inout first) {
         return INVALID_TRANSPORT;
     }
@@ -116,10 +103,8 @@ pub fn main() -> u64 {
     if left.desync != 0 || right.desync != 0 {
         return LOWERING_DESYNC;
     }
-    let mut a = ChunkSeq::new[u64]();
-    let mut b = ChunkSeq::new[u64]();
-    put_ast_words(inout a, in left.ast);
-    put_ast_words(inout b, in right.ast);
+    let a = serialized_ast(in left.ast);
+    let b = serialized_ast(in right.ast);
     if a.is_empty() || a.len() != b.len() {
         return WORD_MISMATCH;
     }
@@ -128,5 +113,5 @@ pub fn main() -> u64 {
             return WORD_MISMATCH;
         }
     }
-    0
+    independent_ast(in right.ast)
 }

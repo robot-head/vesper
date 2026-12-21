@@ -1,0 +1,125 @@
+// Strings can repeat in a command line. Preserve their positions separately.
+use @vesper-std/bytes::ascii::NEWLINE;
+use @vesper-std/fmt::parse_u64;
+use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+
+const TIMEOUT_MS: u64 = 180000;
+const CAPTURE_LIMIT: u64 = 1024 * 1024;
+const EMPTY: Str = "";
+pub const PATH: Str = "PATH";
+const INVOKE: Str = "--invoke";
+const ENTRY: Str = "main()";
+const RUN: Str = "run";
+const SLASH: Str = "/";
+pub const ARGV_ZERO: Str = "--argv0";
+pub const ENVIRONMENT: Str = "--env";
+
+pub struct Args {
+    words: Interner,
+    positions: ChunkSeq[u64],
+}
+
+pub fn args() -> Args {
+    Args { words: interner_new(), positions: ChunkSeq::new[u64]() }
+}
+
+pub fn at(in items: Interner, index: u64) -> String {
+    let mut word = String::new();
+    let _ = items.resolve_into(symbol_from_id(wrapping_u32(index)), inout word);
+    word
+}
+
+pub fn push(inout words: Args, in argument: Str) {
+    let index = words.words.intern(in argument).index();
+    words.positions.push(index);
+}
+
+pub fn wasmtime() -> Args {
+    let mut cmd = args();
+    push(inout cmd, in RUN);
+    cmd
+}
+
+pub fn option(inout cmd: Args, in flag: Str, in value: Str) {
+    push(inout cmd, in flag);
+    push(inout cmd, in value);
+}
+
+pub fn guest(inout cmd: Args, in name: Str) {
+    option(inout cmd, in INVOKE, in ENTRY);
+    push(inout cmd, in name);
+}
+
+pub fn join(in base: Str, in leaf: Str) -> String {
+    let mut s = String::new();
+    s.push_str(in base);
+    s.push_str(in SLASH);
+    s.push_str(in leaf);
+    s
+}
+
+pub fn capture(in program: Str, in work: Str, in command: Args) -> Option[Captured]
+    eff [Alloc, Ffi[StdProcess]] {
+    capture_with_path(in program, in work, in command, in EMPTY)
+}
+
+// A compiler driver launches its assembler and linker by name. Only those
+// commands receive the caller's tool search path.
+pub fn capture_with_path(
+    in program: Str,
+    in work: Str,
+    in command: Args,
+    in path: Str,
+) -> Option[Captured] eff [Alloc, Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_LIMIT };
+    let mut spec = match prepare(in program, in work, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if !path.is_empty() && set_env(inout spec, in PATH, in path) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    for index in command.positions.as_slice() {
+        let word = at(in command.words, index);
+        if add_arg(inout spec, in word.as_str()) != Result::Ok(()) {
+            discard(sink spec);
+            return Option::None;
+        }
+    }
+    let result = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Option::None,
+    };
+    if result.truncated {
+        return Option::None;
+    }
+    Option::Some(result)
+}
+
+pub fn invoke(in program: Str, in work: Str, in command: Args) -> Option[ChunkSeq[u8]]
+    eff [Alloc, Ffi[StdProcess]] {
+    let result = capture(in program, in work, in command)?;
+    let exit = match result.completion {
+        Completion::Exited(status) => status,
+        _ => return Option::None,
+    };
+    if !exit.exited || exit.code != 0 {
+        return Option::None;
+    }
+    Option::Some(result.stdout_bytes)
+}
+
+pub fn value(in program: Str, in work: Str, in command: Args) -> Option[u64]
+    eff [Alloc, Ffi[StdProcess]] {
+    let data = invoke(in program, in work, in command)?;
+    let view = data.as_slice();
+    if view.is_empty() || view.try_get(view.len() -% 1) != Option::Some(NEWLINE) {
+        return Option::None;
+    }
+    match parse_u64(in view[0..view.len() -% 1]) {
+        Result::Ok(n) => Option::Some(n),
+        Result::Err(_) => Option::None,
+    }
+}

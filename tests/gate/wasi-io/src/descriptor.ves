@@ -1,0 +1,87 @@
+// The observer reports the guest result followed by one name per actual
+// descriptor.sync call. Only the Anvil consumer decides what must happen.
+use @vesper-std/bytes::ascii::SPACE;
+use @vesper-std/fmt::parse_u64;
+use @vesper-std/fmt::text::u64_to_string;
+use @vesper-std/fs::{IoError, read};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/gate-commands::{args, invoke, join, push};
+
+const SYNC: Str = "sync.wasm";
+const FILE: Str = "out.bin";
+const PAYLOAD: Str = "ok";
+const REPLACED: Str = "file directory\n";
+const COMPLETE: Str = "file directory directory\n";
+const WITHOUT_FAULT: u64 = 0;
+const PARENT_SYNC: u64 = 2;
+const EXPLICIT_SYNC: u64 = 3;
+const REPLACE_FAILED: u64 = 1_000_000;
+const SYNC_DIR_FAILED: u64 = 2_000_000;
+const ERRNO_SHIFT: u64 = 32;
+const EIO: u64 = 5;
+
+fn run_case(in observer: Str, in work: Str, in base: Str, fault: u64) -> bool
+    eff [Alloc, Ffi[StdProcess]] {
+    let n = u64_to_string(fault);
+    let mut cmd = args();
+    push(inout cmd, in SYNC);
+    push(inout cmd, in base);
+    push(inout cmd, in n.as_str());
+    let data = match invoke(in observer, in work, in cmd) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let line = data.as_slice();
+    let start = match line.find_byte(SPACE) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let answer = match parse_u64(in line[0..start]) {
+        Result::Ok(n) => n,
+        Result::Err(_) => return false,
+    };
+    let calls = line[start +% 1..line.len()];
+    if fault == PARENT_SYNC {
+        return calls.eq(in REPLACED.as_bytes())
+            && answer >= REPLACE_FAILED
+            && answer < SYNC_DIR_FAILED;
+    }
+    if !calls.eq(in COMPLETE.as_bytes()) {
+        return false;
+    }
+    if fault == WITHOUT_FAULT {
+        return answer == 0;
+    }
+    fault == EXPLICIT_SYNC
+        && answer >= SYNC_DIR_FAILED
+        && ((answer -% SYNC_DIR_FAILED) >> ERRNO_SHIFT) == EIO
+}
+
+fn in_directory(in observer: Str, in work: Str, in base: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    if !run_case(in observer, in work, in base, WITHOUT_FAULT) {
+        return false;
+    }
+    let file = join(in base, in FILE);
+    let matches = handle Fail[IoError] in {
+        let bytes = read(in file.as_str());
+        bytes.as_slice().eq(in PAYLOAD.as_bytes())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    matches
+        && run_case(in observer, in work, in base, PARENT_SYNC)
+        && run_case(in observer, in work, in base, EXPLICIT_SYNC)
+}
+
+pub fn descriptors(in observer: Str, in work: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in work) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return false,
+    };
+    let base = path(in scratch);
+    let passed = in_directory(in observer, in work, in base.as_str());
+    close(sink scratch) == Result::Ok(()) && passed
+}

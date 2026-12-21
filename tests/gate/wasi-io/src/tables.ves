@@ -1,0 +1,225 @@
+// Compare tables only when the source bytes match the recorded input.
+// A second minimum ensures edits cannot silently unbind the entire corpus.
+use @vesper-std/bytes::ascii::{COLON, HASH, NEWLINE, TAB};
+use @vesper-std/bytes::views::ends_with;
+use @vesper-std/env::var;
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fmt::text::u64_to_string;
+use @vesper-std/fs::{IoError, kind_file, read, remove_file, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/intern::{Interner, interner_new};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/gate-commands::{args, at, guest, join, option, push, value, wasmtime};
+
+const FRONT: Str = "frontend.wasm";
+const EXAMPLES: Str = "examples";
+const PARSER: Str = "packages/vesper-front/src";
+const SOURCE: Str = ".ves";
+const BINARY: Str = ".bin";
+const INPUT: Str = "input";
+const OUTPUT: Str = "output";
+const FORMAT: Str = "#vesper-digests v1";
+const PREFIX: Str = "blake3:";
+const RECORDING: Str = "crates/vesper-stage2-gate/goldens/wasm_seed/front-parse-tables.digests";
+const BLESS: Str = "VESPER_GOLDEN_BLESS";
+const ENABLED: Str = "1";
+const MIN_CORPUS: u64 = 10;
+const MIN_BOUND: u64 = 15;
+const DIRECTORY: Str = "--dir";
+const MOUNT: Str = "::/work";
+const SEED_INPUT: Str = "--input";
+const SEED_OUTPUT: Str = "--output";
+const SEED_CALL: Str = "--invoke";
+const PRINT: Str = "--print";
+const ENTRY: Str = "vesper:program/entry@0.1.0#main";
+const GUEST_INPUT: Str = "/work/input0.ves";
+const GUEST_OUTPUT: Str = "/work/output0.bin";
+
+fn numbered(in base: Str, in kind: Str, index: u64, in suffix: Str) -> String {
+    let number = u64_to_string(index);
+    let mut file = join(in base, in kind);
+    file.push_str(in number.as_str());
+    file.push_str(in suffix);
+    file
+}
+
+fn stage(inout files: Interner, in root: Str, in base: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let entries = walk(in root);
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) != kind_file() {
+            continue;
+        }
+        let relative = match entry_path(in entries, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        if !ends_with(in relative.as_bytes(), in SOURCE.as_bytes()) {
+            continue;
+        }
+        let source = join(in root, in relative.as_str());
+        let bytes = read(in source.as_str());
+        let input = numbered(in base, in INPUT, files.len(), in SOURCE);
+        write(in input.as_str(), in bytes.as_slice());
+        let _ = files.intern(in source.as_str());
+    }
+    true
+}
+
+fn fingerprint(inout row: ChunkSeq[u8], in data: Slice[u8]) {
+    let mut name = String::new();
+    digest_hex(blake3(in data), inout name);
+    row.extend(in PREFIX.as_bytes());
+    row.extend(in name.as_bytes());
+    row.push(COLON);
+    write_u64(inout row, data.len());
+}
+
+fn end_of(in bytes: Slice[u8], start: u64, stop: u8) -> u64 {
+    start +% bytes[start..bytes.len()].find_byte(stop).unwrap_or(bytes.len() -% start)
+}
+
+fn compare(in files: Interner, in base: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let recording = read(in RECORDING);
+    let old = recording.as_slice();
+    let bless = match var(in BLESS) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    };
+    let value = bless.as_bytes();
+    let replace = value.eq(in ENABLED.as_bytes());
+    let mut header = ChunkSeq::new[u8]();
+    let mut keys = interner_new();
+    let mut answers = interner_new();
+    let mut start: u64 = 0;
+    loop {
+        if start >= old.len() {
+            break;
+        }
+        let end = end_of(in old, start, NEWLINE);
+        let row = old[start..end];
+        if start == 0 && !row.eq(in FORMAT.as_bytes()) {
+            return false;
+        }
+        start = end +% 1;
+        if row.try_get(0) == Option::Some(HASH) {
+            header.extend(in row);
+            header.push(NEWLINE);
+            continue;
+        }
+        let first = end_of(in row, 0, TAB);
+        if first == 0 || first >= row.len() {
+            return false;
+        }
+        let second = end_of(in row, first +% 1, TAB);
+        if second <= first +% 1
+            || second +% 1 >= row.len()
+            || end_of(in row, second +% 1, TAB) != row.len()
+        {
+            return false;
+        }
+        let key = match String::from_utf8(in row[0..second]) {
+            Option::Some(value) => value,
+            Option::None => String::new(),
+        };
+        let full = match String::from_utf8(in row) {
+            Option::Some(value) => value,
+            Option::None => String::new(),
+        };
+        if key.is_empty() || full.is_empty() || keys.lookup(in key.as_str()).is_some() {
+            return false;
+        }
+        let _ = keys.intern(in key.as_str());
+        let _ = answers.intern(in full.as_str());
+    }
+    let mut bound: u64 = 0;
+    for i in 0..files.len() {
+        let name = at(in files, i);
+        let source = read(in name.as_str());
+        let output = numbered(in base, in OUTPUT, i, in BINARY);
+        let tables = read(in output.as_str());
+        let mut row = ChunkSeq::new[u8]();
+        row.extend(in name.as_bytes());
+        row.push(TAB);
+        fingerprint(inout row, in source.as_slice());
+        let tracked = keys.lookup_view(in row.as_slice()).is_some();
+        row.push(TAB);
+        fingerprint(inout row, in tables.as_slice());
+        if replace {
+            header.extend(in row.as_slice());
+            header.push(NEWLINE);
+        } else if tracked {
+            if answers.lookup_view(in row.as_slice()).is_none() {
+                return false;
+            }
+            bound = bound +% 1;
+        }
+    }
+    if replace {
+        write(in RECORDING, in header.as_slice());
+        return true;
+    }
+    bound >= MIN_BOUND
+}
+
+// Wasmtime sees the entire preopen. The C seed runner sees only the
+// first file, even though all siblings remain on disk.
+fn both(in runtime: Str, in seed: Str, in work: Str, in base: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut files = interner_new();
+    if !stage(inout files, in EXAMPLES, in base)
+        || !stage(inout files, in PARSER, in base)
+        || files.len() <= MIN_CORPUS
+    {
+        return false;
+    }
+    let mut grant = String::new();
+    grant.push_str(in base);
+    grant.push_str(in MOUNT);
+    let mut all = wasmtime();
+    option(inout all, in DIRECTORY, in grant.as_str());
+    guest(inout all, in FRONT);
+    if value(in runtime, in work, in all) != Option::Some(files.len()) {
+        return false;
+    }
+    let first = numbered(in base, in INPUT, 0, in SOURCE);
+    let output = numbered(in base, in OUTPUT, 0, in BINARY);
+    let original = read(in output.as_str());
+    remove_file(in output.as_str());
+    let mut one = args();
+    option(inout one, in SEED_INPUT, in GUEST_INPUT);
+    push(inout one, in first.as_str());
+    option(inout one, in SEED_OUTPUT, in GUEST_OUTPUT);
+    push(inout one, in output.as_str());
+    option(inout one, in SEED_CALL, in ENTRY);
+    push(inout one, in PRINT);
+    push(inout one, in FRONT);
+    if value(in seed, in work, in one) != Option::Some(1) {
+        return false;
+    }
+    let replay = read(in output.as_str());
+    replay.as_slice().eq(in original.as_slice()) && compare(in files, in base)
+}
+
+fn in_directory(in runtime: Str, in seed: Str, in work: Str, in base: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        both(in runtime, in seed, in work, in base)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+pub fn tables(in runtime: Str, in seed: Str, in work: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in work) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let base = path(in scratch);
+    let passed = in_directory(in runtime, in seed, in work, in base.as_str());
+    close(sink scratch) == Result::Ok(()) && passed
+}

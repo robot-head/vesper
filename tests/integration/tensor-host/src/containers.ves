@@ -1,0 +1,191 @@
+use @vesper-std/bytes::read_u64_le;
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+use self::binary::{bits, floats};
+
+const TRUNCATION: Str = "every_truncation_and_random_corruption_is_an_error_or_a_valid_parse";
+const GGUF: Str = "gguf_rejections_are_typed";
+const SAFETENSORS: Str = "safetensors_rejections_are_typed";
+const MAPPED: Str = "mapped_files_parse_like_memory_and_borrow_their_bytes";
+const ALIGNMENT: Str = "gguf_writer_pads_to_the_alignment_its_metadata_declares";
+const TRAILING: Str = "Malformed(\"trailing bytes after safetensors data\")";
+const LENGTH: Str = "Malformed(\"safetensors tensor byte length\")";
+const TILE: Str = "Malformed(\"safetensors tensors must tile the data buffer\")";
+const DUPLICATE: Str = "Malformed(\"duplicate JSON key\")";
+const F4: Str = "Unsupported(\"safetensors dtype F4\")";
+const UNKNOWN: Str = "Malformed(\"unknown safetensors tensor field\")";
+const RANGE: Str = "Malformed(\"safetensors data_offsets out of range\")";
+const OVERFLOW: Str = "Overflow";
+const INVALID_META: Str = "Malformed(\"safetensors metadata value\")";
+const OBJECT: Str = "Malformed(\"safetensors header must be a JSON object\")";
+const DECIMAL: Str = "Unsupported(\"non-integer JSON number\")";
+const MAGIC: Str = "Malformed(\"not a GGUF file\")";
+const VERSION: Str = "Unsupported(\"GGUF version 1\")";
+const TENSORS: Str = "Limit(\"GGUF tensors\")";
+const ENTRIES: Str = "Limit(\"GGUF metadata entries\")";
+const DUP_META: Str = "Malformed(\"duplicate GGUF metadata key\")";
+const DUP_TENSOR: Str = "Malformed(\"duplicate GGUF tensor name\")";
+const OVERLAP: Str = "Malformed(\"overlapping GGUF tensors\")";
+const MISALIGNED: Str = "Malformed(\"misaligned GGUF tensor\")";
+const BOUNDS: Str = "Malformed(\"GGUF tensor data outside the file\")";
+const UNKNOWN_TYPE: Str = "Unsupported(\"GGML tensor type 99\")";
+const UNSUPPORTED_TYPE: Str = "Unsupported(\"GGML tensor type 14\")";
+const MISSING: Str = "MissingTensor(\"zz\")";
+const BLOCK: Str = "QuantBlockAlignment { cols: 33, block: 32 }";
+const TRUNCATED: Str = "Malformed(\"truncated GGUF array\")";
+const INVALID_ALIGN: Str = "Malformed(\"general.alignment\")";
+const HEADER: Str = "Limit(\"safetensors header bytes\")";
+const META: Str = "[(\"format\", \"pt\")]";
+const INTEGER: Str = "Unsupported(\"safetensors dtype I64 as weights\")";
+const DIMENSION: Str = "Shape(\"safetensors matrix must be 2-D\")";
+const NAN: Str = "NonFinite";
+const ABSENT: Str = "MissingTensor(\"q\")";
+const IO: Str = "Io(\"open weight file\")";
+const WRITE: Str = "Err(Malformed(\"general.alignment\"))";
+const GGUF_INPUTS: u64 = 2;
+const MAX_PREFIX: u64 = 4096;
+const CORRUPTIONS: u64 = 3000;
+const OFFSET: u64 = 32;
+const FIELD_BYTES: u64 = 8;
+const INVALID_ALIGNMENTS: u64 = 3;
+
+fn prefixes(inout r: Reader, in data: Slice[u8], bounded: bool) -> bool {
+    let bytes = number(inout r, in data);
+    let n = if bounded && bytes > MAX_PREFIX {
+        MAX_PREFIX
+    } else {
+        bytes
+    };
+    if n == 0 || n > data.len() {
+        return false;
+    }
+    for _ in 0..n {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+    }
+    // Corruption can still leave a valid file. Each trial must complete
+    // parsing and lookup without panicking.
+    for _ in 0..CORRUPTIONS {
+        if number(inout r, in data) > 1 {
+            return false;
+        }
+    }
+    r.valid
+}
+
+fn gguf(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true)
+        || !(text(inout r, in data, in MAGIC)
+            && text(inout r, in data, in VERSION)
+            && text(inout r, in data, in TENSORS)
+            && text(inout r, in data, in ENTRIES)
+            && text(inout r, in data, in DUP_META)
+            && text(inout r, in data, in DUP_TENSOR))
+    {
+        return false;
+    }
+    let at = frame(inout r, in data);
+    at.hi -% at.lo == FIELD_BYTES
+        && read_u64_le(in data, at.lo) == Option::Some(OFFSET)
+        && text(inout r, in data, in OVERLAP)
+        && text(inout r, in data, in MISALIGNED)
+        && text(inout r, in data, in BOUNDS)
+        && text(inout r, in data, in UNKNOWN_TYPE)
+        && text(inout r, in data, in UNSUPPORTED_TYPE)
+        && text(inout r, in data, in MISSING)
+        && text(inout r, in data, in BLOCK)
+        && text(inout r, in data, in TRUNCATED)
+        && text(inout r, in data, in INVALID_ALIGN)
+        && flag(inout r, in data, true)
+}
+
+fn safetensors(inout r: Reader, in data: Slice[u8]) -> bool {
+    let zero = floats(inout r, in data, 2);
+    bits(in data, zero, 0) == 0
+        && bits(in data, zero, 1) == 0
+        && text(inout r, in data, in TRAILING)
+        && text(inout r, in data, in LENGTH)
+        && text(inout r, in data, in TILE)
+        && text(inout r, in data, in TILE)
+        && text(inout r, in data, in DUPLICATE)
+        && text(inout r, in data, in F4)
+        && text(inout r, in data, in UNKNOWN)
+        && text(inout r, in data, in RANGE)
+        && text(inout r, in data, in OVERFLOW)
+        && text(inout r, in data, in INVALID_META)
+        && text(inout r, in data, in OBJECT)
+        && text(inout r, in data, in DECIMAL)
+        && text(inout r, in data, in HEADER)
+        && text(inout r, in data, in META)
+        && text(inout r, in data, in INTEGER)
+        && text(inout r, in data, in DIMENSION)
+        && text(inout r, in data, in NAN)
+        && text(inout r, in data, in ABSENT)
+}
+
+fn mapped(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true)
+        || !flag(inout r, in data, false)
+        || !same(inout r, in data)
+        || !same(inout r, in data)
+    {
+        return false;
+    }
+    let count = number(inout r, in data);
+    if count == 0 || count > data.len() {
+        return false;
+    }
+    for _ in 0..count {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+        let shape = frame(inout r, in data);
+        let bytes = frame(inout r, in data);
+        let other = frame(inout r, in data);
+        let payload = frame(inout r, in data);
+        if !data[shape.lo..shape.hi].eq(in data[other.lo..other.hi])
+            || !data[bytes.lo..bytes.hi].eq(in data[payload.lo..payload.hi])
+            || !flag(inout r, in data, false)
+        {
+            return false;
+        }
+    }
+    same(inout r, in data) && flag(inout r, in data, true) && text(inout r, in data, in IO)
+}
+
+pub fn containers(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == TRUNCATION {
+        for _ in 0..GGUF_INPUTS {
+            if !prefixes(inout r, in data, false) {
+                return false;
+            }
+        }
+        return prefixes(inout r, in data, true);
+    }
+    if name == GGUF {
+        return gguf(inout r, in data);
+    }
+    if name == SAFETENSORS {
+        return safetensors(inout r, in data);
+    }
+    if name == MAPPED {
+        return mapped(inout r, in data);
+    }
+    if name == ALIGNMENT {
+        for alignment in [1, 8, 16, 32, 64, 256] {
+            if number(inout r, in data) != alignment
+                || !same(inout r, in data)
+                || !same(inout r, in data)
+            {
+                return false;
+            }
+        }
+        for _ in 0..INVALID_ALIGNMENTS {
+            if !text(inout r, in data, in WRITE) {
+                return false;
+            }
+        }
+        return flag(inout r, in data, true);
+    }
+    false
+}

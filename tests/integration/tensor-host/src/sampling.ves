@@ -1,0 +1,306 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number, same, text};
+use self::binary::{floats, value};
+
+const ENCODER: Str = "encoder_matches_run_c_and_round_trips";
+const LLAMA: Str = "llama2c_test_c_vectors_when_the_llama2_vocabulary_is_available";
+const RNG: Str = "rng_matches_run_c_xorshift";
+const DISTRIBUTION: Str = "sampling_follows_the_distribution_and_the_nucleus";
+const PROMPT: Str = "prompted_sampled_generation_is_reproducible";
+const VOCAB: u64 = 512;
+const BYTES: u64 = 256;
+const BOS: u64 = 1;
+const BYTE_BASE: u64 = 3;
+const SAMPLES: u64 = 157;
+const UTF8_MASK: u8 = 0xc0;
+const UTF8_CONT: u8 = 0x80;
+const MAX_CODEPOINT: u64 = 4;
+const FLOOR: f32 = -10000000000.0;
+const SPACE: Str = " ";
+const BEGIN: Str = "[1]";
+const BEGIN_END: Str = "[1, 2]";
+const EMPTY: Str = "[]";
+const LIMIT: Str = "Err(Limit(\"prompt bytes\"))";
+const PREFIX: Str = "Once upon a time";
+
+copy struct Piece {
+    bytes: Span,
+    score: f32,
+}
+
+// Lookup a span or a pair of spans in ascending id order. A split
+// avoids building temporary strings inside the quadratic merge loop.
+fn lookup(in vocab: Slice[Piece], in data: Slice[u8], left: Span, right: Span) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = left.hi - left.lo;
+    let size = n + (right.hi - right.lo);
+    for i in 0..vocab.len() {
+        let p = vocab[i].bytes;
+        if p.hi - p.lo == size
+            && data[p.lo..p.lo + n].eq(in data[left.lo..left.hi])
+            && data[p.lo + n..p.hi].eq(in data[right.lo..right.hi])
+        {
+            return i;
+        }
+    }
+    VOCAB
+}
+
+fn merges(in vocab: Slice[Piece], in data: Slice[u8], inout ids: ChunkSeq[u64]) -> u64
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut used = ids.len();
+    while used > 1 {
+        let mut best = FLOOR;
+        let mut at = used;
+        let mut token = VOCAB;
+        for j in 0..(used - 1) {
+            let left = vocab[ids[j]].bytes;
+            let right = vocab[ids[j + 1]].bytes;
+            let id = lookup(in vocab, in data, left, right);
+            if id < VOCAB && vocab[id].score > best {
+                best = vocab[id].score;
+                at = j;
+                token = id;
+            }
+        }
+        if at == used {
+            break;
+        }
+        ids.set(at, token);
+        used = used - 1;
+        for j in (at + 1)..used {
+            let next = ids[j + 1];
+            ids.set(j, next);
+        }
+    }
+    used
+}
+
+fn sample(inout r: Reader, in data: Slice[u8], in vocab: Slice[Piece], space: u64) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    let s = frame(inout r, in data);
+    let mut ids = ChunkSeq::new[u64]();
+    let mut decoded = s.lo != s.hi;
+    if decoded {
+        ids.push(space);
+    }
+    let mut lo = s.lo;
+    let empty = Span { lo: 0, hi: 0 };
+    for i in s.lo..s.hi {
+        let c = data[i];
+        if c == 0 {
+            decoded = false;
+        }
+        if (c & UTF8_MASK) != UTF8_CONT {
+            lo = i;
+        }
+        let hi = i + 1;
+        if hi < s.hi && (data[hi] & UTF8_MASK) == UTF8_CONT && hi - lo < MAX_CODEPOINT {
+            continue;
+        }
+        let id = lookup(in vocab, in data, Span { lo, hi }, empty);
+        if id == VOCAB {
+            for k in lo..hi {
+                ids.push(BYTE_BASE + widen_u64(data[k]));
+            }
+        } else {
+            ids.push(id);
+        }
+        lo = hi;
+    }
+    let n = merges(in vocab, in data, inout ids);
+    if number(inout r, in data) != n + 1 || number(inout r, in data) != BOS {
+        return false;
+    }
+    for i in 0..n {
+        if number(inout r, in data) != ids[i] {
+            return false;
+        }
+    }
+    if decoded {
+        let actual = frame(inout r, in data);
+        return data[actual.lo..actual.hi].eq(in data[s.lo..s.hi]);
+    }
+    true
+}
+
+fn encoder(inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    if number(inout r, in data) != VOCAB {
+        return false;
+    }
+    let mut vocab = ChunkSeq::new[Piece]();
+    let mut space = VOCAB;
+    for i in 0..VOCAB {
+        let bytes = frame(inout r, in data);
+        let score = from_bits_f32(wrapping_u32(number(inout r, in data)));
+        if space == VOCAB && data[bytes.lo..bytes.hi].eq(in SPACE.as_bytes()) {
+            space = i;
+        }
+        vocab.push(Piece { bytes, score });
+    }
+    if space == VOCAB {
+        return false;
+    }
+    for b in 0..BYTES {
+        if number(inout r, in data) != BYTE_BASE + b {
+            return false;
+        }
+    }
+    if !text(inout r, in data, in BEGIN)
+        || !text(inout r, in data, in BEGIN_END)
+        || !text(inout r, in data, in EMPTY)
+    {
+        return false;
+    }
+    for _ in 0..SAMPLES {
+        if !sample(inout r, in data, in vocab.as_slice(), space) {
+            return false;
+        }
+    }
+    text(inout r, in data, in LIMIT)
+}
+
+// llama2.c test.c vectors use the optional 32000-entry vocabulary.
+const VECTOR_1: Str = "[1, 306, 4658, 278, 6593, 310, 2834, 338]";
+const VECTOR_2: Str = "[1, 3439, 17632, 1925, 29892, 278, 6368, 310, 14215, 537, 5922, 393, 29871]";
+const VECTOR_3: Str = "[1, 319, 11473, 2643, 378, 629, 271, 18099, 278, 3815, 373, 278, 6826, 29901, 13, 13, 4706, 6324, 14332, 29892, 13, 13, 4706, 306, 925, 29871]";
+const VECTOR_4: Str = "[1, 4103, 9632, 4223, 304, 5176, 29901, 13, 13, 4706, 7205, 4932, 357, 1149, 301, 449, 276, 316, 2778, 13, 4706, 1236, 407, 837, 524, 1149, 6042, 354, 772, 440, 29878, 1318, 13, 4706, 715, 1878, 330, 3055, 1725, 1149, 330, 3055, 1725, 4639, 28754, 13, 4706, 923, 968, 1149]";
+fn llama(inout r: Reader, in data: Slice[u8]) -> bool {
+    let available = number(inout r, in data);
+    if available == 0 {
+        return true;
+    }
+    available == 1
+        && text(inout r, in data, in BEGIN)
+        && text(inout r, in data, in VECTOR_1)
+        && text(inout r, in data, in VECTOR_2)
+        && text(inout r, in data, in VECTOR_3)
+        && text(inout r, in data, in VECTOR_4)
+}
+
+const SHIFT: u32 = 8;
+const DIVISOR: f32 = 16777216.0;
+const DRAWS: u64 = 40000;
+const CATEGORIES: u64 = 5;
+const CHI_LIMIT: f64 = 18.5;
+const NUCLEUS: u64 = 5000;
+const MIN_RUNNER_UP: u64 = 1300;
+const SLACK: u64 = 400;
+const COLD_MIN: u64 = 1800;
+const COLD_DRAWS: u64 = 2000;
+const REJECTIONS: u64 = 7;
+const PROB_TOL: f32 = 0.00001;
+
+fn random(inout r: Reader, in data: Slice[u8]) -> bool {
+    let expected: [u32; 5] = [1456360119, 3359763283, 3393612768, 4054632243, 3283045847];
+    for i in 0..expected.len() {
+        if number(inout r, in data) != widen_u64(expected[i]) {
+            return false;
+        }
+    }
+    let first = nearest_f32(expected[0] >> SHIFT) / DIVISOR;
+    number(inout r, in data) == widen_u64(to_bits_f32(first))
+}
+
+fn distribution(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    let selected: [u64; 19] = [0, 0, 1, 4, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1];
+    for i in 0..selected.len() {
+        if number(inout r, in data) != selected[i] {
+            return false;
+        }
+    }
+    let p: [f64; 5] = [0.5, 0.25, 0.125, 0.0625, 0.0625];
+    let mut total: u64 = 0;
+    let mut chi: f64 = 0.0;
+    for i in 0..CATEGORIES {
+        let count = number(inout r, in data);
+        if count > DRAWS {
+            return false;
+        }
+        total = total + count;
+        let expected = p[i] * nearest_f64(DRAWS);
+        let delta = nearest_f64(count) - expected;
+        chi = chi + delta * delta / expected;
+    }
+    if total != DRAWS || chi >= CHI_LIMIT {
+        return false;
+    }
+    let first = number(inout r, in data);
+    let second = number(inout r, in data);
+    if first > NUCLEUS
+        || second > NUCLEUS
+        || first + second != NUCLEUS
+        || second <= MIN_RUNNER_UP
+        || first + SLACK <= 2 * second
+    {
+        return false;
+    }
+    for _ in 2..CATEGORIES {
+        if number(inout r, in data) != 0 {
+            return false;
+        }
+    }
+    let zeros = number(inout r, in data);
+    let probs = floats(inout r, in data, CATEGORIES);
+    let mut sum: f32 = 0.0;
+    for i in 0..CATEGORIES {
+        sum = sum + value(in data, probs, i);
+    }
+    if zeros <= COLD_MIN
+        || zeros > COLD_DRAWS
+        || !(abs(sum - 1.0) < PROB_TOL)
+        || number(inout r, in data) != 1
+    {
+        return false;
+    }
+    for _ in 0..REJECTIONS {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn generation(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !same(inout r, in data) {
+        return false;
+    }
+    let n = number(inout r, in data);
+    if n > data.len() {
+        return false;
+    }
+    let first = r.pos;
+    for _ in 0..n {
+        let _id = number(inout r, in data);
+    }
+    let length = number(inout r, in data);
+    if length == 0 || length -% 1 > n || number(inout r, in data) != BOS {
+        return false;
+    }
+    let mut output = Reader { pos: first, valid: true };
+    for _ in 1..length {
+        if number(inout r, in data) != number(inout output, in data) {
+            return false;
+        }
+    }
+    let decoded = frame(inout r, in data);
+    output.valid && starts_with(in data[decoded.lo..decoded.hi], in PREFIX.as_bytes())
+}
+
+pub fn sampling(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    if name == ENCODER {
+        return encoder(inout r, in data);
+    }
+    if name == LLAMA {
+        return llama(inout r, in data);
+    }
+    if name == RNG {
+        return random(inout r, in data);
+    }
+    if name == DISTRIBUTION {
+        return distribution(inout r, in data);
+    }
+    name == PROMPT && generation(inout r, in data)
+}

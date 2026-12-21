@@ -1,0 +1,62 @@
+// The Linux guest needs an actual directory descriptor on stdin to observe
+// a failed read, distinct from both EOF and cancellation of an idle pipe.
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/process::{arg_bytes, command, discard, release, spawn, wait};
+
+const PATH_ARG: u64 = 1;
+const PROGRAM_ARG: u64 = 2;
+const FIRST_ARG: u64 = 3;
+const STDIN: i32 = 0;
+const READ_ONLY: i32 = 0;
+const UNUSED_MODE: i64 = 0;
+const FAILED: u64 = 125;
+
+pub fn main() -> u64 eff [Alloc, Ffi[InputFile], Ffi[StdEnv], Ffi[StdProcess]] {
+    let path = match arg(PATH_ARG) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let program = match arg(PROGRAM_ARG) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let fd = match InputFile::open(in path.as_bytes(), READ_ONLY, UNUSED_MODE) {
+        Result::Ok((value, _)) => value,
+        Result::Err(_) => return FAILED,
+    };
+    if fd < 0 {
+        return FAILED;
+    }
+    if fd != STDIN {
+        let (input, _) = InputFile::dup2(fd, STDIN);
+        let _ = InputFile::close(fd);
+        if input != STDIN {
+            return FAILED;
+        }
+    }
+    let mut cmd = command(in program.as_str());
+    for i in FIRST_ARG..arg_count() {
+        let value = match arg(i) {
+            Option::Some(value) => value,
+            Option::None => {
+                discard(sink cmd);
+                return FAILED;
+            },
+        };
+        arg_bytes(inout cmd, in value.as_bytes());
+    }
+    let mut child = match spawn(sink cmd) {
+        Result::Ok(proc) => proc,
+        Result::Err(_) => return FAILED,
+    };
+    let result = wait(inout child);
+    release(sink child);
+    match result {
+        Result::Ok(status) => if status.exited {
+            wrapping_u64(status.code)
+        } else {
+            FAILED
+        },
+        Result::Err(_) => FAILED,
+    }
+}

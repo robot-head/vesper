@@ -1,0 +1,489 @@
+// Compare the observed peer events, segment contents and states for each scripted transition.
+use @vesper-test/host::samples::{Checks, Occurs, Rule, observe, expect, compare};
+
+const CLOSED_REPLIES_WITH_RFC9293_RESETS: Str = "state_machine/closed_replies_with_rfc9293_resets";
+const LISTEN_IGNORES_RST_RESETS_ACK_AND_ACCEPTS_SYN: Str = "state_machine/listen_ignores_rst_resets_ack_and_accepts_syn";
+const LISTEN_CLOSE_GOES_TO_CLOSED: Str = "state_machine/listen_close_goes_to_closed";
+const SYN_RECEIVED_ACK_ESTABLISHES: Str = "state_machine/syn_received_ack_establishes";
+const SYN_RECEIVED_UNACCEPTABLE_ACK_SENDS_RESET: Str = "state_machine/syn_received_unacceptable_ack_sends_reset";
+const SYN_RECEIVED_RST_RETURNS_PASSIVE_OPEN_TO_LISTEN: Str = "state_machine/syn_received_rst_returns_passive_open_to_listen";
+const SYN_RECEIVED_DUPLICATE_SYN_RESENDS_SYN_ACK_AND_OTHER_SYN_IS_CHALLENGED: Str = "state_machine/syn_received_duplicate_syn_resends_syn_ack_and_other_syn_is_challenged";
+const SYN_RECEIVED_CLOSE_QUEUES_FIN_UNTIL_ESTABLISHED: Str = "state_machine/syn_received_close_queues_fin_until_established";
+const SYN_RECEIVED_RETRANSMITS_SYN_ACK_ON_TIMEOUT: Str = "state_machine/syn_received_retransmits_syn_ack_on_timeout";
+const SYN_SENT_OFFERS_OPTIONS_AND_COMPLETES_ON_SYN_ACK: Str = "state_machine/syn_sent_offers_options_and_completes_on_syn_ack";
+const SYN_SENT_BAD_ACK_RESETS_AND_RST_RULES: Str = "state_machine/syn_sent_bad_ack_resets_and_rst_rules";
+const SYN_SENT_CLOSE_AND_SYN_RETRANSMISSION_LIMIT: Str = "state_machine/syn_sent_close_and_syn_retransmission_limit";
+const SYN_ACK_CARRYING_DATA_AND_FIN: Str = "state_machine/syn_ack_carrying_data_and_fin";
+const SIMULTANEOUS_OPEN_THEN_SIMULTANEOUS_CLOSE: Str = "state_machine/simultaneous_open_then_simultaneous_close";
+const PASSIVE_CLOSE_CLOSE_WAIT_LAST_ACK_CLOSED: Str = "state_machine/passive_close_close_wait_last_ack_closed";
+const ACTIVE_CLOSE_FIN_WAIT_1_2_TIME_WAIT_CLOSED: Str = "state_machine/active_close_fin_wait_1_2_time_wait_closed";
+const FIN_WAIT_1_FIN_WITHOUT_ACK_GOES_CLOSING_THEN_TIME_WAIT: Str = "state_machine/fin_wait_1_fin_without_ack_goes_closing_then_time_wait";
+const FIN_WAIT_1_FIN_ACK_GOES_STRAIGHT_TO_TIME_WAIT: Str = "state_machine/fin_wait_1_fin_ack_goes_straight_to_time_wait";
+const RST_WITH_EXACT_SEQUENCE_CLOSES_EVERY_SYNCHRONIZED_STATE: Str = "state_machine/rst_with_exact_sequence_closes_every_synchronized_state";
+const RFC5961_IN_WINDOW_RST_GETS_CHALLENGE_ACK_OUT_OF_WINDOW_IS_DROPPED: Str = "state_machine/rfc5961_in_window_rst_gets_challenge_ack_out_of_window_is_dropped";
+const RFC5961_SYN_IN_SYNCHRONIZED_STATE_GETS_CHALLENGE_ACK: Str = "state_machine/rfc5961_syn_in_synchronized_state_gets_challenge_ack";
+const RFC5961_ACK_VALIDATION: Str = "state_machine/rfc5961_ack_validation";
+const RFC5961_CHALLENGE_ACK_RATE_LIMIT: Str = "state_machine/rfc5961_challenge_ack_rate_limit";
+const UNACCEPTABLE_SEGMENTS_GET_ACKS: Str = "state_machine/unacceptable_segments_get_acks";
+const IN_ORDER_PAYLOAD_IS_BORROWED_FROM_THE_SEGMENT_AND_OOO_FROM_THE_RING: Str = "state_machine/in_order_payload_is_borrowed_from_the_segment_and_ooo_from_the_ring";
+const OUT_OF_ORDER_FIN_WAITS_FOR_THE_GAP: Str = "state_machine/out_of_order_fin_waits_for_the_gap";
+const BOUNDED_OUT_OF_ORDER_TABLE: Str = "state_machine/bounded_out_of_order_table";
+const RECEIVER_ADVERTISES_SACK_BLOCKS_MOST_RECENT_FIRST: Str = "state_machine/receiver_advertises_sack_blocks_most_recent_first";
+const PAWS_DROPS_OLD_TIMESTAMPS_AND_SEGMENTS_WITHOUT_THEM: Str = "state_machine/paws_drops_old_timestamps_and_segments_without_them";
+const URGENT_POINTER_IS_RECORDED_AND_DATA_DELIVERED_INLINE: Str = "state_machine/urgent_pointer_is_recorded_and_data_delivered_inline";
+const ABORT_SENDS_RESET_AND_API_MISUSE_IS_REJECTED: Str = "state_machine/abort_sends_reset_and_api_misuse_is_rejected";
+const SEND_RANGES_ARE_RELEASED_ONLY_WHEN_ACKNOWLEDGED: Str = "state_machine/send_ranges_are_released_only_when_acknowledged";
+const KARN_RULE_SKIPS_RETRANSMITTED_SAMPLES: Str = "state_machine/karn_rule_skips_retransmitted_samples";
+const FIN_RESPECTS_A_ZERO_SEND_WINDOW: Str = "state_machine/fin_respects_a_zero_send_window";
+const FIN_IS_NOT_ATTACHED_BEYOND_THE_WINDOW: Str = "state_machine/fin_is_not_attached_beyond_the_window";
+const THIRD_DUPLICATE_ACK_TRIGGERS_FAST_RETRANSMIT: Str = "state_machine/third_duplicate_ack_triggers_fast_retransmit";
+
+fn check_tx(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "tx.burst size", Rule::Less, in "", Occurs::Optional);
+}
+
+fn check_one(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "one.segments", Rule::Value, in "1", Occurs::Repeated);
+}
+
+fn check_none(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "none.silence", Rule::Value, in "true", Occurs::Repeated);
+}
+
+fn check_established_passive(inout tests: Checks) eff [Alloc] {
+    observe(
+        inout tests,
+        in "established_passive.SYN and ACK",
+        Rule::Value,
+        in "true",
+        Occurs::Repeated,
+    );
+    observe(inout tests, in "established_passive.state", Rule::Equal, in "", Occurs::Repeated);
+}
+
+fn check_in_state(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "in_state.state", Rule::Equal, in "", Occurs::Repeated);
+}
+
+pub fn state_machine(in name: Str, inout tests: Checks) -> bool eff [Alloc] {
+    if name.as_bytes().eq(in CLOSED_REPLIES_WITH_RFC9293_RESETS.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "r.has", in "true");
+        expect(inout tests, in "r.seq r.ack", in "(0, 503)");
+        compare(inout tests, in "r.sport r.dport");
+        compare(inout tests, in "r.flags");
+        expect(inout tests, in "r.seq", in "777");
+        compare(inout tests, in "t.c.state");
+        return true;
+    }
+    if name.as_bytes().eq(in LISTEN_IGNORES_RST_RESETS_ACK_AND_ACCEPTS_SYN.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "r.flags r.seq");
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.c.state 2");
+        expect(inout tests, in "r.has", in "true");
+        expect(inout tests, in "r.seq", in "1000");
+        compare(inout tests, in "r.ack");
+        expect(inout tests, in "r.opts.mss", in "Some(1000)");
+        expect(inout tests, in "r.opts.window scale", in "None");
+        expect(inout tests, in "SACK offered", in "false");
+        expect(inout tests, in "timestamps omitted", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in LISTEN_CLOSE_GOES_TO_CLOSED.as_bytes()) {
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.events");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_RECEIVED_ACK_ESTABLISHES.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.events");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_RECEIVED_UNACCEPTABLE_ACK_SENDS_RESET.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        compare(inout tests, in "r.flags r.seq");
+        compare(inout tests, in "r.flags r.seq 2");
+        compare(inout tests, in "t.c.state");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_RECEIVED_RST_RETURNS_PASSIVE_OPEN_TO_LISTEN.as_bytes()) {
+        check_none(inout tests);
+        check_tx(inout tests);
+        check_one(inout tests);
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.c.state 2");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in SYN_RECEIVED_DUPLICATE_SYN_RESENDS_SYN_ACK_AND_OTHER_SYN_IS_CHALLENGED.as_bytes())
+    {
+        check_one(inout tests);
+        check_tx(inout tests);
+        expect(inout tests, in "r.has", in "true");
+        compare(inout tests, in "r.seq");
+        compare(inout tests, in "r.flags");
+        compare(inout tests, in "r.ack");
+        expect(inout tests, in "t.c.stats.challenge acks", in "1");
+        compare(inout tests, in "t.c.state");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_RECEIVED_CLOSE_QUEUES_FIN_UNTIL_ESTABLISHED.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.c.state 2");
+        expect(inout tests, in "fin.has", in "true");
+        compare(inout tests, in "fin.seq");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_RECEIVED_RETRANSMITS_SYN_ACK_ON_TIMEOUT.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        expect(inout tests, in "r.has", in "true");
+        compare(inout tests, in "r.seq");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_SENT_OFFERS_OPTIONS_AND_COMPLETES_ON_SYN_ACK.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        compare(inout tests, in "syn.flags");
+        expect(inout tests, in "syn.seq", in "5000");
+        compare(inout tests, in "syn.sport syn.dport");
+        expect(inout tests, in "syn.opts.mss", in "Some(1000)");
+        expect(inout tests, in "syn.opts.window scale", in "Some(7)");
+        expect(inout tests, in "syn.opts.sack permitted", in "true");
+        expect(inout tests, in "syn.opts.timestamps.is some", in "true");
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.events");
+        expect(inout tests, in "t.c.window shifts", in "(3, 7)");
+        expect(inout tests, in "SACK enabled", in "true");
+        expect(inout tests, in "timestamps enabled", in "true");
+        compare(inout tests, in "t.c.send mss");
+        expect(inout tests, in "t.c.send window", in "200");
+        compare(inout tests, in "a.flags");
+        compare(inout tests, in "a.seq a.ack");
+        expect(inout tests, in "a.opts.timestamps.ecr", in "9");
+        compare(inout tests, in "t.c.send window 2");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_SENT_BAD_ACK_RESETS_AND_RST_RULES.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "r.flags r.seq");
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.c.state 2");
+        compare(inout tests, in "t.c.close reason");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_SENT_CLOSE_AND_SYN_RETRANSMISSION_LIMIT.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        compare(inout tests, in "t.c.state");
+        observe(inout tests, in "SYN retransmission", Rule::Equal, in "", Occurs::Repeated);
+        compare(inout tests, in "gaps");
+        compare(inout tests, in "t.c.state 2");
+        compare(inout tests, in "t.c.close reason");
+        return true;
+    }
+    if name.as_bytes().eq(in SYN_ACK_CARRYING_DATA_AND_FIN.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        compare(inout tests, in "data");
+        expect(inout tests, in "fin", in "true");
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "a.ack");
+        return true;
+    }
+    if name.as_bytes().eq(in SIMULTANEOUS_OPEN_THEN_SIMULTANEOUS_CLOSE.as_bytes()) {
+        observe(inout tests, in "n", Rule::AtLeast, in "", Occurs::Once);
+        compare(inout tests, in "a.state b.state");
+        compare(inout tests, in "a.state b.state 2");
+        compare(inout tests, in "a.state b.state 3");
+        compare(inout tests, in "a.state b.state 4");
+        compare(inout tests, in "d");
+        compare(inout tests, in "a.state b.state 5");
+        return true;
+    }
+    if name.as_bytes().eq(in PASSIVE_CLOSE_CLOSE_WAIT_LAST_ACK_CLOSED.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.events");
+        compare(inout tests, in "a.ack");
+        compare(inout tests, in "t.c.state 2");
+        expect(inout tests, in "f.has Flags FIN", in "true");
+        compare(inout tests, in "t.c.state 3");
+        expect(inout tests, in "t.c.close reason", in "None");
+        return true;
+    }
+    if name.as_bytes().eq(in ACTIVE_CLOSE_FIN_WAIT_1_2_TIME_WAIT_CLOSED.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "t.c.state");
+        expect(inout tests, in "f.has", in "true");
+        expect(inout tests, in "write in FIN WAIT", in "true");
+        compare(inout tests, in "t.c.state 2");
+        compare(inout tests, in "t.c.state 3");
+        compare(inout tests, in "a.ack");
+        compare(inout tests, in "a.ack 2");
+        compare(inout tests, in "t.c.poll timeout");
+        compare(inout tests, in "t.c.state 4");
+        return true;
+    }
+    if name.as_bytes().eq(in FIN_WAIT_1_FIN_WITHOUT_ACK_GOES_CLOSING_THEN_TIME_WAIT.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.c.state 2");
+        compare(inout tests, in "t.c.state 3");
+        return true;
+    }
+    if name.as_bytes().eq(in FIN_WAIT_1_FIN_ACK_GOES_STRAIGHT_TO_TIME_WAIT.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "t.c.state");
+        return true;
+    }
+    if name.as_bytes().eq(in RST_WITH_EXACT_SEQUENCE_CLOSES_EVERY_SYNCHRONIZED_STATE.as_bytes()) {
+        check_none(inout tests);
+        check_tx(inout tests);
+        check_in_state(inout tests);
+        check_one(inout tests);
+        check_established_passive(inout tests);
+        observe(inout tests, in "t.c.state", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "t.c.close reason", Rule::Equal, in "", Occurs::Repeated);
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in RFC5961_IN_WINDOW_RST_GETS_CHALLENGE_ACK_OUT_OF_WINDOW_IS_DROPPED.as_bytes())
+    {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        check_in_state(inout tests);
+        check_established_passive(inout tests);
+        observe(inout tests, in "t.c.state", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "a.flags", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "a.ack", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "t.c.state 2", Rule::Equal, in "", Occurs::Repeated);
+        return true;
+    }
+    if name.as_bytes().eq(in RFC5961_SYN_IN_SYNCHRONIZED_STATE_GETS_CHALLENGE_ACK.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_in_state(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        observe(inout tests, in "a.flags", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "a.ack", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "t.c.state", Rule::Equal, in "", Occurs::Repeated);
+        return true;
+    }
+    if name.as_bytes().eq(in RFC5961_ACK_VALIDATION.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "d.is empty", in "true");
+        compare(inout tests, in "a.ack");
+        expect(inout tests, in "d.is empty 2", in "true");
+        expect(inout tests, in "t.c.stats.challenge acks", in "1");
+        compare(inout tests, in "d");
+        return true;
+    }
+    if name.as_bytes().eq(in RFC5961_CHALLENGE_ACK_RATE_LIMIT.as_bytes()) {
+        check_tx(inout tests);
+        check_one(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "s.challenge acks s.challenge acks suppressed", in "(3, 7)");
+        compare(inout tests, in "t.one.flags");
+        expect(inout tests, in "t.c.stats.challenge acks", in "4");
+        return true;
+    }
+    if name.as_bytes().eq(in UNACCEPTABLE_SEGMENTS_GET_ACKS.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "t.one.ack");
+        compare(inout tests, in "t.one.ack 2");
+        compare(inout tests, in "d");
+        compare(inout tests, in "d 2");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in IN_ORDER_PAYLOAD_IS_BORROWED_FROM_THE_SEGMENT_AND_OOO_FROM_THE_RING.as_bytes())
+    {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "ch");
+        expect(inout tests, in "payload aliases segment", in "true");
+        expect(inout tests, in "r.is empty", in "true");
+        expect(inout tests, in "t.c.ooo ranges", in "1");
+        compare(inout tests, in "dup.ack");
+        compare(inout tests, in "ch 2");
+        expect(inout tests, in "gap aliases segment", in "true");
+        expect(inout tests, in "reassembly aliases ring", in "true");
+        expect(inout tests, in "t.c.ooo ranges 2", in "0");
+        expect(inout tests, in "t.c.unread", in "11");
+        expect(inout tests, in "excess release rejected", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in OUT_OF_ORDER_FIN_WAITS_FOR_THE_GAP.as_bytes()) {
+        check_established_passive(inout tests);
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "empty payload", in "true");
+        expect(inout tests, in "FIN", in "false");
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "d");
+        expect(inout tests, in "fin", in "true");
+        compare(inout tests, in "t.c.state 2");
+        return true;
+    }
+    if name.as_bytes().eq(in BOUNDED_OUT_OF_ORDER_TABLE.as_bytes()) {
+        check_established_passive(inout tests);
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "t.c.ooo ranges", in "2");
+        expect(inout tests, in "t.c.stats.ooo dropped", in "2");
+        expect(inout tests, in "t.c.ooo ranges 2", in "2");
+        expect(inout tests, in "t.c.stats.ooo dropped 2", in "2");
+        return true;
+    }
+    if name.as_bytes().eq(in RECEIVER_ADVERTISES_SACK_BLOCKS_MOST_RECENT_FIRST.as_bytes()) {
+        check_tx(inout tests);
+        check_one(inout tests);
+        expect(inout tests, in "synack.opts.sack permitted", in "true");
+        expect(inout tests, in "blocks.len", in "3");
+        expect(inout tests, in "lefts", in "[20, 30, 10]");
+        expect(inout tests, in "blocks 0.right.0.wrapping sub", in "2");
+        return true;
+    }
+    if name.as_bytes().eq(in PAWS_DROPS_OLD_TIMESTAMPS_AND_SEGMENTS_WITHOUT_THEM.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "synack.opts.timestamps.ecr", in "1000");
+        expect(inout tests, in "t.c.timestamps enabled", in "true");
+        expect(inout tests, in "d.is empty", in "true");
+        expect(inout tests, in "t.one.opts.timestamps.ecr", in "1001");
+        expect(inout tests, in "d.is empty 2", in "true");
+        expect(inout tests, in "t.c.stats.paws dropped", in "2");
+        compare(inout tests, in "d");
+        return true;
+    }
+    if name.as_bytes().eq(in URGENT_POINTER_IS_RECORDED_AND_DATA_DELIVERED_INLINE.as_bytes()) {
+        check_established_passive(inout tests);
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "r.len", in "4");
+        expect(inout tests, in "t.c.urgent offset", in "Some(3)");
+        return true;
+    }
+    if name.as_bytes().eq(in ABORT_SENDS_RESET_AND_API_MISUSE_IS_REJECTED.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "r.flags r.seq");
+        compare(inout tests, in "t.c.state");
+        compare(inout tests, in "t.c.close reason");
+        expect(inout tests, in "write after abort", in "true");
+        expect(inout tests, in "close after abort", in "true");
+        expect(inout tests, in "listen after abort", in "true");
+        expect(inout tests, in "second listen", in "true");
+        compare(inout tests, in "ring size");
+        compare(inout tests, in "other connection");
+        expect(inout tests, in "checksum error", in "true");
+        compare(inout tests, in "short buffer");
+        expect(inout tests, in "invalid send view", in "true");
+        expect(inout tests, in "invalid MSS", in "true");
+        expect(inout tests, in "invalid scale", in "true");
+        expect(inout tests, in "invalid buffer", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in SEND_RANGES_ARE_RELEASED_ONLY_WHEN_ACKNOWLEDGED.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        compare(inout tests, in "d.payload");
+        expect(inout tests, in "d.has Flags PSH", in "true");
+        expect(inout tests, in "t.c.take released.is none", in "true");
+        compare(inout tests, in "t.c.take released");
+        compare(inout tests, in "r.payload");
+        compare(inout tests, in "t.c.take released 2");
+        expect(inout tests, in "t.c.take released.is none 2", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in KARN_RULE_SKIPS_RETRANSMITTED_SAMPLES.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_established_passive(inout tests);
+        check_none(inout tests);
+        expect(inout tests, in "t.c.rtt.has sample", in "true");
+        compare(inout tests, in "t.c.rtt.srtt ns");
+        return true;
+    }
+    if name.as_bytes().eq(in FIN_RESPECTS_A_ZERO_SEND_WINDOW.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        check_established_passive(inout tests);
+        expect(inout tests, in "t.c.send window", in "0");
+        expect(inout tests, in "f.has Flags FIN", in "true");
+        expect(inout tests, in "t.c.stats.window probes", in "1");
+        return true;
+    }
+    if name.as_bytes().eq(in FIN_IS_NOT_ATTACHED_BEYOND_THE_WINDOW.as_bytes()) {
+        check_one(inout tests);
+        check_tx(inout tests);
+        check_none(inout tests);
+        check_established_passive(inout tests);
+        expect(inout tests, in "d.payload.len", in "10");
+        expect(inout tests, in "d.has Flags FIN", in "false");
+        expect(inout tests, in "f.has Flags FIN", in "true");
+        compare(inout tests, in "f.seq");
+        return true;
+    }
+    if name.as_bytes().eq(in THIRD_DUPLICATE_ACK_TRIGGERS_FAST_RETRANSMIT.as_bytes()) {
+        check_tx(inout tests);
+        check_one(inout tests);
+        check_none(inout tests);
+        check_established_passive(inout tests);
+        expect(inout tests, in "sent.len", in "4");
+        compare(inout tests, in "sent 0.seq");
+        expect(inout tests, in "t.c.stats.retransmits", in "0");
+        compare(inout tests, in "r.seq");
+        compare(inout tests, in "r.payload.len");
+        expect(inout tests, in "t.c.stats.retransmits 2", in "1");
+        expect(inout tests, in "t.c.stats.dup acks", in "3");
+        return true;
+    }
+    false
+}

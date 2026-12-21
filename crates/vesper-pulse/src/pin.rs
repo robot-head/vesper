@@ -3,8 +3,7 @@
 //! `pin_current_thread(i)` pins the calling thread to the `i`th core it may
 //! run on (wrapping past the last) and returns that core's id, or `None` when
 //! the platform cannot say or refuses. The selected version is the
-//! `core_affinity` one (also the in-crate differential reference and what the
-//! compiler's seed copy runs), or, on Linux with the Vesper port linked,
+//! `core_affinity` one (the differential reference), or, on Linux with the Vesper port linked,
 //! `sched_getaffinity` and `sched_setaffinity` called from Vesper
 //! (`vesper/src-linux/lib.ves`, exported by `vesper/epoll`).
 #[cfg_attr(all(vesper_port, target_os = "linux"), allow(dead_code))]

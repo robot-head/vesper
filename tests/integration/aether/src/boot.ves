@@ -1,0 +1,221 @@
+use @vesper-std/bytes::{read_u32_le, read_u64_le};
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::wire::{block, exact, word};
+use self::pvh::{MIB, pvh};
+use self::wire::encoded;
+
+const IMAGE: Str = "pvh_loads_segments_start_info_memmap_and_cmdline";
+const BAD_IMAGES: Str = "pvh_rejects_malformed_images";
+const MUTATIONS: Str = "pvh_never_panics_on_truncations_or_byte_flips";
+const LAYOUT: Str = "guest_memory_layout_is_validated";
+const GENERATION: Str = "vmgenid_publishes_before_notifying_and_never_reuses";
+const ENTRY: u64 = 0x100000;
+const START: u64 = 0x6000;
+const MEMMAP: u64 = 0x7000;
+const LINE: u64 = 0x20000;
+const BOOT_GDT: u64 = 0x500;
+const RAM: u32 = 1;
+const MAGIC: u32 = 0x336ec578;
+const CODE: u64 = 0x00cf9b000000ffff;
+const DATA: u64 = 0x00cf93000000ffff;
+const PE: u64 = 1;
+const PAGING: u64 = 1 << 31;
+const IF: u64 = 1 << 9;
+const COMMAND: Str = "console=hvc0 quiet\0\0";
+const X86_PROGRAM: u64 = 10;
+const DEVICE: Str = "microsoft,vmgenid";
+const GENID_ADDR: u64 = 0x9000;
+const GENID_LEN: u64 = 16;
+const GENID_IRQ: u64 = 5;
+const GENID_HI: u64 = 77;
+const BAD_ADDRESS: Str = "BadAddress";
+const REUSED: Str = "Reused";
+const ZERO: Str = "ZeroId";
+const BOUNDS: Str = "OutOfBounds {";
+const MEM_FAILURE: Str = "Memory(";
+const PARSE: Str = "parse";
+const REJECT: Str = "reject";
+const BYTE_BITS: u64 = 8;
+
+fn image(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != ENTRY || word(in t, inout pos)? != 1 {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != X86_PROGRAM {
+        return Option::Some(false);
+    }
+    let mut offset = a;
+    for octet in [0x8bu8, 0x03u8, 0xe6u8, 0x10u8, 0x8bu8, 0x43u8, 0x04u8, 0xe6u8, 0x10u8, 0xf4u8] {
+        if t.try_get(offset)? != octet {
+            return Option::Some(false);
+        }
+        offset = offset +% 1;
+    }
+    let (x, y) = block(in t, inout pos)?;
+    if read_u32_le(in t[x..y], 0)? != MAGIC
+        || read_u32_le(in t[x..y], 4)? != 1
+        || read_u32_le(in t[x..y], 12)? != 0
+        || read_u64_le(in t[x..y], 24)? != LINE
+        || read_u64_le(in t[x..y], 32)? != 0
+        || read_u64_le(in t[x..y], 40)? != MEMMAP
+        || read_u32_le(in t[x..y], 48)? != 2
+    {
+        return Option::Some(false);
+    }
+    let (u, v) = block(in t, inout pos)?;
+    if read_u64_le(in t[u..v], 0)? != 0
+        || read_u64_le(in t[u..v], 8)? != MIB +% MIB
+        || read_u32_le(in t[u..v], 16)? != RAM
+        || read_u64_le(in t[u..v], 24)? != 0x10000000
+        || read_u64_le(in t[u..v], 32)? != MIB
+        || !exact(in t, inout pos, in COMMAND)?
+    {
+        return Option::Some(false);
+    }
+    let (p, q) = block(in t, inout pos)?;
+    if read_u64_le(in t[p..q], 8)? != CODE
+        || read_u64_le(in t[p..q], 16)? != DATA
+        || word(in t, inout pos)? != ENTRY
+        || word(in t, inout pos)? != START
+        || (word(in t, inout pos)? & (PE | PAGING)) != PE
+        || word(in t, inout pos)? != 0
+        || word(in t, inout pos)? != 0
+        || (word(in t, inout pos)? & IF) != 0
+    {
+        return Option::Some(false);
+    }
+    // Cached code, data and task-state segments and the boot table base.
+    for field in [
+        0u64, 0xffffffffu64, 0xbu64, 1u64, 1u64, 1u64, 1u64, 0u64, 0u64, 0xffffffffu64, 3u64,
+        0xbu64, 0x67u64, 0u64, BOOT_GDT,
+    ] {
+        if word(in t, inout pos)? != field {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn malformed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for expected in [
+        "Truncated",
+        "BadMagic",
+        "NotElf64LittleEndian",
+        "NotX86_64Executable",
+        "BadProgramHeaders",
+        "BadProgramHeaders",
+        "SegmentFileRange { index: 0 }",
+        "SegmentOutsideRam { index: 0 }",
+        "SegmentOverBootData { index: 0 }",
+        "SegmentFileRange { index: 0 }",
+        "MissingPvhNote",
+        "MalformedNote",
+        "MalformedNote",
+        "EntryNotExecutable { entry: 2097152 }",
+        "EntryNotExecutable { entry: 1048576 }",
+        "DuplicatePvhNote",
+        "EntryAbove4G",
+        "CmdlineTooLong",
+        "CmdlineNul",
+        "BootDataOutsideRam",
+    ] {
+        if !exact(in t, inout pos, in expected)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn mutations(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let size = word(in t, inout pos)?;
+    if size == 0 || size > t.len() {
+        return Option::Some(false);
+    }
+    for _truncated in 0..size {
+        if word(in t, inout pos)? > 1 {
+            return Option::Some(false);
+        }
+    }
+    let mut accepted = 0u64;
+    let mut refused = 0u64;
+    for _bit in 0..(size *% BYTE_BITS) {
+        let (a, b) = block(in t, inout pos)?;
+        if t[a..b].eq(in PARSE.as_bytes()) {
+            if word(in t, inout pos)? > 1 {
+                return Option::Some(false);
+            }
+            accepted = accepted +% 1;
+        } else if t[a..b].eq(in REJECT.as_bytes()) {
+            refused = refused +% 1;
+        } else {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(accepted != 0 && refused != 0)
+}
+
+fn layout(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for expected in ["NoRegions", "EmptyRegion", "Unaligned", "Overlap", "Overflow", "TooLarge"] {
+        if !exact(in t, inout pos, in expected)? {
+            return Option::Some(false);
+        }
+    }
+    for _case in ["hole", "overflow"] {
+        let (a, b) = block(in t, inout pos)?;
+        if !starts_with(in t[a..b], in BOUNDS.as_bytes()) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout pos)? == 0x0909090909090909)
+}
+
+fn generation(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !exact(in t, inout pos, in BAD_ADDRESS)?
+        || !exact(in t, inout pos, in BAD_ADDRESS)?
+        || word(in t, inout pos)? != GENID_ADDR
+        || word(in t, inout pos)? != 0
+        || !exact(in t, inout pos, in DEVICE)?
+        || word(in t, inout pos)? != GENID_ADDR
+        || word(in t, inout pos)? != GENID_LEN
+        || word(in t, inout pos)? != GENID_IRQ
+        || word(in t, inout pos)? != 0
+        || !encoded(in t, inout pos, GENID_LEN)?
+        || word(in t, inout pos)? != 1
+        || !encoded(in t, inout pos, GENID_LEN)?
+        || !exact(in t, inout pos, in REUSED)?
+        || !exact(in t, inout pos, in ZERO)?
+        || word(in t, inout pos)? != 2
+        || word(in t, inout pos)? != GENID_HI
+        || word(in t, inout pos)? != 1
+    {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    Option::Some(
+        starts_with(in t[a..b], in MEM_FAILURE.as_bytes())
+            && y -% x == GENID_LEN
+            && t.try_get(x)? == 0x08
+            && t.try_get(y -% 1)? == 0x11
+    )
+}
+
+pub fn boot(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == IMAGE {
+        return image(in t, inout pos);
+    }
+    if name == BAD_IMAGES {
+        return malformed(in t, inout pos);
+    }
+    if name == MUTATIONS {
+        return mutations(in t, inout pos);
+    }
+    if name == LAYOUT {
+        return layout(in t, inout pos);
+    }
+    if name == GENERATION {
+        return generation(in t, inout pos);
+    }
+    pvh(in name, in t, inout pos)
+}

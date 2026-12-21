@@ -34,7 +34,7 @@ vesper build packages/vesper-tempest-coordinator -o vesper-tempest-coordinator
 vesper-tempest-coordinator target/debug/vesper-tempest 5 1 history.bin
 ```
 
-`tests/vesper_swarm.rs` runs both coordinators over the same replicas for all
+The suite in `tests/integration/tempest` runs both coordinators over the same replicas for all
 three cluster sizes and seeds 0 through 63 and `u64::MAX`, and requires equal
 reports and byte-equal histories. The replica stays here because its Quarry
 table requests need the Rust `Store<FsDevice>`.
@@ -48,9 +48,18 @@ replica process in Vesper: it connects to the coordinator, opens the Chorus
 with the same JSON replies as the Rust replica. The requests that read or
 write Quarry tables (`Apply`, `CutWal`, `BeginRead`, `FinishRead`, `Inspect`)
 end it with an error, as does a start on a directory that already holds a
-log. `tests/vesper_replica_worker.rs` drives a cluster of three workers of
-each kind with the same generated requests and requires equal replies, equal
-starts and equal exits.
+log.
+
+On Linux, `tests/integration/tempest` generates 40 deterministic scripts of
+80 steps each. The process observer drives two clusters of three replicas
+over separate loopback sockets, including invalid peers and damaged or
+truncated frames. The Vesper test compares both workers' greetings, replies,
+refusals and shutdowns, ignoring only the process IDs. It checks the complete
+schedule and the counts of successful and refused requests.
+
+```text
+cargo +1.100.0 test -p vesper-tempest --test vesper_replica_worker
+```
 
 ## Recovery schedule
 

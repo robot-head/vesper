@@ -36,8 +36,8 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // drv.ves: an option value may hold control characters.
     (
         "drv",
-        "            wrapping_add(base, wrapping_add(wrapping_mul(j, 2), 1)),",
-        "            wrapping_add(base, wrapping_mul(j, 2)),",
+        "base +% ((j *% 2) +% 1), false, F_VALUE",
+        "base +% (j *% 2), false, F_VALUE",
     ),
     // store.ves: an occupied object path is trusted without rehashing it.
     (

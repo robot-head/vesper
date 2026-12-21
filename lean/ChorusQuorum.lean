@@ -515,15 +515,16 @@ theorem system_entries_owned (ballots : Nat → Ballots) (s : Sys) (h : Reach ba
   obtain ⟨c, hl, _, htake⟩ := (system_invariant ballots s h).2 j i t hj
   exact ⟨c, hl, fun c' h' => leads_unique h' hl, htake⟩
 
-/-! ## Executable fixture checked from Rust -/
+/-! ## Executable fixture -/
 
-/-- Majority sizes for 0..64 nodes; `crates/vesper-chorus/tests/lean.rs`
-compares this line with `QuorumRule::Majority`. -/
+/-- Majority sizes for 0..64 nodes. The Vesper checks in
+`tests/integration/chorus-host/src/proof.ves` compare this line with
+`QuorumRule::Majority`. -/
 def majorityTable : List Nat := (List.range 65).map majority
 
 #eval majorityTable
 
-/-! ## Axiom audit (checked from Rust: only the standard axioms) -/
+/-! ## Axiom audit (only the standard axioms) -/
 
 #print axioms raft_election_single_leader_per_term
 #print axioms majority_quorums_intersect

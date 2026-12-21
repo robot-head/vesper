@@ -1,0 +1,67 @@
+// The host selects the case and streams observations. Each Vesper case
+// accepts only a complete matching transcript, including dynamic outcomes.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/host::{CASE, transcript};
+use @vesper-test/host::trace::{Reader, complete, start};
+use self::durable::durable;
+use self::planner::planner;
+use self::sql::sql;
+use self::store::store;
+use self::store_concurrency::{READERS, SNAPSHOT_BATCH, WRITERS, check_batch, readers, writers};
+use self::store_crash::store_crash;
+use self::store_index::{LOOKUPS, SNAPSHOTS, lookups, snapshots};
+use self::store_ssi::serializable;
+use self::vector::vector;
+use self::vector_join::joins;
+
+fn accepts(in name: Str, inout reader: Reader, in data: Slice[u8]) -> bool {
+    if name == SNAPSHOT_BATCH {
+        return check_batch(inout reader, in data);
+    }
+    if name == READERS {
+        return readers(inout reader, in data);
+    }
+    if name == WRITERS {
+        return writers(inout reader, in data);
+    }
+    if name == SNAPSHOTS {
+        return snapshots(inout reader, in data);
+    }
+    if name == LOOKUPS {
+        return lookups(inout reader, in data);
+    }
+    durable(in name, inout reader, in data)
+        || store_crash(in name, inout reader, in data)
+        || store(in name, inout reader, in data)
+        || vector(in name, inout reader, in data)
+        || joins(in name, inout reader, in data)
+        || planner(in name, inout reader, in data)
+        || sql(in name, inout reader, in data)
+        || serializable(in name, inout reader, in data)
+}
+
+fn main() -> i64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let name = match var(in CASE) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let data = match transcript() {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let mut reader = start();
+    if accepts(in name.as_str(), inout reader, in data.as_slice())
+        && complete(in reader, in data.as_slice())
+    {
+        return 0;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in name.as_bytes());
+        write_stderr(in " rejected observations\n".as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    1
+}

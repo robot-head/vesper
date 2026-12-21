@@ -1,0 +1,160 @@
+// Check every cancellation cut. Oversize reservations and attempted
+// early reuse must return neither a lease nor a preparation callback.
+use @vesper-test/observations::{exact, report};
+use self::support::{OBSERVER, WORD_MAX, number, sample};
+
+const WIDTH: u64 = 3;
+const DELAY: u64 = 3;
+const COMPLETE: u64 = 0;
+const FAILED: u64 = 1;
+const CANCELLED: u64 = 2;
+const ABI_VIOLATION: u64 = 3;
+const ROUNDS: u64 = 4096;
+const CELLS: u64 = 256;
+const STORM_ROUNDS: u64 = 256;
+const CACHE_LINE: u64 = 64;
+const NO_ALLOCATIONS: Str = "allocations 0\n";
+
+fn field(inout line: String, x: u64) {
+    line.push_str(in " ");
+    number(inout line, x);
+}
+
+fn batches(in request: Str, in rows: Str, in log: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    exact(in OBSERVER, in request, in rows.as_bytes(), in log)
+}
+
+fn shared() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in "escrow shared");
+    field(inout request, WIDTH);
+    field(inout request, DELAY);
+    field(inout request, WORD_MAX);
+    let mut rows = String::new();
+    let mut log = String::new();
+    log.push_str(in "00\n");
+    for status in [COMPLETE, FAILED, CANCELLED, ABI_VIOLATION, WORD_MAX] {
+        for cancelled in [true, false] {
+            for offset in 0..(WIDTH +% 1) {
+                let count = WIDTH -% offset;
+                for done in 0..(count +% 1) {
+                    let claimed = status == COMPLETE && !cancelled && done == count;
+                    let delay = if claimed { 0 } else { DELAY };
+                    // Reject a ticket from the preceding generation.
+                    if !rows.is_empty() {
+                        log.push_str(in "0");
+                    }
+                    number(inout rows, status);
+                    if cancelled {
+                        rows.push_str(in " true");
+                    } else {
+                        rows.push_str(in " false");
+                    }
+                    field(inout rows, count);
+                    field(inout rows, done);
+                    field(inout rows, delay);
+                    rows.push_str(in "\n");
+                    // Out-of-range, then first and duplicate completions.
+                    log.push_str(in "0");
+                    for _ in 0..done {
+                        log.push_str(in "10");
+                    }
+                    // Missing terminals prevent even the first callback.
+                    for _ in done..count {
+                        log.push_str(in " P01");
+                    }
+                    if claimed {
+                        log.push_str(in " -0:0:0 -\n");
+                    } else {
+                        // Each poll records state, depth, call count and result
+                        // delivered to compensation. Only ticket zero survives.
+                        let argument = if count == 0 { 0 } else { WORD_MAX };
+                        for i in 0..delay {
+                            log.push_str(in " P1:");
+                            number(inout log, i +% 1);
+                            log.push_str(in ":");
+                            number(inout log, argument);
+                            log.push_str(in ":00");
+                        }
+                        log.push_str(in " R0:");
+                        number(inout log, delay +% 1);
+                        log.push_str(in ":");
+                        number(inout log, argument);
+                        log.push_str(in " -\n");
+                    }
+                }
+            }
+        }
+    }
+    log.push_str(in NO_ALLOCATIONS);
+    batches(in request.as_str(), in rows.as_str(), in log.as_str())
+}
+
+fn tickets() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in "escrow tickets");
+    field(inout request, WIDTH);
+    field(inout request, ROUNDS);
+    request.push_str(in " 42");
+    let mut log = String::new();
+    for i in 0..ROUNDS {
+        let count = 1 +% (i % WIDTH);
+        number(inout log, count);
+        // Reject past-the-end, single-ticket shortcut on a batch,
+        // and any ticket from the previous use of this cell.
+        log.push_str(in " 0");
+        if count > 1 {
+            log.push_str(in "0");
+        }
+        if i > 0 {
+            log.push_str(in "0");
+        }
+        for _ in 1..count {
+            log.push_str(in "10");
+        }
+        // Pending, no reuse, ticket zero completes, ready and one call.
+        log.push_str(in " P01R 1 42\n");
+    }
+    log.push_str(in NO_ALLOCATIONS);
+    sample(in "escrow admit 1 1 1 0", in "false\n")
+        && sample(in "escrow admit 1 2 2 18446744073709551615", in "false\n")
+        && sample(in request.as_str(), in log.as_str())
+}
+
+fn storm() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in "escrow storm");
+    field(inout request, CACHE_LINE +% 1);
+    field(inout request, CELLS);
+    field(inout request, STORM_ROUNDS);
+    request.push_str(in " false");
+    let mut log = String::new();
+    for _ in 0..STORM_ROUNDS {
+        // Min and max stride are both two cache lines. Stale accepts
+        // and allocations during detachment are zero.
+        number(inout log, CACHE_LINE *% 2);
+        field(inout log, CACHE_LINE *% 2);
+        log.push_str(in " 0 0 (");
+        number(inout log, CELLS);
+        log.push_str(in ", 0)");
+        // Every ticket completes. All first polls pend, none of their
+        // leases can be reused and all second polls retire the lease.
+        field(inout log, CELLS);
+        log.push_str(in " (");
+        number(inout log, CELLS);
+        log.push_str(in ", 0) false (0, ");
+        number(inout log, CELLS);
+        log.push_str(in ") 0");
+        // Two callbacks per payload and zero differing argument bits.
+        field(inout log, CELLS *% 2);
+        log.push_str(in " 0\n");
+    }
+    sample(in request.as_str(), in log.as_str())
+}
+
+pub fn worker_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(in "shared worker claims only an uncancelled complete batch", shared());
+    ok = report(in "terminal completion is specific to each ticket", tickets()) && ok;
+    report(in "allocation-free detachment under rotated completions", storm()) && ok
+}

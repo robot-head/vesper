@@ -1,0 +1,217 @@
+"""Replay editor facts, inferred fallback spans, growth budgets and profiling documents."""
+
+load("./binary-fixture.axl", "write_bytes")
+load("./front-judge.axl", "front_command", "front_probe", "observed", "portable_key", "require_family", "settle", "spawn_front")
+load("./front-run.axl", "front_compare", "front_family")
+load("./gate-answers.axl", "decline_answer")
+load("./process.axl", "memory_capped_workers", "run_pool")
+
+_FACTS = "helper-tool-facts"
+_TOP = "helper-tool-facts-top"
+_REFUSALS = "helper-tool-facts-refusals"
+_DATA = "tests/gate/front-facts.json"
+_MIN_FACTS = 1000
+_MIN_TOP = 35
+_COMMAND = "tool-facts"
+_PACKAGES = ["@demo/corpus", "std/demo"]
+_LINEAR_FUEL = "5000000"
+_BINDINGS = [3, 9, 10, 11, 12, 14, 15, 16, 25]
+_DEPTH = 12
+_WHOLE = 1 << 20
+_SPANS = ["0..1", "8..16", "0.." + str(_WHOLE)]
+_SPAN = "--span"
+_OUT = "{out}"
+_FOLDER = "{dir}"
+_SUFFIX = ["--out", _OUT]
+_SUFFIX_TEXT = " " + " ".join(_SUFFIX)
+_BROKEN = "\nfn broken( {\n"
+_BUDGET = '"budget"'
+_EMPTY = (0, "=", "=")
+_BATCH = 64
+_WORKER_MIB = 512
+_RESERVE_MIB = 1024
+
+# Each checked answer includes the injected Option declarations. These
+# witnesses exercise typed calls, opaque handlers and qualified Mask::or.
+# A handoff on any of them would bypass its full recorded response.
+_CHECKED_OPTION_SOURCES = [
+    "tests/fixtures/regions/sequence.ves",
+    "tests/fixtures/vector/json_escape.ves",
+    "tests/fixtures/verified_streams/empty_roots.ves",
+    "tests/fixtures/verified_streams/interleaved.ves",
+    "tests/fixtures/verified_streams/loop_aliases.ves",
+    "tests/fixtures/verified_streams/reassign.ves",
+    "tests/fixtures/verified_strings/offsets.ves",
+    "tests/fixtures/wasm_backend/extend_reversed.ves",
+]
+
+def _fixtures(ctx, folder):
+    fs = ctx.std.fs
+    fs.create_dir_all(folder)
+    fs.write(folder + "/ok.ves", "effect Tick { fn tick() -> u64; }\npub fn run() -> u64 eff [Tick] { Tick::tick() }\npub fn id(x: u64) -> u64 { x }\n")
+    fs.write(folder + "/broken.ves", _BROKEN)
+    fs.write(folder + "/unchecked.ves", "fn f() -> u64 { x }\n")
+    write_bytes(ctx, folder + "/not-utf8.ves", bytes([255, 254, 10]))
+
+def _growth(data):
+    sources = dict(data["growth"])
+    for count in _BINDINGS:
+        sources["grow-join-" + str(count)] = "fn f(c: bool) -> bool { let a = 0;" + "let a = if c { Ok(a) } else { Err(a) };" * count + "c }"
+        sources["grow-pair-" + str(count)] = "copy struct P[A, B] { l: A, r: B } fn f() -> u64 { let a = 0;" + "let a = P { l: a, r: a };" * count + "0 }"
+        sources["grow-chain-" + str(count)] = "fn f() -> u64 { let a = 0;" + "let a = Some(a);" * count + "0 }"
+        sources["grow-tuple-" + str(count)] = "fn f() -> u64 { let a = (0, 0);" + "let a = (a, a);" * count + "0 }"
+    sources["grow-nested"] = "copy struct P[A, B] { l: A, r: B } copy struct D[T] { x: P[T, T] }\n        fn f() -> u64 { let v: Option[" + "D[" * _DEPTH + "u64" + "]" * _DEPTH + "] = None; 0 }"
+    return sources
+
+def _frontend(kind, path, spans):
+    argv = [_COMMAND, kind, "--source", path]
+    for span in spans:
+        argv.extend([_SPAN, span])
+    return argv + _SUFFIX
+
+def _recorded_spans(family):
+    # The reference, never the compiler under test, fixes the callout spans.
+    by_source = {}
+    separator = " " + _SPAN + " "
+    for key in sorted(family.rows.keys()):
+        if key.startswith(_COMMAND + " shot --source ") and key.endswith(_SUFFIX_TEXT):
+            parts = key.removesuffix(_SUFFIX_TEXT).split(separator)
+            if parts[1:1 + len(_SPANS)] == _SPANS:
+                base = separator.join(parts[:1 + len(_SPANS)])
+                by_source.setdefault(base, []).extend(parts[1 + len(_SPANS):])
+    return by_source
+
+def _fallback(text):
+    prefix = '"span":{"end":'
+    if prefix not in text:
+        return []
+    end, delimiter, rest = text.split(prefix, 1)[1].partition(',"start":')
+    if not delimiter or not end.isdigit():
+        return []
+    digits = ""
+    for char in rest.elems():
+        if char not in "0123456789":
+            break
+        digits += char
+    if not digits:
+        return []
+    start = int(digits)
+    return [digits + ".." + end, "%d..%d" % (start, start + 1), "%d..%s" % (max(0, start - 1), end)]
+
+def _remove(ctx, path):
+    if ctx.std.fs.exists(path):
+        ctx.std.fs.remove_file(path)
+
+def _cases(ctx, judge, fixtures, data, refusals):
+    fs = ctx.std.fs
+    cases = [[_COMMAND] + args for args in data["cases"]]
+    inputs = []
+    for rel in judge.run.sources:
+        origin = judge.root + "/" + rel
+        inputs.append((rel, origin))
+        label = "tool-facts-broken/" + rel
+        twin = judge.directory + "/" + label
+        fs.create_dir_all(twin.rpartition("/")[0])
+        write_bytes(ctx, twin, fs.open(origin).read() + bytes(_BROKEN))
+        inputs.append((label, twin))
+    lists = fixtures + "/lint-lists"
+    fs.create_dir_all(lists)
+    for label, path in inputs:
+        total = 0
+        encoded = bytes(label)
+        for index in range(len(encoded)):
+            total += encoded[index]
+        cases.append([_COMMAND, "publish", "--source", path, "--package", _PACKAGES[total % len(_PACKAGES)]] + _SUFFIX)
+    checked = {}
+    for label, path in inputs:
+        listing = lists + "/" + label.replace("/", "__") + ".txt"
+        fs.write(listing, path + "\n")
+        case = [_COMMAND, "lint", "--source", listing] + _SUFFIX
+        cases.append(case)
+        if label in _CHECKED_OPTION_SOURCES:
+            checked[" ".join(case)] = label
+    fs.create_dir_all(fixtures + "/growth")
+    for name, source in _growth(data).items():
+        path = fixtures + "/growth/" + name + ".ves"
+        fs.write(path, source)
+        inputs.append((name, path))
+    recorded = _recorded_spans(front_family(ctx, judge.run, _FACTS)) if judge.checking else {}
+    for label, path in inputs:
+        chroma = _frontend("chroma", path, [])
+        cases.append(chroma)
+        spans = list(_SPANS)
+        if judge.checking:
+            base = portable_key(judge, " ".join(_frontend("shot", path, spans))).removesuffix(_SUFFIX_TEXT)
+            spans.extend(recorded.get(base, []))
+        else:
+            probe = judge.directory + "/probe.json"
+            _remove(ctx, probe)
+            front_probe(ctx, judge, judge.directory, chroma[:-1] + [probe])
+            text = fs.try_read_to_string(probe) or ""
+            if label.startswith("grow-") and _BUDGET in text:
+                key = portable_key(judge, " ".join(chroma))
+                error = front_compare(refusals, key, _EMPTY, judge.repeat)
+                if error:
+                    fail(error)
+            spans.extend(_fallback(text))
+        cases.append(_frontend("shot", path, spans))
+    return cases, checked
+
+def _fill(template, output, folder):
+    return [arg.replace(_OUT, output).replace(_FOLDER, folder) for arg in template]
+
+def check_front_facts(ctx, judge):
+    data = json.decode(ctx.std.fs.read_to_string(_DATA))
+    fixtures = judge.directory + "/tool-facts"
+    _fixtures(ctx, fixtures)
+    refusals = front_family(ctx, judge.run, _REFUSALS)
+    cases, checked = _cases(ctx, judge, fixtures, data, refusals)
+    if judge.checking and len(checked) != len(_CHECKED_OPTION_SOURCES):
+        fail("Missing checked Option sources: " + str([source for source in _CHECKED_OPTION_SOURCES if source not in checked.values()]))
+    workers = memory_capped_workers(ctx, judge.root, _WORKER_MIB, _RESERVE_MIB) if judge.checking else 1
+    def spawn(_index, item, _log):
+        _, args, output, folder = item
+        _remove(ctx, output)
+        return spawn_front(ctx, judge, judge.directory, args, folder)
+    for start in range(0, len(cases), _BATCH):
+        batch = []
+        for index, template in enumerate(cases[start:start + _BATCH]):
+            filename = "facts-%d.json" % (start + index) if judge.checking else "facts.json"
+            output = judge.directory + "/" + filename
+            batch.append((" ".join(template), _fill(template, output, fixtures), output, judge.run.work + "/facts-" + str(index)))
+        if not judge.checking:
+            for key, args, output, _ in batch:
+                _remove(ctx, output)
+                front_command(ctx, judge, _FACTS, args, judge.directory, key = key, tokens = [(output, _OUT)], outputs = [output])
+        else:
+            results = run_pool(ctx, batch, workers, spawn)
+            for (key, args, output, folder), result in zip(batch, results):
+                answer = settle(ctx, judge, _FACTS, args, observed(ctx, folder, result), key = key, tokens = [(output, _OUT)], outputs = [output])
+                if key in checked and (answer == None or answer.code != 0):
+                    fail("Expected checked Option facts for " + checked[key])
+                if answer == None and portable_key(judge, key) in refusals.rows:
+                    fail("Declined a required budget refusal: " + key)
+                _remove(ctx, output)
+        ctx.std.io.stdout.write("Tool facts: %d/%d\n" % (start + len(batch), len(cases)))
+    if judge.checking:
+        for key in refusals.rows:
+            decline_answer(refusals, key)
+    require_family(ctx, judge, _FACTS, _MIN_FACTS)
+
+def check_front_top(ctx, judge):
+    data = json.decode(ctx.std.fs.read_to_string(_DATA))
+    fixtures = judge.directory + "/tool-facts-top"
+    _fixtures(ctx, fixtures)
+    output = judge.directory + "/top-facts.json"
+    cases = list(data["top_cases"])
+    for group in ["top", "linear"]:
+        for name, source in data[group].items():
+            ctx.std.fs.write(fixtures + "/" + name, source)
+            if group == "linear":
+                cases.append(["top", "--out", _OUT, "--source", _FOLDER + "/" + name, "--entry", "main", "--fuel", _LINEAR_FUEL])
+    for case in cases:
+        _remove(ctx, output)
+        template = [_COMMAND] + case
+        args = _fill(template, output, fixtures)
+        front_command(ctx, judge, _TOP, args, judge.directory, key = " ".join(template), tokens = [(output, _OUT), (fixtures, _FOLDER)], outputs = [output])
+    require_family(ctx, judge, _TOP, _MIN_TOP)

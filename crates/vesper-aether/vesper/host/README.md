@@ -735,11 +735,12 @@ taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features 
 
 | Surface | Coverage | What needs a live host |
 | --- | --- | --- |
-| KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) covers the probe, port bytes, PVH boot and the PVH block driver in replay. The [ABI tests](../../src/port/kvm.rs) cover the probe and the first two guests. | Run all three guests on accessible Linux x86-64 KVM. |
-| Caller-provided PVH images and VirtIO | [boot.rs](../../tests/boot.rs) compares initialized RAM and exercises user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
-| Lazy restore and snapshots | [uffd.rs](../../tests/uffd.rs) and [shared_memfd.rs](../../tests/shared_memfd.rs) cover user-mode faults, races, errors, concurrent touches and private writes. [huge_memfd.rs](../../tests/huge_memfd.rs) covers allocation refusals and fallback. | Successful 2 MiB faults require a populated huge-page pool and COW reservations. Proving frame sharing directly requires visible pagemap entries. |
+| KVM probe and built-in guests | The [KVM tests](../../../../tests/integration/aether/src/kvm.ves) check the [host observations](../../tests/host/kvm.rs) for the probe, port bytes, PVH boot and the PVH block driver in replay. The [ABI tests](../../src/port/kvm.rs) cover the probe and the first two guests. | Run all three guests on accessible Linux x86-64 KVM. |
+| Caller-provided PVH images and VirtIO | [Boot tests](../../../../tests/integration/aether/src/boot.ves) compare initialized RAM and [host observations](../../tests/host/boot.rs) from user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
+| Lazy restore and snapshots | [Fault records](../../../../tests/integration/aether/src/recording.ves), [userfaultfd](../../tests/host/uffd.rs) and [shared_memfd.rs](../../tests/host/shared_memfd.rs) cover user-mode faults, races, errors, concurrent touches and private writes. The [huge-page tests](../../../../tests/integration/aether/src/huge.ves) check [allocation refusals and fallback](../../tests/host/huge_memfd.rs). | Successful 2 MiB faults require a populated huge-page pool and COW reservations. Proving frame sharing directly requires visible pagemap entries. |
 
-The [integration tests](../../tests/) compare the following APIs. A
+The [Vesper tests](../../../../tests/integration/aether/src) check observations
+from the [Aether host](../../tests/host/) for the following APIs. A
 successful device-model comparison does not exercise the KVM run loop.
 `replay` below means the compiled Vesper runner's no-argument ioctl
 fixture, which runs before the live probe.
@@ -755,9 +756,9 @@ fixture, which runs before the live probe.
 | Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration. Hardware limits for restore are listed above. |
 | Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
 
-The existing [PVH benchmark](../../tests/abba_pvh.rs) parses the same
+The [PVH benchmark](../../tests/host/abba_pvh.rs) parses the same
 ten-byte guest used by the replay and every truncated input. The
-[slot benchmark](../../tests/abba_slot_plan.rs) compares single-VM and
+[slot benchmark](../../tests/host/abba_slot_plan.rs) compares single-VM and
 cross-VM checks. Neither measures a running guest. The other existing
 ABBA workloads exercise device models, guest memory, codecs and seccomp
 independently of KVM.

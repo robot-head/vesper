@@ -481,7 +481,7 @@ impl VsockDevice {
     }
 
     /// One guest packet, outside the queues.
-    /// Exposed for `tests/vsock_port.rs`.
+    /// Exposed for `tests/host/vsock_port.rs`.
     #[doc(hidden)]
     pub fn deliver_tx_for_port_test(&mut self, bytes: &[u8]) -> Result<(), DeviceError> {
         let _ = self.on_guest_packet(bytes);

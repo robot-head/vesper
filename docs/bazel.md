@@ -218,8 +218,13 @@ each other; a test that reserves more than the budget runs alone. Add
 
 ```sh
 bazel test --config=cloud //crates/vesper-oracles/...
-bazel test --config=cloud --config=ci_opt //crates/vesper-stage2-gate/...
+bazel test --config=cloud --config=ci_opt //crates/vesper-stage2-runner/...
 ```
+
+For Stage 2 acceptance, run `aspect acceptance test-stage2-fixed-point`
+to compare compiler builds and `aspect acceptance test-wasm-probes` to
+execute the Wasm probes. `aspect acceptance test-wasi-io` checks WASI
+behavior and runs the front end under both Wasmtime and the C seed runner.
 
 ### Which checks to run locally
 

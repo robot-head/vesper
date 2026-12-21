@@ -1,6 +1,6 @@
 //! The libraries every port crate links (the `Port::new` calls of
 //! crates/*/build.rs), for the Stage 2 port builder differential
-//! (tests/stage2_builder.rs).
+//! (tests/host/stage2_builder.rs).
 use std::path::{Path, PathBuf};
 
 /// How a port's build script assembles its Vesper source.
@@ -151,6 +151,20 @@ pub const PORTS: &[Port] = &[
         Source::Path("../../packages/vesper-prism-h3"),
         Some("crate::qpack::port::abi"),
         B,
+    ),
+    (
+        "vesper-pulse",
+        "pulse_pool_rng",
+        Source::Path("vesper/src/pool_rng.ves"),
+        None,
+        "port/pool_rng_binding.rs",
+    ),
+    (
+        "vesper-pulse",
+        "pulse_pool_policy",
+        Source::Path("vesper/src/pool_policy.ves"),
+        None,
+        "port/pool_policy_binding.rs",
     ),
     ("vesper-quarry", "quarry", VESPER, None, B),
     ("vesper-silicon", "silicon", VESPER, None, B),

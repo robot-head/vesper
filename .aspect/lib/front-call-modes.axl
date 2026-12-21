@@ -1,0 +1,114 @@
+"""Compare call-mode migration output for single files and copies of packages."""
+
+load("./front-judge.axl", "front_probe", "require_family", "settle")
+
+_FAMILY = "helper-call-modes"
+_CASES = "tests/gate/front-call-modes.json"
+_MIN_STANDALONE = 20
+_MIN_PACKAGES = 3
+_MAX_DIRECTORIES = 100000
+_HANDOFF = "is provided by the `vesper-migrate` tool"
+_UNWRITABLE = "cannot preserve source permissions on this host"
+_WORD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789"
+_FIELD = _WORD + "."
+_MARKERS = ["inout ", "sink "]
+
+def without_markers(text):
+    """Strip a plain argument marker, preserving formal parameters and complex expressions."""
+    if not any([marker in text for marker in _MARKERS]):
+        return text
+    pieces = []
+    begin = 0
+    for index, char in enumerate(text.elems()):
+        if char not in "is" or (index and text[index - 1] in _WORD):
+            continue
+        for marker in _MARKERS:
+            start = index + len(marker)
+            if text[index:start] != marker:
+                continue
+            for end in range(start, len(text)):
+                if text[end] not in _FIELD:
+                    if end > start and text[end] in ",)":
+                        pieces.append(text[begin:index])
+                        begin = start
+                    break
+            break
+    pieces.append(text[begin:])
+    return "".join(pieces)
+
+def _case(ctx, judge, path, source, write):
+    args = ["migrate", "--call-modes", path]
+    if write:
+        args.append("--write")
+    file = judge.directory + "/" + path
+    ctx.std.fs.write(file, source)
+    raw = front_probe(ctx, judge, judge.directory, args)
+    err = raw.stderr or ""
+    decline = _HANDOFF in err or (write and _UNWRITABLE in err)
+    answer = settle(ctx, judge, _FAMILY, args, raw, declined = decline, outputs = [file] if write else [])
+    written = ctx.std.fs.read_to_string(file)
+    ctx.std.fs.write(file, source)
+    return answer != None and answer.code == 0 and (written if write else answer.stdout) != source
+
+def _copy_sources(ctx, root, destination):
+    fs = ctx.std.fs
+    paths = []
+    pending = [""]
+    for _ in range(_MAX_DIRECTORIES):
+        if not pending:
+            return sorted(paths)
+        folder = pending.pop()
+        fs.create_dir_all(destination + "/" + folder)
+        for entry in fs.read_dir(root + "/" + folder):
+            path = folder + entry.path
+            if entry.is_dir:
+                if entry.path != "target":
+                    pending.append(path + "/")
+            else:
+                fs.copy(root + "/" + path, destination + "/" + path)
+                if path.endswith(".ves"):
+                    paths.append(path)
+    fail("Too many package directories")
+
+def check_call_modes(ctx, judge):
+    fs = ctx.std.fs
+    data = json.decode(fs.read_to_string(_CASES))
+    fs.create_dir_all(judge.directory + "/calls")
+    sources = [("builtin" + str(index), source) for index, source in enumerate(data["builtin"])]
+    for rel in judge.run.sources:
+        source = fs.try_read_to_string(judge.root + "/" + rel) or ""
+        stripped = without_markers(source)
+        if stripped != source:
+            sources.append((rel.replace("/", "_").replace(".", "_"), stripped))
+    standalone = 0
+    packaged = 0
+    for stem, text in sources:
+        for write in [False, True]:
+            path = "calls/" + stem + ("_w" if write else "") + ".ves"
+            if _case(ctx, judge, path, text, write):
+                standalone += 1
+    for package in judge.run.packages:
+        name = "call-package-" + package.replace("/", "_")
+        folder = judge.directory + "/" + name
+        for rel in _copy_sources(ctx, judge.root + "/" + package, folder):
+            text = fs.try_read_to_string(folder + "/" + rel) or ""
+            stripped = without_markers(text)
+            if stripped != text:
+                for write in [False, True]:
+                    if _case(ctx, judge, name + "/" + rel, stripped, write):
+                        packaged += 1
+    bundles = [("call-handmade", data["modules"])]
+    bundles.extend([("call-broken-" + str(i), files) for i, files in enumerate(data["broken"])])
+    for name, files in bundles:
+        folder = judge.directory + "/" + name
+        fs.create_dir_all(folder + "/src")
+        fs.write(folder + "/Loom.toml", data["manifest"])
+        for rel, source in files.items():
+            fs.write(folder + "/" + rel, source)
+        for rel, source in files.items():
+            for write in [False, True]:
+                if _case(ctx, judge, name + "/" + rel, source, write):
+                    packaged += 1
+    require_family(ctx, judge, _FAMILY, 0)
+    if judge.checking and (standalone < _MIN_STANDALONE or packaged < _MIN_PACKAGES):
+        fail("Too few call-mode rewrites: %d standalone, %d package" % (standalone, packaged))

@@ -23,12 +23,6 @@ const LIBRARY: &str = "vesper_ringatom";
 /// The exit status of an executable whose checks all passed.
 const ALL_MATCH: i32 = 0;
 
-/// The error code of a memory order the operation does not accept.
-const INVALID_MEMORY_ORDER: &str = "E0820";
-
-/// The file the refusal cases write in a copy of the package.
-const LIB: &str = "src/lib.ves";
-
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "#6912: the Stage 2 native body hook declines this package"]
@@ -41,22 +35,4 @@ fn atomic_views_support_concurrent_acquire_release() {
     ffi::static_archive(&t.0, &[&package.join("c/ring.c")], LIBRARY);
     let status = ffi::build_and_run(&package, &t.0.join("ring.bin"), &t.0);
     assert_eq!(status, Some(ALL_MATCH), "the number of the failed check");
-}
-
-#[test]
-#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
-fn invalid_memory_orders_are_refused() {
-    for body in [
-        "pub fn f() -> u64 { let s = ChunkSeq::with_capacity[u32](4); match s.try_atomic_load(0, MemoryOrder::Release) { Some(x) => widen_u64(x), None => 0 } }",
-        "pub fn f() -> bool { let mut s = ChunkSeq::with_capacity[u32](4); s.try_atomic_store(0, 1, MemoryOrder::Acquire) }",
-        "pub fn f(o: MemoryOrder) -> u64 { let s = ChunkSeq::with_capacity[u32](4); match s.try_atomic_load(0, o) { Some(x) => widen_u64(x), None => 0 } }",
-    ] {
-        let outcome = ffi::check_copy(&ffi::package(PACKAGE), &[(LIB, body)]);
-        assert!(!outcome.ok, "accepted: {body}");
-        assert!(
-            outcome.has_code(INVALID_MEMORY_ORDER),
-            "{body}: {}",
-            outcome.text
-        );
-    }
 }

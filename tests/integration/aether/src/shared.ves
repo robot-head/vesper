@@ -1,0 +1,281 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::huge::{HUGE_PAGES, SNAPSHOT_SEALS, optional_host};
+use self::wire::{PAGE, encoded};
+
+const DENIED: Str = "userfaultfd_unavailable";
+const SEAL: Str = "sealed_memfd_refuses_writes_growth_and_shared_writable_maps";
+const CLONES: Str = "continue_maps_one_shared_page_into_many_private_clones";
+const WRITE: Str = "first_write_to_an_unmapped_page_is_a_minor_fault_then_cow";
+const BUDGET: Str = "minor_recording_preserves_the_budget_across_full_batches";
+const PANIC: Str = "panicking_minor_toucher_joins_the_reader_before_reuse";
+const HOT: Str = "hot_set_prefetch_removes_first_touch_faults";
+const RETRY: Str = "mixed_prefetch_retries_preserve_existing_pages_and_fill_gaps";
+const CORRUPTION: Str = "prefetch_source_failure_leaves_the_partial_batch_cold";
+const COPY: Str = "copy_path_prefetch_for_private_lazy_regions";
+const READY: Str = "aligned_frozen_snapshot_seals_every_present_and_zero_page";
+const FALLBACK: Str = "seal_preferring_huge_falls_back_for_images_below_two_mib";
+const EPERM: u64 = 1;
+const PAGES: u64 = 6;
+const SHARED: u64 = 8;
+const RECORDED: u64 = 1280;
+const TOUCHED: u64 = 701;
+const ZERO_PERIOD: u64 = 5;
+const FIRST_RUN: u64 = 600;
+const GAP: u64 = 300;
+const FINAL_PAGE: u64 = 1199;
+const REPEATED: u64 = 3;
+const MIXED: u64 = 16;
+const PREFETCHED: u64 = 520;
+const TOTAL: u64 = 700;
+const PREFIX: u64 = 3;
+const PERIOD: u64 = 251;
+const BYTE: u64 = 0xee;
+pub const INVALID_REGION: Str = "InvalidRegion";
+pub const FAULT_BUDGET: Str = "FaultBudget";
+pub const ERROR: Str = "Source { index: 1, error: CorruptObject }";
+const STOP: Str = "stop after first MINOR fault";
+
+pub fn same_page_pairs(in t: Slice[u8], inout pos: u64, count: u64) -> Option[bool] {
+    for _page in 0..count {
+        if !encoded(in t, inout pos, PAGE)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn pattern_page(in t: Slice[u8], inout pos: u64, seed: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != PAGE {
+        return Option::Some(false);
+    }
+    for offset in 0..PAGE {
+        if t.try_get(a +% offset)? != wrapping_u8(seed +% offset % PERIOD) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn frozen(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let ordinary = word(in t, inout pos)?;
+    let preferred = word(in t, inout pos)?;
+    let required = word(in t, inout pos)?;
+    let seals = word(in t, inout pos)?;
+    if ordinary != 0
+        || preferred > 1
+        || preferred < required
+        || word(in t, inout pos)? != seals
+        || (seals & SNAPSHOT_SEALS) != SNAPSHOT_SEALS
+        || word(in t, inout pos)? != HUGE_PAGES
+    {
+        return Option::Some(false);
+    }
+    for _image in ["ordinary", "preferred"] {
+        if word(in t, inout pos)? != HUGE_PAGES
+            || word(in t, inout pos)? != 1
+            || !same_page_pairs(in t, inout pos, HUGE_PAGES)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn clones(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _page in 0..SHARED {
+        let (a, b) = block(in t, inout pos)?;
+        let (x, y) = block(in t, inout pos)?;
+        let (u, v) = block(in t, inout pos)?;
+        if b -% a != PAGE || !t[a..b].eq(in t[x..y]) || !t[a..b].eq(in t[u..v]) {
+            return Option::Some(false);
+        }
+    }
+    for count in [SHARED, SHARED, 0u64, 0u64, SHARED, SHARED] {
+        if word(in t, inout pos)? != count {
+            return Option::Some(false);
+        }
+    }
+    let visible = word(in t, inout pos)?;
+    if visible == 1 {
+        for _frame in 0..SHARED {
+            let (a, b) = block(in t, inout pos)?;
+            let (x, y) = block(in t, inout pos)?;
+            if a == b || !t[a..b].eq(in t[x..y]) {
+                return Option::Some(false);
+            }
+        }
+    } else if visible != 0 {
+        return Option::Some(false);
+    }
+    // Clone A writes page 3 at offset 7. Clone B and the sealed image retain 3 + 7.
+    for expected in [1u64, BYTE, 0u64, 10u64, 10u64] {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    let cow = word(in t, inout pos)?;
+    if cow == 1 {
+        let before = word(in t, inout pos)?;
+        return Option::Some(word(in t, inout pos)? != before && word(in t, inout pos)? == before);
+    }
+    Option::Some(cow == 0)
+}
+
+fn budget(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != RECORDED
+        || word(in t, inout pos)? != RECORDED
+        || word(in t, inout pos)? != RECORDED
+    {
+        return Option::Some(false);
+    }
+    for i in 0..RECORDED {
+        if word(in t, inout pos)? != RECORDED -% 1 -% i {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in FAULT_BUDGET)? && exact(in t, inout pos, in INVALID_REGION)?
+    )
+}
+
+fn working(i: u64) -> u64 {
+    if i < FIRST_RUN {
+        return i;
+    }
+    if i == TOUCHED {
+        return REPEATED;
+    }
+    if i == TOUCHED -% 1 {
+        return FINAL_PAGE;
+    }
+    i +% GAP
+}
+
+fn prefetch(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for count in [TOUCHED, TOUCHED, 0u64, TOUCHED] {
+        if word(in t, inout pos)? != count {
+            return Option::Some(false);
+        }
+    }
+    for i in 0..TOUCHED {
+        if word(in t, inout pos)? != working(i) {
+            return Option::Some(false);
+        }
+    }
+    for count in [TOUCHED, 4u64, TOUCHED, TOUCHED, 0u64] {
+        if word(in t, inout pos)? != count {
+            return Option::Some(false);
+        }
+    }
+    for i in 0..(TOUCHED +% 1) {
+        let page = working(i);
+        let value = if page % ZERO_PERIOD == ZERO_PERIOD -% 1 {
+            0u8
+        } else {
+            wrapping_u8(page +% 1)
+        };
+        if word(in t, inout pos)? != widen_u64(value) {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != TOUCHED
+        || word(in t, inout pos)? != 0
+    {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    Option::Some(a < b && t[a..b].eq(in t[x..y]))
+}
+
+fn mixed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for (fresh, raced) in [(PREFIX, 0u64), (MIXED -% PREFIX, PREFIX), (0u64, MIXED)] {
+        for _region in ["copy", "minor"] {
+            if word(in t, inout pos)? != fresh
+                || word(in t, inout pos)? != fresh
+                || word(in t, inout pos)? != raced
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(
+        same_page_pairs(in t, inout pos, MIXED +% MIXED)?
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == 0
+    )
+}
+
+pub fn shared(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == DENIED {
+        return optional_host(in t, inout pos);
+    }
+    if name == READY {
+        return frozen(in t, inout pos);
+    }
+    if name == FALLBACK {
+        return Option::Some(word(in t, inout pos)? == 0 && pattern_page(in t, inout pos, 1)?);
+    }
+    if name == SEAL {
+        return Option::Some(
+            (word(in t, inout pos)? & SNAPSHOT_SEALS) == SNAPSHOT_SEALS
+                && word(in t, inout pos)? == EPERM
+                && word(in t, inout pos)? == EPERM
+                && same_page_pairs(in t, inout pos, PAGES)?
+                && exact(in t, inout pos, in INVALID_REGION)?
+                && exact(in t, inout pos, in INVALID_REGION)?
+                && exact(in t, inout pos, in ERROR)?
+        );
+    }
+    if name == CLONES {
+        return clones(in t, inout pos);
+    }
+    if name == WRITE {
+        return Option::Some(
+            word(in t, inout pos)? == 9
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 5
+                && exact(in t, inout pos, in FAULT_BUDGET)?
+        );
+    }
+    if name == BUDGET {
+        return budget(in t, inout pos);
+    }
+    if name == PANIC {
+        return Option::Some(
+            word(in t, inout pos)? == 0
+                && exact(in t, inout pos, in STOP)?
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 1
+        );
+    }
+    if name == HOT {
+        return prefetch(in t, inout pos);
+    }
+    if name == RETRY {
+        return mixed(in t, inout pos);
+    }
+    if name == CORRUPTION {
+        return Option::Some(
+            exact(in t, inout pos, in ERROR)?
+                && word(in t, inout pos)? == PREFIX
+                && word(in t, inout pos)? == 0
+                && same_page_pairs(in t, inout pos, PREFIX)?
+                && word(in t, inout pos)? == 0
+        );
+    }
+    if name == COPY {
+        return Option::Some(
+            word(in t, inout pos)? == PREFETCHED
+                && word(in t, inout pos)? == PREFETCHED
+                && same_page_pairs(in t, inout pos, TOTAL)?
+                && word(in t, inout pos)? == TOTAL -% PREFETCHED
+        );
+    }
+    Option::None
+}

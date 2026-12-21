@@ -6,8 +6,8 @@
 //! auditor must not call the Vesper libraries: diverse double-compiling
 //! needs an implementation that the compiler under audit did not build. So
 //! this module carries the subset the gate uses, written to the same rules.
-//! `tests/trust_vectors.rs` pins it to recorded outputs (signing bytes,
-//! object ids, accepted and rejected bundles) through frozen vectors, so a
+//! `tests/integration/bootstrap-audit/src/trust.ves` pins the signing bytes,
+//! object IDs and accepted and rejected bundles through frozen vectors, so a
 //! change to either side shows up as a test failure.
 //!
 //! Wire formats (all frozen at schema version 1):

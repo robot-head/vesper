@@ -1,0 +1,63 @@
+"""Run CAS observers and require data mismatches from each deliberate fault."""
+
+load("./lib/anvil-observations.axl", "run_observations")
+load("./lib/cargo.axl", "example_artifact")
+load("./lib/process.axl", "check", "command", "scratch_dir")
+load("./port-abi.axl", "port_compiler")
+
+_PACKAGE = "tests/integration/loom-cas"
+_CRATE = "vesper-loom-cas"
+_OBSERVER = "cas-observe"
+_BINDING = "ANVIL_ARTIFACT_cas"
+_MUTANT = "vesper-port-divergent"
+_CODEC_MISMATCH = "FAILED codec transcript mismatch: bytes "
+_MISMATCH = 1
+_CODEC = "codec"
+_NAMES = "names"
+_CASES = {
+    "name": (_CODEC, _CODEC_MISMATCH),
+    "id": (_CODEC, _CODEC_MISMATCH),
+    "tree": (_CODEC, _CODEC_MISMATCH),
+    "drv": (_CODEC, _CODEC_MISMATCH),
+    "store": ("repair", "true false 14"),
+    "fold": (_NAMES, "FAILED paths names ΟΔΟΣ οδος"),
+    "walk": (_NAMES, "FAILED paths names Readme README"),
+    "pack": ("order", "false true false false"),
+}
+
+def check_cas_observation(ctx, root, consumer, observer, area = ""):
+    env = {_BINDING: observer}
+    if not area:
+        check(ctx, consumer, [], root, env)
+        return
+    selector, evidence = _CASES[area]
+    result = command(ctx, consumer, [selector], root, env).stderr("piped").spawn().wait_with_output()
+    if area == "store" and not result.stderr.endswith("true false 14\nCorrupt(true)\n0\nfalse 0 true 0\n"):
+        fail("Missing complete observation of the unrepaired object")
+    if result.status.code != _MISMATCH or not any([line.startswith(evidence) for line in result.stderr.splitlines()]):
+        ctx.std.io.stderr.write(result.stderr)
+        fail("Missing divergent CAS observation for " + area)
+    ctx.std.io.stdout.write("Detected divergent CAS " + area + "\n")
+
+def cas_port_checks(ctx, root):
+    scratch = scratch_dir(ctx, "vesper-cas-")
+    consumer = scratch + ("/cas.exe" if ctx.std.env.os() == "windows" else "/cas")
+    check(ctx, port_compiler(ctx, root), ["build", _PACKAGE, "-o", consumer], root)
+    check_cas_observation(ctx, root, consumer, example_artifact(ctx, root, _CRATE, _OBSERVER))
+    for area in _CASES:
+        observer = example_artifact(ctx, root, _CRATE, _OBSERVER, _MUTANT, {"VESPER_CAS_DIVERGE": area})
+        check_cas_observation(ctx, root, consumer, observer, area)
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    run_observations(ctx, root, _PACKAGE, {
+        "cas": "//crates/vesper-loom-cas:example/" + _OBSERVER,
+    })
+    return 0
+
+test_loom_cas = task(
+    kind = "test-loom-cas",
+    group = ["ci"],
+    summary = "Exercise Loom CAS APIs through Anvil",
+    implementation = _run,
+)
