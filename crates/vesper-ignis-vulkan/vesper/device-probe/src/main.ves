@@ -73,9 +73,18 @@ use @vesper/ignis-vulkan-device::queue::{
     timeline_create,
     timeline_destroy,
     timeline_wait,
+    wait_idle,
 };
-use @vesper/ignis-vulkan::format::{Format, plane_count};
-use @vesper/ignis-vulkan::translate::{QUEUE_COMPUTE, QUEUE_COPY, QUEUE_DIRECT};
+use @vesper/ignis-vulkan::format::{ASPECT_COLOR, Format, plane_count};
+use @vesper/ignis-vulkan::translate::{
+    IMAGE_GENERAL,
+    IMAGE_TRANSFER_DST_OPTIMAL,
+    IMAGE_TRANSFER_SRC_OPTIMAL,
+    IMAGE_UNDEFINED,
+    QUEUE_COMPUTE,
+    QUEUE_COPY,
+    QUEUE_DIRECT,
+};
 
 const EXIT_OK: i64 = 0;
 const EXIT_FAILED: i64 = 1;
@@ -87,9 +96,6 @@ const TEXTURE_WIDTH: u32 = 64;
 const TEXTURE_HEIGHT: u32 = 32;
 const TEXTURE_MIPS: u32 = 3;
 const TEXTURE_LAYERS: u32 = 2;
-// `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL` and `..._GENERAL`.
-const LAYOUT_TRANSFER_DST: u32 = 7;
-const LAYOUT_GENERAL: u32 = 1;
 const ALLOCATOR_BUFFERS: u64 = 3;
 const ALLOCATOR_EVENTS: u64 = 5;
 const ZERO_EXTENT: u32 = 0;
@@ -293,9 +299,9 @@ fn layout_absent(l: Option[u32]) -> bool {
 fn exercise_layouts(inout t: GpuTexture) -> bool {
     let fresh = layout_is(texture_layout(in t, 0, 0, 0), 0);
     let none_outside = layout_absent(texture_layout(in t, 0, TEXTURE_MIPS, 0));
-    let set_ok = texture_set_layout(inout t, 0, 1, 1, LAYOUT_TRANSFER_DST);
-    let set_outside = texture_set_layout(inout t, 1, 0, 0, LAYOUT_GENERAL);
-    let did_move = layout_is(texture_layout(in t, 0, 1, 1), LAYOUT_TRANSFER_DST);
+    let set_ok = texture_set_layout(inout t, 0, 1, 1, IMAGE_TRANSFER_DST_OPTIMAL);
+    let set_outside = texture_set_layout(inout t, 1, 0, 0, IMAGE_GENERAL);
+    let did_move = layout_is(texture_layout(in t, 0, 1, 1), IMAGE_TRANSFER_DST_OPTIMAL);
     let did_keep = layout_is(texture_layout(in t, 0, 1, 0), 0);
     let one_view = texture_view(in t) == texture_sampled_view(in t);
     fresh && none_outside && set_ok && !set_outside && did_move && did_keep && one_view
@@ -331,9 +337,9 @@ fn check_texture(in d: Device) -> bool
 fn exercise_planes(inout t: GpuTexture) -> bool {
     let both = layout_is(texture_layout(in t, 0, 0, 0), 0)
         && layout_is(texture_layout(in t, 1, 0, 0), 0);
-    let stencil_set = texture_set_layout(inout t, 1, 0, 0, LAYOUT_TRANSFER_DST);
+    let stencil_set = texture_set_layout(inout t, 1, 0, 0, IMAGE_TRANSFER_DST_OPTIMAL);
     let independent = layout_is(texture_layout(in t, 0, 0, 0), 0)
-        && layout_is(texture_layout(in t, 1, 0, 0), LAYOUT_TRANSFER_DST);
+        && layout_is(texture_layout(in t, 1, 0, 0), IMAGE_TRANSFER_DST_OPTIMAL);
     let separate_views = texture_view(in t) != texture_sampled_view(in t);
     both && stencil_set && independent && separate_views
 }
@@ -435,10 +441,6 @@ const GPU_BYTES: u64 = 256;
 const GPU_FILL_WORD: u32 = 2779096485;
 const GPU_FILL_BYTE: u8 = 165;
 const WAIT_TIMEOUT_NS: u64 = 5000000000;
-const IMAGE_UNDEFINED_LAYOUT: u32 = 0;
-const IMAGE_TRANSFER_SRC_LAYOUT: u32 = 6;
-const IMAGE_TRANSFER_DST_LAYOUT: u32 = 7;
-const IMAGE_ASPECT_COLOR_BIT: u32 = 1;
 
 fn gpu_pattern() -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut data = ChunkSeq::with_capacity[u8](GPU_BYTES);
@@ -480,7 +482,13 @@ fn gpu_run(in d: Device, q: Queue, command: u64, t: Timeline, value: u64, in ops
     let status = submit(in d, q, command, in ops, in waits.as_slice(), target);
     let waited = timeline_wait(in d, target, WAIT_TIMEOUT_NS);
     let done = timeline_completed(in d, t);
-    is_ok(status) && is_ok(waited) && is_ok(done.status) && done.value == value
+    let ran = is_ok(status) && is_ok(waited) && is_ok(done.status) && done.value == value;
+    if !ran {
+        // The command may still be pending; it must finish before its pool is
+        // reset or the objects it names are destroyed.
+        let idle = wait_idle(in d);
+    }
+    ran
 }
 
 fn transfer_of(buffer: u64, buffer_offset: u64, image: u64, layout: u32) -> ImageTransfer {
@@ -489,7 +497,7 @@ fn transfer_of(buffer: u64, buffer_offset: u64, image: u64, layout: u32) -> Imag
         buffer_offset,
         image,
         layout,
-        aspect: IMAGE_ASPECT_COLOR_BIT,
+        aspect: ASPECT_COLOR,
         mip: 0,
         layer: 0,
         width: GPU_EDGE,
@@ -500,7 +508,7 @@ fn transfer_of(buffer: u64, buffer_offset: u64, image: u64, layout: u32) -> Imag
 fn layout_change(image: u64, old_layout: u32, new_layout: u32, barrier: Barrier) -> Op {
     Op::Transition(Transition {
         image,
-        aspect: IMAGE_ASPECT_COLOR_BIT,
+        aspect: ASPECT_COLOR,
         mip: 0,
         layer: 0,
         old_layout,
@@ -542,6 +550,9 @@ fn gpu_round_trip(
     copy.push(Op::Barrier(to_host(STAGE_COPY)));
     let copied = gpu_run(in d, q, command, timeline, 1, in copy.as_slice())
         && gpu_holds(in b, GPU_BYTES, in pattern.as_slice());
+    if !copied {
+        return false;
+    }
 
     let reset = allocator_reset(in d, in a);
     let mut fill = ChunkSeq::new[Op]();
@@ -551,14 +562,17 @@ fn gpu_round_trip(
     expected.resize(GPU_BYTES, GPU_FILL_BYTE);
     let filled = gpu_run(in d, q, command, timeline, 2, in fill.as_slice())
         && gpu_holds(in b, 0, in expected.as_slice());
+    if !filled || !is_ok(reset) {
+        return false;
+    }
 
     let reset_again = allocator_reset(in d, in a);
     buffer_write(in b, 0, in pattern.as_slice());
     let mut trip = ChunkSeq::new[Op]();
     trip.push(layout_change(
         image,
-        IMAGE_UNDEFINED_LAYOUT,
-        IMAGE_TRANSFER_DST_LAYOUT,
+        IMAGE_UNDEFINED,
+        IMAGE_TRANSFER_DST_OPTIMAL,
         Barrier {
             src_stage: STAGE_HOST,
             src_access: 0,
@@ -566,11 +580,11 @@ fn gpu_round_trip(
             dst_access: ACCESS_TRANSFER_WRITE,
         },
     ));
-    trip.push(Op::ToImage(transfer_of(buffer, 0, image, IMAGE_TRANSFER_DST_LAYOUT)));
+    trip.push(Op::ToImage(transfer_of(buffer, 0, image, IMAGE_TRANSFER_DST_OPTIMAL)));
     trip.push(layout_change(
         image,
-        IMAGE_TRANSFER_DST_LAYOUT,
-        IMAGE_TRANSFER_SRC_LAYOUT,
+        IMAGE_TRANSFER_DST_OPTIMAL,
+        IMAGE_TRANSFER_SRC_OPTIMAL,
         Barrier {
             src_stage: STAGE_COPY,
             src_access: ACCESS_TRANSFER_WRITE,
@@ -578,11 +592,11 @@ fn gpu_round_trip(
             dst_access: ACCESS_TRANSFER_READ,
         },
     ));
-    trip.push(Op::FromImage(transfer_of(buffer, GPU_BYTES, image, IMAGE_TRANSFER_SRC_LAYOUT)));
+    trip.push(Op::FromImage(transfer_of(buffer, GPU_BYTES, image, IMAGE_TRANSFER_SRC_OPTIMAL)));
     trip.push(Op::Barrier(to_host(STAGE_COPY)));
     let returned = gpu_run(in d, q, command, timeline, 3, in trip.as_slice())
         && gpu_holds(in b, GPU_BYTES, in pattern.as_slice());
-    is_ok(reset) && is_ok(reset_again) && copied && filled && returned
+    is_ok(reset_again) && returned
 }
 
 // Each helper owns one linear object and handles its own errors, so the
