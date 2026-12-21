@@ -8,20 +8,40 @@
 // subresource's layout and each resource's owning queue family across
 // submissions.
 
-use @vesper/ignis-vulkan::format::{Format, aspect, copy_texel_bytes, is_color, plane_count};
+use @vesper/ignis-vulkan::format::{
+    Format,
+    aspect,
+    copy_texel_bytes,
+    has_stencil,
+    is_color,
+    plane_count,
+};
 use @vesper/ignis-vulkan::ownership::Owner;
 use @vesper/ignis-vulkan::ranges::{Bytes, Touch, bytes_whole};
 use @vesper/ignis-vulkan::shader::BindingKind;
 use @vesper/ignis-vulkan::translate::{
+    IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+    IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
     IMAGE_GENERAL,
     IMAGE_SHADER_READ_ONLY_OPTIMAL,
     IMAGE_TRANSFER_SRC_OPTIMAL,
     QUEUE_COPY,
+    QUEUE_DIRECT,
     QUEUE_FLAG_GRAPHICS,
 };
 use self::device::Device;
 use self::error::{Fault, Kind, VkError, raise_error};
+use self::graphics::{
+    ClearColor,
+    ColorAttachment,
+    DepthAttachment,
+    GraphicsDesc,
+    GraphicsPipeline,
+    Rendering,
+    STENCIL_KEEP,
+    graphics_desc_new,
+};
 use self::layout::{ImageUsage, WHOLE_SIZE};
 use self::objects::{
     GpuBuffer,
@@ -42,6 +62,10 @@ use self::queue::{Binding, BufferToBuffer, Dispatch, Fill, ImageTransfer, Op, Re
 // `vkCmdFillBuffer` sizes and offsets, and plane copy offsets, are multiples
 // of this.
 const BUFFER_WORD_BYTES: u64 = 4;
+
+// The largest vertex and instance counts of one draw.
+const MAX_DRAW_VERTICES: u32 = 16777216;
+const MAX_DRAW_INSTANCES: u32 = 65536;
 
 pub copy struct BufferRef {
     pub buffer: u64,
@@ -115,6 +139,31 @@ pub copy struct PlaneCopy {
     pub offset: u64,
 }
 
+// The color attachment of a draw, cleared to `clear` when it is set.
+pub copy struct ColorTarget {
+    pub texture: u64,
+    pub clear: Option[ClearColor],
+}
+
+// The depth and stencil attachment of a draw. `clear_stencil` needs a format
+// with a stencil plane.
+pub copy struct DepthTarget {
+    pub texture: u64,
+    pub clear_depth: Option[f32],
+    pub clear_stencil: Option[u32],
+}
+
+// A draw of graphics pipeline `pipeline` into mip 0 and layer 0 of its
+// attachments, whose formats match the pipeline's.
+pub copy struct RenderWork {
+    pub pipeline: u64,
+    pub color: Option[ColorTarget],
+    pub depth: Option[DepthTarget],
+    pub vertices: u32,
+    pub instances: u32,
+    pub stencil_reference: u32,
+}
+
 // The GPU work of one planned pass.
 pub copy enum Work {
     // A pass that exists only for its synchronization.
@@ -123,6 +172,7 @@ pub copy enum Work {
     FillBytes(FillWork),
     CopyBytes(CopyWork),
     CopyTexels(PlaneCopy),
+    RunRender(RenderWork),
 }
 
 pub copy struct Pass {
@@ -145,6 +195,7 @@ pub struct Frame {
     // so far.
     pub layouts: ChunkSeq[u32],
     pub pipelines: ChunkSeq[FramePipeline],
+    pub graphics: ChunkSeq[GraphicsPipeline],
     pub kinds: ChunkSeq[BindingKind],
     pub binds: ChunkSeq[Bind],
     pub passes: ChunkSeq[Pass],
@@ -158,6 +209,7 @@ pub fn frame_new() -> Frame {
         textures: ChunkSeq::new[TextureRef](),
         layouts: ChunkSeq::new[u32](),
         pipelines: ChunkSeq::new[FramePipeline](),
+        graphics: ChunkSeq::new[GraphicsPipeline](),
         kinds: ChunkSeq::new[BindingKind](),
         binds: ChunkSeq::new[Bind](),
         passes: ChunkSeq::new[Pass](),
@@ -251,6 +303,13 @@ pub fn frame_pipeline(inout f: Frame, p: ComputePipeline, in kinds: Slice[Bindin
         };
     }
     f.pipelines.push(FramePipeline { pipeline: p, first_kind, kind_count: kinds.len() });
+    index
+}
+
+// Adds a graphics pipeline and returns its index.
+pub fn frame_graphics(inout f: Frame, p: GraphicsPipeline) -> u64 {
+    let index = f.graphics.len();
+    f.graphics.push(p);
     index
 }
 
@@ -592,6 +651,172 @@ fn plane_work(
     }));
 }
 
+// The size of mip 0 of a texture.
+copy struct Extent {
+    width: u32,
+    height: u32,
+}
+
+// The layouts an attachment may be in: written, or only tested.
+fn attachment_layout(in layouts: Slice[u32], t: TextureRef, plane: u32, writes: bool) -> u32
+    eff [Fail[VkError]] {
+    let tested = if writes {
+        IMAGE_GENERAL
+    } else {
+        IMAGE_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    };
+    required(
+        in layouts,
+        t,
+        plane,
+        0,
+        IMAGE_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        IMAGE_GENERAL,
+        tested,
+    )
+}
+
+fn color_attachment(
+    in f: Frame,
+    in layouts: Slice[u32],
+    c: ColorTarget,
+    format: Format,
+) -> ColorAttachment eff [Fail[VkError]] {
+    let t = frame_texture_ref(in f, c.texture);
+    let layout = required(
+        in layouts,
+        t,
+        0,
+        0,
+        IMAGE_COLOR_ATTACHMENT_OPTIMAL,
+        IMAGE_GENERAL,
+        IMAGE_GENERAL,
+    );
+    if t.format != format {
+        fault(Fault::Format);
+    }
+    ColorAttachment { view: t.view, layout, clear: c.clear }
+}
+
+fn depth_attachment(
+    in f: Frame,
+    in layouts: Slice[u32],
+    d: DepthTarget,
+    format: Format,
+    desc: GraphicsDesc,
+) -> DepthAttachment eff [Fail[VkError]] {
+    let t = frame_texture_ref(in f, d.texture);
+    if t.format != format {
+        fault(Fault::Format);
+    }
+    let writes_depth = d.clear_depth != Option::None || desc.depth_write;
+    let depth_layout = attachment_layout(in layouts, t, 0, writes_depth);
+    let mut stencil_layout: Option[u32] = Option::None;
+    if has_stencil(format) {
+        let replaces = match desc.stencil {
+            Option::Some(state) => state.pass != STENCIL_KEEP,
+            Option::None => false,
+        };
+        let writes = d.clear_stencil != Option::None || replaces;
+        stencil_layout = Option::Some(attachment_layout(in layouts, t, 1, writes));
+    } else if d.clear_stencil != Option::None {
+        fault(Fault::Format);
+    }
+    DepthAttachment {
+        view: t.view,
+        depth_layout,
+        stencil_layout,
+        clear_depth: d.clear_depth,
+        clear_stencil: d.clear_stencil,
+    }
+}
+
+fn render_work(in f: Frame, in layouts: Slice[u32], w: RenderWork, kind: u32, inout r: Recording)
+    eff [Fail[VkError], Fail[ArithOverflow]] {
+    if kind != QUEUE_DIRECT {
+        fault(Fault::Queue);
+    }
+    let pipeline = match f.graphics.try_get(w.pipeline) {
+        Option::Some(p) => p,
+        Option::None => {
+            unbound(w.pipeline);
+            GraphicsPipeline { pipeline: 0, layout: 0, desc: graphics_desc_new() }
+        },
+    };
+    if w.vertices > MAX_DRAW_VERTICES || w.instances == 0 || w.instances > MAX_DRAW_INSTANCES {
+        fault(Fault::Range);
+    }
+    let mut extent: Option[Extent] = Option::None;
+    let mut color: Option[ColorAttachment] = Option::None;
+    match w.color {
+        Option::Some(c) => match pipeline.desc.color {
+            Option::Some(format) => {
+                color = Option::Some(color_attachment(in f, in layouts, c, format));
+                extent = Option::Some(extent_of(in f, c.texture));
+            },
+            Option::None => fault(Fault::Format),
+        },
+        Option::None => {
+            if pipeline.desc.color != Option::None {
+                fault(Fault::Format);
+            }
+        },
+    };
+    let mut depth: Option[DepthAttachment] = Option::None;
+    match w.depth {
+        Option::Some(d) => match pipeline.desc.depth {
+            Option::Some(format) => {
+                depth = Option::Some(
+                    depth_attachment(in f, in layouts, d, format, pipeline.desc),
+                );
+                let size = extent_of(in f, d.texture);
+                match extent {
+                    Option::Some(other) => {
+                        if other.width != size.width || other.height != size.height {
+                            fault(Fault::Range);
+                        }
+                    },
+                    Option::None => {},
+                };
+                extent = Option::Some(size);
+            },
+            Option::None => fault(Fault::Format),
+        },
+        Option::None => {
+            if pipeline.desc.depth != Option::None {
+                fault(Fault::Format);
+            }
+        },
+    };
+    let size = match extent {
+        Option::Some(size) => size,
+        // A pipeline has an attachment, so this draw names one.
+        Option::None => {
+            fault(Fault::Format);
+            Extent { width: 0, height: 0 }
+        },
+    };
+    let stencil_reference = match pipeline.desc.stencil {
+        Option::Some(_) => Option::Some(w.stencil_reference),
+        Option::None => Option::None,
+    };
+    r.ops.push(Op::Render(Rendering {
+        pipeline: pipeline.pipeline,
+        color,
+        depth,
+        width: size.width,
+        height: size.height,
+        vertices: w.vertices,
+        instances: w.instances,
+        stencil_reference,
+    }));
+}
+
+fn extent_of(in f: Frame, index: u64) -> Extent eff [Fail[VkError]] {
+    let t = frame_texture_ref(in f, index);
+    Extent { width: t.width, height: t.height }
+}
+
 // Appends the operations of `work` for a queue of planner kind `kind` whose
 // family has `family_flags`, checking them against the frame and the layouts
 // at this point of the submission.
@@ -610,6 +835,7 @@ pub fn record_work(
         Work::FillBytes(w) => fill_work(in f, w, inout r),
         Work::CopyBytes(w) => copy_work(in f, w, inout r),
         Work::CopyTexels(w) => plane_work(in f, in layouts, w, family_flags, inout r),
+        Work::RunRender(w) => render_work(in f, in layouts, w, kind, inout r),
     };
 }
 
@@ -623,6 +849,7 @@ pub fn pass_touches(in f: Frame, p: Pass, inout touches: ChunkSeq[Touch]) {
     let whole = bytes_whole();
     match p.work {
         Work::Idle => {},
+        Work::RunRender(_) => {},
         Work::RunDispatch(w) => {
             for i in 0..w.bind_count {
                 match f.binds.try_get(w.first_bind +% i) {
