@@ -43,18 +43,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-forge", "forge", VESPER, None, B),
     ("vesper-highlight", "highlight", VESPER, CRATE_PORT, B),
     (
-        "vesper-ignis",
-        "ignis",
-        Source::Joined {
-            list: "SOURCES",
-            dir: "vesper/src",
-            suffix: "",
-            sep: "",
-        },
-        Some("crate::port::ffi"),
-        B,
-    ),
-    (
         "vesper-port-build",
         "port_build",
         Source::Path("vesper/app"),
