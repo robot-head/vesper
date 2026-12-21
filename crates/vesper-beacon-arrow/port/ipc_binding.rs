@@ -56,10 +56,10 @@ impl Abi for vesper__beacon_2arrow_2ipc__flat__Range {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct vesper__beacon_2arrow_2ipc__schema__Column { pub tag: u64, pub nullable: bool, pub width: u64, pub depth: u64, pub dictionary: bool, pub id: u64, pub key_width: u64, pub signed: bool, pub loaded: bool, pub cardinality: u64 }
+pub struct vesper__beacon_2arrow_2ipc__schema__Column { pub tag: u64, pub nullable: bool, pub width: u64, pub depth: u64, pub dictionary: bool, pub id: u64, pub key_width: u64, pub signed: bool, pub loaded: bool, pub cardinality: u64, pub name_start: u64, pub name_len: u64, pub unit: u64, pub value_signed: bool, pub has_encoding: bool, pub encoding_start: u64, pub encoding_len: u64 }
 
 impl Abi for vesper__beacon_2arrow_2ipc__schema__Column {
-    const WORDS: usize = 10;
+    const WORDS: usize = 17;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.tag, &mut out[0..]);
         Abi::put(&self.nullable, &mut out[1..]);
@@ -71,9 +71,57 @@ impl Abi for vesper__beacon_2arrow_2ipc__schema__Column {
         Abi::put(&self.signed, &mut out[7..]);
         Abi::put(&self.loaded, &mut out[8..]);
         Abi::put(&self.cardinality, &mut out[9..]);
+        Abi::put(&self.name_start, &mut out[10..]);
+        Abi::put(&self.name_len, &mut out[11..]);
+        Abi::put(&self.unit, &mut out[12..]);
+        Abi::put(&self.value_signed, &mut out[13..]);
+        Abi::put(&self.has_encoding, &mut out[14..]);
+        Abi::put(&self.encoding_start, &mut out[15..]);
+        Abi::put(&self.encoding_len, &mut out[16..]);
     }
     fn get(words: &[u64]) -> Self {
-        vesper__beacon_2arrow_2ipc__schema__Column { tag: Abi::get(&words[0..]), nullable: Abi::get(&words[1..]), width: Abi::get(&words[2..]), depth: Abi::get(&words[3..]), dictionary: Abi::get(&words[4..]), id: Abi::get(&words[5..]), key_width: Abi::get(&words[6..]), signed: Abi::get(&words[7..]), loaded: Abi::get(&words[8..]), cardinality: Abi::get(&words[9..]) }
+        vesper__beacon_2arrow_2ipc__schema__Column { tag: Abi::get(&words[0..]), nullable: Abi::get(&words[1..]), width: Abi::get(&words[2..]), depth: Abi::get(&words[3..]), dictionary: Abi::get(&words[4..]), id: Abi::get(&words[5..]), key_width: Abi::get(&words[6..]), signed: Abi::get(&words[7..]), loaded: Abi::get(&words[8..]), cardinality: Abi::get(&words[9..]), name_start: Abi::get(&words[10..]), name_len: Abi::get(&words[11..]), unit: Abi::get(&words[12..]), value_signed: Abi::get(&words[13..]), has_encoding: Abi::get(&words[14..]), encoding_start: Abi::get(&words[15..]), encoding_len: Abi::get(&words[16..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__beacon_2arrow_2ipc__table__Field { pub name_start: u64, pub name_len: u64, pub tag: u64, pub width: u64, pub signed: bool, pub unit: u64, pub dictionary: bool, pub key_width: u64, pub key_signed: bool, pub depth: u64, pub has_encoding: bool, pub encoding_start: u64, pub encoding_len: u64, pub first: u64, pub rows: u64 }
+
+impl Abi for vesper__beacon_2arrow_2ipc__table__Field {
+    const WORDS: usize = 15;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.name_start, &mut out[0..]);
+        Abi::put(&self.name_len, &mut out[1..]);
+        Abi::put(&self.tag, &mut out[2..]);
+        Abi::put(&self.width, &mut out[3..]);
+        Abi::put(&self.signed, &mut out[4..]);
+        Abi::put(&self.unit, &mut out[5..]);
+        Abi::put(&self.dictionary, &mut out[6..]);
+        Abi::put(&self.key_width, &mut out[7..]);
+        Abi::put(&self.key_signed, &mut out[8..]);
+        Abi::put(&self.depth, &mut out[9..]);
+        Abi::put(&self.has_encoding, &mut out[10..]);
+        Abi::put(&self.encoding_start, &mut out[11..]);
+        Abi::put(&self.encoding_len, &mut out[12..]);
+        Abi::put(&self.first, &mut out[13..]);
+        Abi::put(&self.rows, &mut out[14..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__beacon_2arrow_2ipc__table__Field { name_start: Abi::get(&words[0..]), name_len: Abi::get(&words[1..]), tag: Abi::get(&words[2..]), width: Abi::get(&words[3..]), signed: Abi::get(&words[4..]), unit: Abi::get(&words[5..]), dictionary: Abi::get(&words[6..]), key_width: Abi::get(&words[7..]), key_signed: Abi::get(&words[8..]), depth: Abi::get(&words[9..]), has_encoding: Abi::get(&words[10..]), encoding_start: Abi::get(&words[11..]), encoding_len: Abi::get(&words[12..]), first: Abi::get(&words[13..]), rows: Abi::get(&words[14..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__beacon_2arrow_2ipc__table__Slot { pub start: u64, pub len: u64 }
+
+impl Abi for vesper__beacon_2arrow_2ipc__table__Slot {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.start, &mut out[0..]);
+        Abi::put(&self.len, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__beacon_2arrow_2ipc__table__Slot { start: Abi::get(&words[0..]), len: Abi::get(&words[1..]) }
     }
 }
 
@@ -137,15 +185,15 @@ impl<'a> BookRef<'a> {
 /// Owned handle of a Vesper `InputStream` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_beacon_ipc_InputStream_drop`.
 pub struct InputStream {
-    words: [u64; 23],
+    words: [u64; 25],
 }
 
 impl InputStream {
     /// # Safety
     /// `words` must hold a `InputStream` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 23];
-        owned.copy_from_slice(&words[..23]);
+        let mut owned = [0u64; 25];
+        owned.copy_from_slice(&words[..25]);
         Self { words: owned }
     }
 
@@ -191,22 +239,22 @@ impl<'a> InputStreamRef<'a> {
     }
     pub fn reader(&self) -> ReaderRef<'a> {
         let w: &'a [u64] = self.words;
-        ReaderRef { words: &w[2..23] }
+        ReaderRef { words: &w[2..25] }
     }
 }
 
 /// Owned handle of a Vesper `Reader` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_beacon_ipc_Reader_drop`.
 pub struct Reader {
-    words: [u64; 21],
+    words: [u64; 23],
 }
 
 impl Reader {
     /// # Safety
     /// `words` must hold a `Reader` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 21];
-        owned.copy_from_slice(&words[..21]);
+        let mut owned = [0u64; 23];
+        owned.copy_from_slice(&words[..23]);
         Self { words: owned }
     }
 
@@ -244,23 +292,23 @@ pub struct ReaderRef<'a> {
 impl<'a> ReaderRef<'a> {
     pub fn stream(&self) -> StreamRef<'a> {
         let w: &'a [u64] = self.words;
-        StreamRef { words: &w[0..17] }
+        StreamRef { words: &w[0..19] }
     }
     pub fn books(&self) -> vesper_port_abi::OpaqueSeq<'a> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::OpaqueSeq::from_handle(w[17]) }
+        unsafe { vesper_port_abi::OpaqueSeq::from_handle(w[19]) }
     }
     pub fn retained(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[18..])
+        <u64 as Abi>::get(&w[20..])
     }
     pub fn received(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[19..])
+        <u64 as Abi>::get(&w[21..])
     }
     pub fn budget(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[20..])
+        <u64 as Abi>::get(&w[22..])
     }
 }
 
@@ -320,15 +368,15 @@ impl<'a> ReceiverRef<'a> {
 /// Owned handle of a Vesper `Stream` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_beacon_ipc_Stream_drop`.
 pub struct Stream {
-    words: [u64; 17],
+    words: [u64; 19],
 }
 
 impl Stream {
     /// # Safety
     /// `words` must hold a `Stream` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 17];
-        owned.copy_from_slice(&words[..17]);
+        let mut owned = [0u64; 19];
+        owned.copy_from_slice(&words[..19]);
         Self { words: owned }
     }
 
@@ -366,82 +414,86 @@ pub struct StreamRef<'a> {
 impl<'a> StreamRef<'a> {
     pub fn layout(&self) -> vesper__beacon_2arrow_2ipc__schema__LayoutRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__beacon_2arrow_2ipc__schema__LayoutRef { words: &w[0..2] }
+        vesper__beacon_2arrow_2ipc__schema__LayoutRef { words: &w[0..3] }
     }
     pub fn payload(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[2..])
+        <bool as Abi>::get(&w[3..])
     }
     pub fn row_limit(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[3..])
+        <u64 as Abi>::get(&w[4..])
     }
     pub fn remaining(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[4..])
+        <u64 as Abi>::get(&w[5..])
     }
     pub fn started(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[5..])
+        <bool as Abi>::get(&w[6..])
     }
     pub fn ended(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[6..])
+        <bool as Abi>::get(&w[7..])
     }
     pub fn failed(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[7..])
+        <bool as Abi>::get(&w[8..])
     }
-    pub fn kind(&self) -> u64 {
-        let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[8..])
-    }
-    pub fn rows(&self) -> u64 {
+    pub fn fault(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[9..])
     }
-    pub fn dict_id(&self) -> u64 {
+    pub fn kind(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[10..])
     }
+    pub fn rows(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[11..])
+    }
+    pub fn dict_id(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[12..])
+    }
     pub fn delta(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[11..])
+        <bool as Abi>::get(&w[13..])
     }
     pub fn compressed(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[12..])
+        <bool as Abi>::get(&w[14..])
     }
     pub fn nodes(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[13]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[15]) }
     }
     pub fn ranges(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[14]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[16]) }
     }
     pub fn values(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[15]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[17]) }
     }
     pub fn wire(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[16]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[18]) }
     }
 }
 
 /// Owned handle of a Vesper `Writer` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_beacon_ipc_Writer_drop`.
 pub struct Writer {
-    words: [u64; 29],
+    words: [u64; 31],
 }
 
 impl Writer {
     /// # Safety
     /// `words` must hold a `Writer` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 29];
-        owned.copy_from_slice(&words[..29]);
+        let mut owned = [0u64; 31];
+        owned.copy_from_slice(&words[..31]);
         Self { words: owned }
     }
 
@@ -503,19 +555,19 @@ impl<'a> WriterRef<'a> {
     }
     pub fn stream(&self) -> StreamRef<'a> {
         let w: &'a [u64] = self.words;
-        StreamRef { words: &w[6..23] }
+        StreamRef { words: &w[6..25] }
     }
     pub fn dictionaries(&self) -> vesper__beacon_2arrow_2ipc__columns__DictionariesRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__beacon_2arrow_2ipc__columns__DictionariesRef { words: &w[23..27] }
+        vesper__beacon_2arrow_2ipc__columns__DictionariesRef { words: &w[25..29] }
     }
     pub fn row_indices(&self) -> vesper_port_abi::SeqRef<'a, u32> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[27]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
     }
     pub fn wire(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[28]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
     }
 }
 
@@ -587,15 +639,15 @@ impl<'a> vesper__beacon_2arrow_2ipc__columns__DictionariesRef<'a> {
 /// Owned handle of a Vesper `vesper__beacon_2arrow_2ipc__schema__Layout` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_beacon_ipc_vesper__beacon_2arrow_2ipc__schema__Layout_drop`.
 pub struct vesper__beacon_2arrow_2ipc__schema__Layout {
-    words: [u64; 2],
+    words: [u64; 3],
 }
 
 impl vesper__beacon_2arrow_2ipc__schema__Layout {
     /// # Safety
     /// `words` must hold a `vesper__beacon_2arrow_2ipc__schema__Layout` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 2];
-        owned.copy_from_slice(&words[..2]);
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
         Self { words: owned }
     }
 
@@ -639,6 +691,75 @@ impl<'a> vesper__beacon_2arrow_2ipc__schema__LayoutRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[1..])
     }
+    pub fn names(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+}
+
+/// Owned handle of a Vesper `vesper__beacon_2arrow_2ipc__table__ColumnTable` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_beacon_ipc_vesper__beacon_2arrow_2ipc__table__ColumnTable_drop`.
+pub struct vesper__beacon_2arrow_2ipc__table__ColumnTable {
+    words: [u64; 4],
+}
+
+impl vesper__beacon_2arrow_2ipc__table__ColumnTable {
+    /// # Safety
+    /// `words` must hold a `vesper__beacon_2arrow_2ipc__table__ColumnTable` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 4];
+        owned.copy_from_slice(&words[..4]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__beacon_2arrow_2ipc__table__ColumnTableRef<'_> {
+        vesper__beacon_2arrow_2ipc__table__ColumnTableRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__beacon_2arrow_2ipc__table__ColumnTable {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_beacon_ipc_vesper__beacon_2arrow_2ipc__table__ColumnTable_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__beacon_2arrow_2ipc__table__ColumnTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__beacon_2arrow_2ipc__table__ColumnTable { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__beacon_2arrow_2ipc__table__ColumnTable {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__beacon_2arrow_2ipc__table__ColumnTable {}
+
+/// A borrowed view of a Vesper `vesper__beacon_2arrow_2ipc__table__ColumnTable` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__beacon_2arrow_2ipc__table__ColumnTableRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__beacon_2arrow_2ipc__table__ColumnTableRef<'a> {
+    pub fn rows(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn fields(&self) -> vesper_port_abi::SeqRef<'a, vesper__beacon_2arrow_2ipc__table__Field> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn slots(&self) -> vesper_port_abi::SeqRef<'a, vesper__beacon_2arrow_2ipc__table__Slot> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
 }
 
 const _: () = assert!(<ReceiveLimits as Abi>::WORDS == 7);
@@ -646,7 +767,9 @@ const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__beacon_2arrow_2ipc__columns__Entry as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__beacon_2arrow_2ipc__flat__Range as Abi>::WORDS == 2);
-const _: () = assert!(<vesper__beacon_2arrow_2ipc__schema__Column as Abi>::WORDS == 10);
+const _: () = assert!(<vesper__beacon_2arrow_2ipc__schema__Column as Abi>::WORDS == 17);
+const _: () = assert!(<vesper__beacon_2arrow_2ipc__table__Field as Abi>::WORDS == 15);
+const _: () = assert!(<vesper__beacon_2arrow_2ipc__table__Slot as Abi>::WORDS == 2);
 
 unsafe extern "C" {
     fn vesper_beacon_ipc_seq_new(capacity: i64, stride: i64) -> i64;
@@ -660,16 +783,22 @@ unsafe extern "C" {
     fn vesper_beacon_ipc_Writer_drop(value: *mut u64) -> i64;
     fn vesper_beacon_ipc_vesper__beacon_2arrow_2ipc__columns__Dictionaries_drop(value: *mut u64) -> i64;
     fn vesper_beacon_ipc_vesper__beacon_2arrow_2ipc__schema__Layout_drop(value: *mut u64) -> i64;
+    fn vesper_beacon_ipc_vesper__beacon_2arrow_2ipc__table__ColumnTable_drop(value: *mut u64) -> i64;
     fn vesper_beacon_ipc_attribute_parents(width: i64, plain: i64, lengths: *mut u64, cells: *mut u64, parents: *mut u64) -> i64;
     fn vesper_beacon_ipc_bitmap(rows: i64) -> i64;
     fn vesper_beacon_ipc_child_parents(payload: i64, plain: i64, encode: i64, lengths: *mut u64, cells: *mut u64, parents: *mut u64) -> i64;
     fn vesper_beacon_ipc_parent_groups(parents: *mut u64, weights: *mut u64, claims: *mut u64, budget: *mut u64, rows: *mut u64, ranges: *mut u64) -> i64;
+    fn vesper_beacon_ipc_reader_begin(reader: *mut u64, rows: i64, decompressed: i64) -> i64;
     fn vesper_beacon_ipc_reader_bounded(result: *mut u64, limit: i64) -> i64;
     fn vesper_beacon_ipc_reader_cell(reader: *mut u64, index: i64, row: i64, dest: *mut u64) -> i64;
     fn vesper_beacon_ipc_reader_columns(reader: *mut u64, lengths: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_beacon_ipc_reader_fault(reader: *mut u64) -> i64;
+    fn vesper_beacon_ipc_reader_holds_record(reader: *mut u64) -> i64;
     fn vesper_beacon_ipc_reader_new(result: *mut u64) -> i64;
     fn vesper_beacon_ipc_reader_next(reader: *mut u64, input: *mut u64) -> i64;
     fn vesper_beacon_ipc_reader_payload(reader: *mut u64, input: *mut u64, max_rows: i64, max_decompressed: i64, max_stream: i64, lengths: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_beacon_ipc_reader_remaining(reader: *mut u64) -> i64;
+    fn vesper_beacon_ipc_reader_table(reader: *mut u64, table: *mut u64) -> i64;
     fn vesper_beacon_ipc_receiver_batch(receiver: *mut u64, limits: *mut u64, kinds: *mut u64, names: *mut u64, name_sizes: *mut u64, records: *mut u64, record_sizes: *mut u64, signal: *mut u64, ends: *mut u64, lengths: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_beacon_ipc_receiver_new(result: *mut u64) -> i64;
     fn vesper_beacon_ipc_related_rows(width: i64, plain: i64, lengths: *mut u64, cells: *mut u64, parents: *mut u64, weights: *mut u64, budget: *mut u64, rows: *mut u64, ranges: *mut u64) -> i64;
@@ -681,6 +810,10 @@ unsafe extern "C" {
     fn vesper_beacon_ipc_writer_new(result: *mut u64, payload: i64, plain: i64, compressed: i64, cap: i64) -> i64;
     fn vesper_beacon_ipc_writer_rows(w: *mut u64, rows: i64, lengths: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_beacon_ipc_DICTIONARY() -> i64;
+    fn vesper_beacon_ipc_FAULT_DECOMPRESSED() -> i64;
+    fn vesper_beacon_ipc_FAULT_INVALID() -> i64;
+    fn vesper_beacon_ipc_FAULT_ROW_LIMIT() -> i64;
+    fn vesper_beacon_ipc_FAULT_TRUNCATED() -> i64;
     fn vesper_beacon_ipc_MAX_BODY() -> i64;
     fn vesper_beacon_ipc_MAX_ROWS() -> i64;
     fn vesper_beacon_ipc_RECORD() -> i64;
@@ -737,9 +870,18 @@ pub fn parent_groups(parents: &[u32], weights: &[u64], claims: &[u32], budget: &
     raw as u64
 }
 
+/// Calls `reader_begin` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_begin`).
+pub fn reader_begin(reader: &mut Reader, rows: u64, decompressed: u64) -> bool {
+    // SAFETY: `vesper_beacon_ipc_reader_begin` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_reader_begin(reader.words.as_mut_ptr(), rows as i64, decompressed as i64) };
+    raw != 0
+}
+
 /// Calls `reader_bounded` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_bounded`).
 pub fn reader_bounded(limit: u64) -> Reader {
-    let mut result = [0u64; 21];
+    let mut result = [0u64; 23];
     // SAFETY: `vesper_beacon_ipc_reader_bounded` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
@@ -767,9 +909,29 @@ pub fn reader_columns(reader: &Reader, lengths: &mut Vec<i64>, bytes: &mut Vec<u
     raw != 0
 }
 
+/// Calls `reader_fault` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_fault`).
+pub fn reader_fault(reader: &Reader) -> u64 {
+    let mut arg_reader = reader.words;
+    // SAFETY: `vesper_beacon_ipc_reader_fault` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_reader_fault(arg_reader.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `reader_holds_record` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_holds_record`).
+pub fn reader_holds_record(reader: &Reader) -> bool {
+    let mut arg_reader = reader.words;
+    // SAFETY: `vesper_beacon_ipc_reader_holds_record` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_reader_holds_record(arg_reader.as_mut_ptr()) };
+    raw != 0
+}
+
 /// Calls `reader_new` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_new`).
 pub fn reader_new() -> Reader {
-    let mut result = [0u64; 21];
+    let mut result = [0u64; 23];
     // SAFETY: `vesper_beacon_ipc_reader_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
@@ -792,6 +954,26 @@ pub fn reader_payload(reader: &mut Reader, input: &[u8], max_rows: u64, max_deco
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(input, |view_input| vesper_port_abi::with_seq_mut(RUNTIME, lengths, |seq_lengths| vesper_port_abi::with_seq_mut(RUNTIME, bytes, |seq_bytes| unsafe { vesper_beacon_ipc_reader_payload(reader.words.as_mut_ptr(), view_input, max_rows as i64, max_decompressed as i64, max_stream as i64, seq_lengths, seq_bytes) })));
+    raw != 0
+}
+
+/// Calls `reader_remaining` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_remaining`).
+pub fn reader_remaining(reader: &Reader) -> u64 {
+    let mut arg_reader = reader.words;
+    // SAFETY: `vesper_beacon_ipc_reader_remaining` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_reader_remaining(arg_reader.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `reader_table` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_reader_table`).
+pub fn reader_table(reader: &Reader, table: &mut vesper__beacon_2arrow_2ipc__table__ColumnTable) -> bool {
+    let mut arg_reader = reader.words;
+    // SAFETY: `vesper_beacon_ipc_reader_table` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_reader_table(arg_reader.as_mut_ptr(), table.words.as_mut_ptr()) };
     raw != 0
 }
 
@@ -842,7 +1024,7 @@ pub fn stream_encode(s: &mut Stream, kind: u64, rows: u64, dict_id: u64, delta: 
 
 /// Calls `stream_new` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_stream_new`).
 pub fn stream_new() -> Stream {
-    let mut result = [0u64; 17];
+    let mut result = [0u64; 19];
     // SAFETY: `vesper_beacon_ipc_stream_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
@@ -879,7 +1061,7 @@ pub fn writer_batch(w: &mut Writer, rows: u64, lengths: &[i64], bytes: &[u8]) ->
 
 /// Calls `writer_new` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_writer_new`).
 pub fn writer_new(payload: u64, plain: bool, compressed: bool, cap: u64) -> Writer {
-    let mut result = [0u64; 29];
+    let mut result = [0u64; 31];
     // SAFETY: `vesper_beacon_ipc_writer_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
@@ -902,6 +1084,42 @@ pub fn DICTIONARY() -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_beacon_ipc_DICTIONARY() };
+    raw as u64
+}
+
+/// Calls `FAULT_DECOMPRESSED` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_FAULT_DECOMPRESSED`).
+pub fn FAULT_DECOMPRESSED() -> u64 {
+    // SAFETY: `vesper_beacon_ipc_FAULT_DECOMPRESSED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_FAULT_DECOMPRESSED() };
+    raw as u64
+}
+
+/// Calls `FAULT_INVALID` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_FAULT_INVALID`).
+pub fn FAULT_INVALID() -> u64 {
+    // SAFETY: `vesper_beacon_ipc_FAULT_INVALID` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_FAULT_INVALID() };
+    raw as u64
+}
+
+/// Calls `FAULT_ROW_LIMIT` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_FAULT_ROW_LIMIT`).
+pub fn FAULT_ROW_LIMIT() -> u64 {
+    // SAFETY: `vesper_beacon_ipc_FAULT_ROW_LIMIT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_FAULT_ROW_LIMIT() };
+    raw as u64
+}
+
+/// Calls `FAULT_TRUNCATED` of the Vesper library `beacon_ipc` (`vesper_beacon_ipc_FAULT_TRUNCATED`).
+pub fn FAULT_TRUNCATED() -> u64 {
+    // SAFETY: `vesper_beacon_ipc_FAULT_TRUNCATED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_beacon_ipc_FAULT_TRUNCATED() };
     raw as u64
 }
 
@@ -933,6 +1151,11 @@ pub fn RECORD() -> u64 {
 }
 
 impl Reader {
+    /// `reader_begin` (`vesper_beacon_ipc_reader_begin`).
+    pub fn begin(&mut self, rows: u64, decompressed: u64) -> bool {
+        reader_begin(self, rows, decompressed)
+    }
+
     /// `reader_bounded` (`vesper_beacon_ipc_reader_bounded`).
     pub fn bounded(limit: u64) -> Reader {
         reader_bounded(limit)
@@ -948,6 +1171,16 @@ impl Reader {
         reader_columns(self, lengths, bytes)
     }
 
+    /// `reader_fault` (`vesper_beacon_ipc_reader_fault`).
+    pub fn fault(&self) -> u64 {
+        reader_fault(self)
+    }
+
+    /// `reader_holds_record` (`vesper_beacon_ipc_reader_holds_record`).
+    pub fn holds_record(&self) -> bool {
+        reader_holds_record(self)
+    }
+
     /// `reader_new` (`vesper_beacon_ipc_reader_new`).
     pub fn new() -> Reader {
         reader_new()
@@ -961,6 +1194,16 @@ impl Reader {
     /// `reader_payload` (`vesper_beacon_ipc_reader_payload`).
     pub fn payload(&mut self, input: &[u8], max_rows: u64, max_decompressed: u64, max_stream: u64, lengths: &mut Vec<i64>, bytes: &mut Vec<u8>) -> bool {
         reader_payload(self, input, max_rows, max_decompressed, max_stream, lengths, bytes)
+    }
+
+    /// `reader_remaining` (`vesper_beacon_ipc_reader_remaining`).
+    pub fn remaining(&self) -> u64 {
+        reader_remaining(self)
+    }
+
+    /// `reader_table` (`vesper_beacon_ipc_reader_table`).
+    pub fn table(&self, table: &mut vesper__beacon_2arrow_2ipc__table__ColumnTable) -> bool {
+        reader_table(self, table)
     }
 }
 

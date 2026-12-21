@@ -29,6 +29,7 @@ const MAX_DEPTH: u64 = 4;
 const MAX_FIXED: u64 = 64;
 const MAX_ENTRIES: u64 = 256;
 const MAX_NAMES: u64 = 1048576;
+const ENCODING_KEY: Str = "encoding";
 pub const BITS: u64 = 8;
 pub const NANOS: u64 = 3;
 pub const MILLIS: u64 = 1;
@@ -59,15 +60,23 @@ pub copy struct Column {
     signed: bool,
     loaded: bool,
     cardinality: u64,
+    name_start: u64,
+    name_len: u64,
+    unit: u64,
+    value_signed: bool,
+    has_encoding: bool,
+    encoding_start: u64,
+    encoding_len: u64,
 }
 
 pub struct Layout {
     cols: ChunkSeq[Column],
     remaining: u64,
+    names: ChunkSeq[u8],
 }
 
 pub fn empty() -> Layout {
-    Layout { cols: ChunkSeq::new[Column](), remaining: MAX_NAMES }
+    Layout { cols: ChunkSeq::new[Column](), remaining: MAX_NAMES, names: ChunkSeq::new[u8]() }
 }
 
 fn string(in b: Slice[u8], t: u64, slot: u64, inout fb: Fb, inout l.{remaining}: Layout) -> u64
@@ -101,13 +110,43 @@ fn metadata(in b: Slice[u8], t: u64, slot: u64, inout fb: Fb, inout l.{remaining
     fb.create_offsets(in offsets)
 }
 
+// Keep the field's name and the value of its `encoding` metadata for
+// readers that select columns by name. The last entry wins, as in a map.
+fn describe(
+    in b: Slice[u8],
+    t: u64,
+    inout col.{encoding_len, encoding_start, has_encoding, name_len, name_start}: Column,
+    inout l.{names}: Layout,
+) eff [Fail[Error]] {
+    let name = text_range(in b, t, FIRST);
+    col.name_start = l.names.len();
+    col.name_len = name.len;
+    l.names.extend(in b[name.start..name.start +% name.len]);
+    let entries = vector(in b, t, SEVENTH, WORD);
+    for i in 0..entries.len {
+        let item = follow(in b, entries.start +% i *% WORD);
+        let k = text_range(in b, item, FIRST);
+        if b[k.start..k.start +% k.len].eq(in ENCODING_KEY.as_bytes()) {
+            let v = text_range(in b, item, SECOND);
+            col.has_encoding = true;
+            col.encoding_start = l.names.len();
+            col.encoding_len = v.len;
+            l.names.extend(in b[v.start..v.start +% v.len]);
+        }
+    }
+}
+
+// A flatbuffers bool: any nonzero byte is true, as Arrow reads it.
+fn flag(byte: u64) -> u64 {
+    if byte == 0 { 0 } else { 1 }
+}
+
 fn integer(in b: Slice[u8], t: u64, inout fb: Fb) -> (u64, u64, bool) eff [Fail[Error]] {
     check(t != 0);
     let bits = scalar(in b, t, FIRST, WORD, 0);
-    let sign = scalar(in b, t, SECOND, BYTE, 0);
+    let sign = flag(scalar(in b, t, SECOND, BYTE, 0));
     let width = bits / BITS;
     check(bits % BITS == 0 && (width == BYTE || width == SHORT || width == WORD || width == LONG));
-    check(sign <= 1);
     (integer_type(inout fb, width, sign), width, sign == 1)
 }
 
@@ -126,13 +165,22 @@ pub fn dictionary_type(inout fb: Fb, id: u64, key: u64, ordered: u64) -> u64 {
     fb.end_table(begin)
 }
 
-fn value(in b: Slice[u8], t: u64, tag: u64, inout fb: Fb, inout l.{remaining}: Layout) -> (u64, u64)
+// The type table, its element width, and the time unit or integer signedness.
+copy struct Value {
+    object: u64,
+    width: u64,
+    unit: u64,
+    signed: bool,
+}
+
+fn value(in b: Slice[u8], t: u64, tag: u64, inout fb: Fb, inout l.{remaining}: Layout) -> Value
     eff [Fail[Error]] {
     check(t != 0);
     if tag == Type::Integer {
-        let (object, width, _sign) = integer(in b, t, inout fb);
-        return (object, width);
+        let (object, width, signed) = integer(in b, t, inout fb);
+        return Value { object, width, unit: 0, signed };
     }
+    let mut unit: u64 = 0;
     let mut zone: u64 = 0;
     if tag == Type::Timestamp {
         if target(in b, t, SECOND) != 0 {
@@ -154,7 +202,7 @@ fn value(in b: Slice[u8], t: u64, tag: u64, inout fb: Fb, inout l.{remaining}: L
         fb.add_scalar(FIRST, width, WORD, 0);
     } else if tag == Type::Timestamp || tag == Type::Duration {
         let default = if tag == Type::Timestamp { 0 } else { MILLIS };
-        let unit = scalar(in b, t, FIRST, SHORT, default);
+        unit = scalar(in b, t, FIRST, SHORT, default);
         check(unit <= NANOS);
         fb.add_scalar(FIRST, unit, SHORT, default);
         if zone != 0 {
@@ -171,7 +219,7 @@ fn value(in b: Slice[u8], t: u64, tag: u64, inout fb: Fb, inout l.{remaining}: L
         );
         let _ = scalar(in b, t, FIRST, BYTE, 0);
     }
-    (fb.end_table(start), width)
+    Value { object: fb.end_table(start), width, unit, signed: false }
 }
 
 pub fn dictionary(in l: Layout, id: u64) -> u64 {
@@ -193,8 +241,7 @@ fn field(in b: Slice[u8], t: u64, depth: u64, inout fb: Fb, inout l: Layout) -> 
     check(depth <= MAX_DEPTH && l.cols.len() < MAX_FIELDS);
     let meta = metadata(in b, t, SEVENTH, inout fb, inout l);
     let name = string(in b, t, FIRST, inout fb, inout l);
-    let nullable = scalar(in b, t, SECOND, BYTE, 0);
-    check(nullable <= 1);
+    let nullable = flag(scalar(in b, t, SECOND, BYTE, 0));
     let tag = scalar(in b, t, THIRD, BYTE, 0);
     let spec = target(in b, t, FOURTH);
     let dict = target(in b, t, FIFTH);
@@ -214,7 +261,15 @@ fn field(in b: Slice[u8], t: u64, depth: u64, inout fb: Fb, inout l: Layout) -> 
         signed: false,
         loaded: false,
         cardinality: 0,
+        name_start: 0,
+        name_len: 0,
+        unit: 0,
+        value_signed: false,
+        has_encoding: false,
+        encoding_start: 0,
+        encoding_len: 0,
     };
+    describe(in b, t, inout col, inout l);
     let index = l.cols.len();
     l.cols.push(col);
     let mut child = ChunkSeq::new[u64]();
@@ -229,8 +284,11 @@ fn field(in b: Slice[u8], t: u64, depth: u64, inout fb: Fb, inout l: Layout) -> 
     if numeric {
         refs = fb.create_offsets(in child);
     }
-    let (object, width) = value(in b, spec, tag, inout fb, inout l);
-    col.width = width;
+    let spec_value = value(in b, spec, tag, inout fb, inout l);
+    let object = spec_value.object;
+    col.width = spec_value.width;
+    col.unit = spec_value.unit;
+    col.value_signed = spec_value.signed;
     if !numeric {
         refs = fb.create_offsets(in child);
     }
@@ -242,7 +300,7 @@ fn field(in b: Slice[u8], t: u64, depth: u64, inout fb: Fb, inout l: Layout) -> 
         col.key_width = key_width;
         col.signed = sign;
         let order = scalar(in b, dict, THIRD, BYTE, 0);
-        check(order <= 1 && scalar(in b, dict, FOURTH, SHORT, 0) == 0);
+        check(scalar(in b, dict, FOURTH, SHORT, 0) == 0);
         descriptor = dictionary_type(inout fb, col.id, int_at, order);
         for previous in 0..index {
             match l.cols.try_get(previous) {
