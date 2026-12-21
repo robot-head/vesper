@@ -42,8 +42,21 @@ const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const LOWER_A: u8 = 97;
 const TEN: u64 = 10;
+const HEX_RADIX: u64 = 16;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const BYTE_BITS: u32 = 8;
+/// `pipe` fills one word: the read end in its low half, the write end above.
+const FD_BITS: u32 = 32;
+/// `setenv` replaces a variable that is set.
+const OVERWRITE: i32 = 1;
+/// The exit status of a session that fails.
+const FAILED_SESSION: i32 = 1;
+/// The `=` before the bytes of a set variable in data/driver.golden.
+const SET_MARK_BYTES: u64 = 1;
 
-/// A script's operation is its code and two arguments.
+/// A script's operation is its code and two arguments, at these words.
+const OP_ARG0: u64 = 1;
+const OP_ARG1: u64 = 2;
 const OP_WORDS: u64 = 3;
 /// A logged resume is its kind and its value.
 const RESUME_WORDS: u64 = 2;
@@ -242,7 +255,7 @@ fn word_bytes(word: u64) -> ChunkSeq[u8] {
     let mut rest = word;
     for _i in 0..WORD_BYTES {
         bytes.push(wrapping_u8(rest & BYTE_MASK));
-        rest = rest >> 8;
+        rest = rest >> BYTE_BITS;
     }
     bytes
 }
@@ -309,7 +322,7 @@ fn sys_unlink(in path: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
 }
 
 fn sys_setenv(in value: ChunkSeq[u8]) -> i32 eff [Ffi[SessionHost]] {
-    match SessionHost::setenv(in DRIVER_VARIABLE.as_bytes(), in value.as_slice(), 1) {
+    match SessionHost::setenv(in DRIVER_VARIABLE.as_bytes(), in value.as_slice(), OVERWRITE) {
         Result::Ok((value, _e)) => value,
         Result::Err(_) => -1,
     }
@@ -401,8 +414,8 @@ fn scripted(ctx: u64, arg: u64) -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
         }
         store_word(ctx +% CTX_PARK_EVIDENCE, identity);
         store_word(ctx +% CTX_PARK_OP, script.ops.try_get(at).unwrap_or(0));
-        store_word(ctx +% CTX_PARK_ARG0, script.ops.try_get(at +% 1).unwrap_or(0));
-        store_word(ctx +% CTX_PARK_ARG1, script.ops.try_get(at +% 2).unwrap_or(0));
+        store_word(ctx +% CTX_PARK_ARG0, script.ops.try_get(at +% OP_ARG0).unwrap_or(0));
+        store_word(ctx +% CTX_PARK_ARG1, script.ops.try_get(at +% OP_ARG1).unwrap_or(0));
         let signal = PulseRun::vesper_fiber_park(ctx);
         if signal == 0 {
             return EXIT_ABI_VIOLATION;
@@ -442,7 +455,7 @@ fn provide(input: u64) eff [Ffi[SessionHost]] {
         ends.push(0);
         let _ = SessionHost::pipe(inout ends.as_slice_mut());
         let pair = ends.try_get(0).unwrap_or(0);
-        let writer = wrapping_i32(wrapping_u32(pair >> 32));
+        let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
         write_to(writer, in INPUT.as_bytes());
         let _ = SessionHost::close(writer);
         put(wrapping_i32(wrapping_u32(pair)), STDIN_FD);
@@ -540,7 +553,7 @@ fn failed_with(in seen: Seen, in message: Slice[u8]) -> bool {
     push_all(inout want, in message);
     want.push(NEWLINE);
     let shown = without_fiber_id(in seen.errors.as_slice());
-    seen.status == 1 && same(in shown.as_slice(), in want.as_slice())
+    seen.status == FAILED_SESSION && same(in shown.as_slice(), in want.as_slice())
 }
 
 fn input_of(id: u64) -> u64 {
@@ -670,7 +683,7 @@ fn check_nonblocking() -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
     let _ = SessionHost::pipe(inout ends.as_slice_mut());
     let pair = ends.try_get(0).unwrap_or(0);
     let reader = wrapping_i32(wrapping_u32(pair));
-    let writer = wrapping_i32(wrapping_u32(pair >> 32));
+    let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
     let _ = SessionHost::fcntl(reader, F_SETFL, O_NONBLOCK);
     let producer = sys_fork();
     if producer == 0 {
@@ -722,8 +735,8 @@ fn unhex(in text: Slice[u8], from: u64) -> ChunkSeq[u8] {
         }
         let high = hex_digit(text.try_get(at).unwrap_or(0));
         let low = hex_digit(text.try_get(at +% 1).unwrap_or(0));
-        bytes.push(wrapping_u8(high *% 16 +% low));
-        at = at +% 2;
+        bytes.push(wrapping_u8(high *% HEX_RADIX +% low));
+        at = at +% HEX_DIGITS_PER_BYTE;
     }
     bytes
 }
@@ -777,7 +790,7 @@ fn check_drivers() -> u64 eff [Ffi[SessionHost], Ffi[PulseRun]] {
     let ring_named = if macos {
         refused_as_not_built(in ring, "io_uring")
     } else {
-        ring.status != 1 || ring.errors.len() != 0
+        ring.status != FAILED_SESSION || ring.errors.len() != 0
     };
     if !ring_named {
         return FAILED_CANONICAL;
@@ -829,7 +842,7 @@ fn check_line(
     inout refusals: u64
 ) -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
     if same(in outcome.as_slice(), in "refused".as_bytes()) {
-        let bytes = unhex(in value.as_slice(), 1);
+        let bytes = unhex(in value.as_slice(), SET_MARK_BYTES);
         set_driver(in bytes);
         let seen = drive();
         let message = unhex(in detail.as_slice(), 0);
@@ -841,7 +854,7 @@ fn check_line(
     if same(in value.as_slice(), in "-".as_bytes()) {
         let _ = sys_unsetenv();
     } else {
-        let bytes = unhex(in value.as_slice(), 1);
+        let bytes = unhex(in value.as_slice(), SET_MARK_BYTES);
         set_driver(in bytes);
     }
     let seen = drive();
