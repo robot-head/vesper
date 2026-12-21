@@ -1,12 +1,12 @@
 // @export abi 3
 //
-// @vesper/chrono-perf for Linux aarch64.
-// The Vesper side of vesper-chrono's `perf_event_open` capture
-// (src/capture.rs, Linux): the system call, the two mmaps, the ring header
-// and the AUX and data ring drains, through direct C library imports (no
-// Rust shim). The Rust crate spawns and reaps the child. Vesper polls
-// for ring data or exit. Errors come back as `-errno` in an i64. Addresses and
-// descriptors are plain integers the caller owns.
+// @vesper/chrono-perf for Linux: the syscall number and ring barrier of each
+// architecture are in perf-linux-@ARCH@.vsys.
+// The `perf_event_open` capture of `@vesper/chrono-capture`: the system call,
+// the two mmaps, the ring header and the AUX and data ring drains, through
+// direct C library imports. The caller spawns and reaps the child; this package
+// polls for ring data or exit. Errors come back as `-errno` in an i64.
+// Addresses and descriptors are plain integers the caller owns.
 
 // `struct perf_event_attr`: its size (PERF_ATTR_SIZE_VER5) and the flag bits
 // the capture sets (`disabled`, `exclude_kernel`, `exclude_hv`,
@@ -246,31 +246,11 @@ pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[ChronoPerfSys
 
 pub copy enum CaptureResult {
     Complete(bool),
-    ReleaseError(i64),
     WaitError(i64),
     DrainError(i64),
 }
 
-const RELEASE_NEWLINE: u8 = 10;
-const EIO: u32 = 5;
 const EOVERFLOW: u32 = 75;
-
-fn release_child(fd: i32) -> i64 eff [Ffi[ChronoPerfSys]] {
-    let mut line: ChunkSeq[u8] = ChunkSeq::new();
-    line.push(RELEASE_NEWLINE);
-    loop {
-        let (n, code) = ChronoPerfSys::write(fd, in line.as_slice());
-        if n == 1 {
-            return 0;
-        }
-        if n == 0 {
-            return neg_errno(EIO);
-        }
-        if code != EINTR {
-            return neg_errno(code);
-        }
-    }
-}
 
 // A loss record can arrive in a snapshot with no AUX bytes. Retain that
 // flag across subsequent drains, including the snapshot after disable.
@@ -299,23 +279,13 @@ fn collect_rings(stage: Capture, pid: u32, inout bytes: ChunkSeq[u8]) -> Capture
     }
 }
 
-// Takes ownership of the release pipe, mappings and event descriptor.
-// Closing stdin after the newline lets an exec'd program read EOF. The
-// caller still owns the child and must reap or terminate it on return.
-pub fn perf_collect(
-    stage: Capture,
-    pid: u32,
-    release_fd: i32,
-    inout bytes: ChunkSeq[u8],
-) -> CaptureResult eff [Ffi[ChronoPerfSys]] {
+// Takes ownership of the mappings and event descriptor, and drains the rings
+// into `bytes` until the child has exited. The caller releases the child into
+// its program first, and still owns it: it must reap or terminate it.
+pub fn perf_drain_child(stage: Capture, pid: u32, inout bytes: ChunkSeq[u8]) -> CaptureResult
+    eff [Ffi[ChronoPerfSys]] {
     bytes.truncate(0);
-    let code = release_child(release_fd);
-    let _ = ChronoPerfSys::close(release_fd);
-    let result = if code == 0 {
-        collect_rings(stage, pid, inout bytes)
-    } else {
-        CaptureResult::ReleaseError(code)
-    };
+    let result = collect_rings(stage, pid, inout bytes);
     perf_end(stage);
     result
 }
