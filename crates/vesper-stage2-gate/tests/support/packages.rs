@@ -1183,7 +1183,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-kinetic",
-        "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic (the Rust crate retired)",
+        "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
     ),
     (
         "vesper-resonance",
