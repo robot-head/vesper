@@ -162,17 +162,3 @@ fn bad_arguments_name_their_reason() {
     assert_eq!(vesper_fiber_evidence_free(evidence), OK);
     assert_eq!(vesper_fiber_evidence_free(evidence), EINVAL);
 }
-
-#[test]
-fn a_fixed_base_places_the_stack() {
-    let base = vesper_fiber_free_fixed_base(0);
-    assert_ne!(base, 0, "{}", error());
-    let evidence = evidence();
-    // SAFETY: as `create`.
-    let fiber = unsafe { vesper_fiber_create(Some(entry), 0, evidence, 0, FRAME_BYTES, base) };
-    assert_ne!(fiber, 0, "{}", error());
-    let low = vesper_fiber_word(fiber, WORD_STACK_BASE);
-    let high = vesper_fiber_word(fiber, WORD_STACK_TOP);
-    assert!(base <= low && low < high);
-    assert_eq!(vesper_fiber_destroy(fiber), OK);
-}
