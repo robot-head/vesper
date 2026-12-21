@@ -21,7 +21,7 @@ use @vesper/ebpf-host::program::{Program, map_def, map_error, prog_array_def, ri
 use @vesper/ebpf-host::ring::{RingBufReader, ringbuf_reader};
 use @vesper/ebpf::insn::{AluOp, JmpOp, Operand, Size};
 use @vesper/ebpf::program::{MapKind, ProgramType};
-use @vesper/ebpf::text::{put, put_u64};
+use @vesper/ebpf::text::{put, put_u64, same};
 use self::support::{hex, matches};
 
 const R0: u8 = 0;
@@ -62,6 +62,39 @@ fn update_hash(inout a: Asm, h: u64, key: i32) eff [Fail[AsmError]] {
     a.mov64(R4, imm(0));
     a.call(2);
 }
+
+// Stores hash keys out of order; 256 is first byte-wise (its low byte is zero).
+fn keys_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let h_def = map_def("k", MapKind::Hash, 4, 8, 16);
+    let h = a.map(in h_def);
+    a.st(Size::DW, R10, -16, 1);
+    update_hash(inout a, h, 5);
+    update_hash(inout a, h, 9);
+    update_hash(inout a, h, 1);
+    update_hash(inout a, h, 256);
+    update_hash(inout a, h, 7);
+    update_hash(inout a, h, 2);
+    update_hash(inout a, h, 3);
+    a.mov64(R0, imm(2));
+    a.exit();
+    a.finish("keys", ProgramType::Xdp)
+}
+
+// `map_keys` lists a map's keys in byte order.
+fn keys_are_sorted() -> bool eff [Fail[AsmError]] {
+    let p = keys_program();
+    let mut env = env_new(in p, PT_REGS_SIZE);
+    let packet = counting(PACKET_BYTES, 1);
+    let ran = match env.run_xdp(in p, in packet.as_slice()) {
+        Result::Ok(r) => true,
+        Result::Err(e) => false,
+    };
+    let keys = keys_of(in env, 0);
+    ran && same(in keys.as_slice(), in SORTED_KEYS.as_bytes())
+}
+
+const SORTED_KEYS: Str = "00010000,01000000,02000000,03000000,05000000,07000000,09000000";
 
 fn state_program() -> Program eff [Fail[AsmError]] {
     let mut a = asm_new();
@@ -495,6 +528,7 @@ fn state_checks() -> bool eff [Fail[AsmError]] {
     ok = ran("e.clone", copy.run_xdp(in p, in packet.as_slice())) && ok;
     ok = number_is("e.prandom", env.prandom_state) && ok;
     ok = oversized_maps_refused() && ok;
+    ok = keys_are_sorted() && ok;
     ok = map_checks(in env) && ok;
     ring_checks(in env) && ok
 }
