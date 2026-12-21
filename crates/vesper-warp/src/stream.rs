@@ -35,7 +35,6 @@
 use vesper_port_abi::Word;
 
 use crate::frame::{self, Frame};
-use crate::header::MAX_CID_LEN;
 use crate::port_streams as ps;
 use crate::ported::binding::repr;
 use crate::ported::stream as imp;
@@ -220,32 +219,10 @@ pub struct SendStream {
     fin_pending: bool,
     fin_acked: bool,
     reset: Option<(u64, u64)>,
-    reset_pending: bool,
     reset_acked: bool,
-    /// The limit a STREAM_DATA_BLOCKED was last queued for.
-    blocked_at: Option<u64>,
-    blocked_pending: bool,
-    /// The application wrote less than it offered; tell it when there is room.
-    want_writable: bool,
 }
 
 impl SendStream {
-    fn new(buf: SendBuf, max_data: u64) -> Self {
-        Self {
-            buf,
-            max_data,
-            fin: None,
-            fin_sent: false,
-            fin_pending: false,
-            fin_acked: false,
-            reset: None,
-            reset_pending: false,
-            reset_acked: false,
-            blocked_at: None,
-            blocked_pending: false,
-            want_writable: false,
-        }
-    }
     /// The FIN and reset flags the Vesper state machine reads.
     fn flags(&self) -> repr::SendFlags {
         repr::SendFlags {
@@ -268,30 +245,6 @@ impl SendStream {
     pub const fn max_data(&self) -> u64 {
         self.max_data
     }
-    fn done(&self) -> bool {
-        matches!(self.state(), SendState::DataRecvd | SendState::ResetRecvd)
-    }
-    /// New bytes sendable under the stream credit.
-    fn credit(&self) -> u64 {
-        imp::send_credit(self.max_data, &self.buf)
-    }
-    fn fin_due(&self) -> bool {
-        imp::send_fin_due(&self.flags(), &self.buf)
-    }
-    fn has_data(&self, conn_credit: u64) -> bool {
-        self.reset.is_none()
-            && (self.buf.has_lost() || self.fin_due() || (self.credit() > 0 && conn_credit > 0))
-    }
-    fn reset_now(&mut self, error_code: u64) {
-        if self.reset.is_some() || self.state() == SendState::DataRecvd {
-            return;
-        }
-        self.reset = Some((error_code, self.buf.sent_offset()));
-        self.reset_pending = true;
-        self.blocked_pending = false;
-        self.fin_pending = false;
-        self.buf.discard();
-    }
 }
 
 /// The receiving part of a stream.
@@ -301,32 +254,12 @@ pub struct RecvStream {
     final_size: Option<u64>,
     /// The MAX_STREAM_DATA we advertised.
     max_data: u64,
-    max_data_pending: bool,
     reset: Option<(u64, u64)>,
     reset_read: bool,
-    stop: Option<u64>,
-    stop_pending: bool,
     all_read: bool,
-    /// A Readable event is outstanding.
-    readable_signalled: bool,
 }
 
 impl RecvStream {
-    fn new(buf: RecvBuf) -> Self {
-        let max_data = buf.capacity() as u64;
-        Self {
-            buf,
-            final_size: None,
-            max_data,
-            max_data_pending: false,
-            reset: None,
-            reset_read: false,
-            stop: None,
-            stop_pending: false,
-            all_read: false,
-            readable_signalled: false,
-        }
-    }
     /// The final size and reset flags the Vesper state machine and checks
     /// read.
     fn flags(&self) -> repr::RecvFlags {
@@ -351,64 +284,6 @@ impl RecvStream {
     pub const fn final_size(&self) -> Option<u64> {
         self.final_size
     }
-    fn done(&self) -> bool {
-        matches!(self.state(), RecvState::DataRead | RecvState::ResetRead)
-    }
-    /// Highest offset counted against flow control.
-    fn highest(&self) -> u64 {
-        match self.reset {
-            Some((_, f)) => f,
-            None => self.buf.highest(),
-        }
-    }
-
-    /// A STREAM frame; returns the increase of the highest received offset
-    /// (connection flow control counts it).
-    fn on_data(&mut self, off: u64, data: &[u8], fin: bool) -> Result<u64, TransportErrorCode> {
-        let before = self.highest();
-        let end = imp::recv_check_data(
-            off,
-            data.len() as u64,
-            fin,
-            &self.flags(),
-            before,
-            self.max_data,
-        )?;
-        if self.reset.is_some() {
-            return Ok(0);
-        }
-        if fin {
-            self.final_size = Some(end);
-        }
-        // max_data <= read + capacity, so the window always holds the data.
-        self.buf
-            .insert(off, data)
-            .map_err(|_| TransportErrorCode::FlowControlError)?;
-        Ok(self.highest() - before)
-    }
-
-    /// RESET_STREAM; returns (increase of the highest offset, unread bytes
-    /// released to connection flow control).
-    fn on_reset(
-        &mut self,
-        error_code: u64,
-        final_size: u64,
-    ) -> Result<(u64, u64), TransportErrorCode> {
-        let before = self.highest();
-        imp::recv_check_reset(final_size, &self.flags(), before, self.max_data)?;
-        // Already have everything (or reset): RFC 9000 §3.2 allows ignoring it.
-        if self.reset.is_some()
-            || matches!(self.state(), RecvState::DataRecvd | RecvState::DataRead)
-        {
-            return Ok((0, 0));
-        }
-        self.final_size = Some(final_size);
-        self.reset = Some((error_code, final_size));
-        self.max_data_pending = false;
-        self.stop_pending = false;
-        let released = final_size - self.buf.read_offset();
-        Ok((final_size - before, released))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -423,12 +298,6 @@ pub struct CryptoStream {
 }
 
 impl CryptoStream {
-    fn new(capacity: usize) -> Self {
-        Self {
-            send: SendBuf::new(capacity),
-            recv: RecvBuf::new(capacity),
-        }
-    }
     /// Queues handshake bytes; returns how many fit.
     pub fn write(&mut self, data: &[u8]) -> usize {
         self.send.write(data)
@@ -502,9 +371,6 @@ pub struct Priority {
 }
 
 impl Priority {
-    /// RFC 9218 §4: `u=3`, not incremental.
-    /// Largest RFC 9218 urgency (least urgent).
-    pub(crate) const MAX_URGENCY: u8 = 7;
     /// RFC 9218 §4 default urgency.
     const DEFAULT_URGENCY: u8 = 3;
 
@@ -524,23 +390,6 @@ impl Default for Priority {
 pub const MAX_NEW_TOKEN_LEN: usize = 128;
 /// NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames queued at once.
 pub const MAX_CID_FRAMES: usize = 8;
-
-#[derive(Debug, Clone, Copy)]
-struct NewCidFrame {
-    seq: u64,
-    retire_prior_to: u64,
-    cid: [u8; MAX_CID_LEN],
-    len: u8,
-    token: [u8; frame::RESET_TOKEN_LEN],
-    pending: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TokenFrame {
-    bytes: [u8; MAX_NEW_TOKEN_LEN],
-    len: u8,
-    pending: bool,
-}
 
 /// A retransmittable frame recorded against the packet that carried it
 /// (§13.3). Values that must be sent *current* are not stored.
@@ -686,26 +535,8 @@ pub struct StreamStats {
     pub events_dropped: u64,
 }
 
-struct Stream {
-    id: u64,
-    send: Option<SendStream>,
-    recv: Option<RecvStream>,
-    priority: Priority,
-}
-
-/// Per-kind arrays: bidirectional, then unidirectional streams.
-const BIDI: usize = 0;
-const UNI: usize = 1;
+/// Bidirectional and unidirectional stream kinds.
 const STREAM_KINDS: usize = 2;
-/// Both endpoints open streams up to the per-kind limits.
-const INITIATORS: usize = 2;
-/// Credit is re-advertised once `1 / CREDIT_UPDATE_DIVISOR` of a window
-/// was consumed.
-const CREDIT_UPDATE_DIVISOR: u64 = 2;
-/// Frame room below which a packet takes no more stream data.
-const MIN_STREAM_FRAME_ROOM: usize = 8;
-/// Streams the refusal bitmap of one packet build tracks.
-const REFUSED_BITS: usize = u64::BITS as usize;
 
 /// One connection's streams. See the module docs.
 pub struct StreamSet {
