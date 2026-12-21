@@ -18,13 +18,10 @@ use vesper_loom_sandbox::{ResourceLimits, SandboxError, compiler::CompilerGuest}
 #[cfg(feature = "vesper-wgsl")]
 pub use wgsl::{Compilation, wgsl_compile_entry, wgsl_positive_viewport};
 
-#[cfg(any(test, not(vesper_port)))]
-const MAX_SOURCE: usize = 1 << 20;
+pub(crate) const MAX_SOURCE: usize = 1 << 20;
 const MAX_GUEST: usize = 64 << 20;
-#[cfg(any(test, not(vesper_port)))]
-const MAX_ENTRY: usize = 256;
-#[cfg(any(test, not(vesper_port)))]
-const MAX_ENTRIES: usize = 32;
+pub(crate) const MAX_ENTRY: usize = 256;
+pub(crate) const MAX_ENTRIES: usize = 32;
 const MAX_OUTPUT: usize = 32 << 20;
 const MEMORY: usize = 512 << 20;
 const FUEL: u64 = 10_000_000_000;

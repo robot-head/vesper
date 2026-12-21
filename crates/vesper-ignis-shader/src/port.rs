@@ -35,6 +35,17 @@ const FRAME_OK: u64 = 0;
 const FRAME_EMPTY: u64 = 3;
 
 pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<(), Error> {
+    if source.is_empty() || source.len() > crate::MAX_SOURCE || source.contains('\0') {
+        return Err(Error::Request("invalid shader source size or embedded NUL"));
+    }
+    if !(1..=crate::MAX_ENTRIES).contains(&entries.len()) {
+        return Err(Error::Request("invalid shader entry count"));
+    }
+    for entry in entries {
+        if entry.is_empty() || entry.len() > crate::MAX_ENTRY {
+            return Err(Error::Request("invalid or repeated shader entry"));
+        }
+    }
     let mut packed = Vec::new();
     for entry in entries {
         let len = u32::try_from(entry.len())
@@ -162,15 +173,12 @@ mod differential_tests {
         accepts_reflected_stage_rust, blob_rust, bundle_body_rust, check_spirv_rust,
         matches_reflection_rust,
     };
-    use crate::{WireField, validate_request_rust};
+    use crate::{MAX_ENTRIES, MAX_ENTRY, MAX_SOURCE, WireField, validate_request_rust};
     use serde_json::{Value, json};
     use spirv::{ExecutionModel, Op};
     use std::hint::black_box;
     use std::time::Instant;
 
-    const MAX_SOURCE: usize = 1 << 20;
-    const MAX_ENTRY: usize = 256;
-    const MAX_ENTRIES: usize = 32;
     const VERSION_1_6: u32 = 0x0001_0600;
     const VERSION_1_5: u32 = 0x0001_0500;
     const OPCODE_BITS: u32 = 16;

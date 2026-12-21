@@ -939,6 +939,10 @@ const UNPACK_SLICE_OOB_DIAG_TEXT: u8 = 7;
 const UNPACK_TOO_MUCH_TEXT: u8 = 8;
 #[cfg(vesper_port)]
 const UNPACK_TOO_MANY_SCOPES_TOTAL: u8 = 9;
+#[cfg(vesper_port)]
+const UNPACK_TOKEN_WORDS: usize = 4;
+#[cfg(vesper_port)]
+const UNPACK_DIAG_WORDS: usize = 2;
 
 /// Decodes a packed guest result. All slice bounds and size budgets are
 /// checked before any per-token string or scope vector is allocated, so
@@ -951,14 +955,31 @@ fn unpack(
     use transport::PackedTable as Tbl;
     #[cfg(vesper_port)]
     {
-        let mut token_slices = Vec::with_capacity(p.tokens.len() * 4);
+        if failed && !p.tokens.is_empty() {
+            return Err(TransportViolation::TokensInFailure {
+                count: p.tokens.len(),
+            });
+        }
+        if p.tokens.len() > limits.max_tokens {
+            return Err(TransportViolation::TooManyTokens {
+                count: p.tokens.len(),
+                limit: limits.max_tokens,
+            });
+        }
+        if p.diagnostics.len() > limits.max_diagnostics {
+            return Err(TransportViolation::TooManyDiagnostics {
+                count: p.diagnostics.len(),
+                limit: limits.max_diagnostics,
+            });
+        }
+        let mut token_slices = Vec::with_capacity(p.tokens.len() * UNPACK_TOKEN_WORDS);
         for t in &p.tokens {
             token_slices.push(t.text.offset as u64);
             token_slices.push(t.text.len as u64);
             token_slices.push(t.scopes.offset as u64);
             token_slices.push(t.scopes.len as u64);
         }
-        let mut diag_slices = Vec::with_capacity(p.diagnostics.len() * 2);
+        let mut diag_slices = Vec::with_capacity(p.diagnostics.len() * UNPACK_DIAG_WORDS);
         for d in &p.diagnostics {
             diag_slices.push(d.message.offset as u64);
             diag_slices.push(d.message.len as u64);

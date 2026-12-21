@@ -474,13 +474,18 @@ pub fn gate_report(g: GateOut) -> crate::contract_gate::GateReport {
     }
 }
 
+const VERDICT_CANDIDATE_SLOWER: u64 = 0;
+const VERDICT_CANDIDATE_FASTER: u64 = 1;
+const VERDICT_DOES_NOT_SURVIVE: u64 = 2;
+const VERDICT_INSUFFICIENT_LAYOUTS: u64 = 3;
+
 pub fn survival(s: SurvivalOut, layouts: usize) -> crate::layout::LayoutSurvival {
     use crate::layout::{LayoutSurvival, LayoutVerdict};
     LayoutSurvival {
         verdict: match s.verdict {
-            0 => LayoutVerdict::CandidateSlower,
-            1 => LayoutVerdict::CandidateFaster,
-            2 => LayoutVerdict::DoesNotSurvive,
+            VERDICT_CANDIDATE_SLOWER => LayoutVerdict::CandidateSlower,
+            VERDICT_CANDIDATE_FASTER => LayoutVerdict::CandidateFaster,
+            VERDICT_DOES_NOT_SURVIVE => LayoutVerdict::DoesNotSurvive,
             _ => LayoutVerdict::InsufficientLayouts,
         },
         analysis: analysis(s.analysis),
@@ -491,10 +496,10 @@ pub fn survival(s: SurvivalOut, layouts: usize) -> crate::layout::LayoutSurvival
 pub fn verdict_code(v: crate::layout::LayoutVerdict) -> u64 {
     use crate::layout::LayoutVerdict;
     match v {
-        LayoutVerdict::CandidateSlower => 0,
-        LayoutVerdict::CandidateFaster => 1,
-        LayoutVerdict::DoesNotSurvive => 2,
-        LayoutVerdict::InsufficientLayouts => 3,
+        LayoutVerdict::CandidateSlower => VERDICT_CANDIDATE_SLOWER,
+        LayoutVerdict::CandidateFaster => VERDICT_CANDIDATE_FASTER,
+        LayoutVerdict::DoesNotSurvive => VERDICT_DOES_NOT_SURVIVE,
+        LayoutVerdict::InsufficientLayouts => VERDICT_INSUFFICIENT_LAYOUTS,
     }
 }
 
