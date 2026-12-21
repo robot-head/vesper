@@ -56,6 +56,9 @@ aspect ci check-simd-lean-model                # lean/SimdScanner.lean
 aspect ci test-scalable-vectors                # the runtime under QEMU
 ```
 
+The `SIMD host runtime` workflow builds and runs the replay on macOS and Windows
+with the pinned bootstrap `vesper`, so the loaded scanner's C runs on each.
+
 The object acceptance runs build the emitter with the Stage 2 seed and run its
 objects against scalar references, with guard pages on x86-64 and under QEMU on
 AArch64:
