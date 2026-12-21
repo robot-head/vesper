@@ -16,6 +16,7 @@ use super::wire::{
 };
 use crate::Error;
 use crate::port::binding::{self as port, KwErr};
+use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
 
 #[cfg(any(test, feature = "abba-reference"))]
@@ -47,6 +48,70 @@ fn fail(e: KwErr, what: &str) -> Fail {
         ),
         KwErr::Code { code, .. } => Fail::Code(code as i16, what.to_string()),
     }
+}
+
+/// A channel-library wire error as the codec port names it.
+fn port_error(e: channel::vesper__flux_2wire__KwErr) -> KwErr {
+    use channel::vesper__flux_2wire__KwErr as E;
+    match e {
+        E::InvalidFrame => KwErr::Malformed,
+        E::WireOverflow => KwErr::Overflow,
+        E::WireProtocol(i) => KwErr::Proto(i),
+        E::BrokerCode { code, at, len } => KwErr::Code { code, at, len },
+    }
+}
+
+/// The producer's refusals, by the reasons `@vesper/flux-client` raises.
+const EMPTY_BATCH: u64 = 10;
+const NOT_TRANSACTIONAL: u64 = 11;
+const TRANSACTION_OPEN: u64 = 12;
+const NO_TRANSACTION: u64 = 13;
+const PRODUCE_RESPONSE: u64 = 15;
+
+/// A producer operation's failure; `what` names the request a broker
+/// refused.
+pub(crate) fn producer_fail(
+    e: channel::vesper__flux_2wire__KwErr,
+    body: &[u8],
+    what: &str,
+) -> Fail {
+    use channel::vesper__flux_2wire__KwErr as E;
+    let local = |m| Fail::Local(Error::Kafka(m));
+    match e {
+        E::WireProtocol(EMPTY_BATCH) => local("empty batch"),
+        E::WireProtocol(NOT_TRANSACTIONAL) => local("not a transactional producer"),
+        E::WireProtocol(TRANSACTION_OPEN) => local("transaction already open"),
+        E::WireProtocol(NO_TRANSACTION) => local("no open transaction"),
+        E::WireProtocol(PRODUCE_RESPONSE) => Fail::Proto("produce response"),
+        other => coded(port_error(other), body, |_| what.to_string()),
+    }
+}
+
+/// A Produce reply's failure.
+pub(crate) fn produce_fail(
+    e: channel::vesper__flux_2wire__KwErr,
+    body: &[u8],
+    topic: &str,
+    partition: i32,
+) -> Fail {
+    match e {
+        channel::vesper__flux_2wire__KwErr::BrokerCode { code, at, len } => {
+            coded(KwErr::Code { code, at, len }, body, |m| {
+                format!("produce {topic}/{partition}: {m}")
+            })
+        }
+        other => producer_fail(other, body, "produce"),
+    }
+}
+
+/// A route decoding failure.
+pub(crate) fn route_fail(e: channel::vesper__flux_2wire__KwErr, body: &[u8], what: &str) -> Fail {
+    coded(port_error(e), body, |_| what.to_string())
+}
+
+/// A FindCoordinator decoding failure.
+pub(crate) fn coordinator_fail(e: channel::vesper__flux_2wire__KwErr, body: &[u8]) -> Fail {
+    coded(port_error(e), body, |m| format!("find coordinator: {m}"))
 }
 
 /// A span of `body` from a decoder (start, length); a negative length is
@@ -573,6 +638,9 @@ pub(crate) fn sasl_authenticate(body: &[u8]) -> KResult<Vec<u8>> {
 pub(crate) struct Metadata {
     pub(crate) brokers: Vec<(i32, String)>,
     pub(crate) leaders: Vec<(i32, i32)>,
+    /// The client decodes metadata through the routes; only the tests and
+    /// the reference read this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) status: KResult<()>,
 }
 
