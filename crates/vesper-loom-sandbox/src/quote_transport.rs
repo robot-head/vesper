@@ -43,8 +43,10 @@ const ACCOUNTING_TOKEN: u8 = 5;
 const ACCOUNTING_DELIMITERS: u8 = 6;
 #[cfg(vesper_port)]
 const ACCOUNTING_ITEMS_IN_FAILURE: u8 = 7;
+/// Words per packed text slice (offset and length) in the flat arrays handed to Vesper.
+#[cfg(vesper_port)]
+const PACKED_SLICE_WORDS: usize = 2;
 /// Work units charged per byte of token text checked on input or outcome.
-#[cfg(test)]
 const CHECKED_TEXT_WORK_PER_BYTE: usize = 2;
 /// Work units charged per byte of packed guest text (bounds, UTF-8, copy).
 const PACKED_TEXT_WORK_PER_BYTE: usize = 4;
@@ -276,9 +278,27 @@ impl Limits {
                 .map(|t| crate::transport::token_kind_code(t.kind))
                 .collect();
             let token_lens: Vec<u64> = tokens().map(|t| t.text.len() as u64).collect();
-            let token_valid: Vec<u8> = tokens()
-                .map(|t| u8::from(valid_token(t.kind, &t.text)))
-                .collect();
+            // The Vesper pass charges the same work before it reads a verdict,
+            // so text past the work budget is never lexed here.
+            let mut spent = inv.entry.len();
+            for arg in &inv.args {
+                spent = spent.saturating_add(arg.len().saturating_add(1));
+            }
+            let mut token_valid = Vec::with_capacity(token_lens.len());
+            for slot in &inv.slots {
+                spent = spent.saturating_add(1);
+                for t in &slot.tokens {
+                    spent = spent.saturating_add(
+                        t.text
+                            .len()
+                            .saturating_mul(CHECKED_TEXT_WORK_PER_BYTE)
+                            .saturating_add(1),
+                    );
+                    token_valid.push(u8::from(
+                        spent <= self.max_work && valid_token(t.kind, &t.text),
+                    ));
+                }
+            }
             let (code, value) = crate::binding::quote_check_invocation(
                 &limits,
                 inv.entry.len() as u64,
@@ -349,12 +369,20 @@ impl Limits {
             let mut item_tags = Vec::with_capacity(out.items.len());
             let mut item_values = Vec::with_capacity(out.items.len());
             let mut item_valid = Vec::with_capacity(out.items.len());
+            // As for invocations, lex only text the work budget covers.
+            let mut spent = 0usize;
             for item in &out.items {
+                spent = spent.saturating_add(1);
                 match item {
                     Item::Generated(t) => {
                         item_tags.push(ITEM_GENERATED);
                         item_values.push(t.text.len() as u64);
-                        item_valid.push(u8::from(valid_token(t.kind, &t.text)));
+                        spent = spent.saturating_add(
+                            t.text.len().saturating_mul(CHECKED_TEXT_WORK_PER_BYTE),
+                        );
+                        item_valid.push(u8::from(
+                            spent <= self.max_work && valid_token(t.kind, &t.text),
+                        ));
                     }
                     Item::InputSlot(i) => {
                         item_tags.push(ITEM_INPUT_SLOT);
@@ -445,7 +473,7 @@ impl Limits {
         {
             let limits = self.fields().map(|v| v as u64);
             let mut item_tags = Vec::with_capacity(packed.items.len());
-            let mut item_values = Vec::with_capacity(packed.items.len() * 2);
+            let mut item_values = Vec::with_capacity(packed.items.len() * PACKED_SLICE_WORDS);
             let mut item_valid = Vec::with_capacity(packed.items.len());
             // The Vesper pass charges the same work before it reads a verdict,
             // so text past the work budget is never scanned here: aliased
@@ -479,7 +507,7 @@ impl Limits {
                     }
                 }
             }
-            let mut diag_slices = Vec::with_capacity(packed.diagnostics.len() * 2);
+            let mut diag_slices = Vec::with_capacity(packed.diagnostics.len() * PACKED_SLICE_WORDS);
             let mut diag_utf8 = Vec::with_capacity(packed.diagnostics.len());
             for d in &packed.diagnostics {
                 diag_slices.push(u64::from(d.message.offset));
