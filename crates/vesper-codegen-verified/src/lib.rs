@@ -7,17 +7,14 @@
 //! `vesper-loom-trust` rules (it links no Vesper library and no part of the
 //! compiler it audits). Every divergence is a typed [`BootstrapVerifyError`].
 //!
-//! What this crate does not do:
-//! - It does not check equational rewrite certificates. That checker belongs to
-//!   the optimizer work (`src/optimize*`, `lean/RewriteWitness*`) in the root
-//!   package, which a library crate may not depend on. Supplying certificates
-//!   returns [`BootstrapVerifyError::RewriteCheckerNotWired`].
-//! - It does not verify TEE quotes. A caller that verified a quote with
-//!   `vesper-aegis` passes the quote's report data; this crate checks only that
-//!   it binds the fixed-point digest.
-//! - There is no self-hosted compiler yet, so no real Stage 2 / Stage 3 exists.
-//!   The Stage 0 seed reproducibility evidence is recorded separately in
-//!   [`seed`] (`bootstrap/stage0_seed.lock`).
+//! The shipped build starts from `bootstrap/stage2-seed/stage2.wasm`.
+//! The Stage 2 acceptance gate checks the compiler fixed point under Wasmtime.
+//! The independent [`seed`] audit reads the reproducibility record in
+//! `bootstrap/stage0_seed.lock`.
+//!
+//! The auditor returns [`BootstrapVerifyError::RewriteCheckerNotWired`] for
+//! equational rewrite certificates. It checks that the supplied TEE report
+//! data binds the fixed-point digest. The caller verifies the quote.
 #![forbid(unsafe_code)]
 
 mod audit;
