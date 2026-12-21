@@ -1,0 +1,500 @@
+// `@vesper-std/cpu`: CPU instructions Cranelift has no instruction for, emitted by the native
+// backend as leaf functions of machine code.
+//
+// * An executable for the host holds each instruction's code, and runs the reads that every common
+//   system enables in user space: the time-stamp counter and (where CPUID reports it) RDRAND on
+//   x86_64, and the generic timer on AArch64. The performance counter reads (RDPMC, PMCCNTR_EL0,
+//   PMXEVCNTR_EL0) trap unless the operating system grants them, so they are only compiled.
+// * A function of the other architecture is a compile error.
+// * The evaluator refuses CPU instructions by name.
+// * The AArch64 jump table of PMEVCNTR_EL0 reads has every entry.
+//
+// Run on the compiler named by $VESPER (see @vesper-test/live).
+use @vesper-std/env::{var};
+use @vesper-std/fs::{arch, arch_aarch64, arch_x86_64};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/live::{
+    check,
+    check_output,
+    contains,
+    failed,
+    hex_decode,
+    joined,
+    joined3,
+    printed_text,
+    put,
+    read_file,
+    run_words,
+    succeeded,
+};
+use @vesper/ffi-lowering::{ffi_cpu_code};
+
+const COMPILER_VARIABLE: Str = "VESPER";
+const REPO_VARIABLE: Str = "VESPER_REPO";
+const SCRATCH_PARENT: Str = "/tmp";
+const EXIT_PASSED: u64 = 0;
+const EXIT_FAILED: u64 = 1;
+const NO_ENVIRONMENT: Str = "";
+const NO_INPUT: Str = "";
+// The tests, numbered in `run_test`.
+const TEST_COUNT: u64 = 5;
+
+const CPUINFO_PATH: Str = "/proc/cpuinfo";
+const CPUINFO_RDRAND_FLAG: Str = " rdrand";
+const X86_TARGET: Str = "x86_64-unknown-linux-gnu";
+const AARCH64_TARGET: Str = "aarch64-unknown-linux-gnu";
+const AARCH64_DARWIN_TARGET: Str = "aarch64-apple-darwin";
+const X86_REFUSAL: Str = "x86_64 instruction";
+const AARCH64_REFUSAL: Str = "aarch64 instruction";
+const EVALUATOR_REFUSAL: Str = "CPU instruction";
+
+const DRIVER_DIRECTORY: Str = "driver";
+const DRIVER_EXECUTABLE: Str = "driver/driver";
+const DRIVER_BUILD_WORDS: Str = "build driver -o driver/driver";
+const DRIVER_RUN_WORDS: Str = "run driver";
+const CPU_PACKAGE: Str = "/packages/vesper-std/cpu";
+const DRIVER_MANIFEST_HEAD: Str = "[package]\nname = \"@local/std-cpu-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\", \"Ffi[StdCpu]\"]\n\n[dependencies]\n\"@vesper-std/cpu\" = { version = \"^0.1\", path = \"";
+const DRIVER_MANIFEST_TAIL: Str = "\" }\n";
+const DRIVER_MANIFEST_FILE: Str = "driver/Loom.toml";
+const DRIVER_SOURCE_FILE: Str = "driver/src/main.ves";
+
+// The machine code of each x86_64 function (packages/vesper-ffi-lowering/src/cpu.ves).
+const CPUID_CODE: Str = "4989d04989d989f889f10fa241890041895804418948084189500c4c89cbc3";
+const RDTSC_CODE: Str = "0faee80f3148c1e2204809d0c3";
+const RDPMC_CODE: Str = "89f90faee80f330faee848c1e2204809d0c3";
+const RDRAND64_CODE: Str = "480fc7f00f92c14889070fb6c1c3";
+
+// The AArch64 instruction words of each function, little-endian, with `ret`.
+const ISB: u32 = 0xd5033fdf;
+const RET: u32 = 0xd65f03c0;
+const MRS_CNTVCT: u32 = 0xd53be040;
+const MRS_PMCCNTR: u32 = 0xd53b9d00;
+const MRS_RNDR_X1: u32 = 0xd53b2401;
+const STR_X1_X0: u32 = 0xf9000001;
+const CSET_W0_NE: u32 = 0x1a9f07e0;
+const CMP_W0_31: u32 = 0x71007c1f;
+const B_HS_OOB: u32 = 0x54000082;
+const ADR_X1_TABLE: u32 = 0x100000a1;
+const ADD_X1_X1_W0_UXTW_4: u32 = 0x8b205021;
+const BR_X1: u32 = 0xd61f0020;
+const MOVZ_X0_0: u32 = 0xd2800000;
+const MRS_PMEVCNTR_BASE: u32 = 0xd53be800;
+const PMEVCNTR_COUNT: u32 = 31;
+const PMEVCNTR_CRM_GROUP_SHIFT: u32 = 3;
+const PMEVCNTR_CRM_FIELD_SHIFT: u32 = 8;
+const PMEVCNTR_OP2_MASK: u32 = 7;
+const PMEVCNTR_OP2_SHIFT: u32 = 5;
+const PMEVCNTR_PROLOGUE_LEN: u32 = 7;
+const PMEVCNTR_ENTRY_INSNS: u32 = 4;
+const WORD_BYTES: u64 = 4;
+const BYTE_MASK: u32 = 255;
+const BYTE_BITS: u32 = 8;
+const PMEVCNTR_SYMBOL_REQUEST: Str = "\u{1}\u{7}aarch64vstd_cpu_pmevcntr";
+// The reply of `ffi_cpu_code`: the architecture, then the code and the error message, each a count
+// and a word per byte.
+const REPLY_ARCH_INDEX: u64 = 0;
+const REPLY_COUNT_INDEX: u64 = 1;
+const REPLY_CODE_INDEX: u64 = 2;
+const REPLY_ARCH_AARCH64: u64 = 1;
+const REPLY_NO_ERROR: u64 = 0;
+const MISSING_WORD: u64 = 99;
+
+// CPUID leaf 0 as the driver's `vendor` returns it: the highest basic leaf in the low word, and 1 in
+// the word above when the vendor string is nonzero.
+const VENDOR_SHIFT: u64 = 32;
+const LOW_WORD: u64 = 4294967295;
+// RDRAND tries, and the bonus for two different words (see `rand` below).
+const RDRAND_TRIES: u64 = 16;
+const RDRAND_DIFFER: u64 = 100;
+
+const X86_FUNCTIONS: Str = r#"use @vesper-std/cpu::{x86_cpuid, x86_has_rdrand, x86_rdtsc, x86_rdpmc, x86_rdrand64};
+
+// CPUID leaf 0: the highest basic leaf in the low word, and 1 << 32 when
+// the vendor string's words are nonzero.
+pub fn vendor() -> u64 eff [Ffi[StdCpu]] {
+    let (max, b, c, d) = x86_cpuid(0, 0);
+    let named: u64 = if b != 0 && c != 0 && d != 0 { 4294967296 } else { 0 };
+    wrapping_add(widen_u64(max), named)
+}
+
+// 1 when CPUID reports RDRAND.
+pub fn has_rdrand() -> u64 eff [Ffi[StdCpu]] {
+    if x86_has_rdrand() { 1 } else { 0 }
+}
+
+// 1 when two time-stamp reads are nonzero and do not go backwards.
+pub fn tsc() -> u64 eff [Ffi[StdCpu]] {
+    let a = x86_rdtsc();
+    let b = x86_rdtsc();
+    if a != 0 && b >= a { 1 } else { 0 }
+}
+
+// How many of 16 RDRAND tries gave a word, plus 100 when two words differ.
+pub fn rand() -> u64 eff [Ffi[StdCpu]] {
+    let mut got: u64 = 0;
+    let mut first: u64 = 0;
+    let mut differ: u64 = 0;
+    for i in 0..16 {
+        match x86_rdrand64() {
+            Option::Some(v) => {
+                if got == 0 {
+                    first = v;
+                } else if v != first {
+                    differ = 100;
+                }
+                got = wrapping_add(got, 1);
+            },
+            Option::None => {},
+        }
+    }
+    wrapping_add(got, differ)
+}
+
+// Compiled, never run: RDPMC traps without CR4.PCE.
+pub fn counter(index: u32) -> u64 eff [Ffi[StdCpu]] {
+    x86_rdpmc(index)
+}
+"#;
+
+// The x86_64 driver's `main` that only compiles every function (it reads a counter that traps).
+const X86_COMPILE_MAIN: Str = "
+pub fn main() -> u64 eff [Ffi[StdCpu]] {
+    wrapping_add(wrapping_add(tsc(), vendor()), wrapping_add(rand(), counter(0)))
+}
+";
+
+// The x86_64 driver's `main` that runs the unprivileged reads: 1 when `tsc` read 1, 2 when CPUID
+// leaf 0 does not name a vendor, 3 when `has_rdrand` disagrees with the host, 4 when RDRAND (run
+// only where CPUID reports it, since it is an invalid opcode otherwise) gave fewer than half its
+// tries or never two different words. The two `@RDRAND@` marks are the host's answer.
+const X86_RUN_MAIN: Str = "
+pub fn main() -> u64 eff [Ffi[StdCpu]] {
+    if tsc() != 1 {
+        return 1;
+    }
+    let v = vendor();
+    if v >> 32 != 1 || v & 4294967295 < 1 {
+        return 2;
+    }
+    if has_rdrand() != @RDRAND_NUMBER@ {
+        return 3;
+    }
+    if @RDRAND_BOOL@ && rand() < 108 {
+        return 4;
+    }
+    0
+}
+";
+
+const AARCH64_FUNCTIONS: Str = r#"use @vesper-std/cpu::{aarch64_cntvct, aarch64_pmccntr, aarch64_pmevcntr, aarch64_rndr};
+
+// 1 when two generic-timer reads do not go backwards.
+pub fn timer() -> u64 eff [Ffi[StdCpu]] {
+    let a = aarch64_cntvct();
+    let b = aarch64_cntvct();
+    if b >= a { 1 } else { 0 }
+}
+
+// Compiled, never run: these trap without PMUSERENR_EL0 or FEAT_RNG.
+pub fn counters() -> u64 eff [Ffi[StdCpu]] {
+    let r = match aarch64_rndr() {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    wrapping_add(wrapping_add(aarch64_pmccntr(), aarch64_pmevcntr(3)), r)
+}
+"#;
+
+const AARCH64_COMPILE_MAIN: Str = "
+pub fn main() -> u64 eff [Ffi[StdCpu]] {
+    wrapping_add(timer(), counters())
+}
+";
+const AARCH64_RUN_MAIN: Str = "
+pub fn main() -> u64 eff [Ffi[StdCpu]] {
+    if timer() == 1 { 0 } else { 1 }
+}
+";
+
+fn is_x86() -> bool eff [Ffi[StdFs]] {
+    arch() == arch_x86_64()
+}
+
+fn is_aarch64() -> bool eff [Ffi[StdFs]] {
+    arch() == arch_aarch64()
+}
+
+// A driver package over `@vesper-std/cpu` whose `src/main.ves` is `source`, in `dir`/driver.
+fn write_driver(in repo: Str, in dir: Str, in source: Str) -> bool eff [Ffi[StdFs]] {
+    let mut manifest = String::new();
+    manifest.push_str(in DRIVER_MANIFEST_HEAD);
+    manifest.push_str(in repo);
+    manifest.push_str(in CPU_PACKAGE);
+    manifest.push_str(in DRIVER_MANIFEST_TAIL);
+    put(in dir, in DRIVER_MANIFEST_FILE, in manifest.as_str())
+        && put(in dir, in DRIVER_SOURCE_FILE, in source)
+}
+
+// The little-endian bytes of the instruction words.
+fn word_bytes(in words: Slice[u32]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..words.len() {
+        for k in 0..WORD_BYTES {
+            bytes.push(wrapping_u8((words[i] >> (wrapping_u32(k) *% BYTE_BITS)) & BYTE_MASK));
+        }
+    }
+    bytes
+}
+
+// The words of the PMEVCNTR_EL0 read: a bounds check, a jump into a table of 31 entries and, for
+// an index out of range, a zero result.
+fn pmevcntr_words() -> ChunkSeq[u32] {
+    let mut insns = ChunkSeq::new[u32]();
+    insns.push(CMP_W0_31);
+    insns.push(B_HS_OOB);
+    insns.push(ADR_X1_TABLE);
+    insns.push(ADD_X1_X1_W0_UXTW_4);
+    insns.push(BR_X1);
+    insns.push(MOVZ_X0_0);
+    insns.push(RET);
+    for n in 0..PMEVCNTR_COUNT {
+        let crm_group = (n >> PMEVCNTR_CRM_GROUP_SHIFT) << PMEVCNTR_CRM_FIELD_SHIFT;
+        let op2 = (n & PMEVCNTR_OP2_MASK) << PMEVCNTR_OP2_SHIFT;
+        insns.push(ISB);
+        insns.push(MRS_PMEVCNTR_BASE | crm_group | op2);
+        insns.push(ISB);
+        insns.push(RET);
+    }
+    insns
+}
+
+// Whether the executable `driver/driver` built for the host holds `code`.
+fn holds(in exe: Slice[u8], in what: Str, in code: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    check(contains(in exe, in code), in what)
+}
+
+// An executable for the host holds each instruction's code.
+fn holds_each_instruction(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source = if is_x86() {
+        joined(in X86_FUNCTIONS, in X86_COMPILE_MAIN)
+    } else if is_aarch64() {
+        joined(in AARCH64_FUNCTIONS, in AARCH64_COMPILE_MAIN)
+    } else {
+        // Other hosts have no CPU functions to link.
+        return true;
+    };
+    if !write_driver(in repo, in dir, in source.as_str()) {
+        return check(false, in "holds: the driver is written");
+    }
+    match run_words(in compiler, in dir, in DRIVER_BUILD_WORDS, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => {
+            if !check_output(succeeded(in output), in "holds: the driver builds", in output) {
+                return false;
+            }
+        },
+        Option::None => return check(false, in "holds: build run"),
+    }
+    let exe = match read_file(in joined3(in dir, in "/", in DRIVER_EXECUTABLE).as_str()) {
+        Option::Some(exe) => exe,
+        Option::None => return check(false, in "holds: the executable is read"),
+    };
+    if is_x86() {
+        holds(in exe.as_slice(), in "holds: vstd_cpu_cpuid", in hex_decode(in CPUID_CODE).as_slice())
+            && holds(in exe.as_slice(), in "holds: vstd_cpu_rdtsc", in hex_decode(in RDTSC_CODE).as_slice())
+            && holds(in exe.as_slice(), in "holds: vstd_cpu_rdpmc", in hex_decode(in RDPMC_CODE).as_slice())
+            && holds(
+                in exe.as_slice(),
+                in "holds: vstd_cpu_rdrand64",
+                in hex_decode(in RDRAND64_CODE).as_slice(),
+            )
+    } else {
+        let mut cntvct = ChunkSeq::new[u32]();
+        cntvct.push(ISB);
+        cntvct.push(MRS_CNTVCT);
+        cntvct.push(RET);
+        let mut pmccntr = ChunkSeq::new[u32]();
+        pmccntr.push(ISB);
+        pmccntr.push(MRS_PMCCNTR);
+        pmccntr.push(ISB);
+        pmccntr.push(RET);
+        let mut rndr = ChunkSeq::new[u32]();
+        rndr.push(MRS_RNDR_X1);
+        rndr.push(STR_X1_X0);
+        rndr.push(CSET_W0_NE);
+        rndr.push(RET);
+        holds(in exe.as_slice(), in "holds: vstd_cpu_cntvct", in word_bytes(in cntvct.as_slice()).as_slice())
+            && holds(in exe.as_slice(), in "holds: vstd_cpu_pmccntr", in word_bytes(in pmccntr.as_slice()).as_slice())
+            && holds(
+                in exe.as_slice(),
+                in "holds: vstd_cpu_pmevcntr",
+                in word_bytes(in pmevcntr_words().as_slice()).as_slice(),
+            )
+            && holds(in exe.as_slice(), in "holds: vstd_cpu_rndr", in word_bytes(in rndr.as_slice()).as_slice())
+    }
+}
+
+// Builds the driver in `dir`/driver for `target` and checks that the build is refused with `text`.
+fn refused_for(in compiler: Str, in dir: Str, in target: Str, in text: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let words = joined3(in DRIVER_BUILD_WORDS, in " --target ", in target);
+    match run_words(in compiler, in dir, in words.as_str(), in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => {
+            check_output(failed(in output), in "refused: the build fails", in output)
+                && check_output(
+                    contains(in printed_text(in output).as_slice(), in text.as_bytes()),
+                    in "refused: the build names the instruction set",
+                    in output,
+                )
+        },
+        Option::None => check(false, in "refused: run"),
+    }
+}
+
+// A function of the other architecture does not compile.
+fn the_other_architecture_does_not_compile(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let x86 = joined(in X86_FUNCTIONS, in X86_COMPILE_MAIN);
+    let mut passed = write_driver(in repo, in dir, in x86.as_str())
+        && refused_for(in compiler, in dir, in AARCH64_TARGET, in X86_REFUSAL)
+        && refused_for(in compiler, in dir, in AARCH64_DARWIN_TARGET, in X86_REFUSAL);
+    let aarch64 = joined(in AARCH64_FUNCTIONS, in AARCH64_COMPILE_MAIN);
+    passed = passed
+        && write_driver(in repo, in dir, in aarch64.as_str())
+        && refused_for(in compiler, in dir, in X86_TARGET, in AARCH64_REFUSAL);
+    passed
+}
+
+// The executable of the host runs the unprivileged reads; its exit status names the first read that
+// failed.
+fn runs_unprivileged_reads(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source = if is_x86() {
+        let rdrand = match read_file(in CPUINFO_PATH) {
+            Option::Some(info) => contains(in info.as_slice(), in CPUINFO_RDRAND_FLAG.as_bytes()),
+            Option::None => false,
+        };
+        let main = replaced_marks(in X86_RUN_MAIN, rdrand);
+        joined(in X86_FUNCTIONS, in main.as_str())
+    } else if is_aarch64() {
+        joined(in AARCH64_FUNCTIONS, in AARCH64_RUN_MAIN)
+    } else {
+        return true;
+    };
+    if !write_driver(in repo, in dir, in source.as_str()) {
+        return check(false, in "reads: the driver is written");
+    }
+    match run_words(in compiler, in dir, in DRIVER_BUILD_WORDS, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => {
+            if !check_output(succeeded(in output), in "reads: the driver builds", in output) {
+                return false;
+            }
+        },
+        Option::None => return check(false, in "reads: build run"),
+    }
+    let exe = joined3(in dir, in "/", in DRIVER_EXECUTABLE);
+    match run_words(in exe.as_str(), in dir, in "", in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => check_output(
+            succeeded(in output),
+            in "reads: the first failing read is the exit status",
+            in output,
+        ),
+        Option::None => check(false, in "reads: the driver runs"),
+    }
+}
+
+// `X86_RUN_MAIN` with the host's answer for RDRAND.
+fn replaced_marks(in text: Str, rdrand: bool) -> String {
+    let number = if rdrand { "1" } else { "0" };
+    let flag = if rdrand { "true" } else { "false" };
+    let first = @vesper-test/live::replaced(in text, in "@RDRAND_NUMBER@", in number);
+    @vesper-test/live::replaced(in first.as_str(), in "@RDRAND_BOOL@", in flag)
+}
+
+// The evaluator refuses CPU instructions by name.
+fn evaluator_refuses(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let source = if is_aarch64() {
+        joined(in AARCH64_FUNCTIONS, in AARCH64_COMPILE_MAIN)
+    } else {
+        joined(in X86_FUNCTIONS, in X86_COMPILE_MAIN)
+    };
+    if !write_driver(in repo, in dir, in source.as_str()) {
+        return check(false, in "evaluator: the driver is written");
+    }
+    match run_words(in compiler, in dir, in DRIVER_RUN_WORDS, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => {
+            check_output(failed(in output), in "evaluator: the run fails", in output)
+                && check_output(
+                    contains(in printed_text(in output).as_slice(), in EVALUATOR_REFUSAL.as_bytes()),
+                    in "evaluator: the run names the CPU instruction",
+                    in output,
+                )
+        },
+        Option::None => check(false, in "evaluator: run"),
+    }
+}
+
+// The jump table of the PMEVCNTR_EL0 reads holds every entry, on any host architecture.
+fn pmevcntr_jump_table() -> bool {
+    let table = word_bytes(in pmevcntr_words().as_slice());
+    let reply = ffi_cpu_code(in PMEVCNTR_SYMBOL_REQUEST);
+    let mut passed = check(
+        reply.try_get(REPLY_ARCH_INDEX).unwrap_or(MISSING_WORD) == REPLY_ARCH_AARCH64,
+        in "pmevcntr: the code is for aarch64",
+    ) && check(
+        reply.try_get(REPLY_COUNT_INDEX).unwrap_or(0) == table.len(),
+        in "pmevcntr: the code has the table's length",
+    ) && check(
+        reply.len() == table.len() +% REPLY_CODE_INDEX +% 1,
+        in "pmevcntr: the reply holds the code and an empty message",
+    ) && check(
+        reply.try_get(table.len() +% REPLY_CODE_INDEX).unwrap_or(MISSING_WORD) == REPLY_NO_ERROR,
+        in "pmevcntr: there is no error message",
+    );
+    for i in 0..table.len() {
+        let got = reply.try_get(i +% REPLY_CODE_INDEX).unwrap_or(MISSING_WORD);
+        if got != widen_u64(table[i]) {
+            passed = check(false, in "pmevcntr: a byte of the table differs");
+            break;
+        }
+    }
+    passed
+}
+
+fn run_test(in compiler: Str, in repo: Str, in dir: Str, which: u64) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if which == 0 {
+        holds_each_instruction(in compiler, in repo, in dir)
+    } else if which == 1 {
+        the_other_architecture_does_not_compile(in compiler, in repo, in dir)
+    } else if which == 2 {
+        runs_unprivileged_reads(in compiler, in repo, in dir)
+    } else if which == 3 {
+        evaluator_refuses(in compiler, in repo, in dir)
+    } else {
+        pmevcntr_jump_table()
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = match var(in COMPILER_VARIABLE) {
+        Option::Some(compiler) => compiler,
+        Option::None => return EXIT_FAILED,
+    };
+    let repo = match var(in REPO_VARIABLE) {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let mut passed = true;
+    for which in 0..TEST_COUNT {
+        let scratch = match open(in SCRATCH_PARENT) {
+            Result::Ok(scratch) => scratch,
+            Result::Err(_) => return EXIT_FAILED,
+        };
+        let dir = path(in scratch);
+        passed = run_test(in compiler.as_str(), in repo.as_str(), dir.as_str(), which) && passed;
+        let _ = close(sink scratch);
+    }
+    if passed { EXIT_PASSED } else { EXIT_FAILED }
+}
