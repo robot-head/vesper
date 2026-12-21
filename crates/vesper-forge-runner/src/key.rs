@@ -63,10 +63,10 @@ pub(crate) fn derivation_inputs(
         opt(k, v);
     }
     for (k, v) in determinism_options(&request.determinism) {
-        opt(k, v);
+        opt(&k, v);
     }
     for (k, v) in limit_options(&request.limits) {
-        opt(k, v);
+        opt(&k, v);
     }
     d = d
         .with_input(COMPONENT_INPUT, component)
@@ -80,6 +80,48 @@ pub(crate) fn derivation_inputs(
 // No `..` in these destructurings: a new sandbox setting fails to compile
 // until it is bound into the key.
 
+#[cfg(vesper_port)]
+const MAX_KEY_BYTES: usize = 64;
+#[cfg(vesper_port)]
+const MAX_DECIMAL_BYTES: usize = 40;
+#[cfg(vesper_port)]
+const WORD_BITS: u32 = 64;
+
+#[cfg(vesper_port)]
+fn port_format_u64(val: u64) -> String {
+    let mut buf = [0u8; MAX_DECIMAL_BYTES];
+    let len = crate::ported::binding::forge_format_u64_decimal(val, &mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_DECIMAL_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper decimal output is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_format_u128(val: u128) -> String {
+    let mut buf = [0u8; MAX_DECIMAL_BYTES];
+    let hi = (val >> WORD_BITS) as u64;
+    let lo = val as u64;
+    let len = crate::ported::binding::forge_format_u128_decimal(hi, lo, &mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_DECIMAL_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper decimal output is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_determinism_key(index: u8) -> String {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let len = crate::ported::binding::forge_determinism_option_key(index, &mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper key output is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_limit_key(index: u8) -> String {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let len = crate::ported::binding::forge_limit_option_key(index, &mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper key output is ASCII")
+}
+
+#[cfg(not(vesper_port))]
 fn determinism_options(d: &Determinism) -> [(&'static str, String); 3] {
     let Determinism {
         wall_clock_ns,
@@ -93,6 +135,21 @@ fn determinism_options(d: &Determinism) -> [(&'static str, String); 3] {
     ]
 }
 
+#[cfg(vesper_port)]
+fn determinism_options(d: &Determinism) -> [(String, String); 3] {
+    let Determinism {
+        wall_clock_ns,
+        monotonic_ns,
+        random_seed,
+    } = *d;
+    [
+        (port_determinism_key(0), port_format_u64(wall_clock_ns)),
+        (port_determinism_key(1), port_format_u64(monotonic_ns)),
+        (port_determinism_key(2), port_format_u64(random_seed)),
+    ]
+}
+
+#[cfg(not(vesper_port))]
 fn limit_options(l: &ResourceLimits) -> Vec<(&'static str, String)> {
     let ResourceLimits {
         fuel,
@@ -146,4 +203,124 @@ fn limit_options(l: &ResourceLimits) -> Vec<(&'static str, String)> {
             max_diagnostics.to_string(),
         ),
     ]
+}
+
+#[cfg(vesper_port)]
+fn limit_options(l: &ResourceLimits) -> Vec<(String, String)> {
+    let ResourceLimits {
+        fuel,
+        max_memory_bytes,
+        max_table_elements,
+        max_instances,
+        max_memories,
+        max_tables,
+        max_stdio_bytes,
+        max_output_bytes,
+        max_output_entries,
+        wall_clock_backstop,
+        transport,
+    } = l;
+    let TransportLimits {
+        max_tokens,
+        max_text_bytes,
+        max_scopes_per_token,
+        max_total_scopes,
+        max_diagnostics,
+    } = transport;
+    vec![
+        (port_limit_key(0), port_format_u64(*fuel)),
+        (port_limit_key(1), port_format_u64(*max_memory_bytes as u64)),
+        (
+            port_limit_key(2),
+            port_format_u64(*max_table_elements as u64),
+        ),
+        (port_limit_key(3), port_format_u64(*max_instances as u64)),
+        (port_limit_key(4), port_format_u64(*max_memories as u64)),
+        (port_limit_key(5), port_format_u64(*max_tables as u64)),
+        (port_limit_key(6), port_format_u64(*max_stdio_bytes as u64)),
+        (port_limit_key(7), port_format_u64(*max_output_bytes)),
+        (
+            port_limit_key(8),
+            port_format_u64(*max_output_entries as u64),
+        ),
+        (
+            port_limit_key(9),
+            port_format_u128(wall_clock_backstop.as_nanos()),
+        ),
+        (port_limit_key(10), port_format_u64(*max_tokens as u64)),
+        (port_limit_key(11), port_format_u64(*max_text_bytes as u64)),
+        (
+            port_limit_key(12),
+            port_format_u64(*max_scopes_per_token as u64),
+        ),
+        (
+            port_limit_key(13),
+            port_format_u64(*max_total_scopes as u64),
+        ),
+        (port_limit_key(14), port_format_u64(*max_diagnostics as u64)),
+    ]
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_differential {
+    use super::*;
+
+    #[test]
+    fn key_option_formatting_matches_rust_reference() {
+        let u64_cases = [0u64, 1, 9, 10, 42, 1_000_000_000, u32::MAX as u64, u64::MAX];
+        for v in u64_cases {
+            assert_eq!(port_format_u64(v), v.to_string(), "u64 mismatch for {v}");
+        }
+
+        let u128_cases = [
+            0u128,
+            1,
+            u64::MAX as u128,
+            (u64::MAX as u128) + 1,
+            123_456_789_012_345_678_901_234_567_890u128,
+            u128::MAX,
+        ];
+        for v in u128_cases {
+            assert_eq!(port_format_u128(v), v.to_string(), "u128 mismatch for {v}");
+        }
+
+        let det_keys = [
+            "determinism.wall-clock-ns",
+            "determinism.monotonic-ns",
+            "determinism.random-seed",
+        ];
+        for (i, expected) in det_keys.iter().enumerate() {
+            assert_eq!(&port_determinism_key(i as u8), expected);
+        }
+        let mut buf = [0u8; MAX_KEY_BYTES];
+        assert_eq!(
+            crate::ported::binding::forge_determinism_option_key(det_keys.len() as u8, &mut buf),
+            0
+        );
+
+        let limit_keys = [
+            "limits.fuel",
+            "limits.max-memory-bytes",
+            "limits.max-table-elements",
+            "limits.max-instances",
+            "limits.max-memories",
+            "limits.max-tables",
+            "limits.max-stdio-bytes",
+            "limits.max-output-bytes",
+            "limits.max-output-entries",
+            "limits.wall-clock-backstop-ns",
+            "limits.transport.max-tokens",
+            "limits.transport.max-text-bytes",
+            "limits.transport.max-scopes-per-token",
+            "limits.transport.max-total-scopes",
+            "limits.transport.max-diagnostics",
+        ];
+        for (i, expected) in limit_keys.iter().enumerate() {
+            assert_eq!(&port_limit_key(i as u8), expected);
+        }
+        assert_eq!(
+            crate::ported::binding::forge_limit_option_key(limit_keys.len() as u8, &mut buf),
+            0
+        );
+    }
 }
