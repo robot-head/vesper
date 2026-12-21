@@ -1520,12 +1520,18 @@ mod port_differential {
             text,
         };
         let (m, lo, hi) = abba_ratio(
-            || drop(black_box(limits.check_invocation(black_box(&inv)))),
-            || drop(black_box(limits.check_invocation_ref(black_box(&inv)))),
+            || {
+                let _ = black_box(limits.check_invocation(black_box(&inv)));
+            },
+            || {
+                let _ = black_box(limits.check_invocation_ref(black_box(&inv)));
+            },
         );
         eprintln!("quote_check_invocation port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
         let (m, lo, hi) = abba_ratio(
-            || drop(black_box(limits.check_outcome(black_box(&out), 4, false))),
+            || {
+                let _ = black_box(limits.check_outcome(black_box(&out), 4, false));
+            },
             || {
                 drop(black_box(limits.check_outcome_ref(
                     black_box(&out),
@@ -1536,8 +1542,12 @@ mod port_differential {
         );
         eprintln!("quote_check_outcome port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
         let (m, lo, hi) = abba_ratio(
-            || drop(black_box(limits.unpack(black_box(&packed), 4, false))),
-            || drop(black_box(limits.unpack_ref(black_box(&packed), 4, false))),
+            || {
+                let _ = black_box(limits.unpack(black_box(&packed), 4, false));
+            },
+            || {
+                let _ = black_box(limits.unpack_ref(black_box(&packed), 4, false));
+            },
         );
         eprintln!("quote_unpack port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
     }
