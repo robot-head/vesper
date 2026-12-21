@@ -1,5 +1,6 @@
-// OTLP (protobuf) collector requests of a decoded batch, so a stock collector
-// can receive Beacon telemetry without the Arrow receiver. Records of one
+// Exports a decoded batch: as OTAP Arrow batches (`otap`), and as OTLP
+// (protobuf) collector requests, so a stock collector can receive Beacon
+// telemetry without the Arrow receiver. Records of one
 // resource and scope that follow each other share their group, and the points
 // of one metric share one `Metric`. Field numbers are those of
 // opentelemetry.proto, and each message's fields are written in field number
@@ -24,6 +25,7 @@ use @vesper/beacon-arrow-otap::model::{
     VALUE_SLICE,
     VALUE_STR,
 };
+use self::points::{EXPONENTIALS, HISTOGRAMS, NUMBERS, Point, points};
 use self::wire::{
     fixed,
     fixed_set,
@@ -36,11 +38,6 @@ use self::wire::{
     signed_set,
     word_set,
 };
-
-// The kind of a metric's points, which is also the sequence that holds them.
-const NUMBERS: u64 = 0;
-const HISTOGRAMS: u64 = 1;
-const EXPONENTIALS: u64 = 2;
 
 // Field numbers. Requests, resource groups and scope groups number theirs alike.
 const GROUP: u64 = 1;
@@ -507,55 +504,6 @@ fn exponential_point(in d: Decoded, index: u64) -> ChunkSeq[u8] {
         real_set(inout body, EXPONENTIAL_ZERO_THRESHOLD, p.zero_threshold);
     }
     body
-}
-
-// One data point of the batch: its kind and its place in that kind's sequence.
-copy struct Point {
-    kind: u64,
-    index: u64,
-    metric: Metric,
-}
-
-// Every point of the batch, ordered by metric row and within one row in the
-// batch's order.
-fn points(in d: Decoded) -> ChunkSeq[Point] {
-    let mut unordered = ChunkSeq::new[Point]();
-    for i in 0..d.numbers.len() {
-        if let Option::Some(p) = d.numbers.try_get(i) {
-            unordered.push(Point { kind: NUMBERS, index: i, metric: p.metric });
-        }
-    }
-    for i in 0..d.histograms.len() {
-        if let Option::Some(p) = d.histograms.try_get(i) {
-            unordered.push(Point { kind: HISTOGRAMS, index: i, metric: p.metric });
-        }
-    }
-    for i in 0..d.exp_histograms.len() {
-        if let Option::Some(p) = d.exp_histograms.try_get(i) {
-            unordered.push(Point { kind: EXPONENTIALS, index: i, metric: p.metric });
-        }
-    }
-    // A counting sort by metric row.
-    let mut starts = ChunkSeq::new[u64]();
-    for p in unordered.as_slice() {
-        if p.metric.row +% 1 >= starts.len() {
-            starts.resize(p.metric.row +% 2, 0);
-        }
-        let at = p.metric.row +% 1;
-        let _ = starts.try_set(at, starts.try_get(at).unwrap_or(0) +% 1);
-    }
-    for i in 1..starts.len() {
-        let sum = starts.try_get(i).unwrap_or(0) +% starts.try_get(i -% 1).unwrap_or(0);
-        let _ = starts.try_set(i, sum);
-    }
-    let mut ordered = ChunkSeq::new[Point]();
-    ordered.extend(in unordered.as_slice());
-    for p in unordered.as_slice() {
-        let at = starts.try_get(p.metric.row).unwrap_or(0);
-        let _ = ordered.try_set(at, p);
-        let _ = starts.try_set(p.metric.row, at +% 1);
-    }
-    ordered
 }
 
 // The field of `Metric` that holds points of this kind, and the data message
