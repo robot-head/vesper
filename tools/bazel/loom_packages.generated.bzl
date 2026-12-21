@@ -35,6 +35,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-aura/winui-probe",
     "packages/vesper-backend-checks",
     "packages/vesper-backend-checks-input",
+    "packages/vesper-bench-causal",
+    "packages/vesper-bench-causal/sys",
     "packages/vesper-bench-compile",
     "packages/vesper-bench-facts",
     "packages/vesper-bench-kernel",
