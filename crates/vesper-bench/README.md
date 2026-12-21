@@ -168,21 +168,18 @@ bench --randomize-layout N` spawns one child per layout with
 `VESPER_BENCH_LAYOUT_PAD` set. Machine code, function entries and globals are
 not relocated (unlike Stabilizer), and layouts are treated as independent draws.
 
-## Causal profiling
+## Causal profiling (`vesper_bench::causal`)
 
-[`@vesper/bench-causal`](../../packages/vesper-bench-causal/src/lib.ves) is a
-Coz-style virtual-speedup profiler for instrumented host threads. A
-`CausalProfiler` names the regions and progress points and is shared by
-address; each thread makes a `CausalThread` from it. `causal_enter` and
-`causal_exit` time a region and, when it is the selected region, charge
-`elapsed * speedup%` of delay to every other thread, which pays it at its next
-region entry, progress point or `causal_delay_point`. A `CausalSession` runs
-baseline experiments and one experiment per (region, speedup): `causal_next`
-arms one, the program runs its threads, and `causal_finish` ends it.
-`causal_report` subtracts the inserted delay from elapsed time and predicts the
-end-to-end speedup of each region in basis points. Unlike Coz, regions are
-explicit calls rather than sampled lines, delay accrues when a region ends, and
-there is no credit for delay accrued while a thread was blocked.
+A Coz-style virtual-speedup profiler for instrumented host threads.
+`CausalProfiler::new(regions, progress_points)` hands each thread a
+`CausalThread`; `region(id, f)` times a region and, when it is the selected
+region, charges `elapsed * speedup%` of delay to every other thread, which pays
+it at its next region entry, progress point or `delay_point()`. `profile` runs
+baseline experiments and one experiment per (region, speedup), subtracts the
+inserted delay from elapsed time and reports the predicted end-to-end speedup
+in basis points per region. Unlike Coz, regions are explicit calls rather than
+sampled lines, delay accrues when a region ends, and there is no credit for
+delay accrued while a thread was blocked.
 
 ## Exact paired signed-rank probability
 
