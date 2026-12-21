@@ -5,10 +5,10 @@
 //! with their table. A randomized workload compares every lookup with a
 //! filtered scan and validates index/table agreement after each commit.
 pub mod verdict;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
+use vesper_quarry::Value;
 use vesper_quarry::device::{CrashChoice, SimDevice};
 use vesper_quarry::store::{Store, StoreLimits};
-use vesper_quarry::Value;
 
 fn limits() -> StoreLimits {
     StoreLimits {

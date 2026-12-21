@@ -5,8 +5,8 @@ use verdict::observe;
 mod common;
 
 use vesper_tensor::kv::KvFormat;
-use vesper_tensor::llama::{generate, KvCache, RunOptions, Tokenizer, BOS};
-use vesper_tensor::sampling::{sample_mult, sample_top_p, Rng, Sampler, SamplerConfig};
+use vesper_tensor::llama::{BOS, KvCache, RunOptions, Tokenizer, generate};
+use vesper_tensor::sampling::{Rng, Sampler, SamplerConfig, sample_mult, sample_top_p};
 
 const TOKENIZER: &[u8] = include_bytes!("../../models/tok512.bin");
 
@@ -72,9 +72,9 @@ observe!(encoder_matches_run_c_and_round_trips, trace, {
                 let raw = piece
                     .strip_prefix(b"<0x")
                     .and_then(|h| h.strip_suffix(b">"))
-                    .map(
-                        |h| vec![u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap()],
-                    );
+                    .map(|h| {
+                        vec![u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap()]
+                    });
                 let mut piece = raw.unwrap_or_else(|| piece.to_vec());
                 if prev == BOS && piece.first() == Some(&b' ') {
                     piece.remove(0);

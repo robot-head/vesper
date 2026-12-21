@@ -1,13 +1,13 @@
 use crate::protocol::{
-    hex, pattern, CMD_COMMIT, CMD_COMP, CMD_CREATE, CMD_DECODE, CMD_END, CMD_FLUSH, CMD_FLUSHTO,
-    CMD_HEADER, CMD_INSERT, CMD_PAGEIMAGE, CMD_RELEASE, CMD_RESERVE, CMD_RESUME, CMD_SCAN,
-    CMD_SETLEN, CMD_TRUNCATE, CMD_UPDATE, CMD_WRITE,
+    CMD_COMMIT, CMD_COMP, CMD_CREATE, CMD_DECODE, CMD_END, CMD_FLUSH, CMD_FLUSHTO, CMD_HEADER,
+    CMD_INSERT, CMD_PAGEIMAGE, CMD_RELEASE, CMD_RESERVE, CMD_RESUME, CMD_SCAN, CMD_SETLEN,
+    CMD_TRUNCATE, CMD_UPDATE, CMD_WRITE, hex, pattern,
 };
 use std::fmt::Write as _;
 use std::path::Path;
 use vesper_quarry::device::{Device, FileId, FsDevice};
 use vesper_quarry::page::crc32c;
-use vesper_quarry::wal::{scan, LogRecord, Scan, TailDefect, Wal};
+use vesper_quarry::wal::{LogRecord, Scan, TailDefect, Wal, scan};
 
 const HEADER_SLOT: u64 = 32;
 const HEADER_MAGIC: &[u8; 8] = b"QRYWAL01";

@@ -3,9 +3,7 @@ import KineticColoring
 /-!
 Stdin driver for the executable Lean model using a batch of input lines.
 
-The Vesper test in `tests/integration/kinetic-model` compiles the model,
-checks its axiom report, and runs this fixture in a private directory.
-To run it directly:
+Build and run:
 
 ```sh
 (cd lean && lean -o "$out/KineticColoring.olean" KineticColoring.lean)

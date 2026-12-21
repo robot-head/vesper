@@ -1,7 +1,7 @@
 pub mod verdict;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
 use vesper_quarry::device::SimDevice;
 use vesper_quarry::store::{Store, StoreLimits};
 use vesper_quarry::vector::VectorEngine;

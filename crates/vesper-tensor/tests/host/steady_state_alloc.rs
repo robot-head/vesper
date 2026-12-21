@@ -7,7 +7,7 @@ use verdict::observe;
 
 use vesper_tensor::attention::AttentionMode;
 use vesper_tensor::kv::KvFormat;
-use vesper_tensor::llama::{KvCache, Model, BOS};
+use vesper_tensor::llama::{BOS, KvCache, Model};
 use vesper_tensor::ops::argmax;
 use vesper_tensor::quant::WeightFormat;
 

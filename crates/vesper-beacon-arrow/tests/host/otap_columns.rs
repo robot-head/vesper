@@ -5,13 +5,13 @@
 //! boundary across every one of these attribute sets.
 pub mod observe;
 use arrow_array::{
-    types::UInt8Type, ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray,
-    Int32Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt16Array, UInt8Array,
+    ArrayRef, DictionaryArray, DurationNanosecondArray, FixedSizeBinaryArray, Int32Array,
+    RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, types::UInt8Type,
 };
-use arrow_ipc::{root_as_message, writer::StreamWriter, MessageHeader};
+use arrow_ipc::{MessageHeader, root_as_message, writer::StreamWriter};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use core::num::NonZeroU64;
-use observe::{record as capture, Trace};
+use observe::{Trace, record as capture};
 use std::sync::Arc;
 use vesper_beacon::*;
 use vesper_beacon_arrow::otap::proto::ProtoMessage;

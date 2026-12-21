@@ -2,9 +2,9 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vesper_quarry::device::{Device, DirectIo, DirectMode, FileId, FsDevice, DIRECT_ALIGN};
-use vesper_quarry::store::{Store, StoreLimits};
 use vesper_quarry::Value;
+use vesper_quarry::device::{DIRECT_ALIGN, Device, DirectIo, DirectMode, FileId, FsDevice};
+use vesper_quarry::store::{Store, StoreLimits};
 
 pub const PREFER: &str = "direct-prefer";
 pub const REQUIRE: &str = "direct-require";

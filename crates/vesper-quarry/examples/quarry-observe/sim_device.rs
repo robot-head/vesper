@@ -1,6 +1,6 @@
 use crate::protocol::{
-    file_word, hex, pattern, CMD_CORRUPT, CMD_CRASH, CMD_CRASH_AFTER, CMD_KEEP, CMD_LASTWRITE,
-    CMD_LEN, CMD_READ, CMD_SETLEN, CMD_SUBSET, CMD_SYNC, CMD_TEAR, CMD_WRITE, FILE_WAL,
+    CMD_CORRUPT, CMD_CRASH, CMD_CRASH_AFTER, CMD_KEEP, CMD_LASTWRITE, CMD_LEN, CMD_READ,
+    CMD_SETLEN, CMD_SUBSET, CMD_SYNC, CMD_TEAR, CMD_WRITE, FILE_WAL, file_word, hex, pattern,
 };
 use std::fmt::Write as _;
 use vesper_quarry::device::{CrashChoice, Device, FileId, SimDevice};

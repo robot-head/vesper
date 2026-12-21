@@ -1,7 +1,7 @@
 pub mod verdict;
 use std::collections::BTreeMap;
-use verdict::{observe, Trace};
-use vesper_quarry::vector::{aggregate_rows, Aggregate, TileSet, VectorEngine};
+use verdict::{Trace, observe};
+use vesper_quarry::vector::{Aggregate, TileSet, VectorEngine, aggregate_rows};
 use vesper_quarry::{DataSet, HermeticCatalog, Limits, ParamDef, ScalarType, Value};
 
 const JOIN_BATCH: &str = "vector_results";

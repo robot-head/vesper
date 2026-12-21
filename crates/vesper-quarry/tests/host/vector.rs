@@ -1,7 +1,7 @@
 pub mod verdict;
 use std::collections::BTreeMap;
-use verdict::{observe, Trace};
-use vesper_quarry::vector::{aggregate_rows, Aggregate, VectorEngine};
+use verdict::{Trace, observe};
+use vesper_quarry::vector::{Aggregate, VectorEngine, aggregate_rows};
 use vesper_quarry::{DataSet, HermeticCatalog, Limits, ParamDef, PreparedQuery, ScalarType, Value};
 
 const VECTOR_BATCH: &str = "vector_results";
@@ -30,11 +30,7 @@ impl Rng {
         self.next() % n
     }
     fn null_or(&mut self, v: Value) -> Value {
-        if self.below(5) == 0 {
-            Value::Null
-        } else {
-            v
-        }
+        if self.below(5) == 0 { Value::Null } else { v }
     }
 }
 

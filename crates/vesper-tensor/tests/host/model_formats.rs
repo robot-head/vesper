@@ -9,7 +9,7 @@ use verdict::observe;
 use vesper_tensor::attention::AttentionMode;
 use vesper_tensor::gguf::Gguf;
 use vesper_tensor::kv::KvFormat;
-use vesper_tensor::llama::{generate_greedy, HfConfig, KvCache, Model, Tokenizer, BOS};
+use vesper_tensor::llama::{BOS, HfConfig, KvCache, Model, Tokenizer, generate_greedy};
 use vesper_tensor::quant::WeightFormat;
 use vesper_tensor::safetensors::SafeTensors;
 
@@ -166,7 +166,7 @@ observe!(
         // FP8 embedding and an FP8 lm_head, each with its `_scale` companion,
         // are accepted (not reported as unused tensors).
         {
-            use vesper_tensor::formats::{quantize_fp8, Fp8};
+            use vesper_tensor::formats::{Fp8, quantize_fp8};
             use vesper_tensor::safetensors::{self, Dtype, TensorData};
             let mut tensors: Vec<TensorData> = st
                 .tensors()

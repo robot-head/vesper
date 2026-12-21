@@ -2,7 +2,7 @@ pub mod verdict;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
 use vesper_quarry::device::{CrashChoice, FileId, FsDevice, SimDevice};
 use vesper_quarry::store::{SharedStore, Store, StoreLimits};
 use vesper_quarry::vector::VectorEngine;

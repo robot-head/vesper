@@ -2,7 +2,7 @@
 //! result after the request's local catalog, plan and data have been dropped.
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use vesper_quarry::{port_live_allocations, DataSet, HermeticCatalog, Limits, Value};
+use vesper_quarry::{DataSet, HermeticCatalog, Limits, Value, port_live_allocations};
 
 fn execute(request: &str, out: &mut impl Write) {
     let mut lines = request.lines();

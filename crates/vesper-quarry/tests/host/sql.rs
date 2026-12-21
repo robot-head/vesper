@@ -1,6 +1,6 @@
 pub mod verdict;
 use std::collections::BTreeMap;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
 use vesper_quarry::{DataSet, HermeticCatalog, Limits, ParamDef, RelPlan, ScalarType, Value};
 
 fn catalog() -> HermeticCatalog {

@@ -1,10 +1,10 @@
 use crate::protocol::{
-    hex, pattern, CMD_COUNT, CMD_EVICT, CMD_FIXS, CMD_FIXX, CMD_INFO, CMD_INSTALL, CMD_PAGE,
-    CMD_PDECODE, CMD_PININSERT, CMD_PINSERT, CMD_PINUPDATE, CMD_POOL, CMD_PREAD, CMD_PUPDATE,
-    CMD_UNPINA, CMD_UNPIND, CMD_UNPINS, CMD_VIEWS, CMD_VIEWX,
+    CMD_COUNT, CMD_EVICT, CMD_FIXS, CMD_FIXX, CMD_INFO, CMD_INSTALL, CMD_PAGE, CMD_PDECODE,
+    CMD_PININSERT, CMD_PINSERT, CMD_PINUPDATE, CMD_POOL, CMD_PREAD, CMD_PUPDATE, CMD_UNPINA,
+    CMD_UNPIND, CMD_UNPINS, CMD_VIEWS, CMD_VIEWX, hex, pattern,
 };
 use std::fmt::Write as _;
-use vesper_quarry::page::{SlottedPage, PAGE_SIZE};
+use vesper_quarry::page::{PAGE_SIZE, SlottedPage};
 use vesper_quarry::pool::{BufferPool, ExclusivePin, PageImage, PoolLimits, SharedPin};
 
 const PAGE_SLOTS: usize = 4;

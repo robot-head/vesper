@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use vesper_tensor::attention::AttentionMode;
 use vesper_tensor::gguf::Gguf;
 use vesper_tensor::kv::KvFormat;
-use vesper_tensor::llama::{BatchItem, KvCache, Model, RunOptions, BOS};
+use vesper_tensor::llama::{BOS, BatchItem, KvCache, Model, RunOptions};
 use vesper_tensor::quant::WeightFormat;
 use vesper_tensor::sampling::{Sampler, SamplerConfig};
 use vesper_tensor::simd::Kernel;

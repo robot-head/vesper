@@ -1,9 +1,9 @@
 pub mod verdict;
 use std::collections::BTreeMap;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
+use vesper_quarry::Value;
 use vesper_quarry::device::{CrashChoice, FileId, SimDevice};
 use vesper_quarry::store::{Store, StoreErrorKind, StoreLimits, StoreRecovery, Txn};
-use vesper_quarry::Value;
 
 // Tags distinguish variable-length observations from interleaved workloads.
 const COMMIT: u64 = 1;

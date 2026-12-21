@@ -13,7 +13,7 @@ const SUITES: &str = "tests/integration";
 const STANDARD_ROOT: &str = "../..";
 
 // Cargo runs each test from its manifest directory. Nested packages such as
-// crates/vesper-kinetic/gpu share the workspace's native test consumers.
+// crates/vesper-prism-h3/interop share the workspace's native test consumers.
 fn workspace() -> PathBuf {
     let manifest = Path::new(option_env!("CARGO_MANIFEST_DIR").unwrap_or("."));
     manifest

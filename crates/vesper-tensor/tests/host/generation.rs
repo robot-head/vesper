@@ -4,7 +4,7 @@ pub mod verdict;
 use verdict::observe;
 use vesper_tensor::attention::AttentionMode;
 use vesper_tensor::kv::KvFormat;
-use vesper_tensor::llama::{generate_greedy, leaked_sessions, KvCache, Model, Tokenizer, BOS};
+use vesper_tensor::llama::{BOS, KvCache, Model, Tokenizer, generate_greedy, leaked_sessions};
 use vesper_tensor::quant::WeightFormat;
 
 const MODEL: &[u8] = include_bytes!("../../models/stories260K.bin");

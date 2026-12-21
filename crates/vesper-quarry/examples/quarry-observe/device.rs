@@ -1,6 +1,6 @@
 use crate::protocol::{
-    file_word, hex, pattern, CMD_LEN, CMD_READ, CMD_REOPEN, CMD_SECOND, CMD_SETLEN, CMD_SYNC,
-    CMD_WRITE, FILE_WAL,
+    CMD_LEN, CMD_READ, CMD_REOPEN, CMD_SECOND, CMD_SETLEN, CMD_SYNC, CMD_WRITE, FILE_WAL,
+    file_word, hex, pattern,
 };
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

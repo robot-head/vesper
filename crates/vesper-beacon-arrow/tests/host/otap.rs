@@ -4,7 +4,7 @@
 pub mod observe;
 use arrow_ipc::root_as_message;
 use core::num::NonZeroU64;
-use observe::{record, Trace};
+use observe::{Trace, record};
 use std::net::{TcpListener, TcpStream};
 use vesper_beacon::*;
 use vesper_beacon_arrow::otap::proto::ProtoMessage;
@@ -781,7 +781,7 @@ fn protobuf_garbage_is_a_typed_error() {
 /// dictionaries and says so with a typed error on the second payload.
 #[test]
 fn arrow2_reads_the_first_payload_and_rejects_deltas_it_lacks() {
-    use arrow2::io::ipc::read::{read_stream_metadata, StreamReader, StreamState};
+    use arrow2::io::ipc::read::{StreamReader, StreamState, read_stream_metadata};
     let records = records();
     let mut encoder = TraceEncoder::new(EncoderConfig::default());
     let first = encoder

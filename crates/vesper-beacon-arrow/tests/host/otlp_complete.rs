@@ -5,7 +5,7 @@
 
 pub mod observe;
 use core::num::NonZeroU64;
-use observe::{record, Trace};
+use observe::{Trace, record};
 use prost::Message;
 use vesper_beacon::*;
 use vesper_beacon_arrow::otap::proto::ProtoMessage;
@@ -199,8 +199,8 @@ fn structured_attributes_and_bodies_round_trip_through_otap_and_otlp() {
 /// An attribute payload with a hand-written `ser` cell.
 fn ser_attrs_batch(ty: u8, ser: &[u8]) -> BatchArrowRecords {
     use arrow_array::{
-        types::UInt8Type, BinaryArray, DictionaryArray, RecordBatch, StringArray, UInt16Array,
-        UInt8Array,
+        BinaryArray, DictionaryArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+        types::UInt8Type,
     };
     use std::sync::Arc;
     let mut enc = TraceEncoder::new(EncoderConfig::default());

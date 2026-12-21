@@ -1,6 +1,6 @@
 pub mod verdict;
 use verdict::observe;
-use vesper_tensor::{shape::*, Error};
+use vesper_tensor::{Error, shape::*};
 
 observe!(
     canonical_products_are_checked_and_keep_runtime_obligations,

@@ -2,13 +2,13 @@
 //! scan and each point lookup go to the verifier after the threads join.
 pub mod verdict;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
+use vesper_quarry::Value;
 use vesper_quarry::device::SimDevice;
 use vesper_quarry::store::{Store, StoreErrorKind, StoreLimits};
-use vesper_quarry::Value;
 
 const SNAPSHOTS: &str = "reader_snapshots";
 const SNAPSHOT_BATCH: usize = 32;

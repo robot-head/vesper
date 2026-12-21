@@ -1,12 +1,12 @@
 //! Exercise each kernel and send inputs, outputs and typed errors to Vesper.
 pub mod verdict;
 use verdict::observe;
-use vesper_tensor::attention::{paged_gqa_attention, AttentionMode, AttentionShape};
+use vesper_tensor::attention::{AttentionMode, AttentionShape, paged_gqa_attention};
 use vesper_tensor::host::decode_fp16;
 use vesper_tensor::kv::{KvConfig, KvFormat, KvPool};
 use vesper_tensor::ops::{argmax, rms_norm, rope, silu, softmax, swiglu, swiglu_matvec};
 use vesper_tensor::quant::{
-    decode_bf16, encode_bf16, encode_fp16, quantize_q4_0, quantize_q8_0, Matrix, WeightFormat,
+    Matrix, WeightFormat, decode_bf16, encode_bf16, encode_fp16, quantize_q4_0, quantize_q8_0,
 };
 
 /// Deterministic xorshift values in [-1, 1).

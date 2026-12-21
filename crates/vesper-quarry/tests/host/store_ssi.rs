@@ -6,12 +6,12 @@
 //! commits, mixed levels keep SI semantics, and a threaded stress test
 //! keeps an invariant that write skew would break.
 pub mod verdict;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use verdict::observe;
+use vesper_quarry::Value;
 use vesper_quarry::device::SimDevice;
 use vesper_quarry::store::{Isolation, Store, StoreError, StoreErrorKind, StoreLimits, Txn};
-use vesper_quarry::Value;
 
 fn open(ddl: &str) -> Store<SimDevice> {
     let (mut s, _) = Store::open(

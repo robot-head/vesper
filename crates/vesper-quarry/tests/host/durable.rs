@@ -1,8 +1,8 @@
 pub mod verdict;
 use std::collections::BTreeMap;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
 use vesper_quarry::device::{CrashChoice, Device, FileId, FsDevice, SimDevice};
-use vesper_quarry::durable::{Db, DbErrorKind, DbLimits, RecordId, RecoveryReport, Txn, MAX_VALUE};
+use vesper_quarry::durable::{Db, DbErrorKind, DbLimits, MAX_VALUE, RecordId, RecoveryReport, Txn};
 use vesper_quarry::page::PAGE_SIZE;
 const STATE_BATCH: &str = "recovery_states";
 fn capture_rows(trace: &mut Trace, rows: BTreeMap<RecordId, Vec<u8>>, requested: RecordId) {

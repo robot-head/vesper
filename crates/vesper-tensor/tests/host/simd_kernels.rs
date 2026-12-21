@@ -7,7 +7,7 @@ use verdict::observe;
 #[path = "../common/mod.rs"]
 mod common;
 
-use vesper_tensor::attention::{paged_gqa_attention_with, AttentionMode, AttentionShape};
+use vesper_tensor::attention::{AttentionMode, AttentionShape, paged_gqa_attention_with};
 use vesper_tensor::kv::{KvConfig, KvFormat, KvPool};
 use vesper_tensor::quant::{Matrix, WeightFormat};
 use vesper_tensor::simd::{self, ByteElements, DotAcc, Kernel};

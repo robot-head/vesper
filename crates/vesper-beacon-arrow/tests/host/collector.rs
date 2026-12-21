@@ -26,7 +26,7 @@
 #![cfg(feature = "grpc")]
 pub mod observe;
 use core::num::NonZeroU64;
-use observe::{record, Trace};
+use observe::{Trace, record};
 use std::net::{TcpListener as StdListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

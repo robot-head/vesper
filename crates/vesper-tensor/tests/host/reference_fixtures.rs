@@ -2,7 +2,7 @@
 //! vectors in fixtures/reference. Vesper evaluates the reference arithmetic.
 pub mod verdict;
 use verdict::observe;
-use vesper_tensor::formats::{quantize_q4_k, Fp8};
+use vesper_tensor::formats::{Fp8, quantize_q4_k};
 use vesper_tensor::host::decode_fp16;
 use vesper_tensor::quant::{quantize_q4_0, quantize_q8_0};
 

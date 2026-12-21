@@ -1,5 +1,5 @@
 pub mod verdict;
-use verdict::{observe, Trace};
+use verdict::{Trace, observe};
 use vesper_tensor::kv::*;
 fn config(pages: usize, sequences: usize) -> KvConfig {
     KvConfig {

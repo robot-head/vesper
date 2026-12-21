@@ -3,7 +3,7 @@
 //! are concatenated in command order, including full unmodified page images.
 use std::io::{self, Write};
 use std::mem::size_of;
-use vesper_quarry::page::{crc32c, page_crc32c, SlottedPage};
+use vesper_quarry::page::{SlottedPage, crc32c, page_crc32c};
 
 const CREATE: u8 = b'N';
 const IMAGE: u8 = b'B';

@@ -1,6 +1,6 @@
 pub mod verdict;
 use verdict::observe;
-use vesper_tensor::{host::*, Error};
+use vesper_tensor::{Error, host::*};
 
 fn bytes_for(rows: usize, cols: usize) -> Vec<u8> {
     let scales: [u16; 8] = [0x3c00, 0xb800, 1, 0x7bff, 0x8000, 0x0400, 0x3555, 0xbc00];
