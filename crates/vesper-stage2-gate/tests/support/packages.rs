@@ -569,6 +569,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
     ),
+    (
+        "vesper-nexus-wit-replay",
+        "tests/executable/nexus-wit-main, nexus-wit-corpus and nexus-wit-fuzz",
+    ),
     ("vesper-prism-bytes", H3_BUILDS),
     ("vesper-prism-connection", PRISM_PORTS),
     ("vesper-prism-decoder", PRISM_PORTS),
