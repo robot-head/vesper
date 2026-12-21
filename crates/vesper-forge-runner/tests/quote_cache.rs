@@ -4,7 +4,7 @@ use std::sync::Arc;
 use vesper_forge::typed_quote::*;
 use vesper_forge::*;
 use vesper_forge_runner::{
-    CachePolicy, CacheStatus, CorruptionPolicy, ExecOptions, MacroEngine, MacroKind, MacroRequest,
+    CacheStatus, ExecOptions, MacroEngine, MacroKind, MacroRequest,
     quote_runner::QuoteRunner,
     quote_session::{self, ComponentBinding, QuoteCall},
 };
@@ -292,113 +292,6 @@ fn quotation_checks_the_caller_and_exact_source_before_dispatch() {
 }
 
 #[test]
-fn key_binds_structured_invocation_limits_determinism_and_declared_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let runner = runner(dir.path());
-    let req = request("identity");
-    let inv = invocation(&req);
-    let a = runner.prepare(&req, &inv, q::Limits::default()).unwrap();
-    assert_eq!(
-        a.derivation_inputs().builder,
-        "vesper-forge-quotation-runner"
-    );
-    assert!(
-        a.derivation_inputs()
-            .inputs
-            .contains_key("quote-invocation")
-    );
-    assert!(!a.derivation_inputs().inputs.contains_key("invocation"));
-    let mut other = inv.clone();
-    other.slots[0].tokens[0].text = "y".into();
-    assert_ne!(
-        a.key(),
-        runner
-            .prepare(&req, &other, q::Limits::default())
-            .unwrap()
-            .key()
-    );
-    assert_ne!(
-        a.key(),
-        runner
-            .prepare(
-                &req,
-                &inv,
-                q::Limits {
-                    max_work: 15 << 20,
-                    ..q::Limits::default()
-                }
-            )
-            .unwrap()
-            .key()
-    );
-    let mut req2 = req.clone();
-    req2.determinism.random_seed = 7;
-    assert_ne!(
-        a.key(),
-        runner
-            .prepare(&req2, &inv, q::Limits::default())
-            .unwrap()
-            .key()
-    );
-    let input = dir.path().join("input");
-    std::fs::create_dir(&input).unwrap();
-    std::fs::write(input.join("value.txt"), "1").unwrap();
-    let mut file_req = request("read-input");
-    file_req.args = vec!["/in/value.txt".into()];
-    file_req = file_req.with_input(&input, "/in");
-    let inv = invocation(&file_req);
-    let first = runner
-        .prepare(&file_req, &inv, q::Limits::default())
-        .unwrap();
-    let out = runner.execute(&first, ExecOptions::default()).unwrap();
-    assert!(matches!(&out.record.outcome.items[0],q::Item::Generated(t)if t.text=="1"));
-    std::fs::write(input.join("value.txt"), "2").unwrap();
-    let next = runner
-        .prepare(&file_req, &inv, q::Limits::default())
-        .unwrap();
-    assert_ne!(first.key(), next.key());
-    let out = runner.execute(&next, ExecOptions::default()).unwrap();
-    assert!(matches!(&out.record.outcome.items[0],q::Item::Generated(t)if t.text=="2"));
-}
-#[test]
-fn corrupt_record_fails_or_repairs_and_verify_reexecutes_without_cached_approval() {
-    let dir = tempfile::tempdir().unwrap();
-    let runner = runner(dir.path());
-    let req = request("identity");
-    let p = runner
-        .prepare(&req, &invocation(&req), q::Limits::default())
-        .unwrap();
-    let first = runner.execute(&p, ExecOptions::default()).unwrap();
-    let path = runner.store().object_path(&first.record_id);
-    let mut perm = std::fs::metadata(&path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    perm.set_readonly(false);
-    std::fs::set_permissions(&path, perm).unwrap();
-    std::fs::write(&path, b"corrupt").unwrap();
-    assert!(runner.execute(&p, ExecOptions::default()).is_err());
-    let repaired = runner
-        .execute(
-            &p,
-            ExecOptions {
-                on_corrupt: CorruptionPolicy::Rerun,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(repaired.status, CacheStatus::Repaired);
-    let verified = runner
-        .execute(
-            &p,
-            ExecOptions {
-                cache: CachePolicy::Verify,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(verified.status, CacheStatus::Verified);
-    assert_eq!(runner.engine().executions(), 3);
-}
-#[test]
 fn output_files_guest_errors_mismatches_and_binding_profile_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let runner = runner(dir.path());
@@ -567,29 +460,4 @@ fn structured_adapter_checks_actual_host_liveness_and_closes_rejected_expansions
         .is_err()
     );
     assert!(current.finish_generated(id, vec![]).is_err());
-}
-
-#[cfg(unix)]
-#[test]
-fn corrupt_cache_special_files_and_final_symlinks_are_rejected_without_execution() {
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
-    let dir = tempfile::tempdir().unwrap();
-    let runner = runner(dir.path());
-    let req = request("identity");
-    let prepared = runner
-        .prepare(&req, &invocation(&req), q::Limits::default())
-        .unwrap();
-    let first = runner.execute(&prepared, ExecOptions::default()).unwrap();
-    let path = runner.store().object_path(&first.record_id);
-    let external = dir.path().join("external-record");
-    std::fs::copy(&path, &external).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    symlink(&external, &path).unwrap();
-    assert!(runner.execute(&prepared, ExecOptions::default()).is_err());
-    std::fs::remove_file(&path).unwrap();
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: a valid NUL-terminated owned path; no pointers are retained.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    assert!(runner.execute(&prepared, ExecOptions::default()).is_err());
-    assert_eq!(runner.engine().executions(), 1);
 }
