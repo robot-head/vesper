@@ -2,6 +2,14 @@
 // crates/vesper-quarry/src/store/mod.rs. Each runs as one synced system group
 // and requires that no transaction is active.
 use @vesper/quarry::ddl::{DdlPlan, ddl_plan};
+use @vesper/quarry::sql::{
+    SqlCatalog,
+    sql_catalog,
+    sql_catalog_column,
+    sql_catalog_table,
+    sql_default_limits,
+    sql_limit_words,
+};
 use @vesper/quarry-catalog::{
     Meta,
     meta_add_column,
@@ -61,24 +69,6 @@ const COLUMN_NULLABLE: u64 = 3;
 const FIRST_ROW_ID: u64 = 1;
 const NO_TXN: u64 = 0;
 const NO_TS: u64 = 0;
-// `Limits::default()` of crates/vesper-quarry/src/lib.rs, in the order the
-// SQL layer reads them, then the sizes in bytes of a value and of a row.
-const SQL_BYTES: u64 = 65536;
-const TOKENS: u64 = 8192;
-const NODES: u64 = 512;
-const NESTING: u64 = 32;
-const TABLES: u64 = 64;
-const COLUMNS_PER_TABLE: u64 = 128;
-const RELATIONS: u64 = 16;
-const INPUT_ROWS: u64 = 10000;
-const INPUT_BYTES: u64 = 4194304;
-const WORK: u64 = 1000000;
-const INTERMEDIATE_ROWS: u64 = 10000;
-const INTERMEDIATE_BYTES: u64 = 8388608;
-const OUTPUT_ROWS: u64 = 10000;
-const OUTPUT_BYTES: u64 = 4194304;
-const VALUE_BYTES: u64 = 32;
-const ROW_BYTES: u64 = 24;
 const ACTIVE: Str = "DDL requires no active transactions";
 const TABLE_IDS: Str = "table ids";
 const INDEX_IDS: Str = "index ids";
@@ -90,62 +80,35 @@ fn require_idle(in s: Store) -> Result[bool, StoreError] {
     Result::Ok(true)
 }
 
-fn default_limits() -> ChunkSeq[u64] {
-    let mut words = ChunkSeq::new[u64]();
-    words.push(SQL_BYTES);
-    words.push(TOKENS);
-    words.push(NODES);
-    words.push(NESTING);
-    words.push(TABLES);
-    words.push(COLUMNS_PER_TABLE);
-    words.push(RELATIONS);
-    words.push(INPUT_ROWS);
-    words.push(INPUT_BYTES);
-    words.push(WORK);
-    words.push(INTERMEDIATE_ROWS);
-    words.push(INTERMEDIATE_BYTES);
-    words.push(OUTPUT_ROWS);
-    words.push(OUTPUT_BYTES);
-    words.push(VALUE_BYTES);
-    words.push(ROW_BYTES);
-    words
-}
-
-fn push_name(inout words: ChunkSeq[u64], inout text: ChunkSeq[u8], in name: ChunkSeq[u8]) {
-    words.push(text.len());
-    words.push(name.len());
-    text.extend(in name.as_slice());
+// The tables of `meta`, in name order, for the SQL layer.
+pub fn catalog_of(in meta: Meta) -> SqlCatalog {
+    let tables = meta_table_order(in meta);
+    let mut catalog = sql_catalog(tables.len());
+    for k in 0..tables.len() {
+        let t = tables.try_get(k).unwrap_or(0);
+        let name = meta_table_name(in meta, t);
+        let columns = meta_column_count(in meta, t);
+        sql_catalog_table(inout catalog, in name.as_slice(), columns);
+        for c in 0..columns {
+            let column = meta_column_name(in meta, t, c);
+            sql_catalog_column(
+                inout catalog,
+                in column.as_slice(),
+                meta_column_type(in meta, t, c),
+                meta_column_nullable(in meta, t, c)
+            );
+        }
+    }
+    catalog
 }
 
 // The changes `sql` makes to the tables of `meta`, by the SQL layer.
 fn plan_changes(in meta: Meta, in sql: Slice[u8]) -> Result[DdlPlan, StoreError] {
-    let mut words = ChunkSeq::new[u64]();
-    let mut text = ChunkSeq::new[u8]();
-    let tables = meta_table_order(in meta);
-    words.push(tables.len());
-    for k in 0..tables.len() {
-        let t = tables.try_get(k).unwrap_or(0);
-        let name = meta_table_name(in meta, t);
-        push_name(inout words, inout text, in name);
-        let columns = meta_column_count(in meta, t);
-        words.push(columns);
-        for c in 0..columns {
-            let column = meta_column_name(in meta, t, c);
-            push_name(inout words, inout text, in column);
-            words.push(meta_column_type(in meta, t, c));
-            words.push(
-                if meta_column_nullable(in meta, t, c) {
-                    1
-                } else {
-                    0
-                }
-            );
-        }
-    }
-    let limits = default_limits();
+    let catalog = catalog_of(in meta);
+    let limits = sql_limit_words(sql_default_limits());
     let plan = ddl_plan(
-        in words.as_slice(),
-        in text.as_slice(),
+        in catalog.words.as_slice(),
+        in catalog.text.as_slice(),
         meta.catalog_revision,
         in sql,
         in limits.as_slice(),
