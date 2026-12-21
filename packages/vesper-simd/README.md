@@ -30,8 +30,11 @@ features runs it. Only `Baseline128` has code: `Avx2`, `Avx512`, `Sve2` and
 
 `@vesper/simd-host::loaded` runs that machine code. `load(profile)` checks the
 running CPU, maps the code for the host and answers a `Scanner` with its
-metadata, `scan` calls it and `unload` releases the mapping. It supports x86-64
-on Linux, macOS and Windows, and AArch64 on Linux and macOS.
+metadata, `scan` calls it and `unload` releases the mapping. The mapping is the
+operating system's own calls (`packages/vesper-simd-host/sys/`), writable and
+then executable, never both, and the x86-64 CPU check is a CPUID function mapped
+the same way. It supports x86-64 on Linux and Windows, and AArch64 on Linux and
+macOS.
 
 ## Vector profile
 
@@ -57,7 +60,7 @@ aspect ci test-scalable-vectors                # the runtime under QEMU
 ```
 
 The `SIMD host runtime` workflow builds and runs the replay on macOS and Windows
-with the pinned bootstrap `vesper`, so the loaded scanner's C runs on each.
+with the pinned bootstrap `vesper`, so the loaded scanner's system calls run on each.
 
 The object acceptance runs build the emitter with the Stage 2 seed and run its
 objects against scalar references, with guard pages on x86-64 and under QEMU on

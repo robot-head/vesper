@@ -1,7 +1,9 @@
 // The loaded Baseline128 scanner: the machine code of @vesper/simd for this
-// host, in an executable mapping that c/loaded.c owns, behind a run-time check
-// of the CPU's features. `@vesper/simd::scan` is the scanner compiled from
-// source; this one runs the emitted block program itself.
+// host, in an executable mapping, behind a run-time check of the CPU's
+// features. The mapping and the call are system library imports (sys/), and
+// the CPU check is a few instructions this module maps the same way.
+// `@vesper/simd::scan` is the scanner compiled from source; this one runs the
+// emitted block program itself.
 use @vesper/simd::vvec::{ScanCounts};
 use @vesper/simd::{
     Arch,
@@ -17,29 +19,54 @@ use @vesper/simd::{
     support_error,
 };
 
-// The feature bits of `vesper_scanner_features`.
-const FEATURE_SSE3: u32 = 1;
-const FEATURE_SSSE3: u32 = 2;
-const FEATURE_SSE41: u32 = 4;
-const FEATURE_SSE42: u32 = 8;
-const FEATURE_NEON: u32 = 16;
+// The feature bits of CPUID leaf 1, register ECX.
+const CPUID_SSE3: u32 = 0x1;
+const CPUID_SSSE3: u32 = 0x200;
+const CPUID_SSE41: u32 = 0x80000;
+const CPUID_SSE42: u32 = 0x100000;
 
-// The longest host triple.
-const TRIPLE_CAPACITY: u64 = 32;
+// Every target of sys/ is 64-bit.
+const POINTER_BITS: u64 = 64;
+// What the CPUID and `previous protection` results occupy.
+const PROTECTION_BYTES: u64 = 4;
+
+// The `TRIPLE` of sys/target-@TARGET@.vsys, 0 for a target without scanner code.
+const TRIPLE_X86_64_LINUX: u64 = 1;
+const TRIPLE_X86_64_WINDOWS: u64 = 2;
+const TRIPLE_AARCH64_LINUX: u64 = 3;
+const TRIPLE_AARCH64_DARWIN: u64 = 4;
 
 // The mapped scanner and what a cache of its code keys on. `unload` releases
 // the mapping.
 pub linear struct Scanner {
-    image: ScannerImage,
+    code: CodeMap,
+    entry: ScannerEntry,
     pub metadata: CodeMetadata,
 }
 
-fn code_target() -> u64 eff [Ffi[LoadedScanner]] {
-    widen_u64(LoadedScanner::vesper_scanner_code_target())
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
 }
 
-fn host_arch() -> u64 eff [Ffi[LoadedScanner]] {
-    let target = code_target();
+fn host_triple() -> ChunkSeq[u8] {
+    let triple = LoadedScannerTarget::TRIPLE;
+    if triple == TRIPLE_X86_64_LINUX {
+        text("x86_64-unknown-linux-gnu")
+    } else if triple == TRIPLE_X86_64_WINDOWS {
+        text("x86_64-pc-windows-msvc")
+    } else if triple == TRIPLE_AARCH64_LINUX {
+        text("aarch64-unknown-linux-gnu")
+    } else if triple == TRIPLE_AARCH64_DARWIN {
+        text("aarch64-apple-darwin")
+    } else {
+        ChunkSeq::new[u8]()
+    }
+}
+
+fn host_arch() -> u64 {
+    let target = LoadedScannerTarget::CODE_TARGET;
     if target == Target::X86_64 || target == Target::X86_64Windows {
         Arch::X86_64
     } else if target == Target::Aarch64 {
@@ -49,61 +76,171 @@ fn host_arch() -> u64 eff [Ffi[LoadedScanner]] {
     }
 }
 
-// Whether `profile` has a loadable scanner on this host, as a `Support`.
-pub fn host_support(profile: u64) -> u64 eff [Ffi[LoadedScanner]] {
-    let features = LoadedScanner::vesper_scanner_features();
-    let checked = check_features(
-        host_arch(),
-        (features & FEATURE_SSE3) != 0,
-        (features & FEATURE_SSSE3) != 0,
-        (features & FEATURE_SSE41) != 0,
-        (features & FEATURE_SSE42) != 0,
-        (features & FEATURE_NEON) != 0,
+fn unmap(sink code: CodeMap) eff [Ffi[LoadedScanner]] {
+    let base = LoadedScanner::base_of(
+        in code,
+        LoadedScanner::ENTRY_THIRD,
+        LoadedScanner::ENTRY_FOURTH,
     );
-    profile_support(profile, widen_u64(LoadedScanner::vesper_scanner_pointer_bits()), checked)
+    let _ = LoadedScanner::release(sink code, LoadedScanner::RELEASE_FLAGS);
+    let _ = LoadedScanner::release_base(base, 0, LoadedScanner::RELEASE_BASE_FLAGS);
 }
 
-fn host_triple() -> ChunkSeq[u8] eff [Ffi[LoadedScanner]] {
-    let mut name: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](TRIPLE_CAPACITY);
-    name.resize(TRIPLE_CAPACITY, 0);
-    let len = LoadedScanner::vesper_scanner_triple(inout name.as_slice_mut());
-    name.resize(len, 0);
-    name
+// `code` in a mapping of its own, writable first and then executable, or
+// nothing if the system refuses one.
+fn map_code(in code: Slice[u8]) -> Option[CodeMap]
+    eff [Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+    let len = code.len();
+    let mapped = LoadedScanner::map(
+        0,
+        len,
+        LoadedScanner::MAP_THIRD,
+        LoadedScanner::MAP_FOURTH,
+        LoadedScanner::MAP_FD,
+        0,
+    );
+    match mapped {
+        Option::None => Option::None,
+        Option::Some(mapping) => {
+            let mut writable = mapping;
+            let copied = writable.data.try_copy_from(0, in code);
+            let mut previous = ChunkSeq::with_capacity[u8](PROTECTION_BYTES);
+            previous.resize(PROTECTION_BYTES, 0);
+            let sealed = LoadedScanner::seal(
+                in writable,
+                LoadedScanner::EXECUTE,
+                inout previous.as_slice_mut(),
+            );
+            if !copied || sealed == LoadedScanner::SEAL_FAILED {
+                unmap(sink writable);
+                Option::None
+            } else {
+                let base = LoadedScanner::base_of(
+                    in writable,
+                    LoadedScanner::ENTRY_THIRD,
+                    LoadedScanner::ENTRY_FOURTH,
+                );
+                LoadedScannerLibc::clear_cache(base, base +% len, 0);
+                Option::Some(writable)
+            }
+        },
+    }
+}
+
+// `push rbx; mov eax, 1; xor ecx, ecx; cpuid; mov eax, ecx; pop rbx; ret`, the
+// same function under the System V and the Windows x64 conventions.
+fn cpuid_code() -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    code.push(0x53);
+    code.push(0xb8);
+    code.push(0x01);
+    code.push(0x00);
+    code.push(0x00);
+    code.push(0x00);
+    code.push(0x31);
+    code.push(0xc9);
+    code.push(0x0f);
+    code.push(0xa2);
+    code.push(0x89);
+    code.push(0xc8);
+    code.push(0x5b);
+    code.push(0xc3);
+    code
+}
+
+// ECX of CPUID leaf 1 on an x86-64 processor; 0, no feature, if the code
+// cannot be mapped.
+fn cpuid_features() -> u32 eff [Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+    let code = cpuid_code();
+    match map_code(in code.as_slice()) {
+        Option::None => 0,
+        Option::Some(mapping) => {
+            let entry = LoadedScanner::cpuid_of(
+                in mapping,
+                LoadedScanner::ENTRY_THIRD,
+                LoadedScanner::ENTRY_FOURTH,
+            );
+            let features = match entry {
+                Option::Some(cpuid) => LoadedScanner::CpuidEntry(cpuid),
+                Option::None => 0,
+            };
+            unmap(sink mapping);
+            features
+        },
+    }
+}
+
+// Whether `profile` has a loadable scanner on this host, as a `Support`.
+pub fn host_support(profile: u64) -> u64 eff [Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+    let arch = host_arch();
+    let features = if arch == Arch::X86_64 {
+        cpuid_features()
+    } else {
+        0
+    };
+    // AArch64 code is compiled for NEON, so a running one has it.
+    let checked = check_features(
+        arch,
+        (features & CPUID_SSE3) != 0,
+        (features & CPUID_SSSE3) != 0,
+        (features & CPUID_SSE41) != 0,
+        (features & CPUID_SSE42) != 0,
+        arch == Arch::Aarch64,
+    );
+    profile_support(profile, POINTER_BITS, checked)
 }
 
 // The scanner of `profile`, mapped for this host. Refused profiles and hosts
 // raise before anything is mapped.
-pub fn load(profile: u64) -> Scanner eff [Fail[SimdError], Ffi[LoadedScanner]] {
+pub fn load(profile: u64) -> Scanner
+    eff [Fail[SimdError], Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
     match support_error(host_support(profile), profile) {
         Option::Some(e) => Fail::raise(sink e),
         Option::None => {},
     }
-    let target = code_target();
+    let target = LoadedScannerTarget::CODE_TARGET;
     let code = scanner_code(target);
-    let image = match LoadedScanner::vesper_scanner_load(in code.as_slice()) {
-        Option::Some(image) => image,
+    let mapping = match map_code(in code.as_slice()) {
+        Option::Some(mapping) => mapping,
         Option::None => Fail::raise(SimdError::Codegen(target)),
     };
-    let mut cached = metadata(target);
-    cached.target = host_triple();
-    Scanner { image, metadata: cached }
+    let found = LoadedScanner::scanner_of(
+        in mapping,
+        LoadedScanner::ENTRY_THIRD,
+        LoadedScanner::ENTRY_FOURTH,
+    );
+    match found {
+        Option::Some(entry) => {
+            let mut cached = metadata(target);
+            cached.target = host_triple();
+            Scanner { code: mapping, entry, metadata: cached }
+        },
+        Option::None => {
+            unmap(sink mapping);
+            Fail::raise(SimdError::Codegen(target))
+        },
+    }
 }
 
 // Delimiter count and XOR of `data` by the mapped scanner.
 pub fn scan(in scanner: Scanner, in data: Slice[u8], delimiter: u8) -> ScanCounts
-    eff [Ffi[LoadedScanner]] {
-    let mut xor: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](1);
+    eff [Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+    let mut xor = ChunkSeq::with_capacity[u8](1);
     xor.push(0);
-    let matches = LoadedScanner::vesper_scanner_call(
-        in scanner.image,
-        in data,
+    // `data` and `xor` stay borrowed, and so in place, until the call returns.
+    let xor_at = LoadedScannerLibc::address_of_mut(inout xor.as_slice_mut(), 0);
+    let data_at = LoadedScannerLibc::address_of(in data, 0);
+    let matches = LoadedScanner::ScannerEntry(
+        scanner.entry,
+        data_at,
+        data.len(),
         delimiter,
-        inout xor.as_slice_mut(),
+        xor_at,
     );
     ScanCounts { matches, xor: xor.try_get(0).unwrap_or(0) }
 }
 
 pub fn unload(sink scanner: Scanner) eff [Ffi[LoadedScanner]] {
-    let Scanner { image, metadata: _ } = scanner;
-    let _ = LoadedScanner::vesper_scanner_unload(sink image);
+    let Scanner { code, entry: _, metadata: _ } = scanner;
+    unmap(sink code);
 }
