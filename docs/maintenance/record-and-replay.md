@@ -12,6 +12,7 @@ can fail.
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
 | Engines that run whole worlds (`@vesper/kinetic`) | scenes: the words that built an engine, the operations applied to it and the bytes it produced | `tests/executable/kinetic-engines` and `tests/executable/kinetic-diff`, built into executables |
 | Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
+| Devicetree reading (`@vesper/silicon-host`) | the digest of the text that each fixture blob, and each blob with patched bytes, reads as; the blobs themselves | `tests/executable/silicon-devicetree`, built into an executable |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`
