@@ -22,6 +22,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-anvil/snapshot/tests/clone",
     "packages/vesper-anvil/tests/diagnostics",
     "packages/vesper-anvil/tests/public-api",
+    "packages/vesper-asm",
     "packages/vesper-ast",
     "packages/vesper-audit-core",
     "packages/vesper-aura",
