@@ -313,18 +313,6 @@ LOOM_CRATES = {
             vsys = ["watch-linux.vsys"],
         ),
     ],
-    "crates/vesper-chrono": [
-        struct(
-            name = "perf_package_aarch64",
-            directory = "vesper-perf/aarch64",
-            vsys = ["perf.vsys"],
-        ),
-        struct(
-            name = "perf_package_x86_64",
-            directory = "vesper-perf/x86_64",
-            vsys = ["perf.vsys"],
-        ),
-    ],
     "crates/vesper-ebpf": [
         struct(
             name = "port_package",

@@ -1217,6 +1217,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-shadow-live",
         "@vesper/shadow-live, the hardware-isolated halves of the differential shadow harness (`run_isolated` and `run_live` over @vesper/isolation) in Vesper, replayed by the native executable tests/executable/shadow-live (no Stage 2 object: nothing links it yet)",
     ),
+    (
+        "vesper-chrono-capture",
+        "@vesper/chrono-capture, the hardware branch trace of one child process (PMU discovery, child launch and the capture session), replayed by the native executable tests/executable/chrono-capture (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-chrono-perf",
+        "@vesper/chrono-perf, the Linux perf_event_open edge and ring drains of @vesper/chrono-capture, replayed by the native executable tests/executable/chrono-capture",
+    ),
 ];
 
 pub fn compiler_package_probe(
