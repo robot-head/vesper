@@ -31,26 +31,47 @@ fn entry_error() -> Error {
     Error::Request("invalid or repeated shader entry")
 }
 
+/// Whether the entry list is within the library's count and name-length
+/// limits, so that packing it allocates a bounded buffer.
+fn entries_in_bounds(entries: &[&str]) -> bool {
+    entries.len() <= binding::MAX_ENTRIES as usize
+        && entries
+            .iter()
+            .all(|entry| entry.len() <= binding::MAX_ENTRY as usize)
+}
+
 /// The entry names as the Vesper library reads them: each behind a
-/// four-byte little-endian length.
-fn pack_entries(entries: &[&str]) -> Result<Vec<u8>, Error> {
+/// four-byte little-endian length. The caller has checked the bounds.
+fn pack_entries(entries: &[&str]) -> Vec<u8> {
     let mut packed = Vec::new();
     for entry in entries {
-        let len = u32::try_from(entry.len()).map_err(|_| entry_error())?;
+        let len = entry.len() as u32;
         packed.extend_from_slice(&len.to_le_bytes());
         packed.extend_from_slice(entry.as_bytes());
     }
-    Ok(packed)
+    packed
 }
 
-/// Check a request and return its packed entry names.
+/// Check a request and return its packed entry names. A list outside the
+/// limits is answered without packing it, so the source is still checked
+/// first.
 pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<Vec<u8>, Error> {
-    let packed = pack_entries(entries)?;
-    match binding::validate_request(source.as_bytes(), &packed, entries.len() as u64) {
-        binding::REQ_OK => Ok(packed),
+    let in_bounds = entries_in_bounds(entries);
+    let packed = if in_bounds {
+        pack_entries(entries)
+    } else {
+        Vec::new()
+    };
+    let status = binding::validate_request(source.as_bytes(), &packed, entries.len() as u64);
+    match status {
         binding::REQ_BAD_SOURCE => {
             Err(Error::Request("invalid shader source size or embedded NUL"))
         }
+        _ if entries.len() > binding::MAX_ENTRIES as usize => {
+            Err(Error::Request("invalid shader entry count"))
+        }
+        _ if !in_bounds => Err(entry_error()),
+        binding::REQ_OK => Ok(packed),
         binding::REQ_BAD_ENTRY_COUNT => Err(Error::Request("invalid shader entry count")),
         _ => Err(entry_error()),
     }
@@ -143,7 +164,7 @@ pub(crate) fn decode_bundle(
     entries: &[&str],
     selection: Targets,
 ) -> Result<Vec<Decoded>, Error> {
-    let packed = pack_entries(entries)?;
+    let packed = pack_entries(entries);
     let frame = binding::decode_bundle(data, &packed, entries.len() as u64, selection.selection());
     let mut frame = Frame(&frame);
     let status = frame.word()?;
@@ -1010,7 +1031,7 @@ mod differential_tests {
 
         let identity = blake3::hash(b"guest");
         let long_source = "x".repeat(ABBA_SOURCE_BYTES);
-        let packed = pack_entries(&entries).unwrap();
+        let packed = pack_entries(&entries);
         abba_measure(
             "request_key",
             ABBA_ITERS_WIRE,

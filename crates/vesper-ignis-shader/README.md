@@ -5,7 +5,7 @@ Ignis runs the Slang compiler as a WASI Preview 1 command inside
 has no dependency on a system Slang installation. Only the build needs
 the SDK.
 
-Request validation and keys, SPIR-V 1.6 entry and stage checks, the assembly of the guest's bundle with its JSON reflection, wire-record verification and the cache checksum are the Vesper library `@vesper/ignis-shader` in [vesper/](vesper), linked through `port/binding.rs`. This crate runs the guest in Wasmtime through the Loom sandbox and reads and writes the cache files. The `vesper-wgsl` feature adds the Vesper [WGSL compiler](vesper/wgsl/README.md). The Rust readers the library replaced are the references of the differential tests under `cfg(test)`.
+Request validation and keys, SPIR-V 1.6 entry and stage checks, the assembly of the guest's bundle with its JSON reflection, wire-record verification and the cache checksum are the Vesper library `@vesper/ignis-shader` in [vesper/](vesper), linked through `port/binding.rs`. This crate runs the guest in Wasmtime through the Loom sandbox and reads and writes the cache files. The `vesper-wgsl` feature adds the Vesper [WGSL compiler](vesper/wgsl/README.md). Rust reference implementations of the same checks serve as the oracles of the differential tests under `cfg(test)`.
 
 ## Build the guest on Linux
 
