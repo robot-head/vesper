@@ -1,7 +1,8 @@
 // Replays the golden of the @vesper/chorus front end: each recorded source
 // is parsed, projected, checked for duality and explored again, and the text
 // of the answers must be the recorded one. The hand-written cases cover
-// endpoints that no projection produces and sources too large to record.
+// endpoints that no projection produces, sources too large to record and the
+// projection examples of the Lean models.
 // The exit status is the number of the first failed check, 0 when all pass.
 use @vesper/chorus::{C};
 use @vesper/chorus::choreography::{
@@ -50,11 +51,21 @@ const OPEN_BLOCKS: u64 = 2000;
 const MESSAGES_WITHIN: u64 = 250;
 const MESSAGES_PAST: u64 = 260;
 
+// The choreographies the Lean duality models state, as source.
+const APPEND: Str = "roles Leader, Follower;\nLeader -> Follower: AppendEntries(AppendBatch);\nFollower: persist;\nFollower -> Leader {\n    Accept(AppendAck) { }\n    Reject(AppendAck) { }\n}\n";
+const VOTE: Str = "roles Candidate, Voter;\nCandidate -> Voter: RequestVote(VoteReq);\nVoter -> Candidate {\n    Grant(VoteResp) { }\n    Deny(VoteResp) { }\n}\n";
+const HEARTBEAT_LOOP: Str = "roles Leader, Follower;\nrec Loop { Leader -> Follower {\n    AppendEntries() { Follower -> Leader: Accept(); continue Loop; }\n    Stop() { }\n} }";
+const COMMIT_NOTIFY: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Replica {\n    Commit() { Replica -> Client: Committed(); }\n    Abort() { Replica -> Client: Aborted(); }\n}";
+const STREAMING_LOOP: Str = "roles Coordinator, Replica, Client;\nrec Loop { Coordinator -> Replica {\n    More() { Replica -> Client: Item(); continue Loop; }\n    Fin() { Replica -> Client: Fin(); }\n} }";
+const ABSENT_LOOP: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Client: Done();\nrec Loop { Coordinator -> Replica { Ping() { continue Loop; } Stop() { } } }";
+const CONFLICT: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Replica {\n    Commit() { Replica -> Client: Committed(); }\n    Abort() { Client -> Replica: Aborted(); }\n}";
+
 // The failed check, as the exit status.
 const BAD_ROWS: u64 = 1;
 const BAD_ENDPOINTS: u64 = 2;
 const BAD_LIMITS: u64 = 3;
 const BAD_SIZES: u64 = 4;
+const BAD_MODELS: u64 = 5;
 
 fn add_text(inout o: ChunkSeq[u8], in s: Str) {
     o.extend(in s.as_bytes());
@@ -297,6 +308,75 @@ fn sizes() -> bool {
     oversize && too_large && too_deep && too_long && within.len() > 0
 }
 
+// Whether the first two roles of `source` project to dual local types.
+fn first_two_dual(in source: Str) -> bool {
+    let mut c = parsed(in source.as_bytes());
+    if rejected(in c) {
+        return false;
+    }
+    let a = role_projection(inout c, 0);
+    let b = role_projection(inout c, 1);
+    !unprojected(in c) && are_dual(inout c, 0, a, 1, b)
+}
+
+// Whether role `name` of `source` projects to the local type written `want`.
+fn projects_to(in source: Str, in name: Str, in want: Str) -> bool {
+    let mut c = parsed(in source.as_bytes());
+    if rejected(in c) {
+        return false;
+    }
+    let r = role_index(in c, in name.as_bytes());
+    let l = role_projection(inout c, r);
+    if unprojected(in c) {
+        return false;
+    }
+    let mut got = ChunkSeq::new[u8]();
+    render_local(in c, l, inout got);
+    is_text(in got, want)
+}
+
+fn has_no_projection(in source: Str, in name: Str) -> bool {
+    let mut c = parsed(in source.as_bytes());
+    if rejected(in c) {
+        return false;
+    }
+    let r = role_index(in c, in name.as_bytes());
+    let _ = role_projection(inout c, r);
+    unprojected(in c)
+}
+
+// The projection examples of the Lean models under lean/ChorusQuorum: the
+// modelled exchanges are dual, a loop projects to dual recursive types, a
+// role that is told a choice later offers both labels, a role absent from a
+// loop ends, and a send that conflicts with a receive has no projection.
+fn models() -> bool {
+    let exchanges = first_two_dual(in APPEND)
+        && first_two_dual(in VOTE)
+        && first_two_dual(in HEARTBEAT_LOOP);
+    let heartbeat = projects_to(
+        in HEARTBEAT_LOOP,
+        in "Leader",
+        in "rec Loop { select Follower { AppendEntries(): Follower?Accept(); continue Loop, Stop(): end } }",
+    );
+    let notify = projects_to(
+        in COMMIT_NOTIFY,
+        in "Client",
+        in "offer Replica { Aborted(): end, Committed(): end }",
+    );
+    let streaming = projects_to(
+        in STREAMING_LOOP,
+        in "Client",
+        in "rec Loop { offer Replica { Fin(): end, Item(): continue Loop } }",
+    );
+    let absent = projects_to(in ABSENT_LOOP, in "Client", in "Coordinator?Done(); end");
+    exchanges
+        && heartbeat
+        && notify
+        && streaming
+        && absent
+        && has_no_projection(in CONFLICT, in "Client")
+}
+
 pub fn main() -> u64 {
     if !replay_rows() {
         BAD_ROWS
@@ -306,6 +386,8 @@ pub fn main() -> u64 {
         BAD_LIMITS
     } else if !sizes() {
         BAD_SIZES
+    } else if !models() {
+        BAD_MODELS
     } else {
         0
     }
