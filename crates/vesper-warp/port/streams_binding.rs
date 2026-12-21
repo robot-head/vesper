@@ -890,15 +890,15 @@ impl<'a> PacketFramesRef<'a> {
 /// Owned handle of a Vesper `StreamSet` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_warp_streams_StreamSet_drop`.
 pub struct StreamSet {
-    words: [u64; 78],
+    words: [u64; 79],
 }
 
 impl StreamSet {
     /// # Safety
     /// `words` must hold a `StreamSet` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 78];
-        owned.copy_from_slice(&words[..78]);
+        let mut owned = [0u64; 79];
+        owned.copy_from_slice(&words[..79]);
         Self { words: owned }
     }
 
@@ -1090,57 +1090,61 @@ impl<'a> StreamSetRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[50]) }
     }
-    pub fn events(&self) -> vesper_port_abi::SeqRef<'a, StreamEvent> {
+    pub fn scratch_frames(&self) -> vesper_port_abi::SeqRef<'a, SentFrame> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[51]) }
     }
-    pub fn ev_head(&self) -> u64 {
+    pub fn events(&self) -> vesper_port_abi::SeqRef<'a, StreamEvent> {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[52..])
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[52]) }
     }
-    pub fn ev_count(&self) -> u64 {
+    pub fn ev_head(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[53..])
     }
-    pub fn rr(&self) -> u64 {
+    pub fn ev_count(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[54..])
     }
+    pub fn rr(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[55..])
+    }
     pub fn stats(&self) -> StreamStats {
         let w: &'a [u64] = self.words;
-        <StreamStats as Abi>::get(&w[55..])
+        <StreamStats as Abi>::get(&w[56..])
     }
     pub fn new_cids(&self) -> vesper_port_abi::SeqRef<'a, NewCid> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[70]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[71]) }
     }
     pub fn cid_bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[71]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[72]) }
     }
     pub fn cid_tokens(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[72]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[73]) }
     }
     pub fn retire_cids(&self) -> vesper_port_abi::SeqRef<'a, RetireCid> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[73]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[74]) }
     }
     pub fn has_token(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[74..])
+        <bool as Abi>::get(&w[75..])
     }
     pub fn token_pending(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[75..])
+        <bool as Abi>::get(&w[76..])
     }
     pub fn token_len(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[76..])
+        <u64 as Abi>::get(&w[77..])
     }
     pub fn token_bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[77]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[78]) }
     }
 }
 
@@ -1294,40 +1298,6 @@ unsafe extern "C" {
     fn vesper_warp_streams_take_recv_slot(set: *mut u64) -> i64;
     fn vesper_warp_streams_take_send_slot(set: *mut u64) -> i64;
     fn vesper_warp_streams_words_of(cap: i64) -> i64;
-    fn vesper_warp_streams_BIDI() -> i64;
-    fn vesper_warp_streams_BITS_PER_WORD() -> i64;
-    fn vesper_warp_streams_CONNECTION_ID_LIMIT_ERROR() -> i64;
-    fn vesper_warp_streams_CREDIT_UPDATE_DIVISOR() -> i64;
-    fn vesper_warp_streams_CRYPTO_BUFFER_EXCEEDED() -> i64;
-    fn vesper_warp_streams_CRYPTO_HEADER_MAX() -> i64;
-    fn vesper_warp_streams_DEFAULT_URGENCY() -> i64;
-    fn vesper_warp_streams_FINAL_SIZE_ERROR() -> i64;
-    fn vesper_warp_streams_FLOW_CONTROL_ERROR() -> i64;
-    fn vesper_warp_streams_FRAME_ENCODING_ERROR() -> i64;
-    fn vesper_warp_streams_FRAME_TYPE_CRYPTO() -> i64;
-    fn vesper_warp_streams_KINDS() -> i64;
-    fn vesper_warp_streams_MAX_CID_FRAMES() -> i64;
-    fn vesper_warp_streams_MAX_CID_LEN() -> i64;
-    fn vesper_warp_streams_MAX_FRAMES_PER_PACKET() -> i64;
-    fn vesper_warp_streams_MAX_NEW_TOKEN_LEN() -> i64;
-    fn vesper_warp_streams_MAX_URGENCY() -> i64;
-    fn vesper_warp_streams_MIN_STREAM_FRAME_ROOM() -> i64;
-    fn vesper_warp_streams_NONE() -> i64;
-    fn vesper_warp_streams_PROTOCOL_VIOLATION() -> i64;
-    fn vesper_warp_streams_REFUSED_BITS() -> i64;
-    fn vesper_warp_streams_RESET_TOKEN_LEN() -> i64;
-    fn vesper_warp_streams_SPACES() -> i64;
-    fn vesper_warp_streams_SPACE_APPLICATION() -> i64;
-    fn vesper_warp_streams_STREAM_ID_INDEX_SHIFT() -> i64;
-    fn vesper_warp_streams_STREAM_ID_INITIATOR_BIT() -> i64;
-    fn vesper_warp_streams_STREAM_ID_UNI_BIT() -> i64;
-    fn vesper_warp_streams_STREAM_LIMIT_ERROR() -> i64;
-    fn vesper_warp_streams_STREAM_STATE_ERROR() -> i64;
-    fn vesper_warp_streams_UNI() -> i64;
-    fn vesper_warp_streams_VARINT_MAX() -> i64;
-    fn vesper_warp_streams_VERDICT_ACCEPTED() -> i64;
-    fn vesper_warp_streams_VERDICT_LIMITS_OUT_OF_RANGE() -> i64;
-    fn vesper_warp_streams_VERDICT_REDUCED() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `warp_streams`.
@@ -2078,7 +2048,7 @@ pub fn set_len(s: &StreamSet) -> u64 {
 
 /// Calls `set_new` of the Vesper library `warp_streams` (`vesper_warp_streams_set_new`).
 pub fn set_new(server: bool, cfg: SetConfig, peer: vesper__warp__PeerParams) -> Result<StreamSet, vesper__warp__CfgErr> {
-    let mut result = [0u64; 78];
+    let mut result = [0u64; 79];
     let mut arg_cfg = [0u64; <SetConfig as Abi>::WORDS];
     Abi::put(&cfg, &mut arg_cfg);
     let mut arg_peer = [0u64; <vesper__warp__PeerParams as Abi>::WORDS];
@@ -2549,308 +2519,70 @@ pub fn words_of(cap: u64) -> u64 {
     raw as u64
 }
 
-/// Calls `BIDI` of the Vesper library `warp_streams` (`vesper_warp_streams_BIDI`).
-pub fn BIDI() -> u64 {
-    // SAFETY: `vesper_warp_streams_BIDI` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_BIDI() };
-    raw as u64
-}
+pub const BIDI: u64 = 0;
 
-/// Calls `BITS_PER_WORD` of the Vesper library `warp_streams` (`vesper_warp_streams_BITS_PER_WORD`).
-pub fn BITS_PER_WORD() -> u64 {
-    // SAFETY: `vesper_warp_streams_BITS_PER_WORD` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_BITS_PER_WORD() };
-    raw as u64
-}
+pub const BITS_PER_WORD: u64 = 64;
 
-/// Calls `CONNECTION_ID_LIMIT_ERROR` of the Vesper library `warp_streams` (`vesper_warp_streams_CONNECTION_ID_LIMIT_ERROR`).
-pub fn CONNECTION_ID_LIMIT_ERROR() -> u64 {
-    // SAFETY: `vesper_warp_streams_CONNECTION_ID_LIMIT_ERROR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_CONNECTION_ID_LIMIT_ERROR() };
-    raw as u64
-}
+pub const CONNECTION_ID_LIMIT_ERROR: u64 = 9;
 
-/// Calls `CREDIT_UPDATE_DIVISOR` of the Vesper library `warp_streams` (`vesper_warp_streams_CREDIT_UPDATE_DIVISOR`).
-pub fn CREDIT_UPDATE_DIVISOR() -> u64 {
-    // SAFETY: `vesper_warp_streams_CREDIT_UPDATE_DIVISOR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_CREDIT_UPDATE_DIVISOR() };
-    raw as u64
-}
+pub const CREDIT_UPDATE_DIVISOR: u64 = 2;
 
-/// Calls `CRYPTO_BUFFER_EXCEEDED` of the Vesper library `warp_streams` (`vesper_warp_streams_CRYPTO_BUFFER_EXCEEDED`).
-pub fn CRYPTO_BUFFER_EXCEEDED() -> u64 {
-    // SAFETY: `vesper_warp_streams_CRYPTO_BUFFER_EXCEEDED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_CRYPTO_BUFFER_EXCEEDED() };
-    raw as u64
-}
+pub const CRYPTO_BUFFER_EXCEEDED: u64 = 13;
 
-/// Calls `CRYPTO_HEADER_MAX` of the Vesper library `warp_streams` (`vesper_warp_streams_CRYPTO_HEADER_MAX`).
-pub fn CRYPTO_HEADER_MAX() -> u64 {
-    // SAFETY: `vesper_warp_streams_CRYPTO_HEADER_MAX` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_CRYPTO_HEADER_MAX() };
-    raw as u64
-}
+pub const CRYPTO_HEADER_MAX: u64 = 13;
 
-/// Calls `DEFAULT_URGENCY` of the Vesper library `warp_streams` (`vesper_warp_streams_DEFAULT_URGENCY`).
-pub fn DEFAULT_URGENCY() -> u64 {
-    // SAFETY: `vesper_warp_streams_DEFAULT_URGENCY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_DEFAULT_URGENCY() };
-    raw as u64
-}
+pub const DEFAULT_URGENCY: u64 = 3;
 
-/// Calls `FINAL_SIZE_ERROR` of the Vesper library `warp_streams` (`vesper_warp_streams_FINAL_SIZE_ERROR`).
-pub fn FINAL_SIZE_ERROR() -> u64 {
-    // SAFETY: `vesper_warp_streams_FINAL_SIZE_ERROR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_FINAL_SIZE_ERROR() };
-    raw as u64
-}
+pub const FINAL_SIZE_ERROR: u64 = 6;
 
-/// Calls `FLOW_CONTROL_ERROR` of the Vesper library `warp_streams` (`vesper_warp_streams_FLOW_CONTROL_ERROR`).
-pub fn FLOW_CONTROL_ERROR() -> u64 {
-    // SAFETY: `vesper_warp_streams_FLOW_CONTROL_ERROR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_FLOW_CONTROL_ERROR() };
-    raw as u64
-}
+pub const FLOW_CONTROL_ERROR: u64 = 3;
 
-/// Calls `FRAME_ENCODING_ERROR` of the Vesper library `warp_streams` (`vesper_warp_streams_FRAME_ENCODING_ERROR`).
-pub fn FRAME_ENCODING_ERROR() -> u64 {
-    // SAFETY: `vesper_warp_streams_FRAME_ENCODING_ERROR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_FRAME_ENCODING_ERROR() };
-    raw as u64
-}
+pub const FRAME_ENCODING_ERROR: u64 = 7;
 
-/// Calls `FRAME_TYPE_CRYPTO` of the Vesper library `warp_streams` (`vesper_warp_streams_FRAME_TYPE_CRYPTO`).
-pub fn FRAME_TYPE_CRYPTO() -> u64 {
-    // SAFETY: `vesper_warp_streams_FRAME_TYPE_CRYPTO` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_FRAME_TYPE_CRYPTO() };
-    raw as u64
-}
+pub const FRAME_TYPE_CRYPTO: u64 = 6;
 
-/// Calls `KINDS` of the Vesper library `warp_streams` (`vesper_warp_streams_KINDS`).
-pub fn KINDS() -> u64 {
-    // SAFETY: `vesper_warp_streams_KINDS` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_KINDS() };
-    raw as u64
-}
+pub const KINDS: u64 = 2;
 
-/// Calls `MAX_CID_FRAMES` of the Vesper library `warp_streams` (`vesper_warp_streams_MAX_CID_FRAMES`).
-pub fn MAX_CID_FRAMES() -> u64 {
-    // SAFETY: `vesper_warp_streams_MAX_CID_FRAMES` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_MAX_CID_FRAMES() };
-    raw as u64
-}
+pub const MAX_CID_FRAMES: u64 = 8;
 
-/// Calls `MAX_CID_LEN` of the Vesper library `warp_streams` (`vesper_warp_streams_MAX_CID_LEN`).
-pub fn MAX_CID_LEN() -> u64 {
-    // SAFETY: `vesper_warp_streams_MAX_CID_LEN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_MAX_CID_LEN() };
-    raw as u64
-}
+pub const MAX_CID_LEN: u64 = 20;
 
-/// Calls `MAX_FRAMES_PER_PACKET` of the Vesper library `warp_streams` (`vesper_warp_streams_MAX_FRAMES_PER_PACKET`).
-pub fn MAX_FRAMES_PER_PACKET() -> u64 {
-    // SAFETY: `vesper_warp_streams_MAX_FRAMES_PER_PACKET` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_MAX_FRAMES_PER_PACKET() };
-    raw as u64
-}
+pub const MAX_FRAMES_PER_PACKET: u64 = 16;
 
-/// Calls `MAX_NEW_TOKEN_LEN` of the Vesper library `warp_streams` (`vesper_warp_streams_MAX_NEW_TOKEN_LEN`).
-pub fn MAX_NEW_TOKEN_LEN() -> u64 {
-    // SAFETY: `vesper_warp_streams_MAX_NEW_TOKEN_LEN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_MAX_NEW_TOKEN_LEN() };
-    raw as u64
-}
+pub const MAX_NEW_TOKEN_LEN: u64 = 128;
 
-/// Calls `MAX_URGENCY` of the Vesper library `warp_streams` (`vesper_warp_streams_MAX_URGENCY`).
-pub fn MAX_URGENCY() -> u64 {
-    // SAFETY: `vesper_warp_streams_MAX_URGENCY` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_MAX_URGENCY() };
-    raw as u64
-}
+pub const MAX_URGENCY: u64 = 7;
 
-/// Calls `MIN_STREAM_FRAME_ROOM` of the Vesper library `warp_streams` (`vesper_warp_streams_MIN_STREAM_FRAME_ROOM`).
-pub fn MIN_STREAM_FRAME_ROOM() -> u64 {
-    // SAFETY: `vesper_warp_streams_MIN_STREAM_FRAME_ROOM` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_MIN_STREAM_FRAME_ROOM() };
-    raw as u64
-}
+pub const MIN_STREAM_FRAME_ROOM: u64 = 8;
 
-/// Calls `NONE` of the Vesper library `warp_streams` (`vesper_warp_streams_NONE`).
-pub fn NONE() -> u64 {
-    // SAFETY: `vesper_warp_streams_NONE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_NONE() };
-    raw as u64
-}
+pub const NONE: u64 = 18446744073709551615;
 
-/// Calls `PROTOCOL_VIOLATION` of the Vesper library `warp_streams` (`vesper_warp_streams_PROTOCOL_VIOLATION`).
-pub fn PROTOCOL_VIOLATION() -> u64 {
-    // SAFETY: `vesper_warp_streams_PROTOCOL_VIOLATION` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_PROTOCOL_VIOLATION() };
-    raw as u64
-}
+pub const PROTOCOL_VIOLATION: u64 = 10;
 
-/// Calls `REFUSED_BITS` of the Vesper library `warp_streams` (`vesper_warp_streams_REFUSED_BITS`).
-pub fn REFUSED_BITS() -> u64 {
-    // SAFETY: `vesper_warp_streams_REFUSED_BITS` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_REFUSED_BITS() };
-    raw as u64
-}
+pub const REFUSED_BITS: u64 = 64;
 
-/// Calls `RESET_TOKEN_LEN` of the Vesper library `warp_streams` (`vesper_warp_streams_RESET_TOKEN_LEN`).
-pub fn RESET_TOKEN_LEN() -> u64 {
-    // SAFETY: `vesper_warp_streams_RESET_TOKEN_LEN` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_RESET_TOKEN_LEN() };
-    raw as u64
-}
+pub const RESET_TOKEN_LEN: u64 = 16;
 
-/// Calls `SPACES` of the Vesper library `warp_streams` (`vesper_warp_streams_SPACES`).
-pub fn SPACES() -> u64 {
-    // SAFETY: `vesper_warp_streams_SPACES` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_SPACES() };
-    raw as u64
-}
+pub const SPACES: u64 = 3;
 
-/// Calls `SPACE_APPLICATION` of the Vesper library `warp_streams` (`vesper_warp_streams_SPACE_APPLICATION`).
-pub fn SPACE_APPLICATION() -> u64 {
-    // SAFETY: `vesper_warp_streams_SPACE_APPLICATION` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_SPACE_APPLICATION() };
-    raw as u64
-}
+pub const SPACE_APPLICATION: u64 = 2;
 
-/// Calls `STREAM_ID_INDEX_SHIFT` of the Vesper library `warp_streams` (`vesper_warp_streams_STREAM_ID_INDEX_SHIFT`).
-pub fn STREAM_ID_INDEX_SHIFT() -> u64 {
-    // SAFETY: `vesper_warp_streams_STREAM_ID_INDEX_SHIFT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_STREAM_ID_INDEX_SHIFT() };
-    raw as u64
-}
+pub const STREAM_ID_INDEX_SHIFT: u64 = 2;
 
-/// Calls `STREAM_ID_INITIATOR_BIT` of the Vesper library `warp_streams` (`vesper_warp_streams_STREAM_ID_INITIATOR_BIT`).
-pub fn STREAM_ID_INITIATOR_BIT() -> u64 {
-    // SAFETY: `vesper_warp_streams_STREAM_ID_INITIATOR_BIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_STREAM_ID_INITIATOR_BIT() };
-    raw as u64
-}
+pub const STREAM_ID_INITIATOR_BIT: u64 = 1;
 
-/// Calls `STREAM_ID_UNI_BIT` of the Vesper library `warp_streams` (`vesper_warp_streams_STREAM_ID_UNI_BIT`).
-pub fn STREAM_ID_UNI_BIT() -> u64 {
-    // SAFETY: `vesper_warp_streams_STREAM_ID_UNI_BIT` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_STREAM_ID_UNI_BIT() };
-    raw as u64
-}
+pub const STREAM_ID_UNI_BIT: u64 = 2;
 
-/// Calls `STREAM_LIMIT_ERROR` of the Vesper library `warp_streams` (`vesper_warp_streams_STREAM_LIMIT_ERROR`).
-pub fn STREAM_LIMIT_ERROR() -> u64 {
-    // SAFETY: `vesper_warp_streams_STREAM_LIMIT_ERROR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_STREAM_LIMIT_ERROR() };
-    raw as u64
-}
+pub const STREAM_LIMIT_ERROR: u64 = 4;
 
-/// Calls `STREAM_STATE_ERROR` of the Vesper library `warp_streams` (`vesper_warp_streams_STREAM_STATE_ERROR`).
-pub fn STREAM_STATE_ERROR() -> u64 {
-    // SAFETY: `vesper_warp_streams_STREAM_STATE_ERROR` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_STREAM_STATE_ERROR() };
-    raw as u64
-}
+pub const STREAM_STATE_ERROR: u64 = 5;
 
-/// Calls `UNI` of the Vesper library `warp_streams` (`vesper_warp_streams_UNI`).
-pub fn UNI() -> u64 {
-    // SAFETY: `vesper_warp_streams_UNI` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_UNI() };
-    raw as u64
-}
+pub const UNI: u64 = 1;
 
-/// Calls `VARINT_MAX` of the Vesper library `warp_streams` (`vesper_warp_streams_VARINT_MAX`).
-pub fn VARINT_MAX() -> u64 {
-    // SAFETY: `vesper_warp_streams_VARINT_MAX` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_VARINT_MAX() };
-    raw as u64
-}
+pub const VARINT_MAX: u64 = 4611686018427387903;
 
-/// Calls `VERDICT_ACCEPTED` of the Vesper library `warp_streams` (`vesper_warp_streams_VERDICT_ACCEPTED`).
-pub fn VERDICT_ACCEPTED() -> u64 {
-    // SAFETY: `vesper_warp_streams_VERDICT_ACCEPTED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_VERDICT_ACCEPTED() };
-    raw as u64
-}
+pub const VERDICT_ACCEPTED: u64 = 0;
 
-/// Calls `VERDICT_LIMITS_OUT_OF_RANGE` of the Vesper library `warp_streams` (`vesper_warp_streams_VERDICT_LIMITS_OUT_OF_RANGE`).
-pub fn VERDICT_LIMITS_OUT_OF_RANGE() -> u64 {
-    // SAFETY: `vesper_warp_streams_VERDICT_LIMITS_OUT_OF_RANGE` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_VERDICT_LIMITS_OUT_OF_RANGE() };
-    raw as u64
-}
+pub const VERDICT_LIMITS_OUT_OF_RANGE: u64 = 2;
 
-/// Calls `VERDICT_REDUCED` of the Vesper library `warp_streams` (`vesper_warp_streams_VERDICT_REDUCED`).
-pub fn VERDICT_REDUCED() -> u64 {
-    // SAFETY: `vesper_warp_streams_VERDICT_REDUCED` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_VERDICT_REDUCED() };
-    raw as u64
-}
+pub const VERDICT_REDUCED: u64 = 1;
