@@ -41,9 +41,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-bench-facts",
     "packages/vesper-bench-kernel",
     "packages/vesper-bench-kernel/timing",
-<<<<<<< ours
     "packages/vesper-bench-layout",
-=======
     "packages/vesper-bench-pmu",
     "packages/vesper-bench-pmu/alloc",
     "packages/vesper-bench-pmu/events",
@@ -53,7 +51,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-bench-pmu/rdpmc",
     "packages/vesper-bench-pmu/rdpmc/arm",
     "packages/vesper-bench-pmu/rdpmc/counter",
->>>>>>> theirs
     "packages/vesper-bench-run",
     "packages/vesper-bounds-hoist",
     "packages/vesper-build-viz",
