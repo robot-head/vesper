@@ -1,0 +1,499 @@
+// Live checks of @vesper/ignis-vulkan-render: the meshlet scene rendered by
+// compute kernels. Each check prints one line and the program exits 0 only when
+// every check passed. The Vulkan validation layer
+// (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on its
+// own; the CI task fails on any of them.
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/ignis-vulkan-device::device::{Device, close, config_default, open};
+use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
+use @vesper/ignis-vulkan-render::renderer::{
+    Receipt,
+    Renderer,
+    Submitted,
+    renderer_create,
+    renderer_destroy,
+    renderer_farthest_depth,
+    renderer_pixels,
+    renderer_submit,
+    renderer_visible,
+    renderer_wait,
+};
+use @vesper/ignis-vulkan-render::status::{RenderStatus, render_ok};
+use @vesper/ignis-vulkan-scene::config::{SceneConfig, scene_config};
+use @vesper/ignis-vulkan-scene::data::{
+    Instance,
+    Scene,
+    SceneIds,
+    Triangle,
+    Vec3,
+    scene_ids,
+    scene_new,
+};
+use @vesper/ignis-vulkan-scene::error::SceneError;
+
+const EXIT_OK: i64 = 0;
+const EXIT_FAILED: i64 = 1;
+const WIDTH: u32 = 33;
+const HEIGHT: u32 = 17;
+const TIMEOUT_NS: u64 = 30_000_000_000;
+const RGBA_BYTES: u64 = 4;
+const RED: u64 = 0;
+const BLUE: u64 = 2;
+// A channel above this is lit.
+const HALF: u8 = 128;
+// A full tile of instances and one in a second, partial tile.
+const TAIL_INSTANCES: u32 = 17;
+const LAST: u32 = 16;
+// A quiet NaN.
+const NAN_BITS: u32 = 0x7fc00000;
+
+fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+// A blue triangle covering the view.
+fn back() -> Triangle {
+    Triangle {
+        a: vec3(-1.0, -1.0, 0.0),
+        b: vec3(3.0, -1.0, 0.0),
+        c: vec3(-1.0, 3.0, 0.0),
+        albedo: vec3(0.0, 0.0, 1.0),
+    }
+}
+
+// A small red triangle at the centre, its vertices scaled by `scale`.
+fn front(scale: f32) -> Triangle {
+    Triangle {
+        a: vec3(-0.2 * scale, -0.2 * scale, 0.0),
+        b: vec3(0.2 * scale, -0.2 * scale, 0.0),
+        c: vec3(0.0, 0.2 * scale, 0.0),
+        albedo: vec3(1.0, 0.0, 0.0),
+    }
+}
+
+fn wall(count: u32) -> Instance {
+    Instance {
+        position: vec3(0.0, 0.0, 0.5),
+        velocity: vec3(0.0, 0.0, 0.0),
+        first: 0,
+        count,
+        occluder: true,
+    }
+}
+
+fn object(position: Vec3, velocity: Vec3) -> Instance {
+    Instance { position, velocity, first: 1, count: 1, occluder: false }
+}
+
+// Moves from behind the wall to equal to it and then in front of it.
+fn mover() -> Instance {
+    object(vec3(0.0, 0.0, 0.75), vec3(0.0, 0.0, -0.25))
+}
+
+fn say(in line: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in line.as_bytes());
+        write_stdout(in "\n".as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn expect(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    if !passed {
+        let _ = say(in "FAILED:");
+        let _ = say(in name);
+    }
+    passed
+}
+
+fn busy(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::Busy => true,
+        _ => false,
+    }
+}
+
+fn stale(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::Stale => true,
+        _ => false,
+    }
+}
+
+fn out_of_frame(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::OutOfFrame => true,
+        _ => false,
+    }
+}
+
+fn not_finite(status: RenderStatus) -> bool {
+    match status {
+        RenderStatus::SceneRefused(error) => match error {
+            SceneError::NonFiniteTime => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn settle(in d: Device, inout r: Renderer, receipt: Receipt) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    render_ok(renderer_wait(in d, inout r, receipt, TIMEOUT_NS))
+}
+
+// Submits `scene` at `time` and waits for the frame.
+fn render(in d: Device, inout r: Renderer, in scene: Scene, time: f32) -> Submitted
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut frame = renderer_submit(in d, inout r, in scene, time);
+    if render_ok(frame.status) {
+        frame.status = renderer_wait(in d, inout r, frame.receipt, TIMEOUT_NS);
+    }
+    frame
+}
+
+// Channel `channel` of pixel `pixel` of a finished frame, or 0 when the frame
+// cannot be read.
+fn sample(in r: Renderer, receipt: Receipt, pixel: u64, channel: u64) -> u8 eff [Ffi[LibC]] {
+    let mut pixels = ChunkSeq::new[u8]();
+    if !render_ok(renderer_pixels(in r, receipt, inout pixels)) {
+        return 0;
+    }
+    pixels.try_get(pixel *% RGBA_BYTES +% channel).unwrap_or(0)
+}
+
+fn centre() -> u64 {
+    widen_u64(WIDTH) *% widen_u64(HEIGHT) / 2
+}
+
+// 1 when the instance was accepted, 0 when it was culled and -1 when the frame
+// cannot say.
+fn verdict(in r: Renderer, receipt: Receipt, instance: u32) -> i64 eff [Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_visible(in r, receipt, instance, inout status) {
+        Option::Some(accepted) => if accepted { 1 } else { 0 },
+        Option::None => -1,
+    }
+}
+
+fn depth_is(in r: Renderer, receipt: Receipt, expected: f32) -> bool eff [Ffi[LibC]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_farthest_depth(in r, receipt, inout status) {
+        Option::Some(depth) => to_bits_f32(depth) == to_bits_f32(expected),
+        Option::None => false,
+    }
+}
+
+// Two slots, motion through the wall, culling, and replacement of the scene.
+fn motion(in d: Device, inout r: Renderer, in scene: Scene, in empty: Scene) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let hidden = renderer_submit(in d, inout r, in scene, 0.0);
+    let equal = renderer_submit(in d, inout r, in scene, 1.0);
+    let mut ok = expect(
+        render_ok(hidden.status) && render_ok(equal.status),
+        in "motion: two frames are accepted",
+    );
+    let mut pixels = ChunkSeq::new[u8]();
+    ok = expect(
+        busy(renderer_pixels(in r, hidden.receipt, inout pixels)),
+        in "motion: a frame in flight is not read",
+    )
+        && ok;
+    ok = expect(
+        busy(renderer_submit(in d, inout r, in scene, 2.0).status),
+        in "motion: a full ring is busy",
+    )
+        && ok;
+    ok = expect(settle(in d, inout r, equal.receipt), in "motion: the second frame finishes") && ok;
+    ok = expect(verdict(in r, equal.receipt, LAST) == 1, in "motion: equal depth is visible") && ok;
+    ok = expect(
+        busy(renderer_submit(in d, inout r, in scene, 2.0).status),
+        in "motion: the next slot stays busy until waited for",
+    )
+        && ok;
+    ok = expect(settle(in d, inout r, hidden.receipt), in "motion: the first frame finishes") && ok;
+    ok = expect(
+        verdict(in r, hidden.receipt, 0) == 1
+            && verdict(in r, hidden.receipt, 1) == 0
+            && verdict(in r, hidden.receipt, LAST) == 0,
+        in "motion: offscreen and hidden instances are culled",
+    )
+        && ok;
+    ok = expect(depth_is(in r, hidden.receipt, 0.5), in "motion: the wall is the farthest") && ok;
+    ok = expect(sample(in r, hidden.receipt, centre(), BLUE) > HALF, in "motion: the wall is blue")
+        && ok;
+    let mut status = RenderStatus::Rendered;
+    let past = renderer_visible(in r, equal.receipt, TAIL_INSTANCES, inout status);
+    ok = expect(out_of_frame(status), in "motion: an instance past the frame is refused") && ok;
+    ok = expect(
+        not_finite(renderer_submit(in d, inout r, in scene, from_bits_f32(NAN_BITS)).status),
+        in "motion: a non-finite time is refused",
+    )
+        && ok;
+    ok = expect(
+        render_ok(renderer_pixels(in r, hidden.receipt, inout pixels)),
+        in "motion: a refused submission keeps the frame",
+    )
+        && ok;
+    let near = renderer_submit(in d, inout r, in scene, 2.0);
+    ok = expect(
+        stale(renderer_wait(in d, inout r, hidden.receipt, 0))
+            && stale(renderer_pixels(in r, hidden.receipt, inout pixels)),
+        in "motion: a reused slot ends its receipt",
+    )
+        && ok;
+    let clear = renderer_submit(in d, inout r, in empty, 0.0);
+    ok = expect(
+        settle(in d, inout r, near.receipt) && settle(in d, inout r, clear.receipt),
+        in "motion: the replaced scenes finish",
+    )
+        && ok;
+    ok = expect(
+        verdict(in r, near.receipt, LAST) == 1 && sample(in r, near.receipt, centre(), RED) > HALF,
+        in "motion: the object passes in front of the wall",
+    )
+        && ok;
+    ok = expect(depth_is(in r, clear.receipt, 1.0), in "motion: an empty scene has clear depth")
+        && ok;
+    ok = expect(
+        sample(in r, clear.receipt, centre(), RED) == 5
+            && sample(in r, clear.receipt, centre(), 1) == 10
+            && sample(in r, clear.receipt, centre(), BLUE) == 20,
+        in "motion: an empty scene has the clear color",
+    )
+        && ok;
+    ok = expect(verdict(in r, clear.receipt, 0) == -1, in "motion: an empty frame has no instances")
+        && ok;
+    let outside = render(in d, inout r, in scene, 4.0);
+    expect(
+        render_ok(outside.status) && verdict(in r, outside.receipt, LAST) == 0,
+        in "motion: an object behind the view is culled",
+    )
+        && ok
+}
+
+// A scene of `instances` and `triangles`, or an empty one when it is refused.
+fn scene_of(
+    inout ids: SceneIds,
+    in instances: Slice[Instance],
+    in triangles: Slice[Triangle],
+) -> Option[Scene] {
+    match scene_new(inout ids, in instances, in triangles) {
+        Result::Ok(scene) => Option::Some(scene),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn check_motion(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    for _ in 1..widen_u64(LAST) {
+        instances.push(object(vec3(2.0, 0.0, 0.0), vec3(0.0, 0.0, -0.25)));
+    }
+    instances.push(mover());
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(1.0));
+    let scene = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "motion: the scene is valid"),
+    };
+    let none = ChunkSeq::new[Instance]();
+    let nothing = ChunkSeq::new[Triangle]();
+    let empty = match scene_of(inout ids, in none.as_slice(), in nothing.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "motion: the empty scene is valid"),
+    };
+    let mut status = RenderStatus::Rendered;
+    let config = scene_config(WIDTH, HEIGHT, TAIL_INSTANCES, 2);
+    match renderer_create(in d, config, true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let ran = motion(in d, inout r, in scene, in empty);
+            let gone = renderer_destroy(in d, sink r);
+            ran && is_ok(gone)
+        }
+        Option::None => expect(false, in "motion: the renderer is created"),
+    }
+}
+
+// Whether the pyramid's root keeps the depth of an uncovered last column or
+// row: a quad to `right` and from `bottom` leaves a clear edge unless it
+// covers the view.
+fn edge(
+    in d: Device,
+    inout r: Renderer,
+    inout ids: SceneIds,
+    right: f32,
+    bottom: f32,
+    depth: f32,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let a = vec3(-1.0, bottom, 0.0);
+    let b = vec3(right, bottom, 0.0);
+    let c = vec3(right, 1.0, 0.0);
+    let e = vec3(-1.0, 1.0, 0.0);
+    let albedo = back().albedo;
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(2));
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(Triangle { a, b, c, albedo });
+    triangles.push(Triangle { a, b: c, c: e, albedo });
+    match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => {
+            let frame = render(in d, inout r, in scene, 0.0);
+            render_ok(frame.status) && depth_is(in r, frame.receipt, depth)
+        }
+        Option::None => false,
+    }
+}
+
+fn check_pyramid(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 1, 2), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let mut ok = expect(
+                edge(in d, inout r, inout ids, 0.95, -1.0, 1.0),
+                in "pyramid: the last column is kept",
+            );
+            ok = expect(
+                edge(in d, inout r, inout ids, 1.0, -0.9, 1.0),
+                in "pyramid: the last row is kept",
+            )
+                && ok;
+            ok = expect(
+                edge(in d, inout r, inout ids, 1.0, -1.0, 0.5),
+                in "pyramid: a covered view has the wall's depth",
+            )
+                && ok;
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "pyramid: the renderer is created"),
+    }
+}
+
+// The blue channel of the wall's centre behind `blocker`.
+fn check_shadow(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    // At z = 0.1 the shadow ray from the centre of the wall hits (-0.2, 0.3).
+    instances.push(object(vec3(-0.2, 0.3, 0.1), vec3(0.0, 0.0, -0.25)));
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(1.0));
+    let scene = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "shadow: the scene is valid"),
+    };
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 2, 2), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let frame = render(in d, inout r, in scene, 0.0);
+            let blue = sample(in r, frame.receipt, centre(), BLUE);
+            let ok = expect(
+                render_ok(frame.status) && blue >= 37 && blue <= 39,
+                in "shadow: a secondary ray darkens the receiver",
+            );
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "shadow: the renderer is created"),
+    }
+}
+
+// Whether the frame at `time` culls the blocker and lights the leftmost pixel
+// of the middle row as `lit` says.
+fn leftmost(in d: Device, inout r: Renderer, in scene: Scene, time: f32, lit: bool) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let frame = render(in d, inout r, in scene, time);
+    let pixel = widen_u64(HEIGHT) / 2 *% widen_u64(WIDTH);
+    render_ok(frame.status)
+        && verdict(in r, frame.receipt, 1) == 0
+        && (sample(in r, frame.receipt, pixel, BLUE) > HALF) == lit
+}
+
+fn check_offscreen(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    // At the leftmost pixel the shadow ray crosses x = -1.17 at z = 0.1. The
+    // whole blocker is beyond x = -1, and at time 1 it has left the ray.
+    instances.push(object(vec3(-1.17, 0.3, 0.1), vec3(-1.0, 0.0, 0.0)));
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(0.5));
+    let scene = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "offscreen: the scene is valid"),
+    };
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, scene_config(WIDTH, HEIGHT, 2, 2), true, inout status) {
+        Option::Some(created) => {
+            let mut r = created;
+            let mut ok = expect(
+                leftmost(in d, inout r, in scene, 0.0, false),
+                in "offscreen: an occluder outside the view casts a shadow",
+            );
+            ok = expect(
+                leftmost(in d, inout r, in scene, 1.0, true),
+                in "offscreen: the shadow moves away with the occluder",
+            )
+                && ok;
+            ok = expect(
+                leftmost(in d, inout r, in scene, 0.0, false),
+                in "offscreen: the shadow returns",
+            )
+                && ok;
+            let gone = renderer_destroy(in d, sink r);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "offscreen: the renderer is created"),
+    }
+}
+
+fn run() -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    let d = open(in config_default());
+    let mut ok = check_motion(in d);
+    ok = check_pyramid(in d) && ok;
+    ok = check_shadow(in d) && ok;
+    ok = check_offscreen(in d) && ok;
+    close(in d);
+    if ok {
+        let _ = say(in "render: slots, motion, culling, shadows and the depth pyramid");
+    }
+    ok
+}
+
+fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    handle Fail[VkError] in {
+        handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                if run() { EXIT_OK } else { EXIT_FAILED }
+            } with {
+                return status => status,
+                raise(_, _) => EXIT_FAILED,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => EXIT_FAILED,
+        }
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_FAILED,
+    }
+}

@@ -584,6 +584,27 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "render_package",
+            directory = "vesper/render",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
+                "//crates/vesper-ignis:port_package",
+                "//crates/vesper-ignis:scene-contract_package",
+            ],
+        ),
+        struct(
+            name = "render-probe_package",
+            directory = "vesper/render-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
             name = "scene_package",
             directory = "vesper/scene",
             deps = [
