@@ -247,6 +247,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-sim-driver",
     "packages/vesper-sim-host",
     "packages/vesper-sim-session",
+    "packages/vesper-simpulse-journal",
     "packages/vesper-span",
     "packages/vesper-stage1-runner",
     "packages/vesper-stage2",
