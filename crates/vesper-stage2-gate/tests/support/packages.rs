@@ -631,14 +631,8 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-sim-session",
         "@vesper/anvil in the cli_test_engine gate",
     ),
-    (
-        "vesper-tempest-coordinator",
-        "the coordinator package in crates/vesper-tempest",
-    ),
-    (
-        "vesper-tempest-replica",
-        "the replica worker package in crates/vesper-tempest",
-    ),
+    ("vesper-tempest-coordinator", "tests/cli/tempest"),
+    ("vesper-tempest-replica", "tests/cli/tempest"),
     ("vesper-vault", "the TLS builds in crates/vesper-warp-tls"),
     ("vesper-warp", "the vesper-warp differential port"),
     ("vesper-warp-bbr", WARP_TLS),
