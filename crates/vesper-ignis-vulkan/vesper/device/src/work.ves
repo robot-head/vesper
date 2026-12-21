@@ -499,6 +499,22 @@ fn descriptor(
     }
 }
 
+// The bind of slot `slot` of a dispatch, or `None` where its pipeline leaves
+// that index unbound.
+pub fn dispatch_bind(in f: Frame, w: DispatchWork, slot: u64) -> Option[Bind] {
+    match f.pipelines.try_get(w.pipeline) {
+        Option::Some(p) => match f.kinds.try_get(p.first_kind +% slot) {
+            Option::Some(kind) => if kind == BindingKind::Unbound {
+                Option::None
+            } else {
+                f.binds.try_get(w.first_bind +% slot)
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
 fn dispatch_work(
     in d: Device,
     in f: Frame,
@@ -535,16 +551,23 @@ fn dispatch_work(
     }
     let first = r.bindings.len();
     for i in 0..w.bind_count {
+        let want = match f.kinds.try_get(p.first_kind + i) {
+            Option::Some(want) => want,
+            Option::None => BindingKind::Unbound,
+        };
+        // The bind at an index the shader leaves unbound names nothing.
+        if want == BindingKind::Unbound {
+            r.bindings.push(
+                Binding { kind: want, resource: 0, offset: 0, range: 0, layout: 0 },
+            );
+            continue;
+        }
         let bind = match f.binds.try_get(w.first_bind + i) {
             Option::Some(bind) => bind,
             Option::None => {
                 fault(Fault::Binding);
                 Bind::WholeBuffer(0)
             },
-        };
-        let want = match f.kinds.try_get(p.first_kind + i) {
-            Option::Some(want) => want,
-            Option::None => BindingKind::Unbound,
         };
         r.bindings.push(descriptor(in d, in f, in layouts, bind, want));
     }
@@ -596,20 +619,25 @@ pub fn mip_extent(extent: u32, mip: u32) -> u32 {
     if shifted == 0 { 1 } else { shifted }
 }
 
+// Bytes a tight copy of one texel of a plane takes.
+fn texel_bytes(t: TextureRef, plane: u32) -> u64 eff [Fail[VkError]] {
+    match copy_texel_bytes(t.format, plane) {
+        Option::Some(texel) => widen_u64(texel),
+        Option::None => {
+            fault(Fault::Format);
+            0
+        },
+    }
+}
+
 // Bytes a tight copy of one mip of a plane takes.
 fn plane_bytes(t: TextureRef, plane: u32, mip: u32) -> u64
     eff [Fail[VkError], Fail[ArithOverflow]] {
     if mip >= t.mips {
         fault(Fault::Range);
     }
-    let texel = match copy_texel_bytes(t.format, plane) {
-        Option::Some(texel) => texel,
-        Option::None => {
-            fault(Fault::Format);
-            0
-        },
-    };
-    widen_u64(mip_extent(t.width, mip)) * widen_u64(mip_extent(t.height, mip)) * widen_u64(texel)
+    let texel = texel_bytes(t, plane);
+    widen_u64(mip_extent(t.width, mip)) * widen_u64(mip_extent(t.height, mip)) * texel
 }
 
 fn plane_work(
@@ -640,7 +668,14 @@ fn plane_work(
         },
     };
     let bytes = plane_bytes(t, w.plane, w.mip);
-    let b = span(in f, w.dst, w.offset, bytes, BUFFER_WORD_BYTES, false);
+    // A copy starts at a multiple of the texel size and of a word.
+    let texel = texel_bytes(t, w.plane);
+    let align = if texel > BUFFER_WORD_BYTES {
+        texel
+    } else {
+        BUFFER_WORD_BYTES
+    };
+    let b = span(in f, w.dst, w.offset, bytes, align, false);
     r.ops.push(Op::FromImage(ImageTransfer {
         buffer: b.buffer,
         buffer_offset: w.offset,
@@ -696,6 +731,10 @@ fn color_attachment(
         IMAGE_GENERAL,
     );
     if t.format != format {
+        fault(Fault::Format);
+    }
+    // A clear color is floating point, which an integer image reads as bits.
+    if t.format == Format::R32Uint && c.clear != Option::None {
         fault(Fault::Format);
     }
     ColorAttachment { view: t.view, layout, clear: c.clear }
@@ -857,7 +896,7 @@ pub fn pass_touches(in f: Frame, p: Pass, inout touches: ChunkSeq[Touch]) {
         Work::RunCommands(_) => {},
         Work::RunDispatch(w) => {
             for i in 0..w.bind_count {
-                match f.binds.try_get(w.first_bind +% i) {
+                match dispatch_bind(in f, w, i) {
                     Option::Some(bind) => match bind {
                         Bind::WholeBuffer(b) =>
                             touches.push(Touch { pass: p.pass, buffer: b, range: whole }),
