@@ -145,6 +145,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-loom-calculus",
     "packages/vesper-loom-quorum",
     "packages/vesper-loom-solver",
+    "packages/vesper-loom-transport",
     "packages/vesper-loom-trust",
     "packages/vesper-loom-tuf",
     "packages/vesper-lsp",
