@@ -40,6 +40,12 @@ _CRYPTO_VARIABLE = "VESPER_CRYPTO_SYS_DIR"
 # aegis verifier replays call `@vesper/crypto`.
 _CRYPTO_LINKED_PREFIX = "tests/executable/aegis-"
 _LINK_SEARCH_FLAG = "--link-search"
+# The forge-runner replay runs components in the sandbox shim: the variable it reads the shim
+# from, the Bazel target that builds it, and the sources a change to which re-runs the replay.
+_SHIM_REPLAY = "tests/executable/forge-runner"
+_SHIM_BINARY = "//crates/vesper-loom-sandbox:bin/vesper-loom-step"
+_SHIM_VARIABLE = "VESPER_LOOM_STEP"
+_SHIM_SOURCES = "crates/vesper-loom-sandbox/"
 # Replay packages that drive the compiler as a process. They need the host's
 # environment, files and processes, which `vesper test` does not give a unit
 # test, so each is built into an executable whose exit status is the verdict.
@@ -147,7 +153,8 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
     selected = []
     for package in packages:
         directories = _closure(ctx, root, package)
-        if package.startswith(_COMMAND_LINE_PREFIX) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
+        shim_changed = package == _SHIM_REPLAY and any([path.startswith(_SHIM_SOURCES) for path in changed])
+        if shim_changed or package.startswith(_COMMAND_LINE_PREFIX) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
             selected.append(package)
     return selected
 
@@ -180,8 +187,10 @@ def _build_argv(package: str, output: str, crypto_dir: str) -> list[str]:
         argv += [_LINK_SEARCH_FLAG, crypto_dir]
     return argv
 
-def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str) -> dict:
+def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, shim: str) -> dict:
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
+    if package == _SHIM_REPLAY:
+        environment[_SHIM_VARIABLE] = shim
     if package.startswith(_TOOL_REPLAY_PREFIX) and crypto_dir:
         environment[_CRYPTO_VARIABLE] = crypto_dir
     return environment
@@ -223,7 +232,7 @@ def _mutant_waves(items: list) -> list[list]:
             waves.append([item])
     return waves
 
-def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, native_dir: str) -> list[str]:
+def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, shim: str, native_dir: str) -> list[str]:
     """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
     errors = []
     originals = {}
@@ -270,7 +279,7 @@ def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, worke
         ctx,
         run_exes,
         workers,
-        lambda _idx, pair, _log: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir)).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, pair, _log: command(ctx, pair[2], [], root, _exe_environment(vesper, root, pair[1], crypto_dir, shim)).stdout("piped").stderr("piped").spawn(),
     )
     exe_run_by_idx = {pair[0]: exe_run_outputs[pos] for pos, pair in enumerate(run_exes)}
     unit_outputs = run_pool(
@@ -330,6 +339,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     exe_packages = [p for p in packages if _is_executable(p)]
     unit_packages = [p for p in packages if not _is_executable(p)]
     crypto_dir = executable(ctx, root, _CRYPTO_LIBRARY).rpartition("/")[0] if any([p.startswith(_TOOL_REPLAY_PREFIX) or _links_crypto(p) for p in exe_packages]) else ""
+    shim = executable(ctx, root, _SHIM_BINARY) if _SHIM_REPLAY in exe_packages else ""
     native_dir = _build_native_stubs(ctx, root, unit_packages)
     passed = {}
 
@@ -351,7 +361,7 @@ def _test_goldens(ctx: TaskContext) -> int:
         ctx,
         runnable_exe,
         workers,
-        lambda _idx, item, _log: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir)).stdout("piped").stderr("piped").spawn(),
+        lambda _idx, item, _log: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, shim)).stdout("piped").stderr("piped").spawn(),
     )
     exe_result_by_idx = {item[0]: exe_results[pos] for pos, item in enumerate(runnable_exe)}
     for idx, package in enumerate(exe_packages):
@@ -397,7 +407,7 @@ def _test_goldens(ctx: TaskContext) -> int:
             for mutant in mutants:
                 mutant_items.append((package, mutant, closure))
     for wave in _mutant_waves(mutant_items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, native_dir))
+        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, shim, native_dir))
 
     ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
     for error in errors:
