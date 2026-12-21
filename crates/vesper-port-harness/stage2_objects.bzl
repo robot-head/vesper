@@ -40,6 +40,7 @@ STAGE2_OBJECTS = [
     "chorus",
     "tcp",
     "quarry",
+    "stddriver",
     "tensor",
     "connection",
     "decoder",

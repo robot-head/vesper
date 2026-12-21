@@ -1,13 +1,13 @@
-// Runs the sample I/O driver (driver.ves) as a child process of this program and checks what it wrote against
+// Runs the sample I/O driver (@vesper-std/io-driver) as a child process of this program and checks what it wrote against
 // data/report.golden. The program has three roles: the test, the driver (when $VESPER_STD_DRIVER_ROOT is set) and
 // the compiler the driver spawns (`--version`).
-use @vesper-std/env::{arg_bytes, current_exe_bytes, var, var_bytes};
+use @vesper-std/env::{arg_bytes, current_dir, current_exe_bytes, var, var_bytes};
 use @vesper-std/fmt::{write_u64};
-use @vesper-std/fs::{IoError, read_path, write_path, write_stderr, write_stdout};
+use @vesper-std/fs::{IoError, read_path, remove_dir_all, write_path, write_stderr, write_stdout};
 use @vesper-std/fs::walk::{entry_count, walk_path};
 use @vesper-test/blackbox::{CommandSpec, Completion, Limits, discard, prepare, run, set_env};
-use @vesper-test/blackbox::scratch::{open, path};
-use self::driver::{report_package};
+use @vesper-test/blackbox::scratch::{reserve_directory};
+use @vesper-std/io-driver::{run as drive_package};
 
 const REPO_VARIABLE: Str = "VESPER_REPO";
 const ROOT_VARIABLE: Str = "VESPER_STD_DRIVER_ROOT";
@@ -15,7 +15,11 @@ const OUT_VARIABLE: Str = "VESPER_STD_DRIVER_OUT";
 const CC_VARIABLE: Str = "VESPER_STD_DRIVER_CC";
 const VERSION_FLAG: Str = "--version";
 const VERSION_LINE: Str = "std-driver stand-in 1.0";
-const SCRATCH_PARENT: Str = "/tmp";
+// The temporary directory: $TMPDIR (Unix, macOS), $TEMP (Windows), or /tmp.
+const TMPDIR_VARIABLE: Str = "TMPDIR";
+const TEMP_VARIABLE: Str = "TEMP";
+const DEFAULT_TEMPORARY: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "std-driver-";
 const PACKAGE_DIRECTORY: Str = "/tests/cli/std-driver/data/tree";
 const REPORT_FILE: Str = "/report.txt";
 const MISSING_PACKAGE: Str = "/missing";
@@ -143,22 +147,59 @@ fn holds_one_entry(in dir: Str) -> bool eff [Ffi[StdFs]] {
     }
 }
 
-fn check() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let repo = match var(in REPO_VARIABLE) {
-        Option::Some(repo) => repo,
-        Option::None => return EXIT_FAILED,
-    };
-    let own = match own_path() {
-        Option::Some(own) => own,
-        Option::None => return EXIT_FAILED,
-    };
-    let scratch = match open(in SCRATCH_PARENT) {
-        Result::Ok(scratch) => scratch,
-        Result::Err(_) => return EXIT_FAILED,
-    };
-    let dir = path(in scratch);
-    let report = joined(in dir.as_str(), in REPORT_FILE);
-    let root = joined(in repo.as_str(), in PACKAGE_DIRECTORY);
+// The repository: $VESPER_REPO, or the working directory.
+fn repository() -> Option[String] eff [Ffi[StdEnv]] {
+    match var(in REPO_VARIABLE) {
+        Option::Some(repo) => Option::Some(repo),
+        Option::None => handle Fail[IoError] in {
+            Option::Some(current_dir())
+        } with {
+            return found => found,
+            raise(_, _) => Option::None,
+        },
+    }
+}
+
+// Reserves an empty directory under the temporary directory held by `variable`, if it is set.
+fn reserve_under(in variable: Str) -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var_bytes(in variable) {
+        Option::Some(parent) => reserve(in parent.as_slice()),
+        Option::None => Option::None,
+    }
+}
+
+fn reserve(in parent: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        reserve_directory(in parent, in SCRATCH_PREFIX)
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match reserve_under(in TMPDIR_VARIABLE) {
+        Option::Some(dir) => Option::Some(dir),
+        Option::None => match reserve_under(in TEMP_VARIABLE) {
+            Option::Some(dir) => Option::Some(dir),
+            Option::None => reserve(in DEFAULT_TEMPORARY.as_bytes()),
+        },
+    }
+}
+
+fn discard_directory(in dir: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in dir);
+    } with {
+        return _ => (),
+        raise(_, _) => say(in "std-driver: the scratch directory was not removed\n"),
+    }
+}
+
+// The checks, with `dir` an empty scratch directory.
+fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let report = joined(in dir, in REPORT_FILE);
+    let root = joined(in repo, in PACKAGE_DIRECTORY);
     handle Fail[IoError] in {
         write_path(in report.as_str().as_bytes(), in STALE_REPORT.as_bytes());
     } with {
@@ -167,11 +208,11 @@ fn check() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     }
     let mut failures: u64 = 0;
     if !drives(
-        in own.as_str(),
-        in dir.as_str(),
+        in own,
+        in dir,
         in root.as_str(),
         in report.as_str(),
-        in own.as_str(),
+        in own,
         in FILES_REPORTED,
     )
         || !reported(in report.as_str(), in COMPILER_ANSWERED)
@@ -180,8 +221,8 @@ fn check() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         say(in "std-driver: the report with a compiler differs\n");
     }
     if !drives(
-        in own.as_str(),
-        in dir.as_str(),
+        in own,
+        in dir,
         in root.as_str(),
         in report.as_str(),
         in MISSING_COMPILER,
@@ -192,17 +233,17 @@ fn check() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         failures = failures +% 1;
         say(in "std-driver: the report with a missing compiler differs\n");
     }
-    if !holds_one_entry(in dir.as_str()) {
+    if !holds_one_entry(in dir) {
         failures = failures +% 1;
         say(in "std-driver: more than the report is left\n");
     }
-    let missing = joined(in dir.as_str(), in MISSING_PACKAGE);
+    let missing = joined(in dir, in MISSING_PACKAGE);
     if !drives(
-        in own.as_str(),
-        in dir.as_str(),
+        in own,
+        in dir,
         in missing.as_str(),
         in report.as_str(),
-        in own.as_str(),
+        in own,
         in PACKAGE_MISSING,
     ) {
         failures = failures +% 1;
@@ -223,7 +264,7 @@ fn stand_in() -> u64 eff [Ffi[StdFs]] {
 
 // The driver role: run it and print what it answered.
 fn serve() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let answered = report_package();
+    let answered = drive_package();
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     write_u64(inout line, answered);
     line.push(LINE_FEED);
@@ -243,12 +284,30 @@ fn asked_for_version() -> bool eff [Ffi[StdEnv]] {
     }
 }
 
+fn test() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let repo = match repository() {
+        Option::Some(repo) => repo,
+        Option::None => return EXIT_FAILED,
+    };
+    let own = match own_path() {
+        Option::Some(own) => own,
+        Option::None => return EXIT_FAILED,
+    };
+    let dir = match scratch() {
+        Option::Some(dir) => dir,
+        Option::None => return EXIT_FAILED,
+    };
+    let result = check(in repo.as_str(), in own.as_str(), in dir.as_str());
+    discard_directory(in dir.as_str());
+    result
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     if asked_for_version() {
         return stand_in();
     }
     match var_bytes(in ROOT_VARIABLE) {
         Option::Some(_) => serve(),
-        Option::None => check(),
+        Option::None => test(),
     }
 }
