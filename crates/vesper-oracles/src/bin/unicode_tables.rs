@@ -1,6 +1,6 @@
 //! Generates the data tables of `@vesper-std/unicode`
-//! (`packages/vesper-std/unicode/src/data_norm.ves` and `data_case.ves`) from
-//! the Unicode Character Database.
+//! (`packages/vesper-std/unicode/src/data_norm.ves`, `data_case.ves` and
+//! `data_ident.ves`) from the Unicode Character Database.
 //!
 //! ```text
 //! cargo run -p vesper-oracles --bin unicode_tables -- <ucd-dir> <out-dir>
@@ -8,7 +8,8 @@
 //!
 //! `<ucd-dir>` holds the files of `https://www.unicode.org/Public/18.0.0/ucd/`
 //! that it reads: `UnicodeData.txt`, `DerivedNormalizationProps.txt`,
-//! `SpecialCasing.txt` and `DerivedCoreProperties.txt`; `<out-dir>` is `packages/vesper-std/unicode/src`.
+//! `SpecialCasing.txt`, `DerivedCoreProperties.txt` and `PropList.txt`;
+//! `<out-dir>` is `packages/vesper-std/unicode/src`.
 //! The version is pinned: every input must carry `-18.0.0` in its first line,
 //! the version of Rust 1.100's `std` and of `unicode-normalization 0.1.26`,
 //! which the differential test (`tests/unicode_differential.rs`) compares the
@@ -28,6 +29,9 @@
 //! - `SPECIAL_*_KEYS` / `SPECIAL_*_VALUES`: the multi-char mappings of
 //!   SpecialCasing, `c0 | c1 << 21 | c2 << 42` (`c2 == 0`: two chars).
 //! - `CASE_CLASS_RANGES`: `start << 24 | end << 2 | class`.
+//! - `ALPHABETIC_RANGES` / `NUMERIC_RANGES` / `WHITE_SPACE_RANGES`:
+//!   `start << 24 | end << 2`; `Numeric` is General_Category `Nd`, `Nl` or
+//!   `No`, as `char::is_numeric`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -70,11 +74,18 @@ const MAX_SPECIAL_CHARS: usize = 3;
 
 /// The `;`-separated columns of a UnicodeData.txt record.
 const DATA_CODE_POINT: usize = 0;
+const DATA_NAME: usize = 1;
+const DATA_CATEGORY: usize = 2;
 const DATA_CCC: usize = 3;
 const DATA_DECOMPOSITION: usize = 5;
 const DATA_SIMPLE_UPPER: usize = 12;
 const DATA_SIMPLE_LOWER: usize = 13;
 const DATA_COLUMNS: usize = 14;
+/// The first letter of every numeric General_Category.
+const NUMERIC_CATEGORY: char = 'N';
+/// How UnicodeData.txt names the two records that bound a range.
+const RANGE_FIRST: &str = ", First>";
+const RANGE_LAST: &str = ", Last>";
 /// The columns of the property files (`range ; property ; value`).
 const PROP_RANGE: usize = 0;
 const PROP_NAME: usize = 1;
@@ -101,6 +112,9 @@ struct Ucd {
     nfd_qc_no: BTreeSet<u32>,
     cased: BTreeSet<u32>,
     case_ignorable: BTreeSet<u32>,
+    alphabetic: BTreeSet<u32>,
+    numeric: BTreeSet<u32>,
+    white_space: BTreeSet<u32>,
 }
 
 fn read(dir: &Path, name: &str) -> String {
@@ -148,15 +162,27 @@ fn parse(dir: &Path) -> Ucd {
         nfd_qc_no: BTreeSet::new(),
         cased: BTreeSet::new(),
         case_ignorable: BTreeSet::new(),
+        alphabetic: BTreeSet::new(),
+        numeric: BTreeSet::new(),
+        white_space: BTreeSet::new(),
     };
     // UnicodeData.txt carries no version line; its sibling files pin it.
     let data = std::fs::read_to_string(dir.join("UnicodeData.txt")).expect("UnicodeData.txt");
+    let mut range_first = None;
     for line in data.lines() {
         let f: Vec<&str> = line.split(';').collect();
         if f.len() < DATA_COLUMNS {
             continue;
         }
         let cp = hex(f[DATA_CODE_POINT]);
+        if f[DATA_CATEGORY].starts_with(NUMERIC_CATEGORY) {
+            let first = match range_first {
+                Some(first) if f[DATA_NAME].ends_with(RANGE_LAST) => first,
+                _ => cp,
+            };
+            u.numeric.extend(first..=cp);
+        }
+        range_first = f[DATA_NAME].ends_with(RANGE_FIRST).then_some(cp);
         let ccc: u8 = f[DATA_CCC].parse().expect("ccc");
         if ccc != 0 {
             u.ccc.insert(cp, ccc);
@@ -202,7 +228,14 @@ fn parse(dir: &Path) -> Ucd {
         match f[PROP_NAME] {
             "Cased" => u.cased.extend(code_range(f[PROP_RANGE])),
             "Case_Ignorable" => u.case_ignorable.extend(code_range(f[PROP_RANGE])),
+            "Alphabetic" => u.alphabetic.extend(code_range(f[PROP_RANGE])),
             _ => {}
+        }
+    }
+    for line in read(dir, "PropList.txt").lines() {
+        let Some(f) = fields(line) else { continue };
+        if f[PROP_NAME] == "White_Space" {
+            u.white_space.extend(code_range(f[PROP_RANGE]));
         }
     }
     u
@@ -246,8 +279,8 @@ fn emit_array(out: &mut String, name: &str, doc: &str, words: &[u64], floor_shif
     }
     let _ = writeln!(out, "const {name}: [u64; {}] = [", words.len());
     let mut line = String::from(INDENT);
-    for (i, w) in words.iter().enumerate() {
-        let item = format!("{w}{}", if i + 1 == words.len() { "" } else { "," });
+    for w in words {
+        let item = format!("{w},");
         let needed = if line.len() == INDENT.len() { 0 } else { 1 } + item.len();
         if line.len() + needed > LINE_WIDTH {
             let _ = writeln!(out, "{}", line.trim_end());
@@ -581,6 +614,42 @@ fn case_file(u: &Ucd) -> String {
     out
 }
 
+fn ident_file(u: &Ucd) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// @generated by crates/vesper-oracles/src/bin/unicode_tables.rs; do not edit.\n\
+         // Character class data, Unicode version {UCD_VERSION}.\n"
+    );
+    emit_consts(
+        &mut out,
+        &[
+            ("RANGE_START_SHIFT", RANGE_SHIFT_START.into()),
+            ("RANGE_END_SHIFT", RANGE_SHIFT_END.into()),
+            ("SCALAR_MASK", SCALAR_MASK),
+        ],
+    );
+    for (name, doc, set) in [
+        ("ALPHABETIC_RANGES", "Alphabetic", &u.alphabetic),
+        ("NUMERIC_RANGES", "General_Category N", &u.numeric),
+        ("WHITE_SPACE_RANGES", "White_Space", &u.white_space),
+    ] {
+        let words: Vec<u64> = value_ranges(set.iter().map(|&c| (c, 0)))
+            .iter()
+            .map(|&(s, e, _)| u64::from(s) << RANGE_SHIFT_START | u64::from(e) << RANGE_SHIFT_END)
+            .collect();
+        emit_array(
+            &mut out,
+            name,
+            &format!("{doc}: `start << 24 | end << 2` per range."),
+            &words,
+            Some(RANGE_SHIFT_START),
+        );
+    }
+    out.truncate(out.trim_end().len() + 1);
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [ucd, out] = args.as_slice() else {
@@ -591,4 +660,5 @@ fn main() {
     let out = Path::new(out);
     std::fs::write(out.join("data_norm.ves"), norm_file(&u)).expect("data_norm.ves");
     std::fs::write(out.join("data_case.ves"), case_file(&u)).expect("data_case.ves");
+    std::fs::write(out.join("data_ident.ves"), ident_file(&u)).expect("data_ident.ves");
 }
