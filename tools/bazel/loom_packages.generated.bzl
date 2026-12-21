@@ -2,6 +2,7 @@
 
 LOOM_PACKAGE_DIRS = [
     "packages/vesper-aegis",
+    "packages/vesper-alloc",
     "packages/vesper-anvil",
     "packages/vesper-anvil/artifacts",
     "packages/vesper-anvil/blackbox",
@@ -131,6 +132,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ir-opt-policy",
     "packages/vesper-isolation",
     "packages/vesper-json-doc",
+    "packages/vesper-kinetic",
     "packages/vesper-layout-runner",
     "packages/vesper-lean-extract",
     "packages/vesper-lean-syntax",
@@ -165,6 +167,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-native-lib",
     "packages/vesper-native-vectorize",
     "packages/vesper-nexus-ring-replay",
+    "packages/vesper-nexus-wit-replay",
     "packages/vesper-optimize",
     "packages/vesper-pact",
     "packages/vesper-parse-words",
@@ -282,6 +285,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-test-cli",
     "packages/vesper-test-engine",
     "packages/vesper-test-golden",
+    "packages/vesper-test-live",
     "packages/vesper-test-runner",
     "packages/vesper-tool-answer",
     "packages/vesper-tool-attest",
