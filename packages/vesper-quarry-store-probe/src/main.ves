@@ -47,6 +47,7 @@ use @vesper/quarry-catalog::{
     meta_table_order,
     meta_table_root,
 };
+use @vesper/quarry::sql::{sql_bind, sql_declare, sql_default_limits, sql_params};
 use @vesper/quarry-device::{
     Device,
     FileId,
@@ -71,6 +72,9 @@ use @vesper/quarry-store::{
     store_begin_with,
     Row,
     Rows,
+    QueryRows,
+    store_query,
+    store_query_vectorized,
     TreeReport,
     store_blank,
     store_check_all,
@@ -161,6 +165,18 @@ const CMD_INDEX: Str = "index";
 const CMD_UNINDEX: Str = "unindex";
 const CMD_VACUUM: Str = "vacuum";
 const CMD_CHECK: Str = "check";
+const CMD_QUERY: Str = "query";
+// `query SLOT BATCH ROWS BYTES N (name type nullable)*N M (name value)*M
+// sql..`: batch 0 is the row executor, and rows or bytes 0 keep the default
+// input limit.
+const QUERY_BATCH: u64 = 2;
+const QUERY_ROWS: u64 = 3;
+const QUERY_BYTES: u64 = 4;
+const QUERY_DECLARED: u64 = 5;
+const DECLARATION_WORDS: u64 = 3;
+const DECLARATION_TYPE: u64 = 1;
+const DECLARATION_NULLABLE: u64 = 2;
+const BINDING_WORDS: u64 = 2;
 const DDL_SQL: u64 = 1;
 const NEW_INDEX: u64 = 1;
 const NEW_INDEX_TABLE: u64 = 2;
@@ -205,6 +221,11 @@ const SQL_SYNTAX: u64 = 0;
 const SQL_UNKNOWN: u64 = 1;
 const SQL_DUPLICATE: u64 = 2;
 const SQL_LIMIT: u64 = 5;
+const SQL_AMBIGUOUS: u64 = 3;
+const SQL_TYPE: u64 = 4;
+const SQL_STALE: u64 = 6;
+const SQL_DATA: u64 = 7;
+const SQL_OVERFLOW: u64 = 8;
 const DIGEST_MARK: u8 = 35;
 const ROW_MARK: Str = " | ";
 // A value token is a tag letter, a colon and the payload.
@@ -330,6 +351,16 @@ fn sql_kind_name(code: u64) -> Str {
         "Sql(Duplicate)"
     } else if code == SQL_LIMIT {
         "Sql(Limit)"
+    } else if code == SQL_AMBIGUOUS {
+        "Sql(Ambiguous)"
+    } else if code == SQL_TYPE {
+        "Sql(Type)"
+    } else if code == SQL_STALE {
+        "Sql(Stale)"
+    } else if code == SQL_DATA {
+        "Sql(Data)"
+    } else if code == SQL_OVERFLOW {
+        "Sql(Overflow)"
     } else {
         "Sql(Other)"
     }
@@ -847,6 +878,98 @@ fn push_done(inout text: ChunkSeq[u8], sink result: Result[bool, StoreError]) {
     }
 }
 
+// Runs the query of `words` in `txn` and prints its columns and rows.
+fn query_step(
+    inout w: World,
+    in txn: Txn,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) eff [Ffi[QuarryOs]] {
+    let mut params = sql_params();
+    let declared = word_number(in words, QUERY_DECLARED);
+    let mut at = QUERY_DECLARED +% 1;
+    for k in 0..declared {
+        let name = word_or_empty(in words, at);
+        sql_declare(
+            inout params,
+            in name.as_slice(),
+            word_number(in words, at +% DECLARATION_TYPE),
+            word_number(in words, at +% DECLARATION_NULLABLE) != 0,
+        );
+        at = at +% DECLARATION_WORDS;
+    }
+    let bound = word_number(in words, at);
+    at = at +% 1;
+    for k in 0..bound {
+        let name = word_or_empty(in words, at);
+        let token = word_or_empty(in words, at +% 1);
+        let mut bytes = ChunkSeq::new[u8]();
+        let cell = value_cell(in token.as_slice(), inout bytes);
+        sql_bind(inout params, in name.as_slice(), cell.tag, cell.word, in bytes.as_slice());
+        at = at +% BINDING_WORDS;
+    }
+    let mut sql = ChunkSeq::new[u8]();
+    let first = at;
+    while at < words.len() {
+        if at > first {
+            sql.push(SPACE);
+        }
+        let word = word_or_empty(in words, at);
+        sql.extend(in word.as_slice());
+        at = at +% 1;
+    }
+    let mut limits = sql_default_limits();
+    let rows = word_number(in words, QUERY_ROWS);
+    if rows != 0 {
+        limits.input_rows = rows;
+    }
+    let bytes = word_number(in words, QUERY_BYTES);
+    if bytes != 0 {
+        limits.input_bytes = bytes;
+    }
+    let batch = word_number(in words, QUERY_BATCH);
+    let answer = if batch == 0 {
+        store_query(inout w.store, in txn, in sql.as_slice(), in params, limits)
+    } else {
+        store_query_vectorized(
+            inout w.store,
+            in txn,
+            in sql.as_slice(),
+            in params,
+            limits,
+            batch,
+        )
+    };
+    match answer {
+        Result::Ok(result) => push_result(inout text, in result),
+        Result::Err(e) => push_error(inout text, in e),
+    }
+}
+
+fn push_result(inout text: ChunkSeq[u8], in result: QueryRows) {
+    text.extend(in "ok".as_bytes());
+    push_field(inout text, in "work", result.work);
+    push_field(inout text, in "rows", result.count);
+    let width = result.columns.len();
+    for i in 0..width {
+        if let Option::Some(column) = result.columns.try_get(i) {
+            text.push(SPACE);
+            text.extend(in result.bytes[column.noff..column.noff +% column.nlen]);
+            push_field(inout text, in "type", column.ty);
+            push_flag(inout text, in "null", column.nullable);
+        }
+    }
+    for r in 0..result.count {
+        text.extend(in ROW_MARK.as_bytes());
+        for c in 0..width {
+            if let Option::Some(cell) = result.cells.try_get((r *% width) +% c) {
+                push_value(inout text, in cell, in result.bytes);
+            }
+        }
+    }
+    text.push(LINE_FEED);
+}
+
 // The row reads and writes of `txn`; false when `words` is none of them.
 fn row_step(
     inout w: World,
@@ -947,13 +1070,14 @@ fn txn_step(
     let is_commit = word_is(in words, 0, in CMD_COMMIT);
     let is_defer = word_is(in words, 0, in CMD_DEFER);
     let is_abort = word_is(in words, 0, in CMD_ABORT);
+    let is_query = word_is(in words, 0, in CMD_QUERY);
     let is_row = word_is(in words, 0, in CMD_UPDATE)
         || word_is(in words, 0, in CMD_DELETE)
         || word_is(in words, 0, in CMD_GET)
         || word_is(in words, 0, in CMD_SCAN)
         || word_is(in words, 0, in CMD_LOOKUP)
         || word_is(in words, 0, in CMD_RANGE);
-    if !(is_insert || is_commit || is_defer || is_abort || is_row) {
+    if !(is_insert || is_commit || is_defer || is_abort || is_row || is_query) {
         return false;
     }
     let at = slot_of(in w.slots, slot);
@@ -964,6 +1088,10 @@ fn txn_step(
             return true;
         },
     };
+    if is_query {
+        query_step(inout w, in txn, in words, inout text);
+        return true;
+    }
     if is_row {
         let _ = row_step(inout w, in txn, in words, inout text);
         return true;
