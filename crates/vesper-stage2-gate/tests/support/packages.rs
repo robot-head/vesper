@@ -1182,6 +1182,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/isolation, hardware memory-protection domains (protection keys on x86-64 and AArch64), regions with revocable rights, and fork-based fault containment in Vesper, replayed by the native executable tests/executable/isolation (no Stage 2 object: nothing links it yet)",
     ),
     (
+        "vesper-kinetic",
+        "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic (the Rust crate retired)",
+    ),
+    (
         "vesper-resonance",
         "@vesper/resonance, the SVF kernel, PID controller, delay-compensated graph runner and schedule compiler, confinement verifier, parameter events, SIMD tile kernels, lease frames and delay slabs of Vesper Resonance in Vesper, a dependency of @vesper/backend-checks, @vesper/fusion-api and @vesper/resonance-rt; its Rust tests are replayed from tests/goldens/resonance and its realtime verifier check is `aspect acceptance test-resonance-realtime` (the Rust crate retired)",
     ),

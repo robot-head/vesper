@@ -32,7 +32,6 @@ STAGE2_OBJECTS = [
     "highlight",
     "ignis",
     "silicon",
-    "kinetic",
     "kit",
     "lean_syntax",
     "pilot",
