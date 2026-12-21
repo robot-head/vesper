@@ -168,7 +168,8 @@ const SKB_ETH_P_802_3: u64 = 1;
 const SKB_ETH_P_802_2: u64 = 4;
 const SKB_RAW_802_3_MARK: u64 = 255;
 const SKB_BYTE_BITS: u64 = 8;
-const SKB_CLASS_PROTOCOL_SHIFT: u64 = 8;
+pub const SKB_CLASS_PROTOCOL_SHIFT: u64 = 8;
+pub const SKB_CLASS_TYPE_MASK: u64 = 255;
 const SKB_BYTE_MASK: u64 = 255;
 const SKB_U32_BYTES: u64 = 4;
 const SKB_CB_LEN: u64 = 5;
@@ -1179,7 +1180,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         return map_elem(inout i, pc, id, a0, a1, a2, a3);
     }
     if id == Helper::KtimeGetNs {
-        return scalar(gw(in i.cfg.as_slice(), 1));
+        return scalar(gw(in i.cfg.as_slice(), CFG_NOW_NS));
     }
     if id == Helper::GetPrandomU32 {
         let mut x = i.prandom;
@@ -1190,7 +1191,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         return scalar(shr(mul(x, XORSHIFT64_STAR_MUL), 32) & low32());
     }
     if id == Helper::GetSmpProcessorId {
-        return scalar(gw(in i.cfg.as_slice(), 0));
+        return scalar(gw(in i.cfg.as_slice(), CFG_CPU));
     }
     if id == Helper::XdpAdjustHead {
         let delta = sext_const(a1.v & low32(), 32);
@@ -1283,10 +1284,10 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
         };
-        let ns = gw(in i.cfg.as_slice(), 11);
+        let ns = gw(in i.cfg.as_slice(), CFG_SOCKETS);
         let mut hit = false;
         for k in 0..ns {
-            let b = add(12, mul(k, 2));
+            let b = add(add(CFG_SOCKETS, 1), mul(k, CFG_SOCKET_WORDS));
             if gw(in i.cfg.as_slice(), b) == daddr && gw(in i.cfg.as_slice(), add(b, 1)) == dport {
                 hit = true;
             }
@@ -1310,10 +1311,12 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         return scalar(0);
     }
     if id == Helper::GetCurrentPidTgid {
-        return scalar(shl(gw(in i.cfg.as_slice(), 5), 32) | gw(in i.cfg.as_slice(), 4));
+        return scalar(
+            shl(gw(in i.cfg.as_slice(), CFG_TGID), 32) | gw(in i.cfg.as_slice(), CFG_PID)
+        );
     }
     if id == Helper::GetCurrentUidGid {
-        return scalar(shl(gw(in i.cfg.as_slice(), 7), 32) | gw(in i.cfg.as_slice(), 6));
+        return scalar(shl(gw(in i.cfg.as_slice(), CFG_GID), 32) | gw(in i.cfg.as_slice(), CFG_UID));
     }
     if id == Helper::GetCurrentComm {
         let size = a1.v;
@@ -1321,8 +1324,8 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
             bad(pc, BAD_COMM_SIZE);
         }
         let at = resolve(in i, pc, a0, 0, size);
-        let lo = gw(in i.cfg.as_slice(), 8);
-        let hi = gw(in i.cfg.as_slice(), 9);
+        let lo = gw(in i.cfg.as_slice(), CFG_COMM_LOW);
+        let hi = gw(in i.cfg.as_slice(), CFG_COMM_HIGH);
         let mut name_len: u64 = TASK_COMM_LEN;
         for k in w64(0)..w64(TASK_COMM_LEN) {
             if name_len == TASK_COMM_LEN && comm_byte(lo, hi, k) == 0 {
@@ -2033,8 +2036,8 @@ fn reset(
     i.rlog.clear();
     i.rbytes.clear();
     i.held.clear();
-    i.prandom = sw(in cfg, 2);
-    i.budget = sw(in cfg, 3);
+    i.prandom = sw(in cfg, CFG_PRANDOM);
+    i.budget = sw(in cfg, CFG_BUDGET);
     i.cfg.clear();
     i.cfg.extend(in cfg);
     i.count = 0;
@@ -2281,6 +2284,22 @@ fn short(inout w: ChunkSeq[u64], status: u64, a: u64, b: u64, c: u64) {
     w.push(c);
 }
 
+// The words of `cfg`. `CFG_SOCKETS` holds the count of listening sockets,
+// and `CFG_SOCKET_WORDS` words (address, port) for each follow it.
+pub const CFG_CPU: u64 = 0;
+pub const CFG_NOW_NS: u64 = 1;
+pub const CFG_PRANDOM: u64 = 2;
+pub const CFG_BUDGET: u64 = 3;
+pub const CFG_PID: u64 = 4;
+pub const CFG_TGID: u64 = 5;
+pub const CFG_UID: u64 = 6;
+pub const CFG_GID: u64 = 7;
+pub const CFG_COMM_LOW: u64 = 8;
+pub const CFG_COMM_HIGH: u64 = 9;
+pub const CFG_PT_REGS_SIZE: u64 = 10;
+pub const CFG_SOCKETS: u64 = 11;
+pub const CFG_SOCKET_WORDS: u64 = 2;
+
 // `run`: execute `slots` once. `input` is 0 XDP, 1 tc, 2 tracepoint, 3
 // kprobe; `pkt` the packet and `ctxb` the context bytes (the tc
 // `__sk_buff`, the tracepoint record or `pt_regs`). `cfg` holds cpu,
@@ -2337,7 +2356,7 @@ pub fn run_program(
         bad = INPUT_TRACE_RECORD_TOO_LONG;
         blen = ctxb.len();
     }
-    let pt = sw(in cfg, 10);
+    let pt = sw(in cfg, CFG_PT_REGS_SIZE);
     if input == PType::Kprobe && (pt == 0 || ctxb.len() != pt) {
         bad = INPUT_PT_REGS_SIZE;
         blen = ctxb.len();
