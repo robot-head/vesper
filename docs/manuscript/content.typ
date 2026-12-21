@@ -5823,7 +5823,7 @@ theorem chroma_wcag_aaa_gate_sound
 
 === 21.5 Self-Hosted Semantic Highlighter, OKLCH Contrast Auditor, and Code-Card Engine (`@vesper/highlight`, `@vesper/shot-core`)
 <ch-20-5>
-Chroma is self-hosted across `crates/vesper-highlight/vesper`, `packages/vesper-tool-facts`, and `packages/vesper-shot-core`. Tier 0 classifies lossless CST tokens into `VesperTokenClass` spans covering every byte of the input (`chroma_contiguous_spans_lossless`), while Tier 1 enriches identifiers from checked HIR/PCG tables (distinguishing `Mode::Linear` bindings, mutated `FieldTree` leaves, and nominal linear vs. abortable effects). The palette auditor checks `(max + 50) >= 7 * (min + 50)` over integer luminance thousandths (`rel_lum_x1000`) for all six primary foreground swatches in both Dusk and Dawn (`chroma_wcag_aaa_gate_sound`) and verifies OKLCH-to-sRGB fallback accuracy within one 8-bit channel step (`website/brand/BRAND.md`).
+Chroma is self-hosted across `packages/vesper-highlight`, `packages/vesper-tool-facts`, and `packages/vesper-shot-core`. Tier 0 classifies lossless CST tokens into `VesperTokenClass` spans covering every byte of the input (`chroma_contiguous_spans_lossless`), while Tier 1 enriches identifiers from checked HIR/PCG tables (distinguishing `Mode::Linear` bindings, mutated `FieldTree` leaves, and nominal linear vs. abortable effects). The palette auditor checks `(max + 50) >= 7 * (min + 50)` over integer luminance thousandths (`rel_lum_x1000`) for all six primary foreground swatches in both Dusk and Dawn (`chroma_wcag_aaa_gate_sound`) and verifies OKLCH-to-sRGB fallback accuracy within one 8-bit channel step (`website/brand/BRAND.md`).
 
 
 == 22. Vesper Crucible: Concolic Fuzzing, Shrinking, and C/Rust Lifting

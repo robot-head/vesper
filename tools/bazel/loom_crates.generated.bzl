@@ -391,13 +391,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-highlight": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-front:package"],
-        ),
-    ],
     "crates/vesper-ignis-shader": [
         struct(
             name = "port_package",
