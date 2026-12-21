@@ -12,7 +12,7 @@ use ash::{ext, khr, vk};
 use vesper_ignis::{BufferHandle, PassId, TextureHandle};
 use vesper_ignis_shader::Targets;
 
-const EXPAND: &str = "expand";
+const EXPAND: &str = "expandInstances";
 const MESH: &str = "meshMain";
 const FRAGMENT: &str = "illuminate";
 const COVER: &str = "cover";

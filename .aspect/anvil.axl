@@ -915,6 +915,22 @@ _VULKAN_PRESENTATION_PROBE = "crates/vesper-ignis-vulkan/vesper/presentation-pro
 _VULKAN_GDEFLATE_KERNEL = "crates/vesper-ignis-vulkan/shaders/scene/gdeflate.slang"
 # The GDeflate builds the device probe takes, in argument order: bytes, image.
 _VULKAN_GDEFLATE_BUILDS = ["0", "1"]
+_VULKAN_NATIVE_KERNEL = "crates/vesper-ignis-vulkan/shaders/scene/native.slang"
+# The native mesh entries and their stages, in the device probe's argument order.
+_VULKAN_NATIVE_ENTRIES = [("expandInstances", "compute"), ("meshMain", "mesh"), ("illuminate", "fragment")]
+# The tile stride, columns and workgroup size the device probe lays its scene
+# out for, with the probe's forward-lit descriptor-table build.
+_VULKAN_NATIVE_DEFINES = {
+    "LANES": "16",
+    "COLUMNS": "19",
+    "BLOCK": "64",
+    "WORLD_X": "9",
+    "WORLD_Y": "10",
+    "WORLD_Z": "11",
+    "VISIBLE": "18",
+    "LOCAL_LIGHTING": "0",
+    "HEAP": "0",
+}
 _VULKAN_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
 _VULKAN_LAYER_INSERTED = 'Insert instance layer "' + _VULKAN_VALIDATION_LAYER + '"'
 _VULKAN_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
@@ -938,26 +954,33 @@ def _lavapipe_icd(ctx):
     _require(len(candidates) == 1, "Set VK_DRIVER_FILES to the installed lavapipe ICD")
     return candidates[0]
 
-def _compile_gdeflate(ctx, root, work):
+def _compile_kernel(ctx, slangc, root, source, defines, entry, stage, kernel):
+    check(ctx, slangc, [root + "/" + source] + ["-D" + name + "=" + value for name, value in defines.items()] + [
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_6",
+        "-fvk-use-entrypoint-name",
+        "-entry",
+        entry,
+        "-stage",
+        stage,
+        "-o",
+        kernel,
+    ], root)
+
+def _compile_probe_kernels(ctx, root, work):
+    # The device probe's arguments: the GDeflate kernels, then the native ones.
     slangc = slang_compiler(ctx, root, work)
     kernels = []
     for write_texture in _VULKAN_GDEFLATE_BUILDS:
         kernel = work + "/gdeflate-" + write_texture + ".spv"
-        check(ctx, slangc, [
-            root + "/" + _VULKAN_GDEFLATE_KERNEL,
-            "-DWRITE_TEXTURE=" + write_texture,
-            "-target",
-            "spirv",
-            "-profile",
-            "spirv_1_6",
-            "-fvk-use-entrypoint-name",
-            "-entry",
-            "decompress",
-            "-stage",
-            "compute",
-            "-o",
-            kernel,
-        ], root)
+        _compile_kernel(ctx, slangc, root, _VULKAN_GDEFLATE_KERNEL, {"WRITE_TEXTURE": write_texture},
+                        "decompress", "compute", kernel)
+        kernels.append(kernel)
+    for entry, stage in _VULKAN_NATIVE_ENTRIES:
+        kernel = work + "/native-" + entry + ".spv"
+        _compile_kernel(ctx, slangc, root, _VULKAN_NATIVE_KERNEL, _VULKAN_NATIVE_DEFINES, entry, stage, kernel)
         kernels.append(kernel)
     return kernels
 
@@ -1006,7 +1029,7 @@ def _run_vulkan_anvil(ctx):
     check(ctx, compiler, ["test", root + "/" + _VULKAN_CORE, "--no-cache"], root)
     work = scratch_dir(ctx, "vesper-anvil-vulkan-")
     _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_DEVICE_PROBE, "ignis-vulkan-device-probe",
-                         arguments = _compile_gdeflate(ctx, root, work))
+                         arguments = _compile_probe_kernels(ctx, root, work))
     # Presentation needs an X server.
     _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_PRESENTATION_PROBE,
                          "ignis-vulkan-presentation-probe", ["xvfb-run", "-a"])

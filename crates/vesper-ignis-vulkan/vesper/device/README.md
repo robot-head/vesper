@@ -10,6 +10,9 @@ The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan ba
 | `kernel.ves` | one waited dispatch of a compute kernel over storage buffers and an optional storage image |
 | `gdeflate.ves` | GDeflate pages decoded on the GPU into bytes or an RGBA8 texture, with the SPIR-V of `../../shaders/scene/gdeflate.slang` that the caller passes |
 | `material.ves` | one cooperative-matrix tile of latent samples decoded in FP16 on a subgroup, with the device's tile size, the SPIR-V of `../../shaders/scene/material.slang` that the caller passes, and typed refusal where the device has no tile |
+| `native.ves` | `NativePass`: instances expanded on compute, drawn with mesh shading and lit with ray-queried shadows, with the SPIR-V of `../../shaders/scene/native.slang` that the caller passes, where the device has mesh shading, ray query and descriptor buffers |
+| `acceleration.ves` | acceleration structure sizes, creation, builds and device addresses |
+| `native_pipeline.ves`, `native_table.ves`, `native_record.ves`, `native_layout.ves` | the native pass's mesh pipeline, descriptor buffer, command recording and structure offsets |
 | `pipeline.ves` | compute pipelines with a push-descriptor set layout built from a shader's reflected bindings |
 | `graphics.ves` | graphics pipelines for dynamic rendering with color, depth and stencil attachments, and the recording of one draw |
 | `queue.ves` | timeline semaphores, recordings of dispatches, draws, fills, copies, buffer and image dependencies and split-barrier events, submission with waits and signals, and waiting |
@@ -27,4 +30,4 @@ registry-bin vk.xml wsi.vsys vk.vsys ignis_vk.vsys
 
 `aspect acceptance test-vulkan-present` builds `../registry`, regenerates the bindings from `vk.xml` and compares them with the checked-in `wsi.vsys`, `vk.vsys` and `ignis_vk.vsys`.
 
-`aspect ci test-vulkan-anvil` runs `../device-probe` on Mesa lavapipe with the validation layer required to stay silent. It compiles the GDeflate kernels for the probe with the pinned Slang release.
+`aspect ci test-vulkan-anvil` runs `../device-probe` on Mesa lavapipe with the validation layer required to stay silent. It compiles the GDeflate and native mesh shading kernels for the probe with the pinned Slang release.
