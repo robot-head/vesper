@@ -1,15 +1,15 @@
-// Replays what the Rust tests of vesper-nexus checked of four kernels of @vesper/nexus: the
-// generational WIT resource table, the fuel charge, the runnable queue and the ring geometry.
+// Checks four kernels of @vesper/nexus: the generational WIT resource table, the fuel charge, the
+// runnable queue and the ring geometry.
 //
-// * data/kernels.calls holds the calls of `fuel_charge` and `ring_geometry_pages` that the tests made,
-//   with the answers of the Rust reference they compared with ("calls v1").
-// * data/table.seq holds sequences of table operations with the answers of the Rust table, and the
-//   live and retired slot counts after each. The same operations are the input of the Lean model
-//   (`aspect ci check-nexus-lean-models` feeds it to lean/NexusHandles/Fixture.lean).
-// * The random table sequences, the runnable queue and the targeted table tests are programs of
-//   their own: the Rust tests compared the port with a reference model, and the model is written here.
+// * data/kernels.calls holds calls of `fuel_charge` and `ring_geometry_pages` with the answers of the
+//   reference implementation at the tag rust-compiler-final ("calls v1").
+// * data/table.seq holds sequences of table operations with the answers of the resource table at that
+//   tag, and the live and retired slot counts after each. The same operations are the input of the
+//   Lean model (`aspect ci check-nexus-lean-models` feeds it to lean/NexusHandles/Fixture.lean).
+// * The random table sequences, the runnable queue and the targeted table tests compare the kernels
+//   with reference models that this file defines.
 //
-// `main` returns one bit for each part that failed, so 0 means every part passed.
+// `main` returns one bit for each part that fails, so 0 means every part passes.
 use @vesper/nexus::{
     BlobSlot,
     TableCounts,
@@ -61,16 +61,33 @@ use @vesper-test/golden::{
 const FN_FUEL_CHARGE: Str = "fuel_charge";
 const FN_RING_GEOMETRY: Str = "ring_geometry_pages";
 
-// The fewest rows of each function the golden must still hold (recorded: 25 and 25).
+// The fewest rows of each function the golden must hold (it holds 25 of each).
 const LEAST_FUEL_CHARGE: u64 = 25;
 const LEAST_RING_GEOMETRY: u64 = 25;
-// The fewest sessions and rows of data/table.seq (recorded: 11 sessions and 4,849 rows).
+// The fewest sessions and rows of data/table.seq (it holds 11 sessions and 4,850 rows).
 const LEAST_SESSIONS: u64 = 11;
 const LEAST_ROWS: u64 = 4800;
 
-// The words of the answers.
-const CHARGE_ARGS: u64 = 3;
-const GEOMETRY_ARGS: u64 = 2;
+// The argument positions of the recorded calls.
+const CHARGE_REMAINING: u64 = 0;
+const CHARGE_CONSUMED: u64 = 1;
+const CHARGE_COST: u64 = 2;
+const GEOMETRY_SLOTS: u64 = 0;
+const GEOMETRY_SLOT_BYTES: u64 = 1;
+
+// The number positions of a table operation. Every operation starts with its tenant; `insert` then
+// takes a payload, and the others a handle's slot and generation, with `transfer` adding the tenant
+// that receives it.
+const OPERAND_TENANT: u64 = 0;
+const OPERAND_PAYLOAD: u64 = 1;
+const OPERAND_SLOT: u64 = 1;
+const OPERAND_GENERATION: u64 = 2;
+const OPERAND_DESTINATION: u64 = 3;
+
+// The number positions of `init`.
+const INIT_CAPACITY: u64 = 0;
+const INIT_MAX_GENERATION: u64 = 1;
+const INIT_ISSUER: u64 = 2;
 
 // The bits of the exit status.
 const BIT_CALLS: u64 = 1;
@@ -98,7 +115,7 @@ const BAR: Str = " | ";
 const ARROW_LEN: u64 = 4;
 const BAR_LEN: u64 = 3;
 
-const VERB_INIT: Str = "init";
+const INIT_PREFIX: Str = "init ";
 const VERB_INSERT: Str = "insert";
 const VERB_LOOKUP: Str = "lookup";
 const VERB_BORROW: Str = "borrow";
@@ -116,6 +133,7 @@ const NAME_FULL: Str = "tableFull";
 const NAME_GENERATION_EXHAUSTED: Str = "generationExhausted";
 const NAME_UNMODELLED: Str = "unmodelled";
 const TEXT_OK: Str = "ok";
+const OK_PREFIX: Str = "ok ";
 const TEXT_ERR: Str = "err ";
 const TEXT_UNKNOWN: Str = "unknown";
 
@@ -358,7 +376,7 @@ fn push_error(inout o: ChunkSeq[u8], status: u32) {
 }
 
 fn push_token(inout o: ChunkSeq[u8], token: TableToken) {
-    push_text(inout o, in "ok ");
+    push_text(inout o, in OK_PREFIX);
     push_decimal(inout o, index_of(token.raw));
     o.push(SPACE);
     push_decimal(inout o, generation_of(token.raw));
@@ -378,9 +396,9 @@ fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u
     let verb = op[0..token_end(in op, 0)];
     let n = numbers(in op);
     let w = n.as_slice();
-    let tenant = word_at(in w, 0);
+    let tenant = word_at(in w, OPERAND_TENANT);
     if same(in verb, in VERB_INSERT.as_bytes()) {
-        return match try_insert(inout t, tenant, word_at(in w, 1)) {
+        return match try_insert(inout t, tenant, word_at(in w, OPERAND_PAYLOAD)) {
             Result::Ok(token) => {
                 push_token(inout o, token);
                 TABLE_STATUS_OK
@@ -391,7 +409,7 @@ fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u
             },
         };
     }
-    let token = token_at(issuer, word_at(in w, 1), word_at(in w, 2));
+    let token = token_at(issuer, word_at(in w, OPERAND_SLOT), word_at(in w, OPERAND_GENERATION));
     if same(in verb, in VERB_LOOKUP.as_bytes()) || same(in verb, in VERB_DROP.as_bytes()) {
         let r = if same(in verb, in VERB_LOOKUP.as_bytes()) {
             try_lookup(in t, tenant, token)
@@ -400,7 +418,7 @@ fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u
         };
         return match r {
             Result::Ok(v) => {
-                push_text(inout o, in "ok ");
+                push_text(inout o, in OK_PREFIX);
                 push_decimal(inout o, v);
                 TABLE_STATUS_OK
             },
@@ -428,7 +446,7 @@ fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u
         };
     }
     if same(in verb, in VERB_TRANSFER.as_bytes()) {
-        return match try_transfer(inout t, tenant, token, word_at(in w, 3)) {
+        return match try_transfer(inout t, tenant, token, word_at(in w, OPERAND_DESTINATION)) {
             Result::Ok(moved) => {
                 push_token(inout o, moved);
                 TABLE_STATUS_OK
@@ -442,7 +460,7 @@ fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u
     if same(in verb, in VERB_RECLAIM.as_bytes()) {
         return match try_reclaim(inout t, tenant) {
             Result::Ok(values) => {
-                push_text(inout o, in "ok ");
+                push_text(inout o, in OK_PREFIX);
                 push_decimal(inout o, values.len());
                 TABLE_STATUS_OK
             },
@@ -456,7 +474,7 @@ fn execute(inout t: WitTable, issuer: u64, in op: Slice[u8], inout o: ChunkSeq[u
     STATUS_UNKNOWN
 }
 
-// How many rows of each outcome the sequences held.
+// How many rows of each outcome the sequences hold.
 struct Seen {
     rows: u64,
     sessions: u64,
@@ -534,13 +552,13 @@ fn replay_sequences() -> bool {
         if line.is_empty() || byte_at(in line, 0) == COMMENT_MARK {
             continue;
         }
-        if occurs_at(in line, 0, in "init ") {
+        if occurs_at(in line, 0, in INIT_PREFIX) {
             let n = numbers(in line);
-            issuer = word_at(in n.as_slice(), 2);
+            issuer = word_at(in n.as_slice(), INIT_ISSUER);
             match try_open(
                 issuer,
-                word_at(in n.as_slice(), 0),
-                wrapping_u32(word_at(in n.as_slice(), 1))
+                word_at(in n.as_slice(), INIT_CAPACITY),
+                wrapping_u32(word_at(in n.as_slice(), INIT_MAX_GENERATION))
             ) {
                 Result::Ok(t) => {
                     table = t;
@@ -600,9 +618,9 @@ fn flag(b: bool) -> u64 {
 
 fn check_charge(in text: Slice[u8], in ix: Index, c: Call) -> bool {
     let r = fuel_charge(
-        arg_word(in text, in ix, c, 0),
-        arg_word(in text, in ix, c, 1),
-        arg_word(in text, in ix, c, 2)
+        arg_word(in text, in ix, c, CHARGE_REMAINING),
+        arg_word(in text, in ix, c, CHARGE_CONSUMED),
+        arg_word(in text, in ix, c, CHARGE_COST)
     );
     let mut w = ChunkSeq::new[u64]();
     w.push(flag(r.ok));
@@ -615,7 +633,10 @@ fn check_charge(in text: Slice[u8], in ix: Index, c: Call) -> bool {
 }
 
 fn check_geometry(in text: Slice[u8], in ix: Index, c: Call) -> bool {
-    let r = ring_geometry_pages(arg_word(in text, in ix, c, 0), arg_word(in text, in ix, c, 1));
+    let r = ring_geometry_pages(
+        arg_word(in text, in ix, c, GEOMETRY_SLOTS),
+        arg_word(in text, in ix, c, GEOMETRY_SLOT_BYTES)
+    );
     let mut w = ChunkSeq::new[u64]();
     w.push(flag(r.ok));
     w.push(r.pages);
