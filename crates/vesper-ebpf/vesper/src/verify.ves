@@ -4,10 +4,10 @@
 // graph (`VerifyReport`) or a rejection (`VerifyError`).
 
 use self::helpers::gpl_compatible;
-use self::program::{ProgramType, map_from_kernel_type, map_validate};
-use self::verifier::{Outcome, new_pools, verify_program};
 use self::prog::{Prog, word};
+use self::program::{ProgramType, map_from_kernel_type, map_validate};
 use self::text::{put, put_bytes, put_debug_str, put_hex_byte, put_u64, same_str};
+use self::verifier::{Outcome, new_pools, verify_program};
 
 // The default `VerifierPolicy`.
 const MAX_INSNS: u64 = 1000000;
@@ -30,21 +30,26 @@ const DECODE_INVALID_OPCODE: u64 = 2;
 const DECODE_RESERVED_FIELD: u64 = 3;
 
 // A rejection: the instruction (NONE for none), the rule and message.
-// Otherwise the report: insns processed, paths, worst stack, and the
-// call graph's functions (names in `names`) and calls.
+// Otherwise the report: insns processed, states stored, paths, pruned and
+// widened states, worst stack, each subprogram's (entry slot, stack bytes
+// touched), and the call graph's functions (names in `names`) and calls.
 pub struct Verdict {
-    accepted: bool,
-    insn: u64,
-    rule: ChunkSeq[u8],
-    message: ChunkSeq[u8],
-    processed: u64,
-    paths: u64,
-    worst: u64,
-    names: ChunkSeq[u8],
+    pub accepted: bool,
+    pub insn: u64,
+    pub rule: ChunkSeq[u8],
+    pub message: ChunkSeq[u8],
+    pub processed: u64,
+    pub states: u64,
+    pub paths: u64,
+    pub pruned: u64,
+    pub widenings: u64,
+    pub worst: u64,
+    pub subprog_stack: ChunkSeq[u64],
+    pub names: ChunkSeq[u8],
     // per function: name start, name end, frame bytes
-    fns: ChunkSeq[u64],
+    pub fns: ChunkSeq[u64],
     // (from, to) pairs
-    calls: ChunkSeq[u64],
+    pub calls: ChunkSeq[u64],
 }
 
 fn verdict_new() -> Verdict {
@@ -54,8 +59,12 @@ fn verdict_new() -> Verdict {
         rule: ChunkSeq::new[u8](),
         message: ChunkSeq::new[u8](),
         processed: 0,
+        states: 0,
         paths: 0,
+        pruned: 0,
+        widenings: 0,
         worst: 0,
+        subprog_stack: ChunkSeq::new[u64](),
         names: ChunkSeq::new[u8](),
         fns: ChunkSeq::new[u64](),
         calls: ChunkSeq::new[u64](),
@@ -125,9 +134,27 @@ fn map_message(rule: u64, in name: Slice[u8], inout r#out: ChunkSeq[u8]) {
     }
 }
 
-// `verify(prog, &VerifierPolicy::default())` with `PT_REGS_SIZE`
-// `pt_regs`.
+// The limits of one verification run.
+pub copy struct VerifierPolicy {
+    // `BPF_COMPLEXITY_LIMIT_INSNS`.
+    pub max_insns: u64,
+    // Explored states kept per instruction for pruning.
+    pub max_states: u64,
+    // Widen loop states; off, loops converge only when a state repeats
+    // exactly.
+    pub widen_loops: bool,
+}
+
+pub fn default_policy() -> VerifierPolicy {
+    VerifierPolicy { max_insns: MAX_INSNS, max_states: MAX_STATES, widen_loops: true }
+}
+
+// Verify under the default policy, with `PT_REGS_SIZE` `pt_regs`.
 pub fn verify(in prog: Prog, pt_regs: i64) -> Verdict {
+    verify_with(in prog, pt_regs, default_policy())
+}
+
+pub fn verify_with(in prog: Prog, pt_regs: i64, policy: VerifierPolicy) -> Verdict {
     if is_kprobe(prog.ptype) && pt_regs == 0 {
         return reject(
             NONE,
@@ -202,9 +229,9 @@ pub fn verify(in prog: Prog, pt_regs: i64) -> Verdict {
         in maps.as_slice(),
         in kf.as_slice(),
         in text.as_slice(),
-        MAX_INSNS,
-        MAX_STATES,
-        true,
+        policy.max_insns,
+        policy.max_states,
+        policy.widen_loops,
         inout pools,
     );
     outcome_verdict(in prog, in r#out)
@@ -272,12 +299,17 @@ fn outcome_verdict(in prog: Prog, in r#out: Outcome) -> Verdict {
     let mut v = verdict_new();
     v.accepted = true;
     v.processed = word(in w, 1);
+    v.states = word(in w, 2);
     v.paths = word(in w, 3);
+    v.pruned = word(in w, 4);
+    v.widenings = word(in w, 5);
     v.worst = word(in w, 6) & LOW32;
     let nsub = word(in w, 7);
     for i in 0..nsub {
         let start = word(in w, ACCEPT_HEAD +% i *% 2);
         let depth = word(in w, ACCEPT_HEAD +% i *% 2 +% 1) & LOW32;
+        v.subprog_stack.push(start);
+        v.subprog_stack.push(depth);
         let name_start = v.names.len();
         let mut named = false;
         for f in 0..prog.fn_count() {
