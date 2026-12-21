@@ -53,6 +53,36 @@ pub enum CoreReloc: u64 {
 }
 
 // A candidate that gives no value; a relocation without a local type id.
+// What `local_value`, `values_over` and `combine` report.
+pub const CORE_OK: u64 = 0;
+pub const CORE_EMPTY_ACCESS: u64 = 1;
+pub const CORE_MEMBER: u64 = 2;
+pub const CORE_ACCESS: u64 = 3;
+pub const CORE_BITFIELD: u64 = 4;
+pub const CORE_NOT_ENUM: u64 = 5;
+pub const CORE_ENUMERATOR: u64 = 6;
+pub const CORE_NEEDS_LOCAL_ID: u64 = 7;
+pub const CORE_NO_MATCH: u64 = 8;
+pub const CORE_AMBIGUOUS: u64 = 9;
+// The words of a `values_over` answer: the status, then the values found or a CORE_ code and
+// its member.
+pub const RESULT_STATUS: u64 = 0;
+pub const VALUES_FOUND: u64 = 0;
+pub const VALUES_FAILED: u64 = 1;
+pub const VALUES_CODE: u64 = 1;
+pub const VALUES_DETAIL: u64 = 2;
+// The words of a `patch_insn` answer: the status, then the new immediate or offset and the next
+// slot's immediate, the detail of PATCH_BAD_INSN, or the value found by PATCH_MISMATCH.
+pub const PATCH_OK: u64 = 0;
+pub const PATCH_BAD_INSN: u64 = 1;
+pub const PATCH_MISMATCH: u64 = 2;
+pub const PATCH_VALUE: u64 = 1;
+pub const PATCH_NEXT_IMM: u64 = 2;
+pub const PATCH_PAST_END: u64 = 1;
+pub const PATCH_IMM: u64 = 2;
+pub const PATCH_OFFSET: u64 = 3;
+pub const PATCH_UNSUPPORTED: u64 = 4;
+
 const NO_VALUE: u64 = 100;
 const NO_LOCAL_ID: u64 = 18446744073709551615;
 
@@ -559,14 +589,14 @@ pub fn types_match(
     true
 }
 
-// libbpf's `bpf_core_calc_field_relo`: 0 with the value in `out`, or 4.
+// libbpf's `bpf_core_calc_field_relo`: CORE_OK with the value in `out`, or CORE_BITFIELD.
 fn field_value(kind: u64, bits: u64, width: u64, size: u64, signed: bool, inout r#out: u64) -> u64 {
     let mut byte_off: u64 = 0;
     let mut byte_sz: u64 = 0;
     let mut bit_sz: u64 = 0;
     if width == 0 {
         if (bits & 7) != 0 {
-            return 4;
+            return CORE_BITFIELD;
         }
         byte_off = bits >> 3;
         byte_sz = size;
@@ -579,7 +609,7 @@ fn field_value(kind: u64, bits: u64, width: u64, size: u64, signed: bool, inout 
                 break;
             }
             if sz >= 8 {
-                return 4;
+                return CORE_BITFIELD;
             }
             sz = sz *% 2;
             off = udiv(bits >> 3, sz) *% sz;
@@ -598,7 +628,7 @@ fn field_value(kind: u64, bits: u64, width: u64, size: u64, signed: bool, inout 
         r#out = if signed { 1 } else { 0 };
     } else {
         if byte_sz > 8 {
-            return 4;
+            return CORE_BITFIELD;
         }
         if kind == CoreReloc::FieldLshiftU64 {
             r#out = 64 -% (bits +% bit_sz -% byte_off *% 8);
@@ -606,7 +636,7 @@ fn field_value(kind: u64, bits: u64, width: u64, size: u64, signed: bool, inout 
             r#out = 64 -% bit_sz;
         }
     }
-    0
+    CORE_OK
 }
 
 pub fn field_value_word(
@@ -674,14 +704,14 @@ pub fn local_value(
 ) -> u64 {
     if kind == CoreReloc::TypeIdLocal || kind == CoreReloc::TypeIdTarget {
         if local_id == NO_LOCAL_ID {
-            return 7;
+            return CORE_NEEDS_LOCAL_ID;
         }
         r#out = local_id;
-        return 0;
+        return CORE_OK;
     }
     if is_field(kind) {
         let (c, bits, width, ty) = local_field(in lt, in access, inout bad);
-        if c != 0 {
+        if c != CORE_OK {
             return c;
         }
         return field_value(kind, bits, width, lsize(in lt, ty), lsigned(in lt, ty), inout r#out);
@@ -691,22 +721,22 @@ pub fn local_value(
         || kind == CoreReloc::TypeMatches
     {
         r#out = 1;
-        return 0;
+        return CORE_OK;
     }
     if kind == CoreReloc::TypeSize {
         r#out = lsize(in lt, 0);
-        return 0;
+        return CORE_OK;
     }
     // EnumvalValue
     if ltag(in lt, 0) != LocalTag::Enum {
-        return 5;
+        return CORE_NOT_ENUM;
     }
     let i = wd(in access, 0);
     if access.is_empty() || i >= wd(in lt, 5) {
-        return 6;
+        return CORE_ENUMERATOR;
     }
     r#out = wd(in lt, 6 +% i *% 3 +% 2);
-    0
+    CORE_OK
 }
 
 // `CoreSpec::target_field` for candidate `cand`.
@@ -724,7 +754,7 @@ fn target_field(
 ) -> u64 {
     let na = access.len();
     if na == 0 {
-        return 1;
+        return CORE_EMPTY_ACCESS;
     }
     let (rok, root_size) = size_of(in tab, in idx, cand, 0);
     if !rok {
@@ -740,7 +770,7 @@ fn target_field(
         if tag == LocalTag::Struct {
             if i >= wd(in lt, local +% 5) {
                 bad = i;
-                return 2;
+                return CORE_MEMBER;
             }
             let m = lmember(in lt, local, i);
             let (f, ty, off, bf) = find_member(
@@ -782,7 +812,7 @@ fn target_field(
             local = local +% 6;
             cur = telem;
         } else {
-            return 3;
+            return CORE_ACCESS;
         }
     }
     let (sok, size) = size_of(in tab, in idx, cur, 0);
@@ -821,7 +851,7 @@ pub fn filter_candidates(
     r#out
 }
 
-// `CoreSpec::value_over`: [0, values...] or [1, code, value].
+// `CoreSpec::value_over`: [VALUES_FOUND, values...] or [VALUES_FAILED, code, member].
 pub fn values_over(
     kind: u64,
     in lt: Slice[u64],
@@ -833,13 +863,13 @@ pub fn values_over(
     in cands: Slice[u64],
 ) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    r#out.push(0);
+    r#out.push(VALUES_FOUND);
     let n = cands.len();
     for c in 0..n {
         let id = wd(in cands, c);
         let mut v: u64 = 0;
         let mut bad: u64 = 0;
-        let mut code: u64 = 0;
+        let mut code: u64 = CORE_OK;
         if kind == CoreReloc::TypeExists {
             v = 1;
         } else if kind == CoreReloc::TypeIdTarget {
@@ -858,11 +888,11 @@ pub fn values_over(
             }
         } else if kind == CoreReloc::EnumvalExists || kind == CoreReloc::EnumvalValue {
             if ltag(in lt, 0) != LocalTag::Enum {
-                code = 5;
+                code = CORE_NOT_ENUM;
             } else {
                 let i = wd(in access, 0);
                 if access.is_empty() || i >= wd(in lt, 5) {
-                    code = 6;
+                    code = CORE_ENUMERATOR;
                 } else if tkind(in tab, in idx, id) != BtfKind::Enum {
                     code = NO_VALUE;
                 } else {
@@ -875,7 +905,7 @@ pub fn values_over(
                         if code == NO_VALUE
                             && name_is(in ltext, wo, wl, in strs, te(in tab, in idx, id, 2, j, 0))
                         {
-                            code = 0;
+                            code = CORE_OK;
                             v = if kind == CoreReloc::EnumvalValue {
                                 te(in tab, in idx, id, 2, j, 1)
                             } else {
@@ -899,11 +929,11 @@ pub fn values_over(
                 inout bad,
             );
         }
-        if code == 0 {
+        if code == CORE_OK {
             r#out.push(v);
         } else if code != NO_VALUE {
             let mut e: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            e.push(1);
+            e.push(VALUES_FAILED);
             e.push(code);
             e.push(bad);
             return e;
@@ -919,15 +949,15 @@ fn is_exists(kind: u64) -> bool {
         || kind == CoreReloc::TypeMatches
 }
 
-// `CoreSpec::combine`: 0 with the value in `out`, 8 no match, 9 disagree.
+// `CoreSpec::combine`: CORE_OK with the value in `out`, else CORE_NO_MATCH or CORE_AMBIGUOUS.
 pub fn combine(kind: u64, in values: Slice[u64], inout r#out: u64) -> u64 {
     let n = values.len();
     if n == 0 {
         if is_exists(kind) {
             r#out = 0;
-            return 0;
+            return CORE_OK;
         }
-        return 8;
+        return CORE_NO_MATCH;
     }
     let first = wd(in values, 0);
     let mut same = true;
@@ -938,13 +968,13 @@ pub fn combine(kind: u64, in values: Slice[u64], inout r#out: u64) -> u64 {
     }
     if same {
         r#out = first;
-        return 0;
+        return CORE_OK;
     }
     if is_exists(kind) {
         r#out = 1;
-        return 0;
+        return CORE_OK;
     }
-    9
+    CORE_AMBIGUOUS
 }
 
 fn sext32(v: u64) -> u64 {
@@ -956,8 +986,7 @@ fn sext16(v: u64) -> u64 {
 }
 
 // `patch` on one instruction (and the next slot of an `LD_IMM64`):
-// [0, new imm or off, new next imm], [1, detail] (1 past the end, 2 imm,
-// 3 offset, 4 unsupported) or [2, found].
+// [PATCH_OK, new imm or off, new next imm], [PATCH_BAD_INSN, detail] or [PATCH_MISMATCH, found].
 pub fn patch_insn(
     present: bool,
     code: u64,
@@ -970,48 +999,48 @@ pub fn patch_insn(
 ) -> ChunkSeq[u64] {
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if !present {
-        o.push(1);
-        o.push(1);
+        o.push(PATCH_BAD_INSN);
+        o.push(PATCH_PAST_END);
         return o;
     }
     let class = code & BpfClass::Mask;
     let imm32 = imm & U32_MAX;
     if (class == BpfClass::Alu || class == BpfClass::Alu64) && (code & BpfSrc::X) == 0 {
         if imm32 != expected && sext32(imm32) != expected {
-            o.push(2);
+            o.push(PATCH_MISMATCH);
             o.push(imm32);
             return o;
         }
         let sv = signed(value);
         if sv >= I32_MIN && sv <= I32_MAX {
-            o.push(0);
+            o.push(PATCH_OK);
             o.push(value & U32_MAX);
             o.push(0);
             return o;
         }
         if value <= U32_MAX {
-            o.push(0);
+            o.push(PATCH_OK);
             o.push(value);
             o.push(0);
             return o;
         }
-        o.push(1);
-        o.push(2);
+        o.push(PATCH_BAD_INSN);
+        o.push(PATCH_IMM);
         return o;
     }
     if class == BpfClass::Ldx || class == BpfClass::St || class == BpfClass::Stx {
         let found = sext16(off & U16_MAX);
         if found != expected {
-            o.push(2);
+            o.push(PATCH_MISMATCH);
             o.push(found);
             return o;
         }
         if value > I16_MAX {
-            o.push(1);
-            o.push(3);
+            o.push(PATCH_BAD_INSN);
+            o.push(PATCH_OFFSET);
             return o;
         }
-        o.push(0);
+        o.push(PATCH_OK);
         o.push(value);
         o.push(0);
         return o;
@@ -1019,17 +1048,17 @@ pub fn patch_insn(
     if class == BpfClass::Ld && code == LD_IMM64 && has_next {
         let found = imm32 | ((next_imm & U32_MAX) << 32);
         if found != expected {
-            o.push(2);
+            o.push(PATCH_MISMATCH);
             o.push(found);
             return o;
         }
-        o.push(0);
+        o.push(PATCH_OK);
         o.push(value & U32_MAX);
         o.push(value >> 32);
         return o;
     }
-    o.push(1);
-    o.push(4);
+    o.push(PATCH_BAD_INSN);
+    o.push(PATCH_UNSUPPORTED);
     o
 }
 
@@ -1074,10 +1103,10 @@ pub fn target_value(
         in strs,
         in cands.as_slice(),
     );
-    if wd(in w.as_slice(), 0) == 1 {
+    if wd(in w.as_slice(), RESULT_STATUS) == VALUES_FAILED {
         value = 0;
-        bad = wd(in w.as_slice(), 2);
-        return wd(in w.as_slice(), 1);
+        bad = wd(in w.as_slice(), VALUES_DETAIL);
+        return wd(in w.as_slice(), VALUES_CODE);
     }
     bad = 0;
     combine(kind, in w[1..w.len()], inout value)
