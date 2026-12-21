@@ -152,6 +152,36 @@ def _trace(count, width, right, start = 40, layers = 1):
     ])
     return "\n".join(lines)
 
+def _retained_batches():
+    """Keep a distinct batch per live root across a loop that allocates and discards more."""
+    # One root beyond a full 64-bit liveness mask. Reading every last
+    # element distinguishes a missing root from two names sharing a buffer.
+    held = 65
+    width = 9
+    lines = [
+        "fn batch(inout batches: Chunks[i64, Counter]) -> ChunkSeq[i64] {",
+        "    match batches.next() {",
+        "        Option::Some(values) => values,",
+        "        Option::None => ChunkSeq::new[i64](),",
+        "    }",
+        "}",
+        "",
+        "pub fn main() -> u64 {",
+        "    let mut batches = chunks[i64, Counter](counter(0), %d);" % width,
+    ]
+    for i in range(held):
+        lines.append("    let held%d = batch(inout batches);" % i)
+    lines.extend([
+        "    for _ in 0..3 {",
+        "        let scratch = batch(inout batches);",
+        "        if scratch.len() != %d { return 0; }" % width,
+        "    }",
+    ])
+    for i in range(held):
+        lines.append("    if held%d.try_get(%d).unwrap_or(-1) != %d { return 0; }" % (i, width - 1, (i + 1) * width - 1))
+    lines.extend(["    %d" % _EXPECTED, "}"])
+    return "\n".join(lines)
+
 def _tagged(ctx, root, cli, component, runtime):
     fs = ctx.std.fs
     tagged = fs.read_to_string(root + "/" + _FIXTURES + "/tagged.ves")
@@ -281,31 +311,32 @@ def _parity(ctx):
     _generator_sources(ctx, root, cli, component, runtime)
     _word_conversions(ctx, root, cli, component)
     cases = {
-        "deep": (17, 8, 5, 40, 9),
+        "deep": _trace(17, 8, 5, 40, 9),
         "control": None,
         "delegation": None,
         "delegated_owner": None,
         "captures": None,
         "nested": None,
         "unsigned": None,
-        "empty": (0, 2, 3),
-        "zero-width": (4, 0, 3),
-        "exact": (6, 3, 3),
-        "right-first": (5, 1, 2),
-        "short": (2, 4, 1),
-        "full": (9, 8, 2),
-        "nine": (9, 9, 1),
-        "signed": (65, 32, 3, -31),
-        "wide-partial": (39, 17, 4),
-        "wide-right-first": (1500, 257, 2),
-        "large": (8193, 4096, 3),
-        "wide-index": (65538, 65537, 2),
-        "sparse": (13, 1000000000, 2),
+        "empty": _trace(0, 2, 3),
+        "zero-width": _trace(4, 0, 3),
+        "exact": _trace(6, 3, 3),
+        "right-first": _trace(5, 1, 2),
+        "short": _trace(2, 4, 1),
+        "full": _trace(9, 8, 2),
+        "nine": _trace(9, 9, 1),
+        "signed": _trace(65, 32, 3, -31),
+        "wide-partial": _trace(39, 17, 4),
+        "wide-right-first": _trace(1500, 257, 2),
+        "large": _trace(8193, 4096, 3),
+        "wide-index": _trace(65538, 65537, 2),
+        "sparse": _trace(13, 1000000000, 2),
         "interleaved": None,
+        "retained-batches": _retained_batches(),
     }
-    for name, params in cases.items():
+    for name, source in cases.items():
         directory = _GENERATORS.get(name, _FIXTURES)
-        body = _trace(*params) if params else fs.read_to_string(root + "/" + directory + "/" + name + ".ves")
+        body = source or fs.read_to_string(root + "/" + directory + "/" + name + ".ves")
         nested = name not in _GENERATORS
         if nested:
             body = stream_program(fs, root, body)
