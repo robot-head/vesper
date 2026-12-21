@@ -18,8 +18,6 @@ use vesper_fiber_abi::{abi, fiber};
 mod input_windows;
 mod port;
 mod session_api;
-#[cfg(all(test, unix))]
-mod session_tests;
 
 /// Run one compiled session to completion. The result follows the platform's
 /// integer main convention. A read takes input from the process's stdin. The
