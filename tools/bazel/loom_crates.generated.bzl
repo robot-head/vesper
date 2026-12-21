@@ -325,12 +325,6 @@ LOOM_CRATES = {
             vsys = ["perf.vsys"],
         ),
     ],
-    "crates/vesper-ebpf": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-ffi": [
         struct(
             name = "port_package",

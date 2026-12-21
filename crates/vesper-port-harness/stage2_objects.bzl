@@ -21,7 +21,6 @@ STAGE2_OBJECTS = [
     "beacon",
     "bbr",
     "bench",
-    "ebpf",
     "flux",
     "fmt",
     "fnptrs",
