@@ -554,9 +554,21 @@ const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packa
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-bench-causal",
+        "tests/executable/bench-causal in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-bench-layout",
+        "tests/executable/bench-layout in aspect acceptance test-goldens",
+    ),
     ("vesper-chorus-durable", CHORUS_PROBES),
     ("vesper-chorus-durable-probe", CHORUS_PROBES),
     ("vesper-chorus-replica-probe", CHORUS_PROBES),
+    (
+        "vesper-chorus-sim",
+        "tests/executable/chorus-sim-1 to chorus-sim-4",
+    ),
     (
         "vesper-cli-platform",
         "@vesper/cli builds the platform bindings",
@@ -568,6 +580,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
+    ),
+    (
+        "vesper-nexus-ring-replay",
+        "aspect acceptance test-goldens builds it into the nexus ring replays in tests/executable",
     ),
     (
         "vesper-nexus-wit-replay",
@@ -624,6 +640,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/anvil in the cli_test_engine gate",
     ),
     (
+        "vesper-simpulse-journal",
+        "tests/executable/simpulse-journal in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-tempest-coordinator",
         "the coordinator package in crates/vesper-tempest",
     ),
@@ -649,6 +669,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("vesper-warp-xdp-codec", WARP_TLS),
     ("vesper-warp-xdp-redirect", XDP_HOST),
+    (
+        "vesper-nexus-run-replay",
+        "the recorded host calls of @vesper/nexus, replayed by tests/executable/nexus-run-1 to nexus-run-4 (`aspect acceptance test-goldens`)",
+    ),
     (
         "vesper-chroma-wasm",
         "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",
@@ -815,7 +839,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli",
-        "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links (the exe builder's front end traps on it since its `build` carries the compiler, #2931); `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
+        "the Rust-free `vesper` (#2831): //:vesper_shipped_stage2 and `aspect ci sh7-qualification -- candidate` build it natively with the exe builder, and the tests/cli replays run it",
     ),
     (
         "vesper-verified-input",
@@ -983,7 +1007,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-exe-builder",
-        "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; crates/vesper-port-harness/tests/stage2_executable.rs links its objects and compares them and the executables with the Rust CLI's (#2752)",
+        "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; //:vesper_shipped_stage2 links the CLI with it, and the tests/cli/stage2-exe-* replays check the objects and executables `vesper build` writes",
     ),
     (
         "vesper-port-builder",
