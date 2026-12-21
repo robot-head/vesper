@@ -5,6 +5,7 @@ use @vesper/ignis-scene::SceneKernel;
 use @vesper/ignis-vulkan-device::device::Device;
 use @vesper/ignis-vulkan-device::error::{Kind, VkError, internal_status, is_ok, status_ok};
 use @vesper/ignis-vulkan-device::objects::{
+    GpuTexture,
     RawBuffer,
     RawTexture,
     raw_buffer_create,
@@ -176,14 +177,25 @@ fn add_texture(in d: Device, config: SceneConfig, inout ring.{frame, resources, 
     ring.textures.push(texture_into_raw(sink texture));
 }
 
-// The resources of one slot, in the plan's order.
-fn add_resources(in d: Device, in scene: ScenePlan, inout ring: Ring) -> RenderStatus
-    eff [Ffi[IgnisVk], Ffi[LibC]] {
+// The resources of one slot, in the plan's order. The color image is the
+// frame's texture `lent` when there is one, and otherwise a new one.
+fn add_resources(
+    in d: Device,
+    in scene: ScenePlan,
+    lent: Option[u64],
+    inout ring: Ring,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
     for i in 0..scene.resources.len() {
         let resource = match scene.resources.try_get(i) {
             Option::Some(resource) => resource,
             Option::None => return RenderStatus::Unplanned,
         };
+        if resource.texture {
+            if let Option::Some(index) = lent {
+                ring.resources.push(index);
+                continue;
+            }
+        }
         let failed = handle Fail[RuntimeError] in {
             handle Fail[ArithOverflow] in {
                 handle Fail[VkError] in {
@@ -308,13 +320,35 @@ fn add_passes(
 // made so far stay in `ring` for `ring_destroy`.
 pub fn ring_fill(in d: Device, in scene: ScenePlan, slots: u64, inout ring: Ring) -> RenderStatus
     eff [Ffi[IgnisVk], Ffi[LibC]] {
+    fill(in d, in scene, slots, Option::None, inout ring)
+}
+
+// Fills `ring` for one slot that draws into `output`, which stays the caller's:
+// `ring_destroy` leaves it, and it must outlive every submission.
+pub fn ring_fill_into(
+    in d: Device,
+    in scene: ScenePlan,
+    in output: GpuTexture,
+    inout ring: Ring,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let index = frame_texture(inout ring.frame, in output);
+    fill(in d, in scene, 1, Option::Some(index), inout ring)
+}
+
+fn fill(
+    in d: Device,
+    in scene: ScenePlan,
+    slots: u64,
+    lent: Option[u64],
+    inout ring: Ring,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
     let mut built = ChunkSeq::new[Built]();
     let pipelines = add_pipelines(in d, in scene, inout ring, inout built);
     if !render_ok(pipelines) {
         return pipelines;
     }
     for slot in 0..slots {
-        let resources = add_resources(in d, in scene, inout ring);
+        let resources = add_resources(in d, in scene, lent, inout ring);
         if !render_ok(resources) {
             return resources;
         }

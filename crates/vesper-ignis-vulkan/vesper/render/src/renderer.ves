@@ -15,7 +15,13 @@ use @vesper/ignis-vulkan-device::backend::{
 };
 use @vesper/ignis-vulkan-device::device::Device;
 use @vesper/ignis-vulkan-device::error::{VkError, internal_status, is_ok, status_ok};
-use @vesper/ignis-vulkan-device::objects::{RawBuffer, raw_buffer_read, raw_buffer_write};
+use @vesper/ignis-vulkan-device::objects::{
+    GpuTexture,
+    RawBuffer,
+    RawTexture,
+    raw_buffer_read,
+    raw_buffer_write,
+};
 use @vesper/ignis-vulkan-device::queue::{Point, timeline_wait};
 use @vesper/ignis-vulkan-scene::config::{SceneConfig, WORD_BYTES};
 use @vesper/ignis-vulkan-scene::data::{Scene, frame_params, visible_offset};
@@ -24,7 +30,7 @@ use @vesper/ignis-vulkan-scene::frame::{ScenePlan, scene_plan};
 use @vesper/ignis-vulkan::translate::QUEUE_DIRECT;
 use @vesper/ignis::plan_order::PlanOut;
 use self::graph::plan_scene;
-use self::ring::{Ring, resource_index, ring_destroy, ring_fill, ring_new};
+use self::ring::{Ring, resource_index, ring_destroy, ring_fill, ring_fill_into, ring_new};
 use self::status::{RenderStatus, render_ok};
 use self::submission::{plan_submission, signalled};
 
@@ -92,22 +98,67 @@ pub fn renderer_create(
     with_readback: bool,
     inout status: RenderStatus,
 ) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
-    let scene = match scene_plan(config, with_readback, false) {
-        Result::Ok(scene) => scene,
-        Result::Err(error) => {
-            status = RenderStatus::SceneRefused(error);
-            return Option::None;
-        },
-    };
-    let planned = match plan_scene(in scene) {
-        Option::Some(planned) => planned,
-        Option::None => {
-            status = RenderStatus::Unplanned;
+    let Prepared { scene, planned } = match planned_frame(config, with_readback) {
+        Result::Ok(prepared) => prepared,
+        Result::Err(refused) => {
+            status = refused;
             return Option::None;
         },
     };
     let mut ring = ring_new();
     let filled = ring_fill(in d, in scene, config.slots, inout ring);
+    opened(in d, sink scene, sink planned, sink ring, filled, config.slots, inout status)
+}
+
+// A renderer of one slot that draws into `output`, a storage image of the
+// configured size that stays the caller's and must outlive the renderer. It
+// keeps no copy of the image.
+pub fn renderer_create_into(
+    in d: Device,
+    config: SceneConfig,
+    in output: GpuTexture,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut one = config;
+    one.slots = 1;
+    let Prepared { scene, planned } = match planned_frame(one, false) {
+        Result::Ok(prepared) => prepared,
+        Result::Err(refused) => {
+            status = refused;
+            return Option::None;
+        },
+    };
+    let mut ring = ring_new();
+    let filled = ring_fill_into(in d, in scene, in output, inout ring);
+    opened(in d, sink scene, sink planned, sink ring, filled, one.slots, inout status)
+}
+
+struct Prepared {
+    scene: ScenePlan,
+    planned: PlanOut,
+}
+
+fn planned_frame(config: SceneConfig, with_readback: bool) -> Result[Prepared, RenderStatus] {
+    let scene = match scene_plan(config, with_readback, false) {
+        Result::Ok(scene) => scene,
+        Result::Err(error) => return Result::Err(RenderStatus::SceneRefused(error)),
+    };
+    match plan_scene(in scene) {
+        Option::Some(planned) => Result::Ok(Prepared { scene, planned }),
+        Option::None => Result::Err(RenderStatus::Unplanned),
+    }
+}
+
+// The renderer over a filled ring, or `None` with the ring destroyed.
+fn opened(
+    in d: Device,
+    sink scene: ScenePlan,
+    sink planned: PlanOut,
+    sink ring: Ring,
+    filled: RenderStatus,
+    slots: u64,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
     if !render_ok(filled) {
         ring_destroy(in d, in ring);
         status = filled;
@@ -115,8 +166,8 @@ pub fn renderer_create(
     }
     let mut kinds = ChunkSeq::new[u32]();
     kinds.push(QUEUE_DIRECT);
-    let mut opened = status_ok();
-    match backend_open(in d, in kinds.as_slice(), inout opened) {
+    let mut made = status_ok();
+    match backend_open(in d, in kinds.as_slice(), inout made) {
         Option::Some(backend) => Option::Some(
             Renderer {
                 scene,
@@ -124,7 +175,7 @@ pub fn renderer_create(
                 ring,
                 backend,
                 submission: submission_new(),
-                slots: empty_slots(config.slots),
+                slots: empty_slots(slots),
                 next: 0,
                 sequence: 0,
                 reached: 0,
@@ -132,7 +183,7 @@ pub fn renderer_create(
         ),
         Option::None => {
             ring_destroy(in d, in ring);
-            status = RenderStatus::DeviceRefused(opened);
+            status = RenderStatus::DeviceRefused(made);
             Option::None
         },
     }
@@ -367,6 +418,38 @@ fn read(
         return done => done,
         raise(e, k) => RenderStatus::DeviceRefused(e),
     }
+}
+
+// The color image of a finished frame, which is in the transfer source layout,
+// or `None` with `status` set. A renderer made by `renderer_create_into` draws
+// into the caller's image and has none of its own.
+pub fn renderer_output(
+    in r: Renderer,
+    receipt: Receipt,
+    inout status: RenderStatus,
+) -> Option[RawTexture] {
+    match finished(in r, receipt) {
+        Result::Ok(_) => {},
+        Result::Err(failed) => {
+            status = failed;
+            return Option::None;
+        },
+    }
+    let index = resource_index(in r.ring, in r.scene, receipt.slot, r.scene.output);
+    let texture = r.ring.textures.try_get(index);
+    if texture == Option::None {
+        status = RenderStatus::NoReadback;
+    }
+    texture
+}
+
+// The size of the color images, in pixels.
+pub fn renderer_width(in r: Renderer) -> u32 {
+    r.scene.config.width
+}
+
+pub fn renderer_height(in r: Renderer) -> u32 {
+    r.scene.config.height
 }
 
 // Copies the tightly packed RGBA8 rows of a finished frame into `pixels`,
