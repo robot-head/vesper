@@ -1,0 +1,636 @@
+// Native activation checkpoints (§31.1 item 2).
+//
+// An `Activation` is a parked fiber whose answers are journaled so that it can
+// be checkpointed. The caller makes the fiber (`vesper_fiber_create`, with its
+// entry and evidence) and hands its handle to `activation_start` or to one of
+// the restores, which own it from then on, on success and on failure.
+//
+// A checkpoint restores two ways. `activation_restore` rebuilds the activation
+// on a fresh fiber by replaying the journal, so direct handlers run again.
+// `activation_restore_image` copies the captured stack bytes onto a fiber at
+// the captured fixed address, so nothing runs again.
+use @vesper/chrono::{
+    CheckpointHeader,
+    ImageMismatch,
+    JournalHeader,
+    RestoreFault,
+    chrono_same_park,
+    chrono_stack_displacement,
+    chrono_verify_image,
+    chrono_verify_journal,
+    chrono_verify_rebuilt,
+};
+use @vesper/chrono::checkpoint::{
+    ActivationCheckpoint,
+    JournalEntry,
+    ParkPoint,
+    StackShape,
+    StackWord,
+    slice_copy,
+};
+
+const OK: u64 = 0;
+
+// What `vesper_fiber_begin` and `vesper_fiber_resume` report.
+const KIND_PARKED: u64 = 1;
+const KIND_EXITED: u64 = 2;
+
+// `vesper_fiber_word` indices.
+const WORD_STATE: u64 = 0;
+const WORD_FIBER_ID: u64 = 1;
+const WORD_GENERATION: u64 = 2;
+const WORD_OP: u64 = 3;
+const WORD_FLAGS: u64 = 4;
+const WORD_ARG0: u64 = 5;
+const WORD_ARG1: u64 = 6;
+const WORD_EVIDENCE_DEPTH: u64 = 7;
+const WORD_DATA_LEN: u64 = 8;
+const WORD_EXIT_STATUS: u64 = 9;
+const WORD_RESULT: u64 = 10;
+const WORD_STACK_BASE: u64 = 11;
+const WORD_STACK_TOP: u64 = 12;
+
+const STATE_CREATED: u64 = 0;
+// No evidence depth, or no parked fiber.
+const NONE: u64 = 0xffffffffffffffff;
+
+// How a park is answered: the resume kinds and the journal tags.
+pub const ANSWER_VALUE: u8 = 0;
+pub const ANSWER_ERROR: u8 = 1;
+pub const ANSWER_CANCELLED: u8 = 2;
+
+// `vesper_fiber_image_*` codes.
+pub const IMAGE_OK: u64 = 0;
+pub const IMAGE_NOT_FIXED_ADDRESS: u64 = 1;
+pub const IMAGE_NOT_FRESH: u64 = 2;
+pub const IMAGE_ADDRESS_MISMATCH: u64 = 3;
+pub const IMAGE_STACK_SIZE: u64 = 4;
+pub const IMAGE_ENTRY_MISMATCH: u64 = 5;
+pub const IMAGE_ARGUMENT_MISMATCH: u64 = 6;
+pub const IMAGE_CODE_MISMATCH: u64 = 7;
+pub const IMAGE_EVIDENCE_MISMATCH: u64 = 8;
+pub const IMAGE_DATA_SIZE: u64 = 9;
+pub const IMAGE_TRUNCATED: u64 = 10;
+pub const IMAGE_BAD_MAGIC: u64 = 11;
+pub const IMAGE_BAD_SEAL: u64 = 14;
+
+const DETAIL_CAPTURED: u64 = 0;
+const DETAIL_TEMPLATE: u64 = 1;
+// `vesper_fiber_image_info` words.
+const INFO_FIBER_ID: u64 = 0;
+const INFO_GENERATION: u64 = 1;
+const INFO_DATA_LEN: u64 = 2;
+const INFO_WORDS: u64 = 3;
+// `vesper_fiber_stack_words` reports address and value pairs.
+const PAIR_WORDS: u64 = 2;
+
+pub enum ActivationError {
+    // The fiber had already started.
+    ActivationNotFresh,
+    // The park names a handler the fiber's evidence vector does not hold.
+    ActivationUnknownEvidence,
+    // The fiber refused to take, copy or restore an image.
+    ActivationImage {
+        code: u64,
+        captured: u64,
+        template: u64,
+    },
+    ActivationNoImage,
+    ActivationImageMismatch(ImageMismatch),
+    // The restored image is parked somewhere else than the checkpoint says.
+    ActivationParkMismatch,
+    // Replay reached another state than the checkpoint records.
+    ActivationRestore(RestoreFault),
+    ActivationExitedEarly {
+        park_index: u64,
+        status: u64,
+    },
+    ActivationRejected,
+    // A data frame copy failed with this error number.
+    ActivationData(u64),
+}
+
+// Where a replayed activation may put its stack.
+pub copy enum ActivationPlacement {
+    ActivationReexecuted,
+    ActivationSameAddress,
+}
+
+pub linear struct Activation {
+    fiber: u64,
+    // The data frame as the fiber left it at this park.
+    data_at_park: ChunkSeq[u8],
+    pub journal: ChunkSeq[JournalEntry],
+}
+
+pub struct ActivationExit {
+    pub fiber_id: u64,
+    pub status: u64,
+    pub result: u64,
+    pub data: ChunkSeq[u8],
+}
+
+// What a start or an answer leads to. A rejected answer leaves the activation
+// as it was.
+pub linear enum ActivationStep {
+    StepParked(Activation),
+    StepExited(ActivationExit),
+    StepRejected(Activation),
+}
+
+// A rebuilt activation, and its restored stack anchor minus the captured one
+// (two's complement; 0 when there is no anchor or nothing moved).
+pub linear struct ActivationRestored {
+    pub activation: Activation,
+    pub stack_displacement: u64,
+}
+
+fn zeros(len: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](len);
+    bytes.resize(len, 0);
+    bytes
+}
+
+fn zero_words(len: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::with_capacity[u64](len);
+    words.resize(len, 0);
+    words
+}
+
+fn word(fiber: u64, which: u64) -> u64 eff [Ffi[ActivationSys]] {
+    ActivationSys::vesper_fiber_word(fiber, which)
+}
+
+fn read_data(fiber: u64) -> ChunkSeq[u8] eff [Ffi[ActivationSys]] {
+    let mut bytes = zeros(word(fiber, WORD_DATA_LEN));
+    let _ = ActivationSys::vesper_fiber_data_read(fiber, 0, inout bytes.as_slice_mut());
+    bytes
+}
+
+fn park_of(fiber: u64) -> Result[ParkPoint, ActivationError] eff [Ffi[ActivationSys]] {
+    let depth = word(fiber, WORD_EVIDENCE_DEPTH);
+    if depth == NONE {
+        return Result::Err(ActivationError::ActivationUnknownEvidence);
+    }
+    Result::Ok(ParkPoint {
+        evidence_depth: wrapping_u32(depth),
+        op: wrapping_u32(word(fiber, WORD_OP)),
+        flags: wrapping_u32(word(fiber, WORD_FLAGS)),
+        arg0: word(fiber, WORD_ARG0),
+        arg1: word(fiber, WORD_ARG1),
+    })
+}
+
+fn discard(fiber: u64) eff [Ffi[ActivationSys]] {
+    let _ = ActivationSys::vesper_fiber_destroy(fiber);
+}
+
+fn exit_of(fiber: u64) -> ActivationExit eff [Ffi[ActivationSys]] {
+    let exit = ActivationExit {
+        fiber_id: word(fiber, WORD_FIBER_ID),
+        status: word(fiber, WORD_EXIT_STATUS),
+        result: word(fiber, WORD_RESULT),
+        data: read_data(fiber),
+    };
+    discard(fiber);
+    exit
+}
+
+fn parked(fiber: u64, sink journal: ChunkSeq[JournalEntry]) -> Activation eff [Ffi[ActivationSys]] {
+    Activation { fiber, data_at_park: read_data(fiber), journal }
+}
+
+// Start a created fiber and journal from its first park.
+pub fn activation_start(fiber: u64) -> Result[ActivationStep, ActivationError]
+    eff [Ffi[ActivationSys]] {
+    if word(fiber, WORD_STATE) != STATE_CREATED {
+        discard(fiber);
+        return Result::Err(ActivationError::ActivationNotFresh);
+    }
+    let kind = ActivationSys::vesper_fiber_begin(fiber);
+    if kind == KIND_PARKED {
+        return Result::Ok(
+            ActivationStep::StepParked(parked(fiber, ChunkSeq::new[JournalEntry]())),
+        );
+    }
+    Result::Ok(ActivationStep::StepExited(exit_of(fiber)))
+}
+
+// Answer the park of the handler at `depth`, journaling the answer and the data
+// frame the caller left.
+pub fn activation_resume(
+    sink activation: Activation,
+    tag: u8,
+    value: u64,
+    depth: u32,
+) -> ActivationStep eff [Ffi[ActivationSys]] {
+    let found = park_of(activation.fiber);
+    let park = match found {
+        Result::Ok(point) => point,
+        Result::Err(_) => return ActivationStep::StepRejected(activation),
+    };
+    let data = read_data(activation.fiber);
+    let kind = ActivationSys::vesper_fiber_resume(
+        activation.fiber,
+        widen_u64(tag),
+        value,
+        widen_u64(depth),
+    );
+    if kind != KIND_PARKED && kind != KIND_EXITED {
+        return ActivationStep::StepRejected(activation);
+    }
+    let Activation { fiber, data_at_park: _, journal } = activation;
+    let mut entries = journal;
+    entries.push(JournalEntry { park, data, tag, value });
+    if kind == KIND_PARKED {
+        ActivationStep::StepParked(parked(fiber, sink entries))
+    } else {
+        ActivationStep::StepExited(exit_of(fiber))
+    }
+}
+
+// Drop the activation. The fiber gets one cancelling resume first.
+pub fn activation_discard(sink activation: Activation) eff [Ffi[ActivationSys]] {
+    let Activation { fiber, data_at_park: _, journal: _ } = activation;
+    discard(fiber);
+}
+
+pub fn activation_park_point(in activation: Activation) -> Result[ParkPoint, ActivationError]
+    eff [Ffi[ActivationSys]] {
+    park_of(activation.fiber)
+}
+
+pub fn activation_data(in activation: Activation) -> ChunkSeq[u8] eff [Ffi[ActivationSys]] {
+    read_data(activation.fiber)
+}
+
+// Deliver `bytes` into the data frame at `offset`.
+pub fn activation_deliver(
+    in activation: Activation,
+    offset: u64,
+    in bytes: Slice[u8],
+) -> Result[Unit, ActivationError] eff [Ffi[ActivationSys]] {
+    let status = ActivationSys::vesper_fiber_data_write(activation.fiber, offset, in bytes);
+    if status != OK {
+        return Result::Err(ActivationError::ActivationData(status));
+    }
+    Result::Ok(())
+}
+
+pub fn activation_fiber_id(in activation: Activation) -> u64 eff [Ffi[ActivationSys]] {
+    word(activation.fiber, WORD_FIBER_ID)
+}
+
+pub fn activation_generation(in activation: Activation) -> u64 eff [Ffi[ActivationSys]] {
+    word(activation.fiber, WORD_GENERATION)
+}
+
+// A fiber's usable stack is `[base, top)`, by handle before it starts and by
+// activation after.
+pub fn fiber_stack_base(fiber: u64) -> u64 eff [Ffi[ActivationSys]] {
+    word(fiber, WORD_STACK_BASE)
+}
+
+pub fn fiber_stack_top(fiber: u64) -> u64 eff [Ffi[ActivationSys]] {
+    word(fiber, WORD_STACK_TOP)
+}
+
+pub fn activation_stack_base(in activation: Activation) -> u64 eff [Ffi[ActivationSys]] {
+    word(activation.fiber, WORD_STACK_BASE)
+}
+
+pub fn activation_stack_top(in activation: Activation) -> u64 eff [Ffi[ActivationSys]] {
+    word(activation.fiber, WORD_STACK_TOP)
+}
+
+fn copy_journal(in journal: Slice[JournalEntry]) -> ChunkSeq[JournalEntry] {
+    let mut copies = ChunkSeq::new[JournalEntry]();
+    for i in 0..journal.len() {
+        match journal.try_get(i) {
+            Option::Some(entry) => {
+                copies.push(JournalEntry {
+                    park: entry.park,
+                    data: slice_copy(in entry.data.as_slice(), 0, entry.data.len()),
+                    tag: entry.tag,
+                    value: entry.value,
+                });
+            },
+            Option::None => break,
+        }
+    }
+    copies
+}
+
+fn image_refusal(code: u64) -> ActivationError eff [Ffi[ActivationSys]] {
+    ActivationError::ActivationImage {
+        code,
+        captured: ActivationSys::vesper_fiber_image_detail(DETAIL_CAPTURED),
+        template: ActivationSys::vesper_fiber_image_detail(DETAIL_TEMPLATE),
+    }
+}
+
+// The words of the parked stack that point into it, relative to the lowest
+// such word.
+fn stack_shape(fiber: u64) -> StackShape eff [Ffi[ActivationSys]] {
+    let mut none = zero_words(0);
+    let count = ActivationSys::vesper_fiber_stack_words(fiber, inout none.as_slice_mut());
+    let mut pairs = zero_words(if count == NONE { 0 } else { count });
+    let _ = ActivationSys::vesper_fiber_stack_words(fiber, inout pairs.as_slice_mut());
+    let mut anchor = NONE;
+    let mut at: u64 = 0;
+    while at < pairs.len() {
+        let address = pairs.try_get(at).unwrap_or(NONE);
+        if address < anchor {
+            anchor = address;
+        }
+        at = at +% PAIR_WORDS;
+    }
+    let mut words = ChunkSeq::new[StackWord]();
+    at = 0;
+    while at < pairs.len() {
+        let address = pairs.try_get(at).unwrap_or(0);
+        let value = pairs.try_get(at +% 1).unwrap_or(0);
+        words.push(StackWord { slot: address -% anchor, target: value -% anchor });
+        at = at +% PAIR_WORDS;
+    }
+    if words.is_empty() {
+        anchor = 0;
+    }
+    StackShape { anchor, words }
+}
+
+// The sealed image of a fiber with a fixed stack, or nothing for a fiber
+// whose stack the system placed.
+fn image_of(fiber: u64) -> Result[ChunkSeq[u8], ActivationError] eff [Ffi[ActivationSys]] {
+    let mut len: u64 = 0;
+    let mut none = zeros(0);
+    let code = ActivationSys::vesper_fiber_image_encode(
+        fiber,
+        inout none.as_slice_mut(),
+        inout len,
+    );
+    if code == IMAGE_NOT_FIXED_ADDRESS {
+        return Result::Ok(zeros(0));
+    }
+    if code != IMAGE_OK {
+        return Result::Err(image_refusal(code));
+    }
+    let mut bytes = zeros(len);
+    let again = ActivationSys::vesper_fiber_image_encode(
+        fiber,
+        inout bytes.as_slice_mut(),
+        inout len,
+    );
+    if again != IMAGE_OK {
+        return Result::Err(image_refusal(again));
+    }
+    Result::Ok(bytes)
+}
+
+// Checkpoint the activation at its current park.
+pub fn activation_checkpoint(
+    in activation: Activation
+) -> Result[ActivationCheckpoint, ActivationError] eff [Ffi[ActivationSys]] {
+    let park = park_of(activation.fiber)?;
+    let image = image_of(activation.fiber)?;
+    let stack = stack_shape(activation.fiber);
+    Result::Ok(ActivationCheckpoint {
+        fiber_id: word(activation.fiber, WORD_FIBER_ID),
+        generation: word(activation.fiber, WORD_GENERATION),
+        park,
+        data_at_park: slice_copy(
+            in activation.data_at_park.as_slice(),
+            0,
+            activation.data_at_park.len(),
+        ),
+        data: read_data(activation.fiber),
+        has_stack: !stack.words.is_empty(),
+        stack,
+        journal: copy_journal(in activation.journal.as_slice()),
+        has_image: !image.is_empty(),
+        image,
+    })
+}
+
+fn header_of(in checkpoint: ActivationCheckpoint) -> CheckpointHeader {
+    CheckpointHeader {
+        fiber_id: checkpoint.fiber_id,
+        generation: checkpoint.generation,
+        park: checkpoint.park,
+        anchor: if checkpoint.has_stack {
+            Option::Some(checkpoint.stack.anchor)
+        } else {
+            Option::None
+        },
+        has_image: checkpoint.has_image,
+    }
+}
+
+// Decode the image and check that it is the checkpoint's own, with the data
+// frame the checkpoint holds.
+fn check_image(in saved: ActivationCheckpoint) -> Result[Unit, ActivationError]
+    eff [Ffi[ActivationSys]] {
+    let mut info = zero_words(INFO_WORDS);
+    let mut none = zeros(0);
+    let code = ActivationSys::vesper_fiber_image_info(
+        in saved.image.as_slice(),
+        inout info.as_slice_mut(),
+        inout none.as_slice_mut(),
+    );
+    if code != IMAGE_OK {
+        return Result::Err(image_refusal(code));
+    }
+    let mut data = zeros(info.try_get(INFO_DATA_LEN).unwrap_or(0));
+    let again = ActivationSys::vesper_fiber_image_info(
+        in saved.image.as_slice(),
+        inout info.as_slice_mut(),
+        inout data.as_slice_mut(),
+    );
+    if again != IMAGE_OK {
+        return Result::Err(image_refusal(again));
+    }
+    match chrono_verify_image(
+        header_of(in saved),
+        in saved.data.as_slice(),
+        info.try_get(INFO_FIBER_ID).unwrap_or(0),
+        info.try_get(INFO_GENERATION).unwrap_or(0),
+        in data.as_slice(),
+    ) {
+        Option::Some(mismatch) => Result::Err(ActivationError::ActivationImageMismatch(mismatch)),
+        Option::None => Result::Ok(()),
+    }
+}
+
+fn install_image(in saved: ActivationCheckpoint, template: u64) -> Result[Unit, ActivationError]
+    eff [Ffi[ActivationSys]] {
+    if !saved.has_image {
+        return Result::Err(ActivationError::ActivationNoImage);
+    }
+    check_image(in saved)?;
+    let code = ActivationSys::vesper_fiber_image_restore(template, in saved.image.as_slice());
+    if code != IMAGE_OK {
+        return Result::Err(image_refusal(code));
+    }
+    let found = park_of(template)?;
+    if !chrono_same_park(saved.park, found) {
+        let _ = ActivationSys::vesper_fiber_cancel(template);
+        return Result::Err(ActivationError::ActivationParkMismatch);
+    }
+    Result::Ok(())
+}
+
+// Restore from the byte image onto `template`: a created fiber of the same
+// entry, argument, evidence vector, data size and stack size at the captured
+// fixed address. Nothing is executed again, and the journal carries over.
+pub fn activation_restore_image(
+    in saved: ActivationCheckpoint,
+    template: u64,
+) -> Result[Activation, ActivationError] eff [Ffi[ActivationSys]] {
+    match install_image(in saved, template) {
+        Result::Err(error) => {
+            discard(template);
+            Result::Err(error)
+        },
+        Result::Ok(_) => Result::Ok(Activation {
+            fiber: template,
+            data_at_park: slice_copy(in saved.data_at_park.as_slice(), 0, saved.data_at_park.len()),
+            journal: copy_journal(in saved.journal.as_slice()),
+        }),
+    }
+}
+
+fn replay_entry(fiber: u64, index: u64, in entry: JournalEntry) -> Result[u64, ActivationError]
+    eff [Ffi[ActivationSys]] {
+    let found = park_of(fiber)?;
+    let header = JournalHeader {
+        park: entry.park,
+        tag: entry.tag,
+        value: entry.value,
+        len: entry.data.len(),
+    };
+    match chrono_verify_journal(index, header, found, word(fiber, WORD_DATA_LEN)) {
+        Option::Some(fault) => return Result::Err(ActivationError::ActivationRestore(fault)),
+        Option::None => {},
+    }
+    let status = ActivationSys::vesper_fiber_data_write(fiber, 0, in entry.data.as_slice());
+    if status != OK {
+        return Result::Err(ActivationError::ActivationData(status));
+    }
+    let kind = ActivationSys::vesper_fiber_resume(
+        fiber,
+        widen_u64(entry.tag),
+        entry.value,
+        widen_u64(entry.park.evidence_depth),
+    );
+    if kind != KIND_PARKED && kind != KIND_EXITED {
+        return Result::Err(ActivationError::ActivationRejected);
+    }
+    Result::Ok(kind)
+}
+
+// Run the journal against a started fiber. It ends parked.
+fn replay(fiber: u64, first: u64, in journal: Slice[JournalEntry]) -> Result[Unit, ActivationError]
+    eff [Ffi[ActivationSys]] {
+    let mut kind = first;
+    for i in 0..journal.len() {
+        if kind != KIND_PARKED {
+            return Result::Err(ActivationError::ActivationExitedEarly {
+                park_index: i,
+                status: word(fiber, WORD_EXIT_STATUS),
+            });
+        }
+        match journal.try_get(i) {
+            Option::Some(entry) => {
+                kind = replay_entry(fiber, i, in entry)?;
+            },
+            Option::None => break,
+        }
+    }
+    if kind != KIND_PARKED {
+        return Result::Err(ActivationError::ActivationExitedEarly {
+            park_index: journal.len(),
+            status: word(fiber, WORD_EXIT_STATUS),
+        });
+    }
+    Result::Ok(())
+}
+
+fn verify_rebuilt(
+    in saved: ActivationCheckpoint,
+    in rebuilt: ActivationCheckpoint,
+) -> Result[Unit, ActivationError] {
+    match chrono_verify_rebuilt(
+        header_of(in saved),
+        in saved.data_at_park.as_slice(),
+        saved.data.len(),
+        in saved.stack.words.as_slice(),
+        header_of(in rebuilt),
+        in rebuilt.data_at_park.as_slice(),
+        rebuilt.data.len(),
+        in rebuilt.stack.words.as_slice(),
+    ) {
+        Option::Some(fault) => Result::Err(ActivationError::ActivationRestore(fault)),
+        Option::None => Result::Ok(()),
+    }
+}
+
+// Verify the rebuilt activation, deliver what the checkpoint holds for this
+// park and place its stack. Returns the displacement.
+fn settle_rebuilt(
+    in saved: ActivationCheckpoint,
+    in rebuilt: Activation,
+    policy: ActivationPlacement,
+) -> Result[u64, ActivationError] eff [Ffi[ActivationSys]] {
+    let current = activation_checkpoint(in rebuilt)?;
+    verify_rebuilt(in saved, in current)?;
+    activation_deliver(in rebuilt, 0, in saved.data.as_slice())?;
+    let original: Option[u64] = if saved.has_stack {
+        Option::Some(saved.stack.anchor)
+    } else {
+        Option::None
+    };
+    let restored: Option[u64] = if current.has_stack {
+        Option::Some(current.stack.anchor)
+    } else {
+        Option::None
+    };
+    let fixed = match policy {
+        ActivationPlacement::ActivationSameAddress => true,
+        ActivationPlacement::ActivationReexecuted => false,
+    };
+    match chrono_stack_displacement(original, restored, fixed) {
+        Result::Ok(displacement) => Result::Ok(displacement),
+        Result::Err(fault) => Result::Err(ActivationError::ActivationRestore(fault)),
+    }
+}
+
+// Rebuild the activation on `fresh`, a created fiber of the same code,
+// argument, data size and evidence shape, by replaying the journal. A failed
+// restore cancels the rebuilt fiber.
+pub fn activation_restore(
+    in saved: ActivationCheckpoint,
+    fresh: u64,
+    policy: ActivationPlacement,
+) -> Result[ActivationRestored, ActivationError] eff [Ffi[ActivationSys]] {
+    if word(fresh, WORD_STATE) != STATE_CREATED {
+        discard(fresh);
+        return Result::Err(ActivationError::ActivationNotFresh);
+    }
+    let first = ActivationSys::vesper_fiber_begin(fresh);
+    match replay(fresh, first, in saved.journal.as_slice()) {
+        Result::Err(error) => {
+            discard(fresh);
+            return Result::Err(error);
+        },
+        Result::Ok(_) => {},
+    }
+    let mut rebuilt = parked(fresh, copy_journal(in saved.journal.as_slice()));
+    match settle_rebuilt(in saved, in rebuilt, policy) {
+        Result::Ok(stack_displacement) =>
+            Result::Ok(ActivationRestored { activation: rebuilt, stack_displacement }),
+        Result::Err(error) => {
+            activation_discard(sink rebuilt);
+            Result::Err(error)
+        },
+    }
+}

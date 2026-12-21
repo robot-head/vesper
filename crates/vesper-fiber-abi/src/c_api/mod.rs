@@ -11,6 +11,7 @@
 //! nothing. A handle that is not destroyed before its thread ends is leaked,
 //! because running a fiber's cancellation edge during thread teardown is not
 //! safe.
+pub mod checkpoint;
 pub mod write_watch;
 
 use crate::abi::{FiberContext, FiberState, ParkRequest};

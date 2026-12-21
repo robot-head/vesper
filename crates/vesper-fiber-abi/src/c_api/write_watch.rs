@@ -22,6 +22,7 @@ const INFO_MECHANISM: u64 = 2;
 const INFO_FAULTS: u64 = 3;
 
 /// Mechanism codes, the `INFO_MECHANISM` word.
+#[cfg(target_os = "linux")]
 const MECHANISM_ASYNC_WP: u64 = 1;
 const MECHANISM_MPROTECT: u64 = 2;
 const MECHANISM_WRITE_WATCH: u64 = 3;

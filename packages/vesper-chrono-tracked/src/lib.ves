@@ -156,7 +156,7 @@ fn release_shards(in shards: Slice[u64]) eff [Ffi[TrackedSys]] {
     }
 }
 
-fn forget_retained(inout arena: TrackedArena) eff [Ffi[TrackedSys]] {
+fn forget_retained(inout arena.{has_retained, retained}: TrackedArena) eff [Ffi[TrackedSys]] {
     release_shards(in arena.retained.as_slice());
     arena.retained = ChunkSeq::new[u64]();
     arena.has_retained = false;
@@ -221,7 +221,7 @@ pub fn tracked_read(
 
 // A safe write, tracked by the same pages as a raw store.
 pub fn tracked_write(
-    inout arena: TrackedArena,
+    in arena: TrackedArena,
     offset: u64,
     in bytes: Slice[u8],
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
@@ -236,7 +236,7 @@ fn pages_in(len: u64, page: u64) -> u64 {
 }
 
 // The region's dirty pages, ascending; starts the next epoch of the tracker.
-pub fn take_region_pages(inout arena: TrackedArena) -> Result[ChunkSeq[u64], TrackedError]
+pub fn take_region_pages(in arena: TrackedArena) -> Result[ChunkSeq[u64], TrackedError]
     eff [Ffi[TrackedSys]] {
     let capacity = pages_in(tracked_mapped_len(in arena), TrackedSys::vesper_fiber_page_size());
     let mut pages = ChunkSeq::with_capacity[u64](capacity);
@@ -315,14 +315,14 @@ pub fn tracked_keyframe_pages(
 // previous checkpoint, with its bytes now, ascending by shard.
 pub fn tracked_checkpoint(inout arena: TrackedArena) -> Result[ArenaDelta, TrackedError]
     eff [Ffi[TrackedSys]] {
-    let pages = take_region_pages(inout arena)?;
+    let pages = take_region_pages(in arena)?;
     tracked_checkpoint_pages(inout arena, in pages.as_slice())
 }
 
 // End the epoch with a self-contained image of every shard.
 pub fn tracked_keyframe(inout arena: TrackedArena) -> Result[ArenaDelta, TrackedError]
     eff [Ffi[TrackedSys]] {
-    let pages = take_region_pages(inout arena)?;
+    let pages = take_region_pages(in arena)?;
     tracked_keyframe_pages(inout arena, in pages.as_slice())
 }
 
@@ -422,7 +422,7 @@ pub fn tracked_checkpoint_shared_pages(
 pub fn tracked_checkpoint_shared(
     inout arena: TrackedArena
 ) -> Result[TrackedCheckpoint, TrackedError] eff [Ffi[TrackedSys]] {
-    let pages = take_region_pages(inout arena)?;
+    let pages = take_region_pages(in arena)?;
     tracked_checkpoint_shared_pages(inout arena, in pages.as_slice())
 }
 
@@ -516,11 +516,8 @@ fn part_end(in delta: ArenaDelta, k: u64) -> u64 {
     }
 }
 
-fn check_delta(
-    in arena: TrackedArena,
-    in delta: ArenaDelta,
-    require_keyframe: bool,
-) -> Result[Unit, TrackedError] {
+// The shard ids of `delta` with the bytes each one carries, as pairs.
+fn shard_pairs(in delta: ArenaDelta) -> ChunkSeq[u64] {
     let mut pairs = ChunkSeq::with_capacity[u64](delta.shard_ids.len() *% 2);
     let mut start: u64 = 0;
     for k in 0..delta.shard_ids.len() {
@@ -534,6 +531,15 @@ fn check_delta(
             Option::None => break,
         }
     }
+    pairs
+}
+
+fn check_delta(
+    in arena: TrackedArena,
+    in delta: ArenaDelta,
+    require_keyframe: bool,
+) -> Result[Unit, TrackedError] {
+    let pairs = shard_pairs(in delta);
     let result = chrono_tracked_arena_delta_check(
         arena.len,
         arena.shard_len,
@@ -567,7 +573,7 @@ fn check_delta(
 // Write a checked delta's shards. With `changed_only`, a shard that already
 // holds the bytes is left alone.
 fn write_shards(
-    inout arena: TrackedArena,
+    in arena: TrackedArena,
     in delta: ArenaDelta,
     changed_only: bool,
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
@@ -595,25 +601,28 @@ fn write_shards(
 
 // The first half of `apply`: check the delta and write its shards.
 pub fn tracked_apply_writes(
-    inout arena: TrackedArena,
+    in arena: TrackedArena,
     in delta: ArenaDelta,
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
     check_delta(in arena, in delta, false)?;
-    write_shards(inout arena, in delta, false)
+    write_shards(in arena, in delta, false)
 }
 
 // The first half of `restore`.
 pub fn tracked_restore_writes(
-    inout arena: TrackedArena,
+    in arena: TrackedArena,
     in image: ArenaDelta,
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
     check_delta(in arena, in image, true)?;
-    write_shards(inout arena, in image, true)
+    write_shards(in arena, in image, true)
 }
 
 // The second half of both, once the tracker has discarded the replay's writes:
 // the arena is at `epoch` with nothing owed.
-pub fn tracked_replayed(inout arena: TrackedArena, epoch: u64) eff [Ffi[TrackedSys]] {
+pub fn tracked_replayed(
+    inout arena.{epoch, has_retained, pending, retained}: TrackedArena,
+    epoch: u64,
+) eff [Ffi[TrackedSys]] {
     forget_retained(inout arena);
     arena.pending = ChunkSeq::new[u32]();
     arena.epoch = epoch;
@@ -625,8 +634,8 @@ pub fn tracked_replayed(inout arena: TrackedArena, epoch: u64) eff [Ffi[TrackedS
 // tracking, so a replica should not mix local writes with replay.
 pub fn tracked_apply(inout arena: TrackedArena, in delta: ArenaDelta) -> Result[Unit, TrackedError]
     eff [Ffi[TrackedSys]] {
-    tracked_apply_writes(inout arena, in delta)?;
-    let _ = take_region_pages(inout arena)?;
+    tracked_apply_writes(in arena, in delta)?;
+    let _ = take_region_pages(in arena)?;
     tracked_replayed(inout arena, delta.epoch);
     Result::Ok(())
 }
@@ -638,8 +647,8 @@ pub fn tracked_restore(
     inout arena: TrackedArena,
     in image: ArenaDelta,
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys]] {
-    tracked_restore_writes(inout arena, in image)?;
-    let _ = take_region_pages(inout arena)?;
+    tracked_restore_writes(in arena, in image)?;
+    let _ = take_region_pages(in arena)?;
     tracked_replayed(inout arena, image.epoch);
     Result::Ok(())
 }
@@ -658,7 +667,25 @@ pub fn tracked_wants_keyframe(
 
 // Store `image` in `recorder` as a snapshot epoch.
 pub fn tracked_record_image(
-    inout recorder: FlightRecorder,
+    inout recorder.{
+        buf,
+        config.max_payload,
+        config.max_records,
+        config.ring_bytes,
+        config.snapshot_image_bytes,
+        evicted_records,
+        head,
+        last_time_ns,
+        next_epoch,
+        next_seq,
+        next_snapshot_slot,
+        slot_head,
+        slot_len,
+        slots,
+        snapshot_buf,
+        snapshots,
+        tail
+    }: FlightRecorder,
     time_ns: u64,
     sink image: ArenaDelta,
 ) -> Result[Captured, CaptureError] {
@@ -673,7 +700,25 @@ pub fn tracked_record_image(
 // deltas between.
 pub fn tracked_capture(
     inout arena: TrackedArena,
-    inout recorder: FlightRecorder,
+    inout recorder.{
+        buf,
+        config.max_payload,
+        config.max_records,
+        config.ring_bytes,
+        config.snapshot_image_bytes,
+        evicted_records,
+        head,
+        last_time_ns,
+        next_epoch,
+        next_seq,
+        next_snapshot_slot,
+        slot_head,
+        slot_len,
+        slots,
+        snapshot_buf,
+        snapshots,
+        tail
+    }: FlightRecorder,
     time_ns: u64,
     keyframe_every: u64,
 ) -> Result[Captured, CaptureError] eff [Ffi[TrackedSys]] {
