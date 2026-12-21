@@ -38,8 +38,6 @@ pub mod fiber;
 #[cfg(vesper_direct_fibers)]
 pub mod fpenv;
 #[cfg(vesper_direct_fibers)]
-pub mod handlers;
-#[cfg(vesper_direct_fibers)]
 pub mod image;
 #[cfg(vesper_direct_fibers)]
 pub mod pulse;
