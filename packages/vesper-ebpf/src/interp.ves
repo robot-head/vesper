@@ -1358,15 +1358,49 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
 // ---------------------------------------------------------------------------
 // Code.
 
+// A decode error as one word: the variant, a detail byte (register, opcode
+// or field) and the position (the program length for a truncated program).
+const DECODE_TRUNCATED: u64 = 0;
+const DECODE_BAD_REGISTER: u64 = 1;
+const DECODE_INVALID_OPCODE: u64 = 2;
+const DECODE_RESERVED_FIELD: u64 = 3;
+const DECODE_BROKEN_LD_IMM64: u64 = 4;
+const DECODE_VARIANT_MASK: u64 = 15;
+const DECODE_DETAIL_SHIFT: u64 = 4;
+const DECODE_DETAIL_MASK: u64 = 255;
+const DECODE_POSITION_SHIFT: u64 = 12;
+
+fn decode_word(variant: u64, detail: u8, position: usize) -> u64 {
+    variant
+        | shl(widen_u64(detail), DECODE_DETAIL_SHIFT)
+        | shl(widen_u64(position), DECODE_POSITION_SHIFT)
+}
+
 fn decode_code(e: DecodeError) -> u64 {
     match e {
-        DecodeError::TruncatedProgram { len } => shl(widen_u64(len), 12),
-        DecodeError::BadRegister { pc, reg } => 1 | shl(widen_u64(reg), 4) | shl(widen_u64(pc), 12),
-        DecodeError::InvalidOpcode { pc, code } =>
-            2 | shl(widen_u64(code), 4) | shl(widen_u64(pc), 12),
+        DecodeError::TruncatedProgram { len } => decode_word(DECODE_TRUNCATED, 0, len),
+        DecodeError::BadRegister { pc, reg } => decode_word(DECODE_BAD_REGISTER, reg, pc),
+        DecodeError::InvalidOpcode { pc, code } => decode_word(DECODE_INVALID_OPCODE, code, pc),
         DecodeError::ReservedFieldSet { pc, field } =>
-            3 | shl(widen_u64(field), 4) | shl(widen_u64(pc), 12),
-        DecodeError::BrokenLdImm64 { pc } => 4 | shl(widen_u64(pc), 12),
+            decode_word(DECODE_RESERVED_FIELD, field, pc),
+        DecodeError::BrokenLdImm64 { pc } => decode_word(DECODE_BROKEN_LD_IMM64, 0, pc),
+    }
+}
+
+// The decode error that a `STATUS_DECODE_ERROR` result's words name.
+pub fn decode_error_of(variant: u64, position: u64, detail: u64) -> DecodeError {
+    let at = narrow_usize(position);
+    let byte = wrapping_u8(detail);
+    if variant == DECODE_TRUNCATED {
+        DecodeError::TruncatedProgram { len: at }
+    } else if variant == DECODE_BAD_REGISTER {
+        DecodeError::BadRegister { pc: at, reg: byte }
+    } else if variant == DECODE_INVALID_OPCODE {
+        DecodeError::InvalidOpcode { pc: at, code: byte }
+    } else if variant == DECODE_RESERVED_FIELD {
+        DecodeError::ReservedFieldSet { pc: at, field: byte }
+    } else {
+        DecodeError::BrokenLdImm64 { pc: at }
     }
 }
 
@@ -2186,6 +2220,11 @@ fn copy_bytes(inout to: ChunkSeq[u8], in from: ChunkSeq[u8]) {
     to.extend(in from.as_slice());
 }
 
+// Whether `m` holds the decoded code of the last run's main program.
+pub fn code_cached(in m: Mach) -> bool {
+    m.cached
+}
+
 // A copy of `m` (`Env::clone`): its persistent state and cached code.
 pub fn clone_mach(in m: Mach) -> Mach {
     let mut c = new_mach();
@@ -2304,7 +2343,13 @@ pub fn run_program(
         blen = ctxb.len();
     }
     if derr != none() {
-        short(inout w, STATUS_DECODE_ERROR, derr & 15, shr(derr, 12), shr(derr, 4) & 255);
+        short(
+            inout w,
+            STATUS_DECODE_ERROR,
+            derr & DECODE_VARIANT_MASK,
+            shr(derr, DECODE_POSITION_SHIFT),
+            shr(derr, DECODE_DETAIL_SHIFT) & DECODE_DETAIL_MASK,
+        );
     } else if bad != 0 {
         short(inout w, STATUS_BAD_INPUT, bad, blen, 0);
     } else {
