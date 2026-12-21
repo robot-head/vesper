@@ -1,9 +1,15 @@
-use @vesper/ebpf::insn::{AluOp, AtomicOp, Endian, JmpOp, Operand, RawInsn, Size, slots_to_bytes};
-use @vesper/ebpf::program::{MapKind, ProgramType};
-use @vesper/ebpf::core::CoreReloc;
-use @vesper/ebpf::text::{put, put_bytes, put_i64, put_u64, same};
 use @vesper/ebpf-host::asm::{Asm, AsmError, asm_error_display, asm_new};
 use @vesper/ebpf-host::btf::{BtfBuilder, btf_builder, core_apply, program_btf, resolve_kfuncs};
+use @vesper/ebpf-host::builder::{
+    BpfBuilder,
+    BuildError,
+    RingbufWakeup,
+    build_error_display,
+    builder_from_asm,
+    builder_new,
+    socket_tuple_ipv4,
+    socket_tuple_ipv6,
+};
 use @vesper/ebpf-host::core::{
     CoreError,
     CoreSpec,
@@ -12,13 +18,31 @@ use @vesper/ebpf-host::core::{
     core_error_display,
     local_types,
 };
+use @vesper/ebpf-host::mitigator::{
+    MitigatorConfig,
+    build_mitigator_program,
+    default_mitigator_config,
+};
 use @vesper/ebpf-host::object::{ElfError, write_object};
 use @vesper/ebpf-host::program::{Program, map_def, prog_array_def, ringbuf_def};
 use @vesper/ebpf-host::reader::{Btf, BtfError, btf_load};
+use @vesper/ebpf::core::CoreReloc;
+use @vesper/ebpf::insn::{
+    AluOp,
+    AtomicOp,
+    Endian,
+    Insn,
+    JmpOp,
+    Operand,
+    RawInsn,
+    Size,
+    slots_to_bytes,
+};
+use @vesper/ebpf::program::{MapKind, ProgramType};
+use @vesper/ebpf::text::{put, put_bytes, put_i64, put_u64, same};
+use self::env_checks::{env_ok, fault_ok};
+use self::support::{hex, matches};
 
-const HEX_DIGITS: Str = "0123456789abcdef";
-const NEWLINE: u8 = 10;
-const TAB: u8 = 9;
 const R0: u8 = 0;
 const R1: u8 = 1;
 const R2: u8 = 2;
@@ -30,56 +54,9 @@ const R7: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
-
-fn expected_data() -> Str {
-    include_str("data/ebpf-host.txt")
-}
-
-// The expected text of `name` in data/ebpf-host.txt.
-fn expected(name: Str) -> ChunkSeq[u8] {
-    let bytes = expected_data().as_bytes();
-    let wanted = name.as_bytes();
-    let n = bytes.len();
-    let mut start: u64 = 0;
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for end in 0..n {
-        if bytes.try_get(end).unwrap_or(0) != NEWLINE {
-            continue;
-        }
-        let k = wanted.len();
-        let mut matched = start +% k < end && bytes.try_get(start +% k).unwrap_or(0) == TAB;
-        for i in 0..k {
-            if bytes.try_get(start +% i).unwrap_or(0) != wanted.try_get(i).unwrap_or(0) {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            for i in start +% k +% 1..end {
-                r#out.push(bytes.try_get(i).unwrap_or(0));
-            }
-            break;
-        }
-        start = end +% 1;
-    }
-    r#out
-}
-
-fn hex(in b: ChunkSeq[u8]) -> ChunkSeq[u8] {
-    let digits = HEX_DIGITS.as_bytes();
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for i in 0..b.len() {
-        let x = b.try_get(i).unwrap_or(0);
-        r#out.push(digits.try_get(widen_u64(x >> 4)).unwrap_or(0));
-        r#out.push(digits.try_get(widen_u64(x & 15)).unwrap_or(0));
-    }
-    r#out
-}
-
-fn matches(name: Str, in actual: ChunkSeq[u8]) -> bool {
-    let want = expected(name);
-    same(in want.as_slice(), in actual.as_slice()) && !want.is_empty()
-}
+// The x86_64 `pt_regs` size the recorded programs are verified with.
+const PT_REGS_SIZE: i64 = 168;
+const IPV6_FILL: u8 = 200;
 
 fn check_program(prefix: Str, in p: Program) -> bool eff [Fail[ElfError]] {
     let insns = slots_to_bytes(in p.base.insns.as_slice());
@@ -130,7 +107,8 @@ fn is_part(prefix: Str, part: Str, in actual: ChunkSeq[u8]) -> bool {
 }
 
 fn same_str_parts(prefix: Str, part: Str, want_part: Str, want_prefix: Str) -> bool {
-    same(in prefix.as_bytes(), in want_prefix.as_bytes()) && same(in part.as_bytes(), in want_part.as_bytes())
+    same(in prefix.as_bytes(), in want_prefix.as_bytes())
+        && same(in part.as_bytes(), in want_part.as_bytes())
 }
 
 fn xdp_maps() -> Program eff [Fail[AsmError]] {
@@ -335,10 +313,16 @@ fn check_target() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[BtfError]] 
     let mut t = local_types();
     let k = local_kinds(inout t);
     let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_u64(inout values, t.spec_field(CoreReloc::FieldByteOffset, k.task, "state").target_value(in target));
+    put_u64(
+        inout values,
+        t.spec_field(CoreReloc::FieldByteOffset, k.task, "state").target_value(in target),
+    );
     ok = matches("err.values", in values) && ok;
     let mut shift: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_u64(inout shift, t.spec_field(CoreReloc::FieldLshiftU64, k.task, "flags").target_value(in target));
+    put_u64(
+        inout shift,
+        t.spec_field(CoreReloc::FieldLshiftU64, k.task, "flags").target_value(in target),
+    );
     matches("err.lshift", in shift) && ok
 }
 
@@ -438,7 +422,11 @@ fn twice_error() -> ChunkSeq[u8] {
 fn map_case(name: Str, ringbuf: bool, size: u64, twice: bool) -> ChunkSeq[u8] {
     handle Fail[AsmError] in {
         let mut a = asm_new();
-        let def = if ringbuf { ringbuf_def(name, size) } else { map_def(name, MapKind::Hash, 4, 4, size) };
+        let def = if ringbuf {
+            ringbuf_def(name, size)
+        } else {
+            map_def(name, MapKind::Hash, 4, 4, size)
+        };
         a.map(in def);
         if twice {
             a.map(in def);
@@ -536,12 +524,283 @@ fn nomatch_ok() -> bool {
     }
 }
 
+fn mov(dst: u8, v: i32) -> Insn {
+    Insn::Alu { wide: true, op: AluOp::Mov, dst, src: Operand::Imm(v) }
+}
+
+fn built(name: Str, r: Result[Program, BuildError]) -> bool {
+    match r {
+        Result::Ok(p) => {
+            let insns = slots_to_bytes(in p.base.insns.as_slice());
+            matches(name, in hex(in insns))
+        },
+        Result::Err(e) => matches(name, in build_error_display(in e)),
+    }
+}
+
+fn finished(sink b: BpfBuilder) -> Result[Program, BuildError] {
+    let mut b = b;
+    b.emit(mov(R0, 2));
+    b.emit(Insn::Exit);
+    b.finish("built", ProgramType::Xdp, PT_REGS_SIZE)
+}
+
+// A builder with the ring buffer `events` as map 0.
+fn ring() -> BpfBuilder {
+    let mut b = builder_new();
+    let def = ringbuf_def("events", 4096);
+    match b.map(in def) {
+        Result::Ok(i) => (),
+        Result::Err(e) => (),
+    }
+    b
+}
+
+fn stored(r: Result[Unit, BuildError]) -> bool {
+    match r {
+        Result::Ok(u) => true,
+        Result::Err(e) => false,
+    }
+}
+
+fn store_error(name: Str, r: Result[Unit, BuildError]) -> bool {
+    match r {
+        Result::Ok(u) => false,
+        Result::Err(e) => matches(name, in build_error_display(in e)),
+    }
+}
+
+fn ring_case() -> bool {
+    let mut b = ring();
+    match b.reserve_ringbuf(0, 16, R6) {
+        Result::Ok(slot) => {
+            let mut slot = slot;
+            let mut ok = stored(slot.store(inout b, Size::DW, 0, Operand::Imm(42)));
+            b.emit(mov(R7, 5));
+            ok = stored(slot.store(inout b, Size::W, 8, Operand::Reg(R7))) && ok;
+            slot.submit(inout b, RingbufWakeup::ForceWakeup);
+            built("b.ring", finished(sink b)) && ok
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn branch_case() -> bool {
+    let mut b = ring();
+    b.emit(mov(R7, 1));
+    match b.reserve_ringbuf(0, 8, R6) {
+        Result::Ok(slot) => {
+            let (no, rest) = slot.split(inout b, JmpOp::Eq, R7, Operand::Imm(1));
+            no.discard(inout b, RingbufWakeup::Adaptive);
+            let (yes, join) = rest.otherwise(inout b);
+            let mut yes = yes;
+            let ok = stored(yes.store(inout b, Size::DW, 0, Operand::Imm(1)));
+            yes.submit(inout b, RingbufWakeup::NoWakeup);
+            join.join(inout b);
+            built("b.branch", finished(sink b)) && ok
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn counting(n: u8, from: u8) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..n {
+        r#out.push(from +% i);
+    }
+    r#out
+}
+
+fn socket_case() -> bool {
+    let mut b = builder_new();
+    let bytes = counting(12, 1);
+    let tuple = socket_tuple_ipv4(in bytes.as_slice());
+    match b.sk_lookup_tcp(R1, in tuple, -16, R6) {
+        Result::Ok(sk) => {
+            sk.release(inout b);
+            built("b.socket", finished(sink b))
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn socket6_case() -> bool {
+    let mut b = builder_new();
+    b.emit(mov(R7, 0));
+    let bytes = counting(36, IPV6_FILL);
+    let tuple = socket_tuple_ipv6(in bytes.as_slice());
+    match b.sk_lookup_tcp(R1, in tuple, -40, R8) {
+        Result::Ok(sk) => {
+            let (no, rest) = sk.split(inout b, JmpOp::Ne, R7, Operand::Imm(0));
+            no.release(inout b);
+            let (yes, join) = rest.otherwise(inout b);
+            yes.release(inout b);
+            join.join(inout b);
+            built("b.socket6", finished(sink b))
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn reserve_error(inout b: BpfBuilder, map: u64, bytes: u64, ptr: u8, name: Str) -> bool {
+    match b.reserve_ringbuf(map, bytes, ptr) {
+        Result::Ok(slot) => {
+            slot.discard(inout b, RingbufWakeup::Adaptive);
+            false
+        },
+        Result::Err(e) => matches(name, in build_error_display(in e)),
+    }
+}
+
+fn tuple_error(inout b: BpfBuilder, offset: i16, name: Str) -> bool {
+    let bytes = counting(12, 1);
+    let tuple = socket_tuple_ipv4(in bytes.as_slice());
+    match b.sk_lookup_tcp(R1, in tuple, offset, R6) {
+        Result::Ok(sk) => {
+            sk.release(inout b);
+            false
+        },
+        Result::Err(e) => matches(name, in build_error_display(in e)),
+    }
+}
+
+fn argument_errors() -> bool {
+    let mut b = ring();
+    let mut ok = reserve_error(inout b, 5, 8, R6, "b.err.map");
+    ok = reserve_error(inout b, 0, 0, R6, "b.err.zero") && ok;
+    ok = reserve_error(inout b, 0, 2049, R6, "b.err.big") && ok;
+    ok = reserve_error(inout b, 0, 8, R10, "b.err.r10") && ok;
+    ok = tuple_error(inout b, -8, "b.err.tuple_high") && ok;
+    ok = tuple_error(inout b, -18, "b.err.tuple_align") && ok;
+    ok = tuple_error(inout b, -516, "b.err.tuple_low") && ok;
+    ok
+}
+
+// A builder finished while a reservation is still open is refused. The slot
+// is then ended on a second builder, which is dropped.
+fn unreleased_case() -> bool {
+    let mut b = ring();
+    match b.reserve_ringbuf(0, 8, R6) {
+        Result::Ok(slot) => {
+            let mut slot = slot;
+            let mut ok = store_error(
+                "b.err.misaligned",
+                slot.store(inout b, Size::W, 2, Operand::Imm(0)),
+            );
+            ok = store_error("b.err.outside", slot.store(inout b, Size::DW, 8, Operand::Imm(0)))
+                && ok;
+            ok = store_error("b.err.negative", slot.store(inout b, Size::B, -1, Operand::Imm(0)))
+                && ok;
+            ok = built("b.err.unreleased", finished(sink b)) && ok;
+            let mut spare = builder_new();
+            slot.discard(inout spare, RingbufWakeup::Adaptive);
+            ok
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn verify_case() -> bool {
+    let mut b = ring();
+    b.emit(mov(R7, 0));
+    match b.reserve_ringbuf(0, 8, R6) {
+        Result::Ok(slot) => {
+            slot.discard(inout b, RingbufWakeup::Adaptive);
+            b.emit(Insn::Alu { wide: true, op: AluOp::Mov, dst: R0, src: Operand::Reg(R6) });
+            b.emit(Insn::Exit);
+            built("b.err.verify", b.finish("built", ProgramType::Xdp, PT_REGS_SIZE))
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn label_cases() -> bool {
+    let mut b = builder_new();
+    let l = b.label();
+    let first = stored(b.bind(l));
+    let mut ok = store_error("b.err.twice", b.bind(l)) && first;
+    ok = built("b.err.unbound", unbound_program()) && ok;
+    let empty = builder_new();
+    built("b.err.fall", empty.finish("p", ProgramType::Xdp, PT_REGS_SIZE)) && ok
+}
+
+fn unbound_program() -> Result[Program, BuildError] {
+    handle Fail[AsmError] in {
+        let mut a = asm_new();
+        let far = a.label();
+        a.ja(far);
+        a.exit();
+        let b = builder_from_asm(sink a);
+        b.finish("p", ProgramType::Xdp, PT_REGS_SIZE)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Program, BuildError](BuildError::BuildAsm(e)),
+    }
+}
+
+fn mitigator_case(name: Str, cfg: MitigatorConfig) -> bool {
+    built(name, build_mitigator_program(cfg, PT_REGS_SIZE))
+}
+
+fn mitigator_object() -> bool {
+    match build_mitigator_program(default_mitigator_config(), PT_REGS_SIZE) {
+        Result::Ok(p) => {
+            handle Fail[ElfError] in {
+                let object = write_object(in p);
+                matches("m.object", in hex(in object))
+            } with {
+                return v => v,
+                raise(e, _) => false,
+            }
+        },
+        Result::Err(e) => false,
+    }
+}
+
+fn mitigator_cases() -> bool {
+    let defaults = default_mitigator_config();
+    let mut ok = mitigator_case("m.default", defaults);
+    let small = MitigatorConfig { pps_threshold: 4294967299, max_sources: 16, ring_bytes: 4096 };
+    ok = mitigator_case("m.small", small) && ok;
+    let none = MitigatorConfig {
+        pps_threshold: defaults.pps_threshold,
+        max_sources: 0,
+        ring_bytes: defaults.ring_bytes,
+    };
+    ok = mitigator_case("m.nosources", none) && ok;
+    let ring = MitigatorConfig {
+        pps_threshold: defaults.pps_threshold,
+        max_sources: defaults.max_sources,
+        ring_bytes: 100,
+    };
+    ok = mitigator_case("m.ring", ring) && ok;
+    mitigator_object() && ok
+}
+
 test {
     fn test_programs() -> bool { programs_ok() }
 
     fn test_target() -> bool { target_ok() }
 
-    fn test_core_errors() -> bool { check_core_errors() && nomatch_ok() }
+    fn test_core_errors() -> bool {
+        check_core_errors() && nomatch_ok()
+    }
 
-    fn test_asm_errors() -> bool { check_asm_errors() }
+    fn test_asm_errors() -> bool {
+        check_asm_errors()
+    }
+
+    fn test_builders() -> bool {
+        ring_case() && branch_case() && socket_case() && socket6_case()
+    }
+
+    fn test_mitigator() -> bool { mitigator_cases() }
+
+    fn test_env() -> bool { env_ok() }
+
+    fn test_env_faults() -> bool { fault_ok() }
+
+    fn test_builder_errors() -> bool {
+        argument_errors() && unreleased_case() && verify_case() && label_cases()
+    }
 }
