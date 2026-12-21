@@ -15,6 +15,7 @@ use @vesper/ignis-vulkan-device::backend::{
 };
 use @vesper/ignis-vulkan-device::device::Device;
 use @vesper/ignis-vulkan-device::error::{VkError, internal_status, is_ok, status_ok};
+use @vesper/ignis-vulkan-device::native::{InstanceRange, NativeShaders, raw_native_upload};
 use @vesper/ignis-vulkan-device::objects::{
     GpuTexture,
     RawBuffer,
@@ -30,7 +31,15 @@ use @vesper/ignis-vulkan-scene::frame::{ScenePlan, scene_plan};
 use @vesper/ignis-vulkan::translate::QUEUE_DIRECT;
 use @vesper/ignis::plan_order::PlanOut;
 use self::graph::plan_scene;
-use self::ring::{Ring, resource_index, ring_destroy, ring_fill, ring_fill_into, ring_new};
+use self::ring::{
+    Ring,
+    resource_index,
+    ring_destroy,
+    ring_fill,
+    ring_fill_into,
+    ring_fill_native,
+    ring_new,
+};
 use self::status::{RenderStatus, render_ok};
 use self::submission::{plan_submission, signalled};
 
@@ -98,7 +107,7 @@ pub fn renderer_create(
     with_readback: bool,
     inout status: RenderStatus,
 ) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
-    let Prepared { scene, planned } = match planned_frame(config, with_readback) {
+    let Prepared { scene, planned } = match planned_frame(config, with_readback, false) {
         Result::Ok(prepared) => prepared,
         Result::Err(refused) => {
             status = refused;
@@ -107,6 +116,29 @@ pub fn renderer_create(
     };
     let mut ring = ring_new();
     let filled = ring_fill(in d, in scene, config.slots, inout ring);
+    opened(in d, sink scene, sink planned, sink ring, filled, config.slots, inout status)
+}
+
+// As `renderer_create`, drawing visibility and lighting with mesh shading and
+// inline ray queries from `shaders`, the SPIR-V of the scene's native module
+// built for its tile columns. Each slot holds `max_triangles` triangles after
+// instancing. A device without the path is `DeviceRefused`.
+pub fn renderer_create_native(
+    in d: Device,
+    config: SceneConfig,
+    in shaders: NativeShaders,
+    with_readback: bool,
+    inout status: RenderStatus,
+) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let Prepared { scene, planned } = match planned_frame(config, with_readback, true) {
+        Result::Ok(prepared) => prepared,
+        Result::Err(refused) => {
+            status = refused;
+            return Option::None;
+        },
+    };
+    let mut ring = ring_new();
+    let filled = ring_fill_native(in d, in scene, config.slots, in shaders, inout ring);
     opened(in d, sink scene, sink planned, sink ring, filled, config.slots, inout status)
 }
 
@@ -121,7 +153,7 @@ pub fn renderer_create_into(
 ) -> Option[Renderer] eff [Ffi[IgnisVk], Ffi[LibC]] {
     let mut one = config;
     one.slots = 1;
-    let Prepared { scene, planned } = match planned_frame(one, false) {
+    let Prepared { scene, planned } = match planned_frame(one, false, false) {
         Result::Ok(prepared) => prepared,
         Result::Err(refused) => {
             status = refused;
@@ -138,8 +170,12 @@ struct Prepared {
     planned: PlanOut,
 }
 
-fn planned_frame(config: SceneConfig, with_readback: bool) -> Result[Prepared, RenderStatus] {
-    let scene = match scene_plan(config, with_readback, false) {
+fn planned_frame(
+    config: SceneConfig,
+    with_readback: bool,
+    mesh: bool,
+) -> Result[Prepared, RenderStatus] {
+    let scene = match scene_plan(config, with_readback, mesh) {
         Result::Ok(scene) => scene,
         Result::Err(error) => return Result::Err(RenderStatus::SceneRefused(error)),
     };
@@ -221,6 +257,19 @@ fn write(buffer: RawBuffer, in bytes: Slice[u8]) -> VkError eff [Ffi[LibC]] {
     }
 }
 
+// The triangles each instance draws on the mesh path.
+fn instance_ranges(in scene: Scene) -> ChunkSeq[InstanceRange] {
+    let mut ranges = ChunkSeq::new[InstanceRange]();
+    for i in 0..scene.ranges.len() {
+        match scene.ranges.try_get(i) {
+            Option::Some(range) =>
+                ranges.push(InstanceRange { first: range.first, end: range.end }),
+            Option::None => {},
+        }
+    }
+    ranges
+}
+
 // Writes the frame block, and the scene's records when the slot does not hold
 // them.
 fn upload(
@@ -240,6 +289,12 @@ fn upload(
     }
     if resident == scene.id {
         return RenderStatus::Rendered;
+    }
+    if let Option::Some(native) = r.ring.natives.try_get(slot) {
+        let ranged = raw_native_upload(native, in instance_ranges(in scene).as_slice());
+        if !is_ok(ranged) {
+            return RenderStatus::DeviceRefused(ranged);
+        }
     }
     let tiles = match buffer_of(in r, slot, r.scene.instances) {
         Option::Some(buffer) => buffer,
@@ -289,7 +344,12 @@ fn prepare(inout r: Renderer, slot: u64) -> RenderStatus {
 // unknown leaves its slot busy.
 pub fn renderer_submit(in d: Device, inout r: Renderer, in scene: Scene, time: f32) -> Submitted
     eff [Ffi[IgnisVk], Ffi[LibC]] {
-    let params = match frame_params(r.scene.config, in scene, time, false) {
+    let params = match frame_params(
+        r.scene.config,
+        in scene,
+        time,
+        r.scene.native != Option::None,
+    ) {
         Result::Ok(params) => params,
         Result::Err(error) => return refused(RenderStatus::SceneRefused(error)),
     };

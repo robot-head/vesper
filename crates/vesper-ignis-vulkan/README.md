@@ -167,7 +167,7 @@ pipelines and the backend that submits planned frames, and
 `vesper/presentation` swapchains, sync fds with their Pulse waiter and DMA-BUF
 export. `vesper/scene` holds the meshlet scene: host records, compute kernels
 and the frame declaration the planner orders. `vesper/render` renders that
-scene with compute kernels: it plans the frame with `@vesper/ignis`, keeps a
+scene with compute kernels, or with mesh shading and ray queries: it plans the frame with `@vesper/ignis`, keeps a
 ring of independently owned frame slots and reads back colors, visibility and
 the depth pyramid. `vesper/display` presents its frames to a swapchain or draws
 one into an image exported as a DMA-BUF. `vesper/stream` reads scene and compressed page data through

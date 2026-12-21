@@ -4,6 +4,18 @@
 use @vesper/ignis-scene::SceneKernel;
 use @vesper/ignis-vulkan-device::device::Device;
 use @vesper/ignis-vulkan-device::error::{Kind, VkError, internal_status, is_ok, status_ok};
+use @vesper/ignis-vulkan-device::layout::BufferUsage;
+use @vesper/ignis-vulkan-device::native::{
+    NativeConfig,
+    NativeInputs,
+    NativeShaders,
+    RawNative,
+    native_create,
+    native_into_raw,
+    raw_buffer_region,
+    raw_native_command,
+    raw_native_destroy,
+};
 use @vesper/ignis-vulkan-device::objects::{
     GpuTexture,
     RawBuffer,
@@ -39,6 +51,7 @@ use @vesper/ignis-vulkan-scene::frame::{
     binding_kinds,
 };
 use @vesper/ignis-vulkan-scene::shaders::{ENTRY, compile_scene_kernel};
+use @vesper/ignis-vulkan::format::Format;
 use @vesper/ignis-vulkan::shader::ShaderFault;
 use self::status::{RenderStatus, render_ok};
 
@@ -53,6 +66,10 @@ copy struct Built {
 // textures; `buffers` and `textures` are in the same order as the frame's.
 pub struct Ring {
     pub frame: Frame,
+    // The native pass and depth image of each slot, when the plan has a mesh
+    // pass.
+    pub natives: ChunkSeq[RawNative],
+    pub depths: ChunkSeq[RawTexture],
     pub buffers: ChunkSeq[RawBuffer],
     pub textures: ChunkSeq[RawTexture],
     pub pipelines: ChunkSeq[ComputePipeline],
@@ -62,6 +79,8 @@ pub struct Ring {
 pub fn ring_new() -> Ring {
     Ring {
         frame: frame_new(),
+        natives: ChunkSeq::new[RawNative](),
+        depths: ChunkSeq::new[RawTexture](),
         buffers: ChunkSeq::new[RawBuffer](),
         textures: ChunkSeq::new[RawTexture](),
         pipelines: ChunkSeq::new[ComputePipeline](),
@@ -71,6 +90,18 @@ pub fn ring_new() -> Ring {
 
 // Releases every object. The caller has waited for every submission.
 pub fn ring_destroy(in d: Device, in ring: Ring) eff [Ffi[IgnisVk]] {
+    for i in 0..ring.natives.len() {
+        match ring.natives.try_get(i) {
+            Option::Some(n) => raw_native_destroy(in d, n),
+            Option::None => {},
+        };
+    }
+    for i in 0..ring.depths.len() {
+        match ring.depths.try_get(i) {
+            Option::Some(t) => raw_texture_destroy(in d, t),
+            Option::None => {},
+        };
+    }
     for i in 0..ring.pipelines.len() {
         match ring.pipelines.try_get(i) {
             Option::Some(p) => pipeline_destroy(in d, p),
@@ -158,9 +189,10 @@ fn write_level(buffer: RawBuffer, level: LevelParams) eff [Ffi[LibC], Fail[VkErr
 fn add_buffer(
     in d: Device,
     resource: PlanResource,
+    usage: u32,
     inout ring.{buffers, frame.buffers, resources}: Ring,
 ) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let buffer = raw_buffer_create(in d, resource.bytes, 0);
+    let buffer = raw_buffer_create(in d, resource.bytes, usage);
     ring.resources.push(ring.buffers.len());
     ring.buffers.push(buffer);
     ring.frame.buffers.push(BufferRef { buffer: buffer.buffer, size: buffer.size });
@@ -175,6 +207,18 @@ fn add_texture(in d: Device, config: SceneConfig, inout ring.{frame, resources, 
     ring.resources.push(ring.textures.len());
     let _ = frame_texture(inout ring.frame, in texture);
     ring.textures.push(texture_into_raw(sink texture));
+}
+
+// The extra usage of the plan's buffer `resource`: the mesh pass reads the
+// scene's records by device address.
+fn buffer_usage(in scene: ScenePlan, resource: u64) -> u32 {
+    if scene.native != Option::None
+        && (resource == scene.instances || resource == scene.triangles)
+    {
+        BufferUsage::ShaderDeviceAddress
+    } else {
+        0
+    }
 }
 
 // The resources of one slot, in the plan's order. The color image is the
@@ -202,7 +246,7 @@ fn add_resources(
                     if resource.texture {
                         add_texture(in d, scene.config, inout ring);
                     } else {
-                        add_buffer(in d, resource, inout ring);
+                        add_buffer(in d, resource, buffer_usage(in scene, i), inout ring);
                     }
                     status_ok()
                 } with {
@@ -308,8 +352,10 @@ fn add_passes(
                 Option::None => return RenderStatus::Unplanned,
             },
             PassName::ExportColor => export_work(in scene, in ring, slot),
-            // The native pass is not built by this ring.
-            PassName::MeshShading => return RenderStatus::Unplanned,
+            PassName::MeshShading => match ring.natives.try_get(slot) {
+                Option::Some(n) => Work::RunCommands(raw_native_command(n)),
+                Option::None => return RenderStatus::Unplanned,
+            },
         };
         ring.frame.passes.push(Pass { pass: slot *% count +% p, work });
     }
@@ -333,6 +379,121 @@ pub fn ring_fill_into(
 ) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
     let index = frame_texture(inout ring.frame, in output);
     fill(in d, in scene, 1, Option::Some(index), inout ring)
+}
+
+// The device addresses of the slot's scene records and the views the mesh pass
+// draws into.
+fn native_inputs(
+    in d: Device,
+    in scene: ScenePlan,
+    in ring: Ring,
+    slot: u64,
+    depth: RawTexture,
+) -> Option[NativeInputs] eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let tiles = ring.buffers.try_get(resource_index(in ring, in scene, slot, scene.instances));
+    let geometry = ring.buffers.try_get(resource_index(in ring, in scene, slot, scene.triangles));
+    let color = ring.textures.try_get(resource_index(in ring, in scene, slot, scene.output));
+    match tiles {
+        Option::Some(tiles) => match geometry {
+            Option::Some(geometry) => match color {
+                Option::Some(color) => Option::Some(
+                    NativeInputs {
+                        tiles: raw_buffer_region(in d, tiles, tiles.size),
+                        geometry: raw_buffer_region(in d, geometry, geometry.size),
+                        color_view: color.view,
+                        depth_image: depth.image,
+                        depth_view: depth.view,
+                    },
+                ),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The slot's depth image and native pass.
+fn add_native(
+    in d: Device,
+    in scene: ScenePlan,
+    in shaders: NativeShaders,
+    slot: u64,
+    inout ring: Ring,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut inputs: Option[NativeInputs] = Option::None;
+    let made = handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                let mut info = texture_info_new(scene.config.width, scene.config.height);
+                info.format = Format::Depth32Float;
+                let depth = texture_create(in d, info);
+                let raw = texture_into_raw(sink depth);
+                ring.depths.push(raw);
+                inputs = native_inputs(in d, in scene, in ring, slot, raw);
+                status_ok()
+            } with {
+                return made => made,
+                raise(e, k) => e,
+            }
+        } with {
+            return made => made,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return made => made,
+        raise(_, _) => internal_status(),
+    };
+    if !is_ok(made) {
+        return RenderStatus::DeviceRefused(made);
+    }
+    let found = match inputs {
+        Option::Some(found) => found,
+        Option::None => return RenderStatus::Unplanned,
+    };
+    let config = NativeConfig {
+        width: scene.config.width,
+        height: scene.config.height,
+        triangles: scene.config.max_triangles,
+    };
+    let mut status = status_ok();
+    match native_create(in d, config, in shaders, found, inout status) {
+        Option::Some(pass) => {
+            ring.natives.push(native_into_raw(sink pass));
+            RenderStatus::Rendered
+        }
+        Option::None => RenderStatus::DeviceRefused(status),
+    }
+}
+
+// As `ring_fill`, for a plan with a mesh pass built from `shaders`.
+pub fn ring_fill_native(
+    in d: Device,
+    in scene: ScenePlan,
+    slots: u64,
+    in shaders: NativeShaders,
+    inout ring: Ring,
+) -> RenderStatus eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut built = ChunkSeq::new[Built]();
+    let pipelines = add_pipelines(in d, in scene, inout ring, inout built);
+    if !render_ok(pipelines) {
+        return pipelines;
+    }
+    for slot in 0..slots {
+        let resources = add_resources(in d, in scene, Option::None, inout ring);
+        if !render_ok(resources) {
+            return resources;
+        }
+        let native = add_native(in d, in scene, in shaders, slot, inout ring);
+        if !render_ok(native) {
+            return native;
+        }
+        let passes = add_passes(in scene, inout ring, in built.as_slice(), slot);
+        if !render_ok(passes) {
+            return passes;
+        }
+    }
+    RenderStatus::Rendered
 }
 
 fn fill(

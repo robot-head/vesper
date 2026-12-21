@@ -2,15 +2,19 @@
 // compute kernels. Each check prints one line and the program exits 0 only when
 // every check passed. The Vulkan validation layer
 // (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on its
-// own; the CI task fails on any of them.
-use @vesper-std/fs::{IoError, write_stdout};
+// own; the CI task fails on any of them. The three arguments, when given, are
+// the SPIR-V of the native mesh module's expand, mesh and fragment stages.
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, write_stdout};
 use @vesper/ignis-vulkan-device::device::{Device, close, config_default, open};
 use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
+use @vesper/ignis-vulkan-device::native::{NativeShaders, native_supported};
 use @vesper/ignis-vulkan-render::renderer::{
     Receipt,
     Renderer,
     Submitted,
     renderer_create,
+    renderer_create_native,
     renderer_destroy,
     renderer_farthest_depth,
     renderer_pixels,
@@ -44,6 +48,12 @@ const HALF: u8 = 128;
 // A full tile of instances and one in a second, partial tile.
 const TAIL_INSTANCES: u32 = 17;
 const LAST: u32 = 16;
+// The argument places of the native stages.
+const EXPAND_ARGUMENT: u64 = 1;
+const MESH_ARGUMENT: u64 = 2;
+const FRAGMENT_ARGUMENT: u64 = 3;
+// How far a channel of the native path may be from the compute path's.
+const CHANNEL_TOLERANCE: u8 = 2;
 // A quiet NaN.
 const NAN_BITS: u32 = 0x7fc00000;
 
@@ -458,11 +468,169 @@ fn check_offscreen(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs
     }
 }
 
+// The bytes of the file named by argument `index`.
+fn argument_file(index: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match arg_bytes(index) {
+        Option::Some(path) => file_at(in path.as_slice()),
+        Option::None => Option::None,
+    }
+}
+
+fn file_at(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Whether every channel of `pixels` is close to the same one of `expected`.
+fn close_to(in pixels: Slice[u8], in expected: Slice[u8]) -> bool {
+    if pixels.len() != expected.len() || pixels.is_empty() {
+        return false;
+    }
+    for i in 0..pixels.len() {
+        let a = pixels.try_get(i).unwrap_or(0);
+        let b = expected.try_get(i).unwrap_or(0);
+        // `u8::abs_diff` is not in the compiler that builds this probe.
+        let apart = if a > b { a -% b } else { b -% a };
+        if apart > CHANNEL_TOLERANCE {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the mesh path's frame of `scene` at `time` matches the compute
+// path's.
+fn agrees(
+    in d: Device,
+    inout native: Renderer,
+    inout portable: Renderer,
+    in scene: Scene,
+    time: f32,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let drawn = render(in d, inout native, in scene, time);
+    let expected = render(in d, inout portable, in scene, time);
+    if !render_ok(drawn.status) || !render_ok(expected.status) {
+        return false;
+    }
+    let mut pixels = ChunkSeq::new[u8]();
+    let mut reference = ChunkSeq::new[u8]();
+    render_ok(renderer_pixels(in native, drawn.receipt, inout pixels))
+        && render_ok(renderer_pixels(in portable, expected.receipt, inout reference))
+        && close_to(in pixels.as_slice(), in reference.as_slice())
+}
+
+// Motion, a repeated frame and a replaced scene on both paths.
+fn compare(
+    in d: Device,
+    inout native: Renderer,
+    inout portable: Renderer,
+    in both: Scene,
+    in alone: Scene,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ok = expect(
+        agrees(in d, inout native, inout portable, in both, 0.0),
+        in "native: the first frame matches",
+    );
+    ok = expect(
+        agrees(in d, inout native, inout portable, in both, 2.0)
+            && agrees(in d, inout native, inout portable, in both, 2.0),
+        in "native: a moved object and its replay match",
+    )
+        && ok;
+    expect(
+        agrees(in d, inout native, inout portable, in alone, 0.0)
+            && agrees(in d, inout native, inout portable, in alone, 0.0),
+        in "native: a replaced scene matches",
+    )
+        && ok
+}
+
+fn with_portable(
+    in d: Device,
+    inout native: Renderer,
+    config: SceneConfig,
+    in both: Scene,
+    in alone: Scene,
+) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut status = RenderStatus::Rendered;
+    match renderer_create(in d, config, true, inout status) {
+        Option::Some(created) => {
+            let mut portable = created;
+            let ok = compare(in d, inout native, inout portable, in both, in alone);
+            let gone = renderer_destroy(in d, sink portable);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "native: the compute renderer is created"),
+    }
+}
+
+fn mesh_frames(in d: Device, in shaders: NativeShaders) -> bool
+    eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ids = scene_ids();
+    let mut triangles = ChunkSeq::new[Triangle]();
+    triangles.push(back());
+    triangles.push(front(1.0));
+    let mut instances = ChunkSeq::new[Instance]();
+    instances.push(wall(1));
+    instances.push(mover());
+    let both = match scene_of(inout ids, in instances.as_slice(), in triangles.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "native: the scene is valid"),
+    };
+    let mut wall_only = ChunkSeq::new[Instance]();
+    wall_only.push(wall(1));
+    let mut back_only = ChunkSeq::new[Triangle]();
+    back_only.push(back());
+    let alone = match scene_of(inout ids, in wall_only.as_slice(), in back_only.as_slice()) {
+        Option::Some(scene) => scene,
+        Option::None => return expect(false, in "native: the second scene is valid"),
+    };
+    let config = scene_config(WIDTH, HEIGHT, 2, 2);
+    let mut status = RenderStatus::Rendered;
+    match renderer_create_native(in d, config, in shaders, true, inout status) {
+        Option::Some(created) => {
+            let mut native = created;
+            let ok = with_portable(in d, inout native, config, in both, in alone);
+            let gone = renderer_destroy(in d, sink native);
+            ok && is_ok(gone)
+        }
+        Option::None => expect(false, in "native: the renderer is created"),
+    }
+}
+
+fn check_native(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    match arg_bytes(EXPAND_ARGUMENT) {
+        Option::Some(_) => {},
+        Option::None => return say(in "native: no compiled kernels given, skipped"),
+    }
+    if !native_supported(in d) {
+        return say(in "native: the device has no mesh path, skipped");
+    }
+    let expand = match argument_file(EXPAND_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the expand stage is read"),
+    };
+    let mesh = match argument_file(MESH_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the mesh stage is read"),
+    };
+    let fragment = match argument_file(FRAGMENT_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the fragment stage is read"),
+    };
+    mesh_frames(in d, in NativeShaders { expand, mesh, fragment })
+}
+
 fn run() -> bool
     eff [
         Ffi[IgnisVk],
         Ffi[LibC],
         Ffi[StdFs],
+        Ffi[StdEnv],
         Fail[VkError],
         Fail[RuntimeError],
         Fail[ArithOverflow]
@@ -472,6 +640,7 @@ fn run() -> bool
     ok = check_pyramid(in d) && ok;
     ok = check_shadow(in d) && ok;
     ok = check_offscreen(in d) && ok;
+    ok = check_native(in d) && ok;
     close(in d);
     if ok {
         let _ = say(in "render: slots, motion, culling, shadows and the depth pyramid");
@@ -479,7 +648,7 @@ fn run() -> bool
     ok
 }
 
-fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
     handle Fail[VkError] in {
         handle Fail[RuntimeError] in {
             handle Fail[ArithOverflow] in {

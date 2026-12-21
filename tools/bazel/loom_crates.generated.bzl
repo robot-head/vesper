@@ -624,6 +624,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:device_package",
                 "//crates/vesper-ignis-vulkan:render_package",
                 "//crates/vesper-ignis-vulkan:scene_package",
+                "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
