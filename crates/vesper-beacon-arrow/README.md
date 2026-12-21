@@ -301,6 +301,16 @@ exercise the Vesper packages through their generated native bindings.
   through Pulse and uses the Vesper TLS client with a pinned certificate,
   public key and ALPN `h2`. The tonic loopback peers receive OTAP logs and
   OTLP traces, metrics and logs.
+* `vesper/transport` runs `vesper/grpc` over TCP on Linux and macOS, without
+  TLS. `server` has a receiver: `receiver_listen`, then `receiver_step` in a
+  loop and `receiver_take` for what arrived, a decoded batch for each OTAP
+  stream message and the request bytes for each OTLP export. Its
+  `ReceiverConfig` sets the message limit, the queue depth, the admission
+  timeout, the bearer tokens and the response compression. A connection
+  carries one stream at a time. `client` has a `Sender` for the OTAP stream of
+  one signal and an `Exporter` for OTLP requests; each has a blocking call and
+  a step that does not block. `tests/executable/beacon-transport` runs both
+  ends over loopback and replays the bytes a tonic client sends.
 
 Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback
