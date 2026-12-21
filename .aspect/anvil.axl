@@ -3,6 +3,7 @@
 load("@std//hash.axl", "sha256")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/slang.axl", "slang_compiler")
 
 _PACKAGE = "packages/vesper-anvil"
 _RUNNER = _PACKAGE + "/runner"
@@ -911,6 +912,9 @@ _VULKAN_SOURCE = "crates/vesper-ignis-vulkan/vesper/anvil"
 _VULKAN_CORE = "crates/vesper-ignis-vulkan/vesper/core"
 _VULKAN_DEVICE_PROBE = "crates/vesper-ignis-vulkan/vesper/device-probe"
 _VULKAN_PRESENTATION_PROBE = "crates/vesper-ignis-vulkan/vesper/presentation-probe"
+_VULKAN_GDEFLATE_KERNEL = "crates/vesper-ignis-vulkan/shaders/scene/gdeflate.slang"
+# The GDeflate builds the device probe takes, in argument order: bytes, image.
+_VULKAN_GDEFLATE_BUILDS = ["0", "1"]
 _VULKAN_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
 _VULKAN_LAYER_INSERTED = 'Insert instance layer "' + _VULKAN_VALIDATION_LAYER + '"'
 _VULKAN_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
@@ -934,14 +938,37 @@ def _lavapipe_icd(ctx):
     _require(len(candidates) == 1, "Set VK_DRIVER_FILES to the installed lavapipe ICD")
     return candidates[0]
 
-def _run_validated_probe(ctx, root, compiler, work, driver, source, name, launcher = []):
+def _compile_gdeflate(ctx, root, work):
+    slangc = slang_compiler(ctx, root, work)
+    kernels = []
+    for write_texture in _VULKAN_GDEFLATE_BUILDS:
+        kernel = work + "/gdeflate-" + write_texture + ".spv"
+        check(ctx, slangc, [
+            root + "/" + _VULKAN_GDEFLATE_KERNEL,
+            "-DWRITE_TEXTURE=" + write_texture,
+            "-target",
+            "spirv",
+            "-profile",
+            "spirv_1_6",
+            "-fvk-use-entrypoint-name",
+            "-entry",
+            "decompress",
+            "-stage",
+            "compute",
+            "-o",
+            kernel,
+        ], root)
+        kernels.append(kernel)
+    return kernels
+
+def _run_validated_probe(ctx, root, compiler, work, driver, source, name, launcher = [], arguments = []):
     # The probe runs with the validation layer and synchronization validation
     # on. The loader log proves the layer was inserted, and any validation
     # diagnostic fails the run even when every probe check passed. `launcher`
     # is a program and its arguments to run the probe under.
     probe = work + "/" + name
     _build(ctx, root, compiler, root + "/" + source, probe)
-    argv = launcher + [probe]
+    argv = launcher + [probe] + arguments
     result = command(ctx, argv[0], argv[1:], work, {
         "VK_DRIVER_FILES": driver,
         "VK_INSTANCE_LAYERS": _VULKAN_VALIDATION_LAYER,
@@ -978,7 +1005,8 @@ def _run_vulkan_anvil(ctx):
     # The device-free logic of the Ignis Vulkan backend runs its own unit tests.
     check(ctx, compiler, ["test", root + "/" + _VULKAN_CORE, "--no-cache"], root)
     work = scratch_dir(ctx, "vesper-anvil-vulkan-")
-    _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_DEVICE_PROBE, "ignis-vulkan-device-probe")
+    _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_DEVICE_PROBE, "ignis-vulkan-device-probe",
+                         arguments = _compile_gdeflate(ctx, root, work))
     # Presentation needs an X server.
     _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_PRESENTATION_PROBE,
                          "ignis-vulkan-presentation-probe", ["xvfb-run", "-a"])

@@ -2,7 +2,8 @@
 // the program exits 0 only when every check passed. The Vulkan validation
 // layer (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on
 // its own; the CI task fails on any of them.
-use @vesper-std/fs::{IoError, write_stdout};
+use @vesper-std/env::arg_bytes;
+use @vesper-std/fs::{IoError, read_path, write_stdout};
 use @vesper/ignis-vulkan-device::device::{
     ANY_MEMORY_TYPE,
     Device,
@@ -97,6 +98,7 @@ use @vesper/ignis-vulkan::translate::{
     VK_ACCESS_TRANSFER_WRITE,
 };
 use self::frames::check_frames;
+use self::gdeflate::check_gdeflate;
 use self::host::{check_host_copy, supports_host_copy};
 use self::render::check_render;
 
@@ -906,11 +908,51 @@ fn check_host(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
     }
 }
 
+// The compiled GDeflate kernels are optional arguments.
+const BYTE_KERNEL_ARGUMENT: u64 = 1;
+const IMAGE_KERNEL_ARGUMENT: u64 = 2;
+
+// The bytes of the file the argument names, or `None` when it cannot be read.
+fn file_at(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn check_kernels(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let name = "gdeflate: blocks to bytes and to an image, bad pages refused";
+    let bytes_path = match arg_bytes(BYTE_KERNEL_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return say(in "gdeflate: no compiled kernels given, skipped"),
+    };
+    let image_path = match arg_bytes(IMAGE_KERNEL_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return fail_check(in name),
+    };
+    let bytes_kernel = match file_at(in bytes_path.as_slice()) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    let image_kernel = match file_at(in image_path.as_slice()) {
+        Option::Some(kernel) => kernel,
+        Option::None => return fail_check(in name),
+    };
+    if check_gdeflate(in d, in bytes_kernel.as_slice(), in image_kernel.as_slice()) {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
 fn run() -> bool
     eff [
         Ffi[IgnisVk],
         Ffi[LibC],
         Ffi[StdFs],
+        Ffi[StdEnv],
         Fail[VkError],
         Fail[RuntimeError],
         Fail[ArithOverflow]
@@ -929,11 +971,12 @@ fn run() -> bool
     ok = check_backend(in d) && ok;
     ok = check_drawing(in d) && ok;
     ok = check_host(in d) && ok;
+    ok = check_kernels(in d) && ok;
     close(in d);
     ok
 }
 
-fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+fn main() -> i64 eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
     handle Fail[VkError] in {
         handle Fail[RuntimeError] in {
             handle Fail[ArithOverflow] in {
