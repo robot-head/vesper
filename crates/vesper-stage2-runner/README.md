@@ -153,6 +153,11 @@ checks ordinary components serially. Compilation failures, missing output
 and mismatches fail the check. The worker path retains epoch interruption
 for trap handling.
 
+Stage 2 writes errors to `.err.txt` even when the WASI entry point
+returns success. This includes invalid values of `VESPER_STAGE2_JOBS`.
+Heap measurements vary by worker count and appear in the `.stage`
+progress log when symbols are enabled.
+
 The runner accepts `--rebuild HOST_MODULE GUEST_OUTPUT` before the module
 and `PACKAGE OUTPUT ENTRY` after it. `HOST_MODULE` names the first build's
 output on the host. The runner compares that entire file with its input
