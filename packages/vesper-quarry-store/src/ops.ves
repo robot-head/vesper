@@ -11,7 +11,6 @@ use @vesper/quarry-catalog::{
     meta_table_id,
 };
 use @vesper/quarry-error::{StoreError, StoreErrorKind, limit, store_error};
-use @vesper/quarry-os::QuarryOs;
 use @vesper/quarry-tree::{Fault, TreeError, TreeShape};
 use @vesper/quarry-tree::tree::tree_check;
 use @vesper/quarry-txn::{
@@ -30,6 +29,7 @@ use self::store::{Store, Txn, check_store, check_usable, poisons, txn_outcome_er
 
 // Maximum total variable-width bytes (Text + Bytes) allowed in a single row.
 pub const MAX_ROW_BYTES: u64 = 4096;
+const NOT_FOUND: u64 = 18446744073709551615;
 const F64_ABS_MASK: u64 = 0x7fffffffffffffff;
 const F64_EXP_MASK: u64 = 0x7ff0000000000000;
 const BOOL_TRUE: u64 = 1;
@@ -38,7 +38,7 @@ fn cell_valid(in cell: Cell, scalar_type: u64, nullable: bool) -> bool {
     if cell.tag == TAG_NULL {
         return nullable;
     }
-    let want_tag = scalar_type + TAG_U64;
+    let want_tag = scalar_type +% TAG_U64;
     if cell.tag != want_tag {
         return false;
     }
@@ -52,10 +52,11 @@ fn cell_valid(in cell: Cell, scalar_type: u64, nullable: bool) -> bool {
 }
 
 fn find_table_idx(in meta: Meta, in table: Str) -> Result[u64, StoreError] {
-    match meta_find_table(in meta, in table) {
-        Option::Some(idx) => Result::Ok(idx),
-        Option::None => Result::Err(store_error(StoreErrorKind::NotFound, in "table not found")),
+    let idx = meta_find_table(in meta, in table.as_bytes());
+    if idx == NOT_FOUND {
+        return Result::Err(store_error(StoreErrorKind::NotFound, in "table not found"));
     }
+    Result::Ok(idx)
 }
 
 // Looks up a table's numeric id by name in the store catalog.
@@ -74,18 +75,22 @@ pub fn store_validate_row(
 ) -> Result[bool, StoreError] {
     let ncols = meta_column_count(in meta, table_idx);
     if cells.len() != ncols {
-        return Result::Err(store_error(StoreErrorKind::Data, in "row width"));
+        return Result::Err(store_error(StoreErrorKind::StoreData, in "row width"));
     }
     let mut var_bytes: u64 = 0;
     for i in 0..ncols {
         let cell = match cells.try_get(i) {
             Option::Some(c) => c,
-            Option::None => return Result::Err(store_error(StoreErrorKind::Data, in "row width")),
+            Option::None =>
+                return Result::Err(store_error(StoreErrorKind::StoreData, in "row width")),
         };
         let ty = meta_column_type(in meta, table_idx, i);
         let nullable = meta_column_nullable(in meta, table_idx, i);
         if !cell_valid(in cell, ty, nullable) {
-            return Result::Err(store_error(StoreErrorKind::Data, in "invalid value for column"));
+            return Result::Err(store_error(
+                StoreErrorKind::StoreData,
+                in "invalid value for column",
+            ));
         }
         if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
             if cell.len > MAX_ROW_BYTES || var_bytes > MAX_ROW_BYTES -% cell.len {
@@ -102,12 +107,13 @@ fn validate_cell_ranges(in cells: Slice[Cell], in bytes: Slice[u8]) -> Result[bo
     for i in 0..cells.len() {
         let cell = match cells.try_get(i) {
             Option::Some(c) => c,
-            Option::None => return Result::Err(store_error(StoreErrorKind::Data, in "row width")),
+            Option::None =>
+                return Result::Err(store_error(StoreErrorKind::StoreData, in "row width")),
         };
         if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
             if cell.off > total || cell.len > total -% cell.off {
                 return Result::Err(store_error(
-                    StoreErrorKind::Data,
+                    StoreErrorKind::StoreData,
                     in "cell byte range out of bounds",
                 ));
             }
