@@ -95,12 +95,6 @@ LOOM_CRATES = {
             directory = "vesper/vsock",
         ),
     ],
-    "crates/vesper-alloc": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-beacon-arrow": [
         struct(
             name = "port_package",
@@ -504,7 +498,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-json-doc:package"],
+            deps = [
+                "//packages/vesper-json-doc:package",
+                "//packages/vesper-std/hash:package",
+            ],
         ),
         struct(
             name = "wgsl_package",
@@ -688,16 +685,6 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:windows_package",
                 "//packages/vesper-aura/winui-probe:package",
-            ],
-        ),
-    ],
-    "crates/vesper-kinetic": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-std/hash:package",
-                "//packages/vesper-std/sort:package",
             ],
         ),
     ],
