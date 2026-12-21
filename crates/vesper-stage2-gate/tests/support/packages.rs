@@ -621,6 +621,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-tempest-coordinator",
         "the coordinator package in crates/vesper-tempest",
     ),
+    (
+        "vesper-tempest-replica",
+        "the replica worker package in crates/vesper-tempest",
+    ),
     ("vesper-vault", "the TLS builds in crates/vesper-warp-tls"),
     ("vesper-warp", "the vesper-warp differential port"),
     ("vesper-warp-bbr", WARP_TLS),
