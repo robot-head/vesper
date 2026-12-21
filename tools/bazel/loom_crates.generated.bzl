@@ -385,6 +385,12 @@ LOOM_CRATES = {
             ],
         ),
     ],
+    "crates/vesper-fiber-abi": [
+        struct(
+            name = "pulse_native_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-flux": [
         struct(
             name = "port_package",
