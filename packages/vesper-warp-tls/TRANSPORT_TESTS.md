@@ -82,7 +82,7 @@ boundary between HTTP and the reliable transport.
 - `test_scheduled_direct_delivery_waits_for_data_and_fin` checks both ACK
   orders for the frames produced by the HTTP driver. A single ACK must
   leave the stream live and the last ACK reports `Finished` exactly once.
-- The Linux `:live_differential` scheduled exchange covers Warp's
+- The scheduled-channels check in `packages/vesper-prism-warp-live-check` covers Warp's
   `stream_endpoint.rs::closing_suppresses_queued_packets`. Each peer has
   a protected STREAM packet waiting on TX when an invalid HTTP datagram
   causes closure. The local peer sends only CONNECTION_CLOSE, its retry
