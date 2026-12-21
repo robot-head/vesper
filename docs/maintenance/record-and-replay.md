@@ -386,9 +386,13 @@ its value; a test that depends on the host takes either branch the host allows. 
 a marker file `data/<name>.live` so `aspect acceptance test-goldens` runs it like a replay.
 `build_tool` builds a tool of the repository (`bench`, `fuzz`) into the scratch directory, which
 the runs put first on `PATH`, so `vesper <tool>` works without a tool beside the compiler under
-test. `tests/cli/bench-live` checks `vesper bench` and its code lens this way, and
+test. A run has `vesper test`'s verdict cache off; `run_cached_words` turns it on, with the scratch
+directory as `HOME`. `tests/cli/bench-live` checks `vesper bench` and its code lens this way,
 `tests/cli/sim-fibers-live` checks `vesper test --sim` and the `vesper fuzz --mpk` shadow, which
-needs protection-key hardware and otherwise must say so.
+needs protection-key hardware and otherwise must say so, and `tests/cli/anvil-live` checks that
+`vesper test` serves property and `expect_error` verdicts from the cache only while the source
+they depend on is unchanged, and that a failing property seals a `.vchrono` replay capsule that
+`vesper replay` opens.
 
 ### Fixture directories
 
