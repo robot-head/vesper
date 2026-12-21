@@ -1,5 +1,6 @@
 // Measuring the host identity: the running executable and the shim's, their
 // executable file mappings, and what the shim reports about its build.
+use @vesper-std/env::current_exe_bytes;
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/hash-sys::derive_key_hash;
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
@@ -18,6 +19,8 @@ const SELF_EXE: Str = "/proc/self/exe";
 const SELF_MAPS: Str = "/proc/self/maps";
 // How the executables were located.
 const EXECUTABLE_SOURCE: Str = "/proc/self/exe and the shim's";
+// The label where `/proc/self/exe` cannot be read, as on macOS.
+const CURRENT_EXE_SOURCE: Str = "current_exe and the shim's";
 const DELETED_SUFFIX: Str = " (deleted)";
 const DIGEST_BYTES: u64 = 32;
 // The fields of a maps line before the path: address, permissions, offset,
@@ -202,9 +205,33 @@ fn source_digest(in source: Slice[u8]) -> ChunkSeq[u8] {
     hex_of(in digest.as_slice())
 }
 
+// The path of the running executable, empty when it cannot be found.
+fn current_executable() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
 // The identity of a runner whose shim describes itself as `shim`.
-pub fn measure_identity(in shim: ShimIdentity) -> HostIdentity eff [Ffi[StdFs], Ffi[Blake3]] {
-    let own = executable_digest(in SELF_EXE.as_bytes());
+pub fn measure_identity(
+    in shim: ShimIdentity
+) -> HostIdentity eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Blake3]] {
+    let mapped_self = executable_digest(in SELF_EXE.as_bytes());
+    let by_path = mapped_self.is_empty();
+    let own = if by_path {
+        let path = current_executable();
+        executable_digest(in path.as_slice())
+    } else {
+        mapped_self
+    };
+    let source = if by_path {
+        CURRENT_EXE_SOURCE
+    } else {
+        EXECUTABLE_SOURCE
+    };
     let theirs = executable_digest(in shim.executable.as_slice());
     let executable = if own.is_empty() || theirs.is_empty() {
         ChunkSeq::new[u8]()
@@ -232,7 +259,7 @@ pub fn measure_identity(in shim: ShimIdentity) -> HostIdentity eff [Ffi[StdFs], 
     HostIdentity {
         runner_version: text(in RUNNER_VERSION),
         executable,
-        executable_source: text(in EXECUTABLE_SOURCE),
+        executable_source: text(in source),
         mapped_objects,
         mapped_objects_required: shim.mapped_required,
         rustc: known(in shim.rustc),

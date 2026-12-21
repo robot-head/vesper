@@ -67,6 +67,37 @@ const ERR_HOST: u8 = 12;
 const DIRECTION_INPUT: u8 = 0;
 const DIRECTION_OUTPUT: u8 = 1;
 
+/// Packed tables of a transport violation.
+const TABLE_TOKEN_TEXT: u64 = 0;
+const TABLE_TOKEN_SCOPES: u64 = 1;
+const TABLE_DIAGNOSTIC_TEXT: u64 = 2;
+
+/// Transport violations, in the order of `TransportViolation`'s variants.
+const VIOLATION_TOO_MANY_TOKENS: u8 = 0;
+const VIOLATION_TOO_MUCH_TEXT: u8 = 1;
+const VIOLATION_TOO_MANY_SCOPES: u8 = 2;
+const VIOLATION_TOO_MANY_DIAGNOSTICS: u8 = 3;
+const VIOLATION_TOO_MANY_SCOPES_TOTAL: u8 = 4;
+const VIOLATION_UNBALANCED_DELIMITERS: u8 = 5;
+const VIOLATION_SLICE_OUT_OF_BOUNDS: u8 = 6;
+const VIOLATION_INVALID_UTF8: u8 = 7;
+const VIOLATION_TOKENS_IN_FAILURE: u8 = 8;
+
+/// Quotation transport errors, in the order of `q::Error`'s variants.
+const QUOTE_INVALID_LIMITS: u8 = 0;
+const QUOTE_BUDGET: u8 = 1;
+const QUOTE_PROTOCOL: u8 = 2;
+const QUOTE_ENTRY: u8 = 3;
+const QUOTE_SLOT: u8 = 4;
+const QUOTE_SLICE: u8 = 5;
+const QUOTE_UTF8: u8 = 6;
+const QUOTE_TOKEN: u8 = 7;
+const QUOTE_DELIMITERS: u8 = 8;
+const QUOTE_ITEMS_IN_FAILURE: u8 = 9;
+const QUOTE_ALLOCATION: u8 = 10;
+/// The resource of a quotation error that is not an exceeded budget.
+const NO_RESOURCE: u8 = 0;
+
 /// Step kinds.
 const STEP_BUILD: u8 = 0;
 const STEP_PROC: u8 = 1;
@@ -675,9 +706,9 @@ fn write_streams(w: &mut Writer, stdout: &[u8], stderr: &[u8], outputs: &[Output
 
 fn table_code(table: PackedTable) -> u64 {
     match table {
-        PackedTable::TokenText => 0,
-        PackedTable::TokenScopes => 1,
-        PackedTable::DiagnosticText => 2,
+        PackedTable::TokenText => TABLE_TOKEN_TEXT,
+        PackedTable::TokenScopes => TABLE_TOKEN_SCOPES,
+        PackedTable::DiagnosticText => TABLE_DIAGNOSTIC_TEXT,
     }
 }
 
@@ -687,19 +718,28 @@ fn violation_words(violation: &TransportViolation) -> (u8, [u64; 3]) {
     use TransportViolation as V;
     let n = |v: usize| v as u64;
     match *violation {
-        V::TooManyTokens { count, limit } => (0, [n(count), n(limit), 0]),
-        V::TooMuchText { bytes, limit } => (1, [n(bytes), n(limit), 0]),
+        V::TooManyTokens { count, limit } => (VIOLATION_TOO_MANY_TOKENS, [n(count), n(limit), 0]),
+        V::TooMuchText { bytes, limit } => (VIOLATION_TOO_MUCH_TEXT, [n(bytes), n(limit), 0]),
         V::TooManyScopes {
             token,
             count,
             limit,
-        } => (2, [n(token), n(count), n(limit)]),
-        V::TooManyDiagnostics { count, limit } => (3, [n(count), n(limit), 0]),
-        V::TooManyScopesTotal { count, limit } => (4, [n(count), n(limit), 0]),
-        V::UnbalancedDelimiters { token } => (5, [n(token), 0, 0]),
-        V::SliceOutOfBounds { table, index } => (6, [table_code(table), n(index), 0]),
-        V::InvalidUtf8 { table, index } => (7, [table_code(table), n(index), 0]),
-        V::TokensInFailure { count } => (8, [n(count), 0, 0]),
+        } => (VIOLATION_TOO_MANY_SCOPES, [n(token), n(count), n(limit)]),
+        V::TooManyDiagnostics { count, limit } => {
+            (VIOLATION_TOO_MANY_DIAGNOSTICS, [n(count), n(limit), 0])
+        }
+        V::TooManyScopesTotal { count, limit } => {
+            (VIOLATION_TOO_MANY_SCOPES_TOTAL, [n(count), n(limit), 0])
+        }
+        V::UnbalancedDelimiters { token } => (VIOLATION_UNBALANCED_DELIMITERS, [n(token), 0, 0]),
+        V::SliceOutOfBounds { table, index } => (
+            VIOLATION_SLICE_OUT_OF_BOUNDS,
+            [table_code(table), n(index), 0],
+        ),
+        V::InvalidUtf8 { table, index } => {
+            (VIOLATION_INVALID_UTF8, [table_code(table), n(index), 0])
+        }
+        V::TokensInFailure { count } => (VIOLATION_TOKENS_IN_FAILURE, [n(count), 0, 0]),
     }
 }
 
@@ -748,17 +788,18 @@ fn write_sandbox_error(w: &mut Writer, error: &SandboxError) {
 fn write_quote_error(w: &mut Writer, error: q::Error) {
     use q::Error as E;
     let (code, resource) = match error {
-        E::InvalidLimits => (0, 0),
-        E::Budget(r) => (1, r as u8),
-        E::Protocol => (2, 0),
-        E::Entry => (3, 0),
-        E::Slot => (4, 0),
-        E::Slice => (5, 0),
-        E::Utf8 => (6, 0),
-        E::Token => (7, 0),
-        E::Delimiters => (8, 0),
-        E::ItemsInFailure => (9, 0),
-        E::Allocation => (10, 0),
+        E::InvalidLimits => (QUOTE_INVALID_LIMITS, NO_RESOURCE),
+        // The resource is its position among `q::Resource`'s variants.
+        E::Budget(r) => (QUOTE_BUDGET, r as u8),
+        E::Protocol => (QUOTE_PROTOCOL, NO_RESOURCE),
+        E::Entry => (QUOTE_ENTRY, NO_RESOURCE),
+        E::Slot => (QUOTE_SLOT, NO_RESOURCE),
+        E::Slice => (QUOTE_SLICE, NO_RESOURCE),
+        E::Utf8 => (QUOTE_UTF8, NO_RESOURCE),
+        E::Token => (QUOTE_TOKEN, NO_RESOURCE),
+        E::Delimiters => (QUOTE_DELIMITERS, NO_RESOURCE),
+        E::ItemsInFailure => (QUOTE_ITEMS_IN_FAILURE, NO_RESOURCE),
+        E::Allocation => (QUOTE_ALLOCATION, NO_RESOURCE),
     };
     w.u8(STATUS_QUOTE);
     w.u8(code);
