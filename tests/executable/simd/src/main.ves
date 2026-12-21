@@ -1,6 +1,7 @@
 // Checks @vesper/simd: the profile decisions, the vector scanner and the
 // portable `LaneVector` profile against scalar references written here, and the
-// scanner's machine code and objects against data/code.golden. The first
+// scanner's machine code and objects against data/code.golden. It also checks
+// the loaded scanner of @vesper/simd-host against the same reference. The first
 // failed check is named on stderr.
 use @vesper/simd::{
     Arch,
@@ -17,6 +18,7 @@ use @vesper/simd::{
     scanner_code,
     scanner_object,
 };
+use @vesper/simd-host::loaded::{Scanner, host_support, load, scan as scan_loaded, unload};
 use @vesper/simd::vector::{
     LaneMask,
     LaneVector,
@@ -229,6 +231,78 @@ fn scans() -> u64 eff [Ffi[StdFs]] {
         }
     }
     0
+}
+
+// The loaded scanner on every tail at unaligned starts, and large inputs.
+fn loaded_scans(in scanner: Scanner) -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner]] {
+    let mut random = Random { state: XORSHIFT_SEED };
+    let large = random.bytes(LARGE_BYTES);
+    let all = large.as_slice();
+    for offset in 0..32 {
+        for len in 0..194 {
+            for d in [0, 1, 127, 255] {
+                let data = all[offset..offset +% len];
+                let got = scan_loaded(in scanner, in data, wrapping_u8(d));
+                if !same_counts(got, reference(in data, wrapping_u8(d))) {
+                    return fail(in "loaded scan", offset, len);
+                }
+            }
+        }
+    }
+    for len in [4095, 4096, 4097, 65537, 1048577] {
+        for d in [0, 255, 42] {
+            let data = all[7..7 +% len];
+            let got = scan_loaded(in scanner, in data, wrapping_u8(d));
+            if !same_counts(got, reference(in data, wrapping_u8(d))) {
+                return fail(in "large loaded scan", d, len);
+            }
+        }
+    }
+    0
+}
+
+fn loaded_checks() -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner], Fail[SimdError]] {
+    if host_support(Profile::Baseline128) != Support::Supported {
+        return fail(in "host support", host_support(Profile::Baseline128), 0);
+    }
+    let scanner = load(Profile::Baseline128);
+    let mut failed = loaded_scans(in scanner);
+    if failed == 0 && (scanner.metadata.target.is_empty() || scanner.metadata.vector_bits != 128) {
+        failed = fail(in "loaded metadata", scanner.metadata.vector_bits, 0);
+    }
+    unload(sink scanner);
+    failed
+}
+
+// A profile without a scanner is refused before anything is mapped.
+fn refused_load() -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner], Fail[SimdError]] {
+    unload(sink load(Profile::Avx2));
+    fail(in "avx2 loaded", 0, 0)
+}
+
+fn loaded() -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner]] {
+    let checked = handle Fail[SimdError] in {
+        loaded_checks()
+    } with {
+        return r => r,
+        raise(_, _) => fail(in "unexpected load refusal", 0, 0),
+    };
+    if checked != 0 {
+        return checked;
+    }
+    handle Fail[SimdError] in {
+        refused_load()
+    } with {
+        return r => r,
+        raise(e, _) => {
+            let message = error_message(in e);
+            if message.as_slice().eq(in "SIMD profile Avx2 is not implemented".as_bytes()) {
+                0
+            } else {
+                fail(in "refusal message", message.len(), 0)
+            }
+        },
+    }
 }
 
 fn same_mask(a: LaneMask, b: LaneMask) -> bool {
@@ -645,7 +719,7 @@ fn objects() -> u64 eff [Ffi[StdFs]] {
     0
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner]] {
     let mut failed = decisions();
     if failed == 0 {
         failed = scans();
@@ -658,6 +732,9 @@ pub fn main() -> u64 eff [Ffi[StdFs]] {
     }
     if failed == 0 {
         failed = objects();
+    }
+    if failed == 0 {
+        failed = loaded();
     }
     failed
 }

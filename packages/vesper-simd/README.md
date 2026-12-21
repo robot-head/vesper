@@ -28,6 +28,11 @@ The baseline is SSE3, SSSE3, SSE4.1 and SSE4.2 on x86-64 and NEON on AArch64;
 features runs it. Only `Baseline128` has code: `Avx2`, `Avx512`, `Sve2` and
 `Rvv1` answer `UnsupportedProfile`.
 
+`@vesper/simd-host::loaded` runs that machine code. `load(profile)` checks the
+running CPU, maps the code for the host and answers a `Scanner` with its
+metadata, `scan` calls it and `unload` releases the mapping. It supports x86-64
+on Linux, macOS and Windows, and AArch64 on Linux and macOS.
+
 ## Vector profile
 
 `@vesper/simd::vector` is the portable reference for length-agnostic vectors:
@@ -37,7 +42,7 @@ past the end of a slice; an active lane past it is `OutOfBounds`.
 
 ## Scalable hardware
 
-[`@vesper/simd-host`](../vesper-simd-host) is the AArch64 SVE and RISC-V
+[`@vesper/simd-host`](../vesper-simd-host) also holds the AArch64 SVE and RISC-V
 Vector 1.0 runtime. Kernels written with `VVec[Sve2, u8]` compile to calls of
 its `vesper_scalable_u8`, so a program that runs one links that package. It
 also answers the running CPU's vector length, selects the RVV register group
