@@ -92,8 +92,13 @@ const BATCH: usize = 2;
 const INPUT_ROWS: usize = 3;
 const INPUT_BYTES: usize = 4;
 const DECLARATIONS: usize = 5;
+/// A declaration is a name, a type code and a nullability flag; a binding is
+/// a name and a value.
 const DECLARATION_WORDS: usize = 3;
+const DECLARATION_TYPE: usize = 1;
+const DECLARATION_NULLABLE: usize = 2;
 const BINDING_WORDS: usize = 2;
+const BINDING_VALUE: usize = 1;
 
 struct Statement<'a> {
     /// The tables in `FROM` order, each known as `t0`, `t1`, ...
@@ -330,12 +335,12 @@ impl Run {
         for _ in 0..number(DECLARATIONS) {
             let ty = TYPES
                 .into_iter()
-                .find(|t| type_code(*t) == number(next + 1) as u64)
+                .find(|t| type_code(*t) == number(next + DECLARATION_TYPE) as u64)
                 .unwrap();
             params.push(ParamDef {
                 name: words[next].to_string(),
                 ty,
-                nullable: number(next + 2) != 0,
+                nullable: number(next + DECLARATION_NULLABLE) != 0,
             });
             next += DECLARATION_WORDS;
         }
@@ -343,7 +348,10 @@ impl Run {
         let count = number(next);
         next += 1;
         for _ in 0..count {
-            binds.insert(words[next].to_string(), word_value(words[next + 1]));
+            binds.insert(
+                words[next].to_string(),
+                word_value(words[next + BINDING_VALUE]),
+            );
             next += BINDING_WORDS;
         }
         let sql = words[next..].join(" ");
