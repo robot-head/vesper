@@ -39,6 +39,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-bench-facts",
     "packages/vesper-bench-kernel",
     "packages/vesper-bench-kernel/timing",
+    "packages/vesper-bench-layout",
     "packages/vesper-bench-run",
     "packages/vesper-bounds-hoist",
     "packages/vesper-build-viz",
