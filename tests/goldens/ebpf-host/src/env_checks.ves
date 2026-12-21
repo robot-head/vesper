@@ -19,7 +19,7 @@ use @vesper/ebpf-host::env::{
 };
 use @vesper/ebpf-host::program::{Program, map_def, map_error, prog_array_def, ringbuf_def};
 use @vesper/ebpf-host::ring::{RingBufReader, ringbuf_reader};
-use @vesper/ebpf::insn::{AluOp, JmpOp, Operand, Size};
+use @vesper/ebpf::insn::{AluOp, JmpOp, Operand, RawInsn, Size};
 use @vesper/ebpf::program::{MapKind, ProgramType};
 use @vesper/ebpf::text::{put, put_u64, same};
 use self::support::{hex, matches};
@@ -37,6 +37,7 @@ const PACKET_BYTES: u8 = 20;
 const RING_PREFIX: u64 = 256;
 const TASK_RING_PREFIX: u64 = 96;
 const FAULT_BUDGET: u64 = 100;
+const UNKNOWN_OPCODE: u8 = 255;
 
 fn reg(r: u8) -> Operand {
     Operand::Reg(r)
@@ -499,6 +500,47 @@ fn oversized_maps_refused() -> bool {
     !map_error(in value).is_empty() && !map_error(in entries).is_empty()
 }
 
+fn returning(value: i32) -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    a.mov64(R0, imm(value));
+    a.exit();
+    a.finish("returning", ProgramType::Xdp)
+}
+
+fn undecodable_program() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    a.raw(RawInsn { code: UNKNOWN_OPCODE, dst: 0, src: 0, off: 0, imm: 0 });
+    a.exit();
+    a.finish("undecodable", ProgramType::Xdp)
+}
+
+fn returns(r: Result[RunResult, InterpError], value: u64) -> bool {
+    match r {
+        Result::Ok(done) => done.ret == value,
+        Result::Err(e) => false,
+    }
+}
+
+// The decoded code one run leaves is used only for a run of the same slots.
+fn reruns_follow_the_program() -> bool eff [Fail[AsmError]] {
+    let one = returning(1);
+    let two = returning(2);
+    let bad = undecodable_program();
+    let mut env = env_new(in one, PT_REGS_SIZE);
+    let packet = counting(PACKET_BYTES, 1);
+    let mut ok = returns(env.run_xdp(in one, in packet.as_slice()), 1);
+    ok = returns(env.run_xdp(in one, in packet.as_slice()), 1) && ok;
+    ok = returns(env.run_xdp(in two, in packet.as_slice()), 2) && ok;
+    let mut copy = env_clone(in env);
+    ok = returns(copy.run_xdp(in one, in packet.as_slice()), 1) && ok;
+    ok = returns(env.run_xdp(in two, in packet.as_slice()), 2) && ok;
+    let refused = run_text(env.run_xdp(in bad, in packet.as_slice()));
+    let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout expected, "Decode(\"insn 0: invalid opcode 0xff\")");
+    ok = same(in refused.as_slice(), in expected.as_slice()) && ok;
+    returns(env.run_xdp(in two, in packet.as_slice()), 2) && ok
+}
+
 fn state_checks() -> bool eff [Fail[AsmError]] {
     let p = state_program();
     let mut env = env_new(in p, PT_REGS_SIZE);
@@ -528,6 +570,7 @@ fn state_checks() -> bool eff [Fail[AsmError]] {
     ok = ran("e.clone", copy.run_xdp(in p, in packet.as_slice())) && ok;
     ok = number_is("e.prandom", env.prandom_state) && ok;
     ok = oversized_maps_refused() && ok;
+    ok = reruns_follow_the_program() && ok;
     ok = keys_are_sorted() && ok;
     ok = map_checks(in env) && ok;
     ring_checks(in env) && ok

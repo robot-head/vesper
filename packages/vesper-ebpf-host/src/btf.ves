@@ -22,6 +22,26 @@ use @vesper/ebpf::btf::{
     type_header,
 };
 use @vesper/ebpf::btf_ext::{build_ext, pack_line};
+use @vesper/ebpf::core::{
+    LOCAL_ENUM_VALUE,
+    LOCAL_ENUM_WORDS,
+    LOCAL_MEMBER_BITFIELD,
+    LOCAL_MEMBER_BIT_OFFSET,
+    LOCAL_MEMBER_BIT_WIDTH,
+    LOCAL_MEMBER_OFFSET,
+    LOCAL_MEMBER_WORDS,
+    LOCAL_NAME_LEN,
+    LOCAL_NODE_COUNT,
+    LOCAL_NODE_FLAG,
+    LOCAL_NODE_NAME,
+    LOCAL_NODE_SIZE,
+    LOCAL_NODE_WORDS,
+    LOCAL_TAG_ARRAY,
+    LOCAL_TAG_ENUM,
+    LOCAL_TAG_INT,
+    LOCAL_TAG_PTR,
+    LOCAL_TAG_STRUCT,
+};
 use @vesper/ebpf::elf::map_fields;
 use @vesper/ebpf::insn::RawInsn;
 use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type};
@@ -59,16 +79,6 @@ const ARRAY_INDEX_NAME: Str = "__ARRAY_SIZE_TYPE__";
 const KFUNC_OK: u64 = 0;
 const KFUNC_MISSING_SLOT: u64 = 1;
 const KFUNC_NOT_CALL: u64 = 2;
-// Local node tags (see core.ves).
-const TAG_VOID: u64 = 0;
-const TAG_INT: u64 = 1;
-const TAG_PTR: u64 = 2;
-const TAG_ARRAY: u64 = 3;
-const TAG_STRUCT: u64 = 4;
-const TAG_ENUM: u64 = 5;
-const NODE_HEAD_WORDS: u64 = 6;
-const MEMBER_HEAD_WORDS: u64 = 6;
-const ENUM_ITEM_WORDS: u64 = 3;
 
 pub struct BtfBuilder {
     types: ChunkSeq[u8],
@@ -412,7 +422,7 @@ const ENTRY_WORDS: u64 = 3;
 
 fn push_name(in words: ChunkSeq[u64], in text: ChunkSeq[u8], p: u64, inout key: ChunkSeq[u64]) {
     let start = at(in words, p);
-    let len = at(in words, p +% 1);
+    let len = at(in words, p +% LOCAL_NAME_LEN);
     key.push(len);
     for k in 0..len {
         key.push(widen_u64(text.try_get(start +% k).unwrap_or(0)));
@@ -428,30 +438,30 @@ fn node_key(
 ) -> u64 {
     let tag = at(in words, p);
     key.push(tag);
-    push_name(in words, in text, p +% 1, inout key);
-    key.push(at(in words, p +% 3));
-    key.push(at(in words, p +% 4));
-    let count = at(in words, p +% 5);
+    push_name(in words, in text, p +% LOCAL_NODE_NAME, inout key);
+    key.push(at(in words, p +% LOCAL_NODE_SIZE));
+    key.push(at(in words, p +% LOCAL_NODE_FLAG));
+    let count = at(in words, p +% LOCAL_NODE_COUNT);
     key.push(count);
-    let mut q = p +% NODE_HEAD_WORDS;
-    if tag == TAG_PTR || tag == TAG_ARRAY {
+    let mut q = p +% LOCAL_NODE_WORDS;
+    if tag == LOCAL_TAG_PTR || tag == LOCAL_TAG_ARRAY {
         return node_key(in words, in text, q, inout key);
     }
-    if tag == TAG_ENUM {
+    if tag == LOCAL_TAG_ENUM {
         for i in 0..count {
             push_name(in words, in text, q, inout key);
-            key.push(at(in words, q +% 2));
-            q = q +% ENUM_ITEM_WORDS;
+            key.push(at(in words, q +% LOCAL_ENUM_VALUE));
+            q = q +% LOCAL_ENUM_WORDS;
         }
         return q;
     }
-    if tag == TAG_STRUCT {
+    if tag == LOCAL_TAG_STRUCT {
         for i in 0..count {
             push_name(in words, in text, q, inout key);
-            for k in 2..MEMBER_HEAD_WORDS {
+            for k in LOCAL_MEMBER_OFFSET..LOCAL_MEMBER_WORDS {
                 key.push(at(in words, q +% k));
             }
-            q = node_key(in words, in text, q +% MEMBER_HEAD_WORDS, inout key);
+            q = node_key(in words, in text, q +% LOCAL_MEMBER_WORDS, inout key);
         }
     }
     q
@@ -459,7 +469,7 @@ fn node_key(
 
 fn name_at(in words: ChunkSeq[u64], in text: ChunkSeq[u8], p: u64) -> ChunkSeq[u8] {
     let start = at(in words, p);
-    let len = at(in words, p +% 1);
+    let len = at(in words, p +% LOCAL_NAME_LEN);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..len {
         r#out.push(text.try_get(start +% k).unwrap_or(0));
@@ -512,35 +522,35 @@ impl LocalIds {
             }
         }
         let tag = at(in words, p);
-        let size = at(in words, p +% 3);
-        let flag = at(in words, p +% 4);
-        let count = at(in words, p +% 5);
-        let body = p +% NODE_HEAD_WORDS;
+        let size = at(in words, p +% LOCAL_NODE_SIZE);
+        let flag = at(in words, p +% LOCAL_NODE_FLAG);
+        let count = at(in words, p +% LOCAL_NODE_COUNT);
+        let body = p +% LOCAL_NODE_WORDS;
         let mut id: u64 = 0;
-        if tag == TAG_INT {
-            let name = name_at(in words, in text, p +% 1);
+        if tag == LOCAL_TAG_INT {
+            let name = name_at(in words, in text, p +% LOCAL_NODE_NAME);
             let off = b.str_bytes(in name.as_slice());
             let bytes = encode_int(off, size, flag != 0);
             id = b.append(in bytes);
-        } else if tag == TAG_PTR {
+        } else if tag == LOCAL_TAG_PTR {
             let to = self.local(inout b, in words, in text, body);
             id = b.ptr(to);
-        } else if tag == TAG_ARRAY {
+        } else if tag == LOCAL_TAG_ARRAY {
             let elem = self.local(inout b, in words, in text, body);
             let index = self.index(inout b);
             id = b.array(elem, index, count);
-        } else if tag == TAG_STRUCT {
+        } else if tag == LOCAL_TAG_STRUCT {
             id = self.aggregate(inout b, in words, in text, p);
-        } else if tag == TAG_ENUM {
+        } else if tag == LOCAL_TAG_ENUM {
             let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
             for i in 0..count {
-                let q = body +% i *% ENUM_ITEM_WORDS;
+                let q = body +% i *% LOCAL_ENUM_WORDS;
                 let value_name = name_at(in words, in text, q);
                 names.push(b.str_bytes(in value_name.as_slice()));
-                values.push(at(in words, q +% 2));
+                values.push(at(in words, q +% LOCAL_ENUM_VALUE));
             }
-            let name = name_at(in words, in text, p +% 1);
+            let name = name_at(in words, in text, p +% LOCAL_NODE_NAME);
             let off = b.str_bytes(in name.as_slice());
             id = b.enumeration(off, size, in names, in values);
         }
@@ -559,22 +569,22 @@ impl LocalIds {
         in text: ChunkSeq[u8],
         p: u64,
     ) -> u64 {
-        let size = at(in words, p +% 3);
-        let is_union = at(in words, p +% 4) != 0;
-        let count = at(in words, p +% 5);
+        let size = at(in words, p +% LOCAL_NODE_SIZE);
+        let is_union = at(in words, p +% LOCAL_NODE_FLAG) != 0;
+        let count = at(in words, p +% LOCAL_NODE_COUNT);
         // the member types first, then the member names, then the name
         let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut members: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut q = p +% NODE_HEAD_WORDS;
+        let mut q = p +% LOCAL_NODE_WORDS;
         let mut bitfields = false;
         for i in 0..count {
             members.push(q);
-            if at(in words, q +% 3) != 0 {
+            if at(in words, q +% LOCAL_MEMBER_BITFIELD) != 0 {
                 bitfields = true;
             }
-            types.push(self.local(inout b, in words, in text, q +% MEMBER_HEAD_WORDS));
+            types.push(self.local(inout b, in words, in text, q +% LOCAL_MEMBER_WORDS));
             let mut skip: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            q = node_key(in words, in text, q +% MEMBER_HEAD_WORDS, inout skip);
+            q = node_key(in words, in text, q +% LOCAL_MEMBER_WORDS, inout skip);
         }
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -583,18 +593,18 @@ impl LocalIds {
             let m = at(in members, i);
             let member_name = name_at(in words, in text, m);
             names.push(b.str_bytes(in member_name.as_slice()));
-            if at(in words, m +% 3) != 0 {
-                offsets.push(at(in words, m +% 4));
-                widths.push(at(in words, m +% 5));
+            if at(in words, m +% LOCAL_MEMBER_BITFIELD) != 0 {
+                offsets.push(at(in words, m +% LOCAL_MEMBER_BIT_OFFSET));
+                widths.push(at(in words, m +% LOCAL_MEMBER_BIT_WIDTH));
             } else {
-                offsets.push(at(in words, m +% 2) *% BYTE_BITS);
+                offsets.push(at(in words, m +% LOCAL_MEMBER_OFFSET) *% BYTE_BITS);
                 widths.push(0);
             }
         }
         if !bitfields {
             widths = ChunkSeq::new[u64]();
         }
-        let name = name_at(in words, in text, p +% 1);
+        let name = name_at(in words, in text, p +% LOCAL_NODE_NAME);
         let off = b.str_bytes(in name.as_slice());
         b.aggregate(off, is_union, bitfields, size, in names, in types, in offsets, in widths)
     }
