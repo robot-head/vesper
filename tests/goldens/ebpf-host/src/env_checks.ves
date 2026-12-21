@@ -17,7 +17,7 @@ use @vesper/ebpf-host::env::{
     tail_call_error_display,
     task_named,
 };
-use @vesper/ebpf-host::program::{Program, map_def, prog_array_def, ringbuf_def};
+use @vesper/ebpf-host::program::{Program, map_def, map_error, prog_array_def, ringbuf_def};
 use @vesper/ebpf-host::ring::{RingBufReader, ringbuf_reader};
 use @vesper/ebpf::insn::{AluOp, JmpOp, Operand, Size};
 use @vesper/ebpf::program::{MapKind, ProgramType};
@@ -120,6 +120,9 @@ fn state_program() -> Program eff [Fail[AsmError]] {
     a.exit();
     a.finish("state", ProgramType::Xdp)
 }
+
+// A map field one past what 32 bits hold, which truncates to 8.
+const OVERSIZED: u64 = 4294967304;
 
 fn marker(map: Str, ptype: ProgramType) -> Program eff [Fail[AsmError]] {
     let mut a = asm_new();
@@ -437,6 +440,32 @@ fn ring_checks(in env: Env) -> bool {
     }
 }
 
+// With the marker at index 0: installing at index 1 and replacing index 0 keeps one copy of the
+// target each, and removing index 1 keeps one.
+fn pools_hold_installed_targets(inout env: Env, in marker_p: Program) -> bool {
+    let one = marker_p.base.insns.len();
+    let mut ok = env.tail_call_slots() == one;
+    ok = accepted(env.install_tail_call(3, 1, in marker_p)) && ok;
+    ok = accepted(env.install_tail_call(3, 0, in marker_p)) && ok;
+    ok = env.tail_call_slots() == one +% one && ok;
+    ok = env.remove_tail_call(3, 1) && ok;
+    env.tail_call_slots() == one && ok
+}
+
+fn accepted(r: Result[Unit, TailCallError]) -> bool {
+    match r {
+        Result::Ok(u) => true,
+        Result::Err(e) => false,
+    }
+}
+
+// Fields past 32 bits are refused rather than truncated.
+fn oversized_maps_refused() -> bool {
+    let value = map_def("big", MapKind::ArrayMap, 4, OVERSIZED, 1);
+    let entries = map_def("big", MapKind::ArrayMap, 4, 8, OVERSIZED);
+    !map_error(in value).is_empty() && !map_error(in entries).is_empty()
+}
+
 fn state_checks() -> bool eff [Fail[AsmError]] {
     let p = state_program();
     let mut env = env_new(in p, PT_REGS_SIZE);
@@ -455,14 +484,17 @@ fn state_checks() -> bool eff [Fail[AsmError]] {
     ok = installed("e.tail.type", env.install_tail_call(3, 1, in wrong)) && ok;
     let other = marker("other", ProgramType::Xdp);
     ok = installed("e.tail.map", env.install_tail_call(3, 1, in other)) && ok;
+    ok = pools_hold_installed_targets(inout env, in marker_p) && ok;
     let mut copy = env_clone(in env);
     ok = ran("e.state.tail", env.run_xdp(in p, in packet.as_slice())) && ok;
     let first = env.remove_tail_call(3, 0);
     let second = env.remove_tail_call(3, 0);
     ok = first && !second && ok;
+    ok = env.tail_call_slots() == 0 && ok;
     ok = ran("e.state.removed", env.run_xdp(in p, in packet.as_slice())) && ok;
     ok = ran("e.clone", copy.run_xdp(in p, in packet.as_slice())) && ok;
     ok = number_is("e.prandom", env.prandom_state) && ok;
+    ok = oversized_maps_refused() && ok;
     ok = map_checks(in env) && ok;
     ring_checks(in env) && ok
 }

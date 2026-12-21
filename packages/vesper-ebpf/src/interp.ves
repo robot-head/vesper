@@ -63,6 +63,66 @@ enum Errno: u64 {
     Inval = 22,
 }
 
+// The kind of fault `run_program` reports.
+pub const FAULT_UNINIT_REGISTER: u64 = 1;
+pub const FAULT_INVALID_ACCESS: u64 = 2;
+pub const FAULT_UNINIT_STACK_READ: u64 = 3;
+pub const FAULT_BAD_HELPER_ARG: u64 = 4;
+pub const FAULT_UNSUPPORTED_INSN: u64 = 5;
+pub const FAULT_REFERENCE_LEAK: u64 = 6;
+pub const FAULT_INSN_BUDGET: u64 = 7;
+pub const FAULT_CALL_DEPTH: u64 = 8;
+pub const FAULT_PC_OUT_OF_RANGE: u64 = 9;
+
+// What an invalid access did.
+pub const ACCESS_SCALAR_DEREFERENCE: u64 = 1;
+pub const ACCESS_DEAD_MEMORY: u64 = 2;
+pub const ACCESS_OUTSIDE_REGION: u64 = 3;
+pub const ACCESS_BEFORE_PACKET_DATA: u64 = 4;
+pub const ACCESS_SOCKET_FIELDS: u64 = 5;
+pub const ACCESS_CTX_READ: u64 = 6;
+pub const ACCESS_CTX_WRITE: u64 = 7;
+pub const ACCESS_PARTIAL_POINTER_STORE: u64 = 8;
+pub const ACCESS_ATOMIC_TARGET: u64 = 9;
+
+// What was wrong with a helper or kfunc argument.
+pub const BAD_MAP_INDEX: u64 = 1;
+pub const BAD_LOOP_CALLBACK: u64 = 2;
+pub const BAD_TAIL_CALL_MAP: u64 = 3;
+pub const BAD_TAIL_CALL_FRAME: u64 = 4;
+pub const BAD_HELPER_PROGRAM_TYPE: u64 = 5;
+pub const BAD_KFUNC_ARGUMENT: u64 = 6;
+pub const BAD_NOT_A_MAP: u64 = 7;
+pub const BAD_RINGBUF_MAP: u64 = 8;
+pub const BAD_NO_PACKET: u64 = 9;
+pub const BAD_NOT_A_RINGBUF: u64 = 10;
+pub const BAD_NOT_A_RECORD: u64 = 11;
+pub const BAD_RECORD_NOT_HELD: u64 = 12;
+pub const BAD_RECORD_OFFSET: u64 = 13;
+pub const BAD_OUTPUT_NOT_A_RINGBUF: u64 = 14;
+pub const BAD_NOT_A_SOCKET: u64 = 15;
+pub const BAD_SOCKET_NOT_HELD: u64 = 16;
+pub const BAD_COMM_SIZE: u64 = 17;
+pub const BAD_COMM_BUFFER: u64 = 18;
+pub const BAD_UNSUPPORTED_HELPER: u64 = 19;
+
+// Why `run_program` refuses an input.
+pub const INPUT_TRACE_RECORD_TOO_LONG: u64 = 1;
+pub const INPUT_PT_REGS_SIZE: u64 = 2;
+pub const INPUT_PACKET_TOO_LONG: u64 = 3;
+
+// The kfuncs the interpreter runs, and how many there are.
+pub const KFUNC_PREEMPT_DISABLE: u64 = 0;
+pub const KFUNC_PREEMPT_ENABLE: u64 = 1;
+pub const KFUNC_RCU_READ_LOCK: u64 = 2;
+pub const KFUNC_RCU_READ_UNLOCK: u64 = 3;
+pub const KFUNC_IRQ_SAVE: u64 = 4;
+pub const KFUNC_IRQ_RESTORE: u64 = 5;
+pub const KFUNC_ITER_NUM_NEW: u64 = 6;
+pub const KFUNC_ITER_NUM_NEXT: u64 = 7;
+pub const KFUNC_ITER_NUM_DESTROY: u64 = 8;
+pub const KFUNC_COUNT: u64 = 9;
+
 // Limits: registers r0..r10, the stack of one frame, call frames,
 // `MAX_TAIL_CALL_CNT` and `BPF_MAX_LOOPS` (1 << 23).
 const MAX_BPF_REG: u64 = 11;
@@ -351,13 +411,13 @@ fn raise(code: u64, pc: u64, d: u64, a: u64, b: u64, c: u64) -> Never eff [Fail[
     Fail::raise(IErr { code, pc, d, a, b, c })
 }
 
-// InvalidAccess (code 2) and BadHelperArg (code 4) with detail `d`.
+// An invalid access and a bad helper argument, with detail `d`.
 fn access(pc: u64, d: u64, a: u64, b: u64, c: u64) -> Never eff [Fail[IErr]] {
-    raise(2, pc, d, a, b, c)
+    raise(FAULT_INVALID_ACCESS, pc, d, a, b, c)
 }
 
 fn bad(pc: u64, d: u64) -> Never eff [Fail[IErr]] {
-    raise(4, pc, d, 0, 0, 0)
+    raise(FAULT_BAD_HELPER_ARG, pc, d, 0, 0, 0)
 }
 
 fn scalar(v: u64) -> Val {
@@ -413,7 +473,7 @@ fn ptype_of(t: u64) -> ProgramType {
 
 fn get(in i: I, pc: u64, r: u64) -> Val eff [Fail[IErr]] {
     if !gb(in i.ri.as_slice(), r) {
-        raise(1, pc, 0, r, 0, 0);
+        raise(FAULT_UNINIT_REGISTER, pc, 0, r, 0, 0);
     }
     Val { v: gw(in i.rv.as_slice(), r), p: gw(in i.rp.as_slice(), r) }
 }
@@ -570,22 +630,22 @@ fn set_spill(inout i.{ptrans, spill, np, pbytes}: I, idx: u64, p: u64) {
 fn resolve(in i: I, pc: u64, x: Val, off: u64, n: u64) -> u64 eff [Fail[IErr]] {
     let p = x.p;
     if p == none() {
-        access(pc, 1, x.v, 0, 0);
+        access(pc, ACCESS_SCALAR_DEREFERENCE, x.v, 0, 0);
     }
     if rt(in i, p, 4) == 0 {
-        access(pc, 2, 0, 0, 0);
+        access(pc, ACCESS_DEAD_MEMORY, 0, 0, 0);
     }
     let at = sub(add(x.v, off), rt(in i, p, 1));
     let len = rt(in i, p, 3);
     if at > len || n > sub(len, at) {
-        access(pc, 3, at, n, len);
+        access(pc, ACCESS_OUTSIDE_REGION, at, n, len);
     }
     let kind = rt(in i, p, 0);
     if kind == Region::Packet && at < i.data_off {
-        access(pc, 4, 0, 0, 0);
+        access(pc, ACCESS_BEFORE_PACKET_DATA, 0, 0, 0);
     }
     if kind == Region::Socket {
-        access(pc, 5, 0, 0, 0);
+        access(pc, ACCESS_SOCKET_FIELDS, 0, 0, 0);
     }
     at
 }
@@ -595,7 +655,7 @@ fn read_mem(in i: I, pc: u64, x: Val, n: u64) -> ChunkSeq[u8] eff [Fail[IErr]] {
     let m = add(rt(in i, x.p, 2), at);
     for k in 0..n {
         if !is_init(in i, add(m, k)) {
-            raise(3, pc, 0, at, 0, 0);
+            raise(FAULT_UNINIT_STACK_READ, pc, 0, at, 0, 0);
         }
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
@@ -625,7 +685,7 @@ fn ctx_read(in i: I, pc: u64, at: u64, n: u64) -> Val eff [Fail[IErr]] {
         if at == XdpMd::RxQueueIndex {
             return scalar(0);
         }
-        access(pc, 6, at, n, 0);
+        access(pc, ACCESS_CTX_READ, at, n, 0);
     }
     if t == PType::SchedCls {
         if at == SkBuff::Data && n == 4 {
@@ -637,10 +697,10 @@ fn ctx_read(in i: I, pc: u64, at: u64, n: u64) -> Val eff [Fail[IErr]] {
         if at < SkBuff::Data {
             return Val { v: 0, p: plain() };
         }
-        access(pc, 6, at, n, 0);
+        access(pc, ACCESS_CTX_READ, at, n, 0);
     }
     if t == PType::Tracepoint && at < TRACE_COMMON_BYTES {
-        access(pc, 6, at, n, 0);
+        access(pc, ACCESS_CTX_READ, at, n, 0);
     }
     Val { v: 0, p: plain() }
 }
@@ -663,7 +723,7 @@ fn store(inout i: I, pc: u64, x: Val, off: u64, n: u64, v: Val) eff [Fail[IErr]]
     if rt(in i, p, 0) == Region::Ctx {
         let writable = i.ptype == PType::SchedCls && n == 4 && skb_writable(at) && v.p == none();
         if !writable {
-            access(pc, 7, at, n, 0);
+            access(pc, ACCESS_CTX_WRITE, at, n, 0);
         }
     }
     let m = add(rt(in i, p, 2), at);
@@ -676,7 +736,7 @@ fn store(inout i: I, pc: u64, x: Val, off: u64, n: u64, v: Val) eff [Fail[IErr]]
             set_spill(inout i, idx, v.p);
         }
     } else if v.p != none() {
-        access(pc, 8, 0, 0, 0);
+        access(pc, ACCESS_PARTIAL_POINTER_STORE, 0, 0, 0);
     }
 }
 
@@ -709,7 +769,7 @@ fn map_of(in i: I, pc: u64, x: Val) -> u64 eff [Fail[IErr]] {
             return m;
         }
     }
-    bad(pc, 7)
+    bad(pc, BAD_NOT_A_MAP)
 }
 
 fn khash(m: u64, in key: ChunkSeq[u8]) -> u64 {
@@ -923,7 +983,7 @@ fn commit(inout i: I, m: u64, hdr: u64, discard: bool) {
 
 fn karg(in i: I, pc: u64, a: u64) -> Val eff [Fail[IErr]] {
     if !gb(in i.ri.as_slice(), add(a, 1)) {
-        raise(1, pc, 0, add(a, 1), 0, 0);
+        raise(FAULT_UNINIT_REGISTER, pc, 0, add(a, 1), 0, 0);
     }
     peek(in i, add(a, 1))
 }
@@ -932,7 +992,7 @@ fn kslot(in i: I, pc: u64, code: u64) -> u64 eff [Fail[IErr]] {
     let p = karg(in i, pc, 0);
     let at = resolve(in i, pc, p, 0, 8);
     if rt(in i, p.p, 0) != Region::Stack {
-        raise(4, pc, 6, code, 0, 0);
+        raise(FAULT_BAD_HELPER_ARG, pc, BAD_KFUNC_ARGUMENT, code, 0, 0);
     }
     at
 }
@@ -957,17 +1017,17 @@ fn s32(v: u64) -> i64 {
 // `call_kfunc`: the value of r0, or NONE in `p` and `v` when r0 is unset.
 fn call_kfunc(inout i: I, pc: u64, code: u64) -> Val eff [Fail[IErr]] {
     let unset = Val { v: none(), p: plain() };
-    if code == 4 {
+    if code == KFUNC_IRQ_SAVE {
         let at = kslot(in i, pc, code);
         let r = karg(in i, pc, 0).p;
         kwrite(inout i, r, at, IRQ_FLAGS);
         return unset;
     }
-    if code == 5 {
+    if code == KFUNC_IRQ_RESTORE {
         kslot(in i, pc, code);
         return unset;
     }
-    if code == 6 {
+    if code == KFUNC_ITER_NUM_NEW {
         let at = kslot(in i, pc, code);
         let r = karg(in i, pc, 0).p;
         let start = s32(karg(in i, pc, 1).v);
@@ -986,7 +1046,7 @@ fn call_kfunc(inout i: I, pc: u64, code: u64) -> Val eff [Fail[IErr]] {
         kwrite(inout i, r, at, kst);
         return scalar(ret & low32());
     }
-    if code == 7 {
+    if code == KFUNC_ITER_NUM_NEXT {
         let at = kslot(in i, pc, code);
         let r = karg(in i, pc, 0).p;
         let w = read_n(in i, add(rt(in i, r, 2), at), 8);
@@ -999,7 +1059,7 @@ fn call_kfunc(inout i: I, pc: u64, code: u64) -> Val eff [Fail[IErr]] {
         kwrite(inout i, r, at, pack(add(wrapping_u64(cur), 1), wrapping_u64(end)));
         return Val { v: add(rt(in i, r, 1), at), p: r };
     }
-    if code == 8 {
+    if code == KFUNC_ITER_NUM_DESTROY {
         let at = kslot(in i, pc, code);
         let r = karg(in i, pc, 0).p;
         kwrite(inout i, r, at, 0);
@@ -1020,7 +1080,7 @@ fn map_elem(inout i: I, pc: u64, id: u64, a0: Val, a1: Val, a2: Val, a3: Val) ->
     let m = map_of(in i, pc, a0);
     let t = mword(in i, m, 0);
     if t == MapType::Ringbuf {
-        bad(pc, 8);
+        bad(pc, BAD_RINGBUF_MAP);
     }
     let ks = mword(in i, m, 1);
     let key = read_mem(in i, pc, a1, ks);
@@ -1127,7 +1187,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
     if id == Helper::XdpAdjustHead {
         let delta = sext_const(a1.v & low32(), 32);
         if i.pkt == none() {
-            bad(pc, 9);
+            bad(pc, BAD_NO_PACKET);
         }
         let len = rt(in i, i.pkt, 3);
         let nw = add(i.data_off, delta);
@@ -1141,7 +1201,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         let m = map_of(in i, pc, a0);
         let size = a1.v;
         if mword(in i, m, 0) != MapType::Ringbuf {
-            bad(pc, 10);
+            bad(pc, BAD_NOT_A_RINGBUF);
         }
         let res = reserve(inout i, m, size);
         if res.v == none() {
@@ -1157,7 +1217,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
     if id == Helper::RingbufSubmit || id == Helper::RingbufDiscard {
         let r = a0.p;
         if r == none() {
-            bad(pc, 11);
+            bad(pc, BAD_NOT_A_RECORD);
         }
         let mut held = false;
         for k in 0..i.held.len() {
@@ -1166,14 +1226,14 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
             }
         }
         if !held {
-            bad(pc, 12);
+            bad(pc, BAD_RECORD_NOT_HELD);
         }
         if a0.v != rt(in i, r, 1) {
-            bad(pc, 13);
+            bad(pc, BAD_RECORD_OFFSET);
         }
         take_held(inout i, r);
         if rt(in i, r, 0) != Region::Ring {
-            bad(pc, 11);
+            bad(pc, BAD_NOT_A_RECORD);
         }
         let m = rt(in i, r, 5);
         let off = rt(in i, r, 2);
@@ -1191,7 +1251,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         let size = a2.v;
         let bytes = read_mem(in i, pc, a1, size);
         if mword(in i, m, 0) != MapType::Ringbuf {
-            bad(pc, 14);
+            bad(pc, BAD_OUTPUT_NOT_A_RINGBUF);
         }
         let res = reserve(inout i, m, size);
         if res.v == none() {
@@ -1233,10 +1293,10 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
     if id == Helper::SkRelease {
         let r = a0.p;
         if r == none() {
-            bad(pc, 15);
+            bad(pc, BAD_NOT_A_SOCKET);
         }
         if !take_held(inout i, r) {
-            bad(pc, 16);
+            bad(pc, BAD_SOCKET_NOT_HELD);
         }
         set_rt(inout i, r, 4, 0);
         return scalar(0);
@@ -1250,7 +1310,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
     if id == Helper::GetCurrentComm {
         let size = a1.v;
         if size == 0 {
-            bad(pc, 17);
+            bad(pc, BAD_COMM_SIZE);
         }
         let at = resolve(in i, pc, a0, 0, size);
         let lo = gw(in i.cfg.as_slice(), 8);
@@ -1269,7 +1329,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         let r = a0.p;
         let kind = rt(in i, r, 0);
         if !(kind == Region::Stack || kind == Region::MapValue || kind == Region::Ring) {
-            bad(pc, 18);
+            bad(pc, BAD_COMM_BUFFER);
         }
         let m = add(rt(in i, r, 2), at);
         for k in 0..size {
@@ -1284,7 +1344,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
         }
         return scalar(0);
     }
-    bad(pc, 19)
+    bad(pc, BAD_UNSUPPORTED_HELPER)
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,7 +1419,7 @@ fn kfunc_code(in i: I, pc: u64) -> u64 {
             return gw(in i.kf.as_slice(), add(mul(k, 2), 1));
         }
     }
-    9
+    KFUNC_COUNT
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,10 +1479,10 @@ fn exec(
     loop {
         i.count = add(i.count, 1);
         if i.count > i.budget {
-            raise(7, 0, 0, 0, 0, 0);
+            raise(FAULT_INSN_BUDGET, 0, 0, 0, 0, 0);
         }
         if !gb(in i.start.as_slice(), pc) {
-            raise(9, pc, 0, 0, 0, 0);
+            raise(FAULT_PC_OUT_OF_RANGE, pc, 0, 0, 0, 0);
         }
         let ins = match i.insns.try_get(pc) {
             Option::Some(x) => x,
@@ -1502,14 +1562,14 @@ fn exec(
                     Imm64::MapFd(m) => {
                         let mi = imm_bits(m);
                         if mi >= i.cmaps.len() {
-                            raise(4, pc, 1, mi, 0, 0);
+                            raise(FAULT_BAD_HELPER_ARG, pc, BAD_MAP_INDEX, mi, 0, 0);
                         }
                         let mv = gw(in i.cmaps.as_slice(), mi);
                         set(inout i, reg(dst), scalar(map_tag() | mv));
                     },
                     Imm64::Pseudo { src, imm_lo, imm_hi } => {
                         if src != 4 {
-                            raise(5, pc, 0, 0, 0, 0);
+                            raise(FAULT_UNSUPPORTED_INSN, pc, 0, 0, 0, 0);
                         }
                         set(
                             inout i,
@@ -1531,7 +1591,7 @@ fn exec(
                     let m = add(rt(in i, p.p, 2), at);
                     for k in 0..n {
                         if !is_init(in i, add(m, k)) {
-                            raise(3, pc, 0, sub(at, STACK_BYTES), 0, 0);
+                            raise(FAULT_UNINIT_STACK_READ, pc, 0, sub(at, STACK_BYTES), 0, 0);
                         }
                     }
                     let mut prov = none();
@@ -1564,12 +1624,12 @@ fn exec(
                 let at = resolve(in i, pc, p, off16(off), n);
                 let kind = rt(in i, p.p, 0);
                 if kind == Region::Ctx || kind == Region::Packet {
-                    access(pc, 9, 0, 0, 0);
+                    access(pc, ACCESS_ATOMIC_TARGET, 0, 0, 0);
                 }
                 let m = add(rt(in i, p.p, 2), at);
                 for k in 0..n {
                     if !is_init(in i, add(m, k)) {
-                        raise(3, pc, 0, at, 0, 0);
+                        raise(FAULT_UNINIT_STACK_READ, pc, 0, at, 0, 0);
                     }
                 }
                 let old = read_n(in i, m, n);
@@ -1625,7 +1685,7 @@ fn exec(
                 match target {
                     CallTarget::Local(off) => {
                         if add(nframes(in i), 1) >= MAX_CALL_FRAMES {
-                            raise(8, pc, 0, 0, 0, 0);
+                            raise(FAULT_CALL_DEPTH, pc, 0, 0, 0, 0);
                         }
                         push_frame(inout i, next, false, 0, 0, scalar(0));
                         let st = new_stack(inout i);
@@ -1642,7 +1702,7 @@ fn exec(
                             let cb = get(in i, pc, 2);
                             let arg = get(in i, pc, 3);
                             if cb.p != none() || (cb.v & high32()) != func_tag() {
-                                bad(pc, 2);
+                                bad(pc, BAD_LOOP_CALLBACK);
                             }
                             if n > BPF_MAX_LOOPS {
                                 set(inout i, 0, scalar(neg(Errno::TooBig)));
@@ -1652,7 +1712,7 @@ fn exec(
                                 uninit(inout i, 1, 5);
                             } else {
                                 if add(nframes(in i), 1) >= MAX_CALL_FRAMES {
-                                    raise(8, pc, 0, 0, 0, 0);
+                                    raise(FAULT_CALL_DEPTH, pc, 0, 0, 0, 0);
                                 }
                                 let entry = cb.v & low32();
                                 push_frame(inout i, next, true, entry, n, arg);
@@ -1669,7 +1729,7 @@ fn exec(
                             let m = map_of(in i, pc, get(in i, pc, 2));
                             let index = get(in i, pc, 3).v & low32();
                             if mword(in i, m, 0) != MapType::ProgArray {
-                                bad(pc, 3);
+                                bad(pc, BAD_TAIL_CALL_MAP);
                             }
                             uninit(inout i, 0, 5);
                             let t = find_tail(in tails, m, index);
@@ -1679,10 +1739,10 @@ fn exec(
                                 i.tail_calls = add(i.tail_calls, 1);
                                 if t != none() {
                                     if nframes(in i) != 0 {
-                                        bad(pc, 4);
+                                        bad(pc, BAD_TAIL_CALL_FRAME);
                                     }
                                     if !i.held.is_empty() {
-                                        raise(6, pc, 0, i.held.len(), 0, 0);
+                                        raise(FAULT_REFERENCE_LEAK, pc, 0, i.held.len(), 0, 0);
                                     }
                                     let fp = peek(in i, 10);
                                     kill(inout i, fp);
@@ -1699,7 +1759,14 @@ fn exec(
                             }
                         } else {
                             if !allowed(ptype_of(i.cptype), id) {
-                                raise(4, pc, 5, hid, i.cptype, 0);
+                                raise(
+                                    FAULT_BAD_HELPER_ARG,
+                                    pc,
+                                    BAD_HELPER_PROGRAM_TYPE,
+                                    hid,
+                                    i.cptype,
+                                    0,
+                                );
                             }
                             let r = call_helper(inout i, pc, hid);
                             set(inout i, 0, r);
@@ -1708,8 +1775,8 @@ fn exec(
                     },
                     CallTarget::Kfunc(k) => {
                         let code = kfunc_code(in i, pc);
-                        if code >= 9 {
-                            raise(5, pc, 0, 0, 0, 0);
+                        if code >= KFUNC_COUNT {
+                            raise(FAULT_UNSUPPORTED_INSN, pc, 0, 0, 0, 0);
                         }
                         let r0 = call_kfunc(inout i, pc, code);
                         uninit(inout i, 0, 5);
@@ -1720,13 +1787,13 @@ fn exec(
                 }
             },
             Insn::LdLegacy { size, indirect, src, imm } => {
-                raise(5, pc, 0, 0, 0, 0);
+                raise(FAULT_UNSUPPORTED_INSN, pc, 0, 0, 0, 0);
             },
             Insn::Exit => {
                 let r0 = get(in i, pc, 0);
                 if nframes(in i) == 0 {
                     if !i.held.is_empty() {
-                        raise(6, pc, 0, i.held.len(), 0, 0);
+                        raise(FAULT_REFERENCE_LEAK, pc, 0, i.held.len(), 0, 0);
                     }
                     return r0.v;
                 }
@@ -2216,16 +2283,16 @@ pub fn run_program(
     let mut bad: u64 = 0;
     let mut blen: u64 = 0;
     if input == 1 && pkt.len() > low32() {
-        bad = 3;
+        bad = INPUT_PACKET_TOO_LONG;
         blen = pkt.len();
     }
     if input == 2 && ctxb.len() > PERF_MAX_TRACE_SIZE {
-        bad = 1;
+        bad = INPUT_TRACE_RECORD_TOO_LONG;
         blen = ctxb.len();
     }
     let pt = sw(in cfg, 10);
     if input == 3 && (pt == 0 || ctxb.len() != pt) {
-        bad = 2;
+        bad = INPUT_PT_REGS_SIZE;
         blen = ctxb.len();
     }
     if derr != none() {
