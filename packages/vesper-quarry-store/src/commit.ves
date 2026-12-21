@@ -37,13 +37,7 @@ use @vesper/quarry-tree::secondary::{apply, row_prefixes};
 use @vesper/quarry-tree::tree::{Visitor, insert, remove, visit};
 use @vesper/quarry-txn::{Cell, Ent, FLAG_PUT, OK, TAG_BYTES, TAG_NULL, TAG_TEXT, TAG_U64, Txns};
 use self::core::{Core, FREED_LSN, PAGE_SIZE, core_copy, core_install_group, number_error};
-use self::staging::{
-    FSM_PAGE,
-    META_PAGE,
-    Staging,
-    index_of,
-    staged_count,
-};
+use self::staging::{FSM_PAGE, META_PAGE, Staging, index_of, staged_count};
 use self::store::{
     CHECKPOINT_FILL_DIVISOR,
     Commit,
@@ -54,9 +48,9 @@ use self::store::{
     checkpoint_begin_inner,
     checkpoint_finish_inner,
     checkpoint_step_inner,
+    is_serializable,
     meta_copy,
     poison_on,
-    is_serializable,
     refresh_visible,
     set_contains,
     set_insert,
@@ -129,7 +123,7 @@ impl Visitor for Versions {
 
 // The column type tags of table `t` (the leaf formats' tags, one above the
 // catalog's type codes).
-fn table_tags(in meta: Meta, t: u64) -> ChunkSeq[u8] {
+pub fn table_tags(in meta: Meta, t: u64) -> ChunkSeq[u8] {
     let mut tags = ChunkSeq::new[u8]();
     for c in 0..meta_column_count(in meta, t) {
         tags.push(wrapping_u8(meta_column_type(in meta, t, c) +% TAG_U64));
@@ -146,7 +140,7 @@ fn table_of(in meta: Meta, tid: u64) -> u64 {
     NOT_FOUND
 }
 
-fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+pub fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -159,7 +153,7 @@ fn names_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // The indexes of table `t`, in name order.
-fn table_indexes(in meta: Meta, t: u64) -> ChunkSeq[u64] {
+pub fn table_indexes(in meta: Meta, t: u64) -> ChunkSeq[u64] {
     let name = meta_table_name(in meta, t);
     let order = meta_index_order(in meta);
     let mut mine = ChunkSeq::new[u64]();
@@ -240,10 +234,7 @@ fn apply_writes(
         }
         let entry = write_entry(in txns, in w, rowid, ts, ncols);
         root = insert(inout st, cfg, in tags.as_slice(), root, in entry, 0)?;
-        let mut versions = Versions {
-            ts: ChunkSeq::new[u64](),
-            tomb: ChunkSeq::new[u64](),
-        };
+        let mut versions = Versions { ts: ChunkSeq::new[u64](), tomb: ChunkSeq::new[u64]() };
         let lo = Key { rowid, inv_ts: 0 };
         let hi = Key { rowid, inv_ts: MAX_TS };
         let _ = visit(in st, inout versions, ncols, root, lo, hi)?;
@@ -259,7 +250,7 @@ fn apply_writes(
             if !r.existed {
                 return Result::Err(TreeError {
                     fault: Fault::TreeCorrupt,
-                    what: "collectable version vanished"
+                    what: "collectable version vanished",
                 });
             }
             root = r.root;
@@ -331,7 +322,7 @@ fn group_page(
     in st: Staging,
     id: u64,
     inout now: ChunkSeq[u8],
-    inout before: ChunkSeq[u8]
+    inout before: ChunkSeq[u8],
 ) -> bool {
     let from = index_of(in st.loaded_ids, id);
     let at = index_of(in st.written_ids, id);
@@ -495,11 +486,8 @@ fn install(
 }
 
 // Copies page `id` into the group's loaded pages.
-fn load(
-    inout core: Core,
-    inout st: Staging,
-    id: u64
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn load(inout core: Core, inout st: Staging, id: u64) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
     if id >= st.meta.page_count {
         return Result::Err(number_error(
             StoreErrorKind::Corrupt,
@@ -531,6 +519,45 @@ fn group_failure(err: TreeError) -> StoreError {
     }
 }
 
+// The changes of one commit group. `run` changes the staged pages and returns
+// how many versions it collected; it runs again, on fresh pages, after each
+// missing page is loaded, so it consumes nothing. The inner error is not a
+// page fault and ends the group.
+pub trait GroupBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError];
+}
+
+// The buffered writes of one transaction, installed as versions at `ts`.
+affine struct WriteBody {
+    writes: ChunkSeq[Ent],
+    snapshots: ChunkSeq[u64],
+    ts: u64,
+}
+
+impl GroupBody for WriteBody {
+    fn run(
+        inout self,
+        inout st: Staging,
+        in txns: Txns,
+        cfg: TreeCfg,
+    ) -> Result[Result[u64, StoreError], TreeError] {
+        let collected = apply_writes(
+            inout st,
+            in txns,
+            in self.writes,
+            in self.snapshots,
+            cfg,
+            self.ts,
+        )?;
+        Result::Ok(Result::Ok(collected))
+    }
+}
+
 // What one run of the group body produced.
 affine struct Built {
     fin: Finished,
@@ -541,11 +568,10 @@ affine struct Built {
 
 // Runs the group body against fresh private pages, loading the pages it
 // misses and running it again until it runs through.
-fn build_group(
+fn build_group[B: GroupBody](
     inout s.{core, free, imaged, limits, meta, txns}: Store,
     inout st: Staging,
-    in writes: ChunkSeq[Ent],
-    in snapshots: ChunkSeq[u64],
+    inout body: B,
     txn: u64,
     ts: u64,
 ) -> Result[Built, StoreError] eff [Ffi[QuarryOs]] {
@@ -563,8 +589,9 @@ fn build_group(
         let mut failure = TreeError { fault: Fault::TreeCorrupt, what: "" };
         let mut failed = false;
         let mut collected: u64 = 0;
-        match apply_writes(inout st, in s.txns, in writes, in snapshots, cfg, ts) {
-            Result::Ok(n) => collected = n,
+        match body.run(inout st, in s.txns, cfg) {
+            Result::Ok(Result::Ok(n)) => collected = n,
+            Result::Ok(Result::Err(e)) => return Result::Err(e),
             Result::Err(e) => {
                 failure = e;
                 failed = true;
@@ -603,10 +630,9 @@ fn build_group(
 // Builds, logs and installs one commit group; returns the commit LSN. On
 // `LogFull` it finishes any running checkpoint, switches log regions and
 // retries once.
-fn run_group(
+pub fn run_group[B: GroupBody](
     inout s: Store,
-    in writes: ChunkSeq[Ent],
-    in snapshots: ChunkSeq[u64],
+    inout body: B,
     txn: u64,
     ts: u64,
 ) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
@@ -627,7 +653,7 @@ fn run_group(
             max_pages: s.limits.max_pages,
             max_group_pages: s.limits.max_group_pages,
         };
-        let built = build_group(inout s, inout st, in writes, in snapshots, txn, ts)?;
+        let built = build_group(inout s, inout st, inout body, txn, ts)?;
         let Built { fin, collected, meta, free } = built;
         let lsns = match log_append_group(inout s.core.log, in fin.records) {
             Result::Ok(lsns) => lsns,
@@ -687,10 +713,8 @@ fn writes_of(in txns: Txns, txn: u64) -> ChunkSeq[Ent] {
 // the pool, but the commit is durable (and visible to new snapshots) only
 // after a later flush, a synced commit, or a log write forced by page
 // write-back. A crash before that loses it.
-pub fn store_commit_deferred(
-    inout s: Store,
-    inout txn: Txn
-) -> Result[Commit, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_commit_deferred(inout s: Store, inout txn: Txn) -> Result[Commit, StoreError]
+    eff [Ffi[QuarryOs]] {
     check_usable(in s)?;
     check_store(in s, in txn)?;
     if s.txns.write_count(txn.id) == 0 {
@@ -709,7 +733,8 @@ pub fn store_commit_deferred(
     }
     let mut snapshots = ChunkSeq::new[u64]();
     s.txns.snapshots(inout snapshots);
-    let r = run_group(inout s, in writes, in snapshots, txn.id, ts);
+    let mut body = WriteBody { writes, snapshots, ts };
+    let r = run_group(inout s, inout body, txn.id, ts);
     let lsn = match r {
         Result::Ok(lsn) => lsn,
         Result::Err(e) => {
@@ -729,10 +754,8 @@ pub fn store_commit_deferred(
 }
 
 // Commits and makes the commit durable.
-pub fn store_commit(
-    inout s: Store,
-    inout txn: Txn
-) -> Result[Commit, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_commit(inout s: Store, inout txn: Txn) -> Result[Commit, StoreError]
+    eff [Ffi[QuarryOs]] {
     let mut c = store_commit_deferred(inout s, inout txn)?;
     if !c.durable {
         let _ = store_flush(inout s)?;
