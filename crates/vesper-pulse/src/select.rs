@@ -362,6 +362,12 @@ mod tests {
             "select",
             "io__uring",
             "uring2",
+            "\u{00a0}epoll\u{00a0}",
+            "\u{2003}",
+            "\u{3000}io_uring\u{202f}",
+            "\u{0085}kqueue\u{2028}",
+            "\u{1680}auto\u{205f}",
+            "\u{2000}iocp\u{200a}",
         ];
 
         for input in inputs {

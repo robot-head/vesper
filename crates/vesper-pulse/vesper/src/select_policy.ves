@@ -29,6 +29,28 @@ const BYTE_VT: u8 = 11;
 const BYTE_FF: u8 = 12;
 const BYTE_CR: u8 = 13;
 
+// UTF-8 byte sequences for non-ASCII Unicode `White_Space` code points.
+const UTF8_LEAD_C2: u8 = 194; // U+0085 NEL, U+00A0 NBSP
+const UTF8_NEL_B1: u8 = 133;
+const UTF8_NBSP_B1: u8 = 160;
+const UTF8_LEAD_E1: u8 = 225; // U+1680 OGHAM SPACE MARK
+const UTF8_OGHAM_B1: u8 = 154;
+const UTF8_OGHAM_B2: u8 = 128;
+const UTF8_LEAD_E2: u8 = 226; // U+2000..=U+200A, U+2028..=U+2029, U+202F, U+205F
+const UTF8_E2_80: u8 = 128;
+const UTF8_EN_QUAD_B2: u8 = 128;
+const UTF8_HAIR_SPACE_B2: u8 = 138;
+const UTF8_LINE_SEP_B2: u8 = 168;
+const UTF8_PARA_SEP_B2: u8 = 169;
+const UTF8_NNBSP_B2: u8 = 175;
+const UTF8_E2_81: u8 = 129;
+const UTF8_MMSP_B2: u8 = 159;
+const UTF8_LEAD_E3: u8 = 227; // U+3000 IDEOGRAPHIC SPACE
+const UTF8_IDEO_B1: u8 = 128;
+const UTF8_IDEO_B2: u8 = 128;
+const UTF8_LEN_2: u64 = 2;
+const UTF8_LEN_3: u64 = 3;
+
 /// Per-OS driver preference order, encoded with driver tags (`DRIVER_*`).
 pub copy struct HostOrder {
     pub count: u32,
@@ -43,6 +65,71 @@ copy struct Bounds {
 
 fn is_ascii_whitespace(b: u8) -> bool {
     b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_VT || b == BYTE_FF || b == BYTE_CR
+}
+
+fn is_unicode_ws_2(b0: u8, b1: u8) -> bool {
+    b0 == UTF8_LEAD_C2 && (b1 == UTF8_NEL_B1 || b1 == UTF8_NBSP_B1)
+}
+
+fn is_unicode_ws_3(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 == UTF8_LEAD_E1 {
+        return b1 == UTF8_OGHAM_B1 && b2 == UTF8_OGHAM_B2;
+    }
+    if b0 == UTF8_LEAD_E2 {
+        if b1 == UTF8_E2_80 {
+            return (b2 >= UTF8_EN_QUAD_B2 && b2 <= UTF8_HAIR_SPACE_B2)
+                || b2 == UTF8_LINE_SEP_B2
+                || b2 == UTF8_PARA_SEP_B2
+                || b2 == UTF8_NNBSP_B2;
+        }
+        return b1 == UTF8_E2_81 && b2 == UTF8_MMSP_B2;
+    }
+    b0 == UTF8_LEAD_E3 && b1 == UTF8_IDEO_B1 && b2 == UTF8_IDEO_B2
+}
+
+fn leading_ws_len(in bytes: Slice[u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0;
+    }
+    let b0 = byte_at(in bytes, start);
+    if is_ascii_whitespace(b0) {
+        return 1;
+    }
+    let rem = end -% start;
+    if rem >= UTF8_LEN_2 && is_unicode_ws_2(b0, byte_at(in bytes, start +% 1)) {
+        return UTF8_LEN_2;
+    }
+    if rem >= UTF8_LEN_3
+        && is_unicode_ws_3(b0, byte_at(in bytes, start +% 1), byte_at(in bytes, start +% UTF8_LEN_2))
+    {
+        return UTF8_LEN_3;
+    }
+    0
+}
+
+fn trailing_ws_len(in bytes: Slice[u8], start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    if is_ascii_whitespace(byte_at(in bytes, end -% 1)) {
+        return 1;
+    }
+    let rem = end -% start;
+    if rem >= UTF8_LEN_2
+        && is_unicode_ws_2(byte_at(in bytes, end -% UTF8_LEN_2), byte_at(in bytes, end -% 1))
+    {
+        return UTF8_LEN_2;
+    }
+    if rem >= UTF8_LEN_3
+        && is_unicode_ws_3(
+            byte_at(in bytes, end -% UTF8_LEN_3),
+            byte_at(in bytes, end -% UTF8_LEN_2),
+            byte_at(in bytes, end -% 1),
+        )
+    {
+        return UTF8_LEN_3;
+    }
+    0
 }
 
 fn to_ascii_lower(b: u8) -> u8 {
@@ -60,11 +147,19 @@ fn byte_at(in bytes: Slice[u8], idx: u64) -> u8 {
 fn trimmed_bounds(in bytes: Slice[u8]) -> Bounds {
     let mut start: u64 = 0;
     let mut end: u64 = bytes.len();
-    while start < end && is_ascii_whitespace(byte_at(in bytes, start)) {
-        start = start +% 1;
+    while start < end {
+        let step = leading_ws_len(in bytes, start, end);
+        if step == 0 {
+            break;
+        }
+        start = start +% step;
     }
-    while end > start && is_ascii_whitespace(byte_at(in bytes, end -% 1)) {
-        end = end -% 1;
+    while end > start {
+        let step = trailing_ws_len(in bytes, start, end);
+        if step == 0 {
+            break;
+        }
+        end = end -% step;
     }
     Bounds { start, end }
 }
