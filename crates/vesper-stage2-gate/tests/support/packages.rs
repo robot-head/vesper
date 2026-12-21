@@ -742,6 +742,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
     ),
     (
+        "vesper-bench-causal",
+        "tests/executable/bench-causal builds and replays it",
+    ),
+    (
         "vesper-bench-run",
         "bench_kernel_cli::native_tool_options builds the native measurement driver",
     ),
