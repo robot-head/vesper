@@ -36,6 +36,25 @@ const MEM_ID: u64 = 0;
 const MEM_LEN: u64 = 1;
 const MEM_PATCHES: u64 = 2;
 const PATCH_WIDTH: u64 = 2;
+// A patch is the offset in the buffer, then the bytes.
+const PATCH_DATA: u64 = 1;
+
+// The result tokens of a run: its three fields, the digest of the memory it left and the result
+// words.
+const RESULT_STATUS: u64 = 0;
+const RESULT_VALUE: u64 = 1;
+const RESULT_CONSUMED: u64 = 2;
+const RESULT_RUN_IMAGE: u64 = 3;
+const RESULT_RUN_WORDS: u64 = 4;
+// The result tokens of any other call: the answer (a value, an identifier or a failure status),
+// then the memory digest for a call that takes a buffer.
+const RESULT_ANSWER: u64 = 0;
+const RESULT_IMAGE: u64 = 1;
+
+// The argument that names the instance a call works on, and, for rows that take only one, the
+// module or source bytes.
+const ARG_INSTANCE: u64 = 0;
+const ARG_BYTES: u64 = 0;
 
 // What the earlier rows left behind.
 struct World {
@@ -124,7 +143,7 @@ fn patch_memory(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bo
             let mut at = MEM_PATCHES;
             while at < count {
                 let start = word(in text, in ix, c, at);
-                let data = bytes(in text, in ix, c, at +% 1);
+                let data = bytes(in text, in ix, c, at +% PATCH_DATA);
                 for i in 0..data.len() {
                     match m.try_get_mut(start +% i) {
                         Option::Some(slot) => {
@@ -143,10 +162,10 @@ fn patch_memory(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bo
 
 // Whether a run, the memory it left and the result words are the recorded ones.
 fn run_matches(in text: Slice[u8], in ix: Index, c: Call, run: WasmRun, image: u64) -> bool {
-    run.status == answer(in text, in ix, c, 0)
-        && run.value == answer(in text, in ix, c, 1)
-        && run.consumed == answer(in text, in ix, c, 2)
-        && image == answer(in text, in ix, c, 3)
+    run.status == answer(in text, in ix, c, RESULT_STATUS)
+        && run.value == answer(in text, in ix, c, RESULT_VALUE)
+        && run.consumed == answer(in text, in ix, c, RESULT_CONSUMED)
+        && image == answer(in text, in ix, c, RESULT_RUN_IMAGE)
 }
 
 fn words_match(in text: Slice[u8], in ix: Index, c: Call, k: u64, in got: Slice[u64]) -> bool {
@@ -170,7 +189,6 @@ const CORE_ARGS: u64 = 2;
 const CORE_BUFFER: u64 = 3;
 const CORE_BUDGET: u64 = 4;
 const CORE_RESULTS: u64 = 5;
-const RUN_RESULT_WORDS: u64 = 4;
 
 fn replay_core(in text: Slice[u8], in ix: Index, c: Call, inout w: World, several: bool) -> bool {
     let module = bytes(in text, in ix, c, CORE_BYTES);
@@ -193,7 +211,7 @@ fn replay_core(in text: Slice[u8], in ix: Index, c: Call, inout w: World, severa
                     inout results[0..n]
                 );
                 run_matches(in text, in ix, c, run, digest(in m.as_slice()))
-                    && words_match(in text, in ix, c, RUN_RESULT_WORDS, in results.as_slice())
+                    && words_match(in text, in ix, c, RESULT_RUN_WORDS, in results.as_slice())
             } else {
                 let run = wasm_core(
                     in module.as_slice(),
@@ -209,19 +227,26 @@ fn replay_core(in text: Slice[u8], in ix: Index, c: Call, inout w: World, severa
     }
 }
 
-const INVOKE_INSTANCE: u64 = 0;
+// An invocation names the instance, then (for a member or shared call) the member or store, then
+// the export. The other arguments follow the export.
+const INVOKE_SELECTOR: u64 = 1;
+const PLAIN_EXPORT: u64 = 1;
+const SELECTED_EXPORT: u64 = 2;
+const ARGS_AFTER_EXPORT: u64 = 1;
+const BUFFER_AFTER_EXPORT: u64 = 2;
+const BUDGET_AFTER_EXPORT: u64 = 3;
+const RESULTS_AFTER_EXPORT: u64 = 4;
 
 fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, first: u64) -> bool {
-    // `first` is the position of the export; a member or a store precedes it.
     let export = label(in text, in ix, c, first);
-    let args = words(in text, in ix, c, first +% 1);
-    let id = word(in text, in ix, c, first +% 2);
-    let budget = word(in text, in ix, c, first +% 3);
-    let mut results = words(in text, in ix, c, first +% 4);
+    let args = words(in text, in ix, c, first +% ARGS_AFTER_EXPORT);
+    let id = word(in text, in ix, c, first +% BUFFER_AFTER_EXPORT);
+    let budget = word(in text, in ix, c, first +% BUDGET_AFTER_EXPORT);
+    let mut results = words(in text, in ix, c, first +% RESULTS_AFTER_EXPORT);
     let n = results.len();
-    let instance = word(in text, in ix, c, INVOKE_INSTANCE);
+    let instance = word(in text, in ix, c, ARG_INSTANCE);
     ensure_buffer(inout w, id);
-    let member = word(in text, in ix, c, 1);
+    let member = word(in text, in ix, c, INVOKE_SELECTOR);
     let shared = is_named(in text, c, in "wasm_invoke_shared");
     let membered = is_named(in text, c, in "wasm_invoke_member");
     match w.insts.try_get_mut(instance) {
@@ -245,7 +270,7 @@ fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, firs
                                         in text,
                                         in ix,
                                         c,
-                                        RUN_RESULT_WORDS,
+                                        RESULT_RUN_WORDS,
                                         in results.as_slice()
                                     )
                             },
@@ -266,7 +291,7 @@ fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, firs
                                 in text,
                                 in ix,
                                 c,
-                                RUN_RESULT_WORDS,
+                                RESULT_RUN_WORDS,
                                 in results.as_slice()
                             )
                     } else {
@@ -283,7 +308,7 @@ fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, firs
                                 in text,
                                 in ix,
                                 c,
-                                RUN_RESULT_WORDS,
+                                RESULT_RUN_WORDS,
                                 in results.as_slice()
                             )
                     }
@@ -309,13 +334,13 @@ fn keep_instance(
             let id = insts.len();
             insts.push(sink guest);
             returned(in text, c)
-                && id == answer(in text, in ix, c, 0)
-                && image == answer(in text, in ix, c, 1)
+                && id == answer(in text, in ix, c, RESULT_ANSWER)
+                && image == answer(in text, in ix, c, RESULT_IMAGE)
         },
         Result::Err(e) =>
             !returned(in text, c)
-                && e == answer(in text, in ix, c, 0)
-                && image == answer(in text, in ix, c, 1),
+                && e == answer(in text, in ix, c, RESULT_ANSWER)
+                && image == answer(in text, in ix, c, RESULT_IMAGE),
     }
 }
 
@@ -521,8 +546,8 @@ fn replay_import(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> b
 // Whether a call that answers one word answered as recorded.
 fn value_matches(in text: Slice[u8], in ix: Index, c: Call, found: Result[u64, u64]) -> bool {
     match found {
-        Result::Ok(v) => returned(in text, c) && v == answer(in text, in ix, c, 0),
-        Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, 0),
+        Result::Ok(v) => returned(in text, c) && v == answer(in text, in ix, c, RESULT_ANSWER),
+        Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, RESULT_ANSWER),
     }
 }
 
@@ -621,11 +646,24 @@ fn try_attach_pair(
     }
 }
 
+const GLOBAL_EXPORT: u64 = 1;
+const READ_MEMBER: u64 = 1;
+const MEMBER_EXPORT: u64 = 2;
+
 fn replay_read(in text: Slice[u8], in ix: Index, c: Call, inout w: World, membered: bool) -> bool {
-    let instance = word(in text, in ix, c, 0);
-    let export = label(in text, in ix, c, if membered { 2 } else { 1 });
+    let instance = word(in text, in ix, c, ARG_INSTANCE);
+    let export = label(
+        in text,
+        in ix,
+        c,
+        if membered {
+            MEMBER_EXPORT
+        } else {
+            GLOBAL_EXPORT
+        }
+    );
     let member = if membered {
-        word(in text, in ix, c, 1)
+        word(in text, in ix, c, READ_MEMBER)
     } else {
         0
     };
@@ -649,7 +687,7 @@ fn replay_read(in text: Slice[u8], in ix: Index, c: Call, inout w: World, member
 // Whether sharing the memory or the table of an instance answered as recorded; a new store joins
 // the world.
 fn replay_share(in text: Slice[u8], in ix: Index, c: Call, inout w: World, table: bool) -> bool {
-    let instance = word(in text, in ix, c, 0);
+    let instance = word(in text, in ix, c, ARG_INSTANCE);
     match w.insts.try_get_mut(instance) {
         Option::Some(guest) => {
             let found = try_share(inout guest, table);
@@ -657,9 +695,10 @@ fn replay_share(in text: Slice[u8], in ix: Index, c: Call, inout w: World, table
                 Result::Ok(store) => {
                     let id = w.stores.len();
                     w.stores.push(sink store);
-                    returned(in text, c) && id == answer(in text, in ix, c, 0)
+                    returned(in text, c) && id == answer(in text, in ix, c, RESULT_ANSWER)
                 },
-                Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, 0),
+                Result::Err(e) =>
+                    !returned(in text, c) && e == answer(in text, in ix, c, RESULT_ANSWER),
             }
         },
         Option::None => false,
@@ -679,15 +718,20 @@ fn try_share(inout guest: CoreInstance, table: bool) -> Result[CoreStore, u64] {
     }
 }
 
+// The library name and module of an element installation or a core attachment.
+const ELEMENTS_NAME: u64 = 1;
+const ELEMENTS_BYTES: u64 = 2;
+
 fn replay_install(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool {
-    let instance = word(in text, in ix, c, 0);
-    let library = label(in text, in ix, c, 1);
-    let module = bytes(in text, in ix, c, 2);
+    let instance = word(in text, in ix, c, ARG_INSTANCE);
+    let library = label(in text, in ix, c, ELEMENTS_NAME);
+    let module = bytes(in text, in ix, c, ELEMENTS_BYTES);
     match w.insts.try_get_mut(instance) {
         Option::Some(guest) => {
             match try_install(inout guest, in library.as_str(), in module.as_slice()) {
                 Result::Ok(_) => returned(in text, c),
-                Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, 0),
+                Result::Err(e) =>
+                    !returned(in text, c) && e == answer(in text, in ix, c, RESULT_ANSWER),
             }
         },
         Option::None => false,
@@ -695,9 +739,9 @@ fn replay_install(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> 
 }
 
 fn replay_attach(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool {
-    let instance = word(in text, in ix, c, 0);
-    let library = label(in text, in ix, c, 1);
-    let module = bytes(in text, in ix, c, 2);
+    let instance = word(in text, in ix, c, ARG_INSTANCE);
+    let library = label(in text, in ix, c, ELEMENTS_NAME);
+    let module = bytes(in text, in ix, c, ELEMENTS_BYTES);
     match w.insts.try_get_mut(instance) {
         Option::Some(guest) => value_matches(
             in text,
@@ -727,7 +771,7 @@ fn replay_attach_member(
     inout w: World,
     paired: bool
 ) -> bool {
-    let instance = word(in text, in ix, c, 0);
+    let instance = word(in text, in ix, c, ARG_INSTANCE);
     let provider = word(in text, in ix, c, MEMBER_PROVIDER);
     let library = label(in text, in ix, c, MEMBER_NAME);
     let module = bytes(in text, in ix, c, if paired { PAIR_BYTES } else { MEMBER_BYTES });
@@ -762,7 +806,7 @@ fn replay_attach_member(
                         )
                     };
                     value_matches(in text, in ix, c, found)
-                        && digest(in m.as_slice()) == answer(in text, in ix, c, 1)
+                        && digest(in m.as_slice()) == answer(in text, in ix, c, RESULT_IMAGE)
                 },
                 Option::None => false,
             }
@@ -781,31 +825,31 @@ fn try_core_text(in source: Slice[u8]) -> Result[ChunkSeq[u8], u64] {
 }
 
 fn replay_core_text(in text: Slice[u8], in ix: Index, c: Call) -> bool {
-    let source = bytes(in text, in ix, c, 0);
+    let source = bytes(in text, in ix, c, ARG_BYTES);
     match try_core_text(in source.as_slice()) {
         Result::Ok(module) => {
-            let (a, b) = result_at(in text, in ix, c, 0);
+            let (a, b) = result_at(in text, in ix, c, RESULT_ANSWER);
             let expected = decode_bytes(in text[a..b]);
             returned(in text, c) && expected.as_slice().eq(in module.as_slice())
         },
-        Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, 0),
+        Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, RESULT_ANSWER),
     }
 }
 
 fn replay_validate(in text: Slice[u8], in ix: Index, c: Call) -> bool {
-    let module = bytes(in text, in ix, c, 0);
-    wasm_validate_core(in module.as_slice()) == answer(in text, in ix, c, 0)
+    let module = bytes(in text, in ix, c, ARG_BYTES);
+    wasm_validate_core(in module.as_slice()) == answer(in text, in ix, c, RESULT_ANSWER)
 }
 
 fn replay_row(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> bool {
     if is_named(in text, c, in "mem") {
         patch_memory(in text, in ix, c, inout w)
     } else if is_named(in text, c, in "wasm_invoke") {
-        replay_invoke(in text, in ix, c, inout w, 1)
+        replay_invoke(in text, in ix, c, inout w, PLAIN_EXPORT)
     } else if is_named(in text, c, in "wasm_invoke_member") {
-        replay_invoke(in text, in ix, c, inout w, 2)
+        replay_invoke(in text, in ix, c, inout w, SELECTED_EXPORT)
     } else if is_named(in text, c, in "wasm_invoke_shared") {
-        replay_invoke(in text, in ix, c, inout w, 2)
+        replay_invoke(in text, in ix, c, inout w, SELECTED_EXPORT)
     } else if is_named(in text, c, in "wasm_open_core") {
         replay_open(in text, in ix, c, inout w)
     } else if is_named(in text, c, in "wasm_validate_core") {
