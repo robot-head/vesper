@@ -69,6 +69,7 @@ pub const FAILURE_ABI: u64 = 2;
 pub const FAILURE_FAULT: u64 = 3;
 
 /// Why a task faulted.
+const FAULT_NONE: u64 = 0;
 pub const FAULT_BEFORE_START: u64 = 1;
 pub const FAULT_STARTED_TWICE: u64 = 2;
 pub const FAULT_YIELD_TO_READ: u64 = 3;
@@ -537,6 +538,12 @@ fn keep_completion(
     rt.completed.push(Completed { status, result, start, len });
 }
 
+/// A success, a cancellation or a declared failure is a completion that keeps
+/// its data frame. Every other exit is a failure.
+fn exit_completes(status: u64, typed_failures: bool) -> bool {
+    status == EXIT_COMPLETE || status == EXIT_CANCELLED || (status == EXIT_FAILED && typed_failures)
+}
+
 /// Settle an exited fiber: its lease, its record and its result.
 fn exited(inout rt: NativeRuntime, task: u64) eff [Fail[RuntimeError], Ffi[PulseFiber]] {
     let mut ended = task_at(in rt, task);
@@ -562,10 +569,7 @@ fn exited(inout rt: NativeRuntime, task: u64) eff [Fail[RuntimeError], Ffi[Pulse
             parks
         });
     }
-    if status == EXIT_COMPLETE
-        || status == EXIT_CANCELLED
-        || (status == EXIT_FAILED && ended.typed_failures)
-    {
+    if exit_completes(status, ended.typed_failures) {
         keep_completion(inout rt, fiber, status, result);
     } else if status == EXIT_FAILED {
         record_failure(inout rt, ended.fiber_id, FAILURE_EXIT, result, false);
@@ -692,6 +696,38 @@ fn deliver_read(inout rt: NativeRuntime, task: u64, event: Event) -> u64 eff [Ff
     PulseFiber::vesper_fiber_resume(fiber, RESUME_VALUE, count, PARKED_HANDLER)
 }
 
+// lean/FiberLease.lean reads `takes_cancel`, `resume_point`, the record and
+// finish of `exited` and the queued events' `cancelled` flags.
+
+/// A task takes a cancellation once: one carried by its event or by its scope.
+fn takes_cancel(requested: bool, scoped: bool, taken: bool) -> bool {
+    (requested || scoped) && !taken
+}
+
+/// Whether an event may resume a task in its state: `FAULT_NONE` and the point
+/// a cancellation would be delivered at, or why the event is a fault.
+fn resume_point(created: bool, kind: u64, op: u64) -> (u64, u64) {
+    if created {
+        if kind != EVENT_START {
+            return (FAULT_BEFORE_START, CANCEL_NONE);
+        }
+        return (FAULT_NONE, CANCEL_BEFORE_START);
+    }
+    if kind == EVENT_START {
+        return (FAULT_STARTED_TWICE, CANCEL_NONE);
+    }
+    if kind == EVENT_YIELD {
+        if op != OP_YIELD {
+            return (FAULT_YIELD_TO_READ, CANCEL_NONE);
+        }
+        return (FAULT_NONE, CANCEL_AFTER_YIELD);
+    }
+    if op != OP_READ {
+        return (FAULT_IO_TO_YIELD, CANCEL_NONE);
+    }
+    (FAULT_NONE, CANCEL_DURING_IO)
+}
+
 /// Resume one queued task with its event.
 fn resume_task[D: Driver](
     inout rt: NativeRuntime,
@@ -707,30 +743,16 @@ fn resume_task[D: Driver](
     let fiber = owner.fiber;
     let created = PulseFiber::vesper_fiber_word(fiber, WORD_STATE) == STATE_CREATED;
     let op = PulseFiber::vesper_fiber_word(fiber, WORD_OP);
-    let mut point = CANCEL_NONE;
-    if created {
-        if event.kind != EVENT_START {
-            fault(inout rt, task, FAULT_BEFORE_START);
-            return;
-        }
-        point = CANCEL_BEFORE_START;
-    } else if event.kind == EVENT_START {
-        fault(inout rt, task, FAULT_STARTED_TWICE);
+    let (reason, point) = resume_point(created, event.kind, op);
+    if reason != FAULT_NONE {
+        fault(inout rt, task, reason);
         return;
-    } else if event.kind == EVENT_YIELD {
-        if op != OP_YIELD {
-            fault(inout rt, task, FAULT_YIELD_TO_READ);
-            return;
-        }
-        point = CANCEL_AFTER_YIELD;
-    } else {
-        if op != OP_READ {
-            fault(inout rt, task, FAULT_IO_TO_YIELD);
-            return;
-        }
-        point = CANCEL_DURING_IO;
     }
-    let cancel = (event.cancelled || (owner.bound && rt.cancelled)) && owner.cancel == CANCEL_NONE;
+    let cancel = takes_cancel(
+        event.cancelled,
+        owner.bound && rt.cancelled,
+        owner.cancel != CANCEL_NONE
+    );
     if cancel {
         owner.cancel = point;
         set_task(inout rt, task, owner);
