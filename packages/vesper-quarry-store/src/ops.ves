@@ -26,7 +26,7 @@ use @vesper/quarry-txn::{
     TAG_U64,
 };
 use self::pager::{SnapshotPager, load_pages};
-use self::store::{Store, Txn, check_store, check_usable, txn_outcome_error};
+use self::store::{Store, Txn, check_store, check_usable, poisons, txn_outcome_error};
 
 // Maximum total variable-width bytes (Text + Bytes) allowed in a single row.
 pub const MAX_ROW_BYTES: u64 = 4096;
@@ -88,11 +88,27 @@ pub fn store_validate_row(
             return Result::Err(store_error(StoreErrorKind::Data, in "invalid value for column"));
         }
         if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+            if cell.len > MAX_ROW_BYTES || var_bytes > MAX_ROW_BYTES -% cell.len {
+                return Result::Err(limit(in "row exceeds MAX_ROW_BYTES"));
+            }
             var_bytes = var_bytes +% cell.len;
         }
     }
-    if var_bytes > MAX_ROW_BYTES {
-        return Result::Err(limit(in "row exceeds MAX_ROW_BYTES"));
+    Result::Ok(true)
+}
+
+fn validate_cell_ranges(in cells: Slice[Cell], in bytes: Slice[u8]) -> Result[bool, StoreError] {
+    let total = bytes.len();
+    for i in 0..cells.len() {
+        let cell = match cells.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => return Result::Err(store_error(StoreErrorKind::Data, in "row width")),
+        };
+        if cell.tag == TAG_TEXT || cell.tag == TAG_BYTES {
+            if cell.off > total || cell.len > total -% cell.off {
+                return Result::Err(store_error(StoreErrorKind::Data, in "cell byte range out of bounds"));
+            }
+        }
     }
     Result::Ok(true)
 }
@@ -109,6 +125,7 @@ pub fn store_insert(
     check_store(in s, in txn)?;
     let idx = find_table_idx(in s.meta, in table)?;
     store_validate_row(in s.meta, idx, in cells)?;
+    validate_cell_ranges(in cells, in bytes)?;
     let tid = meta_table_id(in s.meta, idx);
     let res = s.txns.insert_row(txn.id, tid, in cells, in bytes, s.limits.max_txn_writes);
     if res.code != OK {
@@ -148,7 +165,15 @@ pub fn store_get_page_snapshot(
     in ids: ChunkSeq[u64],
 ) -> Result[SnapshotPager, StoreError] eff [Ffi[QuarryOs]] {
     check_usable(in s)?;
-    load_pages(inout s.core, in ids)
+    match load_pages(inout s.core, in ids) {
+        Result::Ok(snap) => Result::Ok(snap),
+        Result::Err(err) => {
+            if poisons(err.kind) {
+                s.poisoned = true;
+            }
+            Result::Err(err)
+        },
+    }
 }
 
 // Validates the B+Tree rooted at `root` against `tags` using pages pre-loaded
@@ -163,5 +188,32 @@ pub fn store_check(
     match tree_check(in snap, root, in tags) {
         Result::Ok(shape) => Result::Ok(shape),
         Result::Err(err) => Result::Err(tree_error_to_store(err)),
+    }
+}
+
+test {
+    @test
+    fn validate_cell_ranges_rejects_oob_and_overflow() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(4, 1);
+        let mut ok_cells = ChunkSeq::new[Cell]();
+        ok_cells.push(Cell { tag: TAG_BYTES, word: 0, off: 1, len: 3 });
+        let ok = match validate_cell_ranges(in ok_cells.as_slice(), in bytes.as_slice()) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        let mut oob_cells = ChunkSeq::new[Cell]();
+        oob_cells.push(Cell { tag: TAG_TEXT, word: 0, off: 0, len: 5 });
+        let oob = match validate_cell_ranges(in oob_cells.as_slice(), in bytes.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+        let mut wrap_cells = ChunkSeq::new[Cell]();
+        wrap_cells.push(Cell { tag: TAG_BYTES, word: 0, off: 0u64 -% 1, len: 2 });
+        let wrap = match validate_cell_ranges(in wrap_cells.as_slice(), in bytes.as_slice()) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+        ok && oob && wrap
     }
 }
