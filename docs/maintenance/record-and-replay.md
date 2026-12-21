@@ -33,7 +33,10 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
   arguments and result are one row.
 - A token is `n<hex>` (one word: a scalar or a one-word value),
   `w<hex>,<hex>,...` (words: a struct or enum in its export-ABI layout, or a
-  `Slice[u64]`), `s<hex>` (the bytes of a string or byte slice), or `@<id>`.
+  `Slice[u64]`), `s<hex>` (the bytes of a string or byte slice),
+  `z<len>[,<offset>:<hex>]...` (a byte slice of `len` bytes that is zero
+  outside the runs listed, all numbers in hex, so a guest memory image fits in a
+  golden), or `@<id>`.
 - A token longer than 48 characters is a blob, `@<FNV-1a 64 of the token>`,
   defined once on an `@` line.
 - The words are the export ABI's (see [porting a crate](porting-a-crate.md)),
@@ -68,7 +71,9 @@ the handle it finds by its number.
 `data/span.calls` and `mutants.json`. The package depends on the crate's
 Vesper package and on `@vesper-test/golden` (`packages/vesper-test-golden`:
 `index`, `call`, `arg`, `result`, the decoders `decode_word(s)` and
-`decode_bytes`, the writers `push_word(s)` and `push_bytes`, and `matches`).
+`decode_bytes`, the writers `push_word(s)`, `push_bytes` and `push_buffer`,
+and `matches`). `push_buffer` writes a buffer a call left behind, and compares it
+with the recorded `z` token where the recording has one.
 `include_str("data/<name>.calls")` embeds the golden, so a replay test reads
 no files.
 
@@ -357,6 +362,7 @@ single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/stage2-exe-7` replays `vesper check --json` and `vesper run` of the continuation fission example and its 28 variants (rejected loans, reapers and projections, forwarded and stateful handlers). No Rust compiler answers these sources, so the rows come from the Stage 2 compiler of bootstrap release 1; an image build of the three valid ones is not recorded.
 `tests/cli/cross-vsys` is not a recording either: it builds each `.vsys` fixture of `tests/fixtures/stage2_executable` for `x86_64`, `aarch64` and `riscv64` Linux and for `aarch64` macOS, which the host's `cc` cannot link, with the test program itself as the `--linker`. `data/links.golden` holds, per build, the arguments of every compile and of the link (directories dropped) and the first 20 bytes of the linked object, which name its format and machine.
 `tests/cli/windows-unwind` is not a recording: it emits each `tests/fixtures/stage2_executable` fixture as an `x86_64-pc-windows-msvc` object with the compiler under test and checks the Win64 exception metadata of the object (every `.pdata` row and `.xdata` unwind record must describe the prologue bytes it covers, every global function must be covered, every indirect call must go through a local cell), then requires hand-damaged copies of one object to be refused. `goldens.axl` runs it with the other command-line packages because `data/fixtures.golden` lists the fixtures.
+`tests/cli/std-driver` is not a recording: it runs the sample I/O driver (`crates/vesper-std-driver/vesper`) over `@vesper-std/fs`, `process` and `env` on the sources under `data/tree`, with the test program itself as the compiler the driver spawns, and compares the report with `data/report.golden`. The Platforms macOS and Windows jobs run it too.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
 from run to run (a measured `vesper bench`), depend on the host (a PMU, a C
@@ -501,6 +507,31 @@ A fixture whose files embed an absolute path cannot replay on another host,
 because the replay restores file contents verbatim and expands `$R` and `$S`
 only in arguments. Check a new recording for the hex of `/home/`
 (`2f686f6d652f`) and `/tmp/` (`2f746d702f`).
+
+## Nexus kernel replays
+
+`tests/executable/nexus-kernels` checks four kernels of `@vesper/nexus`: the WIT resource table, the fuel
+charge, the ring geometry and the runnable queue. It is an executable, because the table runs hundreds of
+thousands of operations; `main` returns a bit for each part that fails.
+
+- `data/kernels.calls` is a `calls v1` golden of `fuel_charge` and `ring_geometry_pages`: ordinary cases,
+  then rows at the top of the word, around a page and around the 32-bit address space. Each row carries the
+  answer of the reference implementation at the tag `rust-compiler-final`. A result is
+  `w<ok>,<remaining>,<consumed>,<exhausted>` or `w<ok>,<pages>`.
+- `data/table.seq` holds sessions of table operations. `init CAPACITY MAX_GENERATION ISSUER` opens a table;
+  each row is `OPERATION => ANSWER | LIVE RETIRED`, in the vocabulary of `lean/NexusHandles/Fixture.lean`
+  (`insert`, `lookup`, `borrow`, `unborrow`, `drop`, `transfer`, `reclaim`; answers `ok`, `ok V`,
+  `ok IDX GEN`, `ok N`, `err NAME`). The answers and counts are those of the resource table at
+  `rust-compiler-final`. Eight sessions of 600 operations are random sequences under a low generation
+  ceiling; three more cover transitions, reclaim order and the generation ceiling. A row outside the
+  vocabulary answers `unknown`.
+- `aspect ci check-nexus-lean-models` audits `lean/NexusHandles.lean` (model identity, theorems, axioms,
+  no proof escape hatch), compiles it, and replays every row of `data/table.seq` through the Lean fixture,
+  so the Lean model, the recorded answers and the Vesper table agree on every operation.
+- `src/main.ves` also defines reference models and compares the kernels with them: 64 seeds of 2,000
+  table operations against a model of live handles, lends and owners, and every sequence of six queue
+  actions at four capacities against a first-in first-out queue. It checks table limits, issuer checks
+  and a fuel overrun against literal answers.
 
 ## Recording more rows
 
