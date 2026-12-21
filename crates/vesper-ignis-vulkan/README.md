@@ -167,9 +167,13 @@ pipelines and the backend that submits planned frames, and
 `vesper/presentation` swapchains, sync fds with their Pulse waiter and DMA-BUF
 export. `vesper/scene` holds the meshlet scene: host records, compute kernels
 and the frame declaration the planner orders. `vesper/render` renders that
-scene with compute kernels, or with mesh shading and ray queries: it plans the frame with `@vesper/ignis`, keeps a
-ring of independently owned frame slots and reads back colors, visibility and
-the depth pyramid. `vesper/display` presents its frames to a swapchain, draws
+scene with compute kernels, or with mesh shading and ray queries: it plans the
+frame with `@vesper/ignis`, keeps a ring of independently owned frame slots and
+reads back colors, visibility and the depth pyramid. Given the deferred shading
+stages, mesh shading lights in a second draw from an RGBA16F attachment on
+devices with dynamic rendering local reads. A validation layer older than
+1.3.276 does not know local reads, so the device does not offer them under it.
+`vesper/display` presents its frames to a swapchain, draws
 one into an image exported as a DMA-BUF and reports a finished frame through a
 sync fd on a Pulse driver. `vesper/stream` reads scene and compressed page data through
 Pulse over io_uring or epoll, or into registered 2 MiB pages. Their tests and

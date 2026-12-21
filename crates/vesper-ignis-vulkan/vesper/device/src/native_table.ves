@@ -1,16 +1,19 @@
 // The descriptor buffer of the native pass: one storage buffer descriptor per
-// table buffer, then the top-level acceleration structure.
+// table buffer, then the top-level acceleration structure and, for deferred
+// lighting, the material input attachment.
 
 use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
 use self::device::Device;
 use self::error::{Call, Kind, VkError, fail_with};
-use self::layout::{DESCRIPTOR_STORAGE_BUFFER, St, WORD_BYTES};
+use self::layout::{DESCRIPTOR_STORAGE_BUFFER, DescriptorImageInfo, St, WORD_BYTES};
 use self::native_layout::{
     DESCRIPTOR_ACCELERATION_STRUCTURE,
+    DESCRIPTOR_INPUT_ATTACHMENT,
     DescriptorAddressInfo,
     DescriptorGetInfo,
+    IMAGE_RENDERING_LOCAL_READ,
 };
-use self::native_pipeline::{TABLE_BUFFERS, WORLD_BINDING};
+use self::native_pipeline::{MATERIAL_BINDING, TABLE_BUFFERS, WORLD_BINDING};
 
 const SIZE_COMMAND: Str = "vkGetDescriptorSetLayoutSizeEXT";
 const OFFSET_COMMAND: Str = "vkGetDescriptorSetLayoutBindingOffsetEXT";
@@ -20,6 +23,7 @@ const DESCRIPTOR_COMMAND: Str = "vkGetDescriptorEXT";
 pub copy struct DescriptorSizes {
     pub storage: u64,
     pub structure: u64,
+    pub input: u64,
 }
 
 // An address range a storage buffer descriptor names.
@@ -84,14 +88,31 @@ fn put_descriptor(
     }
 }
 
+fn write_input(in d: Device, set_layout: u64, bytes: u64, view: u64, inout table: ChunkSeq[u8])
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let image_at = DescriptorGetInfo::Bytes;
+    let result_at = image_at + DescriptorImageInfo::Bytes;
+    let mut s = block_new(result_at + bytes);
+    put32(inout s, 0, St::DescriptorGetInfo);
+    put32(inout s, DescriptorGetInfo::Type, DESCRIPTOR_INPUT_ATTACHMENT);
+    put64(inout s, DescriptorGetInfo::Data, addr(in s, image_at));
+    put64(inout s, image_at + DescriptorImageInfo::ImageView, view);
+    put32(inout s, image_at + DescriptorImageInfo::ImageLayout, IMAGE_RENDERING_LOCAL_READ);
+    let offset = binding_offset(in d, set_layout, MATERIAL_BINDING);
+    put_descriptor(in d, inout s, result_at, bytes, offset, inout table);
+    release(in s);
+}
+
 // Fills `table`, already sized to the set layout, with the descriptors of the
-// `TABLE_BUFFERS` regions and of the structure at `world`.
+// `TABLE_BUFFERS` regions, of the structure at `world` and, unless
+// `material_view` is 0, of that view as an input attachment.
 pub fn write_table(
     in d: Device,
     set_layout: u64,
     sizes: DescriptorSizes,
     in buffers: Slice[Region],
     world: u64,
+    material_view: u64,
     inout table: ChunkSeq[u8],
 ) eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let address_at = DescriptorGetInfo::Bytes;
@@ -120,4 +141,8 @@ pub fn write_table(
     let offset = binding_offset(in d, set_layout, WORLD_BINDING);
     put_descriptor(in d, inout s, result_at, sizes.structure, offset, inout table);
     release(in s);
+
+    if material_view != 0 {
+        write_input(in d, set_layout, sizes.input, material_view, inout table);
+    }
 }

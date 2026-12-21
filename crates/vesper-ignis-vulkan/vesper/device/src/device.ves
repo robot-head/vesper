@@ -36,6 +36,7 @@ use self::layout::{
     Api,
     ApplicationInfo,
     CooperativeMatrixFeatures,
+    CoreFeatures,
     DescriptorBufferFeatures,
     DeviceCreateInfo,
     DeviceQueueCreateInfo,
@@ -46,6 +47,8 @@ use self::layout::{
     HostImageCopyFeatures,
     InstanceCreateInfo,
     LAYER_PROPERTIES_BYTES,
+    LAYER_SPEC_VERSION_AT,
+    LocalReadFeatures,
     MAX_MEMORY_TYPES,
     MemoryProperties,
     MemoryType,
@@ -92,6 +95,9 @@ const ACCELERATION_STRUCTURE_EXTENSION: Str = "VK_KHR_acceleration_structure";
 const DEFERRED_HOST_EXTENSION: Str = "VK_KHR_deferred_host_operations";
 const RAY_QUERY_EXTENSION: Str = "VK_KHR_ray_query";
 const DESCRIPTOR_BUFFER_EXTENSION: Str = "VK_EXT_descriptor_buffer";
+const LOCAL_READ_EXTENSION: Str = "VK_KHR_dynamic_rendering_local_read";
+// Vulkan 1.3.276, the first version whose validation layer knows local reads.
+const LOCAL_READ_LAYER_VERSION: u32 = 4206868;
 // Room for one extension name and its NUL in a create block.
 const EXTENSION_SLOT: u64 = 40;
 const APPLICATION_NAME: Str = "vesper-ignis-vulkan";
@@ -182,6 +188,10 @@ pub const FLAG_MESH_SHADER: u32 = 16384;
 // Acceleration structures and ray queries.
 pub const FLAG_RAY_QUERY: u32 = 32768;
 pub const FLAG_DESCRIPTOR_BUFFER: u32 = 65536;
+// Input attachments read within dynamic rendering, with the independent blend
+// and draw parameter features the deferred lighting pass needs. A device
+// checked by a validation layer older than 1.3.276 goes without it.
+pub const FLAG_LOCAL_READ: u32 = 131072;
 
 // A Vulkan 1.3 device with synchronization2, timeline semaphores, dynamic
 // rendering and push descriptors.
@@ -273,6 +283,18 @@ fn loader_version() -> u32 eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fai
     let version = if rc < 0 { 0 } else { get32(in b, 0) };
     release(in b);
     version
+}
+
+// The API version of the layer named `want`, or 0 when it is not listed.
+fn layer_version(in b: Block, count: u64, in want: Str) -> u32
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    for i in 0..count {
+        let at = i * LAYER_PROPERTIES_BYTES;
+        if name_is(in b, at, in want.as_bytes()) {
+            return get32(in b, at + LAYER_SPEC_VERSION_AT);
+        }
+    }
+    0
 }
 
 // Layer or extension properties: `count` records of `stride` bytes.
@@ -594,7 +616,8 @@ enum FeatureBlock: _ {
     AccelerationStructure = 680,
     RayQuery = 720,
     DescriptorBuffer = 744,
-    Bytes = 776,
+    LocalRead = 776,
+    Bytes = 800,
 }
 
 // Whether the queried features in `s` allow FP16 cooperative matrices.
@@ -637,6 +660,12 @@ fn native_feature_flags(in s: Block, flags: u32) -> u32
     );
     if address && buffer != 0 {
         native = native | FLAG_DESCRIPTOR_BUFFER;
+    }
+    let local = get32(in s, FeatureBlock::LocalRead + LocalReadFeatures::LocalRead);
+    let blend = get32(in s, Features2::Features + CoreFeatures::IndependentBlend);
+    let parameters = get32(in s, FeatureBlock::Vulkan11 + Vulkan11Features::ShaderDrawParameters);
+    if local != 0 && blend != 0 && parameters != 0 {
+        native = native | FLAG_LOCAL_READ;
     }
     native
 }
@@ -689,6 +718,11 @@ fn optional_flags(
         && has_name(in exts.block, exts.count, stride, in DESCRIPTOR_BUFFER_EXTENSION)
     {
         flags = flags | FLAG_DESCRIPTOR_BUFFER;
+    }
+    if (native & FLAG_LOCAL_READ) != 0
+        && has_name(in exts.block, exts.count, stride, in LOCAL_READ_EXTENSION)
+    {
+        flags = flags | FLAG_LOCAL_READ;
     }
     flags
 }
@@ -778,6 +812,12 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         addr(in s, FeatureBlock::DescriptorBuffer),
     );
     put32(inout s, FeatureBlock::DescriptorBuffer, St::PhysicalDeviceDescriptorBufferFeatures);
+    put64(
+        inout s,
+        FeatureBlock::DescriptorBuffer + Header::PNext,
+        addr(in s, FeatureBlock::LocalRead),
+    );
+    put32(inout s, FeatureBlock::LocalRead, St::PhysicalDeviceDynamicRenderingLocalReadFeatures);
     flush(in s);
     IgnisVk::vkGetPhysicalDeviceFeatures2(physical, s.base);
     pull(inout s);
@@ -965,7 +1005,9 @@ enum DeviceBlock: _ {
     AccelerationStructure = 1416,
     RayQuery = 1456,
     DescriptorBuffer = 1480,
-    Bytes = 1512,
+    LocalRead = 1512,
+    CoreFeatures = 1536,
+    Bytes = 1760,
 }
 
 // Distinct family indices among `families`, in order.
@@ -1038,6 +1080,10 @@ fn put_device_extensions(inout s: Block, flags: u32) -> u64
         put_extension(inout s, pointers, names, n, in DESCRIPTOR_BUFFER_EXTENSION);
         n = n + 1;
     }
+    if (flags & FLAG_LOCAL_READ) != 0 {
+        put_extension(inout s, pointers, names, n, in LOCAL_READ_EXTENSION);
+        n = n + 1;
+    }
     n
 }
 
@@ -1046,17 +1092,31 @@ fn put_device_extensions(inout s: Block, flags: u32) -> u64
 fn put_optional_features(inout s: Block, flags: u32) -> u64
     eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut next: u64 = 0;
-    if (flags & FLAG_COOPERATIVE_MATRIX) != 0 {
-        let matrix: u64 = DeviceBlock::CooperativeMatrix;
-        put32(inout s, matrix, St::PhysicalDeviceCooperativeMatrixFeatures);
-        put32(inout s, matrix + CooperativeMatrixFeatures::CooperativeMatrix, 1);
+    let matrices = (flags & FLAG_COOPERATIVE_MATRIX) != 0;
+    let local = (flags & FLAG_LOCAL_READ) != 0;
+    if matrices || local {
         let vulkan11: u64 = DeviceBlock::Vulkan11;
         put32(inout s, vulkan11, St::Vulkan11Features);
-        put32(inout s, vulkan11 + Vulkan11Features::StorageBuffer16BitAccess, 1);
-        put32(inout s, vulkan11 + Vulkan11Features::UniformAndStorageBuffer16BitAccess, 1);
-        let chained = addr(in s, matrix);
-        put64(inout s, vulkan11 + Header::PNext, chained);
+        if matrices {
+            let matrix: u64 = DeviceBlock::CooperativeMatrix;
+            put32(inout s, matrix, St::PhysicalDeviceCooperativeMatrixFeatures);
+            put32(inout s, matrix + CooperativeMatrixFeatures::CooperativeMatrix, 1);
+            put32(inout s, vulkan11 + Vulkan11Features::StorageBuffer16BitAccess, 1);
+            put32(inout s, vulkan11 + Vulkan11Features::UniformAndStorageBuffer16BitAccess, 1);
+            let chained = addr(in s, matrix);
+            put64(inout s, vulkan11 + Header::PNext, chained);
+        }
+        if local {
+            put32(inout s, vulkan11 + Vulkan11Features::ShaderDrawParameters, 1);
+        }
         next = addr(in s, vulkan11);
+    }
+    if local {
+        let read: u64 = DeviceBlock::LocalRead;
+        put32(inout s, read, St::PhysicalDeviceDynamicRenderingLocalReadFeatures);
+        put32(inout s, read + LocalReadFeatures::LocalRead, 1);
+        put64(inout s, read + Header::PNext, next);
+        next = addr(in s, read);
     }
     if (flags & FLAG_HOST_IMAGE_COPY) != 0 {
         let host: u64 = DeviceBlock::HostImageCopy;
@@ -1137,6 +1197,14 @@ fn create_device(in p: Picked, families: Families) -> u64
     if (p.flags & FLAG_MAINTENANCE4) != 0 {
         put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::Maintenance4, 1);
     }
+    if (p.flags & FLAG_LOCAL_READ) != 0 {
+        put32(inout s, DeviceBlock::CoreFeatures + CoreFeatures::IndependentBlend, 1);
+        put64(
+            inout s,
+            DeviceBlock::CreateInfo + DeviceCreateInfo::EnabledFeatures,
+            addr(in s, DeviceBlock::CoreFeatures),
+        );
+    }
     let optional = put_optional_features(inout s, p.flags);
     put64(inout s, DeviceBlock::Vulkan13 + Header::PNext, optional);
     put32(inout s, DeviceBlock::CreateInfo, St::DeviceCreateInfo);
@@ -1198,6 +1266,7 @@ pub fn open(in config: DeviceConfig) -> Device
         LAYER_PROPERTIES_BYTES,
         in VALIDATION_LAYER,
     );
+    let checked = layer_version(in layers.block, layers.count, in VALIDATION_LAYER);
     release(in layers.block);
     let validation = match config.validation {
         Validation::Off => false,
@@ -1225,7 +1294,8 @@ pub fn open(in config: DeviceConfig) -> Device
     let surfaces = surface_flags();
     let instance = create_instance(requested, validation, sync, surfaces);
     handle Fail[VkError] in {
-        open_on(instance, requested, validation, sync, surfaces, in config)
+        let layer = if validation { checked } else { 0 };
+        open_on(instance, requested, layer, sync, surfaces, in config)
     } with {
         return d => d,
         raise(e, k) => {
@@ -1235,10 +1305,12 @@ pub fn open(in config: DeviceConfig) -> Device
     }
 }
 
+// The device of an open instance. `layer` is the version of the validation
+// layer that checks it, or 0 without one.
 fn open_on(
     instance: u64,
     requested: u32,
-    validation: bool,
+    layer: u32,
     sync: bool,
     surfaces: u32,
     in config: DeviceConfig,
@@ -1247,6 +1319,11 @@ fn open_on(
     // A swapchain needs a surface extension on the instance.
     if surfaces == 0 {
         picked.flags = picked.flags & (ALL_FLAGS ^ FLAG_SWAPCHAIN);
+    }
+    // A validation layer that predates local reads reports every use of them.
+    let validation = layer != 0;
+    if validation && layer < LOCAL_READ_LAYER_VERSION {
+        picked.flags = picked.flags & (ALL_FLAGS ^ FLAG_LOCAL_READ);
     }
     let families = pick_families(picked.physical);
     let device = create_device(in picked, families);

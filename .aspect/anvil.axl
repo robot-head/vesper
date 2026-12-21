@@ -936,6 +936,13 @@ _VULKAN_NATIVE_DEFINES = {
     "LOCAL_LIGHTING": "0",
     "HEAP": "0",
 }
+# The deferred lighting build of the native module, in the render probe's
+# argument order: the mesh pass's fragment stage, then the cover and resolve
+# stages that light its attachment.
+_VULKAN_DEFERRED_ENTRIES = [("illuminate", "fragment"), ("cover", "vertex"), ("resolveLight", "fragment")]
+_VULKAN_DEFERRED_DEFINES = dict(_VULKAN_NATIVE_DEFINES, LOCAL_LIGHTING = "1")
+# What the render probe prints for a check it does not run.
+_VULKAN_SKIPPED = "skipped"
 _VULKAN_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
 _VULKAN_LAYER_INSERTED = 'Insert instance layer "' + _VULKAN_VALIDATION_LAYER + '"'
 _VULKAN_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
@@ -974,20 +981,24 @@ def _compile_kernel(ctx, slangc, root, source, defines, entry, stage, kernel):
         kernel,
     ], root)
 
-def _compile_probe_kernels(ctx, root, work):
+def _compile_native_kernels(ctx, slangc, root, work, build, entries, defines):
+    kernels = []
+    for entry, stage in entries:
+        kernel = work + "/" + build + "-" + entry + ".spv"
+        _compile_kernel(ctx, slangc, root, _VULKAN_NATIVE_KERNEL, defines, entry, stage, kernel)
+        kernels.append(kernel)
+    return kernels
+
+def _compile_probe_kernels(ctx, slangc, root, work):
     # The device probe's arguments: the GDeflate kernels, then the native ones.
-    slangc = slang_compiler(ctx, root, work)
     kernels = []
     for write_texture in _VULKAN_GDEFLATE_BUILDS:
         kernel = work + "/gdeflate-" + write_texture + ".spv"
         _compile_kernel(ctx, slangc, root, _VULKAN_GDEFLATE_KERNEL, {"WRITE_TEXTURE": write_texture},
                         "decompress", "compute", kernel)
         kernels.append(kernel)
-    for entry, stage in _VULKAN_NATIVE_ENTRIES:
-        kernel = work + "/native-" + entry + ".spv"
-        _compile_kernel(ctx, slangc, root, _VULKAN_NATIVE_KERNEL, _VULKAN_NATIVE_DEFINES, entry, stage, kernel)
-        kernels.append(kernel)
-    return kernels
+    return kernels + _compile_native_kernels(ctx, slangc, root, work, "native", _VULKAN_NATIVE_ENTRIES,
+                                             _VULKAN_NATIVE_DEFINES)
 
 def _run_validated_probe(ctx, root, compiler, work, driver, source, name, launcher = [], arguments = []):
     # The probe runs with the validation layer and synchronization validation
@@ -1009,6 +1020,17 @@ def _run_validated_probe(ctx, root, compiler, work, driver, source, name, launch
     if not result.status.success or _VULKAN_LAYER_INSERTED not in diagnostics or reported:
         ctx.std.io.stderr.write(diagnostics)
         ctx.std.process.exit(exit_code(result.status) or 1, name + " failed, or validation was missing or reported an error")
+
+def _run_deferred_probe(ctx, work, driver, name, arguments):
+    # Validation layers before 1.3.276 do not know dynamic-rendering local
+    # read, so deferred lighting runs on a device without the layer. A skipped
+    # check fails the run: lavapipe supports every path the probe has.
+    result = command(ctx, work + "/" + name, arguments, work, {
+        "VK_DRIVER_FILES": driver,
+    }).stdout("piped").spawn().wait_with_output()
+    ctx.std.io.stdout.write(result.stdout)
+    if not result.status.success or _VULKAN_SKIPPED in result.stdout:
+        ctx.std.process.exit(exit_code(result.status) or 1, name + " failed or skipped deferred lighting")
 
 def _run_stream_probe(ctx, root, compiler, work):
     # Scene and page uploads over real files with every Pulse driver the
@@ -1045,12 +1067,17 @@ def _run_vulkan_anvil(ctx):
     check(ctx, compiler, ["test", root + "/" + _VULKAN_STREAM, "--no-cache"], root)
     work = scratch_dir(ctx, "vesper-anvil-vulkan-")
     _run_stream_probe(ctx, root, compiler, work)
-    kernels = _compile_probe_kernels(ctx, root, work)
+    slangc = slang_compiler(ctx, root, work)
+    kernels = _compile_probe_kernels(ctx, slangc, root, work)
     _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_DEVICE_PROBE, "ignis-vulkan-device-probe",
                          arguments = kernels)
     # The renderer's mesh path takes the native module's stages.
+    native = kernels[len(_VULKAN_GDEFLATE_BUILDS):]
     _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_RENDER_PROBE, "ignis-vulkan-render-probe",
-                         arguments = kernels[len(_VULKAN_GDEFLATE_BUILDS):])
+                         arguments = native)
+    deferred = _compile_native_kernels(ctx, slangc, root, work, "deferred", _VULKAN_DEFERRED_ENTRIES,
+                                       _VULKAN_DEFERRED_DEFINES)
+    _run_deferred_probe(ctx, work, driver, "ignis-vulkan-render-probe", native + deferred)
     # Presentation needs an X server.
     _run_validated_probe(ctx, root, compiler, work, driver, _VULKAN_PRESENTATION_PROBE,
                          "ignis-vulkan-presentation-probe", ["xvfb-run", "-a"])

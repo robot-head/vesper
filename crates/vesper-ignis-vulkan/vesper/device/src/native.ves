@@ -3,7 +3,9 @@
 // the result, and a mesh pipeline draws it with a ray query toward the light.
 // The caller passes the SPIR-V of `../../shaders/scene/native.slang`, built
 // for the descriptor table and with `BLOCK` set to `NATIVE_BLOCK`, its entry
-// points named `expandInstances`, `meshMain` and `illuminate`.
+// points named `expandInstances`, `meshMain` and `illuminate`. Built with
+// `LOCAL_LIGHTING`, the module also has `cover` and `resolveLight`, which
+// defer the ambient and direct light to a second draw of the same rendering.
 //
 // The pass is recorded once into a secondary command buffer that a primary
 // executes. Its color target must be in the color attachment layout then, and
@@ -25,6 +27,7 @@ use self::device::{
     Device,
     FLAG_BUFFER_DEVICE_ADDRESS,
     FLAG_DESCRIPTOR_BUFFER,
+    FLAG_LOCAL_READ,
     FLAG_MESH_SHADER,
     FLAG_RAY_QUERY,
     has_flag,
@@ -41,7 +44,7 @@ use self::error::{
     is_ok,
     status_ok,
 };
-use self::layout::{BufferUsage, ONE_F32_BITS, Properties2, St, U32_BYTES};
+use self::layout::{BufferUsage, ImageUsage, ONE_F32_BITS, Properties2, St, U32_BYTES};
 use self::native_layout::{
     AccelerationStructureProperties,
     BufferDeviceAddressInfo,
@@ -49,12 +52,14 @@ use self::native_layout::{
     MeshShaderProperties,
     StructureInstance,
 };
-use self::native_pipeline::{MeshStages, mesh_pipeline, native_set_layout};
+use self::native_pipeline::{Stages, Targets, lighting_pipeline, mesh_pipeline, native_set_layout};
 use self::native_record::{NativeCommands, record_native};
 use self::native_table::{DescriptorSizes, Region, table_size, write_table};
 use self::objects::{
     GpuBuffer,
+    GpuTexture,
     RawBuffer,
+    TextureInfo,
     buffer_handle,
     command_buffer_allocate_secondary,
     pool_create,
@@ -62,12 +67,15 @@ use self::objects::{
     raw_buffer_create,
     raw_buffer_destroy,
     raw_buffer_write,
+    texture_create_with,
 };
 use self::pipeline::{PIPELINE_DESCRIPTOR_FLAGS, pipeline_layout, pipeline_of, shader_module};
 
 const EXPAND_ENTRY: Str = "expandInstances";
 const MESH_ENTRY: Str = "meshMain";
 const FRAGMENT_ENTRY: Str = "illuminate";
+const COVER_ENTRY: Str = "cover";
+const RESOLVE_ENTRY: Str = "resolveLight";
 const CORNERS: u32 = 3;
 // A `float4` expanded vertex and a `uint2` instance and triangle pair.
 const VERTEX_BYTES: u64 = 16;
@@ -92,22 +100,31 @@ pub copy struct NativeConfig {
     pub triangles: u32,
 }
 
-// The compiled SPIR-V of the three stages.
+// The compiled SPIR-V of the stages. `cover` and `resolve` are empty for
+// forward lighting. Deferred lighting takes them, and a `fragment`, from the
+// module built with `LOCAL_LIGHTING`, on a device where
+// `native_deferred_supported`.
 pub struct NativeShaders {
     pub expand: ChunkSeq[u8],
     pub mesh: ChunkSeq[u8],
     pub fragment: ChunkSeq[u8],
+    pub cover: ChunkSeq[u8],
+    pub resolve: ChunkSeq[u8],
 }
 
 // The scene the pass reads: the instance tiles and triangle table as storage
 // buffers with device addresses, the color view it draws into and the image
-// and view of the `Depth32Float` target of the same size it clears.
+// and view of the `Depth32Float` target of the same size it clears. Deferred
+// lighting also clears a material target of that size, made with
+// `native_material_create`; forward lighting takes 0 for it.
 pub copy struct NativeInputs {
     pub tiles: Region,
     pub geometry: Region,
     pub color_view: u64,
     pub depth_image: u64,
     pub depth_view: u64,
+    pub material_image: u64,
+    pub material_view: u64,
 }
 
 // The triangles `first..end` that one instance draws.
@@ -122,6 +139,8 @@ copy struct Handles {
     layout: u64,
     compute: u64,
     graphics: u64,
+    // 0 for forward lighting.
+    lighting: u64,
     pool: u64,
     command: u64,
     bottom: u64,
@@ -171,6 +190,25 @@ pub fn native_supported(in d: Device) -> bool {
         && has_flag(in d, FLAG_MESH_SHADER)
         && has_flag(in d, FLAG_RAY_QUERY)
         && has_flag(in d, FLAG_DESCRIPTOR_BUFFER)
+}
+
+// Whether the native path can also defer its lighting.
+pub fn native_deferred_supported(in d: Device) -> bool {
+    native_supported(in d) && has_flag(in d, FLAG_LOCAL_READ)
+}
+
+// The material target of a deferred pass of `width` by `height`: albedo and
+// light energy, read back as an input attachment.
+pub fn native_material_create(in d: Device, width: u32, height: u32) -> GpuTexture
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let info = TextureInfo {
+        width,
+        height,
+        mip_levels: 1,
+        array_layers: 1,
+        format: Format::Rgba16Float,
+    };
+    texture_create_with(in d, info, ImageUsage::InputAttachment)
 }
 
 // The device address range of `size` bytes of a buffer with device addresses.
@@ -228,6 +266,7 @@ fn limits_of(in d: Device) -> Limits
                 in s,
                 table_at + DescriptorBufferProperties::AccelerationStructureSize,
             ),
+            input: get64(in s, table_at + DescriptorBufferProperties::InputAttachmentSize),
         },
     };
     release(in s);
@@ -287,6 +326,8 @@ copy struct Modules {
     expand: u64,
     mesh: u64,
     fragment: u64,
+    cover: u64,
+    resolve: u64,
 }
 
 fn load_modules(in d: Device, in shaders: NativeShaders, inout m: Modules)
@@ -300,12 +341,23 @@ fn load_modules(in d: Device, in shaders: NativeShaders, inout m: Modules)
     let fragment = shader_module(in d, shaders.fragment.as_slice());
     check(fragment.rc, Call::CreateShaderModule);
     m.fragment = fragment.value;
+    if shaders.cover.is_empty() {
+        return;
+    }
+    let cover = shader_module(in d, shaders.cover.as_slice());
+    check(cover.rc, Call::CreateShaderModule);
+    m.cover = cover.value;
+    let resolve = shader_module(in d, shaders.resolve.as_slice());
+    check(resolve.rc, Call::CreateShaderModule);
+    m.resolve = resolve.value;
 }
 
 fn destroy_modules(in d: Device, m: Modules) eff [Ffi[IgnisVk]] {
     IgnisVk::vkDestroyShaderModule(d.device, m.expand, 0);
     IgnisVk::vkDestroyShaderModule(d.device, m.mesh, 0);
     IgnisVk::vkDestroyShaderModule(d.device, m.fragment, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, m.cover, 0);
+    IgnisVk::vkDestroyShaderModule(d.device, m.resolve, 0);
 }
 
 fn make_pipelines(in d: Device, m: Modules, inout h: Handles)
@@ -319,17 +371,39 @@ fn make_pipelines(in d: Device, m: Modules, inout h: Handles)
     );
     check(compute.rc, Call::CreateComputePipeline);
     h.compute = compute.value;
+    let deferred = m.cover != 0;
+    let targets = Targets {
+        material: if deferred {
+            vk_format(Format::Rgba16Float)
+        } else {
+            0
+        },
+        color: vk_format(Format::Rgba8Unorm),
+        depth: vk_format(Format::Depth32Float),
+    };
     let graphics = mesh_pipeline(
         in d,
-        MeshStages { mesh: m.mesh, fragment: m.fragment },
+        Stages { first: m.mesh, fragment: m.fragment },
         in MESH_ENTRY.as_bytes(),
         in FRAGMENT_ENTRY.as_bytes(),
         h.layout,
-        vk_format(Format::Rgba8Unorm),
-        vk_format(Format::Depth32Float),
+        targets,
     );
     check(graphics.rc, Call::CreateGraphicsPipeline);
     h.graphics = graphics.value;
+    if !deferred {
+        return;
+    }
+    let lighting = lighting_pipeline(
+        in d,
+        Stages { first: m.cover, fragment: m.resolve },
+        in COVER_ENTRY.as_bytes(),
+        in RESOLVE_ENTRY.as_bytes(),
+        h.layout,
+        targets,
+    );
+    check(lighting.rc, Call::CreateGraphicsPipeline);
+    h.lighting = lighting.value;
 }
 
 // The pipelines, the command buffer and the arena layout.
@@ -339,7 +413,8 @@ fn prepare(
     in shaders: NativeShaders,
     inout h: Handles,
 ) -> Planned eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    if !native_supported(in d) {
+    let deferred = !shaders.cover.is_empty();
+    if !native_supported(in d) || (deferred && !native_deferred_supported(in d)) {
         return fail_with(Kind::Unavailable, Missing::NativePath, 0);
     }
     let limits = limits_of(in d);
@@ -351,13 +426,13 @@ fn prepare(
     {
         return fail_with(Kind::InvalidDesc, Desc::NativeCapacity, widen_i64(config.triangles));
     }
-    let set = native_set_layout(in d);
+    let set = native_set_layout(in d, deferred);
     check(set.rc, Call::CreateDescriptorSetLayout);
     h.set_layout = set.value;
     let layout = pipeline_layout(in d, set.value);
     check(layout.rc, Call::CreatePipelineLayout);
     h.layout = layout.value;
-    let mut modules = Modules { expand: 0, mesh: 0, fragment: 0 };
+    let mut modules = Modules { expand: 0, mesh: 0, fragment: 0, cover: 0, resolve: 0 };
     let built = handle Fail[VkError] in {
         load_modules(in d, in shaders, inout modules);
         make_pipelines(in d, modules, inout h);
@@ -385,6 +460,7 @@ fn release_handles(in d: Device, h: Handles) eff [Ffi[IgnisVk]] {
     if h.pool != 0 {
         pool_destroy(in d, h.pool);
     }
+    IgnisVk::vkDestroyPipeline(d.device, h.lighting, 0);
     IgnisVk::vkDestroyPipeline(d.device, h.graphics, 0);
     IgnisVk::vkDestroyPipeline(d.device, h.compute, 0);
     IgnisVk::vkDestroyPipelineLayout(d.device, h.layout, 0);
@@ -502,6 +578,7 @@ fn descriptors(
         planned.limits.sizes,
         in regions.as_slice(),
         world,
+        inputs.material_view,
         inout table,
     );
     raw_buffer_write(h.arena, address - base, in table.as_slice());
@@ -530,6 +607,9 @@ fn finish(
             layout: h.layout,
             compute: h.compute,
             graphics: h.graphics,
+            lighting: h.lighting,
+            material_image: inputs.material_image,
+            material_view: inputs.material_view,
             table_address: table,
             table_usage: arena_usage()
                 | BufferUsage::StorageBuffer
@@ -561,6 +641,7 @@ pub fn native_create(
         layout: 0,
         compute: 0,
         graphics: 0,
+        lighting: 0,
         pool: 0,
         command: 0,
         bottom: 0,

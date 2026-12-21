@@ -2,13 +2,18 @@
 // compute kernels. Each check prints one line and the program exits 0 only when
 // every check passed. The Vulkan validation layer
 // (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) reports its errors on its
-// own; the CI task fails on any of them. The three arguments, when given, are
-// the SPIR-V of the native mesh module's expand, mesh and fragment stages.
+// own; the CI task fails on any of them. The arguments, when given, are
+// the SPIR-V of the native mesh module's expand, mesh and fragment stages,
+// then of the deferred build's fragment, cover and resolve stages.
 use @vesper-std/env::arg_bytes;
 use @vesper-std/fs::{IoError, read_path, write_stdout};
-use @vesper/ignis-vulkan-device::device::{Device, close, config_default, open};
+use @vesper/ignis-vulkan-device::device::{Device, Validation, close, config_default, open};
 use @vesper/ignis-vulkan-device::error::{VkError, is_ok};
-use @vesper/ignis-vulkan-device::native::{NativeShaders, native_supported};
+use @vesper/ignis-vulkan-device::native::{
+    NativeShaders,
+    native_deferred_supported,
+    native_supported,
+};
 use @vesper/ignis-vulkan-render::renderer::{
     Receipt,
     Renderer,
@@ -52,6 +57,10 @@ const LAST: u32 = 16;
 const EXPAND_ARGUMENT: u64 = 1;
 const MESH_ARGUMENT: u64 = 2;
 const FRAGMENT_ARGUMENT: u64 = 3;
+// The stages of the deferred lighting build.
+const DEFERRED_ARGUMENT: u64 = 4;
+const COVER_ARGUMENT: u64 = 5;
+const RESOLVE_ARGUMENT: u64 = 6;
 // How far a channel of the native path may be from the compute path's.
 const CHANNEL_TOLERANCE: u8 = 2;
 // A quiet NaN.
@@ -602,6 +611,78 @@ fn mesh_frames(in d: Device, in shaders: NativeShaders) -> bool
     }
 }
 
+// The mesh path with the stages at the given argument places, `cover` and
+// `resolve` empty for forward lighting.
+fn native_stages(
+    fragment: u64,
+    sink cover: ChunkSeq[u8],
+    sink resolve: ChunkSeq[u8],
+) -> Option[NativeShaders] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let expand = match argument_file(EXPAND_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    let mesh = match argument_file(MESH_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    match argument_file(fragment) {
+        Option::Some(fragment) => Option::Some(
+            NativeShaders { expand, mesh, fragment, cover, resolve },
+        ),
+        Option::None => Option::None,
+    }
+}
+
+fn check_forward(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
+    let none = ChunkSeq::new[u8]();
+    let empty = ChunkSeq::new[u8]();
+    match native_stages(FRAGMENT_ARGUMENT, sink none, sink empty) {
+        Option::Some(shaders) => mesh_frames(in d, in shaders),
+        Option::None => expect(false, in "native: the stages are read"),
+    }
+}
+
+// Deferred lighting on a device of its own without validation, since layers
+// older than 1.3.276 do not know the local reads it uses.
+fn check_deferred() -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[LibC],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Fail[VkError],
+        Fail[RuntimeError],
+        Fail[ArithOverflow]
+    ] {
+    match arg_bytes(DEFERRED_ARGUMENT) {
+        Option::Some(_) => {},
+        Option::None => return say(in "native: no deferred kernels given, skipped"),
+    }
+    let cover = match argument_file(COVER_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the cover stage is read"),
+    };
+    let resolve = match argument_file(RESOLVE_ARGUMENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return expect(false, in "native: the resolve stage is read"),
+    };
+    let shaders = match native_stages(DEFERRED_ARGUMENT, sink cover, sink resolve) {
+        Option::Some(shaders) => shaders,
+        Option::None => return expect(false, in "native: the deferred stages are read"),
+    };
+    let mut config = config_default();
+    config.validation = Validation::Off;
+    let d = open(in config);
+    let ok = if native_deferred_supported(in d) {
+        mesh_frames(in d, in shaders)
+    } else {
+        say(in "native: the device cannot defer lighting, skipped")
+    };
+    close(in d);
+    ok
+}
+
 fn check_native(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], Ffi[StdEnv]] {
     match arg_bytes(EXPAND_ARGUMENT) {
         Option::Some(_) => {},
@@ -610,19 +691,7 @@ fn check_native(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs], 
     if !native_supported(in d) {
         return say(in "native: the device has no mesh path, skipped");
     }
-    let expand = match argument_file(EXPAND_ARGUMENT) {
-        Option::Some(bytes) => bytes,
-        Option::None => return expect(false, in "native: the expand stage is read"),
-    };
-    let mesh = match argument_file(MESH_ARGUMENT) {
-        Option::Some(bytes) => bytes,
-        Option::None => return expect(false, in "native: the mesh stage is read"),
-    };
-    let fragment = match argument_file(FRAGMENT_ARGUMENT) {
-        Option::Some(bytes) => bytes,
-        Option::None => return expect(false, in "native: the fragment stage is read"),
-    };
-    mesh_frames(in d, in NativeShaders { expand, mesh, fragment })
+    check_forward(in d)
 }
 
 fn run() -> bool
@@ -642,6 +711,7 @@ fn run() -> bool
     ok = check_offscreen(in d) && ok;
     ok = check_native(in d) && ok;
     close(in d);
+    ok = check_deferred() && ok;
     if ok {
         let _ = say(in "render: slots, motion, culling, shadows and the depth pyramid");
     }
