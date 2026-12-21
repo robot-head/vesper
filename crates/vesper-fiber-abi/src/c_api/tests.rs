@@ -1,5 +1,5 @@
 use super::*;
-use crate::abi::{OP_READ, OP_YIELD, exit};
+use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES, exit};
 
 /// The effect number the test entry's one handler installs.
 const EFFECT: u32 = 7;
@@ -7,6 +7,8 @@ const EFFECT: u32 = 7;
 const READ_LEN: u64 = 4;
 const READ_AT: u64 = 8;
 const FRAME_BYTES: u64 = 16;
+/// Capacity of the buffer the last error is read into.
+const ERROR_BYTES: usize = 256;
 
 /// Yield, read `READ_LEN` bytes at `READ_AT`, report their little-endian
 /// value plus `arg`. An errno exits `FAILED` with the errno as the result; a
@@ -50,14 +52,14 @@ fn create(arg: u64, evidence: u64) -> u64 {
 }
 
 fn error() -> String {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; ERROR_BYTES];
     // SAFETY: the buffer holds its length.
     let len = unsafe { vesper_fiber_last_error(buf.as_mut_ptr(), buf.len()) };
     String::from_utf8(buf[..len as usize].to_vec()).unwrap()
 }
 
-fn read(handle: u64, offset: u64) -> (u64, [u8; 8]) {
-    let mut buf = [0u8; 8];
+fn read(handle: u64, offset: u64) -> (u64, [u8; WORD_BYTES]) {
+    let mut buf = [0u8; WORD_BYTES];
     // SAFETY: the buffer holds its length.
     let status = unsafe { vesper_fiber_data_read(handle, offset, buf.as_mut_ptr(), buf.len()) };
     (status, buf)
