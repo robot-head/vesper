@@ -1,0 +1,133 @@
+"""Require every native corpus entry on all hosted SH7 targets."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_CORPUS = "/tests/gate/native-object/data/corpus.list"
+_FIXTURES = "/tests/fixtures/stage2_executable/"
+_HOST = "x86_64-unknown-linux-gnu"
+_ARM = "aarch64-unknown-linux-gnu"
+_MAC = ["x86_64-apple-darwin", "aarch64-apple-darwin"]
+_HOSTED = [_HOST, _ARM, "x86_64-pc-windows-msvc"] + _MAC
+_FLOAT_CASES = ["hosted_effect_fmod", "hosted_closure_fmod"]
+_FLOAT = " -> f64"
+_REGION_FAULT = 70
+_FAULT_PREFIX = "vesper: native region fault:"
+_CALLERS = {
+    "": "UNIT",
+    "->i64": "WORD",
+    "->u64": "WORD",
+    "->bool": "BOOL",
+    "->f64": "FLOAT",
+    "->String": "STRING",
+    "->Empty": "RESULT_WORDS=1",
+    "->(i64,i64)": "RESULT_WORDS=2",
+    "->(u32,u64,i64)": "RESULT_WORDS=3",
+    "->(i64,i64,i64,u64)": "RESULT_WORDS=4",
+    "->(i64,i64,i64,bool)": "RESULT_WORDS=4",
+    "->(u8,u8,u64,u64,i64,i64,i64)": "RESULT_WORDS=7",
+    "->(Option[Option[i64]],Option[Option[u8]],i64,i64,i64)": "RESULT_WORDS=9",
+    "->(bool,bool,bool,bool,bool,bool,(bool,bool,bool))": "RESULT_WORDS=9",
+    "->(i64,bool,u8,Pair[u32],i64,bool,(i64,i64))": "RESULT_WORDS=9",
+    "->(f64,f64,f64,f64,f64,f64,(bool,bool,bool,bool,bool,bool),(bool,bool,bool,bool,bool,bool),bool,f64)": "RESULT_WORDS=20",
+    "->((u8,u8),(u16,u16),(u32,u32),(u64,u64),(usize,usize),(i8,i8),(i16,i16),(i32,i32),(i64,i64),(isize,isize))": "RESULT_WORDS=20"
+}
+
+def _layout(raw):
+    # An erased allocation permission adds no argument to the C caller.
+    before, separator, row = raw.rpartition("eff")
+    if separator and before and not before[-1].strip() and row.strip().startswith("[") and row.strip().endswith("]") and row.strip()[1:-1].strip() == "Alloc":
+        raw = before
+    result = "".join(raw.split())
+    if result.endswith(",)") and "," in result[:-2]:
+        result = result[:-2] + ")"
+    return _CALLERS.get(result)
+
+def _caller(text):
+    _, entry, rest = text.partition("fn main()")
+    signature, body, _ = rest.partition("{")
+    layout = _layout(signature)
+    if not entry or not body or not layout:
+        fail("No native caller for " + signature)
+    return "-D" + layout
+
+def _program(ctx, root, runner, obj, caller, reference):
+    tools = runner or {"link": ["cc"], "run": []}
+    args = [caller, root + _FIXTURES + "entry.c", "-Wl,--wrap=main", obj]
+    if reference:
+        archive = ctx.std.env.var("VESPER_AARCH64_REFERENCE_FIBER_ABI" if runner else "VESPER_REFERENCE_FIBER_ABI")
+        if archive:
+            args.append(root_path(root, archive))
+    binary = obj + ".exe"
+    link = tools["link"]
+    check(ctx, link[0], link[1:] + args + ["-lm", "-o", binary], root)
+    run = tools["run"] + [binary]
+    output = command(ctx, run[0], run[1:], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    code = output.status.code
+    if code != 0 and not (code == _REGION_FAULT and output.stderr.startswith(_FAULT_PREFIX)):
+        fail("Unusable native execution: " + binary + " " + output.stderr)
+    return code, output.stdout, output.stderr
+
+def _emit(ctx, root, inputs, compiler, target, source, obj, realtime, reference):
+    args = ["emit", "--emit", "object", "--target", target]
+    check(ctx, compiler, args + [source, "-o", obj], root)
+    interface = json.decode(capture(ctx, inputs.observer, [target, obj], root))
+    symbol = "_main" if target in _MAC else "main"
+    if symbol not in interface["functions"]:
+        fail("No main definition in " + obj)
+    if not realtime:
+        return
+    if not any([name in interface["imports"] for name in ["fmod", "_fmod"]]):
+        fail("Missing floating remainder relocation in " + obj)
+    refused = obj + ".rejected.o"
+    result = command(ctx, compiler, args + [realtime, "-o", refused], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    finding = "error[realtime/rt-unknown-callee]" in result.stderr and "`fmod`" in result.stderr
+    declined = not reference and "stage=native_backend" in result.stderr
+    if result.status.code != 1 or result.stdout or ctx.std.fs.exists(refused) or not (finding or declined):
+        fail("Expected a Realtime rejection without an object: " + result.stderr)
+
+def _entries(ctx, root):
+    entries = ctx.std.fs.read_to_string(root + _CORPUS).splitlines()
+    if not entries or len(entries) != len({path: True for path in entries}):
+        fail("Empty or duplicate native corpus")
+    return entries
+
+def qualify_corpus(ctx, root, inputs, candidate, reference):
+    """Inspect every definition and compare linked results on configured hosts."""
+    work = scratch_dir(ctx, "sh7-corpus-")
+    entries = _entries(ctx, root)
+    controls = [_FIXTURES[1:] + name + ".ves" for name in _FLOAT_CASES]
+    count = 0
+    for index, path in enumerate(entries + controls):
+        source = root + "/" + path
+        text = ctx.std.fs.read_to_string(source)
+        caller = _caller(text)
+        realtime = None
+        if path in controls:
+            realtime = work + "/rt-%d.ves" % index
+            ctx.std.fs.write(realtime, text.replace(_FLOAT, _FLOAT + " eff [Realtime]"))
+        for target in _HOSTED:
+            prefix = work + "/%d-%s" % (index, target)
+            left = prefix + ".o"
+            right = prefix + "-reference.o"
+            _emit(ctx, root, inputs, reference, target, source, right, realtime, True)
+            _emit(ctx, root, inputs, candidate, target, source, left, realtime, False)
+            runner = inputs.tools.get(_ARM) if target == _ARM else None
+            if target == _HOST or runner:
+                oracle = _program(ctx, root, runner, right, caller, True)
+                if _program(ctx, root, runner, left, caller, False) != oracle:
+                    fail("Linked native program differs: " + path + " on " + target)
+            count += 2 if realtime else 1
+    return count
+
+def test_corpus_callers(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    for path in _entries(ctx, root):
+        _caller(ctx.std.fs.read_to_string(root + "/" + path))
+    for pair in ["(i64,i64)", "(\n i64,\n i64,\n)", "(i64, i64,) eff [Alloc]"]:
+        if _layout(" -> " + pair) != "RESULT_WORDS=2":
+            fail("Tuple layout was rejected")
+    if _layout(" -> u64 eff [Alloc]") != "WORD":
+        fail("Erasing Alloc changed the return layout")
+    for bad in ["(i64,)", "(i64, f64,)", "(i64,) eff [Alloc]", "u64eff[Alloc]", "u64 eff [Realtime]", "u64 eff [heap: Alloc]", "u64 eff [Alloc, Fail[RuntimeError]]"]:
+        if _layout(" -> " + bad):
+            fail("Unknown native caller accepted: " + bad)

@@ -18,8 +18,10 @@ const X86_WINDOWS: &str = "x86_64-pc-windows-msvc";
 
 /// Hosted targets qualified by both the Stage 2 native corpus and the
 /// exported library ABI. Keep the output checks in `inspect` common to both.
+#[cfg(test)]
 pub(super) const HOSTED_TARGETS: [&str; 5] = [X86_LINUX, ARM_LINUX, X86_MAC, ARM_MAC, X86_WINDOWS];
 
+#[cfg(test)]
 pub(super) fn require_function(target: &str, bytes: &[u8], name: &str) -> Result<(), String> {
     let interface = inspect(bytes, target).map_err(|e| format!("{target}: {e}"))?;
     let symbol = match target {
@@ -37,9 +39,9 @@ pub(super) fn require_function(target: &str, bytes: &[u8], name: &str) -> Result
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Interface<'a> {
-    riscv_abi: u32,
+    pub(super) riscv_abi: u32,
     pub(super) functions: BTreeSet<&'a str>,
-    data: BTreeSet<&'a str>,
+    pub(super) data: BTreeSet<&'a str>,
     pub(super) imports: BTreeSet<&'a str>,
 }
 
@@ -125,6 +127,7 @@ pub(super) fn inspect<'a>(
     Ok(interface)
 }
 
+#[cfg(test)]
 pub(super) fn compare(target: &str, ours: &[u8], reference: &[u8]) -> Result<(), String> {
     let ours = inspect(ours, target).map_err(|e| format!("candidate {target}: {e}"))?;
     let reference = inspect(reference, target).map_err(|e| format!("reference {target}: {e}"))?;
@@ -136,6 +139,7 @@ pub(super) fn compare(target: &str, ours: &[u8], reference: &[u8]) -> Result<(),
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn fixture(export: &str, length: usize, import: Option<&str>) -> Vec<u8> {
     use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
     use object::{
