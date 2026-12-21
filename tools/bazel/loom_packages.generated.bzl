@@ -64,6 +64,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-chorus-durable",
     "packages/vesper-chorus-durable-probe",
     "packages/vesper-chorus-replica-probe",
+    "packages/vesper-chorus-sim",
     "packages/vesper-chroma-kit",
     "packages/vesper-chroma-wasm",
     "packages/vesper-cli",
