@@ -32,6 +32,17 @@ LOOM_CRATES = {
             directory = "vesper/boot",
         ),
         struct(
+            name = "cas_package",
+            directory = "vesper/cas",
+            deps = [
+                "//crates/vesper-aether:artifact_package",
+                "//crates/vesper-aether:hotset_package",
+                "//crates/vesper-aether:snapshot_package",
+                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-cas-store:package",
+            ],
+        ),
+        struct(
             name = "core_package",
             directory = "vesper/core",
         ),
