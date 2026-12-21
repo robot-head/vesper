@@ -284,7 +284,7 @@ impl Abi for crate::port_types::PackedFault {
             crate::port_types::PackedFault::Limit => {
                 out[0] = 0;
             }
-            crate::port_types::PackedFault::Overflow => {
+            crate::port_types::PackedFault::RingOverflow => {
                 out[0] = 1;
             }
             crate::port_types::PackedFault::Full => {
@@ -313,7 +313,7 @@ impl Abi for crate::port_types::PackedFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::PackedFault::Limit,
-            1 => crate::port_types::PackedFault::Overflow,
+            1 => crate::port_types::PackedFault::RingOverflow,
             2 => crate::port_types::PackedFault::Full,
             3 => crate::port_types::PackedFault::NotAvailable,
             4 => crate::port_types::PackedFault::IncompleteChain,
@@ -852,7 +852,7 @@ impl Abi for crate::port_types::VqFault {
             crate::port_types::VqFault::Limit => {
                 out[0] = 0;
             }
-            crate::port_types::VqFault::Overflow => {
+            crate::port_types::VqFault::RingOverflow => {
                 out[0] = 1;
             }
             crate::port_types::VqFault::Full => {
@@ -908,7 +908,7 @@ impl Abi for crate::port_types::VqFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::VqFault::Limit,
-            1 => crate::port_types::VqFault::Overflow,
+            1 => crate::port_types::VqFault::RingOverflow,
             2 => crate::port_types::VqFault::Full,
             3 => crate::port_types::VqFault::IncompleteChain,
             4 => crate::port_types::VqFault::UnsupportedFlags,
