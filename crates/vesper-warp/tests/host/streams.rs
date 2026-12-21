@@ -586,12 +586,12 @@ fn peer_violations_are_typed_transport_errors() {
 
 #[test]
 fn crypto_streams_reassemble_per_space() {
+    const CRYPTO_BUFFER_BYTES: usize = 4096;
     sample::collect("streams/crypto_streams_reassemble_per_space", || {
         let (mut c, mut s) = pair(StreamConfig::default());
         let msg: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
         for space in PnSpace::ALL {
-            let cs = c.crypto_mut(space);
-            sample::sample("write", &(cs.write(&msg)));
+            sample::sample("write", &c.crypto_write(space, &msg));
         }
         // Initial and Handshake data is built by the handshake layer; 1-RTT
         // CRYPTO goes through `fill`.
@@ -612,33 +612,27 @@ fn crypto_streams_reassemble_per_space() {
         // Deliver out of order: the retransmission of the lost first packet
         // arrived last.
         frames_seen.reverse();
+        let app = PnSpace::ApplicationData;
         for (off, data) in &frames_seen {
-            s.on_crypto_frame(PnSpace::ApplicationData, *off, data)
-                .unwrap();
+            s.on_crypto_frame(app, *off, data).unwrap();
         }
         let mut out = vec![0u8; 5000];
-        let n = s.crypto_mut(PnSpace::ApplicationData).read(&mut out);
-        sample::pair("bytes", &(&out[..n]), &(&msg[..4096]));
-        sample::sample(
-            "acknowledged",
-            &(c.crypto(PnSpace::ApplicationData)
-                .send_buffer()
-                .acked_prefix()
-                == 4096),
-        );
+        let n = s.crypto_read(app, &mut out);
+        sample::pair("bytes", &out[..n], &msg[..CRYPTO_BUFFER_BYTES]);
+        sample::sample("pending_after_ack", &c.crypto_has_data(app));
+        sample::sample("refill", &c.crypto_write(app, &msg));
         // The handshake spaces' buffers are independent.
-        let hs = c.crypto_mut(PnSpace::Handshake);
         let mut buf = [0u8; 1200];
-        let (n, off, len) = hs.write_frame(&mut buf).unwrap();
+        let (n, off, len) = c.crypto_write_frame(PnSpace::Handshake, &mut buf).unwrap();
         sample::sample("offset", &(off));
         s.on_crypto_frame(PnSpace::Handshake, off, &buf[n - len..n])
             .unwrap();
         sample::pair(
             "handshake",
-            &(s.crypto(PnSpace::Handshake).readable()),
+            &s.crypto_readable(PnSpace::Handshake),
             &(len as u64),
         );
-        sample::sample("initial", &(s.crypto(PnSpace::Initial).readable()));
+        sample::sample("initial", &s.crypto_readable(PnSpace::Initial));
     })
 }
 

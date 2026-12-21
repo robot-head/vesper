@@ -188,7 +188,7 @@ fn raised_parameters_raise_the_credit_of_open_streams() {
             peer.initial_max_stream_data_bidi_remote += 1;
             peer.initial_max_stream_data_uni += 2;
             c.raise_peer_params(peer).unwrap();
-            let credit = |id| c.send_stream(id).unwrap().max_data();
+            let credit = |id| c.send_max_data(id).unwrap();
             sample::pair(
                 "bidi",
                 &(credit(bidi)),
@@ -211,7 +211,7 @@ fn a_peer_bidi_stream_takes_the_bidi_local_credit() {
             // Client-initiated bidirectional stream 0.
             let data = [0u8; 1];
             s.on_frame(&stream(0, 0, &data, false)).unwrap();
-            sample::sample("credit", &(s.send_stream(0).unwrap().max_data()));
+            sample::sample("credit", &s.send_max_data(0).unwrap());
             sample::pair("ready", &(s.send_state(0)), &(Some(SendState::Ready)));
         },
     )
