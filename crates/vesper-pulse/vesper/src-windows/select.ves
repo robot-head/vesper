@@ -4,8 +4,18 @@ use self::{DriverKind, Operation, Preference, RequestId, driver_kind_compiled};
 use self::iocp_driver::{
     IoCompletion,
     IocpDriver,
+    io_error_bound_elsewhere,
+    io_error_bound_in_flight,
+    io_error_buffer_too_long,
+    io_error_cannot_rebind,
+    io_error_foreign_packet,
+    io_error_ids_exhausted,
     io_error_invalid_entries,
+    io_error_invalid_length,
     io_error_missing_system,
+    io_error_offload_busy,
+    io_error_queue_full,
+    io_error_unknown_event,
     iocp_driver_cancel,
     iocp_driver_cancel_all,
     iocp_driver_close,
@@ -16,12 +26,26 @@ use self::iocp_driver::{
 };
 use self::iocp_registry::{block_alloc, block_free};
 
+const QUEUE_FULL_TEXT: Str = "I/O submission queue is full";
+const IDS_EXHAUSTED_TEXT: Str = "I/O request IDs exhausted";
+const INVALID_LENGTH_TEXT: Str = "kernel returned an invalid I/O length";
+const UNKNOWN_EVENT_TEXT: Str = "unknown or duplicate I/O completion";
+const INVALID_ENTRIES_TEXT: Str = "I/O queue must have entries";
+const BUFFER_TOO_LONG_TEXT: Str = "I/O buffer exceeds u32 length";
+const FOREIGN_PACKET_TEXT: Str = "completion packet for an OVERLAPPED this driver does not own";
+const BOUND_IN_FLIGHT_TEXT: Str = "handle has I/O in flight on another Pulse completion port";
+const BOUND_ELSEWHERE_TEXT: Str = "handle is bound to another completion port";
+const CANNOT_REBIND_TEXT: Str = "handle is bound to another Pulse completion port and this OS cannot rebind it";
+const OFFLOAD_BUSY_TEXT: Str = "all IOCP offload threads are busy with synchronous handles";
+const MISSING_SYSTEM_TEXT: Str = "the Windows functions the driver needs are missing";
 const OS_ERROR_OPEN: Str = " (os error ";
 const OS_ERROR_CLOSE: Str = ")";
-const MISSING_SYSTEM_TEXT: Str = "the Windows functions the driver needs are missing";
 const NO_MESSAGE_TEXT: Str = "unknown Windows error";
 const DECIMAL: u64 = 10;
 const ASCII_ZERO: u64 = 48;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
 // `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS`.
 const FORMAT_FLAGS: u32 = 4608;
 // The system default language.
@@ -222,7 +246,7 @@ fn push_decimal(inout text: ChunkSeq[u8], value: u64) {
 }
 
 fn is_space(byte: u8) -> bool {
-    byte == 32 || (byte >= 9 && byte <= 13)
+    byte == SPACE || (byte >= TAB && byte <= CARRIAGE_RETURN)
 }
 
 // The system's message for `code`, without trailing space.
@@ -269,11 +293,44 @@ fn system_message(code: u32) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
     text
 }
 
+// The words of the Rust driver for a failure the driver finds itself, or
+// empty for an error of the system.
+fn driver_message(errno: u32) -> Str {
+    if errno == io_error_queue_full() {
+        QUEUE_FULL_TEXT
+    } else if errno == io_error_ids_exhausted() {
+        IDS_EXHAUSTED_TEXT
+    } else if errno == io_error_invalid_length() {
+        INVALID_LENGTH_TEXT
+    } else if errno == io_error_unknown_event() {
+        UNKNOWN_EVENT_TEXT
+    } else if errno == io_error_invalid_entries() {
+        INVALID_ENTRIES_TEXT
+    } else if errno == io_error_buffer_too_long() {
+        BUFFER_TOO_LONG_TEXT
+    } else if errno == io_error_foreign_packet() {
+        FOREIGN_PACKET_TEXT
+    } else if errno == io_error_bound_in_flight() {
+        BOUND_IN_FLIGHT_TEXT
+    } else if errno == io_error_bound_elsewhere() {
+        BOUND_ELSEWHERE_TEXT
+    } else if errno == io_error_cannot_rebind() {
+        CANNOT_REBIND_TEXT
+    } else if errno == io_error_offload_busy() {
+        OFFLOAD_BUSY_TEXT
+    } else if errno == io_error_missing_system() {
+        MISSING_SYSTEM_TEXT
+    } else {
+        ""
+    }
+}
+
 // The text of a driver's error, as Rust's `io::Error` displays it.
 pub fn io_error_text(errno: u32) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if errno == io_error_missing_system() {
-        text.extend(in MISSING_SYSTEM_TEXT.as_bytes());
+    let own = driver_message(errno);
+    if own.as_bytes().len() != 0 {
+        text.extend(in own.as_bytes());
         return text;
     }
     let message = system_message(errno);
