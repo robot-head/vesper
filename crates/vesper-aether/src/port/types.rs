@@ -245,7 +245,7 @@ impl From<HotFault> for crate::hotset::HotSetError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFault {
     Limit,
-    Overflow,
+    RingOverflow,
     Full,
     NotAvailable,
     IncompleteChain,
@@ -260,7 +260,7 @@ impl From<PackedFault> for crate::virtio::QueueError {
         use crate::virtio::QueueError as Q;
         match e {
             PackedFault::Limit => Q::Limit,
-            PackedFault::Overflow => Q::Overflow,
+            PackedFault::RingOverflow => Q::Overflow,
             PackedFault::Full => Q::Full,
             PackedFault::NotAvailable => Q::NotAvailable,
             PackedFault::IncompleteChain => Q::IncompleteChain,
@@ -276,7 +276,7 @@ impl From<PackedFault> for crate::virtio::QueueError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VqFault {
     Limit,
-    Overflow,
+    RingOverflow,
     Full,
     IncompleteChain,
     UnsupportedFlags,
@@ -300,7 +300,7 @@ impl From<VqFault> for crate::virtio::QueueError {
         use crate::virtio::QueueError as Q;
         match e {
             VqFault::Limit => Q::Limit,
-            VqFault::Overflow => Q::Overflow,
+            VqFault::RingOverflow => Q::Overflow,
             VqFault::Full => Q::Full,
             VqFault::IncompleteChain => Q::IncompleteChain,
             VqFault::UnsupportedFlags => Q::UnsupportedFlags,

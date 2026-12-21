@@ -112,6 +112,16 @@ LOOM_CRATES = {
             directory = "vesper/snapshot",
         ),
         struct(
+            name = "virtio_package",
+            directory = "vesper/virtio",
+            deps = [
+                "//crates/vesper-aether:cas_package",
+                "//crates/vesper-aether:entropy_package",
+                "//crates/vesper-aether:snapshot_package",
+                "//crates/vesper-aether:virtqueue_package",
+            ],
+        ),
+        struct(
             name = "virtqueue_package",
             directory = "vesper/virtqueue",
         ),
