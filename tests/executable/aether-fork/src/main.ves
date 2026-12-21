@@ -389,6 +389,46 @@ fn share_two(inout failed: u64, inout a: ForkClone, inout b: ForkClone, in image
     check(inout failed, is_error(wrapped, CloneError::OutOfSpan), 61);
     check(inout failed, a.private_page_count() == before, 62);
     other_image(inout failed, inout a, in image);
+    twin_image(inout failed, inout a);
+}
+
+// The memory of `sharing` with its last page changed.
+fn changed_memory() -> QuiescedMemory {
+    let mut frozen = memory(MEMORY_PAGES -% 1, GENID_PAGE, GENID_OFFSET);
+    let page = filled(PAGE_BYTES, 0x77);
+    let _ = frozen.push_page(in page.as_slice());
+    frozen
+}
+
+// A second authority with the first one's instance issues the same generation
+// ids, so only the contents tell the two images apart.
+fn twin_image(inout failed: u64, inout clone: ForkClone) {
+    let root_bytes = filled(32, 6);
+    match root_key(in root_bytes.as_slice()) {
+        Option::None => check(inout failed, false, 68),
+        Option::Some(root) => {
+            let mut authority = fork_authority(0xfeed);
+            match authority.boot_sealer(in root) {
+                Result::Err(_) => check(inout failed, false, 69),
+                Result::Ok(sealer) => {
+                    let frozen = changed_memory();
+                    match quiesce_and_snapshot(sink sealer, sink frozen) {
+                        Result::Err(refusal) => {
+                            let SnapshotRefusal { error: _, sealer } = refusal;
+                            sealer.retire();
+                            check(inout failed, false, 102);
+                        },
+                        Result::Ok(twin) => {
+                            let mut output = filled(1, 0);
+                            let read = clone.read(in twin, 0, inout output.as_slice_mut());
+                            check(inout failed, is_error(read, CloneError::OtherImage), 103);
+                        },
+                    }
+                },
+            }
+            root.retire();
+        },
+    }
 }
 
 // A clone refuses an image it was not forked from.
@@ -600,6 +640,17 @@ fn check_fills(inout failed: u64, in clone: ForkClone, in image: SnapshotImage) 
     match clone.fill(in image, MEMORY_PAGES, inout page.as_slice_mut()) {
         Result::Err(error) => check(inout failed, same_error(error, CloneError::OutOfSpan), 100),
         Result::Ok(_) => check(inout failed, false, 101),
+    }
+    // A buffer that cannot hold a page is refused, whether the page is the
+    // clone's own or the snapshot's.
+    let mut short = filled(PAGE_BYTES -% 1, 0);
+    match clone.fill(in image, GENID_PAGE, inout short.as_slice_mut()) {
+        Result::Err(error) => check(inout failed, same_error(error, CloneError::OutOfSpan), 104),
+        Result::Ok(_) => check(inout failed, false, 105),
+    }
+    match clone.fill(in image, 0, inout short.as_slice_mut()) {
+        Result::Err(error) => check(inout failed, same_error(error, CloneError::OutOfSpan), 106),
+        Result::Ok(_) => check(inout failed, false, 107),
     }
 }
 
