@@ -813,18 +813,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-std-driver": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fmt:package",
-                "//packages/vesper-std/fs:package",
-                "//packages/vesper-std/process:package",
-            ],
-        ),
-    ],
     "crates/vesper-tempest": [
         struct(
             name = "port_package",
