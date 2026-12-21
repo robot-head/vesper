@@ -407,7 +407,35 @@ pub fn load_protobuf_mounts(
 
 // Each span line stores two u64 byte offsets, excluding the line ending.
 const LINE_RECORD_BYTES: usize = 16;
-const LINE_WORDS: u64 = 2;
+const NEWLINE_BYTE: u8 = 10;
+
+// Sidecar generators (`vesper-schema-json`, `vesper-schema-codegen`) count
+// 1-based lines on LF only. Recover the source byte offset under that
+// convention before converting to editor UTF-16 coordinates.
+fn sidecar_offset(in bytes: Slice[u8], target_line: u64, target_column: u64) -> Option[u64] {
+    let mut line: u64 = 1;
+    let mut line_start: u64 = 0;
+    let mut i: u64 = 0;
+    while line < target_line && i < bytes.len() {
+        if bytes.try_get(i) == Option::Some(NEWLINE_BYTE) {
+            line = line +% 1;
+            line_start = i +% 1;
+        }
+        i = i +% 1;
+    }
+    if line != target_line {
+        return Option::None;
+    }
+    let mut line_end = line_start;
+    while line_end < bytes.len() && bytes.try_get(line_end) != Option::Some(NEWLINE_BYTE) {
+        line_end = line_end +% 1;
+    }
+    let column = target_column -% 1;
+    if column > line_end -% line_start {
+        return Option::None;
+    }
+    Option::Some(line_start +% column)
+}
 
 // The editor lends its snapshot and indexing limits. Never round a cursor
 // inside a surrogate pair to a nearby generated declaration.
@@ -444,23 +472,14 @@ pub fn definition_position(
     }
     handle Fail[SpanError] in {
         let lines = line_table(in source, in limits, LINE_RECORD_BYTES);
-        if origin.line > lines.len() / LINE_WORDS {
-            Option::None
-        } else {
-            let index = (origin.line -% 1) *% LINE_WORDS;
-            let start = lines.try_get(index).unwrap_or(0);
-            let end = lines.try_get(index +% 1).unwrap_or(0);
-            let column = origin.byte_column -% 1;
-            if column > end -% start {
-                Option::None
-            } else {
-                Option::Some(position(
-                    in source,
-                    in lines.as_slice(),
-                    limits.max_work,
-                    narrow_usize(start +% column),
-                ))
-            }
+        match sidecar_offset(in source.as_bytes(), origin.line, origin.byte_column) {
+            Option::Some(byte_offset) => Option::Some(position(
+                in source,
+                in lines.as_slice(),
+                limits.max_work,
+                narrow_usize(byte_offset),
+            )),
+            Option::None => Option::None,
         }
     } with {
         return value => value,
@@ -514,9 +533,15 @@ test {
             Option::Some(value) => value,
             Option::None => return false,
         };
+        let mixed = match definition_position(in origin, in "/in/doc", in "a\rb\néy", in limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
         let interior = Position { line: 1, character: 1 };
         target.line == 1
             && target.character == 1
+            && mixed.line == 2
+            && mixed.character == 1
             && preview_at(in mounts.as_slice(), in "", in preview, interior, in limits).is_none()
             && definition_position(in origin, in "/in/other", in "x\néy", in limits).is_none()
             && definition_position(in origin, in "/in/doc", in "x\n😀", in limits).is_none()
