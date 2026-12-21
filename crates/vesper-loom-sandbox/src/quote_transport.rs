@@ -1533,11 +1533,7 @@ mod port_differential {
                 let _ = black_box(limits.check_outcome(black_box(&out), 4, false));
             },
             || {
-                drop(black_box(limits.check_outcome_ref(
-                    black_box(&out),
-                    4,
-                    false,
-                )))
+                let _ = black_box(limits.check_outcome_ref(black_box(&out), 4, false));
             },
         );
         eprintln!("quote_check_outcome port/rust median {m:.3}x [{lo:.3}, {hi:.3}]");
