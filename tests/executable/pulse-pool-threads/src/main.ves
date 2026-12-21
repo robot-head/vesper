@@ -52,6 +52,8 @@ const KIND_SPIN: u64 = 6;
 const KIND_STUBBORN: u64 = 7;
 /// Yields through cancellation, then finishes.
 const KIND_LATE: u64 = 8;
+/// Writes a byte to the pipe `w6`.
+const KIND_WRITER: u64 = 9;
 
 const CANCELLED_WHILE_WAITING_FOR_IO: u8 = 2;
 const CANCELLED_WHILE_RUNNABLE: u8 = 1;
@@ -171,6 +173,11 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
             next.w1 = fiber.w1 -% 1;
             return PoolStep::PoolYield(next);
         }
+        return PoolStep::PoolComplete(one(tag));
+    }
+    if fiber.w5 == KIND_WRITER {
+        let byte = one(tag);
+        let _ = ReplayOs::write(wrapping_i32(wrapping_i64(fiber.w6)), in byte.as_slice());
         return PoolStep::PoolComplete(one(tag));
     }
     if fiber.w5 == KIND_CHILD {
@@ -647,6 +654,66 @@ fn retired_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ff
     let _ = pool_destroy(pool);
 }
 
+/// A run its last worker gave up on accepts nothing more.
+fn retired_pool(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    let pool = match pool_new(config_of(1, 0, false)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return,
+    };
+    let _ = pool_spawn_pinned(pool_spawner(pool), 0, in fiber_of(KIND_STUBBORN, 0, 0));
+    let mut choices = ChunkSeq::new[PoolDriverChoice]();
+    choices.push(
+        PoolDriverChoice::PoolLoopRing(PoolLoopPlan { delay: 1, fail_polls: ALWAYS_FAILS }),
+    );
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    loop {
+        match pool_seeded_turn(inout s) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let step = resume(sink turn);
+                pool_seeded_settle(inout s, task, sink step);
+            }
+        }
+    }
+    let _ = pool_seeded_end(inout s);
+    if is_closed(pool_spawner(pool)) {
+        words(inout buf, in "retired pool closed");
+    }
+    let _ = pool_destroy(pool);
+}
+
+/// A spawner kept past a resumption still wakes its worker, parked in a read
+/// only the child can satisfy.
+fn kept_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    let mut ends = ReplayPipe { reader: 0, writer: 0 };
+    if ReplayOs::pipe(inout ends) != 0 {
+        return;
+    }
+    let pool = match pool_new(config_of(1, 3, true)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return,
+    };
+    let mut reader = fiber_of(KIND_PIPE_READER, 0, 0);
+    reader.w6 = wrapping_u64(widen_i64(ends.reader));
+    let _ = pool_spawn(pool_spawner(pool), in reader);
+    let threads = start(pool, 1, WORKER_OS, Option::None);
+    let _ = pool_wait_started(pool);
+    let _ = ReplayOs::usleep(IDLE_PAUSE_US);
+    let mut writer = fiber_of(KIND_WRITER, 1, 0);
+    writer.w6 = wrapping_u64(widen_i64(ends.writer));
+    // What a resumption on worker 0 carries.
+    let _ = pool_spawn(PoolSpawner { base: pool.base, worker: 1 }, in writer);
+    join(in threads.as_slice());
+    let report = pool_collect(pool);
+    if report.completed.len() == 1 && report.failures.len() == 1 {
+        words(inout buf, in "parked worker woken");
+    }
+    let _ = pool_destroy(pool);
+    let _ = ReplayOs::close(ends.reader);
+    let _ = ReplayOs::close(ends.writer);
+}
+
 fn contended(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let mut config = config_of(8, 3, true);
     config.keep_results = false;
@@ -768,6 +835,8 @@ pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     fan_out(inout buf, file);
     thief(inout buf);
     retired_spawner(inout buf);
+    retired_pool(inout buf);
+    kept_spawner(inout buf);
     contended(inout buf);
     files(inout buf, file);
     cancel_reads(inout buf);
