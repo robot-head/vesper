@@ -7,18 +7,15 @@
 //!
 //! [`layout`] randomizes heap offsets, stack padding and (through a process
 //! driver) environment size per paired run and tests whether a difference
-//! survives; it does not relocate machine code. [`causal`] is a Coz-style
-//! virtual-speedup profiler for instrumented host threads. [`wire`] is the
-//! 64-byte padding-free `PmuSampleWire` record with explicit availability.
+//! survives; it does not relocate machine code. [`wire`] is the 64-byte
+//! padding-free `PmuSampleWire` record with explicit availability.
 //!
 //! This package links the Vesper port in `vesper/` in every build: the
 //! statistics, contracts, wire format and the pure folds of the drivers
-//! forward to it. The clock, the callback run loop, layout shims and the
-//! causal profiler's threads are Rust.
+//! forward to it. The clock, the callback run loop and layout shims are Rust.
 // The port is linked through the generated binding, which calls the C ABI.
 #![deny(unsafe_code)]
 mod arithmetic;
-pub mod causal;
 pub mod contract;
 pub mod contract_gate;
 mod execution;

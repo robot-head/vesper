@@ -13,7 +13,6 @@ use crate::{
     PairedSampleConfidenceError, SignedRankConfidenceSegment,
 };
 
-pub use crate::causal::ExperimentRun;
 pub use crate::contract::{ErrorKind, ParseError};
 pub use crate::contract_gate::GateError;
 pub use crate::layout::LayoutPlan;
@@ -341,6 +340,16 @@ pub fn wire_error(e: WireErr) -> crate::wire::WireError {
     }
 }
 
+/// The record and error of the causal experiment folds, which the library
+/// exports and `@vesper/bench-causal` calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExperimentRun {
+    pub elapsed_ns: u64,
+    pub global_delay_ns: u64,
+    pub effective_ns: u64,
+    pub progress: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CausalErr {
     EmptyEvidence,
@@ -501,14 +510,4 @@ pub fn verdict_code(v: crate::layout::LayoutVerdict) -> u64 {
         LayoutVerdict::DoesNotSurvive => VERDICT_DOES_NOT_SURVIVE,
         LayoutVerdict::InsufficientLayouts => VERDICT_INSUFFICIENT_LAYOUTS,
     }
-}
-
-pub fn causal_names_packed(names: &[&str]) -> (Vec<u8>, Vec<u64>) {
-    let mut bytes = Vec::new();
-    let mut lens = Vec::with_capacity(names.len());
-    for name in names {
-        bytes.extend_from_slice(name.as_bytes());
-        lens.push(name.len() as u64);
-    }
-    (bytes, lens)
 }
