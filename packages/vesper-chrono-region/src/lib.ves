@@ -29,6 +29,11 @@ const MIN_PAGE_BYTES: u64 = 4096;
 
 const MECHANISM_MPROTECT: u64 = 2;
 
+// The largest `si_code` of a fault the kernel raises (Linux's `SI_KERNEL`). A
+// signal another call sent has 0, a larger one (macOS) or a negative one
+// (Linux), which reads as larger.
+const MAX_FAULT_CODE: u64 = 128;
+
 const SIG_ERR: u64 = 18446744073709551615;
 const MAP_FAILED: u64 = 18446744073709551615;
 const NO_FILE: i32 = -1;
@@ -102,6 +107,12 @@ fn slot_address(index: u64) -> u64 {
 
 // ------------------------------------------------------------- the handler
 
+// Whether `kill`, `raise` or their like sent the signal, not an instruction.
+fn is_sent(info: u64) -> bool eff [Ffi[TrackedSys]] {
+    let code = load(info +% TrackedSys::SI_CODE_AT) & LOW_32_BITS;
+    code == 0 || code > MAX_FAULT_CODE
+}
+
 // Whether the fault is an access to a mapped page that forbids it.
 fn is_protection(sig: i32, info: u64) -> bool eff [Ffi[TrackedSys]] {
     if TrackedSys::CHECKS_FAULT_CODE == 0 {
@@ -164,9 +175,16 @@ fn hand_on(sig: i32) eff [Ffi[TrackedSys]] {
     store(REGISTRY_ADDRESS +% RESTORED_AT, 1);
 }
 
-// Async-signal-safe: loads, stores, `memset`, `mprotect` and, for a fault
-// that is not a region's, `sigaction`.
+// Async-signal-safe: loads, stores, `memset`, `mprotect` and, for a signal
+// that is not a region's, `sigaction` and `raise`.
 fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys]] {
+    // A sent signal has no instruction to run again: send it once more, to be
+    // delivered to the earlier action when this handler returns.
+    if is_sent(info) {
+        hand_on(sig);
+        let _ = TrackedSys::raise(sig);
+        return;
+    }
     let address = load(info +% TrackedSys::SI_ADDR_AT);
     if is_protection(sig, info) && !is_fetch(context, address) && service(address) {
         return;

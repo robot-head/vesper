@@ -14,6 +14,9 @@ use @vesper/chrono-region::{
 use @vesper/chrono-tracked::{TrackedError, new_unarmed, tracked_close};
 
 const STDOUT: i32 = 1;
+const SIGSEGV: i32 = 11;
+// The bits of a `waitpid` status that hold the signal that ended the child.
+const ENDING_SIGNAL: u64 = 127;
 const PASSED: Str = "region fault checks passed\n";
 const OK: u64 = 0;
 const WORD_BYTES: u64 = 8;
@@ -177,12 +180,35 @@ fn the_limit_is_reported() -> bool eff [Ffi[TrackedSys]] {
     passed
 }
 
+// With the handlers installed, a `SIGSEGV` that `raise` sends still ends a
+// process that had no handler of its own.
+fn sent_signal_still_ends_the_process() -> bool eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+    let mut region: u64 = 0;
+    if region_new(region_page_size(), inout region) != OK {
+        return false;
+    }
+    let child = ThreadSys::fork();
+    if child == 0 {
+        let _ = ThreadSys::raise(SIGSEGV);
+        ThreadSys::leave(0);
+    }
+    let mut status: u64 = 0;
+    let passed = child > 0
+        && ThreadSys::waitpid(child, inout status, 0) == child
+        && (status & ENDING_SIGNAL) == wrapping_u64(widen_i64(SIGSEGV));
+    let _ = region_free(region);
+    passed
+}
+
 fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     if !simultaneous_faults_are_exact() {
         return 1;
     }
     if !the_limit_is_reported() {
         return 2;
+    }
+    if !sent_signal_still_ends_the_process() {
+        return 3;
     }
     let (written, _) = ThreadSys::write(STDOUT, in PASSED.as_bytes());
     if written == wrapping_i64(PASSED.len()) {
