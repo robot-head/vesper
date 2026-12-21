@@ -389,6 +389,10 @@ LOOM_CRATES = {
         struct(
             name = "pulse_native_package",
             directory = "vesper",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+            vsys = [
+                "fiber.vsys",
+            ],
         ),
     ],
     "crates/vesper-flux": [
