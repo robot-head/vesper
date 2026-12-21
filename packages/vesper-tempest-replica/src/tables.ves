@@ -1,7 +1,7 @@
 // The Quarry side of a node: the table `appends` holds one row for every
 // applied log entry, in order, so the rows are the durable applied index
 // (crates/vesper-tempest/src/replica.rs).
-use @vesper/chorus::replica::replica_committed;
+use @vesper/chorus::replica::{Replica, replica_committed};
 use @vesper/chorus-durable::Entry;
 use @vesper/quarry-device::{arm_wal_cut, wal_cut_fired, wal_cut_reused};
 use @vesper/quarry-error::StoreError;
@@ -20,7 +20,6 @@ use @vesper/quarry-store::{
 };
 use @vesper/quarry-txn::{Cell, TAG_U64};
 use self::fail::{CUT_EXIT, OVERWRITE_EXIT, WorkerError, fault, fault_with, numbered, planned_exit};
-use self::node::Node;
 
 const TABLE: Str = "appends";
 const CREATE: Str = "CREATE TABLE appends (item U64)";
@@ -62,7 +61,7 @@ pub fn create_table(inout t.{store}: Tables) -> Result[bool, WorkerError] eff [F
     }
 }
 
-fn begin(inout t.{store}: Tables) -> Result[Txn, WorkerError] eff [Ffi[QuarryOs]] {
+fn begin(inout t.{store}: Tables) -> Result[Txn, WorkerError] {
     match store_begin_with(inout t.store, Isolation::Serializable) {
         Result::Ok(txn) => Result::Ok(txn),
         Result::Err(e) => Result::Err(store_fault(in e)),
@@ -112,15 +111,15 @@ pub fn check_trees(inout t.{store}: Tables) -> Result[bool, WorkerError] eff [Ff
 }
 
 // The items of a transaction of their own.
-pub fn read_values(inout t: Tables) -> Result[ChunkSeq[u64], WorkerError] eff [Ffi[QuarryOs]] {
+pub fn read_values(inout t.{store}: Tables) -> Result[ChunkSeq[u64], WorkerError]
+    eff [Ffi[QuarryOs]] {
     let mut txn = begin(inout t)?;
     let values = scan(inout t, in txn)?;
     commit(inout t, inout txn)?;
     Result::Ok(values)
 }
 
-fn insert(inout t.{store}: Tables, in txn: Txn, value: u64) -> Result[bool, WorkerError]
-    eff [Ffi[QuarryOs]] {
+fn insert(inout t.{store}: Tables, in txn: Txn, value: u64) -> Result[bool, WorkerError] {
     let mut cells = ChunkSeq::new[Cell]();
     cells.push(Cell { tag: TAG_U64, word: value, off: 0, len: 0 });
     let bytes = ChunkSeq::new[u8]();
@@ -132,28 +131,37 @@ fn insert(inout t.{store}: Tables, in txn: Txn, value: u64) -> Result[bool, Work
 
 // Applies the committed entries that are not rows yet, one transaction each,
 // and returns the applied length.
-pub fn apply(inout n.{core, raft, applied}: Node, inout t: Tables) -> Result[u64, WorkerError]
-    eff [Ffi[QuarryOs]] {
-    let committed = replica_committed(in n.core);
-    if committed < n.applied || committed > n.raft.persisted.log.len() {
+pub fn apply(
+    in core: Replica,
+    in log: Slice[Entry],
+    inout applied: u64,
+    inout t.{store}: Tables,
+) -> Result[u64, WorkerError] eff [Ffi[QuarryOs]] {
+    let committed = replica_committed(in core);
+    if committed < applied || committed > log.len() {
         return Result::Err(numbered(in "invalid Chorus commit index ", committed));
     }
-    while n.applied < committed {
-        let entry = n.raft.persisted.log.try_get(n.applied).unwrap_or(Entry { term: 0, cmd: 0 });
+    while applied < committed {
+        let entry = log.try_get(applied).unwrap_or(Entry { term: 0, cmd: 0 });
         let mut txn = begin(inout t)?;
         insert(inout t, in txn, entry.cmd)?;
         commit(inout t, inout txn)?;
-        n.applied = n.applied +% 1;
+        applied = applied +% 1;
     }
-    Result::Ok(n.applied)
+    Result::Ok(applied)
 }
 
 // Applies with the next log write cut to `keep` bytes. Only a failure returns:
 // the cut ends the process.
-pub fn apply_with_cut(inout n: Node, inout t: Tables, keep: u64) -> Result[bool, WorkerError]
-    eff [Ffi[QuarryOs]] {
+pub fn apply_with_cut(
+    in core: Replica,
+    in log: Slice[Entry],
+    inout applied: u64,
+    inout t.{store}: Tables,
+    keep: u64,
+) -> Result[bool, WorkerError] eff [Ffi[QuarryOs]] {
     arm_wal_cut(inout t.store.core.dev.fs, keep);
-    let _ = apply(inout n, inout t)?;
+    let _ = apply(in core, in log, inout applied, inout t)?;
     Result::Err(fault(in "planned cut missed the WAL write"))
 }
 
@@ -188,7 +196,8 @@ pub fn require_idle(in t: Tables) -> Result[bool, WorkerError] {
         || stats.active_txns != 0
         || stats.locks != 0
         || stats.pinned != 0
-        || stats.leaked_pins != 0 {
+        || stats.leaked_pins != 0
+    {
         return Result::Err(fault(in "outstanding Quarry resources"));
     }
     Result::Ok(true)

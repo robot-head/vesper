@@ -1,6 +1,7 @@
 // The requests of the coordinator, served over one connection
 // (`Replica::run` in crates/vesper-tempest/src/replica.rs).
 use @vesper/chorus::replica::{
+    Replica,
     replica_acknowledge,
     replica_append,
     replica_campaign,
@@ -14,6 +15,7 @@ use @vesper/chorus::replica::{
     replica_term,
     replica_vote_on,
 };
+use @vesper/chorus-durable::Entry;
 use @vesper/quarry-store::store_close;
 use self::channel::{recv, send};
 use self::fail::{WorkerError, fault};
@@ -41,8 +43,11 @@ use self::tables::{
     require_idle,
 };
 
-fn campaign(inout n.{applied, core, raft}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
-    eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
+fn campaign(
+    inout n.{applied, core, raft}: Node,
+    fd: i32,
+    in r: Request,
+) -> Result[bool, WorkerError] eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
     let mut frame = ChunkSeq::new[u8]();
     if !replica_campaign(inout n.core, r.first, inout frame) {
         return Result::Err(fault(in "campaign did not advance term"));
@@ -51,7 +56,7 @@ fn campaign(inout n.{applied, core, raft}: Node, fd: i32, in r: Request) -> Resu
     send(fd, in bytes_reply(in frame.as_slice()).as_slice())
 }
 
-fn vote(inout n: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+fn vote(inout n.{applied, core, raft}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
     eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
     if !replica_vote_on(inout n.core, in r.frame.as_slice()) {
         return Result::Err(fault(in "RequestVote: wire error"));
@@ -82,7 +87,7 @@ fn prepare(inout n.{core}: Node, fd: i32, in r: Request) -> Result[bool, WorkerE
     send(fd, in prepared_reply(replica_last_index(in n.core), in frame.as_slice()).as_slice())
 }
 
-fn append(inout n: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
+fn append(inout n.{applied, core, raft}: Node, fd: i32, in r: Request) -> Result[bool, WorkerError]
     eff [Ffi[ReplicaOs], Ffi[DurableOs]] {
     let mut reply = ChunkSeq::new[u8]();
     if !replica_append(inout n.core, in r.frame.as_slice(), inout reply) {
@@ -103,9 +108,14 @@ fn acknowledge(inout n.{core}: Node, fd: i32, in r: Request) -> Result[bool, Wor
     send(fd, in number_reply(replica_committed(in n.core)).as_slice())
 }
 
-fn applied(inout n: Node, inout t: Tables, fd: i32) -> Result[bool, WorkerError]
-    eff [Ffi[ReplicaOs], Ffi[QuarryOs]] {
-    let length = apply(inout n, inout t)?;
+fn applied(
+    in core: Replica,
+    in log: Slice[Entry],
+    inout rows: u64,
+    inout t.{store}: Tables,
+    fd: i32,
+) -> Result[bool, WorkerError] eff [Ffi[ReplicaOs], Ffi[QuarryOs]] {
+    let length = apply(in core, in log, inout rows, inout t)?;
     send(fd, in number_reply(length).as_slice())
 }
 
@@ -153,8 +163,15 @@ fn step(inout n: Node, inout t: Tables, fd: i32) -> Result[bool, WorkerError]
         Kind::Append => append(inout n, fd, in r),
         Kind::Acknowledge => acknowledge(inout n, fd, in r),
         Kind::Shutdown => shutdown(inout t, fd),
-        Kind::Apply => applied(inout n, inout t, fd),
-        Kind::CutWal => apply_with_cut(inout n, inout t, r.first),
+        Kind::Apply =>
+            applied(in n.core, in n.raft.persisted.log.as_slice(), inout n.applied, inout t, fd),
+        Kind::CutWal => apply_with_cut(
+            in n.core,
+            in n.raft.persisted.log.as_slice(),
+            inout n.applied,
+            inout t,
+            r.first,
+        ),
         Kind::BeginRead => read_begun(inout t, fd),
         Kind::FinishRead => read_finished(inout t, fd),
         Kind::Inspect => inspect(in n, inout t, fd),
