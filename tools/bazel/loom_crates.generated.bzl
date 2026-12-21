@@ -546,6 +546,24 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-ignis-shader:core_package"],
         ),
         struct(
+            name = "device_package",
+            directory = "vesper/device",
+            deps = ["//crates/vesper-ignis-vulkan:core_package"],
+            vsys = [
+                "ignis_vk.vsys",
+                "libc.vsys",
+            ],
+        ),
+        struct(
+            name = "device-probe_package",
+            directory = "vesper/device-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
             name = "present_package",
             directory = "vesper/present",
             deps = [
