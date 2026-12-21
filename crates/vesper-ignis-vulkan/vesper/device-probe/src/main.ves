@@ -104,6 +104,13 @@ use self::host::{check_host_copy, supports_host_copy};
 use self::material::check_material;
 use self::mesh::check_mesh;
 use self::render::check_render;
+use self::rules::{
+    check_formats,
+    check_layout_rules,
+    check_pipeline_state,
+    check_queue_rules,
+    check_refused_work,
+};
 
 const EXIT_OK: i64 = 0;
 const EXIT_FAILED: i64 = 1;
@@ -468,7 +475,7 @@ const KERNEL: Str = "@group(0) @binding(0) var<storage, read> source: array<u32>
 const RGBA_BYTES: u64 = 4;
 const BYTE_MAX: u8 = 255;
 
-fn gpu_pattern() -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+fn gpu_pattern() -> ChunkSeq[u8] {
     let mut data = ChunkSeq::with_capacity[u8](GPU_BYTES);
     let mut next: u8 = 1;
     for i in 0..GPU_BYTES {
@@ -489,7 +496,7 @@ fn to_host(stage: u64) -> Barrier {
 
 // Whether bytes `[at, at + GPU_BYTES)` of the buffer equal `expected`.
 fn gpu_holds(in b: GpuBuffer, at: u64, in expected: Slice[u8]) -> bool
-    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError]] {
+    eff [Ffi[LibC], Fail[VkError]] {
     let mut read = ChunkSeq::new[u8]();
     read.resize(GPU_BYTES, 0);
     buffer_read(in b, at, inout read.as_slice_mut());
@@ -704,10 +711,7 @@ fn gpu_round_trip(
     if !is_ok(allocator_ensure_buffers(in d, inout a, 1)) {
         return false;
     }
-    let command = match allocator_buffer(in a, 0) {
-        Option::Some(command) => command,
-        Option::None => 0,
-    };
+    let command = allocator_buffer(in a, 0).unwrap_or(0);
     let buffer = buffer_handle(in b);
     let image = texture_image(in t);
 
@@ -896,6 +900,26 @@ fn check_backend(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]]
     }
 }
 
+// Reports one rule check.
+fn reported(ok: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
+    if ok {
+        pass(in name)
+    } else {
+        fail_check(in name)
+    }
+}
+
+fn check_rules(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
+    let mut ok = reported(
+        check_queue_rules(in d),
+        in "backend: splits and shading stages follow each queue's abilities",
+    );
+    ok = reported(check_refused_work(in d), in "backend: work it cannot record is refused") && ok;
+    ok = reported(check_layout_rules(in d), in "backend: layouts are checked per mip") && ok;
+    ok = reported(check_formats(in d), in "texture: every format is created or unsupported") && ok;
+    reported(check_pipeline_state(in d), in "graphics: inconsistent state is refused") && ok
+}
+
 fn check_drawing(in d: Device) -> bool eff [Ffi[IgnisVk], Ffi[LibC], Ffi[StdFs]] {
     if check_render(in d) {
         pass(in "graphics: depth and stencil tested draw through the backend")
@@ -1029,6 +1053,7 @@ fn run() -> bool
     ok = check_allocator(in d, QUEUE_COPY, in "allocator: copy queue") && ok;
     ok = check_queue(in d) && ok;
     ok = check_backend(in d) && ok;
+    ok = check_rules(in d) && ok;
     ok = check_drawing(in d) && ok;
     ok = check_host(in d) && ok;
     ok = check_kernels(in d) && ok;
