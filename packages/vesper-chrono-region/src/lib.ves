@@ -4,10 +4,15 @@
 // the first store to a page faults (`SIGSEGV` on Linux, `SIGBUS` on macOS),
 // and the process-wide handler below marks the page and makes just that page
 // writable again, so the store is restarted and succeeds. A page costs at most
-// one fault per epoch. A fault outside every region goes to the action that
-// was installed before, which keeps the signals until the next `region_arm`. Stores through the region's raw address, from
-// generated or foreign code, are tracked like any other. A kernel copy into an
-// armed page (`read(2)`) fails with `EFAULT` instead of faulting.
+// one fault per epoch. Stores through the region's raw address, from generated
+// or foreign code, are tracked like any other. A kernel copy into an armed
+// page (`read(2)`) fails with `EFAULT` instead of faulting.
+//
+// A fault outside every region goes to the action that was installed before,
+// which holds the signals until the next `region_arm` or `region_take_dirty`:
+// until then a store into an armed page reaches that action too
+// (https://github.com/robot-head/vesper/issues/9145). A signal that was
+// sent is delivered to that action and the signals are taken back at once.
 //
 // The handler finds the live regions in a registry at a fixed address: a
 // signal handler receives nothing but the fault. It takes no lock.
@@ -28,6 +33,8 @@ const LOW_32_BITS: u64 = 4294967295;
 const MIN_PAGE_BYTES: u64 = 4096;
 
 const MECHANISM_MPROTECT: u64 = 2;
+// `sa_mask` follows the handler word in every `struct sigaction` here.
+const SA_MASK_AT: u64 = 8;
 
 // The largest `si_code` of a fault the kernel raises (Linux's `SI_KERNEL`). A
 // signal another call sent has 0, a larger one (macOS) or a negative one
@@ -164,7 +171,7 @@ fn service(address: u64) -> bool eff [Ffi[TrackedSys]] {
 
 // Pass a fault that is not a region's on: restore the action that was there
 // before and return, which runs the faulting instruction again, now into that
-// action. The next `region_arm` takes the signals back.
+// action. The next `region_arm` or `region_take_dirty` takes the signals back.
 fn hand_on(sig: i32) eff [Ffi[TrackedSys]] {
     let at = if sig == TrackedSys::SIGSEGV {
         PREVIOUS_SEGV_AT
@@ -178,11 +185,12 @@ fn hand_on(sig: i32) eff [Ffi[TrackedSys]] {
 // Async-signal-safe: loads, stores, `memset`, `mprotect` and, for a signal
 // that is not a region's, `sigaction` and `raise`.
 fn on_fault(sig: i32, info: u64, context: u64) eff [Ffi[TrackedSys]] {
-    // A sent signal has no instruction to run again: send it once more, to be
-    // delivered to the earlier action when this handler returns.
+    // A sent signal has no instruction to run again: send it once more, to the
+    // earlier action, and take the signal back when that action returns.
     if is_sent(info) {
         hand_on(sig);
         let _ = TrackedSys::raise(sig);
+        let _ = retake_signals();
         return;
     }
     let address = load(info +% TrackedSys::SI_ADDR_AT);
@@ -213,7 +221,11 @@ fn install(sig: i32, previous: u64, own: u64) -> u64 eff [Ffi[TrackedSys]] {
     let flags_at = own +% TrackedSys::SA_FLAGS_AT;
     let mut flags: u64 = 0;
     TrackedSys::load_word(flags_at, inout flags, TrackedSys::SA_FLAGS_BYTES);
-    let wanted = flags | (TrackedSys::SA_SIGINFO | TrackedSys::SA_ONSTACK);
+    // Without `SA_NODEFER`, and with the signal in the mask `signal` sets,
+    // `on_fault` could not deliver a sent signal again before it takes the
+    // signal back.
+    let _ = TrackedSys::memset(own +% SA_MASK_AT, 0, TrackedSys::SA_FLAGS_AT -% SA_MASK_AT);
+    let wanted = flags | (TrackedSys::SA_SIGINFO | TrackedSys::SA_ONSTACK | TrackedSys::SA_NODEFER);
     let _ = TrackedSys::store_word(flags_at, in wanted, TrackedSys::SA_FLAGS_BYTES);
     take_signal(sig, own)
 }
@@ -474,6 +486,12 @@ pub fn region_arm(handle: u64) -> u64 eff [Ffi[TrackedSys]] {
 pub fn region_take_dirty(handle: u64, inout pages: ChunkSeq[u64]) -> u64 eff [Ffi[TrackedSys]] {
     if load(handle +% REGION_ARMED) == 0 {
         return region_arm(handle);
+    }
+    // An earlier handler that recovered from a fault outside every region
+    // still holds the signals.
+    let retaken = retake_signals();
+    if retaken != OK {
+        return retaken;
     }
     let base = region_base(handle);
     let page = load(handle +% REGION_PAGE);
