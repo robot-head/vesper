@@ -554,6 +554,14 @@ const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packa
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-bench-causal",
+        "tests/executable/bench-causal in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-bench-layout",
+        "tests/executable/bench-layout in aspect acceptance test-goldens",
+    ),
     ("vesper-chorus-durable", CHORUS_PROBES),
     ("vesper-chorus-durable-probe", CHORUS_PROBES),
     ("vesper-chorus-replica-probe", CHORUS_PROBES),
@@ -630,6 +638,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-sim-session",
         "@vesper/anvil in the cli_test_engine gate",
+    ),
+    (
+        "vesper-simpulse-journal",
+        "tests/executable/simpulse-journal in aspect acceptance test-goldens",
     ),
     (
         "vesper-tempest-coordinator",
