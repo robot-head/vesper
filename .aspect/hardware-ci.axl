@@ -33,67 +33,73 @@ install_scalable_qemu = task(
     implementation = _install_qemu,
 )
 
-# The scalable runtime, the C driver that checks it and the source kernel the
-# driver also links.
-_SCALABLE_RUNTIME = "packages/vesper-simd-host/c/scalable.c"
-_SCALABLE_DRIVER = ".aspect/fixtures/simd-scalable.c"
+# The replay that checks @vesper/simd-host's vector operations, and the source
+# kernel Vesper emits for them.
+_SCALABLE_REPLAY = "tests/executable/simd-scalable"
 _SCALABLE_SOURCE = ".aspect/fixtures/simd-scalable.ves"
-_SCALABLE_CFLAGS = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+# What the replay exits with on a CPU without a vector unit.
+_SCALABLE_ABSENT = 3
 
-def run_scalable_suite(run, say, target, linker, qemu, cpus, without, out, compiler = "", root = "."):
-    """Cross-compile the driver with the runtime and run it at every CPU.
+def run_scalable_suite(run, say, compiler, target, linker, qemu, cpus, without, out, root = "."):
+    """Cross-build the replay and run it at every CPU.
 
-    With a compiler, its object for the source kernel is linked in as well.
+    `run` takes a tool, its arguments and the exit code to expect.
     """
-    flags = list(_SCALABLE_CFLAGS)
-    sources = [root + "/" + _SCALABLE_DRIVER, root + "/" + _SCALABLE_RUNTIME]
-    if compiler:
-        entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
-        obj = out + "/" + entry + ".o"
-        run(compiler, ["emit", root + "/" + _SCALABLE_SOURCE, "--entry", entry, "--target", target, "--emit", "object", "-o", obj])
-        flags.append("-DSOURCE_KERNEL=" + entry)
-        sources.append(obj)
     binary = out + "/simd-scalable"
-    run(linker, flags + sources + ["-o", binary])
+    run(compiler, ["build", root + "/" + _SCALABLE_REPLAY, "--target", target, "--linker", linker, "-o", binary], 0)
     emulator = qemu.split()
 
     # Without the vector unit every entry point must report it missing.
-    for cpu, mode in [(cpu, "present") for cpu in cpus] + [(without, "absent")]:
+    for cpu, expected in [(cpu, 0) for cpu in cpus] + [(without, _SCALABLE_ABSENT)]:
         say("::group::-cpu " + cpu + "\n")
-        run(emulator[0], emulator[1:] + ["-cpu", cpu, binary, mode])
+        run(emulator[0], emulator[1:] + ["-cpu", cpu, binary], expected)
         say("::endgroup::\n")
 
-def _scalable(ctx: TaskContext, source: bool) -> int:
+def _compiler(ctx, root):
+    return ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
+
+def _test_scalable_vectors(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
-    compiler = ""
-    if source:
-        compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
+
+    def run(tool, args, expected):
+        code = exit_code(command(ctx, tool, args, root).status())
+        if code != expected:
+            ctx.std.process.exit(1, "%s exited %d, expected %d" % (tool, code, expected))
+
     run_scalable_suite(
-        lambda tool, args: check(ctx, tool, args, root),
+        run,
         ctx.std.io.stdout.write,
+        _compiler(ctx, root),
         _required(ctx, "TARGET"),
         _required(ctx, "LINKER"),
         _required(ctx, "QEMU"),
         _required(ctx, "CPUS").split(),
         _required(ctx, "WITHOUT"),
         scratch_dir(ctx, "vesper-scalable-"),
-        compiler = compiler,
         root = root,
     )
+    return 0
+
+def _test_scalable_source_kernel(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    target = _required(ctx, "TARGET")
+    entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
+    out = scratch_dir(ctx, "vesper-scalable-")
+    check(ctx, _compiler(ctx, root), ["emit", root + "/" + _SCALABLE_SOURCE, "--entry", entry, "--target", target, "--emit", "object", "-o", out + "/" + entry + ".o"], root)
     return 0
 
 test_scalable_vectors = task(
     kind = "test-scalable-vectors",
     group = ["ci"],
-    summary = "Check the scalable vector runtime across all configured CPU variants",
-    implementation = lambda ctx: _scalable(ctx, False),
+    summary = "Check the scalable vector operations across all configured CPU variants",
+    implementation = _test_scalable_vectors,
 )
 
 test_scalable_source_kernel = task(
     kind = "test-scalable-source-kernel",
     group = ["ci"],
-    summary = "Link the emitted scalable source kernel and run it across all configured CPU variants",
-    implementation = lambda ctx: _scalable(ctx, True),
+    summary = "Emit the scalable source kernel's object for the configured target",
+    implementation = _test_scalable_source_kernel,
 )
 
 def prepare_kafka(run, hash_file, append, archive, directory, version, scala, checksum):
