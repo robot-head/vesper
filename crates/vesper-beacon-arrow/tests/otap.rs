@@ -1308,3 +1308,25 @@ fn dictionaries_of_large_strings_roll_over() {
     }
     assert!(schema_ids.len() > 1, "{schema_ids:?}");
 }
+
+#[test]
+fn histograms_near_the_body_limit_are_written_or_split() {
+    let mut latency = FastLogHistogram::default();
+    latency.record_with_exemplar(u64::MAX, nz(1)).unwrap();
+    let mut decoder = OtapDecoder::new(DecodeLimits {
+        max_payload_bytes: 64 << 20,
+        ..DecodeLimits::default()
+    });
+    // Bucket counts and bounds fill nearly all of the 64 MiB message body.
+    for count in [8_200, 8_270, 8_280] {
+        let points = vec![HistogramPoint::new("h", "ns", 1, 2, &latency); count];
+        let mut encoder = MetricsEncoder::new(EncoderConfig::default());
+        let batches = encoder.encode_histograms_split(&points).unwrap();
+        decoder.reset();
+        let decoded: usize = batches
+            .iter()
+            .map(|batch| decoder.decode(batch).unwrap().histograms.len())
+            .sum();
+        assert_eq!(decoded, count);
+    }
+}
