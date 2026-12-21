@@ -596,6 +596,8 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-prism-response-wire", PRISM_PORTS),
     ("vesper-prism-router", PRISM_PORTS),
     ("vesper-prism-target", PRISM_PORTS),
+    ("vesper-prism-warp-endpoint-alloc", WARP_LIVE_HOST),
+    ("vesper-prism-warp-endpoint-check", WARP_LIVE_HOST),
     ("vesper-prism-warp-live", H3_BUILDS),
     ("vesper-prism-warp-live-check", WARP_LIVE_HOST),
     ("vesper-prism-warp-peer", H3_BUILDS),
