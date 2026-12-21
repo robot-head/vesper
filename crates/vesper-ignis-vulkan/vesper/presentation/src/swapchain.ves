@@ -33,9 +33,16 @@ use @vesper/ignis-vulkan-device::error::{
     raise_error,
     status_ok,
 };
-use @vesper/ignis-vulkan-device::layout::{FormatFeature, FormatProperties, ImageUsage};
+use @vesper/ignis-vulkan-device::layout::{
+    FormatFeature,
+    FormatProperties,
+    ImageUsage,
+    U32_BYTES,
+    WORD_BYTES,
+};
 use @vesper/ignis-vulkan-device::objects::{
     GpuTexture,
+    texture_export_memory,
     texture_image,
     texture_info,
     texture_layout,
@@ -69,7 +76,6 @@ use self::layout::{
     FILTER_NEAREST,
     FORMAT_FEATURE_BLIT_SRC,
     IMAGE_PRESENT_SRC,
-    IMAGE_USAGE_TRANSFER_DST,
     ImageBarrier,
     ImageBlit,
     PresentInfo,
@@ -106,8 +112,6 @@ const ACQUIRE_TIMEOUT_NS: u64 = 5000000000;
 const COPY_FENCE_TIMEOUT_NS: u64 = 10000000000;
 // Most formats, present modes and swapchain images read from the driver.
 const MAX_LISTED: u32 = 256;
-const PRESENT_MODE_BYTES: u64 = 4;
-const HANDLE_BYTES: u64 = 8;
 
 pub copy struct SwapchainDesc {
     pub present_mode: u32,
@@ -315,7 +319,7 @@ fn check_mode(in d: Device, inout s: Block, surface: u64, mode: u32)
     let count_at = addr(in s, ChainBlock::Count);
     put32(inout s, ChainBlock::Count, MAX_LISTED);
     flush(in s);
-    let mut list = block_new(widen_u64(MAX_LISTED) * PRESENT_MODE_BYTES);
+    let mut list = block_new(widen_u64(MAX_LISTED) * U32_BYTES);
     let rc = IgnisWsi::vkGetPhysicalDeviceSurfacePresentModesKHR(
         d.physical,
         surface,
@@ -328,7 +332,7 @@ fn check_mode(in d: Device, inout s: Block, surface: u64, mode: u32)
     check(rc, PresentCall::PresentModes);
     let mut found = false;
     for i in 0..widen_u64(get32(in s, ChainBlock::Count)) {
-        if get32(in list, i * PRESENT_MODE_BYTES) == mode {
+        if get32(in list, i * U32_BYTES) == mode {
             found = true;
             break;
         }
@@ -366,7 +370,7 @@ fn create_chain(in d: Device, inout s: Block, inout p: Parts, at: Surface, desc:
     check_mode(in d, inout s, p.surface, desc.present_mode);
     let caps = ChainBlock::Capabilities;
     let usage = get32(in s, caps + SurfaceCapabilities::SupportedUsage);
-    if (usage & IMAGE_USAGE_TRANSFER_DST) == 0 {
+    if (usage & ImageUsage::TransferDst) == 0 {
         raise_error(PresentKind::Unsupported, Reason::CopyDestination, 0);
     }
     let (format, space) = choose_format(in d, inout s, p.surface);
@@ -399,7 +403,7 @@ fn create_chain(in d: Device, inout s: Block, inout p: Parts, at: Surface, desc:
     put32(inout s, info + SwapchainCreateInfo::Width, width);
     put32(inout s, info + SwapchainCreateInfo::Height, height);
     put32(inout s, info + SwapchainCreateInfo::ArrayLayers, 1);
-    put32(inout s, info + SwapchainCreateInfo::Usage, IMAGE_USAGE_TRANSFER_DST);
+    put32(inout s, info + SwapchainCreateInfo::Usage, ImageUsage::TransferDst);
     put32(
         inout s,
         info + SwapchainCreateInfo::PreTransform,
@@ -430,14 +434,14 @@ fn read_images(in d: Device, inout s: Block, inout p: Parts)
     let count_at = addr(in s, ChainBlock::Count);
     put32(inout s, ChainBlock::Count, MAX_LISTED);
     flush(in s);
-    let mut list = block_new(widen_u64(MAX_LISTED) * HANDLE_BYTES);
+    let mut list = block_new(widen_u64(MAX_LISTED) * WORD_BYTES);
     let rc = IgnisWsi::vkGetSwapchainImagesKHR(d.device, p.chain, count_at, addr(in list, 0));
     pull(inout list);
     pull(inout s);
     release(in list);
     check(rc, PresentCall::SwapchainImages);
     for i in 0..widen_u64(get32(in s, ChainBlock::Count)) {
-        p.images.push(get64(in list, i * HANDLE_BYTES));
+        p.images.push(get64(in list, i * WORD_BYTES));
     }
 }
 
@@ -651,7 +655,7 @@ pub fn swapchain_copy_in_flight(in chain: Swapchain) -> bool {
 fn wait_fence(in d: Device, fence: u64) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            let mut s = block_new(HANDLE_BYTES);
+            let mut s = block_new(WORD_BYTES);
             put64(inout s, 0, fence);
             flush(in s);
             let waited = IgnisWsi::vkWaitForFences(
@@ -696,6 +700,9 @@ fn wait_previous(in d: Device, inout chain: Swapchain) -> VkError eff [Ffi[Ignis
     status
 }
 
+// The offset of `VkFormatProperties::linearTilingFeatures`.
+const LINEAR_TILING_FEATURES: u64 = 0;
+
 // What may be blitted to a swapchain image: a color copy source, not of an
 // integer format, whose format can be blitted from.
 fn check_source(in d: Device, in texture: GpuTexture) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
@@ -721,7 +728,13 @@ fn check_source(in d: Device, in texture: GpuTexture) -> VkError eff [Ffi[IgnisW
                 addr(in s, 0),
             );
             pull(inout s);
-            let features = get32(in s, FormatProperties::OptimalTilingFeatures);
+            // An exportable texture is linear, and each tiling has its own
+            // features.
+            let tiling = match texture_export_memory(in texture) {
+                Option::Some(_) => LINEAR_TILING_FEATURES,
+                Option::None => FormatProperties::OptimalTilingFeatures,
+            };
+            let features = get32(in s, tiling);
             release(in s);
             if (features & FORMAT_FEATURE_BLIT_SRC) == 0 {
                 present_error(PresentKind::Unsupported, Reason::BlitSource, 0)
@@ -938,7 +951,7 @@ fn record_and_submit(c: Copy) -> VkError eff [Ffi[IgnisWsi], Ffi[LibC]] {
 fn acquire(in d: Device, chain: u64, semaphore: u64) -> Presented eff [Ffi[IgnisWsi], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            let mut s = block_new(HANDLE_BYTES);
+            let mut s = block_new(WORD_BYTES);
             let rc = IgnisWsi::vkAcquireNextImageKHR(
                 d.device,
                 chain,
