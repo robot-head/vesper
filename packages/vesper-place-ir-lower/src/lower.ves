@@ -8711,6 +8711,59 @@ pub const LOWER_NAMES_HEADROOM: u64 = 32768;
 pub const LOWER_NAME_BYTES_HEADROOM: u64 = 512 * 1024;
 const LOWER_NODES_HEADROOM: u64 = 32768;
 const LOWER_ROWS_HEADROOM: u64 = 16384;
+const LOWER_ITEMS_HEADROOM: u64 = 32768;
+const LOWER_EFFECTS_HEADROOM: u64 = 8192;
+
+// The hash masks only track slot growth. A name's text or a type's items
+// can move into the current batch without adding enough keys to rehash.
+// Keep the batch whenever a live array could have outgrown its reservation.
+struct LowerTableLimits {
+    names: u64,
+    text: u64,
+    nodes: u64,
+    items: u64,
+    rows: u64,
+    effects: u64,
+    name_mask: u64,
+    type_mask: u64,
+    row_mask: u64,
+}
+
+fn reserve_lower_tables(inout ctx.{names, types}: Ctx) -> LowerTableLimits {
+    let names = ctx.names.len() +% LOWER_NAMES_HEADROOM;
+    let text = ctx.names.text_len() +% LOWER_NAME_BYTES_HEADROOM;
+    let nodes = ctx.types.nodes.len() +% LOWER_NODES_HEADROOM;
+    let items = ctx.types.items_len() +% LOWER_ITEMS_HEADROOM;
+    let rows = ctx.types.rows.len() +% LOWER_ROWS_HEADROOM;
+    let effects = ctx.types.effs_len() +% LOWER_EFFECTS_HEADROOM;
+    ctx.names.reserve_names(names, text);
+    ctx.types.reserve_types(nodes, items, rows, effects);
+    ctx.names.reserve_slots(names);
+    ctx.types.reserve_slots(nodes, rows);
+    LowerTableLimits {
+        names,
+        text,
+        nodes,
+        items,
+        rows,
+        effects,
+        name_mask: ctx.names.mask,
+        type_mask: ctx.types.mask,
+        row_mask: ctx.types.row_mask,
+    }
+}
+
+fn lower_tables_fit(in ctx: Ctx, in limits: LowerTableLimits) -> bool {
+    ctx.names.len() <= limits.names
+        && ctx.names.text_len() <= limits.text
+        && ctx.types.nodes.len() <= limits.nodes
+        && ctx.types.items_len() <= limits.items
+        && ctx.types.rows.len() <= limits.rows
+        && ctx.types.effs_len() <= limits.effects
+        && ctx.names.mask == limits.name_mask
+        && ctx.types.mask == limits.type_mask
+        && ctx.types.row_mask == limits.row_mask
+}
 
 // The region `lower_all` keeps the lowered tables in: each batch's rebuild
 // (`rebuild_low`) copies the batch's new rows there and frees the rest.
@@ -8874,21 +8927,7 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
         max_pool,
     );
     l.ast.reserve_lower(16384, 32768, 16384, 16384);
-    let names_cap = l.ctx.names.len() +% LOWER_NAMES_HEADROOM;
-    let nodes_cap = l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM;
-    let rows_cap = l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM;
-    l.ctx.names.reserve_names(names_cap, l.ctx.names.text.len() +% LOWER_NAME_BYTES_HEADROOM);
-    l.ctx.types.reserve_types(
-        nodes_cap,
-        l.ctx.types.items_len() +% 32768,
-        rows_cap,
-        l.ctx.types.effs.len() +% 8192,
-    );
-    // Grown before the first mark so no batch's interning moves a hash
-    // table into the batch's heap: a moved table keeps the batch from being
-    // rebuilt, and everything the batch allocated stays on the heap.
-    l.ctx.names.reserve_slots(names_cap);
-    l.ctx.types.reserve_slots(nodes_cap, rows_cap);
+    let mut limits = reserve_lower_tables(inout l.ctx);
     if first == 0 || bounded {
         initialize_expr_payloads(inout l);
     }
@@ -8902,9 +8941,6 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
     let mut n_nodes = l.ctx.types.nodes.len();
     let mut n_rows = l.ctx.types.rows.len();
     let mut n_effs = l.ctx.types.effs.len();
-    let mut prev_name_mask = l.ctx.names.mask;
-    let mut prev_type_mask = l.ctx.types.mask;
-    let mut prev_row_mask = l.ctx.types.row_mask;
     let mut heap_mark = stage2_heap_mark();
     let mut func_index = first;
     loop {
@@ -8915,7 +8951,12 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
             return false;
         }
         lower_defined_fn(inout l, func_index);
-        if func_index % LOWER_BATCH_SIZE == LOWER_BATCH_SIZE - 1 {
+        let next = inc(func_index);
+        // The final partial batch must pass the same checks as a full batch.
+        // Unbounded lowering can append nested functions as it goes.
+        let last = next >= stop || next >= l.ast.fns.len();
+        if next % LOWER_BATCH_SIZE == 0 || last {
+            let tables_fit = lower_tables_fit(in l.ctx, in limits);
             if l.program.fns.len() < max_fns
                 && l.program.blocks.len() < max_blocks
                 && l.program.insts.len() < max_insts
@@ -8928,9 +8969,7 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
                 && l.ast.pms.len() < max_ast_params
                 && l.ast.caps.len() < max_ast_caps
                 && l.ast.exts.len() < max_ast_exts
-                && l.ctx.names.mask == prev_name_mask
-                && l.ctx.types.mask == prev_type_mask
-                && l.ctx.types.row_mask == prev_row_mask
+                && tables_fit
                 && low_perm < low_perm_end
                 && rebuild_fits(
                     in l,
@@ -8973,7 +9012,7 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
                     low_perm = low_perm_end;
                 }
                 heap_mark = stage2_heap_mark();
-            } else {
+            } else if !last {
                 // A capacity increase can be larger than the entire
                 // remaining slab on a compiler-sized input. Advancing its
                 // cursor past the end would overwrite live function rows.
@@ -9013,15 +9052,13 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
                     max_pool,
                 );
                 l.ast.reserve_lower(16384, 32768, 16384, 16384);
-                l.ctx.names.reserve_slots(l.ctx.names.len() +% LOWER_NAMES_HEADROOM);
-                l.ctx.types.reserve_slots(
-                    l.ctx.types.nodes.len() +% LOWER_NODES_HEADROOM,
-                    l.ctx.types.rows.len() +% LOWER_ROWS_HEADROOM,
-                );
-                prev_name_mask = l.ctx.names.mask;
-                prev_type_mask = l.ctx.types.mask;
-                prev_row_mask = l.ctx.types.row_mask;
+                if !tables_fit {
+                    limits = reserve_lower_tables(inout l.ctx);
+                }
                 heap_mark = stage2_heap_mark();
+            }
+            if last {
+                return true;
             }
             n_fns = l.program.fns.len();
             n_blocks = l.program.blocks.len();
@@ -9034,63 +9071,24 @@ pub fn lower_range(inout l: L, first: u64, stop: u64) -> bool {
             n_rows = l.ctx.types.rows.len();
             n_effs = l.ctx.types.effs.len();
         }
-        func_index = inc(func_index);
-    }
-    if l.program.fns.len() < max_fns
-        && l.program.blocks.len() < max_blocks
-        && l.program.insts.len() < max_insts
-        && l.program.ops.len() < max_ops
-        && l.program.tags.len() < max_tags
-        && l.program.paths.len() < max_paths
-        && l.program.path_syms.len() < max_path_syms
-        && l.program.pool.len() < max_pool
-        && l.ast.fns.len() < max_ast_fns
-        && l.ast.pms.len() < max_ast_params
-        && l.ast.caps.len() < max_ast_caps
-        && l.ast.exts.len() < max_ast_exts
-        && l.ctx.names.mask == prev_name_mask
-        && l.ctx.types.mask == prev_type_mask
-        && l.ctx.types.row_mask == prev_row_mask
-        && low_perm < low_perm_end
-        && rebuild_fits(
-            in l,
-            low_perm,
-            low_perm_end,
-            n_fns,
-            n_blocks,
-            n_insts,
-            n_paths,
-            n_pool,
-            n_ast_fns,
-            n_ast_params,
-            n_nodes,
-            n_rows,
-            n_effs,
-        )
-    {
-        let mut placeholder = dummy_low();
-        swap(inout l, inout placeholder);
-        let (rebuilt, next_perm) = rebuild_low(
-            sink placeholder,
-            heap_mark,
-            low_perm,
-            low_perm_end,
-            n_fns,
-            n_blocks,
-            n_insts,
-            n_paths,
-            n_pool,
-            n_ast_fns,
-            n_ast_params,
-            n_nodes,
-            n_rows,
-            n_effs,
-        );
-        let mut incoming = rebuilt;
-        low_perm = next_perm;
-        swap(inout l, inout incoming);
+        func_index = next;
     }
     true
+}
+
+test {
+    fn test_lower_rewind_retains_grown_name_text_without_rehashing() -> bool {
+        let mut ctx = ctx_new();
+        let limits = reserve_lower_tables(inout ctx);
+        let mut key = ChunkSeq::new[u8]();
+        key.resize(LOWER_NAME_BYTES_HEADROOM +% 1, 97);
+        let id = ctx.names.intern(in key.as_slice());
+        if ctx.names.mask != limits.name_mask || lower_tables_fit(in ctx, in limits) {
+            return false;
+        }
+        let grown = reserve_lower_tables(inout ctx);
+        lower_tables_fit(in ctx, in grown) && ctx.names.lookup(in key.as_slice()) == id
+    }
 }
 
 // ----- sorting by name ------------------------------------------------------------------
