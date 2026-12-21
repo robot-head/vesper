@@ -132,12 +132,47 @@ const INFINITE: u32 = 4294967295;
 const BATCH: u32 = 64;
 const ENTRY_BYTES: u64 = 32;
 const ENTRY_OVERLAPPED: u64 = 8;
+const WORD_BYTES: u64 = 8;
+// The largest transfer one `ReadFile` or `WriteFile` can ask for.
+const DWORD_MAX: u64 = 4294967295;
 const KEY_KERNEL: u64 = 1;
 const KEY_POSTED: u64 = 2;
 
 // A request's block: its `OVERLAPPED`, its `AFD_POLL_INFO` with one handle,
 // then its buffer.
 const OVERLAPPED_BYTES: u64 = 32;
+const OVERLAPPED_WORDS: u64 = 4;
+// A positional transfer's block: an `OVERLAPPED`, then the transferred count.
+const TRANSFERRED_BYTES: u64 = 8;
+// A socket query's block: the option value or base handle, the option length,
+// then the returned byte count.
+const SOCKET_BLOCK_BYTES: u64 = 24;
+const SOCKET_OPTION_SIZE: u64 = 8;
+const SOCKET_RETURNED: u64 = 16;
+const SO_TYPE_BYTES: u32 = 4;
+const BASE_HANDLE_BYTES: u32 = 8;
+const MODE_BYTES: u64 = 4;
+// An `IO_STATUS_BLOCK`, then the information a file call reads or writes.
+const FILE_INFO: u64 = 16;
+const MODE_QUERY_BYTES: u64 = 24;
+const MODE_INFO_BYTES: u32 = 4;
+// `FILE_COMPLETION_INFORMATION`: the port, then the key.
+const REPLACE_BLOCK_BYTES: u64 = 32;
+const INFO_PORT: u64 = 16;
+const INFO_KEY: u64 = 24;
+const COMPLETION_INFO_BYTES: u32 = 16;
+// A wake write's block: the byte, then the written count.
+const WAKE_BLOCK_BYTES: u64 = 8;
+const WAKE_WRITTEN: u64 = 4;
+// The block that opens AFD: a `UNICODE_STRING` (its lengths at 0), the
+// `OBJECT_ATTRIBUTES`, the handle, the status block and the name.
+const NAME_BUFFER: u64 = 8;
+const NAME_MAXIMUM_SHIFT: u32 = 16;
+const ATTRIBUTES: u64 = 16;
+const ATTRIBUTES_NAME: u64 = 32;
+const AFD_HANDLE: u64 = 64;
+const AFD_STATUS: u64 = 72;
+const AFD_NAME_AT: u64 = 96;
 const OVERLAPPED_OFFSET: u64 = 16;
 const POLL_TIMEOUT: u64 = 32;
 const POLL_COUNT: u64 = 40;
@@ -558,12 +593,12 @@ fn overlapped_set_offset(block: u64, offset: u64) eff [Ffi[PulseSys]] {
 // A positional transfer on a synchronous handle; blocks until it finishes.
 fn sync_transfer(file: u64, read: bool, data: u64, len: u64, offset: u64) -> Outcome
     eff [Ffi[PulseSys]] {
-    let block = block_alloc(OVERLAPPED_BYTES +% 8);
+    let block = block_alloc(OVERLAPPED_BYTES +% TRANSFERRED_BYTES);
     if block == 0 {
         return failed(io_error_missing_system());
     }
     overlapped_set_offset(block, offset);
-    let size = wrapping_u32(if len > 4294967295 { 4294967295 } else { len });
+    let size = wrapping_u32(if len > DWORD_MAX { DWORD_MAX } else { len });
     let count = block +% OVERLAPPED_BYTES;
     let (rc, error) = if read {
         PulseSys::ReadFile(file, data, size, count, block)
@@ -626,18 +661,18 @@ fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] 
         Option::Some(winsock) => winsock,
         Option::None => return Option::None,
     };
-    let block = block_alloc(24);
+    let block = block_alloc(SOCKET_BLOCK_BYTES);
     if block == 0 {
         return Option::None;
     }
-    write_half(block +% 8, 4);
+    write_half(block +% SOCKET_OPTION_SIZE, SO_TYPE_BYTES);
     let kind = PulseSys::SocketOption(
         winsock.option,
         file,
         SOL_SOCKET,
         SO_TYPE,
         block,
-        block +% 8,
+        block +% SOCKET_OPTION_SIZE,
     );
     if kind == SOCKET_ERROR {
         block_free(block);
@@ -651,8 +686,8 @@ fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] 
         0,
         0,
         block,
-        8,
-        block +% 16,
+        BASE_HANDLE_BYTES,
+        block +% SOCKET_RETURNED,
         0,
         0,
     );
@@ -671,7 +706,7 @@ fn winsock_error(winsock: Winsock) -> u32 eff [Ffi[PulseSys]] {
 
 // Switch `socket`'s blocking mode: 0 or the error.
 fn set_mode(winsock: Winsock, socket: u64, nonblocking: bool) -> u32 eff [Ffi[PulseSys]] {
-    let block = block_alloc(4);
+    let block = block_alloc(MODE_BYTES);
     if block == 0 {
         return io_error_missing_system();
     }
@@ -763,7 +798,7 @@ fn release_nonblocking(in d: IocpDriver, socket: u64, base: u64) eff [Ffi[PulseS
 
 // Whether the handle was opened for synchronous I/O, or the error.
 fn synchronous(in d: IocpDriver, file: u64) -> Result[bool, u32] eff [Ffi[PulseSys]] {
-    let block = block_alloc(24);
+    let block = block_alloc(MODE_QUERY_BYTES);
     if block == 0 {
         return Result::Err(io_error_missing_system());
     }
@@ -771,11 +806,11 @@ fn synchronous(in d: IocpDriver, file: u64) -> Result[bool, u32] eff [Ffi[PulseS
         d.nt.query,
         file,
         block,
-        block +% 16,
-        4,
+        block +% FILE_INFO,
+        MODE_INFO_BYTES,
         FILE_MODE_INFORMATION,
     );
-    let mode = read_half(block +% 16);
+    let mode = read_half(block +% FILE_INFO);
     block_free(block);
     if status < 0 {
         return Result::Err(status_code(d.nt, status));
@@ -785,18 +820,18 @@ fn synchronous(in d: IocpDriver, file: u64) -> Result[bool, u32] eff [Ffi[PulseS
 
 // Move `file`'s completions to `port`: the status.
 fn replace_completion(nt: NtApi, file: u64, port: u64) -> i32 eff [Ffi[PulseSys]] {
-    let block = block_alloc(32);
+    let block = block_alloc(REPLACE_BLOCK_BYTES);
     if block == 0 {
         return -1;
     }
-    write_word(block +% 16, port);
-    write_word(block +% 24, KEY_KERNEL);
+    write_word(block +% INFO_PORT, port);
+    write_word(block +% INFO_KEY, KEY_KERNEL);
     let status = PulseSys::SetInformationFile(
         nt.set,
         file,
         block,
-        block +% 16,
-        16,
+        block +% FILE_INFO,
+        COMPLETION_INFO_BYTES,
         FILE_REPLACE_COMPLETION_INFORMATION,
     );
     block_free(block);
@@ -874,12 +909,12 @@ pub fn iocp_wake_pipe() -> Result[IocpPipe, u32] eff [Ffi[PulseSys]] {
 
 // Write one byte to a synchronous pipe writer: 0 or the error.
 pub fn iocp_pipe_write(writer: u64, byte: u8) -> u32 eff [Ffi[PulseSys]] {
-    let block = block_alloc(8);
+    let block = block_alloc(WAKE_BLOCK_BYTES);
     if block == 0 {
         return io_error_missing_system();
     }
     write_half(block, widen_u32(byte));
-    let (rc, error) = PulseSys::WriteFile(writer, block, 1, block +% 4, 0);
+    let (rc, error) = PulseSys::WriteFile(writer, block, 1, block +% WAKE_WRITTEN, 0);
     block_free(block);
     if rc == 0 { error } else { 0 }
 }
@@ -1013,24 +1048,22 @@ fn open_afd(nt: NtApi) -> Result[u64, u32] eff [Ffi[PulseSys]] {
         wide.push(name.try_get(i).unwrap_or(0));
         wide.push(0);
     }
-    // A `UNICODE_STRING` at 0, `OBJECT_ATTRIBUTES` at 16, the handle at 64,
-    // the status block at 72 and the name at 96.
-    let block = block_alloc(96 +% wide.len());
+    let block = block_alloc(AFD_NAME_AT +% wide.len());
     if block == 0 {
         return Result::Err(io_error_missing_system());
     }
-    PulseSys::put_bytes(block +% 96, in wide.as_slice());
+    PulseSys::put_bytes(block +% AFD_NAME_AT, in wide.as_slice());
     let length = wrapping_u32(wide.len());
-    write_half(block, length | wrapping_shl_u32(length, 16));
-    write_word(block +% 8, block +% 96);
-    write_half(block +% 16, OBJECT_ATTRIBUTES_BYTES);
-    write_word(block +% 32, block);
+    write_half(block, length | wrapping_shl_u32(length, NAME_MAXIMUM_SHIFT));
+    write_word(block +% NAME_BUFFER, block +% AFD_NAME_AT);
+    write_half(block +% ATTRIBUTES, OBJECT_ATTRIBUTES_BYTES);
+    write_word(block +% ATTRIBUTES_NAME, block);
     let status = PulseSys::CreateNtFile(
         nt.create,
-        block +% 64,
+        block +% AFD_HANDLE,
         SYNCHRONIZE,
-        block +% 16,
-        block +% 72,
+        block +% ATTRIBUTES,
+        block +% AFD_STATUS,
         0,
         0,
         FILE_SHARE_READ_WRITE,
@@ -1039,7 +1072,7 @@ fn open_afd(nt: NtApi) -> Result[u64, u32] eff [Ffi[PulseSys]] {
         0,
         0,
     );
-    let afd = read_word(block +% 64);
+    let afd = read_word(block +% AFD_HANDLE);
     block_free(block);
     if status < 0 {
         return Result::Err(status_code(nt, status));
@@ -1075,10 +1108,9 @@ fn afd_handle(inout d: IocpDriver) -> Result[u64, u32] eff [Ffi[PulseSys]] {
 // Issue `IOCTL_AFD_POLL` for `base`; its packet carries `block`. 0 or the
 // error.
 fn arm(afd: u64, block: u64, base: u64, read: bool) -> u32 eff [Ffi[PulseSys]] {
-    write_word(block, 0);
-    write_word(block +% 8, 0);
-    write_word(block +% 16, 0);
-    write_word(block +% 24, 0);
+    for i in 0..OVERLAPPED_WORDS {
+        write_word(block +% i *% WORD_BYTES, 0);
+    }
     write_word(block +% POLL_TIMEOUT, NEVER_TIMEOUT);
     write_half(block +% POLL_COUNT, 1);
     write_half(block +% POLL_EXCLUSIVE, 0);
