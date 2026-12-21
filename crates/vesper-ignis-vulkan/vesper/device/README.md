@@ -16,4 +16,6 @@ The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan ba
 registry-bin vk.xml wsi.vsys vk.vsys ignis_vk.vsys
 ```
 
-`aspect ci test-vulkan-anvil` builds `../registry`, compares its output with the checked-in `.vsys` files and runs `../device-probe` on Mesa lavapipe with the validation layer required to stay silent.
+`aspect acceptance test-vulkan-present` builds `../registry`, regenerates the bindings from `vk.xml` and compares them with the checked-in `wsi.vsys`, `vk.vsys` and `ignis_vk.vsys`.
+
+`aspect ci test-vulkan-anvil` runs `../device-probe` on Mesa lavapipe with the validation layer required to stay silent.
