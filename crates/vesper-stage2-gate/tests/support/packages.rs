@@ -734,6 +734,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
     ),
     (
+        "vesper-simpulse-journal",
+        "tests/executable/simpulse-journal replays it, and @vesper/sim-driver reads journals with it",
+    ),
+    (
         "vesper-bench-run",
         "bench_kernel_cli::native_tool_options builds the native measurement driver",
     ),
