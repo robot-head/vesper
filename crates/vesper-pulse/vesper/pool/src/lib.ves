@@ -203,6 +203,8 @@ const Q_LEN: u64 = 2;
 const KIND_START: u64 = 0;
 const KIND_YIELD: u64 = 1;
 const KIND_IO: u64 = 2;
+/// What a traced resumption records in place of its kind once cancelled.
+const EVENT_CANCELLED: u64 = 3;
 
 // Words of a result node and of a trace node.
 const N_ID: u64 = 1;
@@ -741,6 +743,18 @@ pub fn pool_spawner(pool: Pool) -> PoolSpawner {
     PoolSpawner { base: pool.base, worker: 0 }
 }
 
+/// The spawner's worker plus one, or 0 for a spawner of no worker or of one
+/// that has retired, whose LIFO slot nothing would ever run. The lock is held.
+fn running_worker(base: u64, spawner: PoolSpawner) -> u64 eff [Ffi[PoolSys]] {
+    if spawner.worker == 0 {
+        return 0;
+    }
+    if wget(base, spawner.worker -% 1, W_GONE) != 0 {
+        return 0;
+    }
+    spawner.worker
+}
+
 /// Spawn a portable fiber. A worker's spawner puts it in that worker's LIFO slot
 /// (or run queue), any other in the injector. Refused once a started pool has
 /// finished.
@@ -756,8 +770,9 @@ pub fn pool_spawn(
     }
     let record = new_record(base, 0, in fiber);
     let id = nget(record, R_ID);
-    if spawner.worker != 0 {
-        let worker = spawner.worker -% 1;
+    let home = running_worker(base, spawner);
+    if home != 0 {
+        let worker = home -% 1;
         // Publish at once, so a sibling can run the child before the parent yields.
         let mut queued = record;
         if hget(base, H_LIFO) != 0 {
@@ -1479,7 +1494,7 @@ fn resumption(
         nput(entry, T_STEP, step);
         nput(entry, T_WORKER, w.index);
         nput(entry, T_FIBER, id);
-        nput(entry, T_EVENT, if cancelled { 3 } else { kind });
+        nput(entry, T_EVENT, if cancelled { EVENT_CANCELLED } else { kind });
         nput(entry, T_STOLEN, stolen_from);
         queue_push(header_at(base, H_TRACE_LIST), entry);
     }
@@ -1854,13 +1869,13 @@ fn sort_items(inout items: ChunkSeq[PoolItem]) {
 }
 
 fn event_of(kind: u64) -> TraceEvent {
-    if kind == 0 {
+    if kind == KIND_START {
         TraceEvent::TraceStart
     } else {
-        if kind == 1 {
+        if kind == KIND_YIELD {
             TraceEvent::TraceYield
         } else {
-            if kind == 2 {
+            if kind == KIND_IO {
                 TraceEvent::TraceIo
             } else {
                 TraceEvent::TraceCancelled
