@@ -7,7 +7,8 @@
 //! and log regions). The medium after the crash (lose, keep or tear the
 //! unsynced writes) is saved as two files. A script (the language of
 //! `packages/vesper-quarry-store-probe`) loads the files into a fresh device,
-//! opens the store, steps its checkpoints, flushes and closes it. The Rust
+//! opens the store, runs transactions that write and read rows, steps its
+//! checkpoints, flushes and closes it. The Rust
 //! store runs the script while the transcript is written, then the Vesper
 //! probe runs it. The transcripts (the result of each operation, the stats,
 //! the meta page and free list of the store, and a digest of both files
@@ -62,7 +63,7 @@ const MIN_TAILS: usize = 5;
 const MIN_ERRORS: usize = 5;
 const MIN_CHECKPOINTS: usize = 20;
 const MIN_COMMITS: usize = 500;
-const TXN_STEPS: u64 = 60;
+const TXN_STEPS: u64 = 120;
 const MAX_LIVE_TXNS: usize = 3;
 const SMALL_FANOUT: u64 = 3;
 const SMALL_LEAF_VERSIONS: u64 = 4;
@@ -73,6 +74,29 @@ const BAD_ROW_PERCENT: u64 = 3;
 const UNKNOWN_TABLE_PERCENT: u64 = 3;
 const UNKNOWN_TABLE: &str = "nosuchtable";
 const ISOLATIONS: [&str; 2] = ["si", "ssi"];
+/// Row ids the scripts name; rows of the workload and of the script's own
+/// inserts fall in this range.
+const ROW_ID_RANGE: u64 = 24;
+/// Percent of lookups that take a value the script inserted.
+const KNOWN_VALUE_PERCENT: u64 = 50;
+/// Percent of lookups with a bound of the wrong type.
+const WRONG_TYPE_PERCENT: u64 = 3;
+const INDEX_A: &str = "a_v";
+const INDEX_B: &str = "b_k";
+const INDEX_A_UPPER: &str = "A_V";
+const UNKNOWN_INDEX: &str = "nosuchindex";
+/// The indexed column of table `a` (`v`) and of table `b` (`k`).
+const INDEXED_A: usize = 1;
+const INDEXED_B: usize = 0;
+const TEXT_BOUNDS: [&str; 4] = ["", "abc", "m", "{"];
+const I64_BOUNDS: [i64; 5] = [i64::MIN, -(1 << 62), 0, 1 << 62, i64::MAX];
+const DIGEST_MARK: char = '#';
+const ROW_MARK: &str = " | ";
+const MIN_UPDATES: usize = 100;
+const MIN_DELETES: usize = 50;
+const MIN_FOUND_GETS: usize = 50;
+const MIN_ROWS_SCANNED: usize = 500;
+const MIN_ROWS_LOOKED_UP: usize = 100;
 
 const CMD_IMAGE: &str = "image";
 const CMD_OPEN: &str = "open";
@@ -87,6 +111,12 @@ const CMD_INSERT: &str = "insert";
 const CMD_COMMIT: &str = "commit";
 const CMD_DEFER: &str = "defer";
 const CMD_ABORT: &str = "abort";
+const CMD_UPDATE: &str = "update";
+const CMD_DELETE: &str = "delete";
+const CMD_GET: &str = "get";
+const CMD_SCAN: &str = "scan";
+const CMD_LOOKUP: &str = "lookup";
+const CMD_RANGE: &str = "range";
 const WORD_NONE: &str = "-";
 // Word positions of the script commands, counted from the command word at 0.
 const IMAGE_DATA: usize = 1;
@@ -101,6 +131,12 @@ const TXN_SLOT: usize = 1;
 const TXN_ISOLATION: usize = 2;
 const INSERT_TABLE: usize = 2;
 const INSERT_VALUES: usize = 3;
+const ROW_ID: usize = 3;
+const UPDATE_VALUES: usize = 4;
+const INDEX_NAME: usize = 2;
+const LOOKUP_VALUE: usize = 3;
+const RANGE_LOW: usize = 3;
+const RANGE_HIGH: usize = 4;
 const ISOLATION_SSI: &str = "ssi";
 const VALUE_SPLIT: char = ':';
 /// Value words are `TAG:PAYLOAD`; a null is `NULL_WORD`.
@@ -450,47 +486,153 @@ fn script_of(seed: u64, data: &Path, wal: &Path, clean: bool) -> String {
     s
 }
 
+/// A table name, sometimes an unknown one.
+fn named<'a>(rng: &mut Rng, table: &'a str) -> &'a str {
+    if rng.chance(UNKNOWN_TABLE_PERCENT) {
+        UNKNOWN_TABLE
+    } else {
+        table
+    }
+}
+
+/// A row of `table`, sometimes of the wrong width.
+fn script_row(rng: &mut Rng, table: &str) -> Vec<Value> {
+    let mut row = random_row(rng, table);
+    if rng.chance(BAD_ROW_PERCENT) {
+        row.pop();
+    }
+    row
+}
+
+fn push_words(s: &mut String, values: &[Value]) {
+    for value in values {
+        write!(s, " {}", value_word(value)).unwrap();
+    }
+    s.push('\n');
+}
+
+/// A bound for a lookup in the index of `table`: a value the script
+/// inserted, or one that splits the range of the column.
+fn bound(rng: &mut Rng, table: &str, inserted: &[(&str, Value)]) -> Value {
+    if rng.chance(WRONG_TYPE_PERCENT) {
+        return Value::U64(rng.next());
+    }
+    let known: Vec<&Value> = inserted
+        .iter()
+        .filter(|(t, _)| *t == table)
+        .map(|(_, v)| v)
+        .collect();
+    if !known.is_empty() && rng.chance(KNOWN_VALUE_PERCENT) {
+        return known[rng.below(known.len() as u64) as usize].clone();
+    }
+    if table == "a" {
+        Value::Text(rng.pick(&TEXT_BOUNDS).to_string())
+    } else {
+        Value::I64(rng.pick(&I64_BOUNDS))
+    }
+}
+
 /// Interleaved transactions, checkpoints and flushes.
 fn transactions(rng: &mut Rng, s: &mut String) {
     let mut live: Vec<u64> = Vec::new();
     let mut next = 0u64;
+    let mut inserted: Vec<(&str, Value)> = Vec::new();
     for _ in 0..rng.below(TXN_STEPS + 1) {
-        match rng.below(16) {
-            0 | 1 if live.len() < MAX_LIVE_TXNS => {
+        let step = rng.below(28);
+        let slot = if live.is_empty() {
+            None
+        } else {
+            Some(live[rng.below(live.len() as u64) as usize])
+        };
+        let table: &str = if rng.below(3) == 0 { "b" } else { "a" };
+        match (step, slot) {
+            (0 | 1, _) if live.len() < MAX_LIVE_TXNS => {
                 writeln!(s, "{CMD_TXN} {next} {}", rng.pick(&ISOLATIONS)).unwrap();
                 live.push(next);
                 next += 1;
             }
-            2..=7 if !live.is_empty() => {
-                let slot = live[rng.below(live.len() as u64) as usize];
-                let table = if rng.below(3) == 0 { "b" } else { "a" };
-                let mut row = random_row(rng, table);
-                if rng.chance(BAD_ROW_PERCENT) {
-                    row.pop();
+            (2..=7, Some(slot)) => {
+                let row = script_row(rng, table);
+                let name = named(rng, table);
+                let column = if table == "a" { INDEXED_A } else { INDEXED_B };
+                if let Some(v) = row.get(column) {
+                    inserted.push((table, v.clone()));
                 }
-                let name = if rng.chance(UNKNOWN_TABLE_PERCENT) {
-                    UNKNOWN_TABLE
-                } else {
-                    table
-                };
                 write!(s, "{CMD_INSERT} {slot} {name}").unwrap();
-                for value in &row {
-                    write!(s, " {}", value_word(value)).unwrap();
-                }
-                s.push('\n');
+                push_words(s, &row);
             }
-            8..=10 if !live.is_empty() => {
-                let slot = live.remove(rng.below(live.len() as u64) as usize);
+            (8..=10, Some(slot)) => {
+                live.retain(|x| *x != slot);
                 let command = [CMD_COMMIT, CMD_DEFER, CMD_ABORT][rng.below(3) as usize];
                 writeln!(s, "{command} {slot}").unwrap();
             }
-            11 => writeln!(s, "{CMD_CHECKPOINT}").unwrap(),
-            12 => writeln!(s, "{CMD_BEGIN}").unwrap(),
-            13 => writeln!(s, "{CMD_STEP} {}", 1 + rng.below(MAX_STEP_PAGES)).unwrap(),
-            14 => writeln!(s, "{CMD_FLUSH}").unwrap(),
+            (11, _) => writeln!(s, "{CMD_CHECKPOINT}").unwrap(),
+            (12, _) => writeln!(s, "{CMD_BEGIN}").unwrap(),
+            (13, _) => writeln!(s, "{CMD_STEP} {}", 1 + rng.below(MAX_STEP_PAGES)).unwrap(),
+            (14, _) => writeln!(s, "{CMD_FLUSH}").unwrap(),
+            (15..=17, Some(slot)) => {
+                let row = script_row(rng, table);
+                let name = named(rng, table);
+                let id = rng.below(ROW_ID_RANGE);
+                write!(s, "{CMD_UPDATE} {slot} {name} {id}").unwrap();
+                push_words(s, &row);
+            }
+            (18 | 19, Some(slot)) => {
+                let name = named(rng, table);
+                let id = rng.below(ROW_ID_RANGE);
+                writeln!(s, "{CMD_DELETE} {slot} {name} {id}").unwrap();
+            }
+            (20..=22, Some(slot)) => {
+                let name = named(rng, table);
+                let id = rng.below(ROW_ID_RANGE);
+                writeln!(s, "{CMD_GET} {slot} {name} {id}").unwrap();
+            }
+            (23, Some(slot)) => {
+                let name = named(rng, table);
+                writeln!(s, "{CMD_SCAN} {slot} {name}").unwrap();
+            }
+            (24 | 25, Some(slot)) => {
+                let name = match table {
+                    "b" => INDEX_B,
+                    _ => [INDEX_A, INDEX_A, INDEX_A_UPPER, UNKNOWN_INDEX][rng.below(4) as usize],
+                };
+                let value = bound(rng, table, &inserted);
+                write!(s, "{CMD_LOOKUP} {slot} {name}").unwrap();
+                push_words(s, &[value]);
+            }
+            (26 | 27, Some(slot)) => {
+                let name = if table == "b" { INDEX_B } else { INDEX_A };
+                let low = bound(rng, table, &inserted);
+                let high = bound(rng, table, &inserted);
+                write!(s, "{CMD_RANGE} {slot} {name}").unwrap();
+                push_words(s, &[low, high]);
+            }
             _ => {}
         }
     }
+}
+
+/// A value as the transcript prints it.
+fn shown(v: &Value) -> String {
+    let digest =
+        |tag: &str, b: &[u8]| format!("{tag}{DIGEST_MARK}{}{VALUE_SPLIT}{}", b.len(), fnv(b));
+    match v {
+        Value::Text(t) => digest(TEXT_TAG, t.as_bytes()),
+        Value::Bytes(b) => digest(BYTES_TAG, b),
+        other => value_word(other),
+    }
+}
+
+fn shown_row(values: &[Value]) -> String {
+    values.iter().map(|v| format!(" {}", shown(v))).collect()
+}
+
+fn shown_rows(rows: &[(u64, Vec<Value>)]) -> String {
+    let body: String = rows
+        .iter()
+        .map(|(id, row)| format!("{ROW_MARK}{id}{}", shown_row(row)))
+        .collect();
+    format!("ok rows={}{body}", rows.len())
 }
 
 /// The script word for a value: a tag letter and the payload.
@@ -567,6 +709,11 @@ struct Run {
     errors: usize,
     checkpoints: usize,
     commits: usize,
+    updates: usize,
+    deletes: usize,
+    found_gets: usize,
+    scanned: usize,
+    looked_up: usize,
 }
 
 impl Run {
@@ -580,6 +727,11 @@ impl Run {
             errors: 0,
             checkpoints: 0,
             commits: 0,
+            updates: 0,
+            deletes: 0,
+            found_gets: 0,
+            scanned: 0,
+            looked_up: 0,
         }
     }
 
@@ -752,7 +904,8 @@ impl Run {
                     Err(e) => self.error(&e),
                 }
             }
-            CMD_TXN | CMD_INSERT | CMD_COMMIT | CMD_DEFER | CMD_ABORT => {
+            CMD_TXN | CMD_INSERT | CMD_COMMIT | CMD_DEFER | CMD_ABORT | CMD_UPDATE | CMD_DELETE
+            | CMD_GET | CMD_SCAN | CMD_LOOKUP | CMD_RANGE => {
                 self.txn_step(words);
             }
             other => {
@@ -831,6 +984,13 @@ impl Run {
             }
             return;
         }
+        if matches!(
+            words[0],
+            CMD_UPDATE | CMD_DELETE | CMD_GET | CMD_SCAN | CMD_LOOKUP | CMD_RANGE
+        ) {
+            self.row_step(at, words);
+            return;
+        }
         let (_, txn) = self.txns.remove(at);
         let result = match words[0] {
             CMD_ABORT => store.abort(txn).map(|()| None),
@@ -850,6 +1010,79 @@ impl Run {
                 )
                 .unwrap();
             }
+            Err(e) => self.error(&e),
+        }
+    }
+}
+
+impl Run {
+    /// The row reads and writes of the transaction at `at`.
+    fn row_step(&mut self, at: usize, words: &[&str]) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let txn = &mut self.txns[at].1;
+        let number = |i: usize| -> u64 { words[i].parse().unwrap() };
+        let row_of =
+            |from: usize| -> Vec<Value> { words[from..].iter().map(|w| word_value(w)).collect() };
+        let (mut updates, mut deletes) = (0, 0);
+        let (mut found, mut scanned, mut looked_up) = (0, 0, 0);
+        let result: Result<String, super::StoreError> = match words[0] {
+            CMD_UPDATE => store
+                .update(
+                    txn,
+                    words[INSERT_TABLE],
+                    number(ROW_ID),
+                    &row_of(UPDATE_VALUES),
+                )
+                .map(|()| {
+                    updates = 1;
+                    "ok".to_string()
+                }),
+            CMD_DELETE => store
+                .delete(txn, words[INSERT_TABLE], number(ROW_ID))
+                .map(|()| {
+                    deletes = 1;
+                    "ok".to_string()
+                }),
+            CMD_GET => store
+                .get(txn, words[INSERT_TABLE], number(ROW_ID))
+                .map(|row| match row {
+                    Some(row) => {
+                        found = 1;
+                        format!("ok row{}", shown_row(&row))
+                    }
+                    None => "ok none".to_string(),
+                }),
+            CMD_SCAN => store.scan(txn, words[INSERT_TABLE]).map(|rows| {
+                scanned = rows.len();
+                shown_rows(&rows)
+            }),
+            CMD_LOOKUP => store
+                .lookup(txn, words[INDEX_NAME], &word_value(words[LOOKUP_VALUE]))
+                .map(|rows| {
+                    looked_up = rows.len();
+                    shown_rows(&rows)
+                }),
+            _ => store
+                .lookup_range(
+                    txn,
+                    words[INDEX_NAME],
+                    &word_value(words[RANGE_LOW]),
+                    &word_value(words[RANGE_HIGH]),
+                )
+                .map(|rows| {
+                    looked_up = rows.len();
+                    shown_rows(&rows)
+                }),
+        };
+        self.updates += updates;
+        self.deletes += deletes;
+        self.found_gets += found;
+        self.scanned += scanned;
+        self.looked_up += looked_up;
+        match result {
+            Ok(text) => writeln!(self.transcript, "{text}").unwrap(),
             Err(e) => self.error(&e),
         }
     }
@@ -918,6 +1151,11 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     let mut errors = 0;
     let mut checkpoints = 0;
     let mut commits = 0;
+    let mut updates = 0;
+    let mut deletes = 0;
+    let mut found_gets = 0;
+    let mut scanned = 0;
+    let mut looked_up = 0;
     for scenario in 0..SCENARIOS {
         let seed = scenario * SEED_STRIDE + 1;
         let clean = scenario % CLEAN_STRIDE == 0;
@@ -947,6 +1185,11 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         errors += run.errors;
         checkpoints += run.checkpoints;
         commits += run.commits;
+        updates += run.updates;
+        deletes += run.deletes;
+        found_gets += run.found_gets;
+        scanned += run.scanned;
+        looked_up += run.looked_up;
         if got != run.transcript {
             let line = got
                 .lines()
@@ -964,6 +1207,10 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         let _ = std::fs::remove_file(&script_path);
     }
     let _ = std::fs::remove_dir_all(&dir);
+    eprintln!(
+        "commits {commits} updates {updates} deletes {deletes} got {found_gets} \
+         scanned {scanned} looked up {looked_up} errors {errors}"
+    );
     assert!(created >= MIN_CREATED, "only {created} creations");
     assert!(
         images >= MIN_IMAGES,
@@ -982,4 +1229,12 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         "only {checkpoints} checkpoints"
     );
     assert!(commits >= MIN_COMMITS, "only {commits} commits");
+    assert!(updates >= MIN_UPDATES, "only {updates} updates");
+    assert!(deletes >= MIN_DELETES, "only {deletes} deletes");
+    assert!(found_gets >= MIN_FOUND_GETS, "only {found_gets} rows got");
+    assert!(scanned >= MIN_ROWS_SCANNED, "only {scanned} rows scanned");
+    assert!(
+        looked_up >= MIN_ROWS_LOOKED_UP,
+        "only {looked_up} rows looked up"
+    );
 }
