@@ -438,6 +438,7 @@ impl Drop for Conn {
 fn channel_fail(e: channel::ChannelError) -> Fail {
     use channel::ChannelError as E;
     use channel::vesper__flux_2auth__AuthError as A;
+    use channel::vesper__flux_2pulse__SocketError as S;
     use channel::vesper__flux_2wire__KwErr as W;
     match e {
         E::UnsupportedApiVersion { .. } => Fail::Local(Error::Kafka("unsupported api version")),
@@ -454,6 +455,11 @@ fn channel_fail(e: channel::ChannelError) -> Fail {
             Err(_) => Fail::Proto("broker code"),
         },
         E::ChannelWire { .. } => Fail::Proto("response"),
+        // A length, size or correlation the broker got wrong is a protocol
+        // failure, not a transport one: retrying cannot fix it.
+        E::ChannelTransport {
+            error: S::BadResponse | S::OversizedResponse,
+        } => Fail::Proto("response"),
         other => Fail::Io(format!("{other:?}")),
     }
 }
