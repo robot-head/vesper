@@ -45,18 +45,21 @@ past the end of a slice; an active lane past it is `OutOfBounds`.
 
 ## Scalable hardware
 
-[`@vesper/simd-host`](../vesper-simd-host) also holds the AArch64 SVE and RISC-V
-Vector 1.0 runtime. Kernels written with `VVec[Sve2, u8]` compile to calls of
-its `vesper_scalable_u8`, so a program that runs one links that package. It
-also answers the running CPU's vector length, selects the RVV register group
-and scans a buffer in one block of vector instructions.
+[`@vesper/simd-host`](../vesper-simd-host) runs the vector operations on the
+running CPU's AArch64 SVE or RISC-V Vector 1.0 unit. `open(isa, group)` maps
+them as machine code and answers a `VectorUnit` with its lanes, whose
+predicates, masked loads and stores, comparisons, lane operations, XOR
+reduction and one-block scanner work on the program's own buffers. `lanes`
+answers what a kernel of the scalable profile gets and `vector_bytes` the
+register length. The compiler does not lower `VVec` source to these operations
+([#9122](https://github.com/robot-head/vesper/issues/9122)).
 
 ## Checks
 
 ```sh
 aspect acceptance test-goldens                 # tests/executable/simd
 aspect ci check-simd-lean-model                # lean/SimdScanner.lean
-aspect ci test-scalable-vectors                # the runtime under QEMU
+aspect ci test-scalable-vectors                # tests/executable/simd-scalable under QEMU
 ```
 
 The `SIMD host runtime` workflow builds and runs the replay on macOS and Windows

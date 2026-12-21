@@ -34,6 +34,8 @@ const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
 const XORSHIFT_SEED: u64 = 0x9e3779b97f4a7c15;
 const LARGE_BYTES: u64 = 1048609;
+// One lane past the widest profile.
+const TOO_MANY_LANES: u64 = 257;
 const ELF_MACHINE_AT: u64 = 18;
 const ELF_X86_64: u8 = 62;
 const ELF_AARCH64: u8 = 183;
@@ -234,8 +236,7 @@ fn scans() -> u64 eff [Ffi[StdFs]] {
 }
 
 // The loaded scanner on every tail at unaligned starts, and large inputs.
-fn loaded_scans(in scanner: Scanner) -> u64
-    eff [Ffi[StdFs], Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+fn loaded_scans(in scanner: Scanner) -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC]] {
     let mut random = Random { state: XORSHIFT_SEED };
     let large = random.bytes(LARGE_BYTES);
     let all = large.as_slice();
@@ -262,8 +263,7 @@ fn loaded_scans(in scanner: Scanner) -> u64
     0
 }
 
-fn loaded_checks() -> u64
-    eff [Ffi[StdFs], Ffi[LoadedScanner], Ffi[LoadedScannerLibc], Fail[SimdError]] {
+fn loaded_checks() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC], Fail[SimdError]] {
     if host_support(Profile::Baseline128) != Support::Supported {
         return fail(in "host support", host_support(Profile::Baseline128), 0);
     }
@@ -277,13 +277,12 @@ fn loaded_checks() -> u64
 }
 
 // A profile without a scanner is refused before anything is mapped.
-fn refused_load() -> u64
-    eff [Ffi[StdFs], Ffi[LoadedScanner], Ffi[LoadedScannerLibc], Fail[SimdError]] {
+fn refused_load() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC], Fail[SimdError]] {
     unload(sink load(Profile::Avx2));
     fail(in "avx2 loaded", 0, 0)
 }
 
-fn loaded() -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+fn loaded() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC]] {
     let checked = handle Fail[SimdError] in {
         loaded_checks()
     } with {
@@ -337,10 +336,23 @@ fn vector_of(p: Scalar, in bytes: Slice[u8]) -> LaneVector eff [Fail[VvecError]]
     LaneVector::load_masked(in bytes, 0, p.active_mask(0, len), 0)
 }
 
+fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(a);
+    r#out.push(b);
+    r#out.push(c);
+    r#out.push(d);
+    r#out.push(e);
+    r#out.push(f);
+    r#out
+}
+
 fn predicates(p: Scalar) -> u64 eff [Ffi[StdFs]] {
     let n = p.lanes();
-    for total in [0, 1, n -% 1, n, n +% 1, n *% 3 +% 5] {
-        for offset in [0, 1, n / 2, n, total, total +% 1] {
+    let totals = six(0, 1, n -% 1, n, n +% 1, n *% 3 +% 5);
+    for total in totals {
+        let offsets = six(0, 1, n / 2, n, total, total +% 1);
+        for offset in offsets {
             let mask = p.active_mask(offset, total);
             let left = if offset >= total { 0 } else { total -% offset };
             let want = if n < left { n } else { left };
@@ -575,6 +587,20 @@ fn profile_checks(lanes: u64) -> u64 eff [Ffi[StdFs], Fail[VvecError]] {
     failed
 }
 
+// Whether a profile of `lanes` lanes is refused, naming the count.
+fn refused_width(lanes: u64) -> bool {
+    handle Fail[VvecError] in {
+        let _ = Scalar::new(lanes);
+        false
+    } with {
+        return r => r,
+        raise(e, _) => match e {
+            VvecError::InvalidLanes(n) => n == lanes,
+            VvecError::OutOfBounds(_, _, _) => false,
+        },
+    }
+}
+
 fn profiles() -> u64 eff [Ffi[StdFs]] {
     for lanes in [1, 3, 16, 17, 32, 48, 64, 100, 128, 192, 256] {
         let failed = handle Fail[VvecError] in {
@@ -587,20 +613,11 @@ fn profiles() -> u64 eff [Ffi[StdFs]] {
             return failed;
         }
     }
-    for lanes in [0, MAX_LANES +% 1] {
-        let refused = handle Fail[VvecError] in {
-            let _ = Scalar::new(lanes);
-            false
-        } with {
-            return r => r,
-            raise(e, _) => match e {
-                VvecError::InvalidLanes(n) => n == lanes,
-                VvecError::OutOfBounds(_, _, _) => false,
-            },
-        };
-        if !refused {
-            return fail(in "lane count accepted", lanes, 0);
-        }
+    if !refused_width(0) {
+        return fail(in "lane count accepted", 0, 0);
+    }
+    if !refused_width(TOO_MANY_LANES) {
+        return fail(in "lane count accepted", TOO_MANY_LANES, 0);
     }
     // Masks of two widths combine at the left profile's lanes.
     let mixed = handle Fail[VvecError] in {
@@ -722,7 +739,7 @@ fn objects() -> u64 eff [Ffi[StdFs]] {
     0
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[LoadedScanner], Ffi[LoadedScannerLibc]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[ExecMemory], Ffi[HostC]] {
     let mut failed = decisions();
     if failed == 0 {
         failed = scans();

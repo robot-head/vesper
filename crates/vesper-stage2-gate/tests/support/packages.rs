@@ -959,11 +959,11 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-simd-host",
-        "@vesper/simd-host, the loaded Baseline128 scanner and the SVE and RVV 1.0 runtime in C with their Vesper calls: the scanner is run by tests/executable/simd, the runtime under QEMU by `aspect ci test-scalable-vectors`",
+        "@vesper/simd-host, the loaded Baseline128 scanner and the SVE and RVV 1.0 operations on the running CPU: the scanner is run by tests/executable/simd, the operations under QEMU by tests/executable/simd-scalable (`aspect ci test-scalable-vectors`)",
     ),
     (
         "vesper-simd-native",
-        "@vesper/simd-native, the command that writes the scanner's objects and Windows code for `aspect acceptance test-simd-*`; built by the Stage 2 seed in `aspect ci qualify-cranelift-replacements`",
+        "@vesper/simd-native, the command that writes the scanner's objects for `aspect acceptance test-simd-*`; built by the Stage 2 seed in `aspect ci qualify-cranelift-replacements`",
     ),
     (
         "vesper-tool-simd",
