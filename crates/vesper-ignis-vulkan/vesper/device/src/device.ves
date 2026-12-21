@@ -40,6 +40,7 @@ use self::layout::{
     EXTENSION_PROPERTIES_BYTES,
     Features2,
     Header,
+    HostImageCopyFeatures,
     InstanceCreateInfo,
     LAYER_PROPERTIES_BYTES,
     MAX_MEMORY_TYPES,
@@ -78,6 +79,7 @@ const SEMAPHORE_FD_EXTENSION: Str = "VK_KHR_external_semaphore_fd";
 const MEMORY_FD_EXTENSION: Str = "VK_KHR_external_memory_fd";
 const DMA_BUF_EXTENSION: Str = "VK_EXT_external_memory_dma_buf";
 const FOREIGN_QUEUE_EXTENSION: Str = "VK_EXT_queue_family_foreign";
+const HOST_IMAGE_COPY_EXTENSION: Str = "VK_EXT_host_image_copy";
 // Room for one extension name and its NUL in a create block.
 const EXTENSION_SLOT: u64 = 40;
 const APPLICATION_NAME: Str = "vesper-ignis-vulkan";
@@ -158,6 +160,8 @@ pub const FLAG_SEMAPHORE_FD: u32 = 1024;
 // DMA-BUF export is enabled: external memory fds, the DMA-BUF handle type and
 // release to the foreign queue family.
 pub const FLAG_DMA_BUF: u32 = 2048;
+// `VK_EXT_host_image_copy` is enabled, with its feature.
+pub const FLAG_HOST_IMAGE_COPY: u32 = 4096;
 
 // A Vulkan 1.3 device with synchronization2, timeline semaphores, dynamic
 // rendering and push descriptors.
@@ -194,6 +198,7 @@ pub struct DeviceInfo {
     pub sync_validation: bool,
     pub separate_depth_stencil_layouts: bool,
     pub exclusive: bool,
+    pub host_image_copy: bool,
 }
 
 pub fn api_major(version: u32) -> u32 {
@@ -562,11 +567,14 @@ fn properties_of(physical: u64) -> Block
 enum FeatureBlock: _ {
     Vulkan12 = 240,
     Vulkan13 = 448,
-    Bytes = 528,
+    HostImageCopy = 528,
+    Bytes = 552,
 }
 
-// The optional device extensions in `exts`, as device flags.
-fn optional_flags(in exts: Listing) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+// The optional device extensions in `exts`, as device flags. Host image copy
+// also needs its feature.
+fn optional_flags(in exts: Listing, host_copy_feature: bool) -> u32
+    eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let stride = EXTENSION_PROPERTIES_BYTES;
     let mut flags: u32 = 0;
     if has_name(in exts.block, exts.count, stride, in SWAPCHAIN_EXTENSION) {
@@ -580,6 +588,11 @@ fn optional_flags(in exts: Listing) -> u32 eff [Fail[RuntimeError], Fail[ArithOv
         && has_name(in exts.block, exts.count, stride, in FOREIGN_QUEUE_EXTENSION)
     {
         flags = flags | FLAG_DMA_BUF;
+    }
+    if host_copy_feature
+        && has_name(in exts.block, exts.count, stride, in HOST_IMAGE_COPY_EXTENSION)
+    {
+        flags = flags | FLAG_HOST_IMAGE_COPY;
     }
     flags
 }
@@ -623,6 +636,12 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
     put32(inout s, FeatureBlock::Vulkan12, St::Vulkan12Features);
     put64(inout s, FeatureBlock::Vulkan12 + Header::PNext, addr(in s, FeatureBlock::Vulkan13));
     put32(inout s, FeatureBlock::Vulkan13, St::Vulkan13Features);
+    put64(
+        inout s,
+        FeatureBlock::Vulkan13 + Header::PNext,
+        addr(in s, FeatureBlock::HostImageCopy),
+    );
+    put32(inout s, FeatureBlock::HostImageCopy, St::PhysicalDeviceHostImageCopyFeatures);
     flush(in s);
     IgnisVk::vkGetPhysicalDeviceFeatures2(physical, s.base);
     pull(inout s);
@@ -642,6 +661,11 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
     if get32(in s, FeatureBlock::Vulkan12 + Vulkan12Features::ScalarBlockLayout) != 0 {
         flags = flags | FLAG_SCALAR_BLOCK_LAYOUT;
     }
+    let host_copy_feature = get32(
+        in s,
+        FeatureBlock::HostImageCopy + HostImageCopyFeatures::HostImageCopy,
+    )
+        != 0;
     release(in s);
     if timeline == 0 || sync2 == 0 || dynamic == 0 {
         why = Missing::RequiredFeature;
@@ -654,7 +678,7 @@ fn accept(physical: u64, in config: DeviceConfig, inout why: u32) -> Option[Pick
         EXTENSION_PROPERTIES_BYTES,
         in PUSH_DESCRIPTOR_EXTENSION,
     );
-    let optional = optional_flags(in exts);
+    let optional = optional_flags(in exts, host_copy_feature);
     release(in exts.block);
     if !push {
         why = Missing::PushDescriptor;
@@ -795,8 +819,9 @@ enum DeviceBlock: _ {
     Vulkan13 = 344,
     CreateInfo = 424,
     ExtensionPointers = 496,
-    ExtensionNames = 544,
-    Bytes = 784,
+    ExtensionNames = 552,
+    HostImageCopy = 832,
+    Bytes = 856,
 }
 
 // Distinct family indices among `families`, in order.
@@ -845,6 +870,10 @@ fn put_device_extensions(inout s: Block, flags: u32) -> u64
         put_extension(inout s, pointers, names, n, in FOREIGN_QUEUE_EXTENSION);
         n = n + 1;
     }
+    if (flags & FLAG_HOST_IMAGE_COPY) != 0 {
+        put_extension(inout s, pointers, names, n, in HOST_IMAGE_COPY_EXTENSION);
+        n = n + 1;
+    }
     n
 }
 
@@ -886,6 +915,15 @@ fn create_device(in p: Picked, families: Families) -> u64
     put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::DynamicRendering, 1);
     if (p.flags & FLAG_MAINTENANCE4) != 0 {
         put32(inout s, DeviceBlock::Vulkan13 + Vulkan13Features::Maintenance4, 1);
+    }
+    if (p.flags & FLAG_HOST_IMAGE_COPY) != 0 {
+        put64(
+            inout s,
+            DeviceBlock::Vulkan13 + Header::PNext,
+            addr(in s, DeviceBlock::HostImageCopy),
+        );
+        put32(inout s, DeviceBlock::HostImageCopy, St::PhysicalDeviceHostImageCopyFeatures);
+        put32(inout s, DeviceBlock::HostImageCopy + HostImageCopyFeatures::HostImageCopy, 1);
     }
     put32(inout s, DeviceBlock::CreateInfo, St::DeviceCreateInfo);
     put64(inout s, DeviceBlock::CreateInfo + Header::PNext, addr(in s, DeviceBlock::Vulkan12));
@@ -1072,6 +1110,7 @@ pub fn info(in d: Device) -> DeviceInfo
         sync_validation: has_flag(in d, FLAG_SYNC_VALIDATION),
         separate_depth_stencil_layouts: has_flag(in d, FLAG_SEPARATE_DEPTH_STENCIL),
         exclusive: has_flag(in d, FLAG_EXCLUSIVE),
+        host_image_copy: has_flag(in d, FLAG_HOST_IMAGE_COPY),
     };
     release(in p);
     r
