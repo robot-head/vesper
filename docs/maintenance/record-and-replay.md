@@ -359,6 +359,19 @@ A program that a build produced is recorded as a stub that runs the real
 program, so a test that builds an executable and runs it yields a session:
 the build row, then one `exec` row for the executable.
 
+### Live checks
+
+A command-line test whose answer cannot be recorded (a run measures time or reads hardware
+counters, a session drives the server frame by frame, or a command is run twice against the
+state it left) is a package that runs `$VESPER` itself and checks the answer. It uses
+`@vesper-test/live` (`packages/vesper-test-live`): `run_words` runs the compiler in a scratch
+directory with arguments and environment words, `printed` reads the JSON it printed, and
+`at`, `is_str`, `is_u64`, `has`, `length` and `same_value` check fields by path (keys and array
+positions separated by `.`). A measured value is checked for being present and positive, not for
+its value; a test that depends on the host takes either branch the host allows. The package has
+a marker file `data/<name>.live` so `aspect acceptance test-goldens` runs it like a replay.
+`tests/cli/bench-live` checks `vesper bench` and its code lens this way.
+
 ### Fixture directories
 
 Some tests run every file of a fixture directory. `tests/cli/fixtures` holds
