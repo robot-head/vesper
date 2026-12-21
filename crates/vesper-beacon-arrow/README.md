@@ -119,9 +119,11 @@ exercise the Vesper packages through their generated native bindings.
 * `vesper/ipc` handles V5 streams with the OTAP eight-byte alignment. Keep a
   `Stream` per schema ID. Feed each complete IPC message to `stream_next`,
   advancing by the returned byte count. Zero indicates a terminal error.
-  The reader verifies node lengths, validity bitmaps, offsets, dictionary
-  indices and UTF-8. As in Arrow, buffers may overlap and a node without
-  nulls ignores its bitmap. It decompresses Zstandard buffers with a shared 64 MiB
+  The reader verifies FlatBuffers alignment, node lengths, buffer element
+  widths, validity bitmaps, offsets, dictionary indices and UTF-8. As in
+  Arrow, buffers may overlap and a node without nulls ignores its bitmap.
+  Every column of a record batch, structs included, has the batch's length.
+  It decompresses Zstandard buffers with a shared 64 MiB
   budget per batch. Use `reader_new` and `reader_next` to retain dictionary
   values across batches. Keep one reader per schema ID and replace the
   reader when the writer changes generations. For complete OTAP payloads
@@ -176,8 +178,8 @@ exercise the Vesper packages through their generated native bindings.
 * `vesper/otap` decodes a `BatchArrowRecords` into spans, metrics and logs
   with their resources, scopes and attributes, on the `vesper/ipc` reader.
   `tests/executable/beacon-otap` replays recorded batches and compares each
-  decoded record and error. On damaged IPC metadata the error it reports,
-  or whether it accepts the batch, can differ from the Rust decoder's.
+  decoded record and error. Its `data/differences.sessions` holds damaged
+  batches that arrow-rs answers differently, each with the reason.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
