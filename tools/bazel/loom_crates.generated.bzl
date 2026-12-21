@@ -95,12 +95,6 @@ LOOM_CRATES = {
             directory = "vesper/vsock",
         ),
     ],
-    "crates/vesper-alloc": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-beacon-arrow": [
         struct(
             name = "port_package",

@@ -2,6 +2,7 @@
 
 LOOM_PACKAGE_DIRS = [
     "packages/vesper-aegis",
+    "packages/vesper-alloc",
     "packages/vesper-anvil",
     "packages/vesper-anvil/artifacts",
     "packages/vesper-anvil/blackbox",
