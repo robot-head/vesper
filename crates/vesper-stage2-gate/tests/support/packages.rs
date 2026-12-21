@@ -558,6 +558,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-chorus-durable-probe", CHORUS_PROBES),
     ("vesper-chorus-replica-probe", CHORUS_PROBES),
     (
+        "vesper-chorus-sim",
+        "tests/executable/chorus-sim-1 to chorus-sim-4",
+    ),
+    (
         "vesper-cli-platform",
         "@vesper/cli builds the platform bindings",
     ),
@@ -568,6 +572,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
+    ),
+    (
+        "vesper-nexus-ring-replay",
+        "aspect acceptance test-goldens builds it into the nexus ring replays in tests/executable",
     ),
     (
         "vesper-nexus-wit-replay",
