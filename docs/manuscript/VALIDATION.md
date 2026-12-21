@@ -4,7 +4,7 @@
 
 ## Published specification
 
-The [PDF](../../website/vesper-specification.pdf) contains 339 pages, 360 bookmarks and 763 link annotations. The layout check preserves all 165 code blocks. The [source manifest](source-manifest.json) records the file size and SHA-256 digest `474681ca810a400822efbc34cd8c1378b3aa8fda2bc824a599169d1047089110`.
+The [PDF](../../website/vesper-specification.pdf) contains 339 pages, 360 bookmarks and 763 link annotations. The layout check preserves all 165 code blocks. The [source manifest](source-manifest.json) records the file size and SHA-256 digest `8e4eff1434d582ea458a52e25b08717f3224c321c1541bad92d43df2291abe17`.
 
 ## Reproducing the checks
 
