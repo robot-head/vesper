@@ -7,7 +7,17 @@ use @vesper/ignis-vulkan::shader::BindingKind;
 use @vesper/ignis-vulkan::translate::STAGE_ALL_COMMANDS;
 use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, release};
 use self::device::{Device, family_for};
-use self::error::{Call, Kind, VkError, check, fail_with, internal_status, status_ok, vk_kind};
+use self::error::{
+    Call,
+    Kind,
+    VkError,
+    check,
+    fail_with,
+    internal_status,
+    is_ok,
+    status_ok,
+    vk_kind,
+};
 use self::layout::{
     BIND_POINT_COMPUTE,
     BufferCopy,
@@ -512,7 +522,7 @@ fn dispatch(in d: Device, command: u64, g: Dispatch, in bindings: Slice[Binding]
     IgnisVk::vkCmdDispatch(command, g.groups_x, g.groups_y, g.groups_z);
 }
 
-fn record_ops(in d: Device, command: u64, in r: Recording)
+fn begin_ops(command: u64)
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(CommandBufferBeginInfo::Bytes);
     put32(inout s, 0, St::CommandBufferBeginInfo);
@@ -521,6 +531,10 @@ fn record_ops(in d: Device, command: u64, in r: Recording)
     let rc = IgnisVk::vkBeginCommandBuffer(command, s.base);
     release(in s);
     check(rc, Call::BeginCommandBuffer);
+}
+
+fn append_ops(in d: Device, command: u64, in r: Recording)
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     for i in 0..r.ops.len() {
         let op = r.ops[i];
         match op {
@@ -535,8 +549,10 @@ fn record_ops(in d: Device, command: u64, in r: Recording)
             Op::WaitEvent(e) => wait_event(command, e, in r),
         };
     }
-    let ended = IgnisVk::vkEndCommandBuffer(command);
-    check(ended, Call::EndCommandBuffer);
+}
+
+fn end_ops(command: u64) eff [Ffi[IgnisVk], Fail[VkError]] {
+    check(IgnisVk::vkEndCommandBuffer(command), Call::EndCommandBuffer);
 }
 
 fn put_point(inout s: Block, at: u64, p: Point) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
@@ -585,13 +601,12 @@ pub fn wait_idle(in d: Device) -> VkError eff [Ffi[IgnisVk]] {
     }
 }
 
-// Records `r` into `command`, which must not be pending.
-pub fn record(in d: Device, command: u64, in r: Recording) -> VkError
-    eff [Ffi[IgnisVk], Ffi[LibC]] {
+// Starts recording into `command`, which must not be pending.
+pub fn record_begin(command: u64) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
             handle Fail[VkError] in {
-                record_ops(in d, command, in r);
+                begin_ops(command);
                 status_ok()
             } with {
                 return status => status,
@@ -605,6 +620,51 @@ pub fn record(in d: Device, command: u64, in r: Recording) -> VkError
         return status => status,
         raise(_, _) => internal_status(),
     }
+}
+
+// Adds the operations of `r` to a command buffer being recorded.
+pub fn record_append(in d: Device, command: u64, in r: Recording) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            handle Fail[VkError] in {
+                append_ops(in d, command, in r);
+                status_ok()
+            } with {
+                return status => status,
+                raise(e, k) => e,
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
+    }
+}
+
+pub fn record_end(command: u64) -> VkError eff [Ffi[IgnisVk]] {
+    handle Fail[VkError] in {
+        end_ops(command);
+        status_ok()
+    } with {
+        return status => status,
+        raise(e, k) => e,
+    }
+}
+
+// Records `r` into `command`, which must not be pending.
+pub fn record(in d: Device, command: u64, in r: Recording) -> VkError
+    eff [Ffi[IgnisVk], Ffi[LibC]] {
+    let mut status = record_begin(command);
+    if is_ok(status) {
+        status = record_append(in d, command, in r);
+    }
+    if is_ok(status) {
+        status = record_end(command);
+    }
+    status
 }
 
 // Submits the recorded `command` to `queue`, or only the semaphore operations
