@@ -10,6 +10,7 @@ use @vesper-test/blackbox::{
     write_frame,
 };
 use @vesper-test/live::{
+    at,
     check,
     check_output,
     decimal_string,
@@ -25,11 +26,12 @@ use @vesper-test/live::{
     succeeded,
     u64_at,
 };
-use @vesper/json-doc::json::{Doc, parse};
+use @vesper/json-doc::json::{Doc, parse, put_str_of};
 
 const COMMAND: Str = "vesper.runBenchmark";
 const FRAME_TIMEOUT_MS: u64 = 30000;
 const LENS_NAME: Str = "kernel";
+const LENS_VERSION: u64 = 1;
 const LENS_URI: Str = "untitled:unsaved benchmark";
 // The source the lens measures: a surrogate pair in a comment, CRLF line ends, the kernel on line 2.
 const LENS_SOURCE: Str = "// \u{1F600}\r\nfn helper(x:u64)->u64{x}\r\nfn kernel()->u64{helper(42)}";
@@ -77,12 +79,45 @@ fn code_lens(id: u64) -> String {
     message
 }
 
-fn execute_command() -> String {
+// The `workspace/executeCommand` request for the arguments lens `index` of `answer` offered.
+fn execute_command(in answer: Doc, index: u64) -> String {
+    let uri = lens_path(index, in ".command.arguments.0.uri");
+    let version = lens_path(index, in ".command.arguments.0.version");
+    let function = lens_path(index, in ".command.arguments.0.function");
     let mut message = String::new();
     message.push_str(
-        in "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"vesper.runBenchmark\",\"arguments\":[{\"uri\":\"untitled:unsaved benchmark\",\"version\":1,\"function\":\"kernel\"}]}}"
+        in "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"vesper.runBenchmark\",\"arguments\":[{\"uri\":\""
     );
+    message.push_str(in string_at(in answer, in uri.as_str()).as_str());
+    message.push_str(in "\",\"version\":");
+    message.push_str(in number_text(u64_at(in answer, in version.as_str())).as_str());
+    message.push_str(in ",\"function\":\"");
+    message.push_str(in string_at(in answer, in function.as_str()).as_str());
+    message.push_str(in "\"}]}}");
     message
+}
+
+// The string at `path` of `answer`, empty when there is none.
+fn string_at(in answer: Doc, in path: Str) -> String {
+    let node = at(in answer, in path);
+    let mut bytes = ChunkSeq::new[u8]();
+    if node != NOT_FOUND {
+        put_str_of(inout bytes, in answer, node);
+    }
+    String::from_utf8(in bytes.as_slice()).unwrap_or(String::new())
+}
+
+// Whether lens `index` offers the arguments the editor must send back: the document, its version
+// and the function.
+fn lens_arguments(in answer: Doc, index: u64) -> bool {
+    let uri = lens_path(index, in ".command.arguments.0.uri");
+    let version = lens_path(index, in ".command.arguments.0.version");
+    let function = lens_path(index, in ".command.arguments.0.function");
+    let count = lens_path(index, in ".command.arguments");
+    length(in answer, in count.as_str()) == 1
+        && is_str(in answer, in uri.as_str(), in LENS_URI)
+        && is_u64(in answer, in version.as_str(), LENS_VERSION)
+        && is_str(in answer, in function.as_str(), in LENS_NAME)
 }
 
 fn send(inout proc: BlackBoxProc, in message: Str) -> bool eff [Ffi[StdProcess]] {
@@ -204,7 +239,9 @@ fn session(inout proc: BlackBoxProc, in source_digest: Doc) -> bool
     ok = ok && send(inout proc, in code_lens(2).as_str());
     let first = next(inout proc);
     ok = ok && check(lens_titled(in first, in UNRUN_TITLE), in "lens before a run");
-    ok = ok && send(inout proc, in execute_command().as_str());
+    let offered = benchmark_lens(in first);
+    ok = ok && check(lens_arguments(in first, offered), in "lens arguments");
+    ok = ok && send(inout proc, in execute_command(in first, offered).as_str());
     let reply = next(inout proc);
     ok = ok && check(is_str(in reply, in "result.status", in "measured"), in "run measured");
     ok = ok && check(is_str(in reply, in "result.candidate.entry", in LENS_NAME), in "entry");
