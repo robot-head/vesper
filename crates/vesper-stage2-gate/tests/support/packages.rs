@@ -1182,6 +1182,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/isolation, hardware memory-protection domains (protection keys on x86-64 and AArch64), regions with revocable rights, and fork-based fault containment in Vesper, replayed by the native executable tests/executable/isolation (no Stage 2 object: nothing links it yet)",
     ),
     (
+        "vesper-alloc",
+        "@vesper/alloc, the region books, placement, virtual arenas, slabs, cache B-trees and tiled layouts of Strata in Vesper, a dependency of @vesper/run, replayed by tests/goldens/alloc (the Rust crate retired)",
+    ),
+    (
         "vesper-kinetic",
         "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic (the Rust crate retired)",
     ),
