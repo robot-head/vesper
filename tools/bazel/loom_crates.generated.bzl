@@ -770,6 +770,20 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-pulse/vesper:package"],
         ),
         struct(
+            name = "pool_package",
+            directory = "pool",
+            deps = [
+                "//crates/vesper-pulse/vesper:package",
+                "//crates/vesper-pulse/vesper:pool-sys_package",
+            ],
+        ),
+        struct(
+            name = "pool-sys_package",
+            directory = "pool-sys",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+            vsys = ["pool-linux.vsys"],
+        ),
+        struct(
             name = "uring_package",
             directory = "uring",
             deps = ["//crates/vesper-pulse/vesper:package"],
