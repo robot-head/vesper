@@ -15,6 +15,8 @@ const FLOAT_RESULT: &str = " -> f64";
 const REALTIME_RESULT: &str = " -> f64 eff [Realtime]";
 const WRAP_ENTRY: &str = "-Wl,--wrap=main";
 const ENTRY_DRIVER: &str = "../../tests/fixtures/stage2_executable/entry.c";
+const EFFECT_CLAUSE: &str = "eff";
+const ERASED_ALLOC: &str = "Alloc";
 // Historical Rust objects can call the handler runtime. This archive must
 // match the reference compiler and target and must never supply candidate symbols.
 const REFERENCE_FIBER_ABI: &str = "VESPER_REFERENCE_FIBER_ABI";
@@ -91,13 +93,27 @@ fn check_realtime(
 // Fail closed on a new signature until it has a matching caller.
 fn caller(source: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
-    let mut signature = text
+    let raw = text
         .split_once("fn main()")
         .and_then(|(_, rest)| rest.split_once('{'))
         .ok_or("expected a parameterless main")?
-        .0
-        .split_whitespace()
-        .collect::<String>();
+        .0;
+    // A bare heap permission contributes no ABI parameter. Check the keyword
+    // boundary before removing whitespace: u64eff[Alloc] is a type name.
+    let result = match raw.rsplit_once(EFFECT_CLAUSE) {
+        Some((ty, row))
+            if ty.ends_with(char::is_whitespace)
+                && row
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|list| list.strip_suffix(']'))
+                    .is_some_and(|permission| permission.trim() == ERASED_ALLOC) =>
+        {
+            ty
+        }
+        _ => raw,
+    };
+    let mut signature = result.split_whitespace().collect::<String>();
     // The formatter leaves a trailing comma in a multiline result tuple.
     // Preserve singleton tuples and keep the caller whitelist exhaustive.
     if let Some(prefix) = signature.strip_suffix(",)")
@@ -134,18 +150,32 @@ fn tuple_caller_accepts_formatting_but_rejects_unknown_layouts() {
     let path = dir.path().join("entry.ves");
     let mut pairs = Vec::new();
     let mut unknown = Vec::new();
-    for result in ["(i64, i64)", "(\n    i64,\n    i64,\n)"] {
+    for result in [
+        "(i64, i64)",
+        "(\n    i64,\n    i64,\n)",
+        "(i64, i64,) eff [Alloc]",
+    ] {
         std::fs::write(&path, format!("fn main() -> {result} {{ (0, 0) }}")).unwrap();
         pairs.push(caller(&path).ok());
     }
-    for result in ["(i64,)", "(i64, f64,)"] {
+    std::fs::write(&path, "fn main() -> u64 eff [Alloc] { 42 }").unwrap();
+    let word = caller(&path).ok();
+    for result in [
+        "(i64,)",
+        "(i64, f64,)",
+        "(i64,) eff [Alloc]",
+        "u64eff[Alloc]",
+        "u64 eff [Realtime]",
+        "u64 eff [heap: Alloc]",
+        "u64 eff [Alloc, Fail[RuntimeError]]",
+    ] {
         std::fs::write(&path, format!("fn main() -> {result} {{}}")).unwrap();
         unknown.push(caller(&path).is_ok());
     }
     observation::verdict(
         "corpus_callers",
         &serde_json::to_vec(&serde_json::json!({
-            "pairs":pairs, "unknown":unknown,
+            "pairs":pairs, "word":word, "unknown":unknown,
         }))
         .unwrap(),
     );
