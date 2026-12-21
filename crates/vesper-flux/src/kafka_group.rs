@@ -30,20 +30,19 @@
 //! Kafka publication refuses (typed error) to publish epochs whose
 //! partitions the group gave away meanwhile.
 use super::cdc::CdcPolicy;
-use super::client::Client;
-use super::codec::{assignment, parse_assignment, subscription};
 use super::kafka::{
     GroupOffsetSource, GroupOffsets, KafkaBinding, KafkaConnection, KafkaSourceLimits,
     MAX_RECORDS_PER_EPOCH,
 };
-use super::wire::{Fail, NO_GENERATION, code};
+use super::membership::{GroupAction, Membership};
+use super::wire::Fail;
 use super::{Circuit, EpochSource, TickInput};
 #[cfg(test)]
 use crate::CELL_BYTES;
 use crate::zset::Accumulator;
 use crate::{Budget, CdcHeader, DIGEST_BYTES, Error, Limits, Row};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -56,7 +55,6 @@ const SUM: usize = DIGEST_BYTES;
 const HEADER_DOMAIN: &[u8] = b"vesper.flux.kafka-group-index.header/1";
 const FRAME_DOMAIN: &[u8] = b"vesper.flux.kafka-group-index.frame/1";
 const SOURCE_DOMAIN: &[u8] = b"vesper.flux.kafka-group-source/1";
-const ASSIGNOR: &str = "vesper-flux-roundrobin";
 
 /// Group membership settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,19 +269,13 @@ impl Bytes<'_> {
     }
 }
 
-/// Mutable membership state.
+/// Mutable membership state: the member itself, and what it has read.
 struct Member {
-    member_id: String,
-    generation: i32,
-    owned: BTreeSet<usize>,
+    group: Membership,
     /// Current position of each owned binding.
     position: BTreeMap<usize, (i64, u64)>,
-    rebalance: bool,
-    /// The session expired: the group no longer knows this member.
-    lost: bool,
     last_heartbeat: Instant,
     published: Option<u64>,
-    joins: u64,
 }
 
 /// A consumer-group member cutting replayable epochs (see the module docs).
@@ -304,7 +296,7 @@ impl std::fmt::Debug for KafkaGroupSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KafkaGroupSource")
             .field("group", &self.group.group_id)
-            .field("owned", &self.member.borrow().owned)
+            .field("owned", &self.member.borrow().group.owned())
             .finish_non_exhaustive()
     }
 }
@@ -384,6 +376,19 @@ impl KafkaGroupSource {
         let widths = circuit.inputs.clone();
         let fp = fingerprint(&policy, &topics, &widths, &group.group_id);
         let index = Index::open(index.as_ref(), &fp, topics.len(), source_limits.max_epochs)?;
+        let member = Member {
+            group: Membership::new(
+                &group.group_id,
+                group.instance_id.as_deref(),
+                group.session_timeout,
+                group.rebalance_timeout,
+                &topics,
+            )
+            .map_err(|e| e.error())?,
+            position: BTreeMap::new(),
+            last_heartbeat: Instant::now(),
+            published: None,
+        };
         let source = Self {
             conn,
             policy,
@@ -393,17 +398,7 @@ impl KafkaGroupSource {
             source_limits,
             group,
             index: RefCell::new(index),
-            member: RefCell::new(Member {
-                member_id: String::new(),
-                generation: NO_GENERATION,
-                owned: BTreeSet::new(),
-                position: BTreeMap::new(),
-                rebalance: false,
-                lost: false,
-                last_heartbeat: Instant::now(),
-                published: None,
-                joins: 0,
-            }),
+            member: RefCell::new(member),
             cache: RefCell::new(BTreeMap::new()),
             decoded: Cell::new(0),
         };
@@ -415,16 +410,16 @@ impl KafkaGroupSource {
         &self.conn
     }
     pub fn generation(&self) -> i32 {
-        self.member.borrow().generation
+        self.member.borrow().group.generation()
     }
     /// Completed joins (the first one included).
     pub fn joins(&self) -> u64 {
-        self.member.borrow().joins
+        self.member.borrow().group.joins()
     }
     /// The bindings currently assigned to this member.
     pub fn assignment(&self) -> Vec<KafkaBinding> {
-        let m = self.member.borrow();
-        m.owned.iter().map(|i| self.topics[*i].clone()).collect()
+        let owned = self.member.borrow().group.owned();
+        owned.into_iter().map(|i| self.topics[i].clone()).collect()
     }
     /// The last epoch the sink reported published.
     pub fn published(&self) -> Option<u64> {
@@ -433,59 +428,29 @@ impl KafkaGroupSource {
 
     /// Join (or rejoin) the group and take up the new assignment.
     fn rejoin(&self) -> Result<(), Error> {
-        let meta = self.conn.run(|_| subscription(&self.topics))?;
-        let g = &self.group;
-        let mut member_id = self.member.borrow().member_id.clone();
-        let joined = loop {
-            let r = self.conn.run(|c| {
-                c.retry(|c| {
-                    c.join_group(
-                        &g.group_id,
-                        &member_id,
-                        g.instance_id.as_deref(),
-                        g.session_timeout,
-                        g.rebalance_timeout,
-                        ASSIGNOR,
-                        &meta,
-                    )
-                })
-            });
-            match r {
-                Ok(j) if j.retry => member_id = j.member_id,
-                Ok(j) => break j,
-                Err(Error::Kafka("unknown member")) if !member_id.is_empty() => {
-                    member_id.clear();
-                }
-                Err(e) => return Err(e),
+        let offered = self
+            .conn
+            .raw(|c| self.member.borrow_mut().group.join(c))
+            .map_err(|e| e.error())
+            .and_then(|owned| Ok((self.positions(&owned)?, owned)));
+        let mut m = self.member.borrow_mut();
+        match offered {
+            Ok((position, _)) => {
+                m.group.adopt().map_err(|e| e.error())?;
+                m.position = position;
+                m.last_heartbeat = Instant::now();
+                Ok(())
             }
-        };
-        if joined.protocol != ASSIGNOR {
-            return Err(Error::Kafka("group assignor"));
+            Err(e) => {
+                m.group.abandon();
+                Err(e)
+            }
         }
-        let assignments = if joined.leader == joined.member_id {
-            self.assign(&joined.members)?
-        } else {
-            Vec::new()
-        };
-        let mine = self.conn.run(|c| {
-            c.sync_group(
-                &g.group_id,
-                joined.generation,
-                &joined.member_id,
-                g.instance_id.as_deref(),
-                &assignments,
-            )
-        })?;
-        let parts = self.conn.run(|_| parse_assignment(&mine))?;
-        let mut owned = BTreeSet::new();
-        for (t, p) in parts {
-            let i = self
-                .topics
-                .iter()
-                .position(|b| b.topic == t && b.partition == p)
-                .ok_or(Error::Kafka("assignment outside the bindings"))?;
-            owned.insert(i);
-        }
+    }
+
+    /// Where to read each offered binding from.
+    fn positions(&self, owned: &[usize]) -> Result<BTreeMap<usize, (i64, u64)>, Error> {
+        let g = &self.group;
         // Positions: our own end where we cut beyond the group's offset (the
         // sink publishes those epochs with their offsets), else the group's
         // committed offset, else the start of the partition.
@@ -497,7 +462,7 @@ impl KafkaGroupSource {
             .map(|(_, s)| s.clone())
             .collect();
         let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
-        for i in &owned {
+        for i in owned {
             by_topic
                 .entry(self.topics[*i].topic.as_str())
                 .or_default()
@@ -510,7 +475,7 @@ impl KafkaGroupSource {
             }
         }
         let mut position = BTreeMap::new();
-        for i in &owned {
+        for i in owned {
             let b = &self.topics[*i];
             let own_end = frames.iter().rev().find(|s| s[*i].owned).map(|s| s[*i].end);
             let group = match committed.get(&(b.topic.clone(), b.partition)) {
@@ -528,78 +493,17 @@ impl KafkaGroupSource {
             };
             position.insert(*i, pos);
         }
-        let mut m = self.member.borrow_mut();
-        m.member_id = joined.member_id;
-        m.generation = joined.generation;
-        m.owned = owned;
-        m.position = position;
-        m.rebalance = false;
-        m.lost = false;
-        m.last_heartbeat = Instant::now();
-        m.joins += 1;
-        Ok(())
-    }
-
-    /// Leader: round-robin the bindings over the sorted member ids.
-    fn assign(&self, members: &[(String, Vec<u8>)]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-        // The round-robin spreads the leader's bindings over every member, so
-        // every member must subscribe to exactly the same bindings.
-        let own = self.conn.run(|_| subscription(&self.topics))?;
-        if members.iter().any(|(_, meta)| *meta != own) {
-            return Err(Error::Kafka(
-                "group members subscribe to different bindings",
-            ));
-        }
-        let mut ids: Vec<&str> = members.iter().map(|(m, _)| m.as_str()).collect();
-        ids.sort_unstable();
-        let mut per: BTreeMap<&str, BTreeMap<String, Vec<i32>>> =
-            ids.iter().map(|m| (*m, BTreeMap::new())).collect();
-        for (i, b) in self.topics.iter().enumerate() {
-            let m = ids[i % ids.len().max(1)];
-            per.entry(m)
-                .or_default()
-                .entry(b.topic.clone())
-                .or_default()
-                .push(b.partition);
-        }
-        per.into_iter()
-            .map(|(m, parts)| Ok((m.to_string(), self.conn.run(|_| assignment(&parts))?)))
-            .collect()
+        Ok(position)
     }
 
     fn heartbeat(&self) -> Result<(), Error> {
-        let (gen_, id) = {
-            let m = self.member.borrow();
-            if m.last_heartbeat.elapsed() < self.group.heartbeat_interval {
-                return Ok(());
-            }
-            (m.generation, m.member_id.clone())
-        };
-        let g = &self.group;
-        let r = self.conn.raw(|c: &mut Client| {
-            c.retry(
-                |c| match c.heartbeat(&g.group_id, gen_, &id, g.instance_id.as_deref()) {
-                    Err(Fail::Code(code::REBALANCE_IN_PROGRESS, _)) => Ok((true, false)),
-                    // ILLEGAL_GENERATION, UNKNOWN_MEMBER_ID: the session
-                    // expired and the group moved on without this member.
-                    Err(Fail::Code(code::ILLEGAL_GENERATION | code::UNKNOWN_MEMBER_ID, _)) => {
-                        Ok((true, true))
-                    }
-                    Err(e) => Err(e),
-                    Ok(()) => Ok((false, false)),
-                },
-            )
-        });
         let mut m = self.member.borrow_mut();
-        m.last_heartbeat = Instant::now();
-        match r {
-            Ok((rebalance, lost)) => {
-                m.rebalance |= rebalance;
-                m.lost |= lost;
-                Ok(())
-            }
-            Err(e) => Err(e.error()),
+        if m.last_heartbeat.elapsed() < self.group.heartbeat_interval {
+            return Ok(());
         }
+        let r = self.conn.raw(|c| m.group.heartbeat(c));
+        m.last_heartbeat = Instant::now();
+        r.map_err(|e| e.error())
     }
 
     /// Heartbeat now if the interval has passed. Call this from long
@@ -615,29 +519,22 @@ impl KafkaGroupSource {
     pub fn poll(&self) -> Result<GroupPoll, Error> {
         self.heartbeat()?;
         let cut = self.epochs();
-        let (rebalance, published, lost) = {
+        let action = {
             let m = self.member.borrow();
-            (m.rebalance, m.published, m.lost)
+            m.group
+                .poll(cut, m.published)
+                .map_err(|e: Fail| e.error())?
         };
-        if rebalance {
-            let all_published = cut == 0 || published.is_some_and(|p| p + 1 >= cut);
-            if !all_published && lost {
-                // Waiting would never end: the group already gave the
-                // partitions away, so these epochs cannot be published here.
-                return Err(Error::Kafka(
-                    "group membership lost with unpublished epochs",
-                ));
-            }
-            if !all_published {
-                return Ok(GroupPoll::Rebalancing);
-            }
-            self.rejoin()?;
+        match action {
+            GroupAction::PollRecords => {}
+            GroupAction::WaitForPublish => return Ok(GroupPoll::Rebalancing),
+            GroupAction::Rejoin => self.rejoin()?,
         }
         if cut >= self.source_limits.max_epochs {
             return Err(Error::Limit("kafka epochs"));
         }
         let m = self.member.borrow();
-        let generation = m.generation;
+        let generation = m.group.generation();
         let cap = self.source_limits.max_records_per_epoch as i64;
         let last = self.index.borrow().frames.last().map(|(_, s)| s.clone());
         let mut spans = Vec::with_capacity(self.topics.len());
@@ -687,9 +584,7 @@ impl KafkaGroupSource {
     /// Leave the group (other members take the partitions at once).
     pub fn leave(&self) -> Result<(), Error> {
         let m = self.member.borrow();
-        let g = &self.group;
-        self.conn
-            .run(|c| c.leave_group(&g.group_id, &m.member_id, g.instance_id.as_deref()))
+        self.conn.run(|c| m.group.leave(c))
     }
 
     fn remember(&self, epoch: u64, input: TickInput) {
@@ -798,7 +693,7 @@ impl GroupOffsetSource for KafkaGroupSource {
         };
         let (generation, member_id, owned) = {
             let m = self.member.borrow();
-            (m.generation, m.member_id.clone(), m.owned.clone())
+            (m.group.generation(), m.group.member_id(), m.group.owned())
         };
         let mut offsets = Vec::new();
         for (i, s) in spans.iter().enumerate() {

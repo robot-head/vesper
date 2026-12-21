@@ -4,12 +4,13 @@
 //! turned into functions of the bytes. The reference of the differential
 //! tests in `kafka_codec.rs` and of the `kafka_wire` ABBA workload.
 #![allow(dead_code)]
-use super::super::client::{Committed, Fetched, Joined};
+use super::super::client::{Committed, Fetched};
 use super::super::kafka::KafkaBinding;
 use super::super::wire::{
     Batch, Fail, KResult, KafkaCompression, KafkaRecord, MALFORMED, ProducerStamp,
     committed_records, compress, decompress,
 };
+use super::Joined;
 use super::{Head, Metadata, address};
 use crate::Error;
 use std::collections::{BTreeMap, BTreeSet};
