@@ -316,6 +316,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-top",
     "packages/vesper-tool-traceparent",
     "packages/vesper-tour",
+    "packages/vesper-unicode-tables",
     "packages/vesper-vault",
     "packages/vesper-verified-codegen",
     "packages/vesper-verified-input",
