@@ -564,3 +564,201 @@ pub fn quote_check_entry(in entry: Str) -> bool {
     }
     true
 }
+
+// ---------------------------------------------------------------------------
+// Part 5: WebAssembly artifact classification (Component / Preview1 / Core / NotWasm).
+
+const ARTIFACT_COMPONENT: u8 = 0;
+const ARTIFACT_PREVIEW1_MODULE: u8 = 1;
+const ARTIFACT_CORE_MODULE: u8 = 2;
+const ARTIFACT_NOT_WASM: u8 = 3;
+
+const WASM_HEADER_BYTES: u64 = 8;
+const WASM_MAGIC_0: u8 = 0;
+const WASM_MAGIC_1: u8 = 97;
+const WASM_MAGIC_2: u8 = 115;
+const WASM_MAGIC_3: u8 = 109;
+const WASM_CORE_VERSION_0: u8 = 1;
+const WASM_COMPONENT_LAYER_0: u8 = 1;
+const WASM_COMPONENT_VER_MIN: u8 = 10;
+const WASM_COMPONENT_VER_MAX: u8 = 13;
+const WASM_SECTION_IMPORT: u8 = 2;
+const WASM_MAX_SECTION_ID: u8 = 12;
+
+const LEB_CONT_BIT: u8 = 128;
+const LEB_VALUE_MASK: u8 = 127;
+const LEB_U32_MAX_BYTES: u64 = 5;
+const LEB_U32_LAST_INDEX: u64 = 4;
+const LEB_U32_LAST_MASK: u8 = 15;
+const LEB_SHIFT_STEP: u32 = 7;
+
+const IMPORT_DESC_FUNC: u8 = 0;
+const IMPORT_DESC_TABLE: u8 = 1;
+const IMPORT_DESC_MEM: u8 = 2;
+const IMPORT_DESC_GLOBAL: u8 = 3;
+const IMPORT_DESC_TAG: u8 = 4;
+const LIMITS_HAS_MAX_BIT: u8 = 1;
+
+fn read_u32_leb128(in bytes: Slice[u8], start: u64, limit: u64) -> (bool, u64, u64) {
+    let mut acc: u64 = 0;
+    let mut shift: u32 = 0;
+    for step in 0..LEB_U32_MAX_BYTES {
+        let pos = start +% step;
+        if pos >= limit {
+            return (false, 0, pos);
+        }
+        let b = byte_at(in bytes, pos);
+        if step == LEB_U32_LAST_INDEX && b > LEB_U32_LAST_MASK {
+            return (false, 0, pos);
+        }
+        let low = widen_u64(b & LEB_VALUE_MASK);
+        acc = acc | wrapping_shl_u64(low, shift);
+        if (b & LEB_CONT_BIT) == 0 {
+            return (true, acc, pos +% 1);
+        }
+        shift = shift +% LEB_SHIFT_STEP;
+    }
+    (false, 0, start +% LEB_U32_MAX_BYTES)
+}
+
+fn skip_limits(in bytes: Slice[u8], start: u64, limit: u64) -> (bool, u64) {
+    if start >= limit {
+        return (false, start);
+    }
+    let flags = byte_at(in bytes, start);
+    let (ok_min, _, after_min) = read_u32_leb128(in bytes, start +% 1, limit);
+    if !ok_min {
+        return (false, after_min);
+    }
+    if (flags & LIMITS_HAS_MAX_BIT) != 0 {
+        let (ok_max, _, after_max) = read_u32_leb128(in bytes, after_min, limit);
+        return (ok_max, after_max);
+    }
+    (true, after_min)
+}
+
+fn skip_import_desc(in bytes: Slice[u8], start: u64, limit: u64) -> (bool, u64) {
+    if start >= limit {
+        return (false, start);
+    }
+    let kind = byte_at(in bytes, start);
+    let next = start +% 1;
+    if kind == IMPORT_DESC_FUNC {
+        let (ok, _, after) = read_u32_leb128(in bytes, next, limit);
+        return (ok, after);
+    }
+    if kind == IMPORT_DESC_TABLE {
+        if next >= limit {
+            return (false, next);
+        }
+        return skip_limits(in bytes, next +% 1, limit);
+    }
+    if kind == IMPORT_DESC_MEM {
+        return skip_limits(in bytes, next, limit);
+    }
+    if kind == IMPORT_DESC_GLOBAL {
+        let after_global = next +% 2;
+        if after_global > limit {
+            return (false, limit);
+        }
+        let mutability = byte_at(in bytes, next +% 1);
+        return (mutability <= 1, after_global);
+    }
+    if kind == IMPORT_DESC_TAG {
+        if next >= limit || byte_at(in bytes, next) != 0 {
+            return (false, next);
+        }
+        let (ok, _, after) = read_u32_leb128(in bytes, next +% 1, limit);
+        return (ok, after);
+    }
+    (false, next)
+}
+
+fn slice_matches_str(in bytes: Slice[u8], start: u64, len: u64, in target: Str) -> bool {
+    let tb = target.as_bytes();
+    if len != tb.len() {
+        return false;
+    }
+    for i in 0..len {
+        if byte_at(in bytes, start +% i) != byte_at(in tb, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn artifact_classify(in bytes: Slice[u8]) -> u8 {
+    let n = bytes.len();
+    if n < WASM_HEADER_BYTES {
+        return ARTIFACT_NOT_WASM;
+    }
+    if byte_at(in bytes, 0) != WASM_MAGIC_0
+        || byte_at(in bytes, 1) != WASM_MAGIC_1
+        || byte_at(in bytes, 2) != WASM_MAGIC_2
+        || byte_at(in bytes, 3) != WASM_MAGIC_3
+    {
+        return ARTIFACT_NOT_WASM;
+    }
+    let v0 = byte_at(in bytes, 4);
+    let v1 = byte_at(in bytes, 5);
+    let v2 = byte_at(in bytes, 6);
+    let v3 = byte_at(in bytes, 7);
+    if v0 >= WASM_COMPONENT_VER_MIN
+        && v0 <= WASM_COMPONENT_VER_MAX
+        && v1 == 0
+        && v2 == WASM_COMPONENT_LAYER_0
+        && v3 == 0
+    {
+        return ARTIFACT_COMPONENT;
+    }
+    if !(v0 == WASM_CORE_VERSION_0 && v1 == 0 && v2 == 0 && v3 == 0) {
+        return ARTIFACT_NOT_WASM;
+    }
+    let mut pos: u64 = WASM_HEADER_BYTES;
+    while pos < n {
+        let sec_id = byte_at(in bytes, pos);
+        if sec_id > WASM_MAX_SECTION_ID {
+            return ARTIFACT_CORE_MODULE;
+        }
+        let (ok_len, sec_len, payload_start) = read_u32_leb128(in bytes, pos +% 1, n);
+        if !ok_len || sec_len > (n -% payload_start) {
+            return ARTIFACT_CORE_MODULE;
+        }
+        let sec_end = payload_start +% sec_len;
+        if sec_id == WASM_SECTION_IMPORT {
+            let (ok_cnt, import_count, first_entry) = read_u32_leb128(
+                in bytes,
+                payload_start,
+                sec_end,
+            );
+            if !ok_cnt {
+                return ARTIFACT_CORE_MODULE;
+            }
+            let mut cursor = first_entry;
+            for _ in 0..import_count {
+                let (ok_mod, mod_len, mod_start) = read_u32_leb128(in bytes, cursor, sec_end);
+                if !ok_mod || mod_len > (sec_end -% mod_start) {
+                    break;
+                }
+                let after_mod = mod_start +% mod_len;
+                let (ok_fld, fld_len, fld_start) = read_u32_leb128(in bytes, after_mod, sec_end);
+                if !ok_fld || fld_len > (sec_end -% fld_start) {
+                    break;
+                }
+                let after_fld = fld_start +% fld_len;
+                let (ok_desc, after_desc) = skip_import_desc(in bytes, after_fld, sec_end);
+                if !ok_desc {
+                    break;
+                }
+                if slice_matches_str(in bytes, mod_start, mod_len, in "wasi_snapshot_preview1")
+                    || slice_matches_str(in bytes, mod_start, mod_len, in "wasi_unstable")
+                {
+                    return ARTIFACT_PREVIEW1_MODULE;
+                }
+                cursor = after_desc;
+            }
+        }
+        pos = sec_end;
+    }
+    ARTIFACT_CORE_MODULE
+}
