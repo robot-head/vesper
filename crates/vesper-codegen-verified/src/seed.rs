@@ -1,11 +1,10 @@
 //! Stage 0 seed reproducibility evidence (`bootstrap/stage0_seed.lock`).
 //!
-//! There is no self-hosted compiler yet, so §42.2 Stage 1-3 artifacts do not
-//! exist. What can be checked today is the Rust seed: build it twice from
-//! clean target directories, compile a fixed corpus with each build and require
-//! bit-identical objects; and run the corpus through the Lean reference built
-//! with a non-Rust C compiler (Path B) and require the same results as the
-//! Path A executables. This module holds that record and its checks.
+//! The record describes two independent builds of the pinned Rust seed and
+//! the objects each build emits for the same corpus. The audit checks their
+//! digests and compares Path A program results with the Lean reference
+//! results on Path B. The shipped compiler uses the Wasm seed in
+//! `bootstrap/stage2-seed`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
