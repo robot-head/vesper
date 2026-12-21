@@ -504,7 +504,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-json-doc:package"],
+            deps = [
+                "//packages/vesper-json-doc:package",
+                "//packages/vesper-std/hash:package",
+            ],
         ),
         struct(
             name = "wgsl_package",
