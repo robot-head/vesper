@@ -9,7 +9,7 @@
 //! The Rust codecs these replaced are in `kafka_reference.rs`, the
 //! reference of the differential tests below and of the `kafka_wire` ABBA
 //! workload (feature `abba-reference`).
-use super::client::{Committed, Fetched};
+use super::client::{Committed, Fetched, Joined};
 use super::kafka::KafkaBinding;
 use super::wire::{
     Fail, KResult, MALFORMED, NO_GENERATION, code, committed_records, decode_batches,
@@ -83,32 +83,6 @@ pub(crate) fn producer_fail(
         E::WireProtocol(TRANSACTION_OPEN) => local("transaction already open"),
         E::WireProtocol(NO_TRANSACTION) => local("no open transaction"),
         E::WireProtocol(PRODUCE_RESPONSE) => Fail::Proto("produce response"),
-        other => coded(port_error(other), body, |_| what.to_string()),
-    }
-}
-
-/// The group member's refusals, by the reasons `@vesper/flux-client` raises.
-const INVALID_BINDING: u64 = 40;
-const WRONG_ASSIGNOR: u64 = 41;
-const WRONG_GROUP_PHASE: u64 = 42;
-const MEMBERSHIP_LOST: u64 = 43;
-const SUBSCRIPTION_MISMATCH: u64 = 44;
-const OUTSIDE_BINDINGS: u64 = 45;
-
-/// A group membership operation's failure; `what` names the request a
-/// broker refused.
-pub(crate) fn group_fail(e: channel::vesper__flux_2wire__KwErr, body: &[u8], what: &str) -> Fail {
-    use channel::vesper__flux_2wire__KwErr as E;
-    let local = |m| Fail::Local(Error::Kafka(m));
-    match e {
-        E::WireProtocol(INVALID_BINDING) => local("bindings"),
-        E::WireProtocol(WRONG_ASSIGNOR) => local("group assignor"),
-        E::WireProtocol(WRONG_GROUP_PHASE) => local("group phase"),
-        E::WireProtocol(MEMBERSHIP_LOST) => local("group membership lost with unpublished epochs"),
-        E::WireProtocol(SUBSCRIPTION_MISMATCH) => {
-            local("group members subscribe to different bindings")
-        }
-        E::WireProtocol(OUTSIDE_BINDINGS) => local("assignment outside the bindings"),
         other => coded(port_error(other), body, |_| what.to_string()),
     }
 }
@@ -413,7 +387,6 @@ pub(crate) fn heartbeat_request(
     ))
 }
 
-#[cfg(test)]
 pub(crate) fn leave_group_request(
     h: &Head,
     group: &str,
@@ -816,20 +789,6 @@ pub(crate) fn offset_fetch(body: &[u8]) -> KResult<BTreeMap<i32, Committed>> {
         );
     }
     Ok(out)
-}
-
-/// A JoinGroup result.
-#[derive(Debug)]
-// Only the test reference for the group member reads these.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct Joined {
-    pub(crate) generation: i32,
-    pub(crate) member_id: String,
-    pub(crate) leader: String,
-    pub(crate) protocol: String,
-    pub(crate) members: Vec<(String, Vec<u8>)>,
-    /// MEMBER_ID_REQUIRED: join again with `member_id`.
-    pub(crate) retry: bool,
 }
 
 pub(crate) fn join_group(body: &[u8]) -> KResult<Joined> {

@@ -353,7 +353,9 @@ fn group_leader_round_robin_membership_and_lost_epoch_guard() {
     group_join(&mut member, 1, b"c").unwrap();
     let challenge = join_reply(REQUIRED, b"leader", &[]);
     group_joined(&mut member, &challenge, 2, b"c").unwrap();
-    assert_eq!(member.as_ref().member().to_vec(), b"leader");
+    // The broker's id belongs to the join until the member adopts it.
+    assert_eq!(member.as_ref().pending().to_vec(), b"leader");
+    assert!(member.as_ref().member().is_empty());
     assert!(member.as_ref().joining());
     let mismatch = join_reply(
         0,
