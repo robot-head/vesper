@@ -27,7 +27,11 @@ const ACUTE: char = '\u{301}';
 const SIGMA: char = '\u{3a3}';
 const PINNED_UNICODE: (u8, u8, u8) = (18, 0, 0);
 const CONFORMANCE_PACKAGE: &str = "packages/vesper-std/unicode/conformance";
-const TABLES: [&str; 2] = ["data_norm.ves", "data_case.ves"];
+const TABLES: [&str; 3] = ["data_norm.ves", "data_case.ves", "data_ident.ves"];
+/// The bits of the class byte the runner hashes for each scalar value.
+const CLASS_ALPHABETIC: u8 = 1;
+const CLASS_NUMERIC: u8 = 2;
+const CLASS_WHITE_SPACE: u8 = 4;
 const PACKAGE_SRC: &str = "packages/vesper-std/unicode/src";
 
 fn root() -> PathBuf {
@@ -58,6 +62,17 @@ fn scalar_hash(transform: impl Fn(&str) -> String) -> u64 {
         }
     }
     h
+}
+
+fn class_hash() -> u64 {
+    (0..=char::MAX as u32)
+        .filter_map(char::from_u32)
+        .fold(FNV_OFFSET, |h, c| {
+            let class = u8::from(c.is_alphabetic()) * CLASS_ALPHABETIC
+                + u8::from(c.is_numeric()) * CLASS_NUMERIC
+                + u8::from(c.is_whitespace()) * CLASS_WHITE_SPACE;
+            (h ^ u64::from(class)).wrapping_mul(FNV_PRIME)
+        })
 }
 
 /// What the runner printed, from one run shared by the tests.
@@ -117,6 +132,15 @@ fn scalar_sweep_matches_rust() {
             "the {key} sweep differs from Rust"
         );
     }
+}
+
+#[test]
+fn class_sweep_matches_rust() {
+    assert_eq!(
+        field(runner_output(), "classes", "bits"),
+        format!("{:016x}", class_hash()),
+        "the character class sweep differs from Rust"
+    );
 }
 
 #[test]
