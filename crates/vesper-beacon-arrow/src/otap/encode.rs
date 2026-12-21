@@ -28,12 +28,12 @@ use super::model::{
     ResourceGroup, Scope, ScopeGroup, SpanEvent, SpanKind, SpanLink, TraceState,
 };
 use super::proto::{ArrowPayload, ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES, value_type};
+use super::schema::{self, value_type, IdEncoding, SPAN_ID_BYTES, TRACE_ID_BYTES};
 use crate::ipc_binding;
 use std::collections::{BTreeMap, BTreeSet};
 use vesper_beacon::{
-    ErrorCode, FastLogHistogram, HISTOGRAM_BINS, PrimaryAttribute, SpanRecord, SpanSchema,
-    SpanStatus,
+    ErrorCode, FastLogHistogram, PrimaryAttribute, SpanRecord, SpanSchema, SpanStatus,
+    HISTOGRAM_BINS,
 };
 
 /// Hard ceiling on the rows of any one payload: main-record ids are `u16`,
