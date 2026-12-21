@@ -4034,19 +4034,18 @@ const WIDEN_U64: Str = "widen_u64";
 const WRAP_I64: Str = "wrapping_i64";
 const WRAP_U64: Str = "wrapping_u64";
 
-// A move preserves the source range fact. Only reinterpret signedness
-// at a direct return, where the caller uses the declared result kind.
-// Unsigned widening preserves the range even for later local uses.
-fn word_conversion(in lw: Lw, op: u32, src: Sh, dst: Sh, returned: bool) -> bool {
+// Only scalar, full-width wrapping conversions preserve all bits across
+// a signedness change. Unsigned widening preserves the source range.
+fn word_conversion(in lw: Lw, op: u32, src: Sh, dst: Sh) -> bool {
     if src.n != 1 || dst.n != 1 || lw.sword(src.a).pn != 0 || lw.sword(dst.a).pn != 0 {
         return false;
     }
     let from_kind = sh_kind(in lw, src, 0);
     let to_kind = sh_kind(in lw, dst, 0);
-    if returned && from_kind == K_I64 && to_kind == K_U64 {
+    if from_kind == K_I64 && to_kind == K_U64 {
         return lw.c.names.spells(op, in WRAP_U64.as_bytes());
     }
-    if returned && from_kind == K_U64 && to_kind == K_I64 {
+    if from_kind == K_U64 && to_kind == K_I64 {
         return lw.c.names.spells(op, in WRAP_I64.as_bytes());
     }
     if to_kind == K_U8 {
@@ -4556,8 +4555,20 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned
         let (dst, ds) = value_of(inout lw, inout fl, dest, ins.ty);
         if o == sy.bang && k == K_BOOL {
             push(inout fl, lir(LIR_NOT, 0, 0, dst, x, 0));
-        } else if word_conversion(in lw, o, s, ds, returned) {
-            push(inout fl, lir(LIR_MOVE, 0, 0, dst, x, 0));
+        } else if word_conversion(in lw, o, s, ds) {
+            let target = sh_kind(in lw, ds, 0);
+            if !returned && (k == K_I64 || target == K_I64) {
+                // A move would retain the source range. Round-trip one word
+                // through the outgoing area to read it with the new kind.
+                // No call or argument setup intervenes between the two rows.
+                if fl.out_words == 0 {
+                    fl.out_words = 1;
+                }
+                push(inout fl, lir(LIR_STORE_OUT, 0, 0, 0, x, 0));
+                push(inout fl, lir(LIR_READ_OUT, word_read(in lw, ds, 0), 0, dst, 0, 0));
+            } else {
+                push(inout fl, lir(LIR_MOVE, 0, 0, dst, x, 0));
+            }
         } else if o == sy.minus && k == K_F64 {
             push(inout fl, lir(LIR_FNEG, 0, 0, dst, x, 0));
         } else if o == sy.minus && k != K_BOOL {
