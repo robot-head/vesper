@@ -12,6 +12,7 @@ _DISPATCH = {
     "mixed_dispatch": _CLI_FIXTURES,
 }
 _REGION_FLAGS = "tests/fixtures/verified_codegen/region_flags.ves"
+_TOKEN_RUNNER = "tests/fixtures/verified_codegen/runner"
 _STREAM = "packages/vesper-std/stream/src/lib.ves"
 _MANIFEST = '[package]\nname = "@vesper-test/traces"\nedition = "2026"\nversion = "0.1.0"\n'
 _EXPECTED = 42
@@ -38,10 +39,15 @@ def _library(text):
         sections.append(text[text.index(start):text.index(end)])
     return "\n".join(sections)
 
-def _native(ctx, cli, work, source, target = None, component = None, emulator = None):
+def _native(ctx, cli, work, source, target = None, component = None, emulator = None, optimize = True):
     name = "verified-" + target if target else "native"
-    output = work + "/" + name
+    if not source.endswith(".ves"):
+        name += "-package"
     args = ["--target", target, "--codegen", "verified"] if target else []
+    if not optimize:
+        args.append("--no-opt")
+        name += "-no-opt"
+    output = work + "/" + name
     if component:
         runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
         prefix = ["run", "--allow-precompiled", "--dir", work + "::.", component, "build"]
@@ -82,14 +88,15 @@ def _wasm(ctx, cli, runtime, work, package):
     check(ctx, cli, ["build", "--target", "wasm32-wasip2", package, "-o", wasm], work)
     return capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip()
 
-def _verified(ctx, cli, component, work, source):
-    _native(ctx, cli, work, source, _HOST, component)
-    ctx.std.io.stdout.write(source + ": verified x86-64 agrees\n")
+def _verified(ctx, cli, component, work, source, optimize = True):
+    label = source if optimize else source + " --no-opt"
+    _native(ctx, cli, work, source, _HOST, component, optimize = optimize)
+    ctx.std.io.stdout.write(label + ": verified x86-64 agrees\n")
     for target, key in _EMULATORS.items():
         emulator = ctx.std.env.var(key)
         if emulator:
-            _native(ctx, cli, work, source, target, component, emulator)
-            ctx.std.io.stdout.write(source + ": verified " + target + " agrees\n")
+            _native(ctx, cli, work, source, target, component, emulator, optimize = optimize)
+            ctx.std.io.stdout.write(label + ": verified " + target + " agrees\n")
 
 def _trace(count, width, right, start = 40):
     """Derive expected pairs independently from the two finite input lengths."""
@@ -195,6 +202,14 @@ def _parity(ctx):
     fs.copy(root + "/" + _REGION_FLAGS, file)
     _verified(ctx, cli, component, work, file)
     ctx.std.io.stdout.write("Verified region flag branches preserve both values\n")
+    # Keep a guarded token live while another call reuses the outgoing area.
+    work = scratch_dir(ctx, "token-runner-")
+    package = work + "/runner"
+    fs.create_dir_all(package + "/src")
+    for path in ["Loom.toml", "src/main.ves", "src/tokens.ves"]:
+        fs.copy(root + "/" + _TOKEN_RUNNER + "/" + path, package + "/" + path)
+    for optimize in [True, False]:
+        _verified(ctx, cli, component, work, package, optimize = optimize)
     # A resource test for the verified heap. Running this many iterations
     # through the evaluator would dominate the differential suite.
     work = scratch_dir(ctx, "stream-reuse-")
@@ -202,7 +217,7 @@ def _parity(ctx):
     file = work + "/case/src/lib.ves"
     fixture = fs.read_to_string(root + "/" + _FIXTURES + "/reuse.ves")
     fs.write(file, _library(fs.read_to_string(root + "/" + _STREAM)) + "\n" + fixture)
-    _native(ctx, cli, work, file, _HOST, component)
+    _verified(ctx, cli, component, work, file)
     ctx.std.io.stdout.write("Verified stream reuses heap space and preserves the retained batch\n")
     return 0
 
