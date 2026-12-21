@@ -140,7 +140,7 @@ use self::traits::{
     mono_plan,
     mono_plan_new,
 };
-use self::wasm_streams::{lower_wasm_streams, stream_objects_supported};
+use self::wasm_streams::{lower_tagged_streams, stream_objects_supported};
 pub use self::ffi::{
     ForeignSource,
     called_libraries,
@@ -170,6 +170,7 @@ use self::loader::{
     encode_checked_graph,
     encode_discovered_graph_generated,
     encode_library_export_graph,
+    standalone_lint_graph,
 };
 pub use self::loader::{
     GeneratedModule,
@@ -1424,6 +1425,61 @@ pub fn stage2_lower_library_front(
     lower_library_front(sink front, scalar_handlers, ConstantAccess::Table)
 }
 
+// Use the same checked Pact instances as Wasm. Capture and loan checks
+// precede erasure. The verifier gets only regular enums and static calls.
+pub fn verified_stream_program(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let (program, why) = tagged_stream_program(in path, in source, ast_optimize);
+    match program {
+        Option::Some(lw) => {
+            let calls = call_words(in lw.call_rows, in lw.call_pairs);
+            (Option::Some((lw.low, calls)), why)
+        },
+        Option::None => (Option::None, why),
+    }
+}
+
+// Keep the checked object tables for the evaluator. The type interner
+// retains the original receiver types after dispatch is specialized.
+pub fn tagged_stream_program(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let encoded = match standalone_lint_graph(in path, in source) {
+        Option::Some(graph) => graph,
+        Option::None => return (Option::None, ChunkSeq::new[u8]()),
+    };
+    let front = assemble_library_front(in encoded.as_slice(), false);
+    let front = if ast_optimize {
+        let (optimized, why) = optimize_library_front(sink front);
+        match optimized {
+            Option::Some(front) => front,
+            Option::None => return (Option::None, why),
+        }
+    } else {
+        front
+    };
+    let (checked, why) = check_library_front(sink front);
+    let mut lw = match checked {
+        Option::Some(program) => program,
+        Option::None => return (Option::None, why),
+    };
+    if (!lw.dyn_out.vtabs.is_empty() || !lw.dyn_out.stubs.is_empty())
+        && (!stream_objects_supported(in lw.dyn_out, in lw.low.ctx.names, in lw.low.ctx.types)
+            || !lower_tagged_streams(inout lw.low.ast, inout lw.low.ctx, in lw.dyn_out, true))
+    {
+        return (Option::None, why);
+    }
+    lw.low.explicit_match_fallthrough = true;
+    lw.low.native_effect_row_limit = lw.low.ast.fns.len();
+    lower_all(inout lw.low);
+    (Option::Some(lw), why)
+}
+
 fn lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
@@ -1482,8 +1538,8 @@ fn optimize_library_front_with(
     let LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
-        ghost_error: ghost_error,
-        had_ghosts: had_ghosts,
+        ghost_error,
+        had_ghosts,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1906,7 +1962,7 @@ fn lower_assembled_with_modules(
     let LibraryFront {
         assembly: a0,
         modules: mods,
-        ghost_error: ghost_error,
+        ghost_error,
         had_ghosts: _had_ghosts,
         declarations: declarations,
         foreign: foreign,
@@ -3151,7 +3207,9 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     entry = c.names.intern(in entry_name.as_bytes());
-    if !objects.vtabs.is_empty() && !lower_wasm_streams(inout ir_ast, inout c, in objects) {
+    if !objects.vtabs.is_empty()
+        && !lower_tagged_streams(inout ir_ast, inout c, in objects, false)
+    {
         let message = "cannot lower an erased stream without its checked polling implementation";
         build_failure(in out_wasm, inout stage_log, in "lower_all", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
