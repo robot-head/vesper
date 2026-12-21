@@ -485,7 +485,16 @@ fn choose(rng: &mut SplitMix, clock: u64, term: &mut u64, prepared: (usize, u64)
             return round(node, *term, cmd, clock);
         }
         APPLY_CHOICE => Step::Apply { node },
-        BEGIN_READ_CHOICE => Step::BeginRead { node },
+        // A read held open across another round.
+        BEGIN_READ_CHOICE => {
+            *term += 1;
+            let cmd = rng.range(0, MAX_COMMAND);
+            let leader = rng.range(0, u64::from(NODES) - 1) as usize;
+            let mut steps = vec![Step::BeginRead { node }];
+            steps.extend(round(leader, *term, cmd, clock));
+            steps.push(Step::FinishRead { node });
+            return steps;
+        }
         FINISH_READ_CHOICE => Step::FinishRead { node },
         INSPECT_FIRST..=INSPECT_LAST => Step::Inspect { node },
         CUT_WAL_CHOICE => {
