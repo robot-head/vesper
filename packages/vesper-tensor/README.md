@@ -1,25 +1,40 @@
-# vesper-tensor
+# @vesper/tensor
 
-Bounded host tensor planning, the paged K/V cache, the decoder kernels and
-greedy CPU inference for small Llama-architecture models (manuscript §28).
-The crate documentation (`src/lib.rs`) describes the modules.
+Vesper Tensor (manuscript §28): greedy and sampled CPU inference for small
+Llama-architecture models, the weight formats and model containers it reads,
+a paged K/V cache, and a bounded host graph with a shape planner and SIMD
+kernels.
 
-## Layout
+## Modules
 
-The element and block formats, the quantizers and quantized kernels, the row
-decoder of `Matrix`, sampling, the K/V pool, attention, shape plans, the FP32
-kernels, the GGUF and safetensors header readers, the BPE prompt encoder and
-the llama2.c checkpoint and tokenizer readers are the Loom package
-`@vesper/tensor` in `vesper/`. The Rust modules in `src/` keep the public API
-and forward to it through `src/port.rs` and the generated binding
-`port/binding.rs`.
+| Modules | Contents |
+| --- | --- |
+| `matrix`, `rows`, `qk`, `ocp`, `num` | FP32, F16, BF16, Q8_0, Q4_0, Q4_K, MXFP4 and FP8 weights: decoding, quantizing and dot products |
+| `gguf`, `store` | GGUF 2 and 3 reading and writing |
+| `safetensors_file`, `safetensors`, `text` | safetensors reading and writing |
+| `model`, `model_gguf`, `model_hf`, `llama` | models from llama2.c checkpoints, GGUF and Hugging Face safetensors |
+| `tokenizer`, `tokens`, `sampling` | the SentencePiece-BPE encoder and the temperature and top-p sampler |
+| `kv`, `pool`, `attention` | the paged K/V cache and attention over it |
+| `run`, `ops`, `math` | sessions, batched prefill and generation, and the decoder kernels |
+| `host`, `dims`, `shape`, `kernels` | the fixed-shape host graph, its dimension planner and lane kernels |
+| `weights` | reading a weight file into memory |
 
-Rust remains for file mapping (`mmap.rs`), safetensors tensor access, the SIMD
-kernels (`simd.rs`) and the SIMD attention path.
+The loaders only borrow the bytes of a weight file, so a caller can lend them
+a mapping from `@vesper/mapfile` instead of reading the file.
 
-The `vesper-port` feature is on by default. `aspect crate tensor test-port`
-runs the tests with and without it and checks that a deliberately divergent
-Vesper build (`vesper-port-divergent`) fails them.
+Errors are `TensorError` values with numeric codes (`error.ves`).
+
+## Tests
+
+The native replay packages take `VESPER_REPO`, the repository root:
+
+- `tests/executable/tensor-model`: decoding, containers, generation, batching,
+  sampling and tokenizing on the bundled model.
+- `tests/executable/tensor-formats`: the weight formats against the reference
+  files.
+- `tests/executable/tensor-host`: the host graph, shape planner and lane
+  kernels.
+- `tests/executable/tensor-kernels`: recorded kernel calls.
 
 ## Test data
 

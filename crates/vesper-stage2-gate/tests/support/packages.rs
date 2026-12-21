@@ -1222,6 +1222,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
     ),
     (
+        "vesper-mapfile",
+        "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-tensor",
+        "@vesper/tensor, the CPU decoder, weight formats, llama2.c, GGUF and safetensors loaders, tokenizer, sampler and fixed-shape host graph of Vesper Tensor, tested by tests/executable/tensor-host, tensor-kernels, tensor-model and tensor-formats (no Stage 2 object: nothing links it yet)",
+    ),
+    (
         "vesper-resonance",
         "@vesper/resonance, the SVF kernel, PID controller, delay-compensated graph runner and schedule compiler, confinement verifier, parameter events, SIMD tile kernels, lease frames and delay slabs of Vesper Resonance in Vesper, a dependency of @vesper/backend-checks, @vesper/fusion-api and @vesper/resonance-rt; its Rust tests are replayed from tests/goldens/resonance and its realtime verifier check is `aspect acceptance test-resonance-realtime` (the Rust crate retired)",
     ),
