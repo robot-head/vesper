@@ -262,6 +262,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-std/hash",
     "packages/vesper-std/hash/sys",
     "packages/vesper-std/intern",
+    "packages/vesper-std/num",
     "packages/vesper-std/process",
     "packages/vesper-std/script",
     "packages/vesper-std/sort",
