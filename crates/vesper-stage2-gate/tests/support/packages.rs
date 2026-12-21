@@ -646,6 +646,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-warp-xdp-codec", WARP_TLS),
     ("vesper-warp-xdp-redirect", XDP_HOST),
     (
+        "vesper-nexus-run-replay",
+        "the recorded host calls of @vesper/nexus, replayed by tests/executable/nexus-run-1 to nexus-run-4 (`aspect acceptance test-goldens`)",
+    ),
+    (
         "vesper-chroma-wasm",
         "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",
     ),
