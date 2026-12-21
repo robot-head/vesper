@@ -1,5 +1,13 @@
 use @vesper/ebpf-host::asm::{Asm, AsmError, asm_error_display, asm_new};
-use @vesper/ebpf-host::btf::{BtfBuilder, btf_builder, core_apply, program_btf, resolve_kfuncs};
+use @vesper/ebpf-host::btf::{
+    BtfBuilder,
+    btf_builder,
+    btf_builder_split,
+    core_apply,
+    core_apply_with_modules,
+    program_btf,
+    resolve_kfuncs,
+};
 use @vesper/ebpf-host::builder::{
     BpfBuilder,
     BuildError,
@@ -25,7 +33,7 @@ use @vesper/ebpf-host::mitigator::{
 };
 use @vesper/ebpf-host::object::{ElfError, write_object};
 use @vesper/ebpf-host::program::{Program, map_def, prog_array_def, ringbuf_def};
-use @vesper/ebpf-host::reader::{Btf, BtfError, btf_load};
+use @vesper/ebpf-host::reader::{Btf, BtfError, btf_load, btf_load_split};
 use @vesper/ebpf::core::CoreReloc;
 use @vesper/ebpf::insn::{
     AluOp,
@@ -302,6 +310,70 @@ fn check_programs() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[ElfError]
     ok
 }
 
+// Where the module's `module_state.x` is; the program declares it at 0.
+const MODULE_MEMBER_BYTES: i32 = 8;
+const MODULE_MEMBER_BITS: u64 = 64;
+const MODULE_STATE_BYTES: u64 = 16;
+
+// Split BTF on top of `base` defining `name`.
+fn module_btf(in base: Btf, name: Str) -> ChunkSeq[u8] {
+    let mut b = btf_builder_split(in base);
+    let int = b.int("int", 4, true);
+    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    member(
+        inout b,
+        inout names,
+        inout types,
+        inout offsets,
+        inout bits,
+        "x",
+        int,
+        MODULE_MEMBER_BITS,
+        0,
+    );
+    let off = b.str(name);
+    b.aggregate(off, false, false, MODULE_STATE_BYTES, in names, in types, in offsets, in bits);
+    b.finish()
+}
+
+fn module_program() -> Program eff [Fail[AsmError], Fail[CoreError]] {
+    let mut t = local_types();
+    let int = t.int("int", 4, true);
+    let state = t.structure("module_state", 4);
+    t.member(state, "x", int, 0);
+    let mut a = asm_new();
+    a.core(R1, in t.spec_field(CoreReloc::FieldByteOffset, state, "x"));
+    a.mov64(R0, Operand::Imm(0));
+    a.exit();
+    a.finish("module_prog", ProgramType::Kprobe)
+}
+
+// A type vmlinux lacks is found in the modules, which every relocation
+// reads in turn.
+fn check_module_target(in vmlinux: Btf) -> bool
+    eff [Fail[AsmError], Fail[CoreError], Fail[BtfError]] {
+    let other = module_btf(in vmlinux, "other_state");
+    let wanted = module_btf(in vmlinux, "module_state");
+    let mut modules: ChunkSeq[Btf] = ChunkSeq::new[Btf]();
+    modules.push(btf_load_split(in other.as_slice(), in vmlinux));
+    modules.push(btf_load_split(in wanted.as_slice(), in vmlinux));
+    let p = module_program();
+    let first = core_apply_with_modules(in p, in vmlinux, inout modules);
+    let again = core_apply_with_modules(in p, in vmlinux, inout modules);
+    let at = match first.base.insns.as_slice().try_get(0) {
+        Option::Some(i) => i.imm,
+        Option::None => 0,
+    };
+    let at_again = match again.base.insns.as_slice().try_get(0) {
+        Option::Some(i) => i.imm,
+        Option::None => 0,
+    };
+    at == MODULE_MEMBER_BYTES && at_again == MODULE_MEMBER_BYTES
+}
+
 fn check_target() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[BtfError]] {
     let c = core_program();
     let blob = target_btf();
@@ -324,7 +396,8 @@ fn check_target() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[BtfError]] 
         inout shift,
         t.spec_field(CoreReloc::FieldLshiftU64, k.task, "flags").target_value(in target),
     );
-    matches("err.lshift", in shift) && ok
+    ok = matches("err.lshift", in shift) && ok;
+    check_module_target(in target) && ok
 }
 
 fn field_error(kind: u64, path: Str) -> ChunkSeq[u8] {

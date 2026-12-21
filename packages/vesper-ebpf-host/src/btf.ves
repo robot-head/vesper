@@ -44,10 +44,34 @@ use @vesper/ebpf::core::{
 };
 use @vesper/ebpf::elf::map_fields;
 use @vesper/ebpf::insn::RawInsn;
+use @vesper/ebpf::prog::{
+    FN_WORD_ENTRY,
+    FN_WORD_NAME_END,
+    FN_WORD_NAME_START,
+    KF_WORD_NAME_END,
+    KF_WORD_NAME_START,
+    KF_WORD_SLOT,
+    MAP_WORD_FLAGS,
+    MAP_WORD_KERNEL_TYPE,
+    MAP_WORD_KEY_SIZE,
+    MAP_WORD_MAX_ENTRIES,
+    MAP_WORD_VALUE_SIZE,
+};
 use @vesper/ebpf::program::{MapKind, ProgramType, map_kernel_type};
 use @vesper/ebpf::text::{put, put_bytes, put_u64, same};
 use self::core::{CoreError, kind_needs_local_id, patch};
-use self::program::{Program, pool_text, program_copy};
+use self::program::{
+    LINE_WORD_COLUMN,
+    LINE_WORD_FILE_END,
+    LINE_WORD_FILE_START,
+    LINE_WORD_NUMBER,
+    LINE_WORD_SLOT,
+    LINE_WORD_TEXT_END,
+    LINE_WORD_TEXT_START,
+    Program,
+    pool_text,
+    program_copy,
+};
 use self::reader::{Btf, BtfError};
 use self::text::{at, bytes_copy, bytes_of, text_u64, text_with};
 
@@ -321,8 +345,12 @@ pub fn add_func_types(inout b: BtfBuilder, in prog: Program) -> ChunkSeq[u64] {
         let mut named = false;
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for f in 0..prog.base.fn_count() {
-            if prog.base.fn_word(f, 2) == start {
-                name = pool_text(in prog.base, prog.base.fn_word(f, 0), prog.base.fn_word(f, 1));
+            if prog.base.fn_word(f, FN_WORD_ENTRY) == start {
+                name = pool_text(
+                    in prog.base,
+                    prog.base.fn_word(f, FN_WORD_NAME_START),
+                    prog.base.fn_word(f, FN_WORD_NAME_END),
+                );
                 named = true;
                 break;
             }
@@ -376,15 +404,15 @@ pub fn map_field_pairs(in prog: Program, m: u64) -> ChunkSeq[u64] {
     for i in 0..MAP_FIELD_PAIRS *% PAIR_WORDS {
         buf.push(0);
     }
-    let kernel_type = prog.base.map_word(m, 2);
+    let kernel_type = prog.base.map_word(m, MAP_WORD_KERNEL_TYPE);
     let ringbuf = kernel_type == widen_u64(map_kernel_type(MapKind::RingBuf));
     let n = map_fields(
         kernel_type,
         ringbuf,
-        prog.base.map_word(m, 3),
-        prog.base.map_word(m, 4),
-        prog.base.map_word(m, 5),
-        prog.base.map_word(m, 6),
+        prog.base.map_word(m, MAP_WORD_KEY_SIZE),
+        prog.base.map_word(m, MAP_WORD_VALUE_SIZE),
+        prog.base.map_word(m, MAP_WORD_MAX_ENTRIES),
+        prog.base.map_word(m, MAP_WORD_FLAGS),
         inout buf[0..MAP_FIELD_PAIRS *% PAIR_WORDS],
     );
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -418,7 +446,11 @@ struct LocalIds {
     has_index_type: bool,
 }
 
+// An entry: where its key starts and ends in `keys`, and its type id.
 const ENTRY_WORDS: u64 = 3;
+const ENTRY_KEY_START: u64 = 0;
+const ENTRY_KEY_END: u64 = 1;
+const ENTRY_ID: u64 = 2;
 
 fn push_name(in words: ChunkSeq[u64], in text: ChunkSeq[u8], p: u64, inout key: ChunkSeq[u64]) {
     let start = at(in words, p);
@@ -514,11 +546,11 @@ impl LocalIds {
             let base = i *% ENTRY_WORDS;
             if words_equal(
                 in self.keys,
-                at(in self.entries, base),
-                at(in self.entries, base +% 1),
+                at(in self.entries, base +% ENTRY_KEY_START),
+                at(in self.entries, base +% ENTRY_KEY_END),
                 in key,
             ) {
-                return at(in self.entries, base +% 2);
+                return at(in self.entries, base +% ENTRY_ID);
             }
         }
         let tag = at(in words, p);
@@ -614,15 +646,19 @@ impl LocalIds {
 fn kfunc_names_sorted(in prog: Program) -> ChunkSeq[u64] {
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..prog.base.kfunc_count() {
-        let name = pool_text(in prog.base, prog.base.kfunc_word(k, 1), prog.base.kfunc_word(k, 2));
+        let name = pool_text(
+            in prog.base,
+            prog.base.kfunc_word(k, KF_WORD_NAME_START),
+            prog.base.kfunc_word(k, KF_WORD_NAME_END),
+        );
         let mut place = order.len();
         let mut seen = false;
         for i in 0..order.len() {
             let j = at(in order, i);
             let other = pool_text(
                 in prog.base,
-                prog.base.kfunc_word(j, 1),
-                prog.base.kfunc_word(j, 2),
+                prog.base.kfunc_word(j, KF_WORD_NAME_START),
+                prog.base.kfunc_word(j, KF_WORD_NAME_END),
             );
             if same(in name.as_slice(), in other.as_slice()) {
                 seen = true;
@@ -728,8 +764,8 @@ pub fn object_btf(in prog: Program, in section: Slice[u8]) -> ObjectBtf eff [Fai
             let k = at(in kfuncs, i);
             let name = pool_text(
                 in prog.base,
-                prog.base.kfunc_word(k, 1),
-                prog.base.kfunc_word(k, 2),
+                prog.base.kfunc_word(k, KF_WORD_NAME_START),
+                prog.base.kfunc_word(k, KF_WORD_NAME_END),
             );
             ids.push(b.func(in name.as_slice(), proto, FUNC_EXTERN));
             zeros.push(0);
@@ -756,8 +792,8 @@ pub fn object_btf(in prog: Program, in section: Slice[u8]) -> ObjectBtf eff [Fai
     }
     let mut line_records: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..prog.line_count() {
-        let line = prog.line_word(i, 5);
-        let col = prog.line_word(i, 6);
+        let line = prog.line_word(i, LINE_WORD_NUMBER);
+        let col = prog.line_word(i, LINE_WORD_COLUMN);
         let mut packed_line: ChunkSeq[u64] = ChunkSeq::new[u64]();
         packed_line.push(0);
         if !pack_line(line, col, inout packed_line[0..1]) {
@@ -766,11 +802,19 @@ pub fn object_btf(in prog: Program, in section: Slice[u8]) -> ObjectBtf eff [Fai
             put(inout m, " out of range");
             Fail::raise(BtfError::BtfBad(m));
         }
-        let file = pool_text(in prog.base, prog.line_word(i, 1), prog.line_word(i, 2));
-        let text = pool_text(in prog.base, prog.line_word(i, 3), prog.line_word(i, 4));
+        let file = pool_text(
+            in prog.base,
+            prog.line_word(i, LINE_WORD_FILE_START),
+            prog.line_word(i, LINE_WORD_FILE_END),
+        );
+        let text = pool_text(
+            in prog.base,
+            prog.line_word(i, LINE_WORD_TEXT_START),
+            prog.line_word(i, LINE_WORD_TEXT_END),
+        );
         let file_off = b.str_bytes(in file.as_slice());
         let text_off = b.str_bytes(in text.as_slice());
-        line_records.push(prog.line_word(i, 0) *% SLOT_BYTES);
+        line_records.push(prog.line_word(i, LINE_WORD_SLOT) *% SLOT_BYTES);
         line_records.push(file_off);
         line_records.push(text_off);
         line_records.push(at(in packed_line, 0));
@@ -858,8 +902,12 @@ pub fn assign_local_ids(inout prog: Program) eff [Fail[BtfError]] {
 pub fn resolve_kfuncs(in prog: Program, in target: Btf) -> Program eff [Fail[BtfError]] {
     let mut r#out = program_copy(in prog);
     for k in 0..prog.base.kfunc_count() {
-        let slot = prog.base.kfunc_word(k, 0);
-        let name = pool_text(in prog.base, prog.base.kfunc_word(k, 1), prog.base.kfunc_word(k, 2));
+        let slot = prog.base.kfunc_word(k, KF_WORD_SLOT);
+        let name = pool_text(
+            in prog.base,
+            prog.base.kfunc_word(k, KF_WORD_NAME_START),
+            prog.base.kfunc_word(k, KF_WORD_NAME_END),
+        );
         let id = match target.func_id_bytes(in name.as_slice()) {
             Option::Some(id) => id,
             Option::None => {
