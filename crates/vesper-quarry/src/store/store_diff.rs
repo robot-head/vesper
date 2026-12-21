@@ -137,6 +137,9 @@ const TABLES: [&str; 6] = ["a", "a", "a", "b", "c", "d"];
 const IDLE_PERCENT: u64 = 80;
 const MIN_SCHEMA_CHANGES: usize = 100;
 const MIN_NEW_INDEXES: usize = 25;
+const MIN_VERSIONS_VACUUMED: usize = 100;
+const MIN_CHECKS: usize = 100;
+const MIN_LEAVES_COMPACTED: usize = 1;
 const U64_BOUNDS: [u64; 4] = [0, 1 << 62, 1 << 63, u64::MAX];
 const F64_BOUNDS: [f64; 4] = [-1.0, 0.0, 70000.0, 1e9];
 const BYTES_BOUNDS: [&[u8]; 3] = [b"", b"m", b"{"];
@@ -172,6 +175,8 @@ const CMD_RANGE: &str = "range";
 const CMD_DDL: &str = "ddl";
 const CMD_INDEX: &str = "index";
 const CMD_UNINDEX: &str = "unindex";
+const CMD_VACUUM: &str = "vacuum";
+const CMD_CHECK: &str = "check";
 const WORD_NONE: &str = "-";
 // Word positions of the script commands, counted from the command word at 0.
 const IMAGE_DATA: usize = 1;
@@ -704,7 +709,7 @@ fn transactions(rng: &mut Rng, s: &mut String) {
     let mut next = 0u64;
     let mut inserted: Vec<(&str, Vec<Value>)> = Vec::new();
     for _ in 0..rng.below(TXN_STEPS + 1) {
-        let step = rng.below(29);
+        let step = rng.below(31);
         let slot = if live.is_empty() {
             None
         } else {
@@ -768,6 +773,8 @@ fn transactions(rng: &mut Rng, s: &mut String) {
                 push_words(s, &[low, high]);
             }
             (28, _) => schema_change(rng, s, &mut live),
+            (29, _) => writeln!(s, "{CMD_VACUUM}").unwrap(),
+            (30, _) => writeln!(s, "{CMD_CHECK}").unwrap(),
             _ => {}
         }
     }
@@ -877,6 +884,9 @@ struct Run {
     looked_up: usize,
     schema_changes: usize,
     new_indexes: usize,
+    vacuumed: usize,
+    checks: usize,
+    compacted: usize,
 }
 
 impl Run {
@@ -897,6 +907,9 @@ impl Run {
             looked_up: 0,
             schema_changes: 0,
             new_indexes: 0,
+            vacuumed: 0,
+            checks: 0,
+            compacted: 0,
         }
     }
 
@@ -1085,6 +1098,27 @@ impl Run {
                         .checkpoint_step(num(ARG_VALUE) as usize)
                         .map(|done| format!("ok done={}", u64::from(done))),
                     CMD_FLUSH => store.flush().map(|v| format!("ok visible={v}")),
+                    CMD_VACUUM => store.vacuum().map(|report| {
+                        self.vacuumed += report.versions_removed as usize;
+                        self.compacted += report.leaves_compacted as usize;
+                        format!(
+                            "ok removed={} compacted={} groups={}",
+                            report.versions_removed, report.leaves_compacted, report.groups
+                        )
+                    }),
+                    CMD_CHECK => store.check().map(|trees| {
+                        self.checks += 1;
+                        let shapes: String = trees
+                            .iter()
+                            .map(|(name, t)| {
+                                format!(
+                                    " {name} height={} leaves={} internal={} versions={}",
+                                    t.height, t.leaves, t.internal, t.versions
+                                )
+                            })
+                            .collect();
+                        format!("ok{shapes}")
+                    }),
                     CMD_DDL => store.execute_ddl(&words[DDL_SQL..].join(" ")).map(|()| {
                         self.schema_changes += 1;
                         "ok".to_string()
@@ -1340,6 +1374,9 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     let mut looked_up = 0;
     let mut schema_changes = 0;
     let mut new_indexes = 0;
+    let mut vacuumed = 0;
+    let mut checks = 0;
+    let mut compacted = 0;
     for scenario in 0..SCENARIOS {
         let seed = scenario * SEED_STRIDE + 1;
         let clean = scenario % CLEAN_STRIDE == 0;
@@ -1376,6 +1413,9 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         looked_up += run.looked_up;
         schema_changes += run.schema_changes;
         new_indexes += run.new_indexes;
+        vacuumed += run.vacuumed;
+        checks += run.checks;
+        compacted += run.compacted;
         if got != run.transcript {
             let line = got
                 .lines()
@@ -1396,7 +1436,8 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     eprintln!(
         "commits {commits} updates {updates} deletes {deletes} got {found_gets} \
          scanned {scanned} looked up {looked_up} errors {errors} \
-         schema changes {schema_changes} new indexes {new_indexes}"
+         schema changes {schema_changes} new indexes {new_indexes} \
+         vacuumed {vacuumed} checks {checks} compacted {compacted}"
     );
     assert!(created >= MIN_CREATED, "only {created} creations");
     assert!(
@@ -1431,5 +1472,14 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     assert!(
         new_indexes >= MIN_NEW_INDEXES,
         "only {new_indexes} new indexes"
+    );
+    assert!(
+        vacuumed >= MIN_VERSIONS_VACUUMED,
+        "only {vacuumed} versions vacuumed"
+    );
+    assert!(checks >= MIN_CHECKS, "only {checks} checks");
+    assert!(
+        compacted >= MIN_LEAVES_COMPACTED,
+        "only {compacted} leaves compacted"
     );
 }
