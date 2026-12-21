@@ -243,8 +243,9 @@ fn emit_consts(out: &mut String, consts: &[(&str, u64)]) {
 }
 
 /// Emits the table `name`, its accessor `<name>_at` and, for a table sorted by
-/// `word >> floor_shift`, the search `<name>_floor`.
-fn emit_array(out: &mut String, name: &str, doc: &str, words: &[u64], floor_shift: Option<u32>) {
+/// `word >> floor_shift`, the search `<name>_floor`. `floor_shift` names the
+/// emitted constant that holds the shift.
+fn emit_array(out: &mut String, name: &str, doc: &str, words: &[u64], floor_shift: Option<&str>) {
     for line in doc.lines() {
         let _ = writeln!(out, "// {line}");
     }
@@ -277,7 +278,7 @@ fn emit_array(out: &mut String, name: &str, doc: &str, words: &[u64], floor_shif
     emit_accessors(out, name, words.len(), floor_shift);
 }
 
-fn emit_accessors(out: &mut String, name: &str, n: usize, floor_shift: Option<u32>) {
+fn emit_accessors(out: &mut String, name: &str, n: usize, floor_shift: Option<&str>) {
     let lower = name.to_lowercase();
     let _ = writeln!(
         out,
@@ -357,7 +358,7 @@ fn pack_runs(out: &mut String, prefix: &str, what: &str, map: &BTreeMap<u32, u32
         &format!("{prefix}_KEYS"),
         &format!("{what}: `first << 24 | (last - first) << 1 | (step - 1)` per run."),
         &keys,
-        Some(RUN_SHIFT_FIRST),
+        Some("RUN_FIRST_SHIFT"),
     );
     emit_array(
         out,
@@ -385,7 +386,8 @@ fn pack_special(out: &mut String, prefix: &str, what: &str, map: &BTreeMap<u32, 
         &format!("{prefix}_KEYS"),
         &format!("{what}: the code points."),
         &keys,
-        Some(0),
+        // The key is the whole word.
+        Some("0"),
     );
     emit_array(
         out,
@@ -434,7 +436,7 @@ fn norm_file(u: &Ucd) -> String {
         "CCC_RANGES",
         "Canonical combining classes: `start << 29 | end << 8 | ccc` per range with ccc != 0.",
         &ccc,
-        Some(CCC_SHIFT_START),
+        Some("CCC_START_SHIFT"),
     );
 
     let mut keys = Vec::new();
@@ -453,7 +455,7 @@ fn norm_file(u: &Ucd) -> String {
         "DECOMP_KEYS",
         "Full canonical decompositions: `cp << 32 | offset << 8 | length` into `DECOMP_POOL`.",
         &keys,
-        Some(DECOMP_SHIFT_CP),
+        Some("DECOMP_CP_SHIFT"),
     );
     emit_array(
         &mut out,
@@ -479,7 +481,7 @@ fn norm_file(u: &Ucd) -> String {
         "COMPOSE_PAIRS",
         "Primary composites: `first << 42 | second << 21 | composite`, sorted.",
         &pairs,
-        Some(COMPOSE_SHIFT_SECOND),
+        Some("COMPOSE_SECOND_SHIFT"),
     );
 
     let qc = |ranges: Vec<(u32, u32, u64)>| -> Vec<u64> {
@@ -495,14 +497,14 @@ fn norm_file(u: &Ucd) -> String {
         "NFC_QC_RANGES",
         "NFC_Quick_Check: `start << 24 | end << 2 | value` (0 No, 1 Maybe); others are Yes.",
         &qc(value_ranges(u.nfc_qc.iter().map(|(&c, &v)| (c, v)))),
-        Some(RANGE_SHIFT_START),
+        Some("RANGE_START_SHIFT"),
     );
     emit_array(
         &mut out,
         "NFD_QC_RANGES",
         "NFD_Quick_Check No: `start << 24 | end << 2`; others are Yes.",
         &qc(value_ranges(u.nfd_qc_no.iter().map(|&c| (c, QC_NO)))),
-        Some(RANGE_SHIFT_START),
+        Some("RANGE_START_SHIFT"),
     );
     out.truncate(out.trim_end().len() + 1);
     out
@@ -589,7 +591,7 @@ fn case_file(u: &Ucd) -> String {
         "CASE_CLASS_RANGES",
         "Final-sigma classes: `start << 24 | end << 2 | class` (1 Case_Ignorable, 2 Cased).",
         &words,
-        Some(RANGE_SHIFT_START),
+        Some("RANGE_START_SHIFT"),
     );
     out.truncate(out.trim_end().len() + 1);
     out
@@ -621,14 +623,14 @@ fn props_file(u: &Ucd) -> String {
         "ALPHABETIC_RANGES",
         "Alphabetic: `start << 24 | end << 2` per range.",
         &ranges(&u.alphabetic),
-        Some(RANGE_SHIFT_START),
+        Some("RANGE_START_SHIFT"),
     );
     emit_array(
         &mut out,
         "NUMERIC_RANGES",
         "General category N: `start << 24 | end << 2` per range.",
         &ranges(&u.numeric),
-        Some(RANGE_SHIFT_START),
+        Some("RANGE_START_SHIFT"),
     );
     out.truncate(out.trim_end().len() + 1);
     out
