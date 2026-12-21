@@ -1354,6 +1354,7 @@ fn attr_paren_args(inout p: P) {
 }
 
 pub const MUST_INSPECT: Str = "must_inspect";
+pub const REALTIME_ATTRIBUTE: Str = "realtime";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
 pub const LINT_ALLOW: Str = "allow";
@@ -1362,6 +1363,25 @@ pub const LINT_DENY: Str = "deny";
 
 fn at_inspect(in p: P, offset: u64) -> bool {
     nth(in p, offset) == k_at() && at_lower(in p, inc(offset), in "must_inspect")
+}
+
+fn at_realtime(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in REALTIME_ATTRIBUTE)
+}
+
+fn realtime_attr(inout p: P, seen: bool) -> bool {
+    if !at_realtime(in p, 0) {
+        return false;
+    }
+    if seen {
+        err(inout p, in "duplicate @realtime attribute");
+    }
+    bump(inout p);
+    bump(inout p);
+    true
 }
 
 fn at_lint_attr(in p: P, offset: u64) -> bool {
@@ -1480,6 +1500,7 @@ fn pub_item_follows(in p: P) -> bool {
         || (is_mode_kind(nth(in p, 1)) && is_type_decl_kind(nth(in p, 2)))
         || at_lint_attr(in p, 1)
         || at_inspect(in p, 1)
+        || at_realtime(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
@@ -1579,6 +1600,7 @@ fn declaration(inout p: P) -> bool {
     }
     let mut fip = false;
     let mut trusted = false;
+    let mut realtime = false;
     let mut has_test_attr = false;
     let mut exported = false;
     let mut inspect = false;
@@ -1591,6 +1613,10 @@ fn declaration(inout p: P) -> bool {
         }
         if trusted_attr(inout p) {
             trusted = true;
+            continue;
+        }
+        if realtime_attr(inout p, realtime) {
+            realtime = true;
             continue;
         }
         if at_inspect(in p, 0) {
@@ -1634,6 +1660,9 @@ fn declaration(inout p: P) -> bool {
     }
     if trusted && !at(in p, k_fn()) {
         err(inout p, in "@trusted may only annotate a fn declaration");
+    }
+    if realtime && !at(in p, k_fn()) {
+        err(inout p, in "@realtime may only annotate a fn declaration");
     }
     if inspect
         && !at(in p, k_fn())
@@ -2179,15 +2208,18 @@ fn function_header(inout p: P) -> bool {
 fn at_method(in p: P) -> bool {
     at(in p, k_fn())
         || at_inspect(in p, 0)
+        || at_realtime(in p, 0)
         || (at_word(in p, 0, w_pub())
             && (nth(in p, 1) == k_fn()
                 || at_inspect(in p, 1)
+                || at_realtime(in p, 1)
                 || (nth(in p, 1) == k_at() && at_word(in p, 2, w_fip()))))
         || (at(in p, k_at()) && at_word(in p, 1, w_fip()))
 }
 
 fn method(inout p: P) {
     let mut fip = false;
+    let mut realtime = false;
     let mut public = false;
     let mut inspect = false;
     loop {
@@ -2197,6 +2229,8 @@ fn method(inout p: P) {
             bump(inout p);
         } else if !fip && fip_attr(inout p) {
             fip = true;
+        } else if realtime_attr(inout p, realtime) {
+            realtime = true;
         } else if !public && at_word(in p, 0, w_pub()) {
             public = true;
             bump(inout p);
@@ -3853,6 +3887,16 @@ fn if_expr(inout p: P) -> Ex {
     result
 }
 
+// Explicit Box loans can occur under a variant or tuple pattern.
+fn writable_box_arm(in p: P) -> bool {
+    let i = idx(in p, 0);
+    let start = tstart(in p, i);
+    at(in p, k_upper())
+        && token_text_is(in p.src.as_slice(), start, tend(in p, i) -% start, in "Box".as_bytes())
+        && nth(in p, 1) == k_l_paren()
+        && nth(in p, 2) == k_inout()
+}
+
 fn match_expr(inout p: P) -> Ex {
     let start = cur_start(in p);
     expect(inout p, k_match());
@@ -3861,6 +3905,8 @@ fn match_expr(inout p: P) -> Ex {
     let value = restricted(inout p);
     let mut h = value.h;
     expect(inout p, k_l_brace());
+    let mut has_payload_write = false;
+    let mut has_other_binding = false;
     loop {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
             break;
@@ -3869,7 +3915,15 @@ fn match_expr(inout p: P) -> Ex {
         let mark = p.binds.len();
         let previous = p.allow_or_pattern;
         p.allow_or_pattern = true;
+        p.match_pattern = true;
+        p.payload_writes = 0;
         pattern(inout p);
+        p.match_pattern = false;
+        has_payload_write = has_payload_write || p.payload_writes != 0;
+        has_other_binding = has_other_binding || p.binds.len() -% mark != p.payload_writes;
+        if has_payload_write && has_other_binding {
+            err(inout p, in "use wildcards for sibling bindings of Box(inout x)");
+        }
         p.allow_or_pattern = previous;
         let outer = p.vals_trail.len();
         bind_values(inout p, mark);
@@ -4163,11 +4217,15 @@ fn binary_operand(inout p: P, min: u64, pipe: bool) -> Ex {
 // Precedence of a binary operator kind (0 for none), by token kind;
 // assignments are 1.
 const PRECEDENCE: [u64; 128] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 10, 10, 11, 11, 11, 4, 4, 5,
-    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 1, 1, 0, 0, 10, 10, 11, 9, 9, 0,
-    0, 0, 10, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 10u64, 10u64, 11u64, 11u64, 11u64, 4u64, 4u64, 5u64, 5u64,
+    5u64, 5u64, 3u64, 2u64, 0u64, 6u64, 0u64, 0u64, 0u64, 0u64, 1u64, 1u64, 0u64, 0u64, 8u64, 7u64,
+    9u64, 9u64, 0u64, 1u64, 1u64, 1u64, 0u64, 0u64, 10u64, 10u64, 11u64, 9u64, 9u64, 0u64, 0u64,
+    0u64, 10u64, 10u64, 11u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 1u64, 1u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64,
 ];
 
 enum PrecedenceIndex: _ {
@@ -5062,6 +5120,21 @@ fn pattern_atom(inout p: P) {
                 let sym = tsym(in p, i);
                 p.binds.push(sym);
             }
+        } else if p.match_pattern && writable_box_arm(in p) {
+            upper(inout p);
+            expect(inout p, k_l_paren());
+            expect(inout p, k_inout());
+            start_node(inout p, NodeKind::Pattern);
+            let binding = lower(inout p);
+            if tword(in p, binding) == w_underscore() {
+                err(inout p, in "expected a writable Box binding");
+            } else {
+                let sym = tsym(in p, binding);
+                p.binds.push(sym);
+                p.payload_writes = p.payload_writes +% 1;
+            }
+            finish_node(inout p);
+            expect(inout p, k_r_paren());
         } else if k == k_upper() {
             upper(inout p);
             loop {
@@ -5336,6 +5409,8 @@ fn parse_tokens_new(
         hdr_syms: ChunkSeq::new[u32](),
         item_start: 0,
         allow_or_pattern: false,
+        match_pattern: false,
+        payload_writes: 0,
         deferred_int: 0,
         deferred_misfit: false,
         pipe_params: false,

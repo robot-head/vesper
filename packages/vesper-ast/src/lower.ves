@@ -172,6 +172,7 @@ use @vesper/front::parse::{
     MODE_COPY_BIT,
     MODE_LINEAR_BIT,
     MUST_INSPECT,
+    REALTIME_ATTRIBUTE,
     TRUSTED_ATTRIBUTE,
     bracket_member_at,
     bracket_type_at,
@@ -473,6 +474,7 @@ pub struct L {
     evc: u64,
     desync: u64,
     allow_or_pattern: bool,
+    payload_writes: u64,
     // Inside a closure's `|..|` parameters, where `|` ends the list.
     pipe_params: bool,
     // Whether the last `declaration` was `pub` (its tuple's `bool`).
@@ -659,12 +661,12 @@ fn expect(inout l: L, k: u8) {
 }
 
 // Record the last event position for each token before lowering begins.
-fn index_events(inout evpos: ChunkSeq[u32], ntok: u64, in events: Slice[u32]) {
-    evpos.resize(ntok, 0);
-    for e in 0..events.len() {
-        let v = events.try_get(e).unwrap_or(0);
+fn index_events(inout l.{evpos, p.ev, p.ntok}: L) {
+    l.evpos.resize(l.p.ntok, 0);
+    for e in 0..l.p.ev.len() {
+        let v = u32_at(in l.p.ev, e);
         if v < Event::NodeStartBase {
-            evpos.try_set(w(v), n32(e));
+            l.evpos.try_set(w(v), n32(e));
         }
     }
 }
@@ -1987,6 +1989,10 @@ fn at_inspect(in l: L, offset: u64) -> bool {
     nth(in l, offset) == k_at() && at_text(in l, inc(offset), in MUST_INSPECT)
 }
 
+fn at_realtime(in l: L, offset: u64) -> bool {
+    nth(in l, offset) == k_at() && at_text(in l, inc(offset), in REALTIME_ATTRIBUTE)
+}
+
 fn at_lint_attr(in l: L, offset: u64) -> bool {
     let name = inc(offset);
     nth(in l, offset) == k_at()
@@ -2094,6 +2100,7 @@ fn pub_item_follows(in l: L) -> bool {
         || (is_mode_kind(nth(in l, 1)) && is_type_decl_kind(nth(in l, 2)))
         || at_lint_attr(in l, 1)
         || at_inspect(in l, 1)
+        || at_realtime(in l, 1)
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
@@ -2310,6 +2317,7 @@ fn declaration(inout l: L) -> u32 {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut realtime = false;
     let mut exported = false;
     let mut inspect = false;
     let mut derive_requests = take_vector[u32](inout l.scratch.ids);
@@ -2321,6 +2329,12 @@ fn declaration(inout l: L) -> u32 {
             continue;
         }
         if trusted_attr(inout l) {
+            continue;
+        }
+        if at_realtime(in l, 0) {
+            realtime = true;
+            bump(inout l);
+            bump(inout l);
             continue;
         }
         if at_inspect(in l, 0) {
@@ -2566,7 +2580,9 @@ fn declaration(inout l: L) -> u32 {
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
         let f = function(inout l, false, fip);
-        if public || fip || has_test_attr || inspect {
+        if realtime {
+            realtime_callback(inout l, f, start);
+        } else if public || fip || has_test_attr || inspect {
             set_fn_start(inout l, f, start);
         }
         item_node(inout l, 2, f)
@@ -2577,6 +2593,34 @@ fn declaration(inout l: L) -> u32 {
     };
     return_vector[u32](inout l.scratch.ids, sink derive_requests);
     declared
+}
+
+const REALTIME_EFFECT: Str = "Realtime";
+
+// §43.1 gives the attribute and the row entry the same contract. Keep
+// explicit instances, labels and the row tail, and never add a second
+// Realtime instance when both spellings occur.
+fn realtime_callback(inout l: L, f: u32, start: u64) {
+    let mut v = fn_at(in l, f);
+    v.start = n32(start);
+    let row = l.ast.effects
+        .get_or(idx_from_raw[EffectsNode](v.effects), EffectsNode { instances: 0, tail: none() });
+    let name = l.ast.names.intern(in REALTIME_EFFECT).id();
+    let mut found = false;
+    for i in 0..list_len(in l.ast, row.instances) {
+        if let Option::Some(effect) = l.ast.effect_nodes
+            .at(w(list_at(in l.ast, row.instances, i)))
+        {
+            found = found || effect.name == name;
+        }
+    }
+    if !found {
+        let m = mark(in l);
+        let effect = effect_node(inout l, none(), name, 0);
+        push(inout l, effect);
+        v.effects = region_row_with(inout l, m, row);
+    }
+    l.ast.fns.set(idx_from_raw[FnNode](f), v);
 }
 
 fn set_fn_start(inout l: L, f: u32, start: u64) {
@@ -3113,14 +3157,17 @@ fn region_row_with(inout l.{stk, ast}: L, m: u64, row: EffectsNode) -> u32 {
 fn at_method(in l: L) -> bool {
     at(in l, k_fn())
         || at_inspect(in l, 0)
+        || at_realtime(in l, 0)
         || (at_word(in l, 0, w_pub())
             && (nth(in l, 1) == k_fn()
                 || at_inspect(in l, 1)
+                || at_realtime(in l, 1)
                 || (nth(in l, 1) == k_at() && at_word(in l, 2, w_fip()))))
         || (at(in l, k_at()) && at_word(in l, 1, w_fip()))
 }
 
 fn method(inout l: L, impl_generics: u32) -> u32 {
+    let mut realtime = false;
     let start = cur_start(in l);
     let mut fip = false;
     let mut public = false;
@@ -3132,6 +3179,10 @@ fn method(inout l: L, impl_generics: u32) -> u32 {
             bump(inout l);
         } else if !fip && fip_attr(inout l) {
             fip = true;
+        } else if at_realtime(in l, 0) {
+            realtime = true;
+            bump(inout l);
+            bump(inout l);
         } else if !public && at_word(in l, 0, w_pub()) {
             public = true;
             bump(inout l);
@@ -3143,7 +3194,9 @@ fn method(inout l: L, impl_generics: u32) -> u32 {
     l.inline_generics = impl_generics;
     let f = function(inout l, false, fip);
     l.inline_generics = previous;
-    if public || fip || inspect {
+    if realtime {
+        realtime_callback(inout l, f, start);
+    } else if public || fip || inspect {
         set_fn_start(inout l, f, start);
     }
     f
@@ -6281,6 +6334,7 @@ fn match_expr(inout l: L) -> u32 {
     let writable = eat(inout l, k_inout());
     let value = restricted(inout l);
     expect(inout l, k_l_brace());
+    let mut box_arm = false;
     let m = mark(in l);
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
@@ -6289,7 +6343,9 @@ fn match_expr(inout l: L) -> u32 {
         let before = l.pos;
         let previous = l.allow_or_pattern;
         l.allow_or_pattern = true;
+        let prior = l.payload_writes;
         let arm = pattern(inout l);
+        box_arm = box_arm || l.payload_writes != prior;
         l.allow_or_pattern = previous;
         let outer = vals_mark(in l);
         bind_pattern(inout l, arm);
@@ -6319,7 +6375,11 @@ fn match_expr(inout l: L) -> u32 {
     expect(inout l, k_r_brace());
     let arms = list_from(inout l, m);
     let end = l.last;
-    let flag = if writable { MATCH_INOUT } else { none() };
+    let flag = if writable || box_arm {
+        MATCH_INOUT
+    } else {
+        none()
+    };
     mk(inout l, 14, start, end, value, arms, flag)
 }
 
@@ -7881,6 +7941,10 @@ fn constructor_pattern(inout l: L, start: u64, name: u32) -> u32 {
     let named_fields = at(in l, k_l_brace());
     let m = mark(in l);
     if eat(inout l, k_l_paren()) {
+        // The parser only admits this marker for Box(inout binding).
+        if eat(inout l, k_inout()) {
+            l.payload_writes = l.payload_writes +% 1;
+        }
         let ps = pattern_list(inout l, k_r_paren());
         for i in 0..list_len(in l.ast, ps) {
             let fname = decimal_name(inout l, i);
@@ -8341,6 +8405,7 @@ fn lower_permanent(
         evc: 0,
         desync: out_desync,
         allow_or_pattern: false,
+        payload_writes: 0,
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
@@ -8871,6 +8936,7 @@ fn lower_core_bytes_limited(
         evc: 0,
         desync: 0,
         allow_or_pattern: false,
+        payload_writes: 0,
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
@@ -8992,6 +9058,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         evc: 0,
         desync: 0,
         allow_or_pattern: false,
+        payload_writes: 0,
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
@@ -9058,6 +9125,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         evc: 0,
         desync: 0,
         allow_or_pattern: false,
+        payload_writes: 0,
         pipe_params: false,
         decl_public: false,
         buf: String::new(),
@@ -9079,7 +9147,7 @@ fn run(inout l: L) {
         let s = intern_text(inout l, a, b);
         l.symmap.try_set(inc(k), s +% 1);
     }
-    index_events(inout l.evpos, l.p.ntok, in l.p.ev.as_slice());
+    index_events(inout l);
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;

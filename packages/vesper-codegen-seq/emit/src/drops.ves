@@ -11,7 +11,6 @@ use @vesper/cranelift-native::api::{
     call_conv_default,
     cc_eq,
     cc_ne,
-    cc_ult,
     create_block,
     declare_function,
     define_function,
@@ -22,7 +21,6 @@ use @vesper/cranelift-native::api::{
     ins_call_indirect,
     ins_iadd,
     ins_iadd_imm,
-    ins_icmp,
     ins_icmp_imm,
     ins_imul_imm,
     ins_jump,
@@ -66,6 +64,12 @@ const NODE_PRODUCT: u64 = 4;
 const NODE_ENUM: u64 = 5;
 // A `Box[dyn T]` element or value: dropped through its vtable, then freed.
 pub const NODE_BOX: u64 = 6;
+// Scalar payloads start at the block address, without a vtable.
+const NODE_SCALAR_BOX: u64 = 7;
+// A plain box with one child tree. A handle occupies the first word,
+// while an aggregate starts at the block address.
+const NODE_BOX_HANDLE: u64 = 8;
+const NODE_BOX_INLINE: u64 = 9;
 // The header of a boxed object's block: the vtable's address, ahead of the
 // value (`dyn_trait::BOXED_HEADER`).
 const BOX_HEADER: i64 = 8;
@@ -206,6 +210,8 @@ pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
         if needs {
             skip_drop_tree_words(in words, inout pos);
         }
+    } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE {
+        skip_drop_tree_words(in words, inout pos);
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);
@@ -274,20 +280,20 @@ pub fn emit_drop_elements_tree_words(
             append_block_param(inout h, head, ty_i64());
             let body = create_block(inout h);
             let exit = create_block(inout h);
-            let z = zero(inout h);
-            let zargs = vals1(z);
-            ins_jump(inout h, head, in zargs.as_slice());
+            // The live prefix ends at remaining. Test before decrementing
+            // so an empty range never computes an element address.
+            let initial = vals1(p_count);
+            ins_jump(inout h, head, in initial.as_slice());
             switch_to_block(inout h, head);
-            let i = block_param(inout h, head, 0);
-            let more = ins_icmp(inout h, cc_ult(), i, p_count);
-            ins_brif0(inout h, more, body, exit);
+            let remaining = block_param(inout h, head, 0);
+            ins_brif0(inout h, remaining, body, exit);
             switch_to_block(inout h, body);
+            let i = ins_iadd_imm(inout h, remaining, -1);
             let offset = ins_imul_imm(inout h, i, stride);
             let ptr = ins_iadd(inout h, p_data, offset);
             let elem_val = helper_load(inout h, ptr, is_agg, scalar_ty);
             emit_drop_tree_words(in words, inout pos, inout h, inout m, elem_val);
-            let next = ins_iadd_imm(inout h, i, 1);
-            let nargs = vals1(next);
+            let nargs = vals1(i);
             ins_jump(inout h, head, in nargs.as_slice());
             switch_to_block(inout h, exit);
             let empty = ChunkSeq::new[u32]();
@@ -350,6 +356,29 @@ pub fn emit_drop_tree_words(
         emit_drop_object(inout b, inout m, value);
     } else if tag == NODE_BOX {
         emit_drop_boxed(inout b, inout m, value);
+    } else if tag == NODE_SCALAR_BOX || tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE {
+        if let Option::Some(id) = box_free_function(inout m) {
+            let live = ins_icmp_imm(inout b, cc_ne(), value, 0);
+            let free = create_block(inout b);
+            let done = create_block(inout b);
+            ins_brif0(inout b, live, free, done);
+            switch_to_block(inout b, free);
+            if tag != NODE_SCALAR_BOX {
+                let child = if tag == NODE_BOX_HANDLE {
+                    ins_load(inout b, ty_i64(), PLAIN, value, 0)
+                } else {
+                    value
+                };
+                emit_drop_tree_words(in words, inout pos, inout b, inout m, child);
+            }
+            let fref = m.import_function(inout b, id);
+            let args = vals1(value);
+            ins_call(inout b, fref, in args.as_slice());
+            ins_jump0(inout b, done);
+            switch_to_block(inout b, done);
+        } else if tag != NODE_SCALAR_BOX {
+            skip_drop_tree_words(in words, inout pos);
+        }
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);

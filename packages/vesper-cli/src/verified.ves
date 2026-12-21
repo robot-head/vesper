@@ -1,9 +1,5 @@
-// `vesper build --codegen verified` of a source file: the
-// source checked and lowered in Vesper (@vesper/verified-input), then
-// @vesper/verified-codegen builds the executable. A
-// package, a non-Linux target, or a program the Vesper input does not
-// cover is left to the caller
-// (`None`).
+// `vesper build --codegen verified` lowers the checked source or the
+// package's merged module and requires a validated certificate.
 use @vesper/driver::{Options, eq, has, is, slot_codegen, slot_entry, slot_input, slot_output};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str};
@@ -17,16 +13,34 @@ use @vesper-std/fs::{
     unsupported,
     write_path,
 };
+use @vesper/ast::lower::lower_source;
 use @vesper/build-viz::Event;
 use @vesper/cli-platform::native_effect;
 use @vesper/driver::{slot_policy, slot_target};
-use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/driver-front::{
+    CODEGEN_VERIFIED,
+    error,
+    error_word,
+    io_error_text,
+    print,
+    stdout_stream,
+    value,
+};
+use @vesper/driver-front::host::{
+    HostSession,
+    STREAM_TRAIT_NAME,
+    dh_verified_package,
+    needs_stream_front,
+};
+use @vesper/stage2::{load_graph_compact, verified_stream_graph, verified_stream_program};
 use @vesper/verified-input::{
     INPUT_BUILT,
     INPUT_CODEGEN_ERROR,
     PROTOCOL_EXIT_STATUS,
     PROTOCOL_WORDS,
     verified_executable,
+    verified_source_module,
+    verified_stream_executable,
 };
 use @vesper/verified-input::target::{
     NO_TARGET,
@@ -37,20 +51,27 @@ use @vesper/verified-input::target::{
     VERIFIED_WINDOWS,
     VERIFIED_X86_64,
     arch_name,
+    contains,
     error_function,
     error_message,
     host_target,
     os_name,
     triple_target,
 };
-use super::build::{BuildUi, build_function_diagnostic, build_metric, park_build_frame};
+use super::build::{
+    BuildUi,
+    build_file_size,
+    build_function_diagnostic,
+    build_metric,
+    link_verified_windows,
+    park_build_frame,
+};
 
 native_effect NativeTerminal {
     Ffi[StdTerminal]
 }
 
 // The generator's name in `--codegen`.
-const CODEGEN_VERIFIED: Str = "verified";
 // The bootstrap's switch for how the executable returns its result
 // (Stage 1): `words` makes it write the result's eight bytes to
 // standard output, where the default is the exit status; any other
@@ -59,6 +80,8 @@ const PROTOCOL_VARIABLE: Str = "VESPER_VERIFIED_PROTOCOL";
 const PROTOCOL_WORDS_VALUE: Str = "words";
 // Where the executable goes without `-o`.
 const DEFAULT_OUTPUT: Str = "a.out";
+// The verified backend accepts Linux targets only.
+const VERIFIED_TARGET_OS: Str = "linux";
 // The executable's mode on Unix hosts (`0o755`).
 const EXECUTABLE_MODE: u32 = 493;
 // The message of a host-side write or permission failure.
@@ -68,12 +91,8 @@ const SUMMARY_CERTIFICATE_OK: Str = "ok";
 const SUMMARY_CERTIFICATE_ROW: u64 = 3;
 const NEWLINE: u8 = 10;
 
-fn report_verified_metrics(
-    inout ui: BuildUi,
-    in summary: Slice[u8],
-    in code_size: Slice[u8],
-    artifact_size: u64,
-) eff [Ffi[StdFs], NativeTerminal] {
+fn report_verified_metrics(inout ui: BuildUi, in summary: Slice[u8], in code_size: Slice[u8])
+    eff [Ffi[StdFs], NativeTerminal] {
     if let Result::Ok(n) = parse_u64(in code_size) {
         build_metric(inout ui, Event::BuildVizCodegen, n, in "verified code bytes");
     }
@@ -101,7 +120,6 @@ fn report_verified_metrics(
         start = at +% 1;
         row = row +% 1;
     }
-    build_metric(inout ui, Event::BuildVizLink, artifact_size, in "artifact bytes");
 }
 
 fn path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
@@ -158,10 +176,13 @@ fn result_protocol() -> u64 eff [Ffi[StdEnv]] {
     }
 }
 
-// The exit code of `build --codegen verified` of the source file `source`,
-// or `None` when the caller answers it.
-pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) -> Option[i64]
-    eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv]] {
+// The exit code of `build --codegen verified`, or `None` for a decline.
+pub fn build_verified(
+    in s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    inout ui: BuildUi,
+) -> Option[i64] eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[StdProcess]] {
     if !is(in o, slot_codegen(), in CODEGEN_VERIFIED) {
         return Option::Some(error(in "--codegen accepts only 'verified'".as_bytes()));
     }
@@ -171,9 +192,6 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
         ));
     }
     let input = value(in o, slot_input());
-    if is_dir_path(in input.as_slice()) {
-        return Option::None;
-    }
     let mut target_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = target_of(in o, inout target_message);
     if target == NO_TARGET {
@@ -184,12 +202,31 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
     }
     let target_arch = target / TARGET_ARCH_STRIDE;
     let target_os = target % TARGET_ARCH_STRIDE;
-    if wrapping_u8(target_os) != VERIFIED_LINUX {
+    let windows = wrapping_u8(target_os) == VERIFIED_WINDOWS;
+    if !windows && wrapping_u8(target_os) != VERIFIED_LINUX {
         return Option::None;
     }
-    let text = match String::from_utf8(in source) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
+    let package = is_dir_path(in input.as_slice());
+    let (text, module, lowered_generators) = if package {
+        let (text, module) = dh_verified_package(in s)?;
+        (text, module, false)
+    } else {
+        let original = String::from_utf8(in source)?;
+        // Dynamic source uses the Stage 2 checker and its own optimizer below.
+        let stream_front = if contains(in source, in "dyn".as_bytes())
+            || contains(in source, in STREAM_TRAIT_NAME.as_bytes())
+        {
+            let raw = lower_source(in original.as_str()).ast;
+            needs_stream_front(in raw)
+        } else {
+            false
+        };
+        if stream_front {
+            (original, Option::None, false)
+        } else {
+            let (parsed, lowered) = verified_source_module(in original.as_str(), o.ast_optimize)?;
+            (original, Option::Some(parsed), lowered)
+        }
     };
     let entry_bytes = value(in o, slot_entry());
     let entry = match String::from_utf8(in entry_bytes.as_slice()) {
@@ -200,26 +237,74 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut code_size: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut declined: u64 = 0;
-    let status = verified_executable(
-        in text.as_str(),
-        in entry.as_str(),
-        (target_arch -% 1),
-        (target_os -% 1),
-        result_protocol(),
-        o.ast_optimize,
-        o.optimize,
-        inout summary,
-        inout object,
-        inout code_size,
-        inout declined,
-    );
+    let status = if let Option::Some(parsed) = module {
+        verified_executable(
+            in text.as_str(),
+            in parsed,
+            lowered_generators,
+            in entry.as_str(),
+            (target_arch -% 1),
+            (target_os -% 1),
+            result_protocol(),
+            o.optimize,
+            inout summary,
+            inout object,
+            inout code_size,
+            inout declined,
+        )
+    } else {
+        let (program, why) = if package {
+            // The driver's graph contains the authored modules. The Stage 2
+            // loader also supplies the generated stream traits and Option
+            // methods used by the linear checker to prove calls total.
+            let mut detail = ChunkSeq::new[u8]();
+            let graph = match load_graph_compact(
+                in input.as_slice(),
+                in VERIFIED_TARGET_OS.as_bytes(),
+                true,
+                false,
+                inout detail,
+            ) {
+                Option::Some(graph) => graph,
+                Option::None if !detail.is_empty() =>
+                    return Option::Some(error(in detail.as_slice())),
+                Option::None => return Option::None,
+            };
+            verified_stream_graph(in graph.as_slice(), o.ast_optimize)
+        } else {
+            verified_stream_program(in input.as_slice(), in source, o.ast_optimize)
+        };
+        if !why.is_empty() {
+            return Option::Some(error(in why.as_slice()));
+        }
+        let (low, calls) = match program {
+            Option::Some(program) => program,
+            Option::None =>
+                return Option::Some(error(
+                    in "E0634: verified dispatch requires a closed set of pure Stream implementations"
+                        .as_bytes(),
+                )),
+        };
+        verified_stream_executable(
+            sink low,
+            in calls,
+            in entry.as_str(),
+            (target_arch -% 1),
+            (target_os -% 1),
+            result_protocol(),
+            o.optimize,
+            inout summary,
+            inout object,
+            inout code_size,
+        )
+    };
     if status == INPUT_CODEGEN_ERROR {
         let message = error_message(in summary.as_slice());
         let origin = error_function(in message.as_slice());
         if build_function_diagnostic(
             inout ui,
             in input.as_slice(),
-            in source,
+            in text.as_bytes(),
             in origin.as_slice(),
             in message.as_slice(),
         ) {
@@ -237,41 +322,67 @@ pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) ->
         p.extend(in DEFAULT_OUTPUT.as_bytes());
         p
     };
-    let written = handle Fail[IoError] in {
-        write_path(in path.as_slice(), in object.as_slice());
-        0
-    } with {
-        return v => v,
-        raise(e, _) => error_word(e),
-    };
-    if written != 0 {
-        let message = io_error_text(written -% 2);
-        return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
-    }
-    // `make_executable`, a no-op off Unix.
-    if os() != os_windows() {
-        let name = match String::from_utf8(in path.as_slice()) {
-            Option::Some(p) => p,
-            Option::None => String::new(),
-        };
-        let failed = handle Fail[IoError] in {
-            set_permissions(in name, EXECUTABLE_MODE);
-            0u64
+    if windows {
+        let linked = handle Fail[IoError] in {
+            wrapping_i64(link_verified_windows(
+                in o,
+                in input.as_slice(),
+                package,
+                in path.as_slice(),
+                in object.as_slice(),
+            ))
         } with {
-            return v => v,
-            // A host without permission bits (WASI) has nothing to set.
-            raise(e, _) => if e.kind == unsupported() {
-                0
-            } else {
-                error_word(e)
+            return status => status,
+            raise(e, _) => {
+                let message = io_error_text(error_word(e) -% 2);
+                path_error(in path.as_slice(), in message.as_slice())
             },
         };
-        if failed != 0 {
-            let message = io_error_text(failed -% 2);
+        if linked != 0 {
+            return Option::Some(linked);
+        }
+    } else {
+        let written = handle Fail[IoError] in {
+            write_path(in path.as_slice(), in object.as_slice());
+            0
+        } with {
+            return v => v,
+            raise(e, _) => error_word(e),
+        };
+        if written != 0 {
+            let message = io_error_text(written -% 2);
             return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
         }
+        // `make_executable`, a no-op off Unix.
+        if os() != os_windows() {
+            let name = match String::from_utf8(in path.as_slice()) {
+                Option::Some(p) => p,
+                Option::None => String::new(),
+            };
+            let failed = handle Fail[IoError] in {
+                set_permissions(in name, EXECUTABLE_MODE);
+                0u64
+            } with {
+                return v => v,
+                // A host without permission bits (WASI) has nothing to set.
+                raise(e, _) => if e.kind == unsupported() {
+                    0
+                } else {
+                    error_word(e)
+                },
+            };
+            if failed != 0 {
+                let message = io_error_text(failed -% 2);
+                return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
+            }
+        }
     }
-    report_verified_metrics(inout ui, in summary.as_slice(), in code_size.as_slice(), object.len());
+    report_verified_metrics(inout ui, in summary.as_slice(), in code_size.as_slice());
+    if windows {
+        build_file_size(inout ui, Event::BuildVizLink, in path.as_slice(), in "artifact bytes");
+    } else {
+        build_metric(inout ui, Event::BuildVizLink, object.len(), in "artifact bytes");
+    }
     let line = fmt{
         new;
         write_str(in "built "),

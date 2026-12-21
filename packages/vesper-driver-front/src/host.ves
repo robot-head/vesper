@@ -16,6 +16,7 @@ use @vesper/check-collect::{
     TYPING_MODEL_USES,
     TYPING_OTHER_FRONTEND,
     TYPING_TRAIT,
+    checked_declarations,
     decls_bytes_of,
     has_generator,
     name_text,
@@ -64,7 +65,17 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
-use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::{
+    Args,
+    cmd_build,
+    cmd_check,
+    cmd_jit,
+    exclusive,
+    parse,
+    parsed_ok,
+    slot_entry,
+    slot_input,
+};
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
@@ -83,7 +94,16 @@ use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::target_triple;
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, DYN_TYPE_NAME, StmtNode, TYPE_NAMED, ast_clone_in_heap, none, type_at};
+use @vesper/ast::{
+    Ast,
+    DYN_TYPE_NAME,
+    StmtNode,
+    TYPE_NAMED,
+    ast_clone_in_heap,
+    find_local_trait_node,
+    none,
+    type_at,
+};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
     ensure_emit_effect,
@@ -99,12 +119,18 @@ use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_DECLINED, RUN_OK};
-use @vesper/run-input::{lowered_entry_error, run_checked, run_checked_observed};
+use @vesper/run-input::{
+    lowered_entry_error,
+    lowered_jit_entry_error,
+    run_checked,
+    run_checked_observed,
+};
 use self::check::{CH_LF, report_text};
 use self::front::{
     expanded_source,
     expansion_map,
     expansion_regions,
+    needs_stream_checker,
     report_of_colored,
     report_of_mapped,
 };
@@ -147,6 +173,8 @@ const WHY_RUN_PURE_NO_WORLD: Str = "run: a pure run has no world";
 const WHY_RUN_INPUT_NOT_PRODUCED: Str = "run: the lowering input was not produced";
 const WHY_RUN_SOURCE_MATCHES: Str = "run: the source matches could not be expanded";
 const WHY_RUN_LOWER_SKIPPED: Str = "run: a function was skipped by the lowering or the IR optimizer declined";
+// Source JIT execution ignores the evaluator's --fuel option.
+const GENERATOR_JIT_FUEL: u64 = 18446744073709551615;
 const WHY_RUN_ENTRY_NOT_UTF8: Str = "run: the entry name is not UTF-8";
 const WHY_PACKAGE_TESTS_INCLUDED: Str = "package check: tests are included";
 const WHY_PACKAGE_TEXT_NOT_UTF8: Str = "package check: the joined source is not UTF-8";
@@ -217,6 +245,7 @@ pub struct HostSession {
     source: ChunkSeq[u8],
     graph: ChunkSeq[u8],
     packaged: bool,
+    retry_package_check: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
@@ -262,6 +291,7 @@ pub fn host_session_new() -> HostSession {
         source: ChunkSeq::new[u8](),
         graph: ChunkSeq::new[u8](),
         packaged: false,
+        retry_package_check: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
@@ -603,6 +633,12 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             }
         };
         if has_generator(in parsed) {
+            // The native build reads only the entry signature here. The
+            // package backend lowers and checks the generator bodies.
+            if s.command == cmd_build() {
+                s.text = checked_declarations(sink parsed);
+                return PASS_DONE;
+            }
             return declined(inout s, WHY_WORLD_GENERATORS);
         }
         return match decls_bytes_of(in text.as_str(), sink parsed) {
@@ -875,6 +911,50 @@ const OPTIMIZER_VALIDATION_FAILED: Str = "optimizer validation failed: ";
 // (`Tensor` spelled without its arguments, `check::check`'s E0761).
 fn lowering_module(in s: HostSession) -> Lowering {
     lowering_module_of(in s, true, false, true)
+}
+
+pub const STREAM_TRAIT_NAME: Str = "Stream";
+
+// Generic adapters need checked Pact instances even without erased objects.
+pub fn needs_stream_front(in module: Ast) -> bool {
+    if has_dyn_type(in module) {
+        return true;
+    }
+    match module.names.lookup(in STREAM_TRAIT_NAME) {
+        Option::Some(name) => find_local_trait_node(in module, name.id()) != none(),
+        Option::None => false,
+    }
+}
+
+// Only the full Stage 2 package checker resolves implicit stream traits
+// alongside a generated frame and an erased receiver.
+pub fn dh_package_needs_stream_checker(in s: HostSession) -> bool {
+    if !s.packaged || s.vsys || s.include_tests {
+        return false;
+    }
+    match s.merged.try_get(0) {
+        Option::Some(module) => needs_stream_checker(in module),
+        Option::None => false,
+    }
+}
+
+// Stream and generator packages use the resolved graph for specialization,
+// generator lowering and optimization. Other packages use the interpreter's
+// rechecked module. Both index the joined source for diagnostics.
+pub fn dh_verified_package(in s: HostSession) -> Option[(String, Option[Ast])] {
+    if !s.packaged || s.vsys {
+        return Option::None;
+    }
+    if let Option::Some(module) = s.merged.try_get(0) {
+        if needs_stream_front(in module) || has_generator(in module) {
+            let text = session_text(in s)?;
+            return Option::Some((text, Option::None));
+        }
+    }
+    match lowering_module(in s) {
+        Lowering::LowerModule(text, module) => Option::Some((text, Option::Some(module))),
+        _ => Option::None,
+    }
 }
 
 // The session's parse for lowering: the module as `session_ast` parses it
@@ -1372,6 +1452,9 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
     };
     // The collected world gives the entry's error; a module it declines (an
     // unused trait, say) gives it from the lowering below.
+    // Generator frames are absent from the declaration collector. Check
+    // source JIT entries against the lowered functions instead.
+    let generator_jit = s.command == cmd_jit() && has_generator(in parsed);
     let mut entry_checked = false;
     match decls_bytes_of(in text.as_str(), sink parsed) {
         Option::Some(d) => {
@@ -1380,12 +1463,12 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
                 return declined(inout s, WHY_RUN_PURE_EFFECTS);
             }
             let message = run_entry_error(in w, in s.entry.as_slice());
-            if !message.is_empty() {
+            if !generator_jit && !message.is_empty() {
                 s.text.clear();
                 s.text.extend(in message.as_bytes());
                 return PASS_FAILED;
             }
-            entry_checked = true;
+            entry_checked = !generator_jit;
         },
         Option::None => {
             if pure {
@@ -1415,7 +1498,11 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
         Option::None => return declined(inout s, WHY_RUN_ENTRY_NOT_UTF8),
     };
     if !entry_checked {
-        let message = lowered_entry_error(in l, in entry.as_str());
+        let message = if generator_jit {
+            lowered_jit_entry_error(in l, in entry.as_str())
+        } else {
+            lowered_entry_error(in l, in entry.as_str())
+        };
         if !message.is_empty() {
             s.text.clear();
             s.text.extend(in message.as_bytes());
@@ -1429,7 +1516,12 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
         s.observed_truncated = answer.truncated;
         return finish_run(inout s, print, answer.status, in answer.message.as_slice());
     }
-    let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), s.fuel);
+    let fuel = if generator_jit {
+        GENERATOR_JIT_FUEL
+    } else {
+        s.fuel
+    };
+    let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), fuel);
     finish_run(inout s, print, answer.status, in answer.message.as_slice())
 }
 
@@ -1460,6 +1552,7 @@ fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[
 // message as the session's text.
 impl HostSession {
     pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+        self.retry_package_check = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
             || which == STEP_CHECK_USES
@@ -2377,7 +2470,16 @@ fn graph_package_names(
 // @vesper/check-lower-input decide a package the front end finds clean);
 // `NOT_YET` when the checker declines the module.
 fn check_package(
-    inout s.{count, explain, fields, merged, text, graph, include_tests}: HostSession
+    inout s.{
+        count,
+        explain,
+        fields,
+        merged,
+        text,
+        graph,
+        include_tests,
+        retry_package_check
+    }: HostSession
 ) -> i64 {
     if s.include_tests {
         return declined(inout s, WHY_PACKAGE_TESTS_INCLUDED);
@@ -2387,15 +2489,16 @@ fn check_package(
 }
 
 fn check_joined_package(
-    inout s.{count, explain, fields, text, merged}: HostSession,
+    inout s.{count, explain, fields, text, merged, retry_package_check}: HostSession,
     in joined: Slice[u8],
 ) -> i64 {
     let text = match String::from_utf8(in joined) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_PACKAGE_TEXT_NOT_UTF8),
     };
+    let mut retry = false;
     let fields = match s.merged.try_get(0) {
-        Option::Some(merged) => checked_all_of(in text.as_str(), in merged),
+        Option::Some(merged) => checked_all_for_graph(in text.as_str(), in merged, inout retry),
         Option::None => return declined_text(inout s.text, s.explain, in WHY_PACKAGE_NOT_MERGED),
     };
     match fields {
@@ -2405,6 +2508,7 @@ fn check_joined_package(
             PASS_DONE
         },
         CheckedFields::Declined(reason) => {
+            s.retry_package_check = retry;
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -2503,6 +2607,14 @@ pub fn dh_lint_compiler_input(in s: HostSession) -> Option[ChunkSeq[u8]] {
     Option::Some(encoded)
 }
 
+pub fn dh_retry_package_check(in s: HostSession) -> bool {
+    s.retry_package_check
+        && s.packaged
+        && (s.command == cmd_check() || s.command == cmd_jit())
+        && !s.include_tests
+        && !s.exclusive
+}
+
 // A standalone file above the seed's aggregate budget still passes the
 // ordinary checker before a compiler report. It has no package imports.
 pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
@@ -2526,6 +2638,9 @@ pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
 fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     if joined.len() > budget {
+        if budget > MAX_LINT_GRAPH_BYTES {
+            return LintGraphCheck::LintGraphDeclined;
+        }
         return LintGraphCheck::LintGraphInvalid;
     }
     let text = match String::from_utf8(in joined.as_slice()) {
@@ -2980,6 +3095,7 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
 // does not cover, a rewrite or collision error, diagnostics), is `NOT_YET`.
 fn vsys_run(
     inout s.{
+        retry_package_check,
         explain,
         text,
         command,
@@ -3026,10 +3142,12 @@ fn vsys_run(
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeDeclined(code) => {
+            s.retry_package_check = bridge_needs_frontend(code);
             return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
         },
     };
-    match checked_all_of(in source.as_str(), in lowered) {
+    let mut retry = false;
+    match checked_all_for_graph(in source.as_str(), in lowered, inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
                 if s.explain {
@@ -3046,19 +3164,37 @@ fn vsys_run(
             }
         },
         CheckedFields::Declined(reason) => {
+            s.retry_package_check = retry;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
+    report_checked_package(in name.as_slice(), s.json);
+    PASS_DONE
+}
+
+pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if s.vsys {
+        let name = match graph_root_name(in s.graph.as_slice()) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        report_checked_package(in name.as_slice(), s.json);
+    } else {
+        report_checked_package(in path, s.json);
+    }
+    true
+}
+
+fn report_checked_package(in name: Slice[u8], json: bool) eff [Ffi[StdFs]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if s.json {
+    if json {
         line.extend(in VSYS_CHECK_JSON.as_bytes());
     } else {
         line.extend(in VSYS_CHECKED.as_bytes());
-        line.extend(in name.as_slice());
+        line.extend(in name);
         line.push(CH_LF);
     }
     dh_print(STREAM_STDOUT, in line.as_slice());
-    PASS_DONE
 }
 
 const VSYS_CHECK_JSON: Str = "[]\n";

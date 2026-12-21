@@ -177,8 +177,14 @@ use @vesper/check-diagnostics::linear::{
     span_start,
 };
 use @vesper/check-data::diag::{Diags, diags_clone, diags_new};
-use @vesper/check-diagnostics::fission::{Fission, elaborate, elaborate_native, fission_message};
-use @vesper/check-diagnostics::gate_diagnostic::{GateReason, gate_code};
+use @vesper/check-diagnostics::fission::{
+    Fission,
+    elaborate,
+    elaborate_native,
+    fission_message,
+    fission_needed,
+};
+use @vesper/check-diagnostics::gate_diagnostic::{GateDiagnostic, GateReason, gate_code};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells, lowered_standalone};
 use @vesper/check-diagnostics::out_dest::{
     DestinationFormals,
@@ -1434,6 +1440,11 @@ fn typed_with_updates(in source: Str, in a: Ast, inout code: u64) -> Option[Type
     }
 }
 
+pub fn package_fission_needed(in a: Ast) -> bool {
+    let mut invalid: Option[GateDiagnostic] = Option::None;
+    needs_emit_effect(in a) || has_contracts(in a) || fission_needed(in a, inout invalid)
+}
+
 // The package builder shares the proof used by the single-source checker.
 pub fn lower_fission(inout a: Ast, inout err: ChunkSeq[u8]) -> bool {
     if needs_emit_effect(in a) {
@@ -2568,8 +2579,7 @@ const REASON_STR_RESULT: Str = "post-checks Str result";
 // `regions::check_world`'s rewind rule (E0796) walks the lowered tree
 // (rewind.ves): a hidden free name (a foreign row) declines it.
 const REASON_REWIND: Str = "post-checks region rewind";
-const REWIND_WORDS: Str = " rewind ";
-const CHECKPOINT_WORDS: Str = " checkpoint ";
+const REGION_FLOW_WORDS: Str = " rewind checkpoint seq RegionSeq ";
 // A module whose `Trace` rules the walk does not follow.
 const REASON_TRACE: Str = "post-checks trace";
 // A lowered tensor module whose post-checks report a diagnostic.
@@ -2963,11 +2973,9 @@ fn post_checks_graph(
     post.add_lines(in split.world.as_slice());
     if post.len() == 0 {
         // `regions::check_world`, then `fip::check_world`: both run while
-        // there are no diagnostics yet. The region rule follows only the
-        // `rewind` call, which the source must name.
-        if region_active(in t.w.c, in t.w.s)
-            && (mentions_any(in source, REWIND_WORDS) || mentions_any(in source, CHECKPOINT_WORDS))
-        {
+        // there are no diagnostics yet. A sequence alone can conflict with
+        // a callback that has no local checkpoint implementation.
+        if region_active(in t.w.c, in t.w.s) && mentions_any(in source, REGION_FLOW_WORDS) {
             let mut l = match lowered_world(inout t, false, false, inout code) {
                 Option::Some(l) => l,
                 Option::None => return post_declined_code(code),
@@ -3318,7 +3326,7 @@ fn output_rejection(in source: Str, in a: Ast) -> Option[CheckedFields] {
 fn probe_output(in source: Str, in reason: ChunkSeq[u8]) -> bool {
     reason.len() == REASON_CONTRACTS.len()
         && starts_with_at(in reason.as_slice(), 0, in REASON_CONTRACTS.as_bytes())
-        && (mentions_any(in source, REWIND_WORDS) || mentions_any(in source, CHECKPOINT_WORDS))
+        && mentions_any(in source, REGION_FLOW_WORDS)
 }
 
 // `check::check(source).diagnostics`: the front end's rows, with the world
@@ -4318,11 +4326,14 @@ const EX_BLOCK_KIND: u8 = 5;
 // The list of an `Ast` that holds nothing (`ListRef` 0).
 const EMPTY_LIST: u32 = 0;
 
-// Whether some query span (a start and an end word each) starts in [`start`, `end`).
+// The words of one query span in `spans`: its start and its end.
+const QUERY_SPAN_WORDS: u64 = 2;
+
+// Whether some query span starts in [`start`, `end`).
 fn span_queried(in spans: Slice[u64], start: u64, end: u64) -> bool {
-    let queries = spans.len() / 2;
+    let queries = spans.len() / QUERY_SPAN_WORDS;
     for q in 0..queries {
-        let at = spans.try_get(q *% 2).unwrap_or(0);
+        let at = spans.try_get(q *% QUERY_SPAN_WORDS).unwrap_or(0);
         if at >= start && at < end {
             return true;
         }

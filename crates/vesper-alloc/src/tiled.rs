@@ -306,29 +306,37 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
     }
     /// Records that fit without allocating.
     pub fn capacity(&self) -> usize {
-        self.tiles
-            .capacity()
-            .saturating_mul(N)
-            .min(self.cold.capacity())
+        crate::port_binding::tiled_seq_capacity(
+            self.tiles.capacity() as u64,
+            self.cold.capacity() as u64,
+            N as u64,
+        ) as usize
     }
 
     /// Ensures `additional` more pushes do not allocate.
     pub fn reserve(&mut self, additional: usize) -> Result<(), TiledSeqError> {
-        let want = self
-            .len
-            .checked_add(additional)
-            .ok_or(TiledSeqError::SizeOverflow)?;
-        if want > self.config.max_len {
-            return Err(TiledSeqError::LengthLimit {
-                limit: self.config.max_len,
-            });
+        use crate::port_binding::{TILED_RESERVE_OK, TILED_RESERVE_OVERFLOW};
+        let plan = crate::port_binding::tiled_seq_plan_reserve(
+            self.len as u64,
+            additional as u64,
+            self.config.max_len as u64,
+            self.tiles.len() as u64,
+            N as u64,
+        );
+        match plan.status {
+            TILED_RESERVE_OK => {}
+            TILED_RESERVE_OVERFLOW => return Err(TiledSeqError::SizeOverflow),
+            _ => {
+                return Err(TiledSeqError::LengthLimit {
+                    limit: self.config.max_len,
+                });
+            }
         }
-        let tiles = want.div_ceil(N);
         self.tiles
-            .try_reserve(tiles.saturating_sub(self.tiles.len()))
+            .try_reserve(plan.tiles_to_add as usize)
             .map_err(|_| TiledSeqError::OutOfMemory)?;
         self.cold
-            .try_reserve(want - self.len)
+            .try_reserve(plan.cold_to_add as usize)
             .map_err(|_| TiledSeqError::OutOfMemory)?;
         Ok(())
     }
@@ -350,16 +358,20 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        let last = self.len.checked_sub(1)?;
+        let plan = crate::port_binding::tiled_pop_plan(self.len as u64, N as u64);
+        if !plan.ok {
+            return None;
+        }
+        let last = plan.last as usize;
         let value = self.get(last)?;
         self.len = last;
         self.cold.pop();
-        if last % N == 0 {
+        if plan.pop_tile {
             self.tiles.pop();
         } else {
             // Restore the vacated lane to its default.
             let tile = self.tiles.last_mut().expect("tile");
-            T::Hot::read(&T::Hot::empty_tile::<N>(), 0).write(tile, last % N);
+            T::Hot::read(&T::Hot::empty_tile::<N>(), 0).write(tile, plan.lane as usize);
         }
         Some(value)
     }
@@ -377,15 +389,17 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
     }
 
     pub fn get(&self, index: usize) -> Option<T> {
-        if index >= self.len {
-            return None;
-        }
-        let hot = T::Hot::read(&self.tiles[index / N], index % N);
+        let slot = crate::port_binding::tiled_row_slot(index as u64, self.len as u64, N as u64)?;
+        let hot = T::Hot::read(&self.tiles[slot.tile as usize], slot.lane as usize);
         Some(T::join(hot, self.cold[index]))
     }
 
     pub fn hot(&self, index: usize) -> Option<T::Hot> {
-        (index < self.len).then(|| T::Hot::read(&self.tiles[index / N], index % N))
+        let slot = crate::port_binding::tiled_row_slot(index as u64, self.len as u64, N as u64)?;
+        Some(T::Hot::read(
+            &self.tiles[slot.tile as usize],
+            slot.lane as usize,
+        ))
     }
 
     pub fn cold(&self, index: usize) -> Option<&T::Cold> {
@@ -402,20 +416,28 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
     }
 
     pub fn set(&mut self, index: usize, value: T) -> Result<(), TiledSeqError> {
-        if index >= self.len {
+        let Some(slot) =
+            crate::port_binding::tiled_row_slot(index as u64, self.len as u64, N as u64)
+        else {
             return Err(TiledSeqError::OutOfBounds {
                 index,
                 len: self.len,
             });
-        }
+        };
         let (hot, cold) = value.split();
-        hot.write(&mut self.tiles[index / N], index % N);
+        hot.write(&mut self.tiles[slot.tile as usize], slot.lane as usize);
         self.cold[index] = cold;
         Ok(())
     }
 
     fn tile_len(&self, t: usize) -> usize {
-        (self.len - t * N).min(N)
+        crate::port_binding::tiled_tile_len(
+            self.len as u64,
+            t as u64,
+            self.tiles.len() as u64,
+            N as u64,
+        )
+        .expect("validated tile index") as usize
     }
 
     pub fn tile(&self, t: usize) -> Option<TileRef<'_, T::Hot, N>> {
@@ -436,20 +458,34 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
 
     pub fn tiles(&self) -> impl ExactSizeIterator<Item = TileRef<'_, T::Hot, N>> + '_ {
         let len = self.len;
+        let tile_count = self.tiles.len();
         self.tiles.iter().enumerate().map(move |(t, tile)| TileRef {
             tile,
-            len: (len - t * N).min(N),
+            len: crate::port_binding::tiled_tile_len(
+                len as u64,
+                t as u64,
+                tile_count as u64,
+                N as u64,
+            )
+            .expect("validated tile index") as usize,
         })
     }
 
     pub fn tiles_mut(&mut self) -> impl ExactSizeIterator<Item = TileMut<'_, T::Hot, N>> + '_ {
         let len = self.len;
+        let tile_count = self.tiles.len();
         self.tiles
             .iter_mut()
             .enumerate()
             .map(move |(t, tile)| TileMut {
                 tile,
-                len: (len - t * N).min(N),
+                len: crate::port_binding::tiled_tile_len(
+                    len as u64,
+                    t as u64,
+                    tile_count as u64,
+                    N as u64,
+                )
+                .expect("validated tile index") as usize,
             })
     }
 
@@ -459,13 +495,136 @@ impl<T: TiledRecord, const N: usize> Tiled<T, N> {
         project: impl Fn(&'a <T::Hot as HotColumns>::Tile<N>) -> &'a Col<C, N> + 'a,
     ) -> impl Iterator<Item = &'a [C]> + 'a {
         let len = self.len;
-        self.tiles
-            .iter()
-            .enumerate()
-            .map(move |(t, tile)| &project(tile).0[..(len - t * N).min(N)])
+        let tile_count = self.tiles.len();
+        self.tiles.iter().enumerate().map(move |(t, tile)| {
+            let n = crate::port_binding::tiled_tile_len(
+                len as u64,
+                t as u64,
+                tile_count as u64,
+                N as u64,
+            )
+            .expect("validated tile index") as usize;
+            &project(tile).0[..n]
+        })
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = T> + '_ {
         (0..self.len).map(|i| self.get(i).expect("in range"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::port_binding::{
+        TILED_RESERVE_LENGTH_LIMIT, TILED_RESERVE_OK, TILED_RESERVE_OVERFLOW,
+    };
+
+    fn reserve_reference(
+        len: usize,
+        additional: usize,
+        max_len: usize,
+        cur_tiles: usize,
+        width: usize,
+    ) -> (u32, usize, usize) {
+        let Some(want) = len.checked_add(additional) else {
+            return (TILED_RESERVE_OVERFLOW, 0, 0);
+        };
+        if want > max_len {
+            return (TILED_RESERVE_LENGTH_LIMIT, 0, 0);
+        }
+        let tiles = want.div_ceil(width);
+        (
+            TILED_RESERVE_OK,
+            tiles.saturating_sub(cur_tiles),
+            want - len,
+        )
+    }
+
+    fn tile_len_reference(len: usize, t: usize, tile_count: usize, width: usize) -> Option<usize> {
+        (t < tile_count).then(|| (len.saturating_sub(t * width)).min(width))
+    }
+
+    #[test]
+    fn vesper_tiled_seq_helpers_match_reference() {
+        for width in [8usize, 16, 32, 64] {
+            for len in [0usize, 1, width - 1, width, width + 1, width * 3] {
+                for additional in [0usize, 1, width, usize::MAX] {
+                    for max_len in [0usize, width, width * 4, usize::MAX] {
+                        for cur_tiles in [0usize, 1, 2, 4] {
+                            let got = crate::port_binding::tiled_seq_plan_reserve(
+                                len as u64,
+                                additional as u64,
+                                max_len as u64,
+                                cur_tiles as u64,
+                                width as u64,
+                            );
+                            let expected =
+                                reserve_reference(len, additional, max_len, cur_tiles, width);
+                            assert_eq!(
+                                (
+                                    got.status,
+                                    got.tiles_to_add as usize,
+                                    got.cold_to_add as usize
+                                ),
+                                expected,
+                                "w={width} len={len} add={additional} max={max_len} cur={cur_tiles}"
+                            );
+                        }
+                    }
+                }
+                let tile_count = len.div_ceil(width);
+                for t in 0..=tile_count + 1 {
+                    let got = crate::port_binding::tiled_tile_len(
+                        len as u64,
+                        t as u64,
+                        tile_count as u64,
+                        width as u64,
+                    )
+                    .map(|v| v as usize);
+                    assert_eq!(
+                        got,
+                        tile_len_reference(len, t, tile_count, width),
+                        "w={width} len={len} t={t} tc={tile_count}"
+                    );
+                }
+                for index in [
+                    0usize,
+                    1,
+                    width - 1,
+                    width,
+                    len.saturating_sub(1),
+                    len,
+                    usize::MAX,
+                ] {
+                    let got =
+                        crate::port_binding::tiled_row_slot(index as u64, len as u64, width as u64)
+                            .map(|s| (s.tile as usize, s.lane as usize));
+                    let expected = (index < len).then_some((index / width, index % width));
+                    assert_eq!(got, expected, "row_slot w={width} len={len} idx={index}");
+                }
+                let pop = crate::port_binding::tiled_pop_plan(len as u64, width as u64);
+                let pop_got = pop.ok.then_some((
+                    pop.last as usize,
+                    pop.tile as usize,
+                    pop.lane as usize,
+                    pop.pop_tile,
+                ));
+                let pop_expected = len
+                    .checked_sub(1)
+                    .map(|last| (last, last / width, last % width, last % width == 0));
+                assert_eq!(pop_got, pop_expected, "pop w={width} len={len}");
+            }
+            for tiles_cap in [0u64, 1, 4, u64::MAX / 2, u64::MAX] {
+                for cold_cap in [0u64, 1, 16, u64::MAX] {
+                    let got =
+                        crate::port_binding::tiled_seq_capacity(tiles_cap, cold_cap, width as u64);
+                    let expected = tiles_cap.saturating_mul(width as u64).min(cold_cap);
+                    assert_eq!(
+                        got, expected,
+                        "cap w={width} tiles_cap={tiles_cap} cold_cap={cold_cap}"
+                    );
+                }
+            }
+        }
     }
 }

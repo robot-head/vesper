@@ -231,8 +231,8 @@ A writer must release its pinned page whether a batch is corrupt, the counter is
 fn append_batch(
     inout broker.{index, metrics}: Broker,
     in config: u64,
-    inout store: Storage,
-    sink batch: RecordBatch
+    inout store.{binding, flushed, recycled, recycled_payload, fail_flush}: Storage,
+    sink batch: RecordBatch,
 ) -> Result[u64, IoError] {
     let tx = begin_txn(inout store, config);
     if !validate_crc(in batch) {
@@ -259,9 +259,9 @@ fn append_batch(
 }
 
 fn append_or_fail(
-    inout broker: Broker,
+    inout broker.{index, metrics, config}: Broker,
     inout store: Storage,
-    sink batch: RecordBatch
+    sink batch: RecordBatch,
 ) -> u64 eff [Fail[IoError]] {
     append_batch(inout broker, in broker.config, inout store, sink batch)?
 }
@@ -279,7 +279,7 @@ The executable checks seven cases, including competing failures and the last saf
 <ch-2>
 #chapter-deck[Identifier Classes, Generics, Refinement Sigils, and Normative LL(2) Grammar]
 
-Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. #link(<ch-2-2>)[Section 2.2] specifies the normative LL(2) surface grammar, which is machine-verified conflict-free by `crates/vesper-oracles/tests/ll2_grammar.rs`. The self-hosted front end (`packages/vesper-front`) parses `.ves` modules, and a separate parser reads `.vsys` FFI bindings. In `f[k](x)`, a bare lowercase argument is always an index, while effect-row arguments use explicit `eff` (`f[eff r](x)` or `f[eff [Log | r]](x)`) and value arguments use `@` (`@16`, `@weight`), as specified in #link(<ch-2-2>)[Section 2.2].
+Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. #link(<ch-2-2>)[Section 2.2] specifies an LL(2) core with one bracket classifier. Within the matching brackets, `bracket_type_ahead` distinguishes arrays (`[T; N]`), shapes (`[D1, D2]`) and projections (`[T as Trait]::Assoc`). Only separators at the outer depth decide the form. The two-token conflict check covers the grammar outside this classifier. The self-hosted front end (`packages/vesper-front`) parses `.ves` modules, and a separate parser reads `.vsys` FFI bindings. In `f[k](x)`, a bare lowercase argument is always an index, while effect-row arguments use explicit `eff` (`f[eff r](x)` or `f[eff [Log | r]](x)`) and value arguments use `@` (`@16`, `@weight`), as specified in #link(<ch-2-2>)[Section 2.2].
 
 === 2.1 Deterministic Lookahead Design Invariants
 <ch-2-1>
@@ -669,7 +669,7 @@ A `tag_value` hole in a tag rule has the evaluation and borrowing behavior of an
 In a pattern position, a lowercase name by itself binds a value. A following pattern operand, parenthesized list, or spaced braced group starts a `PatternSugar`, as in `present value`, `present(value)`, or `absent {}`. Core pattern delimiters such as `=>`, `|`, `=` and `in` still end the pattern. A rule declared with sort `pat` may splice a pattern hole whose binders the caller can use in a match arm. A binder written literally in the template receives a fresh name.
 
 With these rules every slot is chosen from at most two tokens after the head word plus the trivia flag on `TagIdent`, and the call case decides at the token after `)`. Inside a `PipeExpr` right-hand call, a bare `_` argument is the pipeline placeholder (`frame |> parse(_, in cfg)`); `_` is rejected as an expression elsewhere.
-*Integer kinds.* The twelve integer `PrimType`s are distinct types with no implicit conversions; `usize` and `isize` are 64 bits wide on every target, and `i128` and `u128` are 128 bits wide, two words in every value layout (low word first in memory). An integer literal is at most `u128::MAX`, and a negated literal is at least `i128::MIN` (`-170141183460469231731687303715884105728`); a literal above `i128::MAX` has type `u128`. In the export ABI (§16.6) an `i128` or `u128` is a two-word cell, low word first: its two words inside an aggregate, an `Option` or a mirror, and a pointer to them as a parameter or a result, never registers. `Atomic[T]` and the float conversions (`nearest_f64`, `saturating_k`, `narrow_k` of a float) do not take them. Under the checked-arithmetic contract `vesper.arith.checked/1`, `+`, `-`, `*`, negation and signed `MIN / -1` raise `Fail[ArithOverflow]`, and division by zero raises `Fail[RuntimeError]`. `&`, `|`, `^` and prefix `~` are total. Prefix `!` requires a Boolean operand. Use `~x` for the bitwise complement of integer `x`. The operators `a << n` and `a >> n` accept an amount `n` of any integer kind and raise `Fail[ArithOverflow]` unless `0 <= n < bits(a)` (`>>` is arithmetic on signed kinds). An operation that the checker proves cannot fail needs no `Fail` effect. The proof may use constant operands or range facts. A comparison of an integer local with a pure integer expression gives that local a range in the code it dominates: the matching branch of an `if`, through `!`, `&&` (in the true branch) and `||` (in the false branch), or the code after an `if` whose other branch does not complete. The range lasts until the next write to the local, so a range from before a loop holds in its body when the body does not write the local (a call writes only the places it is passed or called on). `x & m` with `m >= 0` lies in `0..=m`, and `x % m` with `x >= 0` and `m > 0` lies in `0..m`. A call of a non-generic function lies in the function's result range: the hull of every value its body can return (its tail, the arms of `if` and `match`, and each `return`) when each is bounded, as a constant, a parameter or immutable local within its kind or within a constant comparison that guards the branch on a local nothing writes, `x & m`, `x % m`, `x / m` of nonnegative bounds, a `widen_k`, a `narrow_k` that cannot fail, or a call with a result range of its own. The range depends only on the function's body, never on the call's arguments, and a function reached again while its range is being computed (recursion) has none. Constant facts cover the whole range of every kind, `u128` included, so `a * a` of a `u128` constant `a` below `2^64` needs no `Fail`. Range facts prove shift amounts in `0..bits(a)`, divisors other than zero, signed quotients without `MIN / -1`, and `narrow_k` operands within `k`. Inside a shift amount or a divisor, a pure `a + b`, `a - b`, `a * b`, `a / b` (of nonnegative bounds) or `a >> b` (by an amount in range) of bounded operands lies in the interval its operands' bounds give, when every value of that interval lies in its kind, and that `+`, `-` or `*` then cannot raise `Fail[ArithOverflow]`: `w >> (i * 8)` under `if i < 8`, `x << (hw * 16)` with `hw = (w >> 21) & 3`, and `n / ((k & 15) + 1)` need no `Fail`, while `w >> (i * 8)` under `if i < 9` and `n / (k + 1)` of an unbounded `k` still do. The same divisor bounds prove a signed quotient without `MIN / -1` anywhere. Conversions are explicit calls named after the target kind `k`: `widen_k` (accepted only when lossless), `narrow_k` (checked, `Fail[ArithOverflow]`) and `wrapping_k` (modulo `2^bits(k)`). `rotate_left`/`rotate_right` and the byte-order functions `to_le_bytes_k`, `to_be_bytes_k`, `from_le_bytes_k`, `from_be_bytes_k` (over tuples of `u8`) are total. The reserved function `mul_wide(a: u64, b: u64) -> (u64, u64)` is the total full product of two `u64` values as `(low, high)` words, `a * b = high * 2^64 + low`; a module cannot define a function of that name. The reserved bit functions, one per integer kind `k`, are total: `leading_zeros_k(x: k) -> u32`, `trailing_zeros_k(x: k) -> u32` and `count_ones_k(x: k) -> u32` count over the two's-complement bit pattern of `x` (the first two are `bits(k)` at zero), `wrapping_shl_k(x: k, n: u32) -> k` and `wrapping_shr_k(x: k, n: u32) -> k` shift by `n mod bits(k)` (`wrapping_shr` is arithmetic on signed kinds), and `wrapping_neg_k(x: k) -> k` is `0 - x` modulo `2^bits(k)`; a module cannot define functions of those names. The reserved checked functions, one per integer kind `k`, are total as well: `checked_add_k(a: k, b: k) -> Option[k]`, `checked_sub_k` and `checked_mul_k` return `Some` of the exact result when it lies in `k` and `None` exactly where `+`, `-` or `*` would raise `Fail[ArithOverflow]`, so a function without `Fail` in its row may call them; a module cannot define functions of those names either. An unsuffixed integer literal takes its kind from its context: an annotation, a parameter or result, the other operand, the other branch of an `if` or `match`. A `let` without an annotation whose value's type is an unsuffixed literal (or a tuple of them), and the pattern of a `for` over a range of unsuffixed literals, take the kind of the binding's uses later in the same function, as if annotated with it; a conversion's operand does not constrain it. The binding is `i64` when no use constrains it or when its uses need different kinds, or the first of `u64` and `i128` that holds its value when `i64` does not. The rule only types programs that would otherwise be rejected: a function that checks with its literal bindings at `i64` keeps those types. The self-hosted Stage 1 checker (`packages/vesper-compiler`) does not apply it.
+*Integer kinds.* The twelve integer `PrimType`s are distinct types with no implicit conversions; `usize` and `isize` are 64 bits wide on every target, and `i128` and `u128` are 128 bits wide, two words in every value layout (low word first in memory). An integer literal is at most `u128::MAX`, and a negated literal is at least `i128::MIN` (`-170141183460469231731687303715884105728`); a literal above `i128::MAX` has type `u128`. In the export ABI (§16.6) an `i128` or `u128` is a two-word cell, low word first: its two words inside an aggregate, an `Option` or a mirror, and a pointer to them as a parameter or a result, never registers. `Atomic[T]` and the float conversions (`nearest_f64`, `saturating_k`, `narrow_k` of a float) do not take them. Under the checked-arithmetic contract `vesper.arith.checked/1`, `+`, `-`, `*`, negation and signed `MIN / -1` raise `Fail[ArithOverflow]`, and division by zero raises `Fail[RuntimeError]`. `&`, `|`, `^` and prefix `~` are total. Prefix `!` requires a Boolean operand. Use `~x` for the bitwise complement of integer `x`. The operators `a << n` and `a >> n` accept an amount `n` of any integer kind and raise `Fail[ArithOverflow]` unless `0 <= n < bits(a)` (`>>` is arithmetic on signed kinds). An operation that the checker proves cannot fail needs no `Fail` effect. The proof may use constant operands or range facts. A comparison of an integer local with a pure integer expression gives that local a range in the code it dominates: the matching branch of an `if`, through `!`, `&&` (in the true branch) and `||` (in the false branch), or the code after an `if` whose other branch does not complete. The range lasts until the next write to the local, so a range from before a loop holds in its body when the body does not write the local (a call writes only the places it is passed or called on). `x & m` with `m >= 0` lies in `0..=m`, and `x % m` with `x >= 0` and `m > 0` lies in `0..m`. A call of a non-generic function lies in the function's result range: the hull of every value its body can return (its tail, the arms of `if` and `match`, and each `return`) when each is bounded, as a constant, a parameter or immutable local within its kind or within a constant comparison that guards the branch on a local nothing writes, `x & m`, `x % m`, `x / m` of nonnegative bounds, a `widen_k`, a `narrow_k` that cannot fail, or a call with a result range of its own. The range depends only on the function's body, never on the call's arguments, and a function reached again while its range is being computed (recursion) has none. Constant facts cover the whole range of every kind, `u128` included, so `a * a` of a `u128` constant `a` below `2^64` needs no `Fail`. Range facts prove shift amounts in `0..bits(a)`, divisors other than zero, signed quotients without `MIN / -1`, and `narrow_k` operands within `k`. Inside a shift amount or a divisor, a pure `a + b`, `a - b`, `a * b`, `a / b` (of nonnegative bounds) or `a >> b` (by an amount in range) of bounded operands lies in the interval its operands' bounds give, when every value of that interval lies in its kind, and that `+`, `-` or `*` then cannot raise `Fail[ArithOverflow]`: `w >> (i * 8)` under `if i < 8`, `x << (hw * 16)` with `hw = (w >> 21) & 3`, and `n / ((k & 15) + 1)` need no `Fail`, while `w >> (i * 8)` under `if i < 9` and `n / (k + 1)` of an unbounded `k` still do. The same divisor bounds prove a signed quotient without `MIN / -1` anywhere. Conversions are explicit calls named after the target kind `k`: `widen_k` (accepted only when lossless), `narrow_k` (checked, `Fail[ArithOverflow]`) and `wrapping_k` (modulo `2^bits(k)`). `rotate_left`/`rotate_right` and the byte-order functions `to_le_bytes_k`, `to_be_bytes_k`, `from_le_bytes_k`, `from_be_bytes_k` (over tuples of `u8`) are total. The reserved function `mul_wide(a: u64, b: u64) -> (u64, u64)` is the total full product of two `u64` values as `(low, high)` words, `a * b = high * 2^64 + low`; a module cannot define a function of that name. The reserved bit functions, one per integer kind `k`, are total: `leading_zeros_k(x: k) -> u32`, `trailing_zeros_k(x: k) -> u32` and `count_ones_k(x: k) -> u32` count over the two's-complement bit pattern of `x` (the first two are `bits(k)` at zero), `wrapping_shl_k(x: k, n: u32) -> k` and `wrapping_shr_k(x: k, n: u32) -> k` shift by `n mod bits(k)` (`wrapping_shr` is arithmetic on signed kinds), and `wrapping_neg_k(x: k) -> k` is `0 - x` modulo `2^bits(k)`; a module cannot define functions of those names. The reserved checked functions, one per integer kind `k`, are total as well: `checked_add_k(a: k, b: k) -> Option[k]`, `checked_sub_k` and `checked_mul_k` return `Some` of the exact result when it lies in `k` and `None` exactly where `+`, `-` or `*` would raise `Fail[ArithOverflow]`, so a function without `Fail` in its row may call them; a module cannot define functions of those names either. An unsuffixed integer literal takes its kind from its context: an annotation, a parameter or result, the other operand, the other branch of an `if` or `match`. A `let` without an annotation whose value's type is an unsuffixed literal (or a tuple of them), and the pattern of a `for` over a range of unsuffixed literals, take the kind of the binding's uses later in the same function, as if annotated with it; a conversion's operand does not constrain it. The binding is `i64` when no use constrains it or when its uses need different kinds, or the first of `u64` and `i128` that holds its value when `i64` does not. The rule only types programs that would otherwise be rejected: a function that checks with its literal bindings at `i64` keeps those types. Both stages must apply the same fallback and report the same diagnostics.
 
 *Fixed-size arrays and module constants.* `[T; N]` is the array of `N` values of type `T`, where `N` is an integer literal or a visible constant whose value folds to a nonnegative integer. Both the length and the number of elements across nested arrays are limited to $2^16$. It is a value type whose mode is the mode of `T` and whose layout is `N` inline elements, exactly the homogeneous tuple `(T, ..., T)`: an array is copied, bound, passed, returned and stored in a struct field or copy struct like that tuple, and two array types are equal when their element types and lengths are. `[a, b, c]` lists the elements and `[x; N]` repeats `x`, which is evaluated once. `a[i]` takes an integer index of any kind and raises `Fail[RuntimeError]` `IndexOutOfBounds` unless the checker proves `0 <= i < N`, from a constant index, from the range facts of the integer-kinds paragraph, from `i + j` or `i - j` of proved bounds, or from an enclosing `for i in lo..hi` whose bounds are constants or `a.len()`; `+`, `-` and `*` with a `for` loop index as an operand cannot overflow when the operands' bounds keep every result in the kind, so `a[i + 1]` and `a[15 - i]` in a loop over a constant range raise nothing. On a mutable place (a `let mut` binding, a parameter or a field path of one), `a[i] = v`, `a[i] op= v` and `a.set(i, v)` write one element in place with the same bounds rule, and need a copy element type (`E0311`) that does not hold a function value (`E1540`); a write to anything that is not such a place is `E0300`. `a.len()` is the constant `N` as `u64`. A constant `const NAME: T = e;` names one value of a scalar, tuple, copy struct or array type; `e` may use literals, constructors, struct and array expressions, operators, `let` blocks and other constants, but no call of a function (`E1541`), and the name may not be the name of a type, effect or constructor (`E1542`). The native and standalone Stage 2 compilers report a cycle in initializer dependencies even when the constants are unused. A use of `NAME` is the value: it is not a place (`E0300`), so `let mut t = TABLE;` copies it before any write. The native and standalone Stage 2 Wasm compilers place encodable constant arrays and structs in read-only data. Before laying out the data, the encoders evaluate lexical `let` bindings, typed scalar literals, named fields and constant array indices in encodable initializers. The native checker caches each encodable aggregate once in a typed table. Its evaluator and native code read copy values from that table without invoking an initializer. Native tables also support encodable copy enum constructors, and fields of type `f32`, `u128` and `i128`. The standalone Stage 2 Wasm backend also stores encodable enum constructors, including `f32`, `u128` and `i128` payloads. Its table encoder folds checked, wrapping and saturating arithmetic on wide integers before emitting both words of a value. The native checker also evaluates checked scalar operations using their declared widths. A floating-point result and a text or byte-string literal can be read directly as a constant. Constant folding preserves the declared IEEE width, infinity and signed zero. Arithmetic that canonicalizes NaNs produces the quiet canonical payload. Stage 2 also folds float arithmetic at the checked width and reads literal text and byte strings directly. Its checked tables also fold supported one-word integer and Boolean operations on lexical bindings before emitting aggregate values. A write to a mutable copy preserves the constant and its other copies. For a fixed array element passed `inout`, the Stage 2 Wasm backend checks the index once and writes back to that element using the evaluated index. Writes already made by the callee are retained if it aborts. Across the native export boundary (`@export(abi 3)`) an array field of a copy struct is its element cells in order, so the struct stays a `#[repr(C)]` mirror; a binding names an array of more than eight elements a Rust array `[T; N]` and a shorter one a Rust tuple, since the interface does not tell the two apart. Fixed-size array slice views (`in a[lo..hi]` and `inout a[..]` as `Slice[T]` arguments), writes to nested elements (`a[i][j] = v` and `a[i].f = v` on mutable places), and constants in a library's native export interface are supported. A constant whose initializer is an integer or `bool` literal, possibly negated, is also a pattern. An initializer can also supply a pattern when it folds from integer literals and visible constants of the same one-word integer kind. Boolean patterns also accept constant expressions formed with `!`, `&&`, `||`, `==` and `!=` on Boolean literals and constants. Folding follows declaration dependencies, including forward references and imported constants. The same fold also accepts blocks of immutable `let` bindings annotated with the constant's kind. A binding is available after its initializer, so an initializer with a shadowing name reads the earlier binding. Integer folding applies the declared kind's overflow and shift rules to the arithmetic and bitwise operators, including `+|`, `-|`, `*|`, `<<%`, `>>%` and `~`. A literal suffix can supply the declared kind explicitly. Signed constants can also use prefix `-`. For example, `const LOW: i8 = -4 - 2;` supplies the pattern `LOW`. When the folded result is nonnegative, the compiler also uses it in symbolic array lengths and in ordinary constant reads. In a `match` arm, `NAME` (and a value enum member `E::M`) matches exactly that literal, so `match op & MASK { ADD => .., SUB => .., _ => .. }` needs no `if` chain. Like any item, a `pub const` can be imported by `use` and named by a qualified path (§11.3).
 
@@ -971,13 +971,13 @@ This is a contract schema: the existing place calculus proves disjoint mutable/s
 
 *Explicit method receivers.* Write `(inout point).update(dx)` or `(sink transaction).commit()` to show how a method uses its receiver. The marker must agree with the resolved method’s receiver parameter. The existing place, loan and consumption rules apply to the indicated receiver. A plain dotted call takes its receiver mode from the method signature.
 
-*Two-phase argument loans.* Every `inout` loan a call takes, of its receiver (`s.push(v)`, `s.try_set(i, v)`, or a method `p.bump(v)` whose `self` is `inout`) or of a plain argument (`f(inout s, v)`), is _reserved_ while the call's other arguments are evaluated and _activated_ only when the callee is entered. A reserved loan admits shared reads of its place: an argument may read it through `in` in a nested call or by copying a scalar (an integer, float, `bool` or `Unit`), and sees the value from before the call, as in `s.try_set(i, wrapping_add(s.get(i), 1))`, `s.push(s.len())`, `f(inout c, g(in c))` or `f(inout s, s.n)`. Writes, moves and `inout` loans of an overlapping place in the arguments are still refused (`E0301`, and `E0410` in the Place IR check), including the inner call of `w(inout o, w(inout o, 0))`, and an argument loan that is still live when the call is entered may not overlap the activated loan (`s.extend(in s[..])`, `f(inout p, in p)`, or a copy aggregate `f(inout q, q.p)`, which a backend may lend by address). The evaluator, native code and the Lean extraction evaluate the arguments before the call, so they agree. _Current implementation:_ the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not reserve these loans, so it stays stricter and refuses these programs.
+*Two-phase argument loans.* Every `inout` loan a call takes, of its receiver (`s.push(v)`, `s.try_set(i, v)`, or a method `p.bump(v)` whose `self` is `inout`) or of a plain argument (`f(inout s, v)`), is _reserved_ while the call's other arguments are evaluated and _activated_ only when the callee is entered. A reserved loan admits shared reads of its place: an argument may read it through `in` in a nested call or by copying a scalar (an integer, float, `bool` or `Unit`), and sees the value from before the call, as in `s.try_set(i, wrapping_add(s.get(i), 1))`, `s.push(s.len())`, `f(inout c, g(in c))` or `f(inout s, s.n)`. Writes, moves and `inout` loans of an overlapping place in the arguments are still refused (`E0301`, and `E0410` in the Place IR check), including the inner call of `w(inout o, w(inout o, 0))`, and an argument loan that is still live when the call is entered may not overlap the activated loan (`s.extend(in s[..])`, `f(inout p, in p)`, or a copy aggregate `f(inout q, q.p)`, which a backend may lend by address). Both checkers must reserve the loan during sibling evaluation and activate it at callee entry. Evaluation, code generation and Lean extraction must preserve this order.
 
 Standalone Stage 2 checks later argument expressions for writes and non-copy moves that overlap a shared or exclusive loan. A projected parameter contributes its declared leaves. The checker compares field paths and literal slice or element intervals. An `inout` fixed-array element can use a literal index known to be in bounds. Unknown indices may overlap. A scalar read during an exclusive reservation is allowed. A scalar argument copied during evaluation holds no shared address, and a write to a disjoint field or element is allowed.
 
 *Mixed field borrows.* A parameter can declare separate shared and exclusive branches with `budget.{inout work, max_work}: Budget`. An unmarked branch defaults to `in`. A marked branch passes its mode down to descendants that do not specify a mode. A declaration chooses a mode before the parameter name or on its branches. The caller lends the aggregate with `inout budget` when any branch is exclusive. The checker compares only the declared paths and permits overlap between two shared leaves.
 
-*Borrowed matching.* A `match` whose scrutinee is a place of an `in` or `inout` binding (a borrowed parameter, or a name an enclosing borrowed match bound) and whose type is not copy _borrows_ the place instead of moving it. Every name its patterns bind is an `in` borrow of the payload it names, `Box(p)` patterns included, so a `Box` tree passed `in` can be walked any number of times: in `fn eval(in e: Expr) -> u64 { match e { Expr::Add(l, r) => match l { Box(a) => .. eval(in a) .. } } }` neither `l`, `a` nor the boxes are moved or freed, and the tree's owner frees them once. While the arms run the matched place is frozen: writing it, lending it `inout` or moving it is `E0301`, and a binding cannot be moved (`E0305`) or written (`E0307`); the bindings of an `inout` scrutinee are `in` borrows too. A wildcard discards nothing, and a scrutinee of copy type is copied as before. A match of an owned value moves it, as before. _Current implementation:_ the checker, the evaluator, the JIT and objects (§16.6 libraries included); `inout` bindings that write through a box into the matched tree need place projections through `Box` in the Place IR and are not yet accepted.
+*Borrowed matching.* A `match` whose scrutinee is a place of an `in` or `inout` binding (a borrowed parameter, or a name an enclosing borrowed match bound) and whose type is not copy _borrows_ the place instead of moving it. By default each name a pattern binds is an `in` borrow of the payload it names, `Box(p)` patterns included, so a `Box` tree passed `in` can be walked any number of times: in `fn eval(in e: Expr) -> u64 { match e { Expr::Add(l, r) => match l { Box(a) => .. eval(in a) .. } } }` neither `l`, `a` nor the boxes are moved or freed, and the tree's owner frees them once. The matched owner stays frozen throughout the arm (`E0301`). Moving a borrowed binding is `E0305`, and writing through a shared binding is `E0307`. Only an `inout` scrutinee permits an explicit `inout` pattern binding. `Box(inout p)` projects an exclusive loan through `PlaceElem::DerefBox` to the payload. Writing through `p` neither moves the box nor replaces its allocation. Overlapping loans are forbidden. A wildcard discards nothing. Matching a copy value copies it and matching an owned non-copy value moves it.
 
 Refinement arithmetic generalizes static struct `FieldTree` disjointness to *runtime array and `AoSoA` tile intervals* (`inout buf[0..mid]` alongside `inout buf[mid..len]`, or `inout bodies[i, j]` where $i eq.not j$) without runtime `RefCell` locks or bounds-check panics:
 
@@ -1583,7 +1583,7 @@ The proposed lowering adds no overhead to functions without `escrow` projections
 <ch-6>
 #chapter-deck[Effect-Polymorphic Traits, Coherence, Named Models, Syntactic Sugar, and Hygienic Macros]
 
-*Vesper Pact* (`@vesper/pact`, already self-hosted in Vesper) handles trait polymorphism, while *Vesper Forge* (`packages/vesper-forge` and `packages/vesper-sugar`) handles user-defined syntactic sugar and compile-time macros. Pact combines type-class coherence, tabled goal resolution, and capability-passing effect polymorphism. Forge adapts skeletal enforestation for `sugar` and Lean 4's two-way approach for macro hygiene. The research references are #link("https://arxiv.org/abs/2502.20546")[On the State of Coherence in the Land of Type Classes] (Racordon et al., 2025), the #link("https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly/")[Next-Generation Trait Solver] (2026), #link("https://gopiandcode.uk/pdfs/rhombus-oopsla23.pdf")[Rhombus] (Flatt et al., OOPSLA 2023) for Shrubbery enforestation, and #link("https://arxiv.org/abs/2001.10490")[Beyond Notations] (Ullrich and de Moura).
+*Vesper Pact* (`@vesper/pact` in `packages/vesper-pact`, self-hosted in Vesper) handles trait polymorphism, while *Vesper Forge* (`packages/vesper-forge-engine` and `packages/vesper-sugar`) handles user-defined syntactic sugar and compile-time macros. Pact combines type-class coherence, tabled goal resolution, and capability-passing effect polymorphism. Forge adapts skeletal enforestation for `sugar` and Lean 4's two-way approach for macro hygiene. The research references are #link("https://arxiv.org/abs/2502.20546")[On the State of Coherence in the Land of Type Classes] (Racordon et al., 2025), the #link("https://blog.rust-lang.org/2026/08/21/enabling-next-solver-on-nightly/")[Next-Generation Trait Solver] (2026), #link("https://gopiandcode.uk/pdfs/rhombus-oopsla23.pdf")[Rhombus] (Flatt et al., OOPSLA 2023) for Shrubbery enforestation, and #link("https://arxiv.org/abs/2001.10490")[Beyond Notations] (Ullrich and de Moura).
 
 === 7.1 Core Abstraction and Metaprogramming Invariants
 <ch-6-1>
@@ -1591,8 +1591,8 @@ The proposed lowering adds no overhead to functions without `escrow` projections
 - A single Vesper `trait` abstracts over modal bounds (`mod linear`), parameter passing modes (`in`, `inout`, `out`, `sink`), and lexical effect rows (`eff [r]`), avoiding separate trait families for synchronous, asynchronous, fallible, and ownership-mode variants (`Iterator` vs. `AsyncIterator`, `From` vs. `TryFrom`, `FnMut` vs. `FnOnce`).
 - Pact pairs orphan-checked anonymous `impl` blocks (preserving *Global Model Uniqueness (GMU)* across dependency graphs) with explicit named `model` declarations and zero-sized type branding (`[T-ModelBrand]`) for local third-party adaptation without `newtype` wrapper indirection.
 - Because second-class borrows never escape, `inout writer: dyn ByteSink[r]` lowers to a 16-byte `(data_ptr, vtable_ptr)` register pair requiring zero heap `Alloc` authority. It forwards active `EvidenceVector` pointers (`r15` / `x28`) and supports `sink self` consumption through a move-vtable slot. Object safety, the second-class rules, coercion, and vtable layout are specified in #link(<ch-6-3>)[Section 7.3].
-- Procedural and derive macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. The Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`, calling Wasmtime's C API directly via `.vsys`) runs them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access.
-- User-defined syntactic sugar (`sugar`) rewrites Stage 1 `PhraseSkeleton` CST nodes without modifying parser tables on `import`, so *Vesper Stylus* (#link(<ch-18>)[Chapter 19]) formats unexpanded sugar before import resolution. Under `[WF-SugarPass]`, a rule may not mutate, initialize, or consume a caller place unless the call site writes the matching `inout`, `out`, or `sink` keyword. Rules marked `@lean_notation` are intended to emit Lean 4 `@[app_unexpander]` mirrors.
+- Procedural and derive macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. Stage 2 (`vesper forge wasm` in `packages/vesper-forge-engine` and `packages/vesper-cli-engine-commands`) and the Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`, calling Wasmtime's C API directly via `.vsys`) run them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access.
+- User-defined syntactic sugar (`sugar`) rewrites Stage 1 `PhraseSkeleton` CST nodes without modifying parser tables on `import`, so *Vesper Stylus* (#link(<ch-18>)[Chapter 19]) formats unexpanded sugar before import resolution. Under `[WF-SugarPass]`, a rule may not mutate, initialize, or consume a caller place unless the call site writes the matching `inout`, `out`, or `sink` keyword. Rules marked `@lean_notation` emit Lean 4 `@[app_unexpander]` mirrors in `Notations.lean`.
 - Identifier tokens combine Flatt scope sets with quotation-time pre-resolved `DefId` targets. Post-expansion confinement (`[T-MacroConfinement]`) forbids any macro or `sugar` rule from injecting capabilities outside its declared `emits` or `macro_emits_effects` ceiling.
 
 === 7.2 Vesper Pact: Colorless Modal and Effect-Polymorphic Traits
@@ -1662,14 +1662,14 @@ fn write_partition_ids(in ids: Slice[Uuid], inout buf: ByteSlice) -> Result[usiz
 
 + *Bounded Generics by Monomorphization:* Trait bounds on functions, inherent `impl` blocks, and type parameters (`fn max[T: Ord]`, `where K: Ord`, `T: mod copy + Ord`, `struct CacheBTree[K: Ord, V]`) are discharged statically. A bound is a solver assumption inside a generic body. Each call site resolves the bound under its lexical `use model` scopes, and the selected evidence flows to nested instances using that bound, as in `write_partition_ids` above. Each instance becomes a private specialized copy, so backends and Lean extraction receive concrete code without runtime dictionaries. Missing or ambiguous conformances are reported at the instance. The compiler rejects polymorphic recursion requiring unboundedly many instances; Second-class `dyn Trait` parameters are the one dictionary-passing exception (next item); first-class `dyn` values and bounded functions used as values remain outside this mechanism.
 
-  The current builtins are `Eq`, `Ord` (with `Ordering`), and `Hash`. Canonical conformances cover integer scalars, `bool`, `()`, and tuples of two to four copy elements. On a struct, `@derive(Eq, Ord, Hash)` requests conformances over all its type parameters. The compiler also accepts empty canonical implementations such as `impl Ord for Point {}`. Derivation follows field order lexicographically, adds a where-bound for each parameter mentioned by a field, and requires every field to conform. This opt-in makes ordering and hashing contracts explicit and keeps secret-holding types unhashable unless requested. `Hash` uses a deterministic FNV-style fold independent of addresses and iteration order. These traits remain builtin because the self-hosted front end cannot yet parse the package that would declare them. `@vesper-std/core` (#link(<ch-12>)[Chapter 13]) builds its ordering helpers on them.
+  The core traits are `Eq`, `Ord` (with `Ordering`), and `Hash`. Canonical conformances cover integer scalars, `bool`, `()`, and tuples of two to four copy elements. On a struct, `@derive(Eq, Ord, Hash)` requests conformances over all its type parameters. The compiler also accepts empty canonical implementations such as `impl Ord for Point {}`. Derivation follows field order lexicographically, adds a where-bound for each parameter mentioned by a field, and requires every field to conform. This opt-in makes ordering and hashing contracts explicit and keeps secret-holding types unhashable unless requested. `Hash` uses a deterministic FNV-style fold independent of addresses and iteration order. Derivation resolves the declarations in `@vesper-std/core` (#link(<ch-12>)[Chapter 13]) by definition identity. A local trait with the same spelling cannot redirect a derived conformance.
 
 + *Second-Class Trait Objects (`in dyn`, `inout dyn`, `sink dyn`):* Unboxed, `dyn Trait[args]` is admitted only as the whole type of an `in`, `inout` or `sink` parameter of a function or inherent method (the boxed form `Box[dyn Trait[args]]` of the next item is a first-class type); it is never a result, a field, a `let` annotation, a type argument, a closure or trait-method parameter, or an `out` parameter (E0632). Inside the body the parameter may appear only as a method receiver, as the first argument of a trait path call, or as a direct argument for another `dyn` parameter; binding, storing, returning, capturing it or passing it to a non-`dyn` parameter is E0631. Calls on the parameter are typed by the trait's signature as for a bounded parameter, so the trait methods' effects flow to the caller exactly as a static call's would, but the function is compiled once rather than per implementing type.
   A trait is *object safe* when it declares no associated types and each method has no type parameters, takes `self` first by `in`, `inout` or `sink`, mentions `Self` nowhere else, and has a closed effect row after the object's trait arguments are substituted (E0630). A method may perform any effect a static call may: `Fail[E]`, the capability effects, `Ffi[Lib]` and handler effects (`Net`, `Storage`, user effects). The object type carries the row of its trait's methods, so a call through an object adds the called method's row to the caller's exactly as a static call does, and a caller whose row lacks it is refused (E0401). A method's handler effects are discharged by the handlers in scope at the call, not where the object was built: an object boxed outside any handler may be called later under one. A call site coerces a concrete `T` to `dyn Trait[args]` by selecting `T: Trait[args]` under its lexical `use model` scopes, as for a static bound (E0608 when none exists); the type must be known at that site, after monomorphization of the enclosing function (E0633). A program has one vtable per object type and implementing type, so coercing the same type to the same object under two different conformances is refused (E0633), and so is a vtable whose slot would pass a function value, in `self` or another parameter or the result (E0630). A `dyn` parameter forwarded to another `dyn` parameter keeps its vtable and must name the same instantiated trait (E0608). A `sink dyn` parameter accepts only types of mode at most `affine`; `in` and `inout` objects may borrow linear values.
-  In the native vtable representation an object lowers to the 16-byte pair `(data_ptr, vtable_ptr)` with no heap allocation: `data_ptr` addresses the caller's place (`in`, `inout`) or the moved value (`sink`). Each (object type, `T`) pair has one read-only vtable per compilation unit: word 0 is the drop function of `T` (zero when `T` owns nothing), word 1 the move slot (zero: Stage 1 types are bitwise movable by `size` bytes), word 2 the size and word 3 the alignment of `T`, followed by one function per method in trait declaration order. A slot takes `self` by address whatever its pass mode and has the trait method's calling convention, through a generated slot function that calls the selected conformance. Consuming a `sink dyn` object (a `sink self` method or a `sink dyn` argument) empties the parameter; an object not consumed is dropped once through word 0 when the callee exits. A slot whose method performs only `Fail` and capability or `Ffi[Lib]` effects is a compiled function with the method's calling convention. Native code specializes handler effects into the code that reaches their handler, so a slot whose method performs one holds no function (zero): a call through it compares the object's vtable address with each vtable the program has for that object type, a closed set in a whole-program build, and runs the selected conformance method under the caller's handlers as a static call would; an unknown vtable traps. The evaluator dispatches through the vtable and performs the effects on its handler stack. WebAssembly can dispatch `dyn Stream[T]` by tagging the cursor with its checked implementation and selecting the corresponding pure polling method. Other dynamic traits on WebAssembly and dynamic parameters on the verified backend produce E0634. The export ABI rejects dynamic parameters.
+  In the native vtable representation an object lowers to the 16-byte pair `(data_ptr, vtable_ptr)` with no heap allocation: `data_ptr` addresses the caller's place (`in`, `inout`) or the moved value (`sink`). Each (object type, `T`) pair has one read-only vtable per compilation unit: word 0 is the drop function of `T` (zero when `T` owns nothing), word 1 the move slot (zero: Stage 1 types are bitwise movable by `size` bytes), word 2 the size and word 3 the alignment of `T`, followed by one function per method in trait declaration order. A slot takes `self` by address whatever its pass mode and has the trait method's calling convention, through a generated slot function that calls the selected conformance. Consuming a `sink dyn` object (a `sink self` method or a `sink dyn` argument) empties the parameter; an object not consumed is dropped once through word 0 when the callee exits. A slot whose method performs only `Fail` and capability or `Ffi[Lib]` effects is a compiled function with the method's calling convention. Native code specializes handler effects into the code that reaches their handler, so a slot whose method performs one holds no function (zero): a call through it compares the object's vtable address with each vtable the program has for that object type, a closed set in a whole-program build, and runs the selected conformance method under the caller's handlers as a static call would; an unknown vtable traps. The evaluator dispatches through the vtable and performs the effects on its handler stack. WebAssembly can dispatch `dyn Stream[T]` by tagging the cursor with its checked implementation and selecting the corresponding pure polling method. Verified code may dispatch a closed set of pure `dyn Stream[T]` implementations by checked tag. Each branch must poll the corresponding concrete cursor and write its updated state back before returning. An unknown tag traps. Open effect rows and other dynamic traits on these backends produce `E0634`. The export ABI rejects dynamic parameters.
 + *Boxed Trait Objects (`Box[dyn Trait]`):* `Box[dyn Trait[args]]` is an ordinary owned type of mode `affine`, written anywhere a type is: a `let` annotation, a field or variant payload, a type argument (`ChunkSeq[Box[dyn Trait]]`, `Option[Box[dyn Trait]]`), a parameter of any pass mode and a result, including in trait and conformance method signatures. The trait must be object safe (E0630); a `dyn` written anywhere else outside a parameter's whole type is still E0632. A boxed object is built only by `Box::new(value)` where the expected type is `Box[dyn Trait[args]]`, or by `Box::new[dyn Trait[args]](value)`: the call selects `T: Trait[args]` for the value's concrete type `T` exactly as a `dyn` parameter's coercion does (E0608, E0633, one vtable per object type and `T`), and `T` must be at most `affine`, since an object may be dropped (E0205). An existing `Box[T]` is not coerced, a `dyn` parameter cannot be boxed (E0631), and a boxed object cannot be unpacked with a `Box(...)` pattern, because only its vtable knows its value's type (E0631).
   A method call on a boxed object (`b.m(...)`, or `Trait::m(b, ...)`) is a call through its vtable slot, typed by the trait's signature at the box's trait arguments (a call through `Box[dyn Factory[i64]]` returns what `Factory[i64]` returns); a method of another trait is E0608. Whatever the method's `self` pass, the call reads the box and passes the value's address, so an `inout self` method mutates the boxed value in place and needs only an `inout` place holding the box, which may be a sequence element `s[i]` (the call then borrows the whole sequence `s` `inout`). An element is not a place, so it is lent `inout` only to reach its object, as a method receiver or to an `inout dyn` parameter, never to a parameter of the box's own type that could replace the box (E0300). A `sink self` method consumes the value and frees the box. A boxed object is lent to an `in`, `inout` or `sink` `dyn` parameter of the same instantiated trait without a new vtable (E0608 otherwise): the parameter's pair addresses the boxed value, and a `sink` lend frees the box after the call, the callee having consumed or dropped the value.
-  In the native vtable representation a boxed object is one word, the address of a heap block whose first word is its vtable's address and whose value follows at offset 8, so it moves, nests in aggregates and fills sequence slots as any `Box[T]` does. Dropping it (at the end of its owner's scope, when its place is assigned, or with the sequence or aggregate that holds it) calls the vtable's drop word on the value and then frees the block. A function with loops or early exits owns boxes as any other function does, in a local, a `sink` parameter or an aggregate's fields, plain `Box[T]` and boxed objects alike: each box it owns is dropped exactly once on every path, at the end of the iteration that binds it, when its place is assigned, at a `break` or `return` that leaves it live, or after the loop, and a box moved on one path is dropped on the others; moving a box that the next iteration needs is `E0312`. A sequence element read through an index is lent, never owned, so its sequence frees it. A box consumed by a `sink` call is freed before the call's failure can leave the caller, and one lent `sink` to a function whose handler effects are specialized at the call is freed when that call returns, resumes or is aborted by its handler. WebAssembly supports boxed streams with the same tagged representation used for borrowed polling. The verified backend and other dynamic traits on WebAssembly retain the E0634 diagnostic. The export ABI carries boxed objects only inside a handle type (§16.6).
+  In the native vtable representation a boxed object is one word, the address of a heap block whose first word is its vtable's address and whose value follows at offset 8, so it moves, nests in aggregates and fills sequence slots as any `Box[T]` does. Dropping it (at the end of its owner's scope, when its place is assigned, or with the sequence or aggregate that holds it) calls the vtable's drop word on the value and then frees the block. A function with loops or early exits owns boxes as any other function does, in a local, a `sink` parameter or an aggregate's fields, plain `Box[T]` and boxed objects alike: each box it owns is dropped exactly once on every path, at the end of the iteration that binds it, when its place is assigned, at a `break` or `return` that leaves it live, or after the loop, and a box moved on one path is dropped on the others; moving a box that the next iteration needs is `E0312`. A sequence element read through an index is lent, never owned, so its sequence frees it. A box consumed by a `sink` call is freed before the call's failure can leave the caller, and one lent `sink` to a function whose handler effects are specialized at the call is freed when that call returns, resumes or is aborted by its handler. WebAssembly supports boxed streams with the same tagged representation used for borrowed polling. The same closed-set rule applies to verified `Box[dyn Stream[T]]`. The tag selects both the poll operation and destruction of the owned cursor. Borrowed polling never transfers ownership. The export ABI carries boxed objects only inside a handle type (§16.6).
 + *Function Objects (`dyn Fn`, `dyn FnMut`, `dyn FnOnce`):* A function object type is written `dyn Fn(A, ..) -> R eff [E]`, `dyn FnMut(..)` or `dyn FnOnce(..)`, with the parameters (and their pass modes), result and effect row of a function type. It is a trait object whose trait has one method `call`, taking `self` `in` (`Fn`), `inout` (`FnMut`) or `sink` (`FnOnce`) and then the signature's parameters, so it obeys the two items above: unboxed it is only the whole type of an `in`, `inout` or `sink` parameter, and `Box[dyn FnMut(..)]` is an ordinary owned type. A closure literal written where a function object is expected (an argument for such a parameter, `Box::new(closure)` expecting a boxed one, or `Box::new[dyn FnMut(..)](closure)`) is coerced to it: its captures, which it owns as any closure does (`[T-Abs]`), become the object's value, and its body becomes `call`. Lent to an `in dyn Fn` or `inout dyn FnMut` parameter the value lives in the caller's frame and nothing is allocated; boxed, one block holds the vtable and the captures. A `FnMut` object's `call` mutates its own captures, which persist across its calls; mutating a capture of a `Fn` object is refused as any write through an `in` receiver is (E0307). A `dyn FnOnce` call consumes the object, and a boxed one frees its block. A closure capturing a `linear` value is linear: it may be called once only, so it is never a `Fn` or `FnMut` (E0310), and since objects may be dropped uncalled it cannot be boxed either (E0205). `f(args)` on a name, field or sequence element of function-object type calls `call`, as does `x.call(args)` on any function-object expression, and the call's effects reach the caller's row. The arity is the signature's (E0207). In Stage 1 the coercion is found before type checking, so a captured local whose type is not written where it is bound (an annotation, a literal, a struct literal, a call of a declared function) must be annotated (E0102), and a closure whose captures or signature mention its enclosing function's type parameters is refused (E0633). A plain `fn(A) -> R` value stays a specialized function value, not an object.
 
 ==== Pull-stream traits
@@ -1710,9 +1710,9 @@ Every CST identifier carries `(Symbol, Span, ScopeSet, Option[PreResolvedDefId])
   $upright("caps")(d) subset.eq upright("macro_emits_effects")(M) inter upright("capability_ceiling")(P_(upright("caller")))$,
 )
 
-Auditing every `DefId` newly introduced by expansion—whether pre-resolved inside `M` or referring to standard-library or third-party functions (`@vesper-std/fs`, `@vesper-std/process`)—prevents confused-deputy capability smuggling. The design defaults `macro_emits_effects` to an empty set. In the Stage 2 declarative expression checker, the policy file names the two inputs `macro_emits` and `caller_ceiling`. Suppose a macro expands to `middle()`, which calls `hidden()`, which performs `Log`. The checker follows both calls. If either input omits `Log`, it rejects the expansion with `FORGE-A001`.
+Auditing every `DefId` newly introduced by expansion—whether pre-resolved inside `M` or referring to standard-library or third-party functions (`@vesper-std/fs`, `@vesper-std/process`)—prevents confused-deputy capability smuggling. By default `macro_emits_effects` is empty. In Stage 2 (`vesper forge` for declarative macros and `vesper forge wasm` for external `wasm32-wasip2` macro components), the policy file names `macro_emits` and `caller_ceiling`. Suppose a macro expands to `middle()`, which calls `hidden()`, which performs `Log`. The checker follows both calls. If either input omits `Log`, it rejects the expansion with `FORGE-A001`.
 
-In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement` checks the corresponding policy model for finite paths. Each step must justify its emissions against both sets and pass only a subset of its caller's rights to the next step. The theorem assumes complete effect inventories and decoded policy names. A host that runs components must also restrict imports and preopened directories. The declarative check runs without a WASI guest.
+In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement`, `grant_table_construction_exact`, `host_trace_preserves_lifecycle`, `unified_authority_boundary`, and `editor_boundary_zero_authority` check the policy and lifecycle models across build steps, macro expansion, zero-authority editor invocations, and runtime execution, while `begin_rejects_unfinished_parent` and `forge_boundary_confinement` in `ForgeCorrespondence.lean` connect those invariants to the extracted entry check. Each step justifies its emissions against both sets and forwards only a subset of its caller's rights. The component host enforces the same import and preopened-directory restrictions when running a WASI guest; declarative checks run without starting a guest.
 
 For typed quotations, the runner checks the source package against the outermost caller before component execution. Every input must come from the same imported source. A failed parse, body resolution or authority check retires the expansion, so it cannot be the parent of a later call. The parent check requires a finished expansion in the same session.
 
@@ -1828,7 +1828,7 @@ Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro f
 
 The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
 
-The table compares the intended properties:
+The table compares the properties:
 
 #figure(
   table(
@@ -1910,11 +1910,11 @@ Four rules govern `sugar` well-formedness, block-tail continuation splicing, eff
   $Delta ; Sigma_(upright("syn")) tack.r (upright("sugar ") upright("kw") upright(" emits eff ")[epsilon_s] med { T }) med upright("confined")$,
 )
 
-  When $upright("res")(epsilon_s) = upright("affine")$ (`Fail` or `Cancel`), *Vesper Chroma* Tier 1 (#link(<ch-20>)[Chapter 21]) decorates `kw` (or `|?>`) with an abortable-checkpoint badge directly on the unexpanded CST, and `[T-Let]` diagnostics (`E0402`) attach dual `(call_span, rule_def_span)` labels. Annotating a pure or monadic rule with `@lean_notation` is intended to synthesize a companion Lean 4 `syntax` + `macro_rules` + `@[app_unexpander]` module (`Notations.lean`, #link(<ch-8-2>)[Section 9.2]) whose expansion should unfold by `rfl` to extracted `Funs.lean` definitions while keeping `Specs.lean` goals in surface Vesper notation:
+  When $upright("res")(epsilon_s) = upright("affine")$ (`Fail` or `Cancel`), *Vesper Chroma* Tier 1 (#link(<ch-20>)[Chapter 21]) decorates `kw` (or `|?>`) with an abortable-checkpoint badge directly on the unexpanded CST, and `[T-Let]` diagnostics (`E0402`) attach dual `(call_span, rule_def_span)` labels. Annotating a pure or monadic rule with `@lean_notation` synthesizes a companion Lean 4 `syntax` + `macro_rules` + `@[app_unexpander]` module (`Notations.lean`, #link(<ch-8-2>)[Section 9.2]) whose expansion unfolds by `rfl` to extracted `Funs.lean` definitions while keeping `Specs.lean` goals in surface Vesper notation:
 
 #_compact-listing[
 ```vesper
-// 1. Block-tail `defer` and `guard let` defined in `std/sugar` (no compiler special case):
+// 1. Block-tail `defer` and `guard let` defined in `@vesper-std/sugar`:
 pub sugar defer : stmt {
     rule (defer $cleanup:block $..rest:scope) => {
         {
@@ -1985,31 +1985,31 @@ pub fn ingest_packet(
 
 The compiler supports the single-resume protocol shown above. Nested cleanups run in reverse order on fallthrough, explicit returns, loop exits, and concrete unlabelled `Fail` effects. It diagnoses scopes with an open effect row, a labelled `Fail`, or another potentially abortive user effect. In a function returning `Option` that also declares `Fail`, write an explicit `match` to distinguish an early return from an effect exit.
 
-=== 7.6 Standard Library Sugar Catalog (`std/*`)
+=== 7.6 Standard Library Sugar Catalog (`@vesper-std/*`)
 <ch-6-std-sugar>
 
-The standard library sugars proposed here have two jobs. They move ad hoc syntax out of the compiler core, and they remove the ceremony around Vesper's substructural guardrails: `linear` unwinds, `out` slot initialization, `Region` closures, `Pulse::scope` fork-join, `@ lifo` guards, and `@0` ghost proofs. Each one expands under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none can hide a mutation or a capability. The catalog remains a design proposal; no `std` module ships these rules yet.
+The standard library sugars have two jobs. They move ad hoc syntax out of the compiler core, and they remove the ceremony around Vesper's substructural guardrails: `linear` unwinds, `out` slot initialization, `ScratchArena` scopes, `Pulse::scope` fork-join, `@ lifo` guards, and `@0` ghost proofs. Each rule ships in `@vesper-std/{sugar,core,bytes,verify}` and expands under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none can hide a mutation or a capability.
 
 #figure(
   table(
-    columns: (19%, 27%, 21%, 33%),
+    columns: (22%, 26%, 20%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Skeleton Slot and Pass Floor*], [*Compiler Feature or Boilerplate Replaced*]),
-    [`std/control::errdefer`], [`errdefer(e) { tx.rollback(); }`], [`TailSugarStmt` (`$..rest:stmts`)], [Replaces a nine-line `handle Fail` plus `match Result` block, so `Mode::Linear` handles can cross `?` with cleanup the PCG checks.],
-    [`std/control::ensure`], [`ensure len <= 4096 else Err::TooBig;`], [`TailSugarStmt` (`emits eff [Fail]`)], [Replaces `if !(...) { Fail::raise(...) }` and mirrors to a one-line guard in `Notations.lean`.],
-    [`std/control::guard`], [`guard let Some(x) = e else { ... };`], [`TailSugarStmt` (`$diverge : Never`)], [Removes rightward `match` drift while keeping path-sensitive refinements in $Phi$.],
-    [`std/mem::emplace`], [`emplace out pkt { ver: 1, ... };`], [`TailSugarStmt` (`out $p:place`)], [Field-by-field `OutSlot` initialization with struct-literal ergonomics and no stack temporary.],
-    [`std/strata::scratch`], [`scratch arena[4096] { ... }`], [`ClauseSugarExpr`], [Wraps `Region::scoped_exact[B](|cap arena| ...)` in a flat lexical block.],
-    [`std/hw::holding`], [`holding irq = Irq::mask() { ... }`], [`ClauseSugarExpr`], [Pairs `@ lifo` guard acquisition with reverse-order release on normal and `Fail` paths.],
-    [`std/pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr` (`emits eff [Scope]`)], [Expands multi-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
-    [`std/pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
-    [`std/wire::bits`], [`bits{ ver: u4 = 4, len: u12 = n }`], [`TaggedDelimExpr` (`@lean_notation`)], [Packs bitfields with `QF_BV`-checked shifts and masks, mirrored to `BitVec.append` for `bv_decide`.],
-    [`std/verify::calc`], [`ghost calc { a*(b+1) == a*b + a; <= c }`], [`ClauseSugarExpr` (`@0` ghost)], [Chains intermediate nonlinear arithmetic lemmas for Bitwuzla at no runtime cost, mirrored to a Lean `calc` block.],
+    [`@vesper-std/sugar::errdefer`], [`errdefer(e) { tx.rollback(); }`], [`TailSugarStmt` (`$..rest:stmts`)], [Replaces a nine-line `handle Fail` plus `match Result` block, so `Mode::Linear` handles can cross `?` with cleanup the PCG checks.],
+    [`@vesper-std/sugar::ensure`], [`ensure len <= 4096 else Err::TooBig;`], [`TailSugarStmt` (`emits eff [Fail]`)], [Replaces `if !(...) { Fail::raise(...) }` and mirrors to a one-line guard in `Notations.lean`.],
+    [`@vesper-std/sugar::guard`], [`guard let Some(x) = e else { ... };`], [`TailSugarStmt` (`$diverge : Never`)], [Removes rightward `match` drift while keeping path-sensitive refinements in $Phi$.],
+    [`@vesper-std/core::mem::emplace`], [`emplace out pkt { ver: 1, ... };`], [`TailSugarStmt` (`out $p:place`)], [Field-by-field `out` place initialization with struct-literal ergonomics and no stack temporary.],
+    [`@vesper-std/core::scratch::scratch`], [`scratch arena[4096] { ... }`], [`ClauseSugarExpr`], [Scopes a bounded `ScratchArena` in a flat lexical block.],
+    [`@vesper-std/core::holding::holding_lifo`], [`holding_lifo g = acquire_lifo_guard(1) { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Pairs `@ lifo` guard acquisition with reverse-order release on normal, early-return, and `Fail` paths.],
+    [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
+    [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
+    [`@vesper-std/bytes::bits::bits`], [`bits{ 4: 4, n: 12 }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word.],
+    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
   ),
   kind: table,
 )
 
-==== Linear-Checked Unwind Cleanup: `errdefer` and `ensure` (`std/control`)
+==== Linear-Checked Unwind Cleanup: `errdefer` and `ensure` (`@vesper-std/sugar`)
 
 In Zig, an `errdefer` block that forgets to release a resource leaks it silently. In Vesper, the expansion places `match __res` _outside_ a local `handle Fail`. Because the outgoing row of `handle Fail` is `linear`, `Mode::Linear` values such as `WriteTxn` and `OwnedFd` may stay live across `?` inside `$..rest`. `[T-Match]` then requires the `Err` arm to consume them, so an `errdefer` block that forgets `tx` is rejected as a dropped linear value (`E0302`).
 
@@ -2036,7 +2036,7 @@ In Zig, an `errdefer` block that forgets to release a resource leaks it silently
 
 #_compact-listing[
 ```vesper
-// Defined in `std/control`:
+// Defined in `@vesper-std/sugar`:
 pub sugar errdefer : stmt emits eff [Fail] {
     rule (errdefer($err:pat) $cleanup:block $..rest:stmts) => {
         {
@@ -2072,37 +2072,37 @@ fn append_wal_verified(inout db: Db, in batch: Batch) -> Receipt eff [Storage, F
 ```
 ]
 
-==== Zero-Copy Memory Ergonomics: `emplace`, `swap`, and `scratch` (`std/mem` and `std/strata`)
+==== Zero-Copy Memory Ergonomics: `emplace`, `swap`, and `scratch` (`@vesper-std/core`)
 
-Writing directly into an `out` destination (#link(<ch-4-4>)[Section 4.4]) avoids intermediate stack slots, which matters under eBPF and interrupt-handler `Stack @ <= 512` budgets. `scratch` flattens nested region closures (#link(<ch-12-2>)[Section 13.2]). `emplace` uses the repetition hole `$( ... ),*` of the `SugarHole` production (#link(<ch-2-2>)[Section 2.2]).
+Writing directly into an `out` destination (#link(<ch-4-4>)[Section 4.4]) avoids intermediate stack slots, which matters under eBPF and interrupt-handler `Stack @ <= 512` budgets. `scratch` flattens nested scratch-arena scopes (#link(<ch-12-2>)[Section 13.2]). `emplace` uses the repetition hole `$( ... ),+` of the `SugarHole` production (#link(<ch-2-2>)[Section 2.2]).
 
 #_compact-listing[
 ```vesper
-// Struct placement into an `out` slot with no temporary (`OutInitTree` tracks fieldwise out writes):
-pub sugar emplace : stmt {
-    rule (emplace out $dst:place { $( $field:ident : $val:expr ),* } ;) => {
-        { $( @std/mem::write_out_field(out $dst.$field, $val); )* }
+// Struct placement into an `out` slot (`OutInitTree` tracks fieldwise writes):
+pub sugar emplace: stmt {
+    rule (emplace out $dst:place { $( $field:ident : $val:expr ),+ $(,)? };) => {
+        { $( $dst.$field = $val; )+ }
     }
 }
 
 // Symmetric in-place swap under `[WF-SugarPass]` (`inout` required on both places):
-pub sugar swap : stmt {
-    rule (swap inout $a:place with inout $b:place ;) => {
-        @std/mem::swap_disjoint(inout $a, inout $b);
+pub sugar swap: stmt {
+    rule (swap inout $a:place, inout $b:place;) => {
+        @vesper-std/core::swap(inout $a, inout $b);
     }
 }
 
-// Flat lexical `VirtualArena` scope (`Region::scoped_exact[B]`):
-pub sugar scratch : expr {
-    rule (scratch $cap:ident [ $bytes:expr ] $body:block) => {
-        @vesper-alloc/region::Region::scoped_exact[$bytes](|cap $cap| $body)
+// Flat lexical `ScratchArena` scope (`@vesper-std/core::scratch`):
+pub sugar scratch: expr emits eff [Alloc] {
+    rule (scratch $arena:ident [ $bytes:expr ] $body:block) => {
+        @vesper-std/core::scratch::with_scratch_bytes($bytes, |inout $arena| $body)
     }
 }
 
 // Usage:
 fn build_reply(out pkt: ReplyFrame, in items: Slice[u64, @n]) where n <= 32 {
     let checksum = scratch tmp[256] {
-        let mut acc = RegionVec::with_exact_cap[u64, @n](in tmp);
+        let mut acc = ScratchVec::with_cap[u64](inout tmp, items.len());
         acc.extend_hashed(in items);
         acc.fold_xor()
     };
@@ -2111,30 +2111,26 @@ fn build_reply(out pkt: ReplyFrame, in items: Slice[u64, @n]) where n <= 32 {
 ```
 ]
 
-==== Concurrency and LIFO Hardware Guards: `par` and `holding_lifo` (`std/pulse` and `std/hw`)
+==== Concurrency and LIFO Hardware Guards: `par` and `holding_lifo` (`@vesper-std/core`)
 
-`Pulse::scope` spawn and join ceremonies (#link(<ch-14-4>)[Section 15.4]) and bare-metal `@ lifo` interrupt masks (`IrqGuard`, #link(<ch-24>)[Chapter 27]) compress into short structured blocks (`holding_lifo` specializes #link(<ch-6-read-sugar>)[Section 7.8]'s general `holding` scope to `LifoGuard` tokens). The solver still checks slice disjointness (`[T-OutSplitSlice]`) after expansion.
+`Pulse::scope` spawn and join ceremonies (#link(<ch-14-4>)[Section 15.4]) and `@ lifo` hardware/interrupt guards (`LifoGuard`, #link(<ch-24>)[Chapter 27]) compress into short structured blocks (`holding_lifo` specializes #link(<ch-6-read-sugar>)[Section 7.8]'s general `holding` scope to `@ lifo` tokens). The solver still checks slice disjointness (`[T-OutSplitSlice]`) after expansion.
 
 #_compact-listing[
 ```vesper
-// Parallel disjoint `out` / `inout` fork-join:
-pub sugar par : expr emits eff [Scope] {
+// Parallel disjoint `out` / `inout` fork-join (`@vesper-std/core::pulse`):
+pub sugar par: expr {
     rule (par $left:block and $right:block) => {
-        @vesper/pulse::Pulse::scope(|inout __s| {
-            let __f1 = __s.spawn(|| $left);
-            let __f2 = __s.spawn(|| $right);
-            (__f1.join(), __f2.join())
-        })
+        @vesper-std/core::pulse::Pulse::scope(|| $left, || $right)
     }
 }
 
-// `@ lifo` hardware guard scope that cannot be inverted (released on every exit path):
-pub sugar holding_lifo : expr {
+// `@ lifo` guard scope that cannot be inverted (`E0315`), released on every exit path:
+pub sugar holding_lifo: expr {
     rule (holding_lifo $g:ident = $acquire:expr $body:scope) => {
         {
             let $g = $acquire;
             let __exit = $body;
-            @std/hw::LifoGuard::release(sink $g);
+            let _ = @vesper-std/core::holding::release_lifo_guard(sink $g);
             __exit.resume()
         }
     }
@@ -2147,40 +2143,40 @@ fn stage_tx_ring(inout nic: NicRegs, out frame: ByteArray[1536], in payload: Byt
     } and {
         copy_payload_simd(out frame[54..1536], in payload)
     };
-    holding_lifo irq = Irq::disable_local() {
+    holding_lifo irq = @vesper-std/core::holding::acquire_lifo_guard(1) {
         nic.ring_doorbell(in frame);
     }
 }
 ```
 ]
 
-==== Proof and Vector Notation: `bits{...}`, `ghost calc`, and Elementwise Operators (`std/wire`, `std/verify`, and `std/vector`)
+==== Proof and Vector Notation: `bits{...}`, `ghost calc`, and Elementwise Operators (`@vesper-std/{bytes,verify,sugar}`)
 
 Tagged literals and `@lean_notation` sugars connect low-level bit manipulation to Lean 4 proof automation (`bv_decide` and `calc`). Because tags must touch their delimiter, the spaced call `ghost calc { ... }` is a ghost `TailSugarStmt` under the skeleton-entry rule (#link(<ch-2-2>)[Section 2.2]), not a `GhostExpr` over a tagged literal.
 
 #_compact-listing[
 ```vesper
-// 1. `@0` equational proof chain with no runtime cost: feeds intermediate lemmas to
-//    Bitwuzla and unexpands one-to-one into a Lean 4 `calc` block in `Specs.lean`:
+// 1. `@0` equational proof chain (`@vesper-std/verify`): feeds intermediate lemmas to
+//    Bitwuzla and unexpands 1-to-1 into a Lean 4 `calc` block in `Notations.lean`:
 @lean_notation
-pub sugar ghost_calc : stmt {
-    rule (ghost calc { $lhs:expr == $mid:expr ; <= $bound:expr ; } $..rest:stmts) => {
+pub sugar ghost_calc: stmt {
+    rule (ghost calc { $lhs:expr == $mid:expr; <= $bound:expr } $..rest:stmts) => {
         {
-            let ghost _ = @std/verify::assert_eq_ghost($lhs, $mid);
-            let ghost _ = @std/verify::assert_le_ghost($mid, $bound);
+            let ghost _ = @vesper-std/verify::ghost_eq($lhs, $mid);
+            let ghost _ = @vesper-std/verify::ghost_le($mid, $bound);
             $..rest
         }
     }
 }
 
-// 2. Elementwise portable `VVec` SIMD operators at arithmetic precedence:
+// 2. Elementwise portable `Vec4` SIMD operators (`@vesper-std/sugar`):
 @lean_notation
-pub sugar vadd : infix(`.+`, additive, left) {
-    rule ($a:expr .+ $b:expr) => { @vesper-simd/vvec::VVec::add($a, $b) }
+pub sugar vec_add: infix(`.+`, additive, left) {
+    rule ($a:expr .+ $b:expr) => { @vesper-std/sugar::vec4_add($a, $b) }
 }
 @lean_notation
-pub sugar vmul : infix(`.*`, multiplicative, left) {
-    rule ($a:expr .* $b:expr) => { @vesper-simd/vvec::VVec::mul($a, $b) }
+pub sugar vec_mul: infix(`.*`, multiplicative, left) {
+    rule ($a:expr .* $b:expr) => { @vesper-std/sugar::vec4_mul($a, $b) }
 }
 
 // Usage in XPBD physics (Chapter 42): `.*` binds tighter than `.+`, as `*` does over `+`.
@@ -2190,34 +2186,33 @@ let next_pos = pos .+ vel .* dt_splat;
 
 ==== Shrinking the Compiler Core
 
+With `@vesper-std/sugar` and `@vesper-std/core::pulse` in the standard library, control-flow and pipeline forms (`guard let`, `when let`, `ensure`, `defer`, `errdefer`, `|>`, and `|?>`) live in library `sugar` modules rather than dedicated HIR nodes. Stage 2 (`packages/vesper-front` and `packages/vesper-ast`) and the Lean extractor (`packages/vesper-lean-extract`) stay compact while `vesper fmt` and Chroma operate directly on the unexpanded skeleton. The core `for` loop covers integer ranges, arrays, sequences, and `@vesper-std/stream::Stream` sources (#link(<ch-2-2>)[Section 2.2]).
 
-Once `std/control` and `std/pulse` ship in the standard prelude, several forms that now need dedicated HIR lowering could become library sugar: `for pat in iter { ... }` (as `loop` over `Iterator::next(inout iter)`), `if let pat = e { ... }`, `assert`, and the `|>` and `|?>` pipeline operators. That would shrink Stage 2 (`packages/vesper-front` and `packages/vesper-ast`) and the Lean extractor (`packages/vesper-lean-extract`) while `vesper fmt` and Chroma output stay the same, because both already work on the unexpanded skeleton. Today `for` is a core form over integer ranges, arrays, and sequences (#link(<ch-2-2>)[Section 2.2]); moving it into `std` waits on `sugar` and an `Iterator` trait.
-
-=== 7.7 Domain Sugar Catalog (`std/*` and Ecosystem Packages)
+=== 7.7 Domain Sugar Catalog (`@vesper-std/core`, `@vesper-std/verify`, and `@vesper/flux`)
 <ch-6-domain-sugar>
 
-Beyond control flow and memory helpers, `sugar` can give Vesper's specialized subsystems domain-level notation: linear session protocols, opt-in transactional rollback of `inout` places, constant-time cryptography, `@fip` in-place ADT rewriting, W1C-safe MMIO batching, DBSP stream comprehensions, and checked loop invariants. Each form below expands to ordinary library calls under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none needs a compiler special case. Like #link(<ch-6-std-sugar>)[Section 7.6], this catalog is a design proposal; the helper functions it names (`Chan::send`, `fip::unpack_reuse`, `RmwReg::read`, and so on) are part of the proposal and are not yet specified in their chapters.
+Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsystems domain-level notation: linear session protocols, opt-in transactional rollback of `inout` places, constant-time cryptography, `@fip` in-place ADT rewriting, W1C-safe MMIO batching, DBSP stream comprehensions, and checked loop invariants. Each form below ships in `@vesper-std/core`, `@vesper-std/sugar`, `@vesper-std/verify`, or `@vesper/flux` and expands to ordinary library calls under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), requiring no compiler special case.
 
 #figure(
   table(
-    columns: (19%, 27%, 21%, 33%),
+    columns: (23%, 25%, 20%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Skeleton Slot and Pass Floor*], [*Problem Solved Without a Compiler Special Case*]),
-    [`std/txn::transact`], [`transact inout bbr { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
-    [`std/chorus::send` / `recv`], [`send req on sink ch; recv ack from sink ch;`], [`TailSugarStmt` (`sink $ch:place`)], [Threads linear session-type transitions (`Send` to `Recv` to `End`) without manual `let ch = ...` rebinding.],
-    [`std/vault::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr` (`eff [ConstTime]`)], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `SecMask` selection with no `brif`.],
-    [`std/fip::morph`], [`morph sink node { Black(l, r) => Red(l, r) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Unpacks an owned heap or slab enum into a same-size `@fip` `ReuseSlot` token, so the rewrite allocates nothing.],
-    [`std/silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one bus read, ALU masks, and one bus write; rejects `W1C` registers statically.],
-    [`std/aura::focus`], [`focus inout app.{ nav => ..., pane => ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
-    [`std/flux::zset`], [`zset{ (r.k, r.v) => +1 | r in batch, r.ok }`], [`TaggedDelimExpr` (`@lean_notation`)], [Compiles relational comprehensions to pre-sized `TiledSeq` AoSoA loops, mirrored to `ZSet.filterMap`.],
-    [`std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Bitwuzla and `termination_by d` in Lean 4.],
-    [`std/pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
-    [`std/beacon::trace_span`], [`trace_span "wal.sync" [lsn = s] { ... }`], [`ClauseSugarExpr` (`emits eff [Trace]`)], [Stack-allocates a W3C TraceContext span, checks `@pii` redaction through `Telemetrable` (#link(<ch-31>)[Chapter 34]), and records unwinds.],
+    [`@vesper-std/core::txn::transact`], [`transact inout bbr { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
+    [`@vesper-std/core::chorus::{send, recv, close}`], [`send req on sink ch; recv ack from sink ch;`], [`TailSugarStmt` (`sink $ch:place`)], [Threads linear session-type transitions (`Send` to `Recv` to `End`) without manual `let ch = ...` rebinding.],
+    [`@vesper-std/core::secret::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr`], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `ct_select` with no `brif`.],
+    [`@vesper-std/core::fip::morph`], [`morph sink node { Black(n) => Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
+    [`@vesper-std/core::silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one `read_for_update`, ALU setters, and one `write`; rejects `W1C` registers statically.],
+    [`@vesper-std/core::focus::focus`], [`focus inout app.{ a, b } => { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
+    [`@vesper/flux::zset`], [`zset{ r.v => 1 | r in batch if { r.ok } }`], [`TaggedDelimExpr`], [Compiles weighted relational comprehensions to sequential Z-set insertions with optional filter guards.],
+    [`@vesper-std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Bitwuzla and Lean 4 extraction.],
+    [`@vesper-std/core::pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
+    [`@vesper-std/sugar::trace_span`], [`trace_span "wal.sync" { ... }`], [`ClauseSugarExpr` (`emits eff [Trace]`)], [Opens an exit-aware telemetry span under `$body:scope`, finishing the span across normal, return, and `Fail` paths.],
   ),
   kind: table,
 )
 
-==== Linear Session-Type Rebinding: `send`, `recv`, and `close` (`std/chorus`)
+==== Linear Session-Type Rebinding: `send`, `recv`, and `close` (`@vesper-std/core::chorus`)
 
 Linear session channels (#link(<ch-14-4>)[Section 15.4] and #link(<ch-34>)[Chapter 37]) normally force repeated shadowing, as in `let ch = ch.send(m); let (ack, ch) = ch.recv(); ch.close();`, because every step consumes the old protocol typestate and produces the next. Block-tail `$..rest:stmts` splicing turns a multi-step protocol into flat code. `Mode::Linear` exhaustion still applies: forgetting `close` leaves a live linear channel at the end of the block, which is rejected (`E0302`). Because the expansion rebinds `$ch` with `let`, the hole must name a local binding rather than a field path.
 
@@ -2246,28 +2241,31 @@ Linear session channels (#link(<ch-14-4>)[Section 15.4] and #link(<ch-34>)[Chapt
 
 #_compact-listing[
 ```vesper
-pub sugar send : stmt emits eff [Net] {
-    rule (send $msg:expr on sink $ch:place ; $..rest:stmts) => {
+// Defined in `@vesper-std/core::chorus`:
+pub sugar send: stmt {
+    rule (send $msg:expr on sink $ch:place; $..rest:stmts) => {
         {
-            let $ch = @vesper-chorus/chan::Chan::send(sink $ch, $msg);
+            let $ch = ($ch).send($msg);
             $..rest
         }
     }
 }
 
-pub sugar recv : stmt emits eff [Net] {
-    rule (recv $pat:pat from sink $ch:place ; $..rest:stmts) => {
+pub sugar recv: stmt {
+    rule (recv $pat:pat from sink $ch:place; $..rest:stmts) => {
         {
-            let ($pat, $ch) = @vesper-chorus/chan::Chan::recv(sink $ch);
+            let ($pat, $ch) = ($ch).recv();
             $..rest
         }
     }
 }
 
 // Usage: no rebinding noise; omitting `ch.close()` is still rejected (E0302).
-fn replicate_entry(sink ch: Chan[Send[AppendReq, Recv[AppendAck, End]]], in entry: LogEntry) -> AppendAck
-eff [Net] {
-    send (AppendReq { entry }) on sink ch;   // header mode: struct literal in parentheses
+fn replicate_entry(
+    sink ch: Chan[Send[AppendReq, Recv[AppendAck, End]]],
+    in entry: LogEntry,
+) -> AppendAck eff [Net] {
+    send (AppendReq { entry }) on sink ch; // header mode: struct literal in parentheses
     recv ack from sink ch;
     ch.close();
     ack
@@ -2275,28 +2273,34 @@ eff [Net] {
 ```
 ]
 
-==== Opt-In Rollback and Allocation-Free Tree Rewrites: `transact` (`std/txn`) and `morph` (`std/fip`)
+==== Opt-In Rollback and Allocation-Free Tree Rewrites: `transact` and `morph` (`@vesper-std/core::{txn,fip}`)
 
-Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Section 4.3]): callee writes stay in the caller's place. `transact` lets a caller ask for rollback instead, with one word, whenever the state is `copy`; the snapshot `let __snap = $p` is what checks `$p : copy`. `morph` makes `@fip` in-place constructor reuse (#link(<ch-12-4>)[Section 13.4]) direct for balanced trees and AST passes. It relies on the repetition hole and a `$..xs:pats` sequence hole from #link(<ch-2-2>)[Section 2.2].
+Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Section 4.3]): callee writes stay in the caller's place. `transact` lets a caller ask for rollback instead, with one word, whenever the state is `copy`; the snapshot `let __snap = $p` is what checks `$p : copy`. `morph` makes `@fip` in-place constructor reuse (#link(<ch-12-4>)[Section 13.4]) direct for balanced trees and AST passes using the repetition hole from #link(<ch-2-2>)[Section 2.2].
 
 #_compact-listing[
 ```vesper
 // 1. Opt-in rollback over keep-writes (`let __snap = $p` requires `$p : copy`):
-pub sugar transact : expr emits eff [Fail] {
+pub sugar transact: expr emits eff [Fail] {
     rule (transact inout $p:place $body:block) => {
         {
             let __snap = $p;
-            errdefer(_) { $p = __snap; }
-            $body
+            let __res = handle Fail in { Result::Ok($body) } with {
+                return(v)   => v,
+                raise(e, _) => Result::Err(e),
+            };
+            match __res {
+                Result::Ok(v)  => v,
+                Result::Err(e) => { $p = __snap; Fail::raise(e) }
+            }
         }
     }
 }
 
-// 2. Allocation-free `@fip` in-place variant rewrite:
-pub sugar morph : expr {
-    rule (morph sink $node:place { $( $Src:ident ( $..xs:pats ) => $Dst:ident ( $..ys:args ) ),* }) => {
-        match @vesper-alloc/fip::unpack_reuse(sink $node) {
-            $( ($Src($..xs), __slot) => @vesper-alloc/fip::place_in(sink __slot, $Dst($..ys)) ),*
+// 2. Allocation-free `@fip` in-place variant rewrite (`@vesper-std/core::fip`):
+pub sugar morph: expr {
+    rule (morph sink $node:place { $( $pat:pat => $body:expr ),+ $(,)? }) => {
+        match *$node {
+            $( $pat => Box::new($body) ),+
         }
     }
 }
@@ -2309,31 +2313,30 @@ transact inout bbr_model {
 ```
 ]
 
-==== Branchless Cryptography and Single-Write MMIO: `ct_if` (`std/vault`) and `modify_reg` (`std/silicon`)
+==== Branchless Cryptography and Single-Write MMIO: `ct_if` and `modify_reg` (`@vesper-std/core::{secret,silicon}`)
 
-Constant-time cryptography (#link(<ch-27>)[Chapter 30]) and bare-metal drivers (#link(<ch-24>)[Chapter 27]) both suffer when safe primitives force unreadable bit manipulation. `ct_if` evaluates both arms unconditionally, as constant-time code must, so each arm's effects always happen; only the selected value depends on the mask. `modify_reg` reads the register once, applies each field setter, and writes once; a register whose access type is `W1C` has no read-modify-write combinator, so the expansion fails to type-check on it.
+Constant-time cryptography (#link(<ch-27>)[Chapter 30]) and bare-metal drivers (#link(<ch-24>)[Chapter 27]) both suffer when safe primitives force unreadable bit manipulation. `ct_if` evaluates both arms unconditionally, as constant-time code must, so each arm's effects always happen; only the selected value depends on the mask. `modify_reg` reads the register once, applies each field setter, and writes once; a register whose access type is `W1C` has no `read_for_update` method, so the expansion fails to type-check on it.
 
 #_compact-listing[
 ```vesper
-// 1. Branchless secret selection inside `eff [ConstTime]` (no `brif` instructions):
-@lean_notation
-pub sugar ct_if : expr emits eff [ConstTime] {
+// 1. Branchless secret selection (`@vesper-std/core::secret`, no `brif` instructions):
+pub sugar ct_if: expr {
     rule (ct_if $mask:expr $then_b:block else $else_b:block) => {
         {
             let __t = $then_b;
             let __f = $else_b;
-            @vesper-vault/secret::ct_select($mask, __t, __f)
+            @vesper-std/core::secret::ct_select($mask, __t, __f)
         }
     }
 }
 
-// 2. Coalesced single-read, single-write MMIO bitfield update (rejects `W1C` registers):
-pub sugar modify_reg : stmt {
-    rule (modify_reg inout $reg:place { $( . $field:ident = $val:expr ),* } ;) => {
+// 2. Coalesced single-read, single-write MMIO bitfield update (`@vesper-std/core::silicon`):
+pub sugar modify_reg: stmt {
+    rule (modify_reg inout $reg:place { $( . $field:ident = $val:expr ),+ $(,)? };) => {
         {
-            let mut __word = @vesper-hw/mmio::RmwReg::read(in $reg);
-            $( __word = __word.$field($val); )*
-            @vesper-hw/mmio::RmwReg::write(inout $reg, __word);
+            let mut __word = ($reg).read_for_update();
+            $( __word = __word.$field($val); )+
+            ($reg).write(__word);
         }
     }
 }
@@ -2344,33 +2347,30 @@ modify_reg inout spi1.ctrl1 { .baud_div = 4, .master = 1, .spe = 1 };
 ```
 ]
 
-==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`std/verify`) and `zset{...}` (`std/flux`)
+==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`@vesper-std/verify`) and `zset{...}` (`@vesper/flux`)
 
-Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Bitwuzla verification conditions and Lean 4 `termination_by` proofs. The decorated loop shown here is a proposed extension of the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
+Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Bitwuzla verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
 
 #_compact-listing[
 ```vesper
-// Checked loop invariant and strict well-founded variant (evaluated on continue edges too):
+// Checked loop invariant and strict well-founded variant (`@vesper-std/verify`):
 @lean_notation
-pub sugar while_verified : expr {
-    rule (while $cond:expr invariant $inv:expr decreases $v:expr $body:scope) => {
+pub sugar while_verified: expr {
+    rule (while $cond:expr invariant $inv:expr decreases $v:expr $body:block) => {
         {
-            let ghost _ = @std/verify::assert_ghost($inv);
+            let ghost _ = @vesper-std/verify::ghost_require($inv);
             loop {
                 if !($cond) { break; }
-                let ghost __v0: usize = $v;
-                let __step = $body;
-                if __step.continues_loop() {
-                    let ghost _ = @std/verify::assert_ghost($inv);
-                    let ghost _ = @std/verify::assert_lt_ghost($v, __v0);
-                }
-                __step.resume()
+                let ghost __v0 = $v;
+                $body;
+                let ghost _ = @vesper-std/verify::ghost_require($inv);
+                let ghost _ = @vesper-std/verify::ghost_decreases(__v0, $v);
             }
         }
     }
 }
 
-// Usage: no runtime overhead once ghosts erase; termination is checked in Bitwuzla and `Funs.lean`:
+// Usage: no runtime overhead once ghosts erase; termination is checked in Bitwuzla and Lean:
 while lo < hi
     invariant lo <= hi && hi <= table.len()
     decreases hi - lo
@@ -2384,90 +2384,104 @@ while lo < hi
 === 7.8 Readability Sugar Catalog
 <ch-6-read-sugar>
 
-The sugars in this section target the places where Vesper code is noisiest: resource scopes, formatting, literal data, pipelines, waiting, retries, folds, typestate changes, tests, and proof steps. Each one fits a slot defined by the disambiguation rules in #link(<ch-2-2>)[Section 2.2], and each declares the effects it introduces. Like #link(<ch-6-std-sugar>)[Sections 7.6] and #link(<ch-6-domain-sugar>)[7.7], this catalog is a design proposal. Infix word operators such as `r matches Ok(v)` are deliberately absent: the no-word-operators rule keeps parsing independent of imports, so variant tests use `guard let` or `match`.
+The sugars in this section target the places where Vesper code is noisiest: resource scopes, formatting, literal data, pipelines, waiting, retries, folds, typestate changes, tests, and proof steps. Each rule ships across `@vesper-std/{core,sugar,bytes,fmt,sync,verify}`, fits a slot defined by the disambiguation rules in #link(<ch-2-2>)[Section 2.2], and declares the effects it introduces. Infix word operators such as `r matches Ok(v)` are deliberately absent: the no-word-operators rule keeps parsing independent of imports, so variant tests use `guard let` or `match`.
 
 `@vesper-std/core::iter` defines the `count{ { pred } | p in src }` and `collect{ { proj }: T | p in src if { guard } }` tags. The optional guard runs before the projection. Each tag evaluates its source once and uses the ordinary `for` rules for binding `p`. Write `in inout src` to step a mutable stream place or `in sink src` to transfer ownership of a stream place to the comprehension. `count` uses a checked `u64` increment per match. `collect` returns a `ChunkSeq[T]` in iteration order.
 
 #figure(
   table(
-    columns: (19%, 30%, 18%, 33%),
+    columns: (23%, 27%, 18%, 32%),
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Slot*], [*What It Replaces*]),
-    [`std/control::holding`], [`holding f = File::open(p)? { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Generalizes the `@ lifo` guard form of #link(<ch-6-std-sugar>)[Section 7.6] to any `Release` value, released on every exit path.],
-    [`std/fmt::fmt`, `std/beacon::log`], [`fmt"lsn={lsn} len={n:x}"`, `log"replayed {count} pages"`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` also checks `@pii` fields through `Telemetrable`.],
-    [`std/lit::hex`, `bytes`, `dur`, `ip`, `re`], [`hex"dead beef"`, `bytes"4KiB"`, `dur"5ms"`, `ip"10.0.0.1"`, `re"[a-z]+"`], [`TaggedDelimExpr`], [Byte-array test vectors, magic size constants, and runtime parsing of configuration literals; each is validated during expansion and becomes a constant.],
-    [`std/control::|>` placeholder], [`frame |> parse(_, in cfg) |?> validate(_)`], [`PipeExpr`], [Temporary bindings when the piped value is not the first argument.],
-    [`std/pulse::race`], [`race { r = recv(in ch) => ..., timeout 5.ms() => ... }`], [`ClauseSugarExpr` (`emits eff [Scope, Clock]`)], [Manual `Pulse::race` closures; cancellation of the losing arms stays visible at the call site.],
-    [`std/pulse::retry`], [`retry 3 backoff 10.ms() { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Counter loops with sleeps and error bookkeeping.],
-    [`std/iter::sum`, `max`, `any`, `all`], [`sum{ x * w | (x, w) in zip(a, b) }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation.],
-    [`std/vector::lanes`], [`lanes v in xs { ... }`], [`ClauseSugarExpr`], [`VVec` strip-mining with a separate remainder loop.],
-    [`std/control::update`], [`update cfg { port = 80, tls = true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
-    [`std/typestate::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Hand-threaded typestate rebinding in Prism and Warp connection machines.],
-    [`std/verify::assert`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Unnamed assertions; the named lemma is passed to the solver and mirrors to Lean `by exact`.],
-    [`std/test::test`, `prop`], [`test "wal replay" { ... }`, `prop "roundtrip" for x: Frame { ... }`], [`ItemSugar`], [Test registration boilerplate; `prop` hooks into Crucible (#link(<ch-21>)[Chapter 22]) and Codex doctests (#link(<ch-19>)[Chapter 20]).],
+    [`@vesper-std/core::holding::holding`, `@vesper-std/sync::holding_lock`], [`holding f = File::open(p)? { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Generalizes the `@ lifo` guard form of #link(<ch-6-std-sugar>)[Section 7.6] to any `Release` value or `RawMutex`, released on every exit path.],
+    [`@vesper-std/fmt::fmt`, `@vesper-std/sugar::log`], [`fmt{ new; "lsn="; lsn }`, `log{ count }`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` checks `@pii` redaction through `Telemetrable` under `eff [Trace]`.],
+    [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex{ 0xde, 0xad }`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip{ 10, 0, 0, 1 }`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 octets, and bounded linear-time NFA matchers.],
+    [`@vesper-std/sugar::{pipe, pipe_try}`], [`frame |> parse(in cfg) |?> validate()`], [`PipeExpr` (`@lean_notation`)], [Nested call chains across pure (`|>`) and fallible (`|?>`) stages.],
+    [`@vesper-std/core::pulse::race`], [`race{ timeout 5.ms() => fb, primary => work() }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Inline `Clock` deadline racing with local `Cancel` handling and explicit timeout fallback.],
+    [`@vesper-std/core::retry::retry`], [`retry 3 backoff dur{ "10ms" } { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Counted `Result` retry loops with `Clock::sleep` backoff between failed attempts.],
+    [`@vesper-std/core::iter::{sum, max, any, all}`], [`sum{ { x * w } | (x, w) in src }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation.],
+    [`@vesper-std/sugar::lanes`], [`lanes v in xs { ... }`], [`TailSugarStmt`], [`Vec4` strip-mining across 4-element slices without manual chunk index arithmetic.],
+    [`@vesper-std/core::config::update`], [`update cfg { port: 80, tls: true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
+    [`@vesper-std/core::transition::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Checked typestate transition assertion and state update on an `inout` place.],
+    [`@vesper-std/verify::assert_because`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Assertions paired with an explicit proof witness, mirrored to Lean `Notations.lean`.],
+    [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip(x: Frame) { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `pub fn` harnesses.],
   ),
   kind: table,
 )
 
 #_compact-listing[
 ```vesper
-// 1. Exit-aware resource scope over any `Release` value (`$body:scope`, Section 7.5):
-pub sugar holding : expr {
+// 1. Exit-aware resource scope over any `Release` value (`@vesper-std/core::holding`):
+pub sugar holding: expr {
     rule (holding $r:ident = $acquire:expr $body:scope) => {
         {
             let $r = $acquire;
             let __exit = $body;
-            @std/control::Release::release(sink $r);
+            $r.release();
             __exit.resume()
         }
     }
 }
 
-// 2. Bounded retry with backoff; the attempt count and delay stay at the call site:
-pub sugar retry : expr emits eff [Clock] {
-    rule (retry $n:expr backoff $delay:expr $body:block) => {
-        @std/pulse::retry_with_backoff($n, $delay, || $body)
+// 2. Bounded retry with backoff (`@vesper-std/core::retry`):
+pub sugar retry: expr emits eff [Clock] {
+    rule (retry $attempts:expr backoff $delay:expr $body:block) => {
+        {
+            let __max: u64 = $attempts;
+            let __wait: u64 = $delay;
+            let mut __k: u64 = 1;
+            loop {
+                match $body {
+                    Result::Ok(__v) => break Result::Ok(__v),
+                    Result::Err(__e) => {
+                        if __k >= __max { break Result::Err(__e); }
+                        perform @vesper-std/core::pulse::Clock.sleep(__wait);
+                        __k = wrapping_add(__k, 1);
+                    }
+                }
+            }
+        }
     }
 }
 
-// 3. A fold comprehension as a tagged literal (the tag touches its brace):
-pub sugar sum : tag {
-    rule (sum{ $e:expr | $p:pat in $src:expr }) => {
+// 3. A fold comprehension as a tagged literal (`@vesper-std/core::iter`):
+pub sugar sum: tag {
+    rule (sum{ $term:block | $p:pat in $src:expr }) => {
         {
-            let mut __acc = 0;
-            for $p in $src { __acc += $e; }
+            let mut __acc: u64 = 0;
+            for $p in $src { __acc = __acc + $term; }
             __acc
         }
     }
 }
 
 // Usage:
-fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Fail[IoErr]] {
+fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Trace, Fail[IoErr]] {
     holding f = File::open(in path)? {
-        let hdr = f.read_header()? |?> validate(_, in cfg);
+        let hdr = f.read_header()? |?> validate(in cfg);
         assert hdr.len <= cfg.max_segment because lemma_segment_bounded(in hdr);
-        let pages = retry 3 backoff dur"10ms" { f.read_pages(in hdr) };
-        log"replayed {pages.len()} pages from {path}";
-        sum{ p.checksum | p in pages }
+        let pages = retry 3 backoff dur{ "10ms" } { f.read_pages(in hdr) }?;
+        log{ pages.len() };
+        sum{ { p.checksum } | p in pages }
     }
 }
 
-test "replay rejects truncated segments" {
-    let bytes = hex"5653 5031 0000 00ff";
+test replay_rejects_truncated_segments {
+    let bytes = hex{ 0x56, 0x53, 0x50, 0x31, 0x00, 0x00, 0x00, 0xff };
     assert replay_bytes(in bytes).is_err() because lemma_truncation_detected(in bytes);
 }
 ```
 ]
 
-The usage above shows how the rules keep these forms apart: `log"..."`, `hex"..."`, `dur"..."`, and `sum{` are tags because they touch their delimiters; `holding f = ... {` and `retry 3 backoff ... {` are clause forms whose headers end at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test "..." {` is an item because a `LowerIdent` cannot begin a core item.
+The usage above shows how the rules keep these forms apart: `log{...}`, `hex{...}`, `dur{...}`, and `sum{...}` are tags because they touch their opening braces; `holding f = ... {` and `retry 3 backoff ... {` are clause forms whose headers end at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
 
 
-=== 7.9 Trait Solver, Enforester, and Hygiene Engine (`@vesper/pact`, `packages/vesper-forge`, and `packages/vesper-sugar`)
+=== 7.9 Trait Solver, Enforester, and Hygiene Engine (`@vesper/pact`, `packages/vesper-forge-engine`, and `packages/vesper-sugar`)
 <ch-6-5>
 
-The trait solver `@vesper/pact` (`packages/vesper-pact`) runs its tabled goal evaluation, Covered-First Orphan Rule check, and `ModelBrand` discrimination in Vesper. The skeletal enforester, scope-set hygiene engine, `[T-MacroConfinement]` verifier, and `[WF-SugarPass]` checker are in `packages/vesper-forge` and `packages/vesper-sugar`, while the Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`) invokes Wasmtime's C API directly through `.vsys` bindings.
+The trait solver `@vesper/pact` (`packages/vesper-pact`) runs its tabled goal evaluation, Covered-First Orphan Rule check, and `ModelBrand` discrimination in Vesper. The skeletal enforester, scope-set hygiene engine, `[T-MacroConfinement]` verifier, `[WF-SugarPass]` checker, and `vesper forge wasm` component-expansion pipeline live in `packages/vesper-forge-engine`, `packages/vesper-cli-engine-commands`, and `packages/vesper-sugar`, while the Wasm macro host (`vesper-forge-runner` and `vesper-loom-sandbox`) invokes Wasmtime's C API directly through `.vsys` bindings and Vesper-ported ABI kernels.
 
-Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-check-pact`) canonicalizes type and effect variables into de Bruijn slots for SLG tabled goal resolution, enforces the Covered-First Orphan Rule on canonical `impl` declarations, and stamps lexical `ModelBrand` identities onto ordered and hashed collections. In parallel, `packages/vesper-sugar` and `packages/vesper-forge` check `[WF-SugarPass]` pass-mode floors before expansion, track Flatt/Lean 4 `ScopeSet` mark subsets for two-way identifier hygiene, and audit every newly introduced `DefId` against `macro_emits_effects` and the caller's `capability_ceiling` (`[T-MacroConfinement]`).
+Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-check-pact`) canonicalizes type and effect variables into de Bruijn slots for SLG tabled goal resolution, enforces the Covered-First Orphan Rule on canonical `impl` declarations, and stamps lexical `ModelBrand` identities onto ordered and hashed collections. In parallel, `packages/vesper-sugar` and `packages/vesper-forge-engine` check `[WF-SugarPass]` pass-mode floors before expansion, track Flatt/Lean 4 `ScopeSet` mark subsets for two-way identifier hygiene, emit companion Lean 4 `Notations.lean` rules for `@lean_notation` sugars, and audit every newly introduced `DefId` against `macro_emits_effects` and the caller's `capability_ceiling` (`[T-MacroConfinement]`).
 
 = Part II. Compiler Architecture, Verification, Bootstrap, and Governance
 <part-2>
@@ -2503,7 +2517,7 @@ Vesper's compiler and supporting tools share a self-hosted package workspace. Th
 Compilation lowers `.ves` modules through five deterministic stages targeting native code and pure Lean 4 verification models from the same checked IR:
 
 + *Stage 1: Resilient Lexing and Lossless `PhraseSkeleton` CST (`packages/vesper-front`, `packages/vesper-ast`).* A zero-copy Vesper lexer feeds an import-free LL(2) recursive-descent parser that constructs a lossless Concrete Syntax Tree, including open `PhraseSkeleton` clause, operator, and tagged-literal nodes (#link(<ch-2-1>)[Section 2.1]). Editor diagnostics and incremental rebuilds cache results in Vesper memo tables.
-+ *Stage 2: Skeletal Enforestation and Bidirectional Modal Elaboration (`packages/vesper-sugar`, `packages/vesper-check-*`, `@vesper/pact`, `vesper-forge`).* Stratified `sugar` rules enforest under `[WF-SugarPass]` (#link(<ch-6-sugar>)[Section 7.5]), hygienic `macro` definitions expand, and fuel-metered `wasm32-wasip2` `#[wasm_macro]` components run under `[T-MacroConfinement]`. Surface syntax lowers into $lambda_(upright("Vesper"))$ HIR while the modular checker packages (`vesper-check-core-typing`, `vesper-check-effects`, `vesper-check-regions-seqs`, `vesper-check-fip`, `vesper-check-tensor-types`, `vesper-check-layout`, `vesper-check-names-packages`, `vesper-check-pact`, `vesper-check-dyn`, and `vesper-check-loops-atomics`) resolve tabled trait and model goals, run bidirectional inference with mode crossing (`[T-Cross]`), and unify lexical effect rows.
++ *Stage 2: Skeletal Enforestation and Bidirectional Modal Elaboration (`packages/vesper-sugar`, `packages/vesper-check-*`, `@vesper/pact`, `packages/vesper-forge-engine`).* Stratified `sugar` rules enforest under `[WF-SugarPass]` (#link(<ch-6-sugar>)[Section 7.5]), hygienic `macro` definitions expand, and fuel-metered `wasm32-wasip2` `#[wasm_macro]` components run under `[T-MacroConfinement]`. Surface syntax lowers into $lambda_(upright("Vesper"))$ HIR while the modular checker packages (`vesper-check-core-typing`, `vesper-check-effects`, `vesper-check-regions-seqs`, `vesper-check-fip`, `vesper-check-tensor-types`, `vesper-check-layout`, `vesper-check-names-packages`, `vesper-check-pact`, `vesper-check-dyn`, and `vesper-check-loops-atomics`) resolve tabled trait and model goals, run bidirectional inference with mode crossing (`[T-Cross]`), and unify lexical effect rows.
 + *Stage 3: Place Capability Graph, LIFO, and Refinement VC Solver (`packages/vesper-place-ir`, `packages/vesper-check-*`, `packages/vesper-verify-source`).* Checked HIR runs bounded AST integer simplifications (`packages/vesper-optimize`, 18 algebraic rules) and lowers into basic-block `PlaceIr`. A Place Capability Graph solver checks field trees and slice intervals, while the bounded interval engine and `QF_UFBV` bit-vector / Coma proof solvers discharge two invariants:
   - Alias-XOR-mutability: no active `inout` or `out` projection overlaps a sibling `in`, `inout`, `out`, or `sink` projection (`[T-CallProj]`, `[T-CallSliceProj]`, `E0301`).
   - Linear, `out`, and LIFO exhaustion: every `linear` binding is consumed once across all normal and `Fail` unwind edges (`[T-Let]`, `[T-Match]`, `E0302`/`E0402`), every `out` destination is initialized before an `Ok` return, and every `lifo` guard releases in strict stack order (`E0315`).
@@ -3967,7 +3981,7 @@ Under adversarial heap preconditioning, general-purpose allocators suffer up to 
 
 === 13.1 Core Memory, Region, and Cache-Layout Guarantees
 <ch-12-1>
-In the target capability model, explicit heap allocation requires `eff [Alloc]` or `eff [r: Region]` (`E0795`/`E0796` reject escaping region brands or capacity violations), so freestanding and `@realtime` modules can forbid heap growth statically (in the Stage 2 core, the constructors of the built-in `ChunkSeq`, `TiledSeq`, and `Box` allocate ambiently rather than under `Alloc`; see Section 13.5).
+Global heap allocation requires `eff [Alloc]`. A region capability `eff [r: Region]` authorizes storage in `r` only. A missing heap capability is `E0401`, including in freestanding and `@realtime` code. Section 13.5 specifies which operations require it.
 
 Region handles (`RegionBox[r, T]`) attach to lexical capability names in `Σ`. This avoids both allocator type parameters on containers and `'arena` lifetime annotations on structs, while preserving `linear` and `affine` destructor rules. Region checkpoints return `linear + lifo struct Watermark[r]` tokens so nested rewinds obey strict stack discipline (`E0315`). For cyclic structures, `SlotArena[r, V]` and `RegionRef[r, T]` provide zero-RC graph references mediated by `inout r`.
 
@@ -4169,7 +4183,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
 - *`FlatTable[K, V]` (Safe SIMD SwissTable):* Probes 16-byte `h2` control groups in 1–2 instructions via `Isa[Baseline128]` without `unsafe`, and exposes `get_disjoint_mut` for multi-key `inout` projection.
 - *`CacheBTree[K, V, B = 16]` (SIMD-Searched Cache-Line B+Tree):* Runs branchless SIMD rank search over 16-key cache-aligned nodes using `u32` slab-relative indices (50% smaller node pointers, `memcpy`-relocatable without `Pin`).
 - *`ChunkSeq[T]` (Transient Radix-Balanced Sequence):* Mutates 32-way cache-line chunks in place in `O(1)` when uniquely owned and freezes in `O(1)` for zero-copy sharing across `Pulse::scope` fibers.
-  - *Current core (built in):* `ChunkSeq[T]` is today one growable buffer behind a one-word handle (`new`, `with_capacity`, `push`, `pop`, `len`, `get`, `set`, `try_get`, `try_set`, `clear`, `truncate`, `reserve`, `extend` (also spelled `extend_from_slice`), `as_slice`, `as_slice_mut`, and the block operations below) whose capacity doubles. `s.reserve(n)` makes room for at least `n` more elements and is a capacity hint only: it changes no element or length, raises nothing, and, like any growth, exits an executable with status 71 only when the allocation cannot be satisfied. Radix-balanced chunking and `O(1)` freeze are library work over it. Its mode is the element mode joined with `affine`, so a `ChunkSeq` of `linear` elements is consumed by `ChunkSeq::finish`, which raises `IndexOutOfBounds` unless the sequence was drained. `get`, `set`, `s[i]` and `finish` raise `Fail[RuntimeError]` `IndexOutOfBounds`; `try_get` and `try_set` are total, which code holding an `inout` loan uses because no abortable effect may cross a live `inout` loan. Allocation is ambient, as for `TiledSeq` and `Box`; charging it to `Alloc` is deferred. Native code frees a sequence or string that its function owns (a `let` binding or by-value parameter that was not moved out) when the binding is bound or assigned again and on every exit of the function, including `return` from a handled block and a `Fail` exit; `ChunkSeq::finish` frees the drained sequence. Elements are not yet freed with their sequence.
+  - *Current core (built in):* `ChunkSeq[T]` is today one growable buffer behind a one-word handle (`new`, `with_capacity`, `push`, `pop`, `len`, `get`, `set`, `try_get`, `try_set`, `clear`, `truncate`, `reserve`, `extend` (also spelled `extend_from_slice`), `as_slice`, `as_slice_mut`, and the block operations below) whose capacity doubles. `s.reserve(n)` makes room for at least `n` more elements and is a capacity hint only: it changes no element or length, raises nothing, and, like any growth, exits an executable with status 71 only when the allocation cannot be satisfied. Radix-balanced chunking and `O(1)` freeze are library work over it. Its mode is the element mode joined with `affine`, so a `ChunkSeq` of `linear` elements is consumed by `ChunkSeq::finish`, which raises `IndexOutOfBounds` unless the sequence was drained. `get`, `set`, `s[i]` and `finish` raise `Fail[RuntimeError]` `IndexOutOfBounds`; `try_get` and `try_set` are total, which code holding an `inout` loan uses because no abortable effect may cross a live `inout` loan. `ChunkSeq::new()` is pure. `with_capacity`, `push`, `reserve`, `resize` and the `extend` family require `Alloc` even if the current capacity suffices. The same rule applies to `Box::new`, `Atomic::new`, and operations that can grow a `String` or `TiledSeq`. Native code frees a sequence or string that its function owns (a `let` binding or by-value parameter that was not moved out) when the binding is bound or assigned again and on every exit of the function, including `return` from a handled block and a `Fail` exit; `ChunkSeq::finish` frees the drained sequence. Before releasing or overwriting an owned buffer, drop each live affine element once in reverse index order, starting at `len - 1` for a nonempty sequence and ending at zero. Empty or drained buffers have no live elements.
   - *`Slice[T]`:* A borrowed view `s[a..b]` (or `s.as_slice()`) of a `ChunkSeq` or another slice, with `len`, `s[i]`, `get`, `set`, `try_get` and `try_set`. Slices are second class: a `Slice` appears only as the whole type of an `in` or `inout` parameter (`E1520`), and a view is written only as such an argument, as the receiver of a reading `Slice` method (`b[a..c].find_byte(x)`), or as the initializer of a bound view (`E1521`). Two `inout` views of one sequence in one call must be disjoint by construction: the upper bound of one is syntactically the lower bound of the other, or known facts order them (`E0301`). An interval outside its sequence is a run-time fault, not `Fail`: executables exit with status 71. At a direct call to a source function, standalone Stage 2 accepts a local `ChunkSeq[T]` place as a shared `in Slice[T]` argument. The conversion preserves the element type and borrows the whole sequence. An exclusive argument for the same place or an enclosing place conflicts with that loan, while separate fields can be passed together.
   - *Block and fixed-width operations:* A sequence or slice `s` of a copy element type also has `s.copy_from(at, in src)`, which copies every element of the slice `src` to `s[at..at + src.len()]`, and `s.fill(v)`, which sets every element to `v`. A `ChunkSeq[u8]` or `Slice[u8]` has `s.read_u16_le(at)`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le` and `read_u64_be`, which read the integer stored in the `2`, `4` or `8` bytes at `at` in little- or big-endian order, and the matching `s.write_u16_le(at, v)` through `write_u64_be`. Each checks its whole interval once and raises `Fail[RuntimeError]` `IndexOutOfBounds` before writing anything when the interval does not fit, so a short buffer is never partly written. `try_copy_from`, `try_read_*` and `try_write_*` are their total forms: a read returns an `Option`, and a copy or write returns `false` and writes nothing. `src` cannot be a view of `s`'s own sequence (`E0301`), so a copy never overlaps its source; a view of the other half of one sequence passed beside it, as in `f(inout s[0..k], in s[k..n])`, may be copied from. Receiver and source places are compared by field path, as call arguments are (`[T-CallProj]`), so a sequence in another field of the same value may be the source (`q.a.extend(in q.b[0..k])`). To move elements within one sequence, `s.copy_within(lo, hi, at)` copies `s[lo..hi]` to `s[at..at + (hi - lo)]` like `memmove`, so the two intervals may overlap; it checks `lo <= hi <= s.len()` and that the destination fits once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_copy_within` is its total form (`false`, nothing written). Like `copy_from`, it needs a copy element type (`E1522`).
   - *Bulk sequence operations:* A sequence or slice `s` of a copy element type also has `s.fill(lo, hi, v)`, which sets every element of `s[lo..hi]` to `v` without requiring a slice view as receiver; it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_fill` is its total form (`false`, nothing written). A `ChunkSeq[T]` `s` of a copy `T` has `s.resize(n, v)`, which shortens `s` to `n` elements or appends copies of `v` until it holds `n`, with one growth; it is total. `s.extend_from_within(lo, hi)` appends a copy of `s[lo..hi]`, reading through the grown buffer, so a sequence can repeat its own elements (which `extend` refuses with `E0301`); it checks `lo <= hi <= s.len()` once and raises `IndexOutOfBounds` before appending anything otherwise, and `try_extend_from_within` is its total form. `s.extend_reversed(in src)` appends the elements of the slice `src` last first, with one growth; it is total, and like `extend` its source may not be a view of `s`'s own sequence (`E0301`). These need a copy element type (`E1522`), and `resize`, `extend_from_within` and `extend_reversed` exist only on `ChunkSeq` (`E1525` on a `Slice`). Lean extraction refuses them for now.
@@ -4181,7 +4195,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
 - *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
 - *Standard library packages (implemented in Vesper, `packages/vesper-std/`):* `@vesper-std/core` (`min`, `max`, `clamp`, `swap`, ordering helpers; modules `option` and `result` with the usual combinators), `@vesper-std/collections` (modules `btree`, `btree_cursor`, `btree_edit`, `flat_table`, `sets`, `radix_seq`), `@vesper-std/fmt` (integer formatting into `ChunkSeq[u8]`, integer parsing with `ParseIntError`, FNV-1a 64), `@vesper-std/bytes` (little- and big-endian integer reads, appends and in-place writes over `Slice[u8]`/`ChunkSeq[u8]`; module `ct` with `all_zero` and `ct_eq`, a comparison whose time depends only on the lengths) and `@vesper-std/sort` (module `unstable`: the in-place introsort `sort` and `is_sorted`, allocation free; `stable`: the merge sort `stable_sort`, which allocates one scratch sequence; `keyed`: `sort_by_key(in keys, inout order)`, which orders a `Slice[u32]` of indices by a parallel key slice with ties broken by index, and `sort_pairs`, a stable sort of two parallel slices by the first; `floats`: `sort_f64`, `stable_sort_f64` and `is_sorted_f64` under the IEEE 754 total order through the named model `TotalOrderF64`, and `sort_f32_bits` over `f32` bit patterns). Every sort takes an `inout Slice[T]` of a copy `T: Ord` and is total and `O(n log n)`. `@vesper-std/core` also has module `saturating`: `saturating_add_k`, `saturating_sub_k` and `saturating_mul_k` for `k` in `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Each declares `capability_ceiling = ["Fail", "Alloc"]` and is pure Vesper over `ChunkSeq`. Current revision: `CacheBTree[K, V]` is a B+tree with 16 keys per node in flat `u64`-indexed arenas (SIMD rank search and the `B` parameter are future work), and removal leaves underfull or empty leaves in place rather than merging them; `FlatTable[K, V]` stores entries densely in insertion order (removal moves the last entry into the hole) behind a linear-probing index keyed by the builtin `Hash`, so no public result depends on hash values; keys are copy, while values need not be: `insert` moves the value in and returns the one it replaced, `remove` moves the value out, `position(k)` names the value's slot in the dense `vals` sequence (the absent position `u64::MAX` for a missing key), and a non-copy value is read in place through an element view of `vals` (`match t.vals.try_get(t.position(k))`), while `get`, `entry` and the other copying reads need a copy value type; `OrderedSet[K]` and `FlatSet[K]` wrap them; `RadixSeq[T]` is the 32-way radix sequence with `O(1)` `freeze` snapshots (`SeqSnapshot`), `thaw`, and path-copying edits, whose nodes are reclaimed only with the sequence. The Strata conformance traces regenerate byte for byte from these implementations.
 - *Standard I/O packages (`@vesper-std/fs`, `@vesper-std/process`, `@vesper-std/env`):* the operating-system edge a compiler driver needs, written in Vesper over one `.vsys` library each (`StdFs`, `StdProcess`, `StdEnv`, #link(<ch-15-3>)[Section 16.3]) that imports the operating system's own C API: the C library on Linux and macOS, `kernel32` on Windows, and WASI 0.2 on `wasm32-wasip2`. _Effects:_ every operation performs the Bridge capability of its library, `Ffi[StdFs]`, `Ffi[StdProcess]` or `Ffi[StdEnv]`. There is no separate `Fs` or `Process` effect because a `.vsys` capability already names one library and Loom confines it, so a package that touches files declares `"Ffi[StdFs]"` in its `capability_ceiling` and pure code cannot reach them. A failure raises `Fail[IoError]`, a copy struct of a stable `kind` code (`not_found`, `permission_denied`, `already_exists`, `not_a_directory`, `is_a_directory`, `directory_not_empty`, `invalid_input`, `interrupted`, `unexpected_eof`, `write_zero`, `unsupported`, `out_of_memory`, `other`) and the raw OS error. `@vesper-std/fs` reads and writes whole files (`read` to a `ChunkSeq[u8]`, `read_string`, `write`, `append`, `create_new`), replaces a file atomically (`replace`: a temporary file in the same directory, flushed, renamed over the target, then the directory flushed), creates and removes directories, renames, and reports `metadata` (size, modification time, kind); module `walk` lists a directory (`list_dir`) or a whole tree (`walk`) as `Entries`, one byte arena of `/`-separated relative paths sorted by their bytes, so the order is identical on every platform. Open files and directory listings are `linear extern type` handles that never leave the package. `@vesper-std/process` builds a command (program, arguments, environment, directory, standard streams), spawns it, waits, captures stdout and stderr, and `exit`s; the command and the child are linear handles, a child released without a wait is killed and reaped, and functions that take a live handle return a `Result` instead of raising, since a linear handle may not stay live across an unhandled `Fail`. `@vesper-std/env` reads arguments, variables and the current directory. Paths, arguments and names cross the boundary as byte slices, never NUL-terminated strings: any bytes but NUL on Unix, UTF-8 on Windows. Text results use a copy-out protocol (the host returns the length and copies only into a large enough buffer).
-- *CPU instructions (`@vesper-std/cpu`):* instructions Cranelift has no instruction for, over the `.vsys` library `StdCpu` (`cpu.vsys`). `x86_cpuid(leaf, subleaf)` (the four registers, with `x86_has_rdrand`), `x86_rdtsc` (`lfence; rdtsc`), `x86_rdpmc(index)` (`lfence; rdpmc; lfence`), `x86_rdrand64`, the protection-key register `x86_rdpkru`/`x86_wrpkru(value)` (with `x86_has_pku`, CPUID `OSPKE`) and the fences `x86_lfence`, `x86_mfence` and `x86_sfence` on `x86_64`; `aarch64_cntvct` (`isb; mrs cntvct_el0`), `aarch64_pmccntr`, `aarch64_pmevcntr(index)` (through `PMSELR_EL0`), `aarch64_rndr`, the permission-overlay register `aarch64_rdpor`/`aarch64_wrpor(value)` (`POR_EL0`, FEAT_S1POE; the write ends with `isb`) and the barriers `aarch64_isb`, `aarch64_dmb_ish` and `aarch64_dsb_sy` on `AArch64`. The random reads return `None` when the generator had no word ready. _Effects:_ every operation performs `Ffi[StdCpu]`, so only a package whose `capability_ceiling` lists it reaches the CPU. No library provides the symbols: the native backend defines each `vstd_cpu_*` function it calls as a local leaf function of machine code for the object's target (System V convention on every `x86_64` system), so the JIT, objects and executables link nothing for it. A function of the other architecture is a compile error, and the evaluator refuses them. The performance-counter, protection-key and permission-overlay accesses trap unless hardware and the operating system enable user-space access (`CR4.PCE` for `RDPMC`, `PMUSERENR_EL0` on `AArch64`, `x86_has_pku` for `PKRU`, and OS `FEAT_S1POE` / `HWCAP2_POE` for `POR_EL0`); callers check that first.
+- *CPU instructions (`@vesper-std/cpu`):* instructions Cranelift has no instruction for, over the `.vsys` library `StdCpu` (`cpu.vsys`). `x86_cpuid(leaf, subleaf)` (the four registers, with `x86_has_rdrand`), `x86_rdtsc` (`lfence; rdtsc`), `x86_rdpmc(index)` (`lfence; rdpmc; lfence`), `x86_rdrand64`, the protection-key register `x86_rdpkru`/`x86_wrpkru(value)` (with `x86_has_pku`, CPUID `OSPKE`) and the fences `x86_lfence`, `x86_mfence` and `x86_sfence` on `x86_64`; `aarch64_cntvct` (`isb; mrs cntvct_el0`), `aarch64_pmccntr`, `aarch64_pmevcntr(index)` (reads `pmevcntr<index>_el0` directly for `0 <= index < 31` via a jump table, returning `0` when `index >= 31`), `aarch64_rndr`, the permission-overlay register `aarch64_rdpor`/`aarch64_wrpor(value)` (`POR_EL0`, FEAT_S1POE; the write ends with `isb`) and the barriers `aarch64_isb`, `aarch64_dmb_ish` and `aarch64_dsb_sy` on `AArch64`. The random reads return `None` when the generator had no word ready. _Effects:_ every operation performs `Ffi[StdCpu]`, so only a package whose `capability_ceiling` lists it reaches the CPU. No library provides the symbols: the native backend defines each `vstd_cpu_*` function it calls as a local leaf function of machine code for the object's target (System V convention on every `x86_64` system), so the JIT, objects and executables link nothing for it. A function of the other architecture is a compile error, and the evaluator refuses them. The performance-counter, protection-key and permission-overlay accesses trap unless hardware and the operating system enable user-space access (`CR4.PCE` for `RDPMC`, `PMUSERENR_EL0` on `AArch64`, `x86_has_pku` for `PKRU`, and OS `FEAT_S1POE` / `HWCAP2_POE` for `POR_EL0`); callers check that first.
 - *Compiler data packages (`packages/vesper-std/`):* `@vesper-std/arena` has the typed index `Idx[T]` (a copy `u32` position with `Eq`, `Ord` and `Hash`) and `Arena[T]` (`alloc`, `get` as an `Option`, `get_or`, `set` returning `false` for an index the arena never handed out, `contains`, `next_idx`, `at`, `truncate`, `clear`), with `idx_none()` (`u32::MAX`), which no access accepts and `alloc` returns once `2^32 - 1` values exist, and the dense side table `IdxMap[K, V]` (`get` reads the default given at creation where unset, `set` grows it). `Arena[T]` and `IdxMap[K, V]` may hold values that are not copy: `alloc` and `IdxMap::put` move a value in (`put` at an existing index or the next one, returning the value it displaced, or the value itself when it would leave a gap), `idx_map_owning(dflt)` creates such a table, and values are read in place through element views of `items` and `vals`; `get`, `get_or`, `set` and `at` need a copy value type. `@vesper-std/graph` is a directed graph over `u32` node ids, built by `GraphBuilder` (`add_node`, `add_edge`, which keeps parallel edges and self-loops and refuses non-nodes, `build`) and frozen into successor and predecessor lists in edge insertion order; module `scc` (Tarjan, iterative, components numbered in completion order, which is a reverse topological order of the condensation), `topo` (Kahn's order, sources first-in first-out from the lowest id, with one cycle reported as a node path when the graph is cyclic), `dom` (Cooper-Harvey-Kennedy immediate dominators from a root; the root is its own `idom`, an unreached node has `none()`) and `reach` (`reachable_from`, `reachable_from_all`, `reaches`, `postorder`, `reverse_postorder`). Every algorithm visits nodes in id order and edges in list order, so every result is a function of the edges and their order. `@vesper-std/intern` maps strings to dense `Symbol` ids in first-insertion order (`intern`, `lookup`, `symbol_len`, `symbol_eq`, `resolve_into`, which appends the text to a `String`, and `span` into one shared text buffer), both directions in expected `O(1)`. `@vesper-std/hash` has module `blake3` (BLAKE3 hash, keyed hash and key derivation, one-shot and incremental through `Blake3` with extendable output, as the copy `Digest` of four little-endian words) and module `fast` (`fnv1a64`, `fnv1a32`, `xxh64` and the finalizers `mix64` and `hash_pair`), all portable Vesper. `@vesper-std/hash-sys` computes the same BLAKE3 values by linking the official BLAKE3 C implementation directly through its `.vsys` library `Blake3` (a `linear extern type Hasher` with `sink` release), with functions carrying `eff [Ffi[Blake3]]`. These packages are total and deterministic; BLAKE3 matches the official test vectors in the evaluator, the JIT and executables.
 - *`SlotArena[r, V]` and `RegionRef[r, T]` (Capability-Branded Graph Handles):* Generational `NodeId[r]` keys branded by region `r` prevent cross-arena index bugs at compile time, and `RegionRef[r, T]` supports cyclic graphs (CFGs, intrusive LRU caches) mediated via `inout r`.
 
@@ -4215,7 +4229,7 @@ Shared call conversion to `in Slice[T]`, explicit mutable views and bound shared
 
 === 13.6 Self-Hosted Runtime Core (`@vesper/alloc`)
 <ch-12-6>
-In the self-hosted runtime, `@vesper/alloc` (`crates/vesper-alloc/vesper`) and `packages/vesper-check-regions-seqs` implement bump-region cursor accounting, LIFO watermark validation (`E0315`), escape-free `RegionSeq[r, T]` region branding (`E0795`/`E0796`), and per-core `SizeClassSlab` free-list management directly in Vesper, acquiring and releasing virtual memory pages with hardware guard pages through OS syscalls (`mmap`, `madvise`, `munmap`, `VirtualAlloc`) declared in `.vsys`. Bump allocation aligns `cursor` upward by `(cursor + align - 1) & !(align - 1)` and checks `next <= limit` in three instructions, while non-trivial `affine` region values chain intrusive LIFO drop nodes drained in reverse allocation order on scope exit or `Watermark` rewind.
+In the self-hosted runtime, `@vesper/alloc` (`crates/vesper-alloc/vesper`) and `packages/vesper-check-regions-seqs` implement bump-region cursor accounting, LIFO watermark validation (`E0315`), `RegionSeq[r, T]` branding (`E0791` for erasing a region capability, `E0796` for a live owner across a checkpoint), and per-core `SizeClassSlab` free-list management directly in Vesper, acquiring and releasing virtual memory pages with hardware guard pages through OS syscalls (`mmap`, `madvise`, `munmap`, `VirtualAlloc`) declared in `.vsys`. Bump allocation aligns `cursor` upward by `(cursor + align - 1) & !(align - 1)` and checks `next <= limit` in three instructions, while non-trivial `affine` region values chain intrusive LIFO drop nodes drained in reverse allocation order on scope exit or `Watermark` rewind.
 
 
 == 14. Vesper Vector: Capability-Typed Portable and Scalable SIMD
@@ -7016,7 +7030,7 @@ fn main() -> u64 {
     [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`crates/vesper-silicon/vesper`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`crates/vesper-ebpf/vesper` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
     [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
-    [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`crates/vesper-vault/vesper` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
+    [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
     [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`packages/vesper-aegis`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
   ),
   kind: table,
@@ -7456,7 +7470,7 @@ theorem fork_clones_nonce_disjoint (start i j cᵢ cⱼ : Nat) (ne : i ≠ j)
 <ch-27>
 #chapter-deck[Secret Tracking, Timing Controls, Zeroization, and Nonce Ownership]
 
-*Vesper Vault* (`@vesper/vault`, self-hosted in `crates/vesper-vault/vesper` over the thin `vesper-crypto-sys` C-ABI shim) covers AEAD framing, post-quantum key establishment, and secret-memory handling. It complements the TLS bridge in #link(<ch-33-1>)[Section 36.1]. The design combines linear `NonceTicket` values, SSA taint checks (`eff [ConstTime]`), hardware timing controls (`DIT` and `DOITM`), `SecretSlab` zeroization, and Lean 4 bit-blasting. Each mechanism addresses a distinct threat; the draft does not establish complete timing-leak resistance or physical secret erasure.
+*Vesper Vault* (`@vesper/vault`, self-hosted in `packages/vesper-vault` over the thin `vesper-crypto-sys` C-ABI shim) covers AEAD framing, post-quantum key establishment, and secret-memory handling. It complements the TLS bridge in #link(<ch-33-1>)[Section 36.1]. The design combines linear `NonceTicket` values, SSA taint checks (`eff [ConstTime]`), hardware timing controls (`DIT` and `DOITM`), `SecretSlab` zeroization, and Lean 4 bit-blasting. Each mechanism addresses a distinct threat; the draft does not establish complete timing-leak resistance or physical secret erasure.
 
 === 30.1 Constant-Time Execution, Secret Zeroization, and Nonce Guarantees
 <ch-27-1>
@@ -7617,7 +7631,7 @@ theorem tagKernel_ct (fuel : Nat) (s₁ s₂ : State) (h : LowEq tagΓ s₁ s₂
 
 === 30.5 Constant-Time SSA Taint Verifier and Crypto Shim Boundary (`@vesper/vault`)
 <ch-27-5>
-`@vesper/vault` (`crates/vesper-vault/vesper`) owns AEAD framing, `X25519MLKEM768` KEM orchestration, constant-time tag verification, and the two-phase `eff [ConstTime]` verifier, while low-level field/permutation primitives sit behind `vesper-crypto-sys` (~1.5k lines over vetted RustCrypto/`libcrux`/`dalek` or BoringSSL/`aws-lc`). Phase 1 propagates secret taint forward from `Sec*` parameters and `SecretSlab` loads across ALU, bitwise-select, and memory-value edges (clearing taint only at explicit `declassify_bool` nodes) to reject secret-tainted branch predicates, load/store addresses, and variable-latency `udiv`/`sdiv`/`rem` opcodes; Phase 2 audits post-regalloc machine blocks to verify that `ct_select` lowered to `cmov`/`csel` rather than conditional jumps and that any spilled `Sec*` stack slots are zero-scrubbed before epilogue return.
+`@vesper/vault` (`packages/vesper-vault`) owns AEAD framing, `X25519MLKEM768` KEM orchestration, constant-time tag verification, and the two-phase `eff [ConstTime]` verifier, while low-level field/permutation primitives sit behind `vesper-crypto-sys` (~1.5k lines over vetted RustCrypto/`libcrux`/`dalek` or BoringSSL/`aws-lc`). Phase 1 propagates secret taint forward from `Sec*` parameters and `SecretSlab` loads across ALU, bitwise-select, and memory-value edges (clearing taint only at explicit `declassify_bool` nodes) to reject secret-tainted branch predicates, load/store addresses, and variable-latency `udiv`/`sdiv`/`rem` opcodes; Phase 2 audits post-regalloc machine blocks to verify that `ct_select` lowered to `cmov`/`csel` rather than conditional jumps and that any spilled `Sec*` stack slots are zero-scrubbed before epilogue return.
 
 
 == 31. Vesper Aegis: Hardware Confidential Computing and Enclaves
@@ -11716,6 +11730,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For address-dependent sequences, selection requires space for payloads and padding. Successful steps preserve alignment and nonoverlap. The generated continuation prelude agrees with the fused execution. With positive alignment, exhaustion charges the completed prefix.],
   [#_evidence("AnvilIntegrationSafety", "permits_iff", "transitive_confinement", "empty_grant_blocks_emission", "mount_chain_exact", "resource_limits_exact", "admitted_usage_bounded")],
   [Finite expansion chains stay within the modeled grant. Mount agreement and numerical limits assume faithful host enforcement.],
+  [#_evidence("AnvilIntegrationSafety", "grant_table_construction_exact", "host_step_preserves_lifecycle", "host_trace_preserves_lifecycle", "abandoned_or_open_never_parents_child", "unified_authority_boundary", "editor_boundary_zero_authority")],
+  [Below the absence sentinel, the encoded grant table accepts exactly declared authority or effect grants. Host expansion steps preserve monotonic lifecycle phases and reject unfinished parents, and one transitive authority boundary confines build steps, macro expansions, zero-authority editor invocations, and runtime execution.],
   [#_evidence("ForgeCorrespondence", "emitted_limits")],
   [The extracted Forge limit check accepts precisely the allowed seven pairs of bounds and required nonzero inputs.],
   [#_evidence("ForgeCorrespondence", "emitted_growth")],
@@ -11878,6 +11894,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The three emitted resolver writers append their record words after the host's fixed header.],
   [#_evidence("ForgeCorrespondence", "binder_cursor", "reference_cursor", "skip_operation", "resolver_cursor", "stream_cursor", "header_updates", "stream_result")],
   [The decoder crosses each record boundary in a valid mixed stream. Its operation list supplies the generated origins and token positions for the gate.],
+  [#_evidence("ForgeCorrespondence", "begin_rejects_unfinished_parent", "forge_boundary_confinement")],
+  [The extracted expansion-entry check rejects any nested invocation whose parent is open or abandoned, and composes with the unified authority boundary across build, macro, editor, and runtime stages.],
   [#_evidence("ExportCorrespondence", "identity_exact", "layout_exact", "read_at", "opened", "fueled", "scan", "matches_all", "offsets")],
   [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
   [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],

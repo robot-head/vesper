@@ -23,12 +23,30 @@ try {
     try {
         # Every case runs, so one refusal does not hide the others.
         $failures = @()
-        foreach ($case in $cases) {
+        # Run Fibonacci through both backends with the same expected exit.
+        $verified = @($cases | Where-Object { $_ -like 'fibonacci:*' } | ForEach-Object { "verified $_" })
+        # Historical platform checkouts may predate the values fixture.
+        $values = 'tests/cli/windows-verified/values.ves'
+        $verifiedSources = @{ 'verified fibonacci' = 'examples/fibonacci.ves' }
+        if (Test-Path -LiteralPath $values -PathType Leaf) {
+            $verifiedSources['verified values'] = $values
+            $verified += 'verified values:42'
+        }
+        foreach ($case in ($cases + $verified)) {
             $name, $expected = $case -split ':', 2
             $output = Join-Path $artifacts.FullName "$name${env:VESPER_NATIVE_SUFFIX}"
-            & $compiler build "examples/$name.ves" -o $output
+            $isVerified = $verifiedSources.ContainsKey($name)
+            if ($isVerified) {
+                & $compiler build $verifiedSources[$name] -o $output --codegen verified --target x86_64-pc-windows-msvc
+            } else {
+                & $compiler build "examples/$name.ves" -o $output
+            }
             if ($LASTEXITCODE -ne 0) {
                 $failures += "${name}: build failed with exit code $LASTEXITCODE"
+                continue
+            }
+            if ($isVerified -and (Test-Path -LiteralPath "$output.vesper.obj")) {
+                $failures += "${name}: intermediate object left behind"
                 continue
             }
             & $output
@@ -40,7 +58,7 @@ try {
         }
         if ($failures) {
             $failures | ForEach-Object { [Console]::Error.WriteLine($_) }
-            throw "$($failures.Count) of $($cases.Count) native example cases failed"
+            throw "$($failures.Count) of $($cases.Count + $verified.Count) native example cases failed"
         }
     } finally {
         $artifacts.Delete($true)

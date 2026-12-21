@@ -32,6 +32,9 @@ BeforeAll {
                 return
             }
             [IO.File]::WriteAllText($Arguments[3], '')
+            if ($Fake.LeaveObject -and $Arguments -contains '--codegen') {
+                [IO.File]::WriteAllText("$($Arguments[3]).vesper.obj", '')
+            }
             Add-FakeAlias $Arguments[3] "program:$name"
         }
         return $compiler
@@ -75,6 +78,55 @@ Describe 'test-native-executables.ps1' {
         (Get-FakeCall 'program:answer').Count | Should -Be 1
     }
 
+    It 'builds Fibonacci with both backends and checks the configured exit code' {
+        $env:PLATFORM_WORKSPACE = New-Workspace "fibonacci:13`n"
+        $env:VESPER_NATIVE_SUFFIX = '.exe'
+        $compiler = Add-Compiler
+        Add-FakeTool 'program:fibonacci' -ExitCode 13
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure | Should -BeNullOrEmpty
+        $result.Output | Should -Be @('fibonacci: host exit 13', 'verified fibonacci: host exit 13')
+        $builds = Get-FakeCall $compiler
+        $builds.Count | Should -Be 2
+        $artifacts = Split-Path -Parent $builds[0].Arguments[3]
+        $builds[1].Arguments | Should -BeExactly @('build', 'examples/fibonacci.ves', '-o', (Join-Path $artifacts 'verified fibonacci.exe'), '--codegen', 'verified', '--target', 'x86_64-pc-windows-msvc')
+        (Get-FakeCall 'program:fibonacci').Count | Should -Be 2
+        Test-Path -LiteralPath $artifacts | Should -BeFalse
+    }
+
+    It 'runs the verified enum, floating-point and string fixture when present' {
+        $workspace = New-Workspace "hello:0`n"
+        $env:PLATFORM_WORKSPACE = $workspace
+        $env:VESPER_NATIVE_SUFFIX = '.exe'
+        $source = 'tests/cli/windows-verified/values.ves'
+        $fixture = Join-Path $workspace $source
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fixture))
+        [IO.File]::WriteAllText($fixture, '')
+        $compiler = Add-Compiler
+        Add-FakeTool 'program:hello'
+        Add-FakeTool 'program:values' -ExitCode 42
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure | Should -BeNullOrEmpty
+        $result.Output | Should -Be @('hello: host exit 0', 'verified values: host exit 42')
+        $builds = Get-FakeCall $compiler
+        $builds.Count | Should -Be 2
+        $artifacts = Split-Path -Parent $builds[0].Arguments[3]
+        $builds[1].Arguments | Should -BeExactly @('build', $source, '-o', (Join-Path $artifacts 'verified values.exe'), '--codegen', 'verified', '--target', 'x86_64-pc-windows-msvc')
+        Test-Path -LiteralPath $artifacts | Should -BeFalse
+    }
+
+    It 'counts a leaked verified object once and skips running that output' {
+        $env:PLATFORM_WORKSPACE = New-Workspace "fibonacci:55`n"
+        $compiler = Add-Compiler
+        $Fake.LeaveObject = $true
+        Add-FakeTool 'program:fibonacci' -ExitCode 55
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure.Message | Should -BeExactly '1 of 2 native example cases failed'
+        $result.Errors | Should -BeExactly ("verified fibonacci: intermediate object left behind" + [Environment]::NewLine)
+        (Get-FakeCall 'program:fibonacci').Count | Should -Be 1
+        Test-Path -LiteralPath (Split-Path -Parent (Get-FakeCall $compiler)[0].Arguments[3]) | Should -BeFalse
+    }
+
     It 'reports every failed case and fails once all have run' {
         $env:PLATFORM_WORKSPACE = New-Workspace "broken:0`nwrong:42`nhello:0`n"
         $compiler = Add-Compiler
@@ -113,11 +165,20 @@ Describe 'test-native-executables.ps1' {
     It 'reads the cases beside the script when the workspace has none' {
         $env:PLATFORM_WORKSPACE = New-Workspace $null
         $cases = @(Get-Content -LiteralPath (Join-Path $script:ToolRoot 'scripts/native-example-cases.txt') | Where-Object { $_ })
+        $verified = @($cases | Where-Object { $_ -like 'fibonacci:*' })
+        $total = $cases.Count + $verified.Count
         $compiler = Add-Compiler
         foreach ($case in $cases) { $Fake.BuildExit[($case -split ':')[0]] = 1 }
         $result = Invoke-ScriptUnderTest $script:Script
-        $result.Failure.Message | Should -BeExactly "$($cases.Count) of $($cases.Count) native example cases failed"
-        (Get-FakeCall $compiler)[0].Arguments[1] | Should -BeExactly ('examples/' + ($cases[0] -split ':')[0] + '.ves')
+        $result.Failure.Message | Should -BeExactly "$total of $total native example cases failed"
+        $calls = @(Get-FakeCall $compiler)
+        $calls.Count | Should -Be $total
+        $calls[0].Arguments[1] | Should -BeExactly ('examples/' + ($cases[0] -split ':')[0] + '.ves')
+        if ($verified.Count -gt 0) {
+            $calls[-1].Arguments[1] | Should -BeExactly 'examples/fibonacci.ves'
+            $calls[-1].Arguments | Should -Contain '--codegen'
+            $calls[-1].Arguments | Should -Contain 'verified'
+        }
     }
 
     It 'works in the checkout the script sits in without a platform workspace' {

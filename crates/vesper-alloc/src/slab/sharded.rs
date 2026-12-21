@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Default number of remote frees batched per target shard before a flush.
 pub const REMOTE_FREE_BATCH: usize = 64;
 /// Largest shard count a heap accepts.
-pub const MAX_SHARDS: usize = 256;
+pub const MAX_SHARDS: usize = crate::port_binding::SHARDED_MAX_SHARDS as usize;
 
 static NEXT_HEAP: AtomicU64 = AtomicU64::new(1);
 static DROPPED_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -80,8 +80,28 @@ impl Default for ShardedSlabConfig {
     }
 }
 
+use crate::port_binding::{
+    SHARDED_CFG_BAD_SHARDS, SHARDED_CFG_BAD_SLABS_PER_SHARD, SHARDED_CFG_OK,
+};
+
 impl ShardedSlabConfig {
     pub fn validate(self) -> Result<(), SlabError> {
+        match crate::port_binding::sharded_slab_config_validate(
+            self.shards as u64,
+            self.max_slabs_per_shard as u64,
+            self.remote_batch as u64,
+        ) {
+            SHARDED_CFG_OK => Ok(()),
+            SHARDED_CFG_BAD_SHARDS => Err(SlabError::InvalidConfig("shards must be 1..=256")),
+            SHARDED_CFG_BAD_SLABS_PER_SHARD => Err(SlabError::InvalidConfig(
+                "max_slabs_per_shard must be 1..=4096",
+            )),
+            _ => Err(SlabError::InvalidConfig("remote_batch must be 1..=4096")),
+        }
+    }
+
+    #[cfg(test)]
+    fn validate_reference(self) -> Result<(), SlabError> {
         if self.shards == 0 || self.shards > MAX_SHARDS {
             return Err(SlabError::InvalidConfig("shards must be 1..=256"));
         }
@@ -318,7 +338,10 @@ impl LocalShard {
     fn release(&mut self, slab: u32, slot: u32, generation: u64) -> Result<(), SlabError> {
         let mem = self.slabs.get_mut(slab as usize).ok_or(SlabError::Stale)?;
         let current = mem.slots.get_mut(slot as usize).ok_or(SlabError::Stale)?;
-        if *current != generation || generation == 0 {
+        use crate::port_binding::SLAB_SLOT_OK;
+        if crate::port_binding::slab_validate_slot(0, 0, true, *current != 0, *current, generation)
+            != SLAB_SLOT_OK
+        {
             return Err(SlabError::Stale);
         }
         *current = 0;
@@ -333,7 +356,12 @@ impl LocalShard {
         if self.slabs.len() >= max_slabs {
             return Err(SlabError::CapacityExceeded { max_slabs });
         }
-        let count = SLAB_BYTES / SLAB_SIZE_CLASSES[class];
+        let class_slabs = self.slabs.iter().filter(|s| s.class == class).count();
+        let plan = crate::port_binding::sharded_provision_plan(class as u64, class_slabs as u64);
+        if !plan.ok {
+            return Err(SlabError::SizeOverflow);
+        }
+        let count = plan.count as usize;
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(count)
@@ -344,10 +372,7 @@ impl LocalShard {
             .map_err(|_| SlabError::OutOfMemory)?;
         // The free stack must hold every slot of every slab of this class,
         // including slots currently allocated, so frees never allocate.
-        let class_slabs = self.slabs.iter().filter(|s| s.class == class).count() + 1;
-        let total = class_slabs
-            .checked_mul(count)
-            .ok_or(SlabError::SizeOverflow)?;
+        let total = plan.total_slots as usize;
         let free = &mut self.classes[class].free;
         free.try_reserve(total - free.len())
             .map_err(|_| SlabError::OutOfMemory)?;
@@ -362,10 +387,6 @@ impl LocalShard {
             list.push((index, slot));
         }
         Ok(())
-    }
-
-    fn reserved(&self) -> usize {
-        self.slabs.len() * SLAB_BYTES
     }
 
     /// Returns every slab to the global allocator. Only called when no block
@@ -652,13 +673,30 @@ impl ShardedSlab {
 }
 
 fn accumulate(stats: &mut ShardedSlabStats, local: &LocalShard, queued: usize) {
-    stats.slabs += local.slabs.len();
-    stats.reserved_bytes += local.reserved();
-    stats.live_blocks += local.live;
-    stats.local_frees += local.local_frees;
-    stats.remote_frees += local.remote_frees;
-    stats.remote_batches += local.remote_batches;
-    stats.queued_remote_frees += queued;
+    let acc = crate::port_binding::sharded_stats_accumulate(
+        crate::port_binding::ShardedStats {
+            slabs: stats.slabs as u64,
+            reserved_bytes: stats.reserved_bytes as u64,
+            live_blocks: stats.live_blocks as u64,
+            local_frees: stats.local_frees,
+            remote_frees: stats.remote_frees,
+            remote_batches: stats.remote_batches,
+            queued_remote_frees: stats.queued_remote_frees as u64,
+        },
+        local.slabs.len() as u64,
+        local.live as u64,
+        local.local_frees,
+        local.remote_frees,
+        local.remote_batches,
+        queued as u64,
+    );
+    stats.slabs = acc.slabs as usize;
+    stats.reserved_bytes = acc.reserved_bytes as usize;
+    stats.live_blocks = acc.live_blocks as usize;
+    stats.local_frees = acc.local_frees;
+    stats.remote_frees = acc.remote_frees;
+    stats.remote_batches = acc.remote_batches;
+    stats.queued_remote_frees = acc.queued_remote_frees as usize;
 }
 
 fn drain_queue(shared: &Shared, shard: &ShardShared, local: &mut LocalShard) -> usize {
@@ -732,16 +770,17 @@ impl Shard {
         let shard = self.index as u16;
         let local = self.local();
         let generation = local.next_generation;
-        let next = generation
-            .checked_add(1)
+        let next = crate::port_binding::arena_successor(generation)
             .ok_or(SlabError::ExhaustedGenerations)?;
         let (slab, slot) = local.classes[class].free.pop().ok_or(SlabError::Stale)?;
         let mem = &mut local.slabs[slab as usize];
         mem.slots[slot as usize] = generation;
         let stride = SLAB_SIZE_CLASSES[class];
-        let offset = slot as usize * stride;
-        debug_assert!(offset + stride <= SLAB_BYTES);
-        // SAFETY: slots partition the slab; `offset + size <= SLAB_BYTES`.
+        debug_assert!(size <= stride);
+        let loc = crate::port_binding::slab_slot_offset(slot as u64, stride as u64, stride as u64);
+        debug_assert!(loc.ok);
+        let offset = loc.offset as usize;
+        // SAFETY: slots partition the slab; `offset + size <= offset + stride <= SLAB_BYTES`.
         let ptr = unsafe { NonNull::new_unchecked(mem.ptr.as_ptr().add(offset)) };
         // SAFETY: the slot is exclusively owned by the new block.
         unsafe { ptr.as_ptr().write_bytes(0, size) };
@@ -764,7 +803,25 @@ impl Shard {
     /// a block of another shard joins that shard's outgoing batch, which is
     /// appended to its remote queue once it holds `remote_batch` frees.
     pub fn free(&mut self, block: ShardBlock) -> Result<(), SlabOwnerError<ShardBlock>> {
-        if block.heap != self.shared.id {
+        // Mirrors `vesper/src/slab.ves` (`export-abi/2` does not emit `pub const`).
+        const SHARDED_FREE_FOREIGN_HEAP: u32 = 1;
+        const SHARDED_FREE_LOCAL: u32 = 2;
+        const SHARDED_FREE_REMOTE_FLUSH: u32 = 4;
+        let target = block.shard as usize;
+        let batch = self.shared.config.remote_batch;
+        let route = crate::port_binding::sharded_free_route(
+            self.shared.id.0,
+            block.heap.0,
+            self.index as u64,
+            target as u64,
+            if target < self.outgoing.len() {
+                self.outgoing[target].len().saturating_add(1) as u64
+            } else {
+                0
+            },
+            batch as u64,
+        );
+        if route == SHARDED_FREE_FOREIGN_HEAP {
             let error = SlabError::ForeignHeap {
                 expected: self.shared.id.0,
                 found: block.heap.0,
@@ -774,8 +831,7 @@ impl Shard {
                 error,
             });
         }
-        let target = block.shard as usize;
-        if target == self.index {
+        if route == SHARDED_FREE_LOCAL {
             let local = self.local();
             if let Err(error) = local.release(block.slab, block.slot, block.generation) {
                 return Err(SlabOwnerError {
@@ -787,10 +843,9 @@ impl Shard {
             block.disarm();
             return Ok(());
         }
-        let batch = self.shared.config.remote_batch;
         let out = &mut self.outgoing[target];
         out.push(block.disarm());
-        if out.len() >= batch {
+        if route == SHARDED_FREE_REMOTE_FLUSH {
             self.shared
                 .push_remote(target, self.index, &mut self.spares, out);
         }
@@ -931,5 +986,46 @@ impl fmt::Debug for ShardBlock {
             .field("generation", &self.generation)
             .field("len", &self.len)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesper_sharded_config_matches_reference() {
+        for shards in [0usize, 1, 4, 256, 257] {
+            for max_slabs_per_shard in [0usize, 1, 16, 4096, 4097] {
+                for remote_batch in [0usize, 1, 64, 4096, 4097] {
+                    let cfg = ShardedSlabConfig {
+                        shards,
+                        max_slabs_per_shard,
+                        remote_batch,
+                    };
+                    assert_eq!(cfg.validate(), cfg.validate_reference(), "{cfg:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_sharded_provision_plan_matches_reference() {
+        for (class, &class_bytes) in SLAB_SIZE_CLASSES.iter().enumerate() {
+            for class_slabs in [0usize, 1, 2, 16, 4096] {
+                let got =
+                    crate::port_binding::sharded_provision_plan(class as u64, class_slabs as u64);
+                let count = SLAB_BYTES / class_bytes;
+                let expected = (class_slabs + 1).checked_mul(count).map(|t| (count, t));
+                assert_eq!(
+                    got.ok
+                        .then_some((got.count as usize, got.total_slots as usize)),
+                    expected,
+                    "class={class} class_slabs={class_slabs}"
+                );
+            }
+        }
+        assert!(!crate::port_binding::sharded_provision_plan(48, 0).ok);
+        assert!(!crate::port_binding::sharded_provision_plan(0, u64::MAX).ok);
     }
 }

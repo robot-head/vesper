@@ -5728,9 +5728,14 @@ theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gr
       head parent src.pkg src.item b g gi) result := by
   obtain ⟨run, cost, fuel⟩ := tail
   obtain ⟨start, visit⟩ := (emitted_enqueue z.rules.find b target parent).2
+  have frame : let next := (runEnqueue z.rules.find b target parent).2
+               {b with par_pkg := next.par_pkg, par_item := next.par_item, par_parent := next.par_parent, q := next.q} = next := by
+    rw [(emitted_enqueue z.rules.find b target parent).1]
+    split <;> rfl
   constructor
   · simp only [enqueueEdge, «open_$block_requirements_in_31», «open_$block_requirements_in_40»,
       Id.run, pure]
+    erw [frame]
     exact run
   · refine ⟨start + cost + enqueueEdgeCost, ?_⟩
     intro f enough
@@ -5740,6 +5745,7 @@ theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gr
     rw [total]
     simp only [«$block_requirements_in_31$fuel», «$block_requirements_in_40$fuel», ready,
       Option.bind_eq_bind, Option.bind_some]
+    rw [frame]
     exact fuel spare (by unfold spare; omega)
 
 abbrev callEdgeCost : Nat := 3
@@ -10686,5 +10692,33 @@ theorem stream_result (session : UInt64) (version : String)
   exact (operation_result session version fragment g limits same fits z idx stops n capacity
     history tokens table order indexed known walk numbered steps stepsOk ops macroVersion callerVersion
     stop notes cover errors ids).2
+
+theorem begin_rejects_unfinished_parent (known isMacro packageKnown : Bool)
+    (parentSession hostSession status : UInt64)
+    (notDone : status ≠ finishedStatus) :
+    fg_host_check_begin_expansion known isMacro true packageKnown parentSession hostSession status ≠ 0 := by
+  intro ok
+  obtain ⟨_, _, _, finished⟩ :=
+    (emitted_begin known isMacro true packageKnown parentSession hostSession status).mp ok
+  exact notDone finished
+
+theorem forge_boundary_confinement
+    (trace : List Vesper.AnvilIntegrationSafety.BoundaryStage)
+    (caller : Vesper.AnvilIntegrationSafety.Caps)
+    (ok : Vesper.AnvilIntegrationSafety.admitBoundary caller trace = true) :
+    (∀ stage ∈ trace,
+      Vesper.AnvilIntegrationSafety.CapabilitySubset stage.grant stage.emitted ∧
+      Vesper.AnvilIntegrationSafety.CapabilitySubset caller stage.emitted ∧
+      Vesper.AnvilIntegrationSafety.CapabilitySubset caller stage.forwarded) ∧
+    (∀ stage ∈ trace,
+      stage.surface = Vesper.AnvilIntegrationSafety.BoundarySurface.editorInvoke →
+        stage.emitted.size = 0) := by
+  refine ⟨?_, ?_⟩
+  · intro stage mem
+    obtain ⟨gSub, cEmits, cFwd, _⟩ :=
+      Vesper.AnvilIntegrationSafety.unified_authority_boundary trace caller ok stage mem
+    exact ⟨gSub, cEmits, cFwd⟩
+  · intro stage mem isEd
+    exact Vesper.AnvilIntegrationSafety.editor_boundary_zero_authority trace caller ok stage mem isEd
 
 end Vesper.ForgeCorrespondence

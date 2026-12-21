@@ -12,6 +12,15 @@ _WASI_WORK = "/out"
 _CLI_OPTIONS = "options"
 _CLI_HELPERS = "helper-doc-json"
 _SYNTAX_ERROR = "\nfn broken( {\n"
+# The native x86-64 leaf pays for the return address. A caller also
+# aligns the stack. AArch64 saves 16 registers and LR, aligned to 16
+# bytes, only when the function calls another function.
+_WORD_BYTES = 8
+_X86_RETURN = _WORD_BYTES
+_X86_CALLER = _X86_RETURN + _WORD_BYTES
+_ARM_SAVE_REGISTERS = 16
+_ARM_CALLER = (_ARM_SAVE_REGISTERS + 2) * _WORD_BYTES  # LR and one padding word.
+_FRAMES = [("x86_64", _X86_RETURN, _X86_CALLER), ("aarch64", 0, _ARM_CALLER)]
 # A Cargo driver that delegates doc to Stage 2 reads this variable. Its
 # recursion guard rejects comparisons that use that wrapper as the Rust reference.
 _REFERENCE_ENV = {"VESPER_DOC_DELEGATED": "1"}
@@ -168,6 +177,51 @@ def _check(ctx: TaskContext) -> int:
     _require("Usage: vesper doc" in _doc(ctx, h, ["--help"]), "No doc help")
     for invalid in [[], ["--bad"], [_PACKAGE, "extra"], [_PACKAGE, "-o"], [_PACKAGE, "--target", "x86_64-unknown-linux-gnu"], [_PACKAGE, "--baseline"], [_PACKAGE, "--baseline", _PACKAGE, "--baseline", _PACKAGE]]:
         _doc(ctx, h, invalid + ["--json"], invalid = True)
+    tests = "test /* gap */ { @test fn hidden() -> bool { if true { true } else { false } } }\n"
+    fs.write(work + "/blocks.ves", tests + "fn visible() {}\n" + tests)
+    args = [directory + "/blocks.ves", "--json"]
+    functions_in_doc = decode_object(_doc(ctx, h, args))["document"]["functions"]
+    _require([item["name"] for item in functions_in_doc] == ["visible"], "Test declarations leaked into documentation")
+    fs.write(work + "/blocks.ves", tests + "@test fn outside() -> bool { true }\n")
+    _require("declined documentation" in decode_object(_doc(ctx, h, args, invalid = True))["error"], "Skipped an attribute outside a test block")
+    # The report must cover the whole function-token budget, and preflight
+    # must still diagnose the next function before rendering anything.
+    capacity = 128
+    functions = "".join(["fn item%d() -> u64 { %d }\n" % (i, i) for i in range(capacity)])
+    fs.write(work + "/functions.ves", functions)
+    args = [directory + "/functions.ves", "--json"]
+    rendered = decode_object(_doc(ctx, h, args))["document"]["functions"]
+    _require(sorted([item["name"] for item in rendered]) == sorted(["item%d" % i for i in range(capacity)]), "Missing documented functions at capacity")
+    fs.write(work + "/functions.ves", functions + "fn overflow() {}\n")
+    excess = decode_object(_doc(ctx, h, args, invalid = True))
+    _require("source function-token limit exceeded" in excess["error"], "Wrong function-token limit diagnostic")
+    # Operation signatures share the function-token budget. Check the
+    # large XDP effect and ensure the report keeps its name ordering.
+    network = decode_object(_doc(ctx, h, ["tests/fixtures/sim/xdp.ves", "--json"]))["document"]
+    sizes = {"A": 9, "B": 9, "C": 49, "D": 6, "E": 4}
+    _require(len(network["types"]) == 24, "Missing XDP type declarations")
+    _require({e["name"]: len(e["operations"]) for e in network["effects"]} == sizes, "Missing XDP operations")
+    for effect in network["effects"]:
+        names = [op["name"] for op in effect["operations"]]
+        _require(names == sorted(names), "Unsorted operations in " + effect["name"])
+    signatures = ["fn op%d() -> u64;" % i for i in range(capacity)]
+    args = [directory + "/operations.ves", "--json"]
+    fs.write(work + "/operations.ves", "linear effect E { " + " ".join(signatures) + " }")
+    at_limit = decode_object(_doc(ctx, h, args))["document"]["effects"][0]["operations"]
+    _require(len(at_limit) == capacity, "Effect lost operations at capacity")
+    fs.write(work + "/operations.ves", "linear effect E { " + " ".join(signatures) + " } fn overflow() {}")
+    excess = decode_object(_doc(ctx, h, args, invalid = True))
+    _require("source function-token limit exceeded" in excess["error"], "Effect operations escaped the shared function budget")
+    # The type budget applies independently to diagrams and generic metadata.
+    type_limit = 16
+    concrete = "".join(["copy struct Item%d {}\n" % i for i in range(type_limit)])
+    generic = "".join(["copy struct Wrapper%d[T] {}\n" % i for i in range(type_limit)])
+    args = [directory + "/types.ves", "--json"]
+    fs.write(work + "/types.ves", concrete + generic)
+    _require(len(decode_object(_doc(ctx, h, args))["document"]["types"]) == type_limit * 2, "Type declarations missing at capacity")
+    for extra in ["copy struct Extra {}", "copy struct Extra[T] {}"]:
+        fs.write(work + "/types.ves", concrete + generic + extra)
+        _require("declined documentation" in decode_object(_doc(ctx, h, args, invalid = True))["error"], "Type budget exceeded")
     plain = [_PACKAGE, "--json"]
     raw = _doc(ctx, h, plain)
     _require(raw == _doc(ctx, h, plain), "Package output changed between invocations")
@@ -289,7 +343,8 @@ copy struct Pair { left: u64, right: u64 }
 fn sum(in pair: Pair) -> u64 eff [Realtime] { wrapping_add(pair.left, pair.right) }
 """)
     realtime = [directory + "/rt/src/dsp.ves", "--wcsd-stack", "--target"]
-    for arch, expected in [("x86_64", 48), ("aarch64", 32)]:
+    for arch, leaf_bytes, caller_bytes in _FRAMES:
+        expected = leaf_bytes + 2 * caller_bytes
         target = arch + "-unknown-linux-gnu"
         report = _doc(ctx, h, realtime + [target, "--json"])
         if peer:
@@ -297,6 +352,8 @@ fn sum(in pair: Pair) -> u64 eff [Realtime] { wrapping_add(pair.left, pair.right
             _require(report == reference, "Standalone WCSD report differs on " + arch)
         measured = decode_object(report)
         caps = {item["item"]: item for item in measured["capabilities"]["items"]}
+        _require(caps["leaf"]["wcsd_stack"]["worst_case_bytes"] == leaf_bytes, "Wrong leaf frame on " + arch)
+        _require(caps["step"]["wcsd_stack"]["worst_case_bytes"] == leaf_bytes + caller_bytes, "Wrong caller frame on " + arch)
         stack = caps["top"]["wcsd_stack"]
         _require(stack["worst_case_bytes"] == expected and stack["worst_path"] == ["top", "step", "leaf"] and stack["target"] == target, "Wrong compiled stack bound")
         branch = caps["choose"]["wcsd_stack"]

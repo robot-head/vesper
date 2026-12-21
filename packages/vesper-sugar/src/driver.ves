@@ -63,6 +63,7 @@ use @vesper/front::kinds::{
     k_sat_add,
     k_sat_mul,
     k_sat_sub,
+    k_semi,
     k_shl,
     k_shl_eq,
     k_shr,
@@ -712,6 +713,7 @@ pub copy struct SugarDeclarationSpan {
     pub declaration_start: u64,
     pub declaration_end: u64,
     pub public: bool,
+    pub lean_notation: bool,
 }
 
 pub copy struct SugarImportSpan {
@@ -808,6 +810,101 @@ fn bootstrap_reserved_name(in source: ChunkSeq[u8], start: u64, end: u64) -> boo
         || bootstrap_intrinsic_name(in source, start, end)
 }
 
+// Import discovery can defer the body parser when a module starts with
+// private uses. These imports can affect only this module. The loader asks
+// for the full surface if a name resolves to a sugar. Keep the full parser
+// for declarations, public uses and imports outside the prefix.
+pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurface] {
+    let mut diags = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in source.as_slice(),
+        inout diags,
+        MAX_BYTES,
+        HARD_TOKENS,
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited || !diags.code.is_empty() {
+        return Option::None;
+    }
+    let mut imports = ChunkSeq::new[SugarImportSpan]();
+    let mut prefix = true;
+    let mut depth: u64 = 0;
+    let mut first = NONE;
+    let mut target = NONE;
+    for i in 0..tokens.kind.len() {
+        let kind = b8(in tokens.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        // Only module items can introduce imports or declarations here.
+        // In particular a test block's private uses do not affect a production
+        // build. Keep braces inside a grouped prefix import with the import.
+        if first == NONE {
+            if kind == k_l_brace() {
+                depth = depth +% 1;
+                prefix = false;
+                continue;
+            }
+            if kind == k_r_brace() {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = depth -% 1;
+                continue;
+            }
+            if depth != 0 {
+                continue;
+            }
+        }
+        if kind == k_lower() {
+            let start = w32(in tokens.start, i);
+            let end = token_end(in tokens, i);
+            if first == NONE && range_is(in source, start, end, in "sugar".as_bytes()) {
+                return Option::None;
+            }
+            if range_is(in source, start, end, in "use".as_bytes()) {
+                if !prefix || first != NONE {
+                    return Option::None;
+                }
+                first = start;
+                continue;
+            }
+            if first != NONE
+                && target == NONE
+                && range_is(in source, start, end, in "model".as_bytes())
+            {
+                return Option::None;
+            }
+        }
+        if first == NONE {
+            prefix = false;
+        } else if kind == k_semi() {
+            if target == NONE {
+                return Option::None;
+            }
+            imports.push(SugarImportSpan {
+                start: first,
+                end: token_end(in tokens, i),
+                target_start: target,
+            });
+            first = NONE;
+            target = NONE;
+        } else if target == NONE {
+            target = w32(in tokens.start, i);
+        }
+    }
+    if first != NONE || depth != 0 {
+        return Option::None;
+    }
+    Option::Some(SugarModuleSurface {
+        has_sugar: false,
+        has_calls: false,
+        shadows_bootstrap_prelude: false,
+        declarations: ChunkSeq::new[SugarDeclarationSpan](),
+        imports,
+    })
+}
+
 pub fn inspect_module_sugars(
     in source: ChunkSeq[u8],
     include_tests: bool,
@@ -857,6 +954,7 @@ pub fn inspect_module_sugars(
             let end_leaf = widen_u64(decl.hi);
             let mut leaf = next_surface_leaf(in cst, widen_u64(decl.lo), end_leaf);
             let mut public = false;
+            let mut lean_notation = false;
             loop {
                 if leaf >= end_leaf {
                     break;
@@ -870,9 +968,13 @@ pub fn inspect_module_sugars(
                             declaration_start: n_start(in cst, declaration),
                             declaration_end: n_end(in cst, declaration),
                             public,
+                            lean_notation,
                         });
                     }
                     break;
+                }
+                if leaf_is(in cst, in source, leaf, in "lean_notation") {
+                    lean_notation = true;
                 }
                 if leaf_is(in cst, in source, leaf, in "pub") {
                     public = true;
@@ -5503,11 +5605,19 @@ pub fn expand_bootstrap_module(
 // Words an imported template may use outside its holes that never name a
 // module's own item: contextual keywords and the prelude every module sees
 // alike. Any other free name is reported to the caller of `expand_module`.
-const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model Box Option Some None Result Ok Err Never Str ChunkSeq Slice bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
+const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model ghost assert Box Option Some None Result Ok Err Never Str String ChunkSeq Slice Fail Trace TelemetryAttr Telemetrable ActiveSpan SpanContext Pulse widen_u64 widen_u32 bool usize isize u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
 // The prefix of the arithmetic intrinsics every module sees.
 const SHARED_INTRINSIC_PREFIX: Str = "wrapping_";
+// The prefix of scope-exit relay effects synthesized by `scope.ves`.
+const SCOPE_EFFECT_PREFIX: Str = "VesperScope";
 // Words per `ModuleSugarOutput::free` row: import, start, end.
 pub const FREE_NAME_WORDS: u64 = 3;
+
+fn scope_generated_name(in src: ChunkSeq[u8], start: u64, end: u64, in mark: Slice[u8]) -> bool {
+    let pfx = SCOPE_EFFECT_PREFIX.as_bytes();
+    range_starts_with(in src, start, end, in pfx)
+        && range_starts_with(in src, add(start, pfx.len()), end, in mark)
+}
 
 // Whether `src[start..end]` begins with `prefix`.
 fn range_starts_with(in src: ChunkSeq[u8], start: u64, end: u64, in prefix: Slice[u8]) -> bool {
@@ -5683,6 +5793,12 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
                     token_stop,
                     in state.mark.as_slice(),
                 )
+                || scope_generated_name(
+                    in state.src,
+                    token_start,
+                    token_stop,
+                    in state.mark.as_slice(),
+                )
                 || range_starts_with(
                     in state.src,
                     token_start,
@@ -5725,7 +5841,17 @@ pub fn expand_module(
     in source: ChunkSeq[u8],
     in imports: Imports,
 ) -> Result[ModuleSugarOutput, Dg] {
-    let expanded = expand(in source, in imports, false);
+    expand_module_bounded(in source, in imports, WORK)
+}
+
+// A speculative compiler job can decline early and leave the ordinary
+// expansion budget available to the ordered retry.
+pub fn expand_module_bounded(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    budget: u64,
+) -> Result[ModuleSugarOutput, Dg] {
+    let expanded = expand_bounded(in source, in imports, false, budget);
     if expanded.diag.failed {
         return Result::Err(expanded.diag);
     }
