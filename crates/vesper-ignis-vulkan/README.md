@@ -161,10 +161,12 @@ checks its tables against the linked emitters.
 
 ## Vesper packages
 
-`vesper/core` holds the device-free logic and `vesper/device` the Vulkan
+`vesper/core` holds the device-free logic, `vesper/device` the Vulkan
 instance, device, buffers, textures, command allocators, compute and graphics
-pipelines and the backend that submits planned frames. The core tests and the device
-probe run under `aspect ci test-vulkan-anvil` on lavapipe.
+pipelines and the backend that submits planned frames, and
+`vesper/presentation` swapchains, sync fds with their Pulse waiter and DMA-BUF
+export. Their tests and probes run under `aspect ci test-vulkan-anvil` on
+lavapipe.
 
 ## Verification
 
