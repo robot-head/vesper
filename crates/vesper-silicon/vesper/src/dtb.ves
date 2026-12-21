@@ -331,15 +331,11 @@ fn phandles(in b: Slice[u8], inout t.{ph_a, ph_b, ph_c, ph_fault, phandles, node
 fn two() -> u64 { 2 }
 
 const MAX_DTB_DEPTH: u64 = 64;
+// Words of a node record, the last of which is its parent's index + 1.
+const NODE_WORDS: u64 = 3;
+const NODE_PARENT: u64 = 2;
 
 pub fn m_parse(in b: Slice[u8]) -> Fdt eff [Fail[DtbFault]] {
-    // At most 64 u64 parent indexes.
-    region ancestors(cap = 512) {
-        parse_device_tree[ancestors: Region](in b)
-    }
-}
-
-fn parse_device_tree[r: Region](in b: Slice[u8]) -> Fdt eff [r: Region, Fail[DtbFault]] {
     let blen = b.len();
     if blen < 36 {
         truncated(0);
@@ -419,8 +415,10 @@ fn parse_device_tree[r: Region](in b: Slice[u8]) -> Fdt eff [r: Region, Fail[Dtb
     }
     // Structure block.
 
-    let mut stack = r.seq[u64]();
-    stack.reserve_exact(MAX_DTB_DEPTH);
+    // The innermost open node's index + 1 (0 outside the root) and the number
+    // of open nodes; each node's record links to the one around it.
+    let mut open: u64 = 0;
+    let mut depth: u64 = 0;
     let mut count: u64 = 0;
     let mut i: u64 = 0;
     let mut root_done = false;
@@ -437,33 +435,28 @@ fn parse_device_tree[r: Region](in b: Slice[u8]) -> Fdt eff [r: Region, Fail[Dtb
             let n = cstr(in b, off_struct, size_struct, i, off_struct);
             let name = off_struct +% i;
             i = align4((i +% n) +% 1);
-            if stack.len() == MAX_DTB_DEPTH {
+            if depth >= MAX_DTB_DEPTH {
                 Fail::raise(DtbFault::TooDeep);
             }
             if count == 65536 {
                 Fail::raise(DtbFault::TooManyNodes);
             }
-            let depth = stack.len();
             if depth == 0 && n != 0 {
                 bad_structure(1);
             }
-            let parent = if depth == 0 {
-                0
-            } else {
-                word(in stack.as_slice(), depth -% 1) +% 1
-            };
             t.nodes.push(name);
             t.nodes.push(n);
-            t.nodes.push(parent);
-            stack.push(count);
+            t.nodes.push(open);
+            depth = depth +% 1;
             count = count +% 1;
+            open = count;
         } else if token == 2 {
-            let depth = stack.len();
             if depth == 0 {
                 bad_structure(2);
             }
-            stack.truncate(depth -% 1);
-            if depth == 1 {
+            depth = depth -% 1;
+            open = word(in t.nodes.as_slice(), ((open -% 1) *% NODE_WORDS) +% NODE_PARENT);
+            if depth == 0 {
                 root_done = true;
             }
         } else if token == 3 {
@@ -480,18 +473,17 @@ fn parse_device_tree[r: Region](in b: Slice[u8]) -> Fdt eff [r: Region, Fail[Dtb
                 out_of_bounds(3);
             }
             let n = cstr(in b, off_strings, size_strings, nameoff, off_strings);
-            let depth = stack.len();
             if depth == 0 {
                 bad_structure(3);
             }
-            t.props.push(word(in stack.as_slice(), depth -% 1));
+            t.props.push(open -% 1);
             t.props.push(off_strings +% nameoff);
             t.props.push(n);
             t.props.push(value);
             t.props.push(len);
         } else {
             if token == 9 {
-                if !stack.is_empty() || !root_done {
+                if depth != 0 || !root_done {
                     bad_structure(4);
                 }
                 break;
