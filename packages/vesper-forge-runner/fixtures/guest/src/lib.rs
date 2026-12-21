@@ -1,4 +1,4 @@
-//! Macro fixture component for the `vesper-forge-runner` tests.
+//! Macro fixture component for the `@vesper/forge-runner` replays.
 //!
 //! It implements the read-only `vesper:sandbox/step@0.1.0` protocol and
 //! behaves like a small Tier 2 macro: `template` reads a template file from
@@ -21,7 +21,7 @@
 //! Other entries return hostile or failing results the host must reject.
 
 wit_bindgen::generate!({
-    path: "../../../vesper-loom-sandbox/wit",
+    path: "../../../../crates/vesper-loom-sandbox/wit",
     world: "sandboxed-step",
 });
 
