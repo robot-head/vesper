@@ -44,6 +44,7 @@ mod fs_determinism;
 mod host;
 mod policy;
 pub mod quote_transport;
+pub mod shim;
 pub mod transport;
 
 pub use artifact::{ArtifactKind, classify};
