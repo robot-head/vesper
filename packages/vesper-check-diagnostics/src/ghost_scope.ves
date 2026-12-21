@@ -185,46 +185,71 @@ fn ghost_item(in a: Ast, kind: u8, node: u32) -> bool {
     false
 }
 
+// A module's local facts and declarations contain only name hashes. They
+// can be computed before the global owner table has any entries.
+pub struct GhostSummary {
+    owners: ChunkSeq[u64],
+    ghost_items: ChunkSeq[u64],
+    facts: Facts,
+}
+
+pub fn ghost_summary(in a: Ast) -> GhostSummary {
+    let mut owners = ChunkSeq::with_capacity[u64](a.m_items.len() +% a.type_aliases.len());
+    let mut ghost_items = ChunkSeq::new[u64]();
+    let ghost = has_ghost(in a);
+    for i in 0..a.m_items.len() {
+        if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
+            let name = item_name(in a, item.kind, item.node);
+            if qualified(in a, name) {
+                owners.push(name_hash(in a, name));
+                if ghost && ghost_item(in a, item.kind, item.node) {
+                    ghost_items.push(name_hash(in a, name));
+                }
+            }
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(t) = a.type_aliases.at(i) {
+            if qualified(in a, t.name) {
+                owners.push(name_hash(in a, t.name));
+            }
+        }
+    }
+    let mut mentions = ChunkSeq::new[u64]();
+    mentions.extend(in a.names.hashes.as_slice());
+    let mut targets = ChunkSeq::new[u64]();
+    for i in 0..a.impls.len() {
+        if let Option::Some(item) = a.impls.at(i) {
+            targets.push(name_hash(in a, type_name(in a, item.ty)));
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            targets.push(name_hash(in a, type_name(in a, c.self_ty)));
+            if let Option::Some(r) = a.trait_refs.at(widen_u64(c.trait_ref)) {
+                targets.push(name_hash(in a, r.name));
+            }
+        }
+    }
+    GhostSummary { owners, ghost_items, facts: Facts { ghost, mentions, targets } }
+}
+
 impl GhostScope {
-    // Record module `a`, the next in the graph's order.
     pub fn add(inout self, in a: Ast) {
+        self.add_summary(sink ghost_summary(in a));
+    }
+
+    // The first declaration owns a name. Apply summaries in module order
+    // even when a later module was scanned first.
+    pub fn add_summary(inout self, sink summary: GhostSummary) {
         let module = n32(self.modules.len());
-        let ghost = has_ghost(in a);
-        for i in 0..a.m_items.len() {
-            if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
-                let name = item_name(in a, item.kind, item.node);
-                if qualified(in a, name) {
-                    owner_put(inout self.owners, name_hash(in a, name), module);
-                    if ghost && ghost_item(in a, item.kind, item.node) {
-                        owner_put(inout self.ghost_items, name_hash(in a, name), module);
-                    }
-                }
-            }
+        for key in summary.owners.as_slice() {
+            owner_put(inout self.owners, key, module);
         }
-        for i in 0..a.type_aliases.len() {
-            if let Option::Some(t) = a.type_aliases.at(i) {
-                if qualified(in a, t.name) {
-                    owner_put(inout self.owners, name_hash(in a, t.name), module);
-                }
-            }
+        for key in summary.ghost_items.as_slice() {
+            owner_put(inout self.ghost_items, key, module);
         }
-        let mut mentions = ChunkSeq::new[u64]();
-        mentions.extend(in a.names.hashes.as_slice());
-        let mut targets = ChunkSeq::new[u64]();
-        for i in 0..a.impls.len() {
-            if let Option::Some(item) = a.impls.at(i) {
-                targets.push(name_hash(in a, type_name(in a, item.ty)));
-            }
-        }
-        for i in 0..a.confs.len() {
-            if let Option::Some(c) = a.confs.at(i) {
-                targets.push(name_hash(in a, type_name(in a, c.self_ty)));
-                if let Option::Some(r) = a.trait_refs.at(widen_u64(c.trait_ref)) {
-                    targets.push(name_hash(in a, r.name));
-                }
-            }
-        }
-        self.modules.push(Facts { ghost, mentions, targets });
+        self.modules.push(sink summary.facts);
     }
 
     // For each recorded module, whether the ghost proof has to include it.
