@@ -71,6 +71,37 @@ impl IsrCtx {
     }
 }
 
+// One interrupt a core has taken. Interrupts stay masked until `finish_irq`.
+pub struct Servicing {
+    saved_psr: u64,
+    cpu: u64,
+    irq: u64,
+}
+
+impl Servicing {
+    // The context its service routine runs with.
+    pub fn context(in self) -> IsrCtx {
+        IsrCtx { cpu: self.cpu, irq: self.irq }
+    }
+}
+
+pub enum NextIrq {
+    NoIrq,
+    NextService(Servicing),
+}
+
+// The result of unmasking without delivering. `deliver` says that raised
+// interrupts became deliverable.
+pub linear enum Unmasked {
+    UnmaskedCore {
+        deliver: bool,
+    },
+    UnmaskRefused {
+        guard: IrqGuard,
+        error: IrqError,
+    },
+}
+
 // The interrupt service routines of one core. A handler sees only its
 // context, and runs with interrupts masked.
 pub trait IsrHandlers {
@@ -133,10 +164,40 @@ impl Cpu {
 
     // The device raises `irq`: delivered now if unmasked, else held pending.
     pub fn raise_irq[H: IsrHandlers](inout self, inout handlers: H, irq: u64) {
-        self.queue.push(irq);
+        self.post_irq(irq);
         if self.interrupts_enabled() {
             self.deliver_pending(inout handlers);
         }
+    }
+
+    // Holds `irq` pending. A caller that runs its own service routines
+    // follows this with `next_irq` while interrupts are enabled.
+    pub fn post_irq(inout self.{queue}, irq: u64) {
+        self.queue.push(irq);
+    }
+
+    // Takes the oldest pending interrupt. Interrupts are masked until it is
+    // finished, as hardware masks them for the duration of a handler.
+    pub fn next_irq(inout self.{arch, head, id, psr, queue}) -> NextIrq {
+        let irq = match self.queue.try_get(self.head) {
+            Option::Some(v) => v,
+            Option::None => {
+                self.queue.clear();
+                self.head = 0;
+                return NextIrq::NoIrq;
+            },
+        };
+        self.head = self.head +% 1;
+        let saved = self.psr;
+        self.set_enabled(false);
+        NextIrq::NextService(Servicing { saved_psr: saved, cpu: self.id, irq })
+    }
+
+    // Returns from an interrupt: records it and restores the flags word.
+    pub fn finish_irq(inout self.{delivered, psr}, sink servicing: Servicing) {
+        let Servicing { saved_psr, cpu, irq } = servicing;
+        self.delivered.push(irq);
+        self.psr = saved_psr;
     }
 
     fn deliver_pending[H: IsrHandlers](
@@ -144,21 +205,15 @@ impl Cpu {
         inout handlers: H,
     ) {
         loop {
-            let irq = match self.queue.try_get(self.head) {
-                Option::Some(v) => v,
-                Option::None => break,
-            };
-            self.head = self.head +% 1;
-            // Hardware masks interrupts for the duration of the handler.
-            let saved = self.psr;
-            self.set_enabled(false);
-            let ctx = IsrCtx { cpu: self.id, irq };
-            handlers.service(in ctx);
-            self.delivered.push(irq);
-            self.psr = saved;
+            match self.next_irq() {
+                NextIrq::NoIrq => break,
+                NextIrq::NextService(servicing) => {
+                    let ctx = servicing.context();
+                    handlers.service(in ctx);
+                    self.finish_irq(sink servicing);
+                },
+            }
         }
-        self.queue.clear();
-        self.head = 0;
     }
 
     // Masks local interrupts, saving the flags word in the guard.
@@ -181,6 +236,23 @@ impl Cpu {
         inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
         sink guard: IrqGuard,
     ) -> Restored {
+        match self.unmask(inout ledger, sink guard) {
+            Unmasked::UnmaskedCore { deliver } => {
+                if deliver {
+                    self.deliver_pending(inout handlers);
+                }
+                Restored::IrqRestored
+            },
+            Unmasked::UnmaskRefused { guard, error } => Restored::IrqRefused { guard, error },
+        }
+    }
+
+    // `restore_local` for a caller that runs its own service routines.
+    pub fn unmask(
+        inout self.{arch, depth, id, psr},
+        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        sink guard: IrqGuard,
+    ) -> Unmasked {
         let checked = irq_restore_check(
             arch_code(self.arch),
             self.id,
@@ -191,23 +263,20 @@ impl Cpu {
         );
         if checked.status == RESTORE_WRONG_CPU {
             let error = IrqError::IrqWrongCpu { guard_cpu: guard.cpu, cpu: self.id };
-            return Restored::IrqRefused { guard, error };
+            return Unmasked::UnmaskRefused { guard, error };
         }
         if checked.status == RESTORE_OUT_OF_ORDER {
             let error = IrqError::IrqOutOfOrder {
                 guard_depth: guard.depth,
                 current_depth: self.depth,
             };
-            return Restored::IrqRefused { guard, error };
+            return Unmasked::UnmaskRefused { guard, error };
         }
         let IrqGuard { saved_psr, cpu, depth } = guard;
         ledger.discharge(OwnerKind::OwnIrqGuard);
         self.depth = checked.next_depth;
         self.psr = checked.next_psr;
-        if checked.deliver {
-            self.deliver_pending(inout handlers);
-        }
-        Restored::IrqRestored
+        Unmasked::UnmaskedCore { deliver: checked.deliver }
     }
 }
 
