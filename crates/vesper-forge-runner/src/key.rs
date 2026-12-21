@@ -167,6 +167,44 @@ fn port_limit_key(index: u8) -> String {
 }
 
 #[cfg(vesper_port)]
+const DET_OPT_WALL_CLOCK: u8 = 0;
+#[cfg(vesper_port)]
+const DET_OPT_MONOTONIC: u8 = 1;
+#[cfg(vesper_port)]
+const DET_OPT_RANDOM_SEED: u8 = 2;
+
+#[cfg(vesper_port)]
+const LIMIT_OPT_FUEL: u8 = 0;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_MEMORY_BYTES: u8 = 1;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_TABLE_ELEMENTS: u8 = 2;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_INSTANCES: u8 = 3;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_MEMORIES: u8 = 4;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_TABLES: u8 = 5;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_STDIO_BYTES: u8 = 6;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_OUTPUT_BYTES: u8 = 7;
+#[cfg(vesper_port)]
+const LIMIT_OPT_MAX_OUTPUT_ENTRIES: u8 = 8;
+#[cfg(vesper_port)]
+const LIMIT_OPT_WALL_CLOCK_BACKSTOP_NS: u8 = 9;
+#[cfg(vesper_port)]
+const LIMIT_OPT_TRANSPORT_MAX_TOKENS: u8 = 10;
+#[cfg(vesper_port)]
+const LIMIT_OPT_TRANSPORT_MAX_TEXT_BYTES: u8 = 11;
+#[cfg(vesper_port)]
+const LIMIT_OPT_TRANSPORT_MAX_SCOPES_PER_TOKEN: u8 = 12;
+#[cfg(vesper_port)]
+const LIMIT_OPT_TRANSPORT_MAX_TOTAL_SCOPES: u8 = 13;
+#[cfg(vesper_port)]
+const LIMIT_OPT_TRANSPORT_MAX_DIAGNOSTICS: u8 = 14;
+
+#[cfg(vesper_port)]
 const BASE_OPT_KEY_SCHEMA: u8 = 0;
 #[cfg(vesper_port)]
 const BASE_OPT_STEP: u8 = 1;
@@ -249,9 +287,18 @@ fn determinism_options(d: &Determinism) -> [(String, String); 3] {
         random_seed,
     } = *d;
     [
-        (port_determinism_key(0), port_format_u64(wall_clock_ns)),
-        (port_determinism_key(1), port_format_u64(monotonic_ns)),
-        (port_determinism_key(2), port_format_u64(random_seed)),
+        (
+            port_determinism_key(DET_OPT_WALL_CLOCK),
+            port_format_u64(wall_clock_ns),
+        ),
+        (
+            port_determinism_key(DET_OPT_MONOTONIC),
+            port_format_u64(monotonic_ns),
+        ),
+        (
+            port_determinism_key(DET_OPT_RANDOM_SEED),
+            port_format_u64(random_seed),
+        ),
     ]
 }
 
@@ -334,36 +381,63 @@ fn limit_options(l: &ResourceLimits) -> Vec<(String, String)> {
         max_diagnostics,
     } = transport;
     vec![
-        (port_limit_key(0), port_format_u64(*fuel)),
-        (port_limit_key(1), port_format_u64(*max_memory_bytes as u64)),
+        (port_limit_key(LIMIT_OPT_FUEL), port_format_u64(*fuel)),
         (
-            port_limit_key(2),
+            port_limit_key(LIMIT_OPT_MAX_MEMORY_BYTES),
+            port_format_u64(*max_memory_bytes as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_MAX_TABLE_ELEMENTS),
             port_format_u64(*max_table_elements as u64),
         ),
-        (port_limit_key(3), port_format_u64(*max_instances as u64)),
-        (port_limit_key(4), port_format_u64(*max_memories as u64)),
-        (port_limit_key(5), port_format_u64(*max_tables as u64)),
-        (port_limit_key(6), port_format_u64(*max_stdio_bytes as u64)),
-        (port_limit_key(7), port_format_u64(*max_output_bytes)),
         (
-            port_limit_key(8),
+            port_limit_key(LIMIT_OPT_MAX_INSTANCES),
+            port_format_u64(*max_instances as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_MAX_MEMORIES),
+            port_format_u64(*max_memories as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_MAX_TABLES),
+            port_format_u64(*max_tables as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_MAX_STDIO_BYTES),
+            port_format_u64(*max_stdio_bytes as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_MAX_OUTPUT_BYTES),
+            port_format_u64(*max_output_bytes),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_MAX_OUTPUT_ENTRIES),
             port_format_u64(*max_output_entries as u64),
         ),
         (
-            port_limit_key(9),
+            port_limit_key(LIMIT_OPT_WALL_CLOCK_BACKSTOP_NS),
             port_format_u128(wall_clock_backstop.as_nanos()),
         ),
-        (port_limit_key(10), port_format_u64(*max_tokens as u64)),
-        (port_limit_key(11), port_format_u64(*max_text_bytes as u64)),
         (
-            port_limit_key(12),
+            port_limit_key(LIMIT_OPT_TRANSPORT_MAX_TOKENS),
+            port_format_u64(*max_tokens as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_TRANSPORT_MAX_TEXT_BYTES),
+            port_format_u64(*max_text_bytes as u64),
+        ),
+        (
+            port_limit_key(LIMIT_OPT_TRANSPORT_MAX_SCOPES_PER_TOKEN),
             port_format_u64(*max_scopes_per_token as u64),
         ),
         (
-            port_limit_key(13),
+            port_limit_key(LIMIT_OPT_TRANSPORT_MAX_TOTAL_SCOPES),
             port_format_u64(*max_total_scopes as u64),
         ),
-        (port_limit_key(14), port_format_u64(*max_diagnostics as u64)),
+        (
+            port_limit_key(LIMIT_OPT_TRANSPORT_MAX_DIAGNOSTICS),
+            port_format_u64(*max_diagnostics as u64),
+        ),
     ]
 }
 
