@@ -1432,17 +1432,49 @@ pub fn verified_stream_program(
     in source: Slice[u8],
     ast_optimize: bool,
 ) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let (program, why) = tagged_stream_program(in path, in source, ast_optimize);
+    verified_stream_parts(sink program, sink why)
+}
+
+fn verified_stream_parts(
+    sink program: Option[Lowered],
+    sink why: ChunkSeq[u8],
+) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) {
+    match program {
+        Option::Some(lw) => {
+            let calls = call_words(in lw.call_rows, in lw.call_pairs);
+            (Option::Some((lw.low, calls)), why)
+        },
+        Option::None => (Option::None, why),
+    }
+}
+
+// Keep the checked object tables for the evaluator. The type interner
+// retains the original receiver types after dispatch is specialized.
+pub fn tagged_stream_program(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let encoded = match standalone_lint_graph(in path, in source) {
         Option::Some(graph) => graph,
         Option::None => return (Option::None, ChunkSeq::new[u8]()),
     };
-    verified_stream_graph(in encoded.as_slice(), ast_optimize)
+    tagged_stream_graph(in encoded.as_slice(), ast_optimize)
 }
 
 pub fn verified_stream_graph(
     in encoded: Slice[u8],
     ast_optimize: bool,
 ) -> (Option[(L, ChunkSeq[u64])], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let (program, why) = tagged_stream_graph(in encoded, ast_optimize);
+    verified_stream_parts(sink program, sink why)
+}
+
+fn tagged_stream_graph(
+    in encoded: Slice[u8],
+    ast_optimize: bool,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let front = assemble_library_front(in encoded, false);
     let front = if ast_optimize {
         let (optimized, why) = optimize_library_front(sink front);
@@ -1454,28 +1486,20 @@ pub fn verified_stream_graph(
         front
     };
     let (checked, why) = check_library_front(sink front);
-    let Lowered {
-        low,
-        call_rows,
-        call_pairs,
-        dyn_out,
-        verifier_graph: _,
-        foreign: _,
-    } = match checked {
+    let mut lw = match checked {
         Option::Some(program) => program,
         Option::None => return (Option::None, why),
     };
-    let mut low = low;
-    if (!dyn_out.vtabs.is_empty() || !dyn_out.stubs.is_empty())
-        && (!stream_objects_supported(in dyn_out, in low.ctx.names, in low.ctx.types)
-            || !lower_tagged_streams(inout low.ast, inout low.ctx, in dyn_out, true))
+    if (!lw.dyn_out.vtabs.is_empty() || !lw.dyn_out.stubs.is_empty())
+        && (!stream_objects_supported(in lw.dyn_out, in lw.low.ctx.names, in lw.low.ctx.types)
+            || !lower_tagged_streams(inout lw.low.ast, inout lw.low.ctx, in lw.dyn_out, true))
     {
         return (Option::None, why);
     }
-    low.explicit_match_fallthrough = true;
-    low.native_effect_row_limit = low.ast.fns.len();
-    lower_all(inout low);
-    (Option::Some((low, call_words(in call_rows, in call_pairs))), why)
+    lw.low.explicit_match_fallthrough = true;
+    lw.low.native_effect_row_limit = lw.low.ast.fns.len();
+    lower_all(inout lw.low);
+    (Option::Some(lw), why)
 }
 
 fn lower_library_front(

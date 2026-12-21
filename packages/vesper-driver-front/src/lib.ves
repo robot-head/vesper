@@ -1,4 +1,6 @@
+use @vesper/ast::contracts::has_contracts;
 use @vesper/ast::hir_json::module_json_words;
+use @vesper/ast::lower::lower_source;
 // @vesper/driver-front: the front of the compile commands' pass sequence.
 // It reads the
 // arguments, opens the host session, loads the input, parses and checks
@@ -49,6 +51,7 @@ use self::host::{
     dh_front_begin,
     dh_has_vsys,
     dh_package_needs_stream_checker,
+    dh_retry_package_check,
     dh_set_vsys,
     dh_text,
     host_session_new,
@@ -238,6 +241,21 @@ pub fn load_input(
     load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
 }
 
+// A rejected proof stays rejected. Recover an independent source diagnostic
+// only when the complete file parses and the contract checker has a finding.
+fn rejected_source(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in bytes)?;
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.t.limited
+        || !lowered.p.d.code.is_empty()
+        || lowered.desync != 0
+        || !has_contracts(in lowered.ast)
+    {
+        return Option::None;
+    }
+    @vesper/check-diagnostics::rejected_contract_detail(in text.as_str(), in lowered.ast)
+}
+
 fn load_with_proofs(
     inout s: HostSession,
     in o: Options,
@@ -298,7 +316,12 @@ fn load_with_proofs(
                 source.truncate(0);
                 source.extend(in text.as_bytes());
             },
-            Preparation::RejectedContract => return error(in VERIFICATION_FAILED.as_bytes()),
+            Preparation::RejectedContract => {
+                if let Option::Some(message) = rejected_source(in source.as_slice()) {
+                    return error(in message.as_slice());
+                }
+                return error(in VERIFICATION_FAILED.as_bytes());
+            },
             Preparation::OrdinarySource => {},
         }
         // `fs::read_to_string` of the file, which the driver has read: its
@@ -543,6 +566,7 @@ pub enum Opened {
 // the check with the source and whether the driver holds its parse.
 pub enum FrontEnd {
     FrontDone(i64),
+    FrontPackageCheck(i64),
     FrontBpf(ChunkSeq[u8]),
     FrontLib(bool),
     FrontChecked(ChunkSeq[u8], bool),
@@ -708,7 +732,14 @@ fn drive_front_with_jit(
         if checked_jit || (o.command == cmd_emit() && native_output(in o)) {
             return FrontEnd::FrontChecked(source, held);
         }
-        return FrontEnd::FrontDone(pass(inout s, step_vsys_run()));
+        let result = step(inout s, step_vsys_run());
+        if package_jit && result == fail_code() && dh_retry_package_check(in s) {
+            return FrontEnd::FrontPackageCheck(result);
+        }
+        if is_failure(result) {
+            return FrontEnd::FrontDone(pass_failed(in s, result));
+        }
+        return FrontEnd::FrontDone(0);
     }
     // Stage 2 checks erased streams and nested sequence borrows in the
     // package compiler before emitting the component.
@@ -724,6 +755,14 @@ fn drive_front_with_jit(
         return FrontEnd::FrontChecked(source, held);
     }
     let r = check(inout s);
+    if package_jit && r == fail_code() && dh_retry_package_check(in s) {
+        // Package JIT reloads and checks the graph before verifying and evaluating it.
+        // Only retry a checker decline with no pending diagnostics.
+        if c == cmd_jit() {
+            return FrontEnd::FrontChecked(source, held);
+        }
+        return FrontEnd::FrontPackageCheck(r);
+    }
     // A checker decline leaves the full Stage 2 compiler to resolve a Wasm
     // source or a verified package with erased streams. It must check the
     // entire input. Diagnostics (positive counts) and panics still exit.

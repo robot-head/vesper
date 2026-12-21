@@ -11,7 +11,9 @@
 
 #![allow(unsafe_code)]
 
-use crate::insn::{RawInsn, pseudo};
+use crate::insn::RawInsn;
+#[cfg(any(not(vesper_port), test))]
+use crate::insn::{LD_IMM64, pseudo};
 use crate::program::{MapDef, Program};
 use std::fmt;
 
@@ -24,6 +26,14 @@ const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_BTF_LOAD: libc::c_long = 18;
 const ATTR_SIZE: usize = 144;
 const LOG_SIZE: usize = 1 << 22;
+#[cfg(any(not(vesper_port), test))]
+const PROG_NAME_MAX: usize = 15;
+const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
+const BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE: u32 = 21;
+#[cfg(any(not(vesper_port), test))]
+const PERCPU_VALUE_ALIGN: usize = 8;
 
 /// An owned kernel file descriptor (map or program).
 #[derive(Debug)]
@@ -87,17 +97,131 @@ fn put_u64(a: &mut [u8; ATTR_SIZE], at: usize, v: u64) {
     a[at..at + 8].copy_from_slice(&v.to_ne_bytes());
 }
 
-fn put_name(a: &mut [u8; ATTR_SIZE], at: usize, name: &str) -> Result<(), LoadError> {
+const RELOC_OK: u64 = 0;
+const RELOC_ERR_MISSING_MAP: u64 = 1;
+const RELOC_ERR_MISSING_SLOT: u64 = 2;
+
+#[cfg(vesper_port)]
+fn name_valid(name: &str) -> bool {
+    crate::port::ffi::program_kernel_name_valid(name)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn name_valid_reference(name: &str) -> bool {
     let b = name.as_bytes();
     // BPF_OBJ_NAME_LEN is 16 including the terminating NUL, and the kernel
     // accepts only [A-Za-z0-9_.].
-    if b.len() > 15
-        || !b
-            .iter()
+    b.len() <= 15
+        && b.iter()
             .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.')
-    {
+}
+
+#[cfg(not(vesper_port))]
+fn name_valid(name: &str) -> bool {
+    name_valid_reference(name)
+}
+
+#[cfg(vesper_port)]
+fn parse_possible_cpus(s: &str) -> Option<usize> {
+    let mut count = 0u64;
+    if crate::port::ffi::program_kernel_parse_possible_cpus(s, &mut count) {
+        usize::try_from(count).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn parse_possible_cpus_reference(s: &str) -> Option<usize> {
+    let mut n = 0usize;
+    for part in s.trim().split(',') {
+        let (lo, hi) = match part.split_once('-') {
+            Some((a, b)) => (a.parse::<usize>(), b.parse::<usize>()),
+            None => (part.parse::<usize>(), part.parse::<usize>()),
+        };
+        match (lo, hi) {
+            (Ok(lo), Ok(hi)) if hi >= lo => n = n.max(hi.checked_add(1)?),
+            _ => return None,
+        }
+    }
+    Some(n)
+}
+
+#[cfg(not(vesper_port))]
+fn parse_possible_cpus(s: &str) -> Option<usize> {
+    parse_possible_cpus_reference(s)
+}
+
+fn is_percpu_map_type(ty: u32) -> bool {
+    matches!(
+        ty,
+        BPF_MAP_TYPE_PERCPU_HASH
+            | BPF_MAP_TYPE_PERCPU_ARRAY
+            | BPF_MAP_TYPE_LRU_PERCPU_HASH
+            | BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE
+    )
+}
+
+#[cfg(vesper_port)]
+fn map_value_len(ty: u32, value_size: u32, cpus: usize) -> usize {
+    crate::port::ffi::program_kernel_map_value_len(ty, value_size, cpus as u64) as usize
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn map_value_len_reference(ty: u32, value_size: u32, cpus: usize) -> usize {
+    if is_percpu_map_type(ty) {
+        (value_size as usize).div_ceil(PERCPU_VALUE_ALIGN) * PERCPU_VALUE_ALIGN * cpus
+    } else {
+        value_size as usize
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn map_value_len(ty: u32, value_size: u32, cpus: usize) -> usize {
+    map_value_len_reference(ty, value_size, cpus)
+}
+
+#[cfg(vesper_port)]
+fn sanitize_prog_name(name: &str) -> String {
+    let bytes = crate::port::ffi::program_kernel_sanitize_prog_name(name);
+    String::from_utf8(bytes).expect("sanitized program name is ASCII")
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn sanitize_prog_name_reference(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(PROG_NAME_MAX)
+        .collect()
+}
+
+#[cfg(not(vesper_port))]
+fn sanitize_prog_name(name: &str) -> String {
+    sanitize_prog_name_reference(name)
+}
+
+#[cfg(vesper_port)]
+fn has_callbacks(insns: &[RawInsn]) -> bool {
+    crate::port::ffi::program_kernel_has_callbacks(insns)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn has_callbacks_reference(insns: &[RawInsn]) -> bool {
+    insns
+        .iter()
+        .any(|i| i.code == LD_IMM64 && i.src == pseudo::FUNC)
+}
+
+#[cfg(not(vesper_port))]
+fn has_callbacks(insns: &[RawInsn]) -> bool {
+    has_callbacks_reference(insns)
+}
+
+fn put_name(a: &mut [u8; ATTR_SIZE], at: usize, name: &str) -> Result<(), LoadError> {
+    if !name_valid(name) {
         return Err(LoadError::Invalid(format!("object name {name:?}")));
     }
+    let b = name.as_bytes();
     a[at..at + b.len()].copy_from_slice(b);
     Ok(())
 }
@@ -145,7 +269,35 @@ pub fn create_map(def: &MapDef) -> Result<Fd, LoadError> {
 }
 
 /// Rewrite map indices in `LD_IMM64 BPF_PSEUDO_MAP_FD` to `fds`.
+#[cfg(vesper_port)]
 pub fn relocate(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> {
+    let mut insns = prog.insns.clone();
+    let reloc_slots: Vec<u64> = prog.map_relocs.iter().map(|&(at, _)| at as u64).collect();
+    let reloc_maps: Vec<u64> = prog.map_relocs.iter().map(|&(_, map)| map as u64).collect();
+    let mut err_val = 0u64;
+    let status = crate::port::ffi::program_kernel_relocate_maps(
+        &mut insns,
+        &reloc_slots,
+        &reloc_maps,
+        fds,
+        &mut err_val,
+    );
+    match status {
+        RELOC_OK => Ok(insns),
+        RELOC_ERR_MISSING_MAP => Err(LoadError::Invalid(format!(
+            "relocation to missing map {err_val}"
+        ))),
+        RELOC_ERR_MISSING_SLOT => Err(LoadError::Invalid(format!(
+            "relocation at missing slot {err_val}"
+        ))),
+        _ => Err(LoadError::Invalid(format!(
+            "slot {err_val} is not a map load"
+        ))),
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn relocate_reference(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> {
     let mut insns = prog.insns.clone();
     for &(at, map) in &prog.map_relocs {
         let fd = *fds
@@ -160,6 +312,11 @@ pub fn relocate(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> 
         slot.imm = fd;
     }
     Ok(insns)
+}
+
+#[cfg(not(vesper_port))]
+pub fn relocate(prog: &Program, fds: &[i32]) -> Result<Vec<RawInsn>, LoadError> {
+    relocate_reference(prog, fds)
 }
 
 /// Create the program's maps, apply CO-RE relocations and kfunc ids
@@ -272,9 +429,7 @@ fn load_inner(
     license.push(0);
     let insn_cnt = u32::try_from(insns.len()).map_err(|_| LoadError::Invalid("too long".into()))?;
     // Programs that pass callbacks need program BTF with func_info.
-    let has_callbacks = insns
-        .iter()
-        .any(|i| i.code == 0x18 && i.src == pseudo::FUNC);
+    let has_callbacks = has_callbacks(&insns);
     let (mut func_info, mut line_info, mut core_relos) = (Vec::new(), Vec::new(), Vec::new());
     let btf_fd = if has_callbacks || kernel_ext {
         let mut p = prog.clone();
@@ -297,12 +452,7 @@ fn load_inner(
     } else {
         None
     };
-    let name: String = prog
-        .name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(15)
-        .collect();
+    let name = sanitize_prog_name(&prog.name);
     // First attempt without a log (a verbose log can overflow and fail an
     // otherwise accepted load with ENOSPC); on rejection, load again with
     // log_level 1 to collect the kernel's reason.
@@ -437,18 +587,7 @@ pub fn test_run_ctx(prog: &Fd, packet: &[u8], ctx_in: Option<&[u8]>) -> Result<T
 pub fn possible_cpus() -> Result<usize, LoadError> {
     let s = std::fs::read_to_string("/sys/devices/system/cpu/possible")
         .map_err(|e| LoadError::Invalid(format!("reading possible CPUs: {e}")))?;
-    let mut n = 0usize;
-    for part in s.trim().split(',') {
-        let (lo, hi) = match part.split_once('-') {
-            Some((a, b)) => (a.parse::<usize>(), b.parse::<usize>()),
-            None => (part.parse::<usize>(), part.parse::<usize>()),
-        };
-        match (lo, hi) {
-            (Ok(lo), Ok(hi)) if hi >= lo => n = n.max(hi + 1),
-            _ => return Err(LoadError::Invalid(format!("bad CPU list {s:?}"))),
-        }
-    }
-    Ok(n)
+    parse_possible_cpus(&s).ok_or_else(|| LoadError::Invalid(format!("bad CPU list {s:?}")))
 }
 
 /// Key size, value size and type of a map, from `BPF_OBJ_GET_INFO_BY_FD`.
@@ -480,13 +619,12 @@ pub fn lookup(map: &Fd, key: &[u8]) -> Result<Option<Vec<u8>>, LoadError> {
             key.len()
         )));
     }
-    // BPF_MAP_TYPE_PERCPU_HASH, _PERCPU_ARRAY, _LRU_PERCPU_HASH,
-    // _PERCPU_CGROUP_STORAGE
-    let value_len = if matches!(ty, 5 | 6 | 10 | 21) {
-        (value_size as usize).div_ceil(8) * 8 * possible_cpus()?
+    let cpus = if is_percpu_map_type(ty) {
+        possible_cpus()?
     } else {
-        value_size as usize
+        0
     };
+    let value_len = map_value_len(ty, value_size, cpus);
     let mut value = vec![0u8; value_len];
     let mut a = [0u8; ATTR_SIZE];
     put_u32(&mut a, 0, map.raw() as u32);
@@ -638,6 +776,169 @@ pub fn load_btf(btf: &[u8]) -> Result<Fd, LoadError> {
                 errno: e,
                 log: String::from_utf8_lossy(&log[..end]).into_owned(),
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::ProgramType;
+
+    #[test]
+    fn vesper_kernel_helpers_match_reference() {
+        let names = [
+            "",
+            "a",
+            "map_0.test",
+            "0123456789abcde",
+            "0123456789abcdef",
+            "bad-name",
+            "bad name",
+            "bad/name",
+            "AZaz09_.",
+            "non_ascii_\u{00e9}",
+            "nul\0byte",
+        ];
+        for name in names {
+            assert_eq!(name_valid(name), name_valid_reference(name), "{name:?}");
+        }
+
+        let map_load = RawInsn {
+            code: 0x18,
+            dst: 1,
+            src: pseudo::MAP_FD,
+            off: 0,
+            imm: 0,
+        };
+        let other = RawInsn {
+            code: 0x18,
+            dst: 1,
+            src: 0,
+            off: 0,
+            imm: 9,
+        };
+        let mk_prog = |insns: Vec<RawInsn>, map_relocs: Vec<(usize, usize)>| Program {
+            name: "test".to_owned(),
+            prog_type: ProgramType::Xdp,
+            license: "Dual MIT/GPL".to_owned(),
+            maps: Vec::new(),
+            insns,
+            map_relocs,
+            core_relos: Vec::new(),
+            kfuncs: Vec::new(),
+            lines: Vec::new(),
+            functions: Vec::new(),
+            attach: String::new(),
+        };
+
+        let cases = [
+            (
+                mk_prog(vec![map_load, map_load], vec![(0, 0), (1, 1)]),
+                vec![7, 13],
+            ),
+            (mk_prog(vec![map_load], vec![(0, 1)]), vec![7]),
+            (mk_prog(vec![map_load], vec![(2, 0)]), vec![7]),
+            (mk_prog(vec![other], vec![(0, 0)]), vec![7]),
+            (mk_prog(vec![], vec![]), vec![]),
+        ];
+        for (prog, fds) in cases {
+            assert_eq!(relocate(&prog, &fds), relocate_reference(&prog, &fds));
+        }
+
+        let cpu_lists = [
+            "0",
+            "0-7",
+            "0-3,8-11",
+            "0,2,4-6,15\n",
+            "  1-1,3  \t\r\n",
+            "10-12,0-2",
+            "+0-+3",
+            "",
+            "   \n",
+            "0-",
+            "-3",
+            "3-1",
+            "0-3,",
+            ",0-3",
+            "0-1-2",
+            "0 - 3",
+            "abc",
+            "0,abc",
+            "18446744073709551615",
+            "18446744073709551616",
+        ];
+        for s in cpu_lists {
+            assert_eq!(
+                parse_possible_cpus(s),
+                parse_possible_cpus_reference(s),
+                "parse_possible_cpus({s:?})"
+            );
+        }
+
+        let map_types = [0u32, 1, 2, 5, 6, 9, 10, 20, 21, 22, 27];
+        let value_sizes = [0u32, 1, 4, 7, 8, 9, 15, 16, 17, 64, 512];
+        let cpu_counts = [0usize, 1, 2, 8, 64];
+        for ty in map_types {
+            for value_size in value_sizes {
+                for cpus in cpu_counts {
+                    assert_eq!(
+                        map_value_len(ty, value_size, cpus),
+                        map_value_len_reference(ty, value_size, cpus),
+                        "map_value_len({ty}, {value_size}, {cpus})"
+                    );
+                }
+            }
+        }
+
+        let prog_names = [
+            "",
+            "xdp_pass",
+            "0123456789abcde",
+            "0123456789abcdef",
+            "a-b.c/d e_f!g@h#i$j%k",
+            "---...///",
+            "non_ascii_\u{00e9}_end",
+            "___12345678901234567890",
+            "nul\0byte_name",
+        ];
+        for name in prog_names {
+            assert_eq!(
+                sanitize_prog_name(name),
+                sanitize_prog_name_reference(name),
+                "sanitize_prog_name({name:?})"
+            );
+        }
+
+        let callback = RawInsn {
+            code: LD_IMM64,
+            dst: 1,
+            src: pseudo::FUNC,
+            off: 0,
+            imm: 0,
+        };
+        let wrong_code = RawInsn {
+            code: 0x07,
+            dst: 1,
+            src: pseudo::FUNC,
+            off: 0,
+            imm: 0,
+        };
+        let insn_cases: &[&[RawInsn]] = &[
+            &[],
+            &[map_load],
+            &[other],
+            &[wrong_code],
+            &[callback],
+            &[map_load, other, callback],
+            &[other, wrong_code, map_load],
+        ];
+        for insns in insn_cases {
+            assert_eq!(
+                has_callbacks(insns),
+                has_callbacks_reference(insns),
+                "has_callbacks({insns:?})"
+            );
         }
     }
 }
