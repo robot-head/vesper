@@ -299,20 +299,14 @@ impl Col {
             Col::Struct(children) => children.iter().map(Col::body_bound).sum(),
             Col::ListU64(v) => v
                 .iter()
-                .map(|x| variable(list_bytes::<u64>(x.as_deref())))
+                .map(|x| variable(x.as_ref().map_or(0, Vec::len) * size_of::<u64>()))
                 .sum(),
             Col::ListF64(v) => v
                 .iter()
-                .map(|x| variable(list_bytes::<f64>(x.as_deref())))
+                .map(|x| variable(x.as_ref().map_or(0, Vec::len) * size_of::<f64>()))
                 .sum(),
         }
     }
-}
-
-/// One list cell's items: their values and their validity bits.
-fn list_bytes<T>(items: Option<&[T]>) -> usize {
-    let len = items.map_or(0, <[T]>::len);
-    len * size_of::<T>() + len.div_ceil(u8::BITS as usize)
 }
 
 /// Byte length of a null cell.
@@ -322,9 +316,6 @@ const NULL_CELL: i64 = -1;
 const BYTES_PER_CELL_BOUND: usize = 16;
 /// Largest IPC message body the writer emits.
 const MAX_BODY_BYTES: usize = 64 << 20;
-/// Of those bytes, what a batch's cells leave free: the writer counts the
-/// message metadata and buffer padding against the same limit.
-const MESSAGE_OVERHEAD_BYTES: usize = 64 << 10;
 
 /// One record batch's cells in schema order.
 #[derive(Default)]
@@ -547,8 +538,7 @@ impl StreamSet {
                     Limit::Related => EncodeError::RelatedRowLimit(plan.kind.ty),
                 });
             }
-            let cells = plan.cols.iter().map(Col::body_bound).sum::<usize>();
-            if cells > MAX_BODY_BYTES - MESSAGE_OVERHEAD_BYTES {
+            if plan.cols.iter().map(Col::body_bound).sum::<usize>() > MAX_BODY_BYTES {
                 return Err(EncodeError::PayloadTooLarge(plan.kind.ty));
             }
             let mut dicts = Vec::new();
