@@ -10,8 +10,9 @@ it prints the byte count, delimiter count and XOR.
 The scanner and its report are described by
 [`@vesper/simd`](../packages/vesper-simd/README.md), which also writes it as a
 block program encoded by the Vesper native backend, as machine code and as
-x86_64 and AArch64 Linux ELF objects; there is no JIT compiler and no
-Cranelift.
+x86_64 and AArch64 Linux ELF objects. A program runs the machine code through
+[`@vesper/simd-host`](../packages/vesper-simd-host/src/loaded.ves), which checks
+the CPU and maps it; there is no JIT compiler and no Cranelift.
 
 The command runs on x86-64 and AArch64 hosts whose compile target includes
 Baseline128 (SSE4.2 and NEON). Other hosts, and the AVX2, AVX-512, SVE2 and RVV

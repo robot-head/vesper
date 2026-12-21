@@ -1,0 +1,109 @@
+// The loaded Baseline128 scanner: the machine code of @vesper/simd for this
+// host, in an executable mapping that c/loaded.c owns, behind a run-time check
+// of the CPU's features. `@vesper/simd::scan` is the scanner compiled from
+// source; this one runs the emitted block program itself.
+use @vesper/simd::vvec::{ScanCounts};
+use @vesper/simd::{
+    Arch,
+    CodeMetadata,
+    Profile,
+    SimdError,
+    Support,
+    Target,
+    check_features,
+    metadata,
+    profile_support,
+    scanner_code,
+    support_error,
+};
+
+// The feature bits of `vesper_scanner_features`.
+const FEATURE_SSE3: u32 = 1;
+const FEATURE_SSSE3: u32 = 2;
+const FEATURE_SSE41: u32 = 4;
+const FEATURE_SSE42: u32 = 8;
+const FEATURE_NEON: u32 = 16;
+
+// The longest host triple.
+const TRIPLE_CAPACITY: u64 = 32;
+
+// The mapped scanner and what a cache of its code keys on. `unload` releases
+// the mapping.
+pub linear struct Scanner {
+    image: ScannerImage,
+    pub metadata: CodeMetadata,
+}
+
+fn code_target() -> u64 eff [Ffi[LoadedScanner]] {
+    widen_u64(LoadedScanner::vesper_scanner_code_target())
+}
+
+fn host_arch() -> u64 eff [Ffi[LoadedScanner]] {
+    let target = code_target();
+    if target == Target::X86_64 || target == Target::X86_64Windows {
+        Arch::X86_64
+    } else if target == Target::Aarch64 {
+        Arch::Aarch64
+    } else {
+        Arch::Other
+    }
+}
+
+// Whether `profile` has a loadable scanner on this host, as a `Support`.
+pub fn host_support(profile: u64) -> u64 eff [Ffi[LoadedScanner]] {
+    let features = LoadedScanner::vesper_scanner_features();
+    let checked = check_features(
+        host_arch(),
+        (features & FEATURE_SSE3) != 0,
+        (features & FEATURE_SSSE3) != 0,
+        (features & FEATURE_SSE41) != 0,
+        (features & FEATURE_SSE42) != 0,
+        (features & FEATURE_NEON) != 0,
+    );
+    profile_support(profile, widen_u64(LoadedScanner::vesper_scanner_pointer_bits()), checked)
+}
+
+fn host_triple() -> ChunkSeq[u8] eff [Ffi[LoadedScanner]] {
+    let mut name: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](TRIPLE_CAPACITY);
+    name.resize(TRIPLE_CAPACITY, 0);
+    let len = LoadedScanner::vesper_scanner_triple(inout name.as_slice_mut());
+    name.resize(len, 0);
+    name
+}
+
+// The scanner of `profile`, mapped for this host. Refused profiles and hosts
+// raise before anything is mapped.
+pub fn load(profile: u64) -> Scanner eff [Fail[SimdError], Ffi[LoadedScanner]] {
+    match support_error(host_support(profile), profile) {
+        Option::Some(e) => Fail::raise(sink e),
+        Option::None => {},
+    }
+    let target = code_target();
+    let code = scanner_code(target);
+    let image = match LoadedScanner::vesper_scanner_load(in code.as_slice()) {
+        Option::Some(image) => image,
+        Option::None => Fail::raise(SimdError::Codegen(target)),
+    };
+    let mut cached = metadata(target);
+    cached.target = host_triple();
+    Scanner { image, metadata: cached }
+}
+
+// Delimiter count and XOR of `data` by the mapped scanner.
+pub fn scan(in scanner: Scanner, in data: Slice[u8], delimiter: u8) -> ScanCounts
+    eff [Ffi[LoadedScanner]] {
+    let mut xor: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](1);
+    xor.push(0);
+    let matches = LoadedScanner::vesper_scanner_call(
+        in scanner.image,
+        in data,
+        delimiter,
+        inout xor.as_slice_mut(),
+    );
+    ScanCounts { matches, xor: xor.try_get(0).unwrap_or(0) }
+}
+
+pub fn unload(sink scanner: Scanner) eff [Ffi[LoadedScanner]] {
+    let Scanner { image, metadata: _ } = scanner;
+    let _ = LoadedScanner::vesper_scanner_unload(sink image);
+}
