@@ -5,60 +5,19 @@
 // The pages have no integrity checksum, so untrusted assets are
 // authenticated before decoding.
 
-use @vesper/ignis-vulkan::format::ASPECT_COLOR;
-use @vesper/ignis-vulkan::shader::BindingKind;
-use @vesper/ignis-vulkan::translate::{
-    IMAGE_GENERAL,
-    IMAGE_UNDEFINED,
-    QUEUE_DIRECT,
-    STAGE_COMPUTE_SHADER,
-    STAGE_HOST,
-    STAGE_NONE,
-    VK_ACCESS_NONE,
-    VK_ACCESS_SHADER_STORAGE_WRITE,
-};
+use @vesper/ignis-vulkan::translate::IMAGE_GENERAL;
 use self::device::{Device, FLAG_HOST_IMAGE_COPY, has_flag};
 use self::error::{Desc, Kind, VkError, fail_with, internal_status, is_ok, status_ok};
-use self::layout::{ACCESS_HOST_READ, ImageUsage, QUEUE_FAMILY_IGNORED};
+use self::kernel::{KernelImage, inputs_new, inputs_push, no_image, run_kernel};
+use self::layout::ImageUsage;
 use self::objects::{
-    CommandAllocator,
-    GpuBuffer,
     GpuTexture,
-    allocator_buffer,
-    allocator_create,
-    allocator_destroy,
-    allocator_ensure_buffers,
-    buffer_create,
-    buffer_destroy,
-    buffer_handle,
-    buffer_read,
-    buffer_write,
     texture_create_with,
     texture_destroy,
     texture_image,
     texture_info_new,
     texture_set_layout,
     texture_view,
-};
-use self::pipeline::{ComputePipeline, compute_pipeline, pipeline_destroy};
-use self::queue::{
-    Barrier,
-    Binding,
-    Dispatch,
-    ImageDep,
-    Op,
-    Point,
-    Queue,
-    Timeline,
-    queue_of,
-    record,
-    record_image_dependency,
-    recording_new,
-    submit,
-    timeline_create,
-    timeline_destroy,
-    timeline_wait,
-    wait_idle,
 };
 
 const ENTRY: Str = "decompress";
@@ -69,21 +28,15 @@ const WORD: u64 = 4;
 const MIN_INPUT_BYTES: u64 = 128;
 const MAX_INPUT_BYTES: u64 = 2 * PAGE_BYTES;
 pub const GDEFLATE_MAX_BATCH: u64 = 128;
-// Input start and end words, output word and decoded bytes.
-const DIRECTORY_WORDS: u64 = 4;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u32 = 255;
-// The largest `minStorageBufferOffsetAlignment` a device may require.
-const OFFSET_ALIGNMENT: u64 = 256;
-const WAIT_TIMEOUT_NS: u64 = 30000000000;
-// The timeline value of the one submission.
-const DONE_VALUE: u64 = 1;
 
 // The pages of one decode, in output order.
 pub struct PageBatch {
     // The compressed pages back to back.
     pub input: ChunkSeq[u8],
-    // `DIRECTORY_WORDS` little-endian words per page.
+    // Four little-endian words per page: the input's start and end words, the
+    // output word and the decoded bytes.
     pub directory: ChunkSeq[u8],
     // The decoded bytes of each page.
     pub sizes: ChunkSeq[u64],
@@ -153,38 +106,6 @@ pub fn batch_add(inout b: PageBatch, in bytes: Slice[u8], decoded_bytes: u64) ->
     }
 }
 
-// Where the three storage ranges sit in the one buffer.
-copy struct Ranges {
-    input_bytes: u64,
-    directory_at: u64,
-    directory_bytes: u64,
-    output_at: u64,
-    output_bytes: u64,
-}
-
-fn align(at: u64) -> u64 eff [Fail[ArithOverflow]] {
-    (at + OFFSET_ALIGNMENT - 1) / OFFSET_ALIGNMENT * OFFSET_ALIGNMENT
-}
-
-fn ranges_of(in b: PageBatch) -> Ranges eff [Fail[ArithOverflow]] {
-    let input_bytes = b.input.len();
-    let directory_at = align(input_bytes);
-    let directory_bytes = b.directory.len();
-    let output_at = align(directory_at + directory_bytes);
-    let output_bytes = b.output_words * WORD;
-    Ranges { input_bytes, directory_at, directory_bytes, output_at, output_bytes }
-}
-
-// The image a decode writes, or zero handles for none.
-copy struct Target {
-    image: u64,
-    view: u64,
-}
-
-fn storage(buffer: u64, offset: u64, range: u64) -> Binding {
-    Binding { kind: BindingKind::StorageBuffer, resource: buffer, offset, range, layout: 0 }
-}
-
 fn little_word(in data: Slice[u8], at: u64) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut value: u64 = 0;
     let mut scale: u64 = 1;
@@ -213,305 +134,47 @@ fn collect(in b: PageBatch, in raw: Slice[u8], inout r#out: ChunkSeq[u8]) -> boo
     true
 }
 
-// Records, submits and waits for the decode.
-fn dispatch(
-    in d: Device,
-    command: u64,
-    buffer: u64,
-    in ranges: Ranges,
-    pipeline: ComputePipeline,
-    target: Target,
-    groups: u32,
-    queue: Queue,
-    timeline: Timeline,
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let mut r = recording_new();
-    r.bindings.push(storage(buffer, 0, ranges.input_bytes));
-    r.bindings.push(storage(buffer, ranges.directory_at, ranges.directory_bytes));
-    r.bindings.push(storage(buffer, ranges.output_at, ranges.output_bytes));
-    if target.image != 0 {
-        record_image_dependency(
-            inout r,
-            ImageDep {
-                image: target.image,
-                aspect: ASPECT_COLOR,
-                base_mip: 0,
-                mip_count: 1,
-                base_layer: 0,
-                layer_count: 1,
-                old_layout: IMAGE_UNDEFINED,
-                new_layout: IMAGE_GENERAL,
-                barrier: Barrier {
-                    src_stage: STAGE_NONE,
-                    src_access: VK_ACCESS_NONE,
-                    dst_stage: STAGE_COMPUTE_SHADER,
-                    dst_access: VK_ACCESS_SHADER_STORAGE_WRITE,
-                },
-                src_family: QUEUE_FAMILY_IGNORED,
-                dst_family: QUEUE_FAMILY_IGNORED,
-            },
-        );
-        r.bindings.push(Binding {
-            kind: BindingKind::StorageTexture,
-            resource: target.view,
-            offset: 0,
-            range: 0,
-            layout: IMAGE_GENERAL,
-        });
-    }
-    r.ops.push(Op::Dispatch(Dispatch {
-        pipeline,
-        first: 0,
-        count: r.bindings.len(),
-        groups_x: groups,
-        groups_y: 1,
-        groups_z: 1,
-    }));
-    r.ops.push(Op::Barrier(Barrier {
-        src_stage: STAGE_COMPUTE_SHADER,
-        src_access: VK_ACCESS_SHADER_STORAGE_WRITE,
-        dst_stage: STAGE_HOST,
-        dst_access: ACCESS_HOST_READ,
-    }));
-    let recorded = record(in d, command, in r);
-    if !is_ok(recorded) {
-        return recorded;
-    }
-    let done = Point { semaphore: timeline.semaphore, value: DONE_VALUE };
-    let waits = ChunkSeq::new[Point]();
-    let mut signals = ChunkSeq::new[Point]();
-    signals.push(done);
-    let mut status = submit(queue, command, in waits.as_slice(), in signals.as_slice());
-    if is_ok(status) {
-        status = timeline_wait(in d, done, WAIT_TIMEOUT_NS);
-    }
-    if !is_ok(status) {
-        // The command may still run; it must end before its pool and the
-        // objects it names are destroyed.
-        let idle = wait_idle(in d);
-    }
-    status
-}
-
-fn run_commands(
-    in d: Device,
-    inout a: CommandAllocator,
-    in buffer: GpuBuffer,
-    in ranges: Ranges,
-    pipeline: ComputePipeline,
-    target: Target,
-    groups: u32,
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let ensured = allocator_ensure_buffers(in d, inout a, 1);
-    if !is_ok(ensured) {
-        return ensured;
-    }
-    let command = match allocator_buffer(in a, 0) {
-        Option::Some(command) => command,
-        Option::None => 0,
-    };
-    let queue = queue_of(in d, QUEUE_DIRECT);
-    let timeline = timeline_create(in d);
-    let status = dispatch(
-        in d,
-        command,
-        buffer_handle(in buffer),
-        in ranges,
-        pipeline,
-        target,
-        groups,
-        queue,
-        timeline,
-    );
-    timeline_destroy(in d, timeline);
-    status
-}
-
-fn with_allocator(
-    in d: Device,
-    in buffer: GpuBuffer,
-    in ranges: Ranges,
-    pipeline: ComputePipeline,
-    target: Target,
-    groups: u32,
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
-    handle Fail[VkError] in {
-        handle Fail[RuntimeError] in {
-            handle Fail[ArithOverflow] in {
-                let mut a = allocator_create(in d, QUEUE_DIRECT);
-                let status = run_status(
-                    in d,
-                    inout a,
-                    in buffer,
-                    in ranges,
-                    pipeline,
-                    target,
-                    groups,
-                );
-                allocator_destroy(in d, sink a);
-                status
-            } with {
-                return status => status,
-                raise(_, _) => internal_status(),
-            }
-        } with {
-            return status => status,
-            raise(_, _) => internal_status(),
-        }
-    } with {
-        return status => status,
-        raise(e, k) => e,
-    }
-}
-
-// `run_commands` as a status, so its caller still owns the allocator.
-fn run_status(
-    in d: Device,
-    inout a: CommandAllocator,
-    in buffer: GpuBuffer,
-    in ranges: Ranges,
-    pipeline: ComputePipeline,
-    target: Target,
-    groups: u32,
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
-    handle Fail[VkError] in {
-        handle Fail[RuntimeError] in {
-            handle Fail[ArithOverflow] in {
-                run_commands(in d, inout a, in buffer, in ranges, pipeline, target, groups)
-            } with {
-                return status => status,
-                raise(_, _) => internal_status(),
-            }
-        } with {
-            return status => status,
-            raise(_, _) => internal_status(),
-        }
-    } with {
-        return status => status,
-        raise(e, k) => e,
-    }
-}
-
-fn run_in_buffer(
-    in d: Device,
-    in buffer: GpuBuffer,
-    in b: PageBatch,
-    in ranges: Ranges,
-    pipeline: ComputePipeline,
-    target: Target,
-    inout r#out: ChunkSeq[u8],
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
-    buffer_write(in buffer, 0, in b.input.as_slice());
-    buffer_write(in buffer, ranges.directory_at, in b.directory.as_slice());
-    let status = with_allocator(
-        in d,
-        in buffer,
-        in ranges,
-        pipeline,
-        target,
-        narrow_u32(b.sizes.len()),
-    );
-    if !is_ok(status) {
-        return status;
-    }
-    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    raw.resize(ranges.output_bytes, 0);
-    buffer_read(in buffer, ranges.output_at, inout raw.as_slice_mut());
-    if collect(in b, in raw.as_slice(), inout r#out) {
-        status_ok()
-    } else {
-        VkError { kind: Kind::InvalidDesc, detail: Desc::GdeflateStream, code: 0 }
-    }
-}
-
-fn buffer_status(
-    in d: Device,
-    in buffer: GpuBuffer,
-    in b: PageBatch,
-    in ranges: Ranges,
-    pipeline: ComputePipeline,
-    target: Target,
-    inout r#out: ChunkSeq[u8],
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
-    handle Fail[VkError] in {
-        handle Fail[RuntimeError] in {
-            handle Fail[ArithOverflow] in {
-                run_in_buffer(in d, in buffer, in b, in ranges, pipeline, target, inout r#out)
-            } with {
-                return status => status,
-                raise(_, _) => internal_status(),
-            }
-        } with {
-            return status => status,
-            raise(_, _) => internal_status(),
-        }
-    } with {
-        return status => status,
-        raise(e, k) => e,
-    }
-}
-
-fn with_buffer(
-    in d: Device,
-    in b: PageBatch,
-    pipeline: ComputePipeline,
-    target: Target,
-    inout r#out: ChunkSeq[u8],
-) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
-    handle Fail[VkError] in {
-        handle Fail[RuntimeError] in {
-            handle Fail[ArithOverflow] in {
-                let ranges = ranges_of(in b);
-                let buffer = buffer_create(in d, ranges.output_at + ranges.output_bytes, 0);
-                let status = buffer_status(
-                    in d,
-                    in buffer,
-                    in b,
-                    in ranges,
-                    pipeline,
-                    target,
-                    inout r#out,
-                );
-                buffer_destroy(in d, sink buffer);
-                status
-            } with {
-                return status => status,
-                raise(_, _) => internal_status(),
-            }
-        } with {
-            return status => status,
-            raise(_, _) => internal_status(),
-        }
-    } with {
-        return status => status,
-        raise(e, k) => e,
-    }
-}
-
 fn run_batch(
     in d: Device,
     in spirv: Slice[u8],
     in b: PageBatch,
-    target: Target,
+    image: KernelImage,
     inout r#out: ChunkSeq[u8],
 ) -> VkError eff [Ffi[IgnisVk], Ffi[LibC]] {
     if b.sizes.len() == 0 {
         return VkError { kind: Kind::Limit, detail: Desc::GdeflateBatch, code: 0 };
     }
-    let mut kinds = ChunkSeq::new[BindingKind]();
-    kinds.push(BindingKind::StorageBuffer);
-    kinds.push(BindingKind::StorageBuffer);
-    kinds.push(BindingKind::StorageBuffer);
-    if target.image != 0 {
-        kinds.push(BindingKind::StorageTexture);
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let mut inputs = inputs_new();
+            inputs_push(inout inputs, in b.input.as_slice());
+            inputs_push(inout inputs, in b.directory.as_slice());
+            let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let status = run_kernel(
+                in d,
+                in spirv,
+                in ENTRY.as_bytes(),
+                in inputs,
+                b.output_words * WORD,
+                image,
+                narrow_u32(b.sizes.len()),
+                inout raw,
+            );
+            if !is_ok(status) {
+                status
+            } else if collect(in b, in raw.as_slice(), inout r#out) {
+                status_ok()
+            } else {
+                VkError { kind: Kind::InvalidDesc, detail: Desc::GdeflateStream, code: 0 }
+            }
+        } with {
+            return status => status,
+            raise(_, _) => internal_status(),
+        }
+    } with {
+        return status => status,
+        raise(_, _) => internal_status(),
     }
-    let built = compute_pipeline(in d, in spirv, in ENTRY.as_bytes(), in kinds.as_slice());
-    if !is_ok(built.status) {
-        return built.status;
-    }
-    let status = with_buffer(in d, in b, built.made, target, inout r#out);
-    pipeline_destroy(in d, built.made);
-    status
 }
 
 // The pages of a decode, concatenated.
@@ -524,7 +187,7 @@ pub struct Decoded {
 pub fn decompress_pages(in d: Device, in spirv: Slice[u8], in b: PageBatch) -> Decoded
     eff [Ffi[IgnisVk], Ffi[LibC]] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let status = run_batch(in d, in spirv, in b, Target { image: 0, view: 0 }, inout bytes);
+    let status = run_batch(in d, in spirv, in b, no_image(), inout bytes);
     Decoded { status, bytes }
 }
 
@@ -570,9 +233,9 @@ pub fn decompress_rgba8(
         0
     };
     let mut t = texture_create_with(in d, texture_info_new(width, height), usage);
-    let target = Target { image: texture_image(in t), view: texture_view(in t) };
+    let image = KernelImage { image: texture_image(in t), view: texture_view(in t) };
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let status = run_batch(in d, in spirv, in b, target, inout bytes);
+    let status = run_batch(in d, in spirv, in b, image, inout bytes);
     if !is_ok(status) {
         texture_destroy(in d, sink t);
         return fail_with(status.kind, status.detail, status.code);

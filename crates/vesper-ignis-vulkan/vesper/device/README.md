@@ -7,6 +7,7 @@ The Vulkan instance, logical device and owned GPU objects of the Ignis Vulkan ba
 | `device.ves` | instance creation with the optional Khronos validation and synchronization-validation layers, the window-system and external-handle extensions the device offers, physical-device selection (Vulkan 1.3, timeline semaphores, synchronization2, dynamic rendering, push descriptors), queue families and device creation |
 | `objects.ves` | linear `GpuBuffer`, `GpuTexture` with per-subresource layout tracking, and `CommandAllocator` with its buffers and split-barrier events |
 | `host_copy.ves` | RGBA8 uploads and downloads with `VK_EXT_host_image_copy`, where the device has it |
+| `kernel.ves` | one waited dispatch of a compute kernel over storage buffers and an optional storage image |
 | `gdeflate.ves` | GDeflate pages decoded on the GPU into bytes or an RGBA8 texture, with the SPIR-V of `../../shaders/scene/gdeflate.slang` that the caller passes |
 | `pipeline.ves` | compute pipelines with a push-descriptor set layout built from a shader's reflected bindings |
 | `graphics.ves` | graphics pipelines for dynamic rendering with color, depth and stencil attachments, and the recording of one draw |
