@@ -53,7 +53,8 @@
 //! publication therefore rests on broker-side fencing, not on a time window.
 //! Readers must read committed.
 use super::cdc::CdcPolicy;
-use super::client::{Client, ProducerState};
+use super::client::Client;
+use super::producer::ProducerState;
 use super::sink::{CommitRecord, CommitSink};
 use super::wire::{
     ConnSettings, EARLIEST_TIMESTAMP, Fail, KResult, LATEST_TIMESTAMP, NO_GENERATION,
