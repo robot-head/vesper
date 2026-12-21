@@ -28,8 +28,6 @@ mod codec;
 mod kafka;
 #[path = "kafka_bench.rs"]
 mod kafka_bench;
-#[path = "kafka_membership.rs"]
-mod membership;
 #[path = "kafka_producer.rs"]
 mod producer;
 pub use kafka::{
@@ -38,8 +36,6 @@ pub use kafka::{
     KafkaSink, KafkaSinkConfig, KafkaSinkStats, KafkaSource, KafkaSourceLimits, KafkaSourceStats,
     KafkaTls, PublishFault, SaslMechanism, cdc_value, kafka_record, read_kafka_output,
 };
-#[path = "kafka_epochs.rs"]
-mod epochs;
 #[path = "kafka_group.rs"]
 mod kafka_group;
 pub use kafka_group::{GroupPoll, KafkaGroupConfig, KafkaGroupSource};

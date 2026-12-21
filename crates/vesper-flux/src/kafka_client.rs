@@ -4,7 +4,6 @@
 //! idempotent / transactional producer and classic consumer-group
 //! membership.
 use super::codec::{self, Head};
-use super::membership::GroupLink;
 use super::producer::ProducerLink;
 use super::wire::{Conn, ConnSettings, Fail, KResult, KafkaRecord, api, code};
 use crate::Error;
@@ -15,6 +14,9 @@ use std::time::{Duration, Instant};
 /// Coordinator kinds (FindCoordinator key_type).
 pub(crate) const GROUP: i8 = 0;
 pub(crate) const TXN: i8 = 1;
+
+/// How much longer than the rebalance timeout a group join may block.
+const JOIN_SLACK: Duration = Duration::from_secs(5);
 
 /// One partition's fetch result.
 #[derive(Debug)]
@@ -381,6 +383,71 @@ impl Client {
     }
 
     // ------------------------------------------------------------------
+    // Group membership (classic protocol)
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn join_group(
+        &mut self,
+        group: &str,
+        member_id: &str,
+        instance_id: Option<&str>,
+        session_timeout: Duration,
+        rebalance_timeout: Duration,
+        protocol: &str,
+        metadata: &[u8],
+    ) -> KResult<Joined> {
+        let ms =
+            |d: Duration| i32::try_from(d.as_millis()).map_err(|_| Fail::Local(Error::Overflow));
+        let (st, rt) = (ms(session_timeout)?, ms(rebalance_timeout)?);
+        self.set_read_timeout(GROUP, group, rebalance_timeout + JOIN_SLACK)?;
+        let body = self.coord_call(GROUP, group, api::JOIN_GROUP, |h| {
+            codec::join_group_request(h, group, st, rt, member_id, instance_id, protocol, metadata)
+        })?;
+        codec::join_group(&body)
+    }
+
+    pub(crate) fn sync_group(
+        &mut self,
+        group: &str,
+        generation: i32,
+        member_id: &str,
+        instance_id: Option<&str>,
+        assignments: &[(String, Vec<u8>)],
+    ) -> KResult<Vec<u8>> {
+        let body = self.coord_call(GROUP, group, api::SYNC_GROUP, |h| {
+            codec::sync_group_request(h, group, generation, member_id, instance_id, assignments)
+        })?;
+        codec::sync_group(&body)
+    }
+
+    /// `Ok(())`, or the broker's code (27 rebalance in progress, 22, 25).
+    pub(crate) fn heartbeat(
+        &mut self,
+        group: &str,
+        generation: i32,
+        member_id: &str,
+        instance_id: Option<&str>,
+    ) -> KResult<()> {
+        let body = self.coord_call(GROUP, group, api::HEARTBEAT, |h| {
+            codec::heartbeat_request(h, group, generation, member_id, instance_id)
+        })?;
+        codec::code(&body, "heartbeat")
+    }
+
+    pub(crate) fn leave_group(
+        &mut self,
+        group: &str,
+        member_id: &str,
+        instance_id: Option<&str>,
+    ) -> KResult<()> {
+        let body = self.coord_call(GROUP, group, api::LEAVE_GROUP, |h| {
+            codec::leave_group_request(h, group, member_id, instance_id)
+        })?;
+        codec::code(&body, "leave group")
+    }
+
+    // ------------------------------------------------------------------
     // Transactions
     // ------------------------------------------------------------------
 
@@ -451,29 +518,14 @@ impl ProducerLink for Client {
     }
 }
 
-impl GroupLink for Client {
-    fn join<S>(
-        &mut self,
-        state: &mut S,
-        group: &str,
-        wait: Duration,
-        encode: impl Fn(&mut S, &Head) -> KResult<Vec<u8>>,
-        accept: impl Fn(&mut S, &[u8]) -> KResult<()>,
-    ) -> KResult<()> {
-        self.retry(|c| {
-            c.set_read_timeout(GROUP, group, wait)?;
-            let body = c.coord_call(GROUP, group, api::JOIN_GROUP, |h| encode(state, h))?;
-            accept(state, &body)
-        })
-    }
-
-    fn once<S>(
-        &mut self,
-        state: &mut S,
-        group: &str,
-        api_key: i16,
-        encode: impl Fn(&mut S, &Head) -> KResult<Vec<u8>>,
-    ) -> KResult<Vec<u8>> {
-        self.coord_call(GROUP, group, api_key, |h| encode(state, h))
-    }
+/// A JoinGroup result.
+#[derive(Debug)]
+pub(crate) struct Joined {
+    pub(crate) generation: i32,
+    pub(crate) member_id: String,
+    pub(crate) leader: String,
+    pub(crate) protocol: String,
+    pub(crate) members: Vec<(String, Vec<u8>)>,
+    /// MEMBER_ID_REQUIRED: join again with `member_id`.
+    pub(crate) retry: bool,
 }
