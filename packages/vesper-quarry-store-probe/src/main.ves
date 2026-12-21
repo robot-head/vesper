@@ -15,6 +15,9 @@
 //   lookup SLOT INDEX VALUE       read the rows with that indexed value
 //   range SLOT INDEX LOW HIGH     read the rows with it between the two
 //   commit | defer | abort SLOT   commit (durably or not) or abort
+//   ddl SQL..                     apply CREATE TABLE and DROP TABLE
+//   index NAME TABLE COLUMN       create a secondary index
+//   unindex NAME                  drop a secondary index
 //   crash_after OPS               the device crashes after OPS more operations
 //
 // Each line prints `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then one
@@ -74,7 +77,10 @@ use @vesper/quarry-store::{
     store_close,
     store_commit,
     store_commit_deferred,
+    store_create_index,
     store_delete,
+    store_drop_index,
+    store_execute_ddl,
     store_flush,
     store_get,
     store_insert,
@@ -99,6 +105,8 @@ use @vesper/tool-kit::{
 };
 
 const EXIT_OK: u64 = 0;
+// The slot of a finished transaction; no script uses it.
+const NO_SLOT: u64 = 18446744073709551615;
 const EXIT_FAILED: u64 = 1;
 const ARGUMENTS: u64 = 1;
 const SCRIPT_ARGUMENT: u64 = 0;
@@ -144,6 +152,13 @@ const CMD_GET: Str = "get";
 const CMD_SCAN: Str = "scan";
 const CMD_LOOKUP: Str = "lookup";
 const CMD_RANGE: Str = "range";
+const CMD_DDL: Str = "ddl";
+const CMD_INDEX: Str = "index";
+const CMD_UNINDEX: Str = "unindex";
+const DDL_SQL: u64 = 1;
+const NEW_INDEX: u64 = 1;
+const NEW_INDEX_TABLE: u64 = 2;
+const NEW_INDEX_COLUMN: u64 = 3;
 const ISOLATION_SSI: Str = "ssi";
 const TXN_SLOT: u64 = 1;
 const TXN_ISOLATION: u64 = 2;
@@ -151,6 +166,12 @@ const INSERT_TABLE: u64 = 2;
 const INSERT_VALUES: u64 = 3;
 const TABLE_A: Str = "a";
 const TABLE_B: Str = "b";
+const TABLE_C: Str = "c";
+const TABLE_D: Str = "d";
+const TABLE_B_UPPER: Str = "B";
+// A script word stands for this name, which holds a space.
+const TABLE_BAD: Str = "no table";
+const TABLE_BAD_WORD: Str = "no_table";
 const TABLE_UNKNOWN: Str = "nosuchtable";
 const ROW_ID: u64 = 3;
 const UPDATE_VALUES: u64 = 4;
@@ -162,6 +183,22 @@ const INDEX_A: Str = "a_v";
 const INDEX_B: Str = "b_k";
 const INDEX_A_UPPER: Str = "A_V";
 const INDEX_UNKNOWN: Str = "nosuchindex";
+const INDEX_C_X: Str = "c_x";
+const INDEX_C_Y: Str = "c_y";
+const INDEX_D_Z: Str = "d_z";
+const INDEX_D_W: Str = "d_w";
+const INDEX_BAD: Str = "1bad";
+const COLUMN_V: Str = "v";
+const COLUMN_K: Str = "k";
+const COLUMN_X: Str = "x";
+const COLUMN_Y: Str = "y";
+const COLUMN_Z: Str = "z";
+const COLUMN_W: Str = "w";
+const COLUMN_UNKNOWN: Str = "nosuchcolumn";
+const SQL_SYNTAX: u64 = 0;
+const SQL_UNKNOWN: u64 = 1;
+const SQL_DUPLICATE: u64 = 2;
+const SQL_LIMIT: u64 = 5;
 const DIGEST_MARK: u8 = 35;
 const ROW_MARK: Str = " | ";
 // A value token is a tag letter, a colon and the payload.
@@ -276,9 +313,28 @@ fn tail_name(tail: LogTail) -> Str {
     }
 }
 
+// The name of the SQL error kind `code` (`ErrorKind` of
+// crates/vesper-quarry/src/lib.rs).
+fn sql_kind_name(code: u64) -> Str {
+    if code == SQL_SYNTAX {
+        "Sql(Syntax)"
+    } else if code == SQL_UNKNOWN {
+        "Sql(Unknown)"
+    } else if code == SQL_DUPLICATE {
+        "Sql(Duplicate)"
+    } else if code == SQL_LIMIT {
+        "Sql(Limit)"
+    } else {
+        "Sql(Other)"
+    }
+}
+
 fn push_error(inout text: ChunkSeq[u8], in e: StoreError) {
     text.extend(in "err ".as_bytes());
-    text.extend(in kind_name(e.kind).as_bytes());
+    match e.kind {
+        StoreErrorKind::Sql => text.extend(in sql_kind_name(e.sql).as_bytes()),
+        _ => text.extend(in kind_name(e.kind).as_bytes()),
+    }
     text.extend(in ": ".as_bytes());
     text.extend(in e.message.as_slice());
     text.push(LINE_FEED);
@@ -560,29 +616,108 @@ fn push_commit(inout text: ChunkSeq[u8], c: Commit) {
     text.push(LINE_FEED);
 }
 
-// The table an `insert` names: the scripts use `a`, `b` and, for the
-// unknown-table error, anything else.
-fn table_name(in words: Slice[ChunkSeq[u8]]) -> Str {
-    if word_is(in words, INSERT_TABLE, in TABLE_A) {
+// The table the word at `at` names: the scripts use `a` to `d`, `B`, a bad
+// name and, for the unknown-table error, anything else.
+fn table_at(in words: Slice[ChunkSeq[u8]], at: u64) -> Str {
+    if word_is(in words, at, in TABLE_A) {
         TABLE_A
-    } else if word_is(in words, INSERT_TABLE, in TABLE_B) {
+    } else if word_is(in words, at, in TABLE_B) {
         TABLE_B
+    } else if word_is(in words, at, in TABLE_C) {
+        TABLE_C
+    } else if word_is(in words, at, in TABLE_D) {
+        TABLE_D
+    } else if word_is(in words, at, in TABLE_B_UPPER) {
+        TABLE_B_UPPER
+    } else if word_is(in words, at, in TABLE_BAD_WORD) {
+        TABLE_BAD
     } else {
         TABLE_UNKNOWN
     }
 }
 
-// The index a `lookup` or `range` names.
-fn index_name(in words: Slice[ChunkSeq[u8]]) -> Str {
-    if word_is(in words, INDEX_NAME, in INDEX_A) {
+fn table_name(in words: Slice[ChunkSeq[u8]]) -> Str {
+    table_at(in words, INSERT_TABLE)
+}
+
+// The index the word at `at` names.
+fn index_at(in words: Slice[ChunkSeq[u8]], at: u64) -> Str {
+    if word_is(in words, at, in INDEX_A) {
         INDEX_A
-    } else if word_is(in words, INDEX_NAME, in INDEX_B) {
+    } else if word_is(in words, at, in INDEX_B) {
         INDEX_B
-    } else if word_is(in words, INDEX_NAME, in INDEX_A_UPPER) {
+    } else if word_is(in words, at, in INDEX_C_X) {
+        INDEX_C_X
+    } else if word_is(in words, at, in INDEX_C_Y) {
+        INDEX_C_Y
+    } else if word_is(in words, at, in INDEX_D_Z) {
+        INDEX_D_Z
+    } else if word_is(in words, at, in INDEX_D_W) {
+        INDEX_D_W
+    } else if word_is(in words, at, in INDEX_A_UPPER) {
         INDEX_A_UPPER
+    } else if word_is(in words, at, in INDEX_BAD) {
+        INDEX_BAD
     } else {
         INDEX_UNKNOWN
     }
+}
+
+fn index_name(in words: Slice[ChunkSeq[u8]]) -> Str {
+    index_at(in words, INDEX_NAME)
+}
+
+fn column_at_word(in words: Slice[ChunkSeq[u8]], at: u64) -> Str {
+    if word_is(in words, at, in COLUMN_V) {
+        COLUMN_V
+    } else if word_is(in words, at, in COLUMN_K) {
+        COLUMN_K
+    } else if word_is(in words, at, in COLUMN_X) {
+        COLUMN_X
+    } else if word_is(in words, at, in COLUMN_Y) {
+        COLUMN_Y
+    } else if word_is(in words, at, in COLUMN_Z) {
+        COLUMN_Z
+    } else if word_is(in words, at, in COLUMN_W) {
+        COLUMN_W
+    } else {
+        COLUMN_UNKNOWN
+    }
+}
+
+// The schema commands; true when `words` was one.
+fn ddl_step(
+    inout w: World,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> bool eff [Ffi[QuarryOs]] {
+    if word_is(in words, 0, in CMD_DDL) {
+        let mut sql = ChunkSeq::new[u8]();
+        let mut i = DDL_SQL;
+        while i < words.len() {
+            if i > DDL_SQL {
+                sql.push(SPACE);
+            }
+            let word = word_or_empty(in words, i);
+            sql.extend(in word.as_slice());
+            i = i +% 1;
+        }
+        let done = store_execute_ddl(inout w.store, in sql.as_slice());
+        push_done(inout text, sink done);
+    } else if word_is(in words, 0, in CMD_INDEX) {
+        let name = index_at(in words, NEW_INDEX);
+        let table = table_at(in words, NEW_INDEX_TABLE);
+        let column = column_at_word(in words, NEW_INDEX_COLUMN);
+        let done = store_create_index(inout w.store, in name, in table, in column);
+        push_done(inout text, sink done);
+    } else if word_is(in words, 0, in CMD_UNINDEX) {
+        let name = index_at(in words, NEW_INDEX);
+        let done = store_drop_index(inout w.store, in name);
+        push_done(inout text, sink done);
+    } else {
+        return false;
+    }
+    true
 }
 
 // The values of the words from `from` on.
@@ -831,6 +966,8 @@ fn txn_step(
         }
     }
     let _ = w.txns.try_set(at, sink txn);
+    // A finished transaction leaves its slot.
+    let _ = w.slots.try_set(at, NO_SLOT);
     true
 }
 
@@ -878,6 +1015,9 @@ fn step(
         return w;
     }
     if txn_step(inout w, in words, inout text) {
+        return w;
+    }
+    if ddl_step(inout w, in words, inout text) {
         return w;
     }
     if word_is(in words, 0, in CMD_CHECKPOINT) {
