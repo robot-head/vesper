@@ -1,0 +1,239 @@
+// The host performs the kernel calls. Each record here describes
+// completions, buffers and handles from a single IOCP session.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-test/host::wire::{block, exact, word};
+
+const READY: Str = "afd_read";
+const CANCEL: Str = "afd_cancel";
+const PIPE: Str = "pipe_wait";
+const CANCEL_PIPE: Str = "pipe_cancel";
+const FOREIGN: Str = "foreign_binding";
+const CHILD: Str = "foreign_child";
+const REUSED: Str = "reused_handles";
+const STOLEN: Str = "stolen_fibers";
+const SOCKETS: Str = "pool_sockets";
+const BLOCKING: Str = "blocking_mode";
+const SEND: Str = "large_send";
+const LIMIT: Str = "offload_cap";
+const PAIR: u64 = 2;
+const SOCKET_BUFFER: u64 = 16;
+const PIPE_BUFFER: u64 = 8;
+const ECHO: Str = "afd";
+const THREADS: u64 = 2;
+const THREAD_READ: u64 = 4;
+const REFUSED: u64 = 9;
+const FOREIGN_SUCCESS: u64 = 73;
+const FILE_CONTENTS: Str = "reuse";
+const INVALID: Str = "InvalidInput";
+const BOUND: Str = "handle is bound to another completion port";
+const FIBERS: u64 = 48;
+const SOCKET_PAIRS: u64 = 12;
+const PING: Str = "ping";
+const MIN_WAIT_MS: u64 = 100;
+const TIMEOUT: Str = "TimedOut";
+const WOULD_BLOCK: Str = "WouldBlock";
+const PAYLOAD_BYTES: u64 = 3145745;
+
+fn echoes(in data: Slice[u8], inout at: u64, in payload: Str) -> Option[bool] {
+    Option::Some(
+        word(in data, inout at)? == PAIR
+            && exact(in data, inout at, in payload)?
+            && exact(in data, inout at, in payload)?
+    )
+}
+
+fn ready(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let immediate = word(in data, inout at)?;
+    let pending = word(in data, inout at)?;
+    let polls = word(in data, inout at)?;
+    let count = word(in data, inout at)?;
+    let read = word(in data, inout at)?;
+    let received = word(in data, inout at)?;
+    let write = word(in data, inout at)?;
+    let handed_back = word(in data, inout at)?;
+    let bytes = word(in data, inout at)?;
+    Option::Some(
+        immediate == 0
+            && pending == 1
+            && polls == 1
+            && count == PAIR
+            && read == received
+            && write == handed_back
+            && read != write
+            && bytes == ECHO.as_bytes().len()
+            && exact(in data, inout at, in ECHO)?
+            && word(in data, inout at)? == 1
+            && word(in data, inout at)? == 1
+            && echoes(in data, inout at, in "second")?
+    )
+}
+
+fn foreign(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let parent = word(in data, inout at)?;
+    let child = word(in data, inout at)?;
+    let handle = word(in data, inout at)?;
+    let returned = word(in data, inout at)?;
+    let pending = word(in data, inout at)?;
+    if parent == child
+        || handle != returned
+        || pending != 0
+        || !exact(in data, inout at, in INVALID)?
+        || !exact(in data, inout at, in BOUND)?
+    {
+        return Option::Some(false);
+    }
+    let (start, end) = block(in data, inout at)?;
+    for byte in data[start..end] {
+        if byte != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(end -% start == FILE_CONTENTS.as_bytes().len())
+}
+
+fn reused(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let rebinds = word(in data, inout at)?;
+    if !exact(in data, inout at, in FILE_CONTENTS)?
+        || !exact(in data, inout at, in FILE_CONTENTS)?
+    {
+        return Option::Some(false);
+    }
+    if rebinds == 0 {
+        return exact(in data, inout at, in INVALID);
+    }
+    Option::Some(
+        rebinds == 1
+            && exact(in data, inout at, in FILE_CONTENTS)?
+            && exact(in data, inout at, in FILE_CONTENTS)?
+    )
+}
+
+fn stolen(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let rebinds = word(in data, inout at)?;
+    let complete = word(in data, inout at)?;
+    let failures = word(in data, inout at)?;
+    if rebinds > 1
+        || complete > FIBERS
+        || failures != FIBERS -% complete
+        || (rebinds == 1 && failures != 0)
+    {
+        return Option::Some(false);
+    }
+    for _ in 0..failures {
+        let (start, end) = block(in data, inout at)?;
+        let message = data[start..end];
+        if find(in message, in "cannot rebind".as_bytes()).is_none()
+            && find(in message, in "another".as_bytes()).is_none()
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn sockets(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let failures = word(in data, inout at)?;
+    let complete = word(in data, inout at)?;
+    if failures != 0 || complete != PAIR *% SOCKET_PAIRS {
+        return Option::Some(false);
+    }
+    for _ in 0..complete {
+        let (start, end) = block(in data, inout at)?;
+        if !starts_with(in data[start..end], in "socket-".as_bytes()) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn sent(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let rounds = word(in data, inout at)?;
+    let mut remaining = PAYLOAD_BYTES;
+    for _ in 0..rounds {
+        let size = word(in data, inout at)?;
+        if size == 0 || size > remaining {
+            return Option::Some(false);
+        }
+        remaining = remaining -% size;
+    }
+    let (start, end) = block(in data, inout at)?;
+    let (first, last) = block(in data, inout at)?;
+    Option::Some(
+        remaining == 0 && end -% start == PAYLOAD_BYTES && data[start..end].eq(in data[first..last])
+    )
+}
+
+fn capped(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let actual = word(in data, inout at)?;
+    let default_limit = word(in data, inout at)?;
+    Option::Some(
+        actual == default_limit
+            && word(in data, inout at)? == THREADS
+            && exact(in data, inout at, in WOULD_BLOCK)?
+            && word(in data, inout at)? == REFUSED
+            && word(in data, inout at)? == THREADS
+            && word(in data, inout at)? == THREAD_READ
+            && word(in data, inout at)? == REFUSED
+            && word(in data, inout at)? == THREADS
+            && word(in data, inout at)? == 1
+    )
+}
+
+pub fn windows(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == READY {
+        return ready(in data, inout at);
+    }
+    if name == CANCEL {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == SOCKET_BUFFER
+                && word(in data, inout at)? == 0
+        );
+    }
+    if name == PIPE {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 1
+                && echoes(in data, inout at, in "sync")?
+                && word(in data, inout at)? <= THREADS
+        );
+    }
+    if name == CANCEL_PIPE {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == PIPE_BUFFER
+        );
+    }
+    if name == FOREIGN {
+        return foreign(in data, inout at);
+    }
+    if name == CHILD {
+        return Option::Some(word(in data, inout at)? == FOREIGN_SUCCESS);
+    }
+    if name == REUSED {
+        return reused(in data, inout at);
+    }
+    if name == STOLEN {
+        return stolen(in data, inout at);
+    }
+    if name == SOCKETS {
+        return sockets(in data, inout at);
+    }
+    if name == BLOCKING {
+        return Option::Some(
+            word(in data, inout at)? == PING.as_bytes().len()
+                && word(in data, inout at)? >= 1
+                && word(in data, inout at)? >= MIN_WAIT_MS
+                && exact(in data, inout at, in TIMEOUT)?
+        );
+    }
+    if name == SEND {
+        return sent(in data, inout at);
+    }
+    if name == LIMIT {
+        return capped(in data, inout at);
+    }
+    Option::None
+}

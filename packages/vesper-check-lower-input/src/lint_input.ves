@@ -23,12 +23,14 @@ use @vesper/ast::{
     TYPE_ROW,
     TYPE_TUPLE,
 };
-use @vesper/ast::merge::append_items;
+use @vesper/ast::merge::append_items_at;
 use @vesper/check-collect::name_text;
 use @vesper/check-collect::prelude::PARALLEL_FOR;
 use @vesper/check-collect::widths::reserved_width_name;
+use @vesper/check-core-typing::exprs::boxed_stub_symbol;
 use @vesper/check-core-typing::vectors::is_vector_operation;
 use @vesper/check-data::names::{
+    ALLOC_EFFECT,
     Names,
     REGION_OPERATIONS,
     function_region_lookup,
@@ -50,7 +52,8 @@ use @vesper/check-data::world::{
     read_mode,
     scalable_profile,
 };
-use @vesper/place-ir::{FnRow, Op, Pat, Program};
+use @vesper/check-diagnostics::pact_ast::STUB_SELF;
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Program};
 use @vesper/place-ir-lower::ast::{X_CALL as IR_CALL, X_FIELD as IR_FIELD};
 use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, nested_spelling};
 use @vesper/place-ir::codes::Tag;
@@ -130,6 +133,12 @@ const READ_PROJECTIONS: u64 = 4;
 const CALL_ARGS: u64 = 1;
 const ARG_WORDS: u64 = 4;
 const ARG_VALUE: u64 = 1;
+const ARG_ROOT: u64 = 2;
+const ARG_PATH: u64 = 3;
+const SEQUENCE_ARGS: u64 = CALL_ARGS +% 1;
+const SWAP_ARITY: u64 = 2;
+const SWAP_OPERATION: Str = "Swap";
+const SWAP_METHOD: Str = "swap";
 const WRITE_VALUE: u64 = 2;
 const DATA_COUNT: u64 = 1;
 const DATA_FIELDS: u64 = 2;
@@ -158,7 +167,7 @@ const OPAQUE_CALL_TAIL: u8 = 13;
 const OPAQUE_SUBSTITUTION: u8 = 14;
 const OPAQUE_METHOD: u8 = 15;
 // The `opaque` code of an action that is not `Opaque`.
-const NOT_OPAQUE: u8 = 255;
+pub const NOT_OPAQUE: u8 = 255;
 
 pub fn lint_opaque_text(code: u8) -> Str {
     if code == OPAQUE_OPERATION {
@@ -728,6 +737,7 @@ pub fn indexed_world(
     sink call_vars: ChunkSeq[u32],
 ) -> LintWorld {
     let mut l = lowered;
+    replay_swap_loans(inout l.program, in l.ctx.names, l.seq_get_sym, l.seq_slice_get_sym);
     // Nested functions are appended after the lowerer's declaration index
     // is built. Restore their source body lookups for all lint consumers.
     for i in 0..l.ast.fns.len() {
@@ -782,6 +792,80 @@ fn effect_decl(in a: Ast, in text: Slice[u8]) -> u32 {
         }
     }
     none()
+}
+
+// The swap rewrite evaluates both indices before constructing the element
+// arguments. Follow only definitions in the same block as the checked swap.
+fn swap_operand(in p: Program, first: u64, end: u64, value: u64) -> Option[InstRow] {
+    let mut at = end;
+    while at > first {
+        at = at -% 1;
+        let inst = p.inst(at);
+        if w(inst.dest) == value {
+            return Option::Some(inst);
+        }
+    }
+    Option::None
+}
+
+fn sequence_pair(in p: Program, inst: InstRow) -> u32 {
+    if inst.op != Op::Seq
+        || inst.n != SEQUENCE_ARGS +% ARG_WORDS *% SWAP_ARITY
+        || p.op(inst.a +% CALL_ARGS) != SWAP_ARITY
+    {
+        return NONE32;
+    }
+    let pool = p.pool_row(p.op(inst.a));
+    if pool.kind == PoolKind::MakeSeq {
+        pool.label
+    } else {
+        NONE32
+    }
+}
+
+// Place IR fetches an indexed argument with a shared Get even when Swap
+// writes it back. Reconstruct the exclusive read in the lint copy only.
+// A shared read elsewhere, even of the same slot, keeps its original mode.
+fn replay_swap_loans(inout p: Program, in names: Names, get: u32, slice_get: u32) {
+    let swap_op = names.lookup(in SWAP_OPERATION.as_bytes());
+    if swap_op == NONE32 {
+        return;
+    }
+    for b in 0..p.blocks.len() {
+        let block = p.block(b);
+        for i in block.i0..(block.i0 +% block.ic) {
+            let swap = p.inst(i);
+            if sequence_pair(in p, swap) != swap_op {
+                continue;
+            }
+            for j in 0..SWAP_ARITY {
+                let arg = swap.a +% SEQUENCE_ARGS +% j *% ARG_WORDS;
+                if p.op(arg) != PASS_INOUT || p.op(arg +% ARG_ROOT) != 0 {
+                    continue;
+                }
+                let value = p.op(arg +% ARG_VALUE);
+                let Option::Some(load) = swap_operand(in p, block.i0, i, value) else {
+                    continue;
+                };
+                let label = sequence_pair(in p, load);
+                if label == NONE32 || (label != get && label != slice_get) {
+                    continue;
+                }
+                let base = load.a +% SEQUENCE_ARGS;
+                let receiver = p.op(base +% ARG_VALUE);
+                let Option::Some(read) = swap_operand(in p, block.i0, i, receiver) else {
+                    continue;
+                };
+                if read.op == Op::Read
+                    && p.op(read.a +% READ_PASS) == PASS_IN
+                    && p.op(read.a) +% 1 == p.op(base +% ARG_ROOT)
+                    && p.op(read.a +% READ_PATH) == p.op(base +% ARG_PATH)
+                {
+                    let _ = p.ops.try_set(read.a +% READ_PASS, PASS_INOUT);
+                }
+            }
+        }
+    }
 }
 
 // The operation `text` of the effect declaration `decl`: its `FnNode` id.
@@ -890,6 +974,9 @@ fn header_of(in p: Program, f: FnRow) -> Header {
 pub struct CallTable {
     order: ChunkSeq[u64],
     firsts: ChunkSeq[u64],
+    // Fully qualified operation symbols from the compiler's renamed
+    // declaration modules. Local lint has no cross-module declarations.
+    performs: ChunkSeq[u32],
 }
 
 pub fn call_table(in calls: ChunkSeq[u64]) -> CallTable {
@@ -901,7 +988,62 @@ pub fn call_table(in calls: ChunkSeq[u64]) -> CallTable {
         let count = calls.try_get((i *% CALL_ROW_WIDTH) +% CALL_ROW_VAR_COUNT).unwrap_or(0);
         at = at +% (count *% CALL_VAR_WIDTH);
     }
-    CallTable { order: sorted_calls(in calls), firsts }
+    CallTable { order: sorted_calls(in calls), firsts, performs: ChunkSeq::new[u32]() }
+}
+
+fn plain_operation(in a: Ast, op: FnNode) -> bool {
+    if op.body != none() || (op.generics != none() && list_len(in a, op.generics) != 0) {
+        return false;
+    }
+    if op.effects == none() {
+        return true;
+    }
+    let effects = lint_effects_node(in a, op.effects);
+    effects.tail == none() && list_len(in a, effects.instances) == 0
+}
+
+// IR retains parameter and result types, but omits operation-local
+// generics and outgoing rows. Check those on the defining AST while the
+// driver assembles the package index. A non-generic effect then needs
+// only the checked operation symbol and the call site's capability label.
+pub fn index_plain_operations(inout table.{performs}: CallTable, in names: Names, in a: Ast) {
+    for item_id in a.m_items.as_slice() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](item_id),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind != ITEM_EFFECT {
+            continue;
+        }
+        let effect = lint_effect_decl_node(in a, item.node);
+        if effect.generics != none() && list_len(in a, effect.generics) != 0 {
+            continue;
+        }
+        let owner = name_text(in a, effect.name);
+        for i in 0..list_len(in a, effect.ops) {
+            let op = lint_fn_node(in a, list_at(in a, effect.ops, i));
+            if !plain_operation(in a, op) {
+                continue;
+            }
+            let mut name = ChunkSeq::new[u8]();
+            name.extend(in owner.as_bytes());
+            name.extend(in "::".as_bytes());
+            name.extend(in name_text(in a, op.name).as_bytes());
+            let symbol = names.lookup(in name.as_slice());
+            if symbol != NONE32 {
+                table.performs.push(symbol);
+            }
+        }
+    }
+}
+
+fn indexed_operation(in table: CallTable, symbol: u32) -> bool {
+    for op in table.performs.as_slice() {
+        if op == symbol {
+            return true;
+        }
+    }
+    false
 }
 
 fn span_key(start: u64, end: u64) -> u64 {
@@ -1602,12 +1744,14 @@ enum MethodEffect: _ {
     Unresolved = 0,
     Pure = 1,
     Vector = 2,
+    Vtable = 3,
+    ElementSwap = 4,
 }
 
 // Before target specialization, some checked method calls still have
 // an indirect instruction. Use the original receiver's checked type at
 // the exact call span. Never assume that a field of function type is pure.
-fn checked_method(in l: L, modules: u64, start: u64, end: u64) -> u8 {
+fn checked_method(in l: L, modules: u64, start: u64, end: u64, inout effects: u32) -> u8 {
     for call in l.ast.exs.as_slice() {
         if call.kind != IR_CALL
             || lint_offset(call.s0, modules) != start
@@ -1630,6 +1774,45 @@ fn checked_method(in l: L, modules: u64, start: u64, end: u64) -> u8 {
         l.ctx.names.write(n32(callee.b), inout name);
         if l.ast.fn_index(l.ctx.names.lookup(in name.as_slice())) != NONE64 {
             return MethodEffect::Unresolved;
+        }
+        if call.n == SWAP_ARITY
+            && l.ctx.names.spells(n32(callee.b), in SWAP_METHOD.as_bytes())
+            && (@vesper/place-ir-lower::ops::is_sequence_owner(in l.ctx, ty)
+                || @vesper/place-ir-lower::ops::is_slice_type(in l.ctx, ty))
+        {
+            return MethodEffect::ElementSwap;
+        }
+        // After object elaboration the receiver is Box[dyn Trait]. Use the
+        // same stub as the checker, including its declared effects. Keep
+        // unresolved generic substitutions opaque.
+        let stub = boxed_stub_symbol(in l.ctx, ty, n32(callee.b));
+        if stub != NONE32 {
+            let target = l.ast.fn_index(stub);
+            if target == NONE64 {
+                return MethodEffect::Unresolved;
+            }
+            let method = l.ast.function(target);
+            if method.param_count != call.n +% 1
+                || method.generic_count != 1
+                || !l.ctx.names
+                    .spells(l.ast.generic(method.generic_start).name, in STUB_SELF.as_bytes())
+            {
+                return MethodEffect::Unresolved;
+            }
+            effects = declared_row(in l, target);
+            if effects == NONE32 {
+                return MethodEffect::Unresolved;
+            }
+            let row = l.ctx.types.row(effects);
+            if row.tail != 0 {
+                return MethodEffect::Unresolved;
+            }
+            for i in 0..w(row.n) {
+                if l.ctx.types.effect_at(w(row.a) +% i).n != 0 {
+                    return MethodEffect::Unresolved;
+                }
+            }
+            return MethodEffect::Vtable;
         }
         if name.as_slice().eq(in OPTION_UNWRAP.as_bytes()) && call.n == 1 {
             return MethodEffect::Pure;
@@ -1655,6 +1838,34 @@ fn checked_method(in l: L, modules: u64, start: u64, end: u64) -> u8 {
     MethodEffect::Unresolved
 }
 
+// Before the element-group rewrite the callable is a Read of the place
+// `xs.swap`. Its last path component names the method, not a data field.
+// Charge the receiver alone, retaining any surrounding field projections.
+fn put_swap_receiver(
+    inout f.{actions, acts.blob, acts.words, opaque, path_at, path_count, paths}: Facts,
+    in l: L,
+    first: u64,
+    end: u64,
+    value: u64,
+) -> bool {
+    let Option::Some(read) = swap_operand(in l.program, first, end, value) else {
+        return false;
+    };
+    if read.op != Op::Read || l.program.op(read.a +% READ_COUNT) != 0 {
+        return false;
+    }
+    let mut path = path_names(in l.program, l.program.op(read.a +% READ_PATH));
+    let Option::Some(method) = path.pop() else {
+        return false;
+    };
+    if !l.ctx.names.spells(method, in SWAP_METHOD.as_bytes()) {
+        return false;
+    }
+    let root = n32(l.program.op(read.a));
+    put_access(inout f, in l.ctx.names, root, in path.as_slice(), PASS_INOUT, false);
+    true
+}
+
 fn put_actions(
     inout f: Facts,
     in l: L,
@@ -1678,6 +1889,16 @@ fn put_actions(
         f.acts.words.push(0);
     }
     let first = f.actions;
+    // A primitive can lower to an intrinsic with no effect slot. Recover
+    // the resolved request, including uses reached through inferred rows.
+    // Tool facts retain their independent wire format.
+    if !f.tool_facts && l.ctx.world.heap_users.try_get(w(row.name)).unwrap_or(0) != 0 {
+        f.acts.words.push(ACTION_PERFORM);
+        f.acts.words.push(0);
+        put_text(inout f.acts, in ALLOC_EFFECT.as_bytes());
+        f.acts.words.push(0);
+        count_action(inout f);
+    }
     let mut vector_isa = false;
     for b in 0..row.bc {
         let bk = l.program.block(row.b0 +% b);
@@ -1885,10 +2106,11 @@ fn put_actions(
                             let decl = effect_decl(in a, in left.as_slice());
                             if !f.tool_facts
                                 && decl == none()
-                                && lint_bytes_eq(in left.as_slice(), in TRACE_NAME.as_bytes())
+                                && (indexed_operation(in table, callee)
+                                    || lint_bytes_eq(in left.as_slice(), in TRACE_NAME.as_bytes()))
                             {
-                                // Checked Trace operations consume a single
-                                // non-generic capability, including its label.
+                                // Checked imported operations and the Trace
+                                // prelude consume a single capability.
                                 put_perform_head(inout f, in l, at, in left.as_slice());
                                 f.acts.words.push(0);
                                 count_action(inout f);
@@ -1969,14 +2191,7 @@ fn put_actions(
                                 put_opaque(inout f, OPAQUE_OPERATION_MISSING);
                             } else {
                                 let op = lint_fn_node(in a, op_id);
-                                let effects = lint_effects_node(in a, op.effects);
-                                let outgoing = op.effects != none()
-                                    && (effects.tail != none()
-                                        || list_len(in a, effects.instances) != 0);
-                                if (op.generics != none() && list_len(in a, op.generics) != 0)
-                                    || op.body != none()
-                                    || outgoing
-                                {
+                                if !plain_operation(in a, op) {
                                     put_opaque(inout f, OPAQUE_OPERATION);
                                 } else {
                                     put_perform_head(inout f, in l, at, in left.as_slice());
@@ -2111,12 +2326,30 @@ fn put_actions(
                 let ty = header.value_types.try_get(value).unwrap_or(NONE32);
                 let callable = l.ctx.types.node(ty);
                 if callable.kind != TyKind::Fn {
-                    let method = checked_method(in l, f.modules, inst.s0, inst.s1);
-                    if method == MethodEffect::Vector {
+                    let mut effects = NONE32;
+                    let method = checked_method(in l, f.modules, inst.s0, inst.s1, inout effects);
+                    if method == MethodEffect::Vtable {
+                        let guards = begin_call_guards(inout f, in a, inst.s0, inst.s1);
+                        if !put_call_effects(inout f, in l, effects, header.effects) {
+                            return false;
+                        }
+                        end_call_guards(inout f, guards);
+                    } else if method == MethodEffect::Vector {
                         if !vector_isa && !put_vector_isa(inout f, in l, header.effects) {
                             return false;
                         }
                         vector_isa = true;
+                    } else if method == MethodEffect::ElementSwap {
+                        if depth == 0
+                            && !put_swap_receiver(inout f, in l, bk.i0, bk.i0 +% k, value)
+                        {
+                            put_opaque(inout f, OPAQUE_METHOD);
+                        }
+                        if !l.ctx.world.is_partial(inst.s0, inst.s1) {
+                            let guards = begin_call_guards(inout f, in a, inst.s0, inst.s1);
+                            put_perform_fail_named(inout f, in RUNTIME_NAME);
+                            end_call_guards(inout f, guards);
+                        }
                     } else if method == MethodEffect::Unresolved {
                         put_opaque(inout f, OPAQUE_METHOD);
                     }
@@ -2457,9 +2690,15 @@ fn table_initializer(in l: L, in text: Slice[u8]) -> u64 {
     NONE64
 }
 
-// The checker injects the four Option methods together. Exclude these
-// synthetic definitions from the count of authored functions. An explicit
-// impl stays on the ordinary checked call path via user_names.
+// The checker injects these methods together. An explicit impl stays on
+// the checked user call path.
+fn option_prelude_name(in text: Slice[u8]) -> bool {
+    text.eq(in OPTION_UNWRAP.as_bytes())
+        || text.eq(in "Option::or".as_bytes())
+        || text.eq(in "Option::is_some".as_bytes())
+        || text.eq(in "Option::is_none".as_bytes())
+}
+
 fn injected_pure_prelude(in l: L, sym: u32, in text: Slice[u8]) -> bool {
     // The checker reserves width intrinsics and injects their definitions.
     // Require a body and a closed, empty effect row below even for those.
@@ -2470,10 +2709,7 @@ fn injected_pure_prelude(in l: L, sym: u32, in text: Slice[u8]) -> bool {
     if !width
         && !text.eq(in "String::new".as_bytes())
         && !text.eq(in "String::from_utf8".as_bytes())
-        && !text.eq(in "Option::unwrap_or".as_bytes())
-        && !text.eq(in "Option::or".as_bytes())
-        && !text.eq(in "Option::is_some".as_bytes())
-        && !text.eq(in "Option::is_none".as_bytes())
+        && !option_prelude_name(in text)
         && !text.eq(in "count_ones_u8".as_bytes())
         && !text.eq(in "count_ones_u16".as_bytes())
         && !text.eq(in "count_ones_u32".as_bytes())
@@ -2526,9 +2762,24 @@ fn checked_lint_facts(
 // functions. Check the unmerged module first so prelude support never admits
 // generic implementations written in source. Shadowed prelude methods fail
 // the inventory check below.
-pub fn facts_with_prelude(sink a: Ast, in option: Ast, in w: LintWorld) -> (Ast, LintFacts) {
-    if option.m_items.is_empty() || !lint_surface_ok(in a) {
-        let facts = lint_facts(in a, in w);
+pub fn facts_with_prelude(
+    sink a: Ast,
+    in option: Ast,
+    in w: LintWorld,
+    tool_facts: bool,
+    shift: u32,
+) -> (Ast, LintFacts) {
+    let admitted = if tool_facts {
+        lint_structure_ok(in a)
+    } else {
+        lint_surface_ok(in a)
+    };
+    if option.m_items.is_empty() || !admitted {
+        let facts = if tool_facts {
+            lint_facts_unbudgeted(in a, in w)
+        } else {
+            lint_facts(in a, in w)
+        };
         return (a, facts);
     }
     let ids = sorted_entries(in option, false);
@@ -2540,8 +2791,8 @@ pub fn facts_with_prelude(sink a: Ast, in option: Ast, in w: LintWorld) -> (Ast,
     }
     let source_functions = a.fns.len();
     let mut combined = a;
-    append_items(inout combined, in option);
-    let mut facts = encode_module(in combined, in w, in builtins, false, false);
+    append_items_at(inout combined, in option, shift);
+    let mut facts = encode_module(in combined, in w, in builtins, tool_facts, false);
     facts.source_functions = source_functions;
     (combined, facts)
 }
@@ -2780,11 +3031,7 @@ fn encode_indexed(
         f.acts.words.push(widen_u64(node.start));
         f.acts.words.push(widen_u64(node.end));
         let owner = entry_owner(ids.try_get(i).unwrap_or(0));
-        let outer = if owner == none() {
-            none()
-        } else {
-            lint_impl_node(in a, owner).generics
-        };
+        let outer = lint_entry_generics(in a, ids.try_get(i).unwrap_or(0));
         let ng = if node.generics == none() {
             0
         } else {
@@ -2796,6 +3043,9 @@ fn encode_indexed(
             list_len(in a, outer)
         };
         f.acts.words.push(no +% ng);
+        // IR access modes depend on both impl and method generics. Use
+        // exactly the bounds serialized for this function's signature.
+        let mut bounds = bounds_new();
         for g in 0..(no +% ng) {
             let id = if g < no {
                 list_at(in a, outer, g)
@@ -2806,9 +3056,16 @@ fn encode_indexed(
             put_parse_name(inout f.acts, in a, gn.name);
             f.acts.words.push(widen_u64(gn.bound));
             f.acts.words.push(flag(gn.row));
+            if !gn.row {
+                let spelled = name_text(in a, gn.name);
+                let sym = w.l.ctx.names.lookup(in spelled.as_bytes());
+                if sym != NONE32 {
+                    bounds.set(sym, gn.bound);
+                }
+            }
         }
         f.acts.words.push(list_len(in a, node.params));
-        let self_ty = impl_self_type(in a, entry_owner(ids.try_get(i).unwrap_or(0)));
+        let self_ty = impl_self_type(in a, owner);
         for p in 0..list_len(in a, node.params) {
             if !put_parse_param(inout f.acts, in a, list_at(in a, node.params, p), self_ty) {
                 return declined(LINT_DECLINED_TYPE);
@@ -2824,19 +3081,7 @@ fn encode_indexed(
         if fi == NONE64 && tool_facts {
             return declined(LINT_DECLINED_BODY);
         }
-        // The modes of the generics in scope (`FunctionIr::bounds`).
-        let mut bounds = bounds_new();
-        for g in 0..ng {
-            let gn = generic_node(in a, list_at(in a, node.generics, g));
-            if !gn.row {
-                let spelled = name_text(in a, gn.name);
-                let sym = w.l.ctx.names.lookup(in spelled.as_bytes());
-                if sym != NONE32 {
-                    bounds.set(sym, gn.bound);
-                }
-            }
-        }
-        if !tool_facts && generator_frame_impl(in a, entry_owner(ids.try_get(i).unwrap_or(0))) {
+        if !tool_facts && generator_frame_impl(in a, owner) {
             f.acts.words.push(1);
             put_opaque(inout f, OPAQUE_FRAME);
         } else if fi == NONE64 {
@@ -3076,6 +3321,16 @@ pub fn lint_expr_is_tuple(in w: LintWorld, start: u64, end: u64) -> bool {
 // The type node of the impl block an entry belongs to, or none().
 pub fn lint_entry_self_type(in a: Ast, entry: u64) -> u32 {
     impl_self_type(in a, entry_owner(entry))
+}
+
+// The checked method declaration prepends its impl's type parameters.
+pub fn lint_entry_generics(in a: Ast, entry: u64) -> u32 {
+    let owner = entry_owner(entry);
+    if owner == none() {
+        none()
+    } else {
+        lint_impl_node(in a, owner).generics
+    }
 }
 
 // The name the facts give an entry: `name`, or `Type::name` for a method.

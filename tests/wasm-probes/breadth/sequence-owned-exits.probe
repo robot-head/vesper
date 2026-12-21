@@ -1,0 +1,94 @@
+// expect: 42
+// Scalar frames have no outgoing owned reference. A return from any
+// path must leave the caller's older buffer intact and its cursor fixed.
+fn stage2_heap_mark() -> u64 { 0 }
+
+copy struct Refused {
+    code: u64,
+}
+
+fn buffers() -> ChunkSeq[Box[ChunkSeq[String]]] {
+    let mut items = ChunkSeq::with_capacity[Box[ChunkSeq[String]]](1);
+    let mut words = ChunkSeq::with_capacity[String](2);
+    words.push(String::with_capacity(11));
+    words.push(String::with_capacity(21));
+    items.push(Box::new(sink words));
+    items
+}
+
+fn exit_early() -> u64 {
+    let rows = buffers();
+    if rows.len() == 1 {
+        return 1;
+    }
+    0
+}
+
+fn stop_loop() -> u64 {
+    let mut count = 0u64;
+    for i in 0u64..5u64 {
+        let rows = buffers();
+        if i == 2 {
+            break;
+        }
+        count = count +% rows.len();
+    }
+    count
+}
+
+fn reject() -> u64 eff [Alloc, Fail[Refused]] {
+    let rows = buffers();
+    if rows.len() == 1 {
+        Fail::raise(Refused { code: 3 });
+    }
+    0
+}
+
+fn handle_rejection() -> u64 eff [Alloc] {
+    handle Fail[Refused] in {
+        reject()
+    } with {
+        return n => n,
+        raise(error, _) => error.code,
+    }
+}
+
+// The returned handle rules out a frame-wide scalar rewind. Only a
+// sequence that the callee still owns may be destroyed on this path.
+fn preserve(sink token: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut scratch = ChunkSeq::with_capacity[Box[String]](2);
+    scratch.push(Box::new(String::with_capacity(7)));
+    scratch.push(Box::new(String::with_capacity(17)));
+    token
+}
+
+fn transfer() -> ChunkSeq[Box[String]] {
+    let mut rows = ChunkSeq::with_capacity[Box[String]](1);
+    rows.push(Box::new(String::with_capacity(9)));
+    rows
+}
+
+pub fn main() -> u64 eff [Alloc] {
+    let mut kept = ChunkSeq::with_capacity[u64](1);
+    kept.push(42);
+    let before = stage2_heap_mark();
+    if exit_early() != 1 || stage2_heap_mark() != before {
+        return 1;
+    }
+    if stop_loop() != 2 || stage2_heap_mark() != before {
+        return 2;
+    }
+    if handle_rejection() != 3 || stage2_heap_mark() != before {
+        return 3;
+    }
+    let returned = preserve(sink kept);
+    if stage2_heap_mark() != before {
+        return 4;
+    }
+    let mut escaped = transfer();
+    if escaped.len() != 1 || stage2_heap_mark() <= before {
+        return 5;
+    }
+    escaped.clear();
+    returned.try_get(0).unwrap_or(0)
+}

@@ -1,0 +1,203 @@
+use @vesper-test/host::reader::{consume, fixture, line, natural};
+
+const LAYOUT: Str = "array_fields_are_element_cells_in_order";
+const WRITES: Str = "array_fields_are_read_and_written_in_place";
+const BOUNDS: Str = "an_unproved_index_raises_index_out_of_bounds";
+const SCOREBOARD: Str = "an_array_of_mirrors_is_a_sack_scoreboard";
+const HASH_BYTES: u64 = 32;
+const WORDS: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const PAIR_SIZE: u64 = 2;
+const MODULUS: u64 = 256;
+const WORD_START: u64 = HASH_BYTES +% 1;
+const PAIR_START: u64 = WORD_START +% WORDS;
+const REPORT_WORDS: u64 = PAIR_START +% PAIR_SIZE;
+const BLOCKS: u64 = 16;
+const BLOCK_WORDS: u64 = 2;
+const STEPS: u64 = 200;
+const CHECK_BLOCK: u64 = 3;
+
+fn report(id: u64, seed: u64) -> ChunkSeq[u64] eff [Alloc] {
+    let mut r = ChunkSeq::new[u64]();
+    r.push(id);
+    for i in 0..HASH_BYTES {
+        r.push((seed +% i) % MODULUS);
+    }
+    for i in 0..WORDS {
+        r.push(id *% i);
+    }
+    r.push(1);
+    r.push(2);
+    r
+}
+
+fn total(in cells: Slice[u64]) -> u64 {
+    let mut sum: u64 = 0;
+    for cell in cells {
+        sum = sum +% cell;
+    }
+    sum
+}
+
+fn matches(in trace: Slice[u8], inout at: u64, in cells: Slice[u64]) -> bool {
+    for cell in cells {
+        if natural(in trace, inout at) != Option::Some(cell) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bumped(inout r: ChunkSeq[u64], in trace: Slice[u8], inout at: u64, i: u64) -> bool {
+    let slot = WORD_START +% (i % WORDS);
+    let next = r.try_get(slot).unwrap_or(0) +% 1;
+    let first = r.try_get(PAIR_START).unwrap_or(0) +% 1;
+    let _ = r.try_set(slot, next);
+    let _ = r.try_set(1 +% i % HASH_BYTES, MODULUS -% 1);
+    let _ = r.try_set(PAIR_START, first);
+    matches(in trace, inout at, in r.as_slice())
+}
+
+fn writes(in trace: Slice[u8], inout at: u64, id: u64, seed: u64) -> bool eff [Alloc] {
+    let mut r = report(id, seed);
+    if natural(in trace, inout at) != Option::Some(total(in r.as_slice())) {
+        return false;
+    }
+    if !bumped(inout r, in trace, inout at, 0)
+        || !bumped(inout r, in trace, inout at, 15)
+        || !bumped(inout r, in trace, inout at, 16)
+        || !bumped(inout r, in trace, inout at, 31)
+        || !bumped(inout r, in trace, inout at, 33)
+        || !bumped(inout r, in trace, inout at, 1000)
+    {
+        return false;
+    }
+    let sum = total(in r.as_slice());
+    natural(in trace, inout at) == Option::Some(sum)
+        && natural(in trace, inout at) == Option::Some(sum)
+}
+
+fn bounds(in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let mut at: u64 = 0;
+    if !consume(in trace, inout at, in "Ok(())\n99\n") {
+        return Option::Some(false);
+    }
+    let before = line(in trace, inout at)?;
+    if !consume(in trace, inout at, in "Err(IndexOutOfBounds)\nErr(IndexOutOfBounds)\n") {
+        return Option::Some(false);
+    }
+    let after = line(in trace, inout at)?;
+    Option::Some(before.as_str() == after.as_str() && at == trace.len())
+}
+
+// Ordered intervals merge on the first overlap. An insertion into
+// a full scoreboard evicts exactly the oldest interval.
+copy struct Range {
+    lo: u64,
+    hi: u64,
+}
+
+fn insert(inout blocks: ChunkSeq[Range], lo: u64, hi: u64) {
+    for i in 0..blocks.len() {
+        if let Option::Some(r) = blocks.try_get(i) {
+            if r.hi >= lo && hi >= r.lo {
+                let merged = Range {
+                    lo: if r.lo < lo { r.lo } else { lo },
+                    hi: if r.hi > hi { r.hi } else { hi },
+                };
+                let _ = blocks.try_set(i, merged);
+                return;
+            }
+        }
+    }
+    if blocks.len() == BLOCKS {
+        for i in 1..BLOCKS {
+            if let Option::Some(r) = blocks.try_get(i) {
+                let _ = blocks.try_set(i -% 1, r);
+            }
+        }
+        let _ = blocks.pop();
+    }
+    blocks.push(Range { lo, hi });
+}
+
+fn board(in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let mut at: u64 = 0;
+    let mut blocks = ChunkSeq::new[Range]();
+    if natural(in trace, inout at) != Option::Some(0)
+        || natural(in trace, inout at) != Option::Some(1 +% BLOCKS *% BLOCK_WORDS)
+    {
+        return Option::Some(false);
+    }
+    for _ in 0..STEPS {
+        let lo = natural(in trace, inout at)?;
+        let hi = natural(in trace, inout at)?;
+        insert(inout blocks, lo, hi);
+        if natural(in trace, inout at) != Option::Some(blocks.len())
+            || natural(in trace, inout at) != Option::Some(blocks.len())
+        {
+            return Option::Some(false);
+        }
+        for i in 0..BLOCKS {
+            let block = blocks.try_get(i).unwrap_or(Range { lo: 0, hi: 0 });
+            if natural(in trace, inout at) != Option::Some(block.lo)
+                || natural(in trace, inout at) != Option::Some(block.hi)
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    let mut covered: u64 = 0;
+    for b in blocks.as_slice() {
+        covered = covered +% (b.hi -% b.lo);
+    }
+    let check = blocks.try_get(CHECK_BLOCK)?;
+    Option::Some(
+        natural(in trace, inout at) == Option::Some(covered)
+            && natural(in trace, inout at) == Option::Some(check.lo)
+            && at == trace.len()
+    )
+}
+
+pub fn arrays(in name: Str, in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let mut at: u64 = 0;
+    if name == LAYOUT {
+        let r = report(7, 250);
+        return Option::Some(
+            natural(in trace, inout at) == Option::Some(REPORT_WORDS)
+                && natural(in trace, inout at) == Option::Some(REPORT_WORDS *% WORD_BYTES)
+                && natural(in trace, inout at) == Option::Some(WORD_START *% WORD_BYTES)
+                && matches(in trace, inout at, in r.as_slice())
+                && consume(in trace, inout at, in "255\n0\n")
+                && matches(in trace, inout at, in r.as_slice())
+                && at == trace.len()
+        );
+    }
+    if name == WRITES {
+        return Option::Some(
+            writes(in trace, inout at, 0, 0)
+                && writes(in trace, inout at, 7, 250)
+                && writes(in trace, inout at, 18446744073709551615, 255)
+                && writes(in trace, inout at, 1099511627776, 3)
+                && at == trace.len()
+        );
+    }
+    if name == BOUNDS {
+        return Option::Some(bounds(in trace).unwrap_or(false));
+    }
+    if name == SCOREBOARD {
+        return Option::Some(board(in trace).unwrap_or(false));
+    }
+    Option::None
+}
+
+const WHOLE_ARRAYS_CROSS_AS_PARAMETERS_AND_RESULTS: Str = "whole_arrays_cross_as_parameters_and_results";
+
+pub fn arrays_case(in name: Str) -> Option[String] eff [Alloc] {
+    if name == WHOLE_ARRAYS_CROSS_AS_PARAMETERS_AND_RESULTS {
+        return fixture(
+            in "136000\n[16000, 15000, 14000, 13000, 12000, 11000, 10000, 9000, 8000, 7000, 6000, 5000, 4000, 3000, 2000, 1000]\n18446744073709551600\n"
+        );
+    }
+    Option::None
+}

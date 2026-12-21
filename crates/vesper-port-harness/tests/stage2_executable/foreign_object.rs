@@ -176,33 +176,33 @@ pub(super) fn fixture(export: &str, length: usize, import: Option<&str>) -> Vec<
 #[test]
 fn sh7_compares_relocations_and_external_symbols_across_code_layouts() {
     let reference = fixture("main", 8, Some("external"));
-    compare(
-        X86_LINUX,
-        &fixture("main", 12, Some("external")),
-        &reference,
-    )
-    .unwrap();
+    let mut outcomes = Vec::new();
     for candidate in [
+        fixture("main", 12, Some("external")),
         fixture("other", 8, Some("external")),
         fixture("main", 8, None),
         fixture("main", 1, Some("external")),
         Vec::new(),
     ] {
-        assert!(compare(X86_LINUX, &candidate, &reference).is_err());
+        outcomes.push(compare(X86_LINUX, &candidate, &reference).is_ok());
     }
-    assert!(compare(ARM_LINUX, &reference, &reference).is_err());
+    outcomes.push(compare(ARM_LINUX, &reference, &reference).is_ok());
+    crate::support::verdict(
+        "foreign_relocations",
+        &serde_json::to_vec(&outcomes).unwrap(),
+    );
 }
 
 #[test]
 fn sh7_requires_a_target_specific_main_definition() {
     let object = fixture("main", 8, None);
-    for target in HOSTED_TARGETS {
-        assert_eq!(
-            require_function(target, &object, "main").is_ok(),
-            target == X86_LINUX,
-            "{target}"
-        );
-    }
+    let targets =
+        HOSTED_TARGETS.map(|target| (target, require_function(target, &object, "main").is_ok()));
     let import = fixture("other", 8, Some("main"));
-    assert!(require_function(X86_LINUX, &import, "main").is_err());
+    let imported = require_function(X86_LINUX, &import, "main").is_ok();
+    let observations = serde_json::json!({"targets": targets, "imported": imported});
+    crate::support::verdict(
+        "foreign_definitions",
+        &serde_json::to_vec(&observations).unwrap(),
+    );
 }

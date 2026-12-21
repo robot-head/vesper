@@ -6,8 +6,7 @@
 //! (so a wake-up between the check and the sleep is never lost); a waker
 //! moves the epoch and then wakes every sleeper.
 //!
-//! The selected [`Parker`] is the Rust Mutex-and-Condvar one (also the
-//! in-crate differential reference and what the compiler's seed copy runs),
+//! The selected [`Parker`] is the Rust Mutex-and-Condvar one (the differential reference),
 //! or, on Linux with the Vesper port linked, the futex one whose system calls
 //! Vesper makes through libc (`vesper/src-linux/lib.ves`, exported by
 //! `vesper/epoll`).

@@ -204,7 +204,7 @@ after the SCRAM-SHA-512 transaction, verifies that the old connection
 fails, then starts Kafka again on the same storage. The Vesper channel
 fetches committed and uncommitted records separately before and after
 restart, checking the abort marker, stable offset and high watermark.
-The live tests do not cover controller failover, coordinator migration, CA trust, application configuration, checkpoint publication or full source and sink recovery; the production tests in `tests/kafka.rs` cover the Rust driver against a real broker.
+The live tests do not cover controller failover, coordinator migration, CA trust, application configuration, checkpoint publication or full source and sink recovery; the production tests in `tests/host/kafka.rs` cover the Rust driver against a real broker.
 
 The live channel test creates each topic through Vesper. After transaction
 verification it deletes the prefix before the first transactional batch,
@@ -219,10 +219,10 @@ production checkpoint or source bindings.
 ## Coverage compared with the production tests
 
 The Vesper client has 13 client tests and two live tests. The 11 production
-Kafka tests in `tests/kafka.rs` run the Rust driver and cover behavior the
+Kafka tests in `tests/host/kafka.rs` run the Rust driver and cover behavior the
 Vesper client is not tested on:
 
-| Production tests in `tests/kafka.rs` | Not covered by the Vesper client tests |
+| Production tests in `tests/host/kafka.rs` | Not covered by the Vesper client tests |
 | --- | --- |
 | `tls_and_sasl_mechanisms`, `compression_interop`, `kafka_source_and_sink_round_trip_over_tls_and_scram` | Full source and sink jobs, including configuration, bootstrap and version negotiation, CA and hostname verification, invalid credentials, peer codec reads and timeout and error mapping. |
 | `flux_crash_and_restart_against_a_real_broker`, `broker_crash_and_restart` | Real reconnects, coordinator migration, metadata refresh, retry deadlines and recovery of on-disk indices across process and broker restarts. |

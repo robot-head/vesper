@@ -1,0 +1,287 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number, same, text};
+
+const CHECKSUM: Str = "crc32c_matches_the_standard_check_value";
+const FILES: Str = "real_files_round_trip_appends_truncation_and_snapshots";
+const POWER: Str = "power_failures_on_the_simulated_disk_keep_synced_state";
+const ATOMIC: Str = "power_failures_inside_atomic_replacements_recover_old_or_new";
+const DAMAGED: Str = "damaged_files_are_typed_errors";
+const KILLED: Str = "a_killed_process_recovers_its_synced_state";
+const TRANSPARENT: Str = "durable_storage_is_transparent_without_power_failures";
+const DISK: Str = "raft_servers_recover_from_disk_after_crashes_and_torn_persists";
+const LOST: Str = "losing_synced_entries_is_detected";
+const UNSAFE: Str = "answering_before_the_sync_breaks_safety";
+const PAIR: u64 = 0;
+const CRASH: u64 = 1;
+const TOTALS: u64 = 2;
+const ENTRY_BYTES: u64 = 16;
+const MIN_SEEDS: u64 = 100;
+const MIN_CRASHES: u64 = 1000;
+const MIN_TORN: u64 = 100;
+const SAFE_LAST_SEED: u64 = 100;
+const CHILD_LIVES: u64 = 3;
+const CORRUPT_CASES: u64 = 6;
+const RFC3720_CRC32C: u64 = 0xe3069283;
+const FIRST_VOTE: Str = "Some(1)";
+const CORRUPT: Str = "Some(Corrupt {";
+const INVALID: Str = "Err(Invalid(";
+const NO_VIOLATION: Str = "None";
+
+copy struct State {
+    term: u64,
+    vote: u64,
+    index: u64,
+    snapshot_term: u64,
+    entries: Span,
+}
+
+fn state (inout r: Reader, in data: Slice[u8]) -> State {
+    let term = number(inout r, in data);
+    let vote = number(inout r, in data);
+    let index = number(inout r, in data);
+    let snapshot_term = number(inout r, in data);
+    let entries = frame(inout r, in data);
+    State { term, vote, index, snapshot_term, entries }
+}
+
+// Complete records compare byte-for-byte. A partial recovery may retain
+// the old log or a prefix of the new log, including every common entry.
+fn retained(in old: Slice[u8], in desired: Slice[u8], in actual: Slice[u8]) -> bool {
+    if old.len() % ENTRY_BYTES != 0
+        || desired.len() % ENTRY_BYTES != 0
+        || actual.len() % ENTRY_BYTES != 0
+    {
+        return false;
+    }
+    if actual.eq(in old) {
+        return true;
+    }
+    if !starts_with(in desired, in actual) {
+        return false;
+    }
+    let mut pos: u64 = 0;
+    while pos < old.len() && pos < desired.len() {
+        let end = pos +% ENTRY_BYTES;
+        if !old[pos..end].eq(in desired[pos..end]) {
+            break;
+        }
+        pos = end;
+    }
+    actual.len() >= pos
+}
+
+fn from_either(value: u64, old: u64, desired: u64) -> bool {
+    value == old || value == desired
+}
+
+fn recover(inout r: Reader, in data: Slice[u8], atomic: bool) -> bool {
+    let old = state (inout r, in data);
+    let target = state (inout r, in data);
+    let actual = state (inout r, in data);
+    if !r.valid
+        || !retained(
+            in data[old.entries.lo..old.entries.hi],
+            in data[target.entries.lo..target.entries.hi],
+            in data[actual.entries.lo..actual.entries.hi],
+        )
+    {
+        return false;
+    }
+    if atomic {
+        return from_either(actual.term, old.term, target.term)
+            && from_either(actual.index, old.index, target.index)
+            && from_either(actual.vote, old.vote, target.vote);
+    }
+    actual.term == target.term
+        && actual.vote == target.vote
+        && actual.index == target.index
+        && actual.snapshot_term == target.snapshot_term
+}
+
+fn simulated(inout r: Reader, in data: Slice[u8], atomic: bool) -> bool {
+    while r.pos < data.len() && r.valid {
+        let kind = number(inout r, in data);
+        if kind == PAIR {
+            if !same(inout r, in data) {
+                return false;
+            }
+            continue;
+        }
+        if kind == CRASH {
+            if !recover(inout r, in data, atomic) {
+                return false;
+            }
+            continue;
+        }
+        if kind != TOTALS {
+            return false;
+        }
+        let seeds = number(inout r, in data);
+        let failures = number(inout r, in data);
+        let first = number(inout r, in data);
+        let second = number(inout r, in data);
+        let third = number(inout r, in data);
+        let rewrites = atomic || number(inout r, in data) > 0;
+        return seeds < MIN_SEEDS
+            || (failures > MIN_CRASHES && first > 0 && second > 0 && third > 0 && rewrites);
+    }
+    r.valid
+}
+
+fn damaged(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..CORRUPT_CASES {
+        if !variant(inout r, in data, in CORRUPT) {
+            return false;
+        }
+    }
+    if !(variant(inout r, in data, in INVALID)
+        && number(inout r, in data) == 32
+        && flag(inout r, in data, true)
+        && number(inout r, in data) == 6)
+    {
+        return false;
+    }
+    while r.valid && r.pos < data.len() {
+        if number(inout r, in data) != number(inout r, in data) {
+            return false;
+        }
+    }
+    r.valid
+}
+
+fn killed(inout r: Reader, in data: Slice[u8]) -> bool {
+    let seeds = number(inout r, in data);
+    for _ in 0..seeds {
+        for _ in 0..CHILD_LIVES {
+            if !flag(inout r, in data, false) {
+                return false;
+            }
+            let got = number(inout r, in data);
+            let synced = number(inout r, in data);
+            if synced > 1 {
+                return false;
+            }
+            let stable = synced == 1 && number(inout r, in data) == got;
+            if !flag(inout r, in data, true) {
+                return false;
+            }
+            let pending = number(inout r, in data) == got;
+            let initial = same(inout r, in data);
+            if !stable && !pending && !(synced == 0 && initial) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn transparent(inout r: Reader, in data: Slice[u8]) -> bool {
+    let seeds = number(inout r, in data);
+    for _ in 0..seeds {
+        if !(text(inout r, in data, in NO_VIOLATION)
+            && number(inout r, in data) == number(inout r, in data)
+            && number(inout r, in data) <= number(inout r, in data)
+            && number(inout r, in data) > 0
+            && number(inout r, in data) > 0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn disk_runs(inout r: Reader, in data: Slice[u8]) -> bool {
+    let seeds = number(inout r, in data);
+    for _ in 0..seeds {
+        if !(text(inout r, in data, in NO_VIOLATION) && number(inout r, in data) == 0) {
+            return false;
+        }
+    }
+    if seeds >= MIN_SEEDS {
+        let recoveries = number(inout r, in data);
+        let torn = number(inout r, in data);
+        if recoveries <= torn
+            || torn <= MIN_TORN
+            || !(number(inout r, in data) > 0
+                && number(inout r, in data) > 0
+                && number(inout r, in data) > 0
+                && number(inout r, in data) > 0)
+        {
+            return false;
+        }
+    }
+    flag(inout r, in data, true)
+}
+
+fn compare_servers(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true) {
+        return false;
+    }
+    let found = number(inout r, in data);
+    let last = if found > SAFE_LAST_SEED {
+        found
+    } else {
+        SAFE_LAST_SEED
+    };
+    for _ in 0..(last +% 1) {
+        if !(text(inout r, in data, in NO_VIOLATION) && number(inout r, in data) > 0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn durable_log(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == CHECKSUM {
+        return number(inout r, in data) == RFC3720_CRC32C && number(inout r, in data) == 0;
+    }
+    if name == FILES {
+        return flag(inout r, in data, true)
+            && flag(inout r, in data, false)
+            && flag(inout r, in data, false)
+            && number(inout r, in data) == 5
+            && number(inout r, in data) == 3
+            && text(inout r, in data, in FIRST_VOTE)
+            && number(inout r, in data) == 5
+            && same(inout r, in data)
+            && number(inout r, in data) == 2
+            && number(inout r, in data) == 1
+            && number(inout r, in data) == 10
+            && number(inout r, in data) == 1
+            && number(inout r, in data) == 11
+            && number(inout r, in data) == 2
+            && number(inout r, in data) == 12
+            && number(inout r, in data) == 4
+            && number(inout r, in data) == 20
+            && number(inout r, in data) == 4
+            && number(inout r, in data) == 21
+            && variant(inout r, in data, in INVALID)
+            && variant(inout r, in data, in INVALID)
+            && variant(inout r, in data, in INVALID)
+            && variant(inout r, in data, in INVALID)
+            && variant(inout r, in data, in INVALID);
+    }
+    if name == POWER || name == ATOMIC {
+        return simulated(inout r, in data, name == ATOMIC);
+    }
+    if name == DAMAGED {
+        return damaged(inout r, in data);
+    }
+    if name == KILLED {
+        return killed(inout r, in data);
+    }
+    if name == TRANSPARENT {
+        return transparent(inout r, in data);
+    }
+    if name == DISK {
+        return disk_runs(inout r, in data);
+    }
+    if name == LOST {
+        return !same(inout r, in data) && !recover(inout r, in data, false);
+    }
+    if name == UNSAFE {
+        return compare_servers(inout r, in data);
+    }
+    false
+}

@@ -41,10 +41,19 @@ use @vesper/check-data::util::{
     u64_at,
 };
 use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol};
-use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types, replay_program};
+use @vesper/place-ir::{
+    Program,
+    effect_word,
+    put_names,
+    put_program_section_by_name,
+    put_types,
+    replay_program,
+};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
+use @vesper/place-ir-lower::effect_args::runtime_row;
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/stage2::{
+    ForeignSource,
     Lowered,
     called_libraries,
     foreign_cpu_refusal,
@@ -61,7 +70,7 @@ use @vesper/stage2::ffi::{jit_calls_checked, jit_imports, object_cpu_refusal};
 use @vesper/stage2::loader::PackageGraph;
 use @vesper/stage2::region_flow::builtin_region;
 use @vesper/stage2::typecheck::sort_spans;
-use self::{foreign_inputs_with_discovery, jit_object_error, link_plan_for};
+use self::{foreign_inputs_with_discovery, jit_object_error, link_plan_for, target_os};
 
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
@@ -346,7 +355,7 @@ pub fn stage2_calls_input(
     in os: Slice[u8],
     in roots: Slice[u8],
     optimize: bool,
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     // The comparison with Rust's calls input reads Rust's shapes; the object
     // build (`stage2_calls_input_discovered`) keeps the native emitter's.
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -387,7 +396,7 @@ pub fn stage2_calls_input_with(
     in roots: Slice[u8],
     optimize: bool,
     in wrappers: Slice[u8],
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     stage2_calls_input_discovered(
         in root_dir,
@@ -408,7 +417,7 @@ pub fn stage2_calls_input_discovered(
     optimize: bool,
     in wrappers: Slice[u8],
     sink discovery: Option[PackageGraph],
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
@@ -443,7 +452,7 @@ pub fn stage2_calls_input_tensor(
     in wrappers: Slice[u8],
     in tensor_source: Slice[u8],
     sink discovery: Option[PackageGraph],
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
@@ -479,7 +488,7 @@ pub fn stage2_entry_calls_input(
     in entry: Slice[u8],
     optimize: bool,
     profile: bool,
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     stage2_verified_entry_calls_input(
         in root_dir,
         in os,
@@ -503,7 +512,7 @@ pub fn stage2_verified_entry_calls_input(
     in verifier_path: Slice[u8],
     requested: u64,
     in policy: Slice[u8],
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     // An object build: unoptimized, Rust emits a stateful handler through
     // its AST walk (#6391), which the body hook does not follow. The handler
     // is lowered flat instead, as in an optimized build, so the object is
@@ -546,50 +555,21 @@ pub fn stage2_lower_jit_entry(
     inout effects: ChunkSeq[u32],
     inout libraries: ChunkSeq[u64],
     inout err: ChunkSeq[u8],
-) -> Option[Lowered] eff [Ffi[StdFs]] {
-    let mut graph: Option[PackageGraph] = Option::None;
-    let sources = match foreign_inputs_with_discovery(in root_dir, in os, in triple, inout graph) {
-        Option::Some(found) => found,
-        Option::None => {
-            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
-            return Option::None;
-        },
-    };
-    let mut lw = stage2_lower_dir_for_evaluation(
+) -> Option[Lowered] eff [Alloc, Ffi[StdFs]] {
+    let mut objects = ChunkSeq::new[u8]();
+    let prepared = prepare_jit_entry(
         in root_dir,
         in os,
-        in sources,
-        in graph,
+        in triple,
         ast_optimize,
         inout err,
-    )?;
-    if names_effect(in lw, in CONST_TIME) || names_effect(in lw, in DET_FLOAT) {
-        err.extend(in VERIFIED_JIT_UNSUPPORTED.as_bytes());
-        return Option::None;
-    }
+        inout objects,
+    );
+    err.extend(in objects.as_slice());
+    let (lowered, sources, selected) = prepared?;
+    let mut lw = lowered;
     if !sources.is_empty() {
         let called = called_libraries(in lw.low.program, in lw.low.ctx.names);
-        let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
-        if !jit_calls_checked(
-            in lw.foreign,
-            in lw.low.ast,
-            inout lw.low.ctx.names,
-            in lw.low.ctx.types,
-            in lw.low.ctx.world,
-            in lw.low.program,
-            inout selected,
-        ) {
-            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
-            return Option::None;
-        }
-        if let Option::Some(packages) = graph {
-            if jit_object_error(in packages, in sources, in selected, inout err) {
-                return Option::None;
-            }
-        } else {
-            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
-            return Option::None;
-        }
         let mut refusal = foreign_target_refusal(inout lw.foreign, in called, in triple);
         if refusal.is_empty() && !triple.is_empty() {
             refusal = foreign_cpu_refusal(in lw.low.program, in lw.low.ctx.names, in triple);
@@ -616,6 +596,84 @@ pub fn stage2_lower_jit_entry(
     Option::Some(lw)
 }
 
+// A run request must diagnose a called object-backed import exactly as the
+// JIT does. A dependency can declare unused static libraries alongside
+// dynamic ones, so use the checker's selected calls, never the manifest alone.
+pub fn run_object_refusal(
+    in root_dir: Slice[u8],
+    in triple: Slice[u8],
+    ast_optimize: bool,
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
+    let os = target_os(in triple);
+    let mut err = ChunkSeq::new[u8]();
+    let mut objects = ChunkSeq::new[u8]();
+    let _ = prepare_jit_entry(
+        in root_dir,
+        in os.as_slice(),
+        in triple,
+        ast_optimize,
+        inout err,
+        inout objects,
+    );
+    objects
+}
+
+// Check object-backed imports before preparing any dynamic JIT bindings.
+// The run command only needs the object diagnostic.
+fn prepare_jit_entry(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    ast_optimize: bool,
+    inout err: ChunkSeq[u8],
+    inout objects: ChunkSeq[u8],
+) -> Option[(Lowered, ChunkSeq[ForeignSource], ChunkSeq[ChunkSeq[u8]])] eff [Alloc, Ffi[StdFs]] {
+    let mut graph: Option[PackageGraph] = Option::None;
+    let sources = match foreign_inputs_with_discovery(in root_dir, in os, in triple, inout graph) {
+        Option::Some(found) => found,
+        Option::None => {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        },
+    };
+    let mut lw = stage2_lower_dir_for_evaluation(
+        in root_dir,
+        in os,
+        in sources,
+        in graph,
+        ast_optimize,
+        inout err,
+    )?;
+    if names_effect(in lw, in CONST_TIME) || names_effect(in lw, in DET_FLOAT) {
+        err.extend(in VERIFIED_JIT_UNSUPPORTED.as_bytes());
+        return Option::None;
+    }
+    let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
+    if !sources.is_empty() {
+        if !jit_calls_checked(
+            in lw.foreign,
+            in lw.low.ast,
+            inout lw.low.ctx.names,
+            in lw.low.ctx.types,
+            in lw.low.ctx.world,
+            in lw.low.program,
+            inout selected,
+        ) {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+        if let Option::Some(packages) = graph {
+            if jit_object_error(in packages, in sources, in selected, inout objects) {
+                return Option::None;
+            }
+        } else {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+    }
+    Option::Some((lw, sources, selected))
+}
+
 // Executables historically leave the AST as checked. JIT accepts separate
 // AST and IR optimization options, which select independent passes.
 pub fn stage2_entry_calls_input_with_optimizers(
@@ -625,7 +683,7 @@ pub fn stage2_entry_calls_input_with_optimizers(
     ast_optimize: bool,
     optimize: bool,
     profile: bool,
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
@@ -670,7 +728,7 @@ fn calls_input_of(
     rust_shape: bool,
     sink discovery: Option[PackageGraph],
     object_walk: bool,
-) -> CallsInput eff [Ffi[StdFs]] {
+) -> CallsInput eff [Alloc, Ffi[StdFs]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut graph = discovery;
     profile_heap(profile, in "discover_packages_and_foreign_inputs");
@@ -950,7 +1008,8 @@ fn calls_input_from_lowered(
     let foreign = !lw.foreign.order.is_empty();
     let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
     let native_entry = !library && !object_walk && !verified && lw.low.native_scalar_handlers;
-    let effect_types = effect_types(inout lw, native_entry);
+    let effect_types = effect_types(inout lw, native_entry, false);
+    let arguments = runtime_arguments(inout lw);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
     put_types(inout o, in lw.low.ctx.types);
@@ -969,7 +1028,16 @@ fn calls_input_from_lowered(
     // after the rest in `o`, they made it double (a dead 256 MB copy and a
     // 512 MB buffer for hybrid_driver), and the bytes are written from both.
     let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout tail) {
+    if !put_section(
+        in lw,
+        in effect_types,
+        in arguments,
+        in root_syms,
+        optimize,
+        in views,
+        library,
+        inout tail,
+    ) {
         return CallsInput {
             declined: CALLS_FEATURES,
             err,
@@ -1095,9 +1163,37 @@ fn put_effect_decls(in lw: Lowered, inout o: ChunkSeq[u64]) -> bool {
     true
 }
 
+// Specialization substitutes a row argument into the function header.
+// Project it to the same runtime row as a direct effect declaration,
+// before serializing the type table. Keep the checked substitutions intact
+// for replay, including Alloc and any operational effect with that name.
+fn runtime_arguments(
+    inout lw.{call_pairs, low.ast, low.ctx.names, low.ctx.types}: Lowered
+) -> ChunkSeq[u32] {
+    let mut arguments = ChunkSeq::with_capacity[u32](lw.call_pairs.len());
+    for pair in lw.call_pairs.as_slice() {
+        let node = lw.low.ctx.types.node(pair.ty);
+        let mut ty = pair.ty;
+        if node.kind == TyKind::Row {
+            let row = runtime_row(
+                in lw.low.ast,
+                in lw.low.ctx.names,
+                inout lw.low.ctx.types,
+                node.r2,
+            );
+            if row != node.r2 {
+                ty = lw.low.ctx.types.row_type(row);
+            }
+        }
+        arguments.push(ty);
+    }
+    arguments
+}
+
 fn put_section(
     in lw: Lowered,
     in effect_types: ChunkSeq[u32],
+    in arguments: ChunkSeq[u32],
     in roots: ChunkSeq[u32],
     optimize: bool,
     in views: ChunkSeq[u64],
@@ -1148,7 +1244,7 @@ fn put_section(
                     match lw.call_pairs.try_get((row.v0 +% j)) {
                         Option::Some(p) => {
                             o.push(widen_u64(p.name));
-                            o.push(widen_u64(p.ty));
+                            o.push(widen_u64(u32_at(in arguments, row.v0 +% j)));
                         },
                         Option::None => return false,
                     }
@@ -1412,6 +1508,7 @@ fn native_call_row(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id
 fn effect_types(
     inout lw.{low.ast, low.ctx.names, low.ctx.types, low.program}: Lowered,
     native_entry: bool,
+    replay: bool,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut by_name = take_vector[u32](inout lw.low.ctx.types.work.ids);
@@ -1420,10 +1517,15 @@ fn effect_types(
             Option::Some(f) => (f.name, f.effects),
             Option::None => (0, 0),
         };
-        let abi = if native_entry {
-            native_call_row(inout lw, row)
-        } else {
+        let runtime = if replay {
             row
+        } else {
+            runtime_row(in lw.low.ast, in lw.low.ctx.names, inout lw.low.ctx.types, row)
+        };
+        let abi = if native_entry {
+            native_call_row(inout lw, runtime)
+        } else {
+            runtime
         };
         let ty = lw.low.ctx.types.row_type(abi);
         r#out.push(ty);
@@ -1435,17 +1537,8 @@ fn effect_types(
         if ty1 == 0 {
             continue;
         }
-        // The header: n params, each (name, pass, k, k paths, type, start,
-        // end), then the result and the effects.
-        let mut at = f.ha;
-        let np = u64_at(in lw.low.program.ops, at);
-        at = (at +% 1);
-        for _ in 0..np {
-            at = (at +% PARAM_NAME_PASS);
-            let k = u64_at(in lw.low.program.ops, at);
-            at = ((at +% 1) +% (k +% PARAM_TYPE_SPAN));
-        }
-        let ok = lw.low.program.ops.try_set((at +% 1), widen_u64((ty1 -% 1)));
+        let at = effect_word(in lw.low.program.ops, f.ha);
+        let ok = lw.low.program.ops.try_set(at, widen_u64((ty1 -% 1)));
     }
     return_vector[u32](inout lw.low.ctx.types.work.ids, sink by_name);
     r#out
@@ -1458,7 +1551,7 @@ fn effect_types(
 pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[u8] {
     let mut lw = checked;
     let views = element_view_sites(in lw);
-    let rows = effect_types(inout lw, false);
+    let rows = effect_types(inout lw, false, true);
     let facts = match replay_facts(inout lw, in os) {
         Option::Some(words) => words,
         Option::None => return ChunkSeq::new[u8](),
@@ -1802,9 +1895,6 @@ test {
     }
 }
 
-// A header parameter's name and pass words, and its type and span words.
-const PARAM_NAME_PASS: u64 = 2;
-const PARAM_TYPE_SPAN: u64 = 3;
 // A graph header's fixed words per parameter (name, pass, projection count,
 // type, span), the offset of the projection count, the words from the end
 // of the parameters to the bounds (result, effects), and a bound's words

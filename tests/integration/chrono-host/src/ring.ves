@@ -1,0 +1,237 @@
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number, same, text};
+const LAYOUT: Str = "wire_layout_sizes_and_roundtrips";
+const PADDING: Str = "natively_aligned_obligation_hop_is_rejected_without_explicit_padding";
+const DIGEST: Str = "digest_recording_reuses_state_across_tree_boundaries_and_rejections";
+const RETENTION: Str = "overwrite_oldest_matches_reference_model";
+const INVALID: Str = "malformed_input_is_a_typed_error";
+const SNAPSHOTS: Str = "digest_records_and_snapshot_slots";
+const OFFSETS: Str = "[0, 8, 16, 24, 26, 28]";
+const ANCHOR: Str = "[8, 7, 6, 5, 4, 3, 2, 1]";
+const IMPLICIT: Str = "ImplicitPadding {";
+const RESERVED: Str = "Err(ReservedEffectId(65520))";
+const TAG: Str = "Err(OpTagOutOfRange(32768))";
+const PAYLOAD: Str = "Err(PayloadTooLarge { len: 65, max: 64 })";
+const TIME: Str = "Err(TimeWentBackwards { last_ns: 10, got_ns: 9 })";
+const IMAGE: Str = "Err(ImageTooLarge { len: 17, max: 16 })";
+const CONFIG: Str = "Some(InvalidConfig(";
+const RETAINED: Str = "[3, 4, 5]";
+const SIZES: u64 = 4;
+const HEADER: u64 = 32;
+const LENGTHS: u64 = 15;
+const SEEDS: u64 = 20;
+const STEPS: u64 = 500;
+const RING_BYTES: u64 = 512;
+const MAX_PAYLOAD: u64 = 64;
+const MAX_RECORDS: u64 = 10;
+const MAX_GAP: u64 = 2 * (HEADER + MAX_PAYLOAD);
+const EPOCHS: u64 = 5;
+const SLOTS: u64 = 3;
+const MARKER: u64 = 0xfff2;
+const IMAGE_BYTES: u64 = 4;
+
+fn equal_counts(inout r: Reader, in data: Slice[u8]) -> bool {
+    let first = number(inout r, in data);
+    let second = number(inout r, in data);
+    first == second
+}
+
+fn layout(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != HEADER {
+        return false;
+    }
+    for _ in 0..SIZES {
+        if !equal_counts(inout r, in data) {
+            return false;
+        }
+    }
+    text(inout r, in data, in OFFSETS)
+        && text(inout r, in data, in ANCHOR)
+        && same(inout r, in data)
+        && flag(inout r, in data, true)
+        && same(inout r, in data)
+        && same(inout r, in data)
+        && flag(inout r, in data, true)
+}
+
+fn digest(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..LENGTHS {
+        if !equal_counts(inout r, in data)
+            || !flag(inout r, in data, true)
+            || !flag(inout r, in data, true)
+            || !same(inout r, in data)
+        {
+            return false;
+        }
+        let block = frame(inout r, in data);
+        for byte in data[block.lo..block.hi] {
+            if byte != 0 {
+                return false;
+            }
+        }
+        let words = number(inout r, in data);
+        if words > data.len() {
+            return false;
+        }
+        for _ in 0..words {
+            if number(inout r, in data) != 0 {
+                return false;
+            }
+        }
+        if !flag(inout r, in data, true) || !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+// The ring is a nonempty suffix of every event written. A record can be
+// evicted only at the slot limit or when restoring its predecessor would
+// overflow the byte capacity, including the largest possible wrap gap.
+fn suffix(
+    in written: Slice[Span],
+    inout r: Reader,
+    in data: Slice[u8],
+    used: u64,
+    evicted: u64,
+) -> bool {
+    let retained = number(inout r, in data);
+    if retained == 0
+        || retained > MAX_RECORDS
+        || retained > written.len()
+        || evicted != written.len() -% retained
+        || used > RING_BYTES
+    {
+        return false;
+    }
+    let mut bytes: u64 = 0;
+    for i in evicted..written.len() {
+        let seq = number(inout r, in data);
+        let payload = frame(inout r, in data);
+        let source = match written.try_get(i) {
+            Option::Some(hit) => hit,
+            Option::None => return false,
+        };
+        if seq != i +% 1 || !data[payload.lo..payload.hi].eq(in data[source.lo..source.hi]) {
+            return false;
+        }
+        bytes = bytes +% HEADER +% (payload.hi -% payload.lo);
+    }
+    if bytes > used {
+        return false;
+    }
+    if retained < MAX_RECORDS && evicted > 0 {
+        let previous = match written.try_get(evicted -% 1) {
+            Option::Some(hit) => hit,
+            Option::None => return false,
+        };
+        return bytes +% HEADER +% (previous.hi -% previous.lo) +% MAX_GAP > RING_BYTES;
+    }
+    true
+}
+
+fn retention(inout r: Reader, in data: Slice[u8]) -> bool {
+    let seed = number(inout r, in data);
+    let native = number(inout r, in data);
+    if seed == 0 || seed > SEEDS || native > 1 {
+        return false;
+    }
+    let mut written = ChunkSeq::with_capacity[Span](STEPS);
+    for step in 0..STEPS {
+        let mut start: u64 = 0;
+        let mut bytes: u64 = 0;
+        let mut lost: u64 = 0;
+        if native == 1 {
+            if number(inout r, in data) != step +% 1 {
+                return false;
+            }
+            start = number(inout r, in data);
+            bytes = number(inout r, in data);
+            lost = number(inout r, in data);
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+        let seq = number(inout r, in data);
+        let payload = frame(inout r, in data);
+        let first = number(inout r, in data);
+        let used = number(inout r, in data);
+        let evicted = number(inout r, in data);
+        if seq != step +% 1
+            || payload.hi -% payload.lo > MAX_PAYLOAD
+            || first != evicted +% 1
+            || (native == 1 && (start != first || bytes != used || lost != evicted))
+        {
+            return false;
+        }
+        written.push(payload);
+        if !suffix(in written.as_slice(), inout r, in data, used, evicted) {
+            return false;
+        }
+    }
+    true
+}
+
+fn snapshots(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true) || number(inout r, in data) != 2 || !same(inout r, in data) {
+        return false;
+    }
+    for i in 0..EPOCHS {
+        if number(inout r, in data) != i +% 1 {
+            return false;
+        }
+    }
+    if !text(inout r, in data, in RETAINED) {
+        return false;
+    }
+    for i in (EPOCHS -% SLOTS)..EPOCHS {
+        if number(inout r, in data) != MARKER {
+            return false;
+        }
+        let payload = frame(inout r, in data);
+        let image = frame(inout r, in data);
+        if payload.hi -% payload.lo != IMAGE_BYTES || image.hi -% image.lo != IMAGE_BYTES {
+            return false;
+        }
+        let mut expected = i +% 1;
+        for byte in data[payload.lo..payload.hi] {
+            if widen_u64(byte) != expected {
+                return false;
+            }
+            expected = 0;
+        }
+        for byte in data[image.lo..image.hi] {
+            if widen_u64(byte) != i {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn ring(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == LAYOUT {
+        return layout(inout r, in data);
+    }
+    if name == PADDING {
+        return variant(inout r, in data, in IMPLICIT);
+    }
+    if name == DIGEST {
+        return digest(inout r, in data);
+    }
+    if name == RETENTION {
+        return retention(inout r, in data);
+    }
+    if name == INVALID {
+        return text(inout r, in data, in RESERVED)
+            && text(inout r, in data, in TAG)
+            && text(inout r, in data, in PAYLOAD)
+            && text(inout r, in data, in TIME)
+            && flag(inout r, in data, true)
+            && text(inout r, in data, in IMAGE)
+            && variant(inout r, in data, in CONFIG)
+            && variant(inout r, in data, in CONFIG)
+            && number(inout r, in data) == 1;
+    }
+    name == SNAPSHOTS && snapshots(inout r, in data)
+}

@@ -1,0 +1,330 @@
+use @vesper-test/host::wire::{exact, word};
+use self::block_device::{FILLED, SECTORS, SECTOR_BYTES};
+use self::fork::repeated;
+use self::queue::{
+    FEATURES_OK,
+    FRAME_BYTES,
+    INDIRECT,
+    NEEDS_RESET,
+    NET_HEADER,
+    RING_RESET,
+    completed,
+    ready,
+};
+
+const WRAP: Str = "split_ring_serves_block_requests_and_wraps_the_16_bit_indices";
+const TABLES: Str = "indirect_tables_on_both_formats";
+const INVALID: Str = "malformed_indirect_chains_are_typed_errors";
+const DESCRIPTORS: Str = "malformed_split_rings_are_typed_errors";
+const SUPPRESS: Str = "interrupt_suppression_flags_without_event_idx";
+const EVENT: Str = "event_idx_interrupts_only_when_the_used_index_passes_the_event";
+const FALLBACK: Str = "packed_event_desc_without_event_idx_is_treated_as_enable";
+const ORDERED: Str = "in_order_batches_fully_written_buffers_into_one_used_entry";
+const PARTIAL: Str = "in_order_gives_partially_written_buffers_their_own_entry";
+const NOTIFY: Str = "notification_data_bounds_what_a_notification_captures";
+const NARROWED: Str = "ring_features_can_be_withheld_by_the_embedder";
+const FORMULA: Str = "vring_need_event_matches_the_specification_formula";
+const SPLIT: Str = "Split";
+const PACKED: Str = "Packed";
+const BAD_NEXT: Str = "Err(Queue(InvalidNext))";
+const CYCLE: Str = "Err(Queue(ChainLoop))";
+pub const FORMATS: u64 = 2;
+const ROUNDS: u64 = 70000;
+const READ_PAIRS: u64 = 20;
+pub const ID_REPLY: u64 = 21;
+pub const READ_REPLY: u64 = SECTOR_BYTES +% 1;
+const RING_ENTRIES: u64 = 4;
+const FIRST_SECTOR: u64 = 10;
+const PARTIAL_ENTRIES: u64 = 3;
+const MODULUS: u64 = 65536;
+const DELTAS: u64 = 8;
+const EVENTS: u64 = 16;
+const BACK: u64 = 4;
+const EVENT_IDX: u64 = 1 << 29;
+pub const PACKED_RING: u64 = 1 << 34;
+const IN_ORDER: u64 = 1 << 35;
+const NOTIFICATION: u64 = 1 << 38;
+pub const RING_MASK: u64 = INDIRECT
+    | EVENT_IDX
+    | PACKED_RING
+    | IN_ORDER
+    | NOTIFICATION
+    | RING_RESET;
+
+fn configured(in t: Slice[u8], inout pos: u64, split: bool) -> Option[bool] {
+    if !ready(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    if split {
+        return exact(in t, inout pos, in SPLIT);
+    }
+    exact(in t, inout pos, in PACKED)
+}
+
+fn wrap(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !configured(in t, inout pos, true)? {
+        return Option::Some(false);
+    }
+    for _round in 0..ROUNDS {
+        if !completed(in t, inout pos, ID_REPLY)? {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout pos)? != ROUNDS % MODULUS
+        || !exact(in t, inout pos, in "vq")?
+        || !configured(in t, inout pos, true)?
+    {
+        return Option::Some(false);
+    }
+    for round in 0..READ_PAIRS {
+        if !completed(in t, inout pos, READ_REPLY)?
+            || !completed(in t, inout pos, READ_REPLY)?
+            || word(in t, inout pos)? != (round +% 1) % SECTORS
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn tables(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for format in 0..FORMATS {
+        if !configured(in t, inout pos, format == 0)?
+            || !completed(in t, inout pos, 1)?
+            || !repeated(in t, inout pos, SECTOR_BYTES, FILLED)?
+            || !completed(in t, inout pos, READ_REPLY)?
+            || !repeated(in t, inout pos, SECTOR_BYTES, FILLED)?
+            || word(in t, inout pos)? != 0
+            || word(in t, inout pos)? != 2
+        {
+            return Option::Some(false);
+        }
+        for _completion in 0..RING_ENTRIES {
+            if !exact(in t, inout pos, in "Some(21)")? {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn refused(in t: Slice[u8], inout pos: u64, split: bool, in error: Str) -> Option[bool] {
+    Option::Some(
+        configured(in t, inout pos, split)?
+            && exact(in t, inout pos, in error)?
+            && (word(in t, inout pos)? & NEEDS_RESET) != 0
+    )
+}
+
+fn invalid(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for format in 0..FORMATS {
+        let split = format == 0;
+        if !refused(in t, inout pos, split, in "Err(Queue(IndirectNotNegotiated))")?
+            || !refused(in t, inout pos, split, in "Err(Queue(IndirectPlacement))")?
+            || !refused(in t, inout pos, split, in "Err(Queue(IndirectNested))")?
+            || !configured(in t, inout pos, split)?
+            || !exact(in t, inout pos, in "Err(Queue(IndirectTableLength))")?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        refused(in t, inout pos, true, in BAD_NEXT)? && refused(in t, inout pos, true, in CYCLE)?
+    )
+}
+
+fn descriptors(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(
+        configured(in t, inout pos, true)?
+            && exact(in t, inout pos, in "Err(Queue(InvalidBufferId))")?
+            && configured(in t, inout pos, true)?
+            && exact(in t, inout pos, in BAD_NEXT)?
+            && configured(in t, inout pos, true)?
+            && exact(in t, inout pos, in CYCLE)?
+            && configured(in t, inout pos, true)?
+            && exact(in t, inout pos, in "Err(Queue(DescriptorInUse))")?
+            && configured(in t, inout pos, true)?
+            && exact(in t, inout pos, in "Err(Queue(AvailOverrun))")?
+            && exact(in t, inout pos, in "Err(InvalidQueueSize { size: 6, max: 256 })")?
+            && exact(in t, inout pos, in "Err(RingNotInRam)")?
+    )
+}
+
+fn suppressed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for format in 0..FORMATS {
+        if !configured(in t, inout pos, format == 0)?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 0
+            || !exact(in t, inout pos, in "Some(513)")?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 1
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn event(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for format in 0..FORMATS {
+        if !configured(in t, inout pos, format == 0)? {
+            return Option::Some(false);
+        }
+        for value in [0u64, 0u64, 1u64, 2u64] {
+            if word(in t, inout pos)? != value {
+                return Option::Some(false);
+            }
+        }
+        if format == 0 && (word(in t, inout pos)? != 3 || word(in t, inout pos)? != 0) {
+            return Option::Some(false);
+        }
+        if word(in t, inout pos)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn ordered(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for format in 0..FORMATS {
+        if !configured(in t, inout pos, format == 0)?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != RING_ENTRIES -% 1
+        {
+            return Option::Some(false);
+        }
+        if format == 0 {
+            if word(in t, inout pos)? != RING_ENTRIES {
+                return Option::Some(false);
+            }
+            let last = word(in t, inout pos)?;
+            if word(in t, inout pos)? != last {
+                return Option::Some(false);
+            }
+        }
+        for index in 0..RING_ENTRIES {
+            if !completed(in t, inout pos, READ_REPLY)?
+                || word(in t, inout pos)? != FIRST_SECTOR +% index
+            {
+                return Option::Some(false);
+            }
+        }
+        if word(in t, inout pos)? != 0 || !completed(in t, inout pos, READ_REPLY)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn partial(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _format in 0..FORMATS {
+        if !ready(in t, inout pos)? {
+            return Option::Some(false);
+        }
+        for _frame in 0..PARTIAL_ENTRIES {
+            if word(in t, inout pos)? != 1 {
+                return Option::Some(false);
+            }
+        }
+        if word(in t, inout pos)? != PARTIAL_ENTRIES || word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+        for index in 0..PARTIAL_ENTRIES {
+            if !completed(in t, inout pos, NET_HEADER +% FRAME_BYTES +% index)? {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn notify(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for format in 0..FORMATS {
+        if !configured(in t, inout pos, format == 0)?
+            || !completed(in t, inout pos, READ_REPLY)?
+            || word(in t, inout pos)? != 0
+            || (format == 0 && word(in t, inout pos)? != 1)
+            || !completed(in t, inout pos, READ_REPLY)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in "Err(InvalidNotification { value: 589824 })")?
+            && configured(in t, inout pos, true)?
+            && exact(in t, inout pos, in "Err(InvalidQueue { index: 65536 })")?
+    )
+}
+
+fn formula(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for old in [0u64, 1u64, 100u64, 65530u64, 65535u64] {
+        for delta in 0..DELTAS {
+            for index in 0..EVENTS {
+                let target = (old +% index +% MODULUS -% BACK) % MODULUS;
+                if word(in t, inout pos)? != old
+                    || word(in t, inout pos)? != (old +% delta) % MODULUS
+                    || word(in t, inout pos)? != target
+                {
+                    return Option::Some(false);
+                }
+                let relative = (target +% MODULUS -% old) % MODULUS;
+                let actual = word(in t, inout pos)?;
+                if actual > 1 || ((actual == 1) != (relative < delta)) {
+                    return Option::Some(false);
+                }
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn virtqueue(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == WRAP {
+        return wrap(in t, inout pos);
+    }
+    if name == TABLES {
+        return tables(in t, inout pos);
+    }
+    if name == INVALID {
+        return invalid(in t, inout pos);
+    }
+    if name == DESCRIPTORS {
+        return descriptors(in t, inout pos);
+    }
+    if name == SUPPRESS {
+        return suppressed(in t, inout pos);
+    }
+    if name == EVENT {
+        return event(in t, inout pos);
+    }
+    if name == FALLBACK {
+        return Option::Some(
+            configured(in t, inout pos, false)?
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 1
+        );
+    }
+    if name == ORDERED {
+        return ordered(in t, inout pos);
+    }
+    if name == PARTIAL {
+        return partial(in t, inout pos);
+    }
+    if name == NOTIFY {
+        return notify(in t, inout pos);
+    }
+    if name == NARROWED {
+        let offered = word(in t, inout pos)?;
+        return Option::Some(
+            word(in t, inout pos)? == RING_MASK
+                && (offered & RING_MASK) == INDIRECT
+                && (word(in t, inout pos)? & FEATURES_OK) == 0
+                && ready(in t, inout pos)?
+        );
+    }
+    if name == FORMULA {
+        return formula(in t, inout pos);
+    }
+    Option::None
+}

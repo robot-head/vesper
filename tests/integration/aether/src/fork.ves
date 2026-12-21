@@ -1,0 +1,183 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::wire::{FORK_BYTES, LENGTH_ERROR};
+
+const GENID: Str = "genid_wire_is_24_le_bytes";
+const COPY_ON_WRITE: Str = "clones_share_pages_until_written";
+const RESEED: Str = "reseeding_writes_generation_and_derives_distinct_keys";
+const UNIQUE: Str = "nonces_are_unique_across_clones_and_generations";
+const LIMITS: Str = "tickets_bind_to_their_clone_and_epochs_run_out";
+const LAYOUT: Str = "malformed_snapshot_layout_returns_the_sealer";
+const DROPPED: Str = "dropped_obligations_are_counted";
+const RANGE: Str = "Err(OutOfRange)";
+const EXHAUSTED: Str = "EpochExhausted";
+const INVALID: Str = "InvalidLayout";
+const KEY_BYTES: u64 = 32;
+const NONCE_BYTES: u64 = 12;
+const GENERATIONS: u64 = 4;
+const CLONES: u64 = 32;
+const PER_SEALER: u64 = 16;
+const INSTANCE: u64 = 0xabcd;
+const HOST_KHZ: u64 = 2400000;
+const DEVICES: u64 = 3;
+
+fn genid(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    // Observe both the little-endian packet and the four decoded fields.
+    for value in [
+        FORK_BYTES,
+        0x0102030405060708u64,
+        0x1112131415161718u64,
+        0x3132333421222324u64,
+        0x0102030405060708u64,
+        0x1112131415161718u64,
+        0x21222324u64,
+        0x31323334u64,
+    ] {
+        if word(in t, inout pos)? != value {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in LENGTH_ERROR)? && exact(in t, inout pos, in LENGTH_ERROR)?
+    )
+}
+
+pub fn repeated(in t: Slice[u8], inout pos: u64, width: u64, byte: u8) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != width {
+        return Option::Some(false);
+    }
+    for i in a..b {
+        if t.try_get(i)? != byte {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn copies(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for flag in [1u64, 1u64, 0u64, 1u64, 0u64] {
+        if word(in t, inout pos)? != flag {
+            return Option::Some(false);
+        }
+    }
+    if !exact(in t, inout pos, in "hello")?
+        || !repeated(in t, inout pos, 5, 1)?
+        || word(in t, inout pos)? != 2
+        || !repeated(in t, inout pos, 4, 9)?
+        || !repeated(in t, inout pos, 8, 0)?
+        || !exact(in t, inout pos, in RANGE)?
+        || !exact(in t, inout pos, in RANGE)?
+    {
+        return Option::Some(false);
+    }
+    let before = word(in t, inout pos)?;
+    Option::Some(before == word(in t, inout pos)?)
+}
+
+fn reseed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != 0 || !exact(in t, inout pos, in "NotReseeded")? {
+        return Option::Some(false);
+    }
+    let parent = word(in t, inout pos)?;
+    let instance = word(in t, inout pos)?;
+    let id = word(in t, inout pos)?;
+    if word(in t, inout pos)? != INSTANCE || instance != INSTANCE || parent == id {
+        return Option::Some(false);
+    }
+    for value in [1u64, id, id, INSTANCE, HOST_KHZ, DEVICES, 1u64, 0u64] {
+        if word(in t, inout pos)? != value {
+            return Option::Some(false);
+        }
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let (c, d) = block(in t, inout pos)?;
+    if b -% a != KEY_BYTES || d -% c != KEY_BYTES || t[a..b].eq(in t[c..d]) {
+        return Option::Some(false);
+    }
+    let other = word(in t, inout pos)?;
+    if other == id || other == parent {
+        return Option::Some(false);
+    }
+    for value in [INSTANCE, HOST_KHZ, DEVICES, id, INSTANCE, HOST_KHZ, DEVICES] {
+        if word(in t, inout pos)? != value {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+// Compare the raw emitted IDs and nonces with every prior block of the
+// same size. No host-side set or digest participates in this decision.
+fn fresh(in t: Slice[u8], inout pos: u64, first: u64, width: u64) -> Option[bool] {
+    let end = pos;
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != width {
+        return Option::Some(false);
+    }
+    let mut cursor = first;
+    while cursor < end {
+        let (c, d) = block(in t, inout cursor)?;
+        if d -% c == width && t[a..b].eq(in t[c..d]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn unique(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let first = pos;
+    if !fresh(in t, inout pos, first, KEY_BYTES)? {
+        return Option::Some(false);
+    }
+    for _generation in 0..GENERATIONS {
+        for sealer in 0..(CLONES +% 1) {
+            for _nonce in 0..PER_SEALER {
+                if !fresh(in t, inout pos, first, NONCE_BYTES)? {
+                    return Option::Some(false);
+                }
+            }
+            if sealer > 0 && !fresh(in t, inout pos, first, KEY_BYTES)? {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn fork(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == GENID {
+        return genid(in t, inout pos);
+    }
+    if name == COPY_ON_WRITE {
+        return copies(in t, inout pos);
+    }
+    if name == RESEED {
+        return reseed(in t, inout pos);
+    }
+    if name == UNIQUE {
+        return unique(in t, inout pos);
+    }
+    if name == LIMITS {
+        return Option::Some(
+            exact(in t, inout pos, in EXHAUSTED)?
+                && exact(in t, inout pos, in EXHAUSTED)?
+                && exact(in t, inout pos, in "TicketMismatch")?
+                && word(in t, inout pos)? == 0
+        );
+    }
+    if name == LAYOUT {
+        return Option::Some(
+            exact(in t, inout pos, in "EmptyImage")?
+                && exact(in t, inout pos, in INVALID)?
+                && exact(in t, inout pos, in INVALID)?
+                && exact(in t, inout pos, in INVALID)?
+        );
+    }
+    if name == DROPPED {
+        let tickets = word(in t, inout pos)?;
+        let after = word(in t, inout pos)?;
+        let sealers = word(in t, inout pos)?;
+        return Option::Some(after > tickets && word(in t, inout pos)? > sealers);
+    }
+    Option::None
+}

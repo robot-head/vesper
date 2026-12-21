@@ -1,0 +1,127 @@
+// Check the complete Debug/Display transcript. Splitting the observation
+// across batches bounds the process capture, preserving order and FNV-1a.
+use self::suite::CAS;
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/fmt::append_radix;
+use @vesper-test/observations::{observe, report};
+use self::corpus::{DOMAINS, below, edits, field, name};
+use self::derivations::{derivation, maps, strings};
+use self::trees::tree;
+
+const SEED: u64 = 0x5eed1411;
+const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const PRIME: u64 = 0x100000001b3;
+const PINNED: u64 = 4758787979257237746;
+const LENGTH: u64 = 3031776;
+const NAMES: u64 = 3000;
+const OBJECTS: u64 = 500;
+const TREES: u64 = 600;
+const DERIVATIONS: u64 = 600;
+const BATCH: u64 = 50;
+const DECIMAL: u64 = 10;
+
+struct Log {
+    size: u64,
+    hash: u64,
+}
+
+fn absorb(inout log: Log, in request: Str, in packet: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let observed = match observe(in CAS, in request, in packet) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if observed.is_empty() {
+        return false;
+    }
+    for byte in observed.as_slice() {
+        log.hash = (log.hash ^ widen_u64(byte)) *% PRIME;
+    }
+    log.size = log.size +% observed.len();
+    true
+}
+
+fn names(inout state: u64, inout packet: ChunkSeq[u8]) {
+    for _ in 0..NAMES {
+        let raw = name(inout state, false);
+        field(inout packet, in raw.as_slice());
+    }
+}
+
+fn objects(inout state: u64, inout packet: ChunkSeq[u8]) {
+    for _ in 0..OBJECTS {
+        let domain = below(inout state, DOMAINS);
+        push_u64_le(inout packet, domain);
+        let raw = name(inout state, false);
+        field(inout packet, in raw.as_slice());
+        edits(inout state, inout packet);
+    }
+}
+
+fn invalid(inout packet: ChunkSeq[u8]) {
+    field(inout packet, in "".as_bytes());
+    field(inout packet, in "b3v1".as_bytes());
+    field(inout packet, in "b3v1:source:blob:".as_bytes());
+    field(inout packet, in "b3v2:source:blob:00".as_bytes());
+    field(inout packet, in "b3v1:Source:blob:00".as_bytes());
+}
+
+fn run(inout state: u64, inout log: Log) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut packet = ChunkSeq::new[u8]();
+    names(inout state, inout packet);
+    if !absorb(inout log, in "codec names", in packet.as_slice()) {
+        return false;
+    }
+    packet.clear();
+    objects(inout state, inout packet);
+    if !absorb(inout log, in "codec objects", in packet.as_slice()) {
+        return false;
+    }
+    packet.clear();
+    invalid(inout packet);
+    if !absorb(inout log, in "codec id", in packet.as_slice()) {
+        return false;
+    }
+    packet.clear();
+    for _ in 0..TREES {
+        tree(inout state, inout packet);
+    }
+    if !absorb(inout log, in "codec trees", in packet.as_slice()) {
+        return false;
+    }
+    packet.clear();
+    for i in 0..DERIVATIONS {
+        derivation(inout state, inout packet);
+        if (i +% 1) % BATCH == 0 || i +% 1 == DERIVATIONS {
+            if !absorb(inout log, in "codec derivations", in packet.as_slice()) {
+                return false;
+            }
+            packet.clear();
+        }
+    }
+    maps(inout packet);
+    if !absorb(inout log, in "codec maps", in packet.as_slice()) {
+        return false;
+    }
+    packet.clear();
+    strings(inout packet);
+    absorb(inout log, in "codec strings", in packet.as_slice())
+}
+
+pub fn codec() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = Log { size: 0, hash: OFFSET_BASIS };
+    let mut state = SEED;
+    if !run(inout state, inout log) {
+        return report(in "incomplete codec observation", false);
+    }
+    if log.hash == PINNED && log.size == LENGTH {
+        return true;
+    }
+    let mut detail = String::new();
+    detail.push_str(in "codec transcript mismatch: bytes ");
+    append_radix(inout detail, log.size, DECIMAL, 1);
+    detail.push_str(in ", FNV-1a ");
+    append_radix(inout detail, log.hash, DECIMAL, 1);
+    report(in detail.as_str(), false)
+}

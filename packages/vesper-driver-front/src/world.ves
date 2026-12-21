@@ -20,7 +20,7 @@
 //
 // LEB128 numbers, and texts as their length and bytes.
 
-use @vesper/check-data::names::{ESCROW_MEM, REAPER_GRADES, reaper_grade};
+use @vesper/check-data::names::{ALLOC_EFFECT, ESCROW_MEM, REAPER_GRADES, reaper_grade};
 use @vesper/cli-commands::json_string;
 
 const NONE: u64 = 18446744073709551615;
@@ -169,6 +169,7 @@ pub fn skip_function(in b: Slice[u8], inout p: u64) {
 // The declarations and the position of each function (in key order).
 pub struct World {
     b: ChunkSeq[u8],
+    alloc_marker: bool,
     fn_start: ChunkSeq[u64],
     fn_len: ChunkSeq[u64],
     fn_at: ChunkSeq[u64],
@@ -190,8 +191,8 @@ pub fn world_of(sink b: ChunkSeq[u8]) -> World {
     let mut fn_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut fn_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut fn_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    scan(in b.as_slice(), inout fn_start, inout fn_len, inout fn_at);
-    World { b, fn_start, fn_len, fn_at }
+    let alloc_marker = scan(in b.as_slice(), inout fn_start, inout fn_len, inout fn_at);
+    World { b, alloc_marker, fn_start, fn_len, fn_at }
 }
 
 // Each function's key and the position of its signature.
@@ -200,7 +201,8 @@ fn scan(
     inout fn_start: ChunkSeq[u64],
     inout fn_len: ChunkSeq[u64],
     inout fn_at: ChunkSeq[u64],
-) {
+) -> bool {
+    let mut alloc_marker = true;
     let mut p: u64 = 0;
     let adts = num(in s, inout p);
     for _ in 0..adts {
@@ -230,10 +232,14 @@ fn scan(
         }
     }
     for _ in 0..effs {
-        text(in s, inout p);
+        let (start, len) = text(in s, inout p);
         num(in s, inout p);
+        let mut generics = p;
         skip_generics(in s, inout p);
         let n = num(in s, inout p);
+        if is_name(in s, start, len, in ALLOC_EFFECT) {
+            alloc_marker = n == 0 && num(in s, inout generics) == 0;
+        }
         for _ in 0..n {
             text(in s, inout p);
             num(in s, inout p);
@@ -263,6 +269,7 @@ fn scan(
         fn_at.push(p);
         skip_function(in s, inout p);
     }
+    alloc_marker
 }
 
 // The interface export's input (`interface_json`): the package name as a
@@ -363,19 +370,26 @@ fn quarantine_name(in b: Slice[u8], start: u64, len: u64) -> bool {
     false
 }
 
-// A checked quarantine bound is a static requirement, not an unhandled
-// operation. The declaration stream keeps it for interface consumers.
+// Checked quarantine bounds and bare heap grants are static requirements.
+// The declaration stream keeps them for interface consumers.
 pub fn has_effects(in w: World, p: u64) -> bool {
     let b = w.b.as_slice();
     let mut q = effects_at(in b, p);
     let instances = num(in b, inout q);
     for _ in 0..instances {
-        num(in b, inout q);
+        let labeled = num(in b, inout q);
         let (start, len) = text(in b, inout q);
+        let args = num(in b, inout q);
+        if w.alloc_marker
+            && labeled == 0
+            && args == 0
+            && is_name(in b, start, len, in ALLOC_EFFECT)
+        {
+            continue;
+        }
         if !quarantine_name(in b, start, len) {
             return true;
         }
-        let args = num(in b, inout q);
         for _ in 0..args {
             skip_ty(in b, inout q);
         }

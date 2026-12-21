@@ -79,10 +79,15 @@ use @vesper/driver::{
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
+use @vesper/export-build::calls_input::run_object_refusal;
 use @vesper/ffi-rewrite::{
     BridgeLowered,
+    BridgePurpose,
+    bridge_check_error,
     bridge_declined,
-    bridge_lower,
+    bridge_diagnostic,
+    bridge_lower_for,
+    bridge_lower_reporting,
     bridge_needs_frontend,
     decline_detail,
     decline_name,
@@ -187,7 +192,6 @@ const WHY_VSYS_BRIDGE_DECLINED: Str = "vsys check: the Bridge lowering declined 
 const WHY_VSYS_NOT_MERGED: Str = "vsys check: the package has no merged Ast";
 const WHY_VSYS_TEXT_NOT_UTF8: Str = "vsys check: the joined source is not UTF-8";
 const WHY_VSYS_LOWER_DECLINED: Str = "vsys check: the Bridge lowering declined the module";
-const WHY_VSYS_DIAGNOSTICS: Str = "vsys check: the lowered module has diagnostics";
 const WHY_VSYS_CHECK_DECLINED: Str = "vsys check: the checker declined the lowered module";
 const WHY_REPORT_FILE_NOT_UTF8: Str = "package report: a file is not UTF-8";
 const WHY_ASSEMBLED_FORMAT_MISMATCH: Str = "assembled graph: the format or version word differs";
@@ -386,7 +390,7 @@ impl HostSession {
             json
         },
         in record: Slice[u8],
-    ) -> bool eff [Ffi[StdEnv]] {
+    ) -> bool eff [Alloc, Ffi[StdEnv]] {
         let args = match read_args() {
             Option::Some(a) => a,
             Option::None => return false,
@@ -456,8 +460,17 @@ fn declined_text(inout text: ChunkSeq[u8], explain: bool, in why: Str) -> i64 {
     answer
 }
 
-// `declined` with the Bridge decline `code`, as its name, after `why`.
-fn declined_code(inout s.{explain, text}: HostSession, in why: Str, code: u64) -> i64 {
+// A completed source rejection is visible even without debugging.
+fn bridge_failure(
+    inout s.{explain, text}: HostSession,
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in why: Str,
+    code: u64,
+) -> i64 eff [Alloc] {
+    if let Option::Some(message) = bridge_check_error(in texts, code) {
+        s.text = message;
+        return PASS_FAILED;
+    }
     let answer = declined(inout s, why);
     if s.explain {
         s.text.extend(in DECLINE_NAME_SEPARATOR.as_bytes());
@@ -510,7 +523,7 @@ fn declined_with(inout s.{explain, text}: HostSession, in why: Str, in reason: S
 }
 
 // Whether `VESPER_DECLINE_WHY` is set to anything.
-fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
+fn decline_why_requested() -> bool eff [Alloc, Ffi[StdEnv]] {
     match var_bytes(in DECLINE_WHY_VARIABLE) {
         Option::Some(named) => !named.is_empty(),
         Option::None => false,
@@ -555,8 +568,12 @@ fn check_frontend(inout s: HostSession) -> i64 {
             s.fields = fields;
             PASS_DONE
         },
-        CheckedFields::Declined(reason) =>
-            declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice()),
+        CheckedFields::Declined(reason) => {
+            // A library build can check a single source as a package.
+            // Invalid UTF-8 and diagnostics above are never retryable.
+            s.retry_package_check = true;
+            declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice())
+        },
     }
 }
 
@@ -578,7 +595,7 @@ fn check_report(
         packaged,
         source
     }: HostSession
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     if s.packaged {
         return package_report(inout s);
     }
@@ -1312,27 +1329,27 @@ fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
 
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
-fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+fn run_program(inout s: HostSession) -> i64 eff [Alloc, Ffi[StdFs]] {
     run_program_with(inout s, true, false, false)
 }
 
 // The evaluator's answer of the session's entry, without printing it: `Done`
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
-pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_run_value(inout s: HostSession) -> i64 eff [Alloc, Ffi[StdFs]] {
     run_program_with(inout s, false, false, false)
 }
 
 // `dh_run_value` with the resource observer on: what it saw is `dh_observed`
 // and `dh_observed_truncated` after a run that is `Done`.
-pub fn dh_run_observed(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_run_observed(inout s: HostSession) -> i64 eff [Alloc, Ffi[StdFs]] {
     run_program_with(inout s, false, false, true)
 }
 
 // `dh_run_value` of a program whose world the collector gives and leaves no
 // effect unhandled in a signature; any other program is `NOT_YET`. A script
 // with dependencies runs here: its capability ceiling excludes effects.
-pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Alloc, Ffi[StdFs]] {
     run_program_with(inout s, false, true, false)
 }
 
@@ -1425,7 +1442,7 @@ fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, 
 }
 
 fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
     } else {
@@ -1528,7 +1545,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
 // The session's answer of a finished evaluation: its value's text (printed
 // when `print`), or its error or decline as the pass's failure.
 fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[u8]) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     if status == RUN_OK {
         if !print {
             s.text.clear();
@@ -1551,7 +1568,7 @@ fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[
 // Pass `which` with its argument: its count or 0, or -1 with its error
 // message as the session's text.
 impl HostSession {
-    pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Alloc, Ffi[StdFs]] {
         self.retry_package_check = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
@@ -2316,19 +2333,7 @@ fn graph_text_for(
     // After the input: the `.vsys` libraries, the objects, then the original
     // texts of the modules whose sugar was expanded.
     let mut tail = input_end;
-    let vsys = read_word(in graph, inout tail);
-    for _ in 0..vsys {
-        for _ in 0..GRAPH_VSYS_TEXTS {
-            let _ = read_range(in graph, inout tail);
-        }
-        let targets = read_word(in graph, inout tail);
-        for _ in 0..targets {
-            let _ = read_word(in graph, inout tail);
-            let _ = read_range(in graph, inout tail);
-            let _ = read_range(in graph, inout tail);
-        }
-    }
-    let objects = read_word(in graph, inout tail);
+    let objects = graph_object_count(in graph, inout tail);
     for _ in 0..objects {
         let _ = read_range(in graph, inout tail);
         let _ = read_range(in graph, inout tail);
@@ -2532,7 +2537,7 @@ pub fn dh_lint_package_clean(in s: HostSession) -> bool {
 
 // Reporting may inspect the checked nominal FFI rows. Publication still
 // requires the stricter replay graph and refuses opaque system libraries.
-pub fn dh_prepare_lint_graph(inout s: HostSession, budget: u64, report: bool) -> bool {
+pub fn dh_prepare_lint_graph(inout s: HostSession, budget: u64, report: bool) -> bool eff [Alloc] {
     dh_lint_graph_check(inout s, budget, report) == LintGraphCheck::LintGraphClean
 }
 
@@ -2542,7 +2547,15 @@ pub copy enum LintGraphCheck {
     LintGraphInvalid,
 }
 
-pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> LintGraphCheck {
+pub fn dh_has_inline_export(in s: HostSession, in source: ChunkSeq[u8]) -> bool {
+    match direct_inline_sources(in source, in target_triple(s.vsys_target).as_bytes()) {
+        Option::Some(texts) => !texts.is_empty(),
+        Option::None => false,
+    }
+}
+
+pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> LintGraphCheck
+    eff [Alloc] {
     let root = graph_text(in s.graph.as_slice(), GraphText::RootSource);
     let inline = match direct_inline_sources(in root, in target_triple(s.vsys_target).as_bytes()) {
         Option::Some(texts) => texts,
@@ -2556,10 +2569,10 @@ pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> L
         if !report {
             return LintGraphCheck::LintGraphInvalid;
         }
-        // Use the same Bridge lowering as check. Keep that exact AST in
-        // the session for authority, typed facts and per-file reporting.
+        // Keep the typed declarations for authority, facts and per-file
+        // reporting. This session never emits or evaluates drop glue.
         let mut retry = false;
-        let lowered = match vsys_ast_for(in s, inout retry) {
+        let lowered = match vsys_ast_for(in s, inout retry, BridgePurpose::LintReport) {
             Option::Some(module) => module,
             Option::None => {
                 if retry {
@@ -2605,6 +2618,10 @@ pub fn dh_lint_compiler_input(in s: HostSession) -> Option[ChunkSeq[u8]] {
     let mut encoded = ChunkSeq::with_capacity[u8](size);
     encoded.extend(in graph[at..(at +% size)]);
     Option::Some(encoded)
+}
+
+pub fn dh_retry_library_check(in s: HostSession) -> bool {
+    s.retry_package_check && !s.packaged && !s.include_tests && !s.exclusive
 }
 
 pub fn dh_retry_package_check(in s: HostSession) -> bool {
@@ -2671,6 +2688,19 @@ pub fn dh_lint_root_paths(in graph: Slice[u8]) -> ChunkSeq[u8] {
     graph_text(in graph, GraphText::RootModules)
 }
 
+// Reports that need compiler-only declarations may select the compiler
+// graph up front. Bridge libraries still need the ordinary host session.
+pub fn dh_lint_without_bridge(in s: HostSession, in graph: Slice[u8]) -> bool {
+    if graph_vsys_count(in graph) != 0 {
+        return false;
+    }
+    let root = graph_text(in graph, GraphText::RootSource);
+    match direct_inline_sources(in root, in target_triple(s.vsys_target).as_bytes()) {
+        Option::Some(texts) => texts.is_empty(),
+        Option::None => false,
+    }
+}
+
 // Only declaration modules need the compiler's in-place mask. A
 // dependency's declarations must not displace the caller's import
 // catalog, which supplies the authored alias and fold candidates.
@@ -2703,7 +2733,7 @@ pub fn dh_lint_module_base(
     in s: HostSession,
     in file: Slice[u8],
     in source: Slice[u8],
-) -> Option[u64] eff [Ffi[StdFs]] {
+) -> Option[u64] eff [Alloc, Ffi[StdFs]] {
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
     let mut at: u64 = 0;
     let count = read_word(in files.as_slice(), inout at);
@@ -2741,7 +2771,7 @@ pub fn dh_lint_expansion_matches(
     in file: Slice[u8],
     in candidate: Slice[u8],
     in expected: Slice[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
     let mut at: u64 = 0;
     let count = read_word(in files.as_slice(), inout at);
@@ -2886,6 +2916,39 @@ fn graph_vsys_sources(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[Chu
     Option::Some(texts)
 }
 
+// Advance from the end of the input across the target-specific library
+// records to the first object record, returning the number of providers.
+fn graph_object_count(in graph: Slice[u8], inout tail: u64) -> u64 {
+    let vsys = read_word(in graph, inout tail);
+    for _ in 0..vsys {
+        for _ in 0..GRAPH_VSYS_TEXTS {
+            let _ = read_range(in graph, inout tail);
+        }
+        let targets = read_word(in graph, inout tail);
+        for _ in 0..targets {
+            let _ = read_word(in graph, inout tail);
+            let _ = read_range(in graph, inout tail);
+            let _ = read_range(in graph, inout tail);
+        }
+    }
+    read_word(in graph, inout tail)
+}
+
+pub fn dh_run_object_refusal(
+    in s: HostSession,
+    in root: Slice[u8],
+    ast_optimize: bool,
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
+    let graph = s.graph.as_slice();
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    at = at +% input_len;
+    if graph_object_count(in graph, inout at) == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    run_object_refusal(in root, in target_triple(s.vsys_target).as_bytes(), ast_optimize)
+}
+
 // How many `.vsys` libraries a graph has: the count after its input. A graph
 // the driver did not read itself has no bytes, and none.
 fn graph_vsys_count(in graph: Slice[u8]) -> u64 {
@@ -2917,9 +2980,9 @@ fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
 // The session's merged module after the Bridge lowering of its `.vsys`
 // libraries (the module `check` types against them), for an engine that
 // checks it itself; none when the Bridge lowering declines the package.
-pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
+pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] eff [Alloc] {
     let mut retry = false;
-    vsys_ast_for(in s, inout retry)
+    vsys_ast_for(in s, inout retry, BridgePurpose::CheckedProgram)
 }
 
 pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
@@ -2985,7 +3048,7 @@ struct EncodedLibrary {
     statically: bool,
 }
 
-fn encoded_library(in text: Slice[u8]) -> Option[EncodedLibrary] {
+fn encoded_library(in text: Slice[u8]) -> Option[EncodedLibrary] eff [Alloc] {
     handle Fail[VsysError] in {
         let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         let mut statically = false;
@@ -3028,7 +3091,7 @@ pub struct VsysLibrary {
 }
 
 // The name `sys library <name> (` declares in `text`, or none.
-fn library_name_of(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+fn library_name_of(in text: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Alloc] {
     handle Fail[VsysError] in {
         Option::Some(library_name(in text))
     } with {
@@ -3039,7 +3102,7 @@ fn library_name_of(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
 
 // The `.vsys` libraries of the session's package and its dependencies, for
 // the evaluator's host. None when the package has none or one does not parse.
-pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
+pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] eff [Alloc] {
     let texts = session_vsys_sources(in s)?;
     if texts.is_empty() {
         return Option::None;
@@ -3056,12 +3119,13 @@ pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
     Option::Some(libraries)
 }
 
-fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
+fn vsys_ast_for(in s: HostSession, inout retry: bool, purpose: BridgePurpose) -> Option[Ast]
+    eff [Alloc] {
     let texts = match session_vsys_sources(in s) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
-    if bridge_declined(in texts) != 0 {
+    if purpose == BridgePurpose::CheckedProgram && bridge_declined(in texts) != 0 {
         return Option::None;
     }
     let mut copy = match s.merged.try_get(0) {
@@ -3078,8 +3142,9 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     if let Option::Some(rewritten) = option_try_module(in source.as_str(), in copy) {
         copy = rewritten;
     }
-    match bridge_lower(in texts, in source.as_str(), sink copy) {
+    match bridge_lower_for(in texts, in source.as_str(), sink copy, purpose) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
+        BridgeLowered::BridgeBlocked(_, _) => Option::None,
         BridgeLowered::BridgeDeclined(reason) => {
             retry = bridge_needs_frontend(reason);
             Option::None
@@ -3089,16 +3154,19 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
 
 // `VsysRun` for a package with `.vsys` libraries: `check` against them. The
 // libraries' Bridge lowering and the checker's verdict are Vesper's
-// (`bridge_lower`, then the checker over the module it returns); a clean
-// package prints the command's report. Every other command, and a
-// package the Bridge lowering does not answer (an import whose checks it
-// does not cover, a rewrite or collision error, diagnostics), is `NOT_YET`.
+// (`bridge_lower`, then the checker over the module it returns). The
+// ordinary package reporter localizes completed diagnostics. A rewrite
+// failure, checker refusal or unsupported command remains `NOT_YET`.
 fn vsys_run(
     inout s.{
         retry_package_check,
         explain,
         text,
         command,
+        count,
+        diagnostic_dawn,
+        fields,
+        quiet,
         exclusive,
         graph,
         include_tests,
@@ -3108,7 +3176,7 @@ fn vsys_run(
         vsys_target,
         pairs
     }: HostSession
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     if s.command != cmd_check() || s.exclusive || s.include_tests || !s.packaged {
         return declined(inout s, WHY_VSYS_NOT_A_CHECK);
     }
@@ -3122,7 +3190,7 @@ fn vsys_run(
     };
     let bridge_reason = bridge_declined(in texts);
     if bridge_reason != 0 {
-        return declined_code(inout s, WHY_VSYS_BRIDGE_DECLINED, bridge_reason);
+        return bridge_failure(inout s, in texts, WHY_VSYS_BRIDGE_DECLINED, bridge_reason);
     }
     // The check ends with this step, so the rewrite takes the module out of
     // the session instead of a second copy of it.
@@ -3139,28 +3207,61 @@ fn vsys_run(
     // answers: the module is copied above them and back down, as the Bridge
     // probe does for its own.
     let base = stage2_heap_mark();
-    let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
+    let mut diagnostic = bridge_diagnostic();
+    let rewrite = bridge_lower_reporting(
+        in texts,
+        in source.as_str(),
+        sink copy,
+        BridgePurpose::CheckedProgram,
+        inout diagnostic,
+    );
+    let lowered = match rewrite {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
+        BridgeLowered::BridgeBlocked(a, code) => {
+            // A consuming foreign call can also violate a bound loan.
+            // Report checked diagnostics in the original source coordinates.
+            // A clean or incomplete ownership pass cannot clear the refusal.
+            let blocked = module_above_garbage(base, sink a);
+            if let CheckedFields::Fields(count, fields) = checked_all_of(
+                in source.as_str(),
+                in blocked,
+            ) {
+                if count != 0 {
+                    s.count = count;
+                    s.fields = fields;
+                    return package_report(inout s);
+                }
+            }
+            return bridge_failure(inout s, in texts, WHY_VSYS_LOWER_DECLINED, code);
+        },
         BridgeLowered::BridgeDeclined(code) => {
+            if !diagnostic.text.is_empty() {
+                if diagnostic.has_span {
+                    s.count = ONE_DIAGNOSTIC;
+                    s.fields = diagnostic_fields(
+                        in BRIDGE_CODE.as_bytes(),
+                        in diagnostic.text.as_slice(),
+                        diagnostic.start,
+                        diagnostic.end,
+                        false,
+                        in "".as_bytes(),
+                    );
+                    return package_report(inout s);
+                }
+                s.text = diagnostic.text;
+                return PASS_FAILED;
+            }
             s.retry_package_check = bridge_needs_frontend(code);
-            return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
+            return bridge_failure(inout s, in texts, WHY_VSYS_LOWER_DECLINED, code);
         },
     };
     let mut retry = false;
     match checked_all_for_graph(in source.as_str(), in lowered, inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
-                if s.explain {
-                    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
-                    let localized = localize_diagnostics_stream(
-                        in files.as_slice(),
-                        in s.pairs.as_slice(),
-                        in fields.as_slice(),
-                    );
-                    let json = package_diagnostics_json(in localized.as_slice());
-                    return declined_with(inout s, WHY_VSYS_DIAGNOSTICS, in json.as_slice());
-                }
-                return declined(inout s, WHY_VSYS_DIAGNOSTICS);
+                s.count = count;
+                s.fields = fields;
+                return package_report(inout s);
             }
         },
         CheckedFields::Declined(reason) => {
@@ -3172,7 +3273,8 @@ fn vsys_run(
     PASS_DONE
 }
 
-pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdFs]] {
     if s.vsys {
         let name = match graph_root_name(in s.graph.as_slice()) {
             Option::Some(name) => name,
@@ -3185,7 +3287,7 @@ pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool 
     true
 }
 
-fn report_checked_package(in name: Slice[u8], json: bool) eff [Ffi[StdFs]] {
+fn report_checked_package(in name: Slice[u8], json: bool) eff [Alloc, Ffi[StdFs]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if json {
         line.extend(in VSYS_CHECK_JSON.as_bytes());
@@ -3197,6 +3299,7 @@ fn report_checked_package(in name: Slice[u8], json: bool) eff [Ffi[StdFs]] {
     dh_print(STREAM_STDOUT, in line.as_slice());
 }
 
+const BRIDGE_CODE: Str = "bridge";
 const VSYS_CHECK_JSON: Str = "[]\n";
 const VSYS_CHECKED: Str = "checked ";
 
@@ -3212,7 +3315,7 @@ fn checked_package_fields(in text: Str, in merged: Ast) -> Option[(u64, ChunkSeq
 // `package_diagnostics` prints them, as JSON or against each file's text.
 fn package_report(
     inout s.{explain, text, count, diagnostic_dawn, fields, graph, json, pairs, quiet}: HostSession
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     if s.count == 0 {
         return PASS_DONE;
     }
@@ -3354,7 +3457,7 @@ impl HostSession {
         },
         in words: Slice[u64],
         in graph: Slice[u8],
-    ) -> i64 eff [Ffi[StdFs]] {
+    ) -> i64 eff [Alloc, Ffi[StdFs]] {
         // The graph's own bytes, which the checks after the load read.
         self.graph.clear();
         self.graph.extend(in graph);
@@ -3490,7 +3593,7 @@ pub fn dh_front_begin() -> u32 { FRONT_IN_DRIVER }
 // text, which the command prints as `vesper: <error>` before it exits
 // 1.
 impl HostSession {
-    pub fn write(inout self, in text: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    pub fn write(inout self, in text: Slice[u8]) -> i64 eff [Alloc, Ffi[StdFs]] {
         let failed = handle Fail[IoError] in {
             write_stdout(in text);
             0

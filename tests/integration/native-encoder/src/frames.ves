@@ -1,0 +1,260 @@
+// Both ELF architectures are checked on any host. The external reader
+// relocates .eh_frame and walks it with gimli, independently of codegen.
+use @vesper-std/fmt::append_radix;
+use @vesper-test/observations::{exact, report};
+use @vesper/native-backend::{
+    aarch64_eh_frame,
+    aarch64_relocatable_block,
+    aarch64_system_v_function,
+    elf_object_with_unwind,
+    x86_64_eh_frame,
+    x86_64_system_v_function,
+};
+
+const ENCODER: Str = "encoder";
+const RELOCATE: Str = "relocate";
+const DWARF: Str = "dwarf";
+const BASE: u64 = 4096;
+const INSTRUCTION: u64 = 4;
+const WORD: u64 = 8;
+const WORD_BITS: u64 = 64;
+const ALIGNMENT: u64 = 16;
+const CALL_VOID: u64 = 40;
+const RETURN_PAIR: u64 = 37;
+const BRANCH_ZERO: u64 = 28;
+const EARLY_RETURN: u64 = 29;
+const STACK_SLOT: u64 = 30;
+const STACK_LOAD: u64 = 32;
+const STACK_STORE_QWORD: u64 = 36;
+const RETURN: u32 = 0xd65f03c0;
+const STORE_PAIR: u32 = 0xa90053f3;
+const DECIMAL: u64 = 10;
+const MIN_DIGITS: u64 = 1;
+const HEADER_COUNT: u64 = 11;
+const FRAME_WORDS: u64 = 4;
+const TWO_FRAMES: u64 = 8;
+const OFFSET_MAX: u64 = 18446744073709551615;
+
+fn add(inout line: String, n: u64) {
+    line.push_str(in " ");
+    append_radix(inout line, n, DECIMAL, MIN_DIGITS);
+}
+
+fn read_rows(in frame: ChunkSeq[u8], in request: Str, in rows: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    !frame.is_empty() && exact(in ENCODER, in request, in frame.as_slice(), in rows)
+}
+
+// Inspect rows at the entry, frame allocation, paired spill and return.
+// The frame size is 160. LR, x19 and x20 use slots 16, 0 and 8.
+fn arm_pair() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let tape: [u64; 14] = [2, 0, CALL_VOID, 17, 0, 0, CALL_VOID, 17, 0, 0, RETURN_PAIR, 1, 0, 0];
+    let packet = aarch64_system_v_function(in tape[0..tape.len()]);
+    let plain = aarch64_relocatable_block(in tape[0..tape.len()]);
+    let size = packet.try_read_u64_le(0).unwrap_or(0);
+    let end = WORD +% size;
+    if size < INSTRUCTION || size % INSTRUCTION != 0 || end > plain.len() || end > packet.len() {
+        return false;
+    }
+    let program = end +% WORD;
+    let length = packet.try_read_u64_le(end).unwrap_or(0);
+    let limit = program +% length;
+    if length == 0
+        || limit > packet.len()
+        || !plain.as_slice()[0..end].eq(in packet.as_slice()[0..end])
+        || !plain.as_slice()[end..plain.len()].eq(in packet.as_slice()[limit..packet.len()])
+    {
+        return false;
+    }
+    let descriptor: [u64; 4] = [BASE, size, 0, length];
+    let frame = aarch64_eh_frame(
+        in descriptor[0..FRAME_WORDS],
+        in packet.as_slice()[program..limit],
+    );
+    let mut pair = size;
+    for i in 0..(size / INSTRUCTION) {
+        let at = i *% INSTRUCTION;
+        if packet.try_read_u32_le(WORD +% at) == Option::Some(STORE_PAIR) {
+            pair = at;
+            break;
+        }
+    }
+    if pair == size {
+        return false;
+    }
+    let mut request = String::new();
+    request.push_str(in DWARF);
+    for at in [0, INSTRUCTION, pair, pair +% INSTRUCTION, size -% INSTRUCTION] {
+        add(inout request, at);
+    }
+    read_rows(
+        in frame,
+        in request.as_str(),
+        in "31 0 30 SameValue Undefined Undefined\n31 160 30 SameValue Undefined Undefined\n31 160 30 Offset(-144) Undefined Undefined\n31 160 30 Offset(-144) Offset(-160) Offset(-152)\n31 0 30 SameValue Undefined Undefined\n",
+    )
+}
+
+fn arm_return() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let tape: [u64; 22] = [
+        2, 1, STACK_SLOT, ALIGNMENT, ALIGNMENT, 0, BRANCH_ZERO, 0, 0, 0, STACK_STORE_QWORD, 1, 0,
+        WORD, STACK_LOAD, 0, WORD, WORD_BITS, EARLY_RETURN, 5, 0, 3,
+    ];
+    let packet = aarch64_system_v_function(in tape[0..tape.len()]);
+    let size = packet.try_read_u64_le(0).unwrap_or(0);
+    let start = WORD +% size +% WORD;
+    let length = packet.try_read_u64_le(WORD +% size).unwrap_or(0);
+    if length == 0 || start +% length > packet.len() || size % INSTRUCTION != 0 {
+        return false;
+    }
+    let descriptor: [u64; 4] = [BASE, size, 0, length];
+    let frame = aarch64_eh_frame(
+        in descriptor[0..FRAME_WORDS],
+        in packet.as_slice()[start..(start +% length)],
+    );
+    let mut query = String::new();
+    query.push_str(in DWARF);
+    let mut rows = String::new();
+    let mut returns: u64 = 0;
+    for i in 0..(size / INSTRUCTION) {
+        let offset = i *% INSTRUCTION;
+        let ret = packet.try_read_u32_le(WORD +% offset) == Option::Some(RETURN);
+        if ret {
+            returns = returns +% 1;
+        }
+        add(inout query, offset);
+        if i == 0 || ret {
+            rows.push_str(in "31 0 30 SameValue Undefined Undefined\n");
+        } else {
+            rows.push_str(in "31 16 30 SameValue Undefined Undefined\n");
+        }
+    }
+    returns == 2 && read_rows(in frame, in query.as_str(), in rows.as_str())
+}
+
+fn leaf(arm: bool) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let tape: [u64; 2] = [1, 0];
+    let packet = if arm {
+        aarch64_system_v_function(in tape[0..tape.len()])
+    } else {
+        x86_64_system_v_function(in tape[0..tape.len()])
+    };
+    let len = packet.try_read_u64_le(0).unwrap_or(0);
+    let end = WORD +% len;
+    if len == 0 || end +% WORD != packet.len() || packet.try_read_u64_le(end) != Option::Some(0) {
+        return false;
+    }
+    let mut code = ChunkSeq::new[u8]();
+    let start = WORD;
+    code.extend(in packet.as_slice()[start..end]);
+    code.extend(in packet.as_slice()[start..end]);
+    let words: [u64; 11] = [0, code.len(), ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0];
+    let frames: [u64; 8] = [0, len, 0, 0, len, len, 0, 0];
+    let outside: [u64; 4] = [len, len +% 1, 0, 0];
+    if !elf_object_with_unwind(
+        in words[0..HEADER_COUNT],
+        in code.as_slice(),
+        arm,
+        in outside[0..FRAME_WORDS],
+        in "".as_bytes(),
+    )
+        .is_empty()
+    {
+        return false;
+    }
+    let elf = elf_object_with_unwind(
+        in words[0..HEADER_COUNT],
+        in code.as_slice(),
+        arm,
+        in frames[0..TWO_FRAMES],
+        in "".as_bytes(),
+    );
+    let mut rows = String::new();
+    for offset in [0, len] {
+        rows.push_str(in ".text");
+        add(inout rows, code.len());
+        // R_AARCH64_PREL32 or R_X86_64_PC32
+        if arm {
+            rows.push_str(in " Section true 261");
+        } else {
+            rows.push_str(in " Section true 2");
+        }
+        add(inout rows, offset);
+        rows.push_str(in "\n");
+    }
+    for offset in [0, len] {
+        rows.push_str(in "true");
+        add(inout rows, BASE +% offset);
+        add(inout rows, len);
+        if arm {
+            rows.push_str(in " 31 0 30\n");
+        } else {
+            rows.push_str(in " 7 8 16\n");
+        }
+    }
+    !elf.is_empty() && exact(in ENCODER, in RELOCATE, in elf.as_slice(), in rows.as_str())
+}
+
+fn split_sections() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let has_text_subsections: u64 = 9223372036854775808;
+    let code: [u8; 3] = [0xc3, 0x90, 0xc3];
+    let words: [u64; 16] = [
+        has_text_subsections, 0, ALIGNMENT, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, ALIGNMENT, 2, ALIGNMENT,
+    ];
+    let frames: [u64; 8] = [0, 1, 0, 0, 0, 2, 0, 0];
+    let swapped: [u64; 8] = [0, 2, 0, 0, 0, 1, 0, 0];
+    let elf = elf_object_with_unwind(
+        in words[0..words.len()],
+        in code[0..code.len()],
+        false,
+        in frames[0..TWO_FRAMES],
+        in "".as_bytes(),
+    );
+    !elf.is_empty()
+        && exact(
+            in ENCODER,
+            in RELOCATE,
+            in elf.as_slice(),
+            in ".text.subsection 1 Section true 2 0\n.text.subsection 2 Section true 2 0\n",
+        )
+        && elf_object_with_unwind(
+            in words[0..words.len()],
+            in code[0..code.len()],
+            false,
+            in frames[0..FRAME_WORDS],
+            in "".as_bytes(),
+        )
+            .is_empty()
+        && elf_object_with_unwind(
+            in words[0..words.len()],
+            in code[0..code.len()],
+            false,
+            in swapped[0..TWO_FRAMES],
+            in "".as_bytes(),
+        )
+            .is_empty()
+}
+
+fn refused(in descriptor: Slice[u64]) -> bool {
+    let program: [u8; 1] = [0];
+    x86_64_eh_frame(in descriptor, in program[0..program.len()]).is_empty()
+        && aarch64_eh_frame(in descriptor, in program[0..program.len()]).is_empty()
+}
+
+fn malformed() -> bool {
+    let truncated: [u64; 3] = [0, 1, 0];
+    let first: [u64; 4] = [0, 1, OFFSET_MAX, 1];
+    let second: [u64; 4] = [0, 1, 1, OFFSET_MAX];
+    let third: [u64; 4] = [OFFSET_MAX, 1, 0, 0];
+    refused(in truncated[0..truncated.len()])
+        && refused(in first[0..FRAME_WORDS])
+        && refused(in second[0..FRAME_WORDS])
+        && refused(in third[0..FRAME_WORDS])
+}
+
+pub fn elf_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(in "AArch64 LR and paired stores", arm_pair());
+    ok = report(in "AArch64 early return", arm_return()) && ok;
+    ok = report(in "relocated ELF FDEs", leaf(false) && leaf(true)) && ok;
+    ok = report(in "split text section symbols", split_sections()) && ok;
+    report(in "malformed CFI ranges", malformed()) && ok
+}

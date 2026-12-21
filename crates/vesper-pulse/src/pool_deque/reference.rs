@@ -1,4 +1,4 @@
-//! Lock-free queues for the compiler seed. The same FIFO order and batch
+//! Reference lock-free queues for differential tests. The same FIFO order and batch
 //! limits as the Vesper ring keep seeded executions reproducible.
 use crossbeam_queue::{ArrayQueue, SegQueue};
 use std::sync::Arc;

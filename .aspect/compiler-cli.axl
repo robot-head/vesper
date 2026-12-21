@@ -1,0 +1,102 @@
+"""Exercise doc parsing, @cli and command lowering and package lookup on Wasm."""
+
+load("./lib/process.axl", "scratch_dir")
+load("./lib/stage2-cli.axl", "cli_command", "stage2_cli")
+
+_DRIVER = "packages/vesper-stage2-driver"
+_CLI_ERROR = "E0117"
+_COMMAND_ERROR = "E0116"
+_DECLINE = "not yet in the Rust-free vesper"
+_SCRIPT_CASES = {
+    "duplicate_attr": ("@cli\nstruct A { x: i64 }\n@cli\nstruct B { y: i64 }\nfn main(in a: A) -> i64 { 0 }\n", _CLI_ERROR),
+    "not_before_struct": ("@cli\nfn main() -> i64 { 0 }\n", _CLI_ERROR),
+    "repeated_field": ("@cli\nstruct Args { port: u16, port: u16 }\nfn main(in a: Args) -> i64 { 0 }\n", _CLI_ERROR),
+    "bad_range": ("@cli\nstruct Args { port: u16 is 10..=2 }\nfn main(in a: Args) -> i64 { 0 }\n", _CLI_ERROR),
+    "bad_field_name": ("@cli\nstruct Args { help: bool }\nfn main(in a: Args) -> i64 { 0 }\n", _CLI_ERROR),
+    "bad_main_sig": ("@cli\nstruct Args { verbose: bool }\nfn main() -> i64 { 0 }\n", _CLI_ERROR),
+    "valid_cli_cmd": ("@cli\nstruct Args {\n    /// Port\n    port: u16 is 1..=65535,\n    verbose: bool,\n}\nfn main(in args: Args) -> i64 {\n    let _ = cmd\"tool *{args.port}suffix\";\n    0\n}\n", _COMMAND_ERROR),
+    "valid_cli_os_opt": ("@cli\nstruct Config {\n    label: Option[String],\n    target: OsStr,\n}\nfn main(config: Config) {\n    let _ = cmd\"tool *{config.target}suffix\";\n}\n", _COMMAND_ERROR),
+    "broken_cmd": ("fn main() -> i64 { let _ = cmd\"echo hi\"; 1 + }\n", "E0002"),
+}
+_DOC_CASES = {
+    "bad_yield": ("fn main() -> i64 { yield 1; 0 }\n", "E0222"),
+    "empty": ("", ""),
+    "docs_only": ("/// Module documentation.\n", ""),
+}
+_MIGRATE = "package_lookup"
+_MANIFEST = '[package]\nname = "@test/migrate_pkg"\nversion = "0.1.0"\nedition = "2026"\n'
+_HELPER = "pub fn bump(inout n: u64) { n = n +% 1; }\n"
+_ENTRY = "use self::helper::bump;\nfn main() -> u64 { let mut n = 0u64; bump(n); n }\n"
+
+def _run(ctx, cli, directory, argv, error = "", expected = []):
+    result = cli_command(ctx, cli, directory, argv).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if error:
+        ok = result.status.code == 1 and error in result.stderr and _DECLINE not in result.stderr
+    else:
+        ok = result.status.success and all([needle in result.stdout for needle in expected])
+    if not ok:
+        fail("vesper %s expected %s, exit %s\n%s\n%s" % (" ".join(argv), error or str(expected), result.status.code, result.stderr, result.stdout))
+    return result
+
+def _check_driver(ctx, cli):
+    # The pinned compiler builds an ABI view. Check every original source
+    # and its effects with the Stage 2 CLI before exercising its commands.
+    root = ctx.std.env.aspect_root_dir()
+    result = cli_command(ctx, cli, root, ["check", _DRIVER, "--json"]).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.code != 0 or result.stdout.strip() != "[]":
+        fail("Stage 2 driver source check failed\n%s\n%s" % (result.stdout, result.stderr))
+    ctx.std.io.stdout.write("Checked the Stage 2 driver and its dependencies\n")
+
+def _test_engine(ctx, cli, work):
+    fs = ctx.std.fs
+    fixture = json.decode(fs.read_to_string("tests/gate/test-engine.json"))
+    for name, source in fixture["sources"].items():
+        path = work + "/" + name
+        fs.create_dir_all(path.rsplit("/", 1)[0])
+        fs.write(path, source)
+    for case in fixture["cases"]:
+        argv = ["test"] + case["argv"]
+        result = cli_command(ctx, cli, work, argv).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if (result.status.code, result.stdout, result.stderr) != (case["code"], case["stdout"], case["stderr"]):
+            fail("vesper %s answered exit %s\n%s\n%s\nexpected %s" % (" ".join(argv), result.status.code, result.stdout, result.stderr, case))
+    ctx.std.io.stdout.write("Checked %d test engine cases\n" % len(fixture["cases"]))
+
+def _test(ctx):
+    args_in = ctx.args.tool_args
+    if len(args_in) > 1:
+        fail("usage: aspect acceptance test-compiler-cli -- [CLI.wasm|CLI.cwasm]")
+    fs = ctx.std.fs
+    work = scratch_dir(ctx, "compiler-cli-")
+    cli = stage2_cli(ctx, work, args_in[0] if args_in else "")
+    _check_driver(ctx, cli)
+    _test_engine(ctx, cli, work + "/engine")
+    docs = work + "/docs"
+    fs.create_dir_all(docs)
+    for name, (source, error) in _DOC_CASES.items():
+        file = name + ".ves"
+        fs.write(docs + "/" + file, source)
+        _run(ctx, cli, docs, ["doc", "--json", file], error, ['"status": "valid"', '"document": {'])
+    for name, (source, error) in _SCRIPT_CASES.items():
+        directory = work + "/" + name
+        fs.create_dir_all(directory)
+        file = name + ".ves"
+        fs.write(directory + "/" + file, source)
+        result = _run(ctx, cli, directory, [file], error)
+        if name == "broken_cmd" and "script package failed to load" not in result.stderr:
+            fail("missing script package diagnostic: " + result.stderr)
+    migration = work + "/" + _MIGRATE
+    fs.create_dir_all(migration + "/pkg/src")
+    fs.write(migration + "/pkg/Loom.toml", _MANIFEST)
+    fs.write(migration + "/pkg/src/helper.ves", _HELPER)
+    fs.write(migration + "/pkg/src/main.ves", _ENTRY)
+    _run(ctx, cli, migration, ["migrate", "--call-modes", "pkg/src/main.ves"], expected = ["bump(inout n)"])
+    ctx.std.io.stdout.write("Checked %d documentation, %d script and one package lookup case\n" % (len(_DOC_CASES), len(_SCRIPT_CASES)))
+    return 0
+
+test_compiler_cli = task(
+    kind = "test-compiler-cli",
+    group = ["acceptance"],
+    summary = "Check documentation, script lowering and package diagnostics on the Wasm CLI",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Standalone Stage 2 CLI component")},
+)

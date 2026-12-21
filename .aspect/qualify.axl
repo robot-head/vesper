@@ -22,9 +22,12 @@ _HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES"
 _SYMS_ENV = "VESPER_STAGE2_SYMS"
 _GUEST_OUT = "/out"
 _GUEST_REPO = "/repo"
-_PROFILE = "port-compiler"
-_GATE_PACKAGE = "vesper-stage2-gate"
+_NATIVE_OBJECTS = "gate-fixed-point"
 _DEFAULT_BASE = "origin/main"
+_TEST_ENGINE = "gate-cli-test-engine"
+_COMPILER_CLI = "gate-compiler-cli"
+_COMPILER_PACKAGES = "gate-compiler-packages"
+_CLI_FRONT = "gate-cli-front"
 _DEFAULT_LANES = [
     "sync-build-files",
     "workflows",
@@ -32,14 +35,14 @@ _DEFAULT_LANES = [
     "rustfmt",
     "wasm-probes",
     "stage2-fixed-point",
-    "gate-fixed-point",
-    "gate-cli-test-engine",
-    "gate-cli-front",
-    "gate-compiler-packages",
+    _NATIVE_OBJECTS,
+    _TEST_ENGINE,
+    _CLI_FRONT,
+    _COMPILER_PACKAGES,
+    _COMPILER_CLI,
 ]
 _FAST_LANES = ["sync-build-files", "workflows", "automation-policy", "rustfmt", "clippy"]
-_STAGE2_LANES = ["wasm-probes", "stage2-fixed-point"]
-_GATE_LANES = ["gate-fixed-point", "gate-cli-test-engine", "gate-cli-front", "gate-compiler-packages"]
+_STAGE2_LANES = ["wasm-probes", "stage2-fixed-point", _COMPILER_CLI, _COMPILER_PACKAGES, _TEST_ENGINE, _CLI_FRONT, _NATIVE_OBJECTS]
 _OPTIONAL_LANES = ["goldens", "fmt", "lint", "clippy"]
 _ALL_KNOWN_LANES = _DEFAULT_LANES + _OPTIONAL_LANES
 _CACHE_DIR_ENV = "VESPER_STAGE2_CACHE_DIR"
@@ -210,14 +213,16 @@ def _heavy_lane_cmd(exe: str, lane: str, stage_a_cwasm: str, stage_b_cwasm: str)
         if stage_b_cwasm:
             args.extend(["--stage2-b", stage_b_cwasm])
         return (exe, args)
-    if lane == "gate-fixed-point":
-        return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "fixed_point", "--", "stage2_native_objects"])
-    if lane == "gate-cli-test-engine":
-        return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "cli_test_engine", "--", "cli_test_engine_answers_as_recorded"])
-    if lane == "gate-cli-front":
-        return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "cli_front", "--", "cli_front_answers_as_recorded"])
-    if lane == "gate-compiler-packages":
-        return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "compiler_packages"])
+    if lane == _NATIVE_OBJECTS:
+        return (exe, ["acceptance", "test-native-objects", "--", self_hosted])
+    if lane == _TEST_ENGINE:
+        return (exe, ["acceptance", "test-engine"])
+    if lane == _CLI_FRONT:
+        return (exe, ["acceptance", "test-front"])
+    if lane == _COMPILER_PACKAGES:
+        return (exe, ["acceptance", "test-compiler-packages"])
+    if lane == _COMPILER_CLI:
+        return (exe, ["acceptance", "test-compiler-cli"])
     if lane == "goldens":
         return (exe, ["acceptance", "test-goldens"])
     if lane == "fmt":
@@ -251,9 +256,8 @@ def _qualify(ctx: TaskContext) -> int:
 
     fast_lanes = [lane for lane in lanes if lane in _FAST_LANES]
     heavy_lanes = [lane for lane in lanes if lane not in _FAST_LANES]
-    need_stage2 = any([lane in _STAGE2_LANES or lane in _GATE_LANES for lane in heavy_lanes])
-    need_cli = any([lane in ["gate-cli-test-engine", "gate-cli-front", "gate-compiler-packages"] for lane in heavy_lanes])
-    need_gate_build = any([lane in _GATE_LANES for lane in heavy_lanes])
+    need_stage2 = any([lane in _STAGE2_LANES for lane in heavy_lanes])
+    need_cli = any([lane in [_TEST_ENGINE, _CLI_FRONT, _COMPILER_PACKAGES, _COMPILER_CLI] for lane in heavy_lanes])
 
     ctx.std.io.stdout.write("qualify: %d lane(s), jobs=%d, mem_available=%d MiB\n" % (len(lanes), total_jobs, avail_mib))
 
@@ -261,13 +265,8 @@ def _qualify(ctx: TaskContext) -> int:
     failed = []
     run_start = _now_ms(ctx)
 
-    # Phase 1: Overlap the single-threaded Stage 2 build with compiling the gate
-    # binaries and running fast policy/format checks on the remaining CPU cores.
+    # Overlap the single-threaded Stage 2 build with fast policy and format checks.
     phase1_procs = []
-    if need_gate_build:
-        p1_start = _now_ms(ctx)
-        proc = command(ctx, "cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--no-run"], root).stdout("piped").stderr("piped").spawn()
-        phase1_procs.append(("build-gate", proc, p1_start))
     for lane in fast_lanes:
         bin_name, argv = _fast_lane_cmd(exe, lane, opts["base"], opts["crates"])
         p1_start = _now_ms(ctx)
@@ -285,7 +284,7 @@ def _qualify(ctx: TaskContext) -> int:
         fetch_seed_if_pointer(ctx, root)
         wasmtime = _wasmtime(ctx, root)
         seed = root + "/" + SEED
-        ctx.std.io.stdout.write("== Phase 1: building Stage A (while fast checks & gate build run in parallel)\n")
+        ctx.std.io.stdout.write("== Phase 1: building Stage A (while fast checks run in parallel)\n")
         sa_start = _now_ms(ctx)
         sa_proc = _spawn_stage_build(ctx, wasmtime, root, work, seed, False, _STAGE2_PACKAGE, _STAGE_A, mem_args)
         sa_out = sa_proc.wait_with_output()
@@ -347,7 +346,7 @@ def _qualify(ctx: TaskContext) -> int:
             cli_wasm = work + "/" + _CLI_NAME + _WASM_SUFFIX
             summary.append(("build-cli-wasm", True, _elapsed_secs(cli_start, _now_ms(ctx))))
 
-    # Drain Phase 1 background checks and gate build.
+    # Drain Phase 1 background checks.
     for name, proc, start_ms in phase1_procs:
         out = proc.wait_with_output()
         ok = out.status.success
@@ -361,7 +360,7 @@ def _qualify(ctx: TaskContext) -> int:
                 ctx.std.io.stderr.write(out.stderr)
 
     # Phase 2: Run heavy lanes concurrently inside memory/CPU budgets.
-    if heavy_lanes and "build-gate" not in failed:
+    if heavy_lanes:
         concurrency = heavy_lane_concurrency(total_jobs, avail_mib, len(heavy_lanes))
         # When running one lane at a time, give it the full CPU budget.
         # When overlapping, partition total_jobs evenly across active lanes.

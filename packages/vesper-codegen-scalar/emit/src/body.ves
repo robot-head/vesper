@@ -17,6 +17,7 @@ use @vesper/codegen-seq::{
     SEQ_FINISH_EMPTY,
     SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT,
+    SEQ_SET_DROP,
     SEQ_TRUNCATE_DROP,
     SEQ_TRY_SET_DROP,
     SHAPE_TEXT,
@@ -798,6 +799,8 @@ const HANDLER_HOME: u64 = 131072;
 const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 const FIELDS_SLOT: u64 = 524288;
+// A sink parameter already bound at the call, owned by this graph.
+const NESTED_OWNER: u64 = 1048576;
 // Where a local's kind word carries its name's symbol
 // (`codegen_scalar::body::LOCAL_NAME_SHIFT`).
 const LOCAL_NAME_SHIFT: u64 = 32;
@@ -2320,6 +2323,11 @@ copy struct PackedArraySlice {
     elem_stride: u64,
 }
 
+copy struct ArmedBox {
+    ptr: u32,
+    tree: u64,
+}
+
 pub struct Body {
     // Leaf calls and returns finish encoding before the next use.
     call_args: ChunkSeq[u32],
@@ -2370,7 +2378,8 @@ pub struct Body {
     abort_drop: Value,
     // Live whole boxes at the enclosing instructions, from outermost
     // graph to innermost. Each failure edge emits its own cleanup.
-    abort_boxes: ChunkSeq[u32],
+    abort_boxes: ChunkSeq[ArmedBox],
+    abort_trees: ChunkSeq[u64],
     abort_failed: bool,
     // The result pointer (invalid when the result is a scalar), the values
     // built in it, and the words returned from it when it is a register
@@ -5133,8 +5142,25 @@ impl Body {
     // reads, dropped through its vtable and freed (`emit_drop_boxed`).
     fn abort_drops(inout self, inout b: Builder, inout m: Module) {
         for k in 0..self.abort_boxes.len() {
-            let ptr = Value { id: at32(in self.abort_boxes.as_slice(), k) };
-            if !self.box_free(inout b, inout m, ptr) {
+            let item = match self.abort_boxes.try_get(k) {
+                Option::Some(item) => item,
+                Option::None => {
+                    self.abort_failed = true;
+                    return;
+                },
+            };
+            let ptr = Value { id: item.ptr };
+            if item.tree != NONE64 {
+                let mut pos = item.tree;
+                self.ensure_runtime(inout m);
+                emit_drop_tree_words(
+                    in self.abort_trees.as_slice(),
+                    inout pos,
+                    inout b,
+                    inout m,
+                    ptr,
+                );
+            } else if !self.box_free(inout b, inout m, ptr) {
                 self.abort_failed = true;
                 return;
             }
@@ -5797,14 +5823,32 @@ impl Body {
             };
             return ins_iconst(inout b, ty_i64(), stored);
         }
-        if form == SEQ_TRY_SET || form == SEQ_SLICE_TRY_SET || form == SEQ_TRY_SET_DROP {
-            let has_tree = form == SEQ_TRY_SET_DROP;
+        if form == SEQ_TRY_SET
+            || form == SEQ_SLICE_TRY_SET
+            || form == SEQ_TRY_SET_DROP
+            || form == SEQ_SET_DROP
+        {
+            let has_tree = form == SEQ_TRY_SET_DROP || form == SEQ_SET_DROP;
             let slice = if has_tree {
                 w.next() != 0
             } else {
                 form == SEQ_SLICE_TRY_SET
             };
-            return self.seq_try_set(inout b, inout m, inout w, x, y, z, slice, has_tree);
+            let stored = self.seq_try_set(inout b, inout m, inout w, x, y, z, slice, has_tree);
+            if form != SEQ_SET_DROP {
+                return stored;
+            }
+            // A rejected sink argument has already been destroyed. Raise
+            // only afterwards, so unwinding sees just the original buffer.
+            if !hoisted {
+                let index = w.next();
+                let size = w.next();
+                let tag = w.next();
+                if !self.raising(inout b, inout m, inout w, stored, false, index, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            return ins_iconst(inout b, ty_i64(), 0);
         }
         if form == SEQ_SET || form == SEQ_SLICE_SET {
             let stride = w.next();
@@ -7855,7 +7899,11 @@ impl Body {
                 return false;
             }
             for _ in 0..dest {
-                let _ = self.abort_boxes.pop();
+                if let Option::Some(item) = self.abort_boxes.pop() {
+                    if item.tree != NONE64 {
+                        self.abort_trees.truncate(item.tree);
+                    }
+                }
             }
             return true;
         }
@@ -7871,7 +7919,21 @@ impl Body {
                 return false;
             }
             if arm {
-                self.abort_boxes.push(ptr.id);
+                // The operands belong to this instruction's scratch
+                // buffer. Retain a copy through nested failure edges.
+                let start = if ops.is_empty() {
+                    NONE64
+                } else {
+                    self.abort_trees.len()
+                };
+                self.abort_trees.extend(in ops.as_slice());
+                self.abort_boxes.push(ArmedBox { ptr: ptr.id, tree: start });
+                return true;
+            }
+            if !ops.is_empty() {
+                self.ensure_runtime(inout m);
+                let mut pos: u64 = 0;
+                emit_drop_tree_words(in ops.as_slice(), inout pos, inout b, inout m, ptr);
                 return true;
             }
             return self.box_free(inout b, inout m, ptr);
@@ -8106,7 +8168,7 @@ impl Body {
             }
             // An `inout` sequence parameter frees the handle its address
             // holds (`drop_replaced`).
-            if free_old == WRITE_FREE_OLD {
+            if free_old == WRITE_FREE_OLD || free_old == WRITE_DROP_TREE {
                 self.ensure_runtime(inout m);
                 // The handle is read through the slot's address alone, as
                 // `drop_replaced` does: reading the local's variable too
@@ -8118,7 +8180,11 @@ impl Body {
                     let pointer = use_var(inout b, Var { id: address });
                     ins_load(inout b, ty_i64(), PLAIN, pointer, 0)
                 };
-                seq_free(inout self.call_args, inout b, inout m, held);
+                if free_old == WRITE_DROP_TREE {
+                    emit_drop_tree_words(in w.args.as_slice(), inout w.at, inout b, inout m, held);
+                } else {
+                    seq_free(inout self.call_args, inout b, inout m, held);
+                }
             }
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
@@ -10992,9 +11058,10 @@ impl Body {
                 self.spill(inout b, address_type, k);
                 let ok = self.saddr.try_set(slot, at32(in self.addresses.as_slice(), k));
             }
-            // A drop slot this graph declares is freed at its exits: the
-            // function's slots stand for it from here (`drop_slot_of`).
-            if fresh && (kind_word & DROP_SLOT) != 0 {
+            // A prebound sink parameter owns its argument just like a
+            // fresh local. Handler aliases and borrowed parameters still
+            // leave the outer graph responsible for its drop slots.
+            if (fresh || (kind_word & NESTED_OWNER) != 0) && (kind_word & DROP_SLOT) != 0 {
                 let index = self.fn_locals.len();
                 self.fn_locals.push(at32(in self.svar.as_slice(), slot));
                 self.fn_addresses.push(at32(in self.saddr.as_slice(), slot));
@@ -12486,7 +12553,8 @@ pub fn emit_session_body_words_why(
         record,
         fail_lane,
         abort_drop: Value { id: invalid() },
-        abort_boxes: ChunkSeq::new[u32](),
+        abort_boxes: ChunkSeq::new[ArmedBox](),
+        abort_trees: ChunkSeq::new[u64](),
         abort_failed: false,
         sret,
         homes,

@@ -1,12 +1,9 @@
-"""Build and run the Stage 2 wasm probes under the pinned Wasmtime CLI (#8345).
+"""Build and run the Stage 2 Wasm probes under the pinned Wasmtime CLI.
 
-These are the probes that crates/vesper-stage2-gate/tests ran in Rust with an embedded
-Wasmtime: each is a small package that stage A (today's `@vesper/stage2`, built by the
-committed seed) builds, and the component's `main` must answer what the probe says, or
-the build must be refused with the diagnostic it names. The probes and the format of
-their headers are in tests/wasm-probes and .aspect/lib/wasm-probe.axl.
-
-Stage A is built once and precompiled, so a probe costs milliseconds.
+The committed seed builds Stage A once. The precompiled Stage A builds each
+probe. Its component must return the expected result from main, or the build
+must report the expected diagnostic. See tests/wasm-probes and
+.aspect/lib/wasm-probe.axl for the probe format.
 """
 
 load("./lib/process.axl", "capture", "check", "command", "cpu_count", "memory_capped_workers", "root_path", "run_pool", "scratch_dir", "wasmtime_memory_args")
@@ -171,6 +168,27 @@ def _build(ctx: TaskContext, wasmtime: str, root: str, precompiled: str, case: s
     """Build the probe in `case` with the precompiled Stage 2; the refusal text, or the empty string once `out.wasm` is there."""
     built = _spawn_build(ctx, wasmtime, root, precompiled, case, heap, package, wasmtime_memory_args(ctx)).wait_with_output()
     return _build_refusal(ctx, case, built)
+
+def probe_compiler(ctx, root, work, given):
+    """The pinned runtime and precompiled Stage A used by the guest suites."""
+    runtime = _wasmtime(ctx, root)
+    return (runtime, _stage_a(ctx, runtime, root, work, given))
+
+def compile_guest(ctx, root, work, compiler, name, package, compiler_heap = False):
+    """Build a guest with the preopens and diagnostics of the standalone probes."""
+    case = work + "/" + name
+    fs = ctx.std.fs
+    fs.create_dir_all(case)
+    runtime, stage = compiler
+    error = _build(ctx, runtime, root, stage, case, _HEAP_PAGES if compiler_heap else None, package)
+    if error:
+        fail("Stage A declined %s\n%s" % (name, error))
+    fs.copy(case + "/" + _COMPONENT, work + "/" + name + ".wasm")
+
+def compile_cached_guest(ctx, root, work, compiler, name, package):
+    """Build a compiler guest once and cache its native Wasmtime translation for reuse."""
+    compile_guest(ctx, root, work, compiler, name, package, compiler_heap = True)
+    return _precompile(ctx, compiler[0], root, work + "/" + name + ".wasm", work, name)
 
 def _spawn_run(ctx: TaskContext, wasmtime: str, root: str, case: str, fuel: str, preopens: list[tuple]):
     component = case + "/" + _COMPONENT

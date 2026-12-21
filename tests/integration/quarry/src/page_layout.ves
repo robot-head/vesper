@@ -1,0 +1,149 @@
+// Corruption tests change one field at a time. A separate checksum-valid
+// series exercises directory validation after checksum verification.
+use self::ops::PAGE_BYTES;
+use self::page_wire::{
+    COUNT_AT,
+    CRC_AT,
+    DECODE,
+    FREE_AT,
+    HEADER,
+    IMAGE,
+    INSERT,
+    KIND_AT,
+    PAGE_CRC,
+    SIBLING_AT,
+    SLOT,
+    command,
+    compare,
+    copy_bytes,
+    create,
+    empty,
+    filled,
+    run,
+    set16,
+    sign,
+};
+
+pub const HEADER_CASE: Str = "malicious_crc_valid_slot_layouts_fail_closed";
+pub const OFFSET_CASE: Str = "corruption_and_wrong_sizes_are_rejected_before_trusting_offsets";
+pub const MAX_SLOTS: u64 = 3270;
+const ID_AT: u64 = 8;
+const SLOT_LENGTH_AT: u64 = 2;
+const KIND_BYTES: u64 = 3;
+const SLOT_ERRORS: u64 = 9;
+const CHECKSUM_ERRORS: u64 = 10;
+const BAD_CHECKSUM: Str = "Checksum\n";
+const BAD_SIZE: Str = "Size\n";
+const BAD_LAYOUT: Str = "SlotLayout\n";
+const BAD_HEADER: Str = "UnsupportedHeader\n";
+
+fn offset(index: u64) -> u64 {
+    match index {
+        0 => 0,
+        1 => ID_AT,
+        2 => CRC_AT,
+        3 => COUNT_AT,
+        4 => FREE_AT,
+        5 => KIND_AT,
+        6 => SIBLING_AT,
+        7 => HEADER,
+        8 => PAGE_BYTES >> 1,
+        _ => PAGE_BYTES -% 1,
+    }
+}
+
+pub fn corruption() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut setup = ChunkSeq::new[u8]();
+    create(inout setup, 3, 7);
+    command(inout setup, in INSERT, in "committed record".as_bytes());
+    empty(inout setup, in IMAGE);
+    let raw = match run(in setup) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let prefix = "Ok(0)\n".as_bytes();
+    let all = raw.as_slice();
+    if all.len() != prefix.len() +% PAGE_BYTES || !all[0..prefix.len()].eq(in prefix) {
+        return false;
+    }
+    let original = all[prefix.len()..all.len()];
+    let mut packet = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    command(inout packet, in DECODE, in original);
+    answer.extend(in "ok\n".as_bytes());
+    for i in 0..CHECKSUM_ERRORS {
+        let mut bytes = copy_bytes(in original);
+        let at = offset(i);
+        let changed = bytes.try_get(at).unwrap_or(0) ^ 1u8;
+        let _ = bytes.try_set(at, changed);
+        command(inout packet, in DECODE, in bytes.as_slice());
+        answer.extend(in BAD_CHECKSUM.as_bytes());
+    }
+    let large = filled(PAGE_BYTES +% 1, 0);
+    command(inout packet, in DECODE, in original[0..(PAGE_BYTES -% 1)]);
+    command(inout packet, in DECODE, in large.as_slice());
+    empty(inout packet, in PAGE_CRC);
+    answer.extend(in BAD_SIZE.as_bytes());
+    answer.extend(in BAD_SIZE.as_bytes());
+    answer.extend(in BAD_SIZE.as_bytes());
+    empty(inout packet, in IMAGE);
+    answer.extend(in original);
+    compare(in OFFSET_CASE, in packet, in answer.as_slice())
+}
+
+fn field(index: u64) -> (u64, u64) {
+    match index {
+        0 => (COUNT_AT, MAX_SLOTS +% 1),
+        1 => (FREE_AT, HEADER),
+        2 => (FREE_AT, PAGE_BYTES +% 1),
+        3 => (HEADER, HEADER),
+        4 => (HEADER +% SLOT_LENGTH_AT, 0),
+        5 => (HEADER, PAGE_BYTES -% 1),
+        6 => (HEADER +% SLOT_LENGTH_AT, 100),
+        7 => (HEADER +% SLOT, PAGE_BYTES -% 5),
+        _ => (FREE_AT, PAGE_BYTES -% 10),
+    }
+}
+
+pub fn layouts() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut setup = ChunkSeq::new[u8]();
+    create(inout setup, 1, 0);
+    empty(inout setup, in IMAGE);
+    command(inout setup, in INSERT, in "alpha".as_bytes());
+    command(inout setup, in INSERT, in "beta".as_bytes());
+    empty(inout setup, in IMAGE);
+    let raw = match run(in setup) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let all = raw.as_slice();
+    let replies = "Ok(0)\nOk(1)\n".as_bytes();
+    let at = PAGE_BYTES +% replies.len();
+    if all.len() != at +% PAGE_BYTES || !all[(PAGE_BYTES)..at].eq(in replies) {
+        return false;
+    }
+    let original = all[at..all.len()];
+    let mut packet = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    for i in 0..SLOT_ERRORS {
+        let (pos, bad) = field(i);
+        let mut page = copy_bytes(in original);
+        set16(inout page, pos, bad);
+        sign(inout page);
+        command(inout packet, in DECODE, in page.as_slice());
+        answer.extend(in BAD_LAYOUT.as_bytes());
+    }
+    for i in 0..KIND_BYTES {
+        let mut page = copy_bytes(in original);
+        let _ = page.try_set(KIND_AT +% i, 2);
+        sign(inout page);
+        command(inout packet, in DECODE, in page.as_slice());
+        answer.extend(in BAD_HEADER.as_bytes());
+    }
+    let mut blank = copy_bytes(in all[0..PAGE_BYTES]);
+    set16(inout blank, FREE_AT, PAGE_BYTES -% 1);
+    sign(inout blank);
+    command(inout packet, in DECODE, in blank.as_slice());
+    answer.extend(in BAD_LAYOUT.as_bytes());
+    compare(in HEADER_CASE, in packet, in answer.as_slice())
+}

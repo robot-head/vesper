@@ -1,0 +1,48 @@
+// Independent payload and redaction errors coexist in the login example.
+// deps: @vesper/check-diagnostics
+// deps: @vesper/check-lower-input
+// expect: 1
+use @vesper/check-lower-input::checked_all;
+use @vesper/check-diagnostics::CheckedFields;
+const CLEAN_REJECTED: u64 = 10;
+const DIAGNOSTIC_MASK_ERROR: u64 = 20;
+const LEAK_MISCLASSIFIED: u64 = 30;
+const READ_ACCEPTED: u64 = 40;
+const RAW: Str = "copy struct Secret[T] {\n    value: T,\n}\n\ncopy struct Login {\n    user_id: u64,\n    password: Secret[u64],\n}\n\nfn fingerprint(s: Secret[u64]) -> u64 {\n    s.value\n}\n\nimpl Telemetrable for Login {\n    fn telemetry_attr(in self) -> TelemetryAttr {\n        TelemetryAttr::Count(fingerprint(self.password))\n    }\n}\n\nfn main() -> u64 {\n    0\n}\n";
+const CLEAN: Str = "copy struct Secret[T] {\n    value: T,\n}\n\ncopy struct Login {\n    user_id: u64,\n    password: Secret[u64],\n}\n\nfn fingerprint(s: Secret[u64]) -> u64 {\n    0\n}\n\nimpl Telemetrable for Login {\n    fn telemetry_attr(in self) -> TelemetryAttr {\n        TelemetryAttr::Count(self.user_id)\n    }\n}\n\nfn main() -> u64 {\n    0\n}\n";
+const LEAK_ONLY: Str = "copy struct Secret[T] {\n    value: T,\n}\n\ncopy struct Login {\n    user_id: u64,\n    password: Secret[u64],\n}\n\nfn fingerprint(s: Secret[u64]) -> u64 {\n    0\n}\n\nimpl Telemetrable for Login {\n    fn telemetry_attr(in self) -> TelemetryAttr {\n        TelemetryAttr::Count(fingerprint(self.password))\n    }\n}\n\nfn main() -> u64 {\n    0\n}\n";
+const PAYLOAD_ONLY: Str = "copy struct Secret[T] {\n    value: T,\n}\n\ncopy struct Login {\n    user_id: u64,\n    password: Secret[u64],\n}\n\nfn fingerprint(s: Secret[u64]) -> u64 {\n    s.value\n}\n\nimpl Telemetrable for Login {\n    fn telemetry_attr(in self) -> TelemetryAttr {\n        TelemetryAttr::Count(self.user_id)\n    }\n}\n\nfn main() -> u64 {\n    0\n}\n";
+const REDACT: Str = "E0758";
+const PAYLOAD: Str = "E0707";
+const DECLINED: u64 = 8;
+const OTHER: u64 = 4;
+const FOUND_REDACT: u64 = 1;
+const FOUND_PAYLOAD: u64 = 2;
+fn received(in data: Slice[u8], in expected: Str) -> bool {
+    let needle = expected.as_bytes();
+    if needle.is_empty() || data.len() < needle.len() { return false; }
+    for i in 0..(data.len() -% needle.len() +% 1) {
+        if data[i..i +% needle.len()].eq(in needle) { return true; }
+    }
+    false
+}
+fn outcome(in source: Str) -> u64 eff [Alloc] {
+    match checked_all(in source) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 { return 0; }
+            let leak = if received(in fields.as_slice(), in REDACT) { FOUND_REDACT } else { 0 };
+            let read = if received(in fields.as_slice(), in PAYLOAD) { FOUND_PAYLOAD } else { 0 };
+            if leak == 0 && read == 0 { return OTHER; }
+            leak +% read
+        },
+        CheckedFields::Declined(_) => DECLINED,
+    }
+}
+pub fn main() -> u64 eff [Alloc] {
+    if outcome(in CLEAN) != 0 { return CLEAN_REJECTED; }
+    let raw = outcome(in RAW);
+    if raw != FOUND_REDACT +% FOUND_PAYLOAD { return DIAGNOSTIC_MASK_ERROR +% raw; }
+    if outcome(in LEAK_ONLY) != FOUND_REDACT { return LEAK_MISCLASSIFIED; }
+    if outcome(in PAYLOAD_ONLY) == 0 { return READ_ACCEPTED; }
+    1
+}

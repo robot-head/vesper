@@ -1,0 +1,308 @@
+"""Build and run real WASI Preview 2, Preview 3 and stack-switching components."""
+
+load("./bazel_exec.axl", "VESPER", "executable")
+load("./binary-fixture.axl", "write_bytes")
+load("./front-judge.axl", "front_probe", "observed", "spawn_front")
+load("./process.axl", "check", "command", "wasmtime_memory_args")
+
+_DATA = "tests/gate/front-components.json"
+_ECHO_HARNESS = "tests/gate/repeated-echo.wat"
+_PREVIEW_2 = "wasm32-wasip2"
+_PREVIEW_3 = "wasm32-wasip3"
+_P3_ALIAS = "wasip3"
+_FX = ["-W", "stack-switching=y"]
+_P3 = _FX + ["-W", "component-model-async=y", "-S", "p3"]
+_MODULE = "app.wasm"
+_SOURCE = "program.ves"
+_REDIRECT = "tests/gate/component-stdin"
+_ENTRY = "main()"
+_PAGE = 65536
+_LOOP_PAGES = 66
+_LOOP_LIMIT = _PAGE * _LOOP_PAGES
+_WIDE_LIMIT = 8 * 1024 * 1024
+_ECHO_CALLS = 256
+_ECHO_PAYLOAD = 2048
+_LARGE_PAYLOAD = 256 * 1024
+_PIPE_DEADLINE_MS = 10000
+_STAGING_PREFIX = ".vst-"
+_ALIAS_FIXTURE = "tests/fixtures/lockstep/accept_continuation_alias.ves"
+_COPY = "copy"
+_COPY_SOURCE = "/copy/src/main.ves"
+_COPY_MANIFEST = """[package]
+name = "@test/copy"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = %s
+
+[dependencies]
+"@vesper-std/process" = { version = "^0.1", path = "%s/process" }
+"@vesper-std/fs" = { version = "^0.1", path = "%s/fs" }
+"""
+_PROCESS_CAPABILITIES = ["Fail", "Alloc", "Ffi[StdProcess]"]
+
+def _require(ok, detail):
+    if not ok:
+        fail(detail)
+
+def _limit(size):
+    return ["-W", "max-memory-size=" + str(size)]
+
+def _compile(source, target):
+    return ["build", "--target", target, source, "-o", _MODULE]
+
+def _build(ctx, judge, source, target = _PREVIEW_2):
+    ctx.std.fs.write(judge.directory + "/" + _SOURCE, source)
+    answer = front_probe(ctx, judge, judge.directory, _compile(_SOURCE, target))
+    _require(answer.code == 0, "Failed to build %s: %s\n%s" % (target, answer.stderr, source))
+
+def _invoke(ctx, host, flags, call, expected, payload = b"", directory_input = False):
+    folder = host.directory
+    args = ["run"] + flags + (["--invoke", call] if call else []) + [host.module]
+    if host.redirect:
+        path = "." if directory_input else "input"
+        if not directory_input:
+            write_bytes(ctx, folder + "/" + path, payload)
+        result = command(ctx, host.redirect, [path, host.runtime] + args, folder).stdout("piped").stderr("piped").spawn().wait_with_output()
+    else:
+        child = command(ctx, host.runtime, args, folder).stdin("piped").stdout("piped").stderr("piped").spawn()
+        writer = child.stdin()
+        if payload:
+            _require(writer.write(payload) == len(payload), "Short write to guest stdin")
+        writer.close()
+        result = child.wait_with_output()
+    _require(result.status.success and result.stdout.strip() == expected, "Expected %s from %s, got %s: %s" % (expected, args, result.stdout, result.stderr))
+
+def _echo(ctx, host, payload, limit):
+    # Wizer encodes the WAT component without running the import. The
+    # no-op initializer leaves the caller's memory untouched. Link the
+    # actual guest before running any checks, with no import fallbacks.
+    wac = ctx.std.env.var("WAC") or ctx.std.process.which("wac") or executable(ctx, host.root, "@wac//:wac")
+    socket = host.directory + "/echo-caller.wasm"
+    composed = host.directory + "/echo-test.wasm"
+    check(ctx, host.runtime, ["wizer", "-W", "unknown-imports-trap=y", host.root + "/" + _ECHO_HARNESS, "-o", socket], host.directory)
+    check(ctx, wac, ["plug", socket, "--plug", host.module, "-o", composed], host.directory)
+    check(ctx, host.runtime, ["run"] + _limit(limit) + ["--invoke", "check(%d,%d)" % (payload, _ECHO_CALLS), composed], host.directory)
+
+def _publication(ctx, judge, host, data):
+    fs = ctx.std.fs
+    folder = judge.directory
+    occupied = folder + "/" + _STAGING_PREFIX + "0000000000000000.tmp"
+    other_writer = "another compiler"
+    fs.write(occupied, other_writer)
+    _build(ctx, judge, data["pair"])
+    _invoke(ctx, host, [], "main([4,6,7],[2,-1])", "5")
+    _require(fs.read_to_string(occupied) == other_writer, "Overwrote a staging file")
+    fs.remove_file(occupied)
+    _invoke(ctx, host, [], "main([],[])", "0")
+    alternate = "other.ves"
+    fs.write(folder + "/" + alternate, "fn main() -> i64 { 42 }")
+    original = fs.open(host.module).read()
+    result = front_probe(ctx, judge, folder, _compile(alternate, _PREVIEW_2))
+    _require(result.code == 0, result.stderr)
+    other = fs.open(host.module).read()
+    _require(original != other, "Distinct inputs produced identical artifacts")
+    writers = []
+    for source in [alternate, _SOURCE]:
+        capture = folder + "/writer-" + source
+        writers.append((capture, spawn_front(ctx, judge, folder, _compile(source, _PREVIEW_2), capture)))
+    for capture, proc in writers:
+        answer = observed(ctx, capture, proc.wait_with_output())
+        _require(answer.code == 0, "Concurrent build failed: " + answer.stderr)
+    _require(fs.open(host.module).read() in [original, other], "Concurrent writers published a partial component")
+    for entry in fs.read_dir(folder):
+        _require(not entry.path.startswith(_STAGING_PREFIX), "Staging file left behind: " + entry.path)
+
+def _suspensions(ctx, judge, host, data):
+    for target, flags in [(_PREVIEW_2, _FX), (_PREVIEW_3, _P3)]:
+        for source in data["resume"] + [data["parked"]]:
+            _build(ctx, judge, source, target)
+            _invoke(ctx, host, flags + _limit(_LOOP_LIMIT), _ENTRY, "1000001")
+    for source in data["loops"]:
+        _build(ctx, judge, source)
+        _invoke(ctx, host, _limit(_LOOP_LIMIT), _ENTRY, "1000000")
+    for source in data["basic"]:
+        _build(ctx, judge, source)
+        _invoke(ctx, host, [], _ENTRY, "42")
+    for source in data["preview"]:
+        _build(ctx, judge, source, _PREVIEW_3)
+        _invoke(ctx, host, _P3, _ENTRY, "42")
+        _invoke(ctx, host, _P3, "", "")
+    for source, result in zip(data["state"], ["3", "83"]):
+        _build(ctx, judge, source, _PREVIEW_3)
+        _invoke(ctx, host, _P3, _ENTRY, result)
+    _build(ctx, judge, ctx.std.fs.read_to_string(judge.root + "/" + _ALIAS_FIXTURE), _P3_ALIAS)
+    _invoke(ctx, host, _P3, _ENTRY, "7")
+    for case, diagnostic in [("invalid", "wasm32-wasip3: entry: host capability Stdin"), ("twice", "E0303")]:
+        name = case + ".ves"
+        ctx.std.fs.write(judge.directory + "/" + name, data[case])
+        bad = front_probe(ctx, judge, judge.directory, _compile(name, _PREVIEW_3))
+        _require(bad.code == 1 and diagnostic in bad.stderr, "Missing " + diagnostic)
+    _build(ctx, judge, data["hello"], _PREVIEW_3)
+    _invoke(ctx, host, _P3, "", "hello")
+
+def _pipe(ctx, host, flags):
+    # Keep stdin connected, silent and open until the guest reports its timeout.
+    args = ["run"] + flags + ["--invoke", "main(25)", host.module]
+    path = host.directory + "/wait-output"
+    error = host.directory + "/wait-error"
+    child = command(ctx, host.runtime, args, host.directory).stdin("piped").stdout(ctx.std.fs.create(path)).stderr(ctx.std.fs.create(error)).spawn()
+    writer = child.stdin()
+    status = child.try_wait(timeout_ms = _PIPE_DEADLINE_MS)
+    writer.close()
+    if status == None:
+        child.kill()
+        child.wait()
+        fail("A timed read blocked on a silent pipe")
+    _require(status.success and ctx.std.fs.read_to_string(path).strip() == "-1", "Timed read failed: " + ctx.std.fs.read_to_string(error))
+
+def _io(ctx, judge, host, data, target, flags):
+    fs = ctx.std.fs
+    folder = judge.directory
+    _build(ctx, judge, data["stdin"], target)
+    _invoke(ctx, host, flags, _ENTRY, "255", bytes([255]))
+    _invoke(ctx, host, flags, _ENTRY, "-1")
+    fs.create_dir_all(folder + "/copy/src")
+    fs.write(folder + _COPY_SOURCE, data["copy"])
+    stdlib = judge.root.replace("\\", "/") + "/packages/vesper-std"
+    def manifest(effects):
+        fs.write(folder + "/copy/Loom.toml", _COPY_MANIFEST % (json.encode(effects), stdlib, stdlib))
+    manifest(_PROCESS_CAPABILITIES + ["Ffi[StdFs]"])
+    copied = front_probe(ctx, judge, folder, _compile(_COPY, target))
+    _require(copied.code == 0, copied.stderr)
+    if target == _PREVIEW_3:
+        body = fs.open(host.module).read()
+        for name in ["wasi:cli/stdin", "wasi:filesystem/types", "wasi:clocks/monotonic-clock"]:
+            _require(bytes(name + "@0.3.0") in body, "Missing Preview 3 import " + name)
+        _require(b"@0.2." not in body, "Preview 2 import in Preview 3 guest")
+    payload = b"hello\x00world!"
+    path = folder + "/copy.txt"
+    _invoke(ctx, host, flags, _ENTRY, "100", payload)
+    _require(not fs.exists(path), "Guest wrote a file without a preopen")
+    for value in [payload, b"ab", b""]:
+        _invoke(ctx, host, flags + ["--dir", "."], _ENTRY, str(len(value)), value)
+        _require(not fs.exists(folder + "/temporary"), "Guest left a temporary directory")
+        _require(fs.open(path).read() == value, "Incorrect copy payload")
+    fs.remove_file(path)
+    before = fs.open(host.module).read()
+    manifest(_PROCESS_CAPABILITIES)
+    denied = front_probe(ctx, judge, folder, _compile(_COPY, target))
+    _require(denied.code == 1 and "capability_ceiling: entry requires Ffi[StdFs]" in denied.stderr, denied.stderr)
+    _require(fs.open(host.module).read() == before, "Refusal changed the published component")
+    fs.write(folder + _COPY_SOURCE, data["timed"])
+    timed = front_probe(ctx, judge, folder, _compile(_COPY, target))
+    _require(timed.code == 0, timed.stderr)
+    for call, payload, expected in [
+        ("main(-1)", "abc", "3"),
+        ("main(100)", "abcdefghijklxyz", "15"),
+        ("main(1000)", "abc", "3"),
+        ("main(1000)", "", "0"),
+    ]:
+        _invoke(ctx, host, flags, call, expected, bytes(payload))
+    if ctx.std.env.os() == "linux":
+        _invoke(ctx, host, flags, "main(1000)", "-9", directory_input = True)
+    _pipe(ctx, host, flags)
+
+def _host(ctx, judge, module):
+    redirect = ""
+    if ctx.std.env.os() == "linux":
+        redirect = judge.run.work + "/redirect"
+        if not ctx.std.fs.exists(redirect):
+            compiler = ctx.std.env.var("VESPER") or executable(ctx, judge.root, VESPER)
+            check(ctx, compiler, ["build", _REDIRECT, "-o", redirect], judge.root)
+    return struct(redirect = redirect, root = judge.root, directory = judge.directory, runtime = judge.run.cli[0], module = judge.directory + "/" + module)
+
+def check_front_components(ctx, judge):
+    data = json.decode(ctx.std.fs.read_to_string(_DATA))
+    host = _host(ctx, judge, _MODULE)
+    _publication(ctx, judge, host, data)
+    for source, call, expected in data["values"]:
+        _build(ctx, judge, source)
+        _invoke(ctx, host, [], call, expected)
+    _build(ctx, judge, data["growth"])
+    _invoke(ctx, host, _limit(_LOOP_LIMIT), _ENTRY, "512")
+    _suspensions(ctx, judge, host, data)
+    for target, flags in [(_PREVIEW_2, []), (_PREVIEW_3, _P3)]:
+        _io(ctx, judge, host, data, target, flags)
+    _build(ctx, judge, "fn main(sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }")
+    _echo(ctx, host, _ECHO_PAYLOAD, _LOOP_LIMIT)
+
+_WIDE_DRIVER = "tests/gate/wide-allocation.wat"
+_WIDE_MANIFEST = '[package]\nname = "@test/wide"\nversion = "0.1.0"\nedition = "2026"\n'
+_WIDE_HEAP = "VESPER_STAGE2_HEAP_PAGES=262144"
+_WIDE_MAIN = "/wide/src/main.ves"
+_WIDE_GUEST = "/out/wide"
+
+def _stage_build(ctx, host, stage, package = _WIDE_GUEST, wide = True, preview = False, core = False):
+    flags = ["--env", "VESPER_STAGE2_SYMS=1"]
+    if wide:
+        flags.extend(["--env", _WIDE_HEAP])
+    if preview:
+        flags.extend(["--env", "VESPER_STAGE2_WASIP3=1"])
+    if core:
+        flags.extend(["--env", "VESPER_STAGE2_CORE=1"])
+    name = host.module.rpartition("/")[2]
+    for suffix in ["", ".stage", ".syms", ".err.txt"]:
+        if ctx.std.fs.exists(host.module + suffix):
+            ctx.std.fs.remove_file(host.module + suffix)
+    args = ["run"] + wasmtime_memory_args(ctx) + [
+        "--allow-precompiled",
+        "--dir", host.root + "::.",
+        "--dir", host.root + "::/repo",
+        "--dir", host.directory + "::/out",
+    ] + flags + ["--argv0", "stage2", stage, package, "/out/" + name, "main"]
+    result = command(ctx, host.runtime, args, host.root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not result.status.success or not ctx.std.fs.exists(host.module):
+        error = ctx.std.fs.try_read_to_string(host.module + ".err.txt") or ""
+        fail("Stage 2 build of %s failed: %s %s" % (name, error, result.stderr))
+
+def _wide_allocations(ctx, host, stage):
+    core = struct(runtime = host.runtime, root = host.root, directory = host.directory, module = host.directory + "/echo-core.wasm")
+    _stage_build(ctx, core, stage, core = True)
+    driver = host.root + "/" + _WIDE_DRIVER
+    args = ["run", "--preload", "guest=" + core.module, "--invoke"]
+    check(ctx, host.runtime, args + ["check", driver], host.directory)
+    overflow = command(ctx, host.runtime, args + ["overflow", driver], host.directory).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(not overflow.status.success and "wasm trap" in overflow.stderr, "Expected an overflow trap: " + overflow.stderr)
+
+def check_front_wide(ctx, judge, stage):
+    """Exercise Stage A's wide host and portable CPS path independently of CLI compilation."""
+    data = json.decode(ctx.std.fs.read_to_string(_DATA))
+    host = _host(ctx, judge, "wide.wasm")
+    fs = ctx.std.fs
+    fs.create_dir_all(host.directory + "/wide/src")
+    manifest = host.directory + "/wide/Loom.toml"
+    main = host.directory + _WIDE_MAIN
+    fs.write(manifest, _WIDE_MANIFEST)
+    fs.write(main, "pub fn main(sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }")
+    _stage_build(ctx, host, stage)
+    _echo(ctx, host, _LARGE_PAYLOAD, _WIDE_LIMIT)
+    _wide_allocations(ctx, host, stage)
+    fs.write(main, data["mixed"])
+    _stage_build(ctx, host, stage, preview = True)
+    _invoke(ctx, host, _P3 + _limit(_WIDE_LIMIT), "main([0,255])", "42", bytes([1]))
+    fs.write(main, "linear effect Stdin { fn read_byte() -> i64; } pub fn main() -> i64 eff [Stdin] { Stdin::read_byte() }")
+    _stage_build(ctx, host, stage)
+    _invoke(ctx, host, _limit(_WIDE_LIMIT), _ENTRY, "1", bytes([1]))
+    fs.write(manifest, data["manifest"])
+    fs.write(main, data["filesystem"])
+    for preview, flags in [(False, []), (True, _P3)]:
+        _stage_build(ctx, host, stage, preview = preview)
+        path = host.directory + "/wide-λ.txt"
+        args = flags + _limit(_WIDE_LIMIT) + ["--dir", ".", "--env", "TEST_PATH=wide-λ.txt"]
+        _invoke(ctx, host, args, "main([0,255,42])", "3")
+        _require(not fs.exists(host.directory + "/wide-dir"), "Scratch directory left behind")
+        _require(fs.open(path).read() == bytes([0, 255, 42]), "Incorrect binary data")
+        fs.remove_file(path)
+    fs.write(manifest, _WIDE_MANIFEST)
+    fs.write(main, data["parked"])
+    _stage_build(ctx, host, stage, wide = False)
+    _invoke(ctx, host, _limit(_LOOP_LIMIT), _ENTRY, "1000001")
+    for source, call, expected in data["wide"]:
+        fs.write(main, source)
+        _stage_build(ctx, host, stage)
+        _invoke(ctx, host, [], call, expected)
+
+def build_front_cli(ctx, judge, stage):
+    host = _host(ctx, judge, "vesper-cli.wasm")
+    _stage_build(ctx, host, stage, package = "packages/vesper-cli")
+    return host.module

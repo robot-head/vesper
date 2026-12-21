@@ -1,0 +1,205 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::header::{MAX_ID, imported, inherited};
+
+const QUEUE_FULL: Str = "QueueFull";
+const END_BEFORE_START: Str = "EndBeforeStart";
+const CANCELLED: Str = "[Error(Cancelled)]";
+const POOL_FULL: Str = "PoolFull";
+const ID_EXHAUSTED: Str = "IdExhausted";
+const REDACTION: Str = "[REDACTED]";
+
+const CASE_COLUMNS: Str = "columns";
+const CASE_RETRY: Str = "retry";
+const CASE_CANCEL: Str = "cancel";
+const CASE_PREFIX: Str = "prefix";
+const CASE_ABANDONED: Str = "abandoned";
+const CASE_IDS: Str = "ids";
+const CASE_DRAIN: Str = "drain";
+const CASE_REDACTION: Str = "redaction";
+
+fn single(in data: Slice[u8], inout at: u64, id: u64) -> Option[bool] {
+    Option::Some(word(in data, inout at)? == 1 && word(in data, inout at)? == id)
+}
+
+fn columns(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let incoming = inherited(in data, inout at)?;
+    let parent = inherited(in data, inout at)?;
+    let child = inherited(in data, inout at)?;
+    if parent == child
+        || word(in data, inout at)? != 0
+        || word(in data, inout at)? != 2
+        || !imported(in data, inout at)?
+        || !imported(in data, inout at)?
+        || word(in data, inout at)? != parent
+        || word(in data, inout at)? != incoming
+    {
+        return Option::None;
+    }
+    let (lo, hi) = block(in data, inout at)?;
+    if hi -% lo != 2 {
+        return Option::None;
+    }
+    for flag in data[lo..hi] {
+        if flag != 1 {
+            return Option::None;
+        }
+    }
+    Option::Some(
+        word(in data, inout at)? == 1001
+            && word(in data, inout at)? == 1000
+            && word(in data, inout at)? == 19
+            && word(in data, inout at)? == 30
+            && exact(in data, inout at, in "[StorageAppend, Request]")?
+            && exact(in data, inout at, in "[Error(Storage), Ok]")?
+            && exact(in data, inout at, in "[Redacted(Redacted(())), ByteCount(100)]")?
+    )
+}
+
+fn retry(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let first = word(in data, inout at)?;
+    let second = word(in data, inout at)?;
+    if first >= second
+        || !exact(in data, inout at, in QUEUE_FULL)?
+        || word(in data, inout at)? != second
+        || word(in data, inout at)? != 1
+        || !single(in data, inout at, first)?
+        || !single(in data, inout at, second)?
+        || !exact(in data, inout at, in "[Error(Timeout)]")?
+        || word(in data, inout at)? != 1
+        || !exact(in data, inout at, in END_BEFORE_START)?
+        || !exact(in data, inout at, in QUEUE_FULL)?
+    {
+        return Option::None;
+    }
+    let third = word(in data, inout at)?;
+    Option::Some(
+        second < third
+            && exact(in data, inout at, in END_BEFORE_START)?
+            && exact(in data, inout at, in QUEUE_FULL)?
+            && word(in data, inout at)? == third
+            && word(in data, inout at)? == 1
+            && single(in data, inout at, third)?
+            && exact(in data, inout at, in CANCELLED)?
+            && word(in data, inout at)? == 1
+            && word(in data, inout at)? == 0
+            && word(in data, inout at)? == 1
+    )
+}
+
+fn cancel(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let low = word(in data, inout at)?;
+    let high = word(in data, inout at)?;
+    let id = word(in data, inout at)?;
+    let flags = word(in data, inout at)?;
+    if !exact(in data, inout at, in QUEUE_FULL)?
+        || word(in data, inout at)? != low
+        || word(in data, inout at)? != high
+        || word(in data, inout at)? != id
+        || word(in data, inout at)? != flags
+    {
+        return Option::None;
+    }
+    Option::Some(
+        word(in data, inout at)? == 1
+            && single(in data, inout at, 1)?
+            && exact(in data, inout at, in "[Ok]")?
+            && word(in data, inout at)? == 0
+            && single(in data, inout at, id)?
+            && exact(in data, inout at, in CANCELLED)?
+            && word(in data, inout at)? == 1
+            && word(in data, inout at)? == 1
+    )
+}
+
+fn repeats(in data: Slice[u8], inout at: u64, offset: u64, count: u64) -> Option[bool] {
+    let mut before = offset;
+    for i in 0..count {
+        let (a, b) = block(in data, inout before)?;
+        let (c, d) = block(in data, inout at)?;
+        if !data[a..b].eq(in data[c..d]) {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn prefix(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != 3 {
+        return Option::None;
+    }
+    let first = at;
+    for i in 0..2 {
+        let _ = block(in data, inout at)?;
+    }
+    let third = at;
+    let _ = block(in data, inout at)?;
+    Option::Some(
+        word(in data, inout at)? == 2
+            && repeats(in data, inout at, first, 1)?
+            && exact(in data, inout at, in "retry")?
+            && word(in data, inout at)? == 3
+            && repeats(in data, inout at, first, 3)?
+            && word(in data, inout at)? == 2
+            && repeats(in data, inout at, first, 2)?
+            && word(in data, inout at)? == 1
+            && repeats(in data, inout at, third, 1)?
+            && word(in data, inout at)? == 0
+            && word(in data, inout at)? == 1
+    )
+}
+
+pub fn spans(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == CASE_COLUMNS {
+        return columns(in data, inout at);
+    }
+    if name == CASE_RETRY {
+        return retry(in data, inout at);
+    }
+    if name == CASE_CANCEL {
+        return cancel(in data, inout at);
+    }
+    if name == CASE_PREFIX {
+        return prefix(in data, inout at);
+    }
+    if name == CASE_ABANDONED {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 1
+                && exact(in data, inout at, in POOL_FULL)?
+                && exact(in data, inout at, in POOL_FULL)?
+        );
+    }
+    if name == CASE_IDS {
+        return Option::Some(
+            single(in data, inout at, MAX_ID)?
+                && exact(in data, inout at, in ID_EXHAUSTED)?
+                && word(in data, inout at)? == 6
+                && word(in data, inout at)? == 0xfe
+                && single(in data, inout at, 6)?
+                && single(in data, inout at, 7)?
+                && exact(in data, inout at, in ID_EXHAUSTED)?
+                && word(in data, inout at)? == 0
+        );
+    }
+    if name == CASE_DRAIN {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 3
+                && single(in data, inout at, 1)?
+                && word(in data, inout at)? == 3
+                && word(in data, inout at)? == 2
+                && word(in data, inout at)? == 3
+                && word(in data, inout at)? == 4
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == 0
+        );
+    }
+    if name == CASE_REDACTION {
+        return Option::Some(
+            exact(in data, inout at, in REDACTION)?
+                && exact(in data, inout at, in REDACTION)?
+                && exact(in data, inout at, in "password A")?
+        );
+    }
+    Option::None
+}

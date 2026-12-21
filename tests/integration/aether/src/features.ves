@@ -1,0 +1,231 @@
+use @vesper-std/bytes::read_u16_le;
+use @vesper-test/host::wire::{block, exact, word};
+use self::block_device::{IO_ERROR, MAX_SECTORS, OK, QUEUE_COUNT, SECTOR_BYTES, UNSUPPORTED};
+use self::devices::MAX_PAIRS;
+use self::queue::{FRAME_BYTES, NET_HEADER, completed, frame, ready};
+use self::virtqueue::FORMATS;
+
+const DISK: Str = "block_discard_and_write_zeroes_segments";
+const PROTECTED: Str = "block_discard_needs_the_feature_and_a_writable_disk";
+const MULTI: Str = "block_multiqueue_serves_every_queue";
+const PAIRS: Str = "net_multiqueue_pairs_are_enabled_by_the_control_queue";
+const SINGLE: Str = "net_control_queue_without_multiqueue_sits_at_index_2";
+const MERGE: Str = "net_mergeable_receive_buffers_spread_a_frame_over_chains";
+const SECTOR_COUNT: u64 = 256;
+const DISK_BYTES: u64 = SECTOR_COUNT *% SECTOR_BYTES;
+const DISK_FILL: u8 = 0xee;
+const MAX_SEGMENTS: u64 = 16;
+const ALIGNMENT: u64 = 8;
+pub const READ_ONLY: u64 = 1 << 5;
+const MQ: u64 = 1 << 12;
+pub const WRITE_FEATURES: u64 = (1 << 13) | (1 << 14);
+const UNRECOGNIZED: u64 = 2;
+const BAD_REQUESTS: u64 = 10;
+const BAD_CONTROLS: u64 = 3;
+const SELECTED: u64 = 3;
+const STEERED: u64 = 80;
+const BUFFER: u64 = 600;
+pub const NUM_BUFFERS: u64 = 10;
+const MERGED: u64 = 1514;
+const CONTROL_OK: u64 = 0;
+const CONTROL_ERR: u64 = 1;
+
+fn response(in t: Slice[u8], inout pos: u64, status: u64) -> Option[bool] {
+    Option::Some(completed(in t, inout pos, 1)? && word(in t, inout pos)? == status)
+}
+
+fn contents(in disk: Slice[u8], discard: bool) -> Option[bool] {
+    if disk.len() != DISK_BYTES {
+        return Option::Some(false);
+    }
+    for at in 0..DISK_BYTES {
+        let sector = at / SECTOR_BYTES;
+        let zero = sector == 3
+            || sector == 4
+            || sector == 10
+            || (discard && sector >= 16 && sector < 24);
+        let expected: u8 = if zero { 0 } else { DISK_FILL };
+        if disk.try_get(at)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn disk(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let limit = wrapping_u64(MAX_SECTORS);
+    for _format in 0..FORMATS {
+        if !ready(in t, inout pos)? {
+            return Option::Some(false);
+        }
+        for value in [limit, MAX_SEGMENTS, ALIGNMENT, limit, MAX_SEGMENTS] {
+            if word(in t, inout pos)? != value {
+                return Option::Some(false);
+            }
+        }
+        if !response(in t, inout pos, OK)? {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout pos)?;
+        if !contents(in t[a..b], false)? || !response(in t, inout pos, OK)? {
+            return Option::Some(false);
+        }
+        let (before, end) = block(in t, inout pos)?;
+        if !contents(in t[before..end], true)? {
+            return Option::Some(false);
+        }
+        for i in 0..BAD_REQUESTS {
+            let status = if i < UNRECOGNIZED {
+                UNSUPPORTED
+            } else {
+                IO_ERROR
+            };
+            if !response(in t, inout pos, status)? {
+                return Option::Some(false);
+            }
+            let (c, d) = block(in t, inout pos)?;
+            if !t[c..d].eq(in t[before..end]) {
+                return Option::Some(false);
+            }
+        }
+        if !response(in t, inout pos, IO_ERROR)?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 1
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn multi(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let queues = wrapping_u64(QUEUE_COUNT);
+    if !exact(in t, inout pos, in "QueueCount")?
+        || (word(in t, inout pos)? & MQ) == 0
+        || word(in t, inout pos)? != queues
+        || !ready(in t, inout pos)?
+    {
+        return Option::Some(false);
+    }
+    for _queue in 0..queues {
+        if !response(in t, inout pos, OK)? {
+            return Option::Some(false);
+        }
+    }
+    for _queue in 0..queues {
+        if word(in t, inout pos)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout pos)? == 0)
+}
+
+fn pairs(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _format in 0..FORMATS {
+        if word(in t, inout pos)? != MAX_PAIRS
+            || !ready(in t, inout pos)?
+            || !exact(in t, inout pos, in "Some(8)")?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 0
+            || word(in t, inout pos)? != 1
+            || !response(in t, inout pos, CONTROL_OK)?
+            || word(in t, inout pos)? != SELECTED
+        {
+            return Option::Some(false);
+        }
+        for _bad in 0..BAD_CONTROLS {
+            if !response(in t, inout pos, CONTROL_ERR)? {
+                return Option::Some(false);
+            }
+        }
+        for value in [SELECTED, 1u64, 1u64, 0u64, 0u64] {
+            if word(in t, inout pos)? != value {
+                return Option::Some(false);
+            }
+        }
+        if !completed(in t, inout pos, NET_HEADER +% STEERED)?
+            || !frame(in t, inout pos, STEERED, 0x33)?
+            || word(in t, inout pos)? != 0
+            || !completed(in t, inout pos, 0)?
+            || !frame(in t, inout pos, FRAME_BYTES, 0x44)?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 1
+            || !response(in t, inout pos, CONTROL_OK)?
+        {
+            return Option::Some(false);
+        }
+        for value in [0u64, 0u64, 2u64, 2u64, BAD_CONTROLS] {
+            if word(in t, inout pos)? != value {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn merged(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _format in 0..FORMATS {
+        if !ready(in t, inout pos)?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 0
+            || word(in t, inout pos)? != 1
+            || !completed(in t, inout pos, BUFFER)?
+            || !completed(in t, inout pos, BUFFER)?
+            || !completed(in t, inout pos, NET_HEADER +% MERGED -% BUFFER -% BUFFER)?
+        {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout pos)?;
+        let (c, d) = block(in t, inout pos)?;
+        if b -% a != NET_HEADER || read_u16_le(in t[a..b], NUM_BUFFERS)? != 3 || d -% c != MERGED {
+            return Option::Some(false);
+        }
+        for i in 0..MERGED {
+            if t.try_get(c +% i)? != wrapping_u8(i) {
+                return Option::Some(false);
+            }
+        }
+        if word(in t, inout pos)? != 1
+            || !completed(in t, inout pos, NET_HEADER +% FRAME_BYTES)?
+            || word(in t, inout pos)? != 1
+            || word(in t, inout pos)? != 1
+            || !exact(in t, inout pos, in "Err(DeviceNeedsReset)")?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn features(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == DISK {
+        return disk(in t, inout pos);
+    }
+    if name == PROTECTED {
+        if !response(in t, inout pos, UNSUPPORTED)?
+            || word(in t, inout pos)? != wrapping_u64(DISK_FILL)
+        {
+            return Option::Some(false);
+        }
+        let flags = word(in t, inout pos)?;
+        return Option::Some((flags & WRITE_FEATURES) == 0 && (flags & READ_ONLY) != 0);
+    }
+    if name == MULTI {
+        return multi(in t, inout pos);
+    }
+    if name == PAIRS {
+        return pairs(in t, inout pos);
+    }
+    if name == SINGLE {
+        return Option::Some(
+            ready(in t, inout pos)?
+                && exact(in t, inout pos, in "Some(2)")?
+                && response(in t, inout pos, CONTROL_ERR)?
+                && word(in t, inout pos)? == 1
+        );
+    }
+    if name == MERGE {
+        return merged(in t, inout pos);
+    }
+    Option::None
+}

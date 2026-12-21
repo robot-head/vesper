@@ -1,0 +1,341 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::wire::{block, exact, word};
+use self::kvm::{SKIP, pvh_bytes, refused};
+use self::wire::{PAGE, matches};
+
+const CALLER: Str = "caller_pvh_boot_matches_portable_ram_and_rejects_before_open";
+const REFUSED: Str = "pvh_fault_refusals";
+const DENIED: Str = "pvh_demand_denied";
+const RUN: Str = "pvh_demand_run";
+const SHARED: Str = "pvh_shared";
+const RESTORE: Str = "pvh_restore";
+const PREFETCH: Str = "pvh_prefetch";
+const HUGE: Str = "pvh_huge";
+const PUBLIC: Str = "pvh_public_reference";
+const CLI: Str = "pvh_cli_reference";
+const GUEST: Str = "vesper_pvh_matches_guest_memory";
+const ABSENT: Str = "denied";
+const LIVE: Str = "live";
+const ENTRY: Str = "entry";
+const REPORT: Str = "report";
+const RESTORE_UNAVAILABLE: Str = "RestoreUnavailable";
+const GUEST_UNAVAILABLE: Str = "Guest(Unavailable(";
+const LOAD_FAILED: Str = "LoadFailed";
+const ERR: Str = "Err(";
+const OK: Str = "Ok(";
+const NO_PREFIX: Str = "";
+pub const MIB: u64 = 1 << 20;
+const SMALL: u64 = MIB * 2;
+const LARGE: u64 = MIB * 4;
+const SENTINEL: u8 = 0xa5;
+const BACKINGS: u64 = 3;
+const INVALID_BOOT: u64 = 9;
+const WRONG_IMAGES: u64 = 4;
+const INVALID_LOAD: u64 = 11;
+const BAD_DISK: u64 = 7;
+const IMAGE_BYTES: u64 = 1536;
+const IMAGE_VALUE: u8 = 0x5a;
+const PAIR: u64 = 2;
+
+fn filled(in data: Slice[u8], size: u64, value: u8) -> Option[bool] {
+    if data.len() != size {
+        return Option::Some(false);
+    }
+    for i in 0..size {
+        if data.try_get(i)? != value {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn refusals(in t: Slice[u8], inout pos: u64, count: u64, size: u64) -> Option[bool] {
+    for _bad in 0..count {
+        if !exact(in t, inout pos, in LOAD_FAILED)? {
+            return Option::Some(false);
+        }
+    }
+    let (a, b) = block(in t, inout pos)?;
+    filled(in t[a..b], size, SENTINEL)
+}
+
+fn guest(in t: Slice[u8], inout pos: u64, size: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    Option::Some(pvh_bytes(in t[a..b])? && word(in t, inout pos)? == size)
+}
+
+fn caller(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let required = word(in t, inout pos)?;
+    let entry = word(in t, inout pos)?;
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != SMALL || required > 1 {
+        return Option::Some(false);
+    }
+    for i in 0..BACKINGS {
+        let (x, y) = block(in t, inout pos)?;
+        if t[x..y].eq(in ENTRY.as_bytes()) {
+            if word(in t, inout pos)? != entry {
+                return Option::Some(false);
+            }
+            let (u, v) = block(in t, inout pos)?;
+            if !t[u..v].eq(in t[a..b]) {
+                return Option::Some(false);
+            }
+        } else {
+            let (u, v) = block(in t, inout pos)?;
+            if i != BACKINGS -% 1
+                || required != 0
+                || !t[x..y].eq(in RESTORE_UNAVAILABLE.as_bytes())
+                || !filled(in t[u..v], SMALL, SENTINEL)?
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    if !refusals(in t, inout pos, INVALID_BOOT, SMALL)? {
+        return Option::Some(false);
+    }
+    let (x, y) = block(in t, inout pos)?;
+    if t[x..y].eq(in LIVE.as_bytes()) {
+        return guest(in t, inout pos, SMALL);
+    }
+    Option::Some(
+        t[x..y].eq(in ABSENT.as_bytes())
+            && word(in t, inout pos)? == 0
+            && matches(in t, inout pos, in GUEST_UNAVAILABLE)?
+    )
+}
+
+fn cold_order(in t: Slice[u8], inout pos: u64, pages: u64) -> Option[bool] {
+    if word(in t, inout pos)? != pages {
+        return Option::Some(false);
+    }
+    let count = word(in t, inout pos)?;
+    if count > pages {
+        return Option::Some(false);
+    }
+    let start = pos;
+    for _hot in 0..count {
+        if word(in t, inout pos)? >= pages {
+            return Option::Some(false);
+        }
+    }
+    let saved = pos;
+    let (a, b) = block(in t, inout pos)?;
+    if !t[a..b].eq(in REPORT.as_bytes()) {
+        pos = saved;
+        return Option::Some(!t[a..b].eq(in LIVE.as_bytes()));
+    }
+    if word(in t, inout pos)? != count {
+        return Option::Some(false);
+    }
+    let faults = word(in t, inout pos)?;
+    if word(in t, inout pos)? != faults || (count == 0 && faults == 0) {
+        return Option::Some(false);
+    }
+    for _fault in 0..faults {
+        let page = word(in t, inout pos)?;
+        if page >= pages {
+            return Option::Some(false);
+        }
+        let mut hot = start;
+        for _index in 0..count {
+            if page == word(in t, inout hot)? {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn demand(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let uffd = word(in t, inout pos)?;
+    let required = word(in t, inout pos)?;
+    let size = word(in t, inout pos)?;
+    if uffd > 1 || required > 1 || (size != SMALL && size != LARGE) {
+        return Option::Some(false);
+    }
+    if name == DENIED {
+        return Option::Some(
+            uffd == 0 && required == 0 && exact(in t, inout pos, in RESTORE_UNAVAILABLE)?
+        );
+    }
+    let entry = word(in t, inout pos)?;
+    if word(in t, inout pos)? != entry {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    if b -% a != size || !t[a..b].eq(in t[x..y]) {
+        return Option::Some(false);
+    }
+    let hotset = word(in t, inout pos)?;
+    if hotset == 1 {
+        if !cold_order(in t, inout pos, size / PAGE)? {
+            return Option::Some(false);
+        }
+    } else if hotset != 0 {
+        return Option::Some(false);
+    }
+    let (u, v) = block(in t, inout pos)?;
+    if t[u..v].eq(in LIVE.as_bytes()) {
+        return guest(in t, inout pos, size);
+    }
+    Option::Some(
+        required == 0
+            && (t[u..v].eq(in RESTORE_UNAVAILABLE.as_bytes())
+                || starts_with(in t[u..v], in GUEST_UNAVAILABLE.as_bytes()))
+    )
+}
+
+fn loaders(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let required = word(in t, inout pos)?;
+    let status = word(in t, inout pos)?;
+    let (a, b) = block(in t, inout pos)?;
+    let other = word(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    if status == 0 && other == SKIP && name != SHARED {
+        return Option::Some(required == 0 && x == y);
+    }
+    Option::Some(
+        required <= 1
+            && status == other
+            && t[a..b].eq(in t[x..y])
+            && (name != PREFETCH || (status == 0 && b -% a == LARGE))
+            && (name != HUGE || (status == 0 && b -% a == SMALL))
+    )
+}
+
+fn reference(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let size = word(in t, inout pos)?;
+    if size == 0 || size > LARGE || size % MIB != 0 {
+        return Option::Some(false);
+    }
+    if name == PUBLIC {
+        if !matches(in t, inout pos, in NO_PREFIX)? {
+            return Option::Some(false);
+        }
+        let base = word(in t, inout pos)?;
+        let (a, b) = block(in t, inout pos)?;
+        if word(in t, inout pos)? != base {
+            return Option::Some(false);
+        }
+        let (x, y) = block(in t, inout pos)?;
+        return Option::Some(b -% a == size && t[a..b].eq(in t[x..y]));
+    }
+    let (a, b) = block(in t, inout pos)?;
+    if starts_with(in t[a..b], in ERR.as_bytes()) {
+        return refused(in t, inout pos);
+    }
+    if !starts_with(in t[a..b], in OK.as_bytes()) || word(in t, inout pos)? != 0 {
+        return Option::Some(false);
+    }
+    let (x, y) = block(in t, inout pos)?;
+    let (u, v) = block(in t, inout pos)?;
+    Option::Some(y -% x == size && t[x..y].eq(in t[u..v]))
+}
+
+fn live(
+    in t: Slice[u8],
+    inout pos: u64,
+    required: u64,
+    first: u8,
+    second: u8,
+    irq: bool,
+) -> Option[bool] {
+    let status = word(in t, inout pos)?;
+    let (a, b) = block(in t, inout pos)?;
+    if status == SKIP {
+        return Option::Some(required == 0 && a == b);
+    }
+    let count = if irq { PAIR +% 1 } else { PAIR };
+    Option::Some(
+        status == 0
+            && b -% a == count
+            && t.try_get(a)? == first
+            && t.try_get(a +% 1)? == second
+            && (!irq || t.try_get(a +% PAIR)? == 0)
+    )
+}
+
+fn cli(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let kvm = word(in t, inout pos)?;
+    let uffd = word(in t, inout pos)?;
+    let demand = word(in t, inout pos)?;
+    if kvm > 1 || uffd > 1 || demand > 1 || word(in t, inout pos)? != 0 {
+        return Option::Some(false);
+    }
+    for _bad in 0..INVALID_LOAD {
+        if !refused(in t, inout pos)? {
+            return Option::Some(false);
+        }
+    }
+    for _mode in ["anonymous", "sealed", "minor", "copy"] {
+        if !live(in t, inout pos, kvm, 0x78, 1, false)? {
+            return Option::Some(false);
+        }
+    }
+    for _mode in ["replay_minor", "replay_copy"] {
+        let status = word(in t, inout pos)?;
+        if (status != 0 && (status != SKIP || uffd != 0))
+            || !exact(in t, inout pos, in NO_PREFIX)?
+            || word(in t, inout pos)? != 1
+        {
+            return Option::Some(false);
+        }
+    }
+    for _mode in ["demand_minor", "demand_copy"] {
+        if word(in t, inout pos)? != 1 || !live(in t, inout pos, demand, 0x78, 1, false)? {
+            return Option::Some(false);
+        }
+    }
+    // Guest output for console, IRQ, network, socket and the block device.
+    if !live(in t, inout pos, kvm, 0x21, 1, false)?
+        || !live(in t, inout pos, kvm, 0x21, 1, true)?
+        || !live(in t, inout pos, kvm, 0x21, 1, true)?
+        || !live(in t, inout pos, kvm, 1, 2, false)?
+        || !live(in t, inout pos, kvm, 19, 3, false)?
+        || !refused(in t, inout pos)?
+        || !live(in t, inout pos, kvm, 2, 3, false)?
+    {
+        return Option::Some(false);
+    }
+    for _bad in 0..BAD_DISK {
+        if !refused(in t, inout pos)? {
+            return Option::Some(false);
+        }
+    }
+    if !live(in t, inout pos, kvm, 8, 0x60, false)?
+        || !live(in t, inout pos, kvm, 2, 0x60, false)?
+        || !live(in t, inout pos, kvm, 1, 0x40, false)?
+    {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    filled(in t[a..b], IMAGE_BYTES, IMAGE_VALUE)
+}
+
+pub fn pvh(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == CALLER {
+        return caller(in t, inout pos);
+    }
+    if name == REFUSED {
+        let size = word(in t, inout pos)?;
+        return Option::Some(
+            (size == SMALL || size == LARGE) && refusals(in t, inout pos, WRONG_IMAGES, size)?
+        );
+    }
+    if name == DENIED || name == RUN {
+        return demand(in name, in t, inout pos);
+    }
+    if name == SHARED || name == RESTORE || name == PREFETCH || name == HUGE {
+        return loaders(in name, in t, inout pos);
+    }
+    if name == PUBLIC || name == CLI {
+        return reference(in name, in t, inout pos);
+    }
+    if name == GUEST {
+        return cli(in t, inout pos);
+    }
+    Option::None
+}

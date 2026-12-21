@@ -2,7 +2,7 @@
 //! build only: `f32` scalars, slices, sequences and mirror fields; `in`
 //! handles lent as the caller's own words; and handles
 //! that own a `ChunkSeq` of other handles (`Fabric`) or boxed trait
-//! objects (`Graph`), which Rust drops whole. `tests/widen.rs` pins each
+//! objects (`Graph`), which Rust drops whole. `tests/host/widen.rs` pins each
 //! form end to end, with the library's live allocation count.
 
 // Generated and committed, but kept outside src/ (see the porting recipe).

@@ -1,5 +1,5 @@
-use @vesper/wasm-backend::{ wasm_backend_compile_bytes };
-use @vesper-std/fs::{ IoError, read };
+use @vesper-std/fs::{IoError, read};
+use @vesper/wasm-backend::wasm_backend_compile_bytes;
 
 // Bytes in one response word, and bits in one byte.
 const WORD_BYTES: u64 = 8;
@@ -10,40 +10,41 @@ const DIFFERS: u64 = 1;
 // Added to the kind of an I/O error to tell it from the two answers above.
 const IO_FAILED: u64 = 1000;
 
-fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
+// Compare the little-endian encoding in place, without allocating a
+// second copy of the compiler response.
+fn same_response(in words: Slice[u64], in recorded: Slice[u8]) -> bool {
+    if recorded.len() % WORD_BYTES != 0 || recorded.len() / WORD_BYTES != words.len() {
         return false;
     }
-    for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
+    let mut at: u64 = 0;
+    for i in 0..words.len() {
+        let mut remaining = words.try_get(i).unwrap_or(0);
+        for byte in 0..WORD_BYTES {
+            if recorded.try_get(at) != Option::Some(wrapping_u8(remaining)) {
+                return false;
+            }
+            remaining = remaining >> BYTE_BITS;
+            at = at +% 1;
         }
     }
     true
 }
 
-fn compile_file() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+fn compile_file() -> u64 eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     let input = read("/src/compiler-input.bin");
     let words = wasm_backend_compile_bytes(in input.as_slice());
-    let mut output = ChunkSeq::new[u8]();
-    for i in 0..words.len() {
-        match words.try_get(i) {
-            Option::Some(w) => {
-                let mut remaining = w;
-                for byte in 0..WORD_BYTES {
-                    output.push(wrapping_u8(remaining));
-                    remaining = remaining >> BYTE_BITS;
-                }
-            },
-            Option::None => {},
-        }
-    }
     let recorded = read("/src/compiler-response.bin");
-    if same_bytes(in output.as_slice(), in recorded.as_slice()) { MATCHES } else { DIFFERS }
+    if same_response(in words.as_slice(), in recorded.as_slice()) {
+        MATCHES
+    } else {
+        DIFFERS
+    }
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs]] {
-    handle Fail[IoError] in { compile_file() } with {
+pub fn main() -> u64 eff [Alloc, Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        compile_file()
+    } with {
         return value => value,
         raise(e, k) => wrapping_add(IO_FAILED, widen_u64(e.kind)),
     }

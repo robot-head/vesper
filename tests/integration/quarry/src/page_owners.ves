@@ -1,0 +1,273 @@
+// Pins are deliberately retained across refused releases. Compare raw
+// images, including checksum, dirty metadata and every byte of slack.
+use @vesper-std/bytes::push_u64_le;
+use @vesper-test/observations::{observe, report};
+use self::ops::QUARRY;
+use self::page_images::populated;
+use self::page_wire::{DECODE, command, compare, sign};
+
+pub const PINS: Str = "pins";
+pub const CONFLICTS: Str = "shared_exclusive_conflicts_capacity_and_pinned_eviction";
+const DIRTY: Str = "dirty_commit_advances_lsn_and_abort_restores_previous_dirty_image";
+const WRONG: Str = "wrong_pool_failures_return_unchanged_live_owners";
+const ABORT: Str = "failed_staged_operations_preserve_data_and_abort_remains_available";
+const LOG: Str = "page_lsn_wire_bytes_are_little_endian_and_maximum_lsn_fails_future_advancement";
+const COMMITTED: Str = "committed record";
+const EDITED: Str = "staged owner survives";
+const CHANGED: Str = "Ok(())";
+const INITIAL: Str = "page 0 1 7";
+const PREPARE: Str = "prepare 0 0 committed record";
+const INSTALL: Str = "install 0 0";
+const SHARED: Str = "fixs 0 1";
+const EXCLUSIVE: Str = "fixx 0 1";
+const READER: Str = "reader 0 0";
+const WRITER: Str = "writer 0";
+const CLEAN: Str = "unpins 0";
+const DISCARD: Str = "unpina 0";
+const SAVE: Str = "saved 0";
+const EVICT: Str = "evict 0 1 0";
+const NO_DIRTY: Str = "ok dirty=0";
+const CLEAN_IMAGE: Str = "None";
+const FIRST_DIRTY: Str = "Some(10)";
+const COUNT: Str = "count 0";
+const INFO: Str = "info 0 1";
+const COMMIT: Str = "unpind 0 10";
+const INVALID: Str = "err pool InvalidLsn";
+const CONFLICT: Str = "err pool Conflict";
+const LIMIT: Str = "err pool Limit";
+const OWNER: Str = "err pool WrongPool";
+const SINGLE_FRAME: Str = "pool 0 1 4";
+const ONE_PIN: Str = "pool 0 1 1";
+const EMPTY: Str = "ok capacity=1 resident=1 pins=0";
+const HELD: Str = "ok capacity=1 resident=1 pins=1";
+const NEWLINE: u8 = 10;
+const DIRTY_PAGE: Str = "ok id=1 generation=1 shared=0 exclusive=0 lsn=20 has_dirty=1 dirty=10";
+const MAX_LSN: u64 = 18446744073709551615;
+const WORD_BYTES: u64 = 8;
+const SIBLING: u32 = 7;
+
+struct Trace {
+    commands: String,
+    answer: ChunkSeq[u8],
+}
+
+fn query(inout trace.{commands}: Trace, in command: Str) {
+    trace.commands.push_str(in command);
+    trace.commands.push_str(in "\n");
+}
+
+fn step(inout trace: Trace, in command: Str, in answer: Str) {
+    query(inout trace, in command);
+    trace.answer.extend(in answer.as_bytes());
+    trace.answer.push(NEWLINE);
+}
+
+fn ok(inout trace: Trace, in command: Str) {
+    step(inout trace, in command, in "ok");
+}
+
+fn expected(id: u64, lsn: u64, in record: Str, in more: Str) -> ChunkSeq[u8] {
+    let mut page = populated(id, SIBLING, in record.as_bytes(), in more.as_bytes());
+    let mut word = ChunkSeq::new[u8]();
+    push_u64_le(inout word, lsn);
+    for i in 0..WORD_BYTES {
+        let _ = page.try_set(i, word.try_get(i).unwrap_or(0));
+    }
+    sign(inout page);
+    page
+}
+
+fn view(inout trace: Trace, in op: Str, in page: ChunkSeq[u8]) {
+    query(inout trace, in op);
+    trace.answer.extend(in page.as_slice());
+}
+
+fn result(in label: Str, in trace: Trace) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let response = match observe(in QUARRY, in PINS, in trace.commands.as_bytes()) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    report(in label, response.as_slice().eq(in trace.answer.as_slice()))
+}
+
+fn setup(in settings: Str, in page: Str) -> Trace {
+    let mut trace = Trace { commands: String::new(), answer: ChunkSeq::new[u8]() };
+    ok(inout trace, in settings);
+    ok(inout trace, in page);
+    step(inout trace, in PREPARE, in "Ok(0)");
+    step(inout trace, in INSTALL, in CHANGED);
+    trace
+}
+
+pub fn conflicts() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut trace = setup(in "pool 0 1 2", in INITIAL);
+    let original = expected(1, 0, in COMMITTED, in "");
+    let other = expected(2, 0, in COMMITTED, in "");
+    step(inout trace, in INSTALL, in "Err(DuplicatePage)");
+    ok(inout trace, in "page 1 2 7");
+    step(inout trace, in "prepare 1 0 committed record", in "Ok(0)");
+    step(inout trace, in "install 0 1", in "Err(Full)");
+    step(inout trace, in "saved 1", in CLEAN_IMAGE);
+    trace.answer.extend(in other.as_slice());
+    ok(inout trace, in SHARED);
+    ok(inout trace, in SHARED);
+    step(inout trace, in COUNT, in "ok capacity=1 resident=1 pins=2");
+    step(inout trace, in SHARED, in LIMIT);
+    step(inout trace, in EXCLUSIVE, in CONFLICT);
+    step(inout trace, in EVICT, in "err pool Pinned");
+    view(inout trace, in READER, in original);
+    ok(inout trace, in CLEAN);
+    ok(inout trace, in CLEAN);
+    step(inout trace, in COUNT, in EMPTY);
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in SHARED, in CONFLICT);
+    step(inout trace, in EXCLUSIVE, in CONFLICT);
+    step(inout trace, in "edit 0 0 temporary", in CHANGED);
+    ok(inout trace, in DISCARD);
+    ok(inout trace, in SHARED);
+    view(inout trace, in READER, in original);
+    ok(inout trace, in CLEAN);
+    step(inout trace, in EVICT, in NO_DIRTY);
+    step(inout trace, in SAVE, in CLEAN_IMAGE);
+    trace.answer.extend(in original.as_slice());
+    step(inout trace, in COUNT, in "ok capacity=1 resident=0 pins=0");
+    step(inout trace, in "install 0 1", in CHANGED);
+    step(
+        inout trace,
+        in "info 0 2",
+        in "ok id=2 generation=2 shared=0 exclusive=0 lsn=0 has_dirty=0 dirty=0",
+    );
+    step(inout trace, in SHARED, in "err pool UnknownPage");
+    result(in CONFLICTS, in trace)
+}
+
+fn dirty() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut trace = setup(in SINGLE_FRAME, in INITIAL);
+    let first = expected(1, 0, in "first commit", in "");
+    let committed = expected(1, 20, in "second commit", in "");
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in "edit 0 0 first commit", in CHANGED);
+    step(inout trace, in "unpind 0 0", in INVALID);
+    step(inout trace, in COUNT, in HELD);
+    view(inout trace, in WRITER, in first);
+    ok(inout trace, in COMMIT);
+    step(
+        inout trace,
+        in INFO,
+        in "ok id=1 generation=1 shared=0 exclusive=0 lsn=10 has_dirty=1 dirty=10",
+    );
+    step(inout trace, in COUNT, in EMPTY);
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in "edit 0 0 second commit", in CHANGED);
+    step(inout trace, in COMMIT, in INVALID);
+    step(inout trace, in "unpind 0 9", in INVALID);
+    ok(inout trace, in "unpind 0 20");
+    step(inout trace, in INFO, in DIRTY_PAGE);
+    ok(inout trace, in SHARED);
+    view(inout trace, in READER, in committed);
+    ok(inout trace, in CLEAN);
+    step(inout trace, in INFO, in DIRTY_PAGE);
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in "append 0 0 aborted extra slot", in "Ok(1)");
+    step(inout trace, in "edit 0 0 aborted edit", in CHANGED);
+    ok(inout trace, in DISCARD);
+    ok(inout trace, in SHARED);
+    view(inout trace, in READER, in committed);
+    ok(inout trace, in CLEAN);
+    step(inout trace, in INFO, in DIRTY_PAGE);
+    step(inout trace, in EVICT, in "ok dirty=10");
+    step(inout trace, in SAVE, in FIRST_DIRTY);
+    trace.answer.extend(in committed.as_slice());
+    step(inout trace, in INSTALL, in CHANGED);
+    step(
+        inout trace,
+        in INFO,
+        in "ok id=1 generation=2 shared=0 exclusive=0 lsn=20 has_dirty=1 dirty=10",
+    );
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in "unpind 0 21", in "err pool Unmodified");
+    ok(inout trace, in DISCARD);
+    let mut packet = ChunkSeq::new[u8]();
+    command(inout packet, in DECODE, in committed.as_slice());
+    result(in DIRTY, in trace) && compare(in DIRTY, in packet, in "ok\n".as_bytes())
+}
+
+fn wrong_pool() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut trace = setup(in SINGLE_FRAME, in INITIAL);
+    let original = expected(1, 0, in COMMITTED, in "");
+    let staged = expected(1, 0, in EDITED, in "");
+    let committed = expected(1, 10, in EDITED, in "");
+    ok(inout trace, in "pool 1 1 4");
+    step(inout trace, in "install 1 0", in CHANGED);
+    ok(inout trace, in SHARED);
+    step(inout trace, in "reader 1 0", in "WrongPool");
+    step(inout trace, in "unpins 1", in OWNER);
+    step(inout trace, in COUNT, in HELD);
+    step(inout trace, in "count 1", in EMPTY);
+    ok(inout trace, in CLEAN);
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in "edit 0 0 staged owner survives", in CHANGED);
+    step(inout trace, in "edit 1 0 wrong pool must not edit", in "Err(WrongPool)");
+    step(inout trace, in "unpind 1 10", in OWNER);
+    view(inout trace, in WRITER, in staged);
+    step(inout trace, in "unpina 1", in OWNER);
+    ok(inout trace, in COMMIT);
+    step(inout trace, in "evict 1 1 1", in NO_DIRTY);
+    step(inout trace, in "saved 1", in CLEAN_IMAGE);
+    trace.answer.extend(in original.as_slice());
+    step(inout trace, in EVICT, in "ok dirty=10");
+    step(inout trace, in SAVE, in FIRST_DIRTY);
+    trace.answer.extend(in committed.as_slice());
+    result(in WRONG, in trace)
+}
+
+fn failed_stage() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut trace = setup(in ONE_PIN, in INITIAL);
+    let original = expected(1, 0, in COMMITTED, in "");
+    let staged = expected(1, 0, in COMMITTED, in "live stage");
+    ok(inout trace, in EXCLUSIVE);
+    step(inout trace, in "append 0 0 live stage", in "Ok(1)");
+    view(inout trace, in WRITER, in staged);
+    step(inout trace, in "edit 0 10 bad index", in "Err(Page(SlotOutOfBounds))");
+    view(inout trace, in WRITER, in staged);
+    step(inout trace, in "repeat 0 16348 1", in "Err(Page(Full))");
+    view(inout trace, in WRITER, in staged);
+    step(inout trace, in SHARED, in CONFLICT);
+    ok(inout trace, in DISCARD);
+    step(inout trace, in EVICT, in NO_DIRTY);
+    step(inout trace, in SAVE, in CLEAN_IMAGE);
+    trace.answer.extend(in original.as_slice());
+    step(inout trace, in "pool 0 0 1", in LIMIT);
+    step(inout trace, in "pool 0 257 1", in LIMIT);
+    step(inout trace, in "pool 0 1 0", in LIMIT);
+    step(inout trace, in "pool 0 1 4097", in LIMIT);
+    result(in ABORT, in trace)
+}
+
+fn log_wire() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut trace = setup(in ONE_PIN, in "page 0 5 7");
+    let first = expected(5, 0x0807060504030201, in "one", in "");
+    let maximum = expected(5, MAX_LSN, in "maximum", in "");
+    ok(inout trace, in "fixx 0 5");
+    step(inout trace, in "edit 0 0 one", in CHANGED);
+    ok(inout trace, in "unpind 0 578437695752307201");
+    ok(inout trace, in "fixs 0 5");
+    view(inout trace, in READER, in first);
+    ok(inout trace, in CLEAN);
+    ok(inout trace, in "fixx 0 5");
+    step(inout trace, in "edit 0 0 maximum", in CHANGED);
+    ok(inout trace, in "unpind 0 18446744073709551615");
+    ok(inout trace, in "fixx 0 5");
+    step(inout trace, in "edit 0 0 cannot commit", in CHANGED);
+    step(inout trace, in "unpind 0 18446744073709551615", in INVALID);
+    ok(inout trace, in DISCARD);
+    step(inout trace, in "evict 0 5 0", in "ok dirty=578437695752307201");
+    step(inout trace, in SAVE, in "Some(578437695752307201)");
+    trace.answer.extend(in maximum.as_slice());
+    result(in LOG, in trace)
+}
+
+pub fn ownership() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    conflicts() && dirty() && wrong_pool() && failed_stage() && log_wire()
+}

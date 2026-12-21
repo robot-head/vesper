@@ -50,9 +50,12 @@ use self::host::{
     HostSession,
     dh_close,
     dh_front_begin,
+    dh_has_inline_export,
     dh_has_vsys,
     dh_package_needs_stream_checker,
+    dh_retry_library_check,
     dh_retry_package_check,
+    dh_run_object_refusal,
     dh_set_vsys,
     dh_text,
     host_session_new,
@@ -127,6 +130,8 @@ pub fn panicked() -> i64 { 101 }
 // parse with any left is the driver's bug.
 const UNREPORTED_SYNTAX: Str = "driver: the session's parse has syntax errors the driver did not report";
 
+const SEMANTIC_ERRORS: Str = "semantic error(s)";
+
 pub fn step_vsys_run() -> u32 { 8 }
 
 pub fn step_lib_build() -> u32 { 10 }
@@ -154,7 +159,7 @@ pub fn step_wasm_input() -> u32 { 60 }
 pub fn step_ebpf_input() -> u32 { 61 }
 
 // Expose only the verified, offset-preserving executable to lint.
-pub fn lint_verified_source(in bytes: Slice[u8]) -> Option[String] {
+pub fn lint_verified_source(in bytes: Slice[u8]) -> Option[String] eff [Alloc] {
     match prepare(in bytes, DEFAULT_SEARCH_BUDGET) {
         Preparation::CheckedExecutable(text) if text.as_bytes().len() == bytes.len() =>
             Option::Some(text),
@@ -192,7 +197,7 @@ pub fn stderr_stream() -> u32 { 2 }
 
 // The arguments after the program name, or `None` when one is not UTF-8
 // (the command is then handed back).
-pub fn read_args() -> Option[Args] eff [Ffi[StdEnv]] {
+pub fn read_args() -> Option[Args] eff [Alloc, Ffi[StdEnv]] {
     let mut a = args_new();
     let n = arg_count();
     for i in 1..n {
@@ -237,14 +242,14 @@ pub fn load_input(
     in o: Options,
     inout source: ChunkSeq[u8],
     inout package: bool,
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     let mut proofs = ChunkSeq::new[u8]();
     load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
 }
 
 // Only check and run can use the source-level checker for ungraded
 // quotients and handler grades outside the native verifier's fragment.
-fn source_contracts_checked(in bytes: Slice[u8]) -> bool {
+fn source_contracts_checked(in bytes: Slice[u8]) -> bool eff [Alloc] {
     if @vesper/verify-source::boolean_contract::requires_source_proof(in bytes) {
         return false;
     }
@@ -289,7 +294,7 @@ fn load_with_proofs(
     inout source: ChunkSeq[u8],
     inout package: bool,
     inout proofs: ChunkSeq[u8],
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     let input = value(in o, slot_input());
     package = is_package(in input.as_slice());
     let r = if package {
@@ -387,7 +392,7 @@ pub fn load_package(
     json: bool,
     include_tests: bool,
     inout failure: ChunkSeq[u8],
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     let graph = read_graph(
         inout s,
         in input,
@@ -403,7 +408,7 @@ pub fn load_package(
 // package. Keep the original path in the graph and return the diagnostic
 // count directly so the launcher can add its own failure summary.
 pub fn load_script_package(inout s: HostSession, in o: Options, in path: Slice[u8]) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let input = value(in o, slot_input());
     let mut failure = ChunkSeq::new[u8]();
     package_checks(in o, inout failure);
@@ -419,7 +424,7 @@ fn load_package_graph(
     sink graph: GraphRead,
     json: bool,
     inout failure: ChunkSeq[u8],
-) -> i64 {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     match graph {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
@@ -462,7 +467,7 @@ fn load_package_graph(
 }
 
 // `packages::is_package`: `path.is_dir() && path.join("Loom.toml").is_file()`.
-pub fn is_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+pub fn is_package(in path: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
     if !is_dir_path(in path) {
         return false;
     }
@@ -476,7 +481,7 @@ pub fn is_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // `@org/name`, or `std/name`); or false and the
 // error.
 pub fn manifest_package(in input: Slice[u8], package: bool) -> (bool, ChunkSeq[u8])
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !package {
         message.extend(in NO_INTERFACE_PACKAGE.as_bytes());
@@ -517,7 +522,7 @@ pub fn declined() -> i64 { -3 }
 // `crate::write` of `cli()`: the command's output to `-o`'s path, or to
 // stdout; 0, or the exit code of the write error.
 pub fn write_output(inout s: HostSession, in o: Options, in bytes: Slice[u8]) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     if !has(in o, slot_output()) {
         let r = s.write(in bytes);
         if is_failure(r) {
@@ -543,7 +548,7 @@ pub fn write_output(inout s: HostSession, in o: Options, in bytes: Slice[u8]) ->
 // Atomic output write (`vesper::atomic_file::atomic_write` to `-o`, or
 // `HostSession::write` to stdout): 0, or the exit code of the error.
 pub fn write_atomic_output(inout s: HostSession, in o: Options, in bytes: Slice[u8]) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     if !has(in o, slot_output()) {
         let r = s.write(in bytes);
         if is_failure(r) {
@@ -571,7 +576,7 @@ pub fn error_word(e: IoError) -> u64 {
 }
 
 // The text of the I/O error with this word (@vesper-std/fs).
-pub fn io_error_text(word: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+pub fn io_error_text(word: u64) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     commands_io_error_text(word)
 }
 
@@ -605,7 +610,7 @@ pub enum FrontEnd {
 
 // The compile command from loading the input through the check, pass by
 // pass, and `vesper check` and `vesper emit --emit cst|interface` whole.
-pub fn drive_front(inout s: HostSession, in o: Options) -> FrontEnd eff [Ffi[StdFs]] {
+pub fn drive_front(inout s: HostSession, in o: Options) -> FrontEnd eff [Alloc, Ffi[StdFs]] {
     drive_front_colored(inout s, in o, Option::None)
 }
 
@@ -613,7 +618,7 @@ pub fn drive_front_colored(
     inout s: HostSession,
     in o: Options,
     diagnostic_dawn: Option[bool],
-) -> FrontEnd eff [Ffi[StdFs]] {
+) -> FrontEnd eff [Alloc, Ffi[StdFs]] {
     let mut stats = front_stats(false);
     drive_front_measured(inout s, in o, diagnostic_dawn, false, inout stats)
 }
@@ -642,7 +647,7 @@ pub fn drive_front_measured(
     diagnostic_dawn: Option[bool],
     stage2_wasm: bool,
     inout stats: FrontStats,
-) -> FrontEnd eff [Ffi[StdFs]] {
+) -> FrontEnd eff [Alloc, Ffi[StdFs]] {
     drive_front_with_jit(inout s, in o, diagnostic_dawn, stage2_wasm, inout stats, false)
 }
 
@@ -654,7 +659,7 @@ pub fn drive_front_for_package_jit(
     diagnostic_dawn: Option[bool],
     stage2_wasm: bool,
     inout stats: FrontStats,
-) -> FrontEnd eff [Ffi[StdFs]] {
+) -> FrontEnd eff [Alloc, Ffi[StdFs]] {
     drive_front_with_jit(inout s, in o, diagnostic_dawn, stage2_wasm, inout stats, true)
 }
 
@@ -667,7 +672,7 @@ fn drive_front_with_jit(
     stage2_wasm: bool,
     inout stats.{checked, expanded_parse, proofs, tokens, enabled}: FrontStats,
     package_jit: bool,
-) -> FrontEnd eff [Ffi[StdFs]] {
+) -> FrontEnd eff [Alloc, Ffi[StdFs]] {
     let c = o.command;
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -717,7 +722,15 @@ fn drive_front_with_jit(
                 if is_failure(r) {
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }
-                source = expanded_source(in expansion);
+                // The checker and lowering consume the session's expansion.
+                // Lean also needs the original declarations for its notation
+                // companion. Retain that input instead of reopening the file.
+                if c != cmd_emit()
+                    || !has(in o, slot_output())
+                    || !is(in o, slot_format(), in FORMAT_LEAN)
+                {
+                    source = expanded_source(in expansion);
+                }
                 if stats.enabled {
                     stats.tokens = Option::Some(cst_token_count(in words));
                     stats.expanded_parse = true;
@@ -750,18 +763,33 @@ fn drive_front_with_jit(
         return FrontEnd::FrontDone(error(in UNREPORTED_SYNTAX.as_bytes()));
     }
     let lib = lib_mode(in o);
+    // Inline direct libraries are assembled by the export build. Its
+    // package checker resolves the imported declarations together with
+    // the source. The ordinary single-file session lacks those names.
+    if package_jit
+        && held
+        && lib
+        && c == cmd_build()
+        && !package
+        && dh_has_inline_export(in s, in source)
+    {
+        return FrontEnd::FrontLib(false);
+    }
     if dh_has_vsys(in s) && !lib {
         // `emit --emit object` and `--emit clif` of a package with `.vsys`
         // imports build from its directory, as `build` does (the request
         // carries the libraries, and the C symbols stay undefined): no
         // `.vsys` pass, which answers `check`, `run` and `jit`.
-        let checked_jit = package_jit
-            && package
-            && c == cmd_jit()
-            && !o.include_tests
-            && !exclusive(in o);
-        if checked_jit || (o.command == cmd_emit() && native_output(in o)) {
+        let evaluator = package_jit && package && !o.include_tests && !exclusive(in o);
+        if (evaluator && c == cmd_jit()) || (o.command == cmd_emit() && native_output(in o)) {
             return FrontEnd::FrontChecked(source, held);
+        }
+        if evaluator && c == cmd_run() {
+            let root = value(in o, slot_input());
+            let refusal = dh_run_object_refusal(in s, in root.as_slice(), o.ast_optimize);
+            if !refusal.is_empty() {
+                return FrontEnd::FrontDone(error(in refusal.as_slice()));
+            }
         }
         let result = step(inout s, step_vsys_run());
         if package_jit && result == fail_code() && dh_retry_package_check(in s) {
@@ -769,6 +797,9 @@ fn drive_front_with_jit(
         }
         if is_failure(result) {
             return FrontEnd::FrontDone(pass_failed(in s, result));
+        }
+        if result > 0 {
+            return FrontEnd::FrontDone(count_error(result, in SEMANTIC_ERRORS));
         }
         return FrontEnd::FrontDone(0);
     }
@@ -786,6 +817,24 @@ fn drive_front_with_jit(
         return FrontEnd::FrontChecked(source, held);
     }
     let r = check(inout s);
+    // Only a decline without diagnostics may defer an ownership check
+    // to the full native library compiler (e.g. lent handle fields).
+    if package_jit && r == fail_code() && lib && c == cmd_build() && dh_retry_library_check(in s) {
+        return FrontEnd::FrontLib(false);
+    }
+    // The standalone checker can decline an implicit Stream conformance
+    // on a generated frame. Only the CLI that runs the full Stage 2
+    // checker can retry this source. Keep diagnostics and panics intact.
+    if package_jit
+        && r == fail_code()
+        && held
+        && !lib
+        && !exclusive(in o)
+        && (c == cmd_check() || c == cmd_run() || c == cmd_jit())
+        && source_needs_package_checker(in source.as_slice(), false)
+    {
+        return FrontEnd::FrontChecked(source, held);
+    }
     if package_jit && r == fail_code() && dh_retry_package_check(in s) {
         // Package JIT reloads and checks the graph before verifying and evaluating it.
         // Only retry a checker decline with no pending diagnostics.
@@ -813,7 +862,7 @@ fn drive_front_with_jit(
     if r > 0 {
         let report = text(in s);
         emit_report(in report.as_slice());
-        return FrontEnd::FrontDone(count_error(r, in "semantic error(s)"));
+        return FrontEnd::FrontDone(count_error(r, in SEMANTIC_ERRORS));
     }
     stats.checked = true;
     if lib {
@@ -861,7 +910,7 @@ const TARGET_BPF: Str = "bpf";
 // answers those itself). A program that `check` rejects, such as an
 // unhandled `Fail` in `main`, is reported here rather than refused by the
 // native planner.
-pub fn check_package_build(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn check_package_build(in args: Args) -> Option[i64] eff [Alloc, Ffi[StdFs], Ffi[StdEnv]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
         return Option::None;
@@ -887,7 +936,7 @@ pub fn check_package_build(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[St
     found
 }
 
-fn package_check_code(in o: Options) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn package_check_code(in o: Options) -> Option[i64] eff [Alloc, Ffi[StdFs], Ffi[StdEnv]] {
     let rec = record(in o);
     let mut s = host_session_new();
     if !s.open(in rec.as_slice()) {
@@ -912,7 +961,7 @@ fn package_check_code(in o: Options) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]
     let mut found: Option[i64] = Option::None;
     if r > 0 {
         emit_diagnostics(in s);
-        found = Option::Some(count_error(r, in "semantic error(s)"));
+        found = Option::Some(count_error(r, in SEMANTIC_ERRORS));
     }
     dh_close(in s);
     found
@@ -927,7 +976,7 @@ fn emit_interface(
     in source: Slice[u8],
     package: bool,
     held: bool,
-) -> i64 eff [Ffi[StdFs]] {
+) -> i64 eff [Alloc, Ffi[StdFs]] {
     let name = if has(in o, slot_package()) {
         let pkg = value(in o, slot_package());
         let err = lock_graph_focus_error(in pkg.as_slice());
@@ -956,7 +1005,7 @@ fn emit_interface(
 // An `emit` pass's text, to `-o <path>` or stdout (`write_output`).
 // `request` is the pass's own argument.
 pub fn emit_text(inout s: HostSession, in o: Options, which: u32, in request: Slice[u8]) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let r = step_with(inout s, which, in request);
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -965,7 +1014,7 @@ pub fn emit_text(inout s: HostSession, in o: Options, which: u32, in request: Sl
     write_output(inout s, in o, in emitted.as_slice())
 }
 
-pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
+pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Alloc, Ffi[StdFs]] {
     let r = step(inout s, step_hir_input());
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -1003,7 +1052,7 @@ pub enum IrEmit {
 
 // `vesper emit --emit ir`: the session's lowering input, then the
 // lowering, the optimizer and the JSON in Vesper (ir.ves).
-pub fn emit_ir_lowered(inout s: HostSession, in o: Options) -> IrEmit eff [Ffi[StdFs]] {
+pub fn emit_ir_lowered(inout s: HostSession, in o: Options) -> IrEmit eff [Alloc, Ffi[StdFs]] {
     let optimize: u8 = if o.optimize { EMIT_OPTIMIZE } else { 0 };
     let flags: [u8; 1] = [optimize | EMIT_VESPER_LOWER];
     let r = step_with(inout s, step_emit_ir(), in flags[0..1]);

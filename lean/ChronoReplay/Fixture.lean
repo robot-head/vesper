@@ -3,12 +3,9 @@ import ChronoReplay
 /-!
 Stdin driver for the lineage log model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-chrono/tests/lean_model.rs` does this):
-
-```sh
-lean -o "$out/ChronoReplay.olean" lean/ChronoReplay.lean
-LEAN_PATH="$out:$prefix/lib/lean" lean --run lean/ChronoReplay/Fixture.lean < cases
-```
+The `lean_model` integration test runs the fixture with `ChronoReplay.olean`
+on the Lean search path. `@vesper-test/chrono-host` checks the output
+against each observed lineage.
 
 After a header naming the model and its claim boundary, each input line is a
 hop log, hops separated by spaces, each `kind:id` with kind one of `mint`,

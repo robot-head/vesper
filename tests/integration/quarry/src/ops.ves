@@ -1,0 +1,102 @@
+// The command corpus uses independent SplitMix64 streams per workload.
+// Both children receive the exact same bytes in separate workspaces.
+use @vesper-std/fmt::append_radix;
+use @vesper-test/observations::{observe, observe_pair, report};
+
+pub const QUARRY: Str = "quarry";
+pub const DEVICE: Str = "device";
+pub const SIM: Str = "simulation";
+pub const POOL: Str = "pool";
+pub const WAL: Str = "wal";
+pub const DURABLE: Str = "durable";
+pub const DATA: Str = "data";
+pub const PAGE_BYTES: u64 = 16384;
+pub const MAX_BYTE: u64 = 255;
+pub const MAX_CRASH_SEED: u64 = 1000;
+pub const DECIMAL: u64 = 10;
+pub const WORKSPACE: Str = "outer/store";
+pub const INPUT: Str = "packet";
+const SEED_STRIDE: u64 = 7919;
+const GAMMA: u64 = 0x9e3779b97f4a7c15;
+const FIRST_MIX: u64 = 0xbf58476d1ce4e5b9;
+const SECOND_MIX: u64 = 0x94d049bb133111eb;
+const FIRST_SHIFT: u64 = 30;
+const SECOND_SHIFT: u64 = 27;
+const FINAL_SHIFT: u64 = 31;
+
+// One stream per seed. Both bounds are inclusive.
+pub fn pick(inout state: u64, low: u64, high: u64) -> u64 {
+    state = state +% GAMMA;
+    let a = (state ^ (state >> FIRST_SHIFT)) *% FIRST_MIX;
+    let b = (a ^ (a >> SECOND_SHIFT)) *% SECOND_MIX;
+    let value = b ^ (b >> FINAL_SHIFT);
+    let width = (high -% low) +% 1;
+    if width == 0 {
+        return value;
+    }
+    low +% (value % width)
+}
+
+pub fn seed(index: u64) -> u64 {
+    index *% SEED_STRIDE +% 1
+}
+
+pub fn number(inout line: String, value: u64) {
+    line.push_str(in " ");
+    append_radix(inout line, value, DECIMAL, 1);
+}
+
+pub fn tagged(inout line: String, in op: Str, value: u64) {
+    line.push_str(in op);
+    number(inout line, value);
+}
+
+pub fn word(inout line: String, in value: Str) {
+    line.push_str(in " ");
+    line.push_str(in value);
+}
+
+pub fn selected_file(inout state: u64) -> Str {
+    if pick(inout state, 0, 1) == 0 {
+        DATA
+    } else {
+        WAL
+    }
+}
+
+pub fn crash(inout line: String, inout state: u64) {
+    let mode = match pick(inout state, 0, 2) {
+        0 => "crash lose",
+        1 => "crash keep",
+        _ => "crash subset",
+    };
+    tagged(inout line, in mode, pick(inout state, 0, MAX_CRASH_SEED));
+}
+
+pub fn compare(in name: Str, index: u64, in input: Slice[u8], in expected: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let got = if name == DEVICE || name == WAL {
+        observe_pair(in name, in WORKSPACE, in INPUT, in input)
+    } else {
+        observe(in name, in INPUT, in input)
+    };
+    let mut detail = String::new();
+    detail.push_str(in name);
+    detail.push_str(in " seed");
+    number(inout detail, seed(index));
+    let equal = match got {
+        Option::Some(actual) => !expected.is_empty() && expected.eq(in actual.as_slice()),
+        Option::None => false,
+    };
+    report(in detail.as_str(), equal)
+}
+
+pub fn differential(in name: Str, index: u64, in text: String) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let input = text.as_bytes();
+    let data = match observe(in QUARRY, in name, in input) {
+        Option::Some(bytes) => bytes,
+        Option::None => return report(in name, false),
+    };
+    compare(in name, index, in input, in data.as_slice())
+}

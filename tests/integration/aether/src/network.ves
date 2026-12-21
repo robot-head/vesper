@@ -1,0 +1,200 @@
+use @vesper-std/bytes::read_u16_le;
+use @vesper-test/host::wire::{block, exact, word};
+use self::features::NUM_BUFFERS;
+use self::fork::repeated;
+use self::queue::{FRAME_BYTES, NET_HEADER, completed, frame, ready};
+use self::reset::RECEIVE_BYTES;
+use self::sequence::{CONNECTED, CREDIT, HOST_BYTES, REQUEST, RESPONSE, RST, RW};
+use self::storage::CONFIG_CHANGE;
+
+const FRAMES: Str = "net_transmit_and_receive_frames";
+const BOUNDED: Str = "net_transmit_backlog_is_bounded";
+const LINK: Str = "net_link_change_bumps_config_generation";
+const STREAM: Str = "vsock_stream_connect_data_and_credit";
+const REFUSE: Str = "vsock_rejects_spoofed_malformed_and_unknown_traffic";
+const HOST: Str = "vsock_host_connect_and_transport_reset_event";
+const GUEST_ID: u64 = 42;
+const HOST_ID: u64 = 2;
+const GUEST_PORT: u64 = 1234;
+const LISTENER: u64 = 5000;
+const PAYLOAD: Str = "hello aether";
+const HOST_CAPACITY: u64 = 65536;
+const GUEST_CAPACITY: u64 = 8192;
+const DISCONNECTED: Str = "None";
+const PENDING: Str = "Some(Connecting)";
+const BACKLOG: u64 = 256;
+const EXCESS: u64 = 10;
+const POLLED_BYTES: u64 = 70;
+const EVENT_BYTES: u64 = 4;
+const TRANSPORT_RESET: u64 = 0;
+
+fn frames(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let mac = [2u8, 0u8, 0u8, 0u8, 0u8, 1u8];
+    if !t[a..b].eq(in mac[0..mac.len()])
+        || word(in t, inout pos)? != 1
+        || !completed(in t, inout pos, 0)?
+        || !frame(in t, inout pos, FRAME_BYTES, 0x11)?
+        || !completed(in t, inout pos, 0)?
+        || word(in t, inout pos)? != 0
+        || word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != 1
+        || !completed(in t, inout pos, 0)?
+        || !completed(in t, inout pos, NET_HEADER +% RECEIVE_BYTES)?
+    {
+        return Option::Some(false);
+    }
+    let (c, d) = block(in t, inout pos)?;
+    Option::Some(
+        d -% c == NET_HEADER
+            && read_u16_le(in t[c..d], NUM_BUFFERS)? == 1
+            && frame(in t, inout pos, RECEIVE_BYTES, 0x22)?
+            && word(in t, inout pos)? == 1
+            && completed(in t, inout pos, NET_HEADER +% POLLED_BYTES)?
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == 2
+            && word(in t, inout pos)? == 1
+    )
+}
+
+fn backlog(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    for _packet in 0..(BACKLOG +% EXCESS) {
+        if !completed(in t, inout pos, 0)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        word(in t, inout pos)? == BACKLOG
+            && word(in t, inout pos)? == EXCESS
+            && word(in t, inout pos)? == BACKLOG
+    )
+}
+
+fn stream(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)?
+        || word(in t, inout pos)? != GUEST_ID
+        || !completed(in t, inout pos, 0)?
+    {
+        return Option::Some(false);
+    }
+    for value in [RESPONSE, HOST_ID, GUEST_ID, LISTENER, GUEST_PORT, HOST_CAPACITY] {
+        if word(in t, inout pos)? != value {
+            return Option::Some(false);
+        }
+    }
+    if !exact(in t, inout pos, in CONNECTED)?
+        || !completed(in t, inout pos, 0)?
+        || !exact(in t, inout pos, in PAYLOAD)?
+        || word(in t, inout pos)? != CREDIT
+        || word(in t, inout pos)? != PAYLOAD.as_bytes().len()
+        || word(in t, inout pos)? != GUEST_CAPACITY
+    {
+        return Option::Some(false);
+    }
+    let mut total: u64 = 0;
+    loop {
+        let present = word(in t, inout pos)?;
+        if present == 0 {
+            break;
+        }
+        if present != 1 || word(in t, inout pos)? != RW {
+            return Option::Some(false);
+        }
+        let count = word(in t, inout pos)?;
+        if count == 0 || count > GUEST_CAPACITY -% total || !repeated(in t, inout pos, count, 7)? {
+            return Option::Some(false);
+        }
+        total = total +% count;
+    }
+    Option::Some(
+        total == GUEST_CAPACITY
+            && word(in t, inout pos)? == 0
+            && completed(in t, inout pos, 0)?
+            && word(in t, inout pos)? == HOST_BYTES
+            && completed(in t, inout pos, 0)?
+            && word(in t, inout pos)? == 0
+            && completed(in t, inout pos, 0)?
+            && word(in t, inout pos)? == RST
+            && exact(in t, inout pos, in DISCONNECTED)?
+    )
+}
+
+fn refused(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)?
+        || !completed(in t, inout pos, 0)?
+        || word(in t, inout pos)? != RST
+        || !completed(in t, inout pos, 0)?
+        || word(in t, inout pos)? != RST
+        || !completed(in t, inout pos, 0)?
+        || !completed(in t, inout pos, 0)?
+        || !completed(in t, inout pos, 0)?
+        || word(in t, inout pos)? != 0
+        || word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != 2
+        || !completed(in t, inout pos, 0)?
+        || word(in t, inout pos)? != RESPONSE
+    {
+        return Option::Some(false);
+    }
+    for _chunk in 0..(HOST_CAPACITY / HOST_BYTES) {
+        if !completed(in t, inout pos, 0)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in CONNECTED)?
+            && completed(in t, inout pos, 0)?
+            && exact(in t, inout pos, in DISCONNECTED)?
+            && word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == RST
+            && word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == 1
+    )
+}
+
+pub fn network(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == FRAMES {
+        return frames(in t, inout pos);
+    }
+    if name == BOUNDED {
+        return backlog(in t, inout pos);
+    }
+    if name == LINK {
+        if !ready(in t, inout pos)? {
+            return Option::Some(false);
+        }
+        let previous = word(in t, inout pos)?;
+        return Option::Some(
+            word(in t, inout pos)? == previous +% 1
+                && (word(in t, inout pos)? & CONFIG_CHANGE) != 0
+                && word(in t, inout pos)? == 0
+        );
+    }
+    if name == STREAM {
+        return stream(in t, inout pos);
+    }
+    if name == REFUSE {
+        return refused(in t, inout pos);
+    }
+    if name == HOST {
+        return Option::Some(
+            ready(in t, inout pos)?
+                && word(in t, inout pos)? == REQUEST
+                && word(in t, inout pos)? == 80
+                && word(in t, inout pos)? == 7000
+                && exact(in t, inout pos, in PENDING)?
+                && completed(in t, inout pos, 0)?
+                && exact(in t, inout pos, in CONNECTED)?
+                && word(in t, inout pos)? == 0
+                && completed(in t, inout pos, EVENT_BYTES)?
+                && word(in t, inout pos)? == TRANSPORT_RESET
+        );
+    }
+    Option::None
+}

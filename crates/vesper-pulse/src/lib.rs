@@ -50,3 +50,9 @@ mod thread;
 pub mod uring;
 #[cfg(unix)]
 mod wake_pipe;
+
+// The reference target compiles this module tree directly as a test.
+// It has no exported library or production dependency.
+#[cfg(test)]
+#[cfg(not(vesper_port))]
+include!("../reference/tests.rs");

@@ -1,0 +1,254 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::recording::{COUNTERS, WORD, recording};
+use self::shared::{ERROR, FAULT_BUDGET, INVALID_REGION, pattern_page, same_page_pairs};
+use self::wire::{PAGE, matches};
+
+const PROBE: Str = "probe_is_typed_everywhere";
+const RESTORE: Str = "restores_cas_snapshot_pages_on_first_touch";
+const TOUCHED: Str = "concurrent_touchers_see_each_page_once";
+const ERRORS: Str = "source_errors_and_budget_overruns_fail_without_hanging";
+const FORKED: Str = "forked_clones_restore_with_their_own_generation";
+const RESIDENT: Str = "resident_reader_validates_table_and_joins_before_unwind";
+const SEALED: Str = "resident_snapshot_matches_dynamic";
+const PREFETCH: Str = "resident_snapshot_and_prefetch_match_the_dynamic_source_across_batch_boundaries";
+const PANIC: Str = "panicking_source_releases_the_toucher_and_propagates";
+const BUSY: Str = "concurrent_sessions_on_one_region_are_refused";
+const OTHER: Str = "other";
+const DENIED: Str = "denied";
+const UNSUPPORTED: Str = "unsupported";
+const IN_USE: Str = "Busy";
+const EXPLODED: Str = "page source exploded";
+const COPIED: Str = "after resident copy";
+const UNSEEDED: Str = "Source { index: 0, error: NotReseeded }";
+const WORKERS: u64 = 4;
+const TOUCHED_PAGES: u64 = 64;
+const STEP: u64 = 7;
+const STRIDE: u64 = 13;
+const ZERO_PERIOD: u64 = 5;
+const DIRTY: u64 = 5;
+const MARK: u8 = 0xee;
+const BATCH: u64 = 512;
+const PAGES: u64 = BATCH + 4;
+const CLONE_PAGES: u64 = 4;
+const GENERATION: u64 = 0x12345678;
+const NO_PREFIX: Str = "";
+
+fn zeros(in t: Slice[u8], inout pos: u64, written: bool) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != PAGE {
+        return Option::Some(false);
+    }
+    for i in 0..PAGE {
+        let expected = if written && i == DIRTY { MARK } else { 0u8 };
+        if t.try_get(a +% i)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn workers(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for worker in 0..WORKERS {
+        for i in 0..TOUCHED_PAGES {
+            let page = (i *% STEP +% worker *% STRIDE) % TOUCHED_PAGES;
+            if page % ZERO_PERIOD == ZERO_PERIOD -% 1 {
+                if !zeros(in t, inout pos, false)? {
+                    return Option::Some(false);
+                }
+            } else if !pattern_page(in t, inout pos, page)? {
+                return Option::Some(false);
+            }
+        }
+    }
+    let copied = word(in t, inout pos)?;
+    let zeroed = word(in t, inout pos)?;
+    let faults = word(in t, inout pos)?;
+    let raced = word(in t, inout pos)?;
+    Option::Some(
+        copied <= TOUCHED_PAGES
+            && zeroed == TOUCHED_PAGES -% copied
+            && raced <= faults
+            && faults -% raced == TOUCHED_PAGES
+    )
+}
+
+fn page_order(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != CLONE_PAGES {
+        return Option::Some(false);
+    }
+    for i in 0..CLONE_PAGES {
+        if word(in t, inout pos)? != i {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn fork(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let resident = word(in t, inout pos)?;
+    let mut previous: Option[u64] = Option::None;
+    for marker in [0xa1u64, 0xb2u64] {
+        if resident > 1
+            || (resident == 1 && word(in t, inout pos)? != 0)
+            || !exact(in t, inout pos, in UNSEEDED)?
+            || !page_order(in t, inout pos)?
+        {
+            return Option::Some(false);
+        }
+        let counters = pos;
+        let _faults = word(in t, inout pos)?;
+        if word(in t, inout pos)? != CLONE_PAGES -% 1 || word(in t, inout pos)? != 1 {
+            return Option::Some(false);
+        }
+        for _i in 3..COUNTERS {
+            let _counter = word(in t, inout pos)?;
+        }
+        if resident == 1 {
+            if word(in t, inout pos)? != CLONE_PAGES
+                || word(in t, inout pos)? != CLONE_PAGES
+                || !same_page_pairs(in t, inout pos, CLONE_PAGES)?
+            {
+                return Option::Some(false);
+            }
+            let dynamic = pos;
+            for _i in 0..COUNTERS {
+                let _counter = word(in t, inout pos)?;
+            }
+            if !t[counters..counters +% COUNTERS *% WORD].eq(in t[dynamic..pos])
+                || !page_order(in t, inout pos)?
+            {
+                return Option::Some(false);
+            }
+        }
+        let generation = word(in t, inout pos)?;
+        if previous == Option::Some(generation)
+            || generation != word(in t, inout pos)?
+            || word(in t, inout pos)? != GENERATION
+            || word(in t, inout pos)? != marker
+            || !pattern_page(in t, inout pos, 1)?
+            || word(in t, inout pos)? != 2
+            || word(in t, inout pos)? != 1
+        {
+            return Option::Some(false);
+        }
+        previous = Option::Some(generation);
+    }
+    Option::Some(true)
+}
+
+fn prefetch(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let start = pos;
+    for _source in ["resident", "dynamic"] {
+        let run = pos;
+        for _pass in ["initial", "retry"] {
+            let _faults = word(in t, inout pos)?;
+            let copied = word(in t, inout pos)?;
+            let _zeroed = word(in t, inout pos)?;
+            let raced = word(in t, inout pos)?;
+            let _continued = word(in t, inout pos)?;
+            let fresh = word(in t, inout pos)?;
+            if (_pass == "initial" && (copied != PAGES -% 1 || fresh != PAGES -% 1))
+                || (_pass == "retry" && (raced != PAGES -% 1 || fresh != 0))
+            {
+                return Option::Some(false);
+            }
+        }
+        if !same_page_pairs(in t, inout pos, PAGES)? {
+            return Option::Some(false);
+        }
+        for _i in 0..COUNTERS {
+            let _counter = word(in t, inout pos)?;
+        }
+        if word(in t, inout pos)? != 1 || word(in t, inout pos)? != PAGES -% 2 {
+            return Option::Some(false);
+        }
+        // Each image is checked against the same sealed backing. Compare
+        // counters, cold order and page bytes for the two reader paths.
+        if run != start && !t[start..run].eq(in t[run..pos]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn resident(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !exact(in t, inout pos, in INVALID_REGION)?
+        || !same_page_pairs(in t, inout pos, 1)?
+        || !exact(in t, inout pos, in COPIED)?
+    {
+        return Option::Some(false);
+    }
+    // Two byte reads, six counters and the one recorded page.
+    for expected in [7u64, 0u64, 1u64, 0u64, 1u64, 0u64, 0u64, 0u64, 1u64, 2u64] {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in FAULT_BUDGET)? && exact(in t, inout pos, in INVALID_REGION)?
+    )
+}
+
+pub fn uffd(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == PROBE {
+        let linux = word(in t, inout pos)?;
+        let (a, b) = block(in t, inout pos)?;
+        if t[a..b].eq(in UNSUPPORTED.as_bytes()) {
+            return Option::Some(linux <= 1);
+        }
+        Option::Some(
+            linux == 1
+                && (t[a..b].eq(in OTHER.as_bytes())
+                    || (t[a..b].eq(in DENIED.as_bytes()) && word(in t, inout pos)? != 0))
+        )
+    } else if name == RESTORE {
+        Option::Some(
+            word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == 0
+                && pattern_page(in t, inout pos, 20)?
+                && pattern_page(in t, inout pos, 30)?
+                && pattern_page(in t, inout pos, 10)?
+                && zeros(in t, inout pos, true)?
+                && word(in t, inout pos)? == 4
+                && word(in t, inout pos)? == 3
+                && word(in t, inout pos)? == 1
+        )
+    } else if name == TOUCHED {
+        workers(in t, inout pos)
+    } else if name == ERRORS {
+        Option::Some(
+            exact(in t, inout pos, in ERROR)?
+                && exact(in t, inout pos, in INVALID_REGION)?
+                && exact(in t, inout pos, in FAULT_BUDGET)?
+                && exact(in t, inout pos, in INVALID_REGION)?
+                && exact(in t, inout pos, in INVALID_REGION)?
+        )
+    } else if name == FORKED {
+        fork(in t, inout pos)
+    } else if name == RESIDENT {
+        resident(in t, inout pos)
+    } else if name == SEALED {
+        let seals = word(in t, inout pos)?;
+        Option::Some(
+            word(in t, inout pos)? == seals
+                && matches(in t, inout pos, in NO_PREFIX)?
+                && same_page_pairs(in t, inout pos, PAGES)?
+        )
+    } else if name == PREFETCH {
+        prefetch(in t, inout pos)
+    } else if name == PANIC {
+        Option::Some(
+            exact(in t, inout pos, in EXPLODED)? && exact(in t, inout pos, in INVALID_REGION)?
+        )
+    } else if name == BUSY {
+        Option::Some(
+            exact(in t, inout pos, in IN_USE)?
+                && word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == 1
+                && word(in t, inout pos)? == 2
+        )
+    } else {
+        recording(in name, in t, inout pos)
+    }
+}

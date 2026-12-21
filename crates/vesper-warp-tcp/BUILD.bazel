@@ -1,4 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/bazel:anvil_local_test.bzl", "anvil_local_test")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
 
@@ -34,9 +35,7 @@ genrule(
     ]) + ") > $@",
 )
 
-# The Vesper build: the API forwarding to
-# the library through the committed binding, every test run unchanged
-# against it.
+# The host API calls through the committed Vesper binding.
 vesper_port_object(
     name = "tcp_vesper",
     src = ":tcp_source",
@@ -53,6 +52,13 @@ filegroup(
 
 # Every module with logic (wire, seq, rtt, cc, conn) runs in Vesper.
 vesper_crate(
+    extra_integration_compile_data = [
+        "//tests/integration/host:runner.rs",
+        "//tests/integration/host:samples.rs",
+        "//tests/integration/host:trace.rs",
+    ],
+    extra_test_path_binaries = ["//tests/integration/warp-tcp:verdict"],
+    test_env = {"VESPER_WARP_TCP_VERDICT": "vesper-warp-tcp-verdict"},
     build_script_data = [
         ":tcp_vesper",
         ":tcp_vesper_binding",
@@ -71,9 +77,9 @@ vesper_port_object(
     edits = {
         "    sn_diff(a, b) >= 0\n": "    sn_diff(a, b) > 0\n",
         "        e.rttvar_ns = r_ns / 2;\n": "        e.rttvar_ns = r_ns;\n",
-        "    cc.ssthresh = max32(cc.cwnd / 2, wrapping_mul(cc.mss, 2));\n    cc.cwnd = cc.ssthresh;": "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss);\n    cc.cwnd = cc.ssthresh;",
-        "words16_32(dst)), IPPROTO_TCP),": "words16_32(dst)), 0),",
-        "fn dup_thresh() -> u32 {\n    3\n}": "fn dup_thresh() -> u32 {\n    2\n}",
+        "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss *% 2);\n    cc.cwnd = cc.ssthresh;": "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss);\n    cc.cwnd = cc.ssthresh;",
+        "words16_32(dst)) +% IPPROTO_TCP) +% tcp_len": "words16_32(dst)) +% 0) +% tcp_len",
+        "fn dup_thresh() -> u32 { 3 }": "fn dup_thresh() -> u32 { 2 }",
     },
     library = "tcp",
     target = VESPER_TARGET,
@@ -89,15 +95,25 @@ rust_library(
     deps = ["//crates/vesper-port-abi"],
 )
 
+_OBSERVER_INPUTS = [
+    "//tests/integration/host:runner.rs",
+    "//tests/integration/host:samples.rs",
+    "//tests/integration/host:trace.rs",
+]
+
+_VERDICT = "//tests/integration/warp-tcp:verdict"
+
 [
     rust_test(
         name = "port_%s_test" % test,
-        srcs = ["tests/%s.rs" % test] + (["tests/common/mod.rs"] if common else []),
-        compile_data = [":tcp_vesper"] + (["fixtures/tcp_fixtures.pcap"] if data else []),
+        srcs = ["tests/host/%s.rs" % test, "tests/host/client.rs", "tests/host/observations.rs"] + (["tests/common/mod.rs"] if common else []),
+        compile_data = [":tcp_vesper"] + _OBSERVER_INPUTS + (["fixtures/tcp_fixtures.pcap"] if data else []),
         crate_features = ["vesper-port"],
         crate_name = test,
-        crate_root = "tests/%s.rs" % test,
+        crate_root = "tests/host/%s.rs" % test,
+        data = [_VERDICT],
         edition = "2024",
+        env = {"VESPER_WARP_TCP_VERDICT": "$(rootpath %s)" % _VERDICT},
         rustc_flags = ["-Clink-arg=$(location :tcp_vesper)"],
         deps = [":port"] + (["//crates/vesper-ffi"] if test == "ffi_layout" else []),
     )
@@ -116,12 +132,14 @@ rust_library(
 [
     rust_test(
         name = "_port_%s_divergent.bin" % test,
-        srcs = ["tests/%s.rs" % test] + (["tests/common/mod.rs"] if common else []),
-        compile_data = [":tcp_vesper_divergent"] + (["fixtures/tcp_fixtures.pcap"] if data else []),
+        srcs = ["tests/host/%s.rs" % test, "tests/host/client.rs", "tests/host/observations.rs"] + (["tests/common/mod.rs"] if common else []),
+        compile_data = [":tcp_vesper_divergent"] + _OBSERVER_INPUTS + (["fixtures/tcp_fixtures.pcap"] if data else []),
         crate_features = ["vesper-port"],
         crate_name = test + "_divergent",
-        crate_root = "tests/%s.rs" % test,
+        crate_root = "tests/host/%s.rs" % test,
+        data = [_VERDICT],
         edition = "2024",
+        env = {"VESPER_WARP_TCP_VERDICT": "$(rootpath %s)" % _VERDICT},
         rustc_flags = ["-Clink-arg=$(location :tcp_vesper_divergent)"],
         tags = ["manual"],
         deps = [":port"],
@@ -133,18 +151,14 @@ rust_library(
     ]
 ]
 
-rust_test(
+anvil_local_test(
     name = "port_divergence_detected",
-    srcs = ["tests/divergence.rs"],
-    data = [
-        ":_port_fixtures_divergent.bin",
-        ":_port_state_machine_divergent.bin",
-        ":_port_units_divergent.bin",
-    ],
-    edition = "2024",
-    env = {
-        "VESPER_TCP_DIVERGENT_FIXTURES": "$(rootpath :_port_fixtures_divergent.bin)",
-        "VESPER_TCP_DIVERGENT_STATE_MACHINE": "$(rootpath :_port_state_machine_divergent.bin)",
-        "VESPER_TCP_DIVERGENT_UNITS": "$(rootpath :_port_units_divergent.bin)",
+    binaries = {
+        ":_port_fixtures_divergent.bin": "VESPER_TCP_DIVERGENT_FIXTURES",
+        ":_port_state_machine_divergent.bin": "VESPER_TCP_DIVERGENT_STATE_MACHINE",
+        ":_port_units_divergent.bin": "VESPER_TCP_DIVERGENT_UNITS",
+        "//tests/integration/warp-tcp:verdict": "VESPER_WARP_TCP_VERDICT",
     },
+    runner = "//tests/integration/port-divergence:runner",
+    test_env = {"VESPER_DIVERGENCE_SUITE": "warp-tcp"},
 )

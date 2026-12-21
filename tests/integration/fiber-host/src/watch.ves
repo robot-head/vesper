@@ -1,0 +1,152 @@
+// The host performs volatile writes and reads the operating system's
+// dirty-page sets. Keep page selection and epoch boundaries explicit.
+use @vesper-test/host::reader::{consume, line, natural};
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+
+const RAW: Str = "raw_pointer_writes_are_tracked_per_page";
+const SPANNING: Str = "a_write_spanning_pages_dirties_each_and_bounds_are_checked";
+const REUSED: Str = "several_regions_track_independently_and_slots_are_reused";
+const FOREIGN: Str = "foreign_faults_keep_their_default_action";
+const EXEC: Str = "executing_a_tracked_page_is_forwarded_not_looped";
+const CONCURRENT: Str = "concurrent_slot_reuse_keeps_other_regions_tracked";
+const UNTOUCHED: Str = "reading_untouched_pages_is_not_a_write";
+const SNAPSHOT: Str = "the_registry_grows_beyond_the_first_block_and_snapshots_survive_unmap";
+const ASYNC: Str = "async_write_protect_tracks_unpopulated_pages_in_multiple_scan_batches";
+const WINDOWS: Str = "windows";
+const UNIX_WATCH: Str = "MprotectFaults";
+const WIN_WATCH: Str = "WindowsWriteWatch";
+const RAW_PAGES: u64 = 8;
+const WORD: u64 = 0x1122334455667788;
+const BYTE: u64 = 0xa5;
+const EPOCH_FAULTS: u64 = 2;
+const EPOCHS: Str = "[]\n[0, 5, 7]\n5\n[]\nfalse\n[]\n";
+const BOUNDS: Str = "[0, 1, 2]\ntrue\ntrue\ntrue\n[]\n";
+const SOLE_PAGE: Str = "[0]\n";
+const REPEATS: u64 = 200;
+const ROUNDS: u64 = 500;
+const TRACKED_PAGES: u64 = 4;
+const REGIONS: u64 = 150;
+const SCANNED: u64 = 300;
+const STRIDE: u64 = 2;
+const ASYNC_WATCH: Str = "AsyncWriteProtect";
+const UNSUPPORTED: Str = "Unsupported";
+const ENOSYS: u64 = 38;
+const EPERM: u64 = 1;
+const EACCES: u64 = 13;
+const EINVAL: u64 = 22;
+const ENOTTY: u64 = 25;
+
+fn raw(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let os = line(in trace, inout at)?;
+    let page = natural(in trace, inout at)?;
+    let bytes = natural(in trace, inout at)?;
+    let pages = natural(in trace, inout at)?;
+    let actual = line(in trace, inout at)?;
+    let host = line(in trace, inout at)?;
+    if page == 0
+        || bytes != RAW_PAGES *% page
+        || pages != RAW_PAGES
+        || actual.as_str() != host.as_str()
+        || (os.as_str() == WINDOWS && actual.as_str() != WIN_WATCH)
+        || (os.as_str() != WINDOWS && actual.as_str() != UNIX_WATCH)
+        || !consume(in trace, inout at, in "[1, 5]\n")
+        || natural(in trace, inout at)? != WORD
+        || natural(in trace, inout at)? != BYTE
+    {
+        return Option::Some(false);
+    }
+    let faults = natural(in trace, inout at)?;
+    Option::Some(
+        (os.as_str() == WINDOWS || faults == EPOCH_FAULTS) && consume(in trace, inout at, in EPOCHS)
+    )
+}
+
+fn repeated(in trace: Slice[u8], inout at: u64, n: u64) -> bool {
+    for _ in 0..n {
+        if !consume(in trace, inout at, in SOLE_PAGE) {
+            return false;
+        }
+    }
+    true
+}
+
+fn concurrent(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    for i in 0..ROUNDS {
+        if natural(in trace, inout at)? != 1 || natural(in trace, inout at)? != i % TRACKED_PAGES {
+            return Option::Some(false);
+        }
+    }
+    let count = natural(in trace, inout at)?;
+    Option::Some(repeated(in trace, inout at, count))
+}
+
+fn fault(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let actual = natural(in trace, inout at)?;
+    let segv = natural(in trace, inout at)?;
+    let bus = natural(in trace, inout at)?;
+    Option::Some(actual != 0 && (actual == segv || actual == bus))
+}
+
+fn async_watch(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let mechanism = line(in trace, inout at)?;
+    if mechanism.as_str() != ASYNC_WATCH {
+        let errno = natural(in trace, inout at)?;
+        return Option::Some(
+            mechanism.as_str() == UNSUPPORTED
+                || errno == ENOSYS
+                || errno == EPERM
+                || errno == EACCES
+                || errno == EINVAL
+                || errno == ENOTTY
+        );
+    }
+    if natural(in trace, inout at)? != SCANNED / STRIDE {
+        return Option::Some(false);
+    }
+    for i in 0..SCANNED / STRIDE {
+        if natural(in trace, inout at)? != i *% STRIDE {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(consume(in trace, inout at, in "0\n[]\n[1]\n[]\n"))
+}
+
+fn untouched(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let page = natural(in trace, inout at)?;
+    let count = natural(in trace, inout at)?;
+    if page == 0 || count != TRACKED_PAGES *% page {
+        return Option::Some(false);
+    }
+    for _ in 0..count {
+        if trace.try_get(at) != Option::Some(0) {
+            return Option::Some(false);
+        }
+        at = at +% 1;
+    }
+    Option::Some(consume(in trace, inout at, in "[]\n[2]\n"))
+}
+
+pub fn watch(in name: Str, in trace: Slice[u8]) -> bool eff [Alloc] {
+    let mut at: u64 = 0;
+    if name == SPANNING {
+        return match_output(in trace, in BOUNDS.as_bytes(), in "", false) == GoldenVerdict::Matches;
+    }
+    let ok = if name == RAW {
+        raw(in trace, inout at) == Option::Some(true)
+    } else if name == REUSED {
+        consume(in trace, inout at, in "[1]\n[0]\n") && repeated(in trace, inout at, REPEATS)
+    } else if name == FOREIGN || name == EXEC {
+        fault(in trace, inout at) == Option::Some(true)
+    } else if name == CONCURRENT {
+        concurrent(in trace, inout at) == Option::Some(true)
+    } else if name == UNTOUCHED {
+        untouched(in trace, inout at) == Option::Some(true)
+    } else if name == SNAPSHOT {
+        repeated(in trace, inout at, REGIONS)
+            && consume(in trace, inout at, in "true\n")
+            && natural(in trace, inout at) == Option::Some(REGIONS -% 1)
+    } else {
+        name == ASYNC && async_watch(in trace, inout at) == Option::Some(true)
+    };
+    ok && at == trace.len()
+}

@@ -31,9 +31,20 @@ The data license is in `data/unicode-license.txt`.
 
 ## Regression checks
 
-`cargo +1.100.0 test --locked -p vesper-cli-tests --test shot_cards` builds the
-Vesper fixture client. It checks glyphs, byte clusters, advances and positions, compares
-whole SVG files, and independently decodes and hashes PNG pixels. The
-multilingual glyph references use HarfBuzz with kerning disabled, numeric
-glyph IDs and UTF-8 clusters. Three cards are also compared with fixed
-reference bytes and hashes.
+`aspect acceptance test-shot-cards` builds the Vesper fixture client and
+checks glyphs, byte clusters, advances and positions. It renders each card
+twice in both themes, compares complete SVG files and checks the pixels
+of independently decoded PNGs at 1× and 4×. The multilingual glyph
+references use HarfBuzz with kerning disabled, numeric glyph IDs and
+UTF-8 clusters.
+
+Set `VESPER_BLESS_SHOT=1` to regenerate the SVG and pixel goldens for an
+intended rendering change. Update `KEY_CONTEXT` in the shot tool when the
+rendering changes invalidate cached cards.
+
+`aspect acceptance measure-shot -- transaction.vsp` reports the uncached
+render time, dimensions and byte count for SVG and for PNG at 1×, 2× and
+4×. It takes a file name from `tests/fixtures/shot`. The default
+`wal_txn.vsp` example exercises the compiler's handling of an incomplete
+snippet. When the compiler declines its query, the task reports the error
+and stops without recording a timing.

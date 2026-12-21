@@ -35,7 +35,7 @@
 //! varies: IPRIOLEN is 8 (QEMU's choice); a reserved source mode (2 or 3)
 //! is stored as Inactive; a Detached or Inactive source's rectified input
 //! is 0. QEMU 8.2.2 differs from the specification
-//! in four places that the cross-check test records (`tests/aia_qemu.rs`).
+//! in four places that the cross-check test records (`tests/host/aia_qemu.rs`).
 //!
 //! This is a software model of the register protocol; there is no RISC-V
 //! core and no bus timing. Guest files raise their bit of `hgeip`;

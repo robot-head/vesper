@@ -1,0 +1,91 @@
+// The type-checking fixture supplies an empty source. Its functions
+// must remain symbolic during proof generation, including via a wrapper.
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
+use @vesper-std/fs::{IoError, read};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+
+const DIRECTORY: Str = "packages/vesper-compiler/src";
+const SOURCE: Str = ".ves";
+const PARSE: Str = "parse_";
+const SYNTAX: Str = "syntax_";
+const GOOD: Str = "40 => tok(lparen_kind(), i, i + 1)";
+const DIRECT: Str = "40 => tok(lparen_kind(), i, i + 2)";
+const INDIRECT: Str = "40 => tok(lparen_kind(), i, i + 1 + extra())";
+const WRAPPER: Str = "fn extra() -> i64 { source_len() }";
+const NEWLINE: u8 = 10;
+const EMPTY_SOURCE_MODULE: Str = "\nfn source_len() -> i64 { 0 }\nfn source_byte(i: i64) -> i64 { if i < 0 || i >= 0 { -1 } else { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { -1 } with { return v => v, raise(e, r) => -1, } } with { return v => v, raise(e, r) => -1, } } }\n";
+const REFERENCES: Str = "\nfn ref_tok(kind: i64, start: i64, end: i64) -> Tok { Tok { kind: kind, start: start, end: end } }\nfn ref_fail_tok(d: Diag) -> Tok eff [Fail[Diag]] { let r: Result[Tok, Diag] = Err(d); r? }\nfn ref_fail_i(d: Diag) -> i64 eff [Fail[Diag]] { let r: Result[i64, Diag] = Err(d); r? }\n";
+
+pub copy enum Probe {
+    Original,
+    Direct,
+    Indirect,
+}
+
+pub fn join(in dir: Str, in name: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in "/");
+    path.push_str(in name);
+    path
+}
+
+fn selected(in name: Str) -> bool {
+    for expected in [
+        "lexer.ves", "cursor.ves", "types_items.ves", "expressions.ves", "driver.ves",
+    ] {
+        if name == expected {
+            return true;
+        }
+    }
+    let text = name.as_bytes();
+    ends_with(in text, in SOURCE.as_bytes())
+        && (starts_with(in text, in PARSE.as_bytes()) || starts_with(in text, in SYNTAX.as_bytes()))
+}
+
+pub fn frontend(in repo: Str) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let dir = join(in repo, in DIRECTORY);
+    let listing = list_dir(in dir.as_str());
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..entry_count(in listing) {
+        if let Option::Some(name) = entry_path(in listing, i) {
+            if selected(in name.as_str()) {
+                let file = join(in dir.as_str(), in name.as_str());
+                let data = read(in file.as_str());
+                if !text.is_empty() {
+                    text.push(NEWLINE);
+                }
+                text.extend(in data.as_slice());
+            }
+        }
+    }
+    text
+}
+
+pub fn fixture(in text: Slice[u8], probe: Probe) -> Option[ChunkSeq[u8]] {
+    let start = find(in text, in GOOD.as_bytes())?;
+    let end = start +% GOOD.len();
+    if find(in text[end..text.len()], in GOOD.as_bytes()).is_some() {
+        return Option::None;
+    }
+    let mut data = ChunkSeq::new[u8]();
+    if probe == Probe::Original {
+        data.extend(in text);
+        data.extend(in EMPTY_SOURCE_MODULE.as_bytes());
+        data.extend(in REFERENCES.as_bytes());
+    } else {
+        data.extend(in text[0..start]);
+        if probe == Probe::Direct {
+            data.extend(in DIRECT.as_bytes());
+        } else {
+            data.extend(in INDIRECT.as_bytes());
+        }
+        data.extend(in text[end..text.len()]);
+        data.push(NEWLINE);
+        if probe == Probe::Indirect {
+            data.extend(in WRAPPER.as_bytes());
+        }
+        data.extend(in EMPTY_SOURCE_MODULE.as_bytes());
+    }
+    Option::Some(data)
+}

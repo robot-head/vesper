@@ -1,0 +1,69 @@
+// Check every byte-table entry and 2,000 inputs spanning the slicing
+// tables and tails, then verify the zeroed checksum field on a real page.
+use @vesper-std/bytes::push_u32_le;
+use self::ops::{MAX_BYTE, PAGE_BYTES};
+use self::page_wire::{
+    CHECKSUM_SIZE,
+    CRC,
+    CRC_AT,
+    IMAGE,
+    PAGE_CRC,
+    command,
+    compare,
+    crc32c,
+    create,
+    empty,
+    filled,
+    run,
+};
+
+pub const CRC_CASE: Str = "crc32c_matches_a_bitwise_castagnoli_crc";
+const RANDOM_CASES: u64 = 2000;
+const LENGTH_RANGE: u64 = 300;
+const SEED: u64 = 0x000c3c32c004;
+const MULTIPLIER: u64 = 6364136223846793005;
+const LENGTH_SHIFT: u64 = 32;
+const BYTE_SHIFT: u64 = 56;
+
+fn draw(inout state: u64) -> u64 {
+    state = state *% MULTIPLIER +% 1;
+    state
+}
+
+pub fn reference_crc() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut setup = ChunkSeq::new[u8]();
+    create(inout setup, 3, 9);
+    empty(inout setup, in IMAGE);
+    let mut page = match run(in setup) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if page.len() != PAGE_BYTES {
+        return false;
+    }
+    let mut packet = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    let mut input = filled(LENGTH_RANGE, 0);
+    for value in 0..(MAX_BYTE +% 1) {
+        let _ = input.try_set(0, wrapping_u8(value));
+        let bytes = input.as_slice()[0..1];
+        command(inout packet, in CRC, in bytes);
+        push_u32_le(inout answer, crc32c(in bytes));
+    }
+    let mut state = SEED;
+    for _ in 0..RANDOM_CASES {
+        let length = (draw(inout state) >> LENGTH_SHIFT) % LENGTH_RANGE;
+        for i in 0..length {
+            let _ = input.try_set(i, wrapping_u8(draw(inout state) >> BYTE_SHIFT));
+        }
+        let bytes = input.as_slice()[0..length];
+        command(inout packet, in CRC, in bytes);
+        push_u32_le(inout answer, crc32c(in bytes));
+    }
+    command(inout packet, in PAGE_CRC, in page.as_slice());
+    for i in 0..CHECKSUM_SIZE {
+        let _ = page.try_set(CRC_AT +% i, 0);
+    }
+    push_u32_le(inout answer, crc32c(in page.as_slice()));
+    compare(in CRC_CASE, in packet, in answer.as_slice())
+}

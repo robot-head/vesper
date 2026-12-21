@@ -13,7 +13,7 @@
 //! the stream; the decoder never panics on untrusted bytes.
 //!
 //! The decoder has only been exercised on streams produced by the test
-//! encoder in `tests/ipt.rs`, written independently from the SDM tables. No
+//! encoder in `tests/host/ipt.rs`, written independently from the SDM tables. No
 //! trace from real hardware has been decoded (the development host has no
 //! `intel_pt` PMU).
 

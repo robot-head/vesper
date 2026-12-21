@@ -16,10 +16,11 @@ return pointer. `src/wasi.rs` serves them natively, so the runner takes the
 core module out of the component (`component::first_core_module`) or a bare
 core module (`VESPER_STAGE2_CORE=1`) and runs it itself.
 
-`tests/seed_core.rs` runs the seed both ways, as a component under
-`wasmtime-wasi` and as a core module here, and compares the bytes it writes.
-With `VESPER_STAGE2_RUNNER_FULL=1` it builds `@vesper/stage2` itself both
-ways: identical.
+[The seed host](tests/host/seed_core.rs) runs the seed as a component under
+`wasmtime-wasi` and as a core module here. The
+[Vesper test](../../tests/integration/stage2-runner/src/files.ves)
+compares the bytes the two runs write. With `VESPER_STAGE2_RUNNER_FULL=1`
+it also compares the two builds of `@vesper/stage2` itself.
 
 The runner links no Vesper native code generator: Stage 2 builders generate
 code with the SH7 backend inside the guest, and a module that imports
@@ -76,7 +77,8 @@ vesper-stage2-runner --report --memory-reservation 17179869184 \
   /w/aegis.o /w/aegis.iface /w/aegis.binding /w/vesper_aegis.status
 ```
 
-`tests/builder.rs` does this for `packages/vesper-aegis` and compares with the
+[The builder host](tests/host/builder.rs) does this for `packages/vesper-aegis`
+so the Vesper test can compare the files with those from the
 component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
 and a `wasmtime` on the PATH or `VESPER_WASMTIME`; skipped otherwise). Under
 Bazel its `test/builder` target (tag `stage2_builder`) runs the threaded

@@ -14,7 +14,9 @@ use self::call_graph::{
     READ_PROJECTIONS,
     call_argument,
     call_arity,
+    write_place,
 };
+use self::native::declared_value_type;
 use self::patterns::{CONSTRUCTOR_PATTERN_COUNT, PATTERN_HEADER_WORDS, pattern_payload};
 use self::region::{
     REGION_WORD_BYTES,
@@ -275,9 +277,36 @@ fn copy_payload(in low: L, ty: u32, depth: u64, inout nodes: u64) -> bool {
 // Pure selectors such as Option::unwrap_or can return a copy handle without
 // touching this region's cursor. Inout parameters could replace a known
 // binding. Do not propagate an allocation identity through the call result.
-fn preserves_timeline(in low: L, inst: InstRow) -> bool {
-    if call_arity(in low, inst) == NO_VALUE {
+fn preserves_timeline(in low: L, row: FnRow, inst: InstRow) -> bool {
+    let count = call_arity(in low, inst);
+    if count == NO_VALUE {
         return false;
+    }
+    if inst.op == Op::Indirect {
+        // The caller's checked arrow bounds the effects of every target.
+        // A closed pure row cannot advance or rewind this frame. Keep the
+        // result's origin unknown, as for a direct call.
+        // Region bodies are lifted functions. Their Place IR header
+        // carries the parameter count even without a named AST entry.
+        if row.hn == 0 {
+            return false;
+        }
+        let arguments = low.program.op(row.ha);
+        let ty = match declared_value_type(in low, row, arguments, low.program.op(inst.a)) {
+            Option::Some(ty) => ty,
+            Option::None => return false,
+        };
+        let arrow = low.ctx.types.node(ty);
+        if arrow.kind != TyKind::Fn || arrow.r2 != low.ctx.types.empty_row || w(arrow.n) != count {
+            return false;
+        }
+        for i in 0..count {
+            let pass = low.ctx.types.param_pass(ty, i);
+            if pass != TyPass::In && pass != TyPass::Sink {
+                return false;
+            }
+        }
+        return true;
     }
     let index = low.ast.fn_index(n32(low.program.op(inst.a)));
     if index >= low.ast.fns.len() {
@@ -297,6 +326,7 @@ fn preserves_timeline(in low: L, inst: InstRow) -> bool {
 
 fn timeline_instruction(
     in low: L,
+    row: FnRow,
     inst: InstRow,
     inout timeline: Timeline,
     inout plan.{boxes, bytes, changes, scope}: RegionPlan,
@@ -306,8 +336,8 @@ fn timeline_instruction(
         return false;
     }
     if op == RegionOp::Other {
-        if (inst.op == Op::Call && !preserves_timeline(in low, inst))
-            || inst.op == Op::Indirect
+        if ((inst.op == Op::Call || inst.op == Op::Indirect)
+            && !preserves_timeline(in low, row, inst))
             || inst.op == Op::Handle
             || inst.op == Op::Exit
             || inst.op == Op::Try
@@ -315,9 +345,10 @@ fn timeline_instruction(
             return false;
         }
         if inst.op == Op::Write {
-            // A write may replace a handle in a binding. Already evaluated
-            // operands are immutable, but a later read needs a fresh bind.
-            timeline.bindings.clear();
+            // Only the written root, including any projected field, loses
+            // its origin. A scalar accumulator cannot invalidate a mark.
+            let (root, _) = write_place(in low, n32(low.program.op(inst.a)));
+            timeline.bindings.push(Alias { source: w(root), origin: Origin::UnknownOrigin });
         } else if inst.op == Op::Tuple {
             if inst.n == 0 || low.program.op(inst.a) != (inst.n -% 1) {
                 return false;
@@ -415,7 +446,7 @@ pub fn prove_region_timeline(
         let top = timeline.top;
         let block = low.program.block(add(row.b0, index));
         for i in block.i0..add(block.i0, block.ic) {
-            if !timeline_instruction(in low, low.program.inst(i), inout timeline, inout plan) {
+            if !timeline_instruction(in low, row, low.program.inst(i), inout timeline, inout plan) {
                 return false;
             }
         }

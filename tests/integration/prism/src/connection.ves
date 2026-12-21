@@ -1,0 +1,211 @@
+// Verify ordering, short writes, shutdown accounting and request ownership.
+use @vesper-test/host::samples::{Checks, Occurs, Rule, observe, expect, compare};
+
+const EVERY_INPUT_SPLIT_AND_WRITE_SIZE_PRODUCES_EXACT_ORDERED_BYTES: Str = "connection/every_input_split_and_write_size_produces_exact_ordered_bytes";
+const SINGLE_BYTE_FEED_ISSUES_EACH_REQUEST_ONCE: Str = "connection/single_byte_feed_issues_each_request_once";
+const OUT_OF_ORDER_COMPLETION_WAITS_FOR_EARLIER_RESPONSES: Str = "connection/out_of_order_completion_waits_for_earlier_responses";
+const STALE_DUPLICATE_AND_FOREIGN_SUBMISSIONS_RETURN_THE_RESPONSE_UNCHANGED: Str = "connection/stale_duplicate_and_foreign_submissions_return_the_response_unchanged";
+const APPLICATION_CLOSE_IN_A_PIPELINE_ABANDONS_LATER_REQUESTS_WITH_OWNERS: Str = "connection/application_close_in_a_pipeline_abandons_later_requests_with_owners";
+const MALFORMED_LATER_REQUEST_IS_ANSWERED_IN_ORDER_AND_NEVER_RESCANNED: Str = "connection/malformed_later_request_is_answered_in_order_and_never_rescanned";
+const EOF_DRAINS_COMPLETE_REQUESTS_AND_CLOSES_WITHOUT_RESYNCHRONIZING: Str = "connection/eof_drains_complete_requests_and_closes_without_resynchronizing";
+const WRITE_FAILURE_SHUTDOWN_RETURNS_EVERY_UNSENT_BYTE_EXACTLY_ONCE: Str = "connection/write_failure_shutdown_returns_every_unsent_byte_exactly_once";
+const SHUTDOWN_RETAINS_BLOCKED_RESPONSES_AND_AWAITING_IDS: Str = "connection/shutdown_retains_blocked_responses_and_awaiting_ids";
+const ENCODE_ERRORS_AND_OUTBOUND_LIMIT_RETURN_THE_RESPONSE_AND_KEEP_THE_SLOT: Str = "connection/encode_errors_and_outbound_limit_return_the_response_and_keep_the_slot";
+const HEAD_AND_BODY_FORBIDDEN_STATUSES_FOLLOW_THE_ASSOCIATED_REQUEST: Str = "connection/head_and_body_forbidden_statuses_follow_the_associated_request";
+const INPUT_AND_IN_FLIGHT_BOUNDS_APPLY_BACKPRESSURE_WITHOUT_POISONING: Str = "connection/input_and_in_flight_bounds_apply_backpressure_without_poisoning";
+const OUTPUT_OVERRUN_IS_REJECTED_WITHOUT_CHANGING_STATE: Str = "connection/output_overrun_is_rejected_without_changing_state";
+const INVALID_CONNECTION_LIMITS_ARE_REJECTED: Str = "connection/invalid_connection_limits_are_rejected";
+const OUT_OF_ORDER_COMPLETIONS_CANNOT_STARVE_THE_EARLIEST_RESPONSE: Str = "connection/out_of_order_completions_cannot_starve_the_earliest_response";
+
+fn check_response_for(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "response_for.POST body", Rule::Equal, in "", Occurs::Optional);
+}
+
+pub fn connection(in name: Str, inout tests: Checks) -> bool eff [Alloc] {
+    if name.as_bytes()
+        .eq(in EVERY_INPUT_SPLIT_AND_WRITE_SIZE_PRODUCES_EXACT_ORDERED_BYTES.as_bytes())
+    {
+        check_response_for(inout tests);
+        observe(inout tests, in "issued", Rule::Value, in "4", Occurs::Repeated);
+        observe(inout tests, in "closing", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "wire", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "closed", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "outbound bytes", Rule::Value, in "0", Occurs::Repeated);
+        observe(inout tests, in "unsent empty", Rule::Value, in "true", Occurs::Repeated);
+        observe(inout tests, in "awaiting empty", Rule::Value, in "true", Occurs::Repeated);
+        observe(
+            inout tests,
+            in "unprocessed input",
+            Rule::StartsWithReference,
+            in "",
+            Occurs::Repeated,
+        );
+        observe(inout tests, in "discarded plus unprocessed", Rule::Equal, in "", Occurs::Repeated);
+        return true;
+    }
+    if name.as_bytes().eq(in SINGLE_BYTE_FEED_ISSUES_EACH_REQUEST_ONCE.as_bytes()) {
+        expect(inout tests, in "sequences", in "[0, 1, 2]");
+        compare(inout tests, in "connection.state");
+        return true;
+    }
+    if name.as_bytes().eq(in OUT_OF_ORDER_COMPLETION_WAITS_FOR_EARLIER_RESPONSES.as_bytes()) {
+        check_response_for(inout tests);
+        expect(inout tests, in "connection.pending output.is empty", in "true");
+        compare(inout tests, in "connection.retained outbound bytes");
+        compare(inout tests, in "out.written");
+        compare(inout tests, in "connection.state");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in STALE_DUPLICATE_AND_FOREIGN_SUBMISSIONS_RETURN_THE_RESPONSE_UNCHANGED.as_bytes())
+    {
+        check_response_for(inout tests);
+        compare(inout tests, in "error.kind");
+        compare(inout tests, in "error.response");
+        compare(inout tests, in "error.kind 2");
+        compare(inout tests, in "error.response 2");
+        compare(inout tests, in "connection.retained outbound bytes");
+        compare(inout tests, in "error.kind 3");
+        compare(inout tests, in "error.response 3");
+        compare(inout tests, in "error.kind 4");
+        compare(inout tests, in "out.written");
+        expect(inout tests, in "other.in flight", in "1");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in APPLICATION_CLOSE_IN_A_PIPELINE_ABANDONS_LATER_REQUESTS_WITH_OWNERS.as_bytes())
+    {
+        expect(inout tests, in "issued.len", in "4");
+        compare(inout tests, in "connection.state");
+        expect(inout tests, in "abandoned.len", in "2");
+        compare(inout tests, in "abandoned 0.id");
+        expect(inout tests, in "abandoned 0.response.is none", in "true");
+        compare(inout tests, in "abandoned 1.id");
+        observe(inout tests, in "abandoned response length", Rule::Greater, in "", Occurs::Once);
+        compare(inout tests, in "error.kind");
+        compare(inout tests, in "connection.receive A");
+        expect(inout tests, in "poll after close", in "true");
+        compare(inout tests, in "out.written");
+        compare(inout tests, in "connection.state 2");
+        compare(inout tests, in "shutdown.discarded input");
+        expect(inout tests, in "unsent empty", in "true");
+        expect(inout tests, in "blocked empty", in "true");
+        expect(inout tests, in "awaiting empty", in "true");
+        expect(inout tests, in "abandoned empty", in "true");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in MALFORMED_LATER_REQUEST_IS_ANSWERED_IN_ORDER_AND_NEVER_RESCANNED.as_bytes())
+    {
+        check_response_for(inout tests);
+        observe(inout tests, in "connection.receive input", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "failure reported", Rule::Value, in "true", Occurs::Repeated);
+        observe(inout tests, in "terminal state", Rule::Value, in "true", Occurs::Repeated);
+        observe(inout tests, in "connection.failure", Rule::Equal, in "", Occurs::Repeated);
+        observe(
+            inout tests,
+            in "connection.pending output.is empty",
+            Rule::Value,
+            in "true",
+            Occurs::Repeated,
+        );
+        observe(inout tests, in "out.written", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "connection.state", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "shutdown.failure", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "retained suffix", Rule::Value, in "true", Occurs::Repeated);
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in EOF_DRAINS_COMPLETE_REQUESTS_AND_CLOSES_WITHOUT_RESYNCHRONIZING.as_bytes())
+    {
+        check_response_for(inout tests);
+        expect(inout tests, in "EOF", in "true");
+        compare(inout tests, in "connection.receive A");
+        compare(inout tests, in "out.written");
+        compare(inout tests, in "connection.state");
+        expect(inout tests, in "issued.len", in "1");
+        expect(inout tests, in "partial EOF", in "true");
+        compare(inout tests, in "out.written 2");
+        compare(inout tests, in "connection.state 2");
+        compare(inout tests, in "connection.shutdown.unprocessed input");
+        expect(inout tests, in "idle EOF", in "true");
+        compare(inout tests, in "connection.state 3");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in WRITE_FAILURE_SHUTDOWN_RETURNS_EVERY_UNSENT_BYTE_EXACTLY_ONCE.as_bytes())
+    {
+        check_response_for(inout tests);
+        observe(inout tests, in "error.kind", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "shutdown.awaiting", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "unsent.written", Rule::Value, in "0", Occurs::Repeated);
+        observe(inout tests, in "partial write", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "reconstructed output", Rule::Equal, in "", Occurs::Repeated);
+        return true;
+    }
+    if name.as_bytes().eq(in SHUTDOWN_RETAINS_BLOCKED_RESPONSES_AND_AWAITING_IDS.as_bytes()) {
+        check_response_for(inout tests);
+        compare(inout tests, in "shutdown.awaiting");
+        expect(inout tests, in "shutdown.blocked.len", in "1");
+        compare(inout tests, in "shutdown.blocked 0.0");
+        compare(inout tests, in "blocked.into bytes");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in ENCODE_ERRORS_AND_OUTBOUND_LIMIT_RETURN_THE_RESPONSE_AND_KEEP_THE_SLOT.as_bytes())
+    {
+        observe(inout tests, in "error.kind", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "error.response", Rule::Equal, in "", Occurs::Repeated);
+        compare(inout tests, in "error.kind 2");
+        compare(inout tests, in "error.response 2");
+        expect(inout tests, in "connection.retained outbound bytes", in "0");
+        compare(inout tests, in "error.kind 3");
+        expect(inout tests, in "connection.retained outbound bytes 2", in "0");
+        expect(inout tests, in "response head", in "true");
+        expect(inout tests, in "response trailer", in "true");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in HEAD_AND_BODY_FORBIDDEN_STATUSES_FOLLOW_THE_ASSOCIATED_REQUEST.as_bytes())
+    {
+        compare(inout tests, in "out.written");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in INPUT_AND_IN_FLIGHT_BOUNDS_APPLY_BACKPRESSURE_WITHOUT_POISONING.as_bytes())
+    {
+        compare(inout tests, in "accepted");
+        expect(inout tests, in "connection.receive", in "0");
+        expect(inout tests, in "request backpressure", in "true");
+        compare(inout tests, in "connection.receive 2");
+        expect(inout tests, in "next request", in "true");
+        expect(inout tests, in "following request", in "true");
+        compare(inout tests, in "connection.state");
+        return true;
+    }
+    if name.as_bytes().eq(in OUTPUT_OVERRUN_IS_REJECTED_WITHOUT_CHANGING_STATE.as_bytes()) {
+        check_response_for(inout tests);
+        compare(inout tests, in "connection.advance output");
+        compare(inout tests, in "connection.pending output");
+        compare(inout tests, in "connection.pending output len");
+        expect(inout tests, in "connection.pending output.is empty", in "true");
+        expect(inout tests, in "connection.advance output 0", in "Ok(())");
+        return true;
+    }
+    if name.as_bytes().eq(in INVALID_CONNECTION_LIMITS_ARE_REJECTED.as_bytes()) {
+        expect(inout tests, in "invalid input limit", in "true");
+        expect(inout tests, in "invalid in-flight limit", in "true");
+        expect(inout tests, in "invalid output limit", in "true");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in OUT_OF_ORDER_COMPLETIONS_CANNOT_STARVE_THE_EARLIEST_RESPONSE.as_bytes())
+    {
+        compare(inout tests, in "error.kind");
+        expect(inout tests, in "connection.pending output.is empty", in "true");
+        observe(inout tests, in "one.len", Rule::AtMost, in "", Occurs::Once);
+        compare(inout tests, in "out.written");
+        return true;
+    }
+    false
+}

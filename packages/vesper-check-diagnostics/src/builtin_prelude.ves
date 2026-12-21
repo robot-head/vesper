@@ -38,6 +38,7 @@ use @vesper/check-collect::{
     CoreTraitScope,
     bound_core_bytes,
     builtin_traits_prelude,
+    core_helpers_used,
     core_trait_scope,
     core_trait_suffix,
     may_name_builtins,
@@ -360,6 +361,9 @@ fn derive_scope(in a: Ast) -> CoreTraitScope {
     let mut scope = core_trait_scope();
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
+        if it.kind == I_ADT && name_is(in a, adt_at(in a, it.node).name, "Ordering") {
+            scope.ordering = true;
+        }
         if it.kind != I_TRAIT {
             continue;
         }
@@ -378,7 +382,7 @@ fn derive_scope(in a: Ast) -> CoreTraitScope {
 fn wanted(in a: Ast) -> bool {
     if declares_builtin(in a) {
         let scope = derive_scope(in a);
-        if scope.eq || scope.ord || scope.hash {
+        if scope.eq || scope.ord || scope.hash || scope.ordering {
             for i in 0..a.m_items.len() {
                 let it = item_at(in a, i);
                 if it.kind == I_CONFORMANCE {
@@ -542,7 +546,17 @@ fn is_request(in a: Ast, c: ConfNode) -> bool {
         return false;
     }
     let r = trait_ref_at(in a, c.trait_ref);
-    r.package == none() && trait_index(in a, r.name) != NO_TRAIT && list_len(in a, r.args) == 0
+    let which = trait_index(in a, r.name);
+    if c.start != r.start {
+        let scope = derive_scope(in a);
+        if (scope.eq && which == TRAIT_EQ)
+            || (scope.ord && which == TRAIT_ORD)
+            || (scope.hash && which == TRAIT_HASH)
+        {
+            return false;
+        }
+    }
+    r.package == none() && which != NO_TRAIT && list_len(in a, r.args) == 0
 }
 
 // The first variant's fields of a struct.
@@ -1175,7 +1189,8 @@ fn derived_items(
         spans.push(d.end);
     }
     let mut scope = derive_scope(in a);
-    if !scope.eq && !scope.ord && !scope.hash {
+    scope.helpers = core_helpers_used(in source.as_bytes());
+    if !scope.eq && !scope.ord && !scope.hash && !scope.ordering && !scope.helpers {
         return tail;
     }
     scope.suffix = core_trait_suffix(in source.as_bytes(), 0);
@@ -1331,6 +1346,21 @@ fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
 // fixed prelude is appended).
 const NO_ITEM: u64 = 18446744073709551615;
 
+const REQUEST_SPAN_WORDS: u64 = 2;
+
+// The second lowering contains both user declarations and the injected
+// prelude. Its generated traits cannot shadow the original requests. Only
+// remove a conformance the first pass actually answered.
+fn answered_request(in spans: ChunkSeq[u32], c: ConfNode) -> bool {
+    for i in 0..(spans.len() / REQUEST_SPAN_WORDS) {
+        let at = i *% REQUEST_SPAN_WORDS;
+        if word32(in spans, at) == c.start && word32(in spans, at +% 1) == c.end {
+            return true;
+        }
+    }
+    false
+}
+
 // The injected module as lowered: the derive requests removed
 // (`builtin_traits::prelude` strips them) and each derived conformance written
 // at the span of the request it answers. The second answer is the index of the
@@ -1342,7 +1372,7 @@ pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u6
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
         let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
-        if it.kind == I_CONFORMANCE && is_request(in a, conf_at(in a, it.node)) {
+        if it.kind == I_CONFORMANCE && answered_request(in spans, conf_at(in a, it.node)) {
             continue;
         }
         if it.kind == I_ADT
@@ -1355,7 +1385,7 @@ pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u6
     }
     // The derived conformances follow the fixed builtins and precede the
     // optional Telemetrable trait.
-    let derived = spans.len() / 2;
+    let derived = spans.len() / REQUEST_SPAN_WORDS;
     let mut derived_end = items.len();
     if derived != 0 && derived_end != 0 {
         let last = a.items.get_or(
@@ -1385,8 +1415,8 @@ pub fn lowered_injection(sink lowered: Ast, in spans: ChunkSeq[u32]) -> (Ast, u6
             wheres: c.wheres,
             assoc: c.assoc,
             methods: c.methods,
-            start: word32(in spans, j *% 2),
-            end: word32(in spans, (j *% 2) +% 1),
+            start: word32(in spans, j *% REQUEST_SPAN_WORDS),
+            end: word32(in spans, (j *% REQUEST_SPAN_WORDS) +% 1),
         };
         let _ = a.confs.set(idx_from_raw[ConfNode](it.node), patched);
     }

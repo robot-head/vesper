@@ -5,7 +5,7 @@
 //! boundary copies: in the Vesper build they hold the binding's `#[repr(C)]`
 //! mirrors (`binding::repr::Gauge`, `binding::repr::Sample`), so every call
 //! passes a pointer to the caller's own storage. In the Rust build they hold
-//! the plain Rust values. `tests/gauge.rs` runs unchanged against both.
+//! the plain Rust values. `tests/host/gauge.rs` runs unchanged against both.
 
 /// The direction of the last reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

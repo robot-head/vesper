@@ -1,0 +1,164 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+use self::binary::{WORD_BYTES, floats, value};
+use self::forward::{LAYERS, VOCAB};
+use self::generation::{MODEL, prefix};
+
+const MAPPED: Str = "gguf_py_q8_0_model_maps_zero_copy_and_matches_our_q8_0_bit_for_bit";
+const FP32: Str = "fp32_gguf_and_safetensors_round_trips_reproduce_the_reference_text";
+const QUANTIZED: Str = "quantized_formats_through_their_containers";
+const INVALID: Str = "malformed_model_containers_are_typed_errors";
+const LOGITS: Str = "block_formats_track_fp32_logits_on_a_model_wide_enough_for_q4_k";
+const INTERLEAVED: Str = "Interleaved";
+const HALF: Str = "Half";
+const HF: Str = "(8, 4, 512)";
+const FP8: Str = "F8E4M3";
+const MISSING: Str = "MissingTensor(";
+const UNSUPPORTED: Str = "Unsupported(";
+const ARCH: Str = "Unsupported(\"GGUF architecture interop\")";
+const RATIO: Str = "Shape(\"invalid GQA ratio\")";
+const PARTIAL: Str = "Unsupported(\"partial rotary embedding\")";
+const DIMENSION: Str = "Malformed(\"dim\")";
+const DEPTH: Str = "Limit(\"layers\")";
+const NORM: Str = "MissingTensor(\"blk.5.attn_norm.weight\")";
+const EPSILON: Str = "InvalidEpsilon";
+const INTEGER: Str = "Malformed(\"GGUF integer metadata\")";
+const UNUSED: Str = "Unsupported(\"unused GGUF tensor rope_freqs.weight\")";
+const KEYS: Str = "Shape(\"attn_k\")";
+const NAN: Str = "NonFinite";
+const MULTIPLE: Str = "Shape(\"dim must be a multiple of heads\")";
+const PARAMS: Str = "Malformed(\"safetensors hyperparameters\")";
+const GATE: Str = "MissingTensor(\"model.layers.0.mlp.gate_proj.weight\")";
+const WEIGHTS_PER_LAYER: u64 = 7;
+const WIDTH: u64 = 64;
+const NORMALIZATIONS: u64 = 2;
+const ROTATION_BASE: f32 = 10000.0;
+const RMS_EPSILON: f32 = 0.00001;
+const GGUF_FORMATS: u64 = 6;
+const SYNTHETIC_VOCAB: u64 = 96;
+
+fn mapped(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true)
+        || !text(inout r, in data, in MODEL)
+        || !flag(inout r, in data, true)
+        || !text(inout r, in data, in INTERLEAVED)
+        || number(inout r, in data) != LAYERS
+        || !same(inout r, in data)
+        || !same(inout r, in data)
+        || !same(inout r, in data)
+    {
+        return false;
+    }
+    for _ in 0..(LAYERS *% WEIGHTS_PER_LAYER +% 1) {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+    }
+    let borrowed = number(inout r, in data);
+    let total = number(inout r, in data);
+    let owned = (LAYERS *% NORMALIZATIONS +% 1) *% WIDTH *% WORD_BYTES;
+    if total < owned || borrowed != total -% owned || number(inout r, in data) != VOCAB {
+        return false;
+    }
+    for _ in 0..VOCAB {
+        if !same(inout r, in data) || !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fp32(inout r: Reader, in data: Slice[u8]) -> bool {
+    same(inout r, in data)
+        && same(inout r, in data)
+        && same(inout r, in data)
+        && same(inout r, in data)
+        && text(inout r, in data, in HF)
+        && number(inout r, in data) == widen_u64(to_bits_f32(ROTATION_BASE))
+        && number(inout r, in data) == widen_u64(to_bits_f32(RMS_EPSILON))
+        && text(inout r, in data, in FP8)
+        && text(inout r, in data, in FP8)
+        && flag(inout r, in data, false)
+        && text(inout r, in data, in HALF)
+        && number(inout r, in data) > 0
+        && same(inout r, in data)
+}
+
+fn variant(inout r: Reader, in data: Slice[u8], in tag: Str) -> bool {
+    let v = frame(inout r, in data);
+    starts_with(in data[v.lo..v.hi], in tag.as_bytes())
+}
+
+fn malformed(inout r: Reader, in data: Slice[u8]) -> bool {
+    flag(inout r, in data, true)
+        && text(inout r, in data, in ARCH)
+        && variant(inout r, in data, in MISSING)
+        && text(inout r, in data, in RATIO)
+        && text(inout r, in data, in PARTIAL)
+        && text(inout r, in data, in DIMENSION)
+        && text(inout r, in data, in DEPTH)
+        && text(inout r, in data, in NORM)
+        && text(inout r, in data, in EPSILON)
+        && text(inout r, in data, in INTEGER)
+        && text(inout r, in data, in UNUSED)
+        && text(inout r, in data, in KEYS)
+        && text(inout r, in data, in NAN)
+        && text(inout r, in data, in MULTIPLE)
+        && text(inout r, in data, in PARAMS)
+        && variant(inout r, in data, in MISSING)
+        && text(inout r, in data, in GATE)
+}
+
+fn logits(inout r: Reader, in data: Slice[u8]) -> bool {
+    let base = floats(inout r, in data, SYNTHETIC_VOCAB);
+    let minima: [f64; 8] = [0.99999, 0.9999, 0.9999, 0.999, 0.995, 0.99, 0.99, 0.98];
+    for i in 0..minima.len() {
+        if number(inout r, in data) != 0 {
+            return false;
+        }
+        let actual = floats(inout r, in data, SYNTHETIC_VOCAB);
+        let mut dot: f64 = 0.0;
+        let mut aa: f64 = 0.0;
+        let mut bb: f64 = 0.0;
+        for k in 0..SYNTHETIC_VOCAB {
+            let a = widen_f64(value(in data, base, k));
+            let b = widen_f64(value(in data, actual, k));
+            dot = dot + a * b;
+            aa = aa + a * a;
+            bb = bb + b * b;
+        }
+        if !(dot / (sqrt(aa) * sqrt(bb)) >= minima[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn models(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    if name == MAPPED {
+        return mapped(inout r, in data);
+    }
+    if name == FP32 {
+        return fp32(inout r, in data);
+    }
+    if name == QUANTIZED {
+        let minima: [u64; 8] = [32, 32, 16, 1, 1, 1, 16, 1];
+        for i in 0..minima.len() {
+            if i < GGUF_FORMATS {
+                if !same(inout r, in data) {
+                    return false;
+                }
+            } else if !variant(inout r, in data, in UNSUPPORTED) {
+                return false;
+            }
+            if !prefix(inout r, in data, minima[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == INVALID {
+        return malformed(inout r, in data);
+    }
+    name == LOGITS && logits(inout r, in data)
+}

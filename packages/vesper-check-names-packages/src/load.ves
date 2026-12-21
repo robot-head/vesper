@@ -55,6 +55,7 @@ use @vesper/ast::lower::{
     lower_package_source_tests,
     lower_source,
 };
+use @vesper/check-data::names::{CORE_TRAIT_INTERNAL_PREFIX, CORE_TRAIT_SOURCE_PREFIX};
 use @vesper/check-data::util::{
     return_vector,
     stage2_heap_limit,
@@ -70,6 +71,7 @@ use self::constants::collect_constants;
 use self::rename::conf_at;
 use self::resolve::{generator_trait_prelude, is_generated};
 use self::state::{
+    Binding,
     SourceSegment,
     St,
     at32,
@@ -89,8 +91,45 @@ use self::state::{
     no_help,
     none,
     pair,
+    push_sym,
+    sym_byte,
+    sym_len,
+    sym_slice,
+    sym_starts,
     w,
 };
+
+// Only the compiler-owned prelude can establish a core definition. Each
+// ordinary module gets the same default unless it binds the name itself.
+fn core_default(inout loader: St, module: u32, source: u32, kind: u8) {
+    if !sym_starts(in loader, source, in CORE_TRAIT_SOURCE_PREFIX) {
+        // The unshadowed prelude keeps the constructors of Ordering
+        // unmangled. These names remain in scope even if a dependency
+        // declares a separate enum containing a variant of the same name.
+        if kind == kind_value() {
+            let binding = Binding { definition: pair(module, source), lowered: source, kind };
+            loader.core_defaults.insert(source, binding);
+        }
+        return;
+    }
+    let mut start = CORE_TRAIT_SOURCE_PREFIX.len();
+    let end = sym_len(in loader, source);
+    while start < end && sym_byte(in loader, source, start) == b'_' {
+        start = inc(start);
+    }
+    let short = sym_slice(inout loader, source, start, end);
+    let lowered = if kind == kind_trait() {
+        let mut internal = String::new();
+        internal.push_str(in CORE_TRAIT_INTERNAL_PREFIX);
+        push_sym(in loader, short, inout internal);
+        intern_str(inout loader, in internal.as_str())
+    } else {
+        source
+    };
+    let binding = Binding { definition: pair(module, source), lowered, kind };
+    loader.core_defaults.insert(short, binding);
+    loader.core_defaults.insert(source, binding);
+}
 
 fn rd(in bytes: Slice[u8], inout pos: u64) -> u64 {
     let word = match bytes.try_read_u64_le(pos) {
@@ -549,6 +588,7 @@ pub fn item_name(in ast: Ast, item: ItemNode) -> (u32, u8) {
 // `Resolver::new` for `module`: its item kinds and `pub` names, its
 // imports and its enums.
 pub fn collect(inout loader: St, in ast: Ast, module: u32) {
+    let prelude = generator_trait_prelude(in loader, module);
     loader.mod_items_first.push(n32(loader.item_list.len()));
     let first = loader.item_list.len();
     for i in 0..ast.m_items.len() {
@@ -558,16 +598,20 @@ pub fn collect(inout loader: St, in ast: Ast, module: u32) {
             let global_name = tr(inout loader, in ast, name);
             loader.item_kind.insert(pair(module, global_name), kind);
             loader.item_list.push(global_name);
+            if prelude && kind == kind_both() {
+                core_default(inout loader, module, global_name, kind);
+            }
             if (kind == kind_trait() && trait_public(in ast, item_row.node))
                 || (kind == kind_model() && conf_at(in ast, item_row.node).public)
             {
                 loader.public.insert(pair(module, global_name), 1);
             }
-        } else if kind == kind_trait() && generator_trait_prelude(in loader, module) {
+        } else if kind == kind_trait() && prelude {
             // Keep builtin traits out of source bindings. Synthetic
             // conformances resolve their canonical name through this table.
             let global_name = tr(inout loader, in ast, name);
             loader.item_kind.insert(pair(module, global_name), kind);
+            core_default(inout loader, module, global_name, kind);
         }
         if item_row.kind == 1 {
             let adt = adt_at(in ast, item_row.node);
@@ -585,6 +629,9 @@ pub fn collect(inout loader: St, in ast: Ast, module: u32) {
                         variant_name(in ast, list_at(in ast, adt.variants, k)),
                     );
                     loader.enum_variants.push(variant);
+                    if prelude {
+                        core_default(inout loader, module, variant, kind_value());
+                    }
                 }
             }
         }

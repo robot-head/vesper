@@ -2,6 +2,7 @@ load("@rules_rs//rs:cargo_build_script.bzl", "cargo_build_script")
 load("@rules_rs//rs/private:all_crate_deps.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@vesper_cargo//:packages.bzl", "PACKAGES")
+load("//tools/bazel:anvil_local_test.bzl", "anvil_local_test")
 load("//tools/bazel:cargo_test.bzl", "cargo_test")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
@@ -28,6 +29,13 @@ filegroup(
 )
 
 vesper_crate(
+    extra_integration_compile_data = [
+        "//tests/integration/host:runner.rs",
+        "//tests/integration/host:samples.rs",
+        "//tests/integration/host:trace.rs",
+    ],
+    extra_test_path_binaries = ["//tests/integration/prism-h3:verdict"],
+    test_env = {"VESPER_PRISM_H3_VERDICT": "vesper-prism-h3-verdict"},
     build_script_data = [
         ":h3_endpoint",
         ":h3_endpoint_binding",
@@ -47,12 +55,12 @@ vesper_crate(
 # object per ported module. :port_divergence_detected expects the test that
 # guards each module to fail against it.
 DIVERGENT = {
-    "decoder": ("decoder", "let a = wrapping_add(base, index);", "let a = wrapping_add(base, inc(index));"),
+    "decoder": ("decoder", "let a = base +% index;", "let a = base +% inc(index);"),
     "encoder": ("encoder", "inc(ric % full)", "ric % full"),
-    "huffman": ("huffman", "out.try_set(at, wrapping_u8(shl(acc, pad) | wrapping_sub(bit(pad), 1)));", "out.try_set(at, wrapping_u8(shl(acc, pad)));"),
-    "prefix": ("prefix", "used: wrapping_sub(inc(i), at)", "used: wrapping_sub(i, at)"),
-    "table": ("table", "wrapping_sub(t.inserted, table_len(in t))", "wrapping_sub(t.inserted, inc(table_len(in t)))"),
-    "varint": ("varint", "if v < VI1_LIMIT {", "if v <= VI1_LIMIT {"),
+    "huffman": ("huffman", "out.try_set(at, wrapping_u8(shl(acc, pad) | (bit(pad) -% 1)));", "out.try_set(at, wrapping_u8(shl(acc, pad)));"),
+    "prefix": ("prefix", "used: inc(i) -% at", "used: i -% at"),
+    "table": ("table", "t.inserted -% table_len(in t)", "t.inserted -% inc(table_len(in t))"),
+    "varint": ("varint", "if v < VI1_LIMIT {\n        r#out.push(wrapping_u8(v));", "if v <= VI1_LIMIT {\n        r#out.push(wrapping_u8(v));"),
     "frame": ("frame", "if n.used == p.len() {", "if n.used <= p.len() {"),
     "priority": ("priority", "item.kind == ITEM_INTEGER && item.mag <= MAX_URGENCY", "item.kind == ITEM_INTEGER && item.mag <= URGENCY_LEVELS"),
     "message": ("message", "if hosts > 1 {", "if hosts > 2 {"),
@@ -154,17 +162,29 @@ rust_library(
     ],
 )
 
+_OBSERVER_INPUTS = [
+    "//tests/integration/host:runner.rs",
+    "//tests/integration/host:samples.rs",
+    "//tests/integration/host:trace.rs",
+]
+
+_VERDICT = "//tests/integration/prism-h3:verdict"
+
 rust_test(
     name = "endpoint_standalone",
     srcs = [
-        "tests/endpoint_standalone.rs",
+        "tests/host/client.rs",
+        "tests/host/endpoint_standalone.rs",
+        "tests/host/observations.rs",
         "tests/support/endpoint.rs",
         "tests/support/wire.rs",
     ],
-    compile_data = glob(["tests/fixtures/*.der"]),
+    compile_data = _OBSERVER_INPUTS + glob(["tests/fixtures/*.der"]),
     crate_name = "endpoint_standalone",
-    crate_root = "tests/endpoint_standalone.rs",
+    crate_root = "tests/host/endpoint_standalone.rs",
+    data = [_VERDICT],
     edition = "2024",
+    env = {"VESPER_PRISM_H3_VERDICT": "$(rootpath %s)" % _VERDICT},
     deps = [
         ":standalone_port",
         "//crates/vesper-port-abi",
@@ -197,10 +217,10 @@ CHECKS = {
     (
         rust_test(
             name = "_port_%s%s.bin" % (test, suffix),
-            srcs = ["tests/%s.rs" % test] + glob(["tests/support/*.rs"]),
-            compile_data = [obj],
+            srcs = ["tests/host/%s.rs" % test, "tests/host/client.rs", "tests/host/observations.rs"] + glob(["tests/support/*.rs"]),
+            compile_data = [obj] + _OBSERVER_INPUTS,
             crate_name = test + suffix,
-            crate_root = "tests/%s.rs" % test,
+            crate_root = "tests/host/%s.rs" % test,
             data = glob(["tests/fixtures/**"]),
             edition = "2024",
             rustc_env = {"CARGO_MANIFEST_DIR": "."},
@@ -211,6 +231,8 @@ CHECKS = {
         cargo_test(
             name = "port_%s%s_test" % (test, suffix),
             cwd = package_name(),
+            env = {"VESPER_PRISM_H3_VERDICT": "vesper-prism-h3-verdict"},
+            path_binaries = [_VERDICT],
             tags = [
                 "manual",
                 "no-remote-exec",
@@ -224,18 +246,17 @@ CHECKS = {
     ]
 ]
 
-rust_test(
+anvil_local_test(
     name = "port_divergence_detected",
-    srcs = ["tests/divergence.rs"],
-    data = [":_port_%s_divergent_%s.bin" % (CHECKS[m], m) for m in DIVERGENT] + glob(["tests/fixtures/**"]),
-    edition = "2024",
-    env = dict(
-        {
-            "VESPER_H3_DIVERGENT_%s" % m.upper(): "$(rootpath :_port_%s_divergent_%s.bin)" % (CHECKS[m], m)
+    binaries = {
+            ":_port_%s_divergent_%s.bin" % (CHECKS[m], m): "VESPER_H3_DIVERGENT_%s" % m.upper()
             for m in DIVERGENT
-        },
-        VESPER_H3_DIVERGENT_CWD = package_name(),
-    ),
+        } | {"//tests/integration/prism-h3:verdict": "VESPER_PRISM_H3_VERDICT"},
+    runner = "//tests/integration/port-divergence:runner",
+    test_env = {
+        "VESPER_DIVERGENCE_SUITE": "prism-h3",
+        "VESPER_H3_DIVERGENT_CWD": package_name(),
+    },
     tags = ["no-remote-exec"],
 )
 

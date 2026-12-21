@@ -1,0 +1,114 @@
+// Decode the packed row independently, normalize inputs once, then accumulate
+// scalar products in column order. Each arithmetic operation rounds to FP32.
+use @vesper-std/bytes::read_u16_le;
+use @vesper-test/host::trace::{Reader, Span, frame, number};
+use self::binary::{bits, expand, floats, value};
+
+const ELEMENTS: u64 = 32;
+const PACKED: u64 = 16;
+const BLOCK_BYTES: u64 = 18;
+const SCALE_BYTES: u64 = 2;
+const HIGH_SHIFT: u64 = 4;
+const NIBBLE: u64 = 15;
+const BIAS: f32 = 8.0;
+const EPSILON: f32 = 0.00001;
+const FUSED: u64 = 1;
+
+fn normalize(in data: Slice[u8], x: Span, norm: Span, cols: u64) -> ChunkSeq[u32] {
+    let mut ss: f32 = 0.0;
+    for i in 0..cols {
+        let a = value(in data, x, i);
+        ss = ss + a * a;
+    }
+    let inv = 1.0 / sqrt(ss / nearest_f32(cols) + EPSILON);
+    let mut scaled = ChunkSeq::with_capacity[u32](cols);
+    for i in 0..cols {
+        let a = value(in data, x, i);
+        let w = value(in data, norm, i);
+        scaled.push(to_bits_f32((a * inv) * w));
+    }
+    scaled
+}
+
+fn dequantize(in data: Slice[u8], start: u64, cols: u64) -> ChunkSeq[u32] {
+    let blocks = cols / ELEMENTS;
+    let mut weights = ChunkSeq::with_capacity[u32](cols);
+    for block in 0..blocks {
+        let at = start +% block *% BLOCK_BYTES;
+        let half = read_u16_le(in data, at).unwrap_or(0);
+        let scale = from_bits_f32(expand(widen_u64(half)));
+        for high in [false, true] {
+            for i in 0..PACKED {
+                let packed = widen_u64(data.try_get(at +% SCALE_BYTES +% i).unwrap_or(0));
+                let q = if high {
+                    packed >> HIGH_SHIFT
+                } else {
+                    packed & NIBBLE
+                };
+                weights.push(to_bits_f32(scale * (nearest_f32(q) - BIAS)));
+            }
+        }
+    }
+    weights
+}
+
+fn dot(in weights: Slice[u32], in activation: Slice[u32]) -> f32 {
+    let mut acc: f32 = 0.0;
+    for i in 0..activation.len() {
+        let w = from_bits_f32(weights.try_get(i).unwrap_or(0));
+        let a = from_bits_f32(activation.try_get(i).unwrap_or(0));
+        acc = acc + w * a;
+    }
+    acc
+}
+
+fn plan(inout r: Reader, in data: Slice[u8], rows: u64, cols: u64, residual: bool) -> bool {
+    let x = floats(inout r, in data, cols);
+    let norm = floats(inout r, in data, cols);
+    let matrix = frame(inout r, in data);
+    let extra = if residual {
+        floats(inout r, in data, rows)
+    } else {
+        x
+    };
+    let plain = floats(inout r, in data, rows);
+    let fused = floats(inout r, in data, rows);
+    let nodes = number(inout r, in data);
+    let before = number(inout r, in data);
+    let after = number(inout r, in data);
+    let row_bytes = (cols / ELEMENTS) *% BLOCK_BYTES;
+    if !r.valid
+        || row_bytes *% rows != matrix.hi -% matrix.lo
+        || nodes != FUSED
+        || before < after
+        || before -% after != cols
+    {
+        return false;
+    }
+    let activation = normalize(in data, x, norm, cols);
+    for row in 0..rows {
+        let weights = dequantize(in data, matrix.lo +% row *% row_bytes, cols);
+        let mut expected = dot(in weights.as_slice(), in activation.as_slice());
+        if residual {
+            expected = expected + value(in data, extra, row);
+        }
+        let actual = bits(in data, plain, row);
+        if actual != bits(in data, fused, row) || actual != to_bits_f32(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn differential(inout r: Reader, in data: Slice[u8]) -> bool {
+    for cols in [32, 64, 96] {
+        for rows in [1, 3, 17] {
+            for residual in [false, true] {
+                if !plan(inout r, in data, rows, cols, residual) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

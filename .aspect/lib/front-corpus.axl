@@ -1,0 +1,120 @@
+"""Enumerate plain front-end sources, syntax variants, packages and option probes."""
+
+load("./binary-fixture.axl", "write_bytes")
+
+SOURCE_ROOTS = ["examples", "tests/fixtures"]
+PACKAGE_ROOTS = ["tests/fixtures/packages/reject", "tests/fixtures/packages/accept"]
+VSYS_PACKAGES = ["packages/vesper-driver-engines", "packages/vesper-std/fs"]
+VSYS_FAMILY = "vsys-packages"
+OPTIONS_FAMILY = "options"
+BROKEN = "broken"
+_SOURCE = "$source"
+_TEMPLATES = "tests/gate/front-commands.json"
+_SYNTAX_ERROR = b"\nfn broken( {\n"
+_MAX_SOURCE_BYTES = 256 * 1024
+_MAX_DIRECTORIES = 100000
+_MANIFEST = "Loom.toml"
+_ASCII_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_FAMILY_CHARS = _ASCII_LETTERS + "0123456789-"
+_EQUAL_COST_TIES = [
+    "examples/traits/shapes.ves",
+    "tests/fixtures/bounded_generics/nested.ves",
+    "tests/fixtures/native_handlers/shared_locals.ves",
+    "tests/fixtures/wide_literals.ves",
+]
+_PASS_REFUSAL = "not yet in the Rust-free vesper (#2922)"
+_BACKEND_REFUSAL = "this command's backend is not yet in the Rust-free vesper (#2922)"
+_FORGE_REFUSAL = "Forge frontend could not establish a checked result"
+_COMMAND_REFUSAL = ": not yet in the Rust-free vesper (#2831)"
+_ENGINE_REFUSAL = "` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)"
+
+def _has_manifest(fs, directory):
+    path = directory + "/" + _MANIFEST
+    return fs.exists(path) and fs.metadata(path).is_file
+
+def missing_root(ctx, root):
+    fs = ctx.std.fs
+    return not fs.exists(root) or not fs.metadata(root).is_dir
+
+def corpus(ctx, roots = SOURCE_ROOTS):
+    """Fail on missing fixture directories and skip entire package subtrees."""
+    fs = ctx.std.fs
+    pending = list(roots)
+    files = []
+    for _ in range(_MAX_DIRECTORIES):
+        if not pending:
+            return sorted(files)
+        folder = pending.pop()
+        if missing_root(ctx, folder):
+            fail("Missing fixture directory: " + folder)
+        if _has_manifest(fs, folder):
+            continue
+        for entry in fs.read_dir(folder):
+            path = folder + "/" + entry.path
+            if entry.is_dir or fs.metadata(path).is_dir:
+                pending.append(path)
+            elif path.endswith(".ves") and fs.metadata(path).size <= _MAX_SOURCE_BYTES:
+                files.append(path)
+    fail("Too many fixture directories")
+
+def fixture_sources(ctx, directory):
+    return sorted([directory + "/" + entry.path for entry in ctx.std.fs.read_dir(directory) if entry.path.endswith(".ves")])
+
+def package_dirs(ctx):
+    packages = []
+    fs = ctx.std.fs
+    for folder in PACKAGE_ROOTS:
+        for entry in fs.read_dir(folder):
+            path = folder + "/" + entry.path
+            if _has_manifest(fs, path):
+                packages.append(path)
+    return sorted(packages)
+
+def _family(template):
+    joined = "-".join([word.lstrip("-") for word in template if word != _SOURCE])
+    return "".join([c if c in _FAMILY_CHARS else "_" for c in joined.elems()])
+
+def _add(cases, folder, target, templates, package):
+    for family, template in templates:
+        args = [target if word == _SOURCE else word for word in template]
+        cases.append((family, folder, args, package))
+
+def front_cases(ctx, root, directory, sources, packages):
+    """Include a broken copy of each eligible source with a path-stable answer key."""
+    fs = ctx.std.fs
+    matrix = json.decode(fs.read_to_string(_TEMPLATES))
+    plain = [(_family(template), template) for template in matrix["commands"]]
+    package = [(_family(template), template) for template in matrix["package_commands"]]
+    cases = []
+    for rel in sources:
+        _add(cases, root, rel, plain, False)
+    for rel in sources:
+        broken = BROKEN + "/" + rel
+        path = directory + "/" + broken
+        fs.create_dir_all(path.rpartition("/")[0])
+        origin = root + "/" + rel
+        text = fs.try_read_to_string(origin)
+        data = bytes(text) if text != None and len(bytes(text)) == fs.metadata(origin).size else fs.open(origin).read()
+        write_bytes(ctx, path, data + _SYNTAX_ERROR)
+        _add(cases, directory, broken, plain, False)
+    for rel in packages:
+        _add(cases, root, rel, package, True)
+    for rel in VSYS_PACKAGES:
+        for options in [[], ["--json"]]:
+            cases.append((VSYS_FAMILY, root, ["check", rel] + options, True))
+    for argv in matrix["options"]:
+        cases.append((OPTIONS_FAMILY, root, argv, False))
+    return cases
+
+def equal_cost_tie(argv):
+    return "hir" in argv and "--no-ast-opt" not in argv and any([name in argv for name in _EQUAL_COST_TIES])
+
+def front_declined(row, argv):
+    """Recognize only an exact CLI hand-off, never a diagnostic quoting its text."""
+    code, stdout, stderr = row
+    if code != 1 or stdout != "=":
+        return False
+    messages = [_PASS_REFUSAL, _BACKEND_REFUSAL, _FORGE_REFUSAL]
+    if argv:
+        messages.extend([argv[0] + _COMMAND_REFUSAL, "`vesper " + argv[0] + _ENGINE_REFUSAL])
+    return any([stderr == "=vesper: " + message + "\\n" for message in messages])

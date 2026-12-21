@@ -1,0 +1,160 @@
+// Pool::start observations from the real worker threads. The observers
+// collect the data after each barrier or shutdown, outside timed loops.
+use @vesper-test/host::wire::{block, exact, word};
+
+const FORK: Str = "fork";
+const IDLE: Str = "idle";
+const FANOUT: Str = "fanout";
+const CONTENTION: Str = "contention";
+const PIN: Str = "pin";
+const SETUP: Str = "setup";
+const DROP: Str = "drop";
+const SHUTDOWN: Str = "shutdown";
+const CLOSED: Str = "closed";
+const NO_CORE: u64 = 18446744073709551615;
+const PAYLOAD_BYTES: u64 = 8;
+const STRIDE: u64 = 31;
+const FIRST: u64 = 900;
+const SECOND: u64 = 50;
+const IO_STEPS: u64 = 3;
+const WORKERS: u64 = 4;
+const FORK_JOBS: u64 = 400;
+const ROOTS: u64 = 64;
+const WIDTH: u64 = 32;
+const SPIN_STEPS: u64 = 21;
+const PINNED_JOBS: u64 = 32;
+const BAD_WORKER: u64 = 2;
+const RETRIED: u64 = 5;
+const RETRY_STEPS: u64 = 2;
+const DROP_STEPS: u64 = 40;
+const RACES: u64 = 200;
+
+fn jobs(in data: Slice[u8], inout at: u64, expected: u64, base: u64) -> Option[bool] {
+    if word(in data, inout at)? != expected {
+        return Option::None;
+    }
+    for i in 0..expected {
+        let slot = word(in data, inout at)?;
+        let (start, end) = block(in data, inout at)?;
+        if slot != base +% i || end -% start != PAYLOAD_BYTES {
+            return Option::None;
+        }
+        for b in 0..PAYLOAD_BYTES {
+            if data.try_get(start +% b)? != wrapping_u8(slot *% STRIDE +% b) {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn idle(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != 0
+        || !jobs(in data, inout at, FIRST, 0)?
+        || !jobs(in data, inout at, SECOND, FIRST)?
+    {
+        return Option::None;
+    }
+    // Results are discarded. No failures, abandoned jobs or lost workers.
+    if word(in data, inout at)? != 0
+        || word(in data, inout at)? != 0
+        || word(in data, inout at)? != 0
+        || word(in data, inout at)? != WORKERS
+    {
+        return Option::None;
+    }
+    let mut resumed: u64 = 0;
+    for _ in 0..WORKERS {
+        resumed = resumed +% word(in data, inout at)?;
+    }
+    Option::Some(resumed >= FIRST *% IO_STEPS && exact(in data, inout at, in CLOSED)?)
+}
+
+fn driver(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == FORK {
+        return Option::Some(word(in data, inout at)? == 1);
+    }
+    if name == IDLE {
+        return idle(in data, inout at);
+    }
+    if name == FANOUT {
+        return Option::Some(
+            word(in data, inout at)? == FORK_JOBS
+                && word(in data, inout at)? == 0
+                && jobs(in data, inout at, FORK_JOBS, 0)?
+        );
+    }
+    let runs = ROOTS *% WIDTH *% SPIN_STEPS;
+    Option::Some(word(in data, inout at)? == runs && word(in data, inout at)? == runs)
+}
+
+fn pin(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != PINNED_JOBS {
+        return Option::None;
+    }
+    let n = word(in data, inout at)?;
+    let hard = word(in data, inout at)?;
+    if n == 0 || n > WORKERS || hard > 1 || n != word(in data, inout at)? {
+        return Option::None;
+    }
+    let first = at;
+    for i in 0..n {
+        let id = word(in data, inout at)?;
+        if hard == 1 {
+            if id == NO_CORE {
+                return Option::None;
+            }
+            let mut previous = first;
+            for _ in 0..i {
+                if word(in data, inout previous)? == id {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn live(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == FORK || name == IDLE || name == FANOUT || name == CONTENTION {
+        let drivers = word(in data, inout at)?;
+        if drivers == 0 {
+            return Option::None;
+        }
+        for _ in 0..drivers {
+            if !driver(in name, in data, inout at)? {
+                return Option::None;
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == PIN {
+        return pin(in data, inout at);
+    }
+    if name == SETUP {
+        return Option::Some(
+            exact(in data, inout at, in SETUP)?
+                && word(in data, inout at)? == BAD_WORKER
+                && word(in data, inout at)? == 0
+                && word(in data, inout at)? == RETRIED
+                && word(in data, inout at)? == RETRIED *% RETRY_STEPS
+        );
+    }
+    if name == DROP {
+        return Option::Some(
+            word(in data, inout at)? == DROP_STEPS && exact(in data, inout at, in CLOSED)?
+        );
+    }
+    if name == SHUTDOWN {
+        for i in 0..RACES {
+            if word(in data, inout at)? != i
+                || word(in data, inout at)? != 0
+                || word(in data, inout at)? != word(in data, inout at)?
+            {
+                return Option::None;
+            }
+        }
+        return Option::Some(true);
+    }
+    Option::None
+}

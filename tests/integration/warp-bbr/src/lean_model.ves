@@ -1,0 +1,98 @@
+// Compile the model in a private directory, check the exact theorem set,
+// and compare each response from the executable definitions.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-test/host::trace::{Reader, complete, frame};
+use @vesper-test/lean-audit::model;
+use @vesper-test/lean-audit::names::{LINE_FEED, Names, code, insert, names};
+use @vesper-test/lean-runner::exercise;
+
+pub const AUDIT: Str = "lean/audit";
+pub const REPLAY: Str = "lean/replay";
+const LEAN: Str = "VESPER_LEAN";
+const MODULE: Str = "WarpBbr";
+const DEFINITION: Str = "def modelId : String := \"vesper.warp.bbr.pacing-model/1\"";
+const HEADER: Str = "vesper.warp.bbr.pacing-model/1 | ";
+const CLAIM: Str = "Lean transcription of pacing.rs; proofs cover the transcription, not Rust";
+const QUOTE: u8 = 34;
+const BIT_DECISION: Str = "bv_decide";
+const EDGE_CASES: u64 = 42;
+const SEEDED_CASES: u64 = 400;
+const OPERATIONS: u64 = 4;
+
+fn required(inout expected: Names) -> bool eff [Alloc] {
+    insert(inout expected, in "Vesper.WarpBbr.bbrv3_edt_launch_monotonic".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.edtRun_ascending".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.ceilDiv_bounds".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.pacingDelay_rounding".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.pacingDelay_zero_rate".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.targetCwnd_bounds".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.send_respects_cwnd".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.sendTrace_bound".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.cut_blocks_sends".as_bytes())
+        && insert(inout expected, in "Vesper.WarpBbr.global_bound_fails".as_bytes())
+}
+
+fn audited(in raw: Slice[u8], in expected: Names) -> bool eff [Alloc] {
+    let filtered = match code(in raw) {
+        Option::Some(source) => source,
+        Option::None => return false,
+    };
+    let mut quoted = ChunkSeq::new[u8]();
+    quoted.push(QUOTE);
+    quoted.extend(in CLAIM.as_bytes());
+    quoted.push(QUOTE);
+    model(in raw, in DEFINITION, in expected)
+        && find(in raw, in quoted.as_slice()).is_some()
+        && find(in filtered.as_slice(), in BIT_DECISION.as_bytes()).is_none()
+}
+
+pub fn pacing_model(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut expected = names();
+    let source = frame(inout r, in data);
+    if !required(inout expected) || !audited(in data[source.lo..source.hi], in expected) {
+        return false;
+    }
+    if name == AUDIT {
+        return complete(in r, in data);
+    }
+    let fixture = frame(inout r, in data);
+    let parent = frame(inout r, in data);
+    let input = frame(inout r, in data);
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.extend(in HEADER.as_bytes());
+    wanted.extend(in CLAIM.as_bytes());
+    wanted.push(LINE_FEED);
+    let count = EDGE_CASES +% SEEDED_CASES *% OPERATIONS;
+    for _ in 0..count {
+        let result = frame(inout r, in data);
+        let row = data[result.lo..result.hi];
+        if row.is_empty() || row.find_byte(LINE_FEED).is_some() {
+            return false;
+        }
+        wanted.extend(in row);
+        wanted.push(LINE_FEED);
+    }
+    if name != REPLAY || !complete(in r, in data) {
+        return false;
+    }
+    let lean = match var(in LEAN) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let root = match String::from_utf8(in data[parent.lo..parent.hi]) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    exercise(
+        in lean.as_str(),
+        in root.as_str(),
+        in MODULE,
+        in data[source.lo..source.hi],
+        in expected,
+        in data[fixture.lo..fixture.hi],
+        in data[input.lo..input.hi],
+        in wanted.as_slice(),
+    )
+}

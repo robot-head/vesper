@@ -157,7 +157,7 @@ pub fn frame_stack_push(
         segment_size
     }: FrameStack,
     length: u32,
-) -> FrameId eff [Fail[FrameError]] {
+) -> FrameId eff [Fail[FrameError], Alloc] {
     let id_bits = stack.next_id;
     let max_u64: u64 = 0 -% 1;
     if id_bits == max_u64 {
@@ -206,7 +206,7 @@ pub fn frame_stack_push(
 }
 
 pub fn frame_stack_read(in stack: FrameStack, address: Address, length: u64) -> ChunkSeq[u8]
-    eff [Fail[FrameError]] {
+    eff [Fail[FrameError], Alloc] {
     let base = resolve_range(in stack, address, length);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..length {
@@ -299,7 +299,7 @@ pub fn frame_stack_read_address(in stack: FrameStack, source: Address) -> Addres
 pub fn frame_stack_pop(
     inout stack.{frames, seg_bases, seg_bytes, seg_caps, seg_used}: FrameStack,
     id: FrameId,
-) -> ChunkSeq[u8] eff [Fail[FrameError]] {
+) -> ChunkSeq[u8] eff [Fail[FrameError], Alloc] {
     let n = stack.frames.len();
     if n == 0 {
         return Fail::raise(FrameError::StaleFrame);
@@ -679,7 +679,7 @@ pub fn readiness_queue_submit(
     offset: u64,
     len: u64,
     token: u64,
-) -> RequestId eff [Fail[DriverError]] {
+) -> RequestId eff [Fail[DriverError], Alloc] {
     if readiness_queue_pending(in q) >= q.capacity {
         return Fail::raise(DriverError::QueueFull);
     }
@@ -718,7 +718,7 @@ pub fn readiness_queue_complete(
     ok: bool,
     bytes: u64,
     errno: u32,
-) -> () eff [Fail[DriverError]] {
+) -> () eff [Fail[DriverError], Alloc] {
     let n = q.waiting.len();
     let mut found = false;
     let mut found_idx: u64 = 0;
@@ -950,7 +950,7 @@ pub fn preference_parse(in value: Slice[u8]) -> Preference eff [Fail[SelectError
     }
 }
 
-pub fn select_driver_for_host(pref: Preference) -> DriverKind eff [Fail[SelectError]] {
+pub fn select_driver_for_host(pref: Preference) -> DriverKind eff [Fail[SelectError], Alloc] {
     match pref {
         Preference::Only(k) => {
             if !driver_kind_compiled(k) {
@@ -1950,7 +1950,7 @@ pub fn kqueue_driver_submit(
     in buffer: Slice[u8],
     offset: u64,
     token: u64,
-) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
+) -> Result[RequestId, u32] eff [Ffi[PulseSys], Alloc] {
     if kqueue_driver_pending(in d) >= d.capacity {
         return Result::Err(io_error_queue_full());
     }
@@ -2062,7 +2062,7 @@ fn io_remove_waiting(inout d.{waiting}: KqueueDriver, i: u64) {
 // completion comes with the next poll), false when it is not; `Err` with
 // the errno when kqueue refuses to forget it (it stays waiting).
 pub fn kqueue_driver_cancel(inout d: KqueueDriver, id: RequestId) -> Result[bool, u32]
-    eff [Ffi[PulseSys]] {
+    eff [Ffi[PulseSys], Alloc] {
     let i = io_waiting_index(in d, id.bits);
     if i >= d.waiting.len() {
         return Result::Ok(false);
@@ -2079,7 +2079,7 @@ pub fn kqueue_driver_cancel(inout d: KqueueDriver, id: RequestId) -> Result[bool
 
 // Cancel every waiting request, in id order, going on past failures: 0 or
 // the first error.
-pub fn kqueue_driver_cancel_all(inout d: KqueueDriver) -> u32 eff [Ffi[PulseSys]] {
+pub fn kqueue_driver_cancel_all(inout d: KqueueDriver) -> u32 eff [Ffi[PulseSys], Alloc] {
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     ids.resize(d.waiting.len(), 0);
     for i in 0..d.waiting.len() {
@@ -2102,48 +2102,49 @@ pub fn kqueue_driver_cancel_all(inout d: KqueueDriver) -> u32 eff [Ffi[PulseSys]
     first
 }
 
-// Append the tokens of fired registrations to `fired`, at most 64; when
-// `block`, wait until one fires. `EINTR` is retried. 0, the errno of the
-// wait, or the first error a fired event carries (`EV_ERROR`; its token is
-// still appended).
+// Keep the event tokens in a fixed, naturally aligned array. Each
+// kevent writes a separate Kevent record. Only its udata enters this batch.
 const KQUEUE_BATCH_LIMIT: u64 = 64;
 
-fn io_wait[r: Region](in d: KqueueDriver, block: bool, inout fired: RegionSeq[r, u64]) -> u32
-    eff [r: Region, Ffi[PulseSys]] {
+// Return the count of fired registrations and the first EV_ERROR, or
+// the errno of a failed wait. Retry EINTR without consuming a slot.
+fn io_wait(in d: KqueueDriver, block: bool, inout fired: [u64; KQUEUE_BATCH_LIMIT]) -> (u64, u32)
+    eff [Ffi[PulseSys]] {
     let mut forever = block;
     let mut first: u32 = 0;
-    loop {
-        if fired.len() >= KQUEUE_BATCH_LIMIT {
-            return first;
-        }
-        let mut ev = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 };
-        let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
-        let (rc, err) = if forever {
-            PulseSys::kevent_wait_inf(d.poller.fd, 0, 0, inout ev, 1, 0)
-        } else {
-            PulseSys::kevent_wait_ts(d.poller.fd, 0, 0, inout ev, 1, in zero)
-        };
-        if rc < 0 {
-            if err == PulseSys::EINTR_ERR {
-                continue;
+    for count in 0..fired.len() {
+        loop {
+            let mut ev = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 };
+            let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let (rc, err) = if forever {
+                PulseSys::kevent_wait_inf(d.poller.fd, 0, 0, inout ev, 1, 0)
+            } else {
+                PulseSys::kevent_wait_ts(d.poller.fd, 0, 0, inout ev, 1, in zero)
+            };
+            if rc < 0 {
+                if err == PulseSys::EINTR_ERR {
+                    continue;
+                }
+                return (count, err);
             }
-            return err;
+            if rc == 0 {
+                return (count, first);
+            }
+            if (ev.flags & PulseSys::EV_ERROR) != 0 && ev.data != 0 && first == 0 {
+                first = wrapping_u32(ev.data);
+            }
+            fired[count] = ev.udata;
+            forever = false;
+            break;
         }
-        if rc == 0 {
-            return first;
-        }
-        if (ev.flags & PulseSys::EV_ERROR) != 0 && ev.data != 0 && first == 0 {
-            first = wrapping_u32(ev.data);
-        }
-        fired.push(ev.udata);
-        forever = false;
     }
+    (fired.len(), first)
 }
 
 // Perform one fired request. It always reaches `ready` or stays waiting;
 // an error here is a driver error, reported after the request itself has
 // been accounted for.
-fn io_service(inout d: KqueueDriver, token: u64) -> u32 eff [Ffi[PulseSys]] {
+fn io_service(inout d: KqueueDriver, token: u64) -> u32 eff [Ffi[PulseSys], Alloc] {
     let i = io_waiting_index(in d, token);
     if i >= d.waiting.len() {
         return io_error_unknown_event();
@@ -2168,24 +2169,21 @@ fn io_service(inout d: KqueueDriver, token: u64) -> u32 eff [Ffi[PulseSys]] {
 // Collect what finished: fired registrations are serviced, then every
 // finished request is returned with its buffer. `wait` blocks until a
 // registered request fires when nothing is finished yet.
-pub fn kqueue_driver_poll(inout d: KqueueDriver, wait: bool) -> KqueuePoll eff [Ffi[PulseSys]] {
+pub fn kqueue_driver_poll(inout d: KqueueDriver, wait: bool) -> KqueuePoll
+    eff [Ffi[PulseSys], Alloc] {
     let mut error: u32 = 0;
     if d.waiting.len() > 0 {
         let block = wait && d.ready.is_empty();
-        // KQUEUE_BATCH_LIMIT tokens, one u64 each.
-        region batch(cap = 512) {
-            let mut fired = batch.seq[u64]();
-            fired.reserve_exact(KQUEUE_BATCH_LIMIT);
-            let we = io_wait[batch: Region](in d, block, inout fired);
-            if we != 0 {
-                error = we;
+        let mut fired: [u64; KQUEUE_BATCH_LIMIT] = [0; 64];
+        let (count, we) = io_wait(in d, block, inout fired);
+        error = we;
+        for k in 0..fired.len() {
+            if k == count {
+                break;
             }
-            for k in 0..fired.len() {
-                let token = fired.try_get(k).unwrap_or(0);
-                let se = io_service(inout d, token);
-                if se != 0 && error == 0 {
-                    error = se;
-                }
+            let se = io_service(inout d, fired[k]);
+            if se != 0 && error == 0 {
+                error = se;
             }
         }
     }

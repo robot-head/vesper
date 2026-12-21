@@ -1,0 +1,202 @@
+"""Check the Wasm test engine's outputs against recorded reference answers."""
+
+load("./lib/gate-answers.axl", "BLESS_ENV", "INLINE", "PROVENANCE_ENV", "RECORD_ENV", "decline_answer", "expect_answer", "finish_answers", "open_answers", "record_answer")
+load("./lib/gate-streams.axl", "build_driver", "driver_answer", "spawn_driver")
+load("./lib/process.axl", "memory_capped_workers", "root_path", "run_pool", "scratch_dir")
+load("./lib/stage2-cli.axl", "cli_argv", "cli_command", "stage2_cli")
+
+_SHOW_ENV = "VESPER_TEST_ENGINE_SHOW"
+_ONLY_ENV = "VESPER_TEST_ENGINE_ONLY"
+_ANVIL_SELECTOR = "anvil_package"
+_ANVIL_FUEL = 400000000000
+_ANVIL_SUMMARY = "tests: 27 passed, 0 failed (0 file error(s))\n"
+_FALLBACK = ',"fallback_reason":"'
+_ANSWERS = "crates/vesper-stage2-gate/goldens/cli_test_engine/test.answers"
+_SOURCE_ROOT = "tests/vesper"
+_MAX_DIRECTORIES = 100000
+_REQUIRED = ["tests/vesper/regions/allocation_needs_row.ves", "tests/vesper/regions/own_region_effect.ves"]
+_DECLINE = "=vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\\n"
+_MIN_ANSWERED = 20
+_MAX_SHOWN = 8
+_CASE_MIB = 1024
+_HEAVY_SOURCE = "tests/vesper/loops/ten_million_iterations_in_constant_stack.ves"
+_RESERVE_MIB = 1024
+_PACKAGE_OPTIONS = [[], ["--json"], ["--filter", "triple"]]
+_SUITE_OPTIONS = [["--no-cache"], ["--no-cache", "--json"]]
+
+def _suite(ctx):
+    pending = [_SOURCE_ROOT]
+    files = []
+    for _ in range(_MAX_DIRECTORIES):
+        if not pending:
+            return sorted(files)
+        folder = pending.pop()
+        for entry in ctx.std.fs.read_dir(folder):
+            path = folder + "/" + entry.path
+            if entry.is_dir:
+                pending.append(path)
+            elif path.endswith(".ves"):
+                files.append(path)
+    fail("Too many test corpus directories")
+
+def _cases(ctx, work):
+    fs = ctx.std.fs
+    root = ctx.std.env.current_dir()
+    fixture = json.decode(fs.read_to_string("tests/gate/engine-corpus.json"))
+    cases = []
+    for group in ["sources", "package_files"]:
+        for name, source in fixture[group].items():
+            path = work + "/" + name
+            fs.create_dir_all(path.rsplit("/", 1)[0])
+            fs.write(path, source)
+    for source in fixture["sources"]:
+        for options in fixture["options"]:
+            cases.append((work, ["test", source] + options))
+    for target in fixture["package_targets"]:
+        for options in _PACKAGE_OPTIONS:
+            cases.append((work, ["test", target] + options))
+    for source in _suite(ctx):
+        for options in _SUITE_OPTIONS:
+            cases.append((root, ["test", source] + options))
+    for options in fixture["option_cases"]:
+        cases.append((work, options))
+    return cases
+
+def _normalize(text):
+    # Only the reference compiler uses JIT. Skip the quoted fallback reason,
+    # including escaped quotes and backslashes inside the JSON value.
+    text = text.replace(" [jit]\n", " [evaluator]\n").replace('"engine":"jit"', '"engine":"evaluator"')
+    parts = text.split(_FALLBACK)
+    result = [parts[0]]
+    for part in parts[1:]:
+        escaped = False
+        for index, char in enumerate(part.elems()):
+            if not escaped and char == '"':
+                result.append(part[index + 1:])
+                break
+            escaped = not escaped and char == "\\"
+    return "".join(result)
+
+def _declined(code, stdout, stderr):
+    return (code, stdout, stderr) == (1, INLINE, _DECLINE)
+
+def _record(ctx, work, exe):
+    provenance = ctx.std.env.var(PROVENANCE_ENV)
+    if not provenance or "\n" in provenance or "\r" in provenance:
+        fail("Recording requires a single line in " + PROVENANCE_ENV)
+    family = open_answers(ctx, _ANSWERS, provenance = provenance)
+    # Refuse to persist an answer that depends on the scratch directory.
+    for directory in ["first", "repeat"]:
+        repeat = directory == "repeat"
+        for cwd, argv in _cases(ctx, work + "/" + directory):
+            folder = work + "/answer"
+            answer = spawn_driver(ctx, work, folder, cwd, [exe] + argv).wait_with_output()
+            label = " ".join(argv)
+            row = driver_answer(ctx, work, folder, answer.status, normalize = _normalize)
+            if repeat:
+                if family.rows.get(label) != row:
+                    fail("Non-repeatable reference answer: " + label)
+            else:
+                error = record_answer(family, label, row)
+                if error:
+                    fail(error)
+    error = finish_answers(ctx, family)
+    if error:
+        fail(error)
+
+def _anvil(ctx, root, cli):
+    argv = ["test", "packages/vesper-anvil", "--no-cache"]
+    answer = cli_command(ctx, cli, root, argv, fuel = _ANVIL_FUEL).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not answer.status.success or answer.stderr or not answer.stdout.endswith(_ANVIL_SUMMARY) or " FAIL " in answer.stdout:
+        fail("Anvil unit tests failed (exit %s):\n%s\n%s" % (answer.status.code, answer.stdout, answer.stderr))
+
+def _test(ctx):
+    args_in = ctx.args.tool_args
+    if len(args_in) > 1:
+        fail("usage: aspect acceptance test-engine -- [CLI.wasm|CLI.cwasm]")
+    work = scratch_dir(ctx, "test-engine-")
+    root = ctx.std.env.current_dir()
+    build_driver(ctx, root, work)
+    reference = ctx.std.env.var(RECORD_ENV)
+    if reference:
+        _record(ctx, work, root_path(root, reference))
+        return 0
+    cli = stage2_cli(ctx, work, args_in[0] if args_in else "")
+    only = ctx.std.env.var(_ONLY_ENV)
+    show = ctx.std.env.var(_SHOW_ENV) != None
+    bless = ctx.std.env.var(BLESS_ENV) not in [None, "0"] and not only and not show
+    if not only or only == _ANVIL_SELECTOR:
+        _anvil(ctx, root, cli)
+        if only:
+            return 0
+    family = open_answers(ctx, _ANSWERS, bless = bless)
+    cases = [(d, a) for d, a in _cases(ctx, work + "/fixtures") if not only or only in " ".join(a)]
+    if not cases:
+        fail("No matching engine cases")
+    def spawn_case(_index, case, _log):
+        index, (cwd, argv) = case
+        return spawn_driver(ctx, work, work + "/" + str(index), cwd, cli_argv(cli, argv))
+    workers = memory_capped_workers(ctx, root, _CASE_MIB, _RESERVE_MIB)
+    # Keep the evaluator stress case out of the pool: either output mode
+    # uses more than two GiB while the guest counts down its execution fuel.
+    heavy = [(i, case) for i, case in enumerate(cases) if _HEAVY_SOURCE in case[1]]
+    regular = [(i, case) for i, case in enumerate(cases) if _HEAVY_SOURCE not in case[1]]
+    cases = heavy + regular
+    results = run_pool(ctx, heavy, 1, spawn_case)
+    results.extend(run_pool(ctx, regular, workers, spawn_case))
+    answered = 0
+    mismatches = []
+    for (index, (_, argv)), result in zip(cases, results):
+        label = " ".join(argv)
+        folder = work + "/" + str(index)
+        if result.status.code not in [0, 1]:
+            fail("%s trapped: %s" % (label, ctx.std.fs.try_read_to_string(folder + "/stderr")))
+        actual = driver_answer(ctx, work, folder, result.status)
+        if _declined(*actual):
+            if any([arg in _REQUIRED for arg in argv]):
+                fail("The test engine must answer " + label)
+            decline_answer(family, label)
+            continue
+        answered += 1
+        if show:
+            ctx.std.io.stdout.write("%s exit %s\n%s\n%s" % (label, result.status.code, ctx.std.fs.read_to_string(folder + "/stdout"), ctx.std.fs.read_to_string(folder + "/stderr")))
+            continue
+        discrepancy = expect_answer(family, label, actual)
+        if discrepancy:
+            mismatches.append(discrepancy)
+    differences = len(mismatches) + family.counts["new"] + family.counts["changed"]
+    ctx.std.io.stdout.write("%d answered (%d differ), %d declined\n" % (answered, differences, len(results) - answered))
+    if mismatches:
+        fail("\n".join(mismatches[:_MAX_SHOWN]))
+    if not only and not show:
+        if answered < _MIN_ANSWERED:
+            fail("Too few answers: %d" % answered)
+        error = finish_answers(ctx, family)
+        if error:
+            fail(error)
+    return 0
+
+def _test_controls(_ctx):
+    failure = "=vesper: 1 test(s) failed (0 file error(s))\\n"
+    if not _declined(1, "=", _DECLINE) or _declined(1, "=", failure) or _declined(0, "=", _DECLINE) or _declined(1, failure, _DECLINE):
+        fail("A decline must match code, stdout and stderr")
+    original = 'suite.ves:1:1: PASS a (ok) [jit]\n{"engine":"jit","fallback_reason":"a \\"q\\" b","line":1}\n'
+    expected = 'suite.ves:1:1: PASS a (ok) [evaluator]\n{"engine":"evaluator","line":1}\n'
+    if _normalize(original) != expected:
+        fail("Incorrect reference engine normalization")
+    return 0
+
+test_engine_controls = task(
+    kind = "test-engine",
+    group = ["ci", "tests"],
+    summary = "Check test-engine refusals and reference normalization",
+    implementation = _test_controls,
+)
+
+test_engine = task(
+    kind = "test-engine",
+    group = ["acceptance"],
+    summary = "Compare the Wasm test engine against recorded answers",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Standalone Stage 2 CLI component")},
+)

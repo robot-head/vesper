@@ -1,0 +1,134 @@
+"""Run the front-end matrix on the Wasm CLI or on a reference executable."""
+
+load("./front-corpus.axl", "VSYS_PACKAGES", "corpus", "equal_cost_tie", "front_cases", "front_declined", "package_dirs")
+load("./gate-answers.axl", "BLESS_ENV", "INLINE", "PROVENANCE_ENV", "RECORD_ENV", "decline_answer", "escape", "expect_answer", "finish_answers", "open_answers", "record_answer", "unescape")
+load("./gate-streams.axl", "direct_answer", "spawn_direct")
+load("./process.axl", "memory_capped_workers", "root_path", "run_pool")
+load("./stage2-cli.axl", "cli_argv")
+
+_ANSWERS = "crates/vesper-stage2-gate/goldens/cli_front"
+_EXTENSION = ".answers"
+_LIGHT_MIB = 512
+_PACKAGE_MIB = 3072
+_RESERVE_MIB = 1024
+_BATCH = 128
+_MAX_SHOWN = 8
+_MIN_ANSWERED = 20916
+_MIN_RECORDED_FORGE = 6101
+_VALID_DECLINES = []
+_WINDOWS_MISSING = "The system cannot find the path specified. (os error 3)"
+_UNIX_MISSING = "No such file or directory (os error 2)"
+
+def front_run(ctx, root, work, cli, only = ""):
+    """Keep the set of recorded answers across both passes of reference recording."""
+    reference = ctx.std.env.var(RECORD_ENV)
+    bless = ctx.std.env.var(BLESS_ENV) not in [None, "0"]
+    provenance = ctx.std.env.var(PROVENANCE_ENV) if reference else None
+    if reference and not provenance:
+        fail("Recording requires " + PROVENANCE_ENV)
+    if (reference and bless) or (only and (reference or bless)):
+        fail("Use a complete run and choose either recording or bless")
+    return struct(
+        root = root,
+        work = work,
+        cli = cli,
+        reference = root_path(root, reference) if reference else "",
+        provenance = provenance,
+        bless = bless,
+        only = only,
+        sources = corpus(ctx),
+        packages = package_dirs(ctx),
+        families = {},
+    )
+
+def front_family(ctx, run, name):
+    if name not in run.families:
+        path = run.root + "/" + _ANSWERS + "/" + name + _EXTENSION
+        run.families[name] = open_answers(ctx, path, bless = run.bless, provenance = run.provenance)
+    return run.families[name]
+
+def finish_front(ctx, run):
+    for family in run.families.values():
+        error = finish_answers(ctx, family)
+        if error:
+            fail(error)
+
+def front_argv(run, args):
+    return [run.reference] + args if run.reference else cli_argv(run.cli, args)
+
+def front_compare(family, key, answer, repeat, ignore_stdout = False):
+    if family.recording and not repeat:
+        return record_answer(family, key, answer)
+    error = expect_answer(family, key, answer, ignore_stdout = ignore_stdout)
+    return "Non-repeatable reference: " + error if repeat and error else error
+
+def _check_case(ctx, run, checks, case, row, repeat):
+    name, cwd, argv, _ = case
+    family = front_family(ctx, run, name)
+    key = " ".join(argv)
+    counts = checks.families.setdefault(name, {"answered": 0, "declined": 0})
+    command = argv[0] if argv else ""
+    if not run.reference and front_declined(row, argv):
+        if command in ["forge", "doc"] or any([path in argv for path in VSYS_PACKAGES]):
+            fail("Required command declined: " + key)
+        if command == "check" and len(argv) == 2 and cwd == run.root and key in family.rows and family.rows[key][0] == 0:
+            checks.valid_declined.append(argv[1])
+        counts["declined"] += 1
+        decline_answer(family, key)
+        return
+    counts["answered"] += 1
+    if command == "forge":
+        checks.totals["forge"] += 1
+    error = front_compare(family, key, row, repeat, ignore_stdout = not run.reference and equal_cost_tie(argv))
+    if error:
+        checks.totals["differ"] += 1
+        if len(checks.examples) < _MAX_SHOWN:
+            checks.examples.append(error)
+
+def _group(ctx, run, cases, checks, mib, repeat):
+    workers = memory_capped_workers(ctx, run.root, mib, _RESERVE_MIB)
+    def spawn(_index, case, _log):
+        return spawn_direct(ctx, run.work, case[1], front_argv(run, case[2]))
+    for start in range(0, len(cases), _BATCH):
+        batch = cases[start:start + _BATCH]
+        results = run_pool(ctx, batch, workers, spawn)
+        for case, result in zip(batch, results):
+            row = direct_answer(result)
+            if run.reference and ctx.std.env.os() == "windows" and row[2].startswith(INLINE):
+                err = unescape(row[2][1:]).replace("\\", "/").replace(_WINDOWS_MISSING, _UNIX_MISSING)
+                row = (row[0], row[1], INLINE + escape(err))
+            _check_case(ctx, run, checks, case, row, repeat)
+        if not run.only:
+            ctx.std.io.stdout.write("Front-end matrix: %d/%d\n" % (start + len(batch), len(cases)))
+
+def check_front_cases(ctx, run, directory, repeat = False):
+    """Run the source and package groups separately to bound simultaneous guest heaps."""
+    cases = front_cases(ctx, run.root, directory, run.sources, run.packages)
+    if run.only:
+        cases = [case for case in cases if case[0] == run.only]
+        if not cases:
+            fail("Unknown front-end family: " + run.only)
+    checks = struct(families = {}, totals = {"forge": 0, "differ": 0}, valid_declined = [], examples = [])
+    _group(ctx, run, [case for case in cases if not case[3]], checks, _LIGHT_MIB, repeat)
+    _group(ctx, run, [case for case in cases if case[3]], checks, _PACKAGE_MIB, repeat)
+    answered = 0
+    declined = 0
+    for name in sorted(checks.families.keys()):
+        counts = checks.families[name]
+        ctx.std.io.stdout.write("%s: %d answered, %d declined\n" % (name, counts["answered"], counts["declined"]))
+        answered += counts["answered"]
+        declined += counts["declined"]
+    mismatches = checks.totals["differ"]
+    ctx.std.io.stdout.write("%d answered (%d differ), %d declined\n" % (answered, mismatches, declined))
+    if mismatches:
+        fail("%d answers differ:\n%s" % (mismatches, "\n".join(checks.examples)))
+    if not run.reference and not run.only:
+        if answered < _MIN_ANSWERED:
+            fail("Only %d cases answered" % answered)
+        if checks.valid_declined != _VALID_DECLINES:
+            fail("Changed valid-source declines: " + str(checks.valid_declined))
+    return checks.totals["forge"]
+
+def check_forge_count(answered):
+    if answered < _MIN_RECORDED_FORGE:
+        fail("Only %d recorded Forge comparisons" % answered)

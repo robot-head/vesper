@@ -2599,6 +2599,29 @@ pub copy struct AbortDrop {
     place: bool,
     id: u64,
     ty: u32,
+    projection: u64,
+}
+
+// Exceptional paths live in the liveness walk's scratch arena. A field
+// can share a normal aggregate drop only when the graph has the exact
+// same path. Retain its stable index for validation by the native planner.
+fn abort_projection(in p: Program, in ar: ChunkSeq[u32], path: PRef) -> u64 {
+    for id in 0..p.path_count() {
+        if p.path(id).n != path.n {
+            continue;
+        }
+        let mut same = true;
+        for i in 0..path.n {
+            if p.path_name(id, i) != comp(in ar, path, i) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return id;
+        }
+    }
+    NONE64
 }
 
 pub fn fail_exit_drops(
@@ -2627,8 +2650,16 @@ pub fn fail_exit_drops(
     for i in 0..plan.table.len() {
         if u8_at(in plan.table, i) == Table::Abort {
             let kind = u8_at(in plan.kind, i);
-            if kind == DropKind::OtherFields || pref_at(in plan.path.as_slice(), i).n != 0 {
+            if kind == DropKind::OtherFields {
                 return false;
+            }
+            let path = pref_at(in plan.path.as_slice(), i);
+            let mut projection = NONE64;
+            if path.n != 0 {
+                projection = abort_projection(in p, in cx.ar, path);
+                if kind != DropKind::Place || projection == NONE64 {
+                    return false;
+                }
             }
             result.push(AbortDrop {
                 block: u64_at(in plan.blk, i),
@@ -2636,6 +2667,7 @@ pub fn fail_exit_drops(
                 place: kind == DropKind::Place,
                 id: u64_at(in plan.val, i),
                 ty: u32_at(in plan.ty, i),
+                projection,
             });
         }
     }

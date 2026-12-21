@@ -1,0 +1,215 @@
+// Cargo marks normal edges with a null kind. Follow both normal and
+// build edges, and compare the exact set of packages that build ports.
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NONE,
+    NULL,
+    STRING,
+    field,
+    item,
+    items,
+    kind,
+    root,
+    str_is,
+};
+
+use self::metadata::string_bytes;
+
+pub const CLOSURE: Str = "normal_and_build_closures_match_the_port_inventory";
+pub const VIOLATION: Str = "guard_rejects_a_substituted_port";
+
+const NATIVE: Str = "vesper-native-link";
+const FIBER: Str = "vesper-fiber-abi";
+const VERIFIED: Str = "vesper-codegen-verified";
+const BEACON: Str = "vesper-beacon";
+const ARROW: Str = "vesper-beacon-arrow";
+const PULSE: Str = "vesper-pulse";
+const OTHER: Str = "vesper-simpulse";
+const REFERENCE: Str = "vesper-pulse-reference";
+const DEV: Str = "dev";
+const TEST: Str = "test";
+const HARNESS: Str = "vesper-port-harness";
+const NORMAL: Str = "normal";
+const BUILD: Str = "build";
+
+struct Graph {
+    nodes: u64,
+    harness: u64,
+    fiber: u64,
+    substitute: u64,
+    pulse: u64,
+}
+
+// Use resolved package IDs throughout. Distinct versions may share a name.
+fn index_of(in doc: Doc, nodes: u64, id: u64) -> u64 eff [Alloc] {
+    if kind(in doc, id) != STRING {
+        return NONE;
+    }
+    let key = string_bytes(in doc, id);
+    for i in 0..items(in doc, nodes) {
+        let node = item(in doc, nodes, i);
+        if str_is(in doc, field(in doc, node, in "id"), in key.as_slice()) {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn named(in doc: Doc, nodes: u64, in name: Str) -> u64 eff [Alloc] {
+    let packages = field(in doc, root(in doc), in "packages");
+    for i in 0..items(in doc, packages) {
+        let pkg = item(in doc, packages, i);
+        if str_is(in doc, field(in doc, pkg, in "name"), in name.as_bytes()) {
+            return index_of(in doc, nodes, field(in doc, pkg, in "id"));
+        }
+    }
+    NONE
+}
+
+// Compare the entire set of port-backed packages, independently of graph order.
+// NONE denotes an omitted expected port.
+fn reachable(
+    in doc: Doc,
+    in graph: Graph,
+    start: u64,
+    redirect: bool,
+    first: u64,
+    second: u64,
+) -> bool eff [Alloc] {
+    let mut saw_first = first == NONE;
+    let mut saw_second = second == NONE;
+    let mut changed = false;
+    let count = items(in doc, graph.nodes);
+    if start >= count {
+        return false;
+    }
+    // Each node can be enqueued only once, even when two parents share it.
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(count, false);
+    let _ = seen.try_set(start, true);
+    let mut queue = ChunkSeq::new[u64]();
+    queue.resize(count, NONE);
+    let _ = queue.try_set(0, start);
+    let mut tail: u64 = 1;
+    let mut pos: u64 = 0;
+    while pos < tail {
+        let current = queue.try_get(pos).unwrap_or(NONE);
+        pos = pos +% 1;
+        if current == NONE {
+            return false;
+        }
+        let node = item(in doc, graph.nodes, current);
+        let deps = field(in doc, node, in "deps");
+        if kind(in doc, deps) != ARRAY {
+            return false;
+        }
+        for i in 0..items(in doc, deps) {
+            let edge = item(in doc, deps, i);
+            let kinds = field(in doc, edge, in "dep_kinds");
+            if items(in doc, kinds) == 0 {
+                return false;
+            }
+            let mut follows = false;
+            let mut builds = false;
+            for j in 0..items(in doc, kinds) {
+                let tag = field(in doc, item(in doc, kinds, j), in "kind");
+                if tag == NONE {
+                    return false;
+                }
+                builds = builds || str_is(in doc, tag, in BUILD.as_bytes());
+                follows = follows
+                    || kind(in doc, tag) == NULL
+                    || str_is(in doc, tag, in NORMAL.as_bytes());
+            }
+            if !builds && !follows {
+                continue;
+            }
+            let dep = index_of(in doc, graph.nodes, field(in doc, edge, in "pkg"));
+            let next = if redirect && current == graph.fiber && dep == graph.pulse {
+                changed = true;
+                graph.substitute
+            } else {
+                dep
+            };
+            if next >= count {
+                return false;
+            }
+            if !seen.try_get(next).unwrap_or(false) {
+                let _ = seen.try_set(next, true);
+                let _ = queue.try_set(tail, next);
+                tail = tail +% 1;
+            }
+            if builds && dep == graph.harness {
+                if current == first {
+                    saw_first = true;
+                } else if current == second {
+                    saw_second = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    changed == redirect && saw_first && saw_second
+}
+
+fn test_only(in doc: Doc) -> bool {
+    let packages = field(in doc, root(in doc), in "packages");
+    for i in 0..items(in doc, packages) {
+        let package = item(in doc, packages, i);
+        if !str_is(in doc, field(in doc, package, in "name"), in REFERENCE.as_bytes()) {
+            continue;
+        }
+        let dependencies = field(in doc, package, in "dependencies");
+        if kind(in doc, dependencies) != ARRAY {
+            return false;
+        }
+        for j in 0..items(in doc, dependencies) {
+            let edge = item(in doc, dependencies, j);
+            if !str_is(in doc, field(in doc, edge, in "kind"), in DEV.as_bytes()) {
+                return false;
+            }
+        }
+        let targets = field(in doc, package, in "targets");
+        if items(in doc, targets) != 1 {
+            return false;
+        }
+        let roles = field(in doc, item(in doc, targets, 0), in "kind");
+        return items(in doc, roles) == 1
+            && str_is(in doc, item(in doc, roles, 0), in TEST.as_bytes());
+    }
+    false
+}
+
+pub fn guard(in doc: Doc, redirect: bool) -> bool eff [Alloc] {
+    let nodes = field(in doc, field(in doc, root(in doc), in "resolve"), in "nodes");
+    let graph = Graph {
+        nodes,
+        harness: named(in doc, nodes, in HARNESS),
+        fiber: named(in doc, nodes, in FIBER),
+        substitute: named(in doc, nodes, in OTHER),
+        pulse: named(in doc, nodes, in PULSE),
+    };
+    if graph.harness == NONE
+        || graph.fiber == NONE
+        || graph.substitute == NONE
+        || graph.pulse == NONE
+    {
+        return false;
+    }
+    if redirect {
+        return !reachable(in doc, in graph, graph.fiber, true, graph.pulse, NONE)
+            && reachable(in doc, in graph, graph.fiber, true, graph.substitute, NONE);
+    }
+    let native = named(in doc, nodes, in NATIVE);
+    let verified = named(in doc, nodes, in VERIFIED);
+    let arrow = named(in doc, nodes, in ARROW);
+    let beacon = named(in doc, nodes, in BEACON);
+    test_only(in doc)
+        && beacon != NONE
+        && reachable(in doc, in graph, native, false, NONE, NONE)
+        && reachable(in doc, in graph, graph.fiber, false, graph.pulse, NONE)
+        && reachable(in doc, in graph, verified, false, NONE, NONE)
+        && reachable(in doc, in graph, arrow, false, beacon, arrow)
+}

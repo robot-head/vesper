@@ -1,0 +1,106 @@
+// Link host callers in the same scratch directory as the emitted objects.
+// Pass each argument directly to the compiler and capture both output streams.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, read, write, write_stderr};
+use @vesper-test/blackbox::Completion;
+use @vesper-test/gate-commands::{Args, args, capture_with_path, join, option, push};
+use self::build::{DATA, EXECUTABLE, Run, clear, concat, emit, failed, source};
+use self::targets::DEFAULT;
+
+pub const MATH: Str = "-lm";
+pub const CALLER: Str = "caller.c";
+const EMPTY: Str = "";
+pub const OUTPUT: Str = "-o";
+const OBJECT_SUFFIX: Str = ".o";
+const LINK: Str = "link";
+const RUN: Str = "execute";
+
+pub fn command(in r: Run, in caller: Str) -> Args eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let input = join(in DATA, in caller);
+    let bytes = read(in input.as_str());
+    let path = join(in r.work.as_str(), in CALLER);
+    write(in path.as_str(), in bytes.as_slice());
+    let mut cmd = args();
+    push(inout cmd, in CALLER);
+    cmd
+}
+
+pub fn checked(in program: Str, in dir: Str, in cmd: Args, in path: Str, expected: i64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let result = match capture_with_path(in program, in dir, in cmd, in path) {
+        Option::Some(done) => done,
+        Option::None => return false,
+    };
+    let okay = match result.completion {
+        Completion::Exited(status) => status.exited && status.code == expected,
+        _ => false,
+    };
+    if !okay {
+        write_stderr(in result.stdout_bytes.as_slice());
+        write_stderr(in result.stderr_bytes.as_slice());
+    }
+    okay
+}
+
+pub fn object_name(in entry: Str) -> String {
+    concat(in entry, in OBJECT_SUFFIX)
+}
+
+pub fn add(in r: Run, inout cmd: Args, in entry: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    add_target(in r, inout cmd, in entry, DEFAULT)
+}
+
+pub fn add_target(in r: Run, inout cmd: Args, in entry: Str, target: u64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = object_name(in entry);
+    if !emit(in r, in entry, target, in output.as_str()) {
+        return false;
+    }
+    push(inout cmd, in output.as_str());
+    true
+}
+
+pub fn link(in r: Run, inout cmd: Args) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in r.work.as_str(), in EXECUTABLE);
+    clear(in path.as_str());
+    option(inout cmd, in OUTPUT, in EXECUTABLE);
+    checked(in r.cc.as_str(), in r.work.as_str(), in cmd, in r.tool_path.as_str(), 0)
+        || failed(in r.cc.as_str(), in LINK)
+}
+
+pub fn run(in r: Run, in cmd: Args, expected: i64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in r.work.as_str(), in EXECUTABLE);
+    checked(in path.as_str(), in r.work.as_str(), in cmd, in EMPTY, expected)
+        || failed(in EXECUTABLE, in RUN)
+}
+
+pub fn link_run(in r: Run, inout cmd: Args, expected: i64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let empty = args();
+    link(in r, inout cmd) && run(in r, in empty, expected)
+}
+
+// Adapt an existing executable fixture into a callable entry, requiring the
+// spelling to occur exactly once so a changed fixture cannot silently pass.
+pub fn replace(in r: Run, in path: Str, in before: Str, in after: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let input = read(in path);
+    let bytes = input.as_slice();
+    let offset = match find(in bytes, in before.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return failed(in path, in before),
+    };
+    let rest = bytes[offset +% before.len()..bytes.len()];
+    if find(in rest, in before.as_bytes()).is_some() {
+        return failed(in path, in before);
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in bytes[0..offset]);
+    text.extend(in after.as_bytes());
+    text.extend(in rest);
+    source(in r, in text.as_slice());
+    true
+}

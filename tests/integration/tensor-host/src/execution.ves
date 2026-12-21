@@ -1,0 +1,120 @@
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+use self::binary::{MAGNITUDE, NAN_FLOOR, NEGATIVE_ZERO, SUBNORMAL_UNIT, bits, expand, floats};
+use self::materialized::differential;
+use self::shapes::{BAD_ID, LIMIT, prefix};
+
+const HALF: Str = "exhaustive_binary16_decoding_and_special_payloads";
+const DIFFERENTIAL: Str = "actual_fused_unfused_and_reference_values_match_on_quant_boundaries_and_row_tails";
+const TAILS: Str = "rms_supports_non_quantized_vector_tails_and_zero_values";
+const NIBBLES: Str = "packed_nibble_order_and_signed_scales_have_known_values";
+const BINDINGS: Str = "all_bindings_are_validated_before_compute_and_schema_changes_fail_closed";
+const OVERFLOW: Str = "overflow_in_actual_fp32_arithmetic_is_a_result_error";
+const LIMITS: Str = "graph_schema_dtype_depth_work_and_storage_limits_are_enforced";
+const SHARING: Str = "sharing_and_nested_fusion_preserve_the_actual_dag_values";
+const ORDER: Str = "scalar_accumulation_order_is_not_reassociated";
+const BUDGET: Str = "byte_budget_is_applied_to_inputs_and_materialized_outputs";
+
+const HALF_PATTERNS: u64 = 65536;
+const SCHEMA_ERROR: Str = "Err(SchemaMismatch)";
+const NONFINITE: Str = "Err(NonFinite)";
+const BAD_BINDINGS: u64 = 7;
+const NONFINITE_INPUTS: u64 = 8;
+const INVALID_SPECS_AND_NODES: u64 = 15;
+const RESOURCE_FAILURES: u64 = 4;
+const FUSED_NODES: u64 = 2;
+
+fn halves(inout r: Reader, in data: Slice[u8]) -> bool {
+    for pattern in 0..HALF_PATTERNS {
+        let actual = number(inout r, in data);
+        let expected = expand(pattern);
+        let magnitude = expected & MAGNITUDE;
+        if magnitude > NAN_FLOOR {
+            if (actual & widen_u64(MAGNITUDE)) != widen_u64(magnitude) {
+                return false;
+            }
+        } else if actual != widen_u64(expected) {
+            return false;
+        }
+    }
+    number(inout r, in data) == widen_u64(SUBNORMAL_UNIT)
+        && number(inout r, in data) == widen_u64(NEGATIVE_ZERO)
+}
+
+fn bindings(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in [false, true] {
+        if !text(inout r, in data, in SCHEMA_ERROR) || !flag(inout r, in data, true) {
+            return false;
+        }
+        for _ in 0..BAD_BINDINGS {
+            if !text(inout r, in data, in SCHEMA_ERROR) {
+                return false;
+            }
+        }
+        for _ in 0..NONFINITE_INPUTS {
+            if !text(inout r, in data, in NONFINITE) {
+                return false;
+            }
+        }
+    }
+    text(inout r, in data, in SCHEMA_ERROR)
+}
+
+fn limits(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..INVALID_SPECS_AND_NODES {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+    }
+    if !text(inout r, in data, in BAD_ID) || !flag(inout r, in data, true) {
+        return false;
+    }
+    for _ in 0..RESOURCE_FAILURES {
+        if !prefix(inout r, in data, in LIMIT) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn execution(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == HALF {
+        return halves(inout r, in data);
+    }
+    if name == DIFFERENTIAL {
+        return differential(inout r, in data);
+    }
+    if name == BINDINGS {
+        return bindings(inout r, in data);
+    }
+    if name == LIMITS {
+        return limits(inout r, in data);
+    }
+    if name == TAILS {
+        for n in [1, 7, 31, 33, 65] {
+            let vector = floats(inout r, in data, n);
+            for i in 0..n {
+                if bits(in data, vector, i) != NEGATIVE_ZERO {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if name == NIBBLES || name == ORDER {
+        let vector = floats(inout r, in data, 1);
+        let expected: f32 = if name == ORDER { 0.0 } else { -5.0 };
+        return bits(in data, vector, 0) == to_bits_f32(expected);
+    }
+    if name == OVERFLOW {
+        return text(inout r, in data, in NONFINITE) && text(inout r, in data, in NONFINITE);
+    }
+    if name == SHARING {
+        if !same(inout r, in data) {
+            return false;
+        }
+        let plain = number(inout r, in data);
+        let fused = number(inout r, in data);
+        return plain == fused && number(inout r, in data) == FUSED_NODES && same(inout r, in data);
+    }
+    name == BUDGET && flag(inout r, in data, true) && prefix(inout r, in data, in LIMIT)
+}

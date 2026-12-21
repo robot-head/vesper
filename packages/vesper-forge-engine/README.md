@@ -54,19 +54,18 @@ for each verb. A matching exit status alone can hide a failed check.
 
 ## Tests
 
-`cli_front_answers_as_recorded` in `crates/vesper-stage2-gate`
-(`tests/cli_front.rs`) bootstraps the compiler, builds the CLI and compares
+`aspect acceptance test-front` builds the CLI and compares
 the Forge commands with recorded answers, including failure status and
 diagnostic spans. It also checks mixed sources and manifest creation, and
 generates cases for resource limits, rejected quotations, mixed sugar and
 macro inputs, handler selection, shadowed identifiers, concrete and generic
 effect instances, and authority graphs spanning multiple machine words. A
 decline fails the test. Set `VESPER_FORGE_BENCH_REFERENCE` to a reference CLI
-executable to compare these cases live and collect paired timings; the
+executable to compare these cases live and collect paired timings. The
 timings include command startup and exclude compiler builds.
 
 ```text
-cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front cli_front_answers_as_recorded -- --nocapture
+aspect acceptance test-front
 ```
 
 The wasm probes in
@@ -87,6 +86,7 @@ For standalone tests, discover the cases after expansion and check the
 shared module with the `expect_error` cases removed. Restore one selected
 negative case at a time with its original sugar effect ceiling. Report
 the case location in the input file even when expansion moves the
-declaration. The `forge_cli` integration test (`crates/vesper-cli-tests`)
-checks this with both ordinary type errors and authority violations,
+declaration. The [Forge CLI suite](../../tests/cli/forge) and its
+[macro cases](../../tests/cli/forge-macros)
+check this with both ordinary type errors and authority violations,
 including filtered runs.

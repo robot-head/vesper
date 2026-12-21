@@ -1,4 +1,4 @@
-//! The Rust frame stack: reference implementation and the compiler's seed.
+//! Independent frame stack for differential tests.
 use super::{Address, FrameError, FrameId};
 use std::collections::BTreeMap;
 

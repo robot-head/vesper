@@ -1,0 +1,164 @@
+// Follow TensorKv.step on the exact generated request stream. Compare each
+// sequence and the unallocated page count after every observed operation.
+use @vesper-test/host::trace::{Reader, number};
+
+const POOL: Str = "rust_pool_page_counts_follow_the_lean_step_function";
+const TOTAL: u64 = 12;
+const PAGE_TOKENS: u64 = 16;
+const SLOTS: u64 = 4;
+const ROUNDS: u64 = 200;
+const STEPS: u64 = 300;
+const CHOICES: u64 = 10;
+const BEGIN: u64 = 0;
+const LAST_APPEND: u64 = 6;
+const SAVE: u64 = 7;
+const ROLLBACK: u64 = 8;
+const RELEASE: u64 = 9;
+const SEED: u64 = 0x7e450aa1;
+const SHIFT_A: u64 = 13;
+const SHIFT_B: u64 = 7;
+const SHIFT_C: u64 = 17;
+
+copy struct Seq {
+    active: bool,
+    tokens: u64,
+    pages: u64,
+    saved: bool,
+    keep: u64,
+}
+
+fn empty() -> Seq {
+    Seq { active: false, tokens: 0, pages: 0, saved: false, keep: 0 }
+}
+
+pub fn pages_for(tokens: u64) -> u64 {
+    if tokens == 0 {
+        0
+    } else {
+        (tokens -% 1) / PAGE_TOKENS +% 1
+    }
+}
+
+fn draw(state: u64) -> u64 {
+    let a = state ^ (state << SHIFT_A);
+    let b = a ^ (a >> SHIFT_B);
+    b ^ (b << SHIFT_C)
+}
+
+fn outcome(inout r: Reader, in data: Slice[u8], success: bool) -> bool {
+    let flag: u64 = if success { 1 } else { 0 };
+    number(inout r, in data) == flag
+}
+
+fn step(inout r: Reader, in data: Slice[u8], action: u64, inout seq: Seq, inout free: u64) -> bool {
+    if action == BEGIN {
+        let accepted = !seq.active;
+        seq.active = true;
+        return outcome(inout r, in data, accepted);
+    }
+    if action <= LAST_APPEND {
+        let needs = seq.tokens % PAGE_TOKENS == 0;
+        let accepted = seq.active && (!needs || free > 0);
+        if accepted {
+            seq.tokens = seq.tokens +% 1;
+            if needs {
+                seq.pages = seq.pages +% 1;
+                free = free -% 1;
+            }
+        }
+        return outcome(inout r, in data, accepted);
+    }
+    if action == SAVE {
+        if seq.active {
+            let mark = number(inout r, in data);
+            if mark > 1 {
+                return false;
+            }
+            seq.saved = mark == 1;
+            seq.keep = seq.tokens;
+        }
+        return true;
+    }
+    if action == ROLLBACK {
+        if !outcome(inout r, in data, seq.saved) {
+            return false;
+        }
+        if seq.saved {
+            let keep = number(inout r, in data);
+            let held = pages_for(keep);
+            if keep != seq.keep || keep > seq.tokens || held > seq.pages {
+                return false;
+            }
+            free = free +% (seq.pages -% held);
+            seq.tokens = keep;
+            seq.pages = held;
+            seq.saved = false;
+        }
+        return true;
+    }
+    if action == RELEASE {
+        free = free +% seq.pages;
+        seq = empty();
+        return true;
+    }
+    false
+}
+
+fn agrees(inout r: Reader, in data: Slice[u8], in slots: Slice[Seq], free: u64) -> bool {
+    let available = number(inout r, in data);
+    let allocated = number(inout r, in data);
+    if available != free || free > TOTAL {
+        return false;
+    }
+    let mut active: u64 = 0;
+    for i in 0..SLOTS {
+        let s = slots.try_get(i).unwrap_or(empty());
+        if !outcome(inout r, in data, s.active) {
+            return false;
+        }
+        if s.active {
+            let tokens = number(inout r, in data);
+            let held = number(inout r, in data);
+            if tokens != s.tokens || held != s.pages || held != pages_for(tokens) {
+                return false;
+            }
+            active = active +% held;
+        }
+    }
+    active == allocated && active == TOTAL -% free && r.valid
+}
+
+pub fn pool(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name != POOL {
+        return false;
+    }
+    let mut state = SEED;
+    for _ in 0..ROUNDS {
+        let mut slots = ChunkSeq::with_capacity[Seq](SLOTS);
+        for _ in 0..SLOTS {
+            slots.push(empty());
+        }
+        let mut free = TOTAL;
+        for _ in 0..STEPS {
+            state = draw(state);
+            let id = number(inout r, in data);
+            if id != state % SLOTS {
+                return false;
+            }
+            state = draw(state);
+            let action = number(inout r, in data);
+            let mut seq = slots.try_get(id).unwrap_or(empty());
+            if action != state % CHOICES
+                || !step(inout r, in data, action, inout seq, inout free)
+                || !slots.try_set(id, seq)
+                || !agrees(inout r, in data, in slots.as_slice(), free)
+            {
+                return false;
+            }
+        }
+        if number(inout r, in data) != TOTAL {
+            return false;
+        }
+    }
+    true
+}

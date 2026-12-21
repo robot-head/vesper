@@ -1,0 +1,45 @@
+"""Run the Stage 2 CLI component with the same working directory as a CLI test."""
+
+load("./bazel_exec.axl", "executable")
+load("./process.axl", "capture", "check", "command", "root_path", "wasmtime_memory_args")
+
+_PREBUILT = "VESPER_STAGE2_PREBUILT_CLI"
+_CHECKER = "tools/receipt-component/vesper-receipt-checker.wasm"
+_FOREIGN = "tools/foreign-denied/vesper-foreign-denied.wasm"
+_COMMAND_FUEL = 40000000000
+_PLAIN_UI = "VESPER_BUILD_UI=simple"
+
+def stage2_wasmtime(ctx, root):
+    """Resolve the pinned runtime unless the caller supplies one explicitly."""
+    return ctx.std.env.var("WASMTIME_BIN") or capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+
+def stage2_cli(ctx, work, component, prebuilt_env = _PREBUILT, raw = ""):
+    root = ctx.std.env.current_dir()
+    runtime = stage2_wasmtime(ctx, root)
+    core = raw or ctx.std.env.var(prebuilt_env)
+    if component:
+        # Explicit .cwasm inputs must be trusted local builds with fuel
+        # enabled and the repository's Wasmtime memory reservation.
+        component = root_path(root, component)
+    elif core:
+        # Qualification shares the raw compiler output with the in-process gates.
+        component = work + "/cli.wasm"
+        wac = ctx.std.env.var("WAC") or ctx.std.process.which("wac") or executable(ctx, root, "@wac//:wac")
+        check(ctx, wac, ["plug", core, "--plug", _CHECKER, "--plug", _FOREIGN, "-o", component], root)
+    else:
+        component = executable(ctx, root, "//:cli_wasm")
+    memory = wasmtime_memory_args(ctx)
+    if not component.endswith(".cwasm"):
+        compiled = work + "/cli.cwasm"
+        check(ctx, runtime, ["compile"] + memory + ["-W", "fuel=" + str(_COMMAND_FUEL), component, "-o", compiled], root)
+        component = compiled
+    return (runtime, component, memory)
+
+def cli_argv(cli, argv, fuel = _COMMAND_FUEL):
+    runtime, component, memory = cli
+    options = ["run"] + memory + ["-W", "fuel=" + str(fuel), "--allow-precompiled", "--dir", ".", "--env", _PLAIN_UI, "--argv0", "vesper", component]
+    return [runtime] + options + argv
+
+def cli_command(ctx, cli, cwd, argv, fuel = _COMMAND_FUEL):
+    options = cli_argv(cli, argv, fuel)
+    return command(ctx, options[0], options[1:], cwd)

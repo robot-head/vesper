@@ -1,0 +1,136 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/fmt::append_radix;
+use @vesper-test/host::reader::consume;
+use @vesper-test/host::trace::{Reader, frame, number};
+use @vesper-test/lean-audit::{model, report};
+use @vesper-test/lean-audit::names::{Names, insert, names};
+
+const SOURCE: Str = "lean_source_has_no_escape_hatches_and_audits_every_theorem";
+const COMPILE: Str = "lean_model_compiles_and_matches_rust_lineage";
+const DEFINITION: Str = "def modelId : String := \"vesper.chrono.replay-model/1\"";
+const ERROR: Str = "error";
+
+fn required(inout expected: Names) -> bool {
+    insert(
+        inout expected,
+        in "Vesper.ChronoReplay.chrono_replay_reproduces_live_execution".as_bytes(),
+    )
+        && insert(inout expected, in "Vesper.ChronoReplay.replay_ignores_environment".as_bytes())
+        && insert(inout expected, in "Vesper.ChronoReplay.replay_from_snapshot".as_bytes())
+        && insert(inout expected, in "Vesper.ChronoReplay.lineage_creation_precedes".as_bytes())
+        && insert(inout expected, in "Vesper.ChronoReplay.lineage_complete".as_bytes())
+        && insert(
+            inout expected,
+            in "Vesper.ChronoReplay.reverse_watch_finds_latest_mutation".as_bytes(),
+        )
+        && insert(
+            inout expected,
+            in "Vesper.ChronoReplay.checkpoint_restore_replays_to_live".as_bytes(),
+        )
+        && insert(
+            inout expected,
+            in "Vesper.ChronoReplay.reexecuted_checkpoint_replays_to_live".as_bytes(),
+        )
+        && insert(inout expected, in "Vesper.ChronoReplay.restore_rejects_relocation".as_bytes())
+        && insert(inout expected, in "Vesper.ChronoReplay.restore_at_captured_base".as_bytes())
+}
+
+pub fn proof(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name != SOURCE && name != COMPILE {
+        return false;
+    }
+    let mut expected = names();
+    if !required(inout expected) {
+        return false;
+    }
+    if name == SOURCE {
+        let source = frame(inout r, in data);
+        return model(in data[source.lo..source.hi], in DEFINITION, in expected);
+    }
+    let success = number(inout r, in data);
+    let response = frame(inout r, in data);
+    let err = frame(inout r, in data);
+    let stdout = data[response.lo..response.hi];
+    if success != 1
+        || err.lo != err.hi
+        || find(in stdout, in ERROR.as_bytes()).is_some()
+        || !report(in stdout, in expected, true)
+    {
+        return false;
+    }
+    lineage(inout r, in data)
+}
+
+const HEADER: Str = "vesper.chrono.replay-model/1 | interaction-tree replay, snapshot fold and lineage log models; not a proof about the Rust implementation";
+const LOGS: u64 = 2000;
+const MAX_HOPS: u64 = 12;
+const MIN_PER_OUTCOME: u64 = 200;
+const LIVE: Str = "Live";
+const DISCHARGED: Str = "Discharged";
+const LEAKED: Str = "Leaked";
+const ACCEPT: Str = "ok";
+const REJECT: Str = "reject";
+const CR: u8 = 13;
+const LF: u8 = 10;
+const DECIMAL: u64 = 10;
+
+fn line(in output: Slice[u8], inout at: u64, in expected: Str) -> bool {
+    if !consume(in output, inout at, in expected) {
+        return false;
+    }
+    if output.try_get(at) == Option::Some(CR) {
+        at = at +% 1;
+    }
+    if output.try_get(at) != Option::Some(LF) {
+        return false;
+    }
+    at = at +% 1;
+    true
+}
+
+// Lean prints the sorted identifiers of every terminal obligation. The host
+// sends each status in mint order, including the obligations still live.
+fn lineage(inout r: Reader, in data: Slice[u8]) -> bool {
+    let success = number(inout r, in data);
+    let response = frame(inout r, in data);
+    let err = frame(inout r, in data);
+    let output = data[response.lo..response.hi];
+    let mut at: u64 = 0;
+    if success != 1 || err.lo != err.hi || !line(in output, inout at, in HEADER) {
+        return false;
+    }
+    let mut accepted: u64 = 0;
+    let mut rejected: u64 = 0;
+    for _ in 0..LOGS {
+        let valid = number(inout r, in data);
+        if valid == 0 {
+            if !line(in output, inout at, in REJECT) {
+                return false;
+            }
+            rejected = rejected +% 1;
+        } else {
+            let complete = number(inout r, in data);
+            let count = number(inout r, in data);
+            if valid != 1 || complete != 1 || count > MAX_HOPS {
+                return false;
+            }
+            let mut expected = String::new();
+            expected.push_str(in ACCEPT);
+            for index in 0..count {
+                let status = frame(inout r, in data);
+                let state = data[status.lo..status.hi];
+                if state.eq(in DISCHARGED.as_bytes()) || state.eq(in LEAKED.as_bytes()) {
+                    expected.push_str(in " ");
+                    append_radix(inout expected, index +% 1, DECIMAL, 1);
+                } else if !state.eq(in LIVE.as_bytes()) {
+                    return false;
+                }
+            }
+            if !line(in output, inout at, in expected.as_str()) {
+                return false;
+            }
+            accepted = accepted +% 1;
+        }
+    }
+    at == output.len() && accepted > MIN_PER_OUTCOME && rejected > MIN_PER_OUTCOME
+}

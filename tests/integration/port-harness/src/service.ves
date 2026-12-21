@@ -1,0 +1,265 @@
+// Exercise both long-lived services through their actual process and
+// linker boundary. Each campaign keeps all of its compiled images live.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    finish,
+    prepare,
+    set_env,
+    start_piped,
+    stop,
+    write_bytes,
+};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+
+pub const SERVICE: Str = "sh7_native_campaigns_match_rust";
+const CANDIDATE: Str = "VESPER_SH7_NATIVE";
+pub const REFERENCE: Str = "VESPER_PORT_COMPILER";
+pub const SOURCE: Str = "VESPER_HARNESS_SOURCE";
+pub const WORK: Str = "VESPER_HARNESS_OUTPUT";
+const RETURNED: Str = "\"outcome\":\"returned\"";
+const EXHAUSTED: Str = "\"outcome\":\"exhausted\"";
+const BATCH_FLOAT: Str = "\"ok\":\"3.5\"";
+const SEARCH_PATH: Str = "PATH";
+const LINK_FAILURE: Str = "could not link the native target";
+const BATCH_PATH: Str = "batch.ves";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const LF: u8 = 10;
+
+const DRAW_FUEL: Str = "1000";
+const EXHAUSTED_FUEL: Str = "1";
+
+// Interleave instrumented and plain images of the same function, revisit
+// old ids after errors and traps, and reuse an image with a new public id.
+const CAMPAIGN: Str = r#"{"op":"native","name":"ignore","tail":"","args":[{"carrier":"u64","value":5}]}
+{"op":"native","name":"clamp","tail":"-> i64","args":[{"carrier":"i64","value":18446744073709551615},{"carrier":"i64","value":5}]}
+{"op":"coverage","name":"clamp"}
+{"op":"coverage_run","id":0,"args":[5,2]}
+{"op":"coverage_run","id":0,"args":[5,2],"shadow":true}
+{"op":"coverage","name":"midpoint"}
+{"op":"coverage_run","id":1,"args":[255,1]}
+{"op":"coverage_run","id":1,"args":[50,6]}
+{"op":"coverage_run","id":1,"args":[0,256]}
+{"op":"coverage_run","id":1,"args":[]}
+{"op":"coverage_run","id":42,"args":[]}
+{"op":"coverage_run","args":[]}
+{"op":"native","name":"clamp","args":[]}
+{"op":"native","name":"clamp","tail":"-> i64","args":[1,2]}
+{"op":"native","name":"clamp","tail":"-> i64","args":[{"carrier":"str","value":2}]}
+{"op":"coverage","name":"unknown"}
+{"op":"native","name":"midpoint","tail":"-> u8 eff [Fail[ArithOverflow]]","args":[{"carrier":"u8","value":1},{"carrier":"u8","value":2}]}
+{"op":"coverage","name":"takes_tuple"}
+{"op":"coverage_run","id":42,"args":[{"carrier":"u8","value":2}]}
+{"op":"native","name":"missing","tail":"-> i64","args":[]}
+{"op":"native","name":"clamp","tail":"-> i64","args":[]}
+{"op":"native","name":"clamp","tail":"-> i64","args":[{"carrier":"u8","value":2},{"carrier":"u8","value":8}]}
+{"op":"native","name":"clamp","tail":"-> u64","args":[{"carrier":"i64","value":2},{"carrier":"i64","value":8}]}
+{"op":"native","name":"not_magic","tail":"-> bool","args":[{"carrier":"u64","value":4660},{"carrier":"bool","value":1}]}
+{"op":"native","name":"not_magic","tail":"-> bool","args":[{"carrier":"u64","value":4660},{"carrier":"bool","value":0}]}
+{"op":"coverage","name":"clamp"}
+{"op":"coverage_run","id":2,"args":[1,2]}
+{"op":"coverage_run","id":0,"args":[5,2]}
+{"op":"eval","name":"clamp","args":[{"carrier":"i64","value":5},{"carrier":"i64","value":2}]}
+"#;
+const EXHAUSTION: Str = r#"{"op":"coverage","name":"midpoint"}
+{"op":"coverage_run","id":0,"args":[5,2]}
+{"op":"coverage_run","id":0,"args":[5,2],"shadow":true}
+"#;
+
+const BATCH_SOURCE: Str = r#"fn one(x: i64) -> i32 { wrapping_i32(x) }
+fn small(x: u64) -> u16 { wrapping_u16(x) }
+fn f() -> f64 { 3.5 }
+fn tuple(x: u64) -> (u64, u64) { (x, x) }
+fn rec(x: u64) -> u64 { if x == 0 { x } else { rec(0) } }
+fn forever() -> u64 { loop {} }
+fn half() -> f32 { 0.5 }
+fn signed(x: i64) -> i8 { wrapping_i8(x) }
+fn first(x: u64) -> u64 { second(x) }
+fn second(x: u64) -> u64 { if x == 0 { x } else { first(0) } }
+fn nothing() {}
+"#;
+const BATCH: Str = r#"{"op":"native","name":"one","tail":"-> i32","args":[{"carrier":"i64","value":458705}]}
+{"op":"native","name":"small","tail":"-> u16","args":[{"carrier":"u64","value":458705}]}
+{"op":"native","name":"f","tail":"-> f64","args":[]}
+{"op":"native","name":"tuple","tail":"-> (u64, u64)","args":[{"carrier":"u64","value":458705}]}
+{"op":"native","name":"rec","tail":"-> u64","args":[{"carrier":"u64","value":458705}]}
+{"op":"native","name":"forever","tail":"-> u64","args":[]}
+{"op":"native","name":"signed","tail":"-> i8","args":[{"carrier":"i64","value":255}]}
+{"op":"native","name":"half","tail":"-> f32","args":[]}
+{"op":"native","name":"first","tail":"-> u64","args":[{"carrier":"u64","value":1}]}
+{"op":"native","name":"nothing","tail":"","args":[]}
+"#;
+
+fn lines(in text: Str) -> u64 {
+    let mut n: u64 = 0;
+    let mut terminated = true;
+    for byte in text.as_bytes() {
+        terminated = byte == LF;
+        if terminated {
+            n = n +% 1;
+        }
+    }
+    if terminated { n } else { n +% 1 }
+}
+
+pub fn exchange(
+    in dir: Str,
+    in compiler: Str,
+    in source: Str,
+    in fuel: Str,
+    in requests: Str,
+    silent: bool,
+) -> Option[String] eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let search = var(in SEARCH_PATH)?;
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return Option::None,
+    };
+    // A working toolchain is part of the service contract. A scrubbed
+    // PATH can make both compilers return identical linker errors.
+    if set_env(inout spec, in SEARCH_PATH, in search.as_str()) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    let server = source != "";
+    if server
+        && (add_arg(inout spec, in "tool-facts") != Result::Ok(())
+            || add_arg(inout spec, in "fuzz-serve") != Result::Ok(())
+            || add_arg(inout spec, in "--source") != Result::Ok(())
+            || add_arg(inout spec, in source) != Result::Ok(())
+            || add_arg(inout spec, in "--fuel") != Result::Ok(())
+            || add_arg(inout spec, in fuel) != Result::Ok(()))
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    let mut child = match start_piped(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return Option::None,
+    };
+    if write_bytes(inout child, in requests.as_bytes(), TIMEOUT_MS) != Result::Ok(()) {
+        let _ = stop(sink child);
+        return Option::None;
+    }
+    let output = match finish(sink child) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == 0
+            && !output.truncated
+            && (!silent || output.stderr_bytes.is_empty())
+        {
+            let reply = String::from_utf8(in output.stdout_bytes.as_slice())?;
+            let greeting: u64 = if server { 1 } else { 0 };
+            if lines(in reply.as_str()) == lines(in requests) +% greeting
+                && find(in reply.as_bytes(), in LINK_FAILURE.as_bytes()).is_none()
+            {
+                return Option::Some(reply);
+            }
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in compiler.as_bytes());
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => ()
+    }
+    Option::None
+}
+
+fn compare(
+    in dir: Str,
+    in reference: Str,
+    in candidate: Str,
+    in source: Str,
+    in fuel: Str,
+    in requests: Str,
+) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let expected = match exchange(in dir, in reference, in source, in fuel, in requests, true) {
+        Option::Some(reply) => reply,
+        Option::None => return false,
+    };
+    let actual = match exchange(in dir, in candidate, in source, in fuel, in requests, true) {
+        Option::Some(reply) => reply,
+        Option::None => return false,
+    };
+    let witness = if fuel == EXHAUSTED_FUEL {
+        EXHAUSTED
+    } else if source == BATCH_PATH {
+        BATCH_FLOAT
+    } else {
+        RETURNED
+    };
+    if expected.as_bytes().eq(in actual.as_bytes())
+        && find(in expected.as_bytes(), in witness.as_bytes()).is_some()
+    {
+        return true;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in "Reference service:\n".as_bytes());
+        write_stderr(in expected.as_bytes());
+        write_stderr(in "Candidate service:\n".as_bytes());
+        write_stderr(in actual.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => ()
+    }
+    false
+}
+
+fn campaigns(in scratch: ScratchDir, in reference: Str, in candidate: Str, in source: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if let Result::Err(_) = write_file(in scratch, in BATCH_PATH, in BATCH_SOURCE.as_bytes()) {
+        return false;
+    }
+    let dir = path(in scratch);
+    compare(in dir.as_str(), in reference, in candidate, in source, in DRAW_FUEL, in CAMPAIGN)
+        && compare(
+            in dir.as_str(),
+            in reference,
+            in candidate,
+            in source,
+            in EXHAUSTED_FUEL,
+            in EXHAUSTION,
+        )
+        && compare(
+            in dir.as_str(),
+            in reference,
+            in candidate,
+            in BATCH_PATH,
+            in DRAW_FUEL,
+            in BATCH,
+        )
+}
+
+pub fn service() -> Option[bool] eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let reference = var(in REFERENCE)?;
+    let candidate = var(in CANDIDATE)?;
+    if reference.as_bytes().eq(in candidate.as_bytes()) {
+        return Option::None;
+    }
+    let source = var(in SOURCE)?;
+    let work = var(in WORK)?;
+    let scratch = match open(in work.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return Option::None,
+    };
+    let passed = campaigns(
+        in scratch,
+        in reference.as_str(),
+        in candidate.as_str(),
+        in source.as_str(),
+    );
+    Option::Some(close(sink scratch) == Result::Ok(()) && passed)
+}

@@ -1,0 +1,82 @@
+// The same schedule must exhibit write skew under snapshot isolation
+// and reject it under serializable isolation. Both read paths run.
+use @vesper-test/host::trace::{Reader, frame, number, text};
+
+const DOCTORS: Str = "write_skew_on_call_doctors_is_rejected";
+const PHANTOM: Str = "phantom_write_skew_through_an_index_range_is_rejected";
+const ANOMALY: Str = "read_only_anomaly_is_rejected";
+const MIXED: Str = "disjoint_serializable_work_commits_and_levels_mix";
+const THREADS: Str = "threads_keep_an_invariant_that_write_skew_breaks";
+const READ_PATHS: u64 = 2;
+const SERIALIZATION: Str = "Some(Serialization)";
+const RETRY: Str = "Serialization";
+const CONFLICT: Str = "Conflict";
+const LEASES_RELEASED: Str = "(0, 0, 0)";
+const ON_CALL: Str = "(2, 2)";
+const WRITES: u64 = 160;
+
+fn threads(inout r: Reader, in data: Slice[u8]) -> bool {
+    let samples = number(inout r, in data);
+    if samples < WRITES || samples > data.len() {
+        return false;
+    }
+    for _ in 0..samples {
+        if number(inout r, in data) == 0 {
+            return false;
+        }
+    }
+    let retries = number(inout r, in data);
+    if retries > data.len() {
+        return false;
+    }
+    for _ in 0..retries {
+        let item = frame(inout r, in data);
+        let reason = data[item.lo..item.hi];
+        if !reason.eq(in RETRY.as_bytes()) && !reason.eq(in CONFLICT.as_bytes()) {
+            return false;
+        }
+    }
+    number(inout r, in data) > 0
+        && number(inout r, in data) == WRITES
+        && text(inout r, in data, in LEASES_RELEASED)
+}
+
+pub fn serializable(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == DOCTORS {
+        for _ in 0..READ_PATHS {
+            if !text(inout r, in data, in ON_CALL)
+                || !text(inout r, in data, in "0")
+                || !text(inout r, in data, in ON_CALL)
+                || !text(inout r, in data, in SERIALIZATION)
+                || !text(inout r, in data, in "1")
+                || !text(inout r, in data, in LEASES_RELEASED)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == PHANTOM {
+        return text(inout r, in data, in "0")
+            && text(inout r, in data, in "0")
+            && text(inout r, in data, in SERIALIZATION)
+            && text(inout r, in data, in "0")
+            && text(inout r, in data, in "0");
+    }
+    if name == ANOMALY {
+        let checking = number(inout r, in data);
+        let savings = number(inout r, in data);
+        return checking +% savings == 0
+            && text(inout r, in data, in "(0, 20)")
+            && text(inout r, in data, in SERIALIZATION);
+    }
+    if name == MIXED {
+        return text(inout r, in data, in "true")
+            && text(inout r, in data, in "true")
+            && text(inout r, in data, in "2")
+            && text(inout r, in data, in "2")
+            && text(inout r, in data, in "Some(Conflict)")
+            && text(inout r, in data, in "0");
+    }
+    name == THREADS && threads(inout r, in data)
+}

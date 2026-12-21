@@ -1,0 +1,79 @@
+// On Unix, poll the real descriptor before and after each completion.
+use @vesper-test/host::wire::{block, exact, word};
+
+pub const READINESS: Str = "readiness";
+pub const EMPTY: Str = "empty";
+const MAX_FD: u64 = 2147483647;
+const READ: u64 = 7;
+const CANCEL: u64 = 8;
+const PAYLOAD: Str = "ping";
+const URING: Str = "io_uring";
+const EPOLL: Str = "epoll";
+const KQUEUE: Str = "kqueue";
+
+fn notifications(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? > MAX_FD
+        || word(in data, inout at)? != 0
+        || word(in data, inout at)? != 0
+        || word(in data, inout at)? != 1
+        || word(in data, inout at)? != 1
+        || word(in data, inout at)? != READ
+        || word(in data, inout at)? != PAYLOAD.as_bytes().len()
+        || !exact(in data, inout at, in PAYLOAD)?
+        || word(in data, inout at)? != 0
+        || word(in data, inout at)? != 0
+    {
+        return Option::None;
+    }
+    if word(in data, inout at)? != 1 {
+        return Option::None;
+    }
+    // Already queued or a fresh kernel notification.
+    let immediate = word(in data, inout at)?;
+    if immediate > 1 || (immediate == 0 && word(in data, inout at)? != 1) {
+        return Option::None;
+    }
+    Option::Some(
+        word(in data, inout at)? == 1
+            && word(in data, inout at)? == CANCEL
+            && word(in data, inout at)? == 0
+    )
+}
+
+fn empty(in data: Slice[u8], inout at: u64, uring: bool) -> Option[bool] {
+    // Only the ring can defer a zero-length read.
+    let ready = word(in data, inout at)?;
+    Option::Some(
+        (ready == 1 || (uring && ready == 0))
+            && word(in data, inout at)? == 1
+            && word(in data, inout at)? == 1
+            && word(in data, inout at)? == 0
+            && word(in data, inout at)? == 0
+            && word(in data, inout at)? == 0
+    )
+}
+
+pub fn readiness(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let drivers = word(in data, inout at)?;
+    if drivers == 0 {
+        return Option::None;
+    }
+    for _ in 0..drivers {
+        let (start, end) = block(in data, inout at)?;
+        let uring = data[start..end].eq(in URING.as_bytes());
+        if !uring
+            && !data[start..end].eq(in EPOLL.as_bytes())
+            && !data[start..end].eq(in KQUEUE.as_bytes())
+        {
+            return Option::None;
+        }
+        if name == EMPTY {
+            if !empty(in data, inout at, uring)? {
+                return Option::None;
+            }
+        } else if !notifications(in data, inout at)? {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}

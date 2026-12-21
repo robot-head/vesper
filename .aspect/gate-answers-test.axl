@@ -1,0 +1,75 @@
+"""CLI answer-file format and recording lifecycle controls."""
+
+load("./lib/gate-answers.axl", "BLESS_ENV", "FORMAT", "RECORDED", "decline_answer", "escape", "expect_answer", "finish_answers", "open_answers", "parse_answers", "record_answer", "render_answers", "stream_field", "unescape")
+load("./lib/process.axl", "scratch_dir")
+
+_PROVENANCE = "rust abc 2026-12-09"
+_ONE = (0, "=one\\n", "=")
+_TWO = (1, "=two\\n", "=")
+_EMPTY = (0, "=", "=")
+_ERROR = (2, "=", "=e\\n")
+
+def _check(condition, message):
+    if not condition:
+        fail(message)
+
+def _test(ctx):
+    for text in ["", "plain", "a\tb\nc\r\\d", "bell" + chr(7) + " del" + chr(127) + " nel" + chr(133) + " é ✓", "\\x41"]:
+        encoded = escape(text)
+        _check(unescape(encoded) == text, "Escape round trip failed: " + encoded)
+        _check(not any([c in encoded for c in "\t\n\r".elems()]), "Unescaped delimiter")
+    for invalid in ["\\q", "\\x4", "trailing\\", "\\xgg"]:
+        _check(unescape(invalid) == None, "Accepted invalid escape: " + invalid)
+    for invalid in ["nope", "blake3:abc", "blake3:abc:bad", "=\\q"]:
+        _check(stream_field(invalid) == None, "Accepted invalid stream: " + invalid)
+    _check(stream_field("=\\x41") == "=A", "Noncanonical escape")
+    header = [FORMAT, RECORDED + _PROVENANCE]
+    rows = {"b case": (1, "=", "=bad\\n"), "a\tcase": (0, "=ok\\n", "=")}
+    rendered = render_answers(header, rows)
+    _check(rendered.splitlines()[len(header):] == ["a\\tcase\t0\t=ok\\n\t=", "b case\t1\t=\t=bad\\n"], "Expected sorted and escaped rows")
+    _check(parse_answers(rendered) == (header, rows, ""), "Answer round trip failed")
+    for malformed in ["no header\n", FORMAT + "\nonly\ttwo\n", FORMAT + "\nc\t0\t=\t=\nc\t0\t=\t=\n", FORMAT + "\nc\t-1\t=\t=\n"]:
+        _check(parse_answers(malformed)[2], "Accepted malformed answers")
+
+    path = scratch_dir(ctx, "gate-answers-") + "/family.answers"
+    recording = open_answers(ctx, path, provenance = _PROVENANCE)
+    _check(not record_answer(recording, "known", _ONE), "Recording failed")
+    _check("twice" in record_answer(recording, "known", _TWO), "Accepted duplicate case")
+    _check(not finish_answers(ctx, recording), "Failed to save recording")
+    check = open_answers(ctx, path)
+    _check(len(check.rows) == 1, "Expected one answer")
+    _check("no longer exist" in finish_answers(ctx, check), "Expected stale row error")
+    _check(not expect_answer(check, "known", _ONE), "Known answer failed")
+    difference = expect_answer(check, "known", _TWO)
+    _check("recorded: exit 0, stdout one" in difference and "answered: exit 1, stdout two" in difference, difference)
+    _check(BLESS_ENV + "=1" in expect_answer(check, "new", _EMPTY), "Missing answer must suggest bless")
+    _check(not finish_answers(ctx, check), "Unexpected stale row error")
+    check = open_answers(ctx, path)
+    decline_answer(check, "known")
+    _check(not finish_answers(ctx, check), "Declined row must survive")
+
+    recording = open_answers(ctx, path, provenance = _PROVENANCE)
+    for case in ["changes", "same", "removed", "declines"]:
+        _check(not record_answer(recording, case, _ONE), "Recording failed: " + case)
+    _check(not finish_answers(ctx, recording), "Recording failed")
+    bless = open_answers(ctx, path, bless = True)
+    for case, row in [("changes", _TWO), ("same", _ONE), ("added", _ERROR)]:
+        _check(not expect_answer(bless, case, row), "Bless failed: " + case)
+    decline_answer(bless, "declines")
+    _check(not finish_answers(ctx, bless), "Bless failed")
+    check = open_answers(ctx, path)
+    _check(check.header == header and "removed" not in check.rows, "Incorrect provenance or obsolete row")
+    for case, row in [("changes", _TWO), ("same", _ONE), ("added", _ERROR), ("declines", _ONE)]:
+        _check(not expect_answer(check, case, row), "Blessed row mismatch: " + case)
+    _check(not finish_answers(ctx, check), "Stale rows after bless")
+    _check(not expect_answer(check, "same", _EMPTY, ignore_stdout = True), "Optimizer tie must ignore stdout")
+    _check(expect_answer(check, "same", _TWO, ignore_stdout = True), "Optimizer tie must check status")
+    _check(expect_answer(check, "same", (0, "=", "=bad"), ignore_stdout = True), "Optimizer tie must check stderr")
+    return 0
+
+test_gate_answers = task(
+    kind = "gate-answers",
+    group = ["ci", "tests"],
+    summary = "Check the CLI answer format, matching, recording and intentional updates",
+    implementation = _test,
+)

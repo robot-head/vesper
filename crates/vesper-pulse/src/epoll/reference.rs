@@ -1,7 +1,7 @@
 //! The Rust epoll completion driver (see [`crate::readiness`] for the protocol).
 //! With `cfg(vesper_port)` it is the in-crate differential reference for the
-//! Vesper driver in `port.rs`; without it (the compiler's seed copy) it is the
-//! driver.
+//! Vesper driver in `port.rs`; the standalone reference test
+//! also exercises it directly.
 //!
 //! This is the driver the scheduler uses where `io_uring_setup` is denied
 //! (seccomp-filtered containers answer `EPERM`). Registration is one-shot

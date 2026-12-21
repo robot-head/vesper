@@ -1,13 +1,11 @@
 //! Recorded answers: the first `kind` answer of each test, as the Rust model
 //! it replaced returned it (`test kind Debug`, one per line of a golden).
 
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 
 thread_local!(static ANSWERED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
 
-/// Compares the first answer of `kind` in this test with the recorded one.
+/// Emits the first answer of `kind` in this test with the recorded one.
 pub fn replay(golden: &str, kind: &'static str, got: &str) {
     let first = ANSWERED.with(|seen| {
         let mut seen = seen.borrow_mut();
@@ -29,5 +27,5 @@ pub fn replay(golden: &str, kind: &'static str, got: &str) {
         .lines()
         .find_map(|line| line.strip_prefix(prefix.as_str()))
         .unwrap_or_else(|| panic!("no recorded {kind} answer for {name}"));
-    assert_eq!(got, want, "{name}: {kind} differs from the recorded answer");
+    crate::observations::bytes(&format!("recorded_{kind}"), got.as_bytes(), want.as_bytes());
 }

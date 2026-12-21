@@ -8,7 +8,7 @@
 //! guest misuse of component handles (double drop, use after move); the
 //! Nexus table adds the tenant tag, `num_lends` for host lends that outlive a
 //! call, and a raw 64-bit integer path on which a guest can present any
-//! integer at all. Both layers are exercised in `tests/components.rs`.
+//! integer at all. Both layers are exercised in `tests/host/components.rs`.
 //!
 //! At the guest boundary, a stale, forged and cross-tenant integer all map to
 //! the same error code (`-1`), so a guest learns nothing about other tenants'

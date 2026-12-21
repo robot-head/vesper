@@ -1,0 +1,187 @@
+use @vesper-test/host::wire::{block, exact, word};
+
+const ACK: Str = "ack";
+const PARK: Str = "park";
+const CHURN: Str = "churn";
+const RELEASE: Str = "release";
+const HORIZON: Str = "horizon";
+const NOT_OUTSTANDING: Str = "NotOutstanding";
+const BEYOND: Str = "BeyondHorizon";
+const FULL: Str = "Full";
+const CHURN_STEPS: u64 = 2000;
+const DISCARD_INTERVAL: u64 = 500;
+const MAX_ENTRIES: u64 = 256;
+const ACKNOWLEDGED: u64 = 0;
+const PARKED: u64 = 1;
+const REFUSED: u64 = 2;
+const RELEASE_STEPS: u64 = 5000;
+const HORIZON_NS: u64 = 1000000;
+const SUBMIT: u64 = 0;
+const REJECT: u64 = 1;
+const POLL: u64 = 2;
+
+fn fired(in data: Slice[u8], inout at: u64, now: u64, packet: u64) -> Option[bool] {
+    Option::Some(
+        word(in data, inout at)? <= now
+            && word(in data, inout at)? == packet
+            && word(in data, inout at)? == packet
+    )
+}
+
+fn ack(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != 1
+        || word(in data, inout at)? != 4
+        || word(in data, inout at)? != 7
+        || !exact(in data, inout at, in NOT_OUTSTANDING)?
+        || !exact(in data, inout at, in NOT_OUTSTANDING)?
+        || word(in data, inout at)? != 1
+        || word(in data, inout at)? != 1
+    {
+        return Option::None;
+    }
+    let now = word(in data, inout at)?;
+    Option::Some(
+        now == 1000050
+            && fired(in data, inout at, now, 0)?
+            && fired(in data, inout at, now, 2)?
+            && fired(in data, inout at, now, 3)?
+            && fired(in data, inout at, now, 5)?
+            && exact(in data, inout at, in NOT_OUTSTANDING)?
+            && exact(in data, inout at, in NOT_OUTSTANDING)?
+            && word(in data, inout at)? == 8
+            && word(in data, inout at)? == 9
+            && word(in data, inout at)? == 1003
+            && word(in data, inout at)? == 6
+            && word(in data, inout at)? == 1
+    )
+}
+
+fn churn(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    for round in 0..CHURN_STEPS {
+        let op = word(in data, inout at)?;
+        if op == ACKNOWLEDGED || op == REFUSED {
+            let packet = word(in data, inout at)?;
+            if word(in data, inout at)? != packet {
+                return Option::None;
+            }
+        } else if op != PARKED {
+            return Option::None;
+        }
+        if (round +% 1) % DISCARD_INTERVAL == 0 {
+            let gone = word(in data, inout at)?;
+            for i in 0..gone {
+                let key = word(in data, inout at)?;
+                if word(in data, inout at)? != key || word(in data, inout at)? != 1 {
+                    return Option::None;
+                }
+            }
+            if word(in data, inout at)? != 0 {
+                return Option::None;
+            }
+        }
+        let size = word(in data, inout at)?;
+        if size > MAX_ENTRIES || word(in data, inout at)? != size {
+            return Option::None;
+        }
+        for i in 0..size {
+            if word(in data, inout at)? != 1 {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn rejected(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let now = word(in data, inout at)?;
+    let edt = word(in data, inout at)?;
+    let (lo, hi) = block(in data, inout at)?;
+    if BEYOND.as_bytes().eq(in data[lo..hi]) {
+        if edt <= now +% HORIZON_NS {
+            return Option::None;
+        }
+    } else if !FULL.as_bytes().eq(in data[lo..hi]) {
+        return Option::None;
+    }
+    Option::Some(word(in data, inout at)? == edt)
+}
+
+fn release(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let mut last: u64 = 0;
+    let mut pending: u64 = 0;
+    for round in 0..RELEASE_STEPS {
+        let op = word(in data, inout at)?;
+        if op == SUBMIT {
+            pending = pending +% 1;
+        } else if op == REJECT {
+            if !rejected(in data, inout at)? {
+                return Option::None;
+            }
+        } else if op == POLL {
+            let now = word(in data, inout at)?;
+            let count = word(in data, inout at)?;
+            if count > pending {
+                return Option::None;
+            }
+            pending = pending -% count;
+            for i in 0..count {
+                let edt = word(in data, inout at)?;
+                if edt > now || edt < last || word(in data, inout at)? != edt {
+                    return Option::None;
+                }
+                last = edt;
+            }
+            let hint = word(in data, inout at)?;
+            if hint > 1 || (hint == 1 && word(in data, inout at)? < now) {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+        if word(in data, inout at)? != pending {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn layers(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == ACK {
+        return ack(in data, inout at);
+    }
+    if name == CHURN {
+        return churn(in data, inout at);
+    }
+    if name == RELEASE {
+        return release(in data, inout at);
+    }
+    if name == PARK {
+        return Option::Some(
+            exact(in data, inout at, in "Duplicate")?
+                && word(in data, inout at)? == 100
+                && exact(in data, inout at, in "PacketNumberOutOfRange")?
+                && word(in data, inout at)? == 101
+                && exact(in data, inout at, in FULL)?
+                && word(in data, inout at)? == 102
+                && word(in data, inout at)? == 0
+                && word(in data, inout at)? == 1
+        );
+    }
+    if name == HORIZON {
+        return Option::Some(
+            exact(in data, inout at, in BEYOND)?
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == 3
+                && word(in data, inout at)? == 4
+                && exact(in data, inout at, in "BehindReleased")?
+                && word(in data, inout at)? == 5
+                && exact(in data, inout at, in "ClockBackwards")?
+                && word(in data, inout at)? == 6
+                && word(in data, inout at)? == 7
+                && word(in data, inout at)? == 2
+                && word(in data, inout at)? == 1
+        );
+    }
+    Option::None
+}

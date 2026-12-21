@@ -2,24 +2,21 @@
 //! required sources on the same five hosted object targets.
 use super::{
     EMIT_OBJECT, LINK_MATH, LINKER, OUTPUT_FLAG, TRIPLE, checked, cross_runner, fixtures,
-    foreign_object, run,
+    foreign_object, observation, run,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-#[path = "../../../vesper-stage2-gate/tests/support/native_corpus_cases.rs"]
-mod cases;
+const REQUIRED: &str = include_str!("../../../../tests/gate/native-object/data/corpus.list");
 
 const REALTIME_CASES: &[&str] = &["hosted_effect_fmod", "hosted_closure_fmod"];
 const FLOAT_RESULT: &str = " -> f64";
 const REALTIME_RESULT: &str = " -> f64 eff [Realtime]";
-const FINDING: &str = "error[realtime/rt-unknown-callee]";
-const BACKEND_REFUSAL: &str = "stage=native_backend";
-const REMAINDER: &str = "fmod";
-const REJECTED: i32 = 1;
 const WRAP_ENTRY: &str = "-Wl,--wrap=main";
 const ENTRY_DRIVER: &str = "../../tests/fixtures/stage2_executable/entry.c";
+const EFFECT_CLAUSE: &str = "eff";
+const ERASED_ALLOC: &str = "Alloc";
 // Historical Rust objects can call the handler runtime. This archive must
 // match the reference compiler and target and must never supply candidate symbols.
 const REFERENCE_FIBER_ABI: &str = "VESPER_REFERENCE_FIBER_ABI";
@@ -51,7 +48,6 @@ fn check_realtime(
     scratch: &Path,
     arm: Option<&cross_runner::Tools>,
 ) -> usize {
-    let forbidden = format!("`{REMAINDER}`");
     let mut pairs = 0;
     for name in REALTIME_CASES {
         let control = fixtures().join(format!("{name}.ves"));
@@ -65,26 +61,19 @@ fn check_realtime(
                 emit(tool, target, &control, object).unwrap();
                 let bytes = std::fs::read(object).unwrap();
                 let interface = foreign_object::inspect(&bytes, target).unwrap();
-                assert!(
-                    interface
-                        .imports
-                        .iter()
-                        .any(|symbol| symbol.strip_prefix('_').unwrap_or(symbol) == REMAINDER),
-                    "no {REMAINDER} relocation in {}: {interface:?}",
-                    object.display()
-                );
                 let rejected = object.with_extension("rejected.o");
                 let result = run(&mut emit_command(tool, target, &realtime, &rejected)).unwrap();
-                let diagnostic = String::from_utf8_lossy(&result.stderr);
-                let finding = diagnostic.contains(FINDING) && diagnostic.contains(&forbidden);
-                let refused = tool == compiler && diagnostic.contains(BACKEND_REFUSAL);
-                assert!(
-                    result.status.code() == Some(REJECTED)
-                        && result.stdout.is_empty()
-                        && !rejected.try_exists().unwrap()
-                        && (finding || refused),
-                    "{} {name} {target}: {result:?}",
-                    tool.display()
+                observation::verdict(
+                    "corpus_realtime",
+                    &serde_json::to_vec(&serde_json::json!({
+                        "candidate":tool == compiler,
+                        "imports":interface.imports,
+                        "artifact":rejected.try_exists().unwrap(),
+                        "status":result.status.code(),
+                        "stdout_bytes":result.stdout.len(),
+                        "stderr":String::from_utf8_lossy(&result.stderr),
+                    }))
+                    .unwrap(),
                 );
             }
             if target == TRIPLE {
@@ -104,13 +93,27 @@ fn check_realtime(
 // Fail closed on a new signature until it has a matching caller.
 fn caller(source: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
-    let mut signature = text
+    let raw = text
         .split_once("fn main()")
         .and_then(|(_, rest)| rest.split_once('{'))
         .ok_or("expected a parameterless main")?
-        .0
-        .split_whitespace()
-        .collect::<String>();
+        .0;
+    // A bare heap permission contributes no ABI parameter. Check the keyword
+    // boundary before removing whitespace: u64eff[Alloc] is a type name.
+    let result = match raw.rsplit_once(EFFECT_CLAUSE) {
+        Some((ty, row))
+            if ty.ends_with(char::is_whitespace)
+                && row
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|list| list.strip_suffix(']'))
+                    .is_some_and(|permission| permission.trim() == ERASED_ALLOC) =>
+        {
+            ty
+        }
+        _ => raw,
+    };
+    let mut signature = result.split_whitespace().collect::<String>();
     // The formatter leaves a trailing comma in a multiline result tuple.
     // Preserve singleton tuples and keep the caller whitelist exhaustive.
     if let Some(prefix) = signature.strip_suffix(",)")
@@ -145,14 +148,37 @@ fn caller(source: &Path) -> Result<String, String> {
 fn tuple_caller_accepts_formatting_but_rejects_unknown_layouts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("entry.ves");
-    for result in ["(i64, i64)", "(\n    i64,\n    i64,\n)"] {
+    let mut pairs = Vec::new();
+    let mut unknown = Vec::new();
+    for result in [
+        "(i64, i64)",
+        "(\n    i64,\n    i64,\n)",
+        "(i64, i64,) eff [Alloc]",
+    ] {
         std::fs::write(&path, format!("fn main() -> {result} {{ (0, 0) }}")).unwrap();
-        assert_eq!(caller(&path).unwrap(), "-DRESULT_WORDS=2");
+        pairs.push(caller(&path).ok());
     }
-    for result in ["(i64,)", "(i64, f64,)"] {
+    std::fs::write(&path, "fn main() -> u64 eff [Alloc] { 42 }").unwrap();
+    let word = caller(&path).ok();
+    for result in [
+        "(i64,)",
+        "(i64, f64,)",
+        "(i64,) eff [Alloc]",
+        "u64eff[Alloc]",
+        "u64 eff [Realtime]",
+        "u64 eff [heap: Alloc]",
+        "u64 eff [Alloc, Fail[RuntimeError]]",
+    ] {
         std::fs::write(&path, format!("fn main() -> {result} {{}}")).unwrap();
-        assert!(caller(&path).is_err());
+        unknown.push(caller(&path).is_ok());
     }
+    observation::verdict(
+        "corpus_callers",
+        &serde_json::to_vec(&serde_json::json!({
+            "pairs":pairs, "word":word, "unknown":unknown,
+        }))
+        .unwrap(),
+    );
 }
 
 fn compare_programs(
@@ -194,30 +220,14 @@ fn compare_programs(
     };
     let expected = execute(reference)?;
     let actual = execute(candidate)?;
-    // The region fault tests intentionally exit with diagnostics. A
-    // broken emulator must not make two identical launch errors pass.
-    const REGION_FAULT: i32 = 70;
-    let answered = expected.status.success()
-        || (expected.status.code() == Some(REGION_FAULT)
-            && expected.stderr.starts_with(b"vesper: native region fault:"));
-    if !answered || expected != actual {
-        return Err(format!("Rust {expected:?}, SH7 {actual:?}"));
-    }
-    Ok(())
+    observation::answers(observation::CORPUS, &actual, &expected)
 }
 
 pub(super) fn check(compiler: &Path, reference: &Path) -> usize {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scratch = tempfile::tempdir().expect("SH7 corpus output directory");
-    let mut seen = BTreeSet::new();
-    for fixture in cases::REQUIRED.iter().chain(cases::PENDING) {
-        assert!(
-            seen.insert(fixture),
-            "duplicate native corpus fixture {fixture}"
-        );
-    }
-    let total = cases::REQUIRED.len();
-    assert!(total > 0, "empty required native corpus");
+    let total = REQUIRED.lines().count();
+    let unique = REQUIRED.lines().collect::<BTreeSet<_>>().len();
     let targets = foreign_object::HOSTED_TARGETS;
     let runners = cross_runner::configured().expect("valid corpus cross runners");
     let arm = runners.get(foreign_object::ARM_LINUX);
@@ -226,7 +236,7 @@ pub(super) fn check(compiler: &Path, reference: &Path) -> usize {
     let mut complete = 0;
     let mut linked = 0;
     let mut cross_linked = 0;
-    for (index, fixture) in cases::REQUIRED.iter().enumerate() {
+    for (index, fixture) in REQUIRED.lines().enumerate() {
         let source = root.join(fixture);
         assert!(source.is_file(), "missing native corpus source {fixture}");
         let before = failures.len();
@@ -266,14 +276,22 @@ pub(super) fn check(compiler: &Path, reference: &Path) -> usize {
     for (target, count) in targets.into_iter().zip(passed) {
         eprintln!("  {target}: {count}/{total}");
     }
-    assert_eq!(checked, expected, "{}", failures.join("\n"));
-    assert_eq!(linked, total);
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
+    observation::verdict(
+        "corpus_summary",
+        &serde_json::to_vec(&serde_json::json!({
+            "total":total, "unique":unique, "passed":passed, "complete":complete,
+            "linked":linked, "cross": arm.is_some(), "arm": cross_linked,
+        }))
+        .unwrap(),
+    );
     if arm.is_some() {
         eprintln!(
             "  linked and matched {cross_linked}/{total} on {}",
             foreign_object::ARM_LINUX
         );
-        assert_eq!(cross_linked, total);
     }
     checked + check_realtime(compiler, reference, scratch.path(), arm)
 }

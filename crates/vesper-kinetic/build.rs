@@ -1,6 +1,5 @@
 //! Link the Vesper port in vesper/ and set cfg(vesper_port); see "Crates
-//! the compiler links" in docs/maintenance/porting-a-crate.md. The seed
-//! package (seed/) has no build script, so it builds the Rust code.
+//! the compiler links" in docs/maintenance/porting-a-crate.md.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let port = vesper_port_harness::Port::new("kinetic", "vesper")
@@ -69,7 +68,7 @@ const EDITS: &[(&str, &str)] = &[
         "if g8(in island_awake, r) != 0 {",
     ),
     // diff.rs: backward sweep skips nonzero adjoints.
-    ("if a != 0.0 {", "if a == 0.0 {"),
+    ("if !is_zero64(a) {", "if is_zero64(a) {"),
     // rigid.rs (solve): a joint motor drives the coordinate rate to zero.
     (
         "let target: f32 = if drive == 1 {",

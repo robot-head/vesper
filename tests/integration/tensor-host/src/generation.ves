@@ -1,0 +1,169 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+use self::binary::WORD_BYTES;
+use self::forward::{LAYERS, VOCAB, forward};
+
+const HEADER: Str = "config_matches_published_header";
+const FP32: Str = "fp32_two_pass_matches_llama2c_reference_text";
+const ONLINE: Str = "online_paged_attention_matches_reference_text";
+const BF16: Str = "bf16_kv_cache_keeps_the_reference_prefix";
+const QUANTIZED: Str = "quantized_weights_track_the_fp32_generation";
+const FORWARD: Str = "forward_logits_match_an_independent_f64_reference";
+const RELEASE: Str = "sessions_are_explicitly_released_and_leaks_are_counted";
+const CONFIG: Str = "cache_rejects_invalid_public_configs";
+const SEQ: Str = "sequence_length_limit_is_a_typed_error";
+const MALFORMED: Str = "malformed_checkpoints_are_typed_errors";
+const TOKENIZER: Str = "malformed_tokenizers_are_typed_errors";
+pub const MODEL: Str = "(64, 172, 5, 8, 4, 512, 512)";
+const TOKENS: u64 = 200;
+const MODES: u64 = 2;
+const PREFIX: u64 = 64;
+const INVALID_CONFIGS: u64 = 7;
+const POSITION: u64 = 17;
+const PAGES: u64 = 2;
+const FULL_PAGES: u64 = 32;
+const CONTEXT: u64 = 512;
+const INVALID_ID: Str = "InvalidId";
+const FRESH: Str = "Shape(\"generation needs a fresh session\")";
+const INVALID_TOKEN: Str = "Shape(\"token outside the vocabulary\")";
+const SEQUENCE_LIMIT: Str = "Kv(SequenceLimit)";
+const LENGTH: Str = "Limit(\"sequence length\")";
+const TRUNCATED: Str = "Malformed(\"truncated input\")";
+const TRAILING: Str = "Malformed(\"trailing bytes after checkpoint\")";
+const NONFINITE: Str = "NonFinite";
+const DIM: Str = "Malformed(\"dim\")";
+const RATIO: Str = "Shape(\"invalid GQA ratio\")";
+const ALIGNMENT: Str = "Shape(\"dim must be a multiple of heads\")";
+const ODD: Str = "Shape(\"RoPE needs an even head width\")";
+const VOCABULARY: Str = "Malformed(\"vocab\")";
+const DIM_LIMIT: Str = "Limit(\"dim\")";
+const EXTRA: Str = "Malformed(\"trailing bytes after tokenizer\")";
+const TOKEN_LENGTH: Str = "Limit(\"token length\")";
+
+fn pages(inout r: Reader, in data: Slice[u8], count: u64) -> bool {
+    for _ in 0..LAYERS {
+        if number(inout r, in data) != count {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn prefix(inout r: Reader, in data: Slice[u8], n: u64) -> bool eff [Fail[ArithOverflow]] {
+    let actual = frame(inout r, in data);
+    let expected = frame(inout r, in data);
+    let size = n * WORD_BYTES;
+    actual.hi - actual.lo >= size
+        && expected.hi - expected.lo >= size
+        && data[actual.lo..actual.lo + size].eq(in data[expected.lo..expected.lo + size])
+}
+
+fn bf16(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    if !pages(inout r, in data, 0) {
+        return false;
+    }
+    for _ in 0..MODES {
+        if !pages(inout r, in data, 0) || !prefix(inout r, in data, PREFIX) {
+            return false;
+        }
+        let actual = frame(inout r, in data);
+        let expected = frame(inout r, in data);
+        if actual.lo == actual.hi
+            || !starts_with(in data[expected.lo..expected.hi], in data[actual.lo..actual.hi])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn quantized(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    if !pages(inout r, in data, 0) {
+        return false;
+    }
+    for floor in [48, 12] {
+        if number(inout r, in data) != LAYERS
+            || number(inout r, in data) >= number(inout r, in data)
+            || !pages(inout r, in data, 0)
+            || !prefix(inout r, in data, floor)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn leaks(inout r: Reader, in data: Slice[u8]) -> bool {
+    number(inout r, in data) == POSITION
+        && pages(inout r, in data, PAGES)
+        && text(inout r, in data, in INVALID_ID)
+        && text(inout r, in data, in INVALID_ID)
+        && text(inout r, in data, in FRESH)
+        && number(inout r, in data) >= 1
+        && pages(inout r, in data, PAGES)
+        && flag(inout r, in data, true)
+        && flag(inout r, in data, true)
+        && text(inout r, in data, in INVALID_TOKEN)
+        && text(inout r, in data, in SEQUENCE_LIMIT)
+}
+
+fn malformed(inout r: Reader, in data: Slice[u8]) -> bool {
+    text(inout r, in data, in TRUNCATED)
+        && text(inout r, in data, in TRAILING)
+        && text(inout r, in data, in NONFINITE)
+        && text(inout r, in data, in TRUNCATED)
+        && text(inout r, in data, in DIM)
+        && text(inout r, in data, in RATIO)
+        && text(inout r, in data, in ALIGNMENT)
+        && text(inout r, in data, in ODD)
+        && text(inout r, in data, in VOCABULARY)
+        && text(inout r, in data, in DIM_LIMIT)
+        && flag(inout r, in data, true)
+}
+
+pub fn generation(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    if name == HEADER {
+        return text(inout r, in data, in MODEL)
+            && flag(inout r, in data, true)
+            && number(inout r, in data) == VOCAB;
+    }
+    if name == FP32 || name == ONLINE {
+        return pages(inout r, in data, 0)
+            && same(inout r, in data)
+            && (name == ONLINE || number(inout r, in data) == TOKENS);
+    }
+    if name == BF16 {
+        return bf16(inout r, in data);
+    }
+    if name == QUANTIZED {
+        return quantized(inout r, in data);
+    }
+    if name == FORWARD {
+        return forward(inout r, in data) && forward(inout r, in data);
+    }
+    if name == RELEASE {
+        return leaks(inout r, in data);
+    }
+    if name == CONFIG {
+        for _ in 0..INVALID_CONFIGS {
+            if !flag(inout r, in data, true) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == SEQ {
+        return pages(inout r, in data, FULL_PAGES)
+            && text(inout r, in data, in LENGTH)
+            && number(inout r, in data) == CONTEXT;
+    }
+    if name == MALFORMED {
+        return malformed(inout r, in data);
+    }
+    name == TOKENIZER
+        && flag(inout r, in data, true)
+        && text(inout r, in data, in EXTRA)
+        && text(inout r, in data, in TOKEN_LENGTH)
+        && flag(inout r, in data, true)
+}

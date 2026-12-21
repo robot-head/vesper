@@ -3,8 +3,7 @@
 #![allow(dead_code, reason = "each test binary uses a subset")]
 
 use vesper_warp_umem::{
-    DescError, Fault, InFlightQuicPkt, RetireOutcome, SoftXsk, TxStaged, UmemError, UmemFrame,
-    XdpNic,
+    DescError, Fault, InFlightQuicPkt, RetireOutcome, SoftXsk, TxStaged, UmemFrame, XdpNic,
 };
 
 pub struct Rng(pub u64);
@@ -47,6 +46,8 @@ pub struct Echo {
     pub leases: Vec<InFlightQuicPkt>,
     pub staged: Vec<UmemFrame<TxStaged>>,
     pub next_pn: u64,
+    submitted: Vec<u64>,
+    leased: Vec<u64>,
     pub stats: EchoStats,
 }
 
@@ -56,6 +57,8 @@ impl Echo {
             leases: Vec::with_capacity(capacity),
             staged: Vec::with_capacity(capacity),
             next_pn: 0,
+            submitted: Vec::new(),
+            leased: Vec::new(),
             stats: EchoStats::default(),
         }
     }
@@ -91,7 +94,11 @@ impl Echo {
                 }
                 Ok(None) => break,
                 Err(rejected) => {
-                    assert_eq!(rejected.recycled, rejected.chunk.is_some());
+                    crate::observations::pair(
+                        "recycling",
+                        &rejected.recycled,
+                        &rejected.chunk.is_some(),
+                    );
                     self.stats.rejected += 1;
                     let kind = match rejected.reason {
                         DescError::OutOfUmem { .. } => 0,
@@ -147,14 +154,15 @@ impl Echo {
         let pn = self.next_pn;
         match xsk.submit_paced_tx(frame, pn, 1_000 * pn + rng.below(1000)) {
             Ok(lease) => {
-                assert_eq!(lease.pkt_num_full(), pn);
+                self.submitted.push(pn);
+                self.leased.push(lease.pkt_num_full());
                 self.next_pn += 1;
                 self.stats.replied += 1;
                 self.leases.push(lease);
                 Ok(())
             }
             Err(refused) => {
-                assert_eq!(refused.error, UmemError::TxRingFull);
+                crate::observations::sample("backpressure error", &refused.error);
                 self.stats.backpressured += 1;
                 Err(refused.into_owner())
             }
@@ -163,6 +171,13 @@ impl Echo {
 
     /// Consumes every owner the application still holds.
     pub fn drain(&mut self, xsk: &mut SoftXsk) {
+        // A run can legitimately send nothing. Preserve both empty sequences.
+        crate::observations::pair("lease numbers", &self.leased, &self.submitted);
+        crate::observations::pair(
+            "lease count",
+            &(self.leased.len() as u64),
+            &self.stats.replied,
+        );
         for frame in self.staged.drain(..) {
             xsk.abandon_tx(frame).unwrap();
         }

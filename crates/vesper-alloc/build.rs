@@ -9,8 +9,7 @@ fn main() {
     port.build();
 }
 
-/// The divergence checks, one per ported area (mirrored in BUILD.bazel and
-/// asserted by scripts/test-port-harness.sh).
+/// The allocator Anvil consumers check each mutation independently.
 #[cfg(feature = "vesper-port-divergent")]
 const EDITS: &[(&str, &str)] = &[
     // region.rs placement: spare chunks kept by a rewind are never reused.

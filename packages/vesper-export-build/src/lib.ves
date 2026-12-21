@@ -21,7 +21,7 @@
 // Functions that might use a caller-provided Box slot still decline.
 
 use @vesper/check-collect::boxes::needs_box;
-use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::names::{ALLOC_EFFECT, Names, names_new};
 use @vesper/check-data::types::{TyKind, Types, display, substitute, substitute_row, vars_new};
 use @vesper/check-data::util::{
     add,
@@ -68,7 +68,7 @@ use @vesper/stage2::{
     foreign_source,
     library_declarations_shared,
     load_library_export_graph,
-    sugar_policy_exports_valid,
+    sugar_export_error,
 };
 use @vesper/stage2::collect::{CollectedProgram, ConstInfo, FnInfo, ParamInfo, collect_program};
 use @vesper/vsys::parse_and_encode;
@@ -94,6 +94,7 @@ pub const DECLINE_VSYS: u8 = 2;
 // The directives name instances, hold an inline `.vsys` body that does not
 // scan, link a library the graph does not import, or do not parse.
 pub const DECLINE_DIRECTIVES: u8 = 3;
+const MISSING_IMPORT: Str = "@export vsys: no loaded package carries the library ";
 // The program names a `Box` type that Stage 2 does not declare.
 pub const DECLINE_BOX: u8 = 4;
 // A public `@fip` function may need a caller slot.
@@ -246,7 +247,8 @@ pub struct PlanInput {
     // the instance wrappers' source (Rust `instance_wrappers`), which the
     // root module's source ends with when the library is compiled
     wrappers: ChunkSeq[u8],
-    // `plan_words` input bytes (little-endian words) when not declined.
+    // `plan_words` input bytes (little-endian words) on success, or
+    // diagnostic text for a missing import or a failed assembly.
     bytes: ChunkSeq[u8],
     discovery: Option[PackageGraph],
 }
@@ -302,6 +304,22 @@ struct ExportDeclarations {
     constants: ChunkSeq[ConstInfo],
     params: ChunkSeq[ParamInfo],
     fn_generics: ChunkSeq[Generic],
+}
+
+// Only the resolved, operation-free heap grant has no runtime handler.
+// A user declaration with operations or type parameters keeps its ABI.
+fn heap_permission(in cp: CollectedProgram) -> u32 {
+    let alloc = cp.names.lookup(in ALLOC_EFFECT.as_bytes());
+    if alloc != NONE32 {
+        for i in 0..cp.eff_decls.len() {
+            if let Option::Some(decl) = cp.eff_decls.try_get(i) {
+                if decl.name == alloc && (decl.gn != 0 || decl.on != 0) {
+                    return NONE32;
+                }
+            }
+        }
+    }
+    alloc
 }
 
 fn export_declarations(sink cp: CollectedProgram) -> ExportDeclarations {
@@ -1037,7 +1055,7 @@ const QUOTE_BYTES: u64 = 1;
 
 // Whether `text` is a valid `.vsys` descriptor (`vesper_ffi::sys::parse`,
 // as @vesper/vsys ports it).
-fn valid_descriptor(in text: ChunkSeq[u8]) -> bool {
+fn valid_descriptor(in text: ChunkSeq[u8]) -> bool eff [Alloc] {
     handle Fail[VsysError] in {
         let _ = parse_and_encode(in text.as_slice());
         true
@@ -1049,7 +1067,7 @@ fn valid_descriptor(in text: ChunkSeq[u8]) -> bool {
 
 // The descriptor's name and linked symbols, or None when it is not a
 // valid descriptor.
-fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
+fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] eff [Alloc] {
     if !valid_descriptor(in src) {
         return Option::None;
     }
@@ -1388,7 +1406,7 @@ fn put_import_as(
     }
 }
 
-fn read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     handle Fail[IoError] in {
         Option::Some(read_path(in path))
     } with {
@@ -1835,7 +1853,7 @@ fn tier_of(handler: u8) -> u64 {
 // the OS has no `.vsys` target; None when a directive or file does not
 // read.
 pub fn foreign_sources(in root_dir: Slice[u8], in os: Slice[u8]) -> Option[ChunkSeq[ForeignSource]]
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
     // No `--target`: `.vsys` imports lower for the OS's host triple.
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1845,7 +1863,7 @@ pub fn foreign_sources(in root_dir: Slice[u8], in os: Slice[u8]) -> Option[Chunk
 pub fn foreign_inputs(
     in root_dir: Slice[u8],
     in os: Slice[u8],
-) -> Option[(ChunkSeq[ForeignSource], Option[PackageGraph])] eff [Ffi[StdFs]] {
+) -> Option[(ChunkSeq[ForeignSource], Option[PackageGraph])] eff [Alloc, Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match foreign_inputs_with_discovery(
@@ -1904,7 +1922,7 @@ pub fn foreign_inputs_with_discovery(
     in os: Slice[u8],
     in triple: Slice[u8],
     inout discovered: Option[PackageGraph],
-) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[ForeignSource]] eff [Alloc, Ffi[StdFs]] {
     let target = match target_for(in os, in triple) {
         Option::Some(t) => t,
         Option::None => return Option::Some(ChunkSeq::new[ForeignSource]()),
@@ -1933,7 +1951,7 @@ pub fn lint_foreign_inputs(
     in triple: Slice[u8],
     in source: ChunkSeq[u8],
     inout discovered: Option[PackageGraph],
-) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[ForeignSource]] eff [Alloc, Ffi[StdFs]] {
     let descriptors = @vesper/stage2::loader::lint_has_descriptors(in discovered)?;
     if !descriptors && !mentions_vsys(in source) {
         return Option::Some(ChunkSeq::new[ForeignSource]());
@@ -1954,13 +1972,29 @@ pub fn lint_foreign_inputs(
     foreign_inputs_of(in root_dir, in target, in source, inout discovered, wasi)
 }
 
+// A link naming the library sets its handler (put_import). Keep the
+// tier of a descriptor identical in export checks and native lowering.
+fn manifest_source(
+    in links: ChunkSeq[Link],
+    in descriptor: Descriptor,
+    in source: ChunkSeq[u8],
+) -> ForeignSource {
+    let mut handler = HANDLER_DIRECT;
+    for link in links.as_slice() {
+        if same_seq(in link.library, in descriptor.name) && link.handler != HANDLER_NONE {
+            handler = link.handler;
+        }
+    }
+    foreign_source(tier_of(handler), in source)
+}
+
 fn foreign_inputs_of(
     in root_dir: Slice[u8],
     in target: Target,
     in source: ChunkSeq[u8],
     inout discovered: Option[PackageGraph],
     wasi: bool,
-) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[ForeignSource]] eff [Alloc, Ffi[StdFs]] {
     let mut r#out = ChunkSeq::new[ForeignSource]();
     let none = ChunkSeq::new[u8]();
     let dump = directives_text(in source, in target.triple, in target.abi, in none);
@@ -2001,19 +2035,7 @@ fn foreign_inputs_of(
             Option::Some(d) => d,
             Option::None => return Option::None,
         };
-        // A link naming the library sets its handler (`put_import`).
-        let mut handler = HANDLER_DIRECT;
-        for li in 0..plain.links.len() {
-            match plain.links.try_get(li) {
-                Option::Some(l) => {
-                    if same_seq(in l.library, in d.name) && l.handler != HANDLER_NONE {
-                        handler = l.handler;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-        r#out.push(foreign_source(tier_of(handler), in filled));
+        r#out.push(manifest_source(in plain.links, in d, in filled));
     }
     Option::Some(r#out)
 }
@@ -2107,7 +2129,7 @@ struct StaticImport {
 fn static_imports(
     in packages: Slice[NativePackage],
     in sources: Slice[ForeignSource],
-) -> ChunkSeq[StaticImport] {
+) -> ChunkSeq[StaticImport] eff [Alloc] {
     let mut imports = ChunkSeq::new[StaticImport]();
     let mut start = sources.len();
     for i in 0..packages.len() {
@@ -2190,7 +2212,7 @@ pub fn jit_object_error(
     in sources: ChunkSeq[ForeignSource],
     in called: ChunkSeq[ChunkSeq[u8]],
     inout err: ChunkSeq[u8],
-) -> bool {
+) -> bool eff [Alloc] {
     let packages = discovered_native_packages(in graph);
     let imports = static_imports(in packages.as_slice(), in sources.as_slice());
     object_error(in imports.as_slice(), in called, inout err)
@@ -2249,7 +2271,7 @@ fn link_plan(
     in graph: PackageGraph,
     in target: Target,
     in called: ChunkSeq[ChunkSeq[u8]],
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     let packages = discovered_native_packages(in graph);
     // The libraries to link: (link name, static), kept sorted by name.
     let mut links = LinkTable {
@@ -2425,7 +2447,7 @@ pub fn link_plan_for(
     in os: Slice[u8],
     in triple: Slice[u8],
     in called: ChunkSeq[ChunkSeq[u8]],
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     match target_for(in os, in triple) {
         Option::Some(target) => link_plan(in graph, in target, in called),
         Option::None => ChunkSeq::new[u8](),
@@ -2442,7 +2464,7 @@ pub fn export_plan_input(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8],
-) -> PlanInput eff [Ffi[StdFs]] {
+) -> PlanInput eff [Alloc, Ffi[StdFs]] {
     let discovery = discover_graph_compact(in root_dir);
     let mut reuse = export_reuse(false);
     let mut plan = export_plan_input_discovered(
@@ -2489,7 +2511,7 @@ fn export_plan_input_discovered(
     in triple: Slice[u8],
     in discovery: Option[PackageGraph],
     inout reuse.{front, retained, scratch, enabled, instances, tensor_source}: ExportReuse,
-) -> PlanInput eff [Ffi[StdFs]] {
+) -> PlanInput eff [Alloc, Ffi[StdFs]] {
     let target = match object_target(in triple) {
         Option::Some(t) => t,
         Option::None => {
@@ -2523,11 +2545,15 @@ fn export_plan_input_discovered(
     };
     // The inline bodies come first, as `Directives::parse` lists them.
     let mut imports = ChunkSeq::new[Descriptor]();
+    let mut policy_sources = ChunkSeq::new[ForeignSource]();
     for ii in 0..plain.inline.len() {
         match plain.inline.try_get(ii) {
             Option::Some(body) => {
                 match scan_descriptor(in body.body) {
-                    Option::Some(d) => imports.push(sink d),
+                    Option::Some(d) => {
+                        policy_sources.push(foreign_source(tier_of(body.handler), in body.body));
+                        imports.push(sink d);
+                    },
                     Option::None => {
                         return declined(DECLINE_DIRECTIVES);
                     },
@@ -2569,6 +2595,7 @@ fn export_plan_input_discovered(
                 Option::None => {},
             }
         }
+        policy_sources.push(manifest_source(in plain.links, in d, in filled));
         imports.push(sink d);
     }
     // Rust refuses a link that names no imported library.
@@ -2587,7 +2614,10 @@ fn export_plan_input_discovered(
                     }
                 }
                 if !found {
-                    return declined(DECLINE_DIRECTIVES);
+                    let mut why = declined(DECLINE_DIRECTIVES);
+                    why.bytes.extend(in MISSING_IMPORT.as_bytes());
+                    why.bytes.extend(in l.library.as_slice());
+                    return why;
                 }
             },
             Option::None => {},
@@ -2626,8 +2656,14 @@ fn export_plan_input_discovered(
         why.bytes = detail;
         return why;
     }
-    if !sugar_policy_exports_valid(inout front.assembly, in front.modules) {
-        return declined(DECLINE_DIAGNOSTICS);
+    if let Option::Some(detail) = sugar_export_error(
+        inout front.assembly,
+        in front.modules,
+        in policy_sources,
+    ) {
+        let mut why = declined(DECLINE_DIAGNOSTICS);
+        why.bytes = detail;
+        return why;
     }
     // The Rust CLI rejects a package with syntax or assembly errors.
     if assembly_has_diagnostics(in front.assembly) {
@@ -2638,6 +2674,7 @@ fn export_plan_input_discovered(
     share = share && !assembly_has_sugar_policy(in front.assembly);
     let mut keep = stage2_heap_mark();
     let collected = collect_program(in front.modules);
+    let heap = heap_permission(in collected);
     let mut cp = if share && library_declarations_shared(in front) {
         // Stage 2 copies the front record on a field write. Keep that
         // record and the declarations together across the export reset.
@@ -2863,9 +2900,17 @@ fn export_plan_input_discovered(
             funcs.push(1);
             e.put_name(row.tail -% 1, inout funcs);
         }
-        funcs.push(w(row.n));
+        // The source and native checker retain the complete effect row.
+        // Only project runtime effects into the foreign interface.
+        let count_index = funcs.len();
+        funcs.push(0);
+        let mut count: u64 = 0;
         for ei in 0..w(row.n) {
             let eff = e.types.effect_at(add(w(row.a), ei));
+            if heap != NONE32 && eff.name == heap && eff.n == 0 && eff.label == 0 {
+                continue;
+            }
+            count = inc(count);
             e.put_name(eff.name, inout funcs);
             funcs.push(if eff.label != 0 { 1 } else { 0 });
             funcs.push(w(eff.n));
@@ -2875,6 +2920,7 @@ fn export_plan_input_discovered(
                 funcs.push(id);
             }
         }
+        let _ = funcs.try_set(count_index, count);
         // No caller slot: potential slot users were declined above.
         funcs.push(0);
         funcs.push(w(f.pn));
@@ -2958,7 +3004,7 @@ pub fn export_plan_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8],
-) -> (u8, ChunkSeq[u64]) eff [Ffi[StdFs]] {
+) -> (u8, ChunkSeq[u64]) eff [Alloc, Ffi[StdFs]] {
     let (why, answer, _wrappers, _discovery) = export_plan_wrappers_dir(
         in root_dir,
         in library,
@@ -2972,7 +3018,7 @@ fn export_plan_wrappers_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8],
-) -> (u8, ChunkSeq[u64], ChunkSeq[u8], Option[PackageGraph]) eff [Ffi[StdFs]] {
+) -> (u8, ChunkSeq[u64], ChunkSeq[u8], Option[PackageGraph]) eff [Alloc, Ffi[StdFs]] {
     let input = export_plan_input(in root_dir, in library, in triple);
     if input.declined != DECLINE_NONE {
         return (input.declined, ChunkSeq::new[u64](), ChunkSeq::new[u8](), Option::None);
@@ -2990,7 +3036,7 @@ pub fn export_files_dir(
     in triple: Slice[u8],
     has_types_path: bool,
     in types_path: Slice[u8],
-) -> ExportFiles eff [Ffi[StdFs]] {
+) -> ExportFiles eff [Alloc, Ffi[StdFs]] {
     export_selected_files_dir(
         in root_dir,
         in library,
@@ -3010,7 +3056,7 @@ pub fn export_selected_files_dir(
     in types_path: Slice[u8],
     write_interface: bool,
     write_binding: bool,
-) -> ExportFiles eff [Ffi[StdFs]] {
+) -> ExportFiles eff [Alloc, Ffi[StdFs]] {
     export_selected_files_dir_instances(
         in root_dir,
         in library,
@@ -3038,7 +3084,7 @@ pub fn export_selected_files_dir_instances(
     write_interface: bool,
     write_binding: bool,
     in instances: Slice[u8],
-) -> ExportFiles eff [Ffi[StdFs]] {
+) -> ExportFiles eff [Alloc, Ffi[StdFs]] {
     let discovery = discover_graph_compact(in root_dir);
     let mut reuse = export_reuse(false);
     reuse.instances.extend(in instances);
@@ -3069,7 +3115,7 @@ pub fn export_selected_files_discovered(
     write_binding: bool,
     in discovery: Option[PackageGraph],
     inout reuse: ExportReuse,
-) -> ExportFiles eff [Ffi[StdFs]] {
+) -> ExportFiles eff [Alloc, Ffi[StdFs]] {
     let plan = export_plan_input_discovered(
         in root_dir,
         in library,
@@ -3078,6 +3124,13 @@ pub fn export_selected_files_discovered(
         inout reuse,
     );
     if plan.declined != DECLINE_NONE {
+        // The plan keeps its directive category. At the file boundary a
+        // missing library is a concrete refusal with a named diagnostic.
+        if plan.declined == DECLINE_DIRECTIVES && !plan.bytes.is_empty() {
+            let mut refused = declined_files(DECLINE_REFUSED);
+            refused.refusal = plan.bytes;
+            return refused;
+        }
         let mut files = declined_files(plan.declined);
         // The assembly's diagnostics are parked as a refusal's text is.
         if plan.declined == DECLINE_DIAGNOSTICS {

@@ -1,0 +1,137 @@
+// Captures and templates share an address space. The adapter reports
+// pointer relationships and the Clock count after each real resumption.
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{arch, arch_aarch64};
+use @vesper-test/observations::{exact, report};
+use self::ownership::{CLOCK_START, READ_BYTES, pulse_result};
+use self::support::{OBSERVER, number, sample};
+
+const START: Str = "yield 2\nread 3\n";
+const RESTORE: Str = "restore true Parked true true true true\n";
+const SUM: u64 = 3 + 1 + 4 + 1 + 5 + 9 + 2 + 6;
+const ARG: u64 = 17;
+
+fn finish(inout log: String, sum: u64, ticks: u64) {
+    log.push_str(in "exit true 111 ");
+    number(inout log, pulse_result(ARG, CLOCK_START, sum));
+    log.push_str(in " 2 ");
+    number(inout log, ticks);
+    log.push_str(in "\n");
+}
+
+fn image(in request: Str, in log: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let inbox: [u8; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+    exact(in OBSERVER, in request, in inbox[0..READ_BYTES], in log)
+}
+
+fn registers(fixed: bool) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in START);
+    if fixed {
+        log.push_str(in "stack true");
+    } else {
+        log.push_str(in "stack false");
+    }
+    // Top and saved SP bounds, alignment, length, switch-frame fit,
+    // and equality of every reported self-pointer in the image.
+    log.push_str(in " true true 0 true true true\n");
+    log.push_str(in "registers true true true Some(\"vesper_proto_pulse_read\")\n");
+    if arch() == arch_aarch64() {
+        log.push_str(in "fp 0 12 8\n");
+    } else if os() == os_windows() {
+        log.push_str(in "fp 1f80 27f\nbounds true true\n");
+    } else {
+        log.push_str(in "fp 1f80 37f\n");
+    }
+    finish(inout log, SUM, 1);
+    if fixed {
+        image(in "image registers 17 true", in log.as_str())
+    } else {
+        image(in "image registers 17 false", in log.as_str())
+    }
+}
+
+fn restore() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in START);
+    // Reservation, captured range, fiber id, generation, request,
+    // park count, argument, stack bytes and inbox at capture.
+    log.push_str(
+        in "capture true true true true true 2 17 true [3, 1, 4, 1, 5, 9, 2, 6]\ncollision Some(AlreadyExists)\n"
+    );
+    finish(inout log, SUM, 1);
+    for _ in 0..2 {
+        log.push_str(in RESTORE);
+        finish(inout log, SUM, 1);
+    }
+    log.push_str(in RESTORE);
+    log.push_str(in "move true\n");
+    finish(inout log, SUM, 1);
+    image(in "image repeat 17 resume resume move", in log.as_str())
+}
+
+fn first() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let deliveries: [u8; 16] = [3, 1, 4, 1, 5, 9, 2, 6, 1, 1, 1, 1, 1, 1, 1, 1];
+    let mut log = String::new();
+    log.push_str(in START);
+    finish(inout log, SUM, 1);
+    log.push_str(in RESTORE);
+    log.push_str(in "read 3\n");
+    finish(inout log, READ_BYTES, 1);
+    exact(in OBSERVER, in "image first 17", in deliveries[0..(READ_BYTES *% 2)], in log.as_str())
+}
+
+fn templates() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in START);
+    finish(inout log, SUM, 1);
+    log.push_str(
+        in "Created ArgumentMismatch { captured: 17, template: 18 }\nCreated entry\nCreated CodeMismatch\nCreated entry\nCreated EvidenceMismatch\n"
+    );
+    log.push_str(
+        in "Created DataSize { captured: 48, template: 56 }\nCreated stack\ndifferent true\nCreated address\nCreated NotFixedAddress\n"
+    );
+    // Starting one additional floating fiber increments Clock once.
+    // The matching restore still sees the captured answer.
+    log.push_str(in START);
+    log.push_str(in "floating Some(NotFixedAddress)\n");
+    log.push_str(in RESTORE);
+    finish(inout log, SUM, 2);
+    log.push_str(in "replacement code\n");
+    image(
+        in "image templates 17 arg nested owner other evidence data stack address floating capture",
+        in log.as_str(),
+    )
+}
+
+fn encoded() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in START);
+    finish(inout log, SUM, 1);
+    // Flip bit 4 in every seventh byte, one at a time. Include
+    // prefixes both sides of each header field boundary.
+    log.push_str(
+        in "decoded true\naccepted 0\nprefix 0 false\nprefix 7 false\nprefix 8 false\nprefix 15 false\nprefix 16 false\nprefix half false\nprefix last false\n"
+    );
+    log.push_str(in "zeros Some(BadMagic)\nforeign Some(BadSeal)\n");
+    log.push_str(in RESTORE);
+    finish(inout log, SUM, 1);
+    image(in "image encoded 17 7 16 0 7 8 15 16 half last", in log.as_str())
+}
+
+pub fn image_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(in "saved stack and register frames", registers(false) && registers(true));
+    ok = report(in "fixed address restore without re-execution", restore()) && ok;
+    ok = report(in "restore from first park with a different delivery", first()) && ok;
+    ok = report(in "rejection preserves the fresh template", templates()) && ok;
+    ok = report(in "image round trip, damage and foreign thread", encoded()) && ok;
+    report(
+        in "aligned fixed address reservation and release",
+        sample(
+            in "image place 65536",
+            in "zero Some(InvalidInput)\nfixed Some(InvalidInput) (true, 65536, true, true, true) Some(AlreadyExists) true\nfloating true true true\noverflow true\n",
+        ),
+    )
+        && ok
+}

@@ -45,7 +45,7 @@
   * `msi-map`: `mapId` as Linux's `of_map_id` matches entries;
     `mapId_sound`, `mapId_none` and `mapId_mask_idem`.
   * A concrete trace: `hypTrace` runs the hypervisor script of
-    `crates/vesper-silicon/tests/aia_qemu.rs` on this model, and
+    `crates/vesper-silicon/tests/host/aia_qemu.rs` on this model, and
     `hypTrace_matches_qemu` checks by evaluation that it gives the values
     QEMU 8.2.2 printed for that script (recorded in that test as
     `HYPERVISOR_EXPECTED`).
@@ -510,7 +510,7 @@ theorem mapId_mask_idem (es : List MapEntry) (mask rid : Nat) :
     route es mask (rid &&& mask) = route es mask rid := by
   simp [route, Nat.and_assoc, Nat.and_self]
 
-/-! ## The hypervisor script of `tests/aia_qemu.rs` on this model
+/-! ## The hypervisor script of `tests/host/aia_qemu.rs` on this model
 
   Hart 0 of `virt,aia=aplic-imsic,aia-guests=2 -smp 4`: its S-level file
   (page 0) and guest files 1 and 2 (pages 1 and 2) of 255 identities.

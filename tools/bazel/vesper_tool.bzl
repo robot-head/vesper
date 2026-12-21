@@ -26,6 +26,40 @@ LINK_SEARCH_FLAG = "--link-search"
 # The suffix of an executable file name on Windows.
 WINDOWS_EXE_SUFFIX = ".exe"
 
+# The pinned bootstrap compiler represents every named effect as a runtime
+# argument. The built-in Alloc marker has no operations or runtime argument
+# (place-ir-lower/effect_args.ves). Only the driver that builds the compiler
+# needs this ABI view. The compiler CLI acceptance test checks its original
+# package, including the heap permissions on the entry and all dependencies.
+_BOOTSTRAP_DRIVER = Label("//packages/vesper-stage2-driver:package")
+_BOOTSTRAP_ABI = {
+    "eff [Alloc, Ffi[Std": "eff [Ffi[Std",
+    "eff [Alloc, Fail[IoError]]": "eff [Fail[IoError]]",
+}
+
+def _tool_inputs(ctx, package):
+    if ctx.attr.package.label != _BOOTSTRAP_DRIVER:
+        return package.manifest.dirname, package.files
+
+    # Keep path dependencies, platform overrides and .vsys imports relative
+    # to the same manifests as in the checked source tree.
+    root = ctx.label.name + "_bootstrap/"
+    files = []
+    for source in package.files.to_list():
+        dest = ctx.actions.declare_file(root + source.short_path)
+        if source.extension == "ves":
+            ctx.actions.expand_template(
+                template = source,
+                output = dest,
+                substitutions = _BOOTSTRAP_ABI,
+            )
+        else:
+            ctx.actions.symlink(output = dest, target_file = source)
+        files.append(dest)
+        if source == package.manifest:
+            directory = dest.dirname
+    return directory, depset(files)
+
 def _vesper_tool_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
     # `vesper <tool>` looks for `vesper-<tool>.exe` on Windows
@@ -40,13 +74,14 @@ def _vesper_tool_impl(ctx):
     for library in libraries:
         if library.dirname not in search_dirs:
             search_dirs.append(library.dirname)
-    arguments = ["build", package.manifest.dirname, "-o", out.path]
+    directory, files = _tool_inputs(ctx, package)
+    arguments = ["build", directory, "-o", out.path]
     for search_dir in search_dirs:
         arguments += [LINK_SEARCH_FLAG, search_dir]
     ctx.actions.run(
         executable = ctx.file.compiler,
         arguments = arguments,
-        inputs = depset(libraries, transitive = [package.files]),
+        inputs = depset(libraries, transitive = [files]),
         outputs = [out],
         mnemonic = "VesperTool",
         progress_message = "Building %s with the shipped compiler" % ctx.attr.tool,

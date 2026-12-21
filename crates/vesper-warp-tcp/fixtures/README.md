@@ -22,11 +22,12 @@ output is deterministic.
 | 6 | IPv6 | ACK with two SACK blocks | IPv6 pseudo-header |
 | 7 | IPv6 | PSH,ACK with a 255-byte payload | |
 
-`tests/fixtures.rs` checks the following:
-- every IPv4 header checksum and every TCP checksum verifies;
-- recomputing each checksum gives the stored value;
-- flipping one bit, or using the wrong pseudo-header, is detected;
-- the fields and options decode as listed above;
+The [Vesper packet checks](../../../tests/integration/warp-tcp/src/fixtures.ves) verify these properties.
+
+- every IPv4 header checksum and every TCP checksum verifies.
+- recomputing each checksum gives the stored value.
+- flipping one bit, or using the wrong pseudo-header, is detected.
+- the fields and options decode as listed above.
 - packets whose options use this crate's own layout (2, 3, 5, 6, 7) reserialize byte for byte.
 
-The RFC 1071 §3 worked example (`00 01 f2 03 f4 f5 f6 f7` sums to `ddf2`) is a unit test in `tests/units.rs`.
+The RFC 1071 §3 worked example (`00 01 f2 03 f4 f5 f6 f7` sums to `ddf2`) appears in the [TCP unit checks](../../../tests/integration/warp-tcp/src/units.ves).

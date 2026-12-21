@@ -1,0 +1,126 @@
+// Binary requests carry complete images, preserving malformed lengths,
+// arbitrary record bytes and the exact sequence of failed mutations.
+use @vesper-std/bytes::{push_u16_le, push_u32_le, push_u64_le};
+use @vesper-test/observations::{observe, report};
+use self::ops::QUARRY;
+
+pub const PAGES: Str = "pages";
+pub const HEADER: u64 = 32;
+pub const SLOT: u64 = 4;
+pub const CRC_AT: u64 = 16;
+pub const COUNT_AT: u64 = 20;
+pub const FREE_AT: u64 = 22;
+pub const KIND_AT: u64 = 24;
+pub const SIBLING_AT: u64 = 28;
+pub const CHECKSUM_SIZE: u64 = 4;
+pub const CREATE: Str = "N";
+pub const IMAGE: Str = "B";
+pub const DECODE: Str = "D";
+pub const RELOAD: Str = "L";
+pub const META: Str = "M";
+pub const INSERT: Str = "I";
+pub const INSERT_BORROWED: Str = "A";
+pub const UPDATE: Str = "U";
+pub const RECORD: Str = "R";
+pub const CRC: Str = "C";
+pub const PAGE_CRC: Str = "P";
+pub const CHECKSUM: Str = "H";
+const REVERSED_CASTAGNOLI: u64 = 0x82f63b78;
+const WORD_MASK: u64 = 0xffffffff;
+const BYTE_BITS: u64 = 8;
+
+pub fn command(inout packet: ChunkSeq[u8], in op: Str, in body: Slice[u8]) {
+    packet.extend(in op.as_bytes());
+    push_u32_le(inout packet, wrapping_u32(body.len()));
+    packet.extend(in body);
+}
+
+pub fn empty(inout packet: ChunkSeq[u8], in op: Str) {
+    command(inout packet, in op, in "".as_bytes());
+}
+
+pub fn create(inout packet: ChunkSeq[u8], id: u64, sibling: u32) {
+    let mut args = ChunkSeq::new[u8]();
+    push_u64_le(inout args, id);
+    push_u32_le(inout args, sibling);
+    command(inout packet, in CREATE, in args.as_slice());
+}
+
+pub fn update(inout packet: ChunkSeq[u8], slot: u16, in bytes: Slice[u8]) {
+    let mut args = ChunkSeq::new[u8]();
+    push_u16_le(inout args, slot);
+    args.extend(in bytes);
+    command(inout packet, in UPDATE, in args.as_slice());
+}
+
+pub fn record(inout packet: ChunkSeq[u8], slot: u16) {
+    let mut args = ChunkSeq::new[u8]();
+    push_u16_le(inout args, slot);
+    command(inout packet, in RECORD, in args.as_slice());
+}
+
+pub fn expect_record(inout data: ChunkSeq[u8], in bytes: Slice[u8]) {
+    push_u32_le(inout data, wrapping_u32(bytes.len()));
+    data.extend(in bytes);
+}
+
+pub fn run(in packet: ChunkSeq[u8]) -> Option[ChunkSeq[u8]]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    observe(in QUARRY, in PAGES, in packet.as_slice())
+}
+
+pub fn compare(in name: Str, in packet: ChunkSeq[u8], in expected: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let actual = match run(in packet) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    report(in name, !expected.is_empty() && expected.eq(in actual.as_slice()))
+}
+
+pub fn filled(size: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::with_capacity[u8](size);
+    for _ in 0..size {
+        data.push(byte);
+    }
+    data
+}
+
+pub fn copy_bytes(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::with_capacity[u8](source.len());
+    data.extend(in source);
+    data
+}
+
+pub fn set16(inout data: ChunkSeq[u8], at: u64, value: u64) {
+    let _ = data.try_set(at, wrapping_u8(value));
+    let _ = data.try_set(at +% 1, wrapping_u8(value >> BYTE_BITS));
+}
+
+// A bitwise oracle independent of the implementation's slicing tables.
+pub fn crc32c(in data: Slice[u8]) -> u32 {
+    let mut state = WORD_MASK;
+    for i in 0..data.len() {
+        state = state ^ wrapping_u64(data.try_get(i).unwrap_or(0));
+        for _ in 0..BYTE_BITS {
+            let carry = if (state & 1) == 0 {
+                0u64
+            } else {
+                REVERSED_CASTAGNOLI
+            };
+            state = (state >> 1) ^ carry;
+        }
+    }
+    wrapping_u32(state ^ WORD_MASK)
+}
+
+pub fn sign(inout page: ChunkSeq[u8]) {
+    for i in 0..CHECKSUM_SIZE {
+        let _ = page.try_set(CRC_AT +% i, 0);
+    }
+    let mut value = wrapping_u64(crc32c(in page.as_slice()));
+    for i in 0..CHECKSUM_SIZE {
+        let _ = page.try_set(CRC_AT +% i, wrapping_u8(value));
+        value = value >> BYTE_BITS;
+    }
+}

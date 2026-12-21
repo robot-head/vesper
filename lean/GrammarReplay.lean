@@ -1,7 +1,7 @@
 import GrammarCertificate
 
-/-! Differential replay of the production, table and decision rows exported by
-vesper-oracles. Symbols and tokens remain distinct even when spelled alike. -/
+/-! Replay of the production, table and decision rows in the surface grammar
+certificate. Symbols and tokens remain distinct even when spelled alike. -/
 
 namespace Vesper.GrammarNonMalleability.LL.Certificate
 
@@ -18,6 +18,25 @@ private def rejectChanges : IO Unit := do
     if (Wire.readRecords bad).isSome then throw (IO.userError "accepted a malformed grammar row")
   let pick := Wire.Record.pick "S" 0 ["a"]
   if (Wire.load [pick, pick] {}).isSome then throw (IO.userError "accepted a repeated decision")
+  -- S → A b c, A → a. Keep the A decision even when removing a required
+  -- closure fact. Its presence alone cannot prove the table complete.
+  let rows : List (Row String String) :=
+    [("S", [.ref "A", .terminal "b", .terminal "c"]), ("A", [.terminal "a"])]
+  let first : Facts String String := fun name =>
+    if name == "S" then [["a", "b"]] else [["a"]]
+  let follow : Facts String String := fun name =>
+    if name == "S" then [["$"]] else [["b", "c"]]
+  let decideRow : Selector String String := fun _ word =>
+    if word == ["a", "b"] then some 0 else none
+  let valid := check "S" "$" rows 2
+  unless valid first follow decideRow do
+    throw (IO.userError "rejected the complete two-rule certificate")
+  let without := fun (facts : Facts String String) (key name : String) =>
+    if name == key then [] else facts name
+  if valid (without first "S") follow decideRow ||
+      valid first (without follow "S") decideRow ||
+      valid first (without follow "A") decideRow then
+    throw (IO.userError "accepted missing closure facts")
 
 def replay (path : System.FilePath) : IO Unit := do
   rejectChanges

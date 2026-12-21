@@ -1,6 +1,170 @@
-// Moved from crates/vesper-stage2-gate/tests/compiler_packages.rs (`stage2_compiles_compiler_packages`).
-// Stage 2 compiles the package and every package it depends on; `main` calls one function of it.
+// The caller has a single call to the second function. Each program row
+// is an opcode and three operands. Facts are supplied independently of
+// certificate generation to exercise the production validator.
 // deps: @vesper/verified-codegen
 // expect: 1
-use @vesper/verified-codegen::select_text;
-pub fn main() -> u64 { select_text(in "").len() }
+use @vesper/verified-codegen::{guarded_certificate_text, select_text};
+use @vesper/verified-codegen::certificate::validate_input;
+use @vesper/verified-codegen::machine::{
+    K_BOOL,
+    K_F64,
+    LIR_CALL,
+    LIR_ENTER,
+    LIR_LABEL,
+    LIR_RETURN,
+    L_IN,
+};
+
+const FUNCTIONS: u64 = 2;
+const CALLER_ROWS: u64 = 4;
+const CALLEE_ROWS: u64 = 3;
+const CALLEE_LABEL: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const LOCATION_BITS: u32 = 32;
+const GUARD: u64 = 0;
+const EMPTY: u64 = 0;
+const EXPECTED: Str = "ok\nfn 0\n0:\n1:\n2:\n3:\npost:\nsigned:\nfn 1\n0:\n1:\n2:\npost:\nsigned:\nguarded: 4 0 0 0 0 0 3 0 0 0 0\n";
+
+copy enum Witness {
+    Valid,
+    Entry,
+    Call,
+    Float,
+    Truncated,
+}
+
+fn word(inout buf: ChunkSeq[u8], v: u64) {
+    for i in 0..WORD_BYTES {
+        buf.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% BYTE_BITS))));
+    }
+}
+
+fn row(inout buf: ChunkSeq[u8], tag: u8, label: u64) {
+    word(inout buf, widen_u64(tag));
+    word(inout buf, label);
+    word(inout buf, 0);
+    word(inout buf, 0);
+}
+
+fn function(inout buf: ChunkSeq[u8], name: u8, label: u64, caller: bool) {
+    word(inout buf, 1);
+    word(inout buf, widen_u64(name));
+    word(inout buf, if caller { CALLER_ROWS } else { CALLEE_ROWS });
+    row(inout buf, LIR_LABEL, label);
+    row(inout buf, LIR_ENTER, 0);
+    if caller {
+        row(inout buf, LIR_CALL, CALLEE_LABEL);
+    }
+    row(inout buf, LIR_RETURN, 0);
+}
+
+fn program() -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    word(inout buf, FUNCTIONS);
+    function(inout buf, b'a', 0, true);
+    function(inout buf, b'b', CALLEE_LABEL, false);
+    buf
+}
+
+fn ranges(inout buf: ChunkSeq[u8], rows: u64) {
+    word(inout buf, rows);
+    for _ in 0..rows {
+        word(inout buf, EMPTY);
+    }
+    word(inout buf, EMPTY); // exit summary
+    word(inout buf, EMPTY); // signed constants
+}
+
+fn guard(inout buf: ChunkSeq[u8], kind: u8) {
+    let incoming = wrapping_shl_u64(widen_u64(L_IN), LOCATION_BITS);
+    word(inout buf, 1);
+    word(inout buf, GUARD);
+    word(inout buf, incoming);
+    word(inout buf, incoming +% 1);
+    word(inout buf, 1);
+    word(inout buf, 0);
+    word(inout buf, widen_u64(kind));
+}
+
+fn check(witness: Witness, in expected: Str) -> bool {
+    let mut buf = program();
+    word(inout buf, FUNCTIONS);
+    ranges(inout buf, CALLER_ROWS);
+    ranges(inout buf, CALLEE_ROWS);
+
+    word(inout buf, CALLER_ROWS);
+    match witness {
+        Witness::Entry => guard(inout buf, K_BOOL),
+        _ => word(inout buf, EMPTY),
+    }
+    match witness {
+        Witness::Float => guard(inout buf, K_F64),
+        _ => word(inout buf, EMPTY),
+    }
+    word(inout buf, EMPTY); // call
+    word(inout buf, EMPTY); // return
+    word(inout buf, EMPTY); // post
+    word(inout buf, CALLEE_ROWS);
+    match witness {
+        Witness::Call => guard(inout buf, K_BOOL),
+        _ => word(inout buf, EMPTY),
+    }
+    word(inout buf, EMPTY); // enter
+    word(inout buf, EMPTY); // return
+    match witness {
+        Witness::Truncated => {},
+        _ => word(inout buf, EMPTY),
+    }
+    let mut actual = ChunkSeq::new[u8]();
+    validate_input(in buf.as_slice(), inout actual);
+    actual.as_slice().eq(in expected.as_bytes())
+}
+
+fn generated() -> bool {
+    let buf = program();
+    let source = match String::from_utf8(in buf.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let actual = guarded_certificate_text(in source.as_str());
+    let bytes = EXPECTED.as_bytes();
+    if actual.try_get(0).unwrap_or(0) != bytes.len()
+        || actual.len() != 1 +% ((bytes.len() +% WORD_BYTES -% 1) / WORD_BYTES)
+    {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        let packed = actual.try_get(1 +% (i / WORD_BYTES)).unwrap_or(0);
+        let shift = wrapping_u32((i % WORD_BYTES) *% BYTE_BITS);
+        if wrapping_u8(wrapping_shr_u64(packed, shift)) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Alloc] {
+    if !generated()
+        || !check(Witness::Valid, in "ok\n")
+        || !check(
+            Witness::Entry,
+            in "range certificate rejected in 'a' at row 0: the function entry assumes guarded facts\n",
+        )
+        || !check(
+            Witness::Call,
+            in "range certificate rejected in 'a' at row 2: arguments do not establish the guarded entry of 'b'\n",
+        )
+        || !check(
+            Witness::Float,
+            in "range certificate rejected in 'a' at row 0: a guarded annotation names f64\n",
+        )
+        || !check(
+            Witness::Truncated,
+            in "range certificate rejected in 'a' at row 0: malformed guarded certificate\n",
+        )
+    {
+        return 0;
+    }
+    select_text(in "").len()
+}

@@ -13,7 +13,7 @@ const COMPILER_VARIABLE: &str = "VESPER";
 /// The name the shipped compiler has on `PATH` under Bazel.
 const SHIPPED_NAME: &str = "vesper";
 
-fn which(name: &Path) -> Option<PathBuf> {
+pub fn which(name: &Path) -> Option<PathBuf> {
     let suffixed = format!("{}{}", name.display(), std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&std::env::var_os("PATH")?)
         .flat_map(|dir| [dir.join(name), dir.join(&suffixed)])

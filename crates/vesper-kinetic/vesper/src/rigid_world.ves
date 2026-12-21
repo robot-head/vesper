@@ -81,7 +81,7 @@ use self::solve::{
     vdot,
     vlength,
 };
-use self::util::{F32_EXP_MASK, is_zero32, same_value32};
+use self::util::{F32_EXP_MASK, is_zero32, same_value32, same_value64};
 
 // Words of `joint_state_into`: the coordinate and its rate.
 pub const JOINT_STATE_WORDS: u64 = 2;
@@ -469,7 +469,7 @@ pub fn new(
     in cw: Slice[u32],
     in pool: Slice[u32],
     in bw: Slice[u32],
-) -> RigidWorld eff [Fail[RigidFailure]] {
+) -> RigidWorld eff [Fail[RigidFailure], Alloc] {
     if cfg.len() != CONFIG_WORDS
         || word(in cfg, CFG_HAS_GROUND) > 1
         || cw.len() % COLLIDER_WORDS != 0
@@ -1156,7 +1156,7 @@ fn world_core(
         let b = pool_vertex(in colliders, at, 1);
         put_placed(inout dst, 0, c, q, a);
         let mut n = 1;
-        if !(a.x == b.x && a.y == b.y && a.z == b.z) {
+        if !(same_value64(a.x, b.x) && same_value64(a.y, b.y) && same_value64(a.z, b.z)) {
             put_placed(inout dst, 1, c, q, b);
             n = CAPSULE_POINTS;
         }
@@ -1206,7 +1206,7 @@ fn begin_manifold(
     radius_a: f32,
     radius_b: f32,
     mat: Mat,
-) eff [Fail[RigidFailure]] {
+) eff [Fail[RigidFailure], Alloc] {
     if mu.len() / MU_WORDS == max_manifolds {
         raise_rigid(RigidFailure::ManifoldOverflow { capacity: wrapping_usize(max_manifolds) });
     }
@@ -1320,7 +1320,27 @@ fn pack_shape(core: Core, in verts: Slice[f64], inout dst: Slice[f64]) -> Shape 
 impl RigidWorld {
     // The ground manifold of body `i`, whose core points (`core.n`, rounding
     // radius `core.r`) are in `verts_a`.
-    fn ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure]] {
+    fn ground_contact(
+        inout self.{
+            bodies,
+            collider_of,
+            colliders,
+            contact_margin,
+            ground_height,
+            ground_material,
+            max_manifolds,
+            scratch.cands,
+            scratch.kept,
+            scratch.next_depths,
+            scratch.next_mf,
+            scratch.next_mu,
+            scratch.out_cands,
+            scratch.sweeps,
+            scratch.verts_a
+        },
+        i: u64,
+        core: Core,
+    ) eff [Fail[RigidFailure], Alloc] {
         let x = get_v3(in self.bodies.as_slice(), i, BODY_X);
         let q = get_q(in self.bodies.as_slice(), i, BODY_Q);
         self.ground_contact_at(i, x, q, core);
@@ -1334,7 +1354,6 @@ impl RigidWorld {
             scratch.next_depths,
             scratch.next_mf,
             scratch.next_mu,
-            bodies,
             collider_of,
             colliders,
             contact_margin,
@@ -1350,7 +1369,7 @@ impl RigidWorld {
         x: V3,
         q: Q4,
         core: Core,
-    ) eff [Fail[RigidFailure]] {
+    ) eff [Fail[RigidFailure], Alloc] {
         let collider = widen_u64(self.collider_of.try_get(i).unwrap_or(0));
         let margin = widen_f64(
             f(self.contact_margin) + self.scratch.sweeps.try_get(i).unwrap_or(0.0)
@@ -1444,7 +1463,31 @@ impl RigidWorld {
 
     // The narrowphase of the pair `(a, b)` from the start-of-tick state;
     // appends its manifold, if any.
-    fn collide_pair(inout self, a: u64, b: u64) eff [Fail[RigidFailure]] {
+    fn collide_pair(
+        inout self.{
+            bodies,
+            collider_of,
+            colliders,
+            contact_margin,
+            max_manifolds,
+            scratch.cands,
+            scratch.gjk_out,
+            scratch.kept,
+            scratch.next_depths,
+            scratch.next_mf,
+            scratch.next_mu,
+            scratch.out_cands,
+            scratch.out_normal,
+            scratch.probe,
+            scratch.shape_a,
+            scratch.shape_b,
+            scratch.sweeps,
+            scratch.verts_a,
+            scratch.verts_b
+        },
+        a: u64,
+        b: u64,
+    ) eff [Fail[RigidFailure], Alloc] {
         let xa = get_v3(in self.bodies.as_slice(), a, BODY_X);
         let xb = get_v3(in self.bodies.as_slice(), b, BODY_X);
         let qa = get_q(in self.bodies.as_slice(), a, BODY_Q);
@@ -1459,7 +1502,6 @@ impl RigidWorld {
             scratch.next_depths,
             scratch.next_mf,
             scratch.next_mu,
-            bodies,
             collider_of,
             colliders,
             contact_margin,
@@ -1482,7 +1524,7 @@ impl RigidWorld {
         qa: Q4,
         xb: V3,
         qb: Q4,
-    ) eff [Fail[RigidFailure]] {
+    ) eff [Fail[RigidFailure], Alloc] {
         let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
         let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
         let core_a = world_core(
@@ -1599,7 +1641,7 @@ impl RigidWorld {
 
 impl RigidWorld {
     // The broadphase and narrowphase: fills the next manifolds.
-    fn collide(inout self) eff [Fail[RigidFailure]] {
+    fn collide(inout self) eff [Fail[RigidFailure], Alloc] {
         let n = self.len();
         let margin = f(self.contact_margin);
         let gravity = V3 { x: f(self.gravity_x), y: f(self.gravity_y), z: f(self.gravity_z) };
@@ -1713,7 +1755,7 @@ impl RigidWorld {
 
     // The overlapping pairs of the boxes (`Lbvh::build` and
     // `overlapping_pairs`) into `scratch.pairs`.
-    fn broadphase_pairs(inout self, n: u64) eff [Fail[RigidFailure]] {
+    fn broadphase_pairs(inout self, n: u64) eff [Fail[RigidFailure], Alloc] {
         if self.use_sap {
             self.sap_pairs(n);
             return;
@@ -1815,7 +1857,7 @@ impl RigidWorld {
 
     // Advances one fixed tick (`RigidWorld::step`); on error the world is
     // unchanged.
-    pub fn step(inout self) eff [Fail[RigidFailure]] {
+    pub fn step(inout self) eff [Fail[RigidFailure], Alloc] {
         if self.tick == U64_MAX {
             raise_rigid(RigidFailure::TickOverflow);
         }
@@ -1958,7 +2000,7 @@ pub const MANIFOLD_READ_WORDS: u64 = MU_WORDS + MAN_WORDS + MAX_POINTS;
 // turned by the inertia frame when it has one.
 fn principal(in bodies: Slice[f32], i: u64) -> Q4 {
     let q = get_q(in bodies, i, BODY_Q);
-    if get_f(in bodies, (i *% BODY_WORDS) +% BODY_FRAME_FLAG) != 0.0 {
+    if !is_zero32(get_f(in bodies, (i *% BODY_WORDS) +% BODY_FRAME_FLAG)) {
         qmul(q, get_q(in bodies, i, BODY_FRAME))
     } else {
         q
@@ -1977,7 +2019,7 @@ impl RigidWorld {
             });
         }
         let at = body *% BODY_WORDS;
-        if get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS) == 0.0 {
+        if is_zero32(get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS)) {
             raise_rigid(RigidFailure::InvalidBody {
                 body: wrapping_usize(body),
                 field: FIELD_VELOCITY_CHANGE_STATIC,
@@ -2010,7 +2052,7 @@ impl RigidWorld {
         for i in 0..self.len() {
             let at = i *% BODY_WORDS;
             let inv_mass = get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS);
-            if inv_mass == 0.0 {
+            if is_zero32(inv_mass) {
                 continue;
             }
             let v = widen3(get_v3(in self.bodies.as_slice(), i, BODY_V));
@@ -2043,7 +2085,7 @@ impl RigidWorld {
         for i in 0..self.len() {
             let at = i *% BODY_WORDS;
             let inv_mass = get_f(in self.bodies.as_slice(), at +% BODY_INV_MASS);
-            if inv_mass == 0.0 {
+            if is_zero32(inv_mass) {
                 continue;
             }
             let m = 1.0 / widen_f64(inv_mass);
@@ -2189,7 +2231,7 @@ impl RigidWorld {
 
     // Adds a joint (`add_joint`; `input` is JOINT_INPUT_WORDS words), which
     // takes the next index.
-    pub fn add_joint(inout self, in input: Slice[u32]) eff [Fail[RigidFailure]] {
+    pub fn add_joint(inout self, in input: Slice[u32]) eff [Fail[RigidFailure], Alloc] {
         let index = self.joint_count();
         if index >= MAX_JOINTS {
             raise_joint(index, JOINT_TOO_MANY);
@@ -2271,7 +2313,7 @@ impl RigidWorld {
         }
         let friction = f(bits);
         let joint_kind = self.ju.try_get((i *% JU_WORDS) +% JU_KIND).unwrap_or(0);
-        if friction != 0.0 && joint_kind == KIND_BALL {
+        if !is_zero32(friction) && joint_kind == KIND_BALL {
             raise_joint(i, JOINT_FRICTION_KIND);
         }
         if !(finite_f32(friction) && friction >= 0.0) {
@@ -2287,7 +2329,7 @@ impl RigidWorld {
         if i >= self.joint_count() {
             return Option::None;
         }
-        let h = f(self.dt) / nearest_f32(widen_f64(widen_u64(self.substeps)));
+        let h = f(self.dt) / nearest_f32(widen_f64(self.substeps));
         let lambda = self.jf.try_get((i *% JOINT_WORDS) +% J_LAST_LAMBDA).unwrap_or(0.0);
         Option::Some(to_bits_f32(lambda / (h * h)))
     }
@@ -2326,6 +2368,25 @@ impl RigidWorld {
 // `set_sleeping`'s thresholds are finite and at least 0, its ticks at least 1.
 fn sleep_config_ok(linear: f32, angular: f32, ticks: u32) -> bool {
     finite_f32(linear) && linear >= 0.0 && finite_f32(angular) && angular >= 0.0 && ticks != 0
+}
+
+// Only dynamic bodies participate in a sleep island.
+fn sleep_edge(
+    in bodies: Slice[f32],
+    inout edge_a: ChunkSeq[u32],
+    inout edge_b: ChunkSeq[u32],
+    a: u32,
+    b: u32,
+) {
+    if b == no_body() {
+        return;
+    }
+    let inv_a = get_f(in bodies, (widen_u64(a) *% BODY_WORDS) +% BODY_INV_MASS);
+    let inv_b = get_f(in bodies, (widen_u64(b) *% BODY_WORDS) +% BODY_INV_MASS);
+    if inv_a > 0.0 && inv_b > 0.0 {
+        edge_a.push(a);
+        edge_b.push(b);
+    }
 }
 
 impl RigidWorld {
@@ -2425,31 +2486,30 @@ impl RigidWorld {
         for m in 0..manifolds {
             let a = self.scratch.next_mu.try_get((m *% MU_WORDS) +% MU_A).unwrap_or(0);
             let b = self.scratch.next_mu.try_get((m *% MU_WORDS) +% MU_B).unwrap_or(0);
-            self.sleep_edge(a, b);
+            sleep_edge(
+                in self.bodies.as_slice(),
+                inout self.scratch.edge_a,
+                inout self.scratch.edge_b,
+                a,
+                b,
+            );
         }
         for j in 0..self.joint_count() {
             let a = self.ju.try_get((j *% JU_WORDS) +% JU_A).unwrap_or(0);
             let b = self.ju.try_get((j *% JU_WORDS) +% JU_B).unwrap_or(0);
-            self.sleep_edge(a, b);
-        }
-    }
-
-    // An edge between two dynamic bodies.
-    fn sleep_edge(inout self, a: u32, b: u32) {
-        if b == no_body() {
-            return;
-        }
-        let inv_a = get_f(in self.bodies.as_slice(), (widen_u64(a) *% BODY_WORDS) +% BODY_INV_MASS);
-        let inv_b = get_f(in self.bodies.as_slice(), (widen_u64(b) *% BODY_WORDS) +% BODY_INV_MASS);
-        if inv_a > 0.0 && inv_b > 0.0 {
-            self.scratch.edge_a.push(a);
-            self.scratch.edge_b.push(b);
+            sleep_edge(
+                in self.bodies.as_slice(),
+                inout self.scratch.edge_a,
+                inout self.scratch.edge_b,
+                a,
+                b,
+            );
         }
     }
 
     // Wakes every island that holds an awake body, colliding the deferred
     // pairs that woken bodies reach, until nothing more wakes.
-    fn wake_islands(inout self) eff [Fail[RigidFailure]] {
+    fn wake_islands(inout self) eff [Fail[RigidFailure], Alloc] {
         let mut again = true;
         while again {
             self.fill_sleep_inputs(false);
@@ -2809,7 +2869,7 @@ fn local_shape(in colliders: Slice[u32], collider: u64, inout dst: Slice[f64], a
     let b = pool_vertex(in colliders, start, 1);
     let rad = widen_f64(f(p1));
     put3(inout dst, at, a);
-    if !(a.x == b.x && a.y == b.y && a.z == b.z) {
+    if !(same_value64(a.x, b.x) && same_value64(a.y, b.y) && same_value64(a.z, b.z)) {
         put3(inout dst, at +% POINT_COORDS, b);
         Local { kind: SHAPE_CAPSULE, n: CAPSULE_POINTS, r: rad }
     } else if rad > 0.0 {
@@ -2828,7 +2888,12 @@ fn ccd_config_ok(fraction: f32, iterations: u32) -> bool {
 impl RigidWorld {
     // Enables continuous collision detection with the motion fraction (f32
     // bits) and the advancement iterations, or disables it (`set_ccd`).
-    pub fn set_ccd(inout self, on: bool, fraction: u32, iterations: u32) eff [Fail[RigidFailure]] {
+    pub fn set_ccd(
+        inout self.{ccd_fraction, ccd_iterations, ccd_on},
+        on: bool,
+        fraction: u32,
+        iterations: u32,
+    ) eff [Fail[RigidFailure]] {
         if on && !ccd_config_ok(f(fraction), iterations) {
             raise_rigid(RigidFailure::InvalidConfig(CONFIG_CCD));
         }
@@ -2838,7 +2903,7 @@ impl RigidWorld {
     }
 
     // Re-sweeps the later impacts of bodies whose path an impact changed.
-    pub fn set_ccd_resweep(inout self, on: bool) {
+    pub fn set_ccd_resweep(inout self.{ccd_resweep}, on: bool) {
         self.ccd_resweep = on;
     }
 
@@ -2909,7 +2974,7 @@ impl RigidWorld {
 
     // Whether a time of impact of `a` and `b` is found on their ballistic
     // paths (`ccd_pair`): the time is in `ccd_out_s`, the two poses in `ccd_out`.
-    fn ccd_pair(inout self, a: u64, b: u64) -> bool eff [Fail[RigidFailure]] {
+    fn ccd_pair(inout self, a: u64, b: u64) -> bool eff [Fail[RigidFailure], Alloc] {
         if !self.ccd_on || !(self.is_fast(a) || self.is_fast(b)) {
             return false;
         }
@@ -3023,7 +3088,7 @@ impl RigidWorld {
     // The ground contact of a fast body `i` under CCD, whose start-pose core
     // is in `verts_a`: at the time of impact, or deferred, or the speculative
     // one of the start pose.
-    fn ccd_ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure]] {
+    fn ccd_ground_contact(inout self, i: u64, core: Core) eff [Fail[RigidFailure], Alloc] {
         let hit = self.ccd_ground(i);
         if hit.found && self.ccd_resweep {
             self.set_hit_poses(hit.a, hit.a);
@@ -3120,7 +3185,8 @@ impl RigidWorld {
     }
 
     // The GJK distance of `a` and `b` at the poses `pa`, `pb`.
-    fn distance_at(inout self, a: u64, b: u64, pa: Pose, pb: Pose) -> f64 eff [Fail[RigidFailure]] {
+    fn distance_at(inout self, a: u64, b: u64, pa: Pose, pb: Pose) -> f64
+        eff [Fail[RigidFailure], Alloc] {
         let ca = widen_u64(self.collider_of.try_get(a).unwrap_or(0));
         let cb = widen_u64(self.collider_of.try_get(b).unwrap_or(0));
         let core_a = world_core(
@@ -3174,7 +3240,7 @@ impl RigidWorld {
     // Conservative advancement of `a` against `b` (or the ground) along the
     // current paths from the fraction `from` (`resweep`).
     fn resweep(inout self, a: u64, has_b: bool, b: u64, from: f64) -> Sweep
-        eff [Fail[RigidFailure]] {
+        eff [Fail[RigidFailure], Alloc] {
         let start = pose_of(in self.bodies.as_slice(), a);
         let mut result = Sweep { found: false, s: 0.0, a: start, b: start };
         let mu = self.path_bound(a) + (if has_b { self.path_bound(b) } else { 0.0 });
@@ -3283,7 +3349,12 @@ impl RigidWorld {
     }
 
     // Defers the impact of `a` and `b` at `s`, with the poses in `ccd_out`.
-    fn push_toi(inout self, s: f64, a: u64, b: u32) {
+    fn push_toi(
+        inout self.{scratch.toi_ab, scratch.toi_pose, scratch.toi_s, scratch.ccd_out},
+        s: f64,
+        a: u64,
+        b: u32,
+    ) eff [Alloc] {
         self.scratch.toi_s.push(s);
         self.scratch.toi_ab.push(wrapping_u32(a));
         self.scratch.toi_ab.push(b);
@@ -3293,7 +3364,7 @@ impl RigidWorld {
     }
 
     // Fills `ccd_out` with the poses `pa` and `pb` (position, orientation).
-    fn set_hit_poses(inout self, pa: Pose, pb: Pose) {
+    fn set_hit_poses(inout self.{scratch.ccd_out}, pa: Pose, pb: Pose) eff [Alloc] {
         self.scratch.ccd_out.clear();
         self.scratch.ccd_out.resize(TOI_POSE_WORDS, 0.0);
         put_f3(inout self.scratch.ccd_out.as_slice_mut(), 0, pa.x);
@@ -3304,7 +3375,7 @@ impl RigidWorld {
 
     // The narrowphase of the pair `(a, b)` with CCD: a contact at the time of
     // impact, or with `defer` a deferred impact (`pair_outcome`).
-    fn pair_outcome(inout self, a: u64, b: u64, defer: bool) eff [Fail[RigidFailure]] {
+    fn pair_outcome(inout self, a: u64, b: u64, defer: bool) eff [Fail[RigidFailure], Alloc] {
         if self.ccd_on && self.ccd_pair(a, b) {
             if defer {
                 let s = self.scratch.ccd_out_s.try_get(0).unwrap_or(0.0);
@@ -3351,7 +3422,7 @@ impl RigidWorld {
     }
 
     // Sorts `toi_order` (a stable bottom-up merge sort by `toi_before`).
-    fn sort_tois(inout self) {
+    fn sort_tois(inout self) eff [Alloc] {
         let count = self.scratch.toi_s.len();
         self.scratch.toi_order.clear();
         self.scratch.toi_tmp.clear();
@@ -3398,7 +3469,7 @@ impl RigidWorld {
 
     // Builds the deferred time-of-impact manifolds in time order, re-sweeping
     // impacts of bodies whose path an earlier impact changed.
-    fn resolve_tois(inout self) eff [Fail[RigidFailure]] {
+    fn resolve_tois(inout self) eff [Fail[RigidFailure], Alloc] {
         let n = self.len();
         self.sort_tois();
         self.scratch.ov_has.clear();
@@ -3414,7 +3485,7 @@ impl RigidWorld {
         }
     }
 
-    fn resolve_toi(inout self, k: u64) eff [Fail[RigidFailure]] {
+    fn resolve_toi(inout self, k: u64) eff [Fail[RigidFailure], Alloc] {
         let ts = self.scratch.toi_s.try_get(k).unwrap_or(0.0);
         let a = widen_u64(self.scratch.toi_ab.try_get(k *% 2).unwrap_or(0));
         let raw_b = self.scratch.toi_ab.try_get((k *% 2) +% 1).unwrap_or(0);
@@ -3496,7 +3567,7 @@ impl RigidWorld {
 impl RigidWorld {
     // The overlapping pairs of the boxes by sort and sweep (`SweepAndPrune`
     // `build` and `overlapping_pairs`) into `scratch.pairs`.
-    fn sap_pairs(inout self, n: u64) eff [Fail[RigidFailure]] {
+    fn sap_pairs(inout self, n: u64) eff [Fail[RigidFailure], Alloc] {
         self.scratch.sap_keys.resize(n, 0);
         self.scratch.sap_order.clear();
         self.scratch.sap_order.resize(n, 0);
@@ -3566,7 +3637,7 @@ impl RigidWorld {
 impl RigidWorld {
     // Sets the narrowphase thread count (`1..=MAX_THREADS`); the tick is
     // serial and gives the same bits at every count.
-    pub fn set_solver_threads(inout self, threads: u64) eff [Fail[RigidFailure]] {
+    pub fn set_solver_threads(inout self.{threads}, threads: u64) eff [Fail[RigidFailure]] {
         if threads == 0 || threads > MAX_THREADS {
             raise_rigid(RigidFailure::InvalidThreads(wrapping_usize(threads)));
         }
@@ -3579,7 +3650,7 @@ impl RigidWorld {
 
     // Sets the fewest candidate pairs for which a step would use threads (the
     // serial tick has no use for it).
-    pub fn set_parallel_threshold(inout self, min_pairs: u64) {
+    pub fn set_parallel_threshold(inout self.{parallel_min}, min_pairs: u64) {
         self.parallel_min = min_pairs;
     }
 }
@@ -3607,7 +3678,7 @@ impl RigidWorld {
         inout shape_meta: ChunkSeq[u64],
         inout shape_rad: ChunkSeq[f64],
         inout local_pts: ChunkSeq[f64],
-    ) {
+    ) eff [Alloc] {
         bodies.clear();
         shape_meta.clear();
         shape_rad.clear();

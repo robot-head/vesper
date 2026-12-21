@@ -3,7 +3,7 @@
 //! [`decode_quic_packet_number_rfc9000`] is the §35.5 decoder. Its branch
 //! structure is modelled in `lean/WarpPacketNumber.lean`, where congruence,
 //! the 2^62 bound and window recovery are proved over `Nat`; that is a proof
-//! about the model, and `tests/lean_model.rs` compares this Rust code with the
+//! about the model, and `tests/host/lean_model.rs` compares this Rust code with the
 //! executable model on concrete inputs only.
 
 #[cfg(test)]

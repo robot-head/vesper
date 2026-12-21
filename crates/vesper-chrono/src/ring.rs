@@ -2,7 +2,7 @@
 //!
 //! All storage is allocated by [`FlightRecorder::new`]. Recording effect
 //! outcomes, `inout` writes, obligation hops and snapshot images afterwards
-//! performs no heap allocation (checked by `tests/zero_alloc.rs` with a
+//! performs no heap allocation (checked by `tests/host/zero_alloc.rs` with a
 //! counting global allocator). A record never wraps around the end of the
 //! byte ring: when it does not fit before the end, the tail skips to the start
 //! and the skipped bytes count as used until the oldest records are evicted.

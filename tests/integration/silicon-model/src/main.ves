@@ -1,0 +1,260 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/host::{CASE, transcript};
+use @vesper-test/host::wire::{block, word};
+use @vesper-test/lean-audit::names::{blank, code};
+
+const FAILED: u64 = 1;
+const REJECTED: Str = " rejected Silicon observations\n";
+const FRAMES: Str = "lean_model_has_no_escape_hatches";
+const AIA: Str = "aia_model_has_no_escape_hatches";
+const TRACE: Str = "aia_model_trace_is_the_recorded_qemu_output";
+const CHECK: Str = "lean_model_checks";
+const LEAN: Str = "VESPER_LEAN";
+const THEOREM: Str = "theorem ";
+const FAULT_DEF: Str = "def FAULT : Nat := 0xfa17000000000002";
+const TRACE_DEF: Str = "def qemuHyp : List Nat :=";
+const OPEN: Str = "[";
+const CLOSE: Str = "]";
+const COMMA: u8 = 44;
+const FAULT_NAME: Str = "FAULT";
+const HEX: Str = "0x";
+const DIGITS: Str = "0123456789abcdef";
+const UPPER_HEX: Str = "0123456789ABCDEF";
+const DECIMAL: u64 = 10;
+const HEXADECIMAL: u64 = 16;
+const MAX_VALUE: u64 = 0xffffffffffffffff;
+const TIMEOUT_MS: u64 = 300000;
+const CAPTURE_BYTES: u64 = 1048576;
+const ERROR: Str = "error";
+const SORRY_WARNING: Str = "declaration uses 'sorry'";
+
+fn theorem(in source: Slice[u8], in name: Str) -> bool eff [Alloc] {
+    let mut key = String::new();
+    key.push_str(in THEOREM);
+    key.push_str(in name);
+    find(in source, in key.as_bytes()).is_some()
+}
+
+fn audit(in source: Slice[u8], frames: bool) -> bool eff [Alloc] {
+    for word in ["sorry", "admit", "axiom ", "unsafe ", "implemented_by", "native_decide"] {
+        if find(in source, in word.as_bytes()).is_some() {
+            return false;
+        }
+    }
+    if frames {
+        for name in [
+            "w1c_preserves_unwritten",
+            "w1c_single_ack",
+            "rmw_clears_all_pending",
+            "step_preserves_pfns",
+            "step_preserves_nodup",
+            "count_partition",
+            "step_conserves_total",
+            "no_reuse_without_shootdown",
+            "pending_exit_is_shootdown",
+        ] {
+            if !theorem(in source, in name) {
+                return false;
+            }
+        }
+    } else {
+        for name in [
+            "top_spec",
+            "top_none",
+            "claim_clears_top",
+            "claim_keeps_others",
+            "msi_asserts",
+            "external_file_is_silent",
+            "topei_ignores_delivery",
+            "warl_guest_never_external",
+            "level_file_on",
+            "level_external",
+            "level_off",
+            "msiPage_injective",
+            "qemu_s_level_drops_hart",
+            "forward_pending",
+            "forward_count",
+            "forward_targets",
+            "hgeip_iff",
+            "vseip_iff",
+            "hgeie_bit0",
+            "sgeip_needs_hgeie",
+            "vs_access_iff",
+            "vsclaim_isolated",
+            "vsclaim_own_file",
+            "toCpu_sound",
+            "toCpu_none",
+            "roundtrip",
+            "compose_sound",
+            "mapId_sound",
+            "mapId_none",
+            "mapId_mask_idem",
+            "hypTrace_matches_qemu",
+        ] {
+            if !theorem(in source, in name) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn digit(byte: u8) -> Option[u64] {
+    for i in 0..HEXADECIMAL {
+        if DIGITS.as_bytes().try_get(i)? == byte || UPPER_HEX.as_bytes().try_get(i)? == byte {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn value(in token: Slice[u8], fault: u64) -> Option[u64] {
+    if token.eq(in FAULT_NAME.as_bytes()) {
+        return Option::Some(fault);
+    }
+    let hex = starts_with(in token, in HEX.as_bytes());
+    let begin = if hex { HEX.len() } else { 0 };
+    if begin >= token.len() {
+        return Option::None;
+    }
+    let mut total: u64 = 0;
+    for i in begin..token.len() {
+        let d = digit(token.try_get(i)?)?;
+        if hex {
+            if total > (MAX_VALUE -% d) / HEXADECIMAL {
+                return Option::None;
+            }
+            total = total *% HEXADECIMAL +% d;
+        } else {
+            if d >= DECIMAL || total > (MAX_VALUE -% d) / DECIMAL {
+                return Option::None;
+            }
+            total = total *% DECIMAL +% d;
+        }
+    }
+    Option::Some(total)
+}
+
+// Compare Lean's Nat literals directly against the hypervisor transcript
+// shared with the real QEMU replay. Both sequences must be exhausted.
+fn trace(in source: Slice[u8], in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let fault = word(in data, inout at)?;
+    let start = find(in source, in TRACE_DEF.as_bytes())?;
+    let open = start +% find(in source[start..source.len()], in OPEN.as_bytes())? +% 1;
+    let end = open +% find(in source[open..source.len()], in CLOSE.as_bytes())?;
+    let mut cursor = open;
+    loop {
+        while cursor < end && blank(source.try_get(cursor)?) {
+            cursor = cursor +% 1;
+        }
+        let first = cursor;
+        while cursor < end && source.try_get(cursor)? != COMMA && !blank(source.try_get(cursor)?) {
+            cursor = cursor +% 1;
+        }
+        if value(in source[first..cursor], fault)? != word(in data, inout at)? {
+            return Option::Some(false);
+        }
+        while cursor < end && blank(source.try_get(cursor)?) {
+            cursor = cursor +% 1;
+        }
+        if cursor == end {
+            break;
+        }
+        if source.try_get(cursor)? != COMMA {
+            return Option::Some(false);
+        }
+        cursor = cursor +% 1;
+    }
+    Option::Some(find(in source, in FAULT_DEF.as_bytes()).is_some())
+}
+
+fn clean(in stream: Slice[u8]) -> bool {
+    find(in stream, in ERROR.as_bytes()).is_none()
+        && find(in stream, in SORRY_WARNING.as_bytes()).is_none()
+}
+
+fn elaborate(in lean: Str, in root: Str, in file: Str) -> bool
+    eff [Alloc, Ffi[StdProcess], Ffi[StdFs]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in lean, in root, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in file) != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == 0
+            && !output.truncated
+            && clean(in output.stdout_bytes.as_slice())
+            && clean(in output.stderr_bytes.as_slice())
+        {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+fn check(in name: Str, in data: Slice[u8]) -> Option[bool]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let mut at: u64 = 0;
+    let (start, end) = block(in data, inout at)?;
+    if name == CHECK {
+        let root = String::from_utf8(in data[start..end])?;
+        let lean = var(in LEAN)?;
+        let (m, n) = block(in data, inout at)?;
+        let (x, y) = block(in data, inout at)?;
+        let frames = String::from_utf8(in data[m..n])?;
+        let aia = String::from_utf8(in data[x..y])?;
+        return Option::Some(
+            at == data.len()
+                && elaborate(in lean.as_str(), in root.as_str(), in frames.as_str())
+                && elaborate(in lean.as_str(), in root.as_str(), in aia.as_str())
+        );
+    }
+    let source = code(in data[start..end])?;
+    if name == TRACE {
+        return Option::Some(trace(in source.as_slice(), in data, inout at)? && at == data.len());
+    }
+    Option::Some(
+        (name == FRAMES || name == AIA)
+            && at == data.len()
+            && audit(in source.as_slice(), name == FRAMES)
+    )
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let Option::Some(name) = var(in CASE) else {
+        return FAILED;
+    };
+    let Option::Some(t) = transcript() else {
+        return FAILED;
+    };
+    if check(in name.as_str(), in t.as_slice()) == Option::Some(true) {
+        return 0;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in name.as_bytes());
+        write_stderr(in REJECTED.as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    FAILED
+}

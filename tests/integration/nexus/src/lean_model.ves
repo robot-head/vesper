@@ -1,0 +1,208 @@
+// Replay every operation from the WIT reference table through the native
+// table and Lean. Compare the responses, issuer, live and retired counts.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::var;
+use @vesper-test/host::trace::{Reader, complete, frame, number, text};
+use @vesper-test/lean-audit::model;
+use @vesper-test/lean-audit::names::{LINE_FEED, Names, SPACE, insert, names};
+use @vesper-test/lean-runner::exercise;
+
+pub const VOCABULARY: Str = "lean/vocabulary";
+pub const OUTCOMES: Str = "lean/outcomes";
+pub const REPLAY: Str = "lean/replay";
+const LEAN: Str = "VESPER_LEAN";
+const MODULE: Str = "NexusHandles";
+const SEQUENCES: u64 = 8;
+const STEPS: u64 = 600;
+const SEED_BASE: u64 = 0x5eed0000;
+const MAX_BORROW: Str = "def borrowMax : Nat := 4294967295";
+const DEFINITION: Str = "def modelId : String := \"vesper.nexus.wit-handles-model/1\"";
+const CLAIM: Str = "model of the generational WIT handle table; not a proof about the Rust implementation";
+const HEADER: Str = "vesper.nexus.wit-handles-model/1 | ";
+const INIT: Str = "ok\n";
+const UNKNOWN: Str = "unknown\n";
+const HANDLE: Str = "ok ";
+const INVALID: Str = "invalidOrStale";
+const WRONG_TENANT: Str = "unauthorizedTenant";
+const ACTIVE: Str = "activeBorrows";
+const INACTIVE: Str = "noActiveBorrow";
+const OVERFLOW: Str = "borrowOverflow";
+const FULL: Str = "tableFull";
+const EXHAUSTED: Str = "generationExhausted";
+
+fn required(inout expected: Names) -> bool eff [Alloc] {
+    insert(inout expected, in "Vesper.NexusHandles.lookup_ok_sound".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.beginBorrow_ok_sound".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.endBorrow_ok_sound".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.dropOwn_ok_sound".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.dropOwn_ok_no_borrows".as_bytes())
+        && insert(
+            inout expected,
+            in "Vesper.NexusHandles.wit_drop_own_rejects_active_borrows".as_bytes(),
+        )
+        && insert(inout expected, in "Vesper.NexusHandles.transfer_ok_sound".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.transfer_ok_no_borrows".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.wit_handle_tenant_isolated".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.step_gen_mono".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.run_gen_mono".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.stale_stays_stale".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.run_stale_stays_stale".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.dropOwn_ok_stales".as_bytes())
+        && insert(inout expected, in "Vesper.NexusHandles.transfer_ok_stales".as_bytes())
+}
+
+fn vocabulary(inout r: Reader, in data: Slice[u8], in expected: Names) -> bool eff [Alloc] {
+    let span = frame(inout r, in data);
+    let raw = data[span.lo..span.hi];
+    if !model(in raw, in DEFINITION, in expected)
+        || find(in raw, in MAX_BORROW.as_bytes()).is_none()
+        || find(in raw, in CLAIM.as_bytes()).is_none()
+        || find(in raw, in "sorry".as_bytes()).is_some()
+        || find(in raw, in "admit".as_bytes()).is_some()
+    {
+        return false;
+    }
+    recognizes(inout r, in data, in raw, in INVALID)
+        && recognizes(inout r, in data, in raw, in WRONG_TENANT)
+        && recognizes(inout r, in data, in raw, in ACTIVE)
+        && recognizes(inout r, in data, in raw, in INACTIVE)
+        && recognizes(inout r, in data, in raw, in OVERFLOW)
+        && recognizes(inout r, in data, in raw, in FULL)
+        && recognizes(inout r, in data, in raw, in EXHAUSTED)
+        && complete(in r, in data)
+}
+
+fn recognizes(inout r: Reader, in data: Slice[u8], in raw: Slice[u8], in tag: Str) -> bool
+    eff [Alloc] {
+    let mut arm = String::new();
+    arm.push_str(in "| .");
+    arm.push_str(in tag);
+    arm.push_str(in " => \"");
+    arm.push_str(in tag);
+    arm.push_str(in "\"");
+    text(inout r, in data, in tag) && find(in raw, in arm.as_bytes()).is_some()
+}
+
+fn handle_result(in line: Slice[u8]) -> bool {
+    if !starts_with(in line, in HANDLE.as_bytes()) {
+        return false;
+    }
+    let start = HANDLE.len();
+    let rest = line[start..line.len()];
+    let split = match rest.find_byte(SPACE) {
+        Option::Some(k) => k,
+        Option::None => return false,
+    };
+    let right = split +% 1;
+    split > 0 && right < rest.len() && rest[right..rest.len()].find_byte(SPACE).is_none()
+}
+
+fn observe_step(inout r: Reader, in data: Slice[u8], seed: u64, in result: Slice[u8]) -> bool {
+    let native = frame(inout r, in data);
+    if !data[native.lo..native.hi].eq(in result) || number(inout r, in data) != seed {
+        return false;
+    }
+    let live = number(inout r, in data);
+    let reference_live = number(inout r, in data);
+    let retired = number(inout r, in data);
+    let reference_retired = number(inout r, in data);
+    r.valid && live == reference_live && retired == reference_retired
+}
+
+fn outcomes(inout r: Reader, in data: Slice[u8], inout result: ChunkSeq[u8]) -> bool eff [Alloc] {
+    let native = number(inout r, in data);
+    if native > 1 {
+        return false;
+    }
+    let mut issued = false;
+    for i in 0..SEQUENCES {
+        let seed = number(inout r, in data);
+        if seed != SEED_BASE +% i +% 1 {
+            return false;
+        }
+        result.extend(in INIT.as_bytes());
+        for _ in 0..STEPS {
+            let entry = frame(inout r, in data);
+            let line = data[entry.lo..entry.hi];
+            if line.is_empty()
+                || line.find_byte(LINE_FEED).is_some()
+                || (native == 1 && !observe_step(inout r, in data, seed, in line))
+            {
+                return false;
+            }
+            issued = issued || handle_result(in line);
+            result.extend(in line);
+            result.push(LINE_FEED);
+        }
+    }
+    issued && r.valid && covered(in result.as_slice())
+}
+
+fn covered(in result: Slice[u8]) -> bool eff [Alloc] {
+    observed(in result, in INVALID)
+        && observed(in result, in WRONG_TENANT)
+        && observed(in result, in ACTIVE)
+        && observed(in result, in INACTIVE)
+        && observed(in result, in FULL)
+        && observed(in result, in EXHAUSTED)
+}
+
+fn observed(in result: Slice[u8], in tag: Str) -> bool eff [Alloc] {
+    let mut error = String::new();
+    error.push_str(in "\nerr ");
+    error.push_str(in tag);
+    error.push_str(in "\n");
+    find(in result, in error.as_bytes()).is_some()
+}
+
+fn replay(inout r: Reader, in data: Slice[u8], in wanted: Slice[u8], in expected: Names) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let input = frame(inout r, in data);
+    let source = frame(inout r, in data);
+    let fixture = frame(inout r, in data);
+    let parent = frame(inout r, in data);
+    if !complete(in r, in data) {
+        return false;
+    }
+    let lean = match var(in LEAN) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let root = match String::from_utf8(in data[parent.lo..parent.hi]) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    exercise(
+        in lean.as_str(),
+        in root.as_str(),
+        in MODULE,
+        in data[source.lo..source.hi],
+        in expected,
+        in data[fixture.lo..fixture.hi],
+        in data[input.lo..input.hi],
+        in wanted,
+    )
+}
+
+pub fn table_model(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut theorems = names();
+    if !required(inout theorems) {
+        return false;
+    }
+    if name == VOCABULARY {
+        return vocabulary(inout r, in data, in theorems);
+    }
+    let mut results = ChunkSeq::new[u8]();
+    results.extend(in HEADER.as_bytes());
+    results.extend(in CLAIM.as_bytes());
+    results.push(LINE_FEED);
+    if !outcomes(inout r, in data, inout results) {
+        return false;
+    }
+    if name == OUTCOMES {
+        return complete(in r, in data);
+    }
+    results.extend(in UNKNOWN.as_bytes());
+    name == REPLAY && replay(inout r, in data, in results.as_slice(), in theorems)
+}

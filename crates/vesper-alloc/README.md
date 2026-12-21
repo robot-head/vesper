@@ -16,6 +16,13 @@ The Rust in `src/` provides the public API and typed wrappers, the generic
 confirms that a deliberately wrong Vesper build (`vesper-port-divergent`) is
 caught by the expected test in each Vesper area.
 
+`aspect ci test-allocator` runs the [Vesper Anvil consumer](../../tests/integration/allocator).
+It sends operation sequences to the [host adapter](examples/alloc-observe)
+and checks the returned payloads, typed errors, lifetime records and allocation
+counts. Each request runs in its own process. The adapter links the production
+allocator and keeps raw pointers, thread-local counters and generic owners
+inside that process.
+
 On Windows, the 2 MiB hint aligns the usable base within a lazily committed
 reservation. `AlignedOnly` makes no claim about the physical page size.
 Remote frees publish batches to the owner with an atomic compare and swap.

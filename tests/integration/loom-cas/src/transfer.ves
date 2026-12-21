@@ -1,0 +1,243 @@
+// Export and import the canonical Vesper-built images. Expected reports
+// derive from the image fields, independent of the native transfer APIs.
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/fmt::append_radix;
+use @vesper-std/hash::blake3::{blake3_derive_key, digest_hex};
+use @vesper-test/observations::report;
+use self::corpus::field;
+use self::suite::{Suite, check_bytes};
+use self::wire::{
+    ARTIFACT,
+    Archive,
+    BLOB,
+    COUNT,
+    DIGEST,
+    ROOT,
+    SOURCE,
+    TREE,
+    archive,
+    closure,
+    copy_bytes,
+    directory,
+    file,
+    graph,
+    member,
+    record,
+    single,
+    tree,
+};
+
+const SINGLE: Str = "transfer round single";
+const DAG: Str = "transfer round dag";
+const SHARED: Str = "transfer round shared";
+const DECIMAL: u64 = 10;
+const DOMAIN_LIMIT: u64 = 4;
+const DIGEST_SIZE: u64 = 32;
+const SIX_IDS: u64 = 6;
+const FOUR_IMPORTS: u64 = 4;
+const EIGHT_IMPORTS: u64 = 8;
+const SPARSE: u64 = 536870912;
+const PINNED: Str = "f9d86c28af87cdf6ceec016efdfb89ed94391ba12041d48c887075289f94aabe";
+
+fn number(inout line: String, value: u64) {
+    append_radix(inout line, value, DECIMAL, 1);
+}
+
+fn item(inout line: String, value: u64) {
+    line.push_str(in " ");
+    number(inout line, value);
+}
+
+fn receipt(inout rows: String, in pack: Archive, inserted: u64) {
+    rows.push_str(in "true");
+    item(inout rows, pack.objects);
+    item(inout rows, pack.encoded.len());
+    item(inout rows, pack.size);
+    item(inout rows, inserted);
+    item(inout rows, pack.objects -% inserted);
+    rows.push_str(in "\n");
+}
+
+fn roundtrip(inout suite.{failed}: Suite, in pack: Archive, in request: Str, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut rows = String::new();
+    rows.push_str(in "true true true\n");
+    receipt(inout rows, in pack, pack.objects);
+    receipt(inout rows, in pack, 0);
+    rows.push_str(in "true true");
+    item(inout rows, pack.objects);
+    rows.push_str(in " 0\n");
+    for _ in 0..pack.objects {
+        rows.push_str(in "true true\n");
+    }
+    if request == DAG {
+        rows.push_str(in "3 5 true true\n");
+        if unix {
+            rows.push_str(in "true false\n");
+        }
+        rows.push_str(in "true true true true true\n");
+    } else if request == SHARED {
+        rows.push_str(in "File { executable: true }\n3 3 true true\n");
+        if unix {
+            rows.push_str(in "true false\n");
+        }
+        rows.push_str(in "true\n");
+    }
+    check_bytes(inout suite, in request, in pack.encoded.as_slice(), in rows.as_str());
+}
+
+fn domains(inout suite.{failed}: Suite, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut hex = String::new();
+    digest_hex(
+        blake3_derive_key(in "vesper-loom-cas 2026-11 v1 source blob", in "vesper".as_bytes()),
+        inout hex,
+    );
+    let mut distinct = hex.as_str() == PINNED;
+    let mut ids = ChunkSeq::with_capacity[u8](SIX_IDS *% DIGEST_SIZE);
+    let empty = tree(0);
+    let mut binary = copy_bytes(in "opaque".as_bytes());
+    binary.push(0);
+    binary.extend(in "artifact".as_bytes());
+    binary.push(255);
+    let mut opaque = copy_bytes(in "".as_bytes());
+    opaque.push(0);
+    opaque.push(255);
+    opaque.extend(in "opaque .olean\n".as_bytes());
+    for i in 1..DOMAIN_LIMIT {
+        let domain = wrapping_u8(i);
+        let blob = single(domain, BLOB, in "vesper".as_bytes());
+        let directory_pack = single(domain, TREE, in empty.as_slice());
+        ids.extend(in blob.encoded.as_slice()[(ROOT +% DIGEST)..COUNT]);
+        ids.extend(in directory_pack.encoded.as_slice()[(ROOT +% DIGEST)..COUNT]);
+        roundtrip(inout suite, in blob, in SINGLE, unix);
+        roundtrip(inout suite, in directory_pack, in SINGLE, unix);
+        roundtrip(inout suite, in single(domain, BLOB, in "".as_bytes()), in SINGLE, unix);
+        roundtrip(inout suite, in single(domain, BLOB, in binary.as_slice()), in SINGLE, unix);
+        roundtrip(inout suite, in single(domain, BLOB, in opaque.as_slice()), in SINGLE, unix);
+        roundtrip(inout suite, in closure(domain), in SHARED, unix);
+        roundtrip(inout suite, in graph(domain), in DAG, unix);
+    }
+    let data = ids.as_slice();
+    for i in 0..SIX_IDS {
+        let start = i *% DIGEST_SIZE;
+        for j in 0..i {
+            let other = j *% DIGEST_SIZE;
+            if data[start..(start +% DIGEST_SIZE)].eq(in data[other..(other +% DIGEST_SIZE)]) {
+                distinct = false;
+            }
+        }
+    }
+    if !report(in "domain-separated digest identities", distinct) {
+        suite.failed = suite.failed +% 1;
+    }
+}
+
+fn postorder() -> Archive {
+    let a = record(ARTIFACT, BLOB, in "a".as_bytes());
+    let z = record(ARTIFACT, BLOB, in "z".as_bytes());
+    let mut shared = tree(1);
+    file(inout shared, in "run", in a, true);
+    let child = record(ARTIFACT, TREE, in shared.as_slice());
+    let mut entries = tree(3);
+    directory(inout entries, in "a-first", in child);
+    directory(inout entries, in "b-again", in child);
+    file(inout entries, in "z-last", in z, false);
+    let root = record(ARTIFACT, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 4);
+    member(inout pack, in a);
+    member(inout pack, in child);
+    member(inout pack, in z);
+    member(inout pack, in root);
+    pack
+}
+
+fn repair(
+    inout suite.{failed}: Suite,
+    in request: Str,
+    in pack: Archive,
+    inserted: u64,
+    in state: Str,
+) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut rows = String::new();
+    rows.push_str(in "true true\n");
+    receipt(inout rows, in pack, inserted);
+    receipt(inout rows, in pack, 0);
+    rows.push_str(in state);
+    check_bytes(inout suite, in request, in pack.encoded.as_slice(), in rows.as_str());
+}
+
+fn repairs(inout suite.{failed}: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let payload = "verified payload";
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    field(inout bytes, in payload.as_bytes());
+    push_u64_le(inout bytes, SPARSE);
+    push_u64_le(inout bytes, 1);
+    push_u64_le(inout bytes, payload.len());
+    check_bytes(
+        inout suite,
+        in "transfer sparse",
+        in bytes.as_slice(),
+        in "true true false\ntrue true false\ntrue true false\n3\n",
+    );
+    repair(
+        inout suite,
+        in "transfer repair long",
+        in single(ARTIFACT, BLOB, in payload.as_bytes()),
+        1,
+        in "true true 1\n",
+    );
+    repair(inout suite, in "transfer repair same", in graph(ARTIFACT), 1, in "true true 1\n");
+    repair(
+        inout suite,
+        in "transfer repair parent",
+        in closure(SOURCE),
+        2,
+        in "true true 2\n3 true\n",
+    );
+    let blob = record(SOURCE, BLOB, in "x".as_bytes());
+    let mut entries = tree(1);
+    file(inout entries, in "f", in blob, false);
+    let root = record(SOURCE, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 2);
+    member(inout pack, in blob);
+    member(inout pack, in root);
+    check_bytes(
+        inout suite,
+        in "transfer repair blocked",
+        in pack.encoded.as_slice(),
+        in "Cas true false\n",
+    );
+}
+
+fn race(inout suite.{failed}: Suite, in pack: Archive, in request: Str, workers: u64)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut rows = String::new();
+    rows.push_str(in "true\ntrue\n");
+    for _ in 0..workers {
+        number(inout rows, pack.objects);
+        item(inout rows, pack.objects);
+        rows.push_str(in "\n");
+    }
+    number(inout rows, pack.objects);
+    rows.push_str(in "\ntrue");
+    item(inout rows, pack.objects);
+    rows.push_str(in " 0 3 true\n");
+    check_bytes(inout suite, in request, in pack.encoded.as_slice(), in rows.as_str());
+}
+
+pub fn transfer(inout suite.{failed}: Suite, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    domains(inout suite, unix);
+    roundtrip(inout suite, in postorder(), in SINGLE, unix);
+    repairs(inout suite);
+    race(inout suite, in graph(ARTIFACT), in "transfer race 4", FOUR_IMPORTS);
+    race(inout suite, in closure(SOURCE), in "transfer race 8", EIGHT_IMPORTS);
+    let pack = graph(SOURCE);
+    let mut rows = String::new();
+    rows.push_str(in "true\ntrue\ntrue\n");
+    number(inout rows, pack.encoded.len());
+    item(inout rows, pack.objects);
+    rows.push_str(in "\ntrue\ntrue true true\n");
+    check_bytes(inout suite, in "transfer processes", in pack.encoded.as_slice(), in rows.as_str());
+}

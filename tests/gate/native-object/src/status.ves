@@ -1,0 +1,159 @@
+// Exercise the host ABI with the fixture's real exit status, including the
+// low byte of signed and wide results and the native fault convention.
+use @vesper-std/bytes::ascii::TAB;
+use @vesper-std/fmt::parse_i64;
+use @vesper-std/fs::IoError;
+use @vesper-test/blackbox::Completion;
+use @vesper-test/gate-commands::{args, capture, join, push};
+use self::build::{EXECUTABLE, LINEAR, OBJECT, Run, SOURCE, emit, failed, fixture, load, rejected};
+use self::facts::{end, line, word};
+use self::link::{link, link_run, replace};
+use self::targets::{DEFAULT, ENTRY};
+
+const CASES: u64 = 42;
+const ERRORS: u64 = 16;
+const PATH: u64 = 1;
+const PROBE: u64 = 0;
+const NAME: u64 = 1;
+const EXPECTED: u64 = 2;
+const REGION_FAULT: i64 = 70;
+const EXHAUSTED: Str = "vesper: native region fault: region bound exhausted\n";
+const BOUND: Str = "tests/fixtures/regions/fault_bound.ves";
+const SEQUENCE: Str = "tests/fixtures/regions/fault_sequence.ves";
+const STALE: Str = "tests/fixtures/regions/fault_stale.ves";
+const STALE_CODE: Str = "E0796";
+const SHADOW: Str = "shadow.probe";
+const SHADOW_ENTRY: Str = "worker_shadow";
+const INITIAL: Str = "    tickets.push(Ticket { id: 1 });\n    tickets.push(Ticket { id: 2 });\n    tickets.push(Ticket { id: 3 });\n";
+const EMPTY: Str = "";
+const MODEL: Str = "tests/fixtures/seq/lean_model.ves";
+const WIDE: Str = "tests/regions/wide.ves";
+const REPEAT: Str = "tests/regions/repeated.ves";
+const LOOP: Str = "tests/regions/loop_bound.ves";
+const WEIGHTED: Str = "tests/regions/weighted.ves";
+const BALANCED: Str = "tests/regions/balanced.ves";
+const STAGE: Str = "stage=";
+
+fn host(in r: Run, expected: i64) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut cmd = args();
+    push(inout cmd, in OBJECT);
+    emit(in r, in ENTRY, DEFAULT, in OBJECT) && link_run(in r, inout cmd, expected)
+}
+
+fn programs(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let list = include_str("data/status.tsv").as_bytes();
+    let mut count: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < list.len() {
+        let stop = line(in list, pos);
+        let row = list[pos..stop];
+        let expected = match parse_i64(in row[0..end(in row, 0, TAB)]) {
+            Result::Ok(n) => n,
+            Result::Err(_) => return false,
+        };
+        let path = match word(in row, PATH) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        fixture(in r, in path.as_str());
+        if !host(in r, expected) {
+            return failed(in path.as_str(), in ENTRY);
+        }
+        count = count +% 1;
+        pos = stop +% 1;
+    }
+    count == CASES
+}
+
+fn negatives(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let list = include_str("data/errors.tsv").as_bytes();
+    let mut count: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < list.len() {
+        let stop = line(in list, pos);
+        let row = list[pos..stop];
+        let file = match word(in row, PROBE) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let entry = match word(in row, NAME) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let marker = match word(in row, EXPECTED) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        load(in r, in file.as_str());
+        if !rejected(in r, in entry.as_str(), DEFAULT, in OBJECT, in marker.as_str()) {
+            return failed(in file.as_str(), in entry.as_str());
+        }
+        count = count +% 1;
+        pos = stop +% 1;
+    }
+    count == ERRORS
+}
+
+fn fault(in r: Run, in path: Str) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    fixture(in r, in path);
+    let mut cmd = args();
+    push(inout cmd, in OBJECT);
+    if !emit(in r, in ENTRY, DEFAULT, in OBJECT) || !link(in r, inout cmd) {
+        return false;
+    }
+    let exe = join(in r.work.as_str(), in EXECUTABLE);
+    let empty = args();
+    let result = match capture(in exe.as_str(), in r.work.as_str(), in empty) {
+        Option::Some(record) => record,
+        Option::None => return false,
+    };
+    let exit_ok = match result.completion {
+        Completion::Exited(status) => status.exited && status.code == REGION_FAULT,
+        _ => false,
+    };
+    (exit_ok
+        && result.stdout_bytes.is_empty()
+        && result.stderr_bytes.as_slice().eq(in EXHAUSTED.as_bytes()))
+        || failed(in path, in EXHAUSTED)
+}
+
+fn edited(in r: Run, in path: Str, in from: Str, in to: Str, expected: i64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    (replace(in r, in path, in from, in to) && host(in r, expected)) || failed(in path, in from)
+}
+
+fn changed(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    edited(in r, in LINEAR, in INITIAL, in EMPTY, 40)
+        && edited(in r, in MODEL, in "let late = s.get(8);", in "let late = s.get(4);", 139)
+        && edited(in r, in WIDE, in "r.lookup(high, fresh)", in "r.lookup(high, old)", REGION_FAULT)
+        && edited(in r, in REPEAT, in "region r(120)", in "region r(119)", REGION_FAULT)
+        && edited(in r, in LOOP, in "store[r: Region](7u64)", in "r.box(7u64)", REGION_FAULT)
+        && edited(in r, in LOOP, in "region r(16)", in "region r(32)", 32)
+}
+
+// Forwarded charges must fit the caller's bound. On a loop back edge a
+// commit retains the slice, so the next iteration cannot reuse its space.
+fn charges(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let unit = join(in r.work.as_str(), in SOURCE);
+    replace(in r, in WEIGHTED, in "region third {", in "region third(1) {")
+        && rejected(in r, in ENTRY, DEFAULT, in OBJECT, in STAGE)
+        && replace(in r, in BALANCED, in "region r(64)", in "region r(55)")
+        && rejected(in r, in ENTRY, DEFAULT, in OBJECT, in STAGE)
+        && replace(in r, in BALANCED, in "region r(64)", in "region r(512)")
+        && replace(in r, in unit.as_str(), in "r.rewind(sink mark)", in "r.commit(sink mark)")
+        && rejected(in r, in ENTRY, DEFAULT, in OBJECT, in STAGE)
+}
+
+pub fn statuses(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    load(in r, in SHADOW);
+    if !emit(in r, in SHADOW_ENTRY, DEFAULT, in OBJECT) || !negatives(in r) {
+        return false;
+    }
+    fixture(in r, in STALE);
+    rejected(in r, in ENTRY, DEFAULT, in OBJECT, in STALE_CODE)
+        && fault(in r, in BOUND)
+        && fault(in r, in SEQUENCE)
+        && programs(in r)
+        && changed(in r)
+        && charges(in r)
+}

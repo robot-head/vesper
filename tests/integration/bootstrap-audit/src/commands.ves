@@ -1,0 +1,69 @@
+// One argument per line. The Anvil runner supplies a scrubbed environment,
+// captures both output streams and never passes arguments through a shell.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run};
+
+const LINE_FEED: u8 = 10;
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 262144;
+pub const ACCEPTED: i64 = 0;
+pub const REJECTED: i64 = 1;
+pub const INVALID: i64 = 2;
+
+pub fn invoke(in exe: Str, in directory: Str, in arguments: Str) -> Option[Captured]
+    eff [Alloc, Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in exe, in directory, limits) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return Option::None,
+    };
+    let mut start: u64 = 0;
+    let bytes = arguments.as_bytes();
+    while start < bytes.len() {
+        let end = start
+            +% bytes[start..bytes.len()].find_byte(LINE_FEED).unwrap_or(bytes.len() -% start);
+        if add_arg(inout spec, in arguments[start..end]) != Result::Ok(()) {
+            discard(sink spec);
+            return Option::None;
+        }
+        start = end +% 1;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn exited(in output: Captured, expected: i64) -> bool {
+    if let Completion::Exited(status) = output.completion {
+        return status.exited && !output.truncated && status.code == expected;
+    }
+    false
+}
+
+pub fn check(
+    in exe: Str,
+    in directory: Str,
+    in arguments: Str,
+    expected: i64,
+    in message: Str,
+) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = match invoke(in exe, in directory, in arguments) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let found = if expected == ACCEPTED {
+        find(in output.stdout_bytes.as_slice(), in message.as_bytes())
+    } else {
+        find(in output.stderr_bytes.as_slice(), in message.as_bytes())
+    };
+    if exited(in output, expected) && found != Option::None {
+        return true;
+    }
+    write_stderr(in arguments.as_bytes());
+    write_stderr(in "\n".as_bytes());
+    write_stderr(in output.stdout_bytes.as_slice());
+    write_stderr(in output.stderr_bytes.as_slice());
+    false
+}

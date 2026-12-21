@@ -112,19 +112,12 @@ pub fn check(
                     index,
                     i,
                 );
-                let incompatible = match verdict {
-                    ElleVerdict::IncompatibleRead(_, _) => true,
-                    _ => false,
-                };
-                if incompatible {
-                    return ElleVerdict::IncompatibleRead(txn.id, key);
-                }
-                let valid = match verdict {
-                    ElleVerdict::Valid => true,
-                    _ => false,
-                };
-                if !valid {
-                    return verdict;
+                match verdict {
+                    ReadStatus::Valid => {},
+                    ReadStatus::Incompatible => return ElleVerdict::IncompatibleRead(txn.id, key),
+                    ReadStatus::Phantom(value) => {
+                        return ElleVerdict::UncommittedOrPhantomRead(key, value);
+                    },
                 }
             }
             i = i +% 1;
@@ -160,6 +153,12 @@ fn add(inout edges: ChunkSeq[Edge], from: u64, to: u64, label: u64) {
     }
 }
 
+copy enum ReadStatus {
+    Valid,
+    Phantom(u64),
+    Incompatible,
+}
+
 fn read_dependencies(
     inout edges: ChunkSeq[Edge],
     in writers: Slice[Writer],
@@ -167,7 +166,7 @@ fn read_dependencies(
     key: u64,
     reader: u64,
     read_op: u64,
-) -> ElleVerdict {
+) -> ReadStatus {
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(writers.len(), false);
     let mut previous: Option[Writer] = Option::None;
@@ -175,12 +174,12 @@ fn read_dependencies(
         let index = writer_of(in writers, key, value);
         let writer = match writers.try_get(index) {
             Option::Some(found) => found,
-            Option::None => return ElleVerdict::UncommittedOrPhantomRead(key, value),
+            Option::None => return ReadStatus::Phantom(value),
         };
         if seen.try_get(index) == Option::Some(true)
             || (writer.txn == reader && writer.op >= read_op)
         {
-            return ElleVerdict::IncompatibleRead(reader, key);
+            return ReadStatus::Incompatible;
         }
         seen.try_set(index, true);
         match previous {
@@ -188,7 +187,7 @@ fn read_dependencies(
                 if (prior.txn == reader && writer.txn != reader)
                     || (prior.txn == writer.txn && prior.op >= writer.op)
                 {
-                    return ElleVerdict::IncompatibleRead(reader, key);
+                    return ReadStatus::Incompatible;
                 }
                 add(inout edges, prior.txn, writer.txn, WRITE_WRITE);
             },
@@ -203,12 +202,12 @@ fn read_dependencies(
             if writer.txn != reader {
                 add(inout edges, reader, writer.txn, READ_WRITE);
             } else if writer.op < read_op {
-                return ElleVerdict::IncompatibleRead(reader, key);
+                return ReadStatus::Incompatible;
             }
         }
         index = index +% 1;
     }
-    ElleVerdict::Valid
+    ReadStatus::Valid
 }
 
 fn detect_cycle(in txns: Slice[Transaction], in edges: Slice[Edge]) -> ElleVerdict {
@@ -256,6 +255,41 @@ fn detect_cycle(in txns: Slice[Transaction], in edges: Slice[Edge]) -> ElleVerdi
 }
 
 test {
+    // @case unseen(11, true)
+    // @case repeated(9, false)
+    fn test_elle_rejects_invalid_suffix(value: u64, phantom: bool) -> bool {
+        let mut txns = ChunkSeq::new[Transaction]();
+        txns.push(Transaction {
+            id: 10,
+            process: 0,
+            invoke_ns: 0,
+            commit_ns: 1,
+            first_op: 0,
+            op_count: 2,
+        });
+        txns.push(Transaction {
+            id: 20,
+            process: 1,
+            invoke_ns: 2,
+            commit_ns: 3,
+            first_op: 2,
+            op_count: 1,
+        });
+        let mut ops = ChunkSeq::new[MicroOp]();
+        ops.push(MicroOp::Append(2, 7));
+        ops.push(MicroOp::Append(2, 9));
+        ops.push(MicroOp::Read(2, 0, 3));
+        let mut observed = ChunkSeq::new[u64]();
+        observed.push(7);
+        observed.push(9);
+        observed.push(value);
+        match check(in txns.as_slice(), in ops.as_slice(), in observed.as_slice()) {
+            ElleVerdict::UncommittedOrPhantomRead(2, 11) => phantom,
+            ElleVerdict::IncompatibleRead(20, 2) => !phantom,
+            _ => false,
+        }
+    }
+
     fn test_elle_detects_concurrent_write_skew() -> bool {
         let mut txns = ChunkSeq::new[Transaction]();
         txns.push(Transaction {

@@ -1,0 +1,60 @@
+"""Check verified Linux sequence reuse and surviving aliases."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "check", "command", "root_path", "scratch_dir", "wasmtime_memory_args")
+load("./lib/stage2-cli.axl", "stage2_wasmtime")
+
+_SOURCES = "tests/fixtures/verified_streams"
+_EXPECTED = 42
+_HOST = "x86_64-unknown-linux-gnu"
+_EMULATORS = {
+    "aarch64-unknown-linux-gnu": "QEMU_AARCH64",
+    "riscv64gc-unknown-linux-gnu": "QEMU_RISCV64",
+}
+
+def _verify(ctx, work, cli, component, target, emulator, name, optimize):
+    source = name + ".ves"
+    ctx.std.fs.copy(ctx.std.env.current_dir() + "/" + _SOURCES + "/" + source, work + "/" + source)
+    output = name + "-" + target + ("" if optimize else "-no-opt")
+    args = ["build", "--target", target, "--codegen", "verified"]
+    if not optimize:
+        args.append("--no-opt")
+    args.extend([source, "-o", output])
+    if component:
+        check(ctx, component.runtime, ["run"] + wasmtime_memory_args(ctx) + ["--allow-precompiled", "--dir", work + "::.", component.path] + args, work)
+    else:
+        check(ctx, cli, args, work)
+    binary = work + "/" + output
+    check(ctx, "chmod", ["+x", binary], work)
+    run = command(ctx, emulator, [binary], work) if emulator else command(ctx, binary, [], work)
+    status = run.status()
+    if status.code != _EXPECTED:
+        fail("%s returned %s, expected %s" % (output, status.code, _EXPECTED))
+    ctx.std.io.stdout.write(output + ": passed\n")
+
+def _run(ctx):
+    args = ctx.args.tool_args
+    if len(args) > 2:
+        fail("Optionally pass a Linux CLI and a rebuilt CLI component")
+    root = ctx.std.env.current_dir()
+    cli = root_path(root, args[0]) if args else executable(ctx, root, VESPER)
+    component = struct(runtime = stage2_wasmtime(ctx, root), path = root_path(root, args[1])) if len(args) == 2 else None
+    targets = [(_HOST, None)]
+    for target, env in _EMULATORS.items():
+        emulator = ctx.std.env.var(env)
+        if emulator:
+            targets.append((target, emulator))
+    for target, emulator in targets:
+        for name in ["empty_roots", "loop_aliases", "reassign"]:
+            for optimize in [True, False]:
+                work = scratch_dir(ctx, "verified-sequences-")
+                _verify(ctx, work, cli, component, target, emulator, name, optimize)
+    return 0
+
+test_verified_lifetimes = task(
+    kind = "test-verified-lifetimes",
+    group = ["ci"],
+    summary = "Check dead sequence reuse and live aliases on verified Linux targets",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Linux CLI and optional CLI component")},
+)

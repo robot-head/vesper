@@ -57,7 +57,8 @@ accepts one complete source string and up to 32 distinct entry names.
 Call `compile_checked` with the host's wire records to verify field order,
 offsets, sizes, scalar types, vector lengths and record size on every
 target. The check also runs on cache hits. See the [two-entry
-example](tests/compile.rs). The adapter returns source for native Windows
+example](tests/host/compile.rs) and the [Vesper checks](../../tests/integration/ignis-shader/src/compile.ves).
+The adapter returns source for native Windows
 and Apple toolchains. DXIL, PSDB, AIR and Metal archives require platform
 build steps. The Vesper frontend does not expand a GPU attribute here.
 

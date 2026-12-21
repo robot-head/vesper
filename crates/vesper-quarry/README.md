@@ -301,12 +301,13 @@ lifetime, so a second open of the same directory fails with
 `packages/vesper-quarry-device` (`@vesper/quarry-device`) is `FsDevice` in
 Vesper, with `DirectMode` `Off`, `Prefer` and `Require` (block-aligned
 data-file reads and writes through an `O_DIRECT` handle and page aligned
-scratch memory); `tests/vesper_device.rs` runs generated scripts of reads,
-writes, truncations, syncs, reopenings (including `O_DIRECT` ones) and locked
-second opens on both and requires equal results, lengths and file bytes. Its
-`SimDevice` twin is checked by `tests/vesper_sim_device.rs` on generated
-scripts with crash points, every `CrashChoice`, torn log tails, bit rot and the
-file limit. `SimDevice` is a
+scratch memory).
+
+`aspect ci test-quarry` runs the Vesper suite under `tests/integration/quarry`
+against both engines. Its device tests compare results, lengths and file bytes
+after reads, writes, truncations, syncs, reopenings (including `O_DIRECT` ones)
+and locked second opens. They exercise `SimDevice` with crash points, every
+`CrashChoice`, torn log tails, bit rot and the file limit. `SimDevice` is a
 deterministic crash/fsync model: writes are visible at once and durable only
 after `sync` of that file. `crash(choice)` returns the medium after a power
 loss: `LoseUnsynced`, `KeepUnsynced`, or `Subset { seed }` (a seeded subset of
@@ -339,8 +340,9 @@ steal/no-force buffer pool, redo, undo with compensation records, full-page
 images and sharp checkpoints) is `Db` in `packages/vesper-quarry-durable`
 (`@vesper/quarry-durable`), over `@vesper/quarry-wal`, `@vesper/quarry-pool`
 and the `Device` struct. Its transactions, page locks and rollback slack are
-columns of words, and a failed open hands the device back. `tests/vesper_durable.rs`
-runs generated scripts of transactions, evictions, limit failures, crashes at
+columns of words, and a failed open hands the device back. The test in
+`tests/integration/quarry/src/durable.ves` generates transactions, evictions,
+limit failures, crashes at
 counted device operations, kept, lost and torn unsynced writes, corrupted files
 and reopens on both over a `SimDevice`, and requires equal results, recovery
 reports, store statistics, device counters and final file fingerprints.
@@ -367,7 +369,7 @@ images), `Compensation` (redo-only, with `undo_next`), `Commit`, `End`.
 `packages/vesper-quarry-wal` (`@vesper/quarry-wal`) is the log in Vesper over
 `@vesper/quarry-device`: the records and their codec, `scan`, and `Wal` with
 `reserve`, `release`, `append`, `flush`, `flush_to` and `truncate`, plus the
-`DbError` type of the store. `tests/vesper_wal.rs` runs generated scripts of
+`DbError` type of the store. `tests/integration/quarry/src/wal.ves` generates
 appends of every record kind, flushes, truncations, reservations, scans and
 resumes, edits of the log file (torn tails, damaged frames and headers) and
 headers with exhausted generation or LSN counters on both and requires equal
@@ -378,8 +380,8 @@ results, counters, scans and file bytes.
 `set_page_lsn`) and the buffer pool (`BufferPool` with `install`, `evict`,
 shared and exclusive pins, and `insert`/`update` through an exclusive pin).
 The owner id is passed in by the caller and the view functions return copies
-of the page. `tests/vesper_pool.rs` runs generated scripts of page edits, pins
-and releases over two pools, with every pin-limit, full-page, checksum and
+of the page. `tests/integration/quarry/src/pool.ves` generates page edits,
+pins and releases over two pools, with every pin-limit, full-page, checksum and
 residency failure reachable, and requires equal results, page headers, CRCs
 and pool counters.
 
@@ -437,9 +439,17 @@ last page and the last page of the file, no B+Tree, no secondary index, no
 fuzzy checkpoint, no group commit, no `O_DIRECT`/io_uring, and no hardware
 CRC32C (a table-driven software CRC is used).
 
+### Host observations
+
+Cargo and Bazel run the API drivers in `tests/host`. Each named case sends
+length-prefixed observations to the native Vesper checks in
+`tests/integration/quarry-host` at the workspace root. Set
+`VESPER_PORT_COMPILER` to a Vesper CLI for Cargo, or set
+`VESPER_QUARRY_HOST` to the prebuilt test executable.
+
 ### Crash-point testing
 
-`tests/durable.rs` runs a seeded workload (two interleaved transactions,
+`tests/host/durable.rs` runs a seeded workload (two interleaved transactions,
 inserts, updates, deletes of 1–3 KiB records, commits, aborts and checkpoints
 over a three-frame pool) and then, for **every** device operation index of the
 run, reruns it crashing there and recovers under four crash choices. The
@@ -495,12 +505,12 @@ F64 in row order), `Min`, `Max` (first wins among equals), with
 `vector::aggregate_rows` as the row-at-a-time reference. SQL has no aggregate
 syntax, so aggregates are host calls over a query's output columns.
 
-`tests/vector.rs` compares 39 predicates × 5 projections, unoptimized and
+`tests/host/vector.rs` compares 39 predicates × 5 projections, unoptimized and
 optimized, under five engine/batch configurations (including batch size 1 and
 7), against the row executor; and 16 aggregates for every predicate against
 `aggregate_rows`.
 
-`tests/vector_join.rs` compares 7 ON clauses × 6 WHERE clauses × 4 join kinds
+`tests/host/vector_join.rs` compares 7 ON clauses × 6 WHERE clauses × 4 join kinds
 over three seeded datasets, unoptimized and optimized, under four engine/batch
 configurations (batch 1, 7, 64 and the default), for both `execute_vectorized`
 and `execute_tiled` (8,064 comparisons), plus three-way, self and outer-chain
@@ -532,7 +542,7 @@ pages, on the same `Device` crash model as `durable::Db`, with its own WAL.
   record-level locks on `(table, rowid)`; a lock held by another transaction,
   or a committed version newer than the snapshot, is `Conflict` (first
   committer wins). This is snapshot isolation: write skew is allowed, and
-  `tests/store.rs` checks that dirty writes, dirty reads, non-repeatable
+  `tests/host/store.rs` checks that dirty writes, dirty reads, non-repeatable
   reads, lost updates, phantoms and read skew do not occur while write skew
   does. A version is collected once no
   open snapshot can see it.
@@ -556,7 +566,7 @@ pages, on the same `Device` crash model as `durable::Db`, with its own WAL.
 * **SQL.** `dataset(&txn)` materializes a snapshot as a `DataSet`;
   `query`/`query_vectorized` run a `PreparedQuery` over it.
 
-`tests/store_crash.rs` runs seeded workloads (inserts, updates, deletes,
+`tests/host/store_crash.rs` runs seeded workloads (inserts, updates, deletes,
 aborts, deferred commits, checkpoints, vacuum) and, for every device operation
 of the run, crashes there under several crash choices and also tears the WAL
 at every frame boundary of the last write; each recovery must equal the state
@@ -567,8 +577,8 @@ the log flush before page write-back, or redoing an incomplete trailing group,
 each makes the test fail. Crashes during recovery and during store creation
 are enumerated too.
 
-`lean/QuarryWal.lean` (checked by `tests/lean_model.rs` when `VESPER_LEAN` is
-set) proves, about small models only: redo by page LSN from any WAL-consistent
+The [Lean model suite](../../tests/cli/lean-models) checks `lean/QuarryWal.lean`
+and runs Lean when `VESPER_LEAN` is set. In the model, redo by page LSN from any WAL-consistent
 disk yields the full history and is idempotent; recovery ignores a torn
 trailing group; undo of losers under strict record locks restores the winners'
 state, and is the identity under no-steal; and the §35.4 pin conservation for
@@ -585,8 +595,9 @@ freed), secondary indexes, serializable isolation, rows over 4,096 bytes.
 the SQL planner and online DDL. Access-path selection is implemented in
 Vesper (`PreparedQuery::access_plan`); online DDL is not implemented. The
 conformance cases live in `tests/fixtures/planner/` and are checked by
-`tests/planner_spec.rs`, which can also run an external implementation given
-by `QUARRY_PORT_CMD` against `golden.txt`.
+`tests/integration/quarry-host/src/planner.ves` at the workspace root.
+Set `QUARRY_PORT_CMD` to an executable path to compare its output with
+`golden.txt`. The executable receives the path to `cases.txt` as its sole argument.
 
 `FsDevice::open_with(dir, DirectMode::Prefer)` opens the data file a second
 time with `O_DIRECT` (Linux x86_64, x86, riscv64, aarch64, arm) and uses it

@@ -1,0 +1,84 @@
+// A borrowed input and a callback cross two inline calls. The result
+// owns every cell and is moved through both graphs into the caller.
+linear effect Alloc {}
+
+affine struct Inputs {
+    values: ChunkSeq[u64],
+}
+
+affine struct Cell {
+    payload: Box[u64],
+}
+
+const BATCH: u64 = 21;
+
+fn inputs(first: u64) -> Inputs eff [Alloc] {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(first);
+    Inputs { values }
+}
+
+// The nested frame owns data even though the caller already bound it.
+// Its buffer moves out on one branch and must be released on the other.
+fn choose(sink data: Inputs, fallback: fn(u64) -> Inputs eff [Alloc]) -> Inputs eff [Alloc] {
+    let first = data.values.try_get(0).unwrap_or(0);
+    if first == 0 { fallback(first) } else { data }
+}
+
+fn cell(in data: Inputs, i: u64) -> Option[Cell] eff [Alloc] {
+    let x = data.values.try_get(0).unwrap_or(0);
+    Option::Some(Cell { payload: Box::new(x +% i) })
+}
+
+fn fill[A, T: mod affine](
+    in data: A,
+    sink slots: ChunkSeq[Option[T]],
+    width: u64,
+    callback: fn @copy(in A, u64) -> Option[T] eff [Alloc],
+) -> ChunkSeq[Option[T]] eff [Alloc] {
+    let mut output = slots;
+    for i in 0..width {
+        let value = handle Alloc in {
+            callback(in data, i)
+        } with {
+            return result => result,
+        };
+        output.push(sink value);
+    }
+    output
+}
+
+fn collect[A, T: mod affine](
+    in data: A,
+    width: u64,
+    callback: fn @copy(in A, u64) -> Option[T] eff [Alloc],
+) -> (ChunkSeq[Option[T]], u64) eff [Alloc] {
+    let slots = ChunkSeq::with_capacity[Option[T]](width);
+    let output = fill(in data, sink slots, width, callback);
+    (output, width)
+}
+
+pub fn main() -> u64 eff [Alloc] {
+    let batch = BATCH;
+    let chosen = choose(inputs(0), |first| eff [Alloc] inputs(batch +% first));
+    let input = choose(sink chosen, |first| eff [Alloc] inputs(first +% 1));
+    let (rows, width) = collect[Inputs, Cell](in input, BATCH, cell);
+    let mut cells = rows;
+    if cells.len() != width {
+        return 0;
+    }
+    match cells.pop() {
+        Option::Some(Option::Some(item)) => {
+            let Box(value) = item.payload;
+            value +% input.values.len()
+        },
+        _ => 0,
+    }
+}
+
+test {
+    @test
+    fn releases_callback_results() -> bool eff [Alloc] {
+        main() == 42
+    }
+}

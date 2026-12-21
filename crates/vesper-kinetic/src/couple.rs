@@ -31,7 +31,7 @@
 //!   substep's motion).
 //!
 //! Every impulse therefore acts equally and oppositely on a particle and a
-//! body, so linear momentum is conserved (checked in `tests/couple.rs`). The
+//! body, so linear momentum is conserved (checked in `tests/host/couple.rs`). The
 //! order is fixed and the arithmetic is fixed-order binary32 (solver) and
 //! binary64 (queries) as in the two worlds, so the result is bit-identical
 //! for any thread count of either world.

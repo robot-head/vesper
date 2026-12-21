@@ -1,0 +1,249 @@
+// Tree shape, snapshot visibility, group commit and store-level errors.
+use @vesper-test/host::trace::{Reader, number, same, text};
+
+const TREE: Str = "btree_splits_reuses_freed_pages_and_survives_reopen";
+const SNAPSHOT: Str = "snapshot_isolation_anomalies";
+const RETENTION: Str = "old_versions_stay_until_no_snapshot_needs_them";
+const DEFERRED: Str = "deferred_commits_share_one_sync_and_become_visible_when_durable";
+const GROUP: Str = "shared_store_groups_concurrent_commits";
+const FUZZY: Str = "fuzzy_checkpoint_runs_while_transactions_commit";
+const SQL: Str = "sql_queries_and_vectorized_joins_run_over_durable_tables";
+const ERRORS: Str = "typed_errors_and_no_leaked_pins";
+const LIMITS: Str = "dropped_transactions_are_counted_and_limits_hold";
+const FILES: Str = "file_device_store_round_trips";
+const VACUUM: Str = "vacuum_crashes_never_resurrect_deleted_rows";
+const CLOSING: Str = "close_keeps_deferred_commits_during_a_running_checkpoint";
+const YES: Str = "true";
+const NO: Str = "false";
+const CONFLICT: Str = "Some(Conflict)";
+const ABSENT: Str = "None";
+const DATA: Str = "Some(Data)";
+const MISSING: Str = "Some(NotFound)";
+const LIMIT: Str = "Some(Limit)";
+const STATE: Str = "Some(State)";
+const CORRUPT: Str = "Some(Corrupt)";
+const X: Str = "Some([U64(100), Text(\"x\"), Null])";
+const X_A: Str = "Some([U64(1), Text(\"x-a\"), Null])";
+const V1: Str = "Some([U64(1), Text(\"v1\"), Null])";
+const BATCH: u64 = 10;
+const WRITES: u64 = 200;
+const INSERTS: u64 = 200;
+const REMAINING: u64 = 150;
+const ORDERS: u64 = 120;
+const PRICE_STEP: u64 = 37;
+const PRICE_MODULUS: u64 = 1000;
+const MINIMUM: u64 = 500;
+const CHOICES: u64 = 3;
+const MIN_RECOVERIES: u64 = 30;
+
+fn btree(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != INSERTS || number(inout r, in data) < 4 {
+        return false;
+    }
+    for _ in 0..INSERTS {
+        if !same(inout r, in data) {
+            return false;
+        }
+    }
+    // Vacuum reclaims 90 rows and their tombstones, plus 60 old versions.
+    if !text(inout r, in data, in ABSENT)
+        || number(inout r, in data) != 240
+        || number(inout r, in data) == 0
+        || number(inout r, in data) != 110
+        || number(inout r, in data) == 0
+    {
+        return false;
+    }
+    let remaining = number(inout r, in data);
+    if remaining >= number(inout r, in data) {
+        return false;
+    }
+    let pages = number(inout r, in data);
+    pages == number(inout r, in data)
+        && number(inout r, in data) == 0
+        && number(inout r, in data) == REMAINING
+        && number(inout r, in data) == REMAINING
+        && number(inout r, in data) == 0
+        && number(inout r, in data) == 0
+}
+
+fn anomalies(inout r: Reader, in data: Slice[u8]) -> bool {
+    text(inout r, in data, in CONFLICT)
+        && text(inout r, in data, in X)
+        && text(inout r, in data, in X)
+        && text(inout r, in data, in CONFLICT)
+        && text(inout r, in data, in X_A)
+        && same(inout r, in data)
+        && text(inout r, in data, in YES)
+        && same(inout r, in data)
+        && text(inout r, in data, in X_A)
+        && text(inout r, in data, in "Some([U64(100), Text(\"y\"), Null])")
+        && same(inout r, in data)
+        && text(inout r, in data, in "Some([U64(0), Text(\"p\"), Null])")
+        && text(inout r, in data, in "Some([U64(0), Text(\"q\"), Null])")
+        && text(inout r, in data, in ABSENT)
+        && text(inout r, in data, in MISSING)
+        && text(inout r, in data, in YES)
+        && number(inout r, in data) == 0
+        && number(inout r, in data) == 0
+}
+
+fn deferred(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..BATCH {
+        if !text(inout r, in data, in NO) {
+            return false;
+        }
+    }
+    let flushes = number(inout r, in data);
+    if number(inout r, in data) != flushes
+        || number(inout r, in data) != BATCH
+        || !text(inout r, in data, in YES)
+        || number(inout r, in data) != flushes +% 1
+    {
+        return false;
+    }
+    let durable = number(inout r, in data);
+    for _ in 0..BATCH {
+        if number(inout r, in data) > durable {
+            return false;
+        }
+    }
+    number(inout r, in data) == BATCH
+}
+
+fn query(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !same(inout r, in data) || !same(inout r, in data) {
+        return false;
+    }
+    let mut count = 0u64;
+    for order in 0..ORDERS {
+        if (order *% PRICE_STEP) % PRICE_MODULUS >= MINIMUM {
+            count = count +% 1;
+        }
+    }
+    if number(inout r, in data) != count {
+        return false;
+    }
+    let mut unmatched = false;
+    for _ in 0..count {
+        unmatched = text(inout r, in data, in "Null") || unmatched;
+    }
+    unmatched && number(inout r, in data) > 0 && text(inout r, in data, in "Some(Sql(Unknown))")
+}
+
+fn vacuum(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != 6
+        || number(inout r, in data) < 3
+        || number(inout r, in data) < 12
+    {
+        return false;
+    }
+    let opened = number(inout r, in data);
+    let total = number(inout r, in data);
+    if opened >= total || total -% opened > data.len() {
+        return false;
+    }
+    for _ in opened..total {
+        if !text(inout r, in data, in YES) {
+            return false;
+        }
+        for _ in 0..CHOICES {
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+    }
+    let recovered = number(inout r, in data);
+    recovered >= MIN_RECOVERIES && recovered == (total -% opened) *% CHOICES
+}
+
+pub fn store(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == SQL {
+        return query(inout r, in data);
+    }
+    if name == FILES {
+        return number(inout r, in data) >= 2 && number(inout r, in data) == 50;
+    }
+    if name != TREE
+        && name != SNAPSHOT
+        && name != RETENTION
+        && name != DEFERRED
+        && name != GROUP
+        && name != FUZZY
+        && name != ERRORS
+        && name != LIMITS
+        && name != VACUUM
+        && name != CLOSING
+    {
+        return false;
+    }
+    if !text(inout r, in data, in YES) {
+        return false;
+    }
+    if name == TREE {
+        return btree(inout r, in data);
+    }
+    if name == SNAPSHOT {
+        return anomalies(inout r, in data);
+    }
+    if name == DEFERRED {
+        return deferred(inout r, in data);
+    }
+    if name == VACUUM {
+        return vacuum(inout r, in data);
+    }
+    if name == RETENTION {
+        return text(inout r, in data, in V1)
+            && number(inout r, in data) == 3
+            && number(inout r, in data) == 1
+            && text(inout r, in data, in V1)
+            && number(inout r, in data) == 1
+            && number(inout r, in data) == 1;
+    }
+    if name == GROUP {
+        for _ in 0..WRITES {
+            if !text(inout r, in data, in YES) {
+                return false;
+            }
+        }
+        return number(inout r, in data) == WRITES
+            && number(inout r, in data) < WRITES
+            && number(inout r, in data) == WRITES;
+    }
+    if name == FUZZY {
+        if !text(inout r, in data, in YES) {
+            return false;
+        }
+        let steps = number(inout r, in data);
+        return steps > 1
+            && number(inout r, in data) == 1
+            && text(inout r, in data, in NO)
+            && number(inout r, in data) == 30 +% steps
+            && number(inout r, in data) > 1;
+    }
+    if name == ERRORS {
+        return text(inout r, in data, in DATA)
+            && text(inout r, in data, in DATA)
+            && text(inout r, in data, in MISSING)
+            && text(inout r, in data, in LIMIT)
+            && text(inout r, in data, in STATE)
+            && text(inout r, in data, in "Some(WrongStore)")
+            && number(inout r, in data) == 0
+            && text(inout r, in data, in CORRUPT)
+            && number(inout r, in data) == 0
+            && text(inout r, in data, in YES)
+            && text(inout r, in data, in STATE)
+            && text(inout r, in data, in CORRUPT);
+    }
+    if name == LIMITS {
+        return text(inout r, in data, in LIMIT)
+            && text(inout r, in data, in LIMIT)
+            && number(inout r, in data) == 1
+            && number(inout r, in data) > 0
+            && text(inout r, in data, in LIMIT);
+    }
+    name == CLOSING
+        && text(inout r, in data, in NO)
+        && text(inout r, in data, in "Some([U64(1), Text(\"late\"), Null])")
+        && number(inout r, in data) == 40
+}

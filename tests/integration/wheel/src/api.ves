@@ -1,0 +1,139 @@
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+
+const STALE: Str = "stale";
+const FOREIGN: Str = "foreign";
+const CAPACITY: Str = "capacity";
+const CLOCK: Str = "clock";
+const CONFIG: Str = "config";
+const FAR: Str = "far";
+const DROP: Str = "drop";
+const WHEEL_ALLOC: Str = "wheel-alloc";
+const LAYERS_ALLOC: Str = "layers-alloc";
+const MEMORY: Str = "memory";
+const FAR_DEADLINE: u64 = 1 << 60;
+const MEASURED_CAPACITY: u64 = 1024;
+const REUSED_SLOTS: u64 = 64;
+const ROUNDS: u64 = 2000;
+const LEAK_NOTICE: Str = "dropped with 2 pending entries";
+pub const STALE_ERROR: Str = "Err(Stale)";
+
+fn leak_report(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let before = word(in data, inout at)?;
+    if word(in data, inout at)? != before
+        || word(in data, inout at)? != 1
+        || word(in data, inout at)? != 1
+        || !exact(in data, inout at, in "x")?
+        || word(in data, inout at)? != before +% 2
+    {
+        return Option::None;
+    }
+    let debug = word(in data, inout at)?;
+    let unwound = word(in data, inout at)?;
+    if debug != unwound {
+        return Option::None;
+    }
+    if debug == 0 {
+        return Option::Some(true);
+    }
+    let (start, end) = block(in data, inout at)?;
+    Option::Some(debug == 1 && find(in data[start..end], in LEAK_NOTICE.as_bytes()).is_some())
+}
+
+fn no_growth(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let baseline = word(in data, inout at)?;
+    Option::Some(word(in data, inout at)? == baseline)
+}
+
+fn memory(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    // A panicking drain must empty the slab and all slots must remain usable.
+    if word(in data, inout at)? != 1 || word(in data, inout at)? != 1 {
+        return Option::None;
+    }
+    for i in 0..REUSED_SLOTS {
+        if !exact(in data, inout at, in "again")? {
+            return Option::None;
+        }
+    }
+    if word(in data, inout at)? != REUSED_SLOTS {
+        return Option::None;
+    }
+    // The first cycle warms up, the next ROUNDS are inside the measured window.
+    for i in 0..(ROUNDS +% 1) {
+        if word(in data, inout at)? == 0 {
+            return Option::None;
+        }
+    }
+    no_growth(in data, inout at)
+}
+
+pub fn api(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == STALE {
+        return Option::Some(
+            exact(in data, inout at, in "a")?
+                && exact(in data, inout at, in "c")?
+                && exact(in data, inout at, in "b")?
+                && exact(in data, inout at, in STALE_ERROR)?
+                && exact(in data, inout at, in STALE_ERROR)?
+                && exact(in data, inout at, in STALE_ERROR)?
+                && word(in data, inout at)? == 1
+        );
+    }
+    if name == FOREIGN {
+        return Option::Some(
+            exact(in data, inout at, in "Err(Foreign)")?
+                && exact(in data, inout at, in "two")?
+                && word(in data, inout at)? == 1
+        );
+    }
+    if name == CAPACITY {
+        return Option::Some(
+            exact(in data, inout at, in "Full")?
+                && exact(in data, inout at, in "refused")?
+                && exact(in data, inout at, in "DeadlineOutOfRange")?
+        );
+    }
+    if name == CLOCK {
+        return Option::Some(
+            exact(in data, inout at, in "Err(Backwards { now_ns: 100, requested_ns: 99 })")?
+                && exact(in data, inout at, in "Err(OutOfRange)")?
+                && word(in data, inout at)? == 1
+                && exact(in data, inout at, in "Ok(15)")?
+                && word(in data, inout at)? == 1
+        );
+    }
+    if name == CONFIG {
+        return Option::Some(
+            exact(in data, inout at, in "ZeroTick")?
+                && exact(in data, inout at, in "SlotBits(7)")?
+                && exact(in data, inout at, in "Levels(11)")?
+                && exact(in data, inout at, in "Capacity(0)")?
+                && exact(in data, inout at, in "StartOutOfRange")?
+        );
+    }
+    if name == FAR {
+        return Option::Some(
+            word(in data, inout at)? == 0
+                && word(in data, inout at)? == FAR_DEADLINE
+                && word(in data, inout at)? == FAR_DEADLINE
+        );
+    }
+    if name == DROP {
+        return leak_report(in data, inout at);
+    }
+    if name == MEMORY {
+        return memory(in data, inout at);
+    }
+    if name == WHEEL_ALLOC {
+        let probe = word(in data, inout at)?;
+        return Option::Some(
+            word(in data, inout at)? > probe
+                && no_growth(in data, inout at)?
+                && word(in data, inout at)? == MEASURED_CAPACITY
+        );
+    }
+    if name == LAYERS_ALLOC {
+        return no_growth(in data, inout at);
+    }
+    Option::None
+}

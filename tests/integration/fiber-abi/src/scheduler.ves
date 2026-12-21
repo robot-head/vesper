@@ -1,0 +1,246 @@
+// Compare the Pulse scheduler's completed packets with independently
+// computed prototype results. Every worker command runs in one process,
+// so the same owner, driver and escrow ring survive all retries.
+use @vesper-std/env::{os, os_linux, os_macos};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/observations::{exact, observe, report};
+use self::ownership::{CLOCK_START, READ_BYTES, pulse_result};
+use self::support::{OBSERVER, number, sample};
+
+const READ: Str = " 111 0 [10, 20, 30, 40, 50, 60, 70, 80]\n";
+const PAYLOAD: Str = " 111 0 [2, 7, 1, 8, 2, 8, 1, 8]\n";
+const EOF: Str = " 111 0 [0, 0, 0, 0, 0, 0, 0, 0]\n";
+const LINUX_CANCELLED: u64 = 125;
+const DARWIN_CANCELLED: u64 = 89;
+const WINDOWS_CANCELLED: u64 = 995;
+const FIBERS: u64 = 32;
+
+fn done(inout log: String, arg: u64, clock: u64, sum: u64, in tail: Str) {
+    log.push_str(in "done 0 ");
+    number(inout log, pulse_result(arg, clock, sum));
+    log.push_str(in tail);
+}
+
+fn interleaved() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+    let mut sum: u64 = 0;
+    for b in bytes {
+        sum = sum +% widen_u64(b);
+    }
+    let mut log = String::new();
+    // The first three ticks submit no I/O. Every driver-owned
+    // continuation then moves before completing its read.
+    log.push_str(in "before 0 0\n");
+    for i in 0..3 {
+        done(inout log, i +% 1, CLOCK_START +% i, sum, in READ);
+    }
+    log.push_str(in "after 3 3\n");
+    exact(
+        in OBSERVER,
+        in "schedule fixture pulse move 3 0 1 2 3",
+        in bytes[0..READ_BYTES],
+        in log.as_str(),
+    )
+}
+
+fn fixture(in request: Str, in expected: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1];
+    exact(in OBSERVER, in request, in bytes[0..READ_BYTES], in expected)
+}
+
+fn cancellation_code() -> u64 {
+    if os() == os_linux() {
+        return LINUX_CANCELLED;
+    }
+    if os() == os_macos() {
+        return DARWIN_CANCELLED;
+    }
+    WINDOWS_CANCELLED
+}
+
+fn cancel_twice() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in "before 1 1\n");
+    for _ in 0..2 {
+        log.push_str(in "done 2 1 1 ca9ce1 [0, 0, 0, 0, 0, 0, 0, 0]\n");
+    }
+    log.push_str(in "native fiber 1 failed with code ");
+    number(inout log, cancellation_code());
+    log.push_str(in "\nafter 1 3\n");
+    fixture(in "schedule fixture pulse read 4 2 0 1 2", in log.as_str())
+}
+
+fn driver(inout log: String, in name: Str, clock: u64) {
+    log.push_str(in "driver ");
+    log.push_str(in name);
+    log.push_str(in "\n");
+    done(inout log, 4, clock, 2 + 7 + 1 + 8 + 2 + 8 + 1 + 8, in PAYLOAD);
+    done(inout log, 4, clock +% 1, 0, in EOF);
+}
+
+fn same(in actual: ChunkSeq[u8], in text: Str) -> bool {
+    actual.as_slice().eq(in text.as_bytes())
+}
+
+fn kernel() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes: [u8; 8] = [2, 7, 1, 8, 2, 8, 1, 8];
+    let actual = match observe(in OBSERVER, in "schedule kernel 8 4", in bytes[0..READ_BYTES]) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    let mut log = String::new();
+    if os() == os_linux() {
+        driver(inout log, in "io_uring", CLOCK_START);
+        driver(inout log, in "epoll", CLOCK_START +% 2);
+        // A sandbox may deny a driver. Require success of every one
+        // that starts, including an automatic selection and at least
+        // one real file/EOF round trip.
+        let mut epoll = String::new();
+        epoll.push_str(in "unavailable io_uring\n");
+        driver(inout epoll, in "epoll", CLOCK_START);
+        let mut ring = String::new();
+        ring.push_str(in "unavailable epoll\n");
+        driver(inout ring, in "io_uring", CLOCK_START);
+        if same(in actual, in epoll.as_str()) || same(in actual, in ring.as_str()) {
+            handle Fail[IoError] in {
+                write_stderr(in actual.as_slice());
+            } with {
+                return _ => (),
+                raise(_, _) => (),
+            }
+            return true;
+        }
+    } else if os() == os_macos() {
+        driver(inout log, in "kqueue", CLOCK_START);
+    } else {
+        driver(inout log, in "iocp", CLOCK_START);
+    }
+    same(in actual, in log.as_str())
+}
+
+fn barrier(in request: Str, in tail: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    // Oversized preparation must leave the owner intact. A valid
+    // batch consumes ownership and accepts the last ticket just once.
+    log.push_str(
+        in "batch false true none\nbatch true false 3\nsingle false\nat false\nat true\nat false\ntick 1 0\n"
+    );
+    // Drain cannot finish before the last missing ticket. Cleanup
+    // itself yields once and always sees the first ticket's result.
+    log.push_str(
+        in "retry 0 1\nat true\nretry 0 1\nat true\ncompensate 0 91\nretry 0 1\ncompensate 1 91\n"
+    );
+    log.push_str(in tail);
+    sample(in request, in log.as_str())
+}
+
+fn edges() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    barrier(
+        in "schedule worker 1 3 0 batch=4 batch=3 one=0 at=3:0 at=2:0 at=2:0 tick=1 drain=12 at=0:91 drain=1 at=1:0 drain=1 drain=1",
+        in "finished 1 0\nrecord Some(0) 0 false\n",
+    )
+        && barrier(
+            in "schedule worker 1 3 5 batch=4 batch=3 one=0 at=3:0 at=2:0 at=2:0 tick=1 drain=12 at=0:91 drain=1 at=1:0 drain=1 drain=1",
+            in "finished 1 1\nrecord Some(0) 1 false\n",
+        )
+        && barrier(
+            in "schedule worker 1 3 0 batch=4 batch=3 one=0 at=3:0 at=2:0 at=2:0 tick=1 cancel drain=12 at=0:91 drain=1 at=1:0 drain=1 drain=1",
+            in "finished 1 0\nrecord Some(0) 2 true\n",
+        )
+}
+
+fn claims() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    for n in 0..3 {
+        log.push_str(in "batch true false ");
+        number(inout log, n);
+        log.push_str(in "\n");
+        for _ in 0..n {
+            log.push_str(in "at true\n");
+        }
+        log.push_str(in "tick 0 0\n");
+    }
+    log.push_str(
+        in "finished 3 0\nrecord Some(0) 0 false\nrecord Some(1) 0 false\nrecord Some(2) 0 false\n"
+    );
+    sample(
+        in "schedule worker 1 2 0 batch=0 until=12 batch=1 at=0:0 until=12 batch=2 at=0:0 at=1:0 until=12 drain=0",
+        in log.as_str(),
+    )
+}
+
+fn shutdown() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in "tick 32 0\nretry 0 32\n");
+    for i in 1..FIBERS {
+        log.push_str(in "reverse ");
+        number(inout log, FIBERS -% 1 -% i);
+        log.push_str(in " true false\n");
+    }
+    for i in 0..FIBERS {
+        if i == FIBERS -% 1 {
+            log.push_str(in "retry 0 1\nsingle true\n");
+        }
+        log.push_str(in "reap ");
+        number(inout log, i);
+        log.push_str(in " ");
+        number(inout log, i);
+        log.push_str(in "\n");
+    }
+    log.push_str(in "finished 32 0\n");
+    for i in 0..FIBERS {
+        log.push_str(in "record Some(");
+        number(inout log, i);
+        log.push_str(in ") 2 true\n");
+    }
+    sample(
+        in "schedule worker 32 1 0 group=32 tick=32 shutdown=64 reverse=1 shutdown=32 one=31 wait=1",
+        in log.as_str(),
+    )
+}
+
+pub fn scheduler_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(in "worker barrier on normal, failure and cancellation exits", edges());
+    ok = report(in "complete batches never run compensation", claims()) && ok;
+    ok = report(in "shutdown retries preserve the ring", shutdown()) && ok;
+    ok = report(in "interleaved yields and read completions", interleaved()) && ok;
+    let io_error = "before 0 0\nnative fiber 1 failed with code 5\nafter 1 1\n";
+    ok = report(
+        in "read error edge",
+        fixture(in "schedule fixture pulse error=5 0 0 1", in io_error),
+    )
+        && ok;
+    ok = report(
+        in "oversized read is an error",
+        fixture(in "schedule fixture pulse bytes=9 0 0 1", in io_error),
+    )
+        && ok;
+    ok = report(
+        in "missing file skips submission",
+        fixture(
+            in "schedule fixture missing read 0 0 1",
+            in "before 0 0\nnative fiber 1 failed with code 9\nafter 0 1\n",
+        ),
+    )
+        && ok;
+    ok = report(
+        in "unsupported operation takes error edge",
+        fixture(
+            in "schedule fixture nested read 0 0 1",
+            in "before 0 0\nnative fiber 1 failed with code 0\nafter 0 0\n",
+        ),
+    )
+        && ok;
+    ok = report(in "cancelling twice resumes parked owners once", cancel_twice()) && ok;
+    ok = report(
+        in "unstarted cancelled owner never runs",
+        fixture(
+            in "schedule fixture missing read 0 1 0",
+            in "before 0 0\ndone 2 0 0 0 [0, 0, 0, 0, 0, 0, 0, 0]\nafter 0 0\n",
+        ),
+    )
+        && ok;
+    report(in "kernel read and EOF on every available driver", kernel()) && ok
+}

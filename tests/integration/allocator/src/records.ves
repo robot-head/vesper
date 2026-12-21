@@ -1,0 +1,216 @@
+use @vesper-std/bytes::{push_u32_le, push_u64_le};
+use @vesper-test/observations::{observe, report};
+use self::keys::next;
+use self::suite::{ALLOCATOR, Suite, check};
+
+const STEPS: u64 = 3000;
+const OPERATIONS: u64 = 10;
+const LAST_PUSH: u64 = 4;
+const POP_ROLL: u64 = 5;
+const SET_ROLL: u64 = 6;
+const TRUNCATE_ROLL: u64 = 7;
+const COLD_ROLL: u64 = 8;
+const SOURCE_VALUES: u64 = 1000000;
+const TRUNCATE_EXTRA: u64 = 3;
+const GET_EXTRA: u64 = 2;
+const PUSH: u64 = 1;
+const POP: u64 = 2;
+const SET: u64 = 3;
+const TRUNCATE: u64 = 4;
+const COLD: u64 = 5;
+const GET: u64 = 6;
+const OFFSET_STEP: u64 = 1000;
+const CRC_FACTOR: u64 = 2654435761;
+const CRC_RANGE: u64 = 7;
+const PRODUCER_MASK: u64 = 85;
+const CODECS: u64 = 4;
+const REPLACEMENT: u64 = 9;
+const MUTATE: Str = "records mutate 40 1 2 1 0";
+const MUTATED_ROWS: u64 = 40;
+const FULL_TILE: u64 = 32;
+const LENGTH_SCALE: u64 = 2;
+
+copy struct Entry {
+    value: u64,
+    codec: u64,
+}
+
+fn code(value: u64) -> u32 {
+    wrapping_u32((value *% CRC_FACTOR) % CRC_RANGE)
+}
+
+fn entry(value: u64) -> Entry {
+    Entry { value, codec: value % CODECS }
+}
+
+fn cold(inout bytes: ChunkSeq[u8], row: Entry) {
+    push_u64_le(inout bytes, row.value ^ PRODUCER_MASK);
+    bytes.push(wrapping_u8(row.codec));
+}
+
+fn record(inout bytes: ChunkSeq[u8], value: Option[Entry]) {
+    match value {
+        Option::None => bytes.push(0),
+        Option::Some(row) => {
+            bytes.push(1);
+            push_u64_le(inout bytes, row.value *% OFFSET_STEP);
+            push_u32_le(inout bytes, code(row.value));
+            push_u32_le(inout bytes, wrapping_u32(row.value));
+            cold(inout bytes, row);
+        },
+    }
+}
+
+fn command(inout packet: ChunkSeq[u8], op: u64, x: u64, y: u64) {
+    push_u64_le(inout packet, op);
+    push_u64_le(inout packet, x);
+    push_u64_le(inout packet, y);
+}
+
+fn choose(state: u64, bound: u64) -> u64 {
+    if bound == 0 {
+        return 0;
+    }
+    state % bound
+}
+
+pub fn tile_count(n: u64, width: u64) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    (n +% width -% 1) / width
+}
+
+fn replay(in request: Str, seed: u64, width: u64) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if width == 0 {
+        return false;
+    }
+    let mut packet = ChunkSeq::new[u8]();
+    let mut expected = ChunkSeq::new[u8]();
+    let mut model = ChunkSeq::new[Entry]();
+    let mut state = seed;
+    for step in 0..STEPS {
+        state = next(state);
+        let roll = state % OPERATIONS;
+        let length = model.len();
+        if roll <= LAST_PUSH {
+            state = next(state);
+            let value = state % SOURCE_VALUES;
+            command(inout packet, PUSH, value, 0);
+            model.push(entry(value));
+        } else if roll == POP_ROLL {
+            command(inout packet, POP, 0, 0);
+            record(inout expected, model.pop());
+        } else if roll == SET_ROLL && length != 0 {
+            state = next(state);
+            let i = choose(state, length);
+            command(inout packet, SET, i, step);
+            if !model.try_set(i, entry(step)) {
+                return false;
+            }
+        } else if roll == TRUNCATE_ROLL {
+            state = next(state);
+            let bound = length +% TRUNCATE_EXTRA;
+            if bound == 0 {
+                return false;
+            }
+            let n = choose(state, bound);
+            command(inout packet, TRUNCATE, n, 0);
+            if n < length {
+                model.truncate(n);
+            }
+        } else if roll == COLD_ROLL && length != 0 {
+            state = next(state);
+            let i = choose(state, length);
+            command(inout packet, COLD, i, REPLACEMENT);
+            let row = match model.try_get(i) {
+                Option::Some(row) => row,
+                Option::None => return false,
+            };
+            let changed = Entry { value: row.value, codec: REPLACEMENT };
+            if !model.try_set(i, changed) {
+                return false;
+            }
+        } else {
+            state = next(state);
+            let bound = length +% GET_EXTRA;
+            if bound == 0 {
+                return false;
+            }
+            let i = choose(state, bound);
+            command(inout packet, GET, i, 0);
+            record(inout expected, model.try_get(i));
+        }
+        push_u64_le(inout expected, model.len());
+        push_u64_le(inout expected, tile_count(model.len(), width));
+    }
+    for row in model {
+        record(inout expected, Option::Some(row));
+    }
+    for row in model {
+        push_u32_le(inout expected, code(row.value));
+    }
+    // Cold slice length and both fields of the rejected one-past-end edit.
+    push_u64_le(inout expected, model.len());
+    push_u64_le(inout expected, model.len());
+    push_u64_le(inout expected, model.len());
+    match observe(in ALLOCATOR, in request, in packet.as_slice()) {
+        Option::Some(bytes) => bytes.as_slice().eq(in expected.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn disjoint() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut expected = ChunkSeq::new[u8]();
+    push_u64_le(inout expected, MUTATED_ROWS -% FULL_TILE);
+    for i in 0..MUTATED_ROWS {
+        expected.push(1);
+        push_u64_le(inout expected, (i *% OFFSET_STEP) +% 1);
+        push_u32_le(inout expected, if i >= FULL_TILE { 0 } else { code(i) });
+        push_u32_le(inout expected, wrapping_u32(i *% LENGTH_SCALE));
+        cold(inout expected, entry(i));
+        cold(inout expected, entry(i));
+    }
+    match observe(in ALLOCATOR, in MUTATE, in "".as_bytes()) {
+        Option::Some(bytes) => bytes.as_slice().eq(in expected.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn run(inout suite: Suite, in request: Str, seed: u64, width: u64)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !report(in request, replay(in request, seed, width)) {
+        suite.failed = suite.failed +% 1;
+    }
+}
+
+pub fn records(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        inout suite,
+        in "records layout 50",
+        in "4\n[0, 0, 0] 128 16\n[0, 0, 0] 128 16\n[0, 0, 0] 128 16\n[0, 0, 0] 128 2\n",
+    );
+    check(
+        inout suite,
+        in "records scan 21 2",
+        in "[0, 5, 3, 1, 6, 4, 2, 0, 5, 3, 1, 6, 4, 2, 0, 5, 3, 1, 6, 4, 2]\n[8, 8, 5]\n[16000, 17000, 18000, 19000, 20000] true\n",
+    );
+    check(
+        inout suite,
+        in "records hot 20",
+        in "true Some(AllHot(19, 38, 3, 4, -19, -5)) -100 Some((0, 0, 3, 4, 0, -5))\ntrue 0\n",
+    );
+    check(
+        inout suite,
+        in "records limit 3 9",
+        in "Entry { base_offset: 9000, batch_crc: 3, byte_len: 9, producer_id: 92, codec: 1 } LengthLimit { limit: 3 }\nErr(SizeOverflow) true []\n",
+    );
+    if !report(in MUTATE, disjoint()) {
+        suite.failed = suite.failed +% 1;
+    }
+    run(inout suite, in "records events 8", 1, 8);
+    run(inout suite, in "records events 16", 2, 16);
+    run(inout suite, in "records events 32", 3, 32);
+    run(inout suite, in "records events 64", 4, 64);
+}

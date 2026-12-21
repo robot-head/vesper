@@ -1,0 +1,195 @@
+// Compare the transition vocabulary, real per-location counts and Lean
+// replay. Check the directions separately so reversing a move cannot pass.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/env::var;
+use @vesper-test/host::trace::{Reader, complete, flag, frame, number, same, text};
+use @vesper-test/lean-audit::model;
+use @vesper-test/lean-audit::names::{LINE_FEED, Names, SPACE, insert, names};
+use @vesper-test/lean-runner::exercise;
+
+pub const VOCABULARY: Str = "lean/vocabulary";
+pub const SNAPSHOTS: Str = "lean/snapshots";
+pub const REPLAY: Str = "lean/replay";
+const LEAN: Str = "VESPER_LEAN";
+const MODULE: Str = "WarpUmem";
+const DEFINITION: Str = "def modelId : String := \"vesper.warp.umem.conservation-model/1\"";
+const CLAIM: Str = "count model of UMEM frame locations; not a proof about the Rust implementation";
+const HEADER: Str = "vesper.warp.umem.conservation-model/1 | ";
+const TRANSITIONS: u64 = 21;
+const LOCATIONS: u64 = 11;
+const RUNS: u64 = 6;
+const MIN_SNAPSHOTS: u64 = 300;
+const MIN_CHECKPOINTS: u64 = 1000;
+const FROM: Str = "def Trans.src";
+const TO: Str = "def Trans.dst";
+const APPLY: Str = "def apply ";
+const RENDER: Str = "def Census.render ";
+const REJECT_TO_FREE: Str = "rejectToFree";
+const RECYCLE_TO_FREE: Str = "recycleToFree";
+const LEAKED: Str = "Err(Leaked { ";
+const UNDERFLOW: Str = "Err(Underflow { transition: Harvest })";
+// The composite step, underflow, malformed input and unknown command.
+const EXTRA_COMMANDS: Str = "init 3\nharvest\nretire\nreplenish\nnicPullFill\nnicDeliver\nstep cidMiss\nstep reply\nreplenish\nnicPullFill\nnicDeliver\nstep reply\nstep malformedDescriptor\nnotATransition\n";
+const EXTRA_RESULTS: Str = "3 0 0 0 0 0 0 0 0 0 0\nreject\nreject\n2 1 0 0 0 0 0 0 0 0 0\n2 0 1 0 0 0 0 0 0 0 0\n2 0 0 1 0 0 0 0 0 0 0\n2 1 0 0 0 0 0 0 0 0 0\nreject\n1 2 0 0 0 0 0 0 0 0 0\n1 1 1 0 0 0 0 0 0 0 0\n1 1 0 1 0 0 0 0 0 0 0\n1 1 0 0 0 0 1 0 0 0 0\nreject\nunknown\n";
+
+fn required(inout expected: Names) -> bool eff [Alloc] {
+    insert(inout expected, in "Vesper.WarpUmem.total_set".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.get_set_same".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.apply_preserves_total".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.run_preserves_total".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.apply_none_iff".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.quicStep_eq".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.quicStep_none_of_empty".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.umem_step_conserves_total_frames".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.quicStep_failure_replenishes_fill".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.quicStep_reply_submits".as_bytes())
+        && insert(inout expected, in "Vesper.WarpUmem.quicStep_progress".as_bytes())
+}
+
+fn endpoint(in table: Slice[u8], in name: Slice[u8], in location: Slice[u8]) -> bool eff [Alloc] {
+    let mut arm = ChunkSeq::new[u8]();
+    arm.extend(in "  | .".as_bytes());
+    arm.extend(in name);
+    arm.extend(in " => .".as_bytes());
+    arm.extend(in location);
+    arm.push(LINE_FEED);
+    find(in table, in arm.as_slice()).is_some()
+}
+
+fn vocabulary(inout r: Reader, in data: Slice[u8], in source: Slice[u8]) -> bool eff [Alloc] {
+    let from = find(in source, in FROM.as_bytes()).unwrap_or(source.len());
+    let to = find(in source, in TO.as_bytes()).unwrap_or(source.len());
+    let apply = find(in source, in APPLY.as_bytes()).unwrap_or(source.len());
+    let render = find(in source, in RENDER.as_bytes()).unwrap_or(source.len());
+    if from >= to || to >= apply || apply >= render || render == source.len() {
+        return false;
+    }
+    for _ in 0..TRANSITIONS {
+        let kind = frame(inout r, in data);
+        let src = frame(inout r, in data);
+        let dst = frame(inout r, in data);
+        let name = data[kind.lo..kind.hi];
+        let mut arm = ChunkSeq::new[u8]();
+        arm.extend(in "| \"".as_bytes());
+        arm.extend(in name);
+        arm.extend(in "\" => some .".as_bytes());
+        arm.extend(in name);
+        arm.push(LINE_FEED);
+        if find(in source, in arm.as_slice()).is_none()
+            || !endpoint(in source[from..to], in name, in data[src.lo..src.hi])
+            || !endpoint(in source[to..apply], in name, in data[dst.lo..dst.hi])
+        {
+            return false;
+        }
+    }
+    let mut census = ChunkSeq::new[u8]();
+    census.extend(in "[c.".as_bytes());
+    for i in 0..LOCATIONS {
+        if i != 0 {
+            census.extend(in ",c.".as_bytes());
+        }
+        let loc = frame(inout r, in data);
+        census.extend(in data[loc.lo..loc.hi]);
+    }
+    census.extend(in "]".as_bytes());
+    let mut compact = ChunkSeq::new[u8]();
+    for byte in source[render..source.len()] {
+        if byte > SPACE {
+            compact.push(byte);
+        }
+    }
+    find(in compact.as_slice(), in census.as_slice()).is_some() && complete(in r, in data)
+}
+
+fn snapshots(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..RUNS {
+        let count = number(inout r, in data);
+        if count < MIN_SNAPSHOTS || count > data.len() {
+            return false;
+        }
+        for _ in 0..count {
+            if !same(inout r, in data) {
+                return false;
+            }
+            let replayed = number(inout r, in data);
+            let audited = number(inout r, in data);
+            let frames = number(inout r, in data);
+            if replayed != frames || audited != frames || frames == 0 {
+                return false;
+            }
+        }
+        if number(inout r, in data) == 0 {
+            return false;
+        }
+        let result = frame(inout r, in data);
+        if !starts_with(in data[result.lo..result.hi], in LEAKED.as_bytes()) {
+            return false;
+        }
+    }
+    for _ in 0..TRANSITIONS {
+        let span = frame(inout r, in data);
+        let name = data[span.lo..span.hi];
+        let fallback = name.eq(in REJECT_TO_FREE.as_bytes())
+            || name.eq(in RECYCLE_TO_FREE.as_bytes());
+        if name.is_empty() || !flag(inout r, in data, !fallback) {
+            return false;
+        }
+    }
+    text(inout r, in data, in UNDERFLOW) && complete(in r, in data)
+}
+
+pub fn run_model(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if name == SNAPSHOTS {
+        return snapshots(inout r, in data);
+    }
+    let mut expected = names();
+    let source = frame(inout r, in data);
+    let raw = data[source.lo..source.hi];
+    if !required(inout expected)
+        || !model(in raw, in DEFINITION, in expected)
+        || find(in raw, in CLAIM.as_bytes()).is_none()
+        || find(in raw, in "sorry".as_bytes()).is_some()
+        || find(in raw, in "admit".as_bytes()).is_some()
+    {
+        return false;
+    }
+    if name == VOCABULARY {
+        return vocabulary(inout r, in data, in raw);
+    }
+    let fixture = frame(inout r, in data);
+    let parent = frame(inout r, in data);
+    let checkpoints = number(inout r, in data);
+    let commands = frame(inout r, in data);
+    let results = frame(inout r, in data);
+    if name != REPLAY || checkpoints <= MIN_CHECKPOINTS || !complete(in r, in data) {
+        return false;
+    }
+    let mut input = ChunkSeq::new[u8]();
+    input.extend(in data[commands.lo..commands.hi]);
+    input.extend(in EXTRA_COMMANDS.as_bytes());
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.extend(in HEADER.as_bytes());
+    wanted.extend(in CLAIM.as_bytes());
+    wanted.push(LINE_FEED);
+    wanted.extend(in data[results.lo..results.hi]);
+    wanted.extend(in EXTRA_RESULTS.as_bytes());
+    let lean = match var(in LEAN) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let root = match String::from_utf8(in data[parent.lo..parent.hi]) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    exercise(
+        in lean.as_str(),
+        in root.as_str(),
+        in MODULE,
+        in raw,
+        in expected,
+        in data[fixture.lo..fixture.hi],
+        in input.as_slice(),
+        in wanted.as_slice(),
+    )
+}

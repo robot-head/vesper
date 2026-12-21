@@ -1,0 +1,242 @@
+// Relocations and exported symbols are observations from the host's
+// object reader. Compare those observations against the committed binding
+// and the independent interface, including drop and runtime exports.
+use @vesper-std/bytes::ascii::{NEWLINE, SPACE, TAB};
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    OBJECT,
+    entries,
+    entry_value,
+    is_true,
+    item,
+    items,
+    kind,
+    root,
+    str_is,
+    unique_field,
+};
+use self::builder::{comparison, key, text};
+use self::metadata::string_bytes;
+
+const BOUNDARY: Str = "builder_object";
+const FIXTURES: Str = "builder_object_cases";
+const COMPARISONS: Str = "foreign_relocations";
+const DEFINITION: Str = "foreign_definitions";
+const OBJECT_CASES: u64 = 10;
+const COMPARE_CASES: u64 = 6;
+const HOSTED_TARGETS: u64 = 5;
+const HOST: Str = "x86_64-unknown-linux-gnu";
+const EXTERN: Str = "fn ";
+const LIBRARY: Str = "library";
+const FUNCTIONS: Str = "functions";
+const SHIM: Str = "vcl_";
+const RUST_PROVIDER: Str = "vesper_cranelift_sys";
+const CRANELIFT: Str = "cranelift_";
+
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+fn declarations(in binding: Slice[u8], in library: Str) -> ChunkSeq[Span] eff [Alloc] {
+    let mut spans = ChunkSeq::new[Span]();
+    let mut prefix = String::new();
+    prefix.push_str(in "vesper_");
+    prefix.push_str(in library);
+    prefix.push_str(in "_");
+    let mut from: u64 = 0;
+    for i in 0..(binding.len() +% 1) {
+        if i < binding.len() && binding.try_get(i) != Option::Some(NEWLINE) {
+            continue;
+        }
+        let mut at = from;
+        from = i +% 1;
+        for j in at..i {
+            if binding.try_get(j) != Option::Some(SPACE)
+                && binding.try_get(j) != Option::Some(TAB)
+            {
+                break;
+            }
+            at = at +% 1;
+        }
+        if !starts_with(in binding[at..i], in EXTERN.as_bytes()) {
+            continue;
+        }
+        let start = at +% EXTERN.as_bytes().len();
+        if let Option::Some(width) = find(in binding[start..i], in "(".as_bytes()) {
+            let end = start +% width;
+            if starts_with(in binding[start..end], in prefix.as_bytes()) {
+                spans.push(Span { start, end });
+            }
+        }
+    }
+    spans
+}
+
+fn displayed(in data: Doc, metadata: u64) -> Option[ChunkSeq[u64]] eff [Alloc] {
+    let mut exports = ChunkSeq::new[u64]();
+    let functions = unique_field(in data, metadata, in FUNCTIONS);
+    let types = unique_field(in data, metadata, in "types");
+    let runtime = unique_field(in data, metadata, in "runtime");
+    if kind(in data, functions) != ARRAY
+        || kind(in data, types) != OBJECT
+        || (runtime != NONE && kind(in data, runtime) != OBJECT)
+    {
+        return Option::None;
+    }
+    for i in 0..items(in data, functions) {
+        exports.push(unique_field(in data, item(in data, functions, i), in "symbol"));
+    }
+    for i in 0..entries(in data, types) {
+        let symbol = unique_field(in data, entry_value(in data, types, i), in "drop_symbol");
+        if symbol != NONE {
+            exports.push(symbol);
+        }
+    }
+    if runtime != NONE {
+        for i in 0..entries(in data, runtime) {
+            exports.push(entry_value(in data, runtime, i));
+        }
+    }
+    Option::Some(exports)
+}
+
+fn defined(in data: Doc, functions: u64, in symbol: Slice[u8]) -> bool {
+    for i in 0..items(in data, functions) {
+        if str_is(in data, item(in data, functions, i), in symbol) {
+            return true;
+        }
+    }
+    false
+}
+
+fn imports_allowed(in data: Doc, imports: u64) -> Option[bool] eff [Alloc] {
+    for i in 0..items(in data, imports) {
+        let imported = text(in data, item(in data, imports, i))?;
+        if starts_with(in imported.as_bytes(), in SHIM.as_bytes())
+            || starts_with(in imported.as_bytes(), in RUST_PROVIDER.as_bytes())
+            || starts_with(in imported.as_bytes(), in CRANELIFT.as_bytes())
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn boundary(in data: Doc, record: u64) -> Option[bool] eff [Alloc] {
+    let metadata = unique_field(in data, record, in "metadata");
+    let library = text(in data, unique_field(in data, record, in LIBRARY))?;
+    let imports = unique_field(in data, record, in "imports");
+    let functions = unique_field(in data, record, in FUNCTIONS);
+    if kind(in data, imports) != ARRAY
+        || kind(in data, functions) != ARRAY
+        || !str_is(in data, unique_field(in data, metadata, in LIBRARY), in library.as_bytes())
+    {
+        return Option::None;
+    }
+    if !imports_allowed(in data, imports)? {
+        return Option::None;
+    }
+    let binding = string_bytes(in data, unique_field(in data, record, in "binding"));
+    let spans = declarations(in binding.as_slice(), in library.as_str());
+    let exports = match displayed(in data, metadata) {
+        Option::Some(values) => values,
+        Option::None => return Option::None,
+    };
+    bindings(in data, functions, in spans.as_slice(), in exports.as_slice(), in binding.as_slice())
+}
+
+fn bindings(
+    in data: Doc,
+    functions: u64,
+    in spans: Slice[Span],
+    in exports: Slice[u64],
+    in binding: Slice[u8],
+) -> Option[bool] eff [Alloc] {
+    if spans.is_empty() || exports.is_empty() {
+        return Option::None;
+    }
+    let mut found = ChunkSeq::new[bool]();
+    found.resize(exports.len(), false);
+    for n in 0..spans.len() {
+        let span = spans.try_get(n)?;
+        if !defined(in data, functions, in binding[span.start..span.end]) {
+            return Option::None;
+        }
+        let mut seen = false;
+        for i in 0..exports.len() {
+            if str_is(in data, exports.try_get(i)?, in binding[span.start..span.end]) {
+                if seen {
+                    return Option::None;
+                }
+                seen = true;
+                let _ = found.try_set(i, true);
+            }
+        }
+        if !seen {
+            return Option::None;
+        }
+    }
+    for n in 0..found.len() {
+        if !found.try_get(n)? {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn object_cases(in name: Str, in data: Doc) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    if name == BOUNDARY {
+        return Option::Some(comparison(boundary(in data, root(in data)) == Option::Some(true)));
+    }
+    if name == FIXTURES {
+        if items(in data, root(in data)) != OBJECT_CASES {
+            return Option::Some(false);
+        }
+        for i in 0..OBJECT_CASES {
+            let answer = boundary(in data, item(in data, root(in data), i));
+            if (answer == Option::Some(true)) != (i == 0) {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == COMPARISONS {
+        if items(in data, root(in data)) != COMPARE_CASES {
+            return Option::Some(false);
+        }
+        for i in 0..COMPARE_CASES {
+            let value = item(in data, root(in data), i);
+            if kind(in data, value) != BOOL || is_true(in data, value) != (i == 0) {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == DEFINITION {
+        let targets = key(in data, in "targets");
+        let imported = key(in data, in "imported");
+        if items(in data, targets) != HOSTED_TARGETS
+            || kind(in data, imported) != BOOL
+            || is_true(in data, imported)
+        {
+            return Option::Some(false);
+        }
+        let mut host = false;
+        for i in 0..HOSTED_TARGETS {
+            let pair = item(in data, targets, i);
+            let expected = str_is(in data, item(in data, pair, 0), in HOST.as_bytes());
+            host = host || expected;
+            let result = item(in data, pair, 1);
+            if kind(in data, result) != BOOL || is_true(in data, result) != expected {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(host);
+    }
+    Option::None
+}

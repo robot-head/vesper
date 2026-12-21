@@ -1,0 +1,83 @@
+use @vesper/pulse::{
+    FiberId, PoolConfig, TraceEntry, TraceEvent, WorkerStats, default_pool_config, new_seeded_pool,
+    run_seeded, spawn_fiber, spawn_pinned
+};
+fn mix_u64(h_in: u64, v: u64) -> u64 {
+    let mut h = h_in;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 8 { break; }
+        let byte = (wrapping_shr_u64(v, wrapping_u32(wrapping_mul(i, 8)))) & 255;
+        h = wrapping_mul(h ^ byte, 1099511628211);
+        i = wrapping_add(i, 1);
+    }
+    h
+}
+pub fn check_pool() -> u64 {
+    let mut cfg = default_pool_config(4);
+    cfg.seed = 0x5150_1234;
+    cfg.driver_wakeup = false;
+    let mut pool = match new_seeded_pool(cfg) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return 1,
+    };
+    let _ = spawn_fiber(inout pool, 0, false, 10, Option::None);
+    let _ = spawn_fiber(inout pool, 2, false, 20, Option::None);
+    let _ = spawn_fiber(inout pool, 3, true, 30, Option::None);
+    let _ = spawn_pinned(inout pool, 2, 1, false, 40);
+    let _ = spawn_fiber(inout pool, 2, false, 50, Option::None);
+    let r#out = run_seeded(inout pool);
+
+    let mut h: u64 = 14695981039346656037;
+    h = mix_u64(h, r#out.completed.len());
+    h = mix_u64(h, r#out.failures.len());
+    h = mix_u64(h, r#out.abandoned);
+    h = mix_u64(h, r#out.workers.len());
+    let mut wi: u64 = 0;
+    loop {
+        if wi >= r#out.workers.len() { break; }
+        let w = match r#out.workers.try_get(wi) {
+            Option::Some(v) => v,
+            Option::None => WorkerStats {
+                resumed: 0, stolen: 0, steal_attempts: 0, submitted: 0, parked: 0, pinned_core: Option::None
+            },
+        };
+        h = mix_u64(h, w.resumed);
+        h = mix_u64(h, w.stolen);
+        h = mix_u64(h, w.steal_attempts);
+        wi = wrapping_add(wi, 1);
+    }
+    h = mix_u64(h, r#out.trace.len());
+    let mut ti: u64 = 0;
+    loop {
+        if ti >= r#out.trace.len() { break; }
+        let t = match r#out.trace.try_get(ti) {
+            Option::Some(v) => v,
+            Option::None => TraceEntry {
+                step: 0, worker: 0, fiber: FiberId { bits: 0 },
+                event: TraceEvent::TraceStart, stolen_from: Option::None
+            },
+        };
+        h = mix_u64(h, t.step);
+        h = mix_u64(h, t.worker);
+        h = mix_u64(h, t.fiber.bits);
+        let ev: u64 = match t.event {
+            TraceEvent::TraceStart => 1,
+            TraceEvent::TraceYield => 2,
+            TraceEvent::TraceIo => 3,
+            TraceEvent::TraceCancelled => 4,
+        };
+        h = mix_u64(h, ev);
+        match t.stolen_from {
+            Option::Some(v) => {
+                h = mix_u64(h, 1);
+                h = mix_u64(h, v);
+            }
+            Option::None => {
+                h = mix_u64(h, 0);
+            }
+        }
+        ti = wrapping_add(ti, 1);
+    }
+    h
+}

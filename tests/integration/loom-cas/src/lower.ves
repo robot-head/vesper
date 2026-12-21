@@ -1,0 +1,129 @@
+// Compare the generated file byte for byte. Decode the generator's sorted
+// runs independently and compare every Unicode scalar with char::to_lowercase.
+use self::suite::CAS;
+use @vesper-std/bytes::{read_u32_le, read_u64_le};
+use @vesper-std/fmt::append_radix;
+use @vesper-test/observations::observe;
+
+const RUN_BYTES: u64 = 32;
+const LAST: u64 = 8;
+const DELTA: u64 = 16;
+const STEP: u64 = 24;
+const DECIMAL: u64 = 10;
+const MAX_CHUNK: u64 = 131072;
+const END: u64 = 0x110000;
+const SCALAR_BYTES: u64 = 4;
+const SURROGATE_BEGIN: u64 = 0xd800;
+const SURROGATE_END: u64 = 0xe000;
+const INVALID: u32 = 0xffffffff;
+const MULTIPLE: u32 = 0xfffffffe;
+const DOTTED_I: u64 = 0x130;
+const DOUBLE_STEP: u64 = 2;
+
+fn bytes(in request: Str) -> Option[ChunkSeq[u8]]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    observe(in CAS, in request, in "".as_bytes())
+}
+
+fn mapped(in table: Slice[u8], inout at: u64, cp: u64) -> u64 {
+    loop {
+        if at >= table.len() {
+            return cp;
+        }
+        let first = read_u64_le(in table, at).unwrap_or(END);
+        let last = read_u64_le(in table, at +% LAST).unwrap_or(END);
+        let delta = read_u64_le(in table, at +% DELTA).unwrap_or(0);
+        let step = read_u64_le(in table, at +% STEP).unwrap_or(0);
+        if last < first || last >= END || (step != 1 && step != DOUBLE_STEP) {
+            return END;
+        }
+        if cp < first {
+            return cp;
+        }
+        if cp <= last {
+            if step == 1 || (cp -% first) % DOUBLE_STEP == 0 {
+                return cp +% delta;
+            }
+            return cp;
+        }
+        at = at +% RUN_BYTES;
+    }
+}
+
+fn compare(in table: Slice[u8], inout at: u64, start: u64, end: u64) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in "lower ");
+    append_radix(inout request, start, DECIMAL, 1);
+    request.push_str(in " ");
+    append_radix(inout request, end, DECIMAL, 1);
+    let actual = match bytes(in request.as_str()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if actual.len() != (end -% start) *% SCALAR_BYTES {
+        return false;
+    }
+    for cp in start..end {
+        let one = read_u32_le(in actual.as_slice(), (cp -% start) *% SCALAR_BYTES)
+            .unwrap_or(INVALID);
+        if cp >= SURROGATE_BEGIN && cp < SURROGATE_END {
+            if one != INVALID {
+                return false;
+            }
+        } else if cp == DOTTED_I {
+            if one != MULTIPLE {
+                return false;
+            }
+        } else if mapped(in table, inout at, cp) != widen_u64(one) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn lower_table() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let version = match bytes(in "unicode") {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    // The generating Rust toolchain pins the Unicode data version.
+    if version.as_slice().eq(in "false\n".as_bytes()) {
+        return true;
+    }
+    if !version.as_slice().eq(in "true\n".as_bytes()) {
+        return false;
+    }
+    let committed = match bytes(in "committed") {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let generated = match bytes(in "generated") {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if committed.is_empty() || !committed.as_slice().eq(in generated.as_slice()) {
+        return false;
+    }
+    let table = match bytes(in "runs") {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if table.is_empty() || table.len() % RUN_BYTES != 0 {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        if start >= END {
+            break;
+        }
+        let next = start +% MAX_CHUNK;
+        let end = if next < END { next } else { END };
+        if !compare(in table.as_slice(), inout at, start, end) {
+            return false;
+        }
+        start = end;
+    }
+    at == table.len()
+}
