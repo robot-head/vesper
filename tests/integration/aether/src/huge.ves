@@ -1,0 +1,128 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::wire::PAGE;
+
+const UNAVAILABLE: Str = "huge_pages_unavailable";
+const SEAL: Str = "huge_memfd_is_sealed_and_holds_the_snapshot";
+const FALLBACK: Str = "preferring_huge_falls_back_to_small_pages";
+const SHARE: Str = "huge_clones_fault_two_mib_at_a_time_and_share_frames";
+const WIDEN: Str = "huge_hot_set_prefetch_widens_to_whole_huge_pages";
+const INVALID_REGION: Str = "Some(InvalidRegion)";
+pub const SNAPSHOT_SEALS: u64 = 15;
+pub const HUGE_PAGES: u64 = 512;
+const GRANULE: u64 = HUGE_PAGES *% PAGE;
+const FAULTS: u64 = 2;
+const PAGES: u64 = HUGE_PAGES *% FAULTS;
+const LAST: u64 = PAGES -% 1;
+const PROBE: u64 = 700;
+const STRIDE: u64 = 31;
+const PERIOD: u64 = 253;
+const ZERO_INTERVAL: u64 = 7;
+const WRITTEN: u64 = 0xee;
+const SAMPLES: u64 = 3;
+
+pub fn optional_host(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let required = word(in t, inout pos)?;
+    let (start, end) = block(in t, inout pos)?;
+    Option::Some(required == 0 && start < end)
+}
+
+fn pattern(page: u64, offset: u64) -> u64 {
+    if page % ZERO_INTERVAL == ZERO_INTERVAL -% 1 {
+        return 0;
+    }
+    wrapping_u64(wrapping_u8(page *% STRIDE +% offset % PERIOD))
+}
+
+fn seals(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != 1
+        || word(in t, inout pos)? != PAGES
+        || (word(in t, inout pos)? & SNAPSHOT_SEALS) != SNAPSHOT_SEALS
+        || word(in t, inout pos)? != 1
+    {
+        return Option::Some(false);
+    }
+    for i in [0u64, 1u64, 6u64, 511u64, HUGE_PAGES, 1000u64, LAST] {
+        if word(in t, inout pos)? != pattern(i, 0)
+            || word(in t, inout pos)? != pattern(i, PAGE -% 1)
+        {
+            return Option::Some(false);
+        }
+    }
+    exact(in t, inout pos, in INVALID_REGION)
+}
+
+fn reads(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let (start, end) = block(in t, inout pos)?;
+    if end -% start != PAGES *% SAMPLES {
+        return Option::Some(false);
+    }
+    let mut at = start;
+    for i in 0..PAGES {
+        for offset in [0u64, 1234u64, PAGE -% 1] {
+            if wrapping_u64(t.try_get(at)?) != pattern(i, offset) {
+                return Option::Some(false);
+            }
+            at = at +% 1;
+        }
+    }
+    Option::Some(at == end)
+}
+
+fn sharing(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != GRANULE || !reads(in t, inout pos)? || !reads(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    for expected in [FAULTS, FAULTS, 0u64, FAULTS, FAULTS, 0u64, HUGE_PAGES] {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    let visible = word(in t, inout pos)?;
+    if visible == 1 {
+        let frame = word(in t, inout pos)?;
+        if word(in t, inout pos)? != frame
+            || word(in t, inout pos)? +% (PROBE -% HUGE_PAGES) != frame
+        {
+            return Option::Some(false);
+        }
+    } else if visible != 0 {
+        return Option::Some(false);
+    }
+    let original = pattern(5, 3);
+    Option::Some(
+        word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == WRITTEN
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == original
+            && word(in t, inout pos)? == original
+    )
+}
+
+pub fn huge(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == UNAVAILABLE {
+        return optional_host(in t, inout pos);
+    }
+    if name == SEAL {
+        return seals(in t, inout pos);
+    }
+    if name == FALLBACK {
+        return Option::Some(
+            word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == pattern(2, 5)
+                && word(in t, inout pos)? == pattern(LAST, 9)
+        );
+    }
+    if name == SHARE {
+        return sharing(in t, inout pos);
+    }
+    if name == WIDEN {
+        return Option::Some(
+            word(in t, inout pos)? == HUGE_PAGES
+                && word(in t, inout pos)? == pattern(600, 0)
+                && word(in t, inout pos)? == pattern(LAST, 9)
+                && word(in t, inout pos)? == pattern(3, 0)
+                && word(in t, inout pos)? == 1
+        );
+    }
+    Option::None
+}

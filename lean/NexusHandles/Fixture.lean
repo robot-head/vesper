@@ -3,12 +3,10 @@ import NexusHandles
 /-!
 Stdin driver for the executable table model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-nexus/tests/lean_model.rs` does this):
-
-```sh
-lean -o "$out/NexusHandles.olean" lean/NexusHandles.lean
-LEAN_PATH="$out:$prefix/lib/lean" lean --run lean/NexusHandles/Fixture.lean < cases
-```
+The Vesper suite in `tests/integration/nexus/src/lean_model.ves` compiles
+`NexusHandles` in a private directory. It runs this driver with `lean --run`
+and sends the operations over stdin. The host supplies observations from
+both tables for comparison with the Lean responses.
 
 After a header naming the model and its claim boundary, each input line
 produces one output line:

@@ -69,8 +69,9 @@ Run `cargo run --manifest-path crates/vesper-beacon/Cargo.toml --example bounded
 The self-checking example parses actual header bytes, completes an error child,
 recovers a parent from queue backpressure, attributes explicit cancellation,
 drains owned columns, and records a
-trace-linked latency exemplar. `tests/abba.rs` holds the ABBA timing
-workloads.
+trace-linked latency exemplar. [The ABBA host](tests/host/abba.rs) runs the timing
+workloads. [The Vesper test](../../tests/integration/beacon/src/workloads.ves)
+checks their results.
 
 `Pii<T>` tags a value as personally identifiable, like `Secret<T>` without
 Debug/Clone. `Telemetrable` marks the values an exporter may encode without a

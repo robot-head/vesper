@@ -1,0 +1,183 @@
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+
+const FLOATS: Str = "tensor_transfers_preserve_float_bits_and_reject_out_of_range_batches";
+const WORDS: Str = "word_readback_matches_bytes_and_refuses_partial_results";
+const PUSH: Str = "rejected_push_constants_leave_the_recorder_usable";
+const TIMELINE: Str = "chained_submissions_complete_in_timeline_order";
+const DROP: Str = "a_dropped_submission_is_counted_and_still_completes";
+const FORGET: Str = "a_forgotten_submission_keeps_its_resources_alive";
+const CLAMP: Str = "out_of_bounds_kernel_accesses_are_clamped";
+const NESTED: Str = "nested_indices_clamp_before_read_modify_write";
+const DISCARD: Str = "unchecked_out_of_bounds_writes_are_discarded";
+const ARGUMENTS: Str = "runtime_arguments_are_validated";
+
+const SHAPE: Str = "Some(Shape(";
+const INTERFACE: Str = "Some(Shader(Interface(";
+const ENTRY: Str = "Some(Shader(EntryPoint(";
+const FOREIGN: Str = "Err(ForeignObject)";
+const ZERO: Str = "Shape(\"zero-sized buffer\")";
+const BUFFER: Str = "Limit(\"buffer size\")";
+const PUSH_OUTPUT: Str = "[4294967294, 4294967295]";
+const DROP_OUTPUT: Str = "[2, 3, 4, 5]";
+const SINGLE: Str = "[1]";
+const CLAMPED: Str = "[0, 0, 0, 7]";
+const UPDATED: Str = "[4294967295, 26, 11, 11]";
+const DISCARDED: Str = "[0, 0, 0, 0]";
+const NEXT: Str = "[1, 2, 3, 4]";
+const TRANSFERS: u64 = 2051;
+const ONE: f32 = 1.0;
+const OFFSETS: u64 = 4;
+const VALUES_PER_OFFSET: u64 = 7169;
+const BAD_OFFSETS: u64 = 3;
+const SENTINELS: u64 = 4096;
+const MAX_WORD: u64 = 4294967295;
+const ELEMENTS: u64 = 1000;
+const NET_ADD: u64 = 110;
+const FORGOTTEN_VALUES: u64 = 65536;
+const EXPECTED_WORD: u64 = 6;
+const VULKAN_MAJOR: u64 = 1;
+const VULKAN_MINOR: u64 = 2;
+fn repeated(inout r: Reader, in data: Slice[u8], n: u64, expected: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < n {
+        if !r.valid || number(inout r, in data) != expected {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn floats(inout r: Reader, in data: Slice[u8]) -> bool {
+    repeated(inout r, in data, TRANSFERS, widen_u64(to_bits_f32(ONE)))
+}
+
+fn words(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..(OFFSETS *% VALUES_PER_OFFSET) {
+        if !r.valid || number(inout r, in data) != number(inout r, in data) {
+            return false;
+        }
+    }
+    for _ in 0..BAD_OFFSETS {
+        if !variant(inout r, in data, in SHAPE)
+            || !repeated(inout r, in data, SENTINELS, MAX_WORD)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn timeline(inout r: Reader, in data: Slice[u8]) -> bool {
+    let initial = number(inout r, in data);
+    let first = initial +% 1;
+    let second = first +% 1;
+    if number(inout r, in data) != first
+        || number(inout r, in data) != second
+        || number(inout r, in data) != second
+        || !flag(inout r, in data, true)
+        || number(inout r, in data) < second
+    {
+        return false;
+    }
+    for i in 0..ELEMENTS {
+        if number(inout r, in data) != i +% NET_ADD {
+            return false;
+        }
+    }
+    true
+}
+
+fn leak(inout r: Reader, in data: Slice[u8]) -> bool {
+    let before = number(inout r, in data);
+    number(inout r, in data) == before +% 1
+}
+
+fn forgotten(inout r: Reader, in data: Slice[u8]) -> bool {
+    repeated(inout r, in data, FORGOTTEN_VALUES, EXPECTED_WORD)
+}
+
+fn version(inout r: Reader, in data: Slice[u8]) -> bool {
+    let major = number(inout r, in data);
+    let minor = number(inout r, in data);
+    let _patch = number(inout r, in data);
+    major > VULKAN_MAJOR || (major == VULKAN_MAJOR && minor >= VULKAN_MINOR)
+}
+
+pub fn runtime(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == FLOATS {
+        let active = number(inout r, in data);
+        return active == 0
+            || (active == 1
+                && (same(inout r, in data)
+                    && variant(inout r, in data, in SHAPE)
+                    && same(inout r, in data)
+                    && variant(inout r, in data, in SHAPE)
+                    && floats(inout r, in data)
+                    && same(inout r, in data)));
+    }
+    if name == WORDS {
+        let active = number(inout r, in data);
+        return active == 0 || (active == 1 && (words(inout r, in data)));
+    }
+    if name == PUSH {
+        let active = number(inout r, in data);
+        return active == 0
+            || (active == 1
+                && (variant(inout r, in data, in SHAPE)
+                    && variant(inout r, in data, in SHAPE)
+                    && variant(inout r, in data, in SHAPE)
+                    && variant(inout r, in data, in SHAPE)
+                    && text(inout r, in data, in PUSH_OUTPUT)));
+    }
+    if name == TIMELINE {
+        let active = number(inout r, in data);
+        return active == 0 || (active == 1 && (timeline(inout r, in data)));
+    }
+    if name == DROP {
+        let active = number(inout r, in data);
+        return active == 0
+            || (active == 1 && (leak(inout r, in data) && text(inout r, in data, in DROP_OUTPUT)));
+    }
+    if name == FORGET {
+        let active = number(inout r, in data);
+        return active == 0
+            || (active == 1 && (forgotten(inout r, in data) && text(inout r, in data, in SINGLE)));
+    }
+    if name == CLAMP {
+        let active = number(inout r, in data);
+        return active == 0 || (active == 1 && (text(inout r, in data, in CLAMPED)));
+    }
+    if name == NESTED {
+        let active = number(inout r, in data);
+        return active == 0 || (active == 1 && (text(inout r, in data, in UPDATED)));
+    }
+    if name == DISCARD {
+        let active = number(inout r, in data);
+        return active == 0
+            || (active == 1
+                && (text(inout r, in data, in DISCARDED) && text(inout r, in data, in NEXT)));
+    }
+    if name == ARGUMENTS {
+        let active = number(inout r, in data);
+        return active == 0
+            || (active == 1
+                && (version(inout r, in data)
+                    && text(inout r, in data, in ZERO)
+                    && text(inout r, in data, in BUFFER)
+                    && number(inout r, in data) == 8
+                    && flag(inout r, in data, true)
+                    && flag(inout r, in data, true)
+                    && variant(inout r, in data, in INTERFACE)
+                    && variant(inout r, in data, in INTERFACE)
+                    && variant(inout r, in data, in ENTRY)
+                    && text(inout r, in data, in FOREIGN)
+                    && flag(inout r, in data, true)
+                    && flag(inout r, in data, true)
+                    && flag(inout r, in data, true)
+                    && flag(inout r, in data, true)
+                    && number(inout r, in data) == 0));
+    }
+    false
+}

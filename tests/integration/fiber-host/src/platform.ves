@@ -1,0 +1,155 @@
+// Assembly probes supply the actual mismatches and saved frame words.
+// The observer finishes all floating-point work before sending the trace.
+use @vesper-test/host::reader::{consume, line, natural};
+
+const GUARD: Str = "guard_page_faults_on_direct_touch_and_fiber_overflow";
+const REGISTERS: Str = "callee_saved_registers_survive_interleaved_switches";
+const CLOBBER: Str = "register_probe_detects_clobbering";
+const FP: Str = "fp_rounding_and_status_flags_are_owned_by_each_context";
+
+const ALIGNMENT: u64 = 16;
+const FIBERS: u64 = 2;
+const PARKS: u64 = 3;
+const RESUMES: u64 = 2;
+const SAMPLES: u64 = 1 +% FIBERS *% RESUMES;
+const NEAREST: u64 = 0;
+const DOWN: u64 = 1;
+const UP: u64 = 2;
+const TOWARD_ZERO: u64 = 3;
+const COMPLETE: u64 = 0;
+const X86: Str = "x86_64";
+const ARM: Str = "aarch64";
+const ARM_CLOBBERED: u64 = 2;
+
+fn guard(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let page = natural(in trace, inout at)?;
+    let size = natural(in trace, inout at)?;
+    let base = natural(in trace, inout at)?;
+    let top = natural(in trace, inout at)?;
+    if page == 0
+        || size != page
+        || (page & (page -% 1)) != 0
+        || (base & (page -% 1)) != 0
+        || top % ALIGNMENT != 0
+        || !consume(in trace, inout at, in "true\n")
+    {
+        return Option::Some(false);
+    }
+    let segv = natural(in trace, inout at)?;
+    let bus = natural(in trace, inout at)?;
+    let touch = natural(in trace, inout at)?;
+    let overflow = natural(in trace, inout at)?;
+    Option::Some(
+        segv != 0
+            && bus != 0
+            && (touch == segv || touch == bus)
+            && (overflow == segv || overflow == bus)
+    )
+}
+
+fn registers(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let host_mismatches = natural(in trace, inout at)?;
+    let finished = natural(in trace, inout at)?;
+    if host_mismatches != 0 || finished != FIBERS {
+        return Option::Some(false);
+    }
+    for _ in 0..finished {
+        let status = natural(in trace, inout at)?;
+        let mismatches = natural(in trace, inout at)?;
+        let parks = natural(in trace, inout at)?;
+        if status != COMPLETE || mismatches != 0 || parks != PARKS {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn clobber(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let arch = line(in trace, inout at)?;
+    let mismatches = natural(in trace, inout at)?;
+    Option::Some(
+        (arch.as_str() == X86 && mismatches == 1)
+            || (arch.as_str() == ARM && mismatches == ARM_CLOBBERED)
+    )
+}
+
+fn samples(in trace: Slice[u8], inout at: u64, expected: u64) -> bool {
+    if natural(in trace, inout at) != Option::Some(SAMPLES) {
+        return false;
+    }
+    for _ in 0..SAMPLES {
+        if natural(in trace, inout at) != Option::Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fp(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let saved = line(in trace, inout at)?;
+    let default_control = line(in trace, inout at)?;
+    let positive = natural(in trace, inout at)?;
+    let negative = natural(in trace, inout at)?;
+    let inexact = natural(in trace, inout at)?;
+    let division = natural(in trace, inout at)?;
+    if saved.as_str() != default_control.as_str()
+        || !samples(in trace, inout at, TOWARD_ZERO)
+        || !samples(in trace, inout at, 0)
+        || natural(in trace, inout at)? != FIBERS
+    {
+        return Option::Some(false);
+    }
+    let mut up = false;
+    let mut down = false;
+    for _ in 0..FIBERS {
+        let status = natural(in trace, inout at)?;
+        let initial_mode = natural(in trace, inout at)?;
+        let initial_flags = natural(in trace, inout at)?;
+        if status != COMPLETE || initial_mode != NEAREST || initial_flags != 0 {
+            return Option::Some(false);
+        }
+        let mut first = NEAREST;
+        for index in 0..RESUMES {
+            let mode = natural(in trace, inout at)?;
+            let flags = natural(in trace, inout at)?;
+            let third = natural(in trace, inout at)?;
+            let neg_third = natural(in trace, inout at)?;
+            if index == 0 {
+                first = mode;
+            }
+            if mode != first {
+                return Option::Some(false);
+            }
+            if mode == UP {
+                up = true;
+                if flags != inexact || third != positive +% 1 || neg_third != negative {
+                    return Option::Some(false);
+                }
+            } else if mode == DOWN {
+                down = true;
+                if flags != division || third != positive || neg_third != negative +% 1 {
+                    return Option::Some(false);
+                }
+            } else {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(up && down)
+}
+
+pub fn platform(in name: Str, in trace: Slice[u8]) -> bool eff [Alloc] {
+    let mut at: u64 = 0;
+    let verdict = if name == GUARD {
+        guard(in trace, inout at)
+    } else if name == REGISTERS {
+        registers(in trace, inout at)
+    } else if name == CLOBBER {
+        clobber(in trace, inout at)
+    } else if name == FP {
+        fp(in trace, inout at)
+    } else {
+        Option::None
+    };
+    verdict == Option::Some(true) && at == trace.len()
+}

@@ -1,0 +1,229 @@
+// The Rust oracle's wire format and transport contracts. The independent
+// expectations below cover both the public codecs and the real child peers.
+use @vesper-std/bytes::read_u32_le;
+use @vesper-test/host::reader::consume;
+use @vesper-test/host::wire::{block, exact, word};
+
+const INTEGERS: Str = "canonical_i128_worker_data_never_passes_through_json_numbers";
+const CODEC: Str = "blocking_codec_handles_every_short_header_and_payload_boundary";
+const SHAPE: Str = "shape_validation_preserves_language_negatives_but_refuses_bad_postfix";
+const REQUEST: Str = "request_tags_and_decimal_literals_bind_exact_data";
+const RESPONSE: Str = "strict_response_decoder_rejects_wrong_sequence_shape_and_lexical_extensions";
+const TOTALS: Str = "ready_and_terminal_checks_require_exact_profile_and_totals";
+const LIMITS: Str = "invalid_run_limits_fail_before_any_child_is_spawned";
+const SOURCE: Str = "configured_source_cap_refuses_before_oracle_request_or_compiler_worker";
+const FAULTS: Str = "real_peer_deadline_stderr_and_truncation_reap_and_join";
+const SHORT: Str = "real_peer_shortwrites_are_transport_only";
+
+const PAYLOAD: Str = "[1,\"overflow\",0,3]";
+const MUL: Str = "[1,73,2,128,1,[[2,\"18446744073709551615\"]],[[[0,\"18446744073709551616\"]]],[[1,0],[2,0],[4,0,2,2]]]";
+const VALUE: Str = "Outcome { outcome: Value(18446744073709551615), steps: 1 }";
+const DIAGNOSTIC: Str = "Diagnostic { class: LiteralParseRange, blame: Blame { scope: 2, slot: 0, node: 0 } }";
+const MARKER: Str = "oracle42-transport-marker";
+const NONE: Str = "None";
+const BAD_INTEGERS: u64 = 6;
+const BAD_ANSWERS: u64 = 9;
+const WIDTHS: u64 = 5;
+const HEADER_BYTES: u64 = 4;
+const STDOUT_LIMIT: u64 = 512;
+const STDERR_LIMIT: u64 = 1024;
+const SENTINEL: u8 = 9;
+
+pub fn enclosed(
+    in t: Slice[u8],
+    inout at: u64,
+    in left: Str,
+    in value: Str,
+    in right: Str,
+) -> Option[bool] {
+    let (first, last) = block(in t, inout at)?;
+    let mut pos = first;
+    Option::Some(
+        consume(in t, inout pos, in left)
+            && consume(in t, inout pos, in value)
+            && consume(in t, inout pos, in right)
+            && pos == last
+    )
+}
+
+fn refused(in t: Slice[u8], inout at: u64, count: u64) -> Option[bool] {
+    for _case in 0..count {
+        if word(in t, inout at)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn integers(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for value in [
+        "-170141183460469231731687303715884105728",
+        "-18446744073709551616",
+        "-9223372036854775809",
+        "0",
+        "18446744073709551616",
+        "170141183460469231731687303715884105727",
+    ] {
+        if !enclosed(in t, inout at, in "{\"int\":\"", in value, in "\"}")?
+            || !enclosed(in t, inout at, in "Int(", in value, in ")")?
+            || !enclosed(in t, inout at, in "{\"kind\":\"i64\",\"value\":\"", in value, in "\"}")?
+            || !enclosed(in t, inout at, in "Input { kind: I64, value: ", in value, in " }")?
+            || !enclosed(in t, inout at, in "{\"value\":\"", in value, in "\"}")?
+            || !enclosed(in t, inout at, in "Value(", in value, in ")")?
+        {
+            return Option::Some(false);
+        }
+    }
+    refused(in t, inout at, BAD_INTEGERS)
+}
+
+fn codec(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _write in 0..WIDTHS {
+        if word(in t, inout at)? != 1 {
+            return Option::Some(false);
+        }
+        let (start, end) = block(in t, inout at)?;
+        if end -% start != HEADER_BYTES +% PAYLOAD.len()
+            || widen_u64(read_u32_le(in t, start)?) != PAYLOAD.len()
+            || !t[(start +% HEADER_BYTES)..end].eq(in PAYLOAD.as_bytes())
+        {
+            return Option::Some(false);
+        }
+        for _read in 0..WIDTHS {
+            if !exact(in t, inout at, in PAYLOAD)? || !exact(in t, inout at, in NONE)? {
+                return Option::Some(false);
+            }
+        }
+        if !refused(in t, inout at, end -% start -% 1)? {
+            return Option::Some(false);
+        }
+    }
+    let oversized = word(in t, inout at)?;
+    let (a, b) = block(in t, inout at)?;
+    Option::Some(
+        oversized == 0
+            && b == a +% 1
+            && t.try_get(a)? == SENTINEL
+            && word(in t, inout at)? == 0
+            && word(in t, inout at)? == HEADER_BYTES
+    )
+}
+
+fn shape(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    // Unknown locals and wrong call arity reach the language checker.
+    // Extra roots, operand underflow, excess arity, depth and input range
+    // errors are refused by the transport's shape validator.
+    for expected in [1u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64] {
+        if word(in t, inout at)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn request(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in MUL)?
+            && exact(in t, inout at, in MUL)?
+            && word(in t, inout at)? == 0
+            && word(in t, inout at)? == 0
+    )
+}
+
+fn response(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in VALUE)?
+            && exact(in t, inout at, in DIAGNOSTIC)?
+            && refused(in t, inout at, BAD_ANSWERS)?
+            && exact(in t, inout at, in "Fuel")?
+            && exact(in t, inout at, in "Invariant")?
+    )
+}
+
+fn limits(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _case in ["worker_cases", "jobs"] {
+        if !exact(in t, inout at, in "InvalidConfig")? {
+            return Option::Some(false);
+        }
+        for _total in ["lean_spawns", "rust_worker_spawns", "committed_valid"] {
+            if word(in t, inout at)? != 0 {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn capped(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    // Only the genuine Lean handshake and bye exchange can precede refusal.
+    Option::Some(
+        exact(in t, inout at, in "UnsupportedProfile")?
+            && exact(in t, inout at, in "Some(0)")?
+            && word(in t, inout at)? == 1
+            && word(in t, inout at)? == 0
+            && word(in t, inout at)? == 0
+            && word(in t, inout at)? == 0
+    )
+}
+
+fn peer(in t: Slice[u8], inout at: u64, in failure: Str) -> Option[bool] {
+    if !exact(in t, inout at, in failure)? {
+        return Option::Some(false);
+    }
+    for _flag in ["child reaped", "reader joined", "writer joined", "stderr joined"] {
+        if word(in t, inout at)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    let largest = word(in t, inout at)?;
+    let captured = word(in t, inout at)?;
+    Option::Some(
+        captured <= STDERR_LIMIT
+            && largest <= STDOUT_LIMIT
+            && (failure != NONE || largest == MARKER.len())
+    )
+}
+
+pub fn protocol_case(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == INTEGERS {
+        return integers(in t, inout at);
+    }
+    if name == CODEC {
+        return codec(in t, inout at);
+    }
+    if name == SHAPE {
+        return shape(in t, inout at);
+    }
+    if name == REQUEST {
+        return request(in t, inout at);
+    }
+    if name == RESPONSE {
+        return response(in t, inout at);
+    }
+    if name == TOTALS {
+        return Option::Some(
+            word(in t, inout at)? == 1
+                && word(in t, inout at)? == 0
+                && word(in t, inout at)? == 1
+                && exact(in t, inout at, in "CounterMismatch")?
+        );
+    }
+    if name == LIMITS {
+        return limits(in t, inout at);
+    }
+    if name == SOURCE {
+        return capped(in t, inout at);
+    }
+    if name == SHORT {
+        return peer(in t, inout at, in NONE);
+    }
+    if name == FAULTS {
+        for kind in ["Some(Timeout)", "Some(Protocol)", "Some(Protocol)", "Some(Crash)"] {
+            if !peer(in t, inout at, in kind)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    Option::None
+}

@@ -46,15 +46,15 @@ fn main() {
 }
 
 /// The divergence edits, one per ported module: (module, from, to). The
-/// test each must fail is in tests/divergence.rs (BUILD.bazel mirrors the
-/// edits; port/check.sh runs the check under Cargo).
+/// matching checks live in the Vesper divergence suite. BUILD.bazel and
+/// the Aspect Cargo task use the same edits.
 #[cfg(feature = "vesper-port-divergent")]
 const EDITS: &[(&str, &str, &str)] = &[
     // d3d12: NON_PIXEL_SHADING also covers pixel shading.
     (
         "d3d12",
-        "bits = bits | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING;",
-        "bits = bits | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;",
+        "bits = bits | (SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING);",
+        "bits = bits | (SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING);",
     ),
     // graph: overlapping uses with different explicit layouts are accepted.
     (
@@ -73,8 +73,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // plan (assembly): every planner signal is one fence value too high.
     (
         "assemble",
-        "b: get64(in value_of, p)",
-        "b: wrapping_add(get64(in value_of, p), 1)",
+        "b: get64(in value_of.as_slice(), p)",
+        "b: get64(in value_of.as_slice(), p) +% 1",
     ),
     // multi_backend: COPY maps to the Metal dispatch stage, not blit.
     (
@@ -85,8 +85,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // lifecycle: a completion at the observed value is not stale.
     (
         "lifecycle",
-        "if value <= get64(in l.observed, index) {",
-        "if value < get64(in l.observed, index) {",
+        "if value <= get64(in l.observed.as_slice(), index) {",
+        "if value < get64(in l.observed.as_slice(), index) {",
     ),
     // recording: the first-queue-only mode publishes every queue.
     (

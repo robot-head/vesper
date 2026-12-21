@@ -1,0 +1,174 @@
+// Stage 2 supplies the CLI with positioned checker lines. Parse a whole
+// response before emitting anything so incomplete or non-source failures
+// keep the compiler's original text.
+use @vesper-std/fmt::parse_u64;
+use @vesper/check-data::diag::{DiagRow, RelRow, diags_new};
+use @vesper/check-data::util::n32;
+use @vesper/check-lower-input::post::post_new;
+
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const SEPARATOR: Str = ": ";
+const BYTE_LOCATION: Str = " (bytes ";
+const CLOSE: u8 = 41;
+const SOURCE_OFFSET_MASK: u64 = 4294967295;
+pub const DIAGNOSTIC_CODE_LEN: u64 = 5;
+const DIAGNOSTIC_KIND: Str = "E";
+const DIAGNOSTIC_LOCATION: Str = " at ";
+const DIAGNOSTIC_RANGE: Str = "..";
+
+fn code_line(in line: Slice[u8]) -> bool {
+    let kind = DIAGNOSTIC_KIND.as_bytes();
+    if line.len() <= DIAGNOSTIC_CODE_LEN || !line[0..kind.len()].eq(in kind) {
+        return false;
+    }
+    match parse_u64(in line[kind.len()..DIAGNOSTIC_CODE_LEN]) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// A checked error ends in a pair of packed decimal positions. Parse
+// from the right so a message can itself include a location.
+fn location(in line: Slice[u8], in marker: Slice[u8], minimum: u64) -> Option[(u64, u64, u64)] {
+    let range = DIAGNOSTIC_RANGE.as_bytes();
+    let mut at = line.len();
+    while at > minimum +% marker.len() {
+        at = at -% 1;
+        let message_end = at -% marker.len();
+        if !line[message_end..at].eq(in marker) {
+            continue;
+        }
+        let mut split = at;
+        while split +% range.len() < line.len() {
+            let next = split +% range.len();
+            if line[split..next].eq(in range) {
+                let start = match parse_u64(in line[at..split]) {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => return Option::None,
+                };
+                let end = match parse_u64(in line[next..line.len()]) {
+                    Result::Ok(n) => n,
+                    Result::Err(_) => return Option::None,
+                };
+                return Option::Some((message_end, start, end));
+            }
+            split = split +% 1;
+        }
+        break;
+    }
+    Option::None
+}
+
+pub fn checked_location(in line: Slice[u8]) -> Option[(u64, u64, u64)] {
+    if !code_line(in line) || line.try_get(DIAGNOSTIC_CODE_LEN) != Option::Some(SPACE) {
+        return Option::None;
+    }
+    location(in line, in DIAGNOSTIC_LOCATION.as_bytes(), DIAGNOSTIC_CODE_LEN +% 1)
+}
+
+fn byte_location(in line: Slice[u8]) -> Option[(u64, u64, u64)] {
+    let end = line.len() -% 1;
+    if line.try_get(end) != Option::Some(CLOSE) {
+        return Option::None;
+    }
+    location(in line[0..end], in BYTE_LOCATION.as_bytes(), 1)
+}
+
+fn line_end(in text: Slice[u8], begin: u64) -> u64 {
+    let mut end = begin;
+    while end < text.len() && text.try_get(end) != Option::Some(NEWLINE) {
+        end = end +% 1;
+    }
+    end
+}
+
+// Compiler spans carry the module number in their high word and the
+// joined package offset in the low word. Localize the latter through the
+// driver's graph, exactly as for the initial package check.
+fn joined_range(start: u64, end: u64) -> Option[(u64, u64)] {
+    if start > end || (start & ~SOURCE_OFFSET_MASK) != (end & ~SOURCE_OFFSET_MASK) {
+        return Option::None;
+    }
+    Option::Some((start & SOURCE_OFFSET_MASK, end & SOURCE_OFFSET_MASK))
+}
+
+pub fn checked_fields(in text: Slice[u8]) -> Option[(u64, ChunkSeq[u8])] {
+    let mut d = diags_new();
+    let mut pos: u64 = 0;
+    while pos < text.len() {
+        let limit = line_end(in text, pos);
+        let line = text[pos..limit];
+        if !code_line(in line) {
+            return Option::None;
+        }
+        let code_end = DIAGNOSTIC_CODE_LEN;
+        let sep_end = code_end +% SEPARATOR.as_bytes().len();
+        let bytes = line.len() >= sep_end && line[code_end..sep_end].eq(in SEPARATOR.as_bytes());
+        let first = if bytes {
+            sep_end
+        } else {
+            DIAGNOSTIC_CODE_LEN +% 1
+        };
+        let span = if bytes {
+            byte_location(in line)
+        } else {
+            checked_location(in line)
+        };
+        let (last, from, to) = span?;
+        let (start, stop) = joined_range(from, to)?;
+        if first >= last {
+            return Option::None;
+        }
+        let code_a = d.text.len();
+        d.text.extend(in line[0..DIAGNOSTIC_CODE_LEN]);
+        let msg_a = d.text.len();
+        d.text.extend(in line[first..last]);
+        let msg_b = d.text.len();
+        let ra = n32(d.rel.len());
+        pos = limit +% 1;
+        let mut help_a = msg_b;
+        let mut help = false;
+        while pos < text.len() {
+            let next = line_end(in text, pos);
+            let note = text[pos..next];
+            if code_line(in note) {
+                break;
+            }
+            if let Option::Some((end, lo, hi)) = byte_location(in note) {
+                if help {
+                    return Option::None;
+                }
+                let (left, right) = joined_range(lo, hi)?;
+                let a = d.text.len();
+                d.text.extend(in note[0..end]);
+                help_a = d.text.len();
+                d.rel.push(RelRow { a, b: help_a, start: left, stop: right });
+            } else if !note.is_empty() {
+                if help {
+                    d.text.push(NEWLINE);
+                }
+                help = true;
+                d.text.extend(in note);
+            }
+            pos = next +% 1;
+        }
+        d.rows.push(DiagRow {
+            code_a,
+            msg_a,
+            msg_b,
+            help_a,
+            end: d.text.len(),
+            start,
+            stop,
+            ra,
+            rn: n32(d.rel.len()) -% ra,
+        });
+    }
+    if d.len() == 0 {
+        return Option::None;
+    }
+    let mut post = post_new();
+    post.add_diags(in d);
+    Option::Some(post.fields())
+}

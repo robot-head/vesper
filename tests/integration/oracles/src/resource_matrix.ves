@@ -1,0 +1,273 @@
+// Independent expectations for the production Lean worker. A request
+// occupies exactly one stage, carries the next sequence number and
+// contributes to one of the worker's terminal counters.
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+use self::resource_wire::fixtures;
+
+const VALUE: Str = "\"Evaluation\"";
+const VALIDATION: Str = "\"ValidationError\"";
+const SEMANTIC: Str = "\"CheckSemantic\"";
+const PROFILE: Str = "\"CheckProfile\"";
+const INVOCATION: Str = "\"InvocationError\"";
+const ADMISSION: Str = "\"EvalAdmissionError\"";
+const REQUESTS: u64 = 38;
+const MAX_WIRE: u64 = 67108864;
+const HASH_DIGITS: u64 = 64;
+const EMPTY: Str = "[]";
+const UNIT: Str = r#"{"Completed":["Unit"]}"#;
+const HANDLE: Str = r#"{"Completed":[{"Handle":0}]}"#;
+const EXHAUSTED: Str = "\"FuelExhausted\"";
+const MINT: Str = r#"[{"action":"Mint","site":1,"id":0}]"#;
+const OWNER: Str = r#"[{"id":0,"mint_site":1}]"#;
+const LIVE: Str = r#"[{"mint_site":1,"live":true}]"#;
+const CONSUMED: Str = r#"[{"mint_site":1,"live":false}]"#;
+
+struct Cursor {
+    at: u64,
+    next: u64,
+}
+
+fn stage(in t: Slice[u8], inout c: Cursor, in expected: Str) -> Option[bool] {
+    let sequence = word(in t, inout c.at)?;
+    let valid = sequence == c.next && exact(in t, inout c.at, in expected)?;
+    c.next = c.next +% 1;
+    Option::Some(valid)
+}
+
+fn execution(
+    in t: Slice[u8],
+    inout c: Cursor,
+    in result: Str,
+    transitions: u64,
+    in events: Str,
+    in owners: Str,
+    in ledger: Str,
+) -> Option[(u64, u64)] {
+    if !stage(in t, inout c, in VALUE)? {
+        return Option::None;
+    }
+    let checked = block(in t, inout c.at)?;
+    if !exact(in t, inout c.at, in result)?
+        || word(in t, inout c.at)? != transitions
+        || !exact(in t, inout c.at, in events)?
+        || !exact(in t, inout c.at, in owners)?
+        || !exact(in t, inout c.at, in ledger)?
+    {
+        return Option::None;
+    }
+    Option::Some(checked)
+}
+
+fn pure(in t: Slice[u8], inout c: Cursor, in result: Str, transitions: u64) -> Option[(u64, u64)] {
+    execution(in t, inout c, in result, transitions, in EMPTY, in EMPTY, in EMPTY)
+}
+
+fn values(in t: Slice[u8], inout c: Cursor) -> Option[bool] {
+    let (a, b) = pure(in t, inout c, in UNIT, 0)?;
+    let checked = t[a..b];
+    if find(in checked, in r#""result_type":["Unit"]"#.as_bytes()).is_none()
+        || find(in checked, in r#""source_stats":{"nodes":1,"depth":1,"#.as_bytes()).is_none()
+    {
+        return Option::Some(false);
+    }
+    let _natural = pure(in t, inout c, in r#"{"Completed":[{"Nat":"18446744073709551615"}]}"#, 0)?;
+    let (first, last) = pure(in t, inout c, in r#"{"Completed":[{"Nat":"7"}]}"#, 2)?;
+    let _prefix = pure(in t, inout c, in EXHAUSTED, 1)?;
+    let (x, y) = pure(in t, inout c, in r#"{"Completed":[{"Nat":"11"}]}"#, 2)?;
+    Option::Some(
+        find(in t[first..last], in r#""uses":[true,false]"#.as_bytes()).is_some()
+            && t[first..last].eq(in t[x..y])
+    )
+}
+
+fn ownership(in t: Slice[u8], inout c: Cursor) -> Option[(u64, u64)] {
+    let _returned = execution(
+        in t,
+        inout c,
+        in HANDLE,
+        1,
+        in r#"[{"action":"Mint","site":0,"id":0}]"#,
+        in r#"[{"id":0,"mint_site":0}]"#,
+        in r#"[{"mint_site":0,"live":true}]"#,
+    )?;
+    let _consumed = execution(
+        in t,
+        inout c,
+        in UNIT,
+        3,
+        in r#"[{"action":"Mint","site":1,"id":0},{"action":"Consume","site":2,"id":0}]"#,
+        in EMPTY,
+        in CONSUMED,
+    )?;
+    let _short = execution(in t, inout c, in EXHAUSTED, 2, in MINT, in OWNER, in LIVE)?;
+    let _stopped = pure(in t, inout c, in EXHAUSTED, 0)?;
+    let _terminal = pure(in t, inout c, in UNIT, 0)?;
+    let _sequential = execution(
+        in t,
+        inout c,
+        in UNIT,
+        7,
+        in r#"[{"action":"Mint","site":2,"id":0},{"action":"Consume","site":3,"id":0},{"action":"Mint","site":6,"id":1},{"action":"Consume","site":7,"id":1}]"#,
+        in EMPTY,
+        in r#"[{"mint_site":2,"live":false},{"mint_site":6,"live":false}]"#,
+    )?;
+    let (a, b) = execution(
+        in t,
+        inout c,
+        in HANDLE,
+        3,
+        in r#"[{"action":"Mint","site":2,"id":0}]"#,
+        in r#"[{"id":0,"mint_site":2}]"#,
+        in r#"[{"mint_site":2,"live":true}]"#,
+    )?;
+    let (x, y) = execution(
+        in t,
+        inout c,
+        in HANDLE,
+        3,
+        in r#"[{"action":"Mint","site":3,"id":0}]"#,
+        in r#"[{"id":0,"mint_site":3}]"#,
+        in r#"[{"mint_site":3,"live":true}]"#,
+    )?;
+    if !t[a..b].eq(in t[x..y]) {
+        return Option::None;
+    }
+    let _pair = pure(in t, inout c, in r#"{"Completed":[{"Nat":"7"},{"Nat":"9"},"Pair"]}"#, 2)?;
+    let _unpacked = execution(
+        in t,
+        inout c,
+        in UNIT,
+        9,
+        in r#"[{"action":"Mint","site":1,"id":0},{"action":"Mint","site":3,"id":1},{"action":"Consume","site":11,"id":1},{"action":"Consume","site":13,"id":0}]"#,
+        in EMPTY,
+        in r#"[{"mint_site":1,"live":false},{"mint_site":3,"live":false}]"#,
+    )?;
+    Option::Some((a, b))
+}
+
+fn refusals(in t: Slice[u8], inout c: Cursor, in branch: Slice[u8]) -> Option[bool] {
+    for error in [
+        r#"{"kind":"UnknownVariable","site":0,"slot":0}"#,
+        r#"{"kind":"LiteralOutOfRange","site":0,"slot":null}"#,
+        r#"{"kind":"UnusedLinear","site":0,"slot":0}"#,
+        r#"{"kind":"DuplicateUse","site":2,"slot":0}"#,
+        r#"{"kind":"TypeMismatch","site":0,"slot":null}"#,
+        r#"{"kind":"FieldModality","site":2,"slot":null}"#,
+        r#"{"kind":"BranchOwnership","site":2,"slot":0}"#,
+    ] {
+        if !stage(in t, inout c, in SEMANTIC)?
+            || !exact(in t, inout c.at, in error)?
+            || word(in t, inout c.at)? == 0
+        {
+            return Option::Some(false);
+        }
+    }
+    for reason in [r#"{"AffineBranchDemand":[4,0]}"#, r#"{"TypeBound":[0,"Nodes"]}"#] {
+        if !stage(in t, inout c, in PROFILE)? || !exact(in t, inout c.at, in reason)? {
+            return Option::Some(false);
+        }
+    }
+    for error in [
+        "\"InvalidLimits\"",
+        "\"RawNodes\"",
+        r#"{"DuplicateSite":0}"#,
+        r#"{"NoncopyInput":0}"#,
+    ] {
+        if !stage(in t, inout c, in VALIDATION)? || !exact(in t, inout c.at, in error)? {
+            return Option::Some(false);
+        }
+    }
+    for error in [
+        r#"{"InputCount":[1,0]}"#,
+        r#"{"InputValue":[0,"Shape"]}"#,
+        r#"{"InputValue":[0,"Handle"]}"#,
+        r#"{"InputValue":[0,"NaturalRange"]}"#,
+        r#"{"Capacity":"InitialValues"}"#,
+    ] {
+        if !stage(in t, inout c, in INVOCATION)? {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout c.at)?;
+        if !t[a..b].eq(in branch) || !exact(in t, inout c.at, in error)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        stage(in t, inout c, in ADMISSION)? && exact(in t, inout c.at, in r#"{"FuelBound":[4,3]}"#)?
+    )
+}
+
+fn prefixes(in t: Slice[u8], inout c: Cursor) -> Option[bool] {
+    let _resources = execution(
+        in t,
+        inout c,
+        in r#"{"ResourceLimit":{"Resources":[2,1]}}"#,
+        4,
+        in r#"[{"action":"Mint","site":2,"id":0},{"action":"Consume","site":3,"id":0}]"#,
+        in EMPTY,
+        in r#"[{"mint_site":2,"live":false}]"#,
+    )?;
+    let _events = execution(
+        in t,
+        inout c,
+        in r#"{"ResourceLimit":{"Events":[2,1]}}"#,
+        2,
+        in MINT,
+        in OWNER,
+        in LIVE,
+    )?;
+    let _limited = execution(
+        in t,
+        inout c,
+        in r#"{"ResourceLimit":{"Capacity":"ValueNodes"}}"#,
+        3,
+        in MINT,
+        in OWNER,
+        in LIVE,
+    )?;
+    let _grown = execution(
+        in t,
+        inout c,
+        in UNIT,
+        6,
+        in r#"[{"action":"Mint","site":1,"id":0},{"action":"Consume","site":12,"id":0}]"#,
+        in EMPTY,
+        in CONSUMED,
+    )?;
+    Option::Some(true)
+}
+
+fn evidence(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != 1 || word(in t, inout at)? != REQUESTS {
+        return Option::Some(false);
+    }
+    // Total, validation, semantic, profile, invocation, admission, evaluation.
+    for count in [REQUESTS, 4u64, 7u64, 2u64, 5u64, 1u64, 19u64] {
+        if word(in t, inout at)? != count {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout at)? > MAX_WIRE || word(in t, inout at)? == 0 {
+        return Option::Some(false);
+    }
+    let (first, last) = block(in t, inout at)?;
+    Option::Some(last -% first == HASH_DIGITS)
+}
+
+pub fn matrix(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !fixtures(in t, inout at)? {
+        return Option::Some(false);
+    }
+    let mut c = Cursor { at, next: 0 };
+    if !values(in t, inout c)? {
+        return Option::Some(false);
+    }
+    let (a, b) = ownership(in t, inout c)?;
+    let passed = refusals(in t, inout c, in t[a..b])?
+        && prefixes(in t, inout c)?
+        && c.next == REQUESTS
+        && evidence(in t, inout c.at)?;
+    at = c.at;
+    Option::Some(passed)
+}

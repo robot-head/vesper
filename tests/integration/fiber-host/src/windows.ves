@@ -1,0 +1,190 @@
+// The native x64 probes run on real fibers and report the thread
+// environment block after each switch. A host stack can grow down,
+// but its reservation, base and overflow guarantee must stay fixed.
+use @vesper-std/bytes::ascii::{DIGIT_NINE, DIGIT_ZERO, NEWLINE};
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::reader::{consume, line, natural};
+
+const STACK: Str = "stack_layout_and_guard";
+const GUARD: Str = "host_touch_of_the_guard_page_faults_and_is_not_attributed_to_a_fiber";
+const OVERFLOW: Str = "fiber_overflow_is_a_stack_overflow_reported_for_that_fiber";
+const ACCESS: Str = "access_violation_in_a_resumed_fiber_is_reported_with_its_identity";
+const CLASSIFY: Str = "fault_classification";
+const TEB: Str = "teb_stack_limits_are_owned_by_each_context";
+const CLOBBER: Str = "windows_register_probe_detects_clobbering";
+const NEW_FIBER: Str = "a_new_fiber_starts_poison_free_and_running";
+const ALIGNMENT: u64 = 16;
+const HOST_SAMPLES: u64 = 6;
+const COMPLETE: u64 = 0;
+const OWN_CONTEXT: u64 = 1;
+const STATUS_GUARD: u64 = 0x80000001;
+const STATUS_OVERFLOW: u64 = 0xc00000fd;
+const STATUS_ACCESS: u64 = 0xc0000005;
+const PARTIAL_CLOBBER: u64 = 4;
+const HIGH_HALF: u64 = 1;
+const REGISTER_CHECKS: u64 = 28;
+const PARKED: Str = "probe: fiber ";
+const WHO: Str = "vesper fiber ";
+const ACCESS_DIAGNOSTIC: Str = " faulted: exception 0xc0000005";
+const OVERFLOW_DIAGNOSTIC: Str = "faulted: exception 0xc00000fd";
+
+fn stack(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let page = natural(in trace, inout at)?;
+    let reserve = natural(in trace, inout at)?;
+    let guard = natural(in trace, inout at)?;
+    let base = natural(in trace, inout at)?;
+    let top = natural(in trace, inout at)?;
+    let allocation = natural(in trace, inout at)?;
+    let control = natural(in trace, inout at)?;
+    Option::Some(
+        page > 0
+            && (page & (page -% 1)) == 0
+            && guard == reserve +% page
+            && base >= guard
+            && base -% guard == allocation
+            && (base & (page -% 1)) == 0
+            && top % ALIGNMENT == 0
+            && control == 0
+    )
+}
+
+fn access(in message: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let start = find(in message, in PARKED.as_bytes())?;
+    if start > 0 && message.try_get(start -% 1)? != NEWLINE {
+        return Option::Some(false);
+    }
+    let first = start +% PARKED.as_bytes().len();
+    let mut end = first;
+    while end < message.len() {
+        let byte = message.try_get(end)?;
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            break;
+        }
+        end = end +% 1;
+    }
+    if end == first {
+        return Option::Some(false);
+    }
+    let mut failure = ChunkSeq::new[u8]();
+    failure.extend(in WHO.as_bytes());
+    failure.extend(in message[first..end]);
+    failure.extend(in ACCESS_DIAGNOSTIC.as_bytes());
+    Option::Some(find(in message, in failure.as_slice()).is_some())
+}
+
+fn exception(in name: Str, in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let mut at: u64 = 0;
+    if name == GUARD {
+        // Wine can resume a guard violation after removing the one-shot guard.
+        // In either environment a host fault must have no fiber attribution.
+        let wine = consume(in trace, inout at, in "true\n");
+        if wine {
+            let _code = line(in trace, inout at)?;
+        } else if !consume(in trace, inout at, in "false\n")
+            || natural(in trace, inout at)? != STATUS_GUARD
+        {
+            return Option::Some(false);
+        }
+        return Option::Some(
+            find(in trace[at..trace.len()], in "vesper fiber".as_bytes()).is_none()
+        );
+    }
+    let code = natural(in trace, inout at)?;
+    let message = trace[at..trace.len()];
+    if name == OVERFLOW {
+        return Option::Some(
+            code == STATUS_OVERFLOW && find(in message, in OVERFLOW_DIAGNOSTIC.as_bytes()).is_some()
+        );
+    }
+    Option::Some(code == STATUS_ACCESS && access(in message)?)
+}
+
+struct Limits {
+    base: u64,
+    low: u64,
+    allocation: u64,
+    reserve: u64,
+}
+
+fn limits(in trace: Slice[u8], inout at: u64) -> Option[Limits] {
+    let base = natural(in trace, inout at)?;
+    let low = natural(in trace, inout at)?;
+    let allocation = natural(in trace, inout at)?;
+    let reserve = natural(in trace, inout at)?;
+    Option::Some(Limits { base, low, allocation, reserve })
+}
+
+fn fiber(in trace: Slice[u8], inout at: u64, reserve: u64, size: u64) -> Option[u64] {
+    let current = limits(in trace, inout at)?;
+    if current.allocation >= current.low
+        || current.low >= current.base
+        || current.reserve != reserve
+        || current.base -% current.low != size
+        || natural(in trace, inout at)? != OWN_CONTEXT
+    {
+        return Option::None;
+    }
+    Option::Some(current.base)
+}
+
+fn ownership(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    if !consume(in trace, inout at, in "true\n") {
+        return Option::Some(false);
+    }
+    let reserve = natural(in trace, inout at)?;
+    let size = natural(in trace, inout at)?;
+    let host = limits(in trace, inout at)?;
+    for _ in 0..HOST_SAMPLES {
+        let current = limits(in trace, inout at)?;
+        if current.base != host.base
+            || current.allocation != host.allocation
+            || current.reserve != host.reserve
+            || current.low > host.low
+            || current.low <= current.allocation
+        {
+            return Option::Some(false);
+        }
+    }
+    let a = fiber(in trace, inout at, reserve, size)?;
+    let b = fiber(in trace, inout at, reserve, size)?;
+    Option::Some(
+        a != host.base
+            && b != host.base
+            && a != b
+            && a == fiber(in trace, inout at, reserve, size)?
+            && b == fiber(in trace, inout at, reserve, size)?
+            && natural(in trace, inout at)? == COMPLETE
+            && natural(in trace, inout at)? == COMPLETE
+            && consume(in trace, inout at, in "None\n")
+    )
+}
+
+fn clobber(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        natural(in trace, inout at)? == 0
+            && natural(in trace, inout at)? == PARTIAL_CLOBBER
+            && natural(in trace, inout at)? == HIGH_HALF
+            && natural(in trace, inout at)? == REGISTER_CHECKS
+    )
+}
+
+pub fn windows(in name: Str, in trace: Slice[u8]) -> bool eff [Alloc] {
+    if name == GUARD || name == OVERFLOW || name == ACCESS {
+        return exception(in name, in trace) == Option::Some(true);
+    }
+    let mut at: u64 = 0;
+    let passed = if name == STACK {
+        stack(in trace, inout at)
+    } else if name == CLASSIFY {
+        Option::Some(consume(in trace, inout at, in "true\ntrue\nfalse\nfalse\nNone\n"))
+    } else if name == NEW_FIBER {
+        Option::Some(consume(in trace, inout at, in "Parked\n"))
+    } else if name == TEB {
+        ownership(in trace, inout at)
+    } else if name == CLOBBER {
+        clobber(in trace, inout at)
+    } else {
+        Option::None
+    };
+    passed == Option::Some(true) && at == trace.len()
+}

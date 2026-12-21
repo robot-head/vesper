@@ -1,0 +1,15 @@
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+
+extern uint64_t hosted_fixture_result(void);
+extern _Atomic uint64_t vesper_seq_live;
+
+int main(void) {
+    const int repetitions = 100;
+    for (int i = 0; i < repetitions; ++i) {
+        assert(hosted_fixture_result() == EXPECTED_RESULT);
+        assert(vesper_seq_live == 0);
+    }
+    return 0;
+}

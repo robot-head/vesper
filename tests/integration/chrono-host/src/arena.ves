@@ -1,0 +1,185 @@
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+const CHECKPOINT: Str = "checkpoints_share_shards_and_writes_copy_one_shard";
+const DELTAS: Str = "deltas_replay_epochs_onto_a_replica";
+const GEOMETRY: Str = "bad_geometry_is_rejected";
+const SNAPSHOT: Str = "arena_deltas_are_snapshot_epochs";
+const TRACKING: Str = "kernel_write_tracking_is_probed_and_reported";
+const EVICTION: Str = "keyframes_keep_the_newest_state_rebuildable_after_slot_eviction";
+const DIRTY: Str = "[0, 2, 3]";
+const ZERO: Str = "[0, 0, 0, 0, 0]";
+const WORLD: Str = "world";
+const MUTATED: Str = "[0]";
+const BOUNDS: Str = "Err(OutOfBounds {";
+const HELLO: Str = "hello";
+const SPAN: Str = "span";
+const AGAIN: Str = "again";
+const SHAPE: Str = "Err(ShapeMismatch)";
+const EPOCH: Str = "Err(EpochMismatch { expected: 1, found: 2 })";
+const BAD_SHARD: Str = "Some(BadShard(";
+const DUPLICATE: Str = "Err(BadShard(3))";
+const PAST_END: Str = "Err(BadShard(16))";
+const BAD_GEOMETRY: Str = "Some(BadGeometry {";
+const WINDOWS: Str = "WindowsWriteWatch";
+const PROTECT: Str = "MprotectFaults";
+const SOFT: Str = "SoftDirty";
+const USERFAULT: Str = "UserfaultfdWriteProtect";
+const ALLOWED: Str = "Some(true)";
+const DENIED: Str = "Some(false)";
+const EARLIEST: Str = "only in epoch one";
+const NO_KEYFRAME: Str = "NoKeyframe";
+
+const SHARDS: u64 = 65;
+const RAW_SHARD: u64 = 4096;
+const INDEX_BYTES: u64 = 4;
+const HEADER_DIGEST_BOUND: u64 = 72;
+const CORRUPT_STRIDE: u64 = 97;
+const DELTA_COUNT: u64 = 5;
+const CUTS: u64 = 4;
+const BAD_SHAPES: u64 = 4;
+const SLOTS: u64 = 4;
+const EPOCHS: u64 = 11;
+
+fn checkpoint(inout r: Reader, in data: Slice[u8]) -> bool {
+    let setup = number(inout r, in data) == SHARDS
+        && text(inout r, in data, in DIRTY)
+        && number(inout r, in data) == 1
+        && text(inout r, in data, in DIRTY)
+        && flag(inout r, in data, true)
+        && number(inout r, in data) == SHARDS;
+    if !setup {
+        return false;
+    }
+    let copies = number(inout r, in data);
+    number(inout r, in data) == copies +% 1
+        && number(inout r, in data) == copies +% 1
+        && number(inout r, in data) == SHARDS -% 1
+        && text(inout r, in data, in ZERO)
+        && text(inout r, in data, in WORLD)
+        && text(inout r, in data, in MUTATED)
+        && flag(inout r, in data, true)
+        && variant(inout r, in data, in BOUNDS)
+        && text(inout r, in data, in HELLO)
+        && text(inout r, in data, in ZERO)
+        && text(inout r, in data, in SPAN)
+        && text(inout r, in data, in ZERO)
+        && number(inout r, in data) == 1
+        && flag(inout r, in data, true)
+        && text(inout r, in data, in AGAIN)
+        && text(inout r, in data, in SHAPE)
+}
+
+fn deltas(inout r: Reader, in data: Slice[u8]) -> bool {
+    let mut first: u64 = 0;
+    for i in 0..DELTA_COUNT {
+        let shards = number(inout r, in data);
+        let dirty = number(inout r, in data);
+        if shards != dirty || shards != 3 || !same(inout r, in data) {
+            return false;
+        }
+        let size = number(inout r, in data);
+        if size > HEADER_DIGEST_BOUND +% shards *% (RAW_SHARD +% INDEX_BYTES) {
+            return false;
+        }
+        if i == 0 {
+            first = size;
+        }
+    }
+    if first == 0
+        || !same(inout r, in data)
+        || !text(inout r, in data, in EPOCH)
+        || !text(inout r, in data, in SHAPE)
+    {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < first {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+        i = i +% CORRUPT_STRIDE;
+    }
+    for _ in 0..CUTS {
+        if !flag(inout r, in data, true) {
+            return false;
+        }
+    }
+    variant(inout r, in data, in BAD_SHARD)
+        && text(inout r, in data, in DUPLICATE)
+        && text(inout r, in data, in PAST_END)
+}
+
+fn tracking(inout r: Reader, in data: Slice[u8]) -> bool {
+    let windows = number(inout r, in data);
+    let linux = number(inout r, in data);
+    let count = number(inout r, in data);
+    if windows > 1 || linux > 1 || count > data.len() {
+        return false;
+    }
+    let mut active: u64 = 0;
+    let mut soft = false;
+    let mut fault = false;
+    for _ in 0..count {
+        let tag = frame(inout r, in data);
+        let mechanism = data[tag.lo..tag.hi];
+        let used = number(inout r, in data);
+        let exercised = number(inout r, in data);
+        let result = frame(inout r, in data);
+        let permission = data[result.lo..result.hi];
+        let permits = permission.eq(in ALLOWED.as_bytes());
+        if used > 1 || exercised > 1 {
+            return false;
+        }
+        if used == 1 {
+            let host = if windows == 1 { WINDOWS } else { PROTECT };
+            if !mechanism.eq(in host.as_bytes()) || exercised != 1 || !permits {
+                return false;
+            }
+            active = active +% 1;
+        }
+        if mechanism.eq(in SOFT.as_bytes()) {
+            soft = exercised == 1 && (permits || permission.eq(in DENIED.as_bytes()));
+        }
+        if mechanism.eq(in USERFAULT.as_bytes()) {
+            fault = true;
+        }
+    }
+    active == 1 && (linux == 0 || (soft && fault))
+}
+
+pub fn arena(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == CHECKPOINT {
+        return checkpoint(inout r, in data);
+    }
+    if name == DELTAS {
+        return deltas(inout r, in data);
+    }
+    if name == GEOMETRY {
+        for _ in 0..BAD_SHAPES {
+            if !variant(inout r, in data, in BAD_GEOMETRY) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == SNAPSHOT {
+        return same(inout r, in data);
+    }
+    if name == TRACKING {
+        return tracking(inout r, in data);
+    }
+    if name == EVICTION {
+        for epoch in 0..EPOCHS {
+            if number(inout r, in data) != epoch +% 1 {
+                return false;
+            }
+        }
+        return number(inout r, in data) == SLOTS
+            && same(inout r, in data)
+            && text(inout r, in data, in EARLIEST)
+            && text(inout r, in data, in NO_KEYFRAME)
+            && text(inout r, in data, in NO_KEYFRAME)
+            && same(inout r, in data);
+    }
+    false
+}

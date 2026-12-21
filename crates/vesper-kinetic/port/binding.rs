@@ -2382,13 +2382,14 @@ pub fn couple_substep(pos: &mut [f32], prev: &mut [f32], p_inv_mass: &[f32], nb:
 }
 
 /// Calls `coupled_world_hash_into` of the Vesper library `kinetic` (`vesper_kinetic_coupled_world_hash_into`).
-pub fn coupled_world_hash_into(w: &vesper__kinetic__coupled__CoupledWorld, rigid: &vesper__kinetic__rigid_1world__RigidWorld, soft: &mut vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
+pub fn coupled_world_hash_into(w: &vesper__kinetic__coupled__CoupledWorld, rigid: &vesper__kinetic__rigid_1world__RigidWorld, soft: &vesper__kinetic__soft_1world__SoftWorld, dst: &mut [u8]) -> bool {
     let mut arg_w = w.words;
     let mut arg_rigid = rigid.words;
+    let mut arg_soft = soft.words;
     // SAFETY: `vesper_kinetic_coupled_world_hash_into` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_coupled_world_hash_into(arg_w.as_mut_ptr(), arg_rigid.as_mut_ptr(), soft.words.as_mut_ptr(), view_dst) });
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_kinetic_coupled_world_hash_into(arg_w.as_mut_ptr(), arg_rigid.as_mut_ptr(), arg_soft.as_mut_ptr(), view_dst) });
     raw != 0
 }
 

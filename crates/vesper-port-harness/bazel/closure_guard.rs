@@ -1,6 +1,6 @@
-//! Bazel half of the seed-copy guard (see BUILD.bazel and
-//! tests/closure_guard.rs): each file is the `genquery` result listing the
-//! `vesper_port_object` targets in a dependency closure.
+//! Bazel half of the dependency guard (see BUILD.bazel and
+//! tests/integration/port-harness/src/closure_guard.ves). Each file lists the
+//! `vesper_port_object` targets a `genquery` finds in a dependency closure.
 fn ports(var: &str) -> Vec<String> {
     let path = std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set"));
     std::fs::read_to_string(&path)
@@ -14,18 +14,29 @@ fn ports(var: &str) -> Vec<String> {
 
 #[test]
 fn linked_rust_and_verified_backend_link_no_port_object() {
-    for var in [
-        "PORTS_IN_NATIVE_LINK",
-        "PORTS_IN_FIBER_ABI",
-        "PORTS_IN_CODEGEN_VERIFIED",
-    ] {
+    for var in ["PORTS_IN_NATIVE_LINK", "PORTS_IN_CODEGEN_VERIFIED"] {
         assert_eq!(
             ports(var),
             Vec::<String>::new(),
-            "{var}: a port object is in the closure; crates inside the linked Rust closure \
-             must depend on the seed package (docs/maintenance/porting-a-crate.md)"
+            "{var}: unexpected port object in the dependency closure"
         );
     }
+}
+
+#[test]
+fn the_fiber_abi_links_exactly_the_pulse_objects() {
+    let mut fiber = ports("PORTS_IN_FIBER_ABI");
+    let mut pulse = ports("PORTS_IN_PULSE");
+    let package = "//crates/vesper-pulse:";
+    assert!(pulse.iter().all(|label| label.starts_with(package)));
+    assert!(
+        pulse
+            .iter()
+            .any(|label| label == "//crates/vesper-pulse:pulse_vesper")
+    );
+    pulse.sort();
+    fiber.sort();
+    assert_eq!(fiber, pulse);
 }
 
 #[test]

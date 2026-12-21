@@ -4,14 +4,16 @@ These traces are the executable specification of `CacheBTree[K, V]` and
 `ChunkSeq[T]` (manuscript §13.5). An implementation passes when it replays every
 trace and produces exactly the recorded result for every line.
 
-The Rust test `tests/collections_conformance.rs` regenerates each file from its
-seed with a standard-library oracle and fails if the checked-in bytes differ
-(`VESPER_BLESS=1` rewrites them; review the diff before committing). The Vesper
-implementations in `@vesper-std/collections` (`CacheBTree` and `RadixSeq`) are
-checked against the same traces by `packages/vesper-std/tests` and
-`crates/vesper-cli-tests/tests/std_models.rs`.
+The Vesper suite in `tests/integration/allocator` checks every file against
+the standard-library oracle in `examples/alloc-observe/traces.rs`. It also
+replays the tree operations on the host allocator and checks its structural
+invariants after each mutation. Run `aspect ci test-allocator` to compare the
+traces. Set `VESPER_BLESS=1` to regenerate the fixtures and review the diff
+before committing. The `@vesper-std/collections` tests in
+`packages/vesper-std/tests` use the same seeds to check `CacheBTree` and
+`RadixSeq`.
 
-Format: one operation per line, `OP ARGS => RESULT`. `#` lines are comments.
+Each line records one operation as `OP ARGS => RESULT`. `#` lines are comments.
 All numbers are unsigned decimal `u64`. `none` is an absent value.
 
 ## `cache_btree_*.trace` (oracle `BTreeMap<u64, u64>`, canonical order)

@@ -143,8 +143,9 @@ masks are bit sets with `and`, `or`, `xor`, `and_not`, `!`, `count_ones`.
 Rust's SVE and RVV intrinsics are unstable, so the backends are stable `asm!`
 in `src/vvec/sve.rs` and `src/vvec/rvv.rs`, each with a register and memory
 contract. Vector values cross operations through memory, so the per-op API is
-a reference shape, not a fast path. The tests (`tests/vvec.rs`) compare every
-operation and both scanners with the scalar reference at the profile's own
-length; `.github/workflows/scalable-vectors.yml` runs them under QEMU user mode
+a reference implementation. The Vesper suite in `tests/integration/simd` reads
+observations from `tests/host/vvec.rs` and compares each operation and both
+scanners with the scalar reference at the profile's own vector length.
+`.github/workflows/scalable-vectors.yml` runs the suite under QEMU user mode
 at SVE 128/256/384/512/2048 bits and RVV VLEN 128/256/512/1024. The RVV
 matrix covers QEMU 8 and 10. These runs check functional behaviour.

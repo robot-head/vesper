@@ -1,0 +1,177 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-test/host::wire::{block, exact, word};
+use @vesper-test/lean-audit::model;
+use @vesper-test/lean-audit::names::{Names, insert, names};
+use @vesper-test/lean-runner::exercise;
+
+const SOURCE: Str = "redaction-source";
+const MODULE: Str = "BeaconRedaction";
+const LEAN: Str = "VESPER_LEAN";
+const LOW: Str = "pub:";
+const HIGH: Str = "pii:";
+const LF: u8 = 10;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
+const EXAMPLES: Str = "redaction-examples";
+const NESTED: Str = "redaction-nested";
+const MODEL: Str = "def modelId : String := \"vesper.beacon.redaction-model/1\"";
+const HEADER: Str = "vesper.beacon.redaction-model/1 | attribute redaction and dictionary export stream models; not a proof about the Rust implementation";
+const TREE: Str = "[(\"user\", Map([(\"route\", Str(\"/login\")), (\"email\", Str(\"[REDACTED]\")), (\"history\", Slice([Str(\"[REDACTED]\"), Int(3)]))]))]";
+const GENERATED: u64 = 500;
+const MIN_COMPARED: u64 = 300;
+const MIN_PRIVATE_LENGTH: u64 = 6;
+const PUBLIC: u64 = 1;
+const PRIVATE: u64 = 0;
+
+fn claimed() -> Option[Names] eff [Alloc] {
+    let mut expected = names();
+    if !insert(inout expected, in "Vesper.BeaconRedaction.export_attr_noninterference".as_bytes())
+        || !insert(inout expected, in "Vesper.BeaconRedaction.redact_only_low".as_bytes())
+        || !insert(
+            inout expected,
+            in "Vesper.BeaconRedaction.export_span_noninterference".as_bytes(),
+        )
+        || !insert(
+            inout expected,
+            in "Vesper.BeaconRedaction.export_batch_noninterference".as_bytes(),
+        )
+        || !insert(inout expected, in "Vesper.BeaconRedaction.stream_noninterference".as_bytes())
+        || !insert(inout expected, in "Vesper.BeaconRedaction.emitted_strings_exported".as_bytes())
+        || !insert(inout expected, in "Vesper.BeaconRedaction.pii_never_emitted".as_bytes())
+        || !insert(
+            inout expected,
+            in "Vesper.BeaconRedaction.export_val_noninterference".as_bytes(),
+        )
+        || !insert(
+            inout expected,
+            in "Vesper.BeaconRedaction.struct_attrs_noninterference".as_bytes(),
+        )
+        || !insert(inout expected, in "Vesper.BeaconRedaction.exported_texts_public".as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(expected)
+}
+
+// Private values can coincide with a public field or key. Check that
+// exception against the original attributes, independent of the decoder.
+fn public_match(in data: Slice[u8], start: u64, count: u64, in text: Slice[u8]) -> Option[bool] {
+    let mut pos = start;
+    for i in 0..count {
+        let label = word(in data, inout pos)?;
+        let (a, b) = block(in data, inout pos)?;
+        let (c, d) = block(in data, inout pos)?;
+        if find(in data[a..b], in text).is_some()
+            || (label == PUBLIC && find(in data[c..d], in text).is_some())
+        {
+            return Option::Some(true);
+        }
+    }
+    Option::Some(false)
+}
+
+fn observation(
+    in data: Slice[u8],
+    inout at: u64,
+    count: u64,
+    inout input: ChunkSeq[u8],
+    inout wanted: ChunkSeq[u8],
+) -> Option[bool] eff [Alloc] {
+    let (lo, hi) = block(in data, inout at)?;
+    let start = at;
+    for i in 0..count {
+        let label = word(in data, inout at)?;
+        if label != PUBLIC && label != PRIVATE {
+            return Option::None;
+        }
+        let (key, end) = block(in data, inout at)?;
+        let (a, b) = block(in data, inout at)?;
+        if label == PRIVATE
+            && b -% a >= MIN_PRIVATE_LENGTH
+            && find(in data[lo..hi], in data[a..b]).is_some()
+            && !public_match(in data, start, count, in data[a..b])?
+        {
+            return Option::Some(false);
+        }
+        if i > 0 {
+            input.push(SPACE);
+        }
+        if label == PUBLIC {
+            input.extend(in LOW.as_bytes());
+        } else {
+            input.extend(in HIGH.as_bytes());
+        }
+        input.extend(in data[key..end]);
+        input.push(COLON);
+        input.extend(in data[a..b]);
+    }
+    input.push(LF);
+    let (left, right) = block(in data, inout at)?;
+    wanted.extend(in data[left..right]);
+    wanted.push(LF);
+    Option::Some(true)
+}
+
+fn examples(in data: Slice[u8], inout at: u64) -> Option[bool]
+    eff [Alloc, Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let (a, b) = block(in data, inout at)?;
+    let (c, d) = block(in data, inout at)?;
+    let (lo, hi) = block(in data, inout at)?;
+    let root = String::from_utf8(in data[lo..hi])?;
+    let lean = var(in LEAN)?;
+    let expected = claimed()?;
+    if !model(in data[a..b], in MODEL, in expected) || word(in data, inout at)? != GENERATED {
+        return Option::None;
+    }
+    let mut input = ChunkSeq::new[u8]();
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.extend(in HEADER.as_bytes());
+    wanted.push(LF);
+    let mut compared: u64 = 0;
+    for i in 0..GENERATED {
+        let count = word(in data, inout at)?;
+        if count > 0 {
+            if !observation(in data, inout at, count, inout input, inout wanted)? {
+                return Option::Some(false);
+            }
+            compared = compared +% 1;
+        }
+    }
+    Option::Some(
+        at == data.len()
+            && compared > MIN_COMPARED
+            && exercise(
+                in lean.as_str(),
+                in root.as_str(),
+                in MODULE,
+                in data[a..b],
+                in expected,
+                in data[c..d],
+                in input.as_slice(),
+                in wanted.as_slice(),
+            )
+    )
+}
+
+pub fn redaction(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool]
+    eff [Alloc, Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if name == EXAMPLES {
+        return examples(in data, inout at);
+    }
+    if name == NESTED {
+        let (a, b) = block(in data, inout at)?;
+        let (c, d) = block(in data, inout at)?;
+        return Option::Some(
+            c < d
+                && find(in data[a..b], in data[c..d]).is_none()
+                && exact(in data, inout at, in TREE)?
+        );
+    }
+    if name == SOURCE {
+        let wanted = claimed()?;
+        let (a, b) = block(in data, inout at)?;
+        return Option::Some(model(in data[a..b], in MODEL, in wanted));
+    }
+    Option::None
+}

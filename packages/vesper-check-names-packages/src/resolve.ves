@@ -8,6 +8,7 @@
 
 use @vesper-std/intern::symbol_from_id;
 use @vesper/check-data::names::{
+    ALLOC_EFFECT,
     GENERATED_PRELUDE_FILE,
     GENERATOR_TRAIT_INTERNAL_PREFIX,
     GENERATOR_TRAIT_SOURCE_PREFIX,
@@ -52,6 +53,8 @@ use self::state::{
 };
 
 const STREAM_LIBRARY_PACKAGE: Str = "@vesper-std/stream";
+const CORE_PACKAGE: Str = "@vesper-std/core";
+const MEMORY_MODULE: Str = "mem";
 
 pub fn no_key() -> u64 { 18446744073709551615 }
 
@@ -208,6 +211,23 @@ pub fn generator_trait(inout loader: St, name: u32) -> u32 {
     prelude
 }
 
+// The standard heap handler discharges the same permission that built-in
+// container operations request. Preserve that identity across import aliases,
+// without capturing a user-defined effect with the same spelling.
+fn core_heap_permission(in loader: St, module: u32, item: u32) -> bool {
+    if !loader.interner.symbol_eq(symbol_from_id(item), in ALLOC_EFFECT)
+        || mod_path_len(in loader, module) != 1
+        || loader.item_kind.contains_key(pair(loader.root_mod, item))
+        || loader.reexport_key.contains_key(pair(loader.root_mod, item))
+    {
+        return false;
+    }
+    let package = at32(in loader.pkg_name, w(at32(in loader.mod_pkg, w(module))));
+    let path = mod_seg(in loader, module, 0);
+    loader.interner.symbol_eq(symbol_from_id(package), in CORE_PACKAGE)
+        && loader.interner.symbol_eq(symbol_from_id(path), in MEMORY_MODULE)
+}
+
 // `Resolver::name_of`: its root re-export name, its plain name in the root
 // package's root module or a generated prelude module, else the mangled
 // name.
@@ -223,6 +243,11 @@ pub fn name_of(inout loader: St, key: u64) -> u32 {
     }
     let module = hi(key);
     let item = lo(key);
+    if let Option::Some(binding) = loader.core_defaults.get(item) {
+        if binding.definition == key {
+            return binding.lowered;
+        }
+    }
     if generator_trait_prelude(in loader, module)
         && sym_starts(in loader, item, in GENERATOR_TRAIT_SOURCE_PREFIX)
     {
@@ -233,7 +258,10 @@ pub fn name_of(inout loader: St, key: u64) -> u32 {
         push_sym(in loader, short, inout name);
         return intern_str(inout loader, in name.as_str());
     }
-    if module == loader.root_mod || is_generated(in loader, module) {
+    if module == loader.root_mod
+        || is_generated(in loader, module)
+        || core_heap_permission(in loader, module, item)
+    {
         return item;
     }
     match loader.mangled.get(key) {

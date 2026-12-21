@@ -1,0 +1,151 @@
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+
+const PREFILL: Str = "prefill_logits_are_bit_identical_to_one_token_steps";
+const MULTI: Str = "several_sequences_in_one_call_match_their_own_runs";
+const GREEDY: Str = "simd_and_batched_greedy_decoding_reproduce_the_scalar_reference";
+const INVALID: Str = "invalid_batches_fail_before_any_mutation";
+const NUMERICAL: Str = "numerical_failures_after_kv_appends_leave_no_trace";
+const PROMPTS: Str = "prompts_longer_than_one_batch_are_prefilled_in_chunks";
+const SYNTHETIC: u64 = 6;
+const MODELS: u64 = 8;
+const STYLES: u64 = 4;
+const BOTH: u64 = 2;
+const DEBUG: u64 = 0;
+const RELEASE: u64 = 1;
+const DECODE_STEPS: u64 = 24;
+const FULL_GREEDY: u64 = 8;
+const FULL_PROMPT: u64 = 16;
+const DEBUG_GREEDY: u64 = 2;
+const DEBUG_PROMPT: u64 = 6;
+const SHORT_SESSION: u64 = 510;
+const RETRIES: u64 = 2;
+const INVALID_ID: Str = "Err(InvalidId)";
+const EMPTY: Str = "Err(Shape(\"batch item without tokens\"))";
+const TOKEN: Str = "Err(Shape(\"token outside the vocabulary\"))";
+const TOKENS: Str = "Err(Limit(\"batch tokens\"))";
+const SEQUENCE: Str = "Err(Limit(\"sequence length\"))";
+const CAPACITY: Str = "Shape(\"batch capacity\")";
+const LIMIT: Str = "Limit(\"batch tokens\")";
+const ITEMS: Str = "Err(Shape(\"batch item count\"))";
+const NONFINITE: Str = "Err(NonFinite)";
+
+fn prefill(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    let build = number(inout r, in data);
+    if build > RELEASE {
+        return false;
+    }
+    for _ in 0..SYNTHETIC {
+        if number(inout r, in data) != 0 {
+            return false;
+        }
+    }
+    let lengths: [u64; 5] = [1, 15, 16, 17, 40];
+    for i in 0..MODELS {
+        let caches = if i == 0 || build == RELEASE { BOTH } else { 1 };
+        for _ in 0..(STYLES * caches) {
+            for j in 0..lengths.len() {
+                let len = lengths[j];
+                if build == DEBUG && len != 1 && len != 17 {
+                    continue;
+                }
+                if number(inout r, in data) != len || !same(inout r, in data) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn pairs(inout r: Reader, in data: Slice[u8], count: u64) -> bool {
+    for _ in 0..count {
+        if !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn multi(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    let prompts: [u64; 3] = [5, 17, 1];
+    for _ in 0..STYLES {
+        if !pairs(inout r, in data, prompts.len()) {
+            return false;
+        }
+        for i in 0..prompts.len() {
+            if number(inout r, in data) != prompts[i] + DECODE_STEPS || !same(inout r, in data) {
+                return false;
+            }
+        }
+        if !pairs(inout r, in data, BOTH) || number(inout r, in data) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn greedy(inout r: Reader, in data: Slice[u8]) -> bool {
+    let build = number(inout r, in data);
+    if !same(inout r, in data) {
+        return false;
+    }
+    if build == DEBUG {
+        return pairs(inout r, in data, DEBUG_GREEDY + DEBUG_PROMPT);
+    }
+    build == RELEASE && pairs(inout r, in data, FULL_GREEDY + FULL_PROMPT)
+}
+
+fn invalid(inout r: Reader, in data: Slice[u8]) -> bool {
+    text(inout r, in data, in INVALID_ID)
+        && text(inout r, in data, in EMPTY)
+        && text(inout r, in data, in TOKEN)
+        && text(inout r, in data, in TOKENS)
+        && same(inout r, in data)
+        && number(inout r, in data) == 0
+        && text(inout r, in data, in SEQUENCE)
+        && same(inout r, in data)
+        && number(inout r, in data) == SHORT_SESSION
+        && text(inout r, in data, in INVALID_ID)
+        && text(inout r, in data, in CAPACITY)
+        && text(inout r, in data, in CAPACITY)
+        && text(inout r, in data, in LIMIT)
+        && text(inout r, in data, in ITEMS)
+}
+
+fn unchanged(inout r: Reader, in data: Slice[u8]) -> bool {
+    same(inout r, in data) && number(inout r, in data) == 0
+}
+
+pub fn batching(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow]] {
+    if name == PREFILL {
+        return prefill(inout r, in data);
+    }
+    if name == MULTI {
+        return multi(inout r, in data);
+    }
+    if name == GREEDY {
+        return greedy(inout r, in data);
+    }
+    if name == INVALID {
+        return invalid(inout r, in data);
+    }
+    if name == NUMERICAL {
+        for _ in 0..(STYLES * RETRIES) {
+            if !text(inout r, in data, in NONFINITE)
+                || !unchanged(inout r, in data)
+                || !flag(inout r, in data, true)
+                || !unchanged(inout r, in data)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == PROMPTS {
+        let sampled = number(inout r, in data);
+        let prompt = number(inout r, in data);
+        return prompt > 0 && sampled >= prompt - 1 && same(inout r, in data);
+    }
+    false
+}

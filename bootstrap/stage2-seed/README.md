@@ -28,10 +28,11 @@ with the same subcommands under PowerShell 7.
 
 ## The Stage 2 gate
 
-The gate (`crates/vesper-stage2-gate`) builds a chain from the seed:
+Run `aspect acceptance test-stage2-fixed-point` to check the seed and
+compiler packages. The task builds a chain from the seed.
 
 1. The seed builds stage A from the current sources.
-2. If A equals the seed, the seed is current and rebuilds itself.
+2. If A equals the seed, A must rebuild itself byte for byte.
 3. Otherwise A builds B and B builds C, and B must equal C. Then every
    compiler package built by A and by B must be byte-identical.
 

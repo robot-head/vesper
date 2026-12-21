@@ -105,7 +105,7 @@ impl BlockDevice {
         Some(start as usize..end as usize)
     }
 
-    /// Exposed for `tests/block_port.rs`.
+    /// Exposed for `tests/host/block_port.rs`.
     #[doc(hidden)]
     pub fn handle_for_port_test(
         &mut self,

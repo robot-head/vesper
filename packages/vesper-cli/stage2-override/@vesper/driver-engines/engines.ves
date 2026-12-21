@@ -105,7 +105,7 @@ use self::lint_transaction::{PackageEdit, publish_lint_batch};
 // `vesper test` runs the unit tests of a standalone file in Vesper
 // (@vesper/test-engine); what that engine does not run is refused.
 // A report that cannot be written ends the engine with its error text.
-pub fn test_run(in packed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[RunHost]] {
+pub fn test_run(in packed: Slice[u8]) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Ffi[RunHost]] {
     let run = run_unit_tests(in packed);
     if run.declined {
         return refused(in "test");
@@ -144,7 +144,7 @@ pub fn lint_run(
     json: bool,
     has_config: bool,
     in config: Slice[u8],
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
     }
@@ -156,22 +156,6 @@ pub fn lint_run(
             has_config,
             in config,
         );
-    }
-    // A directory with a package manifest uses the same checked graph as
-    // its individual files. Retain the walk for loose sources and policies.
-    if batch && !fix && target.is_empty() && !package_directory(has_path, in path) {
-        let package = lint_path(has_path, in path, json, has_config, in config);
-        let unwritten = handle Fail[PrintFailed] in {
-            print(stdout_stream(), in package.stdout.as_slice());
-            false
-        } with {
-            return v => v,
-            raise(_e, _) => true,
-        };
-        if unwritten {
-            return failed_print();
-        }
-        return package.error;
     }
     // The canonical working directory identifies Windows path syntax without
     // adding StdEnv to this engine's effect row. WASI paths use `/`.
@@ -188,6 +172,23 @@ pub fn lint_run(
     };
     let windows = cwd.as_slice().try_get(0) == Option::Some(BACKSLASH)
         || cwd.as_slice().try_get(1) == Option::Some(COLON);
+    // A pathless invocation belongs to the nearest enclosing package, even
+    // from src/. Use the same canonical lookup and WASI preopen boundary as
+    // a single source. Explicit loose directories retain their bounded walk.
+    if batch && !fix && target.is_empty() && !package_directory(has_path, in path, windows) {
+        let package = lint_path(has_path, in path, json, has_config, in config);
+        let unwritten = handle Fail[PrintFailed] in {
+            print(stdout_stream(), in package.stdout.as_slice());
+            false
+        } with {
+            return v => v,
+            raise(_e, _) => true,
+        };
+        if unwritten {
+            return failed_print();
+        }
+        return package.error;
+    }
     let lookup = if batch {
         if has_path {
             join(in path, in MANIFEST_NAME.as_bytes(), windows)
@@ -587,9 +588,21 @@ pub fn lint_run(
     lint_output(in run.stdout.as_slice(), run.denied)
 }
 
-fn package_directory(has_path: bool, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    let root = if has_path { path } else { ".".as_bytes() };
-    let candidate = join(in root, in MANIFEST_NAME.as_bytes(), false);
+fn package_directory(has_path: bool, in path: Slice[u8], windows: bool) -> bool
+    eff [Alloc, Ffi[StdFs]] {
+    let candidate = if has_path {
+        join(in path, in MANIFEST_NAME.as_bytes(), windows)
+    } else {
+        let lookup = join(in ".".as_bytes(), in MANIFEST_NAME.as_bytes(), windows);
+        match find_lint_manifest(in lookup.as_slice(), windows) {
+            Result::Ok(found) => found,
+            // Route discovery errors to lint_run for a diagnostic.
+            Result::Err(_) => return true,
+        }
+    };
+    if candidate.is_empty() {
+        return false;
+    }
     if let Result::Ok(file) = read_lint_file(in candidate.as_slice(), true) {
         if let Option::Some(text) = String::from_utf8(in file.bytes.as_slice()) {
             return !file.bytes.is_empty()
@@ -599,7 +612,7 @@ fn package_directory(has_path: bool, in path: Slice[u8]) -> bool eff [Ffi[StdFs]
     false
 }
 
-fn write_lint_report(in output: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+fn write_lint_report(in output: Slice[u8]) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     handle Fail[PrintFailed] in {
         print(stdout_stream(), in output);
     } with {
@@ -608,7 +621,8 @@ fn write_lint_report(in output: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     };
 }
 
-fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8]
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     write_lint_report(in output);
     let mut error = ChunkSeq::new[u8]();
     if denied {
@@ -644,7 +658,7 @@ fn read_batch_report(
     in retry: CompilerRetry,
     ordinal: u64,
     inout output: ChunkSeq[u8],
-) -> Result[ReportSize, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Result[ReportSize, ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     let mark = stage2_heap_mark();
     let original = match read_lint_bounded(in path, false, true) {
         Result::Ok(value) => value,
@@ -763,7 +777,7 @@ fn append_batch_report(
 // standalone files in the same sorted order as the filesystem reader.
 // Keep the same packed path and report budgets as checked packages.
 fn policy_file_paths(in root: Slice[u8], windows: bool, inout paths: ChunkSeq[u8]) -> PackagePaths
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let entries = handle Fail[IoError] in {
         Option::Some(list_dir_path(in root))
     } with {
@@ -829,7 +843,7 @@ fn lint_report_rounds(
     inout retry: CompilerRetry,
     i: u64,
     inout retained: ChunkSeq[u8],
-) -> Result[ReportSize, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Result[ReportSize, ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     let mut report = ReportSize { bytes: 0, partial: false, denied: false, retry: true };
     while report.retry {
         report = match read_batch_report(
@@ -892,7 +906,7 @@ fn lint_compiler_fix_file(
     inout edits: ChunkSeq[PackageEdit],
     inout denied: bool,
     inout partial_files: u64,
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     let module = paths.try_read_u64_le(at).unwrap_or(0);
     let original = match read_lint_bounded(in path, false, true) {
         Result::Ok(value) => value,
@@ -1009,7 +1023,7 @@ fn lint_fix_file(
     inout details: ChunkSeq[u8],
     inout denied: bool,
     inout partial_files: u64,
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     let original = match read_lint_file(in path, false) {
         Result::Ok(value) => value,
         Result::Err(message) => return message,
@@ -1141,7 +1155,7 @@ fn lint_batch_output(
     denied: bool,
     in root: Slice[u8],
     in manifest: Slice[u8],
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     if !json {
         details.extend(in "lint: ".as_bytes());
         if partial_files != 0 {
@@ -1195,7 +1209,7 @@ fn lint_batch(
     json: bool,
     fix: bool,
     semver_safe: bool,
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     let mut no_parent = false;
     let mut directory = parent(in manifest, windows, inout no_parent);
     if directory.is_empty() {
@@ -1635,7 +1649,7 @@ fn lint_invalid(
     in message: Str,
     has_config: bool,
     in config: Slice[u8],
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     lint_invalid_bytes(json, in message.as_bytes(), has_config, in config)
 }
 
@@ -1644,7 +1658,7 @@ fn lint_invalid_bytes(
     in message: Slice[u8],
     has_config: bool,
     in config: Slice[u8],
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     lint_invalid_detail(json, in message, has_config, in config, in "")
 }
 
@@ -1654,7 +1668,7 @@ fn lint_invalid_detail(
     has_config: bool,
     in config: Slice[u8],
     in detail: Str,
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     if json {
         let mut output = ChunkSeq::new[u8]();
         output.extend(in "{\"config\":".as_bytes());
@@ -1691,7 +1705,7 @@ enum LintOpen {
 // Final symlinks and special files are rejected before opening; the open is
 // also nofollow/nonblocking, and its own metadata and byte count are bounded.
 fn read_lint_file(in path: Slice[u8], config: bool) -> Result[Opened, ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     read_lint_bounded(in path, config, false)
 }
 
@@ -1699,7 +1713,7 @@ fn read_lint_bounded(
     in path: Slice[u8],
     config: bool,
     report_only: bool,
-) -> Result[Opened, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Result[Opened, ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     if config && path.len() > MAX_LINT_CONFIG_PATH_BYTES {
         return Result::Err(lint_message(in "lint config path exceeds 4096 bytes"));
     }
@@ -1778,7 +1792,7 @@ fn lint_override_owner(
     in directory: Slice[u8],
     in candidate: Slice[u8],
     windows: bool,
-) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     let mut none = false;
     let mut base = parent(in directory, windows, inout none);
     for _ in 0..MAX_OVERRIDE_NAME_COMPONENTS {
@@ -1815,7 +1829,7 @@ fn lint_override_owner(
 // remain visible). Only regular manifests count, just as package discovery
 // does; no dependency resolution or network access is performed.
 fn find_lint_manifest(in path: Slice[u8], windows: bool) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let mut no_parent = false;
     let mut directory = parent(in path, windows, inout no_parent);
     if directory.is_empty() {
@@ -1908,7 +1922,7 @@ fn replace_lint_file(
     in candidate: Slice[u8],
     in provenance: GeneratedSnapshot,
     windows: bool,
-) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     match file_readonly(original.id) {
         Option::Some(false) => {},
         Option::Some(true) =>
@@ -1947,7 +1961,7 @@ fn replace_lint_file(
 // Creates the staged copy `staged` of the candidate with the source's
 // permissions: the error text, empty when it was created.
 fn stage_lint_file(in staged: Slice[u8], in candidate: Slice[u8], perm: u32) -> ChunkSeq[u8]
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     handle Fail[IoError] in {
         create_staged(in staged, in candidate, perm);
         ChunkSeq::new[u8]()
@@ -1963,7 +1977,7 @@ fn publish_lint_file(
     in original: Opened,
     in candidate: Slice[u8],
     in provenance: GeneratedSnapshot,
-) -> Result[Unit, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Result[Unit, ChunkSeq[u8]] eff [Alloc, Ffi[StdFs]] {
     let current = read_lint_file(in path, false)?;
     if !same_file(current.id, original.id)
         || current.id.perm != original.id.perm
@@ -1988,7 +2002,8 @@ fn publish_lint_file(
 
 // Renames the staged file over `path`: the error text, empty when it was
 // renamed.
-fn rename_lint_file(in staged: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn rename_lint_file(in staged: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Alloc, Ffi[StdFs]] {
     handle Fail[IoError] in {
         rename_path(in staged, in path);
         ChunkSeq::new[u8]()
@@ -2039,7 +2054,7 @@ pub fn lsp_publish_diagnostics(
     version: i64,
     in text: Str,
     flags: u64,
-) -> (bool, ChunkSeq[u8]) {
+) -> (bool, ChunkSeq[u8]) eff [Alloc] {
     let mut params = ChunkSeq::new[u8]();
     let answer = publish_diagnostics(in uri, version, in text, flags, inout params);
     (answer, params)
@@ -2111,7 +2126,7 @@ fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
     Option::Some(path)
 }
 
-fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
     let Option::Some(path) = local_uri_path(in uri) else {
         return false;
     };
@@ -2130,7 +2145,7 @@ fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ff
 // Keep filesystem access out of the pure session replay. A package lookup
 // that fails verification must never fall back to an isolated lexical fix.
 pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (u64, ChunkSeq[u8])
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     let mut result = ChunkSeq::new[u8]();
     if let Option::Some(snapshot) = package_notification(in body, in docs) {
         let mark = stage2_heap_mark();
@@ -2212,7 +2227,7 @@ pub fn lsp_session_request(
     flags: u64,
     in ledger: Slice[u8],
     in last_benchmark: Slice[u8],
-) -> (u64, ChunkSeq[u8], ChunkSeq[u8]) {
+) -> (u64, ChunkSeq[u8], ChunkSeq[u8]) eff [Alloc] {
     let mut result = ChunkSeq::new[u8]();
     let mut record = ChunkSeq::new[u8]();
     let answer = session_request(

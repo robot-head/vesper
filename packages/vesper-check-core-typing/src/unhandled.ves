@@ -24,18 +24,18 @@ use self::exprs::{
     same_inst_args,
 };
 use self::opfacts::op_fails;
-use self::regions::{labeled_region, renamed_label};
+use self::regions::{labeled_region, region_declared, renamed_label};
 use self::relations::compatible;
 use self::report::{error as report_error, fail};
 
 const ROW_UNHANDLED: Str = "U ";
 // `Checker::valid_effects`' E0400 for an undeclared effect and for an effect
 // given no type arguments.
-const UNKNOWN_EFFECT: Str = "E0400 unknown effect '$n'";
-const EFFECT_ARITY: Str = "E0400 effect '$n' expects $d type arguments";
+const UNKNOWN_EFFECT: Str = "E0400 unknown effect '$f'";
+const EFFECT_ARITY: Str = "E0400 effect '$f' expects $d type arguments";
 // `Checker::require_effect`'s E0401 without and with a labeled request.
-const UNHANDLED_PLAIN: Str = "E0401 unhandled effect '$n'; add it to the effect row or install a lexical handler";
-const UNHANDLED_LATENT: Str = "E0401 unhandled effect '$n' at '$n'; add it to the effect row or install a lexical handler";
+const UNHANDLED_PLAIN: Str = "E0401 unhandled effect '$f'; add it to the effect row or install a lexical handler";
+const UNHANDLED_LATENT: Str = "E0401 unhandled effect '$f' at '$n'; add it to the effect row or install a lexical handler";
 // The effect a requirement of a function argument names in its `U` row: the
 // requirement belongs to no effect of the program.
 const ARGUMENT_REQUIREMENT: Str = "argument";
@@ -50,7 +50,7 @@ const NEWLINE: u8 = 10;
 // to exprs.ves).
 const FAIL_NAME: Str = "Fail";
 const UNHANDLED_FAIL: Str = "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler";
-const MISMATCH_PLAIN: Str = "E0400 effect '$n' type arguments do not match its lexical capability";
+const MISMATCH_PLAIN: Str = "E0400 effect '$f' type arguments do not match its lexical capability";
 const MISMATCH_FAIL: Str = "E0400 effect 'Fail' type arguments do not match its lexical capability";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
@@ -218,12 +218,23 @@ pub fn undeclared(inout ck.{ctx.names, r#out}: Ck, request: Inst) {
     put_row(inout ck, request.name);
 }
 
-// A closure with a declared row whose body observed effects from outside
-// it: Rust's E0401 when its row does not include them.
-pub fn closure_observed(inout ck.{ctx.names, r#out, observed}: Ck, obs_start: u64) {
+// An explicit closure row must keep its captured region visible. Other
+// requirements use the ordinary effect-resolution path.
+pub fn closure_observed(inout ck: Ck, obs_start: u64, ex: Ex) {
     for i in obs_start..ck.observed.len() {
         match ck.observed.try_get(i) {
-            Option::Some(o) => put_row(inout ck, o.name),
+            Option::Some(o) => {
+                if o.name == ck.ctx.world.k.region && o.label != 0 && region_declared(in ck) {
+                    report_error(
+                        inout ck,
+                        "E0791 a closure cannot erase a captured region capability",
+                        ex.start,
+                        ex.end,
+                    );
+                } else {
+                    put_row(inout ck, o.name);
+                }
+            },
             Option::None => {},
         }
     }
@@ -603,6 +614,16 @@ pub fn declares_fail(in ck: Ck, in error: Str) -> bool {
 // Whether the span `start..end` is inside a closure or the body of a
 // handler, where `failure_effects` requires its failure.
 pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
+    // Element-group lowering gives each generated index a fresh span.
+    // Its lexical failure request has already been checked in context.
+    for i in 0..ck.facts.followed.len() >> SPAN_SHIFT {
+        let record = i *% SPAN_WIDTH;
+        if u64_at(in ck.facts.followed, add(record, SPAN_START)) == start
+            && u64_at(in ck.facts.followed, add(record, SPAN_END)) == end
+        {
+            return true;
+        }
+    }
     for i in 0..ck.exs.len() {
         let ex = ck.ex(n32(i));
         let around = if ex.kind == E_CLOSURE {

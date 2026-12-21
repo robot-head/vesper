@@ -1,5 +1,5 @@
 //! A seeded workload that drives every `Simulator` transition, shared by
-//! tests/stress.rs (byte-identical journals on both builds) and
+//! tests/host/stress.rs (byte-identical journals on both builds) and
 //! examples/abba.rs (the benchmark).
 #![allow(dead_code)]
 use vesper_simpulse::*;

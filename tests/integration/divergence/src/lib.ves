@@ -1,0 +1,144 @@
+// A configured check runs libtest linked against a deliberately edited
+// library. Require its failure, the affected cases and an unchanged control.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, canonicalize, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
+
+const SCRATCH: Str = "TEST_TMPDIR";
+const REQUIRED: Str = "VESPER_REQUIRE_DIVERGENCE";
+const SERIAL: Str = "--test-threads=1";
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const TEST_FAILURE: i64 = 101;
+
+fn resolve(in key: Str) -> Option[String] eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let bound = var(in key)?;
+    handle Fail[IoError] in {
+        let absolute = canonicalize(in bound.as_str());
+        String::from_utf8(in absolute.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn launch(in scratch: ScratchDir, in key: Str, in runner: Str) -> Option[Captured]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = resolve(in key)?;
+    let consumer = resolve(in runner)?;
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in binary.as_str(), in dir.as_str(), limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in runner, in consumer.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in SERIAL) != Result::Ok(())
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn contains(in data: Slice[u8], in text: Str) -> bool {
+    find(in data, in text.as_bytes()).is_some()
+}
+
+fn detected(in failed: Str, in extra: Str, in passed: Str, in output: Slice[u8]) -> bool {
+    contains(in output, in failed)
+        && (extra.is_empty() || contains(in output, in extra))
+        && contains(in output, in passed)
+}
+
+// Ordinary Cargo tests have no edited objects. Exercise both sides of the
+// matcher there. Bazel's port_divergence_detected requires every executable.
+fn controls() -> bool {
+    let failed = "test a ... FAILED";
+    let extra = "test b ... FAILED";
+    let passed = "test c ... ok";
+    detected(
+        in failed,
+        in extra,
+        in passed,
+        in "test a ... FAILED\ntest b ... FAILED\ntest c ... ok\n".as_bytes(),
+    )
+        && !detected(
+            in failed,
+            in extra,
+            in passed,
+            in "test a ... ok\ntest b ... FAILED\ntest c ... ok\n".as_bytes(),
+        )
+        && !detected(
+            in failed,
+            in extra,
+            in passed,
+            in "test a ... FAILED\ntest b ... ok\ntest c ... ok\n".as_bytes(),
+        )
+        && !detected(
+            in failed,
+            in extra,
+            in passed,
+            in "test a ... FAILED\ntest b ... FAILED\ntest c ... FAILED\n".as_bytes(),
+        )
+}
+
+fn check(
+    in scratch: ScratchDir,
+    in key: Str,
+    in runner: Str,
+    in failed: Str,
+    in extra: Str,
+    in passed: Str,
+) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match launch(in scratch, in key, in runner) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == TEST_FAILURE
+            && !output.truncated
+            && detected(in failed, in extra, in passed, in output.stdout_bytes.as_slice())
+        {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+fn configured(in key: Str) -> bool eff [Alloc, Ffi[StdEnv]] {
+    match var(in key) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn verifies(in key: Str, in runner: Str, in failed: Str, in extra: Str, in passed: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !configured(in key) {
+        return !configured(in REQUIRED) && controls();
+    }
+    let parent = match resolve(in SCRATCH) {
+        Option::Some(dir) => dir,
+        Option::None => return false,
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return false,
+    };
+    let valid = check(in scratch, in key, in runner, in failed, in extra, in passed);
+    close(sink scratch) == Result::Ok(()) && valid
+}

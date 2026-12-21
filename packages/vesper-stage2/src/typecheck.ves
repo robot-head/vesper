@@ -4,7 +4,14 @@
 
 use @vesper/ast::LATER_TYPE_NAME;
 use @vesper/ast::contracts::{PRIVATE_REPR_FIELD, REPR_FIELD};
+use @vesper/check-core-typing::allocation::{
+    HEAP_BOX_NEW,
+    TILED_PUSH,
+    heap_constructor,
+    heap_method,
+};
 use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
+use @vesper/check-core-typing::methods::{AS_BYTES, AS_SLICE, AS_SLICE_MUT, AS_STR};
 use @vesper/check-core-typing::regions::type_contains_capability;
 use @vesper/check-core-typing::relations::{
     compatible,
@@ -15,6 +22,7 @@ use @vesper/check-core-typing::relations::{
 };
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{
+    ALLOC_EFFECT,
     CHECKED_INDEX,
     Names,
     OUT_STORAGE,
@@ -70,7 +78,9 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{
+    AtomicBuiltin,
     Bounds,
+    FOREIGN_EFFECT_PREFIX,
     Known,
     MAX_REGION_ALIGNMENT,
     SpanRow,
@@ -78,6 +88,7 @@ use @vesper/check-data::world::{
     bounds_new,
     constructor,
     field_step,
+    foreign_string_copy,
     known_new,
     mode_of,
     region_sequence_layout,
@@ -120,6 +131,11 @@ use @vesper/place-ir-lower::ast::{
     handler_parameters,
     handler_return_input,
 };
+use @vesper/place-ir-lower::lower::{
+    WRAPPING_ADD_OPERATOR,
+    WRAPPING_MUL_OPERATOR,
+    WRAPPING_SUB_OPERATOR,
+};
 use @vesper/place-ir-lower::ops::{
     INTO_STREAM,
     INVALID_STREAM_DISPATCH,
@@ -144,6 +160,14 @@ use @vesper/place-ir-lower::ops::{
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use self::allocation::{
+    HEAP_CALLBACK,
+    HEAP_CONTRACT,
+    HEAP_JOIN,
+    HEAP_PRIMITIVE,
+    HeapCall,
+    check_allocations,
+};
 use self::ast_lower::{
     HANDLER_GROUP_AMBIGUOUS,
     HANDLER_GROUP_DUPLICATE_LABEL,
@@ -257,8 +281,6 @@ use self::vector_types::{
 
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
-// Name prefix of the effects Stage 2 declares for foreign imports.
-const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 // Operators of the suspension nodes a deferred generator shell keeps
 // (`packages/vesper-ast/src/generators.ves`).
 const GENERATOR_YIELD_OPERATOR: Str = "$generator_yield";
@@ -299,6 +321,9 @@ const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 copy struct Binding {
+    // For an immutable function value, the declaration or closure that
+    // supplies its inferred row. A parameter carries its type's row only.
+    callable: u32,
     frozen_sequence: bool,
     view_owner: u64,
     name: u32,
@@ -415,8 +440,6 @@ copy struct LitUse {
     ty: u32,
 }
 
-// How many probe runs may refine the hints (`PROBE_ROUNDS`).
-const LITERAL_PROBE_ROUNDS: u64 = 4;
 // The literal-typing rows reserved before the functions are checked.
 const LITERAL_RESERVE: u64 = 1024;
 // `fill(start, end, value)`, Rust's `FillRange`; `copy_within` takes as many.
@@ -489,6 +512,7 @@ enum ProjectionError: _ {
     FrozenSequence = 16,
     LiveSequenceView = 17,
     SelfExtension = 18,
+    NonLiteralTextArray = 19,
 }
 
 copy struct ProjectionFault {
@@ -500,6 +524,11 @@ pub struct Tc {
     names: Names,
     types: Types,
     world: World,
+    heap_calls: ChunkSeq[HeapCall],
+    heap_closures: ChunkSeq[u32],
+    heap_closure: u32,
+    // Target of the most recently checked callable value, before leaving its scope.
+    heap_value: u32,
     env: ChunkSeq[Binding],
     marks: ChunkSeq[u64],
     spans: ChunkSeq[SpanRow],
@@ -531,6 +560,9 @@ pub struct Tc {
     // Internal row mapping source labels to the symbols of their capability identities.
     region_aliases: u32,
     region_closure: bool,
+    // Only bindings below this index belong to the enclosing environment.
+    region_capture_floor: u64,
+    region_captures: ChunkSeq[u64],
     region_in_closure_body: bool,
     region_observed: u32,
     region_fault: Option[RegionFault],
@@ -553,6 +585,7 @@ pub struct Tc {
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     sequence_match_subject: u64,
+    projected_payload: Option[(u64, u32)],
     projected_methods: ChunkSeq[u64],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
@@ -622,6 +655,10 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sugar,
         sugar_violation: POLICY_OK,
         sugar_checked_calls: ChunkSeq::new[u64](),
+        heap_calls: ChunkSeq::new[HeapCall](),
+        heap_closures: ChunkSeq::new[u32](),
+        heap_closure: NONE32,
+        heap_value: NONE32,
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
         pulse_child: Option::None,
@@ -629,6 +666,8 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         region_active: false,
         region_aliases: empty_row,
         region_closure: false,
+        region_capture_floor: 0,
+        region_captures: ChunkSeq::new[u64](),
         region_in_closure_body: false,
         region_observed: empty_row,
         region_fault: Option::None,
@@ -648,6 +687,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
+        projected_payload: Option::None,
         projected_methods: ChunkSeq::new[u64](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -717,6 +757,7 @@ fn match_bindings_agree(in tc: Tc, base: u64, in first: Slice[Binding]) -> bool 
 
 fn bind_var(inout tc.{env}: Tc, name: u32, ty: u32) {
     tc.env.push(Binding {
+        callable: NONE32,
         name,
         ty,
         pass: TyPass::Sink,
@@ -761,6 +802,7 @@ fn open_named(inout tc.{env, lit_open}: Tc, name: u32, pid: u64) {
                     let _ = tc.env.try_set(
                         i,
                         Binding {
+                            callable: b.callable,
                             name: b.name,
                             ty: b.ty,
                             pass: b.pass,
@@ -790,6 +832,7 @@ fn open_last(inout tc.{env, lit_open}: Tc, pid: u64) {
             let _ = tc.env.try_set(
                 top,
                 Binding {
+                    callable: b.callable,
                     name: b.name,
                     ty: b.ty,
                     pass: b.pass,
@@ -900,6 +943,23 @@ pub fn lookup_var(in tc: Tc, name: u32) -> u32 {
         }
     }
     NONE32
+}
+
+fn callable_id(in tc: Tc, in a: Ast, value: Ex) -> u32 {
+    if value.kind != X_NAME {
+        return NONE32;
+    }
+    let name = n32(value.a);
+    let mut i = tc.env.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(binding) = tc.env.try_get(i) {
+            if binding.name == name {
+                return binding.callable;
+            }
+        }
+    }
+    n32(a.fn_index(name))
 }
 
 // A monomorphic pure function supplies the closed type of an unannotated
@@ -1784,17 +1844,18 @@ fn observed_region_row(
     tc.types.mk_row(in effects, in args, 0)
 }
 
-fn observe_sequence_capture(inout tc: Tc, ty: u32) {
-    let node = tc.types.node(ty);
-    if node.kind == TyKind::Fn {
-        observe_region_call(inout tc, node.r2, true);
-    } else if node.kind == TyKind::Named && node.name == tc.world.k.region_seq {
-        let label = box_label(in tc.types, tc.world.k, ty);
-        tc.region_observed = observed_region_row(inout tc, label, 0);
-    } else if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
-        for i in 0..w(node.n) {
-            let child = tc.types.arg(ty, i);
-            observe_sequence_capture(inout tc, child);
+fn observe_sequence_capture(
+    inout tc.{region_aliases, region_observed, types, world.k.region}: Tc,
+    ty: u32,
+) {
+    // Match the escape check, including a captured callback's parameter,
+    // result and effect argument types and nested aggregate payloads.
+    let aliases = tc.types.row(tc.region_aliases);
+    for i in 0..w(aliases.n) {
+        let alias = tc.types.effect_at(w(aliases.a) +% i);
+        let label = alias.name +% 1;
+        if type_contains_capability(in tc.types, ty, label) {
+            tc.region_observed = observed_region_row(inout tc, label, 0);
         }
     }
 }
@@ -1856,10 +1917,13 @@ fn type_region_closure_with_buffers(
     let signature = tc.types.node(expected);
     let mut signature_fault = ordinary_signature && e.n != w(signature.n);
     let outer_closure = tc.region_closure;
+    let outer_capture_floor = tc.region_capture_floor;
+    let capture_start = tc.region_captures.len();
     let outer_region_in_body = tc.region_in_closure_body;
     let outer_observed = tc.region_observed;
     let outer_ret = tc.ret_ty;
     tc.region_closure = true;
+    tc.region_capture_floor = tc.env.len();
     tc.region_in_closure_body = false;
     tc.region_observed = tc.types.empty_row;
     push_scope(inout tc);
@@ -1883,6 +1947,7 @@ fn type_region_closure_with_buffers(
                 || !compatible(in tc.types, tc.world.k, ty, param);
         }
         tc.env.push(Binding {
+            callable: NONE32,
             name: pm.name,
             ty,
             pass: pm.pass,
@@ -1926,6 +1991,22 @@ fn type_region_closure_with_buffers(
     } else {
         refine_annotation(inout tc.types, result, body)
     };
+    // A nested closure may capture its parent’s formal or local. Keep the
+    // source binding until all enclosing closures have checked their own
+    // boundaries. Only actual region operations cross every boundary.
+    let operations = tc.region_observed;
+    for i in capture_start..tc.region_captures.len() {
+        let slot = u64_at(in tc.region_captures, i);
+        if slot < tc.region_capture_floor {
+            if let Option::Some(binding) = tc.env.try_get(slot) {
+                let ty = binding.ty;
+                observe_sequence_capture(inout tc, ty);
+            }
+        }
+    }
+    if !outer_closure {
+        tc.region_captures.truncate(capture_start);
+    }
     let flags = a.x(e.x +% CLOSURE_MODE_FLAGS);
     let observed = if (flags & CLOSURE_INFER_EFFECTS) != 0 {
         tc.region_observed
@@ -1944,6 +2025,7 @@ fn type_region_closure_with_buffers(
     pop_scope(inout tc);
     tc.ret_ty = outer_ret;
     tc.region_closure = outer_closure;
+    tc.region_capture_floor = outer_capture_floor;
     tc.region_in_closure_body = outer_region_in_body;
     tc.region_observed = outer_observed;
     // Use the contextual type unless Region or pure copy inference provides one.
@@ -1962,10 +2044,18 @@ fn type_region_closure_with_buffers(
         && !capability_row
         && (ordinary_signature || !inferred_copy_body(in tc, in a, e))
     {
-        // Preserve the checked result of a callback that supplies the
-        // callee's type argument. Returning the original hole here loses
-        // the substitution before infer sees the actual argument.
-        if ordinary_signature && tc.types.kind(signature.r) == TyKind::Infer {
+        // A callback can supply both a result type and a closed effect
+        // row to the generic callee. Preserve those facts until infer
+        // sees the actual argument, including a declared empty row.
+        let supplies_row = ordinary_signature
+            && tc.types.row(signature.r2).tail != 0
+            && (flags & CLOSURE_INFER_EFFECTS) == 0;
+        if ordinary_signature && (tc.types.kind(signature.r) == TyKind::Infer || supplies_row) {
+            let effects = if supplies_row {
+                n32(a.x(e.x +% CLOSURE_EFFECTS))
+            } else {
+                signature.r2
+            };
             return tc.types.mk_with(
                 TyKind::Fn,
                 signature.mode,
@@ -1973,7 +2063,7 @@ fn type_region_closure_with_buffers(
                 in params,
                 in passes,
                 result,
-                signature.r2,
+                effects,
                 0,
             );
         }
@@ -1996,6 +2086,9 @@ fn type_region_closure_with_buffers(
     } else {
         observed
     };
+    if outer_closure && tc.region_active {
+        observe_region_call(inout tc, operations, true);
+    }
     tc.types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, effects, 0)
 }
 
@@ -3169,6 +3262,7 @@ fn note_unresolved_call(inout tc.{unresolved_call_fault}: Tc, site: Ex, callee: 
 
 fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: bool) -> u32 {
     let signature = tc.types.node(callable);
+    note_value_allocation(inout tc, in a, signature.r2, e);
     let indexed = a.ex(e.a).kind == X_INDEX;
     if indexed {
         observe_region_call(inout tc, signature.r2, true);
@@ -3187,6 +3281,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: boo
             tc.infer_ty
         };
         let mut actual = check_expr(inout tc, in a, arg, want);
+        check_callback_row(inout tc, in a, want, a.ex(arg));
         if i < w(signature.n) {
             check_region_call_argument(inout tc, want, actual, a.ex(arg));
             if check_signature {
@@ -3206,6 +3301,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: boo
 
 fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex) -> u32 {
     let signature = tc.types.node(callable);
+    note_value_allocation(inout tc, in a, signature.r2, e);
     observe_region_call(inout tc, signature.r2, true);
     check_sugar_call_row(inout tc, e, signature.r2);
     let site = sugar_operation_span(inout tc, e);
@@ -3222,6 +3318,7 @@ fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex)
             tc.infer_ty
         };
         let actual = check_expr(inout tc, in a, arg, want);
+        check_callback_row(inout tc, in a, want, a.ex(arg));
         if i < w(signature.n) {
             let pass = tc.types.param_pass(callable, i);
             check_argument_mode(inout tc, in a, e, i, pass, actual);
@@ -3255,6 +3352,9 @@ fn is_foreign_op(in tc: Tc, sym: u32) -> bool {
 // (`$open`) records the argument's own type, which ffi.ves
 // `close_foreign_ops` reads the slice lengths from.
 fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
+    if foreign_string_copy(in tc.types, in tc.names, tc.world.k, op.result) {
+        note_heap_call(inout tc, in a, HEAP_PRIMITIVE, e);
+    }
     if has_codegen_policy_at(in tc.sugar, e.s0) {
         note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
     }
@@ -3381,6 +3481,7 @@ const SEQUENCE_VIEW_MODE: u8 = 1;
 const SEQUENCE_VIEW_PLACE: u8 = 2;
 const SEQUENCE_VIEW_ELEMENT: u8 = 3;
 const SEQUENCE_VIEW_OVERLAP: u8 = 4;
+const SEQUENCE_EXTENSION_ELEMENT: u8 = 5;
 
 copy struct SequenceViewFault {
     problem: u8,
@@ -3486,6 +3587,29 @@ fn projection_fault(inout tc.{projection_fault}: Tc, span: Ex, kind: u8) {
     if tc.projection_fault.is_none() {
         tc.projection_fault = Option::Some(ProjectionFault { span, kind });
     }
+}
+
+// Only an array of string literals can be iterated as static text.
+// A named Str is a non-copy element even when its initializer is a literal.
+fn nonliteral_text_array(in tc: Tc, in a: Ast, source: Ex, ty: u32) -> bool {
+    if tc.types.kind(ty) != TyKind::Tuple
+        || source.kind != X_TUPLE
+        || tc.types.arity(ty) != source.n
+    {
+        return false;
+    }
+    let mut named_text = false;
+    for i in 0..source.n {
+        let item = a.ex(u64_at(in a.xs, source.a +% i));
+        if item.kind != X_LITERAL || item.a != Lit::String {
+            let element = tc.types.arg(ty, i);
+            if element != tc.str_ty {
+                return false;
+            }
+            named_text = true;
+        }
+    }
+    named_text
 }
 
 fn projection_fields(in a: Ast, id: u64) -> (u32, ChunkSeq[u32]) {
@@ -4141,6 +4265,7 @@ fn write_sequence_view_fault(fault: SequenceViewFault, inout output: ChunkSeq[u8
         SEQUENCE_VIEW_PLACE => "E0200 borrow an implicit sequence view from a local place",
         SEQUENCE_VIEW_ELEMENT => "E0200 implicit sequence views preserve the element type",
         SEQUENCE_VIEW_OVERLAP => "E0301 implicit sequence view overlaps an exclusive argument",
+        SEQUENCE_EXTENSION_ELEMENT => "E0200 sequence extension requires matching element types",
         _ => "E0200 invalid implicit sequence view",
     };
     output.extend(in message.as_bytes());
@@ -4334,6 +4459,130 @@ fn supplied_scope(
     true
 }
 
+// The FIP checker proves a consumed box is available on every path and
+// rejects any remaining fresh BoxNew. A nested closure has its own row.
+fn requires_box_heap(in tc: Tc, in a: Ast) -> bool {
+    let owner = a.fn_index(tc.cur_fn);
+    tc.heap_closure != NONE32 || owner == NONE64 || !a.function(owner).fip
+}
+
+fn allocates_constructor(in tc: Tc, in a: Ast, name: u32) -> bool {
+    heap_constructor(in tc.names, name)
+        && (!tc.names.spells(name, in HEAP_BOX_NEW.as_bytes()) || requires_box_heap(in tc, in a))
+}
+
+fn note_heap_call(
+    inout tc.{cur_fn, heap_calls, heap_closure, sugar_handler_row}: Tc,
+    in a: Ast,
+    callee: u32,
+    call: Ex,
+) {
+    tc.heap_calls.push(HeapCall {
+        caller: if tc.heap_closure == NONE32 {
+            n32(a.fn_index(tc.cur_fn))
+        } else {
+            tc.heap_closure
+        },
+        callee,
+        handlers: tc.sugar_handler_row,
+        start: call.s0,
+        end: call.s1,
+    });
+}
+
+fn callback_grant(in tc: Tc, in a: Ast, row: u32) -> bool {
+    let effects = tc.types.row(row);
+    for i in 0..w(effects.n) {
+        let effect = tc.types.effect_at(w(effects.a) +% i);
+        if effect.n == 0 && tc.names.spells(effect.name, in ALLOC_EFFECT.as_bytes()) {
+            let declaration = a.effect_decl(a.effect_index(effect.name));
+            if declaration.op_count == 0 && declaration.generic_count == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Joins carry the possible targets of a function value. Their edges have
+// no handlers: constructing the value does not invoke either function.
+fn join_callables(
+    inout tc.{heap_calls, heap_closures}: Tc,
+    in a: Ast,
+    yes: u32,
+    no: u32,
+    site: Ex,
+) -> u32 {
+    if yes == no || no == NONE32 {
+        return yes;
+    }
+    if yes == NONE32 {
+        return no;
+    }
+    let join = n32(a.fns.len() +% tc.heap_closures.len());
+    tc.heap_closures.push(HEAP_JOIN);
+    link_callable(inout tc, join, yes, site);
+    link_callable(inout tc, join, no, site);
+    join
+}
+
+fn link_callable(inout tc.{heap_calls}: Tc, caller: u32, callee: u32, site: Ex) {
+    tc.heap_calls.push(HeapCall { caller, callee, handlers: 0, start: site.s0, end: site.s1 });
+}
+
+// An inferred function item cannot lose its heap requirement when
+// converted to a closed callback type. Defer this check until the graph
+// has inferred all recursive callees. A handler around the conversion
+// cannot grant effects to a later invocation of the callback.
+fn check_callback_row(inout tc: Tc, in a: Ast, expected: u32, site: Ex) {
+    if tc.heap_value == NONE32 {
+        return;
+    }
+    let signature = tc.types.node(expected);
+    if signature.kind == TyKind::Fn
+        && tc.types.row(signature.r2).tail == 0
+        && !callback_grant(in tc, in a, signature.r2)
+    {
+        link_callable(inout tc, HEAP_CONTRACT, tc.heap_value, site);
+    }
+}
+
+fn note_value_allocation(inout tc: Tc, in a: Ast, row: u32, call: Ex) {
+    if callback_grant(in tc, in a, row) {
+        note_heap_call(inout tc, in a, HEAP_CALLBACK, call);
+        return;
+    }
+    let target = callable_id(in tc, in a, a.ex(call.a));
+    if target != NONE32 {
+        note_heap_call(inout tc, in a, target, call);
+    }
+}
+
+// A higher-order call can forward its callback's row through a tail or a
+// row union. This includes callbacks whose heap requirement is inferred
+// only when the complete module's graph is available.
+fn forwards_callback(in types: Types, param: u32, effects: u32) -> bool {
+    let signature = types.node(param);
+    if signature.kind != TyKind::Fn {
+        return false;
+    }
+    let variable = types.row(signature.r2).tail;
+    if variable == 0 {
+        return false;
+    }
+    let row = types.row(effects);
+    if row.tail == variable {
+        return true;
+    }
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(w(row.a) +% i);
+        if types.is_row_var_effect(effect.name) && effect.label == variable {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -4382,6 +4631,80 @@ fn check_fn_call_preset(
     checked
 }
 
+// An unsuffixed argument for T must agree with later occurrences of T.
+// Look only at declared kinds, without evaluating later arguments or
+// changing the order of borrows, moves and effects.
+fn literal_argument_goal(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    call: Ex,
+    in generics: ChunkSeq[u32],
+    offset: u64,
+    index: u64,
+    initial: u32,
+) -> u32 {
+    let formal = a.param(f.param_start +% offset +% index).ty;
+    if tc.types.kind(formal) != TyKind::Named || tc.types.arity(formal) != 0 {
+        return initial;
+    }
+    let mut generic = false;
+    for i in 0..generics.len() {
+        if u32_at(in generics, i) == tc.types.name(formal) {
+            generic = true;
+            break;
+        }
+    }
+    if !generic {
+        return initial;
+    }
+    let mut goal = initial;
+    for i in (index +% 1)..call.n {
+        if i +% offset >= f.param_count {
+            break;
+        }
+        let expected = a.param(f.param_start +% offset +% i).ty;
+        let arg = a.ex(call_arg_expr(in a, call, i));
+        if arg.kind != X_NAME {
+            continue;
+        }
+        let name = n32(arg.a);
+        let mut actual = lookup_var(in tc, name);
+        if expected == formal && actual != NONE32 && open_pid(in tc, name) == NONE64 {
+            goal = merge_integer_goal(inout tc, goal, actual, arg);
+        } else if tc.types.kind(expected) == TyKind::Fn {
+            if actual == NONE32 {
+                actual = inferred_function_item(inout tc, in a, name, tc.infer_ty);
+            }
+            if tc.types.kind(actual) != TyKind::Fn
+                || tc.types.arity(actual) != tc.types.arity(expected)
+            {
+                continue;
+            }
+            for j in 0..tc.types.arity(expected) {
+                if tc.types.arg(expected, j) == formal {
+                    goal = merge_integer_goal(inout tc, goal, tc.types.arg(actual, j), arg);
+                }
+            }
+            if tc.types.node(expected).r == formal {
+                goal = merge_integer_goal(inout tc, goal, tc.types.node(actual).r, arg);
+            }
+        }
+    }
+    goal
+}
+
+fn merge_integer_goal(inout tc: Tc, goal: u32, kind: u32, arg: Ex) -> u32 {
+    if !scalar_result_type(in tc, kind) {
+        return goal;
+    }
+    if !is_int_ty(in tc, kind) || (is_int_ty(in tc, goal) && goal != kind) {
+        note_callable_fault(inout tc, arg);
+        return goal;
+    }
+    kind
+}
+
 fn check_fn_call_with_buffers(
     inout tc: Tc,
     in a: Ast,
@@ -4398,6 +4721,14 @@ fn check_fn_call_with_buffers(
     inout params: ChunkSeq[u32],
 ) -> u32 {
     observe_region_call(inout tc, f.effects, false);
+    let target = a.fn_index(f.key);
+    if allocates_constructor(in tc, in a, f.name)
+        || tc.world.atomic_builtin(f.name) == AtomicBuiltin::New
+    {
+        note_heap_call(inout tc, in a, HEAP_PRIMITIVE, e);
+    } else if target != NONE64 {
+        note_heap_call(inout tc, in a, n32(target), e);
+    }
     let receiver = if receiver_ty == NONE32 { NONE64 } else { ce.a };
     if ce.kind == X_FIELD && ce.c != 0 {
         if receiver != NONE64 && f.param_count != 0 {
@@ -4432,6 +4763,7 @@ fn check_fn_call_with_buffers(
                 let pm = a.param(f.param_start +% pi);
                 check_argument_projection(inout tc, in a, e, ai, pm);
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
+                check_callback_row(inout tc, in a, pm.ty, a.ex(av));
                 record_stream_argument(inout tc, pm.ty, at, a.ex(av));
                 check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                 if check_projections {
@@ -4543,13 +4875,17 @@ fn check_fn_call_with_buffers(
                         );
                     }
                     let argument = a.ex(av);
+                    if infer_remaining && ai +% 1 < e.n && is_int_lit_expr(in tc, in a, av) {
+                        pt = literal_argument_goal(inout tc, in a, f, e, in gnames, p_off, ai, pt);
+                    }
                     if infer_remaining
-                        && (argument.kind == X_STRUCT
-                            || (argument.kind == X_CLOSURE && argument.n == 0))
+                        && (argument.kind == X_STRUCT || argument.kind == X_CLOSURE)
                     {
                         // A callee's unbound parameters are holes in the
                         // contextual type. Constructor fields or the return
-                        // of a nullary callback supply the missing types.
+                        // of a callback supply the missing types. Keep
+                        // parameters bound through its receiver or earlier
+                        // arguments, including a callback's input type.
                         let mut hint = vars_new();
                         for gi in 0..gnames.len() {
                             let name = u32_at(in gnames, gi);
@@ -4571,9 +4907,23 @@ fn check_fn_call_with_buffers(
                         tc.sugar_handler_row = child_handlers(inout tc, pm.ty);
                     }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    check_callback_row(inout tc, in a, pm.ty, argument);
                     tc.pulse_child = parent;
                     tc.timer_scope = previous_timer;
                     tc.sugar_handler_row = handlers;
+                    if forwards_callback(in tc.types, pm.ty, f.effects) {
+                        let signature = tc.types.node(at);
+                        let callback = if signature.kind == TyKind::Fn
+                            && callback_grant(in tc, in a, signature.r2)
+                        {
+                            HEAP_CALLBACK
+                        } else {
+                            tc.heap_value
+                        };
+                        if callback != NONE32 {
+                            note_heap_call(inout tc, in a, callback, e);
+                        }
+                    }
                     check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                     if check_projections {
                         arg_types.push(at);
@@ -5580,6 +5930,133 @@ fn passes_binding(in a: Ast, pid: u64, body: u64) -> bool {
     false
 }
 
+fn transparent_handler(in a: Ast, h: Hd) -> bool {
+    if !h.has_state {
+        if let Option::Some(rc) = a.cls.try_get(h.return_clause) {
+            return rc.pattern_count > 0
+                && passes_binding(in a, u64_at(in a.xs, rc.pattern_start), rc.body);
+        }
+    }
+    false
+}
+
+// Infer the type of a constructor's literal payload when a match passes
+// it straight to a typed result. In particular, errdefer wraps a block in
+// Ok, passes that through a handler and extracts the payload in a match.
+// Only the projected generic parameter gets a hint. Neither the shape of
+// an unrelated variant nor an explicitly typed argument is changed.
+fn projected_literal_goal(
+    inout tc: Tc,
+    in a: Ast,
+    source: u64,
+    arms: Ex,
+    result: u32,
+) -> Option[(u64, u32)] {
+    if arms.kind != X_MATCH || !is_int_ty(in tc, result) {
+        return Option::None;
+    }
+    let mut value = a.ex(source);
+    loop {
+        if value.kind == X_BLOCK && value.b != NONE64 {
+            value = a.ex(value.b);
+        } else if value.kind == X_HANDLE {
+            let h = a.hds.try_get(value.a)?;
+            if !transparent_handler(in a, h) {
+                return Option::None;
+            }
+            value = a.ex(h.body);
+        } else {
+            break;
+        }
+    }
+    if value.kind != X_CALL || value.n != 1 || value.m != 0 {
+        return Option::None;
+    }
+    let name = lookup_ctor_callee(in tc, in a, value);
+    if name == NONE32 {
+        return Option::None;
+    }
+    let (adt, variant, _) = ctor_info(inout tc, name, tc.infer_ty);
+    if adt == NONE32 || tc.world.variant(variant).fc != 1 {
+        return Option::None;
+    }
+    let field = tc.world.field(w(tc.world.variant(variant).fa));
+    if tc.types.kind(field.ty) != TyKind::Named || tc.types.arity(field.ty) != 0 {
+        return Option::None;
+    }
+    for i in 0..arms.n {
+        let pattern = a.pt(a.match_pattern(arms, i));
+        if pattern.kind != Pat::Constructor || pattern.n != 1 {
+            continue;
+        }
+        let payload = u64_at(in a.pxs, pattern.b +% 1);
+        if !passes_binding(in a, payload, a.match_body(arms, i)) {
+            continue;
+        }
+        let (owner, branch, _) = ctor_info(inout tc, n32(pattern.a), tc.infer_ty);
+        if owner != adt || branch != variant {
+            continue;
+        }
+        let record = tc.world.adt(adt);
+        for gi in 0..w(record.gn) {
+            if tc.world.generic(w(record.ga) +% gi).name == tc.types.name(field.ty) {
+                return Option::Some((call_arg_expr(in a, value, 0), result));
+            }
+        }
+    }
+    Option::None
+}
+
+// A scope cleanup forwards the tail via unannotated bindings. A tree
+// consisting only of integer literals and same-kind arithmetic can take
+// its width from the resumed value. Typed operands fix their own width.
+fn arithmetic_literals(in tc: Tc, in a: Ast, eid: u64) -> bool {
+    let e = a.ex(eid);
+    if e.kind == X_LITERAL {
+        return e.a == Lit::Int || e.a == Lit::WideInt;
+    }
+    if e.kind == X_BLOCK {
+        return e.b != NONE64 && arithmetic_literals(in tc, in a, e.b);
+    }
+    if e.kind != X_BINARY {
+        return false;
+    }
+    let op = n32(e.a);
+    let arithmetic = is_op(in tc, op, in "+")
+        || is_op(in tc, op, in "-")
+        || is_op(in tc, op, in "*")
+        || is_op(in tc, op, in "/")
+        || is_op(in tc, op, in "%")
+        || is_op(in tc, op, in WRAPPING_ADD_OPERATOR)
+        || is_op(in tc, op, in WRAPPING_SUB_OPERATOR)
+        || is_op(in tc, op, in WRAPPING_MUL_OPERATOR)
+        || is_op(in tc, op, in "+|")
+        || is_op(in tc, op, in "-|")
+        || is_op(in tc, op, in "*|");
+    arithmetic && arithmetic_literals(in tc, in a, e.b) && arithmetic_literals(in tc, in a, e.c)
+}
+
+fn overflowing_operand(in tc: Tc, in a: Ast, eid: u64, hint: u32) -> u64 {
+    let e = a.ex(eid);
+    if e.kind == X_BLOCK && e.b != NONE64 {
+        return overflowing_operand(in tc, in a, e.b, hint);
+    }
+    if e.kind == X_BINARY {
+        let left = overflowing_operand(in tc, in a, e.b, hint);
+        if left != NONE64 {
+            return left;
+        }
+        return overflowing_operand(in tc, in a, e.c, hint);
+    }
+    if e.kind == X_LITERAL
+        && (e.a == Lit::Int || e.a == Lit::WideInt)
+        && !literal_fits(in tc, in a, eid, hint)
+    {
+        return eid;
+    }
+    NONE64
+}
+
 fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
         Option::Some(ex) => {
@@ -6221,6 +6698,7 @@ fn check_complement(inout tc: Tc, in a: Ast, e: Ex, expected: u32, require_bool:
 }
 
 pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
+    tc.heap_value = NONE32;
     if eid == NONE64 {
         return tc.unit_ty;
     }
@@ -6251,6 +6729,7 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.projected_args_remaining = saved;
         ty
     };
+    tc.heap_value = NONE32;
     if ty != NONE32
         && tc.types.kind(ty) == TyKind::Named
         && tc.types.arity(ty) != 0
@@ -6270,14 +6749,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     }
     let ty = if e.kind == X_LITERAL {
         if e.a == Lit::Bool {
-            if !tc.lit_probe && is_int_ty(in tc, expected) && tc.constant_type_fault.is_none() {
-                tc.constant_type_fault = Option::Some(ConstantTypeFault {
-                    start: e.s0,
-                    end: e.s1,
-                    kind: ConstantFaultKind::BoolForInteger,
-                });
+            if !tc.lit_probe && is_int_ty(in tc, expected) {
+                if tc.constant_type_fault.is_none() {
+                    tc.constant_type_fault = Option::Some(ConstantTypeFault {
+                        start: e.s0,
+                        end: e.s1,
+                        kind: ConstantFaultKind::BoolForInteger,
+                    });
+                }
+                // Recover with the operand's required kind. Propagating bool
+                // would diagnose the enclosing expression a second time.
+                expected
+            } else {
+                tc.bool_ty
             }
-            tc.bool_ty
         } else if e.a == Lit::Float {
             // An unsuffixed float literal checked as an `f32` is an `f32`
             // (the nearest one to its `f64` value).
@@ -6319,8 +6804,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         if tc.names.spells(nm, in OUT_STORAGE.as_bytes()) {
             expected
         } else if lv != NONE32 {
+            // A branded parameter or local keeps its own type. Forwarding
+            // it does not capture the caller's capability in the closure.
             if tc.region_closure && tc.region_active {
-                observe_sequence_capture(inout tc, lv);
+                let slot = sequence_binding(in tc, e);
+                if slot < tc.region_capture_floor {
+                    tc.region_captures.push(slot);
+                }
             }
             let pid = open_pid(in tc, nm);
             let goal = is_int_ty(in tc, expected);
@@ -6446,6 +6936,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
             }
             let actual = check_owned_expr(inout tc, in a, sub, fty);
+            check_callback_row(inout tc, in a, fty, a.ex(sub));
             if generator {
                 check_generator_frame_field(inout tc, in a, eid, sub, fty, affine_generator);
             }
@@ -6653,6 +7144,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             lt
         };
         let rt = check_owned_expr(inout tc, in a, e.c, rhs_exp);
+        check_callback_row(inout tc, in a, rhs_exp, a.ex(e.c));
         if tc.names.has_prefix(op, in "[]".as_bytes()) {
             // The written element's literal takes the element kind
             // (`r.hash[i] = 255` writes a `u8`); a literal index keeps its
@@ -6763,6 +7255,19 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 && is_join(in a, val)
                 && tc.types.kind(exp) == TyKind::Tuple
                 && a.ex(val).kind != X_TUPLE;
+            let saved_payload = tc.projected_payload;
+            if may_open && !update && i +% 1 == e.n && e.b != NONE64 {
+                let tail = a.ex(e.b);
+                if tail.kind == X_MATCH && passes_binding(in a, pt, tail.a) {
+                    tc.projected_payload = projected_literal_goal(
+                        inout tc,
+                        in a,
+                        val,
+                        tail,
+                        expected,
+                    );
+                }
+            }
             let mut vt = if base {
                 base_ty
             } else if tuple_join {
@@ -6770,6 +7275,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             } else {
                 check_owned_expr(inout tc, in a, val, exp)
             };
+            let target = if base { NONE32 } else { tc.heap_value };
+            if annotated {
+                check_callback_row(inout tc, in a, exp, a.ex(val));
+            }
+            tc.projected_payload = saved_payload;
             // A hint on `let y = x` constrains the same literal as x. If
             // distinct uses have settled x and y to different integer kinds,
             // binding y at its hint below would silently change x's kind.
@@ -6789,11 +7299,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 });
             }
             if !tc.lit_probe && hint != NONE32 && tc.constant_type_fault.is_none() {
-                let site = a.ex(val);
-                if site.kind == X_LITERAL
-                    && (site.a == Lit::Int || site.a == Lit::WideInt)
-                    && !literal_fits(in tc, in a, val, hint)
-                {
+                let bad = overflowing_operand(in tc, in a, val, hint);
+                if bad != NONE64 {
+                    let site = a.ex(bad);
                     tc.constant_type_fault = Option::Some(ConstantTypeFault {
                         start: site.s0,
                         end: site.s1,
@@ -6818,7 +7326,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 update_fail(inout tc, UpdateError::Type, a.ex(val));
             }
             // Checked first: a diverging branch of `val` joins as `Never`.
-            let open = may_open && is_int_lit_expr(in tc, in a, val);
+            let open = may_open
+                && (is_int_lit_expr(in tc, in a, val) || arithmetic_literals(in tc, in a, val));
             // A literal handler (`IntLiteral`) bound with a kind takes it
             // (`refine_annotation` of the handler's span).
             // Rust's second check (the optimizer writes the inferred type on the
@@ -6852,6 +7361,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 {
                     check_region_call_argument(inout tc, exp, vt, a.ex(val));
                     if tc.region_fault.is_none()
+                        && tc.binding_fault.is_none()
                         && (tc.types.name(exp) != tc.types.name(vt)
                             || !compatible(
                                 in tc.types,
@@ -6860,12 +7370,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 sequence_payload(in tc, vt),
                             ))
                     {
-                        note_region_form(
-                            inout tc,
-                            RegionProblem::EffectEscapesHandler,
-                            0,
-                            a.ex(val),
-                        );
+                        tc.binding_fault = Option::Some((a.ex(val), false));
                     }
                 }
                 if annotated
@@ -6932,8 +7437,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 } else {
                     NONE64
                 };
+                let callable = if a.pt(pt).kind == Pat::Bind
+                    && (tc.types.kind(bound) == TyKind::Fn || tc.types.kind(bound) == TyKind::Infer)
+                {
+                    target
+                } else {
+                    NONE32
+                };
                 let before = tc.env.len();
                 bind_irrefutable_pat(inout tc, in a, pt, bound);
+                if callable != NONE32 {
+                    if let Option::Some(binding) = tc.env.try_get_mut(before) {
+                        binding.callable = callable;
+                    }
+                }
                 if tc.region_active && a.pt(pt).kind == Pat::Bind {
                     let frozen = tc.types.name(bound) == tc.world.k.region_seq
                         && a.pt(pt).b != PT_MUTABLE;
@@ -6981,6 +7498,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     } else if e.kind == X_IF {
         let _ct = check_owned_expr(inout tc, in a, e.a, tc.bool_ty);
         let tt = check_owned_expr(inout tc, in a, e.b, expected);
+        let yes = tc.heap_value;
         if e.c == NONE64 {
             constrain_literals(inout tc, in a, e.b, tc.unit_ty);
             tc.unit_ty
@@ -6995,6 +7513,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 tt
             };
             let et = check_owned_expr(inout tc, in a, e.c, exp_e);
+            tc.heap_value = join_callables(inout tc, in a, yes, tc.heap_value, e);
             let result = if tt == tc.never_ty || tc.types.kind(tt) == TyKind::Infer {
                 et
             } else if then_lit && !is_int_lit_expr(in tc, in a, e.c) && is_int_ty(in tc, et) {
@@ -7022,7 +7541,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         }
         let previous_subject = tc.sequence_match_subject;
         tc.sequence_match_subject = e.a;
+        let saved_payload = tc.projected_payload;
+        tc.projected_payload = projected_literal_goal(inout tc, in a, e.a, e, expected);
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
+        tc.projected_payload = saved_payload;
         tc.sequence_match_subject = previous_subject;
         let node = tc.types.node(vt);
         let boxed = tc.world.box_active
@@ -7049,6 +7571,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let mut bodies = take_vector[u64](inout tc.types.work.words);
         let mut tys = take_vector[u32](inout tc.types.work.ids);
         let mut res_arm: u64 = NONE64;
+        let mut target = NONE32;
         let mut bindings = ChunkSeq::new[Binding]();
         for i in 0..e.n {
             let pt = a.match_pattern(e, i);
@@ -7106,6 +7629,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 res
             };
             let bt = check_owned_expr(inout tc, in a, body, exp_b);
+            target = join_callables(inout tc, in a, target, tc.heap_value, e);
             bodies.push(body);
             tys.push(bt);
             let body_lit = is_int_lit_expr(in tc, in a, body);
@@ -7133,6 +7657,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         }
         return_vector[u64](inout tc.types.work.words, sink bodies);
         return_vector[u32](inout tc.types.work.ids, sink tys);
+        tc.heap_value = target;
         res
     } else if e.kind == X_LOOP {
         let outer_goal = tc.loop_goal;
@@ -7205,6 +7730,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         };
         let goal = if hint == NONE32 { tc.infer_ty } else { hint };
         let it = check_expr(inout tc, in a, e.b, goal);
+        let source = a.ex(e.b);
+        if source.kind == X_TUPLE && nonliteral_text_array(in tc, in a, source, it) {
+            projection_fault(inout tc, source, ProjectionError::NonLiteralTextArray);
+        }
         let ranged = match a.exs.try_get(e.b) {
             Option::Some(ix) => ix.kind == X_RANGE,
             Option::None => false,
@@ -7313,12 +7842,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     } else if e.kind == X_RETURN {
         if e.a != NONE64 {
             let vt = check_owned_expr(inout tc, in a, e.a, tc.ret_ty);
+            check_callback_row(inout tc, in a, tc.ret_ty, a.ex(e.a));
             if tc.region_closure && !tc.region_active {
                 let goal = tc.ret_ty;
                 let result = contextual_callable_type(inout tc, in a, e.a, goal, vt);
                 if !compatible(in tc.types, tc.world.k, goal, result) {
                     note_callable_fault(inout tc, e);
                 }
+            } else if !tc.region_closure {
+                check_scalar_result(inout tc, in a, e.a, vt);
             }
             // `return_expr`: the value's literals take the result type.
             if tc.types.kind(tc.ret_ty) != TyKind::Infer {
@@ -7328,14 +7860,26 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         tc.never_ty
     } else if e.kind == X_CONTINUE {
         tc.never_ty
-    } else if e.kind == X_CLOSURE
-        && (tc.region_active
-            || tc.types.kind(expected) == TyKind::Fn
-            || inferred_copy_body(in tc, in a, e)
-            || explicit_capabilities(inout tc, in a, e, expected)
-            || inferred_detfloat_body(in tc, in a, e, expected))
-    {
-        type_region_closure(inout tc, in a, e, expected)
+    } else if e.kind == X_CLOSURE {
+        // A closure contributes effects on application, not construction.
+        // Give it a separate node even without a contextual function type.
+        let outer = tc.heap_closure;
+        tc.heap_closure = n32(a.fns.len() +% tc.heap_closures.len());
+        let flags = a.x(e.x +% CLOSURE_MODE_FLAGS);
+        let effects = if (flags & CLOSURE_INFER_EFFECTS) == 0 {
+            n32(a.x(e.x +% CLOSURE_EFFECTS))
+        } else if tc.types.kind(expected) == TyKind::Fn
+            && tc.types.row(tc.types.node(expected).r2).tail == 0
+        {
+            tc.types.node(expected).r2
+        } else {
+            NONE32
+        };
+        tc.heap_closures.push(effects);
+        let ty = type_region_closure(inout tc, in a, e, expected);
+        tc.heap_value = tc.heap_closure;
+        tc.heap_closure = outer;
+        ty
     } else if e.kind == X_HANDLE {
         match a.hds.try_get(e.a) {
             Option::Some(h) => {
@@ -7367,9 +7911,17 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 } else {
                     NONE32
                 };
-                // Rust's `handle` checks the handled body with no expected
-                // type: only the return clause sees the context's.
-                let bt = check_owned_expr(inout tc, in a, h.body, tc.infer_ty);
+                // A transparent return passes an unsuffixed literal on to
+                // its enclosing numeric context. Resolve it before binding
+                // the return parameter, while the literal is still visible.
+                let goal = if transparent_handler(in a, h)
+                    && (is_int_ty(in tc, expected) || is_float_type(in tc, expected))
+                {
+                    expected
+                } else {
+                    tc.infer_ty
+                };
+                let bt = check_owned_expr(inout tc, in a, h.body, goal);
                 tc.sugar_handler_row = outer_handler_row;
                 tc.region_aliases = outer_region_aliases;
                 if region != NONE32 && tc.region_closure {
@@ -7505,6 +8057,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         // check_box_call resolves the builtin, excludes a
                         // shadowing callable and checks its owned argument.
                         certify_sugar_call(inout tc, eid);
+                        if requires_box_heap(in tc, in a) {
+                            note_heap_call(inout tc, in a, HEAP_PRIMITIVE, e);
+                        }
                         return ty;
                     }
                     if tc.region_active && tc.names.has_prefix(cname, in "Region::".as_bytes()) {
@@ -7692,6 +8247,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     let authored = sugar_applies(inout tc, e);
                     let local = lookup_var(in tc, cname);
                     let local_fn = local != NONE32 && tc.types.kind(local) == TyKind::Fn;
+                    if local != NONE32 && tc.types.kind(local) == TyKind::Infer {
+                        let target = callable_id(in tc, in a, ce);
+                        if target != NONE32 {
+                            note_heap_call(inout tc, in a, target, e);
+                        }
+                    }
                     // A lexical callable shadows a package function in
                     // caller code and in the output of a template alike.
                     let fn_opt = if local != NONE32 {
@@ -7864,6 +8425,17 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                             let f = tc.world.field(w(v.fa) +% ai);
                                             fty_raw = f.ty;
                                             pt = substitute(inout tc.types, f.ty, in vars);
+                                            // Give the argument its use-site context before
+                                            // joining branches. A diverging branch is known
+                                            // only after checking it. Infer the generic from
+                                            // the actual result below, even if it differs.
+                                            if let Option::Some(
+                                                (target, goal)
+                                            ) = tc.projected_payload {
+                                                if av == target {
+                                                    pt = goal;
+                                                }
+                                            }
                                         }
                                     }
                                     let raw_pass = a.x(e.b +% (ai *% CALL_ARG_WORDS));
@@ -7998,6 +8570,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 }
                             };
                             return_vector[u32](inout tc.types.work.ids, sink gnames);
+                            if local == NONE32
+                                && adt == NONE32
+                                && (allocates_constructor(in tc, in a, cname)
+                                    || (is_op(in tc, cname, in TILED_PUSH)
+                                        && tc.types.name(arg0_ty) == tc.world.k.tiled_seq
+                                        && tc.types.arity(arg0_ty) == 1))
+                            {
+                                note_heap_call(inout tc, in a, HEAP_PRIMITIVE, e);
+                            }
                             if tc.tr.active && is_op(in tc, cname, in "Box::new") {
                                 record_box_coercion(inout tc, rty, arg0_ty, e);
                             }
@@ -8140,6 +8721,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             if is_op(in tc, mname, in "len") && array_element(in tc, bt) != NONE32 {
                                 check_receiver_mode(inout tc, ce, TyPass::In);
                             }
+                            if heap_method(in tc.types, in tc.names, tc.world.k, bt, mname) {
+                                note_heap_call(inout tc, in a, HEAP_PRIMITIVE, e);
+                            }
                             let regional = tname == tc.world.k.region_seq;
                             if regional {
                                 let read = is_op(in tc, mname, in "get")
@@ -8190,7 +8774,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         || is_op(in tc, mname, in EXTEND_FROM_SLICE))
                                 {
                                     let source = tc.types.name(at);
-                                    if tc.passing_mode_fault.is_none()
+                                    if tc.sequence_view_fault.is_none()
                                         && ((source != tc.world.k.slice
                                             && source != tc.world.k.chunk_seq
                                             && source != tc.world.k.region_seq)
@@ -8201,9 +8785,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                                 sequence_payload(in tc, at),
                                             ))
                                     {
-                                        tc.passing_mode_fault = Option::Some(
-                                            (a.ex(av), PassingFault::InvariantArgument, NONE32)
-                                        );
+                                        let site = a.ex(av);
+                                        tc.sequence_view_fault = Option::Some(SequenceViewFault {
+                                            problem: SEQUENCE_EXTENSION_ELEMENT,
+                                            start: site.s0,
+                                            stop: site.s1,
+                                        });
                                     }
                                 }
                                 if regional
@@ -8261,16 +8848,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 || is_op(in tc, mname, in "push_str")
                             {
                                 tc.unit_ty
-                            } else if is_op(in tc, mname, in "as_str")
+                            } else if is_op(in tc, mname, in AS_STR)
                                 || is_op(in tc, mname, in "sub_str")
                             {
                                 tc.str_ty
-                            } else if is_op(in tc, mname, in "as_bytes") {
+                            } else if is_op(in tc, mname, in AS_BYTES) {
                                 let u8t = tc.types.named0(tc.world.k.u8_);
                                 let sl_nm = tc.names.intern(in "Slice".as_bytes());
                                 named1(inout tc, sl_nm, u8t)
-                            } else if (is_op(in tc, mname, in "as_slice")
-                                || is_op(in tc, mname, in "as_slice_mut")
+                            } else if (is_op(in tc, mname, in AS_SLICE)
+                                || is_op(in tc, mname, in AS_SLICE_MUT)
                                 || is_op(in tc, mname, in "sub_slice"))
                                 && tc.types.arity(bt) > 0
                             {
@@ -8357,11 +8944,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         },
                     }
                 } else if ce.kind == X_INDEX
+                    || ce.kind == X_CALL
+                    || ce.kind == X_CLOSURE
+                    || ce.kind == X_IF
+                    || ce.kind == X_MATCH
+                    || ce.kind == X_BLOCK
                     || (tc.region_active && tc.types.row(tc.region_aliases).n != 0)
                     || sugar_applies(inout tc, e)
                     || has_codegen_policy_at(in tc.sugar, e.s0)
                 {
                     let callable = check_expr(inout tc, in a, e.a, tc.infer_ty);
+                    if tc.heap_value != NONE32 {
+                        let target = tc.heap_value;
+                        note_heap_call(inout tc, in a, target, e);
+                    }
                     if tc.types.kind(callable) == TyKind::Fn {
                         if sugar_applies(inout tc, e) {
                             certify_sugar_call(inout tc, eid);
@@ -8393,6 +8989,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     };
     // An element write `a[i] = v` shares its span with the `(i, v)` tuple
     // the arrays lowering builds; Rust's table keeps the tuple's type there.
+    if e.kind == X_NAME && tc.types.kind(ty) == TyKind::Fn {
+        tc.heap_value = callable_id(in tc, in a, e);
+    } else if e.kind != X_CLOSURE && e.kind != X_MATCH && e.kind != X_IF && e.kind != X_BLOCK {
+        tc.heap_value = NONE32;
+    } else if tc.types.kind(ty) != TyKind::Fn && tc.types.kind(ty) != TyKind::Infer {
+        tc.heap_value = NONE32;
+    }
     if !writes_over_its_tuple(in a, e) {
         record_span(inout tc, e.s0, e.s1, ty);
     }
@@ -8758,6 +9361,29 @@ fn check_constant_initializers_with_buffers(
     }
 }
 
+fn scalar_result_type(in tc: Tc, ty: u32) -> bool {
+    ty == tc.bool_ty || is_int_ty(in tc, ty) || is_float_type(in tc, ty)
+}
+
+// A result annotation supplies context to a literal, but cannot change
+// the type of a checked value. Check both explicit and implicit returns,
+// after the body has supplied its type and before it is discarded.
+fn check_scalar_result(inout tc: Tc, in a: Ast, id: u64, actual: u32) {
+    let expected = tc.ret_ty;
+    if expected == actual
+        || tc.lit_probe
+        || !scalar_result_type(in tc, expected)
+        || !scalar_result_type(in tc, actual)
+    {
+        return;
+    }
+    let mut value = a.ex(id);
+    while value.kind == X_BLOCK && value.b != NONE64 {
+        value = a.ex(value.b);
+    }
+    note_callable_fault(inout tc, value);
+}
+
 fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.lit_never.clear();
     push_scope(inout tc);
@@ -8768,6 +9394,7 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
                 let ty = region_annotation(inout tc, pm.ty);
                 check_projection_declaration(inout tc, in a, pm, ty, a.ex(f.body));
                 tc.env.push(Binding {
+                    callable: NONE32,
                     name: pm.name,
                     ty,
                     pass: pm.pass,
@@ -8785,7 +9412,11 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.sugar_generic_start = f.generic_start;
     tc.sugar_generic_count = f.generic_count;
     let rt = check_owned_expr(inout tc, in a, f.body, tc.ret_ty);
+    check_callback_row(inout tc, in a, tc.ret_ty, a.ex(f.body));
     check_fixed_constant_initializer(inout tc, in a, f, rt);
+    if !f.constant {
+        check_scalar_result(inout tc, in a, f.body, rt);
+    }
     pop_scope(inout tc);
     let peak = max_u64(
         max_u64(max_u64(tc.lit_open.len(), tc.lit_uses.len()), tc.lit_hints.len()),
@@ -8854,6 +9485,8 @@ fn check_fn_with_literal_typing(
     let text_fault = tc.text_fault;
     let unresolved_call_fault = tc.unresolved_call_fault;
     let projection_fault = tc.projection_fault;
+    let n_heap = tc.heap_calls.len();
+    let n_closures = tc.heap_closures.len();
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -8866,7 +9499,12 @@ fn check_fn_with_literal_typing(
         return;
     }
     let mut settled_fault = constant_type_fault;
-    for _round in 0..LITERAL_PROBE_ROUNDS {
+    // Each successful round adds a hint for a previously unhinted
+    // pattern. The function has finitely many patterns, and a chain of
+    // aliases may need one round for every link.
+    loop {
+        tc.heap_calls.truncate(n_heap);
+        tc.heap_closures.truncate(n_closures);
         undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
         undo_trait_calls(inout tc, n_tcalls);
         tc.lit_probe = true;
@@ -8896,6 +9534,8 @@ fn check_fn_with_literal_typing(
         }
     }
     tc.lit_probe = false;
+    tc.heap_calls.truncate(n_heap);
+    tc.heap_closures.truncate(n_closures);
     undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
     undo_trait_calls(inout tc, n_tcalls);
     tc.sugar_violation = violation;
@@ -8983,6 +9623,7 @@ fn rebuild_tc(
     m: u64,
     tc_perm: u64,
     tc_perm_end: u64,
+    n_heap: u64,
     n_spans: u64,
     n_calls: u64,
     n_pairs: u64,
@@ -8994,6 +9635,7 @@ fn rebuild_tc(
     let start = stage2_heap_mark();
     let high = copy_checked_rows(
         sink old_tc,
+        n_heap,
         n_spans,
         n_calls,
         n_pairs,
@@ -9009,6 +9651,7 @@ fn rebuild_tc(
     let top = stage2_heap_swap(tc_perm);
     let kept = copy_checked_rows(
         sink high,
+        n_heap,
         n_spans,
         n_calls,
         n_pairs,
@@ -9024,6 +9667,7 @@ fn rebuild_tc(
 
 fn copy_checked_rows(
     sink old_tc: Tc,
+    n_heap: u64,
     n_spans: u64,
     n_calls: u64,
     n_pairs: u64,
@@ -9056,6 +9700,10 @@ fn copy_checked_rows(
         sugar: tc_sugar,
         sugar_violation: tc_sugar_violation,
         sugar_checked_calls: tc_sugar_checked_calls,
+        heap_calls: tc_heap_calls_in,
+        heap_closures: tc_heap_closures,
+        heap_closure: tc_heap_closure,
+        heap_value: tc_heap_value,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
         pulse_child: tc_pulse_child,
@@ -9063,6 +9711,8 @@ fn copy_checked_rows(
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
         region_closure: tc_region_closure,
+        region_capture_floor: tc_region_capture_floor,
+        region_captures: tc_region_captures,
         region_in_closure_body: tc_region_in_closure_body,
         region_observed: tc_region_observed,
         region_fault: tc_region_fault,
@@ -9082,6 +9732,7 @@ fn copy_checked_rows(
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
+        projected_payload: tc_projected_payload,
         projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -9101,6 +9752,28 @@ fn copy_checked_rows(
         rust_literals: tc_rust_literals,
     } = old_tc;
     let mut tc_trait_calls = tc_trait_calls_in;
+    let mut tc_heap_calls = tc_heap_calls_in;
+    // A closure can grow its capture buffer in the function's scratch
+    // space. Even a truncated buffer retains that address. Rebuild it
+    // alongside the checked rows before the scratch space is rewound.
+    let mut kept_captures = ChunkSeq::new[u64]();
+    kept_captures.extend(in tc_region_captures.as_slice());
+    // Wasm sequence slots contain pointers to records. The vector lives
+    // below the mark, but each new record must move into the retained slab.
+    for i in n_heap..tc_heap_calls.len() {
+        if let Option::Some(call) = tc_heap_calls.try_get(i) {
+            let _ = tc_heap_calls.try_set(
+                i,
+                HeapCall {
+                    caller: call.caller,
+                    callee: call.callee,
+                    handlers: call.handlers,
+                    start: call.start,
+                    end: call.end,
+                },
+            );
+        }
+    }
     let mut tc_spans = tc_spans_in;
     let mut tc_calls = tc_calls_in;
     let mut tc_pairs = tc_pairs_in;
@@ -9152,6 +9825,10 @@ fn copy_checked_rows(
         sugar: tc_sugar,
         sugar_violation: tc_sugar_violation,
         sugar_checked_calls: tc_sugar_checked_calls,
+        heap_calls: tc_heap_calls,
+        heap_closures: tc_heap_closures,
+        heap_closure: tc_heap_closure,
+        heap_value: tc_heap_value,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
         pulse_child: tc_pulse_child,
@@ -9159,6 +9836,8 @@ fn copy_checked_rows(
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
         region_closure: tc_region_closure,
+        region_capture_floor: tc_region_capture_floor,
+        region_captures: kept_captures,
         region_in_closure_body: tc_region_in_closure_body,
         region_observed: tc_region_observed,
         region_fault: tc_region_fault,
@@ -9178,6 +9857,7 @@ fn copy_checked_rows(
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
+        projected_payload: tc_projected_payload,
         projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -9248,12 +9928,61 @@ fn merge_pairs(inout dest: ChunkSeq[Pair], in src: Slice[Pair], in ids: Rebase) 
     }
 }
 
+// A worker numbers closures and joins after the module's function table.
+// Its local numbers restart in every shard. Sentinels denote intrinsic
+// effects and must survive the copy unchanged.
+fn merged_heap_id(id: u32, functions: u64, offset: u64) -> u32 {
+    if w(id) < functions || id >= HEAP_CONTRACT {
+        return id;
+    }
+    n32(w(id) +% offset)
+}
+
+fn merge_heap(
+    inout tc.{heap_calls, heap_closures}: Tc,
+    in src: Tc,
+    in ids: Rebase,
+    functions: u64,
+) {
+    let offset = tc.heap_closures.len();
+    for effects in src.heap_closures.as_slice() {
+        tc.heap_closures.push(
+            if effects == HEAP_JOIN {
+                HEAP_JOIN
+            } else {
+                ids.row(effects)
+            }
+        );
+    }
+    for call in src.heap_calls.as_slice() {
+        tc.heap_calls.push(HeapCall {
+            caller: merged_heap_id(call.caller, functions, offset),
+            callee: merged_heap_id(call.callee, functions, offset),
+            handlers: ids.row(call.handlers),
+            start: call.start,
+            end: call.end,
+        });
+    }
+}
+
 fn merge_body(
-    inout tc.{calls, names, pairs, projected_methods, sugar_checked_calls, trait_calls, types}: Tc,
+    inout tc.{
+        calls,
+        heap_calls,
+        heap_closures,
+        names,
+        pairs,
+        projected_methods,
+        sugar_checked_calls,
+        trait_calls,
+        types
+    }: Tc,
     in src: Tc,
     base: Prefix,
+    functions: u64,
 ) -> Rebase {
     let ids = merge_tables(base, in src.names, in src.types, inout tc.names, inout tc.types);
+    merge_heap(inout tc, in src, in ids, functions);
     let pair_start = tc.pairs.len();
     let trait_start = tc.trait_calls.pairs.len();
     merge_pairs(inout tc.pairs, in src.pairs.as_slice(), in ids);
@@ -9351,6 +10080,8 @@ fn rebase_spans(in batch: CheckedBodies, lane: u64) -> Option[ChunkSeq[SpanRow]]
 fn join_bodies(
     inout tc.{
         calls,
+        heap_calls,
+        heap_closures,
         names,
         pairs,
         projected_methods,
@@ -9360,6 +10091,7 @@ fn join_bodies(
         types
     }: Tc,
     sink parts: ChunkSeq[Option[Tc]],
+    functions: u64,
 ) -> bool {
     // A fault can carry a worker-local ID. Retry before changing the
     // caller's tables to reproduce the first serial diagnostic verbatim.
@@ -9389,7 +10121,7 @@ fn join_bodies(
     for i in 0..parts.len() {
         if let Option::Some(part) = parts.try_get(i) {
             if let Option::Some(worker) = part {
-                maps.push(sink merge_body(inout tc, in worker, base));
+                maps.push(sink merge_body(inout tc, in worker, base, functions));
             }
         }
     }
@@ -9439,7 +10171,7 @@ fn check_bodies(sink a: Ast, sink tc: Tc) -> (Ast, Tc) {
             bytes,
             check_shard,
         );
-        let ok = join_bodies(inout inputs.tc, sink jobs);
+        let ok = join_bodies(inout inputs.tc, sink jobs, n);
         stage2_release_map(ceiling);
         if ok {
             return (inputs.a, inputs.tc);
@@ -9477,6 +10209,12 @@ fn check_body_range(
     bounded: bool,
 ) -> (Tc, bool) {
     let mut tc = initial;
+    // Keep both slot arrays below the per-function scratch reset. The
+    // rewind path copies the new HeapCall records into permanent space.
+    let mut max_heap = tc.heap_calls.len() +% TYPECHECK_CALLS_GROWTH;
+    let mut max_closures = tc.heap_closures.len() +% TYPECHECK_CALLS_GROWTH;
+    tc.heap_calls.reserve(max_heap);
+    tc.heap_closures.reserve(max_closures);
     let mut max_spans = 262144;
     let mut max_calls = 131072;
     let mut max_pairs = 131072;
@@ -9560,6 +10298,7 @@ fn check_body_range(
         let n_rmask = tc.types.r_mask();
         let n_spans = tc.spans.len();
         let n_calls = tc.calls.len();
+        let n_heap = tc.heap_calls.len();
         let n_pairs = tc.pairs.len();
         let n_nodes = tc.types.nodes.len();
         let n_rows = tc.types.rows.len();
@@ -9601,6 +10340,8 @@ fn check_body_range(
             && tc.lit_peak <= max_lit
             && tc.spans.len() < max_spans
             && tc.calls.len() < max_calls
+            && tc.heap_calls.len() < max_heap
+            && tc.heap_closures.len() <= max_closures
             && tc.pairs.len() < max_pairs
             && tc.trait_calls.calls.len() < max_tcalls
             && tc.trait_calls.gcalls.len() < max_gcalls
@@ -9617,6 +10358,7 @@ fn check_body_range(
                 m,
                 tc_perm,
                 tc_perm_end,
+                n_heap,
                 n_spans,
                 n_calls,
                 n_pairs,
@@ -9649,6 +10391,14 @@ fn check_body_range(
             if tc.calls.len() >= max_calls {
                 max_calls = tc.calls.len() +% TYPECHECK_CALLS_GROWTH;
                 tc.calls.reserve(max_calls);
+            }
+            if tc.heap_calls.len() >= max_heap {
+                max_heap = tc.heap_calls.len() +% TYPECHECK_CALLS_GROWTH;
+                tc.heap_calls.reserve(max_heap);
+            }
+            if tc.heap_closures.len() > max_closures {
+                max_closures = tc.heap_closures.len() +% TYPECHECK_CALLS_GROWTH;
+                tc.heap_closures.reserve(max_closures);
             }
             if tc.pairs.len() >= max_pairs {
                 max_pairs = tc.pairs.len() +% TYPECHECK_CALLS_GROWTH;
@@ -10043,6 +10793,8 @@ fn check_with_traits(
             "E0306 destructure a temporary linear aggregate before projecting its fields at "
         } else if fault.kind == ProjectionError::SequenceCopy {
             "E1522 cannot copy a non-copy element out of a sequence at "
+        } else if fault.kind == ProjectionError::NonLiteralTextArray {
+            "E0213 'for' over an array of Str requires string literals at "
         } else if fault.kind == ProjectionError::BorrowedGeneratorCapture {
             "E0320 a generator cannot capture a shared borrow of a non-copy parameter at "
         } else if fault.kind == ProjectionError::AffineGeneratorOwner {
@@ -10195,6 +10947,16 @@ fn check_with_traits(
             },
         }
     };
+    if region_errors.is_empty() && violation.is_none() {
+        let users = check_allocations(
+            in context,
+            in a,
+            in tc.heap_calls,
+            in tc.heap_closures,
+            inout region_errors,
+        );
+        context.world.heap_users = users;
+    }
     (
         a,
         context.names,

@@ -1,0 +1,113 @@
+"""Exercise source commands on generators with implicit Stream conformances."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "command", "root_path", "scratch_dir", "wasmtime_memory_args")
+load("./lib/stage2-cli.axl", "stage2_wasmtime")
+
+_FIXTURES = "tests/cli/stream-parity"
+_OPEN_ROW = "tests/reject/dyn_effects/slot_effects_reach_the_callers_row_rej3.ves"
+_DYNAMIC = "erased_generator.ves"
+_OPEN_SOURCE = "open.ves"
+_BORROWED_SOURCE = "borrowed.ves"
+_INVALID_SOURCE = "invalid.ves"
+_NO_MAIN = "no-main.ves"
+_OTHER_OBJECT = "other-object.ves"
+_RESULT = "42"
+_HOST = "x86_64-unknown-linux-gnu"
+_ARTIFACT = "rejected"
+
+def _sources(ctx, root, work):
+    fs = ctx.std.fs
+    sources = ["delegated_owner.ves", _DYNAMIC, "mixed_dispatch.ves"]
+    for name in sources:
+        fs.copy(root + "/" + _FIXTURES + "/" + name, work + "/" + name)
+    # Preserve the implicit conformance and inject an independent argument
+    # error. A successful retry must run the checker on the entire program.
+    erased = fs.read_to_string(work + "/" + _DYNAMIC)
+    call = "pair(17, 25)"
+    if erased.count(call) != 1:
+        fail("Expected exactly one call to " + call)
+    fs.write(work + "/" + _INVALID_SOURCE, erased.replace(call, "pair(17, false)"))
+    entry = "pub fn main()"
+    if erased.count(entry) != 1:
+        fail("Expected one stream entry")
+    fs.write(work + "/" + _NO_MAIN, erased.replace(entry, "pub fn trace()"))
+    # A declined ordinary checker must not report success when the
+    # tagged checker sees an unsupported non-stream object as well.
+    fs.write(work + "/" + _OTHER_OBJECT, """
+trait Count { fn count(in self) -> u64; }
+struct A {}
+impl Count for A { fn count(in self) -> u64 { 42 } }
+fn value() -> Box[dyn Count] { Box::new(A {}) }
+""" + erased)
+    # The same program exercises source object safety and the backend's
+    # boundary between tagged streams and objects with open method rows.
+    open_dispatch = fs.read_to_string(root + "/" + _OPEN_ROW) + """
+gen fn source() -> i64 { yield 42; }
+fn boxed() -> Box[dyn Stream[i64]] { Box::new(source()) }
+pub fn main() -> i64 {
+    let mut stream = boxed();
+    BIND_READER
+    call(in reader) +% stream.next().unwrap_or(0)
+}
+"""
+    # No vtable is materialized when the concrete receiver goes directly
+    # to a borrowed object parameter. Both forms require the same refusal.
+    fs.write(work + "/" + _OPEN_SOURCE, open_dispatch.replace("BIND_READER", "let reader: Box[dyn Open] = Box::new(S {});"))
+    fs.write(work + "/" + _BORROWED_SOURCE, open_dispatch.replace("BIND_READER", "let reader = S {};"))
+    return sources
+
+def _refusal(ctx, runner, prefix, args, expected, work):
+    child = command(ctx, runner, prefix + args, work)
+    result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.code != 1 or result.stdout or not all([part in result.stderr for part in expected]):
+        fail("%s expected %s, got %s %s %s" % (args, expected, result.status.code, result.stdout, result.stderr))
+    if ctx.std.fs.exists(work + "/" + _ARTIFACT):
+        fail("Rejected dynamic dispatch produced an executable")
+
+def _run(ctx):
+    args = ctx.args.tool_args
+    if len(args) > 1:
+        fail("Optionally pass a CLI executable or a precompiled Wasm CLI component")
+    root = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "stream-commands-")
+    sources = _sources(ctx, root, work)
+    cli = root_path(root, args[0]) if args else executable(ctx, root, VESPER)
+    runner = cli
+    prefix = []
+    if cli.endswith(".cwasm"):
+        runner = stage2_wasmtime(ctx, root)
+        prefix = ["run"] + wasmtime_memory_args(ctx) + ["--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", cli]
+    for source in sources + [_NO_MAIN]:
+        checked = capture(ctx, runner, prefix + ["check", source], work).strip()
+        if checked != "checked " + source:
+            fail("Unexpected check result for %s: %s" % (source, checked))
+    if capture(ctx, runner, prefix + ["check", _DYNAMIC, "--json"], work).strip() != "[]":
+        fail("Unexpected JSON check result")
+    _refusal(ctx, runner, prefix, ["check", _INVALID_SOURCE], ["E0200", "bool"], work)
+    _refusal(ctx, runner, prefix, ["check", _OPEN_SOURCE], ["E0630", "open effect row"], work)
+    _refusal(ctx, runner, prefix, ["check", _OTHER_OBJECT], ["not yet in the Rust-free vesper"], work)
+    for flags in [[], ["--no-opt"]]:
+        build = ["build", "--codegen", "verified", "--target", _HOST] + flags
+        for source in [_OPEN_SOURCE, _BORROWED_SOURCE]:
+            _refusal(ctx, runner, prefix, build + [source, "-o", _ARTIFACT], ["E0634"], work)
+        for action in ["run", "jit"]:
+            for source in sources:
+                value = capture(ctx, runner, prefix + [action, source] + flags, work).strip()
+                if value != _RESULT:
+                    fail("%s %s %s returned %s" % (action, source, flags, value))
+            _refusal(ctx, runner, prefix, [action, _OPEN_SOURCE] + flags, ["E0630", "open effect row"], work)
+            _refusal(ctx, runner, prefix, [action, _INVALID_SOURCE] + flags, ["E0200", "bool"], work)
+            _refusal(ctx, runner, prefix, [action, _DYNAMIC, "--entry", "absent"] + flags, ["missing entry function"], work)
+    _refusal(ctx, runner, prefix, ["run", _DYNAMIC, "--fuel", "1"], ["execution fuel exhausted"], work)
+    if capture(ctx, runner, prefix + ["jit", _DYNAMIC, "--fuel", "1"], work).strip() != _RESULT:
+        fail("JIT used evaluator fuel")
+    return 0
+
+test_stream_commands = task(
+    kind = "test-stream-commands",
+    group = ["ci"],
+    summary = "Check source generator dispatch, ownership and diagnostics on run and JIT",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "CLI executable or precompiled Wasm component")},
+)

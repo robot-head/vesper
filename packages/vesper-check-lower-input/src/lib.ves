@@ -129,7 +129,7 @@ use @vesper/check-data::util::{
     stage2_heap_reset,
     take_vector,
 };
-use @vesper/check-data::world::{SpanRow, find_span};
+use @vesper/check-data::world::{SpanRow, find_span, set_by_symbol};
 use @vesper/check-diagnostics::{
     CheckedFields,
     DeferredFields,
@@ -145,6 +145,7 @@ use @vesper/check-diagnostics::{
     checked_markers_for_graph,
     compact_words,
     element_group_lowering_module,
+    element_path_lowering_module,
     injected_answers,
     names_beacon_types,
     option_try_module,
@@ -210,6 +211,7 @@ use @vesper/check-diagnostics::trace::{
     trace_rows,
 };
 use @vesper/check-effects::check_effects_bytes;
+use @vesper/check-effects::codes::E_SECRET_PAYLOAD;
 use @vesper/check-fip::check_fip_bytes;
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
 use @vesper/check-regions-seqs::{PostWorld, post_world_bytes, regions_seqs_world_bytes};
@@ -270,6 +272,7 @@ pub use self::lint_input::{
     lint_body_start,
     lint_effect_count,
     lint_effect_json,
+    lint_entry_generics,
     lint_entry_id,
     lint_entry_name,
     lint_entry_self_type,
@@ -912,8 +915,34 @@ fn typed_for_lowering(
 // call instantiations core typing recorded: `vesper lint`'s facts start
 // (lint_input.ves), or None with the decline code in `code`.
 pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintWorld] {
-    let (world, _option) = lint_world_kind(in source, in a, false, false, false, inout code)?;
+    let (world, _option, _shift) = lint_world_kind(
+        in source,
+        in a,
+        false,
+        false,
+        false,
+        inout code,
+    )?;
     Option::Some(world)
+}
+
+// Tool facts serialize the complete checked function table. Preserve the
+// same Option definitions, call substitutions and spans that typing used.
+pub fn lint_tool_module(
+    in source: Str,
+    sink parsed: Ast,
+    inout code: u64,
+) -> Option[(Ast, LintWorld, LintFacts)] {
+    let (world, option, shift) = lint_world_kind(
+        in source,
+        in parsed,
+        false,
+        false,
+        false,
+        inout code,
+    )?;
+    let (module, facts) = facts_with_prelude(sink parsed, in option, in world, true, shift);
+    Option::Some((module, world, facts))
 }
 
 // Analyze the same lowered frames and next methods as the generator checker.
@@ -963,16 +992,32 @@ fn lint_module_in(
         Option::Some(rewritten) => rewritten,
         Option::None => a,
     };
-    let (checked, option) = lint_world_kind(
+    let (checked, option, _shift) = match lint_world_kind(
         in source,
         in a,
         generators,
         native_regions,
         order_only,
         inout code,
-    )?;
+    ) {
+        Option::Some(pair) => pair,
+        Option::None if order_only && !generators && code == DECLINED_WORLD => {
+            // Function objects and trait calls need the front end's checked
+            // instances. Require the same per-source function inventory as
+            // graph lint. Keep the authored tree for diagnostics and edits.
+            let replay = lint_replay_world_with_target(
+                in source,
+                in a,
+                native_regions,
+                inout code,
+            )?;
+            let facts = lint_facts_in_graph(in a, in replay);
+            return Option::Some((a, replay, facts));
+        },
+        Option::None => return Option::None,
+    };
     let mut world = checked;
-    let (module, facts) = facts_with_prelude(sink a, in option, in world);
+    let (module, facts) = facts_with_prelude(sink a, in option, in world, false, 0);
     Option::Some((module, world, facts))
 }
 
@@ -987,15 +1032,166 @@ fn lint_world_kind(
     native_regions: bool,
     order_only: bool,
     inout code: u64,
-) -> Option[(LintWorld, Ast)] {
-    let mut t = typed_of_kind(in source, in a, generators, inout code)?;
+) -> Option[(LintWorld, Ast, u32)] {
+    // The checker records struct-update sites against the authored tree.
+    // Lower their checked expansion for lint, retaining the original spans.
+    let mut t = if order_only && !generators {
+        typed_for_lint(in source, in a, inout code)?
+    } else {
+        typed_of_kind(in source, in a, generators, inout code)?
+    };
     let after = if order_only {
         0
     } else {
         lint_last_function_end(in a) +% 1
     };
     let world = lint_world_from_typed(inout t, native_regions, after, inout code)?;
-    Option::Some((world, t.w.s.option))
+    let shift = t.w.s.o_shift;
+    Option::Some((world, t.w.s.option, shift))
+}
+
+// A swap can type-check directly, but its element borrows and bounds
+// failure become explicit only in the checked group rewrite. An indexed
+// field assignment may also require views even without any grouped call.
+fn typed_for_lint(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+    let mut module = match element_group_lowering_module(in source, in a) {
+        Option::Some(grouped) => grouped,
+        Option::None => match typed_with_updates(in source, in a, inout code) {
+            Option::Some(typed) => return Option::Some(typed),
+            Option::None if code == DECLINED_TYPING =>
+                element_path_lowering_module(in source, in a)?,
+            Option::None => return Option::None,
+        },
+    };
+    // Each pass removes an index from the remaining paths. A nested
+    // assignment such as xs[i].rows[j].field needs a view at each level.
+    for _ in 0..a.exprs.len() {
+        code = PRODUCED;
+        match typed_with_updates(in source, in module, inout code) {
+            Option::Some(typed) => return Option::Some(typed),
+            Option::None if code == DECLINED_TYPING => {
+                let next = element_path_lowering_module(in source, in module)?;
+                module = next;
+            },
+            Option::None => return Option::None,
+        }
+    }
+    code = DECLINED_TYPING;
+    Option::None
+}
+
+test {
+    fn graph_perform_facts(in world: LintWorld, in calls: Str, in defs: Str) -> LintFacts {
+        let owner = lower_source(in defs).ast;
+        let client = lower_source(in calls).ast;
+        let mut table = self::lint_input::call_table(in world.calls);
+        self::lint_input::index_plain_operations(inout table, in world.l.ctx.names, in owner);
+        self::lint_input::lint_compiler_facts(in client, in world, in table)
+    }
+
+    fn test_graph_operations_preserve_direct_and_labelled_capabilities() -> bool {
+        let calls = "fn perform() -> u32 eff [Park] { let v = Park::alloc_key(); Park::wake_one(v) } fn labelled() -> u64 eff [p: Park] { p.alloc_key() }";
+        let defs = "linear effect Park { fn alloc_key() -> u64; fn wake_one(k: u64) -> u32; }";
+        let mut joined = String::new();
+        joined.push_str(in calls);
+        joined.push_str(in " ");
+        joined.push_str(in defs);
+        let full = lower_source(in joined.as_str()).ast;
+        let mut code = PRODUCED;
+        let world = match lint_world_with_target(in joined.as_str(), in full, false, inout code) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let table = self::lint_input::call_table(in world.calls);
+        let local = self::lint_input::lint_compiler_facts(in full, in world, in table);
+        let indexed = graph_perform_facts(in world, in calls, in defs);
+        if local.declined != 0
+            || indexed.declined != 0
+            || indexed.words.len() != local.words.len()
+            || !indexed.blob.as_slice().eq(in local.blob.as_slice())
+        {
+            return false;
+        }
+        for i in 0..indexed.words.len() {
+            if indexed.words.try_get(i) != local.words.try_get(i) {
+                return false;
+            }
+        }
+        for reason in indexed.opaque.as_slice() {
+            if reason != self::lint_input::NOT_OPAQUE {
+                return false;
+            }
+        }
+        for invalid in [
+            "",
+            "linear effect Other { fn alloc_key() -> u64; fn wake_one(k: u64) -> u32; }",
+            "linear effect Park[T] { fn alloc_key() -> u64; fn wake_one(k: u64) -> u32; }",
+            "linear effect Park { fn alloc_key[T]() -> u64; fn wake_one(k: u64) -> u32; }",
+            "linear effect Park { fn alloc_key() -> u64 eff [Alloc]; fn wake_one(k: u64) -> u32; }",
+            "linear effect Park { fn other() -> u64; }",
+        ] {
+            let absent = graph_perform_facts(in world, in calls, in invalid);
+            if absent.declined != 0 {
+                return false;
+            }
+            let mut unresolved = false;
+            for reason in absent.opaque.as_slice() {
+                if reason == self::lint_input::OPAQUE_OPERATION {
+                    unresolved = true;
+                }
+            }
+            if !unresolved {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_graph_lint_of_sequence_methods_before_group_lowering() -> bool {
+        let source = "fn exchange(inout a: ChunkSeq[u64], i: u64, j: u64) eff [Fail[RuntimeError]] { a.swap(i, j); }\nfn slice_exchange(inout xs: Slice[u64]) eff [Fail[RuntimeError]] { xs.swap(0, 1); }\nfn mix(inout xs: ChunkSeq[u64], inout ys: ChunkSeq[u64]) -> u64 eff [Fail[RuntimeError]] { xs.swap(0, 1); ys[0] }";
+        let ast = lower_source(in source).ast;
+        let mut code = PRODUCED;
+        let Option::Some(world) = lint_world_of(in source, in ast, inout code) else {
+            return false;
+        };
+        let table = self::lint_input::call_table(in world.calls);
+        let facts = self::lint_input::lint_compiler_facts(in ast, in world, in table);
+        for reason in facts.opaque.as_slice() {
+            if reason != self::lint_input::NOT_OPAQUE {
+                return false;
+            }
+        }
+        facts.declined == 0 && facts.source_functions == 3
+    }
+
+    fn test_lint_resolves_nested_element_views_and_sequence_swap() -> bool {
+        let source = "struct Cell { k: u64 } struct Row { cells: ChunkSeq[Cell] } fn set(inout rows: ChunkSeq[Row], i: u64, j: u64) eff [Fail[RuntimeError]] { rows[i].cells[j].k = 7; }\nfn exchange(inout a: ChunkSeq[u64], i: u64, j: u64) eff [Fail[RuntimeError]] { a.swap(i, j); }";
+        let parsed = lower_source(in source);
+        let ast = parsed.ast;
+        let mut code = PRODUCED;
+        match lint_module_with_target(in source, sink ast, false, inout code) {
+            Option::Some((_, _, facts)) => {
+                for reason in facts.opaque.as_slice() {
+                    if reason != self::lint_input::NOT_OPAQUE {
+                        return false;
+                    }
+                }
+                facts.declined == 0 && facts.source_functions == 2
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_lint_rechecks_indexed_assignment_after_lending_two_fields() -> bool {
+        let source = "struct State { rows: ChunkSeq[u32] }\nfn combine(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> ChunkSeq[u32] { let mut v = ChunkSeq::new[u32](); v.push(1); v }\nfn transfer(inout states: ChunkSeq[State], i: u64, j: u64) eff [Alloc, Fail[RuntimeError]] { let next = combine(in states[i].rows, in states[j].rows); states[i].rows = next; }";
+        let parsed = lower_source(in source);
+        let ast = parsed.ast;
+        let mut code = PRODUCED;
+        match lint_module_with_target(in source, sink ast, false, inout code) {
+            Option::Some((_, _, facts)) => facts.declined == 0 && facts.source_functions == 2,
+            Option::None => false,
+        }
+    }
 }
 
 // Lint and its proof replay compare the same loops after changing source
@@ -1077,7 +1273,16 @@ fn lint_world_from_typed(
         code = DECLINED_LINT_TYPE_COMPLEXITY;
         return Option::None;
     }
-    let l = lowered_world_from(inout t, false, false, after, native_regions, inout code)?;
+    let mut l = lowered_world_from(inout t, false, false, after, native_regions, inout code)?;
+    // Lint consumes the resolved body uses, independently of source effect
+    // declarations. Translate the local symbols through the lowering map.
+    for i in 0..t.ck.ctx.world.heap_users.len() {
+        let owner = t.ck.ctx.world.heap_users.try_get(i).unwrap_or(0);
+        let name = l.ctx.nmap.try_get(i).unwrap_or(NONE32_WORD);
+        if owner != 0 && name != NONE32_WORD {
+            set_by_symbol(inout l.ctx.world.heap_users, name, owner);
+        }
+    }
     Option::Some(
         self::lint_input::indexed_world(
             sink l,
@@ -2118,6 +2323,25 @@ fn atomics_stream_with_buffers(
     r#out
 }
 
+// The calls encoder and region flow expect row IDs. Convert only the
+// range whose effects are still Row types. The standalone checker reads
+// all function effects as types, while Stage 2 gives only nested functions
+// a Row type. A raw row ID may also be a valid type ID.
+pub fn normalize_effect_rows(inout low.{ast.fns, ctx.types}: L, first: u64) {
+    for fi in first..low.ast.fns.len() {
+        match low.ast.fns.try_get(fi) {
+            Option::Some(f) => {
+                if low.ctx.types.kind(f.effects) == TyKind::Row {
+                    let mut g = f;
+                    g.effects = low.ctx.types.node(f.effects).r2;
+                    let _set = low.ast.fns.try_set(fi, g);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
 // The lowered program of a typed world (`lower_check_words`' lowering),
 // or None with the decline code in `code` (`lower_input_words`' codes, or
 // `DECLINED_LOWERING`).
@@ -2481,6 +2705,18 @@ test {
         let owned = "fn apply(f: fn(u64) -> u64) -> u64 { f(1) }\nfn twice(sink f: fn(u64) -> u64) -> u64 { let g = |x: u64| f(f(x)); apply(g) }\nfn main() -> u64 { twice(|x: u64| wrapping_add(x, 1)) }";
         ir_clean(in lent) && ir_diagnosed(in owned)
     }
+
+    // An inout parameter belongs to this invocation. Only a captured
+    // writer can share a caller's cell across a captured continuation.
+    fn test_lent_parameter_writes_with_handlers() -> bool {
+        let formal = "linear effect Ask { fn ask() -> u64; }\nfn answer() -> u64 { handle Ask in { Ask::ask() } with { return v => v, ask(k) => k(40), } }\nfn apply(inout n: u64, f: fn(inout u64) -> u64) -> u64 { f(inout n) }\nfn main() -> u64 { let mut n = answer(); let by: u64 = 2; apply(inout n, |inout x| eff [] { x = x +% by; x }) }";
+        let captured = "linear effect Ask { fn ask() -> u64; }\nfn answer() -> u64 { handle Ask in { Ask::ask() } with { return v => v, ask(k) => k(40), } }\nfn apply(inout n: u64, f: fn(inout u64) -> u64) -> u64 { f(inout n) }\nfn main() -> u64 { let mut n = answer(); let mut by: u64 = 2; apply(inout n, |inout x| eff [] { by = x +% by; by }) }";
+        let without_handler = "fn answer() -> u64 { 40 }\nfn apply(inout n: u64, f: fn(inout u64) -> u64) -> u64 { f(inout n) }\nfn main() -> u64 { let mut n = answer(); let mut by: u64 = 2; apply(inout n, |inout x| eff [] { by = x +% by; by }) }";
+        let refused = ir_check_from_source(in captured);
+        ir_clean(in formal)
+            && ir_clean(in without_handler)
+            && refused.try_get(0) == Option::Some(DECLINED_LOWERING)
+    }
 }
 
 // `ir_check_from_source` with the lowered program ahead of the IR check's
@@ -2790,7 +3026,7 @@ fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
 
 // The post-checks of a source the `Telemetrable` prelude is appended to: the
 // checks over the typed module of its front end, then the rules E0756-E0758
-// (`telemetry_rows`) once every other check is clean.
+// (`telemetry_rows`) after clean checks or a secret payload error.
 fn post_checks_injected(in m: InjectedModule) -> CheckedFields {
     let mut code = PRODUCED;
     let t = match typed_injected(in m, inout code) {
@@ -2981,6 +3217,7 @@ fn post_checks_graph(
                 Option::None => return post_declined_code(code),
             };
             record_region_spans(in a, 0, inout l.ast.region_spans);
+            normalize_effect_rows(inout l, 0);
             match rewind_rows(inout l) {
                 Option::Some(rows) => post.add_diags(in rows),
                 Option::None => return post_declined(REASON_REWIND),
@@ -3016,6 +3253,14 @@ fn post_checks_graph(
         match trace_rows(in t.ck, in a, in user) {
             Option::Some(rows) => post.add_diags(in rows),
             Option::None => return post_declined(REASON_TRACE),
+        }
+    }
+    // A payload access and a telemetry leak are independent violations.
+    // Preserve the payload error and its span even if the Beacon walk
+    // cannot classify the telemetry instance.
+    if injected && post.only_code(in E_SECRET_PAYLOAD) {
+        if let Option::Some(rows) = telemetry_rows(inout t.ck, in original) {
+            post.add_diags(in rows);
         }
     }
     if post.len() == 0 && injected {
@@ -3295,6 +3540,7 @@ fn output_rejection(in source: Str, in a: Ast) -> Option[CheckedFields] {
     let mut typed = typed_of(in source, in probe, inout code)?;
     let mut low = lowered_world(inout typed, false, false, inout code)?;
     record_region_spans(in probe, 0, inout low.ast.region_spans);
+    normalize_effect_rows(inout low, 0);
     let mut rows = rewind_rows(inout low)?;
     if rows.len() == 0 {
         match verify_contracts(in a, NO_BUILTINS, source.len(), inout probe) {

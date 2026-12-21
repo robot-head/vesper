@@ -1,0 +1,303 @@
+// Select operations from the live Rust database. A state frame follows
+// each command and the complete transcript follows EOF. Run the same
+// commands independently against the native Vesper database.
+use @vesper-std/bytes::read_u64_le;
+use @vesper-test/anvil-artifacts::bin_artifact;
+use @vesper-test/blackbox::{
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    finish,
+    prepare,
+    read_bytes_timeout,
+    start_piped,
+    stop,
+    write_bytes,
+};
+use self::ops::{
+    DURABLE,
+    MAX_BYTE,
+    PAGE_BYTES,
+    QUARRY,
+    WAL,
+    compare,
+    crash,
+    number,
+    pick,
+    seed,
+    selected_file,
+    tagged,
+    word,
+};
+
+pub const DURABLE_CASES: u64 = 120;
+const STEPS: u64 = 70;
+const TIMEOUT_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 1048576;
+const FRAME_BYTES: u64 = 40;
+const OPEN_AT: u64 = 0;
+const TXNS_AT: u64 = 8;
+const INSERTS_AT: u64 = 16;
+const PAGE_AT: u64 = 24;
+const SLOT_AT: u64 = 32;
+const OLD_RECORD_PERCENT: u64 = 85;
+const BAD_LIMIT_PERCENT: u64 = 3;
+const MAX_CRASH_OPS: u64 = 14;
+const MAX_TEAR: u64 = 300;
+const WAL_HEADER: u64 = 64;
+const MAX_WAL: u64 = 67108864;
+const MIN_WAL: u64 = 65536;
+const MAX_PAGES: u64 = 4096;
+const MAX_TXNS: u64 = 16;
+const BEGIN: Str = "begin";
+const CRASH_AFTER: Str = "crash_after";
+
+struct Live {
+    opened: bool,
+    txns: u64,
+    pages: ChunkSeq[u64],
+    slots: ChunkSeq[u64],
+}
+
+fn update(inout live: Live, in frame: Slice[u8]) -> bool {
+    if frame.len() != FRAME_BYTES {
+        return false;
+    }
+    let opened = read_u64_le(in frame, OPEN_AT).unwrap_or(0);
+    if opened > 1 {
+        return false;
+    }
+    live.opened = opened == 1;
+    live.txns = read_u64_le(in frame, TXNS_AT).unwrap_or(0);
+    let inserts = read_u64_le(in frame, INSERTS_AT).unwrap_or(0);
+    if inserts == live.pages.len() +% 1 {
+        live.pages.push(read_u64_le(in frame, PAGE_AT).unwrap_or(0));
+        live.slots.push(read_u64_le(in frame, SLOT_AT).unwrap_or(0));
+    }
+    inserts == live.pages.len() && live.txns <= STEPS && (live.opened || live.txns == 0)
+}
+
+fn percent(inout state: u64, threshold: u64) -> bool {
+    pick(inout state, 0, 99) < threshold
+}
+
+fn target(in live: Live, inout state: u64) -> (u64, u64) {
+    if live.pages.len() > 0 && percent(inout state, OLD_RECORD_PERCENT) {
+        let index = pick(inout state, 0, live.pages.len() -% 1);
+        let page = match live.pages.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => 0,
+        };
+        let slot = match live.slots.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => 0,
+        };
+        return (page, slot);
+    }
+    let page = pick(inout state, 0, 6);
+    let slot = pick(inout state, 0, 9);
+    (page, slot)
+}
+
+fn length(inout state: u64) -> u64 {
+    let value = pick(inout state, 0, 99);
+    if value <= 49 {
+        pick(inout state, 0, 60)
+    } else if value <= 74 {
+        pick(inout state, 61, 800)
+    } else if value <= 89 {
+        pick(inout state, 801, 4000)
+    } else if value <= 96 {
+        pick(inout state, 4001, 16347)
+    } else {
+        pick(inout state, 16348, 16500)
+    }
+}
+
+fn open_db(inout line: String, inout state: u64) {
+    if percent(inout state, BAD_LIMIT_PERCENT) {
+        let request = match pick(inout state, 0, 3) {
+            0 => "open 1 4096 67108864 16",
+            1 => "open 16 0 67108864 16",
+            2 => "open 16 4096 1000 16",
+            _ => "open 16 4096 67108864 65",
+        };
+        line.push_str(in request);
+        return;
+    }
+    let pool = if percent(inout state, 70) {
+        pick(inout state, 2, 6)
+    } else {
+        pick(inout state, 7, 32)
+    };
+    let pages = if percent(inout state, 40) {
+        pick(inout state, 1, 12)
+    } else {
+        MAX_PAGES
+    };
+    let wal = match pick(inout state, 0, 3) {
+        0 => MIN_WAL,
+        1 => pick(inout state, MIN_WAL, 200000),
+        _ => MAX_WAL,
+    };
+    let txns = if percent(inout state, 40) {
+        pick(inout state, 1, 4)
+    } else {
+        MAX_TXNS
+    };
+    tagged(inout line, in "open", pool);
+    number(inout line, pages);
+    number(inout line, wal);
+    number(inout line, txns);
+}
+
+fn closed(inout line: String, inout state: u64, in file: Str) {
+    match pick(inout state, 0, 19) {
+        0 => tagged(inout line, in CRASH_AFTER, pick(inout state, 0, MAX_CRASH_OPS)),
+        1 => {
+            let base = if file == WAL { WAL_HEADER } else { PAGE_BYTES };
+            line.push_str(in "corrupt");
+            word(inout line, in file);
+            number(inout line, pick(inout state, 0, base +% MAX_TEAR));
+            number(inout line, pick(inout state, 1, MAX_BYTE));
+        },
+        2 => crash(inout line, inout state),
+        _ => open_db(inout line, inout state),
+    }
+}
+
+fn payload(inout line: String, inout state: u64) {
+    number(inout line, length(inout state));
+    number(inout line, pick(inout state, 0, MAX_BYTE));
+}
+
+fn operation(inout line: String, inout state: u64, in live: Live) {
+    let file = selected_file(inout state);
+    if !live.opened {
+        closed(inout line, inout state, in file);
+        return;
+    }
+    let op = pick(inout state, 0, 99);
+    let count = live.txns;
+    let needs_txn = (op >= 30 && op <= 70) || (op >= 86 && op <= 95);
+    if op <= 29 || (count == 0 && needs_txn) {
+        line.push_str(in BEGIN);
+    } else if op <= 51 {
+        tagged(inout line, in "insert", pick(inout state, 0, count -% 1));
+        payload(inout line, inout state);
+    } else if op <= 79 {
+        let (page, slot) = target(in live, inout state);
+        if op <= 63 {
+            tagged(inout line, in "update", pick(inout state, 0, count -% 1));
+        } else if op <= 70 {
+            tagged(inout line, in "delete", pick(inout state, 0, count -% 1));
+        } else if count == 0 || percent(inout state, 40) {
+            line.push_str(in "get n");
+        } else {
+            tagged(inout line, in "get", pick(inout state, 0, count -% 1));
+        }
+        number(inout line, page);
+        number(inout line, slot);
+        if op <= 63 {
+            payload(inout line, inout state);
+        }
+    } else if op <= 82 {
+        line.push_str(in "scan");
+    } else if op <= 85 {
+        line.push_str(in "checkpoint");
+    } else if op <= 91 {
+        tagged(inout line, in "commit", pick(inout state, 0, count -% 1));
+    } else if op <= 94 {
+        tagged(inout line, in "abort", pick(inout state, 0, count -% 1));
+    } else if op == 95 {
+        tagged(inout line, in "leak", pick(inout state, 0, count -% 1));
+    } else if op == 96 {
+        tagged(inout line, in CRASH_AFTER, pick(inout state, 0, MAX_CRASH_OPS));
+    } else if op == 97 {
+        crash(inout line, inout state);
+    } else if op == 98 {
+        line.push_str(in "tear");
+        word(inout line, in file);
+        number(inout line, pick(inout state, 0, MAX_TEAR));
+    } else {
+        line.push_str(in "close");
+    }
+}
+
+fn session(
+    inout child.{child, exit_status, stdout_offset, limits.capture_bytes_per_stream}: BlackBoxProc,
+    index: u64,
+    inout commands: String,
+) -> bool eff [Alloc, Ffi[StdProcess]] {
+    let mut state = seed(index);
+    let mut live = Live {
+        opened: false,
+        txns: 0,
+        pages: ChunkSeq::with_capacity[u64](STEPS),
+        slots: ChunkSeq::with_capacity[u64](STEPS),
+    };
+    for _ in 0..STEPS {
+        let mut line = String::new();
+        operation(inout line, inout state, in live);
+        line.push_str(in "\n");
+        commands.push_str(in line.as_str());
+        if write_bytes(inout child, in line.as_bytes(), TIMEOUT_MS) != Result::Ok(()) {
+            return false;
+        }
+        match read_bytes_timeout(inout child, FRAME_BYTES, TIMEOUT_MS) {
+            Result::Ok(frame) => {
+                if !update(inout live, in frame.as_slice()) {
+                    return false;
+                }
+            },
+            Result::Err(_) => {
+                return false;
+            },
+        }
+    }
+    true
+}
+
+pub fn durable(index: u64) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let host = match bin_artifact(in QUARRY) {
+        Result::Ok(binary) => binary,
+        Result::Err(_) => return false,
+    };
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in host.path.as_str(), in "/tmp", limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in DURABLE) != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut child = match start_piped(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let mut commands = String::new();
+    if !session(inout child, index, inout commands) {
+        let _ = stop(sink child);
+        return false;
+    }
+    let result = match finish(sink child) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = result.completion {
+        let bytes = result.stdout_bytes.as_slice();
+        let at = FRAME_BYTES *% STEPS;
+        if status.exited
+            && status.code == 0
+            && result.stderr_bytes.is_empty()
+            && !result.truncated
+            && bytes.len() > at
+        {
+            return compare(in DURABLE, index, in commands.as_bytes(), in bytes[at..bytes.len()]);
+        }
+    }
+    false
+}

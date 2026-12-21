@@ -31,31 +31,31 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // huffman.rs: the last byte is padded with zeros instead of EOS ones.
     (
         "huffman",
-        "out.try_set(at, wrapping_u8(shl(acc, pad) | wrapping_sub(bit(pad), 1)));",
+        "out.try_set(at, wrapping_u8(shl(acc, pad) | (bit(pad) -% 1)));",
         "out.try_set(at, wrapping_u8(shl(acc, pad)));",
     ),
     // prefix.rs: a multi-byte integer reports one byte too few.
-    (
-        "prefix",
-        "used: wrapping_sub(inc(i), at)",
-        "used: wrapping_sub(i, at)",
-    ),
+    ("prefix", "used: inc(i) -% at", "used: i -% at"),
     // mod.rs Table: the oldest entry's absolute index is one too low.
     (
         "table",
-        "wrapping_sub(t.inserted, table_len(in t))",
-        "wrapping_sub(t.inserted, inc(table_len(in t)))",
+        "t.inserted -% table_len(in t)",
+        "t.inserted -% inc(table_len(in t))",
     ),
     // encoder.rs: the Encoded Insert Count drops its `+ 1`.
     ("encoder", "inc(ric % full)", "ric % full"),
     // decoder.rs: post-base indices are read one entry too far.
     (
         "decoder",
-        "let a = wrapping_add(base, index);",
-        "let a = wrapping_add(base, inc(index));",
+        "let a = base +% index;",
+        "let a = base +% inc(index);",
     ),
     // varint (frame.rs put_varint): 64 is written in one byte.
-    ("varint", "if v < VI1_LIMIT {", "if v <= VI1_LIMIT {"),
+    (
+        "varint",
+        "if v < VI1_LIMIT {\n        r#out.push(wrapping_u8(v));",
+        "if v <= VI1_LIMIT {\n        r#out.push(wrapping_u8(v));",
+    ),
     // frame.rs: a one-varint payload may have trailing bytes.
     ("frame", "if n.used == p.len() {", "if n.used <= p.len() {"),
     // priority.rs: urgency 8 is accepted.

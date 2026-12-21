@@ -1,0 +1,299 @@
+// Builder outcomes come from the real Rust build-script API. This suite
+// reads its files independently and applies the full and sharded gates.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, read, write_stdout};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    OBJECT,
+    STRING,
+    entries,
+    is_true,
+    item,
+    items,
+    kind,
+    root,
+    str_is,
+    u64_value,
+    unique_field,
+};
+use self::metadata::string_bytes;
+
+const PAIR: Str = "builder_files";
+const GATE: Str = "builder_summary";
+const REQUIRED: Str = "builder_required";
+const FROZEN: Str = "builder_frozen";
+const SETUP: Str = "builder_configuration";
+const PRECOMPILED: Str = "builder_precompiled";
+const INVALID: Str = "builder_missing_outputs";
+const SELECTION: Str = "builder_selection";
+const DIGEST: Str = "builder_digest";
+const STATUS: Str = "builder_status";
+const MIN_EXPORTS: u64 = 34;
+const FROZEN_CRATE: Str = "vesper-port-pilot";
+const INVALID_CASES: u64 = 2;
+const SH7: Str = "sh7";
+const RAW_REQUIRED: Str = "requires the raw port builder";
+const INTERFACES: Str = "interfaces";
+const BINDINGS: Str = "bindings";
+const OBJECTS: Str = "objects";
+const REQUIRED_OBJECTS: Str = "required";
+const ALL_PORTS: Str = "all";
+const SELECTED_PORTS: Str = "selected";
+const GLOBAL: Str = "shards";
+const BOOTSTRAP: Str = "raw";
+const FAST: Str = "precompiled";
+const NO_SHARD: u64 = 1;
+
+pub fn key(in data: Doc, in name: Str) -> u64 {
+    unique_field(in data, root(in data), in name)
+}
+
+fn count(in data: Doc, in name: Str) -> Option[u64] {
+    u64_value(in data, key(in data, in name))
+}
+
+fn flag(in data: Doc, in name: Str) -> Option[bool] {
+    let node = key(in data, in name);
+    if kind(in data, node) != BOOL {
+        return Option::None;
+    }
+    Option::Some(is_true(in data, node))
+}
+
+pub fn text(in data: Doc, node: u64) -> Option[String] eff [Alloc] {
+    if kind(in data, node) != STRING {
+        return Option::None;
+    }
+    let bytes = string_bytes(in data, node);
+    String::from_utf8(in bytes.as_slice())
+}
+
+fn occurrences(in data: Doc, array: u64, in value: Str) -> u64 {
+    let mut found: u64 = 0;
+    for i in 0..items(in data, array) {
+        if str_is(in data, item(in data, array, i), in value.as_bytes()) {
+            found = found +% 1;
+        }
+    }
+    found
+}
+
+fn required(in data: Doc) -> Option[bool] eff [Alloc] {
+    let all = key(in data, in ALL_PORTS);
+    let needed = key(in data, in REQUIRED_OBJECTS);
+    if items(in data, needed) == 0 {
+        return Option::None;
+    }
+    for i in 0..items(in data, needed) {
+        let lib = text(in data, item(in data, needed, i))?;
+        if occurrences(in data, all, in lib.as_str()) != 1
+            || occurrences(in data, needed, in lib.as_str()) != 1
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn frozen(in data: Doc) -> Option[bool] eff [Alloc] {
+    let ports = key(in data, in ALL_PORTS);
+    let goldens = key(in data, in "goldens");
+    if kind(in data, ports) != ARRAY || kind(in data, goldens) != OBJECT {
+        return Option::None;
+    }
+    let mut matched: u64 = 0;
+    for i in 0..items(in data, ports) {
+        let port = item(in data, ports, i);
+        if str_is(in data, item(in data, port, 0), in FROZEN_CRATE.as_bytes()) {
+            let name = text(in data, item(in data, port, 1))?;
+            if unique_field(in data, goldens, in name.as_str()) == NONE {
+                return Option::None;
+            }
+            matched = matched +% 1;
+        }
+    }
+    Option::Some(matched == entries(in data, goldens))
+}
+
+fn complete(in data: Doc) -> Option[bool] eff [Alloc] {
+    let failed = key(in data, in "failed");
+    let mismatched = key(in data, in "different");
+    if kind(in data, failed) != ARRAY
+        || items(in data, failed) != 0
+        || kind(in data, mismatched) != ARRAY
+        || items(in data, mismatched) != 0
+    {
+        return Option::None;
+    }
+    let interfaces = key(in data, in INTERFACES);
+    let bindings = key(in data, in BINDINGS);
+    let objects = key(in data, in OBJECTS);
+    let required = key(in data, in REQUIRED_OBJECTS);
+    let selected = key(in data, in SELECTED_PORTS);
+    let all = count(in data, in ALL_PORTS)?;
+    let sh7 = flag(in data, in SH7)?;
+    let shards = count(in data, in GLOBAL)?;
+    for a in [interfaces, bindings, objects, required, selected] {
+        if kind(in data, a) != ARRAY {
+            return Option::None;
+        }
+    }
+    let ports = items(in data, selected);
+    if sh7 && (shards != NO_SHARD || ports != all) {
+        return Option::None;
+    }
+    for i in 0..items(in data, required) {
+        let name = text(in data, item(in data, required, i))?;
+        if occurrences(in data, selected, in name.as_str()) != 0
+            && occurrences(in data, objects, in name.as_str()) == 0
+        {
+            return Option::None;
+        }
+        if sh7
+            && (occurrences(in data, bindings, in name.as_str()) == 0
+                || occurrences(in data, interfaces, in name.as_str()) == 0)
+        {
+            return Option::None;
+        }
+    }
+    for a in [interfaces, bindings] {
+        let ok = items(in data, a);
+        if ok > ports || (ports == all && ok < MIN_EXPORTS) {
+            return Option::None;
+        }
+        if shards > NO_SHARD {
+            let misses = if all < MIN_EXPORTS {
+                0
+            } else {
+                all -% MIN_EXPORTS
+            };
+            if ports -% ok > misses {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(ports != all || items(in data, objects) >= items(in data, required))
+}
+
+fn same(in first: Str, in second: Str) -> bool eff [Alloc, Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let left = read(in first);
+        let right = read(in second);
+        !left.is_empty() && left.as_slice().eq(in right.as_slice())
+    } with {
+        return ok => ok,
+        raise(_, _) => false
+    }
+}
+
+pub fn comparison(equal: bool) -> bool eff [Ffi[StdFs]] {
+    let answer = if equal { "match" } else { "different" };
+    handle Fail[IoError] in {
+        write_stdout(in answer.as_bytes());
+    } with {
+        return _ => true,
+        raise(_, _) => false
+    }
+}
+
+fn pair(in data: Doc) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    let first = text(in data, key(in data, in "first"))?;
+    let second = text(in data, key(in data, in "second"))?;
+    Option::Some(comparison(same(in first.as_str(), in second.as_str())))
+}
+
+fn configuration(in data: Doc) -> Option[bool] {
+    let sh7 = flag(in data, in SH7)?;
+    let raw = flag(in data, in BOOTSTRAP)?;
+    let fast = flag(in data, in FAST)?;
+    let bazel = flag(in data, in "bazel")?;
+    if sh7 {
+        return Option::Some(raw && !fast && count(in data, in GLOBAL)? == NO_SHARD);
+    }
+    Option::Some(!bazel || (raw && fast))
+}
+
+fn equal_outputs(in data: Doc, in name: Str) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    let paths = key(in data, in name);
+    let first = text(in data, item(in data, paths, 0))?;
+    let second = text(in data, item(in data, paths, 1))?;
+    Option::Some(same(in first.as_str(), in second.as_str()))
+}
+
+fn precompiled(in data: Doc) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    if !flag(in data, in "listed")? || !flag(in data, in BOOTSTRAP)? {
+        return Option::None;
+    }
+    if flag(in data, in SH7)? {
+        let error = text(in data, key(in data, in "error"))?;
+        return Option::Some(
+            !flag(in data, in "object_exists")?
+                && find(in error.as_bytes(), in RAW_REQUIRED.as_bytes()).is_some()
+        );
+    }
+    if !flag(in data, in FAST)? {
+        return Option::None;
+    }
+    Option::Some(
+        equal_outputs(in data, in INTERFACES)?
+            && equal_outputs(in data, in BINDINGS)?
+            && equal_outputs(in data, in OBJECTS)?
+    )
+}
+
+fn identical_status(in data: Doc) -> Option[bool] eff [Ffi[StdFs]] {
+    let first = key(in data, in "first");
+    let second = key(in data, in "second");
+    let exports = u64_value(in data, item(in data, first, 0))?;
+    let objects = u64_value(in data, item(in data, first, 1))?;
+    let equal = u64_value(in data, item(in data, second, 0)) == Option::Some(exports)
+        && u64_value(in data, item(in data, second, 1)) == Option::Some(objects);
+    Option::Some(comparison(equal))
+}
+
+pub fn builder(in name: Str, in data: Doc) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    if name == SELECTION {
+        let selected = count(in data, in SELECTED_PORTS);
+        return Option::Some(selected.is_some() && selected == count(in data, in ALL_PORTS));
+    }
+    if name == DIGEST {
+        let recorded = string_bytes(in data, key(in data, in "expected"));
+        let actual = key(in data, in "actual");
+        let matched = !recorded.is_empty() && str_is(in data, actual, in recorded.as_slice());
+        return Option::Some(comparison(matched));
+    }
+    if name == PAIR {
+        return Option::Some(pair(in data).unwrap_or(false));
+    }
+    if name == SETUP {
+        return Option::Some(configuration(in data).unwrap_or(false));
+    }
+    if name == STATUS {
+        return Option::Some(identical_status(in data).unwrap_or(false));
+    }
+    if name == INVALID {
+        let different = key(in data, in "different");
+        return Option::Some(
+            count(in data, in "same") == Option::Some(0)
+                && items(in data, different) == INVALID_CASES
+                && str_is(in data, item(in data, different, 0), in "absent".as_bytes())
+                && str_is(in data, item(in data, different, 1), in "empty".as_bytes())
+        );
+    }
+    if name == PRECOMPILED {
+        return Option::Some(precompiled(in data).unwrap_or(false));
+    }
+    if name == REQUIRED {
+        return Option::Some(required(in data).unwrap_or(false));
+    }
+    if name == FROZEN {
+        return Option::Some(frozen(in data).unwrap_or(false));
+    }
+    if name == GATE {
+        return Option::Some(complete(in data).unwrap_or(false));
+    }
+    Option::None
+}

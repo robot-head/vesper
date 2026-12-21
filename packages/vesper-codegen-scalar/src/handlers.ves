@@ -114,6 +114,8 @@ pub const HANDLER_BASE: u64 = 4294967296;
 // A nested local's kind word: set when the optimize path may keep it in a
 // register (`register_locals`: an integer, `f32`, `f64` or `bool` local).
 pub const NESTED_REGISTER: u64 = 65536;
+// A sink parameter already bound at the call, owned by this graph.
+const NESTED_OWNER: u64 = 1048576;
 // A function's local the optimize path keeps a home for because a handler
 // names it (`register_locals`' memory: an `Op::Handle`'s aliases and free
 // names).
@@ -964,6 +966,34 @@ impl Gen {
         ok
     }
 
+    // A handler clause can move its entire tuple input straight to the
+    // enclosing expression. The destination owns every field. A projection,
+    // another instruction or another exit needs a real cleanup plan.
+    fn forwards_tuple_input(in self, f: FnRow) -> bool {
+        if f.bc != 1
+            || self.program.op(f.ha) != 1
+            || !self.ctx.names.has_prefix(f.name, in CLAUSE_GRAPH_PREFIX.as_bytes())
+        {
+            return false;
+        }
+        let param = inc(f.ha);
+        let row = self.program.block(f.b0);
+        if self.program.op(inc(param)) != PASS_SINK
+            || self.program.op(add(param, HDR_PARAM_PROJECTIONS)) != 0
+            || row.term != Term::Return
+            || row.ic != 1
+        {
+            return false;
+        }
+        let read = self.program.inst(row.i0);
+        read.op == Op::Read
+            && self.program.op(read.a) == self.program.op(param)
+            && self.program.path(self.program.op(inc(read.a))).n == 0
+            && self.program.op(add(read.a, READ_PROJECTIONS)) == 0
+            && self.program.op(add(read.a, READ_PASS)) == PASS_SINK
+            && self.program.op(row.ta) == widen_u64(read.dest)
+    }
+
     fn body_nested_words(
         inout self,
         fi: u64,
@@ -992,10 +1022,12 @@ impl Gen {
         // walk does.
         let mut owned: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !self.body_drop_slots(f, in h, inout owned) {
-            owned.clear();
+            // Dropping a partial plan would also lose every earlier owner
+            // in this graph. Propagate the unsupported ownership shape.
+            return false;
         }
         // A handled body or clause shares its parameters with its function; only
-        // a function inlined for its handler effects owns its `sink` parameters.
+        // an inlined function owns its `sink` parameters.
         if self.ctx.names.has_prefix(f.name, in HANDLER_GRAPH_PREFIX.as_bytes()) {
             let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
             for k in 0..owned.len() {
@@ -1063,7 +1095,10 @@ impl Gen {
                 0
             };
             let kind = if cont { 0 } else { self.body_kind(t) };
-            let drop = self.body_drop_bit(name);
+            let mut drop = self.body_drop_bit(name);
+            if drop != 0 && self.body_is_param(in h, name) && homed_has(in owned, name) {
+                drop = drop | NESTED_OWNER;
+            }
             let seq = self.body_seq_type(t) || self.body_is_box(t);
             if drop != 0 && self.body_string_type(t) {
                 // A string slot: its header's storage and the one-string tree.
@@ -1120,11 +1155,10 @@ impl Gen {
     // once before they start, as `[count, then each view's words]` in
     // `graph_views`' layout. The walk drops a nested graph's entry hoists
     // (`header_hoists` is filtered by `return_to`), so only the preheader
-    // views are kept; a graph other than a handler's with an entry hoist
-    // through a struct field, or any hoist `graph_views` refuses, stays with
-    // the walk.
+    // views are kept. Outside a handler or callback, leave entry hoists
+    // through struct fields to the walk.
     fn body_nested_views(
-        inout self.{ctx.names, ctx.types, ctx.world, program},
+        inout self.{ctx.names, ctx.types, ctx.world, program, fn_lane},
         fi: u64,
         inout o: ChunkSeq[u64],
     ) -> bool {
@@ -1148,10 +1182,15 @@ impl Gen {
                 add(k, VIEW_ROW_HEADER_WORDS),
                 add(u64_at(in rows, inc(k)), view_tail_words(word)),
             );
+            // A callback may borrow fields of an inout parameter. Read
+            // their headers in place at each use, as for a handler.
             if (word & PREHEADER_VIEW) != 0 {
                 kept.extend(in rows[k..end]);
                 count = inc(count);
-            } else if ((word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK) != 0 && !handler_graph {
+            } else if ((word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK) != 0
+                && !handler_graph
+                && !self.fn_lane
+            {
                 // An entry hoist through a struct field: the walk keeps it
                 // only for an invariant root, which this plan does not model.
                 return false;

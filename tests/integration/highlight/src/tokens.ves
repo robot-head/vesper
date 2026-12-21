@@ -1,0 +1,154 @@
+// Each source and raw span table follows the public lossless-verifier
+// result. The fixed-width observation is independent of Chroma's wire format.
+use @vesper-std/bytes::{read_u16_le, read_u32_le};
+use self::observations::{exact, frame};
+
+pub const VERIFIED: Str = "Ok(())";
+pub const WIDTH: u64 = 20;
+const START: u64 = 0;
+pub const END: u64 = 4;
+pub const CLASS: u64 = 8;
+pub const FLAGS: u64 = 10;
+pub const SEMANTIC: u64 = 12;
+pub const LIVE: u64 = 14;
+pub const HAS_HOVER: u64 = 15;
+pub const HOVER: u64 = 16;
+pub const UNDERLINE: u16 = 1;
+pub const MUTATED: u16 = 2;
+pub const LIGATURE: u16 = 4;
+pub const RECOVERED: u16 = 8;
+
+// Frozen VesperTokenClass discriminants.
+pub const KEYWORD: u16 = 0;
+pub const MODAL: u16 = 1;
+pub const READ: u16 = 2;
+pub const INOUT: u16 = 3;
+pub const SINK: u16 = 4;
+pub const LINEAR: u16 = 5;
+pub const LEAF_MUT: u16 = 6;
+pub const LEAF_READ: u16 = 7;
+pub const LINEAR_EFFECT: u16 = 8;
+pub const ABORTABLE: u16 = 9;
+pub const NOMINAL: u16 = 10;
+pub const ENDIAN: u16 = 11;
+pub const FUNCTION: u16 = 12;
+pub const SCALAR: u16 = 13;
+pub const PROOF: u16 = 14;
+pub const PUNCT: u16 = 15;
+pub const COMMENT: u16 = 16;
+pub const WHITESPACE: u16 = 17;
+pub const CLASSES: u64 = 18;
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION: u8 = 128;
+
+pub copy struct Table {
+    pub source: u64,
+    pub end: u64,
+    pub records: u64,
+    pub limit: u64,
+}
+
+pub fn boundary(in bytes: Slice[u8], at: u64) -> bool {
+    (bytes.try_get(at).unwrap_or(0) & CONTINUATION_MASK) != CONTINUATION
+}
+
+pub fn table(in t: Slice[u8], inout at: u64) -> Option[Table] {
+    if !exact(in t, inout at, in VERIFIED) {
+        return Option::None;
+    }
+    let (source, end) = frame(in t, inout at)?;
+    let (records, limit) = frame(in t, inout at)?;
+    if (limit -% records) % WIDTH != 0 {
+        return Option::None;
+    }
+    // Rejoining the original UTF-8 slices must reproduce every byte once.
+    let mut pos = records;
+    let mut next: u64 = 0;
+    while pos < limit {
+        let start = widen_u64(read_u32_le(in t, pos +% START)?);
+        let stop = widen_u64(read_u32_le(in t, pos +% END)?);
+        if start != next
+            || stop <= start
+            || stop > end -% source
+            || !boundary(in t[source..end], stop)
+            || read_u16_le(in t, pos +% CLASS)? > WHITESPACE
+        {
+            return Option::None;
+        }
+        next = stop;
+        pos = pos +% WIDTH;
+    }
+    if next != end -% source {
+        return Option::None;
+    }
+    Option::Some(Table { source, end, records, limit })
+}
+
+pub fn size(in spans: Table) -> u64 {
+    (spans.limit -% spans.records) / WIDTH
+}
+
+pub fn same(in t: Slice[u8], in a: Table, in b: Table) -> bool {
+    t[a.source..a.end].eq(in t[b.source..b.end])
+        && t[a.records..a.limit].eq(in t[b.records..b.limit])
+}
+
+// Compare all token boundaries, and all modal classifications even when a
+// contextual declaration gives only the CST enough information for others.
+pub fn pair(in t: Slice[u8], inout at: u64, every_class: bool) -> Option[(Table, Table)] {
+    let a = table(in t, inout at)?;
+    let b = table(in t, inout at)?;
+    if size(in a) != size(in b) || !t[a.source..a.end].eq(in t[b.source..b.end]) {
+        return Option::None;
+    }
+    for i in 0..size(in a) {
+        let x = a.records +% i *% WIDTH;
+        let y = b.records +% i *% WIDTH;
+        let left = read_u16_le(in t, x +% CLASS)?;
+        let right = read_u16_le(in t, y +% CLASS)?;
+        if read_u32_le(in t, x +% END)? != read_u32_le(in t, y +% END)?
+            || (left != right && (every_class || left == MODAL || right == MODAL))
+        {
+            return Option::None;
+        }
+    }
+    Option::Some((a, b))
+}
+
+pub fn token(in t: Slice[u8], in spans: Table, in word: Str, ordinal: u64) -> Option[u64] {
+    let mut count: u64 = 0;
+    let mut pos = spans.records;
+    while pos < spans.limit {
+        let start = spans.source +% widen_u64(read_u32_le(in t, pos +% START)?);
+        let end = spans.source +% widen_u64(read_u32_le(in t, pos +% END)?);
+        if t[start..end].eq(in word.as_bytes()) {
+            if count == ordinal {
+                return Option::Some(pos);
+            }
+            count = count +% 1;
+        }
+        pos = pos +% WIDTH;
+    }
+    Option::None
+}
+
+pub fn is_class(in t: Slice[u8], in spans: Table, in word: Str, n: u64, expected: u16) -> bool {
+    match token(in t, in spans, in word, n) {
+        Option::Some(pos) => read_u16_le(in t, pos +% CLASS) == Option::Some(expected),
+        Option::None => false,
+    }
+}
+
+pub fn different(in t: Slice[u8], in spans: Table, in word: Str, n: u64, excluded: u16) -> bool {
+    match token(in t, in spans, in word, n) {
+        Option::Some(pos) => read_u16_le(in t, pos +% CLASS) != Option::Some(excluded),
+        Option::None => false,
+    }
+}
+
+pub fn flagged(in t: Slice[u8], in spans: Table, in word: Str, n: u64, flag: u16) -> bool {
+    match token(in t, in spans, in word, n) {
+        Option::Some(pos) => (read_u16_le(in t, pos +% FLAGS).unwrap_or(0) & flag) != 0,
+        Option::None => false,
+    }
+}

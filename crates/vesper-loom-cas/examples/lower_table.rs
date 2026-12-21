@@ -17,8 +17,8 @@
 //! matters.
 //!
 //! Run `cargo run -p vesper-loom-cas --example lower_table >
-//! crates/vesper-loom-cas/vesper/src/lower.ves`; the test
-//! `lower_table_is_generated` (tests/lower_table.rs) fails when the committed
+//! crates/vesper-loom-cas/vesper/src/lower.ves`. The Anvil suite
+//! `aspect ci test-loom-cas` fails when the committed
 //! file differs from this output. The header records the generating
 //! toolchain's `char::UNICODE_VERSION`; a toolchain with another Unicode
 //! version (`cargo` on a newer stable than Bazel's pinned Rust) skips the
@@ -104,9 +104,8 @@ fn array(name: &str, items: &[u64]) -> String {
     }
     let mut output = head;
     let mut column = WIDTH;
-    for (i, item) in items.iter().enumerate() {
-        let comma = i + 1 < items.len();
-        let width = item.len() + usize::from(comma);
+    for item in &items {
+        let width = item.len() + 1; // Every multiline item includes a comma.
         if column + 1 + width > WIDTH {
             output.push('\n');
             output.push_str(INDENT);
@@ -116,9 +115,7 @@ fn array(name: &str, items: &[u64]) -> String {
             column += 1;
         }
         output.push_str(item);
-        if comma {
-            output.push(',');
-        }
+        output.push(',');
         column += width;
     }
     output.push_str("\n];\n");
@@ -201,7 +198,7 @@ fn version_text((a, b, c): (u8, u8, u8)) -> String {
 pub fn same_unicode(src: &str) -> bool {
     let want = format!("{UNICODE_LINE}{}", version_text(char::UNICODE_VERSION));
     let same = src.lines().any(|l| l == want);
-    if !same {
+    if cfg!(test) && !same {
         eprintln!("skipped: lower.ves is for another Unicode version than this toolchain's");
     }
     same

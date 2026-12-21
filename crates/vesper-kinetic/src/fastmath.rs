@@ -11,7 +11,7 @@
 //! correctly rounded binary64 operation in a fixed order: the result is the
 //! same bits on every IEEE-754 target (x86_64, AArch64, any optimisation
 //! level). They are *not* correctly rounded; [`F64_MAX_ULP`] and
-//! [`F32_MAX_ULP`] state the bound, and `tests/fastmath.rs` checks it
+//! [`F32_MAX_ULP`] state the bound, and `tests/host/fastmath.rs` checks it
 //! against the correctly rounded path on a dense sample (plus a pinned
 //! cross-architecture output hash).
 //!

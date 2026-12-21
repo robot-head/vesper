@@ -1,0 +1,183 @@
+use @vesper-test/host::wire::word;
+use @vesper/json-doc::json::{Doc, item, items, root, u64_value, unique_field};
+use self::fields::{
+    BLAKE,
+    BUNDLE,
+    COMPLETE,
+    RESOURCE,
+    SIZE,
+    SOURCE_MANIFEST,
+    STATUS,
+    TARGETS,
+    TARGET_COUNT,
+    TOOLS,
+    equal,
+    null,
+    number,
+    observed,
+    present,
+    text,
+};
+
+const REWRITE: u64 = 0;
+const REWRITE_ROOTS: u64 = 33;
+const ARITHMETIC_ROOTS: u64 = 37;
+const FORM_COUNT: u64 = 8;
+const ELIGIBILITY_COUNT: u64 = 4;
+const CONSTRUCTOR: u64 = 5;
+const RECURSOR: u64 = 6;
+const MAX_WORD: u64 = 18446744073709551615;
+const TARGET: Str = "target";
+const SNAPSHOT: Str = "resource";
+const COMPILED: Str = "native_compile_exit";
+const REPLAYED: Str = "external_exit";
+
+pub fn association(in d: Doc) -> u64 {
+    let rows = unique_field(in d, root(in d), in TARGETS);
+    unique_field(in d, item(in d, rows, RESOURCE), in SNAPSHOT)
+}
+
+fn at(in d: Doc, list: u64, i: u64) -> Option[u64] {
+    u64_value(in d, item(in d, list, i))
+}
+
+fn total(in d: Doc, list: u64) -> Option[u64] {
+    let mut count: u64 = 0;
+    for i in 0..items(in d, list) {
+        let n = at(in d, list, i)?;
+        if n > MAX_WORD -% count {
+            return Option::None;
+        }
+        count = count +% n;
+    }
+    Option::Some(count)
+}
+
+fn statistics(in d: Doc, row: u64, model: u64) -> Option[u64] {
+    let counts = unique_field(in d, row, in "inventory");
+    let coverage = unique_field(in d, row, in "coverage");
+    let forms = unique_field(in d, counts, in "forms");
+    let skips = unique_field(in d, counts, in "eligibility");
+    let targets = unique_field(in d, counts, in "target_eligibility");
+    let skipped = unique_field(in d, coverage, in "skipped");
+    if items(in d, forms) != FORM_COUNT
+        || items(in d, skips) != ELIGIBILITY_COUNT
+        || items(in d, targets) != ELIGIBILITY_COUNT
+        || items(in d, skipped) != ELIGIBILITY_COUNT -% 1
+        || total(in d, forms)? != total(in d, skips)?
+    {
+        return Option::None;
+    }
+    let eligible = at(in d, skips, 0)?;
+    let covered = at(in d, targets, 0)?;
+    let additions = number(in d, coverage, in "additions")?;
+    if eligible == 0
+        || covered == 0
+        || additions == 0
+        || additions >= eligible
+        || number(in d, coverage, in "covered")? != eligible
+        || number(in d, coverage, in "target_covered")? != covered
+    {
+        return Option::None;
+    }
+    for i in 1..ELIGIBILITY_COUNT {
+        if at(in d, skipped, i -% 1)? != at(in d, skips, i)?
+            || (model == RESOURCE && at(in d, targets, i)? != 0)
+        {
+            return Option::None;
+        }
+    }
+    for field in ["remaining", "pending", "constructor_pending", "recursor_pending"] {
+        if number(in d, coverage, in field)? != 0 {
+            return Option::None;
+        }
+    }
+    let constructors = number(in d, coverage, in "constructor_compares")?;
+    let recursors = number(in d, coverage, in "recursor_compares")?;
+    if constructors == 0
+        || constructors > at(in d, forms, CONSTRUCTOR)?
+        || recursors == 0
+        || recursors > at(in d, forms, RECURSOR)?
+    {
+        return Option::None;
+    }
+    let required = if model == REWRITE {
+        REWRITE_ROOTS
+    } else if model == RESOURCE {
+        covered
+    } else {
+        ARITHMETIC_ROOTS
+    };
+    if number(in d, coverage, in "required_roots")? != required
+        || number(in d, coverage, in "required_roots_covered")? != required
+        || (model == RESOURCE && total(in d, skipped)? == 0)
+    {
+        return Option::None;
+    }
+    Option::Some(covered)
+}
+
+fn projection(in d: Doc, count: u64) -> Option[bool] {
+    let row = association(in d);
+    let tools = unique_field(in d, root(in d), in TOOLS);
+    let aliases = number(in d, row, in "proof_aliases")?;
+    let retained = number(in d, row, in "retained_constants")?;
+    Option::Some(
+        number(in d, row, in "schema")? == 1
+            && text(in d, row, in "scope", in "kernel_logical_projection")
+            && text(in d, row, in "module", in "ResourceModel42Kernel")
+            && equal(in d, row, in d, tools, in BUNDLE)
+            && number(in d, row, in "output_constants")? == count
+            && aliases > 0
+            && aliases <= count
+            && retained == count -% aliases
+            && number(in d, row, in "omitted_constants")? > 0
+            && present(in d, row, in SOURCE_MANIFEST)
+            && present(in d, row, in "original_manifest_blake3")
+    )
+}
+
+pub fn models(in t: Slice[u8], inout pos: u64, in d: Doc) -> Option[bool] {
+    let rows = unique_field(in d, root(in d), in TARGETS);
+    if items(in d, rows) != TARGET_COUNT {
+        return Option::Some(false);
+    }
+    let mut index: u64 = 0;
+    for label in ["rewrite_witness", "arithmetic_oracle", "resource_model42_kernel_snapshot"] {
+        let row = item(in d, rows, index);
+        if !text(in d, row, in TARGET, in label)
+            || !text(in d, row, in STATUS, in COMPLETE)
+            || number(in d, row, in COMPILED)? != 0
+            || number(in d, row, in REPLAYED)? != 0
+        {
+            return Option::Some(false);
+        }
+        let count = statistics(in d, row, index)?;
+        for key in [
+            "inventory_blake3",
+            "coverage_blake3",
+            "import_manifest_blake3",
+            "stdout_blake3",
+            "stderr_blake3",
+        ] {
+            if !present(in d, row, in key) {
+                return Option::Some(false);
+            }
+        }
+        if index == RESOURCE {
+            if !projection(in d, count)? {
+                return Option::Some(false);
+            }
+        } else {
+            let source = unique_field(in d, row, in "source");
+            if !null(in d, row, in SNAPSHOT)
+                || number(in d, source, in SIZE)? != word(in t, inout pos)?
+                || !observed(in t, inout pos, in d, source, in BLAKE)?
+            {
+                return Option::Some(false);
+            }
+        }
+        index = index +% 1;
+    }
+    Option::Some(true)
+}

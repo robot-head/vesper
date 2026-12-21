@@ -1,0 +1,241 @@
+// Deterministic link experiments. Verify the raw timelines before
+// applying the path-specific convergence, queue and loss bounds.
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+
+const STARTUP: Str = "startup";
+const PROBE: Str = "probe";
+const CONVERGES: Str = "converges";
+const LOSS: Str = "loss";
+const ECN: Str = "ecn";
+const BURST: Str = "burst";
+const IDLE: Str = "idle";
+const DRAIN: Str = "Drain";
+const CRUISE: Str = "ProbeBwCruise";
+const SEGMENT: u64 = 1200;
+const RATE: u64 = 1250000;
+const MAX_STARTUP_NS: u64 = 800000000;
+const MAX_DRAIN_NS: u64 = 180000000;
+const INTERVAL_NS: u64 = 10000000000;
+const PROBE_MIN_NS: u64 = 200000000;
+const PROBE_MAX_NS: u64 = 400000000;
+const GAP_TOLERANCE_NS: u64 = 600000000;
+const MIN_PROBES: u64 = 2;
+const MIN_PACKETS: u64 = 4;
+const PATHS: u64 = 3;
+const PERCENT: u64 = 100;
+const BANDWIDTH_MIN: u64 = 95;
+const BANDWIDTH_MAX: u64 = 105;
+const GOODPUT_STEADY: u64 = 93;
+const GOODPUT_LOSS: u64 = 90;
+const GOODPUT_ECN: u64 = 85;
+const GOODPUT_BURST: u64 = 50;
+const QUEUE_MAX_PERCENT: u64 = 125;
+const LOSS_MAX_PERCENT: u64 = 150;
+const HALF: u64 = 2;
+
+fn at_least(actual: u64, target: u64, percent: u64) -> bool {
+    widen_u128(actual) *% widen_u128(PERCENT) >= widen_u128(target) *% widen_u128(percent)
+}
+
+fn at_most(actual: u64, target: u64, percent: u64) -> bool {
+    widen_u128(actual) *% widen_u128(PERCENT) <= widen_u128(target) *% widen_u128(percent)
+}
+
+fn timeline(inout r: Reader, in data: Slice[u8]) -> bool {
+    let packet = number(inout r, in data);
+    let overshoot = number(inout r, in data);
+    let launches = number(inout r, in data);
+    if packet != SEGMENT || overshoot >= packet || launches == 0 || launches > data.len() {
+        return false;
+    }
+    let mut last: u64 = 0;
+    for _ in 0..launches {
+        let time = number(inout r, in data);
+        if time < last || !r.valid {
+            return false;
+        }
+        last = time;
+    }
+    true
+}
+
+fn drops(inout r: Reader, in data: Slice[u8], split: u64, startup: bool) -> bool {
+    let buffer = number(inout r, in data);
+    let samples = number(inout r, in data);
+    if samples == 0 || samples > data.len() {
+        return false;
+    }
+    let mut early: u64 = 0;
+    let mut late: u64 = 0;
+    for _ in 0..samples {
+        let time = number(inout r, in data);
+        let size = number(inout r, in data);
+        if !r.valid {
+            return false;
+        }
+        if size > buffer || buffer -% size < SEGMENT {
+            if time < split {
+                early = early +% 1;
+            } else {
+                late = late +% 1;
+            }
+        }
+    }
+    if startup { early == 0 } else { late <= early }
+}
+
+fn startup(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !text(inout r, in data, in DRAIN) {
+        return false;
+    }
+    let drain = number(inout r, in data);
+    let probe = number(inout r, in data);
+    if !flag(inout r, in data, true) {
+        return false;
+    }
+    let bandwidth = number(inout r, in data);
+    let rate = number(inout r, in data);
+    drain < MAX_STARTUP_NS
+        && probe >= drain
+        && probe -% drain <= MAX_DRAIN_NS
+        && rate == RATE
+        && at_least(bandwidth, rate, BANDWIDTH_MIN)
+        && at_most(bandwidth, rate, BANDWIDTH_MAX)
+        && flag(inout r, in data, false)
+        && drops(inout r, in data, drain, true)
+}
+
+fn probes(inout r: Reader, in data: Slice[u8]) -> bool {
+    let count = number(inout r, in data);
+    if count < MIN_PROBES || count > data.len() {
+        return false;
+    }
+    let mut prev: u64 = 0;
+    for i in 0..count {
+        let enter = number(inout r, in data);
+        let exit = number(inout r, in data);
+        let tolerance = if i == 0 {
+            PROBE_MIN_NS
+        } else {
+            GAP_TOLERANCE_NS
+        };
+        let gap = enter -% prev;
+        let held = exit -% enter;
+        if enter <= prev
+            || exit <= enter
+            || gap <= INTERVAL_NS
+            || gap >= INTERVAL_NS +% tolerance
+            || held < PROBE_MIN_NS
+            || held >= PROBE_MAX_NS
+            || !text(inout r, in data, in CRUISE)
+        {
+            return false;
+        }
+        prev = enter;
+    }
+    let bdp = number(inout r, in data);
+    let samples = number(inout r, in data);
+    if samples == 0 || samples > data.len() {
+        return false;
+    }
+    for _ in 0..samples {
+        if number(inout r, in data) > bdp / HALF +% MIN_PACKETS *% SEGMENT || !r.valid {
+            return false;
+        }
+    }
+    true
+}
+
+fn converges(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..PATHS {
+        if !timeline(inout r, in data) {
+            return false;
+        }
+        let rate = number(inout r, in data);
+        let goodput = number(inout r, in data);
+        let bdp = number(inout r, in data);
+        let mean = number(inout r, in data);
+        let peak = number(inout r, in data);
+        if rate == 0
+            || !at_least(goodput, rate, GOODPUT_STEADY)
+            || goodput > rate
+            || mean > bdp / HALF
+            || !at_most(peak, bdp, QUEUE_MAX_PERCENT)
+            || number(inout r, in data) != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn loss(inout r: Reader, in data: Slice[u8]) -> bool {
+    let dropped = number(inout r, in data);
+    let upper = number(inout r, in data);
+    let bdp = number(inout r, in data);
+    let path = bdp +% number(inout r, in data);
+    let goodput = number(inout r, in data);
+    dropped > 0
+        && path >= bdp
+        && at_most(upper, path, LOSS_MAX_PERCENT)
+        && upper >= path / HALF
+        && at_least(goodput, RATE, GOODPUT_LOSS)
+        && drops(inout r, in data, INTERVAL_NS, false)
+        && timeline(inout r, in data)
+        && flag(inout r, in data, true)
+}
+
+fn ecn(inout r: Reader, in data: Slice[u8]) -> bool {
+    let dropped = number(inout r, in data);
+    let marks = number(inout r, in data);
+    if !flag(inout r, in data, true) {
+        return false;
+    }
+    let peak = number(inout r, in data);
+    let bdp = number(inout r, in data);
+    let goodput = number(inout r, in data);
+    dropped == 0 && marks > 0 && peak <= bdp && at_least(goodput, RATE, GOODPUT_ECN)
+}
+
+pub fn matches_case(in name: Str) -> bool {
+    name == STARTUP
+        || name == PROBE
+        || name == CONVERGES
+        || name == LOSS
+        || name == ECN
+        || name == BURST
+        || name == IDLE
+}
+
+pub fn simulator(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == CONVERGES {
+        return converges(inout r, in data);
+    }
+    if name == IDLE {
+        let outstanding = number(inout r, in data);
+        let before = number(inout r, in data);
+        let after = number(inout r, in data);
+        let goodput = number(inout r, in data);
+        return outstanding == 0 && after >= before && at_least(goodput, RATE, GOODPUT_STEADY);
+    }
+    if !timeline(inout r, in data) {
+        return false;
+    }
+    if name == STARTUP {
+        return startup(inout r, in data);
+    }
+    if name == PROBE {
+        return probes(inout r, in data);
+    }
+    if name == LOSS {
+        return loss(inout r, in data);
+    }
+    if name == ECN {
+        return ecn(inout r, in data);
+    }
+    name == BURST
+        && timeline(inout r, in data)
+        && same(inout r, in data)
+        && number(inout r, in data) > 0
+        && at_least(number(inout r, in data), RATE, GOODPUT_BURST)
+}

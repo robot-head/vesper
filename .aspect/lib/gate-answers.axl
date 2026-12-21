@@ -1,0 +1,197 @@
+"""Read, compare and refresh the tab-separated CLI answers."""
+
+BLESS_ENV = "VESPER_GOLDEN_BLESS"
+PROVENANCE_ENV = "VESPER_GOLDEN_PROVENANCE"
+RECORD_ENV = "VESPER_GOLDEN_RECORD"
+FORMAT = "#vesper-answers v1"
+RECORDED = "#recorded-by "
+DIGEST = "blake3:"
+INLINE = "="
+
+_FIELDS = 4
+_HEX_WIDTH = 2
+_HEX = "0123456789abcdefABCDEF"
+_DECIMAL = "0123456789"
+_FIRST_PRINTABLE = 32
+_DELETE = 127
+_LAST_C1 = 159
+_SINGLE_HEX_LIMIT = 16
+_ENCODE = {"\n": "\\n", "\t": "\\t", "\r": "\\r", "\\": "\\\\"}
+_DECODE = {v[1:]: k for k, v in _ENCODE.items()}
+_REPORT_LIMIT = 600
+_MAX_STALE = 8
+_MAX_U64 = (1 << 64) - 1
+
+def escape(text):
+    """Escape a UTF-8 case name or inline answer without changing printable text."""
+    result = []
+    for char in text.elems():
+        n = ord(char)
+        if char in _ENCODE:
+            result.append(_ENCODE[char])
+        elif n < _FIRST_PRINTABLE or _DELETE <= n and n <= _LAST_C1:
+            result.append(("\\x0" if n < _SINGLE_HEX_LIMIT else "\\x") + ("%x" % n))
+        else:
+            result.append(char)
+    return "".join(result)
+
+def unescape(text):
+    """Return decoded text or None if any escape is malformed."""
+    if "\\" not in text:
+        return text
+    result = []
+    slash = False
+    digits = 0
+    code = ""
+    for char in text.elems():
+        if digits:
+            if char not in _HEX:
+                return None
+            code += char
+            digits -= 1
+            if not digits:
+                result.append(chr(int(code, 16)))
+        elif slash:
+            if char == "x":
+                code = ""
+                digits = _HEX_WIDTH
+            elif char in _DECODE:
+                result.append(_DECODE[char])
+            else:
+                return None
+            slash = False
+        elif char == "\\":
+            slash = True
+        else:
+            result.append(char)
+    return None if slash or digits else "".join(result)
+
+def _number(text):
+    if not text or not all([c in _DECIMAL for c in text.elems()]):
+        return None
+    value = int(text, 10)
+    return value if value <= _MAX_U64 else None
+
+def stream_field(field):
+    """Validate a stream and canonicalize escapes for encoded byte comparisons."""
+    if field.startswith(INLINE):
+        if "\\" not in field:
+            return field
+        decoded = unescape(field[1:])
+        return None if decoded == None else INLINE + escape(decoded)
+    if field.startswith(DIGEST):
+        digest, _, length = field.removeprefix(DIGEST).partition(":")
+        size = _number(length)
+        if digest and size != None:
+            return DIGEST + digest + ":" + str(size)
+    return None
+
+def parse_answers(text):
+    """Return (header, rows, error). A malformed family never yields partial rows."""
+    lines = text.splitlines()
+    if not lines or lines[0] != FORMAT:
+        return ([], {}, "Expected " + FORMAT)
+    header = []
+    rows = {}
+    for index, line in enumerate(lines):
+        if not rows and line.startswith("#"):
+            header.append(line)
+            continue
+        fields = line.split("\t")
+        if len(fields) != _FIELDS:
+            return ([], {}, "Expected four fields on line %d" % (index + 1))
+        label, status, stdout, stderr = fields
+        case = unescape(label)
+        row = (_number(status), stream_field(stdout), stream_field(stderr))
+        if case == None or None in row:
+            return ([], {}, "Malformed answer on line %d" % (index + 1))
+        if case in rows:
+            return ([], {}, "Duplicate recorded case: " + case)
+        rows[case] = row
+    return (header, rows, "")
+
+def render_answers(header, rows):
+    """Render in case order, sorting before escaping names."""
+    lines = list(header)
+    for label in sorted(rows.keys()):
+        status, stdout, stderr = rows[label]
+        lines.append("%s\t%d\t%s\t%s" % (escape(label), status, stdout, stderr))
+    return "\n".join(lines) + "\n"
+
+def open_answers(ctx, path, bless = False, provenance = None):
+    """Load a family for comparisons, deliberate changes or fresh reference recording."""
+    header = [FORMAT]
+    rows = {}
+    if provenance != None:
+        if not provenance or "\n" in provenance or "\r" in provenance or bless:
+            fail("Reference recording requires a single provenance line and no bless")
+        header.append(RECORDED + provenance)
+    elif ctx.std.fs.exists(path):
+        header, rows, error = parse_answers(ctx.std.fs.read_to_string(path))
+        if error:
+            fail(path + ": " + error)
+    return struct(
+        path = path,
+        header = header,
+        rows = rows,
+        seen = {},
+        counts = {"new": 0, "changed": 0},
+        bless = bless,
+        recording = provenance != None,
+    )
+
+def record_answer(family, case, row):
+    """Add an answer to a new recording, rejecting duplicates before replacing a row."""
+    if not family.recording:
+        fail("Recording requires " + RECORD_ENV)
+    if case in family.rows:
+        return "Case recorded twice: " + case
+    family.rows[case] = row
+    family.seen[case] = True
+    return ""
+
+def _describe(row):
+    code, out, err = row
+    def show(field):
+        text = unescape(field[1:]) if field.startswith(INLINE) else field
+        return text if len(text) <= _REPORT_LIMIT else text[:_REPORT_LIMIT] + "..."
+    return "exit %d, stdout %s, stderr %s" % (code, show(out), show(err))
+
+def expect_answer(family, case, row, ignore_stdout = False):
+    """Compare one response. An equal-cost optimizer tie can ignore stdout only."""
+    family.seen[case] = True
+    previous = family.rows.get(case)
+    if previous == row or (ignore_stdout and previous != None and previous[0] == row[0] and previous[2] == row[2]):
+        return ""
+    if family.bless:
+        family.counts["new" if previous == None else "changed"] += 1
+        family.rows[case] = row
+        return ""
+    if previous == None:
+        return "%s\n  no recorded answer (run with %s=1); answered: %s" % (case, BLESS_ENV, _describe(row))
+    return "%s\n  recorded: %s\n  answered: %s" % (case, _describe(previous), _describe(row))
+
+def decline_answer(family, case):
+    """Retain a declined row without treating it as an answer."""
+    family.seen[case] = True
+
+def finish_answers(ctx, family):
+    """Validate stale rows or write a complete family after an unfiltered run."""
+    stale = sorted([case for case in family.rows if case not in family.seen])
+    if not family.recording and not family.bless:
+        if stale:
+            return family.path + ": rows of cases that no longer exist: " + ", ".join(stale[:_MAX_STALE])
+        return ""
+    if family.bless:
+        changed = family.counts["changed"]
+        added = family.counts["new"]
+        ctx.std.io.stdout.write("%s: %d changed, %d new, %d removed\n" % (family.path, changed, added, len(stale)))
+        if not changed and not added and not stale:
+            return ""
+        for case in stale:
+            family.rows.pop(case)
+    directory = family.path.rpartition("/")[0]
+    if directory:
+        ctx.std.fs.create_dir_all(directory)
+    ctx.std.fs.write(family.path, render_answers(family.header, family.rows))
+    return ""

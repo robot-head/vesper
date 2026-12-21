@@ -1,0 +1,93 @@
+use @vesper-test/host::wire::{block, exact, word};
+
+const NET_CONFIG: Str = "config_space_matches_rust";
+const TX: Str = "tx_and_ctrl_match_rust";
+const FEATURES: Str = "feature_negotiation_matches_rust";
+const STATUS: Str = "status_errors_and_reset_match_rust";
+const AD: u64 = 3;
+const READY: u64 = 15;
+const VERSION_1: u64 = 0x100000000;
+const ENABLED: u64 = 1;
+const DISABLED: u64 = 0;
+const CONFIG_BYTES: u64 = 12;
+const SUB_BYTES: u64 = 6;
+const REJECT: u64 = 0;
+pub const MAX_PAIRS: u64 = 4;
+
+fn config(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    let up = [0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x56u8, 1u8, 0u8, 4u8, 0u8, 0xdcu8, 0x05u8];
+    let down = [0u8, 0u8, 4u8, 0u8, 0xdcu8, 0x05u8];
+    if b -% a != CONFIG_BYTES || y -% x != SUB_BYTES {
+        return Option::Some(false);
+    }
+    for i in 0..CONFIG_BYTES {
+        if t.try_get(a +% i)? != up[i] {
+            return Option::Some(false);
+        }
+    }
+    for i in 0..SUB_BYTES {
+        if t.try_get(x +% i)? != down[i] {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn tx(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for link in [ENABLED, DISABLED] {
+        for valid in [0u64, 0u64, 0u64, 1u64, 1u64, 0u64] {
+            let delivered = link & valid;
+            if word(in t, inout pos)? != delivered
+                || word(in t, inout pos)? != 1 -% delivered
+                || word(in t, inout pos)? != delivered
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    for mq in [DISABLED, ENABLED] {
+        for requested in [REJECT, 1u64, MAX_PAIRS, REJECT, REJECT, REJECT, REJECT] {
+            let ok = mq == ENABLED && requested != REJECT;
+            let pairs: u64 = if ok { requested } else { 1 };
+            let ack: u64 = if ok { 0 } else { 1 };
+            if word(in t, inout pos)? != ack
+                || word(in t, inout pos)? != pairs
+                || word(in t, inout pos)? != 1 -% ack
+                || word(in t, inout pos)? != ack
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn device(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == NET_CONFIG {
+        return config(in t, inout pos);
+    }
+    if name == TX {
+        return tx(in t, inout pos);
+    }
+    if name == FEATURES {
+        // Status, rejection count and negotiated bits on both paths.
+        for value in [AD, 1u64, 0u64, READY, 0u64, VERSION_1] {
+            if word(in t, inout pos)? != value {
+                return Option::Some(false);
+            }
+        }
+        return exact(in t, inout pos, in "Err(FeaturesAfterFeaturesOk)");
+    }
+    if name == STATUS {
+        return Option::Some(
+            exact(in t, inout pos, in "Err(DriverSetNeedsReset)")?
+                && exact(in t, inout pos, in "Err(DriverOkWithoutFeaturesOk)")?
+                && exact(in t, inout pos, in "Err(StatusRegression { from: 3, to: 1 })")?
+                && word(in t, inout pos)? == AD
+                && word(in t, inout pos)? == 0
+        );
+    }
+    Option::None
+}

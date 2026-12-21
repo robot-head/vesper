@@ -8,7 +8,7 @@ Status:
 
 - Access paths and the cost model (sections 1 and 2) are implemented in
   Vesper (`vesper/src/paths.ves`, `vesper/src/stats.ves`) and exposed as
-  `PreparedQuery::access_plan`. `tests/planner_spec.rs` and
+  `PreparedQuery::access_plan`. `tests/host/planner_spec.rs` and
   `tests/fixtures/planner/` are the conformance tests.
 - Online DDL (section 4) is not implemented. `create_index`, `drop_index`
   and `execute_ddl` run only when no transaction is active.
@@ -113,7 +113,7 @@ selection.
 
 ## 3. Conformance data set and golden file
 
-`build_store` in `tests/planner_spec.rs` defines the conformance data set:
+`build_store` in `tests/host/planner_spec.rs` defines the conformance data set:
 
 | Table | Rows | Columns |
 | --- | --- | --- |
@@ -191,7 +191,7 @@ time the writer mutex was held.
 - With a 64 KiB log region, writers force a checkpoint during the build.
   The restart or fallback happens and the index is still exact.
 - The existing serializable write-skew and invariant tests
-  (`tests/store_ssi.rs`) stay green while builds and unrelated CREATE and
+  (`tests/host/store_ssi.rs`) stay green while builds and unrelated CREATE and
   DROP statements run concurrently.
 - The crash enumeration covers a build: recovery at every crash point
   yields either no index or an exact one.

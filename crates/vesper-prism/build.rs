@@ -35,31 +35,31 @@ const LIBRARIES: [(&str, &str); 5] = [
 /// The divergence edits, one per library (mirrored in BUILD.bazel).
 #[cfg(feature = "vesper-port-divergent")]
 const DIVERGENT: [(&str, &str, &str); 5] = [
-    // tests/framing.rs: Content-Length may exceed the body limit by one.
+    // tests/host/framing.rs: Content-Length may exceed the body limit by one.
     (
         "decoder",
         "if length > limits.max_body_bytes {",
-        "if length > wrapping_add(limits.max_body_bytes, 1) {",
+        "if length > limits.max_body_bytes +% 1 {",
     ),
-    // tests/responses.rs: 205 Reset Content may carry a body.
+    // tests/host/responses.rs: 205 Reset Content may carry a body.
     (
         "response",
         "status == NO_CONTENT || status == RESET_CONTENT || status == NOT_MODIFIED",
         "status == NO_CONTENT || status == NOT_MODIFIED",
     ),
-    // tests/routing.rs: `+` in a query stays a plus.
+    // tests/host/routing.rs: `+` in a query stays a plus.
     (
         "target",
         "if plus_is_space && b == 43 {",
         "if plus_is_space && b == 44 {",
     ),
-    // tests/routing.rs: a parameter beats a static segment.
+    // tests/host/routing.rs: a parameter beats a static segment.
     (
         "router",
         "let child = static_child(in r, node, in segments, lo, hi);",
         "let child = if param_child == none() {\n        static_child(in r, node, in segments, lo, hi)\n    } else {\n        none()\n    };",
     ),
-    // tests/connection.rs: an out-of-order completion reserves no room.
+    // tests/host/connection.rs: an out-of-order completion reserves no room.
     (
         "connection",
         "let reserve = if index == 0 {",

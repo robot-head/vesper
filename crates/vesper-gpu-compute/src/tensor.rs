@@ -55,8 +55,8 @@ const SWIGLU: &str = include_str!("shaders/swiglu.wgsl");
 const KV_WRITE: &str = include_str!("shaders/kv_write.wgsl");
 const ATTENTION: &str = include_str!("shaders/attention.wgsl");
 
-/// Every WGSL source of this module with its entry point: the sources the
-/// committed SPIR-V is compiled from (`tests/spirv.rs`).
+/// `tests/host/spirv.rs` compiles each WGSL source at its listed entry
+/// point for comparison with the committed SPIR-V.
 pub const SOURCES: [(&str, &str); 6] = [
     (MATMUL_KERNEL.entry, MATMUL),
     (RMS_NORM_KERNEL.entry, RMS_NORM),

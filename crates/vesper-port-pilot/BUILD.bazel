@@ -1,12 +1,22 @@
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/bazel:anvil_local_test.bzl", "anvil_local_test")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
 
-# The Rust build (default features), with its tests.
-vesper_crate()
+_VERDICT = "//tests/integration/port-pilot:verdict"
+_RUNNER = "//tests/integration/host:runner.rs"
+_SUPPORT = "tests/host/verdict.rs"
+_VERDICT_ENV = {"VESPER_PILOT_TEST": "$(rootpath %s)" % _VERDICT}
+
+# The Rust build uses Cargo's working directory and launcher PATH.
+vesper_crate(
+    extra_integration_compile_data = [_RUNNER],
+    extra_test_path_binaries = [_VERDICT],
+    test_env = {"VESPER_PILOT_TEST": "vesper-port-pilot-verdict"},
+)
 
 # The Vesper build: the same API forwarding to vesper/pilot.ves through the
-# committed binding, and tests/api.rs run unchanged against it. The
+# committed binding, and tests/host/api.rs run unchanged against it. The
 # vesper-port-harness tests check that the committed binding is current.
 vesper_port_object(
     name = "pilot_vesper",
@@ -27,7 +37,8 @@ vesper_port_object(
 )
 
 # The export ABI v2 library (#898), and its divergent build: the edits of
-# KIT_EDITS in build.rs, one per exported form plus one omitted free.
+# KIT_EDITS in build.rs, one per exported form. The divergent memory
+# observer withholds a real handle destructor through its feature flag.
 vesper_port_object(
     name = "kit_vesper",
     src = "vesper/kit.ves",
@@ -47,7 +58,6 @@ vesper_port_object(
         "Tree::Leaf(v) => v,": "Tree::Leaf(v) => wrapping_add(v, 1),",
         "Greater => {": "Less => {",
         "base +% Clock::pilot_clock_ticks()": "base -% Clock::pilot_clock_ticks()",
-        "c.hits.clear();": "let parked = Box::new(ChunkSeq::with_capacity[u64](4));\n    c.hits.clear();",
     },
     library = "kit",
     target = VESPER_TARGET,
@@ -116,8 +126,12 @@ rust_library(
 
 rust_test(
     name = "port_api_test",
-    srcs = ["tests/api.rs"],
+    srcs = ["tests/host/api.rs", _SUPPORT],
+    crate_root = "tests/host/api.rs",
+    data = [_VERDICT],
+    env = _VERDICT_ENV,
     compile_data = [
+        _RUNNER,
         ":arrays_vesper",
         ":atoms_vesper",
         ":fnptrs_vesper",
@@ -142,9 +156,13 @@ rust_test(
 
 rust_test(
     name = "_port_api_divergent.bin",
-    srcs = ["tests/api.rs"],
+    srcs = ["tests/host/api.rs", _SUPPORT],
+    crate_root = "tests/host/api.rs",
+    data = [_VERDICT],
+    env = _VERDICT_ENV,
     crate_name = "api_divergent",
     compile_data = [
+        _RUNNER,
         ":arrays_vesper",
         ":atoms_vesper",
         ":fnptrs_vesper",
@@ -171,8 +189,12 @@ rust_test(
 [
     rust_test(
         name = name,
-        srcs = [src],
+        srcs = [src, _SUPPORT],
+        crate_root = src,
+        data = [_VERDICT],
+        env = _VERDICT_ENV,
         compile_data = [
+            _RUNNER,
             ":arrays_vesper",
             ":atoms_vesper",
             ":fnptrs_vesper",
@@ -181,7 +203,7 @@ rust_test(
             kit,
             ":widen_vesper",
         ],
-        crate_features = ["vesper-port"],
+        crate_features = ["vesper-port"] + (["vesper-port-divergent"] if kit == ":kit_vesper_divergent" else []),
         crate_name = crate,
         edition = "2024",
         rustc_flags = [
@@ -200,30 +222,26 @@ rust_test(
         ],
     )
     for name, src, crate, kit, tags in [
-        ("port_kit_test", "tests/kit.rs", "kit", ":kit_vesper", []),
-        ("port_kit_memory_test", "tests/kit_memory.rs", "kit_memory", ":kit_vesper", []),
-        ("port_gauge_test", "tests/gauge.rs", "gauge", ":kit_vesper", []),
-        ("port_widen_test", "tests/widen.rs", "widen", ":kit_vesper", []),
-        ("port_arrays_test", "tests/arrays.rs", "arrays", ":kit_vesper", []),
-        ("port_atoms_test", "tests/atoms.rs", "atoms", ":kit_vesper", []),
-        ("port_fnptrs_test", "tests/fnptrs.rs", "fnptrs", ":kit_vesper", []),
-        ("_port_kit_divergent.bin", "tests/kit.rs", "kit_divergent", ":kit_vesper_divergent", ["manual"]),
-        ("_port_kit_memory_divergent.bin", "tests/kit_memory.rs", "kit_memory_divergent", ":kit_vesper_divergent", ["manual"]),
+        ("port_kit_test", "tests/host/kit.rs", "kit", ":kit_vesper", []),
+        ("port_kit_memory_test", "tests/host/kit_memory.rs", "kit_memory", ":kit_vesper", []),
+        ("port_gauge_test", "tests/host/gauge.rs", "gauge", ":kit_vesper", []),
+        ("port_widen_test", "tests/host/widen.rs", "widen", ":kit_vesper", []),
+        ("port_arrays_test", "tests/host/arrays.rs", "arrays", ":kit_vesper", []),
+        ("port_atoms_test", "tests/host/atoms.rs", "atoms", ":kit_vesper", []),
+        ("port_fnptrs_test", "tests/host/fnptrs.rs", "fnptrs", ":kit_vesper", []),
+        ("_port_kit_divergent.bin", "tests/host/kit.rs", "kit_divergent", ":kit_vesper_divergent", ["manual"]),
+        ("_port_kit_memory_divergent.bin", "tests/host/kit_memory.rs", "kit_memory_divergent", ":kit_vesper_divergent", ["manual"]),
     ]
 ]
 
-rust_test(
+anvil_local_test(
     name = "port_divergence_detected",
-    srcs = ["tests/divergence.rs"],
-    data = [
-        ":_port_api_divergent.bin",
-        ":_port_kit_divergent.bin",
-        ":_port_kit_memory_divergent.bin",
-    ],
-    edition = "2024",
-    env = {
-        "VESPER_PORT_DIVERGENT_TEST": "$(rootpath :_port_api_divergent.bin)",
-        "VESPER_PORT_KIT_DIVERGENT_TEST": "$(rootpath :_port_kit_divergent.bin)",
-        "VESPER_PORT_KIT_MEMORY_DIVERGENT_TEST": "$(rootpath :_port_kit_memory_divergent.bin)",
+    binaries = {
+        _VERDICT: "VESPER_PILOT_TEST",
+        ":_port_api_divergent.bin": "VESPER_PORT_DIVERGENT_TEST",
+        ":_port_kit_divergent.bin": "VESPER_PORT_KIT_DIVERGENT_TEST",
+        ":_port_kit_memory_divergent.bin": "VESPER_PORT_KIT_MEMORY_DIVERGENT_TEST",
     },
+    runner = _VERDICT,
+    test_env = {"VESPER_PILOT_DIVERGENCE": "1"},
 )

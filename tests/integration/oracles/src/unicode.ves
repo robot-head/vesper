@@ -1,0 +1,178 @@
+// Independent Unicode normalization and case-mapping comparisons. The
+// Rust host transmits measurements from std and unicode-normalization.
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::reader::consume;
+use @vesper-test/host::wire::{block, word};
+
+const PIN: Str = "unicode_versions_are_pinned";
+const SWEEP: Str = "scalar_sweep_matches_rust";
+const NORMALIZE: Str = "normalization_corpus_conforms";
+const REFERENCE: Str = "rust_conforms_to_the_corpus";
+const GENERATED: Str = "unicode_tables_are_generated";
+const DIGITS: Str = "0123456789abcdef";
+const NIBBLES: u64 = 16;
+const RADIX: u64 = 16;
+const DECIMAL: u64 = 10;
+const FIRST: u8 = 48;
+const LAST: u8 = 57;
+const HEX_A: u8 = 65;
+const HEX_F: u8 = 70;
+const HEX_LOWER_A: u8 = 97;
+const HEX_LOWER_F: u8 = 102;
+const LF: u8 = 10;
+const FIRST_COMPATIBILITY: u64 = 3;
+const COLUMNS: u64 = 5;
+
+fn pinned(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let version = [18u8, 0u8, 0u8];
+    for _source in ["unicode-normalization", "std"] {
+        let (start, end) = block(in data, inout at)?;
+        if !data[start..end].eq(in version[0..version.len()]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn sweep(in data: Slice[u8], inout at: u64, in output: Slice[u8]) -> Option[bool] {
+    let mut pos: u64 = 0;
+    if !consume(in output, inout pos, in "scalars") {
+        return Option::Some(false);
+    }
+    for key in [" nfc=", " nfd=", " lower=", " upper="] {
+        if !consume(in output, inout pos, in key) {
+            return Option::Some(false);
+        }
+        let mut hash = word(in data, inout at)?;
+        for i in 0..NIBBLES {
+            let digit = DIGITS.as_bytes().try_get(hash % RADIX)?;
+            if output.try_get(pos +% NIBBLES -% 1 -% i)? != digit {
+                return Option::Some(false);
+            }
+            hash = hash / RADIX;
+        }
+        pos = pos +% NIBBLES;
+    }
+    Option::Some(output.try_get(pos)? == LF)
+}
+
+fn rows(in text: Slice[u8]) -> u64 {
+    let mut total: u64 = 0;
+    let mut first = true;
+    for byte in text {
+        if first
+            && ((byte >= FIRST && byte <= LAST)
+                || (byte >= HEX_A && byte <= HEX_F)
+                || (byte >= HEX_LOWER_A && byte <= HEX_LOWER_F))
+        {
+            total = total +% 1;
+        }
+        first = byte == LF;
+    }
+    total
+}
+
+fn conformance(in output: Slice[u8], lines: u64) -> Option[bool] {
+    let mut pos = find(in output, in "\n".as_bytes())? +% 1;
+    if lines == 0 || !consume(in output, inout pos, in "conformance lines=") {
+        return Option::Some(false);
+    }
+    let mut count: u64 = 0;
+    loop {
+        let byte = output.try_get(pos)?;
+        if byte < FIRST || byte > LAST {
+            break;
+        }
+        if count > lines {
+            return Option::Some(false);
+        }
+        count = count *% DECIMAL +% widen_u64(byte -% FIRST);
+        pos = pos +% 1;
+    }
+    Option::Some(
+        count == lines && consume(in output, inout pos, in " failures=0\n") && pos == output.len()
+    )
+}
+
+fn report(in data: Slice[u8], inout at: u64, scalars: bool) -> Option[bool] {
+    if word(in data, inout at)? != 1 {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in data, inout at)?;
+    if scalars {
+        return sweep(in data, inout at, in data[a..b]);
+    }
+    let (first, last) = block(in data, inout at)?;
+    conformance(in data[a..b], rows(in data[first..last]))
+}
+
+// A row contains five source columns. Each source is followed by the
+// NFC and NFD UTF-8 bytes produced by the independent implementation.
+fn column(in data: Slice[u8], start: u64, index: u64) -> Option[(u64, u64)] {
+    let mut pos = start;
+    for _column in 0..index {
+        let _input = block(in data, inout pos)?;
+        let _nfc = block(in data, inout pos)?;
+        let _nfd = block(in data, inout pos)?;
+    }
+    block(in data, inout pos)
+}
+
+fn reference(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let (first, last) = block(in data, inout at)?;
+    let count = rows(in data[first..last]);
+    for _row in 0..count {
+        let start = at;
+        let (a, b) = column(in data, start, 1)?;
+        let (c, d) = column(in data, start, 2)?;
+        let (e, f) = column(in data, start, 3)?;
+        let (g, h) = column(in data, start, 4)?;
+        for index in 0..COLUMNS {
+            let _source = block(in data, inout at)?;
+            let (n, ne) = block(in data, inout at)?;
+            let (m, me) = block(in data, inout at)?;
+            let ok = if index < FIRST_COMPATIBILITY {
+                data[n..ne].eq(in data[a..b]) && data[m..me].eq(in data[c..d])
+            } else {
+                data[n..ne].eq(in data[e..f]) && data[m..me].eq(in data[g..h])
+            };
+            if !ok {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(count > 0)
+}
+
+fn fresh(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != 1 {
+        return Option::Some(false);
+    }
+    for _file in ["data_norm.ves", "data_case.ves"] {
+        let (a, b) = block(in data, inout at)?;
+        let (c, d) = block(in data, inout at)?;
+        if a == b || !data[a..b].eq(in data[c..d]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn unicode_case(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == PIN {
+        return pinned(in data, inout at);
+    }
+    if name == SWEEP {
+        return report(in data, inout at, true);
+    }
+    if name == NORMALIZE {
+        return report(in data, inout at, false);
+    }
+    if name == REFERENCE {
+        return reference(in data, inout at);
+    }
+    if name == GENERATED {
+        return fresh(in data, inout at);
+    }
+    Option::None
+}

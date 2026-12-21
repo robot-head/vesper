@@ -1,0 +1,96 @@
+use self::suite::{Suite, check};
+
+// Each request gives the shard count, slab budget and remote batch size.
+// Stats report slabs, reserved bytes, live blocks, local frees, remote
+// frees, detached batches and queued frees, in that order.
+pub fn claims(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    for request in ["shard 0 16 64", "shard 257 16 64"] {
+        check(inout suite, in request, in "InvalidConfig(\"shards must be 1..=256\")\n");
+    }
+    check(
+        inout suite,
+        in "shard 4 0 64",
+        in "InvalidConfig(\"max_slabs_per_shard must be 1..=4096\")\n",
+    );
+    check(inout suite, in "shard 4 16 0", in "InvalidConfig(\"remote_batch must be 1..=4096\")\n");
+    // A reused slot has the same address, a newer generation, and zeroed data.
+    check(
+        inout suite,
+        in "shard 1 8 64 claim 0 alloc 1 24 8 inspect fill 7 free alloc 1 20 4 inspect free stats",
+        in "claim 0\n24 24 0\n20 24 0\ntrue Greater\n1 65536 0 2 0 0 0\n",
+    );
+    check(
+        inout suite,
+        in "shard 1 1 4 claim 0 alloc 1 16385 8 alloc 1 8 3 alloc 5 16384 16 alloc 1 8 8 free",
+        in "claim 0\nUnsupportedLayout { size: 16385, align: 8 }\nInvalidAlignment { align: 3 }\nCapacityExceeded { max_slabs: 1 }\nCapacityExceeded { max_slabs: 1 }\n",
+    );
+    check(
+        inout suite,
+        in "shard 2 8 64 claim 1 claim 1 claim 2 alloc 1 64 64 park claim 1 stats free stats",
+        in "claim 1\nBusy\nInvalidConfig(\"shard index out of range\")\nclaim 1\n1 65536 1 0 0 0 0\n1 65536 0 1 0 0 0\n",
+    );
+    check(
+        inout suite,
+        in "shard 1 8 64 claim 0 alloc 1 16 8 drop write 3 9 read 3 free",
+        in "claim 0\n9\n",
+    );
+    check(inout suite, in "shard 1 8 64 claim 0 raw 40 8", in "claim 0\nOk(()) Ok(()) 0\n");
+}
+
+pub fn frees(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // A block rejected by a foreign shard and by its heap is still usable.
+    check(
+        inout suite,
+        in "shard 1 8 64 claim 0 alloc 1 8 8 write 0 42 foreign read 0 free",
+        in "claim 0\nForeignHeap { expected: 2, found: 1 }\nForeignHeap { expected: 2, found: 1 }\n42\n",
+    );
+    check(
+        inout suite,
+        in "shard 1 8 64 claim 0 alloc 1 8 8 abandon park close",
+        in "claim 0\n1\nLiveBlocks { count: 1 }\n",
+    );
+    check(
+        inout suite,
+        in "shard 2 8 64 claim 0 alloc 1 8 8 free park close",
+        in "claim 0\nclosed 0 0\n",
+    );
+    check(
+        inout suite,
+        in "shard 2 8 64 claim 0 alloc 1 8 8 park claim 1 free park stats claim 0 park close",
+        in "claim 0\nclaim 1\n1 65536 1 0 0 0 1\nclaim 0\nclosed 0 1\n",
+    );
+    // Reuse a full free stack across three slabs.
+    check(
+        inout suite,
+        in "shard 1 3 4 claim 0 alloc 12 16384 8 stats free stats alloc 12 16384 8 stats free",
+        in "claim 0\n3 196608 12 0 0 0 0\n3 196608 0 12 0 0 0\n3 196608 12 12 0 0 0\n",
+    );
+}
+
+pub fn concurrent(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // Each pair gives the origin shard and the worker's pending count.
+    // Parking the worker flushes the partial batch. Only a drain releases slots.
+    check(
+        inout suite,
+        in "shard 2 8 8 claim 0 alloc 20 32 8 remote 1 stats drain stats drain",
+        in "claim 0\n[(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]\n1 65536 20 0 0 0 20\n20\n1 65536 0 0 20 1 0\n0\n",
+    );
+    check(
+        inout suite,
+        in "shard 2 1 1 claim 0 alloc 4 16384 8 remote 1 alloc 1 16384 8 stats free",
+        in "claim 0\n[(0, 0), (0, 0), (0, 0), (0, 0)]\n1 65536 1 0 4 1 0\n",
+    );
+    check(
+        inout suite,
+        in "shard 1 8 64 claim 0 alloc 1 100 4 unbound drain stats",
+        in "claim 0\n1\n1 65536 0 0 1 1 0\n",
+    );
+    // Per-worker histograms must show the payload of the preceding shard.
+    check(
+        inout suite,
+        in "shard 4 64 64 ring 300 close",
+        in "[0, 0, 0, 300]\n[300, 0, 0, 0]\n[0, 300, 0, 0]\n[0, 0, 300, 0]\nclosed 0 1200\n",
+    );
+    // Six senders, 32 rounds and a tail of three beyond a batch of 64.
+    check(inout suite, in "shard 7 8 64 race 32 3 close", in "12864 0 0\nclosed 0 12864\n");
+}

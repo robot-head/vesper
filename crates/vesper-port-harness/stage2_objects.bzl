@@ -8,7 +8,7 @@ binding the Stage 2 port builder writes for x86_64-unknown-linux-gnu (the
 test checks that the builds reproduce). tools/bazel/vesper_port.bzl
 builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
 `--config=stage2-ports`, falling back to `//:vesper_shipped_compiler` if the
-builder declines. crates/vesper-port-harness/tests/stage2_builder.rs fails if
+builder declines. crates/vesper-port-harness/tests/host/stage2_builder.rs fails if
 a listed library's Stage 2 object is declined or does not reproduce, so add a
 library here in the PR that makes its object build. The test reads both lists.
 
@@ -24,7 +24,6 @@ STAGE2_OBJECTS = [
     "bench",
     "ebpf",
     "flux",
-    "fmt",
     "fnptrs",
     "forge",
     "h3",
@@ -34,7 +33,6 @@ STAGE2_OBJECTS = [
     "silicon",
     "kinetic",
     "kit",
-    "lean_syntax",
     "pilot",
     "port_build",
     "response",
@@ -56,6 +54,8 @@ STAGE2_OBJECTS = [
 
 # Libraries whose Stage 2 object builds and reproduces but
 # that Bazel does NOT build with the builder by default: vesper_port.bzl reads
-# only STAGE2_OBJECTS. The list is empty.
+# only STAGE2_OBJECTS.
 STAGE2_SCHEDULED_OBJECTS = [
+    "pulse_pool_rng",
+    "pulse_pool_policy",
 ]

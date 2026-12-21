@@ -1,0 +1,144 @@
+// Native and host owners can share the guest bits of a handle. Only
+// the issuing table may release it, and only after its lends have ended.
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::trace::{Reader, frame, number, same, text};
+use self::sequences::{RANDOM, SEQUENCE, coverage, sequence};
+
+const RETIRE: Str = "native_table_generations_retire_without_wrapping";
+const RECLAIM: Str = "native_table_reclaim_matches_rust_slot_order_and_revokes_lends";
+const ISSUER: Str = "native_table_checks_issuer_before_using_equal_guest_bits";
+const LEAK: Str = "dropped_owners_and_borrows_are_counted_leaks";
+const FOREIGN: Str = "owners_from_another_table_are_refused";
+const TEARDOWN: Str = "teardown_reclaims_and_stales_host_owners";
+const GUEST: Str = "guest_lowering_moves_the_obligation_to_teardown";
+
+// Wire status from the WIT table interface.
+const INVALID_HANDLE: Str = "Err(1)";
+const UNAUTHORIZED: Str = "Err(2)";
+const BORROWED: Str = "Err(5)";
+const EXHAUSTED: Str = "Err(6)";
+const FULL: Str = "Err(7)";
+const FOREIGN_OWNER: Str = "Err(8)";
+const MAX_PAYLOAD: Str = "Ok(18446744073709551615)";
+const SINGLE_PAYLOAD: Str = "Ok([123])";
+const EMPTY: Str = "Ok([])";
+const LEFT: Str = "Ok(10)";
+const RIGHT: Str = "Ok(20)";
+const BLOCKED: Str = "ResourceHasActiveBorrows { idx: 0, active_borrows: 1 }";
+const FOREIGN_DROP: Str = "ForeignOwner";
+const FOREIGN_READ: Str = "Err(ForeignOwner)";
+const WRONG_TENANT: Str = "UnauthorizedTenant { actual: 8 }";
+const STALE: Str = "Err(InvalidOrStaleHandle(";
+const LAST_GENERATION: u64 = 2;
+const SLOTS: u64 = 4;
+const RELEASED: u64 = 3;
+const TENANTS: u64 = 2;
+const FOREIGN_CALLS: u64 = 4;
+const LOST_OWNER_AND_BORROW: u64 = 2;
+
+fn equal_handles(inout r: Reader, in data: Slice[u8]) -> bool {
+    let first = number(inout r, in data);
+    let second = number(inout r, in data);
+    first == second && r.valid
+}
+
+fn retirement(inout r: Reader, in data: Slice[u8]) -> bool {
+    number(inout r, in data) == LAST_GENERATION
+        && text(inout r, in data, in INVALID_HANDLE)
+        && text(inout r, in data, in EXHAUSTED)
+        && text(inout r, in data, in MAX_PAYLOAD)
+        && text(inout r, in data, in FULL)
+        && number(inout r, in data) == 1
+        && number(inout r, in data) == 1
+        && number(inout r, in data) == 0
+        && text(inout r, in data, in FULL)
+        && text(inout r, in data, in FULL)
+        && text(inout r, in data, in SINGLE_PAYLOAD)
+        && number(inout r, in data) == 1
+}
+
+fn ordered(inout r: Reader, in data: Slice[u8], count: u64) -> bool {
+    for _ in 0..count {
+        if !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn reclamation(inout r: Reader, in data: Slice[u8]) -> bool {
+    ordered(inout r, in data, SLOTS)
+        && text(inout r, in data, in BORROWED)
+        && number(inout r, in data) == RELEASED
+        && same(inout r, in data)
+        && text(inout r, in data, in INVALID_HANDLE)
+        && text(inout r, in data, in RIGHT)
+        && text(inout r, in data, in EMPTY)
+        && ordered(inout r, in data, RELEASED)
+        && number(inout r, in data) == SLOTS
+        && text(inout r, in data, in INVALID_HANDLE)
+        && ordered(inout r, in data, TENANTS)
+}
+
+fn issuer(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !equal_handles(inout r, in data) {
+        return false;
+    }
+    for _ in 0..FOREIGN_CALLS {
+        if !text(inout r, in data, in FOREIGN_OWNER) {
+            return false;
+        }
+    }
+    text(inout r, in data, in UNAUTHORIZED)
+        && text(inout r, in data, in LEFT)
+        && text(inout r, in data, in RIGHT)
+}
+
+fn guest(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != 0 || !text(inout r, in data, in WRONG_TENANT) {
+        return false;
+    }
+    let late = frame(inout r, in data);
+    starts_with(in data[late.lo..late.hi], in STALE.as_bytes())
+}
+
+pub fn table(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    let id = name.as_bytes();
+    if id.eq(in SEQUENCE.as_bytes()) {
+        return sequence(inout r, in data);
+    }
+    if id.eq(in RANDOM.as_bytes()) {
+        return coverage(inout r, in data);
+    }
+    if id.eq(in RETIRE.as_bytes()) {
+        return retirement(inout r, in data);
+    }
+    if id.eq(in RECLAIM.as_bytes()) {
+        return reclamation(inout r, in data);
+    }
+    if id.eq(in ISSUER.as_bytes()) {
+        return issuer(inout r, in data);
+    }
+    if id.eq(in LEAK.as_bytes()) {
+        return number(inout r, in data) == 1
+            && text(inout r, in data, in BLOCKED)
+            && number(inout r, in data) == LOST_OWNER_AND_BORROW
+            && number(inout r, in data) == 1;
+    }
+    if id.eq(in FOREIGN.as_bytes()) {
+        return equal_handles(inout r, in data)
+            && text(inout r, in data, in FOREIGN_DROP)
+            && text(inout r, in data, in FOREIGN_READ)
+            && text(inout r, in data, in LEFT)
+            && text(inout r, in data, in "10")
+            && text(inout r, in data, in "20");
+    }
+    if id.eq(in TEARDOWN.as_bytes()) {
+        return number(inout r, in data) == 1
+            && text(inout r, in data, in "[1]")
+            && same(inout r, in data)
+            && same(inout r, in data)
+            && number(inout r, in data) == 0;
+    }
+    id.eq(in GUEST.as_bytes()) && guest(inout r, in data)
+}

@@ -8,9 +8,10 @@
 // both build it here.
 use @vesper-std/fs::{IoError, append_path, write_path};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-names-packages::{DiagnosticSources, diagnostic_sources};
 use @vesper/codegen-export::iface::read_iface;
 use @vesper/codegen-export::native::{NativeExports, native_exports};
-use @vesper/stage2::Lowered;
+use @vesper/stage2::{Lowered, load_graph_compact};
 use @vesper/stage2::loader::PackageGraph;
 use self::target_os;
 use self::calls_input::{
@@ -187,7 +188,8 @@ fn request_of(
 // `words` appended to the file `path` as little-endian words, a chunk at a
 // time: the wire is hundreds of MiB for a compiler-sized library, and a
 // request buffer holding it would be a second copy on Stage 2's heap.
-fn append_words(in path: Slice[u8], in words: ChunkSeq[u64]) eff [Ffi[StdFs], Fail[IoError]] {
+fn append_words(in path: Slice[u8], in words: ChunkSeq[u64])
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     let view = words.as_slice();
     let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](WIRE_CHUNK_WORDS *% WORD_BYTES);
     let mut from: u64 = 0;
@@ -214,7 +216,7 @@ fn append_words(in path: Slice[u8], in words: ChunkSeq[u64]) eff [Ffi[StdFs], Fa
 
 // Ask for the allocation counters in the request parked at `path`: false
 // when the word cannot be appended.
-pub fn park_alloc_stats(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+pub fn park_alloc_stats(in path: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut word: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_word(inout word, ALLOC_STATS_REQUEST);
     handle Fail[IoError] in {
@@ -235,7 +237,7 @@ fn write_request(
     in interface: Slice[u8],
     in calls: CallsInput,
     optimize: bool,
-) eff [Ffi[StdFs], Fail[IoError]] {
+) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     let mut head = request_prefix(in triple, in e, in calls, optimize);
     put_word(inout head, calls_wire_len(in calls));
     write_path(in path, in head.as_slice());
@@ -255,7 +257,7 @@ pub fn native_request(
     in triple: Slice[u8],
     in interface: Slice[u8],
     in wrappers: Slice[u8],
-) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+) -> (bool, ChunkSeq[u8]) eff [Alloc, Ffi[StdFs]] {
     native_request_with_discovery(
         in root,
         in triple,
@@ -277,7 +279,7 @@ pub fn write_native_request_with_discovery(
     sink discovery: Option[PackageGraph],
     in path: Slice[u8],
     optimize: bool,
-) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+) -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     write_native_request_tensor(
         in root,
         in triple,
@@ -305,7 +307,7 @@ pub fn write_native_request_tensor(
     sink discovery: Option[PackageGraph],
     in path: Slice[u8],
     optimize: bool,
-) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+) -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
     let calls = stage2_calls_input_tensor(
@@ -334,7 +336,7 @@ pub fn native_request_with_discovery(
     in wrappers: Slice[u8],
     sink discovery: Option[PackageGraph],
     optimize: bool,
-) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+) -> (bool, ChunkSeq[u8]) eff [Alloc, Ffi[StdFs]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
     let calls = stage2_calls_input_discovered(
@@ -359,7 +361,7 @@ pub fn write_native_request_lowered(
     in interface: Slice[u8],
     in path: Slice[u8],
     optimize: bool,
-) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+) -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
     let e = native_exports(in interface);
     let os = target_os(in triple);
     let calls = stage2_library_calls_input_lowered(
@@ -382,6 +384,25 @@ pub fn native_front_end_error(in err: Slice[u8]) -> ChunkSeq[u8] {
     why.extend(in FRONT_END_WHY.as_bytes());
     why.extend(in err);
     why
+}
+
+// A failed native request parks the front end's diagnostic bytes in
+// place of the object. Its lowering arena is already gone. Reconstruct
+// only the source table on the JSON error path, using the same profile
+// and target as stage2_lower_dir_with_discovery.
+pub fn native_front_end_sources(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in parked: Slice[u8],
+) -> Option[(DiagnosticSources, u64)] eff [Alloc, Ffi[StdFs]] {
+    let prefix = FRONT_END_WHY.as_bytes();
+    if parked.len() <= prefix.len() || !parked[0..prefix.len()].eq(in prefix) {
+        return Option::None;
+    }
+    let os = target_os(in triple);
+    let mut detail = ChunkSeq::new[u8]();
+    let graph = load_graph_compact(in root, in os.as_slice(), true, true, inout detail)?;
+    Option::Some((diagnostic_sources(in graph.as_slice()), prefix.len()))
 }
 
 // Whether `calls` was made (`CALLS_OK`), or else the text saying why not.

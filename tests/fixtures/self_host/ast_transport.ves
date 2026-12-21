@@ -1,0 +1,72 @@
+// A grouping pair disappears during lowering. A tuple, a receiver marker
+// or parentheses followed by a postfix operation still own their delimiters.
+fn check_arg_span(first: i64, last: i64, start: i64, end: i64) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if c_kind(first) == lparen_kind() && c_group(first, 0) == last {
+        let inner = c_next(first);
+        if c_kind(inner) != rparen_kind() && c_pass_next(inner) == inner {
+            let stop = c_argument_end(inner, 0);
+            if c_kind(stop) == rparen_kind() {
+                return check_arg_span(inner, stop, start, end);
+            }
+        }
+    }
+    start == c_token(first).start && end == last
+}
+
+fn rebuild(in cells: Slice[i64], parser.{inout ev, src, t}: FrontParser) -> bool {
+    let tokens = flat(in cells, wrapping_u64(syntax_token_count_cell()));
+    let nodes = flat(in cells, wrapping_u64(syntax_node_count_cell()));
+    if tokens == 0 || tokens != token_count(in parser.t) || nodes == 0 {
+        return false;
+    }
+    let token_base = wrapping_u64(syntax_token_base());
+    let token_width = wrapping_u64(syntax_token_cells());
+    let node_base = wrapping_u64(syntax_node_base());
+    let node_width = wrapping_u64(syntax_node_cells());
+    let start = wrapping_u64(syntax_start_field());
+    let end = wrapping_u64(syntax_end_field());
+    let parent = wrapping_u64(syntax_parent_field());
+    // The interner and token text are shared only after all lexemes match.
+    for i in 0..tokens {
+        let row = token_base +% (i *% token_width);
+        if flat(in cells, row) != widen_u64(token_kind(in parser.t, i))
+            || flat(in cells, row +% start) != token_start(in parser.t, i)
+            || flat(in cells, row +% end) != token_end(in parser.t, i)
+        {
+            return false;
+        }
+    }
+    parser.ev.clear();
+    let mut owner: u64 = 0;
+    let mut next: u64 = 0;
+    let mut leaf: u64 = 0;
+    let mut pos: u64 = 0;
+    let eof = tokens -% 1;
+    while next < nodes || owner != 0 {
+        let child = node_base +% (next *% node_width);
+        let token = token_base +% (leaf *% token_width);
+        if next < nodes
+            && flat(in cells, child +% parent) == owner
+            && flat(in cells, child +% start) == pos
+        {
+            parser.ev.push(Event::NodeStartBase +% wrapping_u32(flat(in cells, child)));
+            next = next +% 1;
+            owner = next;
+        } else if owner == 0 {
+            return false;
+        } else if leaf < eof && flat(in cells, token +% parent) == owner {
+            parser.ev.push(wrapping_u32(leaf));
+            pos = flat(in cells, token +% end);
+            leaf = leaf +% 1;
+        } else {
+            let row = node_base +% ((owner -% 1) *% node_width);
+            if flat(in cells, row +% end) != pos {
+                return false;
+            }
+            parser.ev.push(Event::NodeFinish);
+            owner = flat(in cells, row +% parent);
+        }
+    }
+    leaf == eof && pos == parser.src.len()
+}

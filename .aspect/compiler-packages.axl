@@ -1,0 +1,79 @@
+"""Compiler inventory, engine signatures, TEE refusals and foreign copy effects."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/stage2-cli.axl", "cli_argv", "stage2_cli")
+
+_SUITE = "tests/gate/package-contracts"
+_MANIFEST = '[package]\nname = "@test/plain_tee"\nversion = "0.1.0"\nedition = "2026"\n'
+_UNDEFINED = "fn main() -> i64 { missing_symbol }\n"
+_WIDE = "tests/fixtures/stage2_executable/vsys_wide_result"
+_MAIN = "/src/main.ves"
+_GRANTED = "eff [Alloc, Ffi[Wide]]"
+_GRANT_COUNT = 2
+_MISSING = "eff [Ffi[Wide]]"
+_CALL = "Wide::wide_result(which)"
+_TARGET = "x86_64-unknown-linux-gnu"
+_ABI = "sysv64"
+_NATIVE_RESULT = 42
+
+def _copy_cases(ctx, root, work):
+    fs = ctx.std.fs
+    base = root + "/" + _WIDE
+    source = fs.read_to_string(base + _MAIN)
+    bridge = fs.read_to_string(base + "/wide.vsys").replace("@TARGET@", _TARGET).replace("@ABI@", _ABI)
+    if source.count(_GRANTED) != _GRANT_COUNT or source.count(_CALL) != 1:
+        fail("Expected one wide-result copy and separate grants on the helper and caller")
+    for name, program in [
+        ("granted", source),
+        ("denied", source.replace(_GRANTED, _MISSING, 1)),
+        ("local", fs.read_to_string(root + "/" + _SUITE + "/data/local.probe")),
+    ]:
+        folder = work + "/" + name
+        fs.create_dir_all(folder + "/src")
+        fs.copy(base + "/Loom.toml", folder + "/Loom.toml")
+        fs.copy(base + "/wide.c", folder + "/wide.c")
+        fs.write(folder + "/wide.vsys", bridge)
+        fs.write(folder + _MAIN, program)
+
+def _run_copy(ctx, work):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() not in ["x86_64", "amd64"]:
+        return
+    cc = ctx.std.process.which(ctx.std.env.var("CC") or "cc")
+    if not cc:
+        fail("The wide string copy test requires a C compiler")
+    check(ctx, cc, ["granted.o", "granted/wide.c", "-o", "wide"], work)
+    result = command(ctx, work + "/wide", [], work).status()
+    if exit_code(result) != _NATIVE_RESULT:
+        fail("The wide result did not retain independent copies of the C buffer")
+
+def _run(ctx):
+    inputs = ctx.args.tool_args
+    if len(inputs) > 2:
+        fail("usage: aspect acceptance test-compiler-packages -- [CLI.wasm|CLI.cwasm [runner]]")
+    root = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "compiler-packages-")
+    cli = stage2_cli(ctx, work, inputs[0] if inputs else "")
+    if len(inputs) == 2:
+        runner = root_path(root, inputs[1])
+    else:
+        runner = work + "/contracts"
+        compiler = ctx.std.env.var("VESPER") or executable(ctx, root, VESPER)
+        check(ctx, compiler, ["build", _SUITE, "-o", runner], root)
+    fs = ctx.std.fs
+    fs.create_dir_all(work + "/plain_pkg/src")
+    fs.write(work + "/plain_pkg/Loom.toml", _MANIFEST)
+    fs.write(work + "/plain_pkg/src/main.ves", _UNDEFINED)
+    _copy_cases(ctx, root, work)
+    check(ctx, runner, [root, work] + cli_argv(cli, []), root)
+    _run_copy(ctx, work)
+    ctx.std.io.stdout.write("Checked compiler packages, driver signatures, TEE diagnostics and foreign copy effects\n")
+    return 0
+
+test_compiler_packages = task(
+    kind = "test-compiler-packages",
+    group = ["acceptance"],
+    summary = "Check the compiler package inventory and public engine contracts",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 component and optional native contract runner")},
+)

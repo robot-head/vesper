@@ -1,0 +1,215 @@
+"""Exercise optimized IR, tensor, export, BPF and Wasm commands against their recorded answers."""
+
+load("./binary-fixture.axl", "le")
+load("./front-corpus.axl", "fixture_sources")
+load("./front-judge.axl", "WORK_TOKEN", "front_command", "observed", "require_family", "settle", "spawn_front")
+load("./gate-streams.axl", "spawn_driver")
+load("./process.axl", "check", "command", "memory_capped_workers", "run_pool")
+load("./stage2-cli.axl", "cli_argv")
+
+_BUILD_DATA = "tests/gate/front-build.json"
+_TENSOR = "helper-tensor"
+_EXPORTS = "helper-export-refusals"
+_REWRITES = "helper-rewritten-ir"
+_PREFIX = "helper-build-"
+_BPF = "bpf"
+_WASM = "wasm32-wasip2"
+_WASM_REFUSAL = "wasm32-wasip2: unsupported "
+_LIB_TARGET = "x86_64-unknown-linux-gnu"
+_TENSOR_FIXTURES = "tests/fixtures/tensor_types"
+_BPF_FIXTURES = "tests/fixtures/ebpf_backend"
+_WASM_FIXTURES = "tests/fixtures/wasm_backend"
+_MIN_TENSOR = 16
+_MIN_EXPORTS = 9
+_MIN_BPF = 3
+_BPF_MINIMUM = {"bpf_rejects": 2, "bpf_accepted": 1, "bpf_subset": 18}
+_BUILD_MIB = 1024
+_RESERVE_MIB = 1024
+_BUILD_BATCH = 32
+
+def _check_rewrites(ctx, judge):
+    directory = judge.directory
+    fs = ctx.std.fs
+    fs.create_dir_all(directory + "/rewritten-package/src")
+    fs.write(directory + "/rewritten-ir.ves", "fn main() -> i64 { wrapping_add(40, 2) }\n")
+    pkg = directory + "/rewritten-package"
+    fs.write(pkg + "/Loom.toml", '[package]\nname = "@test/rewrite"\nversion = "0.1.0"\nedition = "2026"\n')
+    fs.write(pkg + "/src/main.ves", "use self::numbers::answer;\nfn main() -> i64 { answer() }\n")
+    fs.write(pkg + "/src/numbers.ves", "pub fn answer() -> i64 { wrapping_add(40, 2) }\n")
+    def emit(name, options):
+        args = ["emit", name, "--emit", "ir"] + options
+        answer = front_command(ctx, judge, _REWRITES, args, directory)
+        if not answer or answer.code != 0 or answer.stdout == None:
+            fail("Could not emit IR: " + " ".join(args))
+        return answer.stdout
+    emit("rewritten-ir.ves", [])
+    if emit("rewritten-package", []) == emit("rewritten-package", ["--no-ast-opt"]):
+        fail("The AST optimizer did not change the emitted IR")
+    require_family(ctx, judge, _REWRITES, 0)
+
+def _check_exports(ctx, judge, data):
+    def build(source, output):
+        return ["build", "--lib", source, "--target", _LIB_TARGET, "-o", judge.directory + "/" + output]
+    for rel in fixture_sources(ctx, _TENSOR_FIXTURES):
+        for args in [["run", rel], build(rel, "tensor.o")]:
+            front_command(ctx, judge, _TENSOR, args, judge.root)
+    require_family(ctx, judge, _TENSOR, _MIN_TENSOR)
+    for name, source in data["exports"].items():
+        path = name + ".ves"
+        ctx.std.fs.write(judge.directory + "/" + path, source + "\n")
+        front_command(ctx, judge, _EXPORTS, build(path, name + ".o"), judge.directory)
+    require_family(ctx, judge, _EXPORTS, _MIN_EXPORTS)
+
+def _waive_unsupported(actual, recorded):
+    # A successful new lowering can replace a reference backend refusal only.
+    return actual[0] == 0 and recorded[0] == 1 and recorded[2].startswith("=") and _WASM_REFUSAL in recorded[2]
+
+def _build(source, target, output):
+    return ["build", source, "--target", target, "-o", output]
+
+def _remove(ctx, path):
+    if ctx.std.fs.exists(path):
+        ctx.std.fs.remove_file(path)
+
+def _target(ctx, judge, source, target, by_bytes = True):
+    output = judge.directory + "/" + target + ".out"
+    args = _build(source, target, output)
+    _remove(ctx, output)
+    answer = front_command(ctx, judge, _PREFIX + target, args, judge.root, outputs = [output] if by_bytes else [], waive = _waive_unsupported if target == _WASM else None)
+    _remove(ctx, output)
+    return answer != None
+
+def _check_bpf(ctx, judge, data):
+    def check(group, paths, minimum):
+        answered = 0
+        for rel in paths:
+            if _target(ctx, judge, rel, _BPF):
+                answered += 1
+        if judge.checking and answered < minimum:
+            fail("%s: %d BPF builds answered, expected at least %d" % (group, answered, minimum))
+    check(_BPF_FIXTURES, fixture_sources(ctx, _BPF_FIXTURES), _MIN_BPF)
+    for group, minimum in _BPF_MINIMUM.items():
+        paths = []
+        for name, body in data[group].items():
+            path = judge.directory + "/" + name
+            ctx.std.fs.write(path, body if group == "bpf_rejects" else data["bpf_prelude"] + body)
+            paths.append(path)
+        check(group, paths, minimum)
+    require_family(ctx, judge, _PREFIX + _BPF, 0)
+
+def check_front_libraries(ctx, judge):
+    data = json.decode(ctx.std.fs.read_to_string(_BUILD_DATA))
+    _check_rewrites(ctx, judge)
+    _check_exports(ctx, judge, data)
+    _check_bpf(ctx, judge, data)
+
+def check_front_wasm(ctx, judge):
+    """Build every source once and retain the output bytes except for run-equal programs."""
+    data = json.decode(ctx.std.fs.read_to_string(_BUILD_DATA))
+    paths = []
+    known = {}
+    for rel in fixture_sources(ctx, _WASM_FIXTURES) + judge.run.sources:
+        if rel not in known:
+            known[rel] = True
+            paths.append(rel)
+    family = _PREFIX + _WASM
+    if not judge.checking:
+        for rel in paths:
+            _target(ctx, judge, rel, _WASM, by_bytes = rel not in data["wasm_run_equal"])
+        require_family(ctx, judge, family, len(paths))
+        return
+    workers = memory_capped_workers(ctx, judge.root, _BUILD_MIB, _RESERVE_MIB)
+    canonical = WORK_TOKEN + "/" + _WASM + ".out"
+    def spawn(_index, case, _log):
+        args, folder, output = case
+        _remove(ctx, output)
+        return spawn_front(ctx, judge, judge.root, args, folder)
+    for start in range(0, len(paths), _BUILD_BATCH):
+        batch = []
+        for index, rel in enumerate(paths[start:start + _BUILD_BATCH]):
+            output = judge.directory + "/" + _WASM + "-" + str(start + index) + ".out"
+            folder = judge.run.work + "/build-" + str(index)
+            batch.append((_build(rel, _WASM, output), folder, output))
+        results = run_pool(ctx, batch, workers, spawn)
+        for (argv, folder, output), result in zip(batch, results):
+            files = [] if argv[1] in data["wasm_run_equal"] else [output]
+            settle(ctx, judge, family, argv, observed(ctx, folder, result), outputs = files, tokens = [(output, canonical)], waive = _waive_unsupported)
+            _remove(ctx, output)
+        ctx.std.io.stdout.write("Wasm builds: %d/%d\n" % (start + len(batch), len(paths)))
+    require_family(ctx, judge, family, len(paths))
+
+_DOCS = "helper-doc-json"
+_DOC_SOURCES = "tests/gate/front-docs.json"
+_DOC_MODES = [["--json"], []]
+_TEE = "helper-tee"
+_VSYS_PACKAGE = "tests/fixtures/stage2_executable/vsys_stdout"
+_VERIFIED = "helper-verified"
+_VERIFIED_FIXTURES = "tests/fixtures/verified_codegen"
+_VERIFIED_FLAGS = [
+    ["--codegen", "bogus"],
+    ["--codegen", "verified", "--tee"],
+    ["--codegen", "verified", "--target", "mips-unknown-linux-gnu"],
+]
+_MIN_VERIFIED = 21
+_WORD_RESULT = 123456789012
+_WORD_BYTES = 8
+_EXIT_MASK = 255
+_PROTOCOL = "VESPER_VERIFIED_PROTOCOL=words"
+_EXECUTABLE_MODE = "755"
+
+def check_front_docs(ctx, judge):
+    sources = json.decode(ctx.std.fs.read_to_string(_DOC_SOURCES))
+    folder = judge.directory + "/doc-json"
+    ctx.std.fs.create_dir_all(folder)
+    for name, text in sources.items():
+        path = folder + "/" + name + ".ves"
+        ctx.std.fs.write(path, text)
+        for mode in _DOC_MODES:
+            front_command(ctx, judge, _DOCS, ["doc"] + mode + [path], judge.root)
+    require_family(ctx, judge, _DOCS, len(sources) * len(_DOC_MODES))
+
+def _tee_refusal(ctx, judge):
+    output = judge.directory + "/tee.out"
+    args = ["build", _VSYS_PACKAGE, "--tee", "--target", _LIB_TARGET, "-o", output]
+    front_command(ctx, judge, _TEE, args, judge.root)
+    require_family(ctx, judge, _TEE, 1)
+    if ctx.std.fs.exists(output) or ctx.std.fs.exists(judge.directory + "/tee.vesper.o"):
+        fail("A refused --tee build left files behind")
+
+def _verified(source, output):
+    return ["build", source, "--codegen", "verified", "--target", _LIB_TARGET, "-o", output]
+
+def _words(ctx, judge):
+    folder = judge.directory
+    binary = folder + "/words.out"
+    ctx.std.fs.write(folder + "/words.ves", "fn main() -> i64 { %d }\n" % _WORD_RESULT)
+    command_line = cli_argv(judge.run.cli, _verified("words.ves", "words.out"))
+    for words in [False, True]:
+        _remove(ctx, binary)
+        options = ["--env", _PROTOCOL] if words else []
+        built = command(ctx, command_line[0], command_line[1:2] + options + command_line[2:], folder).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not built.status.success:
+            fail("Verified words build failed: " + built.stderr)
+        if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+            continue
+        check(ctx, "chmod", [_EXECUTABLE_MODE, binary], folder)
+        captured = judge.run.work + "/words-capture"
+        result = spawn_driver(ctx, judge.run.work, captured, folder, [binary]).wait_with_output()
+        expected = le(_WORD_RESULT, _WORD_BYTES) if words else b""
+        status = 0 if words else _WORD_RESULT & _EXIT_MASK
+        if result.status.code != status or ctx.std.fs.open(captured + "/stdout").read() != expected:
+            fail("Verified protocol mismatch, words=%s" % words)
+
+def check_front_verified(ctx, judge):
+    _tee_refusal(ctx, judge)
+    target = judge.directory + "/verified.out"
+    fixtures = fixture_sources(ctx, _VERIFIED_FIXTURES)
+    cases = [_verified(path, target) for path in fixtures]
+    cases.extend([["build", fixtures[0]] + flags for flags in _VERIFIED_FLAGS])
+    for args in cases:
+        _remove(ctx, target)
+        front_command(ctx, judge, _VERIFIED, args, judge.root, outputs = [target])
+        _remove(ctx, target)
+    require_family(ctx, judge, _VERIFIED, _MIN_VERIFIED + len(_VERIFIED_FLAGS))
+    if judge.checking:
+        _words(ctx, judge)

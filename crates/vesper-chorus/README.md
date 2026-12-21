@@ -63,18 +63,19 @@ transports' trait glue. [`vesper/warp`](vesper/warp/README.md) holds
   torn-tail recovery) on a `Disk`: `FsDisk` (real files) or `SimDisk`, a
   model that loses unsynced data, tears writes and fails between
   operations. `packages/vesper-chorus-durable` (`@vesper/chorus-durable`)
-  is the same log over real files in Vesper;
-  `tests/vesper_durable.rs` runs generated scripts of operations, crashes
-  and damaged files on both and requires equal results, states, counters
-  and file bytes.
+  implements the log over real files in Vesper.
+  `tests/host/vesper_durable.rs` runs generated scripts of operations,
+  crashes and damaged files on both. The Vesper suite in
+  `tests/integration/chorus-host` checks results, states, counters and file
+  bytes for equality.
 - `replog::Replica` is one node's replicated-log endpoint for a transport
   the caller supplies: it campaigns, votes, counts an election, proposes,
   prepares a batch for a peer, applies a batch and processes the reply, all
   on encoded frames. The module `replica` of `@vesper/chorus`
-  (`vesper/src/replica.ves`) is the same endpoint in Vesper;
-  `tests/vesper_replica.rs` runs generated scripts of operations, cut and
-  damaged frames and rebuilds on three replicas of each and requires equal
-  results, terms, votes, commit indexes and logs.
+  (`vesper/src/replica.ves`) implements the endpoint in Vesper.
+  `tests/host/vesper_replica.rs` runs generated scripts of operations, cut
+  and damaged frames and rebuilds on three replicas of each. The Vesper
+  suite compares results, terms, votes, commit indexes and logs.
 - `rdma::RdmaFabric` models region registration and `InFlightRdmaWrite`
   leases that keep the source buffer immutable until the completion.
 

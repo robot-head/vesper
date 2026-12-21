@@ -1,0 +1,176 @@
+// The observer executes only its linked, fixed System V tapes. The
+// consumer measures the production encodings and compares their frame
+// sizes with the saved machine stack pointer at the live call site.
+use @vesper-std/env::{os, os_linux};
+use @vesper-std/fmt::append_radix;
+use @vesper-std/fs::{arch, arch_x86_64};
+use @vesper-test/observations::{exact, report};
+use @vesper/native-backend::{x86_64_eh_frame, x86_64_system_v_function, x86_64_windows_function};
+
+const ENCODER: Str = "encoder";
+const WORD: u64 = 8;
+const WORD_BITS: u64 = 64;
+const OP_ADD: u64 = 1;
+const OP_CALL: u64 = 38;
+const OP_STACK_SLOT: u64 = 30;
+const OP_STACK_LOAD: u64 = 32;
+const OP_STACK_STORE: u64 = 36;
+const STACK_ALIGNMENT: u64 = 16;
+const PAGE: u64 = 4096;
+const UNROLLED_LIMIT: u64 = 8;
+const WINDOWS_ABI: u64 = 9223372036854775808;
+const STORE_RAX_BELOW_RSP: u32 = 0x24848948;
+const STORE_PREFIX: u64 = 4;
+const STORE_BYTES: u64 = 8;
+const SUB_RSP: u32 = 0xec8148;
+const OPCODE_MASK: u32 = 0xffffff;
+const SUB_PREFIX: u64 = 3;
+const IMMEDIATE: u64 = 4;
+const FRAME_WORDS: u64 = 22;
+const I32_MAX: u64 = 2147483647;
+const DECIMAL: u64 = 10;
+const MIN_DIGITS: u64 = 1;
+
+fn stack(size: u64, windows: bool) -> ChunkSeq[u8] {
+    let offset = size -% WORD;
+    let args = if windows { WINDOWS_ABI | 1 } else { 1 };
+    let tape: [u64; 22] = [
+        args, 5, OP_STACK_SLOT, size, STACK_ALIGNMENT, 0, OP_STACK_STORE, 0, 0, offset, OP_CALL, 0,
+        0, 0, OP_STACK_LOAD, 0, offset, WORD_BITS, OP_ADD, 3, 4, WORD_BITS,
+    ];
+    if windows {
+        x86_64_windows_function(in tape[0..FRAME_WORDS])
+    } else {
+        x86_64_system_v_function(in tape[0..FRAME_WORDS])
+    }
+}
+
+// Decode the stores and sub rsp, imm32 from the emitted packet. The
+// returned position is the first instruction after the allocation.
+fn allocation(in packet: ChunkSeq[u8], pages: u64) -> (u64, u64) {
+    let length = packet.try_read_u64_le(0).unwrap_or(0);
+    if length == 0 || length >= packet.len() {
+        return (0, 0);
+    }
+    let mut at = WORD;
+    if pages <= UNROLLED_LIMIT {
+        for page in 0..pages {
+            let distance = (page +% 1) *% PAGE;
+            if packet.try_read_u32_le(at) != Option::Some(STORE_RAX_BELOW_RSP)
+                || packet.try_read_u32_le(at +% STORE_PREFIX)
+                    != Option::Some(wrapping_u32(0 -% distance))
+            {
+                return (0, 0);
+            }
+            at = at +% STORE_BYTES;
+        }
+    } else {
+        // Larger frames use a loop before sub rsp.
+        loop {
+            if at >= WORD +% length {
+                return (0, 0);
+            }
+            if (packet.try_read_u32_le(at).unwrap_or(0) & OPCODE_MASK) == SUB_RSP {
+                break;
+            }
+            at = at +% 1;
+        }
+    }
+    let committed = at +% SUB_PREFIX +% IMMEDIATE -% WORD;
+    if committed > length || (packet.try_read_u32_le(at).unwrap_or(0) & OPCODE_MASK) != SUB_RSP {
+        return (0, 0);
+    }
+    (committed, widen_u64(packet.try_read_u32_le(at +% SUB_PREFIX).unwrap_or(0)))
+}
+
+fn windows() -> bool {
+    let pages: u64 = 2;
+    let packet = stack(pages *% PAGE, true);
+    let (committed, size) = allocation(in packet, pages);
+    let length = packet.try_read_u64_le(0).unwrap_or(0);
+    let info = WORD +% length +% WORD;
+    let header: u64 = 4;
+    let code_bytes: u64 = 2;
+    let count_index: u64 = 2;
+    let large_codes: u64 = 2;
+    let alloc_large: u8 = 1;
+    let count = widen_u64(packet.try_get(info +% count_index).unwrap_or(0));
+    if committed == 0
+        || size == 0
+        || count < large_codes
+        || widen_u64(packet.try_get(info +% 1).unwrap_or(0)) < committed
+    {
+        return false;
+    }
+    let allocation_at = info +% header +% (count -% large_codes) *% code_bytes;
+    let slots = packet.try_read_u16_le(allocation_at +% code_bytes).unwrap_or(0);
+    packet.try_get(allocation_at) == Option::Some(wrapping_u8(committed))
+        && packet.try_get(allocation_at +% 1) == Option::Some(alloc_large)
+        && widen_u64(slots) *% WORD == size
+}
+
+fn probes() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !stack(I32_MAX, false).is_empty() {
+        return false;
+    }
+    for pages in [1, 2, UNROLLED_LIMIT, UNROLLED_LIMIT +% 1, UNROLLED_LIMIT *% 2] {
+        let packet = stack(pages *% PAGE, false);
+        let (committed, size) = allocation(in packet, pages);
+        if committed == 0 || size == 0 {
+            return false;
+        }
+        let mut request = String::new();
+        request.push_str(in "live stack 431 ");
+        append_radix(inout request, pages, DECIMAL, MIN_DIGITS);
+        let mut expected = String::new();
+        // result, calls, CFA register, CFA offset and return address match.
+        expected.push_str(in "438 1\n7 ");
+        append_radix(inout expected, size +% WORD, DECIMAL, MIN_DIGITS);
+        expected.push_str(in " true\n");
+        if !exact(in ENCODER, in request.as_str(), in "".as_bytes(), in expected.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn absolute() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let base: u64 = 4096;
+    let size: u64 = 32;
+    let program: [u8; 3] = [0x44, 0x0e, 0x10];
+    let frames: [u64; 8] = [base, size, 0, 3, base +% size, size, 0, 0];
+    let empty: [u64; 4] = [base, 0, 0, 0];
+    let bytes = x86_64_eh_frame(in frames[0..frames.len()], in program[0..program.len()]);
+    !bytes.is_empty()
+        && exact(in ENCODER, in "dwarf 0 4 33", in bytes.as_slice(), in "7 8 16\n7 16 16\n7 8 16\n")
+        && x86_64_eh_frame(in empty[0..empty.len()], in "".as_bytes()).is_empty()
+}
+
+fn live(in request: Str, in expected: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    exact(in ENCODER, in request, in "".as_bytes(), in expected)
+}
+
+pub fn x86_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(in "Win64 large allocation after probes", windows());
+    ok = report(in "absolute CIE and FDE", absolute()) && ok;
+    if os() == os_linux() && arch() == arch_x86_64() {
+        ok = report(in "live x86 spill", live(in "live spill 100", in "107 1\n7 16 true\n")) && ok;
+        ok = report(in "x86 stack probes", probes()) && ok;
+        ok = report(
+            in "callee-saved slots",
+            live(
+                in "live saved 100",
+                in "1062 1\n7 96 true rbx=true r12=true r13=true r14=true r15=true\n",
+            ),
+        )
+            && ok;
+        let branch = "7 1\n7 16 true\n";
+        ok = report(
+            in "early return restores frame",
+            live(in "live branch 9", in branch) && live(in "live branch 0", in branch),
+        )
+            && ok;
+    }
+    ok
+}

@@ -1,0 +1,227 @@
+// Use the same random draws for the free and associated signed targets.
+// Every draw in a batch runs in the same process and image.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write, write_stderr};
+use @vesper-test/host::reader::natural;
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use self::coverage_checks::matches;
+use self::service::{REFERENCE, SOURCE, WORK, exchange};
+
+pub const COVERAGE: Str = "sh7_coverage_matches_rust";
+pub const OBJECT: Str = "sh7_coverage_object";
+const PROOF: Str = "flip-gate differential differences=0 cases=";
+const HEADER_BYTES: u64 = 512;
+const RECEIPT: Str = "/evidence";
+const DEFAULT_FUEL: u64 = 1000000;
+const SIGN_BIT: u64 = 9223372036854775808;
+const MAX_WORD: u64 = 18446744073709551615;
+const MAX_BYTE: u64 = 255;
+const BINARY: u64 = 2;
+const GENERATED_DRAWS: u64 = 128;
+// Each generated row consumes five successive little-endian words from
+// the shared XOF. Preserve order even when a target uses one column.
+const RANDOM_WORDS: u64 = 5;
+const MIDPOINT_LEFT: u64 = 1;
+const MIDPOINT_RIGHT: u64 = 2;
+const CHOOSE_ENABLED: u64 = 3;
+const CHOOSE_KEY: u64 = 4;
+const CLAMP: Str = "clamp";
+const METHOD: Str = "Math::positive";
+const CHOOSE: Str = "choose";
+const MIDPOINT: Str = "midpoint";
+
+copy struct Draw {
+    first: u64,
+    second: u64,
+}
+
+fn draws(in name: Str, in words: Slice[u64]) -> Option[ChunkSeq[Draw]] eff [Alloc] {
+    let mut result = ChunkSeq::new[Draw]();
+    if name == METHOD || name == CLAMP {
+        for n in [SIGN_BIT, SIGN_BIT +% 1, MAX_WORD, 0, 1, 9, 10, 11, SIGN_BIT -% 1] {
+            result.push(Draw { first: n, second: 0 });
+        }
+    } else if name == CHOOSE {
+        for enabled in 0..BINARY {
+            for key in [0, 1, 4659, 4660, 4661, MAX_WORD] {
+                result.push(Draw { first: enabled, second: key });
+            }
+        }
+    } else if name == MIDPOINT {
+        result.push(Draw { first: 0, second: 0 });
+        result.push(Draw { first: MAX_BYTE, second: MAX_BYTE });
+        // Straddle the checked addition's overflow boundary at every byte.
+        for a in 0..(MAX_BYTE +% 1) {
+            result.push(Draw { first: a, second: MAX_BYTE -% a });
+            if a > 0 {
+                result.push(Draw { first: a, second: MAX_BYTE -% a +% 1 });
+            }
+        }
+    } else {
+        return Option::None;
+    }
+    for i in 0..GENERATED_DRAWS {
+        let at = i *% RANDOM_WORDS;
+        let signed = words.try_get(at)?;
+        let a = words.try_get(at +% MIDPOINT_LEFT)?;
+        let b = words.try_get(at +% MIDPOINT_RIGHT)?;
+        let enabled = words.try_get(at +% CHOOSE_ENABLED)?;
+        let key = words.try_get(at +% CHOOSE_KEY)?;
+        if name == METHOD || name == CLAMP {
+            result.push(Draw { first: signed, second: 0 });
+        } else if name == CHOOSE {
+            result.push(Draw { first: enabled & 1, second: key });
+        } else {
+            result.push(Draw { first: a & MAX_BYTE, second: b & MAX_BYTE });
+        }
+    }
+    Option::Some(result)
+}
+
+struct Paths {
+    compiler: String,
+    source: String,
+    dir: String,
+}
+
+fn request(inout bytes: ChunkSeq[u8], in op: Str, in name: Str, target: bool) {
+    put(inout bytes, in "{\"op\":");
+    put_string(inout bytes, in op.as_bytes());
+    put(inout bytes, in ",\"name\":");
+    put_string(inout bytes, in name.as_bytes());
+    if target {
+        put(inout bytes, in ",\"role\":\"target\"");
+    }
+    put(inout bytes, in "}\n");
+}
+
+fn child(in root: Str, in suffix: Str) -> String eff [Alloc] {
+    let mut path = String::new();
+    path.push_str(in root);
+    path.push_str(in suffix);
+    path
+}
+
+fn campaign(
+    in paths: Paths,
+    in name: Str,
+    in cases: Slice[Draw],
+    fuel: u64,
+    inout evidence: ChunkSeq[u8],
+) -> Option[u64] eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let limited = fuel != DEFAULT_FUEL;
+    let count = if limited { 1 } else { cases.len() };
+    let arity = if name == MIDPOINT || name == CHOOSE {
+        BINARY
+    } else {
+        1
+    };
+    let mut requests = ChunkSeq::new[u8]();
+    request(inout requests, in "target", in name, true);
+    request(inout requests, in "tail", in name, false);
+    request(inout requests, in "coverage", in name, false);
+    let mut inputs = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let test = cases.try_get(i)?;
+        put(inout requests, in "{\"op\":\"coverage_run\",\"id\":0,\"args\":[");
+        put_u64(inout requests, test.first);
+        put_u64(inout inputs, fuel);
+        put(inout inputs, in " ");
+        put_u64(inout inputs, arity);
+        put(inout inputs, in " ");
+        put_u64(inout inputs, test.first);
+        if arity == BINARY {
+            put(inout requests, in ",");
+            put_u64(inout requests, test.second);
+            put(inout inputs, in " ");
+            put_u64(inout inputs, test.second);
+        }
+        put(inout requests, in "]}\n");
+        put(inout inputs, in "\n");
+    }
+    let mut decimal = ChunkSeq::new[u8]();
+    put_u64(inout decimal, fuel);
+    let fuel_arg = String::from_utf8(in decimal.as_slice())?;
+    let body = String::from_utf8(in requests.as_slice())?;
+    let raw = String::from_utf8(in inputs.as_slice())?;
+    let expected = exchange(
+        in paths.dir.as_str(),
+        in paths.compiler.as_str(),
+        in paths.source.as_str(),
+        in fuel_arg.as_str(),
+        in body.as_str(),
+        false,
+    )?;
+    let base = child(in paths.dir.as_str(), in "/");
+    let runner = child(in base.as_str(), in name);
+    let actual = exchange(
+        in paths.dir.as_str(),
+        in runner.as_str(),
+        in "",
+        in "",
+        in raw.as_str(),
+        false,
+    )?;
+    put(inout evidence, in name);
+    put(inout evidence, in ": ");
+    if matches(in expected.as_bytes(), in actual.as_bytes(), arity, count, limited, inout evidence)
+        != Option::Some(true)
+    {
+        handle Fail[IoError] in {
+            write_stderr(in name.as_bytes());
+            write_stderr(in " fuel=".as_bytes());
+            write_stderr(in fuel_arg.as_bytes());
+            let sample = if expected.as_bytes().len() < HEADER_BYTES {
+                expected.as_bytes().len()
+            } else {
+                HEADER_BYTES
+            };
+            write_stderr(in "\n".as_bytes());
+            write_stderr(in expected.as_bytes()[0..sample]);
+            write_stderr(in "\n".as_bytes());
+        } with {
+            return _ => (),
+            raise(_, _) => ()
+        }
+        return Option::None;
+    }
+    Option::Some(count)
+}
+
+pub fn coverage(in trace: Slice[u8]) -> Option[bool]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = var(in REFERENCE)?;
+    let source = var(in SOURCE)?;
+    let dir = var(in WORK)?;
+    let paths = Paths { compiler, source, dir };
+    let mut at: u64 = 0;
+    let mut words = ChunkSeq::new[u64]();
+    for _ in 0..(RANDOM_WORDS *% GENERATED_DRAWS) {
+        words.push(natural(in trace, inout at)?);
+    }
+    if at != trace.len() {
+        return Option::None;
+    }
+    let mut total: u64 = 0;
+    let mut evidence = ChunkSeq::new[u8]();
+    for name in [METHOD, CLAMP, MIDPOINT, CHOOSE] {
+        let cases = draws(in name, in words.as_slice())?;
+        for fuel in [DEFAULT_FUEL, 0, 1] {
+            total = total
+                +% campaign(in paths, in name, in cases.as_slice(), fuel, inout evidence)?;
+        }
+    }
+    put(inout evidence, in PROOF);
+    put_u64(inout evidence, total);
+    let receipt = child(in paths.dir.as_str(), in RECEIPT);
+    handle Fail[IoError] in {
+        write(in receipt.as_str(), in evidence.as_slice());
+    } with {
+        return _ => Option::Some(true),
+        raise(_, _) => Option::None
+    }
+}
+
+pub fn object(in trace: Slice[u8]) -> bool {
+    trace.eq(in "Elf\nX86_64\nRelocatable\ntrue\ntrue\n".as_bytes())
+}

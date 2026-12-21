@@ -1,0 +1,184 @@
+use self::suite::{Suite, check};
+
+// Region handles are numbered by issue order. Stats give chunk count,
+// reserved and used bytes, tracked allocations, watermarks and live
+// linear obligations. The backing log gives allocations, releases and
+// live bytes. Compare the two views after growth, refusal and reclaim.
+pub fn configuration(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(inout suite, in "region 1024 initial 0 open", in "ZeroInitialChunk\n");
+    check(inout suite, in "region 1024 initial 512 open", in "InitialExceedsMaxChunk\n");
+    check(inout suite, in "region 32 open", in "InitialExceedsReservation\n");
+    check(inout suite, in "region 1024 align 48 open", in "MaxAlignNotPowerOfTwo\n");
+    check(inout suite, in "region 1024 chunk max open", in "ChunkLayout\n");
+    check(inout suite, in "region 1024 slots past-u32 open", in "AllocationLimitTooLarge\n");
+    check(inout suite, in "region 1024 open defaults 100", in "None None\n");
+    check(inout suite, in "region 1024 open brand log stats", in "1 2\n0 0 0\n0 0 0 0 0 0\n");
+    // Five lengths per alignment up to 4096. Require every address
+    // aligned, every byte zero and every returned length exact.
+    check(inout suite, in "region 65536 open alignments 12", in "65 0 0 0\n");
+    check(inout suite, in "region 4096 open alloc 3 1 wide 7", in "0 7\nOk(())\n");
+    check(
+        inout suite,
+        in "region 1024 align 64 open alloc 8 0 alloc 8 3 alloc 8 24 alloc 8 128 raw 8 3 stats",
+        in "InvalidAlignment { align: 0 }\nInvalidAlignment { align: 3 }\nInvalidAlignment { align: 24 }\nAlignmentTooLarge { align: 128, max: 64 }\nInvalidAlignment { align: 3 }\n0 0 0 0 0 0\n",
+    );
+    check(inout suite, in "region 1024 open system 8 8", in "false\n");
+}
+
+pub fn size_arithmetic(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // Distinguish size overflow from a representable request above budget.
+    check(
+        inout suite,
+        in "region 1024 open alloc max 1 alloc past-signed 1 alloc signed-max 1 log raw max 1 huge alloc 1 1 alloc 1020 1024 append 0 0 0 len 0",
+        in "SizeOverflow\nSizeOverflow\nCapacityExceeded { requested: 9223372036854775807, reserved: 0, limit: 1024 }\n0 0 0\nSizeOverflow\nSome(CapacityExceeded { requested: 16384, reserved: 0, limit: 1024 })\nCapacityExceeded { requested: 1020, reserved: 64, limit: 1024 }\nOk(1)\n",
+    );
+}
+
+pub fn limits(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        inout suite,
+        in "region 192 open fill 60 1 1 fill 100 1 2 stats snapshot alloc 40 1 same contents 0 0 1 contents 1 0 2 alloc 28 1 len 2 log",
+        in "2 192 160 2 0 0\nCapacityExceeded { requested: 40, reserved: 192, limit: 192 }\ntrue\n60 [] 0\n100 [] 0\nOk(28)\n2 0 192\n",
+    );
+    // Reject bad requests inside a warm chunk without invalidating the watermark.
+    check(
+        inout suite,
+        in "region 1024 align 64 slots 2 open copy 1 kept mark snapshot copy 3 x alloc 1 128 alloc max 1 same value 42 copy 1 x get 0 rewind 0 copy 1 new get 0 text 0 text 1",
+        in "InvalidAlignment { align: 3 }\nAlignmentTooLarge { align: 128, max: 64 }\nSizeOverflow\ntrue\nTooManyAllocations { limit: 2 }\nOk(42)\nErr(Stale)\nkept\nnew\n",
+    );
+    check(
+        inout suite,
+        in "region 1024 slots 2 marks 1 open alloc 1 1 alloc 1 1 alloc 1 1 value 5 mark mark commit 0 release 0 alloc 1 1 reset alloc 1 1 len 2",
+        in "TooManyAllocations { limit: 2 }\nTooManyAllocations { limit: 2 }\nTooManyCheckpoints { limit: 1 }\nTooManyAllocations { limit: 2 }\nOk(())\nOk(1)\n",
+    );
+}
+
+pub fn growth(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // Capacities grow from 64 to 128 and then two 256-byte chunks.
+    // The 1000-byte request has its own chunk.
+    check(
+        inout suite,
+        in "region 4096 open repeat 40 16 1 stats fill 1000 1 9 stats contents 40 0 9 log",
+        in "4 704 640 40 0 0\n5 1704 1640 41 0 0\n1000 [] 0\n5 0 1704\n",
+    );
+    // Compare returns handle identity and address identity in that order.
+    check(
+        inout suite,
+        in "region 4096 open copy 8 ab save 0 extend 0 cd compare 0 stats copy 1 zz extend 0 ef compare 0 text 0 alignment 0 8 old text 1 append 0 200 7 contents 0 6 7",
+        in "true true\n1 64 4 1 0 0\nfalse false\nabcdef\n0\nSome(Stale)\nzz\n206 [97, 98, 99, 100, 101, 102] 0\n",
+    );
+    check(
+        inout suite,
+        in "region 64 open copy 1 hello save 0 append 0 100 0 compare 0 text 0",
+        in "Alloc(CapacityExceeded { requested: 105, reserved: 64, limit: 64 })\ntrue true\nhello\n",
+    );
+    check(
+        inout suite,
+        in "region 4096 open copy 1 keep mark extend 0 ! append 0 0 0 copy 1 tmp extend 1 ++ rewind 0 text 0 data 1 extend 0 ! text 0",
+        in "ProtectedByWatermark\nkeep\nErr(Stale)\nkeep!\n",
+    );
+    check(
+        inout suite,
+        in "region 1024 open alloc 4 1 alloc 4 1 pair 0 1 text 0 text 1 pair 0 0 value 5 inc 0 get 0",
+        in "aaaa\nbbbb\nAliased\nOk(6)\n",
+    );
+}
+
+pub fn invalidate_inner(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // An outer rewind invalidates an inner mark. The fresh mark at the
+    // same position remains distinct.
+    check(
+        inout suite,
+        in "region 1024 open mark mark rewind 0 rewind 1 mark stats rewind 2",
+        in "Handle(Stale)\n0 0 0 0 1 0\n",
+    );
+}
+
+pub fn watermarks(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        inout suite,
+        in "region 1024 open mark mark alloc 4 1 commit 1 len 0 rewind 0 len 0",
+        in "Ok(4)\nErr(Stale)\n",
+    );
+    // A linear obligation follows relocation. The inner rewind is
+    // permitted while the covering rewind returns its mark for retry.
+    check(
+        inout suite,
+        in "region 4096 open mark linear 8 8 save 0 alloc 8 8 append 0 1 1 old-release mark rewind 1 stats rewind 0 data 0 release 0 stats rewind 0 linear 8 8 close",
+        in "Err(Stale)\n1 64 25 3 1 1\nlinear 1\nOk([0, 0, 0, 0, 0, 0, 0, 0, 1])\n1 64 16 2 1 0\nErr(LinearObligationsLive { count: 1 })\n",
+    );
+    // Release stops at the watermark and at raw bytes.
+    check(
+        inout suite,
+        in "region 1024 open alloc 8 1 mark release 0 stats commit 0 stats alloc 8 1 raw 8 8 release 1 stats",
+        in "1 64 8 1 1 0\n1 64 0 0 0 0\n1 64 16 1 0 0\n",
+    );
+}
+
+pub fn reclaim(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        inout suite,
+        in "region 4096 open alloc 8 1 save 0 repeat 30 32 1 log snapshot reset log stats epoch data 0 alloc 8 1 compare 31",
+        in "6 0 1216\nOk(())\n6 5 64\n1 64 0 0 0 0\n1\nErr(Stale)\nfalse true\n",
+    );
+    // Release the aligned tip, reuse it, cascade a deferred release and
+    // take a typed value. Padding must return to the same cursor.
+    check(
+        inout suite,
+        in "region 1024 open alloc 4 1 alloc 16 16 save 1 stats release 1 stats alloc 16 16 compare 2 stats data 1 release 1 release 0 stats release 2 stats value 1 take 0 stats",
+        in "1 64 32 2 0 0\n1 64 4 1 0 0\nfalse true\n1 64 32 2 0 0\nErr(Stale)\nStale\n1 64 32 2 0 0\n1 64 0 0 0 0\nOk(1)\n1 64 0 0 0 0\n",
+    );
+    check(
+        inout suite,
+        in "region 4096 slots 2 open alloc 64 1 alloc 128 1 release 0 release 1 stats log alloc 64 1 alloc 128 1 log len 2 len 3",
+        in "2 192 0 0 0 0\n2 0 192\n2 0 192\nOk(64)\nOk(128)\n",
+    );
+    check(
+        inout suite,
+        in "region 4096 open alloc 64 1 alloc 16 1 mark release 0 release 1 stats commit 0 stats alloc 64 1 alloc 16 1 release 3 mark release 2 stats alloc 8 1 rewind 1 len 4 stats",
+        in "2 192 80 2 1 0\n2 192 0 0 0 0\n2 192 64 1 1 0\nErr(Stale)\n2 192 64 1 0 0\n",
+    );
+    check(
+        inout suite,
+        in "region 65536 initial 1 chunk 4096 retain 1 open alloc 1 1 alloc 0 4096 page 0 1",
+        in "true true 0 0\n",
+    );
+    check(
+        inout suite,
+        in "region 65536 initial 1 chunk 4096 retain 1 open alloc 1 1 alloc 0 4096 release 1 release 0 stats",
+        in "2 3 0 0 0 0\n",
+    );
+}
+
+pub fn reuse(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // A rewind keeps spare chunks. The first byte address is reused,
+    // the old handle is stale and a repeated burst requires no backing.
+    check(
+        inout suite,
+        in "region 4096 open copy 1 keep mark alloc 8 8 save 1 repeat 20 32 1 stats rewind 0 stats alloc 8 8 compare 22 data 1 data 22 log repeat 20 32 1 log text 0",
+        in "4 704 656 22 1 0\n4 704 4 1 0 0\nfalse true\nErr(Stale)\nOk([0, 0, 0, 0, 0, 0, 0, 0])\n4 0 704\n4 0 704\nkeep\n",
+    );
+}
+
+pub fn spare(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        inout suite,
+        in "region 4096 open mark alloc 60 1 alloc 100 1 rewind 0 alloc 60 1 alloc 200 1 len 3 stats log",
+        in "Ok(200)\n2 264 260 2 0 0\n3 1 264\n",
+    );
+    check(
+        inout suite,
+        in "region 256 open mark alloc 60 1 alloc 100 1 rewind 0 alloc 64 1 alloc 150 1 len 3 stats log",
+        in "Ok(150)\n2 214 214 2 0 0\n3 1 214\n",
+    );
+    check(
+        inout suite,
+        in "region 192 open mark alloc 60 1 alloc 100 1 rewind 0 alloc 64 1 snapshot alloc 193 1 same log refuse alloc 100 1 len 3",
+        in "CapacityExceeded { requested: 193, reserved: 64, limit: 192 }\ntrue\n2 0 192\nOk(100)\n",
+    );
+    check(
+        inout suite,
+        in "region 4096 open mark alloc 60 1 alloc 100 1 rewind 0 alloc 64 1 snapshot refuse alloc 200 1 same log alloc 100 1 len 3",
+        in "OutOfMemory { chunk_bytes: 200 }\ntrue\n2 0 192\nOk(100)\n",
+    );
+}

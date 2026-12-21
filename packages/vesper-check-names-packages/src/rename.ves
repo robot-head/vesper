@@ -81,6 +81,7 @@ use self::state::{
     hi,
     inc,
     intern_str,
+    kind_both,
     kind_has,
     kind_associated,
     kind_type,
@@ -339,10 +340,23 @@ fn resolve_at_definition(
     none()
 }
 
-// `Renamer::resolve`: a free name in namespace `ns`: an imported or own
-// item, else left for the checker (`none()`). A variant of an enum the
-// module does not see, or a root module item reached without an import,
-// is reported.
+// A declaration in another module cannot shadow a core item here. A
+// variant of a local or imported enum still wins over a core variant.
+fn core_fallback(in loader: St, name: u32, ns: u8) -> u32 {
+    if let Option::Some(binding) = loader.core_defaults.get(name) {
+        let local = match loader.variant_owner.get(name) {
+            Option::Some(owner) => ns == kind_value() && loader.targets.contains_key(owner),
+            Option::None => false,
+        };
+        if !local && kind_has(binding.kind, ns) {
+            return binding.lowered;
+        }
+    }
+    none()
+}
+
+// Resolve local and imported names before core defaults. Report a
+// reference to another module's item or variant without an import.
 fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     let scope = definition(in loader, start, end);
     if scope != none() {
@@ -355,6 +369,10 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
             }
         },
         Option::None => {},
+    }
+    let fallback = core_fallback(in loader, name, ns);
+    if fallback != none() {
+        return fallback;
     }
     // Variants are values: a type such as `String` is never one, even when
     // some package's enum has a variant of that spelling.
@@ -468,7 +486,25 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
     push_sym(in loader, target, inout r#out);
     r#out.push_str(in "::");
     let rest = sym_slice(inout loader, name, cut +% 2, len);
-    push_sym(in loader, rest, inout r#out);
+    // The core enum and its constructors share the same fresh prefix.
+    let member = match loader.core_defaults.get(head) {
+        Option::Some(owner) => {
+            if owner.lowered == target && owner.kind == kind_both() {
+                match loader.core_defaults.get(rest) {
+                    Option::Some(v) => if v.kind == kind_value() {
+                        v.lowered
+                    } else {
+                        rest
+                    },
+                    Option::None => rest,
+                }
+            } else {
+                rest
+            }
+        },
+        Option::None => rest,
+    };
+    push_sym(in loader, member, inout r#out);
     intern_str(inout loader, in r#out)
 }
 
@@ -856,10 +892,13 @@ fn constructor_pattern(inout loader: St, inout ast: Ast, node: PatNode) -> PatNo
     let mut result = node;
     let name = tr(inout loader, in ast, result.a);
     let local = constant_name(inout loader, name, result.start, result.end);
+    let variant = core_fallback(in loader, name, kind_value());
     let new_name = if local != none()
         && (const_flags(inout loader, local) & CONST_FLAG_FUNCTION) != 0
     {
         local
+    } else if local == none() && variant != none() {
+        variant
     } else {
         type_name(inout loader, name, result.start, result.end)
     };
@@ -1206,6 +1245,10 @@ fn fns(inout loader: St, inout ast: Ast, list: u32, outer: u32) {
 }
 
 pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
+    trait_ref_at(inout loader, inout ast, tref_id, ast_none());
+}
+
+fn trait_ref_at(inout loader: St, inout ast: Ast, tref_id: u32, conf_start: u32) {
     if tref_id == ast_none() {
         return;
     }
@@ -1230,8 +1273,18 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
         push_sym(in loader, name, inout qualified_name);
         intern_str(inout loader, in qualified_name)
     };
+    // A derive attribute's conformance begins at its trait token. It
+    // references the core item even when the user imports another trait
+    // under that name. A written impl still resolves at its use site.
+    let derived = if node.start == conf_start && node.package == ast_none() {
+        core_fallback(in loader, name, kind_trait())
+    } else {
+        none()
+    };
     let target = if synthetic {
         generator_trait(inout loader, name)
+    } else if derived != none() {
+        derived
     } else {
         scoped_name(inout loader, path, node.start, node.end, kind_trait())
     };
@@ -1432,7 +1485,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, conf.generics);
         rename_generic_defaults(inout loader, inout ast, conf.generics, conf.start, conf.end);
-        trait_ref(inout loader, inout ast, conf.trait_ref);
+        trait_ref_at(inout loader, inout ast, conf.trait_ref, conf.start);
         ty(inout loader, inout ast, conf.self_ty, conf.start, conf.end);
         for i in 0..list_len(in ast, conf.wheres) {
             let where_id = list_at(in ast, conf.wheres, i);

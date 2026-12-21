@@ -2,7 +2,7 @@
 //! `kernel/bpf/tnum.c`) reduced with unsigned and signed 64-bit intervals.
 //!
 //! Every transfer function here over-approximates the concrete BPF operation
-//! (`interp::alu_concrete`); `tests/scalar_soundness.rs` checks that on random
+//! (`interp::alu_concrete`). `tests/host/scalar_soundness.rs` samples random
 //! members of random abstract values. A `None` from [`Scalar::normalize`]
 //! means the constraints are contradictory, i.e. no concrete value exists.
 // `Tnum::add(a, b)` and friends mirror the kernel's `tnum_add` naming.

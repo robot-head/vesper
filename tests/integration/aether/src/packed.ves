@@ -1,0 +1,266 @@
+use @vesper-test/host::wire::{exact, word};
+use self::wire::{encoded, matches};
+
+const CODEC: Str = "exact_le_codec_and_phase_bit_truth_table";
+const CHAIN: Str = "multi_descriptor_capture_and_one_used_record_skip_entire_chain";
+const WRAP: Str = "non_power_of_two_wrap_and_chain_crossing_both_phase_values";
+const BACKPRESSURE: Str = "full_queue_backpressure_and_id_reuse_after_completion";
+const FAILURE: Str = "failures_return_completion_owner_and_leave_bytes_and_state_untouched";
+const ONCE: Str = "hostile_ring_mutation_after_capture_cannot_change_snapshot_or_completion";
+const MALFORMED: Str = "malformed_capture_is_transactional_including_partial_chain";
+const LIVE: Str = "duplicate_live_id_and_chain_overlapping_reserved_slots_fail_without_commit";
+const PHASE: Str = "zero_initialized_and_old_phase_bytes_never_reconsume";
+const PERMISSIONS: Str = "permission_allowlist_is_bounded_and_derived_from_validated_map";
+const LIMITS: Str = "chain_bytes_descriptors_and_work_limits_fail_atomically";
+const DROPPED: Str = "dropped_lease_stalls_instead_of_silently_recycling";
+const MODEL: Str = "byte_ring_reference_cursor_model_across_many_sizes_and_full_chains";
+const STATE: Str = "QueueState {";
+const DESCRIPTOR: Str = "PackedDescriptor {";
+const CHAIN_VIEW: Str = "[CapturedDescriptor {";
+const WRONG_LENGTH: Str = "RingLength";
+const EMPTY: Str = "EmptyBuffer";
+const OVERFLOW: Str = "Overflow";
+const DENIED: Str = "UnauthorizedRange";
+const UNSUPPORTED: Str = "UnsupportedFlags";
+const INCOMPLETE: Str = "IncompleteChain";
+const LIMIT: Str = "Limit";
+const INVALID_SIZE: Str = "InvalidQueueSize";
+const READ_ONLY: Str = "WritableReadonlyMemory";
+const FULL: Str = "Full";
+const STALE: Str = "NotAvailable";
+const USED_WRITE: u64 = 0x8082;
+const DESCRIPTOR_BYTES: u64 = 16;
+const PAIR_BYTES: u64 = DESCRIPTOR_BYTES *% 2;
+const TRIPLE_BYTES: u64 = DESCRIPTOR_BYTES *% 3;
+const FALSE_TRUE: u64 = 2;
+const SIZES: u64 = 9;
+const ROUNDS: u64 = 64;
+const BUDGET_CASES: u64 = 3;
+
+fn codec(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    // Decode the fields, then read the two encoded little-endian words.
+    for value in [
+        0x0102030405060708u64,
+        0x11121314u64,
+        0x2122u64,
+        USED_WRITE,
+        DESCRIPTOR_BYTES,
+        0x0102030405060708u64,
+        0x8082212211121314u64,
+    ] {
+        if word(in t, inout pos)? != value {
+            return Option::Some(false);
+        }
+    }
+    if !exact(in t, inout pos, in WRONG_LENGTH)? || !exact(in t, inout pos, in WRONG_LENGTH)? {
+        return Option::Some(false);
+    }
+    for wrap in 0..FALSE_TRUE {
+        for available in 0..FALSE_TRUE {
+            for used in 0..FALSE_TRUE {
+                let can_take = word(in t, inout pos)?;
+                let consumed = word(in t, inout pos)?;
+                if can_take > 1
+                    || consumed > 1
+                    || ((can_take == 1) != (available == wrap && used != wrap))
+                    || ((consumed == 1) != (available == wrap && used == wrap))
+                {
+                    return Option::Some(false);
+                }
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn chain(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    // Captured VM and buffer IDs, readable and writable lengths, descriptor
+    // count, completion cursor, skipped entries and the used descriptor.
+    for value in [7u64, 2u64, 20u64, 30u64, 2u64, 0u64, 1u64, 2u64, 0u64, 17u64, 2u64, USED_WRITE] {
+        if word(in t, inout pos)? != value {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        matches(in t, inout pos, in DESCRIPTOR)?
+            && word(in t, inout pos)? == 2
+            && word(in t, inout pos)? == 0
+    )
+}
+
+fn cursor(in t: Slice[u8], inout pos: u64, index: u64, phase: u64) -> Option[bool] {
+    Option::Some(word(in t, inout pos)? == index && word(in t, inout pos)? == phase)
+}
+
+fn wrapped(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for phase in [1u64, 0u64, 1u64] {
+        let next = 1u64 -% phase;
+        if !cursor(in t, inout pos, 2, phase)?
+            || !cursor(in t, inout pos, 0, next)?
+            || !cursor(in t, inout pos, 1, next)?
+            || word(in t, inout pos)? != 1
+            || !cursor(in t, inout pos, 1, next)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn unchanged(in t: Slice[u8], inout pos: u64, width: u64) -> Option[bool] {
+    Option::Some(matches(in t, inout pos, in STATE)? && encoded(in t, inout pos, width)?)
+}
+
+fn refused(in t: Slice[u8], inout pos: u64, in error: Str) -> Option[bool] {
+    Option::Some(exact(in t, inout pos, in error)? && unchanged(in t, inout pos, TRIPLE_BYTES)?)
+}
+
+fn malformed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(
+        refused(in t, inout pos, in UNSUPPORTED)?
+            && refused(in t, inout pos, in UNSUPPORTED)?
+            && refused(in t, inout pos, in EMPTY)?
+            && refused(in t, inout pos, in OVERFLOW)?
+            && refused(in t, inout pos, in DENIED)?
+            && refused(in t, inout pos, in DENIED)?
+            && refused(in t, inout pos, in DENIED)?
+            && refused(in t, inout pos, in "InvalidBufferId")?
+            && refused(in t, inout pos, in "ReadAfterWrite")?
+            && refused(in t, inout pos, in INCOMPLETE)?
+            && refused(in t, inout pos, in INCOMPLETE)?
+            && exact(in t, inout pos, in WRONG_LENGTH)?
+            && exact(in t, inout pos, in STALE)?
+    )
+}
+
+fn permissions(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout pos, in OVERFLOW)?
+            && exact(in t, inout pos, in EMPTY)?
+            && exact(in t, inout pos, in DENIED)?
+            && exact(in t, inout pos, in DENIED)?
+            && exact(in t, inout pos, in "OverlappingAuthorization")?
+            && exact(in t, inout pos, in LIMIT)?
+            && exact(in t, inout pos, in LIMIT)?
+            && exact(in t, inout pos, in INVALID_SIZE)?
+            && exact(in t, inout pos, in INVALID_SIZE)?
+            && exact(in t, inout pos, in READ_ONLY)?
+            && exact(in t, inout pos, in READ_ONLY)?
+            && word(in t, inout pos)? == 1
+    )
+}
+
+fn budget(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _limit in 0..BUDGET_CASES {
+        if !exact(in t, inout pos, in LIMIT)? || !matches(in t, inout pos, in STATE)? {
+            return Option::Some(false);
+        }
+    }
+    for _limit in 0..BUDGET_CASES {
+        if !exact(in t, inout pos, in LIMIT)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn model(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for size in 1..(SIZES +% 1) {
+        let mut index: u64 = 0;
+        let mut phase: u64 = 1;
+        for round in 0..ROUNDS {
+            let count = 1u64 +% round % size;
+            let start = index;
+            let initial = phase;
+            index = index +% count;
+            if index >= size {
+                index = index -% size;
+                phase = 1u64 -% phase;
+            }
+            if word(in t, inout pos)? != count
+                || !cursor(in t, inout pos, index, phase)?
+                || !cursor(in t, inout pos, start, initial)?
+                || word(in t, inout pos)? != 1
+                || word(in t, inout pos)? != count
+                || !cursor(in t, inout pos, index, phase)?
+                || word(in t, inout pos)? != 0
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn packed(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == CODEC {
+        return codec(in t, inout pos);
+    }
+    if name == CHAIN {
+        return chain(in t, inout pos);
+    }
+    if name == WRAP {
+        return wrapped(in t, inout pos);
+    }
+    if name == BACKPRESSURE {
+        return Option::Some(
+            exact(in t, inout pos, in FULL)?
+                && unchanged(in t, inout pos, PAIR_BYTES)?
+                && word(in t, inout pos)? == 0
+        );
+    }
+    if name == FAILURE {
+        return Option::Some(
+            exact(in t, inout pos, in "ForeignLease")?
+                && matches(in t, inout pos, in STATE)?
+                && unchanged(in t, inout pos, PAIR_BYTES)?
+                && exact(in t, inout pos, in "CompletionOrder")?
+                && exact(in t, inout pos, in WRONG_LENGTH)?
+                && exact(in t, inout pos, in "InvalidWrittenLength")?
+                && unchanged(in t, inout pos, PAIR_BYTES)?
+        );
+    }
+    if name == ONCE {
+        if !matches(in t, inout pos, in CHAIN_VIEW)? {
+            return Option::Some(false);
+        }
+        for value in [0u64, 8u64, 1u64, USED_WRITE, 0u64, 8u64, 1u64, USED_WRITE] {
+            if word(in t, inout pos)? != value {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == MALFORMED {
+        return malformed(in t, inout pos);
+    }
+    if name == LIVE {
+        return Option::Some(
+            exact(in t, inout pos, in "BufferIdInUse")?
+                && matches(in t, inout pos, in STATE)?
+                && exact(in t, inout pos, in FULL)?
+                && matches(in t, inout pos, in STATE)?
+        );
+    }
+    if name == PHASE {
+        return Option::Some(
+            exact(in t, inout pos, in STALE)?
+                && exact(in t, inout pos, in STALE)?
+                && cursor(in t, inout pos, 0, 1)?
+                && exact(in t, inout pos, in STALE)?
+        );
+    }
+    if name == PERMISSIONS {
+        return permissions(in t, inout pos);
+    }
+    if name == LIMITS {
+        return budget(in t, inout pos);
+    }
+    if name == DROPPED {
+        return Option::Some(word(in t, inout pos)? == 1 && exact(in t, inout pos, in FULL)?);
+    }
+    if name == MODEL {
+        return model(in t, inout pos);
+    }
+    Option::None
+}

@@ -1,0 +1,158 @@
+// Run the shrinker in a private project, then open its replay with the
+// public Chrono reader and compare both events to the JSON report.
+use @vesper-std/fs::{IoError, read, remove_file, write};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
+use @vesper-test/blackbox::Completion;
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/cli::{capture_program, scratch_parent};
+use @vesper/chrono-bundle::bundle::{default_limits, open_bundle};
+use @vesper/json-doc::json::{NONE, failed, field, item, parse, root, str_is};
+
+const PROPERTY: Str = "fail_prop.ves";
+const SOURCE: Str = "\n@test(cases = 64)\nfn prop_must_be_small(x: i64) -> bool {\n    x < 10\n}\n";
+const COMMAND: Str = "test\0fail_prop.ves\0--no-cache\0--json\0";
+const SCHEMA: Str = "vesper.property-replay/1";
+const ENTRY: Str = "prop_must_be_small";
+const PIN: Str = "@test_case(10)";
+const FAILURE: Str = "property 'prop_must_be_small' returned false; counterexample=(10)";
+const REPLAY_DIR: Str = "target/anvil/";
+const SUFFIX: Str = ".vchrono";
+const EVENT_COUNT: u64 = 2;
+const INPUT_EVENT: u64 = 0;
+const RESULT_EVENT: u64 = 1;
+const TEST_FAILURE: i64 = 1;
+
+fn join(in dir: Str, in name: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in dir);
+    value.push_str(in "/");
+    value.push_str(in name);
+    value
+}
+
+fn metadata() -> String {
+    let mut value = String::new();
+    value.push_str(in SCHEMA);
+    value.push_str(in "\n");
+    digest_hex(blake3(in SOURCE.as_bytes()), inout value);
+    value.push_str(in "\n");
+    value.push_str(in ENTRY);
+    value
+}
+
+fn matches(in dir: Str, in relative: Str) -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let mut file = join(in dir, in relative);
+    let bytes = read(in file.as_str());
+    file.push_str(in ".key");
+    let saved = read(in file.as_str());
+    let expected = metadata();
+    let digest = blake3(in expected.as_bytes());
+    let mut line = String::new();
+    digest_hex(digest, inout line);
+    line.push_str(in "\n");
+    if !line.as_bytes().eq(in saved.as_slice()) {
+        return false;
+    }
+    let mut key = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout key);
+    let bundle = match open_bundle(in bytes.as_slice(), in key.as_slice(), default_limits()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut name = String::new();
+    name.push_str(in REPLAY_DIR);
+    digest_hex(blake3(in bytes.as_slice()), inout name);
+    name.push_str(in SUFFIX);
+    if !name.as_bytes().eq(in relative.as_bytes())
+        || !bundle.metadata.as_slice().eq(in expected.as_bytes())
+        || bundle.records.len() != EVENT_COUNT
+        || bundle.evicted_records != 0
+    {
+        return false;
+    }
+    let recorded = match bundle.records.try_get(INPUT_EVENT) {
+        Option::Some(event) => !event.digest && event.payload.as_slice().eq(in PIN.as_bytes()),
+        Option::None => false,
+    };
+    recorded && match bundle.records.try_get(RESULT_EVENT) {
+        Option::Some(event) => !event.digest && event.payload.as_slice().eq(in FAILURE.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn exercise(in compiler: Str, in repo: Str, in dir: Str, blocked: bool) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = match capture_program(
+        in compiler,
+        in dir,
+        in repo,
+        in COMMAND.as_bytes(),
+        in "".as_bytes(),
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    match output.completion {
+        Completion::Exited(status) => if !status.exited || status.code != TEST_FAILURE {
+            return false;
+        },
+        _ => return false,
+    };
+    let doc = parse(in output.stdout_bytes.as_slice());
+    let file = item(in doc, field(in doc, root(in doc), in "files"), 0);
+    let case = item(in doc, field(in doc, file, in "tests"), 0);
+    if failed(in doc)
+        || !str_is(in doc, field(in doc, case, in "test_case_pin"), in PIN.as_bytes())
+        || !str_is(in doc, field(in doc, case, in "message"), in FAILURE.as_bytes())
+    {
+        return false;
+    }
+    let node = field(in doc, case, in "vchrono_capsule");
+    if blocked {
+        return node == NONE;
+    }
+    let folder = join(in dir, in REPLAY_DIR);
+    let files = list_dir(in folder.as_str());
+    for i in 0..entry_count(in files) {
+        let name = match entry_path(in files, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        let mut relative = String::new();
+        relative.push_str(in REPLAY_DIR);
+        relative.push_str(in name.as_str());
+        if str_is(in doc, node, in relative.as_bytes()) {
+            return matches(in dir, in relative.as_str());
+        }
+    }
+    false
+}
+
+fn suite(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in dir, in PROPERTY);
+    write(in source.as_str(), in SOURCE.as_bytes());
+    let target = join(in dir, in "target");
+    write(in target.as_str(), in "blocked".as_bytes());
+    if !exercise(in compiler, in repo, in dir, true) {
+        return false;
+    }
+    remove_file(in target.as_str());
+    exercise(in compiler, in repo, in dir, false) && exercise(in compiler, in repo, in dir, false)
+}
+
+pub fn check(in compiler: Str, in repo: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in scratch_parent().as_str()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let passed = handle Fail[IoError] in {
+        suite(in compiler, in repo, in path(in scratch).as_str())
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && passed
+}

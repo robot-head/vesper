@@ -68,19 +68,19 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // cc.rs: NewReno halves to a single segment floor.
     (
         "cc",
-        "    cc.ssthresh = max32(cc.cwnd / 2, wrapping_mul(cc.mss, 2));\n    cc.cwnd = cc.ssthresh;",
+        "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss *% 2);\n    cc.cwnd = cc.ssthresh;",
         "    cc.ssthresh = max32(cc.cwnd / 2, cc.mss);\n    cc.cwnd = cc.ssthresh;",
     ),
     // wire.rs: the IPv4 pseudo-header sums protocol 0 instead of 6.
     (
         "wire",
-        "words16_32(dst)), IPPROTO_TCP),",
-        "words16_32(dst)), 0),",
+        "words16_32(dst)) +% IPPROTO_TCP) +% tcp_len",
+        "words16_32(dst)) +% 0) +% tcp_len",
     ),
     // conn.rs: the duplicate-ACK threshold drops from 3 to 2.
     (
         "conn",
-        "fn dup_thresh() -> u32 {\n    3\n}",
-        "fn dup_thresh() -> u32 {\n    2\n}",
+        "fn dup_thresh() -> u32 { 3 }",
+        "fn dup_thresh() -> u32 { 2 }",
     ),
 ];

@@ -1,0 +1,208 @@
+// Model ownership by monotonically assigned serials and live keys by
+// direct addressing. The model has no hash, tombstone or probe algorithm.
+use @vesper-std/bytes::{push_u16_le, push_u64_le, read_u64_le};
+use @vesper-test/observations::{observe, report};
+use self::keys::next;
+use self::suite::{ALLOCATOR, Suite};
+
+const REQUEST: Str = "flat-model events 64";
+const SEED: u64 = 0x61d875acc9e2034f;
+const INITIAL: u64 = 300;
+const INITIAL_STEP: u64 = 3;
+const STEPS: u64 = 2400;
+const LIMIT: u64 = 360;
+const AUDIT_EVERY: u64 = 37;
+const HASH_MINIMUM: u64 = 2000;
+const HIGH_BITS: u64 = 32;
+const ROLLS: u64 = 5;
+const REMOVE_ROLL: u64 = 2;
+const EDIT_ROLL: u64 = 3;
+const INSERT: u64 = 1;
+const REMOVE: u64 = 2;
+const EDIT: u64 = 3;
+const LOOKUP: u64 = 4;
+const SNAPSHOT: u64 = 5;
+const OFFSET: u64 = 17;
+const MASK: u64 = 23;
+const EXTRA: u64 = 64;
+const PER_GROUP: u64 = 14;
+const SERIALS: u64 = 2;
+const KEY: u8 = 107;
+const VALUE: u8 = 118;
+
+copy struct Entry {
+    live: bool,
+    key: u64,
+    data: u64,
+}
+
+struct Model {
+    rows: ChunkSeq[Entry],
+    live: u64,
+    groups: u64,
+    serial: u64,
+}
+
+pub fn small(inout bytes: ChunkSeq[u8], n: u64) {
+    push_u16_le(inout bytes, wrapping_u16(n));
+}
+
+pub fn dropped(inout bytes: ChunkSeq[u8], count: u64) {
+    small(inout bytes, count);
+    for i in 0..count {
+        bytes.push(if i % SERIALS == 0 { KEY } else { VALUE });
+        small(inout bytes, i);
+    }
+}
+
+pub fn record(inout bytes: ChunkSeq[u8], id: u64, seed: u64, key: u64, value: u64) {
+    small(inout bytes, id);
+    small(inout bytes, seed);
+    small(inout bytes, key);
+    small(inout bytes, key +% 1);
+    push_u64_le(inout bytes, value);
+}
+
+fn command(inout packet: ChunkSeq[u8], op: u64, id: u64, data: u64) {
+    push_u64_le(inout packet, op);
+    push_u64_le(inout packet, id);
+    push_u64_le(inout packet, id); // hash seed
+    push_u64_le(inout packet, data);
+}
+
+fn snapshot(in model: Model, inout packet: ChunkSeq[u8], inout expected: ChunkSeq[u8]) {
+    command(inout packet, SNAPSHOT, 0, 0);
+    small(inout expected, model.live);
+    expected.push(if model.live == 0 { 1 } else { 0 });
+    small(inout expected, model.groups);
+    small(inout expected, model.groups *% PER_GROUP);
+    let mut id: u64 = 0;
+    for row in model.rows {
+        if row.live {
+            record(inout expected, id, id, row.key, row.data);
+        }
+        id = id +% 1;
+    }
+}
+
+fn grow(inout groups: u64, required: u64) {
+    while groups *% PER_GROUP < required {
+        groups = groups +% groups;
+    }
+}
+
+fn event(
+    inout model: Model,
+    inout packet: ChunkSeq[u8],
+    inout expected: ChunkSeq[u8],
+    op: u64,
+    id: u64,
+    data: u64,
+) -> bool {
+    let row = match model.rows.try_get(id) {
+        Option::Some(e) => e,
+        Option::None => return false,
+    };
+    command(inout packet, op, id, data);
+    expected.push(if row.live { 1 } else { 0 });
+    if row.live && (op == INSERT || op == REMOVE) {
+        record(inout expected, id, id, row.key, row.data);
+    }
+    if op == INSERT {
+        let key = model.serial;
+        model.serial = key +% SERIALS;
+        if !row.live {
+            model.live = model.live +% 1;
+        }
+        grow(inout model.groups, model.live);
+        let inserted = Entry { live: true, key, data };
+        return model.rows.try_set(id, inserted);
+    }
+    if op == LOOKUP {
+        if row.live {
+            small(inout expected, row.key +% 1);
+            push_u64_le(inout expected, row.data);
+        }
+        grow(inout model.groups, model.live +% data);
+        return true;
+    }
+    if !row.live {
+        return true;
+    }
+    if op == REMOVE {
+        model.live = model.live -% 1;
+    }
+    let changed = Entry { live: op == EDIT, key: row.key, data: row.data ^ data };
+    model.rows.try_set(id, changed)
+}
+
+fn trace(inout packet: ChunkSeq[u8], inout expected: ChunkSeq[u8]) -> u64 {
+    let mut model = Model { rows: ChunkSeq::new[Entry](), live: 0, groups: 1, serial: 0 };
+    for _ in 0..LIMIT {
+        model.rows.push(Entry { live: false, key: 0, data: 0 });
+    }
+    for i in 0..INITIAL {
+        if !event(inout model, inout packet, inout expected, INSERT, i, i *% INITIAL_STEP) {
+            return 0;
+        }
+    }
+    snapshot(in model, inout packet, inout expected);
+    let mut state = SEED;
+    for step in 0..STEPS {
+        state = next(state);
+        let id = state % LIMIT;
+        let roll = (state >> HIGH_BITS) % ROLLS;
+        let op = if roll < REMOVE_ROLL {
+            INSERT
+        } else if roll == REMOVE_ROLL {
+            REMOVE
+        } else if roll == EDIT_ROLL {
+            EDIT
+        } else {
+            LOOKUP
+        };
+        let data = if op == INSERT {
+            step -% OFFSET
+        } else if op == LOOKUP {
+            state % EXTRA
+        } else if op == EDIT {
+            MASK
+        } else {
+            0
+        };
+        if !event(inout model, inout packet, inout expected, op, id, data) {
+            return 0;
+        }
+        if step % AUDIT_EVERY == 0 {
+            snapshot(in model, inout packet, inout expected);
+        }
+    }
+    snapshot(in model, inout packet, inout expected);
+    model.serial
+}
+
+fn matches() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut packet = ChunkSeq::new[u8]();
+    let mut expected = ChunkSeq::new[u8]();
+    let serials = trace(inout packet, inout expected);
+    if serials == 0 {
+        return false;
+    }
+    let actual = match observe(in ALLOCATOR, in REQUEST, in packet.as_slice()) {
+        Option::Some(reply) => reply,
+        Option::None => return false,
+    };
+    let hashes = read_u64_le(in actual.as_slice(), expected.len()).unwrap_or(0);
+    if hashes <= HASH_MINIMUM {
+        return false;
+    }
+    push_u64_le(inout expected, hashes);
+    dropped(inout expected, serials);
+    actual.as_slice().eq(in expected.as_slice())
+}
+
+pub fn flat_events(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !report(in REQUEST, matches()) {
+        suite.failed = suite.failed +% 1;
+    }
+}

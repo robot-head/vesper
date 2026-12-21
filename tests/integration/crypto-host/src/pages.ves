@@ -1,0 +1,126 @@
+// The allocator reports the requested and page-rounded lengths separately.
+use @vesper-test/host::trace::{Reader, flag, frame, number, text};
+
+const OK: u64 = 0;
+const LENGTH: u64 = 1;
+const SAMPLE_LEN: u64 = 48;
+const OFFSET: u64 = 10;
+const WINDOW: u64 = 4;
+const FAIL_SIZE: u64 = 8;
+const ZERO_SIZE: u32 = 3;
+const MAP_FAILURE: u32 = 1;
+const APPLIED: u64 = 0;
+const FAILED: u64 = 1;
+const UNAVAILABLE: u64 = 2;
+
+fn filled(inout reader: Reader, in data: Slice[u8], n: u64, byte: u8) -> bool {
+    let area = frame(inout reader, in data);
+    if !reader.valid || area.hi -% area.lo != n {
+        return false;
+    }
+    for b in data[area.lo..area.hi] {
+        if b != byte {
+            return false;
+        }
+    }
+    true
+}
+
+fn sample(inout reader: Reader, in data: Slice[u8], offset: u64, n: u64) -> bool {
+    let area = frame(inout reader, in data);
+    if !reader.valid || area.hi -% area.lo != n {
+        return false;
+    }
+    let mut at = offset;
+    for b in data[area.lo..area.hi] {
+        at = at +% 1;
+        if b != wrapping_u8(at) {
+            return false;
+        }
+    }
+    true
+}
+
+fn info(inout reader: Reader, in data: Slice[u8]) -> bool {
+    number(inout reader, in data) == SAMPLE_LEN
+        && flag(inout reader, in data, true)
+        && number(inout reader, in data) >= SAMPLE_LEN
+}
+
+fn round_trip(inout reader: Reader, in data: Slice[u8]) -> bool {
+    let before = number(inout reader, in data);
+    flag(inout reader, in data, false)
+        && number(inout reader, in data) == before +% 1
+        && info(inout reader, in data)
+        && flag(inout reader, in data, true)
+        && number(inout reader, in data) == OK
+        && flag(inout reader, in data, false)
+        && number(inout reader, in data) == OK
+        && sample(inout reader, in data, 0, SAMPLE_LEN)
+        && number(inout reader, in data) == OK
+        && sample(inout reader, in data, OFFSET, WINDOW)
+        && number(inout reader, in data) == OK
+        && flag(inout reader, in data, true)
+        && number(inout reader, in data) == before
+}
+
+fn refused(inout reader: Reader, in data: Slice[u8]) -> bool {
+    flag(inout reader, in data, false)
+        && number(inout reader, in data) == LENGTH
+        && number(inout reader, in data) == LENGTH
+        && flag(inout reader, in data, true)
+        && number(inout reader, in data) == LENGTH
+        && filled(inout reader, in data, SAMPLE_LEN +% 1, 0xaa)
+        && number(inout reader, in data) > SAMPLE_LEN
+        && number(inout reader, in data) == LENGTH
+}
+
+fn failure(inout reader: Reader, in data: Slice[u8], code: u32) -> bool {
+    if !flag(inout reader, in data, true) {
+        return false;
+    }
+    let area = frame(inout reader, in data);
+    reader.valid
+        && area.hi -% area.lo == FAIL_SIZE
+        && data.try_read_u32_le(area.lo) == Option::Some(code)
+}
+
+fn failures(inout reader: Reader, in data: Slice[u8]) -> bool {
+    let before = number(inout reader, in data);
+    failure(inout reader, in data, ZERO_SIZE)
+        && failure(inout reader, in data, MAP_FAILURE)
+        && flag(inout reader, in data, true)
+        && filled(inout reader, in data, FAIL_SIZE -% 1, 0x55)
+        && number(inout reader, in data) == before
+}
+
+fn api(inout reader: Reader, in data: Slice[u8]) -> bool {
+    if !info(inout reader, in data)
+        || !filled(inout reader, in data, SAMPLE_LEN, 0x5a)
+        || !flag(inout reader, in data, false)
+        || !flag(inout reader, in data, true)
+        || !text(inout reader, in data, in "Some(ZeroSize)")
+    {
+        return false;
+    }
+    // Lock support and limits depend on the host. Both interfaces must agree.
+    let status = frame(inout reader, in data);
+    let code = number(inout reader, in data);
+    let name = data[status.lo..status.hi];
+    (name.eq(in "Applied".as_bytes()) && code == APPLIED)
+        || (name.eq(in "Failed".as_bytes()) && code == FAILED)
+        || (name.eq(in "Unavailable".as_bytes()) && code == UNAVAILABLE)
+}
+
+pub fn pages(in name: Str, inout reader: Reader, in data: Slice[u8]) -> bool {
+    if name == "pages_round_trip_and_count_handles" {
+        return round_trip(inout reader, in data);
+    }
+    if name == "out_of_range_copies_are_refused_untouched" {
+        return refused(inout reader, in data);
+    }
+    if name == "failures_are_reported_in_the_record" {
+        return failures(inout reader, in data);
+    }
+    name == "rust_api_matches_the_abi_view" && api(inout reader, in data)
+}

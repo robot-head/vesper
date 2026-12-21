@@ -1,0 +1,102 @@
+// Exercise aligned, unaligned and cross-handle reads on the selected disk.
+// The host reports its actual mode and returns bytes without reducing them.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fmt::append_radix;
+use @vesper-test/observations::{observe_pair, report};
+use self::ops::{DECIMAL, QUARRY};
+
+pub const DIRECT: Str = "direct";
+const DISK: Str = "VESPER_DIRECT_IO_DIR";
+const PREFER: Str = "direct-prefer";
+const REQUIRE: Str = "direct-require";
+const RECOVER: Str = "direct-recover";
+const ALIGNMENT: u64 = 4096;
+const BLOCKS: u64 = 2;
+const PATTERN_PERIOD: u64 = 251;
+const HEADER: Str = "head";
+const HEADER_AT: u64 = 10;
+const ODD_START: u64 = 3;
+const ODD_END: u64 = 10;
+const ROWS: u64 = 300;
+const CHECKS: Str = "false Err(ShortRead) ";
+const ACTIVE: Str = "active";
+const UNAVAILABLE: Str = "unavailable ";
+const OFF_ACTIVE: Str = "off active";
+const OFF_ERROR: Str = "off error ";
+const DIRECT_ERROR: Str = "O_DIRECT";
+
+fn prefer(in disk: Str) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input = ChunkSeq::new[u8]();
+    for i in 0..(ALIGNMENT *% BLOCKS) {
+        input.push(wrapping_u8(i % PATTERN_PERIOD));
+    }
+    let mut expected = ChunkSeq::new[u8]();
+    expected.extend(in input.as_slice());
+    expected.extend(in input.as_slice()[(ODD_START)..ODD_END]);
+    for i in 0..ALIGNMENT {
+        if i == HEADER_AT {
+            expected.extend(in HEADER.as_bytes());
+        }
+        if i < HEADER_AT || i >= HEADER_AT +% HEADER.as_bytes().len() {
+            expected.push(0);
+        }
+    }
+    expected.extend(in CHECKS.as_bytes());
+    input.extend(in HEADER.as_bytes());
+    let result = match observe_pair(in QUARRY, in PREFER, in disk, in input.as_slice()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let data = result.as_slice();
+    let size = expected.len();
+    if data.len() <= size || !data[0..size].eq(in expected.as_slice()) {
+        return false;
+    }
+    let status = data[size..data.len()];
+    let prefix = UNAVAILABLE.as_bytes();
+    status.eq(in ACTIVE.as_bytes())
+        || (status.len() > prefix.len() && status[0..prefix.len()].eq(in prefix))
+}
+
+fn require(in disk: Str) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let result = match observe_pair(in QUARRY, in REQUIRE, in disk, in "".as_bytes()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let data = result.as_slice();
+    let error = OFF_ERROR.as_bytes();
+    data.eq(in OFF_ACTIVE.as_bytes())
+        || (data.len() > error.len()
+            && data[0..error.len()].eq(in error)
+            && find(in data, in DIRECT_ERROR.as_bytes()).is_some())
+}
+
+fn recover(in disk: Str) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut data = String::new();
+    data.push_str(in "CREATE TABLE t (k I64 NOT NULL, v TEXT)\n");
+    for row in 0..ROWS {
+        append_radix(inout data, row, DECIMAL, 1);
+        data.push_str(in " v");
+        append_radix(inout data, row, DECIMAL, 1);
+        data.push_str(in "\n");
+    }
+    let mut count = String::new();
+    append_radix(inout count, ROWS, DECIMAL, 1);
+    count.push_str(in "\n");
+    match observe_pair(in QUARRY, in RECOVER, in disk, in data.as_bytes()) {
+        Option::Some(actual) => count.as_bytes().eq(in actual.as_slice()),
+        Option::None => false,
+    }
+}
+
+pub fn direct() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let directory = match var(in DISK) {
+        Option::Some(path) => path,
+        Option::None => String::new(),
+    };
+    let disk = directory.as_str();
+    report(in PREFER, prefer(in disk))
+        && report(in REQUIRE, require(in disk))
+        && report(in RECOVER, recover(in disk))
+}

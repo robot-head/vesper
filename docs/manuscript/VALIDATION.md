@@ -2,6 +2,10 @@
 
 **Owner review required.** The [review table](REVIEW-STATUS.md) lists the open obligations for the [Typst manuscript](content.typ). The PDF passes the layout and evidence matrix checks. The standalone WAL checks cover a transaction with a single slot. The linked allocator checks cover the exported leaf. Neither establishes general compiler refinement.
 
+## Published specification
+
+The [PDF](../../website/vesper-specification.pdf) contains 339 pages, 360 bookmarks and 763 link annotations. The layout check preserves all 165 code blocks. The [source manifest](source-manifest.json) records the file size and SHA-256 digest `474681ca810a400822efbc34cd8c1378b3aa8fda2bc824a599169d1047089110`.
+
 ## Reproducing the checks
 
 Run from the repository root. Uppercase arguments denote paths to the named tools or artifacts. Use a single source tree for the compiler, generated modules and publication. Keep the original and optimized outputs for comparison.

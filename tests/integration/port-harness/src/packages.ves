@@ -1,0 +1,90 @@
+use @vesper-std/bytes::views::find;
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper/json-doc::json::{Doc, STRING, field, item, items, kind, put_str_of, root, str_is};
+
+const PATHS: Str = "closure_follows_path_dependencies_and_skips_missing_ones";
+const COPY: Str = "edits_apply_to_a_copy_with_the_same_layout";
+const FILE: Str = "a_single_file_is_edited_in_a_copy";
+const APP: Str = "ports/app";
+const MATH: Str = "libs/math";
+const PACKAGE_COUNT: u64 = 2;
+const ORIGINAL: Str = "pub fn f() -> i64 { 1 }\n";
+const UNEDITED_MATH: Str = "pub fn h() -> i64 { 2 }\n";
+const ONCE: Str = "exactly once";
+
+fn paths(in doc: Doc, in key: Str) -> bool {
+    let dirs = field(in doc, root(in doc), in key);
+    items(in doc, dirs) == PACKAGE_COUNT
+        && str_is(in doc, item(in doc, dirs, 0), in APP.as_bytes())
+        && str_is(in doc, item(in doc, dirs, 1), in MATH.as_bytes())
+}
+
+fn error_node(in doc: Doc, in key: Str) -> u64 {
+    field(in doc, field(in doc, root(in doc), in key), in "Err")
+}
+
+fn rejected(in doc: Doc, in key: Str) -> bool eff [Alloc] {
+    let node = error_node(in doc, in key);
+    if kind(in doc, node) != STRING {
+        return false;
+    }
+    let mut value = ChunkSeq::new[u8]();
+    put_str_of(inout value, in doc, node);
+    match find(in value.as_slice(), in ONCE.as_bytes()) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn exact(in doc: Doc, in key: Str, in expected: Str) -> bool {
+    str_is(in doc, field(in doc, root(in doc), in key), in expected.as_bytes())
+}
+
+pub fn packages(in name: Str, in doc: Doc) -> bool eff [Alloc] {
+    if name == PATHS {
+        let files = field(in doc, root(in doc), in "file");
+        return paths(in doc, in "closure")
+            && paths(in doc, in "inputs")
+            && items(in doc, files) == 1
+            && str_is(in doc, item(in doc, files, 0), in "ports/app/src/lib.ves".as_bytes())
+            && kind(in doc, error_node(in doc, in "missing")) == STRING;
+    }
+    if name == FILE {
+        return exact(in doc, in "copy", in "scratch/lib.ves")
+            && exact(in doc, in "entry", in "pub fn f() -> i64 { 5 }\n")
+            && exact(in doc, in "original", in ORIGINAL);
+    }
+    name == COPY
+        && exact(in doc, in "unchanged", in APP)
+        && exact(in doc, in "copy", in "scratch/ports/app")
+        && exact(in doc, in "entry", in "pub fn f() -> i64 { 3 }\n")
+        && exact(in doc, in "nested", in "pub fn g() -> i64 { 2 }\n")
+        && exact(in doc, in "sibling", in UNEDITED_MATH)
+        && exact(in doc, in "original", in ORIGINAL)
+        && exact(in doc, in "local", in "pub fn g() -> i64 { 4 }\n")
+        && exact(in doc, in "untouched", in UNEDITED_MATH)
+        && exact(in doc, in "dependency", in "pub fn k() -> i64 { 2 }\n")
+        && rejected(in doc, in "duplicate")
+        && rejected(in doc, in "missing")
+}
+
+// These exports reach the dependency root and its scale module and the
+// second module of the root package. The perimeter edit changes only ROOT.
+const DEPENDENCY: Str = "dependency_modules_are_linked";
+const ROOT: Str = "root_package_modules_are_linked";
+const FAILURE: Str = "failures_cross_the_package_boundary";
+
+pub fn built(in name: Str, in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let expected = if name == DEPENDENCY {
+        "Ok(40)\nOk(-2)\n"
+    } else if name == ROOT {
+        "Ok(14)\n"
+    } else if name == FAILURE {
+        "Err(ArithOverflow)\n"
+    } else {
+        return Option::None;
+    };
+    Option::Some(
+        match_output(in trace, in expected.as_bytes(), in "", false) == GoldenVerdict::Matches
+    )
+}

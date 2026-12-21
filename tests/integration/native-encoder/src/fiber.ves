@@ -1,0 +1,132 @@
+// Live park/resume outcomes, stack-image identity and CFI for each
+// target the prototype can emit without executing foreign instructions.
+use @vesper-std/env::{os, os_linux, os_macos, os_windows};
+use @vesper-std/fmt::append_radix;
+use @vesper-std/fs::{arch, arch_aarch64, arch_x86_64};
+use @vesper-test/observations::{exact, report};
+
+const OBSERVER: Str = "encoder";
+const WORD_MAX: u64 = 18446744073709551615;
+const INBOX_CAPACITY: u64 = 16;
+const READ_LEN: u64 = 8;
+const CLOCK_BASE: u64 = 1000;
+const DECIMAL: u64 = 10;
+const MIN_DIGITS: u64 = 1;
+const PARK: Str = "park 2 true vesper_proto_cancel_repark\n";
+
+fn sample(in request: Str, in expected: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    exact(in OBSERVER, in request, in "".as_bytes(), in expected)
+}
+
+fn pulse(argument: u64, count: u64) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in "fiber pulse ");
+    append_radix(inout request, argument, DECIMAL, MIN_DIGITS);
+    request.push_str(in " ");
+    append_radix(inout request, count, DECIMAL, MIN_DIGITS);
+    let delivered = if count < INBOX_CAPACITY {
+        count
+    } else {
+        INBOX_CAPACITY
+    };
+    let mut sum: u64 = 0;
+    for i in 0..delivered {
+        sum = sum +% (i +% 1);
+    }
+    let scalar = argument *% 3 +% 1;
+    let aggregate = argument +% (100 + 0x5a5a - 7 + 5);
+    let result = scalar +% aggregate +% sum +% CLOCK_BASE +% 1 +% 6000;
+    let mut expected = String::new();
+    expected.push_str(in "first true 2\nread true 3 8 16\nexited 0 ");
+    append_radix(inout expected, result, DECIMAL, MIN_DIGITS);
+    expected.push_str(in " 111 2 2\n");
+    sample(in request.as_str(), in expected.as_str())
+}
+
+fn cleanup(in signals: Str, again: bool, in exit: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut expected = String::new();
+    expected.push_str(in PARK);
+    if again {
+        expected.push_str(in PARK);
+    }
+    expected.push_str(in exit);
+    sample(in signals, in expected.as_str())
+}
+
+fn host_supported() -> bool {
+    let arm = arch() == arch_aarch64();
+    let x86 = arch() == arch_x86_64();
+    (os() == os_linux() && (arm || x86))
+        || (os() == os_macos() && arm)
+        || (os() == os_windows() && x86)
+}
+
+pub fn fiber_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !host_supported() {
+        return true;
+    }
+    // Each prototype header contains the Win64 version, prologue length,
+    // code size, relocation tail and kind:offset for every call. The next
+    // four rows give CFI lengths, tails, alternate encoding equality for
+    // Windows/Darwin, then SP:CFA-offset:RA and any Arm saved registers.
+    let mut ok = report(
+        in "all direct call sites",
+        sample(in "fiber cross", in include_str("src/fiber.frames")),
+    );
+    ok = report(
+        in "fixed stack image and code ownership",
+        sample(
+            in "fiber fixed 9 11",
+            in "placement InvalidInput\nplacement AlreadyExists\nroundtrip true 2 FrameLimit\noutside stack\nparked true\nexited 0 22 false\n",
+        ),
+    )
+        && ok;
+    ok = report(
+        in "pulse read",
+        pulse(42, 0) && pulse(13, READ_LEN) && pulse(WORD_MAX, 3) && pulse(0, WORD_MAX),
+    )
+        && ok;
+    // The three booleans for each frame compare its SP with the saved
+    // data slot, the CFA with SP, and the CFA with the stack top.
+    ok = report(
+        in "suspended chain",
+        sample(
+            in "fiber deep 11 42 571 731",
+            in "request true 2 13 13\nvesper_proto_deep_leaf true true true\nvesper_proto_deep_mid true true true\nvesper_proto_deep_entry true true true\nlinked true no-cfi true\nlive true\nlive true\nexited 0 1357\n",
+        ),
+    )
+        && ok;
+    let failed = "exited 1 0\n";
+    ok = report(
+        in "deep failure and cancellation",
+        sample(in "fiber interrupt 77 error=21", in failed)
+            && sample(in "fiber interrupt 77 cancel", in failed),
+    )
+        && ok;
+    ok = report(
+        in "nested evidence",
+        sample(
+            in "fiber nested 19 31 44",
+            in "first true true 4 19 19\nsecond true\nexited 0 31044 31 44 2 2\n",
+        ),
+    )
+        && ok;
+    ok = report(
+        in "stale base control",
+        sample(in "fiber stale 73 false", in "exited 73 49\n")
+            && sample(in "fiber stale 73 true", in "exited 73 dead5eeddead5eed\n"),
+    )
+        && ok;
+    // status, result, exit note in hex, parks and data relocations.
+    report(
+        in "cleanup cancellation repark",
+        cleanup(in "fiber cleanup value=87", false, in "exited 0 11 0 1 1\n")
+            && cleanup(in "fiber cleanup error=53", false, in "exited 1 53 35 1 1\n")
+            && cleanup(in "fiber cleanup cancel value=87", true, in "exited 2 1001 ca9ce1 2 2\n")
+            && cleanup(in "fiber cleanup cancel cancel", true, in "exited 2 1 ca9ce2 2 2\n")
+            && cleanup(in "fiber cleanup cancel error=53", true, in "exited 1 53 35 2 2\n"),
+    )
+        && ok
+}

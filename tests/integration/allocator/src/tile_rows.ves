@@ -1,0 +1,234 @@
+// Drive typed region tiles from a scalar model, comparing the entire
+// initialized prefix after every pop, edit, reserve and ordinary push.
+use @vesper-std/bytes::push_u64_le;
+use @vesper-test/observations::{observe, report};
+use self::records::tile_count;
+use self::suite::{ALLOCATOR, Suite};
+
+const PUSH: u64 = 1;
+const POP: u64 = 2;
+const MUTATE: u64 = 3;
+const REPLACE: u64 = 4;
+const RESERVE: u64 = 5;
+const INVALID_VIEWS: u64 = 5;
+const OWNER_TYPE: Str = "RegionTiled2";
+const ROW_BASE: u64 = 1000;
+const ROW_SCALE: u64 = 7;
+const MULTIPLE: u64 = 2;
+const PARTIAL: u64 = 3;
+const FIRST_STEP: u64 = 3;
+const SECOND_BASE: u64 = 100000;
+const TAIL: u64 = 5;
+const SHRINK: u64 = 7;
+const REFILL: u64 = 99;
+const ADD: u64 = 31;
+const SUB: u64 = 17;
+const ROTATE: u64 = 11;
+const MAX: u64 = 0xffffffffffffffff;
+
+copy struct Row {
+    a: u64,
+    b: u64,
+}
+
+struct Run {
+    rows: ChunkSeq[Row],
+    packet: ChunkSeq[u8],
+    answer: ChunkSeq[u8],
+}
+
+fn command(inout packet: ChunkSeq[u8], op: u64, x: u64, y: u64, z: u64) {
+    push_u64_le(inout packet, op);
+    push_u64_le(inout packet, x);
+    push_u64_le(inout packet, y);
+    push_u64_le(inout packet, z);
+}
+
+fn pair(inout answer: ChunkSeq[u8], row: Row) {
+    push_u64_le(inout answer, row.a);
+    push_u64_le(inout answer, row.b);
+}
+
+fn snapshot(inout answer: ChunkSeq[u8], in rows: Slice[Row], width: u64) {
+    let length = rows.len();
+    if width == 0 {
+        return;
+    }
+    push_u64_le(inout answer, length);
+    push_u64_le(inout answer, tile_count(length, width));
+    answer.push(if length == 0 { 1 } else { 0 });
+    for _ in 0..INVALID_VIEWS {
+        answer.push(0);
+    }
+    let mut at: u64 = 0;
+    for row in rows {
+        if tile_start(at, width) {
+            let left = length -% at;
+            let n = if left < width { left } else { width };
+            push_u64_le(inout answer, n);
+            push_u64_le(inout answer, n);
+        }
+        pair(inout answer, row);
+        answer.push(1); // point lookup agrees with both column views
+        at = at +% 1;
+    }
+}
+
+fn start(width: u64, capacity: u64) -> Run {
+    let mut run = Run {
+        rows: ChunkSeq::new[Row](),
+        packet: ChunkSeq::new[u8](),
+        answer: ChunkSeq::new[u8](),
+    };
+    run.answer
+        .push(1); // same region
+    run.answer.extend(in OWNER_TYPE.as_bytes());
+    push_u64_le(inout run.answer, capacity);
+    snapshot(inout run.answer, in run.rows.as_slice(), width);
+    run
+}
+
+fn add(inout run: Run, width: u64, a: u64, b: u64) {
+    command(inout run.packet, PUSH, a, b, 1);
+    run.rows.push(Row { a, b });
+    snapshot(inout run.answer, in run.rows.as_slice(), width);
+}
+
+fn pop(inout run: Run, width: u64) {
+    command(inout run.packet, POP, 0, 0, 0);
+    match run.rows.pop() {
+        Option::Some(row) => {
+            run.answer.push(1);
+            pair(inout run.answer, row);
+        },
+        Option::None => run.answer.push(0),
+    }
+    snapshot(inout run.answer, in run.rows.as_slice(), width);
+}
+
+fn replace(inout run: Run, width: u64, index: u64, a: u64, b: u64) {
+    command(inout run.packet, REPLACE, index, a, b);
+    let count = run.rows.len();
+    push_u64_le(inout run.answer, count);
+    push_u64_le(inout run.answer, count);
+    let changed = Row { a, b };
+    if !run.rows.try_set(index, changed) {
+        return;
+    }
+    snapshot(inout run.answer, in run.rows.as_slice(), width);
+}
+
+fn compare(inout suite: Suite, in request: Str, in run: Run)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let ok = match observe(in ALLOCATOR, in request, in run.packet.as_slice()) {
+        Option::Some(actual) => actual.as_slice().eq(in run.answer.as_slice()),
+        Option::None => false,
+    };
+    if !report(in request, ok) {
+        suite.failed = suite.failed +% 1;
+    }
+}
+
+fn mixed(inout suite: Suite, in request: Str, width: u64)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut run = start(width, 0);
+    pop(inout run, width);
+    let count = width *% MULTIPLE +% PARTIAL;
+    for i in 0..count {
+        add(inout run, width, i +% ROW_BASE, i *% ROW_SCALE);
+    }
+    for _ in 0..count {
+        pop(inout run, width);
+    }
+    pop(inout run, width);
+    add(inout run, width, 91, 27);
+    compare(inout suite, in request, in run);
+}
+
+fn tile_start(i: u64, width: u64) -> bool {
+    if width == 0 {
+        return false;
+    }
+    i % width == 0
+}
+
+fn equal(inout suite: Suite, in request: Str, width: u64)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if width == 0 {
+        suite.failed = suite.failed +% 1;
+        return;
+    }
+    let mut run = start(width, 0);
+    let initial = width *% MULTIPLE +% TAIL;
+    for i in 0..initial {
+        command(inout run.packet, PUSH, i *% FIRST_STEP, SECOND_BASE +% i *% ROW_SCALE, 0);
+    }
+    command(inout run.packet, MUTATE, ADD, SUB, 0);
+    for i in 0..initial {
+        if tile_start(i, width) {
+            run.answer
+                .push(1); // no overlapping mutable byte ranges
+        }
+        run.answer
+            .push(1); // writing the first column preserved the second
+        run.answer
+            .push(1); // writing the second column preserved the first
+        let a = i *% FIRST_STEP +% i +% ADD;
+        let rotated = rotate_left(a, ROTATE);
+        let b = ((SECOND_BASE +% i *% ROW_SCALE) ^ rotated) -% SUB;
+        run.rows.push(Row { a, b });
+    }
+    snapshot(inout run.answer, in run.rows.as_slice(), width);
+    for _ in 0..(width +% SHRINK) {
+        pop(inout run, width);
+    }
+    for i in 0..(width *% MULTIPLE +% 1) {
+        add(inout run, width, MAX -% i, i +% REFILL);
+    }
+    let remaining = run.rows.len();
+    for _ in 0..remaining {
+        pop(inout run, width);
+    }
+    pop(inout run, width);
+    compare(inout suite, in request, in run);
+}
+
+pub fn tile_rows(inout suite: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    mixed(inout suite, in "tile-rows 8 32768 0 mixed", 8);
+    mixed(inout suite, in "tile-rows 16 32768 0 mixed", 16);
+    mixed(inout suite, in "tile-rows 32 32768 0 mixed", 32);
+    mixed(inout suite, in "tile-rows 64 32768 0 mixed", 64);
+    equal(inout suite, in "tile-rows 8 4194304 0 equal", 8);
+    equal(inout suite, in "tile-rows 16 4194304 0 equal", 16);
+    equal(inout suite, in "tile-rows 32 4194304 0 equal", 32);
+    equal(inout suite, in "tile-rows 64 4194304 0 equal", 64);
+    let mut small = start(8, 0);
+    add(inout small, 8, 19, 29);
+    replace(inout small, 8, 0, 41, 43);
+    compare(inout suite, in "tile-rows 8 32768 0 copy64", in small);
+    let mut copy_rows = start(16, 48);
+    for i in 0..35 {
+        add(inout copy_rows, 16, i, i +% 100);
+    }
+    for _ in 0..20 {
+        pop(inout copy_rows, 16);
+    }
+    replace(inout copy_rows, 16, 14, 999, 777);
+    add(inout copy_rows, 16, 33, 44);
+    compare(inout suite, in "tile-rows 16 4194304 48 copy32", in copy_rows);
+    let mut partial = start(16, 32);
+    for i in 0..17 {
+        add(inout partial, 16, i, i);
+    }
+    command(inout partial.packet, RESERVE, 15, 32, 0);
+    partial.answer
+        .push(1); // remaining tail lanes suffice without allocation
+    partial.answer.push(1);
+    snapshot(inout partial.answer, in partial.rows.as_slice(), 16);
+    command(inout partial.packet, RESERVE, 16, 33, 0);
+    partial.answer
+        .push(0); // crossing a tile grows capacity
+    partial.answer.push(1);
+    snapshot(inout partial.answer, in partial.rows.as_slice(), 16);
+    compare(inout suite, in "tile-rows 16 8192 17 mixed", in partial);
+}

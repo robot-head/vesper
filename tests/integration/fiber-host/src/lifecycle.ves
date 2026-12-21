@@ -1,0 +1,461 @@
+// Every run supplies fresh fiber identities. Compare owners, interrupted
+// drains and exit records within that run before accepting the transcript.
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::reader::{consume, line, natural};
+
+const CANCEL: Str = "cancellation_before_start_after_yield_and_during_io_is_distinct";
+const REAPER: Str = "cancellation_reaps_even_an_empty_batch_only_after_actual_exit";
+const BUDGET: Str = "drain_budget_returns_reparked_owners_that_later_complete";
+const RETRY: Str = "a_failed_driver_cancel_is_retried_then_never_repeated";
+const CLEANUP: Str = "retry_after_failed_cancel_cannot_target_a_new_cleanup_read";
+const LATE: Str = "clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel";
+const FAILURES: Str = "typed_and_untyped_failures_each_record_one_exit_before_routing";
+const RECOVERY: Str = "submission_and_completion_errors_keep_every_owner";
+const IO_YIELD: Str = "io_cannot_resume_a_yield_even_during_cancellation";
+const YIELD_READ: Str = "yield_cannot_complete_a_read_even_during_cancellation";
+const BARRIER: Str = "dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier";
+const RETAINED: Str = "faulted_tasks_are_retained_and_recoverable";
+const LOST_TASK: Str = "a_driver_that_drops_requests_is_reported_as_lost";
+const UNSCOPED: Str = "unscoped_tasks_keep_the_v1_in_flight_cancellation_contract";
+const KERNEL: Str = "kernel_cancellation_during_io_on_every_host_driver";
+
+const COMPLETE: u64 = 0;
+const FAILED: u64 = 1;
+const CANCELLED: u64 = 2;
+const OP_READ: u64 = 3;
+const CANCEL_NOTE: u64 = 0xca9ce1;
+const CLEANUP_DONE: u64 = 1000;
+const CANCELLED_READ: u64 = 11;
+const EAGAIN: u64 = 11;
+const RESULT: u64 = 42;
+const PAIR: u64 = 2;
+const PHASES: u64 = 3;
+const BEFORE: Str = "Some(BeforeStart)\n";
+const AFTER: Str = "Some(AfterYield)\n";
+const DURING: Str = "Some(DuringIo)\n";
+const NO_CANCEL: Str = "None\n";
+const EXHAUSTED: Str = "BudgetExhausted\n";
+const HELD: Str = "Retained\n";
+const LOST: Str = "Lost\n";
+const DRIVER: Str = "Driver\n";
+const STALLED: Str = "Stalled\n";
+const RESERVED: Str = "AlreadyExists\n";
+const FAILURE: Str = "Failed\n";
+const FINISHED: Str = "Complete\n";
+const RETAINED_REASON: Str = "owner retained";
+const IO_REASON: Str = "I/O delivered to a yield";
+const STARTED: Str = "started twice";
+const SUBMIT_FAILURE: Str = "failed with code 11";
+const YES: Str = "true\n";
+const NO: Str = "false\n";
+
+fn number(in trace: Slice[u8], inout at: u64, value: u64) -> bool {
+    natural(in trace, inout at) == Option::Some(value)
+}
+
+fn owner(in trace: Slice[u8], inout at: u64, id: u64) -> bool {
+    number(in trace, inout at, 1) && number(in trace, inout at, id)
+}
+
+fn message(in trace: Slice[u8], inout at: u64, in text: Str) -> bool eff [Alloc] {
+    match line(in trace, inout at) {
+        Option::Some(value) => find(in value.as_bytes(), in text.as_bytes()).is_some(),
+        Option::None => false,
+    }
+}
+
+fn step_failed(in trace: Slice[u8], inout at: u64, in reason: Str) -> bool eff [Alloc] {
+    consume(in trace, inout at, in FAILURE) && message(in trace, inout at, in reason)
+}
+
+fn cancellation(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let io = natural(in trace, inout at)?;
+    // One pending request, one acknowledgement. The request, code and
+    // stack still belong to the live fiber until the driver releases it.
+    if !number(in trace, inout at, 1)
+        || !number(in trace, inout at, 1)
+        || !consume(in trace, inout at, in EXHAUSTED)
+        || !owner(in trace, inout at, io)
+        || !number(in trace, inout at, 1)
+        || !number(in trace, inout at, 0)
+        || !consume(in trace, inout at, in YES)
+        || !owner(in trace, inout at, io)
+        || !consume(in trace, inout at, in RESERVED)
+    {
+        return Option::Some(false);
+    }
+    let released = natural(in trace, inout at)?;
+    let failures = natural(in trace, inout at)?;
+    if released != 1
+        || failures != 0
+        || !number(in trace, inout at, CANCELLED)
+        || !number(in trace, inout at, 0)
+        || !consume(in trace, inout at, in BEFORE)
+        || !consume(in trace, inout at, in AFTER)
+        || !number(in trace, inout at, CANCELLED)
+        || !number(in trace, inout at, 1)
+        || !number(in trace, inout at, 1)
+        || !consume(in trace, inout at, in DURING)
+        || !number(in trace, inout at, CANCELLED)
+        || !number(in trace, inout at, CANCELLED_READ)
+        || !number(in trace, inout at, PAIR)
+    {
+        return Option::Some(false);
+    }
+    let records = natural(in trace, inout at)?;
+    let completed = natural(in trace, inout at)?;
+    let clock_calls = natural(in trace, inout at)?;
+    Option::Some(
+        records == PHASES
+            && completed == PHASES
+            && clock_calls == PAIR
+            && consume(in trace, inout at, in NO)
+    )
+}
+
+fn reaper(in trace: Slice[u8], inout at: u64, yielded: bool) -> Option[bool] {
+    let id = natural(in trace, inout at)?;
+    if !consume(in trace, inout at, in NO) {
+        return Option::Some(false);
+    }
+    if yielded {
+        if !owner(in trace, inout at, id) {
+            return Option::Some(false);
+        }
+        let records = natural(in trace, inout at)?;
+        let pending = natural(in trace, inout at)?;
+        let reaped = natural(in trace, inout at)?;
+        if records != 0 || pending != 0 || reaped != 0 {
+            return Option::Some(false);
+        }
+    }
+    if !owner(in trace, inout at, id) || !number(in trace, inout at, CANCELLED) {
+        return Option::Some(false);
+    }
+    let phase = if yielded { AFTER } else { BEFORE };
+    if !consume(in trace, inout at, in phase) {
+        return Option::Some(false);
+    }
+    let outcome = natural(in trace, inout at)?;
+    let reaped = natural(in trace, inout at)?;
+    let first = natural(in trace, inout at)?;
+    let cancels = natural(in trace, inout at)?;
+    let expected = if yielded { 1 +% CLEANUP_DONE } else { 0 };
+    Option::Some(outcome == expected && reaped == 1 && first == 0 && cancels == 1)
+}
+
+fn budget(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    if !number(in trace, inout at, PAIR) {
+        return Option::Some(false);
+    }
+    let first = natural(in trace, inout at)?;
+    let second = natural(in trace, inout at)?;
+    if !consume(in trace, inout at, in EXHAUSTED)
+        || !number(in trace, inout at, PAIR)
+        || !number(in trace, inout at, first)
+        || !number(in trace, inout at, second)
+        || !number(in trace, inout at, 0)
+        || !consume(in trace, inout at, in YES)
+    {
+        return Option::Some(false);
+    }
+    let cancels = natural(in trace, inout at)?;
+    let exits = natural(in trace, inout at)?;
+    if cancels != 1 || exits != PAIR {
+        return Option::Some(false);
+    }
+    for _ in 0..exits {
+        if !number(in trace, inout at, CANCELLED)
+            || !number(in trace, inout at, 1 +% CLEANUP_DONE)
+            || !consume(in trace, inout at, in AFTER)
+        {
+            return Option::Some(false);
+        }
+    }
+    if !number(in trace, inout at, exits) {
+        return Option::Some(false);
+    }
+    for _ in 0..exits {
+        if !number(in trace, inout at, CANCEL_NOTE) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(consume(in trace, inout at, in NO))
+}
+
+fn retry(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let id = natural(in trace, inout at)?;
+    if !number(in trace, inout at, 1)
+        || !consume(in trace, inout at, in DRIVER)
+        || !owner(in trace, inout at, id)
+    {
+        return Option::Some(false);
+    }
+    let cancels = natural(in trace, inout at)?;
+    let acks = natural(in trace, inout at)?;
+    Option::Some(cancels == PAIR && acks == 1 && consume(in trace, inout at, in DURING))
+}
+
+fn cleanup(in trace: Slice[u8], inout at: u64, failures: u64) -> Option[bool] {
+    let id = natural(in trace, inout at)?;
+    for _ in 1..failures {
+        if !owner(in trace, inout at, id) || !number(in trace, inout at, 0) {
+            return Option::Some(false);
+        }
+    }
+    let pending = natural(in trace, inout at)?;
+    let calls = natural(in trace, inout at)?;
+    let acks = natural(in trace, inout at)?;
+    let releases = natural(in trace, inout at)?;
+    Option::Some(
+        pending == 1
+            && calls == failures +% 1
+            && acks == 0
+            && releases == 1
+            && consume(in trace, inout at, in AFTER)
+            && number(in trace, inout at, CANCELLED)
+            && number(in trace, inout at, 1)
+    )
+}
+
+fn late(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let id = natural(in trace, inout at)?;
+    let records = natural(in trace, inout at)?;
+    let completed = natural(in trace, inout at)?;
+    let status = natural(in trace, inout at)?;
+    let failures = natural(in trace, inout at)?;
+    Option::Some(
+        records == 1
+            && completed == 1
+            && status == CANCELLED
+            && failures == 0
+            && number(in trace, inout at, id)
+            && consume(in trace, inout at, in BEFORE)
+            && number(in trace, inout at, 0)
+    )
+}
+
+fn routing(in trace: Slice[u8], inout at: u64, typed: bool) -> Option[bool] {
+    let id = natural(in trace, inout at)?;
+    if !owner(in trace, inout at, id)
+        || !number(in trace, inout at, FAILED)
+        || !consume(in trace, inout at, in NO_CANCEL)
+    {
+        return Option::Some(false);
+    }
+    let failures = natural(in trace, inout at)?;
+    let completed = natural(in trace, inout at)?;
+    if !typed {
+        return Option::Some(failures == 1 && completed == 0);
+    }
+    let recorded = natural(in trace, inout at)?;
+    Option::Some(
+        failures == 0
+            && completed == 1
+            && number(in trace, inout at, FAILED)
+            && number(in trace, inout at, recorded)
+    )
+}
+
+fn recovery(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let submitted = natural(in trace, inout at)?;
+    if !number(in trace, inout at, submitted)
+        || !number(in trace, inout at, FAILED)
+        || !number(in trace, inout at, EAGAIN)
+        || !message(in trace, inout at, in SUBMIT_FAILURE)
+    {
+        return Option::Some(false);
+    }
+    let polled = natural(in trace, inout at)?;
+    if !number(in trace, inout at, 1)
+        || !consume(in trace, inout at, in DRIVER)
+        || !owner(in trace, inout at, polled)
+        || !number(in trace, inout at, COMPLETE)
+    {
+        return Option::Some(false);
+    }
+    let result = natural(in trace, inout at)?;
+    let reference = natural(in trace, inout at)?;
+    let shutdown = natural(in trace, inout at)?;
+    Option::Some(
+        result == reference
+            && owner(in trace, inout at, shutdown)
+            && consume(in trace, inout at, in DURING)
+    )
+}
+
+fn ticket(in trace: Slice[u8], inout at: u64) -> bool {
+    consume(in trace, inout at, in YES) && consume(in trace, inout at, in NO)
+}
+
+fn callback(in trace: Slice[u8], inout at: u64) -> bool {
+    number(in trace, inout at, 1)
+        && number(in trace, inout at, RESULT)
+        && number(in trace, inout at, RESULT)
+}
+
+fn retained_read(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let id = natural(in trace, inout at)?;
+    let token = line(in trace, inout at)?;
+    if !step_failed(in trace, inout at, in RETAINED_REASON)
+        || !number(in trace, inout at, 0)
+        || !consume(in trace, inout at, in RESERVED)
+        || !owner(in trace, inout at, id)
+        || !consume(in trace, inout at, in NO_CANCEL)
+    {
+        return Option::Some(false);
+    }
+    let retained = line(in trace, inout at)?;
+    if token.as_str() != retained.as_str()
+        || !consume(in trace, inout at, in STALLED)
+        || !owner(in trace, inout at, id)
+        || !consume(in trace, inout at, in FINISHED)
+    {
+        return Option::Some(false);
+    }
+    let pending = natural(in trace, inout at)?;
+    let waiting = natural(in trace, inout at)?;
+    Option::Some(
+        pending == 1
+            && waiting == 1
+            && ticket(in trace, inout at)
+            && callback(in trace, inout at)
+            && number(in trace, inout at, 1)
+            && consume(in trace, inout at, in DURING)
+    )
+}
+
+fn barrier(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let id = natural(in trace, inout at)?;
+    if !step_failed(in trace, inout at, in RETAINED_REASON)
+        || !number(in trace, inout at, id)
+        || !consume(in trace, inout at, in NO)
+    {
+        return Option::Some(false);
+    }
+    let live = natural(in trace, inout at)?;
+    let pending = natural(in trace, inout at)?;
+    Option::Some(
+        live == 0
+            && pending == 1
+            && ticket(in trace, inout at)
+            && number(in trace, inout at, 0)
+            && callback(in trace, inout at)
+            && consume(in trace, inout at, in LOST)
+            && owner(in trace, inout at, id)
+    )
+}
+
+fn retained(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let id = natural(in trace, inout at)?;
+    Option::Some(
+        consume(in trace, inout at, in HELD)
+            && owner(in trace, inout at, id)
+            && step_failed(in trace, inout at, in RETAINED_REASON)
+            && number(in trace, inout at, 1)
+            && message(in trace, inout at, in STARTED)
+            && number(in trace, inout at, OP_READ)
+            && number(in trace, inout at, CANCELLED)
+            && number(in trace, inout at, CANCELLED_READ)
+            && consume(in trace, inout at, in YES)
+    )
+}
+
+fn unscoped(in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let code = line(in trace, inout at)?;
+    let mut expected = String::new();
+    expected.push_str(in "code ");
+    expected.push_str(in code.as_str());
+    Option::Some(!code.as_bytes().is_empty() && message(in trace, inout at, in expected.as_str()))
+}
+
+fn kernel(in trace: Slice[u8], inout at: u64) -> Option[bool] {
+    let count = natural(in trace, inout at)?;
+    let mut validated: u64 = 0;
+    for _ in 0..count {
+        if consume(in trace, inout at, in NO) {
+            continue;
+        }
+        if !consume(in trace, inout at, in YES) {
+            return Option::Some(false);
+        }
+        let id = natural(in trace, inout at)?;
+        if !number(in trace, inout at, 1)
+            || !consume(in trace, inout at, in RESERVED)
+            || !number(in trace, inout at, id)
+            || !consume(in trace, inout at, in DURING)
+            || !number(in trace, inout at, CANCELLED)
+            || !number(in trace, inout at, 0)
+            || !number(in trace, inout at, 1)
+            || !consume(in trace, inout at, in YES)
+        {
+            return Option::Some(false);
+        }
+        validated = validated +% 1;
+    }
+    Option::Some(validated > 0)
+}
+
+fn inspect(in name: Str, in trace: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if name == CANCEL {
+        return cancellation(in trace, inout at);
+    }
+    if name == REAPER {
+        return Option::Some(
+            reaper(in trace, inout at, false)? && reaper(in trace, inout at, true)?
+        );
+    }
+    if name == BUDGET {
+        return budget(in trace, inout at);
+    }
+    if name == RETRY {
+        return retry(in trace, inout at);
+    }
+    if name == CLEANUP {
+        return Option::Some(cleanup(in trace, inout at, 1)? && cleanup(in trace, inout at, PAIR)?);
+    }
+    if name == LATE {
+        return late(in trace, inout at);
+    }
+    if name == FAILURES {
+        return Option::Some(
+            routing(in trace, inout at, false)? && routing(in trace, inout at, true)?
+        );
+    }
+    if name == RECOVERY {
+        return recovery(in trace, inout at);
+    }
+    if name == IO_YIELD {
+        return Option::Some(
+            step_failed(in trace, inout at, in IO_REASON)
+                && step_failed(in trace, inout at, in IO_REASON)
+        );
+    }
+    if name == YIELD_READ {
+        return Option::Some(
+            retained_read(in trace, inout at)? && retained_read(in trace, inout at)?
+        );
+    }
+    if name == BARRIER {
+        return Option::Some(barrier(in trace, inout at)? && barrier(in trace, inout at)?);
+    }
+    if name == RETAINED {
+        return retained(in trace, inout at);
+    }
+    if name == LOST_TASK {
+        let id = natural(in trace, inout at)?;
+        return Option::Some(consume(in trace, inout at, in LOST) && owner(in trace, inout at, id));
+    }
+    if name == UNSCOPED {
+        return unscoped(in trace, inout at);
+    }
+    if name == KERNEL {
+        return kernel(in trace, inout at);
+    }
+    Option::None
+}
+
+pub fn lifecycle(in name: Str, in trace: Slice[u8]) -> bool eff [Alloc] {
+    let mut at: u64 = 0;
+    inspect(in name, in trace, inout at) == Option::Some(true) && at == trace.len()
+}

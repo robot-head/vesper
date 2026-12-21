@@ -1,5 +1,4 @@
-//! Pinning through the `core_affinity` crate: the seed copy and the
-//! differential reference.
+//! Pinning through the `core_affinity` crate: the differential reference.
 
 pub(crate) fn pin_current_thread(i: usize) -> Option<usize> {
     let cores = core_affinity::get_core_ids()?;

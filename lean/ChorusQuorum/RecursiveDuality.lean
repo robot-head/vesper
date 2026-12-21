@@ -43,10 +43,10 @@ What is proved, about this model only:
   (`absent_loop_projects_to_stop`); and an unmergeable send/receive
   conflict (`send_receive_conflict_is_undefined`).
 
-These are theorems about the Lean model, not about the Rust code. The
-Rust side is checked by `crates/vesper-chorus/tests/lean.rs`, which
-projects the same choreographies with the Rust projection and checks the
-receive merge and `are_dual`. Differences that remain: binders are
+The theorems cover the Lean model. The adapter in
+`crates/vesper-chorus/tests/host/lean.rs` projects the same choreographies
+in Rust. `tests/integration/chorus-host/src/proof.ves` checks the receive
+merge and `are_dual`. The model's binders are
 compared by name (Rust also merges loops up to renaming), payload types
 are not modelled, and branch order in a merged list is first-seen order
 (Rust sorts labels).

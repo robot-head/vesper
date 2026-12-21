@@ -6,7 +6,7 @@
 //!
 //! As for the rest of the pilot, the API has a Rust build
 //! (`src/kit/reference.rs`) and a Vesper build (the generated
-//! `port/kit.rs`, under `vesper-port`), and `tests/kit.rs` runs unchanged
+//! `port/kit.rs`, under `vesper-port`), and `tests/host/kit.rs` runs unchanged
 //! against both.
 
 /// A plan step that [`patterns::broadcast`] applies to its transport.

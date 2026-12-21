@@ -10,7 +10,7 @@
 //! each correctly rounded to nearest-even, with no fused multiply-add and no
 //! reassociation. Comparisons and selects reproduce the scalar branches
 //! (including what they do with NaN), so every backend returns the same bits
-//! as [`SimdBackend::Portable`] for every input. `tests/batches.rs` checks
+//! as [`SimdBackend::Portable`] for every input. `tests/host/batches.rs` checks
 //! this on random and adversarial lanes for each backend the host supports,
 //! and `k7` checks the vector kernels against the `std::arch` kernels they
 //! replace.

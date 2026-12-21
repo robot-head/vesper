@@ -2,7 +2,7 @@
 //! mistaken load through that scalar payload, so link and run every mode.
 use super::{
     Backend, EMIT_OBJECT, OPTIMIZER_FLAGS, OUTPUT_FLAG, TRIPLE, checked, compare_emitted_main,
-    compilers, fixtures, run,
+    compilers, fixtures, observation, run,
 };
 use std::{path::Path, process::Command};
 
@@ -32,7 +32,7 @@ pub(super) fn compare_objects(candidate: &Path, reference: &Path) -> usize {
             .unwrap_or_else(|error| panic!("{PACKAGE} {flags:?}: {error}"));
         compared += 1;
     }
-    assert!(compared > 0);
+    observation::summary(compared, OPTIMIZER_FLAGS.len(), &[]);
     build_unoptimized(candidate, reference);
     compared + 1
 }
@@ -51,7 +51,6 @@ fn build_unoptimized(candidate: &Path, reference: &Path) {
     let package = fixtures().join(PACKAGE);
     // The Some branch contributes 20 without evaluating the fallback. The
     // None branch contributes 22 and must increment the counter exactly once.
-    const EXPECTED: i32 = 42;
     for (compiler, name) in [(reference, "rust"), (candidate, "sh7")] {
         let exe = scratch.path().join(name);
         checked(
@@ -63,7 +62,6 @@ fn build_unoptimized(candidate: &Path, reference: &Path) {
         )
         .unwrap();
         let answer = run(&mut Command::new(exe)).unwrap();
-        assert_eq!(answer.status.code(), Some(EXPECTED), "{name}: {answer:?}");
-        assert!(answer.stdout.is_empty() && answer.stderr.is_empty());
+        observation::build(observation::OPTION, &answer, &[], None).unwrap();
     }
 }

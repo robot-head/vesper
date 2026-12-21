@@ -2,8 +2,7 @@
 //! driver and whose write end other threads write one byte to, so a worker
 //! blocked in its driver wakes through the same completion path as I/O.
 //!
-//! The selected version is `std::io::pipe` and `File::write` (also the
-//! in-crate differential reference and what the compiler's seed copy runs),
+//! The selected version is `std::io::pipe` and `File::write` (the differential reference),
 //! or, on Linux with the Vesper port linked, `pipe2` and `write` called from
 //! Vesper (`vesper/src-linux/lib.ves`, exported by `vesper/epoll`).
 #[cfg_attr(all(vesper_port, target_os = "linux"), allow(dead_code))]

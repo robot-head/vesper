@@ -1,0 +1,143 @@
+use @vesper-test/host::trace::{Reader, flag, number};
+use self::binary::{bits, floats, value};
+
+const DOT: Str = "simd_dot_equals_the_lane_emulation_and_scalar_is_sequential";
+const MATMUL: Str = "every_format_simd_matvec_and_matmul_follow_their_references";
+const ATTENTION: Str = "simd_paged_attention_is_close_to_scalar_and_causal_limits_are_exact";
+const MAX_DOT_LENGTH: u64 = 300;
+const SPLIT_AT: u64 = 16;
+const KERNELS: u64 = 2;
+const INPUT_FORMATS: u64 = 2;
+const CACHE_FORMATS: u64 = 2;
+const MODES: u64 = 2;
+const FORMATS: u64 = 9;
+const ROWS: u64 = 9;
+const BATCH: u64 = 5;
+const ATTENTION_OUTPUT: u64 = 192;
+const BF16_MASK: u32 = 0xffff0000;
+const SCALE: f32 = 0.37;
+const DOT_RELATIVE: f64 = 0.00001;
+const DOT_ABSOLUTE: f64 = 0.000000000000000000000000000001;
+const ATTENTION_TOLERANCE: f32 = 0.00001;
+
+fn pair(inout r: Reader, in data: Slice[u8], count: u64) -> bool {
+    let a = floats(inout r, in data, count);
+    let b = floats(inout r, in data, count);
+    r.valid && data[a.lo..a.hi].eq(in data[b.lo..b.hi])
+}
+
+fn dot(inout r: Reader, in data: Slice[u8], len: u64) -> bool {
+    let a = floats(inout r, in data, len);
+    let b = floats(inout r, in data, len);
+    let vector = number(inout r, in data);
+    let reference = number(inout r, in data);
+    let scalar = number(inout r, in data);
+    let mut sequential: f32 = 0.0;
+    let mut exact: f64 = 0.0;
+    let mut magnitude: f64 = 0.0;
+    for i in 0..len {
+        let x = value(in data, a, i);
+        let y = value(in data, b, i);
+        let term = x * y;
+        sequential = sequential + term;
+        exact = exact + widen_f64(x) * widen_f64(y);
+        magnitude = magnitude + widen_f64(abs(term));
+    }
+    let actual = widen_f64(from_bits_f32(wrapping_u32(vector)));
+    if scalar != widen_u64(to_bits_f32(sequential))
+        || vector != reference
+        || !(abs(actual - exact) <= DOT_RELATIVE * magnitude + DOT_ABSOLUTE)
+    {
+        return false;
+    }
+    if len >= SPLIT_AT && number(inout r, in data) != vector {
+        return false;
+    }
+    for _ in 0..KERNELS {
+        for _ in 0..INPUT_FORMATS {
+            let from_bytes = number(inout r, in data);
+            if from_bytes != number(inout r, in data) {
+                return false;
+            }
+        }
+    }
+    for low_precision in [false, true] {
+        let direct = floats(inout r, in data, len);
+        let encoded = floats(inout r, in data, len);
+        for i in 0..len {
+            let raw = bits(in data, b, i);
+            let weight = from_bits_f32(if low_precision { raw & BF16_MASK } else { raw });
+            let expected = to_bits_f32(value(in data, a, i) + SCALE * weight);
+            if bits(in data, direct, i) != expected || bits(in data, encoded, i) != expected {
+                return false;
+            }
+        }
+    }
+    r.valid
+}
+
+fn products(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..KERNELS {
+        for _ in 0..BATCH {
+            let vector = floats(inout r, in data, ROWS);
+            let batch = floats(inout r, in data, ROWS);
+            for row in 0..ROWS {
+                let expected = number(inout r, in data);
+                if widen_u64(bits(in data, vector, row)) != expected
+                    || widen_u64(bits(in data, batch, row)) != expected
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    flag(inout r, in data, true) && flag(inout r, in data, true)
+}
+
+fn attention(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..KERNELS {
+        if !pair(inout r, in data, ATTENTION_OUTPUT) || !pair(inout r, in data, ATTENTION_OUTPUT) {
+            return false;
+        }
+    }
+    let scalar = floats(inout r, in data, ATTENTION_OUTPUT);
+    let simd = floats(inout r, in data, ATTENTION_OUTPUT);
+    for i in 0..ATTENTION_OUTPUT {
+        let a = value(in data, scalar, i);
+        let b = value(in data, simd, i);
+        if !(abs(a - b) <= ATTENTION_TOLERANCE * (1.0 + abs(a))) {
+            return false;
+        }
+    }
+    flag(inout r, in data, true) && flag(inout r, in data, true)
+}
+
+pub fn simd(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == DOT {
+        for n in 0..(MAX_DOT_LENGTH +% 1) {
+            if !dot(inout r, in data, n) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == MATMUL {
+        for _ in 0..FORMATS {
+            if !products(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == ATTENTION {
+        for _ in 0..CACHE_FORMATS {
+            for _ in 0..MODES {
+                if !attention(inout r, in data) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}

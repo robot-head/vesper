@@ -1,0 +1,624 @@
+// A divergent executable must report the named failing probes and the
+// independent passing controls. A broken launch does not demonstrate drift.
+use @vesper-std/bytes::views::{find, split_once};
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, canonicalize, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
+
+const SUITE: Str = "VESPER_DIVERGENCE_SUITE";
+const FIXTURES: Str = "VESPER_H3_DIVERGENT_CWD";
+const SCRATCH: Str = "TEST_TMPDIR";
+const SERIAL: Str = "--test-threads=1";
+const TIMEOUT_MS: u64 = 600000;
+const CAPTURE_BYTES: u64 = 4194304;
+const TEST_FAILURE: i64 = 101;
+const FAILURE: u64 = 1;
+const END_OF_RESULTS: Str = "\nfailures:\n";
+const NEWLINE: Str = "\n";
+
+fn resolve(in key: Str) -> Option[String] eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let bound = var(in key)?;
+    handle Fail[IoError] in {
+        let absolute = canonicalize(in bound.as_str());
+        String::from_utf8(in absolute.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn launch(in scratch: ScratchDir, in key: Str, in runner: Str, fixtures: bool) -> Option[Captured]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = resolve(in key)?;
+    let dir = if fixtures {
+        resolve(in FIXTURES)?
+    } else {
+        path(in scratch)
+    };
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in binary.as_str(), in dir.as_str(), limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return Option::None,
+    };
+    if !runner.is_empty() {
+        let consumer = match resolve(in runner) {
+            Option::Some(value) => value,
+            Option::None => {
+                discard(sink spec);
+                return Option::None;
+            }
+        };
+        if set_env(inout spec, in runner, in consumer.as_str()) != Result::Ok(()) {
+            discard(sink spec);
+            return Option::None;
+        }
+    }
+    if add_arg(inout spec, in SERIAL) != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Only scan complete libtest result lines before the failure diagnostics.
+fn detected(in data: Slice[u8], in expected: Str) -> bool {
+    let end = find(in data, in END_OF_RESULTS.as_bytes()).unwrap_or(data.len());
+    let lines = expected.as_bytes();
+    let mut pos: u64 = 0;
+    while pos < lines.len() {
+        let (size, step) = match split_once(in lines[pos..lines.len()], in NEWLINE.as_bytes()) {
+            Option::Some(pair) => pair,
+            Option::None => return false,
+        };
+        let next = pos +% step;
+        let offset = match find(in data[0..end], in lines[pos..next]) {
+            Option::Some(index) => index,
+            Option::None => return false,
+        };
+        if size == 0 || offset == 0 || data.try_get(offset -% 1) != NEWLINE.as_bytes().try_get(0) {
+            return false;
+        }
+        pos = next;
+    }
+    pos != 0
+}
+
+fn check(
+    in scratch: ScratchDir,
+    in key: Str,
+    in runner: Str,
+    fixtures: bool,
+    in expected: Str,
+) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match launch(in scratch, in key, in runner, fixtures) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == TEST_FAILURE
+            && !output.truncated
+            && detected(in output.stdout_bytes.as_slice(), in expected)
+        {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in key.as_bytes());
+        write_stderr(in NEWLINE.as_bytes());
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+const WARP_BBR: Str = "warp-bbr";
+const WARP_BBR_RUNNER: Str = "";
+const VESPER_PORT_DIVERGENT_TEST: Str = "VESPER_PORT_DIVERGENT_TEST";
+const VESPER_PORT_DIVERGENT_TEST_EXPECTED: Str = "test pacing::tests::pacing_delay_is_ceiling_and_defined_at_zero ... FAILED\ntest filter::tests::cycle_max_keeps_two_cycles ... FAILED\ntest bbr::tests::persistent_congestion_collapses_cwnd_then_floors_at_min_pipe ... FAILED\ntest bbr::tests::inflight_at_loss_solves_for_the_threshold_crossing ... ok\ntest filter::tests::prng_is_deterministic_and_bounded ... ok\ntest pacing::tests::clamp_bounds ... ok\n";
+
+fn warp_bbr(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_PORT_DIVERGENT_TEST,
+        in WARP_BBR_RUNNER,
+        false,
+        in VESPER_PORT_DIVERGENT_TEST_EXPECTED,
+    )
+}
+
+const WARP_SHARD: Str = "warp-shard";
+const WARP_SHARD_RUNNER: Str = "VESPER_WARP_SHARD_VERDICT";
+const VESPER_SHARD_DIVERGENT_EQUIVALENCE_TEST: Str = "VESPER_SHARD_DIVERGENT_EQUIVALENCE_TEST";
+const VESPER_SHARD_DIVERGENT_EQUIVALENCE_TEST_EXPECTED: Str = "test kernels_match_scalar ... FAILED\ntest rejects_bad_configs_and_inputs ... FAILED\ntest batch_semantics_examples ... FAILED\ntest reports_isa_paths ... ok\ntest generation_reuse_invalidates_old_handles ... ok\n";
+const VESPER_SHARD_DIVERGENT_RSS_TEST: Str = "VESPER_SHARD_DIVERGENT_RSS_TEST";
+const VESPER_SHARD_DIVERGENT_RSS_TEST_EXPECTED: Str = "test table_hash_matches_bitwise_reference ... FAILED\ntest microsoft_verification_vectors ... FAILED\ntest rejects_bad_inputs ... ok\n";
+
+fn warp_shard(in scratch: ScratchDir) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_SHARD_DIVERGENT_EQUIVALENCE_TEST,
+        in WARP_SHARD_RUNNER,
+        false,
+        in VESPER_SHARD_DIVERGENT_EQUIVALENCE_TEST_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_SHARD_DIVERGENT_RSS_TEST,
+            in WARP_SHARD_RUNNER,
+            false,
+            in VESPER_SHARD_DIVERGENT_RSS_TEST_EXPECTED,
+        )
+}
+
+const WARP_TCP: Str = "warp-tcp";
+const WARP_TCP_RUNNER: Str = "VESPER_WARP_TCP_VERDICT";
+const VESPER_TCP_DIVERGENT_UNITS: Str = "VESPER_TCP_DIVERGENT_UNITS";
+const VESPER_TCP_DIVERGENT_UNITS_EXPECTED: Str = "test wraparound_ordering ... FAILED\ntest rfc6298_formulas_and_backoff ... FAILED\ntest slow_start_then_one_reduction_per_episode ... FAILED\ntest rfc1071_numeric_example ... ok\n";
+const VESPER_TCP_DIVERGENT_FIXTURES: Str = "VESPER_TCP_DIVERGENT_FIXTURES";
+const VESPER_TCP_DIVERGENT_FIXTURES_EXPECTED: Str = "test fixture_checksums_verify_and_recompute ... FAILED\ntest fixtures_reserialize_byte_for_byte ... FAILED\ntest fixture_fields_and_options_decode ... ok\n";
+const VESPER_TCP_DIVERGENT_STATE_MACHINE: Str = "VESPER_TCP_DIVERGENT_STATE_MACHINE";
+const VESPER_TCP_DIVERGENT_STATE_MACHINE_EXPECTED: Str = "test third_duplicate_ack_triggers_fast_retransmit ... FAILED\ntest listen_close_goes_to_closed ... ok\n";
+
+fn warp_tcp(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_TCP_DIVERGENT_UNITS,
+        in WARP_TCP_RUNNER,
+        false,
+        in VESPER_TCP_DIVERGENT_UNITS_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_TCP_DIVERGENT_FIXTURES,
+            in WARP_TCP_RUNNER,
+            false,
+            in VESPER_TCP_DIVERGENT_FIXTURES_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_TCP_DIVERGENT_STATE_MACHINE,
+            in WARP_TCP_RUNNER,
+            false,
+            in VESPER_TCP_DIVERGENT_STATE_MACHINE_EXPECTED,
+        )
+}
+
+const WARP_UMEM: Str = "warp-umem";
+const WARP_UMEM_RUNNER: Str = "VESPER_WARP_UMEM_VERDICT";
+const VESPER_UMEM_DIVERGENT_RINGS_TEST: Str = "VESPER_UMEM_DIVERGENT_RINGS_TEST";
+const VESPER_UMEM_DIVERGENT_RINGS_TEST_EXPECTED: Str = "test indices_wrap_modulo_two_to_the_32 ... FAILED\ntest producer_cache_refreshes_only_when_short ... FAILED\ntest reserve_is_all_or_nothing_and_peek_is_partial ... FAILED\n";
+const VESPER_UMEM_DIVERGENT_SOFT_NIC_TEST: Str = "VESPER_UMEM_DIVERGENT_SOFT_NIC_TEST";
+const VESPER_UMEM_DIVERGENT_SOFT_NIC_TEST_EXPECTED: Str = "test loopback_delivers_transmitted_bytes_back_to_rx ... FAILED\ntest full_tx_ring_backpressure_returns_the_frame ... FAILED\ntest malformed_rx_descriptors_are_rejected_without_losing_frames ... FAILED\ntest scripted_lifecycle_harvest_turn_around_submit_complete_retire ... FAILED\ntest randomized_runs_exercise_every_path ... FAILED\n";
+const VESPER_UMEM_DIVERGENT_ZERO_ALLOC_TEST: Str = "VESPER_UMEM_DIVERGENT_ZERO_ALLOC_TEST";
+const VESPER_UMEM_DIVERGENT_ZERO_ALLOC_TEST_EXPECTED: Str = "test steady_state_loop_is_allocation_free ... FAILED\n";
+
+fn warp_umem(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_UMEM_DIVERGENT_RINGS_TEST,
+        in WARP_UMEM_RUNNER,
+        false,
+        in VESPER_UMEM_DIVERGENT_RINGS_TEST_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_UMEM_DIVERGENT_SOFT_NIC_TEST,
+            in WARP_UMEM_RUNNER,
+            false,
+            in VESPER_UMEM_DIVERGENT_SOFT_NIC_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_UMEM_DIVERGENT_ZERO_ALLOC_TEST,
+            in WARP_UMEM_RUNNER,
+            false,
+            in VESPER_UMEM_DIVERGENT_ZERO_ALLOC_TEST_EXPECTED,
+        )
+}
+
+const PRISM: Str = "prism";
+const PRISM_RUNNER: Str = "VESPER_PRISM_VERDICT";
+const VESPER_PRISM_DIVERGENT_DECODER: Str = "VESPER_PRISM_DIVERGENT_DECODER";
+const VESPER_PRISM_DIVERGENT_DECODER_EXPECTED: Str = "test exact_limits_accept_and_overruns_poison_without_retaining_excess ... FAILED\ntest host_must_be_unique_and_unambiguous_with_valid_port_and_address ... ok\n";
+const VESPER_PRISM_DIVERGENT_RESPONSE: Str = "VESPER_PRISM_DIVERGENT_RESPONSE";
+const VESPER_PRISM_DIVERGENT_RESPONSE_EXPECTED: Str = "test body_forbidden_statuses_omit_length_and_never_accept_a_payload ... FAILED\ntest exact_binary_response_and_repeated_fields_are_not_combined ... ok\n";
+const VESPER_PRISM_DIVERGENT_TARGET: Str = "VESPER_PRISM_DIVERGENT_TARGET";
+const VESPER_PRISM_DIVERGENT_TARGET_EXPECTED: Str = "test query_entries_plus_duplicates_and_empty_forms_are_defined ... FAILED\ntest static_segments_beat_parameters_independent_of_insertion_order ... ok\n";
+const VESPER_PRISM_DIVERGENT_ROUTER: Str = "VESPER_PRISM_DIVERGENT_ROUTER";
+const VESPER_PRISM_DIVERGENT_ROUTER_EXPECTED: Str = "test static_segments_beat_parameters_independent_of_insertion_order ... FAILED\ntest query_entries_plus_duplicates_and_empty_forms_are_defined ... ok\n";
+const VESPER_PRISM_DIVERGENT_CONNECTION: Str = "VESPER_PRISM_DIVERGENT_CONNECTION";
+const VESPER_PRISM_DIVERGENT_CONNECTION_EXPECTED: Str = "test out_of_order_completions_cannot_starve_the_earliest_response ... FAILED\ntest single_byte_feed_issues_each_request_once ... ok\n";
+
+fn prism(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_PRISM_DIVERGENT_DECODER,
+        in PRISM_RUNNER,
+        false,
+        in VESPER_PRISM_DIVERGENT_DECODER_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_PRISM_DIVERGENT_RESPONSE,
+            in PRISM_RUNNER,
+            false,
+            in VESPER_PRISM_DIVERGENT_RESPONSE_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_PRISM_DIVERGENT_TARGET,
+            in PRISM_RUNNER,
+            false,
+            in VESPER_PRISM_DIVERGENT_TARGET_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_PRISM_DIVERGENT_ROUTER,
+            in PRISM_RUNNER,
+            false,
+            in VESPER_PRISM_DIVERGENT_ROUTER_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_PRISM_DIVERGENT_CONNECTION,
+            in PRISM_RUNNER,
+            false,
+            in VESPER_PRISM_DIVERGENT_CONNECTION_EXPECTED,
+        )
+}
+
+const PRISM_H3: Str = "prism-h3";
+const PRISM_H3_RUNNER: Str = "VESPER_PRISM_H3_VERDICT";
+const VESPER_H3_DIVERGENT_DECODER: Str = "VESPER_H3_DIVERGENT_DECODER";
+const VESPER_H3_DIVERGENT_DECODER_EXPECTED: Str = "test committed_qifs_subset_decodes ... FAILED\ntest full_qifs_corpus_when_available ... ok\n";
+const VESPER_H3_DIVERGENT_PREFIX: Str = "VESPER_H3_DIVERGENT_PREFIX";
+const VESPER_H3_DIVERGENT_PREFIX_EXPECTED: Str = "test committed_qifs_subset_decodes ... FAILED\ntest full_qifs_corpus_when_available ... ok\n";
+const VESPER_H3_DIVERGENT_ENCODER: Str = "VESPER_H3_DIVERGENT_ENCODER";
+const VESPER_H3_DIVERGENT_ENCODER_EXPECTED: Str = "test appendix_b_encoder_side ... FAILED\ntest appendix_b_decoder_side ... ok\n";
+const VESPER_H3_DIVERGENT_HUFFMAN: Str = "VESPER_H3_DIVERGENT_HUFFMAN";
+const VESPER_H3_DIVERGENT_HUFFMAN_EXPECTED: Str = "test appendix_b_encoder_side ... FAILED\ntest appendix_b_decoder_side ... ok\n";
+const VESPER_H3_DIVERGENT_TABLE: Str = "VESPER_H3_DIVERGENT_TABLE";
+const VESPER_H3_DIVERGENT_TABLE_EXPECTED: Str = "test appendix_b_decoder_side ... FAILED\ntest appendix_b_encoder_side ... ok\n";
+const VESPER_H3_DIVERGENT_VARINT: Str = "VESPER_H3_DIVERGENT_VARINT";
+const VESPER_H3_DIVERGENT_VARINT_EXPECTED: Str = "test frames_round_trip_split_anywhere ... FAILED\ntest rfc9218_priorities ... ok\n";
+const VESPER_H3_DIVERGENT_FRAME: Str = "VESPER_H3_DIVERGENT_FRAME";
+const VESPER_H3_DIVERGENT_FRAME_EXPECTED: Str = "test malformed_frames_are_typed_errors ... FAILED\ntest capsules_round_trip_split_anywhere ... ok\n";
+const VESPER_H3_DIVERGENT_PRIORITY: Str = "VESPER_H3_DIVERGENT_PRIORITY";
+const VESPER_H3_DIVERGENT_PRIORITY_EXPECTED: Str = "test rfc9218_priorities ... FAILED\ntest malformed_frames_are_typed_errors ... ok\n";
+const VESPER_H3_DIVERGENT_CAPSULE: Str = "VESPER_H3_DIVERGENT_CAPSULE";
+const VESPER_H3_DIVERGENT_CAPSULE_EXPECTED: Str = "test capsules_round_trip_split_anywhere ... FAILED\ntest frames_round_trip_split_anywhere ... ok\n";
+const VESPER_H3_DIVERGENT_MESSAGE: Str = "VESPER_H3_DIVERGENT_MESSAGE";
+const VESPER_H3_DIVERGENT_MESSAGE_EXPECTED: Str = "test content_length_and_host_rules ... FAILED\ntest response_statuses ... ok\n";
+const VESPER_H3_DIVERGENT_CONTROL: Str = "VESPER_H3_DIVERGENT_CONTROL";
+const VESPER_H3_DIVERGENT_CONTROL_EXPECTED: Str = "test bad_priority_updates_are_connection_errors ... FAILED\ntest priority_update_overrides_the_header ... ok\n";
+const VESPER_H3_DIVERGENT_SESSION: Str = "VESPER_H3_DIVERGENT_SESSION";
+const VESPER_H3_DIVERGENT_SESSION_EXPECTED: Str = "test held_stream_bound_and_gone_sessions_are_refused ... FAILED\ntest without_quic_datagrams_http_datagrams_use_capsules ... ok\n";
+const VESPER_H3_DIVERGENT_CORE: Str = "VESPER_H3_DIVERGENT_CORE";
+const VESPER_H3_DIVERGENT_CORE_EXPECTED: Str = "test incremental_responses_of_one_urgency_share_capacity ... FAILED\ntest streaming_bodies_are_pulled_under_a_window ... ok\n";
+const VESPER_H3_DIVERGENT_SERVER: Str = "VESPER_H3_DIVERGENT_SERVER";
+const VESPER_H3_DIVERGENT_SERVER_EXPECTED: Str = "test goaway_refuses_later_requests ... FAILED\ntest request_and_response_round_trip ... ok\n";
+const VESPER_H3_DIVERGENT_CLIENT: Str = "VESPER_H3_DIVERGENT_CLIENT";
+const VESPER_H3_DIVERGENT_CLIENT_EXPECTED: Str = "test each_lower_goaway_rejects_newly_excluded_requests ... FAILED\ntest request_and_response_round_trip ... ok\n";
+
+fn prism_h3(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_H3_DIVERGENT_DECODER,
+        in PRISM_H3_RUNNER,
+        true,
+        in VESPER_H3_DIVERGENT_DECODER_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_PREFIX,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_PREFIX_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_ENCODER,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_ENCODER_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_HUFFMAN,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_HUFFMAN_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_TABLE,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_TABLE_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_VARINT,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_VARINT_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_FRAME,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_FRAME_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_PRIORITY,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_PRIORITY_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_CAPSULE,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_CAPSULE_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_MESSAGE,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_MESSAGE_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_CONTROL,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_CONTROL_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_SESSION,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_SESSION_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_CORE,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_CORE_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_SERVER,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_SERVER_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_H3_DIVERGENT_CLIENT,
+            in PRISM_H3_RUNNER,
+            true,
+            in VESPER_H3_DIVERGENT_CLIENT_EXPECTED,
+        )
+}
+
+const IGNIS: Str = "ignis";
+const IGNIS_RUNNER: Str = "VESPER_IGNIS_VERDICT";
+const VESPER_IGNIS_DIVERGENT_PLANNER: Str = "VESPER_IGNIS_DIVERGENT_PLANNER";
+const VESPER_IGNIS_DIVERGENT_PLANNER_EXPECTED: Str = "test sync_aggregates_expand_as_specified ... FAILED\ntest declaration_errors_are_structured ... FAILED\ntest scene_pyramid_packs_odd_and_singleton_axes ... FAILED\ntest buffer_writers_are_serialized_even_on_disjoint_ranges ... FAILED\ntest cross_queue_read_after_write_uses_fence_not_barrier ... FAILED\n";
+const VESPER_IGNIS_DIVERGENT_MULTI_BACKEND: Str = "VESPER_IGNIS_DIVERGENT_MULTI_BACKEND";
+const VESPER_IGNIS_DIVERGENT_MULTI_BACKEND_EXPECTED: Str = "test metal4_emits_native_mtlstages_bitmasks ... FAILED\n";
+const VESPER_IGNIS_DIVERGENT_LIFECYCLE: Str = "VESPER_IGNIS_DIVERGENT_LIFECYCLE";
+const VESPER_IGNIS_DIVERGENT_LIFECYCLE_EXPECTED: Str = "test stale_foreign_and_future_completions_return_the_report_and_keep_work ... FAILED\ntest partial_multi_queue_publication_cannot_retire_when_unsubmitted_terminal_never_occurs ... FAILED\n";
+
+fn ignis(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_IGNIS_DIVERGENT_PLANNER,
+        in IGNIS_RUNNER,
+        false,
+        in VESPER_IGNIS_DIVERGENT_PLANNER_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_IGNIS_DIVERGENT_MULTI_BACKEND,
+            in IGNIS_RUNNER,
+            false,
+            in VESPER_IGNIS_DIVERGENT_MULTI_BACKEND_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_IGNIS_DIVERGENT_LIFECYCLE,
+            in IGNIS_RUNNER,
+            false,
+            in VESPER_IGNIS_DIVERGENT_LIFECYCLE_EXPECTED,
+        )
+}
+
+const AETHER: Str = "aether";
+const AETHER_RUNNER: Str = "VESPER_AETHER_VERDICT";
+const VESPER_AETHER_DIVERGENT_SLOT_PLAN_TEST: Str = "VESPER_AETHER_DIVERGENT_SLOT_PLAN_TEST";
+const VESPER_AETHER_DIVERGENT_SLOT_PLAN_TEST_EXPECTED: Str = "test accepts_adjacent_aligned_slots ... FAILED\ntest overlap_check_matches_pairwise_definition ... FAILED\ntest rejects_each_malformed_region ... ok\n";
+const VESPER_AETHER_DIVERGENT_SLOT_PLAN_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_SLOT_PLAN_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_SLOT_PLAN_PORT_TEST_EXPECTED: Str = "test verify_matches_the_rust_verifier ... FAILED\n";
+const VESPER_AETHER_DIVERGENT_PVH_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_PVH_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_PVH_PORT_TEST_EXPECTED: Str = "test truncations_and_bit_flips_match ... FAILED\n";
+const VESPER_AETHER_DIVERGENT_HOTSET_TEST: Str = "VESPER_AETHER_DIVERGENT_HOTSET_TEST";
+const VESPER_AETHER_DIVERGENT_HOTSET_TEST_EXPECTED: Str = "test encoded_form_is_validated ... FAILED\ntest runs_coalesce_and_split_at_the_batch_size ... ok\n";
+const VESPER_AETHER_DIVERGENT_SECCOMP_TEST: Str = "VESPER_AETHER_DIVERGENT_SECCOMP_TEST";
+const VESPER_AETHER_DIVERGENT_SECCOMP_TEST_EXPECTED: Str = "test malformed_programs_are_rejected ... FAILED\ntest compiled_profile_allows_exactly_the_allowlist ... ok\n";
+const VESPER_AETHER_DIVERGENT_GUEST_MEM_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_GUEST_MEM_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_GUEST_MEM_PORT_TEST_EXPECTED: Str = "test layout_and_locate_match_rust ... FAILED\ntest out_of_bounds_and_overflow_match_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_BLOCK_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_BLOCK_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_BLOCK_PORT_TEST_EXPECTED: Str = "test discard_and_write_zeroes_match_rust ... FAILED\ntest span_and_config_match_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_NET_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_NET_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_NET_PORT_TEST_EXPECTED: Str = "test tx_and_ctrl_match_rust ... FAILED\ntest config_space_matches_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_VSOCK_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_VSOCK_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_VSOCK_PORT_TEST_EXPECTED: Str = "test credit_saturates_on_shrunken_alloc ... FAILED\ntest header_codec_matches_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_VMGENID_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_VMGENID_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_VMGENID_PORT_TEST_EXPECTED: Str = "test address_validation_matches_rust ... FAILED\ntest encode_matches_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_MMIO_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_MMIO_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_MMIO_PORT_TEST_EXPECTED: Str = "test feature_negotiation_matches_rust ... FAILED\ntest status_errors_and_reset_match_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_FORK_WIRE_PORT_TEST: Str = "VESPER_AETHER_DIVERGENT_FORK_WIRE_PORT_TEST";
+const VESPER_AETHER_DIVERGENT_FORK_WIRE_PORT_TEST_EXPECTED: Str = "test decode_length_matches_rust ... FAILED\ntest encode_roundtrip_matches_rust ... ok\n";
+const VESPER_AETHER_DIVERGENT_UNIT_TEST: Str = "VESPER_AETHER_DIVERGENT_UNIT_TEST";
+const VESPER_AETHER_DIVERGENT_UNIT_TEST_EXPECTED: Str = "test port_reference_tests::hotset::decode_matches_on_valid_and_mutated_encodings ... FAILED\ntest port_reference_tests::packed::capture_matches_the_rust_capture ... FAILED\ntest devices::queue::reference::differential::capture_matches_the_rust_capture ... FAILED\ntest port_reference_tests::seccomp::validate_and_evaluate_match_rust ... FAILED\ntest port_reference_tests::hotset::runs_match ... ok\ntest devices::queue::reference::abba::both_builds_compute_the_same_workload ... ok\ntest port_reference_tests::seccomp::compile_matches_rust ... ok\n";
+
+fn aether(in scratch: ScratchDir) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check(
+        in scratch,
+        in VESPER_AETHER_DIVERGENT_SLOT_PLAN_TEST,
+        in AETHER_RUNNER,
+        false,
+        in VESPER_AETHER_DIVERGENT_SLOT_PLAN_TEST_EXPECTED,
+    )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_SLOT_PLAN_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_SLOT_PLAN_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_PVH_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_PVH_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_HOTSET_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_HOTSET_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_SECCOMP_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_SECCOMP_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_GUEST_MEM_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_GUEST_MEM_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_BLOCK_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_BLOCK_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_NET_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_NET_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_VSOCK_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_VSOCK_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_VMGENID_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_VMGENID_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_MMIO_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_MMIO_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_FORK_WIRE_PORT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_FORK_WIRE_PORT_TEST_EXPECTED,
+        )
+        && check(
+            in scratch,
+            in VESPER_AETHER_DIVERGENT_UNIT_TEST,
+            in AETHER_RUNNER,
+            false,
+            in VESPER_AETHER_DIVERGENT_UNIT_TEST_EXPECTED,
+        )
+}
+
+fn suite(in scratch: ScratchDir, in name: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if name == WARP_BBR {
+        return warp_bbr(in scratch);
+    }
+    if name == WARP_SHARD {
+        return warp_shard(in scratch);
+    }
+    if name == WARP_TCP {
+        return warp_tcp(in scratch);
+    }
+    if name == WARP_UMEM {
+        return warp_umem(in scratch);
+    }
+    if name == PRISM {
+        return prism(in scratch);
+    }
+    if name == PRISM_H3 {
+        return prism_h3(in scratch);
+    }
+    if name == IGNIS {
+        return ignis(in scratch);
+    }
+    if name == AETHER {
+        return aether(in scratch);
+    }
+    false
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let name = match var(in SUITE) {
+        Option::Some(value) => value,
+        Option::None => return FAILURE,
+    };
+    let parent = match resolve(in SCRATCH) {
+        Option::Some(dir) => dir,
+        Option::None => return FAILURE,
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return FAILURE,
+    };
+    let valid = suite(in scratch, in name.as_str());
+    if close(sink scratch) == Result::Ok(()) && valid {
+        0
+    } else {
+        FAILURE
+    }
+}

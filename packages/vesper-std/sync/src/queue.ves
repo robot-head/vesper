@@ -23,7 +23,7 @@ pub struct BoundedQueue[T: mod affine] {
 
 impl [T: mod affine] BoundedQueue[T] {
     // Create a bounded queue with capacity `capacity` (minimum 1).
-    pub fn new(capacity: u64) -> BoundedQueue[T] eff [Park] {
+    pub fn new(capacity: u64) -> BoundedQueue[T] eff [Alloc, Park] {
         let normalized = if capacity == 0 { 1u64 } else { capacity };
         BoundedQueue {
             cap: normalized,
@@ -41,7 +41,7 @@ impl [T: mod affine] BoundedQueue[T] {
         lock_key: u64,
         not_empty_key: u64,
         not_full_key: u64,
-    ) -> BoundedQueue[T] {
+    ) -> BoundedQueue[T] eff [Alloc] {
         let normalized = if capacity == 0 { 1u64 } else { capacity };
         BoundedQueue {
             cap: normalized,
@@ -59,7 +59,7 @@ impl [T: mod affine] BoundedQueue[T] {
     }
 
     pub fn len(in self) -> u64 {
-        wrapping_add(self.inbox.len(), self.outbox.len())
+        self.inbox.len() +% self.outbox.len()
     }
 
     pub fn is_empty(in self) -> bool {
@@ -70,9 +70,9 @@ impl [T: mod affine] BoundedQueue[T] {
         self.closed
     }
 
-    fn refill_outbox(inout self) {
+    fn refill_outbox(inout self.{inbox, outbox}) {
         if self.outbox.is_empty() {
-            while !self.inbox.is_empty() {
+            while self.inbox.len() > 0 {
                 match self.inbox.pop() {
                     Option::Some(v) => self.outbox.push(sink v),
                     Option::None => break,
@@ -83,7 +83,7 @@ impl [T: mod affine] BoundedQueue[T] {
 
     // Try to push without blocking. Returns `Result::Err((value, QueueError::Full))`
     // or `Result::Err((value, QueueError::Closed))` on failure.
-    pub fn try_push(inout self, sink value: T) -> Result[Unit, (T, QueueError)] eff [Park] {
+    pub fn try_push(inout self, sink value: T) -> Result[Unit, (T, QueueError)] eff [Alloc, Park] {
         let ticket = self.lock.acquire();
         if self.closed {
             self.lock.unlock(sink ticket);
@@ -101,7 +101,7 @@ impl [T: mod affine] BoundedQueue[T] {
 
     // Push `value`, blocking on `not_full` while the queue is full.
     // Returns `Result::Err(value)` if the queue is closed.
-    pub fn push(inout self, sink value: T) -> Result[Unit, T] eff [Park] {
+    pub fn push(inout self, sink value: T) -> Result[Unit, T] eff [Alloc, Park] {
         loop {
             let ticket = self.lock.acquire();
             if self.closed {
@@ -120,7 +120,8 @@ impl [T: mod affine] BoundedQueue[T] {
     }
 
     // Try to pop the oldest item without blocking.
-    pub fn try_pop(inout self) -> Result[T, QueueError] eff [Park] {
+    pub fn try_pop(inout self.{closed, inbox, lock, not_full, outbox}) -> Result[T, QueueError]
+        eff [Alloc, Park] {
         let ticket = self.lock.acquire();
         self.refill_outbox();
         match self.outbox.pop() {
@@ -143,7 +144,7 @@ impl [T: mod affine] BoundedQueue[T] {
 
     // Pop the oldest item, blocking on `not_empty` until an item arrives or
     // the queue is closed and drained.
-    pub fn pop(inout self) -> Option[T] eff [Park] {
+    pub fn pop(inout self) -> Option[T] eff [Alloc, Park] {
         loop {
             let ticket = self.lock.acquire();
             if !self.is_empty() || self.closed {
@@ -166,7 +167,7 @@ impl [T: mod affine] BoundedQueue[T] {
     }
 
     // Close the queue and wake all waiting producers and consumers.
-    pub fn close(inout self) eff [Park] {
+    pub fn close(inout self.{closed, lock, not_empty, not_full}) eff [Park] {
         let ticket = self.lock.acquire();
         self.closed = true;
         self.not_empty.notify_all();
@@ -177,24 +178,59 @@ impl [T: mod affine] BoundedQueue[T] {
 
 test {
     fn test_bounded_queue_fifo_capacity_and_close() -> bool {
-        let (ok, _) = run_with_sim_park(|| {
-            let mut q = BoundedQueue::new[u64](2);
-            let p1 = match q.try_push(10u64) { Result::Ok(_) => true, _ => false };
-            let p2 = match q.try_push(20u64) { Result::Ok(_) => true, _ => false };
-            let full = match q.try_push(30u64) {
-                Result::Err((v, QueueError::Full)) => v == 30u64,
-                _ => false,
-            };
-            let first = match q.try_pop() { Result::Ok(v) => v == 10u64, _ => false };
-            let p3 = match q.push(30u64) { Result::Ok(_) => true, _ => false };
-            q.close();
-            let closed_push = match q.push(40u64) { Result::Err(v) => v == 40u64, _ => false };
-            let second = match q.pop() { Option::Some(v) => v == 20u64, _ => false };
-            let third = match q.pop() { Option::Some(v) => v == 30u64, _ => false };
-            let drained = match q.pop() { Option::None => true, _ => false };
-            p1 && p2 && full && first && p3 && closed_push && second && third && drained
-                && q.is_closed() && q.is_empty()
-        });
+        let (ok, _) = run_with_sim_park(
+            || {
+                let mut q = BoundedQueue::new[u64](2);
+                let p1 = match q.try_push(10u64) {
+                    Result::Ok(_) => true,
+                    _ => false
+                };
+                let p2 = match q.try_push(20u64) {
+                    Result::Ok(_) => true,
+                    _ => false
+                };
+                let full = match q.try_push(30u64) {
+                    Result::Err((v, QueueError::Full)) => v == 30u64,
+                    _ => false,
+                };
+                let first = match q.try_pop() {
+                    Result::Ok(v) => v == 10u64,
+                    _ => false
+                };
+                let p3 = match q.push(30u64) {
+                    Result::Ok(_) => true,
+                    _ => false
+                };
+                q.close();
+                let closed_push = match q.push(40u64) {
+                    Result::Err(v) => v == 40u64,
+                    _ => false
+                };
+                let second = match q.pop() {
+                    Option::Some(v) => v == 20u64,
+                    _ => false
+                };
+                let third = match q.pop() {
+                    Option::Some(v) => v == 30u64,
+                    _ => false
+                };
+                let drained = match q.pop() {
+                    Option::None => true,
+                    _ => false
+                };
+                p1
+                    && p2
+                    && full
+                    && first
+                    && p3
+                    && closed_push
+                    && second
+                    && third
+                    && drained
+                    && q.is_closed()
+                    && q.is_empty()
+            }
+        );
         ok
     }
 }

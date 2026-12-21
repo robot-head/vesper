@@ -76,7 +76,14 @@ independent ordered-map oracle and demonstrates disjoint mutation:
 
 ```sh
 cargo run -p vesper-alloc --example flat_table
-cargo test -p vesper-alloc --test flat_tables
+```
+
+The Anvil suite exercises the public Rust API through `alloc-observe`.
+Vesper checks layout, growth, collision handling, lifetime and refusal
+behavior, and compares randomized operations with a direct-addressed model.
+
+```sh
+aspect ci test-allocator
 ```
 
 This provides runtime region ownership, scalar control groups and inline entry

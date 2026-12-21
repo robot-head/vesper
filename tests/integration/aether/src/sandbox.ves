@@ -1,0 +1,168 @@
+// Compare the VMM filter's decisions with the declared allowlist for
+// both architectures. Only the existing native children install filters.
+use @vesper-test/host::wire::{exact, word};
+
+const PROFILE: Str = "compiled_profile_allows_exactly_the_allowlist";
+const MALFORMED: Str = "malformed_programs_are_rejected";
+const NUMBERS: Str = "syscall_numbers_match_libc_on_this_host";
+const LIVE: Str = "live_filter_in_a_child_process";
+const ARM: Str = "aarch64_profile_allows_the_arm_kvm_run_loop_only";
+const IOCTL: Str = "arm_kvm_ioctl_numbers_follow_the_generic_ioc_encoding";
+const THREAD: Str = "denied_syscall_kills_the_vmm_thread_and_not_the_process";
+const PROCESS: Str = "kill_process_default_takes_the_whole_vmm_down_with_sigsys";
+const ALLOW: u64 = 0x7fff0000;
+const DENY: u64 = 0x00050001;
+const KILL_PROCESS: u64 = 0x80000000;
+const KILL_THREAD: u64 = 0;
+const LIMIT: u64 = 1024;
+const SYSCALLS: u64 = 32;
+const DISALLOWED_CALLS: u64 = 5;
+const INSTRUCTION: u64 = 8;
+const EPERM: u64 = 0xffffffffffffffff;
+const EBADF: u64 = 0xfffffffffffffff7;
+const SIGSYS: u64 = 31;
+const ARM_ALLOWED: u64 = 6;
+const IOW: u64 = 0x40000000;
+const KVM_FAMILY: u64 = 0xae00;
+const SIZE_SHIFT: u64 = 16;
+
+fn many(in t: Slice[u8], inout pos: u64, count: u64, expected: u64) -> Option[bool] {
+    for _i in 0..count {
+        if word(in t, inout pos)? != expected {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn decisions(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let count = word(in t, inout pos)?;
+    if count == 0 || count > LIMIT {
+        return Option::Some(false);
+    }
+    let first = pos;
+    for _i in 0..count {
+        if word(in t, inout pos)? >= LIMIT || word(in t, inout pos)? != ALLOW {
+            return Option::Some(false);
+        }
+    }
+    if !many(in t, inout pos, DISALLOWED_CALLS, DENY)? {
+        return Option::Some(false);
+    }
+    let ioctl = word(in t, inout pos)?;
+    if ioctl >= LIMIT {
+        return Option::Some(false);
+    }
+    for number in 0..LIMIT {
+        if number == ioctl {
+            continue;
+        }
+        let mut at = first;
+        let mut want = DENY;
+        for _member in 0..count {
+            let permitted = word(in t, inout at)?;
+            let _decision = word(in t, inout at)?;
+            if permitted == number {
+                want = ALLOW;
+                break;
+            }
+        }
+        if word(in t, inout pos)? != want {
+            return Option::Some(false);
+        }
+    }
+    let requests = word(in t, inout pos)?;
+    if requests == 0 || requests > LIMIT {
+        return Option::Some(false);
+    }
+    // Each request is tested with zero and nonzero high words.
+    Option::Some(
+        many(in t, inout pos, requests +% requests, ALLOW)?
+            && many(in t, inout pos, 2, DENY)?
+            && many(in t, inout pos, 2, KILL_PROCESS)?
+    )
+}
+
+fn malformed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for expected in [
+        "Err(EmptyProgram)",
+        "Err(JumpOutOfRange { at: 0 })",
+        "Err(BadLoad { at: 0 })",
+        "Err(BadLoad { at: 0 })",
+        "Err(UnsupportedInstruction { at: 0, code: 7 })",
+        "Err(NoTerminatingReturn)",
+        "Err(TooLong)",
+        "Err(IoctlInPlainAllowlist)",
+        "Err(TooLong)",
+    ] {
+        if !exact(in t, inout pos, in expected)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout pos)? == INSTRUCTION +% INSTRUCTION)
+}
+
+fn iow(number: u64, size: u64) -> u64 {
+    IOW | KVM_FAMILY | (size << SIZE_SHIFT) | number
+}
+
+pub fn sandbox(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == PROFILE {
+        return Option::Some(
+            decisions(in t, inout pos)?
+                && decisions(in t, inout pos)?
+                && word(in t, inout pos)? == DENY
+        );
+    }
+    if name == MALFORMED {
+        return malformed(in t, inout pos);
+    }
+    if name == NUMBERS {
+        for _i in 0..SYSCALLS {
+            let reported = word(in t, inout pos)?;
+            if reported != word(in t, inout pos)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == LIVE {
+        // The allowed KVM request reaches the kernel on an invalid fd.
+        return Option::Some(
+            wrapping_i64(word(in t, inout pos)?) > 0
+                && many(in t, inout pos, 2, EPERM)?
+                && word(in t, inout pos)? == EBADF
+                && word(in t, inout pos)? == EPERM
+        );
+    }
+    if name == ARM {
+        return Option::Some(
+            many(in t, inout pos, ARM_ALLOWED, ALLOW)?
+                && many(in t, inout pos, 2, DENY)?
+                && word(in t, inout pos)? == 0
+                && word(in t, inout pos)? == KILL_THREAD
+        );
+    }
+    if name == IOCTL {
+        for expected in [iow(0xab, 16), iow(0xac, 16), iow(0xa5, 32), iow(0x61, 8)] {
+            if word(in t, inout pos)? != expected {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == THREAD {
+        return Option::Some(
+            word(in t, inout pos)? == 1
+                && exact(in t, inout pos, in "-9")?
+                && exact(in t, inout pos, in "vmm-ok")?
+                && exact(in t, inout pos, in "true")?
+                && exact(in t, inout pos, in "Some(false)")?
+                && wrapping_i64(word(in t, inout pos)?) > 0
+        );
+    }
+    if name == PROCESS {
+        return Option::Some(word(in t, inout pos)? == 0 && word(in t, inout pos)? == SIGSYS);
+    }
+    Option::None
+}

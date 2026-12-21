@@ -1,6 +1,7 @@
 load("@rules_rs//rs/private:all_crate_deps.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@vesper_cargo//:packages.bzl", "PACKAGES")
+load("//tools/bazel:anvil_local_test.bzl", "anvil_local_test")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
 load("//tools/bazel:vesper_tool.bzl", "vesper_tool")
@@ -9,6 +10,52 @@ filegroup(
     name = "test_driver_srcs",
     srcs = glob(["tests/common/*.rs"]),
 )
+
+_OBSERVERS = [
+    "abba_pvh",
+    "abba_slot_plan",
+    "block_port",
+    "boot",
+    "device_features",
+    "devices",
+    "fork",
+    "fork_wire_port",
+    "guest_mem_port",
+    "hotset",
+    "hotset_store",
+    "huge_memfd",
+    "kvm",
+    "mmio_port",
+    "net_port",
+    "pvh_port",
+    "ring_reset",
+    "seccomp",
+    "shared_memfd",
+    "slot_plan",
+    "slot_plan_port",
+    "snapshot",
+    "uffd",
+    "virtio_packed",
+    "virtqueue",
+    "vmgenid_port",
+    "vsock_port",
+]
+
+_OBSERVER_ROOTS = {name: "tests/host/%s.rs" % name for name in _OBSERVERS}
+
+_QUEUE_TESTS = [
+    "device_features",
+    "devices",
+    "ring_reset",
+    "virtqueue",
+]
+
+_OBSERVER_INPUTS = [
+    "//tests/integration/host:runner.rs",
+    "//tests/integration/host:trace.rs",
+]
+
+_VERDICT = "//tests/integration/aether:verdict"
 
 # The default build, with its tests. The virtqueue walks are Vesper-only:
 # build.rs links the object built below and checks
@@ -28,13 +75,12 @@ vesper_crate(
         "VESPER_PORT_OBJECT_AETHER_RNG": "$(execpath :aether_rng)",
         "VESPER_PORT_GENERATED_BINDING_AETHER_RNG": "$(execpath :aether_rng_binding)",
     },
-    # tests/lean_model.rs reads lean/AetherMemory.lean; Lean rejects symlinked
-    # runfiles outside --root, so it runs in a regular copy.
-    copy_test_cwd = ["test/lean_model"],
     # The unit tests' differentials drive the devices through the
     # integration tests' ring driver (`#[path]` module in src/lib.rs).
     extra_compile_data = [":test_driver_srcs"],
-    extra_test_data = ["//:lean"],
+    extra_integration_compile_data = _OBSERVER_INPUTS,
+    extra_test_path_binaries = [_VERDICT],
+    test_env = {"VESPER_AETHER_VERDICT": "vesper-aether-verdict"},
 )
 
 # The `vesper-port` build: the other ported modules forward to vesper/src/
@@ -240,12 +286,14 @@ rust_library(
 [
     rust_test(
         name = "port_%s_test" % test,
-        srcs = ["tests/%s.rs" % test] + glob(["tests/common/*.rs"]),
-        compile_data = _PORT_LINK_INPUTS + AETHER_PARTS,
+        srcs = [_OBSERVER_ROOTS.get(test, "tests/%s.rs" % test)] + glob(["tests/common/*.rs"]) + (["tests/host/observe.rs"] if test in _OBSERVERS else []) + (["tests/host/benchmark.rs"] if test.startswith("abba_") else []) + (["tests/host/completion.rs"] if test in _QUEUE_TESTS else []),
+        compile_data = _PORT_LINK_INPUTS + AETHER_PARTS + (_OBSERVER_INPUTS if test in _OBSERVERS else []),
         crate_features = ["vesper-port"],
         crate_name = test,
-        crate_root = "tests/%s.rs" % test,
+        crate_root = _OBSERVER_ROOTS.get(test, "tests/%s.rs" % test),
+        data = [_VERDICT] if test in _OBSERVERS else [],
         edition = "2024",
+        env = {"VESPER_AETHER_VERDICT": "$(rootpath %s)" % _VERDICT} if test in _OBSERVERS else {},
         rustc_flags = _PORT_LINK_FLAGS,
         deps = [":port"] + all_crate_deps(
             _CRATE_DATA,
@@ -285,11 +333,11 @@ rust_library(
 [
     rust_test(
         name = "_port_%s_divergent.bin" % test,
-        srcs = ["tests/%s.rs" % test] + glob(["tests/common/*.rs"]),
-        compile_data = _DIVERGENT_LINK_INPUTS + AETHER_PARTS,
+        srcs = [_OBSERVER_ROOTS.get(test, "tests/%s.rs" % test)] + glob(["tests/common/*.rs"]) + (["tests/host/observe.rs"] if test in _OBSERVERS else []),
+        compile_data = _DIVERGENT_LINK_INPUTS + AETHER_PARTS + (_OBSERVER_INPUTS if test in _OBSERVERS else []),
         crate_features = ["vesper-port"],
         crate_name = test + "_divergent",
-        crate_root = "tests/%s.rs" % test,
+        crate_root = _OBSERVER_ROOTS.get(test, "tests/%s.rs" % test),
         edition = "2024",
         rustc_flags = _DIVERGENT_LINK_FLAGS,
         tags = ["manual"],
@@ -366,15 +414,14 @@ _DIVERGENT_TESTS = [
     "fork_wire_port",
 ]
 
-rust_test(
+anvil_local_test(
     name = "port_divergence_detected",
-    srcs = ["tests/divergence.rs"],
-    data = [":_port_%s_divergent.bin" % test for test in _DIVERGENT_TESTS],
-    edition = "2024",
-    env = {
-        "VESPER_AETHER_DIVERGENT_%s_TEST" % test.upper(): "$(rootpath :_port_%s_divergent.bin)" % test
+    binaries = {
+        ":_port_%s_divergent.bin" % test: "VESPER_AETHER_DIVERGENT_%s_TEST" % test.upper()
         for test in _DIVERGENT_TESTS
-    },
+    } | {_VERDICT: "VESPER_AETHER_VERDICT"},
+    runner = "//tests/integration/port-divergence:runner",
+    test_env = {"VESPER_DIVERGENCE_SUITE": "aether"},
 )
 
 # The Linux host opt-in links the generated KVM and userfaultfd ABI
@@ -438,15 +485,18 @@ _HOST_TESTS = [
 [
     rust_test(
         name = "host_port_%s_test" % test,
-        srcs = ["tests/%s.rs" % test],
+        srcs = [_OBSERVER_ROOTS[test], "tests/host/observe.rs"] + glob(["tests/common/*.rs"]),
         args = ["--include-ignored"],
-        compile_data = _HOST_OBJECTS,
+        compile_data = _HOST_OBJECTS + _OBSERVER_INPUTS,
         crate_features = _HOST_FEATURES,
         crate_name = test,
-        crate_root = "tests/%s.rs" % test,
-        data = [":host_port_runner"],
+        crate_root = _OBSERVER_ROOTS[test],
+        data = [":host_port_runner", _VERDICT],
         edition = "2024",
-        env = {"VESPER_AETHER_KVM": "$(rootpath :host_port_runner)"},
+        env = {
+            "VESPER_AETHER_KVM": "$(rootpath :host_port_runner)",
+            "VESPER_AETHER_VERDICT": "$(rootpath %s)" % _VERDICT,
+        },
         rustc_flags = ["-Clink-arg=$(location %s)" % obj for obj in _HOST_OBJECTS],
         target_compatible_with = _HOST_PLATFORMS,
         deps = [":host_port"] + _HOST_TEST_DEPS,

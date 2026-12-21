@@ -1,5 +1,4 @@
-//! Windows IOCP driver policy decisions: the Rust reference (also the
-//! in-crate differential reference and what the compiler's seed copy runs),
+//! Windows IOCP driver policy decisions: the Rust reference,
 //! or the Vesper port (`vesper/src/iocp_policy.ves`) when `build.rs` sets
 //! `cfg(vesper_port)`.
 

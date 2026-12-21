@@ -1,5 +1,4 @@
-//! The scheduler's queues in Rust: the in-crate differential reference and
-//! what the compiler's seed copy runs.
+//! The scheduler's queues in Rust: the differential reference.
 use super::{Event, IoEvent};
 use std::collections::VecDeque;
 

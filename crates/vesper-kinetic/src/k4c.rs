@@ -115,12 +115,12 @@ fn build(
     }
 }
 
-fn vesper_hash(s: &mut Scene) -> [u8; HASH_BYTES] {
+fn vesper_hash(s: &Scene) -> [u8; HASH_BYTES] {
     let mut hash = [0u8; HASH_BYTES];
     assert!(port::coupled_world_hash_into(
         &s.coupling,
         &s.rigid,
-        &mut s.soft,
+        &s.soft,
         &mut hash
     ));
     hash

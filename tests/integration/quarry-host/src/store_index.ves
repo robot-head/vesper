@@ -1,0 +1,129 @@
+// Match ordered index entries to the exact rows visible to each reader.
+// The caller supplies the unfiltered scan and the independent index output.
+use @vesper-test/host::trace::{Reader, Span, frame, number, text};
+
+pub const SNAPSHOTS: Str = "indexes_follow_commits_snapshots_and_reopen";
+pub const LOOKUPS: Str = "random_workload_lookups_equal_filtered_scans";
+const DATA: Str = "Some(Data)";
+const NOT_FOUND: Str = "Some(NotFound)";
+const STATE: Str = "Some(State)";
+const REFUSED: Str = "false";
+const PAIR: u64 = 2;
+const ALL_INDEXES: u64 = 3;
+const TABLE_INDEXES: u64 = 2;
+const STEPS: u64 = 300;
+const MAX_CHANGES: u64 = 3;
+const KEY: Str = "name-1";
+
+fn one(inout r: Reader, in bytes: Slice[u8], id: u64) -> bool {
+    number(inout r, in bytes) == 1 && number(inout r, in bytes) == id
+}
+
+fn pair(inout r: Reader, in bytes: Slice[u8], first: u64, second: u64) -> bool {
+    number(inout r, in bytes) == PAIR
+        && number(inout r, in bytes) == first
+        && number(inout r, in bytes) == second
+}
+
+pub fn snapshots(inout r: Reader, in bytes: Slice[u8]) -> bool {
+    let a = number(inout r, in bytes);
+    let b = number(inout r, in bytes);
+    let c = number(inout r, in bytes);
+    if !one(inout r, in bytes, b)
+        || !pair(inout r, in bytes, a, b)
+        || !pair(inout r, in bytes, a, b)
+        || !pair(inout r, in bytes, b, c)
+    {
+        return false;
+    }
+    if !one(inout r, in bytes, a)
+        || number(inout r, in bytes) != 0
+        || !one(inout r, in bytes, a)
+        || number(inout r, in bytes) != 0
+        || !pair(inout r, in bytes, b, c)
+        || number(inout r, in bytes) != 0
+        || !one(inout r, in bytes, b)
+    {
+        return false;
+    }
+    if number(inout r, in bytes) == 0
+        || !text(inout r, in bytes, in DATA)
+        || !text(inout r, in bytes, in DATA)
+        || !text(inout r, in bytes, in NOT_FOUND)
+        || !text(inout r, in bytes, in REFUSED)
+        || !text(inout r, in bytes, in REFUSED)
+        || !text(inout r, in bytes, in NOT_FOUND)
+        || !text(inout r, in bytes, in STATE)
+        || !text(inout r, in bytes, in REFUSED)
+    {
+        return false;
+    }
+    if number(inout r, in bytes) != ALL_INDEXES
+        || !one(inout r, in bytes, a)
+        || number(inout r, in bytes) != TABLE_INDEXES
+        || number(inout r, in bytes) != 0
+    {
+        return false;
+    }
+    let before = number(inout r, in bytes);
+    number(inout r, in bytes) > before
+}
+
+fn scan(inout r: Reader, in bytes: Slice[u8], names: bool, lo: i64, hi: i64) -> bool {
+    let count = number(inout r, in bytes);
+    if count > STEPS *% MAX_CHANGES {
+        return false;
+    }
+    let mut selected = ChunkSeq::with_capacity[Span](count);
+    for _ in 0..count {
+        let mut include = false;
+        if names {
+            include = text(inout r, in bytes, in KEY);
+        } else {
+            let present = number(inout r, in bytes);
+            if present > 1 {
+                return false;
+            }
+            if present == 1 {
+                let age = wrapping_i64(number(inout r, in bytes));
+                include = lo <= age && age <= hi;
+            }
+        }
+        let value = frame(inout r, in bytes);
+        if value.lo == value.hi {
+            return false;
+        }
+        if include {
+            selected.push(value);
+        }
+    }
+    if number(inout r, in bytes) != selected.len() {
+        return false;
+    }
+    for i in 0..selected.len() {
+        let entry = match selected.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let result = frame(inout r, in bytes);
+        if !bytes[entry.lo..entry.hi].eq(in bytes[result.lo..result.hi]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn lookups(inout r: Reader, in bytes: Slice[u8]) -> bool {
+    for _ in 0..STEPS {
+        let lo = wrapping_i64(number(inout r, in bytes));
+        let hi = wrapping_i64(number(inout r, in bytes));
+        if lo > hi || !scan(inout r, in bytes, false, lo, hi) {
+            return false;
+        }
+        let held = number(inout r, in bytes);
+        if held > 1 || (held == 1 && !scan(inout r, in bytes, true, 0, 0)) {
+            return false;
+        }
+    }
+    true
+}

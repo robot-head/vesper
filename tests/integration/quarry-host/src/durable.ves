@@ -1,0 +1,273 @@
+// Durable records, page locks, log replay and crash-point enumeration.
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::trace::{Reader, frame, number, text};
+
+const COMMITTED: Str = "committed_changes_survive_reopen_and_aborts_roll_back";
+const REDO: Str = "recovery_redoes_committed_and_undoes_uncommitted_after_crash";
+const DROPPED: Str = "a_dropped_transaction_is_counted_and_blocks_checkpoint";
+const PAGE_LOCKS: Str = "page_locks_conflict_without_waiting_and_handles_are_checked";
+const LOG_LIMIT: Str = "log_limit_reserves_room_for_rollback";
+const CHECKSUM: Str = "page_checksum_corruption_is_rejected_and_pins_are_conserved";
+const CORRUPT_PAGE: Str = "corrupt_page_without_a_logged_image_fails_recovery";
+const TORN_TAIL: Str = "torn_log_tail_is_cut_and_reported";
+const DESTROYED: Str = "destroyed_log_headers_with_data_present_are_corruption";
+const REAL_FILES: Str = "real_files_round_trip";
+const ALL_POINTS: Str = "every_crash_point_recovers_a_committed_prefix";
+const REPEATED: Str = "crashes_during_recovery_recover_the_same_prefix";
+const SHRINK: Str = "inserts_leave_room_to_roll_back_a_shrinking_update";
+const LARGE: Str = "large_records_can_be_replaced_by_large_records";
+const HEADER: Str = "a_corrupt_header_over_logged_commits_is_never_reinitialized";
+const DIRECTORY: Str = "a_store_directory_cannot_be_opened_twice";
+const RECOVERY_STATES: Str = "recovery_states";
+const WAL_HEADER: u64 = 64;
+const LIMIT: u64 = 65536;
+const MAX_VALUE: u64 = 16347;
+const PAGE_ONE: Str = "page 1";
+const CORRUPT: Str = "Corrupt";
+const CONFLICT: Str = "Some(Conflict)";
+const STATE: Str = "Some(State)";
+const ALPHA: Str = "alpha";
+const TORN_PAYLOAD: Str = "Some(TornPayload)";
+const TORN_HEADER: Str = "Some(TornHeader)";
+const STEAL_ROWS: u64 = 40;
+const STEAL_SIZE: u64 = 1500;
+const SEEDS: u64 = 2;
+const CRASH_CHOICES: u64 = 4;
+const CRASH_SAMPLES: u64 = 3;
+const MIN_STATES: u64 = 4;
+const MIN_OPERATIONS: u64 = 101;
+const CRASHED: Str = "Some(Crashed)";
+
+fn filled(inout r: Reader, in data: Slice[u8], count: u64, value: u8) -> bool {
+    let item = frame(inout r, in data);
+    if !r.valid || item.hi -% item.lo != count {
+        return false;
+    }
+    for i in item.lo..item.hi {
+        if data.try_get(i) != Option::Some(value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn only_record(inout r: Reader, in data: Slice[u8], in value: Str) -> bool {
+    let expected = frame(inout r, in data);
+    if number(inout r, in data) != 1 {
+        return false;
+    }
+    let key = frame(inout r, in data);
+    data[expected.lo..expected.hi].eq(in data[key.lo..key.hi]) && text(inout r, in data, in value)
+}
+
+// Each nonempty model frame contains a row count, then every key and
+// length-prefixed value in key order. An empty third frame means there
+// was no commit in flight. Even an empty table has a count field.
+fn recovery_states(inout r: Reader, in data: Slice[u8]) -> bool {
+    while r.pos < data.len() {
+        let actual = frame(inout r, in data);
+        let ack = frame(inout r, in data);
+        let pending = frame(inout r, in data);
+        if !r.valid || actual.lo == actual.hi || ack.lo == ack.hi {
+            return false;
+        }
+        let rows = data[actual.lo..actual.hi];
+        if !rows.eq(in data[ack.lo..ack.hi]) && !rows.eq(in data[pending.lo..pending.hi]) {
+            return false;
+        }
+    }
+    true
+}
+
+// Pins, active transactions and WAL bytes are all zero after recovery.
+fn checkpointed(inout r: Reader, in data: Slice[u8]) -> bool {
+    number(inout r, in data) == 0 && number(inout r, in data) == 0 && number(inout r, in data) == 0
+}
+
+fn all_points(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..SEEDS {
+        if number(inout r, in data) < MIN_STATES {
+            return false;
+        }
+        let total = number(inout r, in data);
+        if total < MIN_OPERATIONS || total > data.len() {
+            return false;
+        }
+        let count = (total +% 1) *% CRASH_CHOICES;
+        let mut images = false;
+        let mut redo = false;
+        let mut losers = false;
+        let mut compensations = false;
+        let mut torn = false;
+        for _ in 0..count {
+            if !checkpointed(inout r, in data) || !r.valid {
+                return false;
+            }
+            images = number(inout r, in data) > 0 || images;
+            redo = number(inout r, in data) > 0 || redo;
+            losers = number(inout r, in data) > 0 || losers;
+            compensations = number(inout r, in data) > 0 || compensations;
+            torn = number(inout r, in data) > 0 || torn;
+        }
+        if !images
+            || !redo
+            || !losers
+            || !compensations
+            || !torn
+            || number(inout r, in data) != count
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn repeat_crashes(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..CRASH_SAMPLES {
+        let ops = number(inout r, in data);
+        if ops == 0 || ops > data.len() {
+            return false;
+        }
+        for _ in 0..ops {
+            if !text(inout r, in data, in CRASHED)
+                || !checkpointed(inout r, in data)
+                || !checkpointed(inout r, in data)
+            {
+                return false;
+            }
+        }
+    }
+    number(inout r, in data) >= MIN_STATES
+}
+
+fn redo_and_undo(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) == 0
+        || number(inout r, in data) == 0
+        || number(inout r, in data) != 2
+        || number(inout r, in data) != 1
+        || number(inout r, in data) != 11
+        || number(inout r, in data) != STEAL_ROWS +% 1
+        || !text(inout r, in data, in "other")
+    {
+        return false;
+    }
+    for i in 0..STEAL_ROWS {
+        if !filled(inout r, in data, STEAL_SIZE, wrapping_u8(i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn distinct_pages(inout r: Reader, in data: Slice[u8]) -> bool {
+    let first = number(inout r, in data);
+    first != number(inout r, in data)
+}
+
+pub fn durable(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == RECOVERY_STATES {
+        return recovery_states(inout r, in data);
+    }
+    if name == ALL_POINTS {
+        return all_points(inout r, in data);
+    }
+    if name == REPEATED {
+        return repeat_crashes(inout r, in data);
+    }
+    if name == REDO {
+        return redo_and_undo(inout r, in data);
+    }
+    if name == COMMITTED {
+        return text(inout r, in data, in "true")
+            && text(inout r, in data, in ALPHA)
+            && text(inout r, in data, in CONFLICT)
+            && text(inout r, in data, in ALPHA)
+            && text(inout r, in data, in "beta")
+            && text(inout r, in data, in "None")
+            && text(inout r, in data, in "Some(NotFound)")
+            && number(inout r, in data) == 0
+            && number(inout r, in data) == 0
+            && text(inout r, in data, in "false")
+            && number(inout r, in data) == 0
+            && only_record(inout r, in data, in ALPHA);
+    }
+    if name == DROPPED {
+        return number(inout r, in data) == 1
+            && text(inout r, in data, in STATE)
+            && text(inout r, in data, in CONFLICT)
+            && text(inout r, in data, in "[1]")
+            && text(inout r, in data, in "[[121]]");
+    }
+    if name == PAGE_LOCKS {
+        return distinct_pages(inout r, in data)
+            && text(inout r, in data, in CONFLICT)
+            && text(inout r, in data, in CONFLICT)
+            && text(inout r, in data, in "z")
+            && text(inout r, in data, in "Some(WrongStore)")
+            && text(inout r, in data, in "Some(Limit)")
+            && number(inout r, in data) == MAX_VALUE
+            && number(inout r, in data) == 0;
+    }
+    if name == LOG_LIMIT {
+        return text(inout r, in data, in "LogFull")
+            && number(inout r, in data) > 10
+            && number(inout r, in data) <= LIMIT
+            && number(inout r, in data) == 0;
+    }
+    if name == CHECKSUM {
+        if number(inout r, in data) != 0 || !text(inout r, in data, in CORRUPT) {
+            return false;
+        }
+        let message = frame(inout r, in data);
+        return find(in data[message.lo..message.hi], in PAGE_ONE.as_bytes()).is_some()
+            && number(inout r, in data) == 0
+            && text(inout r, in data, in "true")
+            && text(inout r, in data, in STATE);
+    }
+    if name == CORRUPT_PAGE {
+        return number(inout r, in data) == 1
+            && text(inout r, in data, in "v2")
+            && number(inout r, in data) == 0
+            && text(inout r, in data, in "Some(Corrupt)")
+            && number(inout r, in data) == 0;
+    }
+    if name == TORN_TAIL {
+        let full = number(inout r, in data);
+        if full <= number(inout r, in data) {
+            return false;
+        }
+        let tail = frame(inout r, in data);
+        let defect = data[tail.lo..tail.hi];
+        return (defect.eq(in TORN_PAYLOAD.as_bytes()) || defect.eq(in TORN_HEADER.as_bytes()))
+            && only_record(inout r, in data, in "durable")
+            && number(inout r, in data) == WAL_HEADER;
+    }
+    if name == DESTROYED {
+        return text(inout r, in data, in CORRUPT);
+    }
+    if name == REAL_FILES {
+        return text(inout r, in data, in "true")
+            && number(inout r, in data) == 3
+            && number(inout r, in data) == 1
+            && text(inout r, in data, in "three")
+            && text(inout r, in data, in "nineteen")
+            && filled(inout r, in data, 3000, 4)
+            && number(inout r, in data) == WAL_HEADER;
+    }
+    if name == SHRINK {
+        return distinct_pages(inout r, in data)
+            && filled(inout r, in data, MAX_VALUE, 9)
+            && filled(inout r, in data, MAX_VALUE, 9)
+            && number(inout r, in data) == 1
+            && filled(inout r, in data, MAX_VALUE, 9);
+    }
+    if name == LARGE {
+        return filled(inout r, in data, 10000, 2);
+    }
+    if name == HEADER {
+        return number(inout r, in data) == 0
+            && text(inout r, in data, in CORRUPT)
+            && number(inout r, in data) > WAL_HEADER;
+    }
+    name == DIRECTORY && text(inout r, in data, in "Some(Locked)")
+}

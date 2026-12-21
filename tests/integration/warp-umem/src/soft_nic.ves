@@ -1,0 +1,212 @@
+// Check the software NIC lifecycle, exact fault categories, owner isolation and randomized replay.
+use @vesper-test/host::samples::{Checks, Occurs, Rule, observe, expect, compare};
+
+const ECHO_TRACE: Str = "echo trace";
+const SCRIPTED_LIFECYCLE_HARVEST_TURN_AROUND_SUBMIT_COMPLETE_RETIRE: Str = "soft_nic/scripted_lifecycle_harvest_turn_around_submit_complete_retire";
+const LOOPBACK_DELIVERS_TRANSMITTED_BYTES_BACK_TO_RX: Str = "soft_nic/loopback_delivers_transmitted_bytes_back_to_rx";
+const MALFORMED_RX_DESCRIPTORS_ARE_REJECTED_WITHOUT_LOSING_FRAMES: Str = "soft_nic/malformed_rx_descriptors_are_rejected_without_losing_frames";
+const ZERO_HEADROOM_OVERLAP_FAULT_CROSSES_THE_CHUNK_END: Str = "soft_nic/zero_headroom_overlap_fault_crosses_the_chunk_end";
+const SPURIOUS_COMPLETIONS_ARE_SKIPPED_AND_COUNTED: Str = "soft_nic/spurious_completions_are_skipped_and_counted";
+const TURN_AROUND_REJECTS_BAD_WINDOWS_AND_RETURNS_THE_FRAME: Str = "soft_nic/turn_around_rejects_bad_windows_and_returns_the_frame";
+const FOREIGN_OWNERS_AND_BAD_PACKET_NUMBERS_ARE_REFUSED: Str = "soft_nic/foreign_owners_and_bad_packet_numbers_are_refused";
+const FULL_TX_RING_BACKPRESSURE_RETURNS_THE_FRAME: Str = "soft_nic/full_tx_ring_backpressure_returns_the_frame";
+const DROPPED_OWNERS_ARE_DETECTED_AND_QUARANTINED: Str = "soft_nic/dropped_owners_are_detected_and_quarantined";
+const RANDOMIZED_SCRIPTED_RUNS_CONSERVE_FRAMES: Str = "soft_nic/randomized_scripted_runs_conserve_frames";
+const RANDOMIZED_LOOPBACK_RUNS_CONSERVE_FRAMES: Str = "soft_nic/randomized_loopback_runs_conserve_frames";
+const RANDOMIZED_RUNS_EXERCISE_EVERY_PATH: Str = "soft_nic/randomized_runs_exercise_every_path";
+const DRIVER_REFUSES_A_BACKEND_WITH_DIFFERENT_GEOMETRY: Str = "soft_nic/driver_refuses_a_backend_with_different_geometry";
+const COARSE_AUDIT_REPORTS_A_DROPPED_LEASE_BEFORE_ITS_COMPLETION: Str = "soft_nic/coarse_audit_reports_a_dropped_lease_before_its_completion";
+
+fn echo(inout tests: Checks, runs: Occurs) eff [Alloc] {
+    observe(inout tests, in "recycling", Rule::Equal, in "", Occurs::Optional);
+    observe(inout tests, in "lease numbers", Rule::Equal, in "", runs);
+    observe(inout tests, in "lease count", Rule::Equal, in "", runs);
+    observe(inout tests, in "backpressure error", Rule::Value, in "TxRingFull", Occurs::Optional);
+}
+
+fn check_randomized_run(inout tests: Checks) eff [Alloc] {
+    echo(inout tests, Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.frame sum", Rule::Equal, in "", Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.application", Rule::Value, in "0", Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.in flight", Rule::Value, in "0", Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.transmit", Rule::Value, in "0", Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.leaks", Rule::Value, in "0", Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.harvested", Rule::Greater, in "", Occurs::Exactly(12));
+    observe(inout tests, in "randomized_run.replied", Rule::Greater, in "", Occurs::Exactly(12));
+}
+
+pub fn soft_nic(in name: Str, inout tests: Checks) -> bool eff [Alloc] {
+    if name == ECHO_TRACE {
+        echo(inout tests, Occurs::Once);
+        observe(inout tests, in "delivery", Rule::Prefix, in "Delivered {", Occurs::Exactly(3));
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in SCRIPTED_LIFECYCLE_HARVEST_TURN_AROUND_SUBMIT_COMPLETE_RETIRE.as_bytes())
+    {
+        expect(inout tests, in "initial fill", in "(6, 2)");
+        observe(inout tests, in "delivery", Rule::Prefix, in "Delivered {", Occurs::Once);
+        expect(inout tests, in "harvest", in "1");
+        expect(inout tests, in "headroom", in "256");
+        compare(inout tests, in "received");
+        expect(inout tests, in "receive loan", in "1");
+        compare(inout tests, in "transmit chunk");
+        compare(inout tests, in "payload");
+        compare(inout tests, in "padding");
+        expect(inout tests, in "timing", in "(41, 1000000)");
+        compare(inout tests, in "lease chunk");
+        expect(inout tests, in "submitted", in "1");
+        expect(inout tests, in "consumed", in "1");
+        expect(inout tests, in "completed", in "1");
+        expect(inout tests, in "report", in "1");
+        expect(inout tests, in "leased", in "1");
+        compare(inout tests, in "retired");
+        expect(inout tests, in "free", in "3");
+        expect(inout tests, in "replenished", in "3");
+        expect(inout tests, in "posted", in "8");
+        return true;
+    }
+    if name.as_bytes().eq(in LOOPBACK_DELIVERS_TRANSMITTED_BYTES_BACK_TO_RX.as_bytes()) {
+        compare(inout tests, in "loopback");
+        observe(inout tests, in "chunk", Rule::Different, in "", Occurs::Once);
+        compare(inout tests, in "early retirement");
+        expect(inout tests, in "report", in "(1, 0)");
+        expect(inout tests, in "free", in "2");
+        expect(inout tests, in "in flight", in "0");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in MALFORMED_RX_DESCRIPTORS_ARE_REJECTED_WITHOUT_LOSING_FRAMES.as_bytes())
+    {
+        expect(inout tests, in "headroom", in "HeadroomOverlap { offset: 255, headroom: 256 }");
+        expect(
+            inout tests,
+            in "over-length",
+            in "OverLength { offset: 256, len: 1793, frame_size: 2048 }",
+        );
+        expect(inout tests, in "zero", in "ZeroLength");
+        observe(inout tests, in "out-of-umem", Rule::Prefix, in "OutOfUmem {", Occurs::Once);
+        observe(inout tests, in "fault applied", Rule::Value, in "0", Occurs::Exactly(4));
+        expect(inout tests, in "out of range", in "(None, false)");
+        observe(inout tests, in "recycled", Rule::Value, in "true", Occurs::Exactly(3));
+        observe(inout tests, in "location", Rule::Equal, in "", Occurs::Exactly(3));
+        observe(inout tests, in "posted", Rule::Value, in "3", Occurs::Exactly(4));
+        observe(inout tests, in "rejections", Rule::Value, in "1", Occurs::Exactly(4));
+        observe(inout tests, in "empty", Rule::Value, in "true", Occurs::Exactly(4));
+        return true;
+    }
+    if name.as_bytes().eq(in ZERO_HEADROOM_OVERLAP_FAULT_CROSSES_THE_CHUNK_END.as_bytes()) {
+        expect(
+            inout tests,
+            in "overlap",
+            in "OverLength { offset: 2047, len: 2, frame_size: 2048 }",
+        );
+        expect(inout tests, in "quarantine", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in SPURIOUS_COMPLETIONS_ARE_SKIPPED_AND_COUNTED.as_bytes()) {
+        expect(inout tests, in "invalid", in "1");
+        expect(inout tests, in "statistic", in "1");
+        return true;
+    }
+    if name.as_bytes().eq(in TURN_AROUND_REJECTS_BAD_WINDOWS_AND_RETURNS_THE_FRAME.as_bytes()) {
+        compare(inout tests, in "headroom");
+        observe(inout tests, in "too long", Rule::Prefix, in "LengthOutOfFrame {", Occurs::Once);
+        expect(
+            inout tests,
+            in "empty length",
+            in "LengthOutOfFrame { offset: 256, len: 0, frame_size: 2048 }",
+        );
+        compare(inout tests, in "remaining bytes");
+        expect(inout tests, in "zero length", in "true");
+        observe(
+            inout tests,
+            in "overrun",
+            Rule::Prefix,
+            in "Some(LengthOutOfFrame {",
+            Occurs::Once,
+        );
+        return true;
+    }
+    if name.as_bytes().eq(in FOREIGN_OWNERS_AND_BAD_PACKET_NUMBERS_ARE_REFUSED.as_bytes()) {
+        compare(inout tests, in "foreign view");
+        compare(inout tests, in "foreign recycle");
+        compare(inout tests, in "packet number");
+        compare(inout tests, in "foreign retire");
+        compare(inout tests, in "owner retire");
+        return true;
+    }
+    if name.as_bytes().eq(in FULL_TX_RING_BACKPRESSURE_RETURNS_THE_FRAME.as_bytes()) {
+        compare(inout tests, in "full");
+        expect(inout tests, in "refused count", in "1");
+        expect(inout tests, in "staged", in "8");
+        expect(inout tests, in "transmit", in "8");
+        observe(inout tests, in "retire", Rule::Equal, in "", Occurs::Repeated);
+        expect(inout tests, in "freed", in "16");
+        return true;
+    }
+    if name.as_bytes().eq(in DROPPED_OWNERS_ARE_DETECTED_AND_QUARANTINED.as_bytes()) {
+        compare(inout tests, in "leaked RX");
+        compare(inout tests, in "RX location");
+        expect(inout tests, in "leak count", in "1");
+        expect(inout tests, in "quarantined", in "false");
+        observe(
+            inout tests,
+            in "RX and TX",
+            Rule::Prefix,
+            in "Some(Leaked { count: 2,",
+            Occurs::Once,
+        );
+        observe(inout tests, in "lost lease", Rule::Prefix, in "Some(Leaked {", Occurs::Once);
+        compare(inout tests, in "queued");
+        expect(inout tests, in "completion", in "1");
+        compare(inout tests, in "location");
+        observe(
+            inout tests,
+            in "final audit",
+            Rule::Prefix,
+            in "Some(Leaked { count: 3,",
+            Occurs::Once,
+        );
+        expect(inout tests, in "leak census", in "3");
+        return true;
+    }
+    if name.as_bytes().eq(in RANDOMIZED_SCRIPTED_RUNS_CONSERVE_FRAMES.as_bytes()) {
+        check_randomized_run(inout tests);
+        return true;
+    }
+    if name.as_bytes().eq(in RANDOMIZED_LOOPBACK_RUNS_CONSERVE_FRAMES.as_bytes()) {
+        check_randomized_run(inout tests);
+        return true;
+    }
+    if name.as_bytes().eq(in RANDOMIZED_RUNS_EXERCISE_EVERY_PATH.as_bytes()) {
+        echo(inout tests, Occurs::Once);
+        observe(inout tests, in "least covered class", Rule::Greater, in "", Occurs::Once);
+        observe(inout tests, in "backpressure", Rule::Greater, in "", Occurs::Once);
+        observe(inout tests, in "early", Rule::Greater, in "", Occurs::Once);
+        observe(inout tests, in "late", Rule::Greater, in "", Occurs::Once);
+        observe(inout tests, in "malformed", Rule::Greater, in "", Occurs::Once);
+        observe(inout tests, in "dropped", Rule::Greater, in "", Occurs::Once);
+        expect(inout tests, in "invalid TX", in "0");
+        return true;
+    }
+    if name.as_bytes().eq(in DRIVER_REFUSES_A_BACKEND_WITH_DIFFERENT_GEOMETRY.as_bytes()) {
+        observe(inout tests, in "larger", Rule::Prefix, in "Some(InvalidConfig(", Occurs::Once);
+        observe(inout tests, in "smaller", Rule::Prefix, in "Some(InvalidConfig(", Occurs::Once);
+        observe(
+            inout tests,
+            in "frame mismatch",
+            Rule::Prefix,
+            in "Some(InvalidConfig(",
+            Occurs::Once,
+        );
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in COARSE_AUDIT_REPORTS_A_DROPPED_LEASE_BEFORE_ITS_COMPLETION.as_bytes())
+    {
+        compare(inout tests, in "leaked owners");
+        return true;
+    }
+    false
+}

@@ -1,0 +1,120 @@
+"""Settle helper responses, including output files and path-independent labels."""
+
+load("./binary-fixture.axl", "write_bytes")
+load("./front-corpus.axl", "front_declined")
+load("./front-run.axl", "front_argv", "front_compare", "front_family")
+load("./gate-answers.axl", "INLINE", "decline_answer", "escape")
+load("./gate-streams.axl", "spawn_driver")
+load("./process.axl", "capture")
+
+WORK_TOKEN = "$DIR"
+REPO_TOKEN = "$REPO"
+_OUTPUT_MARK = b"\n--- output file\n"
+_OUTPUT_MISSING = b"<not written>"
+_DRIVER_FLAG = "--portable"
+_MAX_SHOWN = 8
+
+def front_judge(ctx, run, directory, repeat = False):
+    ctx.std.fs.create_dir_all(directory)
+    return struct(
+        run = run,
+        root = run.root,
+        directory = directory,
+        repeat = repeat,
+        checking = not run.reference,
+        problems = [],
+        answered = {},
+        declined = {},
+    )
+
+def _tokens(judge, tokens):
+    return tokens + [(judge.directory, WORK_TOKEN), (judge.root, REPO_TOKEN)]
+
+def portable_key(judge, value, tokens = []):
+    for text, token in _tokens(judge, tokens):
+        if text:
+            value = value.replace(text, token)
+    return value
+
+def spawn_front(ctx, judge, cwd, args, folder):
+    argv = front_argv(judge.run, args)
+    if judge.checking:
+        # Helpers may name absolute files under either root. Restrict preopens
+        # to these directories and the command's own working directory.
+        directories = ["--dir", judge.root, "--dir", judge.directory, "--env", "TMPDIR=" + judge.directory]
+        argv = argv[:2] + directories + argv[2:]
+    return spawn_driver(ctx, judge.run.work, folder, cwd, argv)
+
+def front_probe(ctx, judge, cwd, args):
+    folder = judge.run.work + "/capture"
+    result = spawn_front(ctx, judge, cwd, args, folder).wait_with_output()
+    return observed(ctx, folder, result)
+
+def observed(ctx, folder, result):
+    if result.status.code not in [0, 1] or result.stderr:
+        fail("Failed to capture a command in %s: %s" % (folder, result.stderr))
+    def text(path):
+        data = ctx.std.fs.try_read_to_string(path)
+        return data if data != None and len(bytes(data)) == ctx.std.fs.metadata(path).size else None
+    return struct(
+        code = result.status.code,
+        stdout = text(folder + "/stdout"),
+        stderr = text(folder + "/stderr"),
+        folder = folder,
+    )
+
+def _raw(ctx, path):
+    data = ctx.std.fs.open(path).read()
+    if len(data) != ctx.std.fs.metadata(path).size:
+        fail("Short read: " + path)
+    return data
+
+def _row(ctx, judge, answer, outputs, tokens):
+    stdout = answer.folder + "/stdout"
+    if outputs:
+        combined = _raw(ctx, stdout)
+        for path in outputs:
+            content = _raw(ctx, path) if ctx.std.fs.exists(path) else _OUTPUT_MISSING
+            combined += _OUTPUT_MARK + content
+        write_bytes(ctx, stdout, combined)
+    arguments = [_DRIVER_FLAG]
+    for find, replace in _tokens(judge, tokens):
+        arguments.extend([find, replace])
+    encoded = capture(ctx, judge.run.work + "/driver", arguments, answer.folder)
+    out, err = encoded.split("\t")
+    return (answer.code, out, err)
+
+def settle(ctx, judge, name, args, answer, key = None, tokens = [], outputs = [], ignore_stdout = False, declined = False, waive = None):
+    """Check, record or retain a helper row and count only actual answers."""
+    family = front_family(ctx, judge.run, name)
+    label = portable_key(judge, " ".join(args) if key == None else key, tokens)
+    if judge.checking:
+        refusal = answer.code == 1 and answer.stdout == "" and answer.stderr != None and front_declined((answer.code, INLINE, INLINE + escape(answer.stderr)), args)
+        if refusal or declined:
+            if args and args[0] == "forge":
+                fail("Forge declined " + label)
+            decline_answer(family, label)
+            judge.declined[name] = judge.declined.get(name, 0) + 1
+            return None
+    row = _row(ctx, judge, answer, outputs, tokens)
+    previous = family.rows.get(label)
+    if (judge.checking or judge.repeat) and waive and previous and waive(row, previous):
+        decline_answer(family, label)
+    else:
+        error = front_compare(family, label, row, judge.repeat, ignore_stdout = ignore_stdout)
+        if error:
+            judge.problems.append(error)
+    judge.answered[name] = judge.answered.get(name, 0) + 1
+    return answer
+
+def front_command(ctx, judge, name, args, cwd, **options):
+    return settle(ctx, judge, name, args, front_probe(ctx, judge, cwd, args), **options)
+
+def require_family(ctx, judge, name, minimum):
+    answered = judge.answered.get(name, 0)
+    declined = judge.declined.get(name, 0)
+    ctx.std.io.stdout.write("%s: %d answered, %d declined\n" % (name, answered, declined))
+    if judge.problems:
+        fail("%d answers differ:\n%s" % (len(judge.problems), "\n".join(judge.problems[:_MAX_SHOWN])))
+    if judge.checking and answered < minimum:
+        fail("%s: %d answered, expected at least %d" % (name, answered, minimum))

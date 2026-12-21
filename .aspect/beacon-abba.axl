@@ -1,0 +1,67 @@
+"""Compare Beacon with its independent Rust reference on the same inputs."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+
+_REFERENCE = "ef89049cf08b8737da0cca8d16c629e84f8eccd4"
+_BEACON = "crates/vesper-beacon"
+_SOURCE = _BEACON + "/seed/src"
+_REDACTION = _BEACON + "/src/redaction.rs"
+_BENCH = "abba"
+_ORACLE = "vesper_beacon_rust"
+_BUILD = "vesper_beacon_reference"
+_COMPILER = "VESPER_PORT_COMPILER"
+
+def _benchmark(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "beacon-abba-")
+    source = work + "/source.tar"
+    library = work + "/lib" + _ORACLE + ".rlib"
+    # These source files have no dependencies outside core. Their manifest
+    # and the historical workspace are never part of this Cargo graph.
+    check(ctx, "git", ["archive", "--output", source, _REFERENCE, _SOURCE, _REDACTION], root)
+    check(ctx, "tar", ["-xf", source, "-C", work], root)
+    check(ctx, "rustc", [
+        "--edition=2021",
+        "--crate-type=rlib",
+        "--crate-name", _ORACLE,
+        "-C", "opt-level=3",
+        work + "/" + _SOURCE + "/lib.rs",
+        "-o", library,
+    ], root)
+    compiler = ctx.std.env.var(_COMPILER)
+    if compiler and ("/" in compiler or "\\" in compiler):
+        compiler = root_path(root, compiler)
+    env = {_COMPILER: compiler or executable(ctx, root, VESPER)}
+    # Pass --extern to this test alone. All dependencies and the actual
+    # port under test use their ordinary release builds.
+    messages = capture(ctx, "cargo", [
+        "rustc", "--locked", "--release",
+        "--package", "vesper-beacon", "--features", "vesper-port",
+        "--test", _BENCH, "--message-format=json-render-diagnostics",
+        "--", "--cfg", _BUILD, "--extern", _ORACLE + "=" + library,
+    ], root, env)
+    paths = []
+    for line in messages.splitlines():
+        item = json.try_decode(line, {})
+        if item.get("reason") == "compiler-artifact" and item["target"]["name"] == _BENCH and item.get("executable"):
+            paths.append(item["executable"])
+    if len(paths) != 1:
+        fail("Cargo must emit exactly one Beacon benchmark executable")
+    package = root + "/" + _BEACON
+    inventory = capture(ctx, paths[0], ["--list", "--format", "terse"], package, env).splitlines()
+    parity = "both_builds_compute_the_same_workloads"
+    for case in [parity, "abba_histogram", "abba_exponential", "abba_traceparent", "abba_spans"]:
+        if case + ": test" not in inventory:
+            fail("Missing Beacon workload " + case)
+    # A mismatch stops the task before any measurements run.
+    check(ctx, paths[0], ["--exact", parity, "--nocapture"], package, env)
+    check(ctx, paths[0], ["--ignored", "--nocapture", "--test-threads=1"], package, env)
+    return 0
+
+beacon_abba = task(
+    group = ["crate", "beacon"],
+    kind = "abba",
+    summary = "Check live Beacon parity and measure all four ABBA workloads",
+    implementation = _benchmark,
+)

@@ -1,0 +1,8 @@
+#include <stdint.h>
+#include <stdlib.h>
+
+uint64_t tmc_entry(void);
+
+int main(void) {
+    return tmc_entry() == EXPECTED ? EXIT_SUCCESS : EXIT_FAILURE;
+}

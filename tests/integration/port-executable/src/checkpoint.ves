@@ -1,0 +1,76 @@
+// Check the variable-length interned name in a real optimized walk.
+// The unchanged words on both sides include the encoder's built-in names.
+use @vesper-std/bytes::read_u64_le;
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, read};
+use @vesper/json-doc::json::{BOOL, Doc, is_true, kind, str_is, unique_field};
+use self::config::{key, text};
+
+pub const CHECKPOINT: Str = "inline_checkpoint_preserves_words_across_chunk_boundaries";
+const PARKED: Str = "object 7";
+const MALFORMED: Str = "object 2\nmalformed walk file";
+const MISSING: Str = "object 4";
+const MARKER: Str = "markword";
+const PAYLOAD: Str = "checkpoint-word-payload";
+const WORD_BYTES: u64 = 8;
+const NAME_BYTES: u64 = 2097152;
+
+fn image(in doc: Doc, in name: Str, in expected: Str) -> Option[ChunkSeq[u8]]
+    eff [Alloc, Ffi[StdFs]] {
+    let record = key(in doc, in name);
+    let status = unique_field(in doc, record, in "status");
+    let pending = unique_field(in doc, record, in "pending");
+    if !str_is(in doc, status, in expected.as_bytes())
+        || kind(in doc, pending) != BOOL
+        || is_true(in doc, pending)
+    {
+        return Option::None;
+    }
+    let path = text(in doc, unique_field(in doc, record, in "image"))?;
+    handle Fail[IoError] in {
+        read(in path.as_str())
+    } with {
+        return bytes => Option::Some(bytes),
+        raise(_, _) => Option::None,
+    }
+}
+
+fn expanded(in small: Slice[u8], in large: Slice[u8]) -> Option[bool] {
+    let offset = find(in small, in MARKER.as_bytes())?;
+    if offset < WORD_BYTES || offset > large.len() || NAME_BYTES > large.len() -% offset {
+        return Option::Some(false);
+    }
+    let length = offset -% WORD_BYTES;
+    let suffix = offset +% NAME_BYTES;
+    let end = offset +% MARKER.as_bytes().len();
+    if read_u64_le(in small, length)? != MARKER.as_bytes().len()
+        || read_u64_le(in large, length)? != NAME_BYTES
+        || !small[0..length].eq(in large[0..length])
+        || !small[end..small.len()].eq(in large[suffix..large.len()])
+    {
+        return Option::Some(false);
+    }
+    let mut at: u64 = 0;
+    for byte in large[offset..suffix] {
+        if PAYLOAD.as_bytes().try_get(at)? != byte {
+            return Option::Some(false);
+        }
+        at = at +% 1;
+        if at == PAYLOAD.as_bytes().len() {
+            at = 0;
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn checkpoint(in doc: Doc) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    let small = image(in doc, in "small", in PARKED)?;
+    let large = image(in doc, in "large", in PARKED)?;
+    let malformed = image(in doc, in "malformed", in MALFORMED)?;
+    let interrupted = image(in doc, in "interrupted", in MISSING)?;
+    Option::Some(
+        expanded(in small.as_slice(), in large.as_slice())?
+            && malformed.as_slice().eq(in MARKER.as_bytes())
+            && interrupted.as_slice().eq(in small.as_slice())
+    )
+}

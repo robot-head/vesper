@@ -296,8 +296,10 @@ fn diag_seq(in msg: ChunkSeq[u8], start: u64, end: u64) -> Dg {
     dg_new(in "E0141", in msg, start, end)
 }
 
+const SUGAR_USE: Str = "E0143";
+
 fn limit(start: u64, end: u64) -> Dg {
-    dg_str(in "E0143", in "sugar expansion exceeded its depth, size, or work limit", start, end)
+    dg_str(in SUGAR_USE, in "sugar expansion exceeded its depth, size, or work limit", start, end)
 }
 
 fn related(inout target.{label_text, labels}: Dg, start: u64, end: u64, in msg: Str) {
@@ -587,11 +589,12 @@ struct Parsed {
     surface: P,
 }
 
-fn parse(in src: ChunkSeq[u8], include_tests: bool) -> Parsed {
+fn parse(in src: ChunkSeq[u8], include_tests: bool) -> Parsed eff [Alloc] {
     parse_checks(in src, include_tests, true)
 }
 
-fn parse_checks(in src: ChunkSeq[u8], include_tests: bool, validate_macros: bool) -> Parsed {
+fn parse_checks(in src: ChunkSeq[u8], include_tests: bool, validate_macros: bool) -> Parsed
+    eff [Alloc] {
     let mut diags = diags_new();
     let lexed = lex_sugar_with_limits(
         in src.as_slice(),
@@ -2873,7 +2876,7 @@ fn import_decl(in imports: Imports, i: u64) -> ChunkSeq[u8] {
 // The prologue of `expand_sugar_with_scopes_for_execution`: read the
 // imported definitions, bind the visible ones, and build the definition
 // scopes.
-fn read_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg {
+fn read_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg eff [Alloc] {
     let n = n_imports(in imports);
     if !imports.scope_of.is_empty() && imports.scope_of.len() != n {
         return diag(in "incomplete sugar definition scopes", 0, 0);
@@ -3157,7 +3160,7 @@ fn forge_regions(in state: St, in registry: Reg) -> ChunkSeq[ForgeRegion] {
 // expansion. A module with no declarations keeps its original bytes.
 pub fn expand_for_forge(
     in source: ChunkSeq[u8]
-) -> Result[Option[(ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[ForgeRegion])], Dg] {
+) -> Result[Option[(ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[ForgeRegion])], Dg] eff [Alloc] {
     let imports = imports_none();
     let x = expand(in source, in imports, false);
     if x.diag.failed {
@@ -3177,7 +3180,7 @@ fn ex_err(sink outcome: Dg, sink state: St, sink registry: Reg) -> Ex {
 // `expand_sugar_with_scopes_for_execution(source, imports, scopes,
 // visible, include_tests)`, with the imports, scopes and visible list in
 // `imports` (`imports_none()` for `expand_sugar_for_execution`).
-pub fn expand(in source: ChunkSeq[u8], in imports: Imports, include_tests: bool) -> Ex {
+pub fn expand(in source: ChunkSeq[u8], in imports: Imports, include_tests: bool) -> Ex eff [Alloc] {
     expand_bounded(in source, in imports, include_tests, WORK)
 }
 
@@ -3187,7 +3190,7 @@ pub fn expand_bounded(
     in imports: Imports,
     include_tests: bool,
     budget: u64,
-) -> Ex {
+) -> Ex eff [Alloc] {
     let mut work = budget;
     expand_metered(in source, in imports, include_tests, inout work)
 }
@@ -3199,7 +3202,7 @@ pub fn expand_metered(
     in imports: Imports,
     include_tests: bool,
     inout work: u64,
-) -> Ex {
+) -> Ex eff [Alloc] {
     if work > WORK {
         work = WORK;
     }
@@ -3480,7 +3483,7 @@ fn expand_call(
     inout steps: u64,
     inout work: u64,
     include_tests: bool,
-) -> Step {
+) -> Step eff [Alloc] {
     let kind = node_at(in cst, node).kind;
     if n_start(in cst, node) < skip_to {
         return step_ok();
@@ -3777,7 +3780,7 @@ fn expand_call(
             }
             if !in_hole {
                 let mut err = dg_str(
-                    in "E0143",
+                    in SUGAR_USE,
                     in "recursive sugar template does not decrease expansion rank",
                     orig_start,
                     orig_end,
@@ -3810,14 +3813,20 @@ fn expand_call(
     }
     let mut rendered = render(in skeleton, in caps, in invocation, in tail, in mark);
     if rendered.failed {
-        return step_msg(
-            in rendered.msg,
-            orig_start,
-            orig_end,
+        // A use exceeding the caller's pass floor has the same code as
+        // the access check on the expanded program.
+        let mut issue = if rendered.access_denied {
+            dg_new(in SUGAR_USE, in rendered.msg, orig_start, orig_end)
+        } else {
+            diag_seq(in rendered.msg, orig_start, orig_end)
+        };
+        related(
+            inout issue,
             rf(in registry, rule, 6),
             rf(in registry, rule, 7),
             in "in this sugar template",
         );
+        return step_err(sink issue);
     }
     if kind == N_SUGAR_PAT {
         let hygiene_result = pattern_hygiene(inout rendered, in mark);
@@ -5837,10 +5846,8 @@ pub struct ModuleSugarOutput {
 // `match_bootstrap_scalar_encoded` leaves to the full matcher): the
 // expanded source, its mappings and the free names of its imported
 // templates.
-pub fn expand_module(
-    in source: ChunkSeq[u8],
-    in imports: Imports,
-) -> Result[ModuleSugarOutput, Dg] {
+pub fn expand_module(in source: ChunkSeq[u8], in imports: Imports) -> Result[ModuleSugarOutput, Dg]
+    eff [Alloc] {
     expand_module_bounded(in source, in imports, WORK)
 }
 
@@ -5850,7 +5857,7 @@ pub fn expand_module_bounded(
     in source: ChunkSeq[u8],
     in imports: Imports,
     budget: u64,
-) -> Result[ModuleSugarOutput, Dg] {
+) -> Result[ModuleSugarOutput, Dg] eff [Alloc] {
     let expanded = expand_bounded(in source, in imports, false, budget);
     if expanded.diag.failed {
         return Result::Err(expanded.diag);
@@ -6198,7 +6205,7 @@ pub fn expand_words(
     in source: ChunkSeq[u8],
     in imports: Imports,
     include_tests: bool,
-) -> ChunkSeq[u64] {
+) -> ChunkSeq[u64] eff [Alloc] {
     let expanded = expand(in source, in imports, include_tests);
     let mut r#out = ChunkSeq::new[u64]();
     if expanded.diag.failed {

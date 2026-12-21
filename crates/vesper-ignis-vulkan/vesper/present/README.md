@@ -69,7 +69,11 @@ The test runs both ash and Vesper through one 64 × 48 empty scene. It compares 
 
 ## Coverage inventory
 
-| Rust tests and consumers | Vesper or differential coverage | Not covered |
+The [Vulkan host](../../tests/host) supplies the observations checked by the
+[Vesper tests](../../../../tests/integration/ignis-vulkan/src). The file
+names in the first column refer to the host.
+
+| Host and consumers | Vesper or differential coverage | Not covered |
 | --- | --- | --- |
 | GPU compute kernels, broadphase and generation | Six tensor and four broadphase modules run through the GPU tests. A short-circuit shader counts writes on taken and skipped branches. All seven runtime tests include lifecycle, descriptor and nested-array clamping checks. Four SPIR-V tests cover interfaces and workgroup layout. | Naga supplies the unchecked robustness fixture, unsupported interface examples and the committed byte reference. |
 | Ignis shaders and Vulkan shader compilation | Vesper compiles triangle, depth, fill, invert and all six assembled scene stages. spirv-val checks Vulkan 1.1 output. The acceptance task checks the entry, workgroup dimensions, descriptor slots, permissions, row offsets, strides and member names against independent host layouts before using the generated modules. Seven layout drift cases must fail. | Full validation, arbitrary shader interfaces and error compatibility, Slang compilation and `vesper-ignis-shader/tests/compile.rs` are not covered. |

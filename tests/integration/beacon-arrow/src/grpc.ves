@@ -1,0 +1,166 @@
+use @vesper-std/bytes::read_u64_be;
+use @vesper-test/host::wire::{block, exact, word};
+use self::observations::{TRACE_BYTES, contains, nonempty, pair, prefix};
+
+const ROUND_TRIP: Str = "grpc-roundtrip";
+const MALFORMED: Str = "grpc-malformed";
+const FULL: Str = "grpc-capacity";
+const BLOCKING: Str = "grpc-blocking";
+const UNAVAILABLE: Str = "grpc-unavailable";
+const OTLP: Str = "grpc-otlp";
+const CAPACITY: Str = "grpc-otlp-capacity";
+const TRACES: Str = "grpc-otlp-blocking";
+
+const BATCHES: u64 = 3;
+const WINDOW: u64 = 2;
+const STRIDE: u64 = 10;
+const SCOPE: Str = "vesper.grpc.test";
+const EVENT: Str = "accepted";
+const SERVER: u64 = 2;
+const WARN: u64 = 13;
+const INVALID: u64 = 3;
+const EXHAUSTED: u64 = 8;
+const SPAN_WIDTH: u64 = 8;
+const DURATION: u64 = 15;
+const SECOND: Str = "Some(Str(\"second\"))";
+const TOO_LARGE: Str = "HeadersTooLarge";
+const HEADERS: u64 = 5;
+const ENDPOINT: Str = "InvalidEndpoint(";
+const RESOURCE: Str = "ResourceExhausted";
+
+fn trace(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _batch in 0..BATCHES {
+        if word(in t, inout at)? > WINDOW {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout at)? != BATCHES {
+        return Option::Some(false);
+    }
+    for id in 0..BATCHES {
+        if word(in t, inout at)? != id || word(in t, inout at)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    for index in 0..BATCHES {
+        let parent = index *% STRIDE +% 1;
+        if !exact(in t, inout at, in "Traces")?
+            || word(in t, inout at)? != 2
+            || word(in t, inout at)? != parent
+            || word(in t, inout at)? != parent
+            || word(in t, inout at)? != SERVER
+            || !exact(in t, inout at, in EVENT)?
+            || word(in t, inout at)? != 1
+            || !exact(in t, inout at, in SCOPE)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        word(in t, inout at)? == 1
+            && exact(in t, inout at, in "Metrics")?
+            && exact(in t, inout at, in "rpc.duration")?
+            && word(in t, inout at)? == 3
+            && word(in t, inout at)? == to_bits_f64(555.0)
+            && word(in t, inout at)? == to_bits_f64(5.0)
+            && word(in t, inout at)? == to_bits_f64(500.0)
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in "Logs")?
+            && word(in t, inout at)? == 2
+            && exact(in t, inout at, in SECOND)?
+            && word(in t, inout at)? == WARN
+    )
+}
+
+fn malformed(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != 7
+        || word(in t, inout at)? != INVALID
+        || word(in t, inout at)? != 0
+        || !nonempty(in t, inout at)?
+        || word(in t, inout at)? != 1
+        || word(in t, inout at)? != 1
+    {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout at)?;
+    let mut i = a;
+    for value in [0x40u8, 1u8, 0x6bu8, 1u8, 0x76u8] {
+        if t.try_get(i)? != value {
+            return Option::Some(false);
+        }
+        i = i +% 1;
+    }
+    Option::Some(
+        b -% a == HEADERS
+            && word(in t, inout at)? == INVALID
+            && contains(in t, inout at, in TOO_LARGE)?
+            && word(in t, inout at)? == 0
+    )
+}
+
+fn parent(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    Option::Some(b -% a == SPAN_WIDTH && read_u64_be(in t[a..b], 0)? == 1)
+}
+
+fn otlp(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !pair(in t, inout at)?
+        || word(in t, inout at)? != 2
+        || word(in t, inout at)? != TRACE_BYTES
+        || !parent(in t, inout at)?
+        || !exact(in t, inout at, in "")?
+        || !parent(in t, inout at)?
+    {
+        return Option::Some(false);
+    }
+    let end = word(in t, inout at)?;
+    let start = word(in t, inout at)?;
+    Option::Some(
+        end >= start
+            && end -% start == DURATION
+            && exact(in t, inout at, in EVENT)?
+            && exact(in t, inout at, in SCOPE)?
+            && pair(in t, inout at)?
+            && word(in t, inout at)? == 2
+            && pair(in t, inout at)?
+            && word(in t, inout at)? == WARN
+    )
+}
+
+pub fn grpc(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == ROUND_TRIP {
+        return trace(in t, inout at);
+    }
+    if name == MALFORMED {
+        return malformed(in t, inout at);
+    }
+    if name == FULL {
+        for expected in [1u64, 1u64, 1u64, 1u64, 1u64, EXHAUSTED, 1u64, 1u64, 1u64, 3u64] {
+            if word(in t, inout at)? != expected {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == BLOCKING {
+        for expected in [0u64, 1u64, 1u64, 2u64, 3u64, 0u64, 3u64, 1u64, 3u64] {
+            if word(in t, inout at)? != expected {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == UNAVAILABLE {
+        return Option::Some(word(in t, inout at)? == 1 && prefix(in t, inout at, in ENDPOINT)?);
+    }
+    if name == OTLP {
+        return otlp(in t, inout at);
+    }
+    if name == CAPACITY {
+        return exact(in t, inout at, in RESOURCE);
+    }
+    if name == TRACES {
+        return pair(in t, inout at);
+    }
+    Option::None
+}

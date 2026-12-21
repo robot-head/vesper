@@ -1,6 +1,15 @@
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//tools/bazel:anvil_local_test.bzl", "anvil_local_test")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
+
+_HOST = "//tests/integration/quarry-host:verdict"
+_DRIVER = [
+    "//tests/integration/host:runner.rs",
+    "//tests/integration/host:trace.rs",
+    "//tests/integration/host:verdict.rs",
+]
+_VERDICT = "//tests/integration/quarry:verdict"
 
 # The port-backed package.
 vesper_crate(
@@ -12,35 +21,18 @@ vesper_crate(
         "VESPER_PORT_OBJECT": "$(execpath :quarry_vesper)",
         "VESPER_PORT_GENERATED_BINDING": "$(execpath :quarry_vesper_binding)",
     },
-    # tests/lean_model.rs reads lean/QuarryWal.lean; Lean rejects symlinked
-    # runfiles outside --root, so it runs in a regular copy.
-    copy_test_cwd = ["test/lean_model"],
-    # tests/vesper_device.rs and tests/vesper_sim_device.rs build the Vesper
-    # device probes and run them against `FsDevice` and `SimDevice`, and
-    # src/store/log/vesper_differential.rs builds the store log probe and runs
-    # it against `StoreLog`, and src/store/pages/vesper_catalog_differential.rs
-    # runs the catalog probe against `Meta` and the free-space map, and
-    # tests/vesper_durable.rs runs the durable store probe against `Db`, and
-    # store/vesper_tree.rs builds the Vesper tree probe, and
-    # src/store/txns_diff.rs builds the Vesper transaction-table probe, and
-    # src/store/store_diff.rs builds the Vesper store probe; they
-    # find the shipped compiler on PATH.
+    # Library tests compare the Vesper catalog, store log, tree, store and
+    # transaction table with their host implementations.
+    extra_integration_compile_data = _DRIVER,
     extra_test_data = [
-        "//:lean",
         "//packages/vesper-quarry-catalog-probe:package",
-        "//packages/vesper-quarry-device-probe:package",
-        "//packages/vesper-quarry-durable-probe:package",
-        "//packages/vesper-quarry-pool-probe:package",
-        "//packages/vesper-quarry-sim-probe:package",
         "//packages/vesper-quarry-store-log-probe:package",
         "//packages/vesper-quarry-store-probe:package",
         "//packages/vesper-quarry-tree-probe:package",
         "//packages/vesper-quarry-txn-probe:package",
-        "//packages/vesper-quarry-wal-probe:package",
     ],
-    extra_test_path_binaries = ["//:vesper_shipped_compiler"],
-    # The differentials are library unit tests, which `extra_test_path_binaries`
-    # does not reach.
+    extra_test_path_binaries = [_HOST],
+    test_env = {"VESPER_QUARRY_HOST": "vesper-quarry-host-verdict"},
     test_path_binaries = {
         "vesper-quarry_unit_test": ["//:vesper_shipped_compiler"],
     },
@@ -131,7 +123,8 @@ rust_library(
 )
 
 # Port test binaries run from the runfiles root, so the fixtures are found
-# relative to it.
+# relative to it. The allocation invariant runs against this same object
+# through :example/quarry-observe in `aspect ci test-quarry`.
 PORT_TEST_ENV = {"CARGO_MANIFEST_DIR": "crates/vesper-quarry"}
 
 PORT_TEST_DATA = glob(["tests/fixtures/planner/**"])
@@ -139,11 +132,13 @@ PORT_TEST_DATA = glob(["tests/fixtures/planner/**"])
 [
     rust_test(
         name = name,
-        srcs = [src],
-        compile_data = [obj],
+        srcs = [src, "tests/host/verdict.rs"],
+        crate_root = src,
+        compile_data = [obj] + _DRIVER,
         crate_features = ["vesper-port"],
         crate_name = crate,
-        data = PORT_TEST_DATA,
+        data = PORT_TEST_DATA + [_HOST],
+        env = {"VESPER_QUARRY_HOST": "$(rootpath %s)" % _HOST},
         edition = "2021",
         rustc_env = PORT_TEST_ENV,
         rustc_flags = ["-Clink-arg=$(location %s)" % obj],
@@ -151,15 +146,14 @@ PORT_TEST_DATA = glob(["tests/fixtures/planner/**"])
         deps = [":port"],
     )
     for name, src, crate, obj, tags in [
-        ("port_sql_test", "tests/sql.rs", "sql", ":quarry_vesper", []),
-        ("port_planner_spec_test", "tests/planner_spec.rs", "planner_spec", ":quarry_vesper", []),
-        ("port_vector_test", "tests/vector.rs", "vector", ":quarry_vesper", []),
-        ("port_vector_join_test", "tests/vector_join.rs", "vector_join", ":quarry_vesper", []),
-        ("port_memory_test", "tests/port_memory.rs", "port_memory", ":quarry_vesper", []),
+        ("port_sql_test", "tests/host/sql.rs", "sql", ":quarry_vesper", []),
+        ("port_planner_spec_test", "tests/host/planner_spec.rs", "planner_spec", ":quarry_vesper", []),
+        ("port_vector_test", "tests/host/vector.rs", "vector", ":quarry_vesper", []),
+        ("port_vector_join_test", "tests/host/vector_join.rs", "vector_join", ":quarry_vesper", []),
     ] + [
         (
             "_port_%s_divergent.bin" % module,
-            "tests/%s.rs" % test,
+            "tests/host/%s.rs" % test,
             "%s_divergent_%s" % (test, module),
             ":quarry_vesper_divergent_" + module,
             ["manual"],
@@ -170,8 +164,6 @@ PORT_TEST_DATA = glob(["tests/fixtures/planner/**"])
             ("plan", "sql"),
             ("values", "sql"),
             ("stats", "planner_spec"),
-            ("page", "pages"),
-            ("crc", "pages"),
             ("wal", "durable"),
             ("internal", "store"),
             ("store_log", "store"),
@@ -182,19 +174,38 @@ PORT_TEST_DATA = glob(["tests/fixtures/planner/**"])
     ]
 ]
 
-rust_test(
+# Page and CRC observations use the same API adapter as the unedited suite.
+[
+    rust_binary(
+        name = "_port_%s_divergent.bin" % module,
+        srcs = glob(["examples/quarry-observe/*.rs"]),
+        compile_data = [":quarry_vesper_divergent_" + module],
+        crate_name = "pages_divergent_" + module,
+        crate_root = "examples/quarry-observe/main.rs",
+        edition = "2021",
+        rustc_flags = ["-Clink-arg=$(location :quarry_vesper_divergent_%s)" % module],
+        tags = ["manual"],
+        deps = [":port"],
+    )
+    for module in ["page", "crc"]
+]
+
+anvil_local_test(
     name = "port_divergence_detected",
-    srcs = ["tests/port_bazel.rs"],
-    data = [
-        "port/binding.rs",
-        ":quarry_vesper_binding",
-    ] + [":_port_%s_divergent.bin" % m for m in PORT_DIVERGENT] + PORT_TEST_DATA,
-    edition = "2021",
-    env = {
-        key: value
-        for key, value in [("VESPER_QUARRY_BINDING", "$(rootpath :quarry_vesper_binding)")] + [
-            ("VESPER_QUARRY_DIVERGENT_" + m.upper(), "$(rootpath :_port_%s_divergent.bin)" % m)
-            for m in PORT_DIVERGENT
+    binaries = {
+        target: variable
+        for target, variable in [
+            (_VERDICT, "VESPER_QUARRY_TEST"),
+            (_HOST, "VESPER_QUARRY_HOST"),
+        ] + [
+            (":_port_%s_divergent.bin" % module, "VESPER_QUARRY_DIVERGENT_" + module.upper())
+            for module in PORT_DIVERGENT
         ]
     },
+    data_bindings = {
+        ":quarry_vesper_binding": "VESPER_QUARRY_BINDING",
+        "port/binding.rs": "VESPER_QUARRY_COMMITTED",
+    },
+    runner = _VERDICT,
+    test_env = {"VESPER_QUARRY_DIVERGENCE": "1"},
 )

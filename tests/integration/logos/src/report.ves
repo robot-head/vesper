@@ -1,0 +1,126 @@
+use @vesper-test/host::wire::{block, word};
+use @vesper/json-doc::json::{Doc, failed, parse, root, str_is, unique_field};
+use self::artifacts::artifacts;
+use self::controls::controls;
+use self::fields::{
+    BUNDLE,
+    COMPLETE,
+    PROFILE,
+    RELEASE,
+    SOURCE_MANIFEST,
+    SPAWNS,
+    STATUS,
+    TOOLS,
+    document,
+    equal,
+    hash,
+    number,
+    observed,
+    text,
+};
+use self::models::models;
+
+const SCHEMA: u64 = 3;
+const MIN_SPAWNS: u64 = 7;
+const SCOPE: Str = "eligible_fresh_closure";
+const NOT_RUN: Str = "not_run";
+const LEAN_RELEASE: Str = "lean_release";
+const CHECKER: Str = "checker_blake3";
+const KERNEL: Str = "kernel_blake3";
+const COMPILER: Str = "compiler_blake3";
+const RUNTIME: Str = "compiler_runtime_manifest_blake3";
+const BUILD: Str = "build_output_manifest_blake3";
+const INVENTORY: Str = "control_inventory_blake3";
+const IMPORTS: Str = "control_import_manifest_blake3";
+const PINS: Str = "pins_blake3";
+const FIXES: Str = "known_fixes_blake3";
+const LEAN_COMMIT: Str = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
+
+fn successful(in d: Doc) -> Option[bool] {
+    let top = root(in d);
+    if number(in d, top, in "schema")? != SCHEMA
+        || !text(in d, top, in STATUS, in COMPLETE)
+        || !text(in d, top, in "scope", in SCOPE)
+        || !text(in d, top, in "axiom_audit", in NOT_RUN)
+        || !text(in d, top, in "implementation_proof_audit", in NOT_RUN)
+        || number(in d, top, in SPAWNS)? < MIN_SPAWNS
+    {
+        return Option::Some(false);
+    }
+    for field in ["timeouts", "crashes", "protocol_errors"] {
+        if number(in d, top, in field)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn identity(in t: Slice[u8], inout pos: u64, in d: Doc, tools: u64) -> Option[bool] {
+    let receipt = document(in t, inout pos)?;
+    let base = root(in receipt);
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    if !t[a..b].eq(in t[x..y])
+        || !hash(in d, unique_field(in d, tools, in "receipt_blake3"), in t[a..b])
+        || !text(in d, tools, in "profile", in PROFILE)
+        || !text(in d, tools, in LEAN_RELEASE, in RELEASE)
+        || !text(in receipt, base, in LEAN_RELEASE, in RELEASE)
+        || !text(in d, tools, in "lean_commit", in LEAN_COMMIT)
+    {
+        return Option::Some(false);
+    }
+    for key in ["os", "arch"] {
+        let (first, last) = block(in t, inout pos)?;
+        if first == last || !str_is(in d, unique_field(in d, tools, in key), in t[first..last]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        equal(in d, tools, in receipt, base, in CHECKER)
+            && equal(in d, tools, in receipt, base, in KERNEL)
+            && equal(in d, tools, in receipt, base, in COMPILER)
+            && equal(in d, tools, in receipt, base, in RUNTIME)
+            && equal(in d, tools, in receipt, base, in SOURCE_MANIFEST)
+            && equal(in d, tools, in receipt, base, in BUILD)
+            && equal(in d, tools, in receipt, base, in INVENTORY)
+            && equal(in d, tools, in receipt, base, in IMPORTS)
+            && equal(in d, tools, in receipt, base, in BUNDLE)
+    )
+}
+
+fn digest(in t: Slice[u8], inout pos: u64, in d: Doc, tools: u64, in key: Str) -> Option[bool] {
+    Option::Some(word(in t, inout pos)? != 0 && observed(in t, inout pos, in d, tools, in key)?)
+}
+
+pub fn replay(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != 1 {
+        return Option::Some(false);
+    }
+    let limit = word(in t, inout pos)?;
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a > limit {
+        return Option::Some(false);
+    }
+    let d = parse(in t[a..b]);
+    if failed(in d) || !successful(in d)? {
+        return Option::Some(false);
+    }
+    let top = root(in d);
+    let tools = unique_field(in d, top, in TOOLS);
+    if !identity(in t, inout pos, in d, tools)? {
+        return Option::Some(false);
+    }
+    let expected = document(in t, inout pos)?;
+    if !controls(in d, in expected)?
+        || !observed(in t, inout pos, in d, top, in "controls_blake3")?
+    {
+        return Option::Some(false);
+    }
+    Option::Some(
+        digest(in t, inout pos, in d, tools, in PINS)?
+            && digest(in t, inout pos, in d, tools, in FIXES)?
+            && digest(in t, inout pos, in d, tools, in BUNDLE)?
+            && models(in t, inout pos, in d)?
+            && artifacts(in t, inout pos, in d)?
+    )
+}

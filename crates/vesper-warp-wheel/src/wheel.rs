@@ -39,7 +39,7 @@
 //!   O(levels) per visited tick with work.
 //! * Memory: all entry storage, list heads and bitmaps are allocated in
 //!   [`Wheel::new`]; no later operation allocates (verified by the counting
-//!   allocator test in `tests/alloc.rs`).
+//!   allocator test in `tests/host/alloc.rs`).
 //!
 //! The tick counter is an absolute `u64` and never wraps inside the supported
 //! range ([`crate::MAX_TIME_NS`]); slot indices wrap modulo the ring size on

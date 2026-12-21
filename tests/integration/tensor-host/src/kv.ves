@@ -1,0 +1,131 @@
+use @vesper-std/bytes::read_u16_le;
+use @vesper-test/host::trace::{Reader, flag, frame, number, text};
+use self::pool::pages_for;
+
+const PAGES: Str = "real_bf16_payloads_span_pages_and_independent_sequences";
+const ROLLBACK: Str = "rollback_within_across_and_at_page_boundaries_then_reappend";
+const FAILURES: Str = "oom_shape_position_and_foreign_owner_leave_owners_and_bytes_intact";
+const REUSE: Str = "cancellation_reuse_and_checkpoints_cannot_cross_sequences";
+const LIMITS: Str = "config_products_limits_and_exact_bf16_lengths_are_checked";
+
+const POSITION: Str = "Position";
+const FOREIGN: Str = "ForeignOwner";
+const FOREIGN_RESULT: Str = "Err(ForeignOwner)";
+const SHAPE_RESULT: Str = "Err(Shape)";
+const NEGATE: u64 = 0xffff;
+const ELEMENTS: u64 = 6;
+const SECOND_HEAD: u64 = 3;
+const STRIDE: u64 = 7;
+const BF16_BYTES: u64 = 2;
+const REAPPENDS: u64 = 2;
+const BAD_SHAPES: u64 = 2;
+const BAD_CONFIGS: u64 = 8;
+const FIRST_SALT: u64 = 0x1234;
+const SECOND_SALT: u64 = 0x4321;
+
+fn payload(inout r: Reader, in data: Slice[u8], token: u64, salt: u64, first: u64) -> bool {
+    let block = frame(inout r, in data);
+    if block.hi -% block.lo != (ELEMENTS -% first) *% BF16_BYTES {
+        return false;
+    }
+    for i in first..ELEMENTS {
+        let expected = wrapping_u16(salt +% token *% STRIDE +% i);
+        let at = block.lo +% (i -% first) *% BF16_BYTES;
+        if read_u16_le(in data, at) != Option::Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sequence(inout r: Reader, in data: Slice[u8], len: u64, salt: u64) -> bool {
+    if number(inout r, in data) != len {
+        return false;
+    }
+    for token in 0..len {
+        for offset in [0u64, SECOND_HEAD] {
+            if !payload(inout r, in data, token, salt, offset)
+                || !payload(inout r, in data, token, salt ^ NEGATE, offset)
+            {
+                return false;
+            }
+        }
+    }
+    text(inout r, in data, in POSITION)
+}
+
+fn rollback(inout r: Reader, in data: Slice[u8]) -> bool {
+    for keep in [0, 1, 15, 16, 17, 31, 32] {
+        if !sequence(inout r, in data, keep, 0x3f80)
+            || number(inout r, in data) != pages_for(keep)
+            || !text(inout r, in data, in "Err(StaleCheckpoint)")
+        {
+            return false;
+        }
+        for n in 0..REAPPENDS {
+            if !payload(inout r, in data, keep +% n, 0xbc00, 0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn failures(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !text(inout r, in data, in "Err(OutOfPages)")
+        || number(inout r, in data) != 0
+        || !sequence(inout r, in data, 16, FIRST_SALT)
+        || !text(inout r, in data, in "Err(Position)")
+    {
+        return false;
+    }
+    for _ in 0..BAD_SHAPES {
+        if !text(inout r, in data, in SHAPE_RESULT) || !text(inout r, in data, in SHAPE_RESULT) {
+            return false;
+        }
+    }
+    sequence(inout r, in data, 1, FIRST_SALT)
+        && text(inout r, in data, in FOREIGN_RESULT)
+        && text(inout r, in data, in FOREIGN)
+        && text(inout r, in data, in FOREIGN)
+        && sequence(inout r, in data, 1, FIRST_SALT)
+        && sequence(inout r, in data, 1, SECOND_SALT)
+}
+
+pub fn kv(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == PAGES {
+        return sequence(inout r, in data, 33, 0x7f80)
+            && sequence(inout r, in data, 17, 0xff80)
+            && number(inout r, in data) == 5
+            && text(inout r, in data, in "Shape")
+            && sequence(inout r, in data, 17, 0xff80)
+            && number(inout r, in data) == 0
+            && number(inout r, in data) == 6;
+    }
+    if name == ROLLBACK {
+        return rollback(inout r, in data);
+    }
+    if name == FAILURES {
+        return failures(inout r, in data);
+    }
+    if name == REUSE {
+        return flag(inout r, in data, true)
+            && text(inout r, in data, in POSITION)
+            && text(inout r, in data, in FOREIGN_RESULT)
+            && sequence(inout r, in data, 1, 0)
+            && text(inout r, in data, in FOREIGN_RESULT)
+            && sequence(inout r, in data, 1, 0)
+            && sequence(inout r, in data, 1, 0x8000)
+            && text(inout r, in data, in "SequenceLimit");
+    }
+    if name == LIMITS {
+        for _ in 0..BAD_CONFIGS {
+            if !flag(inout r, in data, true) {
+                return false;
+            }
+        }
+        return text(inout r, in data, in "Err(TokenLimit)")
+            && sequence(inout r, in data, 1, 0x7fc1);
+    }
+    false
+}

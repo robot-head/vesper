@@ -1,0 +1,141 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::block_device::{IO_ERROR, OK, SECTORS, SECTOR_BYTES, UNSUPPORTED};
+use self::features::READ_ONLY;
+use self::fork::repeated;
+use self::queue::{NEEDS_RESET, completed, ready};
+use self::virtqueue::{ID_REPLY, READ_REPLY};
+
+const DURABILITY: Str = "block_read_write_flush_and_get_id";
+const ERRORS: Str = "block_errors_report_in_band_and_leave_the_disk_unchanged";
+const WRAP: Str = "ring_wraps_many_times_with_in_order_completion";
+const RESET: Str = "malformed_chains_set_needs_reset_and_reset_recovers";
+const DISK_ID: Str = "aether-disk-0";
+const WRITTEN: u8 = 0xab;
+const OLD_SECTOR: u8 = 3;
+const USED: u64 = 1;
+pub const CONFIG_CHANGE: u64 = 2;
+const DOUBLE_READ: u64 = SECTOR_BYTES +% READ_REPLY;
+const ROUNDS: u64 = 40;
+const REQUESTS: u64 = 2;
+const BROKEN: Str = "Err(DeviceNeedsReset)";
+
+fn identity(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let (start, end) = block(in t, inout pos)?;
+    let stop = start +% DISK_ID.as_bytes().len();
+    if end -% start != ID_REPLY || !t[start..stop].eq(in DISK_ID.as_bytes()) {
+        return Option::Some(false);
+    }
+    for i in stop..end {
+        if t.try_get(i)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn durability(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(
+        ready(in t, inout pos)?
+            && completed(in t, inout pos, 1)?
+            && word(in t, inout pos)? == OK
+            && word(in t, inout pos)? == 1
+            && (word(in t, inout pos)? & USED) != 0
+            && word(in t, inout pos)? == 0
+            && repeated(in t, inout pos, SECTOR_BYTES, WRITTEN)?
+            && repeated(in t, inout pos, SECTOR_BYTES, OLD_SECTOR)?
+            && completed(in t, inout pos, DOUBLE_READ)?
+            && repeated(in t, inout pos, SECTOR_BYTES, 2)?
+            && repeated(in t, inout pos, SECTOR_BYTES, WRITTEN)?
+            && word(in t, inout pos)? == OK
+            && completed(in t, inout pos, 1)?
+            && repeated(in t, inout pos, SECTOR_BYTES, WRITTEN)?
+            && completed(in t, inout pos, ID_REPLY)?
+            && identity(in t, inout pos)?
+            && word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == 1
+    )
+}
+
+fn errors(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    if b -% a != SECTORS *% SECTOR_BYTES {
+        return Option::Some(false);
+    }
+    for i in 0..(b -% a) {
+        if t.try_get(a +% i)? != wrapping_u8(i / SECTOR_BYTES) {
+            return Option::Some(false);
+        }
+    }
+    for status in [IO_ERROR, IO_ERROR, IO_ERROR, UNSUPPORTED] {
+        if !completed(in t, inout pos, 1)? || word(in t, inout pos)? != status {
+            return Option::Some(false);
+        }
+    }
+    if !completed(in t, inout pos, DOUBLE_READ)?
+        || word(in t, inout pos)? != IO_ERROR
+        || !completed(in t, inout pos, 1)?
+        || word(in t, inout pos)? != IO_ERROR
+    {
+        return Option::Some(false);
+    }
+    let (c, d) = block(in t, inout pos)?;
+    if !t[a..b].eq(in t[c..d])
+        || !ready(in t, inout pos)?
+        || (word(in t, inout pos)? & READ_ONLY) == 0
+        || !completed(in t, inout pos, 1)?
+        || word(in t, inout pos)? != IO_ERROR
+    {
+        return Option::Some(false);
+    }
+    let (e, f) = block(in t, inout pos)?;
+    Option::Some(t[a..b].eq(in t[e..f]))
+}
+
+fn wrap(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !ready(in t, inout pos)? {
+        return Option::Some(false);
+    }
+    for round in 0..ROUNDS {
+        for index in 0..REQUESTS {
+            if !completed(in t, inout pos, READ_REPLY)?
+                || word(in t, inout pos)? != (round +% index) % SECTORS
+            {
+                return Option::Some(false);
+            }
+        }
+        if word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout pos)? == ROUNDS *% REQUESTS)
+}
+
+pub fn storage(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == DURABILITY {
+        return durability(in t, inout pos);
+    }
+    if name == ERRORS {
+        return errors(in t, inout pos);
+    }
+    if name == WRAP {
+        return wrap(in t, inout pos);
+    }
+    if name == RESET {
+        return Option::Some(
+            ready(in t, inout pos)?
+                && exact(in t, inout pos, in "Err(Queue(UnauthorizedRange))")?
+                && (word(in t, inout pos)? & NEEDS_RESET) != 0
+                && (word(in t, inout pos)? & CONFIG_CHANGE) != 0
+                && exact(in t, inout pos, in BROKEN)?
+                && ready(in t, inout pos)?
+                && completed(in t, inout pos, READ_REPLY)?
+                && exact(in t, inout pos, in "Err(Queue(ReadAfterWrite))")?
+                && exact(in t, inout pos, in BROKEN)?
+        );
+    }
+    Option::None
+}

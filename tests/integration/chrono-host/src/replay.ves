@@ -1,0 +1,93 @@
+use @vesper-test/host::outcomes::{pairs, variant};
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+const CURSOR: Str = "vesper_replay_preserves_snapshot_errors_and_cursor_on_failure";
+const BATCH: Str = "vesper_replay_respects_batch_boundaries_and_stops_at_the_first_callback_error";
+const ERRORS: Str = "vesper_replay_rejects_bad_bundles_and_reports_truncated_lineage";
+const DIGEST: Str = "digest_records_of_modelled_effects_are_not_replayed";
+const SNAPSHOT: Str = "snapshot_stays_usable_when_only_its_marker_was_evicted";
+const RETRY: Str = "a_failed_tap_drain_never_duplicates_records_on_retry";
+const TIMES: Str = "tap_drain_preserves_transition_times_when_drained_at_end";
+const BUNDLE: Str = "Some(Bundle {";
+const LINEAGE: Str = "Some(Lineage(";
+const INDEX: Str = "Some(Index {";
+const SKIPPED: Str = "Ok(12)";
+const BLOCKED: Str = "Err(NotReplayable { lamport_seq: 4 })";
+const IMAGE: Str = "Ok(42)";
+const AFTER: Str = "Ok(45)";
+const TRANSITIONS: Str = "[0, 0, 0, 10, 10, 10, 10]";
+
+const SETTINGS: u64 = 16;
+const NEXT_SEQ: u64 = 5;
+const SNAPSHOT_MODES: u64 = 2;
+const QUERIES: u64 = 3;
+const IMPLEMENTATIONS: u64 = 2;
+const CALLBACKS: u64 = 71;
+const DEADLINE: u64 = 10;
+
+fn cursor(inout r: Reader, in data: Slice[u8]) -> bool {
+    // Four retention limits, two snapshot images, with and without redaction.
+    for _ in 0..SETTINGS {
+        let queries = (NEXT_SEQ +% 1) *% SNAPSHOT_MODES;
+        if !pairs(inout r, in data, queries +% 1)
+            || number(inout r, in data) != NEXT_SEQ
+            || number(inout r, in data) != NEXT_SEQ
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn batch(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..QUERIES {
+        if !same(inout r, in data) {
+            return false;
+        }
+        for _ in 0..IMPLEMENTATIONS {
+            for i in 0..CALLBACKS {
+                let fiber = number(inout r, in data);
+                let payload = frame(inout r, in data);
+                if fiber != i {
+                    return false;
+                }
+                for byte in data[payload.lo..payload.hi] {
+                    if widen_u64(byte) != fiber {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn replay(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == CURSOR {
+        return cursor(inout r, in data);
+    }
+    if name == BATCH {
+        return batch(inout r, in data);
+    }
+    if name == ERRORS {
+        return same(inout r, in data)
+            && variant(inout r, in data, in BUNDLE)
+            && variant(inout r, in data, in BUNDLE)
+            && variant(inout r, in data, in LINEAGE)
+            && variant(inout r, in data, in INDEX)
+            && number(inout r, in data) > 0;
+    }
+    if name == DIGEST {
+        return text(inout r, in data, in SKIPPED) && text(inout r, in data, in BLOCKED);
+    }
+    if name == SNAPSHOT {
+        return number(inout r, in data) == 2
+            && text(inout r, in data, in IMAGE)
+            && text(inout r, in data, in AFTER);
+    }
+    if name == RETRY {
+        return flag(inout r, in data, true)
+            && flag(inout r, in data, true)
+            && number(inout r, in data) == 1;
+    }
+    name == TIMES && number(inout r, in data) == DEADLINE && text(inout r, in data, in TRANSITIONS)
+}

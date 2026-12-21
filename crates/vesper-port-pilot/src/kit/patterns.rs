@@ -2,7 +2,7 @@
 //! written once against the kit API, so they run on both builds.
 //!
 //! (a) Owned handles: [`super::Counter`] and [`super::Tree`] are used as
-//!     ordinary Rust values (methods, `Drop`); see `tests/kit.rs`.
+//!     ordinary Rust values (methods, `Drop`); see `tests/host/kit.rs`.
 //! (b) Token slabs: [`TokenSlab`] keeps payloads in Rust and only `u64`
 //!     tokens in Vesper.
 //! (c) Sink closures: [`for_each_word`] turns a returned sequence into

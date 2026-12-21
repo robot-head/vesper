@@ -1,0 +1,142 @@
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number};
+use self::history::{Cut, WORD_BYTES, history};
+
+const EPOCHS: u64 = 3;
+const OVERLAP: u64 = 1;
+const TWO_OUTAGES: u64 = 2;
+const MIN_CLUSTER: u64 = 3;
+pub const MAX_PREFIX_BYTES: u64 = 64;
+pub const MAX_SEED: u64 = 18446744073709551615;
+
+pub copy struct Observed {
+    pub reused: bool,
+    pub wire: Span,
+}
+
+copy struct Recovery {
+    node: u64,
+    torn: u64,
+    reused: u64,
+    cut: u64,
+    opened: u64,
+    prefix: Span,
+}
+
+fn recovery(inout r: Reader, in data: Slice[u8]) -> Recovery {
+    let node = number(inout r, in data);
+    let torn = number(inout r, in data);
+    let reused = number(inout r, in data);
+    let cut = number(inout r, in data);
+    let opened = number(inout r, in data);
+    let prefix = frame(inout r, in data);
+    Recovery { node, torn, reused, cut, opened, prefix }
+}
+
+fn valid(
+    in data: Slice[u8],
+    item: Recovery,
+    deadline: u64,
+    elected: u64,
+    quiet: u64,
+    leader: u64,
+    previous: u64,
+    length: u64,
+    committed: Span,
+) -> bool {
+    let prefix = item.prefix;
+    let bytes = prefix.hi -% prefix.lo;
+    let words = bytes / WORD_BYTES;
+    item.node != leader
+        && deadline < item.cut
+        && item.cut <= elected
+        && item.cut < item.opened
+        && item.opened < quiet
+        && item.reused <= 1
+        && bytes % WORD_BYTES == 0
+        && words > previous
+        && length > words +% 1
+        && bytes <= committed.hi -% committed.lo
+        && data[prefix.lo..prefix.hi].eq(in data[committed.lo..(committed.lo +% bytes)])
+}
+
+pub fn report(inout r: Reader, in data: Slice[u8], nodes: u64, seed: u64) -> Option[Observed]
+    eff [Alloc] {
+    if number(inout r, in data) != seed
+        || number(inout r, in data) != nodes
+        || number(inout r, in data) == 0
+        || number(inout r, in data) == 0
+    {
+        return Option::None;
+    }
+    let committed = frame(inout r, in data);
+    if number(inout r, in data) != EPOCHS || (committed.hi -% committed.lo) % WORD_BYTES != 0 {
+        return Option::None;
+    }
+    let total = (committed.hi -% committed.lo) / WORD_BYTES;
+    let mut cuts = ChunkSeq::new[Cut]();
+    let mut first: u64 = 0;
+    let mut leader: u64 = 0;
+    let mut previous: u64 = 0;
+    let mut deadline: u64 = 0;
+    let mut reused = false;
+    for index in 0..EPOCHS {
+        let prior = number(inout r, in data);
+        if index == 0 {
+            first = prior;
+        } else if prior != leader {
+            return Option::None;
+        }
+        leader = number(inout r, in data);
+        let lost = index == OVERLAP && nodes == MIN_CLUSTER;
+        if !flag(inout r, in data, lost) || leader >= nodes || prior >= nodes {
+            return Option::None;
+        }
+        let elected = number(inout r, in data);
+        let quiet = number(inout r, in data);
+        let length = number(inout r, in data);
+        let expected: u64 = if index == OVERLAP { TWO_OUTAGES } else { 1 };
+        if number(inout r, in data) != expected || length > total {
+            return Option::None;
+        }
+        let a = recovery(inout r, in data);
+        if !valid(in data, a, deadline, elected, quiet, leader, previous, length, committed)
+            || a.node != prior
+            || (index == 0 && a.torn != (seed % MAX_PREFIX_BYTES) +% 1)
+        {
+            return Option::None;
+        }
+        let prefix = (a.prefix.hi -% a.prefix.lo) / WORD_BYTES;
+        cuts.push(Cut { client: index *% nodes +% prior, time: a.cut, prefix });
+        if index == OVERLAP {
+            let b = recovery(inout r, in data);
+            if !valid(in data, b, deadline, elected, quiet, leader, previous, length, committed)
+                || b.node != first
+                || a.cut >= b.cut
+                || b.cut >= a.opened
+                || a.opened >= b.opened
+                || (elected >= a.opened) != lost
+                || elected >= b.opened
+                || b.prefix.hi -% b.prefix.lo != a.prefix.hi -% a.prefix.lo
+            {
+                return Option::None;
+            }
+            reused = b.reused == 1;
+        }
+        previous = length;
+        deadline = quiet;
+    }
+    if previous != total || number(inout r, in data) != nodes {
+        return Option::None;
+    }
+    for _ in 0..nodes {
+        let view = frame(inout r, in data);
+        if !data[view.lo..view.hi].eq(in data[committed.lo..committed.hi]) {
+            return Option::None;
+        }
+    }
+    let wire = frame(inout r, in data);
+    if !r.valid || !history(in data, wire, committed, nodes, in cuts) {
+        return Option::None;
+    }
+    Option::Some(Observed { reused, wire })
+}

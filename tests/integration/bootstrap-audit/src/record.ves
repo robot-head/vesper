@@ -1,0 +1,126 @@
+// Exercise the evidence-directory reader on the tracked frontend, corpus
+// and parent lock. The runner is a tracked Vesper source; program files
+// below are evidence bytes, never executed.
+use @vesper-std/bytes::views::ends_with;
+use @vesper-std/fs::{IoError, read, remove_file, write};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use self::commands::{ACCEPTED, INVALID, check};
+use self::stage::{CHECKSUM, STRICT};
+use self::support::{concat, expect_bytes};
+
+const PROBE: Str = "lexer-byte-classes";
+const SOURCE: Str = ".ves";
+const CORPUS: Str = "/bootstrap/corpus/";
+const CORPUS_NAMES: Str = "ackermann\ncollatz\ndivide_by_zero\nfactorial_overflow\nfib\ngcd\nlets_negative\nmax3\npow_mod\nsum_squares\n";
+const SAMPLE: Str = "1234567890123";
+const OK: Str = "cross-backend gate: ok";
+const EVALUATED: Str = "/gcd.evaluated";
+const PROBE_VALUE: Str = "/lexer-byte-classes.evaluated";
+const PARSE: Str = "stage parse";
+
+fn file(in work: Str, in leaf: Str, in value: Str) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    write(in concat(in work, in leaf).as_str(), in value.as_bytes());
+}
+
+fn evidence(in work: Str, in name: Str, in result: Str) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let base = concat(in concat(in work, in "/").as_str(), in name);
+    file(in base.as_str(), in ".object", in concat(in "object ", in name).as_str());
+    file(in base.as_str(), in ".result", in result);
+    file(in base.as_str(), in ".evaluated", in result);
+    file(in base.as_str(), in ".verified", in concat(in "elf ", in name).as_str());
+    file(in base.as_str(), in ".verified.result", in result);
+}
+
+// The sorted corpus names must agree exactly with the committed transcript.
+pub fn programs(in root: Str, in work: Str) -> Option[String]
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let base = concat(in root, in CORPUS);
+    let files = list_dir(in base.as_str());
+    let mut labels = String::new();
+    let mut args = String::new();
+    for i in 0..entry_count(in files) {
+        let path = entry_path(in files, i)?;
+        if !ends_with(in path.as_bytes(), in SOURCE.as_bytes()) {
+            continue;
+        }
+        let name = path.as_str()[0..(path.len() -% SOURCE.len())];
+        labels.push_str(in name);
+        labels.push_str(in "\n");
+        args.push_str(in base.as_str());
+        args.push_str(in path.as_str());
+        args.push_str(in "\n");
+        evidence(in work, in name, in SAMPLE);
+    }
+    if !labels.as_bytes().eq(in CORPUS_NAMES.as_bytes()) {
+        return Option::None;
+    }
+    evidence(in work, in PROBE, in CHECKSUM);
+    Option::Some(args)
+}
+
+fn record(
+    in exe: Str,
+    in work: Str,
+    in root: Str,
+    in output: Str,
+    exit: i64,
+    in message: Str,
+) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut args = concat(in "record-stage1\n", in root);
+    args.push_str(in "\n.\nx86_64-unknown-linux-gnu\nseed\nbootstrap/byte-class-probe.ves\n");
+    args.push_str(in output);
+    check(in exe, in work, in args.as_str(), exit, in message)
+}
+
+pub fn recording(in exe: Str, in work: Str, in root: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    file(in work, in "/seed", in "seed");
+    if !record(in exe, in work, in root, in "first", ACCEPTED, in OK)
+        || !record(in exe, in work, in root, in "second", ACCEPTED, in OK)
+    {
+        return false;
+    }
+    let a = read(in concat(in work, in "/first").as_str());
+    let b = read(in concat(in work, in "/second").as_str());
+    if !a.as_slice().eq(in b.as_slice()) || !expect_bytes(in PARSE, in a.as_slice(), in STRICT) {
+        return false;
+    }
+    file(in work, in "/seed", in "other");
+    if !record(in exe, in work, in root, in "other", ACCEPTED, in OK)
+        || !check(
+            in exe,
+            in work,
+            in "compare-stage1-outcome\nfirst\nother",
+            ACCEPTED,
+            in "stale: seed_binary",
+        )
+    {
+        return false;
+    }
+    remove_file(in concat(in work, in "/fib.verified").as_str());
+    remove_file(in concat(in work, in "/fib.verified.result").as_str());
+    file(in work, in "/fib.unavailable", in "unsupported: sample refusal\n");
+    if !record(in exe, in work, in root, in "refusal", ACCEPTED, in "BackendUnavailable") {
+        return false;
+    }
+    let refused = read(in concat(in work, in "/refusal").as_str());
+    if !expect_bytes(
+        in PARSE,
+        in refused.as_slice(),
+        in "roundtrip true true parent true programs 11 cst 10 built 10 probe Some(7856525685952484840)\ncross Err(BackendUnavailable { program: \"fib\", reason: \"unsupported: sample refusal\" })",
+    ) {
+        return false;
+    }
+    file(in work, in EVALUATED, in "5");
+    if !record(in exe, in work, in root, in "invalid", INVALID, in "ResultMismatch") {
+        return false;
+    }
+    file(in work, in EVALUATED, in SAMPLE);
+    file(in work, in PROBE_VALUE, in "0");
+    if !record(in exe, in work, in root, in "invalid", INVALID, in "not the byte-class checksum") {
+        return false;
+    }
+    file(in work, in PROBE_VALUE, in CHECKSUM);
+    remove_file(in concat(in work, in "/gcd.result").as_str());
+    record(in exe, in work, in root, in "invalid", INVALID, in "differ from the corpus")
+}

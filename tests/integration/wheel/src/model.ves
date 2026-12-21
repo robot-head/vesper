@@ -1,0 +1,142 @@
+use @vesper-test/host::wire::{exact, word};
+use self::api::STALE_ERROR;
+
+const ASCII_A: u64 = 97;
+const ASCII_B: u64 = 98;
+const ASCII_C: u64 = 99;
+const MODEL: Str = "model";
+const FIFO: Str = "fifo";
+const TICK: Str = "tick";
+const RUNS: u64 = 40;
+const STEPS: u64 = 2000;
+const SHAPES: u64 = 7;
+const SEED_STRIDE: u64 = 1000;
+const EMPTY: u64 = 0;
+const FULL: u64 = 1;
+const CANCEL: u64 = 2;
+const ADVANCE: u64 = 3;
+const PAIR_BYTES: u64 = 16;
+const SAME_DEADLINE: u64 = 10;
+
+// Compare (deadline, payload) pairs from the public wheel and BTreeMap.
+// A poll retains order. The host sorts only the unordered final drains.
+fn pairs(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let count = word(in data, inout at)?;
+    if count > (data.len() -% at) / PAIR_BYTES {
+        return Option::None;
+    }
+    let start = at;
+    at = at +% count *% PAIR_BYTES;
+    let end = at;
+    if word(in data, inout at)? != count {
+        return Option::None;
+    }
+    let mut cursor = start;
+    while cursor < end {
+        if word(in data, inout cursor)? != word(in data, inout at)? {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn same_word(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let actual = word(in data, inout at)?;
+    Option::Some(actual == word(in data, inout at)?)
+}
+
+fn step(in data: Slice[u8], inout at: u64, capacity: u64) -> Option[bool] {
+    let op = word(in data, inout at)?;
+    if op == FULL {
+        if word(in data, inout at)? != capacity || !same_word(in data, inout at)? {
+            return Option::None;
+        }
+    } else if op == CANCEL {
+        if !same_word(in data, inout at)? || !same_word(in data, inout at)? {
+            return Option::None;
+        }
+    } else if op == ADVANCE {
+        if !pairs(in data, inout at)? {
+            return Option::None;
+        }
+    } else if op != EMPTY {
+        return Option::None;
+    }
+    let stale = word(in data, inout at)?;
+    if stale > 1 || (stale == 1 && !exact(in data, inout at, in STALE_ERROR)?) {
+        return Option::None;
+    }
+    let size = word(in data, inout at)?;
+    if size != word(in data, inout at)? || size > capacity {
+        return Option::None;
+    }
+    let now = word(in data, inout at)?;
+    if size == 0 {
+        return Option::Some(word(in data, inout at)? == 0);
+    }
+    let earliest = word(in data, inout at)?;
+    if word(in data, inout at)? != 1 {
+        return Option::None;
+    }
+    let hint = word(in data, inout at)?;
+    Option::Some(hint <= earliest || hint <= now)
+}
+
+fn reference(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let shape = word(in data, inout at)?;
+    if shape >= SHAPES {
+        return Option::None;
+    }
+    for seed in 0..RUNS {
+        if word(in data, inout at)? != seed *% SEED_STRIDE +% shape {
+            return Option::None;
+        }
+        let capacity = word(in data, inout at)?;
+        for i in 0..STEPS {
+            if !step(in data, inout at, capacity)? {
+                return Option::None;
+            }
+        }
+        if !pairs(in data, inout at)? {
+            return Option::None;
+        }
+        let live = word(in data, inout at)?;
+        for i in 0..live {
+            if !exact(in data, inout at, in STALE_ERROR)? {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn model(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == MODEL {
+        return reference(in data, inout at);
+    }
+    if name == FIFO {
+        if word(in data, inout at)? != SAME_DEADLINE +% 1
+            || word(in data, inout at)? != 999
+            || word(in data, inout at)? != 100
+        {
+            return Option::None;
+        }
+        for id in 0..SAME_DEADLINE {
+            if word(in data, inout at)? != 1000 || word(in data, inout at)? != id {
+                return Option::None;
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == TICK {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == ASCII_B
+                && word(in data, inout at)? == 1
+                && word(in data, inout at)? == ASCII_C
+                && word(in data, inout at)? == ASCII_A
+                && word(in data, inout at)? == 1
+        );
+    }
+    Option::None
+}
