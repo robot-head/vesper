@@ -1,0 +1,138 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+
+const CONVERGE: Str = "loops_that_change_state_converge_only_with_widening";
+const ITERATORS: Str = "iterators_and_loops_run_to_the_expected_values";
+const PRECISE: Str = "widened_precise_scalars_are_not_widened";
+const KERNEL: Str = "kernel_runs_iterators_and_widened_loops_identically";
+const DANGLING: Str = "iterator_pointers_die_with_their_iterator";
+const RECREATED: Str = "a_recreated_iterator_does_not_bound_its_loop";
+const REJECT: Str = "kernel_rejects_dangling_iterator_pointers_and_accepts_the_recreated_loop";
+
+const LIMIT: Str = "complexity.limit";
+const UNBOUNDED: Str = "loop.unbounded";
+const MEMORY: Str = "mem.";
+const REGISTER: Str = "reg.";
+const TOO_LARGE: Str = "BPF program is too large";
+const INVALID: Str = "invalid mem access 'scalar'";
+const WIDENED_CASES: u64 = 3;
+const BUDGET: u64 = 1000;
+const VALUE_BYTES: u64 = 64;
+const WORD_BYTES: u64 = 8;
+const ITERATIONS: u64 = 1000;
+const INCREMENT: u64 = 3;
+
+fn converge(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..WIDENED_CASES {
+        if !text(inout r, in data, in LIMIT)
+            || number(inout r, in data) == 0
+            || number(inout r, in data) >= BUDGET
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn map_value(inout r: Reader, in data: Slice[u8]) -> bool {
+    number(inout r, in data) == WORD_BYTES && number(inout r, in data) == ITERATIONS *% INCREMENT
+}
+
+fn written(inout r: Reader, in data: Slice[u8]) -> bool {
+    let v = frame(inout r, in data);
+    if !r.valid || v.hi -% v.lo != VALUE_BYTES {
+        return false;
+    }
+    for b in data[v.lo..v.hi] {
+        if b != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn run(inout r: Reader, in data: Slice[u8], expected: u64) -> bool {
+    flag(inout r, in data, true)
+        && number(inout r, in data) == expected
+        && number(inout r, in data) == expected
+}
+
+fn log_has(inout r: Reader, in data: Slice[u8], in message: Str) -> bool {
+    let area = frame(inout r, in data);
+    if !r.valid {
+        return false;
+    }
+    match find(in data[area.lo..area.hi], in message.as_bytes()) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn kernel(inout r: Reader, in data: Slice[u8]) -> bool {
+    let available = number(inout r, in data);
+    available == 0
+        || (available == 1
+            && run(inout r, in data, 45)
+            && run(inout r, in data, 0)
+            && run(inout r, in data, 499500)
+            && run(inout r, in data, 2)
+            && same(inout r, in data)
+            && run(inout r, in data, 20)
+            && run(inout r, in data, 144)
+            && log_has(inout r, in data, in TOO_LARGE))
+}
+
+fn pointer(inout r: Reader, in data: Slice[u8]) -> bool {
+    let area = frame(inout r, in data);
+    r.valid
+        && (starts_with(in data[area.lo..area.hi], in MEMORY.as_bytes())
+            || starts_with(in data[area.lo..area.hi], in REGISTER.as_bytes()))
+}
+
+fn bounds(inout r: Reader, in data: Slice[u8]) -> bool {
+    let area = frame(inout r, in data);
+    r.valid
+        && (data[area.lo..area.hi].eq(in UNBOUNDED.as_bytes())
+            || data[area.lo..area.hi].eq(in LIMIT.as_bytes()))
+}
+
+fn reject(inout r: Reader, in data: Slice[u8]) -> bool {
+    let available = number(inout r, in data);
+    available == 0
+        || (available == 1
+            && log_has(inout r, in data, in INVALID)
+            && log_has(inout r, in data, in INVALID)
+            && flag(inout r, in data, true))
+}
+
+pub fn kfuncs_widening(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == CONVERGE {
+        return converge(inout r, in data);
+    }
+    if name == ITERATORS {
+        return number(inout r, in data) == 45
+            && number(inout r, in data) == 0
+            && number(inout r, in data) == 0
+            && number(inout r, in data) == 2
+            && map_value(inout r, in data)
+            && number(inout r, in data) == 20;
+    }
+    if name == PRECISE {
+        return text(inout r, in data, in LIMIT)
+            && number(inout r, in data) == 2
+            && written(inout r, in data);
+    }
+    if name == KERNEL {
+        return kernel(inout r, in data);
+    }
+    if name == DANGLING {
+        return pointer(inout r, in data) && pointer(inout r, in data);
+    }
+    if name == RECREATED {
+        return bounds(inout r, in data);
+    }
+    if name == REJECT {
+        return reject(inout r, in data);
+    }
+    false
+}

@@ -274,14 +274,17 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 
 ## Command-line replays
 
-Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
-`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
-`@vesper-test/cli` (`packages/vesper-test-cli`). `vesper-cli-tests` keeps a Rust
-test file only while some of its tests are not
-in a golden. A file is deleted when every test of it passes on the
-recording compiler and every invocation it makes (the compiler, a C compiler
-or archiver, a program the build produced) is a row under `tests/cli/`, with
-the files the runs wrote. The packages `tests/cli/tools-1` to `tools-12` replay the Vesper tool executables
+The replay packages under `tests/cli/` hold call recordings and a `main`
+that checks them with `replay_all` from `@vesper-test/cli`
+(`packages/vesper-test-cli`). It takes the compiler path (`$VESPER`),
+repository root (`$VESPER_REPO`), recording bytes and minimum row count.
+A session can include the
+Vesper compiler, a C compiler or archiver and a program the build produces.
+The rows record the invocations and the files they write. Suites that need
+to check properties of live output can run direct assertions alongside
+recorded cases.
+
+The packages `tests/cli/tools-1` to `tools-12` replay the Vesper tool executables
 (`vesper-attest`, `vesper-audit`, `vesper-cas`, `vesper-fuzz`, `vesper-grammar`,
 `vesper-highlight`, `vesper-json`, `vesper-migrate`, `vesper-publish`, `vesper-refute`,
 `vesper-replay`, `vesper-resolve`, `vesper-sbom`, `vesper-semver`, `vesper-shot`,
@@ -325,6 +328,24 @@ preserve an index and which transitions the checker rejects or declines.
 The 42 alias calls and 53 language calls include multi-package fixtures.
 The value enum import uses a relative path to a sibling package so the
 replay can restore both packages in one scratch directory.
+
+`tests/cli/editor-recovery` checks causal diagnostics and language
+server recovery with complete framed requests and replies. The macro
+preview and tuple suites in `tests/cli/editor-macros` and
+`tests/cli/editor-tuples` check the current buffer version, original
+source spans and the effects of generated calls. They compare 30
+shared source fixtures with the inputs of the recorded sessions.
+`tests/cli/source-rewrite` checks evaluation and both forms of emitted
+HIR across constant folding, arithmetic overflow and a 513-node tree
+that exceeds the optimizer's input budget.
+
+`tests/cli/package-policy` runs 127 compiler commands covering interface
+compatibility, release policy, resolution and guarded upgrades, offline
+audits, and CycloneDX inventories. It verifies the bytes of the lockfiles
+and inventories, including reordered inputs and the explicit inventory
+path. Locked resolution also checks that the lockfile keeps its identity,
+modification time and permissions. The oversized audit catalog contains
+one more byte than the 1 MiB limit.
 
 `tests/cli/regions` checks allocation and rewind, region arguments,
 payload ownership and sequence growth. It also checks capability names
@@ -414,6 +435,15 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   are text. A row with an `o` token, empty or not, also requires that no other
   file in the scratch directory was created or changed, so a lock file that
   must stay as it was, or must not appear, is checked.
+- With `o`, a row may also require `p` to catch deleted inputs and
+  `e<count>` to check the number of entries directly under the scratch
+  directory, including directories. `p<hex name>` additionally checks
+  that the named regular file in that directory keeps the same identity,
+  size, modification time and permissions. `r<hex name>` sets the file
+  read-only before the command and requires the same checks.
+- `t<milliseconds>` shortens the command deadline. For a command with
+  standard input, the replay reserves the input write timeout inside
+  that deadline before waiting for the process to exit.
 
 An `exec` row runs with `VESPER_COMPILER` set to the compiler under test, as
 `vesper <tool>` sets it, and with `HOME` set to `$S/.home/<leaf>`, where `<leaf>` is the

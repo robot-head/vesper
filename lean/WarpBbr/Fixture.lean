@@ -3,8 +3,8 @@ import WarpBbr
 /-!
 Stdin driver for the executable Lean model using a batch of input lines.
 
-Build and run (the Rust test `crates/vesper-warp-bbr/tests/lean_model.rs`
-does this):
+`tests/integration/warp-bbr/src/lean_model.ves` builds and runs the fixture
+with the following commands.
 
 ```sh
 (cd lean && lean -o "$out/WarpBbr.olean" WarpBbr.lean)

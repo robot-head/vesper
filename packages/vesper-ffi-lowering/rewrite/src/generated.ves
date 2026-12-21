@@ -117,7 +117,7 @@ fn max2(a: u32, b: u32) -> u32 {
 }
 
 // The text of state symbol `sym` as an `Ast` name.
-fn ast_sym(inout dst.{names}: Ast, in state: S, sym: u32) -> u32 {
+pub fn ast_sym(inout dst.{names}: Ast, in state: S, sym: u32) -> u32 {
     if sym == NONE {
         return NONE;
     }
@@ -349,12 +349,12 @@ fn expr_row(inout dst.{exprs}: Ast, kind: u8, start: u32, end: u32, a: u32, b: u
 }
 
 // `{ self.address() }`.
-fn pinned_address_body(inout dst.{exprs}: Ast, self_name: u32, address: u32) -> u32 {
+fn pinned_address_body(inout dst.{exprs}: Ast, self_name: u32, address: u32, base: u32) -> u32 {
     let receiver = expr_row(
         inout dst,
         EX_NAME,
-        PINNED_CALL_START,
-        PINNED_SELF_END,
+        base +% PINNED_CALL_START,
+        base +% PINNED_SELF_END,
         self_name,
         none(),
         none(),
@@ -362,14 +362,30 @@ fn pinned_address_body(inout dst.{exprs}: Ast, self_name: u32, address: u32) -> 
     let callee = expr_row(
         inout dst,
         EX_FIELD,
-        PINNED_CALL_START,
-        PINNED_FIELD_END,
+        base +% PINNED_CALL_START,
+        base +% PINNED_FIELD_END,
         receiver,
         address,
         none(),
     );
-    let call = expr_row(inout dst, EX_CALL, PINNED_CALL_START, PINNED_CALL_END, callee, 0, 0);
-    expr_row(inout dst, EX_BLOCK, PINNED_BLOCK_START, PINNED_BLOCK_END, 0, call, none())
+    let call = expr_row(
+        inout dst,
+        EX_CALL,
+        base +% PINNED_CALL_START,
+        base +% PINNED_CALL_END,
+        callee,
+        0,
+        0,
+    );
+    expr_row(
+        inout dst,
+        EX_BLOCK,
+        base +% PINNED_BLOCK_START,
+        base +% PINNED_BLOCK_END,
+        0,
+        call,
+        none(),
+    )
 }
 
 // One past the largest item `end` of the module (`Generated::append`'s first
@@ -516,6 +532,7 @@ pub fn append_generated(
     pass2: bool,
     in insts: ChunkSeq[Inst],
     in lens: ChunkSeq[u64],
+    checking: bool,
 ) {
     let structs = sorted_struct_rows(in state);
     for i in 0..structs.len() {
@@ -609,8 +626,17 @@ pub fn append_generated(
         let u64_ty = state.ty_name(sym8(SC_U64));
         let result = ast_type(inout dst, in state, u64_ty);
         let address = named_sym(inout dst, in "address");
-        let body = pinned_address_body(inout dst, self_name, address);
-        let method = fn_row(inout dst, address, param_list, result, body, 0, 0);
+        // In a checked package the generated receiver must not alias a
+        // source span or count as an unconsumed linear value outside any
+        // function. The standalone declaration dump uses relative spans.
+        let base = if checking { next_const_span(in dst) } else { 0 };
+        let end = if checking {
+            base +% PINNED_BLOCK_END
+        } else {
+            0
+        };
+        let body = pinned_address_body(inout dst, self_name, address, base);
+        let method = fn_row(inout dst, address, param_list, result, body, base, end);
         let methods_mark = dst.list_mark();
         dst.list_word(method);
         let method_list = dst.finish_list(methods_mark);

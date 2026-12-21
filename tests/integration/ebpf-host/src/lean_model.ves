@@ -1,0 +1,207 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, flag, frame, number, text};
+use @vesper-test/lean-audit::report;
+use @vesper-test/lean-audit::names::{
+    LINE_FEED,
+    Names,
+    code,
+    includes,
+    insert,
+    inventory,
+    names,
+    same_members,
+};
+
+const SOURCE: Str = "source_is_complete";
+const CHECK: Str = "lean_checks_and_fixture_matches_the_program";
+const FIXTURE: Str = "fixture_rows_run_in_the_interpreter";
+const BOUNDS: Str = "bounds_model_verdicts_match_the_verifiers";
+
+const SORRY: Str = "sorry";
+const ADMIT: Str = "admit";
+const OFFSET_COUNT: u64 = 8;
+const PACKETS: u64 = 21;
+const MIN_PACKET: u64 = 54;
+const MIN_IHL: u64 = 5;
+const WORD_BYTES: u64 = 4;
+const FIRST_REG: u64 = 2;
+const LAST_REG: u64 = 8;
+const LENGTHS: u64 = 8;
+const PASS: u64 = 2;
+const MEMORY: Str = "mem.";
+const CODES: Str = "[2, 2, 1, 1, 2, 2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 2, 1, 2, 2, 2]";
+const VALUES: Str = "\"fixture: ";
+const DECISIONS: Str = "\"bounds: ";
+const QUOTE: u8 = 34;
+const PRINTED: u8 = 39;
+
+fn required(inout want: Names) -> bool {
+    insert(inout want, in "Vesper.EbpfFirewall.reads_within_checked_bounds".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.short_packets_pass".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.filter_action".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.drop_iff_spec".as_bytes())
+        && insert(
+            inout want,
+            in "Vesper.EbpfFirewall.syn_mitigator_never_drops_ack_packets".as_bytes(),
+        )
+        && insert(inout want, in "Vesper.EbpfFirewall.only_syn_only_packets_are_counted".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.count_increments_by_one".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.Bounds.step_sound".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.Bounds.run_sound".as_bytes())
+        && insert(inout want, in "Vesper.EbpfFirewall.Bounds.accepted_in_bounds".as_bytes())
+}
+
+fn source(inout r: Reader, in data: Slice[u8]) -> bool {
+    let raw = frame(inout r, in data);
+    if !r.valid {
+        return false;
+    }
+    let src = data[raw.lo..raw.hi];
+    if find(in src, in SORRY.as_bytes()).is_some() || find(in src, in ADMIT.as_bytes()).is_some() {
+        return false;
+    }
+    let filtered = match code(in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let claims = match inventory(in filtered.as_slice(), false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut expected = names();
+    if !required(inout expected)
+        || !includes(in claims.declared, in expected)
+        || !same_members(in expected, in claims.printed)
+    {
+        return false;
+    }
+    for _ in 0..OFFSET_COUNT {
+        let row = frame(inout r, in data);
+        if !r.valid
+            || row.hi == row.lo
+            || find(in filtered.as_slice(), in data[row.lo..row.hi]).is_none()
+        {
+            return false;
+        }
+    }
+    number(inout r, in data) == PACKETS
+}
+
+fn fixture(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..PACKETS {
+        let ihl = number(inout r, in data);
+        let options = if ihl > MIN_IHL { ihl -% MIN_IHL } else { 0 };
+        if number(inout r, in data) != MIN_PACKET +% WORD_BYTES *% options {
+            return false;
+        }
+    }
+    text(inout r, in data, in CODES)
+}
+
+fn table(in line: Slice[u8], in prefix: Str, in printed: Slice[u8]) -> bool {
+    line.len() == prefix.len() +% printed.len() +% 1
+        && starts_with(in line, in prefix.as_bytes())
+        && line[prefix.len()..(line.len() -% 1)].eq(in printed)
+        && line.try_get(line.len() -% 1) == Option::Some(QUOTE)
+}
+
+fn check(inout r: Reader, in data: Slice[u8]) -> bool {
+    let available = number(inout r, in data);
+    if available == 0 {
+        return true;
+    }
+    if available != 1 || !flag(inout r, in data, true) {
+        return false;
+    }
+    let stdout = frame(inout r, in data);
+    let verdicts = frame(inout r, in data);
+    let mut expected = names();
+    if !r.valid || !required(inout expected) || !fixture(inout r, in data) {
+        return false;
+    }
+    let output = data[stdout.lo..stdout.hi];
+    if !report(in output, in expected, true) {
+        return false;
+    }
+    let mut got_codes = false;
+    let mut got_bounds = false;
+    let mut pos: u64 = 0;
+    while pos < output.len() {
+        let end = pos
+            +% output[pos..output.len()].find_byte(LINE_FEED).unwrap_or(output.len() -% pos);
+        let line = output[pos..end];
+        if table(in line, in VALUES, in CODES.as_bytes()) && !got_codes {
+            got_codes = true;
+        } else if table(in line, in DECISIONS, in data[verdicts.lo..verdicts.hi]) && !got_bounds {
+            got_bounds = true;
+        } else if line.try_get(0) != Option::Some(PRINTED) {
+            return false;
+        }
+        pos = end +% 1;
+    }
+    got_codes && got_bounds
+}
+
+fn bounds(inout r: Reader, in data: Slice[u8]) -> bool {
+    let n = number(inout r, in data);
+    if number(inout r, in data) != n {
+        return false;
+    }
+    let kernel = number(inout r, in data);
+    if kernel > 1 {
+        return false;
+    }
+    let mut accepted = false;
+    let mut rejected = false;
+    let mut i: u64 = 0;
+    while i < n {
+        let regs = number(inout r, in data);
+        let mut j: u64 = 0;
+        while j < regs {
+            let reg = number(inout r, in data);
+            if reg < FIRST_REG || reg > LAST_REG {
+                return false;
+            }
+            j = j +% 1;
+        }
+        let expected = number(inout r, in data);
+        if !r.valid || expected > 1 || number(inout r, in data) != expected {
+            return false;
+        }
+        if expected == 1 {
+            accepted = true;
+            for _ in 0..LENGTHS {
+                if number(inout r, in data) != PASS {
+                    return false;
+                }
+            }
+        } else {
+            rejected = true;
+            if !variant(inout r, in data, in MEMORY) {
+                return false;
+            }
+        }
+        if kernel == 1 && number(inout r, in data) != expected {
+            return false;
+        }
+        i = i +% 1;
+    }
+    accepted && rejected
+}
+
+pub fn lean_model(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == SOURCE {
+        return source(inout r, in data);
+    }
+    if name == CHECK {
+        return check(inout r, in data);
+    }
+    if name == FIXTURE {
+        return fixture(inout r, in data);
+    }
+    if name == BOUNDS {
+        return bounds(inout r, in data);
+    }
+    false
+}

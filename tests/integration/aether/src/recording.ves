@@ -1,0 +1,172 @@
+use @vesper-std/bytes::{read_u32_le, read_u64_le};
+use @vesper-test/host::wire::{block, word};
+use self::kvm::{SKIP, refused};
+
+const NAME: Str = "prefetch_and_fault_order_match_linux";
+const EXAMPLES: Str = "concurrent_record_examples";
+const MAGIC: Str = "AFR1";
+pub const WORD: u64 = 8;
+pub const COUNTERS: u64 = 6;
+const RECORD: u64 = WORD * COUNTERS;
+const RACES: u64 = WORD * 3;
+const FRESH: u64 = WORD * 5;
+const INDEX: u64 = 4;
+const PAGES: u64 = 1024;
+const WORKERS: u64 = 4;
+const BITS: u64 = 64;
+const SPARSE: u64 = 703;
+const TOUCHES: u64 = 13;
+const PAIR: u64 = 2;
+const CASES: u64 = 6;
+const EMPTY: u64 = 3;
+const REPEAT: u64 = 4;
+const SHUFFLED: u64 = 4;
+const INVALID: u64 = 3;
+
+// Reconstruct the cold page set in bounded groups. Fault delivery can
+// reorder and duplicate pages, so equality of the counts alone is not enough.
+fn bitmap(in order: Slice[u8], base: u64) -> Option[u64] {
+    let mut mask = 0u64;
+    for i in 0..(order.len() / INDEX) {
+        let page = widen_u64(read_u32_le(in order, i *% INDEX)?);
+        if page >= PAGES {
+            return Option::None;
+        }
+        if page >= base && page < base +% BITS {
+            mask = mask | wrapping_shl_u64(1, wrapping_u32(page -% base));
+        }
+    }
+    Option::Some(mask)
+}
+
+fn resolved(in frame: Slice[u8]) -> Option[u64] {
+    let mut pos = MAGIC.as_bytes().len() +% RECORD;
+    if frame.len() < pos +% RECORD || !frame[0..MAGIC.as_bytes().len()].eq(in MAGIC.as_bytes()) {
+        return Option::None;
+    }
+    let faults = word(in frame, inout pos)?;
+    let copied = word(in frame, inout pos)?;
+    let zeroed = word(in frame, inout pos)?;
+    let raced = word(in frame, inout pos)?;
+    let continued = word(in frame, inout pos)?;
+    let prefetched = word(in frame, inout pos)?;
+    if faults > PAGES *% WORKERS
+        || frame.len() -% pos != faults *% INDEX
+        || copied > PAGES
+        || zeroed > PAGES
+        || continued > PAGES
+        || raced > faults
+        || faults -% raced != copied +% zeroed +% continued
+        || prefetched != 0
+    {
+        return Option::None;
+    }
+    Option::Some(faults -% raced)
+}
+
+fn records(in actual: Slice[u8], in expected: Slice[u8], concurrent: bool) -> Option[bool] {
+    let total = resolved(in expected)?;
+    if !concurrent {
+        return Option::Some(actual.eq(in expected));
+    }
+    let demand = MAGIC.as_bytes().len() +% RECORD;
+    let order = demand +% RECORD;
+    if resolved(in actual)? != total
+        || !actual[0..demand].eq(in expected[0..demand])
+        || !actual[demand +% WORD..demand +% RACES].eq(in expected[demand +% WORD..demand +% RACES])
+        || !actual[demand +% RACES +% WORD..order].eq(in expected[demand +% RACES +% WORD..order])
+    {
+        return Option::Some(false);
+    }
+    let mut unique = 0u64;
+    for group in 0..(PAGES / BITS) {
+        let mut mask = bitmap(in actual[order..actual.len()], group *% BITS)?;
+        if mask != bitmap(in expected[order..expected.len()], group *% BITS)? {
+            return Option::Some(false);
+        }
+        while mask != 0 {
+            mask = mask & (mask -% 1);
+            unique = unique +% 1;
+        }
+    }
+    Option::Some(unique == total)
+}
+
+fn compare(in t: Slice[u8], inout pos: u64, concurrent: bool, index: u64) -> Option[bool] {
+    let repeat = !concurrent && index >= REPEAT;
+    let hot = if index == REPEAT { SPARSE } else { PAGES };
+    if repeat && word(in t, inout pos)? != hot {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    let pages = if index == EMPTY {
+        0u64
+    } else if concurrent && index == SHUFFLED {
+        PAGES
+    } else {
+        TOUCHES
+    };
+    let reads = if concurrent { pages *% WORKERS } else { pages };
+    if b -% a != reads *% PAIR {
+        return Option::Some(false);
+    }
+    for i in 0..reads {
+        let offset = a +% i *% PAIR;
+        if t.try_get(offset)? != t.try_get(offset +% 1)? {
+            return Option::Some(false);
+        }
+    }
+    let (x, y) = block(in t, inout pos)?;
+    let (u, v) = block(in t, inout pos)?;
+    if repeat
+        && (read_u64_le(in t[x..y], MAGIC.as_bytes().len() +% RACES)? != hot
+            || read_u64_le(in t[x..y], MAGIC.as_bytes().len() +% FRESH)? != 0)
+    {
+        return Option::Some(false);
+    }
+    records(in t[u..v], in t[x..y], concurrent)
+}
+
+// Arrival order and a raced duplicate may vary. A different resolved
+// page, a bad race count or an index outside the image must fail.
+fn examples(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    for accepted in [true, false, false, false, false] {
+        let (x, y) = block(in t, inout pos)?;
+        if (records(in t[x..y], in t[a..b], true) == Option::Some(true)) != accepted {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn recording(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == EXAMPLES {
+        return examples(in t, inout pos);
+    }
+    if name != NAME {
+        return Option::None;
+    }
+    let required = word(in t, inout pos)?;
+    if required > 1 {
+        return Option::Some(false);
+    }
+    for concurrent in [false, false, true, true] {
+        let count = if concurrent { CASES -% 1 } else { CASES };
+        for index in 0..count {
+            let status = word(in t, inout pos)?;
+            if status == SKIP && required == 0 {
+                continue;
+            }
+            if status != 0 || !compare(in t, inout pos, concurrent, index)? {
+                return Option::Some(false);
+            }
+        }
+        for _invalid in 0..INVALID {
+            if !refused(in t, inout pos)? {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}

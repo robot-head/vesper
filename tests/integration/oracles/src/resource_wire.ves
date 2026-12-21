@@ -1,0 +1,131 @@
+use @vesper-std/bytes::read_u32_le;
+use @vesper-test/host::wire::{block, exact, word};
+
+const SHORT_IO: u64 = 5;
+const HEADER: u64 = 4;
+const BAD_LENGTHS: u64 = 3;
+const INVALID_REQUESTS: u64 = 14;
+const BAD_DECIMALS: u64 = 9;
+const BAD_TREES: u64 = 5;
+const MALFORMED_SOURCES: u64 = 4;
+const INVALID_REPLIES: u64 = 5;
+const EMPTY_BYE: Str = r#"[1,"bye",0,[0,0,0,0,0,0,0]]"#;
+
+fn refused(in t: Slice[u8], inout at: u64, count: u64) -> Option[bool] {
+    for _i in 0..count {
+        if word(in t, inout at)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn fixtures(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for name in [
+        "affine_branch",
+        "branch_mints",
+        "branch_ownership",
+        "copy_inputs",
+        "duplicate_use",
+        "dynamic_growth",
+        "field_modality",
+        "literal_out_of_range",
+        "mint_consume",
+        "natural",
+        "return_ticket",
+        "sequential_resources",
+        "type_mismatch",
+        "unit",
+        "unknown_variable",
+        "unpack_owners",
+        "unpack_values",
+        "unused_linear",
+    ] {
+        if !exact(in t, inout at, in name)? || word(in t, inout at)? != 0 {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout at)?;
+        let (c, d) = block(in t, inout at)?;
+        if a == b || !t[a..b].eq(in t[c..d]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn frame(in bytes: Slice[u8], inout pos: u64) -> Option[(u64, u64)] {
+    let size = widen_u64(read_u32_le(in bytes, pos)?);
+    let start = pos +% HEADER;
+    if size == 0 || size > bytes.len() -% start {
+        return Option::None;
+    }
+    pos = start +% size;
+    Option::Some((start, pos))
+}
+
+fn framing(in t: Slice[u8], inout at: u64, in payload: Slice[u8]) -> Option[bool] {
+    for _write in 0..SHORT_IO {
+        let (a, b) = block(in t, inout at)?;
+        let mut pos = a;
+        let (first, last) = frame(in t, inout pos)?;
+        if pos != b || !payload.eq(in t[first..last]) {
+            return Option::Some(false);
+        }
+        for _read in 0..SHORT_IO {
+            let (c, d) = block(in t, inout at)?;
+            if !payload.eq(in t[c..d]) || word(in t, inout at)? != 0 {
+                return Option::Some(false);
+            }
+        }
+        // Every nonempty strict prefix of a valid frame is incomplete.
+        if !refused(in t, inout at, b -% a -% 1)? {
+            return Option::Some(false);
+        }
+    }
+    for _bad in 0..BAD_LENGTHS {
+        if word(in t, inout at)? != 0 || word(in t, inout at)? != HEADER {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn ready_bye(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != 1 {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout at)?;
+    let mut pos = a;
+    let _ready = frame(in t, inout pos)?;
+    let (first, last) = frame(in t, inout pos)?;
+    Option::Some(pos == b && t[first..last].eq(in EMPTY_BYE.as_bytes()))
+}
+
+pub fn codec(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !fixtures(in t, inout at)? {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout at)?;
+    let payload = t[a..b];
+    if !framing(in t, inout at, in payload)?
+        || !refused(in t, inout at, INVALID_REQUESTS)?
+        || !refused(in t, inout at, BAD_DECIMALS)?
+    {
+        return Option::Some(false);
+    }
+    for decimal in ["0", "18446744073709551616", "99999999999999999999"] {
+        if !exact(in t, inout at, in decimal)? {
+            return Option::Some(false);
+        }
+    }
+    if !refused(in t, inout at, BAD_TREES)? {
+        return Option::Some(false);
+    }
+    for _source in 0..MALFORMED_SOURCES {
+        let (x, y) = block(in t, inout at)?;
+        if payload.eq(in t[x..y]) || word(in t, inout at)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout at)? == 0 && refused(in t, inout at, INVALID_REPLIES)?)
+}

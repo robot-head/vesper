@@ -1,0 +1,167 @@
+// Observers send each runner exit code and the directory it wrote.
+// The component path and the runner path use distinct output names.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, exists, read, read_string};
+use @vesper-test/host::reader::{line, natural};
+
+pub const BUILDER: Str = "the_builder_object_is_deterministic_and_matches_the_component_path";
+pub const CORPUS: Str = "corpus_programs_build_to_the_same_bytes";
+pub const SELF_BUILD: Str = "the_compiler_builds_itself_to_the_same_bytes";
+pub const MISSING: Str = "a_missing_package_reports_the_same_error_text";
+
+const EXAMPLES: u64 = 4;
+const MIN_SEED_BYTES: u64 = 1048576;
+const MIN_OBJECT_BYTES: u64 = 1024;
+const OBJECT: Str = "aegis.o";
+const STATUS: Str = "vesper_aegis.status";
+const BUILT: Str = "export 0\nobject 0\n";
+const ELF_MAGIC: Str = "\u{7f}ELF";
+const INTERFACE: Str = "aegis.iface";
+const BINDING: Str = "aegis.binding";
+const COMPONENT: Str = "component.wasm";
+const CORE: Str = "core.wasm";
+const ERROR_EXT: Str = ".err.txt";
+const REDACTED: Str = "X";
+const SLASH: Str = "/";
+
+fn join(in dir: Str, in name: Str) -> String eff [Alloc] {
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in SLASH);
+    path.push_str(in name);
+    path
+}
+
+fn same(in first: Str, in second: Str, in file: Str, minimum: u64) -> bool
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let left = read(in join(in first, in file).as_str());
+    let right = read(in join(in second, in file).as_str());
+    left.len() >= minimum && left.as_slice().eq(in right.as_slice())
+}
+
+fn directory(in trace: Slice[u8], inout at: u64) -> Option[String] eff [Alloc] {
+    if natural(in trace, inout at) != Option::Some(0) {
+        return Option::None;
+    }
+    let dir = line(in trace, inout at)?;
+    if dir.is_empty() {
+        Option::None
+    } else {
+        Option::Some(dir)
+    }
+}
+
+// A declined build can exit zero and write its diagnosis to the object
+// path. Check every producer before comparing any output bytes.
+fn built(in dir: Str) -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let status = read(in join(in dir, in STATUS).as_str());
+    status.as_slice().eq(in BUILT.as_bytes())
+}
+
+fn builder(in trace: Slice[u8], composed: bool) -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let mut at: u64 = 0;
+    let first = match directory(in trace, inout at) {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    let second = match directory(in trace, inout at) {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    if !built(in first.as_str()) || !built(in second.as_str()) {
+        return false;
+    }
+    let object = read(in join(in first.as_str(), in OBJECT).as_str());
+    if object.len() <= MIN_OBJECT_BYTES
+        || find(in object.as_slice(), in ELF_MAGIC.as_bytes()) != Option::Some(0)
+    {
+        return false;
+    }
+    let repeated = read(in join(in second.as_str(), in OBJECT).as_str());
+    if !object.as_slice().eq(in repeated.as_slice()) {
+        return false;
+    }
+    if !composed {
+        return at == trace.len();
+    }
+    let reference = match directory(in trace, inout at) {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    if at != trace.len() || !built(in reference.as_str()) {
+        return false;
+    }
+    let composed_object = read(in join(in reference.as_str(), in OBJECT).as_str());
+    object.as_slice().eq(in composed_object.as_slice())
+        && same(in first.as_str(), in reference.as_str(), in INTERFACE, 0)
+        && same(in first.as_str(), in reference.as_str(), in BINDING, 0)
+}
+
+fn diagnostic(in dir: Str, in file: Str) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let mut path = join(in dir, in file);
+    path.push_str(in ERROR_EXT);
+    let text = read_string(in path.as_str());
+    let source = text.as_bytes();
+    let target = file.as_bytes();
+    let mut at: u64 = 0;
+    let mut answer = ChunkSeq::new[u8]();
+    while let Option::Some(offset) = find(in source[at..source.len()], in target) {
+        let end = at +% offset;
+        answer.extend(in source[at..end]);
+        answer.extend(in REDACTED.as_bytes());
+        at = end +% target.len();
+    }
+    answer.extend(in source[at..source.len()]);
+    answer
+}
+
+fn result(in dir: Str, in name: Str) -> Option[bool] eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let component = join(in dir, in COMPONENT);
+    let core = join(in dir, in CORE);
+    if exists(in component.as_str()) || exists(in core.as_str()) {
+        if name == MISSING {
+            return Option::None;
+        }
+        let left = read(in component.as_str());
+        let right = read(in core.as_str());
+        if !left.is_empty() && left.as_slice().eq(in right.as_slice()) {
+            return Option::Some(true);
+        }
+        return Option::None;
+    }
+    if name == SELF_BUILD {
+        return Option::None;
+    }
+    let a = diagnostic(in dir, in COMPONENT);
+    let b = diagnostic(in dir, in CORE);
+    if !a.is_empty() && a.as_slice().eq(in b.as_slice()) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+pub fn file_case(in name: Str, in trace: Slice[u8], composed: bool) -> bool
+    eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    if name == BUILDER {
+        return builder(in trace, composed);
+    }
+    let mut at: u64 = 0;
+    if natural(in trace, inout at).unwrap_or(0) <= MIN_SEED_BYTES {
+        return false;
+    }
+    let cases = if name == CORPUS { EXAMPLES } else { 1 };
+    let mut built: u64 = 0;
+    for _example in 0..cases {
+        let dir = match directory(in trace, inout at) {
+            Option::Some(path) => path,
+            Option::None => return false,
+        };
+        match result(in dir.as_str(), in name) {
+            Option::Some(true) => built = built +% 1,
+            Option::Some(false) => (),
+            Option::None => return false,
+        }
+    }
+    at == trace.len() && (name == MISSING || built > 0)
+}

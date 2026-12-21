@@ -1,0 +1,116 @@
+use @vesper-test/host::trace::{Reader, number};
+
+const PT: Str = "pt_matches_streaming_decoder";
+const ETE: Str = "ete_matches_streaming_decoder";
+const TIMED_PT: Str = "abba_pt";
+const TIMED_ETE: Str = "abba_ete";
+
+const HEADERS: u64 = 65536;
+const MODES: u64 = 2;
+const BITS: u64 = 8;
+const PT_REGIONS_BYTES: u64 = 86;
+const ETE_REGIONS_BYTES: u64 = 104;
+const FIRST_SYMBOL: u64 = 2;
+const OK_BIT: u64 = 1;
+const MISMATCH: u64 = 2;
+const RECORDS: u64 = 128;
+const EPOCHS: u64 = 30;
+const WARMUP: u64 = 2;
+const WINDOWS: u64 = 4;
+const OPERATIONS: u64 = 8;
+
+// A symbol identifies the complete typed result, including every record
+// offset or error field. Compare the symbols before consuming the status.
+fn observed(inout r: Reader, in data: Slice[u8]) -> u64 {
+    let reference = number(inout r, in data);
+    let actual = number(inout r, in data);
+    if reference < FIRST_SYMBOL || reference != actual {
+        return MISMATCH;
+    }
+    reference & OK_BIT
+}
+
+fn headers(inout r: Reader, in data: Slice[u8], accepted: u64) -> bool {
+    let mut count: u64 = 0;
+    for _ in 0..HEADERS {
+        let strict = observed(inout r, in data);
+        let scanned = observed(inout r, in data);
+        if strict == MISMATCH || strict != scanned {
+            return false;
+        }
+        count = count +% strict;
+    }
+    count == accepted
+}
+
+fn suffixes(pt: bool, inout r: Reader, in data: Slice[u8]) -> bool {
+    // Every possible pair, first with no sync marker at all.
+    for _ in 0..HEADERS {
+        if observed(inout r, in data) == MISMATCH || observed(inout r, in data) != 0 {
+            return false;
+        }
+    }
+    // No history, prior state, zero suffix, then an unbroken 0xff suffix.
+    // The last suffix cannot terminate a CYC packet. Sixteen zero bytes
+    // cannot finish an A-Sync.
+    if pt {
+        return headers(inout r, in data, 30932)
+            && headers(inout r, in data, 43922)
+            && headers(inout r, in data, 49372)
+            && headers(inout r, in data, 0);
+    }
+    headers(inout r, in data, 7347)
+        && headers(inout r, in data, 11546)
+        && headers(inout r, in data, 0)
+        && headers(inout r, in data, 11510)
+}
+
+fn regions(bytes: u64, inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..MODES {
+        if observed(inout r, in data) != OK_BIT {
+            return false;
+        }
+        for _ in 0..bytes {
+            if observed(inout r, in data) == MISMATCH {
+                return false;
+            }
+            for _ in 0..BITS {
+                if observed(inout r, in data) == MISMATCH {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn timing(inout r: Reader, in data: Slice[u8]) -> bool {
+    let records = number(inout r, in data);
+    let reference = number(inout r, in data);
+    let epochs = number(inout r, in data);
+    if records < RECORDS
+        || reference < FIRST_SYMBOL
+        || (reference & OK_BIT) == 0
+        || epochs != EPOCHS
+    {
+        return false;
+    }
+    for _ in 0..((EPOCHS +% WARMUP) *% WINDOWS *% OPERATIONS) {
+        if number(inout r, in data) != reference {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn decoders(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == PT || name == ETE {
+        let bytes = if name == PT {
+            PT_REGIONS_BYTES
+        } else {
+            ETE_REGIONS_BYTES
+        };
+        return suffixes(name == PT, inout r, in data) && regions(bytes, inout r, in data);
+    }
+    (name == TIMED_PT || name == TIMED_ETE) && timing(inout r, in data)
+}

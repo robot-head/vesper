@@ -9,7 +9,7 @@
 //! preopens, the filesystem calls Stage 2 makes, and stdout/stderr.
 //!
 //! Layouts follow the canonical ABI of wasi:filesystem@0.2.0 and
-//! wasi:io/streams@0.2.0; `tests/seed_core.rs` checks them against the seed.
+//! wasi:io/streams@0.2.0. `tests/host/seed_core.rs` runs them against the seed.
 
 use crate::engine::{Caller, Extern, HostResult, HostState, Linker, host_error, memory_span};
 use std::collections::VecDeque;

@@ -21,7 +21,7 @@ example.
 The span stream is written by the Vesper package in `vesper/`, linked through
 `port/binding.rs`. It lays the
 stream out byte for byte as the pinned `arrow-ipc` 56 `StreamWriter` does
-(64-byte alignment, metadata V5); `tests/span_stream_differential.rs` keeps
+(64-byte alignment, metadata V5). `tests/host/span_stream_differential.rs` keeps
 the arrow-rs writer as the oracle. The Rust side only plans and fills the
 columns.
 
@@ -431,7 +431,13 @@ without one of them (constant-time comparison). The services:
   call `TraceService/Export`, `MetricsService/Export` and `LogsService/Export`;
   `OtlpService` + `serve_otlp` receive them with the same admission control.
 
-`tests/grpc.rs` runs all of this over 127.0.0.1 in CI. `tests/collector.rs`
+The native observers under `tests/host` exercise the Arrow encoders, decoders
+and transports. The Vesper checks in `tests/integration/beacon-arrow` at the
+repository root compare decoded fields with input records, schemas and
+independent reader results. They also check the error returned for each
+malformed payload.
+
+`tests/host/grpc.rs` runs the transports over 127.0.0.1 in CI. `tests/host/collector.rs`
 runs against a real OpenTelemetry Collector when `VESPER_OTELCOL` names an
 `otelcol-contrib` binary (it bundles the `otelarrow` receiver and exporter):
 Beacon OTAP and OTLP into the collector, and the collector's `otelarrow`

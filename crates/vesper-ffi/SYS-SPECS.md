@@ -248,8 +248,10 @@ The integration test compiles a tiny real C static library and a separate raw
 Rust C-ABI host using `cc`, `ar` and `rustc`. It executes scalar/signed returns,
 invalid bool/enum carriers, a pointer return, disjoint pointer+length byte
 copy, an `inout u32` single pointer and an `out` wire-struct pointer. Runtime evidence is specifically Linux x86_64 GNU System V.
-A second fixture (`tests/sys_vsys_rest_c.rs`) compiles a C library and a C
-host on any Linux/Darwin 64-bit host with `cc`: wire-struct `in`/`inout`
+A [second fixture](tests/host/sys_vsys_rest_c.rs) compiles a C library and a C
+host on 64-bit Linux and Darwin with `cc`. The
+[Vesper test](../../tests/integration/ffi-host/src/sys_vsys_rest_c.ves)
+checks wire-struct `in`/`inout`
 slices, `Option` slices and pointers called with `NULL`, guard-detected
 single-element and slice-length overruns, a returned pointer into a borrowed
 slice, and layout probes of the same header. Other target

@@ -3,7 +3,9 @@
 //! object keyed by target triple. Each value contains two argument arrays,
 //! e.g. {"link":["riscv64-linux-gnu-gcc","-static"],"run":["qemu-riscv64"]}.
 //! Commands are executed directly, without a shell or generated scripts.
-use super::{CROSS_TARGETS, ExeLinkInput, LINK_MATH, OUTPUT_FLAG, checked, run, stage2};
+use super::{
+    CROSS_TARGETS, ExeLinkInput, LINK_MATH, OUTPUT_FLAG, checked, observation, run, stage2,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -91,11 +93,7 @@ impl Tools {
     ) -> Result<(), String> {
         let oracle = self.execute(reference, plan, &dir.join("reference-cross"))?;
         let candidate = self.execute(object, plan, &dir.join("stage2-cross"))?;
-        if oracle.status.code().is_none() || oracle != candidate || !oracle.stderr.is_empty() {
-            return Err(format!(
-                "cross execution: reference {oracle:?}, candidate {candidate:?}"
-            ));
-        }
+        observation::answers("cross", &candidate, &oracle)?;
         eprintln!("{}: both cross executables matched", dir.display());
         Ok(())
     }
@@ -105,13 +103,18 @@ impl Tools {
 fn configured_cross_execution_requires_both_tools_and_a_known_target() {
     let target = CROSS_TARGETS[0].0;
     let valid = serde_json::json!({target: {"link": ["cc", "-static"], "run": ["runner"]}});
-    assert!(parse(&valid.to_string()).unwrap().contains_key(target));
-    for bad in [
-        serde_json::json!({}),
-        serde_json::json!({"other": {"link":["cc"], "run":["runner"]}}),
-        serde_json::json!({target: {"run": ["runner"]}}),
-        serde_json::json!({target: {"link": ["cc"], "run": []}}),
-    ] {
-        assert!(parse(&bad.to_string()).is_err());
-    }
+    let parser_refused = |value: serde_json::Value| parse(&value.to_string()).is_err();
+    let outcomes = serde_json::json!({
+        "valid": parse(&valid.to_string()).is_ok_and(|tools| tools.contains_key(target)),
+        "empty": parser_refused(serde_json::json!({})),
+        "unknown": parser_refused(serde_json::json!({"other": {"link":["cc"], "run":["runner"]}})),
+        "missing_link": parser_refused(serde_json::json!({target: {"run":["runner"]}})),
+        "empty_run": parser_refused(serde_json::json!({target: {"link":["cc"], "run":[]}})),
+        "empty_link": parser_refused(serde_json::json!({target: {"link":[""], "run":["runner"]}})),
+        "extra": parser_refused(serde_json::json!({target: {"link":["cc"], "run":["runner"],"extra":[]}})),
+    });
+    observation::verdict(
+        "command_cross_configuration",
+        &serde_json::to_vec(&outcomes).unwrap(),
+    );
 }

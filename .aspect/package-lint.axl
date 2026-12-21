@@ -165,6 +165,36 @@ test {
     if exit_code(result.status) != 1 or "E0101" not in result.stdout + result.stderr:
         fail("unscoped generic in a live function escaped checking: %s%s" % (result.stdout, result.stderr))
 
+def _builtin_trait_modules(ctx, cli, work):
+    # Replay the same dependency graphs as the Wasm derive probes. Include
+    # an actionable typed diagnostic after each authored module to check
+    # that generated methods neither displace spans nor hide a body.
+    fs = ctx.std.fs
+    probes = ctx.std.env.aspect_root_dir() + "/tests/wasm-probes/seed-runner/stage2_wasm_resolves_scoped_models_and_derives"
+    warning = "\nfn idle(n: u64) -> u64 eff [Fail[RuntimeError]] { n }\n"
+    for case in ["cross-package", "renamed-import"]:
+        for role in ["dep", "wrap"]:
+            directory = case + "/" + role
+            original = probes + "/" + directory
+            folder = work + "/" + directory
+            fs.create_dir_all(folder + "/src")
+            fs.copy(original + "/Loom.toml", folder + "/Loom.toml")
+            path = folder + "/src/lib.ves"
+            source = fs.read_to_string(original + "/src/lib.ves") + warning
+            fs.write(path, source)
+            report = _run(ctx, cli, work, [directory, "--json"], 0)
+            if report["status"] != "passed" or len(report["files"]) != 1:
+                fail("expected one checked trait module for " + directory)
+            result = report["files"][0]["report"]
+            found = [(d["code"], d["function"], d["span"]["start"]) for d in result["diagnostics"]]
+            expected = [("L0102", "idle", source.rindex("Fail[RuntimeError]"))]
+            if result["status"] != "checked" or result["skipped"] or found != expected:
+                fail("incomplete trait analysis for %s: %s %s" % (directory, found, result["skipped"]))
+        fs.write(path, source + "pub fn broken() -> bool { 42u64 }\n")
+        invalid = _run(ctx, cli, work, [directory, "--json"], 1)
+        if invalid.get("status") != "invalid":
+            fail("an ill-typed function passed trait graph checking in " + directory)
+
 def _native_effects(ctx, cli, work, package):
     fs = ctx.std.fs
     packages = ctx.std.env.aspect_root_dir() + "/packages/"
@@ -354,6 +384,39 @@ def _allocation_coverage(ctx, cli, work):
         fail("allocation coverage dropped to %d of %d sites" % (len(findings), functions * buffers))
     ctx.std.fs.remove_file(work + "/" + path)
 
+def _heap_use(ctx, cli, work, package):
+    # L0102 consumes checked requests, including those propagated through
+    # inferred calls. A pure constructor and same-named user method are controls.
+    fs = ctx.std.fs
+    folder = work + "/heap-use"
+    fs.create_dir_all(folder + "/src")
+    fs.write(folder + "/Loom.toml", package)
+    fs.write(folder + "/src/lib.ves", """copy struct Cursor { position: u64 }
+impl Cursor {
+    fn push(self) -> u64 { self.position }
+}
+fn pure() -> u64 eff [Alloc] { let xs = ChunkSeq::new[u64](); xs.len() }
+fn custom(c: Cursor) -> u64 eff [Alloc] { c.push() }
+fn grow() -> u64 {
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(42);
+    xs.try_get(0).unwrap_or(0)
+}
+fn caller() -> u64 eff [Alloc] { grow() }
+fn reserve() -> u64 eff [Alloc] {
+    let mut xs = ChunkSeq::new[u64]();
+    xs.reserve(1);
+    xs.len()
+}
+""")
+    for path, flags in [("heap-use", []), ("heap-use/src/lib.ves", ["--isolated"])]:
+        report = _run(ctx, cli, work, [path, "--json"] + flags, 0)
+        if not flags:
+            report = report["files"][0]["report"]
+        unused = sorted([d["function"] for d in report["diagnostics"] if d["code"] == "L0102"])
+        if report["status"] != "checked" or report["skipped"] or unused != ["custom", "pure"]:
+            fail("Incorrect inferred allocation uses in %s: %s" % (path, unused))
+
 def _test(ctx):
     args = ctx.args.tool_args
     if len(args) != 1:
@@ -487,6 +550,7 @@ impl [K: mod copy + Eq] Holder[K] {
         if source["status"] != "checked" or source["skipped"] or sorted(codes) != sorted(expected):
             fail("incomplete typed analysis for %s: %s %s" % (entry["path"], codes, source["skipped"]))
     _public_view_parameters(ctx, cli, work, package)
+    _builtin_trait_modules(ctx, cli, work)
     _effect_spans(ctx, cli, work, package)
     _foreign_continuation(ctx, cli, work, package)
     _wasi_module(ctx, cli, work, package)
@@ -494,6 +558,7 @@ impl [K: mod copy + Eq] Holder[K] {
     _pruned_generic_scope(ctx, cli, work, package)
     _retained_callbacks(ctx, cli, work, package)
     _checked_calls(ctx, cli, work, package)
+    _heap_use(ctx, cli, work, package)
     return 0
 
 test_package_lint = task(

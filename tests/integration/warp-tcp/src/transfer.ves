@@ -1,0 +1,134 @@
+// Check byte delivery, receive windows and congestion recovery over seeded links.
+use @vesper-test/host::samples::{Checks, Occurs, Rule, observe, expect, compare};
+
+const CLEAN_BULK_TRANSFER_AND_CLOSE: Str = "transfer/clean_bulk_transfer_and_close";
+const LOSSY_REORDERING_DUPLICATING_LINK_DELIVERS_EXACT_STREAM: Str = "transfer/lossy_reordering_duplicating_link_delivers_exact_stream";
+const HEAVY_LOSS_WITHOUT_SACK_OR_TIMESTAMPS: Str = "transfer/heavy_loss_without_sack_or_timestamps";
+const ZERO_WINDOW_PROBING_THEN_RESUME: Str = "transfer/zero_window_probing_then_resume";
+const SLOW_READER_WITH_LOSSY_LINK_AND_LOST_WINDOW_UPDATES: Str = "transfer/slow_reader_with_lossy_link_and_lost_window_updates";
+const SACK_RECOVERY_RETRANSMITS_ONLY_MISSING_RANGES: Str = "transfer/sack_recovery_retransmits_only_missing_ranges";
+const NEWRENO_FAST_RETRANSMIT_WITHOUT_SACK: Str = "transfer/newreno_fast_retransmit_without_sack";
+const BIDIRECTIONAL_TRANSFER: Str = "transfer/bidirectional_transfer";
+const IPV6_AND_TINY_MSS_TRANSFER: Str = "transfer/ipv6_and_tiny_mss_transfer";
+
+fn check_establish(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "establish.connected", Rule::Value, in "true", Occurs::Repeated);
+}
+
+fn check_transfer(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "transfer.received FIN", Rule::Value, in "true", Occurs::Repeated);
+    observe(inout tests, in "transfer.delivered length", Rule::Equal, in "", Occurs::Repeated);
+    observe(inout tests, in "transfer.stream", Rule::Equal, in "", Occurs::Repeated);
+    observe(inout tests, in "transfer.closed", Rule::Value, in "true", Occurs::Repeated);
+    observe(
+        inout tests,
+        in "transfer.send buffer released",
+        Rule::Value,
+        in "true",
+        Occurs::Repeated,
+    );
+    observe(
+        inout tests,
+        in "transfer.sender errors empty",
+        Rule::Value,
+        in "true",
+        Occurs::Repeated,
+    );
+    observe(
+        inout tests,
+        in "transfer.receiver errors empty",
+        Rule::Value,
+        in "true",
+        Occurs::Repeated,
+    );
+}
+
+pub fn transfer(in name: Str, inout tests: Checks) -> bool eff [Alloc] {
+    if name.as_bytes().eq(in CLEAN_BULK_TRANSFER_AND_CLOSE.as_bytes()) {
+        check_transfer(inout tests);
+        check_establish(inout tests);
+        expect(inout tests, in "h.a.conn.stats.retransmits", in "0");
+        expect(inout tests, in "h.a.conn.window shifts", in "(7, 7)");
+        expect(inout tests, in "SACK", in "true");
+        expect(inout tests, in "timestamps", in "true");
+        expect(inout tests, in "h.a.conn.rtt.has sample", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in LOSSY_REORDERING_DUPLICATING_LINK_DELIVERS_EXACT_STREAM.as_bytes()) {
+        check_transfer(inout tests);
+        check_establish(inout tests);
+        observe(inout tests, in "drops", Rule::Greater, in "", Occurs::Exactly(12));
+        observe(inout tests, in "duplicates", Rule::Greater, in "", Occurs::Exactly(12));
+        observe(
+            inout tests,
+            in "h.a.conn.stats.retransmits",
+            Rule::Greater,
+            in "",
+            Occurs::Exactly(12),
+        );
+        return true;
+    }
+    if name.as_bytes().eq(in HEAVY_LOSS_WITHOUT_SACK_OR_TIMESTAMPS.as_bytes()) {
+        check_transfer(inout tests);
+        check_establish(inout tests);
+        observe(inout tests, in "SACK", Rule::Value, in "false", Occurs::Exactly(6));
+        observe(inout tests, in "timestamps", Rule::Value, in "false", Occurs::Exactly(6));
+        observe(
+            inout tests,
+            in "h.a.conn.window shifts",
+            Rule::Value,
+            in "(0, 0)",
+            Occurs::Exactly(6),
+        );
+        return true;
+    }
+    if name.as_bytes().eq(in ZERO_WINDOW_PROBING_THEN_RESUME.as_bytes()) {
+        check_establish(inout tests);
+        expect(inout tests, in "window probes", in "true");
+        expect(inout tests, in "h.a.conn.send window", in "0");
+        observe(inout tests, in "window cap", Rule::AtMost, in "", Occurs::Once);
+        observe(inout tests, in "window filled", Rule::Greater, in "", Occurs::Once);
+        expect(inout tests, in "received FIN", in "true");
+        compare(inout tests, in "stream");
+        expect(inout tests, in "s.retransmits", in "0");
+        compare(inout tests, in "h.a.conn.controller.ssthresh");
+        return true;
+    }
+    if name.as_bytes().eq(in SLOW_READER_WITH_LOSSY_LINK_AND_LOST_WINDOW_UPDATES.as_bytes()) {
+        check_transfer(inout tests);
+        check_establish(inout tests);
+        return true;
+    }
+    if name.as_bytes().eq(in SACK_RECOVERY_RETRANSMITS_ONLY_MISSING_RANGES.as_bytes()) {
+        check_establish(inout tests);
+        expect(inout tests, in "all data after SACK", in "true");
+        compare(inout tests, in "stream");
+        expect(inout tests, in "s.rtos", in "0");
+        expect(inout tests, in "s.recoveries", in "1");
+        expect(inout tests, in "s.retransmits", in "3");
+        compare(inout tests, in "s.retransmitted bytes");
+        return true;
+    }
+    if name.as_bytes().eq(in NEWRENO_FAST_RETRANSMIT_WITHOUT_SACK.as_bytes()) {
+        check_establish(inout tests);
+        expect(inout tests, in "all data after NewReno", in "true");
+        compare(inout tests, in "stream");
+        expect(inout tests, in "s.rtos", in "0");
+        expect(inout tests, in "s.retransmits", in "2");
+        return true;
+    }
+    if name.as_bytes().eq(in BIDIRECTIONAL_TRANSFER.as_bytes()) {
+        check_establish(inout tests);
+        expect(inout tests, in "bidirectional close", in "true");
+        compare(inout tests, in "forward stream");
+        compare(inout tests, in "reverse stream");
+        return true;
+    }
+    if name.as_bytes().eq(in IPV6_AND_TINY_MSS_TRANSFER.as_bytes()) {
+        check_transfer(inout tests);
+        check_establish(inout tests);
+        compare(inout tests, in "h.a.conn.send mss");
+        return true;
+    }
+    false
+}

@@ -196,7 +196,7 @@ impl BlockDevice {
     }
 
     /// One request outside the queues (not counted for any queue).
-    /// Exposed for `tests/block_port.rs`.
+    /// Exposed for `tests/host/block_port.rs`.
     #[doc(hidden)]
     pub fn handle_for_port_test(
         &mut self,

@@ -1,0 +1,314 @@
+// Decode Win64 unwind slots in descending prologue order. Each explicit
+// save and allocation must account for exactly its instruction bytes.
+use @vesper-std/bytes::{push_u32_le, read_u16_le};
+use @vesper-std/bytes::views::starts_with;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    is_true,
+    item,
+    items,
+    kind,
+    root,
+    u64_value,
+    unique_field,
+};
+use self::config::key;
+
+pub const FRAMES: Str = "windows_frames";
+pub const WINDOWS: Str = "windows_summary";
+const HEADER: u64 = 4;
+const SLOT: u64 = 2;
+const VERSION_ONE_NO_HANDLER: u8 = 1;
+const SIZE_AT: u64 = 1;
+const COUNT_AT: u64 = 2;
+const FRAME_AT: u64 = 3;
+const PUSH_NONVOL: u64 = 0;
+const ALLOC_LARGE: u64 = 1;
+const ALLOC_SMALL: u64 = 2;
+const SET_FPREG: u64 = 3;
+const SAVE_NONVOL: u64 = 4;
+const SAVE_XMM128: u64 = 8;
+const INFO_SHIFT: u64 = 4;
+const OP_MASK: u64 = 15;
+const RBP: u64 = 5;
+const NONVOLATILE: [u64; 8] = [3, RBP, 6, 7, 12, 13, 14, 15];
+const FIRST_SAVED_XMM: u64 = 6;
+const WORD: u64 = 8;
+const VECTOR: u64 = 16;
+const REGISTERS: u64 = 16;
+const PAGE: u64 = 4096;
+const BYTE_MAX: u64 = 255;
+const SHORT_MAX: u64 = 127;
+const FRAME_POINTER: [u8; 4] = [0x55, 0x48, 0x89, 0xe5];
+const SUB_SHORT: [u8; 3] = [0x48, 0x83, 0xec];
+const SUB_LONG: [u8; 3] = [0x48, 0x81, 0xec];
+const PROBE: [u8; 4] = [0x48, 0x89, 0x84, 0x24];
+const EXTENDED: u64 = 8;
+const REX_R: u8 = 0x44;
+const REX_W: u8 = 0x48;
+const REX_WR: u8 = 0x4c;
+const MOV: u8 = 0x89;
+const MOVUPS: [u8; 2] = [0x0f, 0x11];
+const MODRM_SIB: u64 = 4;
+const SIB_RSP: u8 = 0x24;
+const REG_SHIFT: u64 = 3;
+const DISP8: u64 = 0x40;
+const DISP32: u64 = 0x80;
+
+fn bytes(in doc: Doc, node: u64, in field: Str) -> Option[ChunkSeq[u8]] eff [Alloc] {
+    let list = unique_field(in doc, node, in field);
+    if kind(in doc, list) != ARRAY {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::with_capacity[u8](items(in doc, list));
+    for i in 0..items(in doc, list) {
+        let n = u64_value(in doc, item(in doc, list, i))?;
+        if n > BYTE_MAX {
+            return Option::None;
+        }
+        result.push(wrapping_u8(n));
+    }
+    Option::Some(result)
+}
+
+fn nonvolatile(register: u64) -> bool {
+    for saved in NONVOLATILE {
+        if register == saved {
+            return true;
+        }
+    }
+    false
+}
+
+fn allocation(size: u64) -> ChunkSeq[u8] eff [Alloc] {
+    let mut code = ChunkSeq::new[u8]();
+    let mut page = PAGE;
+    while page < size {
+        code.extend(in PROBE[0..PROBE.len()]);
+        push_u32_le(inout code, wrapping_u32(0u64 -% page));
+        page = page +% PAGE;
+    }
+    if size <= SHORT_MAX {
+        code.extend(in SUB_SHORT[0..SUB_SHORT.len()]);
+        code.push(wrapping_u8(size));
+    } else {
+        code.extend(in SUB_LONG[0..SUB_LONG.len()]);
+        push_u32_le(inout code, wrapping_u32(size));
+    }
+    code
+}
+
+fn store(register: u64, xmm: bool, offset: u64) -> ChunkSeq[u8] eff [Alloc] {
+    let mut code = ChunkSeq::new[u8]();
+    if xmm {
+        if register >= EXTENDED {
+            code.push(REX_R);
+        }
+        code.extend(in MOVUPS[0..MOVUPS.len()]);
+    } else {
+        code.push(if register >= EXTENDED { REX_WR } else { REX_W });
+        code.push(MOV);
+    }
+    let mode: u64 = if offset == 0 {
+        0
+    } else if offset <= SHORT_MAX {
+        DISP8
+    } else {
+        DISP32
+    };
+    code.push(wrapping_u8(mode | ((register & (EXTENDED -% 1)) << REG_SHIFT) | MODRM_SIB));
+    code.push(SIB_RSP);
+    if mode == DISP8 {
+        code.push(wrapping_u8(offset));
+    } else if mode == DISP32 {
+        push_u32_le(inout code, wrapping_u32(offset));
+    }
+    code
+}
+
+fn frame_setup(push: bool) -> ChunkSeq[u8] eff [Alloc] {
+    let mut code = ChunkSeq::new[u8]();
+    if push {
+        code.push(FRAME_POINTER[0]);
+    } else {
+        code.extend(in FRAME_POINTER[1..FRAME_POINTER.len()]);
+    }
+    code
+}
+
+fn unwind(in code: Slice[u8], in record: Slice[u8], sh7: bool) -> Option[bool] eff [Alloc] {
+    let mut end = widen_u64(record.try_get(SIZE_AT)?);
+    let count = widen_u64(record.try_get(COUNT_AT)?);
+    let frame = widen_u64(record.try_get(FRAME_AT)?);
+    let limit = HEADER +% count *% SLOT;
+    let required: u64 = if sh7 { 0 } else { RBP };
+    if record.try_get(0)? != VERSION_ONE_NO_HANDLER
+        || end >= code.len()
+        || count == 0
+        || frame != required
+        || record.len() < limit
+    {
+        return Option::Some(false);
+    }
+    let mut saved: u64 = 0;
+    let mut first = 0u64 -% 1;
+    let mut high: u64 = 0;
+    let mut allocated = false;
+    let mut slot = HEADER;
+    while slot < limit {
+        if end == 0 || widen_u64(record.try_get(slot)?) != end {
+            return Option::Some(false);
+        }
+        let operation = widen_u64(record.try_get(slot +% 1)?);
+        slot = slot +% SLOT;
+        let op = operation & OP_MASK;
+        let info = wrapping_shr_u64(operation, wrapping_u32(INFO_SHIFT));
+        let instruction = if (op == ALLOC_SMALL || op == ALLOC_LARGE) && sh7 {
+            let size = if op == ALLOC_SMALL {
+                (info +% 1) *% WORD
+            } else if info == 0 && slot < limit {
+                let amount = widen_u64(read_u16_le(in record, slot)?) *% WORD;
+                slot = slot +% SLOT;
+                amount
+            } else {
+                return Option::Some(false);
+            };
+            if slot != limit || size == 0 || high > size {
+                return Option::Some(false);
+            }
+            allocated = true;
+            allocation(size)
+        } else if op == SAVE_NONVOL || op == SAVE_XMM128 {
+            let xmm = op == SAVE_XMM128;
+            let width = if xmm { VECTOR } else { WORD };
+            if slot >= limit {
+                return Option::Some(false);
+            }
+            let offset = widen_u64(read_u16_le(in record, slot)?) *% width;
+            slot = slot +% SLOT;
+            let register = if xmm { REGISTERS +% info } else { info };
+            let mask = wrapping_shl_u64(1, wrapping_u32(register));
+            if (xmm && info < FIRST_SAVED_XMM)
+                || (!xmm && !nonvolatile(info))
+                || (saved & mask) != 0
+            {
+                return Option::Some(false);
+            }
+            saved = saved | mask;
+            if sh7 {
+                let finish = offset +% width;
+                if finish > first {
+                    return Option::Some(false);
+                }
+                first = offset;
+                if finish > high {
+                    high = finish;
+                }
+            }
+            store(info, xmm, offset)
+        } else if !sh7 && op == SET_FPREG && info == 0 && end == FRAME_POINTER.len() {
+            frame_setup(false)
+        } else if !sh7 && op == PUSH_NONVOL && info == RBP && end == 1 {
+            frame_setup(true)
+        } else {
+            return Option::Some(false);
+        };
+        let begin = if slot < limit {
+            widen_u64(record.try_get(slot)?)
+        } else {
+            0u64
+        };
+        if begin >= end
+            || ((sh7 || op == SET_FPREG || op == PUSH_NONVOL)
+                && !code[begin..end].eq(in instruction.as_slice()))
+        {
+            return Option::Some(false);
+        }
+        end = begin;
+    }
+    Option::Some(
+        if sh7 {
+            allocated
+        } else {
+            starts_with(in code, in FRAME_POINTER[0..FRAME_POINTER.len()])
+        }
+    )
+}
+
+fn boolean(in doc: Doc, node: u64, in field: Str) -> Option[bool] {
+    let id = unique_field(in doc, node, in field);
+    if kind(in doc, id) != BOOL {
+        return Option::None;
+    }
+    Option::Some(is_true(in doc, id))
+}
+
+fn leaf(in code: Slice[u8]) -> bool {
+    !starts_with(in code, in SUB_SHORT[0..SUB_SHORT.len()])
+        && !starts_with(in code, in SUB_LONG[0..SUB_LONG.len()])
+        && !starts_with(in code, in PROBE[0..PROBE.len()])
+        && !starts_with(in code, in FRAME_POINTER[0..FRAME_POINTER.len()])
+}
+
+pub fn frames(in doc: Doc) -> Option[bool] eff [Alloc] {
+    let sh7 = boolean(in doc, root(in doc), in "sh7")?;
+    let list = key(in doc, in "frames");
+    if kind(in doc, list) != ARRAY {
+        return Option::None;
+    }
+    for index in 0..items(in doc, list) {
+        let node = item(in doc, list, index);
+        let code = bytes(in doc, node, in "code")?;
+        let record = bytes(in doc, node, in "record")?;
+        if record.is_empty() {
+            if !sh7 || boolean(in doc, node, in "calls")? || !leaf(in code.as_slice()) {
+                return Option::Some(false);
+            }
+        } else if !unwind(in code.as_slice(), in record.as_slice(), sh7)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn summary(in doc: Doc) -> Option[bool] {
+    let total = u64_value(in doc, key(in doc, in "total"))?;
+    let compared = u64_value(in doc, key(in doc, in "compared"))?;
+    let records = u64_value(in doc, key(in doc, in "records"))?;
+    let references = u64_value(in doc, key(in doc, in "references"))?;
+    let failures = u64_value(in doc, key(in doc, in "failures"))?;
+    Option::Some(
+        compared > 0 && compared == total && failures == 0 && records > 0 && references > 0
+    )
+}
+
+pub const CONTROLS: Str = "windows_unwind_controls";
+
+// Independent prologues exercise both frame conventions, a saved GPR,
+// a high XMM register and a stack allocation that crosses a guard page.
+pub fn controls() -> Option[bool] eff [Alloc] {
+    let frame: [u8; 5] = [0x55, 0x48, 0x89, 0xe5, 0xc3];
+    let pointer: [u8; 8] = [1, 4, 2, 5, 4, 3, 1, 0x50];
+    let code: [u8; 10] = [0x48, 0x83, 0xec, 40, 0x48, 0x89, 0x5c, 0x24, 8, 0xc3];
+    let scalar: [u8; 12] = [1, 9, 3, 0, 9, 0x34, 1, 0, 4, 0x42, 0, 0];
+    let wrong_end: [u8; 12] = [1, 9, 3, 0, 8, 0x34, 1, 0, 4, 0x42, 0, 0];
+    let wrong_offset: [u8; 12] = [1, 9, 3, 0, 9, 0x34, 2, 0, 4, 0x42, 0, 0];
+    let vector: [u8; 11] = [0x48, 0x83, 0xec, 40, 0x44, 0x0f, 0x11, 0x44, 0x24, 16, 0xc3];
+    let high: [u8; 12] = [1, 10, 3, 0, 10, 0x88, 1, 0, 4, 0x42, 0, 0];
+    let pages: [u8; 16] = [
+        0x48, 0x89, 0x84, 0x24, 0, 0xf0, 0xff, 0xff, 0x48, 0x81, 0xec, 8, 16, 0, 0, 0xc3,
+    ];
+    let large: [u8; 8] = [1, 15, 2, 0, 15, 1, 1, 2];
+    Option::Some(
+        unwind(in frame[0..frame.len()], in pointer[0..pointer.len()], false)?
+            && !unwind(in frame[0..frame.len()], in pointer[0..pointer.len()], true)?
+            && unwind(in code[0..code.len()], in scalar[0..scalar.len()], true)?
+            && !unwind(in code[0..code.len()], in wrong_end[0..wrong_end.len()], true)?
+            && !unwind(in code[0..code.len()], in wrong_offset[0..wrong_offset.len()], true)?
+            && unwind(in vector[0..vector.len()], in high[0..high.len()], true)?
+            && unwind(in pages[0..pages.len()], in large[0..large.len()], true)?
+            && !unwind(in pages[0..pages.len()], in large[0..HEADER], true)?
+    )
+}

@@ -1,0 +1,167 @@
+// Every compile starts with clean sidecars. A rejected entry must leave the
+// destination untouched, even if a caller supplied a previously accepted object.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, create_dir_all, exists, read, remove_file, write, write_stderr};
+use @vesper-test/gate-commands::{
+    ARGV_ZERO,
+    args,
+    guest,
+    invoke,
+    join,
+    option,
+    push,
+    value,
+    wasmtime,
+};
+use self::targets::{DEFAULT, triple};
+
+pub struct Run {
+    pub work: String,
+    pub wasm: String,
+    pub compiler: String,
+    pub readonly: String,
+    pub observer: String,
+    pub cc: String,
+    pub tool_path: String,
+    pub runtime: String,
+    pub group: String,
+}
+
+pub const DATA: Str = "tests/gate/native-object/data";
+pub const OBJECT: Str = "program.o";
+pub const EXECUTABLE: Str = "check";
+pub const PACKAGE: Str = "unit";
+pub const SOURCE: Str = "unit/src/lib.ves";
+pub const DECLINE: Str = "stage=native_backend";
+pub const LINEAR: Str = "tests/gate/native-object/data/linear_elements.probe";
+pub const ERROR: Str = ".err.txt";
+const MANIFEST: Str = "unit/Loom.toml";
+const MODULES: Str = "unit/src";
+const CONTENTS: Str = "[package]\nname = \"@vesper-test/native-scalar\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+pub const OUTPUT_DIR: Str = "::.";
+pub const DIRECTORIES: Str = "--dir";
+pub const PRECOMPILED: Str = "--allow-precompiled";
+pub const HEAP: Str = "-O";
+pub const RESERVATION: Str = "memory-reservation=17179869184";
+const NATIVE: Str = "stage2-native";
+const TARGET: Str = "--target";
+const SEPARATOR: Str = " ";
+const NEWLINE: Str = "\n";
+
+pub fn concat(in first: Str, in second: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in first);
+    text.push_str(in second);
+    text
+}
+
+pub fn failed(in item: Str, in detail: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in item.as_bytes());
+    write_stderr(in SEPARATOR.as_bytes());
+    write_stderr(in detail.as_bytes());
+    write_stderr(in NEWLINE.as_bytes());
+    false
+}
+
+pub fn setup(in r: Run) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let modules = join(in r.work.as_str(), in MODULES);
+    create_dir_all(in modules.as_str());
+    let manifest = join(in r.work.as_str(), in MANIFEST);
+    write(in manifest.as_str(), in CONTENTS.as_bytes());
+}
+
+pub fn source(in r: Run, in bytes: Slice[u8]) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let input = join(in r.work.as_str(), in SOURCE);
+    write(in input.as_str(), in bytes);
+}
+
+pub fn fixture(in r: Run, in file: Str) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let bytes = read(in file);
+    source(in r, in bytes.as_slice());
+}
+
+pub fn load(in r: Run, in file: Str) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let path = join(in DATA, in file);
+    fixture(in r, in path.as_str());
+}
+
+pub fn clear(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    if exists(in path) {
+        remove_file(in path);
+    }
+}
+
+fn status(in r: Run, in entry: Str, target: u64, in output: Str) -> Option[u64]
+    eff [Alloc, Ffi[StdProcess]] {
+    let mut call = wasmtime();
+    option(inout call, in HEAP, in RESERVATION);
+    push(inout call, in PRECOMPILED);
+    let mount = concat(in r.work.as_str(), in OUTPUT_DIR);
+    option(inout call, in DIRECTORIES, in mount.as_str());
+    option(inout call, in ARGV_ZERO, in NATIVE);
+    guest(inout call, in r.compiler.as_str());
+    push(inout call, in PACKAGE);
+    push(inout call, in output);
+    push(inout call, in entry);
+    if target != DEFAULT {
+        option(inout call, in TARGET, in triple(target));
+    }
+    value(in r.wasm.as_str(), in r.work.as_str(), in call)
+}
+
+pub fn emit(in r: Run, in entry: Str, target: u64, in output: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in r.work.as_str(), in output);
+    let diagnostic = concat(in path.as_str(), in ERROR);
+    clear(in path.as_str());
+    clear(in diagnostic.as_str());
+    if status(in r, in entry, target, in output) != Option::Some(0)
+        || !exists(in path.as_str())
+        || exists(in diagnostic.as_str())
+    {
+        if exists(in diagnostic.as_str()) {
+            let report = read(in diagnostic.as_str());
+            write_stderr(in report.as_slice());
+        }
+        return failed(in entry, in triple(target));
+    }
+    true
+}
+
+pub fn rejected(in r: Run, in entry: Str, target: u64, in output: Str, in expected: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in r.work.as_str(), in output);
+    let present = exists(in path.as_str());
+    let before = if present {
+        read(in path.as_str())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let diagnostic = concat(in path.as_str(), in ERROR);
+    clear(in diagnostic.as_str());
+    let code = match status(in r, in entry, target, in output) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    if code == 0 || !exists(in diagnostic.as_str()) || exists(in path.as_str()) != present {
+        return failed(in entry, in expected);
+    }
+    let message = read(in diagnostic.as_str());
+    if message.is_empty() || find(in message.as_slice(), in expected.as_bytes()).is_none() {
+        write_stderr(in message.as_slice());
+        return failed(in entry, in expected);
+    }
+    if present {
+        let after = read(in path.as_str());
+        if !after.as_slice().eq(in before.as_slice()) {
+            return failed(in entry, in output);
+        }
+    }
+    true
+}
+
+pub fn inspect(in r: Run, in output: Str) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdProcess]] {
+    let mut cmd = args();
+    push(inout cmd, in output);
+    invoke(in r.observer.as_str(), in r.work.as_str(), in cmd)
+}

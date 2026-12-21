@@ -1,0 +1,197 @@
+// The compiler receives fresh source, object and binding paths on every
+// invocation. Only a normal exit with code one can count as a refusal.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, read, read_string, write, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
+use @vesper/json-doc::json::{Doc, failed, parse};
+
+const CANDIDATE: Str = "VESPER_HARNESS_CANDIDATE";
+const REFERENCE: Str = "VESPER_HARNESS_REFERENCE";
+const SOURCE: Str = "VESPER_HARNESS_SOURCE";
+const OUTPUT: Str = "VESPER_HARNESS_OUTPUT";
+const TARGET: Str = "VESPER_HARNESS_TARGET";
+const INPUT: Str = "lib.ves";
+const OBJECT: Str = "lib.o";
+const METADATA: Str = "lib.json";
+pub const BINDING: Str = "binding.rs";
+pub const PILOT: Str = "pilot";
+const TYPES: Str = "crate";
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+const REFUSED: i64 = 1;
+
+pub struct Test {
+    pub compiler: String,
+    pub reference: String,
+    pub source: String,
+    pub output: String,
+    pub target: String,
+}
+
+pub struct Library {
+    pub object: ChunkSeq[u8],
+    pub metadata: Doc,
+    pub binding: String,
+}
+
+pub enum Built {
+    Library(Library),
+    Refusal(String),
+    Failed,
+}
+
+fn optional(in key: Str) -> String eff [Alloc, Ffi[StdEnv]] {
+    match var(in key) {
+        Option::Some(value) => value,
+        Option::None => String::new(),
+    }
+}
+
+pub fn configuration() -> Option[Test] eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let compiler = var(in CANDIDATE)?;
+    let source = var(in SOURCE)?;
+    let output = var(in OUTPUT)?;
+    let target = optional(in TARGET);
+    let reference = optional(in REFERENCE);
+    let text = handle Fail[IoError] in {
+        read_string(in source.as_str())
+    } with {
+        return value => Option::Some(value),
+        raise(_, _) => Option::None,
+    };
+    Option::Some(Test { compiler, reference, source: text?, output, target })
+}
+
+fn child(in dir: Str, in leaf: Str) -> String eff [Alloc] {
+    let mut result = String::new();
+    result.push_str(in dir);
+    result.push_str(in "/");
+    result.push_str(in leaf);
+    result
+}
+
+pub fn publish(in test: Test, in leaf: Str, in data: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
+    let file = child(in test.output.as_str(), in leaf);
+    handle Fail[IoError] in {
+        write(in file.as_str(), in data);
+    } with {
+        return _ => true,
+        raise(_, _) => false,
+    }
+}
+
+fn products(in dir: Str) -> Built eff [Alloc, Ffi[StdFs]] {
+    let bytes = child(in dir, in OBJECT);
+    let json = child(in dir, in METADATA);
+    let rust = child(in dir, in BINDING);
+    handle Fail[IoError] in {
+        let object = read(in bytes.as_str());
+        let data = read(in json.as_str());
+        let metadata = parse(in data.as_slice());
+        let binding = read_string(in rust.as_str());
+        if object.is_empty() || failed(in metadata) || binding.as_bytes().is_empty() {
+            Built::Failed
+        } else {
+            Built::Library(Library { object, metadata, binding })
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Built::Failed,
+    }
+}
+
+fn output(in dir: Str, in captured: Captured) -> Built eff [Alloc, Ffi[StdFs]] {
+    if let Completion::Exited(status) = captured.completion {
+        if status.exited && !captured.truncated {
+            if status.code == 0 {
+                return products(in dir);
+            }
+            if status.code == REFUSED {
+                let mut message = ChunkSeq::new[u8]();
+                message.extend(in captured.stdout_bytes.as_slice());
+                message.extend(in captured.stderr_bytes.as_slice());
+                if let Option::Some(text) = String::from_utf8(in message.as_slice()) {
+                    return Built::Refusal(text);
+                }
+            }
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in captured.stdout_bytes.as_slice());
+        write_stderr(in captured.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    Built::Failed
+}
+
+fn launch(
+    in scratch: ScratchDir,
+    in compiler: Str,
+    in library: Str,
+    in source: Str,
+    in target: Str,
+    types: bool,
+) -> Built eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    if let Result::Err(_) = write_file(in scratch, in INPUT, in source.as_bytes()) {
+        return Built::Failed;
+    }
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir.as_str(), limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return Built::Failed,
+    };
+    if add_arg(inout spec, in "build") != Result::Ok(())
+        || add_arg(inout spec, in "--lib") != Result::Ok(())
+        || add_arg(inout spec, in "--lib-name") != Result::Ok(())
+        || add_arg(inout spec, in library) != Result::Ok(())
+        || (target != ""
+            && (add_arg(inout spec, in "--target") != Result::Ok(())
+                || add_arg(inout spec, in target) != Result::Ok(())))
+        || add_arg(inout spec, in INPUT) != Result::Ok(())
+        || add_arg(inout spec, in "-o") != Result::Ok(())
+        || add_arg(inout spec, in OBJECT) != Result::Ok(())
+        || add_arg(inout spec, in "--interface") != Result::Ok(())
+        || add_arg(inout spec, in METADATA) != Result::Ok(())
+        || add_arg(inout spec, in "--rust-binding") != Result::Ok(())
+        || add_arg(inout spec, in BINDING) != Result::Ok(())
+        || (types
+            && (add_arg(inout spec, in "--rust-types") != Result::Ok(())
+                || add_arg(inout spec, in TYPES) != Result::Ok(())))
+    {
+        discard(sink spec);
+        return Built::Failed;
+    }
+    match run(sink spec) {
+        Result::Ok(captured) => output(in dir.as_str(), in captured),
+        Result::Err(_) => Built::Failed,
+    }
+}
+
+pub fn build(
+    in test: Test,
+    in compiler: Str,
+    in library: Str,
+    in source: Str,
+    types: bool,
+) -> Built eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in test.output.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return Built::Failed,
+    };
+    let result = launch(
+        in scratch,
+        in compiler,
+        in library,
+        in source,
+        in test.target.as_str(),
+        types,
+    );
+    if close(sink scratch) != Result::Ok(()) {
+        return Built::Failed;
+    }
+    result
+}

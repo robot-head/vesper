@@ -1,0 +1,103 @@
+// Compare two independently written RV64 ELF objects through one reader.
+// The call instruction stays adjacent to an absolute text relocation.
+use @vesper/native-backend::riscv64_elf_object;
+use @vesper-test/observations::observe;
+
+const ENCODER: Str = "encoder";
+const OBJECT: Str = "object";
+const CALLER: Str = "caller";
+const CALLEE: Str = "callee";
+const TEXT: u64 = 0;
+const RODATA: u64 = 1;
+const EXPORTED: u64 = 1;
+const UNDEFINED: u64 = 2;
+const NO_SECTION: u64 = 18446744073709551615;
+const WORD: u64 = 8;
+const INSTRUCTION: u64 = 4;
+const CALL_BYTES: u64 = 8;
+const CODE_SIZE: u64 = 16;
+const SYMBOLS: u64 = 2;
+const CALLER_ID: u64 = 0;
+const CALLEE_ID: u64 = 1;
+const R_RISCV_64: u64 = 2;
+const R_RISCV_CALL: u64 = 18;
+const R_RISCV_CALL_PLT: u64 = 19;
+const R_RISCV_PCREL_HI20: u64 = 23;
+
+fn input(wrong_base: bool) -> (ChunkSeq[u64], ChunkSeq[u8]) {
+    let mut bytes = ChunkSeq::new[u8]();
+    let auipc_ra: [u8; 4] = [0x97, 0, 0, 0];
+    let jalr_ra_ra: [u8; 4] = [0xe7, 0x80, 0, 0];
+    let jalr_ra_t0: [u8; 4] = [0xe7, 0x80, 2, 0];
+    bytes.extend(in auipc_ra[0..INSTRUCTION]);
+    if wrong_base {
+        bytes.extend(in jalr_ra_t0[0..INSTRUCTION]);
+    } else {
+        bytes.extend(in jalr_ra_ra[0..INSTRUCTION]);
+    }
+    bytes.resize(CODE_SIZE +% WORD, 0);
+    let mut words = ChunkSeq::new[u64]();
+    for word in [SYMBOLS, CODE_SIZE, WORD, WORD, WORD, 0, 0, 0, 0, 0, 0] {
+        words.push(word);
+    }
+    for word in [bytes.len(), CALLER.len(), 0, CODE_SIZE, EXPORTED, TEXT] {
+        words.push(word);
+    }
+    bytes.extend(in CALLER.as_bytes());
+    for word in [bytes.len(), CALLEE.len(), 0, 0, UNDEFINED, NO_SECTION] {
+        words.push(word);
+    }
+    bytes.extend(in CALLEE.as_bytes());
+    (words, bytes)
+}
+
+fn relocation(inout words: ChunkSeq[u64], row: [u64; 5]) {
+    for word in row {
+        words.push(word);
+    }
+}
+
+fn compare(call: u64, in oracle: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let (base, bytes) = input(false);
+    let mut words = base;
+    relocation(inout words, [TEXT, 0, CALLEE_ID, call, 0]);
+    relocation(inout words, [TEXT, CALL_BYTES, CALLER_ID, R_RISCV_64, INSTRUCTION]);
+    relocation(inout words, [RODATA, 0, CALLEE_ID, R_RISCV_64, 0 -% WORD]);
+    let object = riscv64_elf_object(in words.as_slice(), in bytes.as_slice());
+    if object.is_empty() {
+        return false;
+    }
+    let expected = match observe(in ENCODER, in oracle, in "".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    // Records contain kind, architecture, byte order and flags plus each
+    // section's data, alignment, flags, relocations, and symbol metadata.
+    match observe(in ENCODER, in OBJECT, in object.as_slice()) {
+        Option::Some(text) => !expected.is_empty() && text.as_slice().eq(in expected.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn declined(section: u64, offset: u64, kind: u64, wrong_base: bool) -> bool {
+    let (base, bytes) = input(wrong_base);
+    let mut words = base;
+    relocation(inout words, [section, offset, CALLEE_ID, kind, 0]);
+    riscv64_elf_object(in words.as_slice(), in bytes.as_slice()).is_empty()
+}
+
+pub fn test_calls_and_absolute_addresses_match_the_object_writer() -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    compare(R_RISCV_CALL, in "reference 18") && compare(R_RISCV_CALL_PLT, in "reference 19")
+}
+
+pub fn test_malformed_or_unsupported_relocations_decline() -> bool {
+    declined(TEXT, INSTRUCTION, R_RISCV_CALL_PLT, false)
+        && declined(TEXT, CALL_BYTES +% INSTRUCTION, R_RISCV_CALL_PLT, false)
+        && declined(TEXT, 1, R_RISCV_CALL_PLT, false)
+        && declined(RODATA, 0, R_RISCV_CALL_PLT, false)
+        && declined(RODATA, 1, R_RISCV_64, false)
+        && declined(TEXT, 0, R_RISCV_PCREL_HI20, false)
+        && declined(TEXT, 0, R_RISCV_CALL_PLT, true)
+}

@@ -1,0 +1,90 @@
+// The unwinder must recover each caller's saved state from its callee.
+// Every frame records its actual SP and FP before calling the next one.
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{arch, arch_aarch64};
+use @vesper-test/observations::report;
+use self::support::{WORD_MAX, number, sample};
+
+const ENTRY_SECRET: u64 = 0x5ec00000e1e10001;
+const MID_SECRET: u64 = 0x5ec00000d1d10002;
+const FIRST: u64 = 0x8000000000000001;
+const SECOND: u64 = 0xf000000000000002;
+
+fn frame(inout log: String, in name: Str) {
+    // Both saved pointers, nonempty in-bounds CFA and an independent
+    // lookup of the return PC in the CFI table.
+    log.push_str(in name);
+    log.push_str(in " true true true true Some(\"");
+    log.push_str(in name);
+    log.push_str(in "\")\n");
+}
+
+fn deep(fixed: bool, arg: u64, answer: u64) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    let mut log = String::new();
+    if fixed {
+        request.push_str(in "trace deep true");
+        log.push_str(in "occupied AlreadyExists\n");
+    } else {
+        request.push_str(in "trace deep false");
+    }
+    for n in [arg, answer, ENTRY_SECRET, MID_SECRET] {
+        request.push_str(in " ");
+        number(inout request, n);
+    }
+    request.push_str(in " 16 2");
+    log.push_str(in "return Some(\"vesper_proto_deep_leaf\") ");
+    if arch() == arch_aarch64() {
+        log.push_str(in "Aarch64 8\n");
+    } else if os() == os_windows() {
+        log.push_str(in "WindowsX64 10\n");
+    } else {
+        log.push_str(in "SysVX86_64 0\n");
+    }
+    frame(inout log, in "vesper_proto_deep_leaf");
+    frame(inout log, in "vesper_proto_deep_mid");
+    frame(inout log, in "vesper_proto_deep_entry");
+    // Both secrets must remain live, each caller starts at its
+    // callee's CFA and the host PC is outside the prototype table.
+    log.push_str(in "live true\nlive true\nlinked true\nstop None\n");
+    if fixed {
+        log.push_str(in "decoded true\nlimit 2 FrameLimit\nempty 0 true\ntruncated outside\n");
+    }
+    log.push_str(in "exit 0 ");
+    number(inout log, answer +% arg +% 2 +% MID_SECRET +% ENTRY_SECRET);
+    log.push_str(in "\n");
+    sample(in request.as_str(), in log.as_str())
+}
+
+fn nested() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in "trace nested");
+    for n in [WORD_MAX, FIRST, SECOND] {
+        request.push_str(in " ");
+        number(inout request, n);
+    }
+    request.push_str(in " 2");
+    let mut log = String::new();
+    for _ in 0..2 {
+        log.push_str(
+            in "request true ffffffffffffffff ffffffffffffffff\nframes vesper_proto_nested\nfirst true true\nhost true\n"
+        );
+        // Both a wrong depth and the retired installation at the right
+        // depth are rejected, leaving the entire stack image intact.
+        log.push_str(in "reject true true\nreject true true\n");
+    }
+    log.push_str(in "same false true\nexit 0 8000000000000001 f000000000000002 f0000000000003ea\n");
+    sample(in request.as_str(), in log.as_str())
+}
+
+pub fn trace_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(in "unwind through every physical frame", deep(false, 7, 1000));
+    ok = report(in "fixed stack images, limits and missing CFI", deep(true, 3, 5)) && ok;
+    ok = report(
+        in "unwind to the entry frame",
+        sample(in "trace pulse 1 16", in "vesper_proto_pulse_read true\n"),
+    )
+        && ok;
+    report(in "nested evidence after unwind and relocation", nested()) && ok
+}

@@ -1,0 +1,119 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-test/host::{CASE, transcript};
+use @vesper-test/host::trace::{Reader, complete, flag, frame, number, start, text};
+
+const FAILED: u64 = 1;
+const BLAKE3_EMPTY: Str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+const BLAKE3_ABC: Str = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+const FNV64_A: u64 = 0xaf63dc4c8601ec8c;
+const FNV32_A: u64 = 0xe40c292c;
+const RELEASE: Str = "#define BLAKE3_VERSION_STRING \"1.8.7\"";
+const INVALID_CONTEXTS: u64 = 9;
+const VALID_CONTEXTS: u64 = 8;
+const DIGEST_HEX: u64 = 64;
+const REFUSED: Str = "null";
+const UNTOUCHED: Str = "0 0707070707070707070707070707070707070707070707070707070707070707";
+const WRITTEN: Str = "1 ";
+
+fn vectors(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !text(inout r, in data, in BLAKE3_EMPTY) || !text(inout r, in data, in BLAKE3_ABC) {
+        return false;
+    }
+    let xxh64 = [
+        0xef46db3751d8e999u64,
+        0x0a9edecebeb03ae4u64,
+        0x7b06c531ea43e89fu64,
+        0x6ac1e58032166597u64,
+        0x4b6a04fcdf7a4672u64,
+        0x567e355e0682e1f1u64,
+    ];
+    for expected in xxh64 {
+        if number(inout r, in data) != expected {
+            return false;
+        }
+    }
+    number(inout r, in data) == FNV64_A && number(inout r, in data) == FNV32_A
+}
+
+fn digest(inout r: Reader, in data: Slice[u8], in expected: Slice[u8]) -> bool {
+    let got = frame(inout r, in data);
+    r.valid && expected.len() == DIGEST_HEX && data[got.lo..got.hi].eq(in expected)
+}
+
+fn c_outputs(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..INVALID_CONTEXTS {
+        if !flag(inout r, in data, false) {
+            return false;
+        }
+    }
+    if !flag(inout r, in data, true) || !flag(inout r, in data, true) {
+        return false;
+    }
+    let refs = frame(inout r, in data);
+    let values = data[refs.lo..refs.hi];
+    let mut oracle = start();
+    let keyed = frame(inout oracle, in values);
+    // Short and long keys are refused. The exact length agrees with the Rust crate.
+    if !text(inout r, in data, in REFUSED)
+        || !digest(inout r, in data, in values[keyed.lo..keyed.hi])
+        || !text(inout r, in data, in REFUSED)
+    {
+        return false;
+    }
+    for _ in 0..INVALID_CONTEXTS {
+        if !text(inout r, in data, in REFUSED) || !text(inout r, in data, in UNTOUCHED) {
+            return false;
+        }
+    }
+    for _ in 0..VALID_CONTEXTS {
+        let area = frame(inout oracle, in values);
+        let expected = values[area.lo..area.hi];
+        if !digest(inout r, in data, in expected) {
+            return false;
+        }
+        let once = frame(inout r, in data);
+        let line = data[once.lo..once.hi];
+        let split = WRITTEN.as_bytes().len();
+        if line.len() != split +% DIGEST_HEX
+            || !line[0..split].eq(in WRITTEN.as_bytes())
+            || !line[split..line.len()].eq(in expected)
+        {
+            return false;
+        }
+    }
+    complete(in oracle, in values)
+}
+
+fn observed(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == "rust_references_match_official_vectors" {
+        return vectors(inout r, in data);
+    }
+    if name == "sys_c_refuses_bad_keys_and_contexts" {
+        return c_outputs(inout r, in data);
+    }
+    if name == "vendored_c_is_the_crate_version" {
+        let header = frame(inout r, in data);
+        return find(in data[header.lo..header.hi], in RELEASE.as_bytes()) != Option::None;
+    }
+    false
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdProcess]] {
+    let name = match var(in CASE) {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let data = match transcript() {
+        Option::Some(value) => value,
+        Option::None => return FAILED,
+    };
+    let mut reader = start();
+    if observed(in name.as_str(), inout reader, in data.as_slice())
+        && complete(in reader, in data.as_slice())
+    {
+        0
+    } else {
+        FAILED
+    }
+}

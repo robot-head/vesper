@@ -1,0 +1,128 @@
+use @vesper-test/host::wire::{block, word};
+use @vesper/json-doc::json::{Doc, STRING, item, items, kind, root, unique_field};
+use self::fields::{
+    COMPLETE,
+    DIGEST,
+    SPAWNS,
+    STATUS,
+    TARGETS,
+    TARGET_COUNT,
+    document,
+    hash,
+    null,
+    number,
+    text,
+};
+use self::inventory::{CONTROLS, IDENTITY, PROTOCOL};
+
+const INVALID_LIMITS: u64 = 8;
+const BAD_ARGUMENTS: u64 = 4;
+const FILES: u64 = 5;
+const CLAIMS: u64 = 10;
+const UNSUPPORTED: Str = "UnsupportedCandidate";
+const IO: Str = "Io";
+const INVALID: Str = "InvalidConfig";
+
+copy enum Cause {
+    Limit,
+    Missing,
+    Compiler,
+    File,
+    Claim,
+}
+
+fn expected(in actual: Slice[u8], cause: Cause) -> bool {
+    let identity = actual.eq(in IDENTITY.as_bytes());
+    let inaccessible = identity || actual.eq(in UNSUPPORTED.as_bytes());
+    match cause {
+        Cause::Limit => actual.eq(in INVALID.as_bytes()),
+        Cause::Missing => inaccessible || actual.eq(in IO.as_bytes()),
+        Cause::Compiler => identity,
+        Cause::File => inaccessible,
+        Cause::Claim =>
+            inaccessible || actual.eq(in CONTROLS.as_bytes()) || actual.eq(in PROTOCOL.as_bytes()),
+    }
+}
+
+fn incomplete(in d: Doc, row: u64) -> bool {
+    kind(in d, unique_field(in d, row, in STATUS)) == STRING
+        && !text(in d, row, in STATUS, in COMPLETE)
+}
+
+fn stopped(in t: Slice[u8], inout pos: u64, cause: Cause) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    if !expected(in t[a..b], cause) {
+        return Option::Some(false);
+    }
+    let report = document(in t, inout pos)?;
+    let top = root(in report);
+    if !incomplete(in report, top) {
+        return Option::Some(false);
+    }
+    if (cause == Cause::Limit || cause == Cause::Compiler)
+        && number(in report, top, in SPAWNS)? != 0
+    {
+        return Option::Some(false);
+    }
+    let targets = unique_field(in report, top, in TARGETS);
+    if items(in report, targets) != TARGET_COUNT {
+        return Option::Some(false);
+    }
+    for i in 0..TARGET_COUNT {
+        let row = item(in report, targets, i);
+        if !incomplete(in report, row)
+            || !null(in report, row, in "external_exit")
+            || !null(in report, row, in "coverage")
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn preflight(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for _limit in 0..INVALID_LIMITS {
+        if !stopped(in t, inout pos, Cause::Limit)? {
+            return Option::Some(false);
+        }
+    }
+    if !stopped(in t, inout pos, Cause::Missing)? || !stopped(in t, inout pos, Cause::Compiler)? {
+        return Option::Some(false);
+    }
+    for _argument in 0..BAD_ARGUMENTS {
+        if word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+        let d = document(in t, inout pos)?;
+        let error = unique_field(in d, root(in d), in "error");
+        let partial = unique_field(in d, root(in d), in "partial");
+        if !text(in d, error, in "kind", in "invalid_config") || !incomplete(in d, partial) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn bindings(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    let manifest = document(in t, inout pos)?;
+    if !hash(in manifest, root(in manifest), in t[a..b]) {
+        return Option::Some(false);
+    }
+    for _entry in 0..FILES {
+        if !stopped(in t, inout pos, Cause::File)? {
+            return Option::Some(false);
+        }
+    }
+    for _claim in 0..CLAIMS {
+        if !stopped(in t, inout pos, Cause::Claim)? {
+            return Option::Some(false);
+        }
+    }
+    let (x, y) = block(in t, inout pos)?;
+    let (first, last) = block(in t, inout pos)?;
+    let (after, end) = block(in t, inout pos)?;
+    Option::Some(
+        t[a..b].eq(in t[x..y]) && last -% first == DIGEST && t[first..last].eq(in t[after..end])
+    )
+}

@@ -1,0 +1,221 @@
+// Full stories260K forward pass evaluated independently in f64. The host
+// supplies rows through the Matrix API, plus the live logits and input ids.
+// K and V use a contiguous array per layer with no paging or kernel calls.
+use @vesper-test/host::trace::{Reader, Span, number};
+use self::binary::{WORD_BYTES, floats, value};
+use self::ops::{exponential, rotation};
+
+pub const LAYERS: u64 = 5;
+pub const VOCAB: u64 = 512;
+const DIM: u64 = 64;
+const HIDDEN: u64 = 172;
+const HEADS: u64 = 8;
+const DEPTH: u64 = 8;
+const GROUP: u64 = 2;
+const KV: u64 = 32;
+const STEPS: u64 = 40;
+const EPSILON: f64 = 0.00001;
+const LIMIT: f64 = 0.0001;
+const PAIR: u64 = 2;
+const FREQUENCY_FACTOR: f64 = 0.1;
+const BOS: u64 = 1;
+
+copy struct Layer {
+    norm_attention: Span,
+    query: Span,
+    key: Span,
+    value_matrix: Span,
+    output: Span,
+    norm_ffn: Span,
+    gate: Span,
+    up: Span,
+    down: Span,
+}
+
+fn layer(inout r: Reader, in data: Slice[u8]) -> Layer {
+    Layer {
+        norm_attention: floats(inout r, in data, DIM),
+        query: floats(inout r, in data, DIM * DIM),
+        key: floats(inout r, in data, KV * DIM),
+        value_matrix: floats(inout r, in data, KV * DIM),
+        output: floats(inout r, in data, DIM * DIM),
+        norm_ffn: floats(inout r, in data, DIM),
+        gate: floats(inout r, in data, HIDDEN * DIM),
+        up: floats(inout r, in data, HIDDEN * DIM),
+        down: floats(inout r, in data, DIM * HIDDEN),
+    }
+}
+
+fn rows(in data: Slice[u8], weights: Span, in x: Slice[f64]) -> ChunkSeq[f64]
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    let cols = x.len();
+    let n = (weights.hi - weights.lo) / WORD_BYTES / cols;
+    let mut y = ChunkSeq::with_capacity[f64](n);
+    let mut at = weights.lo;
+    for _ in 0..n {
+        let mut sum: f64 = 0.0;
+        for j in 0..cols {
+            let w = from_bits_f32(data.read_u32_le(at));
+            sum = sum + widen_f64(w) * x[j];
+            at = at + WORD_BYTES;
+        }
+        y.push(sum);
+    }
+    y
+}
+
+fn norm(in data: Slice[u8], weights: Span, in x: Slice[f64]) -> ChunkSeq[f64]
+    eff [Alloc, Fail[RuntimeError]] {
+    let mut sum: f64 = 0.0;
+    for i in 0..DIM {
+        sum = sum + x[i] * x[i];
+    }
+    let inverse = 1.0 / sqrt(sum / nearest_f64(DIM) + EPSILON);
+    let mut y = ChunkSeq::with_capacity[f64](DIM);
+    for i in 0..DIM {
+        y.push(x[i] * inverse * widen_f64(value(in data, weights, i)));
+    }
+    y
+}
+
+fn rotate(inout x: ChunkSeq[f64], pos: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    for h in 0..(x.len() / DEPTH) {
+        // theta^(-2 / head_dim) is 1/10 for these eight-wide heads.
+        let mut angle = nearest_f64(pos);
+        for i in 0..(DEPTH / PAIR) {
+            let j = h * DEPTH + i * PAIR;
+            let (s, c) = rotation(angle);
+            let a = x[j];
+            let b = x[j + 1];
+            x.set(j, a * c - b * s);
+            x.set(j + 1, a * s + b * c);
+            angle = angle * FREQUENCY_FACTOR;
+        }
+    }
+}
+
+struct History {
+    keys: ChunkSeq[f64],
+    values: ChunkSeq[f64],
+}
+
+fn attend(in history: History, base: u64, in q: Slice[f64], count: u64) -> ChunkSeq[f64]
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut result = ChunkSeq::with_capacity[f64](DIM);
+    for h in 0..HEADS {
+        let first = base + (h / GROUP) * DEPTH;
+        let mut scores = ChunkSeq::with_capacity[f64](count);
+        let mut peak: f64 = 0.0;
+        for pos in 0..count {
+            let mut dot: f64 = 0.0;
+            for i in 0..DEPTH {
+                dot = dot + q[h * DEPTH + i] * history.keys[first + pos * KV + i];
+            }
+            let score = dot / sqrt(nearest_f64(DEPTH));
+            if pos == 0 || score > peak {
+                peak = score;
+            }
+            scores.push(score);
+        }
+        let mut total: f64 = 0.0;
+        for j in 0..count {
+            let e = exponential(scores[j] - peak);
+            scores.set(j, e);
+            total = total + e;
+        }
+        for i in 0..DEPTH {
+            let mut sum: f64 = 0.0;
+            for j in 0..count {
+                sum = sum + scores[j] / total * history.values[first + j * KV + i];
+            }
+            result.push(sum);
+        }
+    }
+    result
+}
+
+fn residual(inout x: ChunkSeq[f64], in y: Slice[f64]) eff [Fail[RuntimeError]] {
+    for i in 0..DIM {
+        let sum = x[i] + y[i];
+        x.set(i, sum);
+    }
+}
+
+fn step(
+    inout x: ChunkSeq[f64],
+    in data: Slice[u8],
+    stage: Layer,
+    inout history: History,
+    index: u64,
+    pos: u64,
+) eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    let xb = norm(in data, stage.norm_attention, in x.as_slice());
+    let mut q = rows(in data, stage.query, in xb.as_slice());
+    let mut k = rows(in data, stage.key, in xb.as_slice());
+    let v = rows(in data, stage.value_matrix, in xb.as_slice());
+    rotate(inout q, pos);
+    rotate(inout k, pos);
+    let base = index * STEPS * KV;
+    for i in 0..KV {
+        let at = base + pos * KV + i;
+        history.keys.set(at, k[i]);
+        history.values.set(at, v[i]);
+    }
+    let context = attend(in history, base, in q.as_slice(), pos + 1);
+    let projected = rows(in data, stage.output, in context.as_slice());
+    residual(inout x, in projected.as_slice());
+    let feed = norm(in data, stage.norm_ffn, in x.as_slice());
+    let mut gate = rows(in data, stage.gate, in feed.as_slice());
+    let up = rows(in data, stage.up, in feed.as_slice());
+    for i in 0..HIDDEN {
+        let g = gate[i];
+        gate.set(i, g / (1.0 + exponential(-g)) * up[i]);
+    }
+    let down = rows(in data, stage.down, in gate.as_slice());
+    residual(inout x, in down.as_slice());
+}
+
+pub fn forward(inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    let embedding = floats(inout r, in data, VOCAB * DIM);
+    let mut layers = ChunkSeq::with_capacity[Layer](LAYERS);
+    for _ in 0..LAYERS {
+        layers.push(layer(inout r, in data));
+    }
+    let final_weights = floats(inout r, in data, DIM);
+    let classifier = floats(inout r, in data, VOCAB * DIM);
+    if !r.valid {
+        return false;
+    }
+    let mut history = History { keys: ChunkSeq::new[f64](), values: ChunkSeq::new[f64]() };
+    history.keys.resize(LAYERS * STEPS * KV, 0.0);
+    history.values.resize(LAYERS * STEPS * KV, 0.0);
+    let mut next = BOS;
+    for pos in 0..STEPS {
+        let token = number(inout r, in data);
+        let logits = floats(inout r, in data, VOCAB);
+        if !r.valid || token != next {
+            return false;
+        }
+        let mut x = ChunkSeq::with_capacity[f64](DIM);
+        for i in 0..DIM {
+            x.push(widen_f64(value(in data, embedding, token * DIM + i)));
+        }
+        for l in 0..LAYERS {
+            step(inout x, in data, layers[l], inout history, l, pos);
+        }
+        let normalized = norm(in data, final_weights, in x.as_slice());
+        let expected = rows(in data, classifier, in normalized.as_slice());
+        next = 0;
+        for i in 0..VOCAB {
+            let actual = value(in data, logits, i);
+            if !(abs(widen_f64(actual) - expected[i]) / (1.0 + abs(expected[i])) < LIMIT) {
+                return false;
+            }
+            if actual > value(in data, logits, next) {
+                next = i;
+            }
+        }
+    }
+    true
+}

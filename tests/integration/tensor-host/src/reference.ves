@@ -1,0 +1,342 @@
+use @vesper-std/bytes::views::starts_with;
+// Fixture inputs and expected bytes come from GGML, gguf-py, ml_dtypes
+// and Hugging Face. The kernels here follow GGML's generic accumulation
+// order, including the separate Q4_K minimum terms before lane reduction.
+use @vesper-test/host::trace::{Reader, Span, frame, number, same};
+use self::binary::{MAGNITUDE, NAN_FLOOR, WORD_BYTES, bits, expand, floats, value};
+
+const Q4: Str = "q4_k_bytes_equal_llama_cpp";
+const WEIGHTS: Str = "q8_0_and_q4_0_weights_equal_gguf_py";
+const DOTS: Str = "q8_activation_dots_match_ggml_generic";
+const FP8: Str = "fp8_channel_block_and_mxfp8_codes_equal_ml_dtypes";
+const GPT: Str = "gpt2_case_file_is_well_formed";
+const ROWS: u64 = 96;
+const COLS: u64 = 1536;
+const ACTIVATIONS: u64 = 4;
+const BLOCK: u64 = 32;
+const HALF_BLOCK: u64 = 16;
+const SUPER: u64 = 256;
+const GROUPS: u64 = 8;
+const SUBGROUP: u64 = 16;
+const LANES: u64 = 8;
+const HALF: u64 = 2;
+const Q8_BYTES: u64 = 34;
+const Q4_BYTES: u64 = 18;
+const Q8K_BYTES: u64 = 292;
+const Q4K_BYTES: u64 = 144;
+const Q4K_SCALES: u64 = 4;
+const Q4K_CODES: u64 = 16;
+const Q8K_SUMS: u64 = 260;
+const NIBBLE: u8 = 15;
+const HALF_BYTE: u8 = 4;
+const SCALE_BITS: u8 = 6;
+const SCALE_MASK: u8 = 63;
+const SCALE_PAIRS: u64 = 4;
+const Q4_BIAS: i32 = 8;
+const HALF_VALUES: u64 = 65536;
+const NEAREST_BIAS: f32 = 12582912.0;
+const FRACTION_MASK: u32 = 0x007fffff;
+const FRACTION_BIAS: i32 = 0x00400000;
+const MAX_CODE: i32 = 127;
+
+fn half(in data: Slice[u8], at: u64) -> f32 eff [Fail[RuntimeError]] {
+    from_bits_f32(expand(widen_u64(data.read_u16_le(at))))
+}
+
+fn signed(byte: u8) -> i32 {
+    widen_i32(wrapping_i8(byte))
+}
+
+fn activation(in data: Slice[u8], inputs: Span, y: u64, first: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut peak: f32 = 0.0;
+    for i in 0..SUPER {
+        let x = value(in data, inputs, first + i);
+        if abs(x) > abs(peak) {
+            peak = x;
+        }
+    }
+    if (to_bits_f32(peak) & MAGNITUDE) == 0 {
+        for i in 0..Q8K_BYTES {
+            if data[y + i] != 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    let scale = -nearest_f32(MAX_CODE) / peak;
+    if data.read_u32_le(y) != to_bits_f32(1.0 / scale) {
+        return false;
+    }
+    for group in 0..(SUPER / SUBGROUP) {
+        let mut sum: i32 = 0;
+        for k in 0..SUBGROUP {
+            let i = group * SUBGROUP + k;
+            let v = value(in data, inputs, first + i) * scale;
+            let rounded = wrapping_i32(to_bits_f32(v + NEAREST_BIAS) & FRACTION_MASK)
+                - FRACTION_BIAS;
+            let code = if rounded > MAX_CODE {
+                MAX_CODE
+            } else {
+                rounded
+            };
+            if code != signed(data[y + WORD_BYTES + i]) {
+                return false;
+            }
+            sum = sum + code;
+        }
+        if sum != widen_i32(wrapping_i16(data.read_u16_le(y + Q8K_SUMS + group * HALF))) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scale_min(in data: Slice[u8], base: u64, j: u64) -> (i32, i32)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if j < SCALE_PAIRS {
+        return (
+            widen_i32(data[base + j] & SCALE_MASK),
+            widen_i32(data[base + j + SCALE_PAIRS] & SCALE_MASK),
+        );
+    }
+    let packed = data[base + j + SCALE_PAIRS];
+    let s = (packed & NIBBLE) | ((data[base + j - SCALE_PAIRS] >> SCALE_BITS) << HALF_BYTE);
+    let m = (packed >> HALF_BYTE) | ((data[base + j] >> SCALE_BITS) << HALF_BYTE);
+    (widen_i32(s), widen_i32(m))
+}
+
+fn super_dot(in data: Slice[u8], row: u64, vector: u64) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut sums: [u32; 8] = [0; 8];
+    let mut total: f32 = 0.0;
+    for b in 0..(COLS / SUPER) {
+        let x = row + b * Q4K_BYTES;
+        let y = vector + b * Q8K_BYTES;
+        let yd = from_bits_f32(data.read_u32_le(y));
+        let mut minimum: i32 = 0;
+        let mut lanes: [i32; 8] = [0; 8];
+        for j in 0..GROUPS {
+            let (scale, bias) = scale_min(in data, x + Q4K_SCALES, j);
+            let sum_at = y + Q8K_SUMS + j * WORD_BYTES;
+            let lo = widen_i32(wrapping_i16(data.read_u16_le(sum_at)));
+            let hi = widen_i32(wrapping_i16(data.read_u16_le(sum_at + HALF)));
+            minimum = minimum + bias * (lo + hi);
+            for k in 0..BLOCK {
+                let packed = data[x + Q4K_CODES + (j / 2) * BLOCK + k];
+                let q = if j % 2 == 0 {
+                    packed & NIBBLE
+                } else {
+                    packed >> HALF_BYTE
+                };
+                let f = signed(data[y + WORD_BYTES + j * BLOCK + k]);
+                let lane = k % LANES;
+                lanes[lane] = lanes[lane] + scale * f * widen_i32(q);
+            }
+        }
+        let d = half(in data, x) * yd;
+        for i in 0..LANES {
+            sums[i] = to_bits_f32(from_bits_f32(sums[i]) + d * nearest_f32(lanes[i]));
+        }
+        total = total - half(in data, x + HALF) * yd * nearest_f32(minimum);
+    }
+    for i in 0..LANES {
+        total = total + from_bits_f32(sums[i]);
+    }
+    total
+}
+
+fn block_dot(in data: Slice[u8], row: u64, vector: u64, width: u64) -> f32
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut total: f32 = 0.0;
+    for b in 0..(COLS / BLOCK) {
+        let x = row + b * width;
+        let y = vector + b * Q8_BYTES;
+        let mut sum: i32 = 0;
+        if width == Q8_BYTES {
+            for j in 0..BLOCK {
+                sum = sum + signed(data[x + HALF + j]) * signed(data[y + HALF + j]);
+            }
+            total = total + nearest_f32(sum) * (half(in data, x) * half(in data, y));
+        } else {
+            for j in 0..HALF_BLOCK {
+                let q = data[x + HALF + j];
+                sum = sum + (widen_i32(q & NIBBLE) - Q4_BIAS) * signed(data[y + HALF + j]);
+                sum = sum
+                    + (widen_i32(q >> HALF_BYTE) - Q4_BIAS)
+                        * signed(data[y + HALF + HALF_BLOCK + j]);
+            }
+            total = total + nearest_f32(sum) * half(in data, x) * half(in data, y);
+        }
+    }
+    total
+}
+
+fn cases(inout r: Reader, in data: Slice[u8], inputs: Span, width: u64) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let rows = frame(inout r, in data);
+    let expected = floats(inout r, in data, ACTIVATIONS * ROWS);
+    let blocks = if width == Q4K_BYTES {
+        COLS / SUPER
+    } else {
+        COLS / BLOCK
+    };
+    let stride = if width == Q4K_BYTES {
+        Q8K_BYTES
+    } else {
+        Q8_BYTES
+    };
+    if !r.valid
+        || rows.hi - rows.lo != blocks * width * ROWS
+        || inputs.hi - inputs.lo != blocks * stride * ACTIVATIONS
+    {
+        return false;
+    }
+    for a in 0..ACTIVATIONS {
+        for i in 0..ROWS {
+            let x = rows.lo + i * blocks * width;
+            let y = inputs.lo + a * blocks * stride;
+            let got = if width == Q4K_BYTES {
+                super_dot(in data, x, y)
+            } else {
+                block_dot(in data, x, y, width)
+            };
+            if to_bits_f32(got) != bits(in data, expected, a * ROWS + i) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn activations(inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let x = floats(inout r, in data, ACTIVATIONS * COLS);
+    let yk = frame(inout r, in data);
+    let y = frame(inout r, in data);
+    let size = (COLS / BLOCK) * Q8_BYTES;
+    let count = ACTIVATIONS * (COLS / SUPER);
+    if !r.valid || yk.hi - yk.lo != count * Q8K_BYTES || y.hi - y.lo != size * ACTIVATIONS {
+        return false;
+    }
+    for i in 0..count {
+        if !activation(in data, x, yk.lo + i * Q8K_BYTES, i * SUPER) {
+            return false;
+        }
+    }
+    for i in 0..ACTIVATIONS {
+        let got = frame(inout r, in data);
+        let at = y.lo + i * size;
+        if !data[got.lo..got.hi].eq(in data[at..at + size]) {
+            return false;
+        }
+    }
+    if !cases(inout r, in data, yk, Q4K_BYTES)
+        || !cases(inout r, in data, y, Q8_BYTES)
+        || !cases(inout r, in data, y, Q4_BYTES)
+    {
+        return false;
+    }
+    for i in 0..HALF_VALUES {
+        if number(inout r, in data) != widen_u64(expand(i)) {
+            return false;
+        }
+    }
+    true
+}
+
+const FORMATS: u64 = 2;
+const MATRIX_SIDE: u64 = 256;
+const MIN_NORMAL: u32 = 0x00800000;
+const F64_EXPONENT: u64 = 0x7ff0000000000000;
+const MIN_CASES: u64 = 40;
+const VOCAB: u64 = 50257;
+const HEADER: Str = "{\"version\":\"1.0\"";
+
+fn fp8(inout r: Reader, in data: Slice[u8]) -> bool {
+    let elements = MATRIX_SIDE * MATRIX_SIDE;
+    for _ in 0..FORMATS {
+        // Per channel and per 128x128 block: compare the scales and codes.
+        if !same(inout r, in data)
+            || !same(inout r, in data)
+            || !same(inout r, in data)
+            || !same(inout r, in data)
+        {
+            return false;
+        }
+        let maxima = floats(inout r, in data, elements / BLOCK);
+        for i in 0..(elements / BLOCK) {
+            let x = bits(in data, maxima, i) & MAGNITUDE;
+            if x != 0 && (x < MIN_NORMAL || x >= NAN_FLOOR) {
+                return false;
+            }
+        }
+        if !same(inout r, in data) || !same(inout r, in data) {
+            return false;
+        }
+        for _ in 0..elements {
+            if (number(inout r, in data) & F64_EXPONENT) == F64_EXPONENT {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn gpt(inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    let file = frame(inout r, in data);
+    let tokenizer = frame(inout r, in data);
+    if !r.valid
+        || file.hi - file.lo < WORD_BYTES
+        || !starts_with(in data[tokenizer.lo..tokenizer.hi], in HEADER.as_bytes())
+    {
+        return false;
+    }
+    let count = widen_u64(data.read_u32_le(file.lo));
+    let mut at = file.lo + WORD_BYTES;
+    for _ in 0..count {
+        if file.hi - at < WORD_BYTES {
+            return false;
+        }
+        let len = widen_u64(data.read_u32_le(at));
+        at = at + WORD_BYTES;
+        if file.hi - at < len + WORD_BYTES || match String::from_utf8(in data[at..at + len]) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+        {
+            return false;
+        }
+        at = at + len;
+        let ids = widen_u64(data.read_u32_le(at));
+        at = at + WORD_BYTES;
+        if (len == 0) != (ids == 0) || ids > len || ids > (file.hi - at) / WORD_BYTES {
+            return false;
+        }
+        for _ in 0..ids {
+            if widen_u64(data.read_u32_le(at)) >= VOCAB {
+                return false;
+            }
+            at = at + WORD_BYTES;
+        }
+    }
+    at == file.hi && count >= MIN_CASES
+}
+
+pub fn reference(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Fail[ArithOverflow], Fail[RuntimeError]] {
+    if name == Q4 {
+        return number(inout r, in data) == ROWS * COLS && same(inout r, in data);
+    }
+    if name == WEIGHTS {
+        return same(inout r, in data) && same(inout r, in data);
+    }
+    if name == DOTS {
+        return activations(inout r, in data);
+    }
+    if name == FP8 {
+        return fp8(inout r, in data);
+    }
+    name == GPT && gpt(inout r, in data)
+}

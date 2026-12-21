@@ -1,0 +1,214 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-test/host::wire::{block, exact, word};
+use self::observations::{FINGERPRINT, prefix};
+
+const DELTAS: Str = "otap-deltas";
+const GROWTH: Str = "otap-growth";
+const SCHEMAS: Str = "otap-schemas";
+const INDEPENDENT: Str = "otap-arrow2";
+
+const CONTINUATION: u64 = 0xffffffff;
+const SCHEMA: u64 = 1;
+const DICTIONARY: u64 = 2;
+const RECORD: u64 = 3;
+const FIRST_MESSAGES: u64 = 8;
+const GROWN_MESSAGES: u64 = 3;
+const DELTA_ENTRIES: u64 = 2;
+const SPANS: Str = "spans:0";
+const STORAGE: Str = "vesper.storage_append";
+const REQUEST: Str = "vesper.request";
+const NO_DELTA_SUPPORT: Str = "NotYetImplemented(";
+const FIRST_ATTRIBUTES: Str = "span_attrs:1";
+const NEXT_ATTRIBUTES: Str = "span_attrs:2";
+const FULL: Str = "DictionaryOverflow { column: \"str\" }";
+const DISTINCT: u64 = 3;
+const INPUTS: u64 = 5;
+const TAG_LENGTH: u64 = 17;
+const PAYLOADS: u64 = 8;
+const FIELD_COUNT: u64 = 17;
+const ID: Str = "id";
+
+fn message(in t: Slice[u8], inout at: u64, kind: u64, delta: u64, rows: u64) -> Option[bool] {
+    Option::Some(
+        word(in t, inout at)? == CONTINUATION
+            && word(in t, inout at)? == kind
+            && word(in t, inout at)? == delta
+            && word(in t, inout at)? == rows
+    )
+}
+
+fn attributes(in t: Slice[u8], inout at: u64, fresh: bool) -> Option[bool] {
+    let count = word(in t, inout at)?;
+    for index in 0..count {
+        if word(in t, inout at)? != CONTINUATION {
+            return Option::Some(false);
+        }
+        let kind = word(in t, inout at)?;
+        if (kind == SCHEMA) != (fresh && index == 0) {
+            return Option::Some(false);
+        }
+        let _delta = word(in t, inout at)?;
+        let _rows = word(in t, inout at)?;
+    }
+    Option::Some(count > 0)
+}
+
+fn deltas(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !exact(in t, inout at, in SPANS)?
+        || word(in t, inout at)? != FIRST_MESSAGES
+        || !message(in t, inout at, SCHEMA, 0, 0)?
+    {
+        return Option::Some(false);
+    }
+    // Resource URL, scope name and version, schema URL, span name, status.
+    for rows in [0u64, 0u64, 0u64, 0u64, 1u64, 0u64] {
+        if !message(in t, inout at, DICTIONARY, 0, rows)? {
+            return Option::Some(false);
+        }
+    }
+    if !message(in t, inout at, RECORD, 0, 0)?
+        || !exact(in t, inout at, in SPANS)?
+        || word(in t, inout at)? != 1
+        || !message(in t, inout at, RECORD, 0, 0)?
+        || !exact(in t, inout at, in SPANS)?
+        || word(in t, inout at)? != GROWN_MESSAGES
+    {
+        return Option::Some(false);
+    }
+    Option::Some(
+        message(in t, inout at, DICTIONARY, 1, DELTA_ENTRIES)?
+            && message(in t, inout at, DICTIONARY, 1, DELTA_ENTRIES)?
+            && message(in t, inout at, RECORD, 0, 0)?
+            && attributes(in t, inout at, true)?
+            && attributes(in t, inout at, false)?
+            && exact(in t, inout at, in STORAGE)?
+            && word(in t, inout at)? == 1
+    )
+}
+
+fn growth(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for i in 0..INPUTS {
+        let schema = if i < DISTINCT {
+            FIRST_ATTRIBUTES
+        } else {
+            NEXT_ATTRIBUTES
+        };
+        if !exact(in t, inout at, in schema)? {
+            return Option::Some(false);
+        }
+        let (a, b) = block(in t, inout at)?;
+        let (x, y) = block(in t, inout at)?;
+        if !starts_with(in t[a..b], in FINGERPRINT.as_bytes())
+            || b -% a != FINGERPRINT.as_bytes().len() +% TAG_LENGTH
+            || find(in t[a..b], in t[x..y]) != Option::None
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        word(in t, inout at)? == 1
+            && word(in t, inout at)? == 2
+            && exact(in t, inout at, in FULL)?
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in SPANS)?
+            && word(in t, inout at)? == 1
+            && message(in t, inout at, RECORD, 0, 0)?
+            && word(in t, inout at)? >= 2
+            && word(in t, inout at)? == 4
+    )
+}
+
+// Advance through the independent upstream schema and the emitted schema in
+// lockstep. Only optional upstream fields may be absent. A new field, a
+// duplicate, or a reordering leaves at least one emitted field unmatched.
+fn subset(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let count = word(in t, inout at)?;
+    let mut expected = at;
+    for _column in 0..count {
+        let _name = block(in t, inout at)?;
+        let _token = block(in t, inout at)?;
+        let _required = word(in t, inout at)?;
+    }
+    let mut left = word(in t, inout at)?;
+    for _column in 0..count {
+        let (a, b) = block(in t, inout expected)?;
+        let (x, y) = block(in t, inout expected)?;
+        let required = word(in t, inout expected)?;
+        let mut present = false;
+        if left > 0 {
+            let mut cursor = at;
+            let (p, q) = block(in t, inout cursor)?;
+            if t[p..q].eq(in t[a..b]) {
+                let (s, e) = block(in t, inout cursor)?;
+                let nullable = word(in t, inout cursor)?;
+                if !t[s..e].eq(in t[x..y])
+                    || (required == 1 && nullable != 0 && !t[a..b].eq(in ID.as_bytes()))
+                {
+                    return Option::Some(false);
+                }
+                left = left -% 1;
+                at = cursor;
+                present = true;
+            }
+        }
+        if !present && required != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(left == 0 && count != 0)
+}
+
+fn arrow2(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != FIELD_COUNT || !exact(in t, inout at, in ID)? {
+        return Option::Some(false);
+    }
+    for field in [
+        "resource",
+        "scope",
+        "schema_url",
+        "start_time_unix_nano",
+        "duration_time_unix_nano",
+        "trace_id",
+        "span_id",
+        "trace_state",
+        "parent_span_id",
+        "flags",
+        "name",
+        "kind",
+        "dropped_attributes_count",
+        "dropped_events_count",
+        "dropped_links_count",
+        "status",
+    ] {
+        if !exact(in t, inout at, in field)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        word(in t, inout at)? == 2
+            && exact(in t, inout at, in REQUEST)?
+            && exact(in t, inout at, in REQUEST)?
+            && prefix(in t, inout at, in NO_DELTA_SUPPORT)?
+    )
+}
+
+pub fn ipc(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == DELTAS {
+        return deltas(in t, inout at);
+    }
+    if name == GROWTH {
+        return growth(in t, inout at);
+    }
+    if name == INDEPENDENT {
+        return arrow2(in t, inout at);
+    }
+    if name == SCHEMAS {
+        for _schema in 0..PAYLOADS {
+            if !subset(in t, inout at)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    Option::None
+}

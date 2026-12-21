@@ -1,0 +1,118 @@
+// A linker result is meaningful only after the reference program has
+// actually run. In particular, distinguish native region faults from
+// matching launch failures under an emulator.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper/json-doc::json::{ARRAY, BOOL, Doc, is_true, item, items, kind, str_is, u64_value};
+use self::config::{key, string_bytes};
+
+pub const PROGRAM: Str = "corpus";
+pub const CALLERS: Str = "corpus_callers";
+pub const REALTIME: Str = "corpus_realtime";
+pub const CORPUS_SUMMARY: Str = "corpus_summary";
+const REGION_FAULT: u64 = 70;
+const REGION_MESSAGE: Str = "vesper: native region fault:";
+const ACCEPTED_CALLERS: u64 = 2;
+const UNKNOWN_CALLERS: u64 = 2;
+const PAIR: Str = "-DRESULT_WORDS=2";
+const HOSTED_TARGETS: u64 = 5;
+const REMAINDER: Str = "fmod";
+const PREFIXED_REMAINDER: Str = "_fmod";
+const FORBIDDEN: Str = "`fmod`";
+const FINDING: Str = "error[realtime/rt-unknown-callee]";
+const BACKEND_REFUSAL: Str = "stage=native_backend";
+const REJECTED: u64 = 1;
+
+pub fn answered(code: u64, in errors: Slice[u8]) -> bool {
+    code == 0 || (code == REGION_FAULT && starts_with(in errors, in REGION_MESSAGE.as_bytes()))
+}
+
+fn flag(in doc: Doc, in field: Str) -> Option[bool] {
+    let index = key(in doc, in field);
+    if kind(in doc, index) == BOOL {
+        return Option::Some(is_true(in doc, index));
+    }
+    Option::None
+}
+
+pub fn callers(in doc: Doc) -> bool {
+    let pairs = key(in doc, in "pairs");
+    let unknown = key(in doc, in "unknown");
+    if kind(in doc, pairs) != ARRAY
+        || kind(in doc, unknown) != ARRAY
+        || items(in doc, pairs) != ACCEPTED_CALLERS
+        || items(in doc, unknown) != UNKNOWN_CALLERS
+    {
+        return false;
+    }
+    for i in 0..ACCEPTED_CALLERS {
+        if !str_is(in doc, item(in doc, pairs, i), in PAIR.as_bytes()) {
+            return false;
+        }
+    }
+    for i in 0..UNKNOWN_CALLERS {
+        let accepted = item(in doc, unknown, i);
+        if kind(in doc, accepted) != BOOL || is_true(in doc, accepted) {
+            return false;
+        }
+    }
+    true
+}
+
+fn remainder(in doc: Doc) -> bool {
+    let list = key(in doc, in "imports");
+    if kind(in doc, list) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, list) {
+        let symbol = item(in doc, list, i);
+        if str_is(in doc, symbol, in REMAINDER.as_bytes())
+            || str_is(in doc, symbol, in PREFIXED_REMAINDER.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn realtime(in doc: Doc) -> Option[bool] eff [Alloc] {
+    let code = u64_value(in doc, key(in doc, in "status"))?;
+    let output = u64_value(in doc, key(in doc, in "stdout_bytes"))?;
+    let candidate = flag(in doc, in "candidate")?;
+    let artifact = flag(in doc, in "artifact")?;
+    let diagnostic = string_bytes(in doc, key(in doc, in "stderr"))?;
+    let finding = find(in diagnostic.as_slice(), in FINDING.as_bytes()).is_some()
+        && find(in diagnostic.as_slice(), in FORBIDDEN.as_bytes()).is_some();
+    let refused = candidate
+        && find(in diagnostic.as_slice(), in BACKEND_REFUSAL.as_bytes()).is_some();
+    Option::Some(
+        code == REJECTED && output == 0 && !artifact && remainder(in doc) && (finding || refused)
+    )
+}
+
+pub fn corpus_summary(in doc: Doc) -> Option[bool] {
+    let total = u64_value(in doc, key(in doc, in "total"))?;
+    let unique = u64_value(in doc, key(in doc, in "unique"))?;
+    let targets = key(in doc, in "passed");
+    let complete = u64_value(in doc, key(in doc, in "complete"))?;
+    let linked = u64_value(in doc, key(in doc, in "linked"))?;
+    let cross = flag(in doc, in "cross")?;
+    let arm = u64_value(in doc, key(in doc, in "arm"))?;
+    if total == 0
+        || unique != total
+        || kind(in doc, targets) != ARRAY
+        || items(in doc, targets) != HOSTED_TARGETS
+        || complete != total
+        || linked != total
+        || (cross && arm != total)
+        || (!cross && arm != 0)
+    {
+        return Option::Some(false);
+    }
+    for i in 0..HOSTED_TARGETS {
+        let count = u64_value(in doc, item(in doc, targets, i))?;
+        if count != total {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}

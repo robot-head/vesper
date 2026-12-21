@@ -1,0 +1,389 @@
+// Every failure is tested with both a missing parent directory and a
+// populated store. Snapshots include permissions, bytes and linked paths.
+use @vesper-std/bytes::{push_u32_le, push_u64_le, read_u64_le, read_u8};
+use self::corpus::field;
+use self::suite::{Suite, check_bytes};
+use self::wire::{
+    ARTIFACT,
+    BLOB,
+    COUNT,
+    DIGEST,
+    DIRECTORY,
+    FILE,
+    FIRST,
+    ID_LENGTH,
+    INTERFACE,
+    LENGTH,
+    PAYLOAD,
+    ROOT,
+    Record,
+    SOURCE,
+    TREE,
+    archive,
+    closure,
+    copy_bytes,
+    edge,
+    file,
+    graph,
+    member,
+    record,
+    single,
+    tree,
+};
+
+pub const GENERAL: Str = "transfer import refusal";
+pub const ERRORS: Str = "transfer import errors";
+const REFUSED: Str = "true false true true\n";
+const PACK_VERSION: u64 = 8;
+const HASH_VERSION: u64 = 12;
+const TREE_VERSION: u64 = 4;
+const TREE_COUNT: u64 = 8;
+const FIELD_BYTES: u64 = 4;
+const WIDE_BYTES: u64 = 8;
+const FLIP: u8 = 255;
+const RECORD_HEADER: u64 = 42;
+const DOMAIN: u64 = 0;
+const KIND: u64 = 1;
+const FIRST_ITEM: u8 = 97;
+const FOURTH_ITEM: u8 = 100;
+const EXTRA_ITEM: u8 = 120;
+const FOREIGN_ITEM: u8 = 102;
+const TAMPERS: u64 = 12;
+const NO_LIMIT: u64 = 0;
+const ROOT_CHANGED: Str = "UnexpectedRoot(true,true) false true true\n";
+const HASH_CHANGED: Str = "DigestMismatch(true,true) false true true\n";
+
+pub struct Batch {
+    pub packet: ChunkSeq[u8],
+    pub expected: String,
+}
+
+pub fn start_batch() -> Batch {
+    Batch { packet: ChunkSeq::new(), expected: String::new() }
+}
+
+pub fn query(
+    inout batch: Batch,
+    limit: u64,
+    cap: u64,
+    in root: Slice[u8],
+    in related: Slice[u8],
+    in image: Slice[u8],
+    in expected: Str,
+) {
+    push_u64_le(inout batch.packet, limit);
+    push_u64_le(inout batch.packet, cap);
+    field(inout batch.packet, in root);
+    field(inout batch.packet, in related);
+    field(inout batch.packet, in image);
+    batch.expected.push_str(in expected);
+}
+
+pub fn check_batch(inout suite.{failed}: Suite, in request: Str, in batch: Batch)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    check_bytes(inout suite, in request, in batch.packet.as_slice(), in batch.expected.as_str());
+}
+
+fn refuse(inout batch: Batch, in root: Slice[u8], in encoded: Slice[u8]) {
+    query(inout batch, NO_LIMIT, 0, in root, in root, in encoded, in REFUSED);
+}
+
+fn replaced(in encoded: Slice[u8], at: u64, len: u64, value: u8) -> ChunkSeq[u8] {
+    let mut next = copy_bytes(in encoded[0..at]);
+    for _ in 0..len {
+        next.push(value);
+    }
+    next.extend(in encoded[(at +% len)..encoded.len()]);
+    next
+}
+
+fn offset(i: u64) -> u64 {
+    match i {
+        0 => 0,
+        1 => PACK_VERSION,
+        2 => HASH_VERSION,
+        3 => ROOT,
+        4 => ROOT +% KIND,
+        5 => ROOT +% DIGEST,
+        6 => COUNT,
+        7 => FIRST,
+        8 => FIRST +% KIND,
+        9 => FIRST +% DIGEST,
+        10 => LENGTH,
+        _ => PAYLOAD,
+    }
+}
+
+fn tampering(inout batch: Batch, in encoded: Slice[u8]) {
+    let root = encoded[(ROOT)..COUNT];
+    for i in 0..TAMPERS {
+        let at = offset(i);
+        let value = read_u8(in encoded, at).unwrap_or(0);
+        let altered = replaced(in encoded, at, 1, value ^ FLIP);
+        refuse(inout batch, in root, in altered.as_slice());
+    }
+    let many = replaced(in encoded, COUNT, FIELD_BYTES, FLIP);
+    refuse(inout batch, in root, in many.as_slice());
+    let huge = replaced(in encoded, LENGTH, WIDE_BYTES, FLIP);
+    refuse(inout batch, in root, in huge.as_slice());
+    let mut longer = copy_bytes(in encoded);
+    longer.extend(in "VDRVopaque-injected-derivation".as_bytes());
+    refuse(inout batch, in root, in longer.as_slice());
+}
+
+fn truncations(inout suite.{failed}: Suite, in encoded: Slice[u8])
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut batch = start_batch();
+    for end in 0..encoded.len() {
+        refuse(inout batch, in encoded[(ROOT)..COUNT], in encoded[0..end]);
+    }
+    tampering(inout batch, in encoded);
+    check_batch(inout suite, in GENERAL, in batch);
+}
+
+fn envelope(inout batch: Batch, in encoded: Slice[u8]) {
+    let root = encoded[(ROOT)..COUNT];
+    for i in 0..TAMPERS {
+        let at = offset(i);
+        if at == 0
+            || at == PACK_VERSION
+            || at == HASH_VERSION
+            || at == ROOT
+            || at == ROOT +% KIND
+            || at == FIRST
+            || at == FIRST +% KIND
+        {
+            let value = if at == 0 {
+                88
+            } else if at == PACK_VERSION || at == HASH_VERSION {
+                2
+            } else {
+                FLIP
+            };
+            let changed = replaced(in encoded, at, 1, value);
+            refuse(inout batch, in root, in changed.as_slice());
+        }
+    }
+    let zero = replaced(in encoded, COUNT, FIELD_BYTES, 0);
+    refuse(inout batch, in root, in zero.as_slice());
+    let mut trailing = copy_bytes(in encoded);
+    trailing.push(0);
+    refuse(inout batch, in root, in trailing.as_slice());
+    tampering(inout batch, in encoded);
+}
+
+fn mismatches(inout suite.{failed}: Suite, in a: Slice[u8], in b: Slice[u8])
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut batch = start_batch();
+    let foreign = record(ARTIFACT, BLOB, in "transfer payload".as_bytes());
+    let wrong = record(SOURCE, BLOB, in "wrong".as_bytes());
+    query(
+        inout batch,
+        NO_LIMIT,
+        0,
+        in foreign.id.as_slice(),
+        in foreign.id.as_slice(),
+        in a,
+        in ROOT_CHANGED,
+    );
+    query(
+        inout batch,
+        NO_LIMIT,
+        0,
+        in wrong.id.as_slice(),
+        in wrong.id.as_slice(),
+        in b,
+        in ROOT_CHANGED,
+    );
+    let last = b.len() -% 1;
+    let changed = replaced(in b, last, 1, read_u8(in b, last).unwrap_or(0) ^ 1);
+    query(
+        inout batch,
+        NO_LIMIT,
+        0,
+        in b[(ROOT)..COUNT],
+        in b[(ROOT)..COUNT],
+        in changed.as_slice(),
+        in HASH_CHANGED,
+    );
+    let opaque = single(SOURCE, BLOB, in "opaque".as_bytes());
+    let bytes = opaque.encoded.as_slice();
+    let domain = replaced(in bytes, FIRST +% DOMAIN, 1, ARTIFACT);
+    let kind = replaced(in bytes, FIRST +% KIND, 1, TREE);
+    query(
+        inout batch,
+        NO_LIMIT,
+        0,
+        in bytes[(ROOT)..COUNT],
+        in domain.as_slice()[(FIRST)..LENGTH],
+        in domain.as_slice(),
+        in HASH_CHANGED,
+    );
+    query(
+        inout batch,
+        NO_LIMIT,
+        0,
+        in bytes[(ROOT)..COUNT],
+        in kind.as_slice()[(FIRST)..LENGTH],
+        in kind.as_slice(),
+        in HASH_CHANGED,
+    );
+    check_batch(inout suite, in ERRORS, in batch);
+}
+
+fn append_record(inout next: ChunkSeq[u8], in encoded: Slice[u8], index: u64) {
+    let mut at = FIRST;
+    for _ in 0..index {
+        let size = read_u64_le(in encoded, at +% ID_LENGTH).unwrap_or(0);
+        at = at +% RECORD_HEADER +% size;
+    }
+    let size = read_u64_le(in encoded, at +% ID_LENGTH).unwrap_or(0);
+    next.extend(in encoded[at..(at +% RECORD_HEADER +% size)]);
+}
+
+// The first two blobs are independent. Swapping them preserves their
+// hashes and topological order but violates canonical name-DFS ordering.
+fn permutation(inout batch: Batch, in encoded: Slice[u8], in order: Str) {
+    let mut next = copy_bytes(in encoded[0..COUNT]);
+    push_u32_le(inout next, wrapping_u32(order.len()));
+    for i in 0..order.len() {
+        let tag = read_u8(in order.as_bytes(), i).unwrap_or(0);
+        let first = read_u64_le(in encoded, LENGTH).unwrap_or(0);
+        let payload = encoded[(PAYLOAD)..(PAYLOAD +% first)];
+        if tag >= FIRST_ITEM && tag <= FOURTH_ITEM {
+            append_record(inout next, in encoded, widen_u64(tag -% FIRST_ITEM));
+        } else {
+            let other = if tag == EXTRA_ITEM {
+                record(SOURCE, BLOB, in "unreferenced".as_bytes())
+            } else if tag == FOREIGN_ITEM {
+                record(INTERFACE, BLOB, in payload)
+            } else {
+                record(SOURCE, TREE, in payload)
+            };
+            next.extend(in other.id.as_slice());
+            field(inout next, in other.payload.as_slice());
+        }
+    }
+    refuse(inout batch, in encoded[(ROOT)..COUNT], in next.as_slice());
+}
+
+pub fn order(inout suite.{failed}: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut batch = start_batch();
+    let dag = graph(SOURCE);
+    let raw = dag.encoded.as_slice();
+    permutation(inout batch, in raw, in "bacd");
+    permutation(inout batch, in raw, in "aabcd");
+    permutation(inout batch, in raw, in "xabcd");
+    permutation(inout batch, in raw, in "bcd");
+    permutation(inout batch, in raw, in "dabc");
+    permutation(inout batch, in raw, in "fbcd");
+    permutation(inout batch, in raw, in "tbcd");
+    let a = record(SOURCE, BLOB, in "a".as_bytes());
+    let b = record(SOURCE, BLOB, in "b".as_bytes());
+    let mut entries = tree(2);
+    file(inout entries, in "a", in a, false);
+    file(inout entries, in "b", in b, false);
+    let root = record(SOURCE, TREE, in entries.as_slice());
+    let mut pack = archive(in root, 3);
+    member(inout pack, in a);
+    member(inout pack, in b);
+    member(inout pack, in root);
+    let data = pack.encoded.as_slice();
+    permutation(inout batch, in data, in "ac");
+    permutation(inout batch, in data, in "bac");
+    permutation(inout batch, in data, in "abxc");
+    permutation(inout batch, in data, in "abac");
+    permutation(inout batch, in data, in "cab");
+    permutation(inout batch, in data, in "ab");
+    let mut extra = archive(in a, 2);
+    member(inout extra, in b);
+    member(inout extra, in a);
+    refuse(inout batch, in a.id.as_slice(), in extra.encoded.as_slice());
+    check_batch(inout suite, in GENERAL, in batch);
+}
+
+fn raw(inout batch: Batch, in child: Record, in bytes: Slice[u8]) {
+    let root = record(SOURCE, TREE, in bytes);
+    let mut pack = archive(in root, 2);
+    member(inout pack, in child);
+    member(inout pack, in root);
+    refuse(inout batch, in root.id.as_slice(), in pack.encoded.as_slice());
+}
+
+fn bad_edge(inout batch: Batch, in child: Record, in key: Slice[u8], tag: u8) {
+    let mut entries = tree(1);
+    edge(inout entries, in key, tag, in child, 1);
+    raw(inout batch, in child, in entries.as_slice());
+}
+
+fn pair(inout batch: Batch, in child: Record, in first: Str, in second: Str, size: u64) {
+    let mut entries = tree(2);
+    edge(inout entries, in first.as_bytes(), FILE, in child, 1);
+    edge(inout entries, in second.as_bytes(), FILE, in child, size);
+    raw(inout batch, in child, in entries.as_slice());
+}
+
+fn malformed(inout suite.{failed}: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut batch = start_batch();
+    let blob = record(SOURCE, BLOB, in "x".as_bytes());
+    let mut empty = tree(0);
+    let folder = record(SOURCE, TREE, in empty.as_slice());
+    bad_edge(inout batch, in blob, in "..".as_bytes(), FILE);
+    bad_edge(inout batch, in blob, in "../escape".as_bytes(), FILE);
+    bad_edge(inout batch, in blob, in "CON".as_bytes(), FILE);
+    let mut invalid = copy_bytes(in "".as_bytes());
+    invalid.push(255);
+    bad_edge(inout batch, in blob, in invalid.as_slice(), FILE);
+    bad_edge(inout batch, in blob, in "bad".as_bytes(), 9);
+    bad_edge(inout batch, in blob, in "a".as_bytes(), 99);
+    bad_edge(inout batch, in blob, in "dir".as_bytes(), DIRECTORY);
+    bad_edge(inout batch, in folder, in "directory".as_bytes(), DIRECTORY);
+    pair(inout batch, in blob, in "A", in "a", 1);
+    pair(inout batch, in blob, in "a", in "a", 1);
+    pair(inout batch, in blob, in "z", in "a", 1);
+    pair(inout batch, in blob, in "b", in "a", 1);
+    pair(inout batch, in blob, in "a", in "z", 2);
+    let version = replaced(in empty.as_slice(), TREE_VERSION, 1, 2);
+    raw(inout batch, in blob, in version.as_slice());
+    let count = replaced(in empty.as_slice(), TREE_COUNT, WIDE_BYTES, FLIP);
+    raw(inout batch, in blob, in count.as_slice());
+    empty.push(0);
+    raw(inout batch, in blob, in empty.as_slice());
+    let mut entries = tree(1);
+    file(inout entries, in "ok", in blob, false);
+    entries.push(0);
+    raw(inout batch, in blob, in entries.as_slice());
+    check_batch(inout suite, in GENERAL, in batch);
+    let mut wrong = tree(1);
+    edge(inout wrong, in "a".as_bytes(), FILE, in blob, 2);
+    let root = record(SOURCE, TREE, in wrong.as_slice());
+    let mut image = archive(in root, 2);
+    member(inout image, in blob);
+    member(inout image, in root);
+    let mut typed = start_batch();
+    query(
+        inout typed,
+        NO_LIMIT,
+        0,
+        in root.id.as_slice(),
+        in root.id.as_slice(),
+        in image.encoded.as_slice(),
+        in "InvalidPack(recorded file size) false true true\n",
+    );
+    check_batch(inout suite, in ERRORS, in typed);
+}
+
+pub fn rejections(inout suite.{failed}: Suite)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let plain = single(SOURCE, BLOB, in "transfer payload".as_bytes());
+    let shared = closure(SOURCE);
+    truncations(inout suite, in plain.encoded.as_slice());
+    truncations(inout suite, in shared.encoded.as_slice());
+    mismatches(inout suite, in plain.encoded.as_slice(), in shared.encoded.as_slice());
+    let one = single(SOURCE, BLOB, in "x".as_bytes());
+    let mut batch = start_batch();
+    envelope(inout batch, in one.encoded.as_slice());
+    check_batch(inout suite, in GENERAL, in batch);
+    order(inout suite);
+    malformed(inout suite);
+}

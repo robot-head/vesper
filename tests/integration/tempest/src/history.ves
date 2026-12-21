@@ -1,0 +1,170 @@
+// TempestOpWireRecord, chapter 25.2. The operation index is the first word.
+use @vesper-std/bytes::{read_u16_le, read_u32_le, read_u64_le};
+use @vesper-test/host::trace::Span;
+
+const RECORD_BYTES: u64 = 40;
+const EVENTS_PER_OP: u64 = 2;
+const LEADER_READS_PER_EPOCH: u64 = 3;
+const TIME: u64 = 8;
+const PROCESS: u64 = 16;
+const KIND: u64 = 20;
+const PHASE: u64 = 21;
+const ERROR: u64 = 22;
+const PAYLOAD: u64 = 32;
+const APPEND: u8 = 1;
+const READ: u8 = 2;
+const INVOKE: u8 = 0;
+const SUCCEEDED: u8 = 1;
+const INDETERMINATE: u8 = 3;
+const CRASH_UNCERTAIN: u16 = 13;
+const ABSENT: u64 = 18446744073709551615;
+pub const WORD_BYTES: u64 = 8;
+
+pub copy struct Cut {
+    pub client: u64,
+    pub time: u64,
+    pub prefix: u64,
+}
+
+copy struct Pending {
+    op: u64,
+    client: u64,
+    kind: u8,
+}
+
+fn outstanding(in open: ChunkSeq[Pending], client: u64) -> bool {
+    for request in open.as_slice() {
+        if request.client == client {
+            return true;
+        }
+    }
+    false
+}
+
+fn close(inout open: ChunkSeq[Pending], op: u64, client: u64, kind: u8) -> bool {
+    for index in 0..open.len() {
+        if let Option::Some(request) = open.try_get(index) {
+            if request.op == op && request.client == client && request.kind == kind {
+                let last = match open.pop() {
+                    Option::Some(item) => item,
+                    Option::None => return false,
+                };
+                if index < open.len() {
+                    open.try_set(index, last);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn history(
+    in data: Slice[u8],
+    wire: Span,
+    committed: Span,
+    nodes: u64,
+    in cuts: ChunkSeq[Cut],
+) -> bool eff [Alloc] {
+    let count = (committed.hi -% committed.lo) / WORD_BYTES;
+    let operations = count +% LEADER_READS_PER_EPOCH *% cuts.len() +% nodes;
+    let records = operations *% EVENTS_PER_OP;
+    if wire.hi -% wire.lo != RECORD_BYTES *% records {
+        return false;
+    }
+    let mut open = ChunkSeq::new[Pending]();
+    let mut retired: u64 = 0;
+    let mut time: u64 = 0;
+    let mut invoked: u64 = 0;
+    let mut appended: u64 = 0;
+    let mut overlaps: u64 = 0;
+    let mut pending = ABSENT;
+    for event in 0..records {
+        let row = wire.lo +% event *% RECORD_BYTES;
+        let op = read_u64_le(in data, row).unwrap_or(ABSENT);
+        let now = read_u64_le(in data, row +% TIME).unwrap_or(ABSENT);
+        let client = widen_u64(read_u32_le(in data, row +% PROCESS).unwrap_or(0));
+        let kind = data.try_get(row +% KIND).unwrap_or(0);
+        let phase = data.try_get(row +% PHASE).unwrap_or(INVOKE);
+        let payload = read_u64_le(in data, row +% PAYLOAD).unwrap_or(ABSENT);
+        if now < time || (kind != APPEND && kind != READ) {
+            return false;
+        }
+        for index in 0..retired {
+            let Option::Some(previous) = cuts.try_get(index) else {
+                return false
+            };
+            if previous.client == client {
+                return false;
+            }
+        }
+        time = now;
+        if phase == INVOKE {
+            if op != invoked || outstanding(in open, client) {
+                return false;
+            }
+            invoked = invoked +% 1;
+            open.push(Pending { op, client, kind });
+            if kind == APPEND {
+                if appended >= count
+                    || read_u64_le(in data, committed.lo +% appended *% WORD_BYTES)
+                        != Option::Some(payload)
+                {
+                    return false;
+                }
+                appended = appended +% 1;
+            }
+            continue;
+        }
+        if !close(inout open, op, client, kind) {
+            return false;
+        }
+        if phase == INDETERMINATE {
+            let cut = match cuts.try_get(retired) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            if kind != APPEND
+                || cut.client != client
+                || now != cut.time
+                || read_u16_le(in data, row +% ERROR) != Option::Some(CRASH_UNCERTAIN)
+                || cut.prefix >= count
+                || read_u64_le(in data, committed.lo +% cut.prefix *% WORD_BYTES)
+                    != Option::Some(payload)
+            {
+                return false;
+            }
+            retired = retired +% 1;
+        } else if phase == SUCCEEDED {
+            if kind == APPEND && !open.is_empty() {
+                let reader = match open.try_get(0) {
+                    Option::Some(request) => request,
+                    Option::None => return false,
+                };
+                if pending != ABSENT || reader.kind != READ || reader.client == client {
+                    return false;
+                }
+                pending = reader.op;
+            }
+            if op == pending {
+                let cut = match cuts.try_get(overlaps) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                if payload +% 1 != cut.prefix {
+                    return false;
+                }
+                pending = ABSENT;
+                overlaps = overlaps +% 1;
+            }
+        } else {
+            return false;
+        }
+    }
+    open.is_empty()
+        && pending == ABSENT
+        && overlaps == cuts.len()
+        && retired == cuts.len()
+        && appended == count
+        && invoked == operations
+}

@@ -1,0 +1,122 @@
+use @vesper-test/host::wire::{block, exact, word};
+use self::fork::repeated;
+use self::snapshot::INVALID;
+use self::wire::PAGE;
+
+const HOLES: Str = "holes_unknown_vms_and_endpoints_never_silently_zero";
+const OWNED: Str = "actual_temp_cas_owned_readonly_and_private_pages";
+const FILL: Str = "slot_source_resolves_sparse_and_shared_pages_and_rechecks_cas";
+const REFUSED: Str = "rejects_missing_wrong_length_corrupt_and_writable_objects";
+const NONREGULAR: Str = "rejects_symlink_hardlink_directory_and_fifo_without_blocking";
+const TREE: Str = "metadata_rejects_real_tree_before_attempting_blob_read";
+const UNKNOWN: Str = "Some(UnknownFault)";
+const CORRUPT: Str = "Some(CorruptObject)";
+const UNSAFE: Str = "Some(UnsafeObject)";
+const SIZE: Str = "Some(WrongLength)";
+const PAGES: u64 = 1025;
+const INVALID_ADDRESSES: u64 = 5;
+const FIRST: u8 = 3;
+const LAST: u8 = 7;
+const OBJECT_LENGTH: u64 = 2 *% PAGE;
+
+fn identity(in t: Slice[u8], inout pos: u64, in object: Slice[u8]) -> Option[bool] {
+    let (a, b) = block(in t, inout pos)?;
+    Option::Some(
+        t[a..b].eq(in object)
+            && word(in t, inout pos)? == OBJECT_LENGTH
+            && word(in t, inout pos)? == PAGE
+    )
+}
+
+fn owned(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !repeated(in t, inout pos, PAGE, LAST)? || !repeated(in t, inout pos, PAGE, LAST)? {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout pos)?;
+    Option::Some(
+        a < b
+            && word(in t, inout pos)? == OBJECT_LENGTH
+            && word(in t, inout pos)? == PAGE
+            && exact(in t, inout pos, in "ContinueSharedCas")?
+            && identity(in t, inout pos, in t[a..b])?
+            && exact(in t, inout pos, in "CopyPrivateCow")?
+            && identity(in t, inout pos, in t[a..b])?
+            && word(in t, inout pos)? == 1
+            && word(in t, inout pos)? == 0
+            && word(in t, inout pos)? == 0
+            && repeated(in t, inout pos, PAGE, LAST)?
+            && exact(in t, inout pos, in CORRUPT)?
+    )
+}
+
+fn sparse(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if word(in t, inout pos)? != 1
+        || !repeated(in t, inout pos, PAGE, LAST)?
+        || !exact(in t, inout pos, in UNKNOWN)?
+        || word(in t, inout pos)? != PAGES
+    {
+        return Option::Some(false);
+    }
+    for i in 0..PAGES {
+        if i == 0 || i == 256 || i == 512 || i == 1024 {
+            if !repeated(in t, inout pos, PAGE, FIRST)? {
+                return Option::Some(false);
+            }
+        } else if i == 1 || i == 255 || i == 257 || i == 767 {
+            if !repeated(in t, inout pos, PAGE, LAST)? {
+                return Option::Some(false);
+            }
+        } else if word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        exact(in t, inout pos, in UNKNOWN)?
+            && exact(in t, inout pos, in UNKNOWN)?
+            && exact(in t, inout pos, in CORRUPT)?
+            && exact(in t, inout pos, in CORRUPT)?
+            && word(in t, inout pos)? == 0
+    )
+}
+
+pub fn cas(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == HOLES {
+        for _address in 0..INVALID_ADDRESSES {
+            if !exact(in t, inout pos, in UNKNOWN)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(
+            word(in t, inout pos)? == 0
+                && exact(in t, inout pos, in "ZeroPage4K")?
+                && repeated(in t, inout pos, PAGE, 0)?
+        );
+    }
+    if name == OWNED {
+        return owned(in t, inout pos);
+    }
+    if name == FILL {
+        return sparse(in t, inout pos);
+    }
+    if name == REFUSED {
+        return Option::Some(
+            exact(in t, inout pos, in CORRUPT)?
+                && exact(in t, inout pos, in SIZE)?
+                && exact(in t, inout pos, in SIZE)?
+                && exact(in t, inout pos, in UNSAFE)?
+                && exact(in t, inout pos, in "Some(Io(NotFound))")?
+        );
+    }
+    if name == NONREGULAR {
+        return Option::Some(
+            exact(in t, inout pos, in UNSAFE)?
+                && word(in t, inout pos)? == 1
+                && exact(in t, inout pos, in UNSAFE)?
+                && exact(in t, inout pos, in UNSAFE)?
+        );
+    }
+    if name == TREE {
+        return exact(in t, inout pos, in INVALID);
+    }
+    Option::None
+}

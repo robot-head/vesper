@@ -1,0 +1,49 @@
+"""Compile, inspect, link and execute Stage 2 native objects under Anvil."""
+
+load("./hosted-sequence.axl", "hosted_sequence_runtime")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "check", "root_path", "scratch_dir")
+load("./wasm-probes.axl", "compile_cached_guest", "probe_compiler")
+
+_NATIVE = "packages/vesper-stage2-native"
+_READONLY = "tests/fixtures/native_backend_readonly"
+_PACKAGE = "tests/gate/native-object"
+_OBSERVER = "//crates/vesper-stage2-gate:example/inspect-object"
+_HOSTED = "--hosted"
+_HOST = "host"
+
+def _test(ctx):
+    argv = ctx.args.tool_args
+    hosted = bool(argv) and argv[0] == _HOSTED
+    if hosted:
+        argv = argv[1:]
+    if len(argv) > 3:
+        fail("usage: aspect acceptance test-native-objects -- [--hosted] [stage2.wasm|stage2.cwasm [object-observer [runner]]]")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    work = scratch_dir(ctx, "native-objects-")
+    cc = ctx.std.process.which(ctx.std.env.var("CC") or "cc")
+    if not cc:
+        fail("The native object tests require a C compiler")
+    runtime = hosted_sequence_runtime(ctx, root, host_only = not hosted)
+    compiler = probe_compiler(ctx, root, work, root_path(cwd, argv[0]) if argv else "")
+    native = compile_cached_guest(ctx, root, work, compiler, "native", _NATIVE)
+    readonly = compile_cached_guest(ctx, root, work, compiler, "readonly", _READONLY)
+    observer = root_path(cwd, argv[1]) if len(argv) > 1 else executable(ctx, root, _OBSERVER)
+    if len(argv) > 2:
+        runner = root_path(cwd, argv[2])
+    else:
+        runner = work + "/runner"
+        vesper = ctx.std.env.var("VESPER") or executable(ctx, root, VESPER)
+        check(ctx, vesper, ["build", _PACKAGE, "-o", runner], root)
+    inputs = [work, compiler[0], native, readonly, observer, cc, runtime]
+    check(ctx, runner, inputs if hosted else inputs + [_HOST], root)
+    return 0
+
+test_native_objects = task(
+    kind = "test-native-objects",
+    group = ["acceptance"],
+    summary = "Check native code generation on five targets and execute x86-64 Linux fixtures",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Pass --hosted to inspect all five hosted runtimes, then optional compiler, observer and test executables")},
+)

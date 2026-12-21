@@ -3,7 +3,19 @@
 // order), `World::constructor`, `World::field` and `World::mode`.
 
 use self::names::Names;
-use self::types::{EffNode, MAX_MONO_INSTANCES, TyKind, TyMode, Types, Vars, substitute, vars_new};
+use self::types::{
+    EffNode,
+    MAX_MONO_INSTANCES,
+    RESULT_ARITY,
+    RESULT_NAME,
+    RESULT_OK_ARG,
+    TyKind,
+    TyMode,
+    Types,
+    Vars,
+    substitute,
+    vars_new,
+};
 use self::util::{
     add,
     copy_seq,
@@ -117,6 +129,39 @@ pub copy struct Known {
     data: u32,
     option: u32,
     nonzero_u64: u32,
+}
+
+// Name prefix of the effects Stage 2 declares for foreign imports.
+pub const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
+const FOREIGN_ERRNO_ARITY: u64 = 2;
+const FOREIGN_ERRNO_VALUE: u64 = 0;
+
+// Nullable foreign strings are copied into fresh Vesper storage on
+// return. The resolved operation type preserves this shape even when
+// argument validation or errno reporting wraps the actual result.
+pub fn foreign_string_copy(in types: Types, in names: Names, k: Known, result: u32) -> bool {
+    let mut ty = result;
+    if types.kind(ty) == TyKind::Named
+        && types.arity(ty) == RESULT_ARITY
+        && names.spells(types.name(ty), in RESULT_NAME.as_bytes())
+    {
+        ty = types.arg(ty, RESULT_OK_ARG);
+    }
+    if types.kind(ty) == TyKind::Tuple && types.arity(ty) == FOREIGN_ERRNO_ARITY {
+        ty = types.arg(ty, FOREIGN_ERRNO_VALUE);
+    }
+    if types.kind(ty) != TyKind::Named || types.name(ty) != k.option || types.arity(ty) != 1 {
+        return false;
+    }
+    let payload = types.arg(ty, 0);
+    if types.kind(payload) != TyKind::Named
+        || types.name(payload) != k.chunk_seq
+        || types.arity(payload) != 1
+    {
+        return false;
+    }
+    let unit = types.name(types.arg(payload, 0));
+    unit == k.u8_ || unit == k.u16_
 }
 
 pub fn known_new(inout names: Names) -> Known {
@@ -470,6 +515,9 @@ pub struct World {
     atomic_type: u32,
     atomic_targets: ChunkSeq[AtomicTarget],
     borrowed_text_targets: ChunkSeq[BorrowedTextTarget],
+    // Compiler-local evidence for lint. A nonzero slot records an
+    // unhandled allocation in the body named by the symbol index.
+    heap_users: ChunkSeq[u32],
     // `world.partial_ops` and `world.overflow_ops`.
     partial_ops: ChunkSeq[SpanRow],
     overflow_ops: ChunkSeq[SpanRow],
@@ -512,6 +560,7 @@ pub fn world_new(k: Known) -> World {
         atomic_type: NONE32,
         atomic_targets: ChunkSeq::new[AtomicTarget](),
         borrowed_text_targets: ChunkSeq::new[BorrowedTextTarget](),
+        heap_users: ChunkSeq::new[u32](),
         partial_ops: ChunkSeq::new[SpanRow](),
         overflow_ops: ChunkSeq::new[SpanRow](),
         ctor_keys: ChunkSeq::new[u32](),
@@ -680,13 +729,16 @@ fn span_tie_less(in rows: Slice[SpanRow], first: u64, second: u64) -> bool
     a.start < b.start || (a.start == b.start && a.end < b.end)
 }
 
-fn ordered_span_keys(in rows: Slice[SpanRow]) -> ChunkSeq[u64] eff [Fail[RuntimeError]] {
-    let n = rows.len();
-    let mut keys = ChunkSeq::with_capacity[u64](n);
-    for i in 0..n {
-        keys.push(span_key(rows[i], i));
+fn span_keys(in rows: Slice[SpanRow]) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::with_capacity[u64](rows.len());
+    for row in rows {
+        keys.push(span_key(row, keys.len()));
     }
-    let mut end = n;
+    keys
+}
+
+fn order_span_keys(in rows: Slice[SpanRow], inout keys: Slice[u64]) eff [Fail[RuntimeError]] {
+    let mut end = keys.len();
     let mut start = end / 2;
     while end > 1 {
         // Build the heap bottom-up, then replace its maximum with the last row.
@@ -734,20 +786,31 @@ fn ordered_span_keys(in rows: Slice[SpanRow]) -> ChunkSeq[u64] eff [Fail[Runtime
         }
         keys.try_set(hole, row);
     }
-    keys
 }
 
-fn sort_span_keys(inout rows: ChunkSeq[SpanRow]) eff [Fail[RuntimeError]] {
-    let n = rows.len();
-    let mut dest = ChunkSeq::with_capacity[SpanRow](n);
-    let scratch = stage2_heap_mark();
-    let keys = ordered_span_keys(in rows.as_slice());
-    for k in keys.as_slice() {
-        dest.push(rows[k & SPAN_INDEX_MASK]);
+// Sorting only permutes the original indices. Chase each cycle once,
+// saving the first row until we arrive back at it. Replacing a consumed
+// key with its destination marks a fixed point without another bitmap.
+fn sort_span_keys(inout rows: Slice[SpanRow], inout keys: Slice[u64]) eff [Fail[RuntimeError]] {
+    order_span_keys(in rows, inout keys);
+    for first in 0..keys.len() {
+        if (keys[first] & SPAN_INDEX_MASK) == first {
+            continue;
+        }
+        let saved = rows[first];
+        let mut hole = first;
+        loop {
+            let source = keys[hole] & SPAN_INDEX_MASK;
+            keys.try_set(hole, hole);
+            if source == first {
+                rows.try_set(hole, saved);
+                break;
+            }
+            let row = rows[source];
+            rows.try_set(hole, row);
+            hole = source;
+        }
     }
-    // Every row comes from the original table. Only the keys are temporary.
-    stage2_heap_reset(scratch);
-    rows = dest;
 }
 
 pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
@@ -757,7 +820,12 @@ pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
             && n <= SPAN_INDEX_MASK +% 1
             && stage2_heap_room() >= n *% SPAN_SORT_BYTES_PER_ROW +% SPAN_SORT_HEADROOM
         {
-            sort_span_keys(inout spans);
+            let scratch = stage2_heap_mark();
+            {
+                let mut keys = span_keys(in spans.as_slice());
+                sort_span_keys(inout spans.as_slice_mut(), inout keys.as_slice_mut());
+            };
+            stage2_heap_reset(scratch);
         } else {
             sort_spans_slice(inout spans.as_slice_mut());
         }
@@ -862,6 +930,7 @@ impl World {
             expr_types: copy_seq[SpanRow](in self.expr_types),
             source_bases: copy_seq[u64](in self.source_bases),
             worker_functions: copy_seq[u32](in self.worker_functions),
+            heap_users: copy_seq[u32](in self.heap_users),
             native_utf8_constructor: self.native_utf8_constructor,
             native_utf8_validator: self.native_utf8_validator,
             atomic_type: self.atomic_type,
@@ -1002,6 +1071,7 @@ impl World {
             atomic_type: self.atomic_type,
             atomic_targets,
             borrowed_text_targets,
+            heap_users: copy_seq[u32](in self.heap_users),
             partial_ops: copy_span_rows(in self.partial_ops.as_slice()),
             overflow_ops: copy_span_rows(in self.overflow_ops.as_slice()),
             ctor_keys: copy_seq[u32](in self.ctor_keys),
@@ -1259,7 +1329,8 @@ test {
         let mut expected = copy_seq[SpanRow](in rows);
         sort_span_rows(inout expected);
         let ok = handle Fail[RuntimeError] in {
-            sort_span_keys(inout rows);
+            let mut keys = span_keys(in rows.as_slice());
+            sort_span_keys(inout rows.as_slice_mut(), inout keys.as_slice_mut());
             true
         } with {
             return v => v,

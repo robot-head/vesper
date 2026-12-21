@@ -1,0 +1,134 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::{
+    Captured,
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use self::source::join;
+
+const SOURCE: Str = "front.ves";
+const LIST: Str = "sources.txt";
+const FACTS: Str = "facts.json";
+const CERTIFICATE: Str = "conditions.lean";
+const FULL: Str = "all";
+const PUNCTUATION: Str = "punct";
+const TIMEOUT_MS: u64 = 300000;
+const CAPTURE: u64 = 1048576;
+const WINDOWS_ROOT: Str = "SystemRoot";
+const WINDOWS_DIR: Str = "WINDIR";
+const LEAN_THREADS: Str = "LEAN_NUM_THREADS";
+const SINGLE_THREAD: Str = "1";
+const SYMBOLIC: Str = "source_len=None\nextra=None\n";
+const ERROR: Str = "error:";
+
+pub copy enum Stage {
+    Facts,
+    Certificate,
+    Replay,
+}
+
+pub struct Files {
+    pub work: String,
+    pub source: String,
+    pub list: String,
+    pub facts: String,
+    pub certificate: String,
+}
+
+pub fn files(in dir: Str, in name: Str) -> Files {
+    let work = join(in dir, in name);
+    Files {
+        source: join(in work.as_str(), in SOURCE),
+        list: join(in work.as_str(), in LIST),
+        facts: join(in work.as_str(), in FACTS),
+        certificate: join(in work.as_str(), in CERTIFICATE),
+        work,
+    }
+}
+
+fn forward(inout spec.{process}: CommandSpec, in key: Str) -> bool eff [Alloc, Ffi[StdEnv]] {
+    match var(in key) {
+        Option::Some(value) => set_env(inout spec, in key, in value.as_str()) == Result::Ok(()),
+        Option::None => false,
+    }
+}
+
+fn configure(
+    inout spec.{process}: CommandSpec,
+    in paths: Files,
+    stage: Stage,
+    original: bool,
+) -> bool eff [Alloc, Ffi[StdEnv]] {
+    if os() == os_windows()
+        && (!forward(inout spec, in WINDOWS_ROOT) || !forward(inout spec, in WINDOWS_DIR))
+    {
+        return false;
+    }
+    if stage == Stage::Facts {
+        return add_arg(inout spec, in "tool-facts") == Result::Ok(())
+            && add_arg(inout spec, in "lint") == Result::Ok(())
+            && add_arg(inout spec, in "--source") == Result::Ok(())
+            && add_arg(inout spec, in paths.list.as_str()) == Result::Ok(())
+            && add_arg(inout spec, in "--out") == Result::Ok(())
+            && add_arg(inout spec, in paths.facts.as_str()) == Result::Ok(());
+    }
+    if stage == Stage::Certificate {
+        let mode = if original { FULL } else { PUNCTUATION };
+        return add_arg(inout spec, in mode) == Result::Ok(())
+            && add_arg(inout spec, in paths.facts.as_str()) == Result::Ok(())
+            && add_arg(inout spec, in paths.certificate.as_str()) == Result::Ok(());
+    }
+    set_env(inout spec, in LEAN_THREADS, in SINGLE_THREAD) == Result::Ok(())
+        && add_arg(inout spec, in paths.certificate.as_str()) == Result::Ok(())
+}
+
+fn expected(in output: Captured, stage: Stage, original: bool) -> bool {
+    if output.truncated {
+        return false;
+    }
+    let Completion::Exited(status) = output.completion else {
+        return false;
+    };
+    if !status.exited {
+        return false;
+    }
+    if stage == Stage::Replay && !original {
+        return status.code != 0
+            && find(in output.stdout_bytes.as_slice(), in ERROR.as_bytes()).is_some();
+    }
+    status.code == 0
+        && (stage != Stage::Certificate
+            || original
+            || output.stdout_bytes.as_slice().eq(in SYMBOLIC.as_bytes()))
+}
+
+pub fn invoke(in tool: Str, in paths: Files, stage: Stage, original: bool) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE };
+    let mut spec = match prepare(in tool, in paths.work.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if !configure(inout spec, in paths, stage, original) {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if expected(in output, stage, original) {
+        return true;
+    }
+    write_stderr(in output.stdout_bytes.as_slice());
+    write_stderr(in output.stderr_bytes.as_slice());
+    false
+}

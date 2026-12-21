@@ -1,0 +1,74 @@
+"""Exercise package-scoped lint, including exact partial and invalid report detail."""
+
+load("./stage2-cli.axl", "cli_command")
+
+_PACKAGE_LINT_FUEL = 400000000000
+_PADDING_LINES = 9000
+_MANIFEST = '[package]\nname = "@test/%s"\nversion = "0.1.0"\nedition = "2026"\n'
+_ROOT_MODULE = "src/lib.ves"
+_DEPENDENCY = "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\n"
+_CHECKED = '"status": "checked"'
+_COMPLETE = ['"skipped": []', '"unavailable": []']
+_SAME_OPERANDS = "L0601"
+_REFERENCE_LINT = "L0101"
+_WASM_BACKEND = "packages/vesper-wasm-backend/src/"
+
+def _package(ctx, directory, name, source):
+    ctx.std.fs.create_dir_all(directory + "/src")
+    ctx.std.fs.write(directory + "/Loom.toml", _MANIFEST % name)
+    ctx.std.fs.write(directory + "/" + _ROOT_MODULE, source)
+
+def _report(ctx, cli, cwd, path, expected, forbidden = []):
+    result = cli_command(ctx, cli, cwd, ["lint", path, "--json"], _PACKAGE_LINT_FUEL).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if result.status.code not in [0, 1]:
+        fail("Package lint trapped for %s: %s" % (path, result.stderr))
+    report = result.stdout
+    json.decode(report)
+    for text in expected:
+        if text not in report:
+            fail("Missing %s in lint report for %s: %s" % (text, path, report))
+    for text in forbidden:
+        if text in report:
+            fail("Unexpected %s in lint report for %s: %s" % (text, path, report))
+    return report
+
+def check_typed_lint(ctx, root, work, cli):
+    package = work + "/typed"
+    comparison = "x == x"
+    source = "// keep\n" * _PADDING_LINES + "use self::dep::{number};\npub fn main() -> bool { let x = number(); " + comparison + " }\n"
+    start = source.find(comparison)
+    _package(ctx, package, "typed-lint", source)
+    ctx.std.fs.write(package + "/src/dep.ves", _DEPENDENCY)
+    _report(ctx, cli, package, _ROOT_MODULE, _COMPLETE + [_SAME_OPERANDS, '"start": %d' % start, '"end": %d' % (start + len(comparison))], ["unrelated"])
+    for module in ["enc.ves", "element_code.ves"]:
+        ctx.std.fs.copy(root + "/" + _WASM_BACKEND + module, package + "/src/" + module)
+    ctx.std.fs.write(package + "/" + _ROOT_MODULE, "use self::enc::{uleb_size};\npub fn main() -> u64 { uleb_size(1) }\n")
+    encoder = "src/enc.ves"
+    _report(ctx, cli, package, encoder, _COMPLETE + [_CHECKED], [_REFERENCE_LINT])
+    # Broaden only the scratch copy's heap setter to exercise a real L0101.
+    path = package + "/" + encoder
+    text = ctx.std.fs.read_to_string(path)
+    setter = "configure_heap(inout self"
+    ctx.std.fs.write(path, text.replace(setter + ".{address_bits}", setter))
+    _report(ctx, cli, package, encoder, _COMPLETE + [_REFERENCE_LINT])
+    ctx.std.fs.write(path, text)
+    graph_failure = ['"status":"invalid"', '"detail":"graph check failed: dh_lint_graph_check"']
+    ctx.std.fs.write(package + "/" + _ROOT_MODULE, "use self::enc::{uleb_size};\npub fn main() -> bool { uleb_size(1) }\n")
+    _report(ctx, cli, package, encoder, graph_failure, ["checked module source map unavailable"])
+    ctx.std.fs.write(package + "/" + _ROOT_MODULE, "pub fn decode(in bytes: Slice[u8]) -> Option[String] { String::from_utf8(in bytes) }\n")
+    _report(ctx, cli, package, _ROOT_MODULE, _COMPLETE + [_CHECKED])
+
+    catalog = work + "/catalog"
+    _package(ctx, catalog, "typed-lint", _DEPENDENCY + "pub struct Holder { value: i64 }\nimpl Holder {\npub fn identity[T](sink x: T) -> T { x }\n}\n")
+    partial = _report(ctx, cli, catalog, _ROOT_MODULE, [_SAME_OPERANDS])
+    for field in ["reason", "detail"]:
+        prefix = '"%s": "lint: typed package catalog only' % field
+        if not any([prefix in line and " / lint fact extraction declined (code 1)" in line for line in partial.splitlines()]):
+            fail("Missing catalog decline %s: %s" % (field, partial))
+
+    invalid = work + "/decline"
+    _package(ctx, invalid, "decline-lint", "use self::bad::{broken};\npub fn main() -> i64 { broken() }\n")
+    ctx.std.fs.write(invalid + "/src/bad.ves", "pub fn broken() -> i64 { true }\n")
+    _report(ctx, cli, invalid, _ROOT_MODULE, graph_failure)
+    _report(ctx, cli, root, _WASM_BACKEND + "cfg.ves", _COMPLETE + [_CHECKED], ["checked module source map unavailable", '"work": 0'])
+    _report(ctx, cli, root, "packages/vesper-loom-tuf/src/fetch.ves", _COMPLETE + [_CHECKED], ['"work": 0'])

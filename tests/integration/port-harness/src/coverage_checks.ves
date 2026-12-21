@@ -1,0 +1,295 @@
+// The checked reference reports comparison kinds and synthesizes signed
+// zigzag events. The linked object records the original three-word events.
+use @vesper-std/bytes::ascii::CLOSE_BRACKET;
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/host::reader::line;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    STRING,
+    entries,
+    failed,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+    unique_field,
+};
+use self::metadata::string_bytes;
+
+const EDGE_HIT_CAP: u64 = 128;
+const ZIGZAG_SITE: u64 = 2147483648;
+const EDGE_WORDS: u64 = 2;
+const REFERENCE_WORDS: u64 = 4;
+const RAW_WORDS: u64 = 3;
+const LEFT: u64 = 2;
+const RIGHT: u64 = 3;
+const RAW_RIGHT: u64 = 2;
+const OUTCOME_FIELDS: u64 = 3;
+const CREATED_ID: u64 = 0;
+const RETURNED: u64 = 0;
+const FAILED: u64 = 1;
+const EFFECT_MARK: Str = " eff [";
+const FAIL_PREFIX: Str = "Fail[";
+const SIGNED: Str = "i64";
+const FEED: Str = "feed";
+const OUTCOME: Str = "outcome";
+const RESULT: Str = "result";
+const STACK: Str = "stack";
+const EXHAUSTED: Str = "exhausted";
+
+struct Session {
+    signed: bool,
+    sites: u64,
+    effect: String,
+}
+
+struct Totals {
+    returned: u64,
+    failed: u64,
+    exhausted: u64,
+    comparisons: u64,
+}
+
+fn next_doc(in trace: Slice[u8], inout at: u64) -> Option[Doc] eff [Alloc] {
+    let text = line(in trace, inout at)?;
+    let doc = parse(in text.as_bytes());
+    if failed(in doc) {
+        return Option::None;
+    }
+    Option::Some(doc)
+}
+
+fn key(in doc: Doc, in name: Str) -> u64 {
+    unique_field(in doc, root(in doc), in name)
+}
+
+fn number(in doc: Doc, in name: Str) -> Option[u64] {
+    u64_value(in doc, key(in doc, in name))
+}
+
+fn is(in doc: Doc, in name: Str, in expected: Str) -> bool {
+    str_is(in doc, key(in doc, in name), in expected.as_bytes())
+}
+
+fn effect_name(in tail: Doc) -> Option[String] eff [Alloc] {
+    let value = key(in tail, in "tail");
+    if kind(in tail, value) != STRING {
+        return Option::None;
+    }
+    let text = string_bytes(in tail, value);
+    let start = match find(in text.as_slice(), in EFFECT_MARK.as_bytes()) {
+        Option::Some(offset) => offset +% EFFECT_MARK.as_bytes().len(),
+        Option::None => return Option::Some(String::new()),
+    };
+    let end = text.len() -% 1;
+    if start > end || text.try_get(end) != Option::Some(CLOSE_BRACKET) {
+        return Option::None;
+    }
+    if find(in text[start..end], in FAIL_PREFIX.as_bytes()) != Option::Some(0)
+        || find(in text[start..end], in ",".as_bytes()).is_some()
+    {
+        return Option::None;
+    }
+    String::from_utf8(in text[start..end])
+}
+
+fn setup(in reference: Slice[u8], inout at: u64, arity: u64) -> Option[Session] eff [Alloc] {
+    let ready = next_doc(in reference, inout at)?;
+    if entries(in ready, root(in ready)) != 1 || !is_true(in ready, key(in ready, in "ready")) {
+        return Option::None;
+    }
+    let signature = next_doc(in reference, inout at)?;
+    let carriers = key(in signature, in "carriers");
+    if kind(in signature, carriers) != ARRAY || items(in signature, carriers) != arity {
+        return Option::None;
+    }
+    let mut signed = false;
+    for i in 0..arity {
+        if str_is(in signature, item(in signature, carriers, i), in SIGNED.as_bytes()) {
+            signed = true;
+        }
+    }
+    let tail = next_doc(in reference, inout at)?;
+    let effect = effect_name(in tail)?;
+    let flag = key(in signature, in "effectful");
+    if kind(in signature, flag) != BOOL
+        || is_true(in signature, flag) == effect.as_bytes().is_empty()
+    {
+        return Option::None;
+    }
+    let compilation = next_doc(in reference, inout at)?;
+    let sites = number(in compilation, in "comparisons")?;
+    if number(in compilation, in "id")? != CREATED_ID
+        || sites == 0
+        || number(in compilation, in "edges")? == 0
+    {
+        return Option::None;
+    }
+    Option::Some(Session { signed, sites, effect })
+}
+
+fn word(in doc: Doc, node: u64, pos: u64) -> Option[u64] {
+    u64_value(in doc, item(in doc, node, pos))
+}
+
+fn comparisons(in expected: Doc, in actual: Doc, in session: Session) -> Option[u64] {
+    let feed = key(in expected, in FEED);
+    let raw = key(in actual, in FEED);
+    let count = items(in actual, raw);
+    if count == 0 || items(in actual, item(in actual, raw, 0)) != EDGE_WORDS {
+        return Option::None;
+    }
+    let mut next: u64 = 0;
+    let mut seen: u64 = 0;
+    for i in 0..count {
+        let event = item(in expected, feed, next);
+        next = next +% 1;
+        let recorded = item(in actual, raw, i);
+        let site = word(in expected, event, 0)?;
+        if word(in actual, recorded, 0)? != site {
+            return Option::None;
+        }
+        let width = items(in expected, event);
+        if width == EDGE_WORDS {
+            let hits = word(in expected, event, 1)?;
+            if hits == 0
+                || hits >= EDGE_HIT_CAP
+                || items(in actual, recorded) != EDGE_WORDS
+                || word(in actual, recorded, 1)? != hits
+            {
+                return Option::None;
+            }
+        } else if width == REFERENCE_WORDS {
+            if site >= session.sites
+                || kind(in expected, item(in expected, event, 1)) != STRING
+                || items(in actual, recorded) != RAW_WORDS
+                || word(in expected, event, LEFT)? != word(in actual, recorded, 1)?
+                || word(in expected, event, RIGHT)? != word(in actual, recorded, RAW_RIGHT)?
+            {
+                return Option::None;
+            }
+            seen = seen +% 1;
+            if session.signed {
+                let extra = item(in expected, feed, next);
+                if word(in expected, extra, 0)? != (site | ZIGZAG_SITE) {
+                    return Option::None;
+                }
+                next = next +% 1;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    if next == items(in expected, feed) {
+        Option::Some(seen)
+    } else {
+        Option::None
+    }
+}
+
+fn draw(
+    in session: Session,
+    in expected: Doc,
+    in actual: Doc,
+    inout totals: Totals,
+) -> Option[bool] {
+    if entries(in expected, root(in expected)) != OUTCOME_FIELDS {
+        return Option::None;
+    }
+    totals.comparisons = totals.comparisons +% comparisons(in expected, in actual, in session)?;
+    if number(in actual, in EXHAUSTED)? == 1 {
+        totals.exhausted = totals.exhausted +% 1;
+        let stack = key(in expected, in STACK);
+        return Option::Some(
+            is(in expected, in OUTCOME, in EXHAUSTED)
+                && kind(in expected, stack) == BOOL
+                && is_true(in expected, stack) == (number(in actual, in STACK)? == 1)
+        );
+    }
+    let status = number(in actual, in "status")?;
+    if status == RETURNED {
+        totals.returned = totals.returned +% 1;
+        return Option::Some(
+            is(in expected, in OUTCOME, in "returned")
+                && number(in expected, in RESULT)? == number(in actual, in RESULT)?
+        );
+    }
+    totals.failed = totals.failed +% 1;
+    Option::Some(
+        status == FAILED
+            && !session.effect.as_bytes().is_empty()
+            && is(in expected, in OUTCOME, in "failed")
+            && is(in expected, in "effect", in session.effect.as_str())
+    )
+}
+
+pub fn matches(
+    in reference: Slice[u8],
+    in output: Slice[u8],
+    arity: u64,
+    count: u64,
+    limited: bool,
+    inout report: ChunkSeq[u8],
+) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
+    let mut at: u64 = 0;
+    let mut raw: u64 = 0;
+    let session = match setup(in reference, inout at, arity) {
+        Option::Some(session) => session,
+        Option::None => {
+            handle Fail[IoError] in {
+                write_stderr(in "Invalid reference header\n".as_bytes());
+                write_stderr(in reference[0..at]);
+            } with {
+                return _ => (),
+                raise(_, _) => ()
+            }
+            return Option::None;
+        },
+    };
+    let mut totals = Totals { returned: 0, failed: 0, exhausted: 0, comparisons: 0 };
+    for _ in 0..count {
+        let begin = at;
+        let start = raw;
+        let expected = next_doc(in reference, inout at)?;
+        let actual = next_doc(in output, inout raw)?;
+        if draw(in session, in expected, in actual, inout totals) != Option::Some(true) {
+            handle Fail[IoError] in {
+                write_stderr(in reference[begin..at]);
+                write_stderr(in output[start..raw]);
+            } with {
+                return _ => (),
+                raise(_, _) => ()
+            }
+            return Option::None;
+        }
+    }
+    put_u64(inout report, totals.returned);
+    put(inout report, in " returned, ");
+    put_u64(inout report, totals.failed);
+    put(inout report, in " failed, ");
+    put_u64(inout report, totals.exhausted);
+    put(inout report, in " exhausted, ");
+    put_u64(inout report, totals.comparisons);
+    put(inout report, in " raw comparisons\n");
+    if at != reference.len() || raw != output.len() || count == 0 {
+        return Option::None;
+    }
+    if limited {
+        return Option::Some(totals.exhausted == count);
+    }
+    Option::Some(
+        totals.returned > 0
+            && totals.comparisons > 0
+            && totals.exhausted == 0
+            && ((totals.failed == 0) == session.effect.as_bytes().is_empty())
+    )
+}

@@ -1,0 +1,92 @@
+// The host records the RFC 9000 A.3 reference in signed wide arithmetic.
+// Keep each concrete result for the window, congruence and bound checks.
+use @vesper-test/host::trace::{Reader, complete, number, start, text};
+
+pub const RECOVERED: Str = "packet_number/recovered";
+pub const ARBITRARY: Str = "packet_number/arbitrary";
+pub const EDGES: Str = "packet_number/edges";
+pub const ENCODED: Str = "packet_number/encoded";
+const EXHAUSTED: Str = "Exhausted";
+const LIMIT: u64 = 4611686018427387904;
+const BYTE_WINDOW: u64 = 256;
+const TWO_BYTES: u64 = 65536;
+const THREE_BYTES: u64 = 16777216;
+const FOUR_BYTES: u64 = 4294967296;
+const SUCCESS: u64 = 1;
+const FAILURE: u64 = 0;
+// Each accepted sample from the fixed seed supplies both a window and
+// an independent truncated value. Out-of-range draws are skipped.
+const RANDOM_WINDOWS: u64 = 161721;
+const EDGE_WINDOWS: u64 = 280;
+const ROUND_TRIPS: u64 = 100000;
+const FIRST_TWO_BYTE_WIDTH: u64 = 2;
+
+fn window(inout reader: Reader, in data: Slice[u8]) -> bool {
+    let expected = number(inout reader, in data);
+    let packet = number(inout reader, in data);
+    let width = number(inout reader, in data);
+    let reference = number(inout reader, in data);
+    let tag = number(inout reader, in data);
+    if !reader.valid
+        || expected > LIMIT
+        || (width != BYTE_WINDOW
+            && width != TWO_BYTES
+            && width != THREE_BYTES
+            && width != FOUR_BYTES)
+    {
+        return false;
+    }
+    let half = width / 2;
+    let inside = packet < LIMIT && expected < packet +% half && packet <= expected +% half;
+    if tag == FAILURE {
+        return !inside && reference >= LIMIT && text(inout reader, in data, in EXHAUSTED);
+    }
+    let actual = number(inout reader, in data);
+    let mask = width -% 1;
+    tag == SUCCESS
+        && reader.valid
+        && actual < LIMIT
+        && actual == reference
+        && (actual & mask) == (packet & mask)
+        && (!inside || actual == packet)
+}
+
+fn encoding(inout reader: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..ROUND_TRIPS {
+        let length = number(inout reader, in data);
+        let requested = number(inout reader, in data);
+        let actual = number(inout reader, in data);
+        let original = number(inout reader, in data);
+        if !reader.valid || length != requested || actual != original {
+            return false;
+        }
+    }
+    // Lengths for 0, 127 and 128 with no prior acknowledgement.
+    number(inout reader, in data) == 1
+        && number(inout reader, in data) == 1
+        && number(inout reader, in data) == FIRST_TWO_BYTE_WIDTH
+}
+
+pub fn inspect(in name: Str, in data: Slice[u8]) -> Option[bool] {
+    let mut reader = start();
+    if name == ENCODED {
+        let ok = encoding(inout reader, in data);
+        return Option::Some(ok && complete(in reader, in data));
+    }
+    let count = if name == EDGES {
+        EDGE_WINDOWS
+    } else if name == RECOVERED || name == ARBITRARY {
+        RANDOM_WINDOWS
+    } else {
+        return Option::None;
+    };
+    for _ in 0..count {
+        if !window(inout reader, in data) {
+            return Option::Some(false);
+        }
+    }
+    if name == EDGES && number(inout reader, in data) != LIMIT -% 1 {
+        return Option::Some(false);
+    }
+    Option::Some(complete(in reader, in data))
+}

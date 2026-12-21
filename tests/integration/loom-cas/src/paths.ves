@@ -1,0 +1,214 @@
+// Compare actual file identities, modes, contents and staging state.
+// Host filesystems may coalesce a pair of names or reject reflink support.
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/env::var_bytes;
+use @vesper-test/observations::{exact, observe, report};
+use self::corpus::field;
+use self::suite::{CAS, Suite, check};
+
+const AUTO: Str = "paths round auto";
+const COPY: Str = "paths round copy";
+const CLONE: Str = "paths round reflink";
+const EXPECT_CLONE: Str = "VESPER_CAS_EXPECT_REFLINK";
+const HEADER: Str = "Tree true false [\"Loom.toml\", \"empty\", \"program.dat\", \"src\"]\n";
+const CONTENT: Str = "4 4 4 0 true\n";
+const BOTH: u64 = 2;
+const FILE: u64 = 1;
+const UNKNOWN_KIND: u64 = 4;
+const PAYLOAD: u64 = 5;
+const BAD_SIZE: u64 = 999;
+const INVALID_NAME: Str = "TreeInvalidName false\n";
+const NUL_NAME_BYTES: u64 = 8;
+const INVALID_UTF8_BYTES: u64 = 2;
+
+fn matches_round(in data: Slice[u8], unix: bool, in counts: Str, available: bool) -> bool {
+    let mut expected = String::new();
+    expected.push_str(in HEADER);
+    if unix {
+        expected.push_str(in "File { executable: true }\n");
+    }
+    expected.push_str(in counts);
+    if available {
+        if unix {
+            expected.push_str(in "755 644 1 false\n");
+        }
+        expected.push_str(in "true\n");
+    }
+    expected.push_str(in "0\n");
+    data.eq(in expected.as_bytes())
+}
+
+fn roundtrip(in request: Str, unix: bool, required: bool) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes = match observe(in CAS, in request, in "".as_bytes()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let data = bytes.as_slice();
+    if request == COPY {
+        return matches_round(in data, unix, in "4 4 0 4 true\n", true);
+    }
+    if matches_round(in data, unix, in CONTENT, true) {
+        return true;
+    }
+    if required {
+        return false;
+    }
+    if request == CLONE {
+        return matches_round(in data, unix, in "Unavailable false\n", false);
+    }
+    matches_round(in data, unix, in "4 4 3 1 true\n", true)
+        || matches_round(in data, unix, in "4 4 2 2 true\n", true)
+        || matches_round(in data, unix, in "4 4 1 3 true\n", true)
+        || matches_round(in data, unix, in "4 4 0 4 true\n", true)
+}
+
+fn pair(inout suite.{failed}: Suite, in request: Str, collision: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let data = match observe(in CAS, in request, in "".as_bytes()) {
+        Option::Some(data) => data,
+        Option::None => {
+            let _ = report(in "missing names observation", false);
+            suite.failed = suite.failed +% 1;
+            return;
+        },
+    };
+    if data.as_slice().eq(in "1 Ok\n".as_bytes()) {
+        return;
+    }
+    if !data.as_slice().eq(in "2 CaseCollision\n".as_bytes())
+        && !data.as_slice().eq(in "2 Ok\n".as_bytes())
+    {
+        let _ = report(in "incomplete names observation", false);
+        suite.failed = suite.failed +% 1;
+        return;
+    }
+    let expected = if collision {
+        "2 CaseCollision\n"
+    } else {
+        "2 Ok\n"
+    };
+    let ok = data.as_slice().eq(in expected.as_bytes());
+    if !report(in request, ok) {
+        suite.failed = suite.failed +% 1;
+    }
+}
+
+pub fn names(inout suite.{failed}: Suite, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if unix {
+        check(inout suite, in "paths names a:b", in "", in "1 InvalidName\n");
+        check(inout suite, in "paths names trailing.", in "", in "1 InvalidName\n");
+        check(inout suite, in "paths names CON", in "", in "1 InvalidName\n");
+        check(inout suite, in "paths names x*y", in "", in "1 InvalidName\n");
+    }
+    pair(inout suite, in "paths names Readme README", true);
+    pair(inout suite, in "paths names ΟΔΟΣ οδος", true);
+    pair(inout suite, in "paths names ΟΔΟΣ οδοσ", false);
+}
+
+fn entry(inout bytes: ChunkSeq[u8], in name: Slice[u8], kind: u64, size: u64) {
+    field(inout bytes, in name);
+    push_u64_le(inout bytes, kind);
+    push_u64_le(inout bytes, size);
+}
+
+fn invalid(inout packet: ChunkSeq[u8], inout expected: String, in name: Slice[u8]) {
+    push_u64_le(inout packet, 1);
+    entry(inout packet, in name, FILE, PAYLOAD);
+    expected.push_str(in INVALID_NAME);
+}
+
+fn raw_trees(inout suite.{failed}: Suite) eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut packet: ChunkSeq[u8] = ChunkSeq::new();
+    let mut expected = String::new();
+    invalid(inout packet, inout expected, in "..".as_bytes());
+    invalid(inout packet, inout expected, in ".".as_bytes());
+    invalid(inout packet, inout expected, in "../escape".as_bytes());
+    invalid(inout packet, inout expected, in "/abs".as_bytes());
+    invalid(inout packet, inout expected, in "a/../../escape".as_bytes());
+    invalid(inout packet, inout expected, in "..\\escape".as_bytes());
+    invalid(inout packet, inout expected, in "C:escape".as_bytes());
+    push_u64_le(inout packet, 1);
+    push_u64_le(inout packet, NUL_NAME_BYTES);
+    packet.extend(in "nul".as_bytes());
+    packet.push(0);
+    packet.extend(in "byte".as_bytes());
+    push_u64_le(inout packet, FILE);
+    push_u64_le(inout packet, PAYLOAD);
+    expected.push_str(in INVALID_NAME);
+    invalid(inout packet, inout expected, in "".as_bytes());
+    push_u64_le(inout packet, 1);
+    push_u64_le(inout packet, INVALID_UTF8_BYTES);
+    packet.push(255);
+    packet.push(254);
+    push_u64_le(inout packet, FILE);
+    push_u64_le(inout packet, PAYLOAD);
+    expected.push_str(in INVALID_NAME);
+    invalid(inout packet, inout expected, in "CON".as_bytes());
+    push_u64_le(inout packet, 1);
+    entry(inout packet, in "link".as_bytes(), UNKNOWN_KIND, PAYLOAD);
+    push_u64_le(inout packet, BOTH);
+    entry(inout packet, in "a".as_bytes(), FILE, PAYLOAD);
+    entry(inout packet, in "a".as_bytes(), FILE, PAYLOAD);
+    push_u64_le(inout packet, BOTH);
+    entry(inout packet, in "A".as_bytes(), FILE, PAYLOAD);
+    entry(inout packet, in "a".as_bytes(), FILE, PAYLOAD);
+    push_u64_le(inout packet, 1);
+    entry(inout packet, in "f".as_bytes(), FILE, BAD_SIZE);
+    expected.push_str(
+        in "UnknownEntryKind(4) false\nNotSorted false\nCaseCollision false\nSizeMismatch false\nfalse false 0\n"
+    );
+    if !exact(in CAS, in "paths raw", in packet.as_slice(), in expected.as_str()) {
+        suite.failed = suite.failed +% 1;
+    }
+}
+
+pub fn directories(inout suite.{failed}: Suite, unix: bool)
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let required = match var_bytes(in EXPECT_CLONE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    if !report(in AUTO, roundtrip(in AUTO, unix, required)) {
+        suite.failed = suite.failed +% 1;
+    }
+    if !report(in COPY, roundtrip(in COPY, unix, required)) {
+        suite.failed = suite.failed +% 1;
+    }
+    if !report(in CLONE, roundtrip(in CLONE, unix, required)) {
+        suite.failed = suite.failed +% 1;
+    }
+    if unix {
+        check(inout suite, in "paths long 255", in "", in "true 0\n");
+        check(
+            inout suite,
+            in "paths occupied",
+            in "",
+            in "DestinationExists\nDestinationExists\nDestinationExists\nkeep me 0 false\nInvalidName\n",
+        );
+        check(
+            inout suite,
+            in "paths special",
+            in "",
+            in "UnsupportedFileType(symlink)\nUnsupportedFileType(symlink)\nUnsupportedFileType(symlink)\nUnsupportedFileType(FIFO)\nUnsupportedFileType(symlink)\nOk\nUnsupportedFileType(symlink)\nUnsafeStoreLayout\n",
+        );
+        check(inout suite, in "paths hardlinks", in "", in "1 false\n1 1 false\ntrue\n");
+    } else {
+        check(
+            inout suite,
+            in "paths occupied",
+            in "",
+            in "DestinationExists\nDestinationExists\nkeep me 0 false\nInvalidName\n",
+        );
+    }
+    check(
+        inout suite,
+        in "paths corrupt",
+        in "",
+        in "Corrupt(true) false 0\nCorrupt(true) false 0\n",
+    );
+    check(inout suite, in "paths deep", in "", in "TooDeep\n");
+    names(inout suite, unix);
+    raw_trees(inout suite);
+}

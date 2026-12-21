@@ -1,0 +1,255 @@
+"""Check CLI routing, diagnostics, manifests and the Forge boundary corpus."""
+
+load("./front-corpus.axl", "front_declined")
+load("./front-forge.axl", "FORGE_ACTIONS", "forge_policy")
+load("./front-judge.axl", "front_probe")
+load("./gate-answers.axl", "INLINE", "escape")
+load("./gate-streams.axl", "direct_answer", "spawn_direct", "spawn_driver")
+load("./process.axl", "command", "root_path")
+load("./stage2-cli.axl", "cli_argv")
+
+_DATA = "tests/gate/front-routes.json"
+_CATALOG = "catalog.ves"
+_INPUT = "mixed.ves"
+_OUTPUT = "42\n"
+_BAD_OUT = "E1595"
+_MODULE_DIGEST = "946994c510930b2bc0d216940fc21db1ed95222208f4b70a41a0f6373420fff1"
+_MANIFEST = "manifest.json"
+_ARGUMENT_LIMIT = 16 * 1024
+_TUPLE_ARITY = 7000
+_LONG_PREFIX_BYTES = 105
+_FUNCTION_COUNTS = [50, 75, 120, 160, 170, 200, 250, 257, 320]
+_STATEMENT_COUNTS = [100, 180, 330, 500, 516, 600]
+_VARIABLE_COUNTS = [40, 70, 120, 180, 220, 250]
+_PREFIX_COUNTS = [1, 5, 9, 18, 38, 64, 80]
+_TUPLE_COUNTS = [12, 22, 36, 52, 70, 95, 110, 120, 150, 215, 240, 250]
+_TUPLE_BOUNDS = [("0", 80, 108), ("0u8", 63, 76)]
+_EFFECT_PREFIX = 66
+_WIDE_DIGEST = "b84568f6c2d5c4dfa2e3b37924c51bdbf337197b299d4e60cd574d7e2950b7c2"
+_WIDE_POLICY = "wide-policy.json"
+_POLICY = "grant.json"
+_COMMENT_BYTES = 9 * 1024
+_BAD_FUNCTIONS = 20
+_BENCH_ENV = "VESPER_FORGE_BENCH_REFERENCE"
+_EPOCHS = 12
+_SAMPLES = [
+    "tests/fixtures/source_macros/keep.ves",
+    "tests/fixtures/source_macros/implicit_overflow.ves",
+    "tests/fixtures/source_macro_tuples/linear_consume.ves",
+    "tests/fixtures/source_macro_parameters/linear_consume.ves",
+]
+
+def _require(condition, reason):
+    if not condition:
+        fail(reason)
+
+def _catalog(ctx, judge, data):
+    def invoke(command_name, source, options = []):
+        ctx.std.fs.write(judge.directory + "/" + _CATALOG, source)
+        return front_probe(ctx, judge, judge.directory, [command_name, _CATALOG] + options)
+    initialized = data["out"].replace("p: Pair = uninit", "p = Pair { a: 0, b: 0 }")
+    checks = data["check"] + [(initialized, _BAD_OUT), ("fn init(out x:u64) {x=1; x=2;}", _BAD_OUT)]
+    for source, diagnostic in checks:
+        result = invoke("check", source, ["--json"])
+        if diagnostic:
+            _require(result.code == 1 and diagnostic in result.stdout, "Missing " + diagnostic + ": " + source)
+        else:
+            _require(result.code == 0 and result.stdout == "[]\n", "Expected clean check: " + source)
+    for source in [data["out"]] + data["vesper_sources"]:
+        checked = invoke("check", source, ["--json"])
+        _require(checked.code == 0, "Check failed: " + source)
+        ran = invoke("run", source)
+        _require(ran.code == 0 and ran.stdout == _OUTPUT, "Unexpected result: " + source)
+    for name, parts, old, new in [
+        ("proof", ["  calc\n", "by grind"], "x*x+1", "0"),
+        ("loop", ["-- invariant", "-- decreases", "bv_decide"], "wrapping_sub(i,1)", "i"),
+    ]:
+        source = data[name]
+        lean = ["--emit", "lean"]
+        accepted = invoke("emit", source, lean)
+        _require(accepted.code == 0 and all([part in accepted.stdout for part in parts]), "Incorrect Lean output for " + name)
+        refused = invoke("emit", source.replace(old, new), lean)
+        _require(refused.code == 1 and refused.stdout == "" and "verification failed" in refused.stderr, "Expected verification failure for " + name)
+
+def _forge(ctx, judge, action, options = []):
+    return front_probe(ctx, judge, judge.directory, ["forge", action, _INPUT] + options)
+
+def _success(answer):
+    _require(answer.code == 0 and answer.stderr == "" and answer.stdout != None, "Forge command failed: " + str(answer.stderr))
+    return answer.stdout
+
+def _mixed(ctx, judge, data):
+    fs = ctx.std.fs
+    source = judge.directory + "/" + _INPUT
+    fs.write(source, data["source"])
+    rejected = _forge(ctx, judge, "check", ["--package", "x" * (_ARGUMENT_LIMIT + 1)])
+    _require(rejected.code == 1 and "source macro argument budget exceeded" in rejected.stderr and '"stage":"config"' in rejected.stdout, "Incorrect argument budget refusal")
+    _require(_MODULE_DIGEST in _success(_forge(ctx, judge, "check")), "Incorrect module digest")
+    _require(_success(_forge(ctx, judge, "expand")).strip() == "fn main() -> u64 { wrapping_add(21, 21) }", "Incorrect mixed expansion")
+    migrated = _success(_forge(ctx, judge, "migrate"))
+    _require(migrated.startswith("sugar twice:") and "sugar keep: call" in migrated and "keep!(twice!(21))" in migrated, "Incorrect migrated declarations")
+    flags = ["--provenance", _MANIFEST]
+    lean = _success(_forge(ctx, judge, "lean", flags))
+    for part in ["«main$macro_provenance»", "«vesper$macro_provenance»", _MODULE_DIGEST]:
+        _require(part in lean, "Missing provenance " + part)
+    path = judge.directory + "/" + _MANIFEST
+    _require(fs.read_to_string(path).endswith('  "digest": "' + _MODULE_DIGEST + '"\n}\n'), "Incorrect provenance manifest")
+    fs.write(path, "existing")
+    refused = _forge(ctx, judge, "lean", flags)
+    _require(refused.code == 1 and refused.stdout == "" and fs.read_to_string(path) == "existing", "Refusal overwrote the manifest")
+    fs.write(source, data["forward"])
+    for action in FORGE_ACTIONS:
+        result = _success(_forge(ctx, judge, action))
+        if action == "expand":
+            _require("{ bump(41) }" in result, "Lost caller attribution")
+    fs.write(source, data["copy"])
+    _require("fn read(__forge_local_0:P)->P { __forge_local_0 }" in _success(_forge(ctx, judge, "check")), "Incorrect copy binding")
+
+def _grants(ctx, judge, data):
+    fs = ctx.std.fs
+    source = judge.directory + "/" + _INPUT
+    wide = "".join(["effect E%d {}\n" % i for i in range(_EFFECT_PREFIX)])
+    wide += "effect E66 { fn go() -> u64; }\nmacro run()->expr {quote{E66::go()}}\nfn read()->u64 eff [E66]{run!()}\n"
+    fs.write(source, wide)
+    for name in ["E66", "E0"]:
+        fs.write(judge.directory + "/" + _WIDE_POLICY, forge_policy("run", [name], [name]))
+        answer = _forge(ctx, judge, "check", ["--policy", _WIDE_POLICY])
+        if name == "E66":
+            _require(_WIDE_DIGEST in _success(answer), "Wide effect graph digest mismatch")
+        else:
+            _require(answer.code == 1 and "requires pkg1::E66" in answer.stdout, "Wrong wide grant")
+    padded = "//" + "x" * _COMMENT_BYTES + "\nfn main() -> u64 { 42 }\n"
+    fs.write(source, padded)
+    _require(_success(_forge(ctx, judge, "expand")) == padded, "Truncated padded source")
+    fs.write(source, "".join(["fn f%d() -> bool { 0 }\n" % i for i in range(_BAD_FUNCTIONS)]))
+    bad = _forge(ctx, judge, "check")
+    _require(bad.code == 1 and "semantic check failed (40 diagnostics)" in bad.stdout, "Lost diagnostics")
+    fs.write(source, data["checked"])
+    for emits, ceiling, denial in [
+        ([], [], "denied by emits"),
+        (["Fail"], [], "denied by ceiling"),
+        ([], ["Fail"], "denied by emits"),
+        (["Fail"], ["Fail"], ""),
+    ]:
+        fs.write(judge.directory + "/" + _POLICY, forge_policy("next", emits, ceiling))
+        answer = _forge(ctx, judge, "check", ["--policy", _POLICY, "--package", "@example/check"])
+        if denial:
+            _require(answer.code == 1 and denial in answer.stderr, "Expected " + denial)
+        else:
+            text = _success(answer)
+            _require('"package":"@example/check"' in text and '"requirements":[{"effect":{"package":0,"name":"Fail"}' in text, "Wrong package or grant")
+
+def _rejections(data):
+    wrapped = data["wrapped"]
+    borrowed = data["reject"]
+    wide = "macro make()->expr{quote{(" + ",".join(["0"] * _TUPLE_ARITY) + ")}} fn main(){make!()}"
+    return [
+        (borrowed[0], "E0143"),
+        (borrowed[1], "E0143"),
+        (borrowed[2], "E0143"),
+        (wrapped, "E0144"),
+        (wrapped.replace("leaky!()", "Log::event()"), "E0144"),
+        (wrapped.replace("quote { log() }", "quote { Log::event() }"), "E0144"),
+        (borrowed[3], "E0144"),
+        (wrapped.replace("wrapped: expr", "wrapped: expr emits eff [Log]"), '"stage":"authority"'),
+        (wide, '"stage":"resource"'),
+    ]
+
+def _probes(data):
+    probes = list(data["probes"])
+    for declaration in data["declarations"]:
+        probes.append(declaration + "\nmacro keep($x:expr)->expr{quote{$x}}\nfn main()->i64{keep!(42)}\n")
+    for header in data["headers"]:
+        for body in ["$x", "missing($x)", "let"]:
+            probes.append(header + "\nmacro m($x: expr) -> expr { quote { " + body + " } }\nfn main()->i64 {m!(42)}\n")
+    for count in _FUNCTION_COUNTS:
+        probes.append("\n".join(["fn f%d()->i64{%d}" % (i, i) for i in range(count)]))
+    for count in _STATEMENT_COUNTS:
+        probes.append("fn f(){" + "0;" * count + "}")
+    for count in _VARIABLE_COUNTS:
+        probes.append("fn f(){" + "".join(["let var%d=%d;" % (i, i) for i in range(count)]) + "}")
+    prefix = "z" * _LONG_PREFIX_BYTES
+    for count in _PREFIX_COUNTS:
+        probes.append("fn f(){" + "".join(["let %s%d=1;" % (prefix, i) for i in range(count)]) + "}")
+    for count in _TUPLE_COUNTS:
+        probes.append("fn f(){ (" + ",".join(["0"] * count) + ");}")
+    for value, low, high in _TUPLE_BOUNDS:
+        for count in range(low, high + 1):
+            probes.append("fn f(){(" + ",".join([value] * count) + ");}")
+    for permit in ["Use[A]", "Use[B]", "Use", ""]:
+        for call in ["Use::touch(in $v)", "touch(in $v)", "touch_a(in $v)"]:
+            row = "emits eff [" + permit + "]" if permit else ""
+            helper = "fn touch[T:mod copy](in x:T) eff[Use[T]]{Use::touch(in x);}" if call.startswith("touch(") else ""
+            probes.append("copy struct A{} copy struct B{} effect Use[T:mod copy]{fn touch(in x:T);} %s fn touch_a(in x:A) eff[Use[A]]{Use::touch(in x);} sugar apply:expr %s {rule(apply $v:expr_syntax $b:block)=>{%s}} fn f(in x:A) eff[Use[A]]{apply x {}}" % (helper, row, call))
+    for name in ["check", "answer", "helper", "resume"]:
+        for body in ["42", "local", "helper()", "Read::answer()"]:
+            probes.append("linear effect Read {fn answer()->i64;} fn helper()->i64{42} fn f()->i64 {let local=42;handle Read in {%s} with {return v=>v,%s(k)=>k(local),}}" % (body, name))
+            probes.append("fn helper()->i64{42} macro get()->expr{quote{helper()}} sugar wrap:expr {rule(wrap $b:block)=>{{let %s=1; $b}}} fn f()->i64{let local=get!();wrap {%s}}" % (name, body))
+    return probes
+
+def _sample(ctx, judge, argv):
+    return direct_answer(spawn_direct(ctx, judge.run.work, judge.root, argv).wait_with_output())
+
+def _elapsed(ctx, judge, jobs):
+    total = 0
+    for args in jobs:
+        proc = command(ctx, judge.run.work + "/driver", ["--measure", judge.root] + args, judge.run.work)
+        result = proc.stdout("piped").stderr("piped").spawn().wait_with_output()
+        _require(result.status.code in [0, 1] and not result.stderr, "Benchmark capture failed")
+        total += int(result.stdout)
+    return total
+
+def _measure(ctx, judge, reference):
+    native = []
+    wasm = []
+    for path in _SAMPLES:
+        for action in FORGE_ACTIONS:
+            args = ["forge", action, path]
+            left = [reference] + args
+            right = cli_argv(judge.run.cli, args)
+            _require(_sample(ctx, judge, left) == _sample(ctx, judge, right), "Benchmark answers differ for " + path)
+            native.append(left)
+            wasm.append(right)
+    pairs = []
+    for _ in range(_EPOCHS):
+        a = _elapsed(ctx, judge, native)
+        b = _elapsed(ctx, judge, wasm)
+        c = _elapsed(ctx, judge, wasm)
+        d = _elapsed(ctx, judge, native)
+        pairs.append("%d:%d" % (a + d, b + c))
+    ctx.std.io.stdout.write("flip-gate pairs forge-cli " + " ".join(pairs) + "\n")
+
+def _compare(ctx, judge, reference, args, got):
+    folder = judge.run.work + "/route-reference"
+    result = spawn_driver(ctx, judge.run.work, folder, judge.directory, [reference] + args).wait_with_output()
+    _require(result.status.code == got.code and not result.stderr, "Reference status differs: " + str(args))
+    for stream in ["/stdout", "/stderr"]:
+        expected = ctx.std.fs.open(folder + stream).read()
+        actual = ctx.std.fs.open(got.folder + stream).read()
+        _require(expected == actual, "Reference " + stream + " differs: " + str(args))
+
+def check_front_routes(ctx, judge):
+    data = json.decode(ctx.std.fs.read_to_string(_DATA))
+    _catalog(ctx, judge, data)
+    reference = ctx.std.env.var(_BENCH_ENV)
+    if reference:
+        reference = root_path(judge.root, reference)
+        _measure(ctx, judge, reference)
+    _mixed(ctx, judge, data)
+    _grants(ctx, judge, data)
+    probes = [(source + "\n", reason) for source, reason in _rejections(data)]
+    probes.extend([(source, "") for source in _probes(data)])
+    count = 0
+    for source, reason in probes:
+        ctx.std.fs.write(judge.directory + "/" + _INPUT, source)
+        for action in FORGE_ACTIONS:
+            answer = _forge(ctx, judge, action)
+            args = ["forge", action, _INPUT]
+            if reason and action == "check":
+                _require(answer.code == 1 and reason in answer.stdout, "Expected rejection " + reason + " for " + source)
+            if answer.code == 1 and not answer.stdout and answer.stderr != None:
+                _require(not front_declined((answer.code, INLINE, INLINE + escape(answer.stderr)), args), "Unexpected Forge handoff: " + source)
+            if reference:
+                _compare(ctx, judge, reference, args, answer)
+            count += 1
+    ctx.std.io.stdout.write("Forge route probes: %d answered\n" % count)

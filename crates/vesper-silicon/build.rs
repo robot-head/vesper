@@ -1,6 +1,5 @@
 //! Link the Vesper port in vesper/ and set cfg(vesper_port); see "Crates
-//! the compiler links" in docs/maintenance/porting-a-crate.md. The seed
-//! package (seed/) has no build script, so it builds the Rust code.
+//! the compiler links" in docs/maintenance/porting-a-crate.md.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let port = vesper_port_harness::Port::new("silicon", "vesper").binding("port/binding.rs");
@@ -40,8 +39,8 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // dtb.ves: node names start one byte late.
     (
-        "let name = wrapping_add(off_struct, i);",
-        "let name = wrapping_add(off_struct, wrapping_add(i, 1));",
+        "let name = off_struct +% i;",
+        "let name = off_struct +% (i +% 1);",
     ),
     // hazard.ves: an explicit consume is flagged as a plain read.
     (
@@ -49,8 +48,5 @@ const EDITS: &[(&str, &str)] = &[
         "if any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
     ),
     // prologue.ves: `mov rbp, rsp` is skipped one byte short.
-    (
-        "i = wrapping_add(i, MOV_RBP_RSP_LEN);",
-        "i = wrapping_add(i, 2);",
-    ),
+    ("i = i +% MOV_RBP_RSP_LEN;", "i = i +% 2;"),
 ];

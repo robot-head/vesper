@@ -99,8 +99,9 @@ The graph can be lowered to D3D12, Vulkan and Metal barrier plans. This
 executor uses Vulkan synchronization2, timeline semaphores and
 `VK_KHR_push_descriptor`. Scene shaders target SPIR-V 1.6 when maintenance4
 is available and 1.3 otherwise. The [Lean model](../../lean/IgnisTriBackendEquiv.lean)
-covers hazard preservation in the modeled lowerings. The [mask test](tests/model.rs)
-checks its tables against the linked emitters.
+covers hazard preservation in the modeled lowerings. The
+[mask test](../../tests/integration/ignis-vulkan/src/model.ves)
+checks its tables against the [linked emitters](tests/host/model.rs).
 
 ## Asset preparation
 
@@ -150,7 +151,9 @@ checks its tables against the linked emitters.
   `Swapchain::from_wayland` a connected display, a dedicated live surface
   and its physical pixel extent. The toolkit owns both handles and must
   keep them alive through swapchain destruction. See the [GTK 4
-  integration test](tests/wayland.rs). Recreate an out-of-date swapchain.
+  host](tests/host/wayland.rs) and the
+  [Wayland test](../../tests/integration/ignis-vulkan/src/wayland.ves).
+  Recreate an out-of-date swapchain.
 * `Renderer::dma_buf` renders into a dedicated linear image and releases
   ownership to the display before exporting an owned file descriptor.
   Pass the resulting `DmaBufFrame` to `set_picture` on the GTK main thread
@@ -170,8 +173,12 @@ the device probe run under `aspect ci test-vulkan-anvil` on lavapipe.
 ```
 bazel test //crates/vesper-ignis/...
 cargo +1.100.0 test --locked -p vesper-ignis -p vesper-ignis-vulkan
-cargo +1.100.0 test --locked -p vesper-oracles --test ignis_lean
+aspect acceptance test-goldens
 ```
+
+The [Lean model suite](../../tests/cli/lean-models) checks the synchronization
+and access masks in `IgnisTriBackendEquiv.lean`. Set `VESPER_LEAN` to the
+pinned Lean executable to compile the model in a private scratch directory.
 
 Use `VESPER_IGNIS_VULKAN_REQUIRE=1` and
 `VESPER_IGNIS_VULKAN_VALIDATION=required` to require Vulkan and the

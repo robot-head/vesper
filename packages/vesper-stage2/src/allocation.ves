@@ -1,0 +1,239 @@
+// Resolved calls made during type checking, including calls in unused
+// declarations. Propagate heap requirements up the reverse call graph.
+use @vesper/check-core-typing::allocation::REALTIME_EFFECT;
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::names::ALLOC_EFFECT;
+use @vesper/check-data::util::{n32, push_decimal, u32_at, w};
+use @vesper/check-data::world::set_by_symbol;
+use @vesper/place-ir-lower::ast::Ast;
+use self::typecheck::NONE32;
+
+pub const HEAP_PRIMITIVE: u32 = NONE32;
+// A callable type with an explicit Alloc effect requires a capability
+// even for a caller whose own primitive effects are inferred.
+pub const HEAP_CALLBACK: u32 = HEAP_PRIMITIVE -% 1;
+// A join has no declaration to diagnose. Its alternatives contribute to
+// the result only when the joined callable is invoked.
+pub const HEAP_JOIN: u32 = HEAP_CALLBACK -% 1;
+// A constraint on a function value, with no dynamic caller.
+pub const HEAP_CONTRACT: u32 = HEAP_JOIN -% 1;
+
+pub copy struct HeapCall {
+    caller: u32,
+    callee: u32,
+    handlers: u32,
+    start: u64,
+    end: u64,
+}
+
+copy struct HeapNode {
+    declared: bool,
+    restricted: bool,
+    hard_limit: bool,
+    needs: bool,
+    escapes: bool,
+    reported: bool,
+    first: u32,
+}
+
+struct HeapGraph {
+    nodes: ChunkSeq[HeapNode],
+    next: ChunkSeq[u32],
+    todo: ChunkSeq[u32],
+}
+
+fn graph_new(nodes: u64, edges: u64) -> HeapGraph {
+    HeapGraph {
+        nodes: ChunkSeq::with_capacity[HeapNode](nodes),
+        next: ChunkSeq::with_capacity[u32](edges),
+        todo: ChunkSeq::with_capacity[u32](nodes),
+    }
+}
+
+// Physical allocation propagates through a local handler, while the
+// permission request is discharged there. A zero-allocation boundary
+// cares about the first, a function signature about the second.
+fn mark(inout graph.{nodes, todo}: HeapGraph, id: u32, escapes: bool) {
+    if let Option::Some(node) = graph.nodes.try_get_mut(w(id)) {
+        if !node.needs || (escapes && !node.escapes) {
+            node.needs = true;
+            node.escapes = node.escapes || escapes;
+            graph.todo.push(id);
+        }
+    }
+}
+
+fn propagate(in ctx: Ctx, alloc: u32, in calls: ChunkSeq[HeapCall], inout graph: HeapGraph) {
+    // Each link is a one-based index, zero ends its list. Each function
+    // joins at most once per fact, including in a recursive component.
+    for edge in calls.as_slice() {
+        if edge.callee == HEAP_PRIMITIVE || edge.callee == HEAP_CALLBACK {
+            mark(inout graph, edge.caller, !handles_alloc(in ctx, edge.handlers, alloc));
+            graph.next.push(0);
+        } else if let Option::Some(callee) = graph.nodes.try_get_mut(w(edge.callee)) {
+            graph.next.push(callee.first);
+            callee.first = n32(graph.next.len());
+        } else {
+            graph.next.push(0);
+        }
+    }
+    loop {
+        let id = match graph.todo.pop() {
+            Option::Some(id) => id,
+            Option::None => break,
+        };
+        let node = match graph.nodes.try_get(w(id)) {
+            Option::Some(node) => node,
+            Option::None => continue,
+        };
+        let mut head = node.first;
+        while head != 0 {
+            let index = w(head) -% 1;
+            head = u32_at(in graph.next, index);
+            if let Option::Some(edge) = calls.try_get(index) {
+                let escapes = node.escapes && !handles_alloc(in ctx, edge.handlers, alloc);
+                mark(inout graph, edge.caller, escapes);
+            }
+        }
+    }
+}
+
+const MISSING_ALLOC: Str = "E0401: unhandled effect 'Alloc' at ";
+const IN_FUNCTION: Str = " in ";
+const DECLARATION: Str = " declared at ";
+const IN_CLOSURE: Str = " in closure";
+const IN_CALLBACK: Str = " in callback with a closed effect row\n";
+const RANGE: Str = "..";
+
+fn put_span(inout errors: ChunkSeq[u8], start: u64, end: u64) {
+    push_decimal(inout errors, start);
+    errors.extend(in RANGE.as_bytes());
+    push_decimal(inout errors, end);
+}
+
+fn handles_alloc(in ctx: Ctx, handlers: u32, alloc: u32) -> bool {
+    let row = ctx.types.row(handlers);
+    for j in 0..w(row.n) {
+        let effect = ctx.types.effect_at(w(row.a) +% j);
+        if effect.name == alloc && effect.n == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn check_allocations(
+    in ctx: Ctx,
+    in a: Ast,
+    in calls: ChunkSeq[HeapCall],
+    in closures: ChunkSeq[u32],
+    inout errors: ChunkSeq[u8],
+) -> ChunkSeq[u32] {
+    let mut users = ChunkSeq::new[u32]();
+    if calls.is_empty() {
+        return users;
+    }
+    let symbol = ctx.names.lookup(in ALLOC_EFFECT.as_bytes());
+    let declaration = a.effect_decl(a.effect_index(symbol));
+    let alloc = if declaration.op_count == 0 && declaration.generic_count == 0 {
+        symbol
+    } else {
+        HEAP_PRIMITIVE
+    };
+    let realtime = ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
+    let count = a.fns.len() +% closures.len();
+    let mut graph = graph_new(count, calls.len());
+    for i in 0..count {
+        let closure = i >= a.fns.len();
+        let effects = if closure {
+            u32_at(in closures, i -% a.fns.len())
+        } else {
+            a.function(i).effects
+        };
+        let row = ctx.types.row(effects);
+        let mut grant = false;
+        let mut forbidden = false;
+        let mut empty_row = false;
+        if let Option::Some(span) = a.fn_spans.try_get(i) {
+            forbidden = span.zero_alloc;
+            empty_row = span.empty_row;
+        }
+        for j in 0..w(row.n) {
+            let effect = ctx.types.effect_at(w(row.a) +% j);
+            grant = grant || (effect.name == alloc && effect.n == 0);
+            forbidden = forbidden || effect.name == realtime;
+        }
+        let restricted = forbidden
+            || empty_row
+            || row.n != 0
+            || row.tail != 0
+            || (closure && effects != NONE32);
+        graph.nodes.push(HeapNode {
+            declared: grant,
+            restricted,
+            hard_limit: forbidden,
+            needs: false,
+            escapes: false,
+            reported: closure && effects == HEAP_JOIN,
+            first: 0,
+        });
+        if grant {
+            mark(inout graph, n32(i), true);
+        }
+    }
+    propagate(in ctx, alloc, in calls, inout graph);
+    for edge in calls.as_slice() {
+        if edge.caller == HEAP_CONTRACT {
+            if let Option::Some(target) = graph.nodes.try_get(w(edge.callee)) {
+                if target.escapes {
+                    errors.extend(in MISSING_ALLOC.as_bytes());
+                    put_span(inout errors, edge.start, edge.end);
+                    errors.extend(in IN_CALLBACK.as_bytes());
+                }
+            }
+            continue;
+        }
+        let caller = match graph.nodes.try_get(w(edge.caller)) {
+            Option::Some(node) => node,
+            Option::None => continue,
+        };
+        let (traffic, required, explicit) = match graph.nodes.try_get(w(edge.callee)) {
+            Option::Some(callee) => (callee.needs, callee.escapes, callee.declared),
+            Option::None => (true, true, edge.callee == HEAP_CALLBACK),
+        };
+        let uses = required && !handles_alloc(in ctx, edge.handlers, alloc);
+        if uses && w(edge.caller) < a.fns.len() {
+            let name = a.function(w(edge.caller)).name;
+            if name != NONE32 {
+                set_by_symbol(inout users, name, edge.caller +% 1);
+            }
+        }
+        if caller.reported
+            || !traffic
+            || (!caller.hard_limit
+                && (!uses || caller.declared || (!caller.restricted && !explicit)))
+        {
+            continue;
+        }
+        // One primary call site per function. Inferred callers still
+        // transfer their requirement to every caller in the graph.
+        if let Option::Some(node) = graph.nodes.try_get_mut(w(edge.caller)) {
+            node.reported = true;
+        }
+        errors.extend(in MISSING_ALLOC.as_bytes());
+        put_span(inout errors, edge.start, edge.end);
+        if w(edge.caller) >= a.fns.len() {
+            errors.extend(in IN_CLOSURE.as_bytes());
+            errors.push(b'\n');
+            continue;
+        }
+        errors.extend(in IN_FUNCTION.as_bytes());
+        ctx.names.write(a.function(w(edge.caller)).name, inout errors);
+        if let Option::Some(span) = a.fn_spans.try_get(w(edge.caller)) {
+            errors.extend(in DECLARATION.as_bytes());
+            put_span(inout errors, span.start, span.end);
+        }
+        errors.push(b'\n');
+    }
+    users
+}

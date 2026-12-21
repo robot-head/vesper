@@ -1,0 +1,247 @@
+// The checked-in planner fixtures are the independent contract for
+// access paths, projected rows, diagnostics and front-end work counts.
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
+use @vesper-test/host::trace::{Reader, frame, number, same, text};
+
+const GOLDEN: Str = "planner_cases_match_golden_results";
+const LOOKUPS: Str = "golden_results_equal_filtered_index_lookups";
+const FRONT: Str = "front_end_transcript_matches_golden";
+const PATHS: Str = "planner_chooses_the_golden_access_paths";
+const PARAMETERS: Str = "bound_parameters_keep_statistics_aligned";
+const STALE: Str = "access_plan_rejects_a_stale_data_snapshot";
+const MIN_CASES: u64 = 20;
+const LOOKUP_COUNT: u64 = 4;
+const SPACE: u8 = 32;
+const PERIOD: u8 = 46;
+const ASSIGN: u8 = 61;
+const BINDING: Str = "from";
+const JOIN: Str = "join";
+const SCAN: Str = "scan";
+const INDEX: Str = "index(";
+const INDEX_JOIN: Str = "index_join(";
+const CLOSE: Str = ")";
+const COMMA: Str = ",";
+const DOT: Str = ".";
+const EQ: Str = "eq";
+const RANGE: Str = "range";
+const LOWER: Str = "lower";
+const UPPER: Str = "upper";
+const BUDGET: Str = "Sql(Limit)";
+const UNSUPPORTED: Str = "Unsupported";
+const SCAN_ALL: Str = "t=scan";
+
+fn binds(in sql: Slice[u8], in alias: Slice[u8]) -> bool {
+    let mut remaining = 0u64;
+    let mut start = 0u64;
+    for i in 0..sql.len() {
+        if sql.try_get(i) == Option::Some(SPACE) {
+            if i > start {
+                let word = sql[start..i];
+                if remaining > 0 {
+                    if word.eq(in alias) {
+                        return true;
+                    }
+                    remaining = remaining -% 1;
+                }
+                if word.eq(in BINDING.as_bytes()) || word.eq(in JOIN.as_bytes()) {
+                    remaining = 2;
+                }
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+fn predicate(in sql: Slice[u8], in column: Slice[u8]) -> bool {
+    if column.is_empty() || column.len() >= sql.len() {
+        return false;
+    }
+    let end = sql.len() -% column.len();
+    for i in 1..end {
+        let prefix = sql.try_get(i -% 1).unwrap_or(0);
+        let after = i +% column.len();
+        if (prefix == SPACE || prefix == PERIOD)
+            && sql.try_get(after).unwrap_or(0) == SPACE
+            && sql[i..after].eq(in column)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn joined(in sql: Slice[u8], in plan: Slice[u8], in arg: Slice[u8]) -> bool {
+    let split = match find(in arg, in DOT.as_bytes()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if split == 0 || split +% 1 >= arg.len() || find(in sql, in arg).is_none() {
+        return false;
+    }
+    let alias = arg[0..split];
+    for i in split..plan.len() {
+        if plan.try_get(i).unwrap_or(0) == ASSIGN
+            && plan[i -% split..i].eq(in alias)
+            && (i == split || plan.try_get(i -% split -% 1).unwrap_or(0) == SPACE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn path(inout r: Reader, in data: Slice[u8], in sql: Slice[u8], in plan: Slice[u8]) -> bool {
+    let binding = frame(inout r, in data);
+    let spec = frame(inout r, in data);
+    if !binds(in sql, in data[binding.lo..binding.hi]) {
+        return false;
+    }
+    let access = data[spec.lo..spec.hi];
+    let count = number(inout r, in data);
+    if count > data.len() {
+        return false;
+    }
+    if access.eq(in SCAN.as_bytes()) {
+        for _ in 0..count {
+            let _ = frame(inout r, in data);
+            let _ = frame(inout r, in data);
+        }
+        return r.valid;
+    }
+    let simple = starts_with(in access, in INDEX.as_bytes());
+    if (!simple && !starts_with(in access, in INDEX_JOIN.as_bytes()))
+        || !ends_with(in access, in CLOSE.as_bytes())
+    {
+        return false;
+    }
+    let offset = if simple {
+        INDEX.as_bytes().len()
+    } else {
+        INDEX_JOIN.as_bytes().len()
+    };
+    if offset >= access.len() {
+        return false;
+    }
+    let inner = access[offset..access.len() -% 1];
+    let comma = match find(in inner, in COMMA.as_bytes()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let index = inner[0..comma];
+    let arg = inner[comma +% 1..inner.len()];
+    let mut known = false;
+    for _ in 0..count {
+        let key = frame(inout r, in data);
+        let column = frame(inout r, in data);
+        if data[key.lo..key.hi].eq(in index) {
+            known = true;
+            if simple && !predicate(in sql, in data[column.lo..column.hi]) {
+                return false;
+            }
+        }
+    }
+    if !known {
+        return false;
+    }
+    if !simple {
+        return joined(in sql, in plan, in arg);
+    }
+    arg.eq(in EQ.as_bytes())
+        || arg.eq(in RANGE.as_bytes())
+        || arg.eq(in LOWER.as_bytes())
+        || arg.eq(in UPPER.as_bytes())
+}
+
+fn cases(inout r: Reader, in data: Slice[u8]) -> u64 {
+    let count = number(inout r, in data);
+    if count < MIN_CASES || count > data.len() {
+        return 0;
+    }
+    for _ in 0..count {
+        if number(inout r, in data) != 1 {
+            return 0;
+        }
+        let sql = frame(inout r, in data);
+        let plan = frame(inout r, in data);
+        let entries = number(inout r, in data);
+        if entries == 0 || entries > data.len() || sql.lo == sql.hi || plan.lo == plan.hi {
+            return 0;
+        }
+        for _ in 0..entries {
+            if !path(inout r, in data, in data[sql.lo..sql.hi], in data[plan.lo..plan.hi]) {
+                return 0;
+            }
+        }
+    }
+    count
+}
+
+fn access(inout r: Reader, in data: Slice[u8], count: u64, bound: bool) -> bool {
+    let port = number(inout r, in data);
+    if port > 1 || count == 0 {
+        return false;
+    }
+    for _ in 0..count {
+        let planned = number(inout r, in data);
+        if planned == 0 {
+            if port == 1 || !text(inout r, in data, in UNSUPPORTED) {
+                return false;
+            }
+        } else if planned != 1 {
+            return false;
+        } else if bound {
+            if !text(inout r, in data, in SCAN_ALL) || number(inout r, in data) != 100 {
+                return false;
+            }
+        } else if !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn planner(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == FRONT {
+        return same(inout r, in data);
+    }
+    if name == STALE {
+        return text(inout r, in data, in "Some(Stale)");
+    }
+    if name == LOOKUPS {
+        for _ in 0..LOOKUP_COUNT {
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == PARAMETERS {
+        return access(inout r, in data, 1, true);
+    }
+    if name != PATHS && name != GOLDEN {
+        return false;
+    }
+    let count = cases(inout r, in data);
+    if count == 0 {
+        return false;
+    }
+    if name == PATHS {
+        return access(inout r, in data, count, false);
+    }
+    for _ in 0..count {
+        let executed = number(inout r, in data);
+        if executed == 0 {
+            if !text(inout r, in data, in BUDGET) {
+                return false;
+            }
+        } else if executed != 1 || !same(inout r, in data) || !same(inout r, in data) {
+            return false;
+        }
+    }
+    if !same(inout r, in data) {
+        return false;
+    }
+    let external = number(inout r, in data);
+    external == 0 || (external == 1 && number(inout r, in data) == 1 && same(inout r, in data))
+}

@@ -1,0 +1,187 @@
+// A park row reports owner identity, generation, evidence depth, request
+// (operation, flags and both arguments), counter and exit note. Exit rows
+// report identity, status, result, parks, data moves, counter and note.
+// The two data words are hexadecimal in both rows.
+use @vesper-test/observations::{exact, report};
+use self::support::{OBSERVER, number, sample};
+
+const YIELD: Str = "Created\npark true 2 1 2 0 0 0 1 0\n";
+const READ: Str = "park true 4 2 3 0 8 16 b 0\n";
+const REPARK: Str = "park true 4 1 2 0 0 0 1 ca9ce1\n";
+const MOVED: Str = "moved true\n";
+const OWNERS: u64 = 4;
+pub const READ_BYTES: u64 = 8;
+pub const CLOCK_START: u64 = 1001;
+
+pub fn pulse_result(arg: u64, now: u64, sum: u64) -> u64 {
+    let scalar = arg *% 3 +% 1;
+    let aggregate = arg +% (100 + 0x5a5a - 7 + 5);
+    scalar +% aggregate +% now +% sum +% 6000
+}
+
+fn exit_read(inout log: String, arg: u64, now: u64, sum: u64, moves: u64) {
+    log.push_str(in "exit true 0 ");
+    number(inout log, pulse_result(arg, now, sum));
+    log.push_str(in " 2 ");
+    number(inout log, moves);
+    log.push_str(in " 6f 0\n");
+}
+
+fn cancelled_owners() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in YIELD);
+    log.push_str(in REPARK);
+    log.push_str(in MOVED);
+    log.push_str(in "exit true 2 1001 2 1 3e9 ca9ce1\n");
+    let mut twice = String::new();
+    twice.push_str(in YIELD);
+    twice.push_str(in REPARK);
+    twice.push_str(in "exit true 2 1 2 0 1 ca9ce2\n");
+    sample(in "owner cleanup 0 cancel move answer=1:0", in log.as_str())
+        && sample(in "owner cleanup 0 cancel cancel", in twice.as_str())
+        && sample(
+            in "owner cleanup 0 answer=1:0",
+            in "Created\npark true 2 1 2 0 0 0 1 0\nexit true 0 11 1 0 b 0\n",
+        )
+}
+
+fn cancel_all() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // Both pre-cancellation tokens are stale, the plain fiber is gone,
+    // and a wrong-evidence resume preserves the delivered mark.
+    let mut log = String::new();
+    log.push_str(in "cancel 1 2 2\nexited true 2\n");
+    for _ in 0..2 {
+        log.push_str(in "delivered true\nstale 4 2\n");
+    }
+    log.push_str(in "unknown\nagain 0 0 true\nwrong 1 None\ndelivered true\n");
+    log.push_str(
+        in "exit true 2 1001 2 0 3e9 ca9ce1\nunknown\nrest 1\nexit true 2 1001 2 0 3e9 ca9ce1\n"
+    );
+    sample(in "owner table 2 999", in log.as_str())
+}
+
+fn moving_read() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in YIELD);
+    log.push_str(in "clock 1\n");
+    log.push_str(in MOVED);
+    log.push_str(in READ);
+    log.push_str(in "depth 0 moved true\n");
+    let inbox: [u8; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+    let mut sum: u64 = 0;
+    for byte in inbox {
+        sum = sum +% widen_u64(byte);
+    }
+    exit_read(inout log, 17, CLOCK_START, sum, 2);
+    exact(
+        in OBSERVER,
+        in "owner pulse 17 clock move answer=1:0 inbox through=32 answer=2:8",
+        in inbox[0..READ_BYTES],
+        in log.as_str(),
+    )
+}
+
+fn raw_tokens() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in "stale 2 4\nwrong 1 Some(2)\nowned 1\nunknown\ntoken true 2 4\nstale 4 2\n");
+    let inbox: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1];
+    exit_read(inout log, 9, CLOCK_START, READ_BYTES, 0);
+    log.push_str(in "empty true\n");
+    exact(in OBSERVER, in "owner raw 9 2", in inbox[0..READ_BYTES], in log.as_str())
+}
+
+fn reverse_queue() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    for i in 0..OWNERS {
+        let arg = OWNERS -% 1 -% i;
+        exit_read(inout log, arg, CLOCK_START +% arg, 0, 1);
+    }
+    sample(in "owner queue 4", in log.as_str())
+}
+
+fn from_yield(in request: Str, in tail: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut log = String::new();
+    log.push_str(in YIELD);
+    log.push_str(in tail);
+    sample(in request, in log.as_str())
+}
+
+pub fn owner_checks() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut ok = report(
+        in "cancel before start runs no code",
+        sample(in "owner pulse 3 before", in "Created\nexit true 2 0 0 0 0 0\nclock 0\n"),
+    );
+    ok = report(in "reparked cleanup returns the live owner", cancelled_owners()) && ok;
+    ok = report(in "cancel_all preserves cleanup ownership", cancel_all()) && ok;
+    ok = report(
+        in "dropped cancellation abandons once, releasing code and evidence",
+        from_yield(in "owner cleanup 0 drop", in "drop true false 1 1 0\n"),
+    )
+        && ok;
+    ok = report(in "live scalar, aggregate and places through two moves", moving_read()) && ok;
+    ok = report(
+        in "saved SP and every self pointer stay inside pinned stack",
+        from_yield(in "owner pulse 1 stack", in "stack Parked true true true\n"),
+    )
+        && ok;
+    ok = report(
+        in "stale base observes retired allocation only after movement",
+        sample(
+            in "owner stale 0 word=77 answer=1:0",
+            in "Created\npark true 2 1 2 0 0 0 0 0\nexit true 0 77 1 0 4d 0\n",
+        )
+            && sample(
+                in "owner stale 0 word=77 move answer=1:0",
+                in "Created\npark true 2 1 2 0 0 0 0 0\nmoved true\nexit true 0 16045585423127109357 1 1 4d 0\n",
+            ),
+    )
+        && ok;
+    ok = report(
+        in "error preserves progress",
+        from_yield(
+            in "owner pulse 5 answer=1:0 move error=2:5",
+            in "park true 4 2 3 0 8 16 b 0\nmoved true\nexit true 1 5 2 1 b 5\n",
+        ),
+    )
+        && ok;
+    ok = report(
+        in "cancellation runs cleanup once",
+        from_yield(
+            in "owner pulse 5 move cancelled=1:0",
+            in "moved true\nexit true 2 1 1 1 1 ca9ce1\n",
+        ),
+    )
+        && ok;
+    ok = report(
+        in "dropping parked and unstarted owners",
+        from_yield(in "owner pulse 5 dismiss", in "dropped 0 1\nunstarted 1\n"),
+    )
+        && ok;
+    ok = report(
+        in "rejected resume returns intact continuation",
+        from_yield(
+            in "owner pulse 5 answer=0:0 answer=1:0",
+            in "wrong 1 Some(0)\npark true 2 1 2 0 0 0 1 0\npark true 4 2 3 0 8 16 b 0\n",
+        ),
+    )
+        && ok;
+    ok = report(in "forged, duplicate and stale raw handles", raw_tokens()) && ok;
+    ok = report(
+        in "nested evidence is distinct and fresh",
+        sample(
+            in "owner nested 4 true 7 9",
+            in "inner true true true 4\nwrong 1 Some(0)\nouter true true 7\nexit false 0 7009 9\nreused false false\n",
+        ),
+    )
+        && ok;
+    ok = report(in "ownership through reverse queue and box", reverse_queue()) && ok;
+    report(
+        in "code mapping follows the last owner",
+        sample(
+            in "owner nested 1 false 1 2",
+            in "inner true true true 1\nouter true true 1\nexit false 0 1002 2\nreused false false\n",
+        ),
+    )
+        && ok
+}

@@ -214,7 +214,7 @@ pub fn region_cross(in ck: Ck, expected: u32, actual: u32) -> bool {
 }
 
 // `tiled::seq_region_label`: the region label of a `TiledSeq[T, r]`, or 0.
-fn tiled_label(in ck: Ck, ty: u32) -> u32 {
+pub fn tiled_label(in ck: Ck, ty: u32) -> u32 {
     let node = ck.ctx.types.node(ty);
     if node.kind != TyKind::Named
         || node.name != ck.ctx.world.k.tiled_seq
@@ -359,6 +359,26 @@ fn region_arity(in ck: Ck, op: u32, count: u64) -> u64 {
     }
 }
 
+// A captured function or aggregate can retain a region without exposing
+// a sequence in its outer type. Inspect the same type and effect arguments
+// that the escape check traverses, including the function's result.
+pub fn require_capture_regions(inout ck: Ck, ty: u32) {
+    if !region_declared(in ck) {
+        return;
+    }
+    let region = region_sym(inout ck);
+    let count = total_caps(in ck);
+    for i in 0..count {
+        if cap_at(in ck, i).name == region {
+            let label = cap_label(inout ck, i);
+            if label != 0 && contains_capability(in ck, ty, label) {
+                let request = region_request(inout ck, label);
+                require_effect(inout ck, request);
+            }
+        }
+    }
+}
+
 pub fn require_sequence_region(inout ck: Ck, ty: u32) {
     let node = ck.ctx.types.node(ty);
     if ck.ctx.types.name(ty) == ck.ctx.world.k.region_seq {
@@ -391,14 +411,10 @@ pub fn region_deref(inout ck: Ck, ex: Ex) -> u32 {
     if ck.skip || boxed == hole {
         return hole;
     }
-    // The rows of a dereference that Rust's region checks answer are not
-    // reproduced outside the verification input: it skips them.
+    // A resolved non-box is invalid independently of the return rules
+    // for the enclosing region. Point at the operand in every checker.
     let label = box_label(in ck, boxed);
     if label == 0 || !ck.ctx.world.k.region_pointer(ck.ctx.types.name(boxed)) {
-        if !ck.verification_region_returns {
-            ck.skip = true;
-            return hole;
-        }
         error(inout ck, "E0798 dereference requires a RegionBox", operand.start, operand.end);
         return hole;
     }
@@ -503,7 +519,7 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
     let slot_op = key || lookup || remove || insert;
     if is_op(in ck, op, REGION_SEQ_OP) {
         if ex.m != 1 {
-            error(inout ck, "E0205", ex.start, ex.end);
+            error(inout ck, "E0790 region seq requires one element type", ex.start, ex.end);
         } else {
             let payload = call_type_argument(inout ck, ex, 0);
             let (_, alignment) = region_sequence_layout(

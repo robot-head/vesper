@@ -1,11 +1,14 @@
 use @vesper-std/env::{arg, arg_count};
-use @vesper-std/fs::{IoError, write_path};
+use @vesper-std/fs::{IoError, write};
 use @vesper/native-backend::aarch64::encode as encode_aarch64;
 use @vesper/native-backend::coff::coff_unwind;
 use @vesper/native-backend::elf::{TextObject, text_object};
 use @vesper/native-backend::macho::write_text as write_macho;
 use @vesper/native-backend::scalar::{
+    HEADER_WORDS,
     LOAD,
+    RECORD_WORDS,
+    RETURN_VALUE,
     STACK_LOAD,
     STACK_SLOT,
     STACK_STORE_QWORD,
@@ -20,6 +23,7 @@ use @vesper/native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
 const VALUE: Str = "ABCDEFGH";
 const PROBE: Str = "constant_probe";
 const VALUE_NAME: Str = "constant_value";
+const INVALID_NAME: Str = "constant_value\0";
 const VALUE_ALIGNMENT: u64 = 64;
 const VALUE_SYMBOL: u64 = 2;
 const FRAME_BYTES: u64 = QWORD_BITS / BYTE_BITS;
@@ -53,19 +57,27 @@ fn parse_format(in target: Str) -> Option[u64] {
     }
 }
 
-fn invalid_requests(inout object: TextObject) -> bool {
-    let empty = ChunkSeq::new[u8]();
-    let mut invalid_name = ChunkSeq::new[u8]();
-    invalid_name.extend(in VALUE_NAME.as_bytes());
-    invalid_name.push(0);
-    !object.add_readonly_data(in empty.as_slice(), in VALUE_NAME.as_bytes(), 1)
-        && !object.add_readonly_data(in VALUE.as_bytes(), in empty.as_slice(), 1)
-        && !object.add_readonly_data(in VALUE.as_bytes(), in invalid_name.as_slice(), 1)
+fn invalid_requests(
+    inout object.{names, readonly, readonly_alignment, symbols}: TextObject
+) -> bool {
+    !object.add_readonly_data(in "".as_bytes(), in VALUE_NAME.as_bytes(), 1)
+        && !object.add_readonly_data(in VALUE.as_bytes(), in "".as_bytes(), 1)
+        && !object.add_readonly_data(in VALUE.as_bytes(), in INVALID_NAME.as_bytes(), 1)
         && !object.add_readonly_data(in VALUE.as_bytes(), in VALUE_NAME.as_bytes(), 0)
         && !object.add_readonly_data(in VALUE.as_bytes(), in VALUE_NAME.as_bytes(), 3)
 }
 
-fn emit(format: u64) -> ChunkSeq[u8] {
+fn append_record(inout words: ChunkSeq[u64], op: u64, left: u64, right: u64, extra: u64) -> u64
+    eff [Alloc] {
+    let value = (words.len() -% HEADER_WORDS) / RECORD_WORDS;
+    words.push(op);
+    words.push(left);
+    words.push(right);
+    words.push(extra);
+    value
+}
+
+fn emit(format: u64) -> ChunkSeq[u8] eff [Alloc] {
     let arm = format == Format::ArmElf || format == Format::ArmMachO;
     let windows = format == Format::X86Coff;
     let arguments = if windows { WINDOWS_ABI } else { 0 };
@@ -74,12 +86,14 @@ fn emit(format: u64) -> ChunkSeq[u8] {
     // Value numbers are the zero-based machine record indices. The last
     // stack load is the result. The frame exercises COFF unwind alongside
     // the constant symbol.
-    for word in [
-        arguments, 4, STACK_SLOT, FRAME_BYTES, FRAME_BYTES, 0, address, VALUE_SYMBOL, 0, 0, LOAD, 1,
-        0, QWORD_BITS, STACK_STORE_QWORD, 2, 0, 0, STACK_LOAD, 0, 0, QWORD_BITS,
-    ] {
-        words.push(word);
-    }
+    words.push(arguments);
+    words.push(0);
+    let slot = append_record(inout words, STACK_SLOT, FRAME_BYTES, FRAME_BYTES, 0);
+    let pointer = append_record(inout words, address, VALUE_SYMBOL, 0, 0);
+    let constant = append_record(inout words, LOAD, pointer, 0, QWORD_BITS);
+    let _ = append_record(inout words, STACK_STORE_QWORD, constant, slot, 0);
+    let result = append_record(inout words, STACK_LOAD, slot, 0, QWORD_BITS);
+    let _ = words.try_set(RETURN_VALUE, result);
     let mut relocations = ChunkSeq::new[u64]();
     let mut unwind = ChunkSeq::new[u8]();
     let code = if windows {
@@ -106,7 +120,7 @@ fn emit(format: u64) -> ChunkSeq[u8] {
     }
     if windows {
         let mut table = coff_unwind();
-        if unwind.len() != 0 {
+        if !unwind.is_empty() {
             table.add(0, code.len(), in unwind.as_slice());
         }
         table.write(in object)
@@ -117,7 +131,7 @@ fn emit(format: u64) -> ChunkSeq[u8] {
     }
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
     if arg_count() != EXPECTED_ARGS {
         return USAGE_ERROR;
     }
@@ -134,11 +148,11 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         Option::None => return USAGE_ERROR,
     };
     let bytes = emit(format);
-    if bytes.len() == 0 {
+    if bytes.is_empty() {
         return FORMAT_ERROR;
     }
     handle Fail[IoError] in {
-        write_path(in path.as_str().as_bytes(), in bytes.as_slice());
+        write(in path.as_str(), in bytes.as_slice());
         0
     } with {
         return status => status,

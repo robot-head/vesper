@@ -1,0 +1,204 @@
+use @vesper-std/bytes::read_u32_le;
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, frame, number, same, text};
+
+const COMPILE: Str = "committed_spirv_is_the_compiled_wgsl";
+const INTERFACES: Str = "the_vesper_reader_agrees_with_naga_on_every_interface";
+const ARRAYS: Str = "workgroup_arrays_carry_no_explicit_layout";
+const ERRORS: Str = "the_reader_refuses_what_the_runtime_does_not_bind";
+const WGSL: Str = "the_test_compiler_refuses_bad_wgsl";
+
+const ADD: Str = "Ok(Interface { storage_bindings: 2, immediate_bytes: 8 })";
+const ENTRY: Str = "Some(EntryPoint(";
+const MALFORMED: Str = "Some(Malformed(";
+const INTERFACE: Str = "Some(Interface(";
+const PARSE: Str = "Some(Parse(";
+const VALIDATE: Str = "Some(Validation(";
+const KERNELS: u64 = 10;
+const MAGIC: u64 = 0x07230203;
+const MAX_IMMEDIATE_BYTES: u64 = 16;
+const MIN_GROUP_SIZE: u64 = 64;
+
+fn invalid(inout r: Reader, in data: Slice[u8]) -> bool {
+    let area = frame(inout r, in data);
+    if !r.valid {
+        return false;
+    }
+    let result = data[area.lo..area.hi];
+    starts_with(in result, in PARSE.as_bytes()) || starts_with(in result, in VALIDATE.as_bytes())
+}
+
+fn entries(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..KERNELS {
+        if !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compile(inout r: Reader, in data: Slice[u8]) -> bool {
+    let selected = number(inout r, in data);
+    if selected > 1 || !entries(inout r, in data) {
+        return false;
+    }
+    for _ in 0..KERNELS {
+        if selected == 1 && !same(inout r, in data) {
+            return false;
+        }
+        if number(inout r, in data) != MAGIC || !same(inout r, in data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn interfaces(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..KERNELS {
+        let bindings = number(inout r, in data);
+        let immediate = number(inout r, in data);
+        if bindings == 0
+            || immediate > MAX_IMMEDIATE_BYTES
+            || number(inout r, in data) != bindings
+            || number(inout r, in data) != immediate
+            || number(inout r, in data) < MIN_GROUP_SIZE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+const WORD_BYTES: u64 = 4;
+const HEADER_BYTES: u64 = 20;
+const OPCODE_MASK: u32 = 0xffff;
+const COUNT_SHIFT: u64 = 16;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_DECORATE: u32 = 71;
+const WORKGROUP: u32 = 4;
+const ARRAY_STRIDE: u32 = 6;
+const OPERAND_0: u64 = 4;
+const OPERAND_1: u64 = 8;
+const OPERAND_2: u64 = 12;
+const POINTER_WORDS: u64 = 4;
+const RMS: Str = "rms_norm";
+const ATTENTION: Str = "attention";
+const SCAN: Str = "scan_main";
+
+// Workgroup pointers are sparse. Check each pointee against all type and
+// decoration instructions, including forward references.
+fn pointee(in code: Slice[u8], id: u32, inout saw_array: bool) -> bool {
+    let mut at = HEADER_BYTES;
+    while at < code.len() {
+        let header = read_u32_le(in code, at).unwrap_or(0);
+        let count = widen_u64(header >> COUNT_SHIFT);
+        let opcode = header & OPCODE_MASK;
+        let next = at +% count *% WORD_BYTES;
+        if count == 0 || next > code.len() {
+            return false;
+        }
+        if count >= POINTER_WORDS && read_u32_le(in code, at +% OPERAND_0).unwrap_or(0) == id {
+            if opcode == OP_TYPE_ARRAY {
+                saw_array = true;
+            }
+            if opcode == OP_DECORATE
+                && read_u32_le(in code, at +% OPERAND_1).unwrap_or(0) == ARRAY_STRIDE
+            {
+                return false;
+            }
+        }
+        at = next;
+    }
+    true
+}
+
+fn valid_module(in name: Slice[u8], in code: Slice[u8]) -> bool {
+    if code.len() < HEADER_BYTES
+        || (code.len() & (WORD_BYTES -% 1)) != 0
+        || widen_u64(read_u32_le(in code, 0).unwrap_or(0)) != MAGIC
+    {
+        return false;
+    }
+    let mut saw_stride = false;
+    let mut saw_array = false;
+    let mut at = HEADER_BYTES;
+    while at < code.len() {
+        let header = read_u32_le(in code, at).unwrap_or(0);
+        let count = widen_u64(header >> COUNT_SHIFT);
+        let opcode = header & OPCODE_MASK;
+        let next = at +% count *% WORD_BYTES;
+        if count == 0 || next > code.len() {
+            return false;
+        }
+        let second = read_u32_le(in code, at +% OPERAND_1).unwrap_or(0);
+        if opcode == OP_TYPE_ARRAY {
+            if count < POINTER_WORDS {
+                return false;
+            }
+        } else if opcode == OP_TYPE_POINTER && second == WORKGROUP {
+            if count < POINTER_WORDS {
+                return false;
+            }
+            let id = read_u32_le(in code, at +% OPERAND_2).unwrap_or(0);
+            if !pointee(in code, id, inout saw_array) {
+                return false;
+            }
+        } else if opcode == OP_DECORATE && second == ARRAY_STRIDE {
+            if count < POINTER_WORDS {
+                return false;
+            }
+            saw_stride = true;
+        }
+        at = next;
+    }
+    if !saw_stride {
+        return false;
+    }
+    saw_array
+        || !(name.eq(in RMS.as_bytes())
+            || name.eq(in ATTENTION.as_bytes())
+            || name.eq(in SCAN.as_bytes()))
+}
+
+fn arrays(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _ in 0..KERNELS {
+        let name = frame(inout r, in data);
+        let module = frame(inout r, in data);
+        if !r.valid || !valid_module(in data[name.lo..name.hi], in data[module.lo..module.hi]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn spirv(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == COMPILE {
+        return compile(inout r, in data);
+    }
+    if name == INTERFACES {
+        return entries(inout r, in data) && interfaces(inout r, in data);
+    }
+    if name == ARRAYS {
+        return entries(inout r, in data) && arrays(inout r, in data);
+    }
+    if name == ERRORS {
+        return text(inout r, in data, in ADD)
+            && variant(inout r, in data, in ENTRY)
+            && variant(inout r, in data, in MALFORMED)
+            && variant(inout r, in data, in MALFORMED)
+            && variant(inout r, in data, in MALFORMED)
+            && variant(inout r, in data, in MALFORMED)
+            && variant(inout r, in data, in MALFORMED)
+            && variant(inout r, in data, in INTERFACE)
+            && variant(inout r, in data, in INTERFACE)
+            && variant(inout r, in data, in INTERFACE)
+            && variant(inout r, in data, in INTERFACE)
+            && variant(inout r, in data, in ENTRY);
+    }
+    if name == WGSL {
+        return variant(inout r, in data, in PARSE) && invalid(inout r, in data);
+    }
+    false
+}

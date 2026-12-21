@@ -65,25 +65,35 @@ fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     }
 }
 
+// Leaf positions use a lower bound. Internal child slots use an upper
+// bound, so an equal separator routes to its right child.
+copy enum SearchBound {
+    Lower,
+    Upper,
+}
+
 // One iteration of a row scan. An absent slot ends the search at the count;
 // None means the occupied slot did not meet the bound and the scan continues.
 // @verify ensures match result { Option::Some(bound) => bound <= count, Option::None => i < count,
 // @verify         }
-fn row_probe[K: mod copy](
+fn row_probe[K: mod copy + Ord](
     in keys: ChunkSeq[K],
     base: u64,
     count: u64,
     i: u64,
-    stop: fn(in K) -> bool,
+    key: K,
+    direction: SearchBound,
 ) -> Option[u64] {
     if i >= count {
         Option::Some(count)
     } else {
         match keys.try_get(base +% i) {
-            Option::Some(x) => if stop(in x) {
-                Option::Some(i)
-            } else {
-                Option::None
+            Option::Some(x) => {
+                let stop = match direction {
+                    SearchBound::Lower => !(x.cmp(key) == Less),
+                    SearchBound::Upper => key.cmp(x) == Less,
+                };
+                if stop { Option::Some(i) } else { Option::None }
             },
             Option::None => Option::Some(count),
         }
@@ -91,27 +101,25 @@ fn row_probe[K: mod copy](
 }
 
 // @verify ensures match result { Option::Some(bound) => bound <= n, Option::None => i < n, }
-fn leaf_probe[K: mod copy](
+fn leaf_probe[K: mod copy + Ord](
     in keys: ChunkSeq[K],
     base: u64,
     n: u64,
     i: u64,
     key: K,
-    less: fn(in K, in K) -> bool,
 ) -> Option[u64] {
-    row_probe(in keys, base, n, i, |in x| !less(in x, in key))
+    row_probe(in keys, base, n, i, key, SearchBound::Lower)
 }
 
 // @verify ensures match result { Option::Some(bound) => bound <= n, Option::None => i < n, }
-fn child_probe[K: mod copy](
+fn child_probe[K: mod copy + Ord](
     in keys: ChunkSeq[K],
     base: u64,
     n: u64,
     i: u64,
     key: K,
-    less: fn(in K, in K) -> bool,
 ) -> Option[u64] {
-    row_probe(in keys, base, n, i, |in x| less(in key, in x))
+    row_probe(in keys, base, n, i, key, SearchBound::Upper)
 }
 
 // An empty ordered map.
@@ -213,7 +221,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let base = node *% 16;
         let mut i: u64 = 0;
         loop {
-            match child_probe(in self.ikeys, base, n, i, k, |in a, in b| a.cmp(b) == Less) {
+            match child_probe(in self.ikeys, base, n, i, k) {
                 Option::Some(bound) => {
                     break bound;
                 },
@@ -231,7 +239,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let base = leaf *% 16;
         let mut i: u64 = 0;
         loop {
-            match leaf_probe(in self.lkeys, base, n, i, k, |in a, in b| a.cmp(b) == Less) {
+            match leaf_probe(in self.lkeys, base, n, i, k) {
                 Option::Some(bound) => {
                     break bound;
                 },

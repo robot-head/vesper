@@ -1,6 +1,6 @@
-// The C side of tests/ffi_handles.rs's object test: the same toy stateful
-// AEAD as the Rust shim in that test (a 256-byte key schedule, a keystream
-// XOR and a 16-byte tag), with creation and finalizer counters.
+// Stateful test fixture for the opaque handle example. The C implementation
+// records creation and finalization so that the calling code can check
+// ownership on both normal and exceptional paths.
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>

@@ -1,0 +1,193 @@
+// Compare exact UTF-8 payload bytes and the section and symbol references
+// that make them usable from a linked host program.
+use @vesper-std/fs::IoError;
+use @vesper-test/gate-commands::{args, option, push};
+use self::build::{OBJECT, Run, emit, failed, fixture, inspect, load, source};
+use self::facts::{
+    BYTES,
+    NAME,
+    PAYLOAD,
+    READ_ONLY,
+    RELOCATION,
+    SECTION,
+    SECTION_KIND,
+    SECTION_SIZE,
+    SYMBOL,
+    SYMBOL_INDEX,
+    SYMBOL_LOCAL,
+    SYMBOL_SECTION,
+    TAG,
+    TARGET_INDEX,
+    TRUE,
+    attribute,
+    begins,
+    field,
+    has,
+    header,
+    line,
+    named,
+    number,
+};
+use self::link::{checked, command, link_run};
+use self::readonly::section;
+use self::relocations::{MAC_TEXT, TEXT};
+use self::targets::{ELF_X86, ENTRY, TARGETS, darwin, symbol, triple};
+
+const HOSTILE: Str = "tests/fixtures/format_proof/hostile.ves";
+const HOSTILE_BYTES: Str = "223b206178696f6d20696e6a6563746564203a2046616c73650a5c20f09f9880";
+const HOSTILE_SYMBOL: Str = "main$bytes";
+const EMPTY_SOURCE: Str = "pub fn empty_literal() -> String { \"\" }\n";
+const EMPTY: Str = "empty_literal";
+const SHORT_BYTES: Str = "c3a9f09f98807a0a";
+const BYTE_VIEW: Str = "inspect_byte_views";
+const LITERAL_VIEW: Str = "inspect_literal_views";
+const VIEW_PREFIX: Str = "$vesper.literal.";
+const BYTE_SOURCE: Str = "view-bytes.probe";
+const LITERAL_SOURCE: Str = "literal-views.probe";
+const BYTE_C: Str = "view-bytes.c";
+const LITERAL_C: Str = "literal-views.c";
+const STRING_C: Str = "string-result.c";
+const FIRST: Str = "literal.o";
+const SECOND: Str = "empty.o";
+const SHARED: Str = "-shared";
+const OUTPUT: Str = "-o";
+const LIBRARY: Str = "strings.so";
+const DL: Str = "-ldl";
+const NONEMPTY_VIEWS: u64 = 2;
+
+fn referenced(in data: Slice[u8], in text: Str, index: u64) -> bool {
+    let mut pos: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        if named(in row, in RELOCATION, in text)
+            && number(in row, TARGET_INDEX) == Option::Some(index)
+        {
+            return true;
+        }
+        pos = stop +% 1;
+    }
+    false
+}
+
+fn payloads(in data: Slice[u8], target: u64, in entry: Str) -> bool {
+    let part = section(target);
+    let text = if darwin(target) { MAC_TEXT } else { TEXT };
+    let single = entry == ENTRY;
+    let expected = if single { HOSTILE_BYTES } else { SHORT_BYTES };
+    if !header(in data, target)
+        || !has(in data, in SECTION, in part, SECTION_KIND, in READ_ONLY)
+        || !has(in data, in BYTES, in part, PAYLOAD, in expected)
+    {
+        return false;
+    }
+    if entry == BYTE_VIEW {
+        return true;
+    }
+    let wanted = if single { HOSTILE_SYMBOL } else { VIEW_PREFIX };
+    let name = symbol(target, in wanted);
+    let mut pos: u64 = 0;
+    let mut count: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        let matches = if single {
+            field(in row, NAME, in name.as_str())
+        } else {
+            begins(in row, NAME, in name.as_str())
+        };
+        if field(in row, TAG, in SYMBOL) && matches {
+            let index = match number(in row, SYMBOL_INDEX) {
+                Option::Some(n) => n,
+                Option::None => return false,
+            };
+            if !field(in row, SYMBOL_LOCAL, in TRUE)
+                || !field(in row, SYMBOL_SECTION, in part)
+                || !referenced(in data, in text, index)
+            {
+                return false;
+            }
+            count = count +% 1;
+        }
+        pos = stop +% 1;
+    }
+    if single {
+        count == 1
+    } else {
+        count == NONEMPTY_VIEWS
+    }
+}
+
+fn live(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    source(in r, in EMPTY_SOURCE.as_bytes());
+    if !emit(in r, in EMPTY, ELF_X86, in SECOND) {
+        return false;
+    }
+    let data = match inspect(in r, in SECOND) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if attribute(in data.as_slice(), in SECTION, in section(ELF_X86), SECTION_SIZE).is_some() {
+        return false;
+    }
+    let mut lib = args();
+    push(inout lib, in SHARED);
+    push(inout lib, in FIRST);
+    push(inout lib, in SECOND);
+    option(inout lib, in OUTPUT, in LIBRARY);
+    if !checked(in r.cc.as_str(), in r.work.as_str(), in lib, in r.tool_path.as_str(), 0) {
+        return false;
+    }
+    let mut cmd = command(in r, in STRING_C);
+    push(inout cmd, in DL);
+    link_run(in r, inout cmd, 0)
+}
+
+fn entry_check(in r: Run, target: u64, in entry: Str, in caller: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = if entry == ENTRY { FIRST } else { OBJECT };
+    if !emit(in r, in entry, target, in output) {
+        return false;
+    }
+    let report = match inspect(in r, in output) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if !payloads(in report.as_slice(), target, in entry) {
+        return failed(in entry, in triple(target));
+    }
+    if target != ELF_X86 {
+        return true;
+    }
+    if entry == ENTRY {
+        let okay = live(in r);
+        fixture(in r, in HOSTILE);
+        return okay;
+    }
+    let mut cmd = command(in r, in caller);
+    push(inout cmd, in output);
+    link_run(in r, inout cmd, 0)
+}
+
+fn matrix(in r: Run, in entry: Str, in caller: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for target in 0..TARGETS {
+        if !entry_check(in r, target, in entry, in caller) {
+            return failed(in entry, in triple(target));
+        }
+    }
+    true
+}
+
+pub fn literals(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    fixture(in r, in HOSTILE);
+    if !matrix(in r, in ENTRY, in STRING_C) {
+        return false;
+    }
+    load(in r, in LITERAL_SOURCE);
+    if !matrix(in r, in LITERAL_VIEW, in LITERAL_C) {
+        return false;
+    }
+    load(in r, in BYTE_SOURCE);
+    matrix(in r, in BYTE_VIEW, in BYTE_C)
+}

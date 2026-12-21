@@ -1,0 +1,177 @@
+// A local walk stops at the base of the fiber. The combined walk must
+// reproduce that entire prefix and reach the scheduler's native callers.
+use @vesper-std/bytes::views::find;
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper-test/host::reader::{consume, line, natural};
+
+pub const BACKTRACE: Str = "parked_backtrace_crosses_the_real_switch_once";
+pub const VECTORS: Str = "every_caller_recovers_its_own_vector_pattern";
+const LIMIT: u64 = 32;
+const GENERATED: u64 = 3;
+const END: Str = "End\n";
+const LIMITED: Str = "FrameLimit\n";
+const COMPLETED: Str = "true\n";
+const LINUX: Str = "linux";
+const MACOS: Str = "macos";
+const WINDOWS: Str = "windows";
+const LEAF: Str = "vesper_proto_deep_leaf";
+const MID: Str = "vesper_proto_deep_mid";
+const ENTRY: Str = "vesper_proto_deep_entry";
+const UNNAMED: Str = "host+";
+const FIBER_MAIN: Str = "fiber_main";
+const BOUNDARY: Str = "scheduler_boundary";
+const SCHEDULER: u64 = 1;
+const CALLER: u64 = 2;
+
+fn matched(in observed: Str, in expected: Str) -> bool eff [Alloc] {
+    match_output(in observed.as_bytes(), in expected.as_bytes(), in "", false)
+        == GoldenVerdict::Matches
+}
+
+fn generated(i: u64, in name: Str) -> bool {
+    if i == 0 {
+        return name == LEAF;
+    }
+    if i == 1 {
+        return name == MID;
+    }
+    if i < GENERATED {
+        return name == ENTRY;
+    }
+    true
+}
+
+fn starts(in name: Str, in prefix: Str) -> bool {
+    find(in name.as_bytes(), in prefix.as_bytes()) == Option::Some(0)
+}
+
+fn has(in name: Str, in text: Str) -> bool {
+    find(in name.as_bytes(), in text.as_bytes()).is_some()
+}
+
+pub fn backtrace(in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let mut at: u64 = 0;
+    let os = line(in trace, inout at)?;
+    let total = natural(in trace, inout at)?;
+    let local = natural(in trace, inout at)?;
+    let limited = natural(in trace, inout at)?;
+    if total > LIMIT
+        || local <= GENERATED
+        || total <= local
+        || limited != local +% 1
+        || !consume(in trace, inout at, in END)
+        || !consume(in trace, inout at, in LIMITED)
+    {
+        return Option::Some(false);
+    }
+    let vector_count = natural(in trace, inout at)?;
+    let parked_vector = line(in trace, inout at)?;
+    let count = natural(in trace, inout at)?;
+    if count > LIMIT || (count != 0 && count <= CALLER) {
+        return Option::Some(false);
+    }
+    let mut scheduler: u64 = 0;
+    let mut caller: u64 = 0;
+    for i in 0..count {
+        let pc = natural(in trace, inout at)?;
+        if i == SCHEDULER {
+            scheduler = pc;
+        }
+        if i == CALLER {
+            caller = pc;
+        }
+    }
+    let mut crossed = count == 0;
+    let mut before = false;
+    let mut symbols = false;
+    let mut boundary = false;
+    for i in 0..total {
+        let name = line(in trace, inout at)?;
+        let pc = natural(in trace, inout at)?;
+        let sp = natural(in trace, inout at)?;
+        let cfa = natural(in trace, inout at)?;
+        let vectors = natural(in trace, inout at)?;
+        if sp >= cfa || vectors != vector_count || !generated(i, in name.as_str()) {
+            return Option::Some(false);
+        }
+        if i == 0 {
+            let vector = line(in trace, inout at)?;
+            if !matched(in vector.as_str(), in parked_vector.as_str()) {
+                return Option::Some(false);
+            }
+        }
+        let frame = line(in trace, inout at)?;
+        if i < local {
+            let other = line(in trace, inout at)?;
+            if !matched(in other.as_str(), in frame.as_str()) {
+                return Option::Some(false);
+            }
+        } else {
+            crossed = crossed || (before && pc == caller);
+            before = pc == scheduler;
+        }
+        if i < limited {
+            let other = line(in trace, inout at)?;
+            if !matched(in other.as_str(), in frame.as_str()) {
+                return Option::Some(false);
+            }
+        }
+        symbols = symbols
+            || (!starts(in name.as_str(), in UNNAMED) && has(in name.as_str(), in FIBER_MAIN));
+        boundary = boundary || has(in name.as_str(), in BOUNDARY);
+    }
+    Option::Some(
+        crossed
+            && (os.as_str() != LINUX || !symbols || boundary)
+            && consume(in trace, inout at, in COMPLETED)
+            && at == trace.len()
+    )
+}
+
+const LAYERS: u64 = 3;
+const FIRST: u64 = 0x1111222233334400;
+const SECOND: u64 = 0x5555666677778800;
+const THIRD: u64 = 0x9999aaaabbbbcc00;
+const ARM_FIRST: u64 = 8;
+const ARM_COUNT: u64 = 8;
+const XMM_FIRST: u64 = 6;
+const XMM_COUNT: u64 = 10;
+const ALL_BITS: u64 = 0xffffffffffffffff;
+const XMM: Str = "xmm";
+const D: Str = "d";
+
+pub fn vectors(in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    let mut at: u64 = 0;
+    let os = line(in trace, inout at)?;
+    let windows = os.as_str() == WINDOWS;
+    if !windows && os.as_str() != LINUX && os.as_str() != MACOS {
+        return Option::Some(false);
+    }
+    let first = if windows { XMM_FIRST } else { ARM_FIRST };
+    let count = if windows { XMM_COUNT } else { ARM_COUNT };
+    let family = if windows { XMM } else { D };
+    if natural(in trace, inout at)? != LAYERS || natural(in trace, inout at)? != count {
+        return Option::Some(false);
+    }
+    for row in 0..LAYERS {
+        let pattern = if row == 0 {
+            FIRST
+        } else if row == 1 {
+            SECOND
+        } else {
+            THIRD
+        };
+        for index in 0..count {
+            let low = pattern +% index;
+            let high = if windows { ALL_BITS -% low } else { 0 };
+            if !consume(in trace, inout at, in family)
+                || natural(in trace, inout at)? != first +% index
+                || natural(in trace, inout at)? != low
+                || natural(in trace, inout at)? != high
+            {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(consume(in trace, inout at, in COMPLETED) && at == trace.len())
+}

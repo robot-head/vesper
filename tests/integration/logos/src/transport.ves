@@ -1,0 +1,72 @@
+// These are real process peers. A payload is accepted as transport data
+// only if the corresponding child and every pipe thread have retired.
+use @vesper-test/host::wire::{block, exact, word};
+
+const FRAME_CAP: u64 = 512;
+const STDERR_CAP: u64 = 1024;
+const QUEUE_CAP: u64 = 4;
+const PRESSURE_FRAMES: u64 = 64;
+const PROTOCOL: Str = "Some(Protocol)";
+const LIMIT: Str = "Some(OutputLimit)";
+const TIMEOUT: Str = "Some(Timeout)";
+const OK: Str = "None";
+const STDERR: Str = "stderr_flood";
+const OVERSIZE: Str = "oversize";
+const SHORT: Str = "short_writes";
+const PRESSURE: Str = "queue_pressure";
+const CANCEL: Str = "queue_cancel";
+
+fn probe(
+    in t: Slice[u8],
+    inout pos: u64,
+    in mode: Str,
+    in kind: Str,
+    in result: Str,
+) -> Option[bool] {
+    if !exact(in t, inout pos, in mode)?
+        || !exact(in t, inout pos, in kind)?
+        || !exact(in t, inout pos, in kind)?
+        || !exact(in t, inout pos, in result)?
+    {
+        return Option::Some(false);
+    }
+    for _retired in ["child", "stdout", "stderr", "watcher"] {
+        if word(in t, inout pos)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    let frame = word(in t, inout pos)?;
+    let stderr = word(in t, inout pos)?;
+    let queued = word(in t, inout pos)?;
+    let count = word(in t, inout pos)?;
+    Option::Some(
+        frame <= FRAME_CAP
+            && stderr <= STDERR_CAP
+            && queued <= QUEUE_CAP
+            && (mode != OVERSIZE || frame == 0)
+            && (mode != STDERR || stderr == STDERR_CAP)
+            && (mode != SHORT || count == 1)
+            && (mode != PRESSURE || (count == PRESSURE_FRAMES && queued == QUEUE_CAP))
+            && (mode != CANCEL || queued == QUEUE_CAP)
+    )
+}
+
+pub fn transport(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !probe(in t, inout pos, in "malformed", in "Malformed", in PROTOCOL)?
+        || !probe(in t, inout pos, in OVERSIZE, in "Oversize", in LIMIT)?
+        || !probe(in t, inout pos, in "truncated_header", in "TruncatedHeader", in PROTOCOL)?
+        || !probe(in t, inout pos, in "truncated_payload", in "TruncatedPayload", in PROTOCOL)?
+        || !probe(in t, inout pos, in "wrong_token", in "WrongToken", in PROTOCOL)?
+        || !probe(in t, inout pos, in "stall", in "Stall", in TIMEOUT)?
+        || !probe(in t, inout pos, in STDERR, in "StderrFlood", in LIMIT)?
+        || !probe(in t, inout pos, in "crash", in "Crash", in "Some(Crash)")?
+        || !probe(in t, inout pos, in SHORT, in "ShortWrites", in OK)?
+        || !probe(in t, inout pos, in PRESSURE, in "QueuePressure", in OK)?
+        || !probe(in t, inout pos, in CANCEL, in "QueueCancel", in TIMEOUT)?
+        || !exact(in t, inout pos, in "InvalidConfig")?
+    {
+        return Option::Some(false);
+    }
+    let (first, last) = block(in t, inout pos)?;
+    Option::Some(last > first)
+}

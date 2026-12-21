@@ -1,0 +1,291 @@
+// Each edited library must break its designated case and leave its control
+// case passing. A failed process launch or a truncated transcript is an error.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, canonicalize, read_path, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
+use @vesper-test/observations::report;
+use self::page_crc::CRC_CASE;
+use self::page_images::ROUND_CASE;
+use self::page_layout::HEADER_CASE;
+use self::page_owners::CONFLICTS;
+
+pub const DIVERGENCE: Str = "VESPER_QUARRY_DIVERGENCE";
+const HOST: Str = "VESPER_QUARRY_HOST";
+const RUNNER: Str = "VESPER_QUARRY_TEST";
+const ARTIFACT: Str = "ANVIL_ARTIFACT_quarry";
+const BINDING: Str = "VESPER_QUARRY_BINDING";
+const COMMITTED: Str = "VESPER_QUARRY_COMMITTED";
+const PARENT: Str = "TEST_TMPDIR";
+const TEMP: Str = "TMPDIR";
+const WORKSPACE: Str = ".";
+const SERIAL: Str = "--test-threads=1";
+const MISMATCH: i64 = 1;
+const TEST_FAILURE: i64 = 101;
+const TIMEOUT_MS: u64 = 180000;
+const CAPTURE_BYTES: u64 = 4194304;
+const CR: u8 = 13;
+const LF: u8 = 10;
+const LEX: Str = "VESPER_QUARRY_DIVERGENT_LEX";
+const DDL: Str = "VESPER_QUARRY_DIVERGENT_DDL";
+const PLAN: Str = "VESPER_QUARRY_DIVERGENT_PLAN";
+const VALUES: Str = "VESPER_QUARRY_DIVERGENT_VALUES";
+const STATS: Str = "VESPER_QUARRY_DIVERGENT_STATS";
+const PAGE: Str = "VESPER_QUARRY_DIVERGENT_PAGE";
+const CRC: Str = "VESPER_QUARRY_DIVERGENT_CRC";
+const WAL: Str = "VESPER_QUARRY_DIVERGENT_WAL";
+const INTERNAL: Str = "VESPER_QUARRY_DIVERGENT_INTERNAL";
+const STORE_LOG: Str = "VESPER_QUARRY_DIVERGENT_STORE_LOG";
+const LEAF: Str = "VESPER_QUARRY_DIVERGENT_LEAF";
+const META: Str = "VESPER_QUARRY_DIVERGENT_META";
+const VECTOR: Str = "VESPER_QUARRY_DIVERGENT_VECTOR";
+
+fn absolute(in path: Str) -> Option[String] eff [Alloc, Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let data = canonicalize(in path);
+        String::from_utf8(in data.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn resolve(in key: Str) -> Option[String] eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let name = var(in key)?;
+    absolute(in name.as_str())
+}
+
+fn binding(in key: Str) -> Option[ChunkSeq[u8]] eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let file = resolve(in key)?;
+    handle Fail[IoError] in {
+        let data = read_path(in file.as_bytes());
+        let mut bytes = ChunkSeq::with_capacity[u8](data.len());
+        for i in 0..data.len() {
+            let byte = data.try_get(i).unwrap_or(0);
+            if byte != CR || data.try_get(i +% 1) != Option::Some(LF) {
+                bytes.push(byte);
+            }
+        }
+        Option::Some(bytes)
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn current() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let generated = match binding(in BINDING) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    let committed = match binding(in COMMITTED) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    !committed.as_slice().is_empty() && generated.as_slice().eq(in committed.as_slice())
+}
+
+fn launch(in scratch: ScratchDir, in key: Str, in selector: Str) -> Option[Captured]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = resolve(in key)?;
+    let consumer = resolve(in RUNNER)?;
+    let verdict = resolve(in HOST)?;
+    let workspace = absolute(in WORKSPACE)?;
+    let dir = path(in scratch);
+    let nested = key == PAGE || key == CRC;
+    let exe = if nested {
+        consumer.as_str()
+    } else {
+        binary.as_str()
+    };
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in exe, in workspace.as_str(), limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in RUNNER, in consumer.as_str()) != Result::Ok(())
+        || set_env(inout spec, in HOST, in verdict.as_str()) != Result::Ok(())
+        || set_env(inout spec, in ARTIFACT, in binary.as_str()) != Result::Ok(())
+        || set_env(inout spec, in PARENT, in dir.as_str()) != Result::Ok(())
+        || set_env(inout spec, in TEMP, in dir.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in selector) != Result::Ok(())
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn found(in data: Slice[u8], in line: Str) -> bool {
+    find(in data, in line.as_bytes()).is_some()
+}
+
+fn detected(in key: Str, in stdout: Slice[u8]) -> bool {
+    if key == LEX {
+        return found(in stdout, in "test front_end_transcript_matches_golden ... FAILED\n")
+            && found(in stdout, in "test golden_results_equal_filtered_index_lookups ... ok\n");
+    }
+    if key == DDL {
+        return found(
+            in stdout,
+            in "test ddl_atomic_deterministic_and_stale_revision_or_content_rejected ... FAILED\n",
+        )
+            && found(in stdout, in "test real_where_aliases_literals_and_typed_bindings ... ok\n");
+    }
+    if key == PLAN {
+        return found(
+            in stdout,
+            in "test outer_join_null_extension_and_filter_placement ... FAILED\n",
+        )
+            && found(
+                in stdout,
+                in "test outer_join_pushdown_differential_for_many_predicates_and_null_inputs ... FAILED\n",
+            )
+            && found(in stdout, in "test real_where_aliases_literals_and_typed_bindings ... ok\n");
+    }
+    if key == VALUES {
+        return found(in stdout, in "test sql_null_three_valued_logic_exhaustive ... FAILED\n")
+            && found(in stdout, in "test real_where_aliases_literals_and_typed_bindings ... ok\n");
+    }
+    if key == STATS {
+        return found(in stdout, in "test planner_chooses_the_golden_access_paths ... FAILED\n")
+            && found(in stdout, in "test golden_results_equal_filtered_index_lookups ... ok\n");
+    }
+    if key == WAL {
+        return found(
+            in stdout,
+            in "test committed_changes_survive_reopen_and_aborts_roll_back ... FAILED\n",
+        )
+            && found(
+                in stdout,
+                in "test page_locks_conflict_without_waiting_and_handles_are_checked ... ok\n",
+            );
+    }
+    if key == INTERNAL {
+        return found(
+            in stdout,
+            in "test btree_splits_reuses_freed_pages_and_survives_reopen ... FAILED\n",
+        )
+            && found(in stdout, in "test snapshot_isolation_anomalies ... ok\n");
+    }
+    if key == STORE_LOG {
+        return found(
+            in stdout,
+            in "test fuzzy_checkpoint_runs_while_transactions_commit ... FAILED\n",
+        )
+            && found(
+                in stdout,
+                in "test dropped_transactions_are_counted_and_limits_hold ... ok\n",
+            );
+    }
+    if key == LEAF {
+        return found(in stdout, in "test write_skew_on_call_doctors_is_rejected ... FAILED\n")
+            && found(
+                in stdout,
+                in "test phantom_write_skew_through_an_index_range_is_rejected ... ok\n",
+            );
+    }
+    if key == META {
+        return found(
+            in stdout,
+            in "test btree_splits_reuses_freed_pages_and_survives_reopen ... FAILED\n",
+        )
+            && found(
+                in stdout,
+                in "test dropped_transactions_are_counted_and_limits_hold ... ok\n",
+            );
+    }
+    if key == VECTOR {
+        return found(
+            in stdout,
+            in "test vectorized_equals_row_executor_for_every_predicate_projection_and_batch ... FAILED\n",
+        )
+            && found(in stdout, in "test simd_mask_count_matches_portable_count ... ok\n");
+    }
+    false
+}
+
+fn test(in scratch: ScratchDir, in key: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match launch(in scratch, in key, in SERIAL) {
+        Option::Some(data) => data,
+        Option::None => return report(in key, false),
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == TEST_FAILURE
+            && !output.truncated
+            && detected(in key, in output.stdout_bytes.as_slice())
+        {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    report(in key, false)
+}
+
+fn control(in scratch: ScratchDir, in key: Str, in name: Str, expected: i64) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match launch(in scratch, in key, in name) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        let mut marker = String::new();
+        if expected == MISMATCH {
+            marker.push_str(in "FAILED ");
+            marker.push_str(in name);
+            marker.push_str(in "\n");
+        }
+        return status.exited
+            && status.code == expected
+            && !output.truncated
+            && output.stdout_bytes.as_slice().is_empty()
+            && output.stderr_bytes.as_slice().eq(in marker.as_bytes());
+    }
+    false
+}
+
+pub fn divergence() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let parent = match resolve(in PARENT) {
+        Option::Some(dir) => dir,
+        Option::None => return false,
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return false,
+    };
+    let valid = report(in BINDING, current())
+        && report(
+            in PAGE,
+            control(in scratch, in PAGE, in HEADER_CASE, MISMATCH)
+                && control(in scratch, in PAGE, in ROUND_CASE, 0),
+        )
+        && report(
+            in CRC,
+            control(in scratch, in CRC, in CRC_CASE, MISMATCH)
+                && control(in scratch, in CRC, in CONFLICTS, 0),
+        )
+        && test(in scratch, in LEX)
+        && test(in scratch, in DDL)
+        && test(in scratch, in PLAN)
+        && test(in scratch, in VALUES)
+        && test(in scratch, in STATS)
+        && test(in scratch, in WAL)
+        && test(in scratch, in INTERNAL)
+        && test(in scratch, in STORE_LOG)
+        && test(in scratch, in LEAF)
+        && test(in scratch, in META)
+        && test(in scratch, in VECTOR);
+    close(sink scratch) == Result::Ok(()) && valid
+}

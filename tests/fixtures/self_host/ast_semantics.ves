@@ -1,0 +1,158 @@
+fn same_spelling(in a: Ast, symbol: u32, token: Tok) -> bool eff [Fail[ArithOverflow]] {
+    let escaped = source_byte(token.start) == lower_r_byte()
+        && source_byte(token.start + 1) == hash_byte();
+    let start = if escaped {
+        token.start + RAW_NAME_PREFIX
+    } else {
+        token.start
+    };
+    let text = checker_source().as_bytes();
+    symbol_eq_bytes(in a, symbol, in text[wrapping_u64(start)..wrapping_u64(token.end)])
+}
+
+// Independently decode the checker-facing part of each item with Stage 1.
+// This comparison catches shared AST lowering errors even when both CST
+// traversals yield identical words.
+fn check_items(in a: Ast) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let mut cursor: i64 = 0;
+    for i in 0..item_count(in a) {
+        let decl = c_decl(cursor);
+        let item = item_at(in a, i);
+        if decl.kind == fn_kind() {
+            let signature = c_signature(c_fn_at(decl.start), true, 0);
+            let f = fn_node_at(in a, item.node);
+            if item.kind != FUNCTION_ITEM
+                || !same_spelling(in a, f.name, decl.name)
+                || list_len(in a, f.params) != wrapping_u64(c_param_count(signature.params, true))
+            {
+                return false;
+            }
+            let mut pos = signature.params;
+            for j in 0..list_len(in a, f.params) {
+                let left = c_param(pos, true, 0);
+                let right = param_at(in a, list_at(in a, f.params, j));
+                if !same_spelling(in a, right.name, left.name)
+                    || left.pass != widen_i64(right.pass)
+                {
+                    return false;
+                }
+                pos = if c_kind(left.next) == comma_kind() {
+                    c_next(left.next)
+                } else {
+                    left.next
+                };
+            }
+        } else if decl.kind == impl_kind() {
+            if item.kind != IMPL_ITEM {
+                return false;
+            }
+        } else {
+            let adt = adt_at(in a, item.node);
+            if item.kind != ADT_ITEM
+                || !same_spelling(in a, adt.name, decl.name)
+                || adt.is_enum != (decl.kind == enum_kind())
+            {
+                return false;
+            }
+        }
+        cursor = decl.end;
+    }
+    c_kind(cursor) == eof_kind()
+}
+
+fn check_call(in a: Ast, callee: u32, args: u32) -> bool
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let end = widen_i64(expr_at(in a, callee).end);
+    let open = if c_kind(end) == lbracket_kind() {
+        c_group(end, 0)
+    } else {
+        end
+    };
+    let mut pos = c_take(open, lparen_kind());
+    if wrapping_u64(c_arg_count(pos)) != list_len(in a, args) {
+        return false;
+    }
+    for i in 0..list_len(in a, args) {
+        let arg = arg_at(in a, list_at(in a, args, i));
+        let value = expr_at(in a, arg.expr);
+        let first = c_pass_next(pos);
+        let last = c_argument_end(first, 0);
+        if arg.explicit != (first != pos)
+            || widen_i64(arg.pass) != c_pass(c_kind(pos))
+            || !check_arg_span(first, last, widen_i64(value.start), widen_i64(value.end))
+        {
+            return false;
+        }
+        pos = if c_kind(last) == comma_kind() {
+            c_next(last)
+        } else {
+            last
+        };
+    }
+    c_kind(pos) == rparen_kind()
+}
+
+fn check_integer(start: i64, low: u64, high: u64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+    let pos = if c_kind(start) == minus_kind() {
+        c_next(start)
+    } else {
+        start
+    };
+    let token = integer_digits(c_token(pos));
+    let radix = literal_radix(token);
+    let mut i = if radix == decimal_radix() {
+        token.start
+    } else {
+        token.start + RADIX_PREFIX
+    };
+    let mut magnitude: u128 = 0;
+    while i < token.end {
+        let ch = source_byte(i);
+        if ch != underscore_byte() {
+            magnitude = magnitude *% widen_u128(wrapping_u64(radix))
+                +% widen_u128(wrapping_u64(hex_digit(ch)));
+        }
+        i = i + 1;
+    }
+    magnitude == (wrapping_shl_u128(widen_u128(high), WORD_BITS) | widen_u128(low))
+}
+
+fn check_semantics(in a: Ast) -> u64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if !check_items(in a) {
+        return ITEM_MISMATCH;
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_CALL && !check_call(in a, e.a, e.c) {
+            return CALL_MISMATCH;
+        }
+        if e.kind == EX_LITERAL {
+            let lit = lit_at(in a, e.a);
+            if (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT)
+                && !check_integer(widen_i64(e.start), lit.bits, lit.hi)
+            {
+                return INTEGER_MISMATCH;
+            }
+        }
+    }
+    0
+}
+
+fn independent_ast(in a: Ast) -> u64 {
+    handle Fail[ArithOverflow] in {
+        handle Fail[Diag] in {
+            handle Fail[CheckError] in {
+                check_semantics(in a)
+            } with {
+                return result => result,
+                raise(_, _) => STAGE_ONE_FAILURE,
+            }
+        } with {
+            return result => result,
+            raise(_, _) => STAGE_ONE_FAILURE,
+        }
+    } with {
+        return result => result,
+        raise(_, _) => STAGE_ONE_FAILURE,
+    }
+}

@@ -1,0 +1,208 @@
+use @vesper-test/host::reader::{consume, fixture, line, natural};
+
+const ROUND_TRIPS: Str = "every_cell_round_trips";
+const READ: Str = "slices_are_read_in_place";
+const UPDATE: Str = "slices_are_updated_in_place";
+const BORROW: Str = "in_mirrors_are_not_written";
+const CONVERT: Str = "mirrors_convert_both_ways";
+const RECORD_COUNT: u64 = 40;
+const SCAN_COUNT: u64 = 64;
+const UPDATE_COUNT: u64 = 16;
+const IDLE: u64 = 0;
+const RISING: u64 = 1;
+const FALLING: u64 = 2;
+const DOUBLE: f64 = 2.0;
+const SHIFT: i64 = -3;
+
+copy struct Model {
+    records: u64,
+    total: i64,
+    level: i64,
+    small: i8,
+    wide: u16,
+    flags: u32,
+    phase: u64,
+    peak: u64,
+    lo: i64,
+    hi: i64,
+    ratio: f64,
+}
+
+fn model(origin: i64) -> Model {
+    Model {
+        records: 0,
+        total: origin,
+        level: 0,
+        small: 0,
+        wide: 0,
+        flags: 0,
+        phase: IDLE,
+        peak: 0,
+        lo: origin,
+        hi: origin,
+        ratio: 0.5,
+    }
+}
+
+// The host sends the actual input sample before every record. Update
+// an independent model at each width, including signed narrow cells.
+fn record(g: Model, time: u64, level: i64, weight: u64) -> Model {
+    let phase = if level > g.level {
+        RISING
+    } else if level < g.level {
+        FALLING
+    } else {
+        IDLE
+    };
+    Model {
+        records: g.records +% 1,
+        total: g.total +% level,
+        level,
+        small: wrapping_i8(widen_i64(g.small) +% wrapping_i64(weight)),
+        wide: wrapping_u16(widen_u64(g.wide) +% time),
+        flags: wrapping_u32(widen_u64(g.flags) +% weight),
+        phase,
+        peak: if g.peak < time { time } else { g.peak },
+        lo: if g.lo > level { level } else { g.lo },
+        hi: if g.hi < level { level } else { g.hi },
+        ratio: g.ratio * DOUBLE,
+    }
+}
+
+fn cell(in trace: Slice[u8], inout at: u64, expected: u64) -> bool {
+    natural(in trace, inout at) == Option::Some(expected)
+}
+
+fn snapshot(g: Model, in trace: Slice[u8], inout at: u64) -> bool {
+    let seen: u64 = if g.records == 0 { 0 } else { 1 };
+    let delta = if g.records == 0 { 0 } else { g.level -% 1 };
+    cell(in trace, inout at, g.records)
+        && cell(in trace, inout at, wrapping_u64(g.total))
+        && cell(in trace, inout at, wrapping_u64(g.level))
+        && cell(in trace, inout at, wrapping_u64(g.small))
+        && cell(in trace, inout at, widen_u64(g.wide))
+        && cell(in trace, inout at, widen_u64(g.flags))
+        && cell(in trace, inout at, seen)
+        && cell(in trace, inout at, g.phase)
+        && cell(in trace, inout at, seen)
+        && cell(in trace, inout at, g.peak)
+        && cell(in trace, inout at, wrapping_u64(g.lo))
+        && cell(in trace, inout at, wrapping_u64(g.hi))
+        && cell(in trace, inout at, to_bits_f64(g.ratio))
+        && cell(in trace, inout at, g.records)
+        && cell(in trace, inout at, wrapping_u64(delta))
+}
+
+fn snapshots(in trace: Slice[u8], scan: bool) -> Option[bool] {
+    let mut at: u64 = 0;
+    let mut state = model(if scan { 0 } else { -7 });
+    if !scan && !snapshot(state, in trace, inout at) {
+        return Option::Some(false);
+    }
+    let count = if scan { SCAN_COUNT } else { RECORD_COUNT };
+    for _ in 0..count {
+        let time = natural(in trace, inout at)?;
+        let level = natural(in trace, inout at)?;
+        let weight = natural(in trace, inout at)?;
+        state = record(state, time, wrapping_i64(level), weight);
+        if !scan
+            && (!snapshot(state, in trace, inout at)
+                || natural(in trace, inout at) != Option::Some(state.phase)
+                || natural(in trace, inout at) != Option::Some(state.records))
+        {
+            return Option::Some(false);
+        }
+    }
+    if scan
+        && (natural(in trace, inout at) != Option::Some(count)
+            || !snapshot(state, in trace, inout at)
+            || natural(in trace, inout at) != Option::Some(count))
+    {
+        return Option::Some(false);
+    }
+    Option::Some(at == trace.len())
+}
+
+fn updates(in trace: Slice[u8]) -> Option[bool] {
+    let mut at: u64 = 0;
+    let buffer = natural(in trace, inout at)?;
+    if natural(in trace, inout at) != Option::Some(buffer) {
+        return Option::Some(false);
+    }
+    for _ in 0..UPDATE_COUNT {
+        let time = natural(in trace, inout at)?;
+        let level = natural(in trace, inout at)?;
+        let weight = natural(in trace, inout at)?;
+        let shifted = wrapping_i32(wrapping_i64(level) +% SHIFT);
+        let bumped = wrapping_u8(weight +% 1);
+        if natural(in trace, inout at) != Option::Some(time)
+            || natural(in trace, inout at) != Option::Some(wrapping_u64(shifted))
+            || natural(in trace, inout at) != Option::Some(widen_u64(bumped))
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(at == trace.len())
+}
+
+fn same(in trace: Slice[u8], inout at: u64) -> bool eff [Alloc] {
+    let left = match line(in trace, inout at) {
+        Option::Some(s) => s,
+        Option::None => return false
+    };
+    let right = match line(in trace, inout at) {
+        Option::Some(s) => s,
+        Option::None => return false
+    };
+    left.as_str() == right.as_str()
+}
+
+pub fn gauge(in name: Str, in trace: Slice[u8]) -> Option[bool] eff [Alloc] {
+    if name == ROUND_TRIPS || name == READ {
+        return Option::Some(snapshots(in trace, name == READ).unwrap_or(false));
+    }
+    if name == UPDATE {
+        return Option::Some(updates(in trace).unwrap_or(false));
+    }
+    let mut at: u64 = 0;
+    if name == BORROW {
+        return Option::Some(
+            consume(in trace, inout at, in "-5\n")
+                && same(in trace, inout at)
+                && consume(in trace, inout at, in "3\n")
+                && same(in trace, inout at)
+                && at == trace.len()
+        );
+    }
+    if name == CONVERT {
+        return Option::Some(
+            same(in trace, inout at)
+                && consume(in trace, inout at, in "Rising\n18446744073709551488\n")
+                && at == trace.len()
+        );
+    }
+    Option::None
+}
+
+const IN_AND_SINK_PARAMETERS_LEAVE_THE_CALLER_ALONE: Str = "in_and_sink_parameters_leave_the_caller_alone";
+const CALLS_DO_NOT_ALLOCATE: Str = "calls_do_not_allocate";
+const VESPER_WRITES_CANONICAL_WORDS: Str = "vesper_writes_canonical_words";
+const RUST_WRITES_REACH_VESPER_IN_PLACE: Str = "rust_writes_reach_vesper_in_place";
+
+pub fn gauge_case(in name: Str) -> Option[String] eff [Alloc] {
+    if name == IN_AND_SINK_PARAMETERS_LEAVE_THE_CALLER_ALONE {
+        return fixture(in "2147483845\n2147483845\n2147483845\n12\n-9223372036854775808\n");
+    }
+    if name == CALLS_DO_NOT_ALLOCATE {
+        return fixture(in "0\n");
+    }
+    if name == VESPER_WRITES_CANONICAL_WORDS {
+        return fixture(
+            in "-2\n18446744073709551614\n-56\n18446744073709551560\n1\nFalling\nSome(3)\n-2\n-3\n"
+        );
+    }
+    if name == RUST_WRITES_REACH_VESPER_IN_PLACE {
+        return fixture(in "42\nFalling\n1000\nSome(18446744073709551615)\n");
+    }
+    Option::None
+}

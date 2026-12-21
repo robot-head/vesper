@@ -1,0 +1,300 @@
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+use self::observations::{METRIC_PAYLOAD, pair, prefix, same};
+
+const SPANS: Str = "otap-spans";
+const EMPTY: Str = "otap-empty";
+const LIMIT: Str = "otap-limit";
+const RANGE: Str = "otap-range";
+const HIDDEN: Str = "otap-hidden";
+const REDACT: Str = "otap-redact";
+const FINGERPRINTS: Str = "otap-fingerprints";
+const KEYS: Str = "otap-keys";
+const BOUNDS: Str = "otap-histograms";
+const FRAMED: Str = "otap-framed";
+const RETRY: Str = "otap-retry";
+const FRAMING: Str = "otap-framing";
+const MALFORMED: Str = "otap-malformed";
+const CORRUPT: Str = "otap-corrupt";
+const PROTOBUF: Str = "otap-protobuf";
+const SCOPES: Str = "otap-scopes";
+const ATTRIBUTES: Str = "otap-attributes";
+const EXPANSION: Str = "otap-expansion";
+
+const SPAN_PAYLOAD: u64 = 40;
+const ATTR_PAYLOAD: u64 = 41;
+const HISTOGRAM_PAYLOAD: u64 = 13;
+const STATUS_OK: u64 = 1;
+const STATUS_ERROR: u64 = 2;
+const FAILURE: Str = "Error";
+const SUCCESS: Str = "Ok";
+const NO_MESSAGE: Str = "None";
+const ROOT: Str = "[(\"http.method\", Str(\"POST\")), (\"retry\", Int(2)), (\"cached\", Bool(false)), (\"ratio\", Double(0.25)), (\"vesper.byte_count\", Int(4096))]";
+const PII: Str = "[(\"vesper.attribute\", Str(\"[REDACTED]\"))]";
+const ITEMS: Str = "[(\"vesper.item_count\", Int(3))]";
+const EMAIL: Str = "(\"user.email\", Str(\"[REDACTED]\"))";
+const AUTH: Str = "(\"auth\", Str(\"[REDACTED]\"))";
+const EOF: Str = "UnexpectedEof";
+const PERSON: Str = "alice";
+const KEY_PREFIX: Str = "sk_live";
+const EMAIL_DOMAIN: Str = "example.com";
+const NO_ATTRIBUTES: Str = "[]";
+const PUBLIC_PATH: Str = "/login";
+const POLICIES: u64 = 2;
+const HISTOGRAM_BATCHES: u64 = 2;
+const FUZZ_DIVISOR: u64 = 3;
+
+fn span(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !pair(in t, inout at)?
+        || !same(in t, inout at)?
+        || !pair(in t, inout at)?
+        || !same(in t, inout at)?
+        || !same(in t, inout at)?
+        || !same(in t, inout at)?
+        || !pair(in t, inout at)?
+    {
+        return Option::Some(false);
+    }
+    let code = word(in t, inout at)?;
+    let (a, b) = block(in t, inout at)?;
+    if code == STATUS_OK {
+        return Option::Some(
+            t[a..b].eq(in NO_MESSAGE.as_bytes()) && exact(in t, inout at, in SUCCESS)?
+        );
+    }
+    if code != STATUS_ERROR || !exact(in t, inout at, in FAILURE)? {
+        return Option::Some(false);
+    }
+    let (x, y) = block(in t, inout at)?;
+    Option::Some(t[a..b].eq(in t[x..y]))
+}
+
+fn spans(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for value in [0u64, 2u64, SPAN_PAYLOAD, ATTR_PAYLOAD] {
+        if word(in t, inout at)? != value {
+            return Option::Some(false);
+        }
+    }
+    if !exact(in t, inout at, in "spans:0")? || !same(in t, inout at)? {
+        return Option::Some(false);
+    }
+    Option::Some(
+        span(in t, inout at)?
+            && exact(in t, inout at, in ROOT)?
+            && span(in t, inout at)?
+            && exact(in t, inout at, in NO_ATTRIBUTES)?
+            && span(in t, inout at)?
+            && exact(in t, inout at, in PII)?
+            && span(in t, inout at)?
+            && exact(in t, inout at, in ITEMS)?
+    )
+}
+
+fn hidden(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    let (x, y) = block(in t, inout at)?;
+    for _policy in 0..POLICIES {
+        let (p, q) = block(in t, inout at)?;
+        if find(in t[p..q], in t[a..b]) != Option::None
+            || find(in t[p..q], in t[x..y]) != Option::None
+            || find(in t[p..q], in PERSON.as_bytes()) != Option::None
+            || find(in t[p..q], in KEY_PREFIX.as_bytes()) != Option::None
+            || find(in t[p..q], in EMAIL_DOMAIN.as_bytes()) != Option::None
+            || find(in t[p..q], in PUBLIC_PATH.as_bytes()) == Option::None
+        {
+            return Option::Some(false);
+        }
+        let (s, e) = block(in t, inout at)?;
+        if find(in t[s..e], in PERSON.as_bytes()) != Option::None {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn fingerprints(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    let (x, y) = block(in t, inout at)?;
+    let (s, e) = block(in t, inout at)?;
+    let (p, q) = block(in t, inout at)?;
+    Option::Some(t[a..b].eq(in t[x..y]) && !t[a..b].eq(in t[s..e]) && !t[a..b].eq(in t[p..q]))
+}
+
+fn histogram(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for batch in 0..HISTOGRAM_BATCHES {
+        if word(in t, inout at)? != batch
+            || word(in t, inout at)? != 2
+            || word(in t, inout at)? != METRIC_PAYLOAD
+            || word(in t, inout at)? != HISTOGRAM_PAYLOAD
+            || !exact(in t, inout at, in "vesper.append.latency")?
+            || !exact(in t, inout at, in "ns")?
+            || word(in t, inout at)? != 10
+            || word(in t, inout at)? != 20
+            || word(in t, inout at)? != 7
+        {
+            return Option::Some(false);
+        }
+        let last = word(in t, inout at)?;
+        let buckets = word(in t, inout at)?;
+        if buckets != last +% 1 {
+            return Option::Some(false);
+        }
+        for _bucket in 0..buckets {
+            if !same(in t, inout at)? {
+                return Option::Some(false);
+            }
+        }
+        let bounds = word(in t, inout at)?;
+        if bounds != last {
+            return Option::Some(false);
+        }
+        for _bound in 0..bounds {
+            if !same(in t, inout at)? {
+                return Option::Some(false);
+            }
+        }
+        for idle in [0u64, 0u64, 1u64, 0u64, 0u64] {
+            if word(in t, inout at)? != idle {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+fn malformed(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in "HeadersUnsupported")?
+            && exact(in t, inout at, in "UnknownPayloadType(99)")?
+            && prefix(in t, inout at, in "UnsupportedPayloadType(")?
+            && prefix(in t, inout at, in "DuplicatePayloadType(")?
+            && exact(in t, inout at, in "BadSchemaId")?
+            && exact(in t, inout at, in "MissingMainRecord")?
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in "PayloadTooLarge")?
+            && exact(in t, inout at, in "RowLimit")?
+            && exact(in t, inout at, in "PayloadTypeChanged")?
+            && word(in t, inout at)? == 0
+    )
+}
+
+fn frames(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == FRAMED {
+        for v in [2u64, 1u64, 1u64, 1u64, 0u64, 2u64, 2u64, 1u64, 3u64] {
+            if word(in t, inout at)? != v {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(
+            span(in t, inout at)? && span(in t, inout at)? && span(in t, inout at)?
+        );
+    }
+    if name == RETRY {
+        return Option::Some(
+            exact(in t, inout at, in "Transport(UnexpectedEof)")?
+                && pair(in t, inout at)?
+                && word(in t, inout at)? == 1
+                && word(in t, inout at)? == 1
+                && word(in t, inout at)? == 1
+        );
+    }
+    if name == FRAMING {
+        return Option::Some(
+            prefix(in t, inout at, in "FrameTooLarge {")?
+                && exact(in t, inout at, in "CompressedFrame")?
+                && exact(in t, inout at, in "BadCompressionFlag(7)")?
+                && exact(in t, inout at, in EOF)?
+                && exact(in t, inout at, in EOF)?
+                && word(in t, inout at)? == 0
+                && pair(in t, inout at)?
+        );
+    }
+    if name == MALFORMED {
+        return malformed(in t, inout at);
+    }
+    if name == CORRUPT {
+        let cases = word(in t, inout at)?;
+        let rejected = word(in t, inout at)?;
+        return Option::Some(
+            rejected <= cases && rejected > cases / FUZZ_DIVISOR && word(in t, inout at)? == 0
+        );
+    }
+    if name == PROTOBUF {
+        return Option::Some(
+            word(in t, inout at)? == 1 && word(in t, inout at)? == 1 && word(in t, inout at)? == 1
+        );
+    }
+    if name == SCOPES {
+        for value in [2u64, 1u64, 0u64, 1u64, 0u64] {
+            if word(in t, inout at)? != value {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    Option::None
+}
+
+pub fn otap(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == SPANS {
+        return spans(in t, inout at);
+    }
+    if name == EMPTY {
+        return Option::Some(
+            word(in t, inout at)? == 1
+                && word(in t, inout at)? == 0
+                && word(in t, inout at)? == 1
+                && word(in t, inout at)? == 1
+                && span(in t, inout at)?
+        );
+    }
+    if name == LIMIT {
+        return Option::Some(
+            exact(in t, inout at, in "StreamTooLarge")? && word(in t, inout at)? == 0
+        );
+    }
+    if name == RANGE {
+        return Option::Some(
+            exact(in t, inout at, in "ValueOutOfRange { column: \"vesper.item_count\" }")?
+                && exact(in t, inout at, in "ValueOutOfRange { column: \"start_time_unix_nano\" }")?
+                && exact(in t, inout at, in "RowLimit")?
+        );
+    }
+    if name == HIDDEN {
+        return hidden(in t, inout at);
+    }
+    if name == REDACT {
+        return Option::Some(
+            pair(in t, inout at)?
+                && exact(in t, inout at, in EMAIL)?
+                && exact(in t, inout at, in AUTH)?
+        );
+    }
+    if name == FINGERPRINTS {
+        return fingerprints(in t, inout at);
+    }
+    if name == KEYS {
+        for reason in ["EmptyKey", "ReservedKey", "DuplicateKey", "KeyTooLong"] {
+            if !exact(in t, inout at, in reason)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(
+            same(in t, inout at)? && exact(in t, inout at, in "TooManyAttributes")?
+        );
+    }
+    if name == BOUNDS {
+        return histogram(in t, inout at);
+    }
+    if name == ATTRIBUTES {
+        return Option::Some(
+            exact(in t, inout at, in "AttributeRowLimit")? && same(in t, inout at)?
+        );
+    }
+    if name == EXPANSION {
+        return Option::Some(
+            exact(in t, inout at, in "DecodedTooLarge")? && word(in t, inout at)? == 1000
+        );
+    }
+    frames(in name, in t, inout at)
+}

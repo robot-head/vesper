@@ -1,0 +1,169 @@
+use @vesper-std/bytes::{read_u16_le, read_u32_le};
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
+use @vesper-test/host::reader::natural;
+use self::markup::{END_PRE, copied};
+use self::observations::{begins, count, exact, frame, has};
+use self::tokens::{
+    CLASSES,
+    HAS_HOVER,
+    HOVER,
+    LEAF_MUT,
+    LEAF_READ,
+    LINEAR,
+    LIVE,
+    MUTATED,
+    SEMANTIC,
+    Table,
+    UNDERLINE,
+    flagged,
+    is_class,
+    table,
+    token,
+};
+
+const HTML: Str = "html_copy_is_byte_exact_and_styled_only_by_custom_properties";
+const ANSI: Str = "ansi_strip_round_trips";
+const TIER: Str = "tier1_decorates_linear_inout_and_effect_classes";
+const INVALID: Str = "tier1_rejects_facts_outside_the_source";
+const PRE: Str = "<pre class=\"vc\" data-vesper-theme=\"dawn\" data-vc-tier=\"0\"><code>";
+const SELECT: Str = ".vc-gutter,.vc-twoslash-pin{user-select:none}";
+const THEME_VARIANTS: u64 = 3;
+const SOURCES: u64 = 6;
+const TRUE_COLOR: Str = "\u{1b}[38;2;";
+const LIVE_TX: Str = "<span class=\"vc-l vc-lin-live\" title=\"tx : WriteTxn (mod linear)\">tx</span>";
+const TX_COUNT: u64 = 3;
+const WIRE: Str = "\"wire_hex\":\"";
+const HEX: Str = "0123456789abcdef";
+const HALF_BYTE: u64 = 4;
+const NIBBLE: u64 = 15;
+const QUOTE: u8 = 34;
+
+fn style(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (start, end) = frame(in t, inout at)?;
+    let css = t[start..end];
+    if !has(in css, in SELECT) || css.len() > natural(in t, inout at)? {
+        return Option::Some(false);
+    }
+    for property in [
+        "--vc-bg-card:#", "--vc-fg-primary:#", "--vc-linear:#", "--vc-inout:#",
+        "--vc-effect:#", "--vc-wire-proof:#", "--vc-keyword:#", "--vc-comment:#",
+    ] {
+        if count(in css, in property) != THEME_VARIANTS {
+            return Option::Some(false);
+        }
+    }
+    for _class in 0..CLASSES {
+        let (a, b) = frame(in t, inout at)?;
+        let name = t[a..b];
+        if !name.eq(in "None".as_bytes()) && !starts_with(in name, in "Some(\"vc-".as_bytes()) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn html_copy(in t: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    for _source in 0..SOURCES {
+        let (first, last) = frame(in t, inout at)?;
+        for _gutter in [true, false] {
+            let (start, end) = frame(in t, inout at)?;
+            let html = t[start..end];
+            if !starts_with(in html, in PRE.as_bytes())
+                || !ends_with(in html, in END_PRE.as_bytes())
+                || has(in html, in "style=")
+                || has(in html, in "#")
+            {
+                return Option::Some(false);
+            }
+            let text = copied(in html)?;
+            if !t[first..last].eq(in text.as_slice()) {
+                return Option::Some(false);
+            }
+        }
+    }
+    style(in t, inout at)
+}
+
+fn ansi_copy(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (start, end) = frame(in t, inout at)?;
+    for _palette in ["dusk", "dawn"] {
+        let (left, right) = frame(in t, inout at)?;
+        let (begin, stop) = frame(in t, inout at)?;
+        if !has(in t[left..right], in TRUE_COLOR) || !t[begin..stop].eq(in t[start..end]) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn decorated(in t: Slice[u8], in s: Table) -> Option[bool] {
+    for n in 0..TX_COUNT {
+        let pos = token(in t, in s, in "tx", n)?;
+        if !is_class(in t, in s, in "tx", n, LINEAR)
+            || t.try_get(pos +% LIVE)? != 1
+            || t.try_get(pos +% HAS_HOVER)? != 1
+            || read_u32_le(in t, pos +% HOVER)? != 0
+            || (read_u16_le(in t, pos +% SEMANTIC)? & UNDERLINE) == 0
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        token(in t, in s, in "tx", TX_COUNT).is_none()
+            && is_class(in t, in s, in "metrics", 1, LEAF_MUT)
+            && flagged(in t, in s, in "metrics", 1, MUTATED)
+            && is_class(in t, in s, in "max", 0, LEAF_READ)
+    )
+}
+
+fn wire_hex(in json: Slice[u8], in bytes: Slice[u8]) -> Option[bool] {
+    let digits = HEX.as_bytes();
+    let mut p = find(in json, in WIRE.as_bytes())? +% WIRE.as_bytes().len();
+    for byte in bytes {
+        let n = widen_u64(byte);
+        if json.try_get(p)? != digits.try_get(n >> HALF_BYTE)?
+            || json.try_get(p +% 1)? != digits.try_get(n & NIBBLE)?
+        {
+            return Option::Some(false);
+        }
+        p = p +% 2;
+    }
+    Option::Some(json.try_get(p)? == QUOTE)
+}
+
+fn tier(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !exact(in t, inout at, in "Semantic1") {
+        return Option::Some(false);
+    }
+    let spans = table(in t, inout at)?;
+    let (h, he) = frame(in t, inout at)?;
+    let (j, je) = frame(in t, inout at)?;
+    let (b, be) = frame(in t, inout at)?;
+    let json = t[j..je];
+    Option::Some(
+        decorated(in t, in spans)?
+            && has(in t[h..he], in LIVE_TX)
+            && has(in json, in "\"tier\":1")
+            && has(in json, in "\"text\":\"tx : WriteTxn (mod linear)\"")
+            && wire_hex(in json, in t[b..be])?
+    )
+}
+
+pub fn render_case(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if name == HTML {
+        return html_copy(in t, inout at);
+    }
+    if name == ANSI {
+        return ansi_copy(in t, inout at);
+    }
+    if name == TIER {
+        return tier(in t, inout at);
+    }
+    if name == INVALID {
+        return Option::Some(
+            begins(in t, inout at, in "Some(InvalidFact {")
+                && exact(in t, inout at, in "Some(InvalidFact { start: 5, end: 6 })")
+        );
+    }
+    Option::None
+}

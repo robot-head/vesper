@@ -1,0 +1,69 @@
+// Count live port allocations after one warm-up and each subsequent
+// request. Each frame describes the two rejected updates, whether the
+// join was empty, whether the invalid query compiled and the live count.
+use @vesper-std/bytes::read_u64_le;
+use @vesper-std/fmt::append_radix;
+use @vesper-test/observations::{observe, report};
+use self::ops::{DECIMAL, QUARRY, number, tagged};
+
+pub const MEMORY: Str = "memory";
+const PEOPLE: u64 = 20;
+const ORDERS: u64 = 30;
+const WARMUP: u64 = 1;
+const CYCLES: u64 = 200;
+const COUNT_BYTES: u64 = 8;
+const EXPECTED: Str = "false false false false ";
+
+fn request() -> String {
+    let mut text = String::new();
+    append_radix(inout text, WARMUP +% CYCLES, DECIMAL, 1);
+    text.push_str(
+        in "\nCREATE TABLE p (id I64 NOT NULL, name TEXT); CREATE TABLE o (id I64, owner I64)\n"
+    );
+    text.push_str(in "CREATE TABLE p (x I64)\n");
+    for id in 0..PEOPLE {
+        tagged(inout text, in "p", id);
+        text.push_str(in " n");
+        append_radix(inout text, id, DECIMAL, 1);
+        text.push_str(in "\n");
+    }
+    for id in 0..ORDERS {
+        tagged(inout text, in "o", id);
+        number(inout text, id % PEOPLE);
+        text.push_str(in "\n");
+    }
+    text.push_str(
+        in "\nSELECT p.name, o.id FROM p LEFT JOIN o ON o.owner = p.id WHERE p.id < 5 AND o.id > 2\n"
+    );
+    text.push_str(in "SELECT nope FROM p\n");
+    text
+}
+
+fn stable(in bytes: Slice[u8]) -> bool {
+    let status = EXPECTED.as_bytes();
+    let width = status.len() +% COUNT_BYTES;
+    if bytes.len() != width *% (WARMUP +% CYCLES) {
+        return false;
+    }
+    let warm = read_u64_le(in bytes, status.len());
+    if let Option::None = warm {
+        return false;
+    }
+    for i in 0..(WARMUP +% CYCLES) {
+        let start = i *% width;
+        let at = start +% status.len();
+        if !status.eq(in bytes[start..at]) || read_u64_le(in bytes, at) != warm {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn memory() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let workload = request();
+    let ok = match observe(in QUARRY, in MEMORY, in workload.as_bytes()) {
+        Option::Some(data) => stable(in data.as_slice()),
+        Option::None => false,
+    };
+    report(in MEMORY, ok)
+}

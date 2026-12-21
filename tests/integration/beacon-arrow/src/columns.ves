@@ -1,0 +1,394 @@
+use @vesper-std/bytes::read_u64_be;
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+use self::observations::{
+    CUMULATIVE,
+    ENCODINGS,
+    FINGERPRINT,
+    METRIC_PAYLOAD,
+    TRACE_BYTES,
+    contains,
+    pair,
+    prefix,
+};
+
+const TRACES: Str = "columns-traces";
+const IDS: Str = "columns-ids";
+const UPSTREAM: Str = "columns-upstream";
+const GROWTH: Str = "columns-growth";
+const METRICS: Str = "columns-metrics";
+const LOGS: Str = "columns-logs";
+const SPLIT: Str = "columns-split";
+const HIDDEN: Str = "columns-hidden";
+const GRAMMAR: Str = "columns-grammar";
+const MALFORMED: Str = "columns-malformed";
+const BUDGET: Str = "columns-budget";
+const RESET: Str = "columns-reset";
+const NULLS: Str = "columns-nulls";
+
+const LIMB: u64 = 8;
+const PAYLOADS: Str = "[Spans, ResourceAttrs, ScopeAttrs, SpanAttrs, SpanEvents, SpanEventAttrs, SpanLinks, SpanLinkAttrs]";
+const API: Str = "[(\"service.name\", Str(\"api\")), (\"deployment.environment\", Str(\"prod\")), (\"host.cores\", Int(8))]";
+const WORKER: Str = "[(\"service.name\", Str(\"worker\"))]";
+const HTTP: Str = "[(\"library.kind\", Str(\"server\"))]";
+const API_SCHEMA: Str = "https://opentelemetry.io/schemas/1.26.0";
+const SCOPE_SCHEMA: Str = "https://opentelemetry.io/schemas/1.25.0";
+const USERS: Str = "[(\"http.route\", Str(\"/users\"))]";
+const QUEUE: Str = "[(\"queue\", Str(\"fast\"))]";
+const REASON: Str = "[(\"link.reason\", Str(\"retry\"))]";
+const NONE: Str = "None";
+const ACCEPTED: Str = "accepted";
+const PROD: Str = "[(\"env\", Str(\"prod\")), (\"zone\", Int(1))]";
+const TEST: Str = "[(\"env\", Str(\"test\")), (\"zone\", Int(1))]";
+const RECORD_ONLY: Str = "[(RecordBatch, false, 0)]";
+const DELTA: Str = "[(DictionaryBatch, true, 1), (RecordBatch, false, 0)]";
+const COUNT: u64 = 8;
+const VERSIONS: u64 = 4;
+const IDLE: Str = "(\"vesper.idle\", None, None, Some(0.0))";
+const SPANS: u64 = 2000;
+const WIDTH: u64 = 40;
+const STRIDE: u64 = 100;
+const MARKER: Str = "[REDACTED]";
+const PRIVATE_FIELDS: u64 = 5;
+const INVALID_STATES: u64 = 9;
+
+pub fn trace_id(in t: Slice[u8], inout at: u64, high: u64, low: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    Option::Some(
+        b -% a == TRACE_BYTES
+            && read_u64_be(in t[a..b], 0)? == high
+            && read_u64_be(in t[a..b], LIMB)? == low
+    )
+}
+
+fn resources(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in PAYLOADS)?
+            && word(in t, inout at)? == 2
+            && word(in t, inout at)? == 3
+            && exact(in t, inout at, in API)?
+            && exact(in t, inout at, in API_SCHEMA)?
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in WORKER)?
+            && exact(in t, inout at, in NONE)?
+            && exact(in t, inout at, in "vesper.http")?
+            && exact(in t, inout at, in "0.1.0")?
+            && exact(in t, inout at, in HTTP)?
+            && word(in t, inout at)? == 2
+            && exact(in t, inout at, in SCOPE_SCHEMA)?
+            && exact(in t, inout at, in "vesper.db")?
+            && exact(in t, inout at, in NONE)?
+            && pair(in t, inout at)?
+    )
+}
+
+fn events(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !exact(in t, inout at, in "vendor=abc,other@tenant=x:1")?
+        || word(in t, inout at)? != 3
+        || word(in t, inout at)? != 4
+        || word(in t, inout at)? != 5
+        || !exact(in t, inout at, in USERS)?
+        || word(in t, inout at)? != 2
+    {
+        return Option::Some(false);
+    }
+    Option::Some(
+        exact(in t, inout at, in ACCEPTED)?
+            && word(in t, inout at)? == 1005
+            && word(in t, inout at)? == 6
+            && exact(in t, inout at, in QUEUE)?
+            && exact(in t, inout at, in "parsed")?
+            && word(in t, inout at)? == 1007
+            && word(in t, inout at)? == 0
+            && exact(in t, inout at, in "[]")?
+            && word(in t, inout at)? == 1
+            && trace_id(in t, inout at, 0xbbbb000000000000, 2)?
+            && word(in t, inout at)? == 77
+            && word(in t, inout at)? == 0x301
+            && word(in t, inout at)? == 7
+            && exact(in t, inout at, in "k=v")?
+            && exact(in t, inout at, in REASON)?
+    )
+}
+
+fn columns_trace(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !resources(in t, inout at)? {
+        return Option::Some(false);
+    }
+    // Five placements as (resource, scope, kind) triples.
+    for value in [
+        5u64, 0u64, 0u64, 2u64, 0u64, 0u64, 3u64, 0u64, 1u64, 1u64, 1u64, 2u64, 5u64, 1u64, 2u64,
+        4u64,
+    ] {
+        if word(in t, inout at)? != value {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        events(in t, inout at)?
+            && word(in t, inout at)? == 1
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in ACCEPTED)?
+            && word(in t, inout at)? == 78
+            && word(in t, inout at)? == 0
+            && exact(in t, inout at, in USERS)?
+            && exact(in t, inout at, in USERS)?
+            && word(in t, inout at)? == 0
+            && word(in t, inout at)? == 0
+    )
+}
+
+fn ids(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    // Span, resource, scope, attribute parent, event parent, event, link parent.
+    for values in [
+        "[Some(0), Some(1), Some(1), Some(1), Some(1)]",
+        "[Some(0), Some(0), Some(0), Some(1), Some(0)]",
+        "[Some(0), Some(0), Some(1), Some(1), Some(0)]",
+        "[Some(0), Some(2), Some(1)]",
+        "[Some(0), Some(0), Some(1)]",
+        "[Some(0), Some(1), Some(1)]",
+        "[Some(0), Some(1)]",
+    ] {
+        if !exact(in t, inout at, in values)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout at)? == 0 && exact(in t, inout at, in "plain")?)
+}
+
+fn upstream(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        exact(in t, inout at, in "a")?
+            && exact(in t, inout at, in "Some(2)")?
+            && word(in t, inout at)? == 5
+            && exact(in t, inout at, in PROD)?
+            && exact(in t, inout at, in "b")?
+            && exact(in t, inout at, in NONE)?
+            && word(in t, inout at)? == 5
+            && exact(in t, inout at, in TEST)?
+            && exact(in t, inout at, in "c")?
+            && exact(in t, inout at, in "Some(3)")?
+            && word(in t, inout at)? == 9
+            && exact(in t, inout at, in PROD)?
+            && prefix(in t, inout at, in "DanglingParent(")?
+    )
+}
+
+fn growth(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != COUNT {
+        return Option::Some(false);
+    }
+    for _payload in 0..COUNT {
+        if !exact(in t, inout at, in RECORD_ONLY)? {
+            return Option::Some(false);
+        }
+    }
+    if !exact(in t, inout at, in DELTA)?
+        || !exact(in t, inout at, in DELTA)?
+        || !exact(in t, inout at, in "0.2.0")?
+        || !exact(in t, inout at, in "Str(\"worker-2\")")?
+    {
+        return Option::Some(false);
+    }
+    for _version in 0..VERSIONS {
+        if !pair(in t, inout at)? {
+            return Option::Some(false);
+        }
+    }
+    let (a, b) = block(in t, inout at)?;
+    let (x, y) = block(in t, inout at)?;
+    let (p, q) = block(in t, inout at)?;
+    let (s, e) = block(in t, inout at)?;
+    Option::Some(t[a..b].eq(in t[x..y]) && t[a..b].eq(in t[p..q]) && !t[p..q].eq(in t[s..e]))
+}
+
+fn metrics(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != METRIC_PAYLOAD
+        || word(in t, inout at)? != 2
+        || !exact(in t, inout at, in "[(\"service.name\", Str(\"api\"))]")?
+        || !exact(in t, inout at, in "vesper.metrics")?
+        || word(in t, inout at)? != 3
+    {
+        return Option::Some(false);
+    }
+    Option::Some(
+        word(in t, inout at)? == to_bits_f64(124459.0)
+            && word(in t, inout at)? == to_bits_f64(3.0)
+            && word(in t, inout at)? == to_bits_f64(123456.0)
+            && exact(in t, inout at, in "[(\"http.route\", Str(\"/a\"))]")?
+            && word(in t, inout at)? == to_bits_f64(7.0)
+            && word(in t, inout at)? == to_bits_f64(7.0)
+            && word(in t, inout at)? == to_bits_f64(7.0)
+            && exact(in t, inout at, in "[(\"http.route\", Str(\"/b\"))]")?
+            && exact(in t, inout at, in "http.server.duration")?
+            && exact(in t, inout at, in IDLE)?
+            && word(in t, inout at)? == 0
+            && word(in t, inout at)? == CUMULATIVE
+            && word(in t, inout at)? == 3
+    )
+}
+
+fn logs(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if contains(in t, inout at, in "bob@example.com")?
+        || !exact(in t, inout at, in "[(\"service.name\", Str(\"auth\"))]")?
+        || word(in t, inout at)? != 4
+        || word(in t, inout at)? != 100
+        || word(in t, inout at)? != 101
+        || !trace_id(in t, inout at, 0, 0x1234)?
+        || word(in t, inout at)? != 0x56
+        || word(in t, inout at)? != 17
+    {
+        return Option::Some(false);
+    }
+    Option::Some(
+        exact(in t, inout at, in "ERROR")?
+            && exact(in t, inout at, in "Some(Str(\"login failed\"))")?
+            && exact(in t, inout at, in "[(\"attempt\", Int(3))]")?
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in "vesper.login_failed")?
+            && word(in t, inout at)? == 2
+            && exact(in t, inout at, in "Some(Double(2.5))")?
+            && exact(in t, inout at, in "Some(Str(\"[REDACTED]\"))")?
+            && exact(in t, inout at, in "[(\"user.email\", Str(\"[REDACTED]\"))]")?
+            && exact(in t, inout at, in "(None, None, None)")?
+    )
+}
+
+fn split(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !exact(in t, inout at, in "AttributeRowLimit")? {
+        return Option::Some(false);
+    }
+    let batches = word(in t, inout at)?;
+    if batches < 2 || word(in t, inout at)? != SPANS {
+        return Option::Some(false);
+    }
+    for i in 0..SPANS {
+        if word(in t, inout at)? != i
+            || word(in t, inout at)? != WIDTH
+            || word(in t, inout at)? != i *% STRIDE +% WIDTH -% 1
+        {
+            return Option::Some(false);
+        }
+    }
+    for i in 0..batches {
+        if word(in t, inout at)? != i {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout at)? == 3)
+}
+
+fn hidden(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    let (x, y) = block(in t, inout at)?;
+    for redact in [true, false] {
+        let (p, q) = block(in t, inout at)?;
+        if find(in t[p..q], in t[a..b]) != Option::None
+            || find(in t[p..q], in t[x..y]) != Option::None
+            || word(in t, inout at)? != PRIVATE_FIELDS
+        {
+            return Option::Some(false);
+        }
+        for _field in 0..PRIVATE_FIELDS {
+            if redact {
+                if !exact(in t, inout at, in MARKER)? {
+                    return Option::Some(false);
+                }
+            } else if !prefix(in t, inout at, in FINGERPRINT)? {
+                return Option::Some(false);
+            }
+        }
+        let (m, n) = block(in t, inout at)?;
+        let (s, e) = block(in t, inout at)?;
+        if find(in t[m..n], in t[a..b]) != Option::None
+            || find(in t[s..e], in t[a..b]) != Option::None
+            || find(in t[s..e], in t[x..y]) != Option::None
+        {
+            return Option::Some(false);
+        }
+    }
+    pair(in t, inout at)
+}
+
+fn grammar(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if !exact(in t, inout at, in "a=1,b@c=2")? || !exact(in t, inout at, in "")? {
+        return Option::Some(false);
+    }
+    for _bad in 0..INVALID_STATES {
+        if word(in t, inout at)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        pair(in t, inout at)?
+            && exact(in t, inout at, in "DuplicateKey")?
+            && exact(in t, inout at, in "TooManyMembers")?
+            && exact(in t, inout at, in "TooLong")?
+    )
+}
+
+pub fn columns(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == TRACES || name == METRICS {
+        for _encoding in 0..ENCODINGS {
+            let ok = if name == TRACES {
+                columns_trace(in t, inout at)?
+            } else {
+                metrics(in t, inout at)?
+            };
+            if !ok {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == IDS {
+        return ids(in t, inout at);
+    }
+    if name == UPSTREAM {
+        return upstream(in t, inout at);
+    }
+    if name == GROWTH {
+        return growth(in t, inout at);
+    }
+    if name == LOGS {
+        return logs(in t, inout at);
+    }
+    if name == SPLIT {
+        return split(in t, inout at);
+    }
+    if name == HIDDEN {
+        return hidden(in t, inout at);
+    }
+    if name == GRAMMAR {
+        return grammar(in t, inout at);
+    }
+    if name == MALFORMED {
+        return Option::Some(
+            exact(in t, inout at, in "DanglingParent(\"span_event_attrs.parent_id\")")?
+                && exact(in t, inout at, in "MissingMainRecord")?
+                && exact(in t, inout at, in "MixedSignals")?
+                && exact(in t, inout at, in "DuplicatePayloadType(Logs)")?
+                && word(in t, inout at)? == 0
+                && exact(in t, inout at, in "IdOverflow(\"id\")")?
+                && exact(in t, inout at, in "BadIdEncoding(\"id\")")?
+        );
+    }
+    if name == BUDGET {
+        return Option::Some(
+            word(in t, inout at)? == 2
+                && exact(in t, inout at, in "DecodedTooLarge")?
+                && word(in t, inout at)? == 16
+        );
+    }
+    if name == RESET {
+        let failed = word(in t, inout at)?;
+        let before = word(in t, inout at)?;
+        return Option::Some(
+            failed == 1 && word(in t, inout at)? == before +% 1 && word(in t, inout at)? == 1
+        );
+    }
+    if name == NULLS {
+        return Option::Some(word(in t, inout at)? == to_bits_f64(0.0) && pair(in t, inout at)?);
+    }
+    Option::None
+}

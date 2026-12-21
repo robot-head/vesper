@@ -1,0 +1,228 @@
+// Generate canonical inputs and the byte-level decoder corpus. Whether to
+// spend the next edit words is decided here, independently of the encoder.
+use @vesper-std/bytes::{push_u32_le, push_u64_le};
+use self::corpus::{DOMAINS, below, edits, field, name};
+
+const SOURCE: u64 = 0;
+const ARTIFACT: u64 = 2;
+const SOURCE_TAG: u64 = 1;
+const ARTIFACT_TAG: u8 = 3;
+const LIMIT: u64 = 4096;
+const LONG: u64 = 70;
+const CHOICES: u64 = 30;
+const BOUNDARY: u64 = 1;
+const WITH_CONTROL: u64 = 2;
+const REGULAR: u64 = 10;
+const ALPHABET: u64 = 8;
+const COIN: u64 = 2;
+const MAP_BOUND: u64 = 4;
+const ALLOW_EMPTY: u64 = 8;
+const SCHEMAS: u64 = 3;
+const DOMAIN_TAGS: u64 = 5;
+const ID_TAGS: u64 = 2;
+const C0_END: u8 = 32;
+const DEL: u8 = 127;
+const C1_PREFIX: u8 = 0xc2;
+const NEXT_LINE: u8 = 0x85;
+const HEADER: Str = "VLDI";
+const VERSION: u32 = 1;
+const OVERSIZE: u32 = 5000;
+const OPTION_MAP: u64 = 20;
+const ENTRIES: u32 = 2;
+const STRING_CASES: u64 = 2;
+const INVALID_UTF8_LENGTH: u32 = 2;
+
+fn letter(inout bytes: ChunkSeq[u8], choice: u64) {
+    match choice {
+        0 => bytes.push(97),
+        1 => bytes.push(98),
+        2 => bytes.push(122),
+        3 => bytes.push(45),
+        4 => bytes.push(46),
+        5 => bytes.push(48),
+        6 => bytes.extend(in "é".as_bytes()),
+        _ => bytes.extend(in "λ".as_bytes()),
+    }
+}
+
+fn label(inout state: u64) -> ChunkSeq[u8] {
+    let kind = below(inout state, CHOICES);
+    let mut bytes = ChunkSeq::new[u8]();
+    if kind == 0 {
+        return bytes;
+    }
+    if kind == BOUNDARY {
+        bytes.resize(LIMIT +% below(inout state, COIN), 121);
+        return bytes;
+    }
+    if kind == WITH_CONTROL {
+        for _ in 0..LONG {
+            bytes.extend(in "é".as_bytes());
+        }
+        bytes.push(C1_PREFIX);
+        bytes.push(NEXT_LINE);
+        return bytes;
+    }
+    if kind < REGULAR {
+        return name(inout state, true);
+    }
+    let count = 1 +% below(inout state, ALPHABET);
+    for _ in 0..count {
+        letter(inout bytes, below(inout state, ALPHABET));
+    }
+    bytes
+}
+
+fn valid(in data: Slice[u8], required: bool) -> bool {
+    if (required && data.is_empty()) || data.len() > LIMIT {
+        return false;
+    }
+    let mut c1 = false;
+    for b in data {
+        if b < C0_END || b == DEL || (c1 && b == NEXT_LINE) {
+            return false;
+        }
+        c1 = b == C1_PREFIX;
+    }
+    true
+}
+
+fn put(inout state: u64, inout packet: ChunkSeq[u8], required: bool) -> bool {
+    let item = label(inout state);
+    field(inout packet, in item.as_slice());
+    valid(in item.as_slice(), required)
+}
+
+copy struct Entry {
+    begin: u64,
+    end: u64,
+    accepted: bool,
+}
+
+fn options_valid(in data: Slice[u8], in entries: Slice[Entry]) -> bool {
+    // The public builder uses map replacement. Only the last value for
+    // a given key participates in validation.
+    for entry in entries {
+        if !entry.accepted {
+            let mut replaced = false;
+            for other in entries {
+                if other.begin > entry.begin
+                    && data[entry.begin..entry.end].eq(in data[other.begin..other.end])
+                {
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn options(inout state: u64, inout packet: ChunkSeq[u8]) -> bool {
+    let count = below(inout state, MAP_BOUND);
+    push_u64_le(inout packet, count);
+    let mut entries = ChunkSeq::new[Entry]();
+    for _ in 0..count {
+        let begin = packet.len();
+        let key = put(inout state, inout packet, true);
+        let end = packet.len();
+        let value = put(inout state, inout packet, false);
+        entries.push(Entry { begin, end, accepted: key && value });
+    }
+    options_valid(in packet.as_slice(), in entries.as_slice())
+}
+
+fn inputs(inout state: u64, inout packet: ChunkSeq[u8]) -> bool {
+    let base = below(inout state, MAP_BOUND);
+    let count = if below(inout state, ALLOW_EMPTY) == 0 {
+        base
+    } else {
+        base +% 1
+    };
+    push_u64_le(inout packet, count);
+    let mut accepted = count > 0;
+    for _ in 0..count {
+        if !put(inout state, inout packet, true) {
+            accepted = false;
+        }
+        push_u64_le(inout packet, below(inout state, DOMAINS));
+    }
+    accepted
+}
+
+pub fn derivation(inout state: u64, inout packet: ChunkSeq[u8]) {
+    let domain = below(inout state, DOMAINS);
+    push_u64_le(inout packet, domain);
+    let builder = put(inout state, inout packet, true);
+    let version = put(inout state, inout packet, true);
+    let mut target = true;
+    if below(inout state, COIN) == 0 {
+        push_u64_le(inout packet, 1);
+        target = put(inout state, inout packet, true);
+    } else {
+        push_u64_le(inout packet, 0);
+    }
+    let opts = options(inout state, inout packet);
+    let args = inputs(inout state, inout packet);
+    if domain == SOURCE || !builder || !version || !target || !opts || !args {
+        push_u64_le(inout packet, 0);
+        return;
+    }
+    push_u64_le(inout packet, 1);
+    push_u64_le(inout packet, SOURCE_TAG);
+    edits(inout state, inout packet);
+    push_u64_le(inout packet, below(inout state, SCHEMAS));
+    push_u64_le(inout packet, below(inout state, DOMAIN_TAGS));
+    push_u64_le(inout packet, below(inout state, ID_TAGS));
+    push_u64_le(inout packet, below(inout state, DOMAIN_TAGS));
+}
+
+fn text(inout bytes: ChunkSeq[u8], in item: Str) {
+    push_u32_le(inout bytes, wrapping_u32(item.len()));
+    bytes.extend(in item.as_bytes());
+}
+
+fn pair(inout packet: ChunkSeq[u8], in a: Str, in b: Str) {
+    field(inout packet, in a.as_bytes());
+    field(inout packet, in b.as_bytes());
+    field(inout packet, in "x".as_bytes());
+    push_u64_le(inout packet, SOURCE);
+    field(inout packet, in "s".as_bytes());
+    push_u64_le(inout packet, ARTIFACT);
+    field(inout packet, in "c".as_bytes());
+    field(inout packet, in "1".as_bytes());
+    push_u64_le(inout packet, OPTION_MAP);
+    let mut bytes = ChunkSeq::new[u8]();
+    push_u32_le(inout bytes, ENTRIES);
+    text(inout bytes, in a);
+    text(inout bytes, in "v");
+    text(inout bytes, in b);
+    text(inout bytes, in "v");
+    field(inout packet, in bytes.as_slice());
+}
+
+pub fn maps(inout packet: ChunkSeq[u8]) {
+    pair(inout packet, in "b", in "a");
+    pair(inout packet, in "a", in "a");
+    pair(inout packet, in "a", in "b");
+}
+
+pub fn strings(inout packet: ChunkSeq[u8]) {
+    for i in 0..STRING_CASES {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in HEADER.as_bytes());
+        push_u32_le(inout bytes, VERSION);
+        bytes.push(ARTIFACT_TAG);
+        if i == 0 {
+            push_u32_le(inout bytes, INVALID_UTF8_LENGTH);
+            bytes.push(0xff);
+            bytes.push(0xfe);
+        } else {
+            text(inout bytes, in "ok");
+        }
+        push_u32_le(inout bytes, OVERSIZE);
+        field(inout packet, in bytes.as_slice());
+    }
+}

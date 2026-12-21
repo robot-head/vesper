@@ -1,0 +1,137 @@
+use @vesper-std/fs::IoError;
+use @vesper-std/intern::interner_new;
+use @vesper-test/gate-commands::{Args, join, push};
+use self::build::{OBJECT, Run, clear, failed, inspect, load, rejected};
+use self::facts::line;
+use self::link::{MATH, add, command, link_run, object_name, replace};
+use self::relocations::{REMAINDERS, check_targets, remainders, worker};
+use self::targets::DEFAULT;
+
+const SCALARS: Str = "scalars.probe";
+const CALLER: Str = "scalars.c";
+const ENTRIES: u64 = 99;
+const DECLINED: u64 = 13;
+const BACKEND: Str = "unsupported x86-64 ELF entry";
+const EXTERNAL: Str = "fmod";
+const COMPOUND: Str = "compound_values";
+const OVERFLOW: Str = "overflowing_compound";
+const STALE: Str = "stale.probe";
+const STALE_ENTRY: Str = "decline_region_stale";
+const REWIND: Str = "E0796: region box 'b' is used after a rewind discarded its allocation";
+const WORKER: Str = "worker.probe";
+const SCHEDULE: Str = "scoped_worker_schedule";
+const ATOMIC: Str = "atomic.probe";
+const FETCH: Str = "atomic_result";
+const MAIN: Str = "fn main()";
+const PATTERN: Str = "tests/fixtures/ergonomics/or_patterns.ves";
+const PATTERN_ENTRY: Str = "pattern_result";
+const PATTERN_DECL: Str = "pub fn pattern_result()";
+const PAGES: Str = "tests/fixtures/verified_codegen/syntax_pages.ves";
+const PAGES_ENTRY: Str = "syntax_pages_result";
+const PAGES_DECL: Str = "pub fn syntax_pages_result()";
+const REGION: Str = "tests/fixtures/verified_codegen/region_fail.ves";
+const REGION_ENTRY: Str = "region_fail_result";
+const REGION_DECL: Str = "pub fn region_fail_result()";
+const GENERICS: Str = "tests/fixtures/verified_codegen/generics.ves";
+const GENERIC_ENTRY: Str = "generic_result";
+const GENERIC_DECL: Str = "pub fn generic_result()";
+
+fn listed(in r: Run, inout cmd: Args, accepted: bool) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let cases = if accepted {
+        include_str("data/scalars.list")
+    } else {
+        include_str("data/rejections.list")
+    };
+    let expected = if accepted { ENTRIES } else { DECLINED };
+    let bytes = cases.as_bytes();
+    let prior = object_name(in REMAINDERS);
+    let mut seen = interner_new();
+    let mut pos: u64 = 0;
+    while pos < bytes.len() {
+        let stop = line(in bytes, pos);
+        let name = match String::from_utf8(in bytes[pos..stop]) {
+            Option::Some(word) => word,
+            Option::None => return false,
+        };
+        if name.is_empty() || seen.lookup(in name.as_str()).is_some() {
+            return false;
+        }
+        let _ = seen.intern(in name.as_str());
+        if accepted {
+            if !add(in r, inout cmd, in name.as_str()) {
+                return false;
+            }
+        } else if !rejected(in r, in name.as_str(), DEFAULT, in prior.as_str(), in BACKEND) {
+            return false;
+        }
+        pos = stop +% 1;
+    }
+    seen.len() == expected
+}
+
+fn declines(in r: Run, inout cmd: Args) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = object_name(in REMAINDERS);
+    let compound = object_name(in COMPOUND);
+    let facts = match inspect(in r, in path.as_str()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if !remainders(in facts.as_slice()) {
+        return failed(in REMAINDERS, in path.as_str());
+    }
+    if !rejected(in r, in EXTERNAL, DEFAULT, in path.as_str(), in BACKEND)
+        || !listed(in r, inout cmd, false)
+        || !rejected(in r, in OVERFLOW, DEFAULT, in compound.as_str(), in BACKEND)
+    {
+        return false;
+    }
+    let empty = join(in r.work.as_str(), in OBJECT);
+    clear(in empty.as_str());
+    load(in r, in STALE);
+    rejected(in r, in STALE_ENTRY, DEFAULT, in OBJECT, in REWIND)
+}
+
+fn fixtures(in r: Run, inout cmd: Args) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !replace(in r, in PATTERN, in MAIN, in PATTERN_DECL)
+        || !add(in r, inout cmd, in PATTERN_ENTRY)
+        || !replace(in r, in PAGES, in MAIN, in PAGES_DECL)
+        || !add(in r, inout cmd, in PAGES_ENTRY)
+        || !replace(in r, in REGION, in MAIN, in REGION_DECL)
+        || !add(in r, inout cmd, in REGION_ENTRY)
+        || !replace(in r, in GENERICS, in MAIN, in GENERIC_DECL)
+        || !add(in r, inout cmd, in GENERIC_ENTRY)
+    {
+        return false;
+    }
+    load(in r, in WORKER);
+    if !add(in r, inout cmd, in SCHEDULE) {
+        return false;
+    }
+    let output = object_name(in SCHEDULE);
+    let facts = match inspect(in r, in output.as_str()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    if !worker(in facts.as_slice()) {
+        return failed(in SCHEDULE, in output.as_str());
+    }
+    load(in r, in ATOMIC);
+    add(in r, inout cmd, in FETCH)
+}
+
+pub fn scalars(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    load(in r, in SCALARS);
+    let mut cmd = command(in r, in CALLER);
+    if !check_targets(in r)
+        || !listed(in r, inout cmd, true)
+        || !declines(in r, inout cmd)
+        || !fixtures(in r, inout cmd)
+    {
+        return false;
+    }
+    push(inout cmd, in MATH);
+    link_run(in r, inout cmd, 0)
+}

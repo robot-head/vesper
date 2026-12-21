@@ -9,8 +9,7 @@ use crate::driver::{Completion, CompletionDriver};
 pub use crate::driver::{Operation, Request};
 use std::{collections::VecDeque, fs::File, io};
 
-// The queues themselves: the Rust implementation (also the in-crate
-// differential reference and what the compiler's seed copy runs), or the
+// The queues themselves: the Rust implementation (the differential reference), or the
 // Vesper port (vesper/src/scheduler.ves) when build.rs sets cfg(vesper_port).
 #[cfg_attr(vesper_port, allow(dead_code))]
 mod reference;

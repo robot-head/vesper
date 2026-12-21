@@ -1,0 +1,185 @@
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::trace::{Reader, flag, frame, number, same, text};
+
+const PACKETS: u64 = 5;
+const PAYLOAD_SIZE: u64 = 40;
+const AES_LIMIT: u64 = 1 << 23;
+const POSITIONS: u64 = 6;
+const VARIATIONS: u64 = 2;
+const INTEGRITY_LIMIT: u64 = 2;
+const INITIAL_PACKET_SIZE: u64 = 76;
+
+fn payload(inout r: Reader, in data: Slice[u8], pn: u64) -> bool {
+    let area = frame(inout r, in data);
+    if !r.valid || area.hi -% area.lo != PAYLOAD_SIZE {
+        return false;
+    }
+    for byte in data[area.lo..area.hi] {
+        if widen_u64(byte) != pn {
+            return false;
+        }
+    }
+    true
+}
+
+fn rejected(inout r: Reader, in data: Slice[u8]) -> bool {
+    let area = frame(inout r, in data);
+    let status = data[area.lo..area.hi];
+    r.valid
+        && (status.eq(in "AuthenticationFailed".as_bytes())
+            || status.eq(in "InvalidHeaderForm".as_bytes())
+            || status.eq(in "KeyRetired".as_bytes()))
+}
+
+fn variant(inout r: Reader, in data: Slice[u8], in name: Str) -> bool {
+    let area = frame(inout r, in data);
+    r.valid && starts_with(in data[area.lo..area.hi], in name.as_bytes())
+}
+
+fn increased(inout r: Reader, in data: Slice[u8]) -> bool {
+    let before = number(inout r, in data);
+    number(inout r, in data) > before
+}
+
+pub fn protection(in name: Str, inout r: Reader, in data: Slice[u8], ciphers: u64) -> bool {
+    if name == "round_trip_every_cipher" {
+        for _ in 0..ciphers {
+            for pn in 0..PACKETS {
+                if !(number(inout r, in data) == pn && payload(inout r, in data, pn)) {
+                    return false;
+                }
+            }
+            if !(number(inout r, in data) == PACKETS && number(inout r, in data) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if name == "tampering_fails_without_changing_buffer_or_keys" {
+        for _ in 0..ciphers {
+            for _ in 0..POSITIONS *% VARIATIONS {
+                if !(rejected(inout r, in data) && same(inout r, in data)) {
+                    return false;
+                }
+            }
+            if !(number(inout r, in data) == 0
+                && number(inout r, in data) > 0
+                && text(inout r, in data, in "(7, 0, false)"))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if name == "wrong_reconstructed_packet_number_fails" {
+        return text(inout r, in data, in "PacketNumberMismatch")
+            && text(inout r, in data, in "AuthenticationFailed")
+            && text(inout r, in data, in "PacketNumberReconstruction")
+            && text(inout r, in data, in "PacketNumberOutOfRange(18446744073709551615)")
+            && same(inout r, in data);
+    }
+
+    if name == "nonce_reuse_and_regression_rejected" {
+        return text(inout r, in data, in "Some(PacketNumberReused(10))")
+            && text(
+                inout r,
+                in data,
+                in "Some(PacketNumberRegression { requested: 4, next_allowed: 11 })",
+            )
+            && text(inout r, in data, in "Some(PacketNumberOutOfRange(4611686018427387904))")
+            && text(inout r, in data, in "Some(PacketNumberReused(10))")
+            && text(inout r, in data, in "Some(PacketNumbersExhausted)")
+            && number(inout r, in data) == 2;
+    }
+
+    if name == "failed_seal_returns_ticket_and_leaves_buffer" {
+        return text(inout r, in data, in "PacketNumberMismatch")
+            && same(inout r, in data)
+            && text(inout r, in data, in "KeyPhaseMismatch")
+            && text(inout r, in data, in "InvalidHeaderForm")
+            && variant(inout r, in data, in "BufferTooShort {")
+            && variant(inout r, in data, in "SampleOutOfBounds {")
+            && text(inout r, in data, in "InvalidPacketNumberOffset")
+            && flag(inout r, in data, true)
+            && number(inout r, in data) == 1;
+    }
+
+    if name == "foreign_and_stale_tickets" {
+        return text(inout r, in data, in "StaleTicket");
+    }
+
+    if name == "dropped_ticket_is_counted" {
+        return increased(inout r, in data)
+            && number(inout r, in data) == 1
+            && text(inout r, in data, in "Some(PacketNumberReused(0))");
+    }
+
+    if name == "confidentiality_limit_forces_key_update" {
+        return text(inout r, in data, in "Some(ConfidentialityLimitReached)")
+            && flag(inout r, in data, true)
+            && number(inout r, in data) == AES_LIMIT;
+    }
+
+    if name == "integrity_limit_stops_opening" {
+        for _ in 0..INTEGRITY_LIMIT {
+            if !(text(inout r, in data, in "AuthenticationFailed")) {
+                return false;
+            }
+        }
+        return text(inout r, in data, in "IntegrityLimitReached") && same(inout r, in data);
+    }
+
+    if name == "key_update_round_trip_and_retirement" {
+        for _ in 0..ciphers {
+            if !(text(inout r, in data, in "Err(KeyUpdateNotPermitted)")
+                && flag(inout r, in data, true)
+                && number(inout r, in data) == 1
+                && text(inout r, in data, in "StaleTicket")
+                && text(inout r, in data, in "Err(KeyUpdateNotPermitted)")
+                && text(inout r, in data, in "(3, 1, true)")
+                && text(inout r, in data, in "(1, 1)")
+                && flag(inout r, in data, true)
+                && text(inout r, in data, in "(1, 0, false)")
+                && text(inout r, in data, in "(1, true)")
+                && text(inout r, in data, in "(1, 1)")
+                && text(inout r, in data, in "KeyRetired")
+                && same(inout r, in data)
+                && flag(inout r, in data, false)
+                && text(inout r, in data, in "(2, true)")
+                && flag(inout r, in data, false)
+                && text(inout r, in data, in "(2, true)")
+                && text(inout r, in data, in "(2, 2)"))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if name == "rejects_long_header_on_one_rtt_and_bad_offsets" {
+        return flag(inout r, in data, true)
+            && same(inout r, in data)
+            && text(inout r, in data, in "InvalidPacketNumberOffset")
+            && variant(inout r, in data, in "SampleOutOfBounds {")
+            && variant(inout r, in data, in "SampleOutOfBounds {")
+            && same(inout r, in data);
+    }
+
+    if name == "initial_open_tamper_and_garbage_never_panic" {
+        for _ in 0..INITIAL_PACKET_SIZE {
+            if !(flag(inout r, in data, true) && same(inout r, in data)) {
+                return false;
+            }
+        }
+        return text(inout r, in data, in "None") && flag(inout r, in data, true);
+    }
+
+    if name == "secret_length_checked" {
+        return text(inout r, in data, in "Some(SecretLength { expected: 48, actual: 32 })")
+            && text(inout r, in data, in "Some(())");
+    }
+
+    false
+}

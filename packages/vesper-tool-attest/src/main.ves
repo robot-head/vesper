@@ -7,6 +7,7 @@ use @vesper-std/fs::{
     close_reader,
     error_text,
     kind_file,
+    metadata_path,
     open_reader,
     read_chunk,
     read_nofollow_limit,
@@ -374,7 +375,7 @@ fn path_of(in slot: Option[ChunkSeq[u8]]) -> ChunkSeq[u8] {
 }
 
 // `<path>: <error>`, the text of an I/O error naming the file.
-fn io_message(in path: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn io_message(in path: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in path);
     message.extend(in ": ".as_bytes());
@@ -383,13 +384,13 @@ fn io_message(in path: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     message
 }
 
-fn failed(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+fn failed(in message: Slice[u8]) -> u64 eff [Alloc, Ffi[StdFs]] {
     report_error(in message);
     EXIT_FAILED
 }
 
 // `println!` of `text`'s bytes and a line feed.
-fn println(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn println(in text: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](text.len() +% 1);
     line.extend(in text);
     line.push(LINE_FEED);
@@ -398,7 +399,7 @@ fn println(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 
 // `error(json, kind, message)`: the JSON error object when `json`, then the
 // error itself.
-fn fail_kind(json: bool, in kind: Str, in message: Str) -> u64 eff [Ffi[StdFs]] {
+fn fail_kind(json: bool, in kind: Str, in message: Str) -> u64 eff [Alloc, Ffi[StdFs]] {
     if json {
         let mut w = json_out(true);
         begin_object(inout w);
@@ -422,7 +423,7 @@ fn fail_kind(json: bool, in kind: Str, in message: Str) -> u64 eff [Ffi[StdFs]] 
 }
 
 // The same with a message that is not a constant.
-fn fail_kind_text(json: bool, in kind: Str, in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+fn fail_kind_text(json: bool, in kind: Str, in message: Slice[u8]) -> u64 eff [Alloc, Ffi[StdFs]] {
     if json {
         let mut w = json_out(true);
         begin_object(inout w);
@@ -448,7 +449,7 @@ fn fail_kind_text(json: bool, in kind: Str, in message: Slice[u8]) -> u64 eff [F
 // The file at `path` into `data` (at most `limit` bytes), `<path>: <error>`
 // in `message` when it cannot be read.
 fn read_into(in path: Slice[u8], limit: u64, inout data: ChunkSeq[u8]) -> Option[IoError]
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     handle Fail[IoError] in {
         let bytes = read_path_limit(in path, limit);
         data.extend(in bytes.as_slice());
@@ -465,7 +466,7 @@ fn read_limited(
     limit: u64,
     inout data: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     match read_into(in path, limit, inout data) {
         Option::Some(e) => {
             let m = io_message(in path, e);
@@ -478,7 +479,7 @@ fn read_limited(
 
 // `input`: one of the JSON files, at most MAX_JSON_BYTES.
 fn input(in path: Slice[u8], inout data: ChunkSeq[u8], inout message: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs]] {
+    eff [Alloc, Ffi[StdFs]] {
     if !read_limited(in path, MAX_JSON_BYTES +% 1, inout data, inout message) {
         return false;
     }
@@ -551,18 +552,16 @@ fn push_bool(inout r#out: ChunkSeq[u8], value: bool) {
 
 // ---------------------------------------------------------- verify
 
-// `verify`'s artifact: streamed in CHUNK_BYTES reads through one hasher, as
-// the Rust tool does. The portable reader of @vesper-std/fs does the reads, so
-// the length is checked as the bytes arrive, not from the file's metadata.
-// What the streaming leaves: `opened` once the file is open (an open error
-// names the path, a read error does not) and `too_large`.
+// Hash the artifact in CHUNK_BYTES reads. Check the size as bytes arrive
+// even when the regular file passes the initial metadata check. Set
+// `opened` so an open error can name the path separately from a read error.
 fn stream_artifact(
     in path: Slice[u8],
     inout digest: ChunkSeq[u8],
     inout bytes: u64,
     inout opened: bool,
     inout too_large: bool,
-) -> Option[IoError] eff [Ffi[StdFs]] {
+) -> Option[IoError] eff [Alloc, Ffi[StdFs]] {
     handle Fail[IoError] in {
         let mut reader = open_reader(in path);
         opened = true;
@@ -600,7 +599,20 @@ fn hash_artifact(
     inout digest: ChunkSeq[u8],
     inout bytes: u64,
     inout status: u64,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
+    // Reject a sparse regular file before streaming it. Keep the byte
+    // counter for streams, growth during a read and unavailable metadata.
+    let oversized = handle Fail[IoError] in {
+        let info = metadata_path(in path);
+        info.kind == kind_file() && info.size > MAX_ARTIFACT_BYTES
+    } with {
+        return exceeds => exceeds,
+        raise(_, _) => false,
+    };
+    if oversized {
+        status = fail_kind(json, in KIND_TOO_LARGE, in MSG_TOO_LARGE_VERIFY);
+        return false;
+    }
     let mut opened = false;
     let mut too_large = false;
     match stream_artifact(in path, inout digest, inout bytes, inout opened, inout too_large) {
@@ -634,7 +646,7 @@ fn run_verify(
     in expected_bytes: Slice[u8],
     in policy_bytes: Slice[u8],
     in bundle_bytes: Slice[u8],
-) -> u64 eff [Ffi[StdFs], Ffi[Crypto]] {
+) -> u64 eff [Alloc, Ffi[StdFs], Ffi[Crypto]] {
     let json = o.json;
     parse_message.clear();
     let expected = match parse_identity(in expected_bytes, inout parse_message) {
@@ -836,7 +848,7 @@ fn open_bounded(
     inout artifact: ChunkSeq[u8],
     inout size: u64,
     inout regular: bool,
-) -> Option[IoError] eff [Ffi[StdFs]] {
+) -> Option[IoError] eff [Alloc, Ffi[StdFs]] {
     handle Fail[IoError] in {
         let opened = read_nofollow_limit(in path, limit);
         size = opened.id.size;
@@ -857,7 +869,7 @@ fn read_import_artifact(
     json: bool,
     inout artifact: ChunkSeq[u8],
     inout status: u64,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut kind: u32 = 0;
     match kind_of(in path, inout kind) {
         Option::Some(e) => {
@@ -895,7 +907,7 @@ fn read_import_artifact(
 }
 
 // `CAS admission: <error>` from a store reply that is an error.
-fn cas_failure(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn cas_failure(in reply: Slice[u8]) -> ChunkSeq[u8] eff [Alloc, Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in MSG_CAS_ADMISSION.as_bytes());
     let text = error_text_of(in reply);
@@ -910,7 +922,7 @@ fn run_import(
     in expected_bytes: Slice[u8],
     in policy_bytes: Slice[u8],
     in bundle_bytes: Slice[u8],
-) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[Crypto]] {
+) -> u64 eff [Alloc, Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[Crypto]] {
     let json = o.json;
     let mut artifact: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut status: u64 = EXIT_OK;
@@ -982,7 +994,7 @@ fn run_import(
 }
 
 fn run(in args: Arguments) -> u64
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let mut o = Options {
         importing: false,
         json: false,
@@ -1048,7 +1060,7 @@ fn run(in args: Arguments) -> u64
 }
 
 pub fn main() -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Alloc, Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
     let args = arguments();
     run(in args)
 }

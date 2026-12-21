@@ -1,0 +1,160 @@
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number};
+use self::launch::{Programs, replay};
+use self::replica::{WORKERS, workers};
+use self::report::{MAX_PREFIX_BYTES, MAX_SEED, report};
+
+const SMALL: u64 = 3;
+const MEDIUM: u64 = 5;
+const LARGE: u64 = 7;
+const CLUSTER_SIZES: u64 = 3;
+const REJECTED_SIZES: u64 = 6;
+const LARGEST_CLUSTER_ID: u64 = 4294967295;
+const SWEEP: Str = "sweep_wal_prefixes_through_headers_and_payloads";
+const REPLAY: Str = "cli_seed_replays_the_report_and_binary_history";
+const INVALID: Str = "unsupported_cluster_sizes_fail_before_launch";
+const COMPARE: Str = "vesper_coordinator_reports_what_the_rust_one_does";
+const REFUSE: Str = "vesper_coordinator_refuses_unsupported_cluster_sizes";
+
+fn cluster(i: u64) -> u64 {
+    match i {
+        0 => SMALL,
+        1 => MEDIUM,
+        _ => LARGE,
+    }
+}
+
+fn invalid(i: u64) -> u64 {
+    match i {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => LARGEST_CLUSTER_ID,
+    }
+}
+
+fn sweep(inout r: Reader, in data: Slice[u8]) -> bool eff [Alloc] {
+    if number(inout r, in data) != MAX_PREFIX_BYTES {
+        return false;
+    }
+    for i in 0..CLUSTER_SIZES {
+        let mut reused = false;
+        for seed in 0..MAX_PREFIX_BYTES {
+            let observed = match report(inout r, in data, cluster(i), seed) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            reused = reused || observed.reused;
+        }
+        if !reused {
+            return false;
+        }
+    }
+    true
+}
+
+fn replay_seeds(in p: Programs, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    for i in 0..CLUSTER_SIZES {
+        let nodes = cluster(i);
+        let seed: u64 = match i {
+            0 => 42,
+            1 => 1,
+            _ => MAX_SEED,
+        };
+        let observed = match report(inout r, in data, nodes, seed) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let json = frame(inout r, in data);
+        if !r.valid || !replay(in p, nodes, seed, in data, json, observed.wire, false) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compare(in p: Programs, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    if number(inout r, in data) != MAX_PREFIX_BYTES {
+        return false;
+    }
+    for i in 0..CLUSTER_SIZES {
+        let nodes = cluster(i);
+        for index in 0..(MAX_PREFIX_BYTES +% 1) {
+            let seed = if index == MAX_PREFIX_BYTES {
+                MAX_SEED
+            } else {
+                index
+            };
+            if number(inout r, in data) != nodes || number(inout r, in data) != seed {
+                return false;
+            }
+            let json = frame(inout r, in data);
+            let wire = frame(inout r, in data);
+            if !r.valid || !replay(in p, nodes, seed, in data, json, wire, false) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_text(inout r: Reader, in data: Slice[u8]) -> Option[String] eff [Alloc] {
+    let value = frame(inout r, in data);
+    String::from_utf8(in data[value.lo..value.hi])
+}
+
+fn programs(inout r: Reader, in data: Slice[u8], direct: bool) -> Option[Programs] eff [Alloc] {
+    let parent = path_text(inout r, in data)?;
+    if direct {
+        let driver = path_text(inout r, in data)?;
+        return Option::Some(Programs { parent, driver, replica: String::new() });
+    }
+    let replica = path_text(inout r, in data)?;
+    let driver = path_text(inout r, in data)?;
+    Option::Some(Programs { parent, driver, replica })
+}
+
+pub fn cases(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    if name == WORKERS {
+        return workers(inout r, in data);
+    }
+    if name == SWEEP {
+        return sweep(inout r, in data);
+    }
+    if name == INVALID {
+        for i in 0..REJECTED_SIZES {
+            if number(inout r, in data) != invalid(i) || !flag(inout r, in data, true) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let p = match programs(inout r, in data, name == REPLAY) {
+        Option::Some(progs) => progs,
+        Option::None => return false,
+    };
+    if name == REPLAY {
+        return replay_seeds(in p, inout r, in data);
+    }
+    if name == COMPARE {
+        return compare(in p, inout r, in data);
+    }
+    if name != REFUSE {
+        return false;
+    }
+    let empty = Span { lo: 0, hi: 0 };
+    for i in 0..REJECTED_SIZES {
+        let nodes = invalid(i);
+        if number(inout r, in data) != nodes
+            || !flag(inout r, in data, true)
+            || !replay(in p, nodes, 1, in data, empty, empty, true)
+        {
+            return false;
+        }
+    }
+    true
+}

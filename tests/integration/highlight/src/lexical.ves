@@ -1,0 +1,265 @@
+use @vesper-std/bytes::{read_u16_le, read_u32_le};
+use @vesper-test/host::reader::natural;
+use self::observations::{exact, frame};
+use self::tokens::{
+    ABORTABLE,
+    CLASS,
+    COMMENT,
+    END,
+    ENDIAN,
+    FLAGS,
+    FUNCTION,
+    INOUT,
+    KEYWORD,
+    LEAF_MUT,
+    LIGATURE,
+    LINEAR_EFFECT,
+    LIVE,
+    MODAL,
+    NOMINAL,
+    PROOF,
+    PUNCT,
+    READ,
+    RECOVERED,
+    SCALAR,
+    SEMANTIC,
+    SINK,
+    Table,
+    VERIFIED,
+    WIDTH,
+    boundary,
+    flagged,
+    is_class,
+    pair,
+    size,
+    table,
+};
+
+const OPERATORS: Str = "appended_operators_keep_real_tokens_and_parser_recovery";
+const SAMPLE: Str = "tier0_is_lossless_and_classifies_the_design_snippet";
+const PREFIXES: Str = "tier0_is_lossless_on_every_prefix_and_odd_inputs";
+const MODES: Str = "token_mode_matches_cst_mode_boundaries_and_classes";
+const EFFECTS: Str = "unclosed_effect_rows_stay_linear_time";
+const OVERSIZE: Str = "oversized_input_is_a_typed_error";
+const GAPS: Str = "lossless_verifier_rejects_gaps_overlaps_and_short_coverage";
+const LATENCY: Str = "tier0_latency_on_a_200_line_file_is_measured";
+const LIMITS: Str = "sources_past_the_lexer_ceilings_keep_a_flat_lossless_stream";
+const LONG_CHAIN: Str = "four_axis_mode_chain_stays_linear_on_adversarial_input";
+const ODD_INPUTS: u64 = 12;
+const MODE_INPUTS: u64 = 5;
+const MODES_PER_SOURCE: u64 = 2;
+const EFFECT_MS: u64 = 10000;
+const LATENCY_MS: u64 = 250;
+const CHAIN_MS: u64 = 2000;
+const HARD_TOKENS: u64 = 262144;
+const HARD_DIAGNOSTICS: u64 = 1024;
+// Independent reference digests over end offsets, classes and semantic flags.
+const TOKEN_DIGEST: u64 = 0xf5a847b3f9730363;
+const ERROR_DIGEST: u64 = 0x3bf172f062cf32a0;
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+fn operators(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (cst, tok) = pair(in t, inout at, false)?;
+    if !is_class(in t, in cst, in "~", 0, PUNCT)
+        || !is_class(in t, in tok, in "~", 0, PUNCT)
+        || flagged(in t, in cst, in "~", 0, RECOVERED)
+        || flagged(in t, in tok, in "~", 0, RECOVERED)
+    {
+        return Option::Some(false);
+    }
+    let (tree, tokens) = pair(in t, inout at, false)?;
+    for op in ["|=", "&="] {
+        if !is_class(in t, in tree, in op, 0, PUNCT)
+            || !is_class(in t, in tokens, in op, 0, PUNCT)
+            || flagged(in t, in tree, in op, 0, RECOVERED)
+        {
+            return Option::Some(false);
+        }
+    }
+    for i in 0..size(in tokens) {
+        if (read_u16_le(in t, tokens.records +% i *% WIDTH +% FLAGS)? & RECOVERED) != 0 {
+            return Option::Some(false);
+        }
+    }
+    let (first, second) = pair(in t, inout at, false)?;
+    Option::Some(
+        flagged(in t, in first, in "#", 0, RECOVERED)
+            && flagged(in t, in second, in "#", 0, RECOVERED)
+    )
+}
+
+fn declarations(in t: Slice[u8], in s: Table) -> bool {
+    is_class(in t, in s, in "linear", 0, MODAL)
+        && is_class(in t, in s, in "effect", 0, KEYWORD)
+        && is_class(in t, in s, in "Storage", 0, LINEAR_EFFECT)
+        && is_class(in t, in s, in "Fail", 0, ABORTABLE)
+        && is_class(in t, in s, in "IoError", 0, NOMINAL)
+        && is_class(in t, in s, in "u32be", 0, ENDIAN)
+        && is_class(in t, in s, in "u16le", 0, ENDIAN)
+        && is_class(in t, in s, in "wire", 0, KEYWORD)
+        && is_class(in t, in s, in "fn", 0, KEYWORD)
+        && is_class(in t, in s, in "begin_txn", 0, FUNCTION)
+        && is_class(in t, in s, in "append", 0, FUNCTION)
+}
+
+fn parameters(in t: Slice[u8], in s: Table) -> bool {
+    is_class(in t, in s, in "inout", 0, INOUT)
+        && is_class(in t, in s, in "index", 0, LEAF_MUT)
+        && is_class(in t, in s, in "metrics", 0, LEAF_MUT)
+        && is_class(in t, in s, in "broker", 0, READ)
+        && is_class(in t, in s, in "in", 0, READ)
+        && is_class(in t, in s, in "sink", 0, SINK)
+        && is_class(in t, in s, in "u64", 0, NOMINAL)
+        && is_class(in t, in s, in "mod", 0, MODAL)
+}
+
+fn classes(in t: Slice[u8], in s: Table) -> bool {
+    for arrow in ["->", "=>", "::"] {
+        if !flagged(in t, in s, in arrow, 0, LIGATURE) {
+            return false;
+        }
+    }
+    for i in 0..size(in s) {
+        if t.try_get(s.records +% i *% WIDTH +% LIVE) != Option::Some(0) {
+            return false;
+        }
+    }
+    declarations(in t, in s)
+        && parameters(in t, in s)
+        && is_class(in t, in s, in "1", 0, SCALAR)
+        && is_class(in t, in s, in "\"str\\\"ing\"", 0, SCALAR)
+        && is_class(in t, in s, in "@", 0, PROOF)
+        && is_class(in t, in s, in "proof", 0, PROOF)
+        && is_class(in t, in s, in "// A §43.2-style snippet.", 0, COMMENT)
+        && is_class(in t, in s, in "/* block /* nested */ comment */", 0, COMMENT)
+        && is_class(in t, in s, in "->", 0, PUNCT)
+        && is_class(in t, in s, in "Storage", 2, LINEAR_EFFECT)
+        && is_class(in t, in s, in "Fail", 1, ABORTABLE)
+}
+
+fn prefixes(in t: Slice[u8], inout at: u64, full: bool) -> Option[bool] {
+    let (start, end) = frame(in t, inout at)?;
+    for cut in start..end {
+        if boundary(in t, cut) {
+            let spans = table(in t, inout at)?;
+            if !t[spans.source..spans.end].eq(in t[start..cut]) {
+                return Option::Some(false);
+            }
+        }
+    }
+    if !full {
+        return Option::Some(exact(in t, inout at, in "Err(SourceTooLarge { len: 3, limit: 2 })"));
+    }
+    let whole = table(in t, inout at)?;
+    if !t[whole.source..whole.end].eq(in t[start..end]) {
+        return Option::Some(false);
+    }
+    for _case in 0..ODD_INPUTS {
+        let _odd = table(in t, inout at)?;
+    }
+    let invalid = table(in t, inout at)?;
+    Option::Some(flagged(in t, in invalid, in "#", 0, RECOVERED))
+}
+
+fn timed(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _mode in 0..MODES_PER_SOURCE {
+        if natural(in t, inout at)? >= EFFECT_MS || !exact(in t, inout at, in VERIFIED) {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn gaps(in t: Slice[u8], inout at: u64) -> bool {
+    exact(in t, inout at, in "Err(DiscontiguousTokenSpan { expected_offset: 2, actual_start: 3 })")
+        && exact(
+            in t,
+            inout at,
+            in "Err(DiscontiguousTokenSpan { expected_offset: 2, actual_start: 1 })",
+        )
+        && exact(
+            in t,
+            inout at,
+            in "Err(DiscontiguousTokenSpan { expected_offset: 3, actual_start: 3 })",
+        )
+        && exact(in t, inout at, in "Err(IncompleteSourceCoverage { covered_end: 3, src_len: 4 })")
+        && exact(in t, inout at, in VERIFIED)
+}
+
+fn digest(in t: Slice[u8], in spans: Table) -> Option[u64] {
+    let mut hash = FNV_OFFSET;
+    let mut i = spans.records;
+    while i < spans.limit {
+        hash = (hash ^ widen_u64(read_u32_le(in t, i +% END)?)) *% FNV_PRIME;
+        hash = (hash ^ widen_u64(read_u16_le(in t, i +% CLASS)?)) *% FNV_PRIME;
+        hash = (hash ^ widen_u64(read_u16_le(in t, i +% SEMANTIC)?)) *% FNV_PRIME;
+        i = i +% WIDTH;
+    }
+    Option::Some(hash)
+}
+
+fn limits(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _mode in 0..MODES_PER_SOURCE {
+        let spans = table(in t, inout at)?;
+        if size(in spans) != HARD_TOKENS
+            || digest(in t, in spans)? != TOKEN_DIGEST
+            || (read_u16_le(in t, spans.limit -% WIDTH +% FLAGS)? & RECOVERED) == 0
+        {
+            return Option::Some(false);
+        }
+    }
+    let strays = table(in t, inout at)?;
+    Option::Some(
+        size(in strays) == HARD_DIAGNOSTICS +% 1 && digest(in t, in strays)? == ERROR_DIGEST
+    )
+}
+
+pub fn lexical(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == OPERATORS {
+        return operators(in t, inout at);
+    }
+    if name == SAMPLE {
+        let spans = table(in t, inout at)?;
+        return Option::Some(classes(in t, in spans));
+    }
+    if name == PREFIXES {
+        return prefixes(in t, inout at, true);
+    }
+    if name == MODES {
+        for _case in 0..MODE_INPUTS {
+            let _pair = pair(in t, inout at, true)?;
+        }
+        return prefixes(in t, inout at, false);
+    }
+    if name == EFFECTS {
+        let start = timed(in t, inout at)?;
+        let spans = table(in t, inout at)?;
+        let finish = timed(in t, inout at)?;
+        return Option::Some(
+            start
+                && finish
+                && is_class(in t, in spans, in "E0", 0, ABORTABLE)
+                && is_class(in t, in spans, in "E4999", 0, NOMINAL)
+        );
+    }
+    if name == OVERSIZE {
+        return Option::Some(exact(in t, inout at, in "Err(SourceTooLarge { len: 64, limit: 16 })"));
+    }
+    if name == GAPS {
+        return Option::Some(gaps(in t, inout at));
+    }
+    if name == LATENCY {
+        return Option::Some(natural(in t, inout at)? < LATENCY_MS);
+    }
+    if name == LIMITS {
+        return limits(in t, inout at);
+    }
+    if name == LONG_CHAIN {
+        let elapsed = natural(in t, inout at)?;
+        let ok = exact(in t, inout at, in VERIFIED);
+        let _chain = pair(in t, inout at, false)?;
+        return Option::Some(ok && elapsed < CHAIN_MS && natural(in t, inout at)? < CHAIN_MS);
+    }
+    Option::None
+}

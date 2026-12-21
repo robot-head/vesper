@@ -1,0 +1,220 @@
+use @vesper-std/bytes::{read_u16_le, read_u32_le};
+use @vesper-std/bytes::views::starts_with;
+use @vesper-test/host::wire::{block, exact, word};
+
+const PORT_TEST: Str = "kvm_guest_writes_port_or_reports_unavailable";
+const PVH_TEST: Str = "kvm_pvh_boot_or_reports_unavailable";
+const REPLAY: Str = "structured_host_replays_port_domain_and_pvh";
+const LIVE: Str = "structured_host_matches_linux";
+const EXPECTED_SMOKE: Str = "Aether KVM_RUN replay passed\n";
+const UNAVAILABLE: Str = "Unavailable(";
+const ABSENT: Str = "Unavailable(DeviceAbsent { path: \"/dev/kvm\" })";
+const UNSUPPORTED: Str = "Unavailable(UnsupportedPlatform)";
+const MAGIC: Str = "AKV1";
+const PROBE: u8 = 0;
+const PORT: u8 = 1;
+const PVH: u8 = 2;
+const DISK: u8 = 3;
+const DATA_PORT: u64 = 0x10;
+const DATA_VALUE: u64 = 42;
+const PORT_SLOTS: u64 = 2;
+const READ_ONLY: u64 = 2;
+const FIRST_MAGIC_BYTE: u8 = 0x78;
+const VERSION: u8 = 1;
+pub const SKIP: u64 = 77;
+const BAD_ARGS: u64 = 11;
+const PORT_VALUES: u64 = 256;
+const MODE_AT: u64 = 4;
+const REPLAY_AT: u64 = 5;
+const EXIT_AT: u64 = 16;
+const PORT_AT: u64 = 20;
+const LEN_AT: u64 = 22;
+const COUNT_AT: u64 = 23;
+const HEADER: u64 = 24;
+const SLOT_BYTES: u64 = 24;
+const SETUP: u64 = 15;
+const NOTIFIES: u64 = 4;
+const DISK_BUDGET: u64 = 65536;
+const RESULT_BUDGET: u64 = 16;
+
+pub fn pvh_bytes(in data: Slice[u8]) -> Option[bool] {
+    Option::Some(
+        data.len() == 2 && data.try_get(0)? == FIRST_MAGIC_BYTE && data.try_get(1)? == VERSION
+    )
+}
+
+fn guest(in t: Slice[u8], inout pos: u64, port: bool) -> Option[bool] {
+    let available = word(in t, inout pos)?;
+    if available == 0 {
+        let required = word(in t, inout pos)?;
+        let linux = word(in t, inout pos)?;
+        let x86 = word(in t, inout pos)?;
+        let exists = word(in t, inout pos)?;
+        let (a, b) = block(in t, inout pos)?;
+        let (x, y) = block(in t, inout pos)?;
+        let reason = t[x..y];
+        if required != 0
+            || !reason.eq(in t[a..b])
+            || !starts_with(in reason, in UNAVAILABLE.as_bytes())
+        {
+            return Option::Some(false);
+        }
+        if linux == 0 {
+            return Option::Some(reason.eq(in UNSUPPORTED.as_bytes()));
+        }
+        if x86 == 1 && exists == 0 {
+            return Option::Some(reason.eq(in ABSENT.as_bytes()));
+        }
+        return Option::Some(true);
+    }
+    if available != 1 {
+        return Option::Some(false);
+    }
+    if port {
+        return Option::Some(
+            word(in t, inout pos)? == DATA_PORT
+                && word(in t, inout pos)? == DATA_VALUE
+                && word(in t, inout pos)? == PORT_SLOTS
+                && word(in t, inout pos)? == READ_ONLY
+        );
+    }
+    let (a, b) = block(in t, inout pos)?;
+    pvh_bytes(in t[a..b])
+}
+
+fn exits(mode: u8, replay: bool, len: u64, count: u64) -> bool {
+    if len == 0 {
+        return count == 0;
+    }
+    let extra = if mode == DISK { SETUP +% NOTIFIES } else { 0 };
+    let budget = if mode == DISK {
+        DISK_BUDGET
+    } else {
+        RESULT_BUDGET
+    };
+    let minimum = len +% extra +% 1;
+    if replay {
+        // The replay inserts a single EINTR before the first exit.
+        return count == minimum +% 1;
+    }
+    count >= minimum && count <= budget
+}
+
+fn response(in t: Slice[u8], inout pos: u64, mode: u8, replay: bool, status: u64) -> Option[bool] {
+    if word(in t, inout pos)? != status {
+        return Option::Some(false);
+    }
+    let (start, end) = block(in t, inout pos)?;
+    let (a, b) = block(in t, inout pos)?;
+    let (x, y) = block(in t, inout pos)?;
+    let frame = t[start..end];
+    let limit = frame.len();
+    let port_at = PORT_AT;
+    if frame.len() < HEADER
+        || !starts_with(in frame, in MAGIC.as_bytes())
+        || frame.try_get(MODE_AT)? != mode
+        || frame.try_get(REPLAY_AT)? != (if replay { 1u8 } else { 0u8 })
+        || !frame[0..EXIT_AT].eq(in t[a..b])
+        || !frame[port_at..limit].eq(in t[x..y])
+    {
+        return Option::Some(false);
+    }
+    let len = widen_u64(frame.try_get(LEN_AT)?);
+    let slots = widen_u64(frame.try_get(COUNT_AT)?);
+    let size = HEADER +% slots *% SLOT_BYTES +% len;
+    if frame.len() != size
+        || !exits(mode, replay, len, widen_u64(read_u32_le(in frame, EXIT_AT)?))
+    {
+        return Option::Some(false);
+    }
+    let port = widen_u64(read_u16_le(in frame, PORT_AT)?);
+    if status == SKIP || mode == PROBE {
+        return Option::Some(port == 0 && slots == 0 && len == 0);
+    }
+    Option::Some(port == DATA_PORT && len > 0 && slots > 0)
+}
+
+pub fn refused(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(word(in t, inout pos)? == 1 && exact(in t, inout pos, in "")?)
+}
+
+fn replayed(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    for mode in [PROBE, PVH, DISK] {
+        if !response(in t, inout pos, mode, true, 0)? {
+            return Option::Some(false);
+        }
+    }
+    for value in 0..PORT_VALUES {
+        let start = pos;
+        if !response(in t, inout pos, PORT, true, 0)?
+            || pos <= start
+            || t.try_get(pos -% 1)? != wrapping_u8(value)
+        {
+            return Option::Some(false);
+        }
+    }
+    for _invalid in 0..BAD_ARGS {
+        if !refused(in t, inout pos)? {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn live(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !exact(in t, inout pos, in EXPECTED_SMOKE)? {
+        return Option::Some(false);
+    }
+    let smoke = word(in t, inout pos)?;
+    let available = word(in t, inout pos)?;
+    if available == 0 {
+        if smoke != SKIP || word(in t, inout pos)? != 0 || word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+        for mode in [PROBE, PORT, PVH, DISK] {
+            if !response(in t, inout pos, mode, false, SKIP)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    let readonly = word(in t, inout pos)?;
+    let slots = word(in t, inout pos)?;
+    if available != 1 || !response(in t, inout pos, PROBE, false, 0)? {
+        return Option::Some(false);
+    }
+    if readonly == 1 && slots >= PORT_SLOTS {
+        if smoke != 0
+            || word(in t, inout pos)? != DATA_PORT
+            || !response(in t, inout pos, PORT, false, 0)?
+        {
+            return Option::Some(false);
+        }
+    } else {
+        let (a, b) = block(in t, inout pos)?;
+        let (x, y) = block(in t, inout pos)?;
+        if smoke != SKIP
+            || a == b
+            || !t[a..b].eq(in t[x..y])
+            || !response(in t, inout pos, PORT, false, SKIP)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        response(in t, inout pos, PVH, false, 0)? && response(in t, inout pos, DISK, false, 0)?
+    )
+}
+
+pub fn kvm(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == PORT_TEST || name == PVH_TEST {
+        return guest(in t, inout pos, name == PORT_TEST);
+    }
+    if name == REPLAY {
+        return replayed(in t, inout pos);
+    }
+    if name == LIVE {
+        return live(in t, inout pos);
+    }
+    Option::None
+}

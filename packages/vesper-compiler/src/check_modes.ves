@@ -246,7 +246,7 @@ fn c_bind_name(env: CEnv, name: Tok, ty: CType, pass: i64) -> CEnv
         };
         env
     } else {
-        c_push(env, CBinding { name, ty, pass })
+        c_push(env, CBinding { name, ty, pass, branch: -1 })
     }
 }
 
@@ -307,6 +307,53 @@ fn c_join(base: CEnv, a: CEnv, b: CEnv, n: i64, start: i64, end: i64) -> CEnv
     }
 }
 
+// Loan entries carry a binding slot and the source range of the place.
+// Compare only field tokens. Parentheses and whitespace do not affect a
+// projection and a proper prefix aliases every place below it.
+fn c_loan(value: CExpr, pass: i64) -> CBinding eff [Fail[Diag], Fail[ArithOverflow]] {
+    c_projected_loan(value, pass, -1)
+}
+
+fn c_projected_loan(value: CExpr, pass: i64, branch: i64) -> CBinding
+    eff [Fail[Diag], Fail[ArithOverflow]] {
+    CBinding {
+        name: c_token(value.start),
+        branch,
+        ty: CType { tag: value.end, at: value.place },
+        pass: if pass == c_inout_pass() {
+            c_reserved_inout_pass()
+        } else {
+            pass
+        },
+    }
+}
+
+fn c_next_field(at: i64, end: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    if at >= end {
+        -1
+    } else if c_kind(at) == dot_kind() {
+        c_next(at)
+    } else {
+        c_next_field(c_next(at), end)
+    }
+}
+
+fn c_paths_overlap(a: i64, a_end: i64, a_branch: i64, b: i64, b_end: i64, b_branch: i64) -> bool
+    eff [Fail[Diag], Fail[ArithOverflow]] {
+    let left = c_next_field(a, a_end);
+    let right = c_next_field(b, b_end);
+    if left >= 0 && right >= 0 {
+        c_name(c_token(left), c_token(right))
+            && c_paths_overlap(c_next(left), a_end, a_branch, c_next(right), b_end, b_branch)
+    } else {
+        // At most one synthetic receiver field remains on either path.
+        // A missing field here makes one side a prefix of the other.
+        let x = if left >= 0 { left } else { a_branch };
+        let y = if right >= 0 { right } else { b_branch };
+        x < 0 || y < 0 || c_name(c_token(x), c_token(y))
+    }
+}
+
 fn c_check_loans(
     loans: CEnv,
     i: i64,
@@ -315,26 +362,41 @@ fn c_check_loans(
     is_copy: bool,
     start: i64,
     end: i64,
+    branch: i64,
 ) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if i == loans.count {
         0
     } else {
         let old = c_slot(loans, i);
-        let exclusive = old.pass != c_sink_pass()
-            && (old.pass == c_inout_pass()
-                || usage == c_mutate_use()
-                || usage == c_consume_use() && !is_copy);
-        let valid = if old.ty.at == slot && exclusive {
+        let exclusive = old.pass == c_active_inout_pass()
+            || usage == c_mutate_use()
+            || usage == c_consume_use() && !is_copy;
+        let valid = if old.ty.at == slot
+            && exclusive
+            && c_paths_overlap(old.name.start, old.ty.tag, old.branch, start, end, branch)
+        {
             c_error(c_e_loan_conflict(), start, end)
         } else {
             0
         };
-        c_check_loans(loans, i + 1, slot, usage, is_copy, start, end)
+        c_check_loans(loans, i + 1, slot, usage, is_copy, start, end, branch)
     }
 }
 
 fn c_use(env: CEnv, slot: i64, usage: i64, loans: CEnv, start: i64, end: i64) -> CEnv
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    c_use_path(env, slot, usage, loans, start, end, -1)
+}
+
+fn c_use_path(
+    env: CEnv,
+    slot: i64,
+    usage: i64,
+    loans: CEnv,
+    start: i64,
+    end: i64,
+    branch: i64,
+) -> CEnv eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let b = c_slot(env, slot);
     let m = c_mode(b.ty, 0);
     let valid = if c_moved(env, slot) {
@@ -349,7 +411,7 @@ fn c_use(env: CEnv, slot: i64, usage: i64, loans: CEnv, start: i64, end: i64) ->
     } else {
         0
     };
-    let valid = c_check_loans(loans, 0, slot, usage, m == c_copy_mode(), start, end);
+    let valid = c_check_loans(loans, 0, slot, usage, m == c_copy_mode(), start, end, branch);
     if usage == c_consume_use() && m != c_copy_mode() {
         c_move(env, slot)
     } else {
@@ -382,15 +444,22 @@ fn c_abort_frame(env: CEnv, i: i64, start: i64, end: i64) -> i64
     }
 }
 
-fn c_require_row(needed: i64, allowed: i64, env: CEnv, start: i64, end: i64) -> i64
+fn c_require_row(needed: i64, allowed: CEffects, env: CEnv, start: i64, end: i64) -> i64
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if needed < 0 || c_kind(needed) == rbracket_kind() {
         0
+    } else if c_word(needed, alloc_word()) {
+        // Allocation does not unwind the caller's linear locals.
+        if allowed.alloc {
+            c_require_row(c_effect_tail(c_next(needed)), allowed, env, start, end)
+        } else {
+            c_error(c_e_effect_without_row(), start, end)
+        }
     } else {
         let ty = c_type(c_take(c_next(needed), lbracket_kind()), 0);
-        let valid = if !c_row_satisfies(allowed, ty.ty) {
+        let valid = if !c_row_satisfies(allowed.failures, ty.ty) {
             c_error(
-                if allowed >= 0 && c_kind(allowed) != rbracket_kind() {
+                if allowed.failures >= 0 || allowed.alloc {
                     c_e_effect_not_allowed()
                 } else {
                     c_e_effect_without_row()
@@ -422,25 +491,35 @@ fn c_duplicate_field(name: Tok, at: i64, named: bool) -> bool
     }
 }
 
-fn c_live_loans(loans: CEnv, i: i64, active: CEnv) -> CEnv
+// Only activate this call's arguments. An outer reservation remains
+// reserved until the nested call returns and its shared loans end.
+fn c_activate_call(loans: CEnv, i: i64, active: CEnv) -> i64
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if i == loans.count {
-        active
+        0
     } else {
         let b = c_slot(loans, i);
-        c_live_loans(
-            loans,
-            i + 1,
-            if b.pass == c_sink_pass() {
-                active
-            } else if b.pass == c_reserved_inout_pass() {
-                // The nested call ends before the outer call activates.
-                // Its shared borrow can coexist with the outer reservation.
-                c_push(active, CBinding { name: b.name, ty: b.ty, pass: c_in_pass() })
+        let exclusive = b.pass == c_reserved_inout_pass();
+        let valid = c_check_loans(
+            active,
+            0,
+            b.ty.at,
+            if exclusive {
+                c_mutate_use()
             } else {
-                c_push(active, b)
+                c_read_use()
             },
-        )
+            false,
+            b.name.start,
+            b.ty.tag,
+            b.branch,
+        );
+        let activated = if exclusive {
+            CBinding { name: b.name, ty: b.ty, pass: c_active_inout_pass(), branch: b.branch }
+        } else {
+            b
+        };
+        c_activate_call(loans, i + 1, c_push(active, activated))
     }
 }
 

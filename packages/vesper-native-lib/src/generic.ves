@@ -64,6 +64,7 @@ use @vesper/codegen-scalar::{
     codegen_scalar_body_plan_bytes_with_homes_given,
     codegen_scalar_body_plan_prefix_why,
 };
+use @vesper/codegen-scalar::handlers::{CLOSURE_TARGET, closure_graph_of};
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS,
     WHY_HEADER_HOIST,
@@ -1574,8 +1575,6 @@ const NESTED_SITE_WORDS: u64 = 4;
 const NESTED_SITE_BOUND: u64 = 2;
 const NESTED_SITE_PARENT: u64 = 3;
 const NESTED_PARENT_OWN: u64 = 9223372036854775808;
-// A target that is a closure literal rather than a function's name + 1.
-const CLOSURE_TARGET: u64 = 1099511627776;
 // No name yet (the root graph's, until it is known to be needed).
 const NO_NAME: u32 = 4294967295;
 const NONE_WORD: u64 = 18446744073709551615;
@@ -1732,7 +1731,8 @@ fn mini_scan(
     g: u64,
 ) {
     let f = p.function(u64_at(in m.src, g));
-    let outer = mini_ivars(in m, in c.names, g).vars();
+    let bindings = mini_ivars(in m, in c.names, g);
+    let outer = bindings.vars();
     let first = m.rwords.len();
     let ok = m.rstart.try_set(g, first);
     let mut renamed: u64 = 0;
@@ -1740,6 +1740,27 @@ fn mini_scan(
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
             let inst = p.inst(ii);
+            if inst.op == Op::Closure {
+                // A literal's body is a separate graph. Its capture types
+                // belong to the enclosing instance. Keep the source name
+                // so closure_graph_of can resolve the literal by span.
+                let row = closure_graph_of(in p, in c.names, ii);
+                if row >= p.fn_count() || m.src.len() >= MINI_LIMIT {
+                    m.failed = true;
+                    return;
+                }
+                let name = p.function(row).name;
+                let key = instance_key(inout c.names, in c.types, name, in bindings);
+                let seen = mini_find(in m, name);
+                if seen == NONE_WORD {
+                    let _ = mini_add(inout m, row, name, key, 1, in bindings);
+                } else if u32_at(in m.key, seen) != key {
+                    // One span cannot identify two different layouts.
+                    m.failed = true;
+                    return;
+                }
+                continue;
+            }
             if inst.op != Op::Call {
                 continue;
             }
@@ -2061,8 +2082,9 @@ fn walk_instruction(in p: Program, in mi: MiniInput, x: u64) -> u64 {
 }
 
 // The nested calls entry of a program of its own (`words`, the entry's
-// words after its header) in the walk's instructions, or empty when a site
-// cannot be named there (a closure's).
+// words after its header) in the walk's instructions. Rebase both the
+// invocation and any closure literal it targets. A function target is a
+// symbol in the common name table and needs no adjustment.
 fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, ChunkSeq[u64]) {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut j: u64 = 0;
@@ -2071,7 +2093,7 @@ fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, 
             break;
         }
         let x = walk_instruction(in p, in mi, u64_at_slice(in words, j));
-        let target = u64_at_slice(in words, inc(j));
+        let mut target = u64_at_slice(in words, inc(j));
         let parent = u64_at_slice(in words, add(j, NESTED_SITE_PARENT));
         let mut new_parent = parent;
         if parent >= NESTED_PARENT_OWN {
@@ -2081,8 +2103,18 @@ fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, 
             }
             new_parent = own | NESTED_PARENT_OWN;
         }
-        if x == NONE_WORD || target >= CLOSURE_TARGET {
+        if x == NONE_WORD {
             return (false, r#out);
+        }
+        if target >= CLOSURE_TARGET {
+            if target == CLOSURE_TARGET || p.inst(x).op != Op::Indirect {
+                return (false, r#out);
+            }
+            let literal = walk_instruction(in p, in mi, target -% inc(CLOSURE_TARGET));
+            if literal == NONE_WORD || p.inst(literal).op != Op::Closure {
+                return (false, r#out);
+            }
+            target = add(CLOSURE_TARGET, inc(literal));
         }
         r#out.push(x);
         r#out.push(target);

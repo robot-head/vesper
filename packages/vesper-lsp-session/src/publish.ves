@@ -4,7 +4,7 @@
 // other.
 //
 // The session answers a document that parses cleanly, passes the editor's
-// guards, is no larger than `DOCUMENT_BOUND_BYTES` and whose diagnostics (the
+// guards, fits the editor's metadata and type budgets and whose diagnostics (the
 // Vesper checker's, `checked_all`) pass the aggregate budgets: "checked" when
 // it has none, the rendered diagnostics otherwise. A parse failure is the
 // recovery payload, a guard trip or a budget refusal the "analysis
@@ -63,8 +63,8 @@ const BYTE_BITS: u32 = 8;
 // the editor guards, the metadata is at most 21.4 bytes and the type nodes
 // at most 0.22 per source byte over those sources,
 // so a document of up to 4,096 bytes stays under
-// both with a factor of two or more. The session declines a larger one
-// rather than guess.
+// both with a factor of two or more. Larger checked publications require
+// the additional type count below.
 pub const DOCUMENT_BOUND_BYTES: u64 = 4096;
 
 // The diagnostic count and byte budgets a snapshot's diagnostics must fit.
@@ -94,10 +94,10 @@ const LENS_BOUND_FACTOR: u64 = 4;
 const LENS_LARGE_FACTOR: u64 = 8;
 // The expression types are one map held twice, so each node counts twice.
 const EXPRESSION_TYPE_TABLES: u64 = 2;
-// The editor's rejected documents are known up to this multiple of its bound
-// (a serialized module is at most 16.6 bytes per source byte, measured, and
-// the editor's metadata budget is 524,288).
-const EDITOR_REJECTED_FACTOR: u64 = 3;
+// The editor's serialized module stays within 524,288 metadata bytes up to
+// this multiple of the direct bound (measured at 16.6 bytes per source byte).
+// Clean publications above the direct bound also check the node count.
+const EDITOR_METADATA_FACTOR: u64 = 3;
 // The count here can miss rows a full analysis adds (prelude
 // rows of indexing, a second row for an `inout` place argument; measured at
 // most a third of the expression nodes), so a count is trusted as an upper
@@ -403,19 +403,16 @@ pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u6
     )
 }
 
-// `analyze` for the document the session publishes diagnostics of: a
-// rejected document is known past the editor's bound too, up to the size
-// whose serialized module stays under the editor's metadata budget.
+// Long doc comments count toward the source and metadata limits. Their
+// reference budget is local to a documentation lookup. They do not make a
+// checked snapshot unavailable for ordinary lexical definitions.
 pub fn analyze_published(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
+    let metadata_bound = DOCUMENT_BOUND_BYTES *% EDITOR_METADATA_FACTOR;
     analyze_under(
         in text,
         editor_limits(),
         editor_budget(),
-        Bounds {
-            plain: DOCUMENT_BOUND_BYTES,
-            clean: DOCUMENT_BOUND_BYTES,
-            rejected: (DOCUMENT_BOUND_BYTES *% EDITOR_REJECTED_FACTOR),
-        },
+        Bounds { plain: DOCUMENT_BOUND_BYTES, clean: metadata_bound, rejected: metadata_bound },
         inout count,
         inout fields,
     )
@@ -508,7 +505,7 @@ pub fn publish_checked(
     in text: Str,
     flags: u64,
     inout params: ChunkSeq[u8],
-) -> bool {
+) -> bool eff [Alloc] {
     let mut count: u64 = 0;
     let mut fields = ChunkSeq::new[u8]();
     let standing = analyze_published(in text, inout count, inout fields);

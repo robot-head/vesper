@@ -1,0 +1,200 @@
+// The observer reports the ABI's numeric relocation kinds and, for Mach-O,
+// the PC-relative bit and log2 width. Validate every relocation in the section.
+use @vesper-std/fs::IoError;
+use self::build::{OBJECT, Run, emit, failed, inspect};
+use self::facts::{
+    FLAGS,
+    NAME,
+    RELOCATION,
+    SECTION,
+    SECTION_ALIGN,
+    SECTION_SIZE,
+    SYMBOL,
+    SYMBOL_DEFINITION,
+    SYMBOL_GLOBAL,
+    SYMBOL_LOCAL,
+    SYMBOL_UNDEFINED,
+    TAG,
+    TARGET_NAME,
+    TRUE,
+    attribute,
+    begins,
+    exported,
+    field,
+    has,
+    header,
+    line,
+    named,
+};
+use self::targets::{ELF_ARM, ELF_X86, MACH_ARM, MACH_X86, TARGETS, WINDOWS, darwin, triple};
+
+pub const CALLS: Str = "calls";
+pub const REMAINDERS: Str = "float_remainders";
+const PROCEDURE: Str = "add_one";
+const STACK_CALL: Str = "mixed_stack_call";
+const STACK: Str = "mixed_stack";
+const CALLBACK: Str = "apply_callback";
+const TWIST: Str = "twist";
+const FACTORIAL: Str = "factorial";
+pub const TEXT: Str = ".text";
+pub const MAC_TEXT: Str = "__text";
+pub const PDATA: Str = ".pdata";
+pub const XDATA: Str = ".xdata";
+const AARCH64_CALL26: Str = "elf:283";
+const X86_64_PLT32: Str = "elf:4";
+const MACH_BRANCH: Str = "macho:2:true:2";
+pub const GOT_LOAD_PAGE21: Str = "macho:5:true:2";
+pub const GOT_LOAD_PAGEOFF12: Str = "macho:6:false:2";
+pub const AMD64_REL32: Str = "coff:4";
+const AMD64_ADDR32NB: Str = "coff:3";
+const CALL_COUNT: u64 = 4;
+const UNWIND_RELOCATIONS: u64 = 6;
+const ARM_ALIGNMENT: u64 = 4;
+const FMOD: Str = "fmod";
+const FMODF: Str = "fmodf";
+const HELPER: Str = "remainder_helper";
+const HELPER_CALL: u64 = 1;
+const SINGLE_PRECISION_CALL: u64 = 2;
+const PARALLEL: Str = "parallel_for$mono$";
+
+fn table(in data: Slice[u8], in section: Str, in kind: Str, expected: u64) -> bool {
+    let mut pos: u64 = 0;
+    let mut count: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        if named(in row, in RELOCATION, in section) {
+            if !field(in row, FLAGS, in kind) {
+                return false;
+            }
+            count = count +% 1;
+        }
+        pos = stop +% 1;
+    }
+    count == expected
+}
+
+fn internal(in data: Slice[u8], in name: Str) -> bool {
+    has(in data, in SYMBOL, in name, SYMBOL_DEFINITION, in TRUE)
+        && has(in data, in SYMBOL, in name, SYMBOL_LOCAL, in TRUE)
+}
+
+fn external(in data: Slice[u8], in name: Str) -> bool {
+    has(in data, in SYMBOL, in name, SYMBOL_UNDEFINED, in TRUE)
+        && has(in data, in SYMBOL, in name, SYMBOL_GLOBAL, in TRUE)
+}
+
+fn calls(in data: Slice[u8], target: u64) -> bool {
+    if !header(in data, target) || !exported(in data, target, in CALLS) {
+        return false;
+    }
+    let section = if darwin(target) { MAC_TEXT } else { TEXT };
+    if (target == ELF_ARM || target == MACH_ARM)
+        && attribute(in data, in SECTION, in section, SECTION_ALIGN) != Option::Some(ARM_ALIGNMENT)
+    {
+        return false;
+    }
+    if target == ELF_X86 {
+        return table(in data, in TEXT, in X86_64_PLT32, CALL_COUNT)
+            && internal(in data, in TWIST)
+            && internal(in data, in FACTORIAL);
+    }
+    if target == WINDOWS {
+        return table(in data, in TEXT, in AMD64_REL32, CALL_COUNT)
+            && table(in data, in PDATA, in AMD64_ADDR32NB, UNWIND_RELOCATIONS)
+            && attribute(in data, in SECTION, in XDATA, SECTION_SIZE).unwrap_or(0) > 0;
+    }
+    let kind = if target == ELF_ARM {
+        AARCH64_CALL26
+    } else {
+        MACH_BRANCH
+    };
+    table(in data, in section, in kind, CALL_COUNT)
+}
+
+fn target_check(in r: Run, target: u64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !emit(in r, in CALLS, target, in OBJECT) {
+        return false;
+    }
+    let data = match inspect(in r, in OBJECT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    if !calls(in data.as_slice(), target) {
+        return false;
+    }
+    if target == ELF_X86 || target == MACH_X86 {
+        return true;
+    }
+    if !emit(in r, in STACK_CALL, target, in OBJECT) {
+        return false;
+    }
+    if target == WINDOWS {
+        return emit(in r, in CALLBACK, target, in OBJECT);
+    }
+    if target == ELF_ARM {
+        return true;
+    }
+    if !emit(in r, in STACK, target, in OBJECT) || !emit(in r, in PROCEDURE, target, in OBJECT) {
+        return false;
+    }
+    let procedure = match inspect(in r, in OBJECT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    has(in procedure.as_slice(), in RELOCATION, in MAC_TEXT, FLAGS, in GOT_LOAD_PAGE21)
+        && has(in procedure.as_slice(), in RELOCATION, in MAC_TEXT, FLAGS, in GOT_LOAD_PAGEOFF12)
+}
+
+pub fn check_targets(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for target in 0..TARGETS {
+        if !target_check(in r, target) {
+            return failed(in CALLS, in triple(target));
+        }
+    }
+    true
+}
+
+pub fn remainders(in data: Slice[u8]) -> bool {
+    if !external(in data, in FMOD)
+        || !external(in data, in FMODF)
+        || !has(in data, in SYMBOL, in HELPER, SYMBOL_LOCAL, in TRUE)
+    {
+        return false;
+    }
+    let mut count: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        if named(in row, in RELOCATION, in TEXT) {
+            let name = if count == HELPER_CALL {
+                HELPER
+            } else if count == SINGLE_PRECISION_CALL {
+                FMODF
+            } else {
+                FMOD
+            };
+            if !field(in row, FLAGS, in X86_64_PLT32) || !field(in row, TARGET_NAME, in name) {
+                return false;
+            }
+            count = count +% 1;
+        }
+        pos = stop +% 1;
+    }
+    count == CALL_COUNT
+}
+
+pub fn worker(in data: Slice[u8]) -> bool {
+    let mut pos: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        if field(in row, TAG, in SYMBOL) && begins(in row, NAME, in PARALLEL) {
+            return true;
+        }
+        pos = stop +% 1;
+    }
+    false
+}

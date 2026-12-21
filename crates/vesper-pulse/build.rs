@@ -1,6 +1,6 @@
 //! Link the Vesper port in vesper/ and set cfg(vesper_port); see "Crates
-//! the compiler links" in docs/maintenance/porting-a-crate.md. The seed
-//! package (seed/) has no build script, so it builds the Rust code.
+//! the compiler links" in docs/maintenance/porting-a-crate.md. The reference
+//! test compiles the Rust modules separately without this build script.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     vesper_port_harness::Port::new("pulse", "vesper/src/frames.ves")

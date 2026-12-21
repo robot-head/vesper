@@ -1,0 +1,69 @@
+// Compare the independent Lean evaluator with the full committed transcript.
+// The compiled reference is built from the same source by Lean and GNU gcc.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, copy, read, write, write_stderr};
+use @vesper-test/anvil-artifacts::bin_artifact;
+use self::commands::{ACCEPTED, exited, invoke};
+use self::support::concat;
+const LEAN: Str = "VESPER_LEAN";
+const REFERENCE: Str = "reference";
+const NATIVE: Str = "ANVIL_ARTIFACT_reference";
+const INTERPRET: Str = "--run\nReference.lean\n";
+const START: Str = "fn main() -> i64 {\n    handle Fail[ArithOverflow] in {\n        (-9223372036854775807 - 1) ";
+const END: Str = " -1\n    } with {\n        return value => value,\n        raise(error, resume) => 9,\n    }\n}\n";
+
+fn corner(in work: Str, in name: Str, in operator: Str) eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let mut source = concat(in START, in operator);
+    source.push_str(in END);
+    write(in concat(in work, in name).as_str(), in source.as_bytes());
+}
+
+fn compare(in exe: Str, in work: Str, in args: Str, in expected: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let output = match invoke(in exe, in work, in args) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if exited(in output, ACCEPTED) && output.stdout_bytes.as_slice().eq(in expected) {
+        return true;
+    }
+    write_stderr(in output.stderr_bytes.as_slice());
+    write_stderr(in output.stdout_bytes.as_slice());
+    false
+}
+
+pub fn path_b(in root: Str, in work: Str, in corpus: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let compiled = match var(in NATIVE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let lean = match var(in LEAN) {
+        Option::Some(path) => path,
+        Option::None => return !compiled,
+    };
+    let source = concat(in root, in "/lean/BootstrapDdc/Reference.lean");
+    let dest = concat(in work, in "/Reference.lean");
+    let copied = copy(in source.as_str(), in dest.as_str());
+    let expected = read(in concat(in root, in "/bootstrap/corpus/expected-status.txt").as_str());
+    let args = concat(in INTERPRET, in corpus);
+    if copied == 0
+        || !compare(in lean.as_str(), in work, in args.as_str(), in expected.as_slice())
+    {
+        return false;
+    }
+    corner(in work, in "/div.ves", in "/");
+    corner(in work, in "/rem.ves", in "%");
+    let arithmetic = concat(in INTERPRET, in "div.ves\nrem.ves");
+    if !compare(in lean.as_str(), in work, in arithmetic.as_str(), in "div 9\nrem 0\n".as_bytes()) {
+        return false;
+    }
+    if compiled {
+        let artifact = match bin_artifact(in REFERENCE) {
+            Result::Ok(tool) => tool,
+            Result::Err(_) => return false,
+        };
+        return compare(in artifact.path.as_str(), in work, in corpus, in expected.as_slice());
+    }
+    true
+}

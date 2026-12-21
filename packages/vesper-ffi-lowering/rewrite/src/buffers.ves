@@ -51,6 +51,10 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
+use @vesper/check-data::world::{SpanRow, sort_span_rows};
+use @vesper/check-lower-input::{TYPE_ROW_NAMED, TYPE_ROW_TUPLE, TypeRows, expression_type_rows};
+use @vesper/ffi-lowering::{S, S_PINNED};
+use self::generated::ast_sym;
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -127,6 +131,7 @@ pub struct W {
     marks: ChunkSeq[u64],
     // the first error: its span and message
     has_err: bool,
+    held_across_call: bool,
     err_start: u32,
     err_end: u32,
     msg: ChunkSeq[u8],
@@ -227,6 +232,7 @@ pub fn w_new(inout ast.{names}: Ast) -> W {
         bind_tys: ChunkSeq::new[u32](),
         marks: ChunkSeq::new[u64](),
         has_err: false,
+        held_across_call: false,
         err_start: 0,
         err_end: 0,
         msg: ChunkSeq::new[u8](),
@@ -1009,7 +1015,8 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
                     {
                         found = node.b;
                     }
-                    if found != NONE {
+                    if found != NONE && !walk.has_err {
+                        walk.held_across_call = true;
                         refuse_view(
                             in ast,
                             inout walk,
@@ -1265,6 +1272,112 @@ fn methods_of(in ast: Ast, item: ItemNode) -> u32 {
         };
     }
     0
+}
+
+// Read one checked type without discarding a known outer constructor
+// when a nested argument is unnamed.
+fn checked_type(in rows: TypeRows, inout at: u64, inout ast.{names}: Ast, inout walk: W) -> u32 {
+    let tag = u64_at(in rows.words.as_slice(), at);
+    at = at +% 1;
+    if tag != TYPE_ROW_NAMED && tag != TYPE_ROW_TUPLE {
+        return OTHER;
+    }
+    let mut name = NONE;
+    let mut kind = TK_TUPLE;
+    if tag == TYPE_ROW_NAMED {
+        kind = TK_NAMED;
+        let start = u64_at(in rows.words.as_slice(), at);
+        let len = u64_at(in rows.words.as_slice(), at +% 1);
+        at = at +% 2;
+        let bytes = rows.text.as_slice();
+        match String::from_utf8(in bytes[start..(start +% len)]) {
+            Option::Some(text) => name = sym(inout ast, in text.as_str()),
+            Option::None => return OTHER,
+        }
+    }
+    let count = u64_at(in rows.words.as_slice(), at);
+    at = at +% 1;
+    let mut items = take_vector[u32](inout walk.work.ids);
+    for i in 0..count {
+        let item = checked_type(in rows, inout at, inout ast, inout walk);
+        items.push(item);
+    }
+    let resolved = walk.ty(kind, name, in items);
+    return_vector[u32](inout walk.work.ids, sink items);
+    resolved
+}
+
+// Expression arena order is not source order. The walk binary-searches
+// by span, so query the checker in sorted order and keep that order.
+fn record_types(in source: Str, inout ast: Ast, inout walk: W) -> bool {
+    let mut spans = ChunkSeq::new[SpanRow]();
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.start < e.end {
+            spans.push(SpanRow { start: w64(e.start), end: w64(e.end), ty: NONE });
+        }
+    }
+    sort_span_rows(inout spans);
+    let mut sites = take_vector[u64](inout walk.work.words);
+    for span in spans.as_slice() {
+        sites.push(span.start);
+        sites.push(span.end);
+    }
+    let checked = expression_type_rows(in source, in ast, in sites);
+    return_vector[u64](inout walk.work.words, sink sites);
+    let rows = match checked {
+        Option::Some(typed) => typed,
+        Option::None => return false,
+    };
+    let mut at: u64 = 0;
+    for span in spans.as_slice() {
+        let ty = checked_type(in rows, inout at, inout ast, inout walk);
+        walk.record(span.start, span.end, ty);
+    }
+    true
+}
+
+// A mapping can appear without Pinned. Both kinds of storage need the
+// complete walk, including through inferred locals and nested patterns.
+pub enum BufferCheck {
+    Safe,
+    Untyped,
+    Misuse,
+    HeldAcrossCall,
+}
+
+pub fn typed_buffers(in source: Str, inout ast: Ast, in state: S) -> BufferCheck {
+    let mut present = state.pinned;
+    for handle in state.gen_handles.as_slice() {
+        if handle.mapping != NONE {
+            present = true;
+            break;
+        }
+    }
+    if !present {
+        return BufferCheck::Safe;
+    }
+    let mut walk = w_new(inout ast);
+    if state.pinned {
+        walk.add_buffer(ast_sym(inout ast, in state, S_PINNED));
+    }
+    for handle in state.gen_handles.as_slice() {
+        if handle.mapping != NONE {
+            walk.add_buffer(ast_sym(inout ast, in state, handle.name));
+        }
+    }
+    if !record_types(in source, inout ast, inout walk) {
+        return BufferCheck::Untyped;
+    }
+    if check_buffers(in ast, inout walk) {
+        if walk.held_across_call {
+            BufferCheck::HeldAcrossCall
+        } else {
+            BufferCheck::Misuse
+        }
+    } else {
+        BufferCheck::Safe
+    }
 }
 
 // `buffers::check`: refuses every use of a pinned buffer's or a mapping's

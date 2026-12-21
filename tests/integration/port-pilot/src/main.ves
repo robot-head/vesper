@@ -1,0 +1,99 @@
+// Each host process invokes one named test and streams its raw result
+// values. Missing, incomplete and unexpected observations fail closed.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper-test/host::{CASE, transcript};
+use self::api::{DIGITS, api_case, digits};
+use self::arrays::{arrays, arrays_case};
+use self::atoms::{atoms, atoms_case};
+use self::divergence::{DIVERGENCE, divergence};
+use self::fnptrs::callbacks;
+use self::gauge::{gauge, gauge_case};
+use self::kit::kit_case;
+use self::kit_memory::{MEMORY, balanced};
+use self::widen::{bank, widen_case};
+
+const PORT: Str = "VESPER_PILOT_PORT";
+const PORT_ENABLED: Str = "true";
+const DIAGNOSTIC_BYTES: u64 = 65536;
+
+fn golden(in name: Str, port: bool) -> Option[String] eff [Alloc] {
+    if let Option::Some(value) = api_case(in name, port) {
+        return Option::Some(value);
+    }
+    if let Option::Some(value) = gauge_case(in name) {
+        return Option::Some(value);
+    }
+    if let Option::Some(value) = widen_case(in name) {
+        return Option::Some(value);
+    }
+    if let Option::Some(value) = arrays_case(in name) {
+        return Option::Some(value);
+    }
+    if let Option::Some(value) = atoms_case(in name) {
+        return Option::Some(value);
+    }
+    kit_case(in name)
+}
+
+fn accepts(in name: Str, port: bool, in trace: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
+    if let Option::Some(ok) = callbacks(in name, in trace) {
+        return ok;
+    }
+    if let Option::Some(ok) = gauge(in name, in trace) {
+        return ok;
+    }
+    if let Option::Some(ok) = bank(in name, in trace) {
+        return ok;
+    }
+    if let Option::Some(ok) = arrays(in name, in trace) {
+        return ok;
+    }
+    if let Option::Some(ok) = atoms(in name, in trace) {
+        return ok;
+    }
+    if name == MEMORY {
+        return balanced(in trace);
+    }
+    if name == DIGITS {
+        return digits(in trace);
+    }
+    let expected = match golden(in name, port) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    match_output(in trace, in expected.as_bytes(), in "", false) == GoldenVerdict::Matches
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if let Option::Some(_) = var(in DIVERGENCE) {
+        return if divergence() { 0 } else { 1 };
+    }
+    let name = match var(in CASE) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let port = match var(in PORT) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let trace = match transcript() {
+        Option::Some(bytes) => bytes,
+        Option::None => return 1,
+    };
+    if accepts(in name.as_str(), port.as_str() == PORT_ENABLED, in trace.as_slice()) {
+        return 0;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in name.as_bytes());
+        write_stderr(in " rejected observations\n".as_bytes());
+        if trace.len() <= DIAGNOSTIC_BYTES {
+            write_stderr(in trace.as_slice());
+        }
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    1
+}

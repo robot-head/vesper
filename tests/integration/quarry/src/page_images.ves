@@ -1,0 +1,244 @@
+// Build the expected little-endian images separately from the host codec.
+use @vesper-std/bytes::{push_u32_le, push_u64_le, read_u32_le};
+use self::ops::PAGE_BYTES;
+use self::page_layout::MAX_SLOTS;
+use self::page_wire::{
+    CHECKSUM,
+    COUNT_AT,
+    CRC_AT,
+    DECODE,
+    FREE_AT,
+    HEADER,
+    IMAGE,
+    INSERT,
+    INSERT_BORROWED,
+    META,
+    RELOAD,
+    SLOT,
+    command,
+    compare,
+    create,
+    empty,
+    expect_record,
+    filled,
+    record,
+    set16,
+    sign,
+    update,
+};
+
+pub const ROUND_CASE: Str = "exact_little_endian_header_and_actual_record_roundtrip";
+pub const FULL_CASE: Str = "full_pages_and_rejected_updates_preserve_exact_bytes";
+pub const MAX_CASE: Str = "maximum_slot_directory_is_bounded_and_checked";
+pub const FRAGMENT_CASE: Str = "fragmented_valid_pages_are_compacted_without_changing_slot_identity";
+pub const MAX_RECORD: u64 = 16348;
+const FIXTURE_ID: u64 = 0x0807060504030201;
+const FIXTURE_SIBLING: u32 = 0x0c0b0a09;
+const COUNT_BITS: u64 = 16;
+const SLOT_LEN: u64 = 2;
+const KIND: u32 = 1;
+const FIRST: Str = "Ok(0)\n";
+const SECOND: Str = "Ok(1)\n";
+const CHANGED: Str = "Ok(())\n";
+const REJECTED: Str = "Err(Full)\n";
+const BAD_SLOT: Str = "Err(SlotOutOfBounds)\n";
+const BAD_SIZE: Str = "Err(RecordSize)\n";
+const REPLACEMENT: Str = "a much longer replacement";
+const GAP: u64 = 100;
+const INITIAL_LENGTH: u64 = 6;
+
+fn put(inout image: ChunkSeq[u8], at: u64, in value: Slice[u8]) {
+    for i in 0..value.len() {
+        let _ = image.try_set(at +% i, value.try_get(i).unwrap_or(0));
+    }
+}
+
+fn add_record(inout image: ChunkSeq[u8], slot: u64, start: u64, in value: Slice[u8]) {
+    let at = HEADER +% slot *% SLOT;
+    set16(inout image, at, start);
+    set16(inout image, at +% SLOT_LEN, value.len());
+    put(inout image, start, in value);
+}
+
+fn blank(id: u64, sibling: u32) -> ChunkSeq[u8] {
+    let mut image = ChunkSeq::with_capacity[u8](PAGE_BYTES);
+    push_u64_le(inout image, 0);
+    push_u64_le(inout image, id);
+    push_u32_le(inout image, 0);
+    push_u32_le(inout image, wrapping_u32(PAGE_BYTES << COUNT_BITS));
+    push_u32_le(inout image, KIND);
+    push_u32_le(inout image, sibling);
+    for _ in HEADER..PAGE_BYTES {
+        image.push(0);
+    }
+    image
+}
+
+pub fn populated(id: u64, sibling: u32, in first: Slice[u8], in second: Slice[u8]) -> ChunkSeq[u8] {
+    let mut image = blank(id, sibling);
+    let mut start = PAGE_BYTES;
+    let mut count = 0u64;
+    if !first.is_empty() {
+        start = start -% first.len();
+        add_record(inout image, count, start, in first);
+        count = count +% 1;
+    }
+    if !second.is_empty() {
+        start = start -% second.len();
+        add_record(inout image, count, start, in second);
+        count = count +% 1;
+    }
+    set16(inout image, COUNT_AT, count);
+    set16(inout image, FREE_AT, start);
+    sign(inout image);
+    image
+}
+
+fn snapshot(inout input: ChunkSeq[u8], inout answer: ChunkSeq[u8], in bytes: ChunkSeq[u8]) {
+    empty(inout input, in IMAGE);
+    answer.extend(in bytes.as_slice());
+}
+
+pub fn roundtrip() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    let mut extra = filled(4, 0);
+    let _ = extra.try_set(1, 255);
+    let _ = extra.try_set(3, 42);
+    create(inout input, FIXTURE_ID, FIXTURE_SIBLING);
+    let initial = populated(FIXTURE_ID, FIXTURE_SIBLING, in "".as_bytes(), in "".as_bytes());
+    snapshot(inout input, inout answer, in initial);
+    empty(inout input, in META);
+    answer.extend(in "16352 0 202050057\n".as_bytes());
+    command(inout input, in INSERT, in "hello".as_bytes());
+    command(inout input, in INSERT, in extra.as_slice());
+    answer.extend(in FIRST.as_bytes());
+    answer.extend(in SECOND.as_bytes());
+    record(inout input, 0);
+    record(inout input, 1);
+    expect_record(inout answer, in "hello".as_bytes());
+    expect_record(inout answer, in extra.as_slice());
+    update(inout input, 0, in REPLACEMENT.as_bytes());
+    answer.extend(in CHANGED.as_bytes());
+    record(inout input, 0);
+    record(inout input, 1);
+    expect_record(inout answer, in REPLACEMENT.as_bytes());
+    expect_record(inout answer, in extra.as_slice());
+    update(inout input, 0, in "x".as_bytes());
+    answer.extend(in CHANGED.as_bytes());
+    let final_page = populated(FIXTURE_ID, FIXTURE_SIBLING, in "x".as_bytes(), in extra.as_slice());
+    snapshot(inout input, inout answer, in final_page);
+    empty(inout input, in RELOAD);
+    answer.extend(in "ok\n".as_bytes());
+    snapshot(inout input, inout answer, in final_page);
+    record(inout input, 0);
+    expect_record(inout answer, in "x".as_bytes());
+    let crc = read_u32_le(in final_page.as_slice(), CRC_AT).unwrap_or(0);
+    empty(inout input, in CHECKSUM);
+    push_u32_le(inout answer, crc);
+    push_u32_le(inout answer, crc);
+    compare(in ROUND_CASE, in input, in answer.as_slice())
+}
+
+pub fn full_pages() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut input = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    let source = filled(MAX_RECORD, 17);
+    let untouched = filled(MAX_RECORD, 17);
+    let limit = populated(2, 0, in source.as_slice(), in "".as_bytes());
+    create(inout input, 2, 0);
+    command(inout input, in INSERT_BORROWED, in source.as_slice());
+    answer.extend(in FIRST.as_bytes());
+    answer.extend(in untouched.as_slice());
+    empty(inout input, in META);
+    answer.extend(in "0 1 0\n".as_bytes());
+    command(inout input, in INSERT, in "x".as_bytes());
+    answer.extend(in REJECTED.as_bytes());
+    snapshot(inout input, inout answer, in limit);
+    update(inout input, 1, in "x".as_bytes());
+    answer.extend(in BAD_SLOT.as_bytes());
+    snapshot(inout input, inout answer, in limit);
+    update(inout input, 0, in "".as_bytes());
+    answer.extend(in BAD_SIZE.as_bytes());
+    snapshot(inout input, inout answer, in limit);
+    let oversized = filled(MAX_RECORD +% 1, 0);
+    update(inout input, 0, in oversized.as_slice());
+    answer.extend(in BAD_SIZE.as_bytes());
+    snapshot(inout input, inout answer, in limit);
+    update(inout input, 0, in "small".as_bytes());
+    answer.extend(in CHANGED.as_bytes());
+    empty(inout input, in META);
+    answer.extend(in "16343 1 0\n".as_bytes());
+    command(inout input, in INSERT, in "reclaimed capacity".as_bytes());
+    answer.extend(in SECOND.as_bytes());
+    let a = filled(8000, 1);
+    let b = filled(8000, 2);
+    let c = filled(9000, 3);
+    create(inout input, 2, 0);
+    command(inout input, in INSERT, in a.as_slice());
+    command(inout input, in INSERT, in b.as_slice());
+    answer.extend(in FIRST.as_bytes());
+    answer.extend(in SECOND.as_bytes());
+    update(inout input, 0, in c.as_slice());
+    answer.extend(in REJECTED.as_bytes());
+    let before = populated(2, 0, in a.as_slice(), in b.as_slice());
+    snapshot(inout input, inout answer, in before);
+    source.as_slice().eq(in untouched.as_slice())
+        && compare(in FULL_CASE, in input, in answer.as_slice())
+}
+
+pub fn maximum_slots() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut image = blank(9, 0);
+    set16(inout image, COUNT_AT, MAX_SLOTS);
+    set16(inout image, FREE_AT, PAGE_BYTES -% MAX_SLOTS);
+    for i in 0..MAX_SLOTS {
+        let slot = HEADER +% i *% SLOT;
+        let start = PAGE_BYTES -% i -% 1;
+        set16(inout image, slot, start);
+        set16(inout image, slot +% SLOT_LEN, 1);
+        let _ = image.try_set(start, wrapping_u8(i));
+    }
+    sign(inout image);
+    let mut input = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    command(inout input, in DECODE, in image.as_slice());
+    empty(inout input, in META);
+    answer.extend(in "ok\n2 3270 0\n".as_bytes());
+    record(inout input, wrapping_u16(MAX_SLOTS -% 1));
+    push_u32_le(inout answer, 1);
+    answer.push(wrapping_u8(MAX_SLOTS -% 1));
+    command(inout input, in INSERT, in "x".as_bytes());
+    answer.extend(in REJECTED.as_bytes());
+    snapshot(inout input, inout answer, in image);
+    compare(in MAX_CASE, in input, in answer.as_slice())
+}
+
+pub fn fragmented() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut raw = populated(4, 8, in "abc".as_bytes(), in "def".as_bytes());
+    let start = PAGE_BYTES -% INITIAL_LENGTH -% GAP;
+    put(inout raw, start, in "def".as_bytes());
+    set16(inout raw, HEADER +% SLOT, start);
+    set16(inout raw, FREE_AT, start);
+    sign(inout raw);
+    let mut input = ChunkSeq::new[u8]();
+    let mut answer = ChunkSeq::new[u8]();
+    command(inout input, in DECODE, in raw.as_slice());
+    answer.extend(in "ok\n".as_bytes());
+    record(inout input, 0);
+    record(inout input, 1);
+    expect_record(inout answer, in "abc".as_bytes());
+    expect_record(inout answer, in "def".as_bytes());
+    empty(inout input, in META);
+    answer.extend(in "16238 2 8\n".as_bytes());
+    update(inout input, 0, in "ab".as_bytes());
+    answer.extend(in CHANGED.as_bytes());
+    empty(inout input, in META);
+    answer.extend(in "16339 2 8\n".as_bytes());
+    record(inout input, 0);
+    record(inout input, 1);
+    expect_record(inout answer, in "ab".as_bytes());
+    expect_record(inout answer, in "def".as_bytes());
+    empty(inout input, in RELOAD);
+    answer.extend(in "ok\n".as_bytes());
+    compare(in FRAGMENT_CASE, in input, in answer.as_slice())
+}

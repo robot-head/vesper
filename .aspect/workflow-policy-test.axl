@@ -148,9 +148,9 @@ def _linux_checks_run_bazel_via_aspect(h):
     flow = h.workflow("linux-checks.yml")
     jobs = flow["jobs"]
     lanes = {
-        "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests",
-        "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay",
-        "Stage 2 runner tests": "--test_tag_filters=stage2_runner,-lean_replay",
+        "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_executable,-hybrid_tests",
+        "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-lean_replay",
+        "Stage 2 runner tests": "",
         "Hybrid driver tests": "--test_tag_filters=hybrid_tests,-lean_replay",
         "Lean replay": "",
         "Lean replay 2": "",
@@ -201,6 +201,10 @@ def _linux_checks_run_bazel_via_aspect(h):
         _require(all(["\n" not in command for command in commands]), name)
         _require(all([not command.startswith("./.git/vesper-aspect") for command in commands]), name)
         lane = lanes[name]
+        if name == "Test all targets":
+            _contains("aspect ci test-loom-cas", commands)
+        if name == "Lean replay":
+            _contains("aspect acceptance test-forge-provenance", commands)
         if lane:
             tests = _unique([command for command in commands if command.startswith("aspect ci bazel-tests -- ")])
             _contains("--config=ci --config=gha --config=ci_opt", tests)
@@ -212,6 +216,8 @@ def _linux_checks_run_bazel_via_aspect(h):
             _contains(lane, tests.split())
             # Every lane selects //....
             _require(tests.endswith(" //..."))
+        elif name == "Stage 2 runner tests":
+            _contains("aspect acceptance test-native-objects", commands)
         elif name in ("Lean replay", "Lean replay 2"):
             # The model validation and replays take more than an hour, so they
             # are split over two checks: each
@@ -255,6 +261,8 @@ def _bootstrap_workflows_invoke_native_tasks(h):
     _absent("rustup", "\n".join([step.get("run", "") for step in stage1["stage1"]["steps"]]))
     _contains("aspect ci install-lean", [step.get("run") for step in stage1["stage0-two-seed"]["steps"]])
     _contains("aspect ci install-wasmtime", [step.get("run") for step in stage2["steps"]])
+    for task in ("test-stage2-fixed-point", "test-wasm-probes"):
+        _contains("aspect acceptance " + task, [step.get("run") for step in stage2["steps"]])
     verified = _first([step for step in stage2["steps"] if step.get("run") == "aspect bootstrap stage2 -- which"])
     _equal(verified["env"]["WASMTIME_BIN"], "${{ runner.temp }}/wasmtime/wasmtime")
 
@@ -456,8 +464,8 @@ def _linux_check_budgets_fit_a_github_runner(h):
     # Building everything four actions at a time starves the runner.
     _contains("--config=gha_all", everything)
     _contains("--test_tag_filters=-lean_replay,-self_host", everything)
-    _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests", everything)
-    _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-stage2_executable,-hybrid_tests", everything)
+    _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_executable,-hybrid_tests", everything)
+    _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_executable,-hybrid_tests", everything)
     # Split self-host and codegen checks would compare Stage 2 with the Rust
     # compiler, which main does not have, so none of them is a job.
     for name in ("Self-host differentials", "Self-host differentials 2", "Self-host differentials 3", "Self-host differentials 4",
@@ -465,14 +473,12 @@ def _linux_check_budgets_fit_a_github_runner(h):
                  "Self-host codegen differentials 2", "Self-host codegen differentials 3",
                  "Self-host codegen differentials 4"):
         _require(name not in jobs)
-    # The Stage 2 gate, seed_runner and stage2_executable would take "Test all
-    # targets" past the hour, so they run on runners of their own.
+    # Native object checks and the Wasm probes run on separate runners.
     gate = command("Stage 2 gate tests")
     _contains("--build_tests_only", gate)
-    _contains("--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay", gate)
-    runner = command("Stage 2 runner tests")
-    _contains("--build_tests_only", runner)
-    _contains("--test_tag_filters=stage2_runner,-lean_replay", runner)
+    _contains("--test_tag_filters=stage2_gate,-lean_replay", gate)
+    runner = jobs["Stage 2 runner tests"]
+    _equal(runner["env"]["BAZEL_FLAGS"].split(), ["--config=ci", "--config=gha", "--config=ci_opt"])
     # stage2_builder and stage2_executable compare against a Cranelift
     # reference compiler, which is built by hand, so no check runs them.
     for name in ("Stage 2 builder differentials", "Stage 2 executable test"):
@@ -484,7 +490,7 @@ def _linux_check_budgets_fit_a_github_runner(h):
     # With four actions at once the check loses its runner after about
     # an hour, as "Test all targets" does, so it builds two at a time too.
     _contains("--config=gha_all", hybrid)
-    for name in ("Stage 2 gate tests", "Stage 2 runner tests", "Hybrid driver tests"):
+    for name in ("Stage 2 gate tests", "Hybrid driver tests"):
         # Per-target times, to balance the split on.
         _contains("--test_summary=short", command(name))
         _contains("--config=ci_opt", command(name).split())

@@ -1,0 +1,155 @@
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+
+const LINEAR: Str = "reverse_watch_agrees_with_linear_scan_in_logarithmic_probes";
+const NATIVE: Str = "native_reverse_watch_matches_ordered_and_interleaved_places";
+const ORDER: Str = "unordered_input_is_rejected_or_sorted_with_a_reason";
+const REVERSED: Str = "OutOfOrder { previous: 5, got: 2 }";
+const REASON: Str = "\"merged from two shard rings\"";
+const MOVED: Str = "(4, 4)";
+const DUPLICATE_SEQ: Str = "DuplicateSeq { lamport_seq: 3 }";
+const SNAPSHOT_ORDER: Str = "SnapshotOutOfOrder {";
+const ABSENT: Str = "None";
+
+const COUNT: u64 = 50000;
+const SNAP_INTERVAL: u64 = 97;
+const QUERIES: u64 = 2000;
+const PATTERNS: u64 = 4;
+const DUPLICATE: u64 = 1;
+const REJECT_ORDER: u64 = 2;
+const BAD_EPOCH: u64 = 3;
+const SEARCHES: u64 = 2;
+
+fn bound(count: u64) -> u64 {
+    let mut remaining = count;
+    let mut depth: u64 = 0;
+    while remaining != 0 {
+        remaining = remaining >> 1;
+        depth = depth +% 1;
+    }
+    SEARCHES *% (depth +% 1)
+}
+
+copy struct Write {
+    seq: u64,
+    fiber: u64,
+    place: u64,
+    epoch: u64,
+    start: u64,
+}
+
+// Writes arrive in increasing Lamport order. Each entry retains the last
+// snapshot in scope at that write, so a reverse scan answers both queries.
+fn scan(in writes: Slice[Write], inout r: Reader, in data: Slice[u8]) -> bool {
+    let place = number(inout r, in data);
+    let before = number(inout r, in data);
+    let mut i = writes.len();
+    while i > 0 {
+        i = i -% 1;
+        let w = match writes.try_get(i) {
+            Option::Some(entry) => entry,
+            Option::None => return false,
+        };
+        if w.seq < before && w.place == place {
+            return flag(inout r, in data, true)
+                && flag(inout r, in data, true)
+                && number(inout r, in data) == w.epoch
+                && number(inout r, in data) == w.start
+                && number(inout r, in data) == 0
+                && number(inout r, in data) == w.seq
+                && number(inout r, in data) == w.fiber
+                && number(inout r, in data) == w.place
+                && number(inout r, in data) == i;
+        }
+    }
+    flag(inout r, in data, false)
+}
+
+fn linear (count: u64, inout r: Reader, in data: Slice[u8]) -> bool {
+    let mut writes = ChunkSeq::with_capacity[Write](count);
+    let mut epoch: u64 = 0;
+    let mut start: u64 = 0;
+    let mut next: u64 = 0;
+    let mut previous: u64 = 0;
+    for i in 0..count {
+        if i == next {
+            epoch = epoch +% 1;
+            start = number(inout r, in data);
+            if start <= previous {
+                return false;
+            }
+            next = next +% SNAP_INTERVAL;
+        }
+        let seq = number(inout r, in data);
+        let fiber = number(inout r, in data);
+        let place = number(inout r, in data);
+        if seq <= previous || seq <= start {
+            return false;
+        }
+        previous = seq;
+        writes.push(Write { seq, fiber, place, epoch, start });
+    }
+    let max_probes = bound(count);
+    for _ in 0..QUERIES {
+        if !scan(in writes.as_slice(), inout r, in data) || number(inout r, in data) > max_probes {
+            return false;
+        }
+    }
+    true
+}
+
+fn native_patterns(inout r: Reader, in data: Slice[u8]) -> bool {
+    let max_probes = bound(COUNT);
+    for _ in 0..PATTERNS {
+        let mut next: u64 = 0;
+        for i in 0..COUNT {
+            if i == next
+                && (number(inout r, in data) != 0 || number(inout r, in data) != BAD_EPOCH)
+            {
+                return false;
+            }
+            if number(inout r, in data) != 0 {
+                return false;
+            }
+            if i == next {
+                if number(inout r, in data) != DUPLICATE
+                    || number(inout r, in data) != REJECT_ORDER
+                {
+                    return false;
+                }
+                next = next +% SNAP_INTERVAL;
+            }
+        }
+        if number(inout r, in data) != COUNT || number(inout r, in data) > max_probes {
+            return false;
+        }
+        for _ in 0..QUERIES {
+            if !same(inout r, in data) || number(inout r, in data) > max_probes {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn timeline(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == LINEAR {
+        return linear (10, inout r, in data)
+            && linear (1000, inout r, in data)
+            && linear (COUNT, inout r, in data);
+    }
+    if name == NATIVE {
+        return native_patterns(inout r, in data);
+    }
+    name == ORDER
+        && text(inout r, in data, in REVERSED)
+        && number(inout r, in data) == 1
+        && text(inout r, in data, in REASON)
+        && text(inout r, in data, in MOVED)
+        && number(inout r, in data) == 5
+        && text(inout r, in data, in DUPLICATE_SEQ)
+        && flag(inout r, in data, true)
+        && variant(inout r, in data, in SNAPSHOT_ORDER)
+        && variant(inout r, in data, in SNAPSHOT_ORDER)
+        && text(inout r, in data, in ABSENT)
+}

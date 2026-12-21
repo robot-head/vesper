@@ -37,7 +37,7 @@ It proves, about these Lean definitions:
 
 It is **not** a proof about the Rust code, the BBRv3 state machine (how the
 window and pacing rate are chosen), rate sampling, or real pacing hardware.
-The Rust test `crates/vesper-warp-bbr/tests/lean_model.rs` compares these
+The test `tests/integration/warp-bbr/src/lean_model.ves` compares these
 definitions with the Rust functions on concrete inputs (a differential test,
 not a refinement proof).
 -/

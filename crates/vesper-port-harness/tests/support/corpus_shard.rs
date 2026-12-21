@@ -63,17 +63,26 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decision::accepted;
+    use serde_json::json;
+
+    const CORPUS: usize = 465;
+    const JIT_STEP: usize = 4;
 
     #[test]
     fn unsharded_runs_every_case() {
         let shard = Shard::parse(None, None);
-        assert!((0..465).all(|i| shard.contains(i)));
+        let visits: Vec<_> = (0..CORPUS)
+            .map(|i| usize::from(shard.contains(i)))
+            .collect();
+        accepted("shard_visits", json!([visits]));
     }
 
     #[test]
     fn shards_partition_corpus_exactly_once() {
+        let mut rows = Vec::new();
         for total in [1, 2, 4, 7, 16] {
-            let mut visits = vec![0; 465];
+            let mut visits = vec![0; CORPUS];
             for index in 0..total {
                 let shard = Shard::parse(Some(&index.to_string()), Some(&total.to_string()));
                 for (i, count) in visits.iter_mut().enumerate() {
@@ -82,21 +91,27 @@ mod tests {
                     }
                 }
             }
-            assert!(visits.iter().all(|count| *count == 1));
+            rows.push(visits);
         }
+        accepted("shard_partition", json!(rows));
     }
 
     #[test]
     fn jit_samples_are_balanced_across_shards() {
+        let mut rows = Vec::new();
         for total in [2, 3, 4, 7] {
             let counts: Vec<_> = (0..total)
                 .map(|index| {
                     let shard = Shard { index, total };
-                    (0..465).step_by(4).filter(|i| shard.contains(*i)).count()
+                    (0..CORPUS)
+                        .step_by(JIT_STEP)
+                        .filter(|i| shard.contains(*i))
+                        .count()
                 })
                 .collect();
-            assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1);
+            rows.push(counts);
         }
+        accepted("shard_samples", json!(rows));
     }
 
     #[test]
@@ -106,26 +121,43 @@ mod tests {
             seen.extend(Shard { index, total: 3 }.keep(0..50));
         }
         seen.sort();
-        assert_eq!(seen, (0..50).collect::<Vec<_>>());
-        assert_eq!(Shard { index: 0, total: 1 }.keep(0..7).count(), 7);
-        assert_eq!(Shard { index: 1, total: 4 }.share(21), 5);
+        let count = Shard { index: 0, total: 1 }.keep(0..7).count();
+        let share = Shard { index: 1, total: 4 }.share(21);
+        accepted(
+            "shard_keep",
+            json!({"seen":seen,"count":count,"share":share}),
+        );
+    }
+
+    fn observed_panic(index: Option<&str>, total: Option<&str>) -> Option<String> {
+        let error = std::panic::catch_unwind(|| Shard::parse(index, total)).err()?;
+        error
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).to_owned()))
     }
 
     #[test]
-    #[should_panic(expected = "invalid corpus shard")]
     fn rejects_out_of_range_index() {
-        Shard::parse(Some("4"), Some("4"));
+        accepted(
+            "shard_invalid",
+            json!({"panic":observed_panic(Some("4"),Some("4"))}),
+        );
     }
 
     #[test]
-    #[should_panic(expected = "invalid corpus shard")]
     fn rejects_zero_shards() {
-        Shard::parse(Some("0"), Some("0"));
+        accepted(
+            "shard_invalid",
+            json!({"panic":observed_panic(Some("0"),Some("0"))}),
+        );
     }
 
     #[test]
-    #[should_panic(expected = "must be set together")]
     fn rejects_partial_configuration() {
-        Shard::parse(None, Some("4"));
+        accepted(
+            "shard_partial",
+            json!({"panic":observed_panic(None,Some("4"))}),
+        );
     }
 }

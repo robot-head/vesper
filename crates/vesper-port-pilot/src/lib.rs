@@ -3,8 +3,8 @@
 //! The public API below has two implementations: Rust (`src/reference.rs`,
 //! the default) and Vesper (`vesper/pilot.ves`, under the `vesper-port`
 //! feature, reached through the generated `port/binding.rs`). The tests
-//! in `tests/` are written against the API only, so they run unchanged
-//! against both builds. That is the recipe every crate port follows
+//! in `tests/integration/port-pilot` use the observers in `tests/host/` to
+//! exercise the public API on both builds. The recipe is in
 //! (`docs/maintenance/porting-a-crate.md`).
 pub use vesper_port_abi::{ArithOverflow, RuntimeError};
 

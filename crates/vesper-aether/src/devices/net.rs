@@ -295,14 +295,14 @@ impl NetDevice {
     }
 
     /// One transmitted chain, outside the queues.
-    /// Exposed for `tests/net_port.rs`.
+    /// Exposed for `tests/host/net_port.rs`.
     #[doc(hidden)]
     pub fn transmit_for_port_test(&mut self, readable: &[u8]) {
         self.transmit(readable);
     }
 
     /// One control command, outside the queues.
-    /// Exposed for `tests/net_port.rs`.
+    /// Exposed for `tests/host/net_port.rs`.
     #[doc(hidden)]
     pub fn control_for_port_test(&mut self, readable: &[u8]) -> u8 {
         self.control(readable)

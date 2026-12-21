@@ -1,0 +1,119 @@
+// Bazel supplies three genuine libtest executables linked against edited
+// libraries. A failed launch or an unexpected test failure is insufficient.
+use @vesper-std/bytes::views::find;
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, canonicalize, write_stderr};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
+
+pub const DIVERGENCE: Str = "VESPER_PILOT_DIVERGENCE";
+const SCRATCH: Str = "TEST_TMPDIR";
+const RUNNER: Str = "VESPER_PILOT_TEST";
+const API: Str = "VESPER_PORT_DIVERGENT_TEST";
+const KIT: Str = "VESPER_PORT_KIT_DIVERGENT_TEST";
+const MEMORY: Str = "VESPER_PORT_KIT_MEMORY_DIVERGENT_TEST";
+const SERIAL: Str = "--test-threads=1";
+const TIMEOUT_MS: u64 = 60000;
+const CAPTURE_BYTES: u64 = 1048576;
+const TEST_FAILURE: i64 = 101;
+const LEAK: Str = "leaked over 10^5 cycles";
+
+fn resolve(in key: Str) -> Option[String] eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
+    let bound = var(in key)?;
+    handle Fail[IoError] in {
+        let absolute = canonicalize(in bound.as_str());
+        String::from_utf8(in absolute.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn launch(in scratch: ScratchDir, in key: Str) -> Option[Captured]
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let binary = resolve(in key)?;
+    let consumer = resolve(in RUNNER)?;
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in binary.as_str(), in dir.as_str(), limits) {
+        Result::Ok(cmd) => cmd,
+        Result::Err(_) => return Option::None,
+    };
+    if set_env(inout spec, in RUNNER, in consumer.as_str()) != Result::Ok(())
+        || add_arg(inout spec, in SERIAL) != Result::Ok(())
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    match run(sink spec) {
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn contains(in data: Slice[u8], in text: Str) -> bool {
+    find(in data, in text.as_bytes()).is_some()
+}
+
+fn detected(in key: Str, in stdout: Slice[u8], in stderr: Slice[u8]) -> bool {
+    if key == API {
+        return contains(in stdout, in "test bytes_and_booleans ... FAILED")
+            && contains(in stdout, in "test gcd_matches_euclid ... ok");
+    }
+    if key == KIT {
+        return contains(in stdout, in "test sequence_results ... FAILED")
+            && contains(in stdout, in "test slice_parameters ... FAILED")
+            && contains(in stdout, in "test strings ... FAILED")
+            && contains(in stdout, in "test owned_handles ... FAILED")
+            && contains(in stdout, in "test linear_handles ... FAILED")
+            && contains(in stdout, in "test recursive_enum_handles ... FAILED")
+            && contains(in stdout, in "test generic_instances ... FAILED")
+            && contains(in stdout, in "test vsys_imports ... FAILED")
+            && contains(in stdout, in "test pattern_sink_closure ... ok");
+    }
+    key == MEMORY && (contains(in stdout, in LEAK) || contains(in stderr, in LEAK))
+}
+
+fn check(in scratch: ScratchDir, in key: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let output = match launch(in scratch, in key) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited
+            && status.code == TEST_FAILURE
+            && !output.truncated
+            && detected(
+                in key,
+                in output.stdout_bytes.as_slice(),
+                in output.stderr_bytes.as_slice(),
+            )
+        {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in output.stdout_bytes.as_slice());
+        write_stderr(in output.stderr_bytes.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+pub fn divergence() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let parent = match resolve(in SCRATCH) {
+        Option::Some(dir) => dir,
+        Option::None => return false,
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(dir) => dir,
+        Result::Err(_) => return false,
+    };
+    let valid = check(in scratch, in API)
+        && check(in scratch, in KIT)
+        && check(in scratch, in MEMORY);
+    close(sink scratch) == Result::Ok(()) && valid
+}

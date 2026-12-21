@@ -21,8 +21,10 @@ use @vesper/check-data::types::{TyKind, debug_type};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::lowered_run_source;
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
+use @vesper/place-ir-lower::effect_args::allocation_marker;
 use @vesper/place-ir-lower::lower::L;
 use @vesper/place-ir::codes::{Op, Tag};
+use @vesper/place-ir::vector::IO_PREFIX;
 use @vesper/run::{
     AT_COMPARE_EXCHANGE,
     AT_FETCH_ADD,
@@ -43,7 +45,7 @@ use @vesper/run::{
     unsigned_division_fault,
 };
 use self::bindings::{Bindings, empty_bindings};
-use self::float_modes::float_mode_words;
+use self::float_modes::{float_mode_words, row_of_function};
 use self::sites::{Sites, ViewBinds, effect_sites_with_bindings, empty_sites, view_binds};
 use self::slot_labels::put_formal_slot_labels;
 pub use @vesper/run::{
@@ -172,8 +174,15 @@ fn needs_site(
     if views.is_view(ii) {
         return true;
     }
-    if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+    if inst.op == Op::Handle
+        || inst.op == Op::Closure
+        || inst.op == Op::Try
+        || inst.op == Op::Vector
+    {
         return true;
+    }
+    if inst.op == Op::Seq {
+        return names.has_prefix(p.pool_row(p.op(inst.a)).label, in IO_PREFIX.as_bytes());
     }
     if inst.op == Op::Call {
         let callee = n32(p.op(inst.a));
@@ -436,8 +445,8 @@ pub fn lowered_jit_entry_error(in l: L, in entry: Str) -> Str {
     entry_error(in l, in entry, true, in no_imports, inout bindings.host_effects)
 }
 
-// The only effects supplied by the native host are the linear effects of
-// this package's checked descriptors. Labels and open rows are not handled.
+// The native host supplies the linear effects of this package's checked
+// descriptors. A static heap grant needs no host binding.
 pub fn imported_jit_entry_error(
     in l: L,
     in entry: Str,
@@ -479,8 +488,8 @@ fn entry_error(
                 return JIT_ENTRY_RESULT;
             }
         }
-        let row = l.ctx.types.row(f.effects);
-        if row.tail != 0 || (row.n != 0 && imports.is_empty()) {
+        let row = l.ctx.types.row(row_of_function(in l, i, f.effects));
+        if row.tail != 0 {
             return if jit {
                 JIT_ENTRY_EFFECTS
             } else {
@@ -489,7 +498,14 @@ fn entry_error(
         }
         for j in 0..w(row.n) {
             let effect = l.ctx.types.effect_at(add(w(row.a), j));
-            if effect.n != 0
+            if allocation_marker(in l.ast, in l.ctx.names, effect) {
+                continue;
+            }
+            if !jit {
+                return ENTRY_UNHANDLED_EFFECTS;
+            }
+            if imports.is_empty()
+                || effect.n != 0
                 || effect.label != 0
                 || !l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes())
                 || !l.ast.effect_decl(l.ast.effect_index(effect.name)).linear

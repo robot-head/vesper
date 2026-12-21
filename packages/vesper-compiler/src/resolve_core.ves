@@ -203,6 +203,17 @@ fn c_hint_site(env: CEnv, origin: i64) -> i64
     origin
 }
 
+fn c_set_type(env: CEnv, index: i64, ty: CType) -> CEnv
+    eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let slot = c_slot(env, index);
+    let before = CEnv { slots: env.slots, count: index, moved: env.moved };
+    let changed = c_push(
+        before,
+        CBinding { name: slot.name, ty, pass: slot.pass, branch: slot.branch },
+    );
+    CEnv { slots: changed.slots, count: env.count, moved: env.moved }
+}
+
 // A clone of a let-bound literal retains the initializer's source identity.
 // Pin all aliases together on the first concrete use. Replacing a slot with
 // c_push preserves every other slot and the ownership bitmap.
@@ -226,12 +237,7 @@ fn c_constrain(env: CEnv, a: CType, b: CType) -> CEnv
             && ((c_open_literal(a) && slot.ty.at == a.at)
                 || (c_open_literal(b) && slot.ty.at == b.at))
         {
-            let before = CEnv { slots: result.slots, count: i, moved: env.moved };
-            let changed = c_push(
-                before,
-                CBinding { name: slot.name, ty: resolved, pass: slot.pass },
-            );
-            result = CEnv { slots: changed.slots, count: env.count, moved: env.moved };
+            result = c_set_type(result, i, resolved);
         }
         i = i + 1;
     }
@@ -389,17 +395,31 @@ fn c_params_end(at: i64, named: bool, depth: i64) -> i64
     }
 }
 
-// @verify ensures result.effects >= 0 ==> result.body == c_row_end(result.effects)
-// A single explicit type parameter is represented by its declaration offset.
-fn c_type_binder(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+// The first declaration offset starts the list of type parameters.
+fn c_type_binder(at: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
     let open = c_next(c_next(c_function_head(at)));
     if c_kind(open) == lbracket_kind() {
-        let binder = c_next(open);
-        let end = c_take(c_take(binder, upper_kind()), rbracket_kind());
-        binder
+        c_next(open)
     } else {
         -1
     }
+}
+
+fn c_next_binder(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let next = c_take(at, upper_kind());
+    if c_kind(next) == comma_kind() {
+        c_next(next)
+    } else {
+        next
+    }
+}
+
+fn c_binders_end(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    let mut binder = c_next_binder(at);
+    while c_kind(binder) != rbracket_kind() {
+        binder = c_next_binder(binder);
+    }
+    c_next(binder)
 }
 
 fn c_bound_type(at: i64, cursor: i64) -> bool
@@ -411,20 +431,27 @@ fn c_bound_type(at: i64, cursor: i64) -> bool
         if at >= d.end {
             c_bound_type(at, d.end)
         } else if d.kind == fn_kind() {
-            let binder = c_type_binder(c_fn_at(d.start));
-            binder >= 0 && c_name(c_token(binder), c_token(at))
+            let mut binder = c_type_binder(c_fn_at(d.start));
+            while binder >= 0 && c_kind(binder) != rbracket_kind() {
+                if c_name(c_token(binder), c_token(at)) {
+                    return true;
+                }
+                binder = c_next_binder(binder);
+            }
+            false
         } else {
             false
         }
     }
 }
 
+// @verify ensures result.effects >= 0 ==> result.body == c_row_end(result.effects)
 fn c_signature(at: i64, named: bool, depth: i64) -> CSignature
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     let next = c_take(c_function_head(at), fn_kind());
     let next = if named { c_next(next) } else { next };
     let next = if named && c_kind(next) == lbracket_kind() {
-        c_next(c_next(c_type_binder(at)))
+        c_binders_end(c_type_binder(at))
     } else {
         next
     };
@@ -458,21 +485,60 @@ fn c_signature_tail(params: i64, named: bool, depth: i64) -> CSignature
     CSignature { params, result: ret.ty, effects, body }
 }
 
-// Rows contain only unlabelled Fail[monomorphic error type] entries.
+// The first token after one validated Alloc or Fail entry. A negative
+// cursor denotes the end of the row, including a trailing comma.
+fn c_effect_tail(end: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    if c_kind(end) == comma_kind() && c_kind(c_next(end)) != rbracket_kind() {
+        c_next(end)
+    } else {
+        -1
+    }
+}
+
+fn c_first_failure(row: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    if row < 0 || c_kind(row) == rbracket_kind() {
+        -1
+    } else if c_word(row, alloc_word()) {
+        c_first_failure(c_effect_tail(c_next(row)))
+    } else {
+        row
+    }
+}
+
+fn c_grants_alloc(row: i64) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    if row < 0 || c_kind(row) == rbracket_kind() {
+        false
+    } else if c_word(row, alloc_word()) {
+        true
+    } else {
+        let t = c_type(c_take(c_next(row), lbracket_kind()), 0);
+        c_grants_alloc(c_effect_tail(c_take(t.next, rbracket_kind())))
+    }
+}
+
+fn c_effects(row: i64) -> CEffects eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
+    CEffects { failures: c_first_failure(row), alloc: c_grants_alloc(row), inferred: row < 0 }
+}
+
+// Unlabelled Fail[monomorphic error type] and the nullary Alloc capability.
 // @verify ensures (c_kind(at) == rbracket_kind()) ==> result == (c_next(at))
 fn c_row_end(at: i64) -> i64 eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if c_kind(at) == rbracket_kind() {
         c_next(at)
-    } else if c_word(at, fail_word()) {
-        let ty = c_type(c_take(c_next(at), lbracket_kind()), 0);
-        let next = c_take(ty.next, rbracket_kind());
+    } else {
+        let next = if c_word(at, alloc_word()) {
+            c_next(at)
+        } else if c_word(at, fail_word()) {
+            let ty = c_type(c_take(c_next(at), lbracket_kind()), 0);
+            c_take(ty.next, rbracket_kind())
+        } else {
+            c_unsupported(c_rule_effect(), at)
+        };
         if c_kind(next) == comma_kind() {
             c_row_end(c_next(next))
         } else {
             c_take(next, rbracket_kind())
         }
-    } else {
-        c_unsupported(c_rule_effect(), at)
     }
 }
 
@@ -663,6 +729,8 @@ fn c_expect_type(expected: CType, actual: CType, start: i64, end: i64) -> i64
 fn c_row_has(row: i64, ty: CType) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if row < 0 || c_kind(row) == rbracket_kind() {
         false
+    } else if c_word(row, alloc_word()) {
+        c_row_has(c_effect_tail(c_next(row)), ty)
     } else {
         let t = c_type(c_take(c_next(row), lbracket_kind()), 0);
         if c_compatible(t.ty, ty, 0) {
@@ -682,6 +750,8 @@ fn c_row_has(row: i64, ty: CType) -> bool eff [Fail[CheckError], Fail[Diag], Fai
 fn c_row_subset(a: i64, b: i64) -> bool eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if a < 0 || c_kind(a) == rbracket_kind() {
         true
+    } else if c_word(a, alloc_word()) {
+        c_grants_alloc(b) && c_row_subset(c_effect_tail(c_next(a)), b)
     } else {
         let ty = c_type(c_take(c_next(a), lbracket_kind()), 0);
         let next = c_take(ty.next, rbracket_kind());
@@ -830,13 +900,16 @@ fn c_row_satisfies(row: i64, ty: CType) -> bool
     eff [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]] {
     if row < 0 || c_kind(row) == rbracket_kind() {
         false
+    } else if c_word(row, alloc_word()) {
+        c_row_satisfies(c_first_failure(row), ty)
     } else if ty.tag != c_function_tag() {
         c_row_has(row, ty)
     } else {
         let payload = c_type(c_take(c_next(row), lbracket_kind()), 0);
         let next = c_take(payload.next, rbracket_kind());
-        if c_kind(next) == comma_kind() && c_kind(c_next(next)) != rbracket_kind() {
-            c_row_satisfies(c_next(next), ty)
+        let following = c_first_failure(c_effect_tail(next));
+        if following >= 0 {
+            c_row_satisfies(following, ty)
         } else {
             c_compatible(payload.ty, ty, 0)
         }

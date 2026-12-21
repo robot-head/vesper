@@ -1637,6 +1637,9 @@ pub struct Flow {
     bounds: Bounds,
     external: ChunkSeq[u32],
     reservable: ChunkSeq[u32],
+    // Shared operands of direct, indirect and sequence calls. A scalar
+    // operand is copied when evaluated, in either argument order (§4.2).
+    shared_arguments: ChunkSeq[u32],
     // The values a `match` terminator inspects (`scrutinees`), sorted.
     scrutinees: ChunkSeq[u32],
     // The function values `func` calls indirectly (`callees`), sorted.
@@ -1673,6 +1676,7 @@ pub fn flow_new() -> Flow {
         bounds: bounds_new(),
         external: ChunkSeq::new[u32](),
         reservable: ChunkSeq::new[u32](),
+        shared_arguments: ChunkSeq::new[u32](),
         scrutinees: ChunkSeq::new[u32](),
         callees: ChunkSeq::new[u32](),
         views_in: ChunkSeq::new[u32](),
@@ -2614,7 +2618,13 @@ impl Flow {
                 // lends its place to the arms' bindings, which the checker
                 // keeps from conflicting with any write (§4.3); it takes no
                 // value loan, so the place is free again once the match ends.
-                if read_pass != TyPass::Sink && !self.scrutinee(inst.dest) {
+                // The activation check also excludes scalar arguments. In
+                // `bump(in n, inout n)` the read precedes the reservation,
+                // so a loan here would already reject the second operand.
+                let snapshot = read_pass == TyPass::In
+                    && is_scalar_type(in types, known, inst.ty)
+                    && sorted_contains(in self.shared_arguments, inst.dest);
+                if read_pass != TyPass::Sink && !snapshot && !self.scrutinee(inst.dest) {
                     loan_pass = pass;
                     loan_from = add(operand_start, 4);
                     loan_count = path_count;
@@ -3252,6 +3262,7 @@ impl Flow {
         }
         // Collect the values whose uses determine how they are borrowed.
         self.reservable.clear();
+        self.shared_arguments.clear();
         self.scrutinees.clear();
         self.views_in.clear();
         self.views_inout.clear();
@@ -3290,11 +3301,12 @@ impl Flow {
                 };
                 let n = program.op(args_start);
                 for j in 0..n {
-                    if wrapping_u8(program.op(add(args_start, inc(j *% 2)))) == TyPass::Inout {
-                        let added = set_insert(
-                            inout self.reservable,
-                            n32(program.op(add(args_start, add(2, j *% 2)))),
-                        );
+                    let mode = wrapping_u8(program.op(add(args_start, inc(j *% 2))));
+                    let value = n32(program.op(add(args_start, add(2, j *% 2))));
+                    if mode == TyPass::Inout {
+                        let added = set_insert(inout self.reservable, value);
+                    } else if mode == TyPass::In {
+                        let added = set_insert(inout self.shared_arguments, value);
                     }
                 }
             }

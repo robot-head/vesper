@@ -1,0 +1,135 @@
+// The observer supplies controller outputs and transport inputs. These
+// checks keep a separate schedule, clock saturation and send-window model.
+use @vesper-test/host::trace::{Reader, flag, number, same};
+
+const EDT: Str = "edt";
+const PACING: Str = "pacing";
+const WINDOW: Str = "window";
+const EVENTS: Str = "events";
+const SEEDS: u64 = 64;
+const INTERLEAVINGS: u64 = 5000;
+const STEPS: u64 = 100000;
+const DELAYS: u64 = 2000;
+const BURST: u64 = 10000;
+const SEGMENT: u64 = 1200;
+const NANOS: u64 = 1000000000;
+const MIN_PACKETS: u64 = 4;
+const EVENTS_PER_BATCH: u64 = 1000;
+const CLOCK_END: u64 = 18446744073709551615;
+const MAX_SEGMENT: u64 = 4294967295;
+
+fn edt(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _seed in 0..SEEDS {
+        let mut previous: u64 = 0;
+        let mut deadline = number(inout r, in data);
+        for _step in 0..INTERLEAVINGS {
+            let now = number(inout r, in data);
+            let launch = number(inout r, in data);
+            let next = number(inout r, in data);
+            if launch < now || launch < previous || launch < deadline || next < launch {
+                return false;
+            }
+            previous = launch;
+            deadline = next;
+        }
+    }
+    for _case in 0..STEPS {
+        let previous = number(inout r, in data);
+        let now = number(inout r, in data);
+        let delay = number(inout r, in data);
+        let launch = number(inout r, in data);
+        let next = number(inout r, in data);
+        let earliest = if previous > now { previous } else { now };
+        let wanted = if delay > CLOCK_END -% launch {
+            CLOCK_END
+        } else {
+            launch +% delay
+        };
+        if launch != earliest || next != wanted || next < launch || next < previous {
+            return false;
+        }
+    }
+    true
+}
+
+fn ceil_delay(bytes: u64, rate: u64) -> u64 {
+    // The caller supplies positive bytes bounded by one u32 and a nonzero rate.
+    if rate == 0 {
+        0
+    } else {
+        (bytes *% NANOS -% 1) / rate +% 1
+    }
+}
+
+fn pacing(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _case in 0..DELAYS {
+        let rate = number(inout r, in data);
+        let bytes = number(inout r, in data);
+        let delay = number(inout r, in data);
+        if rate == 0 || bytes == 0 || bytes > MAX_SEGMENT || delay != ceil_delay(bytes, rate) {
+            return false;
+        }
+    }
+    let rate = number(inout r, in data);
+    let first = number(inout r, in data);
+    let next = number(inout r, in data);
+    if rate == 0 || first > next {
+        return false;
+    }
+    let ideal = ceil_delay(BURST *% SEGMENT, rate);
+    let elapsed = next -% first;
+    elapsed >= ideal && elapsed -% ideal <= BURST
+}
+
+fn window(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _case in 0..STEPS {
+        let mss = number(inout r, in data);
+        let limit = number(inout r, in data);
+        let target = number(inout r, in data);
+        let floor = MIN_PACKETS *% mss;
+        if mss > MAX_SEGMENT || target < floor || (target > floor && target > limit) {
+            return false;
+        }
+    }
+    true
+}
+
+fn events(inout r: Reader, in data: Slice[u8]) -> bool {
+    for _event in 0..EVENTS_PER_BATCH {
+        let guarded = number(inout r, in data);
+        let inflight = number(inout r, in data);
+        let tracked = number(inout r, in data);
+        let cwnd = number(inout r, in data);
+        let rate = number(inout r, in data);
+        if guarded > 1 || inflight != tracked || cwnd == 0 || rate == 0 {
+            return false;
+        }
+        if guarded == 1 {
+            if !flag(inout r, in data, true) {
+                return false;
+            }
+            let bytes = number(inout r, in data);
+            if bytes > MAX_SEGMENT || (inflight >= cwnd && inflight -% cwnd >= bytes) {
+                return false;
+            }
+        }
+        let rejected = number(inout r, in data);
+        if rejected > 1 || (rejected == 1 && !same(inout r, in data)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn properties(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == EDT {
+        return edt(inout r, in data);
+    }
+    if name == PACING {
+        return pacing(inout r, in data);
+    }
+    if name == WINDOW {
+        return window(inout r, in data);
+    }
+    name == EVENTS && events(inout r, in data)
+}

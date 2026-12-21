@@ -237,7 +237,7 @@ impl NetDevice {
         Ok(())
     }
 
-    /// Exposed for `tests/net_port.rs`.
+    /// Exposed for `tests/host/net_port.rs`.
     #[doc(hidden)]
     pub fn transmit_valid_reference(&self, readable: &[u8]) -> bool {
         readable.len() >= NET_HDR_BYTES + ETHERNET_HEADER_BYTES
@@ -247,19 +247,19 @@ impl NetDevice {
             && self.link_up
     }
 
-    /// Exposed for `tests/net_port.rs`.
+    /// Exposed for `tests/host/net_port.rs`.
     #[doc(hidden)]
     pub fn transmit_for_port_test(&mut self, readable: &[u8]) {
         self.transmit(readable);
     }
 
-    /// Exposed for `tests/net_port.rs`.
+    /// Exposed for `tests/host/net_port.rs`.
     #[doc(hidden)]
     pub fn control_for_port_test(&mut self, readable: &[u8]) -> u8 {
         self.control(readable)
     }
 
-    /// Exposed for `tests/net_port.rs`.
+    /// Exposed for `tests/host/net_port.rs`.
     #[doc(hidden)]
     pub fn read_config_reference(&self, offset: usize, out: &mut [u8]) {
         let mut cfg = [0u8; CONFIG_BYTES];

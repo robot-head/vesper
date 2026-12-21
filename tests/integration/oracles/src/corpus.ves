@@ -1,0 +1,273 @@
+// The host drives the real generator and compiler. The rank formula,
+// postfix audit, canonical hash input and diagnostic matrix live here.
+use @vesper-std/bytes::{push_u16_le, push_u64_le};
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-test/host::wire::{block, exact, word};
+use self::program::{BOUNDARIES, CI, FULL, KINDS, MAX_WORD, VALID, audit, batch, coverage, tables};
+
+const BATCH: Str = "generator_batch";
+const ALL: Str = "full_generator_has_exactly_100000_distinct_fitting_argument_pairs_and_fingerprints";
+const SUBSET: Str = "ci_rank_order_is_an_exact_seeded_full_subset_and_tables_follow_boundary_order";
+const FROZEN: Str = "frozen_tape_draw_order_has_a_fixed_nonmandatory_postfix_fixture";
+const MATRIX: Str = "isolated_negative_matrix_matches_actual_parser_or_checker_single_codes";
+const HASH: Str = "semantic_hash_has_independent_canonical_bytes_and_excludes_case_identity";
+const WRAPPER: Str = "source_binding_rejects_wrapper_arguments_types_extra_functions_and_operator_drift";
+const LOCALS: Str = "unused_strict_local_and_its_order_are_bound_and_cannot_disappear";
+const MALFORMED: Str = "malformed_postfix_or_caps_are_refused_before_source_or_hashing";
+const SHRINK: Str = "shrinking_is_bounded_deterministic_and_rebinds_real_smaller_source";
+const LITERAL: Str = "source_binding_does_not_accept_a_modified_parsed_literal_as_the_intended_case";
+
+const PAIR_BYTES: u64 = 33;
+const HASH_BYTES: u64 = 32;
+const PREFIX: u64 = 16;
+const SOURCE_LIMIT: u64 = 16384;
+const NEGATIVE: Str = "\"static_negative\"";
+const NEGATIVES: u64 = 15;
+const MODIFICATIONS: u64 = 6;
+const BAD_PROGRAMS: u64 = 9;
+const BAD_OPERATIONS: u64 = 3;
+const CANDIDATE_LIMIT: u64 = 64;
+const HASH_DOMAIN: Str = "vesper.oracle42.program";
+const FORMAT_VERSION: u16 = 1;
+const INPUT_COUNT: u8 = 2;
+const BYTE_KIND: u8 = 0;
+const ALLOW_FAIL: u8 = 1;
+const INT_NODE: u8 = 0;
+
+const INPUTS: Str = r#"[{"kind":"u8","value":"15"},{"kind":"u8","value":"0"}]"#;
+const BINDINGS: Str = r#"[[{"variable":["input",1]},{"int":"59"},{"variable":["input",1]},{"call":[{"intrinsic":"mul"},2]},{"checked":"sub"}],[{"variable":["local",0]},{"int":"13"},{"checked":"add"}]]"#;
+const RESULT: Str = r#"[{"variable":["input",0]},{"int":"65"},{"variable":["input",0]},{"call":[{"intrinsic":"mul"},2]},{"int":"77"},{"checked":"add"},{"variable":["local",0]},{"call":[{"intrinsic":"sub"},2]},{"checked":"mul"}]"#;
+
+fn before(in left: Slice[u8], in right: Slice[u8]) -> Option[bool] {
+    for i in 0..left.len() {
+        let a = left.try_get(i)?;
+        let b = right.try_get(i)?;
+        if a != b {
+            return Option::Some(a < b);
+        }
+    }
+    Option::Some(false)
+}
+
+// Both collections are ordered by their raw unsigned bytes. Checking
+// strict increase catches duplicates even at the boundary of two batches.
+fn distinct(in t: Slice[u8], inout at: u64, width: u64) -> Option[bool] {
+    let mut previous: u64 = 0;
+    for i in 0..FULL {
+        let (start, end) = block(in t, inout at)?;
+        if end -% start != width {
+            return Option::Some(false);
+        }
+        if width == PAIR_BYTES && widen_u64(t.try_get(start)?) != i / (FULL / KINDS) {
+            return Option::Some(false);
+        }
+        if i != 0 && !before(in t[previous..(previous +% width)], in t[start..end])? {
+            return Option::Some(false);
+        }
+        previous = start;
+    }
+    Option::Some(true)
+}
+
+fn repeated(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    let (c, d) = block(in t, inout at)?;
+    Option::Some(a != b && t[a..b].eq(in t[c..d]))
+}
+
+fn subset(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for seed in [0u64, 1u64, MAX_WORD] {
+        let mut previous: u64 = 0;
+        for id in 0..CI {
+            let q = id / KINDS;
+            let rank = if q < PREFIX {
+                q
+            } else {
+                let j = q -% PREFIX +% 1;
+                BOUNDARIES *% j +% j % PREFIX
+            };
+            let full_id = KINDS *% rank +% id % KINDS;
+            if (id != 0 && full_id <= previous)
+                || full_id >= FULL
+                || word(in t, inout at)? != id
+                || word(in t, inout at)? != seed
+                || word(in t, inout at)? != full_id
+                || word(in t, inout at)? != id % KINDS
+                || !repeated(in t, inout at)?
+                || word(in t, inout at)? > SOURCE_LIMIT
+                || word(in t, inout at)? != 1
+            {
+                return Option::Some(false);
+            }
+            previous = full_id;
+        }
+    }
+    Option::Some(tables(in t, inout at)? && word(in t, inout at)? == 0)
+}
+
+fn matrix(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in t, inout at)? != NEGATIVES {
+        return Option::Some(false);
+    }
+    let mut id = CI;
+    for code in [
+        "E0201", "E0200", "E0209", "E0209", "E0209", "E0209", "E0209", "E0209",
+        "E0401", "E0207", "E0200", "E0206", "E0201", "E0201", "E0209",
+    ] {
+        if word(in t, inout at)? != id
+            || !exact(in t, inout at, in NEGATIVE)?
+            || word(in t, inout at)? != 0
+            || word(in t, inout at)? != 1
+            || !exact(in t, inout at, in code)?
+        {
+            return Option::Some(false);
+        }
+        id = id +% 1;
+    }
+    Option::Some(id == CI +% NEGATIVES && word(in t, inout at)? == 0)
+}
+
+// Canonical program for case zero: unsigned byte, two zero inputs,
+// failure allowed, no locals, one literal node with value 42.
+fn fingerprint() -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in HASH_DOMAIN.as_bytes());
+    data.push(0);
+    push_u16_le(inout data, FORMAT_VERSION);
+    data.push(BYTE_KIND);
+    data.push(INPUT_COUNT);
+    let inputs = widen_u64(INPUT_COUNT);
+    for _input in 0..inputs {
+        data.push(BYTE_KIND);
+        push_u64_le(inout data, 0);
+        push_u64_le(inout data, 0);
+    }
+    data.push(ALLOW_FAIL);
+    data.push(0);
+    push_u16_le(inout data, 1);
+    data.push(INT_NODE);
+    push_u64_le(inout data, 42);
+    push_u64_le(inout data, 0);
+    let mut expected = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in data.as_slice()), inout expected);
+    expected
+}
+
+fn hashes(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let expected = fingerprint();
+    let (a, b) = block(in t, inout at)?;
+    let (c, d) = block(in t, inout at)?;
+    let (e, f) = block(in t, inout at)?;
+    Option::Some(
+        t[a..b].eq(in expected.as_slice())
+            && t[c..d].eq(in expected.as_slice())
+            && f -% e == HASH_BYTES
+            && !t[e..f].eq(in expected.as_slice())
+    )
+}
+
+fn source(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    for _change in 0..MODIFICATIONS {
+        let (c, d) = block(in t, inout at)?;
+        if t[a..b].eq(in t[c..d]) || word(in t, inout at)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(word(in t, inout at)? == 1 && word(in t, inout at)? == 0)
+}
+
+fn smaller(in t: Slice[u8], inout at: u64, id: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    if !exact(in t, inout at, in VALID)? || word(in t, inout at)? != id {
+        return Option::Some(false);
+    }
+    let count = word(in t, inout at)?;
+    if count == 0 || count > CANDIDATE_LIMIT || !repeated(in t, inout at)? {
+        return Option::Some(false);
+    }
+    let mut seen = ChunkSeq::with_capacity[u8](HASH_BYTES *% count);
+    for i in 0..count {
+        if word(in t, inout at)? != id || !exact(in t, inout at, in VALID)? {
+            return Option::Some(false);
+        }
+        let (c, d) = block(in t, inout at)?;
+        if t[a..b].eq(in t[c..d]) || !audit(in t, inout at, Option::None)? {
+            return Option::Some(false);
+        }
+        let (start, end) = block(in t, inout at)?;
+        if end -% start != HASH_BYTES || word(in t, inout at)? != 1 {
+            return Option::Some(false);
+        }
+        for j in 0..i {
+            let pos = j *% HASH_BYTES;
+            if t[start..end].eq(in seen.as_slice()[pos..(pos +% HASH_BYTES)]) {
+                return Option::Some(false);
+            }
+        }
+        seen.extend(in t[start..end]);
+    }
+    Option::Some(true)
+}
+
+pub fn corpus_case(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == BATCH {
+        return batch(in t, inout at);
+    }
+    if name == ALL {
+        return Option::Some(
+            coverage(in t, inout at)?
+                && distinct(in t, inout at, PAIR_BYTES)?
+                && distinct(in t, inout at, HASH_BYTES)?
+                && word(in t, inout at)? == 0
+        );
+    }
+    if name == SUBSET {
+        return subset(in t, inout at);
+    }
+    if name == FROZEN {
+        return Option::Some(
+            exact(in t, inout at, in INPUTS)?
+                && exact(in t, inout at, in BINDINGS)?
+                && exact(in t, inout at, in RESULT)?
+        );
+    }
+    if name == MATRIX {
+        return matrix(in t, inout at);
+    }
+    if name == HASH {
+        return hashes(in t, inout at);
+    }
+    if name == WRAPPER {
+        return source(in t, inout at);
+    }
+    if name == LOCALS {
+        for expected in [1u64, 1u64, 0u64, 1u64, 0u64] {
+            if word(in t, inout at)? != expected {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == MALFORMED {
+        let count = BAD_PROGRAMS *% BAD_OPERATIONS;
+        for _result in 0..count {
+            if word(in t, inout at)? != 0 {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == SHRINK {
+        for id in [52u64, 56u64, 60u64, 127u64] {
+            if !smaller(in t, inout at, id)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == LITERAL {
+        return Option::Some(word(in t, inout at)? == 1 && word(in t, inout at)? == 0);
+    }
+    Option::None
+}

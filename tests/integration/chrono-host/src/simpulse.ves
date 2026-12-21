@@ -1,0 +1,196 @@
+use @vesper-test/host::outcomes::{pairs, variant};
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number, same, text};
+const STATE: Str = "replay_from_bundle_reproduces_state_and_event_stream";
+const LINEAGE: Str = "lineage_reverse_watch_and_step_back_over_the_recording";
+const NAVIGATION: Str = "vesper_replays_simpulse_and_navigates_its_timeline";
+const TAMPER: Str = "tampered_or_wrongly_keyed_bundle_is_rejected";
+const LEAKED: Str = "Leaked";
+const HOPS: Str = "[Mint { parent: None }, ChannelHandoff { to_fiber: 99 }, Leak]";
+const LIMIT: Str = "Err(Bundle(LimitExceeded(";
+const NO_WRITES: Str = "Err(NoEarlierWrite {";
+const EMPTY: Str = "{}";
+const AUTH: Str = "Bundle(Authentication)";
+const MAGIC: Str = "Bundle(BadMagic)";
+
+const TASKS: u64 = 4;
+const SCHEDULE_MIN: u64 = 40;
+const REQUESTS: u64 = 18;
+const HOP_COUNT: u64 = 3;
+const WRITES: u64 = 4;
+const LINEAGE_CAPACITIES: u64 = 3;
+const OBLIGATIONS: u64 = 2;
+const PLACES: u64 = 2;
+const SEEKS: u64 = 4;
+const TAMPER_STEP: u64 = 37;
+
+fn equal_ids(inout r: Reader, in data: Slice[u8]) -> bool {
+    let left = number(inout r, in data);
+    let right = number(inout r, in data);
+    left == right
+}
+
+fn state (inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true)
+        || number(inout r, in data) != TASKS
+        || number(inout r, in data) <= SCHEDULE_MIN
+        || number(inout r, in data) != 1
+        || !same(inout r, in data)
+        || number(inout r, in data) != 0
+        || number(inout r, in data) != REQUESTS
+    {
+        return false;
+    }
+    for _ in 0..REQUESTS {
+        if !equal_ids(inout r, in data) {
+            return false;
+        }
+    }
+    pairs(inout r, in data, 3) && !same(inout r, in data)
+}
+
+copy struct Delivery {
+    seq: u64,
+    state: Span,
+}
+
+fn current(in states: Slice[Delivery], seq: u64, in data: Slice[u8], item: Span) -> bool {
+    let mut i = states.len();
+    while i > 0 {
+        i = i -% 1;
+        let delivery = match states.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if delivery.seq <= seq {
+            return data[delivery.state.lo..delivery.state.hi].eq(in data[item.lo..item.hi]);
+        }
+    }
+    data[item.lo..item.hi].eq(in EMPTY.as_bytes())
+}
+
+fn rewind(inout r: Reader, in data: Slice[u8]) -> bool {
+    let mut states = ChunkSeq::with_capacity[Delivery](REQUESTS);
+    for _ in 0..REQUESTS {
+        let seq = number(inout r, in data);
+        let live = frame(inout r, in data);
+        let snapshot = frame(inout r, in data);
+        let replay = frame(inout r, in data);
+        let expected = data[live.lo..live.hi];
+        if expected.is_empty()
+            || !expected.eq(in data[snapshot.lo..snapshot.hi])
+            || !expected.eq(in data[replay.lo..replay.hi])
+        {
+            return false;
+        }
+        states.push(Delivery { seq, state: live });
+    }
+    let end = number(inout r, in data);
+    if end <= REQUESTS || end > data.len() {
+        return false;
+    }
+    for step in 1..end {
+        let seq = number(inout r, in data);
+        let item = frame(inout r, in data);
+        if seq != end -% step
+            || !current(in states.as_slice(), seq, in data, item)
+            || !equal_ids(inout r, in data)
+        {
+            return false;
+        }
+    }
+    number(inout r, in data) == end -% 1
+}
+
+fn lineage(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true)
+        || !same(inout r, in data)
+        || !flag(inout r, in data, true)
+        || !text(inout r, in data, in LEAKED)
+        || !text(inout r, in data, in HOPS)
+        || number(inout r, in data) != HOP_COUNT
+    {
+        return false;
+    }
+    for _ in 0..HOP_COUNT {
+        if number(inout r, in data) != 3 {
+            return false;
+        }
+    }
+    if number(inout r, in data) != HOP_COUNT
+        || !variant(inout r, in data, in LIMIT)
+        || number(inout r, in data) != WRITES
+    {
+        return false;
+    }
+    for _ in 0..WRITES {
+        if !equal_ids(inout r, in data) {
+            return false;
+        }
+    }
+    variant(inout r, in data, in NO_WRITES)
+        && number(inout r, in data) > 3
+        && number(inout r, in data) == REQUESTS
+        && rewind(inout r, in data)
+}
+
+fn navigation(inout r: Reader, in data: Slice[u8]) -> bool {
+    let end = number(inout r, in data);
+    if end <= REQUESTS || end > data.len() {
+        return false;
+    }
+    // Each query also checks scratch bytes or the cursor. Both places
+    // return a final error, only one has any preceding writes.
+    let lookups = OBLIGATIONS *% LINEAGE_CAPACITIES +% WRITES +% PLACES +% SEEKS;
+    let observations = 1 +% lookups *% 2 +% (end +% 1) *% 4;
+    pairs(inout r, in data, observations)
+}
+
+fn authentication(inout r: Reader, in data: Slice[u8]) -> bool {
+    let actual = frame(inout r, in data);
+    let reason = data[actual.lo..actual.hi];
+    reason.eq(in AUTH.as_bytes()) || reason.eq(in MAGIC.as_bytes())
+}
+
+fn tamper(inout r: Reader, in data: Slice[u8]) -> bool {
+    let bytes = number(inout r, in data);
+    if bytes == 0 || bytes > data.len() *% TAMPER_STEP {
+        return false;
+    }
+    let mut pos: u64 = 0;
+    while pos < bytes {
+        if !authentication(inout r, in data) {
+            return false;
+        }
+        pos = pos +% TAMPER_STEP;
+    }
+    if !authentication(inout r, in data)
+        || !text(inout r, in data, in AUTH)
+        || !text(inout r, in data, in AUTH)
+    {
+        return false;
+    }
+    let mut diverged = number(inout r, in data) == 1;
+    let count = number(inout r, in data);
+    if count > REQUESTS {
+        return false;
+    }
+    for _ in 0..count {
+        if !equal_ids(inout r, in data) {
+            diverged = true;
+        }
+    }
+    diverged
+}
+
+pub fn simpulse(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == STATE {
+        return state (inout r, in data);
+    }
+    if name == LINEAGE {
+        return lineage(inout r, in data);
+    }
+    if name == NAVIGATION {
+        return navigation(inout r, in data);
+    }
+    name == TAMPER && tamper(inout r, in data)
+}

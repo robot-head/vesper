@@ -1,0 +1,239 @@
+// Compare stream and connection events on the deterministic in-memory transport.
+use @vesper-test/host::samples::{Checks, Occurs, Rule, observe, expect, compare};
+
+const REQUEST_AND_RESPONSE_ROUND_TRIP: Str = "h3_mem/request_and_response_round_trip";
+const MANY_REQUESTS_SHARE_THE_DYNAMIC_TABLE: Str = "h3_mem/many_requests_share_the_dynamic_table";
+const STREAMING_BODY_WITH_TRAILERS_AND_POST_BODY: Str = "h3_mem/streaming_body_with_trailers_and_post_body";
+const HEAD_AND_BODYLESS_STATUSES: Str = "h3_mem/head_and_bodyless_statuses";
+const A_DROPPED_RESPONDER_IS_DETECTED_AND_RESET: Str = "h3_mem/a_dropped_responder_is_detected_and_reset";
+const GOAWAY_REFUSES_LATER_REQUESTS: Str = "h3_mem/goaway_refuses_later_requests";
+const CLIENT_GOAWAY_IS_REPORTED_ONCE: Str = "h3_mem/client_goaway_is_reported_once";
+const CONTROL_STREAM_ERRORS: Str = "h3_mem/control_stream_errors";
+const UNKNOWN_STREAMS_FRAMES_AND_SETTINGS_ARE_TOLERATED: Str = "h3_mem/unknown_streams_frames_and_settings_are_tolerated";
+const REQUEST_STREAM_ERRORS: Str = "h3_mem/request_stream_errors";
+const CONCURRENCY_LIMIT_REJECTS_EXCESS_REQUESTS: Str = "h3_mem/concurrency_limit_rejects_excess_requests";
+const QPACK_BLOCKED_REQUEST_WAITS_FOR_THE_ENCODER_STREAM: Str = "h3_mem/qpack_blocked_request_waits_for_the_encoder_stream";
+const BLOCKED_STREAM_LIMIT_IS_ENFORCED: Str = "h3_mem/blocked_stream_limit_is_enforced";
+const PEER_RESET_AFTER_DELIVERY_IS_REPORTED: Str = "h3_mem/peer_reset_after_delivery_is_reported";
+const BACKPRESSURED_TRANSPORT_STILL_DELIVERS: Str = "h3_mem/backpressured_transport_still_delivers";
+const FIN_BEHIND_A_BLOCKED_SECTION_WAITS_FOR_THE_FRAMES_AFTER_IT: Str = "h3_mem/fin_behind_a_blocked_section_waits_for_the_frames_after_it";
+const CLIENT_FIN_BEHIND_A_BLOCKED_RESPONSE_WAITS_FOR_ITS_DATA: Str = "h3_mem/client_fin_behind_a_blocked_response_waits_for_its_data";
+const RESET_REFUSES_A_FOREIGN_RESPONDER: Str = "h3_mem/reset_refuses_a_foreign_responder";
+const CRITICAL_STREAMS_WAIT_FOR_STREAM_CREDIT: Str = "h3_mem/critical_streams_wait_for_stream_credit";
+const RESPOND_RESERVES_THE_WHOLE_RESPONSE_UNDER_BACKPRESSURE: Str = "h3_mem/respond_reserves_the_whole_response_under_backpressure";
+const NOT_MODIFIED_KEEPS_THE_REPRESENTATION_LENGTH: Str = "h3_mem/not_modified_keeps_the_representation_length";
+const EACH_LOWER_GOAWAY_REJECTS_NEWLY_EXCLUDED_REQUESTS: Str = "h3_mem/each_lower_goaway_rejects_newly_excluded_requests";
+
+fn check_conn_error(inout tests: Checks) eff [Alloc] {
+    observe(inout tests, in "conn_error.connection closed", Rule::Equal, in "", Occurs::Repeated);
+}
+
+pub fn h3_mem(in name: Str, inout tests: Checks) -> bool eff [Alloc] {
+    if name.as_bytes().eq(in REQUEST_AND_RESPONSE_ROUND_TRIP.as_bytes()) {
+        compare(inout tests, in "req.stream id");
+        expect(inout tests, in "req.head.method", in "\"GET\"");
+        expect(inout tests, in "req.head.path", in "\"/hello?x=1\"");
+        expect(inout tests, in "req.head.authority.as deref", in "Some(\"prism.test\")");
+        expect(inout tests, in "sent.reset", in "None");
+        compare(inout tests, in "r.stream id");
+        expect(inout tests, in "r.head.status", in "200");
+        compare(inout tests, in "r.body");
+        expect(inout tests, in "r.head.fields.contains Field new", in "true");
+        expect(inout tests, in "p.client.peer settings.qpack max table capacity", in "4096");
+        expect(inout tests, in "p.server.peer settings.is some", in "true");
+        expect(inout tests, in "p.server.open requests", in "0");
+        expect(inout tests, in "p.server.stats.responses", in "1");
+        expect(inout tests, in "p.c.closed.is none p.s.closed.is none", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in MANY_REQUESTS_SHARE_THE_DYNAMIC_TABLE.as_bytes()) {
+        observe(inout tests, in "decoded header", Rule::Value, in "true", Occurs::Repeated);
+        expect(inout tests, in "n", in "20");
+        observe(inout tests, in "item request", Rule::Value, in "true", Occurs::Repeated);
+        expect(inout tests, in "got", in "20");
+        expect(inout tests, in "es.inserts 0 es.dynamic refs es.inserts", in "true");
+        observe(
+            inout tests,
+            in "p.server.decoder.insert count",
+            Rule::Greater,
+            in "",
+            Occurs::Once,
+        );
+        expect(inout tests, in "es.blocking sections 16 es.literals 0", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in STREAMING_BODY_WITH_TRAILERS_AND_POST_BODY.as_bytes()) {
+        expect(inout tests, in "r.body.len", in "5000");
+        expect(inout tests, in "r.head.content length", in "Some(5000)");
+        compare(inout tests, in "resp.body");
+        compare(inout tests, in "resp.trailers");
+        return true;
+    }
+    if name.as_bytes().eq(in HEAD_AND_BODYLESS_STATUSES.as_bytes()) {
+        expect(inout tests, in "resp.body.is empty", in "true");
+        expect(inout tests, in "resp.head.fields.contains Field new", in "true");
+        expect(inout tests, in "err SendError InvalidResponse", in "true");
+        expect(inout tests, in "err SendError InvalidResponse 2", in "true");
+        expect(inout tests, in "resp.head.status", in "204");
+        expect(inout tests, in "resp.head.fields.iter.any", in "false");
+        return true;
+    }
+    if name.as_bytes().eq(in A_DROPPED_RESPONDER_IS_DETECTED_AND_RESET.as_bytes()) {
+        expect(inout tests, in "p.server.stats.leaked responders", in "1");
+        compare(inout tests, in "p.response");
+        compare(inout tests, in "sent.reset");
+        compare(inout tests, in "p.response 2");
+        expect(inout tests, in "p.server.stats.leaked responders 2", in "1");
+        return true;
+    }
+    if name.as_bytes().eq(in GOAWAY_REFUSES_LATER_REQUESTS.as_bytes()) {
+        observe(inout tests, in "GOAWAY boundary", Rule::Equal, in "", Occurs::Repeated);
+        expect(inout tests, in "saw goaway saw response", in "true");
+        expect(inout tests, in "p.client.send request.is err", in "true");
+        compare(inout tests, in "p.c.peer reset late");
+        return true;
+    }
+    if name.as_bytes().eq(in CLIENT_GOAWAY_IS_REPORTED_ONCE.as_bytes()) {
+        check_conn_error(inout tests);
+        expect(inout tests, in "srv.poll event Some", in "true");
+        expect(inout tests, in "srv.poll event.is none", in "true");
+        compare(inout tests, in "1");
+        return true;
+    }
+    if name.as_bytes().eq(in CONTROL_STREAM_ERRORS.as_bytes()) {
+        check_conn_error(inout tests);
+        compare(inout tests, in "1");
+        compare(inout tests, in "1 2");
+        compare(inout tests, in "1 3");
+        compare(inout tests, in "1 4");
+        compare(inout tests, in "1 5");
+        compare(inout tests, in "1 6");
+        compare(inout tests, in "1 7");
+        compare(inout tests, in "1 8");
+        compare(inout tests, in "1 9");
+        compare(inout tests, in "1 10");
+        compare(inout tests, in "1 11");
+        return true;
+    }
+    if name.as_bytes().eq(in UNKNOWN_STREAMS_FRAMES_AND_SETTINGS_ARE_TOLERATED.as_bytes()) {
+        expect(inout tests, in "srv.error.is none", in "true");
+        compare(inout tests, in "c.stopped odd");
+        compare(inout tests, in "r.stream id");
+        observe(inout tests, in "srv.stats.unknown frames", Rule::AtLeast, in "", Occurs::Once);
+        expect(inout tests, in "srv.stats.unknown streams", in "1");
+        return true;
+    }
+    if name.as_bytes().eq(in REQUEST_STREAM_ERRORS.as_bytes()) {
+        check_conn_error(inout tests);
+        compare(inout tests, in "1");
+        compare(inout tests, in "1 2");
+        compare(inout tests, in "1 3");
+        compare(inout tests, in "1 4");
+        compare(inout tests, in "1 5");
+        observe(
+            inout tests,
+            in "connection remains open",
+            Rule::Value,
+            in "true",
+            Occurs::Repeated,
+        );
+        observe(inout tests, in "peer reset", Rule::Equal, in "", Occurs::Repeated);
+        observe(inout tests, in "failure event", Rule::Value, in "true", Occurs::Repeated);
+        compare(inout tests, in "c.peer reset id");
+        compare(inout tests, in "c.peer reset id 2");
+        expect(inout tests, in "srv.error.is none", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in CONCURRENCY_LIMIT_REJECTS_EXCESS_REQUESTS.as_bytes()) {
+        compare(inout tests, in "c.peer reset ids 2");
+        expect(inout tests, in "srv.stats.rejected", in "1");
+        expect(inout tests, in "c.peer reset ids 0.is none", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in QPACK_BLOCKED_REQUEST_WAITS_FOR_THE_ENCODER_STREAM.as_bytes()) {
+        observe(inout tests, in "block 0", Rule::Except, in "0", Occurs::Once);
+        expect(inout tests, in "srv.poll event.is none", in "true");
+        expect(inout tests, in "srv.decoder.blocked streams", in "1");
+        expect(inout tests, in "srv.stats.blocked sections", in "1");
+        expect(inout tests, in "r.head.fields.contains Field new", in "true");
+        expect(inout tests, in "srv.error.is none", in "true");
+        return true;
+    }
+    if name.as_bytes().eq(in BLOCKED_STREAM_LIMIT_IS_ENFORCED.as_bytes()) {
+        check_conn_error(inout tests);
+        compare(inout tests, in "code");
+        return true;
+    }
+    if name.as_bytes().eq(in PEER_RESET_AFTER_DELIVERY_IS_REPORTED.as_bytes()) {
+        expect(inout tests, in "p.server.poll event Some if stream id id code Code", in "true");
+        compare(inout tests, in "streaming.send data");
+        expect(inout tests, in "p.server.stats.leaked responders", in "0");
+        return true;
+    }
+    if name.as_bytes().eq(in BACKPRESSURED_TRANSPORT_STILL_DELIVERS.as_bytes()) {
+        compare(inout tests, in "request bytes");
+        compare(inout tests, in "echoed bytes");
+        return true;
+    }
+    if name.as_bytes()
+        .eq(in FIN_BEHIND_A_BLOCKED_SECTION_WAITS_FOR_THE_FRAMES_AFTER_IT.as_bytes())
+    {
+        observe(inout tests, in "block 0", Rule::Except, in "0", Occurs::Once);
+        expect(inout tests, in "srv.error.is none", in "true");
+        expect(inout tests, in "srv.poll event.is none", in "true");
+        expect(inout tests, in "srv.error.is none 2", in "true");
+        compare(inout tests, in "r.body");
+        return true;
+    }
+    if name.as_bytes().eq(in CLIENT_FIN_BEHIND_A_BLOCKED_RESPONSE_WAITS_FOR_ITS_DATA.as_bytes()) {
+        observe(inout tests, in "block 0", Rule::Except, in "0", Occurs::Once);
+        expect(inout tests, in "client.error.is none", in "true");
+        expect(inout tests, in "client.poll event.is none", in "true");
+        expect(inout tests, in "client.error.is none 2", in "true");
+        compare(inout tests, in "resp.body");
+        return true;
+    }
+    if name.as_bytes().eq(in RESET_REFUSES_A_FOREIGN_RESPONDER.as_bytes()) {
+        compare(inout tests, in "ida");
+        expect(inout tests, in "b.s.peer reset idb.is none", in "true");
+        expect(inout tests, in "b.c.peer reset idb.is none", in "true");
+        expect(inout tests, in "b.response ClientEvent Response r if r.body b b", in "true");
+        expect(inout tests, in "a.response ClientEvent Response r if r.body b a", in "true");
+        expect(inout tests, in "a.server.stats.leaked responders", in "0");
+        expect(inout tests, in "b.server.stats.leaked responders", in "0");
+        return true;
+    }
+    if name.as_bytes().eq(in CRITICAL_STREAMS_WAIT_FOR_STREAM_CREDIT.as_bytes()) {
+        expect(inout tests, in "p.client.error.is none", in "true");
+        expect(inout tests, in "p.server.error.is none", in "true");
+        expect(inout tests, in "p.client.send request Err", in "true");
+        compare(inout tests, in "r.stream id");
+        expect(inout tests, in "p.response ClientEvent Response r if r.body b up", in "true");
+        expect(inout tests, in "p.c.uni credit", in "Some(0)");
+        expect(inout tests, in "p.s.uni credit", in "Some(0)");
+        return true;
+    }
+    if name.as_bytes().eq(in RESPOND_RESERVES_THE_WHOLE_RESPONSE_UNDER_BACKPRESSURE.as_bytes()) {
+        expect(inout tests, in "p.client.poll event.is none", in "true");
+        compare(inout tests, in "resp.stream id");
+        compare(inout tests, in "resp.body");
+        return true;
+    }
+    if name.as_bytes().eq(in NOT_MODIFIED_KEEPS_THE_REPRESENTATION_LENGTH.as_bytes()) {
+        expect(inout tests, in "resp.head.status", in "304");
+        expect(inout tests, in "resp.body.is empty", in "true");
+        compare(inout tests, in "client.poll event");
+        return true;
+    }
+    if name.as_bytes().eq(in EACH_LOWER_GOAWAY_REJECTS_NEWLY_EXCLUDED_REQUESTS.as_bytes()) {
+        compare(inout tests, in "client.poll event");
+        expect(inout tests, in "client.poll event.is none", in "true");
+        compare(inout tests, in "client.poll event 2");
+        compare(inout tests, in "client.poll event 3");
+        expect(inout tests, in "client.poll event.is none 2", in "true");
+        expect(inout tests, in "client.error.is none", in "true");
+        observe(inout tests, in "first", Rule::Less, in "", Occurs::Once);
+        return true;
+    }
+    false
+}

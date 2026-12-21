@@ -60,7 +60,7 @@ The full package SHA-256 is
 
 ## `../qemu/`
 
-`aia-probe.S` is a bare-metal M-mode op interpreter that `tests/aia_qemu.rs`
+`aia-probe.S` is a bare-metal M-mode op interpreter that `tests/host/aia_qemu.rs`
 runs on `qemu-system-riscv64 -machine virt,aia=... -smp 2 -m 256M -bios none`
 (the guest-file scenarios use `aia=aplic-imsic,aia-guests=2 -smp 4`, and the
 PCI one adds `-device edu`) to read the APLIC/IMSIC state QEMU produces for

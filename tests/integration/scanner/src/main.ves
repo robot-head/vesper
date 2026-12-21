@@ -1,0 +1,133 @@
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, create_dir_all, read, write, write_stderr};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use self::certificate::verified_shape;
+use self::process::{Stage, files, invoke};
+use self::source::{Probe, fixture, frontend};
+
+const CASE: Str = "VESPER_TEST_CASE";
+const POSITIVE: Str = "scanner_bounds_and_eof_follow_from_the_typed_package";
+const NEGATIVE: Str = "changing_punctuation_to_overrun_the_source_is_rejected";
+const COMPILER: Str = "VESPER_COMPILER";
+const GENERATOR: Str = "VESPER_SCANNER_GENERATOR";
+const LEAN: Str = "VESPER_LEAN";
+const OUTPUT: Str = "VESPER_EOF_CERTIFICATE";
+const REPO: Str = "VESPER_REPO";
+const WINDOWS_TEMP: Str = "TEMP";
+const UNIX_TEMP: Str = "TMPDIR";
+const DEFAULT_TEMP: Str = "/tmp";
+const FAILED: u64 = 1;
+const NO_TEST: Str = "Missing scanner test inputs.\n";
+const BAD_SOURCE: Str = "Expected a single left-parenthesis arm in the checked scanner.\n";
+const BAD_FACTS: Str = "The compiler did not accept the scanner source.\n";
+const BAD_PROOF: Str = "The scanner generator failed or treated a source observation as constant.\n";
+const BAD_SHAPE: Str = "Unexpected scanner theorem inventory or proof method.\n";
+const BAD_REPLAY: Str = "Unexpected Lean verdict on the scanner conditions.\n";
+
+fn problem(in reason: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in reason.as_bytes());
+    false
+}
+
+fn verify(in text: Slice[u8], in scratch: Str, in lean: Str, probe: Probe) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(compiler) = var(in COMPILER) else {
+        return problem(in NO_TEST);
+    };
+    let Option::Some(generator) = var(in GENERATOR) else {
+        return problem(in NO_TEST);
+    };
+    let Option::Some(data) = fixture(in text, probe) else {
+        return problem(in BAD_SOURCE);
+    };
+    let dir = match probe {
+        Probe::Original => "original",
+        Probe::Direct => "direct",
+        Probe::Indirect => "indirect",
+    };
+    let paths = files(in scratch, in dir);
+    create_dir_all(in paths.work.as_str());
+    write(in paths.source.as_str(), in data.as_slice());
+    write(in paths.list.as_str(), in paths.source.as_bytes());
+    let original = probe == Probe::Original;
+    if !invoke(in compiler.as_str(), in paths, Stage::Facts, original) {
+        return problem(in BAD_FACTS);
+    }
+    if !invoke(in generator.as_str(), in paths, Stage::Certificate, original) {
+        return problem(in BAD_PROOF);
+    }
+    let source = read(in paths.certificate.as_str());
+    if !verified_shape(in source.as_slice(), original) {
+        return problem(in BAD_SHAPE);
+    }
+    if !lean.is_empty() && !invoke(in lean, in paths, Stage::Replay, original) {
+        return problem(in BAD_REPLAY);
+    }
+    if original {
+        if let Option::Some(destination) = var(in OUTPUT) {
+            write(in destination.as_str(), in source.as_slice());
+        }
+    }
+    true
+}
+
+fn suite(in scratch: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(repo) = var(in REPO) else {
+        return problem(in NO_TEST);
+    };
+    let Option::Some(name) = var(in CASE) else {
+        return problem(in NO_TEST);
+    };
+    let lean = match var(in LEAN) {
+        Option::Some(path) => {
+            if path.is_empty() {
+                return problem(in NO_TEST);
+            }
+            path
+        },
+        Option::None => String::new(),
+    };
+    let text = frontend(in repo.as_str());
+    if name.as_str() == POSITIVE {
+        return verify(in text.as_slice(), in scratch, in lean.as_str(), Probe::Original);
+    }
+    if name.as_str() != NEGATIVE {
+        return problem(in NO_TEST);
+    }
+    // Even without a local kernel, require both altered sources to type
+    // check and produce nonempty obligations with symbolic byte providers.
+    verify(in text.as_slice(), in scratch, in lean.as_str(), Probe::Direct)
+        && verify(in text.as_slice(), in scratch, in lean.as_str(), Probe::Indirect)
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let name = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        UNIX_TEMP
+    };
+    let parent = match var(in name) {
+        Option::Some(parent) => parent,
+        Option::None => {
+            let mut parent = String::new();
+            parent.push_str(in DEFAULT_TEMP);
+            parent
+        },
+    };
+    let scratch = match open(in parent.as_str()) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return FAILED,
+    };
+    let passed = handle Fail[IoError] in {
+        suite(in path(in scratch).as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

@@ -1,0 +1,102 @@
+use @vesper-std/fmt::append_radix;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/host::trace::{Reader, flag, frame, number};
+use @vesper-test/lean-audit::names::{contains, insert, names};
+const DURABLE: Str = "vesper_log_matches_the_rust_log_on_scripts";
+const REPLICA: Str = "vesper_replica_matches_the_rust_replica_on_scripts";
+const TRIAL: Str = "chorus_script";
+const DURABLE_SCRIPTS: u64 = 150;
+const REPLICA_SCRIPTS: u64 = 300;
+const DECIMAL: u64 = 10;
+const SEED: Str = "seed ";
+const MISMATCH: Str = " transcript mismatch\n";
+const ACTUAL: Str = "\nVesper: ";
+const EXPECTED: Str = "\nRust: ";
+const INPUT: Str = "\nscript:\n";
+
+// Keep the seed, input and both transcripts on failure. Byte equality
+// includes the final file dump and all state changes within the script.
+fn trial(inout r: Reader, in data: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
+    let seed = number(inout r, in data);
+    let success = flag(inout r, in data, true);
+    let want = frame(inout r, in data);
+    let got = frame(inout r, in data);
+    let err = frame(inout r, in data);
+    let script = frame(inout r, in data);
+    if success
+        && r.valid
+        && script.hi > script.lo
+        && want.hi > want.lo
+        && data[want.lo..want.hi].eq(in data[got.lo..got.hi])
+    {
+        return true;
+    }
+    handle Fail[IoError] in {
+        let mut message = String::new();
+        message.push_str(in SEED);
+        append_radix(inout message, seed, DECIMAL, 1);
+        message.push_str(in MISMATCH);
+        write_stderr(in message.as_bytes());
+        write_stderr(in data[err.lo..err.hi]);
+        write_stderr(in ACTUAL.as_bytes());
+        write_stderr(in data[got.lo..got.hi]);
+        write_stderr(in EXPECTED.as_bytes());
+        write_stderr(in data[want.lo..want.hi]);
+        write_stderr(in INPUT.as_bytes());
+        write_stderr(in data[script.lo..script.hi]);
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+pub fn scripts(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool eff [Alloc, Ffi[StdFs]] {
+    if name == TRIAL {
+        return trial(inout r, in data);
+    }
+    if name != DURABLE && name != REPLICA {
+        return false;
+    }
+    let built = flag(inout r, in data, true);
+    let err = frame(inout r, in data);
+    if !built {
+        handle Fail[IoError] in {
+            write_stderr(in data[err.lo..err.hi]);
+        } with {
+            return _ => (),
+            raise(_, _) => (),
+        }
+        return false;
+    }
+    let completed = number(inout r, in data);
+    if name == DURABLE {
+        return completed == DURABLE_SCRIPTS;
+    }
+    if completed != REPLICA_SCRIPTS {
+        return false;
+    }
+    let count = number(inout r, in data);
+    let mut reached = names();
+    for _ in 0..count {
+        let key = frame(inout r, in data);
+        if number(inout r, in data) == 0 || !insert(inout reached, in data[key.lo..key.hi]) {
+            return false;
+        }
+    }
+    // Require both accepted and refused outcomes of each relevant operation.
+    contains(in reached, in "campaign ok".as_bytes())
+        && contains(in reached, in "campaign none".as_bytes())
+        && contains(in reached, in "vote ok 1".as_bytes())
+        && contains(in reached, in "vote ok 0".as_bytes())
+        && contains(in reached, in "vote err 0".as_bytes())
+        && contains(in reached, in "elect ok 1".as_bytes())
+        && contains(in reached, in "prepare ok".as_bytes())
+        && contains(in reached, in "append ok".as_bytes())
+        && contains(in reached, in "append err 0".as_bytes())
+        && contains(in reached, in "ack ok 1".as_bytes())
+        && contains(in reached, in "ack ok 0".as_bytes())
+        && contains(in reached, in "recover ok".as_bytes())
+        && contains(in reached, in "recover err membership".as_bytes())
+        && contains(in reached, in "recover err compacted".as_bytes())
+}

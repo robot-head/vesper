@@ -9,10 +9,9 @@
 //! `<ucd-dir>` holds the files of `https://www.unicode.org/Public/18.0.0/ucd/`
 //! that it reads: `UnicodeData.txt`, `DerivedNormalizationProps.txt`,
 //! `SpecialCasing.txt` and `DerivedCoreProperties.txt`; `<out-dir>` is `packages/vesper-std/unicode/src`.
-//! The version is pinned: every input must carry `-18.0.0` in its first line,
-//! the version of Rust 1.100's `std` and of `unicode-normalization 0.1.26`,
-//! which the differential test (`tests/unicode_differential.rs`) compares the
-//! tables against. A new Rust toolchain moves both the pin and the tables.
+//! Each input with a version header must carry `-18.0.0` in its first line.
+//! The Vesper Unicode oracle in `tests/integration/oracles` compares the
+//! tables against Rust 1.100's `std` and `unicode-normalization 0.1.26`.
 //!
 //! Packed words (all `u64`, sorted by their high bits so the Vesper side can
 //! binary search them):
@@ -246,8 +245,8 @@ fn emit_array(out: &mut String, name: &str, doc: &str, words: &[u64], floor_shif
     }
     let _ = writeln!(out, "const {name}: [u64; {}] = [", words.len());
     let mut line = String::from(INDENT);
-    for (i, w) in words.iter().enumerate() {
-        let item = format!("{w}{}", if i + 1 == words.len() { "" } else { "," });
+    for w in words {
+        let item = format!("{w},");
         let needed = if line.len() == INDENT.len() { 0 } else { 1 } + item.len();
         if line.len() + needed > LINE_WIDTH {
             let _ = writeln!(out, "{}", line.trim_end());

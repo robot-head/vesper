@@ -1,0 +1,231 @@
+// Independent checks on the finite generator. Read both halves of the
+// original i128 before narrowing to the arithmetic profile.
+use @vesper-test/host::wire::{exact, word};
+
+pub const FULL: u64 = 100000;
+pub const CI: u64 = 128;
+pub const KINDS: u64 = 4;
+pub const BOUNDARIES: u64 = 256;
+pub const MAX_WORD: u64 = 18446744073709551615;
+pub const VALID: Str = "\"valid\"";
+
+const U8: u64 = 0;
+const U32: u64 = 1;
+const U64: u64 = 2;
+const I64: u64 = 3;
+const MAX_BYTE: u64 = 255;
+const MAX_U32: u64 = 4294967295;
+const SIGN_BIT: u64 = 9223372036854775808;
+const MAX_SIGNED: u64 = 9223372036854775807;
+const INTEGER_BYTES: u64 = 16;
+const COUNTING_START: u64 = 2;
+const PAIR_INPUTS: u64 = 2;
+const SLOTS: u64 = 3;
+const MAX_NODES: u64 = 63;
+const MAX_DEPTH: u64 = 8;
+const LITERAL: u64 = 0;
+const INPUT: u64 = 1;
+const LOCAL: u64 = 2;
+const CHECKED: u64 = 3;
+const INTRINSIC: u64 = 4;
+const BINARY: u64 = 2;
+const BATCH: u64 = 4096;
+
+fn maximum(kind: u64) -> u64 {
+    if kind == U8 {
+        return MAX_BYTE;
+    }
+    if kind == U32 {
+        return MAX_U32;
+    }
+    if kind == U64 {
+        return MAX_WORD;
+    }
+    MAX_SIGNED
+}
+
+fn value(in t: Slice[u8], inout at: u64, kind: u64) -> Option[u64] {
+    if word(in t, inout at)? != INTEGER_BYTES || kind >= KINDS {
+        return Option::None;
+    }
+    let low = word(in t, inout at)?;
+    let high = word(in t, inout at)?;
+    if high == 0 && low <= maximum(kind) {
+        return Option::Some(low);
+    }
+    if kind == I64 && low >= SIGN_BIT && high == MAX_WORD {
+        return Option::Some(low);
+    }
+    Option::None
+}
+
+// Distinct in-range values, in order, from 0, 1, min, max, min+1,
+// max-1, -1, -2, then the nonnegative counting sequence starting at 2.
+fn boundary(kind: u64, rank: u64) -> u64 {
+    let mut position: u64 = 0;
+    if kind == I64 {
+        for candidate in [
+            0u64,
+            1u64,
+            SIGN_BIT,
+            MAX_SIGNED,
+            SIGN_BIT +% 1,
+            MAX_SIGNED -% 1,
+            MAX_WORD,
+            MAX_WORD -% 1,
+        ] {
+            if rank == position {
+                return candidate;
+            }
+            position = position +% 1;
+        }
+    } else {
+        let high = maximum(kind);
+        for candidate in [0u64, 1u64, high, high -% 1] {
+            if rank == position {
+                return candidate;
+            }
+            position = position +% 1;
+        }
+    }
+    rank -% position +% COUNTING_START
+}
+
+pub fn tables(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for kind in 0..KINDS {
+        for rank in 0..BOUNDARIES {
+            if value(in t, inout at, kind)? != boundary(kind, rank) {
+                return Option::Some(false);
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+// Each pending value is a completed left subtree, except for the
+// current value. A binary tree of height h needs at most h slots.
+// The eight allowed depths therefore fit in a single base-nine word.
+fn postfix(
+    in t: Slice[u8],
+    inout at: u64,
+    kind: u64,
+    inputs: u64,
+    available: u64,
+    count: u64,
+) -> Option[bool] {
+    let radix = MAX_DEPTH +% 1;
+    let mut slots: u64 = 0;
+    let mut packed: u64 = 0;
+    for _node in 0..count {
+        let tag = word(in t, inout at)?;
+        if tag == LITERAL {
+            let _literal = value(in t, inout at, kind)?;
+        } else if tag == INPUT || tag == LOCAL {
+            let limit = if tag == INPUT { inputs } else { available };
+            if word(in t, inout at)? >= limit {
+                return Option::Some(false);
+            }
+        } else {
+            if tag != CHECKED && (tag != INTRINSIC || word(in t, inout at)? != BINARY) {
+                return Option::Some(false);
+            }
+            if slots < BINARY {
+                return Option::Some(false);
+            }
+            let right = packed % radix;
+            packed = packed / radix;
+            let left = packed % radix;
+            let largest = if right > left { right } else { left };
+            if largest >= MAX_DEPTH {
+                return Option::Some(false);
+            }
+            packed = packed -% left +% largest +% 1;
+            slots = slots -% 1;
+            continue;
+        }
+        if slots == MAX_DEPTH {
+            return Option::Some(false);
+        }
+        packed = packed *% radix +% 1;
+        slots = slots +% 1;
+    }
+    Option::Some(slots == 1)
+}
+
+pub fn audit(in t: Slice[u8], inout at: u64, generated: Option[u64]) -> Option[bool] {
+    let kind = word(in t, inout at)?;
+    let inputs = word(in t, inout at)?;
+    let locals = word(in t, inout at)?;
+    if kind >= KINDS || inputs > SLOTS || locals > SLOTS {
+        return Option::Some(false);
+    }
+    if let Option::Some(id) = generated {
+        if inputs != PAIR_INPUTS || kind != id % KINDS {
+            return Option::Some(false);
+        }
+    }
+    for i in 0..inputs {
+        if word(in t, inout at)? != kind {
+            return Option::Some(false);
+        }
+        let observed = value(in t, inout at, kind)?;
+        if let Option::Some(id) = generated {
+            let pair = id / KINDS;
+            let rank = if i == 0 {
+                pair % BOUNDARIES
+            } else {
+                pair / BOUNDARIES
+            };
+            if observed != boundary(kind, rank) {
+                return Option::Some(false);
+            }
+        }
+    }
+    let mut remaining = MAX_NODES;
+    let codes = locals +% 1;
+    for available in 0..codes {
+        let count = word(in t, inout at)?;
+        if count > remaining || !postfix(in t, inout at, kind, inputs, available, count)? {
+            return Option::Some(false);
+        }
+        remaining = remaining -% count;
+    }
+    Option::Some(true)
+}
+
+fn end(start: u64) -> u64 {
+    if FULL -% start < BATCH {
+        FULL
+    } else {
+        start +% BATCH
+    }
+}
+
+pub fn batch(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let first = word(in t, inout at)?;
+    let limit = word(in t, inout at)?;
+    if first >= FULL || first % BATCH != 0 || limit != end(first) {
+        return Option::Some(false);
+    }
+    for id in first..limit {
+        if word(in t, inout at)? != id
+            || !exact(in t, inout at, in VALID)?
+            || !audit(in t, inout at, Option::Some(id))?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn coverage(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let mut first: u64 = 0;
+    while first < FULL {
+        let limit = end(first);
+        if word(in t, inout at)? != first || word(in t, inout at)? != limit {
+            return Option::Some(false);
+        }
+        first = limit;
+    }
+    Option::Some(true)
+}

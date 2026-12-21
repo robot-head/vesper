@@ -39,6 +39,7 @@ use @vesper/driver-front::host::{
     dh_lint_root_expansion,
     dh_lint_root_paths,
     dh_lint_standalone_graph,
+    dh_lint_without_bridge,
     dh_prepare_lint_graph,
     dh_same_lint_graph,
     dh_session_ast,
@@ -107,7 +108,12 @@ use @vesper/lint-engine::{
     retain_operators,
 };
 use @vesper/lsp-session::{PackageSelection, package_actions};
-use @vesper/stage2::loader::{lint_derived_source, lint_has_descriptors, standalone_lint_graph};
+use @vesper/stage2::loader::{
+    lint_derived_source,
+    lint_has_descriptors,
+    lint_needs_builtin_traits,
+    standalone_lint_graph,
+};
 use self::lint_transaction::PackageEdit;
 
 const DECLINE_ASSEMBLED: Str = "graph check failed: dh_assembled";
@@ -163,7 +169,7 @@ pub fn lint_checked_package(
     known_permissions: bool,
     in checked_sessions: Slice[HostSession],
     inout expected_expansion: ChunkSeq[u8],
-) -> Option[LintRun] eff [Ffi[StdFs]] {
+) -> Option[LintRun] eff [Alloc, Ffi[StdFs]] {
     let disabled = empty_retry(false);
     let mut requested = false;
     lint_checked_report(
@@ -187,6 +193,19 @@ pub fn lint_checked_package(
     )
 }
 
+// Authority collection and the typed lint pass both inspect the same graph.
+// Borrow the optional module here so matching it preserves the caller's AST.
+fn checked_authority(
+    in manifest: Slice[u8],
+    in checked: Option[PackageLintModule],
+    inout unused: ChunkSeq[u8],
+) -> bool {
+    match checked {
+        Option::Some(module) => collect_authority(in manifest, in module.ast, inout unused),
+        Option::None => false,
+    }
+}
+
 pub fn lint_checked_report(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -205,7 +224,7 @@ pub fn lint_checked_report(
     in retry: CompilerRetry,
     ordinal: u64,
     inout requested: bool,
-) -> Option[LintRun] eff [Ffi[StdFs]] {
+) -> Option[LintRun] eff [Alloc, Ffi[StdFs]] {
     requested = false;
     let canonical = handle Fail[IoError] in {
         Option::Some(canonicalize_path(in path))
@@ -274,14 +293,11 @@ pub fn lint_checked_report(
                             return Option::None;
                         }
                         let mut unused = ChunkSeq::with_capacity[u8](info.manifest.len());
-                        let complete = match checked_module {
-                            Option::Some(module) => collect_authority(
-                                in info.manifest.as_slice(),
-                                in module.ast,
-                                inout unused,
-                            ),
-                            Option::None => false,
-                        };
+                        let complete = checked_authority(
+                            in info.manifest.as_slice(),
+                            in checked_module,
+                            inout unused,
+                        );
                         if !report_authority {
                             unused.clear();
                         }
@@ -497,7 +513,7 @@ pub fn clean_open_suite(
     in path: Slice[u8],
     windows: bool,
     in source: Slice[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     if !is_lint_suite(in root, in path, windows) {
         return false;
     }
@@ -534,7 +550,7 @@ pub fn package_lens(
     in selection: PackageSelection,
     in manifest: Slice[u8],
     inout result: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let file = handle Fail[IoError] in {
         canonicalize_path(in path)
     } with {
@@ -659,7 +675,7 @@ fn lint_checked_module(
     in info: LintSugarGraph,
     native_regions: bool,
     inout decline_reason: ChunkSeq[u8],
-) -> Option[PackageLintModule] eff [Ffi[StdFs]] {
+) -> Option[PackageLintModule] eff [Alloc, Ffi[StdFs]] {
     let base = match (
         if info.include_sites.is_empty() {
             dh_lint_module_base(in session, in file, in source)
@@ -749,7 +765,7 @@ fn retry_module(
 pub fn package_retry(
     in sessions: Slice[HostSession],
     inout error: ChunkSeq[u8],
-) -> Option[CompilerRetry] {
+) -> Option[CompilerRetry] eff [Alloc] {
     let input = if let Option::Some(session) = sessions.try_get(0) {
         dh_lint_compiler_input(in session)?
     } else {
@@ -806,7 +822,7 @@ fn read_lint_overlay(
     windows: bool,
     in file: Slice[u8],
     in source: Slice[u8],
-) -> GraphRead eff [Ffi[StdFs]] {
+) -> GraphRead eff [Alloc, Ffi[StdFs]] {
     if source.len() > MAX_SOURCE_BYTES {
         return GraphRead::GraphSourceLimit;
     }
@@ -848,6 +864,25 @@ pub copy enum PackagePaths {
     LintPathsSourceLimit,
 }
 
+fn requires_trait_loader(in graph: Slice[u8]) -> bool {
+    let mut overrides = false;
+    let table = compiler_root_modules(in graph, in "".as_bytes(), inout overrides);
+    let rows = table.as_slice();
+    let count = rows.try_read_u64_le(0).unwrap_or(0);
+    let mut at = LINT_WORD_BYTES;
+    for _ in 0..count {
+        let length = rows.try_read_u64_le(at).unwrap_or(0);
+        let entry = at +% LINT_WORD_BYTES +% length;
+        let start = rows.try_read_u64_le(entry +% LINT_WORD_BYTES).unwrap_or(0);
+        let end = rows.try_read_u64_le(entry +% LINT_WORD_BYTES +% LINT_WORD_BYTES).unwrap_or(0);
+        if start < end && end <= graph.len() && lint_needs_builtin_traits(in graph[start..end]) {
+            return true;
+        }
+        at = entry +% COMPILER_RANGE_BYTES;
+    }
+    false
+}
+
 pub fn lint_package_paths(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -863,7 +898,7 @@ pub fn lint_package_paths(
         ordinary_result,
         unused
     }: BatchBuffers,
-) -> PackagePaths eff [Ffi[StdFs]] {
+) -> PackagePaths eff [Alloc, Ffi[StdFs]] {
     // Wasm writes a field by copying its containing record. Keep only
     // scalars and writes into already reserved storage across this mark.
     let mut complete = false;
@@ -882,6 +917,16 @@ pub fn lint_package_paths(
             if found.len() > capacity {
                 stage2_heap_reset(scratch);
                 return PackagePaths::LintPathsInvalidGraph;
+            }
+            // The host's merged AST cannot distinguish a lexical Eq from
+            // a derived core Eq. Resolve their definitions in the compiler
+            // graph before checking. Keep the ordinary edit and Bridge paths.
+            if budget > MAX_SOURCE_BYTES
+                && requires_trait_loader(in graph.as_slice())
+                && dh_lint_without_bridge(in session, in bytes.as_slice())
+            {
+                stage2_heap_reset(scratch);
+                return PackagePaths::LintPathsCompiler;
             }
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
@@ -1044,7 +1089,7 @@ fn compiler_facts(
     sink saved: LintModules,
     in encoded: Slice[u8],
     in requested: Slice[u8],
-) -> ChunkSeq[CompilerLint] eff [Ffi[StdFs]] {
+) -> ChunkSeq[CompilerLint] eff [Alloc, Ffi[StdFs]] {
     // The module table includes the root and every authored override.
     // A generic in a dependency is checked by its own lint invocation.
     // Keep the complete graph for call resolution, but only build a
@@ -1131,7 +1176,7 @@ pub fn compiler_paths(
     fix: bool,
     in checked_sessions: Slice[HostSession],
     inout error: ChunkSeq[u8],
-) -> Option[CompilerGraph] eff [Ffi[StdFs]] {
+) -> Option[CompilerGraph] eff [Alloc, Ffi[StdFs]] {
     let mut os = match source_os(!target.is_empty(), in target) {
         Option::Some(os) => os,
         Option::None => return Option::None,
@@ -1265,7 +1310,7 @@ pub fn standalone_compiler_report(
     json: bool,
     in config: Str,
     in origin: PolicyOrigin,
-) -> Option[LintRun] eff [Ffi[StdFs]] {
+) -> Option[LintRun] eff [Alloc, Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let accepted = dh_lint_standalone_graph(in source);
     stage2_heap_reset(scratch);
@@ -1343,7 +1388,7 @@ pub fn compiler_report(
     in buffers: CompilerGraph,
     fix: bool,
     semver_safe: bool,
-) -> LintRun eff [Ffi[StdFs]] {
+) -> LintRun eff [Alloc, Ffi[StdFs]] {
     let mut at = offset;
     let module = paths.try_read_u64_le(at).unwrap_or(0);
     at = at +% LINT_WORD_BYTES;
@@ -1435,7 +1480,7 @@ pub fn recheck_compiler_edits(
     in modules: Slice[u64],
     in edits: ChunkSeq[PackageEdit],
     ordinary_result: Option[LintGraphCheck],
-) -> Str eff [Ffi[StdFs]] {
+) -> Str eff [Alloc, Ffi[StdFs]] {
     if !compiler.can_fix || modules.len() != edits.len() || compiler.evidence.is_empty() {
         return "invalid compiler replay plan";
     }
@@ -1538,7 +1583,7 @@ fn recheck_ordinary_overlay(
     in edits: ChunkSeq[PackageEdit],
     before: LintGraphCheck,
     in texts: ChunkSeq[ChunkSeq[u8]],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     for edit in edits.as_slice() {
@@ -1748,7 +1793,7 @@ pub fn lint_buffered_plan(
     semver_safe: bool,
     known_permissions: bool,
     inout buffers: BatchBuffers,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     buffers.fold_base.clear();
     if !lint_plan_round(
         has_sugar,
@@ -1887,7 +1932,7 @@ fn lint_plan_round(
         unused,
         checked_sessions
     }: BatchBuffers,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     buffers.report.clear();
     buffers.candidate.clear();
     buffers.expansion.clear();
@@ -2086,7 +2131,7 @@ fn lint_buffered_graph_body(
         authority_complete,
         unused
     }: BatchBuffers,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut replace = false;
     let mut partial = false;
     let mut denied = false;
@@ -2150,7 +2195,7 @@ fn lint_graph_body_plan(
     semver_safe: bool,
     authority_complete: bool,
     in unused_authority: Slice[u8],
-) -> Option[LintRun] eff [Ffi[StdFs]] {
+) -> Option[LintRun] eff [Alloc, Ffi[StdFs]] {
     let canonical = handle Fail[IoError] in {
         Option::Some(canonicalize_path(in path))
     } with {
@@ -2250,7 +2295,7 @@ fn lint_batch_file(
     in unused_authority: Slice[u8],
     in checked_sessions: Slice[HostSession],
     inout expanded: ChunkSeq[u8],
-) -> Option[LintRun] eff [Ffi[StdFs]] {
+) -> Option[LintRun] eff [Alloc, Ffi[StdFs]] {
     let generated = read_generated_ranges(in path, in source);
     if fix && !has_sugar {
         let run = lint_prepare_package_body_with_origin(
@@ -2369,7 +2414,7 @@ fn next_caller(
     semver_safe: bool,
     in unused: Slice[u8],
     authority_complete: bool,
-) -> Option[CallerPlan] eff [Ffi[StdFs]] {
+) -> Option[CallerPlan] eff [Alloc, Ffi[StdFs]] {
     let mut session = host_session_new();
     if !checked_batch(inout session, in root, in target, windows, in files.as_slice()) {
         return Option::None;
@@ -2455,7 +2500,7 @@ pub fn lint_follow_callers(
     semver_safe: bool,
     in unused: Slice[u8],
     authority_complete: bool,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     for _round in 0..MAX_CALL_DEPTH {
         let mut start: u64 = 0;
         let mut changed = false;
@@ -2549,7 +2594,7 @@ pub fn lint_recheck_batch(
     in target: Slice[u8],
     windows: bool,
     in edits: ChunkSeq[PackageEdit],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut session = host_session_new();
     let checked = checked_batch(inout session, in root, in target, windows, in edits.as_slice())
@@ -2568,7 +2613,7 @@ fn checked_batch(
     in target: Slice[u8],
     windows: bool,
     in edits: Slice[PackageEdit],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     for i in 0..edits.len() {
         if let Option::Some(edit) = edits.try_get(i) {
@@ -2605,7 +2650,7 @@ fn batch_matches(
     windows: bool,
     in session: @vesper/driver-front::host::HostSession,
     in edits: Slice[PackageEdit],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     for i in 0..edits.len() {
         if let Option::Some(edit) = edits.try_get(i) {
             if is_lint_suite(in root, in edit.identity.as_slice(), windows) {
@@ -2632,7 +2677,7 @@ fn prove_batch_sugar(
     windows: bool,
     in candidate: HostSession,
     in edits: Slice[PackageEdit],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut has_fold = false;
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     for edit in edits {
@@ -2690,7 +2735,7 @@ fn assemble_tests(
     windows: bool,
     in suite: Slice[u8],
     sink overlays: ChunkSeq[SourceOverlay],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     match read_lint_test_graph(
         inout session,
         in root,
@@ -2719,7 +2764,7 @@ fn compare_tests(
     in suite: Slice[u8],
     sink before: ChunkSeq[SourceOverlay],
     sink after: ChunkSeq[SourceOverlay],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut baseline = host_session_new();
     let mut candidate = host_session_new();
     assemble_tests(inout baseline, in root, in target, windows, in suite, sink before)
@@ -2737,7 +2782,7 @@ fn prove_batch_tests(
     in target: Slice[u8],
     windows: bool,
     in edits: ChunkSeq[PackageEdit],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut changed = false;
     for edit in edits {
         if is_lint_suite(in root, in edit.identity.as_slice(), windows) {
@@ -2771,7 +2816,7 @@ fn prove_test_batch_for(
     windows: bool,
     in suite: Slice[u8],
     in edits: Slice[PackageEdit],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let mut before = ChunkSeq::new[SourceOverlay]();
     let mut after = ChunkSeq::new[SourceOverlay]();
     for edit in edits {
@@ -2793,7 +2838,7 @@ fn prove_test_overlay(
     in file: Slice[u8],
     in original: Slice[u8],
     in candidate: Slice[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     if is_lint_suite(in root, in file, windows) || !changed_test_items(in original, in candidate) {
         return true;
     }
@@ -2823,7 +2868,7 @@ fn check_overlay(
     in candidate: Slice[u8],
     in expected: Slice[u8],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut session = host_session_new();
     let graph = read_lint_overlay(
@@ -2888,7 +2933,7 @@ fn prove_sugar_overlay(
     in file: Slice[u8],
     in original: Slice[u8],
     in candidate: HostSession,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Alloc, Ffi[StdFs]] {
     prove_sugar_overlay_checked(in root, in target, windows, in file, in original, in candidate)
         .unwrap_or(false)
 }
@@ -2900,7 +2945,7 @@ fn prove_sugar_overlay_checked(
     in file: Slice[u8],
     in original: Slice[u8],
     in candidate: HostSession,
-) -> Option[bool] eff [Ffi[StdFs]] {
+) -> Option[bool] eff [Alloc, Ffi[StdFs]] {
     let mut baseline = host_session_new();
     match read_lint_overlay(inout baseline, in root, in target, windows, in file, in original) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {

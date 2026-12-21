@@ -1,0 +1,197 @@
+use @vesper-test/host::wire::word;
+
+const WORD_BYTES: u64 = 8;
+const WORD_BITS: u64 = 64;
+const TOP_BIT: u64 = 63;
+const SCALES: u64 = 4;
+const SMALL_LIMIT: u64 = 65536;
+const LOWEST: i32 = -10;
+const FINEST: i32 = 20;
+const SCALE_COUNT: u64 = 31;
+const SAMPLES: u64 = 20000;
+const RECORDS: u64 = 5000;
+const BUCKETS: u64 = 160;
+const MAXIMUM: u64 = 18446744073709551615;
+const BYTE_LIMIT: u64 = 1500;
+const POSITIVE_COUNT: u64 = 3;
+const ROUNDING_TOLERANCE: f64 = 1.0e-9;
+
+fn signed(in data: Slice[u8], inout at: u64) -> Option[i32] {
+    let bits = word(in data, inout at)?;
+    let value = wrapping_i32(bits);
+    if wrapping_u64(widen_i64(value)) != bits {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+// For value > 0 and scale s, i is the highest bit of value^(2^s)-1.
+// Three squarings of a 16-bit input need at most 128 bits. Only the last
+// squaring can overflow one limb.
+pub fn exact_index(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    for v in 1..SMALL_LIMIT {
+        let mut low = v;
+        let mut high: u64 = 0;
+        for s in 0..SCALES {
+            if s != 0 {
+                let (a, b) = mul_wide(low, low);
+                low = a;
+                high = b;
+            }
+            let carry: u64 = if low == 0 { 1 } else { 0 };
+            let upper = high -% carry;
+            let index = if upper == 0 {
+                TOP_BIT -% widen_u64(leading_zeros_u64(low -% 1))
+            } else {
+                WORD_BITS +% TOP_BIT -% widen_u64(leading_zeros_u64(upper))
+            };
+            if word(in data, inout at)? != index {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn scaled(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if signed(in data, inout at)? != LOWEST || signed(in data, inout at)? != FINEST {
+        return Option::None;
+    }
+    for n in 0..SAMPLES {
+        if word(in data, inout at)? == 0 {
+            return Option::None;
+        }
+        for k in 0..SCALE_COUNT {
+            let index = signed(in data, inout at)?;
+            let f = from_bits_f64(word(in data, inout at)?);
+            let tolerance = ROUNDING_TOLERANCE * (if f > 1.0 { f } else { 1.0 });
+            if !(f > widen_f64(index) - tolerance && f <= widen_f64(index) + 1.0 + tolerance) {
+                return Option::None;
+            }
+        }
+    }
+    for s in 0..SCALE_COUNT {
+        let scale = LOWEST +% wrapping_i32(s);
+        for k in 0..WORD_BITS {
+            // A power of two occupies the very last value of a bucket.
+            let expected = if k == 0 {
+                MAXIMUM
+            } else if scale < 0 {
+                (k -% 1) >>% wrapping_u64(0 -% scale)
+            } else {
+                (k <<% wrapping_u64(scale)) -% 1
+            };
+            if word(in data, inout at)? != expected {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn downscale(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if signed(in data, inout at)? != FINEST
+        || word(in data, inout at)? != 0
+        || signed(in data, inout at)? != FINEST
+        || word(in data, inout at)? != 1
+    {
+        return Option::None;
+    }
+    let initial_offset = signed(in data, inout at)?;
+    if initial_offset != signed(in data, inout at)?
+        || word(in data, inout at)? != 1
+        || word(in data, inout at)? != 1
+    {
+        return Option::None;
+    }
+    let scale = signed(in data, inout at)?;
+    let offset = widen_i64(signed(in data, inout at)?);
+    let n = word(in data, inout at)?;
+    if scale >= FINEST || scale < LOWEST || n > BUCKETS {
+        return Option::None;
+    }
+    let counts = at;
+    let mut total: u64 = 0;
+    for i in 0..n {
+        let count = word(in data, inout at)?;
+        if count > POSITIVE_COUNT {
+            return Option::None;
+        }
+        total = total +% count;
+    }
+    let mut first: i64 = 0;
+    let mut last: i64 = 0;
+    for i in 0..POSITIVE_COUNT {
+        let index = widen_i64(signed(in data, inout at)?);
+        if i == 0 {
+            first = index;
+        }
+        last = index;
+        let slot = wrapping_u64(index -% offset);
+        let mut cursor = counts +% (slot *% WORD_BYTES);
+        if slot >= n || word(in data, inout cursor)? == 0 {
+            return Option::None;
+        }
+    }
+    let finer_first = widen_i64(signed(in data, inout at)?);
+    let finer_last = widen_i64(signed(in data, inout at)?);
+    Option::Some(
+        total == POSITIVE_COUNT
+            && last >= first
+            && wrapping_u64(last -% first +% 1) <= BUCKETS
+            && finer_last >= finer_first
+            && wrapping_u64(finer_last -% finer_first +% 1) > BUCKETS
+            && word(in data, inout at)? == 4
+            && word(in data, inout at)? == 0
+            && word(in data, inout at)? == MAXIMUM
+            && word(in data, inout at)? == 1000
+            && word(in data, inout at)? == 1
+    )
+}
+
+pub fn observations(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let mut previous = FINEST;
+    let mut zeros: u64 = 0;
+    for i in 0..RECORDS {
+        let value = word(in data, inout at)?;
+        if value == 0 {
+            zeros = zeros +% 1;
+        }
+        if signed(in data, inout at)? != previous {
+            return Option::None;
+        }
+        let scale = signed(in data, inout at)?;
+        if scale > previous || scale < LOWEST || word(in data, inout at)? != zeros {
+            return Option::None;
+        }
+        previous = scale;
+        let n = word(in data, inout at)?;
+        if n > BUCKETS || (i +% 1 == RECORDS && n == 0) {
+            return Option::None;
+        }
+        let mut count = zeros;
+        for j in 0..n {
+            let amount = word(in data, inout at)?;
+            if amount > i +% 1 || (i +% 1 == RECORDS && (j == 0 || j +% 1 == n) && amount == 0) {
+                return Option::None;
+            }
+            count = count +% amount;
+        }
+        if count != i +% 1 {
+            return Option::None;
+        }
+        if value != 0 {
+            let index = widen_i64(signed(in data, inout at)?);
+            let offset = widen_i64(signed(in data, inout at)?);
+            if index < offset || wrapping_u64(index -% offset) >= n {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn footprint(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let size = word(in data, inout at)?;
+    Option::Some(size == word(in data, inout at)? && size < BYTE_LIMIT)
+}

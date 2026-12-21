@@ -1,0 +1,481 @@
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number, same, text};
+use self::binary::{MAGNITUDE, NAN_FLOOR, expand, floats, value};
+
+const RMS: Str = "rms_norm_hand_value_and_f64_reference";
+const ROPE: Str = "rope_matches_f64_rotation_and_rejects_odd_widths";
+const SILU: Str = "silu_swiglu_softmax_argmax";
+const FUSED: Str = "fused_swiglu_matvec_is_bit_identical_to_unfused";
+const FP16: Str = "fp16_encoder_round_trips_and_rounds_midpoints_to_even";
+const BF16: Str = "bf16_round_to_nearest_even";
+const DEQUANT: Str = "q8_0_and_q4_0_blocks_dequantize_to_hand_values";
+const QUANT: Str = "quantizers_follow_the_ggml_reference_rules";
+const MATVEC: Str = "quantized_matvec_matches_f64_reference_over_dequantized_weights";
+const PAGED: Str = "paged_gqa_attention_matches_contiguous_reference_across_pages";
+const FOREIGN: Str = "attention_rejects_empty_sequences_and_foreign_handles";
+const HAND: f64 = 0.000001;
+const GENERAL: f64 = 0.00001;
+const ANGLE: f64 = 0.0001;
+const EPSILON: f64 = 0.00001;
+const RMS_WIDTHS: u64 = 4;
+const PAIR: u64 = 2;
+const HEADS: u64 = 3;
+const THETA: f64 = 10000.0;
+const PI: f64 = 3.141592653589793;
+const TERMS: u64 = 18;
+const REDUCTION: f64 = 0.5;
+const SILU_CASES: u64 = 5;
+const FORMATS: u64 = 3;
+const NONFINITE: Str = "Err(NonFinite)";
+const EMPTY: Str = "Err(Shape(\"softmax of empty vector\"))";
+const LENGTHS: Str = "Err(Shape(\"rms_norm lengths\"))";
+const INVALID_EPSILON: Str = "Err(InvalidEpsilon)";
+const NEGATIVE_INFINITY: u64 = 0xfc00;
+const INFINITY: u64 = 0x7c00;
+const SIGN: u64 = 0x8000;
+const LIMIT: u64 = 65536;
+const LARGEST: u64 = 0x7bff;
+const BF_ONE: u64 = 0x3f80;
+const BF_INFINITY: u64 = 0x7f80;
+const BF_UNIT: f64 = 0.00390625;
+const SAMPLES: u64 = 1000;
+
+fn near(x: f32, y: f64, tol: f64) -> bool {
+    abs(widen_f64(x) - y) <= tol * (1.0 + abs(y))
+}
+
+fn single(inout r: Reader, in data: Slice[u8]) -> f32 {
+    let raw = number(inout r, in data);
+    if widen_u64(wrapping_u32(raw)) != raw {
+        r.valid = false;
+    }
+    from_bits_f32(wrapping_u32(raw))
+}
+
+fn rms(inout r: Reader, in data: Slice[u8]) -> bool {
+    let hand = floats(inout r, in data, PAIR);
+    let factor = 1.0 / sqrt(12.5 + EPSILON);
+    if !near(value(in data, hand, 0), 3.0 * factor, HAND)
+        || !near(value(in data, hand, 1), 8.0 * factor, HAND)
+    {
+        return false;
+    }
+    let widths: [u64; 4] = [1, 7, 64, 172];
+    for i in 0..RMS_WIDTHS {
+        let n = widths[i];
+        let x = floats(inout r, in data, n);
+        let w = floats(inout r, in data, n);
+        let got = floats(inout r, in data, n);
+        let mut sum: f64 = 0.0;
+        for j in 0..n {
+            let v = widen_f64(value(in data, x, j));
+            sum = sum + v * v;
+        }
+        let inv = 1.0 / sqrt(sum / nearest_f64(n) + EPSILON);
+        for j in 0..n {
+            let expected = widen_f64(value(in data, x, j)) * inv * widen_f64(value(in data, w, j));
+            if !near(value(in data, got, j), expected, GENERAL) {
+                return false;
+            }
+        }
+    }
+    text(inout r, in data, in LENGTHS) && text(inout r, in data, in INVALID_EPSILON)
+}
+
+// The reference uses double precision. Reduce the argument before
+// summing on [-pi, pi] for sin/cos and [-1/2, 1/2] for exp.
+pub fn rotation(angle: f64) -> (f64, f64) {
+    let period = PI + PI;
+    let x = angle - round(angle / period) * period;
+    let mut sine = x;
+    let mut cosine: f64 = 1.0;
+    let mut a = x;
+    let mut b: f64 = 1.0;
+    for i in 1..TERMS {
+        let n = nearest_f64(i * PAIR);
+        a = -a * x * x / (n * (n + 1.0));
+        b = -b * x * x / (n * (n - 1.0));
+        sine = sine + a;
+        cosine = cosine + b;
+    }
+    (sine, cosine)
+}
+
+fn rope_case(inout r: Reader, in data: Slice[u8], width: u64, position: u64) -> bool
+    eff [Fail[ArithOverflow]] {
+    let n = width * HEADS;
+    let input = floats(inout r, in data, n);
+    let output = floats(inout r, in data, n);
+    // Each width is a power of two. Every pair advances by theta^(-2 / width).
+    let mut divisor = THETA;
+    let mut step = PAIR;
+    while step < width {
+        divisor = sqrt(divisor);
+        step = step * PAIR;
+    }
+    for head in 0..HEADS {
+        let mut angle = nearest_f64(position);
+        for j in 0..(width / PAIR) {
+            let (s, c) = rotation(angle);
+            let k = head * width + j * PAIR;
+            let a = widen_f64(value(in data, input, k));
+            let b = widen_f64(value(in data, input, k + 1));
+            if !near(value(in data, output, k), a * c - b * s, ANGLE)
+                || !near(value(in data, output, k + 1), a * s + b * c, ANGLE)
+            {
+                return false;
+            }
+            angle = angle / divisor;
+        }
+    }
+    true
+}
+
+fn rope(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    if !same(inout r, in data) {
+        return false;
+    }
+    let pair = floats(inout r, in data, PAIR);
+    let (s, c) = rotation(1.0);
+    near(value(in data, pair, 0), c, HAND)
+        && near(value(in data, pair, 1), s, HAND)
+        && rope_case(inout r, in data, 8, 3)
+        && rope_case(inout r, in data, 16, 100)
+        && rope_case(inout r, in data, 8, 511)
+        && flag(inout r, in data, true)
+        && flag(inout r, in data, true)
+}
+
+pub fn exponential(x: f64) -> f64 eff [Fail[ArithOverflow]] {
+    let mut z = x;
+    let mut halves: u64 = 0;
+    while abs(z) > REDUCTION && halves < TERMS {
+        z = z * REDUCTION;
+        halves = halves + 1;
+    }
+    let mut sum: f64 = 1.0;
+    let mut product: f64 = 1.0;
+    for i in 1..TERMS {
+        product = product * z / nearest_f64(i);
+        sum = sum + product;
+    }
+    for _ in 0..halves {
+        sum = sum * sum;
+    }
+    sum
+}
+
+fn silu(x: f64) -> f64 eff [Fail[ArithOverflow]] {
+    x / (1.0 + exponential(-x))
+}
+
+fn activation(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[ArithOverflow]] {
+    if (to_bits_f32(single(inout r, in data)) & MAGNITUDE) != 0 {
+        return false;
+    }
+    let inputs: [f64; 5] = [-6.0, -1.0, 0.5, 2.0, 9.0];
+    for i in 0..SILU_CASES {
+        if !near(single(inout r, in data), silu(inputs[i]), HAND) {
+            return false;
+        }
+    }
+    let gate = floats(inout r, in data, 3);
+    let peaked = floats(inout r, in data, 5);
+    let split = floats(inout r, in data, 3);
+    let g: [f64; 3] = [silu(1.0) * 2.0, silu(-2.0) * 0.5, -silu(3.0)];
+    let p: [f64; 5] = [0.0, 0.0, 0.0, 1.0, 0.0];
+    let s: [f64; 3] = [0.25, 0.25, 0.5];
+    for i in 0..g.len() {
+        if !near(value(in data, gate, i), g[i], HAND)
+            || !near(value(in data, split, i), s[i], HAND)
+        {
+            return false;
+        }
+    }
+    for i in 0..p.len() {
+        if !near(value(in data, peaked, i), p[i], HAND) {
+            return false;
+        }
+    }
+    text(inout r, in data, in EMPTY)
+        && text(inout r, in data, in NONFINITE)
+        && text(inout r, in data, in NONFINITE)
+        && text(inout r, in data, in NONFINITE)
+        && number(inout r, in data) == 1
+        && text(inout r, in data, in NONFINITE)
+}
+
+fn halves(inout r: Reader, in data: Slice[u8]) -> bool {
+    for i in 0..LIMIT {
+        let encoded = number(inout r, in data);
+        let decoded = number(inout r, in data);
+        if (expand(i) & MAGNITUDE) > NAN_FLOOR {
+            if encoded >= LIMIT
+                || (expand(encoded) & MAGNITUDE) <= NAN_FLOOR
+                || (wrapping_u32(decoded) & MAGNITUDE) <= NAN_FLOOR
+            {
+                return false;
+            }
+        } else if encoded != i || decoded != widen_u64(expand(i)) {
+            return false;
+        }
+    }
+    for i in 0..LARGEST {
+        let a = widen_f64(from_bits_f32(expand(i)));
+        let b = widen_f64(from_bits_f32(expand(i + 1)));
+        let even = i + (i & 1);
+        if to_bits_f64(widen_f64(single(inout r, in data))) != to_bits_f64((a + b) * 0.5)
+            || number(inout r, in data) != even
+            || number(inout r, in data) != i
+            || number(inout r, in data) != i + 1
+            || number(inout r, in data) != (even | SIGN)
+        {
+            return false;
+        }
+    }
+    number(inout r, in data) == INFINITY
+        && number(inout r, in data) == LARGEST
+        && number(inout r, in data) == 0
+        && number(inout r, in data) == NEGATIVE_INFINITY
+}
+
+fn bf16(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != BF_ONE
+        || number(inout r, in data) != BF_ONE
+        || number(inout r, in data) != BF_ONE + 2
+        || number(inout r, in data) != BF_ONE + 1
+        || (to_bits_f32(single(inout r, in data)) & MAGNITUDE) <= NAN_FLOOR
+        || number(inout r, in data) != BF_INFINITY
+    {
+        return false;
+    }
+    for _ in 0..SAMPLES {
+        let x = widen_f64(single(inout r, in data));
+        let y = widen_f64(single(inout r, in data));
+        if !(abs(y - x) <= abs(x) * BF_UNIT) {
+            return false;
+        }
+    }
+    true
+}
+
+const BLOCK: u64 = 32;
+const HALF_BLOCK: u64 = 16;
+const Q8_BYTES: u64 = 34;
+const Q4_BYTES: u64 = 18;
+const CODE_OFFSET: u64 = 2;
+const Q8_UNIT: f32 = 0.5;
+const Q4_UNIT: f32 = -2.0;
+const Q4_CENTER: f32 = 8.0;
+const PEAK: f32 = 4.75;
+const Q8_SCALE: f32 = 127.0;
+const Q4_MARGIN: f32 = 0.001;
+const FIXTURE_CENTER: f32 = 12.0;
+const FIXTURE_STEP: f32 = 0.25;
+const QUANTIZED: u64 = 2;
+
+fn dequant(inout r: Reader, in data: Slice[u8]) -> bool eff [Fail[RuntimeError]] {
+    let q8 = floats(inout r, in data, BLOCK);
+    let q4 = floats(inout r, in data, BLOCK);
+    let pattern: [i32; 5] = [-128, -1, 0, 1, 127];
+    for i in 0..BLOCK {
+        let q = if i < HALF_BLOCK { i } else { BLOCK - 1 - i };
+        if to_bits_f32(value(in data, q8, i))
+            != to_bits_f32(Q8_UNIT * nearest_f32(pattern[i % pattern.len()]))
+            || to_bits_f32(value(in data, q4, i))
+                != to_bits_f32(Q4_UNIT * (nearest_f32(q) - Q4_CENTER))
+        {
+            return false;
+        }
+    }
+    flag(inout r, in data, true)
+        && flag(inout r, in data, true)
+        && text(inout r, in data, in NONFINITE)
+        && flag(inout r, in data, true)
+        && text(inout r, in data, in NONFINITE)
+}
+
+fn quant(inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let q8 = frame(inout r, in data);
+    let scale8 = number(inout r, in data);
+    let q4 = frame(inout r, in data);
+    let scale4 = number(inout r, in data);
+    let row = floats(inout r, in data, BLOCK);
+    if !r.valid
+        || q8.hi - q8.lo != Q8_BYTES
+        || q4.hi - q4.lo != Q4_BYTES
+        || widen_u64(data.read_u16_le(q8.lo)) != scale8
+        || widen_u64(data.read_u16_le(q4.lo)) != scale4
+    {
+        return false;
+    }
+    let inverse = 1.0 / (PEAK / Q8_SCALE);
+    let error = abs(from_bits_f32(expand(scale4))) * 0.5 + Q4_MARGIN;
+    for i in 0..BLOCK {
+        let x = (nearest_f32(i) - FIXTURE_CENTER) * FIXTURE_STEP;
+        let code = wrapping_i8(data[q8.lo + CODE_OFFSET + i]);
+        if saturating_i8(round(x * inverse)) != code
+            || !(abs(value(in data, row, i) - x) <= error)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn product(inout r: Reader, in data: Slice[u8], rows: u64, cols: u64) -> bool {
+    let x = floats(inout r, in data, cols);
+    let actual = floats(inout r, in data, rows);
+    for i in 0..rows {
+        let weights = floats(inout r, in data, cols);
+        let mut sum: f64 = 0.0;
+        for j in 0..cols {
+            sum = sum + widen_f64(value(in data, x, j)) * widen_f64(value(in data, weights, j));
+        }
+        if !near(value(in data, actual, i), sum, GENERAL) {
+            return false;
+        }
+    }
+    true
+}
+
+const QUERIES: u64 = 8;
+const DEPTH: u64 = 4;
+const KV_HEADS: u64 = 2;
+const PAGES: u64 = 3;
+const MAX_TOKENS: u64 = 48;
+const MODES: u64 = 2;
+const BAD_FORMAT: Str = "Err(Format)";
+const FOREIGN_KEY: Str = "Err(Kv(ForeignOwner))";
+const SHAPE: Str = "Err(Shape)";
+
+fn attention(
+    in data: Slice[u8],
+    in keys: [Span; 48],
+    in values: [Span; 48],
+    n: u64,
+    q: Span,
+    output: Span,
+) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    for head in 0..QUERIES {
+        let offset = (head / (QUERIES / KV_HEADS)) * DEPTH;
+        let query = head * DEPTH;
+        let mut scores: [f64; 48] = [0.0; 48];
+        let mut peak: f64 = 0.0;
+        for i in 0..n {
+            let mut dot: f64 = 0.0;
+            for j in 0..DEPTH {
+                dot = dot
+                    + widen_f64(value(in data, q, query + j))
+                        * widen_f64(value(in data, keys[i], offset + j));
+            }
+            let score = dot / sqrt(nearest_f64(DEPTH));
+            scores[i] = score;
+            if i == 0 || score > peak {
+                peak = score;
+            }
+        }
+        let mut total: f64 = 0.0;
+        for i in 0..n {
+            scores[i] = exponential(scores[i] - peak);
+            total = total + scores[i];
+        }
+        for j in 0..DEPTH {
+            let mut sum: f64 = 0.0;
+            for i in 0..n {
+                sum = sum + (scores[i] / total) * widen_f64(value(in data, values[i], offset + j));
+            }
+            if !near(value(in data, output, query + j), sum, GENERAL) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn across_pages(inout r: Reader, in data: Slice[u8], bf: bool) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let blank = Span { lo: 0, hi: 0 };
+    let mut keys: [Span; 48] = [blank; 48];
+    let mut vals: [Span; 48] = [blank; 48];
+    for i in 0..MAX_TOKENS {
+        if bf && !text(inout r, in data, in BAD_FORMAT) {
+            return false;
+        }
+        keys[i] = floats(inout r, in data, KV_HEADS * DEPTH);
+        vals[i] = floats(inout r, in data, KV_HEADS * DEPTH);
+        let n = i + 1;
+        if n == 1 || n == 15 || n == 16 || n == 17 || n == 32 || n == 33 || n == MAX_TOKENS {
+            let q = floats(inout r, in data, QUERIES * DEPTH);
+            for _ in 0..MODES {
+                let got = floats(inout r, in data, QUERIES * DEPTH);
+                if !attention(in data, in keys, in vals, n, q, got) {
+                    return false;
+                }
+            }
+        }
+    }
+    number(inout r, in data) == PAGES
+        && flag(inout r, in data, true)
+        && flag(inout r, in data, true)
+        && flag(inout r, in data, true)
+        && number(inout r, in data) == 0
+}
+
+fn foreign(inout r: Reader, in data: Slice[u8]) -> bool {
+    if !flag(inout r, in data, true) || !text(inout r, in data, in FOREIGN_KEY) {
+        return false;
+    }
+    let got = floats(inout r, in data, PAIR);
+    to_bits_f32(value(in data, got, 0)) == to_bits_f32(3.0)
+        && to_bits_f32(value(in data, got, 1)) == to_bits_f32(4.0)
+        && text(inout r, in data, in SHAPE)
+}
+
+pub fn ops(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if name == RMS {
+        return rms(inout r, in data);
+    }
+    if name == ROPE {
+        return rope(inout r, in data);
+    }
+    if name == SILU {
+        return activation(inout r, in data);
+    }
+    if name == FUSED {
+        for _ in 0..FORMATS {
+            if !same(inout r, in data) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if name == FP16 {
+        return halves(inout r, in data);
+    }
+    if name == BF16 {
+        return bf16(inout r, in data);
+    }
+    if name == DEQUANT {
+        return dequant(inout r, in data);
+    }
+    if name == QUANT {
+        return quant(inout r, in data);
+    }
+    if name == MATVEC {
+        for _ in 0..QUANTIZED {
+            if !product(inout r, in data, 1, 32)
+                || !product(inout r, in data, 3, 64)
+                || !product(inout r, in data, 17, 96)
+            {
+                return false;
+            }
+        }
+        return flag(inout r, in data, true);
+    }
+    if name == PAGED {
+        return across_pages(inout r, in data, false) && across_pages(inout r, in data, true);
+    }
+    name == FOREIGN && foreign(inout r, in data)
+}

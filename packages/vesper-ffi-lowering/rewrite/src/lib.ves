@@ -53,6 +53,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::dump::dump_ast;
 use @vesper/ast::lower::lower_source;
+use @vesper/check-data::names::ATOMIC_NEW;
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-lower-input::{
     TYPE_ROW_NAMED,
@@ -71,25 +72,23 @@ use @vesper/ffi-lowering::{
     S,
     Sh,
     Sp,
-    UNPORTED_CALLBACK,
     UNPORTED_DROP,
     UNPORTED_NONE,
-    UNPORTED_PINNED,
     check_collisions,
     generate,
+    has_callbacks,
     has_slice_parameters,
     put_op_name,
     read_library,
     s_new,
     slice_count,
     slice_length,
-    unported_check,
     unsupported_storage,
 };
-use @vesper/vsys::parse_and_encode;
-use @vesper/vsys::lexer::VsysError;
-use self::buffers::{W, check_buffers, w_new};
-use self::callbacks::{callbacks_supported, scalar_call};
+use @vesper/vsys::{error_message, parse_and_encode};
+use @vesper/vsys::lexer::{VsysError, default_limits};
+use self::buffers::{BufferCheck, W, check_buffers, typed_buffers, w_new};
+use self::callbacks::{CallbackSupport, callback_support, scalar_call};
 use self::drops::append_drops;
 use self::generated::{append_generated, append_open_type};
 
@@ -1040,6 +1039,11 @@ fn call(
     let fi = function_row(in r, lib, at);
     let lib_row = r.state.lib(lib);
     if fi == NONE64 {
+        // A transitive libatomic import can share the builtin's prefix.
+        // Leave the constructor for type checking and allocation accounting.
+        if r.bytes.as_slice().eq(in ATOMIC_NEW.as_bytes()) {
+            return NONE;
+        }
         let mark = r.state.r#out.len();
         r.state.put(in "library '");
         r.state.put_name(lib_row.name);
@@ -1181,6 +1185,49 @@ fn put_kind(inout state.{r#out}: S, kind: u8) {
     } else {
         state.put(in "UnsupportedType");
     }
+}
+
+// Keep source offsets for package diagnostics. Descriptor errors do not
+// have a span in the Vesper module and are reported as plain text.
+pub struct BridgeDiagnostic {
+    text: ChunkSeq[u8],
+    has_span: bool,
+    start: u64,
+    end: u64,
+}
+
+pub fn bridge_diagnostic() -> BridgeDiagnostic {
+    BridgeDiagnostic { text: ChunkSeq::new[u8](), has_span: false, start: 0, end: 0 }
+}
+
+// Report only established source errors. Preserve the dedicated ownership
+// diagnosis and keep unsupported shapes and incomplete typing as refusals.
+fn source_error(inout state: S, err: Err, inout diagnostic: BridgeDiagnostic) {
+    if err.msg == NONE {
+        return;
+    }
+    let kind = err.kind;
+    if kind != K_DUPLICATE
+        && kind != K_COLLISION
+        && kind != K_SLICE
+        && kind != K_MALFORMED
+        && kind != K_UNKNOWN_LIBRARY
+        && kind != K_REALTIME
+        && kind != K_FOREIGN_VALUE
+        && kind != K_FOREIGN_HANDLER
+        && kind != K_UNKNOWN_FUNCTION
+        && kind != K_CALLBACK_ARGUMENT
+    {
+        return;
+    }
+    let mark = state.r#out.len();
+    put_kind(inout state, kind);
+    state.put(in ": ");
+    state.put_name(err.msg);
+    diagnostic.has_span = err.has_span;
+    diagnostic.start = err.start;
+    diagnostic.end = err.end;
+    diagnostic.text.extend(in state.r#out.as_slice()[mark.. state.r#out.len()]);
 }
 
 fn put_err(inout state: S, err: Err) {
@@ -1564,7 +1611,7 @@ fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
     let no_lens = ChunkSeq::new[u64]();
     r.state.put(in "pass1");
     r.state.nl();
-    append_generated(inout r.ast, inout r.state, false, in no_insts, in no_lens);
+    append_generated(inout r.ast, inout r.state, false, in no_insts, in no_lens, false);
     dump_ast(in r.ast, inout r.state.r#out);
     if !case.has_pass2 {
         return r.state;
@@ -1581,7 +1628,7 @@ fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
     let inst_lens = r2.inst_lens;
     r2.state.put(in "pass2");
     r2.state.nl();
-    append_generated(inout r2.ast, inout r2.state, true, in insts, in inst_lens);
+    append_generated(inout r2.ast, inout r2.state, true, in insts, in inst_lens, false);
     dump_ast(in r2.ast, inout r2.state.r#out);
     r2.state
 }
@@ -1648,13 +1695,24 @@ fn collision_items(in ast: Ast, inout state: S) -> ChunkSeq[Item] {
 const DECLINE_NONE: u64 = 0;
 const DECLINE_PARSE: u64 = 1;
 const DECLINE_GENERATE: u64 = 2;
-const DECLINE_PINNED: u64 = 3;
+const DECLINE_BUFFER: u64 = 3;
 const DECLINE_CALLBACK: u64 = 4;
 const DECLINE_DROP: u64 = 5;
 const DECLINE_COLLISION: u64 = 6;
 const DECLINE_REWRITE: u64 = 7;
 const DECLINE_SLICE_TYPES: u64 = 8;
 const DECLINE_SLICE_LENGTH: u64 = 9;
+const DECLINE_BUFFER_TYPES: u64 = 10;
+const DECLINE_HANDLE_MISUSE: u64 = 11;
+const DECLINE_RETAINED_BOX: u64 = 12;
+
+fn rewrite_reason(kind: u8) -> u64 {
+    if kind == K_HANDLE_MISUSE {
+        DECLINE_HANDLE_MISUSE
+    } else {
+        DECLINE_REWRITE
+    }
+}
 
 // A decline reason carries its detail above these bits (`slice-types` holds
 // why the module did not type: `expression_type_rows_why`'s word).
@@ -1692,22 +1750,50 @@ test {
             && !bridge_needs_frontend(DECLINE_COLLISION)
             && !bridge_needs_frontend(DECLINE_PARSE)
             && !bridge_needs_frontend(DECLINE_REWRITE)
+            && !bridge_needs_frontend(DECLINE_HANDLE_MISUSE)
+            && !bridge_needs_frontend(DECLINE_CALLBACK)
+            && !bridge_needs_frontend(DECLINE_RETAINED_BOX)
     }
 }
 
 test {
     const WORKER_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn run(nocapture entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; }";
 
+    const DROP_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }";
+
     fn worker_reason(in source: Str, in descriptor: Str) -> u64 {
+        worker_reason_for(in source, in descriptor, BridgePurpose::CheckedProgram)
+    }
+
+    fn worker_reason_for(in source: Str, in descriptor: Str, purpose: BridgePurpose) -> u64 {
         let mut text = ChunkSeq::new[u8]();
         text.extend(in descriptor.as_bytes());
         let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
         texts.push(sink text);
         let lowered = lower_source(in source);
-        match bridge_lower(in texts, in source, sink lowered.ast) {
+        match bridge_lower_for(in texts, in source, sink lowered.ast, purpose) {
             BridgeLowered::BridgeModule(_) => DECLINE_NONE,
+            BridgeLowered::BridgeBlocked(_, reason) => reason,
             BridgeLowered::BridgeDeclined(code) => code,
         }
+    }
+
+    const ATOMIC_ABI: Str = "sys library Atomic ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"atomic\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { fn ticks() -> ForeignVal[u64]; }";
+
+    fn test_atomic_constructor_with_imported_clock() -> bool {
+        worker_reason(
+            in "pub fn main() -> u64 eff [Ffi[Atomic], Alloc] { let cell: Atomic[u8] = Atomic::new(0); Atomic::ticks() }",
+            in ATOMIC_ABI,
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_undeclared_atomic_library_member_is_refused() -> bool {
+        worker_reason(
+            in "pub fn main() -> u64 eff [Ffi[Atomic]] { Atomic::missing() }",
+            in ATOMIC_ABI,
+        )
+            == DECLINE_REWRITE
     }
 
     // Keep each full descriptor parse and rewrite within the evaluator's
@@ -1754,7 +1840,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
-            == DECLINE_CALLBACK
+            == DECLINE_RETAINED_BOX
     }
 
     fn test_bridge_worker_rejects_box_in_helper() -> bool {
@@ -1762,7 +1848,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
-            == DECLINE_CALLBACK
+            == DECLINE_RETAINED_BOX
     }
 
     fn test_bridge_worker_rejects_generic_entry() -> bool {
@@ -1797,28 +1883,32 @@ test {
             == DECLINE_CALLBACK
     }
 
-    fn test_bridge_worker_rejects_closure_in_body() -> bool {
-        worker_reason(
-            in "fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
-        )
-            == DECLINE_CALLBACK
+    // A module without thread-local storage needs no proof of each
+    // reachable expression. Include an unrelated allocation to exercise
+    // the conservative walk as well. Neither proof replaces type checking.
+    fn reason_with_box_prelude(in source: Str) -> u64 {
+        let mut module = String::new();
+        module.push_str(in source);
+        module.push_str(in " fn unused(ctx: u64) -> u64 { let b = Box::new(ctx); ctx }");
+        worker_reason(in module.as_str(), in WORKER_ABI)
     }
 
-    fn test_bridge_worker_rejects_copied_string() -> bool {
-        worker_reason(
-            in "fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
-        )
-            == DECLINE_CALLBACK
+    fn test_bridge_worker_walk_rejects_closure_in_body() -> bool {
+        let source = "fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }";
+        worker_reason(in source, in WORKER_ABI) == DECLINE_NONE
+            && reason_with_box_prelude(in source) == DECLINE_CALLBACK
     }
 
-    fn test_bridge_worker_rejects_unresolved_call() -> bool {
-        worker_reason(
-            in "fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
-        )
-            == DECLINE_CALLBACK
+    fn test_bridge_worker_walk_rejects_copied_string() -> bool {
+        let source = "fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }";
+        worker_reason(in source, in WORKER_ABI) == DECLINE_NONE
+            && reason_with_box_prelude(in source) == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_walk_rejects_unresolved_call() -> bool {
+        let source = "fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }";
+        worker_reason(in source, in WORKER_ABI) == DECLINE_NONE
+            && reason_with_box_prelude(in source) == DECLINE_CALLBACK
     }
 
     fn test_bridge_worker_ignores_unreachable_box() -> bool {
@@ -1834,7 +1924,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = Box::new(ctx); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
-            == DECLINE_CALLBACK
+            == DECLINE_RETAINED_BOX
     }
 
     fn test_bridge_worker_checks_discarded_tuple() -> bool {
@@ -1842,15 +1932,13 @@ test {
             in "fn worker(ctx: u64) -> u64 { let _ = (ctx, Box::new(ctx)); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
-            == DECLINE_CALLBACK
+            == DECLINE_RETAINED_BOX
     }
 
-    fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
-        worker_reason(
-            in "fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
-        )
-            == DECLINE_CALLBACK
+    fn test_bridge_worker_walk_rejects_unproven_generic_call() -> bool {
+        let source = "fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }";
+        worker_reason(in source, in WORKER_ABI) == DECLINE_NONE
+            && reason_with_box_prelude(in source) == DECLINE_CALLBACK
     }
 
     fn test_bridge_worker_rejects_non_scalar_annotation() -> bool {
@@ -1866,21 +1954,169 @@ test {
             in "fn worker(ctx: u64) -> u64 { let (a,b) = (Box::new(ctx), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI,
         )
-            == DECLINE_CALLBACK
+            == DECLINE_RETAINED_BOX
     }
 
-    fn test_bridge_worker_preserves_storage_declines() -> bool {
+    const ALIAS_ABI: Str = "sys library Alias ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_alias\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { linear extern mapping MapU32[u32]; fn alias_base() -> ForeignVal[u64]; fn map_fixed(addr: u64, len: usize) -> ForeignVal[Option[MapU32[len]]]; fn unmap_fixed(sink m: MapU32) -> ForeignVal[i32]; fn touch_pin(in p: Pinned[u32]) -> ForeignVal[u32]; }";
+    const MAPPING_ABI: Str = "sys library Alias ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_alias\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { linear extern mapping MapU32[u32]; fn alias_base() -> ForeignVal[u64]; fn map_fixed(addr: u64, len: usize) -> ForeignVal[Option[MapU32[len]]]; fn unmap_fixed(sink m: MapU32) -> ForeignVal[i32]; }";
+
+    fn test_bridge_rejects_constructing_and_destructuring_mappings() -> bool {
+        worker_reason(
+            in "fn make() -> MapU32 { MapU32 { data: ChunkSeq::new[u32]() } }",
+            in ALIAS_ABI,
+        )
+            == DECLINE_HANDLE_MISUSE
+            && worker_reason(
+                in "fn take(sink m: MapU32) -> ChunkSeq[u32] { let MapU32 { data } = m; data }",
+                in ALIAS_ABI,
+            )
+                == DECLINE_HANDLE_MISUSE
+    }
+
+    fn test_bridge_buffer_reads_in_place() -> bool {
+        worker_reason(
+            in "fn read(in p: Pinned[u32], in m: MapU32) -> u64 { p.data.len() +% m.data.len() }",
+            in ALIAS_ABI,
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_buffer_ends_view_before_call() -> bool {
+        worker_reason(
+            in "fn read(in p: Pinned[u32]) -> u64 eff [Ffi[Alias]] { let n = { let view = p.data.as_slice(); view.len() }; n +% Alias::alias_base() }",
+            in ALIAS_ABI,
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_buffer_rejects_view_across_call() -> bool {
+        worker_reason(
+            in "fn read(in p: Pinned[u32]) -> u64 eff [Ffi[Alias]] { let view = p.data.as_slice(); let n = Alias::alias_base(); n +% view.len() }",
+            in ALIAS_ABI,
+        )
+            == DECLINE_BUFFER
+    }
+
+    fn test_bridge_check_reports_only_completed_errors() -> bool eff [Alloc] {
+        let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut valid = ChunkSeq::new[u8]();
+        valid.extend(in ALIAS_ABI.as_bytes());
+        texts.push(sink valid);
+        if let Option::Some(_) = bridge_check_error(in texts, DECLINE_BUFFER_TYPES) {
+            return false;
+        }
+        if let Option::Some(_) = bridge_check_error(in texts, DECLINE_REWRITE) {
+            return false;
+        }
+        let reason = worker_reason(
+            in "fn grow(inout p: Pinned[u32]) { p.data.resize(8, 0); }",
+            in ALIAS_ABI,
+        );
+        let buffer = match bridge_check_error(in texts, reason) {
+            Option::Some(message) => message,
+            Option::None => return false,
+        };
+        if !buffer.as_slice().eq(in decline_name(DECLINE_BUFFER).as_bytes()) {
+            return false;
+        }
+        let mut malformed = ChunkSeq::new[u8]();
+        malformed.extend(in "sys library".as_bytes());
+        texts.push(sink malformed);
+        let failure = bridge_declined(in texts);
+        match bridge_check_error(in texts, failure) {
+            Option::Some(message) => failure == DECLINE_PARSE && !message.is_empty(),
+            Option::None => false,
+        }
+    }
+
+    fn test_bridge_buffer_rejects_resize() -> bool {
+        worker_reason(in "fn grow(inout p: Pinned[u32]) { p.data.resize(8, 0); }", in ALIAS_ABI)
+            == DECLINE_BUFFER
+    }
+
+    fn test_bridge_buffer_checks_inferred_result() -> bool {
+        worker_reason(
+            in "fn own() -> Pinned[u32] { Pinned { data: ChunkSeq::new[u32]() } } fn grow() { let mut p = own(); p.data.push(0); let Pinned { data } = p; }",
+            in ALIAS_ABI,
+        )
+            == DECLINE_BUFFER
+    }
+
+    fn test_bridge_buffer_checks_mapping_without_pin() -> bool {
+        worker_reason(in "fn grow(inout m: MapU32) { m.data.push(0); }", in MAPPING_ABI)
+            == DECLINE_BUFFER
+    }
+
+    fn test_bridge_worker_checks_buffers_and_preserves_drop_decline() -> bool {
         worker_reason(
             in "fn main() {}",
             in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; fn touch_pin(in p: Pinned[u32]) -> ForeignVal[u32]; }",
         )
-            == DECLINE_PINNED
-            && worker_reason(
-                in "fn main() {}",
-                in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }",
-            )
-                == DECLINE_DROP
+            == DECLINE_NONE
+            && worker_reason(in "fn main() {}", in DROP_ABI) == DECLINE_DROP
     }
+
+    fn test_lint_types_affine_handles_and_rejects_name_collisions() -> bool {
+        worker_reason_for(
+            in "fn close(sink p: Probe) eff [Ffi[Host]] { Host::release(sink p) }",
+            in DROP_ABI,
+            BridgePurpose::LintReport,
+        )
+            == DECLINE_NONE
+            && worker_reason_for(
+                in "struct Probe { n: u64 }",
+                in DROP_ABI,
+                BridgePurpose::LintReport,
+            )
+                == DECLINE_COLLISION
+    }
+}
+
+// A reachable Box constructor is a definite affinity violation. An
+// incomplete callback proof is a decline and carries no source diagnosis.
+// A completed buffer check has a source error. A failed descriptor parse
+// has the parser's own diagnostic, including names from its source arena.
+// Keep the normal lowering path free of rendering work and recover the
+// first parser error only when a package check needs to print it.
+pub fn bridge_check_error(in texts: ChunkSeq[ChunkSeq[u8]], reason: u64) -> Option[ChunkSeq[u8]]
+    eff [Alloc] {
+    if reason == DECLINE_BUFFER
+        || reason == DECLINE_HANDLE_MISUSE
+        || reason == DECLINE_RETAINED_BOX
+    {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in decline_name(reason).as_bytes());
+        return Option::Some(message);
+    }
+    if reason == DECLINE_GENERATE {
+        let mut diagnostic = bridge_diagnostic();
+        let (_state, _reason) = bridge_state(
+            in texts.as_slice(),
+            BridgePurpose::CheckedProgram,
+            inout diagnostic,
+        );
+        if !diagnostic.text.is_empty() {
+            return Option::Some(diagnostic.text);
+        }
+    }
+    if reason == DECLINE_PARSE {
+        for i in 0..texts.len() {
+            if let Option::Some(text) = texts.try_get(i) {
+                let parsed = handle Fail[VsysError] in {
+                    let _ = parse_and_encode(in text.as_slice());
+                    let clean: Option[VsysError] = Option::None;
+                    clean
+                } with {
+                    return v => v,
+                    raise(err, _) => Option::Some(err),
+                };
+                if let Option::Some(err) = parsed {
+                    return Option::Some(error_message(in text.as_slice(), default_limits(), err));
+                }
+            }
+        }
+    }
+    Option::None
 }
 
 // The words a decline reason is printed as.
@@ -1890,8 +2126,14 @@ pub fn decline_name(decline: u64) -> Str {
         "library-parse"
     } else if reason == DECLINE_GENERATE {
         "generate"
-    } else if reason == DECLINE_PINNED {
-        "unported-pinned"
+    } else if reason == DECLINE_BUFFER {
+        "BufferMisuse: foreign storage must stay in place and views cannot cross a foreign call"
+    } else if reason == DECLINE_HANDLE_MISUSE {
+        "HandleMisuse: only library imports may construct or destructure opaque foreign handles"
+    } else if reason == DECLINE_BUFFER_TYPES {
+        "foreign buffer types could not be established"
+    } else if reason == DECLINE_RETAINED_BOX {
+        "E0832 retained callback reaches a thread-local Box allocation"
     } else if reason == DECLINE_CALLBACK {
         "retained callback thread affinity could not be proven (E0832)"
     } else if reason == DECLINE_DROP {
@@ -1912,16 +2154,8 @@ pub fn decline_name(decline: u64) -> Str {
 // A slice site's argument: span start and end, element type, nullable, in place.
 const SITE_ARG_WORDS: u64 = 5;
 
-fn unported_reason(unported: u64) -> u64 {
-    if unported == UNPORTED_PINNED {
-        DECLINE_PINNED
-    } else {
-        DECLINE_DROP
-    }
-}
-
 // The encoded library of one `.vsys` text, or `None` when it does not parse.
-fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
+fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] eff [Alloc] {
     handle Fail[VsysError] in {
         Option::Some(parse_and_encode(in text.as_slice()))
     } with {
@@ -1932,7 +2166,16 @@ fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
 
 // The state of the libraries of `texts`, or why this rewrite cannot check
 // a package that imports them.
-fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
+pub copy enum BridgePurpose {
+    CheckedProgram,
+    LintReport,
+}
+
+fn bridge_state(
+    in texts: Slice[ChunkSeq[u8]],
+    purpose: BridgePurpose,
+    inout diagnostic: BridgeDiagnostic,
+) -> (S, u64) eff [Alloc] {
     let mut state = s_new();
     for i in 0..texts.len() {
         let encoded = match texts.try_get(i) {
@@ -1945,12 +2188,20 @@ fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
             Option::None => return (state, DECLINE_PARSE),
         }
     }
-    if generate(inout state).msg != NONE {
+    let generated = generate(inout state);
+    if generated.msg != NONE {
+        source_error(inout state, generated, inout diagnostic);
         return (state, DECLINE_GENERATE);
     }
     let unported = unsupported_storage(in state);
+    // A read-only lint report types the declarations, including affine
+    // handles. It never emits a program or needs a destructor plan. Every
+    // other user must refuse a program with unresolved drop sites.
+    if unported == UNPORTED_DROP && purpose == BridgePurpose::LintReport {
+        return (state, DECLINE_NONE);
+    }
     if unported != UNPORTED_NONE {
-        return (state, unported_reason(unported));
+        return (state, DECLINE_DROP);
     }
     (state, DECLINE_NONE)
 }
@@ -1958,8 +2209,13 @@ fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
 // The reason the libraries of `texts` cannot be checked by this rewrite,
 // or "" for libraries it can (the module is not looked at yet, so a caller
 // can decline before it copies one).
-pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> u64 {
-    let (_state, reason) = bridge_state(in texts.as_slice());
+pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Alloc] {
+    let mut diagnostic = bridge_diagnostic();
+    let (_state, reason) = bridge_state(
+        in texts.as_slice(),
+        BridgePurpose::CheckedProgram,
+        inout diagnostic,
+    );
     reason
 }
 
@@ -1979,12 +2235,15 @@ fn first_pass(
     in source: Str,
     inout len_rows: ChunkSeq[u64],
     inout lens: ChunkSeq[u64],
+    inout diagnostic: BridgeDiagnostic,
 ) -> FirstPass {
     let probe = ast_clone_in_heap(in ast);
     let mut r1 = r_new(sink state, sink probe, false, in len_rows, in lens);
     module(inout r1);
     if r1.has_err {
-        return FirstPass::PassDeclined(DECLINE_REWRITE);
+        let err = r1.err;
+        source_error(inout r1.state, err, inout diagnostic);
+        return FirstPass::PassDeclined(rewrite_reason(err.kind));
     }
     if r1.sites.is_empty() {
         let untouched = r1.state;
@@ -1992,7 +2251,7 @@ fn first_pass(
     }
     let no_insts = ChunkSeq::new[Inst]();
     let no_lens = ChunkSeq::new[u64]();
-    append_generated(inout r1.ast, inout r1.state, false, in no_insts, in no_lens);
+    append_generated(inout r1.ast, inout r1.state, false, in no_insts, in no_lens, true);
     append_open_type(inout r1.ast, in r1.state);
     let sites = r1.sites;
     let mut checked_state = r1.state;
@@ -2003,6 +2262,7 @@ fn first_pass(
         in source,
         inout len_rows,
         inout lens,
+        inout diagnostic,
     );
     if declined != DECLINE_NONE {
         return FirstPass::PassDeclined(declined);
@@ -2014,6 +2274,9 @@ fn first_pass(
 // rewrite does not give it.
 pub enum BridgeLowered {
     BridgeModule(Ast),
+    // Never eligible for code generation. The checker can report a loan
+    // conflict before the fallback foreign-buffer refusal.
+    BridgeBlocked(Ast, u64),
     BridgeDeclined(u64),
 }
 
@@ -2065,6 +2328,7 @@ fn slice_lengths(
     in source: Str,
     inout len_rows: ChunkSeq[u64],
     inout lens: ChunkSeq[u64],
+    inout diagnostic: BridgeDiagnostic,
 ) -> u64 {
     len_rows.clear();
     let mut at: u64 = 0;
@@ -2122,6 +2386,10 @@ fn slice_lengths(
                 inout err,
             );
             if err.msg != NONE {
+                // An unknown type does not prove that a slice has the wrong shape.
+                if ty != NONE {
+                    source_error(inout state, err, inout diagnostic);
+                }
                 return DECLINE_SLICE_LENGTH;
             }
             lens.push(n);
@@ -2143,20 +2411,52 @@ pub fn bridge_lower(
     in texts: ChunkSeq[ChunkSeq[u8]],
     in source: Str,
     sink ast: Ast,
-) -> BridgeLowered {
-    let (built, reason) = bridge_state(in texts.as_slice());
+) -> BridgeLowered eff [Alloc] {
+    bridge_lower_for(in texts, in source, sink ast, BridgePurpose::CheckedProgram)
+}
+
+pub fn bridge_lower_for(
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    sink ast: Ast,
+    purpose: BridgePurpose,
+) -> BridgeLowered eff [Alloc] {
+    let mut diagnostic = bridge_diagnostic();
+    bridge_lower_reporting(in texts, in source, sink ast, purpose, inout diagnostic)
+}
+
+// A checker can report the exact error built by either Bridge pass.
+// The diagnostic is empty for a clean module or an incomplete rewrite.
+pub fn bridge_lower_reporting(
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    sink ast: Ast,
+    purpose: BridgePurpose,
+    inout diagnostic: BridgeDiagnostic,
+) -> BridgeLowered eff [Alloc] {
+    diagnostic.text.clear();
+    let (built, reason) = bridge_state(in texts.as_slice(), purpose, inout diagnostic);
     if reason != DECLINE_NONE {
         return BridgeLowered::BridgeDeclined(reason);
     }
     let mut state = built;
     let items = collision_items(in ast, inout state);
-    if check_collisions(inout state, in items).msg != NONE {
+    let collision = check_collisions(inout state, in items);
+    if collision.msg != NONE {
+        source_error(inout state, collision, inout diagnostic);
         return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
     }
     let mut len_rows = ChunkSeq::new[u64]();
     let mut lens = ChunkSeq::new[u64]();
     let ready = if has_slice_parameters(in state) {
-        match first_pass(sink state, in ast, in source, inout len_rows, inout lens) {
+        match first_pass(
+            sink state,
+            in ast,
+            in source,
+            inout len_rows,
+            inout lens,
+            inout diagnostic,
+        ) {
             FirstPass::PassMade(made) => made,
             FirstPass::PassDeclined(why) => return BridgeLowered::BridgeDeclined(why),
         }
@@ -2164,17 +2464,27 @@ pub fn bridge_lower(
         state
     };
     let mut r = r_owned(sink ready, sink ast, true, sink len_rows, sink lens);
-    r.prove_callbacks = unported_check(in r.state) == UNPORTED_CALLBACK;
+    r.prove_callbacks = has_callbacks(in r.state);
     module(inout r);
     if r.has_err {
-        return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+        let err = r.err;
+        source_error(inout r.state, err, inout diagnostic);
+        return BridgeLowered::BridgeDeclined(rewrite_reason(err.kind));
     }
-    if !callbacks_supported(in r.ast, in r.state, in r.callback_roots, in r.direct_calls) {
-        return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK);
+    match callback_support(in r.ast, in r.state, in r.callback_roots, in r.direct_calls) {
+        CallbackSupport::Independent => {}
+        CallbackSupport::UsesBox => return BridgeLowered::BridgeDeclined(DECLINE_RETAINED_BOX),
+        CallbackSupport::Unproven => return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK),
     }
     let insts = used_instances(in r);
     let inst_lens = r.inst_lens;
-    append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens);
+    append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens, true);
+    match typed_buffers(in source, inout r.ast, in r.state) {
+        BufferCheck::Safe => {}
+        BufferCheck::Untyped => return BridgeLowered::BridgeDeclined(DECLINE_BUFFER_TYPES),
+        BufferCheck::Misuse => return BridgeLowered::BridgeDeclined(DECLINE_BUFFER),
+        BufferCheck::HeldAcrossCall => return BridgeLowered::BridgeBlocked(r.ast, DECLINE_BUFFER),
+    }
     let lowered = r.ast;
     BridgeLowered::BridgeModule(lowered)
 }

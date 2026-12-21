@@ -90,4 +90,4 @@ Arithmetic and mixed-theory clauses cover matrix shapes, offset checks, propagat
 
 The JSON preserves paths, individual verdicts and query kinds, so the standard library, compiler, CLIF and certificate-package populations can be reported separately. [Receipt acceptance](certificate-replay.md)
 
-A separate measurement enumerates 306 generated verification conditions from 33 scanner and recovery functions. Lean checked all 306. The packaged verifier certified 261 as `verified` and returned `vacuous` for 45 whose hypotheses contradict each other. The scanner measurement gives a VC denominator for this part of the compiler. [Results and reproduction](native-scanner-vcs.md)
+A separate measurement enumerates 307 generated verification conditions from 33 scanner and recovery functions. Lean checks all 307. The packaged verifier certifies 261 as `verified` and returns `vacuous` for 46 whose hypotheses contradict each other. The scanner measurement gives a VC denominator for this part of the compiler. [Results and reproduction](native-scanner-vcs.md)

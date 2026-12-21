@@ -1,0 +1,244 @@
+// Native observers serialize field names, values and optional reference
+// observations. The test describes the relation and how many records to
+// expect. Reject missing or repeated singleton fields and trailing bytes.
+use @vesper-std/bytes::views::{find, starts_with};
+use self::trace::{Span, complete, frame, start};
+
+pub copy enum Rule {
+    Value,
+    Except,
+    Equal,
+    Different,
+    Prefix,
+    Contains,
+    Excludes,
+    StartsWithReference,
+    ContainsReference,
+    ExcludesReference,
+    AsciiWhitespace,
+    Less,
+    AtMost,
+    Greater,
+    AtLeast,
+    BelowFloat(f64),
+    AboveFloat(f64),
+    AtLeastFloat(f64),
+    AtMostFloat(f64),
+}
+
+pub copy enum Occurs {
+    Once,
+    Repeated,
+    Optional,
+    Exactly(u64),
+}
+
+copy struct Field {
+    key: Span,
+    expected: Span,
+    rule: Rule,
+    occurrences: Occurs,
+}
+
+pub struct Checks {
+    fields: ChunkSeq[Field],
+    pool: ChunkSeq[u8],
+}
+
+pub fn checks() -> Checks {
+    Checks { fields: ChunkSeq::new[Field](), pool: ChunkSeq::new[u8]() }
+}
+
+fn intern(inout pool: ChunkSeq[u8], in text: Str) -> Span eff [Alloc] {
+    let lo = pool.len();
+    pool.extend(in text.as_bytes());
+    Span { lo, hi: pool.len() }
+}
+
+pub fn observe(
+    inout tests: Checks,
+    in label: Str,
+    rule: Rule,
+    in expected: Str,
+    occurrences: Occurs,
+) eff [Alloc] {
+    let key = intern(inout tests.pool, in label);
+    let sample = intern(inout tests.pool, in expected);
+    tests.fields.push(Field { key, expected: sample, rule, occurrences });
+}
+
+pub fn expect(inout tests: Checks, in label: Str, in expected: Str) eff [Alloc] {
+    observe(inout tests, in label, Rule::Value, in expected, Occurs::Once);
+}
+
+pub fn compare(inout tests: Checks, in label: Str) eff [Alloc] {
+    observe(inout tests, in label, Rule::Equal, in "", Occurs::Once);
+}
+
+fn lookup(in tests: Checks, in label: Slice[u8]) -> Option[u64] {
+    if label.is_empty() {
+        return Option::None;
+    }
+    let mut index: u64 = 0;
+    let mut found: Option[u64] = Option::None;
+    for field in tests.fields.as_slice() {
+        if tests.pool[field.key.lo..field.key.hi].eq(in label) {
+            if found != Option::None {
+                return Option::None;
+            }
+            found = Option::Some(index);
+        }
+        index = index +% 1;
+    }
+    found
+}
+
+const LESS: Str = "Some(Less)";
+const EQUAL: Str = "Some(Equal)";
+const GREATER: Str = "Some(Greater)";
+
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+
+fn ascii_whitespace(in bytes: Slice[u8]) -> bool {
+    for byte in bytes {
+        if byte != TAB
+            && byte != LINE_FEED
+            && byte != FORM_FEED
+            && byte != CARRIAGE_RETURN
+            && byte != SPACE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+const SINGLE_BYTES: u64 = 4;
+const DOUBLE_BYTES: u64 = 8;
+
+// The host writes one little-endian IEEE 754 value in its original width.
+// Round the limit to that width before comparing. A strict comparison
+// against the unrounded decimal bound can accept a value equal in f32.
+fn bounded(in actual: Slice[u8], limit: f64, relation: Rule) -> bool {
+    let (value, bound) = if actual.len() == SINGLE_BYTES {
+        let Option::Some(bits) = actual.try_read_u32_le(0) else {
+            return false;
+        };
+        (widen_f64(from_bits_f32(bits)), widen_f64(nearest_f32(limit)))
+    } else if actual.len() == DOUBLE_BYTES {
+        let Option::Some(bits) = actual.try_read_u64_le(0) else {
+            return false;
+        };
+        (from_bits_f64(bits), limit)
+    } else {
+        return false;
+    };
+    match relation {
+        Rule::Less => value < bound,
+        Rule::Greater => value > bound,
+        Rule::AtMost => value <= bound,
+        Rule::AtLeast => value >= bound,
+        _ => false,
+    }
+}
+
+fn matches(
+    rule: Rule,
+    in actual: Slice[u8],
+    in reference: Slice[u8],
+    in expected: Slice[u8],
+) -> bool {
+    let order = reference.is_empty() && expected.is_empty();
+    match rule {
+        Rule::BelowFloat(limit) => order && bounded(in actual, limit, Rule::Less),
+        Rule::AboveFloat(limit) => order && bounded(in actual, limit, Rule::Greater),
+        Rule::AtLeastFloat(limit) => order && bounded(in actual, limit, Rule::AtLeast),
+        Rule::AtMostFloat(limit) => order && bounded(in actual, limit, Rule::AtMost),
+        Rule::AsciiWhitespace => order && ascii_whitespace(in actual),
+        Rule::Less => order && actual.eq(in LESS.as_bytes()),
+        Rule::AtMost => order && (actual.eq(in LESS.as_bytes()) || actual.eq(in EQUAL.as_bytes())),
+        Rule::Greater => order && actual.eq(in GREATER.as_bytes()),
+        Rule::AtLeast =>
+            order && (actual.eq(in GREATER.as_bytes()) || actual.eq(in EQUAL.as_bytes())),
+        Rule::Value => reference.is_empty() && actual.eq(in expected),
+        Rule::Except => reference.is_empty() && !actual.eq(in expected),
+        Rule::Equal => expected.is_empty() && actual.eq(in reference),
+        Rule::Different => expected.is_empty() && !actual.eq(in reference),
+        Rule::StartsWithReference => expected.is_empty() && starts_with(in actual, in reference),
+        Rule::ContainsReference =>
+            expected.is_empty() && find(in actual, in reference) != Option::None,
+        Rule::ExcludesReference =>
+            expected.is_empty() && find(in actual, in reference) == Option::None,
+        Rule::Prefix => reference.is_empty() && starts_with(in actual, in expected),
+        Rule::Contains => reference.is_empty() && find(in actual, in expected) != Option::None,
+        Rule::Excludes => reference.is_empty() && find(in actual, in expected) == Option::None,
+    }
+}
+
+fn covered(occurrences: Occurs, count: u64) -> bool {
+    match occurrences {
+        Occurs::Once => count == 1,
+        Occurs::Repeated => count > 0,
+        Occurs::Optional => true,
+        Occurs::Exactly(required) => count == required,
+    }
+}
+
+fn rejected(inout failure: String, in key: Slice[u8]) -> bool eff [Alloc] {
+    if let Option::Some(label) = String::from_utf8(in key) {
+        failure.push_str(in label.as_str());
+    }
+    false
+}
+
+pub fn accepts(in tests: Checks, in data: Slice[u8], inout failure: String) -> bool eff [Alloc] {
+    let mut r = start();
+    let mut hits = ChunkSeq::new[u64]();
+    hits.resize(tests.fields.len(), 0);
+    while r.pos < data.len() {
+        let key = frame(inout r, in data);
+        let a = frame(inout r, in data);
+        let b = frame(inout r, in data);
+        if !r.valid {
+            return false;
+        }
+        let index = match lookup(in tests, in data[key.lo..key.hi]) {
+            Option::Some(index) => index,
+            Option::None => return rejected(inout failure, in data[key.lo..key.hi]),
+        };
+        let field = match tests.fields.try_get(index) {
+            Option::Some(field) => field,
+            Option::None => return false,
+        };
+        let count = match hits.try_get(index) {
+            Option::Some(count) => count,
+            Option::None => return false,
+        };
+        if !matches(
+            field.rule,
+            in data[a.lo..a.hi],
+            in data[b.lo..b.hi],
+            in tests.pool[field.expected.lo..field.expected.hi],
+        )
+            || !hits.try_set(index, count +% 1)
+        {
+            return rejected(inout failure, in data[key.lo..key.hi]);
+        }
+    }
+    let mut index: u64 = 0;
+    for field in tests.fields.as_slice() {
+        let count = match hits.try_get(index) {
+            Option::Some(count) => count,
+            Option::None => return false,
+        };
+        if !covered(field.occurrences, count) {
+            return rejected(inout failure, in tests.pool[field.key.lo..field.key.hi]);
+        }
+        index = index +% 1;
+    }
+    complete(in r, in data)
+}

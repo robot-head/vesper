@@ -1,0 +1,56 @@
+"""Assemble the compiler and its AST comparison fixtures for parity and typed lint."""
+
+_STAGE_ONE = "packages/vesper-compiler/src"
+_SELF_HOST = "tests/fixtures/self_host/"
+_CHECKER = _SELF_HOST + "checker_lending.ves"
+_TREE = _SELF_HOST + "ast_parity.ves"
+_CHECKS = [_SELF_HOST + name + ".ves" for name in ["ast_semantics", "ast_transport"]]
+FRONTEND_FRAGMENTS = [_TREE] + _CHECKS
+FRONTEND_INPUTS = FRONTEND_FRAGMENTS + [_CHECKER]
+_SERIALIZER = "fn serialized_ast("
+_MAIN = "pub fn main()"
+_CODE_ONLY = " / wrapping_u64(result_code_scale())"
+
+def compiler_sources(fs, root):
+    directory = root + "/" + _STAGE_ONE
+    sources = sorted([directory + "/" + e.path.rsplit("/", 1)[-1] for e in fs.read_dir(directory) if e.path.endswith(".ves")])
+    return "\n".join([fs.read_to_string(path) for path in sources]) + "\n"
+
+def packed_checker(fs, root):
+    # The standalone checker divides out the two byte offsets. The parity
+    # gate compares the complete diagnostic transport.
+    checker = fs.read_to_string(root + "/" + _CHECKER)
+    if checker.count(_CODE_ONLY) != 1:
+        fail("checker fixture must expose the packed diagnostic")
+    return checker.replace(_CODE_ONLY, "")
+
+def frontend_source(fs, root, adapter, first, lint = False):
+    # Enum constructors share a namespace across the linked packages.
+    for variant in ["ShapeBracket", "ArrayBracket", "ProjectionBracket"]:
+        adapter = adapter.replace(variant, "StageOne" + variant)
+    tree = fs.read_to_string(root + "/" + _TREE)
+    checks = "\n".join([fs.read_to_string(root + "/" + path) for path in _CHECKS])
+    if tree.count(_MAIN) != 1 or first.count(_MAIN) != 1:
+        fail("Expected one entry point per frontend adapter")
+    checker = first.replace(_MAIN, "fn compare_diagnostic()")
+    if lint:
+        # Keep each authored fragment contiguous for byte-exact diagnostic
+        # mapping. The tree's own entry point calls the comparison helpers.
+        return tree + "\n" + checks + "\n" + adapter + checker
+    prefix, entry, tail = tree.partition(_SERIALIZER)
+    if not entry:
+        fail("Missing AST serialization function")
+    tree = prefix + checks + "\n" + entry + tail
+    # Link the compiler once. The adapters read the same source, checking
+    # syntax transport before the packed diagnostic. Nonzero tree failures
+    # are smaller than the diagnostic radix and cannot match a success.
+    entrypoint = """
+pub fn main() -> u64 {
+    let status = compare_tree();
+    if status != 0 {
+        return status;
+    }
+    compare_diagnostic()
+}
+"""
+    return tree.replace(_MAIN, "fn compare_tree()") + "\n" + adapter + checker + entrypoint

@@ -1,0 +1,225 @@
+use @vesper-std/bytes::read_u64_be;
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+use self::observations::{CUMULATIVE, ENCODINGS, GAUGE, SUM, TRACE_BYTES, pair, prefix, same};
+use self::otlp_wire::wire;
+
+const BOUNDS: Str = "otlp-bounds";
+const STRUCTURED: Str = "otlp-structured";
+const METRICS: Str = "otlp-metrics";
+const BAD: Str = "otlp-invalid";
+const CBOR: Str = "otlp-cbor";
+const BUDGET: Str = "otlp-budget";
+const SECRET: Str = "alice@example.com";
+const DEPTH: u64 = 8;
+const IDENTIFIER_BYTES: u64 = 8;
+const TOO_MANY: Str = "TooManyValues";
+const TOO_DEEP: Str = "TooDeep";
+const DUPLICATE: Str = "DuplicateKey";
+const EMPTY: Str = "EmptyKey";
+const BAD_CELL: Str = "BadSerializedValue";
+const TOO_LARGE: Str = "DecodedTooLarge";
+const CELL: Str = "[(\"k\", Map([(\"a\", Slice([Int(1), Str(\"x\"), Empty]))]))]";
+const CELLS: u64 = 6;
+const CLAIMS: u64 = 3;
+const SAMPLE: Str = "Slice([Int(1), Int(2), Int(3)])";
+const RAW: Str = "Bytes([120, 121, 122])";
+const BYTE: Str = "Bytes([255])";
+const DIGEST: Str = "BytesValue([0, 1, 254])";
+const REDACTED: Str = "StringValue(\"[REDACTED]\")";
+const ARRAY: Str = "ArrayValue(";
+const OWNER: Str = "owner";
+const BAD_COUNT: Str = "InvalidPoint(\"count\")";
+const BAD_SCALE: Str = "InvalidPoint(\"scale\")";
+const MISMATCH: Str = "PointKindMismatch(3)";
+
+const DELTA: u64 = 1;
+const QUEUE: Str = "queue.depth";
+const QUEUE_ATTR: Str = "[(\"queue\", Str(\"fast\"))]";
+const SENT: Str = "bytes sent";
+const USER: Str = "[(\"user\", Str(\"[REDACTED]\"))]";
+const EXPORT: Str = "[(\"rpc\", Str(\"Export\"))]";
+const METRIC_TYPES: u64 = 4;
+const FIRST: Str = "Int(7)";
+const SECOND: Str = "Int(9)";
+const BIN: Str = "Int(3)";
+const EXP: Str = "Int(4096)";
+const POINT: Str = "AsInt(7)";
+
+fn clean(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    Option::Some(a < b && find(in t[a..b], in SECRET.as_bytes()) == Option::None)
+}
+
+fn structured(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _encoding in 0..ENCODINGS {
+        if !clean(in t, inout at)?
+            || word(in t, inout at)? != 2
+            || !pair(in t, inout at)?
+            || !pair(in t, inout at)?
+            || !exact(in t, inout at, in RAW)?
+        {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(
+        pair(in t, inout at)?
+            && exact(in t, inout at, in BYTE)?
+            && word(in t, inout at)? == 4
+            && exact(in t, inout at, in OWNER)?
+            && exact(in t, inout at, in REDACTED)?
+            && prefix(in t, inout at, in ARRAY)?
+            && exact(in t, inout at, in DIGEST)?
+    )
+}
+
+fn trace(in t: Slice[u8], inout at: u64, expected: u64) -> Option[bool] {
+    let (a, b) = block(in t, inout at)?;
+    Option::Some(
+        b -% a == TRACE_BYTES
+            && read_u64_be(in t[a..b], 0)? == 0
+            && read_u64_be(in t[a..b], IDENTIFIER_BYTES)? == expected
+    )
+}
+
+// OTAP metrics must include numbers, both kinds of histograms and
+// their separate attribute and exemplar tables. Ordering is immaterial.
+fn payloads(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    let entries = word(in t, inout at)?;
+    if entries != word(in t, inout at)? {
+        return Option::Some(false);
+    }
+    let start = at;
+    for required in [10u64, 11u64, 15u64, 19u64, 22u64, 13u64, 17u64, 20u64, 14u64, 18u64, 21u64] {
+        at = start;
+        let mut seen = false;
+        for _entry in 0..entries {
+            if word(in t, inout at)? == required {
+                seen = true;
+            }
+        }
+        if !seen {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn numbers(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        word(in t, inout at)? == 3
+            && exact(in t, inout at, in QUEUE)?
+            && word(in t, inout at)? == GAUGE
+            && exact(in t, inout at, in FIRST)?
+            && exact(in t, inout at, in QUEUE_ATTR)?
+            && word(in t, inout at)? == 1
+            && word(in t, inout at)? == 1
+            && trace(in t, inout at, 0xabc)?
+            && exact(in t, inout at, in SECOND)?
+            && word(in t, inout at)? == 60
+            && word(in t, inout at)? == SUM
+            && word(in t, inout at)? == DELTA
+            && word(in t, inout at)? == 1
+            && exact(in t, inout at, in SENT)?
+            && word(in t, inout at)? == 10
+            && word(in t, inout at)? == 2
+            && exact(in t, inout at, in USER)?
+    )
+}
+
+fn histograms(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    Option::Some(
+        word(in t, inout at)? == 3
+            && word(in t, inout at)? == 3
+            && exact(in t, inout at, in BIN)?
+            && word(in t, inout at)? == 3
+            && trace(in t, inout at, 9)?
+            && word(in t, inout at)? == 7
+            && word(in t, inout at)? == 1
+            && same(in t, inout at)?
+            && same(in t, inout at)?
+            && pair(in t, inout at)?
+            && same(in t, inout at)?
+            && word(in t, inout at)? == to_bits_f64(0.0)
+            && word(in t, inout at)? == to_bits_f64(1099511627776.0)
+            && word(in t, inout at)? == CUMULATIVE
+            && exact(in t, inout at, in EXP)?
+            && exact(in t, inout at, in EXPORT)?
+    )
+}
+
+fn metrics(in t: Slice[u8], inout at: u64) -> Option[bool] {
+    for _encoding in 0..ENCODINGS {
+        if !clean(in t, inout at)?
+            || !payloads(in t, inout at)?
+            || !numbers(in t, inout at)?
+            || !histograms(in t, inout at)?
+        {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout at)? != METRIC_TYPES
+        || word(in t, inout at)? != 2
+        || !exact(in t, inout at, in POINT)?
+    {
+        return Option::Some(false);
+    }
+    let (a, b) = block(in t, inout at)?;
+    Option::Some(
+        b -% a == IDENTIFIER_BYTES
+            && read_u64_be(in t[a..b], 0)? == 1
+            && word(in t, inout at)? == 1
+            && word(in t, inout at)? == DELTA
+            && exact(in t, inout at, in SENT)?
+            && word(in t, inout at)? == 3
+            && word(in t, inout at)? == 7
+            && word(in t, inout at)? == 1
+            && same(in t, inout at)?
+            && pair(in t, inout at)?
+            && pair(in t, inout at)?
+    )
+}
+
+pub fn otlp(in name: Str, in t: Slice[u8], inout at: u64) -> Option[bool] {
+    if name == BOUNDS {
+        return Option::Some(
+            exact(in t, inout at, in DUPLICATE)?
+                && exact(in t, inout at, in EMPTY)?
+                && word(in t, inout at)? == DEPTH
+                && word(in t, inout at)? == DEPTH
+                && exact(in t, inout at, in TOO_DEEP)?
+                && exact(in t, inout at, in TOO_MANY)?
+                && word(in t, inout at)? == 1
+        );
+    }
+    if name == BAD {
+        return Option::Some(
+            exact(in t, inout at, in BAD_COUNT)?
+                && exact(in t, inout at, in BAD_SCALE)?
+                && exact(in t, inout at, in MISMATCH)?
+        );
+    }
+    if name == CBOR || name == BUDGET {
+        let cases = if name == CBOR { CELLS } else { CLAIMS };
+        if name == CBOR {
+            if !exact(in t, inout at, in CELL)? {
+                return Option::Some(false);
+            }
+        } else if !exact(in t, inout at, in TOO_LARGE)? || !exact(in t, inout at, in SAMPLE)? {
+            return Option::Some(false);
+        }
+        for _case in 0..cases {
+            if !exact(in t, inout at, in BAD_CELL)? {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == STRUCTURED {
+        return structured(in t, inout at);
+    }
+    if name == METRICS {
+        return metrics(in t, inout at);
+    }
+    wire(in name, in t, inout at)
+}

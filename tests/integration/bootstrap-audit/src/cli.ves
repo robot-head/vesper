@@ -1,0 +1,162 @@
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir, exists, remove_file, write};
+use @vesper-test/anvil-artifacts::bin_artifact;
+use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/observations::{observe, report};
+use self::commands::{ACCEPTED, INVALID, REJECTED, check};
+use self::record::{programs, recording};
+use self::reference::path_b;
+use self::stage::{BUILT, DRIFTED, LOCK_DATA, REFUSED};
+use self::support::{AUDITOR, ROOT, concat};
+
+const BOOTSTRAP: Str = "bootstrap";
+const PARENT: Str = "/tmp";
+const SEED_COMMAND: Str = "seed-lock\n--base-commit\n0000000000000000000000000000000000000000\n--rustc\nrustc test\n--profile\ndev\n--epoch\n1\n--seed-a\nseed-a\n--seed-b\nseed-b\n--objects-a\nobjects-a\n--objects-b\nobjects-b\n--results-a\nresults-a\n--results-b\nresults-b\n--lean\nLean test\n--cc\ngcc test\n--out\nlock";
+const COVERAGE: Str = "results do not cover exactly the compiled corpus programs";
+const RESULTS: Str = "fib 1\ngcd 2\n";
+
+fn seed(
+    in exe: Str,
+    in work: Str,
+    in a: Str,
+    in b: Str,
+    status: i64,
+    in message: Str,
+    written: bool,
+) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let lock = concat(in work, in "/lock");
+    if exists(in lock.as_str()) {
+        remove_file(in lock.as_str());
+    }
+    write(in concat(in work, in "/results-a").as_str(), in a.as_bytes());
+    write(in concat(in work, in "/results-b").as_str(), in b.as_bytes());
+    check(in exe, in work, in SEED_COMMAND, status, in message)
+        && exists(in lock.as_str()) == written
+}
+
+fn lock(in work: Str, in label: Str, in input: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let bytes = match observe(in AUDITOR, in LOCK_DATA, in input.as_bytes()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    write(in concat(in work, in label).as_str(), in bytes.as_slice());
+    true
+}
+
+fn cases(in exe: Str, in work: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for suffix in ["-a", "-b"] {
+        let objects = concat(in concat(in work, in "/objects").as_str(), in suffix);
+        create_dir(in objects.as_str());
+        write(in concat(in objects.as_str(), in "/fib.o").as_str(), in "object fib".as_bytes());
+        write(in concat(in objects.as_str(), in "/gcd.o").as_str(), in "object gcd".as_bytes());
+        let binary = concat(in concat(in work, in "/seed").as_str(), in suffix);
+        write(in binary.as_str(), in "seed".as_bytes());
+    }
+    seed(in exe, in work, in RESULTS, in RESULTS, ACCEPTED, in "Path A/B agree: true", true)
+        && check(in exe, in work, in "check-seed-lock\nlock", ACCEPTED, in "seed lock ok")
+        && seed(in exe, in work, in "", in "", REJECTED, in COVERAGE, false)
+        && seed(in exe, in work, in "fib 1\n", in "fib 1\n", REJECTED, in COVERAGE, false)
+        && seed(
+            in exe,
+            in work,
+            in "fib 1\nlcm 2\n",
+            in "fib 1\nlcm 2\n",
+            REJECTED,
+            in COVERAGE,
+            false,
+        )
+        && seed(
+            in exe,
+            in work,
+            in RESULTS,
+            in "fib 1\ngcd 3\n",
+            REJECTED,
+            in "Path A / Path B gate",
+            true,
+        )
+        && lock(in work, in "/built", in BUILT)
+        && lock(in work, in "/refused", in REFUSED)
+        && lock(in work, in "/drifted", in DRIFTED)
+        && check(in exe, in work, in "check-stage1-lock\nbuilt", ACCEPTED, in "record ok")
+        && check(in exe, in work, in "check-stage1-lock\nrefused", INVALID, in "BackendUnavailable")
+        && check(
+            in exe,
+            in work,
+            in "compare-stage1-outcome\nrefused\nbuilt",
+            ACCEPTED,
+            in "improved: fib",
+        )
+        && check(
+            in exe,
+            in work,
+            in "compare-stage1-outcome\nbuilt\nrefused",
+            INVALID,
+            in "Regression",
+        )
+        && check(
+            in exe,
+            in work,
+            in "compare-stage1-outcome\nbuilt\ndrifted",
+            ACCEPTED,
+            in "stale: fib.result",
+        )
+        && check(
+            in exe,
+            in work,
+            in "compare-stage1-outcome\nbuilt\ndrifted\n--results-fixed",
+            INVALID,
+            in "result drift: fib.result",
+        )
+        && check(
+            in exe,
+            in work,
+            in "compare-stage1-outcome\nbuilt\nbuilt\n--results-fixed",
+            ACCEPTED,
+            in "stage1 outcome ok",
+        )
+}
+
+fn audit(in exe: Str, in work: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let root = match var(in ROOT) {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    if let Option::Some(seed) = var(in "VESPER_REPRODUCED_SEED") {
+        let command = concat(in "check-seed-lock\n", in seed.as_str());
+        if !check(in exe, in work, in command.as_str(), ACCEPTED, in "seed lock ok") {
+            return false;
+        }
+    }
+    let corpus = match programs(in root.as_str(), in work) {
+        Option::Some(args) => args,
+        Option::None => return false,
+    };
+    report(in "seed coverage and outcome CLI", cases(in exe, in work))
+        && report(in "Stage 1 evidence directory", recording(in exe, in work, in root.as_str()))
+        && report(
+            in "independent Path B reference",
+            path_b(in root.as_str(), in work, in corpus.as_str()),
+        )
+}
+
+pub fn cli() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let artifact = match bin_artifact(in BOOTSTRAP) {
+        Result::Ok(tool) => tool,
+        Result::Err(_) => return false,
+    };
+    let scratch = match open(in PARENT) {
+        Result::Ok(folder) => folder,
+        Result::Err(_) => return false,
+    };
+    let directory = path(in scratch);
+    let result = handle Fail[IoError] in {
+        audit(in artifact.path.as_str(), in directory.as_str())
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    close(sink scratch) == Result::Ok(()) && result
+}

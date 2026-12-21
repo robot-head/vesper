@@ -18,6 +18,7 @@ use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/check-data::names::{Names, OUT_STORAGE, REGION_DEFAULT_CAPACITY, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{
+    EffNode,
     RESULT_ARITY,
     RESULT_ERROR_ARG,
     RESULT_ERROR_CTOR,
@@ -96,6 +97,7 @@ use self::ast::{
     hd_body_ty,
     hd_out_ty,
 };
+use self::effect_args::allocation_marker;
 use self::lower_parts::{LoopNames, empty_loops, lower_parts};
 use self::ops::{
     OwnedStream,
@@ -5244,6 +5246,15 @@ fn pattern_binds(in l: L, pattern_id: u64, name: u32) -> bool {
     u32_at(in state.bound, w(name)) != 0
 }
 
+fn closure_binds(in l: L, closure: Ex, name: u32) -> bool {
+    for i in 0..closure.n {
+        if l.ast.param(add(closure.b, i)).name == name {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether a binder of the closure body (a block `let`, a match arm, a `for`
 // pattern or a nested closure parameter) that spells `name` is in scope at
 // source offset `at`. A write there is to that local, not to a captured name
@@ -5285,12 +5296,12 @@ fn shadowed_at(in l: L, in nodes: ChunkSeq[u64], name: u32, at: u64) -> bool {
             if l.ast.ex(node.c).s0 <= at && at < node.s1 && pattern_binds(in l, node.a, name) {
                 return true;
             }
-        } else if node.kind == X_CLOSURE && node.s0 <= at && at < node.s1 {
-            for j in 0..node.n {
-                if l.ast.param(add(node.b, j)).name == name {
-                    return true;
-                }
-            }
+        } else if node.kind == X_CLOSURE
+            && node.s0 <= at
+            && at < node.s1
+            && closure_binds(in l, node, name)
+        {
+            return true;
         }
     }
     false
@@ -5316,7 +5327,9 @@ fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
         }
         for j in 0..roots.len() {
             let name = u32_at(in roots, j);
-            if !shadowed_at(in l, in nodes, name, node.s0) {
+            // The walk starts at ex.c, so it sees nested literals but misses
+            // ex's own parameters. Writes through them use the call's loan.
+            if !closure_binds(in l, ex, name) && !shadowed_at(in l, in nodes, name, node.s0) {
                 written.push(name);
             }
         }
@@ -5335,9 +5348,8 @@ fn has_handler(in a: Ast) -> bool {
     false
 }
 
-// §4.2: a lent closure borrows each name it uses `in`, except the names its
-// body writes, which it borrows `inout` for the call. Those capture
-// parameters take the `inout` pass.
+// §4.2: a lent closure borrows each non-copy name for the call. Keep its
+// owner in the enclosing graph so cleanup cannot run on an invocation.
 fn lent_written_captures(inout l: L, ex: Ex, inout params: ChunkSeq[Pm]) {
     let mut lent = false;
     for i in 0..l.free_names.lent_literals.len() {
@@ -5349,18 +5361,18 @@ fn lent_written_captures(inout l: L, ex: Ex, inout params: ChunkSeq[Pm]) {
         return;
     }
     let written = closure_written_names(inout l, ex);
-    if written.is_empty() {
-        return;
-    }
     // A writer shares the caller's cells by number, and a continuation that
     // is captured and resumed moves them: a program with handlers is not
     // certified for such writers.
-    if has_handler(in l.ast) {
+    if !written.is_empty() && has_handler(in l.ast) {
         l.skipped = inc(l.skipped);
         return;
     }
     for i in 0..params.len() {
         let mut param = pm_at(in params, i);
+        if !copy_type(in l, param.ty) {
+            param.pass = TyPass::In;
+        }
         for j in 0..written.len() {
             if u32_at(in written, j) == param.name {
                 param.pass = TyPass::Inout;
@@ -6748,20 +6760,25 @@ fn identity_slice_argument(in l: L, arg: Ex) -> bool {
 // After checking, an operation-free effect has no runtime dispatch. With
 // an identity return clause and no state or moves the body can run in the
 // existing graph, including under any enclosing failure handler. Restrict
-// this to a direct call with simple arguments so no local cleanup, capture
-// or nonlocal control edge crosses the removed boundary.
+// this to a direct call or a copyable callback with simple arguments so
+// no local cleanup, capture or control edge crosses the removed boundary.
 fn empty_identity_handler(in l: L, ex: Ex) -> bool {
     let h = l.ast.handler(ex.a);
     if h.label != 0 || h.has_state || h.arg_ty_count != 0 || h.op_count != 0 || h.move_count != 0 {
         return false;
     }
-    let index = l.ast.effect_index(h.eff_name);
-    if index == NONE64 {
-        return false;
-    }
-    let decl = l.ast.effect_decl(index);
-    if decl.linear || decl.generic_count != 0 || decl.op_count != 0 {
-        return false;
+    // The standard linear Alloc declaration, like the built-in marker,
+    // only grants permission. Neither carries a runtime continuation.
+    let grant = EffNode { label: h.label, name: h.eff_name, a: 0, n: 0 };
+    if !allocation_marker(in l.ast, in l.ctx.names, grant) {
+        let index = l.ast.effect_index(h.eff_name);
+        if index == NONE64 {
+            return false;
+        }
+        let decl = l.ast.effect_decl(index);
+        if decl.linear || decl.generic_count != 0 || decl.op_count != 0 {
+            return false;
+        }
     }
     let ret = l.ast.clause(h.return_clause);
     if ret.pattern_count != 1 {
@@ -6781,8 +6798,14 @@ fn empty_identity_handler(in l: L, ex: Ex) -> bool {
         return false;
     }
     let callee = l.ast.ex(call.a);
-    if callee.kind != X_NAME || !is_fn(in l, n32(callee.a)) {
+    if callee.kind != X_NAME {
         return false;
+    }
+    if !is_fn(in l, n32(callee.a)) {
+        let callback = l.ctx.types.node(span_type(in l, callee.s0, callee.s1));
+        if callback.kind != TyKind::Fn || callback.mode != TyMode::Copy {
+            return false;
+        }
     }
     for i in 0..call.n {
         let at = add(call.b, i *% CALL_ARG_WORDS);

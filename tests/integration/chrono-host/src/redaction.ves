@@ -1,0 +1,86 @@
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::outcomes::variant;
+use @vesper-test/host::trace::{Reader, Span, flag, frame, number, text};
+
+const REDACT: Str = "registered_secrets_never_appear_in_the_bundle";
+const SURVIVAL: Str = "a_secret_spanning_records_fails_serialization";
+const POLICIES: Str = "policy_rules_are_validated_and_secrets_not_printed";
+const UNTOUCHED: Str = "uid:not-pii-op-tag";
+const OTHER: Str = "no secret here";
+const UID: Str = "uid:";
+const METADATA: Str = "Metadata";
+const SNAPSHOT: Str = "Snapshot { epoch_id: 1 }";
+const BLOCKED: Str = "Err(NotReplayable { lamport_seq: 1 })";
+const SURVIVED: Str = "Redaction(SecretSurvived {";
+const TOO_SHORT: Str = "SecretTooShort { len: 3 }";
+const MARKER: Str = "..";
+const LEAK: Str = "sk_live";
+
+fn scrubbed(in data: Slice[u8], original: Span, clean: Span, item: Span) -> bool {
+    item.hi > item.lo
+        && find(in data[original.lo..original.hi], in data[item.lo..item.hi]).is_some()
+        && find(in data[clean.lo..clean.hi], in data[item.lo..item.hi]).is_none()
+}
+
+fn registered(inout r: Reader, in data: Slice[u8]) -> bool {
+    let secret = frame(inout r, in data);
+    let email = frame(inout r, in data);
+    let slab = frame(inout r, in data);
+    let original = frame(inout r, in data);
+    let clean = frame(inout r, in data);
+    if !scrubbed(in data, original, clean, secret)
+        || !scrubbed(in data, original, clean, email)
+        || !scrubbed(in data, original, clean, slab)
+        || find(in data[clean.lo..clean.hi], in UNTOUCHED.as_bytes()).is_none()
+        || find(in data[clean.lo..clean.hi], in OTHER.as_bytes()).is_none()
+        || !flag(inout r, in data, true)
+        || !flag(inout r, in data, true)
+        || !flag(inout r, in data, false)
+        || !text(inout r, in data, in UID)
+    {
+        return false;
+    }
+    let redacted = frame(inout r, in data);
+    if redacted.hi -% redacted.lo != email.hi -% email.lo {
+        return false;
+    }
+    for byte in data[redacted.lo..redacted.hi] {
+        if byte != 0 {
+            return false;
+        }
+    }
+    let mut metadata = false;
+    let mut snapshot = false;
+    let count = number(inout r, in data);
+    if count > data.len() {
+        return false;
+    }
+    for _ in 0..count {
+        let t = frame(inout r, in data);
+        metadata = metadata || data[t.lo..t.hi].eq(in METADATA.as_bytes());
+        snapshot = snapshot || data[t.lo..t.hi].eq(in SNAPSHOT.as_bytes());
+    }
+    metadata && snapshot && text(inout r, in data, in BLOCKED)
+}
+
+pub fn redaction(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == REDACT {
+        return registered(inout r, in data);
+    }
+    if name == SURVIVAL {
+        return variant(inout r, in data, in SURVIVED);
+    }
+    if name == POLICIES {
+        if !text(inout r, in data, in TOO_SHORT)
+            || !flag(inout r, in data, true)
+            || !flag(inout r, in data, true)
+        {
+            return false;
+        }
+        let policy = frame(inout r, in data);
+        let key = frame(inout r, in data);
+        return find(in data[policy.lo..policy.hi], in LEAK.as_bytes()).is_none()
+            && find(in data[key.lo..key.hi], in MARKER.as_bytes()).is_some();
+    }
+    false
+}

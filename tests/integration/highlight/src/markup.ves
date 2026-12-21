@@ -1,0 +1,200 @@
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-test/host::reader::{consume, natural};
+use self::observations::{count, exact, frame, has};
+
+const MIXED: Str = "mixed_line_endings_keep_text_and_number_each_logical_line";
+const EMPTY: Str = "empty_and_trailing_lines_do_not_gain_phantom_gutters";
+const WIDTH: Str = "line_number_width_counts_lone_carriage_returns";
+const STYLED: Str = "styled_spans_and_real_highlighting_preserve_mixed_ending_text";
+const STYLESHEET: Str = "stylesheet_preserves_visual_breaks_without_crlf_extra_space";
+const ESCAPE: Str = "escape_into_still_escapes_carriage_returns_for_attributes";
+const BROWSER: Str = "browser_layout_matches_lf_for_crlf_and_lone_cr";
+const PRE: Str = "<pre class=\"vc\" data-vc-tier=\"0\"><code>";
+pub const END_PRE: Str = "</code></pre>\n";
+const GUTTER: Str = "<span class=\"vc-gutter\" aria-hidden=\"true\">";
+const END_SPAN: Str = "</span>";
+const END_NUMBER: Str = " </span>";
+const CR_BREAK: Str = "<span class=\"vc-cr vc-cr-br\">&#13;</span>";
+const CR_PAIR: Str = "<span class=\"vc-cr\">&#13;</span>";
+const CODE: Str = "<code>";
+const END_CODE: Str = "</code>";
+const CR_ENTITY: Str = "&#13;";
+const LESS_ENTITY: Str = "&lt;";
+const GREATER_ENTITY: Str = "&gt;";
+const AMP_ENTITY: Str = "&amp;";
+const QUOTE_ENTITY: Str = "&quot;";
+const RAW_CR: Str = "\r";
+const TAG_END: Str = ">";
+const REAL: Str = "fn f() {\rlet x = 1;\r\nx\n}";
+const SPLIT: Str = "x\r\ny\rz";
+const SPLIT_FIRST: Str = "<span class=\"vc-k\">x<span class=\"vc-cr\">&#13;</span></span><span class=\"vc-n\">\n</span><span class=\"vc-gutter\"";
+const SPLIT_NEXT: Str = "<span class=\"vc-n\">y<span class=\"vc-cr vc-cr-br\">&#13;</span></span><span class=\"vc-gutter\"";
+const CODE_LINES: u64 = 4;
+const CR: u8 = 13;
+const LF: u8 = 10;
+const ZERO: u8 = 48;
+const SPACE: u8 = 32;
+const LESS: u8 = 60;
+const AMP: u8 = 38;
+const GREATER: u8 = 62;
+const QUOTE: u8 = 34;
+const CSS_LIMIT: u64 = 1229;
+
+// Build the ASCII reference bytes from logical lines. The cases only
+// need single-digit gutters, including a width of two on nine final CRs.
+fn plain(in trace: Slice[u8], inout at: u64, in text: Str, numbered: bool, wide: bool) -> bool
+    eff [Alloc] {
+    let bytes = text.as_bytes();
+    let mut answer = ChunkSeq::new[u8]();
+    answer.extend(in PRE.as_bytes());
+    let mut first = true;
+    let mut line = ZERO;
+    for i in 0..bytes.len() {
+        if first && numbered {
+            answer.extend(in GUTTER.as_bytes());
+            if wide {
+                answer.push(SPACE);
+            }
+            line = line +% 1;
+            answer.push(line);
+            answer.extend(in END_NUMBER.as_bytes());
+        }
+        let byte = bytes.try_get(i).unwrap_or(0);
+        first = byte == LF || (byte == CR && bytes.try_get(i +% 1) != Option::Some(LF));
+        if byte == CR {
+            if first {
+                answer.extend(in CR_BREAK.as_bytes());
+            } else {
+                answer.extend(in CR_PAIR.as_bytes());
+            }
+        } else if byte == LESS {
+            answer.extend(in "&lt;".as_bytes());
+        } else if byte == GREATER {
+            answer.extend(in "&gt;".as_bytes());
+        } else if byte == AMP {
+            answer.extend(in "&amp;".as_bytes());
+        } else if byte == QUOTE {
+            answer.extend(in "&quot;".as_bytes());
+        } else {
+            answer.push(byte);
+        }
+    }
+    answer.extend(in END_PRE.as_bytes());
+    match frame(in trace, inout at) {
+        Option::Some((start, end)) => trace[start..end].eq(in answer.as_slice()),
+        Option::None => false,
+    }
+}
+
+// Drop nonselectable spans and tags, then decode each entity once.
+pub fn copied(in html: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Alloc] {
+    let mut at = find(in html, in CODE.as_bytes())? +% CODE.as_bytes().len();
+    let end = at +% find(in html[at..html.len()], in END_CODE.as_bytes())?;
+    let mut text = ChunkSeq::new[u8]();
+    while at < end {
+        let rest = html[at..end];
+        if starts_with(in rest, in GUTTER.as_bytes())
+            || starts_with(in rest, in "<span class=\"vc-twoslash-pin\"".as_bytes())
+        {
+            at = at +% find(in rest, in END_SPAN.as_bytes())? +% END_SPAN.as_bytes().len();
+        } else if rest.try_get(0) == Option::Some(LESS) {
+            at = at +% find(in rest, in TAG_END.as_bytes())? +% 1;
+        } else if starts_with(in rest, in CR_ENTITY.as_bytes()) {
+            text.push(CR);
+            at = at +% CR_ENTITY.as_bytes().len();
+        } else if starts_with(in rest, in LESS_ENTITY.as_bytes()) {
+            text.push(LESS);
+            at = at +% LESS_ENTITY.as_bytes().len();
+        } else if starts_with(in rest, in GREATER_ENTITY.as_bytes()) {
+            text.push(GREATER);
+            at = at +% GREATER_ENTITY.as_bytes().len();
+        } else if starts_with(in rest, in AMP_ENTITY.as_bytes()) {
+            text.push(AMP);
+            at = at +% AMP_ENTITY.as_bytes().len();
+        } else if starts_with(in rest, in QUOTE_ENTITY.as_bytes()) {
+            text.push(QUOTE);
+            at = at +% QUOTE_ENTITY.as_bytes().len();
+        } else {
+            text.push(rest.try_get(0)?);
+            at = at +% 1;
+        }
+    }
+    Option::Some(text)
+}
+
+fn styled(in trace: Slice[u8], inout at: u64, split: bool) -> bool eff [Alloc] {
+    let (start, end) = match frame(in trace, inout at) {
+        Option::Some(bounds) => bounds,
+        Option::None => return false,
+    };
+    let html = trace[start..end];
+    if has(in html, in RAW_CR) {
+        return false;
+    }
+    let copy = match copied(in html) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    if split {
+        has(in html, in SPLIT_FIRST)
+            && has(in html, in SPLIT_NEXT)
+            && copy.as_slice().eq(in SPLIT.as_bytes())
+    } else {
+        count(in html, in GUTTER) == CODE_LINES && copy.as_slice().eq(in REAL.as_bytes())
+    }
+}
+
+const LAYOUT: Str = ",\"widthMatch\":true,\"heightMatch\":true,\"guttersMatch\":true,\"domMatch\":true,\"selMatch\":true}";
+
+fn layout(in trace: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    if !consume(in trace, inout at, in "[") {
+        return false;
+    }
+    for source in ["mixed", "empty_lines", "trailing_cr", "trailing_crlf"] {
+        for numbered in ["_true\"", "_false\""] {
+            if at > 1 && !consume(in trace, inout at, in ",") {
+                return false;
+            }
+            if !consume(in trace, inout at, in "{\"name\":\"")
+                || !consume(in trace, inout at, in source)
+                || !consume(in trace, inout at, in numbered)
+                || !consume(in trace, inout at, in LAYOUT)
+            {
+                return false;
+            }
+        }
+    }
+    consume(in trace, inout at, in "]") && at == trace.len()
+}
+
+pub fn html_case(in name: Str, in trace: Slice[u8]) -> bool eff [Alloc] {
+    let mut at: u64 = 0;
+    if name == BROWSER {
+        return layout(in trace);
+    }
+    if name == STYLESHEET {
+        return natural(in trace, inout at) == Option::Some(CSS_LIMIT)
+            && trace.len() -% at <= CSS_LIMIT
+            && has(in trace, in ".vc{white-space:pre;")
+            && has(in trace, in ".vc-cr{font-size:0;line-height:0}")
+            && has(in trace, in ".vc-cr-br::after{content:\"\\A\"}");
+    }
+    let ok = if name == MIXED {
+        plain(in trace, inout at, in "A\rB\nC\r\nD<&>\"", true, false)
+            && plain(in trace, inout at, in "A\rB\nC\r\nD<&>\"", false, false)
+    } else if name == EMPTY {
+        plain(in trace, inout at, in "", true, false)
+            && plain(in trace, inout at, in "a\r", true, false)
+            && plain(in trace, inout at, in "a\n", true, false)
+            && plain(in trace, inout at, in "a\r\n", true, false)
+            && plain(in trace, inout at, in "\r\n\rx\nz\ry", true, false)
+    } else if name == WIDTH {
+        plain(in trace, inout at, in "x\rx\rx\rx\rx\rx\rx\rx\rx\r", true, true)
+    } else if name == STYLED {
+        styled(in trace, inout at, false) && styled(in trace, inout at, true)
+    } else {
+        name == ESCAPE && exact(in trace, inout at, in "a&#13;b&lt;c&gt;&amp;&quot;")
+    };
+    ok && at == trace.len()
+}

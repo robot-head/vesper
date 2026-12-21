@@ -1,0 +1,72 @@
+"""Assert Lean generator answers and precise unsupported callback handoffs."""
+
+load("./front-corpus.axl", "front_declined")
+load("./front-judge.axl", "front_probe")
+load("./gate-answers.axl", "INLINE", "escape")
+
+_SCOPED = ["generator_scoped_pair","generator_scoped_rows","generator_scoped_shadow"]
+_GENERATORS = [
+    "failing_generator",
+    "generator_captured_callback",
+    "generator_division",
+    "generator_effect_row",
+    "generator_integer_casts",
+    "generator_labeled_row",
+    "generator_narrowing",
+    "generator_negation",
+    "generator_open_row",
+    "generator_overflow",
+    "generator_residual_callback",
+    "generator_residual_helper",
+    "generator_saturating_casts",
+    "generator_try",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
+]
+_CALLBACKS = ["generator_captured_callback","generator_residual_callback"]
+_CALLBACK_MODEL = "Effect_Generator_Invoke_readings"
+_LEAN_HEAD = 'import «Std»'
+_VARIANTS = [
+    (
+        "callback-in-a-local",
+        "generator_residual_callback",
+        "let mut cursor = readings[eff [Offset]](supplied);",
+        "let cb: copy fn() -> i64 eff [Offset] = supplied; let mut cursor = readings[eff [Offset]](cb);",
+    ),
+    (
+        "closure-writes-a-capture",
+        "generator_captured_callback",
+        "wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment))",
+        "{ delta = wrapping_add(delta, 1); wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment)) }",
+    ),
+]
+_LEAN_FIXTURES = "tests/fixtures/lean_extract/"
+_SCOPED_FIXTURES = "tests/fixtures/bounded_generics/"
+
+def check_front_generators(ctx, judge):
+    fs = ctx.std.fs
+    jobs = [(name, _SCOPED_FIXTURES + name + ".ves", False) for name in _SCOPED]
+    jobs.extend([(name, _LEAN_FIXTURES + name + ".ves", False) for name in _GENERATORS])
+    for label, fixture, old, new in _VARIANTS:
+        original = fs.read_to_string(judge.root + "/" + _LEAN_FIXTURES + fixture + ".ves")
+        if old not in original:
+            fail("Missing callback expression: " + fixture)
+        path = judge.directory + "/" + label + ".ves"
+        fs.write(path, original.replace(old, new))
+        jobs.append((label, path, True))
+    for name, path, decline in jobs:
+        args = ["emit", path, "--emit", "lean"]
+        answer = front_probe(ctx, judge, judge.root, args)
+        if answer.stdout == None or answer.stderr == None:
+            fail("Non-textual Lean response: " + name)
+        if decline:
+            row = (answer.code, INLINE + escape(answer.stdout), INLINE + escape(answer.stderr))
+            if not front_declined(row, args):
+                fail("%s should decline: %s" % (name, answer.stderr))
+        elif answer.code != 0 or not answer.stdout.startswith(_LEAN_HEAD):
+            fail("%s should produce a Lean module: %s" % (name, answer.stderr))
+        elif name in _CALLBACKS and _CALLBACK_MODEL not in answer.stdout:
+            fail("Missing first-order callback model: " + name)
+    ctx.std.io.stdout.write("Lean modules: %d, expected callback declines: %d\n" % (len(_SCOPED) + len(_GENERATORS), len(_VARIANTS)))

@@ -31,9 +31,8 @@ impl fmt::Display for FrameError {
 }
 impl std::error::Error for FrameError {}
 
-// The frame stack itself: the Rust implementation (also the in-crate
-// differential reference and what the compiler's seed copy runs), or the
-// Vesper port (vesper/src/frames.ves) when build.rs sets cfg(vesper_port).
+// The frame stack uses vesper/src/frames.ves in the library. The Rust
+// implementation provides an independent reference for differential tests.
 #[cfg_attr(vesper_port, allow(dead_code))]
 mod reference;
 #[cfg(not(vesper_port))]

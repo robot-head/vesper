@@ -1,0 +1,77 @@
+// Cargo obtains the dependency graph and calls the Rust package APIs.
+// The consumer owns all decisions about the resulting graph and copies.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/host::{CASE, transcript};
+use @vesper/json-doc::json::{failed, parse};
+use self::builder::builder;
+use self::builder_object::object_cases;
+use self::closure_guard::{CLOSURE, VIOLATION, guard};
+use self::coverage::{COVERAGE, OBJECT, coverage, object};
+use self::exports::{checked, exports};
+use self::packages::{built, packages};
+use self::service::{SERVICE, service};
+use self::shards::shards;
+
+const DIAGNOSTIC_BYTES: u64 = 65536;
+
+fn accepts(in name: Str, in trace: Slice[u8]) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if name == COVERAGE {
+        return coverage(in trace).unwrap_or(false);
+    }
+    if name == OBJECT {
+        return object(in trace);
+    }
+    if trace.is_empty() {
+        if name == SERVICE {
+            return service().unwrap_or(false);
+        }
+        return exports(in name);
+    }
+    if let Option::Some(ok) = built(in name, in trace) {
+        return ok;
+    }
+    let doc = parse(in trace);
+    if failed(in doc) {
+        return false;
+    }
+    if let Option::Some(result) = builder(in name, in doc) {
+        return result;
+    }
+    if let Option::Some(result) = object_cases(in name, in doc) {
+        return result;
+    }
+    if let Option::Some(result) = shards(in name, in doc) {
+        return result;
+    }
+    if name == CLOSURE || name == VIOLATION {
+        return guard(in doc, name == VIOLATION);
+    }
+    checked(in name, in doc) || packages(in name, in doc)
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let name = match var(in CASE) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    let trace = match transcript() {
+        Option::Some(bytes) => bytes,
+        Option::None => return 1,
+    };
+    if accepts(in name.as_str(), in trace.as_slice()) {
+        return 0;
+    }
+    handle Fail[IoError] in {
+        write_stderr(in name.as_bytes());
+        write_stderr(in " rejected observations\n".as_bytes());
+        if name.as_str() != COVERAGE && trace.len() <= DIAGNOSTIC_BYTES {
+            write_stderr(in trace.as_slice());
+        }
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    1
+}

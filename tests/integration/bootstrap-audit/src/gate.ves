@@ -1,0 +1,138 @@
+// Gate probes use quorum size, signing key indices and the TEE requirement.
+// Every result includes the canonical serialization round trip.
+use self::support::{edit, expect, expect_bytes};
+const LOCK: Str = "gate-lock";
+const MERKLE: Str = "merkle";
+const MAX_LOCK_BYTES: u64 = 65536;
+const INVALID_AXIOMS: Str = "InvalidLockField allowed_lean_axioms";
+const INVALID_QUORUM: Str = "InvalidLockField lila_builder_signatures";
+const LOCK_SYNTAX: Str = "LockSyntax";
+
+fn gate(in scenario: Str, in result: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut wanted = String::new();
+    wanted.push_str(in "roundtrip true\n");
+    wanted.push_str(in result);
+    expect(in scenario, in "", in wanted.as_str())
+}
+
+pub fn fixed_point() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    gate(
+        in "gate 3 0,1,2 false",
+        in "eb82e1f643b6af9b77b26ab46b2da9b17b0c73e44c8ca4cbb78f335f28aaea43 3",
+    )
+        && gate(
+            in "gate 3 0,1,2 false lock-digest",
+            in "TamperedDigest { field: \"path_a_stage3_blake3\", locked: Hash(\"7bbc16452e825759ec480d73a219cf3ff797bb5f03ad892ac648ecceac7f56f2\"), actual: Hash(\"eb82e1f643b6af9b77b26ab46b2da9b17b0c73e44c8ca4cbb78f335f28aaea43\") }",
+        )
+        && gate(
+            in "gate 3 0,2 false",
+            in "InsufficientLilaBuilderQuorum { actual: 2, min_required: 3 }",
+        )
+        && gate(
+            in "gate 3 1 false",
+            in "InsufficientLilaBuilderQuorum { actual: 1, min_required: 3 }",
+        )
+        && gate(
+            in "gate 2 0,1,2 false invalid-signature",
+            in "BuilderSignatureRejected { codes: [\"invalid_signature\"] }",
+        )
+        && gate(
+            in "gate 2 0,1,2 false different-identity",
+            in "BuilderSignatureRejected { codes: [\"identity_mismatch\", \"insufficient_quorum\"] }",
+        )
+        && gate(
+            in "gate 3 0,1,2 false stage3",
+            in "StageFixedPointDivergence { stage2: Hash(\"eb82e1f643b6af9b77b26ab46b2da9b17b0c73e44c8ca4cbb78f335f28aaea43\"), stage3: Hash(\"9e05aae8adf61dbfddb9b83cbe9f85ba967ea27107d95b99b827b7217ddc9727\") }",
+        )
+        && gate(
+            in "gate 3 0,1,2 false path-b",
+            in "DdcCrossCompilerMismatch { stage3_path_a: Hash(\"eb82e1f643b6af9b77b26ab46b2da9b17b0c73e44c8ca4cbb78f335f28aaea43\"), stage3_path_b_ddc: Hash(\"38a4d3abcbf62847dd52826b3001f720c18a2b64fe9ae22f85363dc08ea66b8e\") }",
+        )
+        && gate(
+            in "gate 2 0,1 false source",
+            in "SourceMerkleMismatch { locked: Hash(\"b9bef94bfa3c9c267d13d72bd980ac39b013b3aff985b2d50aba351322ded122\"), actual: Hash(\"948e578ea40cab4ba19ecd008bc30c40ab23d66b431c7ce9c7b3e62f3df04121\") }",
+        )
+        && gate(
+            in "gate 2 0,1 false spec",
+            in "LeanSpecMismatch { locked: Hash(\"b8ee8f2fc102019dddc80621ccf445774b6adc1125368c914129a3e510260393\"), actual: Hash(\"7f05b33d2bc20736df06c4aad7665f570147e26296de05da82533b992a3c31e7\") }",
+        )
+        && gate(
+            in "gate 2 0,1 false choice",
+            in "DisallowedLeanAxiom { axiom: \"Classical.choice\" }",
+        )
+        && gate(in "gate 2 0,1 true", in "MissingTeeAttestation")
+        && gate(in "gate 2 0,1 true empty-report", in "TeeReportDataMismatch")
+        && gate(
+            in "gate 2 0,1 true report",
+            in "eb82e1f643b6af9b77b26ab46b2da9b17b0c73e44c8ca4cbb78f335f28aaea43 2",
+        )
+        && gate(in "gate 2 0,1 false rewrite", in "RewriteCheckerNotWired")
+        && expect(in "rewrite", in "", in "Err(RewriteCheckerNotWired)")
+        && gate(in "gate 2 0,1 false edit-ddc", in "LockNotAtFixedPoint")
+        && gate(in "gate 2 0,1 false edit-axiom", in INVALID_AXIOMS)
+}
+
+fn field(in before: Str, in after: Str, in reason: Str) -> bool
+    eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let bytes = edit(in include_str("src/gate.toml").as_bytes(), in before, in after);
+    !bytes.is_empty() && expect_bytes(in LOCK, in bytes.as_slice(), in reason)
+}
+
+pub fn malformed() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let invalid: [u8; 2] = [0xff, 0xfe];
+    let mut large = ChunkSeq::new[u8]();
+    let comment: u8 = 35;
+    large.resize(MAX_LOCK_BYTES +% 1, comment);
+    expect(in LOCK, in include_str("src/gate.toml"), in "3 true")
+        && field(in "aegis_tdx_snp_attested", in "aegis_tdx_snp_attested_x", in LOCK_SYNTAX)
+        && field(in "= true", in "= true\nextra = 1", in LOCK_SYNTAX)
+        && field(in "blake3:", in "sha256:", in "InvalidLockField source_merkle_blake3")
+        && field(in "= 3\n", in "= 1\n", in INVALID_QUORUM)
+        && field(in "= 3\n", in "= -3\n", in INVALID_QUORUM)
+        && field(in "Quot.sound", in "sorryAx", in INVALID_AXIOMS)
+        && field(in "Quot.sound", in "propext", in INVALID_AXIOMS)
+        && field(in "1.0.0", in "1.0", in "InvalidLockField version")
+        && field(
+            in "@vesper-lang/compiler",
+            in "not a package",
+            in "InvalidLockField compiler_package",
+        )
+        && field(in "e9f01b4c", in "E9F01B4C", in "InvalidLockField path_a_stage2_blake3")
+        && field(
+            in "path_b_lean_compcert_ddc  = \"blake3:e9f01b4c",
+            in "path_b_lean_compcert_ddc  = \"blake3:00000000",
+            in "LockNotAtFixedPoint",
+        )
+        && expect_bytes(in LOCK, in invalid[0..invalid.len()], in LOCK_SYNTAX)
+        && expect_bytes(in LOCK, in large.as_slice(), in "LockTooLarge { len: 65537, max: 65536 }")
+}
+
+pub fn sources() -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let root = "Ok(Hash(\"b9bef94bfa3c9c267d13d72bd980ac39b013b3aff985b2d50aba351322ded122\"))";
+    expect(
+        in MERKLE,
+        in "src/driver.vsp pub fn compile_unit_verified() {}\nLoom.toml capability_ceiling = [\"Fail\"]",
+        in root,
+    )
+        && expect(
+            in MERKLE,
+            in "Loom.toml capability_ceiling = [\"Fail\"]\nsrc/driver.vsp pub fn compile_unit_verified() {}",
+            in root,
+        )
+        && expect(
+            in MERKLE,
+            in "a text\na text",
+            in "Err(InvalidLockField { field: \"source_merkle_blake3\", reason: \"duplicate source path\" })",
+        )
+        && expect(
+            in MERKLE,
+            in "ab c",
+            in "Ok(Hash(\"5bff6a6bec911caadca50114c6f134bc679f36bf76cdbd6414b434b5f77cc814\"))",
+        )
+        && expect(
+            in MERKLE,
+            in "a bc",
+            in "Ok(Hash(\"f945f25dd4b13d47360ac409489e866ea48de0bcd9fe0cec3e38ea87e48541d3\"))",
+        )
+}

@@ -1,0 +1,30 @@
+// A Cancel clause performs inside a stateful Clock handler. After the
+// outer resume, the inner continuation must still read the primary flag.
+// deps: @vesper/run-input
+// deps: @vesper/check-data
+// fuel: 18446744073709551615
+// expect: 1
+use @vesper/check-data::util::put_text_words;
+use @vesper/run-input::run_source;
+
+const SOURCE: Str = "// A scope lends both children their captures until both have joined.\n// The native JIT runs independent bodies on Pulse workers. Targets\n// without threads use the left-to-right schedule of the same scope.\npub linear effect Clock {\n    // Monotonic time in milliseconds, modulo the word size.\n    fn now() -> u64;\n}\n\npub effect Cancel {\n    fn check();\n}\n\npub copy struct Timeout {}\n\npub struct Pulse {}\nimpl Pulse {\n    pub fn expired() -> Timeout {\n        Timeout {}\n    }\n\n    // The root discharges a forwarded checkpoint. A nested callback\n    // captures its enclosing handler before this boundary is entered.\n    pub fn timed[T: mod affine, e: eff](task: fn() -> T eff [Cancel, Clock, e]) -> T\n        eff [Clock, e] {\n        handle Cancel in {\n            task()\n        } with {\n            return r => r,\n            check(k) => k(()),\n        }\n    }\n}\n\nfn go(primary_wins: bool, deadline_ticks: u64) -> u64 {\n    let (winner, _) = handle Clock state tick = 0u64 in {\n        let limit = deadline_ticks;\n            let outcome = if limit == 0 {\n                Result::Err(Pulse::expired())\n            } else {\n                Pulse::timed(\n                    || {\n                        let start = Clock::now();\n                        handle Cancel in {\n                            let candidate = { Cancel::check(); if primary_wins {Option::Some(42u64)} else {Option::None} };\n                            Cancel::check();\n                            match candidate {\n                                Option::Some(winner) => winner,\n                                Option::None => {\n                                    let second_val = { Cancel::check(); 17u64 };\n                                    Cancel::check();\n                                    second_val\n                                },\n                            }\n                        } with {\n                            return winner => Result::Ok(winner),\n                            check(resume) => {\n                                Cancel::check();\n                                if wrapping_sub(Clock::now(), start) >= limit {\n                                    Result::Err(Pulse::expired())\n                                } else {\n                                    resume(())\n                                }\n                            },\n                        }\n                    }\n                )\n            };\n            match outcome {\n                Result::Ok(winner) => winner,\n                Result::Err(_) => 99u64,\n            }\n        \n    } with {\n        return (winner, tick) => (winner, tick),\n        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),\n    };\n    winner\n}\npub fn main() -> u64 {\n    if go(true, 5) == 42 && go(false, 5) == 17 && go(true, 1) == 99 && go(false, 0) == 99 {\n        42\n    } else {\n        0\n    }\n}\n";
+const EVALUATION_FUEL: u64 = 10000000;
+const ENTRY: Str = "main";
+const OK: u64 = 0;
+const EXPECTED: Str = "42";
+
+pub fn main() -> u64 eff [Alloc] {
+    let result = run_source(in SOURCE, in ENTRY, EVALUATION_FUEL);
+    let mut expected = ChunkSeq::new[u64]();
+    expected.push(OK);
+    put_text_words(inout expected, in EXPECTED.as_bytes());
+    if result.len() != expected.len() {
+        return 0;
+    }
+    for i in 0..result.len() {
+        if result.try_get(i) != expected.try_get(i) {
+            return 0;
+        }
+    }
+    1
+}

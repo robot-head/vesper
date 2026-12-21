@@ -9,6 +9,26 @@ existing callers and tests do not change. Each crate's status is in the
 
 The worked example is `crates/vesper-port-pilot`.
 
+Run `cargo test -p vesper-port-pilot` for the Rust implementation and
+`cargo test -p vesper-port-pilot --features vesper-port` for the Vesper
+implementation. Set `VESPER_PORT_COMPILER` to the compiler executable.
+Both runs use Rust observers in `tests/host` to exercise the public API.
+The Vesper suite in `tests/integration/port-pilot` checks their results,
+including allocation deltas, mirror layouts and cross-language atomic
+operations. Cargo builds the suite with the selected compiler or the
+`vesper` on PATH. Set `VESPER_PILOT_TEST` to a prebuilt suite to reuse it.
+Bazel supplies that executable and runs the divergent binaries through
+Anvil in a private scratch directory.
+
+The Vesper suite in `tests/integration/port-harness` checks source copies,
+dependency closures, package calls and `vesper build --lib`. Run
+`cargo test -p vesper-port-harness --test packages --test closure_guard --test export`
+and `cargo test -p vesper-port-build --test package` with the same compiler.
+Set `VESPER_HARNESS_TEST` to reuse a prebuilt suite. Anvil gives each
+compiler invocation its own directory. The Rust observer checks the
+committed binding with the build-script API and reads object symbols
+independently of the compiler.
+
 ## The pieces
 
 | Piece | Where | What it does |
@@ -167,7 +187,7 @@ binding changes:
 
 To use v3, keep the mirror as the port's storage in the Vesper build, and
 the Rust value in the Rust build, behind the same API. The pilot's `gauge`
-library (`src/gauge.rs`, `vesper/gauge.ves`, `tests/gauge.rs`) is the
+library (`src/gauge.rs`, `vesper/gauge.ves`, `tests/host/gauge.rs`) is the
 pattern: `Meter` holds `repr::Gauge` or `Gauge`, `Samples` holds
 `Vec<repr::Sample>` or `Vec<Sample>`, and the tests run against both builds.
 
@@ -216,7 +236,9 @@ What is exportable:
 - Scalars: every integer kind (`u8 u16 u32 u64 usize i8 i16 i32 i64 isize`), `f64`, `bool` and `Unit`.
 - Tuples, and non-generic `copy` structs and enums built from exportable types.
 - `Option[T]`, `Result[T, E]`, `ArithOverflow` and `RuntimeError`.
-- Effect rows that hold only unlabeled `Fail[E]` and imported `Ffi[Lib]`.
+- Effect rows with unlabeled `Fail[E]` and imported `Ffi[Lib]`. The
+  unlabeled, operation-free `Alloc` permission is checked in source and
+  adds no handler or argument to the exported interface.
 - `inout` scalars and aggregates.
 - `ChunkSeq[T]` results and `in`/`inout`/by-value parameters, and
   `Slice[T]` parameters, of `copy` elements. A by-value sequence belongs to
@@ -250,7 +272,7 @@ Everything else is refused, with a message that names the function:
 Many Rust APIs do not map onto the forms above one to one. These five
 patterns cover the common cases. Each has a pilot example in
 `crates/vesper-port-pilot` (`vesper/kit.ves`, `src/kit/patterns.rs`), and
-`tests/kit.rs` runs it against both builds.
+`tests/host/kit.rs` runs it against both builds.
 
 **(a) Owned handles.** A Rust type with private state and methods becomes a
 Vesper struct and `<type>_<method>` functions. The binding turns them into a
@@ -434,29 +456,21 @@ API tests fail on exactly the changed function and pass on the rest:
 `aspect acceptance test-port-harness` in Cargo. Add one such divergence check
 per ported module.
 
-## Seed copies
+## Crates the compiler links
 
-A Rust crate that must link a crate's Rust implementation rather than its
-Vesper port depends on a seed package by rename:
+The Pulse differential compiles the Rust modules as the `pulse_port` test target of
+`crates/vesper-pulse/reference`. The target has only development dependencies.
+It builds without the library's build script, so `cfg(vesper_port)` is off for
+the reference. The fiber ABI and other consumers depend on `vesper-pulse`
+with its Vesper objects. Run the differential with `aspect ci test-pulse-port`.
 
-```toml
-vesper-pulse = { path = "../vesper-pulse/seed", package = "vesper-pulse-seed" }
-```
+The dependency checks follow both normal and build edges. The closures of
+`vesper-native-link` and `vesper-codegen-verified` contain no port objects.
+The fiber ABI links exactly the Pulse objects. Beacon Arrow and Beacon
+provide a separate positive control.
 
-The seed package (`crates/<crate>/seed/`, package `<crate>-seed`) has the same
-library name and builds the crate's Rust sources (`[lib] path =
-"../src/lib.rs"`) with no build script, so `cfg(vesper_port)` is off. Its
-`BUILD.bazel` is written by hand. `vesper-pulse` and `vesper-highlight` have
-seeds. A Cargo feature cannot do this job, because Cargo unifies a package's
-features across the whole build.
-
-**The guard.** A port-backed package (one whose build script runs
-`vesper-port-harness`) must not enter the normal or build dependency closure
-of `vesper-native-link`, `vesper-fiber-abi` or `vesper-codegen-verified`,
-which link no Vesper-built code. Two checks enforce it:
-
-- Cargo: `crates/vesper-port-harness/tests/closure_guard.rs` reads
-  `cargo metadata`.
-- Bazel: `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
-  `genquery` results for `kind('vesper_port_object', deps(...))`, with
-  `//crates/vesper-beacon-arrow` as the positive control.
+- Cargo supplies the resolved graph from `cargo metadata` to
+  `tests/integration/port-harness/src/closure_guard.ves`. This test also
+  checks the test-only reference and rejects a substituted Pulse dependency.
+- Bazel's `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
+  `genquery` results for `kind('vesper_port_object', deps(...))`.

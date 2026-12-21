@@ -22,11 +22,13 @@ use @vesper/cranelift-native::api::{
     ins_iadd,
     ins_iadd_imm,
     ins_icmp_imm,
+    ins_iconst,
     ins_imul_imm,
     ins_jump,
     ins_jump0,
     ins_load,
     ins_return,
+    ins_trap,
     linkage_import,
     linkage_local,
     linkage_preemptible,
@@ -40,12 +42,14 @@ use @vesper/cranelift-native::api::{
     sig_new,
     sig_param,
     switch_to_block,
+    trap_user,
     ty_i64,
     ty_of_word,
     vals1,
     vals2,
 };
 use self::common::{DATA, LEN, PLAIN, runtime_call, seq_set_word, zero};
+use super::UNREACHABLE;
 // Fused try_get/condition and drop glue emission.
 
 pub const DROP_SLOTS_STR: u64 = 1;
@@ -66,10 +70,16 @@ const NODE_ENUM: u64 = 5;
 pub const NODE_BOX: u64 = 6;
 // Scalar payloads start at the block address, without a vtable.
 const NODE_SCALAR_BOX: u64 = 7;
-// A plain box with one child tree. A handle occupies the first word,
-// while an aggregate starts at the block address.
-const NODE_BOX_HANDLE: u64 = 8;
-const NODE_BOX_INLINE: u64 = 9;
+// A box block holds a single element in the sequence element layout.
+const NODE_BOX_ELEMENT: u64 = 8;
+const NODE_BOX_REF: u64 = 9;
+// A recursive sequence invokes an enclosing element destructor by hash.
+const NODE_SEQ_REF: u64 = 10;
+// A sequence descriptor after its tag: needs, stride, hash, aggregate, type.
+const SEQ_DESCRIPTOR_WORDS: u64 = 5;
+const SEQ_HASH: u64 = 2;
+const SEQ_AGGREGATE: u64 = 3;
+const SEQ_SCALAR_TYPE: u64 = 4;
 // The header of a boxed object's block: the vtable's address, ahead of the
 // value (`dyn_trait::BOXED_HEADER`).
 const BOX_HEADER: i64 = 8;
@@ -204,14 +214,14 @@ fn glue_runtime_call(inout b.{raw}: Builder, inout m: Module, in name: Str, in a
 pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
     let tag = word_at(in words, pos);
     pos = (pos +% 1);
-    if tag == NODE_SEQ {
+    if tag == NODE_SEQ || tag == NODE_BOX_ELEMENT {
         let needs = word_at(in words, pos) != 0;
-        pos = (pos +% 5);
+        pos = pos +% SEQ_DESCRIPTOR_WORDS;
         if needs {
             skip_drop_tree_words(in words, inout pos);
         }
-    } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE {
-        skip_drop_tree_words(in words, inout pos);
+    } else if tag == NODE_SEQ_REF || tag == NODE_BOX_REF {
+        pos = pos +% 1;
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);
@@ -317,36 +327,82 @@ pub fn emit_drop_tree_words(
 ) {
     let tag = word_at(in words, pos);
     pos = (pos +% 1);
-    if tag == NODE_SEQ {
-        let elem_needs = word_at(in words, pos) != 0;
-        let stride = wrapping_i64(word_at(in words, (pos +% 1)));
-        let hash = word_at(in words, (pos +% 2));
-        let is_agg = word_at(in words, (pos +% 3)) != 0;
-        let scalar_ty = word_at(in words, (pos +% 4));
-        pos = (pos +% 5);
+    if tag == NODE_SEQ
+        || tag == NODE_SEQ_REF
+        || tag == NODE_BOX_ELEMENT
+        || tag == NODE_BOX_REF
+        || tag == NODE_SCALAR_BOX
+    {
+        let recursive = tag == NODE_SEQ_REF || tag == NODE_BOX_REF;
+        let boxed = tag != NODE_SEQ && tag != NODE_SEQ_REF;
+        let elem_needs = recursive || (tag != NODE_SCALAR_BOX && word_at(in words, pos) != 0);
+        let descriptor = pos;
+        pos = if tag == NODE_SCALAR_BOX {
+            pos
+        } else if recursive {
+            pos +% 1
+        } else {
+            pos +% SEQ_DESCRIPTOR_WORDS
+        };
         let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
         let drop_blk = create_block(inout b);
         let done = create_block(inout b);
         ins_brif0(inout b, present, drop_blk, done);
         switch_to_block(inout b, drop_blk);
         if elem_needs {
-            let len = ins_load(inout b, ty_i64(), PLAIN, value, LEN);
-            let data = ins_load(inout b, ty_i64(), PLAIN, value, DATA);
-            emit_drop_elements_tree_words(
-                in words,
-                inout pos,
-                inout b,
-                inout m,
-                data,
-                len,
-                stride,
-                hash,
-                is_agg,
-                scalar_ty,
-            );
+            let len = if boxed {
+                ins_iconst(inout b, ty_i64(), 1)
+            } else {
+                ins_load(inout b, ty_i64(), PLAIN, value, LEN)
+            };
+            let data = if boxed {
+                value
+            } else {
+                ins_load(inout b, ty_i64(), PLAIN, value, DATA)
+            };
+            if recursive {
+                // The enclosing helper is declared before its body. Reuse
+                // it for this live child sequence, including indirect cycles.
+                let symbol = drop_elems_symbol(word_at(in words, descriptor));
+                let id = match m.get_function(in symbol.as_bytes()) {
+                    Option::Some(id) => id,
+                    Option::None => {
+                        ins_trap(inout b, trap_user(UNREACHABLE));
+                        switch_to_block(inout b, done);
+                        return;
+                    },
+                };
+                let fref = m.import_function(inout b, id);
+                let args = vals2(data, len);
+                ins_call(inout b, fref, in args.as_slice());
+            } else {
+                let stride = wrapping_i64(word_at(in words, descriptor +% 1));
+                let hash = word_at(in words, descriptor +% SEQ_HASH);
+                let is_agg = word_at(in words, descriptor +% SEQ_AGGREGATE) != 0;
+                let scalar_ty = word_at(in words, descriptor +% SEQ_SCALAR_TYPE);
+                emit_drop_elements_tree_words(
+                    in words,
+                    inout pos,
+                    inout b,
+                    inout m,
+                    data,
+                    len,
+                    stride,
+                    hash,
+                    is_agg,
+                    scalar_ty,
+                );
+            }
         }
         let vargs = vals1(value);
-        glue_runtime_call(inout b, inout m, in "vesper_seq_free", in vargs.as_slice());
+        if boxed {
+            if let Option::Some(id) = box_free_function(inout m) {
+                let fref = m.import_function(inout b, id);
+                ins_call(inout b, fref, in vargs.as_slice());
+            }
+        } else {
+            glue_runtime_call(inout b, inout m, in "vesper_seq_free", in vargs.as_slice());
+        }
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
     } else if tag == NODE_STR {
@@ -356,29 +412,6 @@ pub fn emit_drop_tree_words(
         emit_drop_object(inout b, inout m, value);
     } else if tag == NODE_BOX {
         emit_drop_boxed(inout b, inout m, value);
-    } else if tag == NODE_SCALAR_BOX || tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE {
-        if let Option::Some(id) = box_free_function(inout m) {
-            let live = ins_icmp_imm(inout b, cc_ne(), value, 0);
-            let free = create_block(inout b);
-            let done = create_block(inout b);
-            ins_brif0(inout b, live, free, done);
-            switch_to_block(inout b, free);
-            if tag != NODE_SCALAR_BOX {
-                let child = if tag == NODE_BOX_HANDLE {
-                    ins_load(inout b, ty_i64(), PLAIN, value, 0)
-                } else {
-                    value
-                };
-                emit_drop_tree_words(in words, inout pos, inout b, inout m, child);
-            }
-            let fref = m.import_function(inout b, id);
-            let args = vals1(value);
-            ins_call(inout b, fref, in args.as_slice());
-            ins_jump0(inout b, done);
-            switch_to_block(inout b, done);
-        } else if tag != NODE_SCALAR_BOX {
-            skip_drop_tree_words(in words, inout pos);
-        }
     } else if tag == NODE_PRODUCT {
         let count = word_at(in words, pos);
         pos = (pos +% 1);

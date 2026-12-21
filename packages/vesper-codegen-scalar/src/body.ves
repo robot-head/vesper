@@ -50,7 +50,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, layout_of};
-use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
+use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, owns_storage, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
@@ -59,6 +59,7 @@ use @vesper/codegen-seq::{
     SEQ_FINISH_EMPTY,
     SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT,
+    SEQ_SET_DROP,
     SEQ_TRUNCATE_DROP,
     SEQ_TRY_SET_DROP,
     SHAPE_TEXT,
@@ -2499,8 +2500,11 @@ impl Gen {
             // A nested handled or higher-order graph plans its own drop slots
             // and moves the result into caller storage. Require a lexical
             // handler for every ordinary effect before passing an owning product.
+            // An owned sequence also moves out of its drop slot, as a
+            // one-word handle. A slice is still a borrow of its backing data.
+            let sequence = fn_inline && self.body_seq_type(result_def);
             if (!handler_inline && !fn_inline)
-                || self.body_lane(result_def) != LANE_PRODUCT
+                || (!sequence && self.body_lane(result_def) != LANE_PRODUCT)
                 || self.body_is_slice(result_def)
                 || contains_function(inout self.ctx.types, in self.ctx.world, result_def)
             {
@@ -2530,10 +2534,11 @@ impl Gen {
             let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
                 && (self.body_inline_type(param_ty)
-                    || ((worker || handler_inline)
+                    || (fn_inline && self.body_seq_type(param_def))
+                    || ((worker || handler_inline || fn_inline)
                         && pass == PASS_IN
                         && self.body_lane(param_ty) == LANE_PRODUCT)
-                    || (handler_inline
+                    || ((handler_inline || fn_inline)
                         && pass == PASS_SINK
                         && self.body_lane(param_def) == LANE_PRODUCT));
             let scalar_inout = pass == PASS_INOUT
@@ -2542,7 +2547,7 @@ impl Gen {
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
-            let product_inout = (self.session_active || handler_inline)
+            let product_inout = (self.session_active || handler_inline || fn_inline)
                 && pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_lane(param_def) == LANE_PRODUCT;
@@ -2617,6 +2622,14 @@ impl Gen {
         planned
     }
 
+    // Aggregate loans are addresses in this frame. The nested body can
+    // read the fields without taking ownership of their storage.
+    fn body_closure_product(inout self, ty: u32) -> bool {
+        self.body_lane(ty) == LANE_PRODUCT
+            && !self.body_is_slice(ty)
+            && !contains_function(inout self.ctx.types, in self.ctx.world, ty)
+    }
+
     // The words of `INST_CLOSURE` after its header (#5717): the literal's
     // instruction, the number of names it captures and each one's local in
     // the enclosing graph (named by the literal's `aliases`). A closure's graph takes its captures
@@ -2646,8 +2659,8 @@ impl Gen {
                     outer = self.program.op(inc(at));
                 }
             }
-            // The captured word is a scalar local of this graph, read as a
-            // local is.
+            // A capture holds a local word, including the address of an
+            // aggregate that belongs to the caller.
             let local = if outer == NONE64 {
                 NONE64
             } else {
@@ -2660,7 +2673,10 @@ impl Gen {
             let local_ty = n32(u64_at(in h.lty, local));
             let local_def = default_type(inout self.ctx.types, local_ty);
             let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
-            if !tag && !self.body_scalar_type(local_ty) {
+            if !tag
+                && !self.body_scalar_type(local_ty)
+                && !(u64_at(in ch.ppass, k) == PASS_IN && self.body_closure_product(local_def))
+            {
                 return false;
             }
             // A capture the closure writes borrows the caller's scalar
@@ -2700,7 +2716,10 @@ impl Gen {
         let f = self.program.function(fi);
         let ch = self.body_header(f);
         let n = self.program.op(inc(i.a));
-        if !ch.plain || n > ch.params.len() || !self.body_inline_type(ch.result) {
+        if !ch.plain
+            || n > ch.params.len()
+            || (!self.body_inline_type(ch.result) && !self.body_closure_product(ch.result))
+        {
             return false;
         }
         let captured = ch.params.len() -% n;
@@ -2714,7 +2733,11 @@ impl Gen {
                 return false;
             }
             let ty = n32(u64_at(in ch.pty, k));
+            let pass = u64_at(in ch.ppass, k);
+            let borrowed = (pass == PASS_IN || (k >= captured && pass == PASS_INOUT))
+                && self.body_closure_product(param_def);
             if !tag
+                && !borrowed
                 && !(
                     if k < captured {
                         self.body_scalar_type(ty)
@@ -2737,7 +2760,11 @@ impl Gen {
         }
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            if self.program.op(at) != PASS_IN || u64_at(in ch.ppass, add(captured, k)) != PASS_IN {
+            let pass = self.program.op(at);
+            let ty = n32(u64_at(in ch.pty, add(captured, k)));
+            if pass != u64_at(in ch.ppass, add(captured, k))
+                || (pass != PASS_IN && !(pass == PASS_INOUT && self.body_closure_product(ty)))
+            {
                 return false;
             }
             if !self.body_operand(in h, inc(at), inout ops) {
@@ -4962,7 +4989,7 @@ impl Gen {
             return false;
         }
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
-        !type_needs_drop(inout self.ctx, elem)
+        !owns_storage(inout self.ctx, elem)
     }
 
     fn body_write(
@@ -5056,19 +5083,16 @@ impl Gen {
             extra.push(k);
             extra.push(temp);
             extra.push(stated);
-            // A whole `inout` sequence parameter assigned frees the handle
-            // it held first (`drop_replaced`), where `replace_drops` says it
-            // holds one; elements that own something stay with the walk.
+            // A whole inout sequence has no exit slot. Its assignment must
+            // release the old elements and handle together.
             let mut free_old = WRITE_KEEP_OLD;
             let held_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
-            if self.body_inout_root(in h, widen_u64(n32(place))) && self.body_seq_type(held_ty) {
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(held_ty, 0));
-                if type_needs_drop(inout self.ctx, elem) {
-                    return false;
+            if freed_below && (!self.enums.has_temporaries() || self.body_replaced(i)) {
+                if self.body_seq_owns_elements(held_ty) {
+                    extra.push(WRITE_DROP_TREE);
+                    return self.body_seq_slot_tree(held_ty, inout extra);
                 }
-                if !self.enums.has_temporaries() || self.body_replaced(i) {
-                    free_old = WRITE_FREE_OLD;
-                }
+                free_old = WRITE_FREE_OLD;
             }
             extra.push(free_old);
             return true;
@@ -6097,9 +6121,7 @@ impl Gen {
                     if size == 0 || size % WORD_BYTES != 0 {
                         return false;
                     }
-                    kind = if self.body_drop_bit(root) != 0
-                        && type_needs_drop(inout self.ctx, i.ty)
-                    {
+                    kind = if self.body_drop_bit(root) != 0 && owns_storage(inout self.ctx, i.ty) {
                         INST_READ_FIELD_COPY_MOVED
                     } else {
                         INST_READ_FIELD_COPY
@@ -6111,7 +6133,7 @@ impl Gen {
                     // slot leaves its words zeroed (`seq_drop_field_moved`).
                     kind = if field_pass == PASS_SINK
                         && self.body_drop_bit(root) != 0
-                        && type_needs_drop(inout self.ctx, i.ty)
+                        && owns_storage(inout self.ctx, i.ty)
                     {
                         INST_READ_FIELD_MOVED
                     } else {
@@ -7460,10 +7482,7 @@ impl Gen {
             // A store `bounds_hoist` proved in bounds takes the checked form
             // too when the old element must be dropped: its check passes.
             let boxed = self.is_box(elem);
-            if try_set && (boxed || type_needs_drop(inout self.ctx, elem)) {
-                if !boxed && contains_box(inout self.ctx, elem) {
-                    return false;
-                }
+            if owns_storage(inout self.ctx, elem) {
                 let handle = boxed || self.body_seq_type(elem);
                 if !handle && self.body_lane(elem) != LANE_PRODUCT {
                     return false;
@@ -7476,7 +7495,13 @@ impl Gen {
                 if size == 0 {
                     return false;
                 }
-                extra.push(SEQ_TRY_SET_DROP);
+                extra.push(
+                    if try_set {
+                        SEQ_TRY_SET_DROP
+                    } else {
+                        add(unchecked, SEQ_SET_DROP)
+                    }
+                );
                 extra.push(if slice { 1 } else { 0 });
                 extra.push(size);
                 extra.push(
@@ -7486,7 +7511,17 @@ impl Gen {
                         PUSH_KIND_PRODUCT
                     }
                 );
-                return self.body_drop_tree(elem, inout extra);
+                if !self.body_drop_tree(elem, inout extra) {
+                    return false;
+                }
+                return try_set
+                    || unchecked != 0
+                    || self.body_raise(
+                        in h,
+                        ops_s.runtime_error,
+                        ops_s.index_out_of_bounds,
+                        inout extra,
+                    );
             }
             let mut stride = word_stride;
             let mut kind = self.body_kind(elem);
@@ -7648,11 +7683,7 @@ impl Gen {
             && self.ctx.names.spells(label, in TRUNCATE_LABEL.as_bytes());
         if clear || truncate {
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-            let boxed = self.is_box(elem);
-            if !boxed && contains_box(inout self.ctx, elem) {
-                return false;
-            }
-            if boxed || type_needs_drop(inout self.ctx, elem) {
+            if owns_storage(inout self.ctx, elem) {
                 extra.push(
                     if clear {
                         SEQ_CLEAR_DROP
@@ -8151,7 +8182,12 @@ impl Gen {
             for ii in 0..row.ic {
                 let at = add(row.i0, ii);
                 let i = self.program.inst(at);
-                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
+                // A callback through a function parameter also borrows its
+                // argument's storage. Its operand list has the direct call's
+                // format, with a function value in place of the callee name.
+                if i.op == Op::Indirect
+                    || (i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))) == NONE64)
+                {
                     for k in 0..self.program.op(inc(i.a)) {
                         let arg_at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                         if self.program.op(arg_at) == pass && self.program.op(inc(arg_at)) == v {
@@ -8919,7 +8955,12 @@ impl Gen {
                     && type_needs_drop(inout self.ctx, t)
                     && (!self.body_adt_type(t) || self.body_register(t))
                 {
-                    return self.drop_refused(DROP_SINK_PARAM);
+                    let resolved = default_type(inout self.ctx.types, t);
+                    if self.ctx.types.kind(resolved) != TyKind::Tuple
+                        || !self.forwards_tuple_input(f)
+                    {
+                        return self.drop_refused(DROP_SINK_PARAM);
+                    }
                 }
             }
         }
@@ -9053,6 +9094,14 @@ impl Gen {
                     let aliases = inc(i.a);
                     let n_aliases = self.program.op(aliases);
                     for ck in 0..captured {
+                        // A lent closure only reads this record's address.
+                        // The slot and its recursive drop stay with the caller.
+                        // The independent move check below still applies.
+                        if u64_at(in ch.ppass, ck) == PASS_IN
+                            && self.body_closure_product(n32(u64_at(in ch.pty, ck)))
+                        {
+                            continue;
+                        }
                         let cname = u64_at(in ch.params, ck);
                         if word_in(in slots, cname) {
                             return self.drop_refused(DROP_INST);
@@ -9220,10 +9269,8 @@ impl Gen {
 
     // The temporaries function `fi` drops (`fip::temporary_drops` of its
     // rewritten graph, #2653) as (block, instruction, value index) words
-    // in `self.temps`: sequences of scalars dropped after an instruction
-    // that does not diverge. False when one is any other value that frees
-    // memory, or is dropped at a block's entry. Without the facts the
-    // temporaries are not known; the walk's request then has none.
+    // in `self.temps`. Drop unused block arguments at entry, and other
+    // values after their last non-diverging instruction.
     fn body_temporaries(inout self, fi: u64, in h: Header) -> bool {
         self.temps.clear();
         if !self.enums.has_temporaries() {
@@ -9241,8 +9288,18 @@ impl Gen {
             if !type_needs_drop(inout self.ctx, t) {
                 continue;
             }
+            let row = self.program.block(add(f.b0, bi));
             if ii == AT_ENTRY {
-                return self.temp_refused(TEMP_AT_ENTRY);
+                let mut incoming = false;
+                for j in 0..self.program.op(self.body_params_at(row.ha)) {
+                    if self.body_block_param(in h, row.ha, j) == index {
+                        incoming = true;
+                        break;
+                    }
+                }
+                if !incoming {
+                    return self.temp_refused(TEMP_AT_ENTRY);
+                }
             }
             if !self.body_seq_type(t) {
                 // A struct whose fields own memory is dropped through its
@@ -9254,7 +9311,7 @@ impl Gen {
                 }
             } else {
                 let seq = default_type(inout self.ctx.types, t);
-                if !self.body_register(self.ctx.types.arg(seq, 0)) {
+                if self.body_seq_owns_elements(seq) {
                     // Aggregate elements use the sequence's drop tree.
                     // Unplanned layouts stay with the walk.
                     tree.clear();
@@ -9263,8 +9320,7 @@ impl Gen {
                     }
                 }
             }
-            let row = self.program.block(add(f.b0, bi));
-            if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
+            if ii != AT_ENTRY && self.body_never(self.program.inst(add(row.i0, ii)).ty) {
                 continue;
             }
             self.temps.push(bi);
@@ -9288,8 +9344,52 @@ impl Gen {
             return self.body_fields_tree(t, inout tree, inout size);
         }
         let seq = default_type(inout self.ctx.types, t);
-        let elem = self.ctx.types.arg(seq, 0);
-        self.body_register(elem) || self.body_seq_node(seq, inout tree)
+        !self.body_seq_owns_elements(seq) || self.body_seq_node(seq, inout tree)
+    }
+
+    // The entry and after-instruction lists share a block's record count.
+    fn body_drop_temporaries(
+        inout self,
+        in h: Header,
+        bi: u64,
+        ii: u64,
+        inout tree: ChunkSeq[u64],
+        inout block_words: ChunkSeq[u64],
+    ) -> bool {
+        for k in 0..self.temps.len() / TEMP_WORDS {
+            let at = k *% TEMP_WORDS;
+            if u64_at(in self.temps, at) == bi && u64_at(in self.temps, inc(at)) == ii {
+                // The operands of the record are the drop tree's words
+                // for a sequence whose elements own memory (none for
+                // one of scalars, which frees its buffer alone).
+                let index = u64_at(in self.temps, add(at, 2));
+                tree.clear();
+                let t = n32(u64_at(in h.vty, index));
+                if !self.body_temp_tree(t, inout tree) {
+                    return self.temp_refused(TEMP_ELEMENTS);
+                }
+                block_words.push(INST_DROP_TEMP);
+                block_words.push(index);
+                block_words.push(0);
+                block_words.push(NONE64);
+                block_words.push(tree.len());
+                block_words.extend(in tree.as_slice());
+            }
+        }
+        true
+    }
+
+    fn body_scheduled_temp(in self, bi: u64, ii: u64, index: u64) -> bool {
+        for k in 0..self.temps.len() / TEMP_WORDS {
+            let at = k *% TEMP_WORDS;
+            if u64_at(in self.temps, at) == bi
+                && u64_at(in self.temps, inc(at)) == ii
+                && u64_at(in self.temps, add(at, 2)) == index
+            {
+                return true;
+            }
+        }
+        false
     }
 
     // How many temporaries are dropped in block `bi` (after instruction
@@ -9842,13 +9942,17 @@ impl Gen {
                 } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in CLEAR_LABEL.as_bytes())
                     || pool.label == self.ops.seq_try_set
+                    || pool.label == self.ops.seq_set
+                    || pool.label == self.ops.seq_slice_set
+                    || pool.label == self.ops.seq_hoisted_set
+                    || pool.label == self.ops.seq_hoisted_try_set
                 {
                     let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
                     if value != NONE64 {
                         let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
                         if self.body_seq_type(seq) || self.body_slice_type(seq) {
                             let elem = self.ctx.types.arg(seq, 0);
-                            if type_needs_drop(inout self.ctx, elem) {
+                            if owns_storage(inout self.ctx, elem) {
                                 uses = uses | RUNTIME_DROP_RANGE;
                             }
                         }
@@ -10783,7 +10887,8 @@ impl Gen {
     ) -> bool {
         let fi = self.fi;
         let mut releases = ChunkSeq::new[Release]();
-        if !self.box_schedule(in h, f, inout releases) {
+        let mut box_trees = self.take_words();
+        if !self.box_schedule(in h, f, inout releases, inout box_trees) {
             self.why = why_of(WHY_TRAILER, 0);
             return false;
         }
@@ -10826,15 +10931,32 @@ impl Gen {
                 }
             }
             block_words.push(add(add(row.ic, self.body_temps_in(bi, NONE64)), released) -% dropped);
+            if !self.body_drop_temporaries(in h, bi, AT_ENTRY, inout tree, inout block_words) {
+                return false;
+            }
             let mut replayed: u64 = 0;
             for ii in 0..row.ic {
                 let mut armed: u64 = 0;
                 if !releases.is_empty() {
                     replayed = add(
                         replayed,
-                        append_releases(in releases, bi, Point::Before, ii, inout block_words),
+                        append_releases(
+                            in releases,
+                            in box_trees,
+                            bi,
+                            Point::Before,
+                            ii,
+                            inout block_words,
+                        ),
                     );
-                    armed = append_releases(in releases, bi, Point::Abort, ii, inout block_words);
+                    armed = append_releases(
+                        in releases,
+                        in box_trees,
+                        bi,
+                        Point::Abort,
+                        ii,
+                        inout block_words,
+                    );
                     replayed = add(replayed, armed);
                 }
                 let x = add(row.i0, ii);
@@ -10959,33 +11081,31 @@ impl Gen {
                 if !releases.is_empty() {
                     replayed = add(
                         replayed,
-                        append_releases(in releases, bi, Point::After, ii, inout block_words),
+                        append_releases(
+                            in releases,
+                            in box_trees,
+                            bi,
+                            Point::After,
+                            ii,
+                            inout block_words,
+                        ),
                     );
                 }
-                // The temporaries the walk drops after it.
-                for k in 0..self.temps.len() / TEMP_WORDS {
-                    let at = k *% TEMP_WORDS;
-                    if u64_at(in self.temps, at) == bi && u64_at(in self.temps, inc(at)) == ii {
-                        // The operands of the record are the drop tree's words
-                        // for a sequence whose elements own memory (none for
-                        // one of scalars, which frees its buffer alone).
-                        let index = u64_at(in self.temps, add(at, 2));
-                        tree.clear();
-                        let t = n32(u64_at(in h.vty, index));
-                        let _ = self.body_temp_tree(t, inout tree);
-                        block_words.push(INST_DROP_TEMP);
-                        block_words.push(index);
-                        block_words.push(0);
-                        block_words.push(NONE64);
-                        block_words.push(tree.len());
-                        block_words.extend(in tree.as_slice());
-                    }
+                if !self.body_drop_temporaries(in h, bi, ii, inout tree, inout block_words) {
+                    return false;
                 }
             }
             if !releases.is_empty() {
                 replayed = add(
                     replayed,
-                    append_releases(in releases, bi, Point::Term, 0, inout block_words),
+                    append_releases(
+                        in releases,
+                        in box_trees,
+                        bi,
+                        Point::Term,
+                        0,
+                        inout block_words,
+                    ),
                 );
             }
             if replayed != 0 {
@@ -11001,6 +11121,7 @@ impl Gen {
             }
         }
         self.recycle_words(sink tree);
+        self.recycle_words(sink box_trees);
         self.recycle_words(sink record);
         true
     }

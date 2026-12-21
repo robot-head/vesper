@@ -1,0 +1,172 @@
+use @vesper-std/bytes::views::find;
+use @vesper-test/host::wire::{block, exact, word};
+use self::arithmetic_driver::{fatal, invalid, semantics};
+use self::arithmetic_report::{preflight, runs, same};
+use self::runner::enclosed;
+
+const SUCCESS: Str = "arithmetic_success";
+const TRANSPORT: Str = "arithmetic_transport";
+const LEAN: Str = "arithmetic_lean_version";
+const FAULTS: Str = "arithmetic_fault_peers";
+const RUNS: Str = "arithmetic_ci_runs";
+const PREFLIGHT: Str = "arithmetic_preflight";
+const READY: Str = "arithmetic_ready";
+const SEQUENCE: Str = "arithmetic_sequence";
+const REQUEST: Str = "arithmetic_request";
+const DIRECT: Str = "arithmetic_direct";
+const INVALID: Str = "arithmetic_invalid";
+const FATAL: Str = "arithmetic_fatal";
+const CODEC: Str = "arithmetic_codec";
+
+const CAPTURE: u64 = 65536;
+const FRAME_CAP: u64 = 512;
+const STDERR_CAP: u64 = 1024;
+const PROTOCOL: Str = "Some(Protocol)";
+const OVERSIZE: Str = "oversize";
+const STDERR: Str = "stderr_flood";
+const PANIC: Str = "PANIC";
+const REQUIRED: Str = "version 4.35.0,";
+const HANDSHAKE: Str = r#"[1,"ready",1,"4.35.0","vesper.arith.checked/1",63,8,3,3,4096]"#;
+const INVALID_ANSWERS: u64 = 10;
+const INVALID_NODES: u64 = 6;
+
+fn fault(
+    in t: Slice[u8],
+    inout pos: u64,
+    in mode: Str,
+    in kind: Str,
+    in failure: Str,
+) -> Option[bool] {
+    if !exact(in t, inout pos, in mode)?
+        || !exact(in t, inout pos, in kind)?
+        || !exact(in t, inout pos, in failure)?
+    {
+        return Option::Some(false);
+    }
+    for _flag in ["child reaped", "reader joined", "writer joined", "stderr joined"] {
+        if word(in t, inout pos)? != 1 {
+            return Option::Some(false);
+        }
+    }
+    let frame = word(in t, inout pos)?;
+    let stderr = word(in t, inout pos)?;
+    Option::Some(
+        frame <= FRAME_CAP
+            && stderr <= STDERR_CAP
+            && (mode != OVERSIZE || frame == 0)
+            && (mode != STDERR || stderr == STDERR_CAP)
+    )
+}
+
+fn probes(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    Option::Some(
+        fault(in t, inout pos, in "malformed", in "Malformed", in PROTOCOL)?
+            && fault(in t, inout pos, in OVERSIZE, in "Oversize", in PROTOCOL)?
+            && fault(in t, inout pos, in "truncated_header", in "TruncatedHeader", in PROTOCOL)?
+            && fault(in t, inout pos, in "truncated_payload", in "TruncatedPayload", in PROTOCOL)?
+            && fault(in t, inout pos, in "stall", in "Stall", in "Some(Timeout)")?
+            && fault(in t, inout pos, in STDERR, in "StderrFlood", in PROTOCOL)?
+            && fault(in t, inout pos, in "reordered", in "Reordered", in PROTOCOL)?
+            && fault(in t, inout pos, in "bad_bye", in "BadBye", in "Some(CounterMismatch)")?
+            && fault(in t, inout pos, in "short_writes", in "ShortWrites", in "None")?
+            && fault(in t, inout pos, in "crash", in "Crash", in "Some(Crash)")?
+            && exact(in t, inout pos, in "InvalidConfig")?
+    )
+}
+
+fn codec(in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if !exact(in t, inout pos, in "Outcome { outcome: Value(0), steps: 1 }")? {
+        return Option::Some(false);
+    }
+    for _refusal in 0..INVALID_ANSWERS {
+        if word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    if word(in t, inout pos)? != 0 {
+        return Option::Some(false);
+    }
+    for decimal in [
+        "-170141183460469231731687303715884105728",
+        "-18446744073709551616",
+        "0",
+        "18446744073709551616",
+        "170141183460469231731687303715884105727",
+    ] {
+        if !enclosed(in t, inout pos, in "{\"int\":\"", in decimal, in "\"}")?
+            || !enclosed(in t, inout pos, in "Int(", in decimal, in ")")?
+            || !enclosed(
+                in t,
+                inout pos,
+                in "{\"kind\":\"u64\",\"value\":\"",
+                in decimal,
+                in "\"}",
+            )?
+            || !enclosed(in t, inout pos, in "Input { kind: U64, value: ", in decimal, in " }")?
+        {
+            return Option::Some(false);
+        }
+    }
+    for _node in 0..INVALID_NODES {
+        if word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn arithmetic_case(in name: Str, in t: Slice[u8], inout pos: u64) -> Option[bool] {
+    if name == SUCCESS {
+        let status = word(in t, inout pos)?;
+        let (a, b) = block(in t, inout pos)?;
+        return Option::Some(status == 1 && b -% a <= CAPTURE);
+    }
+    if name == TRANSPORT {
+        if word(in t, inout pos)? != 0 || word(in t, inout pos)? != 0 {
+            return Option::Some(false);
+        }
+        for _pipe in ["stdout", "stderr"] {
+            let (a, b) = block(in t, inout pos)?;
+            if b -% a > CAPTURE || find(in t[a..b], in PANIC.as_bytes()).is_some() {
+                return Option::Some(false);
+            }
+        }
+        return Option::Some(true);
+    }
+    if name == LEAN {
+        let (a, b) = block(in t, inout pos)?;
+        return Option::Some(find(in t[a..b], in REQUIRED.as_bytes()).is_some());
+    }
+    if name == FAULTS {
+        return probes(in t, inout pos);
+    }
+    if name == RUNS {
+        return runs(in t, inout pos);
+    }
+    if name == PREFLIGHT {
+        return preflight(in t, inout pos);
+    }
+    if name == READY {
+        return exact(in t, inout pos, in HANDSHAKE);
+    }
+    if name == SEQUENCE {
+        let expected = word(in t, inout pos)?;
+        return Option::Some(word(in t, inout pos)? == 1 && word(in t, inout pos)? == expected);
+    }
+    if name == REQUEST {
+        return same(in t, inout pos, 0);
+    }
+    if name == DIRECT {
+        return semantics(in t, inout pos);
+    }
+    if name == INVALID {
+        return invalid(in t, inout pos);
+    }
+    if name == FATAL {
+        return fatal(in t, inout pos);
+    }
+    if name == CODEC {
+        return codec(in t, inout pos);
+    }
+    Option::None
+}

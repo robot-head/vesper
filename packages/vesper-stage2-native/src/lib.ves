@@ -2,10 +2,11 @@
 //! and the SH7 CLI share the checked lowering, ownership checks and target
 //! selection. Keeping these in this package lets other users of
 //! @vesper/stage2 omit the machine backend.
-use @vesper/wasm-backend::ir::{CallRow, Pair};
+use @vesper/place-ir-lower::effect_args::runtime_row;
 use @vesper-std/env::{arg, arg_count};
 use @vesper-std/fs::{IoError, write_path};
 use @vesper/stage2::{stage2_lower_entry, write_err_header, write_stage};
+use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/stage2::linear::{LinearCode, check_owned_records, write_linear_fault};
 use self::abi::owned_record_names;
 use self::layout_types::materialize_layout_types;
@@ -70,7 +71,7 @@ fn compile_entry(
     in output: Str,
     in entry_name: Str,
     target_format: u8,
-) -> (u64, u64) eff [Ffi[StdFs]] {
+) -> (u64, u64) eff [Alloc, Ffi[StdFs]] {
     let mut bytes = ChunkSeq::new[u8]();
     let (code, value) = entry_object(
         in root_dir,
@@ -104,7 +105,7 @@ pub fn entry_object(
     in entry_name: Str,
     target_format: u8,
     inout bytes: ChunkSeq[u8],
-) -> (u64, u64) eff [Ffi[StdFs]] {
+) -> (u64, u64) eff [Alloc, Ffi[StdFs]] {
     bytes.clear();
     // Use the caller's buffer for diagnostics until object emission.
     let mut entry: u32 = 0;
@@ -138,6 +139,17 @@ pub fn entry_object(
         bytes.clear();
         return (TYPECHECK_FAILED, length);
     }
+    // ABI selection reads declaration rows directly. Project the checked
+    // allocation permission out only after typing and ownership finish.
+    // Keep operation-bearing, labelled and applied effects in dispatch.
+    for i in 0..low.ast.fns.len() {
+        let mut f = low.ast.function(i);
+        let runtime = runtime_row(in low.ast, in low.ctx.names, inout low.ctx.types, f.effects);
+        if runtime != f.effects {
+            f.effects = runtime;
+            let _ = low.ast.fns.try_set(i, f);
+        }
+    }
     materialize_layout_types(inout low);
     write_stage(false, in output, in "native_backend", inout bytes);
     bytes = compile_object(inout low, entry, in entry_name.as_bytes(), target_format);
@@ -153,7 +165,7 @@ pub fn entry_object(
 }
 
 /// The entry defaults to `main` and the target defaults to x86-64 Linux.
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdFs]] {
     if arg_count() < MIN_ARGUMENTS {
         return MISSING_ARGUMENTS;
     }

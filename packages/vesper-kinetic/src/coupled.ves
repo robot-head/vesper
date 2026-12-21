@@ -32,7 +32,7 @@ use self::rigid_world::{
 };
 use self::sha256::sha256_new;
 use self::soft_world::SoftWorld;
-use self::util::{f32_finite, is_zero32};
+use self::util::{f32_finite, is_zero32, same_value32};
 
 // The particle probe, the largest body shape, the separation query's result
 // and the pass's result (status, body, contacts).
@@ -79,7 +79,7 @@ fn f(bits: u32) -> f32 {
     from_bits_f32(bits)
 }
 
-fn zeros_f64(n: u64) -> ChunkSeq[f64] {
+fn zeros_f64(n: u64) -> ChunkSeq[f64] eff [Alloc] {
     let mut s: ChunkSeq[f64] = ChunkSeq::with_capacity[f64](n);
     s.resize(n, 0.0);
     s
@@ -98,7 +98,7 @@ fn narrow_code(status: u64) -> u8 {
 
 // Couples two worlds with the same time step (`CoupledWorld::new`).
 pub fn new(radius: u32, friction: u32, in rigid: RigidWorld, in soft: SoftWorld) -> CoupledWorld
-    eff [Fail[CoupledFailure]] {
+    eff [Fail[CoupledFailure], Alloc] {
     let r = f(radius);
     let mu = f(friction);
     let r_ok = f32_finite(r) && r > 0.0;
@@ -108,12 +108,12 @@ pub fn new(radius: u32, friction: u32, in rigid: RigidWorld, in soft: SoftWorld)
     if !(f32_finite(mu) && mu >= 0.0) {
         raise_coupled(CoupledFailure::InvalidConfig(COUPLE_CONFIG_FRICTION));
     }
-    if f(rigid.dt_bits()) != f(soft.dt_bits()) {
+    if !same_value32(f(rigid.dt_bits()), f(soft.dt_bits())) {
         raise_coupled(CoupledFailure::InvalidConfig(COUPLE_CONFIG_DT));
     }
     CoupledWorld {
-        radius: radius,
-        friction: friction,
+        radius,
+        friction,
         contacts: 0,
         bodies: ChunkSeq::with_capacity[f32](0),
         shape_meta: ChunkSeq::with_capacity[u64](0),
@@ -130,7 +130,7 @@ pub fn new(radius: u32, friction: u32, in rigid: RigidWorld, in soft: SoftWorld)
     }
 }
 
-fn zeros_u64(n: u64) -> ChunkSeq[u64] {
+fn zeros_u64(n: u64) -> ChunkSeq[u64] eff [Alloc] {
     let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     s.resize(n, 0);
     s
@@ -148,32 +148,28 @@ impl CoupledWorld {
     pub fn hash_into(
         in self,
         in rigid: RigidWorld,
-        inout soft: SoftWorld,
+        in soft: SoftWorld,
         inout dst: Slice[u8],
-    ) -> bool {
+    ) -> bool eff [Alloc] {
         if dst.len() != HASH_BYTES {
             return false;
         }
         let mut both: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASHES_BYTES);
         both.resize(HASHES_BYTES, 0);
-        let mut digest: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](HASH_BYTES);
-        digest.resize(HASH_BYTES, 0);
         let mut sha = sha256_new();
         let _ = rigid.hash_into(inout both.as_slice_mut());
         sha.update(in both.as_slice()[0..HASH_BYTES]);
         let _ = soft.hash_into(inout both.as_slice_mut());
         sha.update(in both.as_slice()[0..HASH_BYTES]);
-        let mut count: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](CONTACT_COUNT_BYTES);
-        count.resize(CONTACT_COUNT_BYTES, 0);
-        let _ = count.try_write_u64_le(0, self.contacts);
-        sha.update(in count.as_slice());
+        let _ = both.try_write_u64_le(0, self.contacts);
+        sha.update(in both.as_slice()[0..CONTACT_COUNT_BYTES]);
         sha.finalize_into(inout dst)
     }
 
     // Steps the rigid world, then the soft world against the bodies, then
     // applies the reaction impulses to the bodies (`CoupledWorld::step`).
     pub fn step(inout self, inout rigid: RigidWorld, inout soft: SoftWorld)
-        eff [Fail[CoupledFailure]] {
+        eff [Fail[CoupledFailure], Alloc] {
         let rigid_step: Result[u64, RigidFailure] = handle Fail[RigidFailure] in {
             rigid.step();
             0

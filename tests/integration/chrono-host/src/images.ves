@@ -1,0 +1,172 @@
+use @vesper-test/host::outcomes::{pairs, variant};
+use @vesper-test/host::trace::{Reader, flag, number, same, text};
+use self::checkpoint::{all_set, equal, reads, round_trips};
+const LEGACY: Str = "version_one_images_still_decode_without_a_byte_image";
+const DIRECT: Str = "byte_image_restore_needs_no_re_execution";
+const OTHER: Str = "a_different_argument_or_code_is_detected";
+const REJECT: Str = "image_rejections_preserve_first_error_and_release_the_fixed_stack";
+const TIMING: Str = "abba_image_restore";
+const SNAPSHOT: Str = "image_checkpoints_survive_a_snapshot_epoch_round_trip";
+const LIMIT: Str = "Err(TooLarge { what: \"image\",";
+const ARG: Str = "Image(ArgumentMismatch { captured: 17, template: 18 })";
+const ENTRY: Str = "Image(EntryMismatch {";
+const EVIDENCE: Str = "Image(EvidenceMismatch)";
+const ADDRESS: Str = "Image(AddressMismatch {";
+const SEAL: Str = "Image(BadSeal)";
+const GENERATION: Str = "ImageMismatch(\"generation\")";
+const NONE: Str = "None";
+const NO_IMAGE: Str = "NoImage";
+const TRUNCATED: Str = "Image(Truncated)";
+const MAGIC: Str = "Image(BadMagic)";
+const IDENTITY: Str = "ImageMismatch(\"fiber id\")";
+const FRAME: Str = "ImageMismatch(\"data frame\")";
+const SIZE: Str = "Image(DataSize { captured: 48, template: 56 })";
+const STACK: Str = "Image(StackSize {";
+const FLOATING: Str = "Image(NotFixedAddress)";
+const PARK: Str = "ImageMismatch(\"park\")";
+
+const LEGACY_PAIRS: u64 = 5;
+const LIVE_AND_RESTORES: u64 = 4;
+const CODE_ERRORS: u64 = 7;
+const FRAME_BYTES: u64 = 48;
+const PARK_FIELDS: u64 = 5;
+const DECODING_ERRORS: u64 = 6;
+const TEMPLATE_ERRORS: u64 = 5;
+const EPOCHS: u64 = 30;
+const WARMUP: u64 = 2;
+const WINDOWS: u64 = 4;
+
+fn direct(inout r: Reader, in data: Slice[u8]) -> bool {
+    let port = number(inout r, in data);
+    let tracking = number(inout r, in data);
+    if port > 1
+        || tracking > 1
+        || !all_set(inout r, in data, 2)
+        || !equal(inout r, in data)
+        || number(inout r, in data) != 1
+        || number(inout r, in data) != 0
+        || !pairs(inout r, in data, 2)
+        || !equal(inout r, in data)
+        || !all_set(inout r, in data, tracking *% 2)
+        || !equal(inout r, in data)
+    {
+        return false;
+    }
+    if port == 1 && (!all_set(inout r, in data, 1 +% tracking) || !equal(inout r, in data)) {
+        return false;
+    }
+    // Direct image restore preserves the clock. Re-execution runs it again.
+    number(inout r, in data) == 1
+        && number(inout r, in data) == 2
+        && !equal(inout r, in data)
+        && round_trips(inout r, in data, 2)
+        && reads(inout r, in data, LIVE_AND_RESTORES +% port)
+}
+
+fn other(inout r: Reader, in data: Slice[u8]) -> bool {
+    let port = number(inout r, in data);
+    port <= 1
+        && text(inout r, in data, in ARG)
+        && variant(inout r, in data, in ENTRY)
+        && variant(inout r, in data, in ENTRY)
+        && text(inout r, in data, in EVIDENCE)
+        && variant(inout r, in data, in ADDRESS)
+        && text(inout r, in data, in SEAL)
+        && text(inout r, in data, in GENERATION)
+        && equal(inout r, in data)
+        && text(inout r, in data, in NONE)
+        && text(inout r, in data, in NO_IMAGE)
+        && round_trips(inout r, in data, 2)
+        && reads(inout r, in data, 2)
+        && pairs(inout r, in data, port *% CODE_ERRORS)
+}
+
+fn reject(inout r: Reader, in data: Slice[u8]) -> bool {
+    let port = number(inout r, in data);
+    if port > 1 || same(inout r, in data) {
+        return false;
+    }
+    let malformed = text(inout r, in data, in NO_IMAGE)
+        && text(inout r, in data, in TRUNCATED)
+        && text(inout r, in data, in MAGIC)
+        && text(inout r, in data, in IDENTITY)
+        && text(inout r, in data, in GENERATION)
+        && text(inout r, in data, in FRAME);
+    if !malformed {
+        return false;
+    }
+    let changes = FRAME_BYTES *% 2;
+    for _ in 0..changes {
+        if !text(inout r, in data, in FRAME) {
+            return false;
+        }
+    }
+    let wrong_template = text(inout r, in data, in FRAME)
+        && text(inout r, in data, in ARG)
+        && text(inout r, in data, in SIZE)
+        && variant(inout r, in data, in STACK)
+        && text(inout r, in data, in FLOATING);
+    if !wrong_template {
+        return false;
+    }
+    for _ in 0..PARK_FIELDS {
+        if !text(inout r, in data, in PARK) {
+            return false;
+        }
+    }
+    if port == 1
+        && (number(inout r, in data) != 0
+            || !pairs(inout r, in data, 2)
+            || !equal(inout r, in data))
+    {
+        return false;
+    }
+    let refusals = DECODING_ERRORS +% changes +% TEMPLATE_ERRORS +% PARK_FIELDS;
+    equal(inout r, in data)
+        && number(inout r, in data) == 1
+        && round_trips(inout r, in data, 1)
+        && reads(inout r, in data, 2 +% port)
+        && pairs(inout r, in data, port *% refusals)
+}
+
+fn timing(inout r: Reader, in data: Slice[u8]) -> bool {
+    if number(inout r, in data) != 1 {
+        return false;
+    }
+    for _ in 0..((EPOCHS +% WARMUP) *% WINDOWS) {
+        if number(inout r, in data) != 0
+            || !flag(inout r, in data, true)
+            || !reads(inout r, in data, 1)
+            || !equal(inout r, in data)
+        {
+            return false;
+        }
+    }
+    round_trips(inout r, in data, 1) && reads(inout r, in data, 1)
+}
+
+pub fn images(in name: Str, inout r: Reader, in data: Slice[u8]) -> bool {
+    if name == LEGACY {
+        return pairs(inout r, in data, 3)
+            && variant(inout r, in data, in LIMIT)
+            && pairs(inout r, in data, LEGACY_PAIRS);
+    }
+    if name == DIRECT {
+        return direct(inout r, in data);
+    }
+    if name == OTHER {
+        return other(inout r, in data);
+    }
+    if name == REJECT {
+        return reject(inout r, in data);
+    }
+    if name == TIMING {
+        return timing(inout r, in data);
+    }
+    name == SNAPSHOT
+        && same(inout r, in data)
+        && equal(inout r, in data)
+        && number(inout r, in data) == 1
+        && round_trips(inout r, in data, 1)
+        && reads(inout r, in data, 2)
+}

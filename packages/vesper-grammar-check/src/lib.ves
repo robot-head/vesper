@@ -9,8 +9,10 @@ const UNPRODUCTIVE: u64 = 3;
 const CONFLICT: u64 = 4;
 const WORD_BITS: u64 = 64;
 const EMPTY: u64 = 0;
-const EOF: u64 = 1;
+pub const EOF: u64 = 1;
+const ROOT: u64 = 0;
 const TERMINAL: u64 = 0x8000000000000000;
+const NO_RULE: u64 = 18446744073709551615;
 
 struct Names {
     starts: ChunkSeq[u64],
@@ -132,6 +134,10 @@ struct Sets {
     width: u64,
     stride: u64,
     alphabet: u64,
+    follow: u64,
+    predict: u64,
+    alternatives: u64,
+    scratch: u64,
 }
 
 fn bit(i: u64) -> u64 {
@@ -230,26 +236,22 @@ fn prepend(inout s: Sets, dest: u64, symbol: u64, suffix: u64) {
 copy enum Phase {
     First,
     Follow,
-    Predict
+    Predict,
 }
 
 // Visit each rule right-to-left, carrying the FIRST of the suffix in
 // alternating scratch sets. For FOLLOW the starting suffix is FOLLOW(lhs).
 fn pass(in g: Grammar, inout s: Sets, phase: Phase) -> bool {
-    let table = (g.nt.starts.len() -% 1) *% s.stride;
-    let follow = table;
-    let predict = follow +% table;
-    let scratch = predict +% table;
     let mut changed = false;
     for i in 0..g.lhs.len() {
         let lhs = get(in g.lhs.as_slice(), i) *% s.stride;
-        let mut cur = scratch;
-        let mut next = scratch +% s.stride;
+        let mut cur = s.scratch;
+        let mut next = s.scratch +% s.stride;
         clear(inout s, cur);
         if phase == Phase::First {
             put(inout s, cur, bit(EMPTY));
         } else {
-            let copied = merge(inout s, cur, follow +% lhs, false);
+            let copied = merge(inout s, cur, s.follow +% lhs, false);
         }
         let begin = get(in g.starts.as_slice(), i);
         let mut end = get(in g.starts.as_slice(), i +% 1);
@@ -257,7 +259,7 @@ fn pass(in g: Grammar, inout s: Sets, phase: Phase) -> bool {
             end = end -% 1;
             let symbol = get(in g.symbols.as_slice(), end);
             if phase == Phase::Follow && (symbol & TERMINAL) == 0 {
-                let dest = follow +% symbol *% s.stride;
+                let dest = s.follow +% symbol *% s.stride;
                 if merge(inout s, dest, cur, false) {
                     changed = true;
                 }
@@ -270,38 +272,50 @@ fn pass(in g: Grammar, inout s: Sets, phase: Phase) -> bool {
         if phase == Phase::First && merge(inout s, lhs, cur, false) {
             changed = true;
         }
-        if phase == Phase::Predict && !merge(inout s, predict +% lhs, cur, true) {
-            return false;
+        if phase == Phase::Predict {
+            if !any(in s, cur) || !merge(inout s, s.predict +% lhs, cur, true) {
+                return false;
+            }
+            // Preserve each alternative's exact prediction set for
+            // dispatch. The union above is only the disjointness check.
+            let row = s.alternatives +% i *% s.stride;
+            let copied = merge(inout s, row, cur, false);
         }
     }
     phase == Phase::Predict || changed
 }
 
-pub fn verify_ll2(in g: Grammar) -> u64 {
-    if g.invalid {
-        return BAD_RULE;
-    }
+fn sets(in g: Grammar) -> Sets {
     let n = g.nt.starts.len() -% 1;
     let alphabet = g.terms.starts.len();
     let width = (alphabet +% (WORD_BITS -% 1)) / WORD_BITS;
     let stride = width *% alphabet;
-    let matrices: u64 = 3;
-    let scratch: u64 = 2;
+    let follow = n *% stride;
+    let predict = follow +% n *% stride;
+    let alternatives = predict +% n *% stride;
+    let scratch = alternatives +% g.lhs.len() *% stride;
+    let scratch_rows: u64 = 2;
     let mut bits = ChunkSeq::new[u64]();
-    bits.resize((matrices *% n +% scratch) *% stride, 0);
-    let mut s = Sets { bits, width, stride, alphabet };
+    bits.resize(scratch +% scratch_rows *% stride, 0);
+    Sets { bits, width, stride, alphabet, follow, predict, alternatives, scratch }
+}
+
+fn analyze(in g: Grammar, inout s: Sets) -> u64 {
+    if g.invalid {
+        return BAD_RULE;
+    }
+    let n = g.nt.starts.len() -% 1;
     while pass(in g, inout s, Phase::First) {}
     for id in 0..n {
-        if !any(in s, id *% stride) {
+        if !any(in s, id *% s.stride) {
             return UNPRODUCTIVE;
         }
     }
-    let follow = n *% stride;
-    put(inout s, follow, bit(EOF));
-    put(inout s, follow +% EOF *% width, bit(EMPTY));
+    put(inout s, s.follow, bit(EOF));
+    put(inout s, s.follow +% EOF *% s.width, bit(EMPTY));
     while pass(in g, inout s, Phase::Follow) {}
     for id in 0..n {
-        if !any(in s, follow +% id *% stride) {
+        if !any(in s, s.follow +% id *% s.stride) {
             return UNREACHABLE;
         }
     }
@@ -310,6 +324,430 @@ pub fn verify_ll2(in g: Grammar) -> u64 {
     } else {
         CONFLICT
     }
+}
+
+pub fn verify_ll2(in g: Grammar) -> u64 {
+    let mut s = sets(in g);
+    analyze(in g, inout s)
+}
+
+pub struct Predictions {
+    grammar: Grammar,
+    sets: Sets,
+    heads: ChunkSeq[u64],
+    next: ChunkSeq[u64],
+}
+
+pub copy struct Decision {
+    production: u64,
+    alternative: u64,
+}
+
+pub copy enum TraceError {
+    TraceRejected,
+    TraceExhausted,
+}
+
+// A caller can replay an input under different fuel limits without
+// allocating another stack or trace. Only a successful run is complete.
+pub struct Trace {
+    input: ChunkSeq[u64],
+    pending: ChunkSeq[u64],
+    choices: ChunkSeq[u64],
+}
+
+pub fn trace_new() -> Trace {
+    Trace {
+        input: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[u64](),
+        choices: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn checked_predictions(sink g: Grammar) -> Option[Predictions] {
+    let mut s = sets(in g);
+    if analyze(in g, inout s) != 0 {
+        return Option::None;
+    }
+    // The linked lists are in declaration order, even for nonadjacent
+    // productions of a single nonterminal.
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(g.nt.starts.len() -% 1, NO_RULE);
+    let mut next = ChunkSeq::new[u64]();
+    next.resize(g.lhs.len(), NO_RULE);
+    let mut i = g.lhs.len();
+    while i != 0 {
+        i = i -% 1;
+        let lhs = get(in g.lhs.as_slice(), i);
+        let _ = next.try_set(i, get(in heads.as_slice(), lhs));
+        let _ = heads.try_set(lhs, i);
+    }
+    Option::Some(Predictions { grammar: g, sets: s, heads, next })
+}
+
+fn contains_word(in s: Sets, row: u64, first: u64, second: u64) -> bool {
+    if first >= s.alphabet || second >= s.alphabet || (first == EMPTY && second != EMPTY) {
+        return false;
+    }
+    let offset = row +% first *% s.width +% second / WORD_BITS;
+    (get(in s.bits.as_slice(), offset) & bit(second)) != 0
+}
+
+fn lookup(in pool: Names, in name: Str, base: u64) -> Option[u64] {
+    let bytes = name.as_bytes();
+    for i in 0..(pool.starts.len() -% 1) {
+        let offset = get(in pool.starts.as_slice(), i);
+        if get(in pool.starts.as_slice(), i +% 1) -% offset != bytes.len() {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..bytes.len() {
+            if pool.bytes.try_get(offset +% j) != bytes.try_get(j) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Option::Some(base +% i);
+        }
+    }
+    Option::None
+}
+
+impl Predictions {
+    pub fn terminal(in self, in name: Str) -> Option[u64] {
+        lookup(in self.grammar.terms, in name, EOF)
+    }
+
+    pub fn nonterminal(in self, in name: Str) -> Option[u64] {
+        lookup(in self.grammar.nt, in name, ROOT)
+    }
+
+    // A one-token lookahead is represented by a zero second symbol.
+    pub fn select(in self, lhs: u64, first: u64, second: u64) -> Option[Decision] {
+        if lhs >= self.heads.len() {
+            return Option::None;
+        }
+        let mut production = get(in self.heads.as_slice(), lhs);
+        let mut alternative: u64 = 0;
+        while production != NO_RULE {
+            let row = self.sets.alternatives +% production *% self.sets.stride;
+            if contains_word(in self.sets, row, first, second) {
+                return Option::Some(Decision { production, alternative });
+            }
+            production = get(in self.next.as_slice(), production);
+            alternative = alternative +% 1;
+        }
+        Option::None
+    }
+
+    // One fuel unit per expansion or consumed terminal. EOF extends
+    // lookahead only, so an explicit EOF in the input cannot be consumed.
+    pub fn parse_trace(
+        in self,
+        trace.{inout choices, inout pending, input}: Trace,
+        fuel: u64,
+    ) -> Result[Unit, TraceError] {
+        trace.choices.clear();
+        trace.pending.clear();
+        trace.pending.push(ROOT);
+        let mut pos: u64 = 0;
+        let mut remaining = fuel;
+        while let Option::Some(symbol) = trace.pending.pop() {
+            if remaining == 0 {
+                return Result::Err(TraceError::TraceExhausted);
+            }
+            remaining = remaining -% 1;
+            let first = trace.input.try_get(pos).unwrap_or(EOF);
+            if (symbol & TERMINAL) != 0 {
+                if first != (symbol ^ TERMINAL) {
+                    return Result::Err(TraceError::TraceRejected);
+                }
+                pos = pos +% 1;
+                continue;
+            }
+            let second = if pos == trace.input.len() {
+                EMPTY
+            } else {
+                trace.input.try_get(pos +% 1).unwrap_or(EOF)
+            };
+            let decision = match self.select(symbol, first, second) {
+                Option::Some(d) => d,
+                Option::None => return Result::Err(TraceError::TraceRejected),
+            };
+            trace.choices.push(decision.alternative);
+            let start = get(in self.grammar.starts.as_slice(), decision.production);
+            let mut end = get(in self.grammar.starts.as_slice(), decision.production +% 1);
+            while end > start {
+                end = end -% 1;
+                trace.pending.push(get(in self.grammar.symbols.as_slice(), end));
+            }
+        }
+        if pos == trace.input.len() {
+            Result::Ok(())
+        } else {
+            Result::Err(TraceError::TraceRejected)
+        }
+    }
+}
+
+// GrammarCertificate.Wire uses lexical byte order for symbol tables and
+// prefix order for lookaheads. Interning order remains declaration order.
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const COMMA: u8 = 44;
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+const TRACE_BUDGET: u64 = 24;
+const TERMINAL_TAG: u8 = 116;
+const NONTERMINAL_TAG: u8 = 110;
+
+fn emit_decimal(inout bytes: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        emit_decimal(inout bytes, value / DECIMAL);
+    }
+    bytes.push(DIGIT_ZERO +% wrapping_u8(value % DECIMAL));
+}
+
+fn emit_name(inout bytes: ChunkSeq[u8], in pool: Names, id: u64) {
+    let start = get(in pool.starts.as_slice(), id);
+    let end = get(in pool.starts.as_slice(), id +% 1);
+    for i in start..end {
+        bytes.push(byte(in pool.bytes.as_slice(), i));
+    }
+}
+
+fn name_before(in pool: Names, a: u64, b: u64) -> bool {
+    let mut i = get(in pool.starts.as_slice(), a);
+    let mut j = get(in pool.starts.as_slice(), b);
+    let end = get(in pool.starts.as_slice(), b +% 1);
+    while i < get(in pool.starts.as_slice(), a +% 1) {
+        if j == end {
+            return false;
+        }
+        let x = byte(in pool.bytes.as_slice(), i);
+        let y = byte(in pool.bytes.as_slice(), j);
+        if x != y {
+            return x < y;
+        }
+        i = i +% 1;
+        j = j +% 1;
+    }
+    j != end
+}
+
+fn name_order(in pool: Names) -> ChunkSeq[u64] {
+    let mut ids = ChunkSeq::new[u64]();
+    for i in 0..(pool.starts.len() -% 1) {
+        ids.push(i);
+        let mut index = i;
+        while index > 0 {
+            let previous = get(in ids.as_slice(), index -% 1);
+            if !name_before(in pool, i, previous) {
+                break;
+            }
+            let _ = ids.try_set(index, previous);
+            index = index -% 1;
+        }
+        let _ = ids.try_set(index, i);
+    }
+    ids
+}
+
+fn emit_rules(inout bytes: ChunkSeq[u8], in g: Grammar) {
+    bytes.extend(in "grammar\t2\t".as_bytes());
+    emit_name(inout bytes, in g.nt, ROOT);
+    bytes.extend(in "\t$\n".as_bytes());
+    for i in 0..g.lhs.len() {
+        bytes.extend(in "rule\t".as_bytes());
+        emit_name(inout bytes, in g.nt, get(in g.lhs.as_slice(), i));
+        let end = get(in g.starts.as_slice(), i +% 1);
+        for j in get(in g.starts.as_slice(), i)..end {
+            let symbol = get(in g.symbols.as_slice(), j);
+            bytes.push(TAB);
+            if (symbol & TERMINAL) != 0 {
+                bytes.push(TERMINAL_TAG);
+                emit_name(inout bytes, in g.terms, (symbol ^ TERMINAL) -% 1);
+            } else {
+                bytes.push(NONTERMINAL_TAG);
+                emit_name(inout bytes, in g.nt, symbol);
+            }
+        }
+        bytes.push(NEWLINE);
+    }
+}
+
+fn emit_fact(
+    inout bytes: ChunkSeq[u8],
+    in table: Predictions,
+    phase: Phase,
+    lhs: u64,
+    first: u64,
+    second: u64,
+) -> bool {
+    let tag = match phase {
+        Phase::First => "first\t",
+        Phase::Follow => "follow\t",
+        Phase::Predict => "pick\t",
+    };
+    bytes.extend(in tag.as_bytes());
+    emit_name(inout bytes, in table.grammar.nt, lhs);
+    if phase == Phase::Predict {
+        match table.select(lhs, first, second) {
+            Option::Some(d) => {
+                bytes.push(TAB);
+                emit_decimal(inout bytes, d.alternative);
+            },
+            Option::None => return false,
+        }
+    }
+    if first != EMPTY {
+        bytes.push(TAB);
+        emit_name(inout bytes, in table.grammar.terms, first -% 1);
+    }
+    if second != EMPTY {
+        bytes.push(TAB);
+        emit_name(inout bytes, in table.grammar.terms, second -% 1);
+    }
+    bytes.push(NEWLINE);
+    true
+}
+
+fn emit_facts(
+    inout bytes: ChunkSeq[u8],
+    in table: Predictions,
+    in names: Slice[u64],
+    in terms: Slice[u64],
+    phase: Phase,
+) -> bool {
+    let base = match phase {
+        Phase::First => 0,
+        Phase::Follow => table.sets.follow,
+        Phase::Predict => table.sets.predict,
+    };
+    for i in 0..names.len() {
+        let lhs = get(in names, i);
+        let row = base +% lhs *% table.sets.stride;
+        if contains_word(in table.sets, row, EMPTY, EMPTY)
+            && !emit_fact(inout bytes, in table, phase, lhs, EMPTY, EMPTY)
+        {
+            return false;
+        }
+        for j in 0..terms.len() {
+            let first = get(in terms, j) +% 1;
+            let block = get(in table.sets.bits.as_slice(), row +% first / WORD_BITS);
+            if (block & bit(first)) == 0 {
+                continue;
+            }
+            for k in 0..table.sets.alphabet {
+                let second = if k == 0 {
+                    EMPTY
+                } else {
+                    get(in terms, k -% 1) +% 1
+                };
+                if contains_word(in table.sets, row, first, second)
+                    && !emit_fact(inout bytes, in table, phase, lhs, first, second)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn emit_traces(inout bytes: ChunkSeq[u8], in table: Predictions, inout trace: Trace) {
+    for fuel in 0..(TRACE_BUDGET +% 1) {
+        bytes.extend(in "trace\t".as_bytes());
+        emit_decimal(inout bytes, fuel);
+        bytes.push(TAB);
+        match table.parse_trace(inout trace, fuel) {
+            Result::Err(TraceError::TraceRejected) => bytes.extend(in "rejected".as_bytes()),
+            Result::Err(TraceError::TraceExhausted) => bytes.extend(in "exhausted".as_bytes()),
+            Result::Ok(_) => {
+                for i in 0..trace.choices.len() {
+                    if i != 0 {
+                        bytes.push(COMMA);
+                    }
+                    emit_decimal(inout bytes, get(in trace.choices.as_slice(), i));
+                }
+            },
+        }
+        for i in 0..trace.input.len() {
+            bytes.push(TAB);
+            emit_name(inout bytes, in table.grammar.terms, get(in trace.input.as_slice(), i) -% 1);
+        }
+        bytes.push(NEWLINE);
+    }
+}
+
+// Exercise every fuel boundary of a nested module, all of its prefixes,
+// explicit EOF, trailing input and an unexpected closing delimiter.
+fn trace_cases(inout bytes: ChunkSeq[u8], in table: Predictions) -> bool {
+    let test_kw = table.terminal(in "test").unwrap_or(EMPTY);
+    let open = table.terminal(in "{").unwrap_or(EMPTY);
+    let close = table.terminal(in "}").unwrap_or(EMPTY);
+    let paren = table.terminal(in ")").unwrap_or(EMPTY);
+    if test_kw == EMPTY || open == EMPTY || close == EMPTY || paren == EMPTY {
+        return false;
+    }
+    let depth: u64 = 2;
+    let mut trace = trace_new();
+    emit_traces(inout bytes, in table, inout trace);
+    for _i in 0..depth {
+        trace.input.push(test_kw);
+        emit_traces(inout bytes, in table, inout trace);
+        trace.input.push(open);
+        emit_traces(inout bytes, in table, inout trace);
+    }
+    for _i in 0..depth {
+        trace.input.push(close);
+        emit_traces(inout bytes, in table, inout trace);
+    }
+    trace.input.clear();
+    trace.input.push(EOF);
+    emit_traces(inout bytes, in table, inout trace);
+    trace.input.clear();
+    trace.input.push(test_kw);
+    trace.input.push(open);
+    let closing_position = trace.input.len();
+    trace.input.push(close);
+    trace.input.push(close);
+    emit_traces(inout bytes, in table, inout trace);
+    let _ = trace.input.try_set(closing_position, paren);
+    emit_traces(inout bytes, in table, inout trace);
+    true
+}
+
+pub fn certificate() -> Option[ChunkSeq[u8]] {
+    let table = match checked_predictions(normative()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let names = name_order(in table.grammar.nt);
+    let terms = name_order(in table.grammar.terms);
+    let mut bytes = ChunkSeq::new[u8]();
+    emit_rules(inout bytes, in table.grammar);
+    if !emit_facts(inout bytes, in table, in names.as_slice(), in terms.as_slice(), Phase::First)
+        || !emit_facts(
+            inout bytes,
+            in table,
+            in names.as_slice(),
+            in terms.as_slice(),
+            Phase::Follow,
+        )
+        || !emit_facts(
+            inout bytes,
+            in table,
+            in names.as_slice(),
+            in terms.as_slice(),
+            Phase::Predict,
+        )
+        || !trace_cases(inout bytes, in table)
+    {
+        return Option::None;
+    }
+    Option::Some(bytes)
 }
 
 pub fn main() -> u64 {

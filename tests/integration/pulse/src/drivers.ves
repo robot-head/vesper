@@ -1,0 +1,210 @@
+use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
+use @vesper-test/host::wire::{block, exact, word};
+
+const FILES: Str = "files";
+const STREAM: Str = "stream";
+const EOF: Str = "eof";
+const NURSERY: Str = "nursery";
+const DRAIN: Str = "drain";
+const FAULTS: Str = "faults";
+const SELECTION: Str = "selection";
+const EPOLL: Str = "epoll";
+const IOCP: Str = "iocp";
+const URING: Str = "io_uring";
+const AUTO: Str = "auto";
+const COMPLETED: Str = "ok";
+const CANCELLED: Str = "cancelled";
+const UNSTARTED: Str = "never started";
+const UNAVAILABLE: Str = "unavailable";
+const ACCEPTED: Str = "accepted";
+const FULL: Str = "WouldBlock";
+const INVALID_ENTRIES: Str = "InvalidEntries";
+const UNKNOWN: Str = "UnknownDriver";
+const FILE_COUNT: u64 = 3;
+const PIPE_ENDS: u64 = 2;
+const SUBMITTED: u64 = 4;
+const READ_SIZE: u64 = 16;
+const MARKER_LEN: u64 = 9;
+const READERS: u64 = 3;
+const WRITE_ID: u64 = 99;
+const WRITE_BYTES: u64 = 4;
+const REJECTED_ID: u64 = 2;
+
+fn output(in data: Slice[u8], inout at: u64, in expected: Str) -> Option[bool] eff [Alloc] {
+    let (start, end) = block(in data, inout at)?;
+    Option::Some(
+        end -% start == expected.as_bytes().len()
+            && match_output(in data[start..end], in expected.as_bytes(), in "", false)
+                == GoldenVerdict::Matches
+    )
+}
+
+// The first four reads each return cancellation and the original buffer.
+// The queued read is never handed to the OS.
+fn nursery(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    if word(in data, inout at)? != SUBMITTED || word(in data, inout at)? != SUBMITTED +% 1 {
+        return Option::None;
+    }
+    for _ in 0..SUBMITTED {
+        let (start, end) = block(in data, inout at)?;
+        let mut size = start +% 1;
+        if end -% start != MARKER_LEN
+            || data.try_get(start)? != 1
+            || word(in data, inout size)? != READ_SIZE
+        {
+            return Option::None;
+        }
+    }
+    exact(in data, inout at, in UNSTARTED)
+}
+
+// Reads must cancel. A write can have finished or be cancelled before
+// submission. Every continuation can be delivered exactly once.
+fn drain(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let count = READERS +% 1;
+    if word(in data, inout at)? != count {
+        return Option::None;
+    }
+    let mut mask: u64 = 0;
+    for _ in 0..count {
+        let id = word(in data, inout at)?;
+        let write = id == WRITE_ID;
+        if !write && id >= READERS {
+            return Option::None;
+        }
+        let index = if write { READERS } else { id };
+        let bit = wrapping_shl_u64(1, wrapping_u32(index));
+        if (mask & bit) != 0 {
+            return Option::None;
+        }
+        mask = mask | bit;
+        let (a, b) = block(in data, inout at)?;
+        if !data[a..b].eq(in CANCELLED.as_bytes())
+            && (!write
+                || !data[a..b].eq(in COMPLETED.as_bytes())
+                || word(in data, inout at)? != WRITE_BYTES)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+fn driver(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if name == FILES {
+        return Option::Some(
+            word(in data, inout at)? == FILE_COUNT
+                && output(in data, inout at, in "aaaaa")?
+                && output(in data, inout at, in "bbbbbb")?
+                && output(in data, inout at, in "ccccccc")?
+        );
+    }
+    if name == STREAM {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 0
+                && word(in data, inout at)? == PIPE_ENDS
+                && output(in data, inout at, in "pulse")?
+                && output(in data, inout at, in "wrote")?
+        );
+    }
+    if name == EOF {
+        return Option::Some(
+            word(in data, inout at)? == 1
+                && word(in data, inout at)? == 0
+                && exact(in data, inout at, in "")?
+        );
+    }
+    if name == NURSERY {
+        return nursery(in data, inout at);
+    }
+    if name == DRAIN {
+        return drain(in data, inout at);
+    }
+    // The error preserves errno and returns the caller's write data.
+    Option::Some(
+        word(in data, inout at)? == 1
+            && word(in data, inout at)? == 1
+            && exact(in data, inout at, in "x")?
+    )
+}
+
+fn faults(in data: Slice[u8], inout at: u64) -> Option[bool] {
+    let hosts = word(in data, inout at)?;
+    if hosts == 0 {
+        return Option::None;
+    }
+    for _ in 0..hosts {
+        let (start, end) = block(in data, inout at)?;
+        let ring = data[start..end].eq(in URING.as_bytes());
+        let (a, b) = block(in data, inout at)?;
+        if ring
+            && (data[a..b].eq(in UNAVAILABLE.as_bytes()) || data[a..b].eq(in ACCEPTED.as_bytes()))
+        {
+            continue;
+        }
+        if !data[a..b].eq(in FULL.as_bytes())
+            || word(in data, inout at)? != REJECTED_ID
+            || word(in data, inout at)? != 1
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(
+        exact(in data, inout at, in INVALID_ENTRIES)? && exact(in data, inout at, in UNKNOWN)?
+    )
+}
+
+fn selection(in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    let (a, b) = block(in data, inout at)?;
+    let (c, d) = block(in data, inout at)?;
+    let (e, f) = block(in data, inout at)?;
+    if a == b
+        || !data[a..b].eq(in data[c..d])
+        || (!data[e..f].eq(in AUTO.as_bytes()) && !data[e..f].eq(in data[c..d]))
+    {
+        return Option::None;
+    }
+    Option::Some(word(in data, inout at)? == 1 && output(in data, inout at, in "selected")?)
+}
+
+pub fn drivers(in name: Str, in data: Slice[u8], inout at: u64) -> Option[bool] eff [Alloc] {
+    if name == SELECTION {
+        return selection(in data, inout at);
+    }
+    if name == EPOLL {
+        return Option::Some(
+            exact(in data, inout at, in EPOLL)?
+                && word(in data, inout at)? == 1
+                && output(in data, inout at, in EPOLL)?
+                && exact(in data, inout at, in URING)?
+        );
+    }
+    if name == IOCP {
+        return Option::Some(
+            word(in data, inout at)? == 1 && output(in data, inout at, in "overlapped")?
+        );
+    }
+    if name != FILES
+        && name != STREAM
+        && name != EOF
+        && name != NURSERY
+        && name != DRAIN
+        && name != FAULTS
+    {
+        return Option::None;
+    }
+    let runs = word(in data, inout at)?;
+    if runs == 0 {
+        return Option::None;
+    }
+    for _ in 0..runs {
+        if !driver(in name, in data, inout at)? {
+            return Option::None;
+        }
+    }
+    if name == FAULTS {
+        return faults(in data, inout at);
+    }
+    Option::Some(true)
+}

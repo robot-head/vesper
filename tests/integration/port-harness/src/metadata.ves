@@ -1,0 +1,188 @@
+// Compare parsed interfaces. The reference compiler may serialize object
+// members in a different order. Array order is part of the ABI.
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NULL,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    field,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    put_str_of,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+    unique_field,
+};
+
+const ABI: Str = "vesper.native.export-abi/1";
+const FUNCTION_COUNT: u64 = 11;
+const RATIO: u64 = 9;
+const MIDPOINT: u64 = 8;
+const FAIL_RECORD_WORDS: u64 = 2;
+const ERROR_COUNT: u64 = 2;
+const NAMED_FIELDS: u64 = 3;
+const POINT_WORDS: u64 = 2;
+const SHAPE_WORDS: u64 = 3;
+const VISIBLE_FUNCTIONS: u64 = 2;
+
+pub fn string_bytes(in doc: Doc, id: u64) -> ChunkSeq[u8] eff [Alloc] {
+    let (start, end) = string_span(in doc, id);
+    let mut buf = ChunkSeq::with_capacity[u8](end -% start);
+    put_str_of(inout buf, in doc, id);
+    buf
+}
+
+fn decoded(in doc: Doc, id: u64) -> Option[String] eff [Alloc] {
+    let buf = string_bytes(in doc, id);
+    String::from_utf8(in buf.as_slice())
+}
+
+fn same(in a: Doc, x: u64, in b: Doc, y: u64) -> bool eff [Alloc] {
+    let tag = kind(in a, x);
+    if x == NONE || y == NONE || tag != kind(in b, y) {
+        return false;
+    }
+    if tag == OBJECT {
+        if entries(in a, x) != entries(in b, y) {
+            return false;
+        }
+        for i in 0..entries(in a, x) {
+            let key = match decoded(in a, entry_key(in a, x, i)) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let other = unique_field(in b, y, in key.as_str());
+            if !same(in a, entry_value(in a, x, i), in b, other) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if tag == ARRAY {
+        if items(in a, x) != items(in b, y) {
+            return false;
+        }
+        for i in 0..items(in a, x) {
+            if !same(in a, item(in a, x, i), in b, item(in b, y, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if tag == STRING {
+        return match decoded(in a, x) {
+            Option::Some(value) => str_is(in b, y, in value.as_bytes()),
+            Option::None => false,
+        };
+    }
+    if tag == NUMBER {
+        if let Option::Some(n) = u64_value(in a, x) {
+            return u64_value(in b, y) == Option::Some(n);
+        }
+        if let Option::Some(n) = i64_value(in a, x) {
+            return i64_value(in b, y) == Option::Some(n);
+        }
+        return false;
+    }
+    tag == NULL || (tag == BOOL && is_true(in a, x) == is_true(in b, y))
+}
+
+pub fn same_interface(in a: Doc, in b: Doc) -> bool eff [Alloc] {
+    same(in a, root(in a), in b, root(in b))
+}
+
+fn functions(in doc: Doc) -> u64 {
+    field(in doc, root(in doc), in "functions")
+}
+
+fn named(in doc: Doc, at: u64, in name: Str) -> bool {
+    let function = item(in doc, functions(in doc), at);
+    str_is(in doc, field(in doc, function, in "name"), in name.as_bytes())
+}
+
+pub fn visible(in doc: Doc) -> bool {
+    items(in doc, functions(in doc)) == VISIBLE_FUNCTIONS
+        && named(in doc, 0, in "one")
+        && named(in doc, 1, in "two")
+}
+
+pub fn slot_free(in doc: Doc) -> bool {
+    items(in doc, functions(in doc)) == 1 && named(in doc, 0, in "square")
+}
+
+fn exports(in doc: Doc) -> bool {
+    items(in doc, functions(in doc)) == FUNCTION_COUNT
+        && named(in doc, 0, in "add_i8")
+        && named(in doc, 1, in "area")
+        && named(in doc, 2, in "bounds")
+        && named(in doc, 3, in "clamp")
+        && named(in doc, 4, in "collatz_steps")
+        && named(in doc, 5, in "first_some")
+        && named(in doc, 6, in "gcd")
+        && named(in doc, 7, in "is_digit")
+        && named(in doc, MIDPOINT, in "midpoint")
+        && named(in doc, RATIO, in "ratio")
+        && named(in doc, 10, in "sum_u16")
+}
+
+fn error_type(in doc: Doc, node: u64, in name: Str) -> bool {
+    let args = field(in doc, node, in "args");
+    entries(in doc, node) == NAMED_FIELDS
+        && str_is(in doc, field(in doc, node, in "kind"), in "named".as_bytes())
+        && str_is(in doc, field(in doc, node, in "name"), in name.as_bytes())
+        && kind(in doc, args) == ARRAY
+        && items(in doc, args) == 0
+}
+
+fn ratio(in doc: Doc) -> bool {
+    let function = item(in doc, functions(in doc), RATIO);
+    let errors = field(in doc, function, in "errors");
+    str_is(in doc, field(in doc, function, in "symbol"), in "vesper_pilot_ratio".as_bytes())
+        && u64_value(in doc, field(in doc, function, in "fail_record_words"))
+            == Option::Some(FAIL_RECORD_WORDS)
+        && items(in doc, errors) == ERROR_COUNT
+        && error_type(in doc, item(in doc, errors, 0), in "ArithOverflow")
+        && error_type(in doc, item(in doc, errors, 1), in "RuntimeError")
+}
+
+fn midpoint(in doc: Doc) -> bool {
+    let function = item(in doc, functions(in doc), MIDPOINT);
+    let params = field(in doc, function, in "params");
+    if items(in doc, params) == 0
+        || !is_true(in doc, field(in doc, function, in "result_pointer"))
+    {
+        return false;
+    }
+    for i in 0..items(in doc, params) {
+        if !is_true(in doc, field(in doc, item(in doc, params, i), in "pointer")) {
+            return false;
+        }
+    }
+    true
+}
+
+fn words(in doc: Doc, in name: Str) -> Option[u64] {
+    let types = field(in doc, root(in doc), in "types");
+    u64_value(in doc, field(in doc, field(in doc, types, in name), in "words"))
+}
+
+pub fn pilot(in doc: Doc) -> bool {
+    str_is(in doc, field(in doc, root(in doc), in "abi"), in ABI.as_bytes())
+        && exports(in doc)
+        && ratio(in doc)
+        && midpoint(in doc)
+        && words(in doc, in "Shape") == Option::Some(SHAPE_WORDS)
+        && words(in doc, in "Point") == Option::Some(POINT_WORDS)
+}

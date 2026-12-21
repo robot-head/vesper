@@ -301,8 +301,8 @@ pub const SITE_STUB_CALL: u64 = 6;
 pub const SITE_BOX: u64 = 7;
 pub const SITE_ELEMENT_BIND: u64 = 8;
 pub const SITE_TILED: u64 = 9;
-const SITE_VECTOR: u64 = 10;
-const SITE_VECTOR_IO: u64 = 11;
+pub const SITE_VECTOR: u64 = 10;
+pub const SITE_VECTOR_IO: u64 = 11;
 // A call of the generated `Pinned::address` (no words).
 const SITE_FOREIGN_MEMORY: u64 = 12;
 pub const SITE_GENERIC_ORDER: u64 = 13;
@@ -576,6 +576,10 @@ pub struct M {
     k_frames: ChunkSeq[Fr],
     k_vals: ChunkSeq[Val],
     k_env: ChunkSeq[En],
+    // An alias below a continuation's handler follows the live stack.
+    // After an enclosing handler resumes, its new index can exceed the
+    // captured base. Keep the original distinction across those moves.
+    k_outer_cells: ChunkSeq[bool],
     k_cells: ChunkSeq[Val],
     // An `inout` place born in a handled body, bound by a clause: per place the
     // continuation's serial, its cell in `k_cells` and the clause's live cell
@@ -764,6 +768,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         k_frames: ChunkSeq::new[Fr](),
         k_vals: ChunkSeq::new[Val](),
         k_env: ChunkSeq::new[En](),
+        k_outer_cells: ChunkSeq::new[bool](),
         k_cells: ChunkSeq::new[Val](),
         k_writebacks: ChunkSeq::new[u64](),
         k_segs: ChunkSeq::new[u32](),
@@ -1864,7 +1869,9 @@ fn capture(inout machine: M, found: u64) -> Val {
         machine.k_vals.push(val_at(in machine.vals, i));
     }
     for i in handler.env_base..machine.env.len() {
-        machine.k_env.push(en_at(in machine.env.as_slice(), i));
+        let entry = en_at(in machine.env.as_slice(), i);
+        machine.k_env.push(entry);
+        machine.k_outer_cells.push(entry.cell < handler.cell_base);
     }
     for i in handler.cell_base..machine.cells.len() {
         machine.k_cells.push(val_at(in machine.cells, i));
@@ -1994,7 +2001,7 @@ fn resume_cont(inout machine: M, cont: Val) {
     // places below the handler stay.
     for i in k.env_start..env_end {
         let mut env_entry = en_at(in machine.k_env.as_slice(), i);
-        if env_entry.cell >= k.cell_base {
+        if !machine.k_outer_cells.try_get(i).unwrap_or(false) {
             env_entry.cell = add(env_entry.cell, cell_delta);
         }
         if env_entry.seg_count != 0 {
@@ -2047,7 +2054,7 @@ fn resume_cont(inout machine: M, cont: Val) {
         };
         for e in inner.env_start..env_stop {
             let mut env_entry = en_at(in machine.k_env.as_slice(), e);
-            if env_entry.cell < inner.cell_base && env_entry.cell >= k.cell_base {
+            if machine.k_outer_cells.try_get(e).unwrap_or(false) && env_entry.cell >= k.cell_base {
                 env_entry.cell = add(env_entry.cell, cell_delta);
                 let ok = machine.k_env.try_set(e, env_entry);
             }
@@ -6628,6 +6635,7 @@ fn drop_last(inout machine: M) {
     machine.k_frames.truncate(k.frame_start);
     machine.k_vals.truncate(k.val_start);
     machine.k_env.truncate(k.env_start);
+    machine.k_outer_cells.truncate(k.env_start);
     machine.k_cells.truncate(k.cell_start);
     machine.k_segs.truncate(k.seg_start);
     machine.k_hnames.truncate(k.hcap_start);

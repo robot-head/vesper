@@ -1,0 +1,132 @@
+// Inspect the independently compiled runtime and run both the original
+// executable fixtures and their full-width, allocation-counted C entries.
+use @vesper-std/fs::IoError;
+use @vesper-std/intern::interner_new;
+use @vesper-test/gate-commands::{args, join, push};
+use self::build::{OBJECT, Run, emit, failed, fixture, inspect};
+use self::facts::{NAME, SYMBOL, SYMBOL_UNDEFINED, TAG, TRUE, exported, field, header, line};
+use self::link::{command, link_run, replace};
+use self::targets::{ELF_X86, ENTRY, TARGETS, symbol, triple};
+
+pub const HOST: Str = "host";
+const RUNTIME: Str = "vesper_seq_runtime.o";
+const EXPORT_COUNT: u64 = 10;
+const EXIT: Str = "exit";
+const FREE: Str = "free";
+const MALLOC: Str = "malloc";
+const MEMCPY: Str = "memcpy";
+const REALLOC: Str = "realloc";
+const WRITE: Str = "write";
+const PROBE: Str = "runtime.c";
+const CALLER: Str = "hosted.c";
+const WRAPPER: Str = "hosted_fixture_result";
+const WORK: Str = "tests/fixtures/scoped_workers/parallel_sum.ves";
+const TEXT: Str = "tests/fixtures/strings/text.ves";
+const WORKER_RESULT: Str = "-DEXPECTED_RESULT=7998000ULL";
+const TEXT_RESULT: Str = "-DEXPECTED_RESULT=2897490260376405825ULL";
+const WORKER_STATUS: i64 = 48;
+const TEXT_STATUS: i64 = 65;
+
+fn path(in r: Run, target: u64) -> String {
+    let folder = join(in r.runtime.as_str(), in triple(target));
+    join(in folder.as_str(), in RUNTIME)
+}
+
+pub fn host(in r: Run) -> String {
+    path(in r, ELF_X86)
+}
+
+fn allowed(in row: Slice[u8], target: u64, in name: Str) -> bool {
+    let expected = symbol(target, in name);
+    field(in row, NAME, in expected.as_str())
+}
+
+fn imports(in data: Slice[u8], target: u64) -> bool {
+    let mut pos: u64 = 0;
+    while pos < data.len() {
+        let stop = line(in data, pos);
+        let row = data[pos..stop];
+        if field(in row, TAG, in SYMBOL)
+            && field(in row, SYMBOL_UNDEFINED, in TRUE)
+            && !allowed(in row, target, in EXIT)
+            && !allowed(in row, target, in FREE)
+            && !allowed(in row, target, in MALLOC)
+            && !allowed(in row, target, in MEMCPY)
+            && !allowed(in row, target, in REALLOC)
+            && !allowed(in row, target, in WRITE)
+        {
+            return false;
+        }
+        pos = stop +% 1;
+    }
+    true
+}
+
+fn exports(in data: Slice[u8], target: u64) -> bool {
+    let list = include_str("data/abi.list").as_bytes();
+    let mut seen = interner_new();
+    let mut pos: u64 = 0;
+    while pos < list.len() {
+        let stop = line(in list, pos);
+        let name = match String::from_utf8(in list[pos..stop]) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if name.is_empty()
+            || seen.lookup(in name.as_str()).is_some()
+            || !exported(in data, target, in name.as_str())
+        {
+            return false;
+        }
+        let _ = seen.intern(in name.as_str());
+        pos = stop +% 1;
+    }
+    seen.len() == EXPORT_COUNT
+}
+
+fn abi(in r: Run, target: u64) -> bool eff [Alloc, Ffi[StdProcess]] {
+    let file = path(in r, target);
+    let result = match inspect(in r, in file.as_str()) {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    header(in result.as_slice(), target)
+        && exports(in result.as_slice(), target)
+        && imports(in result.as_slice(), target)
+}
+
+fn live(in r: Run, in file: Str, in expected: Str, status: i64) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let runtime = host(in r);
+    fixture(in r, in file);
+    let mut original = args();
+    push(inout original, in OBJECT);
+    push(inout original, in runtime.as_str());
+    if !emit(in r, in ENTRY, ELF_X86, in OBJECT)
+        || !link_run(in r, inout original, status)
+        || !replace(in r, in file, in "fn main()", in "pub fn hosted_fixture_result()")
+        || !emit(in r, in WRAPPER, ELF_X86, in OBJECT)
+    {
+        return false;
+    }
+    let mut cmd = command(in r, in CALLER);
+    push(inout cmd, in expected);
+    push(inout cmd, in OBJECT);
+    push(inout cmd, in runtime.as_str());
+    link_run(in r, inout cmd, 0)
+}
+
+pub fn storage(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let count = if r.group.as_str() == HOST { 1 } else { TARGETS };
+    for target in 0..count {
+        if !abi(in r, target) {
+            return failed(in RUNTIME, in triple(target));
+        }
+    }
+    let obj = host(in r);
+    let mut cmd = command(in r, in PROBE);
+    push(inout cmd, in obj.as_str());
+    link_run(in r, inout cmd, 0)
+        && live(in r, in WORK, in WORKER_RESULT, WORKER_STATUS)
+        && live(in r, in TEXT, in TEXT_RESULT, TEXT_STATUS)
+}

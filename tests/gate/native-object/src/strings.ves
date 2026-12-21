@@ -1,0 +1,161 @@
+// The linked runtime counts the owners still live after each C call.
+// Each fault is checked against the native status and exact stderr bytes.
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-test/blackbox::Completion;
+use @vesper-test/gate-commands::{args, capture, join, push};
+use self::borrows::{TEXT_ALLOCATION_FAILURE, fresh_rejection};
+use self::build::{EXECUTABLE, OBJECT, Run, emit, failed, inspect, load};
+use self::facts::{SYMBOL, SYMBOL_UNDEFINED, TRUE, has};
+use self::link::{add, add_target, command, link_run};
+use self::storage::host;
+use self::targets::{ELF_X86, TARGETS, symbol, triple};
+
+const RANGE: Str = "interval.probe";
+const RANGE_C: Str = "interval.c";
+const INTERVAL: Str = "hosted_subrange";
+const FAULT: Str = "vesper_seq_fault";
+const BOUNDS: Str = "vesper: native ChunkSeq fault: slice interval out of bounds\n";
+const BOUNDARY: Str = "vesper: native String fault: interval is not on char boundaries\n";
+const MUTABLE: Str = "mutable-strings.probe";
+const MUTABLE_C: Str = "mutable-strings.c";
+const CHAR: Str = "owned-char.probe";
+const CHAR_C: Str = "owned-char.c";
+const CAUGHT: Str = "caught_owner";
+const CLEANUP: Str = "owner-cleanup.probe";
+const CLEANUP_C: Str = "owner-cleanup.c";
+const CHECKED: Str = "checked";
+const EARLY: Str = "early_local";
+const NESTED: Str = "nested_lexical";
+const WRAP: Str = "-Wl,--wrap=malloc,--wrap=realloc,--wrap=free";
+const OWNED_SHADOW: Str = "string-shadow.probe";
+const VIEW_SHADOW: Str = "str-shadow.probe";
+const SHADOW: Str = "shadow";
+const STAGE: Str = "stage=";
+const C11: Str = "-std=c11";
+const MUTATE: Str = "mutate";
+const NO_CAPACITY: Str = "no_capacity";
+const HANDLED: Str = "handled";
+const CONCAT: Str = "nested_concat";
+const JOIN: Str = "owned_join";
+
+fn trap(in r: Run, in mode: Str, in diagnostic: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let binary = join(in r.work.as_str(), in EXECUTABLE);
+    let mut cmd = args();
+    push(inout cmd, in mode);
+    let output = match capture(in binary.as_str(), in r.work.as_str(), in cmd) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let okay = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == TEXT_ALLOCATION_FAILURE,
+        _ => false,
+    };
+    if okay && output.stderr_bytes.as_slice().eq(in diagnostic.as_bytes()) {
+        return true;
+    }
+    write_stderr(in output.stderr_bytes.as_slice());
+    failed(in INTERVAL, in mode)
+}
+
+fn intervals(in r: Run, in runtime: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    load(in r, in RANGE);
+    for target in 0..TARGETS {
+        if !emit(in r, in INTERVAL, target, in OBJECT) {
+            return false;
+        }
+        let facts = match inspect(in r, in OBJECT) {
+            Option::Some(data) => data,
+            Option::None => return false,
+        };
+        let name = symbol(target, in FAULT);
+        if !has(in facts.as_slice(), in SYMBOL, in name.as_str(), SYMBOL_UNDEFINED, in TRUE) {
+            return failed(in FAULT, in triple(target));
+        }
+        if target == ELF_X86 {
+            let mut cmd = command(in r, in RANGE_C);
+            push(inout cmd, in OBJECT);
+            push(inout cmd, in runtime);
+            if !link_run(in r, inout cmd, 0) {
+                return false;
+            }
+            if !trap(in r, in "b", in BOUNDS)
+                || !trap(in r, in "r", in BOUNDS)
+                || !trap(in r, in "s", in BOUNDARY)
+                || !trap(in r, in "e", in BOUNDARY)
+                || !trap(in r, in "i", in BOUNDARY)
+                || !trap(in r, in "t", in BOUNDARY)
+                || !trap(in r, in "x", in BOUNDS)
+                || !trap(in r, in "m", in BOUNDS)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn mutations(in r: Run, in runtime: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    load(in r, in MUTABLE);
+    for target in 0..TARGETS {
+        let mut cmd = command(in r, in MUTABLE_C);
+        push(inout cmd, in C11);
+        if !add_target(in r, inout cmd, in MUTATE, target)
+            || !add_target(in r, inout cmd, in NO_CAPACITY, target)
+            || !add_target(in r, inout cmd, in HANDLED, target)
+            || !add_target(in r, inout cmd, in CONCAT, target)
+            || !add_target(in r, inout cmd, in JOIN, target)
+        {
+            return false;
+        }
+        if target == ELF_X86 {
+            push(inout cmd, in runtime);
+            if !link_run(in r, inout cmd, 0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn owners(in r: Run, in runtime: Str) -> bool
+    eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    load(in r, in CHAR);
+    let mut character = command(in r, in CHAR_C);
+    if !add(in r, inout character, in CAUGHT) {
+        return false;
+    }
+    push(inout character, in runtime);
+    if !link_run(in r, inout character, 0) {
+        return false;
+    }
+    load(in r, in CLEANUP);
+    let mut cmd = command(in r, in CLEANUP_C);
+    if !add(in r, inout cmd, in CHECKED)
+        || !add(in r, inout cmd, in EARLY)
+        || !add(in r, inout cmd, in NESTED)
+    {
+        return false;
+    }
+    push(inout cmd, in runtime);
+    push(inout cmd, in WRAP);
+    link_run(in r, inout cmd, 0)
+}
+
+pub fn strings(in r: Run) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let runtime = host(in r);
+    if !intervals(in r, in runtime.as_str())
+        || !mutations(in r, in runtime.as_str())
+        || !owners(in r, in runtime.as_str())
+    {
+        return false;
+    }
+    load(in r, in OWNED_SHADOW);
+    if !fresh_rejection(in r, in SHADOW, ELF_X86, in STAGE) {
+        return false;
+    }
+    load(in r, in VIEW_SHADOW);
+    fresh_rejection(in r, in SHADOW, ELF_X86, in STAGE)
+}

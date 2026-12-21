@@ -1,0 +1,332 @@
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, write_stderr};
+use @vesper/json-doc::json::{Doc, NONE, NULL, entries, field, item, items, kind, root, str_is};
+use self::build::{BINDING, Built, Library, PILOT, Test, build, configuration, publish};
+use self::metadata::{pilot, same_interface, slot_free, visible};
+
+const BINDING_CURRENT: Str = "pilot_binding_is_current";
+const INTERFACE: Str = "pilot_interface_lists_every_pub_fn";
+const OBJECTS: Str = "objects_build_for_every_hosted_target";
+const REFUSALS: Str = "unexportable_functions_are_refused_with_the_reason";
+const TOGETHER: Str = "every_refusal_is_reported_together";
+const BAD_NAME: Str = "library_names_prefix_symbols";
+const WITHOUT_PATH: Str = "binding_declares_types_without_a_types_path";
+const VISIBILITY: Str = "visibility_is_read_from_tokens";
+const FIP: Str = "fip_exports_distinguish_plain_results_from_caller_slots";
+const CHECKED_BINDING: Str = "checked_binding";
+const INSPECTED: Str = "inspected_object";
+
+const ARM_MAC: Str = "aarch64-apple-darwin";
+const X86_MAC: Str = "x86_64-apple-darwin";
+const GCD: Str = "vesper_pilot_gcd";
+const MAC_GCD: Str = "_vesper_pilot_gcd";
+const NAME: Str = "t";
+const INVALID_NAME: Str = "Bad-Name";
+const CANDIDATE_OBJECT: Str = "candidate.o";
+const REFERENCE_OBJECT: Str = "reference.o";
+
+const VISIBILITY_SOURCE: Str = "pub/* API */fn one() -> i64 {\n    1\n}\n\n@fip\npub fn two() -> i64 {\n    2\n}\n\nfn hidden() -> i64 {\n    3\n}\n";
+const SQUARE: Str = "@fip\npub fn square(x: u64) -> u64 { wrapping_mul(x, x) }";
+const SLOT: Str = "@fip\npub fn allocate(x: i64) -> Box[i64] eff [] { Box::new_in_caller(x) }";
+const FORWARDED: Str = "@fip\nfn allocate(x: i64) -> Box[i64] eff [] { Box::new_in_caller(x) }\n@fip\npub fn forward(x: i64) -> Box[i64] eff [] { allocate(x) }";
+const DIAGNOSTIC: Str = "vesper:";
+const SLOT_REASON: Str = "caller Box slot";
+
+fn ok(in doc: Doc, node: u64) -> bool {
+    let value = field(in doc, node, in "Ok");
+    entries(in doc, node) == 1 && value != NONE && kind(in doc, value) == NULL
+}
+
+pub fn checked(in name: Str, in doc: Doc) -> bool {
+    if name == CHECKED_BINDING {
+        return ok(in doc, root(in doc));
+    }
+    if name != INSPECTED || !ok(in doc, field(in doc, root(in doc), in "boundary")) {
+        return false;
+    }
+    let target = field(in doc, root(in doc), in "target");
+    let mac = str_is(in doc, target, in ARM_MAC.as_bytes())
+        || str_is(in doc, target, in X86_MAC.as_bytes());
+    let expected = if mac { MAC_GCD } else { GCD };
+    let functions = field(in doc, root(in doc), in "functions");
+    for i in 0..items(in doc, functions) {
+        if str_is(in doc, item(in doc, functions, i), in expected.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has(in message: Str, in text: Str) -> bool {
+    find(in message.as_bytes(), in text.as_bytes()).is_some()
+}
+
+fn declares_types(in binding: Str) -> bool {
+    has(in binding, in "pub struct Point { pub x: i64, pub y: i64 }")
+        && has(in binding, in "pub enum Shape {")
+        && has(in binding, in "pub enum RatioError {")
+        && has(in binding, in "fn vesper_pilot_ratio(a: i64, b: i64, fail: *mut u64) -> i64;")
+}
+
+fn diagnostic(in text: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in text.as_bytes());
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+fn refused(
+    in test: Test,
+    in compiler: Str,
+    in library: Str,
+    in source: Str,
+    in expected: Str,
+) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    if let Built::Refusal(message) = build(in test, in compiler, in library, in source, false) {
+        if has(in message.as_str(), in expected) {
+            return true;
+        }
+        diagnostic(in message.as_str());
+    }
+    diagnostic(in source);
+    false
+}
+
+fn refusals(in test: Test) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = test.compiler.as_str();
+    refused(
+        in test,
+        in compiler,
+        in NAME,
+        in "pub fn id[T](sink x: T) -> T { x }",
+        in "cannot export generic function 'id'",
+    )
+        && refused(
+            in test,
+            in compiler,
+            in NAME,
+            in "effect Tick { fn tick() -> i64; }\npub fn f() -> i64 eff [Tick] { Tick::tick() }",
+            in "effect Tick is not exportable",
+        )
+        && refused(
+            in test,
+            in compiler,
+            in NAME,
+            in "struct S { xs: ChunkSeq[u64] }\npub fn f(sink s: S) -> u64 { 0 }",
+            in "a handle that owns a sequence, taken by value",
+        )
+        && refused(
+            in test,
+            in compiler,
+            in NAME,
+            in "copy struct Pair[T] { a: T, b: T }\npub fn p(x: Pair[i64]) -> i64 { x.a }",
+            in "is a generic user type",
+        )
+        && refused(
+            in test,
+            in compiler,
+            in NAME,
+            in "fn private() -> i64 { 1 }",
+            in "library has no `pub fn` to export",
+        )
+}
+
+fn together(in test: Test) -> bool eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let source = "pub fn a[T](sink x: T) -> T { x }\npub fn b[U](sink x: U) -> U { x }";
+    match build(in test, in test.compiler.as_str(), in NAME, in source, false) {
+        Built::Refusal(message) =>
+            has(in message.as_str(), in "'a'") && has(in message.as_str(), in "'b'"),
+        _ => false,
+    }
+}
+
+fn library(
+    in test: Test,
+    in compiler: Str,
+    in name: Str,
+    in source: Str,
+    types: bool,
+) -> Option[Library] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    match build(in test, in compiler, in name, in source, types) {
+        Built::Library(product) => Option::Some(product),
+        Built::Refusal(message) => {
+            diagnostic(in message.as_str());
+            Option::None
+        },
+        Built::Failed => Option::None,
+    }
+}
+
+fn same_abi(in a: Library, in b: Library) -> bool eff [Alloc] {
+    a.binding.as_str() == b.binding.as_str() && same_interface(in a.metadata, in b.metadata)
+}
+
+fn same_object(in a: Library, in b: Library) -> bool {
+    if a.object.len() != b.object.len() {
+        return false;
+    }
+    for i in 0..a.object.len() {
+        if a.object.try_get(i) != b.object.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn objects(in test: Test) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = test.compiler.as_str();
+    let source = test.source.as_str();
+    let candidate = library(in test, in compiler, in PILOT, in source, true)?;
+    let repeated = library(in test, in compiler, in PILOT, in source, true)?;
+    if !same_object(in candidate, in repeated) || !same_abi(in candidate, in repeated) {
+        return Option::Some(false);
+    }
+    let reference = if test.reference.as_str() == "" {
+        repeated
+    } else {
+        library(in test, in test.reference.as_str(), in PILOT, in source, true)?
+    };
+    Option::Some(
+        same_abi(in candidate, in reference)
+            && publish(in test, in CANDIDATE_OBJECT, in candidate.object.as_slice())
+            && publish(in test, in REFERENCE_OBJECT, in reference.object.as_slice())
+    )
+}
+
+fn fip(in test: Test) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = test.compiler.as_str();
+    let candidate = library(in test, in compiler, in PILOT, in SQUARE, false)?;
+    if !slot_free(in candidate.metadata)
+        || !refused(in test, in compiler, in NAME, in SLOT, in DIAGNOSTIC)
+        || !refused(in test, in compiler, in NAME, in FORWARDED, in DIAGNOSTIC)
+    {
+        return Option::Some(false);
+    }
+    let reference = test.reference.as_str();
+    if reference == "" {
+        return Option::Some(true);
+    }
+    let expected = library(in test, in reference, in PILOT, in SQUARE, false)?;
+    Option::Some(
+        same_abi(in candidate, in expected)
+            && refused(in test, in reference, in NAME, in SLOT, in SLOT_REASON)
+            && refused(in test, in reference, in NAME, in FORWARDED, in SLOT_REASON)
+    )
+}
+
+fn check(in test: Test, in name: Str) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    if name == GRANTS {
+        return heap_grants(in test);
+    }
+    if name == IMPORTS {
+        return imports(in test);
+    }
+    if name == OBJECTS {
+        return objects(in test);
+    }
+    if name == REFUSALS {
+        return Option::Some(refusals(in test));
+    }
+    if name == TOGETHER {
+        return Option::Some(together(in test));
+    }
+    let compiler = test.compiler.as_str();
+    if name == BAD_NAME {
+        return Option::Some(refused(
+            in test,
+            in compiler,
+            in INVALID_NAME,
+            in "pub fn one() -> i64 { 1 }",
+            in "must match [a-z][a-z0-9_]*",
+        ));
+    }
+    if name == VISIBILITY {
+        let result = library(in test, in compiler, in NAME, in VISIBILITY_SOURCE, false)?;
+        return Option::Some(visible(in result.metadata));
+    }
+    if name == FIP {
+        return fip(in test);
+    }
+    let result = library(
+        in test,
+        in compiler,
+        in PILOT,
+        in test.source.as_str(),
+        name != WITHOUT_PATH,
+    )?;
+    if name == BINDING_CURRENT {
+        return Option::Some(publish(in test, in BINDING, in result.binding.as_bytes()));
+    }
+    if name == INTERFACE {
+        return Option::Some(pilot(in result.metadata));
+    }
+    Option::Some(name == WITHOUT_PATH && declares_types(in result.binding.as_str()))
+}
+
+pub fn exports(in name: Str) -> bool eff [Alloc, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match configuration() {
+        Option::Some(test) => check(in test, in name).unwrap_or(false),
+        Option::None => false,
+    }
+}
+
+// Erasure may remove only the checked heap permission. The user-facing
+// diagnostic must survive ordinary source checking before export.
+const GRANTS: Str = "heap_grants_keep_the_source_check_and_erase_only_static_permissions";
+const IMPORTS: Str = "inline_imports_require_all_source_names_to_resolve";
+const NOT_EXPORTED: Str = "effect Alloc is not exportable";
+const GROW: Str = "pub fn grow() -> u64 eff [Alloc] { let mut xs = ChunkSeq::new[u64](); xs.push(42); xs.len() }";
+const UNGRANTED: Str = "pub fn grow() -> u64 eff [] { let mut xs = ChunkSeq::new[u64](); xs.push(42); xs.len() }";
+const LABELLED: Str = "linear effect Alloc {}\npub fn labelled() -> u64 eff [heap: Alloc] { 42 }";
+const GENERIC: Str = "linear effect Alloc[T] {}\npub fn generic() -> u64 eff [Alloc[u64]] { 42 }";
+const OPERATIONAL: Str = "effect Alloc { fn ask() -> u64; }\npub fn ask() -> u64 eff [Alloc] { Alloc::ask() }";
+const DECLARED: Str = "linear effect Alloc {}\npub fn plain(x: u64) -> u64 eff [Alloc] { x }";
+const PLAIN: Str = "pub fn plain(x: u64) -> u64 { x }";
+const FAIL_ONLY: Str = "pub fn bump(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }";
+const FAIL_AND_ALLOC: Str = "pub fn bump(x: u64) -> u64 eff [Alloc, Fail[ArithOverflow]] { x + 1 }";
+const INLINE: Str = "// @export vsys direct rust=crate::kit::shim\n// | sys library Clock (\n// |     target = \"@TARGET@\", abi = \"@ABI@\",\n// |     link = \"static\", name = \"vesper_port_pilot\",\n// |     artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n// | ) {\n// |     fn pilot_clock_ticks() -> ForeignVal[u64];\n// | }\n\npub fn stamp(base: u64) -> u64 eff [Ffi[Clock]] {\n    base +% Clock::pilot_clock_ticks()\n}";
+const UNHANDLED: Str = "E0401";
+const UNRESOLVED: Str = "E0201";
+const CLOCK: Str = "Clock";
+const SHIM: Str = "crate::kit::shim::pilot_clock_ticks";
+
+fn heap_grants(in test: Test) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = test.compiler.as_str();
+    let growing = library(in test, in compiler, in PILOT, in GROW, false)?;
+    let declared = library(in test, in compiler, in PILOT, in DECLARED, false)?;
+    let plain = library(in test, in compiler, in PILOT, in PLAIN, false)?;
+    let failure = library(in test, in compiler, in PILOT, in FAIL_ONLY, false)?;
+    let both = library(in test, in compiler, in PILOT, in FAIL_AND_ALLOC, false)?;
+    Option::Some(
+        has(in growing.binding.as_str(), in "fn vesper_pilot_grow()")
+            && same_abi(in declared, in plain)
+            && same_abi(in failure, in both)
+            && refused(in test, in compiler, in PILOT, in UNGRANTED, in UNHANDLED)
+            && refused(in test, in compiler, in PILOT, in LABELLED, in NOT_EXPORTED)
+            && refused(in test, in compiler, in PILOT, in GENERIC, in NOT_EXPORTED)
+            && refused(in test, in compiler, in PILOT, in OPERATIONAL, in NOT_EXPORTED)
+    )
+}
+
+fn imports(in test: Test) -> Option[bool] eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
+    let compiler = test.compiler.as_str();
+    let result = library(in test, in compiler, in PILOT, in INLINE, false)?;
+    let functions = field(in result.metadata, root(in result.metadata), in "functions");
+    if items(in result.metadata, functions) != 1 {
+        return Option::Some(false);
+    }
+    let function = item(in result.metadata, functions, 0);
+    let foreign = field(in result.metadata, function, in "foreign");
+    let mut invalid = String::new();
+    invalid.push_str(in INLINE);
+    invalid.push_str(in "\nfn another() -> u64 { bogus() }");
+    Option::Some(
+        items(in result.metadata, foreign) == 1
+            && str_is(in result.metadata, item(in result.metadata, foreign, 0), in CLOCK.as_bytes())
+            && has(in result.binding.as_str(), in SHIM)
+            && refused(in test, in compiler, in PILOT, in invalid.as_str(), in UNRESOLVED)
+    )
+}

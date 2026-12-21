@@ -26,7 +26,7 @@ use @vesper-std/bytes::ascii::{
     UNDERSCORE,
 };
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::OR_PATTERN;
+use @vesper/check-data::names::{OR_PATTERN, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{EffNode, TyKind, TyPass, Vars, display, substitute, vars_new};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, return_vector, take_vector, u32_at, w};
 use @vesper/check-data::world::{constructor, field_step};
@@ -644,6 +644,41 @@ fn wrapping_intrinsic(in ctx: Ctx, name: u32) -> bool {
 // names are checked in two halves.
 fn other_intrinsic(in ctx: Ctx, name: u32) -> bool {
     bit_or_int_intrinsic(in ctx, name) || float_intrinsic(in ctx, name)
+}
+
+const EMPTY_CHUNK: Str = "ChunkSeq::new";
+const EMPTY_TILED: Str = "TiledSeq::new";
+const EMPTY_STRING: Str = "String::new";
+const BUFFER_LENGTH: Str = "len";
+const VIEW_SHARED: Str = "as_slice";
+const VIEW_MUTABLE: Str = "as_slice_mut";
+
+// Empty handles and constant-time buffer metadata reads do not grow the
+// heap. Resolve ordinary functions and methods before classifying a builtin.
+fn empty_buffer(in ctx: Ctx, name: u32) -> bool {
+    ctx.names.spells(name, in EMPTY_CHUNK.as_bytes())
+        || ctx.names.spells(name, in EMPTY_TILED.as_bytes())
+        || ctx.names.spells(name, in EMPTY_STRING.as_bytes())
+}
+
+fn buffer_metadata(in ctx: Ctx, ty: u32, method: u32) -> bool {
+    let name = ctx.types.name(ty);
+    let k = ctx.world.k;
+    if name == k.chunk_seq
+        && (ctx.names.spells(method, in VIEW_SHARED.as_bytes())
+            || ctx.names.spells(method, in VIEW_MUTABLE.as_bytes()))
+    {
+        return true;
+    }
+    (name == k.chunk_seq
+        || name == k.slice
+        || name == k.tiled_seq
+        || name == k.region_seq
+        || name == k.region_slice
+        || name == k.string
+        || name == k.str_)
+        && (ctx.names.spells(method, in BUFFER_LENGTH.as_bytes())
+            || ctx.names.spells(method, in SEQUENCE_IS_EMPTY.as_bytes()))
 }
 
 fn bit_or_int_intrinsic(in ctx: Ctx, name: u32) -> bool {
@@ -2157,6 +2192,9 @@ fn resolve(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> Cal
             if op_index != NONE32 {
                 return callee(C_EFFECT_OP, op_index, decl_index, NONE32, false);
             }
+            if has(in walk, RT) && empty_buffer(in ctx, name) {
+                return callee(C_INTRINSIC, NONE32, NONE32, NONE32, false);
+            }
         }
         return callee(C_UNKNOWN, NONE32, NONE32, NONE32, false);
     }
@@ -2187,6 +2225,9 @@ fn resolve(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> Cal
             let fun_index = prog.lookup(key);
             if fun_index != NONE32 {
                 return callee(C_FUNCTION, fun_index, NONE32, NONE32, false);
+            }
+            if has(in walk, RT) && buffer_metadata(in ctx, base_ty, node.b) {
+                return callee(C_INTRINSIC, NONE32, NONE32, NONE32, false);
             }
         }
         let callee_ty = ty_of(inout ctx, in prog, in walk, expr_id);

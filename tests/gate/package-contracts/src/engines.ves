@@ -1,0 +1,124 @@
+// The engine interface is shared. Each host has a separate capability
+// contract. Compare rows as sets and reject duplicates on either side.
+use @vesper-std/bytes::ascii::{
+    CARRIAGE_RETURN,
+    CLOSE_BRACKET,
+    COMMA,
+    NEWLINE,
+    OPEN_BRACE,
+    OPEN_BRACKET,
+    OPEN_PAREN,
+    SPACE,
+    TAB,
+    UNDERSCORE,
+};
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, read};
+use @vesper-std/intern::interner_new;
+use @vesper/json-doc::json::{Doc, failed, item, items, parse, root, str_is, unique_field};
+use self::inventory::{insert, members};
+
+const DRIVER: Str = "packages/vesper-driver-engines/src/engines.ves";
+const STANDALONE: Str = "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
+const NATIVE_ROW: Str = "driver";
+const WASM_ROW: Str = "standalone";
+const SIGNATURE: Str = "head";
+const PUBLIC: Str = "pub fn ";
+const EFFECTS: Str = "eff[";
+
+fn compact(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    let mut parameter = false;
+    for b in source {
+        if b == SPACE || b == TAB || b == NEWLINE || b == CARRIAGE_RETURN {
+            parameter = true;
+        } else {
+            if b != UNDERSCORE || !parameter {
+                result.push(b);
+            }
+            parameter = b == OPEN_PAREN;
+        }
+    }
+    result
+}
+
+fn accepts(in d: Doc, list: u64, in effects: Slice[u8]) -> bool {
+    let mut expected = interner_new();
+    if !members(inout expected, in d, list) {
+        return false;
+    }
+    let mut seen = interner_new();
+    let mut depth: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..effects.len() {
+        let b = effects.try_get(i).unwrap_or(0);
+        if b == OPEN_BRACKET {
+            depth = depth +% 1;
+        } else if b == CLOSE_BRACKET && depth > 0 {
+            depth = depth -% 1;
+        } else if depth == 0 && (b == COMMA || b == CLOSE_BRACKET) {
+            let name = effects[start..i];
+            if (i != 0 || b != CLOSE_BRACKET)
+                && (expected.lookup_view(in name).is_none() || !insert(inout seen, in name))
+            {
+                return false;
+            }
+            start = i +% 1;
+            if b == CLOSE_BRACKET {
+                return start == effects.len() && seen.len() == expected.len();
+            }
+        }
+    }
+    effects.is_empty() && expected.is_empty()
+}
+
+fn matches(in d: Doc, in module: Slice[u8], in host: Str) -> bool {
+    let expected = root(in d);
+    let mut seen = interner_new();
+    let mut i: u64 = 0;
+    while i < module.len() {
+        let start = match find(in module[i..module.len()], in PUBLIC.as_bytes()) {
+            Option::Some(pos) => i +% pos,
+            Option::None => break,
+        };
+        let end = match module[start..module.len()].find_byte(OPEN_BRACE) {
+            Option::Some(pos) => start +% pos,
+            Option::None => return false,
+        };
+        let normalized = compact(in module[start..end]);
+        let signature = normalized.as_slice();
+        let split = find(in signature, in EFFECTS.as_bytes()).unwrap_or(signature.len());
+        let head = signature[0..split];
+        if !insert(inout seen, in head) {
+            return false;
+        }
+        let row = if split == signature.len() {
+            split
+        } else {
+            split +% EFFECTS.len()
+        };
+        let mut found = false;
+        for j in 0..items(in d, expected) {
+            let contract = item(in d, expected, j);
+            if str_is(in d, unique_field(in d, contract, in SIGNATURE), in head) {
+                let list = unique_field(in d, contract, in host);
+                found = accepts(in d, list, in signature[row..signature.len()]);
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        i = end +% 1;
+    }
+    !seen.is_empty() && seen.len() == items(in d, expected)
+}
+
+pub fn signatures() -> bool eff [Alloc, Ffi[StdFs], Fail[IoError]] {
+    let d = parse(in include_str("data/engines.golden").as_bytes());
+    let driver = read(in DRIVER);
+    let standalone = read(in STANDALONE);
+    !failed(in d)
+        && matches(in d, in driver.as_slice(), in NATIVE_ROW)
+        && matches(in d, in standalone.as_slice(), in WASM_ROW)
+}
