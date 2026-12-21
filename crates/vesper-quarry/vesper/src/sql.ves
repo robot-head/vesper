@@ -39,10 +39,33 @@ const DECL_WORDS: u64 = 4;
 const BIND_WORDS: u64 = 5;
 const BOUND_WORDS: u64 = 8;
 const BOUND_TYPE: u64 = 6;
-// Words of an output column: name offset and length, type, nullability.
+// Words of a column: name offset and length, type, nullability. Catalog
+// columns, parameter declarations and output columns share the positions.
 const COLUMN_WORDS: u64 = 4;
-// Words before the output values of an execution: work and row count.
+const NAME_OFFSET: u64 = 0;
+const NAME_LENGTH: u64 = 1;
+const TYPE_WORD: u64 = 2;
+const NULLABLE_WORD: u64 = 3;
+// A binding is a name followed by its value triple.
+const BIND_TAG: u64 = 2;
+const BIND_FIRST: u64 = 3;
+const BIND_SECOND: u64 = 4;
+// The catalog words: the table count, then per table a header of name
+// offset, name length and column count, followed by its columns.
+const CATALOG_COUNT: u64 = 0;
+const CATALOG_FIRST: u64 = 1;
+const TABLE_COLUMNS: u64 = 2;
+const TABLE_HEADER_WORDS: u64 = 3;
+// A table read by a statement: name offset and length.
+const PAIR_WORDS: u64 = 2;
+// The words of an execution's output: work, row count, then the values.
+const RESULT_WORK: u64 = 0;
+const RESULT_ROWS: u64 = 1;
 const RESULT_HEAD: u64 = 2;
+// The vectorized executor's extra input for a statement that is not stale and
+// computes no aggregates.
+const NOT_STALE: u64 = 0;
+const NO_AGGREGATES: u64 = 0;
 const PLAN_SCAN_NODE: u64 = 0;
 // The value tags from this one up (text and bytes) are ranges of the pool.
 const VALUE_TEXT: u64 = 5;
@@ -248,23 +271,23 @@ fn catalog_mirrors(
     inout tabs: ChunkSeq[CTab],
     inout cols: ChunkSeq[CCol],
 ) {
-    let count = cw(in words, 0);
-    let mut at: u64 = 1;
+    let count = cw(in words, CATALOG_COUNT);
+    let mut at = CATALOG_FIRST;
     for t in 0..count {
-        let columns = cw(in words, at +% 2);
+        let columns = cw(in words, at +% TABLE_COLUMNS);
         tabs.push(CTab {
-            noff: cw(in words, at),
-            nlen: cw(in words, at +% 1),
+            noff: cw(in words, at +% NAME_OFFSET),
+            nlen: cw(in words, at +% NAME_LENGTH),
             start: cols.len(),
             n: columns,
         });
-        at = at +% 3;
+        at = at +% TABLE_HEADER_WORDS;
         for c in 0..columns {
             cols.push(CCol {
-                noff: cw(in words, at),
-                nlen: cw(in words, at +% 1),
-                ty: cw(in words, at +% 2),
-                nullable: cw(in words, at +% 3) != 0,
+                noff: cw(in words, at +% NAME_OFFSET),
+                nlen: cw(in words, at +% NAME_LENGTH),
+                ty: cw(in words, at +% TYPE_WORD),
+                nullable: cw(in words, at +% NULLABLE_WORD) != 0,
                 used: false,
             });
             at = at +% COLUMN_WORDS;
@@ -272,13 +295,27 @@ fn catalog_mirrors(
     }
 }
 
+// The name offset and length of the `k`th table of `tables`.
+fn pair_offset(in tables: ChunkSeq[u64], k: u64) -> u64 {
+    cw(in tables, k *% PAIR_WORDS +% NAME_OFFSET)
+}
+
+fn pair_length(in tables: ChunkSeq[u64], k: u64) -> u64 {
+    cw(in tables, k *% PAIR_WORDS +% NAME_LENGTH)
+}
+
+fn set_pair(inout tables: ChunkSeq[u64], k: u64, off: u64, len: u64) {
+    tables.try_set(k *% PAIR_WORDS +% NAME_OFFSET, off);
+    tables.try_set(k *% PAIR_WORDS +% NAME_LENGTH, len);
+}
+
 // Adds the table named by `off` and `len` of `pool` to the name-ordered,
 // duplicate-free `tables`.
 fn add_table(inout tables: ChunkSeq[u64], in pool: ChunkSeq[u8], off: u64, len: u64) {
-    let count = tables.len() / 2;
+    let count = tables.len() / PAIR_WORDS;
     let mut at = count;
     for i in 0..count {
-        let o = order(in pool, off, len, cw(in tables, i *% 2), cw(in tables, i *% 2 +% 1));
+        let o = order(in pool, off, len, pair_offset(in tables, i), pair_length(in tables, i));
         if o == 1 {
             return;
         }
@@ -290,14 +327,12 @@ fn add_table(inout tables: ChunkSeq[u64], in pool: ChunkSeq[u8], off: u64, len: 
     tables.push(len);
     let mut j = count;
     while j > at {
-        let po = cw(in tables, j *% 2 -% 2);
-        let pl = cw(in tables, j *% 2 -% 1);
-        tables.try_set(j *% 2, po);
-        tables.try_set(j *% 2 +% 1, pl);
+        let po = pair_offset(in tables, j -% 1);
+        let pl = pair_length(in tables, j -% 1);
+        set_pair(inout tables, j, po, pl);
         j = j -% 1;
     }
-    tables.try_set(at *% 2, off);
-    tables.try_set(at *% 2 +% 1, len);
+    set_pair(inout tables, at, off, len);
 }
 
 // Appends `from[start .. end]` to `to`.
@@ -333,10 +368,10 @@ fn assemble(
     p = p +% 1;
     for k in 0..outputs {
         s.columns.push(SqlColumn {
-            noff: cw(in ready.words, p),
-            nlen: cw(in ready.words, p +% 1),
-            ty: cw(in ready.words, p +% 2),
-            nullable: cw(in ready.words, p +% 3) != 0,
+            noff: cw(in ready.words, p +% NAME_OFFSET),
+            nlen: cw(in ready.words, p +% NAME_LENGTH),
+            ty: cw(in ready.words, p +% TYPE_WORD),
+            nullable: cw(in ready.words, p +% NULLABLE_WORD) != 0,
         });
         p = p +% COLUMN_WORDS;
     }
@@ -355,13 +390,13 @@ fn assemble(
     s.prog.push(bindings);
     for k in 0..bindings {
         let at = k *% BIND_WORDS;
-        let tag = cw(in params.binds, at +% 2);
-        s.prog.push(cw(in params.binds, at) +% shift);
-        s.prog.push(cw(in params.binds, at +% 1));
+        let tag = cw(in params.binds, at +% BIND_TAG);
+        s.prog.push(cw(in params.binds, at +% NAME_OFFSET) +% shift);
+        s.prog.push(cw(in params.binds, at +% NAME_LENGTH));
         s.prog.push(tag);
-        let a = cw(in params.binds, at +% 3);
+        let a = cw(in params.binds, at +% BIND_FIRST);
         s.prog.push(if tag >= VALUE_TEXT { a +% shift } else { a });
-        s.prog.push(cw(in params.binds, at +% 4));
+        s.prog.push(cw(in params.binds, at +% BIND_SECOND));
     }
     s.prog.extend(in catalog.words.as_slice());
     s.data_at = s.prog.len();
@@ -400,10 +435,10 @@ pub fn sql_prepare(
     meta.push(declared);
     for k in 0..declared {
         let at = k *% DECL_WORDS;
-        meta.push(cw(in params.decls, at) +% shift);
-        meta.push(cw(in params.decls, at +% 1));
-        meta.push(cw(in params.decls, at +% 2));
-        meta.push(cw(in params.decls, at +% 3));
+        meta.push(cw(in params.decls, at +% NAME_OFFSET) +% shift);
+        meta.push(cw(in params.decls, at +% NAME_LENGTH));
+        meta.push(cw(in params.decls, at +% TYPE_WORD));
+        meta.push(cw(in params.decls, at +% NULLABLE_WORD));
     }
     let ready = prepare_q(
         in tabs.as_slice(),
@@ -429,13 +464,13 @@ pub fn sql_prepare(
 
 // The number of tables the statement reads.
 pub fn sql_table_count(in s: SqlStatement) -> u64 {
-    s.tables.len() / 2
+    s.tables.len() / PAIR_WORDS
 }
 
 // The name of the `k`th of them in name order.
 pub fn sql_table_name(in s: SqlStatement, k: u64) -> ChunkSeq[u8] {
-    let off = cw(in s.tables, k *% 2);
-    let len = cw(in s.tables, k *% 2 +% 1);
+    let off = pair_offset(in s.tables, k);
+    let len = pair_length(in s.tables, k);
     let mut name = ChunkSeq::new[u8]();
     for i in 0..len {
         name.push(s.text.try_get(off +% i).unwrap_or(0));
@@ -445,8 +480,8 @@ pub fn sql_table_name(in s: SqlStatement, k: u64) -> ChunkSeq[u8] {
 
 // Starts the rows of the `k`th table.
 pub fn sql_data_table(inout s: SqlStatement, k: u64) {
-    s.prog.push(cw(in s.tables, k *% 2));
-    s.prog.push(cw(in s.tables, k *% 2 +% 1));
+    s.prog.push(pair_offset(in s.tables, k));
+    s.prog.push(pair_length(in s.tables, k));
     s.count_at = s.prog.len();
     s.prog.push(0);
     s.table_rows = 0;
@@ -531,8 +566,8 @@ fn result(in s: SqlStatement, in q: Q) -> SqlRows {
     if q.err != 0 {
         return run;
     }
-    run.work = cw(in q.words, 0);
-    run.rows = cw(in q.words, 1);
+    run.work = cw(in q.words, RESULT_WORK);
+    run.rows = cw(in q.words, RESULT_ROWS);
     run.columns.extend(in s.columns.as_slice());
     append_words(inout run.values, in q.words, RESULT_HEAD, q.words.len());
     run.pool.extend(in s.text.as_slice());
@@ -553,13 +588,13 @@ pub fn sql_run_vectorized(sink s: SqlStatement, batch: u64) -> SqlRows {
     // The stale flag, mode, batch, data position and slot types, no
     // aggregates, and the output column types.
     let mut extra = ChunkSeq::new[u64]();
-    extra.push(0);
+    extra.push(NOT_STALE);
     extra.push(MODE_ROWS);
     extra.push(batch);
     extra.push(s.data_at);
     extra.push(s.slot_types.len());
     extra.extend(in s.slot_types.as_slice());
-    extra.push(0);
+    extra.push(NO_AGGREGATES);
     extra.push(s.columns.len());
     for i in 0..s.columns.len() {
         if let Option::Some(c) = s.columns.try_get(i) {
