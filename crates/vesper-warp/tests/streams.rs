@@ -572,6 +572,11 @@ fn crypto_streams_reassemble_per_space() {
         !c.crypto_has_data(PnSpace::ApplicationData),
         "all acknowledged after the retransmission"
     );
+    assert_eq!(
+        c.crypto_write(PnSpace::ApplicationData, &msg),
+        4096,
+        "acknowledgements freed the send buffer"
+    );
     // The handshake spaces' buffers are independent.
     let mut buf = [0u8; 1200];
     let (n, off, len) = c.crypto_write_frame(PnSpace::Handshake, &mut buf).unwrap();

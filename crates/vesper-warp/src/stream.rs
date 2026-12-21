@@ -714,10 +714,13 @@ fn from_stats(s: ps::StreamStats) -> StreamStats {
     }
 }
 
+const PN_SPACE_INITIAL: u64 = PnSpace::Initial.index() as u64;
+const PN_SPACE_HANDSHAKE: u64 = PnSpace::Handshake.index() as u64;
+
 fn pn_space_from_u64(space: u64) -> PnSpace {
     match space {
-        0 => PnSpace::Initial,
-        1 => PnSpace::Handshake,
+        PN_SPACE_INITIAL => PnSpace::Initial,
+        PN_SPACE_HANDSHAKE => PnSpace::Handshake,
         _ => PnSpace::ApplicationData,
     }
 }
