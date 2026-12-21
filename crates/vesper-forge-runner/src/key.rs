@@ -33,6 +33,7 @@ pub const RUNNER_NAME: &str = "vesper-forge-runner";
 /// Derivation input naming the exact component bytes.
 pub(crate) const COMPONENT_INPUT: &str = "component";
 /// Derivation input naming the canonical flat invocation.
+#[cfg(any(not(vesper_port), test))]
 const INVOCATION_INPUT: &str = "invocation";
 /// Prefix of the derivation input naming each input snapshot, followed by
 /// its guest path.
@@ -45,6 +46,7 @@ pub fn canonical_invocation(invocation: &Invocation) -> Vec<u8> {
     serde_json::to_vec(invocation).expect("invocation serialization is infallible")
 }
 
+#[cfg(not(vesper_port))]
 pub(crate) fn derivation_inputs(
     request: &MacroRequest,
     identity: &HostIdentity,
@@ -73,6 +75,49 @@ pub(crate) fn derivation_inputs(
         .with_input(INVOCATION_INPUT, invocation);
     for (guest, tree) in mounts {
         d = d.with_input(format!("{MOUNT_INPUT_PREFIX}{guest}"), *tree);
+    }
+    d
+}
+
+#[cfg(vesper_port)]
+pub(crate) fn derivation_inputs(
+    request: &MacroRequest,
+    identity: &HostIdentity,
+    component: ObjectId,
+    invocation: ObjectId,
+    mounts: &[(String, ObjectId)],
+) -> DerivationInputs {
+    let runner = port_runner_name();
+    let mut d = DerivationInputs::new(Domain::Artifact, &runner, &identity.runner_version);
+    let mut opt = |k: &str, v: String| {
+        d.options.insert(k.to_owned(), v);
+    };
+    opt(
+        &port_base_option_key(BASE_OPT_KEY_SCHEMA),
+        port_format_u64(KEY_SCHEMA_VERSION as u64),
+    );
+    opt(
+        &port_base_option_key(BASE_OPT_STEP),
+        request.kind.as_str().into(),
+    );
+    opt(
+        &port_base_option_key(BASE_OPT_NETWORK),
+        port_network_denied_value(),
+    );
+    for (k, v) in identity.key_options() {
+        opt(k, v);
+    }
+    for (k, v) in determinism_options(&request.determinism) {
+        opt(&k, v);
+    }
+    for (k, v) in limit_options(&request.limits) {
+        opt(&k, v);
+    }
+    d = d
+        .with_input(port_input_name(INPUT_COMPONENT), component)
+        .with_input(port_input_name(INPUT_INVOCATION), invocation);
+    for (guest, tree) in mounts {
+        d = d.with_input(port_format_mount_input(guest), *tree);
     }
     d
 }
@@ -119,6 +164,67 @@ fn port_limit_key(index: u8) -> String {
     let len = crate::ported::binding::forge_limit_option_key(index, &mut buf) as usize;
     debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
     String::from_utf8(buf[..len].to_vec()).expect("Vesper key output is ASCII")
+}
+
+#[cfg(vesper_port)]
+const BASE_OPT_KEY_SCHEMA: u8 = 0;
+#[cfg(vesper_port)]
+const BASE_OPT_STEP: u8 = 1;
+#[cfg(vesper_port)]
+const BASE_OPT_NETWORK: u8 = 2;
+#[cfg(vesper_port)]
+const INPUT_COMPONENT: u8 = 0;
+#[cfg(vesper_port)]
+const INPUT_INVOCATION: u8 = 1;
+
+#[cfg(vesper_port)]
+fn port_runner_name() -> String {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let len = crate::ported::binding::forge_runner_name(&mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper runner name is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_network_denied_value() -> String {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let len = crate::ported::binding::forge_network_denied_value(&mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper network value is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_base_option_key(index: u8) -> String {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let len = crate::ported::binding::forge_base_option_key(index, &mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper base option key is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_input_name(index: u8) -> String {
+    let mut buf = [0u8; MAX_KEY_BYTES];
+    let len = crate::ported::binding::forge_input_name(index, &mut buf) as usize;
+    debug_assert!(len > 0 && len <= MAX_KEY_BYTES);
+    String::from_utf8(buf[..len].to_vec()).expect("Vesper input name is ASCII")
+}
+
+#[cfg(vesper_port)]
+fn port_format_mount_input(guest: &str) -> String {
+    let cap = MOUNT_INPUT_PREFIX.len() + guest.len();
+    let mut buf = vec![0u8; cap];
+    let len = crate::ported::binding::forge_format_mount_input(guest, &mut buf) as usize;
+    debug_assert_eq!(len, cap);
+    String::from_utf8(buf[..len].to_vec()).expect("mount input is valid UTF-8")
+}
+
+#[cfg(all(test, vesper_port))]
+fn port_json_escape_string(src: &str) -> String {
+    let expected_len = crate::ported::binding::forge_json_escape_len(src) as usize;
+    let mut buf = vec![0u8; expected_len];
+    let written = crate::ported::binding::forge_json_escape_bytes(src, &mut buf) as usize;
+    assert_eq!(written, expected_len);
+    String::from_utf8(buf[..written].to_vec()).expect("JSON escaped output is valid UTF-8")
 }
 
 #[cfg(not(vesper_port))]
@@ -320,6 +426,69 @@ mod port_differential {
         }
         assert_eq!(
             crate::ported::binding::forge_limit_option_key(limit_keys.len() as u8, &mut buf),
+            0
+        );
+    }
+
+    #[test]
+    fn key_inputs_match_rust_reference() {
+        assert_eq!(port_runner_name(), RUNNER_NAME);
+        assert_eq!(port_network_denied_value(), "denied");
+
+        let base_keys = ["vfr.key-schema", "vfr.step", "vfr.network"];
+        for (i, expected) in base_keys.iter().enumerate() {
+            assert_eq!(&port_base_option_key(i as u8), expected);
+        }
+        let mut buf = [0u8; MAX_KEY_BYTES];
+        assert_eq!(
+            crate::ported::binding::forge_base_option_key(base_keys.len() as u8, &mut buf),
+            0
+        );
+
+        let inputs = [COMPONENT_INPUT, INVOCATION_INPUT];
+        for (i, expected) in inputs.iter().enumerate() {
+            assert_eq!(&port_input_name(i as u8), expected);
+        }
+        assert_eq!(
+            crate::ported::binding::forge_input_name(inputs.len() as u8, &mut buf),
+            0
+        );
+
+        for guest in ["/", "/in", "/workspace/src/lib.ves", "/a/b/c"] {
+            assert_eq!(
+                port_format_mount_input(guest),
+                format!("{MOUNT_INPUT_PREFIX}{guest}")
+            );
+        }
+        let mut small = [0u8; 3];
+        assert_eq!(
+            crate::ported::binding::forge_format_mount_input("/in", &mut small),
+            0
+        );
+    }
+
+    #[test]
+    fn json_escape_matches_serde_json() {
+        let cases = [
+            "",
+            "hello",
+            "quote\"and\\slash",
+            "line1\nline2\r\ntab\there",
+            "bs\x08ff\x0cnul\x00unit\x1f",
+            "utf8: café 🚀",
+        ];
+        for src in cases {
+            let serde_quoted = serde_json::to_string(src).expect("serde_json string infallible");
+            let expected = &serde_quoted[1..serde_quoted.len() - 1];
+            assert_eq!(
+                port_json_escape_string(src),
+                expected,
+                "json escape mismatch for {src:?}"
+            );
+        }
+        let mut tiny = [0u8; 1];
+        assert_eq!(
+            crate::ported::binding::forge_json_escape_bytes("a\nb", &mut tiny),
             0
         );
     }
