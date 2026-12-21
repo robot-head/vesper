@@ -8,6 +8,7 @@
 
 use @vesper-std/fs::{IoError, error_text, read_path};
 use @vesper/ebpf-check::text::{put, put_bytes, put_i64, put_u64};
+use super::{ATTR_SIZE, BYTE_BITS, BYTE_MASK, EACCES, ENOSYS, EPERM, U32_BYTES, U64_BYTES};
 
 // `bpf(2)` runtime commands.
 pub const BPF_MAP_LOOKUP_ELEM: i64 = 1;
@@ -15,18 +16,8 @@ pub const BPF_MAP_UPDATE_ELEM: i64 = 2;
 pub const BPF_PROG_TEST_RUN: i64 = 10;
 pub const BPF_OBJ_GET_INFO_BY_FD: i64 = 15;
 
-// `union bpf_attr` prefix size and integer byte widths.
-const ATTR_SIZE: u64 = 144;
-const U32_BYTES: u64 = 4;
-const U64_BYTES: u64 = 8;
-const BYTE_BITS: u64 = 8;
-const BYTE_MASK: u64 = 255;
-
-// Linux errno values interpreted by the runtime helpers.
-const EPERM: i64 = 1;
+// Linux errno value interpreted only by map lookup helpers.
 const ENOENT: i64 = 2;
-const EACCES: i64 = 13;
-const ENOSYS: i64 = 38;
 
 // `BPF_MAP_LOOKUP_ELEM` / `BPF_MAP_UPDATE_ELEM` attribute offsets.
 const MAP_ELEM_FD_AT: u64 = 0;
@@ -181,6 +172,9 @@ fn get_u32(in buf: Slice[u8], at: u64) -> u64 {
 }
 
 fn bpf_with_attr(cmd: i64, sink a: ChunkSeq[u8]) -> BpfReply eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return BpfReply { r: 0 -% ENOSYS, attr: a };
+    }
     let mut pinned = Pinned { data: a };
     let (r, errno) = EbpfSys::syscall(EbpfSys::SYS_BPF, cmd, inout pinned);
     let Pinned { data: back } = pinned;
@@ -281,7 +275,7 @@ pub fn parse_possible_cpus(in text: Slice[u8]) -> Result[u64, RuntimeFault] {
                 return Result::Err(RuntimeFault {
                     kind: RUNTIME_FAULT_INVALID,
                     errno: 0,
-                    text: msg
+                    text: msg,
                 });
             },
         };
@@ -351,10 +345,8 @@ pub fn map_info(map_fd: i64) -> Result[MapInfo, RuntimeFault] eff [Ffi[EbpfSys]]
 // `BPF_MAP_LOOKUP_ELEM`: validates `key` against the kernel's map info, sizes
 // per-CPU value buffers with 8-byte stride alignment times `possible_cpus()`,
 // and returns `Ok(None)` when the kernel reports `ENOENT`.
-pub fn map_lookup(
-    map_fd: i64,
-    in key: Slice[u8],
-) -> Result[Option[ChunkSeq[u8]], RuntimeFault] eff [Ffi[EbpfSys], Ffi[StdFs]] {
+pub fn map_lookup(map_fd: i64, in key: Slice[u8]) -> Result[Option[ChunkSeq[u8]], RuntimeFault]
+    eff [Ffi[EbpfSys], Ffi[StdFs]] {
     let info = match map_info(map_fd) {
         Result::Ok(i) => i,
         Result::Err(f) => return Result::Err(f),
@@ -499,10 +491,8 @@ pub fn prog_test_run_ctx(
 }
 
 // Run a loaded XDP program once over `packet` without a context buffer.
-pub fn prog_test_run(
-    prog_fd: i64,
-    in packet: Slice[u8]
-) -> Result[TestRun, RuntimeFault] eff [Ffi[EbpfSys]] {
+pub fn prog_test_run(prog_fd: i64, in packet: Slice[u8]) -> Result[TestRun, RuntimeFault]
+    eff [Ffi[EbpfSys]] {
     prog_test_run_ctx(prog_fd, in packet, false, in "".as_bytes())
 }
 
@@ -522,6 +512,9 @@ pub fn cpu_set_mask(cpu: u64) -> Option[ChunkSeq[u8]] {
 
 // Pin the calling thread to `cpu` via `sched_setaffinity(2)`.
 pub fn pin_to_cpu(cpu: u64) -> Result[bool, RuntimeFault] eff [Ffi[EbpfSys]] {
+    if EbpfSys::IS_LINUX == 0 {
+        return Result::Err(fault_unavailable(ENOSYS));
+    }
     let mask = match cpu_set_mask(cpu) {
         Option::Some(m) => m,
         Option::None => {
@@ -552,6 +545,9 @@ pub struct MappedRing {
 impl MappedRing {
     // Map ring buffer `map_fd` of `size` data bytes.
     pub fn new(map_fd: i64, size: u64) -> Result[MappedRing, RuntimeFault] eff [Ffi[EbpfSys]] {
+        if EbpfSys::IS_LINUX == 0 {
+            return Result::Err(fault_unavailable(ENOSYS));
+        }
         let raw_page = EbpfSys::sysconf(EbpfSys::SC_PAGESIZE);
         if raw_page <= 0 {
             return Result::Err(fault_invalid(in "page size".as_bytes()));
