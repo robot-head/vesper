@@ -29,7 +29,6 @@ STAGE2_OBJECTS = [
     "hybrid_native_backend",
     "highlight",
     "ignis",
-    "silicon",
     "kit",
     "pilot",
     "port_build",
