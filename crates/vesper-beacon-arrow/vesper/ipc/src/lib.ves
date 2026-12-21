@@ -28,6 +28,7 @@ use @vesper/beacon-arrow::fb::{Fb, fb_new, padding};
 use @vesper/beacon-arrow::ipc::{framed_len, message, write_eos, write_framed};
 use @vesper/beacon-arrow::ipc_read::{
     check_buffer_desc,
+    check_buffer_width,
     check_field_node,
     compressed_buf_len,
     parse_ipc_message_prefix,
@@ -44,7 +45,7 @@ use @vesper/flux-compression::CompressionError;
 use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
 use self::columns::{Dictionaries, assemble, begin, dictionaries, finish};
 use self::plan::{Payload, TRACE_BYTES, otap_schema};
-use self::schema::{Column, Layout, Type, dictionary, empty, schema};
+use self::schema::{Column, Layout, Type, dictionary, empty, schema, skim_metadata};
 use self::table::{ColumnTable, Field, NULL_ENTRY, NULL_SLOT, Slot};
 
 const PREFIX: u64 = 8;
@@ -243,6 +244,17 @@ fn column(
     }
     let data = range(in ranges, cursor);
     cursor = cursor +% 1;
+    // A buffer of numbers or offsets holds a whole number of them.
+    let element = if keys {
+        col.key_width
+    } else if col.tag == Type::Boolean {
+        BYTE
+    } else if col.width != 0 {
+        col.width
+    } else {
+        WORD
+    };
+    check(check_buffer_width(data.len, element) == 0);
     if keys {
         check(col.loaded && data.len >= rows *% col.key_width);
         for i in 0..rows {
@@ -339,7 +351,8 @@ fn batch(inout s: Stream, in m: Slice[u8], root: u64, in body: Slice[u8], inout 
     if s.rows > s.row_limit {
         s.fault = FAULT_ROW_LIMIT;
     }
-    check(s.rows <= s.row_limit && target(in m, t, FIFTH) == 0);
+    // View columns are not read, so a batch may only state no variadic buffers.
+    check(s.rows <= s.row_limit && vector(in m, t, FIFTH, LONG).len == 0);
     let nodes = vector(in m, t, SECOND, PAIR_BYTES);
     let buffers = vector(in m, t, THIRD, PAIR_BYTES);
     check(nodes.len == count && buffers.len <= MAX_BUFFERS);
@@ -463,7 +476,9 @@ fn consume(inout s: Stream, in input: Slice[u8]) -> u64 eff [Fail[Error]] {
         s.fault = FAULT_TRUNCATED;
     }
     check(length <= input.len() -% start);
-    check(scalar(in m, root, FIRST, SHORT, 0) == V5 && target(in m, root, FIFTH) == 0);
+    check(scalar(in m, root, FIRST, SHORT, 0) == V5);
+    // A message's own metadata is checked and not kept.
+    skim_metadata(in m, root, FIFTH);
     check(header != 0 && length <= MAX_BODY);
     let end = start +% length;
     let mut fb = fb_new(INITIAL_CAPACITY);
