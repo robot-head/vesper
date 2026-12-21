@@ -583,11 +583,43 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
             ],
         ),
+        struct(
+            name = "scene_package",
+            directory = "vesper/scene",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis:scene-contract_package",
+                "//packages/vesper-std/fmt:package",
+            ],
+        ),
+        struct(
+            name = "stream_package",
+            directory = "vesper/stream",
+            deps = [
+                "//crates/vesper-ignis-vulkan:scene_package",
+                "//crates/vesper-pulse/vesper:package",
+            ],
+        ),
+        struct(
+            name = "stream-probe_package",
+            directory = "vesper/stream-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:scene_package",
+                "//crates/vesper-ignis-vulkan:stream_package",
+                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-std/fs:package",
+            ],
+            vsys = ["libc.vsys"],
+        ),
     ],
     "crates/vesper-ignis": [
         struct(
             name = "port_package",
             directory = "vesper",
+        ),
+        struct(
+            name = "scene-contract_package",
+            directory = "vesper/scene-contract",
         ),
         struct(
             name = "shader_package",
