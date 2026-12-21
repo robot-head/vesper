@@ -1700,6 +1700,42 @@ const GRAPH_TEXT_END: u64 = 4;
 const UNLOCATED_FILE: Str = "Loom.toml";
 
 // `words` as little-endian bytes.
+// What the session keeps of an assembled stream: the merged module, the
+// qualified pairs and the sugar regions' bytes.
+struct KeptAssembled {
+    module: Ast,
+    pairs: ChunkSeq[u8],
+    sugar: ChunkSeq[u8],
+}
+
+// The three, copied above the stream's garbage (its word bytes, the
+// per-module trees and their reads) and back down over it. A heap without
+// Stage 2's marks, or a copy that would overlap its source, keeps the
+// garbage.
+fn kept_assembled(
+    base: u64,
+    sink module: Ast,
+    in pairs: Slice[u8],
+    in sugar: Slice[u8],
+) -> KeptAssembled {
+    let top = stage2_heap_mark();
+    let mut high_pairs = ChunkSeq::with_capacity[u8](pairs.len());
+    high_pairs.extend(in pairs);
+    let mut high_sugar = ChunkSeq::with_capacity[u8](sugar.len());
+    high_sugar.extend(in sugar);
+    let high = ast_clone_in_heap(in module);
+    let need = stage2_heap_mark() -% top;
+    if base == NO_HEAP_MARK || top < base || need > (top -% base) {
+        return KeptAssembled { module, pairs: high_pairs, sugar: high_sugar };
+    }
+    stage2_heap_reset(base);
+    let mut low_pairs = ChunkSeq::with_capacity[u8](high_pairs.len());
+    low_pairs.extend(in high_pairs.as_slice());
+    let mut low_sugar = ChunkSeq::with_capacity[u8](high_sugar.len());
+    low_sugar.extend(in high_sugar.as_slice());
+    KeptAssembled { module: ast_clone_in_heap(in high), pairs: low_pairs, sugar: low_sugar }
+}
+
 fn word_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     bytes.resize(words.len() *% WORD_BYTES, 0);
@@ -3386,6 +3422,9 @@ impl HostSession {
         // The graph's own bytes, which the checks after the load read.
         self.graph.clear();
         self.graph.extend(in graph);
+        // Everything below is garbage once the merged module is built but
+        // for what the session keeps (`kept_assembled`).
+        let base = stage2_heap_mark();
         let bytes_seq = word_bytes(in words);
         let bytes = bytes_seq.as_slice();
         let mut r = word_reader();
@@ -3425,16 +3464,29 @@ impl HostSession {
             put_len_bytes(inout pairs, in shown.as_slice());
         }
         let count = r.word(in bytes);
-        if regions != NO_SUGAR_ORIGINS {
-            self.sugar.extend(in sugar.as_slice());
-        }
         if count == 0 {
             self.vsys = graph_vsys_count(in graph) != 0;
             self.packaged = true;
+            let sorted = sorted_pairs(in pairs.as_slice(), in spans.as_slice());
+            let kept_sugar = if regions != NO_SUGAR_ORIGINS {
+                sugar
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            let kept = kept_assembled(
+                base,
+                sink merged,
+                in sorted.as_slice(),
+                in kept_sugar.as_slice(),
+            );
             self.merged.clear();
-            self.merged.push(sink merged);
-            self.pairs = sorted_pairs(in pairs.as_slice(), in spans.as_slice());
+            self.merged.push(sink kept.module);
+            self.pairs = kept.pairs;
+            self.sugar.extend(in kept.sugar.as_slice());
             return PASS_DONE;
+        }
+        if regions != NO_SUGAR_ORIGINS {
+            self.sugar.extend(in sugar.as_slice());
         }
         // `package_diagnostics_json`'s stream, and the terminal report.
         let mut stream: ChunkSeq[u8] = ChunkSeq::new[u8]();
