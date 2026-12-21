@@ -6,11 +6,10 @@
 
 Loom consumers import `@vesper/warp-tls`. The Rust crate `vesper-warp-tls` in [`tools/warp-oracles`](../../tools/warp-oracles/README.md) links it through the generated ABI and checks the committed binding against compiler output, for the comparisons with rustls and Quinn, which run by hand. Its default `vesper-endpoint` feature provides `vesper_warp_tls::endpoint` without rustls or the Rust Warp crypto crate; `rustls-compat` adds the rustls-based API.
 
-[The direct consumer test](../../tools/warp-oracles/vesper-warp-tls/tests/endpoint_standalone.rs) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate and confirms the handshake with a protected packet. It runs each supported cipher and checks cleanup after each connection.
+The handshake check in [`packages/vesper-prism-warp-live-check`](../vesper-prism-warp-live-check/src/handshake.ves) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate, with and without a client certificate, and confirms the handshake with a protected packet. It runs each supported cipher.
 
 ```text
-cd tools/warp-oracles
-cargo test -p vesper-warp-tls --test endpoint_standalone
+aspect acceptance test-host-packages --probe warp-live-check
 ```
 
 ## Profile and ownership
