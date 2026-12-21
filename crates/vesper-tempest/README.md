@@ -26,8 +26,8 @@ of the replication engine.
 `packages/vesper-tempest-coordinator` (`@vesper-test/tempest-coordinator`) is
 the same coordinator written in Vesper: process spawn, loopback TCP with
 4-byte length-prefixed JSON frames, the epoch schedule, the Raft checker and
-the Elle check. It drives the replica processes of this crate, so it takes the
-replica executable as its first argument.
+the Elle check. It takes the replica executable as its first argument: the
+`--replica` mode of this crate's binary or the Vesper replica below.
 
 ```text
 vesper build packages/vesper-tempest-coordinator -o vesper-tempest-coordinator
@@ -36,8 +36,7 @@ vesper-tempest-coordinator target/debug/vesper-tempest 5 1 history.bin
 
 `tests/vesper_swarm.rs` runs both coordinators over the same replicas for all
 three cluster sizes and seeds 0 through 63 and `u64::MAX`, and requires equal
-reports and byte-equal histories. The replica stays here because its Quarry
-table requests need the Rust `Store<FsDevice>`.
+reports and byte-equal histories.
 
 ## Vesper replica
 
