@@ -31,7 +31,7 @@ Each row describes the cases in that suite, including checks that require Rust.
 
 ## Recorded host calls
 
-[`@vesper-test/nexus-run`](../../../packages/vesper-nexus-run-replay) holds the host calls the Components, Scheduling and SimPulse suites make into this package, with the results Wasmtime and SimPulse confirmed. The executables `tests/executable/nexus-run-1` to `nexus-run-4` make the calls again and fail on a different result, and `aspect acceptance test-goldens` runs them. The calls of one host or job run in order on one handle. The replays cover 35 exports. One `wasm_run_plan` call with more than 65,536 choices is not recorded, because its arguments exceed the 1 MiB package limit.
+[`@vesper-test/nexus-run`](../../../packages/vesper-nexus-run-replay) holds the host calls the Components, Scheduling and SimPulse suites make into this package, with the results Wasmtime and SimPulse confirmed. The executables `tests/executable/nexus-run-1` to `nexus-run-4` make the calls again and fail on a different result, and `aspect acceptance test-goldens` runs them. The calls of one host or job run in order on one handle. The replays cover 35 exports. `tests/executable/nexus-limits` checks two limits no recorded call reaches: a scheduler plan of 65,536 offers runs and one of 65,537 is refused, and a resource table retires a slot at its last generation.
 
 ## Additional differential coverage
 
