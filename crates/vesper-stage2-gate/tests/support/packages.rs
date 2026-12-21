@@ -569,6 +569,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
     ),
+    (
+        "vesper-nexus-ring-replay",
+        "aspect acceptance test-goldens builds it into the nexus ring replays in tests/executable",
+    ),
     ("vesper-prism-bytes", H3_BUILDS),
     ("vesper-prism-connection", PRISM_PORTS),
     ("vesper-prism-decoder", PRISM_PORTS),
