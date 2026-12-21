@@ -7028,7 +7028,7 @@ fn main() -> u64 {
     align: (left, left, left),
     table.header([*Chapter*], [*Subsystem*], [*Package, Implementation Boundary, and Security / Hardware Guarantees*]),
     [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`crates/vesper-silicon/vesper`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
-    [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`crates/vesper-ebpf/vesper` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
+    [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`packages/vesper-ebpf` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
     [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
     [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
     [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`packages/vesper-aegis`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
@@ -7199,7 +7199,7 @@ theorem step_conserves_total (op : Op) (s : State) :
 <ch-25>
 #chapter-deck[Pre-Flight Analysis, Packet Views, Stack Bounds, and Kernel Admission]
 
-*Vesper eBPF* (`@vesper/ebpf`, self-hosted in `crates/vesper-ebpf/vesper` with direct `bpf()` syscalls via `.vsys`) targets Linux kernel programs for XDP packet processing, `tc` traffic control, and `tracepoint`/`LSM` probes. Pre-flight checks align linear resource accounting, `wire struct` views, bounded iteration, and 512-byte stack analysis with the kernel verifier's rules. The Linux kernel verifier remains authoritative at `BPF_PROG_LOAD`; compile-time checks do not imply acceptance for every compiled program.
+*Vesper eBPF* (`@vesper/ebpf`, self-hosted in `packages/vesper-ebpf` with direct `bpf()` syscalls via `.vsys`) targets Linux kernel programs for XDP packet processing, `tc` traffic control, and `tracepoint`/`LSM` probes. Pre-flight checks align linear resource accounting, `wire struct` views, bounded iteration, and 512-byte stack analysis with the kernel verifier's rules. The Linux kernel verifier remains authoritative at `BPF_PROG_LOAD`; compile-time checks do not imply acceptance for every compiled program.
 
 === 28.1 Kernel Verifier Compliance, XDP Bounds, and RingBuf Guarantees
 <ch-25-1>
@@ -7356,7 +7356,7 @@ theorem syn_mitigator_never_drops_ack_packets (thr : Nat) (c : Counts) (p : List
 
 === 28.5 Pre-Flight Abstract eBPF Verifier (`@vesper/ebpf`)
 <ch-25-5>
-`@vesper/ebpf` (`crates/vesper-ebpf/vesper`) implements CO-RE BTF relocation emission, the user-space eBPF bytecode interpreter, and the Stage 5 pre-flight abstract verifier in Vesper, invoking Linux `bpf()` syscalls directly via `.vsys`. Mirroring `kernel/bpf/verifier.c` over `R0`--`R10`, the pre-flight abstract interpreter enforces the 512-byte cumulative stack ceiling, tracks `[min_u64, max_u64]` scalar intervals and `PTR_TO_PACKET` validated byte prefixes (clearing packet bounds on packet-resizing helper calls), and checks that the live kernel reference set (`ref_obj_id` for `bpf_ringbuf_reserve` and socket lookups) is empty at every `BPF_EXIT`.
+`@vesper/ebpf` (`packages/vesper-ebpf`) implements CO-RE BTF relocation emission, the user-space eBPF bytecode interpreter, and the Stage 5 pre-flight abstract verifier in Vesper, invoking Linux `bpf()` syscalls directly via `.vsys`. Mirroring `kernel/bpf/verifier.c` over `R0`--`R10`, the pre-flight abstract interpreter enforces the 512-byte cumulative stack ceiling, tracks `[min_u64, max_u64]` scalar intervals and `PTR_TO_PACKET` validated byte prefixes (clearing packet bounds on packet-resizing helper calls), and checks that the live kernel reference set (`ref_obj_id` for `bpf_ringbuf_reserve` and socket lookups) is empty at every `BPF_EXIT`.
 
 
 == 29. Vesper Aether: PVH Unikernels and Clone-Safe KVM MicroVMs
