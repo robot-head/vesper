@@ -1,0 +1,127 @@
+"""Compare the SH7 Wasm and native CLI with the independent reference."""
+
+load("./lib/process.axl", "check", "command", "scratch_dir")
+load("./sh7-corpus.axl", "qualify_corpus")
+load("./sh7-cross.axl", "compare_objects", "cross_inputs", "qualify_cross")
+
+_TEST = "tests/integration/port-executable"
+_HOST = "x86_64-unknown-linux-gnu"
+_UNSUPPORTED = "aarch64-unknown-none"
+_BARE = ["riscv64imac-unknown-none-elf", "aarch64-unknown-none-elf", _UNSUPPORTED]
+_RUN = "rust_free_run_matches_reference"
+_NAMES = "rust_free_check_localizes_large_qualified_name_sets"
+_PREVIEW = "usage_mode_preview_matches_rust_under_wasi"
+_JIT = "package_jit"
+_OBJECT = "rust_free_vesper_emit_object_matches_rust"
+_SPLIT = "rust_free_vesper_emit_split_optimizer_flags_match_rust"
+_BARE_CASE = "rust_free_vesper_emit_bare_metal_triples_match_rust"
+_CLIF = "rust_free_vesper_emit_clif_matches_rust"
+_FLAGS = ["", "--no-ast-opt", "--no-ir-opt", "--no-opt"]
+_FIB = 55
+_FISSION = 42
+_ENTRY = "fission.ves"
+_NO_LINKER = "vesper: could not invoke native linker 'cc': "
+_CANDIDATE = "VESPER_HARNESS_CANDIDATE"
+_CASE = "VESPER_TEST_CASE"
+_OUTPUT = "VESPER_HARNESS_OUTPUT"
+
+def _answer(ctx, root, obj, expected):
+    binary = obj + ".exe"
+    check(ctx, "cc", [obj, "-o", binary, "-lm"], root)
+    output = command(ctx, binary, [], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if output.status.code != expected:
+        fail("%s: expected exit %d, got %s" % (binary, expected, output.status.code))
+    return output.stdout, output.stderr
+
+def _fission(ctx, root, runtime, cli, reference):
+    sample = root + "/examples/continuation_fission"
+    batch = ctx.std.fs.read_to_string(sample + "_batch.ves")
+    stateful = batch
+    for before, after in [
+        ("handle Checkpoint in {", "handle Checkpoint state counter = 0u64 in {"),
+        ("return value => value", "return (value, counter) => value +% counter"),
+        ("poll(abort, k)", "poll(abort, counter, k)"),
+        ("k.resume(35u64)", "k.resume(33u64, counter +% 1u64)"),
+    ]:
+        if before not in stateful:
+            fail("missing fission fixture input: " + before)
+        stateful = stateful.replace(before, after)
+    sources = [ctx.std.fs.read_to_string(sample + ".ves"), batch, stateful]
+    for source in sources:
+        work = scratch_dir(ctx, "sh7-fission-")
+        ctx.std.fs.write(work + "/" + _ENTRY, source)
+        ctx.std.fs.create_dir_all(work + "/tmp")
+        built = command(ctx, runtime, [
+            "run", "--dir", work + "::/w", "--env", "TMPDIR=/w/tmp",
+            "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", cli,
+            "build", "/w/" + _ENTRY, "-o", "/w/stage2", "--target", _HOST,
+        ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+        # WASI cannot launch cc. A front-end error or a missing object is
+        # not the expected failure, even if the exit status is the same.
+        if built.status.code != 1 or not built.stderr.startswith(_NO_LINKER):
+            fail("Expected the WASI linker diagnostic, got " + built.stderr)
+        actual = _answer(ctx, work, work + "/stage2.vesper.o", _FISSION)
+        binary = work + "/reference"
+        check(ctx, reference, ["build", _ENTRY, "-o", binary], work)
+        oracle = command(ctx, binary, [], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if oracle.status.code != _FISSION or actual[0] != oracle.stdout:
+            fail("linked fission image output differs")
+    return len(sources)
+
+def qualify_executables(ctx, root, candidate, env):
+    """Check behavior that needs both live compilers or a WASI preopen."""
+    work = scratch_dir(ctx, "sh7-executable-")
+    driver = work + "/check"
+    check(ctx, candidate, ["build", _TEST, "-o", driver], root)
+    fixtures = root + "/tests/fixtures"
+    packages = fixtures + "/stage2_executable"
+    configured = env.get("WASMTIME_BIN", "wasmtime")
+    runtime = configured if "/" in configured else ctx.std.process.which(configured)
+    if not runtime:
+        fail("SH7 executable comparisons require Wasmtime")
+    cli = env["VESPER_STAGE2_CLI"]
+    reference = env["VESPER_PORT_COMPILER"]
+    inputs = {
+        "VESPER_HARNESS_REFERENCE": reference,
+        "VESPER_HARNESS_FIXTURES": fixtures,
+        "VESPER_HARNESS_BACKEND": "sh7",
+        "VESPER_HARNESS_WASMTIME": runtime,
+        "VESPER_HARNESS_SOURCE": packages + "/single/fibonacci.ves",
+    }
+    invocations = [_RUN, _NAMES, _PREVIEW, _JIT]
+    for case in invocations:
+        directory = scratch_dir(ctx, "sh7-invoke-")
+        if case == _RUN:
+            for name in ["hello", "fib", "unit"]:
+                ctx.std.fs.create_dir_all(directory + "/" + name + "/src")
+                for file in ["Loom.toml", "src/lib.ves"]:
+                    relative = "/" + name + "/" + file
+                    ctx.std.fs.copy(packages + relative, directory + relative)
+        inputs[_CASE] = case
+        inputs[_CANDIDATE] = candidate if case == _JIT else cli
+        inputs[_OUTPUT] = directory
+        check(ctx, driver, [], root, inputs)
+    inputs[_CANDIDATE] = cli
+    cross = cross_inputs(ctx, root)
+    cases = [(_OBJECT, _HOST, ""), (_CLIF, _HOST, "")]
+    cases.extend([(_SPLIT, _HOST, flag) for flag in _FLAGS])
+    cases.extend([(_BARE_CASE, target, "") for target in _BARE])
+    for case, target, flag in cases:
+        directory = scratch_dir(ctx, "sh7-emit-")
+        inputs[_CASE] = case
+        inputs[_OUTPUT] = directory
+        inputs["VESPER_HARNESS_TARGET"] = target
+        inputs["VESPER_HARNESS_OPTIMIZER"] = flag
+        check(ctx, driver, [], root, inputs)
+        if case == _CLIF or target == _UNSUPPORTED:
+            continue
+        left = directory + "/stage2.o"
+        right = directory + "/native.o"
+        compare_objects(ctx, root, cross, target, left, right)
+        if target == _HOST and _answer(ctx, directory, left, _FIB) != _answer(ctx, directory, right, _FIB):
+            fail("linked Fibonacci image differs: " + flag)
+    count = len(invocations) + len(cases)
+    count += _fission(ctx, root, runtime, cli, reference)
+    count += qualify_cross(ctx, root, candidate, reference, env["VESPER_EXE_BUILDER"], cross)
+    count += qualify_corpus(ctx, root, cross, candidate, reference)
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % count)

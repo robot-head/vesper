@@ -472,27 +472,10 @@ pub fn trap_message(scratch: &Path, library: &str) -> Option<String> {
     Some(text).filter(|t| !t.is_empty())
 }
 
-mod cache;
-/// What `vesper-link-record` (src/bin/vesper-link-record.rs) writes, and
-/// where, for tests that read it back.
-pub mod link_record {
-    /// The environment variable that names the directory it records under.
-    pub const RECORD_DIR_ENV: &str = "VESPER_LINK_RECORD";
-    /// One line per compile, its arguments joined by [`ARGUMENT_SEPARATOR`].
-    pub const COMPILES_FILE: &str = "compiles.txt";
-    /// The link's first argument (the compiler's object), copied.
-    pub const LINK_OBJECT_FILE: &str = "link.o";
-    /// The link's arguments, one per line.
-    pub const LINK_ARGS_FILE: &str = "link.args";
-    pub const ARGUMENT_SEPARATOR: &str = "\t";
-    /// The C driver's flags the recorder tells a compile from a link by, and
-    /// finds its output by.
-    pub const COMPILE_FLAG: &str = "-c";
-    pub const OUTPUT_FLAG: &str = "-o";
-}
 /// Object comparison across `.text` sectionings (an executable's per-function
 /// sections against one `.text`).
 pub mod backend;
+mod cache;
 pub mod elf_compare;
 pub(crate) use cache::build_cached;
 

@@ -1,0 +1,148 @@
+"""Compare the SH7 builder's link plans and object ABI with the reference CLI."""
+
+load("./lib/process.axl", "capture", "check", "command", "scratch_dir")
+load("./lib/stage2_exe_builder.axl", "PLAN_LIBRARY", "PLAN_OBJECT", "PLAN_STATIC", "build_object")
+
+_REPLAY = "tests/cli/cross-vsys"
+_FIXTURES = "tests/fixtures/stage2_executable/"
+_OBSERVER = "sh7-object"
+_RECORD = "VESPER_LINK_RECORD"
+_ENV = "VESPER_CROSS_RUNNERS"
+_HOST = "x86_64-unknown-linux-gnu"
+_ARM = "aarch64-unknown-linux-gnu"
+_RISCV = "riscv64gc-unknown-linux-gnu"
+_TARGETS = [_HOST, _ARM, _RISCV, "aarch64-apple-darwin"]
+_BARE = {"aarch64-unknown-none-elf": _ARM, "riscv64imac-unknown-none-elf": _RISCV}
+_SHARED = ["vsys_blake3", "vsys_wide_result", "vsys_cstr_list", "vsys_cwstr", "vsys_pinned", "vsys_wire_enum"]
+_WITH_STD = _SHARED + ["vsys_argc", "vsys_stdout"]
+_HEADER = "== "
+_LINK = "link"
+_RUN = "run"
+
+def _valid(config):
+    if type(config) != "dict" or not config:
+        return False
+    for target, commands in config.items():
+        if target not in _TARGETS or type(commands) != "dict" or sorted(commands.keys()) != [_LINK, _RUN]:
+            return False
+        for argv in commands.values():
+            if type(argv) != "list" or not argv or not argv[0] or not all([type(word) == "string" for word in argv]):
+                return False
+    return True
+
+def cross_inputs(ctx, root):
+    """Build the independent object reader and validate optional cross toolchains."""
+    config = ctx.std.env.var(_ENV)
+    tools = json.decode(config) if config != None else {}
+    if config != None and not _valid(tools):
+        fail("Invalid " + _ENV + ": expected a link and run command for each known target")
+    messages = capture(ctx, "cargo", [
+        "build", "--locked", "--release", "-p", "vesper-port-harness",
+        "--example", _OBSERVER, "--message-format=json",
+    ], root)
+    for line in messages.splitlines():
+        item = json.decode(line)
+        if item.get("executable") and item["target"]["name"] == _OBSERVER:
+            return struct(observer = item["executable"], tools = tools)
+    fail("Cargo did not report the SH7 object reader")
+
+def _inputs(root, plan):
+    objects = []
+    libraries = []
+    for line in plan.splitlines():
+        if line.startswith(PLAN_OBJECT):
+            objects.append(root + "/" + line[len(PLAN_OBJECT):])
+        elif line.startswith(PLAN_LIBRARY):
+            name, _, mode = line[len(PLAN_LIBRARY):].rpartition(" ")
+            flags = ["-l" + name]
+            if mode == PLAN_STATIC:
+                flags = ["-Wl,-Bstatic"] + flags + ["-Wl,-Bdynamic"]
+            libraries.extend(flags)
+        else:
+            fail("invalid link plan: " + line)
+    if libraries:
+        libraries.extend(["-lpthread", "-ldl"])
+    return objects, libraries + ["-lm"]
+
+def _execute(ctx, root, tools, obj, objects, libraries):
+    link = tools[_LINK]
+    run = tools[_RUN]
+    exe = obj + ".exe"
+    check(ctx, link[0], link[1:] + ["-O2", obj] + objects + ["-o", exe] + libraries, root)
+    output = command(ctx, run[0], run[1:] + [exe], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if output.status.code == None or output.stderr:
+        fail("cross execution signaled or wrote to stderr: " + exe)
+    return output.status.code, output.stdout, output.stderr
+
+def compare_objects(ctx, root, inputs, target, left, right, plan = ""):
+    """Compare complete interfaces, including imports from actual relocations."""
+    ours = capture(ctx, inputs.observer, [target, left], root)
+    theirs = capture(ctx, inputs.observer, [target, right], root)
+    if not ours or ours != theirs:
+        fail("Different %s link interfaces: %s / %s" % (target, ours, theirs))
+    tools = inputs.tools.get(_BARE.get(target, target))
+    if tools:
+        objects, libraries = _inputs(root, plan)
+        if _execute(ctx, root, tools, left, objects, libraries) != _execute(ctx, root, tools, right, objects, libraries):
+            fail("Different cross execution results for " + target)
+
+def _matches(root, plan, calls):
+    objects, libraries = _inputs(root, plan)
+    sources = [path.rpartition("/")[2] for path in objects if not path.endswith(".o")]
+    commands = [line.split() for line in calls.splitlines()]
+    if not commands or not all(["-c" in line and line.index("-c") + 1 < len(line) for line in commands[:-1]]):
+        return False
+    if sources != [line[line.index("-c") + 1] for line in commands[:-1]]:
+        return False
+    link = commands[-1]
+    at = len(objects) + 1
+    return link[at:at + 1] == ["-o"] and link[at + 2:] == libraries
+
+def _pairs(ctx, root):
+    golden = ctx.std.fs.read_to_string(root + "/" + _REPLAY + "/data/links.golden")
+    pairs = [line[len(_HEADER):] for line in golden.splitlines() if line.startswith(_HEADER)]
+    # RISC-V has no target-specific fs or env descriptor.
+    required = []
+    for target in _TARGETS:
+        fixtures = _SHARED if target == _RISCV else _WITH_STD
+        required.extend([target + " " + name for name in fixtures])
+    if sorted(pairs) != sorted(required):
+        fail("Incomplete cross-vsys matrix")
+    return pairs
+
+def qualify_cross(ctx, root, candidate, reference, builder, inputs):
+    """Use the replay's recording linker with the independent compiler."""
+    runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which-host"], root).strip()
+    recorder = scratch_dir(ctx, "sh7-record-") + "/recorder"
+    check(ctx, candidate, ["build", _REPLAY, "-o", recorder], root)
+    pairs = _pairs(ctx, root)
+    for pair in pairs:
+        target, fixture = pair.split()
+        directory = scratch_dir(ctx, "sh7-cross-")
+        package = _FIXTURES + fixture
+        obj = directory + "/stage2.o"
+        plan = build_object(ctx, runtime, builder, root, package, target, obj)
+        check(ctx, reference, [
+            "build", "--target", target, "--linker", recorder, package, "-o", directory + "/exe",
+        ], root, {_RECORD: directory})
+        if not _matches(root, plan, ctx.std.fs.read_to_string(directory + "/calls")):
+            fail("Different link plans for " + pair)
+        compare_objects(ctx, root, inputs, target, obj, directory + "/link.o", plan)
+    return len(pairs)
+
+def test_cross_inputs(ctx):
+    """Reject partial command pairs, omitted dependencies and changed flags."""
+    _pairs(ctx, ctx.std.env.aspect_root_dir())
+    commands = {_LINK: ["cc"], _RUN: ["runner"]}
+    if not _valid({_HOST: commands}):
+        fail("valid cross commands declined")
+    for bad in [{}, {"other": commands}, {_HOST: {_RUN: ["run"]}}, {_HOST: {_LINK: ["cc"], _RUN: []}}, {_HOST: {_LINK: [""], _RUN: ["runner"]}}, {_HOST: dict(commands, other = [])}]:
+        if _valid(bad):
+            fail("invalid cross commands accepted: " + str(bad))
+    plan = "obj fixture/x.c\nlib c d\n"
+    calls = "-O2 -c x.c -o x.o\nmain.o x.o -o exe -lc -lpthread -ldl -lm\n"
+    if not _matches(".", plan, calls):
+        fail("valid link plan rejected")
+    for mutant in ["", calls.replace("x.c", "other.c"), calls.replace("x.o ", ""), calls.replace("-lc", "-lz")]:
+        if _matches(".", plan, mutant):
+            fail("changed link plan accepted: " + mutant)
