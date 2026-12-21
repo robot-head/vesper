@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn vesper_loom_sandbox_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_loom_sandbox_seq_free(seq: i64) -> i64;
     fn vesper_loom_sandbox_live_allocations() -> i64;
+    fn vesper_loom_sandbox_artifact_classify(bytes: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_growth(result: *mut u64, aggregate: i64, current: i64, desired: i64, cap: i64) -> i64;
     fn vesper_loom_sandbox_policy_is_prefix(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_loom_sandbox_policy_validate_guest_path(path: *mut u64) -> i64;
@@ -40,6 +41,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_loom_sandbox_live_allocations() }
+}
+
+/// Calls `artifact_classify` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_artifact_classify`).
+pub fn artifact_classify(bytes: &[u8]) -> u8 {
+    // SAFETY: `vesper_loom_sandbox_artifact_classify` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_loom_sandbox_artifact_classify(view_bytes) });
+    raw as u8
 }
 
 /// Calls `policy_growth` of the Vesper library `loom_sandbox` (`vesper_loom_sandbox_policy_growth`).

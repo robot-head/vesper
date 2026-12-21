@@ -108,27 +108,42 @@ impl RawRecord {
         {
             return Err(Error::ErrorDiagnostic);
         }
-        bound(self.stdout.len(), max_stdio, q::Resource::Record)?;
-        bound(self.stderr.len(), max_stdio, q::Resource::Record)?;
-        let mut n = add(HEADER, add(self.stdout.len(), self.stderr.len())?)?;
+        let mut slot_items = 0u64;
+        let mut gen_text_lens = Vec::with_capacity(self.outcome.items.len());
         for item in &self.outcome.items {
-            n = add(
-                n,
-                match item {
-                    q::Item::InputSlot(_) => INPUT_SLOT_ITEM_BYTES,
-                    q::Item::Generated(t) => add(GENERATED_ITEM_FIXED_BYTES, t.text.len())?,
-                },
-            )?;
+            match item {
+                q::Item::InputSlot(_) => slot_items += 1,
+                q::Item::Generated(t) => gen_text_lens.push(t.text.len() as u64),
+            }
         }
-        for d in &self.outcome.diagnostics {
-            n = add(n, add(DIAGNOSTIC_FIXED_BYTES, d.message.len())?)?;
+        let diag_msg_lens: Vec<u64> = self
+            .outcome
+            .diagnostics
+            .iter()
+            .map(|d| d.message.len() as u64)
+            .collect();
+        let mut out_len = [0u64; 1];
+        match crate::ported::binding::forge_quote_encode_len(
+            HEADER as u64,
+            INPUT_SLOT_ITEM_BYTES as u64,
+            GENERATED_ITEM_FIXED_BYTES as u64,
+            DIAGNOSTIC_FIXED_BYTES as u64,
+            self.stdout.len() as u64,
+            self.stderr.len() as u64,
+            max_stdio as u64,
+            limits.max_record_bytes as u64,
+            limits.max_work as u64,
+            slot_items,
+            &gen_text_lens,
+            &diag_msg_lens,
+            &mut out_len,
+        ) {
+            0 => {}
+            1 => return Err(Error::Length),
+            2 => return Err(q::Error::Budget(q::Resource::Record).into()),
+            _ => return Err(q::Error::Budget(q::Resource::Work).into()),
         }
-        bound(n, limits.max_record_bytes, q::Resource::Record)?;
-        preflight_work(
-            n,
-            self.outcome.items.len() + self.outcome.diagnostics.len(),
-            limits,
-        )?;
+        let n = usize::try_from(out_len[0]).map_err(|_| Error::Length)?;
         let mut w = Writer::new(n)?;
         w.bytes(MAGIC);
         w.u32(RECORD_SCHEMA_VERSION);

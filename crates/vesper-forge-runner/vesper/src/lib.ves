@@ -390,3 +390,103 @@ pub fn forge_quote_decode_min_bytes(
     out_min.try_set(0, s4);
     true
 }
+
+const ENCODE_OK: u8 = 0;
+const ENCODE_ERR_LENGTH: u8 = 1;
+const ENCODE_ERR_RECORD_BUDGET: u8 = 2;
+const ENCODE_ERR_WORK_BUDGET: u8 = 3;
+
+// Mirrors `quote_record::RawRecord::encode` exact record size and preflight budget check.
+pub fn forge_quote_encode_len(
+    header_bytes: u64,
+    slot_item_bytes: u64,
+    gen_fixed_bytes: u64,
+    diag_fixed_bytes: u64,
+    stdout_len: u64,
+    stderr_len: u64,
+    max_stdio: u64,
+    max_record_bytes: u64,
+    max_work: u64,
+    slot_items: u64,
+    in gen_text_lens: Slice[u64],
+    in diag_msg_lens: Slice[u64],
+    inout out_len: Slice[u64],
+) -> u8 {
+    if out_len.len() < 1 {
+        return ENCODE_ERR_LENGTH;
+    }
+    if stdout_len > max_stdio || stderr_len > max_stdio {
+        return ENCODE_ERR_RECORD_BUDGET;
+    }
+    let stdio_sum = match safe_add_u64(stdout_len, stderr_len) {
+        Some(v) => v,
+        None => return ENCODE_ERR_LENGTH,
+    };
+    let mut total = match safe_add_u64(header_bytes, stdio_sum) {
+        Some(v) => v,
+        None => return ENCODE_ERR_LENGTH,
+    };
+    total = match add_scaled_u64(total, slot_items, slot_item_bytes) {
+        Some(v) => v,
+        None => return ENCODE_ERR_LENGTH,
+    };
+    for i in 0..gen_text_lens.len() {
+        let item_len = match safe_add_u64(gen_fixed_bytes, gen_text_lens.try_get(i).unwrap_or(0)) {
+            Some(v) => v,
+            None => return ENCODE_ERR_LENGTH,
+        };
+        total = match safe_add_u64(total, item_len) {
+            Some(v) => v,
+            None => return ENCODE_ERR_LENGTH,
+        };
+    }
+    for j in 0..diag_msg_lens.len() {
+        let d_len = match safe_add_u64(diag_fixed_bytes, diag_msg_lens.try_get(j).unwrap_or(0)) {
+            Some(v) => v,
+            None => return ENCODE_ERR_LENGTH,
+        };
+        total = match safe_add_u64(total, d_len) {
+            Some(v) => v,
+            None => return ENCODE_ERR_LENGTH,
+        };
+    }
+    if total > max_record_bytes {
+        return ENCODE_ERR_RECORD_BUDGET;
+    }
+    let items_total = match safe_add_u64(slot_items, gen_text_lens.len()) {
+        Some(v) => v,
+        None => return ENCODE_ERR_LENGTH,
+    };
+    let nodes = match safe_add_u64(items_total, diag_msg_lens.len()) {
+        Some(v) => v,
+        None => return ENCODE_ERR_LENGTH,
+    };
+    let pf = forge_quote_preflight_work(total, nodes, max_work);
+    if pf == 1 {
+        return ENCODE_ERR_LENGTH;
+    }
+    if pf != 0 {
+        return ENCODE_ERR_WORK_BUDGET;
+    }
+    out_len.try_set(0, total);
+    ENCODE_OK
+}
+
+// Mirrors `ApprovalContext::check_unique` over packed 64-bit identifiers.
+// Returns true if all entries in `keys` are distinct; otherwise writes the index of
+// the first duplicate into `out_dup_idx[0]` and returns false.
+pub fn forge_unique_u64_keys(in keys: Slice[u64], inout out_dup_idx: Slice[u64]) -> bool {
+    let n = keys.len();
+    for i in 0..n {
+        let cur = keys.try_get(i).unwrap_or(0);
+        for j in 0..i {
+            if keys.try_get(j).unwrap_or(0) == cur {
+                if out_dup_idx.len() >= 1 {
+                    out_dup_idx.try_set(0, i);
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
