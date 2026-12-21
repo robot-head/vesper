@@ -10,9 +10,8 @@
 //! `NormalizationTest.txt` invariants itself. The hashes must equal the ones
 //! computed here from the Rust implementations: 0 differences.
 //!
-//! `unicode_tables_are_generated` also regenerates the tables from the UCD
-//! when `VESPER_UCD_DIR` names a directory with the inputs of
-//! `src/bin/unicode_tables.rs`.
+//! `packages/vesper-unicode-tables` generates the tables, and its `--check`
+//! flag says whether the committed ones are current.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -28,8 +27,6 @@ const ACUTE: char = '\u{301}';
 const SIGMA: char = '\u{3a3}';
 const PINNED_UNICODE: (u8, u8, u8) = (18, 0, 0);
 const CONFORMANCE_PACKAGE: &str = "packages/vesper-std/unicode/conformance";
-const TABLES: [&str; 3] = ["data_norm.ves", "data_case.ves", "data_props.ves"];
-const PACKAGE_SRC: &str = "packages/vesper-std/unicode/src";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -182,29 +179,5 @@ fn rust_conforms_to_the_corpus() {
             assert_eq!(s.nfc().collect::<String>(), c[3], "{line}");
             assert_eq!(s.nfd().collect::<String>(), c[4], "{line}");
         }
-    }
-}
-
-#[test]
-fn unicode_tables_are_generated() {
-    let Some(ucd) = std::env::var_os("VESPER_UCD_DIR") else {
-        eprintln!("VESPER_UCD_DIR is not set; the table freshness check is skipped");
-        return;
-    };
-    let out = tempfile::tempdir().expect("temp dir");
-    let status = Command::new(env!("CARGO_BIN_EXE_unicode_tables"))
-        .arg(ucd)
-        .arg(out.path())
-        .status()
-        .expect("run unicode_tables");
-    assert!(status.success());
-    for table in TABLES {
-        let committed = std::fs::read_to_string(root().join(PACKAGE_SRC).join(table)).unwrap();
-        let generated = std::fs::read_to_string(out.path().join(table)).unwrap();
-        assert!(
-            committed == generated,
-            "{PACKAGE_SRC}/{table} is stale: run `cargo run -p vesper-oracles --bin \
-             unicode_tables -- <ucd-dir> {PACKAGE_SRC}`"
-        );
     }
 }
