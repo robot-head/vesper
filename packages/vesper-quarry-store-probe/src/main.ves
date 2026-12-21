@@ -47,7 +47,6 @@ use @vesper/quarry-catalog::{
     meta_table_order,
     meta_table_root,
 };
-use @vesper/quarry::sql::{sql_bind, sql_declare, sql_default_limits, sql_params};
 use @vesper/quarry-device::{
     Device,
     FileId,
@@ -63,19 +62,17 @@ use @vesper/quarry-store::{
     Commit,
     Isolation,
     Opened,
+    QueryRows,
     Recovery,
+    Row,
+    Rows,
     Store,
     StoreLimits,
+    TreeReport,
     Txn,
     limits_default,
     store_abort,
     store_begin_with,
-    Row,
-    Rows,
-    QueryRows,
-    store_query,
-    store_query_vectorized,
-    TreeReport,
     store_blank,
     store_check_all,
     store_checkpoint,
@@ -91,17 +88,20 @@ use @vesper/quarry-store::{
     store_flush,
     store_get,
     store_insert,
+    store_into_device,
     store_lookup,
     store_lookup_range,
+    store_open,
+    store_query,
+    store_query_vectorized,
     store_scan,
+    store_stats,
     store_update,
     store_vacuum,
-    store_into_device,
-    store_open,
-    store_stats,
 };
 use @vesper/quarry-store-log::LogTail;
 use @vesper/quarry-txn::{Cell, TAG_BOOL, TAG_BYTES, TAG_F64, TAG_I64, TAG_NULL, TAG_TEXT, TAG_U64};
+use @vesper/quarry::sql::{sql_bind, sql_declare, sql_default_limits, sql_params};
 use @vesper/tool-kit::{
     Arguments,
     argument,
@@ -741,11 +741,8 @@ fn push_trees(inout text: ChunkSeq[u8], in trees: ChunkSeq[TreeReport]) {
 }
 
 // The schema and maintenance commands; true when `words` was one.
-fn ddl_step(
-    inout w: World,
-    in words: Slice[ChunkSeq[u8]],
-    inout text: ChunkSeq[u8]
-) -> bool eff [Ffi[QuarryOs]] {
+fn ddl_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> bool
+    eff [Ffi[QuarryOs]] {
     if word_is(in words, 0, in CMD_DDL) {
         let mut sql = ChunkSeq::new[u8]();
         let mut i = DDL_SQL;
@@ -879,12 +876,8 @@ fn push_done(inout text: ChunkSeq[u8], sink result: Result[bool, StoreError]) {
 }
 
 // Runs the query of `words` in `txn` and prints its columns and rows.
-fn query_step(
-    inout w: World,
-    in txn: Txn,
-    in words: Slice[ChunkSeq[u8]],
-    inout text: ChunkSeq[u8]
-) eff [Ffi[QuarryOs]] {
+fn query_step(inout w: World, in txn: Txn, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8])
+    eff [Ffi[QuarryOs]] {
     let mut params = sql_params();
     let declared = word_number(in words, QUERY_DECLARED);
     let mut at = QUERY_DECLARED +% 1;
@@ -931,14 +924,7 @@ fn query_step(
     let answer = if batch == 0 {
         store_query(inout w.store, in txn, in sql.as_slice(), in params, limits)
     } else {
-        store_query_vectorized(
-            inout w.store,
-            in txn,
-            in sql.as_slice(),
-            in params,
-            limits,
-            batch,
-        )
+        store_query_vectorized(inout w.store, in txn, in sql.as_slice(), in params, limits, batch)
     };
     match answer {
         Result::Ok(result) => push_result(inout text, in result),
@@ -975,7 +961,7 @@ fn row_step(
     inout w: World,
     in txn: Txn,
     in words: Slice[ChunkSeq[u8]],
-    inout text: ChunkSeq[u8]
+    inout text: ChunkSeq[u8],
 ) -> bool eff [Ffi[QuarryOs]] {
     let rowid = word_number(in words, ROW_ID);
     let mut cells = ChunkSeq::new[Cell]();
@@ -1020,8 +1006,7 @@ fn row_step(
         value_cells(in words, RANGE_LOW, inout cells, inout bytes);
         let name = index_name(in words);
         let low = cells.try_get(0).unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
-        let high = cells
-            .try_get(RANGE_HIGH -% RANGE_LOW)
+        let high = cells.try_get(RANGE_HIGH -% RANGE_LOW)
             .unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
         match store_lookup_range(
             inout w.store,
@@ -1029,7 +1014,7 @@ fn row_step(
             in name,
             in low,
             in high,
-            in bytes.as_slice()
+            in bytes.as_slice(),
         ) {
             Result::Ok(rows) => push_rows(inout text, in rows),
             Result::Err(e) => push_error(inout text, in e),
