@@ -15,10 +15,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::Error;
 use crate::json::{self, Value};
 use crate::mmap::{Mapping, WeightBytes};
 use crate::quant::{Matrix, WeightFormat};
+use crate::Error;
 
 pub const MAX_HEADER_BYTES: u64 = 100_000_000;
 pub const MAX_TENSORS: usize = 1 << 20;

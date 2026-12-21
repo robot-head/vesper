@@ -1154,15 +1154,8 @@ pub fn safetensors_check_tensor_bytes(shape: &[u64], dtype_bytes: u64, begin: u6
     }
 }
 
-/// The errors `safetensors_check_tiling` can raise, in status order.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SafetensorsCheckTilingError {
-    ArithOverflow(vesper_port_abi::ArithOverflow),
-    RuntimeError(vesper_port_abi::RuntimeError),
-}
-
 /// Calls `safetensors_check_tiling` of the Vesper library `tensor` (`vesper_tensor_safetensors_check_tiling`).
-pub fn safetensors_check_tiling(offsets: &[u64], lens: &[u64], count: u64, header_end: u64, total_len: u64) -> Result<u64, SafetensorsCheckTilingError> {
+pub fn safetensors_check_tiling(offsets: &[u64], lens: &[u64], count: u64, header_end: u64, total_len: u64) -> Result<u64, vesper_port_abi::RuntimeError> {
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_tensor_safetensors_check_tiling` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -1170,8 +1163,7 @@ pub fn safetensors_check_tiling(offsets: &[u64], lens: &[u64], count: u64, heade
     let raw = vesper_port_abi::with_slice(offsets, |view_offsets| vesper_port_abi::with_slice(lens, |view_lens| unsafe { vesper_tensor_safetensors_check_tiling(view_offsets, view_lens, count as i64, header_end as i64, total_len as i64, fail.as_mut_ptr()) }));
     match fail[0] {
         0 => Ok(raw as u64),
-        1 => Err(SafetensorsCheckTilingError::ArithOverflow(<vesper_port_abi::ArithOverflow as Abi>::get(&fail[1..]))),
-        2 => Err(SafetensorsCheckTilingError::RuntimeError(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..]))),
+        1 => Err(<vesper_port_abi::RuntimeError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_tensor_safetensors_check_tiling"),
     }
 }
