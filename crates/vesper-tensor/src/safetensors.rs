@@ -146,22 +146,40 @@ impl SafeTensors {
         let bytes = mapping.bytes();
         #[cfg(vesper_port)]
         let (trimmed, header_end, data_len) = {
-            let mut out = [0u64; 4];
+            // Mirror `ST_*` status codes from `vesper/src/safetensors.ves`.
+            const ST_OK: u64 = 0;
+            const ST_ERR_HEADER_LEN: u64 = 1;
+            const ST_ERR_LIMIT_HEADER: u64 = 2;
+            const ST_ERR_OVERFLOW: u64 = 3;
+            const ST_ERR_TRUNCATED: u64 = 4;
+            const ST_ERR_NOT_OBJECT: u64 = 5;
+            const HEADER_OUT_WORDS: usize = 4;
+            const OUT_HEADER_START: usize = 0;
+            const OUT_TRIMMED_END: usize = 1;
+            const OUT_HEADER_END: usize = 2;
+            const OUT_DATA_LEN: usize = 3;
+
+            let mut out = [0u64; HEADER_OUT_WORDS];
             let code = crate::port::binding::safetensors_header_bounds(bytes, &mut out)
                 .map_err(|_| Error::Overflow)?;
             match code {
-                0 => {
-                    let h_start = usize::try_from(out[0]).map_err(|_| Error::Overflow)?;
-                    let t_end = usize::try_from(out[1]).map_err(|_| Error::Overflow)?;
-                    let h_end = usize::try_from(out[2]).map_err(|_| Error::Overflow)?;
-                    let d_len = usize::try_from(out[3]).map_err(|_| Error::Overflow)?;
+                ST_OK => {
+                    let h_start =
+                        usize::try_from(out[OUT_HEADER_START]).map_err(|_| Error::Overflow)?;
+                    let t_end =
+                        usize::try_from(out[OUT_TRIMMED_END]).map_err(|_| Error::Overflow)?;
+                    let h_end =
+                        usize::try_from(out[OUT_HEADER_END]).map_err(|_| Error::Overflow)?;
+                    let d_len = usize::try_from(out[OUT_DATA_LEN]).map_err(|_| Error::Overflow)?;
                     (&bytes[h_start..t_end], h_end, d_len)
                 }
-                1 => return Err(Error::Malformed("safetensors header length")),
-                2 => return Err(Error::Limit("safetensors header bytes")),
-                3 => return Err(Error::Overflow),
-                4 => return Err(Error::Malformed("truncated safetensors header")),
-                5 => return Err(Error::Malformed("safetensors header must be a JSON object")),
+                ST_ERR_HEADER_LEN => return Err(Error::Malformed("safetensors header length")),
+                ST_ERR_LIMIT_HEADER => return Err(Error::Limit("safetensors header bytes")),
+                ST_ERR_OVERFLOW => return Err(Error::Overflow),
+                ST_ERR_TRUNCATED => return Err(Error::Malformed("truncated safetensors header")),
+                ST_ERR_NOT_OBJECT => {
+                    return Err(Error::Malformed("safetensors header must be a JSON object"));
+                }
                 _ => return Err(Error::Malformed("safetensors header length")),
             }
         };
