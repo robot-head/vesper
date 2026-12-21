@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+mod query;
+
 const COMPILER_ENV: &str = "VESPER_COMPILER";
 const RUNFILES_DIR_ENV: &str = "TEST_SRCDIR";
 const RUNFILES_WORKSPACE_ENV: &str = "TEST_WORKSPACE";
@@ -63,7 +65,7 @@ const MIN_TAILS: usize = 5;
 const MIN_ERRORS: usize = 5;
 const MIN_CHECKPOINTS: usize = 20;
 const MIN_COMMITS: usize = 500;
-const TXN_STEPS: u64 = 180;
+const TXN_STEPS: u64 = 220;
 const MAX_LIVE_TXNS: usize = 3;
 const SMALL_FANOUT: u64 = 3;
 const SMALL_LEAF_VERSIONS: u64 = 4;
@@ -92,6 +94,11 @@ const VERSION_SLOTS: [u64; 2] = [900, 901];
 /// Longer than an index prefix.
 const SHARED_PREFIX_LENGTH: usize = 12;
 const FIRST_ROW: u64 = 1;
+/// The rows of [`vacuum_after_updates`], their first value length and how much
+/// shorter each updated value is than the one before.
+const COMPACTED_ROWS: usize = 10;
+const COMPACTED_LENGTH: usize = 60;
+const COMPACTED_STEP: usize = 5;
 /// Percent of index creations that first create the table or free the name.
 const PREPARE_PERCENT: u64 = 60;
 /// The schema changes the scripts apply: new tables, drops, duplicates of a
@@ -140,6 +147,16 @@ const MIN_NEW_INDEXES: usize = 25;
 const MIN_VERSIONS_VACUUMED: usize = 100;
 const MIN_CHECKS: usize = 100;
 const MIN_LEAVES_COMPACTED: usize = 1;
+/// Vacuums that compact several leaves, which must not carry bytes from one
+/// leaf into the next.
+const MIN_MULTI_LEAF_VACUUMS: usize = 1;
+const MIN_QUERIES: usize = 200;
+const MIN_VECTOR_QUERIES: usize = 200;
+const MIN_RESULT_ROWS: usize = 500;
+const MIN_JOINED_ROWS: usize = 100;
+/// The kinds of transaction step; those from `QUERY_STEP` up are queries.
+const STEP_KINDS: u64 = 37;
+const QUERY_STEP: u64 = 31;
 const U64_BOUNDS: [u64; 4] = [0, 1 << 62, 1 << 63, u64::MAX];
 const F64_BOUNDS: [f64; 4] = [-1.0, 0.0, 70000.0, 1e9];
 const BYTES_BOUNDS: [&[u8]; 3] = [b"", b"m", b"{"];
@@ -177,6 +194,7 @@ const CMD_INDEX: &str = "index";
 const CMD_UNINDEX: &str = "unindex";
 const CMD_VACUUM: &str = "vacuum";
 const CMD_CHECK: &str = "check";
+const CMD_QUERY: &str = "query";
 const WORD_NONE: &str = "-";
 // Word positions of the script commands, counted from the command word at 0.
 const IMAGE_DATA: usize = 1;
@@ -650,7 +668,8 @@ fn schema_change(rng: &mut Rng, s: &mut String, live: &mut Vec<u64>) {
             writeln!(s, "{CMD_ABORT} {slot}").unwrap();
         }
     }
-    match rng.below(9) {
+    match rng.below(10) {
+        9 => vacuum_after_updates(s),
         8 => index_over_versions(s),
         0..=2 => writeln!(s, "{CMD_DDL} {}", rng.pick(&STATEMENTS)).unwrap(),
         3..=6 => {
@@ -703,13 +722,45 @@ fn index_over_versions(s: &mut String) {
     writeln!(s, "{CMD_INDEX} c_y c y").unwrap();
 }
 
+/// A vacuum that compacts several leaves, each keeping fewer value bytes than
+/// the one before it, so that bytes carried from one into the next show.
+fn vacuum_after_updates(s: &mut String) {
+    let row = |length: usize| {
+        format!(
+            "{} {}",
+            value_word(&Value::U64(length as u64)),
+            value_word(&Value::Text("v".repeat(length)))
+        )
+    };
+    let [writer, _] = VERSION_SLOTS;
+    writeln!(s, "{CMD_DDL} DROP TABLE c").unwrap();
+    writeln!(s, "{CMD_DDL} {CREATE_C}").unwrap();
+    writeln!(s, "{CMD_TXN} {writer} {}", ISOLATIONS[0]).unwrap();
+    for _ in 0..COMPACTED_ROWS {
+        writeln!(s, "{CMD_INSERT} {writer} c {}", row(COMPACTED_LENGTH)).unwrap();
+    }
+    writeln!(s, "{CMD_COMMIT} {writer}").unwrap();
+    writeln!(s, "{CMD_TXN} {writer} {}", ISOLATIONS[0]).unwrap();
+    for i in 0..COMPACTED_ROWS {
+        writeln!(
+            s,
+            "{CMD_UPDATE} {writer} c {} {}",
+            FIRST_ROW + i as u64,
+            row(COMPACTED_LENGTH - i * COMPACTED_STEP)
+        )
+        .unwrap();
+    }
+    writeln!(s, "{CMD_COMMIT} {writer}").unwrap();
+    writeln!(s, "{CMD_VACUUM}").unwrap();
+}
+
 /// Interleaved transactions, checkpoints and flushes.
 fn transactions(rng: &mut Rng, s: &mut String) {
     let mut live: Vec<u64> = Vec::new();
     let mut next = 0u64;
     let mut inserted: Vec<(&str, Vec<Value>)> = Vec::new();
     for _ in 0..rng.below(TXN_STEPS + 1) {
-        let step = rng.below(31);
+        let step = rng.below(STEP_KINDS);
         let slot = if live.is_empty() {
             None
         } else {
@@ -775,6 +826,7 @@ fn transactions(rng: &mut Rng, s: &mut String) {
             (28, _) => schema_change(rng, s, &mut live),
             (29, _) => writeln!(s, "{CMD_VACUUM}").unwrap(),
             (30, _) => writeln!(s, "{CMD_CHECK}").unwrap(),
+            (QUERY_STEP.., Some(slot)) => query::query_command(rng, s, slot, &inserted),
             _ => {}
         }
     }
@@ -887,6 +939,11 @@ struct Run {
     vacuumed: usize,
     checks: usize,
     compacted: usize,
+    multi_compacted: usize,
+    queried: usize,
+    vectorized: usize,
+    result_rows: usize,
+    joined_rows: usize,
 }
 
 impl Run {
@@ -910,6 +967,11 @@ impl Run {
             vacuumed: 0,
             checks: 0,
             compacted: 0,
+            multi_compacted: 0,
+            queried: 0,
+            vectorized: 0,
+            result_rows: 0,
+            joined_rows: 0,
         }
     }
 
@@ -1083,7 +1145,7 @@ impl Run {
                 }
             }
             CMD_TXN | CMD_INSERT | CMD_COMMIT | CMD_DEFER | CMD_ABORT | CMD_UPDATE | CMD_DELETE
-            | CMD_GET | CMD_SCAN | CMD_LOOKUP | CMD_RANGE => {
+            | CMD_GET | CMD_SCAN | CMD_LOOKUP | CMD_RANGE | CMD_QUERY => {
                 self.txn_step(words);
             }
             other => {
@@ -1101,6 +1163,7 @@ impl Run {
                     CMD_VACUUM => store.vacuum().map(|report| {
                         self.vacuumed += report.versions_removed as usize;
                         self.compacted += report.leaves_compacted as usize;
+                        self.multi_compacted += usize::from(report.leaves_compacted > 1);
                         format!(
                             "ok removed={} compacted={} groups={}",
                             report.versions_removed, report.leaves_compacted, report.groups
@@ -1198,6 +1261,10 @@ impl Run {
                 Ok(rowid) => writeln!(self.transcript, "ok rowid={rowid}").unwrap(),
                 Err(e) => self.error(&e),
             }
+            return;
+        }
+        if words[0] == CMD_QUERY {
+            self.query_step(at, words);
             return;
         }
         if matches!(
@@ -1377,6 +1444,11 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     let mut vacuumed = 0;
     let mut checks = 0;
     let mut compacted = 0;
+    let mut multi_compacted = 0;
+    let mut queried = 0;
+    let mut vectorized = 0;
+    let mut result_rows = 0;
+    let mut joined_rows = 0;
     for scenario in 0..SCENARIOS {
         let seed = scenario * SEED_STRIDE + 1;
         let clean = scenario % CLEAN_STRIDE == 0;
@@ -1416,6 +1488,11 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
         vacuumed += run.vacuumed;
         checks += run.checks;
         compacted += run.compacted;
+        multi_compacted += run.multi_compacted;
+        queried += run.queried;
+        vectorized += run.vectorized;
+        result_rows += run.result_rows;
+        joined_rows += run.joined_rows;
         if got != run.transcript {
             let line = got
                 .lines()
@@ -1481,5 +1558,26 @@ fn vesper_store_matches_the_rust_store_on_crash_images() {
     assert!(
         compacted >= MIN_LEAVES_COMPACTED,
         "only {compacted} leaves compacted"
+    );
+    assert!(
+        multi_compacted >= MIN_MULTI_LEAF_VACUUMS,
+        "no vacuum compacted several leaves"
+    );
+    assert!(queried >= MIN_QUERIES, "only {queried} queries");
+    assert!(
+        vectorized >= MIN_VECTOR_QUERIES,
+        "only {vectorized} vectorized queries"
+    );
+    assert!(
+        result_rows >= MIN_RESULT_ROWS,
+        "only {result_rows} result rows"
+    );
+    assert!(
+        joined_rows >= MIN_JOINED_ROWS,
+        "only {joined_rows} joined rows"
+    );
+    eprintln!(
+        "{queried} queries, {vectorized} vectorized, {result_rows} result rows, \
+         {joined_rows} from joins"
     );
 }
