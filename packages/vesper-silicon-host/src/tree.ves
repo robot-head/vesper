@@ -25,8 +25,48 @@ pub const PCI_ADDRESS_CELLS: u64 = 3;
 const CELL_MASK: u64 = 0xffff_ffff;
 const U64_END: u128 = 0x1_0000_0000_0000_0000;
 const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+// The records of the tape `dtb_parse` returns, in words. A node's parent is
+// stored as its id plus one, so the root's is 0.
 const NODE_WORDS: u64 = 3;
+const NODE_NAME_AT: u64 = 0;
+const NODE_NAME_LEN: u64 = 1;
+const NODE_PARENT: u64 = 2;
 const PROP_WORDS: u64 = 5;
+const PROP_OWNER: u64 = 0;
+const PROP_NAME_AT: u64 = 1;
+const PROP_NAME_LEN: u64 = 2;
+const PROP_VALUE_AT: u64 = 3;
+const PROP_VALUE_LEN: u64 = 4;
+// A memory reservation is (base, size) and a phandle is (handle, node).
+const RESERVE_WORDS: u64 = 2;
+const RESERVE_SIZE: u64 = 1;
+const PHANDLE_WORDS: u64 = 2;
+const PHANDLE_NODE: u64 = 1;
+// `ph_fault`: no fault, or a phandle property of the wrong size; any other
+// value is a duplicate. `ph_b` says which of the two property names it was.
+const PHANDLES_SOUND: u64 = 0;
+const PHANDLE_BAD_PROPERTY: u64 = 1;
+const PHANDLE_STANDARD_NAME: u64 = 0;
+// What `DtbFault::Truncated` carries; any other value is a property value.
+const TRUNCATED_HEADER: u64 = 0;
+const TRUNCATED_TOTALSIZE: u64 = 1;
+const TRUNCATED_RESERVATION: u64 = 2;
+const TRUNCATED_TOKEN: u64 = 3;
+const TRUNCATED_NODE_NAME: u64 = 4;
+const TRUNCATED_PROP_HEADER: u64 = 5;
+// What `DtbFault::BlockOutOfBounds` carries; any other value is a property
+// name.
+const BLOCK_STRUCTURE: u64 = 0;
+const BLOCK_STRINGS: u64 = 1;
+const BLOCK_RESERVATION: u64 = 2;
+// What `DtbFault::Misaligned` carries for the structure block.
+const MISALIGNED_STRUCTURE: u64 = 0;
+// What `DtbFault::BadStructure` carries; any other value is a missing root.
+const STRUCTURE_SECOND_ROOT: u64 = 0;
+const STRUCTURE_NAMED_ROOT: u64 = 1;
+const STRUCTURE_UNBALANCED_END: u64 = 2;
+const STRUCTURE_STRAY_PROPERTY: u64 = 3;
+const STRUCTURE_OPEN_AT_END: u64 = 4;
 
 pub copy struct Span {
     pub at: u64,
@@ -191,17 +231,17 @@ fn group_by(
 }
 
 fn truncated_what(code: u64) -> Str {
-    if code == 0 {
+    if code == TRUNCATED_HEADER {
         "header"
-    } else if code == 1 {
+    } else if code == TRUNCATED_TOTALSIZE {
         "totalsize"
-    } else if code == 2 {
+    } else if code == TRUNCATED_RESERVATION {
         "memory reservation"
-    } else if code == 3 {
+    } else if code == TRUNCATED_TOKEN {
         "structure token"
-    } else if code == 4 {
+    } else if code == TRUNCATED_NODE_NAME {
         "node name"
-    } else if code == 5 {
+    } else if code == TRUNCATED_PROP_HEADER {
         "property header"
     } else {
         "property value"
@@ -209,11 +249,11 @@ fn truncated_what(code: u64) -> Str {
 }
 
 fn block_name(code: u64) -> Str {
-    if code == 0 {
+    if code == BLOCK_STRUCTURE {
         "structure"
-    } else if code == 1 {
+    } else if code == BLOCK_STRINGS {
         "strings"
-    } else if code == 2 {
+    } else if code == BLOCK_RESERVATION {
         "memory reservation"
     } else {
         "property name"
@@ -221,7 +261,7 @@ fn block_name(code: u64) -> Str {
 }
 
 fn misaligned_what(code: u64) -> Str {
-    if code == 0 {
+    if code == MISALIGNED_STRUCTURE {
         "structure block"
     } else {
         "memory reservation block"
@@ -229,15 +269,15 @@ fn misaligned_what(code: u64) -> Str {
 }
 
 fn structure_what(code: u64) -> Str {
-    if code == 0 {
+    if code == STRUCTURE_SECOND_ROOT {
         "second root node"
-    } else if code == 1 {
+    } else if code == STRUCTURE_NAMED_ROOT {
         "root node has a name"
-    } else if code == 2 {
+    } else if code == STRUCTURE_UNBALANCED_END {
         "unbalanced end node"
-    } else if code == 3 {
+    } else if code == STRUCTURE_STRAY_PROPERTY {
         "property outside a node"
-    } else if code == 4 {
+    } else if code == STRUCTURE_OPEN_AT_END {
         "FDT_END inside a node"
     } else {
         "no root node"
@@ -285,8 +325,8 @@ pub fn parse_tree(in blob: Slice[u8]) -> DeviceTree eff [Fail[DtbError]] {
     let count = tape.nodes.len() / NODE_WORDS;
     let props = tape.props.len() / PROP_WORDS;
     // The root's stored parent is 0, which wraps past every node.
-    let parents = column(in tape.nodes.as_slice(), count, NODE_WORDS, 2, 1);
-    let owners = column(in tape.props.as_slice(), props, PROP_WORDS, 0, 0);
+    let parents = column(in tape.nodes.as_slice(), count, NODE_WORDS, NODE_PARENT, 1);
+    let owners = column(in tape.props.as_slice(), props, PROP_WORDS, PROP_OWNER, 0);
     let mut kid_start: ChunkSeq[u64] = ChunkSeq::new();
     let mut kids: ChunkSeq[u64] = ChunkSeq::new();
     group_by(in parents.as_slice(), count, inout kid_start, inout kids);
@@ -303,10 +343,10 @@ pub fn parse_tree(in blob: Slice[u8]) -> DeviceTree eff [Fail[DtbError]] {
 impl DeviceTree {
     fn check_phandles(in self) eff [Fail[DtbError]] {
         let fault = self.tape.ph_fault;
-        if fault == 0 {
+        if fault == PHANDLES_SOUND {
             return;
         }
-        if fault != 1 {
+        if fault != PHANDLE_BAD_PROPERTY {
             Fail::raise(DtbError::DtDuplicatePhandle(self.tape.ph_a));
         }
         let len = self.tape.ph_c;
@@ -318,7 +358,7 @@ impl DeviceTree {
             push_dec(inout detail, len / CELL_BYTES);
             push_text(inout detail, in " cells, expected 1");
         }
-        let prop = if self.tape.ph_b == 0 {
+        let prop = if self.tape.ph_b == PHANDLE_STANDARD_NAME {
             "phandle"
         } else {
             "linux,phandle"
@@ -340,15 +380,15 @@ impl DeviceTree {
 
     // The entries of the memory reservation block.
     pub fn reserve_count(in self) -> u64 {
-        self.tape.rsv.len() / 2
+        self.tape.rsv.len() / RESERVE_WORDS
     }
 
     pub fn reserve_base(in self, i: u64) -> u64 {
-        word(in self.tape.rsv.as_slice(), i *% 2)
+        word(in self.tape.rsv.as_slice(), i *% RESERVE_WORDS)
     }
 
     pub fn reserve_size(in self, i: u64) -> u64 {
-        word(in self.tape.rsv.as_slice(), (i *% 2) +% 1)
+        word(in self.tape.rsv.as_slice(), (i *% RESERVE_WORDS) +% RESERVE_SIZE)
     }
 
     pub fn node_count(in self) -> u64 {
@@ -356,7 +396,7 @@ impl DeviceTree {
     }
 
     pub fn parent(in self, id: u64) -> Option[u64] {
-        let p = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% 2);
+        let p = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% NODE_PARENT);
         if p == 0 {
             Option::None
         } else {
@@ -374,8 +414,8 @@ impl DeviceTree {
 
     // The node's name, with its unit address; empty for the root.
     pub fn name_span(in self, id: u64) -> Span {
-        let at = word(in self.tape.nodes.as_slice(), id *% NODE_WORDS);
-        let len = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% 1);
+        let at = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% NODE_NAME_AT);
+        let len = word(in self.tape.nodes.as_slice(), (id *% NODE_WORDS) +% NODE_NAME_LEN);
         Span { at, len }
     }
 
@@ -478,10 +518,13 @@ impl DeviceTree {
     }
 
     pub fn by_phandle(in self, phandle: u64) -> Option[u64] {
-        let pairs = self.tape.phandles.len() / 2;
+        let pairs = self.tape.phandles.len() / PHANDLE_WORDS;
         for i in 0..pairs {
-            if word(in self.tape.phandles.as_slice(), i *% 2) == phandle {
-                return Option::Some(word(in self.tape.phandles.as_slice(), (i *% 2) +% 1));
+            if word(in self.tape.phandles.as_slice(), i *% PHANDLE_WORDS) == phandle {
+                return Option::Some(word(
+                    in self.tape.phandles.as_slice(),
+                    (i *% PHANDLE_WORDS) +% PHANDLE_NODE,
+                ));
             }
         }
         Option::None
@@ -495,12 +538,12 @@ impl DeviceTree {
         let mut i = start;
         while i < end {
             let base = word(in self.prop_ids.as_slice(), i) *% PROP_WORDS;
-            let at = word(in self.tape.props.as_slice(), base +% 1);
-            let len = word(in self.tape.props.as_slice(), base +% 2);
+            let at = word(in self.tape.props.as_slice(), base +% PROP_NAME_AT);
+            let len = word(in self.tape.props.as_slice(), base +% PROP_NAME_LEN);
             if len == want.len() && want.eq(in self.blob[at..at +% len]) {
                 return Option::Some(Span {
-                    at: word(in self.tape.props.as_slice(), base +% 3),
-                    len: word(in self.tape.props.as_slice(), base +% 4),
+                    at: word(in self.tape.props.as_slice(), base +% PROP_VALUE_AT),
+                    len: word(in self.tape.props.as_slice(), base +% PROP_VALUE_LEN),
                 });
             }
             i = i +% 1;
