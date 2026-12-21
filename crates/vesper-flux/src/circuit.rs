@@ -38,6 +38,8 @@ pub use kafka::{
     KafkaSink, KafkaSinkConfig, KafkaSinkStats, KafkaSource, KafkaSourceLimits, KafkaSourceStats,
     KafkaTls, PublishFault, SaslMechanism, cdc_value, kafka_record, read_kafka_output,
 };
+#[path = "kafka_epochs.rs"]
+mod epochs;
 #[path = "kafka_group.rs"]
 mod kafka_group;
 pub use kafka_group::{GroupPoll, KafkaGroupConfig, KafkaGroupSource};
