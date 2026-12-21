@@ -148,6 +148,9 @@ const TOKEN_SECOND: u64 = 2;
 const WAITER_CAPACITY: u32 = 8;
 const UNKNOWN_TIMELINE: u64 = 9;
 const SETTLE_MICROSECONDS: u32 = 200000;
+// The window is read back every 20 ms for up to 5 s.
+const DISPLAY_POLL_MICROSECONDS: u32 = 20000;
+const DISPLAY_TRIES: u32 = 250;
 const SEMAPHORE_TYPE_TIMELINE: u32 = 1;
 // `VkStructureType` values only the probe writes.
 const STYPE_SEMAPHORE_TYPE: u32 = 1000207002;
@@ -484,6 +487,37 @@ fn fill_texture(in d: Device, inout texture: GpuTexture) -> bool
     }
 }
 
+// Whether the window holds the pattern now.
+fn window_holds_pattern(in window: XcbWindow) -> bool eff [Ffi[IgnisHost], Ffi[LibC]] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            let expected = pattern();
+            let read = window_read_pixels(in window);
+            read.status.kind == Kind::Ok && same_bytes(in read.rgba, in expected)
+        } with {
+            return holds => holds,
+            raise(_, _) => false,
+        }
+    } with {
+        return holds => holds,
+        raise(_, _) => false,
+    }
+}
+
+// Reads the window back until it holds the pattern: a present may still be
+// queued when `swapchain_present` returns.
+fn window_shows_pattern(in window: XcbWindow) -> bool eff [Ffi[IgnisHost], Ffi[LibC], Ffi[ProbeC]] {
+    let mut tries: u32 = 0;
+    while tries < DISPLAY_TRIES {
+        if window_holds_pattern(in window) {
+            return true;
+        }
+        let _ = ProbeC::usleep(DISPLAY_POLL_MICROSECONDS);
+        tries = tries +% 1;
+    }
+    false
+}
+
 // Presents more often than there are images, so indices repeat, then reads the
 // window back.
 fn present_loop(
@@ -491,7 +525,7 @@ fn present_loop(
     in window: XcbWindow,
     inout chain: Swapchain,
     inout texture: GpuTexture,
-) -> bool eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[LibC], Ffi[StdFs]] {
+) -> bool eff [Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[ProbeC], Ffi[LibC], Ffi[StdFs]] {
     let images = swapchain_image_count(in chain);
     let mut all_ok = true;
     let mut first: u32 = 0;
@@ -515,19 +549,7 @@ fn present_loop(
         swapchain_presents(in chain) == images +% 1 && !swapchain_copy_in_flight(in chain),
         "swapchain: presents counted and finished",
     );
-    let read = window_read_pixels(in window);
-    let matches = handle Fail[RuntimeError] in {
-        handle Fail[ArithOverflow] in {
-            let expected = pattern();
-            read.status.kind == Kind::Ok && same_bytes(in read.rgba, in expected)
-        } with {
-            return same => same,
-            raise(_, _) => false,
-        }
-    } with {
-        return same => same,
-        raise(_, _) => false,
-    };
+    let matches = window_shows_pattern(in window);
     let shown = check(matches, "swapchain: the window holds the presented pixels");
     presented && cycled && counted && shown
 }
@@ -573,7 +595,15 @@ fn refused_sources(in d: Device, inout chain: Swapchain, inout undefined: GpuTex
 }
 
 fn with_textures(in d: Device, in window: XcbWindow, inout chain: Swapchain) -> bool
-    eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[ProbeVk], Ffi[LibC], Ffi[StdFs]] {
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
     handle Fail[VkError] in {
         handle Fail[RuntimeError] in {
             handle Fail[ArithOverflow] in {
@@ -600,7 +630,16 @@ fn with_blank(
     in window: XcbWindow,
     inout chain: Swapchain,
     inout texture: GpuTexture,
-) -> bool eff [Ffi[IgnisVk], Ffi[IgnisWsi], Ffi[IgnisHost], Ffi[ProbeVk], Ffi[LibC], Ffi[StdFs]] {
+) -> bool
+    eff [
+        Ffi[IgnisVk],
+        Ffi[IgnisWsi],
+        Ffi[IgnisHost],
+        Ffi[ProbeVk],
+        Ffi[ProbeC],
+        Ffi[LibC],
+        Ffi[StdFs],
+    ] {
     handle Fail[VkError] in {
         handle Fail[RuntimeError] in {
             handle Fail[ArithOverflow] in {
