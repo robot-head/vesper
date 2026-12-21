@@ -44,8 +44,10 @@ use @vesper/ast::{
     Ast,
     EX_BINARY,
     EX_BLOCK,
+    EX_CALL,
     EX_FIELD,
     EX_LITERAL,
+    EX_NAME,
     EX_UNARY,
     ExprNode,
     FnNode,
@@ -55,6 +57,8 @@ use @vesper/ast::{
     PatNode,
     SUBSET_REFINEMENT_TYPE_NAME,
     StmtNode,
+    TYPE_INFER,
+    TYPE_NAMED,
     TraitNode,
     UseNode,
     ast_clone_in_heap,
@@ -105,7 +109,7 @@ use @vesper/check-collect::{
     word32,
 };
 use @vesper/check-collect::boxes::needs_atomics;
-use @vesper/check-collect::codes::I_FN;
+use @vesper/check-collect::codes::{AP_BIND, I_FN};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{
     declares_beacon,
@@ -284,7 +288,7 @@ use self::ghost::project;
 use self::index_check::check_ghost;
 use self::index_typestate::{Typestate, surface_and_typestate, typestate};
 use self::modal_check::{check_modal, rebuilt_ops};
-use self::modes_4axis::{has_ghost, has_modal, needs_capsule};
+use self::modes_4axis::{has_ghost, has_modal, needs_capsule, symbol};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
 use self::refinements::check_refinements;
@@ -300,6 +304,8 @@ use self::unknown_types::{
     effect_at,
     invalid_isa_entries,
     invalid_vector_types,
+    param_node,
+    stmt_node,
     type_at,
 };
 use self::linear::{
@@ -346,9 +352,21 @@ use self::linear::{
 use @vesper/ast::lower::{lower_source, source_may_name_upper};
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new as lex_diags_new;
-use @vesper/front::kinds::{k_eq, k_lower, k_true};
+use @vesper/front::kinds::{
+    k_arrow,
+    k_eff,
+    k_eq,
+    k_fn,
+    k_l_bracket,
+    k_l_paren,
+    k_lower,
+    k_r_bracket,
+    k_r_paren,
+    k_true,
+};
 use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
 use @vesper/test-runner::attrs::extract_token_attrs;
+use @vesper/test-runner::discover::toks;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
     maybe_ownership_error,
@@ -4767,6 +4785,9 @@ fn checked_core(
             AliasExpansion::AliasUnmodeled => reason_text(in REASON_TYPE_ALIAS),
         };
     }
+    if tiled_growth_forbidden(in source, in a, inout d) {
+        return ChunkSeq::new[u8]();
+    }
     let inject_emit = standalone && needs_emit_effect(in a);
     let model_brands = needs_model_brands(in a);
     if has_contracts(in a) || inject_emit || model_brands {
@@ -5706,6 +5727,15 @@ fn typed_run(
 }
 
 const ZERO_ALLOC_ATTR: Str = "zero_alloc";
+const EFFECT_KEYWORD: Str = "eff";
+const TILED_TYPE: Str = "TiledSeq";
+const TILED_NEW: Str = "TiledSeq::new";
+const TILED_CAPACITY: Str = "TiledSeq::with_capacity";
+const TILED_PUSH: Str = "TiledSeq::push";
+const PUSH_METHOD: Str = "push";
+const REALTIME_EFFECT: Str = "Realtime";
+const MISSING_ALLOC: Str = "E0401";
+const TILED_ALLOCATION: Str = "unhandled effect 'Alloc' while growing a heap-backed TiledSeq";
 
 // Comments, string literals and ordinary variable names can contain
 // zero_alloc. The attribute parser accepts only the literal true for
@@ -5748,6 +5778,192 @@ fn zero_alloc_tests(in source: Str) -> ChunkSeq[u64] {
     for row in attrs.fns.as_slice() {
         if row.has_test && row.test.zero_alloc_has && row.test.zero_alloc {
             starts.push(row.decl_start);
+        }
+    }
+    starts
+}
+
+fn heap_tiled_type(in a: Ast, ty: u32) -> bool {
+    let t = type_at(in a, ty);
+    t.kind == TYPE_NAMED && t.a == symbol(in a, TILED_TYPE) && list_len(in a, t.b) == 1
+}
+
+// Core typing defers tiled operations. Resolve a named receiver to its
+// innermost enclosing let or parameter before charging a push. A two-argument
+// TiledSeq or a with_region initializer uses the bounded region instead.
+fn heap_tiled_receiver(in a: Ast, f: FnNode, receiver: u32) -> bool {
+    let x = expr_at(in a, receiver);
+    if x.kind != EX_NAME {
+        return false;
+    }
+    let mut heap = false;
+    for i in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        if p.name == x.a {
+            heap = heap_tiled_type(in a, p.ty);
+        }
+    }
+    let mut nearest = f.start;
+    let mut alias = none();
+    for block in a.exprs.items.as_slice() {
+        if block.kind != EX_BLOCK || block.start > x.start || block.end < x.end {
+            continue;
+        }
+        for j in 0..list_len(in a, block.a) {
+            let s = stmt_node(in a, list_at(in a, block.a, j));
+            if s.kind != STMT_LET {
+                continue;
+            }
+            let p = match a.pats.at(w(s.pat)) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            let value = expr_at(in a, s.value);
+            if p.kind != AP_BIND || p.a != x.a || value.end > x.start || p.start < nearest {
+                continue;
+            }
+            nearest = p.start;
+            alias = none();
+            heap = s.ty != none() && heap_tiled_type(in a, s.ty);
+            if s.ty == none() || type_at(in a, s.ty).kind == TYPE_INFER {
+                if value.kind == EX_CALL {
+                    let ctor = expr_at(in a, value.a);
+                    heap = ctor.kind == EX_NAME && ctor.a == symbol(in a, TILED_NEW);
+                } else if value.kind == EX_NAME && value.start < x.start {
+                    alias = s.value;
+                }
+            }
+        }
+    }
+    if alias != none() {
+        heap_tiled_receiver(in a, f, alias)
+    } else {
+        heap
+    }
+}
+
+fn tiled_growth_call(in a: Ast, f: FnNode, call: ExprNode) -> bool {
+    let target = expr_at(in a, call.a);
+    if target.kind == EX_FIELD && target.b == symbol(in a, PUSH_METHOD) {
+        return heap_tiled_receiver(in a, f, target.a);
+    }
+    if target.kind == EX_NAME {
+        if target.a == symbol(in a, TILED_CAPACITY) {
+            return true;
+        }
+        if target.a == symbol(in a, TILED_PUSH) && list_len(in a, call.c) != 0 {
+            if let Option::Some(arg) = a.args.at(w(list_at(in a, call.c, 0))) {
+                return heap_tiled_receiver(in a, f, arg.expr);
+            }
+        }
+    }
+    false
+}
+
+fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}: Diags) -> bool {
+    if symbol(in a, TILED_TYPE) == none()
+        && symbol(in a, TILED_NEW) == none()
+        && symbol(in a, TILED_CAPACITY) == none()
+    {
+        return false;
+    }
+    let starts = allocation_budgets(in source, in a);
+    for f in a.fns.items.as_slice() {
+        if f.body == none() {
+            continue;
+        }
+        let mut forbidden = false;
+        for start in starts.as_slice() {
+            forbidden = forbidden || start == w(f.start);
+        }
+        if let Option::Some(row) = a.effects.at(w(f.effects)) {
+            for j in 0..list_len(in a, row.instances) {
+                let effect = effect_at(in a, list_at(in a, row.instances, j));
+                forbidden = forbidden || effect.name == symbol(in a, REALTIME_EFFECT);
+            }
+        }
+        if !forbidden {
+            continue;
+        }
+        let body = expr_at(in a, f.body);
+        for call in a.exprs.items.as_slice() {
+            if call.kind == EX_CALL
+                && body.start <= call.start
+                && call.end <= body.end
+                && tiled_growth_call(in a, f, call)
+            {
+                let row = new_diag(
+                    inout d,
+                    in MISSING_ALLOC.as_bytes(),
+                    in TILED_ALLOCATION.as_bytes(),
+                    w(call.start),
+                    w(call.end),
+                );
+                d.rows.push(row);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The AST normalizes an omitted row and an explicit eff [] to the same
+// value. Ignore parameter and type argument lists. Each unparenthesized
+// function in the result type consumes its own row before the outer row.
+fn empty_effect_row(in header: Slice[u8]) -> bool {
+    if !contains_text(in header, in EFFECT_KEYWORD) {
+        return false;
+    }
+    let tokens = toks(in header);
+    let mut depth = 0u64;
+    let mut result = false;
+    let mut callbacks = 0u64;
+    let mut outer_row = false;
+    let mut opened = false;
+    for kind in tokens.kind.as_slice() {
+        if trivia_kind(kind) {
+            continue;
+        }
+        if opened {
+            return kind == k_r_bracket();
+        }
+        if outer_row {
+            if kind != k_l_bracket() {
+                return false;
+            }
+            opened = true;
+        } else if kind == k_l_paren() || kind == k_l_bracket() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() || kind == k_r_bracket() {
+            depth = depth -% 1;
+        } else if depth == 0 {
+            if kind == k_arrow() {
+                result = true;
+            } else if kind == k_fn() && result {
+                callbacks = callbacks +% 1;
+            } else if kind == k_eff() {
+                if callbacks == 0 {
+                    outer_row = true;
+                } else {
+                    callbacks = callbacks -% 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    let mut starts = zero_alloc_tests(in source);
+    let src = source.as_bytes();
+    for f in a.fns.items.as_slice() {
+        if f.body == none() {
+            continue;
+        }
+        let start = w(f.start);
+        let end = w(expr_at(in a, f.body).start);
+        if start < end && end <= src.len() && empty_effect_row(in src[start..end]) {
+            starts.push(start);
         }
     }
     starts
@@ -6213,7 +6429,7 @@ fn typed_first(
     let mut answers = words;
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
-    let starts = zero_alloc_tests(in source);
+    let starts = allocation_budgets(in source, in a);
     let base = stage2_heap_mark();
     let (first, input_types) = typed_run_with_budgets(
         in bytes,

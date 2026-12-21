@@ -8060,26 +8060,115 @@ impl L {
         grown
     }
 
+    fn owned_slot(
+        inout self.{
+            ctx.types,
+            ctx.syms.chunkseq,
+            ctx.syms.string,
+            ctx.known.box_,
+            ctx.facts.threads,
+            cur_fn.heap_mark,
+            cur_fn.heap_moves,
+            cur_fn.structured
+        },
+        ty: u32,
+    ) -> u32 {
+        if self.cur_fn.heap_mark == NONE32
+            || self.cur_fn.heap_moves
+            || self.cur_fn.structured
+            || self.ctx.facts.threads != 0
+        {
+            return NONE32;
+        }
+        let seq = self.ctx.default_ty(ty);
+        if self.ctx.types.name(seq) != self.ctx.syms.chunkseq {
+            return NONE32;
+        }
+        let child = self.ctx.types.arg(seq, 0);
+        self.owned_payload(child)
+    }
+
+    fn owned_payload(
+        inout self.{ctx.types, ctx.known.box_, ctx.syms.chunkseq, ctx.syms.string},
+        ty: u32,
+    ) -> u32 {
+        let resolved = self.ctx.default_ty(ty);
+        let node = self.ctx.types.node(resolved);
+        if node.kind == TyKind::Named
+            && (node.name == self.ctx.syms.chunkseq
+                || node.name == self.ctx.syms.string
+                || (node.name == self.ctx.known.box_ && node.n == 1))
+        {
+            return resolved;
+        }
+        NONE32
+    }
+
+    fn pop_if_last(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, heap},
+        value: u32,
+        boundary: u32,
+    ) {
+        self.cur_fn.code.get(boundary);
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.op(OP_I64_EQ);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.global_set(self.heap);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn drop_owned_payload(inout self, ty: u32, value: u32) eff [Fail[WErr]] {
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.get(self.cur_fn.heap_mark);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.open(OP_IF);
+        if self.ctx.types.name(ty) == self.ctx.known.box_ {
+            let inner = self.ctx.types.arg(ty, 0);
+            let owned = self.owned_payload(inner);
+            let size = self.const_local(self.box_bytes);
+            let end = self.add_locals(value, size);
+            if owned != NONE32 {
+                // Box::new allocates after evaluating its argument. Save
+                // the payload before exposing it at the heap tip. Reuse
+                // can reverse that order, so retry the shell afterwards.
+                let payload = self.local();
+                self.load(value, 0);
+                self.cur_fn.code.set(payload);
+                self.pop_if_last(value, end);
+                self.drop_owned_payload(owned, payload);
+            }
+            self.pop_if_last(value, end);
+        } else {
+            if self.ctx.types.name(ty) == self.ctx.syms.chunkseq {
+                let (data, count) = self.parts(value, ty);
+                let zero = self.const_local(0);
+                self.drop_buffer_suffix(ty, data, count, zero);
+            }
+            // Include unused capacity and the alignment of the next block.
+            let boundary = self.const_local(0);
+            self.pin_buffer(boundary, value, ty);
+            self.pop_if_last(value, boundary);
+        }
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn drop_overwritten(inout self, ty: u32, base: u32, index: u32) eff [Fail[WErr]] {
+        let child = self.owned_slot(ty);
+        if child != NONE32 {
+            let old = self.elem_load(base, index, ARRAY_WORD_STRIDE);
+            self.drop_owned_payload(child, old);
+        }
+    }
+
     // Wasm uses a bump heap. On clear or truncate, the last child is often
     // the allocation at the tip. Visit owned buffers last to first so that
     // dropping one can expose the next. Noncontiguous storage stays with
     // the surrounding heap rewind. Never cross an active loop mark, a
     // caller's heap boundary or a region descriptor.
     fn drop_buffer_suffix(inout self, ty: u32, base: u32, len: u32, keep: u32) eff [Fail[WErr]] {
-        let mark = self.cur_fn.heap_mark;
-        if mark == NONE32
-            || self.cur_fn.heap_moves
-            || self.cur_fn.structured
-            || self.ctx.facts.threads != 0
-        {
-            return;
-        }
-        let seq = self.ctx.default_ty(ty);
-        if self.ctx.types.name(seq) != self.ctx.syms.chunkseq {
-            return;
-        }
-        let child = self.ctx.types.arg(seq, 0);
-        if self.seq_kind(child) != SK_BUF || self.region_sequence_type(child) {
+        let child = self.owned_slot(ty);
+        if child == NONE32 {
             return;
         }
         let index = self.local();
@@ -8096,27 +8185,7 @@ impl L {
         self.cur_fn.code.op(OP_I64_SUB);
         self.cur_fn.code.set(index);
         let value = self.elem_load(base, index, ARRAY_WORD_STRIDE);
-        self.cur_fn.code.get(value);
-        self.cur_fn.code.get(mark);
-        self.cur_fn.code.op(OP_I64_GE_U);
-        self.cur_fn.code.open(OP_IF);
-        let nested = self.ctx.default_ty(child);
-        if self.ctx.types.name(nested) == self.ctx.syms.chunkseq {
-            let (data, count) = self.parts(value, nested);
-            let zero = self.const_local(0);
-            self.drop_buffer_suffix(nested, data, count, zero);
-        }
-        // Use capacity and alignment, not just the initialized length.
-        let boundary = self.const_local(0);
-        self.pin_buffer(boundary, value, child);
-        self.cur_fn.code.get(boundary);
-        self.cur_fn.code.global_get(self.heap);
-        self.cur_fn.code.op(OP_I64_EQ);
-        self.cur_fn.code.open(OP_IF);
-        self.cur_fn.code.get(value);
-        self.cur_fn.code.global_set(self.heap);
-        self.cur_fn.code.op(OP_END);
-        self.cur_fn.code.op(OP_END);
+        self.drop_owned_payload(child, value);
         self.cur_fn.code.br(0);
         self.cur_fn.code.op(OP_END);
         self.cur_fn.code.op(OP_END);
@@ -8439,6 +8508,7 @@ impl L {
             let index = self.seq_val(args_at, 1);
             let val = self.seq_val(args_at, 2);
             self.check_index(index, n);
+            self.drop_overwritten(recv_ty, base, index);
             self.elem_store(base, index, stride, val);
             self.unit_into(dest_val);
         } else if optional_read(seq_op) {
@@ -8483,6 +8553,7 @@ impl L {
             let val = self.seq_val(args_at, 2);
             let dest = self.dest(dest_val);
             self.index_guard(index, n, true);
+            self.drop_overwritten(recv_ty, base, index);
             self.elem_store(base, index, stride, val);
             self.cur_fn.code.op(OP_END);
             self.cur_fn.code.get(index);

@@ -3,6 +3,13 @@
 // `@vesper/check-names-packages::assembly_begin`.
 
 use @vesper/ast::lower::lower_source;
+use @vesper/check-collect::{
+    CoreTraitScope,
+    bind_core_traits,
+    bound_core_bytes,
+    core_trait_scope,
+    core_trait_suffix,
+};
 use @vesper/check-collect::floats::{
     ends_with_float_source,
     float_defined_mask,
@@ -127,7 +134,14 @@ pub fn lint_derived_source(in source: Slice[u8], in compiled: Slice[u8]) -> bool
     }
     let mut extra = ChunkSeq::new[u8]();
     append_derived(in source, inout extra);
-    !extra.is_empty() && compiled[(source.len() +% 1)..compiled.len()].eq(in extra.as_slice())
+    if extra.is_empty() {
+        return false;
+    }
+    let mut scope = core_trait_scope();
+    let _ = builtin_trait_use(in source, inout scope);
+    scope.suffix = core_trait_suffix(in source, 0);
+    let bound = bound_core_bytes(in extra.as_slice(), scope);
+    compiled[(source.len() +% 1)..compiled.len()].eq(in bound.as_slice())
 }
 
 fn put_str(inout o: ChunkSeq[u8], in s: Slice[u8]) {
@@ -4444,11 +4458,15 @@ fn finish_graph(
     share = share && !added_secrets;
     let sp_segs = prelude_segments(in mods);
     let mut sp_src = ChunkSeq::new[u8]();
-    let needs_builtins = (traits || share) && graph_builtin_traits_wanted(in mods.as_slice());
+    let (needs_builtins, scope) = if traits || share {
+        graph_builtin_traits_wanted(in mods.as_slice())
+    } else {
+        (false, core_trait_scope())
+    };
     share = share && !needs_builtins;
     let with_builtins = traits && needs_builtins;
     if with_builtins {
-        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src);
+        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src, scope);
     }
     // The checker's order (`World::collect`): the width
     // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
@@ -4464,7 +4482,7 @@ fn finish_graph(
     let streaming = append_streaming_prelude(masks, inout sp_src);
     share = share && !streaming;
     if with_builtins {
-        append_builtin_prelude(inout sp_src);
+        append_builtin_prelude(scope, inout sp_src);
     }
     collect_mod_files(
         inout index,
@@ -4550,19 +4568,36 @@ const TRAITS_SCANNED: u64 = 2;
 const BUILTIN_NAMED: u64 = 4;
 const BUILTIN_DECLARED: u64 = 8;
 const POSSIBLE_DERIVATION: u64 = 16;
+const SCOPE_EQ: u64 = 32;
+const SCOPE_ORD: u64 = 64;
+const SCOPE_HASH: u64 = 128;
+const HAS_DERIVE: u64 = 256;
 const MIN_PREFLIGHT_MODULES: u64 = 8;
 
 fn trait_flags(in text: Slice[u8]) -> u64 {
     let mut bits = TRAITS_SCANNED;
     if may_need_builtin_traits(in text) {
-        let (named, declared, derives) = builtin_trait_use(in text);
+        let mut scope = core_trait_scope();
+        let (named, declared, derives) = builtin_trait_use(in text, inout scope);
         if named {
             bits = bits | BUILTIN_NAMED;
         }
         if declared {
             bits = bits | BUILTIN_DECLARED;
         }
-        if derives && contains_word(in text, in "struct") {
+        if scope.eq {
+            bits = bits | SCOPE_EQ;
+        }
+        if scope.ord {
+            bits = bits | SCOPE_ORD;
+        }
+        if scope.hash {
+            bits = bits | SCOPE_HASH;
+        }
+        if derives {
+            bits = bits | HAS_DERIVE;
+        }
+        if (derives || contains_word(in text, in "for")) && contains_word(in text, in "struct") {
             bits = bits | POSSIBLE_DERIVATION;
         }
     }
@@ -4587,8 +4622,11 @@ fn preflight_module(in mods: Slice[ModEntry], index: u64) {
     }
 }
 
-fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> bool {
+fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, CoreTraitScope) {
     let mut any_named = false;
+    let mut any_declared = false;
+    let mut any_derives = false;
+    let mut scope = core_trait_scope();
     for mi in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(mi) {
             let mut flags = m.preflight.load(MemoryOrder::Relaxed);
@@ -4598,13 +4636,21 @@ fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> bool {
                 m.preflight.store(flags, MemoryOrder::Relaxed);
                 stage2_heap_reset(mark);
             }
-            if (flags & BUILTIN_DECLARED) != 0 {
-                return false;
-            }
             any_named = any_named || (flags & BUILTIN_NAMED) != 0;
+            any_declared = any_declared || (flags & BUILTIN_DECLARED) != 0;
+            any_derives = any_derives || (flags & HAS_DERIVE) != 0;
+            scope.eq = scope.eq || (flags & SCOPE_EQ) != 0;
+            scope.ord = scope.ord || (flags & SCOPE_ORD) != 0;
+            scope.hash = scope.hash || (flags & SCOPE_HASH) != 0;
         }
     }
-    any_named
+    if any_derives && (scope.eq || scope.ord || scope.hash) {
+        for m in mods {
+            scope.suffix = core_trait_suffix(in m.text.as_slice(), scope.suffix);
+        }
+        return (true, scope);
+    }
+    (any_named && !any_declared, scope)
 }
 
 // Appends the derived conformances to each module, then moves the file
@@ -4614,6 +4660,7 @@ fn add_derived_conformances(
     inout mods: ChunkSeq[ModEntry],
     inout base_off: u64,
     inout extra: ChunkSeq[u8],
+    scope: CoreTraitScope,
 ) {
     let mut lens = ChunkSeq::new[u64]();
     lens.resize(files.len(), 0);
@@ -4626,7 +4673,7 @@ fn add_derived_conformances(
                 }
                 if extra.len() > 0 {
                     m.text.push(10);
-                    m.text.extend(in extra.as_slice());
+                    bind_core_traits(in extra.as_slice(), scope, inout m.text);
                     extra.clear();
                 }
                 let _ = lens.try_set(m.file, m.text.len());
