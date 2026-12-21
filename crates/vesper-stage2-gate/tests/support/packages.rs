@@ -671,7 +671,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-bench-kernel",
-        "bench_kernel_cli in vesper-cli-tests builds the native image and timing harness",
+        "tests/cli/bench-kernel builds the native image and timing harness",
     ),
     (
         "vesper-cert-writer",
@@ -847,7 +847,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-fuzz-kit",
-        "@vesper/tool-fuzz-kit, what `vesper-fuzz` and `vesper-refute` in Vesper share (#7074): the client of `vesper tool-facts fuzz-serve`, the choice source and probe, the campaign and shrink loops over @vesper/crucible's step machines and the regression writer; run through those tools by crates/vesper-tools/tests/vesper_tools.rs and crates/vesper-cli-tests/tests/fuzz_cli.rs",
+        "@vesper/tool-fuzz-kit, what `vesper-fuzz` and `vesper-refute` in Vesper share (#7074): the client of `vesper tool-facts fuzz-serve`, the choice source and probe, the campaign and shrink loops over @vesper/crucible's step machines and the regression writer; run through those tools by tests/cli/tool-kits and tests/cli/fuzz-campaign",
     ),
     (
         "vesper-tool-refute",

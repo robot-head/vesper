@@ -1,0 +1,166 @@
+// Exercise the same pipe, frame decoder and field rules as a native observer.
+// A crash, timeout or failure to launch the child cannot establish a rejection.
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-test/blackbox::{
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    end_input,
+    finish,
+    prepare,
+    set_env,
+    start_piped,
+    write_bytes,
+};
+use @vesper-test/host::{CASE, transcript};
+use @vesper-test/host::samples::{Occurs, Rule, accepts, checks, compare, expect, observe};
+
+const MODE: Str = "--read";
+const REPOSITORY: Str = "VESPER_REPO";
+const NAME: Str = "observations";
+const LABEL: Str = "targets";
+const IMAGE: Str = "image";
+const ENTRY: Str = "entry";
+const TARGET_COUNT: Str = "2";
+const EXPECTED_ENTRIES: u64 = 2;
+const TIMEOUT_MS: u64 = 30000;
+const CAPTURE_BYTES: u64 = 4096;
+const REJECTED: i64 = 1;
+const FAILED: u64 = 1;
+const INVALID_REQUEST: u64 = 2;
+const OVERSIZED: u64 = 18446744073709551615u64;
+
+fn child() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(mode) = arg(1) else {
+        return INVALID_REQUEST;
+    };
+    let Option::Some(name) = var(in CASE) else {
+        return INVALID_REQUEST;
+    };
+    if !mode.as_bytes().eq(in MODE.as_bytes()) || !name.as_bytes().eq(in NAME.as_bytes()) {
+        return INVALID_REQUEST;
+    }
+    let Option::Some(data) = transcript() else {
+        return INVALID_REQUEST;
+    };
+    let mut tests = checks();
+    expect(inout tests, in LABEL, in TARGET_COUNT);
+    compare(inout tests, in IMAGE);
+    observe(inout tests, in ENTRY, Rule::Prefix, in "ok/", Occurs::Exactly(EXPECTED_ENTRIES));
+    let mut failure = String::new();
+    if accepts(in tests, in data.as_slice(), inout failure) {
+        0
+    } else {
+        FAILED
+    }
+}
+
+fn check_pipe(in tool: Str, in repo: Str, in bytes: Slice[u8], expected: i64) -> bool
+    eff [Alloc, Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut command = match prepare(in tool, in repo, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout command, in MODE) != Result::Ok(())
+        || set_env(inout command, in CASE, in NAME) != Result::Ok(())
+    {
+        discard(sink command);
+        return false;
+    }
+    let mut proc = match start_piped(sink command) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return false,
+    };
+    let sent = bytes.is_empty() || write_bytes(inout proc, in bytes, TIMEOUT_MS) == Result::Ok(());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    let status = match output.completion {
+        Completion::Exited(code) => code,
+        _ => return false,
+    };
+    sent
+        && !output.truncated
+        && status.exited
+        && status.code == expected
+        && output.stdout_bytes.is_empty()
+        && output.stderr_bytes.is_empty()
+}
+
+fn frame(inout data: ChunkSeq[u8], in value: Str) eff [Alloc] {
+    push_u64_le(inout data, value.as_bytes().len());
+    data.extend(in value.as_bytes());
+}
+
+fn record(inout data: ChunkSeq[u8], in key: Str, in value: Str, in reference: Str) eff [Alloc] {
+    frame(inout data, in key);
+    frame(inout data, in value);
+    frame(inout data, in reference);
+}
+
+fn cases(in tool: Str, in repo: Str) -> bool eff [Alloc, Ffi[StdProcess]] {
+    let mut data = ChunkSeq::new[u8]();
+    record(inout data, in LABEL, in "2", in "");
+    record(inout data, in ENTRY, in "ok/first", in "");
+    let image = data.len();
+    record(inout data, in IMAGE, in "red", in "red");
+    let last = data.len();
+    record(inout data, in ENTRY, in "ok/last", in "");
+    let full = data.len();
+    if !check_pipe(in tool, in repo, in data.as_slice(), 0)
+        || !check_pipe(in tool, in repo, in data[0..last], REJECTED)
+        || !check_pipe(in tool, in repo, in data[0..full -% 1], REJECTED)
+    {
+        return false;
+    }
+    push_u64_le(inout data, OVERSIZED);
+    if !check_pipe(in tool, in repo, in data.as_slice(), REJECTED) {
+        return false;
+    }
+    data.truncate(full);
+    data.push(0);
+    if !check_pipe(in tool, in repo, in data.as_slice(), REJECTED) {
+        return false;
+    }
+    data.truncate(full);
+    record(inout data, in LABEL, in "2", in "");
+    if !check_pipe(in tool, in repo, in data.as_slice(), REJECTED) {
+        return false;
+    }
+    data.truncate(full);
+    record(inout data, in "unknown", in "", in "");
+    if !check_pipe(in tool, in repo, in data.as_slice(), REJECTED) {
+        return false;
+    }
+    data.truncate(last);
+    record(inout data, in ENTRY, in "error/last", in "");
+    if !check_pipe(in tool, in repo, in data.as_slice(), REJECTED) {
+        return false;
+    }
+    data.truncate(image);
+    record(inout data, in IMAGE, in "red", in "blue");
+    record(inout data, in ENTRY, in "ok/last", in "");
+    check_pipe(in tool, in repo, in data.as_slice(), REJECTED)
+}
+
+pub fn main() -> u64 eff [Alloc, Ffi[StdEnv], Ffi[StdProcess]] {
+    if arg_count() > 1 {
+        return child();
+    }
+    let Option::Some(tool) = arg(0) else {
+        return FAILED;
+    };
+    let Option::Some(repo) = var(in REPOSITORY) else {
+        return FAILED;
+    };
+    if cases(in tool.as_str(), in repo.as_str()) {
+        0
+    } else {
+        FAILED
+    }
+}
