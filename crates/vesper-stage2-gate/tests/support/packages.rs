@@ -569,6 +569,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
     ),
+    (
+        "vesper-nexus-wit-replay",
+        "tests/executable/nexus-wit-main, nexus-wit-corpus and nexus-wit-fuzz",
+    ),
     ("vesper-prism-bytes", H3_BUILDS),
     ("vesper-prism-connection", PRISM_PORTS),
     ("vesper-prism-decoder", PRISM_PORTS),
@@ -811,7 +815,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli",
-        "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links (the exe builder's front end traps on it since its `build` carries the compiler, #2931); `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
+        "the Rust-free `vesper` (#2831): //:vesper_shipped_stage2 and `aspect ci sh7-qualification -- candidate` build it natively with the exe builder, and the tests/cli replays run it",
     ),
     (
         "vesper-verified-input",
@@ -979,7 +983,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-exe-builder",
-        "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; crates/vesper-port-harness/tests/stage2_executable.rs links its objects and compares them and the executables with the Rust CLI's (#2752)",
+        "`vesper build`'s object for a package's `main` as one program: Stage 2 builds it into //:vesper-exe-builder.wasm (tools/bazel/stage2_port_builder.bzl), composed with the Cranelift component; //:vesper_shipped_stage2 links the CLI with it, and the tests/cli/stage2-exe-* replays check the objects and executables `vesper build` writes",
     ),
     (
         "vesper-port-builder",
@@ -1184,6 +1188,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-isolation",
         "@vesper/isolation, hardware memory-protection domains (protection keys on x86-64 and AArch64), regions with revocable rights, and fork-based fault containment in Vesper, replayed by the native executable tests/executable/isolation (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-alloc",
+        "@vesper/alloc, the region books, placement, virtual arenas, slabs, cache B-trees and tiled layouts of Strata in Vesper, a dependency of @vesper/run, replayed by tests/goldens/alloc (the Rust crate retired)",
+    ),
+    (
+        "vesper-kinetic",
+        "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
     ),
     (
         "vesper-resonance",

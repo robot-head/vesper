@@ -10,6 +10,7 @@ can fail.
 | --- | --- | --- |
 | Library tests of a port crate | every call the tests made into the Vesper package, with its result | `crates/<name>/replay`, or `tests/goldens/<name>` and `tests/replay/<name>` for a library with no crate left |
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
+| Engines that run whole worlds (`@vesper/kinetic`) | scenes: the words that built an engine, the operations applied to it and the bytes it produced | `tests/executable/kinetic-engines` and `tests/executable/kinetic-diff`, built into executables |
 | Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
@@ -98,6 +99,35 @@ A golden larger than that stays one package when its `main` reads it from `$VESP
 time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
 scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
 its 706 record and replay session rows.
+
+## Libraries joined from fragments
+
+`crates/vesper-ignis/vesper/src` is one library written as twelve files that
+are joined as one text (`vesper fmt` formats a bounded number of tokens per
+file), so the files are no package a replay can depend on. A replay of such a
+library holds:
+
+- `join.txt`, the files to join in order, one repository path a line;
+- `glue/main.ves`, the replay glue, which calls the library's functions and
+  types by name, as if they were in its own file;
+- `data/<name>.calls` and `mutants.json`, as for any library replay.
+
+`aspect acceptance test-goldens` writes the files of `join.txt` and then
+`glue/main.ves` to `src/main.ves` (a file Git ignores) before each run of the
+package, and again after it restores a mutated file. A change to a listed
+file selects the replay on a pull request. `.aspect/lint-contexts.axl` lints
+the glue joined after the planner.
+
+The recorder reads the library's types for the replay of a session, so a
+library whose handles hold copy structs or sequences of `bool` needs
+`tools/goldens/rust-ignis-recorder.patch` as well as `rust-recorder.patch`. It
+adds `&[repr::T]` arguments, handles whose accessors return `crate::port::ffi`
+types, and glue for such fields. The Ignis recording is
+`cargo test -p vesper-ignis --features vesper-port-abi/record --tests` with
+`VESPER_PORT_RECORD=ignis`, merged without trimming (`vesper-glue merge out.calls raw.calls`; a
+trimmed recording leaves five of the eight mutants alive), and the
+glue comes from `vesper-glue` run on a copy of the crate whose library is the
+joined fragments as one `vesper/src/lib.ves` with every type and field `pub`.
 
 ## Mutants
 
@@ -324,6 +354,8 @@ single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/stage2-exe-4` replays the script launcher (`vesper [--aot|--jit] SCRIPT.ves`, `run`, loom fences, dependency and lock forms), `vesper jit` of source files and `vesper resolve --embed` (each run twice, with the rewritten script recorded). The sandbox tier and the standard-import scripts need a host and an environment that a row cannot hold and are not recorded.
 `tests/cli/stage2-exe-5` replays `vesper ebpf check --load` (the rejected and malformed inputs; an accepted program prints a line about the running kernel, which depends on the host), `vesper verify --extract` where Lean is missing or the source is refused, and `vesper sim-host` over its request streams (read from standard input).
 `tests/cli/stage2-exe-6` replays the `option_required_surface` fixture through every optimizer flag (emit an object, link it with the C compiler, run it) and as one `--no-opt` build; object outputs record only the `main` and `fmod` symbol names because the backend names the other symbols itself.
+`tests/cli/stage2-exe-7` replays `vesper check --json` and `vesper run` of the continuation fission example and its 28 variants (rejected loans, reapers and projections, forwarded and stateful handlers). No Rust compiler answers these sources, so the rows come from the Stage 2 compiler of bootstrap release 1; an image build of the three valid ones is not recorded.
+`tests/cli/cross-vsys` is not a recording either: it builds each `.vsys` fixture of `tests/fixtures/stage2_executable` for `x86_64`, `aarch64` and `riscv64` Linux and for `aarch64` macOS, which the host's `cc` cannot link, with the test program itself as the `--linker`. `data/links.golden` holds, per build, the arguments of every compile and of the link (directories dropped) and the first 20 bytes of the linked object, which name its format and machine.
 `tests/cli/windows-unwind` is not a recording: it emits each `tests/fixtures/stage2_executable` fixture as an `x86_64-pc-windows-msvc` object with the compiler under test and checks the Win64 exception metadata of the object (every `.pdata` row and `.xdata` unwind record must describe the prologue bytes it covers, every global function must be covered, every indirect call must go through a local cell), then requires hand-damaged copies of one object to be refused. `goldens.axl` runs it with the other command-line packages because `data/fixtures.golden` lists the fixtures.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
@@ -470,6 +502,31 @@ because the replay restores file contents verbatim and expands `$R` and `$S`
 only in arguments. Check a new recording for the hex of `/home/`
 (`2f686f6d652f`) and `/tmp/` (`2f746d702f`).
 
+## Nexus kernel replays
+
+`tests/executable/nexus-kernels` checks four kernels of `@vesper/nexus`: the WIT resource table, the fuel
+charge, the ring geometry and the runnable queue. It is an executable, because the table runs hundreds of
+thousands of operations; `main` returns a bit for each part that fails.
+
+- `data/kernels.calls` is a `calls v1` golden of `fuel_charge` and `ring_geometry_pages`: ordinary cases,
+  then rows at the top of the word, around a page and around the 32-bit address space. Each row carries the
+  answer of the reference implementation at the tag `rust-compiler-final`. A result is
+  `w<ok>,<remaining>,<consumed>,<exhausted>` or `w<ok>,<pages>`.
+- `data/table.seq` holds sessions of table operations. `init CAPACITY MAX_GENERATION ISSUER` opens a table;
+  each row is `OPERATION => ANSWER | LIVE RETIRED`, in the vocabulary of `lean/NexusHandles/Fixture.lean`
+  (`insert`, `lookup`, `borrow`, `unborrow`, `drop`, `transfer`, `reclaim`; answers `ok`, `ok V`,
+  `ok IDX GEN`, `ok N`, `err NAME`). The answers and counts are those of the resource table at
+  `rust-compiler-final`. Eight sessions of 600 operations are random sequences under a low generation
+  ceiling; three more cover transitions, reclaim order and the generation ceiling. A row outside the
+  vocabulary answers `unknown`.
+- `aspect ci check-nexus-lean-models` audits `lean/NexusHandles.lean` (model identity, theorems, axioms,
+  no proof escape hatch), compiles it, and replays every row of `data/table.seq` through the Lean fixture,
+  so the Lean model, the recorded answers and the Vesper table agree on every operation.
+- `src/main.ves` also defines reference models and compares the kernels with them: 64 seeds of 2,000
+  table operations against a model of live handles, lends and owners, and every sequence of six queue
+  actions at four capacities against a first-in first-out queue. It checks table limits, issuer checks
+  and a fuel overrun against literal answers.
+
 ## Recording more rows
 
 The recorders are patches to the tag, not part of main:
@@ -532,6 +589,11 @@ such tests, for example `vesper-ebpf`'s `tests/record_depth.rs` and a
 `tools/goldens/serde-float-boundaries.txt`. `tools/goldens/kinetic-record-depth.patch`
 adds `vesper-kinetic`'s `tests/record_depth.rs`, which calls the exports the
 Rust engine never reaches (it makes the crate's `port` module public).
+`tools/goldens/kinetic-engine-record.patch` records the engine scenes: each differential
+test of `vesper-kinetic` that builds a Vesper engine next to its Rust twin writes a tape of the
+construction words, the operations and the bytes the Rust engine produced, and the finite-difference
+tests write their calls into the tapes of the flat exports. A scene replay builds the engine
+from the words, applies the operations and compares every header, hash and call status.
 
 A result or handle with private fields records nothing the replay can read.
 Make the fields `pub` in the library when the replay must check them.
