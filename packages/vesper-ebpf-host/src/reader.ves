@@ -1,0 +1,165 @@
+// Reading BTF: a standalone blob (vmlinux, a program's own) or a kernel
+// module's split BTF on top of vmlinux. The type table's records are
+// `@vesper/ebpf::btf`'s words.
+
+use @vesper/ebpf::btf::{func_id, name_span, parse_btf};
+use @vesper/ebpf::core::{size_of, skip_mods, te, tf, tkind};
+use @vesper/ebpf::table::{BtfTable, btf_error, btf_table, btf_table_split};
+use self::text::{at, bytes_copy, same_bytes};
+
+// Field 1 of a type's record is its name offset.
+const FIELD_NAME: u64 = 1;
+// `parse_btf`'s result tag for an error.
+const PARSE_FAILED: u64 = 1;
+
+pub enum BtfError {
+    BtfBad(ChunkSeq[u8]),
+}
+
+pub struct Btf {
+    pub table: BtfTable,
+    // Types (including `void`) that came from the base BTF; 0 for a
+    // standalone blob.
+    pub base_len: u64,
+}
+
+fn table_copy(in t: BtfTable) -> BtfTable {
+    let mut tab: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    tab.extend(in t.tab.as_slice());
+    let mut idx: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    idx.extend(in t.idx.as_slice());
+    let mut strs: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    strs.extend(in t.strs.as_slice());
+    BtfTable { tab, idx, strs, count: t.count }
+}
+
+pub fn btf_copy(in b: Btf) -> Btf {
+    Btf { table: table_copy(in b.table), base_len: b.base_len }
+}
+
+// `Btf::parse`.
+pub fn btf_load(in blob: Slice[u8]) -> Btf eff [Fail[BtfError]] {
+    let words = parse_btf(in blob, false, 1, in "".as_bytes());
+    if at(in words, 0) == PARSE_FAILED {
+        Fail::raise(BtfError::BtfBad(btf_error(in words)));
+    }
+    Btf { table: btf_table(in blob, in words), base_len: 0 }
+}
+
+// `Btf::parse_split`: a kernel module's BTF on top of `base`. Its type ids
+// continue after the base's and its name offsets after the base's strings.
+pub fn btf_load_split(in blob: Slice[u8], in base: Btf) -> Btf eff [Fail[BtfError]] {
+    if base.base_len != 0 {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        m.extend(in "BTF: the base of split BTF must not be split itself".as_bytes());
+        Fail::raise(BtfError::BtfBad(m));
+    }
+    let base_types = base.table.count +% 1;
+    let words = parse_btf(in blob, true, base_types, in base.table.strs.as_slice());
+    if at(in words, 0) == PARSE_FAILED {
+        Fail::raise(BtfError::BtfBad(btf_error(in words)));
+    }
+    let table = btf_table_split(in blob, in words, in base.table);
+    Btf { table, base_len: base_types }
+}
+
+impl Btf {
+    // How many types there are, `void` included.
+    pub fn len(in self) -> u64 {
+        self.table.count +% 1
+    }
+
+    // The kind of type `id` (`BtfKind` values, enum64 as enum).
+    pub fn kind(in self, id: u64) -> u64 {
+        tkind(in self.table.tab.as_slice(), in self.table.idx.as_slice(), id)
+    }
+
+    // Word `field` of the record of type `id`.
+    pub fn field(in self, id: u64, field: u64) -> u64 {
+        tf(in self.table.tab.as_slice(), in self.table.idx.as_slice(), id, field)
+    }
+
+    // Word `w` of entry `i` (entries of `k` words) of type `id`.
+    pub fn entry(in self, id: u64, k: u64, i: u64, w: u64) -> u64 {
+        te(in self.table.tab.as_slice(), in self.table.idx.as_slice(), id, k, i, w)
+    }
+
+    // The string at offset `off` of the string section.
+    pub fn string(in self, off: u64) -> ChunkSeq[u8] {
+        let (start, len) = name_span(in self.table.strs.as_slice(), off);
+        let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for k in 0..len {
+            r#out.push(self.table.strs.try_get(start +% k).unwrap_or(0));
+        }
+        r#out
+    }
+
+    // The name of type `id` (empty for an anonymous one).
+    pub fn name(in self, id: u64) -> ChunkSeq[u8] {
+        if id == 0 || id >= self.len() {
+            return ChunkSeq::new[u8]();
+        }
+        self.string(self.field(id, FIELD_NAME))
+    }
+
+    // Ids of the types named `wanted`.
+    pub fn by_name_bytes(in self, in wanted: Slice[u8]) -> ChunkSeq[u64] {
+        let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if wanted.is_empty() {
+            return r#out;
+        }
+        for id in 1..self.len() {
+            let name = self.name(id);
+            if same_bytes(in name.as_slice(), in wanted) {
+                r#out.push(id);
+            }
+        }
+        r#out
+    }
+
+    pub fn by_name(in self, name: Str) -> ChunkSeq[u64] {
+        let wanted = bytes_copy(in name.as_bytes());
+        self.by_name_bytes(in wanted.as_slice())
+    }
+
+    // The id of the `FUNC` named `wanted`.
+    pub fn func_id_bytes(in self, in wanted: Slice[u8]) -> Option[u64] {
+        let ids = self.by_name_bytes(in wanted);
+        if ids.is_empty() {
+            return Option::None;
+        }
+        let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        found.push(0);
+        if func_id(
+            in self.table.tab.as_slice(),
+            in self.table.idx.as_slice(),
+            in ids.as_slice(),
+            inout found[0..1],
+        ) {
+            Option::Some(at(in found, 0))
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn func_id(in self, name: Str) -> Option[u64] {
+        let wanted = bytes_copy(in name.as_bytes());
+        self.func_id_bytes(in wanted.as_slice())
+    }
+
+    // Follow typedefs and cv/type-tag modifiers.
+    pub fn skip_mods(in self, id: u64) -> u64 {
+        skip_mods(in self.table.tab.as_slice(), in self.table.idx.as_slice(), id)
+    }
+
+    // Byte size of a type, following modifiers (`None` for void,
+    // functions, forward declarations and cycles).
+    pub fn size_of(in self, id: u64) -> Option[u64] {
+        let (ok, size) = size_of(in self.table.tab.as_slice(), in self.table.idx.as_slice(), id, 0);
+        if ok {
+            Option::Some(size)
+        } else {
+            Option::None
+        }
+    }
+}

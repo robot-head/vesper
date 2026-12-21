@@ -1,0 +1,547 @@
+use @vesper/ebpf::insn::{AluOp, AtomicOp, Endian, JmpOp, Operand, RawInsn, Size, slots_to_bytes};
+use @vesper/ebpf::program::{MapKind, ProgramType};
+use @vesper/ebpf::core::CoreReloc;
+use @vesper/ebpf::text::{put, put_bytes, put_i64, put_u64, same};
+use @vesper/ebpf-host::asm::{Asm, AsmError, asm_error_display, asm_new};
+use @vesper/ebpf-host::btf::{BtfBuilder, btf_builder, core_apply, program_btf, resolve_kfuncs};
+use @vesper/ebpf-host::core::{
+    CoreError,
+    CoreSpec,
+    LocalTypes,
+    TypeId,
+    core_error_display,
+    local_types,
+};
+use @vesper/ebpf-host::object::{ElfError, write_object};
+use @vesper/ebpf-host::program::{Program, map_def, prog_array_def, ringbuf_def};
+use @vesper/ebpf-host::reader::{Btf, BtfError, btf_load};
+
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NEWLINE: u8 = 10;
+const TAB: u8 = 9;
+const R0: u8 = 0;
+const R1: u8 = 1;
+const R2: u8 = 2;
+const R3: u8 = 3;
+const R4: u8 = 4;
+const R5: u8 = 5;
+const R6: u8 = 6;
+const R7: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+
+fn expected_data() -> Str {
+    include_str("data/ebpf-host.txt")
+}
+
+// The expected text of `name` in data/ebpf-host.txt.
+fn expected(name: Str) -> ChunkSeq[u8] {
+    let bytes = expected_data().as_bytes();
+    let wanted = name.as_bytes();
+    let n = bytes.len();
+    let mut start: u64 = 0;
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for end in 0..n {
+        if bytes.try_get(end).unwrap_or(0) != NEWLINE {
+            continue;
+        }
+        let k = wanted.len();
+        let mut matched = start +% k < end && bytes.try_get(start +% k).unwrap_or(0) == TAB;
+        for i in 0..k {
+            if bytes.try_get(start +% i).unwrap_or(0) != wanted.try_get(i).unwrap_or(0) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            for i in start +% k +% 1..end {
+                r#out.push(bytes.try_get(i).unwrap_or(0));
+            }
+            break;
+        }
+        start = end +% 1;
+    }
+    r#out
+}
+
+fn hex(in b: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let digits = HEX_DIGITS.as_bytes();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..b.len() {
+        let x = b.try_get(i).unwrap_or(0);
+        r#out.push(digits.try_get(widen_u64(x >> 4)).unwrap_or(0));
+        r#out.push(digits.try_get(widen_u64(x & 15)).unwrap_or(0));
+    }
+    r#out
+}
+
+fn matches(name: Str, in actual: ChunkSeq[u8]) -> bool {
+    let want = expected(name);
+    same(in want.as_slice(), in actual.as_slice()) && !want.is_empty()
+}
+
+fn check_program(prefix: Str, in p: Program) -> bool eff [Fail[ElfError]] {
+    let insns = slots_to_bytes(in p.base.insns.as_slice());
+    let object = write_object(in p);
+    let info = program_btf(in p);
+    let mut ok = is_part(prefix, ".insns", in hex(in insns));
+    ok = is_part(prefix, ".object", in hex(in object)) && ok;
+    ok = is_part(prefix, ".btf", in hex(in info.btf)) && ok;
+    ok = is_part(prefix, ".func_info", in hex(in info.func_info)) && ok;
+    ok
+}
+
+fn is_part(prefix: Str, part: Str, in actual: ChunkSeq[u8]) -> bool {
+    if same_str_parts(prefix, part, ".insns", "xdp") {
+        return matches("xdp.insns", in actual);
+    }
+    if same_str_parts(prefix, part, ".object", "xdp") {
+        return matches("xdp.object", in actual);
+    }
+    if same_str_parts(prefix, part, ".btf", "xdp") {
+        return matches("xdp.btf", in actual);
+    }
+    if same_str_parts(prefix, part, ".func_info", "xdp") {
+        return matches("xdp.func_info", in actual);
+    }
+    if same_str_parts(prefix, part, ".insns", "trace") {
+        return matches("trace.insns", in actual);
+    }
+    if same_str_parts(prefix, part, ".object", "trace") {
+        return matches("trace.object", in actual);
+    }
+    if same_str_parts(prefix, part, ".btf", "trace") {
+        return matches("trace.btf", in actual);
+    }
+    if same_str_parts(prefix, part, ".func_info", "trace") {
+        return matches("trace.func_info", in actual);
+    }
+    if same_str_parts(prefix, part, ".insns", "core") {
+        return matches("core.insns", in actual);
+    }
+    if same_str_parts(prefix, part, ".object", "core") {
+        return matches("core.object", in actual);
+    }
+    if same_str_parts(prefix, part, ".btf", "core") {
+        return matches("core.btf", in actual);
+    }
+    matches("core.func_info", in actual)
+}
+
+fn same_str_parts(prefix: Str, part: Str, want_part: Str, want_prefix: Str) -> bool {
+    same(in prefix.as_bytes(), in want_prefix.as_bytes()) && same(in part.as_bytes(), in want_part.as_bytes())
+}
+
+fn xdp_maps() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let counts = map_def("counts", MapKind::Hash, 4, 8, 16);
+    let h = a.map(in counts);
+    let cfg = map_def("cfg", MapKind::ArrayMap, 4, 4, 1);
+    a.map(in cfg);
+    let events = ringbuf_def("events", 4096);
+    let ring = a.map(in events);
+    let jt = prog_array_def("jt", 4);
+    a.map(in jt);
+    let out_l = a.label();
+    let sub = a.label();
+    let end = a.label();
+    a.mov64(R6, Operand::Reg(R1));
+    a.ld_map(R1, h);
+    a.st(Size::W, R10, -4, 0);
+    a.mov64(R2, Operand::Reg(R10));
+    a.add64(R2, Operand::Imm(-4));
+    a.call(1);
+    a.jmp(JmpOp::Eq, R0, Operand::Imm(0), out_l);
+    a.ldx(Size::DW, R1, R0, 0);
+    a.ld_map(R3, ring);
+    a.jmp32(JmpOp::Ne, R1, Operand::Imm(7), out_l);
+    a.alu32(AluOp::Add, R1, Operand::Imm(5));
+    a.endian(Endian::ToBe, 16, R1);
+    a.ld_imm64(R4, 0x1122_3344_5566_7788);
+    a.stx(Size::DW, R10, -16, R4);
+    a.call_local(sub);
+    a.ja(end);
+    a.bind(out_l);
+    a.mov64(R0, Operand::Imm(2));
+    a.bind(end);
+    a.exit();
+    a.bind(sub);
+    a.function("helper-one", sub);
+    a.atomic(Size::DW, AtomicOp::Add { fetch: false }, R1, 0, R2);
+    a.mov64(R0, Operand::Imm(0));
+    a.exit();
+    a.finish("count_packets", ProgramType::Xdp)
+}
+
+fn traced() -> Program eff [Fail[AsmError]] {
+    let mut a = asm_new();
+    let hits = map_def("hits", MapKind::PerCpuArray, 4, 8, 2);
+    a.map(in hits);
+    let cb = a.label();
+    a.line("trace.c", 3, 1, "int on_open(void *ctx)");
+    a.mov64(R1, Operand::Imm(4));
+    a.ld_func(R2, cb);
+    a.mov64(R3, Operand::Imm(0));
+    a.mov64(R4, Operand::Imm(0));
+    a.line("trace.c", 4, 5, "bpf_loop(4, cb, 0, 0);");
+    a.call(181);
+    a.line("trace.c", 5, 5, "bpf_task_acquire(task);");
+    a.call_kfunc("bpf_task_acquire");
+    a.call_kfunc("bpf_rcu_read_lock");
+    a.call_kfunc("bpf_task_acquire");
+    a.mov64(R0, Operand::Imm(0));
+    a.exit();
+    a.bind(cb);
+    a.function("cb", cb);
+    a.line("trace.c", 1, 1, "static long cb(u64 i, void *ctx)");
+    a.mov64(R0, Operand::Imm(0));
+    a.exit();
+    let mut p = a.finish("on_open", ProgramType::Tracepoint);
+    p.set_attach("syscalls/sys_enter_openat");
+    p
+}
+
+struct Kinds {
+    task: TypeId,
+    states: TypeId,
+}
+
+fn local_kinds(inout t: LocalTypes) -> Kinds {
+    let chr = t.int("char", 1, true);
+    let int = t.int("int", 4, true);
+    let word = t.int("unsigned int", 4, false);
+    let task = t.structure("task_struct___v2", 40);
+    t.bit_member(task, "pid", int, 0, 0);
+    let comm = t.array(chr, 16);
+    t.bit_member(task, "comm", comm, 32, 0);
+    t.bit_member(task, "flags", word, 160, 3);
+    t.bit_member(task, "state", word, 163, 5);
+    let next = t.ptr(int);
+    t.bit_member(task, "next", next, 192, 0);
+    let states = t.enumeration("task_state", 4);
+    t.enumerator(states, "RUNNING", 0);
+    t.enumerator(states, "STOPPED", 4);
+    t.enumerator(states, "DEAD", -1);
+    Kinds { task, states }
+}
+
+fn core_program() -> Program eff [Fail[AsmError], Fail[CoreError]] {
+    let mut t = local_types();
+    let k = local_kinds(inout t);
+    let mut a = asm_new();
+    a.core(R1, in t.spec_field(CoreReloc::FieldByteOffset, k.task, "pid"));
+    let at_comm = t.spec_field(CoreReloc::FieldByteOffset, k.task, "comm.3");
+    a.core_ldx(Size::B, R2, R1, in at_comm);
+    a.core(R3, in t.spec_field(CoreReloc::FieldByteSize, k.task, "comm"));
+    a.core(R4, in t.spec_field(CoreReloc::FieldExists, k.task, "next"));
+    a.core(R5, in t.spec_field(CoreReloc::FieldLshiftU64, k.task, "state"));
+    a.core(R6, in t.spec_field(CoreReloc::FieldRshiftU64, k.task, "flags"));
+    a.core(R7, in t.spec_field(CoreReloc::FieldSigned, k.task, "pid"));
+    a.core(R8, in t.spec_of_type(CoreReloc::TypeSize, k.task));
+    a.core(R9, in t.spec_of_type(CoreReloc::TypeIdLocal, k.task));
+    a.core(R9, in t.spec_of_type(CoreReloc::TypeIdTarget, k.task));
+    a.core(R9, in t.spec_of_type(CoreReloc::TypeExists, k.task));
+    a.core(R9, in t.spec_of_type(CoreReloc::TypeMatches, k.task));
+    a.core(R1, in t.spec_enumval(CoreReloc::EnumvalValue, k.states, "STOPPED"));
+    a.core(R1, in t.spec_enumval(CoreReloc::EnumvalValue, k.states, "DEAD"));
+    a.core(R1, in t.spec_enumval(CoreReloc::EnumvalExists, k.states, "DEAD"));
+    a.call_kfunc("bpf_task_release");
+    a.mov64(R0, Operand::Imm(0));
+    a.exit();
+    a.finish("core_prog", ProgramType::Kprobe)
+}
+
+fn one(a: u64) -> ChunkSeq[u64] {
+    let mut r: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r.push(a);
+    r
+}
+
+fn target_btf() -> ChunkSeq[u8] {
+    let mut b = btf_builder();
+    let chr = b.int("char", 1, true);
+    let int = b.int("int", 4, true);
+    let word = b.int("unsigned int", 4, false);
+    let idx = b.int("__ARRAY_SIZE_TYPE__", 4, false);
+    let comm = b.array(chr, idx, 16);
+    let next = b.ptr(int);
+    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    member(inout b, inout names, inout types, inout offsets, inout bits, "usage", int, 0, 0);
+    member(inout b, inout names, inout types, inout offsets, inout bits, "comm", comm, 64, 0);
+    member(inout b, inout names, inout types, inout offsets, inout bits, "pid", int, 192, 0);
+    member(inout b, inout names, inout types, inout offsets, inout bits, "state", word, 224, 5);
+    member(inout b, inout names, inout types, inout offsets, inout bits, "flags", word, 229, 3);
+    member(inout b, inout names, inout types, inout offsets, inout bits, "next", next, 256, 0);
+    let name = b.str("task_struct");
+    b.aggregate(name, false, true, 56, in names, in types, in offsets, in bits);
+    let mut enum_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    enum_names.push(b.str("RUNNING"));
+    values.push(0);
+    enum_names.push(b.str("STOPPED"));
+    values.push(8);
+    enum_names.push(b.str("DEAD"));
+    values.push(wrapping_u64(-2_i64));
+    let enum_name = b.str("task_state");
+    b.enumeration(enum_name, 4, in enum_names, in values);
+    let param = one(b.str("p"));
+    let param_type = one(next);
+    let proto = b.func_proto(0, in param, in param_type);
+    let release = "bpf_task_release".as_bytes();
+    b.func(in release, proto, 2);
+    b.finish()
+}
+
+fn member(
+    inout b: BtfBuilder,
+    inout names: ChunkSeq[u64],
+    inout types: ChunkSeq[u64],
+    inout offsets: ChunkSeq[u64],
+    inout bits: ChunkSeq[u64],
+    name: Str,
+    ty: u64,
+    offset: u64,
+    width: u64,
+) {
+    names.push(b.str(name));
+    types.push(ty);
+    offsets.push(offset);
+    bits.push(width);
+}
+
+fn check_programs() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[ElfError]] {
+    let x = xdp_maps();
+    let mut ok = check_program("xdp", in x);
+    let t = traced();
+    ok = check_program("trace", in t) && ok;
+    let c = core_program();
+    ok = check_program("core", in c) && ok;
+    ok
+}
+
+fn check_target() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[BtfError]] {
+    let c = core_program();
+    let blob = target_btf();
+    let mut ok = matches("target.btf", in hex(in blob));
+    let target = btf_load(in blob.as_slice());
+    let applied = core_apply(in c, in target);
+    ok = matches("core.applied", in hex(in slots_to_bytes(in applied.base.insns.as_slice()))) && ok;
+    let resolved = resolve_kfuncs(in c, in target);
+    ok = matches("core.kfuncs", in hex(in slots_to_bytes(in resolved.base.insns.as_slice()))) && ok;
+    let mut t = local_types();
+    let k = local_kinds(inout t);
+    let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout values, t.spec_field(CoreReloc::FieldByteOffset, k.task, "state").target_value(in target));
+    ok = matches("err.values", in values) && ok;
+    let mut shift: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_u64(inout shift, t.spec_field(CoreReloc::FieldLshiftU64, k.task, "flags").target_value(in target));
+    matches("err.lshift", in shift) && ok
+}
+
+fn field_error(kind: u64, path: Str) -> ChunkSeq[u8] {
+    let mut t = local_types();
+    let k = local_kinds(inout t);
+    handle Fail[CoreError] in {
+        let spec = t.spec_field(kind, k.task, path);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => core_error_display(in e),
+    }
+}
+
+fn type_error(kind: u64) -> ChunkSeq[u8] {
+    let mut t = local_types();
+    let k = local_kinds(inout t);
+    handle Fail[CoreError] in {
+        let spec = t.spec_of_type(kind, k.task);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => core_error_display(in e),
+    }
+}
+
+fn enum_error(kind: u64, on_task: bool, name: Str) -> ChunkSeq[u8] {
+    let mut t = local_types();
+    let k = local_kinds(inout t);
+    let root = if on_task { k.task } else { k.states };
+    handle Fail[CoreError] in {
+        let spec = t.spec_enumval(kind, root, name);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => core_error_display(in e),
+    }
+}
+
+fn nomatch_error() -> ChunkSeq[u8] eff [Fail[BtfError]] {
+    let mut t = local_types();
+    let k = local_kinds(inout t);
+    let mut b = btf_builder();
+    b.int("int", 4, true);
+    let blob = b.finish();
+    let empty = btf_load(in blob.as_slice());
+    handle Fail[CoreError] in {
+        let spec = t.spec_field(CoreReloc::FieldByteOffset, k.task, "pid");
+        let v = spec.target_value(in empty);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => core_error_display(in e),
+    }
+}
+
+fn check_core_errors() -> bool {
+    let mut ok = matches("err.member", in field_error(CoreReloc::FieldByteOffset, "nope"));
+    ok = matches("err.scalar", in field_error(CoreReloc::FieldByteOffset, "pid.x")) && ok;
+    ok = matches("err.index", in field_error(CoreReloc::FieldByteOffset, "comm.16")) && ok;
+    ok = matches("err.badindex", in field_error(CoreReloc::FieldByteOffset, "comm.x")) && ok;
+    ok = matches("err.empty", in field_error(CoreReloc::FieldByteOffset, "")) && ok;
+    ok = matches("err.kind", in field_error(CoreReloc::TypeSize, "pid")) && ok;
+    ok = matches("err.typekind", in type_error(CoreReloc::FieldExists)) && ok;
+    ok = matches("err.enumkind", in enum_error(CoreReloc::TypeSize, false, "DEAD")) && ok;
+    ok = matches("err.nonenum", in enum_error(CoreReloc::EnumvalValue, true, "DEAD")) && ok;
+    matches("err.enumname", in enum_error(CoreReloc::EnumvalValue, false, "ZOMBIE")) && ok
+}
+
+fn unbound_error() -> ChunkSeq[u8] {
+    handle Fail[AsmError] in {
+        let mut a = asm_new();
+        let l = a.label();
+        a.ja(l);
+        let p = a.finish("p", ProgramType::Xdp);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => asm_error_display(in e),
+    }
+}
+
+fn twice_error() -> ChunkSeq[u8] {
+    handle Fail[AsmError] in {
+        let mut a = asm_new();
+        let l = a.label();
+        a.bind(l);
+        a.bind(l);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => asm_error_display(in e),
+    }
+}
+
+fn map_case(name: Str, ringbuf: bool, size: u64, twice: bool) -> ChunkSeq[u8] {
+    handle Fail[AsmError] in {
+        let mut a = asm_new();
+        let def = if ringbuf { ringbuf_def(name, size) } else { map_def(name, MapKind::Hash, 4, 4, size) };
+        a.map(in def);
+        if twice {
+            a.map(in def);
+        }
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => asm_error_display(in e),
+    }
+}
+
+fn unknown_error() -> ChunkSeq[u8] {
+    handle Fail[AsmError] in {
+        let a = asm_new();
+        a.map_index("zz");
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => asm_error_display(in e),
+    }
+}
+
+fn far_error() -> ChunkSeq[u8] {
+    handle Fail[AsmError] in {
+        let mut a = asm_new();
+        let l = a.label();
+        a.jmp(JmpOp::Eq, R0, Operand::Imm(0), l);
+        for i in 0..40000_u64 {
+            a.mov64(R0, Operand::Imm(0));
+        }
+        a.bind(l);
+        a.exit();
+        let p = a.finish("p", ProgramType::Xdp);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(e, _) => asm_error_display(in e),
+    }
+}
+
+fn check_asm_errors() -> bool {
+    let mut ok = matches("err.unbound", in unbound_error());
+    ok = matches("err.twice", in twice_error()) && ok;
+    ok = matches("err.dup", in map_case("m", false, 1, true)) && ok;
+    ok = matches("err.name", in map_case("a_very_long_map_name", false, 1, false)) && ok;
+    ok = matches("err.ring", in map_case("r", true, 100, false)) && ok;
+    ok = matches("err.unknown", in unknown_error()) && ok;
+    matches("err.far", in far_error()) && ok
+}
+
+fn programs_ok() -> bool {
+    handle Fail[AsmError] in {
+        handle Fail[CoreError] in {
+            handle Fail[ElfError] in {
+                check_programs()
+            } with {
+                return v => v,
+                raise(e, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(e, _) => false,
+        }
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn target_ok() -> bool {
+    handle Fail[AsmError] in {
+        handle Fail[CoreError] in {
+            handle Fail[BtfError] in {
+                check_target()
+            } with {
+                return v => v,
+                raise(e, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(e, _) => false,
+        }
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+fn nomatch_ok() -> bool {
+    handle Fail[BtfError] in {
+        matches("err.nomatch", in nomatch_error())
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
+test {
+    fn test_programs() -> bool { programs_ok() }
+
+    fn test_target() -> bool { target_ok() }
+
+    fn test_core_errors() -> bool { check_core_errors() && nomatch_ok() }
+
+    fn test_asm_errors() -> bool { check_asm_errors() }
+}
