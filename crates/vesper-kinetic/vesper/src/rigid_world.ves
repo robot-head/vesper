@@ -6,8 +6,10 @@
 // words), so the substep solver reads it without a copy; its collider and
 // layer mask are separate u32 columns.
 
-use self::{ColoringError, LbvhError, RigidFailure};
+use self::{ColoringError, LbvhError, RigidFailure, SapError};
+use self::ccd::pair_toi as ccd_pair_toi;
 use self::coloring::color_pairs;
+use self::gjk::{invalid_shape, no_convergence, ok, separation as g_separation};
 use self::hash::{
     HASHES_BYTES,
     HEADER_BYTES as HASH_HEADER_BYTES,
@@ -17,52 +19,6 @@ use self::hash::{
     WORD_BYTES,
     hashers_new,
 };
-use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
-use self::sap::{
-    RADIX_BUCKETS as RADIX,
-    build as sap_build_order,
-    pair_total as sap_pair_total,
-    write_pairs as sap_write_pairs,
-};
-use self::manifold::{pair_manifold, reduce_cands};
-use self::solve::{
-    BODY as BODY_WORDS,
-    BODY_INV_MASS,
-    BODY_Q,
-    MU_A,
-    MU_B,
-    MU_WORDS,
-    MAN as MAN_WORDS,
-    POINT as POINT_WORDS,
-    Q4,
-    SCRATCH as SOLVE_SCRATCH_WORDS,
-    V3,
-    J_DAMPING,
-    J_DRIVE_COMPLIANCE,
-    J_FRICTION,
-    J_LAST_LAMBDA,
-    J_MAX_FORCE,
-    J_TARGET,
-    JOINT as JOINT_WORDS,
-    JU_A,
-    JU_B,
-    JU_DRIVE,
-    JU_KIND,
-    JU_WORDS,
-    conj,
-    joint_coordinate_of,
-    joint_rate_of,
-    normalize_q,
-    qmul,
-    no_body,
-    vdot,
-    vlength,
-    rotate,
-    rotate_inv,
-    solve as run_solve,
-};
-use self::ccd::pair_toi as ccd_pair_toi;
-use self::gjk::{invalid_shape, no_convergence, ok, separation as g_separation};
 use self::joint_setup::{
     IN_A,
     IN_B,
@@ -79,9 +35,52 @@ use self::joint_setup::{
     MAX_JOINTS,
     joint_init,
 };
+use self::lbvh::{BOX_FLOATS as LBVH_BOX_WORDS, build as lbvh_build_tree, pairs as lbvh_overlaps};
+use self::manifold::{pair_manifold, reduce_cands};
+use self::sap::{
+    RADIX_BUCKETS as RADIX,
+    build as sap_build_order,
+    pair_total as sap_pair_total,
+    write_pairs as sap_write_pairs,
+};
 use self::sleep::{update_sleep_pass, wake_island_pass};
+use self::solve::{
+    BODY as BODY_WORDS,
+    BODY_INV_MASS,
+    BODY_Q,
+    JOINT as JOINT_WORDS,
+    JU_A,
+    JU_B,
+    JU_DRIVE,
+    JU_KIND,
+    JU_WORDS,
+    J_DAMPING,
+    J_DRIVE_COMPLIANCE,
+    J_FRICTION,
+    J_LAST_LAMBDA,
+    J_MAX_FORCE,
+    J_TARGET,
+    MAN as MAN_WORDS,
+    MU_A,
+    MU_B,
+    MU_WORDS,
+    POINT as POINT_WORDS,
+    Q4,
+    SCRATCH as SOLVE_SCRATCH_WORDS,
+    V3,
+    conj,
+    joint_coordinate_of,
+    joint_rate_of,
+    no_body,
+    normalize_q,
+    qmul,
+    rotate,
+    rotate_inv,
+    solve as run_solve,
+    vdot,
+    vlength,
+};
 use self::util::{F32_EXP_MASK, is_zero32, same_value32};
-use self::{ColoringError, LbvhError, RigidFailure, SapError};
 
 // Words of `joint_state_into`: the coordinate and its rate.
 pub const JOINT_STATE_WORDS: u64 = 2;
@@ -809,7 +808,7 @@ impl RigidWorld {
                 state.try_set(0, self.sleeping.try_get(i).unwrap_or(0));
                 let _ = state.try_write_u32_le(
                     SLEEP_TICKS_OFFSET,
-                    self.quiet_ticks.try_get(i).unwrap_or(0)
+                    self.quiet_ticks.try_get(i).unwrap_or(0),
                 );
                 h.feed(in state.as_slice());
             }
@@ -1968,11 +1967,8 @@ fn principal(in bodies: Slice[f32], i: u64) -> Q4 {
 impl RigidWorld {
     // Adds the linear change `dv[0..3]` and the angular change `dv[3..6]`
     // to a dynamic body (`apply_velocity_change`).
-    pub fn apply_velocity_change(
-        inout self,
-        body: u64,
-        in dv: Slice[u32]
-    ) eff [Fail[RigidFailure]] {
+    pub fn apply_velocity_change(inout self, body: u64, in dv: Slice[u32])
+        eff [Fail[RigidFailure]] {
         if body >= self.len() || dv.len() != VELOCITY_CHANGE_WORDS {
             raise_rigid(RigidFailure::InvalidBody {
                 body: wrapping_usize(body),
@@ -2020,7 +2016,7 @@ impl RigidWorld {
             e = e + (((HALF_F64 * dot64(v, v)) / widen_f64(inv_mass)));
             let wl = widen3(rotate_inv(
                 principal(in self.bodies.as_slice(), i),
-                get_v3(in self.bodies.as_slice(), i, BODY_W)
+                get_v3(in self.bodies.as_slice(), i, BODY_W),
             ));
             let inertia = get_v3(in self.bodies.as_slice(), i, BODY_INV_INERTIA);
             if inertia.x > 0.0 {
@@ -2052,7 +2048,7 @@ impl RigidWorld {
             let m = 1.0 / widen_f64(inv_mass);
             let lin = cross64(
                 widen3(get_v3(in self.bodies.as_slice(), i, BODY_X)),
-                widen3(get_v3(in self.bodies.as_slice(), i, BODY_V))
+                widen3(get_v3(in self.bodies.as_slice(), i, BODY_V)),
             );
             let q = principal(in self.bodies.as_slice(), i);
             let wl = widen3(rotate_inv(q, get_v3(in self.bodies.as_slice(), i, BODY_W)));
@@ -2072,13 +2068,13 @@ impl RigidWorld {
                     wl.z / widen_f64(inertia.z)
                 } else {
                     0.0
-                }
+                },
             );
             let iw = rotate64(q, il);
             l = d3(
                 l.x + ((m * lin.x) + iw.x),
                 l.y + ((m * lin.y) + iw.y),
-                l.z + ((m * lin.z) + iw.z)
+                l.z + ((m * lin.z) + iw.z),
             );
         }
         put3(inout dst, 0, l);
@@ -2099,13 +2095,13 @@ impl RigidWorld {
         for k in 0..MAN_WORDS {
             dst.try_set(
                 MU_WORDS +% k,
-                to_bits_f32(self.mf.try_get((m *% MAN_WORDS) +% k).unwrap_or(0.0))
+                to_bits_f32(self.mf.try_get((m *% MAN_WORDS) +% k).unwrap_or(0.0)),
             );
         }
         for k in 0..MAX_POINTS {
             dst.try_set(
                 (MU_WORDS +% MAN_WORDS) +% k,
-                to_bits_f32(self.depths.try_get((m *% MAX_POINTS) +% k).unwrap_or(0.0))
+                to_bits_f32(self.depths.try_get((m *% MAX_POINTS) +% k).unwrap_or(0.0)),
             );
         }
         true
@@ -2114,11 +2110,7 @@ impl RigidWorld {
 
 // The three f32 words of a velocity change from `at`.
 fn dv_vector(in dv: Slice[u32], at: u64) -> V3 {
-    V3 {
-        x: f(word(in dv, at)),
-        y: f(word(in dv, at +% 1)),
-        z: f(word(in dv, at +% 2)),
-    }
+    V3 { x: f(word(in dv, at)), y: f(word(in dv, at +% 1)), z: f(word(in dv, at +% 2)) }
 }
 
 fn raise_joint(joint: u64, reason: u8) eff [Fail[RigidFailure]] {
@@ -2208,7 +2200,7 @@ impl RigidWorld {
             in input,
             in self.bodies.as_slice(),
             inout jf.as_slice_mut(),
-            inout ju.as_slice_mut()
+            inout ju.as_slice_mut(),
         );
         if reason != JOINT_OK {
             raise_joint(index, reason);
@@ -2314,8 +2306,8 @@ impl RigidWorld {
                 in self.bodies.as_slice(),
                 in self.jf.as_slice(),
                 in self.ju.as_slice(),
-                i
-            ))
+                i,
+            )),
         );
         dst.try_set(
             JOINT_STATE_RATE,
@@ -2323,8 +2315,8 @@ impl RigidWorld {
                 in self.bodies.as_slice(),
                 in self.jf.as_slice(),
                 in self.ju.as_slice(),
-                i
-            ))
+                i,
+            )),
         );
         true
     }
@@ -2339,13 +2331,8 @@ impl RigidWorld {
     // Enables sleeping with the speed and spin thresholds and the quiet
     // ticks (`set_sleeping(Some(..))`), or disables it; every body starts
     // awake with no quiet ticks.
-    pub fn set_sleeping(
-        inout self,
-        on: bool,
-        linear: u32,
-        angular: u32,
-        ticks: u32
-    ) eff [Fail[RigidFailure]] {
+    pub fn set_sleeping(inout self, on: bool, linear: u32, angular: u32, ticks: u32)
+        eff [Fail[RigidFailure]] {
         if on && !sleep_config_ok(f(linear), f(angular), ticks) {
             raise_rigid(RigidFailure::InvalidConfig(CONFIG_SLEEP));
         }
@@ -2538,7 +2525,7 @@ fn pool_vertex(in w: Slice[u32], at: u64, i: u64) -> D3 {
     d3(
         widen_f64(f(word(in w, k))),
         widen_f64(f(word(in w, k +% 1))),
-        widen_f64(f(word(in w, k +% 2)))
+        widen_f64(f(word(in w, k +% 2))),
     )
 }
 
@@ -2900,7 +2887,7 @@ impl RigidWorld {
             get_v3(in self.bodies.as_slice(), i, BODY_V),
             get_v3(in self.bodies.as_slice(), i, BODY_W),
             self.inv_mass_of(i),
-            collider
+            collider,
         )
     }
 
@@ -2915,7 +2902,7 @@ impl RigidWorld {
             self.inv_mass_of(i),
             s,
             f(self.dt),
-            self.gravity_vec()
+            self.gravity_vec(),
         )
     }
 
@@ -2951,13 +2938,13 @@ impl RigidWorld {
             in self.colliders.as_slice(),
             ca,
             inout self.scratch.ccd_local.as_slice_mut(),
-            0
+            0,
         );
         let lb = local_shape(
             in self.colliders.as_slice(),
             cb,
             inout self.scratch.ccd_local.as_slice_mut(),
-            la.n *% POINT_COORDS
+            la.n *% POINT_COORDS,
         );
         self.scratch.ccd_local.truncate((la.n +% lb.n) *% POINT_COORDS);
         let len_a = (la.n *% POINT_COORDS) +% (if la.kind != SHAPE_POLYTOPE { 1 } else { 0 });
@@ -3020,7 +3007,7 @@ impl RigidWorld {
             collider,
             x,
             q,
-            inout self.scratch.verts_b.as_slice_mut()
+            inout self.scratch.verts_b.as_slice_mut(),
         );
         let mut low = from_bits_f64(F64_INF_BITS);
         for k in 0..core.n {
@@ -3048,7 +3035,7 @@ impl RigidWorld {
                 collider,
                 hit.a.x,
                 hit.a.q,
-                inout self.scratch.verts_a.as_slice_mut()
+                inout self.scratch.verts_a.as_slice_mut(),
             );
             self.ground_contact_at(i, hit.a.x, hit.a.q, at);
         } else if self.ccd_resweep && self.is_fast(i) {
@@ -3103,7 +3090,7 @@ impl RigidWorld {
                     self.inv_mass_of(i),
                     nearest_f32(s - s0),
                     f(self.dt),
-                    self.gravity_vec()
+                    self.gravity_vec(),
                 );
             }
         }
@@ -3140,31 +3127,31 @@ impl RigidWorld {
             ca,
             pa.x,
             pa.q,
-            inout self.scratch.verts_a.as_slice_mut()
+            inout self.scratch.verts_a.as_slice_mut(),
         );
         let core_b = world_core(
             in self.colliders.as_slice(),
             cb,
             pb.x,
             pb.q,
-            inout self.scratch.verts_b.as_slice_mut()
+            inout self.scratch.verts_b.as_slice_mut(),
         );
         let sa = pack_shape(
             core_a,
             in self.scratch.verts_a.as_slice(),
-            inout self.scratch.shape_a.as_slice_mut()
+            inout self.scratch.shape_a.as_slice_mut(),
         );
         let sb = pack_shape(
             core_b,
             in self.scratch.verts_b.as_slice(),
-            inout self.scratch.shape_b.as_slice_mut()
+            inout self.scratch.shape_b.as_slice_mut(),
         );
         let status = g_separation(
             sa.kind,
             in self.scratch.shape_a.as_slice()[0..sa.len],
             sb.kind,
             in self.scratch.shape_b.as_slice()[0..sb.len],
-            inout self.scratch.gjk_out.as_slice_mut()
+            inout self.scratch.gjk_out.as_slice_mut(),
         );
         if status != ok() {
             let error = if status == invalid_shape() {
@@ -3185,13 +3172,8 @@ impl RigidWorld {
 
     // Conservative advancement of `a` against `b` (or the ground) along the
     // current paths from the fraction `from` (`resweep`).
-    fn resweep(
-        inout self,
-        a: u64,
-        has_b: bool,
-        b: u64,
-        from: f64
-    ) -> Sweep eff [Fail[RigidFailure]] {
+    fn resweep(inout self, a: u64, has_b: bool, b: u64, from: f64) -> Sweep
+        eff [Fail[RigidFailure]] {
         let start = pose_of(in self.bodies.as_slice(), a);
         let mut result = Sweep { found: false, s: 0.0, a: start, b: start };
         let mu = self.path_bound(a) + (if has_b { self.path_bound(b) } else { 0.0 });
@@ -3268,14 +3250,14 @@ impl RigidWorld {
             va = V3 {
                 x: va.x + (normal.x * ja),
                 y: va.y + (normal.y * ja),
-                z: va.z + (normal.z * ja)
+                z: va.z + (normal.z * ja),
             };
             if has_b {
                 let jb = j * inv_b;
                 vb = V3 {
                     x: vb.x - (normal.x * jb),
                     y: vb.y - (normal.y * jb),
-                    z: vb.z - (normal.z * jb)
+                    z: vb.z - (normal.z * jb),
                 };
             }
         }
@@ -3285,7 +3267,7 @@ impl RigidWorld {
             put_path(
                 inout self.scratch.ov_pose.as_slice_mut(),
                 a *% PATH_WORDS,
-                Pose { x: pa.x, v: va, q: pa.q, w: pa.w }
+                Pose { x: pa.x, v: va, q: pa.q, w: pa.w },
             );
         }
         if has_b && self.inv_mass_of(b) > 0.0 {
@@ -3294,7 +3276,7 @@ impl RigidWorld {
             put_path(
                 inout self.scratch.ov_pose.as_slice_mut(),
                 b *% PATH_WORDS,
-                Pose { x: pb.x, v: vb, q: pb.q, w: pb.w }
+                Pose { x: pb.x, v: vb, q: pb.q, w: pb.w },
             );
         }
     }
@@ -3501,7 +3483,7 @@ impl RigidWorld {
             collider,
             at.x,
             at.q,
-            inout self.scratch.verts_a.as_slice_mut()
+            inout self.scratch.verts_a.as_slice_mut(),
         );
         self.ground_contact_at(a, at.x, at.q, core);
         if found && (self.scratch.next_mu.len() / MU_WORDS) > before {
