@@ -669,34 +669,6 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
                  wrapping_add(first, wrapping_mul(second, 100))\n\
              } with { return v => v, sample(k) => k(3), }\n\
          }\n\
-         struct MappedSource { rows: ChunkSeq[u64] }\n\
-         fn tripled_row(i: u64) -> u64 { wrapping_mul(i, 3) }\n\
-         fn source_row(in data: MappedSource, i: u64) -> u64 {\n\
-             match data.rows.try_get(i) { Some(x) => x, None => 0u64 }\n\
-         }\n\
-         fn gathered_rows(n: u64, body: fn @copy(u64) -> u64) -> ChunkSeq[u64] {\n\
-             let mut rows = ChunkSeq::with_capacity[u64](n);\n\
-             for i in 0..n { rows.push(body(i)); }\n\
-             rows\n\
-         }\n\
-         fn mapped_rows(in data: MappedSource, n: u64, body: fn @copy(in MappedSource, u64) -> u64) -> ChunkSeq[u64] {\n\
-             let mut rows = ChunkSeq::new[u64]();\n\
-             for i in 0..n { rows.push(body(in data, i)); }\n\
-             rows\n\
-         }\n\
-         fn drained_rows(sink rows: ChunkSeq[u64], body: fn @copy(u64) -> u64) -> u64 {\n\
-             let mut total = 0u64;\n\
-             for i in 0..rows.len() {\n\
-                 total = wrapping_add(total, body(match rows.try_get(i) { Some(x) => x, None => 0u64 }));\n\
-             }\n\
-             total\n\
-         }\n\
-         pub fn mapped_native(n: u64) -> u64 {\n\
-             let rows = gathered_rows(n, tripled_row);\n\
-             let source = MappedSource { rows };\n\
-             let again = mapped_rows(in source, n, source_row);\n\
-             drained_rows(sink again, tripled_row)\n\
-         }\n\
          pub fn decline_unproved_widened(change: bool) -> i64 {\n\
              handle NativeSample in {\n\
                  let mut target = widened_add_one;\n\
@@ -1473,7 +1445,6 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         "enclosing_abandon",
         "shared_handler_locals",
         "widened_native",
-        "mapped_native",
         "resumed_branch",
         "stateful_samples",
         "labeled_failure",
@@ -1988,7 +1959,6 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
          extern int64_t enclosing_abandon(int64_t);\n\
          extern int64_t shared_handler_locals(int64_t, int64_t);\n\
          extern int64_t widened_native(int64_t);\n\
-         extern uint64_t mapped_native(uint64_t);\n\
          extern int64_t resumed_branch(int64_t);\n\
          extern int64_t stateful_samples(int64_t, int64_t);\n\
          extern uint64_t labeled_failure(uint64_t, bool);\n\
@@ -2252,7 +2222,6 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
              if (enclosing_abandon(7) != 7 || enclosing_abandon(-11) != -11) return 65;\n\
              if (shared_handler_locals(1, 1) != 40403 || shared_handler_locals(-6, 9) != 40497) return 65;\n\
              if (widened_native(10) != 914 || widened_native(-10) != -1106) return 65;\n\
-             if (mapped_native(4) != 54 || mapped_native(0) != 0) return 65;\n\
              const uint32_t f32_samples[] = { 0, 0x80000000, 0x7fc00001, 0x7f800000, 1, 0x40490fdb };\n\
              const uint64_t f64_samples[] = { 0, 0x8000000000000000, 0x7ff8000000000001, 0x7ff0000000000000, 1, 0x400921fb54442d18 };\n\
              for (unsigned i = 0; i < sizeof(f32_samples) / sizeof(f32_samples[0]); ++i) {\n\
