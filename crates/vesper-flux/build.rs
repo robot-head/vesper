@@ -28,8 +28,14 @@ fn main() {
         .binding("port/tls_binding.rs")
         .build();
     // The Kafka channel: sockets, TLS, SASL, framing and the cluster client.
+    // Linux keeps Pulse's epoll driver inside the channel, so its binding
+    // differs from the one macOS and Windows share (`poll` and `WSAPoll`).
+    let binding = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos" | "windows") => "port/channel_binding_poll.rs",
+        _ => "port/channel_binding.rs",
+    };
     vesper_port_harness::Port::new("flux_channel", "vesper/channel")
-        .binding("port/channel_binding.rs")
+        .binding(binding)
         .build();
 }
 

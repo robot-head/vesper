@@ -40,7 +40,14 @@ pub(crate) mod tls_binding;
 
 #[allow(unsafe_code, missing_docs, clippy::all)]
 #[rustfmt::skip]
-#[path = "../port/channel_binding.rs"]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "windows"),
+    path = "../port/channel_binding_poll.rs"
+)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    path = "../port/channel_binding.rs"
+)]
 pub(crate) mod channel_binding;
 
 use binding::{CdcErr, CircErr, ClErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
