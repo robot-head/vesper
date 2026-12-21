@@ -33,7 +33,10 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
   arguments and result are one row.
 - A token is `n<hex>` (one word: a scalar or a one-word value),
   `w<hex>,<hex>,...` (words: a struct or enum in its export-ABI layout, or a
-  `Slice[u64]`), `s<hex>` (the bytes of a string or byte slice), or `@<id>`.
+  `Slice[u64]`), `s<hex>` (the bytes of a string or byte slice),
+  `z<len>[,<offset>:<hex>]...` (a byte slice of `len` bytes that is zero
+  outside the runs listed, all numbers in hex, so a guest memory image fits in a
+  golden), or `@<id>`.
 - A token longer than 48 characters is a blob, `@<FNV-1a 64 of the token>`,
   defined once on an `@` line.
 - The words are the export ABI's (see [porting a crate](porting-a-crate.md)),
@@ -68,7 +71,9 @@ the handle it finds by its number.
 `data/span.calls` and `mutants.json`. The package depends on the crate's
 Vesper package and on `@vesper-test/golden` (`packages/vesper-test-golden`:
 `index`, `call`, `arg`, `result`, the decoders `decode_word(s)` and
-`decode_bytes`, the writers `push_word(s)` and `push_bytes`, and `matches`).
+`decode_bytes`, the writers `push_word(s)`, `push_bytes` and `push_buffer`,
+and `matches`). `push_buffer` writes a buffer a call left behind, and compares it
+with the recorded `z` token where the recording has one.
 `include_str("data/<name>.calls")` embeds the golden, so a replay test reads
 no files.
 
