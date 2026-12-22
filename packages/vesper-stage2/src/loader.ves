@@ -501,10 +501,17 @@ struct Manifest {
     modules: ChunkSeq[SysModuleSpec],
 }
 
-// One `[vsys.<name>]` of a manifest: the module `sys::<name>`, its `.vsys`
-// path and, once `mount_sys_modules` reads it for a target, the source of
-// its declarations.
+// One `[vsys.<name>]` of a manifest: the module `sys::<name>` and its `.vsys`
+// path.
 struct SysModuleSpec {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+// A module `mount_sys_modules` read for a target: its package, name, `.vsys`
+// path and the source of its declarations.
+struct MountedModule {
+    pkg: u64,
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
     source: ChunkSeq[u8],
@@ -630,7 +637,7 @@ fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in pa
     name_copy.extend(in name);
     let mut path_copy = ChunkSeq::new[u8]();
     path_copy.extend(in path);
-    modules.push(SysModuleSpec { name: name_copy, path: path_copy, source: ChunkSeq::new[u8]() });
+    modules.push(SysModuleSpec { name: name_copy, path: path_copy });
 }
 
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
@@ -884,6 +891,7 @@ struct PkgNode {
 pub struct PackageGraph {
     root: ChunkSeq[u8],
     packages: ChunkSeq[PkgNode],
+    mounted: ChunkSeq[MountedModule],
 }
 
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
@@ -893,6 +901,7 @@ pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
         Option::Some(_) => Option::Some(PackageGraph {
             root: normalize_dir(in ".".as_bytes(), in root_dir),
             packages,
+            mounted: ChunkSeq::new[MountedModule](),
         }),
         Option::None => Option::None,
     }
@@ -920,11 +929,7 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
     for i in 0..src.len() {
         if let Option::Some(m) = src.try_get(i) {
             copy.push(
-                SysModuleSpec {
-                    name: copy_bytes_seq(in m.name),
-                    path: copy_bytes_seq(in m.path),
-                    source: copy_bytes_seq(in m.source),
-                },
+                SysModuleSpec { name: copy_bytes_seq(in m.name), path: copy_bytes_seq(in m.path) },
             );
         }
     }
@@ -934,48 +939,52 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
 // Reads every package's `[vsys.<name>]` modules for the target `triple` and
 // records the source of their declarations. False when one does not read;
 // `check` reports why.
-pub fn mount_sys_modules(inout graph: PackageGraph, in triple: Slice[u8]) -> bool
-    eff [Ffi[StdFs]] {
+pub fn mount_sys_modules(
+    inout graph.{packages, mounted}: PackageGraph,
+    in triple: Slice[u8],
+) -> bool eff [Ffi[StdFs]] {
     let name = match String::from_utf8(in triple) {
         Option::Some(n) => n,
         Option::None => return false,
     };
     for pi in 0..graph.packages.len() {
-        let mut mounted = ChunkSeq::new[SysModuleSpec]();
         if let Option::Some(pkg) = graph.packages.try_get(pi) {
             for i in 0..pkg.modules.len() {
-                let spec = match pkg.modules.try_get(i) {
-                    Option::Some(m) => m,
-                    Option::None => continue,
-                };
-                let target = match sys_target(name.as_str()) {
-                    Option::Some(t) => t,
-                    Option::None => return false,
-                };
-                let text = match try_read_file(in spec.path.as_slice()) {
-                    Option::Some(t) => t,
-                    Option::None => return false,
-                };
-                let source = match sys_declarations(in text.as_slice(), target) {
-                    Option::Some(source) => source,
-                    Option::None => return false,
-                };
-                mounted.push(
-                    SysModuleSpec {
-                        name: copy_bytes_seq(in spec.name),
-                        path: copy_bytes_seq(in spec.path),
-                        source,
-                    },
-                );
-            }
-        }
-        if let Option::Some(pkg) = graph.packages.try_get_mut(pi) {
-            if !mounted.is_empty() {
-                pkg.modules = mounted;
+                if let Option::Some(spec) = pkg.modules.try_get(i) {
+                    let module = match mount_module(in spec, pi, name.as_str()) {
+                        Option::Some(m) => m,
+                        Option::None => return false,
+                    };
+                    graph.mounted.push(sink module);
+                }
             }
         }
     }
     true
+}
+
+fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[MountedModule]
+    eff [Ffi[StdFs]] {
+    let target = match sys_target(triple) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let text = match try_read_file(in spec.path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let source = match sys_declarations(in text.as_slice(), target) {
+        Option::Some(source) => source,
+        Option::None => return Option::None,
+    };
+    Option::Some(
+        MountedModule {
+            pkg,
+            name: copy_bytes_seq(in spec.name),
+            path: copy_bytes_seq(in spec.path),
+            source,
+        },
+    )
 }
 
 fn sys_declarations(in text: Slice[u8], target: SysTarget) -> Option[ChunkSeq[u8]] {
@@ -1012,7 +1021,18 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
             Option::None => {},
         }
     }
-    PackageGraph { root: copy_bytes_seq(in graph.root), packages }
+    let mut mounted = ChunkSeq::with_capacity[MountedModule](graph.mounted.len());
+    for module in graph.mounted.as_slice() {
+        mounted.push(
+            MountedModule {
+                pkg: module.pkg,
+                name: copy_bytes_seq(in module.name),
+                path: copy_bytes_seq(in module.path),
+                source: copy_bytes_seq(in module.source),
+            },
+        );
+    }
+    PackageGraph { root: copy_bytes_seq(in graph.root), packages, mounted }
 }
 
 // `path` with `@TARGET@`, `@OS@` and `@ARCH@` replaced for wasm32-wasip2,
@@ -1387,7 +1407,6 @@ fn load_pkg_graph(
                 SysModuleSpec {
                     name: copy_bytes_seq(in m.name),
                     path: join_path(in norm.as_slice(), in m.path.as_slice()),
-                    source: ChunkSeq::new[u8](),
                 },
             );
         }
@@ -4421,16 +4440,15 @@ fn encode_graph_with_overlays(
             inout files,
             inout mods,
         );
-        if let Option::Some(pkg) = pkgs.try_get(pi) {
-            add_sys_modules(
-                inout index,
-                pi,
-                in pkg,
-                inout base_off,
-                inout files,
-                inout mods,
-            );
-        }
+        add_sys_modules(
+            inout index,
+            pi,
+            in dir.as_slice(),
+            in graph.mounted.as_slice(),
+            inout base_off,
+            inout files,
+            inout mods,
+        );
         if next_edit < edits.len() {
             base_off = first_base;
             let owned_end = if pi == 0 { mods.len() } else { override_end };
@@ -4559,32 +4577,29 @@ const SYS_SEGMENT: Str = "sys";
 fn add_sys_modules(
     inout index: ModuleKeys,
     pkg_idx: u64,
-    in pkg: PkgNode,
+    in pkg_dir: Slice[u8],
+    in mounted: Slice[MountedModule],
     inout base_off: u64,
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
 ) eff [Ffi[StdFs]] {
-    for i in 0..pkg.modules.len() {
-        let spec = match pkg.modules.try_get(i) {
-            Option::Some(m) => m,
-            Option::None => continue,
-        };
-        if spec.source.is_empty() {
+    for module in mounted {
+        if module.pkg != pkg_idx {
             continue;
         }
         let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
         let mut head = ChunkSeq::new[u8]();
         head.extend(in SYS_SEGMENT.as_bytes());
         segs.push(sink head);
-        segs.push(sink copy_bytes_seq(in spec.name));
+        segs.push(sink copy_bytes_seq(in module.name));
         collect_mod_files(
             inout index,
             pkg_idx,
-            in pkg.dir.as_slice(),
-            in pkg.dir.as_slice(),
+            in pkg_dir,
+            in pkg_dir,
             in segs,
-            in spec.path.as_slice(),
-            sink copy_bytes_seq(in spec.source),
+            in module.path.as_slice(),
+            sink copy_bytes_seq(in module.source),
             inout base_off,
             inout files,
             inout mods,
