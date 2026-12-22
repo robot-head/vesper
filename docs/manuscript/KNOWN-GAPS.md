@@ -156,7 +156,14 @@ abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
 and function-object coercion after monomorphization: the checker refuses a
 closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). The sequential extractor model is not
+function's type parameters (`E0633`). For lent closures (`[T-LentAbs]`), the
+checker judges capture overlap by root binding rather than by field path, the
+explicit capture clause is not parsed, the literal passed to a `sink` callback
+owns its captures instead of borrowing them, and boxed capture sets in generic
+adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
+writes a captured field or aggregate, one that writes from inside another lent
+closure, and a writing closure passed through a function value, all of which
+`vesper run` executes. The sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
