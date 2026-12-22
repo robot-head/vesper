@@ -19,8 +19,8 @@
 //!    bits (RFC 9000 §17.3.1).
 //!
 //! The short header is the §35.2 `QuicShortHdrWire` (`flags_spin_keyphase:
-//! u8, dest_conn_id: ByteArray[n], pkt_num_trunc: u32be`) for a configured DCID
-//! length `n` (§35.2 fixes `n = 8`, giving 13 bytes). Its 4-byte
+//! u8, dest_conn_id: ByteArray[n], pkt_num_trunc: u32be`) for a configured
+//! DCID length `n` (§35.2 fixes `n = 8`, giving 13 bytes). Its 4-byte
 //! `pkt_num_trunc` field is the protected window: only the first 1–4 bytes, as
 //! announced by the unprotected first byte, are the packet number, the rest
 //! belong to the payload.
@@ -28,7 +28,7 @@
 //! Only QUIC version 1 is supported. Other versions are a typed error;
 //! Version Negotiation (version 0) is parsed and serialized.
 
-// Wire constants and layouts kept as the documented format; the Vesper
+// Wire constants kept as the documented format; the Vesper
 // package (packages/vesper-warp/src/header.ves) is the reader.
 #![allow(dead_code)]
 use crate::packet_number::{PnLen, TruncatedPn};
@@ -241,11 +241,16 @@ pub enum ParsedPacket<'a> {
     VersionNegotiation(VersionNegotiation<'a>),
 }
 
-/// Parser state for the configured DCID length.
+/// The parser for the configured short-header DCID length.
 #[derive(Debug, Clone)]
 pub struct HeaderParser {
     pub(crate) dcid_len: usize,
 }
+
+/// The first byte of a short header.
+const FIRST_BYTE_LEN: usize = 1;
+/// The protected packet-number window of `QuicShortHdrWire`.
+const PN_WINDOW_LEN: usize = size_of::<u32>();
 
 impl HeaderParser {
     /// `short_dcid_len` is the length of connection IDs this endpoint issues
@@ -261,6 +266,10 @@ impl HeaderParser {
 
     pub const fn short_dcid_len(&self) -> usize {
         self.dcid_len
+    }
+    /// Bytes of `QuicShortHdrWire` (13 for an 8-byte DCID).
+    pub const fn short_header_len(&self) -> usize {
+        FIRST_BYTE_LEN + self.dcid_len + PN_WINDOW_LEN
     }
 }
 
