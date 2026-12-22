@@ -44,6 +44,10 @@ use self::scan::{
 const LINK_REGISTER: u64 = 30;
 const WORD_BYTES: u64 = 4;
 const DOUBLEWORD_BYTES: u64 = 8;
+// The sizes as powers of two.
+const WORD_SHIFT: u32 = 2;
+const DOUBLEWORD_SHIFT: u32 = 3;
+const ALL_ONES: u64 = 18446744073709551615;
 
 // Field positions.
 const RN_SHIFT: u64 = 5;
@@ -136,9 +140,16 @@ fn is_sp(in op: Operand) -> bool {
     op.kind == OPERAND_REG && op.class == CLASS_SP
 }
 
+// `xzr`: where an instruction reads register 31 as `sp`, it has no encoding.
+fn is_zero(in op: Operand) -> bool {
+    op.kind == OPERAND_REG && op.class == CLASS_GPR && op.reg == A64_REG_31
+}
+
 // A memory operand's base is an x register or sp.
 fn has_base(in op: Operand) -> bool {
-    op.kind == OPERAND_MEM && op.reg != NO_REG && (op.class == CLASS_SP || op.reg != A64_REG_31)
+    op.kind == OPERAND_MEM
+        && (op.class == CLASS_SP
+            || (op.class == CLASS_GPR && op.reg != NO_REG && op.reg != A64_REG_31))
 }
 
 // `stp`/`ldp` of two x or two d registers: `[base, #imm]`, `[base, #imm]!`
@@ -174,7 +185,7 @@ fn pair(inout r#out: Output, load: bool, in ops: ChunkSeq[Operand]) -> u64 {
         return ERROR_OUT_OF_RANGE;
     }
     // An arithmetic shift of the two's complement offset by 3.
-    let scaled = wrapping_u64(wrapping_shr_i64(wrapping_i64(offset), 3));
+    let scaled = wrapping_u64(wrapping_shr_i64(wrapping_i64(offset), DOUBLEWORD_SHIFT));
     if !fits_signed(scaled, IMM7_BITS) {
         return ERROR_OUT_OF_RANGE;
     }
@@ -245,7 +256,7 @@ fn single(inout r#out: Output, load: bool, in ops: ChunkSeq[Operand]) -> u64 {
         index = INDEX_PRE;
     }
     // The access size as a power of two.
-    let size_log: u32 = if word { 2 } else { 3 };
+    let size_log = if word { WORD_SHIFT } else { DOUBLEWORD_SHIFT };
     let units = wrapping_shr_u64(offset, size_log);
     if index == 0 && (offset & (size -% 1)) == 0 && fits_unsigned(units, IMM12_BITS) {
         put_word(inout r#out.code, scaled | (units << IMM12_SHIFT) | registers);
@@ -268,7 +279,7 @@ fn arithmetic_imm(inout r#out: Output, opcode: u64, rd: u64, rn: u64, value: u64
         put_word(inout r#out.code, opcode | (value << IMM12_SHIFT) | registers);
         return ERROR_NONE;
     }
-    let high = value >> 12;
+    let high = value >> IMM12_BITS;
     if low_bits(value, IMM12_BITS) != 0 || !fits_unsigned(high, IMM12_BITS) {
         return ERROR_OUT_OF_RANGE;
     }
@@ -280,6 +291,9 @@ fn arithmetic_imm(inout r#out: Output, opcode: u64, rd: u64, rn: u64, value: u64
 fn mov(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
     if is_x_or_sp(in dst) && is_x_or_sp(in src) {
         if is_sp(in dst) || is_sp(in src) {
+            if is_zero(in dst) || is_zero(in src) {
+                return ERROR_BAD_OPERANDS;
+            }
             return arithmetic_imm(inout r#out, ADD_IMM, dst.reg, src.reg, 0);
         }
         put_word(
@@ -299,7 +313,7 @@ fn mov(inout r#out: Output, in dst: Operand, in src: Operand) -> u64 {
             return ERROR_NONE;
         }
     }
-    let inverted = src.value ^ 18446744073709551615;
+    let inverted = src.value ^ ALL_ONES;
     for i in 0..WIDE_STEPS {
         let shift = wrapping_u32(i *% IMM16_BITS);
         let part = low_bits(wrapping_shr_u64(inverted, shift), IMM16_BITS);
@@ -319,12 +333,15 @@ fn add_sub(inout r#out: Output, subtract: bool, label: u64, in ops: ChunkSeq[Ope
         return ERROR_BAD_OPERANDS;
     }
     if right.kind == OPERAND_IMM {
+        if is_zero(in dst) || is_zero(in left) {
+            return ERROR_BAD_OPERANDS;
+        }
         let opcode = if subtract { SUB_IMM } else { ADD_IMM };
         return arithmetic_imm(inout r#out, opcode, dst.reg, left.reg, right.value);
     }
     if right.kind == OPERAND_SYM && (right.flags & FLAG_LO12) != 0 && !subtract {
         // The low 12 bits of a symbol's address, after `adrp`.
-        if label != NO_LABEL {
+        if label != NO_LABEL || is_zero(in dst) || is_zero(in left) {
             return ERROR_BAD_OPERANDS;
         }
         r#out.fixups.push(
@@ -565,7 +582,7 @@ pub fn encode(
         return ERROR_NONE;
     }
     if is_word(in text, start, end, "cmp") {
-        if !is_x_or_sp(in first) {
+        if !is_x_or_sp(in first) || (second.kind == OPERAND_IMM && is_zero(in first)) {
             return ERROR_BAD_OPERANDS;
         }
         if second.kind == OPERAND_IMM {

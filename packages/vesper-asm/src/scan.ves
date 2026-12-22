@@ -72,6 +72,15 @@ const ASCII_LOWER_X: u8 = 120;
 const ASCII_LOWER_Z: u8 = 122;
 const DECIMAL: u64 = 10;
 const HEXADECIMAL: u64 = 16;
+const ASCII_LOWER_B: u8 = 98;
+// The bytes of `0x`.
+const HEX_PREFIX_BYTES: u64 = 2;
+const U64_MAX: u64 = 18446744073709551615;
+// The largest values another digit may follow: `U64_MAX` over the base.
+const LAST_DECIMAL_PREFIX: u64 = 1844674407370955161;
+const LAST_HEX_PREFIX: u64 = 1152921504606846975;
+// The magnitude of the smallest 64-bit signed number.
+const MOST_NEGATIVE: u64 = 9223372036854775808;
 
 pub copy struct Operand {
     kind: u64,
@@ -184,16 +193,16 @@ pub fn word_end(in text: Slice[u8], from: u64, end: u64) -> u64 {
 }
 
 // The number spelled by `text[start..end]`: decimal, or hexadecimal after
-// `0x`. None when it is not a number.
+// `0x`. None when it is not a number or does not fit a `u64`.
 pub fn number(in text: Slice[u8], start: u64, end: u64) -> Option[u64] {
     let mut i = start;
     let mut base = DECIMAL;
-    if (end -% start) > 2
+    if (end -% start) > HEX_PREFIX_BYTES
         && at(in text, start) == ASCII_ZERO
         && at(in text, start +% 1) == ASCII_LOWER_X
     {
         base = HEXADECIMAL;
-        i = start +% 2;
+        i = start +% HEX_PREFIX_BYTES;
     }
     if i >= end {
         return Option::None;
@@ -209,10 +218,36 @@ pub fn number(in text: Slice[u8], start: u64, end: u64) -> Option[u64] {
         } else {
             return Option::None;
         }
+        let limit = if base == HEXADECIMAL {
+            LAST_HEX_PREFIX
+        } else {
+            LAST_DECIMAL_PREFIX
+        };
+        if value > limit || (value *% base) > (U64_MAX -% digit) {
+            return Option::None;
+        }
         value = (value *% base) +% digit;
         i = i +% 1;
     }
     Option::Some(value)
+}
+
+// Whether `text[start..end]` refers to a numeric label: `2f` for the next
+// label `2`, `2b` for the previous one.
+pub fn is_local_reference(in text: Slice[u8], start: u64, end: u64) -> bool {
+    if end <= (start +% 1) {
+        return false;
+    }
+    let direction = at(in text, end -% 1);
+    if direction != ASCII_LOWER_F && direction != ASCII_LOWER_B {
+        return false;
+    }
+    for i in start..(end -% 1) {
+        if !is_digit(at(in text, i)) {
+            return false;
+        }
+    }
+    true
 }
 
 // `prefix` followed by a register number below `count`, or NO_REG.
@@ -335,7 +370,9 @@ fn signed_number(in text: Slice[u8], from: u64, end: u64) -> (Option[u64], u64) 
     }
     let stop = word_end(in text, i, end);
     match number(in text, i, stop) {
-        Option::Some(v) => if negative {
+        Option::Some(v) => if negative && v > MOST_NEGATIVE {
+            (Option::None, stop)
+        } else if negative {
             (Option::Some(0 -% v), stop)
         } else {
             (Option::Some(v), stop)
@@ -406,7 +443,8 @@ fn memory(arch: u64, in text: Slice[u8], from: u64, end: u64, size: u64) -> (Ope
                     }
                 },
                 Option::None => {
-                    if (op.flags & FLAG_RIP) == 0 || sign == ASCII_MINUS || op.end != 0 {
+                    let named = !is_digit(at(in text, i)) || is_local_reference(in text, i, stop);
+                    if (op.flags & FLAG_RIP) == 0 || sign == ASCII_MINUS || op.end != 0 || !named {
                         return (bad(), end);
                     }
                     op.start = i;
@@ -512,7 +550,10 @@ fn operand(arch: u64, in text: Slice[u8], from: u64, end: u64) -> (Operand, u64)
                 op.kind = OPERAND_SYM;
                 op.start = digits;
                 op.end = stop;
-                if c == ASCII_MINUS || c == ASCII_HASH || stop == digits {
+                if c == ASCII_MINUS
+                    || c == ASCII_HASH
+                    || !is_local_reference(in text, digits, stop)
+                {
                     (bad(), end)
                 } else {
                     (op, stop)

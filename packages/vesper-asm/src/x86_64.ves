@@ -104,6 +104,24 @@ const OP_MOVAPS_STORE: u64 = 0x0f29;
 const OP_MOVDQ_LOAD: u64 = 0x0f6f;
 const OP_MOVDQ_STORE: u64 = 0x0f7f;
 const TWO_BYTE_ESCAPE: u64 = 0x0f;
+// Instructions with no operands: a one-byte opcode, or the bytes with the
+// first one lowest.
+const OP_RET: u64 = 0xc3;
+const OP_NOP: u64 = 0x90;
+const OP_INT3: u64 = 0xcc;
+const BYTES_UD2: u64 = 0x0b0f;
+const BYTES_PAUSE: u64 = 0x90f3;
+const BYTES_CPUID: u64 = 0xa20f;
+const BYTES_RDTSC: u64 = 0x310f;
+const BYTES_LFENCE: u64 = 0xe8ae0f;
+const BYTES_MFENCE: u64 = 0xf0ae0f;
+const BYTES_SFENCE: u64 = 0xf8ae0f;
+const ONE_BYTE: u64 = 1;
+const TWO_BYTES: u64 = 2;
+const THREE_BYTES: u64 = 3;
+// r8 to r15 need a REX bit.
+const FIRST_EXTENDED: u64 = 8;
+const HIGH_HALF: u64 = 0xffffffff00000000;
 const OPCODE_MASK: u64 = 0xff;
 
 const IMM8_BITS: u64 = 8;
@@ -139,13 +157,13 @@ fn put_rex(inout r#out: ChunkSeq[u8], wide: bool, reg: u64, index: u64, base: u6
     if wide {
         rex = rex | REX_W;
     }
-    if reg >= 8 {
+    if reg >= FIRST_EXTENDED {
         rex = rex | REX_R;
     }
-    if index != NO_REG && index >= 8 {
+    if index != NO_REG && index >= FIRST_EXTENDED {
         rex = rex | REX_X;
     }
-    if base != NO_REG && base >= 8 {
+    if base != NO_REG && base >= FIRST_EXTENDED {
         rex = rex | REX_B;
     }
     if rex != 0 {
@@ -358,12 +376,18 @@ fn mov(inout r#out: Output, in dst: Operand, in src: Operand, label: u64, statem
     if dst.kind != OPERAND_MEM || (dst.bits != BITS_32 && dst.bits != BITS_64) || dst.end != 0 {
         return ERROR_BAD_OPERANDS;
     }
-    if !fits_signed(src.value, IMM32_BITS) {
+    if !fits_immediate(src.value, dst.bits) {
         return ERROR_OUT_OF_RANGE;
     }
     let error = put_modrm(inout r#out, PREFIX_NONE, dst.bits == BITS_64, OP_MOV_RM_IMM, 0, in dst);
     put_bytes(inout r#out.code, src.value, DISPLACEMENT32_BYTES);
     error
+}
+
+// Whether an immediate of a `bits`-wide operation fits its four bytes: a
+// 64-bit one sign-extends them, a 32-bit one takes any pattern.
+fn fits_immediate(value: u64, bits: u64) -> bool {
+    fits_signed(value, IMM32_BITS) || (bits == BITS_32 && fits_unsigned(value, IMM32_BITS))
 }
 
 // `add or and sub xor cmp`, whose base opcode is `base`.
@@ -406,11 +430,18 @@ fn alu(inout r#out: Output, base: u64, in dst: Operand, in src: Operand) -> u64 
     if src.kind != OPERAND_IMM || !target || !sized {
         return ERROR_BAD_OPERANDS;
     }
-    if !fits_signed(src.value, IMM32_BITS) {
+    if !fits_immediate(src.value, dst.bits) {
         return ERROR_OUT_OF_RANGE;
     }
     let wide = dst.bits == BITS_64;
-    if fits_signed(src.value, IMM8_BITS) {
+    // A 32-bit pattern with its high bit set is a negative number there, so
+    // that it too may take the one-byte form.
+    let value = if !wide && !fits_signed(src.value, IMM32_BITS) {
+        src.value | HIGH_HALF
+    } else {
+        src.value
+    };
+    if fits_signed(value, IMM8_BITS) {
         let error = put_modrm(
             inout r#out,
             PREFIX_NONE,
@@ -419,17 +450,17 @@ fn alu(inout r#out: Output, base: u64, in dst: Operand, in src: Operand) -> u64 
             base / ALU_STEP,
             in dst,
         );
-        put_bytes(inout r#out.code, src.value, 1);
+        put_bytes(inout r#out.code, value, 1);
         return error;
     }
     if is_gpr(in dst) && dst.reg == RAX {
         put_rex(inout r#out.code, wide, 0, NO_REG, 0);
         put_bytes(inout r#out.code, base +% ALU_ACCUMULATOR, 1);
-        put_bytes(inout r#out.code, src.value, DISPLACEMENT32_BYTES);
+        put_bytes(inout r#out.code, value, DISPLACEMENT32_BYTES);
         return ERROR_NONE;
     }
     let error = put_modrm(inout r#out, PREFIX_NONE, wide, OP_ALU_IMM32, base / ALU_STEP, in dst);
-    put_bytes(inout r#out.code, src.value, DISPLACEMENT32_BYTES);
+    put_bytes(inout r#out.code, value, DISPLACEMENT32_BYTES);
     error
 }
 
@@ -508,25 +539,25 @@ fn vector_move(
 // none, and how many there are.
 fn plain(in text: Slice[u8], start: u64, end: u64) -> (u64, u64) {
     if is_word(in text, start, end, "ret") {
-        (0xc3, 1)
+        (OP_RET, ONE_BYTE)
     } else if is_word(in text, start, end, "nop") {
-        (0x90, 1)
+        (OP_NOP, ONE_BYTE)
     } else if is_word(in text, start, end, "int3") {
-        (0xcc, 1)
+        (OP_INT3, ONE_BYTE)
     } else if is_word(in text, start, end, "ud2") {
-        (0x0b0f, 2)
+        (BYTES_UD2, TWO_BYTES)
     } else if is_word(in text, start, end, "pause") {
-        (0x90f3, 2)
+        (BYTES_PAUSE, TWO_BYTES)
     } else if is_word(in text, start, end, "cpuid") {
-        (0xa20f, 2)
+        (BYTES_CPUID, TWO_BYTES)
     } else if is_word(in text, start, end, "rdtsc") {
-        (0x310f, 2)
+        (BYTES_RDTSC, TWO_BYTES)
     } else if is_word(in text, start, end, "lfence") {
-        (0xe8ae0f, 3)
+        (BYTES_LFENCE, THREE_BYTES)
     } else if is_word(in text, start, end, "mfence") {
-        (0xf0ae0f, 3)
+        (BYTES_MFENCE, THREE_BYTES)
     } else if is_word(in text, start, end, "sfence") {
-        (0xf8ae0f, 3)
+        (BYTES_SFENCE, THREE_BYTES)
     } else {
         (0, 0)
     }
