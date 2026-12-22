@@ -1,5 +1,5 @@
-// @vesper-std/collections::chunk_seq: the transient chunked sequence of
-// manuscript chapter 13, after Charguéraud and Pottier's Sek. `ChunkDeque[T]`
+// @vesper-std/collections::sek: the transient chunked sequence of
+// manuscript chapter 13, after Charguéraud and Pottier's Sek. `Sek[T]`
 // is the ephemeral double-ended sequence and `SeqSnap[T]` its persistent
 // snapshot.
 //
@@ -926,9 +926,164 @@ fn leaf_ring[T: mod copy + portable + uncontended](
     }
 }
 
+// `a - b`, or 0 when `b` is larger.
+fn past(a: u64, b: u64) -> u64 {
+    if a > b { a -% b } else { 0 }
+}
+
+// The folds below step through the elements at positions `lo..hi` of one part,
+// ignoring positions past its end.
+fn ring_fold[T: mod copy + portable + uncontended, A: mod affine](
+    in ring: Ring[T],
+    lo: u64,
+    hi: u64,
+    sink init: A,
+    in step: fn(sink A, T) -> A,
+) -> A {
+    let mut acc = init;
+    let mut i = lo;
+    loop {
+        if i >= hi || i >= ring.len {
+            break;
+        }
+        match ring.get(i) {
+            Option::Some(v) => {
+                acc = step(sink acc, v);
+            }
+            Option::None => {}
+        }
+        i = i +% 1;
+    }
+    acc
+}
+
+fn chunk_fold[T: mod copy + portable + uncontended, A: mod affine](
+    in c: Shared[Chunk[T]],
+    lo: u64,
+    hi: u64,
+    sink init: A,
+    in step: fn(sink A, T) -> A,
+) -> A {
+    match c {
+        Shared(v) => match v {
+            Chunk::Leaf(values) => {
+                let mut acc = init;
+                let mut i = lo;
+                loop {
+                    if i >= hi {
+                        break;
+                    }
+                    match values.try_get(i) {
+                        Option::Some(x) => {
+                            acc = step(sink acc, x);
+                        }
+                        Option::None => {
+                            break;
+                        }
+                    }
+                    i = i +% 1;
+                }
+                acc
+            }
+            Chunk::Node(kids, _) => list_fold(in kids.as_slice(), lo, hi, sink init, in step),
+        },
+    }
+}
+
+// Items wholly outside `lo..hi` are skipped by their recorded weight.
+fn list_fold[T: mod copy + portable + uncontended, A: mod affine](
+    in list: Slice[Shared[Chunk[T]]],
+    lo: u64,
+    hi: u64,
+    sink init: A,
+    in step: fn(sink A, T) -> A,
+) -> A {
+    let mut acc = init;
+    let mut from = lo;
+    let mut to = hi;
+    let mut k: u64 = 0;
+    loop {
+        if to == 0 {
+            break;
+        }
+        match list.try_get(k) {
+            Option::Some(c) => {
+                let weight = chunk_weight(in c);
+                if from < weight {
+                    acc = chunk_fold(in c, from, to, sink acc, in step);
+                }
+                from = past(from, weight);
+                to = past(to, weight);
+            }
+            Option::None => {
+                break;
+            }
+        }
+        k = k +% 1;
+    }
+    acc
+}
+
+fn mid_fold[T: mod copy + portable + uncontended, A: mod affine](
+    in m: Shared[Mid[T]],
+    lo: u64,
+    hi: u64,
+    sink init: A,
+    in step: fn(sink A, T) -> A,
+) -> A {
+    match m {
+        Shared(level) => match level {
+            Mid::Empty => init,
+            Mid::Deep(front, inner, back, _) => {
+                let front_weight = list_weight(in front.as_slice());
+                let inner_weight = mid_weight(in inner);
+                let mut acc = list_fold(in front.as_slice(), lo, hi, sink init, in step);
+                let mut from = past(lo, front_weight);
+                let mut to = past(hi, front_weight);
+                if from < inner_weight && to > 0 {
+                    acc = mid_fold(in inner, from, to, sink acc, in step);
+                }
+                from = past(from, inner_weight);
+                to = past(to, inner_weight);
+                list_fold(in back.as_slice(), from, to, sink acc, in step)
+            }
+        },
+    }
+}
+
+// The five parts of a sequence, folded in order.
+fn parts_fold[T: mod copy + portable + uncontended, A: mod affine](
+    in front: Ring[T],
+    in ifront: Ring[T],
+    in middle: Shared[Mid[T]],
+    in iback: Ring[T],
+    in back: Ring[T],
+    lo: u64,
+    hi: u64,
+    sink init: A,
+    in step: fn(sink A, T) -> A,
+) -> A {
+    let mut acc = ring_fold(in front, lo, hi, sink init, in step);
+    let mut from = past(lo, front.len);
+    let mut to = past(hi, front.len);
+    acc = ring_fold(in ifront, from, to, sink acc, in step);
+    from = past(from, ifront.len);
+    to = past(to, ifront.len);
+    let weight = mid_weight(in middle);
+    if from < weight && to > 0 {
+        acc = mid_fold(in middle, from, to, sink acc, in step);
+    }
+    from = past(from, weight);
+    to = past(to, weight);
+    acc = ring_fold(in iback, from, to, sink acc, in step);
+    from = past(from, iback.len);
+    to = past(to, iback.len);
+    ring_fold(in back, from, to, sink acc, in step)
+}
+
 // The ephemeral sequence. `push` and `pop` at either end take amortized
 // logarithmic time, and constant time while they stay within one end's rings.
-pub struct ChunkDeque[T: mod copy + portable + uncontended] {
+pub struct Sek[T: mod copy + portable + uncontended] {
     front: Ring[T],
     ifront: Ring[T],
     middle: Shared[Mid[T]],
@@ -949,8 +1104,8 @@ pub struct SeqSnap[T: mod copy + portable + uncontended] {
 }
 
 // An empty sequence.
-pub fn chunk_deque_new[T: mod copy + portable + uncontended]() -> ChunkDeque[T] {
-    ChunkDeque {
+pub fn sek_new[T: mod copy + portable + uncontended]() -> Sek[T] {
+    Sek {
         front: ring_new[T](),
         ifront: ring_new[T](),
         middle: mid_empty[T](),
@@ -959,7 +1114,7 @@ pub fn chunk_deque_new[T: mod copy + portable + uncontended]() -> ChunkDeque[T] 
     }
 }
 
-impl [T: mod copy + portable + uncontended] ChunkDeque[T] {
+impl [T: mod copy + portable + uncontended] Sek[T] {
     pub fn len(in self) -> u64 {
         let front = self.front.len +% self.ifront.len;
         let back = self.iback.len +% self.back.len;
@@ -1082,9 +1237,31 @@ impl [T: mod copy + portable + uncontended] ChunkDeque[T] {
         self.back.set(rest -% self.iback.len, v)
     }
 
+    // Combine the elements at `start..end` into `init` with `step`, in order.
+    // An `end` past the length stops at the last element.
+    pub fn fold_range[A: mod affine](
+        in self,
+        start: u64,
+        end: u64,
+        sink init: A,
+        in step: fn(sink A, T) -> A,
+    ) -> A {
+        parts_fold(
+            in self.front,
+            in self.ifront,
+            in self.middle,
+            in self.iback,
+            in self.back,
+            start,
+            end,
+            sink init,
+            in step,
+        )
+    }
+
     // Move every element of `other` to the end of this sequence.
-    pub fn concat(inout self, sink other: ChunkDeque[T]) {
-        let ChunkDeque { front, ifront, middle, iback, back } = other;
+    pub fn concat(inout self, sink other: Sek[T]) {
+        let Sek { front, ifront, middle, iback, back } = other;
         // The rings that meet go into the two middle sequences.
         push_ring_back(inout self.middle, in self.iback);
         push_ring_back(inout self.middle, in self.back);
@@ -1099,8 +1276,8 @@ impl [T: mod copy + portable + uncontended] ChunkDeque[T] {
 
     // Keep the first `at` elements and return the rest, which is empty when
     // `at >= len`.
-    pub fn split_off(inout self, at: u64) -> ChunkDeque[T] {
-        let mut dst = chunk_deque_new[T]();
+    pub fn split_off(inout self, at: u64) -> Sek[T] {
+        let mut dst = sek_new[T]();
         if at >= self.len() {
             return dst;
         }
@@ -1160,7 +1337,7 @@ impl [T: mod copy + portable + uncontended] ChunkDeque[T] {
             }
             return SeqSnap { parts: Shared::new(sink Frozen::Short(values)) };
         }
-        let ChunkDeque { front, ifront, middle, iback, back } = self;
+        let Sek { front, ifront, middle, iback, back } = self;
         SeqSnap { parts: Shared::new(sink Frozen::Long(front, ifront, middle, iback, back)) }
     }
 }
@@ -1216,17 +1393,61 @@ impl [T: mod copy + portable + uncontended] SeqSnap[T] {
         }
     }
 
-    // An ephemeral copy. It copies at most the four rings and shares the
-    // middle, so it takes constant time.
-    pub fn thaw(in self) -> ChunkDeque[T] {
+    // Combine the elements at `start..end` into `init` with `step`, in order.
+    pub fn fold_range[A: mod affine](
+        in self,
+        start: u64,
+        end: u64,
+        sink init: A,
+        in step: fn(sink A, T) -> A,
+    ) -> A {
         match self.parts {
             Shared(parts) => match parts {
                 Frozen::Short(values) => {
-                    let mut dst = chunk_deque_new[T]();
+                    let mut acc = init;
+                    let mut i = start;
+                    loop {
+                        if i >= end {
+                            break;
+                        }
+                        match values.try_get(i) {
+                            Option::Some(v) => {
+                                acc = step(sink acc, v);
+                            }
+                            Option::None => {
+                                break;
+                            }
+                        }
+                        i = i +% 1;
+                    }
+                    acc
+                }
+                Frozen::Long(front, ifront, middle, iback, back) => parts_fold(
+                    in front,
+                    in ifront,
+                    in middle,
+                    in iback,
+                    in back,
+                    start,
+                    end,
+                    sink init,
+                    in step,
+                ),
+            },
+        }
+    }
+
+    // An ephemeral copy. It copies at most the four rings and shares the
+    // middle, so it takes constant time.
+    pub fn thaw(in self) -> Sek[T] {
+        match self.parts {
+            Shared(parts) => match parts {
+                Frozen::Short(values) => {
+                    let mut dst = sek_new[T]();
                     dst.back = ring_from(in values.as_slice(), 0, values.len());
                     dst
                 }
-                Frozen::Long(front, ifront, middle, iback, back) => ChunkDeque {
+                Frozen::Long(front, ifront, middle, iback, back) => Sek {
                     front: front.duplicate(),
                     ifront: ifront.duplicate(),
                     middle: middle.clone(),
@@ -1343,7 +1564,7 @@ test {
         }
     }
 
-    fn matches_model(in seq: ChunkDeque[u64], in model: ChunkSeq[u64]) -> bool {
+    fn matches_model(in seq: Sek[u64], in model: ChunkSeq[u64]) -> bool {
         if seq.len() != model.len() || !well_formed_level(in seq.middle, 0) {
             return false;
         }
@@ -1367,8 +1588,8 @@ test {
         snap.get(model.len()) == Option::None
     }
 
-    fn filled(from: u64, count: u64) -> ChunkDeque[u64] {
-        let mut seq = chunk_deque_new[u64]();
+    fn filled(from: u64, count: u64) -> Sek[u64] {
+        let mut seq = sek_new[u64]();
         for i in 0..count {
             seq.push_back(from +% i);
         }
@@ -1393,7 +1614,7 @@ test {
     // @case second_level(40000)
     fn test_push_and_pop_both_ends(count: u64) -> bool {
         let mut back = filled(0, count);
-        let mut front = chunk_deque_new[u64]();
+        let mut front = sek_new[u64]();
         for i in 0..count {
             front.push_front(((count -% 1)) -% i);
         }
@@ -1469,7 +1690,7 @@ test {
     // @case leaf_pieces(100)
     // @case deep_pieces(3000)
     fn test_repeated_concat_stays_dense(piece: u64) -> bool {
-        let mut seq = chunk_deque_new[u64]();
+        let mut seq = sek_new[u64]();
         let mut total: u64 = 0;
         for i in 0..40 {
             let part = filled(total, piece);
@@ -1477,6 +1698,58 @@ test {
             total = total +% piece;
         }
         matches_model(in seq, in counting(0, total))
+    }
+
+    // The fold of a range against the same fold over the flat copy. The step
+    // depends on the order of the elements.
+    fn folds_like_model(in seq: Sek[u64], in model: ChunkSeq[u64], lo: u64, hi: u64) -> bool {
+        let weight: u64 = 31;
+        let mut expected: u64 = 0;
+        let mut i = lo;
+        loop {
+            if i >= hi {
+                break;
+            }
+            match model.try_get(i) {
+                Option::Some(v) => {
+                    expected = wrapping_add(wrapping_mul(expected, weight), v);
+                }
+                Option::None => {
+                    break;
+                }
+            }
+            i = wrapping_add(i, 1);
+        }
+        let got = seq.fold_range(
+            lo,
+            hi,
+            0,
+            |sink acc: u64, v: u64| wrapping_add(wrapping_mul(acc, weight), v),
+        );
+        got == expected
+    }
+
+    // @case short(20, 3, 11)
+    // @case all(40000, 0, 40000)
+    // @case inner(40000, 1234, 30001)
+    // @case empty(5000, 700, 700)
+    // @case past_end(5000, 4000, 9000)
+    fn test_fold_range(count: u64, lo: u64, hi: u64) -> bool {
+        let mut seq = filled(0, count);
+        for i in 0..300 {
+            seq.push_front(i);
+            match seq.pop_front() {
+                Option::Some(_) => {}
+                Option::None => {}
+            }
+        }
+        let model = counting(0, count);
+        if !folds_like_model(in seq, in model, lo, hi) {
+            return false;
+        }
+        let snap = seq.freeze();
+        let thawed = snap.thaw();
+        folds_like_model(in thawed, in model, lo, hi)
     }
 
     // Random operations on a sequence and on a flat copy of it.
