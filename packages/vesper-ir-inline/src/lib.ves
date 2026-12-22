@@ -4153,6 +4153,10 @@ fn inline_into(
             let mut folded = folded_none(0);
             let mut split_plan = no_split();
             let mut cost_here: u64 = 0;
+            // A body cheaper than a pointer is inlined whatever the size and
+            // growth caps say, and is charged to none: it is no larger than the
+            // call it replaces.
+            let mut below_pointer = false;
             if why == R_OK && (prog.op(inc(ops_at)) != 0 || callee == caller_index) {
                 why = R_SITE_TYPES;
             }
@@ -4197,10 +4201,12 @@ fn inline_into(
                 );
                 let at_site = add(folded_cost(in prog, target, in folded), handlers);
                 let single = u64_at(in sites, w(callee)) == 1;
-                let fits = at_site <= prog.small_callee
+                below_pointer = prog_callee_below_pointer_threshold(in prog, callee);
+                let fits = below_pointer
+                    || at_site <= prog.small_callee
                     || (single && at_site <= prog.single_site_callee);
                 if fits {
-                    cost_here = at_site;
+                    cost_here = if below_pointer { 0 } else { at_site };
                 } else {
                     if handlers == 0 && partial_ok(in prog, target, in bindings) {
                         split_plan = split(
@@ -4218,7 +4224,7 @@ fn inline_into(
                     }
                 }
             }
-            if why == R_OK {
+            if why == R_OK && !below_pointer {
                 // The copy also duplicates every body already inlined into
                 // the callee: charge those callees' caps too.
                 let cap = prog.callee_growth;
@@ -5457,6 +5463,21 @@ const READ_ALIAS_BIT_COST: u64 = 32;
 const UNARY_SCALAR_BIT_COST: u64 = 48;
 const GENERAL_INST_BIT_COST: u64 = 64;
 
+// The closed representation bit-cost of one instruction.
+fn op_bit_cost(op: u8) -> u64 {
+    if op == O_UNIT {
+        UNIT_OP_BIT_COST
+    } else if op == O_CONST {
+        CONST_SCALAR_BIT_COST
+    } else if op == O_READ {
+        READ_ALIAS_BIT_COST
+    } else if op == O_UNARY {
+        UNARY_SCALAR_BIT_COST
+    } else {
+        GENERAL_INST_BIT_COST
+    }
+}
+
 // Computes the closed representation bit-cost of a single-block, handler-free
 // instruction sequence `opcodes`. Any multi-block or effectful body returns at
 // least `POINTER_BIT_COST`.
@@ -5466,19 +5487,7 @@ pub fn closed_body_bit_cost(block_count: u64, has_handlers: bool, in opcodes: Sl
     }
     let mut bits: u64 = 0;
     for i in 0..opcodes.len() {
-        let op = opcodes.try_get(i).unwrap_or(O_CALL);
-        let step_bits = if op == O_UNIT {
-            UNIT_OP_BIT_COST
-        } else if op == O_CONST {
-            CONST_SCALAR_BIT_COST
-        } else if op == O_READ {
-            READ_ALIAS_BIT_COST
-        } else if op == O_UNARY {
-            UNARY_SCALAR_BIT_COST
-        } else {
-            GENERAL_INST_BIT_COST
-        };
-        bits = add(bits, step_bits);
+        bits = add(bits, op_bit_cost(opcodes.try_get(i).unwrap_or(O_CALL)));
         if bits >= POINTER_BIT_COST {
             return bits;
         }
@@ -5496,25 +5505,29 @@ pub fn fits_pointer_bit_threshold(
     closed_body_bit_cost(block_count, has_handlers, in opcodes) < POINTER_BIT_COST
 }
 
-// Evaluates `fits_pointer_bit_threshold` directly on a decoded `Prog` function.
+// `fits_pointer_bit_threshold` on a decoded `Prog` function, without building
+// an opcode list: the inliner asks this at every call site.
 pub fn prog_callee_below_pointer_threshold(in prog: Prog, fun_index: u32) -> bool {
     let func = prog.fun(fun_index);
-    if w(func.block_count) != 1 || own_handles(in prog, fun_index) != 0 {
+    if w(func.block_count) != 1 {
         return false;
     }
     let blk = prog.block(func, 0);
     if blk.term != T_RETURN {
         return false;
     }
-    let mut ops = ChunkSeq::with_capacity[u8](w(blk.inst_count));
+    let mut bits: u64 = 0;
     for k in 0..w(blk.inst_count) {
         let inst = prog.inst_of(blk, k);
         if inst.flags != 0 {
             return false;
         }
-        ops.push(inst.op);
+        bits = add(bits, op_bit_cost(inst.op));
+        if bits >= POINTER_BIT_COST {
+            return false;
+        }
     }
-    fits_pointer_bit_threshold(1, false, in ops.as_slice())
+    true
 }
 
 test {
