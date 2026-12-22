@@ -28,12 +28,8 @@ use @vesper/loom-transport::flat::{
     TransportViolation,
     check_tokens,
 };
-use @vesper/wasmtime::{
-    element_of,
-    new_list,
-    new_record,
-};
-use self::bytes::{copy_bytes};
+use @vesper/wasmtime::{element_of, new_list, new_record};
+use self::bytes::copy_bytes;
 use self::wit::{
     member,
     read_byte_list,
@@ -65,10 +61,8 @@ fn step_name(step: StepKind) -> Str {
     }
 }
 
-fn write_strings(
-    value: u64,
-    in texts: Slice[ChunkSeq[u8]]
-) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn write_strings(value: u64, in texts: Slice[ChunkSeq[u8]])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     new_list(value, texts.len());
     for i in 0..texts.len() {
         match texts.try_get(i) {
@@ -94,10 +88,8 @@ fn write_token(value: u64, in token: Token) eff [Ffi[Wasmtime], Ffi[WasmtimeMemo
     write_option_def(member(value, 4, "pre-resolved"), token.pre_resolved);
 }
 
-pub fn write_invocation(
-    value: u64,
-    in invocation: Invocation
-) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn write_invocation(value: u64, in invocation: Invocation)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     new_record(value, INVOCATION_FIELDS);
     write_u32(member(value, 0, "protocol-version"), invocation.protocol_version);
     write_case(member(value, 1, "step"), step_name(invocation.step));
@@ -140,11 +132,8 @@ pub struct PackedResult {
     pub scopes: ChunkSeq[u32],
 }
 
-pub fn read_packed_slice(
-    record: u64,
-    index: u64,
-    name: Str
-) -> Option[PackedSlice] eff [Ffi[WasmtimeMemory]] {
+pub fn read_packed_slice(record: u64, index: u64, name: Str) -> Option[PackedSlice]
+    eff [Ffi[WasmtimeMemory]] {
     let value = match read_member(record, index, name) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -271,12 +260,7 @@ pub fn read_packed(value: u64) -> Option[PackedResult] eff [Ffi[WasmtimeMemory]]
 }
 
 // The violation a preflight code stands for.
-fn violation_of(
-    code: u8,
-    first: u64,
-    second: u64,
-    limits: TransportLimits,
-) -> TransportViolation {
+fn violation_of(code: u8, first: u64, second: u64, limits: TransportLimits) -> TransportViolation {
     if code == UNPACK_TOKENS_IN_FAILURE {
         TransportViolation::TvTokensInFailure(first)
     } else if code == UNPACK_TOO_MANY_TOKENS {
@@ -299,35 +283,44 @@ fn violation_of(
     }
 }
 
-// Sizes and bounds, checked before anything is copied.
-fn preflight(
-    in packed: PackedResult,
-    limits: TransportLimits,
-    failed: bool,
-) -> Option[TransportViolation] {
-    let mut token_slices = ChunkSeq::new[u64]();
+// Where each token's text and scopes lie, four words a token.
+fn token_slice_words(in packed: PackedResult) -> ChunkSeq[u64] {
+    let mut slices = ChunkSeq::new[u64]();
     for i in 0..packed.tokens.len() {
         match packed.tokens.try_get(i) {
             Option::Some(token) => {
-                token_slices.push(widen_u64(token.text.offset));
-                token_slices.push(widen_u64(token.text.length));
-                token_slices.push(widen_u64(token.scopes.offset));
-                token_slices.push(widen_u64(token.scopes.length));
+                slices.push(widen_u64(token.text.offset));
+                slices.push(widen_u64(token.text.length));
+                slices.push(widen_u64(token.scopes.offset));
+                slices.push(widen_u64(token.scopes.length));
             },
             Option::None => {},
         }
     }
-    let mut diagnostic_slices = ChunkSeq::new[u64]();
+    slices
+}
+
+// Where each diagnostic's message lies, two words a diagnostic.
+fn diagnostic_slice_words(in packed: PackedResult) -> ChunkSeq[u64] {
+    let mut slices = ChunkSeq::new[u64]();
     for i in 0..packed.diagnostics.len() {
         match packed.diagnostics.try_get(i) {
             Option::Some(diagnostic) => {
-                diagnostic_slices.push(widen_u64(diagnostic.message.offset));
-                diagnostic_slices.push(widen_u64(diagnostic.message.length));
+                slices.push(widen_u64(diagnostic.message.offset));
+                slices.push(widen_u64(diagnostic.message.length));
             },
             Option::None => {},
         }
     }
-    // In the order the kernel reads them.
+    slices
+}
+
+// The sizes and limits of a result, in the order the kernel reads them.
+fn preflight_params(
+    in packed: PackedResult,
+    limits: TransportLimits,
+    failed: bool,
+) -> ChunkSeq[u64] {
     let mut params = ChunkSeq::new[u64]();
     params.push(if failed { 1 } else { 0 });
     params.push(packed.text.len());
@@ -337,6 +330,18 @@ fn preflight(
     params.push(limits.max_scopes_per_token);
     params.push(limits.max_text_bytes);
     params.push(limits.max_total_scopes);
+    params
+}
+
+// Sizes and bounds, checked before anything is copied.
+fn preflight(
+    in packed: PackedResult,
+    limits: TransportLimits,
+    failed: bool,
+) -> Option[TransportViolation] {
+    let token_slices = token_slice_words(in packed);
+    let diagnostic_slices = diagnostic_slice_words(in packed);
+    let params = preflight_params(in packed, limits, failed);
     let (code, first, second) = host_unpack_preflight(
         in token_slices.as_slice(),
         in diagnostic_slices.as_slice(),
@@ -381,7 +386,7 @@ pub fn unpack(
                     Option::None => {
                         return Result::Err(TransportViolation::TvInvalidUtf8(
                             PackedTable::PkTokenText,
-                            i
+                            i,
                         ));
                     },
                 };
@@ -409,14 +414,14 @@ pub fn unpack(
                     Option::None => {
                         return Result::Err(TransportViolation::TvInvalidUtf8(
                             PackedTable::PkDiagnosticText,
-                            i
+                            i,
                         ));
                     },
                 };
                 diagnostics.push(Diagnostic {
                     severity: diagnostic.severity,
                     message,
-                    span: diagnostic.span
+                    span: diagnostic.span,
                 });
             },
             Option::None => {},
