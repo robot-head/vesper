@@ -48,6 +48,8 @@ on:
         value: ${{ jobs.complete.outputs.validation_profile }}
 
 permissions:
+  # The approval job reads the ci-approval environment's rules.
+  actions: read
   contents: read
 
 # A newer PR dispatch replaces the older one for that branch, and so does a
@@ -64,8 +66,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && (inputs.pull_request != '' || (inputs.profile == 'pr' && github.ref != 'refs/heads/main')) }}
 
 jobs:
+  approval:
+    name: Approval
+    uses: ./.github/workflows/ci-approval.yml
+
   plan:
     name: Plan platform coverage
+    needs: approval
     runs-on: ubuntu-latest
     # `aspect ci platform-tests` alone takes 13-15 minutes on a busy runner.
     timeout-minutes: 30
@@ -244,7 +251,7 @@ jobs:
   # name, so the required `macOS (AArch64)` check would never arrive.
   platform:
     needs: [plan, stage2-objects]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.native != 'none' }}
+    if: ${{ always() && !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.native != 'none' }}
     name: macOS (AArch64)${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
     runs-on: macos-latest
     # The vesper under test is the Stage 2 object linked here, not a
@@ -308,6 +315,18 @@ jobs:
         run: target/stage2/vesper --version
       - name: Test macOS fiber and kqueue implementations
         run: cargo test --locked -p vesper-fiber-abi --test platform --test host_unwind --test lifecycle --test write_watch
+      - name: Build the Chrono tracked arena check
+        if: ${{ hashFiles('packages/vesper-chrono-tracked-check/Loom.toml') != '' }}
+        run: target/stage2/vesper build packages/vesper-chrono-tracked-check -o target/chrono-tracked-check
+      - name: Run the Chrono tracked arena check
+        if: ${{ hashFiles('packages/vesper-chrono-tracked-check/Loom.toml') != '' }}
+        run: target/chrono-tracked-check
+      - name: Build the Chrono region fault check
+        if: ${{ hashFiles('packages/vesper-chrono-region-check/Loom.toml') != '' }}
+        run: target/stage2/vesper build packages/vesper-chrono-region-check -o target/chrono-region-check
+      - name: Run the Chrono region fault check
+        if: ${{ hashFiles('packages/vesper-chrono-region-check/Loom.toml') != '' }}
+        run: target/chrono-region-check
       - name: Build the macOS Pulse archive
         run: cargo build --locked -p vesper-pulse-rt
       - name: Link a standalone Pulse session against the Mach-O archive
@@ -316,11 +335,27 @@ jobs:
         run: target/pulse-session
       - name: Exercise the Pulse entry with kqueue
         run: cargo test --locked -p vesper-pulse-rt --lib
+      - name: Build the Pulse session replay
+        run: target/stage2/vesper build tests/executable/pulse-session -o target/pulse-session-replay --link-search target/debug
+      - name: Replay sessions with kqueue
+        run: target/pulse-session-replay
       - name: Compare the Vesper kqueue driver with Rust on native macOS
         run: cargo test --locked -p vesper-pulse --lib kqueue::port_differential -- --nocapture
       - run: cargo test --locked -p vesper-pulse --test pollable --test long_lived_pool
       - run: cargo test --locked -p vesper-pulse --test drivers
       - run: cargo test --locked -p vesper-pulse --test pool
+      - name: Build the checks of the Vesper pool
+        if: ${{ hashFiles('tests/platform/pulse-pool-macos/Loom.toml') != '' }}
+        run: target/stage2/vesper build tests/platform/pulse-pool-macos -o target/pulse-pool-macos
+      - name: Check the Vesper pool on native macOS
+        if: ${{ hashFiles('tests/platform/pulse-pool-macos/Loom.toml') != '' }}
+        run: target/pulse-pool-macos
+      - name: Build the seeded schedules of the Vesper pool
+        if: ${{ hashFiles('tests/executable/pulse-pool-seeded/Loom.toml') != '' }}
+        run: target/stage2/vesper build tests/executable/pulse-pool-seeded -o target/pulse-pool-seeded
+      - name: Replay the seeded schedules on native macOS
+        if: ${{ hashFiles('tests/executable/pulse-pool-seeded/Loom.toml') != '' }}
+        run: target/pulse-pool-seeded
       - name: Build the loom-tuf host replay
         if: ${{ hashFiles('tests/executable/loom-tuf/Loom.toml') != '' }}
         run: target/stage2/vesper build tests/executable/loom-tuf -o target/loom-tuf-replay
@@ -333,6 +368,12 @@ jobs:
       - name: Run the std driver replay (directory walk, process spawn, atomic write)
         if: ${{ hashFiles('tests/cli/std-driver/Loom.toml') != '' }}
         run: target/std-driver-replay
+      - name: Build the causal profiler replay
+        if: ${{ hashFiles('tests/executable/bench-causal/Loom.toml') != '' }}
+        run: target/stage2/vesper build tests/executable/bench-causal -o target/causal-replay
+      - name: Run the causal profiler replay (native threads and locks)
+        if: ${{ hashFiles('tests/executable/bench-causal/Loom.toml') != '' }}
+        run: target/causal-replay
       - name: Build the Aether page read check
         if: ${{ hashFiles('tests/executable/aether-artifact/Loom.toml') != '' }}
         run: target/stage2/vesper build tests/executable/aether-artifact -o target/aether-artifact
@@ -377,7 +418,7 @@ jobs:
 
   windows:
     needs: [plan, stage2-objects]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.native != 'none' }}
+    if: ${{ always() && !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.native != 'none' }}
     name: Windows (x86_64 MSVC)${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
     runs-on: windows-latest
     # GitHub-hosted jobs allow up to 6 hours. A cold run takes about 70 minutes
@@ -444,6 +485,12 @@ jobs:
         run: target/stage2/vesper.exe --version
       - name: Test Windows fiber and IOCP implementations
         run: cargo test --locked -p vesper-fiber-abi --test windows_platform --test host_unwind --test lifecycle --test write_watch
+      - name: Build the Chrono tracked arena check
+        if: ${{ hashFiles('packages/vesper-chrono-tracked-check/Loom.toml') != '' }}
+        run: target/stage2/vesper.exe build packages/vesper-chrono-tracked-check -o target/chrono-tracked-check.exe
+      - name: Run the Chrono tracked arena check
+        if: ${{ hashFiles('packages/vesper-chrono-tracked-check/Loom.toml') != '' }}
+        run: target/chrono-tracked-check.exe
       - name: Build the Windows Pulse archive
         run: cargo build --locked -p vesper-pulse-rt
       - name: Link a standalone Pulse session against the COFF archive
@@ -460,6 +507,18 @@ jobs:
       - name: Check the Vesper IOCP driver on native Windows
         if: ${{ hashFiles('tests/platform/pulse-iocp/Loom.toml') != '' }}
         run: target/pulse-iocp.exe
+      - name: Build the checks of the Vesper pool
+        if: ${{ hashFiles('tests/platform/pulse-pool/Loom.toml') != '' }}
+        run: target/stage2/vesper.exe build tests/platform/pulse-pool -o target/pulse-pool.exe
+      - name: Check the Vesper pool on native Windows
+        if: ${{ hashFiles('tests/platform/pulse-pool/Loom.toml') != '' }}
+        run: target/pulse-pool.exe
+      - name: Build the seeded schedules of the Vesper pool
+        if: ${{ hashFiles('tests/executable/pulse-pool-seeded/Loom.toml') != '' }}
+        run: target/stage2/vesper.exe build tests/executable/pulse-pool-seeded -o target/pulse-pool-seeded.exe
+      - name: Replay the seeded schedules on native Windows
+        if: ${{ hashFiles('tests/executable/pulse-pool-seeded/Loom.toml') != '' }}
+        run: target/pulse-pool-seeded.exe
       - run: cargo test --locked -p vesper-pulse --test long_lived_pool
       - run: cargo test --locked -p vesper-pulse --test windows
       - run: cargo test --locked -p vesper-pulse --test drivers
@@ -470,6 +529,12 @@ jobs:
       - name: Run the std driver replay (directory walk, process spawn, atomic write)
         if: ${{ hashFiles('tests/cli/std-driver/Loom.toml') != '' }}
         run: target/std-driver-replay.exe
+      - name: Build the causal profiler replay
+        if: ${{ hashFiles('tests/executable/bench-causal/Loom.toml') != '' }}
+        run: target/stage2/vesper.exe build tests/executable/bench-causal -o target/causal-replay.exe
+      - name: Run the causal profiler replay (native threads and locks)
+        if: ${{ hashFiles('tests/executable/bench-causal/Loom.toml') != '' }}
+        run: target/causal-replay.exe
       - name: Build the Aether page read check
         if: ${{ hashFiles('tests/executable/aether-artifact/Loom.toml') != '' }}
         run: target/stage2/vesper.exe build tests/executable/aether-artifact -o target/aether-artifact.exe
@@ -650,7 +715,7 @@ jobs:
   complete:
     name: Platform validation complete
     needs: [plan, platform, windows, ports]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.plan.result != 'skipped' }}
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.ready.outputs.checked_sha }}
