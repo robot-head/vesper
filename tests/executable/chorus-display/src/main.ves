@@ -30,6 +30,7 @@ use @vesper/chorus::display::{
     render_local,
 };
 use @vesper/chorus::local::{are_dual, l_msg};
+use @vesper/chorus::raft::{APPEND_CHOREOGRAPHY, SNAPSHOT_CHOREOGRAPHY, VOTE_CHOREOGRAPHY};
 use @vesper/chorus::util::{Ascii, GTag, intern_str};
 
 const DECIMAL: u64 = 10;
@@ -51,9 +52,7 @@ const OPEN_BLOCKS: u64 = 2000;
 const MESSAGES_WITHIN: u64 = 250;
 const MESSAGES_PAST: u64 = 260;
 
-// The choreographies the Lean duality models state, as source.
-const APPEND: Str = "roles Leader, Follower;\nLeader -> Follower: AppendEntries(AppendBatch);\nFollower: persist;\nFollower -> Leader {\n    Accept(AppendAck) { }\n    Reject(AppendAck) { }\n}\n";
-const VOTE: Str = "roles Candidate, Voter;\nCandidate -> Voter: RequestVote(VoteReq);\nVoter -> Candidate {\n    Grant(VoteResp) { }\n    Deny(VoteResp) { }\n}\n";
+// Choreographies the Lean duality models state, as source.
 const HEARTBEAT_LOOP: Str = "roles Leader, Follower;\nrec Loop { Leader -> Follower {\n    AppendEntries() { Follower -> Leader: Accept(); continue Loop; }\n    Stop() { }\n} }";
 const COMMIT_NOTIFY: Str = "roles Coordinator, Replica, Client;\nCoordinator -> Replica {\n    Commit() { Replica -> Client: Committed(); }\n    Abort() { Replica -> Client: Aborted(); }\n}";
 const STREAMING_LOOP: Str = "roles Coordinator, Replica, Client;\nrec Loop { Coordinator -> Replica {\n    More() { Replica -> Client: Item(); continue Loop; }\n    Fin() { Replica -> Client: Fin(); }\n} }";
@@ -357,9 +356,40 @@ fn has_no_projection(in source: Str, in name: Str) -> bool {
 // modelled exchanges are dual, a loop projects to dual recursive types, a
 // role that is told a choice later offers both labels, a role absent from a
 // loop ends, and a send that conflicts with a receive has no projection.
+// The exchanges the Raft cluster runs project as documented.
+fn documented() -> bool {
+    let vote = projects_to(
+        in VOTE_CHOREOGRAPHY,
+        in "Voter",
+        in "Candidate?RequestVote(VoteReq); select Candidate { Deny(VoteResp): end, Grant(VoteResp): end }",
+    );
+    let follower = projects_to(
+        in APPEND_CHOREOGRAPHY,
+        in "Follower",
+        in "Leader?AppendEntries(AppendBatch); do persist; select Leader { Accept(AppendAck): end, Reject(AppendAck): end }",
+    );
+    let leader = projects_to(
+        in APPEND_CHOREOGRAPHY,
+        in "Leader",
+        in "Follower!AppendEntries(AppendBatch); offer Follower { Accept(AppendAck): end, Reject(AppendAck): end }",
+    );
+    let snapshot_leader = projects_to(
+        in SNAPSHOT_CHOREOGRAPHY,
+        in "Leader",
+        in "Follower!InstallSnapshot(SnapshotImage); Follower?Installed(AppendAck); end",
+    );
+    let snapshot_follower = projects_to(
+        in SNAPSHOT_CHOREOGRAPHY,
+        in "Follower",
+        in "Leader?InstallSnapshot(SnapshotImage); do persist; Leader!Installed(AppendAck); end",
+    );
+    vote && follower && leader && snapshot_leader && snapshot_follower
+}
+
 fn models() -> bool {
-    let exchanges = first_two_dual(in APPEND)
-        && first_two_dual(in VOTE)
+    let exchanges = documented()
+        && first_two_dual(in APPEND_CHOREOGRAPHY)
+        && first_two_dual(in VOTE_CHOREOGRAPHY)
         && first_two_dual(in HEARTBEAT_LOOP);
     let heartbeat = projects_to(
         in HEARTBEAT_LOOP,
