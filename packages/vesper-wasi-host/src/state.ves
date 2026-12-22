@@ -1,0 +1,107 @@
+// The state of one run, as words of C memory that the host functions reach
+// through their data word.
+use @vesper/wasmtime::{allocate, bytes_at, release, word_at, write_word};
+
+pub const WALL_NS: u64 = 0;
+pub const MONOTONIC_NS: u64 = 8;
+// The SplitMix64 states of the secure and insecure streams.
+pub const SECURE_STATE: u64 = 16;
+pub const INSECURE_STATE: u64 = 24;
+// The two words `insecure-seed` answers.
+pub const SEED_FIRST: u64 = 32;
+pub const SEED_SECOND: u64 = 40;
+// Each captured stream is its buffer, then the bytes written.
+pub const STDOUT: u64 = 48;
+pub const STDERR: u64 = 64;
+pub const STREAM_LENGTH: u64 = 8;
+pub const STDIO_CAPACITY: u64 = 80;
+// 1 once the guest has called `exit`, then whether it reported success.
+pub const EXITED: u64 = 88;
+pub const EXIT_OK: u64 = 96;
+const STATE_WORDS: u64 = 13;
+const WORD: u64 = 8;
+
+// SplitMix64 (Vigna's splitmix64.c).
+const GAMMA: u64 = 11400714819323198485;
+const FIRST_MIX: u64 = 13787848793156543929;
+const SECOND_MIX: u64 = 10723151780598845931;
+const FIRST_SHIFT: u32 = 30;
+const SECOND_SHIFT: u32 = 27;
+const THIRD_SHIFT: u32 = 31;
+
+pub copy struct WasiConfig {
+    wall_clock_ns: u64,
+    monotonic_ns: u64,
+    random_seed: u64,
+    // Bytes of standard output, and of standard error, a run may write.
+    max_stdio_bytes: u64,
+}
+
+// The next number of the SplitMix64 stream whose state is at `address`.
+pub fn next_random(address: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let state = word_at(address) +% GAMMA;
+    write_word(address, state);
+    let first = (state ^ wrapping_shr_u64(state, FIRST_SHIFT)) *% FIRST_MIX;
+    let second = (first ^ wrapping_shr_u64(first, SECOND_SHIFT)) *% SECOND_MIX;
+    second ^ wrapping_shr_u64(second, THIRD_SHIFT)
+}
+
+// The state of a run, 0 when C has no memory. Delete it with `delete_wasi`
+// after the store.
+pub fn new_wasi(in config: WasiConfig) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let data = allocate(STATE_WORDS, WORD);
+    if data == 0 {
+        return 0;
+    }
+    let stdout = allocate(config.max_stdio_bytes +% 1, 1);
+    let stderr = allocate(config.max_stdio_bytes +% 1, 1);
+    if stdout == 0 || stderr == 0 {
+        release(stdout);
+        release(stderr);
+        release(data);
+        return 0;
+    }
+    write_word(data +% WALL_NS, config.wall_clock_ns);
+    write_word(data +% MONOTONIC_NS, config.monotonic_ns);
+    // The seed gives each stream its own state, so that what one reads does
+    // not move another.
+    write_word(data +% SEED_FIRST, config.random_seed);
+    let secure = next_random(data +% SEED_FIRST);
+    let insecure = next_random(data +% SEED_FIRST);
+    let high = next_random(data +% SEED_FIRST);
+    let low = next_random(data +% SEED_FIRST);
+    write_word(data +% SECURE_STATE, secure);
+    write_word(data +% INSECURE_STATE, insecure);
+    write_word(data +% SEED_FIRST, low);
+    write_word(data +% SEED_SECOND, high);
+    write_word(data +% STDOUT, stdout);
+    write_word(data +% STDERR, stderr);
+    write_word(data +% STDIO_CAPACITY, config.max_stdio_bytes);
+    data
+}
+
+pub fn delete_wasi(data: u64) eff [Ffi[WasmtimeMemory]] {
+    release(word_at(data +% STDOUT));
+    release(word_at(data +% STDERR));
+    release(data);
+}
+
+fn captured(data: u64, stream: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    bytes_at(word_at(data +% stream), word_at(data +% stream +% STREAM_LENGTH))
+}
+
+pub fn captured_stdout(data: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    captured(data, STDOUT)
+}
+
+pub fn captured_stderr(data: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    captured(data, STDERR)
+}
+
+// Whether the guest called `exit`, which ends its call with a trap.
+pub fn exit_requested(data: u64) -> Option[bool] eff [Ffi[WasmtimeMemory]] {
+    if word_at(data +% EXITED) == 0 {
+        return Option::None;
+    }
+    Option::Some(word_at(data +% EXIT_OK) != 0)
+}
