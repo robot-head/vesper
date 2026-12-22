@@ -131,6 +131,12 @@ the first check that fails, carries a `data/<name>.live` marker, and lists in
 several of them share is named in each `join.txt`
 (`tests/executable/warp-tcp-common/peer.ves`).
 
+`aspect acceptance test-warp-alloc` checks that the three warmed libraries
+allocate nothing. It joins each `tests/native/warp-alloc/<name>` the same way,
+builds it as a library with `--alloc-stats`, and links it into the driver
+package beside them, which compares the allocations of a run that only warms up
+with those of a run with many more rounds.
+
 The recorder reads the library's types for the replay of a session, so a
 library whose handles hold copy structs or sequences of `bool` needs
 `tools/goldens/rust-ignis-recorder.patch` as well as `rust-recorder.patch`. It
