@@ -4534,6 +4534,32 @@ fn rows_seen(sink table: Table) -> u64 {
 }
 ```
 
+==== Atomic Boxes (`AtomicBox[T]`)
+<ch-14-4-atomic-box>
+`AtomicBox[T]` is a cell that holds one `Box[T]` or nothing, and hands the box from one owner to the next atomically. Code that shares the cell, through `in` borrows or a `Shared` value, moves an owned value in and out of it, and each value has one owner at a time.
+
+- *Mode:* `AtomicBox[T]` is `affine`. `T` is `affine`, `portable` and `unordered`. Dropping the cell drops the box it holds.
+- *Operations:* `AtomicBox::new(sink value: Box[T])` makes a full cell and `AtomicBox::empty()` an empty one. `take(in self, order) -> Option[Box[T]]` empties the cell and returns what it held. `swap(in self, sink next: Option[Box[T]], order) -> Option[Box[T]]` puts `next` in the cell and returns what it held, so no box is overwritten. `is_some(in self, order) -> bool` answers whether the cell holds a box, and `into_inner(sink self) -> Option[Box[T]]` consumes the cell.
+- *Orders:* each order is a literal `MemoryOrder`. `take` refuses `Release`, and `is_some` refuses `Release` and `AcqRel` (`E0820`).
+- *Access:* the cell's contents are private to the operations: a pattern that opens an `AtomicBox`, and a use of its internal names, are refused (`E0822`).
+- *Availability:* a program that names `AtomicBox` and declares no `AtomicBox` of its own gets the type. Executables run it; the verified backend of #link(<ch-9>)[Chapter 10] does not.
+
+```
+struct Job {
+    rows: ChunkSeq[u64],
+}
+
+// The first caller gets the job; the next one finds the cell empty.
+fn claim(in next: AtomicBox[Job]) -> u64 {
+    match next.take(MemoryOrder::AcqRel) {
+        Option::Some(job) => match job {
+            Box(j) => j.rows.len(),
+        },
+        Option::None => 0,
+    }
+}
+```
+
 ==== Scoped Workers (`parallel_for`)
 <ch-14-4-workers>
 `parallel_for(in data, n, body)` is the fork-join loop of source code: it runs `body(in data, i)` once for every `i` in `0..n`, in any order and on any number of workers, and returns only after the last iteration has finished. Its signature is `fn parallel_for[A, e: eff](in data: A, n: u64, body: fn @copy(in A, u64) eff [e]) eff [e]`, so the body's effects are the call's; a module that declares its own `parallel_for` keeps it.

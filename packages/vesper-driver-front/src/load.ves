@@ -801,10 +801,16 @@ fn token_is(in text: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool
         && eq(in text[token_start(in tokens, i)..token_end(in tokens, i)], in word.as_bytes())
 }
 
-// Whether `text` names `Shared::into_raw` or `Shared::from_raw`, with or
-// without type arguments on `Shared`. A text the lexer rejects names
-// neither: it does not compile.
-pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
+// The atomic box's cell (§14.4) holds a box's address, so only the prelude
+// builds, matches or converts one: user code names no `AtomicBox::raw_*`
+// operation and no `AtomicBox::AtomicBox` variant (`E0822`).
+pub const ATOMIC_BOX_CELL_REFUSAL: Str = "E0822 an `AtomicBox` cell is private; use `AtomicBox::new`, `empty`, `take`, `swap`, `is_some` or `into_inner`";
+const ATOMIC_BOX_HEAD: Str = "AtomicBox";
+const ATOMIC_BOX_RAW_PREFIX: Str = "raw_";
+
+// The tokens of `text`, or `None` for a text the lexer rejects, which does
+// not compile.
+fn handle_tokens(in text: Slice[u8]) -> Option[Tokens] {
     let mut diags = diags_new();
     let tokens = lex_sugar_with_limits(
         in text,
@@ -814,36 +820,75 @@ pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
         max_diagnostics(),
     );
     if tokens.rejected {
-        return false;
+        Option::None
+    } else {
+        Option::Some(tokens)
     }
-    for i in 0..token_count(in tokens) {
-        if !token_is(in text, in tokens, i, in SHARED_HEAD) {
-            continue;
-        }
-        let mut at = significant(in tokens, inc(i));
-        if token_kind(in tokens, at) == k_l_bracket() {
-            let mut depth: u64 = 0;
-            while at < token_count(in tokens) {
-                let kind = token_kind(in tokens, at);
-                if kind == k_l_bracket() {
-                    depth = inc(depth);
-                } else if kind == k_r_bracket() {
-                    depth = depth -% 1;
-                }
-                at = inc(at);
-                if depth == 0 {
-                    break;
-                }
+}
+
+// The member token of the path that starts with `head` at token `i`, with or
+// without type arguments on `head`, or the token count.
+fn member_of(in text: Slice[u8], in tokens: Tokens, i: u64, head: Str) -> u64 {
+    if !token_is(in text, in tokens, i, head) {
+        return token_count(in tokens);
+    }
+    let mut at = significant(in tokens, inc(i));
+    if token_kind(in tokens, at) == k_l_bracket() {
+        let mut depth: u64 = 0;
+        while at < token_count(in tokens) {
+            let kind = token_kind(in tokens, at);
+            if kind == k_l_bracket() {
+                depth = inc(depth);
+            } else if kind == k_r_bracket() {
+                depth = depth -% 1;
             }
-            at = significant(in tokens, at);
+            at = inc(at);
+            if depth == 0 {
+                break;
+            }
         }
-        if token_kind(in tokens, at) != k_colon_colon() {
+        at = significant(in tokens, at);
+    }
+    if token_kind(in tokens, at) != k_colon_colon() {
+        return token_count(in tokens);
+    }
+    significant(in tokens, inc(at))
+}
+
+// Whether `text` names `Shared::into_raw` or `Shared::from_raw`.
+pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
+    let tokens = match handle_tokens(in text) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    for i in 0..token_count(in tokens) {
+        let name = member_of(in text, in tokens, i, SHARED_HEAD);
+        if token_is(in text, in tokens, name, INTO_RAW_NAME)
+            || token_is(in text, in tokens, name, FROM_RAW_NAME)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `text` names the private cell of an `AtomicBox`.
+pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
+    let tokens = match handle_tokens(in text) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let prefix = ATOMIC_BOX_RAW_PREFIX.as_bytes();
+    for i in 0..token_count(in tokens) {
+        let name = member_of(in text, in tokens, i, ATOMIC_BOX_HEAD);
+        if name >= token_count(in tokens) {
             continue;
         }
-        let name = significant(in tokens, inc(at));
-        if token_is(in text, in tokens, name, in INTO_RAW_NAME)
-            || token_is(in text, in tokens, name, in FROM_RAW_NAME)
-        {
+        if token_is(in text, in tokens, name, ATOMIC_BOX_HEAD) {
+            return true;
+        }
+        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
+        if word.len() >= prefix.len() && eq(in word[0..prefix.len()], in prefix) {
             return true;
         }
     }
@@ -2495,6 +2540,14 @@ fn package_with_buffers(
                 return 0;
             },
         };
+        if names_atomic_box_cell(in text.as_slice()) {
+            message.clear();
+            message.extend(in path_seq.as_slice());
+            message.extend(in ": ".as_bytes());
+            message.extend(in ATOMIC_BOX_CELL_REFUSAL.as_bytes());
+            fail_with(inout l, in message.as_slice());
+            return 0;
+        }
         if !handoff && names_shared_handoff(in text.as_slice()) {
             message.clear();
             message.extend(in path_seq.as_slice());
