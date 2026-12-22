@@ -45,14 +45,17 @@ use @vesper/flux-client::{
     IndexError,
     LEADER_NOT_AVAILABLE,
     Member,
+    PRODUCE_RESPONSE,
     Position,
     Producer,
+    SourceIndex,
     client_bootstrap,
     client_candidates,
     client_connected,
     client_connection,
     client_coordinator,
     client_endpoint,
+    client_fetch,
     client_fetch_dictionary,
     client_forget_coordinator,
     client_found,
@@ -100,7 +103,15 @@ use @vesper/flux-client::{
     producer_prepare,
     producer_registered,
     source_committed,
+    source_cut,
+    source_index_accept,
+    source_index_frame,
+    source_index_header,
     source_index_open,
+};
+use @vesper/flux-client::encode::{
+    records_batch as client_records_batch,
+    records_payload as client_records_payload,
 };
 use @vesper/flux-wire::KwErr;
 use @vesper/flux-wire::kafka_api::{
@@ -161,6 +172,10 @@ pub copy enum ChannelError {
     NoBroker,
     DiscoveryRequired,
     ChannelWire {
+        error: KwErr,
+    },
+    // A reply the broker accepted whose contents the client cannot read.
+    ChannelReply {
         error: KwErr,
     },
     UnsupportedApiVersion {
@@ -1180,6 +1195,30 @@ pub fn transaction_end(
 pub fn transaction_complete(inout producer: Producer, in reply: Slice[u8], offsets: bool)
     eff [Fail[KwErr]] {
     producer_complete(inout producer, in reply, offsets);
+}
+
+// The record batch a Produce request carries, from records packed as
+// `records_batch` reads them.
+pub fn batch_of(
+    in data: Slice[u8],
+    in meta: Slice[i64],
+    in sizes: Slice[i64],
+    codec: i64,
+    base_ts: i64,
+    max_ts: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    client_records_batch(in data, in meta, in sizes, codec, base_ts, max_ts)
+}
+
+// The compressed records `transaction_prepare` frames.
+pub fn payload_of(
+    in data: Slice[u8],
+    in meta: Slice[i64],
+    in sizes: Slice[i64],
+    codec: i64,
+    base_ts: i64,
+) -> ChunkSeq[u8] eff [Fail[KwErr]] {
+    client_records_payload(in data, in meta, in sizes, codec, base_ts)
 }
 
 pub fn transaction_begin(inout producer: Producer) eff [Fail[KwErr]] {
@@ -2702,6 +2741,63 @@ pub fn group_log_keep(in index: GroupIndex) -> u64 {
     group_keep(in index)
 }
 
+// The durable epoch index of a source with a fixed assignment. The caller owns
+// the file as it does the group's: a new one holds the header of its starting
+// positions, a recovered one is truncated to `source_log_keep`, and a frame is
+// synced before it is accepted.
+pub fn source_log_header(in fingerprint: Slice[u8], in initial: Slice[Position]) -> ChunkSeq[u8]
+    eff [Fail[IndexError]] {
+    source_index_header(in fingerprint, in initial)
+}
+
+pub fn source_log_open(
+    in bytes: Slice[u8],
+    in fingerprint: Slice[u8],
+    count: u64,
+    max_epochs: u64,
+) -> SourceIndex eff [Fail[IndexError]] {
+    source_index_open(in bytes, in fingerprint, count, max_epochs)
+}
+
+pub fn source_log_frame(in index: SourceIndex, in ends: Slice[Position]) -> ChunkSeq[u8]
+    eff [Fail[IndexError]] {
+    source_index_frame(in index, in ends)
+}
+
+pub fn source_log_accept(inout index: SourceIndex, in bytes: Slice[u8]) eff [Fail[IndexError]] {
+    source_index_accept(inout index, in bytes)
+}
+
+pub fn source_log_epochs(in index: SourceIndex) -> u64 {
+    index.epochs
+}
+
+pub fn source_log_keep(in index: SourceIndex) -> u64 {
+    index.keep
+}
+
+// Where `binding` stands before `epoch`, the end of the epoch before it.
+pub fn source_log_position(in index: SourceIndex, epoch: u64, binding: u64) -> Position
+    eff [Fail[IndexError]] {
+    let previous = if epoch == 0 {
+        Option::None
+    } else {
+        Option::Some(epoch -% 1)
+    };
+    source_committed(in index, previous, binding)
+}
+
+// The ends of the next epoch, at most `cap` records past each binding, or
+// nothing when no partition has new records.
+pub fn source_log_cut(
+    in index: SourceIndex,
+    in earliest: Slice[i64],
+    in latest: Slice[i64],
+    cap: i64,
+) -> ChunkSeq[Position] eff [Fail[IndexError]] {
+    source_cut(in index, in earliest, in latest, cap)
+}
+
 pub fn group_log_span(in index: GroupIndex, epoch: u64, binding: u64) -> GroupSpan
     eff [Fail[IndexError]] {
     group_span(in index, epoch, binding)
@@ -2780,6 +2876,8 @@ pub fn refusal_new() -> Refusal {
 
 const UNKNOWN_TOPIC_OR_PARTITION: i64 = 3;
 const DUPLICATE_SEQUENCE_NUMBER: i64 = 46;
+// The base offset of a batch the broker already had.
+const DUPLICATE_OFFSET: i64 = -1;
 const PRODUCE_VERSION: i64 = 8;
 const TXN_OFFSET_COMMIT_VERSION: i64 = 3;
 // How much longer than the rebalance timeout a group join may block.
@@ -2787,6 +2885,7 @@ const JOIN_SLACK_MS: i64 = 5000;
 const LARGEST_TIMEOUT_MS: i64 = 2147483647;
 const PRODUCE_FOUND: u64 = 0;
 const PRODUCE_CODE: u64 = 1;
+const PRODUCE_BASE_OFFSET: u64 = 2;
 const PRODUCE_MESSAGE_AT: u64 = 3;
 const PRODUCE_MESSAGE_LEN: u64 = 4;
 const FETCH_ENTRY: i64 = 1;
@@ -2813,6 +2912,7 @@ fn broker_code(error: KwErr) -> i64 {
 fn classified(failure: ChannelError) -> FailureClass {
     match failure {
         ChannelError::ChannelWire { error } => FailureClass { io: false, code: broker_code(error) },
+        ChannelError::ChannelReply { error: _ } => FailureClass { io: false, code: 0 },
         ChannelError::UnsupportedApiVersion { key: _, version: _ } =>
             FailureClass { io: false, code: 0 },
         ChannelError::ChannelAuth { error } => match error {
@@ -3077,19 +3177,23 @@ fn check_fetch(in body: Slice[u8], partition: i64) eff [Fail[KwErr]] {
     }
 }
 
-fn check_produce(in body: Slice[u8], partition: i64, inout refusal.{message}: Refusal)
+// The base offset a Produce reply gives the batch.
+fn produced_offset(in body: Slice[u8], partition: i64, inout refusal.{message}: Refusal) -> i64
     eff [Fail[KwErr], Fail[ChannelError]] {
     let words = resp_produce(in body, partition);
-    let code = words.try_get(PRODUCE_CODE).unwrap_or(0);
-    if words.try_get(PRODUCE_FOUND).unwrap_or(0) == 0
-        || code == 0
-        || code == DUPLICATE_SEQUENCE_NUMBER
-    {
-        return;
+    if words.try_get(PRODUCE_FOUND).unwrap_or(0) == 0 {
+        Fail::raise(ChannelError::ChannelReply { error: KwErr::WireProtocol(PRODUCE_RESPONSE) });
     }
-    let at = wrapping_u64(words.try_get(PRODUCE_MESSAGE_AT).unwrap_or(0));
-    let len = words.try_get(PRODUCE_MESSAGE_LEN).unwrap_or(0);
-    refused(inout refusal, KwErr::BrokerCode { code, at, len }, in body);
+    let code = words.try_get(PRODUCE_CODE).unwrap_or(0);
+    if code == DUPLICATE_SEQUENCE_NUMBER {
+        return DUPLICATE_OFFSET;
+    }
+    if code != 0 {
+        let at = wrapping_u64(words.try_get(PRODUCE_MESSAGE_AT).unwrap_or(0));
+        let len = words.try_get(PRODUCE_MESSAGE_LEN).unwrap_or(0);
+        refused(inout refusal, KwErr::BrokerCode { code, at, len }, in body);
+    }
+    words.try_get(PRODUCE_BASE_OFFSET).unwrap_or(0)
 }
 
 fn one_reachable(inout cluster: Cluster, inout routes: Client) eff [ClusterEff] {
@@ -3468,7 +3572,20 @@ fn one_fetch(
     }
 }
 
-// The Fetch reply, once the broker accepted it; the caller decodes it.
+// The records of an accepted Fetch reply. A reply the codec cannot read is
+// not asked for again.
+fn fetched(in body: Slice[u8], partition: i64, max_decoded: u64, committed: bool) -> Fetched
+    eff [Fail[ChannelError]] {
+    handle Fail[KwErr] in {
+        client_fetch(in body, partition, max_decoded, committed)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelReply { error }),
+    }
+}
+
+// The records of `partition` from `offset`, at most `max_bytes` of reply and
+// `max_decoded` bytes of decompressed batch.
 pub fn cluster_fetch(
     inout cluster: Cluster,
     inout routes: Client,
@@ -3477,9 +3594,10 @@ pub fn cluster_fetch(
     offset: i64,
     max_bytes: i64,
     committed: bool,
+    max_decoded: u64,
     inout refusal: Refusal,
     retry_ms: u64,
-) -> ChunkSeq[u8] eff [ClusterEff] {
+) -> Fetched eff [ClusterEff] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
@@ -3499,7 +3617,8 @@ pub fn cluster_fetch(
             raise(error, _) => Result::Err(error),
         };
         match result {
-            Result::Ok(value) => return value,
+            Result::Ok(body) =>
+                return fetched(in body.as_slice(), partition, max_decoded, committed),
             Result::Err(failure) => {
                 delay = cluster_backoff(
                     inout cluster,
@@ -3523,7 +3642,7 @@ fn one_produce(
     in txn: Slice[u8],
     in batch: Slice[u8],
     inout refusal: Refusal,
-) -> ChunkSeq[u8] eff [ClusterEff] {
+) -> i64 eff [ClusterEff] {
     let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
     let corr = cluster_next_id(inout cluster, inout routes, node);
     handle Fail[KwErr] in {
@@ -3538,15 +3657,15 @@ fn one_produce(
             in batch,
         );
         let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
-        check_produce(in body.as_slice(), partition, inout refusal);
-        body
+        produced_offset(in body.as_slice(), partition, inout refusal)
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
     }
 }
 
-// The Produce reply, once the broker took the batch (or had it already).
+// The base offset of the batch, once the broker took it, or -1 when the
+// broker had it already.
 pub fn cluster_produce(
     inout cluster: Cluster,
     inout routes: Client,
@@ -3557,11 +3676,11 @@ pub fn cluster_produce(
     in batch: Slice[u8],
     inout refusal: Refusal,
     retry_ms: u64,
-) -> ChunkSeq[u8] eff [ClusterEff] {
+) -> i64 eff [ClusterEff] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
-        let result: Result[ChunkSeq[u8], ChannelError] = handle Fail[ChannelError] in {
+        let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
             one_produce(
                 inout cluster,
                 inout routes,
