@@ -681,6 +681,28 @@ pub fn lent_iter(in ck: Ck, e: u32, pat: u32) -> bool {
         && mode_at(in ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Affine
 }
 
+// Whether `e` is a call returning a sequence or array of copy elements:
+// evaluated once into a hidden binding the loop owns, which owes nothing.
+fn call_result_iter(in ck: Ck, e: u32) -> bool {
+    let iter = ck.ex(e);
+    if iter.kind != E_CALL {
+        return false;
+    }
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    let element = if node.kind == TyKind::Tuple {
+        array_elem(in ck, ty)
+    } else if node.kind == TyKind::Named && node.name == ck.ctx.world.k.chunk_seq && node.n == 1 {
+        ck.ctx.types.arg(ty, 0)
+    } else {
+        NONE32
+    };
+    element != NONE32 && mode_at(in ck, element, iter.start) == TyMode::Copy
+}
+
 // Whether `e` is an array literal of copy elements: evaluated once into a
 // hidden binding the loop owns (`Plan::Array { place: false }`).
 // Whether `e` is a tuple of string literals: `for t in ["a", "bc"]` selects
@@ -1827,25 +1849,13 @@ fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool) {
         return;
     }
     let i = find(in st, root);
-    if i != NONE64 {
-        let mut whole_copy = false;
-        if !moved && ck.ex(e).kind == E_NAME {
-            let ety = ex_type(in ck, e);
-            let ty = if ety != NONE32 {
-                ety
-            } else {
-                bound_at(in st, i).ty
-            };
-            whole_copy = ty != NONE32 && mode_at(in ck, ty, st.scope) == TyMode::Copy;
-        }
-        if !whole_copy {
-            note_part_move(inout st, i);
-        }
+    // A write stores in place and moves nothing; a move out of part of a
+    // binding is one a handler's list of whole bindings cannot name.
+    if !moved || i == NONE64 {
+        return;
     }
-    if moved
-        && i != NONE64
-        && (bound_at(in st, i).lin != LIN_NO || bound_at(in st, i).drop != DROP_NO)
-    {
+    note_part_move(inout st, i);
+    if bound_at(in st, i).lin != LIN_NO || bound_at(in st, i).drop != DROP_NO {
         st.ok = false;
     }
 }
@@ -3988,6 +3998,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         let stream = streams_iter(in ck, iter.start);
         let literal = array_literal_iter(in ck, ex.x);
         let text = static_text_iter(in ck, ex.x);
+        let result = call_result_iter(in ck, ex.x);
         // Rejected iteration leaves a named stream live. A call result
         // has no enclosing binding and is still evaluated by value.
         if failed_stream(in ck, iter.start) {
@@ -3999,6 +4010,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             && !stream
             && !literal
             && !text
+            && !result
             && !copy_slice_iter(in ck, ex.x)
             && !lent_iter(in ck, ex.x, ex.y)
         {
@@ -4013,7 +4025,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             }
         }
         if !text {
-            walk(inout ck, inout st, ex.x, range || stream || literal);
+            walk(inout ck, inout st, ex.x, range || stream || literal || result);
         }
         loop_body(inout ck, inout st, ex, ex.z, ex.y, stream, false);
     } else if k == E_TRY {
