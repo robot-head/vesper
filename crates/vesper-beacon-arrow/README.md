@@ -193,6 +193,14 @@ exercise the Vesper packages through their generated native bindings.
   unless the whole stream is written. `tests/executable/beacon-core` replays
   recorded calls on the beacon histograms, traceparent codec, span pool, ring
   and these exports.
+* `vesper/telemetry` (`@vesper/beacon-arrow-telemetry`) builds the batch that
+  `vesper/export` writes: resources and scopes, spans from `@vesper/beacon`
+  records with their events, links and `tracestate`, log records, and gauge,
+  sum, histogram and exponential histogram points with exemplars. Attribute
+  keys, names and string values come from a `Vocabulary` of static words, and
+  sensitive bytes leave `Pii` and `Secret` only as the redaction marker or a
+  keyed fingerprint. `tests/executable/beacon-telemetry` compares the OTLP
+  requests and OTAP batches of what it builds with recorded ones.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
