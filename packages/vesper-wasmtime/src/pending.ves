@@ -12,6 +12,12 @@ use self::memory::{WORD_BYTES, allocate, release, word_at, write_word};
 const SLOT_WORDS: u64 = 6;
 const SLOT_HANDLE: u64 = 8;
 const SLOT_DONE: u64 = 40;
+const DONE: u64 = 1;
+// Where the words after the store's number lie in `wasmtime_component_func_t`,
+// which begins as `wasmtime_component_instance_t` does.
+const INDEX_WORD: u64 = 8;
+const PRIVATE_INDEX_WORD: u64 = 16;
+const PRIVATE_POINTER_WORD: u64 = 24;
 const BITS_PER_HALF: u32 = 32;
 
 pub struct Pending {
@@ -31,11 +37,8 @@ pub fn yield_at_epoch(context: u64, ticks: u64) eff [Ffi[Wasmtime]] {
     Wasmtime::wasmtime_context_epoch_deadline_async_yield_and_update(context, ticks);
 }
 
-pub fn start_instantiate(
-    linker: u64,
-    context: u64,
-    component: u64,
-) -> Pending eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn start_instantiate(linker: u64, context: u64, component: u64) -> Pending
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let slot = allocate(SLOT_WORDS, WORD_BYTES);
     let future = Wasmtime::wasmtime_component_linker_instantiate_async(
         linker,
@@ -62,12 +65,15 @@ pub fn start_call(
     let index = wrapping_u64(function.index);
     let private_index = wrapping_u64(function.private_index);
     write_word(handle, function.store_id);
-    write_word(handle +% 8, index | wrapping_shl_u64(wrapping_u64(function.pad), BITS_PER_HALF));
     write_word(
-        handle +% 16,
+        handle +% INDEX_WORD,
+        index | wrapping_shl_u64(wrapping_u64(function.pad), BITS_PER_HALF),
+    );
+    write_word(
+        handle +% PRIVATE_INDEX_WORD,
         private_index | wrapping_shl_u64(wrapping_u64(function.pointer_pad), BITS_PER_HALF),
     );
-    write_word(handle +% 24, function.private_pointer);
+    write_word(handle +% PRIVATE_POINTER_WORD, function.private_pointer);
     let future = Wasmtime::wasmtime_component_func_call_async(
         handle,
         context,
@@ -92,7 +98,7 @@ pub fn poll(in pending: Pending) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]
     if Wasmtime::wasmtime_call_future_poll(pending.future) == 0 {
         return false;
     }
-    write_word(pending.slot +% SLOT_DONE, 1);
+    write_word(pending.slot +% SLOT_DONE, DONE);
     true
 }
 
@@ -121,15 +127,14 @@ pub fn finish_call(sink pending: Pending) -> u64 eff [Ffi[Wasmtime], Ffi[Wasmtim
     error
 }
 
-pub fn finish_instantiate(
-    sink pending: Pending
-) -> Result[ComponentInstance, ChunkSeq[u8]] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn finish_instantiate(sink pending: Pending) -> Result[ComponentInstance, ChunkSeq[u8]]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let Pending { future, slot } = pending;
     Wasmtime::wasmtime_call_future_delete(future);
     let done = finished(slot);
     let error = word_at(slot);
     let store_id = word_at(slot +% SLOT_HANDLE);
-    let rest = word_at(slot +% SLOT_HANDLE +% 8);
+    let rest = word_at(slot +% SLOT_HANDLE +% INDEX_WORD);
     release(slot);
     if error != 0 {
         return Result::Err(error_message(error));
