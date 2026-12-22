@@ -4705,7 +4705,7 @@ ABI `vesper.native.export-abi/4`, which a library opts into with `@export(abi 4)
 === 16.7 Hermetic Structured Assembly (`.vasm`): Visual Dataflow, Static ABI Verification, and Direct Encoding
 <ch-15-7>
 
-*Status:* Design. `Loom.toml` has no `vasm` key and the toolchain reads no `.vasm` files. Packages carry assembly as `objects` entries built by the host system toolchain (#link(<ch-15-3>)[Section 16.3]).
+*Status:* Partly implemented. `vesper check` and `vesper build` read the `[package] vasm` files. Each file becomes the foreign library its `module` line names, with each layout as a wire struct and each contract as an operation, and `@vesper/asm` encodes its `x86_64` (`sysv` for Linux, `win64` for Windows) and AArch64 (`aapcs64`) routines. A routine is emitted only when Vesper calls it. `vesper run` refuses a program that calls one. The toolchain refuses these forms: a symbol outside the routine that names it, `@export`, `export @label:`, `address`, `extern`, `@const_time`, a layout with `: wire`, a layout field, parameter or result of a type other than the integers and `usize` (a parameter may also point to a layout, and a result may be `Unit`), more parameters than the convention passes in registers, a layout passed by pointer with a field narrower than eight bytes or an alignment above eight, and a width tag the instruction does not take. It accepts and does not check hazard sigils, write lists, `clobbers`, `preserves`, `frame`, `#` unwind tags, contract properties, `@naked` and `@align`. It raises none of `E0836` to `E0840`: a refused file is a package error that names the line. The rest of this section is the design. Packages can also carry assembly as `objects` entries built by the host system toolchain (#link(<ch-15-3>)[Section 16.3]).
 
 *Scope:* This section specifies the `.vasm` structured assembly storage format, its two-token line-oriented grammar, static register-clobber and layout-offset verification rules, how Vesper code and `.vasm` routines call each other, and direct in-process encoding through `@vesper/native-backend`. The Lean 4 model in `lean/VasmClobberSafety.lean` covers the register-preservation rules over a basic-block graph (#link(<sec:vasm-lean>)[model and proofs]). It does not cover instruction encoding or the per-ISA instruction tables.
 
@@ -7759,7 +7759,7 @@ fn main() -> u64 {
     columns: (14%, 34%, 52%),
     align: (left, left, left),
     table.header([*Chapter*], [*Subsystem*], [*Package, Implementation Boundary, and Security / Hardware Guarantees*]),
-    [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`crates/vesper-silicon/vesper`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
+    [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`packages/vesper-silicon`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`packages/vesper-ebpf` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
     [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
     [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
@@ -7773,7 +7773,7 @@ fn main() -> u64 {
 <ch-24>
 #chapter-deck[Bare-Metal Execution, Device Registers, Interrupt Guards, DMA, and Stack Bounds]
 
-*Vesper Silicon* (`@vesper/silicon`, self-hosted in `crates/vesper-silicon/vesper`) targets bare-metal kernels, firmware, and device drivers on ARM Cortex-M, Cortex-A, RISC-V, and `x86_64`. Explicit allocation and I/O capabilities let freestanding modules run without a hosted standard library. The contracts cover static SRAM fibers, stack bounds, LIFO interrupt guards, `@svd_pac` device registers, and DMA and page-table ownership. Hardware and runtime assumptions remain outside the type system.
+*Vesper Silicon* (`@vesper/silicon`, self-hosted in `packages/vesper-silicon`) targets bare-metal kernels, firmware, and device drivers on ARM Cortex-M, Cortex-A, RISC-V, and `x86_64`. Explicit allocation and I/O capabilities let freestanding modules run without a hosted standard library. The contracts cover static SRAM fibers, stack bounds, LIFO interrupt guards, `@svd_pac` device registers, and DMA and page-table ownership. Hardware and runtime assumptions remain outside the type system.
 
 === 27.1 Bare-Metal, MMIO, Interrupt, and DMA Safety Guarantees
 <ch-24-1>
@@ -7924,7 +7924,7 @@ theorem step_conserves_total (op : Op) (s : State) :
 
 === 27.5 Static Stack-Depth Analyzer and MMIO Verifier (`@vesper/silicon`)
 <ch-24-5>
-`@vesper/silicon` (`crates/vesper-silicon/vesper`) implements the SVD/Devicetree register model, `@svd_pac` mixed-access (`W1C`/`RC`/`RW`) hazard checks, and the Stage 5 call-graph worst-case stack-depth (WCSD) verifier. Over emitted `MachineFrameInfo` records (`frame_bytes`, direct `callees`, `has_indirect_call`, `suspends_fiber`), memoized depth-first traversal rejects recursion cycles (`UnboundedRecursionInFreestanding`), unannotated indirect calls (`IndirectCallWithoutStackBound`), fiber suspension reachable from `@isr` roots (`SuspensionForbiddenInIsr`), and entry points whose cumulative frame depth plus architecture exception-frame reserve exceeds `@stack_limit`.
+`@vesper/silicon` (`packages/vesper-silicon`) implements the SVD/Devicetree register model, `@svd_pac` mixed-access (`W1C`/`RC`/`RW`) hazard checks, and the Stage 5 call-graph worst-case stack-depth (WCSD) verifier. Over emitted `MachineFrameInfo` records (`frame_bytes`, direct `callees`, `has_indirect_call`, `suspends_fiber`), memoized depth-first traversal rejects recursion cycles (`UnboundedRecursionInFreestanding`), unannotated indirect calls (`IndirectCallWithoutStackBound`), fiber suspension reachable from `@isr` roots (`SuspensionForbiddenInIsr`), and entry points whose cumulative frame depth plus architecture exception-frame reserve exceeds `@stack_limit`.
 
 
 == 28. Vesper eBPF: Kernel and XDP Programs with Pre-Flight Checks
@@ -9209,7 +9209,7 @@ theorem bbrv3_edt_launch_monotonic (prev now delay : Nat)
 
 === 35.5 RFC 9000 Packet-Number Decoder, BBRv3 Pacer, and UMEM Ring Verifier (`@vesper/warp`)
 <ch-32-5>
-Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-umem`, and the TCP sources in `tools/warp-oracles/vesper-warp-tcp/vesper`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
+Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-tcp`, and `vesper-warp-umem`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
 
 
 == 36. Vesper Prism: HTTP/2/3 and WebSocket Service Contracts

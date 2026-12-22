@@ -585,6 +585,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/cli builds the platform bindings",
     ),
     (
+        "vesper-fiber-abi",
+        "native fiber stack switching in packages/vesper-fiber-abi",
+    ),
+    (
         "vesper-grammar-check",
         "the grammar parity check in .aspect/frontend-parity.axl",
     ),
@@ -660,14 +664,8 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-simpulse-journal",
         "tests/executable/simpulse-journal in aspect acceptance test-goldens",
     ),
-    (
-        "vesper-tempest-coordinator",
-        "the coordinator package in crates/vesper-tempest",
-    ),
-    (
-        "vesper-tempest-replica",
-        "the replica worker package in crates/vesper-tempest",
-    ),
+    ("vesper-tempest-coordinator", "tests/cli/tempest"),
+    ("vesper-tempest-replica", "tests/cli/tempest"),
     (
         "vesper-unicode-tables",
         "standalone Unicode table generator in packages/vesper-unicode-tables",
@@ -1232,6 +1230,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/highlight, Vesper Chroma's Tier 0 classifier, the wire record, palettes and contrast audit and brand assets, built under Stage 2 as a dependency of @vesper/chroma-kit, @vesper/chroma-wasm, @vesper/lsp-features, @vesper/shot-core and @vesper/tour; replayed by tests/executable/highlight (`aspect acceptance test-goldens`)",
     ),
     (
+        "vesper-silicon",
+        "@vesper/silicon in packages/vesper-silicon, replayed by tests/goldens/silicon and the silicon-* executables",
+    ),
+    (
+        "vesper-silicon-host",
+        "@vesper/silicon-host, the devicetree, platform, register, DMA, cache, page-frame, interrupt-guard and RISC-V interrupt-controller models, the typed accessor generator and the register hazard checker over @vesper/silicon in Vesper, replayed by the native executables tests/executable/silicon-devicetree, silicon-models, silicon-intc, silicon-pac and silicon-aia and checked by tests/cli/silicon-linear (no Stage 2 object: nothing links it yet)",
+    ),
+    (
         "vesper-span",
         "@vesper/span, the line table, UTF-16 coordinate conversions, edit checks and application, and diagnostic checks in Vesper, built under Stage 2 as a dependency of @vesper/lsp-documents, @vesper/lsp-features, @vesper/lsp-format and @vesper/lsp-proof-run; its Rust tests are replayed from tests/goldens/span (the Rust crate retired)",
     ),
@@ -1254,6 +1260,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-kinetic",
         "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
+    ),
+    (
+        "vesper-mapfile",
+        "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-tensor",
+        "@vesper/tensor, the CPU decoder, weight formats, llama2.c, GGUF and safetensors loaders, tokenizer, sampler and fixed-shape host graph of Vesper Tensor, tested by tests/executable/tensor-host, tensor-kernels, tensor-model and tensor-formats (no Stage 2 object: nothing links it yet)",
     ),
     (
         "vesper-ebpf",
