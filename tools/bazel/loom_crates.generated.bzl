@@ -45,6 +45,16 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "fork_package",
+            directory = "vesper/fork",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:entropy_package",
+                "//crates/vesper-aether:rng_package_x86_64",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
             name = "host_package",
             directory = "vesper/host",
             deps = [
@@ -130,6 +140,14 @@ LOOM_CRATES = {
                 "//crates/vesper-beacon-arrow:port_package",
                 "//crates/vesper-beacon-arrow:values_package",
                 "//packages/vesper-aegis:package",
+            ],
+        ),
+        struct(
+            name = "spans_package",
+            directory = "vesper/spans",
+            deps = [
+                "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-beacon:port_package",
             ],
         ),
         struct(
@@ -227,12 +245,6 @@ LOOM_CRATES = {
                 "//crates/vesper-chrono/vesper:watch_package",
             ],
             vsys = ["watch-linux.vsys"],
-        ),
-    ],
-    "crates/vesper-ebpf": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
     "crates/vesper-ffi": [
@@ -470,6 +482,33 @@ LOOM_CRATES = {
                 "wayland.vsys",
                 "wsi.vsys",
                 "xlib.vsys",
+            ],
+        ),
+        struct(
+            name = "presentation_package",
+            directory = "vesper/presentation",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-pulse/vesper:package",
+            ],
+            vsys = [
+                "ignis_host.vsys",
+                "ignis_wsi.vsys",
+            ],
+        ),
+        struct(
+            name = "presentation-probe_package",
+            directory = "vesper/presentation-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:presentation_package",
+                "//packages/vesper-std/fs:package",
+            ],
+            vsys = [
+                "probe_c.vsys",
+                "probe_vk.vsys",
             ],
         ),
         struct(
