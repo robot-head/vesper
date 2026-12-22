@@ -51,6 +51,8 @@ LOOM_CRATES = {
             directory = "vesper/devices",
             deps = [
                 "//crates/vesper-aether:block_package",
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:memory_package",
                 "//crates/vesper-aether:net_package",
                 "//crates/vesper-aether:queue_package",
                 "//crates/vesper-aether:transport_package",
@@ -109,6 +111,14 @@ LOOM_CRATES = {
             directory = "vesper/kvm-abi",
             deps = ["//crates/vesper-aether:host_package"],
             vsys = ["atomic-linux.vsys"],
+        ),
+        struct(
+            name = "memory_package",
+            directory = "vesper/memory",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:virtio_package",
+            ],
         ),
         struct(
             name = "mmio_package",
