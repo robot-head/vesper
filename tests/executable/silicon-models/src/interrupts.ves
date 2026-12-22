@@ -10,9 +10,11 @@ use @vesper/silicon-host::irq::{
     IsrHeldLock,
     IsrLocked,
     IsrSpinLock,
+    IsrUnlocked,
     LockError,
     Locked,
     Restored,
+    Unlocked,
 };
 use @vesper/silicon-host::ledger::{Ledger, OwnerKind};
 use @vesper/silicon-host::platform::Arch;
@@ -38,6 +40,21 @@ fn lock_error(inout acc: ChunkSeq[u8], in e: LockError) {
     }
 }
 
+// Releases a lock with its own token, which the lock must take.
+fn release(inout lock: IsrSpinLock, sink held: HeldLock) -> IrqGuard {
+    match lock.unlock(sink held) {
+        Unlocked::LockReleased(guard) => guard,
+        Unlocked::LockOther(kept) => release(inout lock, sink kept),
+    }
+}
+
+fn release_from_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) {
+    match lock.unlock_from_isr(sink held) {
+        IsrUnlocked::IsrLockReleased => {},
+        IsrUnlocked::IsrLockOther(kept) => release_from_isr(inout lock, sink kept),
+    }
+}
+
 impl IsrHandlers for Service {
     fn service(inout self, in ctx: IsrCtx) {
         let irq = ctx.irq();
@@ -56,7 +73,7 @@ impl IsrHandlers for Service {
                 word(inout self.log, "took");
                 num(inout self.log, value +% irq +% 1);
                 flag(inout self.log, stored);
-                self.lock.unlock_from_isr(sink held);
+                release_from_isr(inout self.lock, sink held);
             },
             IsrLocked::IsrLockDenied(error) => {
                 word(inout self.log, "denied");
@@ -207,7 +224,7 @@ fn section(
                 Locked::LockTaken(again) => {
                     word(inout acc, "locked-twice");
                     end(inout acc);
-                    let back = m.service.lock.unlock(sink again);
+                    let back = release(inout m.service.lock, sink again);
                     restore_alone(inout acc, inout m, which, sink back);
                 },
             }
@@ -218,7 +235,7 @@ fn section(
             };
             cpu_line(inout acc, in m.first);
             cpu_line(inout acc, in m.second);
-            let back = m.service.lock.unlock(sink held);
+            let back = release(inout m.service.lock, sink held);
             restore_alone(inout acc, inout m, which, sink back);
             after
         },
@@ -367,5 +384,53 @@ pub fn irq_run(inout acc: ChunkSeq[u8]) {
     while seed <= SEEDS {
         seed_run(inout acc, seed);
         seed = seed +% 1;
+    }
+}
+
+struct Silent {
+    calls: u64,
+}
+
+impl IsrHandlers for Silent {
+    fn service(inout self, in ctx: IsrCtx) {
+        self.calls = self.calls +% 1;
+    }
+}
+
+// Restores `guard`, which is the newest of its core, and answers `result`.
+fn restored(inout cpu: Cpu, inout ledger: Ledger, sink guard: IrqGuard, result: bool) -> bool {
+    let mut silent = Silent { calls: 0 };
+    match cpu.restore_local(inout silent, inout ledger, sink guard) {
+        Restored::IrqRestored => result,
+        Restored::IrqRefused { guard: again, error: _ } =>
+            restored(inout cpu, inout ledger, sink again, result),
+    }
+}
+
+// Whether a lock hands back the token of another lock, leaving that one held
+// and releasable.
+pub fn other_lock_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut cpu = Cpu::new(Arch::ArchAarch64, inout ledger);
+    let mut first = IsrSpinLock::new(in cpu, 0, inout ledger);
+    let mut second = IsrSpinLock::new(in cpu, 0, inout ledger);
+    let guard = cpu.disable_local_save(inout ledger);
+    match first.lock(sink guard) {
+        Locked::LockTaken(held) => match second.unlock(sink held) {
+            Unlocked::LockReleased(back) => restored(inout cpu, inout ledger, sink back, false),
+            Unlocked::LockOther(kept) => {
+                let back = release(inout first, sink kept);
+                match first.lock(sink back) {
+                    Locked::LockTaken(again) => {
+                        let done = release(inout first, sink again);
+                        restored(inout cpu, inout ledger, sink done, true)
+                    },
+                    Locked::LockDenied { guard: denied, error: _ } =>
+                        restored(inout cpu, inout ledger, sink denied, false),
+                }
+            },
+        },
+        Locked::LockDenied { guard: denied, error: _ } =>
+            restored(inout cpu, inout ledger, sink denied, false),
     }
 }

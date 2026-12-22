@@ -29,6 +29,29 @@ const HEADER_WORDS: u64 = 4;
 const PERIPH_WORDS: u64 = 4;
 const REG_WORDS: u64 = 9;
 const FIELD_WORDS: u64 = 5;
+// Where a value sits in a run or in the table of a failure. A string is its
+// offset and then its length.
+const STATUS_WORD: u64 = 0;
+const TEXT_LEN_WORD: u64 = 1;
+const HEADER_NAME_WORD: u64 = 1;
+const HEADER_PERIPHERALS_WORD: u64 = 3;
+const PERIPH_BASE_WORD: u64 = 2;
+const PERIPH_REGISTERS_WORD: u64 = 3;
+const REG_NAME_WORD: u64 = 2;
+const REG_OFFSET_WORD: u64 = 4;
+const REG_ADDRESS_WORD: u64 = 5;
+const REG_SIZE_WORD: u64 = 6;
+const REG_RESET_WORD: u64 = 7;
+const REG_FIELDS_WORD: u64 = 8;
+const FIELD_OFFSET_WORD: u64 = 2;
+const FIELD_WIDTH_WORD: u64 = 3;
+const FIELD_ACCESS_WORD: u64 = 4;
+const ERROR_SUBJECT_WORD: u64 = 1;
+const ERROR_FIELD_WORD: u64 = 3;
+const ERROR_BITS_WORD: u64 = 3;
+const ERROR_OVERLAP_FIELD_WORD: u64 = 5;
+const ERROR_CODE_WORD: u64 = 5;
+const ERROR_ACCESS_WORD: u64 = 6;
 
 // The access kind of one bitfield, in the order of the library's codes.
 pub copy enum FieldAccess {
@@ -306,7 +329,7 @@ impl DeviceModel {
     // Parses CMSIS-SVD XML and builds the register model.
     pub fn from_svd(in xml: Slice[u8]) -> DeviceModel eff [Fail[SvdError]] {
         let parsed = svd_parse_model(in xml);
-        let status = word(in parsed.words.as_slice(), 0);
+        let status = word(in parsed.words.as_slice(), STATUS_WORD);
         if status != STATUS_OK {
             Fail::raise(failure(in xml, in parsed.words, in parsed.bytes, status));
         }
@@ -387,55 +410,53 @@ impl DeviceModel {
     }
 }
 
+// The string whose offset and length start at word `at`.
+fn string_at(
+    in xml: Slice[u8],
+    in words: ChunkSeq[u64],
+    in synth: ChunkSeq[u8],
+    at: u64,
+) -> String {
+    text_at(
+        in xml,
+        in synth,
+        word(in words.as_slice(), at),
+        word(in words.as_slice(), at +% TEXT_LEN_WORD),
+    )
+}
+
 fn failure(
     in xml: Slice[u8],
     in words: ChunkSeq[u64],
     in synth: ChunkSeq[u8],
     status: u64,
 ) -> SvdError {
-    let first = text_at(
-        in xml,
-        in synth,
-        word(in words.as_slice(), 1),
-        word(in words.as_slice(), 2),
-    );
+    let first = string_at(in xml, in words, in synth, ERROR_SUBJECT_WORD);
     if status == STATUS_PARSE {
         SvdError::SvdParse(first)
     } else if status == STATUS_UNSUPPORTED_ACCESS {
         SvdError::SvdUnsupportedAccess {
             register: first,
-            field: text_at(
-                in xml,
-                in synth,
-                word(in words.as_slice(), 3),
-                word(in words.as_slice(), 4),
-            ),
-            code: word(in words.as_slice(), 5),
-            access: word(in words.as_slice(), 6),
+            field: string_at(in xml, in words, in synth, ERROR_FIELD_WORD),
+            code: word(in words.as_slice(), ERROR_CODE_WORD),
+            access: word(in words.as_slice(), ERROR_ACCESS_WORD),
         }
     } else if status == STATUS_MISSING_SIZE {
         SvdError::SvdMissingSize(first)
     } else if status == STATUS_UNSUPPORTED_SIZE {
-        SvdError::SvdUnsupportedSize { register: first, bits: word(in words.as_slice(), 3) }
+        SvdError::SvdUnsupportedSize {
+            register: first,
+            bits: word(in words.as_slice(), ERROR_BITS_WORD),
+        }
     } else if status == STATUS_FIELD_OUT_OF_RANGE {
         SvdError::SvdFieldOutOfRange {
             register: first,
-            field: text_at(
-                in xml,
-                in synth,
-                word(in words.as_slice(), 3),
-                word(in words.as_slice(), 4),
-            ),
+            field: string_at(in xml, in words, in synth, ERROR_FIELD_WORD),
         }
     } else if status == STATUS_FIELD_OVERLAP {
         SvdError::SvdFieldOverlap {
             register: first,
-            field: text_at(
-                in xml,
-                in synth,
-                word(in words.as_slice(), 5),
-                word(in words.as_slice(), 6),
-            ),
+            field: string_at(in xml, in words, in synth, ERROR_OVERLAP_FIELD_WORD),
         }
     } else if status == STATUS_DUPLICATE_REGISTER {
         SvdError::SvdDuplicateRegister(first)
@@ -447,62 +468,37 @@ fn failure(
 }
 
 fn read_model(in xml: Slice[u8], in words: ChunkSeq[u64], in synth: ChunkSeq[u8]) -> DeviceModel {
-    let name = text_at(
-        in xml,
-        in synth,
-        word(in words.as_slice(), 1),
-        word(in words.as_slice(), 2),
-    );
-    let count = word(in words.as_slice(), 3);
+    let name = string_at(in xml, in words, in synth, HEADER_NAME_WORD);
+    let count = word(in words.as_slice(), HEADER_PERIPHERALS_WORD);
     let mut at = HEADER_WORDS;
     let mut peripherals: ChunkSeq[PeripheralModel] = ChunkSeq::new();
     let mut p: u64 = 0;
     while p < count {
-        let pname = text_at(
-            in xml,
-            in synth,
-            word(in words.as_slice(), at),
-            word(in words.as_slice(), at +% 1),
-        );
-        let base_address = word(in words.as_slice(), at +% 2);
-        let registers_count = word(in words.as_slice(), at +% 3);
+        let pname = string_at(in xml, in words, in synth, at);
+        let base_address = word(in words.as_slice(), at +% PERIPH_BASE_WORD);
+        let registers_count = word(in words.as_slice(), at +% PERIPH_REGISTERS_WORD);
         at = at +% PERIPH_WORDS;
         let mut registers: ChunkSeq[RegisterModel] = ChunkSeq::new();
         let mut r: u64 = 0;
         while r < registers_count {
-            let path = text_at(
-                in xml,
-                in synth,
-                word(in words.as_slice(), at),
-                word(in words.as_slice(), at +% 1),
-            );
-            let rname = text_at(
-                in xml,
-                in synth,
-                word(in words.as_slice(), at +% 2),
-                word(in words.as_slice(), at +% 3),
-            );
-            let offset = word(in words.as_slice(), at +% 4);
-            let address = word(in words.as_slice(), at +% 5);
-            let size_bits = word(in words.as_slice(), at +% 6);
-            let reset_value = word(in words.as_slice(), at +% 7);
-            let fields_count = word(in words.as_slice(), at +% 8);
+            let path = string_at(in xml, in words, in synth, at);
+            let rname = string_at(in xml, in words, in synth, at +% REG_NAME_WORD);
+            let offset = word(in words.as_slice(), at +% REG_OFFSET_WORD);
+            let address = word(in words.as_slice(), at +% REG_ADDRESS_WORD);
+            let size_bits = word(in words.as_slice(), at +% REG_SIZE_WORD);
+            let reset_value = word(in words.as_slice(), at +% REG_RESET_WORD);
+            let fields_count = word(in words.as_slice(), at +% REG_FIELDS_WORD);
             at = at +% REG_WORDS;
             let mut fields: ChunkSeq[FieldModel] = ChunkSeq::new();
             let mut f: u64 = 0;
             while f < fields_count {
-                let fname = text_at(
-                    in xml,
-                    in synth,
-                    word(in words.as_slice(), at),
-                    word(in words.as_slice(), at +% 1),
-                );
+                let fname = string_at(in xml, in words, in synth, at);
                 fields.push(
                     FieldModel {
                         name: fname,
-                        offset: word(in words.as_slice(), at +% 2),
-                        width: word(in words.as_slice(), at +% 3),
-                        access: access_of(word(in words.as_slice(), at +% 4)),
+                        offset: word(in words.as_slice(), at +% FIELD_OFFSET_WORD),
+                        width: word(in words.as_slice(), at +% FIELD_WIDTH_WORD),
+                        access: access_of(word(in words.as_slice(), at +% FIELD_ACCESS_WORD)),
                     },
                 );
                 at = at +% FIELD_WORDS;

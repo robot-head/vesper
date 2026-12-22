@@ -11,9 +11,11 @@ use @vesper/silicon-host::irq::{
     IsrHeldLock,
     IsrLocked,
     IsrSpinLock,
+    IsrUnlocked,
     LockError,
     Locked,
     Restored,
+    Unlocked,
 };
 use @vesper/silicon-host::ledger::Ledger;
 use @vesper/silicon-host::platform::{Platform, from_dtb};
@@ -111,6 +113,21 @@ fn read_line(inout intc: IntcHandle, addr: u64) -> Result[u64, IntcError] {
     }
 }
 
+// Releases a lock with its own token, which the lock must take.
+fn unlocked(inout lock: IsrSpinLock, sink held: HeldLock) -> IrqGuard {
+    match lock.unlock(sink held) {
+        Unlocked::LockReleased(guard) => guard,
+        Unlocked::LockOther(kept) => unlocked(inout lock, sink kept),
+    }
+}
+
+fn unlock_in_isr(inout lock: IsrSpinLock, sink held: IsrHeldLock) {
+    match lock.unlock_from_isr(sink held) {
+        IsrUnlocked::IsrLockReleased => {},
+        IsrUnlocked::IsrLockOther(kept) => unlock_in_isr(inout lock, sink kept),
+    }
+}
+
 impl IntcHandlers for Service {
     fn service(inout self, inout intc: IntcHandle, in event: IrqEvent) {
         word(inout self.lines, "H");
@@ -133,7 +150,7 @@ impl IntcHandlers for Service {
                     num(inout self.lines, value +% 1);
                     flag(inout self.lines, stored);
                     end(inout self.lines);
-                    self.lock.unlock_from_isr(sink held);
+                    unlock_in_isr(inout self.lock, sink held);
                 },
                 IsrLocked::IsrLockDenied(error) => {
                     word(inout self.lines, "denied");
@@ -842,7 +859,7 @@ fn under_lock(
             let stored = service.lock.store(in taken, value +% 100);
             num(inout acc, value +% 100);
             flag(inout acc, stored);
-            let back = service.lock.unlock(sink taken);
+            let back = unlocked(inout service.lock, sink taken);
             finish(inout intc, inout service, inout ledger, inout acc, sink held, hart, sink back)
         },
         Locked::LockDenied { guard, error } => {
@@ -1518,20 +1535,40 @@ fn run_on(
     let first = at(in pool.hart_ids.as_slice(), 0);
     let lock = live.spin_lock(first, 0, inout ledger);
     let service = Service { lines: ChunkSeq::new(), hart_ids, soft, compare, supervisor, lock };
-    let mut world = World { intc: live, service, ledger, held: Bag::BagEmpty };
+    let world = World { intc: live, service, ledger, held: Bag::BagEmpty };
     let mut rng = Rng::new(seed);
     let mut seen = Seen { delivered: 0, external: 0, guests: 0, pci: 0 };
-    for step in 0..steps {
-        world = step_once(sink world, inout acc, inout rng, in pool, step);
-        world = report(sink world, inout acc, inout seen, step % STATE_EVERY == STATE_EVERY -% 1);
-    }
-    let World { intc, service, ledger: kept, held } = world;
+    let done = stepped(sink world, inout acc, inout rng, inout seen, in pool, 0, steps);
+    let World { intc, service, ledger: kept, held } = done;
     let mut last = intc;
     let mut run = service;
     let mut books_kept = kept;
     release(inout last, inout run, inout books_kept, inout acc, sink held);
     drain(inout acc, in last, inout run, inout seen);
     state (inout acc, in last);
+}
+
+// Takes the steps of `from..to` in order, halving the range so that the
+// recursion stays shallow.
+fn stepped(
+    sink w: World,
+    inout acc: ChunkSeq[u8],
+    inout rng: Rng,
+    inout seen: Seen,
+    in pool: Pool,
+    from: u64,
+    to: u64,
+) -> World {
+    if from >= to {
+        return w;
+    }
+    if to -% from == 1 {
+        let next = step_once(sink w, inout acc, inout rng, in pool, from);
+        return report(sink next, inout acc, inout seen, from % STATE_EVERY == STATE_EVERY -% 1);
+    }
+    let middle = from +% (to -% from) / 2;
+    let half = stepped(sink w, inout acc, inout rng, inout seen, in pool, from, middle);
+    stepped(sink half, inout acc, inout rng, inout seen, in pool, middle, to)
 }
 
 // Writes what happened since the last report and, if asked, the state.
