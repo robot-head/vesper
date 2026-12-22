@@ -3,6 +3,11 @@
 LOOM_CRATES = {
     "crates/vesper-bench": [
         struct(
+            name = "runner_package",
+            directory = "port/runner",
+            deps = ["//crates/vesper-bench:port_package"],
+        ),
+        struct(
             name = "port_package",
             directory = "vesper",
         ),
