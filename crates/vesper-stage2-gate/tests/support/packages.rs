@@ -550,11 +550,44 @@ const WARP_HAND_RUN: &str = "the hand-run suites in tools/warp-oracles";
 const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
 const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
 const CHRONO_TRACKED_HOST: &str = "the tracked arena host checks in .aspect/host-packages.axl";
+const AETHER_TESTS: &str = "tests/executable/aether-* and tests/goldens/aether-*";
+const AETHER_GUESTS: &str = "the KVM guest runner in .aspect/host-packages.axl";
+const AETHER_PLATFORMS: &str = "tests/executable/aether-whpx in the Platforms workflow";
+const AETHER_AARCH64: &str = "AArch64 RNDR builds of aether-entropy, which no CI host runs";
 
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    ("vesper-aether-artifact", AETHER_TESTS),
+    ("vesper-aether-artifact-host", AETHER_TESTS),
+    ("vesper-aether-block", AETHER_TESTS),
+    ("vesper-aether-boot", AETHER_TESTS),
+    ("vesper-aether-cas", AETHER_TESTS),
+    ("vesper-aether-core", AETHER_TESTS),
+    ("vesper-aether-devices", AETHER_TESTS),
+    ("vesper-aether-entropy", AETHER_TESTS),
+    ("vesper-aether-entropy-aarch64-linux", AETHER_AARCH64),
+    ("vesper-aether-entropy-aarch64-macos", AETHER_AARCH64),
+    ("vesper-aether-entropy-mix", AETHER_TESTS),
+    ("vesper-aether-fork", AETHER_TESTS),
+    ("vesper-aether-hotset", AETHER_TESTS),
+    ("vesper-aether-kvm", AETHER_GUESTS),
+    ("vesper-aether-kvm-check", AETHER_GUESTS),
+    ("vesper-aether-lazy", AETHER_TESTS),
+    ("vesper-aether-mapped", AETHER_TESTS),
+    ("vesper-aether-memory", AETHER_TESTS),
+    ("vesper-aether-mmio", AETHER_TESTS),
+    ("vesper-aether-net", AETHER_TESTS),
+    ("vesper-aether-queue", AETHER_TESTS),
+    ("vesper-aether-rng", AETHER_TESTS),
+    ("vesper-aether-seccomp", AETHER_TESTS),
+    ("vesper-aether-snapshot", AETHER_TESTS),
+    ("vesper-aether-transport", AETHER_TESTS),
+    ("vesper-aether-virtio", AETHER_TESTS),
+    ("vesper-aether-virtqueue", AETHER_TESTS),
+    ("vesper-aether-vsock", AETHER_TESTS),
+    ("vesper-aether-whpx", AETHER_PLATFORMS),
     (
         "vesper-asm",
         "standalone package tests in packages/vesper-asm",
