@@ -229,6 +229,31 @@ fn step(
     answer(in r)
 }
 
+// A macro step writing `TWO_CHUNKS` bytes to a file in its own directory.
+fn two_chunk_write(
+    in root: Slice[u8],
+    in limits: Limits
+) -> ChunkSeq[u8] eff [
+    Ffi[Wasmtime],
+    Ffi[WasmtimeMemory],
+    Ffi[WasiSystem],
+    Ffi[StdFs],
+    Ffi[StdCpu]
+] {
+    let mut body = ChunkSeq::new[u8]();
+    for i in 0..TWO_CHUNKS {
+        body.push(FILLER);
+    }
+    let mut r = head(OP_RUN, STEP, in root, "/out-4", "/in", in limits);
+    r.push(1);
+    push_text(inout r, "write");
+    push_u32(inout r, 2);
+    push_text(inout r, "/out/chunks");
+    push_blob(inout r, in body.as_slice());
+    push_u32(inout r, 0);
+    answer(in r)
+}
+
 // A quotation of one input slot holding the literal `41`. `slots` limits the
 // number of slots, and every other limit is one the quotation transport takes.
 fn quotation(
@@ -297,6 +322,12 @@ fn holds(in answer: ChunkSeq[u8], part: Str) -> bool {
 
 // Where a report's fuel count starts.
 const FUEL_AT: u64 = 9;
+// What the Rust host, on wasmtime-wasi, charged for writing these many bytes.
+// They take two chunks, and more fuel here means `blocking-flush` returned
+// before its write was done.
+const TWO_CHUNKS: u64 = 65537;
+const TWO_CHUNK_FUEL: u64 = 9581;
+const FILLER: u8 = 97;
 
 fn fuel_of(in answer: ChunkSeq[u8]) -> u64 {
     let mut fuel = 0;
@@ -391,6 +422,7 @@ fn metering(
 ) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem], Ffi[StdFs], Ffi[StdCpu]] {
     let mut scarce = roomy();
     scarce.fuel = 10000000;
+    let limits = roomy();
     let spun = step(STEP, in root, "/out-0", "spin", "", "", in scarce);
     if !refused(in spun, ERR_FUEL, "FuelExhausted { limit: 10000000 }") {
         return 20;
@@ -410,6 +442,12 @@ fn metering(
     let starved = step(STEP, in root, "/out-0", "echo", "", "", in exact);
     if !refused(in starved, ERR_FUEL, "FuelExhausted") {
         return 28;
+    }
+    let chunked = two_chunk_write(in root, in limits);
+    if byte(in chunked.as_slice(), STATUS_AT) != STATUS_REPORT
+        || fuel_of(in chunked) != TWO_CHUNK_FUEL
+    {
+        return 29;
     }
     let mut small = roomy();
     small.memory = 16777216;
@@ -433,7 +471,6 @@ fn metering(
     if !refused(in unlinked, ERR_LINK, "resource limit exceeded: memory count too high at 1") {
         return 23;
     }
-    let limits = roomy();
     let panicked = step(STEP, in root, "/out-0", "panic", "", "", in limits);
     if !refused(in panicked, ERR_TRAP, ": wasm trap: wasm `unreachable` instruction executed") {
         return 24;
