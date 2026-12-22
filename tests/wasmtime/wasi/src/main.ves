@@ -1,6 +1,12 @@
 // Runs the Loom sandbox's probe component under @vesper/wasi-host and compares
 // what it observes with what `wasmtime-wasi` shows it under the same settings.
 // The exit status is 0, or the number of the first check that failed.
+//
+// The one argument is a scratch directory the caller has filled, as
+// `.aspect/wasmtime-bindings.axl` does: `in`, which the guest sees as
+// `/in/proto` and may only read, `out`, which it sees as `/out`, and `outside`,
+// which it must not reach.
+use @vesper-std/env::{arg_bytes};
 use @vesper-std/fs::{IoError, read_path, write_stdout};
 use @vesper/wasi-host::{
     WasiConfig,
@@ -9,6 +15,7 @@ use @vesper/wasi-host::{
     define_wasi,
     delete_wasi,
     new_wasi,
+    preopen,
 };
 use @vesper/wasmtime::{
     EngineSettings,
@@ -82,8 +89,26 @@ fn say(in data: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
-// The invocation record of the step `entry` with no arguments and no tokens.
-fn set_invocation(value: u64, in entry: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+// One step to run: its entry point and up to two arguments, empty ones left
+// out.
+copy struct Step {
+    entry: Str,
+    first: Str,
+    second: Str,
+}
+
+fn argument_count(in step: Step) -> u64 {
+    if step.first.as_bytes().is_empty() {
+        0
+    } else if step.second.as_bytes().is_empty() {
+        1
+    } else {
+        2
+    }
+}
+
+// The invocation record of `step`, with no tokens.
+fn set_invocation(value: u64, in step: Step) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     new_record(value, 5);
     set_field_name(value, 0, in "protocol-version".as_bytes());
     set_field_name(value, 1, in "step".as_bytes());
@@ -92,8 +117,16 @@ fn set_invocation(value: u64, in entry: Slice[u8]) eff [Ffi[Wasmtime], Ffi[Wasmt
     set_field_name(value, 4, in "tokens".as_bytes());
     set_scalar(field_value(value, 0), in ValueKind::U32, 1);
     set_bytes(field_value(value, 1), in ValueKind::Enum, in "proc-macro".as_bytes());
-    set_bytes(field_value(value, 2), in ValueKind::Text, in entry);
-    new_list(field_value(value, 3), 0);
+    set_bytes(field_value(value, 2), in ValueKind::Text, in step.entry.as_bytes());
+    let count = argument_count(in step);
+    let arguments = field_value(value, 3);
+    new_list(arguments, count);
+    if count > 0 {
+        set_bytes(element_of(arguments, 0), in ValueKind::Text, in step.first.as_bytes());
+    }
+    if count > 1 {
+        set_bytes(element_of(arguments, 1), in ValueKind::Text, in step.second.as_bytes());
+    }
     new_list(field_value(value, 4), 0);
 }
 
@@ -113,7 +146,7 @@ fn run_in(
     store: u64,
     linker: u64,
     wasi: u64,
-    in entry: Slice[u8],
+    in step: Step,
 ) -> Seen eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
     let context = Wasmtime::wasmtime_store_context(store);
     if set_fuel(context, FUEL) != 0 || !define_wasi(linker, component, wasi) {
@@ -139,7 +172,7 @@ fn run_in(
     };
     let args = new_values(1);
     let results = new_values(1);
-    set_invocation(args, in entry);
+    set_invocation(args, in step);
     let error = call(context, in function, args, 1, results, 1);
     let mut ended = ENDED_TRAP;
     let mut text: ChunkSeq[u8] = ChunkSeq::new();
@@ -166,12 +199,26 @@ fn run_in(
     }
 }
 
-// Runs the step `entry` in a store and a linker of its own.
-fn run_step(
+// A path beneath the scratch directory.
+fn below(in root: Slice[u8], name: Str) -> ChunkSeq[u8] {
+    let mut path: ChunkSeq[u8] = ChunkSeq::new();
+    path.extend(in root);
+    path.extend(in name.as_bytes());
+    path
+}
+
+// What every run shares.
+copy struct Host {
     engine: u64,
     component: u64,
-    in entry: Str
-) -> Seen eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+}
+
+// Runs `step` in a store and a linker of its own.
+fn run_step(
+    in host: Host,
+    in root: Slice[u8],
+    in step: Step
+) -> Seen eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
     let limits = StoreLimits {
         memory_bytes: MEMORY_BYTES,
         table_elements: TABLE_ELEMENTS,
@@ -185,10 +232,17 @@ fn run_step(
         random_seed: 7,
         max_stdio_bytes: STDIO_BYTES,
     };
-    let store = new_store(engine, in limits);
-    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let store = new_store(host.engine, in limits);
+    let linker = Wasmtime::wasmtime_component_linker_new(host.engine);
     let wasi = new_wasi(in config);
-    let seen = run_in(engine, component, store, linker, wasi, in entry.as_bytes());
+    let input = below(in root, "/in");
+    let output = below(in root, "/out");
+    if !preopen(wasi, in input, in "/in/proto".as_bytes(), false)
+        || !preopen(wasi, in output, in "/out".as_bytes(), true)
+    {
+        return broken();
+    }
+    let seen = run_in(host.engine, host.component, store, linker, wasi, in step);
     Wasmtime::wasmtime_component_linker_delete(linker);
     Wasmtime::wasmtime_store_delete(store);
     delete_wasi(wasi);
@@ -223,59 +277,84 @@ fn is(in text: Slice[u8], in expected: Slice[u8]) -> bool {
     text.len() == expected.len() && holds(in text, in expected)
 }
 
-// Whether the run of `entry` ended as `ended` with exactly the text `expected`.
+// What the file `name` beneath the scratch directory holds, nothing when there
+// is none.
+fn contents(in root: Slice[u8], name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = below(in root, name);
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn holds_text(in root: Slice[u8], name: Str, expected: Str) -> bool eff [Ffi[StdFs]] {
+    let found = contents(in root, name);
+    is(in found, in expected.as_bytes())
+}
+
+// Whether the run of `step` ended as `ended` with exactly the text `expected`.
 fn answers(
-    engine: u64,
-    component: u64,
-    in entry: Str,
+    in host: Host,
+    in root: Slice[u8],
+    in step: Step,
     ended: u64,
     in expected: Str,
-) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
-    let seen = run_step(engine, component, in entry);
+) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let seen = run_step(in host, in root, in step);
     let ok = seen.ended == ended && is(in seen.text, in expected.as_bytes());
     if !ok {
+        say(in step.entry.as_bytes());
+        say(in " ".as_bytes());
+        say(in step.first.as_bytes());
+        say(in ": ".as_bytes());
         say(in seen.text);
+        say(in seen.complaints);
+        say(in "\n".as_bytes());
     }
     ok
 }
 
-// The same for text the answer only has to hold.
-fn mentions(
-    engine: u64,
-    component: u64,
-    in entry: Str,
-    ended: u64,
-    in part: Str,
-) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
-    let seen = run_step(engine, component, in entry);
-    let ok = seen.ended == ended && holds(in seen.text, in part.as_bytes());
-    if !ok {
-        say(in seen.text);
-    }
-    ok
+fn step(entry: Str) -> Step {
+    Step { entry, first: "", second: "" }
 }
 
-fn checks(engine: u64, component: u64) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+fn step_on(entry: Str, first: Str) -> Step {
+    Step { entry, first, second: "" }
+}
+
+fn step_with(entry: Str, first: Str, second: Str) -> Step {
+    Step { entry, first, second }
+}
+
+// What the guest observes with nothing to do with files.
+fn environment(
+    in host: Host,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
     // Every clock and random number, byte for byte.
     let clocks = "wall:1700000000.123456789std-wall-ns:1700000000123456789wall-res:Datetime { seconds: 0, nanoseconds: 1 }mono:42mono-res:1random:97fdb6d8a9d35d9daf254d900b6b37a3random-u64:18337732962751630039insecure:5bbca18241eb2fad0367e37596c585bdseed:953aeb70673e29cbe6984080bab12a02";
-    if !answers(engine, component, "clock-random", ENDED_OK, clocks) {
+    if !answers(in host, in root, in step("clock-random"), ENDED_OK, clocks) {
         return 1;
     }
-    if !answers(engine, component, "echo", ENDED_OK, "echo as proc-macro") {
+    if !answers(in host, in root, in step("echo"), ENDED_OK, "echo as proc-macro") {
         return 2;
     }
-    if !answers(engine, component, "authority", ENDED_OK, "cwd:Nonestd-env-count:0") {
+    let seen = "cwd:Nonepreopen:/in/protopreopen:/outstd-env-count:0";
+    if !answers(in host, in root, in step("authority"), ENDED_OK, seen) {
         return 3;
     }
-    if !answers(engine, component, "sleep", ENDED_ERR, "missing argument 0") {
+    if !answers(in host, in root, in step("sleep"), ENDED_ERR, "missing argument 0") {
         return 4;
     }
-    if !mentions(engine, component, "udp-bind", ENDED_ERR, "access-denied") {
+    let bound = run_step(in host, in root, in step("udp-bind"));
+    if bound.ended != ENDED_ERR || !holds(in bound.text, in "access-denied".as_bytes()) {
         return 5;
     }
     // A full stream reports itself closed, so the guest panics on its own
     // rather than writing past the end.
-    let flood = run_step(engine, component, in "stdout-flood");
+    let flood = run_step(in host, in root, in step("stdout-flood"));
     if flood.ended != ENDED_TRAP
         || flood.printed.len() != STDIO_BYTES
         || !holds(in flood.complaints, in "failed printing to stdout".as_bytes())
@@ -283,7 +362,7 @@ fn checks(engine: u64, component: u64) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMe
         say(in flood.complaints);
         return 6;
     }
-    let panicked = run_step(engine, component, in "panic");
+    let panicked = run_step(in host, in root, in step("panic"));
     if panicked.ended != ENDED_TRAP
         || !holds(in panicked.complaints, in "fixture panic requested".as_bytes())
     {
@@ -291,6 +370,183 @@ fn checks(engine: u64, component: u64) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMe
         return 7;
     }
     0
+}
+
+// Reading inside the preopens.
+fn reading(
+    in host: Host,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let schema = "alpha: u32\nbeta: string\n";
+    let plain = step_on("read", "/in/proto/schema.txt");
+    if !answers(in host, in root, in plain, ENDED_OK, schema) {
+        return 10;
+    }
+    let deep = step_on("read", "/in/proto/sub/deep.txt");
+    if !answers(in host, in root, in deep, ENDED_OK, "deep") {
+        return 11;
+    }
+    let dots = step_on("read", "/in/proto/sub/../schema.txt");
+    if !answers(in host, in root, in dots, ENDED_OK, schema) {
+        return 12;
+    }
+    let inside = step_on("read", "/in/proto/link-inside");
+    if !answers(in host, in root, in inside, ENDED_OK, schema) {
+        return 13;
+    }
+    let linked = step_on("read", "/in/proto/link-dots");
+    if !answers(in host, in root, in linked, ENDED_OK, schema) {
+        return 14;
+    }
+    let listed = "Zedlink-absolutelink-dotslink-insidelink-outsidelink-procloopschema.txtsub";
+    if !answers(in host, in root, in step_on("list-dir", "/in/proto"), ENDED_OK, listed) {
+        return 15;
+    }
+    let below_it = step_on("list-dir", "/in/proto/sub");
+    if !answers(in host, in root, in below_it, ENDED_OK, "deep.txt") {
+        return 16;
+    }
+    0
+}
+
+// Paths that leave a preopen, and paths that lead nowhere.
+fn refusals(
+    in host: Host,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let parent = step_on("read", "/in/proto/../outside/secret");
+    let parent_says = "read /in/proto/../outside/secret: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in parent, ENDED_ERR, parent_says) {
+        return 20;
+    }
+    let outward = step_on("read", "/in/proto/link-outside");
+    let outward_says = "read /in/proto/link-outside: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in outward, ENDED_ERR, outward_says) {
+        return 21;
+    }
+    let absolute = step_on("read", "/in/proto/link-absolute");
+    let absolute_says = "read /in/proto/link-absolute: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in absolute, ENDED_ERR, absolute_says) {
+        return 22;
+    }
+    let magic = step_on("read", "/in/proto/link-proc");
+    let magic_says = "read /in/proto/link-proc: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in magic, ENDED_ERR, magic_says) {
+        return 23;
+    }
+    let round = step_on("read", "/in/proto/loop");
+    let round_says = "read /in/proto/loop: FilesystemLoop: Symbolic link loop (os error 32)";
+    if !answers(in host, in root, in round, ENDED_ERR, round_says) {
+        return 24;
+    }
+    let missing = step_on("read", "/in/proto/missing");
+    let missing_says = "read /in/proto/missing: NotFound: No such file or directory (os error 44)";
+    if !answers(in host, in root, in missing, ENDED_ERR, missing_says) {
+        return 25;
+    }
+    let host_file = step_on("read", "/proc/self/environ");
+    let host_says = "read /proc/self/environ: NotFound: No such file or directory (os error 44)";
+    if !answers(in host, in root, in host_file, ENDED_ERR, host_says) {
+        return 26;
+    }
+    let folder = step_on("read", "/in/proto/sub");
+    let folder_says = "read /in/proto/sub: IsADirectory: Is a directory (os error 31)";
+    if !answers(in host, in root, in folder, ENDED_ERR, folder_says) {
+        return 27;
+    }
+    let slashed = step_on("read", "/in/proto/schema.txt/");
+    let slashed_says = "read /in/proto/schema.txt/: NotADirectory: Not a directory (os error 54)";
+    if !answers(in host, in root, in slashed, ENDED_ERR, slashed_says) {
+        return 28;
+    }
+    let above = step_on("list-dir", "/in/proto/..");
+    let above_says = "read_dir /in/proto/..: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in above, ENDED_ERR, above_says) {
+        return 29;
+    }
+    0
+}
+
+// Writing: only beneath `/out`, and nowhere a link or `..` would lead.
+fn writing(
+    in host: Host,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let into_input = step_with("write", "/in/proto/new", "x");
+    let into_input_says = "write /in/proto/new: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in into_input, ENDED_ERR, into_input_says) {
+        return 30;
+    }
+    let over_input = step_with("write", "/in/proto/schema.txt", "x");
+    let over_input_says = "write /in/proto/schema.txt: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in over_input, ENDED_ERR, over_input_says) {
+        return 31;
+    }
+    let inside = step_with("write", "/out/a.txt", "hello");
+    if !answers(in host, in root, in inside, ENDED_OK, "") {
+        return 32;
+    }
+    if !holds_text(in root, "/out/a.txt", "hello") {
+        return 33;
+    }
+    let parent = step_with("write", "/out/../outside/w", "x");
+    let parent_says = "write /out/../outside/w: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in parent, ENDED_ERR, parent_says) {
+        return 34;
+    }
+    let through = step_with("write", "/out/link-escape", "x");
+    let through_says = "write /out/link-escape: PermissionDenied: Operation not permitted (os error 63)";
+    if !answers(in host, in root, in through, ENDED_ERR, through_says) {
+        return 35;
+    }
+    let nowhere = step_with("write", "/out/no/such", "x");
+    let nowhere_says = "write /out/no/such: NotFound: No such file or directory (os error 44)";
+    if !answers(in host, in root, in nowhere, ENDED_ERR, nowhere_says) {
+        return 36;
+    }
+    if !holds_text(in root, "/outside/w", "")
+        || !holds_text(in root, "/outside/created", "")
+        || !holds_text(in root, "/in/schema.txt", "alpha: u32\nbeta: string\n")
+    {
+        return 37;
+    }
+    let generate = step_with("codegen", "/in/proto/schema.txt", "/out/gen.rs");
+    if !answers(in host, in root, in generate, ENDED_OK, "/out/gen.rswrote 94 bytes") {
+        return 38;
+    }
+    0
+}
+
+// Times, sizes, identities and order, none of them the host's.
+fn metadata(
+    in host: Host,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let shown = "/in/proto/schema.txt len=24 mtime=1700000000.123456789 atime=1700000000.123456789/out/probe.txt len=5 mtime=1700000000.123456789 atime=1700000000.123456789/in/proto len=0 mtime=1700000000.123456789 atime=1700000000.123456789hash:schema=0:1hash:probe=0:2hash:schema-again=0:1order=Zed,link-absolute,link-dots,link-inside,link-outside,link-proc,loop,schema.txt,sub";
+    if !answers(in host, in root, in step("fs-metadata"), ENDED_OK, shown) {
+        return 40;
+    }
+    0
+}
+
+fn checks(
+    in host: Host,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[WasiSystem]] {
+    let mut failed = environment(in host, in root);
+    if failed == 0 {
+        failed = reading(in host, in root);
+    }
+    if failed == 0 {
+        failed = refusals(in host, in root);
+    }
+    if failed == 0 {
+        failed = writing(in host, in root);
+    }
+    if failed == 0 {
+        failed = metadata(in host, in root);
+    }
+    failed
 }
 
 fn component() -> ChunkSeq[u8] eff [Ffi[StdFs]] {
@@ -302,7 +558,14 @@ fn component() -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     }
 }
 
-pub fn main() -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+pub fn main()
+    -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs], Ffi[StdEnv], Ffi[WasiSystem]] {
+    let root = match arg_bytes(1) {
+        Option::Some(given) => given,
+        Option::None => {
+            return 19;
+        },
+    };
     let settings = EngineSettings {
         consume_fuel: true,
         epoch_interruption: false,
@@ -317,7 +580,8 @@ pub fn main() -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
             return 20;
         },
     };
-    let failed = checks(engine, component);
+    let host = Host { engine, component };
+    let failed = checks(in host, in root);
     Wasmtime::wasmtime_component_delete(component);
     Wasmtime::wasm_engine_delete(engine);
     failed
