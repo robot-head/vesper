@@ -90,6 +90,13 @@ pub enum NextIrq {
     NextService(Servicing),
 }
 
+// The result of returning from an interrupt. Only the core that took it can
+// finish it, so another core hands it back.
+pub linear enum Finished {
+    IrqFinished,
+    IrqOtherCpu(Servicing),
+}
+
 // The result of unmasking without delivering. `deliver` says that raised
 // interrupts became deliverable.
 pub linear enum Unmasked {
@@ -194,10 +201,14 @@ impl Cpu {
     }
 
     // Returns from an interrupt: records it and restores the flags word.
-    pub fn finish_irq(inout self.{delivered, psr}, sink servicing: Servicing) {
+    pub fn finish_irq(inout self.{delivered, id, psr}, sink servicing: Servicing) -> Finished {
+        if servicing.cpu != self.id {
+            return Finished::IrqOtherCpu(servicing);
+        }
         let Servicing { saved_psr, cpu, irq } = servicing;
         self.delivered.push(irq);
         self.psr = saved_psr;
+        Finished::IrqFinished
     }
 
     fn deliver_pending[H: IsrHandlers](
@@ -210,7 +221,11 @@ impl Cpu {
                 NextIrq::NextService(servicing) => {
                     let ctx = servicing.context();
                     handlers.service(in ctx);
-                    self.finish_irq(sink servicing);
+                    match self.finish_irq(sink servicing) {
+                        Finished::IrqFinished => {},
+                        // `next_irq` of this core made it.
+                        Finished::IrqOtherCpu(_) => {},
+                    }
                 },
             }
         }
