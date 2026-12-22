@@ -272,6 +272,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-quarry-pool",
     "packages/vesper-quarry-pool-probe",
     "packages/vesper-quarry-sim-probe",
+    "packages/vesper-quarry-shared-store",
     "packages/vesper-quarry-store",
     "packages/vesper-quarry-store-log",
     "packages/vesper-quarry-store-log-probe",
