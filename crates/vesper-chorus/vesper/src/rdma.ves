@@ -117,6 +117,8 @@ pub linear struct InFlightRdmaWrite {
     fabric: u64,
     node: u32,
     wr_id: u64,
+    // Where the fabric keeps the request.
+    entry: u64,
 }
 
 // The result of `rdma_deregister`: the bytes of the region, or the region
@@ -184,6 +186,7 @@ copy enum WrState {
 }
 
 copy struct WorkRequest {
+    wr_id: u64,
     state: WrState,
     status: RdmaWcStatus,
     src: RdmaLocalKey,
@@ -211,9 +214,13 @@ pub struct RdmaFabric {
     rows: ChunkSeq[RegionRow],
     free_rows: ChunkSeq[u64],
     bytes: ChunkSeq[u8],
-    // Work request `wr_id` is at index `wr_id - 1`.
+    // Work requests and receive completions. An entry is reused once its
+    // request is consumed or its completion is polled.
     requests: ChunkSeq[WorkRequest],
+    free_requests: ChunkSeq[u64],
+    next_wr: u64,
     recvs: ChunkSeq[RecvEntry],
+    free_recvs: ChunkSeq[u64],
     leaked_leases: u64,
     leaked_regions: u64,
 }
@@ -270,6 +277,7 @@ fn set_nic(inout f.{nics}: RdmaFabric, node: u32, nic: Nic) {
 
 fn empty_request() -> WorkRequest {
     WorkRequest {
+        wr_id: 0,
         state: WrState::Consumed,
         status: RdmaWcStatus::WcSuccess,
         src: RdmaLocalKey { fabric: 0, node: 0, slot: 0, generation: 0 },
@@ -320,7 +328,10 @@ pub fn rdma_fabric_new(id: u64, nodes: u32) -> RdmaFabric {
         free_rows: ChunkSeq::new[u64](),
         bytes: ChunkSeq::new[u8](),
         requests: ChunkSeq::new[WorkRequest](),
+        free_requests: ChunkSeq::new[u64](),
+        next_wr: 1,
         recvs: ChunkSeq::new[RecvEntry](),
+        free_recvs: ChunkSeq::new[u64](),
         leaked_leases: 0,
         leaked_regions: 0,
     }
@@ -413,6 +424,33 @@ fn put_bytes(inout f.{bytes}: RdmaFabric, off: u64, in data: Slice[u8]) {
     for i in 0..data.len() {
         let _ = f.bytes.try_set(off +% i, data.try_get(i).unwrap_or(0));
     }
+}
+
+// Keep `request` in a consumed entry, or a new one. Returns the entry.
+fn store_request(inout f.{free_requests, requests}: RdmaFabric, request: WorkRequest) -> u64 {
+    let free = f.free_requests.len();
+    if free == 0 {
+        f.requests.push(request);
+        return f.requests.len() -% 1;
+    }
+    let entry = f.free_requests.try_get(free -% 1).unwrap_or(0);
+    f.free_requests.truncate(free -% 1);
+    set_request(inout f, entry, request);
+    entry
+}
+
+// Keep a receive completion in a polled entry, or a new one.
+fn store_recv(inout f.{free_recvs, recvs}: RdmaFabric, completion: RdmaRecvCompletion) -> u64 {
+    let added = RecvEntry { completion, next: NO_ENTRY };
+    let free = f.free_recvs.len();
+    if free == 0 {
+        f.recvs.push(added);
+        return f.recvs.len() -% 1;
+    }
+    let entry = f.free_recvs.try_get(free -% 1).unwrap_or(0);
+    f.free_recvs.truncate(free -% 1);
+    set_recv(inout f, entry, added);
+    entry
 }
 
 // Reuse a freed row with room for `len` bytes, or make one.
@@ -586,9 +624,12 @@ pub fn rdma_post_write_with_imm(
     }
     source.in_flight = source.in_flight +% 1;
     set_row(inout f, row, source);
-    let index = f.requests.len();
-    f.requests.push(
+    let wr_id = f.next_wr;
+    f.next_wr = f.next_wr +% 1;
+    let index = store_request(
+        inout f,
         WorkRequest {
+            wr_id,
             state: WrState::Queued,
             status: RdmaWcStatus::WcSuccess,
             src,
@@ -610,7 +651,7 @@ pub fn rdma_post_write_with_imm(
     }
     nic.send_tail = index;
     set_nic(inout f, src.node, nic);
-    Result::Ok(InFlightRdmaWrite { fabric: f.id, node: src.node, wr_id: index +% 1 })
+    Result::Ok(InFlightRdmaWrite { fabric: f.id, node: src.node, wr_id, entry: index })
 }
 
 // Write `data` into the remote region of `request`.
@@ -631,8 +672,7 @@ fn place(inout f: RdmaFabric, request: WorkRequest, in data: Slice[u8]) -> RdmaW
 }
 
 fn push_recv(inout f: RdmaFabric, node: u32, completion: RdmaRecvCompletion) {
-    let index = f.recvs.len();
-    f.recvs.push(RecvEntry { completion, next: NO_ENTRY });
+    let index = store_recv(inout f, completion);
     let mut nic = nic_at(in f, node);
     if nic.recv_tail == NO_ENTRY {
         nic.recv_head = index;
@@ -686,17 +726,17 @@ pub fn rdma_progress(inout f: RdmaFabric, max: u64) -> u64 {
 
 // Whether the write of `lease` has completed and is not yet consumed.
 fn completed(in f: RdmaFabric, in lease: InFlightRdmaWrite) -> bool {
-    lease.wr_id != 0
-        && lease.wr_id <= f.requests.len()
-        && request_at(in f, lease.wr_id -% 1).state == WrState::Completed
+    let request = request_at(in f, lease.entry);
+    request.wr_id == lease.wr_id && request.state == WrState::Completed
 }
 
 // Consume a completed lease: unpin its source and report the completion.
 fn finish_lease(inout f: RdmaFabric, sink lease: InFlightRdmaWrite) -> RdmaOutcome {
-    let InFlightRdmaWrite { fabric: _, node: _, wr_id } = lease;
-    let mut request = request_at(in f, wr_id -% 1);
+    let InFlightRdmaWrite { fabric: _, node: _, wr_id, entry } = lease;
+    let mut request = request_at(in f, entry);
     request.state = WrState::Consumed;
-    set_request(inout f, wr_id -% 1, request);
+    set_request(inout f, entry, request);
+    f.free_requests.push(entry);
     // The lease kept the source registered, so its row is still live.
     let row = row_plus_one(in f, request.src.node, request.src.slot) -% 1;
     let mut source = row_at(in f, row);
@@ -749,6 +789,7 @@ pub fn rdma_poll_recv(inout f: RdmaFabric, node: u32) -> Option[RdmaRecvCompleti
         return Option::None;
     }
     let entry = recv_at(in f, nic.recv_head);
+    f.free_recvs.push(nic.recv_head);
     nic.recv_head = entry.next;
     if nic.recv_head == NO_ENTRY {
         nic.recv_tail = NO_ENTRY;
@@ -765,7 +806,7 @@ pub fn rdma_abandon_write(
     if lease.fabric != f.id {
         return RdmaAbandonedWrite::RdmaLeaseKept(lease);
     }
-    let InFlightRdmaWrite { fabric: _, node: _, wr_id: _ } = lease;
+    let InFlightRdmaWrite { fabric: _, node: _, wr_id: _, entry: _ } = lease;
     f.leaked_leases = f.leaked_leases +% 1;
     RdmaAbandonedWrite::RdmaLeaseLeaked
 }
