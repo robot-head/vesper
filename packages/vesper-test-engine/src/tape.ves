@@ -18,8 +18,11 @@ use @vesper/run::{
     name_of,
     resume_operation,
     task_begin,
+    task_comparisons,
     task_continue,
+    task_edges,
     task_items,
+    task_probe,
     task_result,
     task_start,
     unit,
@@ -98,6 +101,16 @@ struct TapeRun {
     schedule: ChunkSeq[u64],
     // The result with its sequences written out, of a run asked for it.
     items: ChunkSeq[u8],
+    // The transitions and comparisons of a run asked to record them.
+    edges: ChunkSeq[u64],
+    comparisons: ChunkSeq[u64],
+}
+
+// What a run records besides its result.
+enum Record: _ {
+    Nothing,
+    Items,
+    Feedback,
 }
 
 // A run that stopped before it returned.
@@ -114,6 +127,8 @@ fn stopped(
         maxes,
         schedule,
         items: ChunkSeq::new[u8](),
+        edges: ChunkSeq::new[u64](),
+        comparisons: ChunkSeq::new[u64](),
     }
 }
 
@@ -184,9 +199,12 @@ fn run_tape(
     in values: Slice[u64],
     in schedule: Slice[u64],
     draws: Draws,
-    written: bool,
+    record: u64,
 ) -> TapeRun {
     let mut machine = task_begin(in bytes, in FUZZ_EFFECT.as_bytes());
+    if record == Record::Feedback {
+        task_probe(inout machine);
+    }
     let mut value_rng = Rng { word: draws.seed };
     let mut schedule_rng = Rng { word: draws.schedule_seed };
     let mut drawn = ChunkSeq::new[u64]();
@@ -229,7 +247,7 @@ fn run_tape(
     if status == STOP_DECLINED {
         return stopped(END_DECLINED, sink drawn, sink bounds, sink slept);
     }
-    let items = if written && status != STOP_ERROR {
+    let items = if record == Record::Items && status != STOP_ERROR {
         task_items(in machine)
     } else {
         ChunkSeq::new[u8]()
@@ -244,7 +262,16 @@ fn run_tape(
     } else {
         END_RETURNED
     };
-    TapeRun { end, message: answer.message, values: drawn, maxes: bounds, schedule: slept, items }
+    TapeRun {
+        end,
+        message: answer.message,
+        values: drawn,
+        maxes: bounds,
+        schedule: slept,
+        items,
+        edges: task_edges(in machine),
+        comparisons: task_comparisons(in machine),
+    }
 }
 
 // Why the run fails the property, or None when it holds: an error, `false` or
@@ -314,7 +341,7 @@ fn accept(
         return false;
     }
     best.runs = best.runs +% 1;
-    let run = run_tape(in bytes, in values, in schedule, draws_of(0, false), false);
+    let run = run_tape(in bytes, in values, in schedule, draws_of(0, false), Record::Nothing);
     match failure(in run, in entry) {
         Option::Some(message) => {
             if !smaller(in run.values.as_slice(), in best.values.as_slice()) {
@@ -450,7 +477,7 @@ fn shown_arguments(
     in schedule: Slice[u64],
     draws: Draws,
 ) -> Option[ChunkSeq[u8]] {
-    let run = run_tape(in bytes, in values, in schedule, draws, true);
+    let run = run_tape(in bytes, in values, in schedule, draws, Record::Items);
     if run.end != END_RETURNED {
         return Option::None;
     }
@@ -512,6 +539,10 @@ pub struct TapeCase {
     words: ChunkSeq[u64],
     // The bound of each word.
     maxes: ChunkSeq[u64],
+    // The run's block transitions and comparisons (`task_edges`,
+    // `task_comparisons`).
+    edges: ChunkSeq[u64],
+    comparisons: ChunkSeq[u64],
 }
 
 // The draws that replay `words`, then draw from `seed` when `random`.
@@ -547,7 +578,7 @@ pub fn fuzz_case(
     let schedule_seed = draws.schedule_seed;
     let values = value_words(in words);
     let none = ChunkSeq::new[u64]();
-    let run = run_tape(in bytes, in values.as_slice(), in none.as_slice(), draws, false);
+    let run = run_tape(in bytes, in values.as_slice(), in none.as_slice(), draws, Record::Feedback);
     let mut tape = ChunkSeq::new[u64]();
     let mut maxes = ChunkSeq::new[u64]();
     tape.push(schedule_seed);
@@ -568,7 +599,14 @@ pub fn fuzz_case(
             Option::None => CASE_PASSED,
         }
     };
-    TapeCase { status, message, words: tape, maxes }
+    TapeCase {
+        status,
+        message,
+        words: tape,
+        maxes,
+        edges: copy_words(in run.edges.as_slice()),
+        comparisons: copy_words(in run.comparisons.as_slice()),
+    }
 }
 
 // The arguments the tape `words` draws, for a counterexample; empty when the
@@ -678,7 +716,7 @@ pub fn run_tape_property(
             in none.as_slice(),
             in none.as_slice(),
             draws_of(seed, true),
-            false,
+            Record::Nothing,
         );
         if run.end == END_DECLINED {
             return PropertyResult::PropertyDeclined;

@@ -154,6 +154,7 @@ use self::observe::{
     obs_new,
     obs_selects,
 };
+use self::probe::{PROBE_EQ, record_comparison, record_edge};
 use self::regions::{
     Rb,
     RegionBuffer,
@@ -325,6 +326,9 @@ pub const BOX_UNRESOLVED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 // How a call hands a `dyn` parameter its vtable (`DYN_*` in run_words.rs).
 const DYN_FORWARD: u64 = 1;
 const DYN_VTABLE: u64 = 2;
+
+// Marks a comparison site as a pattern's rather than an instruction's.
+const PATTERN_SITES: u64 = 2147483648;
 
 // A type's integer kind is not known yet / it has none.
 const TK_UNSEEN: u8 = 254;
@@ -683,6 +687,11 @@ pub struct M {
     // library's (`Runtime::begin_external`).
     task_host: bool,
     task_effects: ChunkSeq[u32],
+    // `vesper fuzz` (probe.ves): the block transitions and comparisons of
+    // this run, recorded while `probing`.
+    probing: bool,
+    probe_hits: ChunkSeq[u32],
+    probe_records: ChunkSeq[u64],
 }
 
 fn fr_zero() -> Fr {
@@ -831,6 +840,9 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         foreign_op: 0,
         task_host: false,
         task_effects: ChunkSeq::new[u32](),
+        probing: false,
+        probe_hits: ChunkSeq::new[u32](),
+        probe_records: ChunkSeq::new[u64](),
     }
 }
 
@@ -4063,6 +4075,26 @@ fn bind_element_view(inout machine: M, at: u64) {
 }
 
 // Whether literal words `at` (kind, lo, hi) match `value` (`bind_pattern`).
+// An integer comparison of the instruction `site`, for a probing run.
+fn probe_compare(inout machine: M, site: u64, op: u8, lhs: Val, rhs: Val) {
+    if op < B_EQ || op > B_GE || lhs.tag > K_I32 || rhs.tag > K_I32 {
+        return;
+    }
+    let kind = widen_u64(op -% B_EQ);
+    record_comparison(inout machine, site, kind, lhs.payload, rhs.payload);
+}
+
+// An integer literal pattern compares the value with the literal. Its site
+// is the pattern's offset, moved above every instruction id.
+fn probe_pattern(inout machine: M, at: u64, body_at: u64, value: Val) {
+    if value.tag > K_I32 || machine.program.op(body_at) != widen_u64(Lit::Int) {
+        return;
+    }
+    let literal = machine.program.op(inc(body_at));
+    let site = PATTERN_SITES | at;
+    record_comparison(inout machine, site, PROBE_EQ, value.payload, literal);
+}
+
 fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
     let kind = machine.program.op(at);
     let lo = machine.program.op(inc(at));
@@ -4113,6 +4145,9 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
         return true;
     }
     if kind == widen_u64(Pat::Literal) {
+        if machine.probing {
+            probe_pattern(inout machine, at, body_at, value);
+        }
         return literal_matches(in machine, body_at, value);
     }
     if kind == widen_u64(Pat::Tuple) {
@@ -6108,14 +6143,11 @@ fn step(inout machine: M) {
         if machine.failed {
             return;
         }
-        result = binary_at(
-            inout machine,
-            inst_id,
-            u64_at(in machine.aux, inst_id),
-            lhs,
-            rhs,
-            inout failure,
-        );
+        let code = u64_at(in machine.aux, inst_id);
+        result = binary_at(inout machine, inst_id, code, lhs, rhs, inout failure);
+        if machine.probing {
+            probe_compare(inout machine, inst_id, wrapping_u8(code), lhs, rhs);
+        }
     } else if op == Op::Tuple {
         let n = machine.program.op(operand_at);
         let kid_start = machine.kids.len();
@@ -6378,8 +6410,16 @@ fn step(inout machine: M) {
     set_val(inout machine, w(inst.dest), coerced);
 }
 
-// A block's terminator.
+// A block's terminator, and the transition it takes to the next block.
 fn terminate(inout machine: M, block: BlockRow) {
+    let from = machine.frame.block;
+    take_terminator(inout machine, block);
+    if machine.probing && block.term != Term::Return && machine.frame.block != from {
+        record_edge(inout machine, from, machine.frame.block);
+    }
+}
+
+fn take_terminator(inout machine: M, block: BlockRow) {
     let term_at = block.ta;
     let fn_info = func(in machine, machine.frame.func_index);
     if block.term == Term::Return {
