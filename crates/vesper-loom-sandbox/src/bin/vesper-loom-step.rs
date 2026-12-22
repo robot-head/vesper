@@ -5,22 +5,15 @@
 //!     [--input GUEST=HOST]... [--fuel N] [--max-output-bytes N] [-- ARG...]
 //! ```
 //!
-//! `vesper-loom-step serve` instead reads one request from standard input
-//! and writes its response to standard output (see
-//! `vesper_loom_sandbox::shim`).
-//!
 //! The step runs with the declared inputs read-only and a fresh output
 //! directory. Its files are published to `--out` only when the guest
 //! succeeds, so a rejected request leaves nothing behind. There is no
 //! derivation cache here: every run executes the step.
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
 use vesper_loom_sandbox::{Invocation, SandboxHost, StepConfig, StepKind};
 
-/// The first argument of the request mode.
-const SERVE_COMMAND: &str = "serve";
 /// Separates the tool's flags from the step's own arguments.
 const ARGS_SEPARATOR: &str = "--";
 const COMPONENT_FLAG: &str = "--component";
@@ -155,25 +148,7 @@ fn run(request: &Request) -> Result<(), String> {
     }
 }
 
-fn serve() -> Result<(), String> {
-    let mut request = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut request)
-        .map_err(|e| format!("request: {e}"))?;
-    let response = vesper_loom_sandbox::shim::serve(&request)?;
-    std::io::stdout()
-        .write_all(&response)
-        .map_err(|e| format!("response: {e}"))
-}
-
 fn main() {
-    if env::args().nth(1).as_deref() == Some(SERVE_COMMAND) {
-        if let Err(message) = serve() {
-            eprintln!("vesper-loom-step: {message}");
-            process::exit(EXIT_FAILED);
-        }
-        return;
-    }
     let request = match parse(env::args().skip(1)) {
         Ok(request) => request,
         Err(message) => {

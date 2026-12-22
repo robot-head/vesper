@@ -59,12 +59,14 @@ use @vesper/check-lower-input::{
     pact_with_module,
     recheck_pact_run,
     record_checked_effect_arguments,
+    run_lower_input_package_of,
     run_lowering_lowered_of,
     run_lowering_of,
     run_lowering_pact,
     tensor_diagnostics_debug,
     tensor_module_of,
 };
+use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
     cmd_build,
@@ -141,9 +143,9 @@ use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
-// Set (non-empty), `check` and the other passes print why they declined after
-// `NOT_YET`: the explanation of a decline for a survey, not part of its answer.
-const DECLINE_WHY_VARIABLE: Str = "VESPER_DECLINE_WHY";
+// With `DECLINE_WHY_VARIABLE` set (non-empty), `check` and the other passes print
+// why they declined after `NOT_YET`: the explanation of a decline for a survey,
+// not part of its answer.
 const DECLINE_WHY_SEPARATOR: Str = ": ";
 const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
@@ -187,7 +189,6 @@ const WHY_VSYS_BRIDGE_DECLINED: Str = "vsys check: the Bridge lowering declined 
 const WHY_VSYS_NOT_MERGED: Str = "vsys check: the package has no merged Ast";
 const WHY_VSYS_TEXT_NOT_UTF8: Str = "vsys check: the joined source is not UTF-8";
 const WHY_VSYS_LOWER_DECLINED: Str = "vsys check: the Bridge lowering declined the module";
-const WHY_VSYS_DIAGNOSTICS: Str = "vsys check: the lowered module has diagnostics";
 const WHY_VSYS_CHECK_DECLINED: Str = "vsys check: the checker declined the lowered module";
 const WHY_REPORT_FILE_NOT_UTF8: Str = "package report: a file is not UTF-8";
 const WHY_ASSEMBLED_FORMAT_MISMATCH: Str = "assembled graph: the format or version word differs";
@@ -328,6 +329,11 @@ pub fn dh_set_diagnostic_dawn(inout s.{diagnostic_dawn}: HostSession, dawn: Opti
     s.diagnostic_dawn = dawn;
 }
 
+// Keep why the load is declined in the session's text (`dh_text`).
+pub fn dh_set_explain(inout s.{explain}: HostSession) {
+    s.explain = true;
+}
+
 // Leave reporting of the package's load and check diagnostics to the caller.
 pub fn dh_set_quiet(inout s.{quiet}: HostSession) {
     s.quiet = true;
@@ -348,6 +354,25 @@ pub fn dh_set_vsys(inout s.{vsys}: HostSession) {
 // Whether the loaded package carries `.vsys` libraries.
 pub fn dh_has_vsys(in s: HostSession) -> bool {
     s.vsys
+}
+
+// A root module that declares its libraries only in `// @export vsys`
+// directives has `.vsys` libraries too, as a native build reads it. A
+// directive the Bridge checker cannot take leaves the session as it is.
+pub fn dh_adopt_inline_imports(inout s.{graph, inline_vsys, vsys, vsys_target}: HostSession) {
+    if s.vsys {
+        return;
+    }
+    let root = graph_text(in s.graph.as_slice(), GraphText::RootSource);
+    if let Option::Some(texts) = direct_inline_sources(
+        in root,
+        in target_triple(s.vsys_target).as_bytes(),
+    ) {
+        if !texts.is_empty() {
+            s.vsys = true;
+            s.inline_vsys = texts;
+        }
+    }
 }
 
 // `text` on stdout (1) or stderr (2); a failed write is dropped
@@ -442,6 +467,17 @@ pub fn dh_close(in s: HostSession) {}
 fn not_yet_text(inout text: ChunkSeq[u8]) -> i64 {
     text.clear();
     text.extend(in NOT_YET.as_bytes());
+    PASS_FAILED
+}
+
+// A use of foreign memory the rules of §16.3 refuse: the program's error,
+// not a decline.
+const BUFFER_MISUSE: Str = "BufferMisuse: ";
+
+fn refused_buffer(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
+    text.clear();
+    text.extend(in BUFFER_MISUSE.as_bytes());
+    text.extend(in why);
     PASS_FAILED
 }
 
@@ -1428,6 +1464,24 @@ fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, 
     Option::Some((resolved.text, resolved.module, run))
 }
 
+// `run`, or where the plain front end could not lower `parsed` (a `Telemetrable`
+// conformance, whose trait is a prelude), the run input of the module the Pact
+// front end ends with and the text its spans index.
+fn front_end_run(
+    sink text: String,
+    sink parsed: Ast,
+    sink run: RunLowering,
+) -> (String, Ast, RunLowering) {
+    if run.words.try_get(0).unwrap_or(0) == INPUT_PRODUCED {
+        return (text, parsed, run);
+    }
+    match run_lower_input_package_of(in text.as_str(), in parsed) {
+        Option::Some(pass) =>
+            (pass.text, parsed, RunLowering { words: pass.words, calls: pass.calls }),
+        Option::None => (text, parsed, run),
+    }
+}
+
 fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
@@ -1446,12 +1500,13 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
                 Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
                 Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
             };
-            let run = if has_generator(in parsed) {
-                run_lowering_lowered_of(in text.as_str(), in parsed)
+            if has_generator(in parsed) {
+                let run = run_lowering_lowered_of(in text.as_str(), in parsed);
+                (text, parsed, run)
             } else {
-                run_lowering_of(in text.as_str(), in parsed)
-            };
-            (text, parsed, run)
+                let run = run_lowering_of(in text.as_str(), in parsed);
+                front_end_run(sink text, sink parsed, sink run)
+            }
         },
     };
     // The collected world gives the entry's error; a module it declines (an
@@ -3010,7 +3065,9 @@ fn take_mirror(
     false
 }
 
-fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+fn session_vsys_sources(
+    in s.{graph, inline_vsys, vsys_target}: HostSession
+) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let imports = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
     if s.inline_vsys.is_empty() {
         return Option::Some(imports);
@@ -3141,6 +3198,7 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     }
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
+        BridgeLowered::BridgeRefused(_) => Option::None,
         BridgeLowered::BridgeDeclined(reason) => {
             retry = bridge_needs_frontend(reason);
             Option::None
@@ -3148,24 +3206,27 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     }
 }
 
-// `VsysRun` for a package with `.vsys` libraries: `check` against them. The
-// libraries' Bridge lowering and the checker's verdict are Vesper's
-// (`bridge_lower`, then the checker over the module it returns); a clean
-// package prints the command's report. Every other command, and a
-// package the Bridge lowering does not answer (an import whose checks it
-// does not cover, a rewrite or collision error, diagnostics), is `NOT_YET`.
+// `VsysRun` for a package with `.vsys` libraries: `check` against them
+// (`check_libraries`); a clean package prints the command's report, and one
+// with errors prints them and answers their count. Every other command, and a
+// package the check does not answer, is `NOT_YET`.
 fn vsys_run(
     inout s.{
         retry_package_check,
         explain,
         text,
         command,
+        count,
+        diagnostic_dawn,
         exclusive,
+        fields,
         graph,
+        inline_vsys,
         include_tests,
         json,
         merged,
         packaged,
+        quiet,
         vsys_target,
         pairs
     }: HostSession
@@ -3173,13 +3234,44 @@ fn vsys_run(
     if s.command != cmd_check() || s.exclusive || s.include_tests || !s.packaged {
         return declined(inout s, WHY_VSYS_NOT_A_CHECK);
     }
-    let texts = match graph_vsys_sources(in s.graph.as_slice(), s.vsys_target) {
-        Option::Some(t) => t,
-        Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
-    };
     let name = match graph_root_name(in s.graph.as_slice()) {
         Option::Some(n) => n,
         Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
+    };
+    let result = check_libraries(inout s);
+    if result == PASS_DONE {
+        report_checked_package(in name.as_slice(), s.json);
+    }
+    result
+}
+
+// The libraries' Bridge lowering and the checker's verdict on the loaded
+// package (`bridge_lower`, then the checker over the module it returns):
+// `PASS_DONE` for a clean package, the number of errors for one the checker
+// reports diagnostics for (printed here as the package report prints them),
+// and `NOT_YET` for one the lowering does not answer (an import whose checks
+// it does not cover, a rewrite or collision error) or the checker declines.
+// It takes the merged module out of the session.
+fn check_libraries(
+    inout s.{
+        retry_package_check,
+        explain,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        inline_vsys,
+        json,
+        merged,
+        quiet,
+        vsys_target,
+        pairs
+    }: HostSession
+) -> i64 eff [Ffi[StdFs]] {
+    let texts = match session_vsys_sources(in s) {
+        Option::Some(t) => t,
+        Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
     };
     let bridge_reason = bridge_declined(in texts);
     if bridge_reason != 0 {
@@ -3202,6 +3294,7 @@ fn vsys_run(
     let base = stage2_heap_mark();
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
+        BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
         BridgeLowered::BridgeDeclined(code) => {
             s.retry_package_check = bridge_needs_frontend(code);
             return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
@@ -3211,17 +3304,9 @@ fn vsys_run(
     match checked_all_for_graph(in source.as_str(), in lowered, inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
-                if s.explain {
-                    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
-                    let localized = localize_diagnostics_stream(
-                        in files.as_slice(),
-                        in s.pairs.as_slice(),
-                        in fields.as_slice(),
-                    );
-                    let json = package_diagnostics_json(in localized.as_slice());
-                    return declined_with(inout s, WHY_VSYS_DIAGNOSTICS, in json.as_slice());
-                }
-                return declined(inout s, WHY_VSYS_DIAGNOSTICS);
+                s.count = count;
+                s.fields = fields;
+                return package_report(inout s);
             }
         },
         CheckedFields::Declined(reason) => {
@@ -3229,8 +3314,12 @@ fn vsys_run(
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
-    report_checked_package(in name.as_slice(), s.json);
     PASS_DONE
+}
+
+// `check_libraries` for `vesper build`.
+pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    check_libraries(inout s)
 }
 
 pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {

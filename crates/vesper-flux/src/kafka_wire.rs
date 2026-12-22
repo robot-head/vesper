@@ -6,20 +6,16 @@
 //! transaction and group coordinator APIs.
 //!
 //! Every response is parsed with bounds checks; malformed or truncated bytes
-//! are typed errors, never panics. Only the API versions listed in
-//! [`VERSIONS`] are spoken; a broker that does not offer one of them fails
-//! the call with `Error::Kafka("unsupported api version")`.
+//! are typed errors, never panics. `@vesper/flux-channel` speaks one version
+//! of each API; a broker that does not offer it fails the call with
+//! `Error::Kafka("unsupported api version")`.
 #[cfg(test)]
 use super::codec;
-use super::codec::Head;
 use crate::Error;
 use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::io::{Read, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 // ----------------------------------------------------------------------
 // Public configuration
@@ -120,12 +116,6 @@ pub(crate) enum Fail {
     Local(Error),
 }
 impl Fail {
-    pub(crate) fn code(&self) -> Option<i16> {
-        match self {
-            Self::Code(c, _) => Some(*c),
-            _ => None,
-        }
-    }
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Code(c, what) => format!("{what}: {} ({c})", code_name(*c)),
@@ -158,12 +148,6 @@ impl Fail {
             ),
             _ => false,
         }
-    }
-    pub(crate) fn fenced(&self) -> bool {
-        matches!(
-            self.code(),
-            Some(code::INVALID_PRODUCER_EPOCH | code::PRODUCER_FENCED | code::FENCED_INSTANCE_ID)
-        )
     }
     pub(crate) fn error(&self) -> Error {
         match self {
@@ -303,68 +287,6 @@ pub(crate) const NO_GENERATION: i32 = -1;
 pub(crate) const NULL_LENGTH: i64 = -1;
 
 // ----------------------------------------------------------------------
-// API keys and versions
-// ----------------------------------------------------------------------
-
-pub(crate) mod api {
-    pub const PRODUCE: i16 = 0;
-    pub const FETCH: i16 = 1;
-    pub const LIST_OFFSETS: i16 = 2;
-    pub const METADATA: i16 = 3;
-    pub const OFFSET_COMMIT: i16 = 8;
-    pub const OFFSET_FETCH: i16 = 9;
-    pub const FIND_COORDINATOR: i16 = 10;
-    pub const JOIN_GROUP: i16 = 11;
-    pub const HEARTBEAT: i16 = 12;
-    pub const LEAVE_GROUP: i16 = 13;
-    pub const SYNC_GROUP: i16 = 14;
-    pub const SASL_HANDSHAKE: i16 = 17;
-    pub const API_VERSIONS: i16 = 18;
-    pub const CREATE_TOPICS: i16 = 19;
-    pub const DELETE_RECORDS: i16 = 21;
-    pub const INIT_PRODUCER_ID: i16 = 22;
-    pub const ADD_PARTITIONS_TO_TXN: i16 = 24;
-    pub const ADD_OFFSETS_TO_TXN: i16 = 25;
-    pub const END_TXN: i16 = 26;
-    pub const TXN_OFFSET_COMMIT: i16 = 28;
-    pub const SASL_AUTHENTICATE: i16 = 36;
-}
-
-/// The (api key, version, flexible) this client speaks. Transactions use
-/// the KIP-98 / KIP-447 protocol (explicit AddPartitionsToTxn, EndTxn below
-/// v5), which brokers keep serving next to the KIP-890 one.
-pub(crate) const VERSIONS: &[(i16, i16, bool)] = &[
-    (api::PRODUCE, 8, false),
-    (api::FETCH, 11, false),
-    (api::LIST_OFFSETS, 5, false),
-    (api::METADATA, 8, false),
-    (api::OFFSET_COMMIT, 7, false),
-    (api::OFFSET_FETCH, 7, true),
-    (api::FIND_COORDINATOR, 2, false),
-    (api::JOIN_GROUP, 5, false),
-    (api::HEARTBEAT, 3, false),
-    (api::LEAVE_GROUP, 3, false),
-    (api::SYNC_GROUP, 3, false),
-    (api::SASL_HANDSHAKE, 1, false),
-    (api::API_VERSIONS, 0, false),
-    (api::CREATE_TOPICS, 4, false),
-    (api::DELETE_RECORDS, 1, false),
-    (api::INIT_PRODUCER_ID, 1, false),
-    (api::ADD_PARTITIONS_TO_TXN, 2, false),
-    (api::ADD_OFFSETS_TO_TXN, 2, false),
-    (api::END_TXN, 2, false),
-    (api::TXN_OFFSET_COMMIT, 3, true),
-    (api::SASL_AUTHENTICATE, 1, false),
-];
-fn version_of(key: i16) -> KResult<(i16, bool)> {
-    VERSIONS
-        .iter()
-        .find(|(k, _, _)| *k == key)
-        .map(|(_, v, f)| (*v, *f))
-        .ok_or(Fail::Proto("unknown api"))
-}
-
-// ----------------------------------------------------------------------
 // Connections
 // ----------------------------------------------------------------------
 
@@ -372,7 +294,7 @@ fn version_of(key: i16) -> KResult<(i16, bool)> {
 #[derive(Clone)]
 pub(crate) struct ConnSettings {
     pub(crate) client_id: String,
-    pub(crate) timeout: Duration,
+    pub(crate) timeout_ms: i32,
     pub(crate) max_response: usize,
     /// The PEM trust anchors and the name the broker certificate must carry.
     pub(crate) tls: Option<(Arc<Vec<u8>>, Option<String>)>,
@@ -389,9 +311,11 @@ impl ConnSettings {
             None => None,
             Some(t) => Some((trust_anchors(&t.ca_pem)?, t.server_name.clone())),
         };
+        let timeout_ms =
+            i32::try_from(timeout.as_millis()).map_err(|_| Error::Kafka("configuration"))?;
         Ok(Self {
             client_id: client_id.to_string(),
-            timeout,
+            timeout_ms,
             max_response,
             tls,
             sasl: security.sasl.clone(),
@@ -411,20 +335,39 @@ fn trust_anchors(ca_pem: &[u8]) -> Result<Arc<Vec<u8>>, Error> {
 /// accept 4,096 to 16,384.
 const MAX_SCRAM_ROUNDS: u64 = 100_000;
 
-/// One authenticated broker connection: Vesper owns the socket, TLS, SASL
-/// and framing; this holds the channel and the request header settings.
-pub(crate) struct Conn {
-    channel: channel::Channel,
-    settings: ConnSettings,
-}
-impl Drop for Conn {
-    fn drop(&mut self) {
-        channel::channel_close(&mut self.channel);
+/// The broker connections of a client with `settings`: Vesper dials, speaks
+/// TLS and SASL, and frames the requests.
+pub(crate) fn new_cluster(settings: &ConnSettings) -> channel::Cluster {
+    let (mechanism, user, password) = match &settings.sasl {
+        None => (None, &[][..], &[][..]),
+        Some(sasl) => (
+            Some(match sasl.mechanism {
+                SaslMechanism::Plain => channel::vesper__flux_2auth__Mechanism::Plain,
+                SaslMechanism::ScramSha256 => channel::vesper__flux_2auth__Mechanism::Scram256,
+                SaslMechanism::ScramSha512 => channel::vesper__flux_2auth__Mechanism::Scram512,
+            }),
+            sasl.username.as_bytes(),
+            sasl.password.as_bytes(),
+        ),
+    };
+    let mut cluster = channel::cluster_new(
+        settings.client_id.as_bytes(),
+        settings.timeout_ms,
+        mechanism,
+        user,
+        password,
+        MAX_SCRAM_ROUNDS,
+        u64::try_from(settings.max_response).unwrap_or(u64::MAX),
+    );
+    if let Some((pem, name)) = &settings.tls {
+        let name = name.as_deref().unwrap_or("");
+        channel::cluster_secure(&mut cluster, pem, name.as_bytes());
     }
+    cluster
 }
 
 /// Failures of the channel as the client reports them.
-fn channel_fail(e: channel::ChannelError) -> Fail {
+pub(crate) fn channel_fail(e: channel::ChannelError) -> Fail {
     use channel::ChannelError as E;
     use channel::vesper__flux_2auth__AuthError as A;
     use channel::vesper__flux_2pulse__SocketError as S;
@@ -443,6 +386,12 @@ fn channel_fail(e: channel::ChannelError) -> Fail {
             Ok(code) => Fail::Code(code, String::new()),
             Err(_) => Fail::Proto("broker code"),
         },
+        E::NoBroker => Fail::Io("no bootstrap broker".into()),
+        E::UnknownBroker => Fail::Io("unknown broker".into()),
+        E::InvalidAddress => Fail::Io("invalid broker address".into()),
+        E::Unresolved { status } => {
+            Fail::Io(format!("resolve a broker name: resolver error {status}"))
+        }
         E::ChannelWire { .. } => Fail::Proto("response"),
         // A length, size or correlation the broker got wrong is a protocol
         // failure, not a transport one: retrying cannot fix it.
@@ -451,109 +400,6 @@ fn channel_fail(e: channel::ChannelError) -> Fail {
         } => Fail::Proto("response"),
         other => Fail::Io(format!("{other:?}")),
     }
-}
-
-impl Conn {
-    pub(crate) fn open(addr: &str, settings: &ConnSettings) -> KResult<Self> {
-        let mut endpoints = channel::endpoints_new();
-        let resolved = addr
-            .to_socket_addrs()
-            .map_err(|e| Fail::Io(format!("resolve {addr}: {e}")))?;
-        for peer in resolved {
-            let added = match peer {
-                SocketAddr::V4(v4) => endpoints.add(&v4.ip().octets(), v4.port(), 0),
-                SocketAddr::V6(v6) => endpoints.add(&v6.ip().octets(), v6.port(), v6.scope_id()),
-            };
-            added.map_err(channel_fail)?;
-        }
-        let timeout = i32::try_from(settings.timeout.as_millis())
-            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
-        let max_response = u64::try_from(settings.max_response)
-            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
-        let (mechanism, user, password) = match &settings.sasl {
-            None => (None, &[][..], &[][..]),
-            Some(sasl) => (
-                Some(match sasl.mechanism {
-                    SaslMechanism::Plain => channel::vesper__flux_2auth__Mechanism::Plain,
-                    SaslMechanism::ScramSha256 => channel::vesper__flux_2auth__Mechanism::Scram256,
-                    SaslMechanism::ScramSha512 => channel::vesper__flux_2auth__Mechanism::Scram512,
-                }),
-                sasl.username.as_bytes(),
-                sasl.password.as_bytes(),
-            ),
-        };
-        let client = settings.client_id.as_bytes();
-        let channel = match &settings.tls {
-            None => channel::channel_connect_plain(
-                &endpoints,
-                timeout,
-                client,
-                mechanism,
-                user,
-                password,
-                MAX_SCRAM_ROUNDS,
-                max_response,
-            ),
-            Some((pem, name)) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Fail::Local(Error::Kafka("clock")))?
-                    .as_secs();
-                let host = name.clone().unwrap_or_else(|| host_of(addr).to_string());
-                channel::channel_connect_pem(
-                    &endpoints,
-                    timeout,
-                    host.as_bytes(),
-                    pem,
-                    now,
-                    client,
-                    mechanism,
-                    user,
-                    password,
-                    MAX_SCRAM_ROUNDS,
-                    max_response,
-                )
-            }
-        }
-        .map_err(channel_fail)?;
-        Ok(Self {
-            channel,
-            settings: settings.clone(),
-        })
-    }
-
-    /// Send one request and read its response body (after the header).
-    pub(crate) fn call(
-        &mut self,
-        key: i16,
-        encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
-    ) -> KResult<Vec<u8>> {
-        let (version, _) = version_of(key)?;
-        let corr = i32::try_from(self.channel.next_id()).map_err(|_| Fail::Proto("correlation"))?;
-        let frame = encode(&Head {
-            version,
-            corr,
-            cid: &self.settings.client_id,
-        })?;
-        let max = u64::try_from(self.settings.max_response)
-            .map_err(|_| Fail::Local(Error::Kafka("configuration")))?;
-        channel::channel_request(&mut self.channel, &frame, max).map_err(channel_fail)
-    }
-
-    /// Change the read timeout (group joins block for the rebalance).
-    pub(crate) fn set_read_timeout(&mut self, t: Duration) -> KResult<()> {
-        let ms = i32::try_from(t.as_millis()).map_err(|_| Fail::Local(Error::Overflow))?;
-        channel::channel_set_timeout(&mut self.channel, ms).map_err(channel_fail)
-    }
-}
-
-fn host_of(addr: &str) -> &str {
-    if let Some(rest) = addr.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        return &rest[..end];
-    }
-    addr.rsplit_once(':').map_or(addr, |(h, _)| h)
 }
 
 // ----------------------------------------------------------------------
@@ -966,126 +812,6 @@ pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<
     })
 }
 
-// The Rust crates stay as independent oracles for the differential and
-// timing tests.
-#[cfg(test)]
-mod rust_codecs {
-    use super::*;
-    const XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
-    const XERIAL_BLOCK: usize = 32 * 1024;
-    /// The xerial framing's version and minimum compatible version after its
-    /// magic, and each block's length prefix.
-    const XERIAL_VERSION: i32 = 1;
-    const XERIAL_COMPATIBLE: i32 = 1;
-    const XERIAL_VERSIONS_BYTES: usize = 2 * size_of::<i32>();
-    const XERIAL_LEN_BYTES: usize = size_of::<i32>();
-    /// Room reserved beyond half the input when snappy-framing it.
-    const SNAPPY_SLACK: usize = 32;
-    /// The zstd compression level.
-    const ZSTD_LEVEL: i32 = 3;
-
-    pub(crate) fn compress(codec: KafkaCompression, raw: &[u8]) -> KResult<Vec<u8>> {
-        let io = |e: std::io::Error| Fail::Io(format!("compress: {e}"));
-        Ok(match codec {
-            KafkaCompression::None => raw.to_vec(),
-            KafkaCompression::Gzip => {
-                let mut e =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                e.write_all(raw).map_err(io)?;
-                e.finish().map_err(io)?
-            }
-            KafkaCompression::Snappy => {
-                // The Java client's (xerial snappy-java) framing.
-                let mut out = Vec::with_capacity(raw.len() / 2 + SNAPPY_SLACK);
-                out.extend_from_slice(&XERIAL_MAGIC);
-                out.extend_from_slice(&XERIAL_VERSION.to_be_bytes());
-                out.extend_from_slice(&XERIAL_COMPATIBLE.to_be_bytes());
-                let mut enc = snap::raw::Encoder::new();
-                for chunk in raw.chunks(XERIAL_BLOCK) {
-                    let block = enc
-                        .compress_vec(chunk)
-                        .map_err(|_| Fail::Local(Error::Kafka("snappy")))?;
-                    out.extend_from_slice(
-                        &i32::try_from(block.len())
-                            .map_err(|_| Fail::Local(Error::Overflow))?
-                            .to_be_bytes(),
-                    );
-                    out.extend_from_slice(&block);
-                }
-                out
-            }
-            KafkaCompression::Lz4 => {
-                let mut e = lz4_flex::frame::FrameEncoder::new(Vec::new());
-                e.write_all(raw).map_err(io)?;
-                e.finish().map_err(|_| Fail::Local(Error::Kafka("lz4")))?
-            }
-            KafkaCompression::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(io)?,
-        })
-    }
-
-    fn read_bounded(mut r: impl Read, max: usize) -> KResult<Vec<u8>> {
-        let mut out = Vec::new();
-        let limit = u64::try_from(max).map_err(|_| Fail::Local(Error::Overflow))? + 1;
-        (&mut r)
-            .take(limit)
-            .read_to_end(&mut out)
-            .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-        if out.len() > max {
-            return Err(Fail::Proto("decompressed batch too large"));
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn decompress(codec: i16, payload: &[u8], max: usize) -> KResult<Vec<u8>> {
-        match codec {
-            codec_id::NONE => Ok(payload.to_vec()),
-            codec_id::GZIP => read_bounded(flate2::read::GzDecoder::new(payload), max),
-            codec_id::SNAPPY => {
-                let mut dec = snap::raw::Decoder::new();
-                let mut one = |block: &[u8], out: &mut Vec<u8>| -> KResult<()> {
-                    let n = snap::raw::decompress_len(block)
-                        .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-                    if out.len().saturating_add(n) > max {
-                        return Err(Fail::Proto("decompressed batch too large"));
-                    }
-                    let start = out.len();
-                    out.resize(start + n, 0);
-                    dec.decompress(block, &mut out[start..])
-                        .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-                    Ok(())
-                };
-                let mut out = Vec::new();
-                if payload.starts_with(&XERIAL_MAGIC) {
-                    // Two i32 versions, then length-prefixed raw blocks.
-                    let mut rest = payload
-                        .get(XERIAL_MAGIC.len() + XERIAL_VERSIONS_BYTES..)
-                        .ok_or(MALFORMED)?;
-                    while !rest.is_empty() {
-                        let (len, tail) = rest
-                            .split_first_chunk::<XERIAL_LEN_BYTES>()
-                            .ok_or(MALFORMED)?;
-                        let n = usize::try_from(i32::from_be_bytes(*len))
-                            .map_err(|_| Fail::Proto("corrupt compressed batch"))?;
-                        let block = tail.get(..n).ok_or(MALFORMED)?;
-                        one(block, &mut out)?;
-                        rest = &tail[n..];
-                    }
-                } else {
-                    one(payload, &mut out)?;
-                }
-                Ok(out)
-            }
-            codec_id::LZ4 => read_bounded(lz4_flex::frame::FrameDecoder::new(payload), max),
-            codec_id::ZSTD => read_bounded(
-                zstd::stream::read::Decoder::new(payload)
-                    .map_err(|_| Fail::Proto("corrupt compressed batch"))?,
-                max,
-            ),
-            _ => Err(Fail::Proto("unknown compression codec")),
-        }
-    }
-}
-
 // ----------------------------------------------------------------------
 // Fetch filtering
 // ----------------------------------------------------------------------
@@ -1135,7 +861,6 @@ mod compression_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::codec::reference::{R, W};
     use super::*;
 
     fn rec(i: u8) -> KafkaRecord {
@@ -1146,118 +871,6 @@ mod tests {
             value: Some(vec![i; usize::from(i) * 50]),
             headers,
             timestamp: 1_000 + i64::from(i),
-        }
-    }
-
-    /// A Rust record encoder, kept as the differential reference.
-    fn reference_record(out: &mut W, delta: i64, r: &KafkaRecord, base_ts: i64) -> KResult<()> {
-        let mut body = W::new(false);
-        body.i8(0);
-        body.varint(r.timestamp.saturating_sub(base_ts));
-        body.varint(delta);
-        match &r.key {
-            None => body.varint(-1),
-            Some(k) => {
-                body.varint(k.len() as i64);
-                body.buf.extend_from_slice(k);
-                &mut body
-            }
-        };
-        match &r.value {
-            None => body.varint(-1),
-            Some(v) => {
-                body.varint(v.len() as i64);
-                body.buf.extend_from_slice(v);
-                &mut body
-            }
-        };
-        body.varint(r.headers.len() as i64);
-        for (k, v) in &r.headers {
-            body.varint(k.len() as i64);
-            body.buf.extend_from_slice(k.as_bytes());
-            body.varint(v.len() as i64);
-            body.buf.extend_from_slice(v);
-        }
-        out.varint(body.buf.len() as i64);
-        out.buf.extend_from_slice(&body.buf);
-        Ok(())
-    }
-
-    fn reference_records(records: &[KafkaRecord], base_ts: i64) -> Vec<u8> {
-        let mut raw = W::new(false);
-        for (i, r) in records.iter().enumerate() {
-            reference_record(&mut raw, i as i64, r, base_ts).unwrap();
-        }
-        raw.buf
-    }
-
-    /// A deterministic pseudo-random record set: absent and empty keys,
-    /// values and header values, long fields (multi-byte varints) and
-    /// timestamps at both ends of i64 (saturating deltas).
-    fn random_records(seed: u64, n: usize) -> Vec<KafkaRecord> {
-        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let field = |next: &mut dyn FnMut() -> u64| -> Option<Vec<u8>> {
-            match next() % 6 {
-                0 => None,
-                1 => Some(Vec::new()),
-                2 => Some(vec![
-                    (next() & 0xff) as u8;
-                    200 + (next() % 20_000) as usize
-                ]),
-                _ => Some((0..(next() % 70)).map(|_| (next() & 0xff) as u8).collect()),
-            }
-        };
-        (0..n)
-            .map(|_| {
-                let key = field(&mut next);
-                let value = field(&mut next);
-                let mut headers = BTreeMap::new();
-                for h in 0..(next() % 5) {
-                    let v = field(&mut next).unwrap_or_default();
-                    headers.insert(format!("h{h}-{}", next() % 300), v);
-                }
-                let timestamp = match next() % 8 {
-                    0 => i64::MIN + (next() % 3) as i64,
-                    1 => i64::MAX - (next() % 3) as i64,
-                    2 => -((next() % 1_000_000) as i64),
-                    _ => 1_700_000_000_000 + (next() % 1_000_000) as i64,
-                };
-                KafkaRecord {
-                    key,
-                    value,
-                    headers,
-                    timestamp,
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn record_encoder_matches_the_rust_encoder() {
-        let mut cases = vec![vec![KafkaRecord::default()], (0..40).map(rec).collect()];
-        for seed in 0..200u64 {
-            cases.push(random_records(seed, 1 + (seed % 37) as usize));
-        }
-        cases.push(random_records(9_999, 3_000));
-        for (c, records) in cases.iter().enumerate() {
-            for base_ts in [
-                records.iter().map(|r| r.timestamp).min().unwrap(),
-                0,
-                i64::MIN,
-                i64::MAX,
-            ] {
-                assert_eq!(
-                    encode_records(records, base_ts).unwrap(),
-                    reference_records(records, base_ts),
-                    "case {c}, base_ts {base_ts}"
-                );
-            }
         }
     }
 
@@ -1374,10 +987,10 @@ mod tests {
 
     #[test]
     fn raw_snappy_blocks_decode_too() {
-        let raw = vec![9u8; 1000];
-        let block = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
-        assert_eq!(decompress(2, &block, 4096).unwrap(), raw);
-        assert!(decompress(2, &block, 999).is_err());
+        // Length five, the literal "a", then a copy of the four bytes after it.
+        let block = [5, 0, b'a', 15, 1, 0, 0, 0];
+        assert_eq!(decompress(2, &block, 4096).unwrap(), b"aaaaa");
+        assert!(decompress(2, &block, 4).is_err());
         assert!(decompress(9, &block, 4096).is_err());
     }
 
@@ -1399,16 +1012,6 @@ mod tests {
             }
             let _ = decode_batches(&b, 1 << 20);
         }
-        // Readers reject hostile lengths without allocating.
-        let mut r = R::new(&[0x7f, 0xff, 0xff, 0xff], false);
-        assert!(r.array().is_err());
-        let mut r = R::new(
-            &[
-                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
-            ],
-            true,
-        );
-        assert!(r.uvarint().is_err());
     }
 
     #[test]
@@ -1440,32 +1043,5 @@ mod tests {
         assert_eq!(end, Some(9));
         let (recs, _) = committed_records(batches, &[(1, 0)], false);
         assert_eq!(recs.len(), 6);
-    }
-
-    #[test]
-    fn varints_and_compact_strings_round_trip() {
-        let mut w = W::new(true);
-        for v in [0i64, 1, -1, 63, -64, 300, i64::MAX, i64::MIN] {
-            w.varint(v);
-        }
-        w.str("héllo")
-            .unwrap()
-            .nstr(None)
-            .unwrap()
-            .bytes(&[1, 2])
-            .unwrap()
-            .tags();
-        let mut r = R::new(&w.buf, true);
-        for v in [0i64, 1, -1, 63, -64, 300, i64::MAX, i64::MIN] {
-            assert_eq!(r.varint().unwrap(), v);
-        }
-        assert_eq!(r.str().unwrap(), "héllo");
-        assert_eq!(r.nstr().unwrap(), None);
-        assert_eq!(r.bytes().unwrap(), &[1, 2]);
-        r.tags().unwrap();
-        assert_eq!(r.rest(), 0);
-        assert_eq!(host_of("127.0.0.1:9092"), "127.0.0.1");
-        assert_eq!(host_of("[::1]:9092"), "::1");
-        assert_eq!(host_of("broker"), "broker");
     }
 }

@@ -28,11 +28,11 @@ use vesper_warp::handshake::tls::rustls::pki_types::{
 };
 
 const TEST_CA: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/test-ca.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
 const SERVER_CERT: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
 const SERVER_KEY: &[u8] =
-    include_bytes!("../../../../crates/vesper-prism-h3/tests/fixtures/server.key.der");
+    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
 const NOW_SECS: u64 = 1_893_456_000;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -525,7 +525,7 @@ fn webtransport_datagrams_travel_in_quic_datagram_frames() {
     assert!(n.h3s.error().is_none() && n.h3c.error().is_none());
 }
 
-#[path = "../../../../crates/vesper-prism-h3/tests/support/wire.rs"]
+#[path = "../../vesper-prism-h3/tests/support/wire.rs"]
 mod wire;
 
 mod interop {
@@ -1854,16 +1854,13 @@ mod interop {
         use tls::ChannelVerifyWithStoreError::vesper__warp_2tls__HandshakeError as Handshake;
         use tls::vesper__warp_2tls__HandshakeError::UntrustedCertificate;
 
-        const ROOT: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/rsa-ca.der");
-        const LEAF: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/rsa.der");
+        const ROOT: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/rsa-ca.der");
+        const LEAF: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/rsa.der");
         const TEST_KEY: &[u8] =
             include_bytes!("../../../../crates/vesper-crypto-sys/tests/fixtures/rsa2048.pk8");
-        const CLEAN: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/clean-crl.der");
+        const CLEAN: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/clean-crl.der");
         const REVOKED: &[u8] =
-            include_bytes!("../../../../crates/vesper-warp-tls/tests/fixtures/revoked-crl.der");
+            include_bytes!("../../vesper-warp-tls/tests/fixtures/revoked-crl.der");
         const EXPIRED: u64 = 1_956_528_001;
         let cfg = server_config_with(provider(), LEAF, TEST_KEY, false);
         let verify = |store: &tls::TrustStore, now| {

@@ -1,7 +1,8 @@
 # vesper-stage2-runner
 
 A native host that runs a Stage 2 core module on shared memories and WASI
-threads.
+threads. On Linux the bootstrap task and CI use the Vesper host,
+`packages/vesper-stage2-runner`; this crate is the host on macOS and Windows.
 
 ## How Stage 2 runs as a core module
 
@@ -24,9 +25,7 @@ ways: identical.
 The runner links no Vesper native code generator: Stage 2 builders generate
 code with the SH7 backend inside the guest, and a module that imports
 `vesper:cranelift/vcl` fails to link. Wasmtime's own Cranelift backend
-executes the Wasm. The separate
-[`vesper-stage2-serial`](../vesper-stage2-serial/) interpreter runs the seed
-and serial builders without either Cranelift dependency.
+executes the Wasm.
 
 ## Threads
 
@@ -135,21 +134,15 @@ the main thread. Its range is 1 through the compiler's built-in capacity.
 module. Leaving it unset produces an ordinary component even when a
 threaded compiler builds it.
 
-Workers scan and expand modules, parse them, resolve names and check
-function bodies. They also lower syntax, infer integer facts, check ownership, lower
-place IR and emit Wasm. The caller participates in each phase. Workers
-read frozen inputs, keep private mutable tables and publish results in
-distinct slots. Each rename job takes ownership of its parsed trees. A
-conflicting rename rebuilds them for ordered diagnostics. The
-coordinator merges names, types and effect rows in
-declaration order. Wasm workers claim functions as they finish. The
-coordinator defines them in plan order and resolves literal addresses and
-helper references. Nested work stays local. Small inputs, insufficient
-arena space and incomplete jobs use the direct path.
+Workers scan module sources for preludes and sugar while the loader
+prepares the module graph. Parsing, name resolution, body checks, lowering,
+fact inference, ownership checks and Wasm emission run on the calling
+thread ([#9004](https://github.com/robot-head/vesper/issues/9004) tracks the
+exe builder limit behind this).
 
 `VESPER_STAGE2_RUNNER` selects a runner executable by path. When the
-runner is absent or `VESPER_STAGE2_SERIAL` is set, the command builds and
-checks ordinary components serially. Compilation failures, missing output
+runner is absent, the command builds and checks ordinary components
+serially. Compilation failures, missing output
 and mismatches fail the check. The worker path retains epoch interruption
 for trap handling.
 
