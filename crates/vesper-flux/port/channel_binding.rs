@@ -937,15 +937,15 @@ impl<'a> vesper__flux_2client__FetchedRef<'a> {
 /// Owned handle of a Vesper `vesper__flux_2client__Member` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_flux_channel_vesper__flux_2client__Member_drop`.
 pub struct vesper__flux_2client__Member {
-    words: [u64; 22],
+    words: [u64; 23],
 }
 
 impl vesper__flux_2client__Member {
     /// # Safety
     /// `words` must hold a `vesper__flux_2client__Member` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 22];
-        owned.copy_from_slice(&words[..22]);
+        let mut owned = [0u64; 23];
+        owned.copy_from_slice(&words[..23]);
         Self { words: owned }
     }
 
@@ -1057,17 +1057,21 @@ impl<'a> vesper__flux_2client__MemberRef<'a> {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[18..])
     }
-    pub fn rebalance(&self) -> bool {
+    pub fn synced(&self) -> bool {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[19..])
     }
-    pub fn lost(&self) -> bool {
+    pub fn rebalance(&self) -> bool {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[20..])
     }
+    pub fn lost(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[21..])
+    }
     pub fn joins(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[21..])
+        <u64 as Abi>::get(&w[22..])
     }
 }
 
@@ -1829,6 +1833,7 @@ pub struct vesper__flux_2client__MemberTree {
     pub accepted: bool,
     pub joining: bool,
     pub syncing: bool,
+    pub synced: bool,
     pub rebalance: bool,
     pub lost: bool,
     pub joins: u64,
@@ -1857,6 +1862,7 @@ impl vesper__flux_2client__MemberRef<'_> {
             accepted: self.accepted(),
             joining: self.joining(),
             syncing: self.syncing(),
+            synced: self.synced(),
             rebalance: self.rebalance(),
             lost: self.lost(),
             joins: self.joins(),
@@ -1868,7 +1874,7 @@ impl vesper__flux_2client__Member {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &vesper__flux_2client__MemberTree) -> Self {
-        let mut words = [0u64; 22];
+        let mut words = [0u64; 23];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_vesper__flux_2client___member(tree, &mut words) };
@@ -1882,7 +1888,7 @@ impl vesper__flux_2client__Member {
 }
 
 /// # Safety
-/// `w` holds 22 zeroed words; the value written there owns what it allocates.
+/// `w` holds 23 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_vesper__flux_2client___member(tree: &vesper__flux_2client__MemberTree, w: &mut [u64]) {
     w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.group) };
     Abi::put(&tree.has_instance, &mut w[1..]);
@@ -1903,9 +1909,10 @@ unsafe fn encode_vesper__flux_2client___member(tree: &vesper__flux_2client__Memb
     Abi::put(&tree.accepted, &mut w[16..]);
     Abi::put(&tree.joining, &mut w[17..]);
     Abi::put(&tree.syncing, &mut w[18..]);
-    Abi::put(&tree.rebalance, &mut w[19..]);
-    Abi::put(&tree.lost, &mut w[20..]);
-    Abi::put(&tree.joins, &mut w[21..]);
+    Abi::put(&tree.synced, &mut w[19..]);
+    Abi::put(&tree.rebalance, &mut w[20..]);
+    Abi::put(&tree.lost, &mut w[21..]);
+    Abi::put(&tree.joins, &mut w[22..]);
 }
 
 /// An owned Rust tree of a Vesper `vesper__flux_2client__Producer` value (export ABI v4): `vesper__flux_2client__Producer::encode`
@@ -3287,7 +3294,7 @@ pub fn endpoints_new() -> Endpoints {
 
 /// Calls `membership_new` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_new`).
 pub fn membership_new(group: &[u8], has_instance: bool, instance: &[u8], session_ms: i64, rebalance_ms: i64, topics: &[u8], lengths: &[u64], partitions: &[i64]) -> Result<vesper__flux_2client__Member, vesper__flux_2wire__KwErr> {
-    let mut result = [0u64; 22];
+    let mut result = [0u64; 23];
     let mut fail = [0u64; 5];
     // SAFETY: `vesper_flux_channel_membership_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
