@@ -781,6 +781,8 @@ crate. `@vesper/aether-seccomp` (Linux) holds the VMM profile, installs it and
 runs work on a thread under it for Vesper callers.
 `@vesper/aether-lazy` serves a region whose pages are produced on demand:
 it forks a process that runs `serve_missing` against the caller's source.
+`@vesper/aether-whpx` runs the port-write guest on the Windows Hypervisor
+Platform.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
