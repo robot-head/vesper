@@ -159,23 +159,6 @@ impl Fail {
             _ => false,
         }
     }
-    /// The coordinator moved or is not ready: look it up again.
-    pub(crate) fn coordinator_moved(&self) -> bool {
-        matches!(
-            self.code(),
-            Some(
-                code::COORDINATOR_LOAD_IN_PROGRESS
-                    | code::COORDINATOR_NOT_AVAILABLE
-                    | code::NOT_COORDINATOR
-            )
-        )
-    }
-    pub(crate) fn fenced(&self) -> bool {
-        matches!(
-            self.code(),
-            Some(code::INVALID_PRODUCER_EPOCH | code::PRODUCER_FENCED | code::FENCED_INSTANCE_ID)
-        )
-    }
     pub(crate) fn error(&self) -> Error {
         match self {
             Self::Local(e) => e.clone(),

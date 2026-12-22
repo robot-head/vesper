@@ -20,8 +20,9 @@ const DECIMAL: u64 = 10;
 const HISTOGRAMS: u8 = 104;
 const ATTRIBUTES: u8 = 97;
 const VALUE: u8 = 118;
+const NOISE: u8 = 110;
 // The fewest cases the golden must still hold.
-const LEAST_CASES: u64 = 4;
+const LEAST_CASES: u64 = 5;
 
 const DICTIONARY_LIMIT: u64 = 4096;
 const NULL: i64 = -1;
@@ -32,6 +33,12 @@ const BYTE_BYTES: u64 = 1;
 // The attribute type codes of a string and of a bytes value.
 const STRING_TYPE: u8 = 1;
 const BYTES_TYPE: u8 = 7;
+// The seed and shifts of the xorshift64 generator behind the bytes that do not
+// compress.
+const NOISE_SEED: u64 = 0x9e3779b97f4a7c15;
+const NOISE_LEFT: u32 = 13;
+const NOISE_RIGHT: u32 = 7;
+const NOISE_LAST: u32 = 17;
 const KEY: Str = "k";
 
 fn golden() -> Str {
@@ -188,6 +195,35 @@ fn restarts(batches: u64, rows: u64, size: u64, expected: u64) -> bool {
     writer.generation == expected
 }
 
+// An attribute of `size` bytes that do not compress, written with zstd.
+fn noise(size: u64) -> bool {
+    let mut lengths = ChunkSeq::new[i64]();
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut total: u64 = 0;
+    cells(inout lengths, inout total, 1, ID16_BYTES);
+    cells(inout lengths, inout total, 1, KEY.len());
+    cells(inout lengths, inout total, 1, BYTE_BYTES);
+    nulls(inout lengths, 4);
+    cells(inout lengths, inout total, 1, size);
+    nulls(inout lengths, 1);
+    bytes.resize(ID16_BYTES, 0);
+    bytes.extend(in KEY.as_bytes());
+    bytes.push(BYTES_TYPE);
+    let start = bytes.len();
+    bytes.resize(start +% size, 0);
+    let mut state = NOISE_SEED;
+    for word in 0..size / LONG_BYTES {
+        state = state ^ wrapping_shl_u64(state, NOISE_LEFT);
+        state = state ^ wrapping_shr_u64(state, NOISE_RIGHT);
+        state = state ^ wrapping_shl_u64(state, NOISE_LAST);
+        let _ = bytes.try_write_u64_le(start +% word *% LONG_BYTES, state);
+    }
+    let mut writer = writer_new(Payload::SpanAttrs, false, true, DICTIONARY_LIMIT);
+    let mut stream = stream_new();
+    writer_batch(inout writer, 1, in lengths.as_slice(), in bytes.as_slice())
+        && read_back(inout stream, in writer.wire.as_slice()) == Option::Some(1)
+}
+
 fn value(size: u64) -> bool {
     let mut writer = writer_new(Payload::SpanAttrs, false, false, DICTIONARY_LIMIT);
     let mut stream = stream_new();
@@ -208,6 +244,8 @@ fn run_case(in line: Slice[u8]) -> bool {
         )
     } else if kind == VALUE {
         value(number(in values.as_slice(), 0))
+    } else if kind == NOISE {
+        noise(number(in values.as_slice(), 0))
     } else {
         false
     }
@@ -226,7 +264,7 @@ pub fn main() -> i32 {
         let line = text[start..at];
         start = at +% 1;
         let kind = line.try_get(0).unwrap_or(0);
-        if kind != HISTOGRAMS && kind != ATTRIBUTES && kind != VALUE {
+        if kind != HISTOGRAMS && kind != ATTRIBUTES && kind != VALUE && kind != NOISE {
             continue;
         }
         cases = cases +% 1;
