@@ -237,6 +237,7 @@ const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
 const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
+const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
 // The label's field in `$latent:<origin>:<label>:<Eff>` (after two colons).
@@ -4888,13 +4889,23 @@ fn views_shared(in ck: Ck, ex: Ex, scrutinee_ty: u32, result: u32) -> bool {
 // Whether `pat` destructures a `Shared` handle, which would move its value out
 // of the block that other handles read.
 fn unpacks_shared(in ck: Ck, pat: u32) -> bool {
+    ck.ctx.world.shared_active && destructures(in ck, pat, ck.ctx.world.k.shared)
+}
+
+// Whether `pat` destructures an `AtomicBox`, whose cell is private.
+fn opens_atomic_box(in ck: Ck, pat: u32) -> bool {
+    ck.ctx.world.atomic_box_active && destructures(in ck, pat, ck.ctx.world.k.atomic_box)
+}
+
+// Whether `pat` holds a constructor pattern of the variant `name`.
+fn destructures(in ck: Ck, pat: u32, name: u32) -> bool {
     let p = ck.pats.pat(pat);
-    if p.kind == P_CTOR && ck.ctx.world.shared_active && p.name == ck.ctx.world.k.shared {
+    if p.kind == P_CTOR && p.name == name {
         return true;
     }
     if p.kind == P_CTOR || p.kind == P_TUPLE {
         for i in 0..w(p.kid_count) {
-            if unpacks_shared(in ck, ck.pats.kid(w(p.kid_start) +% i)) {
+            if destructures(in ck, ck.pats.kid(w(p.kid_start) +% i), name) {
                 return true;
             }
         }
@@ -5000,6 +5011,9 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     pat_extra.start,
                     pat_extra.end,
                 );
+            }
+            if opens_atomic_box(in ck, stmt.pat) {
+                error(inout ck, ATOMIC_BOX_PRIVATE, pat_extra.start, pat_extra.end);
             }
             if unpacks_shared(in ck, stmt.pat) {
                 error(
@@ -6230,6 +6244,12 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         constrain_literals(inout ck, if guarded != NONE32 { guarded } else { body }, result);
     }
     let checked_result = result;
+    for i in 0..arm_pats.len() {
+        if opens_atomic_box(in ck, u32_at(in arm_pats, i)) {
+            error(inout ck, ATOMIC_BOX_PRIVATE, ex.start, ex.end);
+            break;
+        }
+    }
     if views_shared(in ck, ex, scrutinee_ty, checked_result) {
         error(
             inout ck,
