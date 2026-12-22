@@ -375,6 +375,12 @@ fn group_leader_round_robin_membership_and_lost_epoch_guard() {
     blob(&mut outside, &assignment(b"b", &[500]));
     assert!(group_synced(&mut member, &outside).is_err());
     assert_eq!(member.as_ref().joins(), 0);
+    // A refused SyncGroup leaves nothing to adopt, and the rejoin keeps the
+    // id the broker issued.
+    assert!(group_adopt(&mut member).is_err());
+    group_join(&mut member, 4, b"c").unwrap();
+    assert_eq!(member.as_ref().pending().to_vec(), b"leader");
+    group_joined(&mut member, &valid, 5, b"c").unwrap();
     let mut mine = vec![0; 6];
     blob(&mut mine, &assignment(b"b", &[1, 0]));
     group_synced(&mut member, &mine).unwrap();

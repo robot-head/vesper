@@ -1089,6 +1089,8 @@ pub struct Member {
     accepted: bool,
     joining: bool,
     syncing: bool,
+    // The SyncGroup reply was accepted, so there is an assignment to adopt.
+    synced: bool,
     rebalance: bool,
     lost: bool,
     joins: u64,
@@ -1163,6 +1165,7 @@ pub fn group_new(
         accepted: false,
         joining: false,
         syncing: false,
+        synced: false,
         rebalance: true,
         lost: false,
         joins: 0,
@@ -1170,7 +1173,9 @@ pub fn group_new(
 }
 
 // The first call of a join starts from the member's own id; a repeated call
-// (a retry, or the broker's challenge) keeps the id of the join in progress.
+// (a retry, the broker's challenge, or a rejoin after a SyncGroup that
+// failed) keeps the id of the join in progress, until the member adopts or
+// abandons it.
 pub fn group_join(
     inout m.{
         group,
@@ -1183,12 +1188,13 @@ pub fn group_join(
         subscription,
         accepted,
         joining,
-        syncing
+        syncing,
+        synced
     }: Member,
     corr: i64,
     in cid: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
-    if !m.joining {
+    if !m.joining && !m.syncing {
         m.pending = copied(in m.member.as_slice());
     }
     let request = kw_req_join_group(
@@ -1207,6 +1213,7 @@ pub fn group_join(
     m.accepted = false;
     m.joining = true;
     m.syncing = false;
+    m.synced = false;
     request
 }
 
@@ -1277,7 +1284,8 @@ pub fn group_sync(
         joining,
         pending,
         pending_generation,
-        syncing
+        syncing,
+        synced
     }: Member,
     corr: i64,
     in cid: Slice[u8],
@@ -1299,6 +1307,7 @@ pub fn group_sync(
     );
     m.joining = false;
     m.syncing = true;
+    m.synced = false;
     request
 }
 
@@ -1326,6 +1335,7 @@ pub fn group_sync_reply(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr]] 
     let len = wrapping_u64(span.try_get(1).unwrap_or(0));
     let staged = owned_bindings(in m, in reply[start..start +% len]);
     m.staged = staged;
+    m.synced = true;
 }
 
 // Make the offered membership the member's own.
@@ -1341,10 +1351,11 @@ pub fn group_adopt(
         pending_generation,
         rebalance,
         staged,
-        syncing
+        syncing,
+        synced
     }: Member,
 ) eff [Fail[KwErr]] {
-    if !m.syncing {
+    if !m.synced {
         Fail::raise(KwErr::WireProtocol(WRONG_GROUP_PHASE));
     }
     m.member = copied(in m.pending.as_slice());
@@ -1352,17 +1363,19 @@ pub fn group_adopt(
     m.owned = copied_words(in m.staged.as_slice());
     m.accepted = false;
     m.syncing = false;
+    m.synced = false;
     m.rebalance = false;
     m.lost = false;
     m.joins = m.joins +% 1;
 }
 
 // Drop a join that failed: the member keeps its own id and generation.
-pub fn group_abandon(inout m.{accepted, joining, pending, syncing}: Member) {
+pub fn group_abandon(inout m.{accepted, joining, pending, syncing, synced}: Member) {
     m.pending.clear();
     m.accepted = false;
     m.joining = false;
     m.syncing = false;
+    m.synced = false;
 }
 
 pub fn group_synced(inout m: Member, in reply: Slice[u8]) eff [Fail[KwErr]] {
