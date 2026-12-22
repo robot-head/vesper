@@ -192,6 +192,51 @@ test {
         stdout: "src/lib.ves:15:5: FAIL short (property 'short' returned false; counterexample=(Line(70))) [crucible]\n  replay capsule: arbitrary_package/target/anvil/src_lib_ves__short.vchrono\nsrc/lib.ves:20:5: PASS known (ok) [evaluator]\ntests: 1 passed, 1 failed (0 file error(s))\n",
         stderr: "vesper: 1 test(s) failed (0 file error(s))\n",
     },
+    // A legacy `test_*` property, a parameter only a derived type mentions, a
+    // failure that takes no choices, and an explicitly borrowed scalar.
+    ArbitraryCase {
+        target: "arbitrary_edges.ves",
+        files: &[(
+            "arbitrary_edges.ves",
+            r#"@derive(Arbitrary)
+struct Marker[T] {
+    flag: bool,
+}
+
+struct Opaque {
+    value: u64,
+}
+
+@derive(Arbitrary)
+struct Tagged {
+    marker: Marker[Opaque],
+}
+
+fn test_draws() -> bool eff [FuzzSource] {
+    false
+}
+
+test {
+    @test
+    fn marked(in t: Tagged) -> bool {
+        !t.marker.flag
+    }
+
+    @test(cases = 1)
+    fn fails() -> bool {
+        false
+    }
+
+    @test_case(0)
+    fn borrowed(in x: u64) -> bool {
+        x == x
+    }
+}
+"#,
+        )],
+        stdout: "arbitrary_edges.ves:15:1: FAIL test_draws (property 'test_draws' returned false; choices=[]) [crucible]\n  replay capsule: target/anvil/test_draws.vchrono\narbitrary_edges.ves:20:5: FAIL marked (property 'marked' returned false; counterexample=(Tagged { marker: Marker { flag: true } })) [crucible]\n  replay capsule: target/anvil/marked.vchrono\narbitrary_edges.ves:25:5: FAIL fails (property 'fails' returned false; counterexample=()) [crucible]\n  pin regression: @test_case()\n  replay capsule: target/anvil/fails.vchrono\narbitrary_edges.ves:30:5: PASS borrowed (ok (64 case(s))) [crucible]\ntests: 1 passed, 3 failed (0 file error(s))\n",
+        stderr: "vesper: 3 test(s) failed (0 file error(s))\n",
+    },
     ArbitraryCase {
         target: "arbitrary_rejected.ves",
         files: &[(
