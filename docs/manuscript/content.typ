@@ -8325,7 +8325,7 @@ theorem stream_noninterference (fp : String → Nat) (cap : Nat) (d : List Strin
 <ch-32>
 #chapter-deck[Packet Ownership, QUIC/TCP, Retransmission, and Congestion Control]
 
-*Vesper Warp* (`@vesper/warp`, self-hosted across `packages/vesper-warp*`, `.vsys` `AF_XDP`/`mmap` bindings, and the thin `vesper-crypto-sys` shim) is the user-space transport stack for *Prism* (#link(<ch-33>)[Chapter 36]) and *Chorus* (#link(<ch-34>)[Chapter 37]). It combines `AF_XDP`/DPDK packet I/O, NIC offloads, RFC 9000 QUIC, RFC 9293 TCP, and BBRv3 congestion control. Linear `UmemFrame` ownership, retransmission leases, and separate Lean models address specific lifecycle and protocol obligations. Line-rate 100/400 GbE operation is a performance target, not an established property of every path.
+*Vesper Warp* (`@vesper/warp`, self-hosted across `packages/vesper-warp*` and `crates/vesper-warp*/vesper`, `.vsys` `AF_XDP`/`mmap` bindings, and the thin `vesper-crypto-sys` shim) is the user-space transport stack for *Prism* (#link(<ch-33>)[Chapter 36]) and *Chorus* (#link(<ch-34>)[Chapter 37]). It combines `AF_XDP`/DPDK packet I/O, NIC offloads, RFC 9000 QUIC, RFC 9293 TCP, and BBRv3 congestion control. Linear `UmemFrame` ownership, retransmission leases, and separate Lean models address specific lifecycle and protocol obligations. Line-rate 100/400 GbE operation is a performance target, not an established property of every path.
 
 === 35.1 User-Space UMEM Conservation, Zero-Copy QUIC, and Pacing Guarantees
 <ch-32-1>
@@ -8477,7 +8477,7 @@ theorem bbrv3_edt_launch_monotonic (prev now delay : Nat)
 
 === 35.5 RFC 9000 Packet-Number Decoder, BBRv3 Pacer, and UMEM Ring Verifier (`@vesper/warp`)
 <ch-32-5>
-Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-umem`, and the TCP sources in `tools/warp-oracles/vesper-warp-tcp/vesper`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
+Across the self-hosted Warp packages (`packages/vesper-warp`, `vesper-warp-tcp`, `vesper-warp-crypto`, and `vesper-warp-umem`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
 
 
 == 36. Vesper Prism: HTTP/2/3 and WebSocket Service Contracts

@@ -2,7 +2,8 @@
 //! check the committed binding (see docs/maintenance/porting-a-crate.md).
 //!
 //! The port is one library written as several files (`PARTS`), which this
-//! script joins into `$OUT_DIR/wheel.ves` in order. It is not a Loom package: the types that
+//! script joins into `$OUT_DIR/wheel.ves` in order (BUILD.bazel's
+//! `:wheel_source` does the same). It is not a Loom package: the types that
 //! cross the boundary must be declared in the root module to keep their
 //! names, and other modules cannot import the root module. It is not one
 //! file either: `vesper fmt` refuses sources over 8192 tokens.
@@ -41,7 +42,7 @@ fn main() {
     port.build();
 }
 
-/// One deliberate bug per ported module. Each
+/// One deliberate bug per ported module (mirrored in BUILD.bazel). Each
 /// must make its module's tests fail.
 #[cfg(feature = "vesper-port-divergent")]
 const DIVERGENT_EDITS: &[(&str, &str)] = &[

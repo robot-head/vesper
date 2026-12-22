@@ -1,8 +1,8 @@
 //! The divergence check: a Vesper build with one deliberate bug per ported
-//! module (`DIVERGENT_EDITS` in build.rs) must fail exactly the tests that
-//! cover each module. Set each
-//! variable to a test binary built with `--features vesper-port-divergent`;
-//! without the variables these tests have nothing to run and pass.
+//! module (`DIVERGENT_EDITS` in build.rs, `edits` in BUILD.bazel) must fail
+//! exactly the tests that cover each module. Bazel passes the divergent test
+//! binaries (`:port_divergence_detected`). Without the
+//! variables these tests have nothing to run and pass.
 use std::process::Command;
 
 /// Run a divergent test binary and check which tests failed and passed.

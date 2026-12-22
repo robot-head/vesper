@@ -10,6 +10,7 @@
 //! its results, and the driver checks that both builds agree.
 //!
 //! ```text
+//! aspect crate warp-tcp bench        # builds both, runs both workloads
 //! abba worker <codec|transfer>                   # one arm
 //! abba drive <codec|transfer> <rust-worker> <vesper-worker>
 //! ```

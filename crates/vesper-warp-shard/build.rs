@@ -2,7 +2,8 @@
 //! binding (see docs/maintenance/porting-a-crate.md).
 //!
 //! The port is one library written as several files (`PARTS`), which this
-//! script joins into `$OUT_DIR/shard.ves` in order: the types that cross the boundary must be
+//! script joins into `$OUT_DIR/shard.ves` in order (BUILD.bazel's
+//! `:shard_source` does the same): the types that cross the boundary must be
 //! declared in the root module to keep their names, and `vesper fmt`
 //! refuses sources over 8192 tokens.
 
@@ -39,7 +40,7 @@ fn main() {
     port.build();
 }
 
-/// One deliberate bug per module. Each
+/// One deliberate bug per module (mirrored in BUILD.bazel). Each
 /// must make its module's tests fail.
 #[cfg(feature = "vesper-port-divergent")]
 const DIVERGENT_EDITS: &[(&str, &str)] = &[
