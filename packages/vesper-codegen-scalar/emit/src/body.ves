@@ -105,6 +105,7 @@ use @vesper/cranelift-native::api::{
     import_function,
     import_signature,
     ins_atomic_load,
+    ins_atomic_rmw,
     ins_atomic_store,
     ins_band,
     ins_band_imm,
@@ -933,6 +934,14 @@ const INST_PROJECT_COPY: u64 = 135;
 // cell's bit width and signedness, a `compare_exchange`'s `Result` size,
 // tags and payload offset, then the read kinds of the receiver and values.
 const INST_ATOMIC: u64 = 136;
+// `codegen_scalar::body::INST_SHARED`, its codes (`SHARED_*`) and the value
+// of a new handle's count.
+const INST_SHARED: u64 = 158;
+const SHARED_NEW: u64 = 1;
+const SHARED_CLONE: u64 = 2;
+const SHARED_COUNT: u64 = 3;
+const SHARED_FIRST_COUNT: i64 = 1;
+const SHARED_ATOMIC_ADD: u32 = 1;
 // An atomic cell's element widths.
 const ATOMIC_BITS_8: u64 = 8;
 const ATOMIC_BITS_16: u64 = 16;
@@ -2738,6 +2747,26 @@ impl Body {
     // looked up in a hosted object, which the walk defined first (the body
     // is declined upfront otherwise). Its result, or the
     // invalid value when the module has no such function.
+    // Stores `value` in the new block `ptr`, as `store` says: the words of a
+    // struct or enum kept in memory, else the coerced word.
+    fn store_block(inout self, inout b: Builder, value: Value, ptr: Value, store: u64) {
+        if store >= STORE_AGGREGATE {
+            let bytes = store -% STORE_AGGREGATE;
+            let mut off: u64 = 0;
+            loop {
+                if off >= bytes {
+                    break;
+                }
+                let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
+                ins_store(inout b, PLAIN, word, ptr, wrapping_i32(off));
+                off = off +% widen_u64(WORD_BYTES);
+            }
+        } else {
+            let stored = body_coerce(inout b, value, store, self.optimize);
+            ins_store(inout b, PLAIN, stored, ptr, 0);
+        }
+    }
+
     fn box_alloc(inout self, inout b.{raw}: Builder, inout m: Module, size: u64) -> Value {
         let reference = if module_kind(in m) == module_jit() {
             self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
@@ -3208,8 +3237,9 @@ impl Body {
         if node == PNODE_NONE {
             return ins_iconst(inout b, ty_i8(), 1);
         }
-        if node == PNODE_BOX {
-            // `pattern_condition` of `Box(x)`: the inner value's condition.
+        if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
+            // `pattern_condition` of `Box(x)` or `Shared(x)`: the inner
+            // value's condition.
             let _ = w.next();
             let lane = w.next();
             let inner = if lane == LANE_PRODUCT {
@@ -9809,22 +9839,45 @@ impl Body {
                 // The payload is the next node, which the step writes
                 // through the cursor once it has the block.
                 self.tmc_hole = ptr.id;
-            } else if store >= STORE_AGGREGATE {
-                let bytes = store -% STORE_AGGREGATE;
-                let mut off: u64 = 0;
-                loop {
-                    if off >= bytes {
-                        break;
-                    }
-                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
-                    ins_store(inout b, PLAIN, word, ptr, wrapping_i32(off));
-                    off = off +% widen_u64(WORD_BYTES);
-                }
             } else {
-                let stored = body_coerce(inout b, value, store, self.optimize);
-                ins_store(inout b, PLAIN, stored, ptr, 0);
+                self.store_block(inout b, value, ptr, store);
             }
             ptr
+        } else if kind == INST_SHARED {
+            let code = w.next();
+            let count_at = wrapping_i64(w.next());
+            let store = w.next();
+            let handle = self.value(at64(in ops.as_slice(), 0));
+            if code == SHARED_NEW {
+                let block = wrapping_u64(count_at) +% widen_u64(WORD_BYTES);
+                let ptr = self.box_alloc(inout b, inout m, block);
+                if is_invalid(ptr) {
+                    return false;
+                }
+                self.store_block(inout b, handle, ptr, store);
+                let first = ins_iconst(inout b, ty_i64(), SHARED_FIRST_COUNT);
+                ins_store(inout b, PLAIN, first, ptr, wrapping_i32(wrapping_u64(count_at)));
+                ptr
+            } else if code == SHARED_CLONE {
+                let count = ins_iadd_imm(inout b, handle, count_at);
+                let one = ins_iconst(inout b, ty_i64(), 1);
+                let _ = ins_atomic_rmw(
+                    inout b,
+                    SHARED_ATOMIC_ADD,
+                    ty_i64(),
+                    mem_trusted(),
+                    count,
+                    one,
+                );
+                handle
+            } else if code == SHARED_COUNT {
+                let count = ins_iadd_imm(inout b, handle, count_at);
+                ins_atomic_load(inout b, ty_i64(), mem_trusted(), count)
+            } else {
+                let other = self.value(at64(in ops.as_slice(), 1));
+                let same = ins_icmp(inout b, cc_eq(), handle, other);
+                ins_uextend(inout b, ty_i64(), same)
+            }
         } else if kind == INST_PINNED_ADDRESS {
             // `call_function_into`'s intercept of `Pinned::address`: the
             // receiver's `ir_temp` copied as `expr` copies a struct, then
