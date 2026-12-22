@@ -124,12 +124,9 @@ fn linked_rust_closure_has_only_seed_packages() {
              `<crate>-seed` package instead (docs/maintenance/porting-a-crate.md)"
         );
     }
-    // The guard sees ports at all: vesper-beacon-arrow, outside the
-    // closure, is port-backed and links the port-backed vesper-beacon.
-    assert_eq!(
-        violations(&meta, "vesper-beacon-arrow"),
-        ["vesper-beacon", "vesper-beacon-arrow"]
-    );
+    // The guard sees ports at all: vesper-loom-cas, outside the
+    // closure, is port-backed.
+    assert_eq!(violations(&meta, "vesper-loom-cas"), ["vesper-loom-cas"]);
 }
 
 #[test]

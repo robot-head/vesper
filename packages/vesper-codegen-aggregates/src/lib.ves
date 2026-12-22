@@ -48,6 +48,7 @@ use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, span_r
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, put_program, read_program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir::vector::HOISTED_SLICE_IO;
 use self::room::{
     HALF,
     ROOM_ROWS,
@@ -62,7 +63,7 @@ use self::room::{
     room_new,
     scratch,
 };
-use self::temps::{graph_temporaries, mark_memory};
+use self::temps::{graph_temporaries, mark_memory, seq_borrows};
 pub use self::temps::{
     enum_words_none,
     type_holds_sequence,
@@ -86,6 +87,7 @@ const L_SCALAR: u8 = 0;
 const L_PRODUCT: u8 = 1;
 const L_ENUM: u8 = 2;
 const L_NICHE: u8 = 3;
+const L_SENTINEL: u8 = 4;
 
 // Function facts, by symbol.
 const FN_DEFINED: u32 = 1;
@@ -476,7 +478,7 @@ fn plain_data(inout e: Env, inout c: Ctx, ty: u32) -> bool {
 // `fip::is_box_type`: the built-in `Box[T]` (no handle drop plan runs here).
 pub fn is_box(in c: Ctx, ty: u32) -> bool {
     let node = c.types.node(ty);
-    c.world.box_active && node.kind == TyKind::Named && node.name == c.world.k.box_ && node.n == 1
+    node.kind == TyKind::Named && node.n == 1 && c.world.is_box_name(node.name)
 }
 
 fn arg_of(in c: Ctx, ty: u32, i: u64) -> u32 {
@@ -754,7 +756,7 @@ fn mentions_box(in c: Ctx, ty: u32, depth: u64) -> bool {
     }
     let node = c.types.node(ty);
     if node.kind == TyKind::Named {
-        if node.name == c.world.k.box_ {
+        if node.name == c.world.k.box_ || c.world.is_box_name(node.name) {
             return true;
         }
         for i in 0..w(node.n) {
@@ -1039,7 +1041,9 @@ fn field_at(
     if node.kind == L_PRODUCT {
         field_start = w(node.a);
         field_count = w(node.n);
-    } else if (node.kind == L_ENUM || node.kind == L_NICHE) && variant != NONE32 {
+    } else if (node.kind == L_ENUM || node.kind == L_NICHE || node.kind == L_SENTINEL)
+        && variant != NONE32
+    {
         let short = short_name(inout c.names, variant);
         let mut found = false;
         for variant_index in 0..w(node.n) {
@@ -1324,11 +1328,11 @@ fn pattern_binds(in p: Program, pattern: u64, inout r#out: ChunkSeq[u32]) {
 
 // The operand word positions of an instruction's argument list at `list_at`
 // (count, then 4 words per argument: pass, value, place root, path).
-fn arg_count(in p: Program, list_at: u64) -> u64 {
+pub fn arg_count(in p: Program, list_at: u64) -> u64 {
     p.op(list_at)
 }
 
-fn arg_word(list_at: u64, j: u64, slot: u64) -> u64 {
+pub fn arg_word(list_at: u64, j: u64, slot: u64) -> u64 {
     add(add(inc(list_at), j *% 4), slot)
 }
 
@@ -1342,7 +1346,7 @@ fn args_at(op: u8, operands: u64) -> u64 {
 }
 
 // `ir_inline::operands` of the instruction at global index `ii`.
-fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
+pub fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
     let inst = p.inst(ii);
     let operands = inst.a;
     let op = inst.op;
@@ -2571,7 +2575,7 @@ fn count_mentions(
 
 // `native_aggregates::plan`.
 pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms) {
-    if c.world.box_active {
+    if c.world.boxes_active() {
         for v in 0..g.nv {
             let value_ty = u32_at(in g.vty, v);
             if value_ty != NONE32 && mentions_box(in c, value_ty, 0) {
@@ -3643,8 +3647,14 @@ fn replace_step(
     }
 }
 
-// `fip::replace_drops` of a top-level graph: the (block, index) of every
-// write that frees what it replaces, as 1 by graph instruction.
+// What `replace_drops` says of a write: the place holds a value the write
+// frees, or a field some path may have moved out, which is safe to free only
+// where a move leaves the place empty.
+pub const REPLACE_HELD: u8 = 1;
+pub const REPLACE_MOVED_FIELD: u8 = 2;
+
+// `fip::replace_drops` of a top-level graph: what each write that frees what
+// it replaces replaces, by graph instruction.
 pub fn replace_drops(
     in e: Env,
     inout c: Ctx,
@@ -3758,14 +3768,17 @@ pub fn replace_drops(
             let ii = add(blk.i0, i);
             let inst = p.inst(ii);
             if inst.op == Op::Write && n32(p.op(inc(inst.a))) == e.s_eq {
-                let root = place_root(inout c.names, n32(p.op(inst.a)));
+                let place = n32(p.op(inst.a));
+                let root = place_root(inout c.names, place);
                 let li = syms.local_of(root);
                 if li != NONE32_64 {
                     let ci = u64_at(in cidx, li);
                     if u8_at(in borrowed, li) != 0
                         || (ci != NONE32_64 && u8_at(in state, ci) == 0)
                     {
-                        set8(inout r#out, ii -% g.i0, 1);
+                        set8(inout r#out, ii -% g.i0, REPLACE_HELD);
+                    } else if ci != NONE32_64 && has_dot(in c.names, place) {
+                        set8(inout r#out, ii -% g.i0, REPLACE_MOVED_FIELD);
                     }
                 }
             }
@@ -3875,7 +3888,7 @@ fn sole_jump(in uses: Uses, v: u64) -> bool {
 }
 
 // Whether the defaulted type is a scalar name with no arguments.
-fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
+pub fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
     let defaulted = default_type(inout c.types, ty);
     let node = c.types.node(defaulted);
     node.kind == TyKind::Named
@@ -3883,9 +3896,77 @@ fn scalar_result(in e: Env, inout c: Ctx, ty: u32) -> bool {
         && (scalar_name(in e, in c, node.name) || node.name == c.world.k.bool_)
 }
 
+// Whether block `block` of `g` holds an instruction that does not return.
+fn diverges(in c: Ctx, in p: Program, in g: G, block: u64) -> bool {
+    let row = p.block(add(g.b0, block));
+    for i in 0..row.ic {
+        if named0(in c, p.inst(add(row.i0, i)).ty, c.world.k.never) {
+            return true;
+        }
+    }
+    false
+}
+
+// The blocks a walk of `g` from the successors of `from` reaches without
+// entering `stop`. A path that diverges goes no further. With `leaves`, a
+// path that returns from the function counts as reaching `from`.
+fn reaches_past(
+    in c: Ctx,
+    in p: Program,
+    in g: G,
+    from: u64,
+    stop: u64,
+    target: u64,
+    leaves: bool,
+) -> bool {
+    let mut seen = filled8(g.nb, 0);
+    let mut queue = ChunkSeq::new[u32]();
+    let mut next_of = ChunkSeq::new[u32]();
+    queue.push(n32(from));
+    let mut at: u64 = 0;
+    loop {
+        if at >= queue.len() {
+            break;
+        }
+        let b = w(u32_at(in queue, at));
+        at = inc(at);
+        if diverges(in c, in p, in g, b) {
+            continue;
+        }
+        next_of.clear();
+        successors(in p, add(g.b0, b), inout next_of);
+        if leaves && next_of.is_empty() {
+            return true;
+        }
+        for k in 0..next_of.len() {
+            let to = w(u32_at(in next_of, k));
+            if to == target {
+                return true;
+            }
+            if to != stop && u8_at(in seen, to) == 0 {
+                set8(inout seen, to, 1);
+                queue.push(n32(to));
+            }
+        }
+    }
+    false
+}
+
+// Whether block `home` runs exactly once each time block `def` completes:
+// every path from `def` reaches `home` before it returns or re-enters `def`,
+// and no path from `home` reaches it again without passing `def`. A temporary
+// defined in `def` can then be dropped in `home`; a failure between the two
+// frees it on its own exit.
+fn runs_once_after(in c: Ctx, in p: Program, in g: G, def: u64, home: u64) -> bool {
+    !reaches_past(in c, in p, in g, def, home, def, true)
+        && !reaches_past(in c, in p, in g, home, def, home, false)
+}
+
 // `fip::temporary_drops`: each owned temporary as (block, index, value),
 // where it is dropped after instruction `index` of `block`, or at the
-// block's entry (`AT_ENTRY`).
+// block's entry (`AT_ENTRY`). A temporary is dropped in the block that
+// defines it, or in the one later block that borrows it, as when a later
+// argument's inlined call splits the block.
 pub fn temporary_drops(
     in e: Env,
     inout c: Ctx,
@@ -3991,6 +4072,7 @@ pub fn temporary_drops(
                 set8(inout produced, dest, 1);
             }
             borrows.clear();
+            let mut until = i;
             if inst.op == Op::Bind && p.op(inc(operands)) == Pat::Wild {
                 // A wildcard takes no ownership. Count the read as a borrow
                 // so an owned temporary is released after its last use.
@@ -4002,13 +4084,8 @@ pub fn temporary_drops(
                         borrows.push(n32(p.op(arg_word(at, j, 1))));
                     }
                 }
-            } else if inst.op == Op::Seq && scalar_result(in e, inout c, inst.ty) {
-                let at = inc(operands);
-                for j in 0..arg_count(in p, at) {
-                    if p.op(arg_word(at, j, 0)) == 0 && p.op(arg_word(at, j, 2)) == 0 {
-                        borrows.push(n32(p.op(arg_word(at, j, 1))));
-                    }
-                }
+            } else if inst.op == Op::Seq {
+                until = seq_borrows(in e, inout c, in p, in g, b, i, inout borrows);
             }
             ops.clear();
             push_operands(in p, ii, inout ops);
@@ -4026,7 +4103,7 @@ pub fn temporary_drops(
             for x in 0..borrows.len() {
                 let v = w(u32_at(in borrows, x));
                 if v < nv {
-                    uses.add_borrow(v, b, i);
+                    uses.add_borrow(v, b, until);
                 }
             }
             for y in 0..ops.len() {
@@ -4125,28 +4202,43 @@ pub fn temporary_drops(
             continue;
         }
         let mut ok = true;
-        let mut last = i;
-        let mut any = false;
+        // The block that drops the value: its own, or the one other block
+        // that borrows it.
+        let mut home = b;
         let mut entry = u64_at(in uses.bh, v);
         loop {
             if entry == NONE32_64 {
                 break;
             }
             let use_block = u64_at(in uses.eb, entry);
-            let use_inst = u64_at(in uses.ei, entry);
-            if use_block != b || (i != AT_ENTRY && use_inst <= i) {
+            if use_block == b {
+                ok = ok && (i == AT_ENTRY || u64_at(in uses.ei, entry) > i);
+            } else if home == b {
+                home = use_block;
+            } else if home != use_block {
                 ok = false;
             }
-            if !any || use_inst > last {
-                last = use_inst;
-            }
-            any = true;
             entry = u64_at(in uses.enext, entry);
         }
-        if !ok {
+        if !ok || (home != b && !runs_once_after(in c, in p, in g, b, home)) {
             continue;
         }
-        drop_blocks.push(b);
+        // After the last borrow there, or after the definition if none is.
+        let mut last = if home == b { i } else { 0 };
+        let mut any = false;
+        entry = u64_at(in uses.bh, v);
+        loop {
+            if entry == NONE32_64 {
+                break;
+            }
+            let use_inst = u64_at(in uses.ei, entry);
+            if u64_at(in uses.eb, entry) == home && (!any || use_inst > last) {
+                last = use_inst;
+                any = true;
+            }
+            entry = u64_at(in uses.enext, entry);
+        }
+        drop_blocks.push(home);
         drop_insts.push(last);
         drop_values.push(n32(v));
     }
@@ -4372,7 +4464,7 @@ fn enum_shape(inout e: Env, inout c: Ctx, inout sh: Shapes, ty0: u32) -> u64 {
 }
 
 fn shape_build(inout e: Env, inout c: Ctx, inout sh: Shapes, ty: u32) -> u64 {
-    if c.world.box_active && mentions_box(in c, ty, 0) {
+    if c.world.boxes_active() && mentions_box(in c, ty, 0) {
         return NONE32_64;
     }
     let layout = lay(inout e, inout c, ty);
@@ -4505,7 +4597,7 @@ const WIDE_WRITE_STEP: u64 = 6;
 // Whether a hoisted row's access code is a read `Wide` that is total
 // (`SeqOp::Hoisted(Access::Wide(w))` with `!w.write && w.total`).
 fn hoisted_wide_total_read(access: u64) -> bool {
-    if access < HOISTED_WIDE_ACCESS {
+    if access < HOISTED_WIDE_ACCESS || access >= HOISTED_SLICE_IO {
         return false;
     }
     let code = access -% HOISTED_WIDE_ACCESS;
@@ -4928,7 +5020,7 @@ fn scalar_plan(
     if !any {
         return plan_none();
     }
-    if c.world.box_active && mentions_box_anywhere(inout c, in g) {
+    if c.world.boxes_active() && mentions_box_anywhere(inout c, in g) {
         return plan_none();
     }
     let nl = g.lsym.len();
@@ -5363,7 +5455,7 @@ fn function_decisions(
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
         for i in 0..blk.ic {
-            if u8_at(in replaced, add(blk.i0 -% g.i0, i)) != 0 {
+            if u8_at(in replaced, add(blk.i0 -% g.i0, i)) == REPLACE_HELD {
                 put(inout o, "replace ");
                 push_decimal(inout o, b);
                 o.push(32);

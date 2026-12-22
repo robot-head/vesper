@@ -11,6 +11,7 @@
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{
     EffNode,
+    FAIL_NAME,
     TyKind,
     TyPass,
     Types,
@@ -45,6 +46,9 @@ pub copy struct Syms {
     trace: u32,
     box_: u32,
     box_new: u32,
+    // The shared prelude's `Shared`, one word like `Box`, or NONE32 in a
+    // world without it.
+    shared: u32,
     dyn_: u32,
     chunk_seq: u32,
     tiled_seq: u32,
@@ -74,12 +78,17 @@ pub copy struct Syms {
     isa: u32,
 }
 
-pub fn syms_new(inout names: Names) -> Syms {
+pub fn syms_new(inout names: Names, in world: World) -> Syms {
     Syms {
         fail: names.intern(in "Fail".as_bytes()),
         trace: names.intern(in "Trace".as_bytes()),
         box_: names.intern(in "Box".as_bytes()),
         box_new: names.intern(in "Box::new".as_bytes()),
+        shared: if world.shared_active {
+            world.k.shared
+        } else {
+            NONE32
+        },
         dyn_: names.intern(in "dyn".as_bytes()),
         chunk_seq: names.intern(in "ChunkSeq".as_bytes()),
         tiled_seq: names.intern(in "TiledSeq".as_bytes()),
@@ -546,7 +555,7 @@ pub fn fail_only(
         if effect.name == syms.fail {
             any_fail = true;
         }
-        let ok = (effect.name == syms.fail && effect.label == 0 && effect.n == 1)
+        let ok = (effect.name == syms.fail && effect.n == 1)
             || ((syms.is_capability(effect.name) || is_foreign(in names, effect.name))
                 && effect.label == 0
                 && effect.n == 0);
@@ -596,9 +605,9 @@ pub fn inline_fail_row(
         && !any_param_contains_function(inout types, in world, in func.params.as_slice())
 }
 
-// `inline_function_param`: a function with an empty (or foreign-only) effect
-// row that takes a function value, which the Rust walk expands in its caller
-// with the parameter bound to a tag (#5717).
+// `inline_function_param`: a function with a row of foreign effects and `Fail`
+// instances only (or an empty one) that takes a function value, which the
+// Rust walk expands in its caller with the parameter bound to a tag (#5717).
 pub fn inline_function_param(
     inout types: Types,
     in names: Names,
@@ -615,7 +624,9 @@ pub fn inline_function_param(
     }
     for i in 0..w(row.n) {
         let effect = types.effect_at(add(w(row.a), i));
-        if effect.label != 0 || !is_foreign(in names, effect.name) {
+        // A `Fail` is raised through the caller's own instances.
+        let fails = effect.n == 1 && names.spells(effect.name, in FAIL_NAME.as_bytes());
+        if effect.label != 0 || !(fails || is_foreign(in names, effect.name)) {
             return false;
         }
     }

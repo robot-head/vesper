@@ -59,8 +59,7 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | --- | --- |
 | Test all targets | Build-file sync check, Cranelift dependency checks, `aspect ci check-sh7-compiler`, and every Bazel test except the tags the other jobs own |
 | Self-host differentials | Tests tagged `self_host` |
-| Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, and tests tagged `stage2_gate` |
-| Stage 2 runner tests | Tests tagged `stage2_runner` |
+| Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, `aspect acceptance test-stage2-fixed-point`, `aspect acceptance test-stage2-runner --seed`, `aspect acceptance test-native-objects`, and tests tagged `stage2_gate` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
@@ -146,7 +145,8 @@ hand (`AGENTS.md`); leave hand dispatches to a maintainer.
 | Vesper ports (Linux n/N) | The port harness (`aspect acceptance test-port-harness`), sharded by `scripts/port-harness-plan.json` |
 | Platform validation complete | Requires the jobs above, accepting the ones the plan skipped |
 
-The native jobs run only host-specific coverage, with Cargo:
+The native jobs run only host-specific coverage, with Cargo and the linked
+`vesper`:
 
 - macOS: the direct-fiber ABI tests, the Pulse runtime and its kqueue
   host-driver and pool tests, the host replay of `@vesper/loom-tuf` (snapshots
@@ -156,12 +156,21 @@ The native jobs run only host-specific coverage, with Cargo:
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
   host-driver and pool tests, and COFF
   executables linked with MSVC (`scripts/windows/test-native-executables.ps1`).
+- Both: the Quarry store's disk bindings (`tests/platform/quarry-device`): the
+  directory lock, reads, writes, length changes, durable flushes and the
+  recovery of a committed record through `@vesper/quarry-durable`.
+- Both: the `@vesper/mapfile` file mappings (`tests/platform/mapfile`), built
+  and run with the linked `vesper`.
 - Both: the export ABI tier from `scripts/port-abi-plan.json`, which links
   Vesper-compiled Mach-O or COFF objects into Rust, so it depends on the
   host's object format and calling convention.
 
 Every step after the link sees the linked `vesper` as `VESPER_PORT_COMPILER`
 and runs it as `VESPER_NATIVE_BINARY` for the executable checks.
+
+A failed check does not skip the ones after it. Each step after `vesper`
+starts runs while the job is not cancelled and the link succeeded, and the job
+fails if any step fails, so one approved run reports every check.
 
 A pull request that changes only documentation, or only paths listed in
 `host_independent_paths` of `scripts/ci/platform_test_profiles.json`, skips

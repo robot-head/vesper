@@ -1,6 +1,6 @@
 # Library comparison coverage
 
-The eleven groups below cover 209 Cargo integration targets and the Loom TUF
+The ten groups below cover 192 Cargo integration targets and the Loom TUF
 executable suites. Inspect the [workspace](../../Cargo.toml) with
 `cargo metadata --locked --no-deps --format-version 1` to identify test
 targets and direct workspace consumers, including optional and development
@@ -28,7 +28,7 @@ bindings and independent comparison tests.
 
 ## Candidate coverage
 
-The common candidate for all eleven groups is
+The common candidate for all ten groups is
 [`80fba5c7f`](https://github.com/robot-head/vesper/tree/80fba5c7f00af051c8496b76e1a4f172cb558b1d).
 The [census at that revision](https://github.com/robot-head/vesper/blob/80fba5c7f00af051c8496b76e1a4f172cb558b1d/.aspect/rust-census.axl)
 summarizes comparisons across builds. Its counts describe individual suites.
@@ -62,7 +62,7 @@ Transport parameters and handshake transcripts exercise protocol state. Live pee
 | [`warp-bbr`](../../tools/warp-oracles/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
 | [`warp-shard`](../../tools/warp-oracles/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
 | [`warp-wheel`](../../tools/warp-oracles/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
-| [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `ffi_layout`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
+| [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
 
 - **warp-tls** — Compare transcripts, parameters and replay decisions against rustls. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper-test/warp-retry`, `@vesper/chorus-warp`, `@vesper/flux-tls`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`.
 - **warp** — Replay endpoint events, recovery and stream scheduling against Warp and Quinn. Retain allocation and Lean checks. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper/chorus-warp`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`, `@vesper/warp-streams`, `@vesper/warp-streams-replay`, `@vesper/warp-tls`.
@@ -78,7 +78,7 @@ Frame and QPACK byte comparisons cover encoding. Exercise cancellation and datag
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
+| [`prism-h3`](../../tools/warp-oracles/vesper-prism-h3/) | `port_differential`, `wtransport_interop` | — | — |
 
 - **prism-h3** — Compare H3 events, QPACK bytes and WebTransport streams with both adapters and independent peers. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper/chorus-warp`, `@vesper/prism-hpack`.
 
@@ -106,18 +106,6 @@ Codec and query comparisons cover individual kernels. Check Kafka wire behavior,
 - **flux** — Replay Kafka exchanges and compare durable state before and after restart and rescale. Loom callers include `@vesper/beacon-arrow-grpc`, `@vesper/beacon-arrow-ipc`.
 - **quarry** — Replay durable Flux state across crash recovery, concurrent transactions and direct I/O.
 
-## Beacon Arrow
-
-Column and wire comparisons need a live Collector round trip with compressed batches, TLS and backpressure.
-
-| Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
-| --- | --- | --- | --- |
-| [`beacon-arrow`](../../crates/vesper-beacon-arrow/) | `beacon_build`, `cbor_port`, `collector`, `grpc`, `grpc_secure`, `interoperability`, `lean_model`, `otap`, `otap_columns`, `otlp_complete`, `proto_port`, `span_stream_differential` | — | — |
-| [`beacon`](../../crates/vesper-beacon/) | `abba`, `behavior`, `divergence`, `exponential`, `histogram` | `beacon-arrow` | — |
-
-- **beacon-arrow** — Compare IPC columns, OTAP and OTLP wire data with independent readers and the Collector.
-- **beacon** — Check histogram encoding, aggregation, allocation and telemetry round trips. Loom callers include `@vesper/tool-traceparent`.
-
 ## Nexus
 
 Separate validation-only scripts from executable ones. Compare traps, resource lifetime and scheduling under tenant contention.
@@ -135,10 +123,8 @@ Validate SPIR-V interfaces and dispatch results. Software Vulkan leaves physical
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
 | [`ignis-shader`](../../crates/vesper-ignis-shader/) | `compile` | `ignis-vulkan` | — |
-| [`gpu-compute`](../../crates/vesper-gpu-compute/) | `broadphase`, `generation`, `kernels`, `runtime`, `spirv` | — | [config](../../crates/vesper-gpu-compute/flip-gate.json) |
 
 - **ignis-shader** — Validate generated SPIR-V and compare accepted inputs and layouts with naga. Loom callers include `@vesper/ignis-vulkan`.
-- **gpu-compute** — Match every compiled shader interface and dispatched output on validated Vulkan. Loom callers include `@vesper-test/ignis-present`.
 
 ## Ignis Vulkan
 
