@@ -1243,6 +1243,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
     ),
     (
+        "vesper-ebpf",
+        "@vesper/ebpf, the eBPF instruction set, helpers, program descriptions, BTF tables, verifier and interpreter in Vesper, built under Stage 2 as a dependency of @vesper/ebpf-check, @vesper/ebpf-load and @vesper/ebpf-backend; replayed by tests/goldens/ebpf (the Rust crate retired)",
+    ),
+    (
+        "vesper-ebpf-host",
+        "@vesper/ebpf-host, the eBPF assembler, CO-RE relocation, BTF and ELF writers, mitigator program and interpreter environment in Vesper, tested by tests/goldens/ebpf-host (no Stage 2 object: nothing links it)",
+    ),
+    (
         "vesper-resonance",
         "@vesper/resonance, the SVF kernel, PID controller, delay-compensated graph runner and schedule compiler, confinement verifier, parameter events, SIMD tile kernels, lease frames and delay slabs of Vesper Resonance in Vesper, a dependency of @vesper/backend-checks, @vesper/fusion-api and @vesper/resonance-rt; its Rust tests are replayed from tests/goldens/resonance and its realtime verifier check is `aspect acceptance test-resonance-realtime` (the Rust crate retired)",
     ),

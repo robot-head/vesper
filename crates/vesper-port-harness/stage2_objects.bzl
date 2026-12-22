@@ -20,7 +20,6 @@ STAGE2_OBJECTS = [
     "atoms",
     "beacon",
     "bench",
-    "ebpf",
     "flux",
     "fnptrs",
     "forge",
