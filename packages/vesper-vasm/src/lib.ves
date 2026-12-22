@@ -32,6 +32,8 @@ const ERROR_POINTER_LAYOUT: u64 = 14;
 const ERROR_TARGET: u64 = 15;
 const ERROR_PARAMETERS: u64 = 16;
 const ERROR_MODULE: u64 = 17;
+const ERROR_TAG: u64 = 18;
+const ERROR_POINTER_ALIGN: u64 = 19;
 
 // The scalar types of fields, parameters and results: unsigned then signed
 // integers, each in order of size, then `usize`.
@@ -44,6 +46,8 @@ const LETTERS: u8 = 26;
 const NO_LAYOUT: u64 = 18446744073709551615;
 const NOT_FOUND: u64 = 18446744073709551615;
 const POINTER_FIELD_BYTES: u64 = 8;
+// The alignment the memory of a layout passed by pointer is sure to have.
+const POINTER_ALIGN_BYTES: u64 = 8;
 
 // How a parameter is passed.
 const PASS_VALUE: u64 = 0;
@@ -67,6 +71,13 @@ const NO_REGISTER: u64 = 255;
 const GENERAL_REGISTERS: u64 = 32;
 const BITS_32: u64 = 32;
 const BITS_64: u64 = 64;
+const BITS_16: u64 = 16;
+const BITS_128: u64 = 128;
+// An operand is kept as its first and end token.
+const OPERAND_WORDS: u64 = 2;
+// The `j.` of a conditional jump, and the `.u` of a width tag.
+const JUMP_PREFIX_BYTES: u64 = 2;
+const TAG_PREFIX_BYTES: u64 = 2;
 
 // Mnemonics the lowering treats apart, each a space-separated list.
 const IMPLICIT_OPERANDS: Str = "cpuid rdtsc wrpkru rdpkru";
@@ -74,6 +85,10 @@ const X86_TWO_OPERAND: Str = "add or adc sbb and sub xor";
 const CALLS: Str = "call bl blr";
 const X86_STORE_CONTROL: Str = "stmxcsr fnstcw";
 const X86_LOAD_CONTROL: Str = "ldmxcsr fldcw";
+// The control words, by their size, and the moves of a vector register.
+const CONTROL_32: Str = "stmxcsr ldmxcsr";
+const CONTROL_16: Str = "fnstcw fldcw";
+const VECTOR_MOVES: Str = "movdqa movdqu";
 const SIGILS: Str = ">> !! ~~";
 const ROLE_KINDS: Str = "in out inout pin scratch";
 const REGISTER_LISTS: Str = "clobbers preserves";
@@ -119,6 +134,7 @@ copy struct Layout {
     name: Range,
     first: u64,
     count: u64,
+    align: u64,
     line: u64,
 }
 
@@ -288,6 +304,16 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             in source,
             at,
             in " is passed by pointer, so every field of it must be 8 bytes",
+        );
+    } else if e.code == ERROR_TAG {
+        put_quoted(inout m, in "", in source, at, in " has a width that is not supported");
+    } else if e.code == ERROR_POINTER_ALIGN {
+        put_quoted(
+            inout m,
+            in "layout ",
+            in source,
+            at,
+            in " is passed by pointer, so its alignment can be at most 8",
         );
     } else if e.code == ERROR_TARGET {
         put(inout m, in "the targets are x86_64 (sysv, win64) and aarch64 (aapcs64)");
@@ -558,7 +584,7 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     expect(inout file, in source, in ",");
     expect(inout file, in source, in "align");
     expect(inout file, in source, in "=");
-    let _ = number(inout file, in source);
+    let declared = number(inout file, in source);
     expect(inout file, in source, in ")");
     expect(inout file, in source, in "{");
     let first = file.fields.len();
@@ -592,7 +618,15 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     if count == 0 || size != round_up(end, align) {
         refuse_token(ERROR_LAYOUT, name);
     }
-    file.layouts.push(Layout { name: range_of(name), first, count, line: name.line });
+    file.layouts
+        .push(Layout { name: range_of(name), first, count, align: declared, line: name.line });
+}
+
+fn declared_align(in file: File, layout: u64) -> u64 {
+    match file.layouts.try_get(layout) {
+        Option::Some(row) => row.align,
+        Option::None => 0,
+    }
 }
 
 // Whether every field of `layout` is eight bytes, so that a routine given a
@@ -648,6 +682,9 @@ fn parse_param(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         }
         if !lends_in_place(in file, layout) {
             refuse_token(ERROR_POINTER_LAYOUT, target);
+        }
+        if declared_align(in file, layout) > POINTER_ALIGN_BYTES {
+            refuse_token(ERROR_POINTER_ALIGN, target);
         }
         let pass = if mutable {
             PASS_INOUT_POINTER
@@ -992,7 +1029,7 @@ fn put_function(
                 if param.pass == PASS_INOUT_POINTER {
                     put(inout f, in "nocapture inout ");
                 } else if param.pass == PASS_POINTER {
-                    put(inout f, in "nocapture ");
+                    put(inout f, in "nocapture in ");
                 }
                 put_range(inout f, in source, param.name);
                 put(inout f, in ": ");
@@ -1152,13 +1189,13 @@ struct Statement {
 }
 
 fn operand_count(in s: Statement) -> u64 {
-    s.operands.len() / 2
+    s.operands.len() / OPERAND_WORDS
 }
 
 fn operand(in s: Statement, i: u64) -> Range {
     Range {
-        start: s.operands.try_get(i *% 2).unwrap_or(0),
-        end: s.operands.try_get((i *% 2) +% 1).unwrap_or(0),
+        start: s.operands.try_get(i *% OPERAND_WORDS).unwrap_or(0),
+        end: s.operands.try_get((i *% OPERAND_WORDS) +% 1).unwrap_or(0),
     }
 }
 
@@ -1203,7 +1240,7 @@ fn split_width(in source: Slice[u8], token: Token) -> (Range, u64) {
         return (whole, 0);
     }
     let mut width: u64 = 0;
-    for i in (dot +% 2)..token.end {
+    for i in (dot +% TAG_PREFIX_BYTES)..token.end {
         let digit = digit_of(byte_at(in source, i));
         if digit >= DECIMAL {
             return (whole, 0);
@@ -1213,10 +1250,31 @@ fn split_width(in source: Slice[u8], token: Token) -> (Range, u64) {
     if width == 0 {
         (whole, 0)
     } else if kind == ASCII_LOWER_F {
-        // A float width names no register view.
-        (Range { start: token.start, end: dot }, 0)
+        // A 64-bit float tag names no register view. Another one stays in
+        // the mnemonic, which the assembler does not know.
+        if width == BITS_64 {
+            (Range { start: token.start, end: dot }, 0)
+        } else {
+            (whole, 0)
+        }
     } else {
         (Range { start: token.start, end: dot }, width)
+    }
+}
+
+// Whether the mnemonic `name` can act on `width` bits: a width the lowering
+// gave no meaning would be dropped, and the access widened.
+fn width_fits(in source: Slice[u8], name: Range, width: u64) -> bool {
+    if width == 0 {
+        true
+    } else if listed(in source, name, in CONTROL_32) != NOT_FOUND {
+        width == BITS_32
+    } else if listed(in source, name, in CONTROL_16) != NOT_FOUND {
+        width == BITS_16
+    } else if listed(in source, name, in VECTOR_MOVES) != NOT_FOUND {
+        width == BITS_128
+    } else {
+        width == BITS_32 || width == BITS_64
     }
 }
 
@@ -1292,6 +1350,9 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
         operands.push(stop);
     }
     let (name, width) = split_width(in source, mnemonic);
+    if !width_fits(in source, name, width) {
+        refuse_token(ERROR_TAG, mnemonic);
+    }
     Statement { spine, mnemonic, name, width, operands, place, written }
 }
 
@@ -1342,7 +1403,15 @@ fn put_register(
     width: u64,
 ) eff [Fail[VasmError]] {
     let (number, bits) = register_of(target, in source, at);
-    if number >= GENERAL_REGISTERS || width == 0 {
+    if number == NO_REGISTER || width == 0 {
+        put_range(inout r#out, in source, at);
+        return;
+    }
+    // Only a general register has a narrower view.
+    if number >= GENERAL_REGISTERS {
+        if width != bits {
+            refuse(ERROR_WIDTH, 0, at);
+        }
         put_range(inout r#out, in source, at);
         return;
     }
@@ -1584,12 +1653,16 @@ fn put_destinations(
 
 fn put_mnemonic(inout r#out: ChunkSeq[u8], in source: Slice[u8], target: u64, at: Range) {
     let conditional = target != TARGET_AAPCS64
-        && (at.end -% at.start) > 2
+        && (at.end -% at.start) > JUMP_PREFIX_BYTES
         && byte_at(in source, at.start) == ASCII_LOWER_J
         && byte_at(in source, at.start +% 1) == ASCII_DOT;
     if conditional {
         put(inout r#out, in "j");
-        put_range(inout r#out, in source, Range { start: at.start +% 2, end: at.end });
+        put_range(
+            inout r#out,
+            in source,
+            Range { start: at.start +% JUMP_PREFIX_BYTES, end: at.end },
+        );
     } else {
         put_range(inout r#out, in source, at);
     }
