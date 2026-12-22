@@ -183,6 +183,7 @@ use self::loader::{
     encode_checked_graph,
     encode_discovered_graph_generated,
     encode_library_export_graph,
+    mount_sys_modules,
     standalone_lint_graph,
 };
 pub use self::loader::{
@@ -624,6 +625,49 @@ fn graph_bytes(
             encode_checked_graph(in graph, in os, in root_extra, traits, workers, inout detail)
         },
     }
+}
+
+// The targets a `[vsys.<name>]` module is read for when the lowering
+// discovers the package graph itself.
+const WASM_MODULE_TARGET: Str = "wasm32-wasip2";
+const NATIVE_MODULE_TARGET: Str = "x86_64-unknown-linux-gnu";
+const MODULE_MOUNT_FAILED: Str = "a `[vsys.<name>]` module does not read for this target; `vesper check` reports why";
+
+// The encoded graph of the package at `root_dir`, with its `[vsys.<name>]`
+// modules mounted for `triple`.
+fn mounted_graph_bytes(
+    in root_dir: Slice[u8],
+    in triple: Slice[u8],
+    inout detail: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut graph = discover_package_graph(in root_dir)?;
+    if !mount_sys_modules(inout graph, in triple) {
+        detail.extend(in MODULE_MOUNT_FAILED.as_bytes());
+        return Option::None;
+    }
+    encode_checked_graph(
+        in graph,
+        in "".as_bytes(),
+        in NO_ROOT_EXTRA.as_bytes(),
+        true,
+        true,
+        inout detail,
+    )
+}
+
+// `mounted_graph_bytes` with the loader's scratch freed, as
+// `load_graph_compact_with` does.
+fn load_mounted_graph_compact(
+    in root_dir: Slice[u8],
+    in triple: Slice[u8],
+    inout detail: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let scratch = reserve_heap_slab(LOAD_KEEP_BYTES);
+    if scratch == 0 {
+        return mounted_graph_bytes(in root_dir, in triple, inout detail);
+    }
+    let encoded = mounted_graph_bytes(in root_dir, in triple, inout detail)?;
+    keep_encoded_graph(sink encoded, scratch)
 }
 
 fn load_graph_compact_with(
@@ -3084,13 +3128,16 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
     let native = target == LowerTarget::Native;
     let mut detail = ChunkSeq::new[u8]();
-    let encoded = match load_graph_compact(
+    // Both native and Wasm need the scoped-worker declaration during type
+    // checking, including builds with a sequential schedule.
+    let module_target = if native {
+        NATIVE_MODULE_TARGET
+    } else {
+        WASM_MODULE_TARGET
+    };
+    let encoded = match load_mounted_graph_compact(
         in root_dir.as_bytes(),
-        in "".as_bytes(),
-        true,
-        // Both native and Wasm need the scoped-worker declaration during
-        // type checking, including builds with a sequential schedule.
-        true,
+        in module_target.as_bytes(),
         inout detail,
     ) {
         Option::Some(b) => b,
