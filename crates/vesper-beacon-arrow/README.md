@@ -307,16 +307,23 @@ exercise the Vesper packages through their generated native bindings.
   answers a certificate request through `tls_feed_identified`. Keys are
   PKCS#8 PEM. `tests/executable/beacon-tls` runs the two ends against each
   other and feeds the server hellos recorded from OpenSSL.
-* `vesper/transport` runs `vesper/grpc` over TCP on Linux and macOS, without
-  TLS. `server` has a receiver: `receiver_listen`, then `receiver_step` in a
-  loop and `receiver_take` for what arrived, a decoded batch for each OTAP
-  stream message and the request bytes for each OTLP export. Its
-  `ReceiverConfig` sets the message limit, the queue depth, the admission
-  timeout, the bearer tokens and the response compression. A connection
-  carries one stream at a time. `client` has a `Sender` for the OTAP stream of
-  one signal and an `Exporter` for OTLP requests; each has a blocking call and
-  a step that does not block. `tests/executable/beacon-transport` runs both
-  ends over loopback and replays the bytes a tonic client sends.
+* `vesper/transport` runs `vesper/grpc` over TCP on Linux and macOS, in
+  cleartext or over TLS 1.3. `server` has a receiver: `receiver_listen`, then
+  `receiver_step` in a loop and `receiver_take` for what arrived, a decoded
+  batch for each OTAP stream message and the request bytes for each OTLP
+  export. Its `ReceiverConfig` sets the message limit, the queue depth, the
+  admission timeout, the bearer tokens and the response compression.
+  `receiver_secure` makes it serve TLS with `vesper/tls`, and
+  `receiver_require_clients` makes it demand a client certificate. A
+  connection carries one stream at a time. `client` has a `Sender` for the
+  OTAP stream of one signal and an `Exporter` for OTLP requests; each has a
+  blocking call and a step that does not block. `sender_secure`,
+  `sender_identify` and `sender_authorize`, and their `exporter_` forms, set
+  the trusted roots and server name, the client certificate and the bearer
+  token before the first call. A token goes over cleartext only when the
+  caller allows it. `tests/executable/beacon-transport` runs both ends over
+  loopback, in cleartext and over TLS with client certificates and a token,
+  and replays the bytes a tonic client sends.
 
 Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback

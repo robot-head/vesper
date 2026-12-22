@@ -797,7 +797,7 @@ fn batch_input_matches_otap_header_policies_and_resets_after_errors() {
     for policy in [
         BatchPolicy::Reject,
         BatchPolicy::KeepRaw,
-        BatchPolicy::Decode,
+        BatchPolicy::DecodeHeaders,
     ] {
         for max_bytes in [
             0,
@@ -814,7 +814,7 @@ fn batch_input_matches_otap_header_policies_and_resets_after_errors() {
             let headers = match policy {
                 BatchPolicy::Reject => HeaderPolicy::Reject,
                 BatchPolicy::KeepRaw => HeaderPolicy::KeepRaw { max_bytes },
-                BatchPolicy::Decode => HeaderPolicy::Decode {
+                BatchPolicy::DecodeHeaders => HeaderPolicy::Decode {
                     max_bytes,
                     max_table_size: DEFAULT_HPACK_TABLE_BYTES,
                 },
@@ -883,7 +883,7 @@ fn batch_input_matches_otap_header_policies_and_resets_after_errors() {
 #[test]
 fn batch_input_rolls_back_headers_and_partial_payloads() {
     let mut input = BatchInput::new(
-        BatchPolicy::Decode,
+        BatchPolicy::DecodeHeaders,
         DEFAULT_HPACK_TABLE_BYTES as u64,
         MAX_MESSAGE,
     );
@@ -976,7 +976,7 @@ fn grpc_batches_feed_the_vesper_ipc_receiver_without_host_protobuf_decoding() {
     const LOGS: u64 = 3;
     let l = DecodeLimits::default();
     let mut input = BatchInput::new(
-        BatchPolicy::Decode,
+        BatchPolicy::DecodeHeaders,
         DEFAULT_HPACK_TABLE_BYTES as u64,
         MAX_MESSAGE,
     );

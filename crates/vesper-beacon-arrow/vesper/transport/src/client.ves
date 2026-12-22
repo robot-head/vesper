@@ -3,13 +3,14 @@
 use @vesper/beacon-arrow-grpc::{
     Call,
     Exchange,
+    INSECURE_AUTH,
     Service,
     WAIT_CREDIT,
     WAIT_STATUS,
     call_compression,
     call_drain,
     call_dynamic,
-    call_export_request,
+    call_export_request_bearer,
     call_export_response,
     call_feed,
     call_grpc_status,
@@ -17,6 +18,7 @@ use @vesper/beacon-arrow-grpc::{
     call_ready,
     call_reopen,
     call_take_message,
+    exchange_cleartext,
     exchange_configure,
     exchange_disconnect,
     exchange_flush,
@@ -26,6 +28,17 @@ use @vesper/beacon-arrow-grpc::{
     exchange_status_code,
     exchange_status_message,
     exchange_step,
+    exchange_step_bearer,
+};
+use self::security::{
+    Security,
+    secured,
+    security_deliver,
+    security_identify,
+    security_new,
+    security_send,
+    security_start,
+    security_trust,
 };
 use self::socket::{
     Address,
@@ -47,6 +60,9 @@ pub const SEND_UNREACHABLE: u64 = 100;
 pub const SEND_LOST: u64 = 101;
 pub const SEND_BROKEN: u64 = 102;
 pub const SEND_TIMEOUT: u64 = 103;
+// The receiver's certificate or handshake was not accepted, or it refused
+// this end's.
+pub const SEND_UNTRUSTED: u64 = 104;
 
 const OK: u64 = 0;
 const READ_BYTES: u64 = 65536;
@@ -61,10 +77,17 @@ struct Link {
     pending: ChunkSeq[u8],
     sent: u64,
     set: WaitSet,
+    security: Security,
 }
 
 fn link_new() -> Link {
-    Link { fd: -1, pending: ChunkSeq::new[u8](), sent: 0, set: wait_set() }
+    Link {
+        fd: -1,
+        pending: ChunkSeq::new[u8](),
+        sent: 0,
+        set: wait_set(),
+        security: security_new(),
+    }
 }
 
 fn link_close(inout conn.{fd, pending, sent}: Link) eff [Ffi[BeaconNet]] {
@@ -74,24 +97,61 @@ fn link_close(inout conn.{fd, pending, sent}: Link) eff [Ffi[BeaconNet]] {
     conn.sent = 0;
 }
 
-fn link_open(inout conn.{fd}: Link, in address: Address, timeout_ms: i32) -> bool
-    eff [Ffi[BeaconNet]] {
+// Connect, and start the handshake on a secure connection.
+fn link_open(
+    inout conn.{fd, pending, security, sent}: Link,
+    in address: Address,
+    timeout_ms: i32,
+) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     match socket_connect(in address, timeout_ms) {
         Result::Ok(fd) => {
             conn.fd = fd;
-            true
         },
-        Result::Err(_) => false,
+        Result::Err(_) => return SEND_UNREACHABLE,
     }
+    if !security_start(inout conn.security) {
+        link_close(inout conn);
+        return SEND_UNTRUSTED;
+    }
+    OK
 }
 
 // Send what is queued and read what arrived.
 fn link_move(
-    inout conn.{fd, pending, sent}: Link,
+    inout conn.{fd, pending, security, sent}: Link,
     in frames: Slice[u8],
     inout input: ChunkSeq[u8],
-) -> bool eff [Ffi[BeaconNet]] {
-    conn.pending.extend(in frames);
+) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    if !security_send(inout conn.security, in frames, inout conn.pending) {
+        return SEND_UNTRUSTED;
+    }
+    if !link_transmit(inout conn) {
+        return SEND_LOST;
+    }
+    let mut arrived = ChunkSeq::new[u8]();
+    match socket_receive(conn.fd, inout arrived, READ_BYTES) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return SEND_LOST,
+    }
+    if arrived.is_empty() {
+        return OK;
+    }
+    if !security_deliver(
+        inout conn.security,
+        in arrived.as_slice(),
+        inout input,
+        inout conn.pending,
+    ) {
+        return SEND_UNTRUSTED;
+    }
+    // A handshake answers at once.
+    if !link_transmit(inout conn) {
+        return SEND_LOST;
+    }
+    OK
+}
+
+fn link_transmit(inout conn.{fd, pending, sent}: Link) -> bool eff [Ffi[BeaconNet]] {
     match socket_transmit(conn.fd, in conn.pending.as_slice(), inout conn.sent) {
         Result::Ok(_) => {},
         Result::Err(_) => return false,
@@ -100,14 +160,11 @@ fn link_move(
         conn.pending.clear();
         conn.sent = 0;
     }
-    match socket_receive(conn.fd, inout input, READ_BYTES) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false,
-    }
+    true
 }
 
 // Sleep until the socket has something for us, or briefly.
-fn link_wait(inout conn.{fd, pending, sent, set}: Link) eff [Ffi[BeaconNet]] {
+fn link_wait(inout conn.{fd, pending, sent, set.items}: Link) eff [Ffi[BeaconNet]] {
     wait_clear(inout conn.set);
     let _ = wait_add(inout conn.set, conn.fd, true, conn.sent < conn.pending.len());
     let _ = wait_poll(inout conn.set, POLL_MS);
@@ -120,6 +177,8 @@ pub struct Sender {
     timeout_ms: u64,
     started_ms: u64,
     sending: bool,
+    token: ChunkSeq[u8],
+    allow_insecure: bool,
 }
 
 // A sender of OTAP batches to one Arrow service. It connects on the first
@@ -142,8 +201,49 @@ pub fn sender_new(
         return Option::None;
     }
     Option::Some(
-        Sender { address, exchange, conn: link_new(), timeout_ms, started_ms: 0, sending: false },
+        Sender {
+            address,
+            exchange,
+            conn: link_new(),
+            timeout_ms,
+            started_ms: 0,
+            sending: false,
+            token: ChunkSeq::new[u8](),
+            allow_insecure: false,
+        },
     )
+}
+
+// Connect with TLS, trusting the certificate authorities of `roots_pem` for a
+// receiver that names itself `server_name`. Call it before the first batch.
+// False if the bundle holds none.
+pub fn sender_secure(
+    inout s.{conn.security.roots, conn.security.secure, conn.security.server_name}: Sender,
+    in server_name: Slice[u8],
+    in roots_pem: Slice[u8],
+) -> bool {
+    security_trust(inout s.conn.security, in server_name, in roots_pem)
+}
+
+// Present this certificate chain and key, both PEM, to a receiver that asks.
+pub fn sender_identify(
+    inout s.{conn.security.proof}: Sender,
+    in cert_pem: Slice[u8],
+    in key_pem: Slice[u8],
+) -> bool {
+    security_identify(inout s.conn.security, in cert_pem, in key_pem)
+}
+
+// Send `token` as the bearer token of every call. Over cleartext a call is
+// refused unless `allow_insecure`.
+pub fn sender_authorize(
+    inout s.{allow_insecure, token}: Sender,
+    in token: Slice[u8],
+    allow_insecure: bool,
+) {
+    s.token.clear();
+    s.token.extend(in token);
+    s.allow_insecure = allow_insecure;
 }
 
 pub fn sender_close(
@@ -168,19 +268,29 @@ fn sender_fail(
 pub fn sender_step(
     inout s.{
         address,
+        allow_insecure,
         conn.fd,
         conn.pending,
+        conn.security,
         conn.sent,
         exchange,
         sending,
         started_ms,
-        timeout_ms
+        timeout_ms,
+        token
     }: Sender,
     in batch: Slice[u8],
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    if !s.token.is_empty() && !s.allow_insecure && !secured(in s.conn.security) {
+        return INSECURE_AUTH;
+    }
     if s.conn.fd < 0 {
-        if !link_open(inout s.conn, in s.address, wrapping_i32(s.timeout_ms)) {
-            return SEND_UNREACHABLE;
+        if !secured(in s.conn.security) {
+            exchange_cleartext(inout s.exchange);
+        }
+        let opened = link_open(inout s.conn, in s.address, wrapping_i32(s.timeout_ms));
+        if opened != OK {
+            return opened;
         }
         if exchange_retired(in s.exchange) && exchange_reconnect(inout s.exchange) != OK {
             return sender_fail(inout s, SEND_BROKEN);
@@ -193,30 +303,98 @@ pub fn sender_step(
     }
     let preface = exchange_flush(inout s.exchange, true);
     let mut input = ChunkSeq::new[u8]();
-    if !link_move(inout s.conn, in preface.as_slice(), inout input) {
-        return sender_fail(inout s, SEND_LOST);
+    let moved = link_move(inout s.conn, in preface.as_slice(), inout input);
+    if moved != OK {
+        return sender_fail(inout s, moved);
     }
-    let code = exchange_step(
-        inout s.exchange,
-        in batch,
-        in input.as_slice(),
-        (now -% s.started_ms) *% NANOS_PER_MILLI,
-    );
+    let code = sender_advance(inout s, in batch, in input.as_slice(), now);
     let frames = exchange_flush(inout s.exchange, true);
     let mut late = ChunkSeq::new[u8]();
-    if !link_move(inout s.conn, in frames.as_slice(), inout late) {
-        return sender_fail(inout s, SEND_LOST);
+    let settled = link_move(inout s.conn, in frames.as_slice(), inout late);
+    if settled != OK {
+        return sender_fail(inout s, settled);
     }
     if !late.is_empty() {
-        let fed = exchange_step(
-            inout s.exchange,
-            in batch,
-            in late.as_slice(),
-            (now -% s.started_ms) *% NANOS_PER_MILLI,
-        );
+        let fed = sender_advance(inout s, in batch, in late.as_slice(), now);
         return sender_settle(inout s, fed);
     }
     sender_settle(inout s, code)
+}
+
+fn sender_advance(
+    inout s.{
+        exchange.authority,
+        exchange.batch_id,
+        exchange.call.accepts,
+        exchange.call.block,
+        exchange.call.body,
+        exchange.call.can_index,
+        exchange.call.checked,
+        exchange.call.connection,
+        exchange.call.consumed,
+        exchange.call.control,
+        exchange.call.credit,
+        exchange.call.cursor,
+        exchange.call.decoder,
+        exchange.call.delivered,
+        exchange.call.dynamic,
+        exchange.call.error,
+        exchange.call.half_closed,
+        exchange.call.has_message,
+        exchange.call.inbound,
+        exchange.call.incoming,
+        exchange.call.indexed,
+        exchange.call.initial,
+        exchange.call.last_stream,
+        exchange.call.max_message,
+        exchange.call.max_payload,
+        exchange.call.message,
+        exchange.call.offset,
+        exchange.call.outbound,
+        exchange.call.pending,
+        exchange.call.permit,
+        exchange.call.preface_bytes,
+        exchange.call.protected,
+        exchange.call.reader,
+        exchange.call.ready,
+        exchange.call.reason,
+        exchange.call.reply_started,
+        exchange.call.reset_table,
+        exchange.call.response,
+        exchange.call.route,
+        exchange.call.server,
+        exchange.call.settings,
+        exchange.call.started,
+        exchange.call.status,
+        exchange.call.unsent,
+        exchange.clear,
+        exchange.coding,
+        exchange.retired,
+        exchange.service,
+        exchange.status_code,
+        exchange.status_message,
+        exchange.streams_opened,
+        exchange.timeout_ns,
+        exchange.waiting,
+        started_ms,
+        token
+    }: Sender,
+    in batch: Slice[u8],
+    in plaintext: Slice[u8],
+    now: u64,
+) -> u64 eff [Ffi[Crypto]] {
+    let elapsed = (now -% s.started_ms) *% NANOS_PER_MILLI;
+    if s.token.is_empty() {
+        exchange_step(inout s.exchange, in batch, in plaintext, elapsed)
+    } else {
+        exchange_step_bearer(
+            inout s.exchange,
+            in batch,
+            in plaintext,
+            elapsed,
+            in s.token.as_slice(),
+        )
+    }
 }
 
 // An acknowledged batch answers with the status the receiver gave it.
@@ -247,14 +425,17 @@ pub fn sender_status_message(in s: Sender) -> ChunkSeq[u8] {
 pub fn sender_send(
     inout s.{
         address,
+        allow_insecure,
         conn.fd,
         conn.pending,
+        conn.security,
         conn.sent,
-        conn.set,
+        conn.set.items,
         exchange,
         sending,
         started_ms,
-        timeout_ms
+        timeout_ms,
+        token
     }: Sender,
     in batch: Slice[u8],
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
@@ -280,6 +461,8 @@ pub struct Exporter {
     requested: bool,
     // The stream of the last export has to be left before the next.
     used: bool,
+    token: ChunkSeq[u8],
+    allow_insecure: bool,
     pub response: ChunkSeq[u8],
 }
 
@@ -306,8 +489,37 @@ pub fn exporter_new(
         started_ms: 0,
         requested: false,
         used: false,
+        token: ChunkSeq::new[u8](),
+        allow_insecure: false,
         response: ChunkSeq::new[u8](),
     }
+}
+
+// As `sender_secure`, `sender_identify` and `sender_authorize`.
+pub fn exporter_secure(
+    inout e.{conn.security.roots, conn.security.secure, conn.security.server_name}: Exporter,
+    in server_name: Slice[u8],
+    in roots_pem: Slice[u8],
+) -> bool {
+    security_trust(inout e.conn.security, in server_name, in roots_pem)
+}
+
+pub fn exporter_identify(
+    inout e.{conn.security.proof}: Exporter,
+    in cert_pem: Slice[u8],
+    in key_pem: Slice[u8],
+) -> bool {
+    security_identify(inout e.conn.security, in cert_pem, in key_pem)
+}
+
+pub fn exporter_authorize(
+    inout e.{allow_insecure, token}: Exporter,
+    in token: Slice[u8],
+    allow_insecure: bool,
+) {
+    e.token.clear();
+    e.token.extend(in token);
+    e.allow_insecure = allow_insecure;
 }
 
 pub fn exporter_close(
@@ -332,25 +544,29 @@ fn exporter_fail(
 pub fn exporter_step(
     inout e.{
         address,
+        allow_insecure,
         authority,
         call,
         compression,
         conn.fd,
         conn.pending,
+        conn.security,
         conn.sent,
         max_message,
         requested,
         response,
         started_ms,
         timeout_ms,
+        token,
         used
     }: Exporter,
     service: Service,
     in request: Slice[u8],
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     if e.conn.fd < 0 {
-        if !link_open(inout e.conn, in e.address, wrapping_i32(e.timeout_ms)) {
-            return SEND_UNREACHABLE;
+        let opened = link_open(inout e.conn, in e.address, wrapping_i32(e.timeout_ms));
+        if opened != OK {
+            return opened;
         }
         e.started_ms = socket_now_ms();
     }
@@ -367,11 +583,14 @@ pub fn exporter_step(
             if !e.compression.is_empty() {
                 let _ = call_compression(inout e.call, in e.compression.as_slice());
             }
-            let sent = call_export_request(
+            let sent = call_export_request_bearer(
                 inout e.call,
                 service,
                 in e.authority.as_slice(),
                 in request,
+                in e.token.as_slice(),
+                secured(in e.conn.security),
+                e.allow_insecure,
             );
             if sent != OK {
                 return exporter_fail(inout e, sent);
@@ -388,8 +607,9 @@ pub fn exporter_step(
         frames.extend(in frame.as_slice());
     }
     let mut input = ChunkSeq::new[u8]();
-    if !link_move(inout e.conn, in frames.as_slice(), inout input) {
-        return exporter_fail(inout e, SEND_LOST);
+    let moved = link_move(inout e.conn, in frames.as_slice(), inout input);
+    if moved != OK {
+        return exporter_fail(inout e, moved);
     }
     if !input.is_empty() && call_feed(inout e.call, in input.as_slice()) != OK {
         return exporter_fail(inout e, SEND_BROKEN);
@@ -417,18 +637,21 @@ pub fn exporter_step(
 pub fn exporter_export(
     inout e.{
         address,
+        allow_insecure,
         authority,
         call,
         compression,
         conn.fd,
         conn.pending,
+        conn.security,
         conn.sent,
-        conn.set,
+        conn.set.items,
         max_message,
         requested,
         response,
         started_ms,
         timeout_ms,
+        token,
         used
     }: Exporter,
     service: Service,

@@ -34,6 +34,20 @@ use @vesper/beacon-arrow-otap::{
     default_limits,
 };
 use @vesper/beacon-arrow-otap::model::{ArrowPayload, BatchArrowRecords, Decoded, empty_decoded};
+use @vesper/flux-tls::TlsError;
+use @vesper/tls-server::{
+    ServerIdentity,
+    TlsServer,
+    no_identity,
+    server_identity,
+    server_require_clients,
+    tls_server,
+    tls_server_connected,
+    tls_server_drain,
+    tls_server_feed,
+    tls_server_send,
+};
+use self::security::PROTOCOL;
 use self::socket::{
     Address,
     NetError,
@@ -42,6 +56,7 @@ use self::socket::{
     socket_close_fd,
     socket_listen,
     socket_now_ms,
+    socket_now_secs,
     socket_receive,
     socket_transmit,
     wait_add,
@@ -85,6 +100,9 @@ pub struct ReceiverConfig {
     // The response encoding, when the client accepts it. Empty is identity.
     pub compression: ChunkSeq[u8],
     pub limits: DecodeLimits,
+    // Serve TLS with `identity`; see `receiver_secure`.
+    secure: bool,
+    identity: ServerIdentity,
 }
 
 pub fn receiver_config() -> ReceiverConfig {
@@ -100,7 +118,41 @@ pub fn receiver_config() -> ReceiverConfig {
         tokens: ChunkSeq::new[u8](),
         compression: ChunkSeq::new[u8](),
         limits,
+        secure: false,
+        identity: no_identity(),
     }
+}
+
+// Serve TLS with this certificate chain and PKCS#8 key, both PEM. False if
+// they do not parse.
+pub fn receiver_secure(
+    inout config.{identity, secure}: ReceiverConfig,
+    in cert_pem: Slice[u8],
+    in key_pem: Slice[u8],
+) -> bool {
+    match server_identity(in cert_pem, in key_pem) {
+        Option::Some(identity) => {
+            config.identity = identity;
+            config.secure = true;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Require a client certificate that chains to one of these roots. Call it
+// after `receiver_secure`; false if the receiver is cleartext or the bundle
+// holds no certificate authority.
+pub fn receiver_require_clients(
+    inout config.{
+        identity.client_auth,
+        identity.client_trust.bytes,
+        identity.client_trust.roots,
+        secure
+    }: ReceiverConfig,
+    in roots_pem: Slice[u8],
+) -> bool {
+    config.secure && server_require_clients(inout config.identity, in roots_pem)
 }
 
 // One accepted call: a decoded OTAP batch for the Arrow services, or the
@@ -115,8 +167,14 @@ struct Peer {
     fd: i32,
     call: Call,
     decoder: Decoder,
+    // HTTP/2 frames not yet on the wire.
     pending: ChunkSeq[u8],
+    // What the socket has to carry: `pending`, sealed on a secure
+    // connection.
+    wire: ChunkSeq[u8],
     sent: u64,
+    secure: bool,
+    tls: TlsServer,
     // The batch waiting for queue space, or the status of a rejected one.
     holding: bool,
     held: ChunkSeq[Arrival],
@@ -145,8 +203,10 @@ pub struct Receiver {
     closing: bool,
 }
 
-pub fn receiver_listen(in address: Address, config: ReceiverConfig) -> Result[Receiver, NetError]
-    eff [Ffi[BeaconNet]] {
+pub fn receiver_listen(
+    in address: Address,
+    sink config: ReceiverConfig,
+) -> Result[Receiver, NetError] eff [Ffi[BeaconNet]] {
     match socket_listen(in address) {
         Result::Ok(listener) => Result::Ok(
             Receiver {
@@ -197,7 +257,7 @@ pub fn receiver_take(inout r.{arrived, ready}: Receiver) -> Option[Arrival] {
     r.ready.pop()
 }
 
-fn peer_new(fd: i32, in config: ReceiverConfig) -> Peer {
+fn peer_new(fd: i32, in config: ReceiverConfig, now_secs: u64) -> Peer {
     // Clients index header fields before they read our settings.
     let mut call = call_dynamic(config.max_message, true);
     Peer {
@@ -205,7 +265,10 @@ fn peer_new(fd: i32, in config: ReceiverConfig) -> Peer {
         call,
         decoder: decoder_new(config.limits),
         pending: ChunkSeq::new[u8](),
+        wire: ChunkSeq::new[u8](),
         sent: 0,
+        secure: config.secure,
+        tls: tls_server(now_secs),
         holding: false,
         held: ChunkSeq::new[Arrival](),
         held_id: 0,
@@ -231,7 +294,7 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
         match r.peers.try_get(i) {
             Option::Some(p) => {
                 let reading = !p.holding || !call_flushed(in p.call);
-                let _ = wait_add(inout r.set, p.fd, reading, p.sent < p.pending.len());
+                let _ = wait_add(inout r.set, p.fd, reading, p.sent < p.wire.len());
                 if p.holding && wait > HOLD_POLL_MS {
                     wait = HOLD_POLL_MS;
                 }
@@ -270,7 +333,7 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
     if room && wait_readable(in r.set, listening) {
         match socket_accept(r.listener) {
             Result::Ok(fd) => {
-                let mut p = peer_new(fd, in r.config);
+                let mut p = peer_new(fd, in r.config, socket_now_secs());
                 peer_flush(inout p);
                 r.peers.push(sink p);
             },
@@ -290,6 +353,17 @@ fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
                 p.dead = true;
                 return;
             },
+        }
+        if p.secure && !input.is_empty() {
+            match peer_open(inout p, in r.config.identity, in input.as_slice()) {
+                Option::Some(plain) => input = plain,
+                Option::None => {
+                    // Let the alert that says why leave first.
+                    peer_flush(inout p);
+                    p.dead = true;
+                    return;
+                },
+            }
         }
         if !input.is_empty() {
             let status = if r.config.tokens.is_empty() {
@@ -337,35 +411,56 @@ fn peer_pump(
     }
 }
 
-fn peer_flush(
-    inout p.{
-        call.connection,
-        call.consumed,
-        call.control,
-        call.credit,
-        call.error,
-        call.half_closed,
-        call.max_payload,
-        call.offset,
-        call.reader.stream_id,
-        call.status,
-        call.unsent,
-        dead,
-        fd,
-        pending,
-        sent
-    }: Peer
-) eff [Ffi[BeaconNet]] {
+fn peer_flush(inout p: Peer) eff [Ffi[BeaconNet], Ffi[Crypto]] {
     peer_pump(inout p);
-    match socket_transmit(p.fd, in p.pending.as_slice(), inout p.sent) {
+    if !peer_seal(inout p) {
+        p.dead = true;
+    }
+    match socket_transmit(p.fd, in p.wire.as_slice(), inout p.sent) {
         Result::Ok(_) => {},
         Result::Err(_) => {
             p.dead = true;
         },
     }
-    if p.sent == p.pending.len() {
-        p.pending.clear();
+    if p.sent == p.wire.len() {
+        p.wire.clear();
         p.sent = 0;
+    }
+}
+
+// Move what can be sent from `pending` to `wire`.
+fn peer_seal(inout p: Peer) -> bool eff [Ffi[Crypto]] {
+    if !p.secure {
+        p.wire.extend(in p.pending.as_slice());
+        p.pending.clear();
+        return true;
+    }
+    let sealed = handle Fail[TlsError] in {
+        if tls_server_connected(in p.tls) && !p.pending.is_empty() {
+            tls_server_send(inout p.tls, in p.pending.as_slice());
+            p.pending.clear();
+        }
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    let drained = tls_server_drain(inout p.tls);
+    p.wire.extend(in drained.as_slice());
+    sealed
+}
+
+// The plaintext in bytes from a secure connection, or `None` if TLS failed.
+fn peer_open(
+    inout p: Peer,
+    in identity: ServerIdentity,
+    in bytes: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        Option::Some(tls_server_feed(inout p.tls, in identity, in PROTOCOL.as_bytes(), in bytes))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
     }
 }
 
