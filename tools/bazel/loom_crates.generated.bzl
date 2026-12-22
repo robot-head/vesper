@@ -181,6 +181,14 @@ LOOM_CRATES = {
             name = "vsock_package",
             directory = "vesper/vsock",
         ),
+        struct(
+            name = "whpx_package",
+            directory = "vesper/whpx",
+            vsys = [
+                "memory-windows.vsys",
+                "whpx-windows-x86_64.vsys",
+            ],
+        ),
     ],
     "crates/vesper-beacon-arrow": [
         struct(
