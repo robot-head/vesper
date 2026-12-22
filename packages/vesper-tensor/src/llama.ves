@@ -27,6 +27,33 @@ use self::error::{
 };
 use self::num::{finite_bits, u64_zero};
 
+// The codes above. A field code adds the field's index to its base.
+const CODE_BAD_FIELD: u64 = 1;
+const CODE_FIELD_LIMIT: u64 = 10;
+const FIELD_DIM: u64 = 0;
+const FIELD_HIDDEN_DIM: u64 = 1;
+const FIELD_LAYERS: u64 = 2;
+const FIELD_HEADS: u64 = 3;
+const FIELD_KV_HEADS: u64 = 4;
+const FIELD_VOCAB: u64 = 5;
+const FIELD_SEQ_LEN: u64 = 6;
+const FIELD_COUNT: u64 = 7;
+const CODE_HEAD_MULTIPLE: u64 = 20;
+const CODE_GQA_RATIO: u64 = 21;
+const CODE_ROPE_WIDTH: u64 = 22;
+const CODE_ROPE_BASE: u64 = 23;
+const CODE_EPSILON: u64 = 24;
+const CODE_TRUNCATED: u64 = 30;
+const CODE_NOT_FINITE: u64 = 31;
+const CODE_TRAILING_CHECKPOINT: u64 = 33;
+const CODE_CHECKPOINT_BYTES: u64 = 34;
+const CODE_VOCAB: u64 = 35;
+const CODE_MAX_TOKEN_LENGTH: u64 = 37;
+const CODE_MAX_TOKEN_LIMIT: u64 = 38;
+const CODE_TOKEN_LENGTH: u64 = 39;
+const CODE_TOKEN_LIMIT: u64 = 40;
+const CODE_TRAILING_TOKENIZER: u64 = 41;
+
 // Ceilings.
 const MAX_DIM: u64 = 8192;
 const MAX_LAYERS: u64 = 256;
@@ -90,33 +117,33 @@ pub fn validate(
     rope_base: u32,
     rms_epsilon: u32
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    for f in u64_zero()..7 {
+    for f in u64_zero()..FIELD_COUNT {
         if dims[f] == 0 {
-            return 1 + f;
+            return CODE_BAD_FIELD + f;
         }
         if dims[f] > ceiling(f) {
-            return 10 + f;
+            return CODE_FIELD_LIMIT + f;
         }
     }
     let dim = dims[0];
     let heads = dims[3];
     let kv_heads = dims[4];
     if dim % heads != 0 {
-        return 20;
+        return CODE_HEAD_MULTIPLE;
     }
     if heads % kv_heads != 0 {
-        return 21;
+        return CODE_GQA_RATIO;
     }
     if (dim / heads) % 2 != 0 {
-        return 22;
+        return CODE_ROPE_WIDTH;
     }
     let base = from_bits_f32(rope_base);
     if !(finite_bits(rope_base) && base > 1.0) {
-        return 23;
+        return CODE_ROPE_BASE;
     }
     let epsilon = from_bits_f32(rms_epsilon);
     if !(finite_bits(rms_epsilon) && epsilon > 0.0) {
-        return 24;
+        return CODE_EPSILON;
     }
     0
 }
@@ -124,10 +151,10 @@ pub fn validate(
 // A positive `i32` field read as `u32`: the code of `positive(v, f)`, or 0.
 fn positive(v: u32, f: u64) -> u64 eff [Fail[ArithOverflow]] {
     if v == 0 || v >= I32_SIGN {
-        return 1 + f;
+        return CODE_BAD_FIELD + f;
     }
     if widen_u64(v) > ceiling(f) {
-        return 10 + f;
+        return CODE_FIELD_LIMIT + f;
     }
     0
 }
@@ -150,17 +177,17 @@ fn pair_not_finite(x: u64) -> bool {
 
 fn floats(in b: Slice[u8], at: u64, n: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if 4 * n > b.len() - at {
-        return 30;
+        return CODE_TRUNCATED;
     }
     // The run fits, so its offsets cannot wrap: test two floats per read.
     let pairs = n / 2;
     for j in u64_zero()..pairs {
         if pair_not_finite(b.read_u64_le(at +% (8 *% j))) {
-            return 31;
+            return CODE_NOT_FINITE;
         }
     }
     if n % 2 == 1 && !finite_bits(b.read_u32_le(at +% (8 *% pairs))) {
-        return 31;
+        return CODE_NOT_FINITE;
     }
     0
 }
@@ -176,17 +203,17 @@ pub fn check_checkpoint(
     inout r#out: Slice[u64],
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if b.len() > MAX_CHECKPOINT_BYTES {
-        return 34;
+        return CODE_CHECKPOINT_BYTES;
     }
     let mut shared = false;
-    for f in u64_zero()..7 {
+    for f in u64_zero()..FIELD_COUNT {
         if 4 * f + 4 > b.len() {
-            return 30;
+            return CODE_TRUNCATED;
         }
         let mut v = b.read_u32_le(4 * f);
-        if f == 5 {
+        if f == FIELD_VOCAB {
             if v == I32_SIGN {
-                return 35;
+                return CODE_VOCAB;
             }
             if v > I32_SIGN {
                 // A negative vocabulary size means an unshared classifier.
@@ -243,7 +270,7 @@ pub fn check_checkpoint(
     at = at + 4 * dim;
     let rope = r#out[6] * (dim / r#out[3]) * 4;
     if rope > b.len() - at {
-        return 30;
+        return CODE_TRUNCATED;
     }
     at = at + rope;
     if !shared {
@@ -254,7 +281,7 @@ pub fn check_checkpoint(
         at = at + 4 * vocab * dim;
     }
     if at != b.len() {
-        return 33;
+        return CODE_TRAILING_CHECKPOINT;
     }
     0
 }
@@ -267,41 +294,41 @@ pub fn check_tokenizer(
     inout r#out: Slice[u64]
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if vocab == 0 || vocab > MAX_VOCAB {
-        return 15;
+        return CODE_FIELD_LIMIT + FIELD_VOCAB;
     }
     if b.len() < 4 {
-        return 30;
+        return CODE_TRUNCATED;
     }
     let max_len = b.read_u32_le(0);
     if max_len == 0 || max_len >= I32_SIGN {
-        return 37;
+        return CODE_MAX_TOKEN_LENGTH;
     }
     if max_len > MAX_TOKEN_LENGTH {
-        return 38;
+        return CODE_MAX_TOKEN_LIMIT;
     }
     r#out.set(0, widen_u64(max_len));
     let mut at: u64 = 4;
     for e in u64_zero()..vocab {
         if 4 > b.len() - at {
-            return 30;
+            return CODE_TRUNCATED;
         }
         let score = b.read_u32_le(at);
         if !finite_bits(score) {
-            return 31;
+            return CODE_NOT_FINITE;
         }
         if 4 > b.len() - at - 4 {
-            return 30;
+            return CODE_TRUNCATED;
         }
         let len = b.read_u32_le(at + 4);
         if len == 0 || len >= I32_SIGN {
-            return 39;
+            return CODE_TOKEN_LENGTH;
         }
         if len > max_len {
-            return 40;
+            return CODE_TOKEN_LIMIT;
         }
         let n = widen_u64(len);
         if n > b.len() - at - 8 {
-            return 30;
+            return CODE_TRUNCATED;
         }
         r#out.set(1 + 3 * e, widen_u64(score));
         r#out.set(2 + 3 * e, at + 8);
@@ -309,7 +336,7 @@ pub fn check_tokenizer(
         at = at + 8 + n;
     }
     if at != b.len() {
-        return 41;
+        return CODE_TRAILING_TOKENIZER;
     }
     0
 }
@@ -389,88 +416,88 @@ fn single(b: u64, inout r#out: Slice[u64]) -> u64 eff [Fail[RuntimeError]] {
 
 // The failure a non-zero code of this module stands for.
 pub fn llama_failure(code: u64) -> TensorError {
-    if code == 1 {
+    if code == CODE_BAD_FIELD +% FIELD_DIM {
         return TensorError::BadBytes(BYTES_DIM);
     }
-    if code == 2 {
+    if code == CODE_BAD_FIELD +% FIELD_HIDDEN_DIM {
         return TensorError::BadBytes(BYTES_HIDDEN_DIM);
     }
-    if code == 3 {
+    if code == CODE_BAD_FIELD +% FIELD_LAYERS {
         return TensorError::BadBytes(BYTES_LAYERS);
     }
-    if code == 4 {
+    if code == CODE_BAD_FIELD +% FIELD_HEADS {
         return TensorError::BadBytes(BYTES_HEADS);
     }
-    if code == 5 {
+    if code == CODE_BAD_FIELD +% FIELD_KV_HEADS {
         return TensorError::BadBytes(BYTES_KV_HEADS);
     }
-    if code == 6 {
+    if code == CODE_BAD_FIELD +% FIELD_VOCAB {
         return TensorError::BadBytes(BYTES_VOCAB);
     }
-    if code == 7 {
+    if code == CODE_BAD_FIELD +% FIELD_SEQ_LEN {
         return TensorError::BadBytes(BYTES_SEQ_LEN);
     }
-    if code == 10 {
+    if code == CODE_FIELD_LIMIT +% FIELD_DIM {
         return TensorError::LimitExceeded(LIMIT_DIM);
     }
-    if code == 11 {
+    if code == CODE_FIELD_LIMIT +% FIELD_HIDDEN_DIM {
         return TensorError::LimitExceeded(LIMIT_HIDDEN_DIM);
     }
-    if code == 12 {
+    if code == CODE_FIELD_LIMIT +% FIELD_LAYERS {
         return TensorError::LimitExceeded(LIMIT_LAYERS);
     }
-    if code == 13 {
+    if code == CODE_FIELD_LIMIT +% FIELD_HEADS {
         return TensorError::LimitExceeded(LIMIT_HEADS);
     }
-    if code == 14 {
+    if code == CODE_FIELD_LIMIT +% FIELD_KV_HEADS {
         return TensorError::LimitExceeded(LIMIT_KV_HEADS);
     }
-    if code == 15 {
+    if code == CODE_FIELD_LIMIT +% FIELD_VOCAB {
         return TensorError::LimitExceeded(LIMIT_VOCAB);
     }
-    if code == 16 {
+    if code == CODE_FIELD_LIMIT +% FIELD_SEQ_LEN {
         return TensorError::LimitExceeded(LIMIT_SEQ_LEN);
     }
-    if code == 20 {
+    if code == CODE_HEAD_MULTIPLE {
         return TensorError::BadShape(SHAPE_DIM_MUST_BE_A_MULTIPLE_OF_HEADS);
     }
-    if code == 21 {
+    if code == CODE_GQA_RATIO {
         return TensorError::BadShape(SHAPE_INVALID_GQA_RATIO);
     }
-    if code == 22 {
+    if code == CODE_ROPE_WIDTH {
         return TensorError::BadShape(SHAPE_ROPE_NEEDS_AN_EVEN_HEAD_WIDTH);
     }
-    if code == 23 {
+    if code == CODE_ROPE_BASE {
         return TensorError::BadShape(SHAPE_ROPE_BASE);
     }
-    if code == 24 {
+    if code == CODE_EPSILON {
         return TensorError::BadEpsilon;
     }
-    if code == 30 {
+    if code == CODE_TRUNCATED {
         return TensorError::BadBytes(BYTES_TRUNCATED_INPUT);
     }
-    if code == 31 {
+    if code == CODE_NOT_FINITE {
         return TensorError::NotFinite;
     }
-    if code == 33 {
+    if code == CODE_TRAILING_CHECKPOINT {
         return TensorError::BadBytes(BYTES_TRAILING_BYTES_AFTER_CHECKPOINT);
     }
-    if code == 34 {
+    if code == CODE_CHECKPOINT_BYTES {
         return TensorError::LimitExceeded(LIMIT_CHECKPOINT_BYTES);
     }
-    if code == 35 {
+    if code == CODE_VOCAB {
         return TensorError::BadBytes(BYTES_VOCAB);
     }
-    if code == 37 {
+    if code == CODE_MAX_TOKEN_LENGTH {
         return TensorError::BadBytes(BYTES_MAX_TOKEN_LENGTH);
     }
-    if code == 38 {
+    if code == CODE_MAX_TOKEN_LIMIT {
         return TensorError::LimitExceeded(LIMIT_MAX_TOKEN_LENGTH);
     }
-    if code == 39 {
+    if code == CODE_TOKEN_LENGTH {
         return TensorError::BadBytes(BYTES_TOKEN_LENGTH);
     }
-    if code == 40 {
+    if code == CODE_TOKEN_LIMIT {
         return TensorError::LimitExceeded(LIMIT_TOKEN_LENGTH);
     }
     TensorError::BadBytes(BYTES_TRAILING_BYTES_AFTER_TOKENIZER)

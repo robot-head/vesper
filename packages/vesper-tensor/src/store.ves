@@ -23,6 +23,33 @@ use self::num::u64_zero;
 use self::text::utf8_ok;
 
 // GGUF limits.
+// The parser's status codes: 0 is success, and gguf.ves turns each other
+// one into a `TensorError`.
+pub const CODE_TRUNCATED: u64 = 1;
+pub const CODE_NOT_GGUF: u64 = 2;
+pub const CODE_VERSION: u64 = 3;
+pub const CODE_TENSOR_LIMIT: u64 = 4;
+pub const CODE_METADATA_LIMIT: u64 = 5;
+pub const CODE_STRING_LIMIT: u64 = 6;
+pub const CODE_STRING_UTF8: u64 = 7;
+pub const CODE_BOOL: u64 = 8;
+pub const CODE_NESTED_ARRAY: u64 = 9;
+pub const CODE_ARRAY_LIMIT: u64 = 10;
+pub const CODE_TRUNCATED_ARRAY: u64 = 11;
+pub const CODE_UNKNOWN_TYPE: u64 = 12;
+pub const CODE_DUPLICATE_KEY: u64 = 13;
+pub const CODE_ALIGNMENT: u64 = 14;
+pub const CODE_RANK: u64 = 15;
+pub const CODE_ZERO_DIMENSION: u64 = 16;
+pub const CODE_DUPLICATE_TENSOR: u64 = 17;
+pub const CODE_GGML_TYPE: u64 = 18;
+pub const CODE_BLOCK_ALIGNMENT: u64 = 19;
+pub const CODE_MISALIGNED_TENSOR: u64 = 20;
+pub const CODE_OUTSIDE_FILE: u64 = 21;
+pub const CODE_OVERLAPPING_TENSORS: u64 = 22;
+pub const CODE_TAPE_FULL: u64 = 30;
+pub const CODE_NAME_TABLE_FULL: u64 = 31;
+
 const DEFAULT_ALIGNMENT: u64 = 32;
 const MAX_TENSORS: u64 = 1048576;
 const MAX_METADATA: u64 = 1048576;
@@ -98,7 +125,7 @@ fn need(
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
     let end = at + n;
     if end > b.len() {
-        fail(inout status, 1, 0, 0);
+        fail(inout status, CODE_TRUNCATED, 0, 0);
     }
     end
 }
@@ -125,7 +152,7 @@ fn put(
     payload: u64
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
     if n + 2 > tape.len() {
-        fail(inout status, 30, 0, 0);
+        fail(inout status, CODE_TAPE_FULL, 0, 0);
     }
     tape.set(n, tag);
     tape.set(n + 1, payload);
@@ -141,11 +168,11 @@ fn string_at(
     let start = need(in b, inout status, at, 8);
     let len = le(in b, at, 8);
     if len > MAX_STRING {
-        fail(inout status, 6, 0, 0);
+        fail(inout status, CODE_STRING_LIMIT, 0, 0);
     }
     let end = need(in b, inout status, start, len);
     if !utf8_ok(in b, start, end) {
-        fail(inout status, 7, 0, 0);
+        fail(inout status, CODE_STRING_UTF8, 0, 0);
     }
     (start, end)
 }
@@ -212,12 +239,12 @@ fn read_item(
     }
     let w = width(ty);
     if w == UNKNOWN_WIDTH {
-        fail(inout status, 12, 0, 0);
+        fail(inout status, CODE_UNKNOWN_TYPE, 0, 0);
     }
     let end = need(in b, inout status, at, w);
     let v = le(in b, at, w);
     if ty == GGUF_BOOL && v > 1 {
-        fail(inout status, 8, 0, 0);
+        fail(inout status, CODE_BOOL, 0, 0);
     }
     if !write {
         return (end, n);
@@ -243,16 +270,16 @@ fn read_value(
     let count = le(in b, i, 8);
     i = after;
     if count > 16777216 {
-        fail(inout status, 10, 0, 0);
+        fail(inout status, CODE_ARRAY_LIMIT, 0, 0);
     }
     if count > b.len() - i {
-        fail(inout status, 11, 0, 0);
+        fail(inout status, CODE_TRUNCATED_ARRAY, 0, 0);
     }
     let mut m = put(inout tape, inout status, n, 9 | (elem << 8), count);
     m = put(inout tape, inout status, m, i, 0);
     for k in u64_zero()..count {
         if elem == 9 {
-            fail(inout status, 9, 0, 0);
+            fail(inout status, CODE_NESTED_ARRAY, 0, 0);
         }
         let (end, next) = read_item(in b, inout tape, inout status, m, i, elem, false);
         i = end;
@@ -273,7 +300,7 @@ fn add_name(
 ) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
     let slots = names.len() / 2;
     if 2 * (count + 1) > slots {
-        fail(inout status, 31, 0, 0);
+        fail(inout status, CODE_NAME_TABLE_FULL, 0, 0);
     }
     let mut h: u64 = FNV_OFFSET ^ space;
     for i in u64_zero()..len {
@@ -438,13 +465,13 @@ pub fn parse_gguf(
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[Fault]] {
     let mut at = need(in b, inout status, 0, 4);
     if b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70 {
-        fail(inout status, 2, 0, 0);
+        fail(inout status, CODE_NOT_GGUF, 0, 0);
     }
     let v_end = need(in b, inout status, at, 4);
     let version = le(in b, at, 4);
     at = v_end;
     if version < 2 || version > 3 {
-        fail(inout status, 3, version, 0);
+        fail(inout status, CODE_VERSION, version, 0);
     }
     let t_end = need(in b, inout status, at, 8);
     let tensor_count = le(in b, at, 8);
@@ -453,10 +480,10 @@ pub fn parse_gguf(
     let kv_count = le(in b, at, 8);
     at = k_end;
     if tensor_count > MAX_TENSORS {
-        fail(inout status, 4, 0, 0);
+        fail(inout status, CODE_TENSOR_LIMIT, 0, 0);
     }
     if kv_count > MAX_METADATA {
-        fail(inout status, 5, 0, 0);
+        fail(inout status, CODE_METADATA_LIMIT, 0, 0);
     }
     // The header pair is written last, once the alignment is known.
     let mut n = put(inout tape, inout status, 0, version, 0);
@@ -479,7 +506,7 @@ pub fn parse_gguf(
         let key_start = tape[key_at + 1];
         let key_len = tape[key_at] >> 8;
         if !add_name(in b, inout names, inout status, 0, key_start, key_len, count) {
-            fail(inout status, 13, 0, 0);
+            fail(inout status, CODE_DUPLICATE_KEY, 0, 0);
         }
         count = count + 1;
         if same_bytes(in b, key_start, key_len, in alignment_key) {
@@ -493,7 +520,7 @@ pub fn parse_gguf(
         }
     }
     if alignment_state == 2 {
-        fail(inout status, 14, 0, 0);
+        fail(inout status, CODE_ALIGNMENT, 0, 0);
     }
     let infos = n;
     for t in u64_zero()..tensor_count {
@@ -504,7 +531,7 @@ pub fn parse_gguf(
         let rank = le(in b, at, 4);
         at = r_end;
         if rank == 0 || rank > 4 {
-            fail(inout status, 15, 0, 0);
+            fail(inout status, CODE_RANK, 0, 0);
         }
         let head = n;
         n = put(inout tape, inout status, n, rank, 0);
@@ -513,10 +540,10 @@ pub fn parse_gguf(
             let dim = le(in b, at, 8);
             at = d_end;
             if dim == 0 {
-                fail(inout status, 16, 0, 0);
+                fail(inout status, CODE_ZERO_DIMENSION, 0, 0);
             }
             if n + 1 > tape.len() {
-                fail(inout status, 30, 0, 0);
+                fail(inout status, CODE_TAPE_FULL, 0, 0);
             }
             tape.set(n, dim);
             n = n + 1;
@@ -531,7 +558,7 @@ pub fn parse_gguf(
         let name_start = tape[name_at + 1];
         let name_len = tape[name_at] >> 8;
         if !add_name(in b, inout names, inout status, 1, name_start, name_len, count) {
-            fail(inout status, 17, 0, 0);
+            fail(inout status, CODE_DUPLICATE_TENSOR, 0, 0);
         }
         count = count + 1;
         n = put(inout tape, inout status, n, offset, 0);
@@ -543,11 +570,11 @@ pub fn parse_gguf(
         at + (alignment - remainder)
     };
     if data_start > b.len() {
-        fail(inout status, 1, 0, 0);
+        fail(inout status, CODE_TRUNCATED, 0, 0);
     }
     // The tensors' `(start, end)` pairs go after the tape, at `tape[n..]`.
     if n + 2 * tensor_count > tape.len() {
-        fail(inout status, 30, 0, 0);
+        fail(inout status, CODE_TAPE_FULL, 0, 0);
     }
     // The tensors' byte ranges, checked in file order.
     let mut i = infos;
@@ -556,11 +583,11 @@ pub fn parse_gguf(
         let ggml = tape[i + 3];
         let (block, block_bytes) = geometry(ggml);
         if block == 0 {
-            fail(inout status, 18, ggml, 0);
+            fail(inout status, CODE_GGML_TYPE, ggml, 0);
         }
         let cols = tape[i + 4];
         if cols % block != 0 {
-            fail(inout status, 19, cols, block);
+            fail(inout status, CODE_BLOCK_ALIGNMENT, cols, block);
         }
         let mut elements: u64 = 1;
         for d in u64_zero()..rank {
@@ -570,12 +597,12 @@ pub fn parse_gguf(
         let at_offset = i + 4 + rank;
         let offset = tape[at_offset];
         if offset % alignment != 0 {
-            fail(inout status, 20, 0, 0);
+            fail(inout status, CODE_MISALIGNED_TENSOR, 0, 0);
         }
         let start = data_start + offset;
         let end = start + len;
         if end > b.len() {
-            fail(inout status, 21, 0, 0);
+            fail(inout status, CODE_OUTSIDE_FILE, 0, 0);
         }
         tape.set(at_offset, start);
         tape.set(at_offset + 1, len);
@@ -586,7 +613,7 @@ pub fn parse_gguf(
     sort_pairs(inout tape, n, tensor_count);
     for t in u64_zero()..tensor_count {
         if t + 1 < tensor_count && tape[n + 2 * t + 1] > tape[n + 2 * t + 2] {
-            fail(inout status, 22, 0, 0);
+            fail(inout status, CODE_OVERLAPPING_TENSORS, 0, 0);
         }
     }
     tape.set(1, alignment);

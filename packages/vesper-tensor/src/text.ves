@@ -13,6 +13,22 @@
 use self::num::{u64_zero};
 
 // ASCII bytes the JSON grammar (RFC 8259) uses.
+// The failure codes, held from bit `JSON_CODE_SHIFT` up in `parse_json`'s
+// result.
+pub const JSON_CODE_SHIFT: u64 = 60;
+pub const JSON_BAD_HEADER: u64 = 1;
+pub const JSON_TRAILING_BYTES: u64 = 2;
+pub const JSON_NESTING: u64 = 3;
+pub const JSON_DUPLICATE_KEY: u64 = 4;
+pub const JSON_NEGATIVE: u64 = 5;
+pub const JSON_LEADING_ZERO: u64 = 6;
+pub const JSON_NON_INTEGER: u64 = 7;
+pub const JSON_UNPAIRED_SURROGATE: u64 = 8;
+pub const JSON_CONTROL_CHARACTER: u64 = 9;
+pub const JSON_NOT_UTF8: u64 = 10;
+pub const JSON_TAPE_FULL: u64 = 11;
+pub const JSON_KEYS_FULL: u64 = 12;
+
 const TAB: u8 = 9;
 const LF: u8 = 10;
 const CR: u8 = 13;
@@ -102,7 +118,7 @@ const MAX_DEPTH: u64 = 8;
 // number, 8 "unpaired JSON surrogate", 9 "control character in JSON
 // string", 10 "JSON string is not UTF-8", 11 tape full, 12 key table full.
 fn json_failure(code: u64) -> u64 {
-    code << 60
+    code << JSON_CODE_SHIFT
 }
 
 fn skip_ws(in b: Slice[u8], at: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
@@ -296,7 +312,7 @@ fn read_string(
     sp: u64
 ) -> (u64, u64, u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if at >= b.len() || b[at] != QUOTE {
-        return (1, at, sp);
+        return (JSON_BAD_HEADER, at, sp);
     }
     let start = sp;
     let mut i = at + 1;
@@ -329,7 +345,7 @@ fn read_string(
             o = o +% k;
         }
         if i >= b.len() {
-            return (1, i, o);
+            return (JSON_BAD_HEADER, i, o);
         }
         let c = b[i];
         i = i + 1;
@@ -338,35 +354,35 @@ fn read_string(
         }
         if c == BACKSLASH {
             if i >= b.len() {
-                return (1, i, o);
+                return (JSON_BAD_HEADER, i, o);
             }
             let e = b[i];
             i = i + 1;
             if e == LOWER_U {
                 let high = hex4(in b, i);
                 if high == NO_HEX4 {
-                    return (1, i, o);
+                    return (JSON_BAD_HEADER, i, o);
                 }
                 i = i + 4;
                 let mut code = high;
                 if high >= HIGH_SURROGATE && high < LOW_SURROGATE {
                     if i + 2 > b.len() || b[i] != BACKSLASH || b[i + 1] != LOWER_U {
-                        return (1, i, o);
+                        return (JSON_BAD_HEADER, i, o);
                     }
                     i = i + 2;
                     let low = hex4(in b, i);
                     if low == NO_HEX4 {
-                        return (1, i, o);
+                        return (JSON_BAD_HEADER, i, o);
                     }
                     i = i + 4;
                     if low < LOW_SURROGATE || low >= SURROGATE_END {
-                        return (8, i, o);
+                        return (JSON_UNPAIRED_SURROGATE, i, o);
                     }
                     code = SUPPLEMENTARY_BASE
                         + ((high - HIGH_SURROGATE) << 10)
                         + (low - LOW_SURROGATE);
                 } else if high >= LOW_SURROGATE && high < SURROGATE_END {
-                    return (8, i, o);
+                    return (JSON_UNPAIRED_SURROGATE, i, o);
                 }
                 o = put_utf8(inout strs, o, code);
             } else {
@@ -384,14 +400,14 @@ fn read_string(
                 } else if e == LOWER_T {
                     d = TAB;
                 } else {
-                    return (1, i, o);
+                    return (JSON_BAD_HEADER, i, o);
                 }
                 strs.set(o, d);
                 o = o + 1;
             }
         } else {
             if c < SPACE {
-                return (9, i, o);
+                return (JSON_CONTROL_CHARACTER, i, o);
             }
             if c >= UTF8_CONT_MIN {
                 high = 1;
@@ -401,7 +417,7 @@ fn read_string(
         }
     }
     if high != 0 && !utf8_ok(in strs, start, o) {
-        return (10, i, o);
+        return (JSON_NOT_UTF8, i, o);
     }
     (0, i, o)
 }
@@ -426,7 +442,7 @@ fn add_key(
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let slots = keys.len() / 2;
     if 2 * (count + 1) > slots {
-        return 12;
+        return JSON_KEYS_FULL;
     }
     let start = (word >> 4) & WORD_START_MASK;
     let len = word >> 32;
@@ -457,7 +473,7 @@ fn add_key(
         if tag == object + 1 && other >> 32 == len {
             let o = (other >> 4) & WORD_START_MASK;
             if bytes_same(in strs[o..o + len], in strs[start..start + len]) {
-                return 4;
+                return JSON_DUPLICATE_KEY;
             }
         }
         s = (s + 1) & mask;
@@ -510,20 +526,20 @@ pub fn parse_json(
             key_count = key_count + 1;
             n = push(inout tape, n, word);
             if n == 0 {
-                return json_failure(11);
+                return json_failure(JSON_TAPE_FULL);
             }
             at = skip_ws(in b, at);
             if at >= b.len() || b[at] != COLON {
-                return json_failure(1);
+                return json_failure(JSON_BAD_HEADER);
             }
             at = skip_ws(in b, at + 1);
             step = 0;
         } else if step == 0 {
             if depth > MAX_DEPTH {
-                return json_failure(3);
+                return json_failure(JSON_NESTING);
             }
             if at >= b.len() {
-                return json_failure(1);
+                return json_failure(JSON_BAD_HEADER);
             }
             let c = b[at];
             if c == LEFT_BRACE || c == LEFT_BRACKET {
@@ -531,7 +547,7 @@ pub fn parse_json(
                 at = at + 1;
                 n = push(inout tape, n, if object { 8 } else { 6 });
                 if n == 0 {
-                    return json_failure(11);
+                    return json_failure(JSON_TAPE_FULL);
                 }
                 at = skip_ws(in b, at);
                 let close: u8 = if object { 125 } else { 93 };
@@ -539,7 +555,7 @@ pub fn parse_json(
                     at = at + 1;
                     n = push(inout tape, n, if object { 9 } else { 7 });
                     if n == 0 {
-                        return json_failure(11);
+                        return json_failure(JSON_TAPE_FULL);
                     }
                     if object {
                         objects = objects + 1;
@@ -563,7 +579,7 @@ pub fn parse_json(
                 }
                 n = push(inout tape, n, string_word(4, sp, end));
                 if n == 0 {
-                    return json_failure(11);
+                    return json_failure(JSON_TAPE_FULL);
                 }
                 at = next;
                 sp = end;
@@ -583,12 +599,12 @@ pub fn parse_json(
                     ok = starts(in b, at, LOWER_N, LOWER_U, LOWER_L, LOWER_L, 0, 4);
                 }
                 if !ok {
-                    return json_failure(1);
+                    return json_failure(JSON_BAD_HEADER);
                 }
                 at = at + width;
                 n = push(inout tape, n, kind);
                 if n == 0 {
-                    return json_failure(11);
+                    return json_failure(JSON_TAPE_FULL);
                 }
                 step = 2;
             } else if c >= DIGIT_0 && c <= DIGIT_9 {
@@ -600,10 +616,10 @@ pub fn parse_json(
                     at = at + 1;
                 }
                 if at - start > 1 && b[start] == DIGIT_0 {
-                    return json_failure(6);
+                    return json_failure(JSON_LEADING_ZERO);
                 }
                 if at < b.len() && (b[at] == DOT || b[at] == LOWER_E || b[at] == UPPER_E) {
-                    return json_failure(7);
+                    return json_failure(JSON_NON_INTEGER);
                 }
                 let mut v: u64 = 0;
                 for i in start..at {
@@ -611,31 +627,31 @@ pub fn parse_json(
                 }
                 n = push(inout tape, n, 3);
                 if n == 0 {
-                    return json_failure(11);
+                    return json_failure(JSON_TAPE_FULL);
                 }
                 n = push(inout tape, n, v);
                 if n == 0 {
-                    return json_failure(11);
+                    return json_failure(JSON_TAPE_FULL);
                 }
                 step = 2;
             } else {
                 if c == MINUS {
-                    return json_failure(5);
+                    return json_failure(JSON_NEGATIVE);
                 }
-                return json_failure(1);
+                return json_failure(JSON_BAD_HEADER);
             }
         } else {
             if depth == 0 {
                 at = skip_ws(in b, at);
                 if at != b.len() {
-                    return json_failure(2);
+                    return json_failure(JSON_TRAILING_BYTES);
                 }
                 return n;
             }
             let object = (levels[depth - 1] & 1) == 1;
             at = skip_ws(in b, at);
             if at >= b.len() {
-                return json_failure(1);
+                return json_failure(JSON_BAD_HEADER);
             }
             let c = b[at];
             let close: u8 = if object { RIGHT_BRACE } else { RIGHT_BRACKET };
@@ -651,11 +667,11 @@ pub fn parse_json(
                 at = at + 1;
                 n = push(inout tape, n, if object { 9 } else { 7 });
                 if n == 0 {
-                    return json_failure(11);
+                    return json_failure(JSON_TAPE_FULL);
                 }
                 depth = depth - 1;
             } else {
-                return json_failure(1);
+                return json_failure(JSON_BAD_HEADER);
             }
         }
     }
