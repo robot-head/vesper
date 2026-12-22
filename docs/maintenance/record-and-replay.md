@@ -129,7 +129,8 @@ recorded. Each is built into an executable whose exit status is the number of
 the first check that fails, carries a `data/<name>.live` marker, and lists in
 `mutants.json` edits that must make the program exit non-zero. A file that
 several of them share is named in each `join.txt`
-(`tests/executable/warp-tcp-common/peer.ves`).
+(`tests/executable/warp-common/splitmix.ves`,
+`tests/executable/warp-tcp-common/peer.ves`).
 
 `aspect acceptance test-warp-alloc` checks that the three warmed libraries
 allocate nothing. It joins each `tests/native/warp-alloc/<name>` the same way,
