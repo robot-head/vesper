@@ -1259,17 +1259,17 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "EXIT_COMPLETE", "||", "status", "==", "EXIT_CANCELLED", "||", "(status", "==", "EXIT_FAILED",
     "&&", "typed_failures)"])
   guard (resume == [
-    "D:", "Driver](", "inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "event:", "Event",
-    ")", "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],", "Ffi[PulseSys]]", "{",
-    "let", "task", "=", "event.task;", "let", "mut", "owner", "=", "task_at(in", "rt,", "task);",
-    "if", "owner.phase", "!=", "TASK_LIVE", "{", "record_failure(inout", "rt,", "owner.fiber_id,",
+    "D:", "Driver](inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "event:", "Event)",
+    "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],", "Ffi[PulseSys]]", "{", "let",
+    "task", "=", "event.task;", "let", "mut", "owner", "=", "task_at(in", "rt,", "task);", "if",
+    "owner.phase", "!=", "TASK_LIVE", "{", "record_failure(inout", "rt,", "owner.fiber_id,",
     "FAILURE_FAULT,", "FAULT_NO_FIBER,", "false);", "return;", "}", "let", "fiber", "=",
     "owner.fiber;", "let", "created", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_STATE)",
     "==", "STATE_CREATED;", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);",
     "let", "(reason,", "point)", "=", "resume_point(created,", "event.kind,", "op);", "if",
     "reason", "!=", "FAULT_NONE", "{", "fault(inout", "rt,", "task,", "reason);", "return;", "}",
     "let", "cancel", "=", "takes_cancel(", "event.cancelled,", "owner.bound", "&&", "rt.cancelled,",
-    "owner.cancel", "!=", "CANCEL_NONE", ");", "if", "cancel", "{", "owner.cancel", "=", "point;",
+    "owner.cancel", "!=", "CANCEL_NONE,", ");", "if", "cancel", "{", "owner.cancel", "=", "point;",
     "set_task(inout", "rt,", "task,", "owner);", "}", "let", "kind", "=", "if", "cancel", "{",
     "fiber_cancel(inout", "rt.fibers,", "fiber)", "}", "else", "if", "created", "{",
     "fiber_begin(inout", "rt.fibers,", "fiber)", "}", "else", "if", "event.kind", "==",
@@ -1277,8 +1277,8 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "NONE)", "}", "else", "{", "deliver_read(inout", "rt,", "task,", "event)", "};", "step(inout",
     "rt,", "inout", "driver,", "task,", "kind);"])
   guard (step == [
-    "D:", "Driver](", "inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "task:", "u64,",
-    "sink", "kind:", "u64", ")", "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],",
+    "D:", "Driver](inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "task:", "u64,",
+    "sink", "kind:", "u64)", "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],",
     "Ffi[PulseSys]]", "{", "let", "fiber", "=", "task_at(in", "rt,", "task).fiber;", "loop", "{",
     "if", "kind", "==", "KIND_FAULT", "{", "fault(inout", "rt,", "task,", "FAULT_REJECTED_RESUME);",
     "return;", "}", "if", "kind", "==", "KIND_EXITED", "{", "exited(inout", "rt,", "task);",
@@ -1287,15 +1287,15 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG1);", "let", "owner", "=", "task_at(in",
     "rt,", "task);", "let", "mut", "errno", "=", "ENOSYS;", "if", "op", "==", "OP_YIELD", "{",
     "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_YIELD,", "cancelled:", "false,", "errno:",
-    "0,", "start:", "0,", "len:", "0", "});", "return;", "}", "if", "op", "==", "OP_READ", "{",
+    "0,", "start:", "0,", "len:", "0,", "});", "return;", "}", "if", "op", "==", "OP_READ", "{",
     "if", "want", ">", "MAX_READ", "{", "errno", "=", "EINVAL;", "}", "else", "if",
     "!owner.has_file", "{", "errno", "=", "EBADF;", "}", "else", "{", "let", "frame", "=",
     "fiber_word(in", "rt.fibers,", "fiber,", "WORD_DATA_LEN);", "if", "dest", ">", "frame", "||",
     "want", ">", "frame", "-%", "dest", "{", "errno", "=", "EFAULT;", "}", "else", "{", "let",
     "refused", "=", "driver.submit(Request", "{", "task,", "file:", "owner.file,", "offset:",
-    "owner.read_offset,", "len:", "want", "});", "if", "refused", "!=", "0", "{",
+    "owner.read_offset,", "len:", "want,", "});", "if", "refused", "!=", "0", "{",
     "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,", "cancelled:", "false,", "errno:",
-    "refused,", "start:", "0,", "len:", "0", "});", "}", "return;", "}", "}", "}", "kind", "=",
+    "refused,", "start:", "0,", "len:", "0,", "});", "}", "return;", "}", "}", "}", "kind", "=",
     "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "NONE);", "}"])
   guard (cancel == [
     "{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
@@ -1311,9 +1311,9 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "fiber," :: "WORD_PARKS);" :: "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" ::
     "rt," :: "task)" :: "{" :: "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" ::
     "rt.pool," :: "sink" :: "entry.lease," :: "status" :: "==" :: "EXIT_COMPLETE," ::
-    "ended.cancel" :: "!=" :: "CANCEL_NONE" :: ")," :: "Option::None" :: "=>" :: "{}" :: "}" ::
+    "ended.cancel" :: "!=" :: "CANCEL_NONE," :: ")," :: "Option::None" :: "=>" :: "{}" :: "}" ::
     "rt.records.push(TaskRecord" :: "{" :: "fiber_id:" :: "ended.fiber_id," :: "status," ::
-    "result," :: "cancelled:" :: "ended.cancel," :: "parks" :: "});" :: "}" :: "if" ::
+    "result," :: "cancelled:" :: "ended.cancel," :: "parks," :: "});" :: "}" :: "if" ::
     "exit_completes(status," :: "ended.typed_failures)" :: "{" :: normal :: "rt," :: "fiber," ::
     "status," :: "result);" :: "}" :: "else" :: "if" :: "status" :: "==" :: "EXIT_FAILED" :: "{" ::
     untyped :: "rt," :: "ended.fiber_id," :: "FAILURE_EXIT," :: "result," :: "false);" :: "}" ::
