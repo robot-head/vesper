@@ -48,6 +48,8 @@ on:
         value: ${{ jobs.complete.outputs.validation_profile }}
 
 permissions:
+  # The approval job reads the ci-approval environment's rules.
+  actions: read
   contents: read
 
 # A newer PR dispatch replaces the older one for that branch, and so does a
@@ -64,8 +66,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && (inputs.pull_request != '' || (inputs.profile == 'pr' && github.ref != 'refs/heads/main')) }}
 
 jobs:
+  approval:
+    name: Approval
+    uses: ./.github/workflows/ci-approval.yml
+
   plan:
     name: Plan platform coverage
+    needs: approval
     runs-on: ubuntu-latest
     # `aspect ci platform-tests` alone takes 13-15 minutes on a busy runner.
     timeout-minutes: 30
@@ -244,7 +251,7 @@ jobs:
   # name, so the required `macOS (AArch64)` check would never arrive.
   platform:
     needs: [plan, stage2-objects]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.native != 'none' }}
+    if: ${{ always() && !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.native != 'none' }}
     name: macOS (AArch64)${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
     runs-on: macos-latest
     # The vesper under test is the Stage 2 object linked here, not a
@@ -320,6 +327,10 @@ jobs:
       - name: Run the Chrono region fault check
         if: ${{ hashFiles('packages/vesper-chrono-region-check/Loom.toml') != '' }}
         run: target/chrono-region-check
+      - name: Build the fiber stack switch replay
+        run: target/stage2/vesper build tests/executable/fiber-switch -o target/fiber-switch-replay
+      - name: Switch between native stacks on ARM64
+        run: target/fiber-switch-replay
       - name: Build the macOS Pulse archive
         run: cargo build --locked -p vesper-pulse-rt
       - name: Link a standalone Pulse session against the Mach-O archive
@@ -328,6 +339,10 @@ jobs:
         run: target/pulse-session
       - name: Exercise the Pulse entry with kqueue
         run: cargo test --locked -p vesper-pulse-rt --lib
+      - name: Build the Pulse session replay
+        run: target/stage2/vesper build tests/executable/pulse-session -o target/pulse-session-replay --link-search target/debug
+      - name: Replay sessions with kqueue
+        run: target/pulse-session-replay
       - name: Compare the Vesper kqueue driver with Rust on native macOS
         run: cargo test --locked -p vesper-pulse --lib kqueue::port_differential -- --nocapture
       - run: cargo test --locked -p vesper-pulse --test pollable --test long_lived_pool
@@ -363,6 +378,12 @@ jobs:
       - name: Run the causal profiler replay (native threads and locks)
         if: ${{ hashFiles('tests/executable/bench-causal/Loom.toml') != '' }}
         run: target/causal-replay
+      - name: Build the Aether page read check
+        if: ${{ hashFiles('tests/executable/aether-artifact/Loom.toml') != '' }}
+        run: target/stage2/vesper build tests/executable/aether-artifact -o target/aether-artifact
+      - name: Run the Aether page read check (hard links, permissions, digest)
+        if: ${{ hashFiles('tests/executable/aether-artifact/Loom.toml') != '' }}
+        run: target/aether-artifact
       - name: Validate native Mach-O executables
         if: ${{ hashFiles('.aspect/version.axl') != '' }}
         env:
@@ -401,7 +422,7 @@ jobs:
 
   windows:
     needs: [plan, stage2-objects]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.native != 'none' }}
+    if: ${{ always() && !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.native != 'none' }}
     name: Windows (x86_64 MSVC)${{ needs.plan.outputs.profile == 'full' && ' (full)' || '' }}
     runs-on: windows-latest
     # GitHub-hosted jobs allow up to 6 hours. A cold run takes about 70 minutes
@@ -518,6 +539,18 @@ jobs:
       - name: Run the causal profiler replay (native threads and locks)
         if: ${{ hashFiles('tests/executable/bench-causal/Loom.toml') != '' }}
         run: target/causal-replay.exe
+      - name: Build the Aether page read check
+        if: ${{ hashFiles('tests/executable/aether-artifact/Loom.toml') != '' }}
+        run: target/stage2/vesper.exe build tests/executable/aether-artifact -o target/aether-artifact.exe
+      - name: Run the Aether page read check (hard links, permissions, digest)
+        if: ${{ hashFiles('tests/executable/aether-artifact/Loom.toml') != '' }}
+        run: target/aether-artifact.exe
+      - name: Build the Aether WHPX guest check
+        if: ${{ hashFiles('tests/executable/aether-whpx/Loom.toml') != '' }}
+        run: target/stage2/vesper.exe build tests/executable/aether-whpx -o target/aether-whpx.exe
+      - name: Run the Aether WHPX guest check
+        if: ${{ hashFiles('tests/executable/aether-whpx/Loom.toml') != '' }}
+        run: target/aether-whpx.exe
       - name: Validate native COFF executables
         if: ${{ hashFiles('scripts/windows/test-native-executables.ps1') != '' }}
         shell: pwsh
@@ -686,7 +719,7 @@ jobs:
   complete:
     name: Platform validation complete
     needs: [plan, platform, windows, ports]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.plan.result != 'skipped' }}
     runs-on: ubuntu-latest
     outputs:
       checked_sha: ${{ steps.ready.outputs.checked_sha }}
