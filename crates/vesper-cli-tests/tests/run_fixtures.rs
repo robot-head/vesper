@@ -27,6 +27,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("beacon_prelude", 2),
     ("continuation_fission", 1),
     ("out_destinations", 16),
+    ("resume_aliases", 2),
     ("run_sites", 1),
     ("vector", 40),
     ("wide_aggregates", 5),
