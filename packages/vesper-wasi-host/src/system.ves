@@ -29,12 +29,13 @@ use self::answers::{
     give,
     set_number,
 };
-use self::reps::{STDERR_STREAM, STDIN_STREAM, STDOUT_STREAM};
+use self::reps::{CLOCK_REPS, STDERR_STREAM, STDIN_STREAM, STDOUT_STREAM};
 use self::state::{
     EXITED,
     EXIT_OK,
     INSECURE_STATE,
     MONOTONIC_NS,
+    NANOS_PER_MILLI,
     SECURE_STATE,
     SEED_FIRST,
     SEED_SECOND,
@@ -48,6 +49,8 @@ const NANOS_PER_SECOND: u64 = 1000000000;
 const HIGH_HALF: u32 = 32;
 const LOW_BYTE: u64 = 255;
 const CLOCK_RESOLUTION_NS: u64 = 1;
+// The longest timer a pollable can name.
+const MAX_TIMER_MILLIS: u64 = 2147483647;
 
 // `get-environment`, `get-arguments` and `get-directories`.
 pub fn empty_list(
@@ -153,9 +156,28 @@ pub fn monotonic_resolution(
     0
 }
 
-// `subscribe-instant` and `subscribe-duration`: the clock stands still, and a
-// wait is over as soon as it starts.
-pub fn subscribe_clock(
+// A pollable for a timer of `nanos`, in whole milliseconds, rounded up.
+fn give_timer(
+    context: u64,
+    results: u64,
+    nanos: u64
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let part = if nanos % NANOS_PER_MILLI == 0 { 0 } else { 1 };
+    let millis = nanos / NANOS_PER_MILLI +% part;
+    let kept = if millis > MAX_TIMER_MILLIS {
+        MAX_TIMER_MILLIS
+    } else {
+        millis
+    };
+    let rep = if kept == 0 {
+        READY
+    } else {
+        CLOCK_REPS +% wrapping_u32(kept)
+    };
+    give(context, results, POLLABLE, rep)
+}
+
+pub fn subscribe_duration(
     data: u64,
     context: u64,
     ty: u64,
@@ -164,7 +186,23 @@ pub fn subscribe_clock(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    give(context, results, POLLABLE, READY)
+    give_timer(context, results, scalar_of(args))
+}
+
+// The monotonic clock stands still, so an instant is as far off as when the
+// run started.
+pub fn subscribe_instant(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let now = word_at(data +% MONOTONIC_NS);
+    let when = scalar_of(args);
+    give_timer(context, results, if when > now { when -% now } else { 0 })
 }
 
 pub fn set_datetime(value: u64, nanos: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
