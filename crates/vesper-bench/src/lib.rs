@@ -7,8 +7,8 @@
 //!
 //! The crate is the callback runner that Rust crates measure with. The clock
 //! and the run loop are Rust; the configuration check, the epoch fold and the
-//! median-ratio analysis are the Vesper package `@vesper/bench` in `vesper/`,
-//! linked through `port/runner/`. Vesper programs use that package directly, with
+//! median-ratio analysis are the Vesper package `@vesper/bench` in
+//! `packages/vesper-bench`, linked through `port/runner/`. Vesper programs use that package directly, with
 //! `@vesper/bench-layout` for layout randomization and `@vesper/bench-causal`
 //! for causal profiling.
 // The port is linked through the generated binding, which calls the C ABI.

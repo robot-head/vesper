@@ -96,7 +96,7 @@ integer width. Statistical work/data is bounded by 64 epochs.
 ## Unavailable evidence and helpers
 
 This package has no PMU backend; hardware counters come from
-[`@vesper/bench-pmu`](../../../packages/vesper-bench-pmu/README.md). Without it,
+[`@vesper/bench-pmu`](../vesper-bench-pmu/README.md). Without it,
 hardware cycles, instructions, L1/LLC misses, branch misses, SIMD retired operations and TMA slots are structured
 `NoPmuProvider` evidence. Allocation and compiler-vectorization requirements
 are likewise unavailable. `evaluate_evidence_requirement` always returns
