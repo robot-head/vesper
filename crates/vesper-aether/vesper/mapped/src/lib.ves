@@ -28,15 +28,20 @@ use @vesper/aether-kvm::{
     RegionError,
     RegisteredMemory,
     SnapshotError,
+    map_guest,
     prefetch_minor,
     register_memory,
     release_memory,
     snapshot_allocate,
+    snapshot_copy_page,
     snapshot_preferred,
     snapshot_seal,
     snapshot_write_page,
+    unmap_guest,
 };
 use @vesper/aether-lazy::{FaultProcess, fork_minor_server};
+
+const EINVAL: u32 = 22;
 
 pub copy enum MappedForkError {
     MappedFork(CloneError),
@@ -67,7 +72,11 @@ impl SealedSnapshot {
     }
 }
 
-fn write_pages(fd: i32, in image: SnapshotImage) -> Result[(), MappedForkError] eff [Ffi[KvmHost]] {
+// Writes every page of `image` into the memfd: with `pwrite`, or, because
+// hugetlbfs takes no writes, through a shared mapping at `base` when it is not 0.
+fn write_pages(fd: i32, base: u64, in image: SnapshotImage) -> Result[(), MappedForkError]
+    eff [Ffi[KvmHost]] {
+    let capacity = image.page_count() *% PAGE;
     let mut page = ChunkSeq::new[u8]();
     page.resize(PAGE, 0);
     for index in 0..image.page_count() {
@@ -75,12 +84,33 @@ fn write_pages(fd: i32, in image: SnapshotImage) -> Result[(), MappedForkError] 
             Result::Ok(_) => {}
             Result::Err(error) => return Result::Err(MappedForkError::MappedFork(error)),
         }
-        match snapshot_write_page(fd, index, in page.as_slice()) {
-            Result::Ok(_) => {}
-            Result::Err(errno) => return Result::Err(MappedForkError::MappedWrite(errno)),
+        if base == 0 {
+            match snapshot_write_page(fd, index, in page.as_slice()) {
+                Result::Ok(_) => {}
+                Result::Err(errno) => return Result::Err(MappedForkError::MappedWrite(errno)),
+            }
+        } else if !snapshot_copy_page(base, capacity, index, in page.as_slice()) {
+            return Result::Err(MappedForkError::MappedWrite(EINVAL));
         }
     }
     Result::Ok(())
+}
+
+// Fills the memfd of `image`. The writable mapping of a huge one is gone
+// before the caller seals it against writes.
+fn fill_memfd(fd: i32, huge: bool, in image: SnapshotImage) -> Result[(), MappedForkError]
+    eff [Ffi[KvmHost]] {
+    if !huge {
+        return write_pages(fd, 0, in image);
+    }
+    let capacity = image.page_count() *% PAGE;
+    let base = match map_guest(fd, capacity, GuestMapping::SharedWriter) {
+        Result::Ok(base) => base,
+        Result::Err(errno) => return Result::Err(MappedForkError::MappedWrite(errno)),
+    };
+    let written = write_pages(fd, base, in image);
+    let _ = unmap_guest(base, capacity);
+    written
 }
 
 // Writes `image` into a memfd and seals it. With `prefer_huge` the memfd is on
@@ -102,7 +132,7 @@ pub fn seal_snapshot(
             Result::Err(error) => return Result::Err(MappedForkError::MappedSnapshot(error)),
         }
     };
-    let written = match write_pages(fd, in image) {
+    let written = match fill_memfd(fd, huge, in image) {
         Result::Ok(_) => match snapshot_seal(fd) {
             Result::Ok(_) => Result::Ok(()),
             Result::Err(error) => Result::Err(MappedForkError::MappedSnapshot(error)),

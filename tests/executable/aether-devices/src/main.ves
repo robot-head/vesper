@@ -62,8 +62,10 @@ use @vesper/aether-mmio::MmioStats;
 use @vesper/aether-net::NetStats;
 use @vesper/aether-queue::{QueueStats, RingFormat};
 use @vesper/aether-transport::{
+    DeviceFault,
     MmioError,
     MmioTransport,
+    QueueIo,
     VirtioDevice,
     mmio_transport,
     transport_check_config,
@@ -111,6 +113,38 @@ const SEQPACKET_PORT: u32 = 5001;
 const BAD_TRACE: u64 = 1;
 const BAD_SETUP: u64 = 2;
 const BAD_REFUSALS: u64 = 3;
+const BAD_BACKLOG: u64 = 4;
+// The registers a driver writes to bring one queue up, and their values.
+const REG_DRIVER_FEATURES: u64 = 0x20;
+const REG_DRIVER_FEATURES_SEL: u64 = 0x24;
+const REG_QUEUE_NUM: u64 = 0x38;
+const REG_QUEUE_READY: u64 = 0x44;
+const REG_QUEUE_NOTIFY: u64 = 0x50;
+const REG_STATUS: u64 = 0x70;
+const REG_QUEUE_DESC: u64 = 0x80;
+const REG_QUEUE_DRIVER: u64 = 0x90;
+const REG_QUEUE_DEVICE: u64 = 0xa0;
+const DRIVER_FOUND: u32 = 3;
+const FEATURES_OK: u32 = 11;
+const DRIVER_OK: u32 = 15;
+// VERSION_1 is bit 32: bit 0 of the second feature word.
+const FEATURE_HIGH_WORD: u32 = 1;
+const HOLDER_DEVICE: u32 = 1;
+const HOLDER_QUEUE: u16 = 4;
+const HOLDER_SLOTS: u64 = 4;
+const DESC_AT: u64 = 4096;
+const AVAIL_AT: u64 = 8192;
+const USED_AT: u64 = 12288;
+const BUFFER_AT: u64 = 16384;
+const DESC_BYTES: u64 = 16;
+const DESC_LEN_AT: u64 = 8;
+const AVAIL_IDX_AT: u64 = 2;
+const AVAIL_RING_AT: u64 = 4;
+const AVAIL_ENTRY_BYTES: u64 = 2;
+const BUFFER_BYTES: u32 = 16;
+const BACKLOG_ROUNDS: u64 = 64;
+// Twice the one chain that stays posted, and the one being taken.
+const MOST_HELD: u64 = 3;
 
 fn limits() -> QueueLimits {
     QueueLimits {
@@ -895,6 +929,130 @@ fn builds_sock(guest_cid: u64) -> bool {
     }
 }
 
+// A device that takes one chain each time it runs, so a driver that keeps
+// posting leaves its queue never empty.
+struct Holder {
+    most: u64,
+}
+
+impl VirtioDevice for Holder {
+    fn device_type(in self) -> u32 {
+        HOLDER_DEVICE
+    }
+
+    fn device_features(in self) -> u64 {
+        0
+    }
+
+    fn queue_max_sizes(in self, inout sizes: ChunkSeq[u16]) {
+        sizes.push(HOLDER_QUEUE);
+    }
+
+    fn config_len(in self) -> u64 {
+        0
+    }
+
+    fn read_config(in self, offset: u64, inout bytes: Slice[u8]) {}
+
+    fn write_config(inout self, offset: u64, in bytes: Slice[u8]) -> Result[(), MmioError] {
+        Result::Ok(())
+    }
+
+    fn activate(inout self, features: u64) {}
+
+    fn reset(inout self) {}
+
+    fn take_config_change(inout self) -> bool {
+        false
+    }
+
+    fn process(
+        inout self,
+        queue: u16,
+        inout io: QueueIo,
+        in table: Slice[u64],
+        inout memory: Slice[u8],
+    ) -> Result[(), DeviceFault] {
+        match io.pop() {
+            Option::Some(chain) => {
+                let empty = ChunkSeq::new[u8]();
+                match io.complete(in table, inout memory, sink chain, in empty.as_slice()) {
+                    Result::Ok(_) => {},
+                    Result::Err(fault) => return Result::Err(fault),
+                }
+            },
+            Option::None => {},
+        }
+        if io.held() > self.most {
+            self.most = io.held();
+        }
+        Result::Ok(())
+    }
+}
+
+fn register(
+    inout transport: MmioTransport[Holder],
+    inout machine: Machine,
+    offset: u64,
+    value: u32,
+) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut data = zeroes(4);
+    let _ = data.as_slice_mut().try_write_u32_le(0, value);
+    match transport_write(
+        inout transport,
+        in machine.table.as_slice(),
+        inout machine.memory.as_slice_mut(),
+        offset,
+        in data.as_slice(),
+    ) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Puts descriptor `id` in the available ring as its entry `index`.
+fn post(inout machine: Machine, index: u64) {
+    let id = index % HOLDER_SLOTS;
+    let at = DESC_AT +% id *% DESC_BYTES;
+    let mut memory = machine.memory.as_slice_mut();
+    let _ = memory.try_write_u64_le(at, BUFFER_AT);
+    let _ = memory.try_write_u32_le(at +% DESC_LEN_AT, BUFFER_BYTES);
+    let entry = AVAIL_AT +% AVAIL_RING_AT +% id *% AVAIL_ENTRY_BYTES;
+    let _ = memory.try_write_u16_le(entry, wrapping_u16(id));
+    let _ = memory.try_write_u16_le(AVAIL_AT +% AVAIL_IDX_AT, wrapping_u16(index +% 1));
+}
+
+// A queue that always has a posted chain holds a bounded number of entries,
+// however many pass through it.
+fn bounded_backlog() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return false,
+    };
+    let mut transport = mmio_transport(Holder { most: 0 }, 1, limits(), 0);
+    let ready = register(inout transport, inout machine, REG_STATUS, DRIVER_FOUND)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES_SEL, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_STATUS, FEATURES_OK)
+        && register(inout transport, inout machine, REG_QUEUE_NUM, widen_u32(HOLDER_QUEUE))
+        && register(inout transport, inout machine, REG_QUEUE_DESC, wrapping_u32(DESC_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DRIVER, wrapping_u32(AVAIL_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DEVICE, wrapping_u32(USED_AT))
+        && register(inout transport, inout machine, REG_QUEUE_READY, 1)
+        && register(inout transport, inout machine, REG_STATUS, DRIVER_OK);
+    if !ready {
+        return false;
+    }
+    post(inout machine, 0);
+    for round in 0..BACKLOG_ROUNDS {
+        post(inout machine, round +% 1);
+        if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, 0) {
+            return false;
+        }
+    }
+    transport.device.most > 0 && transport.device.most <= MOST_HELD
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     let repo = match var(in REPO_VARIABLE) {
         Option::Some(repo) => repo,
@@ -919,6 +1077,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     }
     if !refusals() {
         return BAD_REFUSALS;
+    }
+    if !bounded_backlog() {
+        return BAD_BACKLOG;
     }
     0
 }
