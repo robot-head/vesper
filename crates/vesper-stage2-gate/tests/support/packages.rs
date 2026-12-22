@@ -546,14 +546,19 @@ const CHORUS_PROBES: &str = "the durable and replica probes in crates/vesper-cho
 const PRISM_PORTS: &str =
     "the Prism differential ports in vesper-port-harness/tests/support/ports.rs";
 const H3_BUILDS: &str = "the H3 package builds in crates/vesper-prism-h3";
-const WARP_TLS: &str = "the transport dependencies in crates/vesper-warp-tls";
+const WARP_HAND_RUN: &str = "the hand-run suites in tools/warp-oracles";
 const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
 const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
+const CHRONO_TRACKED_HOST: &str = "the tracked arena host checks in .aspect/host-packages.axl";
 
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-asm",
+        "standalone package tests in packages/vesper-asm",
+    ),
     (
         "vesper-bench-causal",
         "tests/executable/bench-causal in aspect acceptance test-goldens",
@@ -569,13 +574,31 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-chorus-sim",
         "tests/executable/chorus-sim-1 to chorus-sim-4",
     ),
+    ("vesper-chrono-region", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-region-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked-async", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked-async-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-tracked-check", CHRONO_TRACKED_HOST),
     (
         "vesper-cli-platform",
         "@vesper/cli builds the platform bindings",
     ),
     (
+        "vesper-fiber-abi",
+        "native fiber stack switching in packages/vesper-fiber-abi",
+    ),
+    (
+        "vesper-forge-runner",
+        "tests/executable/forge-runner-codec in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-grammar-check",
         "the grammar parity check in .aspect/frontend-parity.axl",
+    ),
+    (
+        "vesper-loom-transport",
+        "tests/executable/loom-transport in aspect acceptance test-goldens",
     ),
     (
         "vesper-loom-tuf",
@@ -645,31 +668,34 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-simpulse-journal",
         "tests/executable/simpulse-journal in aspect acceptance test-goldens",
     ),
+    ("vesper-tempest-coordinator", "tests/cli/tempest"),
+    ("vesper-tempest-replica", "tests/cli/tempest"),
     (
-        "vesper-tempest-coordinator",
-        "the coordinator package in crates/vesper-tempest",
+        "vesper-unicode-tables",
+        "standalone Unicode table generator in packages/vesper-unicode-tables",
     ),
+    ("vesper-vasm", "tests/executable/asm-1"),
+    ("vesper-vault", H3_BUILDS),
     (
-        "vesper-tempest-replica",
-        "the replica worker package in crates/vesper-tempest",
+        "vesper-wasmtime",
+        "standalone Wasmtime C API bindings in packages/vesper-wasmtime",
     ),
-    ("vesper-vault", "the TLS builds in crates/vesper-warp-tls"),
-    ("vesper-warp", "the vesper-warp differential port"),
-    ("vesper-warp-bbr", WARP_TLS),
-    ("vesper-warp-cache", WARP_TLS),
-    ("vesper-warp-crypto", WARP_TLS),
-    ("vesper-warp-retry", WARP_TLS),
+    ("vesper-warp", H3_BUILDS),
+    ("vesper-warp-bbr", H3_BUILDS),
+    ("vesper-warp-cache", WARP_HAND_RUN),
+    ("vesper-warp-crypto", H3_BUILDS),
+    ("vesper-warp-retry", WARP_HAND_RUN),
     ("vesper-warp-streams", "tests/goldens/warp-streams"),
-    ("vesper-warp-tls", WARP_TLS),
-    ("vesper-warp-udp", WARP_TLS),
-    ("vesper-warp-umem", "the vesper-warp-umem port tests"),
+    ("vesper-warp-tls", H3_BUILDS),
+    ("vesper-warp-udp", WARP_LIVE_HOST),
+    ("vesper-warp-umem", WARP_LIVE_HOST),
     ("vesper-warp-umem-xdp", XDP_HOST),
     ("vesper-warp-umem-xdp-live", XDP_HOST),
     (
         "vesper-warp-xdp",
         "the XDP dependency of the Prism H3 probes",
     ),
-    ("vesper-warp-xdp-codec", WARP_TLS),
+    ("vesper-warp-xdp-codec", WARP_LIVE_HOST),
     ("vesper-warp-xdp-redirect", XDP_HOST),
     (
         "vesper-nexus-run-replay",
@@ -1208,6 +1234,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/highlight, Vesper Chroma's Tier 0 classifier, the wire record, palettes and contrast audit and brand assets, built under Stage 2 as a dependency of @vesper/chroma-kit, @vesper/chroma-wasm, @vesper/lsp-features, @vesper/shot-core and @vesper/tour; replayed by tests/executable/highlight (`aspect acceptance test-goldens`)",
     ),
     (
+        "vesper-silicon",
+        "@vesper/silicon in packages/vesper-silicon, replayed by tests/goldens/silicon and the silicon-* executables",
+    ),
+    (
+        "vesper-silicon-host",
+        "@vesper/silicon-host, the devicetree, platform, register, DMA, cache, page-frame, interrupt-guard and RISC-V interrupt-controller models, the typed accessor generator and the register hazard checker over @vesper/silicon in Vesper, replayed by the native executables tests/executable/silicon-devicetree, silicon-models, silicon-intc, silicon-pac and silicon-aia and checked by tests/cli/silicon-linear (no Stage 2 object: nothing links it yet)",
+    ),
+    (
         "vesper-span",
         "@vesper/span, the line table, UTF-16 coordinate conversions, edit checks and application, and diagnostic checks in Vesper, built under Stage 2 as a dependency of @vesper/lsp-documents, @vesper/lsp-features, @vesper/lsp-format and @vesper/lsp-proof-run; its Rust tests are replayed from tests/goldens/span (the Rust crate retired)",
     ),
@@ -1230,6 +1264,22 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-kinetic",
         "@vesper/kinetic, the Morton codes, colouring, broadphases, GJK and EPA, fast and correctly rounded math, CCD and manifolds, and the particle, rigid, soft, coupled and articulated worlds with their snapshot ring and world hashes of Vesper Kinetic in Vesper, replayed by tests/goldens/kinetic, tests/executable/kinetic-engines and tests/executable/kinetic-diff (the Rust crate retired)",
+    ),
+    (
+        "vesper-mapfile",
+        "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-tensor",
+        "@vesper/tensor, the CPU decoder, weight formats, llama2.c, GGUF and safetensors loaders, tokenizer, sampler and fixed-shape host graph of Vesper Tensor, tested by tests/executable/tensor-host, tensor-kernels, tensor-model and tensor-formats (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-ebpf",
+        "@vesper/ebpf, the eBPF instruction set, helpers, program descriptions, BTF tables, verifier and interpreter in Vesper, built under Stage 2 as a dependency of @vesper/ebpf-check, @vesper/ebpf-load and @vesper/ebpf-backend; replayed by tests/goldens/ebpf (the Rust crate retired)",
+    ),
+    (
+        "vesper-ebpf-host",
+        "@vesper/ebpf-host, the eBPF assembler, CO-RE relocation, BTF and ELF writers, mitigator program and interpreter environment in Vesper, tested by tests/goldens/ebpf-host (no Stage 2 object: nothing links it)",
     ),
     (
         "vesper-resonance",

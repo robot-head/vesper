@@ -165,6 +165,8 @@ use @vesper/check-core-typing::methods::{
     inherent_index,
     is_method,
     is_seq_or_slice,
+    is_slice,
+    is_str,
     is_string,
     seq_elem,
 };
@@ -292,6 +294,7 @@ use self::modes_4axis::{has_ghost, has_modal, needs_capsule, symbol};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
 use self::refinements::check_refinements;
+use self::sentinels::sentinel_faults;
 use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
 use self::source_proof::nonzero_reserved_ok;
 use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
@@ -4211,6 +4214,30 @@ test {
             )
     }
 
+    // A trait method that returns `Str`, and the stub a generic bound adds for
+    // it, have no body to prove: the errors beside them are still reported.
+    fn reports_one(in source: Str, in code: Str) -> bool {
+        let mut d = diags_new();
+        let reason = checked(in source, inout d);
+        reason.len() == 0
+            && d.rows.len() == 1
+            && code_is(in d, diag_at(in d.rows.as_slice(), 0), in code)
+    }
+
+    fn test_text_trait_signatures_keep_the_errors_beside_them() -> bool {
+        reports_one(
+            in "trait Name { fn name(self) -> Str; } fn f() { let x: u64 = true; }",
+            in "E0200",
+        )
+            && reports_one(
+                in "trait Name { fn name(self) -> Str; } fn size[N: Name + copy](n: N) -> u64 { n.name().as_bytes().len() } fn f() { let x: u64 = true; }",
+                in "E0200",
+            )
+            && needs_str_world_check(
+                in "trait Name { fn name(self) -> Str; } fn name() -> Str { let saved = \"a\"; saved } fn f() { for x in 7 {} }"
+            )
+    }
+
     fn test_for_lends_whole_elements_and_keeps_literal_text_iteration() -> bool {
         let source = "fn f() { let entries: ChunkSeq[(String, u64)] = ChunkSeq::new(); for entry in entries {} for _ in entries {} for word in [\"a\", \"b\"] {} }";
         match checked_fields(in source) {
@@ -4866,13 +4893,42 @@ fn checked_expanded(
     match refine_surface(in a) {
         Option::Some(rewritten) => {
             let tight = module_above_garbage(base, sink rewritten);
+            if rejects_sentinels(in tight, inout d) {
+                return ChunkSeq::new[u8]();
+            }
             checked_indexed(in source, in tight, standalone, builtin_from, scan_len, inout d)
         },
         Option::None => {
             free_stage_garbage(base);
+            if rejects_sentinels(in a, inout d) {
+                return ChunkSeq::new[u8]();
+            }
             checked_indexed(in source, in a, standalone, builtin_from, scan_len, inout d)
         },
     }
+}
+
+// Reports E0225 for each `@sentinel` value its payload type does not exclude.
+fn rejects_sentinels(in a: Ast, inout d.{rels, rows, text}: Diags) -> bool {
+    let faults = sentinel_faults(in a);
+    for i in 0..faults.len() {
+        if let Option::Some(fault) = faults.try_get(i) {
+            let message = if fault.admitted {
+                "the payload type admits this sentinel"
+            } else {
+                "cannot show that the payload type excludes this sentinel"
+            };
+            let row = new_diag(
+                inout d,
+                in "E0225".as_bytes(),
+                in message.as_bytes(),
+                widen_u64(fault.start),
+                widen_u64(fault.end),
+            );
+            d.rows.push(row);
+        }
+    }
+    !faults.is_empty()
 }
 
 // Index typestate (`T[@a] ~> T[@(a + 1)]`) is followed once, here, and erased
@@ -7486,7 +7542,9 @@ fn checked_typed(
         }
     }
     let unported = world_check_reason(in source, in a, in ck);
-    if !unported.is_empty() {
+    // Errors already found are reported: a part of the module the checker
+    // cannot vet must not let them through.
+    if !unported.is_empty() && !owning_finding(in ck, in unwinds) {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
         if !d.defer_world || resolving || second {
@@ -7499,6 +7557,35 @@ fn checked_typed(
     }
     finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
+}
+
+// Whether the ownership walk found an error that stands whatever the unvetted
+// part of the module holds: any finding but a move of a `Str` or `Slice`
+// view, which owns nothing and which `str-slice` leaves to the world check.
+fn owning_finding(in ck: Ck, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..unwinds.len() {
+        if let Option::Some(u) = unwinds.try_get(i) {
+            if u.kind != FINDING_BORROWED_MOVE || !spans_view(in ck, u.start, u.end) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether an expression spanning exactly `start..end` is a `Str` or `Slice`.
+fn spans_view(in ck: Ck, start: u64, end: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let e = wrapping_u32(i);
+        let x = ck.ex(e);
+        if x.start == start && x.end == end {
+            let ty = ex_type(in ck, e);
+            if ty != NONE32 && (is_str(in ck, ty) || is_slice(in ck, ty)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // The rows of the ownership walk after the typing rows, deduplicated as
@@ -8030,8 +8117,7 @@ test {
     fn test_element_projection_does_not_move_owned_field() -> bool {
         let source = "struct Item { log: ChunkSeq[u64] }\nfn take(in items: ChunkSeq[Item], i: u64) -> ChunkSeq[u64] eff [Fail[RuntimeError]] { items[i].log }";
         match checked_fields_deferred(in source) {
-            DeferredFields::Complete(CheckedFields::Declined(why)) =>
-                why.as_slice().eq(in "ownership-move".as_bytes()),
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
             _ => false,
         }
     }
@@ -8559,11 +8645,56 @@ test {
             )
     }
 
+    fn test_borrowed_fields_are_not_moved_out() -> bool {
+        has_single_error(
+            in "struct Holder { bytes: ChunkSeq[u8] } fn steal(holder: Holder) -> ChunkSeq[u8] { holder.bytes }",
+            in "E0305",
+        )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn steal(inout holder: Holder) -> ChunkSeq[u8] { let taken = holder.bytes; taken }",
+                in "E0305",
+            )
+            && has_single_error(
+                in "struct Inner { bytes: ChunkSeq[u8] } struct Outer { inner: Inner } fn steal(o: Outer) -> ChunkSeq[u8] { return o.inner.bytes; }",
+                in "E0305",
+            )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn scan(in rows: ChunkSeq[Holder], inout dest: ChunkSeq[u8]) { for row in rows { dest = row.bytes; } }",
+                in "E0305",
+            )
+            && clean_through_ownership(
+                in "struct Holder { bytes: ChunkSeq[u8], n: u64 } fn read(holder: Holder) -> u64 { holder.bytes.len() +% holder.n }"
+            )
+    }
+
+    fn test_partially_moved_local_is_not_read_again() -> bool {
+        has_single_error(
+            in "struct Holder { bytes: ChunkSeq[u8] } fn take(sink bytes: ChunkSeq[u8]) {} fn f(c: bool, sink h: Holder) -> u64 { if c { take(sink h.bytes); } h.bytes.len() }",
+            in "E0303",
+        )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn f(sink h: Holder) -> u64 { let taken = h.bytes; if h.bytes.len() == 0 { 1 } else { taken.len() } }",
+                in "E0303",
+            )
+            && has_single_error(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn take(sink bytes: ChunkSeq[u8]) {} fn f(sink h: Holder) { for i in 0..2 { take(sink h.bytes); } }",
+                in "E0312",
+            )
+    }
+
     fn test_guarded_cases_do_not_prove_exhaustiveness() -> bool {
         has_single_error(
             in "fn f() -> u64 { match true { true if true => 42, false => 0 } }",
             in "E0212",
         )
+    }
+
+    fn test_element_fields_are_not_taken_by_value() -> bool {
+        let source = "struct Row { bytes: ChunkSeq[u8] } fn steal(rows: ChunkSeq[Row]) -> ChunkSeq[u8] eff [Fail[RuntimeError]] { rows[0].bytes }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count != 0,
+            _ => false,
+        }
     }
 
     fn test_guard_cannot_modify_surrounding_binding() -> bool {
