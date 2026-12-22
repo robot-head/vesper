@@ -12,6 +12,7 @@ use @vesper/wasmtime::{
     i32_of,
     i64_of,
     instantiate_module,
+    memory_size,
     new_engine,
     new_memory,
     new_store,
@@ -90,23 +91,24 @@ fn compiled(engine: u64, in wat: Slice[u8]) -> u64 eff [Ffi[Wasmtime], Ffi[Wasmt
     }
 }
 
-fn exported(
-    context: u64,
-    instance: u64,
-    name: Str
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn exported(context: u64, instance: u64, name: Str) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     match exported_extern(context, instance, name) {
         Option::Some(item) => item,
         Option::None => 0,
     }
 }
 
+fn ends_in_nul(in text: Slice[u8]) -> bool {
+    let nul: [u8; 1] = [0];
+    let end = text.len();
+    let last = end -% 1;
+    text[last..end].eq(in nul[0..nul.len()])
+}
+
 // The trap of a call, or `Unnamed` when it succeeded or failed some other way.
-fn trap_of(
-    context: u64,
-    instance: u64,
-    name: Str
-) -> TrapKind eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn trap_of(context: u64, instance: u64, name: Str) -> TrapKind
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let item = exported(context, instance, name);
     if item == 0 {
         return TrapKind::Unnamed;
@@ -116,7 +118,8 @@ fn trap_of(
     match failed {
         Option::Some(failure) => {
             let CoreFailure { trap, message } = failure;
-            if message.as_slice().is_empty() {
+            let text = message.as_slice();
+            if text.is_empty() || ends_in_nul(in text) {
                 TrapKind::Unnamed
             } else {
                 trap
@@ -181,11 +184,27 @@ fn bounded(context: u64, memory: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMe
         && read_memory(context, memory, PAGE_BYTES +% 1, 0).is_none()
 }
 
+// An export of the wrong kind is refused, not handed to C.
+fn wrong_kinds(context: u64, instance: u64, memory: u64) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let bytes: [u8; 1] = [0];
+    let function = exported(context, instance, "crash");
+    if function == 0 {
+        return false;
+    }
+    let refused = memory_size(context, function) == 0
+        && read_memory(context, function, 0, 0).is_none()
+        && !write_memory(context, function, 0, in bytes[0..bytes.len()])
+        && memory_size(context, memory) == PAGE_BYTES
+        && function_of(memory) == 0
+        && call_function(context, function_of(memory), 0, 0, 0, 0).is_some();
+    release(function);
+    refused
+}
+
 // Checks 14 and 15: a module over a host memory, its traps and its start.
-pub fn imported_memory(
-    in wat: Slice[u8],
-    in start: Slice[u8]
-) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn imported_memory(in wat: Slice[u8], in start: Slice[u8]) -> i32
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let core = match open() {
         Option::Some(opened) => opened,
         Option::None => return 14,
@@ -205,7 +224,10 @@ pub fn imported_memory(
         Result::Ok(made) => made,
         Result::Err(_) => return 14,
     };
-    if !sums(core.context, instance, memory) || !bounded(core.context, memory) {
+    if !sums(core.context, instance, memory)
+        || !bounded(core.context, memory)
+        || !wrong_kinds(core.context, instance, memory)
+    {
         return 14;
     }
     match trap_of(core.context, instance, "crash") {
