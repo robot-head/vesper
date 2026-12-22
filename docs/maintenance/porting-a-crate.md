@@ -371,7 +371,7 @@ act (`transport.send(..)`), Vesper returns the actions as a sequence of a
      and hand the object to the crate's build script with
      `build_script_data` plus `VESPER_PORT_OBJECT` and
      `VESPER_PORT_GENERATED_BINDING` in `build_script_env`, both
-     `"$(execpath ...)"`. `crates/vesper-beacon/BUILD.bazel` and
+     `"$(execpath ...)"`. `crates/vesper-chrono/BUILD.bazel` and
      `crates/vesper-port-build/BUILD.bazel` show this. Run
      `aspect maintenance bazel sync-build-files` for a new crate.
    - Cargo: `aspect acceptance test-port-harness` runs the suites in
@@ -446,9 +446,9 @@ vesper-pulse = { path = "../vesper-pulse/seed", package = "vesper-pulse-seed" }
 The seed package (`crates/<crate>/seed/`, package `<crate>-seed`) has the same
 library name and builds the crate's Rust sources (`[lib] path =
 "../src/lib.rs"`) with no build script, so `cfg(vesper_port)` is off. Its
-`BUILD.bazel` is written by hand. `vesper-pulse` and `vesper-highlight` have
-seeds. A Cargo feature cannot do this job, because Cargo unifies a package's
-features across the whole build.
+`BUILD.bazel` is written by hand. `vesper-pulse` has a seed. A Cargo feature
+cannot do this job, because Cargo unifies a package's features across the whole
+build.
 
 **The guard.** A port-backed package (one whose build script runs
 `vesper-port-harness`) must not enter the normal or build dependency closure
@@ -459,4 +459,4 @@ which link no Vesper-built code. Two checks enforce it:
   `cargo metadata`.
 - Bazel: `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
   `genquery` results for `kind('vesper_port_object', deps(...))`, with
-  `//crates/vesper-beacon-arrow` as the positive control.
+  `//crates/vesper-chorus` as the positive control.
