@@ -1279,9 +1279,6 @@ const FOREIGN_CALL_SHARED: u64 = 3;
 // A `@vesper-std/cpu` function: a local leaf the object defines from machine
 // code the first time a call needs it (`foreign_code`).
 const FOREIGN_CALL_CPU: u64 = 4;
-// A direct call of a symbol the module declared with another C signature:
-// called through that declaration's address (`foreign_import`).
-const FOREIGN_CALL_VIA_FIRST: u64 = 5;
 // The architecture word of an x86_64 CPU function (`cpu::ARCH_X86_64`).
 const FOREIGN_CPU_X86_64: u64 = 0;
 // The alignment of a CPU function's code (`HELPER_CODE_ALIGN`).
@@ -3592,7 +3589,6 @@ impl Body {
         let indirect = call == FOREIGN_CALL_INDIRECT;
         let shared = call == FOREIGN_CALL_SHARED;
         let cpu = call == FOREIGN_CALL_CPU;
-        let via_first = call == FOREIGN_CALL_VIA_FIRST;
         let mut shared_params: u64 = 0;
         let mut shared_returns = false;
         if shared {
@@ -4227,6 +4223,7 @@ impl Body {
         }
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
+        let mut through_address = indirect || shared;
         let callee = if indirect {
             import_signature(inout b, in m, sig).id
         } else if shared {
@@ -4241,16 +4238,6 @@ impl Body {
             }
             let id = declare_function(inout m, in work.name.as_slice(), linkage_import(), word_sig);
             let f = m.import_function(inout b, id);
-            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
-            import_signature(inout b, in m, sig).id
-        } else if via_first {
-            // The module's declaration of the symbol stays as it was first
-            // made; the call goes through its address with this signature.
-            let first = match m.get_function(in work.name.as_slice()) {
-                Option::Some(id) => id,
-                Option::None => return Value { id: invalid() },
-            };
-            let f = m.import_function(inout b, first);
             pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
             import_signature(inout b, in m, sig).id
         } else if cpu {
@@ -4273,6 +4260,18 @@ impl Body {
                 }
             }
             m.import_function(inout b, id).id
+        } else if m.declared_otherwise(in work.name.as_slice(), sig) {
+            // The module declares a symbol once, with the signature of the
+            // first call it emits. A call with another C signature goes
+            // through that declaration's address with its own.
+            let first = match m.get_function(in work.name.as_slice()) {
+                Option::Some(id) => id,
+                Option::None => return Value { id: invalid() },
+            };
+            let f = m.import_function(inout b, first);
+            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
+            through_address = true;
+            import_signature(inout b, in m, sig).id
         } else {
             let id = declare_function(inout m, in work.name.as_slice(), linkage_import(), sig);
             m.import_function(inout b, id).id
@@ -4320,7 +4319,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if indirect || shared || via_first {
+        if through_address {
             let _ = ins_call_indirect(
                 inout b,
                 SigRef { id: callee },

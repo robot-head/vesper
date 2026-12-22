@@ -394,7 +394,7 @@ single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/tempest` builds the Tempest coordinator and replica packages and runs the live swarm for
 3, 5 and 7 nodes with seeds 0 to 63 and `u64::MAX`; a row holds the report on standard output and
 the hash of the history file.
-`tests/cli/std-driver` is not a recording: it runs the sample I/O driver (`crates/vesper-std-driver/vesper`) over `@vesper-std/fs`, `process` and `env` on the sources under `data/tree`, with the test program itself as the compiler the driver spawns, and compares the report with `data/report.golden`. The Platforms macOS and Windows jobs run it too.
+`tests/cli/std-driver` is not a recording: it runs the sample I/O driver (`src/driver.ves`) over `@vesper-std/fs`, `process` and `env` on the sources under `data/tree`, with the test program itself as the compiler the driver spawns, and compares the report with `data/report.golden`. The Platforms macOS and Windows jobs run it too.
 
 `tests/cli/fuzz-serve` covers the compiler session of vesper-fuzz and vesper-refute (`vesper tool-facts fuzz-serve`): it feeds each `data/*.jsonl` campaign to `$VESPER` on standard input and compares the replies byte for byte with the `.golden` file of the same name. A change that moves a reply, such as a new coverage edge numbering, is re-recorded by running the same command with the changed compiler.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
@@ -589,8 +589,9 @@ The recorders are patches to the tag, not part of main:
   in `crates/vesper-cli-tests`.
 - `tools/goldens/rust-nexus-recorder.patch` applies on top of
   `rust-recorder.patch`, applied without `vesper-port-harness/src/lib.rs`,
-  to a checkout of main. It records `vesper-nexus`, whose calls take slices of
-  `repr::` mirrors and run on host and job handles.
+  to a checkout of commit `3065a801`, which holds the `vesper-nexus` crate. It
+  records that crate, whose calls take slices of `repr::` mirrors and run on
+  host and job handles.
 
 To record a library at the tag:
 

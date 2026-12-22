@@ -777,16 +777,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-nexus": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-json-doc:package",
-                "//packages/vesper-simpulse:package",
-            ],
-        ),
-    ],
     "crates/vesper-port-build": [
         struct(
             name = "app_package",
@@ -796,6 +786,16 @@ LOOM_CRATES = {
         struct(
             name = "math_package",
             directory = "vesper/math",
+        ),
+    ],
+    "crates/vesper-port-pilot": [
+        struct(
+            name = "fnptrs_package",
+            directory = "vesper/fnptrs",
+        ),
+        struct(
+            name = "kit_package",
+            directory = "vesper/kit",
         ),
     ],
     "crates/vesper-pulse-rt": [
@@ -865,18 +865,6 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-quarry-tree:package",
                 "//packages/vesper-std/hash:package",
-            ],
-        ),
-    ],
-    "crates/vesper-std-driver": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fmt:package",
-                "//packages/vesper-std/fs:package",
-                "//packages/vesper-std/process:package",
             ],
         ),
     ],
