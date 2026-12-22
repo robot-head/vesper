@@ -74,6 +74,8 @@ impl IsrCtx {
 // One interrupt a core has taken. Interrupts stay masked until `finish_irq`.
 pub struct Servicing {
     saved_psr: u64,
+    // The masking depth the core had when it took the interrupt.
+    depth: u64,
     cpu: u64,
     irq: u64,
 }
@@ -91,10 +93,12 @@ pub enum NextIrq {
 }
 
 // The result of returning from an interrupt. Only the core that took it can
-// finish it, so another core hands it back.
+// finish it, and not while a mask guard taken since is live: either refusal
+// hands the interrupt back.
 pub linear enum Finished {
     IrqFinished,
     IrqOtherCpu(Servicing),
+    IrqStillMasked(Servicing),
 }
 
 // The result of unmasking without delivering. `deliver` says that raised
@@ -185,7 +189,7 @@ impl Cpu {
 
     // Takes the oldest pending interrupt. Interrupts are masked until it is
     // finished, as hardware masks them for the duration of a handler.
-    pub fn next_irq(inout self.{arch, head, id, psr, queue}) -> NextIrq {
+    pub fn next_irq(inout self.{arch, depth, head, id, psr, queue}) -> NextIrq {
         let irq = match self.queue.try_get(self.head) {
             Option::Some(v) => v,
             Option::None => {
@@ -197,22 +201,28 @@ impl Cpu {
         self.head = self.head +% 1;
         let saved = self.psr;
         self.set_enabled(false);
-        NextIrq::NextService(Servicing { saved_psr: saved, cpu: self.id, irq })
+        NextIrq::NextService(Servicing { saved_psr: saved, depth: self.depth, cpu: self.id, irq })
     }
 
     // Returns from an interrupt: records it and restores the flags word.
-    pub fn finish_irq(inout self.{delivered, id, psr}, sink servicing: Servicing) -> Finished {
+    pub fn finish_irq(
+        inout self.{delivered, depth, id, psr},
+        sink servicing: Servicing,
+    ) -> Finished {
         if servicing.cpu != self.id {
             return Finished::IrqOtherCpu(servicing);
         }
-        let Servicing { saved_psr, cpu, irq } = servicing;
+        if self.depth > servicing.depth {
+            return Finished::IrqStillMasked(servicing);
+        }
+        let Servicing { saved_psr, depth, cpu, irq } = servicing;
         self.delivered.push(irq);
         self.psr = saved_psr;
         Finished::IrqFinished
     }
 
     fn deliver_pending[H: IsrHandlers](
-        inout self.{arch, delivered, head, id, psr, queue},
+        inout self.{arch, delivered, depth, head, id, psr, queue},
         inout handlers: H,
     ) {
         loop {
@@ -223,8 +233,10 @@ impl Cpu {
                     handlers.service(in ctx);
                     match self.finish_irq(sink servicing) {
                         Finished::IrqFinished => {},
-                        // `next_irq` of this core made it.
+                        // `next_irq` of this core made it, and a service
+                        // routine cannot mask.
                         Finished::IrqOtherCpu(_) => {},
+                        Finished::IrqStillMasked(_) => {},
                     }
                 },
             }
