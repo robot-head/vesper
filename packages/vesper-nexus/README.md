@@ -159,7 +159,7 @@ For typed storage, construct `resource_table[T]` with the same issuer, capacity 
 
 `begin_borrow` and `end_borrow` track outstanding lends. `transfer_own` advances the generation while the value stays in place. `drop_own` moves the value out. A failed drop preserves the value and returns its owner. `reclaim_tenant` moves out every value of the departing tenant in slot order. Call `forget` on each remaining stale obligation. The table releases its internal sequences and any remaining values when it goes out of scope.
 
-Use `lower` when handing ownership to a guest. The host must remove the guest's handle from its table when lifting it back. The `lift` check verifies the tenant and generation but cannot prevent a second lift of a copied integer. Run `vesper test crates/vesper-nexus/vesper` to run the ownership tests.
+Use `lower` when handing ownership to a guest. The host must remove the guest's handle from its table when lifting it back. The `lift` check verifies the tenant and generation but cannot prevent a second lift of a copied integer. Run `vesper test packages/vesper-nexus` to run the ownership tests.
 
 The replay in `tests/executable/nexus-kernels` checks 128,000 operations against an independent live-handle map. It also replays 4,850 table operations with recorded answers, under a small generation ceiling to exercise retirement, and `aspect ci check-nexus-lean-models` runs the same operations through the executable Lean model. The separate blob component allocator continues to support caller-provided slices.
 

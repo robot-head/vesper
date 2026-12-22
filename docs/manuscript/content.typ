@@ -5467,7 +5467,7 @@ end Vesper.VasmClobberSafety
 <ch-16>
 #chapter-deck[WebAssembly Continuations, Resource Lifecycles, and Host/Guest Views]
 
-*Vesper Nexus* (`@vesper-wasm/nexus`, in `crates/vesper-nexus/vesper`) handles the WebAssembly Component Model target (`wasm32-wasip2` and `wasip3`) and multi-tenant plugin execution. It extends the compile-time macro sandbox in #link(<ch-10-2>)[Section 11.2] to runtime plugins. Nexus calls Wasmtime's C API directly through `.vsys` and parses `.wit` interfaces with the Vesper WIT reader (`packages/vesper-wit-component`), with no Rust `wasmtime` or `wit-parser` wrapper crate. The design maps one-shot effects to WasmFX continuations (`cont.new`, `resume`, `suspend`), tracks WIT `resource` lifecycles with `Mode::Linear`, and uses Hardware Domain-1 shared rings for host/guest payloads. Each mechanism requires the isolation and lifetime checks described below.
+*Vesper Nexus* (`@vesper-wasm/nexus`, in `packages/vesper-nexus`) handles the WebAssembly Component Model target (`wasm32-wasip2` and `wasip3`) and multi-tenant plugin execution. It extends the compile-time macro sandbox in #link(<ch-10-2>)[Section 11.2] to runtime plugins. Nexus calls Wasmtime's C API directly through `.vsys` and parses `.wit` interfaces with the Vesper WIT reader (`packages/vesper-wit-component`), with no Rust `wasmtime` or `wit-parser` wrapper crate. The design maps one-shot effects to WasmFX continuations (`cont.new`, `resume`, `suspend`), tracks WIT `resource` lifecycles with `Mode::Linear`, and uses Hardware Domain-1 shared rings for host/guest payloads. Each mechanism requires the isolation and lifetime checks described below.
 
 === 17.1 WebAssembly Component, Continuation, and Resource Guarantees
 <ch-16-1>
@@ -5582,7 +5582,7 @@ theorem wit_drop_own_rejects_active_borrows {T : Table} {t : Nat} {h : Handle} {
 
 === 17.5 Self-Hosted WIT Resource Table and Wasmtime C-API Boundary (`@vesper/nexus`)
 <ch-16-5>
-In the self-hosted runtime, `@vesper/nexus` (`crates/vesper-nexus/vesper`) and `packages/vesper-wit-component` parse `.wit` component worlds and drive Wasmtime's C API directly through `.vsys` without Rust `wasmtime` or `wit-parser` wrappers. The generational `WitResourceTable` stores `(generation, owner_tenant, active_borrows, live)` metadata per slot, checking `owner_tenant` and generation equality on every guest handle lookup (`wit_handle_tenant_isolated`), rejecting `resource.drop` while `active_borrows > 0` (`wit_drop_own_rejects_active_borrows`), and sweeping all live slots belonging to `owner_tenant` when an instance traps on fuel exhaustion.
+In the self-hosted runtime, `@vesper/nexus` (`packages/vesper-nexus`) and `packages/vesper-wit-component` parse `.wit` component worlds and drive Wasmtime's C API directly through `.vsys` without Rust `wasmtime` or `wit-parser` wrappers. The generational `WitResourceTable` stores `(generation, owner_tenant, active_borrows, live)` metadata per slot, checking `owner_tenant` and generation equality on every guest handle lookup (`wit_handle_tenant_isolated`), rejecting `resource.drop` while `active_borrows > 0` (`wit_drop_own_rejects_active_borrows`), and sweeping all live slots belonging to `owner_tenant` when an instance traps on fuel exhaustion.
 
 = Part IV. Developer Tooling, Diagnostics, Verification Testing, and Presentation
 <part-4>
