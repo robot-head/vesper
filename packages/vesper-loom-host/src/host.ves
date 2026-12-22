@@ -40,6 +40,9 @@ use @vesper/wasmtime::{
     ValueKind,
     call,
     compile_component,
+    load_component,
+    save_component,
+    new_engine,
     delete_memory_budget,
     delete_values,
     error_message,
@@ -123,6 +126,11 @@ struct Session {
     budget: u64,
     engine: u64,
     component: u64,
+    // An engine whose memories are mapped from the module's image, and the
+    // component in it, which measure what the guest's start code costs.
+    probe_engine: u64,
+    probe_component: u64,
+    start_fuel: u64,
     wasi: u64,
     store: u64,
     linker: u64,
@@ -140,6 +148,12 @@ fn close_session(sink session: Session) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory],
     }
     if session.engine != 0 {
         Wasmtime::wasm_engine_delete(session.engine);
+    }
+    if session.probe_component != 0 {
+        Wasmtime::wasmtime_component_delete(session.probe_component);
+    }
+    if session.probe_engine != 0 {
+        Wasmtime::wasm_engine_delete(session.probe_engine);
     }
     if session.budget != 0 {
         delete_memory_budget(session.budget);
@@ -168,25 +182,47 @@ fn not_a_component(code: u8) -> SandboxError {
 }
 
 // The engine and the compiled component.
+// Compiles the component once, for the engine that runs it and the one that
+// measures its start.
 fn load(
     engine: u64,
+    probe_engine: u64,
     inout component: u64,
+    inout probe_component: u64,
     in bytes: Slice[u8],
 ) -> Option[SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let detected = artifact_classify(in bytes);
     if detected != ARTIFACT_COMPONENT {
         return Option::Some(not_a_component(detected));
     }
-    if engine == 0 {
+    if engine == 0 || probe_engine == 0 {
         return Option::Some(host_failure("cannot make an engine"));
     }
-    match compile_component(engine, in bytes) {
+    match compile_component(probe_engine, in bytes) {
         Result::Ok(compiled) => {
-            component = compiled;
+            probe_component = compiled;
+        },
+        Result::Err(message) => {
+            return Option::Some(message_error(
+                SandboxCode::ScCompile,
+                "Compile",
+                in message.as_slice()
+            ));
+        },
+    }
+    let saved = match save_component(probe_component) {
+        Result::Ok(saved) => saved,
+        Result::Err(message) => {
+            return Option::Some(message_error(SandboxCode::ScHost, "Host", in message.as_slice()));
+        },
+    };
+    match load_component(engine, in saved.as_slice()) {
+        Result::Ok(loaded) => {
+            component = loaded;
             Option::None
         },
         Result::Err(message) =>
-            Option::Some(message_error(SandboxCode::ScCompile, "Compile", in message.as_slice())),
+            Option::Some(message_error(SandboxCode::ScHost, "Host", in message.as_slice())),
     }
 }
 
@@ -202,7 +238,17 @@ fn open_session(limits: ResourceLimits) -> Session eff [Ffi[Wasmtime], Ffi[Wasmt
     } else {
         new_budgeted_engine(in settings, budget)
     };
-    Session { budget, engine, component: 0, wasi: 0, store: 0, linker: 0 }
+    Session {
+        budget,
+        engine,
+        component: 0,
+        probe_engine: new_engine(in settings),
+        probe_component: 0,
+        start_fuel: 0,
+        wasi: 0,
+        store: 0,
+        linker: 0,
+    }
 }
 
 // `value` as a store limit.
@@ -232,10 +278,79 @@ fn share(total: u64, parts: u64) -> u64 {
     quotient
 }
 
+fn store_limits_of(in limits: ResourceLimits, memory_bytes: i64) -> StoreLimits {
+    StoreLimits {
+        memory_bytes,
+        table_elements: limit_of(share(limits.max_table_elements, limits.max_tables)),
+        instances: limit_of(limits.max_instances),
+        tables: limit_of(limits.max_tables),
+        memories: limit_of(limits.max_memories),
+    }
+}
+
+// `a + b`, or the largest number when that does not fit.
+fn capped_sum(a: u64, b: u64) -> u64 {
+    if a > LARGEST_WORD -% b {
+        LARGEST_WORD
+    } else {
+        a +% b
+    }
+}
+
+// What instantiating the component costs where its initial memory is mapped
+// rather than copied, which is what the guest's own start code uses.
+struct Start {
+    // Whether that code alone uses all the fuel.
+    exhausted: bool,
+    // 0 when it cannot be instantiated, which the run then reports.
+    fuel: u64,
+}
+
+fn measure_start(
+    engine: u64,
+    component: u64,
+    in settings: WasiConfig,
+    in limits: ResourceLimits,
+) -> Start eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let mut start = Start { exhausted: false, fuel: 0 };
+    let wasi = new_wasi(in settings);
+    let memory_bytes = limit_of(limits.max_memory_bytes);
+    let store_limits = store_limits_of(in limits, memory_bytes);
+    let store = new_store(engine, in store_limits);
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    if wasi != 0 && store != 0 && define_wasi(linker, component, wasi) {
+        let context = Wasmtime::wasmtime_store_context(store);
+        let error = set_fuel(context, limits.fuel);
+        if error != 0 {
+            Wasmtime::wasmtime_error_delete(error);
+        } else {
+            match instantiate(linker, context, component) {
+                Result::Ok(instance) => {
+                    start.fuel = limits.fuel -% fuel_left(context);
+                },
+                Result::Err(message) => {
+                    start.exhausted = mentions(in message.as_slice(), OUT_OF_FUEL);
+                },
+            }
+        }
+    }
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    if store != 0 {
+        Wasmtime::wasmtime_store_delete(store);
+    }
+    if wasi != 0 {
+        delete_wasi(wasi);
+    }
+    start
+}
+
 // The WASI state with its directories, and a store under the limits.
 fn prepare(
     engine: u64,
     component: u64,
+    probe_engine: u64,
+    probe_component: u64,
+    inout start_fuel: u64,
     inout wasi: u64,
     inout store: u64,
     inout linker: u64,
@@ -277,19 +392,21 @@ fn prepare(
     ) {
         return Option::Some(host_failure("cannot open the output directory"));
     }
-    let store_limits = StoreLimits {
-        memory_bytes: UNLIMITED,
-        table_elements: limit_of(share(limits.max_table_elements, limits.max_tables)),
-        instances: limit_of(limits.max_instances),
-        tables: limit_of(limits.max_tables),
-        memories: limit_of(limits.max_memories),
-    };
+    let start = measure_start(probe_engine, probe_component, in settings, in limits);
+    if start.exhausted {
+        return Option::Some(limit_error(SandboxCode::ScFuel, "FuelExhausted", limits.fuel));
+    }
+    start_fuel = start.fuel;
+    let store_limits = store_limits_of(in limits, UNLIMITED);
     store = new_store(engine, in store_limits);
     if store == 0 {
         return Option::Some(host_failure("cannot make a store"));
     }
+    // This engine's instantiation also pays for copying the initial memory,
+    // which is no larger than all the memory a run may have. `enter` sets the
+    // fuel the guest has left once it is instantiated.
     let context = Wasmtime::wasmtime_store_context(store);
-    let error = set_fuel(context, limits.fuel);
+    let error = set_fuel(context, capped_sum(limits.fuel, limits.max_memory_bytes));
     if error != 0 {
         let message = error_message(error);
         return Option::Some(message_error(SandboxCode::ScHost, "Host", in message.as_slice()));
@@ -316,6 +433,8 @@ fn mentions(in text: Slice[u8], part: Str) -> bool {
     false
 }
 
+const OUT_OF_FUEL: Str = "wasm trap: all fuel consumed by WebAssembly";
+const LARGEST_WORD: u64 = 18446744073709551615;
 // What Wasmtime says of a table larger than a store allows, after its size.
 const TABLE_REFUSAL: Str = " elements exceeds table limits";
 const DIGIT_ZERO: u8 = 48;
@@ -352,7 +471,7 @@ fn limit_hit(
     if overslept(session.wasi) {
         return Option::Some(timeout_error(limits.wall_clock_ns));
     }
-    if mentions(in message, "wasm trap: all fuel consumed by WebAssembly") {
+    if mentions(in message, OUT_OF_FUEL) {
         return Option::Some(limit_error(SandboxCode::ScFuel, "FuelExhausted", limits.fuel));
     }
     match memory_refused(session.budget) {
@@ -434,6 +553,11 @@ fn enter(
             };
         },
     };
+    let refuelled = set_fuel(context, limits.fuel -% session.start_fuel);
+    if refuelled != 0 {
+        let message = error_message(refuelled);
+        return Result::Err(message_error(SandboxCode::ScHost, "Host", in message.as_slice()));
+    }
     let probe = match exported_function(context, in instance, interface, "protocol-version") {
         Option::Some(function) => function,
         Option::None => {
@@ -531,6 +655,9 @@ fn step_with(
     match prepare(
         session.engine,
         session.component,
+        session.probe_engine,
+        session.probe_component,
+        inout session.start_fuel,
         inout session.wasi,
         inout session.store,
         inout session.linker,
@@ -580,7 +707,13 @@ pub fn run_step(
     Ffi[StdFs]
 ] {
     let mut session = open_session(config.limits);
-    let failed = load(session.engine, inout session.component, in component);
+    let failed = load(
+        session.engine,
+        session.probe_engine,
+        inout session.component,
+        inout session.probe_component,
+        in component,
+    );
     if let Option::Some(failure) = failed {
         close_session(sink session);
         return Result::Err(failure);
@@ -626,6 +759,9 @@ fn quotation_with(
     match prepare(
         session.engine,
         session.component,
+        session.probe_engine,
+        session.probe_component,
+        inout session.start_fuel,
         inout session.wasi,
         inout session.store,
         inout session.linker,
@@ -676,7 +812,13 @@ pub fn run_quotation(
     Ffi[StdFs]
 ] {
     let mut session = open_session(config.limits);
-    let failed = load(session.engine, inout session.component, in component);
+    let failed = load(
+        session.engine,
+        session.probe_engine,
+        inout session.component,
+        inout session.probe_component,
+        in component,
+    );
     if let Option::Some(failure) = failed {
         close_session(sink session);
         return Result::Err(QuotationFailure::FailSandbox(failure));
