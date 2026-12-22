@@ -53,7 +53,8 @@ and 128-bit vectors.
 
 - Half the seeds leave out every type that owns a `Box`, because `vesper run`
   declines a program that declares one.
-- Closure bodies call no generic function
-  ([#9465](https://github.com/robot-head/vesper/issues/9465)).
+- Closure bodies call no generic function. The native build refuses a closure
+  bound to a local ([#9365](https://github.com/robot-head/vesper/issues/9365)),
+  and reports a generic one with a message that does not read as a decline.
 - The program size is set by the constants at the top of `src/gen.ves`. Larger
   programs are declined more often.
