@@ -8,8 +8,8 @@ target host with `vesper build packages/vesper-chrono-write-watch -o target/writ
 and run `target/write-watch` directly. The same collector uses the runtime
 page size on both targets.
 
-The executable uses [the same library](../watch/src/lib.ves) as
-`TrackedArena::new_vesper_async_wp` in the Chrono crate.
+The executable uses [the same library](../vesper-chrono-watch/src/lib.ves) as
+[`@vesper/chrono-tracked-async`](../vesper-chrono-tracked-async).
 It registers four of its own private pages with userfaultfd
 in user-mode-only mode. It arms asynchronous write protection, verifies
 a clean scan, writes two disjoint pages and restores the original byte

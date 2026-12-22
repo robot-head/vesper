@@ -1346,6 +1346,26 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/shadow-live, the hardware-isolated halves of the differential shadow harness (`run_isolated` and `run_live` over @vesper/isolation) in Vesper, replayed by the native executable tests/executable/shadow-live (no Stage 2 object: nothing links it yet)",
     ),
     (
+        "vesper-chrono",
+        "@vesper/chrono, replayed by tests/goldens/chrono and the tests/executable/chrono-* replays",
+    ),
+    (
+        "vesper-chrono-arena",
+        "@vesper/chrono-arena, replayed through @vesper/chrono by tests/goldens/chrono",
+    ),
+    (
+        "vesper-chrono-bundle",
+        "@vesper/chrono-bundle, replayed through @vesper/chrono by tests/goldens/chrono",
+    ),
+    (
+        "vesper-chrono-watch",
+        "@vesper/chrono-watch, run by the write-watch and tracked arena host checks in .aspect/host-packages.axl",
+    ),
+    (
+        "vesper-chrono-write-watch",
+        "the write-watch host check in .aspect/host-packages.axl",
+    ),
+    (
         "vesper-chrono-capture",
         "@vesper/chrono-capture, the hardware branch trace of one child process (PMU discovery, child launch and the capture session), replayed by the native executable tests/executable/chrono-capture (no Stage 2 object: nothing links it yet)",
     ),
