@@ -1,0 +1,362 @@
+// Runs the Wasmtime plugin host beside the interpreted one over the same
+// guests and calls, and compares every answer: statuses, values, fuel, table
+// counts and rejections. The exit status is 0, or the number of the first
+// scenario group that differed.
+use @vesper/nexus::{
+    PluginHost,
+    PluginRejection,
+    PluginState,
+    WasmRun,
+    wasm_call,
+    wasm_destroy,
+    wasm_host,
+    wasm_instantiate,
+    wasm_register_component,
+    wasm_instantiate_component,
+    wasm_state,
+    wasm_take_rejections,
+};
+use @vesper/nexus-wasmtime::{
+    NexusHost,
+    close_nexus_host,
+    nexus_call,
+    nexus_destroy,
+    nexus_host,
+    nexus_instantiate,
+    nexus_register,
+    nexus_state,
+    nexus_take_rejections,
+};
+
+// The scenarios of the guest's `run` export.
+const HAPPY: u32 = 0;
+const DROP_WHILE_LENT: u32 = 1;
+const LEND_UNLEND_DROP: u32 = 2;
+const DOUBLE_DROP: u32 = 3;
+const LEAK_RAW: u32 = 4;
+const PEEK_RAW: u32 = 5;
+const USE_AFTER_MOVE: u32 = 6;
+const LEAK_LEND: u32 = 7;
+const UNLEND: u32 = 8;
+const SPIN: u32 = 9;
+const FOREVER: u32 = 10;
+const BORROW_AFTER_DROP: u32 = 11;
+const UNKNOWN_SCENARIO: u32 = 12;
+
+const FUEL: u64 = 100000;
+// Past the fuel the guest's longest finite scenario needs.
+const BUDGETS: u64 = 400;
+const SWEEP_SPINS: u64 = 4;
+const CAPACITY: u64 = 4;
+const TENANT_A: u64 = 1;
+const TENANT_B: u64 = 2;
+const TENANT_C: u64 = 3;
+const SPINS: u64 = 128;
+const EVENTS: u64 = 8;
+
+struct Twins {
+    port: PluginHost,
+    host: NexusHost,
+    differences: u64,
+}
+
+fn note(inout differences: u64, agreed: bool) {
+    if !agreed {
+        differences = differences +% 1;
+    }
+}
+
+fn same_state(in a: PluginState, in b: PluginState) -> bool {
+    a.id == b.id
+        && a.tenant == b.tenant
+        && a.consumed == b.consumed
+        && a.remaining == b.remaining
+        && a.poisoned == b.poisoned
+        && a.resources == b.resources
+        && a.lends == b.lends
+}
+
+fn no_rejection() -> PluginRejection {
+    PluginRejection { tenant: 0, operation: 0, r#handle: 0, status: 0, active_borrows: 0 }
+}
+
+fn same_rejection(in a: PluginRejection, in b: PluginRejection) -> bool {
+    a.tenant == b.tenant
+        && a.operation == b.operation
+        && a.r#handle == b.r#handle
+        && a.status == b.status
+        && a.active_borrows == b.active_borrows
+}
+
+fn compare_rejections(inout t: Twins) eff [Ffi[WasmtimeMemory]] {
+    let mut a: [PluginRejection; 8] = [no_rejection(); 8];
+    let mut b: [PluginRejection; 8] = [no_rejection(); 8];
+    let seen = wasm_take_rejections(inout t.port, inout a[0..a.len()]);
+    let found = nexus_take_rejections(inout t.host, inout b[0..b.len()]);
+    note(inout t.differences, seen == found);
+    for i in 0..EVENTS {
+        note(inout t.differences, same_rejection(in a[i], in b[i]));
+    }
+}
+
+fn port_instantiate(inout h: PluginHost, component: u64, tenant: u64, budget: u64)
+    -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_instantiate_component(inout h, component, tenant, budget))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_instantiate(inout h: NexusHost, component: u64, tenant: u64, budget: u64)
+    -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_instantiate(inout h, component, tenant, budget))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn status_of_state(in found: Result[PluginState, u64]) -> u64 {
+    match found {
+        Result::Ok(_) => 0,
+        Result::Err(status) => status,
+    }
+}
+
+fn port_state(in h: PluginHost, id: u64) -> Result[PluginState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](wasm_state(in h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn host_state(in h: NexusHost, id: u64) -> Result[PluginState, u64] eff [Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](nexus_state(in h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn port_destroy(inout h: PluginHost, id: u64) -> Result[PluginState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](wasm_destroy(inout h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn host_destroy(inout h: NexusHost, id: u64) -> Result[PluginState, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](nexus_destroy(inout h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn compare_states(inout differences: u64, a: Result[PluginState, u64], b: Result[PluginState, u64]) {
+    match a {
+        Result::Ok(x) => match b {
+            Result::Ok(y) => note(inout differences, same_state(in x, in y)),
+            Result::Err(_) => note(inout differences, false),
+        },
+        Result::Err(status) => note(inout differences, status_of_state(in b) == status),
+    }
+}
+
+fn check(inout t: Twins, id: u64) eff [Ffi[WasmtimeMemory]] {
+    let a = port_state(in t.port, id);
+    let b = host_state(in t.host, id);
+    compare_states(inout t.differences, a, b);
+    compare_rejections(inout t);
+}
+
+// Instantiates on both hosts and answers the id, or 0 when both refused.
+fn start(inout t: Twins, component: u64, tenant: u64, budget: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_instantiate(inout t.port, component, tenant, budget);
+    let b = host_instantiate(inout t.host, component, tenant, budget);
+    match a {
+        Result::Ok(id) => match b {
+            Result::Ok(other) => {
+                note(inout t.differences, id == other);
+                check(inout t, id);
+                return id;
+            },
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+    compare_rejections(inout t);
+    0
+}
+
+// Calls both and answers the interpreted value.
+fn run(inout t: Twins, id: u64, scenario: u32, arg: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a: WasmRun = wasm_call(inout t.port, id, scenario, arg);
+    let b: WasmRun = nexus_call(inout t.host, id, scenario, arg);
+    note(inout t.differences, a.status == b.status);
+    note(inout t.differences, a.consumed == b.consumed);
+    if a.status == 0 {
+        note(inout t.differences, a.value == b.value);
+    }
+    check(inout t, id);
+    a.value
+}
+
+fn finish(inout t: Twins, id: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_destroy(inout t.port, id);
+    let b = host_destroy(inout t.host, id);
+    compare_states(inout t.differences, a, b);
+    check(inout t, id);
+}
+
+fn twins(in guest: Slice[u8], capacity: u64) -> Result[Twins, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let port = wasm_host(in guest, capacity);
+        let mut host = nexus_host(capacity);
+        let _ = nexus_register(inout host, in guest);
+        Result::Ok[Twins, u64](Twins { port, host, differences: 0 })
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Twins, u64](e),
+    }
+}
+
+fn register_both(inout t: Twins, in guest: Slice[u8]) -> Result[u64, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let a = wasm_register_component(inout t.port, in guest);
+        let b = nexus_register(inout t.host, in guest);
+        note(inout t.differences, a == b);
+        Result::Ok[u64, u64](a)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn close(inout t: Twins) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    close_nexus_host(inout t.host);
+    t.differences
+}
+
+// Every scenario over two tenants that share the tables, each call after a
+// trap included.
+fn scenarios(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    let b = start(inout t, 0, TENANT_B, FUEL);
+    let _ = start(inout t, 0, TENANT_A, FUEL);
+    let _ = run(inout t, a, HAPPY, 0);
+    let _ = run(inout t, a, LEND_UNLEND_DROP, 0);
+    let raw = run(inout t, a, LEAK_RAW, 45);
+    let _ = run(inout t, b, PEEK_RAW, raw);
+    let _ = run(inout t, a, PEEK_RAW, raw);
+    let ticket = run(inout t, a, LEAK_LEND, 0);
+    let _ = run(inout t, b, UNLEND, ticket);
+    let _ = run(inout t, a, UNLEND, ticket);
+    let _ = run(inout t, a, UNLEND, ticket);
+    let _ = run(inout t, a, SPIN, SPINS);
+    let _ = run(inout t, a, UNKNOWN_SCENARIO, 0);
+    let _ = run(inout t, b, LEAK_LEND, 0);
+    finish(inout t, a);
+    let traps = [DROP_WHILE_LENT, DOUBLE_DROP, USE_AFTER_MOVE, BORROW_AFTER_DROP, FOREVER];
+    for i in 0..traps.len() {
+        let guest = start(inout t, 0, TENANT_C, FUEL);
+        let _ = run(inout t, guest, traps[i], 0);
+        let _ = run(inout t, guest, HAPPY, 0);
+        finish(inout t, guest);
+    }
+    let _ = run(inout t, a, HAPPY, 0);
+    finish(inout t, a);
+    finish(inout t, b);
+}
+
+// Tables with `CAPACITY` slots, filled until the constructor is refused.
+fn exhaustion(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    for i in 0..(CAPACITY +% 1) {
+        let _ = run(inout t, a, LEAK_RAW, i);
+    }
+    finish(inout t, a);
+    let b = start(inout t, 0, TENANT_B, FUEL);
+    for _ in 0..(CAPACITY +% 1) {
+        let _ = run(inout t, b, LEAK_LEND, 0);
+    }
+    finish(inout t, b);
+}
+
+// Every budget up to more than the guest needs.
+fn budgets(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    for budget in 0..BUDGETS {
+        let id = start(inout t, 0, TENANT_A, budget);
+        if id != 0 {
+            let _ = run(inout t, id, SPIN, SWEEP_SPINS);
+            let _ = run(inout t, id, HAPPY, 0);
+            finish(inout t, id);
+        }
+    }
+}
+
+fn refused_startup(inout t: Twins, in guest: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match register_both(inout t, in guest) {
+        Result::Ok(component) => {
+            let _ = start(inout t, component, TENANT_A, FUEL);
+            // The tenant is free again and holds nothing.
+            let id = start(inout t, 0, TENANT_A, FUEL);
+            let _ = run(inout t, id, HAPPY, 0);
+            finish(inout t, id);
+        },
+        Result::Err(_) => note(inout t.differences, false),
+    }
+}
+
+// A start function that traps and a guest without `run` roll back what they
+// made.
+fn startups(inout t: Twins, in trapping: Slice[u8], in silent: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    refused_startup(inout t, in trapping);
+    refused_startup(inout t, in silent);
+}
+
+pub fn main() -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let guest = include_str("data/blob_plugin.wat");
+    let trapping = include_str("data/ctor_then_trap.wat");
+    let silent = include_str("data/ctor_no_run.wat");
+    let mut t = match twins(in guest.as_bytes(), CAPACITY) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    scenarios(inout t);
+    if t.differences != 0 {
+        return 2;
+    }
+    exhaustion(inout t);
+    if t.differences != 0 {
+        return 3;
+    }
+    budgets(inout t);
+    if t.differences != 0 {
+        return 4;
+    }
+    startups(inout t, in trapping.as_bytes(), in silent.as_bytes());
+    if close(inout t) != 0 {
+        return 5;
+    }
+    0
+}
