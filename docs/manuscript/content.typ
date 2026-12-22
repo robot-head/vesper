@@ -288,7 +288,7 @@ These six invariants govern the deterministic two-token lookahead of #link(<ch-2
 
 + Type parameters and type arguments use `[...]` in place of `<...>`, and lexical rules partition `UpperIdent` (nominal types, traits, effects, enum variants, named models) from `LowerIdent` (values, functions, fields, lexical capability labels, effect-row variables, clock binders). Case alone does not separate lower-case effect-row or clock arguments from index expressions, so explicit markers handle that boundary.
 + Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @len, @cap]`), separating refinement index expressions from `UpperIdent` type arguments and explicit `eff` row arguments in *LL(1)*.
-+ Subset refinement types open with `'{' LowerIdent ':'` in type position (`{ v: u64 | v != 0 }`), avoiding collisions with nominal, tuple, or function types. Range and pattern refinements use `'is'` (`u64 is 1..=4096`).
++ Subset refinement types open with `'{' LowerIdent ':'` in type position (`{ v: u64 | v != 0 }`), avoiding collisions with nominal, tuple, or function types. Range and pattern refinements use `'is'` (`u64 is 1..=4096`); as in patterns, `lo..=hi` includes `hi` and `lo..hi` excludes it.
 + Parameter projections specify `in` (default), `inout`, `out`, or `sink` over nested field trees (`inout broker.{index, metrics}`) or slice intervals (`out pkt[0..mid]`). Strong postcondition type transitions use `'~>'` (`inout v: Vec[T, @n] ~> Vec[T, @(n + 1)]`), distinct from function return `'->'`.
 + Effect declarations state whether handlers may abort (`effect Fail[E]`, binding `affine` continuations) or must resume (`linear effect Storage`, binding `linear` continuations). Clauses written `eff [...]` attach optional lexical labels and `@` pomonoid resource grades (`eff [scratch: Region @ <= 64 * count, Stack @ <= 512 | r]`).
 + User-defined syntactic sugar (`sugar`, #link(<ch-6-sugar>)[Section 7.5]) extends surface notation without changing parser tables on `import`. Stage 1 parses three *Phrase Skeleton* slots whose two-token lookahead sets (`FIRST_2`) stay disjoint from core expressions: clause, block-tail, and item forms (`LowerIdent` followed by `let`, a pass-mode keyword, a literal, another identifier, or a spaced `'{'`, avoiding `PostfixOp`'s `'(' | '[' | '.' | '?'`); lexically tiered operators (`'|>' | '|?>'` at pipeline precedence, and `.`-prefixed symbolic operators such as `.+`, `.*`, and `.==` whose precedence comes from the glyph after `.`); and tagged delimited literals (`TagIdent`, a `LowerIdent` touching `'"'` or `'{'` with no space, distinct from `UpperIdent '{'` struct literals). The disambiguation rules for these slots follow the grammar.
@@ -4834,7 +4834,7 @@ In the self-hosted runtime, `@vesper/nexus` (`crates/vesper-nexus/vesper`) and `
     [#link(<ch-20>)[Chapter 21]], [Vesper Chroma (Semantic Highlighting)], [`vesper highlight` / `shot` (`@vesper/highlight`, `@vesper/shot-core`): WCAG-AAA OKLCH Dusk/Dawn palettes, Retina cards],
     [#link(<ch-21>)[Chapter 22]], [Vesper Crucible (Concolic Fuzzing)], [`vesper fuzz` / `migrate` (`@vesper/crucible`, `@vesper/migrate`): concolic exploration, split `ChoiceTape`, syntactic C/Rust lifter],
     [#link(<ch-22>)[Chapter 23]], [Vesper Chrono (Time-Travel Debugger)], [`vesper replay` (`@vesper/chrono`, Linux `.vsys` `perf`/`ptrace`): effect-boundary flight logs, reverse watchpoints],
-    [#link(<ch-23>)[Chapter 24]], [Vesper Metronome (PMU Benchmarking)], [`vesper bench` (`@vesper/bench`, `@vesper/layout-runner`, `vesper-bench-pmu` `.vsys`): `rdpmc`, paired A/B gates, CLIF inspection],
+    [#link(<ch-23>)[Chapter 24]], [Vesper Metronome (PMU Benchmarking)], [`vesper bench` (`@vesper/bench`, `@vesper/layout-runner`, `@vesper/bench-pmu` `.vsys`): `rdpmc`, paired A/B gates, CLIF inspection],
     [#link(<ch-tempest>)[Chapter 25]], [Vesper Tempest (Distributed Verification)], [`@vesper/tempest`: bounded model exploration, Nightmare fault plans, and linearizability/SI checks],
     [#link(<ch-anvil>)[Chapter 26]], [Vesper Anvil (Integration Testing)], [`@vesper-test/anvil`, `@vesper/test-runner`, `@vesper-test/blackbox`: hermetic subprocess and OCI pod harnesses],
   ),
@@ -5823,7 +5823,7 @@ theorem chroma_wcag_aaa_gate_sound
 
 === 21.5 Self-Hosted Semantic Highlighter, OKLCH Contrast Auditor, and Code-Card Engine (`@vesper/highlight`, `@vesper/shot-core`)
 <ch-20-5>
-Chroma is self-hosted across `crates/vesper-highlight/vesper`, `packages/vesper-tool-facts`, and `packages/vesper-shot-core`. Tier 0 classifies lossless CST tokens into `VesperTokenClass` spans covering every byte of the input (`chroma_contiguous_spans_lossless`), while Tier 1 enriches identifiers from checked HIR/PCG tables (distinguishing `Mode::Linear` bindings, mutated `FieldTree` leaves, and nominal linear vs. abortable effects). The palette auditor checks `(max + 50) >= 7 * (min + 50)` over integer luminance thousandths (`rel_lum_x1000`) for all six primary foreground swatches in both Dusk and Dawn (`chroma_wcag_aaa_gate_sound`) and verifies OKLCH-to-sRGB fallback accuracy within one 8-bit channel step (`website/brand/BRAND.md`).
+Chroma is self-hosted across `packages/vesper-highlight`, `packages/vesper-tool-facts`, and `packages/vesper-shot-core`. Tier 0 classifies lossless CST tokens into `VesperTokenClass` spans covering every byte of the input (`chroma_contiguous_spans_lossless`), while Tier 1 enriches identifiers from checked HIR/PCG tables (distinguishing `Mode::Linear` bindings, mutated `FieldTree` leaves, and nominal linear vs. abortable effects). The palette auditor checks `(max + 50) >= 7 * (min + 50)` over integer luminance thousandths (`rel_lum_x1000`) for all six primary foreground swatches in both Dusk and Dawn (`chroma_wcag_aaa_gate_sound`) and verifies OKLCH-to-sRGB fallback accuracy within one 8-bit channel step (`website/brand/BRAND.md`).
 
 
 == 22. Vesper Crucible: Concolic Fuzzing, Shrinking, and C/Rust Lifting
@@ -6110,7 +6110,7 @@ theorem reverse_watch_finds_latest_mutation (xs : List Nat) (t h : Nat)
 <ch-23>
 #chapter-deck[Hardware Counters, Paired Comparisons, Layout Randomization, and Benchmark Contracts]
 
-*Vesper Metronome* (`@vesper-bench/metronome`, `vesper-bench`, and `vesper-bench-pmu`) handles microbenchmarking through `vesper bench` and *Lens* CodeLenses (#link(<ch-17>)[Chapter 18]). Its statistical engine runs in Vesper, and `vesper-bench-pmu` calls `perf_event_open` directly through `.vsys` without a Rust wrapper. Metronome combines hardware performance monitoring unit (PMU) counters, SSA and assembly inspection, paired A/B execution, layout randomization, and static `@bench` contracts, with CAS-backed baselines across Loom revisions. Counter-read costs and regression sensitivity depend on the hardware and experiment.
+*Vesper Metronome* (`@vesper-bench/metronome`, `vesper-bench`, and `@vesper/bench-pmu`) handles microbenchmarking through `vesper bench` and *Lens* CodeLenses (#link(<ch-17>)[Chapter 18]). Its statistical engine runs in Vesper, and `@vesper/bench-pmu` calls `perf_event_open` directly through `.vsys`. Metronome combines hardware performance monitoring unit (PMU) counters, SSA and assembly inspection, paired A/B execution, layout randomization, and static `@bench` contracts, with CAS-backed baselines across Loom revisions. Counter-read costs and regression sensitivity depend on the hardware and experiment.
 
 === 24.1 Deterministic Hardware Microbenchmarking and Regression Guarantees
 <ch-23-1>
@@ -6216,7 +6216,7 @@ theorem paired_additive_drift_difference (a b commonDrift : Int) :
 
 === 24.5 Self-Hosted Paired A/B Statistical Engine, Layout Runner, and Gate Auditor (`@vesper/bench`)
 <ch-23-5>
-`@vesper/bench` (`crates/vesper-bench/vesper` and `packages/vesper-layout-runner`) implements 48-bit wrap-safe PMU counter deltas (`width48_modular_delta_exact`), SplitMix64 64-byte-aligned entry-offset schedules, Hodges-Lehmann paired median-shift estimation (`paired_additive_drift_difference`), and `@bench` contract gates (`zero_alloc`, `expect_vectorized`, `max_cycles`) in Vesper, reading hardware counters via `@vesper-std/cpu` (`rdpmc` / `pmccntr_el0`) and `vesper-bench-pmu` `.vsys` bindings.
+`@vesper/bench` (`crates/vesper-bench/vesper` and `packages/vesper-layout-runner`) implements 48-bit wrap-safe PMU counter deltas (`width48_modular_delta_exact`), SplitMix64 64-byte-aligned entry-offset schedules, Hodges-Lehmann paired median-shift estimation (`paired_additive_drift_difference`), and `@bench` contract gates (`zero_alloc`, `expect_vectorized`, `max_cycles`) in Vesper, reading hardware counters via `@vesper-std/cpu` (`rdpmc` / `pmccntr_el0`) and `@vesper/bench-pmu` `.vsys` bindings.
 
 
 == 25. Vesper Tempest: Model Checking, Nemesis Chaos, and Consistency Oracles
