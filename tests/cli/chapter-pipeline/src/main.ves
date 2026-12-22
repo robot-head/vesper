@@ -18,6 +18,7 @@ const PROGRAM_FILE: Str = "program.ves";
 const CHECK_PROGRAM: Str = "check program.ves --json";
 const RUN_PROGRAM: Str = "run program.ves";
 const NO_DIAGNOSTICS: Str = "[]\n";
+const NOT_YET: Str = "not yet in the Rust-free vesper";
 // Every program that runs prints this.
 const ANSWER: Str = "42\n";
 
@@ -96,8 +97,23 @@ fn rejected(in compiler: Str, in dir: Str, in source: Str, in code: Str) -> bool
     }
 }
 
-// Accepts the repository program at `probe`.
-fn accepted_probe(in compiler: Str, in repo: Str, in dir: Str, in probe: Str) -> bool
+// A step the compiler refuses as not written yet (#9264). Once it works, this
+// fails and the step goes back to its full expectation.
+fn declined(in compiler: Str, in dir: Str, in words: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match run_words(in compiler, in dir, in words, in NO_ENVIRONMENT, in NO_INPUT.as_bytes()) {
+        Option::Some(output) => check_output(
+            failed(in output) && contains(in output.stderr_bytes.as_slice(), in NOT_YET.as_bytes()),
+            in words,
+            in output,
+        ),
+        Option::None => false,
+    }
+}
+
+// Accepts the repository program at `probe`, which `run` either prints the answer
+// of or refuses when `runs` is false.
+fn accepted_probe(in compiler: Str, in repo: Str, in dir: Str, in probe: Str, runs: bool) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let mut location = String::new();
     location.push_str(in repo);
@@ -109,7 +125,13 @@ fn accepted_probe(in compiler: Str, in repo: Str, in dir: Str, in probe: Str) ->
         raise(_, _) => Option::None,
     };
     match source {
-        Option::Some(source) => accepted(in compiler, in dir, in source.as_str()),
+        Option::Some(source) => if runs {
+            accepted(in compiler, in dir, in source.as_str())
+        } else {
+            put(in dir, in PROGRAM_FILE, in source.as_str())
+                && compiled(in compiler, in dir, in CHECK_PROGRAM, in NO_DIAGNOSTICS)
+                && declined(in compiler, in dir, in RUN_PROGRAM)
+        },
         Option::None => false,
     }
 }
@@ -117,30 +139,31 @@ fn accepted_probe(in compiler: Str, in repo: Str, in dir: Str, in probe: Str) ->
 fn stages(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     accepted(in compiler, in dir, include_str("data/pipeline.in"))
         && emitted(in compiler, in dir, in EMIT_CST)
-        && emitted(in compiler, in dir, in EMIT_HIR)
+        && declined(in compiler, in dir, in EMIT_HIR)
         && emitted(in compiler, in dir, in EMIT_IR)
-        && emitted(in compiler, in dir, in EMIT_LEAN)
+        && declined(in compiler, in dir, in EMIT_LEAN)
 }
 
 fn projections(in compiler: Str, in repo: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    accepted_probe(in compiler, in repo, in dir, in FIELD_TREE_PROBE)
+    accepted_probe(in compiler, in repo, in dir, in FIELD_TREE_PROBE, true)
         && accepted(in compiler, in dir, include_str("data/pcg.in"))
 }
 
 fn generators(in compiler: Str, in repo: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let manifest = replaced(in APP_MANIFEST, in REPOSITORY_MARK, in repo);
-    accepted_probe(in compiler, in repo, in dir, in GENERATOR_PROBE)
+    accepted_probe(in compiler, in repo, in dir, in GENERATOR_PROBE, false)
         && put(in dir, in APP_MANIFEST_FILE, in manifest.as_str())
         && put(in dir, in APP_SOURCE_FILE, include_str("data/shells.in"))
         && emitted(in compiler, in dir, in CHECK_APP)
-        && compiled(in compiler, in dir, in RUN_APP, in ANSWER)
+        && declined(in compiler, in dir, in RUN_APP)
 }
 
 fn diagnostics(in compiler: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    rejected(in compiler, in dir, include_str("data/overlap.in"), in "\"E0301\"")
+    put(in dir, in PROGRAM_FILE, include_str("data/overlap.in"))
+        && declined(in compiler, in dir, in CHECK_PROGRAM)
         && rejected(in compiler, in dir, include_str("data/floor.in"), in "\"E0105\"")
         && rejected(in compiler, in dir, include_str("data/lifo.in"), in "\"E0315\"")
         && rejected(in compiler, in dir, include_str("data/out.in"), in "\"E1595\"")

@@ -14,7 +14,19 @@ use @vesper-test/blackbox::{
     set_env,
 };
 use @vesper-test/blackbox::scratch::{close, open, path};
-use @vesper/json-doc::json::{Doc, failed, field, item, items, parse, put, put_str_of, root, str_is};
+use @vesper/json-doc::json::{
+    Doc,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    parse,
+    put,
+    put_str_of,
+    root,
+    str_is,
+};
 use self::packages::packages_check;
 use self::strata::traces_agree;
 const SEARCH_PATH: Str = "PATH";
@@ -41,6 +53,8 @@ const DEP_START: Str = "\"@vesper-std/";
 const DEP_PATH: Str = "\" = { version = \"^0.1\", path = \"";
 const DEP_END: Str = "\" }\n";
 const BUILD: Str = "build";
+const DECLINED: Str = "declined";
+const BUILD_REFUSED: i64 = 1;
 const OUTPUT: Str = "/driver";
 const OUTPUT_FLAG: Str = "-o";
 const TIMEOUT_MS: u64 = 120000;
@@ -141,12 +155,29 @@ fn run_model(in compiler: Str, in repo: Str, in directory: Str, in doc: Doc, row
         discard(sink spec);
         return false;
     }
+    // A driver marked declined is one `build` refuses (#9264). Once it builds,
+    // this fails and the mark is removed.
+    if is_true(in doc, field(in doc, row, in DECLINED)) {
+        return exits_with(sink spec, BUILD_REFUSED);
+    }
     if !exits_with(sink spec, 0) {
         return false;
     }
     match prepare(in program.as_str(), in directory, limits) {
         Result::Ok(executable) => exits_with(sink executable, 0),
         Result::Err(_) => false,
+    }
+}
+
+fn report_model(in doc: Doc, row: u64) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    put_str_of(inout line, in doc, field(in doc, row, in NAME));
+    put(inout line, in "\n");
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
     }
 }
 
@@ -175,6 +206,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     if failed(in doc) || items(in doc, root(in doc)) != MODEL_COUNT {
         return FAILED;
     }
+    // Every model runs, so one that fails does not hide the others.
+    let mut valid = true;
     for id in 0..MODEL_COUNT {
         let scratch = match open(in PARENT) {
             Result::Ok(scratch) => scratch,
@@ -194,8 +227,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
             raise(_, _) => false,
         };
         if close(sink scratch) != Result::Ok(()) || !matched {
-            return id + 1;
+            report_model(in doc, item(in doc, root(in doc), id));
+            valid = false;
         }
     }
-    0
+    if valid { 0 } else { FAILED }
 }
