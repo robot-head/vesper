@@ -13,17 +13,12 @@ use @vesper/loom-transport::flat::{
     Token,
     check_invocation,
 };
-use @vesper-std/fs::{
-    IoError,
-    canonicalize_path,
-    create_dir_all_path,
-    error_text,
-    process_id,
-};
+use @vesper-std/fs::{IoError, canonicalize_path, create_dir_all_path, error_text, process_id};
 use @vesper-std/process::monotonic_nanos;
 use self::bytes::{copy_bytes, copy_strings, equal, text};
 use self::cas::{
     blob_id,
+    id_text,
     ingest_dir,
     is_artifact_blob,
     lookup,
@@ -33,7 +28,6 @@ use self::cas::{
     put_blob,
     read_blob,
     verify,
-    id_text,
 };
 use self::error::{
     ErrorKind,
@@ -134,12 +128,11 @@ pub copy enum CacheStatus {
 
 // Executes macro components against one CAS store and scratch area.
 pub struct MacroRunner {
-    // The `vesper-loom-step` binary.
-    pub shim: ChunkSeq[u8],
     pub store: ChunkSeq[u8],
     pub scratch: ChunkSeq[u8],
     pub identity: HostIdentity,
-    // The executable the shim reported and its digest when it was measured.
+    // The `vesper-loom-step` executable the shim reported, which is what runs
+    // components, and its digest when it was measured.
     pub shim_executable: ChunkSeq[u8],
     pub shim_digest: ChunkSeq[u8],
     pub caps: RunnerLimits,
@@ -189,10 +182,8 @@ struct Looked {
     repaired: bool,
 }
 
-fn canonical_path(
-    in operation: Str,
-    in path: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[RunnerError]] {
+fn canonical_path(in operation: Str, in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[RunnerError]] {
     handle Fail[IoError] in {
         canonicalize_path(in path)
     } with {
@@ -215,18 +206,8 @@ fn overlaps(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // Opens a runner over the store at `store` and the scratch area at
 // `scratch`, running components with the shim at `shim`.
-pub fn open_runner(
-    in shim: Slice[u8],
-    in store: Slice[u8],
-    in scratch: Slice[u8],
-) -> MacroRunner eff [
-    Ffi[StdFs],
-    Ffi[StdEnv],
-    Ffi[CasSys],
-    Ffi[Blake3],
-    Ffi[StdProcess],
-    Fail[RunnerError]
-] {
+pub fn open_runner(in shim: Slice[u8], in store: Slice[u8], in scratch: Slice[u8]) -> MacroRunner
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
     let root = open_store(in store);
     handle Fail[IoError] in {
         create_dir_all_path(in scratch);
@@ -242,7 +223,6 @@ pub fn open_runner(
     let identity = measure_identity(in described);
     let shim_digest = executable_digest(in described.executable.as_slice());
     MacroRunner {
-        shim: copy_bytes(in shim),
         store: root,
         scratch: area,
         identity,
@@ -296,7 +276,7 @@ fn resolve_input(
     if !self::request::chain_permits(
         in grants,
         in input.guest_path.as_slice(),
-        in host.as_slice()
+        in host.as_slice(),
     ) {
         Fail::raise(
             mount_failure(
@@ -314,11 +294,8 @@ fn resolve_input(
     host
 }
 
-fn snapshot(
-    in store: Slice[u8],
-    in host: Slice[u8],
-    in guest: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+fn snapshot(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
     handle Fail[RunnerError] in {
         ingest_dir(in store, DOMAIN_SOURCE, in host)
     } with {
@@ -329,17 +306,14 @@ fn snapshot(
 
 // Ingests `host` twice; the passes must agree, or the input was changing
 // while it was read and no snapshot is labeled immutable.
-fn snapshot_stable(
-    in store: Slice[u8],
-    in host: Slice[u8],
-    in guest: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+fn snapshot_stable(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
     let first = snapshot(in store, in host, in guest);
     let second = snapshot(in store, in host, in guest);
     if !equal(in first.as_slice(), in second.as_slice()) {
         Fail::raise(input_failure(
             in guest,
-            in "input changed while it was snapshotted".as_bytes()
+            in "input changed while it was snapshotted".as_bytes(),
         ));
     }
     first
@@ -472,10 +446,8 @@ fn corrupt(in prefix: Str, in id: Slice[u8], in detail: Slice[u8]) -> RunnerErro
 // `None` on a miss; the record for a fully verified entry; an
 // `ErrCorruptCache` failure for anything corrupt, dangling, stale or
 // inconsistent.
-fn lookup_verified(
-    in runner: MacroRunner,
-    in prepared: PreparedExecution
-) -> Option[Found] eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+fn lookup_verified(in runner: MacroRunner, in prepared: PreparedExecution) -> Option[Found]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
     let store = copy_bytes(in runner.store.as_slice());
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let id = handle Fail[RunnerError] in {
@@ -538,11 +510,7 @@ fn lookup_verified(
             ),
         );
     }
-    if !admits_metering(
-        prepared.request.limits,
-        record.fuel_consumed,
-        record.peak_memory_bytes,
-    ) {
+    if !admits_metering(prepared.request.limits, record.fuel_consumed, record.peak_memory_bytes) {
         Fail::raise(
             failure_with(
                 ErrorKind::ErrCorruptCache,
@@ -554,9 +522,8 @@ fn lookup_verified(
 }
 
 // A fresh run directory under the scratch area.
-fn run_directory(
-    inout runner.{runs, scratch}: MacroRunner
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+fn run_directory(inout runner.{runs, scratch}: MacroRunner) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
     for _ in 0..SCRATCH_DIR_ATTEMPTS {
         let mut name = text(in RUN_PREFIX);
         push_number(inout name, widen_u64(process_id()));
@@ -571,10 +538,7 @@ fn run_directory(
         }
     }
     Fail::raise(
-        failure_with(
-            ErrorKind::ErrIo,
-            in "no fresh run directory in the scratch area".as_bytes(),
-        ),
+        failure_with(ErrorKind::ErrIo, in "no fresh run directory in the scratch area".as_bytes()),
     )
 }
 
@@ -642,7 +606,7 @@ pub fn check_inputs(
 // Runs the component in the fresh directory `dir` against fresh
 // materializations of the snapshots and a fresh, empty `/out`.
 fn run_in(
-    inout runner.{executions, shim, shim_digest, shim_executable, store}: MacroRunner,
+    inout runner.{executions, shim_digest, shim_executable, store}: MacroRunner,
     in prepared: PreparedExecution,
     in dir: Slice[u8],
 ) -> RawRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
@@ -654,12 +618,8 @@ fn run_in(
     for i in 0..prepared.guests.len() {
         let dest = input_directory(in dir, i);
         match prepared.trees.try_get(i) {
-            Option::Some(tree) => materialize(
-                in store.as_slice(),
-                in tree.as_slice(),
-                in dest.as_slice(),
-                in dir,
-            ),
+            Option::Some(tree) =>
+                materialize(in store.as_slice(), in tree.as_slice(), in dest.as_slice(), in dir),
             Option::None => {},
         }
         match prepared.guests.try_get(i) {
@@ -677,7 +637,7 @@ fn run_in(
     };
     runner.executions +%= 1;
     let report = shim_run(
-        in runner.shim.as_slice(),
+        in runner.shim_executable.as_slice(),
         in prepared.request.component.as_slice(),
         in config,
         in prepared.invocation,
@@ -694,33 +654,31 @@ fn run_in(
         outcome,
         stdout: standard,
         stderr: errors,
-        outputs
+        outputs,
     } = report;
     if !ok || has_error(in outcome.diagnostics) {
         let mut e = failure(ErrorKind::ErrGuestFailed);
         e.diagnostics = outcome.diagnostics;
-        Fail::raise(sink e);
-    }
-    if outputs.len() > 0 {
+        Fail::raise(sink e)
+    } else if outputs.len() > 0 {
         let mut e = failure(ErrorKind::ErrOutputFiles);
         e.names = outputs;
-        Fail::raise(sink e);
-    }
-    check_inputs(in store.as_slice(), in prepared.guests, in prepared.trees, in dir);
-    RawRecord {
-        key: copy_bytes(in prepared.key.as_slice()),
-        fuel_consumed: fuel,
-        peak_memory_bytes: peak_memory,
-        outcome,
-        stdout: standard,
-        stderr: errors,
+        Fail::raise(sink e)
+    } else {
+        check_inputs(in store.as_slice(), in prepared.guests, in prepared.trees, in dir);
+        RawRecord {
+            key: copy_bytes(in prepared.key.as_slice()),
+            fuel_consumed: fuel,
+            peak_memory_bytes: peak_memory,
+            outcome,
+            stdout: standard,
+            stderr: errors,
+        }
     }
 }
 
-fn run(
-    inout runner: MacroRunner,
-    in prepared: PreparedExecution
-) -> RawRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+fn run(inout runner: MacroRunner, in prepared: PreparedExecution) -> RawRecord
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
     let dir = run_directory(inout runner);
     let record = handle Fail[RunnerError] in {
         run_in(inout runner, in prepared, in dir.as_slice())
@@ -736,11 +694,8 @@ fn run(
 }
 
 // The record's bytes, which a later hit must accept.
-fn publishable(
-    in record: RawRecord,
-    in request: MacroRequest,
-    caps: RunnerLimits,
-) -> ChunkSeq[u8] eff [Fail[RunnerError]] {
+fn publishable(in record: RawRecord, in request: MacroRequest, caps: RunnerLimits) -> ChunkSeq[u8]
+    eff [Fail[RunnerError]] {
     let len = encoded_len(in record);
     if len > caps.max_record_bytes {
         let mut e = failure(ErrorKind::ErrRecordTooLarge);

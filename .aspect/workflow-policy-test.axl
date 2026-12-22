@@ -3,6 +3,9 @@
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 load("./lib/stage2_exe_builder.axl", "plan_from_guest")
 
+# The job of each workflow that calls ci-approval.yml.
+_APPROVAL_JOB = "approval"
+
 def _require(condition, detail = "Workflow invariant"):
     if not condition:
         fail(detail)
@@ -146,11 +149,10 @@ def _required_check_names_and_events_are_preserved(h):
 
 def _linux_checks_run_bazel_via_aspect(h):
     flow = h.workflow("linux-checks.yml")
-    jobs = flow["jobs"]
+    jobs = {key: job for key, job in flow["jobs"].items() if key != _APPROVAL_JOB}
     lanes = {
-        "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-hybrid_tests",
-        "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay",
-        "Stage 2 runner tests": "--test_tag_filters=stage2_runner,-lean_replay",
+        "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-hybrid_tests",
+        "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-lean_replay",
         "Hybrid driver tests": "--test_tag_filters=hybrid_tests,-lean_replay",
         "Lean replay": "",
         "Lean replay 2": "",
@@ -248,7 +250,7 @@ def _bazel_setup_selects_native_configuration_by_host(h):
 def _bootstrap_workflows_invoke_native_tasks(h):
     stage1 = h.workflow("bootstrap-stage1.yml")["jobs"]
     stage2 = h.workflow("bootstrap-stage2.yml")["jobs"]["bootstrap"]
-    for job in stage1.values() + [stage2]:
+    for job in [job for key, job in stage1.items() if key != _APPROVAL_JOB] + [stage2]:
         _require(all(["\n" not in step.get("run", "") for step in job["steps"]]))
     _contains("aspect ci stage1-cross-backend", [step.get("run") for step in stage1["stage1"]["steps"]])
     # Bazel builds the recorder (`vesper-bootstrap`); the job installs no Rust toolchain.
@@ -281,6 +283,10 @@ def _native_cli_links_staged_sh7_inputs(h):
             steps = jobs[consumer]["steps"]
             _absent("--crate-type staticlib", _command_steps(steps))
             link = _unique([step for step in steps if "/in/inputs" in step.get("run", "")])
+            # Each native job needs only its own object: one target's failed
+            # build leaves the other job to run.
+            for step in steps:
+                _absent("needs.stage2-objects.result", step.get("if", ""))
             if host == "macos":
                 _contains("aspect ci link-stage2-cli -- ", link["run"])
                 _absent("vesper-port-build", link["run"])
@@ -363,8 +369,8 @@ def _port_harness_runs_once_on_linux(h):
     _equal(step["env"]["VESPER_PORT_COMPILER"], "${{ runner.temp }}/port-compiler/vesper")
     _equal(step["env"]["VESPER_PORT_HARNESS_CRATES"], "${{ needs.plan.outputs.ports }}")
     _absent("cargo build", "\n".join([s.get("run", "") for s in ports["steps"]]))
-    # Eight shards, each running its own part of the harness.
-    shards = [str(n) for n in range(1, 9)]
+    # Five shards, each running its own part of the harness.
+    shards = [str(n) for n in range(1, 6)]
     _equal(ports["strategy"]["matrix"]["shard"], "${{ fromJSON(needs.plan.outputs.shards || '[1]') }}")
     plan = h.platforms["jobs"]["plan"]
     _equal(plan["outputs"]["shards"], "${{ steps.shards.outputs.shards || steps.historical_shards.outputs.shards }}")
@@ -388,9 +394,7 @@ def _port_harness_runs_once_on_linux(h):
     _equal(len(shards_plan), len(shards))
     _require(all(shards_plan))
     _equal(shards_plan[-1][-1]["task"], ["crate", "loom-cas", "test-port"])
-    _equal(shards_plan[5][-1]["task"], ["crate", "flux", "check"])
-    _equal(shards_plan[6][-1]["task"], ["crate", "highlight", "test-port"])
-    _equal(shards_plan[7][0]["task"], ["crate", "warp-crypto", "check"])
+    _equal(shards_plan[2][-1]["task"], ["crate", "flux", "check"])
 
 def _plan_failure_fails_required_jobs(h):
     for name in ("platform", "windows", "ports"):
@@ -400,6 +404,16 @@ def _plan_failure_fails_required_jobs(h):
     compiler_gate = h.platforms["jobs"]["ports"]["steps"][1]
     _equal(compiler_gate["run"], "exit 1")
     _equal(compiler_gate["if"], "needs.ports-compiler.result != 'success'")
+
+def _a_failed_platform_check_does_not_skip_the_rest(h):
+    # A run needs a manual approval, so one run reports every native check.
+    for name in ("platform", "windows"):
+        steps = h.platforms["jobs"][name]["steps"]
+        names = [step.get("name", step.get("run", step.get("uses", ""))) for step in steps]
+        linked = names.index("Run vesper" if name == "platform" else "Run vesper.exe")
+        _equal(steps[linked - 1].get("id"), "link")
+        for step in steps[linked + 1:]:
+            _contains("!cancelled() && steps.link.outcome == 'success'", step.get("if", ""), step.get("name", step.get("run", "")))
 
 def _main_runs_of_pr_skipped_jobs_are_never_cancelled(h):
     # Ports run only on main, so a later merge must not cancel
@@ -429,6 +443,8 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
         _equal(flow["permissions"].get("actions"), "write", path)
         _equal(flow["permissions"].get("pull-requests"), "read", path)
         for name, job in flow["jobs"].items():
+            if name == _APPROVAL_JOB:
+                continue
             if "github.event_name != 'pull_request'" in job.get("if", ""):
                 continue
             checkout, setup, gate = job["steps"][:3]
@@ -447,17 +463,54 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
     _contains("website.yml:build", guarded)
     _require(len(guarded) >= 10)
 
+def _every_run_waits_for_manual_approval(h):
+    approval = h.workflow("ci-approval.yml")
+    _equal(sorted(approval["on"]), ["workflow_call"])
+    job = approval["jobs"]["approve"]
+    _equal(job["environment"]["name"], "ci-approval")
+    # The environment only gates; it records no deployment.
+    _equal(job["environment"]["deployment"], False)
+    _equal(job["steps"][-1]["run"], "aspect ci require-approval-rule")
+    # The gate only reports. Release validation is dispatched by hand and
+    # asks for approval where it calls Platforms.
+    exempt = ["ci-approval.yml", "ci-gate.yml", "platform-release.yml"]
+    for path in h.ctx.std.fs.read_dir(h.root + "/.github/workflows"):
+        name = path.path.rpartition("/")[2]
+        if name in exempt or not name.endswith(".yml"):
+            continue
+        flow = h.workflow(name)
+        jobs = flow["jobs"]
+        _contains(_APPROVAL_JOB, jobs, name)
+        _equal(jobs[_APPROVAL_JOB]["uses"], "./.github/workflows/ci-approval.yml", name)
+        for permission in ["actions", "contents"]:
+            _contains(permission, flow["permissions"], name)
+        for key, gated in jobs.items():
+            if key == _APPROVAL_JOB:
+                continue
+            needs = gated.get("needs", [])
+            needs = [needs] if type(needs) == "string" else needs
+            _require(bool(needs), "%s: %s starts without approval" % (name, key))
+            # Every chain of `needs` ends at the approval job, and a job that
+            # runs after a failed or skipped need must check for it.
+            if "always()" in gated.get("if", ""):
+                _require(any([
+                    ("needs.%s.result == 'success'" % need) in gated["if"] or
+                    ("needs.%s.result != 'skipped'" % need) in gated["if"]
+                    for need in needs
+                ]), "%s: %s runs when approval is rejected" % (name, key))
+
 def _linux_check_budgets_fit_a_github_runner(h):
     # On one runner the corpus differentials would push "Test all
     # targets" past the limit of its time, so they run as checks of their own.
     jobs = {job["name"]: job for job in h.workflow("linux-checks.yml")["jobs"].values()}
+    jobs.pop("Approval")
     command = lambda name: _unique([step["run"] for step in jobs[name]["steps"] if step.get("run", "").startswith("aspect ci bazel-tests -- ")])
     everything = command("Test all targets")
     # Building everything four actions at a time starves the runner.
     _contains("--config=gha_all", everything)
     _contains("--test_tag_filters=-lean_replay,-self_host", everything)
-    _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-hybrid_tests", everything)
-    _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-stage2_runner,-hybrid_tests", everything)
+    _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-hybrid_tests", everything)
+    _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-hybrid_tests", everything)
     # Split self-host and codegen checks would compare Stage 2 with the Rust
     # compiler, which main does not have, so none of them is a job.
     for name in ("Self-host differentials", "Self-host differentials 2", "Self-host differentials 3", "Self-host differentials 4",
@@ -465,14 +518,11 @@ def _linux_check_budgets_fit_a_github_runner(h):
                  "Self-host codegen differentials 2", "Self-host codegen differentials 3",
                  "Self-host codegen differentials 4"):
         _require(name not in jobs)
-    # The Stage 2 gate and seed_runner would take "Test all targets" past the
-    # hour, so they run on runners of their own.
+    # The Stage 2 gate would take "Test all targets" past the hour, so it runs
+    # on a runner of its own.
     gate = command("Stage 2 gate tests")
     _contains("--build_tests_only", gate)
-    _contains("--test_tag_filters=stage2_gate,-stage2_runner,-lean_replay", gate)
-    runner = command("Stage 2 runner tests")
-    _contains("--build_tests_only", runner)
-    _contains("--test_tag_filters=stage2_runner,-lean_replay", runner)
+    _contains("--test_tag_filters=stage2_gate,-lean_replay", gate)
     # stage2_builder compares against a Cranelift reference compiler, which is
     # built by hand, so no check runs it.
     _require("Stage 2 builder differentials" not in jobs)
@@ -483,7 +533,7 @@ def _linux_check_budgets_fit_a_github_runner(h):
     # With four actions at once the check loses its runner after about
     # an hour, as "Test all targets" does, so it builds two at a time too.
     _contains("--config=gha_all", hybrid)
-    for name in ("Stage 2 gate tests", "Stage 2 runner tests", "Hybrid driver tests"):
+    for name in ("Stage 2 gate tests", "Hybrid driver tests"):
         # Per-target times, to balance the split on.
         _contains("--test_summary=short", command(name))
         _contains("--config=ci_opt", command(name).split())
@@ -514,7 +564,8 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     # Branch protection requires the one `CI gate` status instead of a
     # hand-kept list of check contexts.
     gate = h.workflow("ci-gate.yml")
-    _equal(sorted(gate["on"]), ["status", "workflow_run"])
+    # No `status` trigger: each outside commit status would start a run.
+    _equal(sorted(gate["on"]), ["workflow_run"])
     _equal(gate["on"]["workflow_run"]["types"], ["completed"])
     _equal(gate["permissions"]["statuses"], "write")
     # It waits on every workflow that checks a commit: each one with a
@@ -531,7 +582,7 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
             checking.append(workflow["name"])
     _equal(sorted(gate["on"]["workflow_run"]["workflows"]), sorted({name: True for name in checking}.keys()))
     job = gate["jobs"]["gate"]
-    _contains("github.event.context != 'CI gate'", job["if"])
+    _contains("conclusion != 'cancelled'", job["if"])
     tools, aspect, post = job["steps"]
     # Main's task code runs; an older commit only supplies buildbuddy.yaml as
     # data. Main has no such file: no BuildBuddy action runs any check, and a
@@ -731,7 +782,7 @@ def _anvil_workflow_requires_live_oci(h):
     workflow = h.workflow("anvil.yml")
     pull_paths = workflow["on"]["pull_request"]["paths"]
     _equal(pull_paths, workflow["on"]["push"]["paths"])
-    _contains("crates/vesper-bench-pmu/vesper/**", pull_paths)
+    _contains("packages/vesper-bench-pmu/**", pull_paths)
     _contains("packages/vesper-serde/**", pull_paths)
     _contains("lean-toolchain", pull_paths)
     _contains("packages/vesper-loom-calculus/**", pull_paths)
@@ -802,6 +853,7 @@ def _run(ctx):
         _native_cli_links_staged_sh7_inputs,
         _port_harness_runs_once_on_linux,
         _plan_failure_fails_required_jobs,
+        _a_failed_platform_check_does_not_skip_the_rest,
         _completion_rules,
         _ports_skip_pull_requests,
         _main_runs_of_pr_skipped_jobs_are_never_cancelled,
@@ -810,6 +862,7 @@ def _run(ctx):
         _interop_workflows_select_after_merge_gate,
         _linux_check_budgets_fit_a_github_runner,
         _ci_gate_sums_up_every_result_for_branch_protection,
+        _every_run_waits_for_manual_approval,
         _native_platform_checks_start_from_the_acceptance_job,
         _dedup_retains_distinct_features_and_moves_stdio_checks,
         _release_is_read_only_full_validation_before_ready,

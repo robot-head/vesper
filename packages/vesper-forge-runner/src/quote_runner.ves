@@ -1,6 +1,9 @@
 // Raw typed quotation runs. A cache hit carries no host or approval
 // authority.
 use @vesper/loom-transport::flat::Token;
+use @vesper-std/fs::{IoError, kind_file, process_id, read_nofollow_limit, symlink_metadata_path};
+use @vesper/cas-store::store::object_path;
+use @vesper/forge-runner-kernels::key_inputs::INPUT_COMPONENT;
 use @vesper/loom-transport::quote::{
     Category,
     InputSlot,
@@ -15,18 +18,9 @@ use @vesper/loom-transport::quote::{
     default_quote_limits,
     validate_quote_limits,
 };
-use @vesper-std/fs::{IoError, read_nofollow_limit, symlink_metadata_path, kind_file, process_id};
-use @vesper/cas-store::store::object_path;
 use self::bytes::{copy_bytes, copy_strings, decimal, equal, text};
 use self::cas::{blob_id, id_text, is_artifact_blob, lookup, materialize, publish, put_blob};
-use self::error::{
-    ErrorKind,
-    RequestReason,
-    RunnerError,
-    failure,
-    failure_with,
-    quote_failure,
-};
+use self::error::{ErrorKind, RequestReason, RunnerError, failure, failure_with, quote_failure};
 use self::identity::{HostIdentity, copy_identity, is_complete, key_options, missing, same_identity};
 use self::key::{
     DOMAIN_ARTIFACT,
@@ -53,6 +47,7 @@ use self::quote_record::{
 use self::request::{
     MacroRequest,
     MountGrants,
+    NANOS_PER_SECOND,
     RunKind,
     RunnerLimits,
     admits_metering,
@@ -84,7 +79,6 @@ const QUOTE_INVOCATION_INPUT: Str = "quote-invocation";
 const QUOTE_RUN_PREFIX: Str = "quote-";
 // Attempts at a fresh run directory name before giving up.
 const RUN_DIRECTORY_ATTEMPTS: u64 = 32;
-const NANOS_PER_SECOND: u64 = 1000000000;
 
 pub struct QuoteRunner {
     pub base: MacroRunner,
@@ -134,14 +128,8 @@ pub fn open_quote_runner(
     in shim: Slice[u8],
     in store: Slice[u8],
     in scratch: Slice[u8],
-) -> QuoteRunner eff [
-    Ffi[StdFs],
-    Ffi[StdEnv],
-    Ffi[CasSys],
-    Ffi[Blake3],
-    Ffi[StdProcess],
-    Fail[RunnerError]
-] {
+) -> QuoteRunner
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
     QuoteRunner { base: open_runner(in shim, in store, in scratch), caps: default_quote_limits() }
 }
 
@@ -292,11 +280,7 @@ fn limits_json(limits: QuoteLimits) -> ChunkSeq[u8] {
         limits.max_copied_output_text_bytes,
     );
     separated_member(inout json, in "max_diagnostics", limits.max_diagnostics);
-    separated_member(
-        inout json,
-        in "max_diagnostic_text_bytes",
-        limits.max_diagnostic_text_bytes,
-    );
+    separated_member(inout json, in "max_diagnostic_text_bytes", limits.max_diagnostic_text_bytes);
     separated_member(inout json, in "max_expanded_tokens", limits.max_expanded_tokens);
     separated_member(inout json, in "max_expanded_text_bytes", limits.max_expanded_text_bytes);
     separated_member(inout json, in "max_expanded_scopes", limits.max_expanded_scopes);
@@ -347,7 +331,7 @@ fn determinism_json(in request: MacroRequest) -> ChunkSeq[u8] {
 fn option(
     inout d.{option_keys, option_values}: Derivation,
     in name: Str,
-    sink value: ChunkSeq[u8]
+    sink value: ChunkSeq[u8],
 ) {
     add_option(inout d, text(in name), sink value);
 }
@@ -367,21 +351,13 @@ fn quote_derivation(
     option(inout d, in "quote.key-schema", decimal(QUOTE_KEY_SCHEMA_VERSION));
     option(inout d, in "quote.profile", text(in QUOTE_PROFILE));
     option(inout d, in "quote.wit-package", text(in WIT_PACKAGE));
-    option(
-        inout d,
-        in "quote.wit-blake3",
-        copy_bytes(in identity.quote_wit_digest.as_slice()),
-    );
+    option(inout d, in "quote.wit-blake3", copy_bytes(in identity.quote_wit_digest.as_slice()));
     option(inout d, in "quote.protocol", decimal(widen_u64(PROTOCOL_VERSION)));
-    option(
-        inout d,
-        in "quote.record-schema",
-        decimal(widen_u64(QUOTE_RECORD_SCHEMA_VERSION)),
-    );
+    option(inout d, in "quote.record-schema", decimal(widen_u64(QUOTE_RECORD_SCHEMA_VERSION)));
     option(inout d, in "quote.limits", limits_json(limits));
     option(inout d, in "quote.runtime", runtime_json(in request));
     option(inout d, in "quote.determinism", determinism_json(in request));
-    add_input_object(inout d, input_name(0), in component);
+    add_input_object(inout d, input_name(INPUT_COMPONENT), in component);
     add_input_object(inout d, text(in QUOTE_INVOCATION_INPUT), in invocation);
     for i in 0..guests.len() {
         match guests.try_get(i) {
@@ -473,10 +449,8 @@ fn corrupt(in message: Str) -> RunnerError {
     failure_with(ErrorKind::ErrCorruptCache, in message.as_bytes())
 }
 
-fn lookup_record(
-    in runner: QuoteRunner,
-    in prepared: PreparedQuote
-) -> Option[QuoteFound] eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+fn lookup_record(in runner: QuoteRunner, in prepared: PreparedQuote) -> Option[QuoteFound]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
     let id = lookup(in runner.base.store.as_slice(), in prepared.derivation.as_slice());
     if id.is_empty() {
         return Option::None;
@@ -524,19 +498,14 @@ fn lookup_record(
     if !equal(in record.key.as_slice(), in prepared.key.as_slice()) {
         Fail::raise(corrupt(in "raw record execution key"));
     }
-    if !admits_metering(
-        prepared.request.limits,
-        record.fuel_consumed,
-        record.peak_memory_bytes,
-    ) {
+    if !admits_metering(prepared.request.limits, record.fuel_consumed, record.peak_memory_bytes) {
         Fail::raise(corrupt(in "raw record metering exceeds the request"));
     }
     Option::Some(QuoteFound { id, record })
 }
 
-fn quote_directory(
-    inout runner.{runs, scratch}: MacroRunner
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[RunnerError]] {
+fn quote_directory(inout runner.{runs, scratch}: MacroRunner) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[RunnerError]] {
     for _ in 0..RUN_DIRECTORY_ATTEMPTS {
         let mut name = text(in QUOTE_RUN_PREFIX);
         push_number(inout name, widen_u64(process_id()));
@@ -552,7 +521,7 @@ fn quote_directory(
 }
 
 fn run_in(
-    inout runner.{executions, shim, shim_digest, shim_executable, store}: MacroRunner,
+    inout runner.{executions, shim_digest, shim_executable, store}: MacroRunner,
     in prepared: PreparedQuote,
     in dir: Slice[u8],
 ) -> QuoteRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
@@ -564,12 +533,8 @@ fn run_in(
     for i in 0..prepared.guests.len() {
         let dest = input_directory(in dir, i);
         match prepared.trees.try_get(i) {
-            Option::Some(tree) => materialize(
-                in store.as_slice(),
-                in tree.as_slice(),
-                in dest.as_slice(),
-                in dir,
-            ),
+            Option::Some(tree) =>
+                materialize(in store.as_slice(), in tree.as_slice(), in dest.as_slice(), in dir),
             Option::None => {},
         }
         match prepared.guests.try_get(i) {
@@ -587,7 +552,7 @@ fn run_in(
     };
     runner.executions +%= 1;
     let report = shim_quote(
-        in runner.shim.as_slice(),
+        in runner.shim_executable.as_slice(),
         in prepared.request.component.as_slice(),
         in config,
         in prepared.invocation,
@@ -609,28 +574,26 @@ fn run_in(
     if !ok || has_error(in outcome.diagnostics) {
         let mut e = failure(ErrorKind::ErrGuestFailed);
         e.diagnostics = outcome.diagnostics;
-        Fail::raise(sink e);
-    }
-    if outputs.len() > 0 {
+        Fail::raise(sink e)
+    } else if outputs.len() > 0 {
         let mut e = failure(ErrorKind::ErrOutputFiles);
         e.names = outputs;
-        Fail::raise(sink e);
-    }
-    check_inputs(in store.as_slice(), in prepared.guests, in prepared.trees, in dir);
-    QuoteRecord {
-        key: copy_bytes(in prepared.key.as_slice()),
-        fuel_consumed: fuel,
-        peak_memory_bytes: peak_memory,
-        outcome,
-        stdout: standard,
-        stderr: errors,
+        Fail::raise(sink e)
+    } else {
+        check_inputs(in store.as_slice(), in prepared.guests, in prepared.trees, in dir);
+        QuoteRecord {
+            key: copy_bytes(in prepared.key.as_slice()),
+            fuel_consumed: fuel,
+            peak_memory_bytes: peak_memory,
+            outcome,
+            stdout: standard,
+            stderr: errors,
+        }
     }
 }
 
-fn run(
-    inout runner: QuoteRunner,
-    in prepared: PreparedQuote
-) -> QuoteRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+fn run(inout runner: QuoteRunner, in prepared: PreparedQuote) -> QuoteRecord
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
     let dir = quote_directory(inout runner.base);
     let record = handle Fail[RunnerError] in {
         run_in(inout runner.base, in prepared, in dir.as_slice())
@@ -650,13 +613,8 @@ pub fn execute_quote(
     inout runner: QuoteRunner,
     in prepared: PreparedQuote,
     options: ExecOptions,
-) -> RawQuoteExecution eff [
-    Ffi[StdFs],
-    Ffi[CasSys],
-    Ffi[Blake3],
-    Ffi[StdProcess],
-    Fail[RunnerError]
-] {
+) -> RawQuoteExecution
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
     if !same_identity(in prepared.identity, in runner.base.identity) {
         Fail::raise(failure(ErrorKind::ErrIdentityMismatch));
     }

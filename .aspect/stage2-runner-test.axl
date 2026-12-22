@@ -1,0 +1,206 @@
+"""Check the Stage 2 runner (`packages/vesper-stage2-runner`).
+
+Builds it with the workspace compiler against the pinned Wasmtime C API and
+runs it on the modules under `tests/wasmtime/stage2-runner`: worker threads,
+shared memories, decommit, the trap protocol and the command line.
+
+`--seed` also runs the committed Stage 2 seed two ways on the same inputs, as a
+component under the Wasmtime CLI and as its first core module under the runner:
+both must write the same files.
+
+`--port-builder` takes a threaded port builder and `--composed` the composed
+component of the same builder: the runner's object must be deterministic and
+equal the Wasmtime CLI's.
+
+`--seed-build` runs the committed seed on the runner alone and needs no
+Wasmtime CLI: it must build the corpus.
+
+Linux x86-64 and macOS AArch64; `--seed` and `--port-builder` are checked on
+Linux. `scripts/windows/test-stage2-runner.ps1` runs the cases and the seed
+build on Windows.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir", "wasmtime_memory_args")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
+load("./lib/wasmtime-c-api.axl", "c_api_libraries", "c_api_loader_variable")
+
+_PACKAGE = "packages/vesper-stage2-runner"
+_FIXTURES = "tests/wasmtime/stage2-runner"
+_WASMTIME = "@wasmtime//:wasmtime"
+# A run that takes longer than this has hung. macOS has no `timeout` program:
+# there the CI step's own limit ends a hung run.
+_HANG_SECONDS = "60"
+_NO_TIMEOUT_OS = "macos"
+# The command lines and their outcomes, which
+# `scripts/windows/test-stage2-runner.ps1` runs too. A case passes with its exit
+# status and every `stderr` text, or with `or_stderr` in standard error.
+_CASES = "cases.json"
+
+_CORPUS = ["fibonacci.ves", "counter.ves", "closures.ves", "fail.ves"]
+# The fewest corpus programs that must build. The rest may decline, and then
+# both hosts must decline with the same text.
+_MIN_BUILT = 1
+_MODULE = "out.wasm"
+_ERRORS = ".err.txt"
+_CORPUS_MANIFEST = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n"
+
+_PORT_PACKAGES = ["vesper-aegis", "vesper-crypto", "vesper-vault"]
+_PORT_LIBRARY = "aegis"
+_PORT_TARGET = "x86_64-unknown-linux-gnu"
+_PORT_STATUS = "vesper_aegis.status"
+_PORT_BUILT = "export 0\nobject 0\n"
+_PORT_OUTPUTS = ["o", "iface", "binding"]
+_PORT_HEAP = "VESPER_STAGE2_HEAP_PAGES=131072"
+_PORT_RESERVATION = "17179869184"
+
+def _fail(ctx: TaskContext, message: str) -> None:
+    ctx.std.process.exit(1, "stage2 runner: " + message)
+
+def _library_environment(ctx: TaskContext, libraries: str) -> dict[str, str]:
+    return {c_api_loader_variable(ctx): libraries}
+
+def _run(ctx: TaskContext, program: str, args: list[str], cwd: str, libraries: str):
+    line = [program] + args
+    if ctx.std.env.os() != _NO_TIMEOUT_OS:
+        line = ["timeout", _HANG_SECONDS] + line
+    child = command(ctx, line[0], line[1:], cwd, _library_environment(ctx, libraries))
+    return child.stdout("piped").stderr("piped").spawn().wait_with_output()
+
+def _check_cases(ctx: TaskContext, program: str, fixtures: str, libraries: str) -> None:
+    for case in json.decode(ctx.std.fs.read_to_string(fixtures + "/" + _CASES)):
+        result = _run(ctx, program, case["args"], fixtures, libraries)
+        passed = exit_code(result.status) == case["status"] and all([text in result.stderr for text in case["stderr"]])
+        other = case.get("or_stderr")
+        if not passed and not (other and other in result.stderr):
+            ctx.std.io.stderr.write(result.stderr)
+            _fail(ctx, "%s: exit %d" % (case["what"], exit_code(result.status)))
+
+def _outcome(ctx: TaskContext, directory: str) -> str:
+    """The module written into `directory`, as its hash, or the text of the decline."""
+    module = directory + "/" + _MODULE
+    if ctx.std.fs.exists(module):
+        return "built " + capture(ctx, "sha256sum", [module], directory).split()[0]
+    text = ctx.std.fs.try_read_to_string(module + _ERRORS)
+    if text == None:
+        _fail(ctx, "%s: neither a module nor an error text" % directory)
+    return text
+
+def _both_hosts(ctx: TaskContext, program: str, wasmtime: str, root: str, work: str, package: str, libraries: str, source: str | None) -> str:
+    """Build `package` with the seed on both hosts and compare what they write."""
+    outcomes = []
+    for host in ["component", "core"]:
+        out = work + "/" + host
+        ctx.std.fs.create_dir_all(out + "/pkg/src")
+        if source:
+            ctx.std.fs.copy(source, out + "/pkg/src/main.ves")
+            ctx.std.fs.write(out + "/pkg/Loom.toml", _CORPUS_MANIFEST)
+        guest = [package, "/out/" + _MODULE, "main"]
+        if host == "component":
+            args = ["run"] + wasmtime_memory_args(ctx) + ["--dir", root + "::.", "--dir", out + "::/out", root + "/" + SEED] + guest
+            check(ctx, wasmtime, args, root)
+        else:
+            args = ["--dir", root + "=.", "--dir", out + "=/out", root + "/" + SEED] + guest
+            check(ctx, program, args, root, _library_environment(ctx, libraries))
+        outcomes.append(_outcome(ctx, out))
+    if outcomes[0] != outcomes[1]:
+        _fail(ctx, "%s: the component and the core module disagree:\n%s\n%s" % (package, outcomes[0], outcomes[1]))
+    return outcomes[0]
+
+def _check_seed(ctx: TaskContext, program: str, wasmtime: str, root: str, work: str, libraries: str) -> None:
+    fetch_seed(ctx, root)
+    built = 0
+    for example in _CORPUS:
+        outcome = _both_hosts(ctx, program, wasmtime, root, work + "/" + example, "/out/pkg", libraries, root + "/examples/" + example)
+        built += 1 if outcome.startswith("built ") else 0
+    if built < _MIN_BUILT:
+        _fail(ctx, "only %d corpus programs built" % built)
+    _both_hosts(ctx, program, wasmtime, root, work + "/missing", "/out/no-such-package", libraries, None)
+    compiler = _both_hosts(ctx, program, wasmtime, root, work + "/self", "packages/vesper-stage2", libraries, None)
+    if not compiler.startswith("built "):
+        _fail(ctx, "packages/vesper-stage2 did not build:\n" + compiler)
+
+def _check_seed_build(ctx: TaskContext, program: str, root: str, work: str, libraries: str) -> None:
+    fetch_seed(ctx, root)
+    built = 0
+    for example in _CORPUS:
+        out = work + "/" + example
+        ctx.std.fs.create_dir_all(out + "/pkg/src")
+        ctx.std.fs.copy(root + "/examples/" + example, out + "/pkg/src/main.ves")
+        ctx.std.fs.write(out + "/pkg/Loom.toml", _CORPUS_MANIFEST)
+        args = ["--dir", root + "=.", "--dir", out + "=/out", root + "/" + SEED, "/out/pkg", "/out/" + _MODULE, "main"]
+        check(ctx, program, args, root, _library_environment(ctx, libraries))
+        if ctx.std.fs.exists(out + "/" + _MODULE):
+            built += 1
+        elif not ctx.std.fs.exists(out + "/" + _MODULE + _ERRORS):
+            _fail(ctx, "%s: neither a module nor an error text" % example)
+    if built < _MIN_BUILT:
+        _fail(ctx, "only %d corpus programs built" % built)
+
+def _port_build(ctx: TaskContext, work: str, root: str) -> str:
+    ctx.std.fs.create_dir_all(work)
+    for package in _PORT_PACKAGES:
+        check(ctx, "cp", ["-rL", root + "/packages/" + package, work + "/" + package], root)
+    return work
+
+def _port_arguments() -> list[str]:
+    return ["/w/vesper-aegis", _PORT_LIBRARY, _PORT_TARGET] + ["/w/%s.%s" % (_PORT_LIBRARY, kind) for kind in _PORT_OUTPUTS] + ["/w/" + _PORT_STATUS]
+
+def _check_port_status(ctx: TaskContext, work: str) -> None:
+    status = ctx.std.fs.try_read_to_string(work + "/" + _PORT_STATUS)
+    if status != _PORT_BUILT:
+        _fail(ctx, "port builder status in %s: %s" % (work, status))
+
+def _same(ctx: TaskContext, left: str, right: str) -> None:
+    check(ctx, "cmp", [left, right], left.rpartition("/")[0])
+
+def _check_port_builder(ctx: TaskContext, program: str, wasmtime: str, root: str, work: str, libraries: str, builder: str, composed: str) -> None:
+    runs = [_port_build(ctx, work + "/port-" + name, root) for name in ["a", "b"]]
+    for out in runs:
+        args = ["--memory-reservation", _PORT_RESERVATION, "--env", _PORT_HEAP, "--dir", out + "=/w", builder] + _port_arguments()
+        check(ctx, program, args, root, _library_environment(ctx, libraries))
+        _check_port_status(ctx, out)
+    object_file = "/%s.o" % _PORT_LIBRARY
+    _same(ctx, runs[0] + object_file, runs[1] + object_file)
+    reference = _port_build(ctx, work + "/port-reference", root)
+    args = ["run", "-C", "cache=n", "-O", "memory-reservation=" + _PORT_RESERVATION, "--env", _PORT_HEAP, "--dir", reference + "::/w", "--argv0", _PORT_LIBRARY + "-builder", composed] + _port_arguments()
+    check(ctx, wasmtime, args, root)
+    _check_port_status(ctx, reference)
+    for kind in _PORT_OUTPUTS:
+        _same(ctx, runs[0] + "/%s.%s" % (_PORT_LIBRARY, kind), reference + "/%s.%s" % (_PORT_LIBRARY, kind))
+
+def _test_stage2_runner(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+    work = scratch_dir(ctx, "vesper-stage2-runner-")
+    libraries = c_api_libraries(ctx, work)
+    program = work + "/vesper-stage2-runner"
+    check(ctx, compiler, ["build", root + "/" + _PACKAGE, "-o", program, "--link-search", libraries], root)
+    _check_cases(ctx, program, root + "/" + _FIXTURES, libraries)
+    if ctx.args.seed_build:
+        _check_seed_build(ctx, program, root, work + "/seed-build", libraries)
+    if ctx.args.seed or ctx.args.port_builder:
+        wasmtime = root_path(root, ctx.args.wasmtime) if ctx.args.wasmtime else executable(ctx, root, _WASMTIME)
+        if ctx.args.seed:
+            _check_seed(ctx, program, wasmtime, root, work + "/seed", libraries)
+        if ctx.args.port_builder:
+            if not ctx.args.composed:
+                _fail(ctx, "--port-builder needs --composed")
+            _check_port_builder(ctx, program, wasmtime, root, work, libraries, root_path(root, ctx.args.port_builder), root_path(root, ctx.args.composed))
+    ctx.std.io.stdout.write("stage2 runner: every check passed\n")
+    return 0
+
+test_stage2_runner = task(
+    kind = "test-stage2-runner",
+    group = ["acceptance"],
+    summary = "Run the Stage 2 runner's checks against the pinned Wasmtime",
+    implementation = _test_stage2_runner,
+    args = {
+        "compiler": args.string(default = "", description = "A `vesper` to use instead of the workspace compiler."),
+        "seed_build": args.boolean(default = False, description = "Build the corpus with the committed seed on the runner alone."),
+        "wasmtime": args.string(default = "", description = "A `wasmtime` to use instead of the pinned Bazel one."),
+        "seed": args.boolean(default = False, description = "Also compare the runner with the Wasmtime CLI on the Stage 2 seed."),
+        "port_builder": args.string(default = "", description = "A threaded port builder core module to run."),
+        "composed": args.string(default = "", description = "The composed component of the same port builder."),
+    },
+)

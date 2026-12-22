@@ -39,10 +39,15 @@ functions. Parser correspondence, placement of the scope operations
 throughout traversal, method resolution and the remaining crossings are not
 proved.
 
-**Projections and loans.** Separation is proved for registered arguments
-through the emitted conflict scan. Still open: aligning the scan's order pairs
-and conflict flags with checker state; registration and release of loans from
-typed scrutinees; proof that every receiver and operand form enters the scan;
+**Projections, modal closures, and destinations.** Separation is proved for
+registered arguments through the emitted conflict scan. Still open: aligning
+the scan's order pairs and conflict flags with checker state; registration and
+release of loans from typed scrutinees; source elaboration and mechanized
+correspondence for mutating (`inout`) and consuming (`sink`) lent closure
+capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
+0-CFA caller-provided closure environments, age-graded constructor holes
+(`[T-HoleFill]`), and defunctionalized `lazy` enum forcing with Schorr-Waite
+pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
@@ -84,9 +89,11 @@ heap graph is open. Clock quotients: source elaboration and binding
 certificates to implementation bodies are open.
 
 **Linear exhaustion.** Stage 2 tracks declared linear types through records,
-projections, closures and branches. General container indices, latent effects
-and the typing and execution evidence needed to apply exhaustion to compiled
-programs are open.
+projections, closures and branches, and `LinearExhaustionBridge` models
+indexed container extraction, latent closure/effect discharge, and a
+PlaceIR-to-unified-trace bridge under explicit correspondence hypotheses.
+Proving general container index analyses and discharging those execution
+hypotheses for compiled binaries remain open.
 
 **Grammar (Chapter 2).** The LL(2) checker and Lean parser proofs cover the
 encoded productions. The full parser, general diagnostic formatting and
@@ -95,12 +102,20 @@ grammar tables through export and execution, and equivalence over the full
 grammar including error recovery and contextual tokens, are open. Not every
 manuscript example has a parser test.
 
-**Generators (Chapter 5).** General correspondence for all generator bodies
-is open. In standalone Stage 2, arbitrary linear captures and items beyond
-copy-bounded ADTs, full type inference, combining generators with `dyn`
-streams in a single module, `ChunkSeq` lowering in `verified-codegen`,
-suspension in remaining expression positions, and general iterator loops
-remain open.
+**Generators (Chapters 5 and 8).** `GeneratorStateSafety`,
+`GeneratorDelegation`, `GeneratorEffectTrace`, and `GeneratorOwnedPlaceIR`
+prove frame fusion, slot and continuation clearing, delegation cursor
+preservation, lawful-monad poll correspondence, and local root preservation
+for their admitted fragments; general correspondence for all generator bodies
+is open. Standalone Stage 2 lowers copy, affine, and linear item and capture
+ADTs (`Option`, `Result`, `Box`, `[K-Adt]` field-floor records, and generic
+`struct`/`enum` ADTs instantiated with copy, affine, or linear type
+arguments), lowers deferred generator shells alongside `dyn Stream[T]`,
+`Box[dyn Stream[T]]`, and Pact traits in one module, and lowers scalar
+`ChunkSeq` operations in `verified-codegen`. Full type inference across
+arbitrary unannotated generator bodies, non-scalar `ChunkSeq` lowering in
+`verified-codegen`, suspension in remaining expression positions, and general
+iterator loops remain open.
 
 **Continuation fission (Chapter 6).** This chapter is a proposed extension.
 `lean/ContinuationFission.lean` assumes installed loans and a correct terminal
@@ -117,9 +132,31 @@ Macro provenance and FFI authority need further evidence.
 
 ## Part II: compiler, verification and packages (Chapters 8–12)
 
-**Extraction and proof admission (Chapter 9).** `ArenaCorrespondence`
-compares extracted and modeled monads; relating general extractor output to
-accepted source programs is open. The sequential extractor model is not
+**Compiler pipeline and PlaceIR analyses (Chapter 8).** The shipped compiler
+and tools (`//:vesper_shipped`, `@vesper/cli`) build and run without linking
+`vesper-cranelift-sys` (which lives only in the manual oracle workspace
+`tools/cranelift-oracles/cranelift-sys`). `OrderedContexts`,
+`ResourceGrades`, `LinearExhaustionBridge`, and the generator proof modules
+certify their modeled stack, grade, exhaustion, and poll-CFG fragments;
+proving end-to-end refinement from the production `vesper-check-*` and
+`vesper-place-ir` implementations to `HasType`, `CallProjValid`, `FrameSafe`,
+and emitted machine code remains open.
+
+**Extraction, semantic linearity, and transient sequences (Chapters 8–10, 13).**
+`ArenaCorrespondence` compares extracted and modeled monads; relating general
+extractor output—including defunctionalized `inout` callback lenses across
+abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
+for fuelled stream loops—to accepted source programs is open. Semantic
+`Linear PlaceIR` edge tokens (`E0414`), pointer-threshold beta-inlining,
+Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
+unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
+per-chunk reference-counted supports remain open between the specification and
+the shipped self-hosted toolchain. So do per-effect handler lowering with
+abortive stack hoppers, the classifier check against capability scope
+extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
+and function-object coercion after monomorphization: the checker refuses a
+closure lowered to `dyn` whose captures or signature mention the enclosing
+function's type parameters (`E0633`). The sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
