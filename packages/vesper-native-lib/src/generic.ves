@@ -64,6 +64,7 @@ use @vesper/codegen-scalar::{
     codegen_scalar_body_plan_bytes_with_homes_given,
     codegen_scalar_body_plan_prefix_why,
 };
+use @vesper/codegen-scalar::handlers::closure_graph_of;
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS,
     WHY_HEADER_HOIST,
@@ -1718,6 +1719,36 @@ fn inline_candidate(
 // `calls.function`'s miss.
 const NONE32: u32 = 4294967295;
 
+// The graph of the closure literal at instruction `x` of graph `g`, added
+// under that graph's type arguments: the planner expands a call of the closure
+// from it. One literal reached under two sets of arguments cannot be named
+// twice in one program.
+fn mini_closure(inout m: Mini, in c: Ctx, in p: Program, x: u64, g: u64) {
+    let fi = closure_graph_of(in p, in c.names, x);
+    if fi >= p.fn_count() {
+        return;
+    }
+    let name = p.function(fi).name;
+    let vars = mini_ivars(in m, in c.names, g);
+    let held = mini_find(in m, name);
+    if held == NONE_WORD {
+        let instance: u8 = if vars.len() == 0 { 0 } else { 1 };
+        let ok = mini_add(inout m, fi, name, name, instance, in vars);
+        return;
+    }
+    let other = mini_ivars(in m, in c.names, held);
+    if other.len() != vars.len() {
+        m.failed = true;
+        return;
+    }
+    for j in 0..vars.len() {
+        if other.key(j) != vars.key(j) || other.ty(j) != vars.ty(j) {
+            m.failed = true;
+            return;
+        }
+    }
+}
+
 // The calls of graph `g` to generic callees the walk expands in its caller,
 // renamed to their instances (added to `m` with their own calls scanned
 // after), and to generic-free ones (added as they are, their calls scanned
@@ -1740,6 +1771,10 @@ fn mini_scan(
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
             let inst = p.inst(ii);
+            if inst.op == Op::Closure {
+                mini_closure(inout m, in c, in p, ii, g);
+                continue;
+            }
             if inst.op != Op::Call {
                 continue;
             }
@@ -2062,7 +2097,7 @@ fn walk_instruction(in p: Program, in mi: MiniInput, x: u64) -> u64 {
 
 // The nested calls entry of a program of its own (`words`, the entry's
 // words after its header) in the walk's instructions, or empty when a site
-// cannot be named there (a closure's).
+// cannot be named there.
 fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, ChunkSeq[u64]) {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut j: u64 = 0;
@@ -2081,11 +2116,20 @@ fn walk_nested(in p: Program, in mi: MiniInput, in words: Slice[u64]) -> (bool, 
             }
             new_parent = own | NESTED_PARENT_OWN;
         }
-        if x == NONE_WORD || target >= CLOSURE_TARGET {
+        // A closure target names its literal's instruction.
+        let mut named = target;
+        if target >= CLOSURE_TARGET {
+            let literal = walk_instruction(in p, in mi, target -% inc(CLOSURE_TARGET));
+            if literal == NONE_WORD {
+                return (false, r#out);
+            }
+            named = add(CLOSURE_TARGET, inc(literal));
+        }
+        if x == NONE_WORD {
             return (false, r#out);
         }
         r#out.push(x);
-        r#out.push(target);
+        r#out.push(named);
         r#out.push(u64_at_slice(in words, add(j, NESTED_SITE_BOUND)));
         r#out.push(new_parent);
         j = add(j, NESTED_SITE_WORDS);
