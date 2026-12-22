@@ -2374,13 +2374,65 @@ impl Gen {
                 return false;
             }
         }
-        // Preserve the graph and its instruction numbers, which index
+        // Preserve the graphs and their instruction numbers, which index
         // call slots, aliases and closure targets. Restore each changed
         // word on either success or refusal before planning another site.
+        // The function's closure and handler graphs name its type
+        // parameters, so they are instantiated with it.
+        let mut graphs = self.nested_graphs_of(fi);
+        graphs.push(fi);
         let mut saved = self.take_words();
         // The generic names are dead once inference is complete.
         let mut types = names;
         types.clear();
+        let mark = self.instantiated.len();
+        for g in 0..graphs.len() {
+            let graph = self.program.function(u64_at(in graphs, g));
+            self.body_substitute_graph(graph, in vars, inout saved, inout types);
+            self.instantiated.push(inc(graph.ha));
+        }
+        let ok = self.body_inline_call(
+            in h,
+            i,
+            call,
+            fi,
+            inout builtin_calls,
+            inout ops,
+            inout extra,
+        );
+        self.instantiated.truncate(mark);
+        for k in 0..saved.len() / 2 {
+            let off = k *% 2;
+            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
+        }
+        let mut index: u64 = 0;
+        for g in 0..graphs.len() {
+            let graph = self.program.function(u64_at(in graphs, g));
+            for bi in 0..graph.bc {
+                let block = self.program.block(add(graph.b0, bi));
+                for j in 0..block.ic {
+                    let pos = add(block.i0, j);
+                    let mut inst = self.program.inst(pos);
+                    inst.ty = u32_at(in types, index);
+                    let _ = self.program.insts.try_set(pos, inst);
+                    index = inc(index);
+                }
+            }
+        }
+        self.recycle_words(sink saved);
+        self.inline_types = types;
+        ok
+    }
+
+    // Substitute `vars` into graph `f`, recording each changed word in
+    // `saved` and every instruction's type in `types`.
+    fn body_substitute_graph(
+        inout self,
+        f: FnRow,
+        in vars: Vars,
+        inout saved: ChunkSeq[u64],
+        inout types: ChunkSeq[u32],
+    ) {
         self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
@@ -2393,36 +2445,16 @@ impl Gen {
                 self.body_substitute_words(inst.a, inst.n, in vars, inout saved);
             }
         }
-        let enclosing = self.instantiated_header;
-        self.instantiated_header = inc(f.ha);
-        let ok = self.body_inline_call(
-            in h,
-            i,
-            call,
-            fi,
-            inout builtin_calls,
-            inout ops,
-            inout extra,
-        );
-        self.instantiated_header = enclosing;
-        for k in 0..saved.len() / 2 {
-            let off = k *% 2;
-            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
-        }
-        let mut index: u64 = 0;
-        for bi in 0..f.bc {
-            let block = self.program.block(add(f.b0, bi));
-            for j in 0..block.ic {
-                let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                inst.ty = u32_at(in types, index);
-                let _ = self.program.insts.try_set(pos, inst);
-                index = inc(index);
+    }
+
+    // Whether the header at offset + 1 `header` is instantiated.
+    fn body_instantiated(in self, header: u64) -> bool {
+        for k in 0..self.instantiated.len() {
+            if u64_at(in self.instantiated, k) == header {
+                return true;
             }
         }
-        self.recycle_words(sink saved);
-        self.inline_types = types;
-        ok
+        false
     }
 
     fn body_substitute_words(
@@ -3085,7 +3117,7 @@ impl Gen {
         // A handler's nested graph reads the names it captures from the
         // scope it is emitted in (#2657); `body` refuses them.
         h.captures = add(h.captures, nc);
-        if nb != 0 && self.instantiated_header != inc(f.ha) {
+        if nb != 0 && !self.body_instantiated(inc(f.ha)) {
             h.plain = false;
         }
         let nv = self.program.op(i);
