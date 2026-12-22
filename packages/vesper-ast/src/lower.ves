@@ -369,6 +369,7 @@ use self::generators::{
     inline_generator,
     single_payload_pattern,
 };
+use self::lazy::{LazyEnum, LazyRow, at_lazy_variant, body_name, check_spine, copy_bounds, expand};
 use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::region_calls::specialize_regions;
 use self::text::{decode_string, float_literal};
@@ -493,6 +494,9 @@ pub struct L {
     span_base: u64,
     constant_lowering: ConstantLowering,
     value_enums: ChunkSeq[u32],
+    // The enums with lazy variants and all their variants (`lazy.ves`).
+    lazy_enums: ChunkSeq[LazyEnum],
+    lazy_rows: ChunkSeq[LazyRow],
 }
 
 // ---------------------------------------------------------------- helpers
@@ -760,7 +764,7 @@ pub fn join_names(inout l.{ast.names, buf}: L, a: u32, in sep: Str, b: u32) -> u
     intern_buf(inout l)
 }
 
-fn decimal_name(inout l.{ast.names, buf}: L, v: u64) -> u32 {
+pub fn decimal_name(inout l.{ast.names, buf}: L, v: u64) -> u32 {
     l.buf.clear();
     push_decimal(inout l.buf, v);
     intern_buf(inout l)
@@ -2533,10 +2537,22 @@ fn declaration(inout l: L) -> u32 {
             return value_enum(inout l, name, start);
         }
         expect(inout l, k_l_brace());
+        let mut lazy_rows: ChunkSeq[LazyRow] = ChunkSeq::new[LazyRow]();
         let m = mark(in l);
         loop {
             if at(in l, k_r_brace()) || at(in l, k_eof()) {
                 break;
+            }
+            if at_lazy_variant(in l) && nth(in l, 1) == k_upper() {
+                let (row, fields) = lazy_variant(inout l, name, gs);
+                lazy_rows.push(row);
+                let v = l.ast.variants
+                    .alloc(VariantNode { name: row.variant, fields, named: false });
+                push(inout l, v.raw());
+                if !eat(inout l, k_comma()) {
+                    break;
+                }
+                continue;
             }
             let vname = upper(inout l);
             let named = at(in l, k_l_brace());
@@ -2585,6 +2601,17 @@ fn declaration(inout l: L) -> u32 {
             start: n32(start),
             end: n32(end),
         });
+        if !lazy_rows.is_empty() {
+            if public || !derive_requests.is_empty() {
+                declaration_error(
+                    inout l,
+                    start,
+                    end,
+                    in "an enum with lazy variants cannot be `pub` or derive traits yet",
+                );
+            }
+            record_lazy_enum(inout l, name, gs, vs, in lazy_rows, end);
+        }
         if !derive_requests.is_empty() {
             request_derivations(inout l, name, gs, in derive_requests);
         }
@@ -2904,7 +2931,7 @@ fn trait_ref_node(
     i.raw()
 }
 
-fn owner_type(inout l: L, name: u32, generics: u32) -> u32 {
+pub fn owner_type(inout l: L, name: u32, generics: u32) -> u32 {
     let mark = mark(in l);
     for i in 0..list_len(in l.ast, generics) {
         let id = list_at(in l.ast, generics, i);
@@ -2920,7 +2947,7 @@ fn owner_type(inout l: L, name: u32, generics: u32) -> u32 {
 // The marker call name `$region:<bytes>` a region scope lowers to.
 const REGION_CAPACITY_PREFIX: Str = "$region:";
 const REAP_PREFIX: Str = "$reap$";
-const FUNCTION_ITEM: u8 = 2;
+pub const FUNCTION_ITEM: u8 = 2;
 
 fn reap_decl(inout l: L, owner: u32, generics: u32) {
     let start = cur_start(in l);
@@ -4297,6 +4324,161 @@ copy struct Variant {
 // for the check that the payload type excludes it: `$sentinel$Name::Variant`,
 // of the representation type.
 const SENTINEL_CONSTANT_PREFIX: Str = "$sentinel$";
+// `lazy V(x: T, s: !Box[E]) => e` of the enum `owner`: its row and field
+// list, after adding the function that builds what it stands for (`lazy.ves`).
+fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
+    let start = cur_start(in l);
+    bump(inout l);
+    let variant = upper(inout l);
+    expect(inout l, k_l_paren());
+    let outer = vals_mark(in l);
+    let mut names = ChunkSeq::new[u32]();
+    let mut types = ChunkSeq::new[u32]();
+    let mut spines: u64 = 0;
+    loop {
+        if at(in l, k_r_paren()) || at(in l, k_eof()) {
+            break;
+        }
+        let name = lower(inout l);
+        expect(inout l, k_colon());
+        let bang = cur_start(in l);
+        let spine = eat(inout l, k_bang());
+        let t = ty(inout l);
+        if spine {
+            spines = inc(spines);
+            check_spine(inout l, owner, t, bang, l.last);
+        }
+        val_declare(inout l, name, t, false, none(), false);
+        names.push(name);
+        types.push(t);
+        if !eat(inout l, k_comma()) {
+            break;
+        }
+    }
+    expect(inout l, k_r_paren());
+    if spines > 1 {
+        declaration_error(inout l, start, l.last, in "a lazy variant marks at most one `!` child");
+    }
+    let arrow = cur_start(in l);
+    expect(inout l, k_fat_arrow());
+    let previous = l.inline_generics;
+    l.inline_generics = generics;
+    let value = expr(inout l);
+    l.inline_generics = previous;
+    vals_restore(inout l, outer);
+    let end = l.last;
+
+    let field_mark = mark(in l);
+    for i in 0..types.len() {
+        let field = l.ast.fields.alloc(
+            FieldNode {
+                name: decimal_name(inout l, i),
+                ty: u32_at(in types, i),
+                modality: MODALITY_NONE,
+                temperature: 0,
+            },
+        );
+        push(inout l, field.raw());
+    }
+    let fields = list_from(inout l, field_mark);
+    let param_mark = mark(in l);
+    for i in 0..types.len() {
+        let param = l.ast.params.alloc(
+            ParamNode {
+                name: u32_at(in names, i),
+                pass: TyPass::Sink,
+                projections: 0,
+                projection_passes: 0,
+                ty: u32_at(in types, i),
+                start: n32(start),
+                end: n32(end),
+            },
+        );
+        push(inout l, param.raw());
+    }
+    let params = list_from(inout l, param_mark);
+    let statements = mark(in l);
+    let stmts = list_from(inout l, statements);
+    let block = mk(inout l, EX_BLOCK, arrow, end, stmts, value, none());
+    let name = body_name(inout l, owner, variant);
+    let effects = effects_node(inout l, 0, none());
+    let result = owner_type(inout l, owner, generics);
+    let function = l.ast.fns.alloc(
+        FnNode {
+            name,
+            fip: false,
+            generics,
+            params,
+            result,
+            effects,
+            body: block,
+            start: n32(start),
+            end: n32(end),
+        },
+    );
+    copy_bounds(inout l, owner, name);
+    let item = item_node(inout l, FUNCTION_ITEM, function.raw());
+    l.extra.push(item);
+    let row = LazyRow {
+        owner,
+        variant,
+        path: join_names(inout l, owner, in "::", variant),
+        fields: types.len(),
+        body: name,
+        start: n32(start),
+        end: n32(end),
+    };
+    (row, fields)
+}
+
+// Records an enum with lazy variants, and a row for each of its variants.
+fn record_lazy_enum(
+    inout l: L,
+    name: u32,
+    generics: u32,
+    variants: u32,
+    in lazy: ChunkSeq[LazyRow],
+    end: u64,
+) {
+    let mut first: u32 = n32(end);
+    for i in 0..list_len(in l.ast, variants) {
+        let id = idx_from_raw[VariantNode](list_at(in l.ast, variants, i));
+        if let Option::Some(v) = l.ast.variants.get(id) {
+            let mut found: Option[LazyRow] = Option::None;
+            for j in 0..lazy.len() {
+                if let Option::Some(row) = lazy.try_get(j) {
+                    if row.variant == v.name {
+                        found = Option::Some(row);
+                    }
+                }
+            }
+            match found {
+                Option::Some(row) => {
+                    if row.start < first {
+                        first = row.start;
+                    }
+                    l.lazy_rows.push(row);
+                },
+                Option::None => {
+                    let path = join_names(inout l, name, in "::", v.name);
+                    l.lazy_rows.push(
+                        LazyRow {
+                            owner: name,
+                            variant: v.name,
+                            path,
+                            fields: list_len(in l.ast, v.fields),
+                            body: none(),
+                            start: 0,
+                            end: 0,
+                        },
+                    );
+                },
+            }
+        }
+    }
+    l.lazy_enums.push(LazyEnum { name, generics, start: first, end: n32(end), boxed: false });
+}
+
 // The attribute that gives a closed enum variant its sentinel value.
 const SENTINEL_ATTRIBUTE: Str = "sentinel";
 
@@ -4314,7 +4496,7 @@ fn closed_enum(inout l: L, name: u32, mode: u8, start: u64) -> u32 {
     let repr = ty(inout l);
     let repr_end = l.last;
     if width == 0 {
-        closed_enum_error(
+        declaration_error(
             inout l,
             repr_start,
             repr_end,
@@ -4509,7 +4691,7 @@ fn closed_variant(inout l: L) -> Variant {
     };
     if eat(inout l, k_at()) {
         if !at_text(in l, 0, in SENTINEL_ATTRIBUTE) {
-            closed_enum_error(
+            declaration_error(
                 inout l,
                 vstart,
                 l.last,
@@ -4527,7 +4709,7 @@ fn closed_variant(inout l: L) -> Variant {
     row.name_end = n32(l.last);
     if eat(inout l, k_l_paren()) {
         if row.form == SENTINEL_VARIANT {
-            closed_enum_error(inout l, vstart, l.last, in "a sentinel variant has no payload");
+            declaration_error(inout l, vstart, l.last, in "a sentinel variant has no payload");
         }
         row.form = PAYLOAD_VARIANT;
         row.payload_start = n32(cur_start(in l));
@@ -4536,7 +4718,7 @@ fn closed_variant(inout l: L) -> Variant {
         expect(inout l, k_r_paren());
     } else if eat(inout l, k_eq()) {
         if row.form == SENTINEL_VARIANT {
-            closed_enum_error(
+            declaration_error(
                 inout l,
                 vstart,
                 l.last,
@@ -4545,7 +4727,7 @@ fn closed_variant(inout l: L) -> Variant {
         }
         row.value = expr(inout l);
     } else if row.form == DISCRIMINANT_VARIANT {
-        closed_enum_error(inout l, vstart, l.last, in "a closed enum variant needs `= value`");
+        declaration_error(inout l, vstart, l.last, in "a closed enum variant needs `= value`");
     }
     row
 }
@@ -4570,7 +4752,7 @@ fn check_variant_value(
     row.value_end = n32(value_end);
     let (folds, negative, bits, high) = int_of(in l, row.value, suffix);
     if !folds {
-        closed_enum_error(
+        declaration_error(
             inout l,
             value_start,
             value_end,
@@ -4634,7 +4816,7 @@ fn closed_enum_form(inout l.{p.d}: L, start: u64, end: u64, in rows: Slice[Varia
         return false;
     }
     if payloads != 1 || sentinels == 0 || discriminants != 0 {
-        closed_enum_error(
+        declaration_error(
             inout l,
             start,
             end,
@@ -4744,7 +4926,7 @@ fn closed_from_raw(
     )
 }
 
-fn closed_enum_error(inout l.{p.d}: L, start: u64, end: u64, in message: Str) {
+pub fn declaration_error(inout l.{p.d}: L, start: u64, end: u64, in message: Str) {
     diag_push_limit(
         inout l.p.d,
         SYNTAX_DIAG,
@@ -9054,6 +9236,8 @@ fn lower_permanent(
         span_base: raw.span_base,
         constant_lowering,
         value_enums: ChunkSeq::new[u32](),
+        lazy_enums: ChunkSeq::new[LazyEnum](),
+        lazy_rows: ChunkSeq::new[LazyRow](),
     };
     let ast_after = stage2_heap_mark();
     ast_perm = stage2_heap_swap(s_ast);
@@ -9585,6 +9769,8 @@ fn lower_core_bytes_limited(
         span_base,
         constant_lowering,
         value_enums: ChunkSeq::new[u32](),
+        lazy_enums: ChunkSeq::new[LazyEnum](),
+        lazy_rows: ChunkSeq::new[LazyRow](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -9707,6 +9893,8 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         span_base,
         constant_lowering: ConstantLowering::Standalone,
         value_enums: ChunkSeq::new[u32](),
+        lazy_enums: ChunkSeq::new[LazyEnum](),
+        lazy_rows: ChunkSeq::new[LazyRow](),
     };
     if oversized || l.p.halted || l.p.t.limited {
         return l;
@@ -9774,6 +9962,8 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         span_base,
         constant_lowering: ConstantLowering::Standalone,
         value_enums: ChunkSeq::new[u32](),
+        lazy_enums: ChunkSeq::new[LazyEnum](),
+        lazy_rows: ChunkSeq::new[LazyRow](),
     }
 }
 
@@ -9853,6 +10043,7 @@ fn run(inout l: L) {
         }
     }
     if !l.p.surface {
+        expand(inout l);
         // Package resolution binds a value enum's name itself (`bind_group`):
         // an alias of that name would answer `E::Missing` as an unknown name.
         if !l.value_enums.is_empty() && l.constant_lowering == ConstantLowering::Standalone {
