@@ -1,4 +1,5 @@
-// `wasi:io`: pollables, which are always ready, and the three standard streams.
+// `wasi:io`: pollables, which are ready once waited on, and the three standard
+// streams.
 // Standard input has ended. Standard output and error are kept in memory and
 // trap the guest that writes past their capacity.
 use @vesper/wasmtime::{
@@ -26,7 +27,14 @@ use self::answers::{
     rep_of,
     set_number,
 };
-use self::reps::{POLLABLE_REPS, STDERR_STREAM, STDOUT_STREAM, STREAM_REPS, slot_of};
+use self::reps::{
+    CLOCK_REPS,
+    POLLABLE_REPS,
+    STDERR_STREAM,
+    STDOUT_STREAM,
+    STREAM_REPS,
+    slot_of,
+};
 use self::state::{
     STDERR,
     STDIO_CAPACITY,
@@ -35,6 +43,7 @@ use self::state::{
     close_descriptor,
     close_listing,
     close_stream,
+    sleep,
 };
 use self::reps::{DESCRIPTOR_REPS, LISTING_REPS};
 use self::streams::{
@@ -101,25 +110,34 @@ pub fn drop_resource(
     0
 }
 
-// Waits on the pollable `value`: the standard streams and clocks are ready, and
-// a file stream finishes what it was asked. False for anything else.
-fn wait_on(
+// The milliseconds the pollable `value` still has to wait: none for the
+// standard streams and for a file stream, which finishes what it was asked.
+// `None` for anything that is not a pollable.
+fn wait_of(
     data: u64,
     context: u64,
     value: u64
-) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
-    match rep_of(context, value, POLLABLE) {
-        Option::Some(rep) => {
-            match slot_of(rep, POLLABLE_REPS) {
-                Option::Some(slot) => {
-                    stream_ready(stream_at(data, slot));
-                },
-                Option::None => {},
-            }
-            true
+) -> Option[u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let rep = match rep_of(context, value, POLLABLE) {
+        Option::Some(found) => found,
+        Option::None => {
+            return Option::None;
         },
-        Option::None => false,
+    };
+    if rep >= CLOCK_REPS {
+        return Option::Some(widen_u64(rep -% CLOCK_REPS));
     }
+    match slot_of(rep, POLLABLE_REPS) {
+        Option::Some(slot) => {
+            stream_ready(stream_at(data, slot));
+        },
+        Option::None => {},
+    }
+    Option::Some(0)
+}
+
+fn slept_too_long() -> u64 eff [Ffi[Wasmtime]] {
+    host_error("the guest waited for longer than it may")
 }
 
 pub fn pollable_block(
@@ -131,13 +149,19 @@ pub fn pollable_block(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
-    if !wait_on(data, context, args) {
-        return not_a_resource();
+    match wait_of(data, context, args) {
+        Option::Some(millis) => if !sleep(data, millis) {
+            return slept_too_long();
+        },
+        Option::None => {
+            return not_a_resource();
+        },
     }
     0
 }
 
-// Every pollable is ready once waited on, so this names them all.
+// The pollables that are ready first: all that need no wait, or, when every
+// one is a timer, the shortest after waiting for it.
 pub fn poll_all(
     data: u64,
     context: u64,
@@ -148,12 +172,36 @@ pub fn poll_all(
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
     let count = length_of(args);
-    new_list(results, count);
+    let mut waits = ChunkSeq::new[u64]();
+    let mut shortest: u64 = 0;
     for i in 0..count {
-        if !wait_on(data, context, element_of(args, i)) {
-            return not_a_resource();
+        let millis = match wait_of(data, context, element_of(args, i)) {
+            Option::Some(found) => found,
+            Option::None => {
+                return not_a_resource();
+            },
+        };
+        if i == 0 || millis < shortest {
+            shortest = millis;
         }
-        set_number(results, i, in ValueKind::U32, i);
+        waits.push(millis);
+    }
+    if !sleep(data, shortest) {
+        return slept_too_long();
+    }
+    let mut ready: u64 = 0;
+    for i in 0..count {
+        if waits.try_get(i) == Option::Some(shortest) {
+            ready = ready +% 1;
+        }
+    }
+    new_list(results, ready);
+    let mut at: u64 = 0;
+    for i in 0..count {
+        if waits.try_get(i) == Option::Some(shortest) {
+            set_number(results, at, in ValueKind::U32, i);
+            at = at +% 1;
+        }
     }
     0
 }

@@ -27,7 +27,13 @@ pub const IDENTITIES: u64 = 128;
 pub const IDENTITY_COUNT: u64 = 136;
 pub const PREOPENS: u64 = 144;
 pub const PREOPEN_COUNT: u64 = 152;
-const STATE_WORDS: u64 = 20;
+// The milliseconds the guest may sleep, those it has, and 1 once it asked for
+// more.
+const SLEEP_LIMIT: u64 = 160;
+const SLEPT: u64 = 168;
+const OVERSLEPT: u64 = 176;
+const STATE_WORDS: u64 = 23;
+pub const NANOS_PER_MILLI: u64 = 1000000;
 pub const WORD: u64 = 8;
 
 // An open descriptor. `KIND` is 0 in a free slot.
@@ -98,6 +104,8 @@ pub copy struct WasiConfig {
     random_seed: u64,
     // Bytes of standard output, and of standard error, a run may write.
     max_stdio_bytes: u64,
+    // How long, in all, the guest may wait for timers.
+    max_sleep_ns: u64,
 }
 
 // The next number of the SplitMix64 stream whose state is at `address`.
@@ -155,6 +163,7 @@ pub fn new_wasi(in config: WasiConfig) -> u64 eff [Ffi[WasiSystem], Ffi[Wasmtime
     write_word(data +% SEED_FIRST, low);
     write_word(data +% SEED_SECOND, high);
     write_word(data +% STDIO_CAPACITY, config.max_stdio_bytes);
+    write_word(data +% SLEEP_LIMIT, config.max_sleep_ns / NANOS_PER_MILLI);
     data
 }
 
@@ -274,4 +283,26 @@ pub fn exit_requested(data: u64) -> Option[bool] eff [Ffi[WasmtimeMemory]] {
         return Option::None;
     }
     Option::Some(word_at(data +% EXIT_OK) != 0)
+}
+
+// Waits `millis` milliseconds. No time passes and no clock moves: the wait is
+// only counted, and false once the guest has asked for more than it may.
+pub fn sleep(data: u64, millis: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    if millis == 0 {
+        return true;
+    }
+    // Each wait and the total stay far below the largest number.
+    let total = word_at(data +% SLEPT) +% millis;
+    write_word(data +% SLEPT, total);
+    if total > word_at(data +% SLEEP_LIMIT) {
+        write_word(data +% OVERSLEPT, 1);
+        return false;
+    }
+    true
+}
+
+// Whether the guest asked to wait for longer than `max_sleep_ns`, which ended
+// its call with a trap.
+pub fn overslept(data: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    word_at(data +% OVERSLEPT) != 0
 }
