@@ -12,6 +12,7 @@ use @vesper/wasmtime::{
     call,
     compile_component,
     delete_values,
+    drop_resource,
     element_of,
     error_message,
     exported_function,
@@ -19,7 +20,6 @@ use @vesper/wasmtime::{
     field_value,
     fuel_left,
     host_error,
-    host_resource_of,
     instantiate,
     length_of,
     linker_instance,
@@ -44,6 +44,7 @@ use @vesper/wasmtime::{
     set_scalar,
     set_variant,
     string_of,
+    take_host_resource,
     trap_kind,
     value_at,
     variant_payload,
@@ -557,7 +558,7 @@ fn read_counter(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let found = match host_resource_of(context, args) {
+    let found = match take_host_resource(context, args) {
         Option::Some(held) => held,
         Option::None => return host_error("not a host resource"),
     };
@@ -577,7 +578,7 @@ fn consume_counter(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let found = match host_resource_of(context, args) {
+    let found = match take_host_resource(context, args) {
         Option::Some(held) => held,
         Option::None => return host_error("not a host resource"),
     };
@@ -636,7 +637,7 @@ fn register_counters(linker: u64, data: u64) -> bool eff [Ffi[Wasmtime], Ffi[Was
     declared == 0 && made == 0 && read == 0 && consumed == 0
 }
 
-// Checks 11 to 13: a host resource made, borrowed, dropped and given back.
+// Checks 11 to 14: a host resource made, borrowed, dropped and given back.
 fn resources(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let world = match open(in wat, false) {
         Option::Some(opened) => opened,
@@ -664,9 +665,25 @@ fn resources(in wat: Slice[u8]) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] 
     if word_at(counter_word(data, DROPS)) != 1
         || word_at(counter_word(data, DROPPED_REP)) != second_counter
         || word_at(counter_word(data, CONSUMED_REP)) != FIRST_COUNTER
-        || host_resource_of(world.context, args).is_some()
+        || take_host_resource(world.context, args).is_some()
     {
         return 13;
+    }
+    // A handle the guest never gets is released by `drop_resource`, and a
+    // released one cannot be read.
+    let made = HostResource { rep: wrapping_u32(FIRST_COUNTER), ty: COUNTER_TYPE, owned: true };
+    if set_host_resource(world.context, results, in made) != 0
+        || drop_resource(world.context, results) != 0
+        || take_host_resource(world.context, results).is_some()
+    {
+        return 14;
+    }
+    if set_host_resource(world.context, results, in made) != 0
+        || take_host_resource(world.context, results)
+            .is_none()
+            // What was read is `false` now.
+    || scalar_of(results) != 0 || take_host_resource(world.context, results).is_some() {
+        return 14;
     }
     delete_values(args, 1);
     delete_values(results, 1);
