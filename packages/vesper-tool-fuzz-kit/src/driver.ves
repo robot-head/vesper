@@ -1,20 +1,7 @@
 // `vesper-fuzz` and `vesper-refute` from the command line to the exit status
 // (crates/vesper-tools/src/fuzz.rs `fuzz` and `refute`): every line printed
 // and every error text is what the Rust tools print.
-use self::campaign::{
-    Mode,
-    Plan,
-    Report,
-    campaign,
-    nondeterministic,
-    nondeterministic_kind,
-    push_hex_literal,
-    refuted_kind,
-    replay,
-    shrink,
-    tapes_count,
-    tapes_get,
-};
+use @vesper-std/bytes::ascii::{NEWLINE, SPACE};
 use @vesper-std/fs::is_dir_path;
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start};
 use @vesper-std/hash::blake3::{blake3, digest_byte};
@@ -30,6 +17,20 @@ use @vesper/tool-kit::{
     push_hex,
     report_error,
     same,
+};
+use self::campaign::{
+    Mode,
+    Plan,
+    Report,
+    campaign,
+    nondeterministic,
+    nondeterministic_kind,
+    push_hex_literal,
+    refuted_kind,
+    replay,
+    shrink,
+    tapes_count,
+    tapes_get,
 };
 use self::carrier::{Value, carrier_of, draw_args, literals, push_call_args, zero};
 use self::compiler::{Compiler, finish, locate, not_found_text, start};
@@ -47,6 +48,7 @@ use self::service::{
     returns_bool,
     same_signature,
     signature_tail,
+    tape_case,
     target,
 };
 use self::source::{MAX_TAPE_LEN, source_strict};
@@ -65,8 +67,6 @@ const NOT_UTF8: Str = "stream did not contain valid UTF-8";
 const BOOL_TYPE: Str = "bool";
 // The longest header `TapeError::UnknownHeader` keeps.
 const HEADER_CHARS: u64 = 64;
-const LINE_FEED: u8 = 10;
-const SPACE: u8 = 32;
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
@@ -259,6 +259,30 @@ fn settle(
             runs: 1,
         }
     }
+}
+
+// Whether the options suit a target that draws from a `ChoiceTape`; false,
+// with the error, when one takes a target with scalar parameters.
+fn tape_options(in o: Options, inout error: ChunkSeq[u8]) -> bool {
+    let flag = if o.mpk {
+        "--mpk"
+    } else if o.native_coverage {
+        "--native-coverage"
+    } else if o.native {
+        "--native"
+    } else if o.has_differential {
+        "--differential"
+    } else if o.has_regressions {
+        "--regressions"
+    } else {
+        return true;
+    };
+    error.push(39);
+    put_bytes(inout error, in o.target.as_slice());
+    put(inout error, in "' draws from a ChoiceTape; ");
+    put(inout error, in flag);
+    put(inout error, in " takes a target with scalar parameters");
+    false
 }
 
 // Regenerate the arguments a tape encodes (strict replay).
@@ -537,7 +561,7 @@ fn fuzz_regression(
     for i in 0..kind.len() {
         match kind.try_get(i) {
             Option::Some(b) => {
-                if b == LINE_FEED {
+                if b == NEWLINE {
                     stem.push(SPACE);
                 } else {
                     stem.push(b);
@@ -591,6 +615,9 @@ fn fuzz_session(
             return setup_failed(in f, inout error);
         },
     };
+    if t.tape && !tape_options(in o, inout error) {
+        return EXIT_FAILED;
+    }
     if o.mpk {
         match carrier_of(in t.result.as_slice()) {
             Option::Some(_) => (),
@@ -707,6 +734,7 @@ fn fuzz_session(
     };
     let plan = Plan {
         mode: Mode::Fuzz,
+        tape: t.tape,
         name: copy_bytes(in o.target.as_slice()),
         carriers: copy_words(in t.carriers.as_slice()),
         native: o.native,
@@ -779,7 +807,7 @@ fn fuzz_session(
             put_number(inout r#out, replayed);
             put(inout r#out, in " corpus tape(s) replayed");
         }
-        r#out.push(LINE_FEED);
+        r#out.push(NEWLINE);
         if (o.has_corpus)
             && (!save_corpus(
                 in o.corpus.as_slice(),
@@ -803,7 +831,7 @@ fn fuzz_session(
         }
         put(inout r#out, in "); ");
         put(inout r#out, in SHADOW_LIMITATION);
-        r#out.push(LINE_FEED);
+        r#out.push(NEWLINE);
     }
     if !found.has {
         put(inout r#out, in "no failure found within budget\n");
@@ -821,15 +849,33 @@ fn fuzz_session(
     put_bytes(inout r#out, in found.at.as_slice());
     put(inout r#out, in "): ");
     put_bytes(inout r#out, in o.target.as_slice());
-    r#out.push(40);
-    push_call_args(inout r#out, in args.as_slice());
-    put(inout r#out, in ")\nfailure [");
+    if t.tape {
+        let replayed_case = tape_case(
+            inout c,
+            in o.target.as_slice(),
+            in found.tape.as_slice(),
+            0,
+            false,
+            true,
+            false,
+        );
+        if replayed_case.shown.is_empty() {
+            put(inout r#out, in "()");
+        } else {
+            put_bytes(inout r#out, in replayed_case.shown.as_slice());
+        }
+    } else {
+        r#out.push(40);
+        push_call_args(inout r#out, in args.as_slice());
+        r#out.push(41);
+    }
+    put(inout r#out, in "\nfailure [");
     put_bytes(inout r#out, in found.kind.as_slice());
     put(inout r#out, in "]: ");
     put_bytes(inout r#out, in found.detail.as_slice());
     put(inout r#out, in "\ntape: ");
     push_tape_inline(inout r#out, in found.tape.as_slice());
-    r#out.push(LINE_FEED);
+    r#out.push(NEWLINE);
     if (o.has_regressions)
         && (!fuzz_regression(
             inout c,
@@ -944,6 +990,12 @@ fn refute_session(
             return setup_failed(in f, inout error);
         },
     };
+    if contract.tape {
+        put(inout error, in "contract '");
+        put_bytes(inout error, in o.target.as_slice());
+        put(inout error, in "' draws from a ChoiceTape; verify --refute takes scalar parameters");
+        return EXIT_FAILED;
+    }
     if !returns_bool(in contract) {
         put(inout error, in "contract '");
         put_bytes(inout error, in o.target.as_slice());
@@ -958,7 +1010,7 @@ fn refute_session(
                 return setup_failed(in f, inout error);
             },
         };
-        if !same_carriers(in p, in contract) || !returns_bool(in p) {
+        if p.tape || !same_carriers(in p, in contract) || !returns_bool(in p) {
             put(inout error, in "precondition '");
             put_bytes(inout error, in o.requires.as_slice());
             put(inout error, in "' must take the contract's parameters and return bool");
@@ -986,6 +1038,7 @@ fn refute_session(
     }
     let plan = Plan {
         mode: Mode::Refute,
+        tape: false,
         name: copy_bytes(in o.target.as_slice()),
         carriers: copy_words(in contract.carriers.as_slice()),
         native: false,
@@ -1054,7 +1107,7 @@ fn refute_session(
     put_number(inout r#out, settled.runs);
     put(inout r#out, in " run(s))\ntape: ");
     push_tape_inline(inout r#out, in settled.tape.as_slice());
-    r#out.push(LINE_FEED);
+    r#out.push(NEWLINE);
     if (o.has_regressions)
         && (!refute_regression(
             inout c,

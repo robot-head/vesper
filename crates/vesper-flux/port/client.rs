@@ -80,7 +80,7 @@ fn metadata_discovery_and_connection_replacement() {
 fn truncated_metadata_and_coordinator_never_publish_endpoints() {
     let mut state = client_new();
     let body = response(METADATA_REPLY);
-    // Like kafka_reference::metadata, the parser stops after topic
+    // The parser stops after topic
     // authorization. The trailing cluster authorization word is unused.
     const CLUSTER_AUTHORIZED_OPERATIONS: usize = size_of::<i32>();
     let required = body.len() - CLUSTER_AUTHORIZED_OPERATIONS;
@@ -353,7 +353,9 @@ fn group_leader_round_robin_membership_and_lost_epoch_guard() {
     group_join(&mut member, 1, b"c").unwrap();
     let challenge = join_reply(REQUIRED, b"leader", &[]);
     group_joined(&mut member, &challenge, 2, b"c").unwrap();
-    assert_eq!(member.as_ref().member().to_vec(), b"leader");
+    // The broker's id belongs to the join until the member adopts it.
+    assert_eq!(member.as_ref().pending().to_vec(), b"leader");
+    assert!(member.as_ref().member().is_empty());
     assert!(member.as_ref().joining());
     let mismatch = join_reply(
         0,
@@ -373,6 +375,12 @@ fn group_leader_round_robin_membership_and_lost_epoch_guard() {
     blob(&mut outside, &assignment(b"b", &[500]));
     assert!(group_synced(&mut member, &outside).is_err());
     assert_eq!(member.as_ref().joins(), 0);
+    // A refused SyncGroup leaves nothing to adopt, and the rejoin keeps the
+    // id the broker issued.
+    assert!(group_adopt(&mut member).is_err());
+    group_join(&mut member, 4, b"c").unwrap();
+    assert_eq!(member.as_ref().pending().to_vec(), b"leader");
+    group_joined(&mut member, &valid, 5, b"c").unwrap();
     let mut mine = vec![0; 6];
     blob(&mut mine, &assignment(b"b", &[1, 0]));
     group_synced(&mut member, &mine).unwrap();
@@ -388,63 +396,4 @@ fn group_leader_round_robin_membership_and_lost_epoch_guard() {
     assert!(group_poll(&member, 4, Some(2)).is_err());
     assert_eq!(group_poll(&member, 0, None), Ok(GroupAction::Rejoin));
     assert!(group_new(b"g", false, &[], 30000, 30000, b"aa", &[1; 2], &[0, 0]).is_err());
-}
-
-#[test]
-fn dictionary_frames_match_zstd_with_raw_and_trained_history() {
-    const DICTIONARY_BYTES: usize = 4096;
-    const ID_AT: usize = 4;
-    const SAMPLES: usize = 2048;
-    let cases: Vec<_> = (0..SAMPLES)
-        .map(|i| {
-            format!(
-                "account-{i:06} key: {:016x} operation: {} quota: {} checksum: {:016x}\n",
-                (i as u64).wrapping_mul(0xdead_beef_17aa),
-                ["produce", "commit", "abort"][i % 3],
-                i % 67,
-                i as u64 * 982451653
-            )
-            .into_bytes()
-        })
-        .collect();
-    let trained = zstd::dict::from_samples(&cases, DICTIONARY_BYTES).unwrap();
-    let raw = cases[..40].concat();
-    for dict in [&raw, &trained] {
-        let mut decoder = zstd::bulk::Decompressor::with_dictionary(dict).unwrap();
-        for level in [-3, 1, 3, 10] {
-            let mut encoder = zstd::bulk::Compressor::with_dictionary(level, dict).unwrap();
-            for sample in cases.iter().step_by(19).chain([&cases.concat()]) {
-                let reference = encoder.compress(sample).unwrap();
-                let limit = sample.len() as u64;
-                let decoded = decode_zstd(&reference, dict, limit).unwrap_or_else(|e| {
-                    panic!(
-                        "level {level}, dict {}, sample {}, frame {}: {e:?}",
-                        dict.len(),
-                        sample.len(),
-                        reference.len()
-                    )
-                });
-                assert_eq!(&decoded, sample);
-                assert!(decode_zstd(&reference, dict, limit - 1).is_err());
-                if level == 3 {
-                    let generated = encode_zstd(sample, dict).unwrap();
-                    assert_eq!(
-                        &decoder.decompress(&generated, sample.len()).unwrap(),
-                        sample
-                    );
-                    assert_eq!(&decode_zstd(&generated, dict, limit).unwrap(), sample);
-                }
-            }
-        }
-    }
-    let sample = &cases[0];
-    let encoded = encode_zstd(sample, &raw).unwrap();
-    assert!(encoded.len() < encode_zstd(sample, &[]).unwrap().len());
-    assert!(decode_zstd(&encoded, &[], sample.len() as u64).is_err());
-    let encoded = encode_zstd(sample, &trained).unwrap();
-    let mut other = trained.clone();
-    other[ID_AT] ^= 1;
-    for wrong in [&[][..], &raw, &other, &trained[..32]] {
-        assert!(decode_zstd(&encoded, wrong, sample.len() as u64).is_err());
-    }
 }

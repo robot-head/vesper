@@ -1,0 +1,493 @@
+// The handle table and the filesystem calls behind the guest's WASI imports.
+// Paths are C strings the caller owns, and errors are the `error-code` cases
+// of wasi:filesystem@0.2.0.
+use self::memory::c_copy;
+use @vesper/host-types::{
+    ACCESS_DENIED,
+    EXISTS,
+    INVALID_ARGUMENT,
+    IS_DIRECTORY,
+    MODE_DIRECTORY,
+    MODE_REGULAR,
+    MODE_SYMLINK,
+    NOT_DIRECTORY,
+    NOT_EMPTY,
+    NOT_PERMITTED,
+    NO_ENTRY,
+};
+use @vesper/stage2-os::{
+    Status,
+    c_length,
+    close_file,
+    close_listing,
+    copy_memory,
+    duplicate_string,
+    is_rooted,
+    is_separator,
+    next_listed,
+    open_file,
+    open_listing,
+    reallocate,
+    status_of,
+};
+use @vesper/wasmtime::{allocate, byte_at, bytes_at, release, word_at, write_word};
+use self::record::{
+    RUN_HANDLES,
+    RUN_HANDLE_COUNT,
+    RUN_HANDLE_ROOM,
+    field,
+    lock,
+    push_record,
+    set_field,
+    unlock,
+};
+
+// `error-code` cases.
+pub const ERROR_ACCESS: u8 = 0;
+pub const ERROR_BAD_DESCRIPTOR: u8 = 3;
+pub const ERROR_EXIST: u8 = 7;
+pub const ERROR_INVALID: u8 = 12;
+pub const ERROR_IO: u8 = 13;
+pub const ERROR_IS_DIRECTORY: u8 = 14;
+pub const ERROR_NO_ENTRY: u8 = 20;
+pub const ERROR_NOT_DIRECTORY: u8 = 24;
+pub const ERROR_NOT_EMPTY: u8 = 25;
+// `descriptor-type` cases.
+const TYPE_UNKNOWN: u8 = 0;
+const TYPE_DIRECTORY: u8 = 3;
+const TYPE_SYMLINK: u8 = 5;
+const TYPE_REGULAR: u8 = 6;
+
+// What a handle names.
+const FREE: u64 = 0;
+const DIRECTORY: u64 = 1;
+const FILE: u64 = 2;
+const ENTRIES: u64 = 3;
+pub const STDOUT_HANDLE: u64 = 4;
+pub const STDERR_HANDLE: u64 = 5;
+
+// A slot: its kind, the file descriptor (or an entry stream's cursor), the
+// path (or the entries), and where the entries end.
+const SLOT_BYTES: u64 = 32;
+const SLOT_FD: u64 = 8;
+const SLOT_PATH: u64 = 16;
+const SLOT_END: u64 = 24;
+
+// An entry of a stream: its type, the length of its name, and its bytes.
+const ENTRY_HEADER: u64 = 16;
+const ENTRY_LENGTH: u64 = 8;
+const ENTRY_ALIGN: u64 = 8;
+
+// `open-flags` and `descriptor-flags` bits.
+const OPEN_CREATE: u32 = 1;
+const OPEN_DIRECTORY: u32 = 2;
+const OPEN_EXCLUSIVE: u32 = 4;
+const OPEN_TRUNCATE: u32 = 8;
+const DESC_WRITE: u32 = 2;
+
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+
+// An entry's type and the address and length of its name, which live as long
+// as its stream.
+pub struct Entry {
+    pub kind: u8,
+    pub name: u64,
+    pub bytes: u64,
+}
+
+// The `error-code` of a failed call's `errno`.
+pub fn code_of(errno: u64) -> u8 {
+    if errno == NO_ENTRY {
+        ERROR_NO_ENTRY
+    } else if errno == ACCESS_DENIED || errno == NOT_PERMITTED {
+        ERROR_ACCESS
+    } else if errno == EXISTS {
+        ERROR_EXIST
+    } else if errno == INVALID_ARGUMENT {
+        ERROR_INVALID
+    } else if errno == NOT_DIRECTORY {
+        ERROR_NOT_DIRECTORY
+    } else if errno == IS_DIRECTORY {
+        ERROR_IS_DIRECTORY
+    } else if errno == NOT_EMPTY {
+        ERROR_NOT_EMPTY
+    } else {
+        ERROR_IO
+    }
+}
+
+// The `descriptor-type` of a `MODE_` type.
+pub fn type_of(mode: u64) -> u8 {
+    if mode == MODE_DIRECTORY {
+        TYPE_DIRECTORY
+    } else if mode == MODE_SYMLINK {
+        TYPE_SYMLINK
+    } else if mode == MODE_REGULAR {
+        TYPE_REGULAR
+    } else {
+        TYPE_UNKNOWN
+    }
+}
+
+fn slot_address(run: u64, handle: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let index = widen_u64(handle);
+    if index == 0 || index > field(run, RUN_HANDLE_COUNT) {
+        return 0;
+    }
+    field(run, RUN_HANDLES) +% (index -% 1) *% SLOT_BYTES
+}
+
+// A new handle in the first free slot. It takes over `path`.
+pub fn insert_handle(run: u64, kind: u64, fd: u64, path: u64, end: u64) -> u32
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let count = field(run, RUN_HANDLE_COUNT);
+    let mut index: u64 = 0;
+    while index < count && word_at(field(run, RUN_HANDLES) +% index *% SLOT_BYTES) != FREE {
+        index = index +% 1;
+    }
+    let slot = if index < count {
+        field(run, RUN_HANDLES) +% index *% SLOT_BYTES
+    } else {
+        push_record(run, RUN_HANDLES, RUN_HANDLE_COUNT, RUN_HANDLE_ROOM, SLOT_BYTES)
+    };
+    write_word(slot, kind);
+    write_word(slot +% SLOT_FD, fd);
+    write_word(slot +% SLOT_PATH, path);
+    write_word(slot +% SLOT_END, end);
+    unlock(run);
+    wrapping_u32(index +% 1)
+}
+
+fn release_slot(slot: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    let kind = word_at(slot);
+    if kind == FILE {
+        close_file(word_at(slot +% SLOT_FD));
+    }
+    if kind == DIRECTORY || kind == FILE || kind == ENTRIES {
+        release(word_at(slot +% SLOT_PATH));
+    }
+    write_word(slot, FREE);
+}
+
+pub fn drop_handle(run: u64, handle: u32) eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let slot = slot_address(run, handle);
+    if slot != 0 {
+        release_slot(slot);
+    }
+    unlock(run);
+}
+
+// Closes every handle and releases the table, after the threads have ended.
+pub fn drop_handles(run: u64) eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    let count = field(run, RUN_HANDLE_COUNT);
+    for index in 0..count {
+        release_slot(field(run, RUN_HANDLES) +% index *% SLOT_BYTES);
+    }
+    release(field(run, RUN_HANDLES));
+}
+
+pub fn handle_kind(run: u64, handle: u32) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let slot = slot_address(run, handle);
+    let kind = if slot != 0 { word_at(slot) } else { FREE };
+    unlock(run);
+    kind
+}
+
+// A copy of the path of a directory handle, for the caller to release.
+pub fn directory_path(run: u64, handle: u32) -> Result[u64, u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let slot = slot_address(run, handle);
+    let found = if slot == 0 || word_at(slot) == FREE {
+        Result::Err(ERROR_BAD_DESCRIPTOR)
+    } else if word_at(slot) == DIRECTORY {
+        Result::Ok(duplicate_string(word_at(slot +% SLOT_PATH)))
+    } else {
+        Result::Err(ERROR_NOT_DIRECTORY)
+    };
+    unlock(run);
+    found
+}
+
+// A copy of the path of a directory or file handle, for the caller to release.
+pub fn path_of(run: u64, handle: u32) -> Result[u64, u8] eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let slot = slot_address(run, handle);
+    let found = if slot != 0 && (word_at(slot) == DIRECTORY || word_at(slot) == FILE) {
+        Result::Ok(duplicate_string(word_at(slot +% SLOT_PATH)))
+    } else {
+        Result::Err(ERROR_BAD_DESCRIPTOR)
+    };
+    unlock(run);
+    found
+}
+
+pub fn file_descriptor(run: u64, handle: u32) -> Result[u64, u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let slot = slot_address(run, handle);
+    let found = if slot == 0 {
+        Result::Err(ERROR_BAD_DESCRIPTOR)
+    } else if word_at(slot) == FILE {
+        Result::Ok(word_at(slot +% SLOT_FD))
+    } else if word_at(slot) == DIRECTORY {
+        Result::Err(ERROR_IS_DIRECTORY)
+    } else {
+        Result::Err(ERROR_BAD_DESCRIPTOR)
+    };
+    unlock(run);
+    found
+}
+
+fn joined(base: u64, in path: Slice[u8]) -> u64 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    let base_bytes = c_length(base);
+    let prefix = bytes_at(base, base_bytes);
+    let mut full = ChunkSeq::new[u8]();
+    for byte in prefix.as_slice() {
+        full.push(byte);
+    }
+    for byte in path {
+        full.push(byte);
+    }
+    let text = full.as_slice();
+    c_copy(in text)
+}
+
+// The components of `path` that stay under a base: `.` and empty ones are
+// dropped, `..` removes one, and a leading `/` or a `..` above the base is
+// refused.
+fn confined(in path: Slice[u8]) -> Result[ChunkSeq[u8], u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    if is_rooted(in path) {
+        return Result::Err(ERROR_ACCESS);
+    }
+    let mut begin: u64 = 0;
+    for at in 0..(path.len() +% 1) {
+        let ends = if at == path.len() {
+            true
+        } else if let Option::Some(byte) = path.try_get(at) {
+            is_separator(byte)
+        } else {
+            true
+        };
+        if !ends {
+            continue;
+        }
+        let part = path[begin..at];
+        begin = at +% 1;
+        if part.is_empty() || is_dots(in part, 1) {
+            continue;
+        }
+        if is_dots(in part, 2) {
+            if kept.is_empty() {
+                return Result::Err(ERROR_ACCESS);
+            }
+            drop_component(inout kept);
+            continue;
+        }
+        kept.push(SLASH);
+        for byte in part {
+            kept.push(byte);
+        }
+    }
+    Result::Ok(kept)
+}
+
+// Removes the last `/component` of `kept`.
+fn drop_component(inout kept: ChunkSeq[u8]) {
+    while true {
+        match kept.pop() {
+            Option::Some(byte) => {
+                if byte == SLASH {
+                    break;
+                }
+            },
+            Option::None => {
+                break;
+            },
+        }
+    }
+}
+
+fn is_dots(in part: Slice[u8], count: u64) -> bool {
+    if part.len() != count {
+        return false;
+    }
+    for byte in part {
+        if byte != DOT {
+            return false;
+        }
+    }
+    true
+}
+
+// `path` under the C string `base`, for the caller to release.
+pub fn resolve(base: u64, in path: Slice[u8]) -> Result[u64, u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    match confined(in path) {
+        Result::Ok(kept) => {
+            let text = kept.as_slice();
+            Result::Ok(joined(base, in text))
+        },
+        Result::Err(code) => Result::Err(code),
+    }
+}
+
+// What a path names, as `wasi:filesystem` types it.
+pub fn path_status(path: u64, follow: bool) -> Result[Status, u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    match status_of(path, follow) {
+        Result::Ok(status) => Result::Ok(status),
+        Result::Err(errno) => Result::Err(code_of(errno)),
+    }
+}
+
+// What `open-at` does with the resolved `path`, which it takes over.
+pub fn open_path(run: u64, path: u64, oflags: u32, dflags: u32) -> Result[u32, u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    let found = path_status(path, true);
+    let directory = match found {
+        Result::Ok(status) => status.mode == MODE_DIRECTORY,
+        Result::Err(_) => false,
+    };
+    if (oflags & OPEN_DIRECTORY) != 0 || directory {
+        if directory {
+            return Result::Ok(insert_handle(run, DIRECTORY, 0, path, 0));
+        }
+        release(path);
+        return match found {
+            Result::Ok(_) => Result::Err(ERROR_NOT_DIRECTORY),
+            Result::Err(code) => Result::Err(code),
+        };
+    }
+    let mut write = (dflags & DESC_WRITE) != 0;
+    let mut create = (oflags & OPEN_CREATE) != 0 && write;
+    let mut truncate = (oflags & OPEN_TRUNCATE) != 0 && write;
+    let exclusive = (oflags & OPEN_CREATE) != 0 && (oflags & OPEN_EXCLUSIVE) != 0;
+    if exclusive {
+        write = true;
+        create = true;
+        truncate = false;
+    }
+    match open_file(path, write, create, truncate, exclusive) {
+        Result::Ok(file) => Result::Ok(insert_handle(run, FILE, file, path, 0)),
+        Result::Err(errno) => {
+            release(path);
+            Result::Err(code_of(errno))
+        },
+    }
+}
+
+// A preopened directory's handle. It copies `path`.
+pub fn preopen_handle(run: u64, path: u64) -> u32 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    insert_handle(run, DIRECTORY, 0, duplicate_string(path), 0)
+}
+
+fn entry_kind(path: u64, mode: u64, name: u64) -> u8 eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    if mode != 0 {
+        return type_of(mode);
+    }
+    let part = bytes_at(name, c_length(name));
+    let mut full = ChunkSeq::new[u8]();
+    let prefix = bytes_at(path, c_length(path));
+    for byte in prefix.as_slice() {
+        full.push(byte);
+    }
+    full.push(SLASH);
+    for byte in part.as_slice() {
+        full.push(byte);
+    }
+    let text = full.as_slice();
+    let child = c_copy(in text);
+    let found = path_status(child, false);
+    release(child);
+    match found {
+        Result::Ok(status) => type_of(status.mode),
+        Result::Err(_) => TYPE_UNKNOWN,
+    }
+}
+
+// Reads the whole of the directory at `path` into an entry stream.
+pub fn read_entries(run: u64, path: u64) -> Result[u32, u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    let listing = match open_listing(path) {
+        Result::Ok(listing) => listing,
+        Result::Err(errno) => return Result::Err(code_of(errno)),
+    };
+    let mut entries: u64 = 0;
+    let mut used: u64 = 0;
+    let mut room: u64 = 0;
+    let mut failed = false;
+    let mut code = ERROR_IO;
+    while true {
+        let listed = match next_listed(listing) {
+            Result::Ok(Option::Some(listed)) => listed,
+            Result::Ok(Option::None) => break,
+            Result::Err(errno) => {
+                failed = true;
+                code = code_of(errno);
+                break;
+            },
+        };
+        let name = listed.name;
+        let bytes = listed.bytes;
+        if is_dot_entry(name, bytes) {
+            continue;
+        }
+        let size = ENTRY_HEADER +% (bytes +% ENTRY_ALIGN -% 1) / ENTRY_ALIGN *% ENTRY_ALIGN;
+        if used +% size > room {
+            room = (used +% size) *% 2;
+            entries = reallocate(entries, room);
+        }
+        let at = entries +% used;
+        write_word(at, widen_u64(u32_of_byte(entry_kind(path, listed.mode, name))));
+        write_word(at +% ENTRY_LENGTH, bytes);
+        copy_memory(at +% ENTRY_HEADER, name, bytes);
+        used = used +% size;
+    }
+    close_listing(listing);
+    if failed {
+        release(entries);
+        return Result::Err(code);
+    }
+    Result::Ok(insert_handle(run, ENTRIES, 0, entries, used))
+}
+
+fn u32_of_byte(byte: u8) -> u32 {
+    widen_u32(byte)
+}
+
+fn is_dot_entry(name: u64, bytes: u64) -> bool eff [Ffi[WasmtimeMemory]] {
+    if bytes == 1 {
+        return byte_at(name) == DOT;
+    }
+    bytes == 2 && byte_at(name) == DOT && byte_at(name +% 1) == DOT
+}
+
+// The next entry of the stream `handle`, `None` past the last.
+pub fn next_entry(run: u64, handle: u32) -> Result[Option[Entry], u8]
+    eff [Ffi[WasmtimeMemory], Ffi[Stage2Os]] {
+    lock(run);
+    let slot = slot_address(run, handle);
+    if slot == 0 || word_at(slot) != ENTRIES {
+        unlock(run);
+        return Result::Err(ERROR_BAD_DESCRIPTOR);
+    }
+    let cursor = word_at(slot +% SLOT_FD);
+    let found = if cursor < word_at(slot +% SLOT_END) {
+        let at = word_at(slot +% SLOT_PATH) +% cursor;
+        let kind = wrapping_u8(word_at(at));
+        let bytes = word_at(at +% ENTRY_LENGTH);
+        let size = ENTRY_HEADER +% (bytes +% ENTRY_ALIGN -% 1) / ENTRY_ALIGN *% ENTRY_ALIGN;
+        write_word(slot +% SLOT_FD, cursor +% size);
+        Option::Some(Entry { kind, name: at +% ENTRY_HEADER, bytes })
+    } else {
+        Option::None
+    };
+    unlock(run);
+    Result::Ok(found)
+}

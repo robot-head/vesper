@@ -1,0 +1,999 @@
+// Runs the Wasmtime plugin host beside the interpreted one over the same
+// guests and calls, and compares every answer: statuses, values, fuel, table
+// counts and rejections. The exit status is 0, or the number of the first
+// scenario group that differed; `rings.ves` covers the ring brokers. Recorded
+// batches must produce the same journal on both hosts and replay alike.
+use @vesper/nexus::{
+    BatchState,
+    PluginEvent,
+    PluginHost,
+    PluginRequest,
+    PluginRejection,
+    PluginState,
+    WasmRun,
+    wasm_call,
+    wasm_destroy,
+    wasm_host,
+    wasm_instantiate,
+    wasm_register_component,
+    wasm_instantiate_component,
+    wasm_state,
+    wasm_take_rejections,
+    wasm_admit,
+    wasm_cancel,
+    wasm_dispatch,
+    wasm_epoch_host,
+    wasm_progress,
+    JournalInspection,
+    JournalStep,
+    wasm_inspect_replay,
+    wasm_play_journal,
+    wasm_record_journal,
+};
+use @vesper/nexus-wasmtime::{
+    NexusHost,
+    close_nexus_host,
+    nexus_admit,
+    nexus_call,
+    nexus_cancel,
+    nexus_destroy,
+    nexus_dispatch,
+    nexus_epoch_host,
+    nexus_host,
+    nexus_inspect_replay,
+    nexus_instantiate,
+    nexus_play_journal,
+    nexus_progress,
+    nexus_record_journal,
+    nexus_register,
+    nexus_state,
+    nexus_take_rejections,
+};
+use self::rings::ring_scenarios;
+
+// The scenarios of the guest's `run` export.
+const HAPPY: u32 = 0;
+const DROP_WHILE_LENT: u32 = 1;
+const LEND_UNLEND_DROP: u32 = 2;
+const DOUBLE_DROP: u32 = 3;
+const LEAK_RAW: u32 = 4;
+const PEEK_RAW: u32 = 5;
+const USE_AFTER_MOVE: u32 = 6;
+const LEAK_LEND: u32 = 7;
+const UNLEND: u32 = 8;
+const SPIN: u32 = 9;
+const FOREVER: u32 = 10;
+const BORROW_AFTER_DROP: u32 = 11;
+const UNKNOWN_SCENARIO: u32 = 12;
+
+const FUEL: u64 = 100000;
+// Past the fuel the guest's longest finite scenario needs.
+const BUDGETS: u64 = 400;
+const SWEEP_SPINS: u64 = 4;
+const CAPACITY: u64 = 4;
+const TENANT_A: u64 = 1;
+const TENANT_B: u64 = 2;
+const TENANT_C: u64 = 3;
+const SPINS: u64 = 128;
+const EVENTS: u64 = 8;
+const JOBS: u64 = 3;
+// The quanta tried, from one that yields at nearly every check.
+const QUANTA: [u64; 4] = [1, 7, 100, 100000];
+// Batch deadlines, in dispatches, from already passed to never reached.
+const DEADLINES: [u64; 4] = [0, 1, 5, 100000];
+const BATCH_SPINS: u64 = 40;
+const MOST_DISPATCHES: u64 = 100000;
+// The SimPulse seeds recorded, including the largest.
+const SEEDS: [u64; 4] = [0, 7, 111, 18446744073709551615];
+// Room for every slice and transition of a journalled batch.
+const JOURNAL_EVENTS: u64 = 4096;
+const JOURNAL_STEPS: u64 = 16384;
+
+struct Twins {
+    port: PluginHost,
+    host: NexusHost,
+    differences: u64,
+}
+
+fn note(inout differences: u64, agreed: bool) {
+    if !agreed {
+        differences = differences +% 1;
+    }
+}
+
+fn same_state(in a: PluginState, in b: PluginState) -> bool {
+    a.id == b.id
+        && a.tenant == b.tenant
+        && a.consumed == b.consumed
+        && a.remaining == b.remaining
+        && a.poisoned == b.poisoned
+        && a.resources == b.resources
+        && a.lends == b.lends
+}
+
+fn no_rejection() -> PluginRejection {
+    PluginRejection { tenant: 0, operation: 0, r#handle: 0, status: 0, active_borrows: 0 }
+}
+
+fn same_rejection(in a: PluginRejection, in b: PluginRejection) -> bool {
+    a.tenant == b.tenant
+        && a.operation == b.operation
+        && a.r#handle == b.r#handle
+        && a.status == b.status
+        && a.active_borrows == b.active_borrows
+}
+
+fn compare_rejections(
+    inout t.{differences, port.runtime.audit.count, port.runtime.audit.entries, host.state}: Twins
+) eff [Ffi[WasmtimeMemory]] {
+    let mut a: [PluginRejection; 8] = [no_rejection(); 8];
+    let mut b: [PluginRejection; 8] = [no_rejection(); 8];
+    let seen = wasm_take_rejections(inout t.port, inout a[0..a.len()]);
+    let found = nexus_take_rejections(in t.host, inout b[0..b.len()]);
+    note(inout t.differences, seen == found);
+    for i in 0..EVENTS {
+        note(inout t.differences, same_rejection(in a[i], in b[i]));
+    }
+}
+
+fn port_instantiate(
+    inout h: PluginHost,
+    component: u64,
+    tenant: u64,
+    budget: u64,
+) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_instantiate_component(inout h, component, tenant, budget))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_instantiate(
+    inout h: NexusHost,
+    component: u64,
+    tenant: u64,
+    budget: u64,
+) -> Result[u64, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_instantiate(inout h, component, tenant, budget))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn status_of_state(in found: Result[PluginState, u64]) -> u64 {
+    match found {
+        Result::Ok(_) => 0,
+        Result::Err(status) => status,
+    }
+}
+
+fn port_state(in h: PluginHost, id: u64) -> Result[PluginState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](wasm_state(in h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn host_state(in h: NexusHost, id: u64) -> Result[PluginState, u64] eff [Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](nexus_state(in h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn port_destroy(inout h: PluginHost, id: u64) -> Result[PluginState, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](wasm_destroy(inout h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn host_destroy(inout h: NexusHost, id: u64) -> Result[PluginState, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginState, u64](nexus_destroy(inout h, id))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginState, u64](e),
+    }
+}
+
+fn compare_states(
+    inout differences: u64,
+    a: Result[PluginState, u64],
+    b: Result[PluginState, u64],
+) {
+    match a {
+        Result::Ok(x) => match b {
+            Result::Ok(y) => note(inout differences, same_state(in x, in y)),
+            Result::Err(_) => note(inout differences, false),
+        },
+        Result::Err(status) => note(inout differences, status_of_state(in b) == status),
+    }
+}
+
+fn check(inout t.{differences, port, host}: Twins, id: u64) eff [Ffi[WasmtimeMemory]] {
+    let a = port_state(in t.port, id);
+    let b = host_state(in t.host, id);
+    compare_states(inout t.differences, a, b);
+    compare_rejections(inout t);
+}
+
+// Instantiates on both hosts and answers the id, or 0 when both refused.
+fn start(inout t: Twins, component: u64, tenant: u64, budget: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_instantiate(inout t.port, component, tenant, budget);
+    let b = host_instantiate(inout t.host, component, tenant, budget);
+    match a {
+        Result::Ok(id) => match b {
+            Result::Ok(other) => {
+                note(inout t.differences, id == other);
+                check(inout t, id);
+                return id;
+            },
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+    compare_rejections(inout t);
+    0
+}
+
+// Calls both and answers the interpreted value.
+fn run(inout t: Twins, id: u64, scenario: u32, arg: u64) -> u64
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a: WasmRun = wasm_call(inout t.port, id, scenario, arg);
+    let b: WasmRun = nexus_call(inout t.host, id, scenario, arg);
+    note(inout t.differences, a.status == b.status);
+    note(inout t.differences, a.consumed == b.consumed);
+    if a.status == 0 {
+        note(inout t.differences, a.value == b.value);
+    }
+    check(inout t, id);
+    a.value
+}
+
+fn finish(inout t: Twins, id: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_destroy(inout t.port, id);
+    let b = host_destroy(inout t.host, id);
+    compare_states(inout t.differences, a, b);
+    check(inout t, id);
+}
+
+fn twins(in guest: Slice[u8], capacity: u64) -> Result[Twins, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let port = wasm_host(in guest, capacity);
+        let mut host = nexus_host(capacity);
+        let _ = nexus_register(inout host, in guest);
+        Result::Ok[Twins, u64](Twins { port, host, differences: 0 })
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Twins, u64](e),
+    }
+}
+
+fn register_both(inout t: Twins, in guest: Slice[u8]) -> Result[u64, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let a = wasm_register_component(inout t.port, in guest);
+        let b = nexus_register(inout t.host, in guest);
+        note(inout t.differences, a == b);
+        Result::Ok[u64, u64](a)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn close(
+    inout t.{
+        host.components,
+        host.engine,
+        host.linker,
+        host.live,
+        host.progress.remaining,
+        host.state,
+        host.work,
+        differences
+    }: Twins
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    close_nexus_host(inout t.host);
+    t.differences
+}
+
+// Every scenario over two tenants that share the tables, each call after a
+// trap included.
+fn scenarios(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    let b = start(inout t, 0, TENANT_B, FUEL);
+    let _ = start(inout t, 0, TENANT_A, FUEL);
+    let _ = run(inout t, a, HAPPY, 0);
+    let _ = run(inout t, a, LEND_UNLEND_DROP, 0);
+    let raw = run(inout t, a, LEAK_RAW, 45);
+    let _ = run(inout t, b, PEEK_RAW, raw);
+    let _ = run(inout t, a, PEEK_RAW, raw);
+    let ticket = run(inout t, a, LEAK_LEND, 0);
+    let _ = run(inout t, b, UNLEND, ticket);
+    let _ = run(inout t, a, UNLEND, ticket);
+    let _ = run(inout t, a, UNLEND, ticket);
+    let _ = run(inout t, a, SPIN, SPINS);
+    let _ = run(inout t, a, UNKNOWN_SCENARIO, 0);
+    let _ = run(inout t, b, LEAK_LEND, 0);
+    finish(inout t, a);
+    let traps = [DROP_WHILE_LENT, DOUBLE_DROP, USE_AFTER_MOVE, BORROW_AFTER_DROP, FOREVER];
+    for i in 0..traps.len() {
+        let guest = start(inout t, 0, TENANT_C, FUEL);
+        let _ = run(inout t, guest, traps[i], 0);
+        let _ = run(inout t, guest, HAPPY, 0);
+        finish(inout t, guest);
+    }
+    let _ = run(inout t, a, HAPPY, 0);
+    finish(inout t, a);
+    finish(inout t, b);
+}
+
+// Tables with `CAPACITY` slots, filled until the constructor is refused.
+fn exhaustion(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    for i in 0..(CAPACITY +% 1) {
+        let _ = run(inout t, a, LEAK_RAW, i);
+    }
+    finish(inout t, a);
+    let b = start(inout t, 0, TENANT_B, FUEL);
+    for _ in 0..(CAPACITY +% 1) {
+        let _ = run(inout t, b, LEAK_LEND, 0);
+    }
+    finish(inout t, b);
+}
+
+// Every budget up to more than the guest needs.
+fn budgets(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    for budget in 0..BUDGETS {
+        let id = start(inout t, 0, TENANT_A, budget);
+        if id != 0 {
+            let _ = run(inout t, id, SPIN, SWEEP_SPINS);
+            let _ = run(inout t, id, HAPPY, 0);
+            finish(inout t, id);
+        }
+    }
+}
+
+fn refused_startup(inout t: Twins, in guest: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match register_both(inout t, in guest) {
+        Result::Ok(component) => {
+            let _ = start(inout t, component, TENANT_A, FUEL);
+            // The tenant is free again and holds nothing.
+            let id = start(inout t, 0, TENANT_A, FUEL);
+            let _ = run(inout t, id, HAPPY, 0);
+            finish(inout t, id);
+        },
+        Result::Err(_) => note(inout t.differences, false),
+    }
+}
+
+fn same_event(in a: PluginEvent, in b: PluginEvent) -> bool {
+    a.job == b.job
+        && a.tenant == b.tenant
+        && a.slice == b.slice
+        && a.status == b.status
+        && a.value == b.value
+        && a.consumed == b.consumed
+}
+
+fn same_progress(in a: BatchState, in b: BatchState) -> bool {
+    a.admitted == b.admitted
+        && a.remaining == b.remaining
+        && a.epoch == b.epoch
+        && a.violations == b.violations
+}
+
+fn no_event() -> PluginEvent {
+    PluginEvent { job: 0, tenant: 0, slice: 0, status: 0, consumed: 0, value: 0 }
+}
+
+fn port_admit(inout h: PluginHost, in requests: Slice[PluginRequest]) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](wasm_admit(inout h, in requests))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn host_admit(inout h: NexusHost, in requests: Slice[PluginRequest]) -> Result[u64, u64] {
+    handle Fail[u64] in {
+        Result::Ok[u64, u64](nexus_admit(inout h, in requests))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[u64, u64](e),
+    }
+}
+
+fn port_dispatch(inout h: PluginHost, job: u64) -> Result[PluginEvent, u64] {
+    handle Fail[u64] in {
+        Result::Ok[PluginEvent, u64](wasm_dispatch(inout h, job))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginEvent, u64](e),
+    }
+}
+
+fn host_dispatch(inout h: NexusHost, job: u64) -> Result[PluginEvent, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[PluginEvent, u64](nexus_dispatch(inout h, job))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[PluginEvent, u64](e),
+    }
+}
+
+// Dispatches one choice on both and answers whether calls remain.
+fn dispatch(inout t: Twins, job: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = port_dispatch(inout t.port, job);
+    let b = host_dispatch(inout t.host, job);
+    match a {
+        Result::Ok(x) => match b {
+            Result::Ok(y) => note(inout t.differences, same_event(in x, in y)),
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+    let progress = wasm_progress(in t.port);
+    let other = nexus_progress(in t.host);
+    note(inout t.differences, same_progress(in progress, in other));
+    compare_rejections(inout t);
+    progress.remaining > 0
+}
+
+fn admit(inout t: Twins, in requests: Slice[PluginRequest]) {
+    let a = port_admit(inout t.port, in requests);
+    let b = host_admit(inout t.host, in requests);
+    match a {
+        Result::Ok(x) => match b {
+            Result::Ok(y) => note(inout t.differences, x == y),
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+}
+
+fn cancel_both(
+    inout t.{
+        differences,
+        host.live,
+        host.progress.remaining,
+        host.work,
+        port.batch.progress.remaining,
+        port.batch.work,
+        port.runtime.live
+    }: Twins
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = wasm_cancel(inout t.port);
+    let b = nexus_cancel(inout t.host);
+    note(inout t.differences, a == b);
+}
+
+fn request(id: u64, scenario: u32, arg: u64, quantum: u64, deadline: u64) -> PluginRequest {
+    PluginRequest { id, scenario: widen_u64(scenario), arg, quantum, deadline }
+}
+
+// Three guests run `scenarios` as one batch. Every choice in turn names each
+// job and one that does not exist; `limit` stops early.
+fn batch(inout t: Twins, in scenarios: Slice[u32], quantum: u64, deadline: u64, limit: u64)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    let b = start(inout t, 0, TENANT_B, FUEL);
+    let c = start(inout t, 0, TENANT_C, FUEL);
+    let requests = [
+        request(a, scenarios.try_get(0).unwrap_or(HAPPY), BATCH_SPINS, quantum, deadline),
+        request(b, scenarios.try_get(1).unwrap_or(HAPPY), BATCH_SPINS, quantum, deadline),
+        request(c, scenarios.try_get(2).unwrap_or(HAPPY), BATCH_SPINS, quantum, deadline),
+    ];
+    admit(inout t, in requests[0..requests.len()]);
+    // A second batch and direct calls are refused while this one runs.
+    admit(inout t, in requests[0..requests.len()]);
+    let _ = run(inout t, a, HAPPY, 0);
+    let ids = [a, b, c];
+    let mut turn: u64 = 0;
+    let mut running = true;
+    while running && turn < limit {
+        running = dispatch(inout t, turn % (JOBS +% 1));
+        turn = turn +% 1;
+    }
+    cancel_both(inout t);
+    for i in 0..ids.len() {
+        check(inout t, ids[i]);
+    }
+    for i in 0..ids.len() {
+        let _ = run(inout t, ids[i], HAPPY, 0);
+        finish(inout t, ids[i]);
+    }
+}
+
+fn batches(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mixes = [
+        [SPIN, SPIN, SPIN],
+        [HAPPY, SPIN, LEAK_LEND],
+        [DROP_WHILE_LENT, SPIN, DOUBLE_DROP],
+        [FOREVER, SPIN, LEND_UNLEND_DROP],
+    ];
+    for m in 0..mixes.len() {
+        let mix = mixes[m];
+        for q in 0..QUANTA.len() {
+            for d in 0..DEADLINES.len() {
+                // A guest that never ends needs a deadline or runs out of fuel.
+                batch(inout t, in mix[0..mix.len()], QUANTA[q], DEADLINES[d], MOST_DISPATCHES);
+            }
+        }
+        batch(inout t, in mix[0..mix.len()], QUANTA[1], DEADLINES[3], JOBS +% 1);
+    }
+}
+
+// Requests the hosts must refuse to admit.
+fn refusals(inout t: Twins) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    let good = request(a, HAPPY, 0, QUANTA[2], DEADLINES[3]);
+    let bad = [
+        [good, good],
+        [good, request(a +% 1, HAPPY, 0, QUANTA[2], DEADLINES[3])],
+        [good, request(a, HAPPY, 0, 0, DEADLINES[3])],
+    ];
+    for i in 0..bad.len() {
+        let requests = bad[i];
+        admit(inout t, in requests[0..requests.len()]);
+    }
+    let _ = run(inout t, a, DOUBLE_DROP, 0);
+    let poisoned = [good];
+    admit(inout t, in poisoned[0..poisoned.len()]);
+    finish(inout t, a);
+}
+
+fn no_step() -> JournalStep {
+    JournalStep {
+        kind: 0,
+        code: 0,
+        job: 0,
+        tenant: 0,
+        task: 0,
+        round: 0,
+        index: 0,
+        expected: false,
+        expected_kind: 0,
+        expected_task: 0,
+        expected_at_ns: 0,
+        expected_round: 0,
+        expected_completion: 0,
+        expected_result_kind: 0,
+        expected_result_value: 0,
+    }
+}
+
+fn same_step(in a: JournalStep, in b: JournalStep) -> bool {
+    a.kind == b.kind
+        && a.code == b.code
+        && a.job == b.job
+        && a.tenant == b.tenant
+        && a.task == b.task
+        && a.round == b.round
+        && a.index == b.index
+        && a.expected == b.expected
+        && a.expected_kind == b.expected_kind
+        && a.expected_task == b.expected_task
+        && a.expected_at_ns == b.expected_at_ns
+        && a.expected_round == b.expected_round
+        && a.expected_completion == b.expected_completion
+        && a.expected_result_kind == b.expected_result_kind
+        && a.expected_result_value == b.expected_result_value
+}
+
+fn same_report(in a: JournalInspection, in b: JournalInspection) -> bool {
+    a.count == b.count
+        && a.faults == b.faults
+        && a.unconsumed == b.unconsumed
+        && a.steps == b.steps
+        && a.complete == b.complete
+}
+
+fn events(room: u64) -> ChunkSeq[PluginEvent] {
+    let mut made = ChunkSeq::with_capacity[PluginEvent](room);
+    for i in 0..room {
+        made.push(no_event());
+    }
+    made
+}
+
+fn transitions() -> ChunkSeq[JournalStep] {
+    let mut made = ChunkSeq::with_capacity[JournalStep](JOURNAL_STEPS);
+    for i in 0..JOURNAL_STEPS {
+        made.push(no_step());
+    }
+    made
+}
+
+fn compare_events(inout differences: u64, in a: Slice[PluginEvent], in b: Slice[PluginEvent]) {
+    for i in 0..a.len() {
+        let x = a.try_get(i).unwrap_or(no_event());
+        let y = b.try_get(i).unwrap_or(no_event());
+        note(inout differences, same_event(in x, in y));
+    }
+}
+
+fn port_record(
+    inout h: PluginHost,
+    seed: u64,
+    inout trace: Slice[PluginEvent],
+) -> Result[ChunkSeq[u8], u64] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](wasm_record_journal(inout h, seed, inout trace))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn host_record(
+    inout h: NexusHost,
+    seed: u64,
+    inout trace: Slice[PluginEvent],
+) -> Result[ChunkSeq[u8], u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[ChunkSeq[u8], u64](nexus_record_journal(inout h, seed, inout trace))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], u64](e),
+    }
+}
+
+fn port_inspect(
+    inout h: PluginHost,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep],
+) -> Result[JournalInspection, u64] {
+    handle Fail[u64] in {
+        Result::Ok[JournalInspection, u64](
+            wasm_inspect_replay(inout h, in source, inout trace, inout steps),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[JournalInspection, u64](e),
+    }
+}
+
+fn host_inspect(
+    inout h: NexusHost,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent],
+    inout steps: Slice[JournalStep],
+) -> Result[JournalInspection, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        Result::Ok[JournalInspection, u64](
+            nexus_inspect_replay(inout h, in source, inout trace, inout steps),
+        )
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[JournalInspection, u64](e),
+    }
+}
+
+// Ends a journalled batch: drops what is left of it and its three guests.
+fn retire(inout t: Twins, in ids: Slice[u64]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    cancel_both(inout t);
+    let progress = wasm_progress(in t.port);
+    let other = nexus_progress(in t.host);
+    note(inout t.differences, same_progress(in progress, in other));
+    compare_rejections(inout t);
+    for i in 0..ids.len() {
+        let id = ids.try_get(i).unwrap_or(0);
+        check(inout t, id);
+        finish(inout t, id);
+    }
+}
+
+// Three guests with one call each, admitted on both hosts.
+fn admit_three(inout t: Twins, in scenarios: Slice[u32], quantum: u64, deadline: u64) -> [u64; 3]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let a = start(inout t, 0, TENANT_A, FUEL);
+    let b = start(inout t, 0, TENANT_B, FUEL);
+    let c = start(inout t, 0, TENANT_C, FUEL);
+    let requests = [
+        request(a, scenarios.try_get(0).unwrap_or(HAPPY), BATCH_SPINS, quantum, deadline),
+        request(b, scenarios.try_get(1).unwrap_or(HAPPY), BATCH_SPINS, quantum, deadline),
+        request(c, scenarios.try_get(2).unwrap_or(HAPPY), BATCH_SPINS, quantum, deadline),
+    ];
+    admit(inout t, in requests[0..requests.len()]);
+    [a, b, c]
+}
+
+// Records one batch on both hosts, which must write the same journal, and
+// answers it. A batch that cannot be recorded answers no bytes.
+fn record_both(
+    inout t: Twins,
+    in scenarios: Slice[u32],
+    quantum: u64,
+    deadline: u64,
+    seed: u64,
+    room: u64,
+) -> ChunkSeq[u8] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let ids = admit_three(inout t, in scenarios, quantum, deadline);
+    let mut ours = events(room);
+    let mut theirs = events(room);
+    let a = port_record(inout t.port, seed, inout ours.as_slice_mut());
+    let b = host_record(inout t.host, seed, inout theirs.as_slice_mut());
+    compare_events(inout t.differences, in ours.as_slice(), in theirs.as_slice());
+    let mut text = ChunkSeq::new[u8]();
+    match a {
+        Result::Ok(x) => match b {
+            Result::Ok(y) => {
+                note(inout t.differences, x.as_slice().eq(in y.as_slice()));
+                text = x;
+            },
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+    retire(inout t, in ids[0..ids.len()]);
+    text
+}
+
+// Replays `source` over one batch on both hosts and answers how many
+// transitions were rejected, or 0 when both refused the journal.
+fn replay_both(
+    inout t: Twins,
+    in source: Slice[u8],
+    in scenarios: Slice[u32],
+    quantum: u64,
+    deadline: u64,
+    room: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let ids = admit_three(inout t, in scenarios, quantum, deadline);
+    let mut ours = events(room);
+    let mut theirs = events(room);
+    let mut log = transitions();
+    let mut other_log = transitions();
+    let a = port_inspect(
+        inout t.port,
+        in source,
+        inout ours.as_slice_mut(),
+        inout log.as_slice_mut(),
+    );
+    let b = host_inspect(
+        inout t.host,
+        in source,
+        inout theirs.as_slice_mut(),
+        inout other_log.as_slice_mut(),
+    );
+    compare_events(inout t.differences, in ours.as_slice(), in theirs.as_slice());
+    for i in 0..JOURNAL_STEPS {
+        let x = log.as_slice().try_get(i).unwrap_or(no_step());
+        let y = other_log.as_slice().try_get(i).unwrap_or(no_step());
+        note(inout t.differences, same_step(in x, in y));
+    }
+    let mut faults: u64 = 0;
+    match a {
+        Result::Ok(x) => match b {
+            Result::Ok(y) => {
+                note(inout t.differences, same_report(in x, in y));
+                faults = y.faults;
+            },
+            Result::Err(_) => note(inout t.differences, false),
+        },
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+    retire(inout t, in ids[0..ids.len()]);
+    faults
+}
+
+// Both hosts record the same journals and replay them alike: each over the
+// batch it came from, over a different batch, cut short and malformed. Answers
+// whether some batch was recorded and some replay diverged.
+fn journals(inout t: Twins) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mixes = [
+        [SPIN, SPIN, SPIN],
+        [HAPPY, SPIN, LEAK_LEND],
+        [DROP_WHILE_LENT, SPIN, DOUBLE_DROP],
+        [FOREVER, SPIN, LEND_UNLEND_DROP],
+    ];
+    let quanta = [QUANTA[2], QUANTA[3]];
+    let mut recorded: u64 = 0;
+    let mut diverged: u64 = 0;
+    for m in 0..mixes.len() {
+        let mix = mixes[m];
+        let next = mixes[(m +% 1) % 4];
+        for q in 0..quanta.len() {
+            for s in 0..SEEDS.len() {
+                let text = record_both(
+                    inout t,
+                    in mix[0..mix.len()],
+                    quanta[q],
+                    DEADLINES[3],
+                    SEEDS[s],
+                    JOURNAL_EVENTS,
+                );
+                if text.len() > 0 {
+                    recorded = recorded +% 1;
+                }
+                let same = replay_both(
+                    inout t,
+                    in text.as_slice(),
+                    in mix[0..mix.len()],
+                    quanta[q],
+                    DEADLINES[3],
+                    JOURNAL_EVENTS,
+                );
+                note(inout t.differences, same == 0);
+                diverged = diverged
+                    +% replay_both(
+                        inout t,
+                        in text.as_slice(),
+                        in next[0..next.len()],
+                        quanta[q],
+                        DEADLINES[3],
+                        JOURNAL_EVENTS,
+                    );
+            }
+        }
+        // Guests that expire while queued still settle their tasks.
+        let expired = record_both(
+            inout t,
+            in mix[0..mix.len()],
+            QUANTA[2],
+            DEADLINES[2],
+            SEEDS[1],
+            JOURNAL_EVENTS,
+        );
+        // A trace with room for one slice cancels the rest.
+        let short = record_both(
+            inout t,
+            in mix[0..mix.len()],
+            QUANTA[1],
+            DEADLINES[3],
+            SEEDS[2],
+            1,
+        );
+        note(inout t.differences, short.len() == 0);
+        let _ = replay_both(
+            inout t,
+            in expired.as_slice(),
+            in mix[0..mix.len()],
+            QUANTA[1],
+            DEADLINES[3],
+            1,
+        );
+    }
+    let refused = [
+        "{}",
+        "{\"version\":2,\"seed\":0,\"events\":[]}",
+        "{\"version\":1,\"seed\":0,\"events\":[{\"Unknown\":{\"task\":1}}]}",
+        "{\"version\":1,\"seed\":0,\"events\":[]}",
+    ];
+    let spins = [SPIN, SPIN, SPIN];
+    for i in 0..refused.len() {
+        let source: Str = refused[i];
+        let _ = replay_both(
+            inout t,
+            in source.as_bytes(),
+            in spins[0..spins.len()],
+            QUANTA[2],
+            DEADLINES[3],
+            JOURNAL_EVENTS,
+        );
+    }
+    // A batch that was cancelled cannot be recorded.
+    let ids = admit_three(inout t, in spins[0..spins.len()], QUANTA[2], DEADLINES[3]);
+    cancel_both(inout t);
+    let mut ours = events(1);
+    let mut theirs = events(1);
+    let a = port_record(inout t.port, SEEDS[1], inout ours.as_slice_mut());
+    let b = host_record(inout t.host, SEEDS[1], inout theirs.as_slice_mut());
+    match a {
+        Result::Ok(_) => note(inout t.differences, false),
+        Result::Err(status) => match b {
+            Result::Ok(_) => note(inout t.differences, false),
+            Result::Err(other) => note(inout t.differences, status == other),
+        },
+    }
+    retire(inout t, in ids[0..ids.len()]);
+    recorded > 0 && diverged > 0
+}
+
+// A host whose guests expire after `slices` dispatches.
+fn epochs(in guest: Slice[u8], slices: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut t = match epoch_twins(in guest, slices) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    let spins = [SPIN, SPIN, FOREVER];
+    batch(inout t, in spins[0..spins.len()], QUANTA[1], DEADLINES[3], MOST_DISPATCHES);
+    batch(inout t, in spins[0..spins.len()], QUANTA[2], DEADLINES[3], MOST_DISPATCHES);
+    close(inout t)
+}
+
+fn epoch_twins(in guest: Slice[u8], slices: u64) -> Result[Twins, u64]
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let port = wasm_epoch_host(in guest, CAPACITY, slices);
+        let mut host = nexus_epoch_host(CAPACITY, slices);
+        let _ = nexus_register(inout host, in guest);
+        Result::Ok[Twins, u64](Twins { port, host, differences: 0 })
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Twins, u64](e),
+    }
+}
+
+// A start function that traps and a guest without `run` roll back what they
+// made.
+fn startups(inout t: Twins, in trapping: Slice[u8], in silent: Slice[u8])
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    refused_startup(inout t, in trapping);
+    refused_startup(inout t, in silent);
+}
+
+pub fn main() -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let guest = include_str("data/blob_plugin.wat");
+    let trapping = include_str("data/ctor_then_trap.wat");
+    let silent = include_str("data/ctor_no_run.wat");
+    let mut t = match twins(in guest.as_bytes(), CAPACITY) {
+        Result::Ok(made) => made,
+        Result::Err(_) => return 1,
+    };
+    scenarios(inout t);
+    if t.differences != 0 {
+        return 2;
+    }
+    exhaustion(inout t);
+    if t.differences != 0 {
+        return 3;
+    }
+    budgets(inout t);
+    if t.differences != 0 {
+        return 4;
+    }
+    startups(inout t, in trapping.as_bytes(), in silent.as_bytes());
+    if t.differences != 0 {
+        return 5;
+    }
+    batches(inout t);
+    refusals(inout t);
+    if !journals(inout t) || t.differences != 0 {
+        return 13;
+    }
+    if close(inout t) != 0 {
+        return 6;
+    }
+    let limits = [1, 4, 40];
+    for i in 0..limits.len() {
+        if epochs(in guest.as_bytes(), limits[i]) != 0 {
+            return 7;
+        }
+    }
+    ring_scenarios()
+}

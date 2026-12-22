@@ -87,7 +87,7 @@ impl Abi for crate::port_types::ForkFault {
             crate::port_types::ForkFault::EmptyImage => {
                 out[0] = 0;
             }
-            crate::port_types::ForkFault::Budget => {
+            crate::port_types::ForkFault::ForkBudget => {
                 out[0] = 1;
             }
             crate::port_types::ForkFault::InvalidLayout => {
@@ -104,7 +104,7 @@ impl Abi for crate::port_types::ForkFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::ForkFault::EmptyImage,
-            1 => crate::port_types::ForkFault::Budget,
+            1 => crate::port_types::ForkFault::ForkBudget,
             2 => crate::port_types::ForkFault::InvalidLayout,
             3 => crate::port_types::ForkFault::TicketMismatch,
             4 => crate::port_types::ForkFault::AlreadyReseeded,
@@ -188,16 +188,16 @@ impl Abi for crate::port_types::MemFault {
             crate::port_types::MemFault::NoRegions => {
                 out[0] = 0;
             }
-            crate::port_types::MemFault::TooManyRegions => {
+            crate::port_types::MemFault::MemTooManyRegions => {
                 out[0] = 1;
             }
             crate::port_types::MemFault::EmptyRegion => {
                 out[0] = 2;
             }
-            crate::port_types::MemFault::Unaligned => {
+            crate::port_types::MemFault::MemUnaligned => {
                 out[0] = 3;
             }
-            crate::port_types::MemFault::Overflow => {
+            crate::port_types::MemFault::MemOverflow => {
                 out[0] = 4;
             }
             crate::port_types::MemFault::Overlap => {
@@ -216,10 +216,10 @@ impl Abi for crate::port_types::MemFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::MemFault::NoRegions,
-            1 => crate::port_types::MemFault::TooManyRegions,
+            1 => crate::port_types::MemFault::MemTooManyRegions,
             2 => crate::port_types::MemFault::EmptyRegion,
-            3 => crate::port_types::MemFault::Unaligned,
-            4 => crate::port_types::MemFault::Overflow,
+            3 => crate::port_types::MemFault::MemUnaligned,
+            4 => crate::port_types::MemFault::MemOverflow,
             5 => crate::port_types::MemFault::Overlap,
             6 => crate::port_types::MemFault::TooLarge,
             7 => crate::port_types::MemFault::OutOfBounds { gpa: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
@@ -284,7 +284,7 @@ impl Abi for crate::port_types::PackedFault {
             crate::port_types::PackedFault::Limit => {
                 out[0] = 0;
             }
-            crate::port_types::PackedFault::Overflow => {
+            crate::port_types::PackedFault::RingOverflow => {
                 out[0] = 1;
             }
             crate::port_types::PackedFault::Full => {
@@ -313,7 +313,7 @@ impl Abi for crate::port_types::PackedFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::PackedFault::Limit,
-            1 => crate::port_types::PackedFault::Overflow,
+            1 => crate::port_types::PackedFault::RingOverflow,
             2 => crate::port_types::PackedFault::Full,
             3 => crate::port_types::PackedFault::NotAvailable,
             4 => crate::port_types::PackedFault::IncompleteChain,
@@ -852,7 +852,7 @@ impl Abi for crate::port_types::VqFault {
             crate::port_types::VqFault::Limit => {
                 out[0] = 0;
             }
-            crate::port_types::VqFault::Overflow => {
+            crate::port_types::VqFault::RingOverflow => {
                 out[0] = 1;
             }
             crate::port_types::VqFault::Full => {
@@ -908,7 +908,7 @@ impl Abi for crate::port_types::VqFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::VqFault::Limit,
-            1 => crate::port_types::VqFault::Overflow,
+            1 => crate::port_types::VqFault::RingOverflow,
             2 => crate::port_types::VqFault::Full,
             3 => crate::port_types::VqFault::IncompleteChain,
             4 => crate::port_types::VqFault::UnsupportedFlags,
@@ -3224,6 +3224,8 @@ pub const KVM_MEM_READONLY: u32 = 2;
 
 pub const MAP_BYTES: u64 = 24;
 
+pub const MAX_HOT_PAGES: u64 = 1048576;
+
 pub const MAX_PHDRS: u64 = 64;
 
 pub const MEMMAP_GPA: u64 = 28672;
@@ -3246,6 +3248,50 @@ pub const MMIO_DO_READY_ON: u64 = 4;
 
 pub const MMIO_DO_RESET: u64 = 2;
 
+pub const MMIO_E_CONFIGURED_WHILE_READY: u64 = 23;
+
+pub const MMIO_E_CONFIG_OUT_OF_RANGE: u64 = 29;
+
+pub const MMIO_E_DEVICE_NEEDS_RESET: u64 = 30;
+
+pub const MMIO_E_DRIVER_FAILED: u64 = 31;
+
+pub const MMIO_E_DRIVER_OK_WITHOUT_FEATURES_OK: u64 = 26;
+
+pub const MMIO_E_DRIVER_SET_NEEDS_RESET: u64 = 27;
+
+pub const MMIO_E_FEATURES_AFTER_FEATURES_OK: u64 = 28;
+
+pub const MMIO_E_INVALID_QUEUE: u64 = 21;
+
+pub const MMIO_E_INVALID_QUEUE_RESET: u64 = 34;
+
+pub const MMIO_E_INVALID_QUEUE_SIZE: u64 = 22;
+
+pub const MMIO_E_NOTIFY_BEFORE_DRIVER_OK: u64 = 32;
+
+pub const MMIO_E_OUT_OF_WINDOW: u64 = 17;
+
+pub const MMIO_E_QUEUE_NOT_READY: u64 = 33;
+
+pub const MMIO_E_READY_BEFORE_FEATURES_OK: u64 = 24;
+
+pub const MMIO_E_READ_ONLY: u64 = 18;
+
+pub const MMIO_E_STATUS_REGRESSION: u64 = 25;
+
+pub const MMIO_E_UNSUPPORTED: u64 = 20;
+
+pub const MMIO_E_WIDTH: u64 = 16;
+
+pub const MMIO_E_WRITE_ONLY: u64 = 19;
+
+pub const MMIO_FLUSHED_INTERRUPT: u64 = 1;
+
+pub const MMIO_FLUSHED_QUIET: u64 = 0;
+
+pub const MMIO_FLUSH_FAILED: u64 = 2;
+
 pub const MMIO_F_EVENT_IDX: u64 = 536870912;
 
 pub const MMIO_F_INDIRECT_DESC: u64 = 268435456;
@@ -3263,6 +3309,10 @@ pub const MMIO_KIND_MASK: u64 = 255;
 pub const MMIO_OK: u64 = 0;
 
 pub const MMIO_PAYLOAD_SHIFT: u32 = 8;
+
+pub const MMIO_QUEUE_SIZE_BYTES: u64 = 2;
+
+pub const MMIO_QUEUE_SIZE_HIGH_SHIFT: u32 = 8;
 
 pub const MMIO_STATUS_DRIVER_OK: u32 = 4;
 
@@ -3364,11 +3414,35 @@ pub const VSOCK_ACT_MESSAGE: u64 = 3;
 
 pub const VSOCK_ACT_MESSAGE_EOR: u64 = 4;
 
+pub const VSOCK_ACT_NONE: u64 = 0;
+
 pub const VSOCK_ACT_PARTIAL: u64 = 2;
 
 pub const VSOCK_ACT_REMOVED: u64 = 5;
 
 pub const VSOCK_ACT_STREAM: u64 = 1;
+
+pub const VSOCK_CONN_CONNECTED: u8 = 2;
+
+pub const VSOCK_CONN_CONNECTING: u8 = 1;
+
+pub const VSOCK_CONN_NONE: u8 = 0;
+
+pub const VSOCK_E_NOT_CONNECTED: u8 = 4;
+
+pub const VSOCK_E_NO_SUCH_CONNECTION: u8 = 3;
+
+pub const VSOCK_E_OK: u8 = 0;
+
+pub const VSOCK_E_OUTBOX_FULL: u8 = 6;
+
+pub const VSOCK_E_PORT_IN_USE: u8 = 2;
+
+pub const VSOCK_E_TOO_MANY_CONNECTIONS: u8 = 5;
+
+pub const VSOCK_E_WOULD_BLOCK: u8 = 8;
+
+pub const VSOCK_E_WRONG_TYPE: u8 = 7;
 
 pub const VSOCK_F_SEQPACKET: u64 = 2;
 
@@ -3381,6 +3455,8 @@ pub const VSOCK_HOST_CID: u64 = 2;
 pub const VSOCK_MAX_CONNECTIONS: u64 = 1024;
 
 pub const VSOCK_MAX_QUEUED_MESSAGES: u64 = 256;
+
+pub const VSOCK_NONE: u64 = 18446744073709551615;
 
 pub const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
 

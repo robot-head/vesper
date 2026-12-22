@@ -12,8 +12,7 @@ checking, relational optimization, reference row execution, vectorized
 execution (single-table plans and hash/nested-loop joins, with AoSoA tile
 output), recoverable slotted-page/pin slices, a durable write-ahead-logged
 record store, and a transactional B+Tree table store with MVCC snapshot
-isolation (`store::Store`) of [manuscript §35](../../docs/manuscript/README.md). Its only dependency is
-`vesper-simd` (for the selection-mask counting kernel). It is **not** a source
+isolation (`store::Store`) of [manuscript §35](../../docs/manuscript/README.md). It is **not** a source
 `@sql` macro, WASI component, or compiler integration: source `@sql` remains a
 Forge-macro step, and nothing here is reachable from Vesper source. `durable::Db`
 holds opaque records; `store::Store` holds typed SQL tables
@@ -301,7 +300,13 @@ lifetime, so a second open of the same directory fails with
 `packages/vesper-quarry-device` (`@vesper/quarry-device`) is `FsDevice` in
 Vesper, with `DirectMode` `Off`, `Prefer` and `Require` (block-aligned
 data-file reads and writes through an `O_DIRECT` handle and page aligned
-scratch memory); `tests/vesper_device.rs` runs generated scripts of reads,
+scratch memory). Its system calls are `packages/vesper-quarry-os`
+(`@vesper/quarry-os`): the C library on Linux and macOS, where `sync` is
+`fsync` and `fcntl(F_FULLFSYNC)`, and `kernel32` on Windows, where the lock is
+`LockFileEx`, `sync` is `FlushFileBuffers` and no directory is flushed, as
+`std::fs` does. A relative path too long for `MAX_PATH` is not rewritten on
+Windows. `tests/platform/quarry-device` checks the device and a recovery of the
+durable store on macOS and Windows; `tests/vesper_device.rs` runs generated scripts of reads,
 writes, truncations, syncs, reopenings (including `O_DIRECT` ones) and locked
 second opens on both and requires equal results, lengths and file bytes. Its
 `SimDevice` twin is checked by `tests/vesper_sim_device.rs` on generated
@@ -461,10 +466,7 @@ binding, so cells are read in place from the encoded data and no value is
 copied; predicates evaluate as whole-batch loops into three-valued byte
 masks (Kleene AND/OR/NOT, IS [NOT] NULL, NULL constants), and comparisons of
 a column against a constant run as branch-free loops. The selected rows of
-each batch answer `COUNT(*)`/`COUNT(col)`. `VectorEngine` keeps the batch
-size and `count_ones`, which counts a byte mask with the `vesper-simd`
-Baseline128 JIT scanner when `VectorEngine::detect()` finds it
-(`simd_active()`), otherwise portably.
+each batch answer `COUNT(*)`/`COUNT(col)`. `VectorEngine` holds the batch size.
 
 Results (rows, order and column definitions) equal the row executor's;
 `work` counts batch cells and is not comparable.

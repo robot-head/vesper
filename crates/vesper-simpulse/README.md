@@ -1,6 +1,6 @@
 # SimPulse deterministic kernel
 
-The kernel is the Vesper package in `vesper/`; the Rust in `src/` is the public API and the token and payload ownership around it, forwarding to the Vesper build through `src/ported.rs`.
+The kernel is the Vesper package in [`packages/vesper-simpulse`](../../packages/vesper-simpulse/src/lib.ves); the Rust in `src/` is the public API and the token and payload ownership around it, forwarding to the Vesper build through `src/ported.rs`.
 
 This crate supplies the execution-model-independent part of [manuscript §14.6](../../docs/manuscript/README.md): seeded task selection, a virtual clock, completion ownership, cancellation requests, and versioned event replay. It executes no Vesper instructions or host system calls.
 
@@ -38,6 +38,8 @@ The virtual clock starts at zero and advances only when no task can run and no t
 `park_io` retains its payload until `complete_io` receives the actual completion. `schedule_io` injects delayed success, failure, or cancellation outcomes. An explicit completion cancels any delayed injection for that ID. `request_cancel` only records a flag; it never manufactures a completion or releases a parked continuation. A successful I/O result may therefore win a cancellation race. Completion IDs are never reused within a simulator; stale, duplicate, and timer-as-I/O completions are rejected without changing ownership. IDs are instance-scoped logical addresses, not security capabilities.
 
 To replay a run, construct `Simulator::replay(journal)`, execute the same embedding actions with new owned payloads, then call `finish_replay()`. Replay re-computes seeded scheduling choices and checks every committed event. Batch validation occurs before advancing time or moving payloads; a mismatch leaves the simulator intact. `finish_replay()` verifies consumption of the recorded prefix; separately check `is_complete()` if the journal is intended to describe a terminated program. Version 1 fixes the PRNG, task ordering, and event schema. JSON parsing rejects unsupported versions and unknown fields. Journals carry no payloads or pointers and provide reproducibility, not authentication.
+
+Vesper programs read and write the same JSON with `read_journal` and `put_journal` from [`@vesper/simpulse-journal`](../../packages/vesper-simpulse-journal/src/lib.ves).
 
 The embedder must return every checked-out token. Rust can drop a token, panic, or retain it forever; this API is not itself a proof of Vesper's linear exhaustion theorem. The language checker and a runtime adapter must enforce the stronger source-level protocol.
 
