@@ -4562,7 +4562,7 @@ Because `Async`, `Scope`, `Net`, `Storage`, `Clock`, and `Cancel` are ordinary l
 
 === 15.7 Self-Hosted Scheduler Core and `.vsys` Reactor Boundary (`@vesper/pulse`)
 <ch-14-7>
-In the self-hosted runtime, `@vesper/simpulse` is pure Vesper, `vesper-fiber-abi` provides the System V, AAPCS64, and Win64 stack-switching assembly via package `objects`, and `@vesper/pulse` (`crates/vesper-pulse/vesper`) implements the per-core `PulseWorkerShard` run queues, hot LIFO slot, timer wheel, and reactor driver in Vesper over `.vsys` bindings to Linux `io_uring`/`epoll`, macOS `kqueue`, and Windows IOCP with `Pinned[T]` ring memory. Each `FiberHeader` tracks its current lifecycle state (`Running`, `ParkedOnIo`, `Completed`) in debug and telemetry builds so double-resumption or premature slab recycling traps immediately.
+In the self-hosted runtime, `@vesper/simpulse` is pure Vesper, `vesper-fiber-abi` provides the System V, AAPCS64, and Win64 stack-switching assembly in a `.vasm` file, and `@vesper/pulse` (`crates/vesper-pulse/vesper`) implements the per-core `PulseWorkerShard` run queues, hot LIFO slot, timer wheel, and reactor driver in Vesper over `.vsys` bindings to Linux `io_uring`/`epoll`, macOS `kqueue`, and Windows IOCP with `Pinned[T]` ring memory. Each `FiberHeader` tracks its current lifecycle state (`Running`, `ParkedOnIo`, `Completed`) in debug and telemetry builds so double-resumption or premature slab recycling traps immediately.
 
 
 == 16. Vesper Bridge: Zero-Copy Wire Layouts and Isolated FFI
