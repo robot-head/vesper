@@ -301,6 +301,12 @@ exercise the Vesper packages through their generated native bindings.
   through Pulse and uses the Vesper TLS client with a pinned certificate,
   public key and ALPN `h2`. The tonic loopback peers receive OTAP logs and
   OTLP traces, metrics and logs.
+* `vesper/tls` (`@vesper/tls-server`) is a sans-I/O TLS 1.3 server for TCP,
+  with optional client certificates: TLS_AES_128_GCM_SHA256 with x25519, no
+  resumption and no HelloRetryRequest. Its client is `@vesper/flux-tls`, which
+  answers a certificate request through `tls_feed_identified`. Keys are
+  PKCS#8 PEM. `tests/executable/beacon-tls` runs the two ends against each
+  other and feeds the server hellos recorded from OpenSSL.
 * `vesper/transport` runs `vesper/grpc` over TCP on Linux and macOS, without
   TLS. `server` has a receiver: `receiver_listen`, then `receiver_step` in a
   loop and `receiver_take` for what arrived, a decoded batch for each OTAP
