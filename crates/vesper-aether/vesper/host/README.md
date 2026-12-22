@@ -772,7 +772,10 @@ plans for Rust callers.
 
 The Rust KVM oracle uses `kvm-ioctls` and `kvm-bindings`. The Cargo
 feature still includes both dependencies pending separate cleanup.
-Linux AArch64 userfaultfd and the separate Windows WHPX backend are Rust.
+The crate serves Linux AArch64 userfaultfd and its Windows WHPX backend in
+Rust. For Vesper callers, this package's userfaultfd calls use the system call
+number of the running architecture, x86-64 or AArch64, and
+`@vesper/aether-whpx` covers Windows.
 The Vesper hardware RNG packages cover RDRAND and RNDR on their supported
 targets. The `@vesper/aether-entropy` packages gather OS entropy and mix both
 sources for x86-64 and AArch64; the crate's clone entropy uses Vesper on
