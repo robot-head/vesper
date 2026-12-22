@@ -1,6 +1,7 @@
 """Prepare dependencies and run hardware and interop checks on CI."""
 
-load("./lib/bazel_exec.axl", "executable")
+load("./goldens.axl", "catch_device_mutants")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 
 # The Stage 2 compiler that emits the §14 source fixture's selected entry
@@ -240,33 +241,45 @@ def gpu_validation_result(output, status, tell):
         return 1
     return 0
 
-_GPU_TARGETS = ["//crates/vesper-gpu-compute/..."]
+# The packages whose checks run on a Vulkan device.
+_GPU_PACKAGES = ["tests/gpu/compute"]
 _GPU_VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
+# The compiler the device checks build with, when not the Bazel-built one.
+_GPU_COMPILER_VARIABLE = "VESPER_GOLDEN_BINARY"
 
+# Builds each device package and runs it under the validation layer, whose
+# messages land in the output, then runs the package's planted bugs.
 def _validate_gpu(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
-    path = root + "/validation.log"
-    bazel = ctx.std.env.var("BAZEL") or "bazel"
-    flags = (ctx.std.env.var("BAZEL_FLAGS") or "").split()
-    # The test logs carry the validation layer's messages, so print all of
-    # them, and run the tests one at a time as the layer reports per device.
-    argv = ["test"] + flags + [
-        "--nocache_test_results",
-        "--test_output=all",
-        "--test_env=VK_INSTANCE_LAYERS=" + _GPU_VALIDATION_LAYER,
-        "--test_env=VESPER_GPU_REQUIRE",
-        "--test_env=VESPER_GPU_DEVICE",
-        "--test_arg=--nocapture",
-        "--test_arg=--test-threads=1",
-    ] + _GPU_TARGETS
-    result = command(ctx, bazel, argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    output = result.stdout + result.stderr
-    ctx.std.fs.write(path, output)
-    return gpu_validation_result(output, exit_code(result.status), ctx.std.io.stdout.write)
+    vesper = ctx.std.env.var(_GPU_COMPILER_VARIABLE) or executable(ctx, root, VESPER)
+    output = ""
+    status = 0
+    for package in _GPU_PACKAGES:
+        stage = scratch_dir(ctx, "vesper-gpu-")
+        binary = stage + "/checks"
+        build = command(ctx, vesper, ["build", package, "-o", binary], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not build.status.success:
+            output += build.stdout + build.stderr
+            status = exit_code(build.status)
+            break
+        environment = {"VESPER": vesper, "VESPER_REPO": root, "VK_INSTANCE_LAYERS": _GPU_VALIDATION_LAYER}
+        result = command(ctx, binary, [], root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+        output += result.stdout + result.stderr
+        status = exit_code(result.status)
+        if status:
+            break
+    ctx.std.fs.write(root + "/validation.log", output)
+    verdict = gpu_validation_result(output, status, ctx.std.io.stdout.write)
+    if verdict:
+        return verdict
+    errors = catch_device_mutants(ctx, vesper, root, _GPU_PACKAGES)
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    return 1 if errors else 0
 
 validate_gpu = task(
     kind = "validate-gpu",
     group = ["ci"],
-    summary = "Run GPU tests and reject validation layer errors",
+    summary = "Run the Vulkan device checks under the validation layer, then their planted bugs",
     implementation = _validate_gpu,
 )
