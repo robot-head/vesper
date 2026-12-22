@@ -30,7 +30,8 @@ fn main() {
     port.build();
 }
 
-/// The library's files in order: one per Rust module, the larger ones split by topic so that each stays
+/// The library's files in order (mirrored as `TCP_PARTS` in BUILD.bazel):
+/// one per Rust module, the larger ones split by topic so that each stays
 /// under the formatter's 8192-token cap.
 const PARTS: &[&str] = &[
     "int",
@@ -52,7 +53,8 @@ const PARTS: &[&str] = &[
     "conn_emit",
 ];
 
-/// The divergence check: one wrong line per ported module. Each must make the tests that cover its module fail.
+/// The divergence check: one wrong line per ported module (mirrored in
+/// BUILD.bazel). Each must make the tests that cover its module fail.
 #[cfg(feature = "vesper-port-divergent")]
 const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // seq.rs: `>=` in sequence space becomes `>`.

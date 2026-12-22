@@ -11,9 +11,11 @@ builds or runs it, so the root `Cargo.lock` and the Bazel graph do not carry `qu
 | --- | --- |
 | `vesper-warp` | the Rust Warp QUIC endpoint and its packet, recovery and stream layers over `packages/vesper-warp` and `packages/vesper-warp-streams` |
 | `vesper-warp-bbr`, `-crypto`, `-tls`, `-umem` | the Rust hosts of the Vesper packages of the same names |
-| `vesper-warp-shard`, `-tcp`, `-wheel` | connection tiles and RSS steering, the sans-I/O TCP endpoint and the timing wheel; their Vesper sources are in each crate's `vesper/` directory |
 | `prism-h3` (`oracle-prism-h3`) | the Rust Warp endpoint and `quinn-proto` as peers of the Prism H3 endpoint, and the adapter that serves HTTP/3 over the Rust Warp endpoint |
 | `warp-tls` (`oracle-warp-tls`) | rustls, `quinn-proto` and the Rust Warp stack as peers of the Vesper TLS, BBR, cache and retry libraries |
+
+The Warp connection tiles, TCP endpoint and timing wheel are `crates/vesper-warp-shard`, `-tcp` and
+`-wheel` of the root workspace, which CI builds and tests. `vesper-warp` uses them by path.
 
 ## Suites
 
