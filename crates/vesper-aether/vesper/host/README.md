@@ -776,7 +776,9 @@ Linux AArch64 userfaultfd and the separate Windows WHPX backend are Rust.
 The Vesper hardware RNG packages cover RDRAND and RNDR on their supported
 targets. On Linux x86-64 the Vesper path also gathers OS entropy and mixes
 both sources; other platforms use Rust for that step. Fork and CAS
-orchestration, VMM thread setup and seccomp installation involve Rust.
+orchestration, VMM thread setup and seccomp installation involve Rust in the
+crate. `@vesper/aether-seccomp` (Linux) holds the VMM profile, installs it and
+runs work on a thread under it for Vesper callers.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
