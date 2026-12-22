@@ -4244,7 +4244,7 @@ In the self-hosted runtime, `@vesper/alloc` (`crates/vesper-alloc/vesper`) and `
 <ch-13>
 #chapter-deck[Instruction-Set Capabilities, Fixed and Scalable Vectors, and Equivalence Checks]
 
-*Vesper Vector* (`@vesper/simd` / `@vesper-std/simd`, in `crates/vesper-simd/vesper`) handles fixed-width and scalable single-instruction, multiple-data (SIMD) operations. Target instruction sets include `SSE4.2`, `AVX2`, and `AVX-512` / `AVX10` on `x86_64`; `NEON` and `SVE2` on `AArch64`; and `RVV v1.0` on `RISC-V`. The design represents instruction-set availability as a lexical capability (`eff [Isa[P]]`) and combines e-graph optimization with Lean 4 equivalence checks. Its research influences include #link("https://github.com/bytecodealliance/wasmtime/blob/main/cranelift/isle/veri/README.md")[_VeriISLE_] (ASPLOS 2024), _Guided Equality Saturation_ (Koehler et al., POPL 2024), and _Verified Equality Saturation to SIMD in Lean 4_ (2026).
+*Vesper Vector* (`@vesper/simd` / `@vesper-std/simd`, in `packages/vesper-simd`) handles fixed-width and scalable single-instruction, multiple-data (SIMD) operations. Target instruction sets include `SSE4.2`, `AVX2`, and `AVX-512` / `AVX10` on `x86_64`; `NEON` and `SVE2` on `AArch64`; and `RVV v1.0` on `RISC-V`. The design represents instruction-set availability as a lexical capability (`eff [Isa[P]]`) and combines e-graph optimization with Lean 4 equivalence checks. Its research influences include #link("https://github.com/bytecodealliance/wasmtime/blob/main/cranelift/isle/veri/README.md")[_VeriISLE_] (ASPLOS 2024), _Guided Equality Saturation_ (Koehler et al., POPL 2024), and _Verified Equality Saturation to SIMD in Lean 4_ (2026).
 
 === 14.1 Core SIMD Safety, Portability, and Predication Guarantees
 <ch-13-1>
@@ -4327,7 +4327,7 @@ theorem maskCount_block (c : Word) (chunk : Vec16) (d : Byte) (bytes : List Byte
 
 === 14.5 Self-Hosted SIMD Profile and Lowering Engine (`@vesper/simd`)
 <ch-13-5>
-`@vesper/simd` (`crates/vesper-simd/vesper`) and `packages/vesper-codegen-simd` implement profile capability dispatch (`Baseline128` for `x86_64` SSE4.2 and `AArch64` NEON, `Avx2`, `Avx512`, and portable strip-mining syntheses for `Sve2` and `Rvv1`), active tail-mask computation (`Mask::active`), and `Baseline128` byte-class scanners directly in Vesper. Fixed-width `128`/`256`/`512`-bit vectors lower to native SIMD instructions through Cranelift and `@vesper/cranelift-native`, while scalable `Sve2`/`Rvv1` profiles strip-mine over fixed-width vector quanta until dedicated VLA machine encoders land.
+`@vesper/simd` (`packages/vesper-simd`) and `packages/vesper-codegen-simd` implement profile capability dispatch (`Baseline128` for `x86_64` SSE4.2 and `AArch64` NEON, `Avx2`, `Avx512`, and portable strip-mining syntheses for `Sve2` and `Rvv1`), active tail-mask computation (`Mask::active`), and `Baseline128` byte-class scanners directly in Vesper. Fixed-width `128`/`256`/`512`-bit vectors lower to native SIMD instructions through Cranelift and `@vesper/cranelift-native`, while scalable `Sve2`/`Rvv1` profiles strip-mine over fixed-width vector quanta until dedicated VLA machine encoders land.
 
 
 == 15. Vesper Pulse: Asynchronous Fiber Runtime and Deterministic Simulation
