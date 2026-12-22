@@ -138,6 +138,12 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "seccomp_package",
+            directory = "vesper/seccomp",
+            deps = ["//crates/vesper-aether:core_package"],
+            vsys = ["seccomp-linux.vsys"],
+        ),
+        struct(
             name = "snapshot_package",
             directory = "vesper/snapshot",
         ),
