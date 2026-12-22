@@ -812,13 +812,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-tempest": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-tempest:package"],
-        ),
-    ],
     "crates/vesper-tensor": [
         struct(
             name = "port_package",
