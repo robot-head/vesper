@@ -781,6 +781,8 @@ crate. `@vesper/aether-seccomp` (Linux) holds the VMM profile, installs it and
 runs work on a thread under it for Vesper callers.
 `@vesper/aether-lazy` serves a region whose pages are produced on demand:
 it forks a process that runs `serve_missing` against the caller's source.
+`@vesper/aether-mapped` seals a snapshot into a memfd and maps it into each
+clone, whose pages are served in place with `serve_minor`.
 `@vesper/aether-whpx` runs the port-write guest on the Windows Hypervisor
 Platform.
 

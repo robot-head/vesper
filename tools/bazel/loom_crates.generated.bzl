@@ -119,6 +119,17 @@ LOOM_CRATES = {
             vsys = ["lazy-linux.vsys"],
         ),
         struct(
+            name = "mapped_package",
+            directory = "vesper/mapped",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:fork_package",
+                "//crates/vesper-aether:host_package",
+                "//crates/vesper-aether:lazy_package",
+            ],
+            vsys = ["mapped-linux.vsys"],
+        ),
+        struct(
             name = "memory_package",
             directory = "vesper/memory",
             deps = [

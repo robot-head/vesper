@@ -188,7 +188,7 @@ impl Abi for crate::port_types::MemFault {
             crate::port_types::MemFault::NoRegions => {
                 out[0] = 0;
             }
-            crate::port_types::MemFault::TooManyRegions => {
+            crate::port_types::MemFault::MemTooManyRegions => {
                 out[0] = 1;
             }
             crate::port_types::MemFault::EmptyRegion => {
@@ -216,7 +216,7 @@ impl Abi for crate::port_types::MemFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::MemFault::NoRegions,
-            1 => crate::port_types::MemFault::TooManyRegions,
+            1 => crate::port_types::MemFault::MemTooManyRegions,
             2 => crate::port_types::MemFault::EmptyRegion,
             3 => crate::port_types::MemFault::MemUnaligned,
             4 => crate::port_types::MemFault::MemOverflow,

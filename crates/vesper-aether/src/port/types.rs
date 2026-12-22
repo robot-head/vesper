@@ -355,7 +355,7 @@ impl From<SeccompFault> for crate::seccomp::SeccompError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemFault {
     NoRegions,
-    TooManyRegions,
+    MemTooManyRegions,
     EmptyRegion,
     MemUnaligned,
     MemOverflow,
@@ -369,7 +369,7 @@ impl From<MemFault> for crate::guest_mem::MemError {
         use crate::guest_mem::MemError as M;
         match e {
             MemFault::NoRegions => M::NoRegions,
-            MemFault::TooManyRegions => M::TooManyRegions,
+            MemFault::MemTooManyRegions => M::TooManyRegions,
             MemFault::EmptyRegion => M::EmptyRegion,
             MemFault::MemUnaligned => M::Unaligned,
             MemFault::MemOverflow => M::Overflow,
