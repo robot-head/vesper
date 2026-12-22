@@ -5,7 +5,17 @@
 //   1 = LOCKED     (owned, no known parked waiters; unlock skips `Park::wake_one`)
 //   2 = CONTENDED  (owned, one or more waiters may be parked; unlock wakes one)
 
-use self::{NO_TIMEOUT_NS, Park, run_with_sim_park};
+use self::{
+    NO_TIMEOUT_NS,
+    Park,
+    os_alloc_key,
+    os_park_epoch,
+    os_park_wait,
+    os_park_wake_all,
+    os_park_wake_one,
+    os_spin_hint,
+    run_with_sim_park,
+};
 
 const RAW_MUTEX_UNLOCKED: u32 = 0;
 const RAW_MUTEX_LOCKED: u32 = 1;
@@ -137,6 +147,41 @@ impl RawMutex {
         let prev = self.state.swap(RAW_MUTEX_UNLOCKED, MemoryOrder::SeqCst);
         if prev == RAW_MUTEX_CONTENDED {
             let _ = Park::wake_one(self.wait_key);
+        }
+    }
+}
+
+// The lock on the host's own futex, for a caller with no `Park` handler around
+// it.
+impl RawMutex {
+    pub fn os_new() -> RawMutex eff [Ffi[StdSync]] {
+        RawMutex::with_key(os_alloc_key())
+    }
+
+    pub fn os_acquire(in self) -> MutexTicket eff [Ffi[StdSync]] {
+        handle Park in {
+            self.acquire()
+        } with {
+            return value => value,
+            alloc_key(resume) => resume(os_alloc_key()),
+            epoch(key, resume) => resume(os_park_epoch(key)),
+            wait(key, expected_epoch, timeout_ns, resume) => {
+                resume(os_park_wait(key, expected_epoch, timeout_ns))
+            },
+            wake_one(key, resume) => resume(os_park_wake_one(key)),
+            wake_all(key, resume) => resume(os_park_wake_all(key)),
+            spin_hint(resume) => {
+                os_spin_hint();
+                resume(())
+            },
+        }
+    }
+
+    pub fn os_unlock(in self, sink ticket: MutexTicket) eff [Ffi[StdSync]] {
+        let MutexTicket { key: _ } = ticket;
+        let prev = self.state.swap(RAW_MUTEX_UNLOCKED, MemoryOrder::SeqCst);
+        if prev == RAW_MUTEX_CONTENDED {
+            let _ = os_park_wake_one(self.wait_key);
         }
     }
 }
