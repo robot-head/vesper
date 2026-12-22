@@ -1,26 +1,12 @@
-//! Cluster-level Kafka client over [`super::wire`]: broker metadata and
-//! leaders, coordinator lookup, retries, the data and admin APIs, an
-//! idempotent / transactional producer and classic consumer-group
-//! membership.
-use super::codec::{self, Head};
-use super::wire::{
-    Conn, ConnSettings, Fail, KResult, KafkaCompression, KafkaRecord, ProducerStamp, api, code,
-    encode_batch,
-};
+//! The Kafka cluster client. Broker connections, routing, the requests and
+//! their retries are the `@vesper/flux-channel` `cluster_*` operations;
+//! this module decodes their replies and names their failures.
+use super::codec;
+use super::wire::{ConnSettings, Fail, KResult, KafkaRecord, channel_fail, new_cluster};
 use crate::Error;
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
-
-/// Coordinator kinds (FindCoordinator key_type).
-pub(crate) const GROUP: i8 = 0;
-pub(crate) const TXN: i8 = 1;
-
-/// The first pause between retries, its growth factor and its cap.
-const FIRST_BACKOFF: Duration = Duration::from_millis(20);
-const BACKOFF_FACTOR: u32 = 2;
-const MAX_BACKOFF: Duration = Duration::from_millis(500);
-/// How much longer than the rebalance timeout a group join may block.
-const JOIN_SLACK: Duration = Duration::from_secs(5);
+use crate::port::channel_binding as channel;
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// One partition's fetch result.
 #[derive(Debug)]
@@ -54,208 +40,136 @@ pub(crate) struct Committed {
 }
 
 pub(crate) struct Client {
-    settings: ConnSettings,
-    bootstrap: Vec<String>,
-    pub(crate) retry_for: Duration,
-    conns: BTreeMap<i32, Conn>,
-    brokers: BTreeMap<i32, String>,
-    leaders: BTreeMap<(String, i32), i32>,
-    coords: BTreeMap<(i8, String), i32>,
+    /// The largest decoded size of one Fetch reply's record batches.
+    max_decoded: usize,
+    /// How long an operation retries while its failure allows.
+    retry_ms: u64,
+    /// One connection per node, dialed on first use.
+    cluster: channel::Cluster,
+    /// Advertised brokers, partition leaders and coordinators.
+    routes: channel::vesper__flux_2client__Client,
+    /// Which request of the last operation failed, and the broker's message.
+    refusal: channel::Refusal,
     pub(crate) last_error: Option<String>,
 }
 
-/// Bootstrap connections use negative ids below this.
-const BOOT: i32 = -1000;
+impl Drop for Client {
+    fn drop(&mut self) {
+        channel::cluster_close(&mut self.cluster);
+    }
+}
+
+/// No retries: one attempt.
+const ONCE: u64 = 0;
 
 impl Client {
     pub(crate) fn new(settings: ConnSettings, bootstrap: Vec<String>, retry_for: Duration) -> Self {
+        let mut routes = channel::routes_new();
+        // Bootstrap ids count down in configured order; a bootstrap route
+        // holds the whole `host:port`.
+        for addr in &bootstrap {
+            channel::routes_bootstrap(&mut routes, addr.as_bytes(), 0);
+        }
         Self {
-            settings,
-            bootstrap,
-            retry_for,
-            conns: BTreeMap::new(),
-            brokers: BTreeMap::new(),
-            leaders: BTreeMap::new(),
-            coords: BTreeMap::new(),
+            cluster: new_cluster(&settings),
+            max_decoded: settings.max_response,
+            retry_ms: u64::try_from(retry_for.as_millis()).unwrap_or(u64::MAX),
+            routes,
+            refusal: channel::refusal_new(),
             last_error: None,
         }
-    }
-
-    pub(crate) fn reachable(&mut self) -> KResult<()> {
-        self.retry(|c| c.any().map(|_| ()))
     }
 
     pub(crate) fn note(&mut self, f: &Fail) {
         self.last_error = Some(f.message());
     }
 
-    /// Forget every connection (after a transport failure the stream state
-    /// is unknown).
-    pub(crate) fn reset(&mut self) {
-        self.conns.clear();
-        self.leaders.clear();
-        self.coords.clear();
+    /// The failure of the last operation. `subject` is the topic or partition
+    /// it was about; `request` names the request itself, given the broker's
+    /// message.
+    fn refused(
+        &self,
+        e: channel::ChannelError,
+        subject: &str,
+        request: impl FnOnce(&str) -> String,
+    ) -> Fail {
+        use channel::ClusterStage as S;
+        let code = match channel_fail(e) {
+            Fail::Code(code, _) => code,
+            other => return other,
+        };
+        let refusal = self.refusal.as_ref();
+        let text = refusal.message();
+        let message = String::from_utf8_lossy(text.as_slice());
+        let what = match refusal.stage() {
+            S::Request => request(&message),
+            S::Metadata => "metadata".to_string(),
+            S::Leader => format!("leader of {subject}"),
+            S::Partitions => format!("partitions of {subject}"),
+            S::Leaders => format!("leaders of {subject}"),
+            S::FindCoordinator => format!("find coordinator: {message}"),
+        };
+        Fail::Code(code, what)
     }
 
-    fn conn(&mut self, node: i32) -> KResult<&mut Conn> {
-        if !self.conns.contains_key(&node) {
-            let addr = if node <= BOOT {
-                let i = usize::try_from(BOOT - node).map_err(|_| Fail::Proto("node"))?;
-                self.bootstrap.get(i).cloned().ok_or(Fail::Proto("node"))?
-            } else {
-                self.brokers
-                    .get(&node)
-                    .cloned()
-                    .ok_or(Fail::Io(format!("unknown broker {node}")))?
-            };
-            let c = Conn::open(&addr, &self.settings)?;
-            self.conns.insert(node, c);
+    /// As [`Self::refused`], for a producer operation, which the producer
+    /// itself can also refuse.
+    fn producer_refused(
+        &self,
+        e: channel::ChannelError,
+        subject: &str,
+        request: impl FnOnce(&str) -> String,
+    ) -> Fail {
+        use channel::vesper__flux_2wire__KwErr as W;
+        match e {
+            channel::ChannelError::ChannelWire {
+                error: error @ W::WireProtocol(_),
+            } => codec::producer_fail(error, &[], "producer"),
+            e => self.refused(e, subject, request),
         }
-        self.conns.get_mut(&node).ok_or(Fail::Proto("node"))
     }
 
-    /// Any reachable broker (a known one first, then the bootstrap list).
-    fn any(&mut self) -> KResult<i32> {
-        if let Some(&n) = self.conns.keys().next() {
-            return Ok(n);
-        }
-        let mut last = Fail::Io("no bootstrap broker".into());
-        let known: Vec<i32> = self.brokers.keys().copied().collect();
-        let boot: Vec<i32> = (0..self.bootstrap.len() as i32).map(|i| BOOT - i).collect();
-        for n in known.into_iter().chain(boot) {
-            match self.conn(n) {
-                Ok(_) => return Ok(n),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
-    }
-
-    /// One request on `node`; a transport failure drops the connection.
-    pub(crate) fn call(
-        &mut self,
-        node: i32,
-        key: i16,
-        encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
-    ) -> KResult<Vec<u8>> {
-        let out = self.conn(node)?.call(key, encode);
-        if let Err(Fail::Io(_) | Fail::Proto(_)) = &out {
-            self.conns.remove(&node);
-        }
-        out
-    }
-
-    /// Run `f` until it succeeds, fails permanently, or `retry_for` passes.
-    pub(crate) fn retry<T>(&mut self, mut f: impl FnMut(&mut Self) -> KResult<T>) -> KResult<T> {
-        let deadline = Instant::now() + self.retry_for;
-        let mut backoff = FIRST_BACKOFF;
-        loop {
-            match f(self) {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    self.note(&e);
-                    if !e.retriable() || Instant::now() >= deadline {
-                        return Err(e);
-                    }
-                    if matches!(e, Fail::Io(_)) {
-                        self.reset();
-                    }
-                    if matches!(
-                        e.code(),
-                        Some(
-                            code::UNKNOWN_TOPIC_OR_PARTITION
-                                | code::LEADER_NOT_AVAILABLE
-                                | code::NOT_LEADER_OR_FOLLOWER
-                                | code::FENCED_LEADER_EPOCH
-                                | code::UNKNOWN_LEADER_EPOCH
-                        )
-                    ) {
-                        self.leaders.clear();
-                    }
-                    if e.coordinator_moved() {
-                        self.coords.clear();
-                    }
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * BACKOFF_FACTOR).min(MAX_BACKOFF);
-                }
-            }
-        }
+    pub(crate) fn reachable(&mut self) -> KResult<()> {
+        channel::cluster_reachable(&mut self.cluster, &mut self.routes, self.retry_ms)
+            .map_err(channel_fail)
     }
 
     // ------------------------------------------------------------------
-    // Metadata
+    // Metadata and admin
     // ------------------------------------------------------------------
-
-    fn refresh(&mut self, topic: &str) -> KResult<()> {
-        let node = self.any()?;
-        let body = self.call(node, api::METADATA, |h| codec::metadata_request(h, topic))?;
-        let m = codec::metadata(&body, topic);
-        // Leaders of the topic count as they are read, as before an error.
-        for (index, leader) in m.leaders {
-            self.leaders.insert((topic.to_string(), index), leader);
-        }
-        m.status?;
-        let brokers: BTreeMap<i32, String> = m.brokers.into_iter().collect();
-        for (id, addr) in brokers {
-            if self.brokers.get(&id) != Some(&addr) {
-                self.conns.remove(&id);
-            }
-            self.brokers.insert(id, addr);
-        }
-        Ok(())
-    }
-
-    fn leader(&mut self, topic: &str, partition: i32) -> KResult<i32> {
-        let key = (topic.to_string(), partition);
-        if let Some(&l) = self.leaders.get(&key) {
-            return Ok(l);
-        }
-        self.refresh(topic)?;
-        self.leaders.get(&key).copied().ok_or(Fail::Code(
-            code::UNKNOWN_TOPIC_OR_PARTITION,
-            format!("leader of {topic}/{partition}"),
-        ))
-    }
 
     pub(crate) fn partitions(&mut self, topic: &str) -> KResult<i32> {
-        self.retry(|c| {
-            c.refresh(topic)?;
-            let n = c.leaders.keys().filter(|(t, _)| t == topic).count();
-            if n == 0 {
-                return Err(Fail::Code(
-                    code::UNKNOWN_TOPIC_OR_PARTITION,
-                    format!("partitions of {topic}"),
-                ));
-            }
-            i32::try_from(n).map_err(|_| Fail::Local(Error::Overflow))
-        })
+        let count = channel::cluster_partitions(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.refused(e, topic, |_| "partitions".to_string()))?;
+        i32::try_from(count).map_err(|_| Fail::Local(Error::Overflow))
     }
 
-    // ------------------------------------------------------------------
-    // Admin
-    // ------------------------------------------------------------------
-
+    /// Create a topic and wait until every partition has a leader.
     pub(crate) fn create_topic(&mut self, topic: &str, partitions: i32) -> KResult<()> {
-        let r = self.retry(|c| {
-            let node = c.any()?;
-            let body = c.call(node, api::CREATE_TOPICS, |h| {
-                codec::create_topic_request(h, topic, partitions)
-            })?;
-            codec::create_topic(&body, topic)
-        });
-        r?;
-        // Wait until every partition has a leader.
-        self.retry(|c| {
-            c.refresh(topic)?;
-            let n = c.leaders.keys().filter(|(t, _)| t == topic).count();
-            if n < partitions as usize {
-                return Err(Fail::Code(
-                    code::LEADER_NOT_AVAILABLE,
-                    format!("leaders of {topic}"),
-                ));
-            }
-            Ok(())
-        })
+        channel::cluster_request_topic(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            i64::from(partitions),
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.refused(e, topic, |m| format!("create topic {topic}: {m}")))?;
+        channel::cluster_leaders(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            u64::try_from(partitions).unwrap_or(0),
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.refused(e, topic, |_| "leaders".to_string()))
     }
 
     pub(crate) fn delete_records(
@@ -264,17 +178,24 @@ impl Client {
         partition: i32,
         offset: i64,
     ) -> KResult<()> {
-        self.retry(|c| {
-            let node = c.leader(topic, partition)?;
-            let body = c.call(node, api::DELETE_RECORDS, |h| {
-                codec::delete_records_request(h, topic, partition, offset)
-            })?;
-            codec::delete_records(&body)
+        channel::cluster_delete_records(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            i64::from(partition),
+            offset,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| {
+            self.refused(e, &format!("{topic}/{partition}"), |_| {
+                "delete records".to_string()
+            })
         })
     }
 
     // ------------------------------------------------------------------
-    // Offsets and fetch
+    // Offsets, fetch and produce
     // ------------------------------------------------------------------
 
     /// Offset for timestamp `ts` (-2 earliest, -1 latest; latest is the last
@@ -286,12 +207,20 @@ impl Client {
         ts: i64,
         committed: bool,
     ) -> KResult<i64> {
-        self.retry(|c| {
-            let node = c.leader(topic, partition)?;
-            let body = c.call(node, api::LIST_OFFSETS, |h| {
-                codec::list_offsets_request(h, topic, partition, ts, committed)
-            })?;
-            codec::list_offsets(&body, partition)
+        channel::cluster_list_offset(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            i64::from(partition),
+            ts,
+            committed,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| {
+            self.refused(e, &format!("{topic}/{partition}"), |_| {
+                "list offsets".to_string()
+            })
         })
     }
 
@@ -303,19 +232,35 @@ impl Client {
         max_bytes: i32,
         committed: bool,
     ) -> KResult<Fetched> {
-        let max_decoded = self.settings.max_response;
-        self.retry(|c| {
-            let node = c.leader(topic, partition)?;
-            let body = c.call(node, api::FETCH, |h| {
-                codec::fetch_request(h, topic, partition, offset, max_bytes, committed)
-            })?;
-            codec::fetch(&body, partition, max_decoded, committed)
-        })
+        let body = channel::cluster_fetch(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            i64::from(partition),
+            offset,
+            i64::from(max_bytes),
+            committed,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.refused(e, &format!("{topic}/{partition}"), |_| "fetch".to_string()))?;
+        codec::fetch(&body, partition, self.max_decoded, committed)
     }
 
-    /// One produce request: the base offset, or the broker's error. A
-    /// duplicate sequence number (an idempotent retry the broker already
-    /// appended) counts as success with offset -1.
+    /// Produce a batch: the base offset. A duplicate sequence number (an
+    /// idempotent retry the broker already appended) counts as success with
+    /// offset -1.
+    pub(crate) fn produce(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        txn: Option<&str>,
+        batch: &[u8],
+    ) -> KResult<i64> {
+        self.send_batch(topic, partition, txn, batch, self.retry_ms)
+    }
+
+    /// [`Self::produce`] with one attempt.
     pub(crate) fn produce_once(
         &mut self,
         topic: &str,
@@ -323,54 +268,33 @@ impl Client {
         txn: Option<&str>,
         batch: &[u8],
     ) -> KResult<i64> {
-        let node = self.leader(topic, partition)?;
-        let body = self.call(node, api::PRODUCE, |h| {
-            codec::produce_request(h, txn, topic, partition, batch)
+        self.send_batch(topic, partition, txn, batch, ONCE)
+    }
+
+    fn send_batch(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        txn: Option<&str>,
+        batch: &[u8],
+        retry_ms: u64,
+    ) -> KResult<i64> {
+        let body = channel::cluster_produce(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            i64::from(partition),
+            txn.is_some(),
+            txn.unwrap_or("").as_bytes(),
+            batch,
+            &mut self.refusal,
+            retry_ms,
+        )
+        .map_err(|e| {
+            let subject = format!("{topic}/{partition}");
+            self.refused(e, &subject, |m| format!("produce {subject}: {m}"))
         })?;
         codec::produce(&body, topic, partition)
-    }
-
-    // ------------------------------------------------------------------
-    // Coordinators
-    // ------------------------------------------------------------------
-
-    pub(crate) fn coordinator(&mut self, kind: i8, key: &str) -> KResult<i32> {
-        if let Some(&n) = self.coords.get(&(kind, key.to_string())) {
-            return Ok(n);
-        }
-        let node = self.any()?;
-        let body = self.call(node, api::FIND_COORDINATOR, |h| {
-            codec::find_coordinator_request(h, key, kind)
-        })?;
-        let (id, addr) = codec::find_coordinator(&body)?;
-        if self.brokers.get(&id) != Some(&addr) {
-            self.conns.remove(&id);
-            self.brokers.insert(id, addr);
-        }
-        self.coords.insert((kind, key.to_string()), id);
-        Ok(id)
-    }
-
-    /// A request to the coordinator of `key`, looking it up again when it
-    /// moved. Not retried here.
-    pub(crate) fn coord_call(
-        &mut self,
-        kind: i8,
-        key: &str,
-        api_key: i16,
-        encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
-    ) -> KResult<Vec<u8>> {
-        let node = self.coordinator(kind, key)?;
-        let out = self.call(node, api_key, encode);
-        if out.is_err() {
-            self.coords.remove(&(kind, key.to_string()));
-        }
-        out
-    }
-
-    pub(crate) fn set_read_timeout(&mut self, kind: i8, key: &str, t: Duration) -> KResult<()> {
-        let node = self.coordinator(kind, key)?;
-        self.conn(node)?.set_read_timeout(t)
     }
 
     // ------------------------------------------------------------------
@@ -385,275 +309,206 @@ impl Client {
         topic: &str,
         partitions: &[i32],
     ) -> KResult<BTreeMap<i32, Committed>> {
-        self.retry(|c| {
-            let body = c.coord_call(GROUP, group, api::OFFSET_FETCH, |h| {
-                codec::offset_fetch_request(h, group, topic, partitions)
-            })?;
-            codec::offset_fetch(&body)
-        })
+        let wanted: Vec<i64> = partitions.iter().map(|p| i64::from(*p)).collect();
+        let body = channel::cluster_offset_fetch(
+            &mut self.cluster,
+            &mut self.routes,
+            group.as_bytes(),
+            topic.as_bytes(),
+            &wanted,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.refused(e, topic, |_| "offset fetch".to_string()))?;
+        codec::offset_fetch(&body)
     }
 
     // ------------------------------------------------------------------
     // Group membership (classic protocol)
     // ------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
+    /// A group request's failure; `what` names the request a broker refused.
+    fn group_refused(&self, e: channel::ChannelError, what: &str) -> Fail {
+        match self.refusal.as_ref().stage() {
+            channel::ClusterStage::FindCoordinator => self.refused(e, "", |_| what.to_string()),
+            _ => codec::group_fail(e, what),
+        }
+    }
+
+    /// JoinGroup once; `true` asks for another call (see
+    /// `cluster_group_join`). The reply may wait for the whole rebalance.
     pub(crate) fn join_group(
         &mut self,
-        group: &str,
-        member_id: &str,
-        instance_id: Option<&str>,
-        session_timeout: Duration,
-        rebalance_timeout: Duration,
-        protocol: &str,
-        metadata: &[u8],
-    ) -> KResult<Joined> {
-        let ms =
-            |d: Duration| i32::try_from(d.as_millis()).map_err(|_| Fail::Local(Error::Overflow));
-        let (st, rt) = (ms(session_timeout)?, ms(rebalance_timeout)?);
-        self.set_read_timeout(GROUP, group, rebalance_timeout + JOIN_SLACK)?;
-        let body = self.coord_call(GROUP, group, api::JOIN_GROUP, |h| {
-            codec::join_group_request(h, group, st, rt, member_id, instance_id, protocol, metadata)
-        })?;
-        codec::join_group(&body)
+        member: &mut channel::vesper__flux_2client__Member,
+    ) -> KResult<bool> {
+        channel::cluster_group_join(
+            &mut self.cluster,
+            &mut self.routes,
+            member,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.group_refused(e, "join group"))
     }
 
     pub(crate) fn sync_group(
         &mut self,
-        group: &str,
-        generation: i32,
-        member_id: &str,
-        instance_id: Option<&str>,
-        assignments: &[(String, Vec<u8>)],
-    ) -> KResult<Vec<u8>> {
-        let body = self.coord_call(GROUP, group, api::SYNC_GROUP, |h| {
-            codec::sync_group_request(h, group, generation, member_id, instance_id, assignments)
-        })?;
-        codec::sync_group(&body)
+        member: &mut channel::vesper__flux_2client__Member,
+    ) -> KResult<()> {
+        channel::cluster_group_sync(
+            &mut self.cluster,
+            &mut self.routes,
+            member,
+            &mut self.refusal,
+            ONCE,
+        )
+        .map_err(|e| self.group_refused(e, "sync group"))
     }
 
-    /// `Ok(())`, or the broker's code (27 rebalance in progress, 22, 25).
+    /// The broker's rebalance and lost-membership codes set the member's
+    /// flags; other codes fail.
     pub(crate) fn heartbeat(
         &mut self,
-        group: &str,
-        generation: i32,
-        member_id: &str,
-        instance_id: Option<&str>,
+        member: &mut channel::vesper__flux_2client__Member,
     ) -> KResult<()> {
-        let body = self.coord_call(GROUP, group, api::HEARTBEAT, |h| {
-            codec::heartbeat_request(h, group, generation, member_id, instance_id)
-        })?;
-        codec::code(&body, "heartbeat")
+        channel::cluster_group_heartbeat(
+            &mut self.cluster,
+            &mut self.routes,
+            member,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.group_refused(e, "heartbeat"))
     }
 
     pub(crate) fn leave_group(
         &mut self,
-        group: &str,
-        member_id: &str,
-        instance_id: Option<&str>,
+        member: &channel::vesper__flux_2client__Member,
     ) -> KResult<()> {
-        let body = self.coord_call(GROUP, group, api::LEAVE_GROUP, |h| {
-            codec::leave_group_request(h, group, member_id, instance_id)
-        })?;
-        codec::code(&body, "leave group")
+        channel::cluster_group_leave(
+            &mut self.cluster,
+            &mut self.routes,
+            member,
+            &mut self.refusal,
+            ONCE,
+        )
+        .map_err(|e| self.group_refused(e, "leave group"))
     }
 
     // ------------------------------------------------------------------
-    // Transactions
+    // The producer and its transactions
     // ------------------------------------------------------------------
 
-    /// InitProducerId: (producer id, epoch). With a transactional id this
-    /// fences every earlier incarnation and completes (aborts) its open
-    /// transaction first.
+    /// InitProducerId. With a transactional id this fences every earlier
+    /// incarnation and completes (aborts) its open transaction first.
     pub(crate) fn init_producer(
         &mut self,
         txn: Option<&str>,
         timeout: Duration,
-    ) -> KResult<(i64, i16)> {
+    ) -> KResult<channel::vesper__flux_2client__Producer> {
         let ms = i32::try_from(timeout.as_millis()).map_err(|_| Fail::Local(Error::Overflow))?;
-        self.retry(|c| {
-            let body = match txn {
-                Some(t) => c.coord_call(TXN, t, api::INIT_PRODUCER_ID, |h| {
-                    codec::init_producer_request(h, Some(t), ms)
-                })?,
-                None => {
-                    let node = c.any()?;
-                    c.call(node, api::INIT_PRODUCER_ID, |h| {
-                        codec::init_producer_request(h, None, ms)
-                    })?
-                }
-            };
-            codec::init_producer(&body)
-        })
+        channel::cluster_init_producer(
+            &mut self.cluster,
+            &mut self.routes,
+            txn.is_some(),
+            txn.unwrap_or("").as_bytes(),
+            i64::from(ms),
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.producer_refused(e, "", |_| "init producer id".to_string()))
     }
 
-    pub(crate) fn add_partitions(
+    /// Register a partition with the open transaction, unless it already is.
+    pub(crate) fn register_partition(
         &mut self,
-        txn: &str,
-        pid: (i64, i16),
+        producer: &mut channel::vesper__flux_2client__Producer,
         topic: &str,
         partition: i32,
     ) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(TXN, txn, api::ADD_PARTITIONS_TO_TXN, |h| {
-                codec::add_partitions_request(h, txn, pid, topic, partition)
-            })?;
-            codec::add_partitions(&body)
-        })
+        channel::cluster_register_partition(
+            &mut self.cluster,
+            &mut self.routes,
+            producer,
+            topic.as_bytes(),
+            i64::from(partition),
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.producer_refused(e, "", |_| "add partitions to txn".to_string()))
     }
 
-    pub(crate) fn add_offsets(&mut self, txn: &str, pid: (i64, i16), group: &str) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(TXN, txn, api::ADD_OFFSETS_TO_TXN, |h| {
-                codec::add_offsets_request(h, txn, pid, group)
-            })?;
-            codec::code(&body, "add offsets to txn")
-        })
-    }
-
-    pub(crate) fn txn_offset_commit(
+    /// Register a consumer group with the open transaction, unless it already
+    /// is.
+    pub(crate) fn register_offsets(
         &mut self,
-        txn: &str,
-        pid: (i64, i16),
+        producer: &mut channel::vesper__flux_2client__Producer,
+        group: &str,
+    ) -> KResult<()> {
+        channel::cluster_register_offsets(
+            &mut self.cluster,
+            &mut self.routes,
+            producer,
+            group.as_bytes(),
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.producer_refused(e, "", |_| "add offsets to txn".to_string()))
+    }
+
+    /// Commit a group's offsets inside the open transaction.
+    pub(crate) fn commit_offsets(
+        &mut self,
+        producer: &mut channel::vesper__flux_2client__Producer,
         o: &GroupOffsets,
     ) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(GROUP, &o.group, api::TXN_OFFSET_COMMIT, |h| {
-                codec::txn_offset_commit_request(
-                    h,
-                    txn,
-                    &o.group,
-                    pid,
-                    o.generation,
-                    &o.member_id,
-                    o.instance_id.as_deref(),
-                    &o.offsets,
-                )
-            })?;
-            codec::offset_errors(&body, true, "txn offset commit")
-        })
-    }
-
-    pub(crate) fn end_txn(&mut self, txn: &str, pid: (i64, i16), commit: bool) -> KResult<()> {
-        self.retry(|c| {
-            let body = c.coord_call(TXN, txn, api::END_TXN, |h| {
-                codec::end_txn_request(h, txn, pid, commit)
-            })?;
-            codec::code(&body, "end txn")
-        })
-    }
-}
-
-/// A JoinGroup result.
-#[derive(Debug)]
-pub(crate) struct Joined {
-    pub(crate) generation: i32,
-    pub(crate) member_id: String,
-    pub(crate) leader: String,
-    pub(crate) protocol: String,
-    pub(crate) members: Vec<(String, Vec<u8>)>,
-    /// MEMBER_ID_REQUIRED: join again with `member_id`.
-    pub(crate) retry: bool,
-}
-
-// ----------------------------------------------------------------------
-// Producer
-// ----------------------------------------------------------------------
-
-/// Producer state: identity, per-partition sequence numbers and the open
-/// transaction.
-pub(crate) struct ProducerState {
-    pub(crate) txn: Option<String>,
-    pub(crate) pid: (i64, i16),
-    pub(crate) seqs: BTreeMap<(String, i32), i32>,
-    pub(crate) in_txn: bool,
-    pub(crate) partitions: BTreeSet<(String, i32)>,
-    pub(crate) groups: BTreeSet<String>,
-    pub(crate) compression: KafkaCompression,
-    pub(crate) fenced: bool,
-}
-impl ProducerState {
-    pub(crate) fn init(
-        client: &mut Client,
-        txn: Option<String>,
-        timeout: Duration,
-        compression: KafkaCompression,
-    ) -> KResult<Self> {
-        let pid = client.init_producer(txn.as_deref(), timeout)?;
-        Ok(Self {
-            txn,
-            pid,
-            seqs: BTreeMap::new(),
-            in_txn: false,
-            partitions: BTreeSet::new(),
-            groups: BTreeSet::new(),
-            compression,
-            fenced: false,
-        })
-    }
-
-    fn guard(&self) -> KResult<()> {
-        if self.fenced {
-            return Err(Fail::Code(code::PRODUCER_FENCED, "producer".into()));
+        // Each offset is its topic and metadata text, their lengths, and the
+        // partition and offset.
+        let mut data = Vec::new();
+        let mut lengths = Vec::new();
+        let mut numbers = Vec::new();
+        for (topic, partition, offset, metadata) in &o.offsets {
+            data.extend_from_slice(topic.as_bytes());
+            data.extend_from_slice(metadata.as_bytes());
+            lengths.push(topic.len() as u64);
+            lengths.push(metadata.len() as u64);
+            numbers.push(i64::from(*partition));
+            numbers.push(*offset);
         }
-        Ok(())
+        let instance = o.instance_id.as_deref();
+        channel::cluster_offset_commit(
+            &mut self.cluster,
+            &mut self.routes,
+            producer,
+            o.group.as_bytes(),
+            i64::from(o.generation),
+            o.member_id.as_bytes(),
+            instance.is_some(),
+            instance.unwrap_or("").as_bytes(),
+            &data,
+            &lengths,
+            &numbers,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.producer_refused(e, "", |_| "txn offset commit".to_string()))
     }
 
-    pub(crate) fn begin(&mut self) -> KResult<()> {
-        self.guard()?;
-        if self.txn.is_none() {
-            return Err(Fail::Local(Error::Kafka("not a transactional producer")));
-        }
-        if self.in_txn {
-            return Err(Fail::Local(Error::Kafka("transaction already open")));
-        }
-        self.in_txn = true;
-        self.partitions.clear();
-        self.groups.clear();
-        Ok(())
-    }
-
-    /// Encode the next batch for a partition, registering the partition
-    /// with the transaction first. The sequence advances: the batch must
-    /// then be delivered (and may be retried byte-for-byte).
-    pub(crate) fn prepare(
+    /// EndTxn, unless nothing was registered.
+    pub(crate) fn finish_transaction(
         &mut self,
-        client: &mut Client,
-        topic: &str,
-        partition: i32,
-        records: &[KafkaRecord],
-    ) -> KResult<Vec<u8>> {
-        self.guard()?;
-        if self.txn.is_some() && !self.in_txn {
-            return Err(Fail::Local(Error::Kafka("no open transaction")));
-        }
-        let key = (topic.to_string(), partition);
-        if let Some(txn) = self.txn.clone()
-            && !self.partitions.contains(&key)
-        {
-            self.fence_on(client.add_partitions(&txn, self.pid, topic, partition))?;
-            self.partitions.insert(key.clone());
-        }
-        let seq = self.seqs.get(&key).copied().unwrap_or(0);
-        let n = i32::try_from(records.len()).map_err(|_| Fail::Local(Error::Overflow))?;
-        let batch = encode_batch(
-            records,
-            self.compression,
-            ProducerStamp {
-                id: self.pid.0,
-                epoch: self.pid.1,
-                sequence: seq,
-                transactional: self.txn.is_some(),
-            },
-        )?;
-        // Sequences wrap at i32::MAX (KIP-98).
-        let next = if seq > i32::MAX - n {
-            n - (i32::MAX - seq) - 1
-        } else {
-            seq + n
-        };
-        self.seqs.insert(key, next);
-        Ok(batch)
+        producer: &mut channel::vesper__flux_2client__Producer,
+        commit: bool,
+    ) -> KResult<()> {
+        channel::cluster_finish_transaction(
+            &mut self.cluster,
+            &mut self.routes,
+            producer,
+            commit,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| self.producer_refused(e, "", |_| "end txn".to_string()))
     }
 
     /// Deliver a prepared batch, retrying the identical bytes: the broker
@@ -661,61 +516,24 @@ impl ProducerState {
     /// lost response never appends twice.
     pub(crate) fn deliver(
         &mut self,
-        client: &mut Client,
+        producer: &mut channel::vesper__flux_2client__Producer,
         topic: &str,
         partition: i32,
         batch: &[u8],
     ) -> KResult<i64> {
-        let txn = self.txn.clone();
-        let r = client.retry(|c| c.produce_once(topic, partition, txn.as_deref(), batch));
-        self.fence_on(r)
-    }
-
-    pub(crate) fn send_offsets(&mut self, client: &mut Client, o: &GroupOffsets) -> KResult<()> {
-        self.guard()?;
-        let txn = self
-            .txn
-            .clone()
-            .ok_or(Fail::Local(Error::Kafka("not a transactional producer")))?;
-        if !self.in_txn {
-            return Err(Fail::Local(Error::Kafka("no open transaction")));
-        }
-        if !self.groups.contains(&o.group) {
-            self.fence_on(client.add_offsets(&txn, self.pid, &o.group))?;
-            self.groups.insert(o.group.clone());
-        }
-        let r = client.txn_offset_commit(&txn, self.pid, o);
-        self.fence_on(r)
-    }
-
-    pub(crate) fn end(&mut self, client: &mut Client, commit: bool) -> KResult<()> {
-        self.guard()?;
-        let txn = self
-            .txn
-            .clone()
-            .ok_or(Fail::Local(Error::Kafka("not a transactional producer")))?;
-        if !self.in_txn {
-            return Err(Fail::Local(Error::Kafka("no open transaction")));
-        }
-        if self.partitions.is_empty() && self.groups.is_empty() {
-            // Nothing was registered: the coordinator has no transaction.
-            self.in_txn = false;
-            return Ok(());
-        }
-        let r = client.end_txn(&txn, self.pid, commit);
-        let r = self.fence_on(r);
-        if r.is_ok() {
-            self.in_txn = false;
-        }
-        r
-    }
-
-    fn fence_on<T>(&mut self, r: KResult<T>) -> KResult<T> {
-        if let Err(e) = &r
-            && e.fenced()
-        {
-            self.fenced = true;
-        }
-        r
+        channel::cluster_deliver(
+            &mut self.cluster,
+            &mut self.routes,
+            topic.as_bytes(),
+            i64::from(partition),
+            producer,
+            batch,
+            &mut self.refusal,
+            self.retry_ms,
+        )
+        .map_err(|e| {
+            let subject = format!("{topic}/{partition}");
+            self.producer_refused(e, &subject, |m| format!("produce {subject}: {m}"))
+        })
     }
 }

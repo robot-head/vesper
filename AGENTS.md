@@ -10,6 +10,8 @@ When migrating an existing script, update its callers and tests to use the repla
 
 # CI runners
 
+Every CI run waits for a manual approval (`docs/ci-platforms.md`, "Manual approval"). Matt approves runs; Claude may approve the runs of a pull request that is ready to land, and no other run. A run that waits for approval has not passed.
+
 Never start the Platforms workflow by hand, for a pull request or a branch. `Native platform checks` starts its macOS and Windows checks on its own once `Native and acceptance scripts` is green and no BuildBuddy check has failed. A hand start takes one of the account's 5 macOS runners and nine Linux port shards, and runs queued behind hand starts have waited hours. Leave reruns and hand dispatches to a maintainer.
 
 # Magic values
@@ -25,6 +27,8 @@ Documentation describes the current state only, for human readers. This covers M
 Check open pull requests (`gh pr list --state open`) and issues (`gh issue list --state open`) for collisions before starting work, and open or claim a GitHub issue for your slice first. Target `main` directly from a fresh `origin/main` branch; CI refuses pull requests that carry commits from an unmerged pull request or conflict with `main`.
 
 Before every push, format Vesper sources with `vesper fmt` (`vesper fmt --check`), lint Vesper sources with Stage 2 `vesper lint` (`aspect acceptance test-lint`, or `vesper lint <file> --json` on touched `.ves` files, resolving findings rather than suppressing without a reviewed entry in `scripts/lint-exclude.txt`), check Rust formatting with `rustfmt +1.100.0 --edition 2024 --check`, run `cargo +1.100.0 clippy` with `-D warnings` on touched crates and targets, and verify Bazel package sync with `bazel query @vesper_cargo//:packages.bzl` (or `aspect maintenance bazel sync-build-files -- --check`).
+
+`vesper check` accepts some definitions that the native build refuses. Before merging a change, or a wave of changes, to packages that `packages/vesper-cli` depends on, run `aspect ci check-native-build` on the merged tree (`docs/bazel.md`, "Checking that the compiler still builds").
 
 Serialize merges that touch root `Cargo.toml`, `Cargo.lock`, or `crates/vesper-hybrid` so concurrent branches do not collide without a merge queue. Use `gh pr merge <num> --squash` for standard merges. A maintainer may explicitly approve merging before the BuildBuddy or automatic native platform checks are green. With that approval, use `gh pr merge <num> --admin --squash` if GitHub requires an override. Do not pass `--delete-branch`, which can fail local worktree cleanup.
 

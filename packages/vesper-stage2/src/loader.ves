@@ -38,6 +38,7 @@ use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_
 use @vesper/preludes::{
     atomics_source,
     option_source,
+    shared_source,
     streaming_source,
     strings_source,
     telemetrable_source,
@@ -63,6 +64,11 @@ use @vesper/sugar::driver::{
     private_sugar_imports,
     public_helper,
 };
+use @vesper/vasm::{is_assembly_path, lower};
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_source::declarations_source;
+use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::codegen_source_problem;
 use self::secret_prelude::append_secret_operations;
@@ -186,6 +192,7 @@ fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 const INCLUDE_STR_NAME: Str = "include_str";
 const ATOMIC_NAME: Str = "Atomic";
 const MEMORY_ORDER_NAME: Str = "MemoryOrder";
+const SHARED_TYPE_NAME: Str = "Shared";
 const TRACE_NAME: Str = "Trace";
 const ACTIVE_SPAN_NAME: Str = "ActiveSpan";
 const SPAN_CONTEXT_NAME: Str = "SpanContext";
@@ -495,6 +502,24 @@ struct Manifest {
     // `[verify] trusted`: the hex digests of the trusted axioms the
     // package's sources may state (§4.5).
     trusted: ChunkSeq[ChunkSeq[u8]],
+    // `[vsys.<name>]`: the `sys module` files the package mounts.
+    modules: ChunkSeq[SysModuleSpec],
+}
+
+// One `[vsys.<name>]` of a manifest: the module `sys::<name>` and its `.vsys`
+// path.
+struct SysModuleSpec {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+// A module `mount_sys_modules` read for a target: its package, name, `.vsys`
+// path and the source of its declarations.
+struct MountedModule {
+    pkg: u64,
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+    source: ChunkSeq[u8],
 }
 
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first), the
@@ -546,8 +571,8 @@ fn dep_before(in deps: Slice[DepSpec], i: u64, j: u64) -> bool {
     }
 }
 
-// The `objects` list that starts at `from` (after the `=`), as the quoted
-// paths up to its closing bracket, which may be on a later line; a `#`
+// A list of paths, such as `objects`, that starts at `from` (after the
+// `=`), as the quoted paths up to its closing bracket, which may be on a later line; a `#`
 // comment runs to the end of its line. Where the line after the bracket
 // starts.
 fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[ChunkSeq[u8]]) -> u64 {
@@ -580,13 +605,56 @@ fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[Chunk
     }
 }
 
+const MANIFEST_MODULES_HEADER: Str = "[vsys]";
+const MANIFEST_MODULE_PREFIX: Str = "[vsys.";
+const MANIFEST_MODULES_SECTION: u8 = 4;
+const MANIFEST_MODULE_SECTION: u8 = 5;
+const MANIFEST_PATH_KEY: Str = "path";
+const CLOSE_BRACKET: u8 = 93;
+const EQUALS_BYTE: u8 = 61;
+
+// The range of the quoted value of `path` in the inline table of
+// `text[start..end]`, and whether it has one.
+fn inline_path(in text: Slice[u8], start: u64, end: u64) -> (u64, u64, bool) {
+    let key = MANIFEST_PATH_KEY.len();
+    let mut at = start;
+    loop {
+        if at >= end {
+            return (0, 0, false);
+        }
+        if (at +% key) <= end
+            && eq_bytes(in text[at..(at +% key)], in MANIFEST_PATH_KEY.as_bytes())
+        {
+            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
+            if equals < end {
+                let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
+                if ok {
+                    return (a, z, true);
+                }
+            }
+        }
+        at = at +% 1;
+    }
+}
+
+fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in path: Slice[u8]) {
+    let mut name_copy = ChunkSeq::new[u8]();
+    name_copy.extend(in name);
+    let mut path_copy = ChunkSeq::new[u8]();
+    path_copy.extend(in path);
+    modules.push(SysModuleSpec { name: name_copy, path: path_copy });
+}
+
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut pkg_name = ChunkSeq::new[u8]();
     let mut deps = ChunkSeq::new[DepSpec]();
     let mut dependency_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut vasm = ChunkSeq::new[ChunkSeq[u8]]();
     let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
     let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut modules = ChunkSeq::new[SysModuleSpec]();
+    let mut module_name = ChunkSeq::new[u8]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -607,6 +675,17 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 sec = 2;
             } else if eq_bytes(in line, in MANIFEST_VERIFY_HEADER.as_bytes()) {
                 sec = MANIFEST_VERIFY_SECTION;
+            } else if eq_bytes(in line, in MANIFEST_MODULES_HEADER.as_bytes()) {
+                sec = MANIFEST_MODULES_SECTION;
+            } else if starts_with(in line, in MANIFEST_MODULE_PREFIX.as_bytes())
+                && line.len() > MANIFEST_MODULE_PREFIX.len()
+                && byte_at(in line, line.len() -% 1) == CLOSE_BRACKET
+            {
+                sec = MANIFEST_MODULE_SECTION;
+                let start = MANIFEST_MODULE_PREFIX.len();
+                let end = line.len() -% 1;
+                module_name.clear();
+                module_name.extend(in line[start..end]);
             } else {
                 sec = 0;
             }
@@ -623,18 +702,9 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                         pkg_name.extend(in text[a..z]);
                     }
                 } else if eq_bytes(in text[ka..kz], in "vsys".as_bytes()) {
-                    // A one-line list of quoted paths.
-                    let mut q = eq +% 1;
-                    loop {
-                        let (a, z, ok) = parse_quoted(in text, q, lz);
-                        if !ok {
-                            break;
-                        }
-                        let mut v = ChunkSeq::new[u8]();
-                        v.extend(in text[a..z]);
-                        vsys.push(sink v);
-                        q = z +% 1;
-                    }
+                    pos = read_object_list(in text, eq +% 1, inout vsys);
+                } else if eq_bytes(in text[ka..kz], in "vasm".as_bytes()) {
+                    pos = read_object_list(in text, eq +% 1, inout vasm);
                 } else if eq_bytes(in text[ka..kz], in "objects".as_bytes()) {
                     // A list of quoted paths that may span lines: up to
                     // its closing bracket, `#` comments skipped.
@@ -649,6 +719,23 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     pos = read_object_list(in text, eq +% 1, inout trusted);
                 }
             }
+        } else if sec == MANIFEST_MODULE_SECTION || sec == MANIFEST_MODULES_SECTION {
+            let eq = find_byte(in text, la, lz, EQUALS_BYTE);
+            if eq < lz {
+                let (ka, kz) = trim_range(in text, la, eq);
+                if sec == MANIFEST_MODULES_SECTION {
+                    // `name = { path = "..." }`.
+                    let (qa, qz, found) = inline_path(in text, eq +% 1, lz);
+                    if found {
+                        push_module(inout modules, in text[ka..kz], in text[qa..qz]);
+                    }
+                } else if eq_bytes(in text[ka..kz], in MANIFEST_PATH_KEY.as_bytes()) {
+                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
+                    if ok {
+                        push_module(inout modules, in module_name.as_slice(), in text[a..z]);
+                    }
+                }
+            }
         } else if sec == 2 {
             let eq = find_byte(in text, la, lz, 61);
             if eq < lz {
@@ -658,30 +745,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 if starts_with(in text[da..dz], in STANDARD_PACKAGE_PREFIX.as_bytes()) {
                     push_unique_name(inout dependency_names, in text[da..dz]);
                 }
-                let mut p_idx = eq +% 1;
-                let mut found_path = false;
-                let mut pa: u64 = 0;
-                let mut pz: u64 = 0;
-                loop {
-                    if p_idx >= lz {
-                        break;
-                    }
-                    if (p_idx +% 4) <= lz
-                        && eq_bytes(in text[p_idx..(p_idx +% 4)], in "path".as_bytes())
-                    {
-                        let peq = find_byte(in text, p_idx +% 4, lz, 61);
-                        if peq < lz {
-                            let (qa, qz, qok) = parse_quoted(in text, peq +% 1, lz);
-                            if qok {
-                                pa = qa;
-                                pz = qz;
-                                found_path = true;
-                                break;
-                            }
-                        }
-                    }
-                    p_idx = p_idx +% 1;
-                }
+                let (pa, pz, found_path) = inline_path(in text, eq +% 1, lz);
                 if found_path {
                     let mut dn = ChunkSeq::new[u8]();
                     dn.extend(in text[da..dz]);
@@ -692,7 +756,16 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
             }
         }
     }
-    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted }
+    // A `.vasm` file declares a library as a `.vsys` file does; the
+    // `.vsys` files come first, whichever key the manifest writes first.
+    for i in 0..vasm.len() {
+        if let Option::Some(path) = vasm.try_get(i) {
+            let mut copy = ChunkSeq::new[u8]();
+            copy.extend(in path.as_slice());
+            vsys.push(sink copy);
+        }
+    }
+    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -815,11 +888,15 @@ struct PkgNode {
     object_paths: ChunkSeq[ChunkSeq[u8]],
     // The manifest's `[verify] trusted` digests, as written.
     trusted_pins: ChunkSeq[ChunkSeq[u8]],
+    // The manifest's `[vsys.<name>]` modules, `path` joined to the package
+    // directory.
+    modules: ChunkSeq[SysModuleSpec],
 }
 
 pub struct PackageGraph {
     root: ChunkSeq[u8],
     packages: ChunkSeq[PkgNode],
+    mounted: ChunkSeq[MountedModule],
 }
 
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
@@ -829,6 +906,7 @@ pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
         Option::Some(_) => Option::Some(PackageGraph {
             root: normalize_dir(in ".".as_bytes(), in root_dir),
             packages,
+            mounted: ChunkSeq::new[MountedModule](),
         }),
         Option::None => Option::None,
     }
@@ -851,6 +929,79 @@ fn copy_byte_seqs(in src: Slice[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
     copy
 }
 
+fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
+    let mut copy = ChunkSeq::with_capacity[SysModuleSpec](src.len());
+    for i in 0..src.len() {
+        if let Option::Some(m) = src.try_get(i) {
+            copy.push(
+                SysModuleSpec { name: copy_bytes_seq(in m.name), path: copy_bytes_seq(in m.path) },
+            );
+        }
+    }
+    copy
+}
+
+// Reads every package's `[vsys.<name>]` modules for the target `triple` and
+// records the source of their declarations. False when one does not read;
+// `check` reports why.
+pub fn mount_sys_modules(
+    inout graph.{packages, mounted}: PackageGraph,
+    in triple: Slice[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let name = match String::from_utf8(in triple) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    for pi in 0..graph.packages.len() {
+        if let Option::Some(pkg) = graph.packages.try_get(pi) {
+            for i in 0..pkg.modules.len() {
+                if let Option::Some(spec) = pkg.modules.try_get(i) {
+                    let module = match mount_module(in spec, pi, name.as_str()) {
+                        Option::Some(m) => m,
+                        Option::None => return false,
+                    };
+                    graph.mounted.push(sink module);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[MountedModule]
+    eff [Ffi[StdFs]] {
+    let target = match sys_target(triple) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let text = match try_read_file(in spec.path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let source = match sys_declarations(in text.as_slice(), target) {
+        Option::Some(source) => source,
+        Option::None => return Option::None,
+    };
+    Option::Some(
+        MountedModule {
+            pkg,
+            name: copy_bytes_seq(in spec.name),
+            path: copy_bytes_seq(in spec.path),
+            source,
+        },
+    )
+}
+
+fn sys_declarations(in text: Slice[u8], target: SysTarget) -> Option[ChunkSeq[u8]] {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in text, target);
+        Option::Some(declarations_source(in ir))
+    } with {
+        return v => v,
+        raise(_error, _) => Option::None,
+    }
+}
+
 // `graph` rebuilt from fresh allocations, so that a caller can place the
 // copy in a chosen region of Stage 2's heap and free what discovery left.
 pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
@@ -869,12 +1020,24 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                     vsys_paths: copy_byte_seqs(in p.vsys_paths.as_slice()),
                     object_paths: copy_byte_seqs(in p.object_paths.as_slice()),
                     trusted_pins: copy_byte_seqs(in p.trusted_pins.as_slice()),
+                    modules: copy_modules(in p.modules.as_slice()),
                 });
             },
             Option::None => {},
         }
     }
-    PackageGraph { root: copy_bytes_seq(in graph.root), packages }
+    let mut mounted = ChunkSeq::with_capacity[MountedModule](graph.mounted.len());
+    for module in graph.mounted.as_slice() {
+        mounted.push(
+            MountedModule {
+                pkg: module.pkg,
+                name: copy_bytes_seq(in module.name),
+                path: copy_bytes_seq(in module.path),
+                source: copy_bytes_seq(in module.source),
+            },
+        );
+    }
+    PackageGraph { root: copy_bytes_seq(in graph.root), packages, mounted }
 }
 
 // `path` with `@TARGET@`, `@OS@` and `@ARCH@` replaced for wasm32-wasip2,
@@ -1220,7 +1383,15 @@ fn load_pkg_graph(
                 let rel = expand_vsys_path_wasip2(in v.as_slice());
                 let vpath = join_path(in norm.as_slice(), in rel.as_slice());
                 match try_read_file(in vpath.as_slice()) {
-                    Option::Some(t) => scan_vsys_types(in t.as_slice(), inout vsys_types),
+                    // A `.vasm` file's layouts are its library's wire
+                    // structs. One that does not lower is reported when the
+                    // library is read.
+                    Option::Some(t) => if is_assembly_path(in vpath.as_slice()) {
+                        let lowered = lower(in t.as_slice());
+                        scan_vsys_types(in lowered.text.as_slice(), inout vsys_types);
+                    } else {
+                        scan_vsys_types(in t.as_slice(), inout vsys_types);
+                    },
                     Option::None => {},
                 }
             },
@@ -1232,6 +1403,17 @@ fn load_pkg_graph(
         match manifest.objects.try_get(oi) {
             Option::Some(o) => object_paths.push(join_path(in norm.as_slice(), in o.as_slice())),
             Option::None => {},
+        }
+    }
+    let mut modules = ChunkSeq::new[SysModuleSpec]();
+    for mi in 0..manifest.modules.len() {
+        if let Option::Some(m) = manifest.modules.try_get(mi) {
+            modules.push(
+                SysModuleSpec {
+                    name: copy_bytes_seq(in m.name),
+                    path: join_path(in norm.as_slice(), in m.path.as_slice()),
+                },
+            );
         }
     }
     let mut name_copy = ChunkSeq::new[u8]();
@@ -1249,6 +1431,7 @@ fn load_pkg_graph(
         vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
         object_paths: ChunkSeq::new[ChunkSeq[u8]](),
         trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
+        modules: ChunkSeq::new[SysModuleSpec](),
     });
     let mut dep_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut dep_indices = ChunkSeq::new[u64]();
@@ -1285,6 +1468,7 @@ fn load_pkg_graph(
             vsys_paths,
             object_paths,
             trusted_pins: manifest.trusted,
+            modules,
         },
     );
     Option::Some(idx)
@@ -1913,6 +2097,7 @@ fn standard_dependency(
     if !eq_bytes(in manifest.name.as_slice(), in name)
         || !manifest.vsys.is_empty()
         || !manifest.objects.is_empty()
+        || !manifest.modules.is_empty()
     {
         return Option::None;
     }
@@ -2778,11 +2963,12 @@ const ATOMICS_USED: u64 = 64;
 const ATOMICS_DEFINED: u64 = 128;
 const WORKERS_USED: u64 = 256;
 const WORKERS_DEFINED: u64 = 512;
+const SHARED_USED: u64 = 1024;
+const SHARED_DEFINED: u64 = 2048;
 
 // Parsing and walking a large module can exceed parallel_for's ordinary
 // scratch space. Give each parser its own arena and send larger inputs
 // to the caller, which runs them one at a time after the join.
-const PRELUDE_LANE_BYTES: u64 = 512 * 1024 * 1024;
 const PRELUDE_PARSE_LIMIT: u64 = 256 * 1024;
 const PRELUDE_WORK_BYTES: u64 = 384 * 1024 * 1024;
 
@@ -2850,6 +3036,8 @@ fn scan_lexical_preludes(
         flags: schedule | flags | atomic,
     }
 }
+
+const PRELUDE_LANE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn gather_preludes(in mods: Slice[ModEntry], workers: bool) -> PreludeMasks {
     let mut masks = empty_prelude_masks();
@@ -3055,6 +3243,18 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
                             ATOMICS_USED
                         }
                     );
+            }
+            if b == b'S' && eq_bytes(in tok, in SHARED_TYPE_NAME.as_bytes()) {
+                // A bare `Shared` is often a user's own variant: the built-in
+                // type is named in a type (`Shared[..]`) or a path.
+                if after_decl {
+                    atomic = atomic | SHARED_DEFINED;
+                } else if pos < n {
+                    let next = byte_at(in src, pos);
+                    if next == b'[' || next == b':' {
+                        atomic = atomic | SHARED_USED;
+                    }
+                }
             }
             after_decl = (b == b's' && eq_bytes(in tok, in "struct".as_bytes()))
                 || (b == b'e' && eq_bytes(in tok, in "enum".as_bytes()));
@@ -3314,6 +3514,9 @@ fn append_string_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
 fn append_concurrency_preludes(flags: u64, inout r#out: ChunkSeq[u8]) {
     if (flags & (ATOMICS_USED | ATOMICS_DEFINED)) == ATOMICS_USED {
         r#out.extend(in atomics_source().as_bytes());
+    }
+    if (flags & (SHARED_USED | SHARED_DEFINED)) == SHARED_USED {
+        r#out.extend(in shared_source().as_bytes());
     }
     if (flags & (WORKERS_USED | WORKERS_DEFINED)) == WORKERS_USED {
         r#out.extend(in workers_source().as_bytes());
@@ -4269,6 +4472,15 @@ fn encode_graph_with_overlays(
             inout files,
             inout mods,
         );
+        add_sys_modules(
+            inout index,
+            pi,
+            in dir.as_slice(),
+            in graph.mounted.as_slice(),
+            inout base_off,
+            inout files,
+            inout mods,
+        );
         if next_edit < edits.len() {
             base_off = first_base;
             let owned_end = if pi == 0 { mods.len() } else { override_end };
@@ -4390,6 +4602,43 @@ fn encode_graph_with_overlays(
     )
 }
 
+// The module path segment every mounted `[vsys.<name>]` sits under.
+const SYS_SEGMENT: Str = "sys";
+
+// The package's mounted `sys` modules, after its source files.
+fn add_sys_modules(
+    inout index: ModuleKeys,
+    pkg_idx: u64,
+    in pkg_dir: Slice[u8],
+    in mounted: Slice[MountedModule],
+    inout base_off: u64,
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+) eff [Ffi[StdFs]] {
+    for module in mounted {
+        if module.pkg != pkg_idx {
+            continue;
+        }
+        let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut head = ChunkSeq::new[u8]();
+        head.extend(in SYS_SEGMENT.as_bytes());
+        segs.push(sink head);
+        segs.push(sink copy_bytes_seq(in module.name));
+        collect_mod_files(
+            inout index,
+            pkg_idx,
+            in pkg_dir,
+            in pkg_dir,
+            in segs,
+            in module.path.as_slice(),
+            sink copy_bytes_seq(in module.source),
+            inout base_off,
+            inout files,
+            inout mods,
+        );
+    }
+}
+
 // The one-module package of a standalone build, entirely in memory. Keep
 // the caller's opened file and path. Do not enumerate sibling sources or
 // accidentally discover a scratch directory's package or dependencies.
@@ -4418,6 +4667,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
         vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
         object_paths: ChunkSeq::new[ChunkSeq[u8]](),
         trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
+        modules: ChunkSeq::new[SysModuleSpec](),
     });
     let mut files = ChunkSeq::new[FileEntry]();
     let mut display = ChunkSeq::new[u8]();
@@ -4984,13 +5234,6 @@ enum Expansion {
     FullExpansion(ModuleSugarOutput),
 }
 
-struct ExpansionInputs {
-    mods: ChunkSeq[ModEntry],
-    scopes: ChunkSeq[ChunkSeq[PackageSugarBinding]],
-    catalogue: ChunkSeq[PackageSugarDefinition],
-    uses: ChunkSeq[SugarUse],
-}
-
 fn expand_caller(
     module: u64,
     in mods: Slice[ModEntry],
@@ -5026,57 +5269,6 @@ fn expand_caller(
 }
 
 const EXPANSION_WORK: u64 = 2 * 1024 * 1024;
-const EXPANSION_LANE_BYTES: u64 = 1024 * 1024 * 1024;
-const EXPANSION_HEADROOM: u64 = 512 * 1024 * 1024;
-
-fn expand_part(in inputs: ExpansionInputs, i: u64) -> Option[Expansion] {
-    let flags = sugar_use(in inputs.uses.as_slice(), i);
-    if !flags.surface || !flags.imported || stage2_heap_room() < EXPANSION_HEADROOM {
-        return Option::None;
-    }
-    match inputs.scopes.try_get(i) {
-        Option::Some(bindings) =>
-            expand_caller(i, in inputs.mods.as_slice(), in bindings, in inputs.catalogue, true),
-        Option::None => Option::None,
-    }
-}
-
-fn expand_callers(
-    inout mods: ChunkSeq[ModEntry],
-    inout scopes: ChunkSeq[ChunkSeq[PackageSugarBinding]],
-    inout catalogue: ChunkSeq[PackageSugarDefinition],
-    inout uses: ChunkSeq[SugarUse],
-) -> ChunkSeq[Option[Expansion]] {
-    let mut count: u64 = 0;
-    for flags in uses.as_slice() {
-        if flags.surface && flags.imported {
-            count = count +% 1;
-        }
-    }
-    let width = stage2_lanes();
-    if count <= 1 || width <= 1 || stage2_heap_room() / width < EXPANSION_LANE_BYTES {
-        return ChunkSeq::new[Option[Expansion]]();
-    }
-    // The enclosing graph encoder reclaims the jobs after encoding.
-    let inputs = ExpansionInputs {
-        mods: replace(inout mods, sink ChunkSeq::new[ModEntry]()),
-        scopes: replace(inout scopes, sink ChunkSeq::new[ChunkSeq[PackageSugarBinding]]()),
-        catalogue: replace(inout catalogue, sink ChunkSeq::new[PackageSugarDefinition]()),
-        uses: replace(inout uses, sink ChunkSeq::new[SugarUse]()),
-    };
-    let results = stage2_map[ExpansionInputs, Expansion](
-        in inputs,
-        inputs.mods.len(),
-        EXPANSION_LANE_BYTES,
-        expand_part,
-    );
-    mods = inputs.mods;
-    scopes = inputs.scopes;
-    catalogue = inputs.catalogue;
-    uses = inputs.uses;
-    results
-}
-
 fn expand_graph_module(
     module: u64,
     inout pending: ChunkSeq[Option[Expansion]],
@@ -5562,7 +5754,6 @@ fn packages_near_sugar(
 // does not protect the rows when the parser's scratch is reused.
 const WORKER_SOURCE_LIMIT: u64 = 512 * 1024;
 const WORKER_MODULE_ROOM: u64 = 192 * 1024 * 1024;
-const SURFACE_LANE_BYTES: u64 = 384 * 1024 * 1024;
 const SURFACE_RESERVE: u64 = 128 * 1024;
 const SURFACE_MAX_ROWS: u64 = 1024;
 
@@ -5661,6 +5852,8 @@ fn inspect_one(in mods: Slice[ModEntry], index: u64) -> Option[SugarModuleSurfac
     }
     Option::None
 }
+
+const SURFACE_LANE_BYTES: u64 = 384 * 1024 * 1024;
 
 fn inspect_modules(
     inout mods: ChunkSeq[ModEntry],
@@ -5898,7 +6091,7 @@ fn prepare_sugar_graph_in_scratch(
                     Option::None => {},
                 }
             }
-            let mut pending = expand_callers(inout mods, inout scopes, inout catalogue, inout uses);
+            let mut pending = ChunkSeq::new[Option[Expansion]]();
             for module in 0..mods.len() {
                 let flags = sugar_use(in uses.as_slice(), module);
                 if flags.surface && flags.imported {
@@ -6419,6 +6612,7 @@ test {
             vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
             object_paths: ChunkSeq::new[ChunkSeq[u8]](),
             trusted_pins: ChunkSeq::new[ChunkSeq[u8]](),
+            modules: ChunkSeq::new[SysModuleSpec](),
         }
     }
 

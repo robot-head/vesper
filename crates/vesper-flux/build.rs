@@ -1,5 +1,5 @@
-//! Compile the Vesper libraries `flux`, `flux_sasl`, `flux_tls` and `flux_channel` (the Loom
-//! packages in vesper/) into static libraries and check the committed binding (see
+//! Compile the Vesper libraries `flux` and `flux_channel` (the Loom packages in
+//! vesper/) into static libraries and check the committed binding (see
 //! docs/maintenance/porting-a-crate.md).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -19,14 +19,6 @@ fn main() {
         };
         port.build();
     }
-    // The Kafka client's security layers are libraries of their own, so the
-    // main library stays small: SASL and stream TLS 1.3 over the crypto kernels.
-    vesper_port_harness::Port::new("flux_sasl", "vesper/sasl")
-        .binding("port/sasl_binding.rs")
-        .build();
-    vesper_port_harness::Port::new("flux_tls", "vesper/tls")
-        .binding("port/tls_binding.rs")
-        .build();
     // The Kafka channel: sockets, TLS, SASL, framing and the cluster client.
     // Linux keeps Pulse's epoll driver inside the channel, so its binding
     // differs from the one macOS and Windows share (`poll` and `WSAPoll`).
@@ -46,7 +38,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // union: the second set's weights are dropped.
     (
         "union",
-        "            acc = acc_add(acc, cell(in b, wrapping_add(bj, width)));\n",
+        "            acc = acc_add(acc, cell(in b, bj +% width));\n",
         "            acc = acc_add(acc, 0);\n",
     ),
     // filter: `AtLeast` becomes strictly greater.
@@ -110,31 +102,11 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "        si64(inout out_rec, rb +% 3, klen_i);\n",
         "        si64(inout out_rec, rb +% 3, -1);\n",
     ),
-    // kafka_encode (vesper/records/src/kafka_wire.ves): timestamp deltas wrap
-    // instead of saturating.
-    (
-        "kafka_encode",
-        "        let ts_delta = sat_sub_i64(meta[m], base_ts);\n",
-        "        let ts_delta = wrapping_sub(meta[m], base_ts);\n",
-    ),
-    // kafka_api responses (vesper/wire/src/kafka_api.ves): strings are not
-    // checked to be UTF-8.
-    (
-        "kafka_api",
-        "    if !utf8_ok(in b, start, at) {\n",
-        "    if false {\n",
-    ),
-    // kafka_api requests: a string's i16 length may overflow.
-    (
-        "kafka_request",
-        "        if n > I16_MAX {\n",
-        "        if n > I32_MAX {\n",
-    ),
     // circuit (vesper/src/circuit.ves): a planned join is keyed by its
     // right column.
     (
         "circuit",
-        "                width,\n                wrapping_add(ka, 1),\n",
-        "                width,\n                wrapping_add(kb, 1),\n",
+        "                width,\n                ka +% 1,\n",
+        "                width,\n                kb +% 1,\n",
     ),
 ];

@@ -1,0 +1,347 @@
+// The lowering of data/switch.vasm, a fiber switch for x86-64 and AArch64,
+// is data/switch.golden, and what the object of data/symbols.vasm defines is
+// data/symbols.golden. Each refused file answers the line and message of its
+// first error.
+
+test {
+    use self::{
+        Assembly,
+        Lowered,
+        assemble_file,
+        check_wire,
+        lower,
+        module_files,
+        name_of,
+        wire_modules,
+    };
+
+    fn switch_source() -> Str {
+        include_str("data/switch.vasm")
+    }
+
+    fn switch_library() -> Str {
+        include_str("data/switch.golden")
+    }
+
+    fn symbols_source() -> Str {
+        include_str("data/symbols.vasm")
+    }
+
+    fn symbols_listing() -> Str {
+        include_str("data/symbols.golden")
+    }
+
+    const DECIMAL_RADIX: u64 = 10;
+    const ASCII_ZERO: u8 = 48;
+    const HEX_RADIX: u64 = 16;
+
+    fn put_digits(inout r#out: ChunkSeq[u8], value: u64) {
+        if value >= DECIMAL_RADIX {
+            put_digits(inout r#out, value / DECIMAL_RADIX);
+        }
+        r#out.push(ASCII_ZERO +% wrapping_u8(value % DECIMAL_RADIX));
+    }
+
+    fn put_hex(inout r#out: ChunkSeq[u8], byte: u8) {
+        let digits = "0123456789abcdef".as_bytes();
+        let value = widen_u64(byte);
+        r#out.push(digits.try_get(value / HEX_RADIX).unwrap_or(0));
+        r#out.push(digits.try_get(value % HEX_RADIX).unwrap_or(0));
+    }
+
+    fn put_name(inout r#out: ChunkSeq[u8], in assembly: Assembly, start: u64, end: u64) {
+        r#out.extend(in assembly.names[start..end]);
+    }
+
+    // One line per symbol, `target name linkage align code`, then one per
+    // field of its code that names a symbol, `offset kind name`.
+    fn listing(in assembly: Assembly) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        for i in 0..assembly.symbols.len() {
+            let symbol = match assembly.symbols.try_get(i) {
+                Option::Some(s) => s,
+                Option::None => continue,
+            };
+            put_digits(inout r#out, symbol.target);
+            r#out.extend(in " ".as_bytes());
+            put_name(inout r#out, in assembly, symbol.name_start, symbol.name_end);
+            let linkage = if symbol.exported {
+                " export "
+            } else {
+                " hidden "
+            };
+            r#out.extend(in linkage.as_bytes());
+            put_digits(inout r#out, symbol.align);
+            r#out.extend(in " ".as_bytes());
+            for k in symbol.code_start..symbol.code_end {
+                put_hex(inout r#out, assembly.code.try_get(k).unwrap_or(0));
+            }
+            r#out.extend(in "\n".as_bytes());
+            for k in 0..assembly.references.len() {
+                let reference = match assembly.references.try_get(k) {
+                    Option::Some(r) => r,
+                    Option::None => continue,
+                };
+                if reference.symbol == i {
+                    r#out.extend(in "  ".as_bytes());
+                    put_digits(inout r#out, reference.offset);
+                    r#out.extend(in " ".as_bytes());
+                    put_digits(inout r#out, reference.kind);
+                    r#out.extend(in " ".as_bytes());
+                    put_name(inout r#out, in assembly, reference.name_start, reference.name_end);
+                    r#out.extend(in "\n".as_bytes());
+                }
+            }
+        }
+        r#out
+    }
+
+    fn test_symbols_match_golden() -> bool {
+        let assembled = assemble_file(in symbols_source().as_bytes());
+        assembled.ok
+            && listing(in assembled.assembly).as_slice().eq(in symbols_listing().as_bytes())
+    }
+
+    fn test_extern_names_a_function_of_the_package() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\nextern park = self::fiber::park;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [caller_saved] } {\n>> -- jmp park\n}";
+        let file = assemble_file(in source.as_bytes());
+        if !file.ok || file.assembly.imports.len() != 1 {
+            return false;
+        }
+        match file.assembly.imports.try_get(0) {
+            Option::Some(import) => {
+                let name = name_of(in file.assembly, import.name_start, import.name_end);
+                let path = name_of(in file.assembly, import.path_start, import.path_end);
+                name.as_slice().eq(in "park".as_bytes())
+                    && path.as_slice().eq(in "fiber::park".as_bytes())
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_symbols_library_declares_addresses() -> bool {
+        let lowered = lower(in symbols_source().as_bytes());
+        let want = "    @cfg(arch = \"aarch64\")\n    fn landed_address() -> ForeignVal[u64];\n}\n"
+            .as_bytes();
+        lowered.ok
+            && lowered.text.len() > want.len()
+            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+    }
+
+    // One line per stretch of code with an unwind record, `symbol begin end
+    // record`.
+    fn unwind_listing(in assembly: Assembly) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        for i in 0..assembly.unwinds.len() {
+            let unwind = match assembly.unwinds.try_get(i) {
+                Option::Some(u) => u,
+                Option::None => continue,
+            };
+            if let Option::Some(symbol) = assembly.symbols.try_get(unwind.symbol) {
+                put_name(inout r#out, in assembly, symbol.name_start, symbol.name_end);
+                r#out.extend(in " ".as_bytes());
+                put_digits(inout r#out, unwind.begin);
+                r#out.extend(in " ".as_bytes());
+                put_digits(inout r#out, unwind.end);
+                r#out.extend(in " ".as_bytes());
+                for k in unwind.record_start..unwind.record_end {
+                    put_hex(inout r#out, assembly.records.try_get(k).unwrap_or(0));
+                }
+                r#out.extend(in "\n".as_bytes());
+            }
+        }
+        r#out
+    }
+
+    // Only a Win64 routine has records, and none where its stack pointer is
+    // as the caller left it.
+    fn test_win64_unwind_records() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = win64)\nroutine f { preserves : [rbx, xmm6] clobbers : [flags] } {\n-- push rbx\n~~ rsp, flags <- sub.u64 rsp, 48\n[rsp + 32] <= movaps.u128 xmm6\nrbx <- mov.u64 1\nxmm6 <- movaps.u128 [rsp]\nxmm6 <- movaps.u128 [rsp + 32]\n~~ rsp, flags <- add.u64 rsp, 48\nrbx <- pop\n>> -- ret\nexport @second:\n~~ rsp, flags <- sub.u64 rsp, 136\n~~ rsp, flags <- add.u64 rsp, 136\n>> -- ret\n}\ncontract h() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine h {} {\n-- push rax\nrax <- pop\n>> -- ret\n}";
+        let file = assemble_file(in source.as_bytes());
+        let want = "f 1 5 0100010000020000\nf 5 17 0100010000620000\nf 17 21 010003000034060000620000\nf 21 26 01000500003406000068020000620000\nf 26 30 010003000034060000620000\nf 30 31 010003000034000000020000\nsecond 7 14 0100020000011100\n";
+        file.ok && unwind_listing(in file.assembly).as_slice().eq(in want.as_bytes())
+    }
+
+    // Whether `source` is refused at `line` with `message`.
+    fn refuses(in source: Str, line: u64, in message: Str) -> bool {
+        let lowered = lower(in source.as_bytes());
+        !lowered.ok && lowered.line == line && lowered.message.as_slice().eq(in message.as_bytes())
+    }
+
+    // Constant-time routines that load and store through `ptr` roles, call
+    // each other and zero their `scratch` registers.
+    fn const_time_source() -> Str {
+        "module a::m;\ncontract f(p : u64, secret : u64) -> u64;\ncontract g(p : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f {\n    in p : ptr[u64] = rdi\n    in secret : u64 = rsi\n    scratch t : u64 = rcx\n    clobbers : [rax, rdx, flags]\n} {\n    rax <- mov.u64 [p.rdi]\n    rdx <- lea.u64 [p.rdi + 8]\n    rax, flags <- xor.u64 rax, secret.rsi\n    [rdx] <= mov.u64 rax\n    t.rcx <- mov.u64 secret.rsi\n    ecx, flags <- xor.u32 ecx, ecx\n >> -- jmp @done\n@done:\n >> -- ret\n}\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine g {\n    in p : ptr[u64] = rdi\n    clobbers : [rax, rdx, rcx, flags]\n} {\n >> -- jmp f\n}\n@target(arch = aarch64, abi = aapcs64)\n@const_time\nroutine g {\n    in p : ptr[u64] = x0\n    scratch t : u64 = x9\n    scratch u : u64 = x10\n} {\n    x9 <- ldr.u64 [p.x0]\n    x10 <- ldr.u64 [p.x0 + 8]\n    x9 <- mov.u64 xzr\n    x10 <- mov.u64 #0\n >> -- ret\n}\n"
+    }
+
+    fn test_const_time_routines_are_accepted() -> bool {
+        lower(in const_time_source().as_bytes()).ok
+    }
+
+    // A layout pinned to a struct of another module.
+    fn pinned_source() -> Str {
+        "module a::m;\nlayout Frame : wire self::core::frames::Frame (size = 24, align = 1) {\n    g0 @ 0x00 : u64\n    g1 @ 0x08 : u64\n}\n"
+    }
+
+    // Whether the struct in `text` is that of `pinned_source`.
+    fn wire_agrees(in text: Str) -> bool {
+        check_wire(in pinned_source().as_bytes(), 0, in text.as_bytes()).ok
+    }
+
+    // Whether `text` is refused for `pinned_source`, at its layout, for `why`.
+    fn wire_differs(in text: Str, in why: Str) -> bool {
+        let checked = check_wire(in pinned_source().as_bytes(), 0, in text.as_bytes());
+        let mut want = ChunkSeq::new[u8]();
+        want.extend(
+            in "layout `Frame` does not match `self::core::frames::Frame`: ".as_bytes(),
+        );
+        want.extend(in why.as_bytes());
+        want.extend(in " (E0836)".as_bytes());
+        !checked.ok && checked.line == 2 && checked.message.as_slice().eq(in want.as_slice())
+    }
+
+    fn test_wire_layout_agrees_with_its_struct() -> bool {
+        wire_agrees(
+            in "const WORD: u64 = 8;\npub wire struct Frame {\n    pub g0: u64le, // first\n    g1: ByteArray[WORD],\n    tail: ZeroPad[8],\n}\n",
+        )
+            && wire_agrees(
+                in "wire struct Pair { low: u32le, high: u32be }\nwire struct Frame { g0: Pair, g1: i64, tail: ZeroPad[0x8], }\n",
+            )
+    }
+
+    fn test_wire_layout_differs_from_its_struct() -> bool {
+        wire_differs(
+            in "wire struct Frame { g0: u64le, extra: u32le, g1: u64le, tail: ZeroPad[4], }",
+            in "field `g1` is at 0xc there",
+        )
+            && wire_differs(
+                in "wire struct Frame { g0: u64le, g1: u64le, }",
+                in "the struct has size 16",
+            )
+            && wire_differs(
+                in "wire struct Frame { g0: u64le, other: u64le, tail: ZeroPad[8], }",
+                in "it has no field `g1`",
+            )
+            && wire_differs(
+                in "wire struct Frame { g0: u32le, pad: u32le, g1: u64le, tail: ZeroPad[8], }",
+                in "field `g0` is 4 bytes wide there",
+            )
+            && wire_differs(
+                in "/* wire struct Frame { g0: u64le, } */ struct Frame { g0: u64 }",
+                in "the module has no such wire struct",
+            )
+            && wire_differs(
+                in "wire struct Frame { g0: Word, g1: u64le, }",
+                in "the assembler does not read `Word` in it",
+            )
+    }
+
+    fn test_wire_module_names_its_files() -> bool {
+        let modules = wire_modules(in pinned_source().as_bytes());
+        let named = match modules.try_get(0) {
+            Option::Some(found) => found.as_slice().eq(in "core::frames".as_bytes()),
+            Option::None => false,
+        };
+        let files = module_files(in "core::frames".as_bytes());
+        let flat = match files.try_get(0) {
+            Option::Some(file) => file.as_slice().eq(in "src/core/frames.ves".as_bytes()),
+            Option::None => false,
+        };
+        let directory = match files.try_get(1) {
+            Option::Some(file) => file.as_slice().eq(in "src/core/frames/mod.ves".as_bytes()),
+            Option::None => false,
+        };
+        let root = wire_modules(
+            in "module a::m;\nlayout P : wire self::P (size = 8, align = 1) { a @ 0 : u64 }"
+                .as_bytes(),
+        );
+        let rooted = match root.try_get(0) {
+            Option::Some(found) => found.is_empty(),
+            Option::None => false,
+        };
+        modules.len() == 1 && named && flat && directory && rooted
+    }
+
+    // A pinned layout that no C struct has is declared only by its offsets.
+    fn test_wire_layout_without_a_c_struct() -> bool {
+        let lowered = lower(in pinned_source().as_bytes());
+        let want = "link = \"asm\") {\n}\n".as_bytes();
+        lowered.ok
+            && lowered.text.len() > want.len()
+            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+    }
+
+    fn test_switch_matches_golden() -> bool {
+        let lowered = lower(in switch_source().as_bytes());
+        lowered.ok && lowered.text.as_slice().eq(in switch_library().as_bytes())
+    }
+
+    // @case no_module("layout P (size = 8, align = 8) { a @ 0 : u64 }", 1, "a file starts with `module package::name;`")
+    // @case offset("module a::m;\nlayout P (size = 16, align = 8) { a @ 0 : u64, b @ 12 : u32 }", 2, "layout `P` does not match its C layout")
+    // @case narrow_pointer("module a::m;\nlayout P (size = 4, align = 4) { a @ 0 : u32 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its fields must be 8 bytes each, with no gaps")
+    // @case pinned_align("module a::m;\nlayout P : wire self::P (size = 8, align = 8) { a @ 0 : u64 }", 2, "layout `P` is pinned to a wire struct, whose alignment is 1 (E0836)")
+    // @case pinned_gap_pointer("module a::m;\nlayout P : wire self::P (size = 16, align = 1) { a @ 8 : u64 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its fields must be 8 bytes each, with no gaps")
+    // @case pinned_outside("module a::m;\nlayout P : wire other::P (size = 8, align = 1) { a @ 0 : u64 }", 2, "unexpected `other`")
+    // @case no_routine("module a::m;\ncontract f() -> Unit;", 2, "contract `f` has no routine")
+    // @case no_contract("module a::m;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 3, "routine `f` has no contract")
+    // @case binding("module a::m;\ncontract f(a : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rsi } {\n>> -- ret\n}", 2, "parameter `a` is not bound to its argument register")
+    // @case role("module a::m;\ncontract f(a : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rdi } {\nrax <- mov.u64 a.rsi\n>> -- ret\n}", 5, "`a.rsi` does not name the register of its role")
+    // @case destination("module a::m;\ncontract f() -> u64;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nrax <- add.u64 rcx, rdx\n>> -- ret\n}", 5, "`rcx` writes its first operand")
+    // @case width("module a::m;\ncontract f() -> u64;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nrax <- mov.u64 eax\n>> -- ret\n}", 5, "`eax` does not have the statement's width")
+    // @case target("module a::m;\ncontract f() -> Unit;\n@target(arch = riscv64, abi = lp64d)\nroutine f {} {\n>> -- ret\n}", 3, "the targets are x86_64 (sysv, win64) and aarch64 (aapcs64)")
+    // @case outside("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp park\n}", 4, "routine `f` names a symbol the file does not define")
+    // @case other_target("module a::m;\ncontract f() -> Unit;\ncontract g() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp g\n}\n@target(arch = aarch64, abi = aapcs64)\nroutine g {} {\n>> -- ret\n}", 5, "routine `f` names a symbol the file does not define")
+    // @case first_label("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nexport @x:\n>> -- ret\n}", 5, "exported label `x` needs instructions both before it and after it")
+    // @case last_label("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\nexport @x:\n}", 6, "exported label `x` needs instructions both before it and after it")
+    // @case label_taken("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\nexport @f:\n>> -- ret\n}", 4, "`f` is declared twice")
+    // @case align("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\n@align(3)\nroutine f {} {\n>> -- ret\n}", 4, "`3` is not a power of two")
+    // @case address_unknown("module a::m;\naddress a = nothing;", 2, "unknown name `nothing`")
+    // @case address_taken("module a::m;\ncontract f() -> Unit;\naddress f = f;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 3, "`f` is declared twice")
+    // @case import_outside("module a::m;\nextern park = crate::park;", 2, "unexpected `crate`")
+    // @case import_member("module a::m;\nextern park = self::park.later;", 2, "unexpected `park.later`")
+    // @case import_twice("module a::m;\nextern park = self::a;\nextern park = self::b;", 3, "`park` is declared twice")
+    // @case import_taken("module a::m;\ncontract f() -> Unit;\nextern f = self::a;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 5, "`f` is declared twice")
+    // @case byte_store("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rdi in b : u64 = rsi } {\n[rdi] <= mov.u8 rsi\n>> -- ret\n}", 5, "`mov.u8` has a width that is not supported")
+    // @case float_load("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f {} {\nx9 <- ldr.u32 [sp]\nd0 <- ldr.u32 [sp]\n>> -- ret\n}", 6, "`d0` does not have the statement's width")
+    // @case pointer_align("module a::m;\nlayout P (size = 8, align = 16) { a @ 0 : u64 }\ncontract f(p : ptr[P]) -> Unit;", 3, "layout `P` is passed by pointer, so its alignment can be at most 8")
+    // @case writes_missing("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, flags] } {\nrax <- add.u64 rax, 1\n>> -- ret\n}", 5, "the left side of this statement names exactly `rax, flags` (E0837)")
+    // @case writes_extra("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, flags] } {\nrax, flags <- mov.u64 1\n>> -- ret\n}", 5, "the left side of this statement names exactly `rax` (E0837)")
+    // @case writes_none("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n? pause\n>> -- ret\n}", 5, "this statement writes no register, so its left side names none (E0837)")
+    // @case writes_call("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax] } {\nrax <- call f\n>> -- ret\n}", 5, "the left side of a call is `caller_saved` (E0837)")
+    // @case clobber("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\nrcx <- mov.u64 1\n>> -- ret\n}", 6, "routine `f` changes `rcx`, which is neither an output nor in its `clobbers` (E0839)")
+    // @case callee_saved("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rbx] } {\nrbx <- mov.u64 1\n>> -- ret\n}", 6, "routine `f` does not preserve `rbx` (E0839)")
+    // @case pinned("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x28] } {\nx28 <- mov.u64 #1\n>> -- ret\n}", 6, "routine `f` does not preserve `x28` (E0839)")
+    // @case narrow_restore("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rbx\nebx <- mov.u32 1\nrbx <- mov.u64 [rsp]\n~~ rsp, flags <- add.u64 rsp, 8\n>> -- ret\n}", 9, "routine `f` changes `flags`, which is neither an output nor in its `clobbers` (E0839)")
+    // @case lost_save("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rbx\nebx <- mov.u32 1\n[rsp] <= mov.u32 1\nrbx <- pop\n>> -- ret\n}", 9, "routine `f` does not preserve `rbx` (E0839)")
+    // @case overlapping_store("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [flags] } {\n-- push rbx\nebx <- mov.u32 1\n[rsp - 4] <= add.u64 1\nrbx <- pop\n>> -- ret\n}", 9, "routine `f` does not preserve `rbx` (E0839)")
+    // @case loop_path("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rcx, flags] } {\n-- push rbx\n@again:\nrbx <- mov.u64 rcx\nrcx, flags <- sub.u64 rcx, 1\n>> -- j.nz @again\n>> -- ret\n}", 10, "routine `f` does not preserve `rbx` (E0839)")
+    // @case stack("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rax\n>> -- ret\n}", 6, "routine `f` leaves the stack pointer moved (E0839)")
+    // @case misaligned("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> caller_saved <- call f\n>> -- ret\n}", 5, "routine `f` makes this call with the stack not 16-byte aligned")
+    // @case lost_return("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x16, x17] } {\n>> caller_saved <- bl f\n>> -- ret\n}", 6, "routine `f` does not return to its caller\'s address (E0839)")
+    // @case stub_returns("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { frame : entry_stub } {\n>> -- ret\n}", 5, "routine `f` is an entry stub, so every path in it ends in a trap")
+    // @case switch_contract("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { frame : context_switch } {\n>> -- ret\n}", 4, "routine `f` needs both `switches_stack = true` and `frame : context_switch`, or neither")
+    // @case switch_ledger("module a::m;\ncontract f() -> Unit switches_stack = true;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- ret\n}", 4, "routine `f` needs both `switches_stack = true` and `frame : context_switch`, or neither")
+    // @case switch_slot("module a::m;\ncontract f(a : u64, b : u64) -> Unit switches_stack = true;\n@target(arch = x86_64, abi = sysv)\nroutine f { in a : u64 = rdi in b : u64 = rsi frame : context_switch } {\n[rdi] <= mov.u64 rbx\nrbx <- mov.u64 [rsi + 8]\n~~ rsp <- mov.u64 rsi\n>> -- ret\n}", 8, "routine `f` does not save `rbx, rbp, r12, r13, r14, r15` to one frame and reload it from the same slot of another (E0839)")
+    // @case listed_name("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, x9] } {\n>> -- ret\n}", 4, "unknown name `x9`")
+    // @case timed_branch("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : u64 = rdi in b : u64 = rsi clobbers : [rax, flags] } {\n? test.u64 a.rdi, a.rdi\n>> -- j.z @done\n@done:\n>> -- ret\n}", 7, "routine `f` is `@const_time`, so it takes no conditional branch (E0840)")
+    // @case timed_arm_branch("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = aarch64, abi = aapcs64)\n@const_time\nroutine f { in a : u64 = x0 in b : u64 = x1 } {\n>> -- cbz a.x0, @done\n@done:\n>> -- ret\n}", 6, "routine `f` is `@const_time`, so it takes no conditional branch (E0840)")
+    // @case secret_base("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : u64 = rdi in b : u64 = rsi clobbers : [rax, flags] } {\nrax <- mov.u64 [a.rdi]\n>> -- ret\n}", 6, "routine `f` is `@const_time`, so it forms an address only from `ptr` and `pin` roles, the stack pointer and constants (E0840)")
+    // @case secret_index("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : ptr[u64] = rdi in b : u64 = rsi clobbers : [rax, flags] } {\nrax <- mov.u64 [a.rdi + b.rsi]\n>> -- ret\n}", 6, "routine `f` is `@const_time`, so it forms an address only from `ptr` and `pin` roles, the stack pointer and constants (E0840)")
+    // @case secret_loaded("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : ptr[u64] = rdi in b : u64 = rsi clobbers : [rax, flags] } {\nrax <- mov.u64 [a.rdi]\nrax <- mov.u64 [rax]\n>> -- ret\n}", 7, "routine `f` is `@const_time`, so it forms an address only from `ptr` and `pin` roles, the stack pointer and constants (E0840)")
+    // @case secret_computed("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : ptr[u64] = rdi in b : u64 = rsi clobbers : [rax, flags] } {\nrax <- lea.u64 [a.rdi + b.rsi]\n[rax] <= mov.u64 0\n>> -- ret\n}", 7, "routine `f` is `@const_time`, so it forms an address only from `ptr` and `pin` roles, the stack pointer and constants (E0840)")
+    // @case timed_call("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : u64 = rdi in b : u64 = rsi clobbers : [rax, flags] } {\n>> -- jmp g\n}\ncontract g() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine g {} {\n>> -- ret\n}", 6, "routine `f` is `@const_time`, so it calls and jumps only to `@const_time` routines of this file (E0840)")
+    // @case timed_indirect("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : u64 = rdi in b : u64 = rsi clobbers : [caller_saved] } {\n>> -- jmp a.rdi\n}", 6, "routine `f` is `@const_time`, so it calls and jumps only to `@const_time` routines of this file (E0840)")
+    // @case unzeroed_scratch("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : u64 = rdi in b : u64 = rsi scratch t : u64 = rax } {\nrax <- mov.u64 b.rsi\n>> -- ret\n}", 7, "routine `f` is `@const_time`, so it zeroes `rax` before it returns (E0840)")
+    // @case secret_argument("module a::m;\ncontract f(a : u64, b : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine f { in a : u64 = rdi in b : u64 = rsi } {\n>> -- jmp g\n}\ncontract g(p : u64) -> Unit;\n@target(arch = x86_64, abi = sysv)\n@const_time\nroutine g { in p : ptr[u64] = rdi } {\n>> -- ret\n}", 6, "routine `f` is `@const_time`, so it passes nothing secret to a callee's `ptr` or `pin` role (E0840)")
+    // @case sigil_return("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- ret\n}", 5, "this statement takes the `>>` sigil (E0838)")
+    // @case sigil_wrong("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n!! -- ret\n}", 5, "this statement takes the `>>` sigil (E0838)")
+    // @case sigil_extra("module a::m;\ncontract f() -> u64;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> rax <- mov.u64 1\n>> -- ret\n}", 5, "this statement takes no sigil (E0838)")
+    // @case sigil_barrier("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f {} {\n-- isb\n>> -- ret\n}", 5, "this statement takes the `!!` sigil (E0838)")
+    // @case sigil_system("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [fpcr] } {\nfpcr <- msr fpcr, x0\n>> -- ret\n}", 5, "this statement takes the `!!` sigil (E0838)")
+    // @case sigil_stack("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [flags] } {\nrsp, flags <- sub.u64 rsp, 8\n~~ rsp, flags <- add.u64 rsp, 8\n>> -- ret\n}", 5, "this statement takes the `~~` sigil (E0838)")
+    // @case sigil_arm_stack("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f {} {\nsp <- sub.u64 sp, #16\n~~ sp <- add.u64 sp, #16\n>> -- ret\n}", 5, "this statement takes the `~~` sigil (E0838)")
+    // @case frame_word("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { frame : standard } {\n>> -- ret\n}", 4, "`standard` is not supported yet")
+    fn test_refuses(in source: Str, line: u64, in message: Str) -> bool {
+        refuses(in source, line, in message)
+    }
+}
