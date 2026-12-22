@@ -285,3 +285,20 @@ about the Vesper code.
 The replays under `tests/executable/beacon-*` compare the packages with
 recorded bytes and records, and `aspect acceptance test-goldens` builds and
 runs them. A package's `mutants.json` names changes that its replay catches.
+
+`tests/executable/beacon-collector` checks the transport against the
+OpenTelemetry Collector (contrib distribution, tested with 0.165.0): the
+collector takes Beacon's OTAP and OTLP calls, and Beacon's receiver decodes
+what the collector's `otelarrow` exporter sends, in cleartext and over TLS with
+a bearer token. It runs only when `VESPER_OTELCOL` names an `otelcol-contrib`
+binary, so CI passes over it. To run it, build it and start it with the
+variable set:
+
+```
+vesper build tests/executable/beacon-collector -o beacon-collector \
+  --link-search <directory of libvesper_crypto_sys.a> \
+  --link-search <directory of libvesper_warp_keys.a>
+VESPER_OTELCOL=<path to otelcol-contrib> ./beacon-collector
+```
+
+The warp keys library only satisfies the linker, so an empty archive does.
