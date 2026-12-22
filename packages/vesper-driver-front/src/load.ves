@@ -77,13 +77,13 @@ use @vesper/verify-source::boolean_contract::{
 };
 use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
 use @vesper/verify-source::trusted_axiom::{Axiom, describe_unpinned};
-use @vesper/vsys::{declares_assembly, error_message, parse_library};
+use @vesper/vsys::{declares_assembly, error_message, library_name, parse_library};
 use @vesper/vsys::lexer::{VsysError, default_limits};
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_dump::describe_refusal;
 use @vesper/vsys::module_error::ModuleError;
 use @vesper/vsys::module_parse::declares_sys_module;
-use @vesper/vsys::module_source::declarations_source;
+use @vesper/vsys::module_source::{SysMount, mount_of};
 use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
 use self::VERIFICATION_FAILED;
 // `include_str` calls, expanded as the loader reads a module.
@@ -1384,6 +1384,7 @@ const BAD_ISOLATION: Str = "isolation is \"direct\", \"mpk_opportunistic\" or \"
 const NOT_SYS_MODULE: Str = "expected a file that opens with `sys module`";
 const MODULE_TAKEN: Str = "a source file already declares this module";
 const NO_MODULE_TARGET: Str = "`sys module` files are not read for this target";
+const LIBRARY_TAKEN: Str = "another library with functions already has this name";
 // The words of `LoadedManifest.modules` that hold each range's start.
 const WORD_NAME: u64 = 0;
 const WORD_PATH: u64 = 2;
@@ -1457,28 +1458,75 @@ fn add_sys_module(
     l.mods.push(2);
 }
 
-// The declarations of a `sys module` source, or the text of its refusal.
+// What a `sys module` source mounts, or the text of its refusal.
 enum SysSource {
-    SysDeclarations(ChunkSeq[u8]),
+    SysMounted(SysMount),
     SysRefused(ChunkSeq[u8]),
 }
 
-fn sys_declarations(in text: Slice[u8], target: SysTarget) -> SysSource {
+fn sys_mount(in text: Slice[u8], in name: Slice[u8], target: SysTarget) -> SysSource {
     handle Fail[ModuleError] in {
         let ir = read_sys_module(in text, target);
-        SysSource::SysDeclarations(declarations_source(in ir))
+        SysSource::SysMounted(mount_of(in ir, in name))
     } with {
         return v => v,
         raise(error, _) => SysSource::SysRefused(describe_refusal(in text, error)),
     }
 }
 
-// Reads each `[vsys.<name>]` of package `index` for the selected target and
-// mounts its declarations as `sys::<name>`.
+// The package a module belongs to: its index and the range of its name.
+copy struct SysOwner {
+    index: u64,
+    name_start: u64,
+    name_end: u64,
+}
+
+// Whether a `.vsys` library already mounted is named `name`: a library's name
+// is its `Ffi` effect, one per package graph.
+fn library_taken(in l: Ld, in name: Slice[u8]) -> bool {
+    for v in 0..l.vsys.len() / VSYS {
+        let at = v *% VSYS;
+        let text = tx(
+            in l,
+            w(in l.vsys.as_slice(), at +% VSYS_TEXT),
+            w(in l.vsys.as_slice(), at +% VSYS_TEXT_END),
+        );
+        let taken = handle Fail[VsysError] in {
+            let declared = library_name(in text.as_slice());
+            eq(in declared.as_slice(), in name)
+        } with {
+            return v => v,
+            raise(_e, _) => false,
+        };
+        if taken {
+            return true;
+        }
+    }
+    false
+}
+
+// The library the functions of module `name` call, as one of the package's
+// `.vsys` libraries.
+fn add_sys_library(inout l: Ld, owner: SysOwner, in shown_file: Slice[u8], in library: Slice[u8]) {
+    let (ds, de) = keep(inout l, in shown_file);
+    let (ts, te) = keep(inout l, in library);
+    l.vsys.push(owner.name_start);
+    l.vsys.push(owner.name_end);
+    l.vsys.push(ds);
+    l.vsys.push(de);
+    l.vsys.push(ts);
+    l.vsys.push(te);
+    l.vsys.push(l.vt.len() / VT);
+    l.vsys.push(0);
+}
+
+// Reads each `[vsys.<name>]` of package `owner` for the selected target,
+// mounts its declarations as `sys::<name>` and keeps the library its
+// functions call.
 fn mount_sys_modules(
     inout l: Ld,
     in m: LoadedManifest,
-    index: u64,
+    owner: SysOwner,
     first_module: u64,
     in dir: Slice[u8],
     in shown: Slice[u8],
@@ -1550,18 +1598,32 @@ fn mount_sys_modules(
                 continue;
             },
         };
-        match sys_declarations(in text.as_slice(), target) {
-            SysSource::SysDeclarations(source) => {
+        match sys_mount(in text.as_slice(), in name.as_slice(), target) {
+            SysSource::SysMounted(mount) => {
                 let mut file_shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 file_shown.extend(in nshown);
                 push_path(inout file_shown, in ps, l.windows);
                 let shown_file = display(in file_shown.as_slice());
                 add_sys_module(
                     inout l,
-                    index,
+                    owner.index,
                     in name.as_slice(),
                     in shown_file.as_slice(),
-                    in source.as_slice(),
+                    in mount.declarations.as_slice(),
+                );
+                if mount.library.is_empty() {
+                    continue;
+                }
+                if library_taken(in l, in name.as_slice()) {
+                    let why = LIBRARY_TAKEN.as_bytes();
+                    refused_file(inout l, in shown, in field.as_slice(), in ps, in why);
+                    continue;
+                }
+                add_sys_library(
+                    inout l,
+                    owner,
+                    in shown_file.as_slice(),
+                    in mount.library.as_slice(),
                 );
             },
             SysSource::SysRefused(refusal) => {
@@ -2441,12 +2503,13 @@ fn package_with_buffers(
         message.extend(in root_names.as_slice());
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
     }
-    mount_sys_modules(inout l, in lm, index, first_module, in dir, in shown, in nshown.as_slice());
+    let (ns, ne2) = keep(inout l, in name);
+    let owner = SysOwner { index, name_start: ns, name_end: ne2 };
+    mount_sys_modules(inout l, in lm, owner, first_module, in dir, in shown, in nshown.as_slice());
     if l.failed {
         return 0;
     }
     let end_module = l.mods.len() / MODULE;
-    let (ns, ne2) = keep(inout l, in name);
     // `[package] vsys`, then `[package] vasm`.
     let vsys_files = rd(in ms, inout at);
     let nvsys = rd(in ms, inout at);
