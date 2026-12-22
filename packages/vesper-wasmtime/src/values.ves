@@ -4,6 +4,10 @@
 // pointer there; an option is a pointer to a value, or 0; a result is a flag
 // and a pointer; a variant is a name and a pointer. Wasmtime owns what a value
 // points to, so it is made with the calls here and freed by `delete_values`.
+//
+// The `set_` and `new_` calls write into a value that holds nothing: one from
+// `new_values`, a new list, tuple or record element, or one `boxed` has moved
+// from. They do not free what a value already holds; `clear_value` does.
 use self::memory::{
     WORD_BYTES,
     allocate,
@@ -16,7 +20,31 @@ use self::memory::{
     write_word,
 };
 
-// `wasmtime_component_valkind_t`, in the order of its numbers.
+// `wasmtime_component_valkind_t`, the number each kind has in a value.
+const TAG_BOOL: u8 = 0;
+const TAG_S8: u8 = 1;
+const TAG_U8: u8 = 2;
+const TAG_S16: u8 = 3;
+const TAG_U16: u8 = 4;
+const TAG_S32: u8 = 5;
+const TAG_U32: u8 = 6;
+const TAG_S64: u8 = 7;
+const TAG_U64: u8 = 8;
+const TAG_F32: u8 = 9;
+const TAG_F64: u8 = 10;
+const TAG_CHAR: u8 = 11;
+const TAG_TEXT: u8 = 12;
+const TAG_LIST: u8 = 13;
+const TAG_RECORD: u8 = 14;
+const TAG_TUPLE: u8 = 15;
+const TAG_VARIANT: u8 = 16;
+const TAG_ENUM: u8 = 17;
+const TAG_OPTIONAL: u8 = 18;
+const TAG_OUTCOME: u8 = 19;
+const TAG_FLAGS: u8 = 20;
+const TAG_RESOURCE: u8 = 21;
+const TAG_MAP: u8 = 22;
+
 pub enum ValueKind {
     Bool,
     S8,
@@ -59,57 +87,57 @@ const FIELD_BYTES: u64 = 48;
 pub fn kind_of(value: u64) -> ValueKind eff [Ffi[WasmtimeMemory]] {
     let kind = byte_at(value);
     match kind {
-        0 => ValueKind::Bool,
-        1 => ValueKind::S8,
-        2 => ValueKind::U8,
-        3 => ValueKind::S16,
-        4 => ValueKind::U16,
-        5 => ValueKind::S32,
-        6 => ValueKind::U32,
-        7 => ValueKind::S64,
-        8 => ValueKind::U64,
-        9 => ValueKind::F32,
-        10 => ValueKind::F64,
-        11 => ValueKind::Char,
-        12 => ValueKind::Text,
-        13 => ValueKind::List,
-        14 => ValueKind::Record,
-        15 => ValueKind::Tuple,
-        16 => ValueKind::Variant,
-        17 => ValueKind::Enum,
-        18 => ValueKind::Optional,
-        19 => ValueKind::Outcome,
-        20 => ValueKind::Flags,
-        21 => ValueKind::Resource,
+        TAG_BOOL => ValueKind::Bool,
+        TAG_S8 => ValueKind::S8,
+        TAG_U8 => ValueKind::U8,
+        TAG_S16 => ValueKind::S16,
+        TAG_U16 => ValueKind::U16,
+        TAG_S32 => ValueKind::S32,
+        TAG_U32 => ValueKind::U32,
+        TAG_S64 => ValueKind::S64,
+        TAG_U64 => ValueKind::U64,
+        TAG_F32 => ValueKind::F32,
+        TAG_F64 => ValueKind::F64,
+        TAG_CHAR => ValueKind::Char,
+        TAG_TEXT => ValueKind::Text,
+        TAG_LIST => ValueKind::List,
+        TAG_RECORD => ValueKind::Record,
+        TAG_TUPLE => ValueKind::Tuple,
+        TAG_VARIANT => ValueKind::Variant,
+        TAG_ENUM => ValueKind::Enum,
+        TAG_OPTIONAL => ValueKind::Optional,
+        TAG_OUTCOME => ValueKind::Outcome,
+        TAG_FLAGS => ValueKind::Flags,
+        TAG_RESOURCE => ValueKind::Resource,
         _ => ValueKind::Map,
     }
 }
 
 fn kind_number(in kind: ValueKind) -> u8 {
     match kind {
-        ValueKind::Bool => 0,
-        ValueKind::S8 => 1,
-        ValueKind::U8 => 2,
-        ValueKind::S16 => 3,
-        ValueKind::U16 => 4,
-        ValueKind::S32 => 5,
-        ValueKind::U32 => 6,
-        ValueKind::S64 => 7,
-        ValueKind::U64 => 8,
-        ValueKind::F32 => 9,
-        ValueKind::F64 => 10,
-        ValueKind::Char => 11,
-        ValueKind::Text => 12,
-        ValueKind::List => 13,
-        ValueKind::Record => 14,
-        ValueKind::Tuple => 15,
-        ValueKind::Variant => 16,
-        ValueKind::Enum => 17,
-        ValueKind::Optional => 18,
-        ValueKind::Outcome => 19,
-        ValueKind::Flags => 20,
-        ValueKind::Resource => 21,
-        ValueKind::Map => 22,
+        ValueKind::Bool => TAG_BOOL,
+        ValueKind::S8 => TAG_S8,
+        ValueKind::U8 => TAG_U8,
+        ValueKind::S16 => TAG_S16,
+        ValueKind::U16 => TAG_U16,
+        ValueKind::S32 => TAG_S32,
+        ValueKind::U32 => TAG_U32,
+        ValueKind::S64 => TAG_S64,
+        ValueKind::U64 => TAG_U64,
+        ValueKind::F32 => TAG_F32,
+        ValueKind::F64 => TAG_F64,
+        ValueKind::Char => TAG_CHAR,
+        ValueKind::Text => TAG_TEXT,
+        ValueKind::List => TAG_LIST,
+        ValueKind::Record => TAG_RECORD,
+        ValueKind::Tuple => TAG_TUPLE,
+        ValueKind::Variant => TAG_VARIANT,
+        ValueKind::Enum => TAG_ENUM,
+        ValueKind::Optional => TAG_OPTIONAL,
+        ValueKind::Outcome => TAG_OUTCOME,
+        ValueKind::Flags => TAG_FLAGS,
+        ValueKind::Resource => TAG_RESOURCE,
+        ValueKind::Map => TAG_MAP,
     }
 }
 
@@ -120,6 +148,13 @@ pub fn new_values(count: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
 
 pub fn value_at(values: u64, index: u64) -> u64 {
     values +% index *% VALUE_BYTES
+}
+
+// Frees all `value` points to and makes it `false`, ready to be set again.
+pub fn clear_value(value: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Wasmtime::wasmtime_component_val_delete(value);
+    write_byte(value, TAG_BOOL);
+    write_word(value +% PAYLOAD, 0);
 }
 
 // Frees the `count` values of `new_values` and all they point to.
