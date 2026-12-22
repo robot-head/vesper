@@ -554,9 +554,21 @@ const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packa
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-bench-causal",
+        "tests/executable/bench-causal in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-bench-layout",
+        "tests/executable/bench-layout in aspect acceptance test-goldens",
+    ),
     ("vesper-chorus-durable", CHORUS_PROBES),
     ("vesper-chorus-durable-probe", CHORUS_PROBES),
     ("vesper-chorus-replica-probe", CHORUS_PROBES),
+    (
+        "vesper-chorus-sim",
+        "tests/executable/chorus-sim-1 to chorus-sim-4",
+    ),
     (
         "vesper-cli-platform",
         "@vesper/cli builds the platform bindings",
@@ -568,6 +580,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-loom-tuf",
         "tests/executable/loom-tuf and loom-tuf-exports",
+    ),
+    (
+        "vesper-nexus-ring-replay",
+        "aspect acceptance test-goldens builds it into the nexus ring replays in tests/executable",
     ),
     (
         "vesper-nexus-wit-replay",
@@ -596,6 +612,8 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ("vesper-prism-response-wire", PRISM_PORTS),
     ("vesper-prism-router", PRISM_PORTS),
     ("vesper-prism-target", PRISM_PORTS),
+    ("vesper-prism-warp-endpoint-alloc", WARP_LIVE_HOST),
+    ("vesper-prism-warp-endpoint-check", WARP_LIVE_HOST),
     ("vesper-prism-warp-live", H3_BUILDS),
     ("vesper-prism-warp-live-check", WARP_LIVE_HOST),
     ("vesper-prism-warp-peer", H3_BUILDS),
@@ -624,6 +642,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/anvil in the cli_test_engine gate",
     ),
     (
+        "vesper-simpulse-journal",
+        "tests/executable/simpulse-journal in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-tempest-coordinator",
         "the coordinator package in crates/vesper-tempest",
     ),
@@ -649,6 +671,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("vesper-warp-xdp-codec", WARP_LIVE_HOST),
     ("vesper-warp-xdp-redirect", XDP_HOST),
+    (
+        "vesper-nexus-run-replay",
+        "the recorded host calls of @vesper/nexus, replayed by tests/executable/nexus-run-1 to nexus-run-4 (`aspect acceptance test-goldens`)",
+    ),
     (
         "vesper-chroma-wasm",
         "the Chroma wasm guest (`vesper-chroma.wasm`): Tier 0 token highlighting as a core module with exported functions, built by Stage 2's library mode and replayed against the Rust reference's wire records by tests/wasm-probes/chroma-guest",
@@ -732,6 +758,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-bench-compile",
         "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
+    ),
+    (
+        "vesper-bench-pmu",
+        "tests/goldens/bench-pmu replays it, and bench_kernel_cli::native_tool_options builds it into the native measurement driver",
     ),
     (
         "vesper-bench-run",
@@ -1174,6 +1204,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/crucible, the choice tape, SplitMix64 generator, shrinker, fuzzer and schedule search of Vesper Crucible, built under Stage 2 as a dependency of @vesper/sim-driver, @vesper/verify-source, @vesper/tool-fuzz-kit, @vesper/coma and @vesper/sundance; its Rust tests are replayed from tests/goldens/crucible (the Rust crate retired)",
     ),
     (
+        "vesper-highlight",
+        "@vesper/highlight, Vesper Chroma's Tier 0 classifier, the wire record, palettes and contrast audit and brand assets, built under Stage 2 as a dependency of @vesper/chroma-kit, @vesper/chroma-wasm, @vesper/lsp-features, @vesper/shot-core and @vesper/tour; replayed by tests/executable/highlight (`aspect acceptance test-goldens`)",
+    ),
+    (
         "vesper-span",
         "@vesper/span, the line table, UTF-16 coordinate conversions, edit checks and application, and diagnostic checks in Vesper, built under Stage 2 as a dependency of @vesper/lsp-documents, @vesper/lsp-features, @vesper/lsp-format and @vesper/lsp-proof-run; its Rust tests are replayed from tests/goldens/span (the Rust crate retired)",
     ),
@@ -1216,6 +1250,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-shadow-live",
         "@vesper/shadow-live, the hardware-isolated halves of the differential shadow harness (`run_isolated` and `run_live` over @vesper/isolation) in Vesper, replayed by the native executable tests/executable/shadow-live (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-chrono-capture",
+        "@vesper/chrono-capture, the hardware branch trace of one child process (PMU discovery, child launch and the capture session), replayed by the native executable tests/executable/chrono-capture (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-chrono-perf",
+        "@vesper/chrono-perf, the Linux perf_event_open edge and ring drains of @vesper/chrono-capture, replayed by the native executable tests/executable/chrono-capture",
     ),
 ];
 
