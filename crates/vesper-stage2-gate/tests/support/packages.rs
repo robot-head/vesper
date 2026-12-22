@@ -636,6 +636,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the Beacon gRPC package imports the HPACK codec",
     ),
     (
+        "vesper-prism-http1",
+        "tests/executable/prism-http1-* in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-prism-http2",
         "@vesper/backend-checks-input and @vesper-codegen/core",
     ),
