@@ -1,0 +1,324 @@
+// Runs the Loom sandbox's probe component under @vesper/wasi-host and compares
+// what it observes with what `wasmtime-wasi` shows it under the same settings.
+// The exit status is 0, or the number of the first check that failed.
+use @vesper-std/fs::{IoError, read_path, write_stdout};
+use @vesper/wasi-host::{
+    WasiConfig,
+    captured_stderr,
+    captured_stdout,
+    define_wasi,
+    delete_wasi,
+    new_wasi,
+};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    ValueKind,
+    call,
+    compile_component,
+    delete_values,
+    element_of,
+    error_message,
+    exported_function,
+    field_value,
+    instantiate,
+    length_of,
+    new_engine,
+    new_list,
+    new_record,
+    new_store,
+    new_values,
+    result_is_ok,
+    result_payload,
+    scalar_of,
+    set_bytes,
+    set_field_name,
+    set_fuel,
+    set_scalar,
+};
+
+const COMPONENT: Str = "crates/vesper-loom-sandbox/fixtures/bin/step.component.wasm";
+const FUEL: u64 = 1000000000;
+const STACK_BYTES: u64 = 1048576;
+const MEMORY_BYTES: i64 = 268435456;
+const TABLE_ELEMENTS: i64 = 100000;
+const INSTANCES: i64 = 64;
+const TABLES: i64 = 16;
+const MEMORIES: i64 = 16;
+// Not a multiple of the flood's 1024-byte lines, so its last write is cut short.
+const STDIO_BYTES: u64 = 65000;
+const NEWLINE: u8 = 10;
+
+// How a run ended: the guest answered `ok`, answered `err`, or trapped.
+const ENDED_OK: u64 = 0;
+const ENDED_ERR: u64 = 1;
+const ENDED_TRAP: u64 = 2;
+const ENDED_BROKEN: u64 = 3;
+
+// What one run showed.
+struct Seen {
+    ended: u64,
+    // The text of the guest's answer.
+    text: ChunkSeq[u8],
+    printed: ChunkSeq[u8],
+    complaints: ChunkSeq[u8],
+}
+
+fn broken() -> Seen {
+    Seen {
+        ended: ENDED_BROKEN,
+        text: ChunkSeq::new[u8](),
+        printed: ChunkSeq::new[u8](),
+        complaints: ChunkSeq::new[u8](),
+    }
+}
+
+fn say(in data: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in data);
+    } with {
+        return v => v,
+        raise(e, _) => {},
+    }
+}
+
+// The invocation record of the step `entry` with no arguments and no tokens.
+fn set_invocation(value: u64, in entry: Slice[u8]) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    new_record(value, 5);
+    set_field_name(value, 0, in "protocol-version".as_bytes());
+    set_field_name(value, 1, in "step".as_bytes());
+    set_field_name(value, 2, in "entry".as_bytes());
+    set_field_name(value, 3, in "args".as_bytes());
+    set_field_name(value, 4, in "tokens".as_bytes());
+    set_scalar(field_value(value, 0), in ValueKind::U32, 1);
+    set_bytes(field_value(value, 1), in ValueKind::Enum, in "proc-macro".as_bytes());
+    set_bytes(field_value(value, 2), in ValueKind::Text, in entry);
+    new_list(field_value(value, 3), 0);
+    new_list(field_value(value, 4), 0);
+}
+
+// The bytes of a `packed-result`'s text table.
+fn text_of(packed: u64) -> ChunkSeq[u8] eff [Ffi[WasmtimeMemory]] {
+    let table = field_value(packed, 2);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new();
+    for i in 0..length_of(table) {
+        text.push(wrapping_u8(scalar_of(element_of(table, i))));
+    }
+    text
+}
+
+fn run_in(
+    engine: u64,
+    component: u64,
+    store: u64,
+    linker: u64,
+    wasi: u64,
+    in entry: Slice[u8],
+) -> Seen eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+    let context = Wasmtime::wasmtime_store_context(store);
+    if set_fuel(context, FUEL) != 0 || !define_wasi(linker, component, wasi) {
+        return broken();
+    }
+    let instance = match instantiate(linker, context, component) {
+        Result::Ok(made) => made,
+        Result::Err(message) => {
+            say(in message);
+            return broken();
+        },
+    };
+    let function = match exported_function(
+        context,
+        in instance,
+        "vesper:sandbox/step@0.1.0",
+        "run",
+    ) {
+        Option::Some(found) => found,
+        Option::None => {
+            return broken();
+        },
+    };
+    let args = new_values(1);
+    let results = new_values(1);
+    set_invocation(args, in entry);
+    let error = call(context, in function, args, 1, results, 1);
+    let mut ended = ENDED_TRAP;
+    let mut text: ChunkSeq[u8] = ChunkSeq::new();
+    if error == 0 {
+        ended = if result_is_ok(results) {
+            ENDED_OK
+        } else {
+            ENDED_ERR
+        };
+        text = text_of(result_payload(results));
+    } else {
+        let message = error_message(error);
+        if message.len() == 0 {
+            ended = ENDED_BROKEN;
+        }
+    }
+    delete_values(args, 1);
+    delete_values(results, 1);
+    Seen {
+        ended,
+        text,
+        printed: captured_stdout(wasi),
+        complaints: captured_stderr(wasi),
+    }
+}
+
+// Runs the step `entry` in a store and a linker of its own.
+fn run_step(
+    engine: u64,
+    component: u64,
+    in entry: Str
+) -> Seen eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+    let limits = StoreLimits {
+        memory_bytes: MEMORY_BYTES,
+        table_elements: TABLE_ELEMENTS,
+        instances: INSTANCES,
+        tables: TABLES,
+        memories: MEMORIES,
+    };
+    let config = WasiConfig {
+        wall_clock_ns: 1700000000123456789,
+        monotonic_ns: 42,
+        random_seed: 7,
+        max_stdio_bytes: STDIO_BYTES,
+    };
+    let store = new_store(engine, in limits);
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let wasi = new_wasi(in config);
+    let seen = run_in(engine, component, store, linker, wasi, in entry.as_bytes());
+    Wasmtime::wasmtime_component_linker_delete(linker);
+    Wasmtime::wasmtime_store_delete(store);
+    delete_wasi(wasi);
+    seen
+}
+
+// The byte at `i`, or 256 past the end.
+fn byte(in data: Slice[u8], i: u64) -> u64 {
+    match data.try_get(i) {
+        Option::Some(found) => widen_u64(found),
+        Option::None => 256,
+    }
+}
+
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.len() > text.len() {
+        return false;
+    }
+    for start in 0..wrapping_add(wrapping_sub(text.len(), part.len()), 1) {
+        let mut same = 0;
+        while same < part.len() && byte(in text, wrapping_add(start, same)) == byte(in part, same) {
+            same = wrapping_add(same, 1);
+        }
+        if same == part.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is(in text: Slice[u8], in expected: Slice[u8]) -> bool {
+    text.len() == expected.len() && holds(in text, in expected)
+}
+
+// Whether the run of `entry` ended as `ended` with exactly the text `expected`.
+fn answers(
+    engine: u64,
+    component: u64,
+    in entry: Str,
+    ended: u64,
+    in expected: Str,
+) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+    let seen = run_step(engine, component, in entry);
+    let ok = seen.ended == ended && is(in seen.text, in expected.as_bytes());
+    if !ok {
+        say(in seen.text);
+    }
+    ok
+}
+
+// The same for text the answer only has to hold.
+fn mentions(
+    engine: u64,
+    component: u64,
+    in entry: Str,
+    ended: u64,
+    in part: Str,
+) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+    let seen = run_step(engine, component, in entry);
+    let ok = seen.ended == ended && holds(in seen.text, in part.as_bytes());
+    if !ok {
+        say(in seen.text);
+    }
+    ok
+}
+
+fn checks(engine: u64, component: u64) -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+    // Every clock and random number, byte for byte.
+    let clocks = "wall:1700000000.123456789std-wall-ns:1700000000123456789wall-res:Datetime { seconds: 0, nanoseconds: 1 }mono:42mono-res:1random:97fdb6d8a9d35d9daf254d900b6b37a3random-u64:18337732962751630039insecure:5bbca18241eb2fad0367e37596c585bdseed:953aeb70673e29cbe6984080bab12a02";
+    if !answers(engine, component, "clock-random", ENDED_OK, clocks) {
+        return 1;
+    }
+    if !answers(engine, component, "echo", ENDED_OK, "echo as proc-macro") {
+        return 2;
+    }
+    if !answers(engine, component, "authority", ENDED_OK, "cwd:Nonestd-env-count:0") {
+        return 3;
+    }
+    if !answers(engine, component, "sleep", ENDED_ERR, "missing argument 0") {
+        return 4;
+    }
+    if !mentions(engine, component, "udp-bind", ENDED_ERR, "access-denied") {
+        return 5;
+    }
+    // A full stream reports itself closed, so the guest panics on its own
+    // rather than writing past the end.
+    let flood = run_step(engine, component, in "stdout-flood");
+    if flood.ended != ENDED_TRAP
+        || flood.printed.len() != STDIO_BYTES
+        || !holds(in flood.complaints, in "failed printing to stdout".as_bytes())
+    {
+        say(in flood.complaints);
+        return 6;
+    }
+    let panicked = run_step(engine, component, in "panic");
+    if panicked.ended != ENDED_TRAP
+        || !holds(in panicked.complaints, in "fixture panic requested".as_bytes())
+    {
+        say(in panicked.complaints);
+        return 7;
+    }
+    0
+}
+
+fn component() -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in COMPONENT.as_bytes())
+    } with {
+        return v => v,
+        raise(e, _) => ChunkSeq::new[u8](),
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[StdFs]] {
+    let settings = EngineSettings {
+        consume_fuel: true,
+        epoch_interruption: false,
+        max_wasm_stack_bytes: STACK_BYTES,
+    };
+    let engine = new_engine(in settings);
+    let bytes = component();
+    let component = match compile_component(engine, in bytes) {
+        Result::Ok(made) => made,
+        Result::Err(message) => {
+            say(in message);
+            return 20;
+        },
+    };
+    let failed = checks(engine, component);
+    Wasmtime::wasmtime_component_delete(component);
+    Wasmtime::wasm_engine_delete(engine);
+    failed
+}
