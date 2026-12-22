@@ -1226,6 +1226,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/highlight, Vesper Chroma's Tier 0 classifier, the wire record, palettes and contrast audit and brand assets, built under Stage 2 as a dependency of @vesper/chroma-kit, @vesper/chroma-wasm, @vesper/lsp-features, @vesper/shot-core and @vesper/tour; replayed by tests/executable/highlight (`aspect acceptance test-goldens`)",
     ),
     (
+        "vesper-silicon",
+        "@vesper/silicon in packages/vesper-silicon, replayed by tests/goldens/silicon and the silicon-* executables",
+    ),
+    (
         "vesper-silicon-host",
         "@vesper/silicon-host, the devicetree, platform, register, DMA, cache, page-frame, interrupt-guard and RISC-V interrupt-controller models, the typed accessor generator and the register hazard checker over @vesper/silicon in Vesper, replayed by the native executables tests/executable/silicon-devicetree, silicon-models, silicon-intc, silicon-pac and silicon-aia and checked by tests/cli/silicon-linear (no Stage 2 object: nothing links it yet)",
     ),
