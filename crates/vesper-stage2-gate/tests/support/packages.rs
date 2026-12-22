@@ -560,6 +560,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "standalone package tests in packages/vesper-asm",
     ),
     (
+        "vesper-beacon",
+        "@vesper/beacon, replayed by tests/executable/beacon-core through `aspect ci goldens`",
+    ),
+    (
+        "vesper-beacon-arrow",
+        "@vesper/beacon-arrow and its packages, replayed by tests/executable/beacon-* through `aspect ci goldens`",
+    ),
+    (
         "vesper-bench-causal",
         "tests/executable/bench-causal in aspect acceptance test-goldens",
     ),
