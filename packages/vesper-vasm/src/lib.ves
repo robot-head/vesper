@@ -23,8 +23,17 @@ use @vesper/asm::{
     error_text,
     register_info,
 };
-use self::symbols::{NO_SYMBOL, add_references, add_symbol, new_assembly, resolves};
-pub use self::symbols::{Assembly, Reference, Symbol, name_of, symbol_named};
+use self::symbols::{add_import, add_references, add_symbol, new_assembly, resolves};
+pub use self::symbols::{
+    Assembly,
+    Import,
+    NO_SYMBOL,
+    Reference,
+    Symbol,
+    import_named,
+    name_of,
+    symbol_named,
+};
 use self::lex::{TOKEN_END, TOKEN_NUMBER, TOKEN_PUNCT, TOKEN_WORD, Token, byte_at, tokens};
 
 const ERROR_SYNTAX: u64 = 1;
@@ -129,6 +138,7 @@ const SIGILS: Str = ">> !! ~~";
 const ROLE_KINDS: Str = "in out inout pin scratch";
 const REGISTER_LISTS: Str = "clobbers preserves";
 
+const ASCII_COLON: u8 = 58;
 const ASCII_SPACE: u8 = 32;
 const ASCII_DOT: u8 = 46;
 const ASCII_ZERO: u8 = 48;
@@ -1207,7 +1217,9 @@ fn emit_routine(
             following = export.name;
         }
         let spelled = source[piece.start..piece.end];
-        if symbol_named(in file.assembly, target, in spelled) != NO_SYMBOL {
+        if symbol_named(in file.assembly, target, in spelled) != NO_SYMBOL
+            || import_named(in file.assembly, in spelled) != NO_SYMBOL
+        {
             refuse(ERROR_DUPLICATE, name.line, piece);
         }
         let symbol = add_symbol(
@@ -1423,8 +1435,8 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
             parse_contract(inout file, in source);
         } else if eat(inout file, in source, in "address") {
             parse_address(inout file, in source);
-        } else if is(in source, peek(in file), in "extern") {
-            refuse_token(ERROR_UNSUPPORTED, peek(in file));
+        } else if eat(inout file, in source, in "extern") {
+            parse_extern(inout file, in source);
         } else if is(in source, peek(in file), in "@") {
             parse_routine(inout file, in source);
         } else {
@@ -1474,6 +1486,46 @@ fn parse_address(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     expect(inout file, in source, in ";");
     file.addresses
         .push(Address { name: range_of(name), target: range_of(target), line: name.line });
+}
+
+// The `::segment`s after `self`, up to the `;`.
+fn parse_path(inout file: File, in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VasmError]] {
+    let mut path = ChunkSeq::new[u8]();
+    loop {
+        expect(inout file, in source, in "::");
+        let segment = word(inout file);
+        for i in segment.start..segment.end {
+            if byte_at(in source, i) == ASCII_DOT {
+                refuse_token(ERROR_SYNTAX, segment);
+            }
+        }
+        path.extend(in source[segment.start..segment.end]);
+        if eat(inout file, in source, in ";") {
+            break;
+        }
+        path.push(ASCII_COLON);
+        path.push(ASCII_COLON);
+    }
+    path
+}
+
+// `extern NAME = self::path::to::function;`, a function of the package that
+// lists the file.
+fn parse_extern(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
+    let name = word(inout file);
+    let spelled = source[name.start..name.end];
+    if import_named(in file.assembly, in spelled) != NO_SYMBOL {
+        refuse_token(ERROR_DUPLICATE, name);
+    }
+    for target in 0..TARGET_COUNT {
+        if symbol_named(in file.assembly, target, in spelled) != NO_SYMBOL {
+            refuse_token(ERROR_DUPLICATE, name);
+        }
+    }
+    expect(inout file, in source, in "=");
+    expect(inout file, in source, in "self");
+    let path = parse_path(inout file, in source);
+    add_import(inout file.assembly, in spelled, in path.as_slice());
 }
 
 // One field of a wire struct.
