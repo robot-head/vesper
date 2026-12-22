@@ -7,7 +7,6 @@ use @vesper/loom-sandbox::{
     ARTIFACT_PREVIEW1,
     artifact_classify,
 };
-use @vesper-std/env::{os, os_windows};
 use @vesper/loom-transport::flat::{
     Diagnostic,
     Invocation,
@@ -42,14 +41,12 @@ use @vesper/wasmtime::{
     StoreLimits,
     TrapKind,
     ValueKind,
-    call,
     compile_component,
     delete_memory_budget,
     delete_values,
     error_message,
     exported_function,
     fuel_left,
-    instantiate,
     kind_of,
     load_component,
     memory_peak,
@@ -82,15 +79,13 @@ use self::error::{
     timeout_error,
     transport_error,
 };
+use self::guest::{call_guest, instantiate_guest};
 use self::outputs::scan_outputs;
 use self::quote::{read_quotation, unpack_quotation, write_quotation};
 use self::step::{read_packed, unpack, write_invocation};
 
-// The most native stack a guest may use. Windows gives a program's main thread
-// 1 MiB, so there a guest gets half of it, and one that runs out traps before
-// the thread's stack ends.
+// The most native stack a guest may use.
 const STACK_BYTES: u64 = 1048576;
-const WINDOWS_STACK_BYTES: u64 = 524288;
 // The store limiter's value for no limit of its own.
 const UNLIMITED: i64 = -1;
 const LARGEST_LIMIT: i64 = 9223372036854775807;
@@ -233,20 +228,12 @@ fn load(
     }
 }
 
-fn stack_bytes() -> u64 {
-    if os() == os_windows() {
-        WINDOWS_STACK_BYTES
-    } else {
-        STACK_BYTES
-    }
-}
-
 fn open_session(limits: ResourceLimits) -> Session eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let budget = new_memory_budget(limits.max_memory_bytes);
     let settings = EngineSettings {
         consume_fuel: true,
         epoch_interruption: false,
-        max_wasm_stack_bytes: stack_bytes(),
+        max_wasm_stack_bytes: STACK_BYTES,
     };
     let engine = if budget == 0 {
         0
@@ -339,7 +326,7 @@ fn measure_start(
         if error != 0 {
             Wasmtime::wasmtime_error_delete(error);
         } else {
-            match instantiate(linker, context, component) {
+            match instantiate_guest(linker, context, component) {
                 Result::Ok(instance) => {
                     start.fuel = limits.fuel -% fuel_left(context);
                 },
@@ -559,7 +546,7 @@ fn enter(
     version: u32,
 ) -> Result[ComponentFunction, SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let context = Wasmtime::wasmtime_store_context(session.store);
-    let instance = match instantiate(session.linker, context, session.component) {
+    let instance = match instantiate_guest(session.linker, context, session.component) {
         Result::Ok(instance) => instance,
         Result::Err(message) => {
             // Instantiation runs the guest's start code, which is metered too.
@@ -588,7 +575,7 @@ fn enter(
         },
     };
     let results = new_values(1);
-    let error = call(context, in probe, 0, 0, results, 1);
+    let error = call_guest(context, in probe, 0, 0, results, 1);
     if error != 0 {
         delete_values(results, 1);
         return Result::Err(call_failure(in session, in limits, error));
@@ -619,7 +606,7 @@ fn call_run(
     results: u64,
 ) -> Option[SandboxError] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let context = Wasmtime::wasmtime_store_context(session.store);
-    let error = call(context, in run, args, 1, results, 1);
+    let error = call_guest(context, in run, args, 1, results, 1);
     if error != 0 {
         return Option::Some(call_failure(in session, in limits, error));
     }
