@@ -1,6 +1,10 @@
 // The connection and stream errors RFC 9114 and RFC 9204 name, each raised
 // by bytes a raw peer writes.
 use self::h3_link::{
+    STREAM_CONTROL,
+    STREAM_PUSH,
+    STREAM_QPACK_DECODER,
+    STREAM_QPACK_ENCODER,
     FRAME_CANCEL_PUSH,
     FRAME_DATA,
     FRAME_GOAWAY,
@@ -64,6 +68,9 @@ const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;
 const QPACK_DECODER_STREAM_ERROR: u64 = 0x202;
 
 const FRAME_SETTINGS: u64 = 0x04;
+// HTTP/2's SETTINGS_ENABLE_PUSH, which HTTP/3 forbids.
+const HTTP2_ENABLE_PUSH: u8 = 0x02;
+const NOT_MODIFIED: u64 = 304;
 // A frame type HTTP/2 used that HTTP/3 reserves.
 const HTTP2_WINDOW_UPDATE: u64 = 0x06;
 // Reserved "grease" frame and stream types an endpoint must ignore.
@@ -149,7 +156,7 @@ fn good_request(inout r.{raw, sd.io, wire}: RawClient, in extra: Slice[u8], fin:
 fn control_without_settings() -> bool eff [Fail[WarpError]] {
     let mut r = client();
     let mut bytes = ChunkSeq::new[u8]();
-    bytes.push(0);
+    let _ = vput(inout bytes, STREAM_CONTROL);
     add_varint_record(inout bytes, FRAME_GOAWAY, 0);
     let _ = open_with(inout r, true, in bytes.as_slice());
     connection_code(inout r) == MISSING_SETTINGS
@@ -194,14 +201,17 @@ fn control_stream_errors() -> bool eff [Fail[WarpError]] {
     // An HTTP/2 setting (ENABLE_PUSH) in the first SETTINGS.
     let mut old = client();
     let mut opening = ChunkSeq::new[u8]();
-    opening.push(0);
-    let setting = bytes2(2, 0);
+    let _ = vput(inout opening, STREAM_CONTROL);
+    let setting = bytes2(HTTP2_ENABLE_PUSH, 0);
     add_record(inout opening, FRAME_SETTINGS, in setting.as_slice());
     let _ = open_with(inout old, true, in opening.as_slice());
     let old_code = connection_code(inout old);
     // A push stream from a client.
     let mut pushing = client();
-    let push_stream = bytes2(1, 0);
+    let mut push_stream = ChunkSeq::new[u8]();
+    let _ = vput(inout push_stream, STREAM_PUSH);
+    // Push ID 0.
+    push_stream.push(0);
     let _ = open_with(inout pushing, true, in push_stream.as_slice());
     let push_code = connection_code(inout pushing);
     control_without_settings()
@@ -219,11 +229,15 @@ fn control_stream_errors() -> bool eff [Fail[WarpError]] {
 fn qpack_stream_errors() -> bool eff [Fail[WarpError]] {
     // An encoder stream inserting with a static name reference past the
     // table's end.
-    let mut insert = bytes2(0x02, 0x3f);
-    push_pair(inout insert, 0xe1, 0xff);
-    insert.push(0x01);
+    let mut insert = ChunkSeq::new[u8]();
+    let _ = vput(inout insert, STREAM_QPACK_ENCODER);
+    push_pair(inout insert, 0x3f, 0xe1);
+    push_pair(inout insert, 0xff, 0x01);
     // A decoder stream acknowledging a section nobody sent.
-    let acknowledge = bytes2(0x03, 0x80);
+    let mut acknowledge = ChunkSeq::new[u8]();
+    let _ = vput(inout acknowledge, STREAM_QPACK_DECODER);
+    // Section Acknowledgment for stream 0.
+    acknowledge.push(0x80);
     beside_control(in insert.as_slice()) == QPACK_ENCODER_STREAM_ERROR
         && beside_control(in acknowledge.as_slice()) == QPACK_DECODER_STREAM_ERROR
 }
@@ -608,7 +622,7 @@ fn not_modified_keeps_the_representation_length() -> bool eff [Fail[WarpError]] 
     }
     let mut events = warp_events(inout r.c.conn);
     let reply = next_event(inout events);
-    if reply.kind != EventKind::Response || reply.status != 304 || reply.body.len != 0 {
+    if reply.kind != EventKind::Response || reply.status != NOT_MODIFIED || reply.body.len != 0 {
         return false;
     }
     // A 304 that does carry content is malformed.
