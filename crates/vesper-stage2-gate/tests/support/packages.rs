@@ -879,7 +879,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-ebpf-input",
-        "`vesper build --target bpf`'s eBPF input from the Vesper checker (#6565), built under Stage 2 as a dependency of @vesper/cli and compared with the shipped compiler's objects by tests/cli_front.rs",
+        "`vesper build --target bpf`'s eBPF input from the Vesper checker (#6565), built under Stage 2 as a dependency of @vesper/cli and compared with the shipped compiler's objects by tests/cli/front",
     ),
     (
         "vesper-editor-guard",
@@ -907,15 +907,15 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-verified-input",
-        "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli_front.rs",
+        "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli/front",
     ),
     (
         "vesper-doc-engine",
-        "the shared `vesper doc` engine for files, packages and offline bundles (#6617), built under Stage 2 inside @vesper/cli-engine-commands and compared by tests/cli_front.rs",
+        "the shared `vesper doc` engine for files, packages and offline bundles (#6617), built under Stage 2 inside @vesper/cli-engine-commands and compared by tests/cli/front",
     ),
     (
         "vesper-forge-engine",
-        "`vesper forge` of the Rust-free `vesper` (#6623): the source and policy files, the configuration and the strict macro parse answered as the shipped compiler answers them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override and compared by tests/cli_front.rs",
+        "`vesper forge` of the Rust-free `vesper` (#6623): the source and policy files, the configuration and the strict macro parse answered as the shipped compiler answers them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override and compared by tests/cli/front",
     ),
     (
         "vesper-lint-engine",

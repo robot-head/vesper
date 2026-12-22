@@ -3,7 +3,7 @@
 What a command printed, recorded from a reference compiler and compared with
 `vesper` by the gate tests, so the gate needs no second compiler to run.
 
-One directory per suite (`cli_test_engine/`, `cli_front/`), one
+One directory per suite (`cli_test_engine/`), one
 `<family>.answers` file per command family, one tab-separated row per case:
 `case`, exit status, stdout, stderr. A stream is `=<escaped text>` when it is
 UTF-8 of at most 1,024 bytes (diagnostics and usage text, readable in a
