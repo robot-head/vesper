@@ -146,8 +146,8 @@ per arm. Each arm checks the recovered record and all outputs outside the timer.
 `@vesper/flux-quarry` is the sink with its database in Vesper: it opens and
 recovers, commits, reads outputs and simulates crashes over
 `@vesper/quarry-durable`, using the record scan, write order and checkpoint
-cadence of `@vesper/flux`. It runs where `@vesper/quarry-device` has a disk
-binding, which is Linux. Rust callers use the Rust `QuarrySink`.
+cadence of `@vesper/flux`. It runs on the systems `@vesper/quarry-device` has a
+disk binding for. Rust callers use the Rust `QuarrySink`.
 
 `tests/executable/flux-quarry` is a script of sink calls and the transcript of
 the Rust sink for it, which `aspect acceptance test-goldens` replays.
