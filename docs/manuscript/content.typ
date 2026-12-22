@@ -2803,9 +2803,9 @@ These five mechanisms are design targets. #link(<appendix-a>)[Appendix A] identi
 
 The repository boots from a committed WebAssembly compiler seed. No Rust compiler takes part in the self-build chain:
 
-- *`Stage 0` (`bootstrap/stage2-seed/stage2.wasm` on Wasmtime):* The committed seed is the Stage 2 compiler (`@vesper/stage2`, `packages/vesper-stage2`) as a WASI 0.2 component, executed deterministically under the pinned Wasmtime CLI (in-process or precompiled `.cwasm`). The C11 core-Wasm interpreter `bootstrap/seed/runner/vwasm.c` is an independent second runner that the Stage 2 gate checks Wasmtime against.
+- *`Stage 0` (`bootstrap/stage2-seed/stage2.wasm` on Wasmtime):* The committed seed is the Stage 2 compiler (`@vesper/stage2`, `packages/vesper-stage2`) as a WASI 0.2 component, executed deterministically under the pinned Wasmtime CLI (in-process or precompiled `.cwasm`). The C11 core-Wasm interpreter `bootstrap/seed/runner/vwasm.c` is an independent second runner in C11.
 - *`Stage 1` (`@vesper-lang/compiler`):* The Stage 1 front end in `packages/vesper-compiler` is built from source. `bootstrap/stage1.lock` pins its results on the bootstrap corpus, and `vwasm` must reproduce every one.
-- *`Stage 2` fixed point (`crates/vesper-stage2-gate`):* The seed builds generation A of `@vesper/stage2` from the current sources. If A equals the seed, the seed rebuilds itself. Otherwise A builds B and B builds C; B and C must be byte-identical, and every compiler package built by A and by B must match. The resulting compiler builds the shipped `vesper` executable.
+- *`Stage 2` fixed point (`aspect acceptance test-stage2-fixed-point`):* The seed builds generation A of `@vesper/stage2` from the current sources. If A equals the seed, the seed rebuilds itself. Otherwise A builds B and B builds C; B and C must be byte-identical, and every compiler package built by A and by B must match. The resulting compiler builds the shipped `vesper` executable.
 - *DDC comparison (proposed):* Form `stage1_B = compileRef(compilerSrc)` and `stage2_B = exec(stage1_B, compilerSrc)`, then compare `stage2_B` with `stage2_A`. Neither a fixed point alone nor a one-stage reference comparison establishes DDC. The lockfile below is illustrative and records no actual attestation:
 
 ```toml
@@ -4505,6 +4505,31 @@ fn record(in hits: Atomic[u64], in done: Atomic[bool], n: u64) -> u64 {
     }
     done.store(true, MemoryOrder::Release);
     hits.load(MemoryOrder::Acquire)
+}
+```
+
+==== Shared Values (`Shared[A]`)
+<ch-14-4-shared>
+`Shared[A]` holds one value in a heap block with a count of the handles that name it. Each handle owns one count, and dropping the last handle drops the value and frees the block.
+
+- *Mode:* `Shared[A]` is `affine`: a handle moves like any owned value, and `clone` makes another handle to the same block. `A` is `affine`, `portable` and `unordered`.
+- *Operations:* `Shared::new(sink value)` moves `value` into a new block, `clone(in self)` returns another handle, `strong_count(in self) -> u64` returns the number of handles, and `ptr_eq(in self, in other) -> bool` answers whether two handles name one block. The count is updated atomically.
+- *Access:* `match handle { Shared(value) => ... }` borrows the value through the handle. The match consumes nothing, and `value` is read-only: moving a non-copy part of it out is `E0305`, and writing it, with or without `match inout`, is refused. A `let` cannot unpack a handle (`E0827`).
+- *Availability:* a program that names `Shared[...]` or `Shared::...` and declares no `Shared` of its own gets the type. Executables run it; the verified backend of #link(<ch-9>)[Chapter 10] does not.
+
+```
+struct Table {
+    rows: ChunkSeq[u64],
+}
+
+// Both handles read the same rows; the last one to go frees them.
+fn rows_seen(sink table: Table) -> u64 {
+    let first = Shared::new(sink table);
+    let second = first.clone();
+    let n = match second {
+        Shared(t) => t.rows.len(),
+    };
+    n +% first.strong_count()
 }
 ```
 
