@@ -109,6 +109,11 @@ const EFFECT_ROW_MASK: u64 = 2147483647;
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
 
+// A `Fail` instance's or handler's type name (or type id) sits below its
+// capability label (symbol + 1, 0 for none).
+pub const FAIL_LABEL_SHIFT: u32 = 32;
+pub const FAIL_NAME_MASK: u64 = 4294967295;
+
 // A raise taken by a handler in scope rather than the function's own
 // failure exit: the handler's depth (0 the outermost) above this base.
 pub const HANDLER_BASE: u64 = 4294967296;
@@ -145,7 +150,8 @@ pub copy struct HandlerRow {
     nargs: u64,
     // the first argument's type name (0 for one that is not a plain name)
     arg: u32,
-    labelled: bool,
+    // the capability's label symbol + 1, 0 for an unlabelled handler
+    label: u32,
     stateful: bool,
     region: bool,
     body: u64,
@@ -359,7 +365,12 @@ fn read_row(
             arg = a;
         }
     }
-    let labelled = reader.word(in bytes) != 0;
+    let label_name = read_text(inout reader, in bytes, inout names);
+    let label = if names.spells(label_name, in "".as_bytes()) {
+        0
+    } else {
+        label_name +% 1
+    };
     let stateful = reader.word(in bytes) != 0;
     let region = reader.word(in bytes) != 0;
     let body = read_graph(inout reader, in bytes, inout names, named);
@@ -407,7 +418,7 @@ fn read_row(
         effect,
         nargs,
         arg,
-        labelled,
+        label,
         stateful,
         region,
         body,
@@ -529,7 +540,7 @@ fn handler_row_none() -> HandlerRow {
         effect: 0,
         nargs: 0,
         arg: 0,
-        labelled: true,
+        label: 0,
         stateful: true,
         region: true,
         body: NO_GRAPH,
@@ -884,8 +895,10 @@ impl Gen {
 
     // The handler in scope that takes a raise of type `t` (#2657): the
     // innermost whose `Fail` argument names it, as `HANDLER_BASE` plus its
-    // depth; NONE64 when none does.
-    pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32) -> u64 {
+    // depth; NONE64 when none does. A raise on the capability labelled
+    // `label` (symbol + 1) takes only a handler with that label; an
+    // unlabelled one (0) takes any.
+    pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32, label: u64) -> u64 {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
         if n.kind != TyKind::Named || n.n != 0 {
@@ -897,7 +910,11 @@ impl Gen {
                 break;
             }
             k = k -% 1;
-            if widen_u64(n.name) == u64_at(in self.hstack, k) {
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0
+                && widen_u64(n.name) == (entry & FAIL_NAME_MASK)
+                && (label == 0 || entry >> FAIL_LABEL_SHIFT == label)
+            {
                 return add(HANDLER_BASE, k);
             }
         }
@@ -1206,7 +1223,6 @@ impl Gen {
         if fail {
             if r.nargs != 1
                 || r.arg == 0
-                || r.labelled
                 || r.stateful
                 || r.region
                 || r.body == NO_GRAPH
@@ -1351,7 +1367,7 @@ impl Gen {
         // The handled body, with this handler in scope.
         let handled = self.handled_type(r);
         let handled_name = widen_u64(self.ctx.types.node(handled).name);
-        self.hstack.push(handled_name);
+        self.hstack.push(handled_name | wrapping_shl_u64(widen_u64(r.label), FAIL_LABEL_SHIFT));
         // The handled body shares its aliased locals with the enclosing graph.
         // A move through the lexical name must clear the outer slot even when
         // the enclosing graph renamed it.
@@ -1401,7 +1417,7 @@ impl Gen {
             || (r.nargs == 1 && r.arg == 0)
             || r.region
             || r.body == NO_GRAPH
-            || (r.labelled && !self.constant_handler_body(r.body))
+            || (r.label != 0 && !self.constant_handler_body(r.body))
             || r.ret_graph == NO_GRAPH
             || r.op_n == 0
         {
