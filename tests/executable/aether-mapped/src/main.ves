@@ -52,6 +52,8 @@ const KEY_BYTES: u64 = 32;
 const BATCH: u64 = 2;
 const BUDGET: u64 = 16;
 const WATCHDOG_SECONDS: u32 = 30;
+// The pages of one 2 MiB huge page.
+const HUGE_PAGES: u64 = 512;
 
 fn key_bytes(byte: u8) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
@@ -320,6 +322,87 @@ fn image(sink sealer: Sealer) -> Option[SnapshotImage] {
     }
 }
 
+// A snapshot of one huge page, which a memfd takes only through a mapping.
+fn huge_image(sink sealer: Sealer) -> Option[SnapshotImage] {
+    let mut memory = quiesced_memory(GENID_PAGE, GENID_OFFSET, KHZ, DEVICES);
+    let mut page = ChunkSeq::new[u8]();
+    page.resize(PAGE, FIRST_BYTE);
+    let _ = memory.push_page(in page.as_slice());
+    memory.push_zero_page();
+    let _ = page.try_fill(0, PAGE, THIRD_BYTE);
+    let _ = memory.push_page(in page.as_slice());
+    for _ in 3..HUGE_PAGES {
+        memory.push_zero_page();
+    }
+    match quiesce_and_snapshot(sink sealer, sink memory) {
+        Result::Ok(image) => Option::Some(image),
+        Result::Err(refusal) => {
+            let SnapshotRefusal { error: _, sealer } = refusal;
+            sealer.retire();
+            Option::None
+        }
+    }
+}
+
+// A clone of a huge snapshot reads its pages and its own generation block.
+fn huge_clone(in snapshot: SealedSnapshot, inout authority: ForkAuthority, in root: RootKey) -> u64
+    eff [Ffi[KvmHost], Ffi[MappedSys], Ffi[Guest]] {
+    let forked = match fork_mapped(in snapshot, inout authority) {
+        Result::Ok(forked) => forked,
+        Result::Err(_) => return 21,
+    };
+    let MappedForked { clone: taken, ticket } = forked;
+    let mut clone = taken;
+    let mut wanted = ChunkSeq::new[u64]();
+    wanted.push(0);
+    let status = if !reseed(sink ticket, in root, inout clone, in snapshot) {
+        22
+    } else {
+        match clone.prefetch(in wanted.as_slice()) {
+            Result::Ok(_) =>
+                if read_at(clone.base()) == FIRST_WORD
+                    && read_at(clone.base() +% 2 *% PAGE) == THIRD_WORD
+                    && block_is(in clone)
+            {
+                0
+            } else {
+                23
+            },
+            Result::Err(_) => 24,
+        }
+    };
+    if release_mapped_clone(sink clone) {
+        status
+    } else {
+        25
+    }
+}
+
+// Passes on a host with no huge pages free, where the snapshot is on 4 KiB
+// pages.
+fn huge(inout authority: ForkAuthority, in root: RootKey) -> u64
+    eff [Ffi[KvmHost], Ffi[MappedSys], Ffi[Guest]] {
+    let sealer = match authority.boot_sealer(in root) {
+        Result::Ok(sealer) => sealer,
+        Result::Err(_) => return 17,
+    };
+    let frozen = match huge_image(sink sealer) {
+        Option::Some(frozen) => frozen,
+        Option::None => return 18,
+    };
+    let snapshot = match seal_snapshot(sink frozen, true) {
+        Result::Ok(snapshot) => snapshot,
+        Result::Err(_) => return 19,
+    };
+    let status = if snapshot.is_huge() {
+        huge_clone(in snapshot, inout authority, in root)
+    } else {
+        0
+    };
+    release_snapshot(sink snapshot);
+    status
+}
+
 fn run(in root: RootKey) -> u64 eff [Ffi[KvmHost], Ffi[LazySys], Ffi[MappedSys], Ffi[Guest]] {
     let mut authority = fork_authority(0xfeed);
     let sealer = match authority.boot_sealer(in root) {
@@ -336,7 +419,10 @@ fn run(in root: RootKey) -> u64 eff [Ffi[KvmHost], Ffi[LazySys], Ffi[MappedSys],
     };
     let status = clones(in snapshot, inout authority, in root);
     release_snapshot(sink snapshot);
-    status
+    if status != 0 {
+        return status;
+    }
+    huge(inout authority, in root)
 }
 
 pub fn main() -> u64 eff [Ffi[KvmHost], Ffi[LazySys], Ffi[MappedSys], Ffi[Guest]] {
