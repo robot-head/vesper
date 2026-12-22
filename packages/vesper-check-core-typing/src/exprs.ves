@@ -3662,6 +3662,22 @@ pub fn lookup_alias(in ck: Ck, label: u32) -> u32 {
     0
 }
 
+// The label field of the latent capability `text`, empty when the request
+// names no capability.
+fn latent_label_part(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut part: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut colons: u64 = 0;
+    for i in 0..text.len() {
+        let c = u8_at(in text, i);
+        if c == COLON {
+            colons = inc(colons);
+        } else if colons == LATENT_LABEL_FIELD {
+            part.push(c);
+        }
+    }
+    part
+}
+
 // The capability label a labeled request names: its own `$` label, or
 // the label its source label is an alias of; 0 (and a skip) for a latent
 // label or a source label without an alias.
@@ -3671,16 +3687,7 @@ pub fn request_label(inout ck: Ck, label: u32) -> u32 {
     if starts_with(in text, LATENT_PREFIX) {
         // `required_label`: `$latent:<origin>:<label>:<Eff>` requires its
         // label part, or no label.
-        let mut part: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut colons: u64 = 0;
-        for i in 0..text.len() {
-            let c = u8_at(in text, i);
-            if c == COLON {
-                colons = inc(colons);
-            } else if colons == LATENT_LABEL_FIELD {
-                part.push(c);
-            }
-        }
+        let part = latent_label_part(in text);
         if part.is_empty() {
             return 0;
         }
@@ -3754,7 +3761,9 @@ fn resolve_label(inout ck: Ck, inst: Inst, in args: ChunkSeq[u32]) -> u32 {
 
 // `instantiate_latent_effects(actual, target)`: the latent labels of
 // `actual`'s function types take the labels `target` gives the same
-// effects (where `target`'s row is closed).
+// effects where `target`'s row is closed. Beside a row variable, an
+// unlabeled instance of `target` supplies a latent request that names no
+// capability, so the variable does not take that request too.
 fn instantiate_latent(inout ck: Ck, actual: u32, target: u32) -> u32 {
     let mut from: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut to: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
@@ -3776,37 +3785,41 @@ fn latent_pairs(inout ck: Ck, a: u32, b: u32, inout from: ChunkSeq[u32], inout t
         return;
     }
     let brow = ck.ctx.types.row(bn.r2);
-    if brow.tail == 0 {
-        let arow = ck.ctx.types.row(an.r2);
-        for i in 0..w(arow.n) {
-            let e = ck.ctx.types.effect_at(add(w(arow.a), i));
-            if e.label == 0 {
-                continue;
-            }
-            let mut text = ChunkSeq::new[u8]();
-            ck.ctx.names.write(e.label -% 1, inout text);
-            if !starts_with(in text, LATENT_PREFIX) {
-                continue;
-            }
-            for j in 0..w(brow.n) {
-                let x = ck.ctx.types.effect_at(add(w(brow.a), j));
-                if x.name == e.name && same_effect_args(in ck, e, x) {
-                    if x.label != 0 {
-                        // `BTreeMap::insert`: a later pair replaces.
-                        let mut replaced = false;
-                        for k in 0..from.len() {
-                            if u32_at(in from, k) == e.label {
-                                let ok = to.try_set(k, x.label);
-                                replaced = true;
-                            }
-                        }
-                        if !replaced {
-                            from.push(e.label);
-                            to.push(x.label);
+    let open = brow.tail != 0;
+    let arow = ck.ctx.types.row(an.r2);
+    for i in 0..w(arow.n) {
+        let e = ck.ctx.types.effect_at(add(w(arow.a), i));
+        if e.label == 0 {
+            continue;
+        }
+        let mut text = ChunkSeq::new[u8]();
+        ck.ctx.names.write(e.label -% 1, inout text);
+        if !starts_with(in text, LATENT_PREFIX) {
+            continue;
+        }
+        for j in 0..w(brow.n) {
+            let x = ck.ctx.types.effect_at(add(w(brow.a), j));
+            if x.name == e.name && same_effect_args(in ck, e, x) {
+                let supplies = if open {
+                    x.label == 0 && latent_label_part(in text).is_empty()
+                } else {
+                    x.label != 0
+                };
+                if supplies {
+                    // `BTreeMap::insert`: a later pair replaces.
+                    let mut replaced = false;
+                    for k in 0..from.len() {
+                        if u32_at(in from, k) == e.label {
+                            let ok = to.try_set(k, x.label);
+                            replaced = true;
                         }
                     }
-                    break;
+                    if !replaced {
+                        from.push(e.label);
+                        to.push(x.label);
+                    }
                 }
+                break;
             }
         }
     }
