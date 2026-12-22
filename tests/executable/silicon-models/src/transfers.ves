@@ -41,6 +41,8 @@ const STEPS: u64 = 120;
 const CHANNELS: u64 = 3;
 const RING_SLOTS: u64 = 2;
 const MOST_BYTES: u64 = 5000;
+const WIDE_BYTES: u64 = 0x1_0000_0000;
+const WIDE_PHYS: u64 = 0x8000_0000;
 
 pub fn dma_error(inout acc: ChunkSeq[u8], in e: DmaError) {
     match e {
@@ -56,6 +58,10 @@ pub fn dma_error(inout acc: ChunkSeq[u8], in e: DmaError) {
         DmaError::DmaRegionOverflow => word(inout acc, "region-overflow"),
         DmaError::DmaBadLineSize(n) => {
             word(inout acc, "bad-line");
+            num(inout acc, n);
+        },
+        DmaError::DmaLengthTooWide(n) => {
+            word(inout acc, "length-too-wide");
             num(inout acc, n);
         },
         DmaError::DmaBadDescriptorLength(n) => {
@@ -855,5 +861,48 @@ pub fn dma_run(inout acc: ChunkSeq[u8]) {
     while seed <= SEEDS {
         seed_run(inout acc, seed);
         seed = seed +% 1;
+    }
+}
+
+// A buffer one byte longer than a descriptor can name.
+struct WideBuf {
+    phys: u64,
+}
+
+impl DmaBuffer for WideBuf {
+    fn dma_region(in self) -> DmaRegion {
+        DmaRegion { phys: self.phys, len: WIDE_BYTES }
+    }
+}
+
+// Completes a transfer that should not have started.
+fn retire(inout engine: DmaEngine, inout ledger: Ledger, sink xfer: DmaTransfer[WideBuf]) {
+    let _ = complete(inout engine, 0, 0, Option::None);
+    match engine.poll_complete(inout ledger, sink xfer) {
+        Polled::DmaFinished { status: _, buf: _ } => {},
+        Polled::DmaPending { xfer: again, error: _ } => {
+            retire(inout engine, inout ledger, sink again);
+        },
+    }
+}
+
+pub fn wide_buffer_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    match try_engine(Arch::ArchRiscv64, 0, inout ledger) {
+        Result::Ok(made) => {
+            let mut engine = made;
+            let submitted = engine.submit_tx(inout ledger, 0, sink WideBuf { phys: WIDE_PHYS });
+            match submitted {
+                Submitted::DmaStarted(xfer) => {
+                    retire(inout engine, inout ledger, sink xfer);
+                    false
+                },
+                Submitted::DmaRejected { buf: _, error } => match error {
+                    DmaError::DmaLengthTooWide(n) => n == WIDE_BYTES,
+                    _ => false,
+                },
+            }
+        },
+        Result::Err(_) => false,
     }
 }
