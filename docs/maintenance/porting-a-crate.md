@@ -249,7 +249,7 @@ Everything else is refused, with a message that names the function:
 
 Many Rust APIs do not map onto the forms above one to one. These five
 patterns cover the common cases. Each has a pilot example in
-`crates/vesper-port-pilot` (`vesper/kit.ves`, `src/kit/patterns.rs`), and
+`crates/vesper-port-pilot` (`vesper/kit/src/lib.ves`, `src/kit/patterns.rs`), and
 `tests/kit.rs` runs it against both builds.
 
 **(a) Owned handles.** A Rust type with private state and methods becomes a
@@ -459,4 +459,4 @@ which link no Vesper-built code. Two checks enforce it:
   `cargo metadata`.
 - Bazel: `//crates/vesper-port-harness:compiler_closure_has_no_ports` reads
   `genquery` results for `kind('vesper_port_object', deps(...))`, with
-  `//crates/vesper-chorus` as the positive control.
+  `//crates/vesper-aether` as the positive control.

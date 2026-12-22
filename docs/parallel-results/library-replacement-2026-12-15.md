@@ -62,7 +62,7 @@ Transport parameters and handshake transcripts exercise protocol state. Live pee
 | [`warp-bbr`](../../tools/warp-oracles/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
 | [`warp-shard`](../../tools/warp-oracles/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
 | [`warp-wheel`](../../tools/warp-oracles/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
-| [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `ffi_layout`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
+| [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
 
 - **warp-tls** — Compare transcripts, parameters and replay decisions against rustls. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper-test/warp-retry`, `@vesper/chorus-warp`, `@vesper/flux-tls`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`.
 - **warp** — Replay endpoint events, recovery and stream scheduling against Warp and Quinn. Retain allocation and Lean checks. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper/chorus-warp`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`, `@vesper/warp-streams`, `@vesper/warp-streams-replay`, `@vesper/warp-tls`.
@@ -78,7 +78,7 @@ Frame and QPACK byte comparisons cover encoding. Exercise cancellation and datag
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
+| [`prism-h3`](../../tools/warp-oracles/vesper-prism-h3/) | `port_differential`, `wtransport_interop` | — | — |
 
 - **prism-h3** — Compare H3 events, QPACK bytes and WebTransport streams with both adapters and independent peers. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper/chorus-warp`, `@vesper/prism-hpack`.
 
