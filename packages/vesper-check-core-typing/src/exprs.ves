@@ -64,6 +64,7 @@ use @vesper/check-data::world::{
     Variant,
     World,
     bounds_clone,
+    packed_option_witness,
     bounds_new,
     constructor,
     field_step,
@@ -4519,10 +4520,29 @@ fn construct(
             args.push(arg_ty);
         }
     }
-    let checked_result = ck.ctx.types.named(adt.name, in args);
+    let checked_result = if is_named(in ck, expected, adt.name) && is_packed_option(in ck, expected) {
+        // The alias expander marked the type where it was written, and the
+        // fields were checked against its payload: the value is of that type.
+        expected
+    } else {
+        ck.ctx.types.named(adt.name, in args)
+    };
     return_vector[u32](inout ck.work.ids, sink seen);
     return_vector[u32](inout ck.work.ids, sink args);
     checked_result
+}
+
+// Whether `ty` is `Option` of a `@sentinel_packed` alias.
+pub fn is_packed_option(in ck: Ck, ty: u32) -> bool {
+    packed_option_witness(in ck.ctx.types, in ck.ctx.names, ck.ctx.world.k, ty).is_some()
+}
+
+// Whether `ty` is an `Option`, packed or not.
+fn is_option_type(in ck: Ck, ty: u32, option_sym: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.name == option_sym
+        && (node.n == 1 || is_packed_option(in ck, ty))
 }
 
 // `Checker::generic_bounds` over an ADT's generics.
@@ -7186,7 +7206,7 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.name == option_sym && node.n == 1 {
+    if is_option_type(in ck, ty, option_sym) {
         return try_option(inout ck, ex, ck.ctx.types.arg(ty, 0));
     }
     if node.kind != TyKind::Named || node.name != result_sym || node.n != 2 {
@@ -7303,10 +7323,7 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let option_sym = ck.ctx.names.intern(in OPTION_NAME.as_bytes());
     let result = ck.fn_result;
-    let result_node = ck.ctx.types.node(result);
-    let returns_option = result_node.kind == TyKind::Named
-        && result_node.name == option_sym
-        && result_node.n == 1;
+    let returns_option = is_option_type(in ck, result, option_sym);
     if !returns_option && result != hole {
         error(
             inout ck,
@@ -8326,11 +8343,8 @@ fn next_item(inout ck: Ck, ty: u32, loop_start: u64, slot: u64) -> u32 {
     if result == NONE32 {
         return NONE32;
     }
-    let node = ck.ctx.types.node(result);
-    if node.kind != TyKind::Named
-        || node.name != ck.ctx.names.intern(in STREAM_OPTION.as_bytes())
-        || node.n != 1
-    {
+    let option_sym = ck.ctx.names.intern(in STREAM_OPTION.as_bytes());
+    if !is_option_type(in ck, result, option_sym) {
         return NONE32;
     }
     ck.ctx.types.arg(result, 0)
