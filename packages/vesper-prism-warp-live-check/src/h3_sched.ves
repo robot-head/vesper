@@ -150,6 +150,12 @@ fn append_number(inout bytes: ChunkSeq[u8], value: u64) {
     bytes.push(wrapping_u8(ASCII_ZERO +% value % DECIMAL_BASE));
 }
 
+fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    append_number(inout digits, value);
+    digits
+}
+
 fn server_link(server: H3ConfigAbi) -> Link eff [Fail[WarpError]] {
     let mut l = tracked_link(h3_config(), server);
     let _ = step(inout l);
@@ -164,7 +170,7 @@ fn streaming_config(window: u64) -> H3ConfigAbi {
     cfg
 }
 
-fn get_with_priority(inout l: Link, in path: Str, in priority: Str) -> u64 {
+fn get_with_priority(inout l.{c, cd}: Link, in path: Str, in priority: Str) -> u64 {
     let mut extra = headers_new();
     field(inout extra, in "priority", in priority);
     match send(inout l, in "GET", in path.as_bytes(), in extra, in "".as_bytes()) {
@@ -173,7 +179,7 @@ fn get_with_priority(inout l: Link, in path: Str, in priority: Str) -> u64 {
     }
 }
 
-fn plain_get(inout l: Link, in path: Str) -> u64 {
+fn plain_get(inout l.{c, cd}: Link, in path: Str) -> u64 {
     let extra = headers_new();
     match send(inout l, in "GET", in path.as_bytes(), in extra, in "".as_bytes()) {
         Option::Some(id) => id,
@@ -191,15 +197,14 @@ fn post(
 ) -> Result[u64, ClientError] {
     let mut extra = headers_new();
     if length != 0 {
-        let mut digits = ChunkSeq::new[u8]();
-        append_number(inout digits, length);
+        let digits = decimal(length);
         extra.bytes.extend(in CONTENT_LENGTH.as_bytes());
         extra.bytes.extend(in digits.as_slice());
         extra.meta.push(CONTENT_LENGTH.as_bytes().len());
         extra.meta.push(digits.len());
         extra.meta.push(0);
     }
-    if priority.as_bytes().len() != 0 {
+    if !priority.as_bytes().is_empty() {
         field(inout extra, in "priority", in priority);
     }
     warp_request(
@@ -216,27 +221,82 @@ fn post(
     )
 }
 
-fn opened_post(inout l: Link, in path: Str, length: u64) -> u64 {
+fn opened_post(inout l.{c, cd}: Link, in path: Str, length: u64) -> u64 {
     match post(inout l, in path.as_bytes(), length, in "") {
         Result::Ok(id) => id,
         Result::Err(_) => 0,
     }
 }
 
-fn upload(inout l.{c}: Link, id: u64, in data: Slice[u8]) -> bool {
+fn upload(
+    inout l.{
+        c.c_flags,
+        c.c_id,
+        c.conn.cfg.max_stream_buffer,
+        c.conn.pool,
+        c.conn.r#out,
+        c.conn.scratch
+    }: Link,
+    id: u64,
+    in data: Slice[u8],
+) -> bool {
     client_core_send_body(inout l.c, id, in data) == Result::Ok(())
 }
 
-fn finish_upload(inout l.{c}: Link, id: u64) -> bool {
+fn finish_upload(inout l.{c.c_flags, c.c_id, c.conn.r#out}: Link, id: u64) -> bool {
     client_core_finish_body(inout l.c, id) == Result::Ok(())
 }
 
-fn respond(inout l.{s, sd}: Link, id: u64, status: u16, in body: Slice[u8]) -> bool {
+fn respond(
+    inout l.{s, sd.dec, sd.enc, sd.huff}: Link,
+    id: u64,
+    status: u16,
+    in body: Slice[u8],
+) -> bool {
     let none = headers_new();
     warp_response(inout l.sd, inout l.s, id, status, in none, in body) == Result::Ok(())
 }
 
-fn reset(inout l.{s, sd}: Link, id: u64) {
+fn reset(
+    inout l.{
+        s.conn.cmd,
+        s.conn.pool.chunk_cls,
+        s.conn.pool.chunk_end,
+        s.conn.pool.chunk_next,
+        s.conn.pool.chunk_start,
+        s.conn.pool.free_heads,
+        s.conn.pool.q_free,
+        s.conn.pool.q_head,
+        s.conn.pool.q_len,
+        s.conn.pool.q_tail,
+        s.conn.r#out,
+        s.conn.sess.h_flags,
+        s.conn.sess.h_id,
+        s.conn.sess.h_rest_q,
+        s.conn.sess.h_session,
+        s.conn.sess.pd_q,
+        s.conn.sess.pd_session,
+        s.conn.sess.s_flags,
+        s.conn.sess.s_id,
+        s.conn.sess.stats.streams_rejected,
+        s.conn.sess.w_flags,
+        s.conn.sess.w_held_q,
+        s.conn.sess.w_id,
+        s.conn.sess.w_session,
+        s.conn.sev,
+        s.conn.stats.resets_sent,
+        s.conn.unb_kind,
+        s.conn.unb_stream,
+        s.conn.unparsed,
+        s.r_body_q,
+        s.r_flags,
+        s.r_id,
+        s.r_phase,
+        s.r_reply,
+        sd.dec
+    }: Link,
+    id: u64,
+) {
     server_core_reset_request(inout l.s, inout l.sd.dec, id, CODE_NO_ERROR);
 }
 
@@ -288,7 +348,7 @@ copy struct Turns {
     last: u64,
 }
 
-fn turns(in order: ChunkSeq[u64], id: u64) -> Turns {
+fn turns(in order: Slice[u64], id: u64) -> Turns {
     let mut seen = Turns { found: false, first: 0, last: 0 };
     for i in 0..order.len() {
         if order.try_get(i) == Option::Some(id) {
@@ -328,7 +388,7 @@ fn has_priority(in l: Link, id: u64, urgency: u8, incremental: bool) -> bool {
 }
 
 // Drain the server's events, which must be requests, and answer each.
-fn answer_all(inout l: Link, count: u64, len: u64) -> bool {
+fn answer_all(inout l.{s, sd.dec, sd.enc, sd.huff}: Link, count: u64, len: u64) -> bool {
     let body = ramp(len);
     let mut requests = warp_events(inout l.s.conn);
     for _ in 0..count {
@@ -355,9 +415,9 @@ fn urgency_orders_responses_and_non_incremental_ones_run_to_completion() -> bool
         return false;
     }
     let order = send_order(inout l);
-    let h = turns(in order, high);
-    let d = turns(in order, plain);
-    let w = turns(in order, low);
+    let h = turns(in order.as_slice(), high);
+    let d = turns(in order.as_slice(), plain);
+    let w = turns(in order.as_slice(), low);
     h.found
         && d.found
         && w.found
@@ -378,9 +438,9 @@ fn incremental_responses_of_one_urgency_share_capacity() -> bool eff [Fail[WarpE
         return false;
     }
     let order = send_order(inout l);
-    let first = turns(in order, a);
-    let second = turns(in order, b);
-    let last = turns(in order, late);
+    let first = turns(in order.as_slice(), a);
+    let second = turns(in order.as_slice(), b);
+    let last = turns(in order.as_slice(), late);
     // The two of one urgency interleave: each starts before the other ends.
     first.found
         && second.found
@@ -409,8 +469,8 @@ fn priority_update_overrides_the_header() -> bool eff [Fail[WarpError]] {
         return false;
     }
     let order = send_order(inout l);
-    let one = turns(in order, first);
-    let two = turns(in order, second);
+    let one = turns(in order.as_slice(), first);
+    let two = turns(in order.as_slice(), second);
     one.found && two.found && two.last < one.first
 }
 
@@ -523,7 +583,7 @@ fn streaming_bodies_are_pulled_under_a_window() -> bool eff [Fail[WarpError]] {
 }
 
 // Whether the next server event hands out a streaming request for `id`.
-fn handed_out(inout l: Link, id: u64) -> bool {
+fn handed_out(inout l.{s.conn.hev, s.conn.sev}: Link, id: u64) -> bool {
     let mut events = warp_events(inout l.s.conn);
     for _ in 0..MAX_EVENTS {
         let e = next_event(inout events);
@@ -538,7 +598,12 @@ fn handed_out(inout l: Link, id: u64) -> bool {
 }
 
 // Trailers the client writes past its own HTTP/3 layer, then FIN.
-fn raw_trailers(inout l: Link, id: u64, in name: Str, in value: Slice[u8]) -> u64 {
+fn raw_trailers(
+    inout l.{c, cd, sd.io, wire}: Link,
+    id: u64,
+    in name: Str,
+    in value: Slice[u8],
+) -> u64 {
     let mut fields = headers_new();
     fields.bytes.extend(in name.as_bytes());
     fields.bytes.extend(in value);
@@ -557,7 +622,19 @@ fn raw_trailers(inout l: Link, id: u64, in name: Str, in value: Slice[u8]) -> u6
 }
 
 // Whether the server holds exactly one trailer of this name and value.
-fn trailer_is(inout l: Link, id: u64, in name: Str, in value: Slice[u8]) -> bool {
+fn trailer_is(
+    inout l.{
+        s.conn.hev.bytes,
+        s.conn.hev.meta,
+        s.conn.pool,
+        s.conn.scratch,
+        s.r_id,
+        s.r_trl_q
+    }: Link,
+    id: u64,
+    in name: Str,
+    in value: Slice[u8],
+) -> bool {
     let trailers = server_core_take_trailers(inout l.s, id);
     if trailers.count != 1 {
         return false;
@@ -640,35 +717,54 @@ fn upload_path(i: u64) -> ChunkSeq[u8] {
     path
 }
 
+// Open an upload of two halves and queue the first.
+fn half_upload(inout l.{c, cd}: Link, i: u64, in half: Slice[u8]) -> Option[u64] {
+    let path = upload_path(i);
+    match post(inout l, in path.as_slice(), 2 *% UPLOAD_HALF, in "") {
+        Result::Ok(id) => if upload(inout l, id, in half) {
+            Option::Some(id)
+        } else {
+            Option::None
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn rest_of_upload(
+    inout l.{
+        c.c_flags,
+        c.c_id,
+        c.conn.cfg.max_stream_buffer,
+        c.conn.pool,
+        c.conn.r#out,
+        c.conn.scratch
+    }: Link,
+    id: u64,
+    in half: Slice[u8],
+) -> bool {
+    upload(inout l, id, in half) && finish_upload(inout l, id)
+}
+
 fn whole_bodies_that_cannot_fit_the_connection_budget_do_not_deadlock() -> bool
     eff [Fail[WarpError]] {
     let mut cfg = h3_config();
     cfg.max_connection_buffer = BUDGET;
     let mut l = server_link(cfg);
     let half = ramp(UPLOAD_HALF);
-    let mut ids = ChunkSeq::new[u64]();
-    for i in 0..UPLOADS {
-        let path = upload_path(i);
-        let id = match post(inout l, in path.as_slice(), 2 *% UPLOAD_HALF, in "") {
-            Result::Ok(id) => id,
-            Result::Err(_) => return false,
-        };
-        if !upload(inout l, id, in half.as_slice()) {
-            return false;
-        }
-        ids.push(id);
-    }
-    if !step(inout l) {
+    let first = half_upload(inout l, 0, in half.as_slice()).unwrap_or(0);
+    let second = half_upload(inout l, 1, in half.as_slice()).unwrap_or(0);
+    let newest = half_upload(inout l, 2, in half.as_slice()).unwrap_or(0);
+    if !step(inout l)
+        || !rest_of_upload(inout l, first, in half.as_slice())
+        || !rest_of_upload(inout l, second, in half.as_slice())
+        || !rest_of_upload(inout l, newest, in half.as_slice())
+    {
         return false;
     }
-    for i in 0..ids.len() {
-        let id = ids.try_get(i).unwrap_or(0);
-        if !upload(inout l, id, in half.as_slice()) || !finish_upload(inout l, id) {
-            return false;
-        }
-    }
-    let mut delivered = ChunkSeq::new[u64]();
-    let mut failed = ChunkSeq::new[u64]();
+    // The newest upload is reset; the others finish within the budget.
+    let mut first_delivered: u64 = 0;
+    let mut second_delivered: u64 = 0;
+    let mut reset_uploads: u64 = 0;
     for _ in 0..BUDGET_TURNS {
         if !step(inout l) {
             return false;
@@ -679,35 +775,37 @@ fn whole_bodies_that_cannot_fit_the_connection_budget_do_not_deadlock() -> bool
             if e.kind == EventKind::NoEvent {
                 break;
             }
-            if e.kind == EventKind::Request {
+            if e.kind == EventKind::Request && (e.id == first || e.id == second) {
                 if server_core_buffered_request_bytes(in l.s) > BUDGET {
                     return false;
                 }
-                delivered.push(e.id);
+                if e.id == first {
+                    first_delivered = first_delivered +% 1;
+                } else {
+                    second_delivered = second_delivered +% 1;
+                }
                 reset(inout l, e.id);
-            } else if e.kind == EventKind::RequestFailed && e.code == CODE_EXCESSIVE_LOAD {
-                failed.push(e.id);
+            } else if e.kind == EventKind::RequestFailed
+                && e.id == newest
+                && e.code == CODE_EXCESSIVE_LOAD
+            {
+                reset_uploads = reset_uploads +% 1;
             } else {
                 return false;
             }
         }
     }
-    // The newest upload is reset; the others finish within the budget.
-    let oldest = ids.try_get(0);
-    let next = ids.try_get(1);
-    let newest = ids.try_get(2);
-    failed.len() == 1
-        && failed.try_get(0) == newest
-        && delivered.len() == 2
-        && (delivered.try_get(0) == oldest || delivered.try_get(0) == next)
-        && (delivered.try_get(1) == oldest || delivered.try_get(1) == next)
-        && delivered.try_get(0) != delivered.try_get(1)
+    first != second
+        && second != newest
+        && first_delivered == 1
+        && second_delivered == 1
+        && reset_uploads == 1
         && l.s.conn.stats.budget_resets == 1
         && l.s.conn.error == Option::None
 }
 
 fn send_interim(
-    inout l.{s, sd}: Link,
+    inout l.{s, sd.enc, sd.huff}: Link,
     id: u64,
     status: u16,
     in fields: HeaderList,
