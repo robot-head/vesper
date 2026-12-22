@@ -42,7 +42,7 @@ fn standard_library_packages() {
         ("packages/vesper-std/collections", 71),
         ("packages/vesper-std/fmt", 90),
         ("packages/vesper-std/graph", 80),
-        ("packages/vesper-std/hash", 45),
+        ("packages/vesper-std/hash", 52),
         ("packages/vesper-std/sort", 82),
         ("packages/vesper-std/sugar", 7),
     ]);
