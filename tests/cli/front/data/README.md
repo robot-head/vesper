@@ -40,6 +40,29 @@ Some checks state their own expectations instead of replaying an answer: `src/pa
 writes small packages in the scratch directory and reads the report of `vesper lint --json` on
 them and on two files of the repository's packages.
 
+## Native objects
+
+`aspect acceptance test-native-objects` checks the native objects of Stage 2. It builds
+`packages/vesper-stage2-native` and `tests/fixtures/native_backend_readonly` from the committed
+seed, then runs this package with `$VESPER_NATIVE_COMPILER`, `$VESPER_NATIVE_READONLY` and
+`$VESPER_NATIVE_STORAGE_ROOT` set and no `$VESPER`. The cases are in `native-objects/`:
+
+- `steps.txt`: tab-separated steps in order. A `source`, `repo` or `rewrite` row writes a package
+  from `sources/`, from a file of the repository, or from such a file with one line replaced. A
+  `compile` row compiles one entry for one target; with `keep`, a compile that fails must leave
+  the file at its output as it is. A `readonly` row writes the read-only constant object of a
+  target. A `link` row links objects with the C callers of `drivers/`, and a `run` row runs the
+  result and states its exit status and stderr.
+- `corpus.txt`: fixtures compiled for every target. A `required` one must compile, and each
+  object is relocatable and exports the entry.
+- `answers/objects.golden`: for each `compile` and `readonly` row, the status, the diagnostic and,
+  for an object, what `llvm-readobj` says of its sections, symbols and relocations without their
+  offsets. A failed compile records whether the output was `kept`, `absent`, `written` or
+  `changed`.
+
+The hosted sequence runtime object of each target must export the sequence ABI and import only C
+library calls.
+
 ## Recording
 
 `VESPER_GOLDEN_BLESS=1` rewrites the rows whose answer differs, adds the rows of new cases and

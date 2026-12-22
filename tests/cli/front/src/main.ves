@@ -1,6 +1,8 @@
 // Compares the compiler named by $VESPER with the answers of data/answers over
 // the corpus of the repository $VESPER_REPO (see data/README.md). With
-// VESPER_GOLDEN_BLESS=1 it writes the answers that differ instead.
+// VESPER_GOLDEN_BLESS=1 it writes the answers that differ instead. With
+// $VESPER_NATIVE_COMPILER it checks Stage 2's native objects, after the corpus
+// or, when $VESPER is not set, alone.
 use @vesper-std/env::{var};
 use @vesper-std/fs::{IoError, create_dir_all, kind_file, read, write};
 use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
@@ -13,6 +15,7 @@ use self::front_tables::check_front_tables;
 use self::golden::{save, unseen};
 use self::helpers::run_helpers;
 use self::listed::check_listed;
+use self::native_objects::check_native_objects;
 use self::package_lint::check_package_lint;
 use self::repository::check_repository;
 use self::routes::{check_decline_test, check_lean_variants, check_routes};
@@ -23,6 +26,9 @@ use self::tools::{check_tool_facts, check_tool_facts_top};
 const COMPILER_VARIABLE: Str = "VESPER";
 const REPO_VARIABLE: Str = "VESPER_REPO";
 const BLESS_VARIABLE: Str = "VESPER_GOLDEN_BLESS";
+const NATIVE_VARIABLE: Str = "VESPER_NATIVE_COMPILER";
+const NATIVE_DIRECTORY: Str = "native-objects";
+const ANSWERS_DIRECTORY: Str = "answers";
 const DATA_DIRECTORY: Str = "tests/cli/front/data";
 const SCRATCH_PARENT: Str = "/tmp";
 // The ending that keeps an input of data/scratch away from `vesper fmt` and
@@ -157,12 +163,37 @@ fn report(in line: Str) eff [Ffi[StdFs]] {
     }
 }
 
+// The checks of Stage 2's native objects, with answers of their own.
+fn replay_native(inout context: Context, in data: Str)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let native = under(in data, in NATIVE_DIRECTORY);
+    let mut objects = Context {
+        vesper: String::new(),
+        repo: owned(in context.repo.as_str()),
+        scratch: under(in context.scratch.as_str(), in NATIVE_DIRECTORY),
+        answers: under(in native.as_str(), in ANSWERS_DIRECTORY),
+        blessing: context.blessing,
+        families: ChunkSeq::new(),
+        problems: 0,
+    };
+    check_native_objects(inout objects, in native.as_str());
+    finish(inout objects);
+    context.problems = context.problems +% objects.problems;
+}
+
 pub fn main() -> u64 eff [Ffi[DirectoryInput], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let native = match var(in NATIVE_VARIABLE) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
     let vesper = match var(in COMPILER_VARIABLE) {
         Option::Some(vesper) => vesper,
         Option::None => {
-            report(in "set VESPER to the compiler and VESPER_REPO to the repository");
-            return EXIT_DIFFERED;
+            if !native {
+                report(in "set VESPER to the compiler and VESPER_REPO to the repository");
+                return EXIT_DIFFERED;
+            }
+            String::new()
         },
     };
     let repo = match var(in REPO_VARIABLE) {
@@ -188,13 +219,18 @@ pub fn main() -> u64 eff [Ffi[DirectoryInput], Ffi[StdEnv], Ffi[StdFs], Ffi[StdP
         vesper: vesper,
         repo: repo,
         scratch: path(in scratch_dir),
-        answers: under(in data.as_str(), in "answers"),
+        answers: under(in data.as_str(), in ANSWERS_DIRECTORY),
         blessing: blessing,
         families: ChunkSeq::new(),
         problems: 0,
     };
     let completed = handle Fail[IoError] in {
-        replay(inout context, in data.as_str());
+        if context.vesper.len() > 0 {
+            replay(inout context, in data.as_str());
+        }
+        if native {
+            replay_native(inout context, in data.as_str());
+        }
         true
     } with {
         return done => done,
