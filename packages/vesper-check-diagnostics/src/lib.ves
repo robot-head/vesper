@@ -165,6 +165,8 @@ use @vesper/check-core-typing::methods::{
     inherent_index,
     is_method,
     is_seq_or_slice,
+    is_slice,
+    is_str,
     is_string,
     seq_elem,
 };
@@ -292,6 +294,7 @@ use self::modes_4axis::{has_ghost, has_modal, needs_capsule, symbol};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
 use self::refinements::check_refinements;
+use self::sentinels::sentinel_faults;
 use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
 use self::source_proof::nonzero_reserved_ok;
 use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
@@ -4886,13 +4889,42 @@ fn checked_expanded(
     match refine_surface(in a) {
         Option::Some(rewritten) => {
             let tight = module_above_garbage(base, sink rewritten);
+            if rejects_sentinels(in tight, inout d) {
+                return ChunkSeq::new[u8]();
+            }
             checked_indexed(in source, in tight, standalone, builtin_from, scan_len, inout d)
         },
         Option::None => {
             free_stage_garbage(base);
+            if rejects_sentinels(in a, inout d) {
+                return ChunkSeq::new[u8]();
+            }
             checked_indexed(in source, in a, standalone, builtin_from, scan_len, inout d)
         },
     }
+}
+
+// Reports E0225 for each `@sentinel` value its payload type does not exclude.
+fn rejects_sentinels(in a: Ast, inout d.{rels, rows, text}: Diags) -> bool {
+    let faults = sentinel_faults(in a);
+    for i in 0..faults.len() {
+        if let Option::Some(fault) = faults.try_get(i) {
+            let message = if fault.admitted {
+                "the payload type admits this sentinel"
+            } else {
+                "cannot show that the payload type excludes this sentinel"
+            };
+            let row = new_diag(
+                inout d,
+                in "E0225".as_bytes(),
+                in message.as_bytes(),
+                widen_u64(fault.start),
+                widen_u64(fault.end),
+            );
+            d.rows.push(row);
+        }
+    }
+    !faults.is_empty()
 }
 
 // Index typestate (`T[@a] ~> T[@(a + 1)]`) is followed once, here, and erased
@@ -7506,7 +7538,9 @@ fn checked_typed(
         }
     }
     let unported = world_check_reason(in source, in a, in ck);
-    if !unported.is_empty() {
+    // Errors already found are reported: a part of the module the checker
+    // cannot vet must not let them through.
+    if !unported.is_empty() && !owning_finding(in ck, in unwinds) {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
         if !d.defer_world || resolving || second {
@@ -7519,6 +7553,35 @@ fn checked_typed(
     }
     finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
+}
+
+// Whether the ownership walk found an error that stands whatever the unvetted
+// part of the module holds: any finding but a move of a `Str` or `Slice`
+// view, which owns nothing and which `str-slice` leaves to the world check.
+fn owning_finding(in ck: Ck, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..unwinds.len() {
+        if let Option::Some(u) = unwinds.try_get(i) {
+            if u.kind != FINDING_BORROWED_MOVE || !spans_view(in ck, u.start, u.end) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether an expression spanning exactly `start..end` is a `Str` or `Slice`.
+fn spans_view(in ck: Ck, start: u64, end: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let e = wrapping_u32(i);
+        let x = ck.ex(e);
+        if x.start == start && x.end == end {
+            let ty = ex_type(in ck, e);
+            if ty != NONE32 && (is_str(in ck, ty) || is_slice(in ck, ty)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // The rows of the ownership walk after the typing rows, deduplicated as
