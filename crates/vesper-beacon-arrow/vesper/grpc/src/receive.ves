@@ -55,6 +55,7 @@ use self::protocol::{
     MAX_HEADERS,
     MAX_READ,
     MAX_STATUS,
+    MAX_STREAMS,
     MAX_WINDOW,
     METHOD_NAME,
     MIME,
@@ -90,6 +91,7 @@ use self::protocol::{
     valid,
 };
 use self::reason::{GRPC_MESSAGE, UNKNOWN_STATUS, decode_reason};
+use self::streams::{adjust_parked, call_select, call_stream_count, discard_stream, open_stream};
 
 fn be(in bytes: Slice[u8]) -> u64 {
     let mut n: u64 = 0;
@@ -101,18 +103,20 @@ fn be(in bytes: Slice[u8]) -> u64 {
 
 fn settings(
     inout c.{
-        settings,
-        ready,
+        can_index,
+        control,
         credit,
+        dynamic,
+        indexed,
         initial,
         max_payload,
+        parked,
         permit,
-        control,
+        ready,
+        reset_table,
         server,
-        dynamic,
-        can_index,
-        indexed,
-        reset_table
+        settings,
+        spare
     }: Call,
     f: Http2Frame,
     in bytes: Slice[u8],
@@ -144,8 +148,9 @@ fn settings(
             if v > MAX_WINDOW {
                 return BAD_WINDOW;
             }
-            c.credit = c.credit +% wrapping_i64(v) -% wrapping_i64(c.initial);
-            if c.credit > wrapping_i64(MAX_WINDOW) {
+            let change = wrapping_i64(v) -% wrapping_i64(c.initial);
+            c.credit = c.credit +% change;
+            if c.credit > wrapping_i64(MAX_WINDOW) || !adjust_parked(inout c, change) {
                 return BAD_WINDOW;
             }
             c.initial = v;
@@ -165,11 +170,15 @@ fn settings(
     OK
 }
 
-fn grant(
-    inout c.{connection, credit, reader.stream_id, started}: Call,
-    id: u32,
-    in bytes: Slice[u8],
-) -> u64 {
+fn widen_stream(inout c.{credit}: Call, n: u64) -> u64 {
+    c.credit = c.credit +% wrapping_i64(n);
+    if c.credit > wrapping_i64(MAX_WINDOW) {
+        return BAD_WINDOW;
+    }
+    OK
+}
+
+fn grant(inout c: Call, id: u32, in bytes: Slice[u8]) -> u64 {
     if bytes.len() != INCREMENT_BYTES {
         return BAD_FRAME;
     }
@@ -182,18 +191,28 @@ fn grant(
             return BAD_WINDOW;
         }
         c.connection = c.connection +% n;
-    } else if id < c.reader.stream_id && id % STREAM_STEP == FIRST_STREAM {
-        // A peer may still send credit for a stream closed in both directions.
         return OK;
-    } else if id == c.reader.stream_id && c.started {
-        c.credit = c.credit +% wrapping_i64(n);
-        if c.credit > wrapping_i64(MAX_WINDOW) {
-            return BAD_WINDOW;
+    }
+    if c.multiplex {
+        if call_select(inout c, id) {
+            return widen_stream(inout c, n);
         }
-    } else {
+        // Credit for a stream that has closed is left over; for one that
+        // never opened it is an error.
+        return if id <= c.highest && id % STREAM_STEP == FIRST_STREAM {
+            OK
+        } else {
+            BAD_FRAME
+        };
+    }
+    // A peer may still send credit for a stream closed in both directions.
+    if id < c.reader.stream_id && id % STREAM_STEP == FIRST_STREAM {
+        return OK;
+    }
+    if id != c.reader.stream_id || !c.started {
         return BAD_FRAME;
     }
-    OK
+    widen_stream(inout c, n)
 }
 
 use @vesper/crypto::ct_eq;
@@ -396,7 +415,7 @@ fn headers(inout c.{reason, response, status}: Call, in h: HpackHeaderBlock, las
 }
 
 fn validate_messages(
-    inout c.{body, checked, max_message, inbound}: Call,
+    inout c.{body, checked, inbound, max_message}: Call,
     final_block: bool,
 ) -> u64 {
     let mut at = c.checked;
@@ -439,6 +458,7 @@ fn stream_frame(
         control,
         cursor,
         decoder,
+        dynamic,
         error,
         half_closed,
         inbound,
@@ -447,7 +467,13 @@ fn stream_frame(
         max_payload,
         offset,
         outbound,
-        reader,
+        reader.end_after_headers,
+        reader.ended,
+        reader.max_frame_payload,
+        reader.pending_headers,
+        reader.seen_headers,
+        reader.stream_id,
+        ready,
         reason,
         reply_started,
         reset_table,
@@ -455,9 +481,8 @@ fn stream_frame(
         route,
         server,
         status,
-        unsent,
-        dynamic,
-        ready
+        stream_consumed,
+        unsent
     }: Call,
     in bytes: Slice[u8],
     in tokens: Slice[u8],
@@ -474,10 +499,11 @@ fn stream_frame(
             return BAD_MESSAGE;
         }
         let charged = frame.next -% HTTP2_FRAME_HEADER_BYTES;
-        if charged > WINDOW -% c.consumed {
+        if charged > WINDOW -% c.consumed || charged > WINDOW -% c.stream_consumed {
             return BAD_WINDOW;
         }
         c.consumed = c.consumed +% charged;
+        c.stream_consumed = c.stream_consumed +% charged;
         if c.server && c.status == UNAUTHENTICATED {
             return OK;
         }
@@ -541,55 +567,70 @@ fn stream_frame(
     OK
 }
 
-fn process(
-    inout c.{
-        accepts,
-        block,
-        body,
-        can_index,
-        checked,
-        connection,
-        consumed,
-        control,
-        credit,
-        cursor,
-        decoder,
-        dynamic,
-        error,
-        half_closed,
-        inbound,
-        indexed,
-        initial,
-        last_stream,
-        max_message,
-        max_payload,
-        offset,
-        outbound,
-        permit,
-        reader,
-        ready,
-        reason,
-        reply_started,
-        reset_table,
-        response,
-        route,
-        server,
-        settings,
-        started,
-        status,
-        unsent
-    }: Call,
+// The frames a server of several streams handles differently. `None` leaves
+// the frame to `process`.
+fn many_streams(
+    inout c: Call,
     f: Http2Frame,
     in bytes: Slice[u8],
     in tokens: Slice[u8],
-) -> u64 eff [Ffi[Crypto]] {
+) -> Option[u64] eff [Ffi[Crypto]] {
+    let start = HTTP2_FRAME_HEADER_BYTES;
+    if f.kind == GOAWAY {
+        // It names the last stream the server opened, and it opens none.
+        if f.stream_id != 0 || f.next -% start < GOAWAY_PREFIX {
+            return Option::Some(BAD_FRAME);
+        }
+        return Option::Some(OK);
+    }
+    let known = f.stream_id % STREAM_STEP == FIRST_STREAM && f.stream_id <= c.highest;
+    if f.kind == HTTP2_RESET_FRAME {
+        if f.next -% start != RESET_BYTES || !known {
+            return Option::Some(BAD_FRAME);
+        }
+        // The peer gave the stream up; the others go on.
+        if call_select(inout c, f.stream_id) {
+            discard_stream(inout c);
+        }
+        return Option::Some(OK);
+    }
+    if f.kind != HTTP2_DATA_FRAME
+        && f.kind != HTTP2_HEADERS_FRAME
+        && f.kind != HTTP2_CONTINUATION_FRAME
+    {
+        return Option::None;
+    }
+    if !call_select(inout c, f.stream_id) {
+        if f.kind != HTTP2_HEADERS_FRAME
+            || f.stream_id % STREAM_STEP != FIRST_STREAM
+            || f.stream_id <= c.highest
+        {
+            return Option::Some(BAD_FRAME);
+        }
+        if call_stream_count(in c) >= MAX_STREAMS {
+            return Option::Some(OVER_LIMIT);
+        }
+        open_stream(inout c, f.stream_id);
+    }
+    Option::Some(stream_frame(inout c, in bytes, in tokens))
+}
+
+fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64
+    eff [Ffi[Crypto]] {
     if !c.settings && f.kind != SETTINGS {
         return BAD_FRAME;
     }
-    if http2_stream_awaits_continuation(in c.reader) && f.kind != HTTP2_CONTINUATION_FRAME {
+    if http2_stream_awaits_continuation(in c.reader)
+        && (f.kind != HTTP2_CONTINUATION_FRAME || f.stream_id != c.reader.stream_id)
+    {
         return BAD_HEADERS;
     }
     let start = HTTP2_FRAME_HEADER_BYTES;
+    if c.multiplex {
+        if let Option::Some(code) = many_streams(inout c, f, in bytes, in tokens) {
+            return code;
+        }
+    }
     if f.kind == SETTINGS {
         return settings(inout c, f, in bytes[start..f.next]);
     }
@@ -656,49 +697,7 @@ fn process(
     OK
 }
 
-pub fn receive(
-    inout c.{
-        accepts,
-        block,
-        body,
-        can_index,
-        checked,
-        connection,
-        consumed,
-        control,
-        credit,
-        cursor,
-        decoder,
-        dynamic,
-        error,
-        half_closed,
-        inbound,
-        incoming,
-        indexed,
-        initial,
-        last_stream,
-        max_message,
-        max_payload,
-        offset,
-        outbound,
-        permit,
-        preface_bytes,
-        reader,
-        ready,
-        reason,
-        reply_started,
-        reset_table,
-        response,
-        route,
-        server,
-        settings,
-        started,
-        status,
-        unsent
-    }: Call,
-    in bytes: Slice[u8],
-    in tokens: Slice[u8],
-) -> u64 eff [Ffi[Crypto]] {
+pub fn receive(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
     if bytes.len() > MAX_READ || c.control.len() > MAX_READ {
         return OVER_LIMIT;
     }

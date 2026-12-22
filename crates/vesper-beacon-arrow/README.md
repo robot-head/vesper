@@ -215,7 +215,11 @@ exercise the Vesper packages through their generated native bindings.
   server excludes that stream, `call_feed` returns `RECONNECT`. After
   GOAWAY, opening the next stream also returns `RECONNECT`. Create a new
   call on a fresh TLS connection in either case. The caller owns replay
-  decisions. Concurrent streams are unsupported.
+  decisions. A client has one stream open at a time. A server made with
+  `call_serve` takes up to 100 at once: `call_stream_ids` lists the open
+  ones, `call_select` picks the one that the other calls act on, and
+  `call_close_stream` forgets it once both sides have ended it. A reset
+  drops that stream alone.
   Pass received plaintext to `call_feed` and send the bytes from `call_drain`.
   For a protected server, use `call_feed_authorized` on every read with
   the same nonempty comma-separated list of validated RFC 6750 tokens.
@@ -314,16 +318,19 @@ exercise the Vesper packages through their generated native bindings.
   export. Its `ReceiverConfig` sets the message limit, the queue depth, the
   admission timeout, the bearer tokens and the response compression.
   `receiver_secure` makes it serve TLS with `vesper/tls`, and
-  `receiver_require_clients` makes it demand a client certificate. A
-  connection carries one stream at a time. `client` has a `Sender` for the
-  OTAP stream of one signal and an `Exporter` for OTLP requests; each has a
-  blocking call and a step that does not block. `sender_secure`,
+  `receiver_require_clients` makes it demand a client certificate. It serves
+  the streams a client opens side by side on one connection; a batch that
+  waits for queue space holds the whole connection back. `client` has a
+  `Sender` for the OTAP stream of one signal and an `Exporter` for OTLP
+  requests, each with a connection of its own, a blocking call and a step
+  that does not block. `sender_secure`,
   `sender_identify` and `sender_authorize`, and their `exporter_` forms, set
   the trusted roots and server name, the client certificate and the bearer
   token before the first call. A token goes over cleartext only when the
   caller allows it. `tests/executable/beacon-transport` runs both ends over
   loopback, in cleartext and over TLS with client certificates and a token,
-  and replays the bytes a tonic client sends.
+  and replays what a tonic client sends, one stream at a time and several at
+  once.
 
 Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback
