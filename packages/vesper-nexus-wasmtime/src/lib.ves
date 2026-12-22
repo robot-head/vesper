@@ -1,0 +1,400 @@
+// @vesper/nexus-wasmtime: the Nexus plugin host on Wasmtime.
+//
+// It runs components of world `plugin` with the calls, statuses, fuel and
+// table rules of the host `@vesper/nexus` interprets, so a caller can use
+// either: `nexus_register`, `nexus_instantiate`, `nexus_call`, `nexus_state`,
+// `nexus_destroy` and `nexus_take_rejections`.
+use @vesper/nexus::{
+    BOUNDS,
+    CONFIG,
+    EPOCH_DEADLINE,
+    FINISHED,
+    LINK_ERROR,
+    MAX_SLOTS,
+    OUT_OF_FUEL,
+    POISONED,
+    PluginRejection,
+    PluginState,
+    RESOURCE,
+    STACK_OVERFLOW,
+    TENANT_BUSY,
+    UNREACHABLE,
+    WasmRun,
+    blob_image_count,
+    blob_image_reclaim,
+};
+use @vesper/wasmtime::{
+    EngineSettings,
+    StoreLimits,
+    TrapKind,
+    ValueKind,
+    call,
+    compile_component,
+    delete_values,
+    error_message,
+    exported_function,
+    fuel_left,
+    instantiate,
+    new_engine,
+    new_store,
+    new_values,
+    release,
+    scalar_of,
+    set_fuel,
+    set_scalar,
+    trap_kind,
+    wat_to_wasm,
+};
+use self::host::{define_host};
+use self::state::{
+    drain_rejections,
+    enter,
+    lends,
+    new_state,
+    put_lends,
+    put_resources,
+    resources,
+    trapped,
+};
+
+// Wasmtime's own default for a guest's stack.
+const STACK_BYTES: u64 = 524288;
+// A negative limit leaves Wasmtime's default in place.
+const DEFAULT_LIMIT: i64 = -1;
+const NO_DEADLINE: u64 = 18446744073709551615;
+const RUN_EXPORT: Str = "run";
+const RUN_PARAMS: u64 = 2;
+const RUN_RESULTS: u64 = 1;
+const MAGIC_BYTES: u64 = 4;
+
+struct Guest {
+    id: u64,
+    tenant: u64,
+    budget: u64,
+    consumed: u64,
+    poisoned: bool,
+    store: u64,
+    context: u64,
+    run: ComponentFunction,
+}
+
+// A host and every guest instantiated on it. `close_nexus_host` releases it.
+pub struct NexusHost {
+    engine: u64,
+    linker: u64,
+    state: u64,
+    next: u64,
+    components: ChunkSeq[u64],
+    live: ChunkSeq[Guest],
+}
+
+// Whether `bytes` are a binary module or component rather than text.
+fn binary(in bytes: Slice[u8]) -> bool {
+    let magic: [u8; 4] = [0, 97, 115, 109];
+    bytes.len() >= MAGIC_BYTES && bytes[0..MAGIC_BYTES].eq(in magic[0..magic.len()])
+}
+
+// A host with room for `capacity` resources and as many lends, shared by every
+// guest.
+pub fn nexus_host(capacity: u64) -> NexusHost
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if capacity > MAX_SLOTS {
+        return Fail::raise(CONFIG);
+    }
+    let settings = EngineSettings {
+        consume_fuel: true,
+        epoch_interruption: true,
+        max_wasm_stack_bytes: STACK_BYTES,
+    };
+    let engine = new_engine(in settings);
+    if engine == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let linker = Wasmtime::wasmtime_component_linker_new(engine);
+    let state = new_state(capacity);
+    if state == 0 || !define_host(linker, state) {
+        Wasmtime::wasmtime_component_linker_delete(linker);
+        Wasmtime::wasm_engine_delete(engine);
+        if state != 0 {
+            release(state);
+        }
+        return Fail::raise(CONFIG);
+    }
+    NexusHost {
+        engine,
+        linker,
+        state,
+        next: 1,
+        components: ChunkSeq::new[u64](),
+        live: ChunkSeq::new[Guest](),
+    }
+}
+
+// Compiles a component, binary or text, and answers its number.
+pub fn nexus_register(inout h.{engine, components}: NexusHost, in bytes: Slice[u8]) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let compiled = if binary(in bytes) {
+        compile_component(h.engine, in bytes)
+    } else {
+        match wat_to_wasm(in bytes) {
+            Result::Ok(encoded) => compile_component(h.engine, in encoded.as_slice()),
+            Result::Err(message) => Result::Err(message),
+        }
+    };
+    let component = match compiled {
+        Result::Ok(found) => found,
+        Result::Err(_) => return Fail::raise(LINK_ERROR),
+    };
+    h.components.push(component);
+    h.components.len() -% 1
+}
+
+// The status of a failed call or instantiation: the one the host function set,
+// or else the trap the message names. What remains are Wasmtime's own handle
+// checks.
+fn status_of(state: u64, error: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let message = error_message(error);
+    let raised = trapped(state);
+    if raised != 0 {
+        return raised;
+    }
+    match trap_kind(in message.as_slice()) {
+        TrapKind::OutOfFuel => OUT_OF_FUEL,
+        TrapKind::Interrupt => EPOCH_DEADLINE,
+        TrapKind::StackOverflow => STACK_OVERFLOW,
+        TrapKind::Unreachable => UNREACHABLE,
+        TrapKind::MemoryOutOfBounds => BOUNDS,
+        TrapKind::Unnamed => RESOURCE,
+    }
+}
+
+// Ends the lends and then the resources of `tenant`, and answers how many of
+// each there were.
+fn reclaim_tenant(state: u64, tenant: u64) -> (u64, u64) eff [Ffi[WasmtimeMemory]] {
+    let mut tickets = lends(state);
+    let ended = blob_image_reclaim(inout tickets.as_slice_mut(), tenant);
+    put_lends(state, in tickets.as_slice());
+    let mut slots = resources(state);
+    let freed = blob_image_reclaim(inout slots.as_slice_mut(), tenant);
+    put_resources(state, in slots.as_slice());
+    (ended, freed)
+}
+
+fn busy(in live: Slice[Guest], tenant: u64) -> bool {
+    for i in 0..live.len() {
+        if let Option::Some(guest) = live.try_get(i) {
+            if guest.tenant == tenant {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Gives up on a guest that could not start.
+fn abandon(state: u64, store: u64, tenant: u64) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    Wasmtime::wasmtime_store_delete(store);
+    let _ = reclaim_tenant(state, tenant);
+}
+
+// Instantiates component number `component` for `tenant` with `budget` fuel,
+// and answers the instance's id. A tenant has one instance at a time.
+pub fn nexus_instantiate(inout h: NexusHost, component: u64, tenant: u64, budget: u64) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if busy(in h.live.as_slice(), tenant) {
+        return Fail::raise(TENANT_BUSY);
+    }
+    let compiled = match h.components.try_get(component) {
+        Option::Some(found) => found,
+        Option::None => return Fail::raise(LINK_ERROR),
+    };
+    let limits = StoreLimits {
+        memory_bytes: DEFAULT_LIMIT,
+        table_elements: DEFAULT_LIMIT,
+        instances: DEFAULT_LIMIT,
+        tables: DEFAULT_LIMIT,
+        memories: DEFAULT_LIMIT,
+    };
+    let store = new_store(h.engine, in limits);
+    if store == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let context = Wasmtime::wasmtime_store_context(store);
+    let fueled = set_fuel(context, budget);
+    if fueled != 0 {
+        Wasmtime::wasmtime_error_delete(fueled);
+        Wasmtime::wasmtime_store_delete(store);
+        return Fail::raise(CONFIG);
+    }
+    Wasmtime::wasmtime_context_set_epoch_deadline(context, NO_DEADLINE);
+    enter(h.state, tenant);
+    let instance = match instantiate(h.linker, context, compiled) {
+        Result::Ok(made) => made,
+        Result::Err(_) => {
+            let raised = trapped(h.state);
+            let status = if raised != 0 {
+                raised
+            } else if fuel_left(context) == 0 {
+                OUT_OF_FUEL
+            } else {
+                LINK_ERROR
+            };
+            abandon(h.state, store, tenant);
+            return Fail::raise(status);
+        },
+    };
+    let run = match exported_function(context, in instance, "", RUN_EXPORT) {
+        Option::Some(found) => found,
+        Option::None => {
+            abandon(h.state, store, tenant);
+            return Fail::raise(LINK_ERROR);
+        },
+    };
+    let id = h.next;
+    h.next = id +% 1;
+    h.live.push(
+        Guest {
+            id,
+            tenant,
+            budget,
+            consumed: budget -% fuel_left(context),
+            poisoned: false,
+            store,
+            context,
+            run,
+        },
+    );
+    id
+}
+
+fn position(in live: Slice[Guest], id: u64) -> Option[u64] {
+    for i in 0..live.len() {
+        if let Option::Some(guest) = live.try_get(i) {
+            if guest.id == id {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// Runs the guest's `run(scenario, arg)`. A trap poisons the instance.
+pub fn nexus_call(inout h: NexusHost, id: u64, scenario: u32, arg: u64) -> WasmRun
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let index = match position(in h.live.as_slice(), id) {
+        Option::Some(found) => found,
+        Option::None => return WasmRun { status: FINISHED, value: 0, consumed: 0 },
+    };
+    let state = h.state;
+    match h.live.try_get_mut(index) {
+        Option::Some(guest) => run_guest(state, inout guest, scenario, arg),
+        Option::None => WasmRun { status: FINISHED, value: 0, consumed: 0 },
+    }
+}
+
+fn run_guest(state: u64, inout guest: Guest, scenario: u32, arg: u64) -> WasmRun
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if guest.poisoned {
+        return WasmRun { status: POISONED, value: 0, consumed: guest.consumed };
+    }
+    enter(state, guest.tenant);
+    let args = new_values(RUN_PARAMS);
+    let results = new_values(RUN_RESULTS);
+    set_scalar(args, in ValueKind::U32, widen_u64(scenario));
+    set_scalar(args +% VALUE_STRIDE, in ValueKind::U64, arg);
+    let failed = call(
+        guest.context,
+        in guest.run,
+        args,
+        RUN_PARAMS,
+        results,
+        RUN_RESULTS,
+    );
+    let mut outcome = WasmRun { status: 0, value: 0, consumed: 0 };
+    if failed != 0 {
+        outcome.status = status_of(state, failed);
+        guest.poisoned = true;
+    } else {
+        outcome.value = scalar_of(results);
+    }
+    guest.consumed = guest.budget -% fuel_left(guest.context);
+    outcome.consumed = guest.consumed;
+    delete_values(args, RUN_PARAMS);
+    delete_values(results, RUN_RESULTS);
+    outcome
+}
+
+fn summary(state: u64, in guest: Guest) -> PluginState eff [Ffi[WasmtimeMemory]] {
+    let slots = resources(state);
+    let tickets = lends(state);
+    PluginState {
+        id: guest.id,
+        tenant: guest.tenant,
+        consumed: guest.consumed,
+        remaining: guest.budget -% guest.consumed,
+        poisoned: guest.poisoned,
+        resources: blob_image_count(in slots.as_slice(), guest.tenant),
+        lends: blob_image_count(in tickets.as_slice(), guest.tenant),
+    }
+}
+
+pub fn nexus_state(in h: NexusHost, id: u64) -> PluginState
+    eff [Fail[u64], Ffi[WasmtimeMemory]] {
+    if let Option::Some(index) = position(in h.live.as_slice(), id) {
+        if let Option::Some(guest) = h.live.as_slice().try_get_ref(index) {
+            return summary(h.state, in guest);
+        }
+    }
+    Fail::raise(FINISHED)
+}
+
+// Drops the guest and releases every lend and resource its tenant holds. The
+// answer's `resources` and `lends` are what was released.
+pub fn nexus_destroy(inout h: NexusHost, id: u64) -> PluginState
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let index = match position(in h.live.as_slice(), id) {
+        Option::Some(found) => found,
+        Option::None => return Fail::raise(FINISHED),
+    };
+    let last = h.live.len() -% 1;
+    h.live.swap(index, last);
+    let guest = match h.live.pop() {
+        Option::Some(found) => found,
+        Option::None => return Fail::raise(FINISHED),
+    };
+    Wasmtime::wasmtime_store_delete(guest.store);
+    let (ended, freed) = reclaim_tenant(h.state, guest.tenant);
+    PluginState {
+        id: guest.id,
+        tenant: guest.tenant,
+        consumed: guest.consumed,
+        remaining: guest.budget -% guest.consumed,
+        poisoned: guest.poisoned,
+        resources: freed,
+        lends: ended,
+    }
+}
+
+// Answers how many rejections the host saw since the last call, and copies the
+// ones it kept into `events`.
+pub fn nexus_take_rejections(
+    inout h.{state}: NexusHost,
+    inout events: Slice[PluginRejection]
+) -> u64 eff [Ffi[WasmtimeMemory]] {
+    drain_rejections(h.state, inout events)
+}
+
+pub fn close_nexus_host(sink h: NexusHost) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let mut live = sink h.live;
+    while let Option::Some(guest) = live.pop() {
+        Wasmtime::wasmtime_store_delete(guest.store);
+    }
+    for i in 0..h.components.len() {
+        if let Option::Some(component) = h.components.try_get(i) {
+            Wasmtime::wasmtime_component_delete(component);
+        }
+    }
+    Wasmtime::wasmtime_component_linker_delete(h.linker);
+    Wasmtime::wasm_engine_delete(h.engine);
+    release(h.state);
+}
