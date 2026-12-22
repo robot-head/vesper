@@ -20,10 +20,18 @@ use self::math::{expf};
 use self::matrix::{Kernel, lanes};
 use self::num::{is_finite, u64_zero};
 use self::ops::{softmax};
-use self::pool::{kv_read_page};
+use self::pool::{
+    CFG_HEADS,
+    CFG_HEAD_DIM,
+    CFG_TOKEN_BYTES,
+    PAGE_TOKENS,
+    POOL_OK,
+    SPAN_AT,
+    SPAN_FIRST,
+    SPAN_TOKENS,
+    kv_read_page,
+};
 
-// Tokens per K/V page.
-const PAGE_TOKENS: u64 = 16;
 // The lanes of the eight-lane dot kernel.
 const DOT_LANES: u64 = 8;
 // Binary32 -Inf, and the shift from BF16 to binary32 bits.
@@ -142,8 +150,8 @@ fn axpy_at(
 // of sequence `(slot, generation)`, writing `[query_heads, head_dim]` into
 // `out`. The caller has checked the shapes, the GQA ratio and `tokens`.
 // `scores` holds `query_heads * tokens` values for the two-pass schedule;
-// `block` holds one page of scores for the online one; `page` is three words
-// of scratch. Returns a pool code (see module pool); non-finite values raise
+// `block` holds one page of scores for the online one; `page` is `SPAN_WORDS`
+// words of scratch. Returns a pool code (see module pool); non-finite values raise
 // `NotFinite`.
 pub fn attend_tables(
     in storage: Slice[u8],
@@ -164,9 +172,9 @@ pub fn attend_tables(
     words: bool,
     kernel: Kernel,
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
-    let kv_heads = cfg[0];
-    let head_dim = cfg[1];
-    let plane = PAGE_TOKENS * cfg[5];
+    let kv_heads = cfg[(CFG_HEADS)];
+    let head_dim = cfg[(CFG_HEAD_DIM)];
+    let plane = PAGE_TOKENS * cfg[(CFG_TOKEN_BYTES)];
     let width = if words { F32_WIDTH } else { BF16_BYTES };
     let kv_stride = kv_heads * head_dim;
     let group = query_heads / kv_heads;
@@ -194,13 +202,13 @@ pub fn attend_tables(
                     p,
                     inout page,
                 );
-                if code != 0 {
+                if code != POOL_OK {
                     return code;
                 }
-                let first = page[0];
-                let n = visible(page[1], tokens - first);
+                let first = page[(SPAN_FIRST)];
+                let n = visible(page[(SPAN_TOKENS)], tokens - first);
                 for t in u64_zero()..n {
-                    let at = page[2] + (t * kv_stride + kv_head * head_dim) * width;
+                    let at = page[(SPAN_AT)] + (t * kv_stride + kv_head * head_dim) * width;
                     let d = dot_at(kernel, in query, q0, in storage, at, head_dim, words) / scale;
                     scores.set(s0 + first + t, d);
                 }
@@ -220,14 +228,14 @@ pub fn attend_tables(
                     p,
                     inout page,
                 );
-                if code != 0 {
+                if code != POOL_OK {
                     return code;
                 }
-                let first = page[0];
-                let n = visible(page[1], tokens - first);
+                let first = page[(SPAN_FIRST)];
+                let n = visible(page[(SPAN_TOKENS)], tokens - first);
                 for t in u64_zero()..n {
                     let a = scores[s0 + first + t];
-                    let at = page[2] + plane + (t * kv_stride + kv_head * head_dim) * width;
+                    let at = page[(SPAN_AT)] + plane + (t * kv_stride + kv_head * head_dim) * width;
                     axpy_at(inout r#out, o0, a, in storage, at, head_dim, words);
                 }
             }
@@ -248,14 +256,14 @@ pub fn attend_tables(
                     p,
                     inout page,
                 );
-                if code != 0 {
+                if code != POOL_OK {
                     return code;
                 }
-                let first = page[0];
-                let n = visible(page[1], tokens - first);
+                let first = page[(SPAN_FIRST)];
+                let n = visible(page[(SPAN_TOKENS)], tokens - first);
                 let mut block_max = neg_inf;
                 for t in u64_zero()..n {
-                    let at = page[2] + (t * kv_stride + kv_head * head_dim) * width;
+                    let at = page[(SPAN_AT)] + (t * kv_stride + kv_head * head_dim) * width;
                     let d = dot_at(kernel, in query, q0, in storage, at, head_dim, words) / scale;
                     block.set(t, d);
                     if d > block_max {
@@ -277,7 +285,7 @@ pub fn attend_tables(
                 for t in u64_zero()..n {
                     let weight = expf(block[t] - max);
                     sum = sum + weight;
-                    let at = page[2] + plane + (t * kv_stride + kv_head * head_dim) * width;
+                    let at = page[(SPAN_AT)] + plane + (t * kv_stride + kv_head * head_dim) * width;
                     axpy_at(inout r#out, o0, weight, in storage, at, head_dim, words);
                 }
             }
@@ -291,5 +299,5 @@ pub fn attend_tables(
             Fail::raise(TensorError::NotFinite);
         }
     }
-    0
+    POOL_OK
 }
