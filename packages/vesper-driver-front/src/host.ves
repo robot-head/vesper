@@ -345,6 +345,22 @@ pub fn dh_first_diagnostic(in s: HostSession) -> ChunkSeq[u8] {
     text
 }
 
+// Keep the libraries that a standalone file declares in `// @export vsys`
+// directives, read for the `.vsys` target `selected`. A directive the Bridge
+// checker cannot take leaves the file to the ordinary checker.
+pub fn dh_adopt_standalone_imports(
+    inout s.{inline_vsys}: HostSession,
+    in source: ChunkSeq[u8],
+    selected: u64,
+) {
+    if let Option::Some(texts) = direct_inline_sources(
+        in source,
+        in target_triple(selected).as_bytes(),
+    ) {
+        s.inline_vsys = texts;
+    }
+}
+
 // Record that the loaded package carries `.vsys` libraries.
 pub fn dh_set_vsys(inout s.{vsys}: HostSession) {
     s.vsys = true;
@@ -573,6 +589,13 @@ fn check_frontend(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
+    if !s.inline_vsys.is_empty() {
+        let parsed = lower_source(in text.as_str());
+        // A file that does not parse gets the ordinary checker's diagnostics.
+        if parsed.p.d.code.is_empty() && parsed.desync == 0 {
+            return check_standalone_libraries(inout s, in text.as_str(), in parsed.ast);
+        }
+    }
     let mut original = false;
     let result = if !s.expansion.is_empty() {
         let ast = lower_source(in text.as_str()).ast;
@@ -3295,6 +3318,50 @@ fn check_libraries(
         },
     }
     PASS_DONE
+}
+
+// The declarations a standalone file's directives hold.
+fn standalone_vsys_texts(in s.{inline_vsys}: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    for body in s.inline_vsys.as_slice() {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in body.as_slice());
+        texts.push(sink text);
+    }
+    texts
+}
+
+// `check_libraries` for a standalone file: the Bridge lowering of its one
+// module against the libraries its directives declare.
+fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: Ast) -> i64 {
+    let texts = standalone_vsys_texts(in s);
+    let bridge_reason = bridge_declined(in texts);
+    if bridge_reason != 0 {
+        return declined_code(inout s, WHY_VSYS_BRIDGE_DECLINED, bridge_reason);
+    }
+    let mut copy = ast_clone_in_heap(in module);
+    if let Option::Some(rewritten) = option_try_module(in source, in copy) {
+        copy = rewritten;
+    }
+    let lowered = match bridge_lower(in texts, in source, sink copy) {
+        BridgeLowered::BridgeModule(a) => a,
+        BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
+        BridgeLowered::BridgeDeclined(code) =>
+            return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code),
+    };
+    let mut retry = false;
+    match checked_all_for_graph(in source, in lowered, inout retry) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 && !s.expansion.is_empty() {
+                s.source = expanded_source(in s.expansion);
+            }
+            s.count = count;
+            s.fields = fields;
+            PASS_DONE
+        },
+        CheckedFields::Declined(reason) =>
+            declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice()),
+    }
 }
 
 // `check_libraries` for `vesper build`.
