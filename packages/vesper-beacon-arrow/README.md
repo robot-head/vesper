@@ -268,7 +268,7 @@ about the Vesper code.
   waits for queue space holds the whole connection back. `client` has a
   `Sender` for the OTAP stream of one signal and an `Exporter` for OTLP
   requests, each with a connection of its own, a blocking call and a step
-  that does not block. `sender_secure`,
+  that does not block and answers `SEND_PENDING` until the call is done. `sender_secure`,
   `sender_identify` and `sender_authorize`, and their `exporter_` forms, set
   the trusted roots and server name, the client certificate and the bearer
   token before the first call. A token goes over cleartext only when the

@@ -19,6 +19,7 @@ use @vesper/beacon-arrow-otap::model::{
 use @vesper/beacon-arrow-transport::client::{
     Exporter,
     SEND_LOST,
+    SEND_PENDING,
     SEND_UNTRUSTED,
     Sender,
     exporter_authorize,
@@ -52,14 +53,13 @@ use @vesper/beacon-arrow-transport::socket::{
     loopback,
     socket_close_fd,
     socket_connect,
+    socket_now_ms,
     socket_receive,
     socket_transmit,
 };
 use @vesper/beacon-arrow-transport::wire::batch_write;
 
 const OK: u64 = 0;
-const WAIT_CREDIT: u64 = 8;
-const WAIT_STATUS: u64 = 10;
 const INVALID_ARGUMENT: u64 = 3;
 const RESOURCE_EXHAUSTED: u64 = 8;
 const UNAVAILABLE: u64 = 14;
@@ -69,6 +69,9 @@ const TIMEOUT_MS: u64 = 5000;
 // Bounds a call that never ends.
 const ROUNDS: u64 = 4000;
 const STEP_MS: i32 = 1;
+// One step that would outlast the admission timeout many times over.
+const PATIENT_STEP_MS: i32 = 2000;
+const PATIENT_MS: u64 = 2000;
 const LOG_TIME: u64 = 1700000000000000000;
 const QUEUE: u64 = 2;
 const ROWS: u64 = 16384;
@@ -150,7 +153,7 @@ fn address(port: u16) -> Address {
 }
 
 // Alternate the two ends until the send stops waiting. The result is its
-// status, or `WAIT_STATUS` when it never stopped.
+// status, or `SEND_PENDING` when it never stopped.
 fn deliver(
     inout r: Receiver,
     inout s.{
@@ -170,14 +173,14 @@ fn deliver(
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     for _ in 0..ROUNDS {
         let code = sender_step(inout s, in batch);
-        if code != WAIT_STATUS && code != WAIT_CREDIT {
+        if code != SEND_PENDING {
             return code;
         }
         if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
-            return WAIT_STATUS;
+            return SEND_PENDING;
         }
     }
-    WAIT_STATUS
+    SEND_PENDING
 }
 
 fn export(
@@ -205,14 +208,14 @@ fn export(
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     for _ in 0..ROUNDS {
         let code = exporter_step(inout e, service, in request);
-        if code != WAIT_STATUS {
+        if code != SEND_PENDING {
             return code;
         }
         if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
-            return WAIT_STATUS;
+            return SEND_PENDING;
         }
     }
-    WAIT_STATUS
+    SEND_PENDING
 }
 
 // The queued arrival is the batch of `rows` log records that was sent, the
@@ -368,6 +371,42 @@ fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
         != RESOURCE_EXHAUSTED
     {
         return 12;
+    }
+    // A batch the full queue refuses answers with the receiver's status; its
+    // value is not read as a wait that sends the batch again.
+    let refused = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return 4,
+    };
+    let mut blocked = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "zstd".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 3,
+    };
+    if deliver(inout r, inout blocked, in refused.as_slice()) != RESOURCE_EXHAUSTED {
+        return 18;
+    }
+    sender_close(inout blocked);
+    // A receiver that is waiting for queue space wakes to refuse the request,
+    // however long the caller lets it wait.
+    let before = socket_now_ms();
+    for _ in 0..ROUNDS {
+        let code = exporter_step(inout e, Service::ExportMetrics, in request.as_bytes());
+        if code != SEND_PENDING {
+            break;
+        }
+        if let Result::Err(_) = receiver_step(inout r, PATIENT_STEP_MS) {
+            break;
+        }
+    }
+    if socket_now_ms() -% before >= PATIENT_MS {
+        return 19;
     }
     if !took_request(inout r, Service::ExportLogs, in request.as_bytes())
         || !took_request(inout r, Service::ExportTraces, in request.as_bytes())
