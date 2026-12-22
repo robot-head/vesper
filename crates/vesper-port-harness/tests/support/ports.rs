@@ -55,7 +55,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-port-pilot",
         "kit",
-        Source::Path("vesper/kit.ves"),
+        Source::Path("vesper/kit"),
         Some("crate::kit"),
         "port/kit.rs",
     ),
@@ -90,51 +90,9 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-port-pilot",
         "fnptrs",
-        Source::Path("vesper/fnptrs.ves"),
+        Source::Path("vesper/fnptrs"),
         None,
         "port/fnptrs.rs",
-    ),
-    (
-        "vesper-prism",
-        "decoder",
-        Source::Path("../../packages/vesper-prism-decoder"),
-        Some("crate::forward::decoder::abi"),
-        "port/decoder.rs",
-    ),
-    (
-        "vesper-prism",
-        "response",
-        Source::Path("../../packages/vesper-prism-response"),
-        Some("crate::forward::response::abi"),
-        "port/response.rs",
-    ),
-    (
-        "vesper-prism",
-        "target",
-        Source::Path("../../packages/vesper-prism-target"),
-        Some("crate::forward::target::abi"),
-        "port/target.rs",
-    ),
-    (
-        "vesper-prism",
-        "router",
-        Source::Path("../../packages/vesper-prism-router"),
-        Some("crate::forward::router::abi"),
-        "port/router.rs",
-    ),
-    (
-        "vesper-prism",
-        "connection",
-        Source::Path("../../packages/vesper-prism-connection"),
-        Some("crate::forward::connection::abi"),
-        "port/connection.rs",
-    ),
-    (
-        "vesper-prism-h3",
-        "h3",
-        Source::Path("../../packages/vesper-prism-h3"),
-        Some("crate::qpack::port::abi"),
-        B,
     ),
     ("vesper-quarry", "quarry", VESPER, None, B),
     (
@@ -144,7 +102,6 @@ pub const PORTS: &[Port] = &[
         None,
         B,
     ),
-    ("vesper-std-driver", "stddriver", VESPER, None, B),
 ];
 
 /// The string literals of `const <list>` in a build script.
