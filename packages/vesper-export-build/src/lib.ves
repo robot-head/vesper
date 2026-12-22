@@ -90,6 +90,7 @@ use @vesper/stage2::loader::{
     discovered_native_packages,
     discovered_vsys_paths,
     mount_sys_modules,
+    mounted_libraries,
 };
 
 pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
@@ -1917,6 +1918,22 @@ fn target_for(in os: Slice[u8], in triple: Slice[u8]) -> Option[Target] {
 const TIER_DIRECT: u64 = 0;
 const TIER_ISOLATED: u64 = 1;
 
+// The handler a source link naming `library` sets, else `direct`.
+fn link_handler(in links: Slice[Link], in library: ChunkSeq[u8]) -> u8 {
+    let mut handler = HANDLER_DIRECT;
+    for li in 0..links.len() {
+        match links.try_get(li) {
+            Option::Some(l) => {
+                if same_seq(in l.library, in library) && l.handler != HANDLER_NONE {
+                    handler = l.handler;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    handler
+}
+
 fn tier_of(handler: u8) -> u64 {
     if handler == HANDLER_ISOLATED {
         TIER_ISOLATED
@@ -2088,6 +2105,21 @@ fn foreign_inputs_of(
         Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return Option::None,
     };
+    // The libraries of `[vsys.<name>]` modules go ahead of the manifest
+    // imports: `static_imports` pairs the last sources with packages.
+    let modules = match discovered {
+        Option::Some(graph) => mounted_libraries(in graph),
+        Option::None => return Option::None,
+    };
+    for mi in 0..modules.len() {
+        let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
+        let d = match scan_descriptor(in filled) {
+            Option::Some(d) => d,
+            Option::None => return Option::None,
+        };
+        let handler = link_handler(in plain.links.as_slice(), in d.name);
+        r#out.push(foreign_source(tier_of(handler), in filled));
+    }
     for vi in 0..vsys_paths.len() {
         let pattern = token(in vsys_paths.as_slice(), vi);
         let path = if wasi {
@@ -2104,18 +2136,7 @@ fn foreign_inputs_of(
             Option::Some(d) => d,
             Option::None => return Option::None,
         };
-        // A link naming the library sets its handler (`put_import`).
-        let mut handler = HANDLER_DIRECT;
-        for li in 0..plain.links.len() {
-            match plain.links.try_get(li) {
-                Option::Some(l) => {
-                    if same_seq(in l.library, in d.name) && l.handler != HANDLER_NONE {
-                        handler = l.handler;
-                    }
-                },
-                Option::None => {},
-            }
-        }
+        let handler = link_handler(in plain.links.as_slice(), in d.name);
         r#out.push(foreign_source(tier_of(handler), in filled));
     }
     Option::Some(r#out)
@@ -2591,6 +2612,67 @@ fn name_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
 // The link plan of the program that calls the libraries `called` (by
 // descriptor name): the libraries to link by link name, sorted, and the
 // objects of the packages that provide the static ones.
+// Adds the library of the descriptor `filled` to `links` when the program
+// calls it. True when its package's objects provide it instead: its own
+// static libraries, in a package that has `provides` objects.
+fn plan_library(
+    in filled: ChunkSeq[u8],
+    in called: Slice[ChunkSeq[u8]],
+    provides: bool,
+    inout matched: ChunkSeq[bool],
+    inout links: LinkTable,
+) -> bool {
+    let d = match scan_descriptor(in filled) {
+        Option::Some(d) => d,
+        Option::None => return false,
+    };
+    if !has_name(in called, in d.name) {
+        return false;
+    }
+    mark_named(in called, in d.name, inout matched);
+    let link = match library_link(in filled) {
+        Option::Some(l) => l,
+        Option::None => return false,
+    };
+    if same_bytes(in link.name, CPU_LINK_NAME) {
+        return false;
+    }
+    if link.statically && provides {
+        return true;
+    }
+    for k in 0..links.names.len() {
+        if same_seq(in token_of(in links.names, k), in link.name)
+            && links.statics.try_get(k).unwrap_or(false) == link.statically
+        {
+            return false;
+        }
+    }
+    let mut link_copy = ChunkSeq::new[u8]();
+    link_copy.extend(in link.name.as_slice());
+    links.names.push(sink link_copy);
+    links.statics.push(link.statically);
+    // Moved down past each later name.
+    let mut j = links.names.len() -% 1;
+    loop {
+        if j == 0 {
+            break;
+        }
+        let here = token_of(in links.names, j);
+        let before = token_of(in links.names, j -% 1);
+        if !name_less(in here, in before) {
+            break;
+        }
+        let here_static = links.statics.try_get(j).unwrap_or(false);
+        let before_static = links.statics.try_get(j -% 1).unwrap_or(false);
+        let a = links.names.try_set(j, sink before);
+        let b = links.names.try_set(j -% 1, sink here);
+        let c = links.statics.try_set(j, before_static);
+        let e = links.statics.try_set(j -% 1, here_static);
+        j = j -% 1;
+    }
+    false
+}
+
 fn link_plan(
     in graph: PackageGraph,
     in target: Target,
@@ -2616,64 +2698,26 @@ fn link_plan(
                         Option::None => continue,
                     };
                     let filled = fill_descriptor(in text, in target);
-                    let d = match scan_descriptor(in filled) {
-                        Option::Some(d) => d,
-                        Option::None => continue,
-                    };
-                    if !has_name(in called.as_slice(), in d.name) {
-                        continue;
-                    }
-                    mark_named(in called.as_slice(), in d.name, inout matched);
-                    let link = match library_link(in filled) {
-                        Option::Some(l) => l,
-                        Option::None => continue,
-                    };
-                    if same_bytes(in link.name, CPU_LINK_NAME) {
-                        continue;
-                    }
-                    // A package's objects provide its own static libraries.
-                    if link.statically && !package.objects.is_empty() {
+                    let provided = !package.objects.is_empty();
+                    if plan_library(
+                        in filled,
+                        in called.as_slice(),
+                        provided,
+                        inout matched,
+                        inout links,
+                    ) {
                         let ok = used.try_set(pi, true);
-                        continue;
-                    }
-                    let mut seen = false;
-                    for k in 0..links.names.len() {
-                        let same = same_seq(in token_of(in links.names, k), in link.name)
-                            && links.statics.try_get(k).unwrap_or(false) == link.statically;
-                        if same {
-                            seen = true;
-                        }
-                    }
-                    if seen {
-                        continue;
-                    }
-                    let mut link_copy = ChunkSeq::new[u8]();
-                    link_copy.extend(in link.name.as_slice());
-                    links.names.push(sink link_copy);
-                    links.statics.push(link.statically);
-                    // Moved down past each later name.
-                    let mut j = links.names.len() -% 1;
-                    loop {
-                        if j == 0 {
-                            break;
-                        }
-                        let here = token_of(in links.names, j);
-                        let before = token_of(in links.names, j -% 1);
-                        if !name_less(in here, in before) {
-                            break;
-                        }
-                        let here_static = links.statics.try_get(j).unwrap_or(false);
-                        let before_static = links.statics.try_get(j -% 1).unwrap_or(false);
-                        let a = links.names.try_set(j, sink before);
-                        let b = links.names.try_set(j -% 1, sink here);
-                        let c = links.statics.try_set(j, before_static);
-                        let e = links.statics.try_set(j -% 1, here_static);
-                        j = j -% 1;
                     }
                 }
             },
             Option::None => {},
         }
+    }
+    // The libraries of `[vsys.<name>]` modules, which the system provides.
+    let modules = mounted_libraries(in graph);
+    for mi in 0..modules.len() {
+        let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
+        let _ = plan_library(in filled, in called.as_slice(), false, inout matched, inout links);
     }
     let mut plan = ChunkSeq::new[u8]();
     for k in 0..links.names.len() {
@@ -2815,7 +2859,7 @@ pub fn export_plan_input(
     in library: Slice[u8],
     in triple: Slice[u8],
 ) -> PlanInput eff [Ffi[StdFs]] {
-    let discovery = discover_graph_compact(in root_dir);
+    let discovery = mounted_discovery(discover_graph_compact(in root_dir), in triple);
     let mut reuse = export_reuse(false);
     let mut plan = export_plan_input_discovered(
         in root_dir,
@@ -2828,6 +2872,26 @@ pub fn export_plan_input(
         plan.discovery = discovery;
     }
     plan
+}
+
+// `discovery` with every `[vsys.<name>]` module mounted for `triple`, as a
+// caller that discovers a package graph itself must hand it on. None when a
+// module does not read, which `check` reports.
+pub fn mounted_discovery(
+    sink discovery: Option[PackageGraph],
+    in triple: Slice[u8],
+) -> Option[PackageGraph] eff [Ffi[StdFs]] {
+    match discovery {
+        Option::Some(graph) => {
+            let mut mounted = graph;
+            if mount_sys_modules(inout mounted, in triple) {
+                Option::Some(mounted)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
 }
 
 // Byte order of two symbols' texts: negative, zero or positive, as
@@ -2912,8 +2976,21 @@ fn export_plan_input_discovered(
         Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return declined(DECLINE_LOAD),
     };
-    if target.abi.is_empty() && (!plain.inline.is_empty() || !vsys_paths.is_empty()) {
+    let modules = match discovery {
+        Option::Some(graph) => mounted_libraries(in graph),
+        Option::None => return declined(DECLINE_LOAD),
+    };
+    if target.abi.is_empty()
+        && (!plain.inline.is_empty() || !vsys_paths.is_empty() || !modules.is_empty())
+    {
         return declined(DECLINE_TARGET);
+    }
+    for mi in 0..modules.len() {
+        let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
+        match scan_descriptor(in filled) {
+            Option::Some(d) => imports.push(sink d),
+            Option::None => return declined(DECLINE_VSYS),
+        }
     }
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths.as_slice(), vi), in target);
@@ -3411,7 +3488,7 @@ pub fn export_selected_files_dir_instances(
     write_binding: bool,
     in instances: Slice[u8],
 ) -> ExportFiles eff [Ffi[StdFs]] {
-    let discovery = discover_graph_compact(in root_dir);
+    let discovery = mounted_discovery(discover_graph_compact(in root_dir), in triple);
     let mut reuse = export_reuse(false);
     reuse.instances.extend(in instances);
     let mut files = export_selected_files_discovered(
