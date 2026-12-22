@@ -6,8 +6,6 @@
 //! (`vesper/src/lib.ves`); it holds a [`Session`] by an opaque handle and
 //! drives the fiber through these functions only. The Rust side makes the
 //! session, owns it for the whole run and drops it afterwards.
-#[cfg(test)]
-use std::fs::File;
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -19,10 +17,9 @@ use vesper_fiber_abi::{
     evidence::{EvidenceRegistry, EvidenceVector, Installation},
     fiber::{EntryFn, Exit, Outcome},
 };
-use vesper_pulse::driver::DriverKind;
 
-/// Slots of the readiness driver started to check `VESPER_PULSE_DRIVER`.
-const DRIVER_ENTRIES: u32 = 64;
+/// The variable that names the driver a session must be able to start.
+const DRIVER_ENV: &str = "VESPER_PULSE_DRIVER";
 
 /// What a start or a resume reports.
 pub(crate) const KIND_PARKED: u64 = 1;
@@ -270,42 +267,18 @@ thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// What a test runs a session against instead of the process's stdin,
-/// stdout and stderr.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct Capture {
-    pub(crate) input: Option<File>,
-    pub(crate) stdout: Vec<u8>,
-    pub(crate) stderr: Vec<u8>,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
-}
-
 fn fail(text: String) -> u64 {
     LAST_ERROR.with(|e| *e.borrow_mut() = text);
     0
 }
 
 /// The descriptor the runner duplicates for the session's input: the
-/// process's stdin, or -1 when a test gives the session no input.
+/// process's stdin.
 ///
 /// On Windows this registers a handle for `input_windows`' stand-ins, which
 /// number the handles they hold and keep one such source per thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn pulse_rt_input_fd() -> i64 {
-    #[cfg(test)]
-    if let Some(fd) = CAPTURE.with(|c| {
-        c.borrow().as_ref().map(|c| match &c.input {
-            Some(file) => descriptor_of(file),
-            None => NO_INPUT,
-        })
-    }) {
-        return fd;
-    }
     stdin_descriptor()
 }
 
@@ -327,8 +300,8 @@ pub extern "C" fn pulse_rt_input_is_file(fd: i32) -> u64 {
     }
 }
 
-/// What `pulse_rt_input_fd` returns for no input.
-#[cfg(any(test, windows))]
+/// What `pulse_rt_input_fd` returns when the input handle cannot be cloned.
+#[cfg(windows)]
 const NO_INPUT: i64 = -1;
 
 #[cfg(unix)]
@@ -348,36 +321,12 @@ fn stdin_descriptor() -> i64 {
         })
 }
 
-#[cfg(all(test, unix))]
-fn descriptor_of(file: &File) -> i64 {
-    use std::os::fd::AsRawFd;
-    i64::from(file.as_raw_fd())
-}
-
-#[cfg(all(test, windows))]
-fn descriptor_of(file: &File) -> i64 {
-    file.try_clone()
-        .map_or(NO_INPUT, crate::input_windows::register_source)
-}
-
 /// `pulse_rt_driver_env` flags above the 32 bits of text length.
 const DRIVER_ENV_NOT_UNICODE: u64 = 1 << 32;
 const DRIVER_ENV_UNSET: u64 = 1 << 33;
 
-#[cfg(test)]
-thread_local! {
-    /// What a test sets `VESPER_PULSE_DRIVER` to for the session it runs
-    /// (`Some(None)` is unset); the process's environment is shared.
-    pub(crate) static DRIVER_OVERRIDE: RefCell<Option<Option<std::ffi::OsString>>> =
-        const { RefCell::new(None) };
-}
-
 fn driver_env_value() -> Option<std::ffi::OsString> {
-    #[cfg(test)]
-    if let Some(value) = DRIVER_OVERRIDE.with(|o| o.borrow().clone()) {
-        return value;
-    }
-    std::env::var_os(vesper_pulse::select::DRIVER_ENV)
+    std::env::var_os(DRIVER_ENV)
 }
 
 /// Copy `VESPER_PULSE_DRIVER` out as `exit_data` does. A value that is text
@@ -420,53 +369,6 @@ pub unsafe extern "C" fn pulse_rt_debug_quote(
         buf,
         cap,
     )
-}
-
-/// The `index`th driver the host tries in order, as a code 1 to 4 (the
-/// order of `DriverKind::ALL`), or 0 past the last.
-#[unsafe(no_mangle)]
-pub extern "C" fn pulse_rt_host_driver(index: u64) -> u64 {
-    usize::try_from(index)
-        .ok()
-        .and_then(|i| vesper_pulse::select::host_order().get(i))
-        .and_then(|kind| DriverKind::ALL.iter().position(|k| k == kind))
-        .map_or(0, |at| at as u64 + 1)
-}
-
-/// What `pulse_rt_driver_start` returns.
-const DRIVER_STARTED: u64 = 0;
-const DRIVER_NOT_COMPILED: u64 = 1;
-const DRIVER_FAILED: u64 = 2;
-
-/// Start the driver with code `kind` and drop it. A failure's text is in
-/// `pulse_rt_last_error`.
-#[unsafe(no_mangle)]
-pub extern "C" fn pulse_rt_driver_start(kind: u64) -> u64 {
-    use vesper_pulse::select::{AnyDriver, SelectError};
-    let Some(kind) = usize::try_from(kind)
-        .ok()
-        .and_then(|k| k.checked_sub(1))
-        .and_then(|k| DriverKind::ALL.get(k).copied())
-    else {
-        fail("unknown pulse driver code".into());
-        return DRIVER_FAILED;
-    };
-    match catch_unwind(|| AnyDriver::<()>::start(kind, DRIVER_ENTRIES).map(drop)) {
-        Ok(Ok(())) => DRIVER_STARTED,
-        Ok(Err(SelectError::NotCompiled(_))) => DRIVER_NOT_COMPILED,
-        Ok(Err(SelectError::Unavailable(skipped))) => {
-            fail(skipped.error.to_string());
-            DRIVER_FAILED
-        }
-        Ok(Err(other)) => {
-            fail(other.to_string());
-            DRIVER_FAILED
-        }
-        Err(_) => {
-            fail("starting the driver panicked".into());
-            DRIVER_FAILED
-        }
-    }
 }
 
 /// Make a session: install `effects` parking handlers and make the fiber. Returns its handle, or 0 with the reason in `pulse_rt_last_error`.
@@ -532,23 +434,6 @@ pub unsafe extern "C" fn pulse_rt_write_line(stream: u64, bytes: *const u8, len:
         // SAFETY: by the contract above.
         unsafe { std::slice::from_raw_parts(bytes, len) }
     };
-    #[cfg(test)]
-    {
-        let captured = CAPTURE.with(|c| {
-            c.borrow_mut().as_mut().map(|c| {
-                let sink = if stream == STDOUT {
-                    &mut c.stdout
-                } else {
-                    &mut c.stderr
-                };
-                sink.extend_from_slice(text);
-                sink.push(b'\n');
-            })
-        });
-        if captured.is_some() {
-            return 0;
-        }
-    }
     let written = if stream == STDOUT {
         let mut out = io::stdout().lock();
         out.write_all(text).and_then(|()| out.write_all(b"\n"))
