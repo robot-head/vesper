@@ -515,16 +515,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-gpu-compute": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            vsys = [
-                "libc.vsys",
-                "vk.vsys",
-            ],
-        ),
-    ],
     "crates/vesper-ignis-shader": [
         struct(
             name = "port_package",
@@ -595,8 +585,8 @@ LOOM_CRATES = {
             name = "present_package",
             directory = "vesper/present",
             deps = [
-                "//crates/vesper-gpu-compute:port_package",
                 "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-gpu-compute:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
@@ -926,12 +916,6 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/process:package",
             ],
-        ),
-    ],
-    "crates/vesper-tensor": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
 }

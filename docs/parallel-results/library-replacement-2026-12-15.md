@@ -1,6 +1,6 @@
 # Library comparison coverage
 
-The eleven groups below cover 209 Cargo integration targets and the Loom TUF
+The eleven groups below cover 199 Cargo integration targets and the Loom TUF
 executable suites. Inspect the [workspace](../../Cargo.toml) with
 `cargo metadata --locked --no-deps --format-version 1` to identify test
 targets and direct workspace consumers, including optional and development
@@ -135,10 +135,8 @@ Validate SPIR-V interfaces and dispatch results. Software Vulkan leaves physical
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
 | [`ignis-shader`](../../crates/vesper-ignis-shader/) | `compile` | `ignis-vulkan` | — |
-| [`gpu-compute`](../../crates/vesper-gpu-compute/) | `broadphase`, `generation`, `kernels`, `runtime`, `spirv` | — | [config](../../crates/vesper-gpu-compute/flip-gate.json) |
 
 - **ignis-shader** — Validate generated SPIR-V and compare accepted inputs and layouts with naga. Loom callers include `@vesper/ignis-vulkan`.
-- **gpu-compute** — Match every compiled shader interface and dispatched output on validated Vulkan. Loom callers include `@vesper-test/ignis-present`.
 
 ## Ignis Vulkan
 
