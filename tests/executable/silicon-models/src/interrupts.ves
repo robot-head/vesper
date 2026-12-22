@@ -2,6 +2,7 @@
 // routine and a lock the routine shares with thread context.
 use @vesper/silicon-host::irq::{
     Cpu,
+    Finished,
     HeldLock,
     IrqError,
     IrqGuard,
@@ -13,6 +14,7 @@ use @vesper/silicon-host::irq::{
     IsrUnlocked,
     LockError,
     Locked,
+    NextIrq,
     Restored,
     Unlocked,
 };
@@ -433,4 +435,28 @@ pub fn other_lock_refused() -> bool {
         Locked::LockDenied { guard: denied, error: _ } =>
             restored(inout cpu, inout ledger, sink denied, false),
     }
+}
+
+// Whether a core hands back an interrupt another core took, keeping its own
+// flags, and the taking core can still finish it.
+pub fn other_cpu_refused() -> bool {
+    let mut ledger = Ledger::new(1);
+    let mut first = Cpu::new(Arch::ArchAarch64, inout ledger);
+    let mut second = Cpu::new(Arch::ArchAarch64, inout ledger);
+    first.post_irq(0);
+    let guard = second.disable_local_save(inout ledger);
+    let refused = match first.next_irq() {
+        NextIrq::NoIrq => false,
+        NextIrq::NextService(servicing) => match second.finish_irq(sink servicing) {
+            Finished::IrqFinished => false,
+            Finished::IrqOtherCpu(back) => {
+                let untouched = !second.interrupts_enabled() && second.delivered().len() == 0;
+                match first.finish_irq(sink back) {
+                    Finished::IrqFinished => untouched && first.interrupts_enabled(),
+                    Finished::IrqOtherCpu(_) => false,
+                }
+            },
+        },
+    };
+    restored(inout second, inout ledger, sink guard, refused)
 }

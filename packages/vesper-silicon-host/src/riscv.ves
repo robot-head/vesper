@@ -102,7 +102,17 @@ use self::intc::{
     target_word,
     want_word,
 };
-use self::irq::{Cpu, IrqError, IrqGuard, IsrCtx, IsrSpinLock, NextIrq, Restored, Unmasked};
+use self::irq::{
+    Cpu,
+    Finished,
+    IrqError,
+    IrqGuard,
+    IsrCtx,
+    IsrSpinLock,
+    NextIrq,
+    Restored,
+    Unmasked,
+};
 use self::ledger::Ledger;
 use self::platform::{
     Arch,
@@ -1798,14 +1808,13 @@ impl RiscvIntc {
     // implemented file is lost.
     pub fn limit_guest_files[H: IntcHandlers](inout self, inout handlers: H, geilen: u64) -> ()
         eff [Fail[IntcError]] {
-        let keep = geilen +% 1;
         // Check every file before changing any.
         for b in 0..self.intc.platform.imsics.len() {
             match self.intc.platform.imsics.try_get(b) {
                 Option::Some(m) => {
                     if m.supervisor() {
                         for k in 0..file_count(in m) {
-                            if keep > fabric_files_len(in self.intc.fabric, b, k) {
+                            if geilen >= fabric_files_len(in self.intc.fabric, b, k) {
                                 Fail::raise(IntcError::IeNoSuchGuest {
                                     hart: target_hart(in m, k),
                                     guest: geilen,
@@ -1817,6 +1826,8 @@ impl RiscvIntc {
                 Option::None => {},
             }
         }
+        // File 0 is the supervisor's own, so a file keeps `geilen + 1`.
+        let keep = geilen +% 1;
         for b in 0..self.intc.platform.imsics.len() {
             let files = match self.intc.platform.imsics.try_get(b) {
                 Option::Some(m) => if m.supervisor() { file_count(in m) } else { 0 },
@@ -2064,7 +2075,11 @@ impl RiscvIntc {
                 NextIrq::NextService(servicing) => {
                     self.run(hart, servicing.context(), inout handlers);
                     match self.cpus.try_get_mut(index) {
-                        Option::Some(cpu) => cpu.finish_irq(sink servicing),
+                        Option::Some(cpu) => match cpu.finish_irq(sink servicing) {
+                            Finished::IrqFinished => {},
+                            // `next_irq` of this core made it.
+                            Finished::IrqOtherCpu(_) => {},
+                        },
                         Option::None => {},
                     }
                 },
