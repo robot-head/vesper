@@ -698,7 +698,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-loom-cas-codec",
-        "@vesper/loom-cas-codec, the encodings of the Loom CAS: linked into @vesper/cas-store and checked against the frozen encodings by crates/vesper-loom-cas/tests/codec_differential.rs",
+        "@vesper/loom-cas-codec, the encodings of the Loom CAS: linked into @vesper/cas-store and checked against the frozen encodings by crates/vesper-loom-cas/tests/codec_differential.rs and by tests/executable/cas-store in aspect acceptance test-goldens",
     ),
     (
         "vesper-simpulse-journal",
@@ -1027,7 +1027,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cas-store",
-        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; tested by tests/executable/cas-store in aspect acceptance test-goldens, and run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-cas",
