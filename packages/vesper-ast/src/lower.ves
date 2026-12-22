@@ -173,6 +173,7 @@ use @vesper/front::parse::{
     MODE_LINEAR_BIT,
     MUST_INSPECT,
     REALTIME_ATTRIBUTE,
+    SENTINEL_PACKED_ATTRIBUTE,
     TRUSTED_ATTRIBUTE,
     bracket_member_at,
     bracket_type_at,
@@ -237,6 +238,7 @@ use @vesper/front::words::{
 };
 use self::{
     ABSENT_CHILD,
+    ALIAS_PLAIN,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
     ArgNode,
@@ -370,6 +372,7 @@ use self::generators::{
     single_payload_pattern,
 };
 use self::merge::{ITEM_ADT, ITEM_IMPL};
+use self::refined_values::packed_alias;
 use self::region_calls::specialize_regions;
 use self::text::{decode_string, float_literal};
 
@@ -2024,6 +2027,10 @@ fn at_realtime(in l: L, offset: u64) -> bool {
     nth(in l, offset) == k_at() && at_text(in l, inc(offset), in REALTIME_ATTRIBUTE)
 }
 
+fn at_sentinel_packed(in l: L, offset: u64) -> bool {
+    nth(in l, offset) == k_at() && at_text(in l, inc(offset), in SENTINEL_PACKED_ATTRIBUTE)
+}
+
 fn at_lint_attr(in l: L, offset: u64) -> bool {
     let name = inc(offset);
     nth(in l, offset) == k_at()
@@ -2133,6 +2140,7 @@ fn pub_item_follows(in l: L) -> bool {
         || at_lint_attr(in l, 1)
         || at_inspect(in l, 1)
         || at_realtime(in l, 1)
+        || at_sentinel_packed(in l, 1)
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
@@ -2353,6 +2361,7 @@ fn declaration(inout l: L) -> u32 {
     let mut realtime = false;
     let mut exported = false;
     let mut inspect = false;
+    let mut packed = false;
     let mut derive_requests = take_vector[u32](inout l.scratch.ids);
     let mut seen: u8 = 0;
     let mut public = false;
@@ -2377,6 +2386,12 @@ fn declaration(inout l: L) -> u32 {
             continue;
         }
         if lint_attr(inout l) {
+            continue;
+        }
+        if at_sentinel_packed(in l, 0) {
+            bump(inout l);
+            bump(inout l);
+            packed = true;
             continue;
         }
         if consume_test_attr(inout l) {
@@ -2406,7 +2421,7 @@ fn declaration(inout l: L) -> u32 {
         return item_node(inout l, ITEM_CONSTANT, c);
     }
     if at_word(in l, 0, w_type()) {
-        lower_type_alias(inout l, start, public);
+        lower_type_alias(inout l, start, public, packed);
         return none();
     }
     if at(in l, k_effect()) && at_word(in l, 1, w_alias()) {
@@ -2989,7 +3004,7 @@ fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkS
     }
 }
 
-fn lower_type_alias(inout l: L, start: u64, public: bool) {
+fn lower_type_alias(inout l: L, start: u64, public: bool, packed: bool) {
     bump(inout l);
     let name = upper(inout l);
     let params_start = mark(in l);
@@ -3010,8 +3025,21 @@ fn lower_type_alias(inout l: L, start: u64, public: bool) {
     expect(inout l, k_eq());
     let target = ty(inout l);
     expect(inout l, k_semi());
+    let (niche, witness) = if packed {
+        packed_alias(in l.ast, target)
+    } else {
+        (ALIAS_PLAIN, 0)
+    };
     let _ = l.ast.type_aliases
-        .alloc(TypeAliasNode { name, params, ty: target, start: n32(start), end: n32(l.last) });
+        .alloc(TypeAliasNode {
+            name,
+            params,
+            ty: target,
+            start: n32(start),
+            end: n32(l.last),
+            niche,
+            witness,
+        });
     if public {
         l.ast.m_public.push(name);
     }
@@ -4977,7 +5005,15 @@ fn register_typed_value_enum_aliases(inout ast: Ast, in enums: ChunkSeq[u32]) {
             }
         }
         if count == 1 && !has_nominal_or_alias_decl(in ast, name) {
-            let _ = ast.type_aliases.alloc(TypeAliasNode { name, params: 0, ty: repr, start, end });
+            let _ = ast.type_aliases.alloc(TypeAliasNode {
+                name,
+                params: 0,
+                ty: repr,
+                start,
+                end,
+                niche: ALIAS_PLAIN,
+                witness: 0,
+            });
             if public {
                 ast.m_public.push(name);
             }
