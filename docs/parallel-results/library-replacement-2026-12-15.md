@@ -48,7 +48,7 @@ corpus separately. Timings below compare elapsed time for the stated workload.
 | [Ignis Vulkan](#ignis-vulkan) | Xlib and XCB match the ash goldens on 4,096 samples each for compute, graphics and depth/stencil under Lavapipe validation. | The default renderer uses ash and naga. Physical swapchains and other window systems need separate qualification. |
 | [Aether KVM](#aether-kvm) | The host interface passes 89 ioctl traces. Anonymous and sealed private mappings match Rust across five fixtures per backing. | Permission denied on live KVM leaves guest-driven device behavior unverified. |
 | [Chrono](#chrono) | The portable dirty-shard merge matches 71,198 bitmap comparisons. Sparse writes take 0.47× Rust over 30 pairs. | Bitmap comparisons exclude live Intel PT and Arm CoreSight capture. |
-| [Warp UMEM and Bench PMU](#warp-umem-and-bench-pmu) | Workload, frame ledger and trace comparisons agree with Rust. Privileged Linux loopback exercises XDP. Linux PMU decoding covers 43,297 matching reads and 64 live windows. | Loopback leaves physical NIC zero-copy open. The checked-delta timing excludes hardware reads. |
+| [Warp UMEM](#warp-umem) | Workload, frame ledger and trace comparisons agree with Rust. Privileged Linux loopback exercises XDP. Linux PMU decoding covers 43,297 matching reads and 64 live windows. | Loopback leaves physical NIC zero-copy open. The checked-delta timing excludes hardware reads. |
 
 ## Warp TLS and QUIC
 
@@ -56,13 +56,13 @@ Transport parameters and handshake transcripts exercise protocol state. Live pee
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`warp-tls`](../../crates/vesper-warp-tls/) | `handshake`, `params`, `zero_rtt` | `warp` | [config](../../crates/vesper-warp-tls/flip-gate.json) |
-| [`warp`](../../crates/vesper-warp/) | `ack_tracking`, `endpoint`, `endpoint_zero_alloc`, `frames`, `handshake_endpoint`, `headers`, `lean_model`, `lifecycle_endpoint`, `lifecycle_frames`, `lifecycle_rest`, `pacing_lead`, `packet_number`, `quinn_interop`, `recovery`, `review_fixes`, `stream_endpoint`, `stream_limits`, `stream_zero_alloc`, `streams`, `tcp_bbr`, `zero_alloc` | — | — |
-| [`warp-crypto`](../../crates/vesper-warp-crypto/) | `protection`, `rfc9001_vectors`, `zero_alloc` | `warp`, `warp-tls` | — |
-| [`warp-bbr`](../../crates/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
-| [`warp-shard`](../../crates/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
-| [`warp-wheel`](../../crates/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
-| [`warp-tcp`](../../crates/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `ffi_layout`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
+| [`warp-tls`](../../tools/warp-oracles/vesper-warp-tls/) | `handshake`, `params`, `zero_rtt` | `warp` | — |
+| [`warp`](../../tools/warp-oracles/vesper-warp/) | `ack_tracking`, `endpoint`, `endpoint_zero_alloc`, `frames`, `handshake_endpoint`, `headers`, `lean_model`, `lifecycle_endpoint`, `lifecycle_frames`, `lifecycle_rest`, `pacing_lead`, `packet_number`, `quinn_interop`, `recovery`, `review_fixes`, `stream_endpoint`, `stream_limits`, `stream_zero_alloc`, `streams`, `tcp_bbr`, `zero_alloc` | — | — |
+| [`warp-crypto`](../../tools/warp-oracles/vesper-warp-crypto/) | `protection`, `rfc9001_vectors`, `zero_alloc` | `warp`, `warp-tls` | — |
+| [`warp-bbr`](../../tools/warp-oracles/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
+| [`warp-shard`](../../tools/warp-oracles/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
+| [`warp-wheel`](../../tools/warp-oracles/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
+| [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `ffi_layout`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
 
 - **warp-tls** — Compare transcripts, parameters and replay decisions against rustls. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper-test/warp-retry`, `@vesper/chorus-warp`, `@vesper/flux-tls`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`.
 - **warp** — Replay endpoint events, recovery and stream scheduling against Warp and Quinn. Retain allocation and Lean checks. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper/chorus-warp`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`, `@vesper/warp-streams`, `@vesper/warp-streams-replay`, `@vesper/warp-tls`.
@@ -78,7 +78,7 @@ Frame and QPACK byte comparisons cover encoding. Exercise cancellation and datag
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `endpoint_standalone`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
+| [`prism-h3`](../../crates/vesper-prism-h3/) | `divergence`, `frame_codec`, `h3_mem`, `message_rules`, `port_differential`, `priority_bodies`, `qpack_encode_golden`, `qpack_qifs`, `qpack_rfc`, `qpack_tables`, `robustness`, `webtransport_mem`, `wtransport_interop` | — | [config](../../crates/vesper-prism-h3/flip-gate.json) |
 
 - **prism-h3** — Compare H3 events, QPACK bytes and WebTransport streams with both adapters and independent peers. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper/chorus-warp`, `@vesper/prism-hpack`.
 
@@ -172,14 +172,11 @@ Trace replay and dirty-page comparisons need live Intel PT and Arm CoreSight cap
 
 - **chrono** — Compare sealed bytes, replay, trace decoding and dirty pages to the Rust oracles. Loom callers include `@vesper/tool-chrono`, `@vesper/tool-replay`, `@vesper/tool-top`, `@vesper/verify-chrono`.
 
-## Warp UMEM and Bench PMU
+## Warp UMEM
 
-Software ring checks leave native AF_XDP zero-copy, queue affinity and completion ownership unqualified. Exercise PMU counters with live permissions on each supported architecture.
-
+Software ring checks leave native AF_XDP zero-copy, queue affinity and completion ownership unqualified. 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`warp-umem`](../../crates/vesper-warp-umem/) | `abba`, `config`, `divergence`, `lean_model`, `rings`, `soft_nic`, `zero_alloc` | `warp` | — |
-| [`bench-pmu`](../../crates/vesper-bench-pmu/) | `alloc`, `live` | — | — |
+| [`warp-umem`](../../tools/warp-oracles/vesper-warp-umem/) | `abba`, `config`, `divergence`, `lean_model`, `rings`, `soft_nic`, `zero_alloc` | `warp` | — |
 
 - **warp-umem** — Compare descriptor ownership and packet bytes on simulated and live rings. Loom callers include `@vesper/chorus-warp`, `@vesper/sim-driver`, `@vesper/warp-xdp`.
-- **bench-pmu** — Compare counter values and allocation counts on each supported host. Loom callers include `@vesper-test/anvil-netns`, `@vesper/bench-run`, `@vesper/bench-time`, `@vesper/tool-bench`.
