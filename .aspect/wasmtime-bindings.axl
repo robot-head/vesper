@@ -1,16 +1,16 @@
 """Check the Wasmtime packages against the Wasmtime C API.
 
-Builds each package under `tests/wasmtime` with the workspace compiler against a
+Builds the packages under `tests/wasmtime` with the workspace compiler against a
 `libwasmtime`, and runs it from the workspace root. A program's exit status is
 the number of the first check that fails. The WASI host's program is given a
 directory tree to guard, with files and symbolic links that try to lead out of
 it, and the sandbox's program an input directory and empty output directories.
 
 On Linux x86-64 the library is built from the pinned Wasmtime source with stack
-switching on, which the prebuilt C API leaves out, and the Nexus host and WasmFX
-checks run too. On macOS AArch64 it is the prebuilt release.
-`scripts/windows/test-wasmtime-bindings.ps1` runs the bindings, WASI and sandbox
-checks on Windows.
+switching on, which the prebuilt C API leaves out, and the WasmFX check runs too,
+as do the checks of a component `vesper build` writes. On macOS AArch64 it is the
+prebuilt release. `scripts/windows/test-wasmtime-bindings.ps1` runs the bindings,
+WASI, sandbox and Nexus host checks on Windows.
 """
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
@@ -20,6 +20,16 @@ load("./lib/wasmtime-c-api.axl", "WASMTIME_C_API_RELEASE", "c_api_libraries", "c
 _BINDINGS_PACKAGE = "tests/wasmtime/components"
 _WASI_PACKAGE = "tests/wasmtime/wasi"
 _LOOM_PACKAGE = "tests/wasmtime/loom"
+_ECHO_PACKAGE = "tests/wasmtime/echo"
+# The component `tests/wasmtime/echo` calls, a list of strings returned as it came.
+_ECHO_SOURCE = _ECHO_PACKAGE + "/data/echo.ves.in"
+_ECHO_TARGET = "wasm32-wasip2"
+# The memory limit and the payload, in bytes, of each of its runs: 66 pages with
+# small strings, and 8 MiB with strings that cross page boundaries.
+_ECHO_RUNS = [(4325376, 2048), (8388608, 262144)]
+# The program `tests/wasmtime/sync-dir` hosts, and the host.
+_SYNC_GUEST_PACKAGE = "tests/wasmtime/sync-dir-guest"
+_SYNC_PACKAGE = "tests/wasmtime/sync-dir"
 _NEXUS_HOST_PACKAGE = "tests/wasmtime/nexus-host"
 _NEXUS_WASMFX_PACKAGE = "tests/wasmtime/nexus-wasmfx"
 
@@ -65,6 +75,35 @@ def _scratch(ctx: TaskContext, work: str, name: str) -> str:
     ctx.std.fs.create_dir_all(directory)
     return directory
 
+def _echo(ctx: TaskContext, compiler: str, root: str, work: str, libraries: str, environment: dict) -> bool:
+    """Call a component `compiler` writes, many times on one instance."""
+    source = work + "/echo.ves"
+    ctx.std.fs.write(source, ctx.std.fs.read_to_string(root + "/" + _ECHO_SOURCE))
+    component = work + "/echo.wasm"
+    check(ctx, compiler, ["build", "--target", _ECHO_TARGET, source, "-o", component], root)
+    program = work + "/echo"
+    check(ctx, compiler, ["build", root + "/" + _ECHO_PACKAGE, "-o", program, "--link-search", libraries], root)
+    for limit, payload in _ECHO_RUNS:
+        status = command(ctx, program, [component, str(limit), str(payload)], root, environment).status()
+        if not status.success:
+            ctx.std.io.stderr.write("wasmtime bindings: %s check %d failed under %d bytes\n" % (_ECHO_PACKAGE, exit_code(status), limit))
+            return False
+    return True
+
+def _sync_dir(ctx: TaskContext, compiler: str, root: str, work: str, libraries: str, environment: dict) -> bool:
+    """Watch the directory syncs of a component `compiler` writes."""
+    component = work + "/sync-dir.wasm"
+    check(ctx, compiler, ["build", "--target", _ECHO_TARGET, root + "/" + _SYNC_GUEST_PACKAGE, "-o", component], root)
+    program = work + "/sync-dir"
+    check(ctx, compiler, ["build", root + "/" + _SYNC_PACKAGE, "-o", program, "--link-search", libraries], root)
+    guest_directory = work + "/sync-dir-work"
+    ctx.std.fs.create_dir_all(guest_directory)
+    status = command(ctx, program, [component, guest_directory], root, environment).status()
+    if not status.success:
+        ctx.std.io.stderr.write("wasmtime bindings: %s check %d failed\n" % (_SYNC_PACKAGE, exit_code(status)))
+        return False
+    return True
+
 def _test_wasmtime_bindings(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
@@ -78,9 +117,9 @@ def _test_wasmtime_bindings(ctx: TaskContext) -> int:
         _BINDINGS_PACKAGE: [],
         _WASI_PACKAGE: [_scratch(ctx, work, "wasi-tree")],
         _LOOM_PACKAGE: [_scratch(ctx, work, "loom-tree")],
+        _NEXUS_HOST_PACKAGE: [],
     }
     if _switches_stacks(ctx):
-        runs[_NEXUS_HOST_PACKAGE] = []
         runs[_NEXUS_WASMFX_PACKAGE] = []
     for package, arguments in runs.items():
         program = work + "/" + package.rsplit("/", 1)[1]
@@ -88,6 +127,12 @@ def _test_wasmtime_bindings(ctx: TaskContext) -> int:
         status = command(ctx, program, arguments, root, environment).status()
         if not status.success:
             ctx.std.io.stderr.write("wasmtime bindings: %s check %d failed\n" % (package, exit_code(status)))
+            return 1
+    # The component `vesper build` writes runs on Linux x86-64 only.
+    if _switches_stacks(ctx):
+        if not _echo(ctx, compiler, root, work, libraries, environment):
+            return 1
+        if not _sync_dir(ctx, compiler, root, work, libraries, environment):
             return 1
     ctx.std.io.stdout.write("wasmtime bindings: every check passed\n")
     return 0
