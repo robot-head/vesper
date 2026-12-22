@@ -1,5 +1,6 @@
 // The hygiene host: the owner of every scope, expansion, splice and symbol.
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
+use @vesper/forge-kernels::fg_host_check_begin_expansion;
 use self::error::{ForgeError, SpliceFault};
 use self::identity::{
     BinderId,
@@ -67,6 +68,18 @@ pub copy struct ExpansionRecord {
     // The fresh introduction scope of the tokens this expansion generates.
     pub intro_scope: ScopeId,
 }
+
+// What `fg_host_check_begin_expansion` takes and answers.
+const EXP_STATUS_MISSING: u64 = 0;
+const EXP_STATUS_OPEN: u64 = 1;
+const EXP_STATUS_FINISHED: u64 = 2;
+const EXP_STATUS_FAILED: u64 = 3;
+const HOST_OK: u64 = 0;
+const BEGIN_UNKNOWN_DEFINITION: u64 = 1;
+const BEGIN_NOT_A_MACRO: u64 = 2;
+const BEGIN_UNKNOWN_PACKAGE: u64 = 3;
+const BEGIN_FOREIGN_EXPANSION: u64 = 4;
+const BEGIN_UNKNOWN_EXPANSION: u64 = 5;
 
 pub copy enum ExpansionStatus {
     StateOpen,
@@ -453,36 +466,82 @@ impl HygieneHost {
 
     // ----- expansions -----------------------------------------------------
 
-    // The root caller and the invoking package of an expansion of
-    // `macro_def` at `site`.
+    // Whether an expansion of `macro_def` may begin at `site`, as
+    // `fg_host_check_begin_expansion` decides, with the root caller and the
+    // invoking package of the new expansion.
     fn check_begin(
         in self,
         macro_def: DefId,
         site: InvocationSite,
     ) -> Result[(PackageId, PackageId), ForgeError] {
-        match self.registry.kind_of(macro_def) {
-            Option::None => return Result::Err(ForgeError::UnknownDefinition(macro_def)),
-            Option::Some(kind) => {
-                if !def_kind_eq(kind, DefKind::Macro) {
-                    return Result::Err(ForgeError::NotAMacro(macro_def));
-                }
-            },
+        let mut def_known = false;
+        let mut def_is_macro = false;
+        if let Option::Some(kind) = self.registry.kind_of(macro_def) {
+            def_known = true;
+            def_is_macro = def_kind_eq(kind, DefKind::Macro);
         }
+        let mut site_is_exp = false;
+        let mut pkg = PackageId { index: 0 };
+        let mut pkg_known = false;
+        let mut parent = ExpansionId { session: 0, index: 0 };
+        let mut parent_status = EXP_STATUS_MISSING;
         match site {
             InvocationSite::InSource(p) => {
-                if !self.registry.has_package(p) {
-                    return Result::Err(ForgeError::UnknownPackage(p));
-                }
-                Result::Ok((p, p))
+                pkg = p;
+                pkg_known = self.registry.has_package(p);
             },
-            InvocationSite::InExpansion(parent) => {
-                let status = self.status_of(parent)?;
-                if !is_finished(status) {
-                    return Result::Err(ForgeError::ExpansionNotFinished(parent));
-                }
-                let record = self.expansion(parent)?;
-                Result::Ok((record.root_caller, record.macro_package))
+            InvocationSite::InExpansion(x) => {
+                site_is_exp = true;
+                parent = x;
+                parent_status = self.status_code(x.index);
             },
+        }
+        let code = fg_host_check_begin_expansion(
+            def_known,
+            def_is_macro,
+            site_is_exp,
+            pkg_known,
+            parent.session,
+            self.session,
+            parent_status,
+        );
+        if code == HOST_OK {
+            if !site_is_exp {
+                return Result::Ok((pkg, pkg));
+            }
+            let record = self.expansion(parent)?;
+            return Result::Ok((record.root_caller, record.macro_package));
+        }
+        if code == BEGIN_UNKNOWN_DEFINITION {
+            return Result::Err(ForgeError::UnknownDefinition(macro_def));
+        }
+        if code == BEGIN_NOT_A_MACRO {
+            return Result::Err(ForgeError::NotAMacro(macro_def));
+        }
+        if code == BEGIN_UNKNOWN_PACKAGE {
+            return Result::Err(ForgeError::UnknownPackage(pkg));
+        }
+        if code == BEGIN_FOREIGN_EXPANSION {
+            return Result::Err(ForgeError::ForeignExpansion(parent));
+        }
+        if code == BEGIN_UNKNOWN_EXPANSION {
+            return Result::Err(ForgeError::UnknownExpansion(parent));
+        }
+        Result::Err(ForgeError::ExpansionNotFinished(parent))
+    }
+
+    // The status of the expansion numbered `index`, as the check takes it.
+    fn status_code(in self, index: u64) -> u64 {
+        match self.state_index.get(index) {
+            Option::Some(at) => match self.states.try_get(at) {
+                Option::Some(state) => match state.status {
+                    ExpansionStatus::StateOpen => EXP_STATUS_OPEN,
+                    ExpansionStatus::StateFinished => EXP_STATUS_FINISHED,
+                    ExpansionStatus::StateFailed => EXP_STATUS_FAILED,
+                },
+                Option::None => EXP_STATUS_MISSING,
+            },
+            Option::None => EXP_STATUS_MISSING,
         }
     }
 

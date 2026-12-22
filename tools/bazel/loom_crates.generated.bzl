@@ -465,16 +465,6 @@ LOOM_CRATES = {
             directory = "vesper/wire",
         ),
     ],
-    "crates/vesper-forge": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-ast:package",
-                "//packages/vesper-front:package",
-            ],
-        ),
-    ],
     "crates/vesper-gpu-compute": [
         struct(
             name = "port_package",

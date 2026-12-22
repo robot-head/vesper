@@ -7,6 +7,8 @@
 // Unknown nodes, unresolved edges and handler constructions without a rule fail
 // closed.
 use @vesper-std/fmt::text::push_u64;
+use @vesper/forge-kernels::fg_requirements;
+use @vesper/forge-kernels::util::wd;
 use self::error::ForgeError;
 use self::index::{SortedIndex, copy_index, index_new};
 use self::order::{Order, compare_str, compare_u64, is_less, is_same, order_insert};
@@ -23,8 +25,6 @@ const HANDLER_RULE_ENTRY: Str = "handler rule";
 const PATH_SEPARATOR: Str = " -> ";
 // The path of a requirement that no definition leads to.
 const EMPTY_PATH: Str = "operation";
-// A visit that no other visit led to.
-const NO_PARENT: u64 = 18446744073709551615;
 
 // Package-qualified effect identity: `Net` of package A is not `Net` of B.
 pub struct EffectId {
@@ -590,60 +590,266 @@ impl Requirements {
     }
 }
 
-// A definition the search reached, and the visit that led to it.
-copy struct Visit {
-    def: DefId,
-    parent: u64,
+// The graph table of `fg_requirements` and `fg_gate` (layout in the
+// authority kernel): the operation kinds and edge tags it takes.
+const AUTH_OP_USE: u64 = 0;
+const AUTH_OP_HANDLER: u64 = 1;
+const AUTH_OP_INDIRECT: u64 = 2;
+const EDGE_CALL: u64 = 0;
+const EDGE_HANDLER: u64 = 1;
+const EDGE_UNRESOLVED: u64 = 2;
+// A `requirements` result: a code, then on success a count of
+// (authority, path) records from `REQ_RECORDS`, or the faulting definition,
+// the unresolved edge's note and the path to it (an unresolved edge, code
+// 4, takes the last branch). A path is a count of (package, item) steps.
+const REQ_CODE: u64 = 0;
+const REQ_OK: u64 = 0;
+const REQ_UNKNOWN_CALLEE: u64 = 1;
+const REQ_MISSING_NODE: u64 = 2;
+const REQ_MISSING_HANDLER_RULE: u64 = 3;
+const REQ_COUNT: u64 = 1;
+const REQ_RECORDS: u64 = 2;
+const FAULT_PACKAGE: u64 = 1;
+const FAULT_ITEM: u64 = 2;
+const FAULT_PATH: u64 = 3;
+const UNRESOLVED_NOTE: u64 = 3;
+const UNRESOLVED_PATH: u64 = 4;
+const PATH_STEP_WORDS: u64 = 2;
+// An absent index: an authority or effect the graph does not name.
+pub const GATE_NONE: u64 = 4294967295;
+
+// The words the kernels take for one graph, with what their numbers mean:
+// the authorities the graph names, numbered in their sorted order, the
+// effects of those authorities, numbered the same way, and the notes of
+// its unresolved edges.
+pub struct GraphTable {
+    pub words: ChunkSeq[u64],
+    pub auths: AuthoritySet,
+    // The effect number of each authority.
+    pub auth_effects: ChunkSeq[u64],
+    pub effects: ChunkSeq[EffectId],
+    pub notes: ChunkSeq[String],
 }
 
-struct Search {
-    seen: SortedIndex,
-    visits: ChunkSeq[Visit],
-    found: Requirements,
+fn push_def(d: DefId, inout words: ChunkSeq[u64]) {
+    words.push(d.package.index);
+    words.push(d.item);
 }
 
-impl Search {
-    fn enqueue(inout self, def: DefId, parent: u64) {
-        let key = def_key(def);
-        if let Option::None = self.seen.get(key) {
-            self.seen.insert(key, self.visits.len());
-            self.visits.push(Visit { def, parent });
-        }
+// An operation as the kernels take it: the kind, then a definition (a use)
+// or an effect and its handler (a handler construction).
+pub fn op_words(op: OperationKind) -> (u64, u64, u64, u64, u64) {
+    match op {
+        OperationKind::UseDef(def) => (AUTH_OP_USE, def.package.index, def.item, 0, 0),
+        OperationKind::HandleWith(effect, handler) => {
+            (
+                AUTH_OP_HANDLER,
+                effect.package.index,
+                effect.item,
+                handler.package.index,
+                handler.item,
+            )
+        },
+        OperationKind::IndirectCall => (AUTH_OP_INDIRECT, 0, 0, 0, 0),
+    }
+}
+
+fn collect_authorities(inout all: AuthoritySet, in set: AuthoritySet) {
+    for a in set.items.as_slice() {
+        all.insert(copy_authority(in a));
+    }
+}
+
+fn path_at(in out_: Slice[u64], inout at: u64) -> ChunkSeq[DefId] {
+    let len = wd(in out_, at);
+    at = at +% 1;
+    let mut path = ChunkSeq::with_capacity[DefId](len);
+    for _ in 0..len {
+        path.push(
+            DefId { package: PackageId { index: wd(in out_, at) }, item: wd(in out_, at +% 1) },
+        );
+        at = at +% PATH_STEP_WORDS;
+    }
+    path
+}
+
+impl GraphTable {
+    // The number of an authority the graph names, or `GATE_NONE`.
+    pub fn authority_number(in self, in a: Authority) -> u64 {
+        let (rank, found) = self.auths.rank_of(in a);
+        if found { rank } else { GATE_NONE }
     }
 
-    // The definitions from the root to visit `i`.
-    fn path_to(in self, i: u64) -> ChunkSeq[DefId] {
-        let mut reversed = ChunkSeq::new[DefId]();
-        let mut at = i;
-        while at != NO_PARENT {
-            match self.visits.try_get(at) {
-                Option::Some(v) => {
-                    reversed.push(v.def);
-                    at = v.parent;
+    // The number of an effect of the graph's authorities, or `GATE_NONE`.
+    pub fn effect_number(in self, in e: EffectId) -> u64 {
+        let mut lo: u64 = 0;
+        let mut hi = self.effects.len();
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) >> 1);
+            let mut found = Order::OrderGreater;
+            match self.effects.try_get(mid) {
+                Option::Some(other) => {
+                    found = compare_effect_id(in other, in e);
                 },
-                Option::None => break,
-            }
-        }
-        let mut path = ChunkSeq::with_capacity[DefId](reversed.len());
-        for k in 0..reversed.len() {
-            match reversed.try_get((reversed.len() -% 1) -% k) {
-                Option::Some(d) => path.push(d),
                 Option::None => {},
             }
+            if is_same(found) {
+                return mid;
+            }
+            if is_less(found) {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
         }
-        path
+        GATE_NONE
+    }
+
+    // A copy of authority number `number`, appended to `into`.
+    pub fn push_numbered(in self, number: u64, inout into: ChunkSeq[Authority]) {
+        match self.auths.items.try_get(self.auths.at(number)) {
+            Option::Some(a) => into.push(copy_authority(in a)),
+            Option::None => {},
+        }
+    }
+
+    // The requirements or the graph fault in a `requirements` result.
+    pub fn decode(in self, in out_: Slice[u64]) -> Result[Requirements, GraphFault] {
+        let code = wd(in out_, REQ_CODE);
+        if code == REQ_OK {
+            let n = wd(in out_, REQ_COUNT);
+            let mut at = REQ_RECORDS;
+            let mut found = requirements_new();
+            for _ in 0..n {
+                let aid = wd(in out_, at);
+                at = at +% 1;
+                let path = path_at(in out_, inout at);
+                match self.auths.items.try_get(self.auths.at(aid)) {
+                    Option::Some(a) => found.require(in a, in path),
+                    Option::None => {},
+                }
+            }
+            return Result::Ok(found);
+        }
+        if code == REQ_UNKNOWN_CALLEE {
+            return Result::Err(GraphFault::FaultUnknownCallee);
+        }
+        let d = DefId {
+            package: PackageId { index: wd(in out_, FAULT_PACKAGE) },
+            item: wd(in out_, FAULT_ITEM),
+        };
+        if code == REQ_MISSING_NODE {
+            let mut at = FAULT_PATH;
+            return Result::Err(GraphFault::FaultMissingNode(d, path_at(in out_, inout at)));
+        }
+        if code == REQ_MISSING_HANDLER_RULE {
+            let mut at = FAULT_PATH;
+            return Result::Err(GraphFault::FaultMissingHandlerRule(d, path_at(in out_, inout at)));
+        }
+        let nid = wd(in out_, UNRESOLVED_NOTE);
+        let mut at = UNRESOLVED_PATH;
+        let mut note = String::new();
+        match self.notes.try_get(nid) {
+            Option::Some(found) => note.push_str(in found.as_str()),
+            Option::None => {},
+        }
+        Result::Err(GraphFault::FaultUnresolved(d, note, path_at(in out_, inout at)))
     }
 }
 
-fn require_all(
-    inout found: Requirements,
-    in set: AuthoritySet,
-    in path: ChunkSeq[DefId],
-) {
+pub fn graph_table(in graph: AuthorityGraph) -> GraphTable {
+    let mut auths = authority_set();
+    for node in graph.nodes.as_slice() {
+        collect_authorities(inout auths, in node.direct);
+    }
+    for rule in graph.rules.as_slice() {
+        collect_authorities(inout auths, in rule.needs);
+    }
+    let mut effects = ChunkSeq::new[EffectId]();
+    let mut auth_effects = ChunkSeq::with_capacity[u64](auths.len());
+    for i in 0..auths.len() {
+        match auths.items.try_get(auths.at(i)) {
+            Option::Some(a) => {
+                let mut known = false;
+                if effects.len() > 0 {
+                    match effects.try_get(effects.len() -% 1) {
+                        Option::Some(last) => {
+                            known = is_same(compare_effect_id(in last, in a.id));
+                        },
+                        Option::None => {},
+                    }
+                }
+                if !known {
+                    effects.push(copy_effect_id(in a.id));
+                }
+                auth_effects.push(effects.len() -% 1);
+            },
+            Option::None => {},
+        }
+    }
+    let mut table = GraphTable {
+        words: ChunkSeq::new[u64](),
+        auths,
+        auth_effects,
+        effects,
+        notes: ChunkSeq::new[String](),
+    };
+    table.words.push(graph.nodes.len());
+    table.words.push(graph.rules.len());
+    for i in 0..graph.node_index.len() {
+        let at = graph.node_index.at_rank(i).unwrap_or(0);
+        match graph.nodes.try_get(at) {
+            Option::Some(node) => push_node(inout table, in node),
+            Option::None => {},
+        }
+    }
+    for i in 0..graph.rule_index.len() {
+        let at = graph.rule_index.at_rank(i).unwrap_or(0);
+        match graph.rules.try_get(at) {
+            Option::Some(rule) => {
+                push_def(rule.on, inout table.words);
+                push_set(inout table, in rule.needs);
+            },
+            Option::None => {},
+        }
+    }
+    table
+}
+
+// A set of the graph's authorities: a count, then their numbers ascending.
+fn push_set(inout table: GraphTable, in set: AuthoritySet) {
+    table.words.push(set.len());
     for i in 0..set.len() {
         match set.items.try_get(set.at(i)) {
-            Option::Some(a) => found.require(in a, in path),
+            Option::Some(a) => {
+                let number = table.authority_number(in a);
+                table.words.push(number);
+            },
             Option::None => {},
+        }
+    }
+}
+
+fn push_node(inout table: GraphTable, in node: AuthorityNode) {
+    push_def(node.def, inout table.words);
+    push_set(inout table, in node.direct);
+    table.words.push(node.edges.len());
+    for e in node.edges.as_slice() {
+        match e {
+            GraphEdge::EdgeCall(callee) => {
+                table.words.push(EDGE_CALL);
+                push_def(callee, inout table.words);
+            },
+            GraphEdge::EdgeHandler(effect, handler) => {
+                table.words.push(EDGE_HANDLER);
+                push_def(effect, inout table.words);
+                push_def(handler, inout table.words);
+            },
+            GraphEdge::EdgeUnresolved(note) => {
+                table.words.push(EDGE_UNRESOLVED);
+                table.words.push(table.notes.len());
+                table.notes.push(copy_string(in note));
+            },
         }
     }
 }
@@ -671,107 +877,14 @@ impl AuthorityGraph {
         Result::Ok(())
     }
 
-    fn add_rule(
-        in self,
-        on: DefId,
-        in path: ChunkSeq[DefId],
-        inout found: Requirements,
-    ) -> Result[(), GraphFault] {
-        match self.rule_index.get(def_key(on)) {
-            Option::Some(at) => match self.rules.try_get(at) {
-                Option::Some(rule) => {
-                    require_all(inout found, in rule.needs, in path);
-                    Result::Ok(())
-                },
-                Option::None => {
-                    Result::Err(GraphFault::FaultMissingHandlerRule(on, copy_path(in path)))
-                },
-            },
-            Option::None => {
-                Result::Err(GraphFault::FaultMissingHandlerRule(on, copy_path(in path)))
-            },
-        }
-    }
-
-    // Follows one edge of the definition at visit `i`.
-    fn follow(
-        in self,
-        in e: GraphEdge,
-        def: DefId,
-        i: u64,
-        in path: ChunkSeq[DefId],
-        inout search: Search,
-    ) -> Result[(), GraphFault] {
-        match e {
-            GraphEdge::EdgeCall(callee) => search.enqueue(callee, i),
-            GraphEdge::EdgeHandler(on, handler) => {
-                self.add_rule(on, in path, inout search.found)?;
-                search.enqueue(handler, i);
-            },
-            GraphEdge::EdgeUnresolved(note) => {
-                return Result::Err(
-                    GraphFault::FaultUnresolved(def, copy_string(in note), copy_path(in path)),
-                );
-            },
-        }
-        Result::Ok(())
-    }
-
-    fn expand(
-        in self,
-        in node: AuthorityNode,
-        i: u64,
-        in path: ChunkSeq[DefId],
-        inout search: Search,
-    ) -> Result[(), GraphFault] {
-        require_all(inout search.found, in node.direct, in path);
-        for k in 0..node.edges.len() {
-            match node.edges.try_get(k) {
-                Option::Some(e) => self.follow(in e, node.def, i, in path, inout search)?,
-                Option::None => {},
-            }
-        }
-        Result::Ok(())
-    }
-
     // The transitive authority requirements of one operation.
     pub fn requirements(in self, op: OperationKind) -> Result[Requirements, GraphFault] {
-        let mut search = Search {
-            seen: index_new(),
-            visits: ChunkSeq::new[Visit](),
-            found: requirements_new(),
-        };
-        match op {
-            OperationKind::UseDef(def) => search.enqueue(def, NO_PARENT),
-            OperationKind::HandleWith(on, handler) => {
-                let none = ChunkSeq::new[DefId]();
-                self.add_rule(on, in none, inout search.found)?;
-                search.enqueue(handler, NO_PARENT);
-            },
-            OperationKind::IndirectCall => {
-                return Result::Err(GraphFault::FaultUnknownCallee);
-            },
+        if let OperationKind::IndirectCall = op {
+            return Result::Err(GraphFault::FaultUnknownCallee);
         }
-        let mut i: u64 = 0;
-        while i < search.visits.len() {
-            let def = match search.visits.try_get(i) {
-                Option::Some(v) => v.def,
-                Option::None => break,
-            };
-            let path = search.path_to(i);
-            let at = match self.node_index.get(def_key(def)) {
-                Option::Some(found) => found,
-                Option::None => {
-                    return Result::Err(GraphFault::FaultMissingNode(def, path));
-                },
-            };
-            match self.nodes.try_get(at) {
-                Option::Some(node) => self.expand(in node, i, in path, inout search)?,
-                Option::None => {},
-            }
-            i = i +% 1;
-        }
-        let Search { seen, visits, found } = search;
-        Result::Ok(found)
+        let table = graph_table(in self);
+        let (kind, a, b, c, d) = op_words(op);
+        let out_ = fg_requirements(in table.words.as_slice(), kind, a, b, c, d);
+        table.decode(in out_.as_slice())
     }
 }
