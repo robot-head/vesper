@@ -131,8 +131,8 @@ integer width. Statistical work/data is bounded by 64 epochs.
 ## Unavailable evidence and helpers
 
 This crate has no PMU backend; hardware counters come from
-[`vesper-bench-pmu`](../vesper-bench-pmu/README.md) through `run_abba_observed`
-and a `WindowObserver`. Without one, hardware cycles, instructions, L1/LLC
+[`@vesper/bench-pmu`](../../packages/vesper-bench-pmu/README.md), which a
+`WindowObserver` passed to `run_abba_observed` reads. Without one, hardware cycles, instructions, L1/LLC
 misses, branch misses, SIMD retired operations and TMA slots are structured
 `NoPmuProvider` evidence. Allocation and compiler-vectorization requirements
 are likewise unavailable. `evaluate_evidence_requirement` always returns
@@ -167,6 +167,9 @@ bytes at a chosen page offset. Environment size needs a fresh process; `vesper
 bench --randomize-layout N` spawns one child per layout with
 `VESPER_BENCH_LAYOUT_PAD` set. Machine code, function entries and globals are
 not relocated (unlike Stabilizer), and layouts are treated as independent draws.
+
+Vesper programs call `run_randomized_layouts` over a `WindowHost` and `offset_buffer` from
+[`@vesper/bench-layout`](../../packages/vesper-bench-layout/src/lib.ves).
 
 ## Causal profiling (`vesper_bench::causal`)
 
