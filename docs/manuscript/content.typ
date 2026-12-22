@@ -6668,20 +6668,29 @@ trait Arbitrary {
 fn arbitrary_value[T: Arbitrary]() -> T eff [FuzzSource];
 ```
 
-The integer scalars up to 64 bits (`u8` to `u64`, `i8` to `i64`), `bool`, `String` (ASCII text), `Option[T]`, `Result[T, E]`, tuples of two to four elements and `ChunkSeq[T]` conform. `@derive(Arbitrary)` gives a struct or an enum its conformance: each field is drawn in order, and an enum draws the variant first. A type parameter that a field mentions must conform, and a field whose type does not conform is `E0616`. A recursive enum lists its non-recursive variants first when drawing, so that a choice of `0` ends the recursion. A type can instead implement the trait itself, to draw only the values that its invariants allow. A module that declares its own `Arbitrary`, `FuzzSource` or `arbitrary_value` gets none of these items.
+The integer scalars up to 64 bits (`u8` to `u64`, `i8` to `i64`), `bool`, `String` (ASCII text), `Option[T]`, `Result[T, E]`, tuples of two to four elements and `ChunkSeq[T]` conform. `@derive(Arbitrary)` gives a struct or an enum its conformance: each field is drawn in order, and an enum draws the variant first. A type parameter that a field mentions must conform, and a field whose type does not conform is `E0616`. A recursive enum lists its non-recursive variants first when drawing, so that a choice of `0` ends the recursion. A type can instead implement the trait itself, to draw only the values that its invariants allow. `draw_bytes(max_len: u64) -> ChunkSeq[u8]` draws up to `max_len` bytes, each after a choice to continue, so that shrinking drops whole bytes. A module that declares its own `Arbitrary`, `FuzzSource`, `arbitrary_value` or `draw_bytes` gets none of these items.
 
 ==== Running, shrinking and reports
 
 A property parameter is `name: Type`, with an `in`, `inout` or `sink` marker or none, and `Type` conforms to `Arbitrary`; a property has no type parameters. `vesper test` runs 64 cases, or the `cases` of the attribute. A new draw over a wide range often takes an edge: `0`, the maximum or a small number. A case fails when it returns `false` or `Err(_)`, or stops with an error. A discarded case, or one that runs out of fuel, does not count, and a property whose every case is discarded fails.
 
-A failing tape is shrunk in shortlex order: runs of choices are removed, which drops sequence elements and fields, and single choices are lowered toward `0`. Every candidate is a tape, so every shrunk input is one that the generators can draw, including inputs of a hand-written `Arbitrary`. The report shows the arguments drawn from the smallest failing tape and writes a replay capsule:
+A failing tape is shrunk in shortlex order: runs of choices are removed, which drops sequence elements and fields, and single choices are lowered toward `0`, the value choices before the schedule choices. Every candidate is a tape, so every shrunk input is one that the generators can draw, including inputs of a hand-written `Arbitrary`. The report shows the arguments drawn from the smallest failing tape and writes a replay capsule:
 
 ```
 wal.ves:44:1: FAIL prop_every_write_is_durable (property 'prop_every_write_is_durable' returned false; counterexample=([Put(Write { key: 0, value: 0 })])) [crucible]
   replay capsule: target/anvil/prop_every_write_is_durable.vchrono
 ```
 
-A property with no parameters reports its choices instead. `@test_case` pins apply to properties whose parameters are all scalars and that draw nothing else.
+A property with no parameters reports its choices instead, and a case that drew schedule choices lists them as `schedule=[...]`. `@test_case` pins apply to properties whose parameters are all scalars and that draw nothing else.
+
+==== `SimPulse` schedules
+
+A property that drives a `SimPulse` kernel (#link(<ch-14-6>)[Section 15.6]) takes its schedule from the tape. `kernel_next_task_choosing(inout kernel, FuzzSource::draw_schedule(n))` runs the ready task that the choice names, instead of the one the kernel's seed would pick, so a failing interleaving shrinks toward the first ready task at each step and replays from its choices:
+
+```
+// Two tasks each add 1 to a counter, reading it and writing it in separate steps.
+let task = kernel_next_task_choosing(inout kernel, FuzzSource::draw_schedule(1)).task;
+```
 
 ==== Fuzzing
 

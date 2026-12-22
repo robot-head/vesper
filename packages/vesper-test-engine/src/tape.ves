@@ -354,17 +354,24 @@ fn smaller(in a: Slice[u64], in b: Slice[u64]) -> bool {
 
 struct Shrink {
     values: ChunkSeq[u64],
+    schedule: ChunkSeq[u64],
     message: ChunkSeq[u8],
     runs: u64,
 }
 
-// Whether the tape `values` still fails and is smaller than the best: it
-// becomes the best. Shrinking keeps the case's schedule choices.
+// The two channels of a tape.
+enum Channel: _ {
+    Values,
+    Schedule,
+}
+
+// Whether the tape still fails and is smaller than the best, by its value
+// choices and then by its schedule choices: it becomes the best.
 fn accept(
     in bytes: Slice[u8],
     in entry: Str,
-    in schedule: Slice[u64],
     in values: Slice[u64],
+    in schedule: Slice[u64],
     inout best: Shrink,
 ) -> bool {
     if best.runs >= DEFAULT_SHRINK_MAX_RUNS {
@@ -374,10 +381,14 @@ fn accept(
     let run = run_tape(in bytes, in values, in schedule, draws_of(0, false), Record::Nothing);
     match failure(in run, in entry) {
         Option::Some(message) => {
-            if !smaller(in run.values.as_slice(), in best.values.as_slice()) {
+            let shorter = smaller(in run.values.as_slice(), in best.values.as_slice());
+            let longer = smaller(in best.values.as_slice(), in run.values.as_slice());
+            let earlier = smaller(in run.schedule.as_slice(), in best.schedule.as_slice());
+            if !(shorter || (!longer && earlier)) {
                 return false;
             }
             best.values = copy_words(in run.values.as_slice());
+            best.schedule = copy_words(in run.schedule.as_slice());
             best.message = message;
             true
         },
@@ -385,8 +396,20 @@ fn accept(
     }
 }
 
-fn word_of(in tape: Shrink, at: u64) -> u64 {
-    tape.values.try_get(at).unwrap_or(0)
+fn channel_len(in tape: Shrink, channel: u64) -> u64 {
+    if channel == Channel::Schedule {
+        tape.schedule.len()
+    } else {
+        tape.values.len()
+    }
+}
+
+fn word_of(in tape: Shrink, channel: u64, at: u64) -> u64 {
+    if channel == Channel::Schedule {
+        tape.schedule.try_get(at).unwrap_or(0)
+    } else {
+        tape.values.try_get(at).unwrap_or(0)
+    }
 }
 
 fn with_word(in words: Slice[u64], at: u64, value: u64) -> ChunkSeq[u64] {
@@ -395,14 +418,28 @@ fn with_word(in words: Slice[u64], at: u64, value: u64) -> ChunkSeq[u64] {
     copy
 }
 
-// Removes runs of choices, the longest first: a sequence element or a field is
-// a run of them.
-fn delete_runs(
+// `accept` of the best tape with one choice replaced.
+fn accept_word(
     in bytes: Slice[u8],
     in entry: Str,
-    in schedule: Slice[u64],
+    channel: u64,
+    at: u64,
+    value: u64,
     inout best: Shrink,
 ) -> bool {
+    let mut values = copy_words(in best.values.as_slice());
+    let mut schedule = copy_words(in best.schedule.as_slice());
+    if channel == Channel::Schedule {
+        schedule = with_word(in best.schedule.as_slice(), at, value);
+    } else {
+        values = with_word(in best.values.as_slice(), at, value);
+    }
+    accept(in bytes, in entry, in values.as_slice(), in schedule.as_slice(), inout best)
+}
+
+// Removes runs of choices, the longest first: a sequence element or a field is
+// a run of them.
+fn delete_runs(in bytes: Slice[u8], in entry: Str, inout best: Shrink) -> bool {
     let mut improved = false;
     let mut size = DELETE_LIMIT;
     while size != 0 {
@@ -411,7 +448,14 @@ fn delete_runs(
             let mut shorter = ChunkSeq::new[u64]();
             shorter.extend(in best.values.as_slice()[0..at]);
             shorter.extend(in best.values.as_slice()[(at +% size)..best.values.len()]);
-            if accept(in bytes, in entry, in schedule, in shorter.as_slice(), inout best) {
+            let schedule = copy_words(in best.schedule.as_slice());
+            if accept(
+                in bytes,
+                in entry,
+                in shorter.as_slice(),
+                in schedule.as_slice(),
+                inout best,
+            ) {
                 improved = true;
             } else {
                 at = at +% 1;
@@ -427,36 +471,33 @@ fn delete_runs(
 fn lower_word(
     in bytes: Slice[u8],
     in entry: Str,
-    in schedule: Slice[u64],
+    channel: u64,
     at: u64,
     inout best: Shrink,
 ) -> bool {
-    let start = word_of(in best, at);
-    if start == 0 {
+    if word_of(in best, channel, at) == 0 {
         return false;
     }
-    let zeroed = with_word(in best.values.as_slice(), at, 0);
-    if accept(in bytes, in entry, in schedule, in zeroed.as_slice(), inout best) {
+    if accept_word(in bytes, in entry, channel, at, 0, inout best) {
         return true;
     }
     let mut improved = false;
     for stride in 1..(ZIGZAG_STRIDE +% 1) {
-        if at >= best.values.len() {
+        if at >= channel_len(in best, channel) {
             break;
         }
-        let parity = word_of(in best, at) % stride;
+        let parity = word_of(in best, channel, at) % stride;
         let mut low: u64 = 0;
-        let mut high = word_of(in best, at) / stride;
+        let mut high = word_of(in best, channel, at) / stride;
         loop {
             if (high -% low) <= 1
                 || best.runs >= DEFAULT_SHRINK_MAX_RUNS
-                || at >= best.values.len()
+                || at >= channel_len(in best, channel)
             {
                 break;
             }
             let mid = low +% wrapping_shr_u64(high -% low, 1);
-            let candidate = with_word(in best.values.as_slice(), at, (mid *% stride) +% parity);
-            if accept(in bytes, in entry, in schedule, in candidate.as_slice(), inout best) {
+            if accept_word(in bytes, in entry, channel, at, (mid *% stride) +% parity, inout best) {
                 improved = true;
                 high = mid;
             } else {
@@ -464,25 +505,26 @@ fn lower_word(
             }
         }
     }
-    let last = word_of(in best, at);
+    let last = word_of(in best, channel, at);
     if last != 0 {
-        let lower = with_word(in best.values.as_slice(), at, last -% 1);
-        if accept(in bytes, in entry, in schedule, in lower.as_slice(), inout best) {
+        if accept_word(in bytes, in entry, channel, at, last -% 1, inout best) {
             improved = true;
         }
     }
     improved
 }
 
-fn shrink(in bytes: Slice[u8], in entry: Str, in schedule: Slice[u64], inout best: Shrink) {
+fn shrink(in bytes: Slice[u8], in entry: Str, inout best: Shrink) {
     loop {
-        let mut improved = delete_runs(in bytes, in entry, in schedule, inout best);
-        let mut at: u64 = 0;
-        while at < best.values.len() {
-            if lower_word(in bytes, in entry, in schedule, at, inout best) {
-                improved = true;
+        let mut improved = delete_runs(in bytes, in entry, inout best);
+        for channel in Channel::Values..(Channel::Schedule +% 1) {
+            let mut at: u64 = 0;
+            while at < channel_len(in best, channel) {
+                if lower_word(in bytes, in entry, channel, at, inout best) {
+                    improved = true;
+                }
+                at = at +% 1;
             }
-            at = at +% 1;
         }
         if !improved || best.runs >= DEFAULT_SHRINK_MAX_RUNS {
             break;
@@ -532,25 +574,32 @@ fn shown_arguments(
 fn put_counterexample(
     inout message: ChunkSeq[u8],
     in drawn: Option[ChunkSeq[u8]],
-    in schedule: Slice[u64],
     in best: Shrink,
 ) {
+    let mut shown = false;
     if let Option::Some(bytes) = drawn {
-        let shown = shown_arguments(
+        let arguments = shown_arguments(
             in bytes.as_slice(),
             in best.values.as_slice(),
-            in schedule,
+            in best.schedule.as_slice(),
             draws_of(0, false),
         );
-        if let Option::Some(text) = shown {
+        if let Option::Some(text) = arguments {
             push_str(inout message, in "; counterexample=");
             message.extend(in text.as_slice());
-            return;
+            shown = true;
         }
     }
-    push_str(inout message, in "; choices=[");
-    put_words(inout message, in best.values.as_slice());
-    push_str(inout message, in "]");
+    if !shown {
+        push_str(inout message, in "; choices=[");
+        put_words(inout message, in best.values.as_slice());
+        push_str(inout message, in "]");
+    }
+    if !best.schedule.is_empty() {
+        push_str(inout message, in "; schedule=[");
+        put_words(inout message, in best.schedule.as_slice());
+        push_str(inout message, in "]");
+    }
 }
 
 // The path sites of `assume_guard` and of the returned `bool`, above every
@@ -797,17 +846,22 @@ pub fn run_tape_property(
                 continue;
             },
         };
-        let mut best = Shrink { values: copy_words(in run.values.as_slice()), message, runs: 0 };
-        shrink(in bytes.as_slice(), in name, in run.schedule.as_slice(), inout best);
+        let mut best = Shrink {
+            values: copy_words(in run.values.as_slice()),
+            schedule: copy_words(in run.schedule.as_slice()),
+            message,
+            runs: 0,
+        };
+        shrink(in bytes.as_slice(), in name, inout best);
         let mut report = ChunkSeq::new[u8]();
         report.extend(in best.message.as_slice());
-        put_counterexample(inout report, in renderer, in run.schedule.as_slice(), in best);
+        put_counterexample(inout report, in renderer, in best);
         let mut tape = ChunkSeq::new[u8]();
         for i in 0..best.values.len() {
             push_u64_le(inout tape, best.values.try_get(i).unwrap_or(0));
         }
-        for i in 0..run.schedule.len() {
-            push_u64_le(inout tape, run.schedule.try_get(i).unwrap_or(0));
+        for i in 0..best.schedule.len() {
+            push_u64_le(inout tape, best.schedule.try_get(i).unwrap_or(0));
         }
         return PropertyResult::PropertyDone(false, report, false, ChunkSeq::new[u8](), tape, true);
     }
