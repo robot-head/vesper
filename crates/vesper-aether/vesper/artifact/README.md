@@ -5,6 +5,11 @@ On Linux x86-64, snapshot maps read CAS pages through
 validated length, page offset, blob budget and 32-byte artifact digest.
 It owns the output buffer. Other platforms retain the Rust reader.
 
+For Vesper callers on macOS and Windows,
+[`@vesper/aether-cas`](../cas/src/lib.ves) has `fill_slot_page_portable`. It
+requires a read-only regular file of the declared length and verifies the
+object's identity over the bytes it copies from, without counting hard links.
+
 `read_artifact_page` opens the final path component with `O_NOFOLLOW`,
 `O_NONBLOCK` and `O_CLOEXEC`. It checks the same descriptor before and
 after reading. Both checks require a regular file with exactly one link,

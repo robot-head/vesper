@@ -40,6 +40,7 @@ LOOM_CRATES = {
                 "//crates/vesper-aether:snapshot_package",
                 "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
+                "//packages/vesper-std/fs:package",
             ],
         ),
         struct(
