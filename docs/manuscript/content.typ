@@ -3156,6 +3156,21 @@ A private import with `as` can alias a submodule when lookup finds no item with 
 
 Each resolved node in `Loom.lock` records four cryptographic anchors: `source_blake3` (unpacked source Merkle digest), `interface_mif` (`mif:blake3:...` digest of exported types, `ModeVec` bounds, projections, refinements, and effect rows), `effective_capabilities` (verified transitive effect set), and `provenance` (Sigstore Rekor index, `Lila` builder signatures, and `.olean` certificate digest).
 
+A top-level `vsys_artifact` array records the digest of each prebuilt foreign archive that a `sys module` (`[vsys.<name>]`) links. Each row names the `package` and its `module`, the `target` triple, the `kind` (`static` or `bundled`), the `archive` file name and the `blake3` digest of the file's bytes, as 64 lower-case hex digits. `vesper resolve --locked` refuses a row that names a package the lock does not select, a path in place of a file name, a placeholder of all zeros, or an archive that already has a row. `check_vsys_artifact` of `@vesper/loom-admission` admits archive bytes only when a row records their digest.
+
+```json
+"vsys_artifact": [
+  {
+    "package": "@vesper/lz4-sys",
+    "module": "lz4",
+    "target": "x86_64-unknown-linux-gnu",
+    "kind": "static",
+    "archive": "liblz4.a",
+    "blake3": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  }
+]
+```
+
 === 11.4 `vesper` Toolchain CLI Surface
 <ch-10-4>
 
