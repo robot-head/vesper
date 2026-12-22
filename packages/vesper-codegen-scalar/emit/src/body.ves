@@ -9,6 +9,7 @@ use @vesper/codegen-control-emit::{
 };
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
+use @vesper/codegen-numeric::shapes::elem_bits;
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
@@ -633,6 +634,14 @@ const SEQ_SUM_BE16: u64 = 71;
 const SEQ_FILL_RANGE: u64 = 72;
 // `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
 const SEQ_VECTOR: u64 = 76;
+// The masked word of `SEQ_VECTOR` (codegen-scalar `vectors.ves`): an
+// unmasked access checked here, a masked one, and an unmasked one whose
+// range a `bounds_hoist` guard already checked.
+const VECTOR_CHECKED: u64 = 0;
+const VECTOR_MASKED: u64 = 1;
+const VECTOR_GUARDED: u64 = 2;
+// The element stride of a byte sequence.
+const VECTOR_BYTE_STRIDE: u64 = 1;
 const VECTOR_PAYLOAD: u64 = 3;
 const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
@@ -862,6 +871,19 @@ const INST_FREE_BOX_VALUE: u64 = 151;
 const INST_ARM_BOX_LOCAL: u64 = 152;
 const INST_ARM_BOX_VALUE: u64 = 153;
 const INST_DISARM_BOXES: u64 = 154;
+// `codegen_scalar::box_drops::INST_DROP_BOXED` and its operands: the value's
+// source (`box_drops::Source`), then the field offset, then the drop tree.
+const INST_DROP_BOXED: u64 = 157;
+const DROP_BOXED_SOURCE: u64 = 0;
+const DROP_BOXED_OFFSET: u64 = 1;
+const DROP_BOXED_TREE: u64 = 2;
+const DROP_SOURCE_PLACE: u64 = 1;
+const DROP_NO_OFFSET: u64 = 18446744073709551615;
+const INST_ARM_TEMP: u64 = 161;
+const INST_DISARM_TEMPS: u64 = 162;
+// The words of one armed temporary: its value id, then where its drop tree
+// starts in `abort_trees` and how long it is.
+const ABORT_TEMP_WORDS: u64 = 3;
 const INST_EXIT_JOIN: u64 = 155;
 const INST_SESSION_PARK: u64 = 156;
 
@@ -1083,6 +1105,9 @@ const PNODE_NICHE: u64 = 10;
 // A scalar name of a `match inout` arm (§4.3): its local and lane; the local
 // names the scrutinee's own field (@vesper/codegen-scalar `PNODE_PLACE`).
 const PNODE_PLACE: u64 = 11;
+// The payload variant of a packed sentinel enum (@vesper/codegen-scalar
+// `PNODE_PAYLOAD`).
+const PNODE_PAYLOAD: u64 = 12;
 // Set in a field's or a box's lane word when its binding is a place: the
 // pattern hands over the address rather than the loaded value.
 const LANE_PLACE: u64 = 256;
@@ -2371,6 +2396,9 @@ pub struct Body {
     // Live whole boxes at the enclosing instructions, from outermost
     // graph to innermost. Each failure edge emits its own cleanup.
     abort_boxes: ChunkSeq[u32],
+    // The owned temporaries a failure frees, and their drop trees.
+    abort_temps: ChunkSeq[u64],
+    abort_trees: ChunkSeq[u64],
     abort_failed: bool,
     // The result pointer (invalid when the result is a scalar), the values
     // built in it, and the words returned from it when it is a register
@@ -2503,7 +2531,8 @@ pub struct Body {
     // name, entry block, handler depth and number of values it takes.
     cont_name: ChunkSeq[u64],
     cont_entry: ChunkSeq[u32],
-    cont_depth: ChunkSeq[u64],
+    cont_sel: ChunkSeq[u32],
+    cont_id: ChunkSeq[u64],
     cont_params: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
@@ -3194,16 +3223,29 @@ impl Body {
             let lit = w.next();
             return ins_icmp_imm(inout b, cc_eq(), v, wrapping_i64(lit));
         }
-        if node == PNODE_TAG || node == PNODE_NICHE {
+        if node == PNODE_TAG || node == PNODE_NICHE || node == PNODE_PAYLOAD {
             // An enum constructor: its tag word compared, then (with
             // fields) `pattern_open`'s diamond around the fields'
             // conjunction, closed by `pattern_close`. A niche enum has no
             // tag word: its one word is nonzero exactly when it holds the
-            // payload.
+            // payload. A packed sentinel enum's payload variant is every
+            // word but its sentinels, which `tag` counts.
             let tag = w.next();
-            let n = w.next();
             let actual = ins_load(inout b, ty_i64(), PLAIN, v, 0);
-            let matches_tag = if node == PNODE_NICHE {
+            let differs = if node == PNODE_PAYLOAD {
+                let mut all = ins_iconst(inout b, ty_i8(), 1);
+                for i in 0..tag {
+                    let other = ins_icmp_imm(inout b, cc_ne(), actual, wrapping_i64(w.next()));
+                    all = ins_band(inout b, all, other);
+                }
+                all
+            } else {
+                Value { id: invalid() }
+            };
+            let n = w.next();
+            let matches_tag = if node == PNODE_PAYLOAD {
+                differs
+            } else if node == PNODE_NICHE {
                 let cc = if tag == 0 { cc_eq() } else { cc_ne() };
                 ins_icmp_imm(inout b, cc, actual, 0)
             } else {
@@ -5132,6 +5174,28 @@ impl Body {
     // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
     // reads, dropped through its vtable and freed (`emit_drop_boxed`).
     fn abort_drops(inout self, inout b: Builder, inout m: Module) {
+        for k in 0..self.abort_temps.len() / ABORT_TEMP_WORDS {
+            let at = k *% ABORT_TEMP_WORDS;
+            let value = Value { id: wrapping_u32(at64(in self.abort_temps.as_slice(), at)) };
+            let start = at64(in self.abort_temps.as_slice(), at +% 1);
+            let len = at64(in self.abort_temps.as_slice(), at +% 2);
+            // A value the plan keeps nowhere is left to leak.
+            if is_invalid(value) {
+                continue;
+            }
+            self.ensure_runtime(inout m);
+            if len == 0 {
+                seq_free(inout self.call_args, inout b, inout m, value);
+            } else {
+                let mut tree = checkout(inout self.free_words);
+                for j in 0..len {
+                    tree.push(at64(in self.abort_trees.as_slice(), start +% j));
+                }
+                let mut pos: u64 = 0;
+                emit_drop_tree_words(in tree.as_slice(), inout pos, inout b, inout m, value);
+                recycle(inout self.free_words, sink tree);
+            }
+        }
         for k in 0..self.abort_boxes.len() {
             let ptr = Value { id: at32(in self.abort_boxes.as_slice(), k) };
             if !self.box_free(inout b, inout m, ptr) {
@@ -6045,7 +6109,8 @@ impl Body {
             let elem = wrapping_u32(w.next());
             let lanes = wrapping_u32(w.next());
             let store = w.next() != 0;
-            let masked = w.next() != 0;
+            let check = w.next();
+            let masked = check == VECTOR_MASKED;
             let stride = w.next();
             let (handle, start, len) = if chunk {
                 self.chunk_view(inout b, x)
@@ -6054,14 +6119,17 @@ impl Body {
             };
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let base = self.seq_elem_addr(inout b, handle, start, zero, stride);
-            let (available, full) = vector_slice_full(
-                inout self.vector_batch,
-                inout b,
-                y,
-                len,
-                lanes,
-            );
-            if !masked {
+            // Lanes wider than a byte, from a byte sequence: the offset
+            // counts bytes and the lanes are packed.
+            let width = elem_bits(elem) >> 3;
+            let from_bytes = stride == VECTOR_BYTE_STRIDE && width != 1;
+            let (available, full) = if check == VECTOR_GUARDED {
+                (Value { id: invalid() }, Value { id: invalid() })
+            } else {
+                let needed = if from_bytes { lanes *% width } else { lanes };
+                vector_slice_full(inout self.vector_batch, inout b, y, len, needed)
+            };
+            if check == VECTOR_CHECKED {
                 let index = w.next();
                 let size = w.next();
                 let tag = w.next();
@@ -6079,6 +6147,11 @@ impl Body {
                 self.value(at64(in ops.as_slice(), VECTOR_PAYLOAD))
             } else {
                 z
+            };
+            let (base, y, stride) = if from_bytes {
+                (ins_iadd(inout b, base, y), zero, widen_u64(width))
+            } else {
+                (base, y, stride)
             };
             return vector_slice_io(
                 inout self.vector_batch,
@@ -7859,6 +7932,25 @@ impl Body {
             }
             return true;
         }
+        if kind == INST_ARM_TEMP {
+            self.abort_temps.push(widen_u64(self.value(dest).id));
+            self.abort_temps.push(self.abort_trees.len());
+            self.abort_temps.push(ops.len());
+            self.abort_trees.extend(in ops.as_slice());
+            return true;
+        }
+        if kind == INST_DISARM_TEMPS {
+            if dest == 0 || dest *% ABORT_TEMP_WORDS > self.abort_temps.len() {
+                return false;
+            }
+            for _ in 0..dest {
+                let _ = self.abort_temps.pop();
+                let start = self.abort_temps.pop();
+                let _ = self.abort_temps.pop();
+                self.abort_trees.truncate(start.unwrap_or(0));
+            }
+            return true;
+        }
         let arm = kind == INST_ARM_BOX_LOCAL || kind == INST_ARM_BOX_VALUE;
         if arm || kind == INST_FREE_BOX_LOCAL || kind == INST_FREE_BOX_VALUE {
             let ptr = if kind == INST_FREE_BOX_LOCAL || kind == INST_ARM_BOX_LOCAL {
@@ -7875,6 +7967,28 @@ impl Body {
                 return true;
             }
             return self.box_free(inout b, inout m, ptr);
+        }
+        if kind == INST_DROP_BOXED {
+            let held = if at64(in ops.as_slice(), DROP_BOXED_SOURCE) == DROP_SOURCE_PLACE {
+                self.use_local(inout b, dest)
+            } else {
+                self.read(inout b, dest);
+                self.value(dest)
+            };
+            if is_invalid(held) {
+                return false;
+            }
+            let offset = at64(in ops.as_slice(), DROP_BOXED_OFFSET);
+            let handle = if offset == DROP_NO_OFFSET {
+                held
+            } else {
+                let field = ins_iadd_imm(inout b, held, wrapping_i64(offset));
+                ins_load(inout b, ty_i64(), PLAIN, field, 0)
+            };
+            self.ensure_runtime(inout m);
+            let mut pos: u64 = DROP_BOXED_TREE;
+            emit_drop_tree_words(in ops.as_slice(), inout pos, inout b, inout m, handle);
+            return true;
         }
         // `drop_temporaries`: the temporary as the walk holds it, no read.
         if kind == INST_DROP_TEMP {
@@ -10399,13 +10513,17 @@ impl Body {
             }
             let ic = w.next();
             let abort_depth = self.abort_boxes.len();
+            let temp_depth = self.abort_temps.len();
             for j in 0..ic {
                 if !self.inst(inout b, inout m, inout w) {
                     return false;
                 }
                 self.abort_drop = Value { id: invalid() };
             }
-            if self.abort_failed || self.abort_boxes.len() != abort_depth {
+            if self.abort_failed
+                || self.abort_boxes.len() != abort_depth
+                || self.abort_temps.len() != temp_depth
+            {
                 return false;
             }
             if !self.preheader_views(inout b, bi) {
@@ -11706,18 +11824,26 @@ impl Body {
             self.bind_name(inout b, cont_name, tag);
             self.cont_name.push(cont_name);
             self.cont_entry.push(entry.id);
-            self.cont_depth.push(depth);
+            // The handler's selector and id, for a resumption emitted while
+            // the handler is set aside.
+            self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
+            self.cont_id.push(at64(in self.hid.as_slice(), depth));
             self.cont_params.push(if stateful { 2 } else { 1 });
             bound = true;
         }
         let back = w.at;
         w.at = clause;
+        // The clause was planned with the handlers outside this one in scope:
+        // a handler it holds stands on those, whatever this perform is under.
+        let aside = self.set_aside_handlers(depth);
         let r#out = self.nested(inout b, inout m, inout w);
+        self.restore_handlers(in aside);
         w.at = back;
         if bound {
             let _ = self.cont_name.pop();
             let _ = self.cont_entry.pop();
-            let _ = self.cont_depth.pop();
+            let _ = self.cont_sel.pop();
+            let _ = self.cont_id.pop();
             let _ = self.cont_params.pop();
         }
         swap(inout names, inout self.snames);
@@ -11755,14 +11881,13 @@ impl Body {
     fn resume(
         inout self.{
             call_args,
-            cont_depth,
             cont_entry,
+            cont_id,
             cont_name,
             cont_params,
-            hid,
+            cont_sel,
             hret_block,
             hret_owner,
-            hsel,
             values
         },
         inout b.{raw}: Builder,
@@ -11778,7 +11903,6 @@ impl Body {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
-        let depth = at64(in self.cont_depth.as_slice(), at);
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);
@@ -11789,13 +11913,13 @@ impl Body {
             switch_to_block(inout b, unreachable);
             param
         } else {
-            let selector = Var { id: at32(in self.hsel.as_slice(), depth) };
+            let selector = Var { id: at32(in self.cont_sel.as_slice(), at) };
             let current = use_var(inout b, selector);
             let saved = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
             ins_stack_store(inout b, current, saved, 0);
             let returned = create_block(inout b);
             let param = append_block_param(inout b, returned, lane_type(lane));
-            let id = at64(in self.hid.as_slice(), depth);
+            let id = at64(in self.cont_id.as_slice(), at);
             let mut index: u64 = 0;
             for j in 0..self.hret_owner.len() {
                 if at64(in self.hret_owner.as_slice(), j) == id {
@@ -12487,6 +12611,8 @@ pub fn emit_session_body_words_why(
         fail_lane,
         abort_drop: Value { id: invalid() },
         abort_boxes: ChunkSeq::new[u32](),
+        abort_temps: ChunkSeq::new[u64](),
+        abort_trees: ChunkSeq::new[u64](),
         abort_failed: false,
         sret,
         homes,
@@ -12552,7 +12678,8 @@ pub fn emit_session_body_words_why(
         handler_ids: 0,
         cont_name: ChunkSeq::new[u64](),
         cont_entry: ChunkSeq::new[u32](),
-        cont_depth: ChunkSeq::new[u64](),
+        cont_sel: ChunkSeq::new[u32](),
+        cont_id: ChunkSeq::new[u64](),
         cont_params: ChunkSeq::new[u64](),
         discard: invalid(),
         session,

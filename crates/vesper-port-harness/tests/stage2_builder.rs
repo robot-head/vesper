@@ -68,7 +68,7 @@ use vesper_port_harness::stage2;
 use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT_ENV, Coverage};
 
 /// Libraries whose interface and binding must be written.
-const MIN_EXPORTS: usize = 25;
+const MIN_EXPORTS: usize = 24;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
 /// An alias of [`ONLY_ENV`].
@@ -135,7 +135,7 @@ const FIRST_BUILD: &str = "first";
 const SECOND_BUILD: &str = "second";
 /// The small listed library [`precompiled_builder_builds_a_listed_port`]
 /// builds.
-const PRECOMPILED_PROBE: &str = "semver";
+const PRECOMPILED_PROBE: &str = "pilot";
 
 fn repo() -> PathBuf {
     // Cargo runs tests in the crate directory; Bazel in the package's
@@ -397,7 +397,7 @@ fn stage2_port_builder_is_reproducible() {
             "Bazel must pass {PRECOMPILED_BUILDER_ENV}"
         );
     }
-    let wasmtime = stage2::builder_host().unwrap();
+    let wasmtime = stage2::wasmtime();
     let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
     let repo = repo();
     let scratch =
@@ -728,7 +728,7 @@ fn precompiled_builder_builds_a_listed_port() {
         .find(|p| p.1 == PRECOMPILED_PROBE)
         .unwrap_or_else(|| panic!("no port links {PRECOMPILED_PROBE}"));
     let (_, library, _, _, _) = *port;
-    let wasmtime = stage2::builder_host().unwrap();
+    let wasmtime = stage2::wasmtime();
     let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
     let dir =
         std::env::temp_dir().join(format!("vesper-stage2-precompiled-{}", std::process::id()));

@@ -1,8 +1,7 @@
 // @vesper/cli: the `vesper` command line. Stage 2 builds this package
-// into a native executable through @vesper/exe-builder, and the host
-// links it against the C library (`cc <object> -o vesper -lm`) and the
-// Cranelift shim (vesper-cranelift-sys). For wasm32-wasip2 it is
-// composed with the Cranelift component (`//:vesper-cli.wasm`).
+// into a native executable through @vesper/exe-builder (@vesper/cranelift-native
+// and @vesper/native-backend), and the host links the emitted object and its
+// `.vsys` link plan directly without a Cranelift C-ABI shim.
 //
 // No arguments and `--help` print the help, and `--version` the banner
 // (@vesper/driver::cli). `build` makes a package's native executable
@@ -16,7 +15,9 @@
 // options in @vesper/cli-engine-commands and run their engines through
 // this package's @vesper/driver-engines override. `lsp` serves the
 // Vesper session of @vesper/lsp-server, `sim-host` serves its JSON line
-// protocol over standard input and output (sim_host.ves), and a script
+// protocol over standard input and output (sim_host.ves), `vsys
+// verify-headers` checks `sys module` files against C headers (vsys.ves), and
+// a script
 // runs through the launcher (script.ves). A command that is not the
 // compiler's runs its `vesper-<tool>`.
 use @vesper/driver::{Args, args_new, args_push, eq};
@@ -53,6 +54,7 @@ use self::script::{Launched, launch};
 use self::sim_host::{SimRun, run_sim_host};
 use self::tool_facts::run_tool_facts;
 use self::verify_extract::run_extract;
+use self::vsys::run_vsys;
 
 native_effect NativeTerminal {
     Ffi[StdTerminal]
@@ -105,6 +107,8 @@ const LENS_BACKGROUND_ENV: Str = "VESPER_LENS_BACKGROUND_MS";
 const SIM_HOST: Str = "sim-host";
 // `vesper sim record|replay`: the SimPulse session driver (@vesper/sim-driver).
 const SIM: Str = "sim";
+// `vesper vsys verify-headers` (vsys.ves).
+const VSYS: Str = "vsys";
 const MIGRATE: Str = "migrate";
 const CALL_MODES: Str = "--call-modes";
 const USAGE_MODES: Str = "--usage-modes";
@@ -134,10 +138,8 @@ fn migration_error(in message: Slice[u8]) -> Option[u64] eff [Ffi[StdFs], Fail[I
     Option::Some(EXIT_FAILED)
 }
 
-fn run_usage_migration(
-    in path: Slice[u8],
-    write: bool
-) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+fn run_usage_migration(in path: Slice[u8], write: bool) -> Option[u64]
+    eff [Ffi[StdFs], Fail[IoError]] {
     match migrate_usage_file(in path, write) {
         Result::Ok(output) => {
             if !write {
@@ -149,10 +151,8 @@ fn run_usage_migration(
     }
 }
 
-fn run_call_migration(
-    in path: Slice[u8],
-    write: bool
-) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+fn run_call_migration(in path: Slice[u8], write: bool) -> Option[u64]
+    eff [Ffi[StdFs], Fail[IoError]] {
     match migrate_call_file(in path, write) {
         CallFile::CallMigrated(output) => {
             if !write {
@@ -214,8 +214,8 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // `vesper lsp`: serve the client on stdin and stdout. A session the Vesper
 // session cannot answer ends with its decline, and a failure prints as
 // `vesper` prints it.
-fn lsp_command()
-    -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
+fn lsp_command() -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match var_bytes(in LENS_BACKGROUND_ENV) {
         Option::Some(_) => err.extend(in lsp_declined().as_bytes()),
@@ -243,8 +243,8 @@ fn command_args() -> Args eff [Ffi[StdEnv]] {
     args
 }
 
-// The arguments after the command `sim`.
-fn sim_arguments() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+// The arguments after the command's name.
+fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     let mut args: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     for i in (ARG_COMMAND +% 1)..arg_count() {
         let a = arg(i);
@@ -255,17 +255,15 @@ fn sim_arguments() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
 
 // The engine command `name` (`DOC`, `FORGE`, `LINT` or `TEST`) over the
 // command's arguments `args`.
-fn run_engine(
-    in name: Slice[u8],
-    in args: Args
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[HybridCommands],
-    Ffi[CodegenProgress],
-    Fail[PrintFailed]
-] {
+fn run_engine(in name: Slice[u8], in args: Args) -> i64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[HybridCommands],
+        Ffi[CodegenProgress],
+        Fail[PrintFailed]
+    ] {
     if eq(in name, in DOC) {
         return run_doc(in args);
     }
@@ -280,9 +278,8 @@ fn run_engine(
 
 // The exit status of the engine command `name`: a failed print panics
 // (@vesper/cli-commands::print_panic).
-fn engine_command(
-    in name: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Ffi[CodegenProgress]] {
+fn engine_command(in name: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Ffi[CodegenProgress]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
@@ -297,9 +294,8 @@ fn engine_command(
 // `PROOF_AUDIT` or `EBPF`): a
 // failed print panics, and a command handed back (`delegate`, as for an
 // argument that is not UTF-8) is not here yet.
-fn shared_command(
-    in name: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], NativeEbpfSys, Fail[IoError]] {
+fn shared_command(in name: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], NativeEbpfSys, Fail[IoError]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         if eq(in name, in FMT) {
@@ -368,8 +364,8 @@ fn tool_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Std
     wrapping_u64(code)
 }
 
-fn route()
-    -> u64 eff [
+fn route() -> u64
+    eff [
         Ffi[StdFs],
         Ffi[StdEnv],
         Ffi[StdProcess],
@@ -428,7 +424,10 @@ fn route()
         return lsp_command();
     }
     if eq(in name, in SIM) {
-        return sim_command(in sim_arguments());
+        return sim_command(in arguments_after_command());
+    }
+    if eq(in name, in VSYS) {
+        return run_vsys(in arguments_after_command().as_slice());
     }
     if eq(in name, in SIM_HOST) {
         return match run_sim_host() {
@@ -443,7 +442,7 @@ fn route()
     if eq(in name, in TEST) {
         let args = command_args();
         if sim_requested(in args) {
-            return sim_command(in sim_arguments());
+            return sim_command(in arguments_after_command());
         }
     }
     if eq(in name, in TEST) {
@@ -471,8 +470,8 @@ fn route()
     not_yet(in name)
 }
 
-pub fn main()
-    -> u64 eff [
+pub fn main() -> u64
+    eff [
         Ffi[StdFs],
         Ffi[StdEnv],
         Ffi[StdProcess],
