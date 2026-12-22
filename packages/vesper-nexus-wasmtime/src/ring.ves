@@ -134,8 +134,10 @@ fn position(in filters: Slice[RingFilter], tenant: u64) -> u64 {
 }
 
 // A store with the ring memory of `book`, which it takes.
-fn open_image(engine: u64, sink book: FilterRing) -> Image
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn open_image(
+    engine: u64,
+    sink book: FilterRing
+) -> Image eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let store = new_store(
         engine,
         in StoreLimits {
@@ -174,7 +176,9 @@ fn open_image(engine: u64, sink book: FilterRing) -> Image
     Image { store, context, linker, memory, book, filters: ChunkSeq::new[RingFilter]() }
 }
 
-fn close_image(inout image: Image) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn close_image(
+    inout image.{filters, linker, memory, store}: Image
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     while let Option::Some(filter) = image.filters.pop() {
         release(filter.export);
         release(filter.instance);
@@ -196,8 +200,12 @@ fn no_metrics() -> FilterMetrics {
 
 // Links `module` against the ring under `budget`, which a start function
 // spends, and answers its filter.
-fn link_filter(inout image: Image, module: u64, tenant: u64, budget: u64)
-    -> Result[RingFilter, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn link_filter(
+    in image: Image,
+    module: u64,
+    tenant: u64,
+    budget: u64
+) -> Result[RingFilter, u64] eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let _ = set_fuel(image.context, budget);
     let instance = match instantiate_module(image.linker, image.context, module) {
         Result::Ok(found) => found,
@@ -241,7 +249,7 @@ fn add_filter(
         Result::Ok(found) => found,
         Result::Err(_) => return INVALID,
     };
-    let linked = link_filter(inout image, module, tenant, budget);
+    let linked = link_filter(in image, module, tenant, budget);
     Wasmtime::wasmtime_module_delete(module);
     match linked {
         Result::Ok(filter) => {
@@ -254,8 +262,13 @@ fn add_filter(
 
 // The offset of `length` bytes of the leased slot: its grant, which is read
 // whole, or its payload.
-fn slot_offset(in image: Image, tenant: u64, lease: RingLease, grant: bool, length: u64) -> u64
-    eff [Fail[u64]] {
+fn slot_offset(
+    in image: Image,
+    tenant: u64,
+    lease: RingLease,
+    grant: bool,
+    length: u64
+) -> u64 eff [Fail[u64]] {
     wasm_ring_verify(in image.book, tenant, lease);
     if grant {
         if length != GRANT_BYTES {
@@ -269,8 +282,12 @@ fn slot_offset(in image: Image, tenant: u64, lease: RingLease, grant: bool, leng
     lease.payload
 }
 
-fn write_slot(inout image: Image, tenant: u64, lease: RingLease, in bytes: Slice[u8])
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn write_slot(
+    in image: Image,
+    tenant: u64,
+    lease: RingLease,
+    in bytes: Slice[u8]
+) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let at = slot_offset(in image, tenant, lease, false, bytes.len());
     if !write_memory(image.context, image.memory, at, in bytes) {
         Fail::raise(BOUNDS);
@@ -303,7 +320,7 @@ fn zeros(count: u64) -> ChunkSeq[u8] {
 }
 
 fn publish_slot(
-    inout image: Image,
+    in image: Image,
     tenant: u64,
     lease: RingLease,
     length: u64,
@@ -322,7 +339,12 @@ fn publish_slot(
         timestamp,
         inout bytes.as_slice_mut(),
     );
-    if !write_memory(image.context, image.memory, lease.payload -% GRANT_BYTES, in bytes.as_slice()) {
+    if !write_memory(
+        image.context,
+        image.memory,
+        lease.payload -% GRANT_BYTES,
+        in bytes.as_slice()
+    ) {
         return Fail::raise(BOUNDS);
     }
     grant
@@ -330,8 +352,11 @@ fn publish_slot(
 
 // Only the lease locates the grant. A filter may have overwritten any field
 // of it, its offset and length included, since publication.
-fn grant_of(in image: Image, tenant: u64, lease: RingLease) -> PluginGrant
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn grant_of(
+    in image: Image,
+    tenant: u64,
+    lease: RingLease
+) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     wasm_ring_verify(in image.book, tenant, lease);
     match read_memory(image.context, image.memory, lease.payload -% GRANT_BYTES, GRANT_BYTES) {
         Option::Some(bytes) => wasm_ring_decode_grant(in bytes.as_slice()),
@@ -407,7 +432,7 @@ fn apply_slot(
     }
     wasm_ring_check_input(lease, length);
     let _ = publish_slot(
-        inout image,
+        in image,
         tenant,
         lease,
         length,
@@ -433,16 +458,23 @@ fn metrics_of(in image: Image, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
 }
 
 // One ring of `slots` slots of `slot_bytes` that all its tenants share.
-pub fn nexus_ring(issuer: u64, slots: u64, slot_bytes: u64) -> NexusRing
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_ring(
+    issuer: u64,
+    slots: u64,
+    slot_bytes: u64
+) -> NexusRing eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let book = wasm_filter_ring(issuer, slots, slot_bytes, true);
     let engine = filter_engine();
     let image = open_image(engine, sink book);
     NexusRing { engine, image, args: new_values(1), results: new_values(1) }
 }
 
-pub fn nexus_ring_add(inout h.{engine, image}: NexusRing, tenant: u64, in bytes: Slice[u8], budget: u64)
-    -> u64 eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_ring_add(
+    inout h.{engine, image}: NexusRing,
+    tenant: u64,
+    in bytes: Slice[u8],
+    budget: u64
+) -> u64 eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if position(in h.image.filters.as_slice(), tenant) < h.image.filters.len() {
         return Fail::raise(TENANT_BUSY);
     }
@@ -456,12 +488,15 @@ pub fn nexus_ring_add(inout h.{engine, image}: NexusRing, tenant: u64, in bytes:
     h.image.filters.len()
 }
 
-pub fn nexus_ring_lease(inout h.{image}: NexusRing, tenant: u64) -> RingLease eff [Fail[u64]] {
+pub fn nexus_ring_lease(inout h.{image.book}: NexusRing, tenant: u64) -> RingLease eff [Fail[u64]] {
     wasm_lease_slot(inout h.image.book, tenant)
 }
 
-pub fn nexus_ring_release(inout h.{image}: NexusRing, tenant: u64, lease: RingLease) -> u64
-    eff [Fail[u64]] {
+pub fn nexus_ring_release(
+    inout h.{image.book}: NexusRing,
+    tenant: u64,
+    lease: RingLease
+) -> u64 eff [Fail[u64]] {
     wasm_release_slot(inout h.image.book, tenant, lease)
 }
 
@@ -469,9 +504,13 @@ pub fn nexus_ring_free(in h: NexusRing) -> u64 {
     wasm_ring_free(in h.image.book)
 }
 
-pub fn nexus_ring_write(inout h.{image}: NexusRing, tenant: u64, lease: RingLease, in bytes: Slice[u8])
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    write_slot(inout h.image, tenant, lease, in bytes);
+pub fn nexus_ring_write(
+    in h: NexusRing,
+    tenant: u64,
+    lease: RingLease,
+    in bytes: Slice[u8]
+) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    write_slot(in h.image, tenant, lease, in bytes);
 }
 
 pub fn nexus_ring_read(
@@ -485,7 +524,7 @@ pub fn nexus_ring_read(
 }
 
 pub fn nexus_ring_publish(
-    inout h.{image}: NexusRing,
+    in h: NexusRing,
     tenant: u64,
     lease: RingLease,
     length: u32,
@@ -493,11 +532,14 @@ pub fn nexus_ring_publish(
     flags: u32,
     timestamp: u64,
 ) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    publish_slot(inout h.image, tenant, lease, widen_u64(length), schema, flags, timestamp)
+    publish_slot(in h.image, tenant, lease, widen_u64(length), schema, flags, timestamp)
 }
 
-pub fn nexus_ring_grant(in h: NexusRing, tenant: u64, lease: RingLease) -> PluginGrant
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_ring_grant(
+    in h: NexusRing,
+    tenant: u64,
+    lease: RingLease
+) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     grant_of(in h.image, tenant, lease)
 }
 
@@ -516,15 +558,26 @@ pub fn nexus_ring_metrics(in h: NexusRing, tenant: u64) -> FilterMetrics eff [Fa
     metrics_of(in h.image, tenant)
 }
 
-pub fn close_nexus_ring(inout h: NexusRing) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn close_nexus_ring(
+    inout h.{
+        image.filters,
+        image.linker,
+        image.memory,
+        image.store,
+        args,
+        engine,
+        results
+    }: NexusRing
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     close_image(inout h.image);
     release(h.args);
     release(h.results);
     Wasmtime::wasm_engine_delete(h.engine);
 }
 
-pub fn nexus_tenant_rings(issuer: u64) -> NexusTenantRings
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_tenant_rings(
+    issuer: u64
+) -> NexusTenantRings eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     NexusTenantRings {
         engine: filter_engine(),
         issuer,
@@ -583,8 +636,10 @@ pub fn nexus_tenant_add(
     h.images.len()
 }
 
-pub fn nexus_tenant_lease(inout h.{images, serial}: NexusTenantRings, tenant: u64) -> RingLease
-    eff [Fail[u64]] {
+pub fn nexus_tenant_lease(
+    inout h.{images, serial}: NexusTenantRings,
+    tenant: u64
+) -> RingLease eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(entry) = h.images.try_get_mut(i) {
         let lease = wasm_ring_lease(inout entry.image.book, tenant, h.serial);
@@ -594,8 +649,11 @@ pub fn nexus_tenant_lease(inout h.{images, serial}: NexusTenantRings, tenant: u6
     Fail::raise(UNKNOWN_TENANT)
 }
 
-pub fn nexus_tenant_release(inout h.{images}: NexusTenantRings, tenant: u64, lease: RingLease) -> u64
-    eff [Fail[u64]] {
+pub fn nexus_tenant_release(
+    inout h.{images}: NexusTenantRings,
+    tenant: u64,
+    lease: RingLease
+) -> u64 eff [Fail[u64]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(entry) = h.images.try_get_mut(i) {
         return wasm_release_slot(inout entry.image.book, tenant, lease);
@@ -618,7 +676,7 @@ pub fn nexus_tenant_write(
 ) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if let Option::Some(entry) = h.images.try_get_mut(i) {
-        write_slot(inout entry.image, tenant, lease, in bytes);
+        write_slot(in entry.image, tenant, lease, in bytes);
         return;
     }
     Fail::raise(UNKNOWN_TENANT)
@@ -637,8 +695,11 @@ pub fn nexus_tenant_read(
     }
 }
 
-pub fn nexus_tenant_grant(in h: NexusTenantRings, tenant: u64, lease: RingLease) -> PluginGrant
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_tenant_grant(
+    in h: NexusTenantRings,
+    tenant: u64,
+    lease: RingLease
+) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
         Option::Some(entry) => grant_of(in entry.image, tenant, lease),
         Option::None => Fail::raise(UNKNOWN_TENANT),
@@ -669,8 +730,7 @@ pub fn nexus_tenant_apply(
     Fail::raise(UNKNOWN_TENANT)
 }
 
-pub fn nexus_tenant_metrics(in h: NexusTenantRings, tenant: u64) -> FilterMetrics
-    eff [Fail[u64]] {
+pub fn nexus_tenant_metrics(in h: NexusTenantRings, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
     match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
         Option::Some(entry) => metrics_of(in entry.image, tenant),
         Option::None => Fail::raise(UNKNOWN_TENANT),
@@ -679,8 +739,10 @@ pub fn nexus_tenant_metrics(in h: NexusTenantRings, tenant: u64) -> FilterMetric
 
 // Revokes the tenant's leases, answering how many were held, and frees its
 // ring. The other tenants keep their order.
-pub fn nexus_tenant_remove(inout h.{images}: NexusTenantRings, tenant: u64) -> u64
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_tenant_remove(
+    inout h.{images}: NexusTenantRings,
+    tenant: u64
+) -> u64 eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let i = tenant_index(in h.images.as_slice(), tenant);
     if i == h.images.len() {
         return Fail::raise(UNKNOWN_TENANT);
@@ -700,8 +762,9 @@ pub fn nexus_tenant_remove(inout h.{images}: NexusTenantRings, tenant: u64) -> u
     Fail::raise(UNKNOWN_TENANT)
 }
 
-pub fn close_nexus_tenant_rings(inout h: NexusTenantRings)
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn close_nexus_tenant_rings(
+    inout h.{images, args, engine, results}: NexusTenantRings
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     while let Option::Some(mut entry) = h.images.pop() {
         close_image(inout entry.image);
     }

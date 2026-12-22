@@ -159,20 +159,23 @@ fn binary(in bytes: Slice[u8]) -> bool {
 
 // A host with room for `capacity` resources and as many lends, shared by every
 // guest.
-pub fn nexus_host(capacity: u64) -> NexusHost
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_host(capacity: u64) -> NexusHost eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     open_host(capacity, Option::None)
 }
 
 // `nexus_host` where a guest traps once `deadline_slices` slices have been
 // dispatched since it was instantiated.
-pub fn nexus_epoch_host(capacity: u64, deadline_slices: u64) -> NexusHost
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_epoch_host(
+    capacity: u64,
+    deadline_slices: u64
+) -> NexusHost eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     open_host(capacity, Option::Some(deadline_slices))
 }
 
-fn open_host(capacity: u64, epoch_limit: Option[u64]) -> NexusHost
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn open_host(
+    capacity: u64,
+    epoch_limit: Option[u64]
+) -> NexusHost eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if capacity > MAX_SLOTS {
         return Fail::raise(CONFIG);
     }
@@ -235,8 +238,7 @@ pub fn nexus_register(
 
 // The status of a failed call or instantiation: the one a host function set,
 // or else the trap the message names, or else `otherwise`.
-fn status_of(state: u64, in message: Slice[u8], otherwise: u64) -> u64
-    eff [Ffi[WasmtimeMemory]] {
+fn status_of(state: u64, in message: Slice[u8], otherwise: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
     let raised = trapped(state);
     if raised != 0 {
         return raised;
@@ -276,8 +278,21 @@ fn abandon(state: u64, store: u64, tenant: u64) eff [Ffi[Wasmtime], Ffi[Wasmtime
 
 // Instantiates component number `component` for `tenant` with `budget` fuel,
 // and answers the instance's id. A tenant has one instance at a time.
-pub fn nexus_instantiate(inout h: NexusHost, component: u64, tenant: u64, budget: u64) -> u64
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_instantiate(
+    inout h.{
+        live,
+        next,
+        components,
+        engine,
+        epoch_limit,
+        linker,
+        progress.remaining,
+        state
+    }: NexusHost,
+    component: u64,
+    tenant: u64,
+    budget: u64
+) -> u64 eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if h.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
     }
@@ -356,8 +371,12 @@ fn position(in live: Slice[Guest], id: u64) -> Option[u64] {
 }
 
 // Runs the guest's `run(scenario, arg)`. A trap poisons the instance.
-pub fn nexus_call(inout h: NexusHost, id: u64, scenario: u32, arg: u64) -> WasmRun
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_call(
+    inout h: NexusHost,
+    id: u64,
+    scenario: u32,
+    arg: u64
+) -> WasmRun eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if h.progress.remaining > 0 {
         return WasmRun { status: BATCH_ACTIVE, value: 0, consumed: 0 };
     }
@@ -372,8 +391,12 @@ pub fn nexus_call(inout h: NexusHost, id: u64, scenario: u32, arg: u64) -> WasmR
     }
 }
 
-fn run_guest(state: u64, inout guest: Guest, scenario: u32, arg: u64) -> WasmRun
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn run_guest(
+    state: u64,
+    inout guest.{consumed, poisoned, budget, context, run, tenant, yields}: Guest,
+    scenario: u32,
+    arg: u64
+) -> WasmRun eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if guest.poisoned {
         return WasmRun { status: POISONED, value: 0, consumed: guest.consumed };
     }
@@ -408,16 +431,20 @@ fn run_arguments(scenario: u64, arg: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
 }
 
 // A call on a store that can yield, run without stopping.
-fn run_to_end(context: u64, in function: ComponentFunction, args: u64, results: u64) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn run_to_end(
+    context: u64,
+    in function: ComponentFunction,
+    args: u64,
+    results: u64
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let unset = yield_every(context, NEVER_YIELD);
     if unset != 0 {
         return unset;
     }
     let pending = start_call(context, in function, args, RUN_PARAMS, results, RUN_RESULTS);
-    let mut done = poll(in pending);
-    while !done {
-        done = poll(in pending);
+    let mut ready = false;
+    while ready == false {
+        ready = poll(in pending);
     }
     finish_call(sink pending)
 }
@@ -436,8 +463,7 @@ fn summary(state: u64, in guest: Guest) -> PluginState eff [Ffi[WasmtimeMemory]]
     }
 }
 
-pub fn nexus_state(in h: NexusHost, id: u64) -> PluginState
-    eff [Fail[u64], Ffi[WasmtimeMemory]] {
+pub fn nexus_state(in h: NexusHost, id: u64) -> PluginState eff [Fail[u64], Ffi[WasmtimeMemory]] {
     if let Option::Some(index) = position(in h.live.as_slice(), id) {
         if let Option::Some(guest) = h.live.try_get(index) {
             return summary(h.state, in guest);
@@ -448,8 +474,10 @@ pub fn nexus_state(in h: NexusHost, id: u64) -> PluginState
 
 // Drops the guest and releases every lend and resource its tenant holds. The
 // answer's `resources` and `lends` are what was released.
-pub fn nexus_destroy(inout h: NexusHost, id: u64) -> PluginState
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_destroy(
+    inout h.{live, progress.remaining, state}: NexusHost,
+    id: u64
+) -> PluginState eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if h.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
     }
@@ -496,8 +524,10 @@ fn runnable(in live: Slice[Guest], id: u64) -> u64 eff [Fail[u64]] {
 
 // Admits a batch of calls, each to a different instance, once every request
 // has been checked. Nothing runs until `nexus_dispatch`.
-pub fn nexus_admit(inout h: NexusHost, in requests: Slice[PluginRequest]) -> u64
-    eff [Fail[u64], Ffi[WasmtimeMemory]] {
+pub fn nexus_admit(
+    inout h.{cursor, progress, work, live}: NexusHost,
+    in requests: Slice[PluginRequest]
+) -> u64 eff [Fail[u64]] {
     if h.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
     }
@@ -552,7 +582,10 @@ fn ready(inout h.{work}: NexusHost, job: u64) -> bool {
 
 // A duplicate, missing or stale choice counts once and advances a round-robin
 // cursor of the host's own.
-fn choose(inout h.{work, cursor, progress}: NexusHost, candidate: u64) -> u64 eff [Fail[u64]] {
+fn choose(
+    inout h.{work, cursor, progress.remaining, progress.violations}: NexusHost,
+    candidate: u64
+) -> u64 eff [Fail[u64]] {
     if h.progress.remaining == 0 {
         return Fail::raise(FINISHED);
     }
@@ -574,7 +607,7 @@ fn choose(inout h.{work, cursor, progress}: NexusHost, candidate: u64) -> u64 ef
 }
 
 // Frees what a job keeps between slices.
-fn settle(inout job: Job) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn settle(inout job.{args, pending, results}: Job) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     if let Option::Some(pending) = job.pending.pop() {
         cancel(sink pending);
     }
@@ -587,8 +620,11 @@ fn settle(inout job: Job) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
 }
 
 // Runs `job`'s call to its next yield or its end.
-fn slice_of(state: u64, inout guest: Guest, inout job: Job) -> WasmRun
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn slice_of(
+    state: u64,
+    inout guest.{consumed, poisoned, yields, budget, context, run, tenant}: Guest,
+    inout job.{args, done, pending, results, arg, quantum, scenario}: Job
+) -> WasmRun eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     enter(state, guest.tenant);
     let mut failed: u64 = 0;
     if job.args == 0 {
@@ -636,8 +672,20 @@ fn slice_of(state: u64, inout guest: Guest, inout job: Job) -> WasmRun
 
 // Gives job `job` of the batch one slice, or the next runnable job when that
 // one cannot run. A guest preempts after its quantum of fuel.
-pub fn nexus_dispatch(inout h: NexusHost, job: u64) -> PluginEvent
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_dispatch(
+    inout h.{
+        cursor,
+        live,
+        progress.epoch,
+        progress.remaining,
+        progress.violations,
+        work,
+        engine,
+        epoch_limit,
+        state
+    }: NexusHost,
+    job: u64
+) -> PluginEvent eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let chosen = choose(inout h, job);
     let epoch = h.progress.epoch;
     let state = h.state;
@@ -692,8 +740,9 @@ pub fn nexus_progress(in h: NexusHost) -> BatchState {
 
 // Drops the batch and answers how many calls had not finished. A guest whose
 // call had started is poisoned: its stack may still own guest handles.
-pub fn nexus_cancel(inout h.{work, live, progress.remaining}: NexusHost) -> u64
-    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn nexus_cancel(
+    inout h.{work, live, progress.remaining}: NexusHost
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let unfinished = h.progress.remaining;
     for i in 0..h.work.len() {
         if let Option::Some(job) = h.work.try_get_mut(i) {
@@ -715,13 +764,15 @@ pub fn nexus_cancel(inout h.{work, live, progress.remaining}: NexusHost) -> u64
 // Answers how many rejections the host saw since the last call, and copies the
 // ones it kept into `events`.
 pub fn nexus_take_rejections(
-    inout h.{state}: NexusHost,
+    in h.{state}: NexusHost,
     inout events: Slice[PluginRejection]
 ) -> u64 eff [Ffi[WasmtimeMemory]] {
     drain_rejections(h.state, inout events)
 }
 
-pub fn close_nexus_host(inout h: NexusHost) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn close_nexus_host(
+    inout h.{live, progress.remaining, work, components, engine, linker, state}: NexusHost,
+) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let _ = nexus_cancel(inout h);
     while let Option::Some(guest) = h.live.pop() {
         Wasmtime::wasmtime_store_delete(guest.store);
