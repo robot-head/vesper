@@ -357,11 +357,15 @@ TempTier       ::= 'hot' | 'cold' ;                    (* tiled(N) AoSoA column 
 
 EnumDecl       ::= GhostMod? 'open'? ModeSpec? 'enum' UpperIdent TypeParams?
                    ( '{' VariantList? '}'
+                   | ':' 'repr' PrimType '{' ReprMemberList? '}'  (* closed repr enum *)
                    | ':' (Type | '_') '{' MemberList? '}' ) ;  (* value enum *)
 VariantList    ::= Variant ( ',' Variant )* ','? ;
 Variant        ::= UpperIdent ( '(' TypeList? ')' | '{' FieldDeclList? '}' )? ;
 MemberList     ::= Member ( ',' Member )* ','? ;
 Member         ::= UpperIdent ( '=' Expr )? ;
+ReprMemberList ::= ReprMember ( ',' ReprMember )* ','? ;
+ReprMember     ::= UpperIdent ( '=' Expr | '(' Type ')' )?
+                 | '@' 'sentinel' '(' Expr ')' UpperIdent ;
 
 QuotientDecl   ::= ModeSpec? 'quotient' UpperIdent TypeParams?
                    '=' 'repr' Type 'modulo' Path '{' ( Attr* FnDecl )* '}' ;
@@ -673,7 +677,11 @@ With these rules every slot is chosen from at most two tokens after the head wor
 
 *Fixed-size arrays and module constants.* `[T; N]` is the array of `N` values of type `T`, where `N` is an integer literal or a visible constant whose value folds to a nonnegative integer. Both the length and the number of elements across nested arrays are limited to $2^16$. It is a value type whose mode is the mode of `T` and whose layout is `N` inline elements, exactly the homogeneous tuple `(T, ..., T)`: an array is copied, bound, passed, returned and stored in a struct field or copy struct like that tuple, and two array types are equal when their element types and lengths are. `[a, b, c]` lists the elements and `[x; N]` repeats `x`, which is evaluated once. `a[i]` takes an integer index of any kind and raises `Fail[RuntimeError]` `IndexOutOfBounds` unless the checker proves `0 <= i < N`, from a constant index, from the range facts of the integer-kinds paragraph, from `i + j` or `i - j` of proved bounds, or from an enclosing `for i in lo..hi` whose bounds are constants or `a.len()`; `+`, `-` and `*` with a `for` loop index as an operand cannot overflow when the operands' bounds keep every result in the kind, so `a[i + 1]` and `a[15 - i]` in a loop over a constant range raise nothing. On a mutable place (a `let mut` binding, a parameter or a field path of one), `a[i] = v`, `a[i] op= v` and `a.set(i, v)` write one element in place with the same bounds rule, and need a copy element type (`E0311`) that does not hold a function value (`E1540`); a write to anything that is not such a place is `E0300`. `a.len()` is the constant `N` as `u64`. A constant `const NAME: T = e;` names one value of a scalar, tuple, copy struct or array type; `e` may use literals, constructors, struct and array expressions, operators, `let` blocks and other constants, but no call of a function (`E1541`), and the name may not be the name of a type, effect or constructor (`E1542`). The native and standalone Stage 2 compilers report a cycle in initializer dependencies even when the constants are unused. A use of `NAME` is the value: it is not a place (`E0300`), so `let mut t = TABLE;` copies it before any write. The native and standalone Stage 2 Wasm compilers place encodable constant arrays and structs in read-only data. Before laying out the data, the encoders evaluate lexical `let` bindings, typed scalar literals, named fields and constant array indices in encodable initializers. The native checker caches each encodable aggregate once in a typed table. Its evaluator and native code read copy values from that table without invoking an initializer. Native tables also support encodable copy enum constructors, and fields of type `f32`, `u128` and `i128`. The standalone Stage 2 Wasm backend also stores encodable enum constructors, including `f32`, `u128` and `i128` payloads. Its table encoder folds checked, wrapping and saturating arithmetic on wide integers before emitting both words of a value. The native checker also evaluates checked scalar operations using their declared widths. A floating-point result and a text or byte-string literal can be read directly as a constant. Constant folding preserves the declared IEEE width, infinity and signed zero. Arithmetic that canonicalizes NaNs produces the quiet canonical payload. Stage 2 also folds float arithmetic at the checked width and reads literal text and byte strings directly. Its checked tables also fold supported one-word integer and Boolean operations on lexical bindings before emitting aggregate values. A write to a mutable copy preserves the constant and its other copies. For a fixed array element passed `inout`, the Stage 2 Wasm backend checks the index once and writes back to that element using the evaluated index. Writes already made by the callee are retained if it aborts. Across the native export boundary (`@export(abi 3)`) an array field of a copy struct is its element cells in order, so the struct stays a `#[repr(C)]` mirror; a binding names an array of more than eight elements a Rust array `[T; N]` and a shorter one a Rust tuple, since the interface does not tell the two apart. Fixed-size array slice views (`in a[lo..hi]` and `inout a[..]` as `Slice[T]` arguments), writes to nested elements (`a[i][j] = v` and `a[i].f = v` on mutable places), and constants in a library's native export interface are supported. A constant whose initializer is an integer or `bool` literal, possibly negated, is also a pattern. An initializer can also supply a pattern when it folds from integer literals and visible constants of the same one-word integer kind. Boolean patterns also accept constant expressions formed with `!`, `&&`, `||`, `==` and `!=` on Boolean literals and constants. Folding follows declaration dependencies, including forward references and imported constants. The same fold also accepts blocks of immutable `let` bindings annotated with the constant's kind. A binding is available after its initializer, so an initializer with a shadowing name reads the earlier binding. Integer folding applies the declared kind's overflow and shift rules to the arithmetic and bitwise operators, including `+|`, `-|`, `*|`, `<<%`, `>>%` and `~`. A literal suffix can supply the declared kind explicitly. Signed constants can also use prefix `-`. For example, `const LOW: i8 = -4 - 2;` supplies the pattern `LOW`. When the folded result is nonnegative, the compiler also uses it in symbolic array lengths and in ordinary constant reads. In a `match` arm, `NAME` (and a value enum member `E::M`) matches exactly that literal, so `match op & MASK { ADD => .., SUB => .., _ => .. }` needs no `if` chain. Like any item, a `pub const` can be imported by `use` and named by a qualified path (§11.3).
 
-*Value enums.* `enum Name: T { A = e, B, C = e2, .. }`, where `T` is an integer type (or `bool`, or another scalar a constant may have), groups related constants under one name. Each member `Name::A` is the module constant of type `T` whose value is its initializer; a member without one is the previous member plus one, and the first is `0`. An initializer obeys the rules of constant initializers and may name the enum's earlier members (`All = Name::Read | Name::Write`); one built from integer literals and earlier members by negation and the binary operators `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<` and `>>` is computed by the parser into a literal, so every member written that way is free at run time and is a pattern. A value enum is not a type: `Name::A` has type `T`, so it combines with any `T` in arithmetic, bit operations and comparisons, and a `match` on a `T` scrutinee with member patterns is not exhaustive without `_`, because any `T` may arrive (from the wire, say). The enum's name is not bound as a type, so a signature spells `T` (`fn class(code: u8) -> u8`). An *untyped* value enum `enum Name: _ { .. }` writes `_` for `T`: every member must be computed to an integer literal, and each use `Name::A` is that literal, so it takes its type from where it is used, as a literal does (`Helper::Trace` is an `i32` argument in one module and a `u64` comparison in another); a member that is not a literal is rejected (`E1541`). A value enum takes no type parameters or mode. `pub enum` exports every member; `use self::insn::Class;` (or `use self::insn::Class as C;`) imports them as `Class::M` (`C::M`), `pub use` re-exports them, and a path `self::insn::Class::Alu` names one member without an import. A scalar value computed to a literal lowers as a typed literal even in an unoptimized build. No callable function is emitted for the declaration. Payload-carrying enums are unchanged; a typed closed enum with a fixed representation (a distinct type with checked conversions from `T`) is future work.
+*Value enums.* `enum Name: T { A = e, B, C = e2, .. }`, where `T` is an integer type (or `bool`, or another scalar a constant may have), groups related constants under one name. Each member `Name::A` is the module constant of type `T` whose value is its initializer; a member without one is the previous member plus one, and the first is `0`. An initializer obeys the rules of constant initializers and may name the enum's earlier members (`All = Name::Read | Name::Write`); one built from integer literals and earlier members by negation and the binary operators `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<` and `>>` is computed by the parser into a literal, so every member written that way is free at run time and is a pattern. A value enum is not a type: `Name::A` has type `T`, so it combines with any `T` in arithmetic, bit operations and comparisons, and a `match` on a `T` scrutinee with member patterns is not exhaustive without `_`, because any `T` may arrive (from the wire, say). The enum's name is not bound as a type, so a signature spells `T` (`fn class(code: u8) -> u8`). An *untyped* value enum `enum Name: _ { .. }` writes `_` for `T`: every member must be computed to an integer literal, and each use `Name::A` is that literal, so it takes its type from where it is used, as a literal does (`Helper::Trace` is an `i32` argument in one module and a `u64` comparison in another); a member that is not a literal is rejected (`E1541`). A value enum takes no type parameters or mode. `pub enum` exports every member; `use self::insn::Class;` (or `use self::insn::Class as C;`) imports them as `Class::M` (`C::M`), `pub use` re-exports them, and a path `self::insn::Class::Alu` names one member without an import. A scalar value computed to a literal lowers as a typed literal even in an unoptimized build. No callable function is emitted for the declaration. Payload-carrying enums are unchanged; a distinct type with a fixed representation is a closed representation enum.
+
+*Closed representation enums.* `enum Name: repr T { A = e, B = f, .. }`, where `T` is a fixed-width integer type (`u8` to `u128` or `i8` to `i128`), declares a type `Name` in one of two forms. In the first, the variants carry no payload and each states a discriminant. A discriminant is an integer literal no greater than `i128::MAX`, possibly negated. One that `T` cannot hold is `E0228`, two equal discriminants are `E0226`, and a variant without one, or a `T` that is not a fixed-width integer, is a syntax error (`E0002`). `Name` takes no type parameters. A `match` on `Name` covers its variants and needs no `_` arm (`E0212` when one is missing). The declaration provides `to_raw(in self) -> T` and `Name::from_raw(raw: T) -> Option[Name]`, which is `None` for a value that names no variant, so a value from outside the program is checked once, where it enters. `Name` has the storage of any fieldless enum, not the width of `T`.
+
+In the second form, one variant `V(P)` carries a payload and every other is `@sentinel(value) U`; any other mix is `E0002`. The values follow the rules of discriminants (`E0226`, `E0228`). `P` is a refinement of `T` that must exclude every sentinel (`E0225`), so a payload is never equal to one. The checker evaluates the predicate of `P` at each value: comparisons of the binder with literals, joined by `&&`, `||` and `!`, and `is` ranges. A predicate it cannot evaluate is also `E0225`. This form has `to_raw` and no `from_raw`, and it is stored as a tagged enum.
 
 *Float kinds.* `f32` and `f64` are IEEE 754 binary32 and binary64 under the contract `vesper.float.ieee754/1`; there are no implicit conversions between them or with integers, and no fast-math rewriting. `+`, `-`, `*`, `/`, `sqrt` and `fma` are correctly rounded (round to nearest, ties to even), `%` is the truncated remainder of C `fmod` (exact), and every float operation is total: overflow, division by zero and invalid operations produce infinities and NaNs, never failures. An unsuffixed float literal has type `f32` where its context expects `f32` and `f64` otherwise. In an `f32` context it rounds from the decimal literal's `f64` value. An explicit `f32` suffix rounds directly from the decimal value. The generic intrinsics `sqrt`, `abs`, `floor`, `ceil`, `round` (ties away from zero), `trunc`, `min`, `max` (IEEE 754-2019 `minimum`/`maximum`: NaN propagates, `-0 < +0`) and `fma` take operands of one float kind. Conversions are explicit: `widen_f32`/`widen_f64` are accepted only when exact (`f32` to `f64`, integers of at most 16 bits to `f32`, at most 32 bits to `f64`); `nearest_f32`/`nearest_f64` round any integer or float to nearest, ties to even; `narrow_k(x)` of a float truncates toward zero and raises `Fail[ArithOverflow]` on a NaN or an out-of-range value; `saturating_k(x)` truncates, clamps to `k`'s range and maps NaN to zero; `to_bits_f32`/`to_bits_f64` and `from_bits_f32`/`from_bits_f64` reinterpret exactly. The inherent forms `x.to_bits()` and `f32::from_bits(bits)` or `f64::from_bits(bits)` use the corresponding unsigned kind, `u32` or `u64`. They preserve every bit, including the sign of zero and NaN payloads. The bit pattern of a NaN result is unspecified, except in a program with an `eff [DetFloat]` function, where the result of every arithmetic operation, `sqrt`, `fma`, `min`, `max`, rounding and width conversion is the canonical quiet NaN (`0x7fc00000`, `0x7ff8000000000000`); negation, `abs`, `%` and bit reinterpretation preserve payloads. The transcendental functions `exp_f64`, `ln_f64`, `sin_f64`, `cos_f64` and their `f32` counterparts are ordinary Vesper source functions (ports of fdlibm, the `f32` versions evaluate in `f64` and round once) added to a module that uses them, so every backend computes the same bits on every target without calling libm. They are within 1 ulp of the exact result; `sin` and `cos` use a three-part Cody-Waite reduction for `|x| < 2^20 * pi/2` and fall back to 1344-bit Payne-Hanek range reduction for `|x| >= 2^20 * pi/2`, preserving <= 1 ulp accuracy across all finite `f64` and `f32` arguments and IEEE 754 special values. They carry `DetFloat` and `Realtime` implicitly so that such code may call them. Lean extraction models `f32` as `Float32` and `f64` as `Float` for the basic operations and comparisons, and refuses the intrinsics with a typed diagnostic.
 
@@ -1662,7 +1670,7 @@ fn write_partition_ids(in ids: Slice[Uuid], inout buf: ByteSlice) -> Result[usiz
 
 + *Bounded Generics by Monomorphization:* Trait bounds on functions, inherent `impl` blocks, and type parameters (`fn max[T: Ord]`, `where K: Ord`, `T: mod copy + Ord`, `struct CacheBTree[K: Ord, V]`) are discharged statically. A bound is a solver assumption inside a generic body. Each call site resolves the bound under its lexical `use model` scopes, and the selected evidence flows to nested instances using that bound, as in `write_partition_ids` above. Each instance becomes a private specialized copy, so backends and Lean extraction receive concrete code without runtime dictionaries. Missing or ambiguous conformances are reported at the instance. The compiler rejects polymorphic recursion requiring unboundedly many instances; Second-class `dyn Trait` parameters are the one dictionary-passing exception (next item); first-class `dyn` values and bounded functions used as values remain outside this mechanism.
 
-  The core traits are `Eq`, `Ord` (with `Ordering`), and `Hash`. Canonical conformances cover integer scalars, `bool`, `()`, and tuples of two to four copy elements. On a struct, `@derive(Eq, Ord, Hash)` requests conformances over all its type parameters. The compiler also accepts empty canonical implementations such as `impl Ord for Point {}`. Derivation follows field order lexicographically, adds a where-bound for each parameter mentioned by a field, and requires every field to conform. This opt-in makes ordering and hashing contracts explicit and keeps secret-holding types unhashable unless requested. `Hash` uses a deterministic FNV-style fold independent of addresses and iteration order. Derivation resolves the declarations in `@vesper-std/core` (#link(<ch-12>)[Chapter 13]) by definition identity. A local trait with the same spelling cannot redirect a derived conformance.
+  The core traits are `Eq`, `Ord` (with `Ordering`), and `Hash`. Canonical conformances cover integer scalars, `bool`, `()`, and tuples of two to four copy elements. On a struct, `@derive(Eq, Ord, Hash)` requests conformances over all its type parameters. The compiler also accepts empty canonical implementations such as `impl Ord for Point {}`. Derivation follows field order lexicographically, adds a where-bound for each parameter mentioned by a field, and requires every field to conform. This opt-in makes ordering and hashing contracts explicit and keeps secret-holding types unhashable unless requested. `Hash` uses a deterministic FNV-style fold independent of addresses and iteration order. Derivation resolves the declarations in `@vesper-std/core` (#link(<ch-12>)[Chapter 13]) by definition identity. A local trait with the same spelling cannot redirect a derived conformance. `@derive(Arbitrary)`, which structs and enums accept, derives the generator of property tests (#link(<ch-21-2>)[Section 22.2]).
 
 + *Second-Class Trait Objects (`in dyn`, `inout dyn`, `sink dyn`):* Unboxed, `dyn Trait[args]` is admitted only as the whole type of an `in`, `inout` or `sink` parameter of a function or inherent method (the boxed form `Box[dyn Trait[args]]` of the next item is a first-class type); it is never a result, a field, a `let` annotation, a type argument, a closure or trait-method parameter, or an `out` parameter (E0632). Inside the body the parameter may appear only as a method receiver, as the first argument of a trait path call, or as a direct argument for another `dyn` parameter; binding, storing, returning, capturing it or passing it to a non-`dyn` parameter is E0631. Calls on the parameter are typed by the trait's signature as for a bounded parameter, so the trait methods' effects flow to the caller exactly as a static call's would, but the function is compiled once rather than per implementing type.
   A trait is *object safe* when it declares no associated types and each method has no type parameters, takes `self` first by `in`, `inout` or `sink`, mentions `Self` nowhere else, and has a closed effect row after the object's trait arguments are substituted (E0630). A method may perform any effect a static call may: `Fail[E]`, the capability effects, `Ffi[Lib]` and handler effects (`Net`, `Storage`, user effects). The object type carries the row of its trait's methods, so a call through an object adds the called method's row to the caller's exactly as a static call does, and a caller whose row lacks it is refused (E0401). A method's handler effects are discharged by the handlers in scope at the call, not where the object was built: an object boxed outside any handler may be called later under one. A call site coerces a concrete `T` to `dyn Trait[args]` by selecting `T: Trait[args]` under its lexical `use model` scopes, as for a static bound (E0608 when none exists); the type must be known at that site, after monomorphization of the enclosing function (E0633). A program has one vtable per object type and implementing type, so coercing the same type to the same object under two different conformances is refused (E0633), and so is a vtable whose slot would pass a function value, in `self` or another parameter or the result (E0630). A `dyn` parameter forwarded to another `dyn` parameter keeps its vtable and must name the same instantiated trait (E0608). A `sink dyn` parameter accepts only types of mode at most `affine`; `in` and `inout` objects may borrow linear values.
@@ -4694,6 +4702,739 @@ A handle type's fields may also hold a `ChunkSeq` whose elements own memory (oth
 
 ABI `vesper.native.export-abi/4`, which a library opts into with `@export(abi 4)` (optionally `@export(abi 4 options)`), keeps every v3 form and object and carries compiler trees, in both directions. *Owned trees:* each handle type whose fields are all copy values, `String`s, `Box[T]`s, `Option[T]`s, `ChunkSeq`s of copy values or of handle types, or other such handle types gets an owned Rust mirror `<Type>Tree` (`Box`, `String`, `Vec` and `Option` in place of the Vesper forms, the same variants and field names). `<Type>::encode(&tree)` builds the Vesper value once, its boxes, sequences and strings allocated by the library (the runtime gains `vesper_<lib>_box_new(size)`, a zeroed box, beside `seq_new`), and the handle that holds it frees it once as any handle does; `<Type>::decode` copies a value into a tree once. A Vesper function walks an encoded tree through an `in` parameter with borrowed matching (§4.3), without moving or copying it. *Lent views:* the handle views of v2 read a value in place; v4 also reads a `ChunkSeq` of handle elements in place, as `<Elem>Seq` views whose elements are `<Elem>Ref` views, so Rust walks a whole Vesper tree without a copy. *Lent Rust handles:* an `in` parameter of a `.vsys` extern type `H` (§16.3) is the address of a Rust value, made with `unsafe { H::lend(&value) }` in the binding, where the caller vouches that the value has the type the accessors read; Vesper passes the word only to the library's own imports, whose symbols the linking crate implements over the same Rust type (the `// @export vsys direct rust=<path>` directive), and never reads, stores or frees it. Such a handle crosses only as an `in` parameter. A tree form names no Vesper address, so the layout rules of v1 are the only contract between the encoder, the decoder and the drop glue: a tag word then the active variant's fields, a box as the address of its pointee's words, a sequence as its header `{len, cap, data}` with `len` elements of the element's size, and a string as `{len, cap, data}`.
 
+=== 16.7 Hermetic Structured Assembly (`.vasm`): Visual Dataflow, Static ABI Verification, and Direct Encoding
+<ch-15-7>
+
+*Status:* Partly implemented. `vesper check` and `vesper build` read the `[package] vasm` files. Each file becomes the foreign library its `module` line names, with each layout as a wire struct and each contract as an operation, and `@vesper/asm` encodes its `x86_64` (`sysv` for Linux, `win64` for Windows) and AArch64 (`aapcs64`) routines. Every routine of a listed file is emitted into an object of that file: its name is a hidden symbol, or an exported one under `@export`, a block written `export @label:` is a symbol too, `address NAME = TARGET;` is the operation that returns the address of either, and routines of one file jump to and call each other. `extern NAME = self::path::to::function;` names a function of the package for `call` and `jmp`; it takes and returns integers (or returns `Unit`), with no generics or effects. `@align` sets a symbol's alignment. Each routine's write lists, `clobbers`, `preserves`, frame and calls are checked (#link(<sec:vasm-judgments>)[the judgments below]). `vesper run`, `vesper jit` and `vesper build --lib` refuse a program that calls into a `.vasm` file. The toolchain refuses these forms: a symbol that no routine, exported label or `extern` of the file names, an `extern` path into another package, `@const_time`, a layout with `: wire`, a layout field, parameter or result of a type other than the integers and `usize` (a parameter may also point to a layout, and a result may be `Unit`), more parameters than the convention passes in registers, a layout passed by pointer with a field narrower than eight bytes or an alignment above eight, and a width tag the instruction does not take. It accepts and does not check hazard sigils, `#` unwind tags, contract properties other than `switches_stack` and `@naked`. It raises none of `E0836`, `E0838` and `E0840`: a refused file is a package error that names the line, with `E0837` for a write list and `E0839` for a register, stack or return address a routine does not keep. The rest of this section is the design. Packages can also carry assembly as `objects` entries built by the host system toolchain (#link(<ch-15-3>)[Section 16.3]).
+
+*Scope:* This section specifies the `.vasm` structured assembly storage format, its two-token line-oriented grammar, static register-clobber and layout-offset verification rules, how Vesper code and `.vasm` routines call each other, and direct in-process encoding through `@vesper/native-backend`. The Lean 4 model in `lean/VasmClobberSafety.lean` covers the register-preservation rules over a basic-block graph (#link(<sec:vasm-lean>)[model and proofs]). It does not cover instruction encoding or the per-ISA instruction tables.
+
+Low-level runtime substrates—including *Vesper Pulse* stack-switching trampolines (`vesper-fiber-abi`, #link(<ch-14-5>)[Section 15.5]), *Vesper Bridge* `WRPKRU` and `POR_EL0` domain gates (#link(<ch-15-4>)[Section 16.4]), `@vesper-std/cpu` hardware counters, *Vesper Silicon* interrupt and cache-coherency sequences (#link(<ch-24-1>)[Section 27.1]), and *Vesper Vault* `PSTATE.DIT` constant-time routines (#link(<ch-27-1>)[Section 30.1])—require exact machine instructions that general IR passes do not synthesize. Storing those routines as platform-split GNU `.S` and Windows MASM `.asm` files (#link(<ch-15-3>)[Section 16.3]) introduces two systemic weaknesses:
+
++ *Toolchain non-hermeticity and `jit`/`test` exclusion:* Assembling `.S` and `.asm` objects invokes host `cc`, `clang`, or `ml64.exe` drivers, preventing `vesper jit`, `vesper run`, and `vesper test` from executing packages with native assembly objects (#link(<ch-15-3>)[Section 16.3]) and splitting one routine across incompatible GAS, Mach-O, and MASM directives.
++ *Visual and semantic opacity during audit:* Traditional assembly syntax reverses operand flow between loads, AT&T stores, Intel stores, and Arm paired transfers; hides implicit register reads and writes (`eax`, `ebx`, `ecx`, `edx`, and `RFLAGS` on `cpuid`, `rdtsc`, `rdpmc`, and `wrpkru`); buries serializing fences, privilege writes, and stack pivots at the same visual indentation as arithmetic moves; hardcodes struct byte offsets that drift silently from Vesper `wire struct` declarations; and interleaves DWARF `.cfi_*` or Win64 `.seh_*` unwind directives between instructions.
+
+*Vesper Structured Assembly* (`.vasm`, declared via `vasm = ["asm/fiber.vasm"]` under `[package]` in `Loom.toml`) preserves *strict 1-to-1 opcode honesty*—every executable statement emits one target machine instruction with zero hidden macro expansion or scratch clobbers—while organizing each line into a four-lane tabular grid verified and encoded directly inside the self-hosted compiler.
+
+#figure(
+  table(
+    columns: (1.15fr, 1.25fr, 1.20fr, 1.25fr, 1.65fr),
+    align: (left, left, left, left, left),
+    table.header(
+      [*Dimension*],
+      [*GNU GAS (`.S` + CPP)*],
+      [*Windows MASM (`.asm`)*],
+      [*Rust `global_asm!` / `asm!`*],
+      [*Vesper `.vasm` Storage Format*],
+    ),
+    [*Mutation Direction*],
+    [`op src, dst` (AT&T)],
+    [`op dst, src` (stores flip)],
+    [GAS string templates],
+    [Mutated target always left: `reg <-`, `[mem] <=`, `?`, `--`],
+    [*Register Roles*],
+    [Raw `%rdi` / `%rsi` comments],
+    [Raw `rcx` / `rdx` comments],
+    [`{name}` erases physical reg],
+    [Checked `role.reg` pairs (`old.rdi`, `ev.r15`)],
+    [*Implicit Clobbers*],
+    [Unchecked (`rdpmc`, `cpuid`)],
+    [Unchecked],
+    [Manual `out("eax")` strings],
+    [Mandatory LHS write list checked against ISA table (`E0837`)],
+    [*Struct Offsets*],
+    [Manual `#define` hex constants],
+    [`STRUCT` duplicate defs],
+    [`const` string interpolation],
+    [In-file `@ 0xNN` `layout` table verified against `wire struct` (`E0836`)],
+    [*Unwind & Build*],
+    [Host `cc` + `.cfi_*` lines],
+    [`ml64.exe` + `PROC FRAME`],
+    [LLVM MC + manual `.cfi_*`],
+    [Hermetic `@vesper/native-backend` + synthesized DWARF/Win64 unwind],
+  ),
+  caption: [Comparison of `.vasm` visual structure, static checking, and toolchain hermeticity against GAS, MASM, and inline assembly strings.],
+  kind: table,
+) <tab:vasm-comparison>
+
+==== Four-Lane Visual Grid and Line-Oriented LL(2) Grammar <sec:vasm-grammar>
+
+A `.vasm` source file parses into a lossless concrete syntax tree in Stage 1 without macro expansion, C preprocessing, or import resolution. Every executable line aligns into four fixed visual columns enforced idempotently by *Vesper Stylus* (`@vesper/fmt`, #link(<ch-18-5>)[Section 19.5]): (1) a 4-column left-margin hazard gutter (`>>` control transfer, `!!` barrier or privileged state write, `~~` stack or thread-pointer pivot, blank for ordinary dataflow); (2) the mutated register list or bracketed memory destination; (3) one unique directional spine operator (`<-`, `<=`, `?`, or `--`); and (4) the width-suffixed mnemonic, explicit source operands, and optional `#unwind` tag:
+
+#_compact-listing[
+```text
+(* ================= VASM LINE-ORIENTED LL(2) GRAMMAR ================= *)
+VasmFile       ::= InnerDoc* ModuleDecl LayoutDecl* ImportDecl* ContractDecl*
+                   AddressDecl* RoutineDecl* ;
+ModuleDecl     ::= 'module' PackageRoot ( '::' LowerIdent )* ';' ;
+
+LayoutDecl     ::= 'layout' UpperIdent ( ':' 'wire' Path )?
+                   '(' 'size' '=' IntLit ',' 'align' '=' IntLit ')'
+                   '{' ( LowerIdent '@' HexLit ':' PrimType ','? )* '}' ;
+
+ImportDecl     ::= 'extern' LowerIdent '=' Path ';' ; (* a Vesper function *)
+ContractDecl   ::= 'contract' LowerIdent '(' VasmParamList? ')' '->' PrimOrUnit
+                   ContractProp* ';' ;
+ContractProp   ::= LowerIdent '=' ( 'true' | 'false' | IntLit ) ;
+AddressDecl    ::= 'address' LowerIdent '=' LowerIdent ';' ;
+
+RoutineDecl    ::= TargetAttr+ RoutineAttr* 'routine' LowerIdent
+                   '{' LedgerEntry* '}' '{' BasicBlock+ '}' ;
+TargetAttr     ::= '@target' '(' 'arch' '=' LowerIdent ',' 'abi' '=' LowerIdent ')' ;
+RoutineAttr    ::= '@const_time' | '@naked' | '@export' | '@align' '(' IntLit ')' ;
+
+LedgerEntry    ::= ( 'in' | 'out' | 'inout' | 'pin' | 'scratch' )
+                   LowerIdent ':' VasmType '=' RegIdent
+                 | ( 'clobbers' | 'preserves' ) ':' '[' RegRangeList? ']'
+                 | 'frame' ':' FrameKind ( '(' FrameArgList? ')' )? ;
+
+BasicBlock     ::= 'export'? '@' LowerIdent ( '[' RegOperandList? ']' )? ':' Stmt* ;
+
+Stmt           ::= Sigil? EffectSpine UnwindTag? Newline ;
+Sigil          ::= '>>'                         (* branch, call, jump, or return *)
+                 | '!!' (* fence, barrier, sysreg write, or trap *)
+                 | '~~' ; (* stack pointer or TLS base pivot *)
+
+EffectSpine    ::= LhsList '<-' Mnemonic OperandList?
+                   (* register / system-register write *)
+                 | MemPlace '<=' Mnemonic OperandList? (* memory store *)
+                 | '?' Mnemonic OperandList?    (* flags-only test or comparison *)
+                 | '--' Mnemonic OperandList? ; (* pure control / fence, zero dst *)
+
+LhsList        ::= RegChain ( ',' RegChain )*   (* e.g. `edx:eax` or `ecx, flags` *)
+                 | 'caller_saved' ;             (* what a `call` may write *)
+RegChain       ::= RegOperand ( ':' RegOperand )* ;
+RegOperand     ::= ( LowerIdent '.' )? RegIdent ;
+                   (* `old.rdi`, `ev.r15`, or `rax` *)
+
+OperandList    ::= Operand ( ',' Operand )* ;
+Operand        ::= RegChain ( '=' IntLit )?     (* `eax`, `edx:eax`, `ecx=0` *)
+                 | '-'? ( IntLit | HexLit )     (* immediate *)
+                 | MemPlace
+                 | '@' LowerIdent               (* block label *)
+                 | LowerIdent ;                 (* routine or `extern` name *)
+
+MemPlace       ::= ( SegIdent ':' )? '[' AddrExpr ']' Writeback? ;
+Writeback      ::= '!' | ',' IntLit ;           (* AArch64 only *)
+AddrExpr       ::= AddrBase ( '+' RegOperand ( '*' IntLit )? )?
+                   ( ( '+' | '-' ) AddrTerm )* ;
+AddrBase       ::= RegOperand | 'rip' '+' LowerIdent | IntLit | HexLit ;
+AddrTerm       ::= UpperIdent '.' LowerIdent | IntLit | HexLit ;
+
+Mnemonic       ::= LowerIdent ( '.' WidthTag )? ;
+                   (* `mov.u64`, `ldp.u64`, `xor.u32` *)
+UnwindTag      ::= '#' LowerIdent ( '(' AttrArgs? ')' )? ;
+```
+]
+
+Three lexical and visual properties keep `.vasm` deterministic for both human readers and tooling:
+
++ *Single-spine directional dataflow:* Every statement contains exactly one spine delimiter (`<-`, `<=`, `?`, or `--`); relational glyphs never appear in `EffectSpine` because branch and select conditions attach to the mnemonic (`j.z`, `cmov.nz`, `csel.eq`). A memory store (`[dst] <=`) never shares the `<-` glyph of a register load (`dst <-`), so save blocks and restore blocks form visually distinct left-hand columns.
++ *Role-qualified physical registers (`role.reg`):* Binding `in old: ptr[mut SwitchFrame] = rdi` in the routine ledger lets instructions spell `old.rdi` instead of bare `rdi`. Unlike virtual register aliases that hide hardware assignment, `old.rdi` displays both the domain owner and the physical register in place while statically rejecting mismatched pairs such as `old.rsi`.
++ *Semantic hazard highlighting in Chroma:* *Vesper Chroma* (#link(<ch-20-1>)[Section 21.1]) maps `.vasm` CST nodes directly onto its OKLCH token palette without target-specific regexes: pinned runtime registers (`ev.r15`, `ev.x28`) render in *Lexical Iris*, memory stores (`<=`) and `!!` / `~~` gutter sigils render in *Solar Amber*, and `<-` register write targets render in *Prism Cyan*.
+
+Operands name floating-point control and vector registers like any other (`mxcsr`, `fcw`, `fpcr`, `fpsr`, `xmm6` to `xmm15`), and a segment prefix reaches thread-local blocks (`gs:[0x08]`). On AArch64, `[base + imm]!` pre-indexes and `[base], imm` post-indexes; either writes the base register, so a load with writeback also lists the base on the left. `abi = aapcs64` covers AArch64 Linux and macOS.
+
+==== Static ABI, Clobber, Layout-Offset, and Constant-Time Judgments <sec:vasm-judgments>
+
+During `vesper check` and `vesper build`, `@vesper/native-backend` validates every `.vasm` module against the enclosing package's types and target ISA tables before emitting machine bytes.
+
+First, every `layout` table pinning symbolic offsets `@ c_i` to a Vesper `wire struct` $P$ (#link(<ch-15-2>)[Section 16.2]) must match $P$'s checked byte size, alignment, field offsets, and field widths (`E0836`), keeping hex offsets visible in the `.vasm` file while preventing layout drift:
+
+#_infer(
+  "[WF-VasmLayout]",
+  $Delta tack.r P : upright("wire struct") quad upright("sizeof")(P) = S quad upright("align")(P) = A \ forall i in {1 .. m}, med f_i : T_i in upright("Fields")(P) and upright("offset")_P(f_i) = c_i$,
+  $Delta tack.r (upright("layout ") L : upright("wire ") P med (upright("size") = S, upright("align") = A) med { overline(f_i "@" c_i : T_i) }) upright(" ok")$,
+)
+
+Second, let $Theta_(upright("ISA"))(upright("op"), overline(o)) = (R_(upright("read")), W_(upright("write")), kappa)$ give the target ISA descriptor for mnemonic `op` and operands $overline(o)$, where $R_(upright("read"))$ and $W_(upright("write"))$ include all implicit architectural registers and condition-flag groups (`eax`, `ecx`, `edx`, `flags`, `pkru`, `dit`) and $kappa in {upright("alu"), upright("ctrl"), upright("fence"), upright("stack")}$ classifies the instruction's hazard category. Under ledger role map $Lambda$, each statement must spell out every architectural write on the left of its spine (`E0837`) and carry the matching left-margin sigil (`E0838`, auto-repairable via `vesper fmt --fix`):
+
+#_infer(
+  "[T-VasmInst]",
+  $Theta_(upright("ISA"))(upright("op"), overline(o)) = (R_(upright("read")), W_(upright("write")), kappa) \ forall (r_(upright("role")) . r_(upright("phys"))) in upright("regs")(W_(upright("lhs")), overline(o)), med Lambda(r_(upright("role"))) = r_(upright("phys")) \ upright("canonRegs")(W_(upright("lhs"))) = W_(upright("write")) quad upright("sigilOf")(kappa) = sigma$,
+  $Lambda ; Theta_(upright("ISA")) tack.r (sigma med W_(upright("lhs")) <- upright("op ") overline(o)) : R_(upright("read")) arrow.r W_(upright("write"))$,
+)
+
+A `call` is held to the same rule. Its left side is `caller_saved`, which stands for every register the routine's `abi` lets a callee write, or, when the target is another `.vasm` routine, that routine's `clobbers` and outputs.
+
+Third, forward abstract dataflow over the routine's basic-block graph tracks what each location $ell$ (a register, or a slot of a saved frame) holds, $alpha(ell) in {upright("Entry")(r), upright("Next")(s), upright("Dirty")}$, and the stack-pointer displacement $delta_(upright("sp"))$ from entry. $upright("Entry")(r)$ is the value register $r$ held on entry and $upright("Next")(s)$ is the value of slot $s$ of the frame being switched to. A move, save or restore copies the fact; any other write makes its targets $upright("Dirty")$. A block's entry state holds only facts that every predecessor establishes. A routine exits at a return or a tail jump:
+
+#_infer(
+  "[T-VasmRoutine]",
+  $forall b in upright("Blocks")(R), med Lambda ; Theta_(upright("ISA")) tack.r b : alpha_(upright("in"))(b) arrow.r alpha_(upright("out"))(b) \ forall (b arrow.r b') in upright("Edges")(R), med alpha_(upright("in"))(b') subset.eq.sq alpha_(upright("out"))(b) \ forall r in P_(upright("pres")), med alpha_(upright("ret"))(r) = upright("Entry")(r) \ forall r, med (alpha_(upright("ret"))(r) != upright("Entry")(r) arrow.r.double r in W_(upright("out")) union C_(upright("clob"))) \ forall c in upright("Calls")(R), med (delta_(upright("sp"))(c) + upright("entryAlign")_(upright("ABI"))) mod 16 = 0$,
+  $Delta ; Theta_(upright("ISA")) tack.r R upright(" conforms to ") C_(upright("contract"))$,
+)
+
+A context switch, declared by `switches_stack = true` on its contract and `frame : context_switch` in its ledger, returns on another stack with another computation's registers, so it has its own exit condition. An injective map $F$ assigns each preserved register a layout slot. The routine stores the register to that slot of the `old` frame and reloads it from the same slot of the `next` frame, and the two frames must not overlap. The stack pointer and, on AArch64, the link register are the switch itself and appear in neither register list:
+
+#_infer(
+  "[T-VasmSwitch]",
+  $forall r in P_(upright("pres")), med alpha_(upright("ret"))(upright("old")[F(r)]) = upright("Entry")(r) and alpha_(upright("ret"))(r) = upright("Next")(F(r)) \ forall r in.not P_(upright("pres")) union {upright("sp"), upright("lr")}, med (alpha_(upright("ret"))(r) != upright("Entry")(r) arrow.r.double r in W_(upright("out")) union C_(upright("clob")))$,
+  $Delta ; Theta_(upright("ISA")) tack.r R upright(" switches as ") C_(upright("contract"))$,
+)
+
+The block, edge and call-alignment premises of `[T-VasmRoutine]` apply to `[T-VasmSwitch]` as well. A `frame : entry_stub` routine, such as the first entry onto a new stack, has no caller: its inputs may sit in any registers, every path ends in a trap (`ud2`, `brk`), and it has no exit condition.
+
+The judgments read the registers as follows.
+
+- *Write lists:* the stack-pointer changes of `push`, `pop` and `call` and a writeback to a base register show in the instruction's spelling and are not named. A store's left side is its destination, so the flags an arithmetic store sets are not named there.
+- *Preserved registers:* every routine keeps the registers its ABI has a callee preserve (`rbx`, `rbp`, `r12` to `r15`; on Win64 also `rsi`, `rdi` and `xmm6` to `xmm15`; `x19` to `x29` and `d8` to `d15`), listed or not, unless one is its declared output. A routine that is not a switch also leaves the stack pointer where it was and returns to the address it was called from.
+- *Register lists:* `preserves` and `clobbers` name registers, ranges such as `r12..r15`, and the states `flags`, `mxcsr`, `fcw`, `fpcr`, `fpsr`, `pkru` and `dit`. `caller_saved` stands for every register the ABI lets a callee write. An `out` role's register is an output and a `scratch` role's is clobbered.
+- *Calls:* a call or tail jump to a routine of the same file may write its `clobbers` and outputs; to anything else, `caller_saved`. On AArch64 a call also writes `x16`, `x17` and `lr`, which a linker veneer and the call use.
+- *Slots:* a slot is the offset a memory operand spells from its base register. A switch saves through one base address and reloads through one other. Stores through one base address are taken not to touch what was stored through another, and a call may overwrite every slot but those on the stack above the stack pointer.
+- *Entries:* control enters a routine at its first instruction, at each exported label and at each label whose address it takes. The stack's alignment is unknown at a label that is only reached through its address, so calls after it are not checked for alignment.
+
+Violating `preserves` (including clobbering Vesper's pinned `r15` or `x28` `EvidenceVector` register on a non-switching routine) raises `E0839`. Frame metadata synthesizes DWARF `.eh_frame` tables on ELF and Mach-O and `.pdata`/`.xdata` `UNWIND_INFO` records on Windows COFF from one source block and exports worst-case stack byte depth to `@vesper/silicon` (#link(<ch-24-5>)[Section 27.5]). A `context_switch` routine gets no unwind records: the words above a fiber's first frame are zero, which ends an unwinder's walk. An `entry_stub` gets them on Windows, where the exception dispatcher needs them to stop at the base of a fiber stack. When `@const_time` is present, the checker rejects conditional branches, variable-latency divisions, secret-indexed memory operands, and unzeroed `scratch` registers on return (#link(<ch-27-5>)[Section 30.5], `E0840`). Because `@vesper/native-backend` encodes validated `.vasm` routines directly in memory and object files, `vesper build`, `vesper jit`, `vesper run`, and `vesper test` need no host C compiler or assembler for them.
+
+==== Symbols and Calls Between Vesper and `.vasm` <sec:vasm-calls>
+
+Every routine of a listed file is emitted, whether or not Vesper calls it.
+
+- *Calls from Vesper:* each `contract` is an operation of a foreign library named after the last segment of the `module` line in upper camel case. `module @vesper/fiber_abi::switch;` gives `Switch::vesper_fiber_switch(..)`, which performs `Ffi[Switch]`. The package's `capability_ceiling` confines it as it does a `.vsys` library (#link(<ch-15-3>)[Section 16.3]).
+- *Symbols:* a routine's name is its C symbol (the encoder adds the Mach-O underscore). The symbol is hidden unless the routine carries `@export`. A block written `export @label:` also defines a symbol of the label's name inside its routine.
+- *Addresses:* `address NAME = TARGET;` declares `Switch::NAME() -> u64`, the address of a routine or exported label.
+- *Calls into Vesper:* `extern NAME = path::to::function;` names a Vesper function for `call` and `jmp`. The function must be callable with the C convention: not generic, no effects, and scalar or pointer parameters and result. A routine of the same module is named directly.
+- *Tail jumps:* a `jmp` to a routine or `extern` name leaves the routine, so the exit condition holds at the jump and the routine's `clobbers` cover the target's.
+
+==== Multi-Target Fiber Context Switch and MPK Gate Showcase <sec:vasm-showcase>
+
+The listing below is a pooled one-shot fiber switch over an explicit `SwitchFrame`, for System V `x86_64` and `AArch64` AAPCS64 in a single `.vasm` file with one instruction per line. It saves and restores the callee-saved registers, the floating-point control state, and Intel MPK `PKRU` or Armv8.4 `PSTATE.DIT`. It assumes a CPU and kernel with protection keys (`OSPKE`) on `x86_64` and `FEAT_DIT` on AArch64; `wrpkru` and `msr dit` fault without them. Every slot is eight bytes wide, and a narrower store or load uses the low bytes of its slot. `SwitchFrame` is a `wire struct`, so its layout declares the alignment `1` that #link(<ch-15-2>)[Section 16.2] gives every wire struct. It is a showcase of the format: the switch in `vesper-fiber-abi` (#link(<ch-14-5>)[Section 15.5]) passes bare stack pointers.
+
+#_compact-listing[
+```text
+//! Vesper Pulse pooled one-shot fiber context switch (`@vesper/fiber-abi`).
+module @vesper/fiber_abi::switch;
+
+layout SwitchFrame : wire self::SwitchFrame (size = 208, align = 1) {
+    g0      @ 0x00 : u64,   g1      @ 0x08 : u64,
+    g2      @ 0x10 : u64,   g3      @ 0x18 : u64,
+    g4      @ 0x20 : u64,   g5      @ 0x28 : u64,
+    g6      @ 0x30 : u64,   g7      @ 0x38 : u64,
+    g8      @ 0x40 : u64,   g9      @ 0x48 : u64,
+    ev_slot @ 0x50 : u64,   sp_slot @ 0x58 : u64,
+    ip_slot @ 0x60 : u64,   f0      @ 0x68 : u64,
+    f1      @ 0x70 : u64,   f2      @ 0x78 : u64,
+    f3      @ 0x80 : u64,   f4      @ 0x88 : u64,
+    f5      @ 0x90 : u64,   f6      @ 0x98 : u64,
+    f7      @ 0xA0 : u64,   fpcr    @ 0xA8 : u64,
+    pkru    @ 0xB0 : u64,   dit     @ 0xB8 : u64,
+    mxcsr   @ 0xC0 : u64,   fcw     @ 0xC8 : u64,
+}
+
+contract vesper_fiber_switch(
+    inout old  : ptr[mut SwitchFrame],
+    in    next : ptr[SwitchFrame],
+) -> Unit switches_stack = true;
+
+@target(arch = x86_64, abi = sysv)
+routine vesper_fiber_switch {
+    in  old   : ptr[mut SwitchFrame] = rdi
+    in  next  : ptr[SwitchFrame]     = rsi
+    pin ev    : EvidencePtr          = r15
+    clobbers  : [rax, rcx, rdx, flags]
+    preserves : [rbx, rbp, r12..r15, mxcsr, fcw, pkru]
+    frame     : context_switch (stack_delta = 0)
+} {
+@save_current [old.rdi, next.rsi, ev.r15]:
+       [old.rdi + SwitchFrame.g0]      <= mov.u64  rbx
+       [old.rdi + SwitchFrame.g1]      <= mov.u64  rbp
+       [old.rdi + SwitchFrame.g2]      <= mov.u64  r12
+       [old.rdi + SwitchFrame.g3]      <= mov.u64  r13
+       [old.rdi + SwitchFrame.g4]      <= mov.u64  r14
+       [old.rdi + SwitchFrame.ev_slot] <= mov.u64  ev.r15
+       [old.rdi + SwitchFrame.mxcsr]   <= stmxcsr.u32
+       [old.rdi + SwitchFrame.fcw]     <= fnstcw.u16
+       ecx, flags                      <- xor.u32  ecx, ecx
+       eax, edx                        <- rdpkru   ecx
+       [old.rdi + SwitchFrame.pkru]    <= mov.u32  eax
+       rax                             <- mov.u64  [rsp]
+       [old.rdi + SwitchFrame.ip_slot] <= mov.u64  rax
+       rcx                             <- lea.u64  [rsp + 8]
+       [old.rdi + SwitchFrame.sp_slot] <= mov.u64  rcx
+
+@restore_target [next.rsi]:
+       eax                             <- mov.u32  [next.rsi + SwitchFrame.pkru]
+       ecx, flags                      <- xor.u32  ecx, ecx
+       edx, flags                      <- xor.u32  edx, edx
+    !! pkru                            <- wrpkru   eax, ecx=0, edx=0
+       mxcsr                           <- ldmxcsr.u32 [next.rsi + SwitchFrame.mxcsr]
+       fcw                             <- fldcw.u16 [next.rsi + SwitchFrame.fcw]
+       rbx                             <- mov.u64  [next.rsi + SwitchFrame.g0]
+       rbp                             <- mov.u64  [next.rsi + SwitchFrame.g1]
+       r12                             <- mov.u64  [next.rsi + SwitchFrame.g2]
+       r13                             <- mov.u64  [next.rsi + SwitchFrame.g3]
+       r14                             <- mov.u64  [next.rsi + SwitchFrame.g4]
+       ev.r15                          <- mov.u64  [next.rsi + SwitchFrame.ev_slot]
+    ~~ rsp                             <- mov.u64  [next.rsi + SwitchFrame.sp_slot]
+       rax                             <- mov.u64  [next.rsi + SwitchFrame.ip_slot]
+    >>                                 -- jmp      rax
+}
+
+@target(arch = aarch64, abi = aapcs64)
+routine vesper_fiber_switch {
+    in  old   : ptr[mut SwitchFrame] = x0
+    in  next  : ptr[SwitchFrame]     = x1
+    pin ev    : EvidencePtr          = x28
+    clobbers  : [x9, x10, flags]
+    preserves : [x19..x29, d8..d15, fpcr, dit]
+    frame     : context_switch (stack_delta = 0)
+} {
+@save_current [old.x0, next.x1, ev.x28]:
+       [old.x0 + SwitchFrame.g0]       <= stp.u64  x19, x20
+       [old.x0 + SwitchFrame.g2]       <= stp.u64  x21, x22
+       [old.x0 + SwitchFrame.g4]       <= stp.u64  x23, x24
+       [old.x0 + SwitchFrame.g6]       <= stp.u64  x25, x26
+       [old.x0 + SwitchFrame.g8]       <= stp.u64  x27, x29
+       [old.x0 + SwitchFrame.f0]       <= stp.f64  d8, d9
+       [old.x0 + SwitchFrame.f2]       <= stp.f64  d10, d11
+       [old.x0 + SwitchFrame.f4]       <= stp.f64  d12, d13
+       [old.x0 + SwitchFrame.f6]       <= stp.f64  d14, d15
+       x9                              <- mov.u64  sp
+       [old.x0 + SwitchFrame.ev_slot]  <= stp.u64  ev.x28, x9
+       [old.x0 + SwitchFrame.ip_slot]  <= str.u64  lr
+       x9                              <- mrs.u64  fpcr
+       [old.x0 + SwitchFrame.fpcr]     <= str.u64  x9
+       x9                              <- mrs.u64  dit
+       [old.x0 + SwitchFrame.dit]      <= str.u32  x9
+
+@restore_target [next.x1]:
+       x10                             <- ldr.u32  [next.x1 + SwitchFrame.dit]
+    !! dit                             <- msr      dit, x10
+    !!                                 -- isb
+       x10                             <- ldr.u64  [next.x1 + SwitchFrame.fpcr]
+    !! fpcr                            <- msr      fpcr, x10
+       x19, x20                        <- ldp.u64  [next.x1 + SwitchFrame.g0]
+       x21, x22                        <- ldp.u64  [next.x1 + SwitchFrame.g2]
+       x23, x24                        <- ldp.u64  [next.x1 + SwitchFrame.g4]
+       x25, x26                        <- ldp.u64  [next.x1 + SwitchFrame.g6]
+       x27, x29                        <- ldp.u64  [next.x1 + SwitchFrame.g8]
+       d8, d9                          <- ldp.f64  [next.x1 + SwitchFrame.f0]
+       d10, d11                        <- ldp.f64  [next.x1 + SwitchFrame.f2]
+       d12, d13                        <- ldp.f64  [next.x1 + SwitchFrame.f4]
+       d14, d15                        <- ldp.f64  [next.x1 + SwitchFrame.f6]
+       ev.x28, x9                      <- ldp.u64  [next.x1 + SwitchFrame.ev_slot]
+    ~~ sp                              <- mov.u64  x9
+       lr                              <- ldr.u64  [next.x1 + SwitchFrame.ip_slot]
+    >>                                 -- ret      lr
+}
+```
+]
+
+==== Lean 4 Model of Register Preservation and Context Switching <sec:vasm-lean>
+
+The model below covers the register side of `[T-VasmInst]`, `[T-VasmRoutine]` and `[T-VasmSwitch]`. A state maps registers and frame slots to words. An instruction is a register or slot copy, a load from the next frame, or an arbitrary step that may change only its ISA write set. `checkRoutine` takes a basic-block graph annotated with the facts assumed on entry to each block and checks every block against its successors. For a graph it accepts, along every finite path from the entry to an exit, loops included:
+
+- preserved registers hold their entry values on return, and every other changed register is in the declared list;
+- after a context switch, each preserved register's entry value is in its slot of the old frame and the register holds that slot of the next frame;
+- switching away and later back to the saved frame restores every preserved register.
+
+The model takes each instruction's ISA write set as given, treats distinct registers and slots as non-overlapping, and never writes the next frame. It covers neither the grammar, layouts, partial register widths, the stack pointer and resume address, stack alignment, constant time, unwinding, termination nor encoding.
+
+#_compact-listing[
+```lean
+-- lean/VasmClobberSafety.lean
+namespace Vesper.VasmClobberSafety
+
+/-- A register, or one slot of the frame a routine saves into. Distinct
+locations do not overlap. -/
+inductive Loc where
+  | reg (r : Nat)
+  | slot (s : Nat)
+  deriving DecidableEq
+
+/-- What a location is known to hold: the entry value of a register, the value
+of a slot of the next frame, or nothing. -/
+inductive Val where
+  | entry (r : Nat)
+  | next (s : Nat)
+  | dirty
+  deriving DecidableEq
+
+abbrev State := Loc → Nat
+abbrev AbsState := Loc → Val
+
+def set {α : Type} (f : Loc → α) (l : Loc) (v : α) : Loc → α :=
+  fun x => if x = l then v else f x
+
+/-- `op` is any instruction with an ISA write set. `copy` is a register move,
+save or restore. `loadNext` reads the next frame, which the routine never
+writes. -/
+inductive Inst where
+  | op (lhsWrites isaWrites : List Loc) (step : State → State)
+  | copy (dst src : Loc)
+  | loadNext (dst : Loc) (s : Nat)
+
+def exec (next : Nat → Nat) : Inst → State → State
+  | .op _ _ step, σ => step σ
+  | .copy dst src, σ => set σ dst (σ src)
+  | .loadNext dst s, σ => set σ dst (next s)
+
+def WellFormed : Inst → Prop
+  | .op _ isa step => ∀ (σ : State) (l : Loc), l ∉ isa → step σ l = σ l
+  | _ => True
+
+def absStep : Inst → AbsState → Option AbsState
+  | .op lhs isa _, a =>
+      if isa.all (fun l => decide (l ∈ lhs)) then
+        some (fun l => if l ∈ lhs then .dirty else a l)
+      else none
+  | .copy dst src, a => some (set a dst (a src))
+  | .loadNext dst s, a => some (set a dst (.next s))
+
+def execList (next : Nat → Nat) : List Inst → State → State
+  | [], σ => σ
+  | i :: is, σ => execList next is (exec next i σ)
+
+def absList : List Inst → AbsState → Option AbsState
+  | [], a => some a
+  | i :: is, a =>
+      match absStep i a with
+      | some a' => absList is a'
+      | none => none
+
+def Holds (σ₀ : State) (next : Nat → Nat) (σ : State) (a : AbsState) :
+    Prop :=
+  (∀ l r, a l = .entry r → σ l = σ₀ (.reg r)) ∧
+  (∀ l s, a l = .next s → σ l = next s)
+
+def initAbs : AbsState
+  | .reg r => .entry r
+  | .slot _ => .dirty
+
+theorem holds_init (σ₀ : State) (next : Nat → Nat) :
+    Holds σ₀ next σ₀ initAbs := by
+  constructor
+  · intro l r h
+    cases l with
+    | reg q => cases h; rfl
+    | slot q => cases h
+  · intro l s h
+    cases l <;> cases h
+
+theorem holds_set (σ₀ : State) (next : Nat → Nat) (σ : State) (a : AbsState)
+    (dst : Loc) (x : Nat) (v : Val) (h : Holds σ₀ next σ a)
+    (h_entry : ∀ r, v = .entry r → x = σ₀ (.reg r))
+    (h_next : ∀ s, v = .next s → x = next s) :
+    Holds σ₀ next (set σ dst x) (set a dst v) := by
+  constructor
+  · intro l r hl
+    by_cases hd : l = dst
+    · simp [set, hd] at hl ⊢
+      exact h_entry r hl
+    · simp [set, hd] at hl ⊢
+      exact h.1 l r hl
+  · intro l s hl
+    by_cases hd : l = dst
+    · simp [set, hd] at hl ⊢
+      exact h_next s hl
+    · simp [set, hd] at hl ⊢
+      exact h.2 l s hl
+
+theorem absStep_sound (i : Inst) (h_wf : WellFormed i) (σ₀ : State)
+    (next : Nat → Nat) (σ : State) (a a' : AbsState)
+    (h_inv : Holds σ₀ next σ a) (h_step : absStep i a = some a') :
+    Holds σ₀ next (exec next i σ) a' := by
+  cases i with
+  | op lhs isa step =>
+      simp only [absStep] at h_step
+      split at h_step
+      · next h_cov =>
+          cases h_step
+          have keep : ∀ l, l ∉ lhs → step σ l = σ l := by
+            intro l hl
+            apply h_wf
+            intro h_isa
+            exact hl (of_decide_eq_true (List.all_eq_true.mp h_cov l h_isa))
+          constructor
+          · intro l r h
+            by_cases hl : l ∈ lhs
+            · simp [hl] at h
+            · simp [hl] at h
+              simp only [exec]
+              rw [keep l hl]
+              exact h_inv.1 l r h
+          · intro l s h
+            by_cases hl : l ∈ lhs
+            · simp [hl] at h
+            · simp [hl] at h
+              simp only [exec]
+              rw [keep l hl]
+              exact h_inv.2 l s h
+      · cases h_step
+  | copy dst src =>
+      cases h_step
+      exact holds_set σ₀ next σ a dst (σ src) (a src) h_inv
+        (fun r h => h_inv.1 src r h) (fun s h => h_inv.2 src s h)
+  | loadNext dst s =>
+      cases h_step
+      exact holds_set σ₀ next σ a dst (next s) (.next s) h_inv
+        (fun r h => by cases h) (fun t h => by cases h; rfl)
+
+theorem absList_sound (σ₀ : State) (next : Nat → Nat) :
+    ∀ (is : List Inst), (∀ i ∈ is, WellFormed i) →
+      ∀ (σ : State) (a a' : AbsState), Holds σ₀ next σ a →
+        absList is a = some a' → Holds σ₀ next (execList next is σ) a'
+  | [], _, _, _, _, h_inv, h_run => by
+      cases h_run
+      exact h_inv
+  | i :: is, h_wf, σ, a, a', h_inv, h_run => by
+      simp only [absList] at h_run
+      cases h_one : absStep i a with
+      | none => simp [h_one] at h_run
+      | some mid =>
+          simp [h_one] at h_run
+          have h_mid := absStep_sound i (h_wf i List.mem_cons_self) σ₀ next
+            σ a mid h_inv h_one
+          exact absList_sound σ₀ next is
+            (fun j hj => h_wf j (List.mem_cons_of_mem i hj))
+            (exec next i σ) mid a' h_mid h_run
+
+/-- A basic block with the facts the checker assumes on entry to it. -/
+structure Block where
+  assume : List (Loc × Val)
+  body : List Inst
+  succs : List Nat
+
+def known : List (Loc × Val) → AbsState
+  | [], _ => .dirty
+  | (l, v) :: rest, x => if x = l then v else known rest x
+
+def establishes (a : AbsState) (facts : List (Loc × Val)) : Bool :=
+  facts.all (fun f => decide (a f.1 = f.2))
+
+theorem establishes_sound (a : AbsState) :
+    ∀ (facts : List (Loc × Val)), establishes a facts = true →
+      ∀ x, known facts x ≠ .dirty → a x = known facts x
+  | [], _, _, h => absurd rfl h
+  | (l, v) :: rest, h_all, x, h => by
+      simp only [establishes, List.all_cons, Bool.and_eq_true] at h_all
+      by_cases hx : x = l
+      · simp [known, hx]
+        exact of_decide_eq_true h_all.1
+      · simp [known, hx] at h ⊢
+        exact establishes_sound a rest h_all.2 x h
+
+theorem holds_known (σ₀ : State) (next : Nat → Nat) (σ : State) (a : AbsState)
+    (facts : List (Loc × Val)) (h_inv : Holds σ₀ next σ a)
+    (h : establishes a facts = true) : Holds σ₀ next σ (known facts) := by
+  constructor
+  · intro l r hl
+    have same := establishes_sound a facts h l (by rw [hl]; intro c; cases c)
+    exact h_inv.1 l r (same.trans hl)
+  · intro l s hl
+    have same := establishes_sound a facts h l (by rw [hl]; intro c; cases c)
+    exact h_inv.2 l s (same.trans hl)
+
+/-- A block without successors is a routine exit. -/
+def checkBlock (g : List Block) (exitOk : AbsState → Bool) (b : Block) : Bool :=
+  match absList b.body (known b.assume) with
+  | none => false
+  | some out =>
+      if b.succs.isEmpty then exitOk out
+      else b.succs.all (fun j =>
+        match g[j]? with
+        | some c => establishes out c.assume
+        | none => false)
+
+/-- Block 0 is the entry. -/
+def checkRoutine (g : List Block) (exitOk : AbsState → Bool) : Bool :=
+  (match g[0]? with
+   | some b => establishes initAbs b.assume
+   | none => false) && g.all (checkBlock g exitOk)
+
+def BlocksWellFormed (g : List Block) : Prop :=
+  ∀ b ∈ g, ∀ i ∈ b.body, WellFormed i
+
+/-- Every finite path from block `i` to an exit, taking any successor. -/
+inductive Runs (next : Nat → Nat) (g : List Block) :
+    Nat → State → State → Prop where
+  | exit {i : Nat} {b : Block} {σ : State} :
+      g[i]? = some b → b.succs = [] →
+      Runs next g i σ (execList next b.body σ)
+  | jump {i j : Nat} {b : Block} {σ τ : State} :
+      g[i]? = some b → j ∈ b.succs →
+      Runs next g j (execList next b.body σ) τ →
+      Runs next g i σ τ
+
+theorem runs_sound (σ₀ : State) (next : Nat → Nat) (g : List Block)
+    (exitOk : AbsState → Bool) (h_wf : BlocksWellFormed g)
+    (h_check : ∀ b ∈ g, checkBlock g exitOk b = true)
+    {i : Nat} {σ τ : State} (h_run : Runs next g i σ τ) :
+    ∀ b, g[i]? = some b → Holds σ₀ next σ (known b.assume) →
+      ∃ out, exitOk out = true ∧ Holds σ₀ next τ out := by
+  induction h_run with
+  | exit h_at h_end =>
+      intro b h_b h_inv
+      rw [h_at] at h_b
+      cases h_b
+      have h_mem := List.mem_of_getElem? h_at
+      have h_block := h_check _ h_mem
+      simp only [checkBlock] at h_block
+      split at h_block
+      · cases h_block
+      · next out h_out =>
+          simp [h_end] at h_block
+          exact ⟨out, h_block, absList_sound σ₀ next _ (h_wf _ h_mem) _ _ _ h_inv h_out⟩
+  | jump h_at h_succ _ ih =>
+      intro b h_b h_inv
+      rw [h_at] at h_b
+      cases h_b
+      have h_mem := List.mem_of_getElem? h_at
+      have h_block := h_check _ h_mem
+      simp only [checkBlock] at h_block
+      split at h_block
+      · cases h_block
+      · next out h_out =>
+          have h_end := absList_sound σ₀ next _ (h_wf _ h_mem) _ _ _ h_inv h_out
+          split at h_block
+          · next h_empty =>
+              rw [List.isEmpty_iff.mp h_empty] at h_succ
+              cases h_succ
+          · have h_edge := List.all_eq_true.mp h_block _ h_succ
+            split at h_edge
+            · next c h_c =>
+                exact ih c h_c (holds_known σ₀ next _ out c.assume h_end h_edge)
+            · cases h_edge
+
+theorem routine_sound (next : Nat → Nat) (g : List Block) (exitOk : AbsState → Bool)
+    (h_wf : BlocksWellFormed g) (h_check : checkRoutine g exitOk = true)
+    (σ₀ τ : State) (h_run : Runs next g 0 σ₀ τ) :
+    ∃ out, exitOk out = true ∧ Holds σ₀ next τ out := by
+  simp only [checkRoutine, Bool.and_eq_true] at h_check
+  obtain ⟨h_first, h_all⟩ := h_check
+  split at h_first
+  · next b h_b =>
+      exact runs_sound σ₀ next g exitOk h_wf (List.all_eq_true.mp h_all) h_run b h_b
+        (holds_known σ₀ next σ₀ initAbs b.assume (holds_init σ₀ next) h_first)
+  · cases h_first
+
+/-- Exit condition of a routine that returns to its caller. -/
+def returnExit (regs preserves allowed : List Nat) (a : AbsState) : Bool :=
+  preserves.all (fun r => decide (a (.reg r) = .entry r)) &&
+  regs.all (fun r => decide (a (.reg r) = .entry r) || decide (r ∈ allowed))
+
+/-- Exit condition of a context switch. `save` pairs each preserved register
+with its frame slot. -/
+def switchExit (regs : List Nat) (save : List (Nat × Nat)) (allowed : List Nat)
+    (a : AbsState) : Bool :=
+  save.all (fun p =>
+    decide (a (.slot p.2) = .entry p.1) && decide (a (.reg p.1) = .next p.2)) &&
+  regs.all (fun r =>
+    decide (a (.reg r) = .entry r) || decide (r ∈ allowed) ||
+    decide (r ∈ save.map Prod.fst))
+
+theorem vasm_preserves_callee_and_pinned_regs
+    (next : Nat → Nat) (g : List Block) (regs preserves allowed : List Nat)
+    (h_wf : BlocksWellFormed g)
+    (h_check : checkRoutine g (returnExit regs preserves allowed) = true)
+    (σ₀ τ : State) (h_run : Runs next g 0 σ₀ τ)
+    (r : Nat) (h_pres : r ∈ preserves) :
+    τ (.reg r) = σ₀ (.reg r) := by
+  obtain ⟨out, h_exit, h_holds⟩ := routine_sound next g _ h_wf h_check σ₀ τ h_run
+  simp only [returnExit, Bool.and_eq_true] at h_exit
+  exact h_holds.1 _ _ (of_decide_eq_true (List.all_eq_true.mp h_exit.1 r h_pres))
+
+theorem vasm_clobbers_confined_to_declared
+    (next : Nat → Nat) (g : List Block) (regs preserves allowed : List Nat)
+    (h_wf : BlocksWellFormed g)
+    (h_check : checkRoutine g (returnExit regs preserves allowed) = true)
+    (σ₀ τ : State) (h_run : Runs next g 0 σ₀ τ)
+    (r : Nat) (h_reg : r ∈ regs) (h_mut : τ (.reg r) ≠ σ₀ (.reg r)) :
+    r ∈ allowed := by
+  obtain ⟨out, h_exit, h_holds⟩ := routine_sound next g _ h_wf h_check σ₀ τ h_run
+  simp only [returnExit, Bool.and_eq_true] at h_exit
+  have h_or := List.all_eq_true.mp h_exit.2 r h_reg
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h_or
+  cases h_or with
+  | inl h_same => exact absurd (h_holds.1 _ _ h_same) h_mut
+  | inr h_allowed => exact h_allowed
+
+theorem vasm_switch_saves_and_restores
+    (next : Nat → Nat) (g : List Block) (regs : List Nat) (save : List (Nat × Nat))
+    (allowed : List Nat) (h_wf : BlocksWellFormed g)
+    (h_check : checkRoutine g (switchExit regs save allowed) = true)
+    (σ₀ τ : State) (h_run : Runs next g 0 σ₀ τ)
+    (r s : Nat) (h_saved : (r, s) ∈ save) :
+    τ (.slot s) = σ₀ (.reg r) ∧ τ (.reg r) = next s := by
+  obtain ⟨out, h_exit, h_holds⟩ := routine_sound next g _ h_wf h_check σ₀ τ h_run
+  simp only [switchExit, Bool.and_eq_true] at h_exit
+  have h_pair := List.all_eq_true.mp h_exit.1 (r, s) h_saved
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h_pair
+  exact ⟨h_holds.1 _ _ h_pair.1, h_holds.2 _ _ h_pair.2⟩
+
+theorem vasm_switch_clobbers_confined
+    (next : Nat → Nat) (g : List Block) (regs : List Nat) (save : List (Nat × Nat))
+    (allowed : List Nat) (h_wf : BlocksWellFormed g)
+    (h_check : checkRoutine g (switchExit regs save allowed) = true)
+    (σ₀ τ : State) (h_run : Runs next g 0 σ₀ τ)
+    (r : Nat) (h_reg : r ∈ regs) (h_unsaved : r ∉ save.map Prod.fst)
+    (h_mut : τ (.reg r) ≠ σ₀ (.reg r)) :
+    r ∈ allowed := by
+  obtain ⟨out, h_exit, h_holds⟩ := routine_sound next g _ h_wf h_check σ₀ τ h_run
+  simp only [switchExit, Bool.and_eq_true] at h_exit
+  have h_or := List.all_eq_true.mp h_exit.2 r h_reg
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h_or
+  rcases h_or with (h_same | h_allowed) | h_save
+  · exact absurd (h_holds.1 _ _ h_same) h_mut
+  · exact h_allowed
+  · exact absurd h_save h_unsaved
+
+/-- Switching away and later switching back to the saved frame restores every
+preserved register. -/
+theorem vasm_switch_round_trip
+    (g : List Block) (regs : List Nat) (save : List (Nat × Nat)) (allowed : List Nat)
+    (h_wf : BlocksWellFormed g)
+    (h_check : checkRoutine g (switchExit regs save allowed) = true)
+    (next : Nat → Nat) (σ₀ τ₀ σ₁ τ₁ : State)
+    (h_away : Runs next g 0 σ₀ τ₀)
+    (h_back : Runs (fun s => τ₀ (.slot s)) g 0 σ₁ τ₁)
+    (r s : Nat) (h_saved : (r, s) ∈ save) :
+    τ₁ (.reg r) = σ₀ (.reg r) := by
+  have away := vasm_switch_saves_and_restores next g regs save allowed h_wf h_check
+    σ₀ τ₀ h_away r s h_saved
+  have back := vasm_switch_saves_and_restores _ g regs save allowed h_wf h_check
+    σ₁ τ₁ h_back r s h_saved
+  exact back.2.trans away.1
+
+/-! Register 3 is preserved in each example. Each graph carries the facts
+the checker assumes at each block. -/
+
+def kept : List (Loc × Val) := [(.reg 3, .entry 3)]
+
+def saved : List (Loc × Val) := [(.slot 0, .entry 3)]
+
+/-- Save, overwrite, then restore on one arm; `other` is the second arm. -/
+def twoArms (other : List Inst) : List Block :=
+  [⟨kept, [.copy (.slot 0) (.reg 3), .op [.reg 3] [.reg 3] id], [1, 2]⟩,
+   ⟨saved, [.copy (.reg 3) (.slot 0)], []⟩,
+   ⟨saved, other, []⟩]
+
+theorem restore_on_both_arms_accepted :
+    checkRoutine (twoArms [.copy (.reg 3) (.slot 0)])
+      (returnExit [3] [3] []) = true := by decide
+
+theorem missing_restore_on_one_arm_rejected :
+    checkRoutine (twoArms []) (returnExit [3] [3] []) = false := by decide
+
+def undeclaredWrite : List Block :=
+  [⟨kept, [.op [] [.reg 3] id], []⟩]
+
+theorem unlisted_isa_write_rejected :
+    checkRoutine undeclaredWrite (returnExit [3] [] [3]) = false := by decide
+
+def switchOne : List Block :=
+  [⟨kept, [.copy (.slot 0) (.reg 3), .loadNext (.reg 3) 0], []⟩]
+
+theorem switch_accepted :
+    checkRoutine switchOne (switchExit [3] [(3, 0)] []) = true := by decide
+
+theorem switch_fails_return_rule :
+    checkRoutine switchOne (returnExit [3] [3] []) = false := by decide
+
+end Vesper.VasmClobberSafety
+```
+]
+
 == 17. Vesper Nexus: WasmFX Sandboxes and Linear WIT Plugins
 <ch-16>
 #chapter-deck[WebAssembly Continuations, Resource Lifecycles, and Host/Guest Views]
@@ -5844,45 +6585,102 @@ Adopting Vesper in existing C and Rust codebases requires incremental module-by-
 
 During incremental migration from C or Rust, `@differential_shadow` executes the legacy foreign function inside #link(<ch-15-4>)[Section 16.4]'s 1.5 ns Hardware MPK/PKRU sandbox side-by-side with the migrated Vesper function across millions of concolic fuzz inputs, verifying bit-identical outputs and buffer mutations before retiring legacy code. For Vesper's own compiler and runtime differential testing, `crates/vesper-oracles` (`*42` arithmetic, resource, Lean, and lexer oracles) remains intentionally written in Rust so oracle bugs do not correlate with the self-hosted Vesper implementation.
 
-=== 22.2 Unified `ChoiceTape` Property Suites and Concolic `SimPulse` Fuzzing
+=== 22.2 `ChoiceTape` Property Tests and `Arbitrary`
 <ch-21-2>
-Crucible exposes `linear effect FuzzSource` (`q = linear`) backed by a monotone `ChoiceTape`. Because `FuzzSource` composes with `Region` and `SimPulse`, a single `@fuzz_prop` target works as a unit property test (`vesper test`), a coverage-guided concolic fuzzer (`vesper fuzz`), and a deterministic concurrency schedule explorer:
+A property test states something that holds for every input. `vesper test` draws inputs, runs the test on each, and reduces a failing input to a small one before it reports it. Three things make a test a property: value parameters, `@test_case` pins (#link(<ch-anvil-1>)[Section 26.1]), and drawing from the choice tape, which a test does when it is marked `@fuzz_prop` or has `FuzzSource` in its effect row.
 
 ```
-// Structured input generator drawing from Crucible's shortlex-shrinkable ChoiceTape:
+@derive(Arbitrary)
+struct Write {
+    key: u8,
+    value: u32,
+}
+
+@derive(Arbitrary)
+enum Record {
+    Put(Write),
+    Commit,
+}
+
+// The writes a log makes durable: those before its last commit.
+fn committed(in log: ChunkSeq[Record], upto: u64) -> u64 {
+    let mut durable: u64 = 0;
+    let mut staged: u64 = 0;
+    for i in 0..upto {
+        match log.try_get(i) {
+            Option::Some(record) => match record {
+                Record::Put(_) => {
+                    staged = staged +% 1;
+                },
+                Record::Commit => {
+                    durable = durable +% staged;
+                    staged = 0;
+                },
+            },
+            Option::None => {},
+        };
+    }
+    durable
+}
+
+// A later crash never loses a committed write.
+@fuzz_prop(cases = 500)
+fn prop_commits_stay_durable(in log: ChunkSeq[Record]) -> bool eff [FuzzSource] {
+    let crash = FuzzSource::draw_u64_bounded(log.len());
+    let later = FuzzSource::draw_u64_bounded(log.len());
+    FuzzSource::assume_guard(crash <= later);
+    committed(in log, crash) <= committed(in log, later)
+}
+
+// A wrong claim: every write is durable.
+@fuzz_prop
+fn prop_every_write_is_durable(in log: ChunkSeq[Record]) -> bool {
+    committed(in log, log.len()) == log.len()
+}
+```
+
+==== The choice tape
+
+Every drawn value comes from a `ChoiceTape`, a sequence of 64-bit choices. `FuzzSource` is the effect that reads it:
+
+```
 linear effect FuzzSource {
     fn draw_u64_bounded(max_inclusive: u64) -> u64;
-    fn draw_bytes[r: Region](in arena: RegionCap[r], max_len: usize) -> RegionSlice[r, u8];
+    fn draw_schedule(max_inclusive: u64) -> u64;
     fn assume_guard(cond: bool) -> Unit;
 }
-
-trait Arbitrary[r: Region] {
-    fn arbitrary(in arena: RegionCap[r]) -> Self eff [r: Region, FuzzSource];
-}
-
-// Combined stateful WAL + crash-recovery fuzz property (`0` global heap churn, shrinks inputs & schedules!):
-@fuzz_prop(concolic = true, max_runs = 1_000_000)
-fn prop_wal_crash_recovery_idempotent[P: IsaProfile]()
-    -> Result[Unit, WalError] eff [FuzzSource, Isa[P], Fail[WalError]]
-{
-    Region::scoped(256.kib(), |cap scratch| {
-        let raw_payload = FuzzSource::draw_bytes(in scratch, 4096);
-        let crash_after_sqe = FuzzSource::draw_u64_bounded(8);
-        let schedule_seed = FuzzSource::draw_u64_bounded(0xFFFF_FFFF_FFFF_FFFF);
-
-        // Runs unmodified production WAL commit under SimPulse with injected NVMe torn-write fault:
-        let sim_outcome = SimPulse::run_seeded(schedule_seed, crash_after_sqe, || {
-            let mut store = MemNvmeStorage::with_region(in scratch);
-            let tx: WriteTxn = store.begin_txn(4096);
-            match store.stage_and_commit_checked[P](sink tx, in raw_payload) {
-                Ok(receipt) => store.verify_recovered_slot(receipt.wal_slot, in raw_payload),
-                Err(_io_fault) => store.verify_zero_orphaned_pages(),
-            }
-        });
-        sim_outcome
-    })
-}
 ```
+
+`draw_u64_bounded` returns a value from `0` to `max_inclusive`. `draw_schedule` does the same on a second channel, for choices about interleaving, so that shrinking a value does not move a schedule choice. `assume_guard(false)` discards the case. A test that calls these operations declares `FuzzSource` in its row; the runner adds it to a property's row when the test only takes parameters.
+
+==== `Arbitrary`
+
+A type that has a drawn value conforms to `Arbitrary`, and `arbitrary_value` returns one:
+
+```
+trait Arbitrary {
+    fn arbitrary() -> Self eff [FuzzSource];
+}
+
+fn arbitrary_value[T: Arbitrary]() -> T eff [FuzzSource];
+```
+
+The integer scalars up to 64 bits (`u8` to `u64`, `i8` to `i64`), `bool`, `String` (ASCII text), `Option[T]`, `Result[T, E]`, tuples of two to four elements and `ChunkSeq[T]` conform. `@derive(Arbitrary)` gives a struct or an enum its conformance: each field is drawn in order, and an enum draws the variant first. A type parameter that a field mentions must conform, and a field whose type does not conform is `E0616`. A recursive enum lists its non-recursive variants first when drawing, so that a choice of `0` ends the recursion. A type can instead implement the trait itself, to draw only the values that its invariants allow. A module that declares its own `Arbitrary`, `FuzzSource` or `arbitrary_value` gets none of these items.
+
+==== Running, shrinking and reports
+
+A property parameter is `name: Type`, with an `in`, `inout` or `sink` marker or none, and `Type` conforms to `Arbitrary`; a property has no type parameters. `vesper test` runs 64 cases, or the `cases` of the attribute. A new draw over a wide range often takes an edge: `0`, the maximum or a small number. A case fails when it returns `false` or `Err(_)`, or stops with an error. A discarded case, or one that runs out of fuel, does not count, and a property whose every case is discarded fails.
+
+A failing tape is shrunk in shortlex order: runs of choices are removed, which drops sequence elements and fields, and single choices are lowered toward `0`. Every candidate is a tape, so every shrunk input is one that the generators can draw, including inputs of a hand-written `Arbitrary`. The report shows the arguments drawn from the smallest failing tape and writes a replay capsule:
+
+```
+wal.ves:44:1: FAIL prop_every_write_is_durable (property 'prop_every_write_is_durable' returned false; counterexample=([Put(Write { key: 0, value: 0 })])) [crucible]
+  replay capsule: target/anvil/prop_every_write_is_durable.vchrono
+```
+
+A property with no parameters reports its choices instead. `@test_case` pins apply to properties whose parameters are all scalars and that draw nothing else.
+
+`vesper fuzz` does not run `@fuzz_prop` targets (#link("https://github.com/robot-head/vesper/issues/8961")[issue 8961]).
 
 === 22.3 Incremental Rust/C Migration (`vesper migrate`) and MPK Differential Shadowing
 <ch-21-3>
@@ -6723,7 +7521,7 @@ Anvil groups source tests by signature and defines two further scopes for public
     [Shared JIT module + guarded `VirtualArena` (`--engines all` parity)],
     [`ObligationLedger` zero-leak diff (`SecretSlot`, `Session`, `IoUring`); CAS `VerdictKey` cache.],
     [*2. Property (`Property`)*],
-    [`1+` value params or `@test_case(...)` pins],
+    [`1+` value params, `@test_case(...)` pins, `@fuzz_prop`, or `FuzzSource` in the row],
     [*Crucible* `ChoiceTape` + coverage solver + shortlex shrinker],
     [Replays `@test_case` pins first; seals shrunk `.vchrono` capsule on failure.],
     [*3. Simulation (`SimPulse`)*],
@@ -7027,7 +7825,7 @@ fn main() -> u64 {
     columns: (14%, 34%, 52%),
     align: (left, left, left),
     table.header([*Chapter*], [*Subsystem*], [*Package, Implementation Boundary, and Security / Hardware Guarantees*]),
-    [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`crates/vesper-silicon/vesper`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
+    [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`packages/vesper-silicon`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`packages/vesper-ebpf` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
     [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
     [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
@@ -7041,7 +7839,7 @@ fn main() -> u64 {
 <ch-24>
 #chapter-deck[Bare-Metal Execution, Device Registers, Interrupt Guards, DMA, and Stack Bounds]
 
-*Vesper Silicon* (`@vesper/silicon`, self-hosted in `crates/vesper-silicon/vesper`) targets bare-metal kernels, firmware, and device drivers on ARM Cortex-M, Cortex-A, RISC-V, and `x86_64`. Explicit allocation and I/O capabilities let freestanding modules run without a hosted standard library. The contracts cover static SRAM fibers, stack bounds, LIFO interrupt guards, `@svd_pac` device registers, and DMA and page-table ownership. Hardware and runtime assumptions remain outside the type system.
+*Vesper Silicon* (`@vesper/silicon`, self-hosted in `packages/vesper-silicon`) targets bare-metal kernels, firmware, and device drivers on ARM Cortex-M, Cortex-A, RISC-V, and `x86_64`. Explicit allocation and I/O capabilities let freestanding modules run without a hosted standard library. The contracts cover static SRAM fibers, stack bounds, LIFO interrupt guards, `@svd_pac` device registers, and DMA and page-table ownership. Hardware and runtime assumptions remain outside the type system.
 
 === 27.1 Bare-Metal, MMIO, Interrupt, and DMA Safety Guarantees
 <ch-24-1>
@@ -7192,7 +7990,7 @@ theorem step_conserves_total (op : Op) (s : State) :
 
 === 27.5 Static Stack-Depth Analyzer and MMIO Verifier (`@vesper/silicon`)
 <ch-24-5>
-`@vesper/silicon` (`crates/vesper-silicon/vesper`) implements the SVD/Devicetree register model, `@svd_pac` mixed-access (`W1C`/`RC`/`RW`) hazard checks, and the Stage 5 call-graph worst-case stack-depth (WCSD) verifier. Over emitted `MachineFrameInfo` records (`frame_bytes`, direct `callees`, `has_indirect_call`, `suspends_fiber`), memoized depth-first traversal rejects recursion cycles (`UnboundedRecursionInFreestanding`), unannotated indirect calls (`IndirectCallWithoutStackBound`), fiber suspension reachable from `@isr` roots (`SuspensionForbiddenInIsr`), and entry points whose cumulative frame depth plus architecture exception-frame reserve exceeds `@stack_limit`.
+`@vesper/silicon` (`packages/vesper-silicon`) implements the SVD/Devicetree register model, `@svd_pac` mixed-access (`W1C`/`RC`/`RW`) hazard checks, and the Stage 5 call-graph worst-case stack-depth (WCSD) verifier. Over emitted `MachineFrameInfo` records (`frame_bytes`, direct `callees`, `has_indirect_call`, `suspends_fiber`), memoized depth-first traversal rejects recursion cycles (`UnboundedRecursionInFreestanding`), unannotated indirect calls (`IndirectCallWithoutStackBound`), fiber suspension reachable from `@isr` roots (`SuspensionForbiddenInIsr`), and entry points whose cumulative frame depth plus architecture exception-frame reserve exceeds `@stack_limit`.
 
 
 == 28. Vesper eBPF: Kernel and XDP Programs with Pre-Flight Checks
@@ -8477,7 +9275,7 @@ theorem bbrv3_edt_launch_monotonic (prev now delay : Nat)
 
 === 35.5 RFC 9000 Packet-Number Decoder, BBRv3 Pacer, and UMEM Ring Verifier (`@vesper/warp`)
 <ch-32-5>
-Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-umem`, and the TCP sources in `tools/warp-oracles/vesper-warp-tcp/vesper`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
+Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-tcp`, and `vesper-warp-umem`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
 
 
 == 36. Vesper Prism: HTTP/2/3 and WebSocket Service Contracts

@@ -12,6 +12,12 @@ can fail.
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
 | Engines that run whole worlds (`@vesper/kinetic`) | scenes: the words that built an engine, the operations applied to it and the bytes it produced | `tests/executable/kinetic-engines` and `tests/executable/kinetic-diff`, built into executables |
 | Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
+| Devicetree reading (`@vesper/silicon-host`) | the digest of the text that each fixture blob, and each blob with patched bytes, reads as; the blobs themselves | `tests/executable/silicon-devicetree`, built into an executable |
+| RISC-V interrupt controllers (`@vesper/silicon-host`): PLIC, APLIC, IMSIC and CLINT routing, delivery and guest files | the digest and length of the transcript of each seeded run over a devicetree fixture; the fixtures | `tests/executable/silicon-intc`, built into an executable |
+| RISC-V interrupt controllers against QEMU (`@vesper/silicon-host`) | register scripts and what QEMU 8.2.2 printed for them; the devicetrees of the three boards; the bare-metal interpreter that runs a script on QEMU | `tests/executable/silicon-aia`, built into an executable |
+| Accessor generator and register hazard checker (`@vesper/silicon-host`) | the generated accessor modules of four RP2040 peripherals; the digest and length of the findings of a trace over every register of the device; the vendor SVD | `tests/executable/silicon-pac`, built into an executable |
+| Hardware models (`@vesper/silicon-host`): SVD registers, SPI typestate, DMA, caches, page frames and interrupt masking | the digest and length of the transcript of each scripted section; the SVD files and devicetree the scripts read | `tests/executable/silicon-models`, built into an executable |
+| Quarry storage (`@vesper/quarry-store` and the catalog, store log, tree and transaction table packages under it) | scripts for each package's probe, the store's opening with crash images written in by `poke` lines, and the transcript of each | `tests/executable/quarry-store`, built into an executable that builds the probes with `$VESPER` |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`
@@ -104,6 +110,38 @@ A golden larger than that stays one package when its `main` reads it from `$VESP
 time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper sim` rows of the
 scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
 its 706 record and replay session rows.
+
+## Libraries joined from fragments
+
+The Warp connection-shard, TCP and timing-wheel libraries under
+`packages/vesper-warp-{shard,tcp,wheel}/src` are each written as several files
+that are joined as one text (`vesper fmt` formats a bounded number of tokens
+per file), so the files are no package a replay can depend on. A replay of such
+a library holds:
+
+- `join.txt`, the files to join in order, one repository path a line;
+- `glue/main.ves`, the replay glue, which calls the library's functions and
+  types by name, as if they were in its own file;
+- `mutants.json`, as for any library replay.
+
+`aspect acceptance test-goldens` writes the files of `join.txt` and then
+`glue/main.ves` to `src/main.ves` (a file Git ignores) before each run of the
+package, and again after it restores a mutated file. A change to a listed
+file selects the replay on a pull request.
+
+The Warp replays, `tests/executable/warp-*`, are written by hand instead of
+recorded. Each is built into an executable whose exit status is the number of
+the first check that fails, carries a `data/<name>.live` marker, and lists in
+`mutants.json` edits that must make the program exit non-zero. A file that
+several of them share is named in each `join.txt`
+(`tests/executable/warp-common/splitmix.ves`,
+`tests/executable/warp-tcp-common/peer.ves`).
+
+`aspect acceptance test-warp-alloc` checks that the three warmed libraries
+allocate nothing. It joins each `tests/native/warp-alloc/<name>` the same way,
+builds it as a library with `--alloc-stats`, and links it into the driver
+package beside them, which compares the allocations of a run that only warms up
+with those of a run with many more rounds.
 
 ## Re-recording the Ignis replay
 
@@ -317,6 +355,11 @@ The 42 alias calls and 53 language calls include multi-package fixtures.
 The value enum import uses a relative path to a sibling package so the
 replay can restore both packages in one scratch directory.
 
+`tests/cli/silicon-linear` checks what the compiler says to packages that use
+`@vesper/silicon-host`. One program that consumes every guard, frame and
+transfer must be accepted. A dropped or reused one, and an operation that a
+register or SPI handle does not have, must be rejected.
+
 `tests/cli/regions` checks allocation and rewind, region arguments,
 payload ownership and sequence growth. It also checks capability names
 in documentation and interfaces, lint spans and file contents after
@@ -348,6 +391,9 @@ single-file builds, and `build --lib` with its interface and binding.
 `tests/cli/stage2-exe-7` replays `vesper check --json` and `vesper run` of the continuation fission example and its 28 variants (rejected loans, reapers and projections, forwarded and stateful handlers). No Rust compiler answers these sources, so the rows come from the Stage 2 compiler of bootstrap release 1; an image build of the three valid ones is not recorded.
 `tests/cli/cross-vsys` is not a recording either: it builds each `.vsys` fixture of `tests/fixtures/stage2_executable` for `x86_64`, `aarch64` and `riscv64` Linux and for `aarch64` macOS, which the host's `cc` cannot link, with the test program itself as the `--linker`. `data/links.golden` holds, per build, the arguments of every compile and of the link (directories dropped) and the first 20 bytes of the linked object, which name its format and machine.
 `tests/cli/windows-unwind` is not a recording: it emits each `tests/fixtures/stage2_executable` fixture as an `x86_64-pc-windows-msvc` object with the compiler under test and checks the Win64 exception metadata of the object (every `.pdata` row and `.xdata` unwind record must describe the prologue bytes it covers, every global function must be covered, every indirect call must go through a local cell), then requires hand-damaged copies of one object to be refused. `goldens.axl` runs it with the other command-line packages because `data/fixtures.golden` lists the fixtures.
+`tests/cli/tempest` builds the Tempest coordinator and replica packages and runs the live swarm for
+3, 5 and 7 nodes with seeds 0 to 63 and `u64::MAX`; a row holds the report on standard output and
+the hash of the history file.
 `tests/cli/std-driver` is not a recording: it runs the sample I/O driver (`crates/vesper-std-driver/vesper`) over `@vesper-std/fs`, `process` and `env` on the sources under `data/tree`, with the test program itself as the compiler the driver spawns, and compares the report with `data/report.golden`. The Platforms macOS and Windows jobs run it too.
 The packages `tests/cli/extra-1`, `extra-2`, `extra-3`, `extra-4` and
 `exec-1` hold the rows that the other packages lack. A test whose rows change
