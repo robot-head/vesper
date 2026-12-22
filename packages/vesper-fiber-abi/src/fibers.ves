@@ -8,6 +8,7 @@
 //! ids and evidence identities are unique within their `Fibers` too. A fiber
 //! that is not destroyed keeps its memory.
 
+use @vesper/fiber-stack::{ADDRESS_IN_USE, RESERVED, copy_out, page_bytes, release, reserve};
 use self::{fiber_main, first_frame, park, swap_stacks};
 
 /// What a start, resume or cancel reports.
@@ -64,12 +65,6 @@ pub const DEFAULT_STACK_BYTES: u64 = 262144;
 const MIN_STACK_PAGES: u64 = 4;
 /// Sizes above this are refused before any arithmetic on them: 256 TiB.
 const MAX_BYTES: u64 = 281474976710656;
-
-const PROT_NONE: i32 = 0;
-const PROT_READ_WRITE: i32 = 3;
-const NO_FD: i32 = -1;
-/// What `mmap` returns when it fails: -1 as an address.
-const MAP_FAILED: u64 = 18446744073709551615;
 
 const WORD_BYTES: u64 = 8;
 const HALF_RANGE: u64 = 4294967296;
@@ -238,10 +233,6 @@ fn read_half(address: u64) -> u64 eff [Ffi[FiberSys]] {
     read_word(address) & HALF_MASK
 }
 
-fn page_bytes() -> u64 eff [Ffi[FiberSys]] {
-    FiberSys::sysconf(FiberSys::PAGE_SIZE_NAME)
-}
-
 fn next_serial(inout fibers: Fibers) -> u64 {
     fibers.serial = fibers.serial +% 1;
     fibers.serial
@@ -277,40 +268,17 @@ fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
     Result::Ok(Stack { map: 0, map_len: len +% page +% page, base: 0, len })
 }
 
-fn reserve(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi[FiberSys]] {
-    let exact = if at == 0 {
-        0i32
-    } else {
-        FiberSys::MAP_EXACT_FLAG
-    };
-    let (map, errno) = FiberSys::mmap(
-        at,
-        plan.map_len,
-        PROT_NONE,
-        FiberSys::MAP_STACK_FLAGS | exact,
-        NO_FD,
-        0,
-    );
-    if map == MAP_FAILED {
-        let error = if widen_u64(errno) == FiberSys::EEXIST {
+fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi[FiberSys]] {
+    let (map, outcome) = reserve(at, plan.map_len, page, plan.len);
+    if outcome != RESERVED {
+        let error = if outcome == ADDRESS_IN_USE {
             ERROR_BASE_IN_USE
         } else {
             ERROR_OUT_OF_MEMORY
         };
         return Result::Err(error);
     }
-    if at != 0 && map != at {
-        let _ = FiberSys::munmap(map, plan.map_len);
-        return Result::Err(ERROR_BASE_IN_USE);
-    }
-    let base = map +% page +% page;
-    let (context_page, _) = FiberSys::mprotect(map, page, PROT_READ_WRITE);
-    let (usable, _) = FiberSys::mprotect(base, plan.len, PROT_READ_WRITE);
-    if context_page != 0 || usable != 0 {
-        let _ = FiberSys::munmap(map, plan.map_len);
-        return Result::Err(ERROR_OUT_OF_MEMORY);
-    }
-    Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })
+    Result::Ok(Stack { map, map_len: plan.map_len, base: map +% page +% page, len: plan.len })
 }
 
 /// An address free to hold a fixed stack of `stack_bytes` (0 is the default
@@ -319,12 +287,12 @@ fn reserve(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi[Fiber
 pub fn fiber_free_fixed_base(inout fibers: Fibers, stack_bytes: u64) -> u64 eff [Ffi[FiberSys]] {
     let page = page_bytes();
     let probe = match stack_plan(stack_bytes, page) {
-        Result::Ok(plan) => reserve(plan, 0, page),
+        Result::Ok(plan) => reserve_stack(plan, 0, page),
         Result::Err(error) => Result::Err(error),
     };
     match probe {
         Result::Ok(stack) => {
-            let _ = FiberSys::munmap(stack.map, stack.map_len);
+            release(stack.map, stack.map_len);
             stack.map
         },
         Result::Err(error) => {
@@ -491,7 +459,7 @@ pub fn fiber_create(
         return 0;
     }
     let reserved = match stack_plan(stack_bytes, page) {
-        Result::Ok(plan) => reserve(plan, fixed_base, page),
+        Result::Ok(plan) => reserve_stack(plan, fixed_base, page),
         Result::Err(error) => Result::Err(error),
     };
     let stack = match reserved {
@@ -505,7 +473,7 @@ pub fn fiber_create(
     if data_bytes != 0 {
         data = FiberSys::calloc(1, data_bytes);
         if data == 0 {
-            let _ = FiberSys::munmap(stack.map, stack.map_len);
+            release(stack.map, stack.map_len);
             fibers.error = ERROR_OUT_OF_MEMORY;
             return 0;
         }
@@ -561,7 +529,7 @@ pub fn fiber_create(
 }
 
 fn release_stack(record: Record) eff [Ffi[FiberSys]] {
-    let _ = FiberSys::munmap(record.map, record.map_len);
+    release(record.map, record.map_len);
 }
 
 /// Switch onto the fiber's stack until it parks or exits, answering its park
@@ -749,7 +717,7 @@ pub fn fiber_data_read(in fibers: Fibers, handle: u64, offset: u64, inout buf: S
         return EFAULT;
     }
     if !buf.is_empty() {
-        let _ = FiberSys::copy_out(record.data +% offset, inout buf);
+        copy_out(record.data +% offset, inout buf);
     }
     OK
 }
@@ -811,7 +779,7 @@ pub fn entry_data_read(ctx: u64, offset: u64, inout buf: Slice[u8]) -> u64 eff [
         return EFAULT;
     }
     if !buf.is_empty() {
-        let _ = FiberSys::copy_out(read_word(ctx +% AT_DATA_BASE) +% offset, inout buf);
+        copy_out(read_word(ctx +% AT_DATA_BASE) +% offset, inout buf);
     }
     OK
 }
