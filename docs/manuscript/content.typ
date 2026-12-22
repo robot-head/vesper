@@ -81,13 +81,13 @@ Read Chapters 1–5 for the core notation, then follow the chapter links for ind
     [5-stage self-hosted compiler (`packages/vesper-front`, `vesper-ast`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, and `vesper-native-backend`), *Lean 4 Proof Extractor* (`packages/vesper-lean-extract`), *Verified Bootstrap & DDC* (Wasm seed, `packages/vesper-verified-codegen`, independent Rust auditor `vesper-codegen-verified`, and `crates/vesper-oracles`), *Vesper Loom* (`vesper-loom-*` packages and `.vsys` Wasmtime sandbox), and *SemVer Variance* (`@vesper/semver`).],
     [*Part III: Core Runtime Substrates*],
     [#link(<part-3>)[Chapters 13--17]],
-    [*Strata* regions, slabs & `tiled(N)` AoSoA (`@vesper/alloc`), *Vector* portable & scalable SIMD (`@vesper/simd`), *Pulse* fiber runtime & `SimPulse` (`.vsys` `io_uring`/epoll/kqueue/IOCP + Vesper scheduler, `@vesper/simpulse`), *Bridge* `wire struct`, `.vsys` & MPK FFI (`vesper-ffi`, BLAKE3 C), and *Nexus* WasmFX & linear WIT plugins (`.vsys` Wasmtime C API, `vesper-nexus`).],
+    [*Strata* regions, slabs & `tiled(N)` AoSoA (`@vesper/alloc`), *Vector* portable & scalable SIMD (`@vesper/simd`), *Pulse* fiber runtime & `SimPulse` (`.vsys` `io_uring`/epoll/kqueue/IOCP + Vesper scheduler, `@vesper/simpulse`), *Bridge* `wire struct`, `.vsys` & MPK FFI (`@vesper/bridge`, `@vesper/vsys`), and *Nexus* WasmFX & linear WIT plugins (`.vsys` Wasmtime C API, `@vesper/nexus`).],
     [*Part IV: Developer & Verification Tooling*],
     [#link(<part-4>)[Chapters 18--26]],
     [*Lens* incremental LSP (`packages/vesper-lsp*` with Vesper memo tables), *Stylus & Lint* (`vesper-fmt`, `vesper-lint`), *Codex* living docs & JIT doctests (`packages/vesper-doc*`), *Chroma* semantic highlighting & cards (`vesper-highlight`), *Crucible* concolic fuzzing & C/Rust lifting (`vesper-crucible`), *Chrono* flight recorder (`.vsys` perf/ptrace, `vesper-chrono`), *Metronome* PMU benchmarking (`.vsys` `perf_event_open`, `vesper-bench`), *Tempest* distributed model and history checking, and *Anvil* integration testing (`packages/vesper-test-runner`).],
     [*Part V: OS, Kernel, Crypto & Enclaves*],
     [#link(<part-5>)[Chapters 27--31]],
-    [*Silicon* bare-metal kernels, `@svd_pac` MMIO & LIFO `IrqGuard` (`@vesper/silicon`), *eBPF* pre-flight verifier & XDP (`packages/vesper-ebpf-backend`, `@vesper/ebpf`), *Aether* PVH unikernels & UFFD KVM microVMs (`.vsys` KVM/userfaultfd, `vesper-aether`), *Vault* constant-time AEAD & PQ KEM (`@vesper/vault` + `vesper-crypto-sys` C-ABI shim), and *Aegis* TDX/SEV-SNP/CCA enclaves (`@vesper/aegis`).],
+    [*Silicon* bare-metal kernels, `@svd_pac` MMIO & LIFO `IrqGuard` (`@vesper/silicon`), *eBPF* pre-flight verifier & XDP (`packages/vesper-ebpf-backend`, `@vesper/ebpf`), *Aether* PVH unikernels & UFFD KVM microVMs (`.vsys` KVM/userfaultfd, `packages/vesper-aether-*`), *Vault* constant-time AEAD & PQ KEM (`@vesper/vault` + `vesper-crypto-sys` C-ABI shim), and *Aegis* TDX/SEV-SNP/CCA enclaves (`@vesper/aegis`).],
     [*Part VI: Data, Net, Web, Consensus & DB*],
     [#link(<part-6>)[Chapters 32--39]],
     [*Wire & Json* arena serde & SIMD JSON (`@vesper/serde`), *Grammar* non-malleable binary/Arrow IPC codecs (`@vesper/grammar`), *Beacon* TraceContext & OTLP-Arrow (`@vesper/beacon`), *Warp* `AF_XDP` QUIC/TCP & BBRv3 (`@vesper/warp`, `.vsys` `AF_XDP` rings, `vesper-warp-tls` C-ABI shim), *Prism* HTTP/2/3 & WebSockets (`@vesper/prism`, self-hosted), *Chorus* choreographic RDMA consensus (`@vesper/chorus`, self-hosted), *Quarry* hermetic SQL (`@vesper/quarry`), and *Flux* DBSP streams (`@vesper/flux`).],
@@ -322,7 +322,7 @@ Item           ::= Vis? ( StructDecl | EnumDecl | QuotientDecl | TypeAliasDecl
                         | EffectDecl | TraitDecl | ImplDecl | ModelDecl
                         | MeasureDecl | SugarDecl | MacroDecl | FnDecl
                         | GenFnDecl | ConstDecl )
-                 | EffectAliasDecl | ItemSugar ;
+                 | EffectAliasDecl | CapabilityDecl | ItemSugar ;
 ItemSugar      ::= LowerIdent PhraseHead* SugarGroup ;   (* `test "name" { ... }` *)
 Vis            ::= 'pub' ;
 
@@ -375,6 +375,7 @@ TypeAliasDecl  ::= 'type' UpperIdent TypeParams? '=' Type ';' ;
 EffectDecl     ::= ModeSpec? 'effect' UpperIdent TypeParams? '{' EffectOp* '}' ;
 EffectAliasDecl::= 'effect' 'alias' UpperIdent '=' '[' EffectAliasRow? ']' ';' ;
 EffectAliasRow ::= EffInst ( ',' EffInst )* ','? ;
+CapabilityDecl ::= 'pub' 'capability' UpperIdent '=' EffInst ';' ;
 EffectOp       ::= 'fn' LowerIdent TypeParams? '(' ParamList? ')' ( '->' Type )? ';' ;
 
 TraitDecl      ::= 'trait' UpperIdent TypeParams? '{' TraitItem* '}' ;
@@ -686,6 +687,8 @@ In the second form, one variant `V(P)` carries a payload and every other is `@se
 *Float kinds.* `f32` and `f64` are IEEE 754 binary32 and binary64 under the contract `vesper.float.ieee754/1`; there are no implicit conversions between them or with integers, and no fast-math rewriting. `+`, `-`, `*`, `/`, `sqrt` and `fma` are correctly rounded (round to nearest, ties to even), `%` is the truncated remainder of C `fmod` (exact), and every float operation is total: overflow, division by zero and invalid operations produce infinities and NaNs, never failures. An unsuffixed float literal has type `f32` where its context expects `f32` and `f64` otherwise. In an `f32` context it rounds from the decimal literal's `f64` value. An explicit `f32` suffix rounds directly from the decimal value. The generic intrinsics `sqrt`, `abs`, `floor`, `ceil`, `round` (ties away from zero), `trunc`, `min`, `max` (IEEE 754-2019 `minimum`/`maximum`: NaN propagates, `-0 < +0`) and `fma` take operands of one float kind. Conversions are explicit: `widen_f32`/`widen_f64` are accepted only when exact (`f32` to `f64`, integers of at most 16 bits to `f32`, at most 32 bits to `f64`); `nearest_f32`/`nearest_f64` round any integer or float to nearest, ties to even; `narrow_k(x)` of a float truncates toward zero and raises `Fail[ArithOverflow]` on a NaN or an out-of-range value; `saturating_k(x)` truncates, clamps to `k`'s range and maps NaN to zero; `to_bits_f32`/`to_bits_f64` and `from_bits_f32`/`from_bits_f64` reinterpret exactly. The inherent forms `x.to_bits()` and `f32::from_bits(bits)` or `f64::from_bits(bits)` use the corresponding unsigned kind, `u32` or `u64`. They preserve every bit, including the sign of zero and NaN payloads. The bit pattern of a NaN result is unspecified, except in a program with an `eff [DetFloat]` function, where the result of every arithmetic operation, `sqrt`, `fma`, `min`, `max`, rounding and width conversion is the canonical quiet NaN (`0x7fc00000`, `0x7ff8000000000000`); negation, `abs`, `%` and bit reinterpretation preserve payloads. The transcendental functions `exp_f64`, `ln_f64`, `sin_f64`, `cos_f64` and their `f32` counterparts are ordinary Vesper source functions (ports of fdlibm, the `f32` versions evaluate in `f64` and round once) added to a module that uses them, so every backend computes the same bits on every target without calling libm. They are within 1 ulp of the exact result; `sin` and `cos` use a three-part Cody-Waite reduction for `|x| < 2^20 * pi/2` and fall back to 1344-bit Payne-Hanek range reduction for `|x| >= 2^20 * pi/2`, preserving <= 1 ulp accuracy across all finite `f64` and `f32` arguments and IEEE 754 special values. They carry `DetFloat` and `Realtime` implicitly so that such code may call them. Lean extraction models `f32` as `Float32` and `f64` as `Float` for the basic operations and comparisons, and refuses the intrinsics with a typed diagnostic.
 
 *Effect-row aliases.* `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` names a closed row in the declaring module. Use its name as a row entry, as in `eff [CheckEff | r]`. Expansion preserves the order, labels and type arguments of the member instances. An alias may reference later aliases in its module, and `effect alias Pure = [];` expands to no instances. Alias references take no label or arguments. Duplicate names, recursive expansions and using a row alias as a single `handle` effect are errors.
+
+*Capability aliases.* `pub capability Fs = Ffi[os];` in a package's root module gives the foreign module `os` a domain name that other packages import. The target is `Ffi[module]` or another capability of the same module, as in `pub capability Disk = Fs;`. After `use @vesper-std/fs::{Fs};`, the row `eff [Fs]` means `eff [Ffi[os]]`; `pub use` re-exports the name. A capability takes no label or type arguments, stands only in an effect row or a manifest's capability strings, and is not a type. A private `capability`, one outside the root module and any other target are errors.
 
 *Associated type projections.* `[T as Trait[U]]::Assoc` selects the associated type named by that trait and its arguments for `T`. The current frontend also accepts the legacy `<T as Trait[U]>::Assoc` spelling. The bracketed form can appear within another type, as in `[[T as Trait[U]]::Assoc; 4]`.
 
@@ -2574,7 +2577,7 @@ The compiler packages form these layers:
 + *Verified backend:* `packages/vesper-verified-codegen`, which emits certified `x86_64`, `AArch64`, and `RV64` code.
 + *Vesper-native backend:* Register allocation and instruction selection over the builder interface in `packages/vesper-cranelift-native`, with `x86_64` and `AArch64` machine encoders and ELF, Mach-O, and COFF object writers in `packages/vesper-native-backend`.
 
-A Vesper replacement for Rust code in a crate becomes the default, and the Rust it replaces is deleted, once it has full function and zero differential discrepancies across its test and corpus suites (`aspect ci flip-gate`). Speed relative to the Rust code is recorded, not enforced. `.aspect/rust-census.axl` records the status of every crate. OS and C-library subsystems (`vesper-aether`, `vesper-chrono`, `vesper-ignis-vulkan`, `vesper-ffi`, `vesper-fiber-abi`, `vesper-warp-umem`, `vesper-pulse`, `vesper-nexus`, `vesper-forge-runner`, `vesper-loom-sandbox`, `vesper-aura-gtk`, `vesper-bench-pmu`, `vesper-loom-admission`) call C and kernel APIs directly through `.vsys` declarations without Rust wrappers.
+A Vesper replacement for Rust code in a crate becomes the default, and the Rust it replaces is deleted, once it has full function and zero differential discrepancies across its test and corpus suites (`aspect ci flip-gate`). Speed relative to the Rust code is recorded, not enforced. `.aspect/rust-census.axl` records the status of every crate. OS and C-library subsystems (`vesper-aether-*`, `vesper-chrono`, `vesper-ignis-vulkan`, `vesper-fiber-abi`, `vesper-warp-umem`, `vesper-pulse`, `vesper-forge-runner`, `vesper-loom-sandbox`, `vesper-aura-gtk`, `vesper-bench-pmu`, `vesper-loom-admission`) call C and kernel APIs directly through `.vsys` declarations without Rust wrappers.
 
 Two kinds of Rust remain by design:
 
@@ -3180,6 +3183,33 @@ A private import with `as` can alias a submodule when lookup finds no item with 
 *Re-exports.* `pub use` binds names like `use` and exposes them as items of the importing module; chains of re-exports resolve to the original item. A library package exports the `pub` functions of its root module, so re-exporting a submodule or dependency function from the root (`pub use self::frontier::{advance, merge as frontier_merge};`) exports `vesper_<library>_advance` and `vesper_<library>_frontier_merge`. Each re-exported item has one exported name; re-exporting it twice from the root raises `E0113`. Non-re-exported submodule items stay internal under collision-free internal names.
 
 Each resolved node in `Loom.lock` records four cryptographic anchors: `source_blake3` (unpacked source Merkle digest), `interface_mif` (`mif:blake3:...` digest of exported types, `ModeVec` bounds, projections, refinements, and effect rows), `effective_capabilities` (verified transitive effect set), and `provenance` (Sigstore Rekor index, `Lila` builder signatures, and `.olean` certificate digest).
+
+A top-level `vsys_artifact` array records the digest of each prebuilt foreign archive that a `sys module` (`[vsys.<name>]`) links. Each row names the `package` and its `module`, the `target` triple, the `kind` (`static` or `bundled`), the `archive` file name and the `blake3` digest of the file's bytes, as 64 lower-case hex digits. `vesper resolve --locked` refuses a row that names a package the lock does not select, a path in place of a file name, a placeholder of all zeros, or an archive that already has a row. `check_vsys_artifact` of `@vesper/loom-admission` admits archive bytes only when a row records their digest.
+
+```json
+"vsys_artifact": [
+  {
+    "package": "@vesper/lz4-sys",
+    "module": "lz4",
+    "target": "x86_64-unknown-linux-gnu",
+    "kind": "static",
+    "archive": "liblz4.a",
+    "blake3": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  }
+]
+```
+
+`vesper audit` reports what each capability alias in a locked manifest stands for. It reads the root module (`src/lib.ves`, else `src/main.ves`) of each root package beside the snapshot and of each package reached from it by `path` dependencies. A capability string of a package's ceiling, dependency grants or features that names a capability of that package or of one it depends on is listed under `capabilities` with the leaves `Ffi[@package::module]` it grants. When several of those packages declare the name, all their leaves are listed.
+
+```json
+"capabilities": [
+  {
+    "package": "@acme/app",
+    "capability": "Fs",
+    "grants": ["Ffi[@vesper-std/fs::os]"]
+  }
+]
+```
 
 === 11.4 `vesper` Toolchain CLI Surface
 <ch-10-4>
@@ -3998,7 +4028,7 @@ Whenever `vesper semver` or `vesper publish` finds $I_(upright("new")) prec.curl
     [#link(<ch-12>)[Chapter 13]], [Vesper Strata (Memory & AoSoA)], [`@vesper/alloc` / `@vesper-std/collections` (OS page syscalls via `.vsys`): `eff [r: Region]`, `ShardSlab`, `VirtualArena`, `@fip`, `tiled(N) struct`],
     [#link(<ch-13>)[Chapter 14]], [Vesper Vector (Portable & Scalable SIMD)], [`@vesper/simd`: `eff [Isa[P]]`, fixed-width `Vec[T, N]`, second-class `VVec`, Lean 4 lane-equivalence models],
     [#link(<ch-14>)[Chapter 15]], [Vesper Pulse (Async Fibers & `SimPulse`)], [`@vesper/pulse` (`io_uring`/epoll/kqueue/IOCP via `.vsys`, `vesper-fiber-abi` asm, `@vesper/simpulse`): `Pulse::scope`, DMA, `EvidenceVector`],
-    [#link(<ch-15>)[Chapter 16]], [Vesper Bridge (Zero-Copy Wire & FFI)], [`@vesper/ffi` (Vesper runtime & layout verifier over `.vsys`): `wire struct`, `ForeignVal[T]`, MPK/POE fault-isolation fence],
+    [#link(<ch-15>)[Chapter 16]], [Vesper Bridge (Zero-Copy Wire & FFI)], [`@vesper/bridge` (Vesper runtime & layout verifier over `.vsys`): `wire struct`, `ForeignVal[T]`, MPK/POE fault-isolation fence],
     [#link(<ch-16>)[Chapter 17]], [Vesper Nexus (WasmFX & WIT Plugins)], [`@vesper/nexus` (Wasmtime C API via `.vsys`, `@vesper/wit-component`): `cont.new`/`resume`, `WitOwn[T]`, per-tenant memory views],
   ),
   kind: table,
@@ -4640,7 +4670,7 @@ In the self-hosted runtime, `@vesper/simpulse` is pure Vesper, `vesper-fiber-abi
 <ch-15>
 #chapter-deck[Wire Layouts, Binding Declarations, Foreign Values, and Isolation Boundaries]
 
-*Vesper Bridge* (`@vesper-std/ffi`, in `crates/vesper-ffi/vesper`, with Bridge's own runtime and ABI verifier written in Vesper over C and BLAKE3 C via `.vsys`) handles wire layouts and the foreign function interface (FFI). Its target workloads include kernel rings (`liburing`), codecs (`liblz4`, `libzstd`), RDMA verbs (`rdma-core`), Apache Arrow IPC, and Kafka `RecordBatch` segments. The design preserves ownership, borrowing, bit validity, and Loom capability policies across foreign calls. Research influences include #link("https://www.usenix.org/conference/osdi25/presentation/schuermann")[Building Bridges: Safe Interactions with Foreign Languages through Omniglot] (Schuermann, Toubes, Potyondy, Pannuto, Milano, and Levy, OSDI 2025 Best Paper), #link("https://www.usenix.org/conference/usenixsecurity26/presentation/braunsdorf")[SafeFFI] (Braunsdorf et al., USENIX Security 2026), and _Rage Against the State Machine / Abacus_ (Potyondy et al., ASPLOS 2026).
+*Vesper Bridge* (`@vesper/bridge`, in `packages/vesper-bridge`, with its runtime and ABI verifier written in Vesper) handles wire layouts and the foreign function interface (FFI). Its target workloads include kernel rings (`liburing`), codecs (`liblz4`, `libzstd`), RDMA verbs (`rdma-core`), Apache Arrow IPC, and Kafka `RecordBatch` segments. The design preserves ownership, borrowing, bit validity, and Loom capability policies across foreign calls. Research influences include #link("https://www.usenix.org/conference/osdi25/presentation/schuermann")[Building Bridges: Safe Interactions with Foreign Languages through Omniglot] (Schuermann, Toubes, Potyondy, Pannuto, Milano, and Levy, OSDI 2025 Best Paper), #link("https://www.usenix.org/conference/usenixsecurity26/presentation/braunsdorf")[SafeFFI] (Braunsdorf et al., USENIX Security 2026), and _Rage Against the State Machine / Abacus_ (Potyondy et al., ASPLOS 2026).
 
 === 16.1 Cross-Language Memory, ABI, and Isolation Guarantees
 <ch-15-1>
@@ -4752,9 +4782,9 @@ The *hardware domain-isolated handler* (`handle Ffi[Lib] isolated(mpk)`) uses *I
 
 At the FFI trampoline (on Linux `x86_64` with `OSPKE`, supporting 16 protection keys at 4 KiB page granularity, or `AArch64` kernels exposing `FEAT_S1POE`; macOS and Windows fall back to direct or out-of-process execution), codegen emits a serializing `WRPKRU` (~20--35 cycles on modern Intel/AMD cores) or `MSR POR_EL0; ISB` sequence revoking accidental read/write access to Domain 0 pages, pivots `rsp`/`sp` to Domain 2's stack, invokes C on page-aligned Domain 1 buffers, restores Domain 0 permissions on return, and validates `ForeignVal[T]`. Because unprivileged foreign machine code could itself execute `WRPKRU`, `isolated(mpk)` is strictly a zero-copy bug-containment fence for trusted C libraries, whereas untrusted third-party plugins run inside *Vesper Nexus* WebAssembly sandboxes (#link(<ch-16>)[Chapter 17]).
 
-=== 16.5 Self-Hosted Wire Layout and ABI Verifier (`@vesper/ffi`)
+=== 16.5 Self-Hosted Wire Layout and ABI Verifier (`@vesper/bridge`)
 <ch-15-5>
-In the self-hosted toolchain, Bridge's wire-layout checker, `.vsys` parser, and C-ABI trampoline lowerer live in Vesper (`packages/vesper-check-layout`, `packages/vesper-codegen-abi`, and `crates/vesper-ffi/vesper`). The layout verifier sums exact byte widths across `wire struct` fields, rejects any declaration that relies on implicit C alignment padding unless explicit `ZeroPad[N]` fields are written, enforces total bit-pattern inhabitation (`FromBytes` / `AsBytes`, rejecting `bool`, references, and sparse enums inside wire types), and emits unaligned endian-converting loads and stores alongside `ForeignVal[T]` ingress checks.
+In the self-hosted toolchain, Bridge's wire-layout checker, `.vsys` parser, and C-ABI trampoline lowerer live in Vesper (`packages/vesper-check-layout`, `packages/vesper-codegen-abi`, and `packages/vesper-bridge`). The layout verifier sums exact byte widths across `wire struct` fields, rejects any declaration that relies on implicit C alignment padding unless explicit `ZeroPad[N]` fields are written, enforces total bit-pattern inhabitation (`FromBytes` / `AsBytes`, rejecting `bool`, references, and sparse enums inside wire types), and emits unaligned endian-converting loads and stores alongside `ForeignVal[T]` ingress checks.
 
 
 === 16.6 Exporting Vesper Libraries (`vesper build --lib`)
@@ -5512,7 +5542,7 @@ end Vesper.VasmClobberSafety
 <ch-16>
 #chapter-deck[WebAssembly Continuations, Resource Lifecycles, and Host/Guest Views]
 
-*Vesper Nexus* (`@vesper-wasm/nexus`, in `crates/vesper-nexus/vesper`) handles the WebAssembly Component Model target (`wasm32-wasip2` and `wasip3`) and multi-tenant plugin execution. It extends the compile-time macro sandbox in #link(<ch-10-2>)[Section 11.2] to runtime plugins. Nexus calls Wasmtime's C API directly through `.vsys` and parses `.wit` interfaces with the Vesper WIT reader (`packages/vesper-wit-component`), with no Rust `wasmtime` or `wit-parser` wrapper crate. The design maps one-shot effects to WasmFX continuations (`cont.new`, `resume`, `suspend`), tracks WIT `resource` lifecycles with `Mode::Linear`, and uses Hardware Domain-1 shared rings for host/guest payloads. Each mechanism requires the isolation and lifetime checks described below.
+*Vesper Nexus* (`@vesper-wasm/nexus`, in `packages/vesper-nexus`) handles the WebAssembly Component Model target (`wasm32-wasip2` and `wasip3`) and multi-tenant plugin execution. It extends the compile-time macro sandbox in #link(<ch-10-2>)[Section 11.2] to runtime plugins. Nexus calls Wasmtime's C API directly through `.vsys` and parses `.wit` interfaces with the Vesper WIT reader (`packages/vesper-wit-component`), with no Rust `wasmtime` or `wit-parser` wrapper crate. The design maps one-shot effects to WasmFX continuations (`cont.new`, `resume`, `suspend`), tracks WIT `resource` lifecycles with `Mode::Linear`, and uses Hardware Domain-1 shared rings for host/guest payloads. Each mechanism requires the isolation and lifetime checks described below.
 
 === 17.1 WebAssembly Component, Continuation, and Resource Guarantees
 <ch-16-1>
@@ -5627,7 +5657,7 @@ theorem wit_drop_own_rejects_active_borrows {T : Table} {t : Nat} {h : Handle} {
 
 === 17.5 Self-Hosted WIT Resource Table and Wasmtime C-API Boundary (`@vesper/nexus`)
 <ch-16-5>
-In the self-hosted runtime, `@vesper/nexus` (`crates/vesper-nexus/vesper`) and `packages/vesper-wit-component` parse `.wit` component worlds and drive Wasmtime's C API directly through `.vsys` without Rust `wasmtime` or `wit-parser` wrappers. The generational `WitResourceTable` stores `(generation, owner_tenant, active_borrows, live)` metadata per slot, checking `owner_tenant` and generation equality on every guest handle lookup (`wit_handle_tenant_isolated`), rejecting `resource.drop` while `active_borrows > 0` (`wit_drop_own_rejects_active_borrows`), and sweeping all live slots belonging to `owner_tenant` when an instance traps on fuel exhaustion.
+In the self-hosted runtime, `@vesper/nexus` (`packages/vesper-nexus`) and `packages/vesper-wit-component` parse `.wit` component worlds and drive Wasmtime's C API directly through `.vsys` without Rust `wasmtime` or `wit-parser` wrappers. The generational `WitResourceTable` stores `(generation, owner_tenant, active_borrows, live)` metadata per slot, checking `owner_tenant` and generation equality on every guest handle lookup (`wit_handle_tenant_isolated`), rejecting `resource.drop` while `active_borrows > 0` (`wit_drop_own_rejects_active_borrows`), and sweeping all live slots belonging to `owner_tenant` when an instance traps on fuel exhaustion.
 
 = Part IV. Developer Tooling, Diagnostics, Verification Testing, and Presentation
 <part-4>
@@ -6989,7 +7019,7 @@ theorem reverse_watch_finds_latest_mutation (xs : List Nat) (t h : Nat)
 
 === 23.5 Self-Hosted Reverse-Watchpoint Indexer and Obligation Lineage Engine (`@vesper/chrono`)
 <ch-22-5>
-`@vesper/chrono` (`crates/vesper-chrono/vesper`) separates portable effect-boundary recording from OS-specific hardware tracing. The `EvidenceVector` flight-log recorder, `O(log N)` backward `inout` mutation index (`reverse_watch_finds_latest_mutation`), and `Mode::Linear` obligation lineage tracker (`Mint -> SinkMove -> ChannelHandoff -> UnpackDischarge`) run portably across Linux, macOS, Windows, and `SimPulse`; hardware instruction-flow capture (Intel PT / Arm CoreSight via `perf_event_open`), `ptrace`, and `userfaultfd` copy-on-write snapshot epochs bind through Linux `.vsys` interfaces when kernel permissions allow.
+`@vesper/chrono` (`packages/vesper-chrono`) separates portable effect-boundary recording from OS-specific hardware tracing. The `EvidenceVector` flight-log recorder, `O(log N)` backward `inout` mutation index (`reverse_watch_finds_latest_mutation`), and `Mode::Linear` obligation lineage tracker (`Mint -> SinkMove -> ChannelHandoff -> UnpackDischarge`) run portably across Linux, macOS, Windows, and `SimPulse`; hardware instruction-flow capture (Intel PT / Arm CoreSight via `perf_event_open`), `ptrace`, and `userfaultfd` copy-on-write snapshot epochs bind through Linux `.vsys` interfaces when kernel permissions allow.
 
 
 == 24. Vesper Metronome: Hardware PMU Microbenchmarking and Gates
@@ -7915,7 +7945,7 @@ fn main() -> u64 {
     table.header([*Chapter*], [*Subsystem*], [*Package, Implementation Boundary, and Security / Hardware Guarantees*]),
     [#link(<ch-24>)[Chapter 27]], [Vesper Silicon (Bare-Metal & MMIO)], [`@vesper/silicon` (`packages/vesper-silicon`, self-hosted Vesper): W1C MMIO safety, LIFO `IrqGuard`, DMA ownership, WCSD bounds],
     [#link(<ch-25>)[Chapter 28]], [Vesper eBPF (Kernel & XDP Checks)], [`@vesper/ebpf` (`packages/vesper-ebpf` + `.vsys` `bpf()`): `BpfRingSlot`, packet-bounds lowering, pre-flight abstract verifier],
-    [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether` (`crates/vesper-aether/vesper` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
+    [#link(<ch-26>)[Chapter 29]], [Vesper Aether (Unikernels & MicroVMs)], [`@vesper/aether-*` (`packages/vesper-aether-*` + `.vsys` KVM/`userfaultfd`): 1.6 MiB PVH unikernels, CAS `UFFDIO_CONTINUE`, `SnapshotResumeTicket`],
     [#link(<ch-27>)[Chapter 30]], [Vesper Vault (Constant-Time Crypto)], [`@vesper/vault` (`packages/vesper-vault` over thin `vesper-crypto-sys` C-ABI shim): `eff [ConstTime]`, SSA taint pass, `NonceTicket`, `X25519MLKEM768`],
     [#link(<ch-28>)[Chapter 31]], [Vesper Aegis (Confidential Computing)], [`@vesper/aegis` (`packages/vesper-aegis`, self-hosted Vesper): TDX / SEV-SNP / CCA quotes, `HostBounceGrant` single-fetch DMA],
   ),
@@ -8249,7 +8279,7 @@ theorem syn_mitigator_never_drops_ack_packets (thr : Nat) (c : Counts) (p : List
 <ch-26>
 #chapter-deck[PVH Images, Virtual Devices, Snapshot Forking, and Clone Reseeding]
 
-*Vesper Aether* (`@vesper/aether`, self-hosted in `crates/vesper-aether/vesper` with KVM `ioctl` and `userfaultfd` calls directly over `.vsys`) defines a PVH unikernel target, a microVM monitor, and snapshot-fork orchestration under `vesper build --unikernel`. Target host backends include Linux KVM, macOS `Virtualization.framework`, and Windows WHPX. The design targets sub-2-MiB images, cold boot under 1.2 milliseconds, and 400-microsecond forks using BLAKE3-addressed `userfaultfd` snapshots. These are engineering targets; VMGENID ownership and reseeding also require independent clone-safety validation.
+*Vesper Aether* (`@vesper/aether-*`, self-hosted in `packages/vesper-aether-*` with KVM `ioctl` and `userfaultfd` calls directly over `.vsys`) defines a PVH unikernel target, a microVM monitor, and snapshot-fork orchestration under `vesper build --unikernel`. Target host backends include Linux KVM, macOS `Virtualization.framework`, and Windows WHPX. The design targets sub-2-MiB images, cold boot under 1.2 milliseconds, and 400-microsecond forks using BLAKE3-addressed `userfaultfd` snapshots. These are engineering targets; VMGENID ownership and reseeding also require independent clone-safety validation.
 
 === 29.1 Unikernel Isolation, Snapshot-Fork Entropy, and UFFD Guarantees
 <ch-26-1>
@@ -8347,9 +8377,9 @@ theorem fork_clones_nonce_disjoint (start i j cᵢ cⱼ : Nat) (ne : i ≠ j)
   distinct_epochs_distinct_nonces _ _ _ _ hᵢ hⱼ (by omega)
 ```
 
-=== 29.5 KVM EPT Slot Verifier and CAS UFFD Page Resolver (`@vesper/aether`)
+=== 29.5 KVM EPT Slot Verifier and CAS UFFD Page Resolver (`@vesper/aether-*`)
 <ch-26-5>
-`@vesper/aether` (`crates/vesper-aether/vesper`) implements packed-virtqueue rings, seccomp-bpf filter builders, VirtIO `net`/`blk`/`vsock` MMIO device models, EPT/Stage-2 slot validation, and `userfaultfd` fault classification in Vesper over direct `.vsys` `ioctl` bindings. Before `KVM_SET_USER_MEMORY_REGION2`, the EPT layout verifier checks 4 KiB alignment, non-zero size, overflow-safe `gpa + size` bounds, and pairwise half-open interval disjointness (`separated_no_common_address`); during lazy restore, faults below `cas_ro_end_gpa` resolve via shared `UFFDIO_CONTINUE` into Loom's content-addressed `memfd` store, dirty snapshot bitmap hits resolve via `UFFDIO_COPY`, and untouched arena pages map via `UFFDIO_ZEROPAGE`.
+The Aether packages (`packages/vesper-aether-*`) implement packed-virtqueue rings, seccomp-bpf filter builders, VirtIO `net`/`blk`/`vsock` MMIO device models, EPT/Stage-2 slot validation, and `userfaultfd` fault classification in Vesper over direct `.vsys` `ioctl` bindings. Before `KVM_SET_USER_MEMORY_REGION2`, the EPT layout verifier checks 4 KiB alignment, non-zero size, overflow-safe `gpa + size` bounds, and pairwise half-open interval disjointness (`separated_no_common_address`); during lazy restore, faults below `cas_ro_end_gpa` resolve via shared `UFFDIO_CONTINUE` into Loom's content-addressed `memfd` store, dirty snapshot bitmap hits resolve via `UFFDIO_COPY`, and untouched arena pages map via `UFFDIO_ZEROPAGE`.
 
 
 == 30. Vesper Vault: Constant-Time Cryptography and Post-Quantum AEAD

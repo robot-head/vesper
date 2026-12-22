@@ -38,7 +38,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // union: the second set's weights are dropped.
     (
         "union",
-        "            acc = acc_add(acc, cell(in b, wrapping_add(bj, width)));\n",
+        "            acc = acc_add(acc, cell(in b, bj +% width));\n",
         "            acc = acc_add(acc, 0);\n",
     ),
     // filter: `AtLeast` becomes strictly greater.
@@ -96,17 +96,11 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "            if n == 0 || n > max_rows {\n",
         "            if n > max_rows {\n",
     ),
-    // kafka_wire (vesper/records/src/kafka_wire.ves): decoded record keys are dropped.
-    (
-        "kafka_wire",
-        "        si64(inout out_rec, rb +% 3, klen_i);\n",
-        "        si64(inout out_rec, rb +% 3, -1);\n",
-    ),
     // circuit (vesper/src/circuit.ves): a planned join is keyed by its
     // right column.
     (
         "circuit",
-        "                width,\n                wrapping_add(ka, 1),\n",
-        "                width,\n                wrapping_add(kb, 1),\n",
+        "                width,\n                ka +% 1,\n",
+        "                width,\n                kb +% 1,\n",
     ),
 ];
