@@ -76,6 +76,9 @@ use self::module_wire::{
 const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
 
 // The marks a loader replaces with the selected target's triple and ABI.
+// The quoted `link` values of a library header.
+const STATIC_WORD: Str = "\"static\"";
+const DYNAMIC_WORD: Str = "\"dynamic\"";
 const TARGET_MARK: Str = "@TARGET@";
 const ABI_MARK: Str = "@ABI@";
 
@@ -820,7 +823,17 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
     }
 }
 
-// The one library the functions link with.
+// How the library of the module's functions links, else `YlNoLink` when it
+// declares none.
+pub fn library_kind(in ir: SysModuleIr) -> SysLinkKind eff [Fail[ModuleError]] {
+    if ir.funs.is_empty() {
+        return SysLinkKind::YlNoLink;
+    }
+    library_link(in ir).kind
+}
+
+// The one library the functions link with. A `link bundled` one has no name of
+// its own.
 fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
     if ir.links.len() != 1 {
         return refuse(SysRefusal::YrUnsupportedLink, no_span());
@@ -833,8 +846,11 @@ fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
         span: no_span(),
     };
     let link = ir.links.try_get(0).unwrap_or(none);
-    let loaded = link.kind == SysLinkKind::YlSystem || link.kind == SysLinkKind::YlDynamic;
-    if !loaded || link.name.start == link.name.end {
+    let named = link.kind == SysLinkKind::YlSystem
+        || link.kind == SysLinkKind::YlDynamic
+        || link.kind == SysLinkKind::YlStatic;
+    let bundled = link.kind == SysLinkKind::YlBundled;
+    if !bundled && (!named || link.name.start == link.name.end) {
         return refuse(SysRefusal::YrUnsupportedLink, link.span);
     }
     link
@@ -1414,8 +1430,26 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     put(inout text_out, TARGET_MARK);
     put(inout text_out, "\", abi = \"");
     put(inout text_out, ABI_MARK);
-    put(inout text_out, "\",\n    link = \"dynamic\", name = ");
-    put_quoted(inout text_out, in ir, link.name);
+    // A bundled library is its module's own C sources, so it takes the module's
+    // name and links as those of a package's objects do.
+    let statically = link.kind == SysLinkKind::YlStatic || link.kind == SysLinkKind::YlBundled;
+    put(inout text_out, "\",\n    link = ");
+    put(
+        inout text_out,
+        if statically {
+            STATIC_WORD
+        } else {
+            DYNAMIC_WORD
+        },
+    );
+    put(inout text_out, ", name = ");
+    if link.kind == SysLinkKind::YlBundled {
+        put(inout text_out, "\"");
+        text_out.extend(in module);
+        put(inout text_out, "\"");
+    } else {
+        put_quoted(inout text_out, in ir, link.name);
+    }
     put(inout text_out, ",\n    artifact = \"");
     put(inout text_out, UNPINNED_ARTIFACT);
     put(inout text_out, "\"\n) {\n");

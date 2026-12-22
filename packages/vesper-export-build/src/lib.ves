@@ -82,15 +82,18 @@ use @vesper/vasm::{
 };
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::module_ir::SysLinkKind;
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper/stage2::ffi::{foreign_read, jit_imports};
 use @vesper/stage2::loader::{
+    MountedLink,
     NativePackage,
     discovered_native_packages,
     discovered_vsys_paths,
     mount_sys_modules,
     mounted_libraries,
+    mounted_links,
 };
 
 pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
@@ -2151,6 +2154,9 @@ fn foreign_inputs_of(
 // static or dynamic) or `obj <path>` (an object, C or assembly source to
 // compile first, in link order).
 const PLAN_LIB: Str = "lib ";
+// `archive <name> <package> <module>`: the static library `name` is a prebuilt
+// archive that the package's `vsys_artifact` row must match.
+pub const PLAN_ARCHIVE: Str = "archive ";
 pub const PLAN_OBJECT: Str = "obj ";
 // `vasm <triple> <path>`: a `.vasm` file for the exe builder to assemble into
 // an object of its own, which takes the line's place as an `obj` line.
@@ -2584,6 +2590,65 @@ fn name_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
     a.len() < b.len()
 }
 
+// Adds `item` to `list` unless it holds it.
+fn push_unique(inout list: ChunkSeq[ChunkSeq[u8]], in item: ChunkSeq[u8]) {
+    if !has_name(in list.as_slice(), in item) {
+        let mut copy = ChunkSeq::new[u8]();
+        copy.extend(in item.as_slice());
+        list.push(sink copy);
+    }
+}
+
+// Writes the `obj` line of the manifest path `raw`. A per-target path names a
+// file only for a target that has one, so no such file writes nothing. False
+// when the plan cannot hold the path, which the plan then says.
+fn put_object_line(inout plan: ChunkSeq[u8], in raw: ChunkSeq[u8], in target: Target) -> bool
+    eff [Ffi[StdFs]] {
+    let path = expand_path(in raw, in target);
+    if !is_file_path(in path.as_slice()) {
+        return true;
+    }
+    // A file name must never introduce another plan record.
+    for k in 0..path.len() {
+        if path.try_get(k).unwrap_or(PLAN_NEWLINE) == PLAN_NEWLINE {
+            plan.extend(in PLAN_UNRESOLVED.as_bytes());
+            return false;
+        }
+    }
+    plan.extend(in PLAN_OBJECT.as_bytes());
+    plan.extend(in path.as_slice());
+    plan.push(PLAN_NEWLINE);
+    true
+}
+
+// Writes the `archive` line of a called `link static` module whose archive
+// its package's objects do not provide.
+fn put_archive_line(
+    inout lines: ChunkSeq[u8],
+    in filled: ChunkSeq[u8],
+    in called: Slice[ChunkSeq[u8]],
+    in module: MountedLink,
+) {
+    let d = match scan_descriptor(in filled) {
+        Option::Some(d) => d,
+        Option::None => return,
+    };
+    if !has_name(in called, in d.name) {
+        return;
+    }
+    let link = match library_link(in filled) {
+        Option::Some(l) => l,
+        Option::None => return,
+    };
+    lines.extend(in PLAN_ARCHIVE.as_bytes());
+    lines.extend(in link.name.as_slice());
+    lines.push(PLAN_SPACE);
+    lines.extend(in module.package.as_slice());
+    lines.push(PLAN_SPACE);
+    lines.extend(in module.module.as_slice());
+    lines.push(PLAN_NEWLINE);
+}
+
 // The link plan of the program that calls the libraries `called` (by
 // descriptor name): the libraries to link by link name, sorted, and the
 // objects of the packages that provide the static ones.
@@ -2688,11 +2753,40 @@ fn link_plan(
             Option::None => {},
         }
     }
-    // The libraries of `[vsys.<name>]` modules, which the system provides.
-    let modules = mounted_libraries(in graph);
+    // The libraries of `[vsys.<name>]` modules. The system provides them, apart
+    // from the static ones: a bundled module's own `c_sources`, else its
+    // package's objects, else a prebuilt archive that Loom.lock must record.
+    let modules = mounted_links(in graph);
+    let mut bundled = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut archives = ChunkSeq::new[u8]();
     for mi in 0..modules.len() {
-        let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
-        let _ = plan_library(in filled, in called.as_slice(), false, inout matched, inout links);
+        if let Option::Some(module) = modules.try_get(mi) {
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in module.library.as_slice());
+            let filled = fill_descriptor(in text, in target);
+            let own = module.link == SysLinkKind::YlBundled;
+            let objects = match packages.try_get(module.pkg) {
+                Option::Some(package) => !package.objects.is_empty(),
+                Option::None => false,
+            };
+            if plan_library(
+                in filled,
+                in called.as_slice(),
+                own || objects,
+                inout matched,
+                inout links,
+            ) {
+                if own {
+                    for i in 0..module.sources.len() {
+                        push_unique(inout bundled, in token(in module.sources.as_slice(), i));
+                    }
+                } else {
+                    let ok = used.try_set(module.pkg, true);
+                }
+            } else if module.link == SysLinkKind::YlStatic {
+                put_archive_line(inout archives, in filled, in called.as_slice(), in module);
+            }
+        }
     }
     let mut plan = ChunkSeq::new[u8]();
     for k in 0..links.names.len() {
@@ -2707,6 +2801,12 @@ fn link_plan(
         }
         plan.push(PLAN_NEWLINE);
     }
+    plan.extend(in archives.as_slice());
+    for i in 0..bundled.len() {
+        if !put_object_line(inout plan, in token(in bundled.as_slice(), i), in target) {
+            return plan;
+        }
+    }
     for pi in 0..packages.len() {
         if !used.try_get(pi).unwrap_or(false) {
             continue;
@@ -2715,22 +2815,9 @@ fn link_plan(
             Option::Some(package) => {
                 for oi in 0..package.objects.len() {
                     let raw = token(in package.objects.as_slice(), oi);
-                    let path = expand_path(in raw, in target);
-                    // A per-target path names a file only for a target that has
-                    // one: no such file links nothing for this entry.
-                    if !is_file_path(in path.as_slice()) {
-                        continue;
+                    if !put_object_line(inout plan, in raw, in target) {
+                        return plan;
                     }
-                    // A file name must never introduce another plan record.
-                    for k in 0..path.len() {
-                        if path.try_get(k).unwrap_or(PLAN_NEWLINE) == PLAN_NEWLINE {
-                            plan.extend(in PLAN_UNRESOLVED.as_bytes());
-                            return plan;
-                        }
-                    }
-                    plan.extend(in PLAN_OBJECT.as_bytes());
-                    plan.extend(in path.as_slice());
-                    plan.push(PLAN_NEWLINE);
                 }
             },
             Option::None => {},
