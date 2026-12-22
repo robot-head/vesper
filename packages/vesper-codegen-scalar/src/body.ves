@@ -111,8 +111,10 @@ use super::handlers::{
     FAIL_NAME_MASK,
     HANDLER_BASE,
     HANDLER_HOME,
+    block_params_at,
     bound_once,
     closure_graph_of,
+    indirect_targets,
     inner_env,
     site_captures,
     site_target,
@@ -918,6 +920,10 @@ pub const INST_CLOSURE: u64 = 142;
 // argument count, the name of each parameter of its graph (captures first),
 // then that graph as a nested graph.
 pub const INST_CLOSURE_CALL: u64 = 143;
+// An indirect call of a closure chosen at run time, the record of an
+// `INST_INDIRECT`: the number of closures, the result's lane, then each
+// closure's `INST_CLOSURE_CALL` words.
+pub const INST_DISPATCH: u64 = 163;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
@@ -1315,7 +1321,7 @@ const KEPT_RESULT: u64 = 18446744073709551614;
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
 // Jump operands start with the target and the argument count.
-const JUMP_ARGUMENTS: u64 = 2;
+pub const JUMP_ARGUMENTS: u64 = 2;
 const TERM_BRANCH: u64 = 2;
 const TERM_MATCH: u64 = 3;
 const TERM_UNREACHABLE: u64 = 4;
@@ -2994,6 +3000,67 @@ impl Gen {
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
         swap(inout inner, inout self.fn_env);
         planned
+    }
+
+    // Whether the instruction being planned is an indirect call of a closure
+    // chosen at run time.
+    fn chooses_closure(in self) -> bool {
+        !indirect_targets(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst,
+        )
+            .is_empty()
+    }
+
+    // The words of `INST_DISPATCH` after its header and its operands, the
+    // call's arguments: a closure call for each closure the value may be. The
+    // call slots of each follow those of the one before.
+    fn body_dispatch(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let targets = indirect_targets(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst,
+        );
+        extra.push(targets.len());
+        extra.push(self.body_lane(i.ty));
+        let base = self.handle_base;
+        let mut slot = call;
+        let mut ok = true;
+        for k in 0..targets.len() {
+            let target = u64_at(in targets, k);
+            self.site_target = target;
+            self.handle_base = inc(slot);
+            // The arguments are the instruction's operands once.
+            let mut again = self.take_words();
+            ok = if k == 0 {
+                self.body_closure_call(in h, i, slot, inout builtin_calls, inout ops, inout extra)
+            } else {
+                self.body_closure_call(in h, i, slot, inout builtin_calls, inout again, inout extra)
+            };
+            self.recycle_words(sink again);
+            if !ok {
+                break;
+            }
+            slot = add(inc(slot), self.closure_call_count(target));
+        }
+        self.site_target = 0;
+        self.handle_base = base;
+        ok
     }
 
     // Whether graph `f` calls a function the walk expands in its caller
@@ -6849,6 +6916,19 @@ impl Gen {
             ) {
                 return false;
             }
+        } else if i.op == Op::Indirect && self.site_target == 0 && self.chooses_closure() {
+            // A closure chosen at run time: each one it may be is expanded
+            // where its tag matches.
+            kind = INST_DISPATCH;
+            indirect = true;
+            callee_value = self.body_value(in h, self.program.op(i.a));
+            if callee_value == NONE64 || kept != 0 {
+                return false;
+            }
+            reread_from = 1;
+            if !self.body_dispatch(in h, i, call, inout builtin_calls, inout ops, inout extra) {
+                return false;
+            }
         } else if i.op == Op::Indirect && self.site_target >= CLOSURE_TARGET {
             // `invoke_tag` with one closure target (#5717): its graph in a
             // dispatch block, called with scalar arguments read `in`.
@@ -7159,6 +7239,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_INLINE_CALL
                 && kind != INST_CLOSURE_CALL
+                && kind != INST_DISPATCH
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_ATOMIC
@@ -7196,6 +7277,7 @@ impl Gen {
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
                 && kind != INST_CLOSURE_CALL
+                && kind != INST_DISPATCH
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
                 && kind != INST_PINNED_ADDRESS
@@ -11424,8 +11506,7 @@ impl Gen {
     // The start of a block's parameter words (place-ir `read_block`:
     // entry, the token pairs, out, then the parameter values).
     fn body_params_at(in self, ha: u64) -> u64 {
-        let ni = self.program.op(inc(ha));
-        add(add(ha, 3), ni *% 2)
+        block_params_at(in self.program, ha)
     }
 
     // The value index of a block's parameter `k`, or NONE64.
