@@ -8,10 +8,13 @@ use @vesper/beacon::{
     SpanContext,
     SpanRow,
     SpanSchema,
+    empty_row,
     exp_histogram_new,
     exp_record,
     histogram_new,
     histogram_record,
+    ring_new,
+    ring_pop_front,
 };
 use @vesper/beacon-arrow-export::{logs_request, metrics_request, traces_request};
 use @vesper/beacon-arrow-export::otap::{Signal, default_config, encode, encoder};
@@ -57,6 +60,7 @@ use @vesper/beacon-arrow-telemetry::{
     set_span_trace_state,
     telemetry,
 };
+use @vesper/beacon-arrow-telemetry::ring::ring_batch;
 use @vesper/beacon-arrow-telemetry::value::{
     AttributeError,
     Attributes,
@@ -91,6 +95,12 @@ use @vesper/beacon-arrow-telemetry::value::{
 use @vesper/crypto::CryptoError;
 
 const HAND_BUILT: i32 = 100000;
+// The ring export: five records from span 100 in a ring of seven, three rows a
+// batch.
+const RECORDS: u64 = 5;
+const FIRST_SPAN: u64 = 100;
+const RING_ROWS: u64 = 7;
+const EXPORT_ROWS: u64 = 3;
 const KEY_BYTE: u8 = 7;
 const KEY_BYTES: u64 = 32;
 const HEX_DIGITS: u64 = 16;
@@ -701,13 +711,7 @@ fn request_line(inout text: ChunkSeq[u8], in name: Str, in bytes: Slice[u8]) {
     text.push(LINE_FEED);
 }
 
-fn batch_lines(inout text: ChunkSeq[u8], in name: Str, signal: Signal, in d: Decoded) {
-    let mut under = encoder(default_config());
-    let mut made = ChunkSeq::new[BatchArrowRecords]();
-    let error = encode(inout under, signal, in d, inout made);
-    if let Reason::Encoded = error.reason {} else {
-        return;
-    }
+fn payload_lines(inout text: ChunkSeq[u8], in name: Str, inout made: ChunkSeq[BatchArrowRecords]) {
     for i in 0..made.len() {
         match made.try_get_mut(i) {
             Option::Some(batch) => {
@@ -732,6 +736,16 @@ fn batch_lines(inout text: ChunkSeq[u8], in name: Str, signal: Signal, in d: Dec
     }
 }
 
+fn batch_lines(inout text: ChunkSeq[u8], in name: Str, signal: Signal, in d: Decoded) {
+    let mut under = encoder(default_config());
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let error = encode(inout under, signal, in d, inout made);
+    if let Reason::Encoded = error.reason {} else {
+        return;
+    }
+    payload_lines(inout text, in name, inout made);
+}
+
 // 0, or the number of the first line of the golden that `made` differs in.
 fn compare(in made: Slice[u8]) -> i32 {
     let want = golden().as_bytes();
@@ -754,6 +768,51 @@ fn compare(in made: Slice[u8]) -> i32 {
         return line;
     }
     0
+}
+
+// The two batches a ring of five records exports three at a time.
+fn ring_lines(inout text: ChunkSeq[u8]) eff [Fail[AttributeError]] {
+    let mut records: [SpanRow; 7] = [empty_row(); 7];
+    for i in 0..RECORDS {
+        let at = wrapping_usize(i);
+        if at < 7 {
+            records[at] = SpanRow {
+                context: SpanContext {
+                    trace_hi: 0,
+                    trace_lo: 7,
+                    span_id: FIRST_SPAN +% i,
+                    trace_flags: 1,
+                },
+                parent_span_id: 0,
+                start_unix_ns: 1000 +% i,
+                duration_ns: 5,
+                schema: SpanSchema::Request,
+                status: 0,
+                attribute: 1,
+                attribute_value: i,
+            };
+        }
+    }
+    let mut ring = ring_new();
+    ring.len = RECORDS;
+    let mut under = encoder(default_config());
+    while ring.len != 0 {
+        let mut made = ChunkSeq::new[BatchArrowRecords]();
+        let mut count: u64 = 0;
+        let error = ring_batch(
+            inout under,
+            in records[0..RING_ROWS],
+            ring,
+            EXPORT_ROWS,
+            inout count,
+            inout made,
+        );
+        if let Reason::Encoded = error.reason {} else {
+            return;
+        }
+        payload_lines(inout text, in "ring", inout made);
+        ring_pop_front(inout ring, RING_ROWS, count);
+    }
 }
 
 // What has been built, compared with the golden at the end.
@@ -782,6 +841,7 @@ fn replay(in key: FingerprintKey) -> i32
     let request = metrics_request(in m.data);
     request_line(inout report.text, in "metrics-otlp", in request.as_slice());
     batch_lines(inout report.text, in "metrics-otap", Signal::Metrics, in m.data);
+    ring_lines(inout report.text);
     compare(in report.text.as_slice())
 }
 
