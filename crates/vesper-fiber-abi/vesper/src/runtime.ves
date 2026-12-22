@@ -20,6 +20,33 @@
 //! task of a runtime's scope is retained, not destroyed, and
 //! [`runtime_take_retained`] gives it back.
 
+use self::stat::is_regular_file;
+use @vesper/fiber-abi::{
+    Fibers,
+    KIND_EXITED,
+    KIND_FAULT,
+    NONE,
+    RESUME_ERROR,
+    RESUME_VALUE,
+    STATE_CREATED,
+    WORD_ARG0,
+    WORD_ARG1,
+    WORD_DATA_LEN,
+    WORD_EXIT_STATUS,
+    WORD_FIBER_ID,
+    WORD_OP,
+    WORD_PARKS,
+    WORD_RESULT,
+    WORD_STATE,
+    fiber_begin,
+    fiber_cancel,
+    fiber_data_read,
+    fiber_data_write,
+    fiber_destroy,
+    fiber_resume,
+    fiber_word,
+    fibers_new,
+};
 use self::escrow::{
     EscrowPool,
     Lease,
@@ -84,25 +111,6 @@ pub const INCOMPLETE_RETAINED: u64 = 3;
 pub const INCOMPLETE_STALLED: u64 = 4;
 pub const INCOMPLETE_LOST: u64 = 5;
 
-// The C calls' numbers: what a start, resume or cancel reports, resume kinds,
-// `vesper_fiber_word` indices and fiber states.
-const KIND_EXITED: u64 = 2;
-const KIND_FAULT: u64 = 3;
-const RESUME_VALUE: u64 = 0;
-const RESUME_ERROR: u64 = 1;
-const WORD_STATE: u64 = 0;
-const WORD_FIBER_ID: u64 = 1;
-const WORD_OP: u64 = 3;
-const WORD_ARG0: u64 = 5;
-const WORD_ARG1: u64 = 6;
-const WORD_DATA_LEN: u64 = 8;
-const WORD_EXIT_STATUS: u64 = 9;
-const WORD_RESULT: u64 = 10;
-const WORD_PARKS: u64 = 13;
-const STATE_CREATED: u64 = 0;
-/// Resume whichever handler the park named.
-const PARKED_HANDLER: u64 = 18446744073709551615;
-
 const EVENT_START: u64 = 0;
 const EVENT_YIELD: u64 = 1;
 const EVENT_IO: u64 = 2;
@@ -143,14 +151,14 @@ pub struct Completions {
 /// A completion driver. A call that fails returns its errno; `poll` still
 /// hands over whatever it harvested.
 pub trait Driver {
-    fn submit(inout self, request: Request) -> u32 eff [Ffi[PulseFiber], Ffi[PulseSys]];
+    fn submit(inout self, request: Request) -> u32 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]];
     fn poll(
         inout self,
         wait: bool,
         inout done: Completions
-    ) -> u32 eff [Ffi[PulseFiber], Ffi[PulseSys]];
+    ) -> u32 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]];
     fn pending(in self) -> u64;
-    fn cancel_all(inout self) -> u32 eff [Ffi[PulseFiber], Ffi[PulseSys]];
+    fn cancel_all(inout self) -> u32 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]];
 }
 
 /// Runs the compensation of a detached cell whose operations have completed.
@@ -160,7 +168,7 @@ pub trait Reaper {
         inout self,
         inout pool: EscrowPool,
         in reap: Reap
-    ) -> bool eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]];
+    ) -> bool eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]];
 }
 
 /// The reaper of a runtime with no escrow pool.
@@ -248,6 +256,9 @@ struct Held {
 }
 
 pub struct NativeRuntime {
+    /// The fibers the runtime schedules and their evidence. Make a fiber here
+    /// before spawning it.
+    pub fibers: Fibers,
     tasks: ChunkSeq[Task],
     ready: ChunkSeq[Event],
     ready_head: u64,
@@ -269,6 +280,7 @@ pub struct NativeRuntime {
 
 fn runtime_over(sink pool: EscrowPool, has_pool: bool) -> NativeRuntime {
     NativeRuntime {
+        fibers: fibers_new(),
         tasks: ChunkSeq::new[Task](),
         ready: ChunkSeq::new[Event](),
         ready_head: 0,
@@ -333,20 +345,20 @@ fn task_of(in rt: NativeRuntime, fiber_id: u64) -> Option[u64] {
 }
 
 fn add_task(
-    inout rt.{ready, tasks}: NativeRuntime,
+    inout rt.{fibers, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64],
     typed_failures: bool,
     bound: bool,
     leased: bool
-) -> u64 eff [Ffi[PulseFiber]] {
-    let fiber_id = PulseFiber::vesper_fiber_word(fiber, WORD_FIBER_ID);
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseStat]] {
+    let fiber_id = fiber_word(in rt.fibers, fiber, WORD_FIBER_ID);
     let (has_file, file_word) = match file {
         Option::Some(word) => (true, word),
         Option::None => (false, 0),
     };
     // A driver refuses positional reads on pipes and terminals.
-    let stream = has_file && PulseFiber::vesper_fiber_file_is_regular(file_word) == 0;
+    let stream = has_file && !is_regular_file(file_word);
     let task = rt.tasks.len();
     rt.tasks.push(Task {
         fiber,
@@ -369,30 +381,30 @@ fn add_task(
 /// id. A fiber spawned after a cancel is cancelled before it starts. The
 /// caller keeps the file open until the task has ended.
 pub fn runtime_spawn(
-    inout rt.{ready, tasks}: NativeRuntime,
+    inout rt.{fibers, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64]
-) -> u64 eff [Ffi[PulseFiber]] {
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseStat]] {
     add_task(inout rt, fiber, file, false, true, false)
 }
 
 /// [`runtime_spawn`] for a fiber whose declared failure is a completion that
 /// keeps its data frame.
 pub fn runtime_spawn_fallible(
-    inout rt.{ready, tasks}: NativeRuntime,
+    inout rt.{fibers, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64]
-) -> u64 eff [Ffi[PulseFiber]] {
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseStat]] {
     add_task(inout rt, fiber, file, true, true, false)
 }
 
 /// Schedule a fiber outside the runtime's scope: only a queued event carries
 /// its cancellation, a fault destroys it, and it leaves no record.
 pub fn runtime_spawn_unscoped(
-    inout rt.{ready, tasks}: NativeRuntime,
+    inout rt.{fibers, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64]
-) -> u64 eff [Ffi[PulseFiber]] {
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseStat]] {
     add_task(inout rt, fiber, file, false, false, false)
 }
 
@@ -422,12 +434,12 @@ pub fn runtime_payload_write(
 /// Schedule a fiber holding a reservation of `operations` operations, and
 /// return its fiber id and the token the driver completes.
 pub fn runtime_spawn_leased(
-    inout rt.{held, pool, ready, tasks}: NativeRuntime,
+    inout rt.{fibers, held, pool, ready, tasks}: NativeRuntime,
     sink reservation: Reservation,
     fiber: u64,
     file: Option[u64],
     operations: u64,
-) -> (u64, ReapToken) eff [Fail[RuntimeError], Ffi[PulseFiber]] {
+) -> (u64, ReapToken) eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseStat]] {
     let (lease, token) = escrow_prepare(inout rt.pool, sink reservation, operations);
     let task = rt.tasks.len();
     rt.held.push(sink Held { task, lease });
@@ -507,7 +519,7 @@ fn record_failure(
 
 /// Report a fault. A task in the runtime's scope is kept for the caller; any
 /// other is destroyed.
-fn fault(inout rt: NativeRuntime, task: u64, reason: u64) eff [Ffi[PulseFiber]] {
+fn fault(inout rt: NativeRuntime, task: u64, reason: u64) eff [Ffi[FiberSys], Ffi[Switch]] {
     let mut held = task_at(in rt, task);
     if held.bound {
         held.bound = false;
@@ -518,21 +530,21 @@ fn fault(inout rt: NativeRuntime, task: u64, reason: u64) eff [Ffi[PulseFiber]] 
     } else {
         held.phase = TASK_ENDED;
         set_task(inout rt, task, held);
-        let _ = PulseFiber::vesper_fiber_destroy(held.fiber);
+        let _ = fiber_destroy(inout rt.fibers, held.fiber);
         record_failure(inout rt, held.fiber_id, FAILURE_FAULT, reason, false);
     }
 }
 
 fn keep_completion(
-    inout rt.{completed, completed_data}: NativeRuntime,
+    inout rt.{completed, completed_data, fibers}: NativeRuntime,
     fiber: u64,
     status: u64,
     result: u64
-) eff [Ffi[PulseFiber]] {
-    let len = PulseFiber::vesper_fiber_word(fiber, WORD_DATA_LEN);
+) eff [Ffi[FiberSys], Ffi[Switch]] {
+    let len = fiber_word(in rt.fibers, fiber, WORD_DATA_LEN);
     let mut data = ChunkSeq::with_capacity[u8](len);
     data.resize(len, 0);
-    let _ = PulseFiber::vesper_fiber_data_read(fiber, 0, inout data.as_slice_mut());
+    let _ = fiber_data_read(in rt.fibers, fiber, 0, inout data.as_slice_mut());
     let start = rt.completed_data.len();
     rt.completed_data.extend(in data.as_slice());
     rt.completed.push(Completed { status, result, start, len });
@@ -545,12 +557,12 @@ fn exit_completes(status: u64, typed_failures: bool) -> bool {
 }
 
 /// Settle an exited fiber: its lease, its record and its result.
-fn exited(inout rt: NativeRuntime, task: u64) eff [Fail[RuntimeError], Ffi[PulseFiber]] {
+fn exited(inout rt: NativeRuntime, task: u64) eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch]] {
     let mut ended = task_at(in rt, task);
     let fiber = ended.fiber;
-    let status = PulseFiber::vesper_fiber_word(fiber, WORD_EXIT_STATUS);
-    let result = PulseFiber::vesper_fiber_word(fiber, WORD_RESULT);
-    let parks = PulseFiber::vesper_fiber_word(fiber, WORD_PARKS);
+    let status = fiber_word(in rt.fibers, fiber, WORD_EXIT_STATUS);
+    let result = fiber_word(in rt.fibers, fiber, WORD_RESULT);
+    let parks = fiber_word(in rt.fibers, fiber, WORD_PARKS);
     if ended.bound {
         match take_held(inout rt, task) {
             Option::Some(entry) => escrow_finish(
@@ -580,7 +592,7 @@ fn exited(inout rt: NativeRuntime, task: u64) eff [Fail[RuntimeError], Ffi[Pulse
     ended.bound = false;
     ended.leased = false;
     set_task(inout rt, task, ended);
-    let _ = PulseFiber::vesper_fiber_destroy(fiber);
+    let _ = fiber_destroy(inout rt.fibers, fiber);
 }
 
 /// Act on what a start, resume or cancel reported, answering at once the parks
@@ -590,7 +602,7 @@ fn step[D: Driver](
     inout driver: D,
     task: u64,
     sink kind: u64
-) eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]] {
+) eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     let fiber = task_at(in rt, task).fiber;
     loop {
         if kind == KIND_FAULT {
@@ -601,9 +613,9 @@ fn step[D: Driver](
             exited(inout rt, task);
             return;
         }
-        let op = PulseFiber::vesper_fiber_word(fiber, WORD_OP);
-        let want = PulseFiber::vesper_fiber_word(fiber, WORD_ARG0);
-        let dest = PulseFiber::vesper_fiber_word(fiber, WORD_ARG1);
+        let op = fiber_word(in rt.fibers, fiber, WORD_OP);
+        let want = fiber_word(in rt.fibers, fiber, WORD_ARG0);
+        let dest = fiber_word(in rt.fibers, fiber, WORD_ARG1);
         let owner = task_at(in rt, task);
         let mut errno = ENOSYS;
         if op == OP_YIELD {
@@ -624,7 +636,7 @@ fn step[D: Driver](
                 errno = EBADF;
             } else {
                 // Refuse the destination before submitting.
-                let frame = PulseFiber::vesper_fiber_word(fiber, WORD_DATA_LEN);
+                let frame = fiber_word(in rt.fibers, fiber, WORD_DATA_LEN);
                 if dest > frame || want > frame -% dest {
                     errno = EFAULT;
                 } else {
@@ -648,25 +660,24 @@ fn step[D: Driver](
                 }
             }
         }
-        kind = PulseFiber::vesper_fiber_resume(fiber, RESUME_ERROR, errno, PARKED_HANDLER);
+        kind = fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, errno, NONE);
     }
 }
 
 /// Answer a read's completion.
-fn deliver_read(inout rt: NativeRuntime, task: u64, event: Event) -> u64 eff [Ffi[PulseFiber]] {
+fn deliver_read(
+    inout rt: NativeRuntime,
+    task: u64,
+    event: Event
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
     let mut owner = task_at(in rt, task);
     let fiber = owner.fiber;
     if event.errno != 0 {
-        return PulseFiber::vesper_fiber_resume(
-            fiber,
-            RESUME_ERROR,
-            widen_u64(event.errno),
-            PARKED_HANDLER
-        );
+        return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, widen_u64(event.errno), NONE);
     }
     let count = event.len;
     let stored = rt.inbox.len();
-    let want = PulseFiber::vesper_fiber_word(fiber, WORD_ARG0);
+    let want = fiber_word(in rt.fibers, fiber, WORD_ARG0);
     let mut errno: u64 = 0;
     // A driver is an ordinary implementation: a malformed completion is not a
     // read of more than was asked for or delivered.
@@ -681,19 +692,19 @@ fn deliver_read(inout rt: NativeRuntime, task: u64, event: Event) -> u64 eff [Ff
         for i in 0..count {
             bytes.push(rt.inbox.try_get(event.start +% i).unwrap_or(0));
         }
-        let dest = PulseFiber::vesper_fiber_word(fiber, WORD_ARG1);
-        if count > 0 && PulseFiber::vesper_fiber_data_write(fiber, dest, in bytes.as_slice()) != 0 {
+        let dest = fiber_word(in rt.fibers, fiber, WORD_ARG1);
+        if count > 0 && fiber_data_write(in rt.fibers, fiber, dest, in bytes.as_slice()) != 0 {
             errno = EFAULT;
         }
     }
     if errno != 0 {
-        return PulseFiber::vesper_fiber_resume(fiber, RESUME_ERROR, errno, PARKED_HANDLER);
+        return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, errno, NONE);
     }
     if !owner.stream {
         owner.read_offset = owner.read_offset +% count;
         set_task(inout rt, task, owner);
     }
-    PulseFiber::vesper_fiber_resume(fiber, RESUME_VALUE, count, PARKED_HANDLER)
+    fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, count, NONE)
 }
 
 // lean/FiberLease.lean reads `takes_cancel`, `resume_point`, the record and
@@ -733,7 +744,7 @@ fn resume_task[D: Driver](
     inout rt: NativeRuntime,
     inout driver: D,
     event: Event
-) eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]] {
+) eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     let task = event.task;
     let mut owner = task_at(in rt, task);
     if owner.phase != TASK_LIVE {
@@ -741,8 +752,8 @@ fn resume_task[D: Driver](
         return;
     }
     let fiber = owner.fiber;
-    let created = PulseFiber::vesper_fiber_word(fiber, WORD_STATE) == STATE_CREATED;
-    let op = PulseFiber::vesper_fiber_word(fiber, WORD_OP);
+    let created = fiber_word(in rt.fibers, fiber, WORD_STATE) == STATE_CREATED;
+    let op = fiber_word(in rt.fibers, fiber, WORD_OP);
     let (reason, point) = resume_point(created, event.kind, op);
     if reason != FAULT_NONE {
         fault(inout rt, task, reason);
@@ -758,11 +769,11 @@ fn resume_task[D: Driver](
         set_task(inout rt, task, owner);
     }
     let kind = if cancel {
-        PulseFiber::vesper_fiber_cancel(fiber)
+        fiber_cancel(inout rt.fibers, fiber)
     } else if created {
-        PulseFiber::vesper_fiber_begin(fiber)
+        fiber_begin(inout rt.fibers, fiber)
     } else if event.kind == EVENT_YIELD {
-        PulseFiber::vesper_fiber_resume(fiber, RESUME_VALUE, 0, PARKED_HANDLER)
+        fiber_resume(inout rt.fibers, fiber, RESUME_VALUE, 0, NONE)
     } else {
         deliver_read(inout rt, task, event)
     };
@@ -821,7 +832,7 @@ fn enqueue(inout rt.{ready, inbox}: NativeRuntime, in done: Completions) {
 fn reap_one[R: Reaper](
     inout rt.{has_pool, pool}: NativeRuntime,
     inout reaper: R
-) -> bool eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]] {
+) -> bool eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     if !rt.has_pool {
         return false;
     }
@@ -840,7 +851,7 @@ fn reap_one[R: Reaper](
 pub fn runtime_cancel[D: Driver](
     inout rt.{cancelled, driver_cancelled, ready, ready_head}: NativeRuntime,
     inout driver: D
-) -> u32 eff [Ffi[PulseFiber], Ffi[PulseSys]] {
+) -> u32 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     rt.cancelled = true;
     if rt.driver_cancelled {
         return 0;
@@ -871,7 +882,7 @@ pub fn runtime_tick[D: Driver, R: Reaper](
     inout driver: D,
     inout reaper: R,
     wait: bool
-) -> Result[bool, u32] eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]] {
+) -> Result[bool, u32] eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     if !rt.driver_cancelled && rt.cancelled {
         let errno = runtime_cancel(inout rt, inout driver);
         if errno != 0 {
@@ -1023,7 +1034,7 @@ pub fn runtime_into_owner(inout rt: NativeRuntime, fiber_id: u64) -> Option[(u64
 pub fn runtime_discard(
     inout rt: NativeRuntime,
     fiber_id: u64
-) -> bool eff [Fail[RuntimeError], Ffi[PulseFiber]] {
+) -> bool eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch]] {
     let task = match task_of(in rt, fiber_id) {
         Option::Some(task) => task,
         Option::None => {
@@ -1041,17 +1052,18 @@ pub fn runtime_discard(
     owner.phase = TASK_ENDED;
     owner.bound = false;
     set_task(inout rt, task, owner);
-    let _ = PulseFiber::vesper_fiber_destroy(owner.fiber);
+    let _ = fiber_destroy(inout rt.fibers, owner.fiber);
     true
 }
 
 /// Destroy every fiber the runtime still holds, without running it to its
 /// exit.
-pub fn runtime_close(sink rt: NativeRuntime) eff [Ffi[PulseFiber]] {
+pub fn runtime_close(sink rt: NativeRuntime) eff [Ffi[FiberSys], Ffi[Switch]] {
+    let mut rt = rt;
     for i in 0..rt.tasks.len() {
         let task = task_at(in rt, i);
         if task.phase != TASK_ENDED {
-            let _ = PulseFiber::vesper_fiber_destroy(task.fiber);
+            let _ = fiber_destroy(inout rt.fibers, task.fiber);
         }
     }
 }
@@ -1069,7 +1081,7 @@ pub fn runtime_drain[D: Driver, R: Reaper](
     inout reaper: R,
     budget: u64,
     wait: bool,
-) -> Result[bool, Incomplete] eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]] {
+) -> Result[bool, Incomplete] eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     let mut ticks: u64 = 0;
     loop {
         if ready_is_empty(in rt) && driver.pending() == 0 && runtime_pending_reapers(in rt) == 0 {
@@ -1115,7 +1127,7 @@ pub fn runtime_shutdown[D: Driver, R: Reaper](
     inout reaper: R,
     budget: u64,
     wait: bool,
-) -> Result[bool, Incomplete] eff [Fail[RuntimeError], Ffi[PulseFiber], Ffi[PulseSys]] {
+) -> Result[bool, Incomplete] eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     let errno = runtime_cancel(inout rt, inout driver);
     if errno != 0 {
         return incomplete(INCOMPLETE_DRIVER, errno, sink ChunkSeq::new[u64]());

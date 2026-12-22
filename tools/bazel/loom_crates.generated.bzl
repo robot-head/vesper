@@ -387,11 +387,16 @@ LOOM_CRATES = {
     ],
     "crates/vesper-fiber-abi": [
         struct(
-            name = "pulse_native_package",
+            name = "port_package",
             directory = "vesper",
-            deps = ["//crates/vesper-pulse/vesper:package"],
+            deps = [
+                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-fiber-abi:package",
+            ],
             vsys = [
-                "fiber.vsys",
+                "stat-linux-aarch64.vsys",
+                "stat-linux-x86_64.vsys",
+                "stat-macos-aarch64.vsys",
             ],
         ),
     ],
