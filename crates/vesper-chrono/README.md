@@ -63,6 +63,16 @@ Three features live in their own Vesper packages:
 * [`@vesper-test/chrono-library`](../../packages/vesper-chrono-library-check):
   the host check for these and for replay records on Linux, macOS and Windows.
 
+Two checks of the package are written in Vesper.
+`aspect acceptance test-chrono-record-alloc` builds
+[`tests/native/chrono-record-alloc`](../../tests/native/chrono-record-alloc)
+with `--alloc-stats` and requires that a warm recorder allocates nothing.
+[`tests/executable/chrono-recorded-traces`](../../tests/executable/chrono-recorded-traces)
+replays LLDB's Intel PT recording, OpenCSD's CoreSight snapshots and the pinned
+library sweeps below, each only when the variable that names it is set:
+`VESPER_LLDB_INTELPT`, `VESPER_OPENCSD_SNAPSHOTS`, `VESPER_CHRONO_LIBC` and
+`VESPER_CHRONO_ELF_DIR`.
+
 ## Lens reverse watchpoints
 
 Run `vesper replay run.vchrono --key-file key.bin --dap` as a stdio debug
