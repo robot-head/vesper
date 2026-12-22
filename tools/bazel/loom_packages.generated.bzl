@@ -163,6 +163,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-fusion-api",
     "packages/vesper-git-baseline",
     "packages/vesper-git-baseline/archive",
+    "packages/vesper-gpu-compute",
     "packages/vesper-grammar",
     "packages/vesper-grammar-check",
     "packages/vesper-highlight",

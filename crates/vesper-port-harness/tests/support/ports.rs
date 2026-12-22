@@ -152,7 +152,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-quarry", "quarry", VESPER, None, B),
     ("vesper-simpulse", "simpulse", VESPER, None, B),
     ("vesper-std-driver", "stddriver", VESPER, None, B),
-    ("vesper-tensor", "tensor", VESPER, None, B),
 ];
 
 /// The string literals of `const <list>` in a build script.

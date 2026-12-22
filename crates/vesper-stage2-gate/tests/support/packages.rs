@@ -1294,6 +1294,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
     ),
     (
+        "vesper-gpu-compute",
+        "@vesper/gpu-compute, the Vulkan compute runtime, Tensor decoder drivers and GPU broadphase of Vesper GPU Compute, run on a device by tests/gpu/compute in aspect ci validate-gpu (no Stage 2 object: nothing links it yet)",
+    ),
+    (
         "vesper-tensor",
         "@vesper/tensor, the CPU decoder, weight formats, llama2.c, GGUF and safetensors loaders, tokenizer, sampler and fixed-shape host graph of Vesper Tensor, tested by tests/executable/tensor-host, tensor-kernels, tensor-model and tensor-formats (no Stage 2 object: nothing links it yet)",
     ),

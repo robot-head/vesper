@@ -10009,7 +10009,7 @@ theorem retraction_cancels (w : Int) : w + (-w) = 0
     [#link(<ch-38>)[Chapter 41]], [Vesper Ignis (Tri-Backend 3D Engine)], [`@vesper/ignis` (`packages/vesper-ignis`, `.vsys` for Vulkan 1.4 / D3D12 / Metal 4): WASI Slang, committed SPIR-V, static hazard barriers],
     [#link(<ch-39>)[Chapter 42]], [Vesper Kinetic (Deterministic Physics)], [`@vesper/kinetic` (`packages/vesper-kinetic`): `eff [DetFloat]`, graph-colored SIMD XPBD, Morton LBVH, rollback],
     [#link(<ch-40>)[Chapter 43]], [Vesper Resonance (Realtime DSP & Control)], [`@vesper/resonance` (`packages/vesper-resonance`): `@realtime`, wait-free SPSC rings, automatic PDC delay graphs],
-    [#link(<ch-41>)[Chapter 44]], [Vesper Tensor (Shape-Checked ML & LLM)], [`@vesper/tensor` (`crates/vesper-tensor/vesper`, `@vesper/egraph` fusion): monomial shapes, `wire struct` quantization, `KvPageLease` GQA],
+    [#link(<ch-41>)[Chapter 44]], [Vesper Tensor (Shape-Checked ML & LLM)], [`@vesper/tensor` (`packages/vesper-tensor`, `@vesper/egraph` fusion): monomial shapes, `wire struct` quantization, `KvPageLease` GQA],
   ),
   kind: table,
 )
@@ -10886,7 +10886,7 @@ theorem pdc_paths_equal {d : Dag} (h : Compensated d) {s t k₁ k₂ : Nat}
 <ch-41>
 #chapter-deck[Shape Contracts, Quantized Weights, Operator Fusion, and KV-Cache Ownership]
 
-*Vesper Tensor* (`@vesper/tensor`, self-hosted across `crates/vesper-tensor/vesper`, `packages/vesper-check-tensor-types`, and `packages/vesper-egraph`) handles shape-checked tensor compute, operator fusion, and local LLM/VLM inference. Its contracts combine compile-time shape checking (`Tensor[DType, [Dims]]` and region-borrowed `TensorView[r, DType, [Dims]]` under `eff [Tensor]`), mapped quantized weights (`GGUF`, `Safetensors`, `Q4_0`/`Q4_K`, `FP8`, and `MXFP4`), CPU/GPU epilogue fusion, and linear `KvPageLease` serving. Format, backend, and lifecycle coverage require implementation-specific validation.
+*Vesper Tensor* (`@vesper/tensor`, self-hosted across `packages/vesper-tensor`, `packages/vesper-check-tensor-types`, and `packages/vesper-egraph`) handles shape-checked tensor compute, operator fusion, and local LLM/VLM inference. Its contracts combine compile-time shape checking (`Tensor[DType, [Dims]]` and region-borrowed `TensorView[r, DType, [Dims]]` under `eff [Tensor]`), mapped quantized weights (`GGUF`, `Safetensors`, `Q4_0`/`Q4_K`, `FP8`, and `MXFP4`), CPU/GPU epilogue fusion, and linear `KvPageLease` serving. Format, backend, and lifecycle coverage require implementation-specific validation.
 
 === 44.1 Compile-Time Dimension Unification, Operator Fusion, and KV-Lease Guarantees
 <ch-41-1>
@@ -11052,7 +11052,7 @@ theorem gqa_kv_head_index_in_bounds (qHeads kvHeads qh : Nat)
 
 === 44.5 Self-Hosted Symbolic Shape Unifier and `@vesper/egraph` Epilogue Fuser (`@vesper/tensor`)
 <ch-41-5>
-`packages/vesper-check-tensor-types` and `@vesper/tensor` (`crates/vesper-tensor/vesper`) normalize monomial `DimExpr` shapes (`Const`, `Sym`, `Mul`) to verify `[M, K] x [K, N] -> [M, N]` contractions, 32-weight `Q4_0` super-block alignment, even RoPE head widths, and GQA `QHeads % KvHeads == 0` head-group ratios (`gqa_kv_head_index_in_bounds`). At Stage 4, `@vesper/egraph` (`packages/vesper-egraph`) rewrites `Q4MatVec(W, RmsNorm(x, nw, eps))` and trailing `SwiGLU`/residual epilogues into single-pass L1-resident kernels without intermediate HBM materialization.
+`packages/vesper-check-tensor-types` and `@vesper/tensor` (`packages/vesper-tensor`) normalize monomial `DimExpr` shapes (`Const`, `Sym`, `Mul`) to verify `[M, K] x [K, N] -> [M, N]` contractions, 32-weight `Q4_0` super-block alignment, even RoPE head widths, and GQA `QHeads % KvHeads == 0` head-group ratios (`gqa_kv_head_index_in_bounds`). At Stage 4, `@vesper/egraph` (`packages/vesper-egraph`) rewrites `Q4MatVec(W, RmsNorm(x, nw, eps))` and trailing `SwiGLU`/residual epilogues into single-pass L1-resident kernels without intermediate HBM materialization.
 
 = Part VIII. Mechanized Metatheory
 <part-8>
