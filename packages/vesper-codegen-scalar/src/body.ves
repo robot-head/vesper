@@ -3069,6 +3069,7 @@ impl Gen {
         inout self,
         effects: u32,
         tail_ok: bool,
+        generic_ok: bool,
         inout fails: ChunkSeq[u64],
     ) -> (bool, u64) {
         let mut plain = true;
@@ -3098,9 +3099,12 @@ impl Gen {
                 // A handler's graph sees it under the function's
                 // capability label (`$fncap:f:i`, the checker's
                 // `handler_effects`), which changes nothing here.
-            } else if eff.n == 0 && self.effect_in_scope(eff_name) {
+            } else if (eff.n == 0 || (eff.n == 1 && generic_ok)) && self.effect_in_scope(eff_name) {
                 // An effect a handler in scope takes (#6683): its operations
-                // are performed at the handler (`INST_PERFORM`).
+                // are performed at the handler (`INST_PERFORM`). A graph
+                // planned here may name a generic effect's instance; a
+                // function called directly may not, since no such helper is
+                // expanded in its caller.
             } else if eff.n == 0 && self.is_session_effect(eff_name) {
                 // A bound Pulse/Source session effect: its operations park
                 // the fiber (`INST_SESSION_PARK`).
@@ -3140,7 +3144,7 @@ impl Gen {
         let result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
         let tail_ok = worker_loop_name(in self.ctx.names, f.name);
-        let (eff_plain, _) = self.body_header_effects(effects, tail_ok, inout fails);
+        let (eff_plain, _) = self.body_header_effects(effects, tail_ok, false, inout fails);
         let mut plain = eff_plain;
         i = add(i, 2);
         let nb = self.program.op(i);
@@ -3181,7 +3185,12 @@ impl Gen {
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
         let tail_ok = worker_loop_name(in self.ctx.names, f.name);
-        let (eff_plain, eff_captures) = self.body_header_effects(effects, tail_ok, inout h.fails);
+        let (eff_plain, eff_captures) = self.body_header_effects(
+            effects,
+            tail_ok,
+            true,
+            inout h.fails,
+        );
         h.plain = eff_plain;
         h.captures = eff_captures;
         i = add(i, 2);
@@ -6638,7 +6647,11 @@ impl Gen {
         } else if i.op == Op::Call && self.effect_depth(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_PERFORM;
             let callee_sym = n32(self.program.op(i.a));
-            let (depth, index, forwarded) = self.effect_site(callee_sym);
+            let type_arg = self.call_type_arg(i);
+            let (depth, index, forwarded) = self.effect_site(callee_sym, type_arg);
+            if depth == NONE64 {
+                return false;
+            }
             if !self.body_perform(
                 in h,
                 i,

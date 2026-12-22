@@ -1391,11 +1391,14 @@ impl Gen {
     }
 
     // Whether a handler of an effect other than `Fail` is one the plan
-    // takes: no type arguments, region or dispatch by label;
+    // takes: at most one type argument, no region or dispatch by label;
     // a `return` pattern that binds a name or nothing, or for a state the
     // pair `(value, state)`; each clause's patterns names or wildcards.
     fn effect_handler_shape(in self, r: HandlerRow) -> bool {
-        if r.nargs != 0
+        // One type argument, a plain named type, tells a generic effect's
+        // instances apart.
+        if r.nargs > 1
+            || (r.nargs == 1 && r.arg == 0)
             || r.region
             || r.body == NO_GRAPH
             || (r.labelled && !self.constant_handler_body(r.body))
@@ -1642,10 +1645,11 @@ impl Gen {
 
     // The handler of an effect other than `Fail` that takes a call of
     // `callee` (`perform_values`: the innermost handler of the call's
-    // effect, which must hold a clause for the operation): its depth on the
+    // effect, which must hold a clause for the operation; for a call with
+    // the type argument named `arg`, of that instance): its depth on the
     // handler stack, the operation's index in its clauses and whether the
     // call forwards through a helper. Both indices are NONE64 without a handler.
-    pub fn effect_site(in self, callee: u32) -> (u64, u64, bool) {
+    pub fn effect_site(in self, callee: u32, arg: u32) -> (u64, u64, bool) {
         let mut k = self.hstack.len();
         if k == 0 {
             return (NONE64, NONE64, false);
@@ -1661,6 +1665,9 @@ impl Gen {
                 continue;
             }
             let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if arg != 0 && r.nargs != 0 && r.arg != arg {
+                continue;
+            }
             for j in 0..r.op_n {
                 if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
                     return (k, j, operation != callee);
@@ -1668,6 +1675,39 @@ impl Gen {
             }
         }
         (NONE64, NONE64, false)
+    }
+
+    // The name of the one type argument the call `i` is written with: 0 for
+    // none, NONE32 for any other list.
+    pub fn call_type_arg(inout self.{ctx.types, program}, i: InstRow) -> u32 {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        let ntypes = self.program.op(after);
+        if ntypes == 0 {
+            return 0;
+        }
+        let t = default_type(inout self.ctx.types, n32(self.program.op(inc(after))));
+        let node = self.ctx.types.node(t);
+        if ntypes != 1 || node.kind != TyKind::Named || node.n != 0 {
+            return NONE32;
+        }
+        node.name
+    }
+
+    // Whether the stack holds handlers of two instances of the generic
+    // effect `r` handles: a call without a type argument then names neither.
+    fn instances_differ(in self, r: HandlerRow) -> bool {
+        for k in 0..self.hstack.len() {
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0 {
+                continue;
+            }
+            let other = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if other.effect == r.effect && other.arg != r.arg {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether a handler of effect `name` is on the handler stack.
@@ -1685,7 +1725,7 @@ impl Gen {
 
     // The depth `effect_site` finds, NONE64 for none.
     pub fn effect_depth(in self, callee: u32) -> u64 {
-        let (depth, index, forwarded) = self.effect_site(callee);
+        let (depth, index, forwarded) = self.effect_site(callee, 0);
         depth
     }
 
@@ -1708,11 +1748,16 @@ impl Gen {
         let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
         let ntypes = self.program.op(after);
         let cap = self.program.op(add(inc(after), ntypes));
-        if ntypes != 0 || cap != 0 {
-            return false;
-        }
         let entry = u64_at(in self.hstack, depth);
         let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+        // A type argument names an instance of a generic effect
+        // (`effect_site` matched it); a generic operation has no plan.
+        if cap != 0
+            || (ntypes != 0 && (ntypes != 1 || r.nargs != 1))
+            || (ntypes == 0 && self.instances_differ(r))
+        {
+            return false;
+        }
         let op = self.handler_op(add(r.op_a, index));
         let tail = if r.stateful { 2 } else { 1 };
         if nargs != (op.pat_n -% tail) || !effect_word(self.body_lane(i.ty)) {
