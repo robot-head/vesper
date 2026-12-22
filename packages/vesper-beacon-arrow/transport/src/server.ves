@@ -195,8 +195,9 @@ struct PeerStream {
     held_id: i64,
     reason: ChunkSeq[u8],
     since_ms: u64,
-    // The unary request was read.
+    // The unary request was read, and whether it waits for queue space.
     taken: bool,
+    waiting: bool,
     request: ChunkSeq[u8],
     // Trailers follow once the queued reply leaves.
     finishing: bool,
@@ -212,6 +213,7 @@ fn peer_stream(id: u32, limits: DecodeLimits) -> PeerStream {
         reason: ChunkSeq::new[u8](),
         since_ms: 0,
         taken: false,
+        waiting: false,
         request: ChunkSeq::new[u8](),
         finishing: false,
     }
@@ -643,7 +645,8 @@ fn stream_drive(
         reason,
         request,
         since_ms,
-        taken
+        taken,
+        waiting
     }: PeerStream,
     now: u64,
 ) {
@@ -719,7 +722,7 @@ fn peer_drive(
                 // A stream the peer reset is gone, with what it held.
                 if call_select(inout p.call, s.id) {
                     stream_drive(inout r, inout p, inout s, now);
-                    p.holding = p.holding || s.holding;
+                    p.holding = p.holding || s.holding || s.waiting;
                     p.flushed = p.flushed && call_flushed(in p.call);
                     if !call_close_stream(inout p.call) {
                         p.streams.push(sink s);
@@ -735,7 +738,7 @@ fn peer_drive(
 fn peer_unary(
     inout r: Receiver,
     inout p.{call, dead, pending}: Peer,
-    inout s.{finishing, request, since_ms, taken}: PeerStream,
+    inout s.{finishing, request, since_ms, taken, waiting}: PeerStream,
     service: Service,
     now: u64,
 ) {
@@ -762,7 +765,8 @@ fn peer_unary(
         (now -% s.since_ms) *% NANOS_PER_MILLI,
         r.config.admission_ms *% NANOS_PER_MILLI,
     );
-    if status == WAIT_ADMISSION {
+    s.waiting = status == WAIT_ADMISSION;
+    if s.waiting {
         return;
     }
     if status != OK {

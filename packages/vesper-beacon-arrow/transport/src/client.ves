@@ -6,6 +6,7 @@ use @vesper/beacon-arrow-grpc::{
     INSECURE_AUTH,
     Service,
     WAIT_CREDIT,
+    RPC_FAILED,
     WAIT_STATUS,
     call_compression,
     call_drain,
@@ -21,6 +22,7 @@ use @vesper/beacon-arrow-grpc::{
     exchange_cleartext,
     exchange_configure,
     exchange_disconnect,
+    exchange_feed,
     exchange_flush,
     exchange_new,
     exchange_reconnect,
@@ -56,6 +58,9 @@ use self::socket::{
 
 // Results past the gRPC codes of `@vesper/beacon-arrow-grpc`: no connection,
 // a connection that dropped, and a protocol failure.
+// `sender_step` and `exporter_step` have more to do. No gRPC status takes this
+// value, so a receiver's answer is never read as a wait.
+pub const SEND_PENDING: u64 = 99;
 pub const SEND_UNREACHABLE: u64 = 100;
 pub const SEND_LOST: u64 = 101;
 pub const SEND_BROKEN: u64 = 102;
@@ -262,8 +267,8 @@ fn sender_fail(
     code
 }
 
-// Advance one batch without blocking. `WAIT_STATUS` and `WAIT_CREDIT` ask
-// for another call with the same batch. `OK` is its acknowledgement, and any
+// Advance one batch without blocking. `SEND_PENDING` asks for another call
+// with the same batch. `OK` is its acknowledgement, and any
 // other result ends the stream: the next batch opens a new connection.
 pub fn sender_step(
     inout s.{
@@ -315,8 +320,14 @@ pub fn sender_step(
         return sender_fail(inout s, settled);
     }
     if !late.is_empty() {
-        let fed = sender_advance(inout s, in batch, in late.as_slice(), now);
-        return sender_settle(inout s, fed);
+        if code == WAIT_STATUS || code == WAIT_CREDIT {
+            let fed = sender_advance(inout s, in batch, in late.as_slice(), now);
+            return sender_settle(inout s, fed);
+        }
+        // The batch has its answer: what came after must not submit it again.
+        if code == OK {
+            let _ = exchange_feed(inout s.exchange, in late.as_slice());
+        }
     }
     sender_settle(inout s, code)
 }
@@ -347,7 +358,7 @@ fn sender_settle(
     code: u64,
 ) -> u64 eff [Ffi[BeaconNet]] {
     if code == WAIT_STATUS || code == WAIT_CREDIT {
-        return code;
+        return SEND_PENDING;
     }
     s.sending = false;
     if code != OK {
@@ -385,7 +396,7 @@ pub fn sender_send(
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     loop {
         let code = sender_step(inout s, in batch);
-        if code != WAIT_STATUS && code != WAIT_CREDIT {
+        if code != SEND_PENDING {
             return code;
         }
         link_wait(inout s.conn);
@@ -483,7 +494,7 @@ fn exporter_fail(
     code
 }
 
-// Advance one export without blocking. `WAIT_STATUS` asks for another call
+// Advance one export without blocking. `SEND_PENDING` asks for another call
 // with the same request. On `OK`, `response` holds the reply.
 pub fn exporter_step(
     inout e.{
@@ -567,14 +578,20 @@ pub fn exporter_step(
             return OK;
         }
         if code != WAIT_STATUS {
-            let status = call_grpc_status(in e.call);
-            return exporter_fail(inout e, status);
+            // A refused RPC answers with the peer's status. Anything else is
+            // a response this end does not accept.
+            let failure = if code == RPC_FAILED {
+                call_grpc_status(in e.call)
+            } else {
+                SEND_BROKEN
+            };
+            return exporter_fail(inout e, failure);
         }
     }
     if now -% e.started_ms >= e.timeout_ms {
         return exporter_fail(inout e, SEND_TIMEOUT);
     }
-    WAIT_STATUS
+    SEND_PENDING
 }
 
 // Export one request and wait for the reply.
@@ -603,7 +620,7 @@ pub fn exporter_export(
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     loop {
         let code = exporter_step(inout e, service, in request);
-        if code != WAIT_STATUS {
+        if code != SEND_PENDING {
             return code;
         }
         link_wait(inout e.conn);
