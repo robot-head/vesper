@@ -34,6 +34,7 @@ use @vesper/beacon-arrow-transport::client::{
     sender_new,
     sender_secure,
     sender_step,
+    sender_streaming,
 };
 use @vesper/beacon-arrow-transport::server::{
     Receiver,
@@ -86,6 +87,7 @@ const LARGE_REQUEST: u64 = 200000;
 const BYTE: u64 = 255;
 const RECORDED_FAILED: i32 = 17;
 const SECURE_FAILED: i32 = 20;
+const ACK_CLOSE_FAILED: i32 = 21;
 const STREAMS_FAILED: i32 = 30;
 const WHOLE_FAILED: i32 = 31;
 const RESET_FAILED: i32 = 32;
@@ -295,6 +297,52 @@ fn large(inout r: Receiver, port: u16) -> bool eff [Ffi[BeaconNet], Ffi[Crypto]]
     let status = deliver(inout r, inout s, in bytes.as_slice());
     sender_close(inout s);
     status == OK && took_logs(inout r, ROWS, LOG_TIME)
+}
+
+// The receiver goes away once it has answered. The sender still reports that
+// answer, and that its stream is over.
+fn closed_after_answer() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut r = match receiver_listen(in address(NO_PORT), receiver_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut under = encoder(default_config());
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(1);
+    let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    let bytes = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return false,
+    };
+    let mut s = match sender_new(
+        address(receiver_port(in r)),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut taken = false;
+    for _ in 0..ROUNDS {
+        if sender_step(inout s, in bytes.as_slice()) != SEND_PENDING {
+            return false;
+        }
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            return false;
+        }
+        if took_logs(inout r, 1, LOG_TIME) {
+            taken = true;
+            break;
+        }
+    }
+    receiver_close(inout r);
+    let answered = sender_step(inout s, in bytes.as_slice()) == OK;
+    let over = !sender_streaming(in s);
+    sender_close(inout s);
+    taken && answered && over
 }
 
 fn run(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
@@ -797,6 +845,9 @@ pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     let secured = secure();
     if secured != 0 {
         return secured;
+    }
+    if !closed_after_answer() {
+        return ACK_CLOSE_FAILED;
     }
     let mut config = receiver_config();
     config.queue_depth = QUEUE;
