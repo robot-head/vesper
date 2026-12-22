@@ -1,5 +1,5 @@
 use super::*;
-use vesper_fiber_abi::{
+use oracle_fiber_abi::{
     fiber,
     unwind::{CfiError, CfiFunction, CfiTable},
 };
@@ -65,7 +65,7 @@ impl JitPrototype {
         })
     }
     /// DWARF CFI of every generated function, at its final address (see
-    /// [`vesper_fiber_abi::unwind`]).
+    /// [`oracle_fiber_abi::unwind`]).
     pub fn cfi(&self) -> &CfiTable {
         &self.cfi
     }
