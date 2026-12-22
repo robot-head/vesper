@@ -113,6 +113,7 @@ use self::linear::{
     paths_overlap,
     pattern_binds,
     is_shared_pattern,
+    is_shared_type,
     pattern_binds_at,
     pattern_binds_nothing,
     place_root,
@@ -2468,6 +2469,67 @@ fn match_borrows_write(inout ck: Ck, scrutinee: u32, wr: Write, writable: bool) 
     return_vector[u32](inout ck.work.ids, sink held);
     return_vector[u32](inout ck.work.ids, sink written);
     checked
+}
+
+// The `match` on a `Shared` handle (§14.4) whose arms make the access `wr`
+// of the handle it lends them, or NONE32. The scrutinee's own access
+// precedes the borrow.
+fn shared_lender(inout ck: Ck, wr: Write) -> u32 {
+    if !ck.ctx.world.shared_active || wr.root == NONE32 {
+        return NONE32;
+    }
+    let mut k = ck.next_enclosing(0, wr.start, wr.end);
+    while k < ck.exs.len() {
+        let here = wrapping_u32(k);
+        let m = ck.ex(here);
+        k = ck.next_enclosing(k +% 1, wr.start, wr.end);
+        if m.kind != E_MATCH {
+            continue;
+        }
+        let whole = ck.ex(m.x);
+        if wr.start >= whole.start && wr.end <= whole.end {
+            continue;
+        }
+        if is_shared_type(in ck, ex_type(in ck, m.x))
+            && match_borrows_write(inout ck, m.x, wr, false)
+        {
+            return here;
+        }
+    }
+    NONE32
+}
+
+// The E0301 row of the access `wr` of the handle the `match` `lender` lends,
+// named by the scrutinee: the access is of the same handle.
+fn shared_lend_finding(in ck: Ck, lender: u32, wr: Write) -> FailUnwind {
+    let scrutinee = ck.ex_x(lender);
+    let whole = ck.ex(scrutinee);
+    FailUnwind {
+        kind: FINDING_MATCH_BORROW,
+        effect: scrutinee,
+        start: wr.start,
+        end: wr.end,
+        name: scrutinee,
+        binding_start: whole.start,
+        binding_end: whole.end,
+        use_start: whole.start,
+        use_end: whole.end,
+    }
+}
+
+// Whether `e` is the scrutinee of a `match` on a `Shared` handle, which
+// lends the handle to its arms and moves nothing.
+fn lends_shared_scrutinee(in ck: Ck, e: u32) -> bool {
+    if !is_shared_type(in ck, ex_type(in ck, e)) {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let k = wrapping_u32(i);
+        if ck.ex_kind(k) == E_MATCH && ck.ex_x(k) == e {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_borrows_write_with_buffers(
@@ -6012,6 +6074,22 @@ pub fn maybe_ownership_error(
             }
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             mark(inout borrowed, ex.x);
+            if ck.ctx.world.shared_active {
+                let target = ck.ex(ex.x);
+                let assigned = Write {
+                    root: place_root(in ck, ex.x),
+                    receiver_call: NONE32,
+                    start: target.start,
+                    end: target.end,
+                    moved: false,
+                    site: root_site(in ck, ex.x),
+                    assumed: false,
+                };
+                let lender = shared_lender(inout ck, assigned);
+                if lender != NONE32 {
+                    found.push(shared_lend_finding(in ck, lender, assigned));
+                }
+            }
             let mut shared_projection = false;
             for k in 0..shared_assignments.len() {
                 if u32_at(in shared_assignments, k) == wrapping_u32(i) {
@@ -6208,6 +6286,25 @@ pub fn maybe_ownership_error(
         }
         let matched = marked(in scrutinees, e);
         let root = place_root(in ck, e);
+        if matched && lends_shared_scrutinee(in ck, e) {
+            continue;
+        }
+        if ck.ctx.world.shared_active {
+            let taken = Write {
+                root,
+                receiver_call: NONE32,
+                start: ex.start,
+                end: ex.end,
+                moved: true,
+                site: root_site(in ck, e),
+                assumed: false,
+            };
+            let lender = shared_lender(inout ck, taken);
+            if lender != NONE32 {
+                found.push(shared_lend_finding(in ck, lender, taken));
+                continue;
+            }
+        }
         // A linear value's moves are the proof's above.
         let linear = value_mode == TyMode::Linear;
         // A match whose patterns bind nothing only tests the place.
@@ -6401,6 +6498,11 @@ pub fn maybe_ownership_error(
                 || !shared_receiver_write(in ck, in user, wr, inout found))
         {
             return OWNERSHIP_SHARED;
+        }
+        let lender = shared_lender(inout ck, wr);
+        if lender != NONE32 {
+            found.push(shared_lend_finding(in ck, lender, wr));
+            continue;
         }
         let mut k = ck.next_enclosing(0, wr.start, wr.end);
         while k < count {
