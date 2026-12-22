@@ -9209,7 +9209,7 @@ theorem bbrv3_edt_launch_monotonic (prev now delay : Nat)
 
 === 35.5 RFC 9000 Packet-Number Decoder, BBRv3 Pacer, and UMEM Ring Verifier (`@vesper/warp`)
 <ch-32-5>
-Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-umem`, and the TCP sources in `tools/warp-oracles/vesper-warp-tcp/vesper`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
+Across the Warp sources (`packages/vesper-warp`, `vesper-warp-crypto`, `vesper-warp-tcp`, and `vesper-warp-umem`), Vesper implements RFC 9000 Appendix A.3 62-bit packet-number window reconstruction, RFC 9293 TCP segment state machines, BBRv3 bandwidth-delay product `cwnd` clamping and monotonic Earliest Departure Time (`SO_TXTIME`) pacing (`bbrv3_edt_launch_monotonic`), hierarchical timing wheels, and four-ring `AF_XDP` (`FILL`, `RX`, `TX`, `COMPLETION`) frame conservation checks (`umem_step_conserves_total_frames`) over `.vsys` `mmap` and socket descriptors, crossing the thin `vesper-crypto-sys` C-ABI shim solely for X.509 handshake and cipher primitives.
 
 
 == 36. Vesper Prism: HTTP/2/3 and WebSocket Service Contracts
