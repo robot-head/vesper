@@ -554,6 +554,14 @@ const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packa
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-beacon",
+        "@vesper/beacon, replayed by tests/executable/beacon-core through `aspect ci goldens`",
+    ),
+    (
+        "vesper-beacon-arrow",
+        "@vesper/beacon-arrow and its packages, replayed by tests/executable/beacon-* through `aspect ci goldens`",
+    ),
     ("vesper-chorus-durable", CHORUS_PROBES),
     ("vesper-chorus-durable-probe", CHORUS_PROBES),
     ("vesper-chorus-replica-probe", CHORUS_PROBES),
