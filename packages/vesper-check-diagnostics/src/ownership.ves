@@ -1450,6 +1450,55 @@ fn arm_binder_borrowed(
     false
 }
 
+// Whether the binding `root` at `site` is bound by a `match` over a view: an
+// element view (`xs.try_get(i)`), a place in a borrowed parameter, or a place
+// in such a binding. What it names belongs to the viewed value, so a `match`
+// on it lends it and moves nothing.
+fn view_binder(
+    in ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    root: u32,
+    site: u64,
+) -> bool {
+    if site == NONE64 {
+        return false;
+    }
+    let mut next = ck.next_enclosing(0, site, site);
+    while next < ck.exs.len() {
+        let k = next;
+        next = ck.next_enclosing(k +% 1, site, site);
+        if ck.ex_kind(wrapping_u32(k)) != E_MATCH {
+            continue;
+        }
+        let m = ck.ex(wrapping_u32(k));
+        if m.kind != E_MATCH || site < m.start || site >= m.end {
+            continue;
+        }
+        let mut binds = false;
+        for a in 0..widen_u64(m.n) {
+            if let Option::Some(arm) = ck.arms.try_get(widen_u64(m.a) +% a) {
+                binds = binds || pattern_binds_at(in ck, arm.pat, root, site);
+            }
+        }
+        if !binds {
+            continue;
+        }
+        let scrutinee = ck.ex(m.x);
+        if scrutinee.kind == E_CALL && ck.ex(scrutinee.x).kind == E_FIELD {
+            return element_view_call(in ck, scrutinee);
+        }
+        if scrutinee.kind != E_NAME && scrutinee.kind != E_FIELD {
+            return false;
+        }
+        let base = place_root(in ck, m.x);
+        return base != NONE32
+            && (borrowed_param(in ck, in user, in spans, m.start, base, true, false)
+                || view_binder(in ck, in user, in spans, base, root_site(in ck, m.x)));
+    }
+    false
+}
+
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
 }
@@ -6218,8 +6267,11 @@ pub fn maybe_ownership_error(
         let root = place_root(in ck, e);
         // A linear value's moves are the proof's above.
         let linear = value_mode == TyMode::Linear;
-        // A match whose patterns bind nothing only tests the place.
-        if !linear && marked(in inert, e) {
+        // A match whose patterns bind nothing only tests the place, and one
+        // on a place inside a view lends it.
+        if !linear && (marked(in inert, e)
+            || (matched && view_binder(in ck, in user, in spans, root, root_site(in ck, e))))
+        {
             continue;
         }
         // What a `match` binds from a `Shared` handle stays in its block.
