@@ -39,6 +39,7 @@
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{
+    FAIL_NAME,
     TyKind,
     Vars,
     bind_type_parameters,
@@ -6713,7 +6714,8 @@ impl Gen {
         } else if i.op == Op::Indirect && self.site_target != 0 {
             // `invoke_tag` with one target (#5717): a direct call of the
             // function, in a dispatch block. Its arguments are scalars read
-            // `in`, and it neither fails nor writes a stored result.
+            // `in`, and it writes no stored result. A target that fails is
+            // called as a `fail_only` callee is, its failure raised again.
             kind = INST_CALL;
             indirect = true;
             callee_value = self.body_value(in h, self.program.op(i.a));
@@ -6731,14 +6733,19 @@ impl Gen {
                 inout ch_fails,
             );
             let may_fail = !ch_fails.is_empty();
-            self.recycle_words(sink ch_fails);
             let n = self.program.op(inc(i.a));
-            if !ch_plain || may_fail || self.body_never(ch_result) {
+            if !ch_plain || self.body_never(ch_result) {
                 return false;
+            }
+            if may_fail {
+                kind = INST_FAIL_CALL;
             }
             let product = self.body_lane(i.ty) == LANE_PRODUCT;
             extra.push(call);
             if self.body_has_inout(i, n) {
+                if may_fail {
+                    return false;
+                }
                 kind = INST_INOUT_CALL;
                 if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                     return false;
@@ -6770,6 +6777,10 @@ impl Gen {
                     }
                 );
             }
+            if may_fail && !self.body_reraise(in h, in ch_fails, inout extra) {
+                return false;
+            }
+            self.recycle_words(sink ch_fails);
         } else if i.op == Op::Call {
             if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
                 // A foreign (`.vsys`) operation (#2751).
@@ -12605,7 +12616,8 @@ fn worker_loop_name(in names: Names, sym: u32) -> bool {
 }
 
 // Whether function `f` is `native::inline_function_param`'s: a function with
-// an empty effect row that takes a function value and does not return one
+// an effect row of foreign effects and `Fail` instances only (or an empty one)
+// that takes a function value and does not return one
 // (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
 // bounds), as the walk inlines it. The workers prelude's `parallel_for` has a
 // row variable and counts too (`worker_loop_name`, #7144).
@@ -12640,7 +12652,11 @@ fn inline_function_param(
     }
     for k in 0..widen_u64(row.n) {
         let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
-        if eff.label != 0 || !ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes()) {
+        // A `Fail` is raised through the caller's own instances.
+        let fails = eff.n == 1 && ctx.names.spells(eff.name, in FAIL_NAME.as_bytes());
+        if eff.label != 0
+            || !(fails || ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes()))
+        {
             return false;
         }
     }
