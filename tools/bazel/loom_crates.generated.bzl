@@ -7,16 +7,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-ffi": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-std/hash:package",
-                "//packages/vesper-vsys:package",
-            ],
-        ),
-    ],
     "crates/vesper-fiber-abi": [
         struct(
             name = "port_package",
