@@ -200,7 +200,9 @@ exercise the Vesper packages through their generated native bindings.
   keys, names and string values come from a `Vocabulary` of static words, and
   sensitive bytes leave `Pii` and `Secret` only as the redaction marker or a
   keyed fingerprint. `tests/executable/beacon-telemetry` compares the OTLP
-  requests and OTAP batches of what it builds with recorded ones.
+  requests and OTAP batches of what it builds with recorded ones. `ring`
+  encodes the oldest records of a telemetry ring as one OTAP trace batch, for
+  a caller to drop from the ring once the receiver accepts it.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
@@ -345,6 +347,9 @@ exercise the Vesper packages through their generated native bindings.
   loopback, in cleartext and over TLS with client certificates and a token,
   and replays what a tonic client sends, one stream at a time and several at
   once.
+  `framed` carries the same batches over any byte stream, each as one
+  length-prefixed message answered with a status, and does no I/O of its own.
+  `tests/executable/beacon-framed` replays a recorded stream through it.
 
 Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback
