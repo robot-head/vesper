@@ -1,10 +1,11 @@
 # @vesper/stage2-runner
 
-A native Linux host that runs a Stage 2 core module on shared memories and
-WASI threads. It is a Vesper program over the Wasmtime C API
-(`@vesper/wasmtime`). On macOS and Windows the host is the Rust crate
-`crates/vesper-stage2-runner`, built with
-`cargo build --locked --release -p vesper-stage2-runner`.
+A native host that runs a Stage 2 core module on shared memories and WASI
+threads. It is a Vesper program over the Wasmtime C API (`@vesper/wasmtime`),
+and its system calls are in `@vesper/stage2-os`, for Linux x86-64, macOS on
+AArch64 and Windows x86-64. The checks run the Linux build only. On macOS and
+Windows the host in use is the Rust crate `crates/vesper-stage2-runner`, built
+with `cargo build --locked --release -p vesper-stage2-runner`.
 
 ## How Stage 2 runs as a core module
 
