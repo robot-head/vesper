@@ -153,7 +153,7 @@ pub linear enum RdmaAbandonedRegion {
 }
 
 // One registered region. Its bytes are `bytes[off .. off + len]` of the
-// fabric's pool, which has room for `cap` bytes there.
+// fabric's pool, which holds the live regions back to back.
 copy struct RegionRow {
     live: bool,
     node: u32,
@@ -163,7 +163,6 @@ copy struct RegionRow {
     in_flight: u32,
     off: u64,
     len: u64,
-    cap: u64,
 }
 
 // One RNIC: the slot and generation counters, and the ends of its send queue
@@ -235,7 +234,6 @@ fn empty_row() -> RegionRow {
         in_flight: 0,
         off: 0,
         len: 0,
-        cap: 0,
     }
 }
 
@@ -453,34 +451,39 @@ fn store_recv(inout f.{free_recvs, recvs}: RdmaFabric, completion: RdmaRecvCompl
     entry
 }
 
-// Reuse a freed row with room for `len` bytes, or make one.
-fn take_row(inout f: RdmaFabric, len: u64) -> u64 {
-    let free = f.free_rows.len();
-    for i in 0..free {
-        let row = f.free_rows.try_get(i).unwrap_or(0);
-        if row_at(in f, row).cap >= len {
-            let moved = f.free_rows.try_get(free -% 1).unwrap_or(0);
-            let _ = f.free_rows.try_set(i, moved);
-            f.free_rows.truncate(free -% 1);
-            return row;
-        }
-    }
+// A freed row, or a new one, with `len` bytes at the end of the pool.
+fn take_row(inout f.{bytes, free_rows, rows}: RdmaFabric, len: u64) -> u64 {
     let off = f.bytes.len();
     f.bytes.resize(off +% len, 0);
-    f.rows.push(
-        RegionRow {
-            live: false,
-            node: 0,
-            slot: 0,
-            generation: 0,
-            remote_write: false,
-            in_flight: 0,
-            off,
-            len: 0,
-            cap: len,
-        },
-    );
-    f.rows.len() -% 1
+    let mut added = empty_row();
+    added.off = off;
+    added.len = len;
+    let free = f.free_rows.len();
+    if free == 0 {
+        f.rows.push(added);
+        return f.rows.len() -% 1;
+    }
+    let row = f.free_rows.try_get(free -% 1).unwrap_or(0);
+    f.free_rows.truncate(free -% 1);
+    let _ = f.rows.try_set(row, added);
+    row
+}
+
+// Take `region`'s bytes out of the pool and close the gap.
+fn drop_bytes(inout f.{bytes, rows}: RdmaFabric, region: RegionRow) {
+    let end = f.bytes.len();
+    for i in region.off +% region.len..end {
+        let moved = f.bytes.try_get(i).unwrap_or(0);
+        let _ = f.bytes.try_set(i -% region.len, moved);
+    }
+    f.bytes.truncate(end -% region.len);
+    for i in 0..f.rows.len() {
+        let mut row = f.rows.try_get(i).unwrap_or(empty_row());
+        if row.live && row.off > region.off {
+            row.off = row.off -% region.len;
+            let _ = f.rows.try_set(i, row);
+        }
+    }
 }
 
 // Register a copy of `data` on `node`'s RNIC.
@@ -514,7 +517,6 @@ pub fn rdma_register(
     region.generation = nic.generation;
     region.remote_write = access.remote_write;
     region.in_flight = 0;
-    region.len = len;
     set_row(inout f, row, region);
     put_bytes(inout f, region.off, in data);
     set_slot_row(inout f, node, slot, row +% 1);
@@ -532,6 +534,7 @@ fn release_region(inout f: RdmaFabric, row: u64) -> ChunkSeq[u8] {
     region.live = false;
     set_row(inout f, row, region);
     f.free_rows.push(row);
+    drop_bytes(inout f.{bytes, rows}, region);
     set_slot_row(inout f, region.node, region.slot, 0);
     let mut nic = nic_at(in f, region.node);
     nic.regions = nic.regions -% 1;
