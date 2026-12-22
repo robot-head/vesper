@@ -198,6 +198,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-native-vectorize",
     "packages/vesper-nexus-ring-replay",
     "packages/vesper-nexus-run-replay",
+    "packages/vesper-nexus-wasmfx",
+    "packages/vesper-nexus-wasmtime",
     "packages/vesper-nexus-wit-replay",
     "packages/vesper-optimize",
     "packages/vesper-pact",
