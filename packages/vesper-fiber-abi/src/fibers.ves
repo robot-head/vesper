@@ -36,6 +36,19 @@ pub const WORD_STACK_BASE: u64 = 11;
 pub const WORD_STACK_TOP: u64 = 12;
 /// How often an exited fiber parked.
 pub const WORD_PARKS: u64 = 13;
+/// Where a parked fiber's saved stack starts: `[saved_sp, stack top)`.
+pub const WORD_SAVED_SP: u64 = 14;
+/// The entry and argument a fiber was made with.
+pub const WORD_ENTRY: u64 = 15;
+pub const WORD_ENTRY_ARG: u64 = 16;
+/// The address of the fiber's evidence vector and the identity of its
+/// outermost handler, which no other vector of this `Fibers` has.
+pub const WORD_EVIDENCE_HEADER: u64 = 17;
+pub const WORD_EVIDENCE_ID: u64 = 18;
+/// How often a parked fiber has parked.
+pub const WORD_PARK_COUNT: u64 = 19;
+/// 1 when the fiber was made at a fixed base, else 0.
+pub const WORD_FIXED: u64 = 20;
 
 /// A context's state, as `WORD_STATE` answers it.
 pub const STATE_CREATED: u64 = 0;
@@ -134,6 +147,10 @@ pub const ERROR_STACK_TOO_SMALL: u64 = 10;
 pub const ERROR_UNALIGNED_BASE: u64 = 11;
 pub const ERROR_BASE_IN_USE: u64 = 12;
 pub const ERROR_OUT_OF_MEMORY: u64 = 13;
+pub const ERROR_OUTSIDE_STACK: u64 = 14;
+
+/// The alignment of a saved stack pointer and of a stack top.
+const STACK_ALIGN_BYTES: u64 = 16;
 
 copy struct Record {
     handle: u64,
@@ -150,6 +167,7 @@ copy struct Record {
     parks: u64,
     status: u64,
     result: u64,
+    fixed: bool,
 }
 
 copy struct Evidence {
@@ -213,6 +231,8 @@ pub fn fiber_last_error(in fibers: Fibers) -> Str {
         "fixed stack address range is in use"
     } else if error == ERROR_OUT_OF_MEMORY {
         "out of memory"
+    } else if error == ERROR_OUTSIDE_STACK {
+        "saved stack does not fit the fiber's stack"
     } else {
         ""
     }
@@ -439,6 +459,7 @@ fn free_record() -> Record {
         parks: 0,
         status: 0,
         result: 0,
+        fixed: false,
     }
 }
 
@@ -551,6 +572,7 @@ pub fn fiber_create(
         parks: 0,
         status: 0,
         result: 0,
+        fixed: fixed_base != 0,
     };
     if reused {
         let _ = fibers.records.try_set(index, record);
@@ -728,9 +750,93 @@ pub fn fiber_word(in fibers: Fibers, handle: u64, which: u64) -> u64 eff [Ffi[Fi
         record.stack_base
     } else if !exited && which == WORD_STACK_TOP {
         record.stack_base +% record.stack_len
+    } else if parked && which == WORD_SAVED_SP {
+        read_word(ctx +% AT_SAVED_SP)
+    } else if !exited && which == WORD_ENTRY {
+        read_word(ctx +% AT_ENTRY)
+    } else if !exited && which == WORD_ENTRY_ARG {
+        read_word(ctx +% AT_ENTRY_ARG)
+    } else if which == WORD_EVIDENCE_HEADER {
+        evidence_at(in fibers, record.evidence).header
+    } else if which == WORD_EVIDENCE_ID {
+        let vector = evidence_at(in fibers, record.evidence);
+        if vector.len == 0 {
+            0
+        } else {
+            identity_at(vector.header, 0)
+        }
+    } else if parked && which == WORD_PARK_COUNT {
+        record.parks
+    } else if which == WORD_FIXED {
+        if record.fixed { 1 } else { 0 }
     } else {
         0
     }
+}
+
+/// Copy a parked fiber's saved stack, `[saved_sp, stack top)`, into `buf`,
+/// which must have exactly that length. Returns `OK` or `EINVAL`.
+pub fn fiber_stack_read(in fibers: Fibers, handle: u64, inout buf: Slice[u8]) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return EINVAL;
+    }
+    let saved_sp = read_word(record.ctx +% AT_SAVED_SP);
+    if buf.len() != record.stack_base +% record.stack_len -% saved_sp {
+        return EINVAL;
+    }
+    let _ = FiberSys::copy_out(saved_sp, inout buf);
+    OK
+}
+
+/// Make a created fiber a parked one: write `stack`, the saved stack another
+/// park left, below its stack top, so that the next resume continues from it.
+/// The stack holds absolute addresses, so it must come from a fiber at this
+/// fiber's address. `op_and_flags` holds the operation in its low half and the
+/// flags above it, and `depth` names the handler parked on. Returns `OK` or
+/// `EINVAL`.
+pub fn fiber_adopt_park(
+    inout fibers: Fibers,
+    handle: u64,
+    in stack: Slice[u8],
+    generation: u64,
+    parks: u64,
+    op_and_flags: u64,
+    arg0: u64,
+    arg1: u64,
+    depth: u64,
+) -> u64 eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_CREATED {
+        fibers.error = ERROR_NOT_WAITING;
+        return EINVAL;
+    }
+    let len = stack.len();
+    if len == 0 || len > record.stack_len || (len & (STACK_ALIGN_BYTES -% 1)) != 0 {
+        fibers.error = ERROR_OUTSIDE_STACK;
+        return EINVAL;
+    }
+    let vector = evidence_at(in fibers, record.evidence);
+    if depth >= vector.len {
+        fibers.error = ERROR_UNKNOWN_EVIDENCE;
+        return EINVAL;
+    }
+    let ctx = record.ctx;
+    let saved_sp = record.stack_base +% record.stack_len -% len;
+    let _ = FiberSys::copy_in(saved_sp, in stack);
+    write_word(ctx +% AT_SAVED_SP, saved_sp);
+    write_word(ctx +% AT_GENERATION, generation);
+    write_word(ctx +% AT_PARK_EVIDENCE, identity_at(vector.header, depth));
+    write_word(ctx +% AT_PARK_OP, op_and_flags);
+    write_word(ctx +% AT_PARK_ARG0, arg0);
+    write_word(ctx +% AT_PARK_ARG1, arg1);
+    write_word(ctx +% AT_STATE, STATE_PARKED +% CONTEXT_FLAGS *% HALF_RANGE);
+    let mut parked = record;
+    parked.phase = PHASE_PARKED;
+    parked.parks = parks;
+    let _ = fibers.records.try_set(index_of(handle), parked);
+    OK
 }
 
 fn within(offset: u64, len: u64, frame: u64) -> bool {
