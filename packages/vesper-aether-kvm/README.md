@@ -436,7 +436,9 @@ event counter to it, retrying on EINTR.
 ## Test coverage and known gaps
 
 The [runner](../vesper-aether-kvm-check/README.md) replays its ioctl traces
-without `/dev/kvm`. [`tests/executable`](../../tests/executable) holds the
+without `/dev/kvm`, and [`tests/cli/aether-kvm`](../../tests/cli/aether-kvm/src/main.ves)
+checks its PVH loads, hot set prefetch and fault records through its command
+line. [`tests/executable`](../../tests/executable) holds the
 `aether-*` checks that run on a live host, including user-mode fault
 serving in `aether-lazy` and `aether-mapped`.
 [`tests/goldens`](../../tests/goldens) replays recorded answers of the

@@ -8,6 +8,15 @@ with Wasmtime on PATH. Run the pure request and exit-boundary unit tests
 with `vesper test packages/vesper-aether-kvm` and
 `vesper test packages/vesper-aether-kvm-check`.
 
+[`tests/cli/aether-kvm`](../../tests/cli/aether-kvm/src/main.ves) builds
+the runner and drives it through its command line as part of
+`aspect acceptance test-goldens`. It compares the replayed host replies,
+the guest RAM of each PVH load backing, hot set prefetch and userfaultfd
+fault records with recorded answers, and checks the arguments the runner
+refuses. Live guest checks run where `/dev/kvm` is available. Set
+`VESPER_AETHER_REQUIRE_KVM`, `VESPER_AETHER_REQUIRE_DEMAND` or
+`VESPER_REQUIRE_UFFD` to fail instead of skipping an unavailable mode.
+
 The runner uses the public [KVM host](../vesper-aether-kvm/README.md)
 for two built-in guests.
 The real-mode program at guest physical address 0x1000 reads the

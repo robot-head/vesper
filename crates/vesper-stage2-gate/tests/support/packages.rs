@@ -551,7 +551,7 @@ const XDP_HOST: &str = "the XDP host packages in .aspect/host-packages.axl";
 const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packages.axl";
 const CHRONO_TRACKED_HOST: &str = "the tracked arena host checks in .aspect/host-packages.axl";
 const AETHER_TESTS: &str = "tests/executable/aether-* and tests/goldens/aether-*";
-const AETHER_GUESTS: &str = "the KVM guest runner in .aspect/host-packages.axl";
+const AETHER_GUESTS: &str = "tests/cli/aether-kvm, which builds and drives the KVM runner";
 const AETHER_PLATFORMS: &str = "tests/executable/aether-whpx in the Platforms workflow";
 const AETHER_AARCH64: &str = "AArch64 RNDR builds of aether-entropy, which no CI host runs";
 
