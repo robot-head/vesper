@@ -47,6 +47,17 @@ LOOM_CRATES = {
             directory = "vesper/core",
         ),
         struct(
+            name = "devices_package",
+            directory = "vesper/devices",
+            deps = [
+                "//crates/vesper-aether:block_package",
+                "//crates/vesper-aether:net_package",
+                "//crates/vesper-aether:queue_package",
+                "//crates/vesper-aether:transport_package",
+                "//crates/vesper-aether:vsock_package",
+            ],
+        ),
+        struct(
             name = "entropy_package",
             directory = "vesper/entropy",
             deps = [
@@ -119,6 +130,16 @@ LOOM_CRATES = {
         struct(
             name = "snapshot_package",
             directory = "vesper/snapshot",
+        ),
+        struct(
+            name = "transport_package",
+            directory = "vesper/transport",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:mmio_package",
+                "//crates/vesper-aether:queue_package",
+                "//crates/vesper-aether:virtio_package",
+            ],
         ),
         struct(
             name = "virtio_package",
