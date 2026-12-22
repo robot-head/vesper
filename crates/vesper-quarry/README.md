@@ -531,7 +531,11 @@ interface to it. Its parts are the tree (`@vesper/quarry-tree`), the log
 * **SQL.** `store_query` and `store_query_vectorized` prepare a statement
   against the catalog and run it over a transaction's snapshot.
 
-The store is used by one thread at a time.
+A store value is used by one thread at a time. Threads share a store through
+[`@vesper/quarry-shared-store`](../../packages/vesper-quarry-shared-store),
+which locks it for each operation and syncs the log once for the commits that
+wait together
+([`tests/executable/quarry-shared-store`](../../tests/executable/quarry-shared-store)).
 [`tests/executable/quarry-store`](../../tests/executable/quarry-store) replays
 recorded scripts over the store and its parts, including crash images, against
 their transcripts.
