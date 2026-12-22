@@ -4791,14 +4791,15 @@ pub fn expr_lent(inout ck: Ck, e: u32) -> u32 {
 
 // The expression stream is postorder. Uses of a byte view in this block
 // follow its initializer and precede the block itself. Only checked reads
-// and confined shared slice loans qualify. Deferred bodies may capture it, so
-// a closure or a `handle` that names it disqualifies it.
+// and confined shared slice loans qualify. A closure may keep what it
+// captures, so one that names the view disqualifies it, and so does a handler
+// clause; a `handle` body runs in place.
 fn confined_bytes_view(in ck: Ck, view: BoundBytesView, block: u32) -> bool {
     let first = inc(w(view.expr));
     for i in first..w(block) {
         let ex = ck.ex(n32(i));
         if (ex.kind == E_CLOSURE || ex.kind == E_HANDLE)
-            && names_within(in ck, view.name, first, w(block), ex)
+            && names_deferred(in ck, view.name, first, w(block), ex)
         {
             return false;
         }
@@ -4813,16 +4814,24 @@ fn confined_bytes_view(in ck: Ck, view: BoundBytesView, block: u32) -> bool {
     true
 }
 
-// Whether one of the expressions `first..end` inside `outer`'s span is the
-// name `name`.
-fn names_within(in ck: Ck, name: u32, first: u64, end: u64, outer: Ex) -> bool {
+// Whether one of the expressions `first..end` inside the closure or `handle`
+// `outer` is the name `name`, a use in a `handle` body aside.
+fn names_deferred(in ck: Ck, name: u32, first: u64, end: u64, outer: Ex) -> bool {
     for i in first..end {
         let ex = ck.ex(n32(i));
-        if ex.kind == E_NAME && ex.x == name && ex.start >= outer.start && ex.end <= outer.end {
+        if ex.kind != E_NAME || ex.x != name || !spans(outer, ex) {
+            continue;
+        }
+        if outer.kind != E_HANDLE || !spans(ck.ex(outer.x), ex) {
             return true;
         }
     }
     false
+}
+
+// Whether the source of `outer` holds that of `inner`.
+fn spans(outer: Ex, inner: Ex) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
 }
 
 fn immutable_bytes_source(inout ck: Ck, value: Ex) -> bool {
@@ -4855,6 +4864,23 @@ fn immutable_bytes_source(inout ck: Ck, value: Ex) -> bool {
         return true;
     }
     source.pat == NONE32
+}
+
+// Whether `pat` destructures a `Shared` handle, which would move its value out
+// of the block that other handles read.
+fn unpacks_shared(in ck: Ck, pat: u32) -> bool {
+    let p = ck.pats.pat(pat);
+    if p.kind == P_CTOR && ck.ctx.world.shared_active && p.name == ck.ctx.world.k.shared {
+        return true;
+    }
+    if p.kind == P_CTOR || p.kind == P_TUPLE {
+        for i in 0..w(p.kid_count) {
+            if unpacks_shared(in ck, ck.pats.kid(w(p.kid_start) +% i)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
@@ -4952,6 +4978,14 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 error(
                     inout ck,
                     "E0210 let pattern must be irrefutable; use match",
+                    pat_extra.start,
+                    pat_extra.end,
+                );
+            }
+            if unpacks_shared(in ck, stmt.pat) {
+                error(
+                    inout ck,
+                    "E0827 a `let` cannot unpack a `Shared` value; borrow it with `match`",
                     pat_extra.start,
                     pat_extra.end,
                 );
