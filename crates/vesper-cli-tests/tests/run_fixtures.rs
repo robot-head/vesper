@@ -23,7 +23,7 @@ const FIXTURE_ROOT: &str = "tests/run";
 
 /// Every family and the number of fixtures it holds. A lost file fails the
 /// count, as `converted.json` does for tests/vesper.
-const FAMILIES: [(&str, usize); 8] = [
+const FAMILIES: &[(&str, usize)] = &[
     ("beacon_prelude", 2),
     ("continuation_fission", 1),
     ("out_destinations", 16),
@@ -66,7 +66,7 @@ fn printed(path: &Path) -> (bool, String) {
 #[test]
 fn every_program_prints_its_result() {
     let mut failures = vec![];
-    for (family, count) in FAMILIES {
+    for &(family, count) in FAMILIES {
         let files = fixtures(family);
         assert_eq!(files.len(), count, "{family}: fixtures lost or added");
         for path in files {
