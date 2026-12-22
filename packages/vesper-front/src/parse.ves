@@ -166,6 +166,7 @@ use self::util::{
     w32,
 };
 use self::words::{
+    derive_arbitrary_bit,
     derive_bit,
     is_argument_word,
     is_cast_target_word,
@@ -186,6 +187,7 @@ use self::words::{
     w_fip,
     w_for,
     w_from_bits,
+    w_fuzz_prop,
     w_hot,
     w_loop,
     w_mod,
@@ -1436,6 +1438,13 @@ fn test_attr(inout p: P) -> bool {
             err(inout p, in "@case requires a named invocation in parentheses");
         }
         true
+    } else if at(in p, k_at()) && at_word(in p, 1, w_fuzz_prop()) {
+        bump(inout p);
+        bump(inout p);
+        if at(in p, k_l_paren()) {
+            attr_paren_args(inout p);
+        }
+        true
     } else {
         false
     }
@@ -1455,7 +1464,7 @@ fn derive_attr(inout p: P, seen: u8) -> u8 {
         }
         let bit = derive_bit(tword(in p, idx(in p, 0)));
         if bit == 0 {
-            err(inout p, in "expected Eq, Ord or Hash in @derive");
+            err(inout p, in "expected Eq, Ord, Hash or Arbitrary in @derive");
         } else if (traits & bit) != 0 {
             err(inout p, in "duplicate trait in @derive");
         }
@@ -1467,6 +1476,12 @@ fn derive_attr(inout p: P, seen: u8) -> u8 {
     }
     expect(inout p, k_r_paren());
     traits
+}
+
+// An enum declaration, after an optional mode: what `@derive(Arbitrary)` alone
+// may annotate besides a struct.
+fn at_enum_decl(in p: P) -> bool {
+    at(in p, k_enum()) || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_enum())
 }
 
 fn is_mode_kind(k: u8) -> bool {
@@ -1506,6 +1521,7 @@ fn pub_item_follows(in p: P) -> bool {
                 || at_word(in p, 2, w_test())
                 || at_word(in p, 2, w_test_case())
                 || at_word(in p, 2, w_case())
+                || at_word(in p, 2, w_fuzz_prop())
                 || at_word(in p, 2, w_derive())
                 || (at_word(in p, 2, w_export()) && nth(in p, 3) != k_l_paren())))
 }
@@ -1529,6 +1545,36 @@ fn skip_test_block(inout p: P) {
     if depth != 0 {
         expect(inout p, k_r_brace());
     }
+}
+
+// The rest of a closed enum after `repr`: the representation type, then
+// variants `V = value`, `V(Payload)` or `@sentinel(value) V`.
+fn closed_variants(inout p: P) {
+    ty(inout p);
+    expect(inout p, k_l_brace());
+    loop {
+        if at(in p, k_r_brace()) || at(in p, k_eof()) {
+            break;
+        }
+        if eat(inout p, k_at()) {
+            // `sentinel`, which lowering checks.
+            bump(inout p);
+            expect(inout p, k_l_paren());
+            expr(inout p);
+            expect(inout p, k_r_paren());
+        }
+        upper(inout p);
+        if eat(inout p, k_l_paren()) {
+            ty(inout p);
+            expect(inout p, k_r_paren());
+        } else if eat(inout p, k_eq()) {
+            expr(inout p);
+        }
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    expect(inout p, k_r_brace());
 }
 
 // `Parser::declaration`: whether it produced an item.
@@ -1679,6 +1725,7 @@ fn declaration(inout p: P) -> bool {
         err(inout p, in "@export without arguments may only annotate a const declaration");
     }
     if derive_requests != 0
+        && !(derive_requests == derive_arbitrary_bit() && at_enum_decl(in p))
         && !(at(in p, k_struct())
             || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_struct())
             || (at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct())
@@ -1791,9 +1838,20 @@ fn declaration(inout p: P) -> bool {
         p.binds.truncate(mark);
         p.pending.clear();
         if eat(inout p, k_colon()) {
-            // A value enum `enum Name: T { A = e, B, .. }`.
+            // A value enum `enum Name: T { A = e, B, .. }` or a closed enum
+            // `enum Name: repr T { .. }` (§2.2).
+            let closed = at_lower(in p, 0, in "repr") && nth(in p, 1) != k_l_brace();
             if bracket {
-                err(inout p, in "a value enum takes no type parameters");
+                if closed {
+                    err(inout p, in "a closed enum takes no type parameters");
+                } else {
+                    err(inout p, in "a value enum takes no type parameters");
+                }
+            }
+            if closed {
+                bump(inout p);
+                closed_variants(inout p);
+                return true;
             }
             // `enum Name: _ { .. }`: untyped members.
             if at_word(in p, 0, w_underscore()) {

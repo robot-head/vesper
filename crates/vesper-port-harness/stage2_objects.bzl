@@ -25,7 +25,6 @@ STAGE2_OBJECTS = [
     "forge",
     "h3",
     "hybrid_native_backend",
-    "silicon",
     "kit",
     "pilot",
     "port_build",
