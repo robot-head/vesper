@@ -19,7 +19,7 @@ Use Linux x86-64 with Wasmtime, Xvfb, xauth, spirv-val, libX11-xcb.so.1, X11 and
 
 ```
 bazel build //:cli_wasm
-aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
+aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm
 aspect acceptance test-vulkan-present --stage2 bazel-bin/vesper-cli.wasm --registry /usr/share/vulkan/registry/vk.xml --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
 
