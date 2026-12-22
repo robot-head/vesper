@@ -4881,14 +4881,14 @@ Every routine of a listed file is emitted, whether or not Vesper calls it.
 
 ==== Multi-Target Fiber Context Switch and MPK Gate Showcase <sec:vasm-showcase>
 
-The listing below is a pooled one-shot fiber switch over an explicit `SwitchFrame`, for System V `x86_64` and `AArch64` AAPCS64 in a single `.vasm` file with one instruction per line. It saves and restores the callee-saved registers, the floating-point control state, and Intel MPK `PKRU` or Armv8.4 `PSTATE.DIT`. It assumes a CPU and kernel with protection keys (`OSPKE`) on `x86_64` and `FEAT_DIT` on AArch64; `wrpkru` and `msr dit` fault without them. `SwitchFrame` is a `wire struct`, so its layout declares the alignment `1` that #link(<ch-15-2>)[Section 16.2] gives every wire struct. It is a showcase of the format: the switch in `vesper-fiber-abi` (#link(<ch-14-5>)[Section 15.5]) passes bare stack pointers.
+The listing below is a pooled one-shot fiber switch over an explicit `SwitchFrame`, for System V `x86_64` and `AArch64` AAPCS64 in a single `.vasm` file with one instruction per line. It saves and restores the callee-saved registers, the floating-point control state, and Intel MPK `PKRU` or Armv8.4 `PSTATE.DIT`. It assumes a CPU and kernel with protection keys (`OSPKE`) on `x86_64` and `FEAT_DIT` on AArch64; `wrpkru` and `msr dit` fault without them. Every slot is eight bytes wide, and a narrower store or load uses the low bytes of its slot. `SwitchFrame` is a `wire struct`, so its layout declares the alignment `1` that #link(<ch-15-2>)[Section 16.2] gives every wire struct. It is a showcase of the format: the switch in `vesper-fiber-abi` (#link(<ch-14-5>)[Section 15.5]) passes bare stack pointers.
 
 #_compact-listing[
 ```text
 //! Vesper Pulse pooled one-shot fiber context switch (`@vesper/fiber-abi`).
 module @vesper/fiber_abi::switch;
 
-layout SwitchFrame : wire self::SwitchFrame (size = 192, align = 1) {
+layout SwitchFrame : wire self::SwitchFrame (size = 208, align = 1) {
     g0      @ 0x00 : u64,   g1      @ 0x08 : u64,
     g2      @ 0x10 : u64,   g3      @ 0x18 : u64,
     g4      @ 0x20 : u64,   g5      @ 0x28 : u64,
@@ -4900,9 +4900,8 @@ layout SwitchFrame : wire self::SwitchFrame (size = 192, align = 1) {
     f3      @ 0x80 : u64,   f4      @ 0x88 : u64,
     f5      @ 0x90 : u64,   f6      @ 0x98 : u64,
     f7      @ 0xA0 : u64,   fpcr    @ 0xA8 : u64,
-    pkru    @ 0xB0 : u32,   dit     @ 0xB4 : u32,
-    mxcsr   @ 0xB8 : u32,   fcw     @ 0xBC : u16,
-    pad     @ 0xBE : u16,
+    pkru    @ 0xB0 : u64,   dit     @ 0xB8 : u64,
+    mxcsr   @ 0xC0 : u64,   fcw     @ 0xC8 : u64,
 }
 
 contract vesper_fiber_switch(
