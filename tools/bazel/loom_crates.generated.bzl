@@ -147,94 +147,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-bench-pmu": [
-        struct(
-            name = "events_port_package",
-            directory = "port/events_port",
-            deps = ["//packages/vesper-std/unicode:package"],
-        ),
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//crates/vesper-bench-pmu:events_port_package"],
-            vsys = [
-                "perf-linux.vsys",
-                "perf-macos.vsys",
-                "perf-windows.vsys",
-                "pmc-linux.vsys",
-                "pmc-macos.vsys",
-                "pmc-windows.vsys",
-            ],
-        ),
-        struct(
-            name = "alloc_package",
-            directory = "vesper/alloc",
-        ),
-        struct(
-            name = "kpc_package",
-            directory = "vesper/kpc",
-            deps = [
-                "//crates/vesper-bench-pmu:events_port_package",
-                "//crates/vesper-bench-pmu:provider_package",
-            ],
-        ),
-        struct(
-            name = "provider_package",
-            directory = "vesper/kpc/provider",
-            deps = ["//crates/vesper-bench-pmu:events_port_package"],
-            vsys = [
-                "kpc-linux.vsys",
-                "kpc-macos.vsys",
-                "kpc-windows.vsys",
-            ],
-            objects = [
-                "c/kpc-linux.c",
-                "c/kpc-macos.c",
-                "c/kpc-windows.c",
-            ],
-        ),
-        struct(
-            name = "rdpmc_package",
-            directory = "vesper/rdpmc",
-            deps = [
-                "//crates/vesper-bench-pmu:counter_package",
-                "//crates/vesper-bench-pmu:events_port_package",
-            ],
-        ),
-        struct(
-            name = "arm_package",
-            directory = "vesper/rdpmc/arm",
-            deps = [
-                "//crates/vesper-bench-pmu:counter_package",
-                "//crates/vesper-bench-pmu:events_port_package",
-            ],
-        ),
-        struct(
-            name = "compare_package",
-            directory = "vesper/rdpmc/compare",
-            deps = [
-                "//crates/vesper-bench-pmu:counter_package",
-                "//crates/vesper-bench-pmu:events_port_package",
-            ],
-            vsys = [
-                "reports.vsys",
-                "zlib.vsys",
-            ],
-        ),
-        struct(
-            name = "counter_package",
-            directory = "vesper/rdpmc/counter",
-            deps = [
-                "//crates/vesper-bench-pmu:events_port_package",
-                "//crates/vesper-bench-pmu:port_package",
-                "//packages/vesper-std/cpu:package",
-            ],
-            vsys = [
-                "atomic-linux.vsys",
-                "mapped-linux.vsys",
-            ],
-        ),
-    ],
     "crates/vesper-bench": [
         struct(
             name = "port_package",
@@ -315,18 +227,6 @@ LOOM_CRATES = {
                 "//crates/vesper-chrono/vesper:watch_package",
             ],
             vsys = ["watch-linux.vsys"],
-        ),
-    ],
-    "crates/vesper-chrono": [
-        struct(
-            name = "perf_package_aarch64",
-            directory = "vesper-perf/aarch64",
-            vsys = ["perf.vsys"],
-        ),
-        struct(
-            name = "perf_package_x86_64",
-            directory = "vesper-perf/x86_64",
-            vsys = ["perf.vsys"],
         ),
     ],
     "crates/vesper-ffi": [
@@ -485,13 +385,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-highlight": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-front:package"],
-        ),
-    ],
     "crates/vesper-ignis-shader": [
         struct(
             name = "port_package",
@@ -571,6 +464,33 @@ LOOM_CRATES = {
                 "wayland.vsys",
                 "wsi.vsys",
                 "xlib.vsys",
+            ],
+        ),
+        struct(
+            name = "presentation_package",
+            directory = "vesper/presentation",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-pulse/vesper:package",
+            ],
+            vsys = [
+                "ignis_host.vsys",
+                "ignis_wsi.vsys",
+            ],
+        ),
+        struct(
+            name = "presentation-probe_package",
+            directory = "vesper/presentation-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:presentation_package",
+                "//packages/vesper-std/fs:package",
+            ],
+            vsys = [
+                "probe_c.vsys",
+                "probe_vk.vsys",
             ],
         ),
         struct(
@@ -811,7 +731,11 @@ LOOM_CRATES = {
             name = "pool-sys_package",
             directory = "pool-sys",
             deps = ["//crates/vesper-pulse/vesper:package"],
-            vsys = ["pool-linux.vsys"],
+            vsys = [
+                "pool-linux.vsys",
+                "pool-macos.vsys",
+                "pool-windows.vsys",
+            ],
         ),
         struct(
             name = "uring_package",
