@@ -92,8 +92,40 @@ The x86 decoder's decision tables are in
 | [`tests/executable/chrono-x86-iced`](../../tests/executable/chrono-x86-iced) | `aspect acceptance test-goldens` | 20 million x86 cases against the digest of iced-x86 1.21.0 |
 | [`tests/executable/chrono-lineage-model`](../../tests/executable/chrono-lineage-model) | `aspect acceptance test-goldens` | lineage verdicts on generated logs |
 | [`tests/executable/chrono-capture`](../../tests/executable/chrono-capture) | `aspect acceptance test-goldens` | PMU discovery, capture order and ring drains |
+| [`tests/native/chrono-record-alloc`](../../tests/native/chrono-record-alloc) | `aspect acceptance test-chrono-record-alloc` | recording allocates nothing once the recorder is warm |
+| [`tests/executable/chrono-recorded-traces`](../../tests/executable/chrono-recorded-traces) | `aspect acceptance test-goldens` | published recordings and pinned library sweeps, described below |
 | [Lean models](../../lean/ChronoReplay.lean) | `aspect ci check-chrono-lean-models` | replay and lineage models, and their verdicts on generated logs |
 | [host checks](../../.aspect/host-packages.axl) | `aspect acceptance test-host-packages` | the tracked arenas, region faults, checkpoints and library operations on a live host |
+
+## Recorded traces and library sweeps
+
+`tests/executable/chrono-recorded-traces` reads files that are not kept in this
+repository. Each variable names one set, and an unset variable skips its set:
+
+```sh
+vesper build tests/executable/chrono-recorded-traces -o target/chrono-recorded-traces
+VESPER_LLDB_INTELPT=path/to/intelpt-trace target/chrono-recorded-traces
+```
+
+| Variable | Contents |
+| --- | --- |
+| `VESPER_LLDB_INTELPT` | [LLDB's intelpt-trace directory at llvmorg-20.1.8](https://github.com/llvm/llvm-project/tree/llvmorg-20.1.8/lldb/test/API/commands/trace/intelpt-trace) |
+| `VESPER_OPENCSD_SNAPSHOTS` | [OpenCSD's `decoder/tests/snapshots`](https://github.com/Linaro/OpenCSD/tree/212cb7a24992c09c591425bfb78fb09de628ede4/decoder/tests/snapshots) at that revision |
+| `VESPER_CHRONO_LIBC` | the glibc image below |
+| `VESPER_CHRONO_ELF_DIR` | a directory holding the other images below |
+
+The sweeps compare the x86 decoder with iced-x86 1.21.0 on the `.text` section
+of these images, identified by their SHA-256 digests:
+
+| ELF image | Instructions | SHA-256 |
+| --- | ---: | --- |
+| libc.so.6 | 392,444 | `84039e504775f21108120293af37094656c586ae974c9b9b13aae26463e4a476` |
+| libm.so.6 | 144,129 | `5b6e6e88a31ee02d3b4587bdfe7a116a4cb21b941b1b3af09d03ff59b2212cb0` |
+| libsqlite3.so.0 | 281,493 | `2c3dd04f2f8b26884b18ca6cbca5831271412f86ba9ec1986520bc18e8ff1b40` |
+| libzstd.so.1 | 169,322 | `c10ce8c1a4417fc10e1b7ac4fa1d6df16da13335f5d613d17a60253b106252a9` |
+| libstdc++.so.6 | 331,036 | `131f4348936e57fe0dbc4aa5ea3cf6299795bee082349be9d5bd5adf595ca768` |
+| libvulkan_lvp.so | 1,201,287 | `e50da6c31077f2f255daf5494c9bd903092b367ea1739b21cfe32469661f7c59` |
+| libLLVM.so.22.1 | 17,320,409 | `ec38027999722196fd214aa7648caa5b8e27b20ee253e2ca3114d48d5f376288` |
 
 The Platforms workflow runs the tracked arena, checkpoint and library checks on
 macOS and Windows. Activation byte images restore only in the capturing process
