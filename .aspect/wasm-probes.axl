@@ -24,6 +24,12 @@ _HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES"
 _SYMS_ENV = "VESPER_STAGE2_SYMS"
 # The instructions a probe's `main` may run before it traps: the gate's limit.
 _FUEL = "200000000"
+# The front end of a Stage 2 that builds the CLI returns its assembly heap before it
+# type checks, and records that in the build's stage log.
+_CLI_PACKAGE = "packages/vesper-cli"
+_STAGE_CLI = "cli"
+_STAGE_LOG_SUFFIX = ".stage"
+_FRONT_RESET = "front_reset=ok"
 _ENTRY = "main()"
 _WRAP = "wrap"
 _COMPONENT = "out.wasm"
@@ -46,8 +52,8 @@ _RESERVE_MIB = 3072
 def _wasmtime(ctx: TaskContext, root: str) -> str:
     return capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
 
-def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler: str, precompiled: bool, name: str) -> str:
-    """Today's Stage 2 (`packages/vesper-stage2`) built by `compiler`, a Stage 2 component or a precompiled one; the path of `name`.wasm in `work`."""
+def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler: str, precompiled: bool, name: str, package: str = _STAGE2_PACKAGE) -> str:
+    """Today's `package`, Stage 2 unless named, built by `compiler`, a Stage 2 component or a precompiled one; the path of `name`.wasm in `work`."""
     mem = wasmtime_memory_args(ctx)
     check(ctx, wasmtime, ["run"] + mem + (["--allow-precompiled"] if precompiled else []) + [
         "--dir", root + "::.",
@@ -57,7 +63,7 @@ def _build_stage(ctx: TaskContext, wasmtime: str, root: str, work: str, compiler
         "--env", _HEAP_PAGES_ENV + "=" + _HEAP_PAGES,
         "--argv0", "stage2",
         compiler,
-        _STAGE2_PACKAGE,
+        package,
         _GUEST_OUT + "/" + name + ".wasm",
         "main",
     ], root)
@@ -304,6 +310,14 @@ def _fixed_point_chain(ctx: TaskContext, wasmtime: str, root: str, work: str, gi
         ctx.std.process.exit(1, "Stage 2 fixed point mismatch: %s differs from the Stage 2 it built" % last_name)
     return chain
 
+def _check_front_reset(ctx: TaskContext, wasmtime: str, root: str, work: str, stage: str):
+    """Build the CLI with `stage` and fail unless its front end returned the assembly heap."""
+    ctx.std.io.stdout.write("== Building the CLI and reading its stage log\n")
+    built = _build_stage(ctx, wasmtime, root, work, stage, True, _STAGE_CLI, _CLI_PACKAGE)
+    log = ctx.std.fs.read_to_string(built + _STAGE_LOG_SUFFIX)
+    if _FRONT_RESET not in log:
+        ctx.std.process.exit(1, "Stage 2 kept the whole assembly heap while it built %s:\n%s" % (_CLI_PACKAGE, log))
+
 def _test_stage2_fixed_point(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     cwd = ctx.std.env.current_dir()
@@ -331,6 +345,7 @@ def _test_stage2_fixed_point(ctx: TaskContext) -> int:
             chain.append(("stage B", stage_b_cwasm))
     else:
         chain = _fixed_point_chain(ctx, wasmtime, root, work, given)
+    _check_front_reset(ctx, wasmtime, root, work, chain[-1][1])
     mem_args = wasmtime_memory_args(ctx)
     workers = memory_capped_workers(ctx, root, _FIXED_POINT_MIB_PER_WORKER, _RESERVE_MIB)
 
