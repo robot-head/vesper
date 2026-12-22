@@ -17,6 +17,8 @@ use @vesper/chrono-bundle::ring::{
 };
 use @vesper/chrono-probe::{TRACKING_MPROTECT, TRACKING_WINDOWS_WRITE_WATCH, probe_write_tracking};
 use @vesper/chrono-simpulse::{drain_kernel, journal_from_records};
+use @vesper/chrono::ete::{EteElementAt, VmidWidth, ete_decoder, next_elements};
+use @vesper/chrono::ipt::{next_packet, pt_decoder};
 use @vesper/chrono::simpulse::{SimPulseTap, new_tap, seed_metadata};
 use @vesper/simpulse::{
     Ev,
@@ -40,6 +42,17 @@ const ADD_EFFECT: u16 = 1;
 const EXPECTED_SUM: u64 = 12;
 const SEED: u64 = 7;
 const SLEEP_NS: u64 = 40;
+
+// A PT PSB is this pair of bytes repeated; the byte after it here starts no
+// packet.
+const PSB_PAIRS: u64 = 8;
+const PSB_FIRST: u8 = 0x02;
+const PSB_SECOND: u8 = 0x82;
+const NO_PT_PACKET: u8 = 0x39;
+// An ETE A-Sync is zeros ended by this byte; the lone zero after it here is a
+// cut-off packet.
+const ASYNC_ZEROS: u64 = 11;
+const ASYNC_END: u8 = 0x80;
 
 fn append(inout recorder: FlightRecorder, time_ns: u64, value: u8) -> bool {
     let mut payload = ChunkSeq::new[u8]();
@@ -261,6 +274,55 @@ fn probe_check() -> bool eff [Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
     }
 }
 
+// Packet-by-packet decoding yields what precedes a bad packet, then the error,
+// then nothing.
+fn pt_check() -> bool {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..PSB_PAIRS {
+        bytes.push(PSB_FIRST);
+        bytes.push(PSB_SECOND);
+    }
+    bytes.push(NO_PT_PACKET);
+    let mut d = pt_decoder();
+    let first = match next_packet(inout d, in bytes.as_slice()) {
+        Result::Ok(found) => found.is_some(),
+        Result::Err(_) => false,
+    };
+    let second = match next_packet(inout d, in bytes.as_slice()) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let third = match next_packet(inout d, in bytes.as_slice()) {
+        Result::Ok(found) => found.is_none(),
+        Result::Err(_) => false,
+    };
+    first && second && third
+}
+
+fn ete_check() -> bool {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..ASYNC_ZEROS {
+        bytes.push(0);
+    }
+    bytes.push(ASYNC_END);
+    bytes.push(0);
+    let mut d = ete_decoder(VmidWidth::Bits8);
+    let mut elements: ChunkSeq[EteElementAt] = ChunkSeq::new();
+    let first = match next_elements(inout d, in bytes.as_slice(), inout elements) {
+        Result::Ok(more) => more && elements.len() == 1,
+        Result::Err(_) => false,
+    };
+    let second = match next_elements(inout d, in bytes.as_slice(), inout elements) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let third = match next_elements(inout d, in bytes.as_slice(), inout elements) {
+        Result::Ok(more) => !more && elements.len() == 1,
+        Result::Err(_) => false,
+    };
+    first && second && third
+}
+
 pub fn main() -> u64 eff [Ffi[CheckSys], Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
     if !replay_check() {
         return 1;
@@ -271,6 +333,9 @@ pub fn main() -> u64 eff [Ffi[CheckSys], Ffi[ProbeSys], Ffi[TrackedSys], Ffi[Wat
     if !probe_check() {
         return 3;
     }
+    if !pt_check() || !ete_check() {
+        return 4;
+    }
     let (written, _) = CheckSys::write(STDOUT, in PASSED.as_bytes());
-    if written < 0 { 4 } else { 0 }
+    if written < 0 { 5 } else { 0 }
 }
