@@ -45,6 +45,16 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "fork_package",
+            directory = "vesper/fork",
+            deps = [
+                "//crates/vesper-aether:core_package",
+                "//crates/vesper-aether:entropy_package",
+                "//crates/vesper-aether:rng_package_x86_64",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
             name = "host_package",
             directory = "vesper/host",
             deps = [
@@ -227,12 +237,6 @@ LOOM_CRATES = {
                 "//crates/vesper-chrono/vesper:watch_package",
             ],
             vsys = ["watch-linux.vsys"],
-        ),
-    ],
-    "crates/vesper-ebpf": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
     "crates/vesper-ffi": [
