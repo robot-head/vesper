@@ -1855,3 +1855,101 @@ fn dispatch(exit: u64, in value: ChunkSeq[u8], valued_break: bool) -> ChunkSeq[u
     }
     text
 }
+
+// ---------------------------------------------------------------- Environment-classifier scope-extrusion check (`E0412`, §7.5)
+
+pub const CODE_SCOPE_EXTRUSION: Str = "E0412";
+
+// Static environment classifier (Lee et al., POPL 2026) for capability labels
+// and borrowed place holes spliced by `sugar` or comprehension templates.
+pub copy enum SplicedSymbolKind {
+    SpliceCapabilityLabel,
+    SpliceBorrowedPlaceHole,
+}
+
+pub copy struct SplicedBinding {
+    symbol: u32,
+    kind: SplicedSymbolKind,
+    // Lexical classifier depth at which the `handle` capability or borrowed place is bound.
+    binder_classifier: u32,
+    // Lexical classifier depth at which the expanded template evaluates or stages the reference.
+    use_classifier: u32,
+}
+
+pub copy enum ClassifierCheck {
+    ClassifierOk,
+    ClassifierExtrusion(u32, SplicedSymbolKind),
+}
+
+// Verifies that every spliced capability label `l` and borrowed place hole is
+// evaluated at an environment classifier at least as deep as its defining binder
+// (`use_classifier >= binder_classifier`). Any shallower escape reports `E0412`.
+pub fn verify_scope_classifiers(in bindings: Slice[SplicedBinding]) -> ClassifierCheck {
+    for i in 0..bindings.len() {
+        if let Option::Some(b) = bindings.try_get(i) {
+            if b.use_classifier < b.binder_classifier {
+                return ClassifierCheck::ClassifierExtrusion(b.symbol, b.kind);
+            }
+        }
+    }
+    ClassifierCheck::ClassifierOk
+}
+
+pub fn scope_extrusion_refusal(symbol_id: u32, kind: SplicedSymbolKind) -> Sc {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in CODE_SCOPE_EXTRUSION.as_bytes());
+    match kind {
+        SplicedSymbolKind::SpliceCapabilityLabel => {
+            text.extend(
+                in ": spliced capability label escapes its defining lexical handler scope (id "
+                    .as_bytes(),
+            );
+        },
+        SplicedSymbolKind::SpliceBorrowedPlaceHole => {
+            text.extend(
+                in ": spliced borrowed place hole escapes its binding scope (id ".as_bytes(),
+            );
+        },
+    }
+    let _ = symbol_id;
+    text.extend(in ")".as_bytes());
+    sc_err_seq(in text)
+}
+
+test {
+    fn test_environment_classifier_blocks_scope_extrusion_e0412() -> bool {
+        let mut valid = ChunkSeq::new[SplicedBinding]();
+        valid.push(SplicedBinding {
+            symbol: 1,
+            kind: SplicedSymbolKind::SpliceCapabilityLabel,
+            binder_classifier: 2,
+            use_classifier: 3,
+        });
+        valid.push(SplicedBinding {
+            symbol: 2,
+            kind: SplicedSymbolKind::SpliceBorrowedPlaceHole,
+            binder_classifier: 1,
+            use_classifier: 1,
+        });
+        let ok = match verify_scope_classifiers(in valid.as_slice()) {
+            ClassifierCheck::ClassifierOk => true,
+            ClassifierCheck::ClassifierExtrusion(_, _) => false,
+        };
+
+        let mut extruding = ChunkSeq::new[SplicedBinding]();
+        extruding.push(SplicedBinding {
+            symbol: 9,
+            kind: SplicedSymbolKind::SpliceCapabilityLabel,
+            binder_classifier: 3,
+            use_classifier: 1,
+        });
+        let rejected = match verify_scope_classifiers(in extruding.as_slice()) {
+            ClassifierCheck::ClassifierExtrusion(sym, kind) => {
+                let sc = scope_extrusion_refusal(sym, kind);
+                sym == 9 && sc.failed
+            },
+            ClassifierCheck::ClassifierOk => false,
+        };
+        ok && rejected
+    }
+}
