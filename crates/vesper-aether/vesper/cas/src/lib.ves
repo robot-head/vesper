@@ -23,7 +23,6 @@
 // store verifies every blob, and every hot set is checked against its slot's
 // page count.
 use @vesper/aether-artifact::{ArtifactError, read_artifact_page};
-use @vesper-std/fs::{IoError, kind_file, symlink_metadata_path};
 use @vesper/aether-hotset::{
     HOTSET_HEADER_BYTES,
     HOTSET_INDEX_BYTES,
@@ -313,75 +312,6 @@ fn read_blob_page(
     }
 }
 
-// The permission bits that let a CAS object be written.
-const WRITE_PERMISSION_BITS: u32 = 0o222;
-
-// Whether `path` names a regular file nobody may write, of `length` bytes.
-fn read_only_object(in path: Slice[u8], length: u64) -> Result[(), ArtifactError] eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        let facts = symlink_metadata_path(in path);
-        if facts.kind != kind_file() || (facts.mode & WRITE_PERMISSION_BITS) != 0 {
-            Result::Err(ArtifactError::UnsafeObject)
-        } else if facts.size != length {
-            Result::Err(ArtifactError::WrongLength)
-        } else {
-            Result::Ok(())
-        }
-    } with {
-        return value => value,
-        raise(error, _) => Result::Err(ArtifactError::Io(error.os)),
-    }
-}
-
-// `read_blob_page` for hosts without `@vesper/aether-artifact`'s descriptor
-// checks (macOS and Windows): the object is a read-only regular file of the
-// declared length, and the store verifies its identity over the bytes the page
-// is copied from. It does not count the object's hard links.
-fn read_blob_page_portable(
-    in root: Slice[u8],
-    blob: SnapshotBlob,
-    limit: u64,
-    inout page: Slice[u8],
-) -> Result[(), RestoreError] eff [Ffi[StdFs], Ffi[Blake3]] {
-    if blob.length < PAGE_BYTES
-        || blob.length > limit
-        || blob.length % PAGE_BYTES != 0
-        || blob.offset % PAGE_BYTES != 0
-        || blob.offset > blob.length -% PAGE_BYTES
-        || page.len() != PAGE_BYTES
-    {
-        return Result::Err(RestoreError::Blob(ArtifactError::BadArtifactRange));
-    }
-    let digest = blob_digest(blob);
-    let mut id = ChunkSeq::with_capacity[u8](ID_BYTES);
-    id.push(ARTIFACT_DOMAIN);
-    id.push(BLOB_KIND);
-    id.extend(in digest.as_slice());
-    let path = object_path(in root, in id.as_slice());
-    match read_only_object(in path.as_slice(), blob.length) {
-        Result::Ok(_) => (),
-        Result::Err(error) => return Result::Err(RestoreError::Blob(error)),
-    }
-    let mut reply = store_read(in root, in id.as_slice(), BLOB_KIND);
-    if !is_ok(in reply.as_slice()) {
-        return Result::Err(RestoreError::Blob(ArtifactError::CorruptObject));
-    }
-    reply.truncate(reply.len() -% REPLY_END_BYTES);
-    if reply.len() != blob.length {
-        return Result::Err(RestoreError::Blob(ArtifactError::WrongLength));
-    }
-    if !page.try_copy_from(0, in reply[blob.offset..(blob.offset +% PAGE_BYTES)]) {
-        return Result::Err(RestoreError::Blob(ArtifactError::BadArtifactRange));
-    }
-    Result::Ok(())
-}
-
-// Fills the `PAGE_BYTES` of a page the snapshot does not back.
-fn zero_page(inout page: Slice[u8]) -> Result[(), RestoreError] {
-    let _ = page.try_fill(0, PAGE_BYTES, 0);
-    Result::Ok(())
-}
-
 impl SnapshotMap {
     pub fn slot_count(in self) -> u64 {
         self.slots.len()
@@ -419,7 +349,10 @@ impl SnapshotMap {
         inout page: Slice[u8],
     ) -> Result[(), RestoreError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
         match action {
-            PageSourceAction::ZeroPage => zero_page(inout page),
+            PageSourceAction::ZeroPage => {
+                let _ = page.try_fill(0, PAGE_BYTES, 0);
+                Result::Ok(())
+            },
             PageSourceAction::SharedPage(blob) =>
                 read_blob_page(in root, blob, self.blob_bytes, inout page),
             PageSourceAction::PrivatePage(blob) =>
@@ -470,46 +403,6 @@ impl SnapshotMap {
         }
     }
 
-    // What page `index` of one slot holds.
-    fn slot_action(
-        in self,
-        vm_id: u64,
-        slot_id: u32,
-        index: u64,
-    ) -> Result[PageSourceAction, RestoreError] {
-        let found = snapshot_index_query(in self.index, vm_id, SnapshotQuery::SlotId(slot_id));
-        match found {
-            Option::Some((position, _, _)) => self.action_at(position, index),
-            Option::None => Result::Err(RestoreError::Layout(SnapshotFault::UnknownFault)),
-        }
-    }
-
-    // `fill_slot_page` through the portable reader, for macOS and Windows.
-    pub fn fill_slot_page_portable(
-        in self,
-        in root: Slice[u8],
-        vm_id: u64,
-        slot_id: u32,
-        index: u64,
-        inout page: Slice[u8],
-    ) -> Result[PageSourceAction, RestoreError] eff [Ffi[StdFs], Ffi[Blake3]] {
-        let action = match self.slot_action(vm_id, slot_id, index) {
-            Result::Ok(action) => action,
-            Result::Err(error) => return Result::Err(error),
-        };
-        let filled = match action {
-            PageSourceAction::ZeroPage => zero_page(inout page),
-            PageSourceAction::SharedPage(blob) =>
-                read_blob_page_portable(in root, blob, self.blob_bytes, inout page),
-            PageSourceAction::PrivatePage(blob) =>
-                read_blob_page_portable(in root, blob, self.blob_bytes, inout page),
-        };
-        match filled {
-            Result::Ok(_) => Result::Ok(action),
-            Result::Err(error) => Result::Err(error),
-        }
-    }
-
     // Page `index` of one slot, as a lazy restore of that slot fills it.
     pub fn fill_slot_page(
         in self,
@@ -519,7 +412,14 @@ impl SnapshotMap {
         index: u64,
         inout page: Slice[u8],
     ) -> Result[PageSourceAction, RestoreError] eff [Ffi[ArtifactFile], Ffi[Blake3]] {
-        let action = match self.slot_action(vm_id, slot_id, index) {
+        let found = snapshot_index_query(in self.index, vm_id, SnapshotQuery::SlotId(slot_id));
+        let position = match found {
+            Option::Some((position, _, _)) => position,
+            Option::None => {
+                return Result::Err(RestoreError::Layout(SnapshotFault::UnknownFault));
+            },
+        };
+        let action = match self.action_at(position, index) {
             Result::Ok(action) => action,
             Result::Err(error) => return Result::Err(error),
         };
