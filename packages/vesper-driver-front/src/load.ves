@@ -18,9 +18,9 @@
 // budget, an `include_str` call the loader rejects) are reported here, as
 // `package_diagnostics` and `main` report them. What this reader does not
 // cover is handed back to the session's `LoadPackage` pass, which loads
-// it: `read_graph` then returns `GraphHandedBack` (parse
-// errors beside manifest errors, sugar that still has parse errors, a host
-// whose OS has no source directory of its own).
+// it: `read_graph` then returns `GraphHandedBack` (sugar that still has
+// parse errors, a host whose OS has no source directory of its own).
+// Manifest errors are answered alone, without the graph's parse errors.
 //
 // Paths follow `std::path` on the host: `display` is the loader's
 // `display(&normalize(..))` (components joined by `/`, the root directory
@@ -68,7 +68,7 @@ use @vesper/front::lex::{
     max_tokens,
     token_end,
 };
-use @vesper/vasm::lower;
+use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper/verify-source::boolean_contract::{
     Preparation,
@@ -77,8 +77,8 @@ use @vesper/verify-source::boolean_contract::{
 };
 use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
 use @vesper/verify-source::trusted_axiom::{Axiom, describe_unpinned};
-use @vesper/vsys::{declares_assembly, parse_library};
-use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::{declares_assembly, error_message, parse_library};
+use @vesper/vsys::lexer::{VsysError, default_limits};
 use self::VERIFICATION_FAILED;
 // `include_str` calls, expanded as the loader reads a module.
 use self::host::{HostSession};
@@ -94,10 +94,9 @@ use self::winpath::{
     win_parse_prefix,
     win_to_zero,
 };
-// The parse errors of a graph with manifest errors, and the sugar regions
-// of an expanded graph.
+// The sugar regions of an expanded graph.
 use self::front::{MACRO_CODE_NUMBER, MACRO_KEYWORD, MACRO_MESSAGE, macro_start};
-use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
+use self::assemble::{HOLE, PLACE, SugarOrigins, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse.
 use @vesper/check-names-packages::{
     Assembly,
@@ -514,13 +513,57 @@ fn path_error(
     in written: Slice[u8],
     in why: Str,
 ) {
+    refused_file(inout l, in shown, field, in written, in why.as_bytes());
+}
+
+// The manifest error `<field> '<written>': <why>` of a package file the
+// manifest names.
+fn refused_file(
+    inout l.{manifest_errors, manifest_json, manifest_text}: Ld,
+    in shown: Slice[u8],
+    field: Str,
+    in written: Slice[u8],
+    in why: Slice[u8],
+) {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in field.as_bytes());
     message.extend(in " '".as_bytes());
     message.extend(in written);
     message.extend(in "': ".as_bytes());
-    message.extend(in why.as_bytes());
+    message.extend(in why);
     manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+}
+
+// The first pinned layout of the `.vasm` file `source` that differs from its
+// wire struct in the package at `dir`, or nothing refused.
+fn wire_check(inout l: Ld, in dir: Slice[u8], in source: Slice[u8]) -> Lowered eff [Ffi[StdFs]] {
+    let modules = wire_modules(in source);
+    for i in 0..modules.len() {
+        let mut body = ChunkSeq::new[u8]();
+        match modules.try_get(i) {
+            Option::Some(segments) => {
+                let files = module_files(in segments.as_slice());
+                for k in 0..files.len() {
+                    match files.try_get(k) {
+                        Option::Some(name) => {
+                            let file = join(in dir, in name.as_slice(), l.windows);
+                            if is_file_path(in file.as_slice()) {
+                                body = read_text(inout l, in file.as_slice());
+                                break;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+            },
+            Option::None => {},
+        }
+        let checked = check_wire(in source, i, in body.as_slice());
+        if !checked.ok {
+            return checked;
+        }
+    }
+    Lowered { ok: true, text: ChunkSeq::new[u8](), line: 0, message: ChunkSeq::new[u8]() }
 }
 
 // The text of one library file as @vesper/vsys reads it: a `.vasm` file
@@ -528,12 +571,13 @@ fn path_error(
 // for a file that is refused.
 fn library_text(
     inout l: Ld,
+    in dir: Slice[u8],
     in shown: Slice[u8],
     in field: Str,
     in written: Slice[u8],
     assembly: bool,
     inout text: ChunkSeq[u8],
-) -> bool {
+) -> bool eff [Ffi[StdFs]] {
     if !assembly {
         if declares_assembly(in text.as_slice()) {
             path_error(inout l, in shown, field, in written, HAND_ASSEMBLY);
@@ -541,20 +585,20 @@ fn library_text(
         }
         return true;
     }
-    let lowered = lower(in text.as_slice());
+    let mut lowered = lower(in text.as_slice());
+    if lowered.ok {
+        let wires = wire_check(inout l, in dir, in text.as_slice());
+        if !wires.ok {
+            lowered = wires;
+        }
+    }
     if !lowered.ok {
         let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
         why.extend(in "line ".as_bytes());
         put_line(inout why, lowered.line);
         why.extend(in ": ".as_bytes());
         why.extend(in lowered.message.as_slice());
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        message.extend(in field.as_bytes());
-        message.extend(in " '".as_bytes());
-        message.extend(in written);
-        message.extend(in "': ".as_bytes());
-        message.extend(in why.as_slice());
-        manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+        refused_file(inout l, in shown, field, in written, in why.as_slice());
         return false;
     }
     text = lowered.text;
@@ -1222,6 +1266,60 @@ fn inc(x: u64) -> u64 {
 
 // ---------------------------------------------------------- host steps
 
+// The library `text` with `@TARGET@` and `@ABI@` filled in for target `t`.
+fn library_source(t: u64, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let a = replace(in text, in "@TARGET@".as_bytes(), in target_triple(t).as_bytes());
+    replace(in a.as_slice(), in "@ABI@".as_bytes(), in vsys_target_abi(wrapping_u32(t)).as_bytes())
+}
+
+// What the manifest error of a refused library says: the parser's message
+// for `err`, after the line it stops at. A `.vasm` file is parsed as its
+// lowered text, whose lines are not the file's, so it gets the message alone.
+fn refusal_text(err: VsysError, in source: Slice[u8], assembly: bool) -> ChunkSeq[u8] {
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !assembly {
+        let mut line: u64 = 1;
+        for i in 0..err.start {
+            if source.try_get(i) == Option::Some(LF) {
+                line = line +% 1;
+            }
+        }
+        why.extend(in "line ".as_bytes());
+        put_line(inout why, line);
+        why.extend(in ": ".as_bytes());
+    }
+    let message = error_message(in source, default_limits(), err);
+    why.extend(in message.as_slice());
+    why
+}
+
+// The manifest error of the library `file`, if @vesper/vsys refuses its
+// `text` for target `t`.
+fn library_error(
+    inout l.{manifest_errors, manifest_json, manifest_text}: Ld,
+    in shown: Slice[u8],
+    field: Str,
+    in file: Slice[u8],
+    assembly: bool,
+    t: u64,
+    in text: Slice[u8],
+) {
+    let source = library_source(t, in text);
+    let mut declared: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut statically = false;
+    let why = handle Fail[VsysError] in {
+        let _ = parse_library(in source.as_slice(), inout declared, inout statically);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(err, _) => refusal_text(err, in source.as_slice(), assembly),
+    };
+    if why.is_empty() {
+        return ();
+    }
+    refused_file(inout l, in shown, field, in file, in why.as_slice());
+}
+
 // The `.vsys` library names (`vsys_names`), over @vesper/vsys:
 // 0 when the library `text` does not parse for target `t` (`@TARGET@` and
 // `@ABI@` filled in), 1, or 2 when it links statically; with `names`, its
@@ -1230,12 +1328,7 @@ fn vsys_names(inout l: Ld, t: u64, in text: Slice[u8], pkg: u64, names: bool) ->
     if t >= target_count() {
         return VSYS_NO_PARSE;
     }
-    let a = replace(in text, in "@TARGET@".as_bytes(), in target_triple(t).as_bytes());
-    let source = replace(
-        in a.as_slice(),
-        in "@ABI@".as_bytes(),
-        in vsys_target_abi(wrapping_u32(t)).as_bytes(),
-    );
+    let source = library_source(t, in text);
     let mut declared: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut statically = false;
     let parsed = handle Fail[VsysError] in {
@@ -2192,7 +2285,15 @@ fn package_with_buffers(
                 if l.failed {
                     return 0;
                 }
-                if !library_text(inout l, in shown, field, in written, assembly, inout ttext) {
+                if !library_text(
+                    inout l,
+                    in dir,
+                    in shown,
+                    field,
+                    in written,
+                    assembly,
+                    inout ttext,
+                ) {
                     refused = true;
                     break;
                 }
@@ -2230,9 +2331,21 @@ fn package_with_buffers(
                 let a2 = w(in l.vt.as_slice(), (k2 *% VT) +% VT_TEXT);
                 let e2 = w(in l.vt.as_slice(), (k2 *% VT) +% VT_TEXT_END);
                 let tt = tx(in l, a2, e2);
-                let _ = vsys_names(inout l, t, in tt.as_slice(), index, true);
+                let named = vsys_names(inout l, t, in tt.as_slice(), index, true);
                 if l.failed {
                     return 0;
+                }
+                if named == VSYS_NO_PARSE && t == l.host {
+                    let file = expand(in ps, t);
+                    library_error(
+                        inout l,
+                        in shown,
+                        field,
+                        in file.as_slice(),
+                        assembly,
+                        t,
+                        in tt.as_slice(),
+                    );
                 }
             }
         } else {
@@ -2245,14 +2358,26 @@ fn package_with_buffers(
             if l.failed {
                 return 0;
             }
-            if !library_text(inout l, in shown, field, in written, assembly, inout text) {
+            if !library_text(inout l, in dir, in shown, field, in written, assembly, inout text) {
                 continue;
             }
             if l.host != no_target() {
                 let host = l.host;
-                let _ = vsys_names(inout l, host, in text.as_slice(), index, true);
+                let named = vsys_names(inout l, host, in text.as_slice(), index, true);
                 if l.failed {
                     return 0;
+                }
+                if named == VSYS_NO_PARSE {
+                    library_error(
+                        inout l,
+                        in shown,
+                        field,
+                        in written,
+                        assembly,
+                        host,
+                        in text.as_slice(),
+                    );
+                    continue;
                 }
             }
         }
@@ -5086,11 +5211,6 @@ fn read_graph_internal(
     };
     let graph = assembly_input(in l);
     if l.manifest_errors != 0 {
-        // The loader reports a graph's parse errors after its manifest
-        // errors; such a graph goes back to it.
-        if graph_parse_errors(in graph.as_slice(), tests_package) != 0 {
-            return GraphRead::GraphHandedBack;
-        }
         let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout json, l.manifest_errors);
         json.extend(in l.manifest_json.as_slice());

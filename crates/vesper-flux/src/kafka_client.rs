@@ -1,11 +1,13 @@
-//! Cluster-level Kafka client over [`super::wire`]: the connection pool,
-//! broker routes and retry decisions (held by the `@vesper/flux-client`
-//! state), the data and admin APIs, an
+//! Cluster-level Kafka client over [`super::wire`]: broker routes and retry
+//! decisions (held by the `@vesper/flux-client` state), connections (the
+//! `@vesper/flux-channel` cluster), the data and admin APIs, an
 //! idempotent / transactional producer and classic consumer-group
 //! membership.
 use super::codec::{self, Head};
 use super::producer::ProducerLink;
-use super::wire::{Conn, ConnSettings, Fail, KResult, KafkaRecord, api, code};
+use super::wire::{
+    ConnSettings, Fail, KResult, KafkaRecord, api, channel_fail, code, new_cluster, version_of,
+};
 use crate::Error;
 use crate::port::channel_binding as channel;
 use std::collections::BTreeMap;
@@ -51,30 +53,32 @@ pub(crate) struct Committed {
 
 pub(crate) struct Client {
     settings: ConnSettings,
-    bootstrap: Vec<String>,
     pub(crate) retry_for: Duration,
-    conns: BTreeMap<i32, Conn>,
+    /// One connection per node, dialed on first use.
+    cluster: channel::Cluster,
     /// Advertised brokers, partition leaders and coordinators.
     routes: channel::vesper__flux_2client__Client,
     pub(crate) last_error: Option<String>,
 }
 
-/// Bootstrap connections use negative ids below this.
-const BOOT: i32 = -1000;
+impl Drop for Client {
+    fn drop(&mut self) {
+        channel::cluster_close(&mut self.cluster);
+    }
+}
 
 impl Client {
     pub(crate) fn new(settings: ConnSettings, bootstrap: Vec<String>, retry_for: Duration) -> Self {
         let mut routes = channel::routes_new();
-        // Bootstrap ids count down from `BOOT` in configured order; their
-        // addresses are taken from `bootstrap`, not from the routes.
+        // Bootstrap ids count down in configured order; a bootstrap route
+        // holds the whole `host:port`.
         for addr in &bootstrap {
             channel::routes_bootstrap(&mut routes, addr.as_bytes(), 0);
         }
         Self {
+            cluster: new_cluster(&settings),
             settings,
-            bootstrap,
             retry_for,
-            conns: BTreeMap::new(),
             routes,
             last_error: None,
         }
@@ -88,49 +92,34 @@ impl Client {
         self.last_error = Some(f.message());
     }
 
-    fn conn(&mut self, node: i32) -> KResult<&mut Conn> {
-        let id = i64::from(node);
-        // A broker whose advertised address changed is no longer connected.
-        if !channel::routes_connected(&self.routes, id) {
-            self.conns.remove(&node);
-        }
-        if !self.conns.contains_key(&node) {
-            let addr = if node <= BOOT {
-                let i = usize::try_from(BOOT - node).map_err(|_| Fail::Proto("node"))?;
-                self.bootstrap.get(i).cloned().ok_or(Fail::Proto("node"))?
-            } else {
-                let mut host = Vec::new();
-                let port = channel::routes_endpoint(&self.routes, id, &mut host)
-                    .map_err(|_| Fail::Io(format!("unknown broker {node}")))?;
-                let port = i32::try_from(port).map_err(|_| Fail::Proto("node"))?;
-                codec::address(&String::from_utf8_lossy(&host), port)
-            };
-            let c = Conn::open(&addr, &self.settings)?;
-            channel::routes_connection(&mut self.routes, id, true)
-                .map_err(|_| Fail::Proto("node"))?;
-            self.conns.insert(node, c);
-        }
-        self.conns.get_mut(&node).ok_or(Fail::Proto("node"))
-    }
-
     fn disconnect(&mut self, node: i32) {
-        self.conns.remove(&node);
-        // An unknown node has no route to mark.
-        let _ = channel::routes_connection(&mut self.routes, i64::from(node), false);
+        channel::cluster_disconnect(&mut self.cluster, &mut self.routes, i64::from(node));
     }
 
     /// Any reachable broker (a connected one first, then the known brokers,
     /// then the bootstrap list).
     fn any(&mut self) -> KResult<i32> {
-        let mut last = Fail::Io("no bootstrap broker".into());
-        for id in channel::routes_candidates(&self.routes) {
-            let n = i32::try_from(id).map_err(|_| Fail::Proto("node"))?;
-            match self.conn(n) {
-                Ok(_) => return Ok(n),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+        let node =
+            channel::cluster_any(&mut self.cluster, &mut self.routes).map_err(channel_fail)?;
+        i32::try_from(node).map_err(|_| Fail::Proto("node"))
+    }
+
+    fn send(
+        &mut self,
+        node: i32,
+        key: i16,
+        encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
+    ) -> KResult<Vec<u8>> {
+        let (version, _) = version_of(key)?;
+        let id = i64::from(node);
+        let corr = channel::cluster_next_id(&mut self.cluster, &mut self.routes, id)
+            .map_err(channel_fail)?;
+        let frame = encode(&Head {
+            version,
+            corr: i32::try_from(corr).map_err(|_| Fail::Proto("correlation"))?,
+            cid: &self.settings.client_id,
+        })?;
+        channel::cluster_request(&mut self.cluster, id, &frame).map_err(channel_fail)
     }
 
     /// One request on `node`; a transport failure drops the connection.
@@ -140,7 +129,7 @@ impl Client {
         key: i16,
         encode: impl FnOnce(&Head) -> KResult<Vec<u8>>,
     ) -> KResult<Vec<u8>> {
-        let out = self.conn(node)?.call(key, encode);
+        let out = self.send(node, key, encode);
         if let Err(Fail::Io(_) | Fail::Proto(_)) = &out {
             self.disconnect(node);
         }
@@ -168,7 +157,7 @@ impl Client {
                         return Err(e);
                     }
                     if io {
-                        self.conns.clear();
+                        channel::cluster_close(&mut self.cluster);
                     }
                     std::thread::sleep(Duration::from_millis(delay));
                 }
@@ -359,7 +348,9 @@ impl Client {
 
     pub(crate) fn set_read_timeout(&mut self, kind: i8, key: &str, t: Duration) -> KResult<()> {
         let node = self.coordinator(kind, key)?;
-        self.conn(node)?.set_read_timeout(t)
+        let ms = i32::try_from(t.as_millis()).map_err(|_| Fail::Local(Error::Overflow))?;
+        channel::cluster_set_timeout(&mut self.cluster, &mut self.routes, i64::from(node), ms)
+            .map_err(channel_fail)
     }
 
     // ------------------------------------------------------------------
@@ -386,65 +377,77 @@ impl Client {
     // Group membership (classic protocol)
     // ------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
+    /// One group protocol request to the coordinator of `group`; `what` names
+    /// it if the broker refuses. A transport failure drops the connection and
+    /// the cached coordinator. Not retried here.
+    fn group_call<T>(
+        &mut self,
+        group: &str,
+        what: &str,
+        f: impl FnOnce(
+            &mut channel::Cluster,
+            &mut channel::vesper__flux_2client__Client,
+            i64,
+        ) -> Result<T, channel::ChannelError>,
+    ) -> KResult<T> {
+        let node = self.coordinator(GROUP, group)?;
+        let out = f(&mut self.cluster, &mut self.routes, i64::from(node))
+            .map_err(|e| codec::group_fail(e, what));
+        if let Err(Fail::Io(_) | Fail::Proto(_)) = &out {
+            self.disconnect(node);
+            channel::routes_forget_coordinator(
+                &mut self.routes,
+                i64::from(GROUP),
+                group.as_bytes(),
+            );
+        }
+        out
+    }
+
+    /// JoinGroup once; `true` asks for another call (see
+    /// `cluster_group_join`). The reply may wait for the whole rebalance.
     pub(crate) fn join_group(
         &mut self,
         group: &str,
-        member_id: &str,
-        instance_id: Option<&str>,
-        session_timeout: Duration,
         rebalance_timeout: Duration,
-        protocol: &str,
-        metadata: &[u8],
-    ) -> KResult<Joined> {
-        let ms =
-            |d: Duration| i32::try_from(d.as_millis()).map_err(|_| Fail::Local(Error::Overflow));
-        let (st, rt) = (ms(session_timeout)?, ms(rebalance_timeout)?);
+        member: &mut channel::vesper__flux_2client__Member,
+    ) -> KResult<bool> {
         self.set_read_timeout(GROUP, group, rebalance_timeout + JOIN_SLACK)?;
-        let body = self.coord_call(GROUP, group, api::JOIN_GROUP, |h| {
-            codec::join_group_request(h, group, st, rt, member_id, instance_id, protocol, metadata)
-        })?;
-        codec::join_group(&body)
+        self.group_call(group, "join group", |c, r, node| {
+            channel::cluster_group_join(c, r, member, node)
+        })
     }
 
     pub(crate) fn sync_group(
         &mut self,
         group: &str,
-        generation: i32,
-        member_id: &str,
-        instance_id: Option<&str>,
-        assignments: &[(String, Vec<u8>)],
-    ) -> KResult<Vec<u8>> {
-        let body = self.coord_call(GROUP, group, api::SYNC_GROUP, |h| {
-            codec::sync_group_request(h, group, generation, member_id, instance_id, assignments)
-        })?;
-        codec::sync_group(&body)
+        member: &mut channel::vesper__flux_2client__Member,
+    ) -> KResult<()> {
+        self.group_call(group, "sync group", |c, r, node| {
+            channel::cluster_group_sync(c, r, member, node)
+        })
     }
 
-    /// `Ok(())`, or the broker's code (27 rebalance in progress, 22, 25).
+    /// The broker's rebalance and lost-membership codes set the member's
+    /// flags; other codes fail.
     pub(crate) fn heartbeat(
         &mut self,
         group: &str,
-        generation: i32,
-        member_id: &str,
-        instance_id: Option<&str>,
+        member: &mut channel::vesper__flux_2client__Member,
     ) -> KResult<()> {
-        let body = self.coord_call(GROUP, group, api::HEARTBEAT, |h| {
-            codec::heartbeat_request(h, group, generation, member_id, instance_id)
-        })?;
-        codec::code(&body, "heartbeat")
+        self.group_call(group, "heartbeat", |c, r, node| {
+            channel::cluster_group_heartbeat(c, r, member, node)
+        })
     }
 
     pub(crate) fn leave_group(
         &mut self,
         group: &str,
-        member_id: &str,
-        instance_id: Option<&str>,
+        member: &channel::vesper__flux_2client__Member,
     ) -> KResult<()> {
-        let body = self.coord_call(GROUP, group, api::LEAVE_GROUP, |h| {
-            codec::leave_group_request(h, group, member_id, instance_id)
-        })?;
-        codec::code(&body, "leave group")
+        self.group_call(group, "leave group", |c, r, node| {
+            channel::cluster_group_leave(c, r, member, node)
+        })
     }
 
     // ------------------------------------------------------------------
@@ -516,16 +519,4 @@ impl ProducerLink for Client {
             accept(state, &body)
         })
     }
-}
-
-/// A JoinGroup result.
-#[derive(Debug)]
-pub(crate) struct Joined {
-    pub(crate) generation: i32,
-    pub(crate) member_id: String,
-    pub(crate) leader: String,
-    pub(crate) protocol: String,
-    pub(crate) members: Vec<(String, Vec<u8>)>,
-    /// MEMBER_ID_REQUIRED: join again with `member_id`.
-    pub(crate) retry: bool,
 }

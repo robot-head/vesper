@@ -39,6 +39,7 @@
 // field, in order).
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     ArgNode,
     Ast,
@@ -700,6 +701,9 @@ const LINE_HELP: Str = "  help ";
 // `push_diag_fields`' help flag.
 const HELP_ABSENT: u64 = 0;
 const HELP_PRESENT: u64 = 1;
+// The width of its numbers, and of a related label's start and end.
+const FIELD_BYTES: u64 = 8;
+const RELATED_SPAN_BYTES: u64 = 16;
 
 // The first byte of `checked_fields_packed`.
 const FIELDS_TAG: u8 = 70;
@@ -2537,11 +2541,15 @@ struct FrozenBinders {
     names: ChunkSeq[bool],
     rows: ChunkSeq[u64],
     index: SpanIndex,
+    // The type parameters' names no struct or enum shares, and the methods a
+    // pact declares with an `inout` receiver.
+    parameters: ChunkSeq[u32],
+    lending: ChunkSeq[u32],
 }
 
 // The names a `let` without `mut` binds (every identifier its pattern
 // spells, constructor names too), interned in the checker's names.
-fn frozen_binders(inout ck.{ctx.names}: Ck, in source: Str, in a: Ast) -> FrozenBinders {
+fn frozen_binders(inout ck: Ck, in source: Str, in a: Ast) -> FrozenBinders {
     let mut names = ChunkSeq::new[bool]();
     let mut rows = ChunkSeq::new[u64]();
     let b = source.as_bytes();
@@ -2583,7 +2591,93 @@ fn frozen_binders(inout ck.{ctx.names}: Ck, in source: Str, in a: Ast) -> Frozen
         }
     }
     let index = index_spans(in rows, SPAN_WIDTH);
-    FrozenBinders { names, rows, index }
+    let parameters = bare_parameters(in ck);
+    let lending = lending_pact_methods(inout ck, in a);
+    FrozenBinders { names, rows, index, parameters, lending }
+}
+
+// The AST name `sym` in the checker's names.
+fn checker_name(inout ck.{ctx.names}: Ck, in a: Ast, sym: u32) -> u32 {
+    let (from, end) = a.names.span(symbol_from_id(sym));
+    let mut text = ChunkSeq::new[u8]();
+    for i in from..end {
+        if let Option::Some(byte) = a.names.text_byte(i) {
+            text.push(byte);
+        }
+    }
+    ck.ctx.names.intern(in text.as_slice())
+}
+
+fn bare_parameters(in ck: Ck) -> ChunkSeq[u32] {
+    let mut declared = ChunkSeq::new[u32]();
+    for i in 0..ck.ctx.world.adts.len() {
+        declared.push(ck.ctx.world.adt(wrapping_u32(i)).name);
+    }
+    let mut r#out = ChunkSeq::new[u32]();
+    for name in generic_names(in ck) {
+        if !contains_name(in declared, name) {
+            r#out.push(name);
+        }
+    }
+    r#out
+}
+
+fn lending_pact_methods(inout ck.{ctx.names}: Ck, in a: Ast) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    for i in 0..a.traits.len() {
+        let pact = match a.traits.at(i) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        for m in 0..list_len(in a, pact.methods) {
+            let method = list_at(in a, pact.methods, m);
+            let func = match a.fns.get(idx_from_raw[FnNode](method)) {
+                Option::Some(f) => f,
+                Option::None => continue,
+            };
+            if list_len(in a, func.params) == 0 {
+                continue;
+            }
+            let receiver = list_at(in a, func.params, 0);
+            if let Option::Some(param) = a.params.get(idx_from_raw[ParamNode](receiver)) {
+                if param.pass == PASS_INOUT {
+                    let name = checker_name(inout ck, in a, func.name);
+                    r#out.push(name);
+                }
+            }
+        }
+    }
+    r#out
+}
+
+fn contains_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(NONE32) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the method call may lend its receiver `inout`. On a type
+// parameter's value only a pact's method can be called, so another type's
+// method of the same name says nothing about it.
+fn method_lends_receiver(
+    inout ck: Ck,
+    in binders: FrozenBinders,
+    method: u32,
+    receiver: u32,
+) -> bool {
+    if receiver != NONE32 {
+        let node = ck.ctx.types.node(receiver);
+        if node.kind == TyKind::Named
+            && node.n == 0
+            && contains_name(in binders.parameters, node.name)
+        {
+            return contains_name(in binders.lending, method);
+        }
+    }
+    method_param_inout(inout ck, method, 0, receiver)
 }
 
 // Match the exact binding site. A parameter or mutable local may share
@@ -2852,7 +2946,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
     if method
         && !capability
         && possibly_frozen(in ck, in binders, callee.x)
-        && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
+        && (method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
@@ -4277,7 +4371,11 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
     match lowered_standalone(in text) {
         ShellLowering::Lowered(lowered) => {
-            let (a, builtin_from) = lowered_injection(sink lowered, in injection.spans);
+            let (a, builtin_from) = lowered_injection(
+                sink lowered,
+                in injection.spans,
+                injection.property,
+            );
             let reason = checked_core(
                 in text,
                 in a,
@@ -4335,7 +4433,7 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
         ShellLowering::Lowered(lowered) => lowered,
         ShellLowering::Refused(_) => return Option::None,
     };
-    let (a, builtin_from) = lowered_injection(sink lowered, in injection.spans);
+    let (a, builtin_from) = lowered_injection(sink lowered, in injection.spans, injection.property);
     if builtin_from != NO_BUILTINS {
         return Option::None;
     }
@@ -7811,6 +7909,28 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
     put_range(inout r#out, in text, a, b);
 }
 
+// Moves `at` past what follows a diagnostic's span in that layout: its
+// related labels (a count, then each span and text) and its help flag, with
+// the help text when the flag says there is one.
+pub fn skip_diag_tail(in fields: Slice[u8], inout at: u64) {
+    let related = fields.try_read_u64_le(at).unwrap_or(0);
+    at = at +% FIELD_BYTES;
+    for _ in 0..related {
+        at = at +% RELATED_SPAN_BYTES;
+        skip_diag_text(in fields, inout at);
+    }
+    let help = fields.try_read_u64_le(at).unwrap_or(HELP_ABSENT);
+    at = at +% FIELD_BYTES;
+    if help == HELP_PRESENT {
+        skip_diag_text(in fields, inout at);
+    }
+}
+
+fn skip_diag_text(in fields: Slice[u8], inout at: u64) {
+    let len = fields.try_read_u64_le(at).unwrap_or(0);
+    at = at +% FIELD_BYTES +% len;
+}
+
 // `check::check(source).diagnostics` in `push_diag_fields`' layout, for
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
@@ -8200,9 +8320,13 @@ fn merge_package_prelude(
     in injection: ModuleInjection,
     sink lowered: Ast,
 ) -> (Ast, u64) {
-    let (extra, extra_from) = lowered_injection(sink lowered, in injection.spans);
+    let (extra, extra_from) = lowered_injection(
+        sink lowered,
+        in injection.spans,
+        injection.property,
+    );
     let mut own = ast_clone_in_heap(in a);
-    own.m_items = request_free_items(in a);
+    own.m_items = request_free_items(in a, injection.property);
     let own_items = own.m_items.len();
     let mut modules = ChunkSeq::new[Ast]();
     modules.push(sink own);
@@ -8656,6 +8780,9 @@ test {
             )
             && clean_through_ownership(
                 in "struct Holder { bytes: ChunkSeq[u8], n: u64 } fn read(holder: Holder) -> u64 { holder.bytes.len() +% holder.n }"
+            )
+            && clean_through_ownership(
+                in "struct Holder { bytes: ChunkSeq[u8] } fn count(in rows: ChunkSeq[Holder]) -> u64 { let mut n: u64 = 0; for row in rows { for b in row.bytes { n = n +% 1; } } n }"
             )
     }
 

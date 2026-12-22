@@ -560,6 +560,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "standalone package tests in packages/vesper-asm",
     ),
     (
+        "vesper-beacon",
+        "@vesper/beacon, replayed by tests/executable/beacon-core through `aspect ci goldens`",
+    ),
+    (
+        "vesper-beacon-arrow",
+        "@vesper/beacon-arrow and its packages, replayed by tests/executable/beacon-* through `aspect ci goldens`",
+    ),
+    (
         "vesper-bench-causal",
         "tests/executable/bench-causal in aspect acceptance test-goldens",
     ),
@@ -574,8 +582,16 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-chorus-sim",
         "tests/executable/chorus-sim-1 to chorus-sim-4",
     ),
+    ("vesper-chrono-activation", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-activation-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-activation-watch", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-activation-watch-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-library-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-probe", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-probe-os", CHRONO_TRACKED_HOST),
     ("vesper-chrono-region", CHRONO_TRACKED_HOST),
     ("vesper-chrono-region-check", CHRONO_TRACKED_HOST),
+    ("vesper-chrono-simpulse", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked-async", CHRONO_TRACKED_HOST),
     ("vesper-chrono-tracked-async-check", CHRONO_TRACKED_HOST),
@@ -589,8 +605,24 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "native fiber stack switching in packages/vesper-fiber-abi",
     ),
     (
+        "vesper-fiber-stack",
+        "native fiber runtime in packages/vesper-fiber-stack",
+    ),
+    (
+        "vesper-forge-runner",
+        "tests/executable/forge-runner-codec in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-grammar-check",
         "the grammar parity check in .aspect/frontend-parity.axl",
+    ),
+    (
+        "vesper-loom-host",
+        "the Loom sandbox host in packages/vesper-loom-host",
+    ),
+    (
+        "vesper-loom-step",
+        "the Loom sandbox step runner in packages/vesper-loom-step",
     ),
     (
         "vesper-loom-transport",
@@ -622,6 +654,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-prism-hpack",
         "the Beacon gRPC package imports the HPACK codec",
+    ),
+    (
+        "vesper-prism-http1",
+        "tests/executable/prism-http1-* in aspect acceptance test-goldens",
     ),
     (
         "vesper-prism-http2",
@@ -661,6 +697,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/anvil in the cli_test_engine gate",
     ),
     (
+        "vesper-simpulse",
+        "tests/executable/simpulse-journal, tests/executable/simpulse-kernel and tests/executable/simpulse-pool in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-loom-cas-codec",
+        "@vesper/loom-cas-codec, the encodings of the Loom CAS: linked into @vesper/cas-store and checked against the frozen encodings by crates/vesper-loom-cas/tests/codec_differential.rs and by tests/executable/cas-store in aspect acceptance test-goldens",
+    ),
+    (
         "vesper-simpulse-journal",
         "tests/executable/simpulse-journal in aspect acceptance test-goldens",
     ),
@@ -672,6 +716,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("vesper-vasm", "tests/executable/asm-1"),
     ("vesper-vault", H3_BUILDS),
+    (
+        "vesper-wasi-host",
+        "deterministic WASI 0.2 host in packages/vesper-wasi-host",
+    ),
     (
         "vesper-wasmtime",
         "standalone Wasmtime C API bindings in packages/vesper-wasmtime",
@@ -983,7 +1031,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cas-store",
-        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; tested by tests/executable/cas-store in aspect acceptance test-goldens, and run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-cas",
@@ -1006,8 +1054,20 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler (`//:vesper_shipped` carries it) and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
+        "vesper-simd",
+        "@vesper/simd, the Baseline128 delimiter-count/XOR scanner (its vector scan, machine code and objects) and the portable u8 vector profile: run by tests/executable/simd",
+    ),
+    (
+        "vesper-simd-host",
+        "@vesper/simd-host, the loaded Baseline128 scanner and the SVE and RVV 1.0 operations on the running CPU: the scanner is run by tests/executable/simd, the operations under QEMU by tests/executable/simd-scalable (`aspect ci test-scalable-vectors`)",
+    ),
+    (
+        "vesper-simd-native",
+        "@vesper/simd-native, the command that writes the scanner's objects for `aspect acceptance test-simd-*`; built by the Stage 2 seed in `aspect ci qualify-cranelift-replacements`",
+    ),
+    (
         "vesper-tool-simd",
-        "@vesper/tool-simd, `vesper-simd` in Vesper (#6647): the delimiter-count/XOR scan of a file in 64 KiB chunks as a Vesper loop with the fixed Baseline128 scanner metadata of crates/vesper-simd, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-simd, `vesper-simd` in Vesper (#6647): the delimiter-count/XOR scan of a file in 64 KiB chunks as a Vesper loop with the fixed Baseline128 scanner metadata of @vesper/simd, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-tee",
@@ -1250,6 +1310,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/shadow, the SplitMix64 generator, the shadow run, case inputs and the byte shrinker of differential shadowing in Vesper, run by its own `vesper test` unit tests (no Stage 2 object: nothing links it yet)",
     ),
     (
+        "vesper-bridge",
+        "@vesper/bridge, the runtime of Vesper Bridge (wire layouts and checked views, `.vsys` descriptors and their identity, ABI signatures, foreign value validation, call preparation, per-assumption boundary reports and C layout checks) in Vesper, replayed by the native executable tests/executable/bridge (no Stage 2 object: nothing links it yet)",
+    ),
+    (
         "vesper-isolation",
         "@vesper/isolation, hardware memory-protection domains (protection keys on x86-64 and AArch64), regions with revocable rights, and fork-based fault containment in Vesper, replayed by the native executable tests/executable/isolation (no Stage 2 object: nothing links it yet)",
     ),
@@ -1264,6 +1328,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-mapfile",
         "@vesper/mapfile, a whole file mapped read-only over the operating system's C library, used by tests/executable/tensor-model (no Stage 2 object: nothing links it yet)",
+    ),
+    (
+        "vesper-gpu-compute",
+        "@vesper/gpu-compute, the Vulkan compute runtime, Tensor decoder drivers and GPU broadphase of Vesper GPU Compute, run on a device by tests/gpu/compute in aspect ci validate-gpu (no Stage 2 object: nothing links it yet)",
     ),
     (
         "vesper-tensor",

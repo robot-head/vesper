@@ -50,6 +50,8 @@ use self::error::{
     SHAPE_SAFETENSORS_VECTOR_MUST_BE_1_D,
     SHAPE_TENSOR_BYTE_LENGTH,
 };
+use self::consts::{BACKSLASH, F32_BYTES, NIBBLE, QUOTE, SPACE};
+use self::decimal::{format_f32, put_decimal};
 use self::gguf::{Strings, strings};
 use self::matrix::{Matrix, WeightFormat, is_fp8, matrix_from_file};
 use self::num::u64_zero;
@@ -84,7 +86,7 @@ use self::safetensors::{
     padded_header_len,
     parse_header_bounds,
 };
-use self::store::sort_pairs;
+use self::store::{MAX_TENSORS, sort_pairs};
 use self::text::{
     JSON_CODE_SHIFT,
     JSON_CONTROL_CHARACTER,
@@ -98,6 +100,7 @@ use self::text::{
     JSON_TAPE_FULL,
     JSON_TRAILING_BYTES,
     JSON_UNPAIRED_SURROGATE,
+    KEY_SLOT_WORDS,
     KIND_ARRAY_CLOSE,
     KIND_ARRAY_OPEN,
     KIND_BITS,
@@ -107,37 +110,24 @@ use self::text::{
     KIND_OBJECT_OPEN,
     KIND_STRING,
     LENGTH_SHIFT,
+    LEVEL_WORDS,
     OFFSET_MASK,
     parse_json,
 };
 
-pub const MAX_TENSORS: u64 = 1048576;
 const METADATA_KEY: Str = "__metadata__";
-const SCALE_SUFFIX: Str = "_scale";
+pub const SCALE_SUFFIX: Str = "_scale";
 const BOUNDS_WORDS: u64 = 4;
-const SCALE_BYTES: u64 = 4;
-// String offsets and lengths are 28-bit fields of a tape word.
 const MAX_JSON_BYTES: u64 = 268435456;
-// Words of the nesting stack: one more than the reader's depth limit of 8.
-const LEVEL_WORDS: u64 = 9;
-const KEY_SLOT_WORDS: u64 = 2;
 // The first tape and key table, sized from the header and grown on request.
 const FIRST_TAPE_BYTES_PER_WORD: u64 = 8;
 const FIRST_KEY_BYTES_PER_SLOT: u64 = 16;
 const FIRST_SLACK: u64 = 16;
-// JSON bytes the writer emits.
-const QUOTE: u8 = 34;
-const SPACE: u8 = 32;
-const BACKSLASH: u8 = 92;
 // Bytes below this are control characters, which a string must escape.
 const CONTROL_END: u8 = 32;
 const HEX_DIGITS: Str = "0123456789abcdef";
-const DIGIT_0: u8 = 48;
 const NIBBLE_BITS_U8: u8 = 4;
-const NIBBLE_MASK: u8 = 15;
-const DECIMAL: u64 = 10;
 // Bytes of a `u64` in decimal.
-const DECIMAL_DIGITS: u64 = 20;
 const BYTE_BITS: u64 = 8;
 
 // The element types, in the order of module safetensors' `DTYPE_*` codes.
@@ -293,6 +283,22 @@ impl StMetadata {
         self.values.add(in value);
     }
 
+    // Adds `key` with `value` in decimal.
+    pub fn add_count(inout self.{keys, values.bytes, values.ends}, in key: Slice[u8], value: u64)
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        self.keys.add(in key);
+        put_decimal(inout self.values.bytes, value);
+        self.values.close();
+    }
+
+    // Adds `key` with `value` as its shortest decimal.
+    pub fn add_float(inout self.{keys, values.bytes, values.ends}, in key: Slice[u8], value: f32)
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        self.keys.add(in key);
+        format_f32(value, inout self.values.bytes);
+        self.values.close();
+    }
+
     pub fn count(in self) -> u64 {
         self.keys.count()
     }
@@ -417,8 +423,8 @@ fn kind_of(in doc: Json, at: u64) -> u64 eff [Fail[RuntimeError]] {
 // The bytes of the string or key word at `at`.
 fn text_of(in doc: Json, at: u64) -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let word = doc.tape[at];
-    let start = bit_shr(word, widen_u64(KIND_BITS)) & OFFSET_MASK;
-    let len = bit_shr(word, widen_u64(LENGTH_SHIFT));
+    let start = bit_shr(word, KIND_BITS) & OFFSET_MASK;
+    let len = bit_shr(word, LENGTH_SHIFT);
     let mut s = ChunkSeq::with_capacity[u8](len);
     s.extend(in doc.strs[start..start + len]);
     s
@@ -593,7 +599,7 @@ fn read_tensor(
 }
 
 // The tensors, sorted by offset, cover `[header_end, total)` exactly.
-fn check_tiles(in tensors: ChunkSeq[TensorInfo], header_end: u64, total: u64)
+fn check_tiles(in tensors: Slice[TensorInfo], header_end: u64, total: u64)
     eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let n = tensors.len();
     // `(offset, length)` pairs, the offset doubled so that an empty tensor
@@ -673,7 +679,7 @@ pub fn read_safetensors(in file: Slice[u8]) -> SafeTensors
             tensors.push(sink info);
         }
     }
-    check_tiles(in tensors, header_end, file.len());
+    check_tiles(in tensors.as_slice(), header_end, file.len());
     SafeTensors { tensors, metadata }
 }
 
@@ -689,7 +695,7 @@ copy struct Extent {
 
 impl SafeTensors {
     // The index of the tensor named `name`.
-    pub fn find(in self, in name: Slice[u8]) -> Option[u64] eff [Fail[RuntimeError]] {
+    pub fn find(in self, in name: Slice[u8]) -> Option[u64] {
         for i in 0..self.tensors.len() {
             match self.tensors.try_get(i) {
                 Some(t) => {
@@ -721,8 +727,7 @@ impl SafeTensors {
         }
     }
 
-    fn require(in self, in name: Slice[u8]) -> Extent
-        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    fn require(in self, in name: Slice[u8]) -> Extent eff [Fail[RuntimeError], Fail[TensorError]] {
         let found = self.find(in name);
         let at = match found {
             Some(i) => i,
@@ -738,7 +743,7 @@ impl SafeTensors {
     // `name_scale`, or 1 without one. Per-channel and block scales are
     // unsupported.
     fn fp8_scale_of(in self, in file: Slice[u8], in name: Slice[u8]) -> f32
-        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        eff [Fail[RuntimeError], Fail[TensorError]] {
         let mut scale_name = ChunkSeq::new[u8]();
         scale_name.extend(in name);
         scale_name.extend(in SCALE_SUFFIX.as_bytes());
@@ -746,7 +751,7 @@ impl SafeTensors {
         match found {
             Some(i) => match self.extent(i) {
                 Some(e) => {
-                    if dtype_code(e.dtype) != DTYPE_F32 || e.len != SCALE_BYTES {
+                    if dtype_code(e.dtype) != DTYPE_F32 || e.len != F32_BYTES {
                         Fail::raise(TensorError::Unsupported(
                             NOSUP_FP8_SCALE_THAT_IS_NOT_ONE_F32_VALUE,
                             0,
@@ -792,7 +797,6 @@ impl SafeTensors {
     }
 }
 
-const F32_BYTES: u64 = 4;
 const F32_BYTE_BITS: u64 = 8;
 
 // The little-endian bytes of `values`.
@@ -820,27 +824,8 @@ fn put_text(inout r#out: ChunkSeq[u8], in s: Str) {
     r#out.extend(in s.as_bytes());
 }
 
-// Appends `value` in decimal.
-pub fn put_decimal(inout r#out: ChunkSeq[u8], value: u64)
-    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let mut digits = ChunkSeq::with_capacity[u8](DECIMAL_DIGITS);
-    let mut rest = value;
-    loop {
-        digits.push(DIGIT_0 + wrapping_u8(rest % DECIMAL));
-        rest = rest / DECIMAL;
-        if rest == 0 {
-            break;
-        }
-    }
-    let n = digits.len();
-    for i in u64_zero()..n {
-        r#out.push(digits[n - 1 - i]);
-    }
-}
-
 // `s` as a JSON string literal.
-fn put_quoted(inout r#out: ChunkSeq[u8], in s: Slice[u8])
-    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn put_quoted(inout r#out: ChunkSeq[u8], in s: Slice[u8]) eff [Fail[RuntimeError]] {
     r#out.push(QUOTE);
     let hex = HEX_DIGITS.as_bytes();
     for i in u64_zero()..s.len() {
@@ -851,7 +836,7 @@ fn put_quoted(inout r#out: ChunkSeq[u8], in s: Slice[u8])
         } else if c < CONTROL_END {
             put_text(inout r#out, "\\u00");
             r#out.push(hex[widen_u64(bit_shr(c, NIBBLE_BITS_U8))]);
-            r#out.push(hex[widen_u64(c & NIBBLE_MASK)]);
+            r#out.push(hex[widen_u64(c & NIBBLE)]);
         } else {
             r#out.push(c);
         }
@@ -901,23 +886,25 @@ fn check_data(in t: StData) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[T
 // padded with spaces to a multiple of eight bytes.
 pub fn write_safetensors(in tensors: ChunkSeq[StData], in metadata: StMetadata) -> ChunkSeq[u8]
     eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
-    let mut header = ChunkSeq::new[u8]();
-    put_text(inout header, "{");
+    // The header's length goes ahead of it, and is filled in last.
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.resize(HEADER_LEN_BYTES, 0);
+    put_text(inout r#out, "{");
     let mut first = true;
     let entries = metadata.count();
     if entries > 0 {
-        put_text(inout header, "\"__metadata__\":{");
+        put_text(inout r#out, "\"__metadata__\":{");
         for i in u64_zero()..entries {
             if i > 0 {
-                put_text(inout header, ",");
+                put_text(inout r#out, ",");
             }
             let key = metadata.keys.copy_at(i);
-            put_quoted(inout header, in key.as_slice());
-            put_text(inout header, ":");
+            put_quoted(inout r#out, in key.as_slice());
+            put_text(inout r#out, ":");
             let value = metadata.values.copy_at(i);
-            put_quoted(inout header, in value.as_slice());
+            put_quoted(inout r#out, in value.as_slice());
         }
-        put_text(inout header, "}");
+        put_text(inout r#out, "}");
         first = false;
     }
     let mut offset: u64 = 0;
@@ -926,23 +913,21 @@ pub fn write_safetensors(in tensors: ChunkSeq[StData], in metadata: StMetadata) 
             Some(t) => {
                 check_data(in t);
                 if !first {
-                    put_text(inout header, ",");
+                    put_text(inout r#out, ",");
                 }
                 first = false;
-                put_header_entry(inout header, in t, offset);
+                put_header_entry(inout r#out, in t, offset);
                 offset = offset + t.bytes.len();
             }
             None => {}
         }
     }
-    put_text(inout header, "}");
-    let padded = padded_header_len(header.len());
-    header.resize(padded, SPACE);
-    let mut r#out = ChunkSeq::with_capacity[u8](HEADER_LEN_BYTES + padded + offset);
+    put_text(inout r#out, "}");
+    let padded = padded_header_len(r#out.len() - HEADER_LEN_BYTES);
+    r#out.resize(HEADER_LEN_BYTES + padded, SPACE);
     for i in u64_zero()..HEADER_LEN_BYTES {
-        r#out.push(wrapping_u8(bit_shr(padded, BYTE_BITS * i)));
+        r#out.set(i, wrapping_u8(bit_shr(padded, BYTE_BITS * i)));
     }
-    r#out.extend(in header.as_slice());
     for i in 0..tensors.len() {
         match tensors.try_get(i) {
             Some(t) => r#out.extend(in t.bytes.as_slice()),

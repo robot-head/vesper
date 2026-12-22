@@ -25,6 +25,8 @@ pub linear struct IrqGuard {
     saved_psr: u64,
     cpu: u64,
     depth: u64,
+    // The id of the ledger that counts this guard.
+    books: u64,
 }
 
 impl IrqGuard {
@@ -47,6 +49,8 @@ pub copy enum IrqError {
         guard_depth: u64,
         current_depth: u64,
     },
+    // The ledger given is not the one that counts the guard.
+    IrqForeignLedger,
 }
 
 // The result of a restore. A refused restore hands the guard back.
@@ -58,9 +62,14 @@ pub linear enum Restored {
     },
 }
 
-// What an ISR body is given. Only interrupt delivery makes one, and a
-// handler holds it no longer than the call.
-pub struct IsrCtx {
+// One interrupt a core has taken, and the context its service routine runs
+// with. Only `next_irq` makes one. It is linear: `finish_irq` consumes it, and
+// an ISR-held lock keeps it until `unlock_from_isr` hands it back, so no use of
+// it outlasts the service.
+pub linear struct IsrCtx {
+    saved_psr: u64,
+    // The masking depth the core had when it took the interrupt.
+    depth: u64,
     cpu: u64,
     irq: u64,
 }
@@ -69,27 +78,16 @@ impl IsrCtx {
     pub fn irq(in self) -> u64 {
         self.irq
     }
-}
 
-// One interrupt a core has taken. Interrupts stay masked until `finish_irq`.
-pub struct Servicing {
-    saved_psr: u64,
-    // The masking depth the core had when it took the interrupt.
-    depth: u64,
-    cpu: u64,
-    irq: u64,
-}
-
-impl Servicing {
-    // The context its service routine runs with.
-    pub fn context(in self) -> IsrCtx {
-        IsrCtx { cpu: self.cpu, irq: self.irq }
+    // Gives the interrupt up unfinished: the core that took it stays masked.
+    pub fn abandon(sink self) {
+        let IsrCtx { saved_psr: _, depth: _, cpu: _, irq: _ } = self;
     }
 }
 
-pub enum NextIrq {
+pub linear enum NextIrq {
     NoIrq,
-    NextService(Servicing),
+    NextService(IsrCtx),
 }
 
 // The result of returning from an interrupt. Only the core that took it can
@@ -97,8 +95,8 @@ pub enum NextIrq {
 // hands the interrupt back.
 pub linear enum Finished {
     IrqFinished,
-    IrqOtherCpu(Servicing),
-    IrqStillMasked(Servicing),
+    IrqOtherCpu(IsrCtx),
+    IrqStillMasked(IsrCtx),
 }
 
 // The result of unmasking without delivering. `deliver` says that raised
@@ -114,9 +112,10 @@ pub linear enum Unmasked {
 }
 
 // The interrupt service routines of one core. A handler sees only its
-// context, and runs with interrupts masked.
+// context, which it hands back when it returns, and runs with interrupts
+// masked.
 pub trait IsrHandlers {
-    fn service(inout self, in ctx: IsrCtx);
+    fn service(inout self, sink ctx: IsrCtx) -> IsrCtx;
 }
 
 // One modelled core.
@@ -187,10 +186,11 @@ impl Cpu {
         self.queue.push(irq);
     }
 
-    // Takes the oldest pending interrupt. Interrupts are masked until it is
-    // finished, as hardware masks them for the duration of a handler.
+    // Takes the oldest pending interrupt, leaving every one pending while
+    // interrupts are masked. Interrupts are masked until it is finished, as
+    // hardware masks them for the duration of a handler.
     pub fn next_irq(inout self.{arch, depth, head, id, psr, queue}) -> NextIrq {
-        if !self.interrupts_enabled() {
+        if !irq_interrupts_enabled(arch_code(self.arch), self.psr) {
             return NextIrq::NoIrq;
         }
         let irq = match self.queue.try_get(self.head) {
@@ -204,21 +204,18 @@ impl Cpu {
         self.head = self.head +% 1;
         let saved = self.psr;
         self.set_enabled(false);
-        NextIrq::NextService(Servicing { saved_psr: saved, depth: self.depth, cpu: self.id, irq })
+        NextIrq::NextService(IsrCtx { saved_psr: saved, depth: self.depth, cpu: self.id, irq })
     }
 
     // Returns from an interrupt: records it and restores the flags word.
-    pub fn finish_irq(
-        inout self.{delivered, depth, id, psr},
-        sink servicing: Servicing,
-    ) -> Finished {
-        if servicing.cpu != self.id {
-            return Finished::IrqOtherCpu(servicing);
+    pub fn finish_irq(inout self.{delivered, depth, id, psr}, sink ctx: IsrCtx) -> Finished {
+        if ctx.cpu != self.id {
+            return Finished::IrqOtherCpu(ctx);
         }
-        if self.depth > servicing.depth {
-            return Finished::IrqStillMasked(servicing);
+        if self.depth > ctx.depth {
+            return Finished::IrqStillMasked(ctx);
         }
-        let Servicing { saved_psr, depth, cpu, irq } = servicing;
+        let IsrCtx { saved_psr, depth: _, cpu: _, irq } = ctx;
         self.delivered.push(irq);
         self.psr = saved_psr;
         Finished::IrqFinished
@@ -231,15 +228,14 @@ impl Cpu {
         loop {
             match self.next_irq() {
                 NextIrq::NoIrq => break,
-                NextIrq::NextService(servicing) => {
-                    let ctx = servicing.context();
-                    handlers.service(in ctx);
-                    match self.finish_irq(sink servicing) {
+                NextIrq::NextService(ctx) => {
+                    let done = handlers.service(sink ctx);
+                    match self.finish_irq(sink done) {
                         Finished::IrqFinished => {},
-                        // `next_irq` of this core made it, and a service
-                        // routine cannot mask.
-                        Finished::IrqOtherCpu(_) => {},
-                        Finished::IrqStillMasked(_) => {},
+                        // Only a routine that runs a core of its own can hand
+                        // back another context. This core then stays masked.
+                        Finished::IrqOtherCpu(other) => other.abandon(),
+                        Finished::IrqStillMasked(other) => other.abandon(),
                     }
                 },
             }
@@ -249,13 +245,13 @@ impl Cpu {
     // Masks local interrupts, saving the flags word in the guard.
     pub fn disable_local_save(
         inout self.{arch, depth, id, psr},
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
     ) -> IrqGuard {
         let saved = self.psr;
         self.set_enabled(false);
         self.depth = self.depth +% 1;
-        ledger.open(OwnerKind::OwnIrqGuard);
-        IrqGuard { saved_psr: saved, cpu: self.id, depth: self.depth }
+        let books = ledger.open(OwnerKind::OwnIrqGuard);
+        IrqGuard { saved_psr: saved, cpu: self.id, depth: self.depth, books }
     }
 
     // The guard's only consuming exit: restores the saved word, and delivers
@@ -263,7 +259,7 @@ impl Cpu {
     pub fn restore_local[H: IsrHandlers](
         inout self,
         inout handlers: H,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink guard: IrqGuard,
     ) -> Restored {
         match self.unmask(inout ledger, sink guard) {
@@ -280,9 +276,12 @@ impl Cpu {
     // `restore_local` for a caller that runs its own service routines.
     pub fn unmask(
         inout self.{arch, depth, id, psr},
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink guard: IrqGuard,
     ) -> Unmasked {
+        if !ledger.counts(guard.books) {
+            return Unmasked::UnmaskRefused { guard, error: IrqError::IrqForeignLedger };
+        }
         let checked = irq_restore_check(
             arch_code(self.arch),
             self.id,
@@ -302,7 +301,7 @@ impl Cpu {
             };
             return Unmasked::UnmaskRefused { guard, error };
         }
-        let IrqGuard { saved_psr, cpu, depth } = guard;
+        let IrqGuard { saved_psr, cpu, depth, books } = guard;
         ledger.discharge(OwnerKind::OwnIrqGuard);
         self.depth = checked.next_depth;
         self.psr = checked.next_psr;
@@ -320,7 +319,8 @@ pub copy enum LockError {
 // A spinlock whose value an ISR also touches. Thread context takes it with an
 // `IrqGuard`, which the held lock keeps until `unlock` hands it back, so
 // interrupts cannot be re-enabled while it is held. An ISR takes it with its
-// `IsrCtx`.
+// `IsrCtx`, which the held lock keeps the same way, so the interrupt cannot
+// finish while it is held.
 pub struct IsrSpinLock {
     id: u64,
     cpu: u64,
@@ -335,6 +335,7 @@ pub linear struct HeldLock {
 
 pub linear struct IsrHeldLock {
     lock: u64,
+    ctx: IsrCtx,
 }
 
 pub linear enum Locked {
@@ -353,13 +354,16 @@ pub linear enum Unlocked {
 }
 
 pub linear enum IsrUnlocked {
-    IsrLockReleased,
+    IsrLockReleased(IsrCtx),
     IsrLockOther(IsrHeldLock),
 }
 
 pub linear enum IsrLocked {
     IsrLockTaken(IsrHeldLock),
-    IsrLockDenied(LockError),
+    IsrLockDenied {
+        ctx: IsrCtx,
+        error: LockError,
+    },
 }
 
 impl IsrSpinLock {
@@ -389,24 +393,24 @@ impl IsrSpinLock {
         Unlocked::LockReleased(irq)
     }
 
-    pub fn lock_from_isr(inout self.{cpu, held, id}, in ctx: IsrCtx) -> IsrLocked {
+    pub fn lock_from_isr(inout self.{cpu, held, id}, sink ctx: IsrCtx) -> IsrLocked {
         if ctx.cpu != self.cpu {
-            return IsrLocked::IsrLockDenied(LockError::LockWrongCpu);
+            return IsrLocked::IsrLockDenied { ctx, error: LockError::LockWrongCpu };
         }
         if self.held {
-            return IsrLocked::IsrLockDenied(LockError::LockWouldDeadlock);
+            return IsrLocked::IsrLockDenied { ctx, error: LockError::LockWouldDeadlock };
         }
         self.held = true;
-        IsrLocked::IsrLockTaken(IsrHeldLock { lock: self.id })
+        IsrLocked::IsrLockTaken(IsrHeldLock { lock: self.id, ctx })
     }
 
     pub fn unlock_from_isr(inout self.{held, id}, sink held: IsrHeldLock) -> IsrUnlocked {
         if held.lock != self.id {
             return IsrUnlocked::IsrLockOther(held);
         }
-        let IsrHeldLock { lock: _ } = held;
+        let IsrHeldLock { lock: _, ctx } = held;
         self.held = false;
-        IsrUnlocked::IsrLockReleased
+        IsrUnlocked::IsrLockReleased(ctx)
     }
 
     // The value, or `None` for the holder of another lock.
