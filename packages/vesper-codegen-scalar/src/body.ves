@@ -2387,18 +2387,22 @@ impl Gen {
         }
         // Preserve the graph and its instruction numbers, which index
         // call slots, aliases and closure targets. Restore each changed
-        // word on either success or refusal before planning another site.
+        // word and row on either success or refusal before planning another
+        // site. A row goes back as the record the table held, not a copy:
+        // Stage 2 stores a record by address, and a copy made here is freed
+        // when `body_plans_why` resets the heap after this function.
         let mut saved = self.take_words();
+        let mut originals = ChunkSeq::new[InstRow]();
         // The generic names are dead once inference is complete.
-        let mut types = names;
-        types.clear();
+        self.inline_types = names;
         self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
                 let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                types.push(inst.ty);
+                let original = self.program.inst(pos);
+                originals.push(original);
+                let mut inst = original;
                 inst.ty = substitute(inout self.ctx.types, inst.ty, in vars);
                 let _ = self.program.insts.try_set(pos, inst);
                 self.body_substitute_words(inst.a, inst.n, in vars, inout saved);
@@ -2424,15 +2428,16 @@ impl Gen {
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
-                let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                inst.ty = u32_at(in types, index);
-                let _ = self.program.insts.try_set(pos, inst);
+                match originals.try_get(index) {
+                    Option::Some(original) => {
+                        let _ = self.program.insts.try_set(add(block.i0, j), original);
+                    },
+                    Option::None => {},
+                }
                 index = inc(index);
             }
         }
         self.recycle_words(sink saved);
-        self.inline_types = types;
         ok
     }
 
@@ -2443,13 +2448,6 @@ impl Gen {
         in vars: Vars,
         inout saved: ChunkSeq[u64],
     ) {
-        // A range outside the program's operand words is a corrupt
-        // instruction row (#9004): it has nothing to substitute, and a walk
-        // over it does not end.
-        let words = self.program.ops.len();
-        if start > words || count > words -% start {
-            return;
-        }
         for at in start..add(start, count) {
             if self.program.tag(at) == Tag::Type {
                 let original = self.program.op(at);
