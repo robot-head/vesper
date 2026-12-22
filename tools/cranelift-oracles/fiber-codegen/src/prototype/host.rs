@@ -7,7 +7,7 @@ use vesper_fiber_abi::{
 /// JIT-compiled prototype for the host. Dropping this handle does not free the
 /// machine code while any fiber created from it is alive.
 pub struct JitPrototype {
-    code: Rc<vesper_native_link::Executable>,
+    code: Rc<oracle_native_link::Executable>,
     pulse_read: fiber::EntryFn,
     nested: fiber::EntryFn,
     stale_base: fiber::EntryFn,

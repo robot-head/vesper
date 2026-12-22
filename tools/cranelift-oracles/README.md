@@ -14,6 +14,9 @@ list it, and no Bazel target, CI job, Aspect task or flip gate builds or runs it
 | `native-encoder` | the x86-64, AArch64, ELF, Mach-O and COFF encoders (machine code, objects, unwind tables) | `packages/vesper-native-backend` |
 | `fiber-codegen` | the machine-code fiber prototype (`crates/vesper-native-encoder-tests`, `fiber` module): CLIF entries run through the JIT and emitted as objects, 1,080 paired cases, register and frame-pointer checks | `packages/vesper-native-backend` |
 
+`native-link` is no oracle: it is the in-process linker that maps the
+`cranelift-sys` host JIT's machine code and patches its relocations.
+
 ## Run
 
 ```sh
