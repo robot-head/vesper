@@ -23,6 +23,8 @@ const MEMBER_KIND: Str = "kind";
 const MEMBER_ARCHIVE: Str = "archive";
 const MEMBER_BLAKE3: Str = "blake3";
 
+// What the problem functions return for a row without one.
+const NO_PROBLEM: Str = "";
 const ROW_PREFIX: Str = "vsys_artifact ";
 const ROW_SEPARATOR: Str = ": ";
 const UNSELECTED_PACKAGE: Str = "the lock selects no package of this name";
@@ -109,25 +111,25 @@ fn is_file_name(in name: Slice[u8]) -> bool {
         && !same(in name, in PARENT_DIRECTORY.as_bytes())
 }
 
-// Why `digest` is not a recorded digest, if it is not one.
-fn digest_problem(in digest: Slice[u8]) -> Option[Str] {
+// Why `digest` is not a recorded digest, or `NO_PROBLEM`.
+fn digest_problem(in digest: Slice[u8]) -> Str {
     if digest.len() != DIGEST_HEX_DIGITS {
-        return Option::Some(BAD_DIGEST);
+        return BAD_DIGEST;
     }
     let mut zeros: u64 = 0;
     for i in 0..digest.len() {
         let c = byte_at(in digest, i);
         if !is_digit(c) && !(c >= LOWER_A && c <= LOWER_F) {
-            return Option::Some(BAD_DIGEST);
+            return BAD_DIGEST;
         }
         if c == DIGIT_ZERO {
             zeros = zeros +% 1;
         }
     }
     if zeros == DIGEST_HEX_DIGITS {
-        Option::Some(PLACEHOLDER_DIGEST)
+        PLACEHOLDER_DIGEST
     } else {
-        Option::None
+        NO_PROBLEM
     }
 }
 
@@ -156,49 +158,51 @@ fn selects_package(in t: Slice[u8], in name: Slice[u8]) -> bool {
     false
 }
 
-// Whether two rows name the same archive.
-fn same_archive(in a: VsysArtifact, in b: VsysArtifact) -> bool {
-    same(in a.package.as_slice(), in b.package.as_slice())
-        && same(in a.module.as_slice(), in b.module.as_slice())
-        && same(in a.target.as_slice(), in b.target.as_slice())
-        && same(in a.archive.as_slice(), in b.archive.as_slice())
+// Whether the object `obj` of `t` has the string member `name` with `value`.
+fn has_member(in t: Slice[u8], obj: u64, in name: Str, in value: Slice[u8]) -> bool {
+    let found = text_member(in t, obj, in name);
+    same(in found.as_slice(), in value)
 }
 
-fn row_problem(
-    in t: Slice[u8],
-    in rows: Slice[VsysArtifact],
-    in row: VsysArtifact,
-) -> Option[Str] {
+// Whether one of the first `count` rows at `spans` names the same archive as
+// `row`.
+fn recorded(in t: Slice[u8], in spans: Slice[u64], count: u64, in row: VsysArtifact) -> bool {
+    for i in 0..count {
+        let obj = spans.try_get(i *% 2).unwrap_or(NONE);
+        if has_member(in t, obj, in MEMBER_PACKAGE, in row.package.as_slice())
+            && has_member(in t, obj, in MEMBER_MODULE, in row.module.as_slice())
+            && has_member(in t, obj, in MEMBER_TARGET, in row.target.as_slice())
+            && has_member(in t, obj, in MEMBER_ARCHIVE, in row.archive.as_slice())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Why `row`, which follows the first `count` rows at `spans`, is not valid, or
+// `NO_PROBLEM`.
+fn row_problem(in t: Slice[u8], in spans: Slice[u64], count: u64, in row: VsysArtifact) -> Str {
     if !selects_package(in t, in row.package.as_slice()) {
-        return Option::Some(UNSELECTED_PACKAGE);
+        return UNSELECTED_PACKAGE;
     }
     if !is_module_name(in row.module.as_slice()) {
-        return Option::Some(BAD_MODULE);
+        return BAD_MODULE;
     }
     if !is_target(in row.target.as_slice()) {
-        return Option::Some(BAD_TARGET);
+        return BAD_TARGET;
     }
     let kind = row.kind.as_slice();
     if !same(in kind, in KIND_STATIC.as_bytes()) && !same(in kind, in KIND_BUNDLED.as_bytes()) {
-        return Option::Some(BAD_KIND);
+        return BAD_KIND;
     }
     if !is_file_name(in row.archive.as_slice()) {
-        return Option::Some(BAD_ARCHIVE);
+        return BAD_ARCHIVE;
     }
-    if let Option::Some(problem) = digest_problem(in row.blake3.as_slice()) {
-        return Option::Some(problem);
+    if recorded(in t, in spans, count, in row) {
+        return DUPLICATE_ROW;
     }
-    for i in 0..rows.len() {
-        match rows.try_get(i) {
-            Option::Some(earlier) => {
-                if same_archive(in earlier, in row) {
-                    return Option::Some(DUPLICATE_ROW);
-                }
-            },
-            Option::None => {},
-        }
-    }
-    Option::None
+    digest_problem(in row.blake3.as_slice())
 }
 
 // Appends the rows of the canonical solution `t` to `rows`. False at the
@@ -224,7 +228,8 @@ pub fn vsys_artifacts(
             archive: text_member(in t, obj, in MEMBER_ARCHIVE),
             blake3: text_member(in t, obj, in MEMBER_BLAKE3),
         };
-        if let Option::Some(problem) = row_problem(in t, in rows.as_slice(), in row) {
+        let problem = row_problem(in t, in spans.as_slice(), i, in row);
+        if !problem.as_bytes().is_empty() {
             message.extend(in ROW_PREFIX.as_bytes());
             push_decimal(inout message, i);
             message.extend(in ROW_SEPARATOR.as_bytes());
