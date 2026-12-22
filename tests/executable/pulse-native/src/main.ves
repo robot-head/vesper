@@ -52,6 +52,27 @@ use @vesper/pulse-native::{
     INCOMPLETE_STALLED,
     NoReaper,
 };
+use @vesper/fiber-abi::{
+    EXIT_ABI_VIOLATION,
+    EXIT_CANCELLED,
+    EXIT_COMPLETE,
+    EXIT_FAILED,
+    Fibers,
+    RESUME_CANCELLED,
+    RESUME_ERROR,
+    RESUME_VALUE,
+    WORD_FIBER_ID,
+    entry_data_read,
+    entry_data_write,
+    entry_park,
+    entry_resume_value,
+    entry_set_result,
+    evidence_free,
+    evidence_new,
+    fiber_create,
+    fiber_destroy,
+    fiber_word,
+};
 
 // What an entry of the trace starts with.
 const SAW_POLL: u64 = 1;
@@ -125,13 +146,6 @@ const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 
-const EXIT_COMPLETE: u64 = 0;
-const EXIT_FAILED: u64 = 1;
-const EXIT_CANCELLED: u64 = 2;
-const EXIT_ABI_VIOLATION: u64 = 3;
-const RESUME_VALUE: u64 = 0;
-const RESUME_ERROR: u64 = 1;
-const RESUME_CANCELLED: u64 = 2;
 const HASH_FACTOR: u64 = 31;
 const HASH_ERROR: u64 = 1000;
 const HASH_IGNORED: u64 = 2;
@@ -148,7 +162,6 @@ const RESULT_ERROR: u64 = 0;
 const RESULT_TOO_LONG: u64 = 1;
 const TASK_BYTE_STRIDE: u64 = 7;
 
-const WORD_FIBER_ID: u64 = 1;
 const PARKING_EFFECT: u32 = 7;
 const O_RDONLY: i32 = 0;
 
@@ -194,7 +207,7 @@ fn mix(h: u64, x: u64) -> u64 {
 }
 
 /// A fiber that runs the program in its argument.
-fn program(ctx: u64, arg: u64) -> u64 {
+fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
     let mut rest = arg & PROGRAM_MASK;
     let behavior = arg >> BEHAVIOR_SHIFT;
     let mut h: u64 = 0;
@@ -202,7 +215,7 @@ fn program(ctx: u64, arg: u64) -> u64 {
         let d = rest & OPERATION_MASK;
         rest = rest >> OPERATION_BITS;
         if d == PROGRAM_COMPLETES || d >= PROGRAM_FAILS {
-            let _ = PulseFiber::vesper_fiber_entry_set_result(ctx, h);
+            entry_set_result(ctx, h);
             if d == PROGRAM_COMPLETES {
                 let mut bytes = ChunkSeq::new[u8]();
                 let mut left = h;
@@ -210,7 +223,7 @@ fn program(ctx: u64, arg: u64) -> u64 {
                     bytes.push(wrapping_u8(left & BYTE_MASK));
                     left = left >> BYTE_BITS;
                 }
-                let _ = PulseFiber::vesper_fiber_entry_data_write(ctx, 0, in bytes.as_slice());
+                let _ = entry_data_write(ctx, 0, in bytes.as_slice());
                 return EXIT_COMPLETE;
             }
             if d == PROGRAM_FAILS {
@@ -235,8 +248,8 @@ fn program(ctx: u64, arg: u64) -> u64 {
             len = PAST_FRAME_READ;
             at = FRAME - 4;
         }
-        let kind = PulseFiber::vesper_fiber_entry_park(ctx, 0, op, len, at);
-        let value = PulseFiber::vesper_fiber_entry_resume_value(ctx);
+        let kind = entry_park(ctx, 0, op, len, at);
+        let value = entry_resume_value(ctx);
         if kind == RESUME_VALUE {
             h = mix(h, value +% 1);
             if d == PROGRAM_READS {
@@ -248,11 +261,7 @@ fn program(ctx: u64, arg: u64) -> u64 {
                 for i in 0..count {
                     let mut byte = ChunkSeq::new[u8]();
                     byte.push(0);
-                    let _ = PulseFiber::vesper_fiber_entry_data_read(
-                        ctx,
-                        SHORT_READ_AT +% i,
-                        inout byte.as_slice_mut()
-                    );
+                    let _ = entry_data_read(ctx, SHORT_READ_AT +% i, inout byte.as_slice_mut());
                     h = mix(h, widen_u64(byte.try_get(0).unwrap_or(0)));
                 }
             }
@@ -265,14 +274,14 @@ fn program(ctx: u64, arg: u64) -> u64 {
             }
             if behavior != 0 {
                 let again = if behavior == BEHAVIOR_YIELDS_AGAIN {
-                    PulseFiber::vesper_fiber_entry_park(ctx, 0, OP_YIELD, 0, 0)
+                    entry_park(ctx, 0, OP_YIELD, 0, 0)
                 } else {
-                    PulseFiber::vesper_fiber_entry_park(ctx, 0, OP_READ, SHORT_READ, SHORT_READ_AT)
+                    entry_park(ctx, 0, OP_READ, SHORT_READ, SHORT_READ_AT)
                 };
-                let last = PulseFiber::vesper_fiber_entry_resume_value(ctx);
+                let last = entry_resume_value(ctx);
                 h = mix(mix(h, again), last);
             }
-            let _ = PulseFiber::vesper_fiber_entry_set_result(ctx, h);
+            entry_set_result(ctx, h);
             return EXIT_CANCELLED;
         } else {
             return EXIT_ABI_VIOLATION;
@@ -465,9 +474,17 @@ fn spawn_one(
         file = Option::Some(s.regular);
     }
     let kind = below(inout s.rng, 4);
-    let fiber = PulseFiber::vesper_fiber_create(program, arg, s.evidence, 0, FRAME, 0);
+    let fiber = fiber_create(
+        inout rt.fibers,
+        ReplayHost::address_of(program),
+        arg,
+        s.evidence,
+        0,
+        FRAME,
+        0,
+    );
     let index = driver.ids.len();
-    let id = PulseFiber::vesper_fiber_word(fiber, WORD_FIBER_ID);
+    let id = fiber_word(in rt.fibers, fiber, WORD_FIBER_ID);
     if kind == KIND_LEASED && s.with_escrow {
         let step = 1 +% below(inout s.rng, 2);
         let goal = wrapping_u8(below(inout s.rng, 4));
@@ -489,7 +506,7 @@ fn spawn_one(
                 push3(inout driver.log, SAW_SPAWN, index, kind);
             }
             Option::None => {
-                let _ = PulseFiber::vesper_fiber_destroy(fiber);
+                let _ = fiber_destroy(inout rt.fibers, fiber);
                 driver.log.push(SAW_REFUSED);
                 driver.log.push(index);
             }
@@ -689,7 +706,7 @@ fn session(
     };
     let mut effects = ChunkSeq::new[u32]();
     effects.push(PARKING_EFFECT);
-    let evidence = PulseFiber::vesper_fiber_evidence_new(in effects.as_slice());
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
     let mut driver = Fixture {
         rng: rng_new(seed ^ DRIVER_SEED),
         queued: ChunkSeq::new[Request](),
@@ -709,8 +726,8 @@ fn session(
         special,
     };
     let drained = run(inout s, inout rt, inout driver, inout reaper);
+    let _ = evidence_free(inout rt.fibers, evidence);
     runtime_close(sink rt);
-    let _ = PulseFiber::vesper_fiber_evidence_free(evidence);
     if !drained {
         return Option::None;
     }
@@ -813,14 +830,15 @@ impl Driver for Scripted {
     }
 }
 
-fn parking_evidence() -> u64 {
+/// A fiber of `rt` running `code`, over one parking handler of its own.
+fn scripted_fiber(inout rt: NativeRuntime, code: u64) -> u64 {
     let mut effects = ChunkSeq::new[u32]();
     effects.push(PARKING_EFFECT);
-    PulseFiber::vesper_fiber_evidence_new(in effects.as_slice())
-}
-
-fn scripted_fiber(code: u64, evidence: u64) -> u64 {
-    PulseFiber::vesper_fiber_create(program, code, evidence, 0, FRAME, 0)
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let address = ReplayHost::address_of(program);
+    let fiber = fiber_create(inout rt.fibers, address, code, evidence, 0, FRAME, 0);
+    let _ = evidence_free(inout rt.fibers, evidence);
+    fiber
 }
 
 /// Why a drain stopped, or 0 when every task ended.
@@ -852,7 +870,7 @@ fn first_retained(in taken: ChunkSeq[Retained]) -> u64 {
 
 /// A read completion for a task parked on a yield faults it. The task is
 /// retained, leaves the live set, and its owner can be taken once.
-fn retained_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
+fn retained_fault() -> bool eff [Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -861,7 +879,7 @@ fn retained_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
     };
     let mut driver = Scripted { inject: Option::Some(0), accepted: 0 };
     let mut reaper = NoReaper {};
-    let fiber = scripted_fiber(YIELDS_ONCE, evidence);
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
     let id = runtime_spawn(inout rt, fiber, Option::None);
     let early = runtime_into_owner(inout rt, id);
     let discarded = runtime_discard(inout rt, id);
@@ -886,7 +904,7 @@ fn retained_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
                 }
                 Option::None => {}
             }
-            let _ = PulseFiber::vesper_fiber_destroy(owned);
+            let _ = fiber_destroy(inout rt.fibers, owned);
         }
         Option::None => {
             ok = false;
@@ -904,7 +922,7 @@ fn retained_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
 }
 
 /// The same fault on a task outside the scope destroys it.
-fn unscoped_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
+fn unscoped_fault() -> bool eff [Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -913,7 +931,8 @@ fn unscoped_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
     };
     let mut driver = Scripted { inject: Option::Some(0), accepted: 0 };
     let mut reaper = NoReaper {};
-    let _ = runtime_spawn_unscoped(inout rt, scripted_fiber(YIELDS_ONCE, evidence), Option::None);
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
+    let _ = runtime_spawn_unscoped(inout rt, fiber, Option::None);
     let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
     let taken = runtime_take_retained(inout rt);
     // The fault is reported before the yield still queued for the task, which
@@ -924,7 +943,7 @@ fn unscoped_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
 }
 
 /// A completion for a task that never existed is a fault of its own.
-fn foreign_completion(evidence: u64) -> bool eff [Fail[RuntimeError]] {
+fn foreign_completion() -> bool eff [Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -933,7 +952,8 @@ fn foreign_completion(evidence: u64) -> bool eff [Fail[RuntimeError]] {
     };
     let mut driver = Scripted { inject: Option::Some(FOREIGN_TASK), accepted: 0 };
     let mut reaper = NoReaper {};
-    let _ = runtime_spawn(inout rt, scripted_fiber(YIELDS_ONCE, evidence), Option::None);
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
+    let _ = runtime_spawn(inout rt, fiber, Option::None);
     let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
     let ok = reason == DRAINED
         && saw_fault(in rt, FAULT_NO_FIBER, false)
@@ -944,7 +964,7 @@ fn foreign_completion(evidence: u64) -> bool eff [Fail[RuntimeError]] {
 
 /// A faulted task with a lease cannot leave the runtime. Discarding it hands
 /// its cell to the reaper, and the drain reports it lost.
-fn leased_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
+fn leased_fault() -> bool eff [Fail[RuntimeError]] {
     let pool = match escrow_admit(POOL_ID, PAYLOAD_BYTES, 1, PAYLOAD_BYTES, 1) {
         Option::Some(pool) => pool,
         Option::None => {
@@ -964,7 +984,7 @@ fn leased_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
     state.push(0);
     state.push(1);
     let _ = runtime_payload_write(inout rt, in reservation, 0, in state.as_slice());
-    let fiber = scripted_fiber(YIELDS_ONCE, evidence);
+    let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
     let (id, token) = runtime_spawn_leased(inout rt, sink reservation, fiber, Option::None, 1);
     let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
     let taken = runtime_take_retained(inout rt);
@@ -986,7 +1006,7 @@ fn leased_fault(evidence: u64) -> bool eff [Fail[RuntimeError]] {
 }
 
 /// A request the driver accepts and forgets leaves its task stalled.
-fn forgotten_request(evidence: u64, file: u64) -> bool eff [Fail[RuntimeError]] {
+fn forgotten_request(file: u64) -> bool eff [Fail[RuntimeError]] {
     let mut rt = match runtime_new() {
         Option::Some(rt) => rt,
         Option::None => {
@@ -995,7 +1015,8 @@ fn forgotten_request(evidence: u64, file: u64) -> bool eff [Fail[RuntimeError]] 
     };
     let mut driver = Scripted { inject: Option::None, accepted: 0 };
     let mut reaper = NoReaper {};
-    let id = runtime_spawn(inout rt, scripted_fiber(READS_ONCE, evidence), Option::Some(file));
+    let fiber = scripted_fiber(inout rt, READS_ONCE);
+    let id = runtime_spawn(inout rt, fiber, Option::Some(file));
     let (reason, count) = drain_reason(inout rt, inout driver, inout reaper);
     let live = runtime_live(in rt);
     let ok = reason == INCOMPLETE_STALLED
@@ -1007,14 +1028,11 @@ fn forgotten_request(evidence: u64, file: u64) -> bool eff [Fail[RuntimeError]] 
 }
 
 fn scripted_faults(regular: u64) -> bool eff [Fail[RuntimeError]] {
-    let evidence = parking_evidence();
-    let ok = retained_fault(evidence)
-        && unscoped_fault(evidence)
-        && foreign_completion(evidence)
-        && leased_fault(evidence)
-        && forgotten_request(evidence, regular);
-    let _ = PulseFiber::vesper_fiber_evidence_free(evidence);
-    ok
+    retained_fault()
+        && unscoped_fault()
+        && foreign_completion()
+        && leased_fault()
+        && forgotten_request(regular)
 }
 
 pub fn main() -> u64 {
