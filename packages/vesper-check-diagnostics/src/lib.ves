@@ -39,6 +39,7 @@
 // field, in order).
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     ArgNode,
     Ast,
@@ -700,6 +701,9 @@ const LINE_HELP: Str = "  help ";
 // `push_diag_fields`' help flag.
 const HELP_ABSENT: u64 = 0;
 const HELP_PRESENT: u64 = 1;
+// The width of its numbers, and of a related label's start and end.
+const FIELD_BYTES: u64 = 8;
+const RELATED_SPAN_BYTES: u64 = 16;
 
 // The first byte of `checked_fields_packed`.
 const FIELDS_TAG: u8 = 70;
@@ -771,6 +775,9 @@ struct Diags {
     // chain would otherwise decline.
     defer_world: bool,
     world_pending: ChunkSeq[u8],
+    // The rows hold an ownership finding, so a world check that cannot vet
+    // the module leaves them as the answer.
+    world_optional: bool,
     // The module a clean front end typed last (at most one), for the post-checks
     // to run over: `checked_typed` leaves it when it answers "post-checks".
     clean: ChunkSeq[InjectedModule],
@@ -796,6 +803,7 @@ fn diags_new() -> Diags {
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         world_pending: ChunkSeq::new[u8](),
+        world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
         tensor_lowered: false,
         markers: ChunkSeq::new[u64](),
@@ -2537,11 +2545,15 @@ struct FrozenBinders {
     names: ChunkSeq[bool],
     rows: ChunkSeq[u64],
     index: SpanIndex,
+    // The type parameters' names no struct or enum shares, and the methods a
+    // pact declares with an `inout` receiver.
+    parameters: ChunkSeq[u32],
+    lending: ChunkSeq[u32],
 }
 
 // The names a `let` without `mut` binds (every identifier its pattern
 // spells, constructor names too), interned in the checker's names.
-fn frozen_binders(inout ck.{ctx.names}: Ck, in source: Str, in a: Ast) -> FrozenBinders {
+fn frozen_binders(inout ck: Ck, in source: Str, in a: Ast) -> FrozenBinders {
     let mut names = ChunkSeq::new[bool]();
     let mut rows = ChunkSeq::new[u64]();
     let b = source.as_bytes();
@@ -2583,7 +2595,93 @@ fn frozen_binders(inout ck.{ctx.names}: Ck, in source: Str, in a: Ast) -> Frozen
         }
     }
     let index = index_spans(in rows, SPAN_WIDTH);
-    FrozenBinders { names, rows, index }
+    let parameters = bare_parameters(in ck);
+    let lending = lending_pact_methods(inout ck, in a);
+    FrozenBinders { names, rows, index, parameters, lending }
+}
+
+// The AST name `sym` in the checker's names.
+fn checker_name(inout ck.{ctx.names}: Ck, in a: Ast, sym: u32) -> u32 {
+    let (from, end) = a.names.span(symbol_from_id(sym));
+    let mut text = ChunkSeq::new[u8]();
+    for i in from..end {
+        if let Option::Some(byte) = a.names.text_byte(i) {
+            text.push(byte);
+        }
+    }
+    ck.ctx.names.intern(in text.as_slice())
+}
+
+fn bare_parameters(in ck: Ck) -> ChunkSeq[u32] {
+    let mut declared = ChunkSeq::new[u32]();
+    for i in 0..ck.ctx.world.adts.len() {
+        declared.push(ck.ctx.world.adt(wrapping_u32(i)).name);
+    }
+    let mut r#out = ChunkSeq::new[u32]();
+    for name in generic_names(in ck) {
+        if !contains_name(in declared, name) {
+            r#out.push(name);
+        }
+    }
+    r#out
+}
+
+fn lending_pact_methods(inout ck.{ctx.names}: Ck, in a: Ast) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    for i in 0..a.traits.len() {
+        let pact = match a.traits.at(i) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        for m in 0..list_len(in a, pact.methods) {
+            let method = list_at(in a, pact.methods, m);
+            let func = match a.fns.get(idx_from_raw[FnNode](method)) {
+                Option::Some(f) => f,
+                Option::None => continue,
+            };
+            if list_len(in a, func.params) == 0 {
+                continue;
+            }
+            let receiver = list_at(in a, func.params, 0);
+            if let Option::Some(param) = a.params.get(idx_from_raw[ParamNode](receiver)) {
+                if param.pass == PASS_INOUT {
+                    let name = checker_name(inout ck, in a, func.name);
+                    r#out.push(name);
+                }
+            }
+        }
+    }
+    r#out
+}
+
+fn contains_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(NONE32) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the method call may lend its receiver `inout`. On a type
+// parameter's value only a pact's method can be called, so another type's
+// method of the same name says nothing about it.
+fn method_lends_receiver(
+    inout ck: Ck,
+    in binders: FrozenBinders,
+    method: u32,
+    receiver: u32,
+) -> bool {
+    if receiver != NONE32 {
+        let node = ck.ctx.types.node(receiver);
+        if node.kind == TyKind::Named
+            && node.n == 0
+            && contains_name(in binders.parameters, node.name)
+        {
+            return contains_name(in binders.lending, method);
+        }
+    }
+    method_param_inout(inout ck, method, 0, receiver)
 }
 
 // Match the exact binding site. A parameter or mutable local may share
@@ -2852,7 +2950,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
     if method
         && !capability
         && possibly_frozen(in ck, in binders, callee.x)
-        && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
+        && (method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
@@ -7551,6 +7649,11 @@ fn checked_typed(
             return reason_text(in unported);
         }
         d.world_pending = reason_text(in unported);
+    } else if !unported.is_empty() && d.defer_world && !resolving && !second {
+        // An ownership finding stands without the world checks. Their rows
+        // still follow it where they can be produced.
+        d.world_pending = reason_text(in unported);
+        d.world_optional = true;
     }
     if d.unported {
         return reason_text(in REASON_MESSAGE);
@@ -7815,6 +7918,28 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
     put_range(inout r#out, in text, a, b);
 }
 
+// Moves `at` past what follows a diagnostic's span in that layout: its
+// related labels (a count, then each span and text) and its help flag, with
+// the help text when the flag says there is one.
+pub fn skip_diag_tail(in fields: Slice[u8], inout at: u64) {
+    let related = fields.try_read_u64_le(at).unwrap_or(0);
+    at = at +% FIELD_BYTES;
+    for _ in 0..related {
+        at = at +% RELATED_SPAN_BYTES;
+        skip_diag_text(in fields, inout at);
+    }
+    let help = fields.try_read_u64_le(at).unwrap_or(HELP_ABSENT);
+    at = at +% FIELD_BYTES;
+    if help == HELP_PRESENT {
+        skip_diag_text(in fields, inout at);
+    }
+}
+
+fn skip_diag_text(in fields: Slice[u8], inout at: u64) {
+    let len = fields.try_read_u64_le(at).unwrap_or(0);
+    at = at +% FIELD_BYTES +% len;
+}
+
 // `check::check(source).diagnostics` in `push_diag_fields`' layout, for
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
@@ -7830,6 +7955,7 @@ pub enum DeferredFields {
     // The rows before the world checks (count and bytes, as `Fields`), and
     // the reason `checked_fields` declines with: the caller appends the rows
     // of `seq`, `strings`, `atomics` and `arrays` `check_world`, or declines.
+    // With an empty reason the rows are the answer where those cannot run.
     WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8]),
     // The front end found nothing: the module it typed last, whose post-checks
     // decide (`checked_fields`' "post-checks" decline, with the module).
@@ -8114,6 +8240,22 @@ test {
             && starts_with_at(in source.as_bytes(), row.start, "false")
     }
 
+    fn test_loop_move_before_a_conditional_break_repeats() -> bool {
+        let source = "struct N { label: String }\nfn main() -> u64 { let base = N { label: String::new() }; let mut i = 0; loop { let x = base.label; i = i +% 1; if i > 2 { break; } } 0 }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 1,
+            _ => false,
+        }
+    }
+
+    fn test_borrow_finding_leaves_world_checks_pending() -> bool {
+        let source = "fn f(in s: String) -> Str { s }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::WorldPending(_, _, why) => why.len() == 0,
+            _ => false,
+        }
+    }
+
     fn test_element_projection_does_not_move_owned_field() -> bool {
         let source = "struct Item { log: ChunkSeq[u64] }\nfn take(in items: ChunkSeq[Item], i: u64) -> ChunkSeq[u64] eff [Fail[RuntimeError]] { items[i].log }";
         match checked_fields_deferred(in source) {
@@ -8134,7 +8276,12 @@ test {
 
 fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {
     let pending = !d.world_pending.is_empty();
-    let why = copy_text(in d.world_pending.as_slice());
+    // An empty reason says the rows stand without the world checks'.
+    let why = if d.world_optional {
+        ChunkSeq::new[u8]()
+    } else {
+        copy_text(in d.world_pending.as_slice())
+    };
     match fields_of(sink reason, in d) {
         CheckedFields::Fields(count, bytes) => {
             if pending {
