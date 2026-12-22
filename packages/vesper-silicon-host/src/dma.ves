@@ -160,6 +160,8 @@ pub copy enum DmaStatus {
 // An in-flight bus-master transfer owning `B`.
 pub linear struct DmaTransfer[B: DmaBuffer] {
     engine: u64,
+    // The id of the ledger that counts this transfer.
+    books: u64,
     channel: u64,
     desc_slot: u64,
     buf: B,
@@ -287,8 +289,8 @@ impl DmaEngine {
     // AArch64 engine.
     pub fn new(
         arch: Arch,
-        channels: u64,
-        ring_slots: u64,
+        channels: u8,
+        ring_slots: u16,
         line: u64,
         inout ledger.{id, minted}: Ledger,
     ) -> DmaEngine eff [Fail[DmaError]] {
@@ -307,8 +309,8 @@ impl DmaEngine {
     pub fn with_coherence(
         arch: Arch,
         coherence: DmaCoherence,
-        channels: u64,
-        ring_slots: u64,
+        channels: u8,
+        ring_slots: u16,
         line: u64,
         inout ledger.{id, minted}: Ledger,
     ) -> DmaEngine eff [Fail[DmaError]] {
@@ -316,9 +318,13 @@ impl DmaEngine {
         if count_ones_u64(size) != 1 {
             Fail::raise(DmaError::DmaBadLineSize(size));
         }
-        let slots = if ring_slots == 0 { 1 } else { ring_slots };
+        let slots = if ring_slots == 0 {
+            1
+        } else {
+            widen_u64(ring_slots)
+        };
         let mut chans: ChunkSeq[Channel] = ChunkSeq::new();
-        chans.resize(channels, Channel::ChIdle);
+        chans.resize(widen_u64(channels), Channel::ChIdle);
         let mut ring: ChunkSeq[SgDmaDescWire] = ChunkSeq::new();
         ring.resize(slots, SgDmaDescWire { phys_addr: 0, byte_len: 0, flags: 0, next_idx: 0 });
         let mut slot_busy: ChunkSeq[bool] = ChunkSeq::new();
@@ -497,7 +503,7 @@ impl DmaEngine {
 
     pub fn submit_rx[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         channel: u64,
         sink buf: B,
     ) -> Submitted[B] {
@@ -506,7 +512,7 @@ impl DmaEngine {
 
     pub fn submit_tx[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         channel: u64,
         sink buf: B,
     ) -> Submitted[B] {
@@ -515,7 +521,7 @@ impl DmaEngine {
 
     fn submit[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         channel: u64,
         sink buf: B,
         direction: Direction,
@@ -543,9 +549,16 @@ impl DmaEngine {
                 self.barriers.extend(in plan.seq.as_slice());
                 let _ = self.channels
                     .try_set(channel, Channel::ChBusy { slot, capacity: region.len });
-                ledger.open(OwnerKind::OwnDmaTransfer);
+                let books = ledger.open(OwnerKind::OwnDmaTransfer);
                 Submitted::DmaStarted(
-                    DmaTransfer { engine: self.id, channel, desc_slot: slot, buf, direction },
+                    DmaTransfer {
+                        engine: self.id,
+                        books,
+                        channel,
+                        desc_slot: slot,
+                        buf,
+                        direction,
+                    },
                 )
             },
         }
@@ -585,11 +598,14 @@ impl DmaEngine {
     // invalidation of a receive); otherwise the transfer back.
     pub fn poll_complete[B: DmaBuffer](
         inout self,
-        inout ledger.{frames, guards, shootdowns, transfers}: Ledger,
+        inout ledger.{frames, guards, id, shootdowns, transfers}: Ledger,
         sink xfer: DmaTransfer[B],
     ) -> Polled[B] {
         if xfer.engine != self.id {
             return Polled::DmaPending { xfer, error: DmaError::DmaForeignTransfer };
+        }
+        if !ledger.counts(xfer.books) {
+            return Polled::DmaPending { xfer, error: DmaError::DmaForeignLedger };
         }
         let done = match self.channels.try_get(xfer.channel) {
             Option::Some(c) => match c {
@@ -605,7 +621,7 @@ impl DmaEngine {
         match done {
             Option::None => Polled::DmaPending { xfer, error: DmaError::DmaNotComplete },
             Option::Some(status) => {
-                let DmaTransfer { engine: _, channel, desc_slot, buf, direction } = xfer;
+                let DmaTransfer { engine: _, books: _, channel, desc_slot, buf, direction } = xfer;
                 let _ = self.slot_busy.try_set(desc_slot, false);
                 match direction {
                     Direction::FromDevice => {
