@@ -661,7 +661,7 @@ fn read_batch_report(
     in paths: Slice[u8],
     offset: u64,
     compiler_path: bool,
-    in compiler: CompilerGraph,
+    inout compiler: CompilerGraph,
     in batch: BatchBuffers,
     in retry: CompilerRetry,
     ordinal: u64,
@@ -701,7 +701,7 @@ fn read_batch_report(
             in origin,
             in paths,
             offset,
-            in compiler,
+            inout compiler,
             false,
             false,
         )
@@ -834,6 +834,31 @@ fn lint_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
 
 // Read one file's report, rebuilding the package index once when the first
 // attempt asks for it.
+const VERBATIM_WIN_PREFIX: Str = "\\\\?\\";
+
+fn normalize_batch_path(in raw: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let prefix = VERBATIM_WIN_PREFIX.as_bytes();
+    if !windows || raw.len() < prefix.len() || !same(in raw[0..prefix.len()], in prefix) {
+        return lint_bytes(in raw);
+    }
+    let mut normalized = ChunkSeq::with_capacity[u8](raw.len());
+    normalized.extend(in prefix);
+    let mut prev_sep = true;
+    for i in prefix.len()..raw.len() {
+        let ch = raw.try_get(i).unwrap_or(0);
+        if ch == SLASH || ch == BACKSLASH {
+            if !prev_sep {
+                normalized.push(BACKSLASH);
+                prev_sep = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_sep = false;
+        }
+    }
+    normalized
+}
+
 fn lint_report_rounds(
     policy_only: bool,
     in root: Slice[u8],
@@ -846,7 +871,7 @@ fn lint_report_rounds(
     in paths: Slice[u8],
     at: u64,
     compiler_path: bool,
-    in compiler: CompilerGraph,
+    inout compiler: CompilerGraph,
     inout buffers: BatchBuffers,
     inout retry: CompilerRetry,
     i: u64,
@@ -866,7 +891,7 @@ fn lint_report_rounds(
             in paths,
             at,
             compiler_path,
-            in compiler,
+            inout compiler,
             in buffers,
             in retry,
             i,
@@ -903,7 +928,7 @@ fn lint_compiler_fix_file(
     in config_text: Str,
     in origin: PolicyOrigin,
     in paths: Slice[u8],
-    in compiler: CompilerGraph,
+    inout compiler: CompilerGraph,
     semver_safe: bool,
     i: u64,
     inout at: u64,
@@ -942,7 +967,7 @@ fn lint_compiler_fix_file(
         in origin,
         in paths,
         at,
-        in compiler,
+        inout compiler,
         true,
         semver_safe,
     );
@@ -1308,7 +1333,7 @@ fn lint_batch(
                 in config_path,
             ),
     };
-    let compiler = if kind == PackagePaths::LintPathsCompiler {
+    let mut compiler = if kind == PackagePaths::LintPathsCompiler {
         match compiler_paths(
             in root,
             in target,
@@ -1401,7 +1426,7 @@ fn lint_batch(
             && root.try_get(0) == Option::Some(SLASH)
             && display.try_get(0) == Option::Some(SLASH)
             && display.try_get(1) == Option::Some(SLASH);
-        let path = paths[
+        let raw_path = paths[
             if skip_root_separator {
                 start +% 1
             } else {
@@ -1409,8 +1434,15 @@ fn lint_batch(
             }
             ..at
         ];
+        let normalized_path = normalize_batch_path(in raw_path, windows);
+        let path = normalized_path.as_slice();
         if !selected.is_empty() {
-            let resolved = canonicalize_path(in path);
+            let resolved = handle Fail[IoError] in {
+                canonicalize_path(in path)
+            } with {
+                return v => v,
+                raise(_e, _) => ChunkSeq::new[u8](),
+            };
             if !resolved.as_slice().eq(in selected) {
                 if kind == PackagePaths::LintPathsCompiler {
                     at = at +% COMPILER_RANGE_BYTES;
@@ -1427,7 +1459,7 @@ fn lint_batch(
                 in config_text,
                 in origin,
                 in paths.as_slice(),
-                in compiler,
+                inout compiler,
                 semver_safe,
                 i,
                 inout at,
@@ -1458,7 +1490,7 @@ fn lint_batch(
                 in paths.as_slice(),
                 at,
                 compiler_path,
-                in compiler,
+                inout compiler,
                 inout buffers,
                 inout retry,
                 i,
