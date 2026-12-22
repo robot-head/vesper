@@ -120,6 +120,58 @@ fn command_matches(
             || holds(in output.stderr_bytes.as_slice(), in line.as_bytes()))
 }
 
+// Builds `fixture` and answers whether the executable exits with status 0.
+fn built_runs(in compiler: Str, in repo: Str, in fixture: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in FIXTURE_DIRECTORY);
+    package.push_str(in fixture);
+    let mut executable = String::new();
+    executable.push_str(in dir.as_str());
+    executable.push_str(in EXECUTABLE_FILE);
+    let mut build = match prepare(in compiler, in dir.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut good = set_env(inout build, in NO_TEST_CACHE_VARIABLE, in NO_TEST_CACHE_VALUE)
+        == Result::Ok(());
+    good = good && pass_variable(inout build, in PATH_VARIABLE);
+    good = good && pass_variable(inout build, in HOME_VARIABLE);
+    good = good && add_arg(inout build, in BUILD_COMMAND) == Result::Ok(());
+    good = good && add_arg(inout build, in package.as_str()) == Result::Ok(());
+    good = good && add_arg(inout build, in OUTPUT_FLAG) == Result::Ok(());
+    good = good && add_arg(inout build, in executable.as_str()) == Result::Ok(());
+    if !good {
+        discard(sink build);
+        return false;
+    }
+    if !exits_cleanly(sink build) {
+        return false;
+    }
+    match prepare(in executable.as_str(), in dir.as_str(), limits) {
+        Result::Ok(program) => exits_cleanly(sink program),
+        Result::Err(_) => false,
+    }
+}
+
+fn exits_cleanly(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess]] {
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    }
+}
+
 fn expect(
     inout failures: u64,
     in compiler: Str,
@@ -158,7 +210,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "constants", true, in "");
     // Functions of a module, each performing its `Ffi` effect.
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "functions", true, in "checked");
-    expect(inout failures, in c, in r, in BUILD_COMMAND, in "functions", true, in "");
+    if !built_runs(in c, in r, in "functions") {
+        failures = failures +% 1;
+        say(in "differs: built functions\n");
+    }
     // A refused module stops both commands.
     let refusal = "vsys.os 'sys/os.vsys': refused at line 3: E0842";
     expect(inout failures, in c, in r, in CHECK_COMMAND, in "refused", false, in refusal);
