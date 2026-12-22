@@ -63,7 +63,32 @@ LOOM_CRATES = {
             name = "entropy_package",
             directory = "vesper/entropy",
             deps = [
+                "//crates/vesper-aether:entropy-mix_package",
                 "//crates/vesper-aether:rng_package_x86_64",
+            ],
+        ),
+        struct(
+            name = "entropy-aarch64-linux_package",
+            directory = "vesper/entropy-aarch64-linux",
+            deps = [
+                "//crates/vesper-aether:entropy-mix_package",
+                "//packages/vesper-std/cpu:package",
+            ],
+            vsys = ["aux-linux.vsys"],
+        ),
+        struct(
+            name = "entropy-aarch64-macos_package",
+            directory = "vesper/entropy-aarch64-macos",
+            deps = [
+                "//crates/vesper-aether:entropy-mix_package",
+                "//packages/vesper-std/cpu:package",
+            ],
+            vsys = ["sysctl-macos.vsys"],
+        ),
+        struct(
+            name = "entropy-mix_package",
+            directory = "vesper/entropy-mix",
+            deps = [
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/hash:package",
             ],
@@ -73,8 +98,6 @@ LOOM_CRATES = {
             directory = "vesper/fork",
             deps = [
                 "//crates/vesper-aether:core_package",
-                "//crates/vesper-aether:entropy_package",
-                "//crates/vesper-aether:rng_package_x86_64",
                 "//packages/vesper-std/hash:package",
             ],
         ),

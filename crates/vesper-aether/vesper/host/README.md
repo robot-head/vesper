@@ -774,8 +774,9 @@ The Rust KVM oracle uses `kvm-ioctls` and `kvm-bindings`. The Cargo
 feature still includes both dependencies pending separate cleanup.
 Linux AArch64 userfaultfd and the separate Windows WHPX backend are Rust.
 The Vesper hardware RNG packages cover RDRAND and RNDR on their supported
-targets. On Linux x86-64 the Vesper path also gathers OS entropy and mixes
-both sources; other platforms use Rust for that step. Fork and CAS
+targets. The `@vesper/aether-entropy` packages gather OS entropy and mix both
+sources for x86-64 and AArch64; the crate's clone entropy uses Vesper on
+Linux x86-64 and Rust elsewhere. Fork and CAS
 orchestration, VMM thread setup and seccomp installation involve Rust in the
 crate. `@vesper/aether-seccomp` (Linux) holds the VMM profile, installs it and
 runs work on a thread under it for Vesper callers.
