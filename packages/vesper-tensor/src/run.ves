@@ -14,20 +14,32 @@
 // sessions begun and not released, whose pages stay leased.
 use self::attention::{AttentionMode, AttentionShape};
 use self::error::{
-    KvError, TensorError, LIMIT_BATCH_TOKENS, LIMIT_SEQUENCE_LENGTH,
-    LIMIT_STEPS_EXCEED_THE_MODEL_S_SEQUENCE_LENGTH, SHAPE_BATCH_CAPACITY, SHAPE_BATCH_ITEM_COUNT,
-    SHAPE_BATCH_ITEM_WITHOUT_TOKENS, SHAPE_GENERATION_NEEDS_A_FRESH_SESSION,
-    SHAPE_PROMPT_MUST_START_WITH_BOS, SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY, Packed, no_failure,
-    pack_error, unpack_error, kv_word, kv_of_word
+    KvError,
+    LIMIT_BATCH_TOKENS,
+    LIMIT_SEQUENCE_LENGTH,
+    LIMIT_STEPS_EXCEED_THE_MODEL_S_SEQUENCE_LENGTH,
+    Packed,
+    SHAPE_BATCH_CAPACITY,
+    SHAPE_BATCH_ITEM_COUNT,
+    SHAPE_BATCH_ITEM_WITHOUT_TOKENS,
+    SHAPE_GENERATION_NEEDS_A_FRESH_SESSION,
+    SHAPE_PROMPT_MUST_START_WITH_BOS,
+    SHAPE_TOKEN_OUTSIDE_THE_VOCABULARY,
+    TensorError,
+    kv_of_word,
+    kv_word,
+    no_failure,
+    pack_error,
+    unpack_error,
 };
-use self::identity::{fresh_identity};
-use self::kv::{KvConfig, KvFormat, KvPool, Sequence, new_pool, TOKENS_PER_PAGE};
+use self::identity::fresh_identity;
+use self::kv::{KvConfig, KvFormat, KvPool, Sequence, TOKENS_PER_PAGE, new_pool};
 use self::matrix::{DotAcc, decode_buffer, dot_zero};
-use self::model::{Config, Layer, Model, RunOptions, RopeStyle, same_config, scalar_options};
+use self::model::{Config, Layer, Model, RopeStyle, RunOptions, same_config, scalar_options};
 use self::num::{encode_bf16, is_finite, u64_zero};
 use self::ops::{add_assign, argmax, rms_norm, rope, rope_half, silu, swiglu_matvec};
 use self::sampling::{Sampler, greedy, new_sampler};
-use self::tokenizer::{BOS};
+use self::tokenizer::BOS;
 
 // The largest batch `batch_scratch` accepts.
 pub const MAX_BATCH_TOKENS: u64 = 4096;
@@ -97,11 +109,8 @@ fn bytes(n: u64) -> ChunkSeq[u8] {
 
 // One pool per layer, each with enough 16-token pages for `max_sequences`
 // full-length sequences.
-pub fn new_kv_cache(
-    config: Config,
-    format: KvFormat,
-    max_sequences: u64
-) -> KvCache eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+pub fn new_kv_cache(config: Config, format: KvFormat, max_sequences: u64) -> KvCache
+    eff [Ffi[TensorHost], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     config.validate();
     let pages_per_sequence = (config.seq_len + TOKENS_PER_PAGE - 1) / TOKENS_PER_PAGE;
     let pages = match checked_mul_u64(pages_per_sequence, max_sequences) {
@@ -129,10 +138,8 @@ pub fn new_kv_cache(
     KvCache { identity: fresh_identity(), config, pools, live: 0 }
 }
 
-fn release_all(
-    inout pools: ChunkSeq[KvPool],
-    inout sequences: ChunkSeq[Sequence]
-) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn release_all(inout pools: ChunkSeq[KvPool], inout sequences: ChunkSeq[Sequence])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     while sequences.len() > 0 {
         let at = sequences.len() - 1;
         match sequences.pop() {
@@ -170,9 +177,8 @@ impl KvCache {
     }
 
     // Starts a sequence in every layer and allocates its activations.
-    pub fn begin(
-        inout self
-    ) -> Session eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    pub fn begin(inout self) -> Session
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
         let c = self.config;
         let layers = self.pools.len();
         let mut sequences = ChunkSeq::new[Sequence]();
@@ -222,10 +228,8 @@ impl KvCache {
 
     // Consumes `session`, zeroing and freeing all its pages. A session of a
     // different cache is returned unchanged with the error.
-    pub fn release(
-        inout self,
-        sink session: Session
-    ) -> Option[Rejected] eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    pub fn release(inout self, sink session: Session) -> Option[Rejected]
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
         if session.cache != self.identity {
             return Some(Rejected { error: TensorError::ForeignHandle, session });
         }
@@ -236,10 +240,8 @@ impl KvCache {
     }
 }
 
-fn put_bf16(
-    in values: Slice[f32],
-    inout r#out: ChunkSeq[u8]
-) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn put_bf16(in values: Slice[f32], inout r#out: ChunkSeq[u8])
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     for i in u64_zero()..values.len() {
         let bits = encode_bf16(values[i]);
         r#out.set(BF16_BYTES * i, wrapping_u8(bits));
@@ -277,11 +279,8 @@ fn append_kv(
     };
 }
 
-fn rotate(
-    config: Config,
-    inout x: Slice[f32],
-    position: u64
-) eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+fn rotate(config: Config, inout x: Slice[f32], position: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let head_dim = config.head_dim();
     match config.rope {
         RopeInterleaved => rope(inout x, head_dim, position, config.rope_base),
@@ -300,11 +299,8 @@ fn attention_shape(config: Config) -> AttentionShape eff [Fail[RuntimeError]] {
 // Truncates every layer's sequence back to `position` tokens after a failed
 // step. The sequences were validated before any append, so truncating them
 // cannot fail, and the caller reports the original error.
-fn undo_appends(
-    inout pools: ChunkSeq[KvPool],
-    in sequences: ChunkSeq[Sequence],
-    position: u64
-) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+fn undo_appends(inout pools: ChunkSeq[KvPool], in sequences: ChunkSeq[Sequence], position: u64)
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     for l in 0..pools.len() {
         match sequences.try_get(l) {
             Some(sequence) => match pools.try_get_mut(l) {
@@ -420,28 +416,28 @@ impl Model {
                         inout s.xb[0..dim],
                         in s.x[0..dim],
                         in layer.rms_attention.as_slice(),
-                        c.rms_epsilon
+                        c.rms_epsilon,
                     );
                     layer.wq.matvec_into(
                         in file,
                         kernel,
                         in s.xb[0..dim],
                         inout s.q[0..dim],
-                        inout s.buf
+                        inout s.buf,
                     );
                     layer.wk.matvec_into(
                         in file,
                         kernel,
                         in s.xb[0..dim],
                         inout s.k[0..kv_dim],
-                        inout s.buf
+                        inout s.buf,
                     );
                     layer.wv.matvec_into(
                         in file,
                         kernel,
                         in s.xb[0..dim],
                         inout s.v[0..kv_dim],
-                        inout s.buf
+                        inout s.buf,
                     );
                     rotate(c, inout s.q[0..dim], position);
                     rotate(c, inout s.k[0..kv_dim], position);
@@ -455,7 +451,7 @@ impl Model {
                                     in s.k[0..kv_dim],
                                     in s.v[0..kv_dim],
                                     inout s.k16,
-                                    inout s.v16
+                                    inout s.v16,
                                 );
                                 pool.attend_with(
                                     in sequence,
@@ -477,14 +473,14 @@ impl Model {
                         kernel,
                         in s.xb[0..dim],
                         inout s.xb2[0..dim],
-                        inout s.buf
+                        inout s.buf,
                     );
                     add_assign(inout s.x[0..dim], in s.xb2[0..dim]);
                     rms_norm(
                         inout s.xb[0..dim],
                         in s.x[0..dim],
                         in layer.rms_ffn.as_slice(),
-                        c.rms_epsilon
+                        c.rms_epsilon,
                     );
                     swiglu_matvec(
                         in layer.w1,
@@ -494,14 +490,14 @@ impl Model {
                         kernel,
                         in s.xb[0..dim],
                         inout s.hb[0..hidden],
-                        inout s.buf
+                        inout s.buf,
                     );
                     layer.w2.matvec_into(
                         in file,
                         kernel,
                         in s.hb[0..hidden],
                         inout s.xb2[0..dim],
-                        inout s.buf
+                        inout s.buf,
                     );
                     add_assign(inout s.x[0..dim], in s.xb2[0..dim]);
                 }
@@ -567,11 +563,8 @@ fn new_pages(position: u64, count: u64) -> u64 eff [Fail[ArithOverflow], Fail[Ru
 impl Model {
     // Scratch for `forward_batch` calls of up to `max_tokens` tokens over up
     // to `max_items` sequences.
-    pub fn batch_scratch(
-        in self,
-        max_tokens: u64,
-        max_items: u64
-    ) -> BatchScratch eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    pub fn batch_scratch(in self, max_tokens: u64, max_items: u64) -> BatchScratch
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
         let c = self.config;
         if max_tokens == 0 || max_items == 0 || max_items > max_tokens {
             Fail::raise(TensorError::BadShape(SHAPE_BATCH_CAPACITY));
@@ -683,7 +676,7 @@ impl Model {
                 in tokens,
                 in counts,
                 inout scratch,
-                options
+                options,
             );
             no_failure()
         } with {
@@ -747,7 +740,7 @@ impl Model {
                             inout s.xb[t * dim..(t + 1) * dim],
                             in s.x[t * dim..(t + 1) * dim],
                             in layer.rms_attention.as_slice(),
-                            c.rms_epsilon
+                            c.rms_epsilon,
                         );
                     }
                     layer.wq.matmul(
@@ -756,7 +749,7 @@ impl Model {
                         in s.xb[0..n * dim],
                         inout s.q[0..n * dim],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     layer.wk.matmul(
                         in file,
@@ -764,7 +757,7 @@ impl Model {
                         in s.xb[0..n * dim],
                         inout s.k[0..n * kv_dim],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     layer.wv.matmul(
                         in file,
@@ -772,7 +765,7 @@ impl Model {
                         in s.xb[0..n * dim],
                         inout s.v[0..n * kv_dim],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     match pools.try_get_mut(l) {
                         Some(pool) => {
@@ -786,12 +779,12 @@ impl Model {
                                                 rotate(
                                                     c,
                                                     inout s.q[t * dim..(t + 1) * dim],
-                                                    start + j
+                                                    start + j,
                                                 );
                                                 rotate(
                                                     c,
                                                     inout s.k[t * kv_dim..(t + 1) * kv_dim],
-                                                    start + j
+                                                    start + j,
                                                 );
                                                 append_kv(
                                                     inout pool,
@@ -800,7 +793,7 @@ impl Model {
                                                     in s.k[t * kv_dim..(t + 1) * kv_dim],
                                                     in s.v[t * kv_dim..(t + 1) * kv_dim],
                                                     inout s.k16,
-                                                    inout s.v16
+                                                    inout s.v16,
                                                 );
                                                 t = t + 1;
                                             }
@@ -844,7 +837,7 @@ impl Model {
                         in s.xb[0..n * dim],
                         inout s.xb2[0..n * dim],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     add_assign(inout s.x[0..n * dim], in s.xb2[0..n * dim]);
                     for t in u64_zero()..n {
@@ -852,7 +845,7 @@ impl Model {
                             inout s.xb[t * dim..(t + 1) * dim],
                             in s.x[t * dim..(t + 1) * dim],
                             in layer.rms_ffn.as_slice(),
-                            c.rms_epsilon
+                            c.rms_epsilon,
                         );
                     }
                     layer.w1.matmul(
@@ -861,7 +854,7 @@ impl Model {
                         in s.xb[0..n * dim],
                         inout s.hb[0..n * hidden],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     layer.w3.matmul(
                         in file,
@@ -869,7 +862,7 @@ impl Model {
                         in s.xb[0..n * dim],
                         inout s.hb2[0..n * hidden],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     for g in u64_zero()..n * hidden {
                         s.hb.set(g, silu(s.hb[g]) * s.hb2[g]);
@@ -880,7 +873,7 @@ impl Model {
                         in s.hb[0..n * hidden],
                         inout s.xb2[0..n * dim],
                         inout s.accs[0..n],
-                        inout s.buf
+                        inout s.buf,
                     );
                     add_assign(inout s.x[0..n * dim], in s.xb2[0..n * dim]);
                 }
@@ -895,7 +888,7 @@ impl Model {
                 inout s.last[i * dim..(i + 1) * dim],
                 in s.x[(end - 1) * dim..end * dim],
                 in self.rms_final.as_slice(),
-                c.rms_epsilon
+                c.rms_epsilon,
             );
         }
         self.classifier.matmul(
@@ -904,7 +897,7 @@ impl Model {
             in s.last[0..items * dim],
             inout s.logits[0..items * vocab],
             inout s.accs[0..items],
-            inout s.buf
+            inout s.buf,
         );
         if !all_finite(in s.logits[0..items * vocab]) {
             Fail::raise(TensorError::NotFinite);
@@ -945,12 +938,8 @@ fn vacant() -> Session {
     }
 }
 
-fn check_generation(
-    in model: Model,
-    in session: Session,
-    in prompt: Slice[u32],
-    steps: u64
-) eff [Fail[RuntimeError], Fail[TensorError]] {
+fn check_generation(in model: Model, in session: Session, in prompt: Slice[u32], steps: u64)
+    eff [Fail[RuntimeError], Fail[TensorError]] {
     if prompt.is_empty() || prompt[0] != BOS {
         Fail::raise(TensorError::BadShape(SHAPE_PROMPT_MUST_START_WITH_BOS));
     }
@@ -1034,7 +1023,7 @@ fn prefill(
                 in prompt[at..at + take],
                 in counts.as_slice(),
                 inout scratch,
-                options
+                options,
             );
             no_failure()
         } with {
@@ -1113,8 +1102,7 @@ pub fn generate(
 }
 
 // A greedy sampler for `model`'s vocabulary.
-pub fn greedy_sampler(
-    in model: Model
-) -> Sampler eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+pub fn greedy_sampler(in model: Model) -> Sampler
+    eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     new_sampler(model.config.vocab, greedy())
 }
