@@ -1,8 +1,8 @@
-"""Run PR qualification lanes in parallel with a shared Stage 2 and CLI build.
+"""Run PR qualification lanes in parallel with a shared Stage 2 build.
 
 Merge agents invoke `aspect ci qualify` to saturate available CPU cores inside
-available Linux memory while avoiding duplicate Stage 2 bootstraps, duplicate
-CLI builds, and duplicate Wasmtime compilations across gate binaries.
+available Linux memory while avoiding duplicate Stage 2 bootstraps and
+duplicate Wasmtime compilations across gate binaries.
 """
 
 load("./lib/process.axl", "available_memory_mib", "capture", "check", "command", "cpu_count", "exit_code", "run_pool", "scratch_dir", "wasmtime_memory_args")
@@ -10,11 +10,9 @@ load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
 
 _USAGE = "usage: aspect ci qualify -- [--lanes LIST] [--bless] [--crates LIST] [--base REF] [--jobs N]"
 _STAGE2_PACKAGE = "packages/vesper-stage2"
-_CLI_PACKAGE = "packages/vesper-cli"
 _STAGE_A = "stage2_a"
 _STAGE_B = "stage2_b"
 _STAGE_C = "stage2_c"
-_CLI_NAME = "vesper-cli"
 _WASM_SUFFIX = ".wasm"
 _CWASM_SUFFIX = ".cwasm"
 _HEAP_PAGES = "262144"
@@ -33,17 +31,14 @@ _DEFAULT_LANES = [
     "wasm-probes",
     "stage2-fixed-point",
     "gate-fixed-point",
-    "gate-cli-test-engine",
-    "gate-compiler-packages",
 ]
 _FAST_LANES = ["sync-build-files", "workflows", "automation-policy", "rustfmt", "clippy"]
 _STAGE2_LANES = ["wasm-probes", "stage2-fixed-point"]
-_GATE_LANES = ["gate-fixed-point", "gate-cli-test-engine", "gate-compiler-packages"]
+_GATE_LANES = ["gate-fixed-point"]
 _OPTIONAL_LANES = ["goldens", "fmt", "lint", "clippy"]
 _ALL_KNOWN_LANES = _DEFAULT_LANES + _OPTIONAL_LANES
 _CACHE_DIR_ENV = "VESPER_STAGE2_CACHE_DIR"
 _PREBUILT_STAGE2_ENV = "VESPER_STAGE2_PREBUILT_STAGE2"
-_PREBUILT_CLI_ENV = "VESPER_STAGE2_PREBUILT_CLI"
 _GATE_JOBS_ENV = "VESPER_GATE_JOBS"
 _JOBS_ENV = "VESPER_JOBS"
 _BLESS_ENV = "VESPER_GOLDEN_BLESS"
@@ -211,10 +206,6 @@ def _heavy_lane_cmd(exe: str, lane: str, stage_a_cwasm: str, stage_b_cwasm: str)
         return (exe, args)
     if lane == "gate-fixed-point":
         return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "fixed_point", "--", "stage2_native_objects"])
-    if lane == "gate-cli-test-engine":
-        return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "cli_test_engine", "--", "cli_test_engine_answers_as_recorded"])
-    if lane == "gate-compiler-packages":
-        return ("cargo", ["test", "--profile", _PROFILE, "-p", _GATE_PACKAGE, "--test", "compiler_packages"])
     if lane == "goldens":
         return (exe, ["acceptance", "test-goldens"])
     if lane == "fmt":
@@ -249,7 +240,6 @@ def _qualify(ctx: TaskContext) -> int:
     fast_lanes = [lane for lane in lanes if lane in _FAST_LANES]
     heavy_lanes = [lane for lane in lanes if lane not in _FAST_LANES]
     need_stage2 = any([lane in _STAGE2_LANES or lane in _GATE_LANES for lane in heavy_lanes])
-    need_cli = any([lane in ["gate-cli-test-engine", "gate-compiler-packages"] for lane in heavy_lanes])
     need_gate_build = any([lane in _GATE_LANES for lane in heavy_lanes])
 
     ctx.std.io.stdout.write("qualify: %d lane(s), jobs=%d, mem_available=%d MiB\n" % (len(lanes), total_jobs, avail_mib))
@@ -275,7 +265,6 @@ def _qualify(ctx: TaskContext) -> int:
     stage_a_cwasm = ""
     stage_b_wasm = ""
     stage_b_cwasm = ""
-    cli_wasm = ""
     wasmtime = ""
 
     if need_stage2:
@@ -305,15 +294,8 @@ def _qualify(ctx: TaskContext) -> int:
             stage_b_cwasm = _precompile(ctx, wasmtime, root, stage_b_wasm, work, _STAGE_B, mem_args)
             summary.append(("build-stage-b", True, _elapsed_secs(sb_start, _now_ms(ctx))))
 
-            overlap_cli = need_cli and heavy_lane_concurrency(total_jobs, avail_mib, 2) >= 2
             sc_start = _now_ms(ctx)
             sc_proc = _spawn_stage_build(ctx, wasmtime, root, work, stage_b_cwasm, True, _STAGE2_PACKAGE, _STAGE_C, mem_args)
-            cli_proc = None
-            cli_start = 0
-            if overlap_cli:
-                ctx.std.io.stdout.write("== Overlapping Stage C verification and shared vesper-cli.wasm build\n")
-                cli_start = _now_ms(ctx)
-                cli_proc = _spawn_stage_build(ctx, wasmtime, root, work, stage_b_cwasm, True, _CLI_PACKAGE, _CLI_NAME, mem_args)
             sc_out = sc_proc.wait_with_output()
             if not sc_out.status.success:
                 ctx.std.io.stderr.write(sc_out.stderr)
@@ -322,27 +304,8 @@ def _qualify(ctx: TaskContext) -> int:
             if not _same_bytes(ctx, root, stage_b_wasm, stage_c_wasm):
                 ctx.std.process.exit(1, "Stage 2 fixed point mismatch: Stage B differs from Stage C")
             summary.append(("verify-stage-b==c", True, _elapsed_secs(sc_start, _now_ms(ctx))))
-            if cli_proc != None:
-                cli_out = cli_proc.wait_with_output()
-                if not cli_out.status.success:
-                    ctx.std.io.stderr.write(cli_out.stderr)
-                    ctx.std.process.exit(exit_code(cli_out.status), "vesper-cli.wasm build failed")
-                cli_wasm = work + "/" + _CLI_NAME + _WASM_SUFFIX
-                summary.append(("build-cli-wasm", True, _elapsed_secs(cli_start, _now_ms(ctx))))
         else:
             ctx.std.io.stdout.write("== Seed matches Stage A: skipping Stage B\n")
-
-        if need_cli and not cli_wasm:
-            ctx.std.io.stdout.write("== Building shared vesper-cli.wasm\n")
-            cli_start = _now_ms(ctx)
-            builder_cwasm = stage_b_cwasm or stage_a_cwasm
-            cli_proc = _spawn_stage_build(ctx, wasmtime, root, work, builder_cwasm, True, _CLI_PACKAGE, _CLI_NAME, mem_args)
-            cli_out = cli_proc.wait_with_output()
-            if not cli_out.status.success:
-                ctx.std.io.stderr.write(cli_out.stderr)
-                ctx.std.process.exit(exit_code(cli_out.status), "vesper-cli.wasm build failed")
-            cli_wasm = work + "/" + _CLI_NAME + _WASM_SUFFIX
-            summary.append(("build-cli-wasm", True, _elapsed_secs(cli_start, _now_ms(ctx))))
 
     # Drain Phase 1 background checks and gate build.
     for name, proc, start_ms in phase1_procs:
@@ -370,8 +333,6 @@ def _qualify(ctx: TaskContext) -> int:
         }
         if stage_b_wasm or stage_a_wasm:
             shared_env[_PREBUILT_STAGE2_ENV] = stage_b_wasm or stage_a_wasm
-        if cli_wasm:
-            shared_env[_PREBUILT_CLI_ENV] = cli_wasm
         if opts["bless"]:
             shared_env[_BLESS_ENV] = "1"
         ctx.std.io.stdout.write("== Phase 2: running %d heavy lane(s) (concurrency=%d, jobs/lane=%d)\n" % (len(heavy_lanes), concurrency, per_lane_jobs))
@@ -409,7 +370,7 @@ def _qualify(ctx: TaskContext) -> int:
 qualify = task(
     kind = "qualify",
     group = ["ci"],
-    summary = "Qualify a pull request across build, probe, fixed-point, and gate lanes with shared Stage 2/CLI builds and full CPU utilization",
+    summary = "Qualify a pull request across build, probe, fixed-point, and gate lanes with shared Stage 2 builds and full CPU utilization",
     implementation = _qualify,
     args = {"tool_args": args.trailing_var_args(description = _USAGE)},
 )

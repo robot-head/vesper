@@ -8,8 +8,9 @@ vesper build tests/cli/front -o /tmp/front-replay
 VESPER=$(command -v vesper) VESPER_REPO=$PWD WASMTIME_BIN=$(command -v wasmtime) /tmp/front-replay
 ```
 
-`aspect acceptance test-goldens` builds and runs it. The component cases run only when
-`$WASMTIME_BIN` names a Wasmtime CLI.
+`aspect acceptance test-goldens` builds and runs it. When `$WASMTIME_BIN` names a Wasmtime CLI it
+also runs the component cases, and compares the parse tables that `tests/wasmtime/front-tables`
+writes when built natively and as a component.
 
 ## Contents
 
@@ -23,8 +24,21 @@ VESPER=$(command -v vesper) VESPER_REPO=$PWD WASMTIME_BIN=$(command -v wasmtime)
 - `routes/cases.txt`: cases with their own sources. A row is the files the case needs as
   `name=stem` pairs, then the arguments, separated by tabs. `routes/files/<stem>.in` holds each
   file. An argument `{x:N}` stands for `N` letters.
+- `listed/cases.txt`: cases run in `scratch/listed`. A row is the family of its answer, then the
+  arguments, separated by tabs; `$REPO` stands for the repository. A case of a family ending in
+  `-expected` may not be declined. The replay states the answers of `test-expected` itself.
+- `packages.txt`: the directories of `packages/` that no probe of
+  `tests/wasm-probes/compiler-packages` builds, one a line. The replay fails when a directory of
+  `packages/` is in neither, or in both, so a new package gets a probe or a line here.
+- `front-tables.digests`: the digests of `@vesper/front`'s parse tables for the examples and its
+  own sources. A row is the file, the digest of its source and of its tables, and binds only a
+  file that still has that source.
 - `components/steps.txt`: the component builds and runs, one step a line, with the files of
   `components/files/`.
+
+Some checks state their own expectations instead of replaying an answer: `src/package_lint.ves`
+writes small packages in the scratch directory and reads the report of `vesper lint --json` on
+them and on two files of the repository's packages.
 
 ## Recording
 
