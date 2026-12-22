@@ -101,6 +101,15 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
         struct(
+            name = "export_package",
+            directory = "vesper/export",
+            deps = [
+                "//crates/vesper-beacon-arrow:ipc_package",
+                "//crates/vesper-beacon-arrow:otap_package",
+                "//crates/vesper-beacon-arrow:port_package",
+            ],
+        ),
+        struct(
             name = "grpc_package",
             directory = "vesper/grpc",
             deps = [
@@ -120,12 +129,67 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "otap_package",
+            directory = "vesper/otap",
+            deps = [
+                "//crates/vesper-beacon-arrow:ipc_package",
+                "//crates/vesper-beacon-arrow:port_package",
+                "//packages/vesper-prism-hpack:package",
+            ],
+        ),
+        struct(
             name = "otlp_package",
             directory = "vesper/otlp",
             deps = [
                 "//crates/vesper-beacon-arrow:port_package",
                 "//crates/vesper-beacon-arrow:values_package",
                 "//packages/vesper-aegis:package",
+            ],
+        ),
+        struct(
+            name = "spans_package",
+            directory = "vesper/spans",
+            deps = [
+                "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-beacon:port_package",
+            ],
+        ),
+        struct(
+            name = "telemetry_package",
+            directory = "vesper/telemetry",
+            deps = [
+                "//crates/vesper-beacon-arrow:export_package",
+                "//crates/vesper-beacon-arrow:otap_package",
+                "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-beacon:port_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
+        struct(
+            name = "tls_package",
+            directory = "vesper/tls",
+            deps = [
+                "//crates/vesper-flux:tls_package",
+                "//packages/vesper-aegis:package",
+                "//packages/vesper-crypto:package",
+                "//packages/vesper-warp-crypto:package",
+                "//packages/vesper-warp-tls:package",
+            ],
+        ),
+        struct(
+            name = "transport_package",
+            directory = "vesper/transport",
+            deps = [
+                "//crates/vesper-beacon-arrow:grpc_package",
+                "//crates/vesper-beacon-arrow:otap_package",
+                "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-beacon-arrow:tls_package",
+                "//crates/vesper-flux:tls_package",
+                "//packages/vesper-crypto:package",
+            ],
+            vsys = [
+                "net-linux.vsys",
+                "net-macos.vsys",
             ],
         ),
         struct(
@@ -453,6 +517,7 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-aegis:package",
                 "//packages/vesper-crypto:package",
+                "//packages/vesper-warp-crypto:package",
                 "//packages/vesper-warp-tls:package",
             ],
         ),
