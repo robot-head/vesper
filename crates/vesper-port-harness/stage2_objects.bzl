@@ -23,7 +23,6 @@ STAGE2_OBJECTS = [
     "fnptrs",
     "forge",
     "hybrid_native_backend",
-    "ignis",
     "kit",
     "pilot",
     "port_build",
