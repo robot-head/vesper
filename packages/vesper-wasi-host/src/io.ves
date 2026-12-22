@@ -2,26 +2,21 @@
 // Standard input has ended. Standard output and error are kept in memory and
 // trap the guest that writes past their capacity.
 use @vesper/wasmtime::{
-    ValueKind,
-    boxed,
     element_of,
     host_error,
     host_resource_of,
     length_of,
     new_list,
-    new_values,
-    release,
     scalar_of,
-    set_result,
-    set_scalar,
     value_at,
     word_at,
     write_byte,
     write_word,
+    ValueKind,
 };
 use self::answers::{
-    OUTPUT_STREAM,
     INPUT_STREAM,
+    OUTPUT_STREAM,
     POLLABLE,
     READY,
     answer_closed,
@@ -31,34 +26,100 @@ use self::answers::{
     rep_of,
     set_number,
 };
-use self::state::{STDERR, STDIO_CAPACITY, STDOUT, STREAM_LENGTH};
-
-pub const STDIN_STREAM: u32 = 1;
-pub const STDOUT_STREAM: u32 = 2;
-pub const STDERR_STREAM: u32 = 3;
+use self::reps::{POLLABLE_REPS, STDERR_STREAM, STDOUT_STREAM, STREAM_REPS, slot_of};
+use self::state::{
+    STDERR,
+    STDIO_CAPACITY,
+    STDOUT,
+    STREAM_LENGTH,
+    close_descriptor,
+    close_listing,
+    close_stream,
+};
+use self::reps::{DESCRIPTOR_REPS, LISTING_REPS};
+use self::streams::{
+    file_check_write,
+    file_flush,
+    file_read,
+    file_write,
+    stream_at,
+    stream_ready,
+};
 
 fn not_a_resource() -> u64 eff [Ffi[Wasmtime]] {
     host_error("not a resource of this host")
 }
 
-// The state's offset of the output stream in `value`, or 0.
-fn output_of(context: u64, value: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    match rep_of(context, value, OUTPUT_STREAM) {
-        Option::Some(rep) => {
-            if rep == STDOUT_STREAM {
-                STDOUT
-            } else if rep == STDERR_STREAM {
-                STDERR
-            } else {
-                0
-            }
-        },
+// The state's offset of the standard stream `rep` names, or 0.
+fn standard_output(rep: u32) -> u64 {
+    if rep == STDOUT_STREAM {
+        STDOUT
+    } else if rep == STDERR_STREAM {
+        STDERR
+    } else {
+        0
+    }
+}
+
+// The rep of the output stream in `value`, or 0.
+fn output_of(context: u64, value: u64) -> u32 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    rep_of(context, value, OUTPUT_STREAM).unwrap_or(0)
+}
+
+// The file stream that `rep` names, or 0 for a standard stream and any other.
+fn file_stream(data: u64, rep: u32) -> u64 eff [Ffi[WasmtimeMemory]] {
+    match slot_of(rep, STREAM_REPS) {
+        Option::Some(slot) => stream_at(data, slot),
         Option::None => 0,
     }
 }
 
-pub fn drop_resource(data: u64, context: u64, rep: u32) -> u64 eff [] {
+// Closes what a resource the guest drops held open.
+pub fn drop_resource(
+    data: u64,
+    context: u64,
+    rep: u32
+) -> u64 eff [Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    match slot_of(rep, DESCRIPTOR_REPS) {
+        Option::Some(slot) => {
+            close_descriptor(data, slot);
+        },
+        Option::None => {},
+    }
+    match slot_of(rep, STREAM_REPS) {
+        Option::Some(slot) => {
+            close_stream(data, slot);
+        },
+        Option::None => {},
+    }
+    match slot_of(rep, LISTING_REPS) {
+        Option::Some(slot) => {
+            close_listing(data, slot);
+        },
+        Option::None => {},
+    }
     0
+}
+
+// Waits on the pollable `value`: the standard streams and clocks are ready, and
+// a file stream finishes what it was asked. False for anything else.
+fn wait_on(
+    data: u64,
+    context: u64,
+    value: u64
+) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    match rep_of(context, value, POLLABLE) {
+        Option::Some(rep) => {
+            match slot_of(rep, POLLABLE_REPS) {
+                Option::Some(slot) => {
+                    stream_ready(stream_at(data, slot));
+                },
+                Option::None => {},
+            }
+            true
+        },
+        Option::None => false,
+    }
 }
 
 pub fn pollable_block(
@@ -69,14 +130,14 @@ pub fn pollable_block(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    if rep_of(context, args, POLLABLE).is_none() {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    if !wait_on(data, context, args) {
         return not_a_resource();
     }
     0
 }
 
-// Every pollable is ready, so this names them all.
+// Every pollable is ready once waited on, so this names them all.
 pub fn poll_all(
     data: u64,
     context: u64,
@@ -85,12 +146,13 @@ pub fn poll_all(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
     let count = length_of(args);
     new_list(results, count);
     for i in 0..count {
-        // Reading a borrow ends it.
-        let _ = host_resource_of(context, element_of(args, i));
+        if !wait_on(data, context, element_of(args, i)) {
+            return not_a_resource();
+        }
         set_number(results, i, in ValueKind::U32, i);
     }
     0
@@ -106,8 +168,17 @@ pub fn stream_subscribe(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let _ = host_resource_of(context, args);
-    give(context, results, POLLABLE, READY)
+    let rep = match host_resource_of(context, args) {
+        Option::Some(found) => found.rep,
+        Option::None => {
+            return not_a_resource();
+        },
+    };
+    let pollable = match slot_of(rep, STREAM_REPS) {
+        Option::Some(_) => POLLABLE_REPS +% (rep -% STREAM_REPS),
+        Option::None => READY,
+    };
+    give(context, results, POLLABLE, pollable)
 }
 
 pub fn input_read(
@@ -119,9 +190,17 @@ pub fn input_read(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    if rep_of(context, args, INPUT_STREAM).is_none() {
-        return not_a_resource();
+    let rep = match rep_of(context, args, INPUT_STREAM) {
+        Option::Some(found) => found,
+        Option::None => {
+            return not_a_resource();
+        },
+    };
+    let stream = file_stream(data, rep);
+    if stream != 0 {
+        return file_read(context, stream, scalar_of(value_at(args, 1)), results);
     }
+    // Standard input has ended.
     answer_closed(results);
     0
 }
@@ -135,7 +214,12 @@ pub fn output_check_write(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let stream = output_of(context, args);
+    let rep = output_of(context, args);
+    let file = file_stream(data, rep);
+    if file != 0 {
+        return file_check_write(context, file, results);
+    }
+    let stream = standard_output(rep);
     if stream == 0 {
         return not_a_resource();
     }
@@ -157,8 +241,13 @@ pub fn output_write(
     nargs: u64,
     results: u64,
     nresults: u64,
-) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let stream = output_of(context, args);
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[WasiSystem]] {
+    let rep = output_of(context, args);
+    let file = file_stream(data, rep);
+    if file != 0 {
+        return file_write(context, file, value_at(args, 1), results);
+    }
+    let stream = standard_output(rep);
     if stream == 0 {
         return not_a_resource();
     }
@@ -188,7 +277,12 @@ pub fn output_flush(
     results: u64,
     nresults: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    if output_of(context, args) == 0 {
+    let rep = output_of(context, args);
+    let file = file_stream(data, rep);
+    if file != 0 {
+        return file_flush(context, file, results);
+    }
+    if standard_output(rep) == 0 {
         return not_a_resource();
     }
     answer_done(results);
