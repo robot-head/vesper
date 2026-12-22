@@ -693,6 +693,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/anvil in the cli_test_engine gate",
     ),
     (
+        "vesper-simpulse",
+        "tests/executable/simpulse-journal, tests/executable/simpulse-kernel and tests/executable/simpulse-pool in aspect acceptance test-goldens",
+    ),
+    (
+        "vesper-loom-cas-codec",
+        "@vesper/loom-cas-codec, the encodings of the Loom CAS: linked into @vesper/cas-store and checked against the frozen encodings by crates/vesper-loom-cas/tests/codec_differential.rs",
+    ),
+    (
         "vesper-simpulse-journal",
         "tests/executable/simpulse-journal in aspect acceptance test-goldens",
     ),
