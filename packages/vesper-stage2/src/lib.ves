@@ -44,6 +44,9 @@ use @vesper/check-data::util::{
     stage2_heap_swap,
     stage2_lanes,
     stage2_limit_lanes,
+    stage2_map,
+    stage2_release_map,
+    stage2_scratch_map,
     take_vector,
     u32_at,
     u64_at,
@@ -286,7 +289,7 @@ const EXE_BUILDER_PACKAGE: Str = "packages/vesper-exe-builder";
 // `VESPER_STAGE2_THREADS`: the worker threads a threaded core module runs
 // beside its main thread (Facts::threads of @vesper/wasm-backend). Unset or
 // 0 builds the single-threaded output; any other count builds a core module
-// that imports its shared memory and is run by crates/vesper-stage2-runner,
+// that imports its shared memory and is run by packages/vesper-stage2-runner,
 // so it is never wrapped as a component.
 const THREADS_ENV: Str = "VESPER_STAGE2_THREADS";
 // Parallelism of this compilation, independent of the output's ABI.
@@ -2398,62 +2401,73 @@ fn foreign_handled_effects(in a: Ast, in names: Slice[u32]) -> ChunkSeq[ChunkSeq
 // module. An effect two other modules declare is left alone.
 // A declaration `import_handled_effects` copies: effect `decl` of module
 // `owner`, into module `module`.
+const MODULE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+
 struct EffectImport {
     module: u64,
     owner: u64,
     decl: u64,
 }
 
+// The effects `ast` handles that another module declares, for a module
+// whose handler scan answered nothing.
+fn rescanned_effects(in ast: Ast) -> ChunkSeq[ChunkSeq[u8]] {
+    let ids = handled_names(in ast);
+    foreign_handled_effects(in ast, in ids.as_slice())
+}
+
 fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
     // Every owner is found before any module gains a copy, so a copy never
     // makes the effect look declared twice to a later module.
-    let mut names = ChunkSeq::with_capacity[Option[ChunkSeq[u32]]](mods.len());
-    for i in 0..mods.len() {
-        names.push(sink scan_handlers(in mods.as_slice(), i));
-    }
+    let (names, ceiling) = stage2_scratch_map[Slice[AssembledModule], ChunkSeq[u32]](
+        in mods.as_slice(),
+        mods.len(),
+        MODULE_SCAN_BYTES,
+        scan_handlers,
+    );
     let mut imports = ChunkSeq::new[EffectImport]();
     for i in 0..mods.len() {
-        let module = match mods.try_get(i) {
-            Option::Some(m) => m,
-            Option::None => continue,
-        };
-        let wanted = match names.try_get(i) {
-            Option::Some(Option::Some(ids)) =>
-                foreign_handled_effects(in module.ast, in ids.as_slice()),
-            _ => {
-                let ids = handled_names(in module.ast);
-                foreign_handled_effects(in module.ast, in ids.as_slice())
-            },
-        };
-        for k in 0..wanted.len() {
-            // The name stays borrowed from `wanted`: moving it out of
-            // `try_get` copies the sequence header, and both copies are freed.
-            if let Option::Some(text) = wanted.try_get(k) {
-                let mut owner = NONE64;
-                let mut decl = NONE64;
-                let mut ambiguous = false;
-                for j in 0..mods.len() {
-                    if j == i {
-                        continue;
-                    }
-                    if let Option::Some(other) = mods.try_get(j) {
-                        let d = effect_declared(in other.ast, in text);
-                        if d == NONE64 {
+        // The module stays borrowed: binding the element by value would copy its
+        // AST headers, and the copy frees them at the end of the iteration.
+        if let Option::Some(module) = mods.try_get(i) {
+            let wanted = match names.try_get(i) {
+                Option::Some(scanned) => match scanned {
+                    Option::Some(ids) => foreign_handled_effects(in module.ast, in ids.as_slice()),
+                    Option::None => rescanned_effects(in module.ast),
+                },
+                Option::None => rescanned_effects(in module.ast),
+            };
+            for k in 0..wanted.len() {
+                // The name stays borrowed from `wanted`: moving it out of
+                // `try_get` copies the sequence header, and both copies are freed.
+                if let Option::Some(text) = wanted.try_get(k) {
+                    let mut owner = NONE64;
+                    let mut decl = NONE64;
+                    let mut ambiguous = false;
+                    for j in 0..mods.len() {
+                        if j == i {
                             continue;
                         }
-                        if owner != NONE64 {
-                            ambiguous = true;
+                        if let Option::Some(other) = mods.try_get(j) {
+                            let d = effect_declared(in other.ast, in text);
+                            if d == NONE64 {
+                                continue;
+                            }
+                            if owner != NONE64 {
+                                ambiguous = true;
+                            }
+                            owner = j;
+                            decl = d;
                         }
-                        owner = j;
-                        decl = d;
                     }
-                }
-                if owner != NONE64 && !ambiguous {
-                    imports.push(EffectImport { module: i, owner, decl });
+                    if owner != NONE64 && !ambiguous {
+                        imports.push(EffectImport { module: i, owner, decl });
+                    }
                 }
             }
         }
     }
+    stage2_release_map(ceiling);
     for n in 0..imports.len() {
         let EffectImport { module: i, owner, decl } = match imports.try_get(n) {
             Option::Some(v) => v,
@@ -2527,9 +2541,12 @@ fn prepare_modules(
     // The ordered pass owns all mutations and the first diagnostic.
     let mut fission = ChunkSeq::new[Option[bool]]();
     if stage2_lanes() > 1 {
-        for i in 0..mods.len() {
-            fission.push(sink scan_fission(in mods.as_slice(), i));
-        }
+        fission = stage2_map[Slice[AssembledModule], bool](
+            in mods.as_slice(),
+            mods.len(),
+            MODULE_SCAN_BYTES,
+            scan_fission,
+        );
     }
     for i in 0..mods.len() {
         if fission.try_get(i) == Option::Some(Option::Some(false)) {

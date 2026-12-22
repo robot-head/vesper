@@ -18,6 +18,7 @@ use @vesper/cranelift-native::api::{
     call_conv_default,
     declare_function,
     define_function_bytes,
+    define_function_unwind,
     func_word,
     linkage_export,
     linkage_hidden,
@@ -31,11 +32,10 @@ use @vesper/cranelift-native::api::{
     sig_new,
 };
 use @vesper/cranelift-native::codes::RelocKind;
-use @vesper/cranelift-native::reloc::{REL32_ADDEND, kind_word};
+use @vesper/cranelift-native::reloc::REL32_ADDEND;
 use @vesper/export-build::{EXTERN_SYMBOL_PREFIX, PLAN_ASSEMBLY, PLAN_BIND, PLAN_OBJECT};
 use @vesper/vasm::{
     Assembly,
-    NO_SYMBOL,
     Reference,
     assemble_file,
     import_named,
@@ -239,7 +239,7 @@ fn refused(sink error: ChunkSeq[u8]) -> AssembledPlan {
     AssembledPlan { ok: false, links: ChunkSeq::new[u8](), error }
 }
 
-fn kind_of(fixup: u64) -> RelocKind {
+fn kind_of(fixup: u64) -> u32 {
     if fixup == FIXUP_X86_BRANCH {
         RelocKind::X86CallPltRel4
     } else if fixup == FIXUP_X86_PCREL {
@@ -333,17 +333,20 @@ fn define_symbols(
                 continue;
             }
             let name = name_of(in assembly, reference.name_start, reference.name_end);
-            let to = symbol_named(in assembly, target, in name.as_slice());
-            let mut word = words.try_get(to).unwrap_or(0);
-            if to == NO_SYMBOL {
-                let import = import_named(in assembly, in name.as_slice());
-                if !import_bound.try_get(import).unwrap_or(false) {
-                    return false;
-                }
-                word = import_words.try_get(import).unwrap_or(0);
-            }
+            let word = match symbol_named(in assembly, target, in name.as_slice()) {
+                Option::Some(to) => words.try_get(to).unwrap_or(0),
+                Option::None => {
+                    let Option::Some(import) = import_named(in assembly, in name.as_slice()) else {
+                        return false;
+                    };
+                    if !import_bound.try_get(import).unwrap_or(false) {
+                        return false;
+                    }
+                    import_words.try_get(import).unwrap_or(0)
+                },
+            };
             relocs.push(reference.offset);
-            relocs.push(kind_word(kind_of(reference.kind)));
+            relocs.push(widen_u64(kind_of(reference.kind)));
             relocs.push(reloc_target_function());
             relocs.push(word);
             relocs.push(addend_of(reference.kind));
@@ -356,6 +359,21 @@ fn define_symbols(
             in relocs.as_slice(),
         ) {
             return false;
+        }
+        for k in 0..assembly.unwinds.len() {
+            if let Option::Some(unwind) = assembly.unwinds.try_get(k) {
+                if unwind.symbol == i
+                    && !define_function_unwind(
+                        inout m,
+                        id,
+                        unwind.begin,
+                        unwind.end,
+                        in assembly.records[unwind.record_start..unwind.record_end],
+                    )
+                {
+                    return false;
+                }
+            }
         }
     }
     true
