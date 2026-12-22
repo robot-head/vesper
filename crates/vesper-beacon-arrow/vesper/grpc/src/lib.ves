@@ -178,7 +178,7 @@ const FULL_MESSAGE: Str = "receiver queue full";
 pub copy enum BatchPolicy {
     Reject,
     KeepRaw,
-    Decode,
+    DecodeHeaders,
 }
 
 // Keep one input per OTAP stream. Each successful read makes the complete
@@ -305,7 +305,7 @@ fn read_batch(
         if end -% start > input.headers.max_bytes {
             return OVER_LIMIT;
         }
-        if input.policy == BatchPolicy::Decode {
+        if input.policy == BatchPolicy::DecodeHeaders {
             let status = batch_headers_decode(inout input.headers, in bytes[start..end]);
             if status != OK {
                 return status;
@@ -1221,6 +1221,45 @@ pub fn call_export_request(
     in authority: Slice[u8],
     in bytes: Slice[u8],
 ) -> u64 {
+    call_export_request_bearer(
+        inout c,
+        service,
+        in authority,
+        in bytes,
+        in "".as_bytes(),
+        true,
+        false,
+    )
+}
+
+// `call_export_request` with a bearer token, refused over cleartext unless
+// `allow_insecure`, and naming the scheme of the connection.
+pub fn call_export_request_bearer(
+    inout c.{
+        can_index,
+        control,
+        error,
+        half_closed,
+        indexed,
+        last_stream,
+        offset,
+        outbound,
+        permit,
+        reader.stream_id,
+        ready,
+        reset_table,
+        server,
+        started,
+        unsent,
+        max_message
+    }: Call,
+    service: Service,
+    in authority: Slice[u8],
+    in bytes: Slice[u8],
+    in token: Slice[u8],
+    tls: bool,
+    allow_insecure: bool,
+) -> u64 {
     if c.server || c.started || c.error != OK {
         return BAD_STATE;
     }
@@ -1232,13 +1271,25 @@ pub fn call_export_request(
     if encoded != OK {
         return encoded;
     }
-    let result = match service {
-        Service::ExportTraces => call_start(inout c, in authority, in OTLP_TRACES_PATH.as_bytes()),
-        Service::ExportMetrics =>
-            call_start(inout c, in authority, in OTLP_METRICS_PATH.as_bytes()),
-        Service::ExportLogs => call_start(inout c, in authority, in OTLP_LOGS_PATH.as_bytes()),
+    let path = match service {
+        Service::ExportTraces => OTLP_TRACES_PATH,
+        Service::ExportMetrics => OTLP_METRICS_PATH,
+        Service::ExportLogs => OTLP_LOGS_PATH,
         _ => return BAD_STATE,
     };
+    if token.try_get(0) != Option::None {
+        if token.len() > MAX_FRAME {
+            return OVER_LIMIT;
+        }
+        if !valid_bearer(in token) {
+            return INVALID_TOKEN;
+        }
+        if !tls && !allow_insecure {
+            return INSECURE_AUTH;
+        }
+    }
+    let scheme = if tls { HTTPS } else { HTTP_SCHEME };
+    let result = start_request(inout c, in authority, in path.as_bytes(), in token, scheme);
     if result == OK {
         c.unsent = packet;
         c.offset = 0;
@@ -1310,6 +1361,8 @@ pub struct Exchange {
     timeout_ns: u64,
     waiting: bool,
     retired: bool,
+    // The connection is cleartext, so requests name the `http` scheme.
+    clear: bool,
     streams_opened: u64,
     batch_id: u64,
     status_code: u64,
@@ -1328,11 +1381,17 @@ pub fn exchange_new(service: Service, max_message: u64, timeout_ns: u64) -> Exch
         timeout_ns,
         waiting: false,
         retired: false,
+        clear: false,
         streams_opened: 0,
         batch_id: 0,
         status_code: UNSET,
         status_message: ChunkSeq::new[u8](),
     }
+}
+
+// The exchange runs over a cleartext connection.
+pub fn exchange_cleartext(inout x.{clear}: Exchange) {
+    x.clear = true;
 }
 
 pub fn exchange_configure(
@@ -1449,6 +1508,7 @@ pub fn exchange_drain(
 
 pub fn exchange_submit(
     inout x.{
+        clear,
         authority,
         batch_id,
         call.can_index,
@@ -1485,6 +1545,7 @@ pub fn exchange_submit(
 
 fn submit_request(
     inout x.{
+        clear,
         batch_id,
         call.can_index,
         call.control,
@@ -1538,18 +1599,17 @@ fn submit_request(
             Service::ArrowLogs => ARROW_LOGS_PATH,
             _ => return BAD_STATE,
         };
-        let result = if token.try_get(0) == Option::None {
-            call_start(inout x.call, in x.authority.as_slice(), in path.as_bytes())
-        } else {
-            call_start_bearer(
-                inout x.call,
-                in x.authority.as_slice(),
-                in path.as_bytes(),
-                in token,
-                true,
-                false,
-            )
-        };
+        if token.try_get(0) != Option::None && !valid_bearer(in token) {
+            return INVALID_TOKEN;
+        }
+        let scheme = if x.clear { HTTP_SCHEME } else { HTTPS };
+        let result = start_request(
+            inout x.call,
+            in x.authority.as_slice(),
+            in path.as_bytes(),
+            in token,
+            scheme,
+        );
         if result != OK {
             if result == RECONNECT {
                 x.retired = true;
@@ -1628,6 +1688,7 @@ pub fn exchange_poll(
 // resubmitted, even when the peer sends only a WINDOW_UPDATE.
 pub fn exchange_step(
     inout x.{
+        clear,
         authority,
         batch_id,
         call.accepts,
@@ -1692,6 +1753,7 @@ pub fn exchange_step(
 // Supply the token at each step. Only opening a new stream consumes it.
 pub fn exchange_step_bearer(
     inout x.{
+        clear,
         authority,
         batch_id,
         call.accepts,
@@ -1758,6 +1820,7 @@ pub fn exchange_step_bearer(
 
 fn drive(
     inout x.{
+        clear,
         authority,
         batch_id,
         call.accepts,

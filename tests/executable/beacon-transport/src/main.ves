@@ -17,20 +17,31 @@ use @vesper/beacon-arrow-otap::model::{
 };
 use @vesper/beacon-arrow-transport::client::{
     Exporter,
+    SEND_LOST,
+    SEND_UNTRUSTED,
     Sender,
+    exporter_authorize,
     exporter_close,
+    exporter_identify,
     exporter_new,
+    exporter_secure,
     exporter_step,
+    sender_authorize,
     sender_close,
+    sender_identify,
     sender_new,
+    sender_secure,
     sender_step,
 };
 use @vesper/beacon-arrow-transport::server::{
     Receiver,
+    ReceiverConfig,
     receiver_close,
     receiver_config,
     receiver_listen,
     receiver_port,
+    receiver_require_clients,
+    receiver_secure,
     receiver_step,
     receiver_stop,
     receiver_take,
@@ -63,7 +74,14 @@ const ROWS: u64 = 16384;
 const SEVERAL_WINDOWS: u64 = 131072;
 const ADMISSION_MS: u64 = 20;
 const AUTHORITY: Str = "localhost";
+const TOKEN: Str = "beacon.test-token";
+const UNAUTHENTICATED: u64 = 16;
+const INSECURE_AUTH: u64 = 18;
+// Several TLS records and more than one flow-control window.
+const LARGE_REQUEST: u64 = 200000;
+const BYTE: u64 = 255;
 const RECORDED_FAILED: i32 = 17;
+const SECURE_FAILED: i32 = 20;
 // The time of the recorded log record.
 const RECORDED_TIME: u64 = 5;
 const SETTLE_ROUNDS: u64 = 10;
@@ -126,13 +144,16 @@ fn deliver(
     inout r: Receiver,
     inout s.{
         address,
+        allow_insecure,
         conn.fd,
         conn.pending,
+        conn.security,
         conn.sent,
         exchange,
         sending,
         started_ms,
-        timeout_ms
+        timeout_ms,
+        token
     }: Sender,
     in batch: Slice[u8],
 ) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
@@ -152,17 +173,20 @@ fn export(
     inout r: Receiver,
     inout e.{
         address,
+        allow_insecure,
         authority,
         call,
         compression,
         conn.fd,
         conn.pending,
+        conn.security,
         conn.sent,
         max_message,
         requested,
         response,
         started_ms,
         timeout_ms,
+        token,
         used
     }: Exporter,
     service: Service,
@@ -447,14 +471,197 @@ fn recorded() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
     good
 }
 
+// A receiver that serves TLS and takes only a client with a certificate and
+// the token.
+fn secured_config() -> Option[ReceiverConfig] {
+    let mut config = receiver_config();
+    let served = receiver_secure(
+        inout config,
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    );
+    let required = receiver_require_clients(
+        inout config,
+        in include_str("data/ca.pem").as_bytes(),
+    );
+    if !served || !required {
+        return Option::None;
+    }
+    config.tokens.extend(in TOKEN.as_bytes());
+    Option::Some(config)
+}
+
+// One batch from a sender that trusts `roots`, presents its certificate if
+// `proves`, and sends `token`. The result is the sender's.
+fn attempt(
+    inout r: Receiver,
+    port: u16,
+    in batch: Slice[u8],
+    in roots: Slice[u8],
+    proves: bool,
+    in token: Slice[u8],
+) -> u64 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut s = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "zstd".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 1,
+    };
+    if !sender_secure(inout s, in AUTHORITY.as_bytes(), in roots) {
+        return 1;
+    }
+    if proves
+        && !sender_identify(
+            inout s,
+            in include_str("data/client.pem").as_bytes(),
+            in include_str("data/client.key").as_bytes(),
+        )
+    {
+        return 1;
+    }
+    sender_authorize(inout s, in token, false);
+    let result = deliver(inout r, inout s, in batch);
+    sender_close(inout s);
+    result
+}
+
+fn exports(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut e = exporter_new(
+        address(port),
+        in AUTHORITY.as_bytes(),
+        in "gzip".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    if !exporter_secure(inout e, in AUTHORITY.as_bytes(), in include_str("data/ca.pem").as_bytes())
+        || !exporter_identify(
+            inout e,
+            in include_str("data/client.pem").as_bytes(),
+            in include_str("data/client.key").as_bytes(),
+        )
+    {
+        return 1;
+    }
+    exporter_authorize(inout e, in TOKEN.as_bytes(), false);
+    let mut request = ChunkSeq::new[u8]();
+    for i in 0..LARGE_REQUEST {
+        request.push(wrapping_u8(i & BYTE));
+    }
+    // The second export reuses the connection.
+    for _ in 0..2 {
+        if export(inout r, inout e, Service::ExportLogs, in request.as_slice()) != OK
+            || !took_request(inout r, Service::ExportLogs, in request.as_slice())
+        {
+            return 2;
+        }
+    }
+    exporter_close(inout e);
+    0
+}
+
+fn over_tls(inout r: Receiver, port: u16) -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut under = encoder(default_config());
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(1);
+    let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    let bytes = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return 1,
+    };
+    let roots = include_str("data/ca.pem").as_bytes();
+    let token = TOKEN.as_bytes();
+    if attempt(inout r, port, in bytes.as_slice(), in roots, true, in token) != OK
+        || !took_logs(inout r, 1, LOG_TIME)
+    {
+        return 2;
+    }
+    let exported = exports(inout r, port);
+    if exported != 0 {
+        return 2 +% exported;
+    }
+    // The receiver ends a handshake without a client certificate; the sender
+    // sees the alert or the closed connection.
+    let bare = attempt(inout r, port, in bytes.as_slice(), in roots, false, in token);
+    if bare != SEND_UNTRUSTED && bare != SEND_LOST {
+        return 5;
+    }
+    if attempt(
+        inout r,
+        port,
+        in bytes.as_slice(),
+        in include_str("data/other-ca.pem").as_bytes(),
+        true,
+        in token,
+    )
+        != SEND_UNTRUSTED
+    {
+        return 6;
+    }
+    if attempt(inout r, port, in bytes.as_slice(), in roots, true, in "another".as_bytes())
+        != UNAUTHENTICATED
+    {
+        return 7;
+    }
+    // A token does not leave over cleartext.
+    let mut s = match sender_new(
+        address(port),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return 8,
+    };
+    sender_authorize(inout s, in token, false);
+    if deliver(inout r, inout s, in bytes.as_slice()) != INSECURE_AUTH {
+        return 8;
+    }
+    if receiver_take(inout r).is_some() {
+        return 9;
+    }
+    0
+}
+
+// The checks over TLS, on a receiver of their own. Failures count from
+// `SECURE_FAILED`.
+fn secure() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let config = match secured_config() {
+        Option::Some(value) => value,
+        Option::None => return SECURE_FAILED,
+    };
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return SECURE_FAILED,
+    };
+    let port = receiver_port(in r);
+    let status = over_tls(inout r, port);
+    receiver_close(inout r);
+    if status == 0 {
+        0
+    } else {
+        SECURE_FAILED +% status
+    }
+}
+
 pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     if !recorded() {
         return RECORDED_FAILED;
     }
+    let secured = secure();
+    if secured != 0 {
+        return secured;
+    }
     let mut config = receiver_config();
     config.queue_depth = QUEUE;
     config.admission_ms = ADMISSION_MS;
-    let mut r = match receiver_listen(in address(NO_PORT), config) {
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
         Result::Ok(value) => value,
         Result::Err(_) => return 1,
     };
