@@ -187,6 +187,12 @@ exercise the Vesper packages through their generated native bindings.
   `traces_request`, `metrics_request` and `logs_request` write OTLP requests.
   `tests/executable/beacon-otap-encode` and `tests/executable/beacon-otlp`
   check the bytes of each.
+* `vesper/spans` exports the completed records of `@vesper/beacon`, a batch or
+  the oldest rows of its telemetry ring, as the `vesper.beacon.spans/1` stream
+  within the row, attribute and byte limits above. A ring keeps every record
+  unless the whole stream is written. `tests/executable/beacon-core` replays
+  recorded calls on the beacon histograms, traceparent codec, span pool, ring
+  and these exports.
 * `vesper/otlp` reads and writes OTLP export requests and partial-success
   responses. Start a message at node zero with `otlp_new` and add typed
   fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
