@@ -3,6 +3,7 @@
 // assembled for the triple into an object beside the program's, and the line
 // becomes that object's `obj <path>`.
 
+use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper/asm::{
     FIXUP_ARM64_BRANCH,
     FIXUP_ARM64_PAGE,
@@ -24,15 +25,13 @@ use @vesper/cranelift-native::api::{
     module_new,
     module_new_error,
     object_bytes,
-    reloc_kind_word,
     reloc_target_function,
     sig_new,
 };
 use @vesper/cranelift-native::codes::RelocKind;
-use @vesper/cranelift-native::reloc::{REL32_ADDEND};
+use @vesper/cranelift-native::reloc::{REL32_ADDEND, kind_word};
 use @vesper/export-build::{PLAN_ASSEMBLY, PLAN_OBJECT};
-use @vesper/vasm::{Assembly, Reference, assemble_file, symbol_named, triple_target};
-use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper/vasm::{Assembly, Reference, assemble_file, name_of, symbol_named, triple_target};
 
 const MODULE_NAME: Str = "vasm";
 const OBJECT_INFIX: Str = ".vasm";
@@ -118,7 +117,11 @@ fn kind_of(fixup: u64) -> RelocKind {
 
 // An x86-64 field is relative to its end, four bytes after its start.
 fn addend_of(fixup: u64) -> u64 {
-    if fixup == FIXUP_X86_BRANCH || fixup == FIXUP_X86_PCREL { REL32_ADDEND } else { 0 }
+    if fixup == FIXUP_X86_BRANCH || fixup == FIXUP_X86_PCREL {
+        REL32_ADDEND
+    } else {
+        0
+    }
 }
 
 // Declare each symbol of `target` in order and define its code, which runs
@@ -137,8 +140,8 @@ fn define_symbols(inout m: Module, in assembly: Assembly, target: u64) -> bool {
                 } else {
                     linkage_hidden()
                 };
-                let name = assembly.names[symbol.name_start..symbol.name_end];
-                let id = declare_function(inout m, in name, linkage, sig);
+                let name = name_of(in assembly, symbol.name_start, symbol.name_end);
+                let id = declare_function(inout m, in name.as_slice(), linkage, sig);
                 ids.push(id);
                 let _ = words.try_set(i, func_word(id));
             }
@@ -167,16 +170,21 @@ fn define_symbols(inout m: Module, in assembly: Assembly, target: u64) -> bool {
             if reference.symbol != i {
                 continue;
             }
-            let name = assembly.names[reference.name_start..reference.name_end];
-            let to = symbol_named(in assembly, target, in name);
+            let name = name_of(in assembly, reference.name_start, reference.name_end);
+            let to = symbol_named(in assembly, target, in name.as_slice());
             relocs.push(reference.offset);
-            relocs.push(reloc_kind_word(kind_of(reference.kind)));
+            relocs.push(kind_word(kind_of(reference.kind)));
             relocs.push(reloc_target_function());
             relocs.push(words.try_get(to).unwrap_or(0));
             relocs.push(addend_of(reference.kind));
         }
-        let code = assembly.code[symbol.code_start..symbol.code_end];
-        if !define_function_bytes(inout m, id, symbol.align, in code, in relocs.as_slice()) {
+        if !define_function_bytes(
+            inout m,
+            id,
+            symbol.align,
+            in assembly.code[symbol.code_start..symbol.code_end],
+            in relocs.as_slice(),
+        ) {
             return false;
         }
     }
@@ -184,7 +192,10 @@ fn define_symbols(inout m: Module, in assembly: Assembly, target: u64) -> bool {
 }
 
 fn clear_macho_flags(inout bytes: ChunkSeq[u8]) {
-    let magic = bytes.as_slice().try_read_u32_le(0).map_or(0, widen_u64);
+    let magic = match bytes.as_slice().try_read_u32_le(0) {
+        Option::Some(word) => widen_u64(word),
+        Option::None => 0,
+    };
     if magic != MACHO_MAGIC {
         return;
     }
@@ -253,8 +264,7 @@ fn write_object(in path: Slice[u8], in bytes: Slice[u8]) -> bool eff [Ffi[StdFs]
 }
 
 // Assemble the `.vasm` files of `plan`, writing the objects beside `object`.
-pub fn assemble_plan(in object: Slice[u8], in plan: Slice[u8]) -> AssembledPlan
-    eff [Ffi[StdFs]] {
+pub fn assemble_plan(in object: Slice[u8], in plan: Slice[u8]) -> AssembledPlan eff [Ffi[StdFs]] {
     let mut links = ChunkSeq::new[u8]();
     let mut objects: u64 = 0;
     let mut at: u64 = 0;

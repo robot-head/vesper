@@ -23,14 +23,8 @@ use @vesper/asm::{
     error_text,
     register_info,
 };
-use self::symbols::{
-    NO_SYMBOL,
-    add_references,
-    add_symbol,
-    new_assembly,
-    resolves,
-};
-pub use self::symbols::{Assembly, Reference, Symbol, symbol_named};
+use self::symbols::{NO_SYMBOL, add_references, add_symbol, new_assembly, resolves};
+pub use self::symbols::{Assembly, Reference, Symbol, name_of, symbol_named};
 use self::lex::{TOKEN_END, TOKEN_NUMBER, TOKEN_PUNCT, TOKEN_WORD, Token, byte_at, tokens};
 
 const ERROR_SYNTAX: u64 = 1;
@@ -212,6 +206,21 @@ copy struct Address {
 copy struct Exported {
     name: Range,
     line: u64,
+}
+
+// The assembly text of a routine's blocks for one target: the source line of
+// each of its lines, and the labels it exports.
+struct Blocks {
+    text: ChunkSeq[u8],
+    lines: ChunkSeq[u64],
+    exports: ChunkSeq[Exported],
+}
+
+// The `@` attributes of a routine.
+struct Attributes {
+    targets: ChunkSeq[u64],
+    exported: bool,
+    align: u64,
 }
 
 // A routine emitted for a target.
@@ -437,7 +446,13 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
     } else if e.code == ERROR_ASSEMBLY {
         put(inout m, error_text(e.detail));
     } else if e.code == ERROR_SYMBOL {
-        put_quoted(inout m, in "routine ", in source, at, in " names a symbol the file does not define");
+        put_quoted(
+            inout m,
+            in "routine ",
+            in source,
+            at,
+            in " names a symbol the file does not define",
+        );
     } else if e.code == ERROR_POINTER_LAYOUT {
         put_quoted(
             inout m,
@@ -922,8 +937,8 @@ fn arguments_of(target: u64) -> Str {
     }
 }
 
-// The attributes and body of one routine, emitted once per `@target`.
-fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
+// The attributes written before a routine.
+fn parse_attributes(inout file: File, in source: Slice[u8]) -> Attributes eff [Fail[VasmError]] {
     let mut targets = ChunkSeq::new[u64]();
     let mut exported = false;
     let mut align = CODE_ALIGN;
@@ -945,9 +960,15 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
             refuse_token(ERROR_UNSUPPORTED, attribute);
         }
     }
+    Attributes { targets, exported, align }
+}
+
+// The attributes and body of one routine, emitted once per `@target`.
+fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
+    let attributes = parse_attributes(inout file, in source);
     expect(inout file, in source, in "routine");
     let name = word(inout file);
-    if targets.len() == 0 {
+    if attributes.targets.is_empty() {
         refuse_token(ERROR_TARGET, name);
     }
     let index = contract_named(in file, in source, range_of(name));
@@ -955,8 +976,8 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         refuse_token(ERROR_NO_CONTRACT, name);
     }
     let body = file.pos;
-    for t in 0..targets.len() {
-        let target = targets.try_get(t).unwrap_or(TARGET_SYSV);
+    for t in 0..attributes.targets.len() {
+        let target = attributes.targets.try_get(t).unwrap_or(TARGET_SYSV);
         for e in 0..file.emitted.len() {
             match file.emitted.try_get(e) {
                 Option::Some(other) =>
@@ -969,14 +990,23 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         }
         file.emitted.push(Emitted { name: range_of(name), target });
         file.pos = body;
-        emit_routine(inout file, in source, name, index, target, exported, align);
+        emit_routine(
+            inout file,
+            in source,
+            name,
+            index,
+            target,
+            attributes.exported,
+            attributes.align,
+        );
     }
 }
 
 // The ledger: `kind name : type = register`, the register lists and the
 // frame.
-fn parse_ledger(inout file: File, in source: Slice[u8], inout roles: ChunkSeq[Role])
+fn parse_ledger(inout file: File, in source: Slice[u8]) -> ChunkSeq[Role]
     eff [Fail[VasmError]] {
+    let mut roles = ChunkSeq::new[Role]();
     expect(inout file, in source, in "{");
     loop {
         if eat(inout file, in source, in "}") {
@@ -1010,6 +1040,7 @@ fn parse_ledger(inout file: File, in source: Slice[u8], inout roles: ChunkSeq[Ro
             refuse_token(ERROR_SYNTAX, kind);
         }
     }
+    roles
 }
 
 fn role_named(in source: Slice[u8], in roles: Slice[Role], name: Range) -> u64 {
@@ -1090,10 +1121,10 @@ fn parse_blocks(
     in source: Slice[u8],
     in roles: Slice[Role],
     target: u64,
-    inout text: ChunkSeq[u8],
-    inout lines: ChunkSeq[u64],
-    inout exports: ChunkSeq[Exported],
-) eff [Fail[VasmError]] {
+) -> Blocks eff [Fail[VasmError]] {
+    let mut text = ChunkSeq::new[u8]();
+    let mut lines = ChunkSeq::new[u64]();
+    let mut exports = ChunkSeq::new[Exported]();
     expect(inout file, in source, in "{");
     loop {
         let first = peek(in file);
@@ -1124,6 +1155,7 @@ fn parse_blocks(
         }
         lines.push(first.line);
     }
+    Blocks { text, lines, exports }
 }
 
 fn emit_routine(
@@ -1135,31 +1167,19 @@ fn emit_routine(
     exported: bool,
     align: u64,
 ) eff [Fail[VasmError]] {
-    let mut roles = ChunkSeq::new[Role]();
-    parse_ledger(inout file, in source, inout roles);
+    let roles = parse_ledger(inout file, in source);
     let contract = match file.contracts.try_get(index) {
         Option::Some(c) => c,
         Option::None => return fail_token(ERROR_NO_CONTRACT, name),
     };
     check_bindings(in file, in source, in roles.as_slice(), contract, target);
-    let mut text = ChunkSeq::new[u8]();
-    let mut lines = ChunkSeq::new[u64]();
-    let mut exports = ChunkSeq::new[Exported]();
-    parse_blocks(
-        inout file,
-        in source,
-        in roles.as_slice(),
-        target,
-        inout text,
-        inout lines,
-        inout exports,
-    );
-    let done = assemble(arch_of(target), in text.as_slice());
+    let blocks = parse_blocks(inout file, in source, in roles.as_slice(), target);
+    let done = assemble(arch_of(target), in blocks.text.as_slice());
     if done.error != ERROR_NONE {
         let line = if done.line == 0 {
             name.line
         } else {
-            lines.try_get(done.line -% 1).unwrap_or(name.line)
+            blocks.lines.try_get(done.line -% 1).unwrap_or(name.line)
         };
         Fail::raise(VasmError {
             code: ERROR_ASSEMBLY,
@@ -1179,9 +1199,9 @@ fn emit_routine(
     loop {
         let mut to = done.code.len();
         let mut following = piece;
-        let last = next >= exports.len();
-        if let Option::Some(export) = exports.try_get(next) {
-            to = label_offset(in done, in text.as_slice(), in source, export.name);
+        let last = next >= blocks.exports.len();
+        if let Option::Some(export) = blocks.exports.try_get(next) {
+            to = label_offset(in done, in blocks.text.as_slice(), in source, export.name);
             if to <= from || to >= done.code.len() {
                 refuse(ERROR_LABEL, export.line, export.name);
             }
@@ -1205,7 +1225,7 @@ fn emit_routine(
             in done.fixups.as_slice(),
             from,
             to,
-            in text.as_slice(),
+            in blocks.text.as_slice(),
             name.start,
             name.end,
             name.line,
@@ -1218,7 +1238,14 @@ fn emit_routine(
         from = to;
         next = next +% 1;
     }
-    put_function(inout file, in source, contract, target);
+    put_function(
+        inout file.functions,
+        in file.params.as_slice(),
+        in file.layouts.as_slice(),
+        in source,
+        contract,
+        target,
+    );
 }
 
 // The offset in the code of `done` of the label `name` of the source.
@@ -1228,7 +1255,8 @@ fn label_offset(in done: Assembled, in text: Slice[u8], in source: Slice[u8], na
         if let Option::Some(label) = done.labels.try_get(i) {
             let mut same = (label.end -% label.start) == want;
             for k in 0..want {
-                if same && byte_at(in text, label.start +% k) != byte_at(in source, name.start +% k)
+                if same
+                    && byte_at(in text, label.start +% k) != byte_at(in source, name.start +% k)
                 {
                     same = false;
                 }
@@ -1328,34 +1356,35 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
 
 // The library function of a routine for one target.
 fn put_function(
-    inout file: File,
+    inout functions: ChunkSeq[u8],
+    in params: Slice[Param],
+    in layouts: Slice[Layout],
     in source: Slice[u8],
     contract: Contract,
     target: u64,
 ) {
-    let mut f = ChunkSeq::new[u8]();
-    put_cfg(inout f, target);
-    put(inout f, in "    fn ");
-    put_range(inout f, in source, contract.name);
-    put(inout f, in "(");
+    put_cfg(inout functions, target);
+    put(inout functions, in "    fn ");
+    put_range(inout functions, in source, contract.name);
+    put(inout functions, in "(");
     for i in 0..contract.count {
-        match file.params.try_get(contract.first +% i) {
+        match params.try_get(contract.first +% i) {
             Option::Some(param) => {
                 if i != 0 {
-                    put(inout f, in ", ");
+                    put(inout functions, in ", ");
                 }
                 if param.pass == PASS_INOUT_POINTER {
-                    put(inout f, in "nocapture inout ");
+                    put(inout functions, in "nocapture inout ");
                 } else if param.pass == PASS_POINTER {
-                    put(inout f, in "nocapture in ");
+                    put(inout functions, in "nocapture in ");
                 }
-                put_range(inout f, in source, param.name);
-                put(inout f, in ": ");
+                put_range(inout functions, in source, param.name);
+                put(inout functions, in ": ");
                 if param.pass == PASS_VALUE {
-                    put_scalar(inout f, param.scalar);
+                    put_scalar(inout functions, param.scalar);
                 } else {
-                    match file.layouts.try_get(param.layout) {
-                        Option::Some(layout) => put_range(inout f, in source, layout.name),
+                    match layouts.try_get(param.layout) {
+                        Option::Some(layout) => put_range(inout functions, in source, layout.name),
                         Option::None => {},
                     }
                 }
@@ -1363,14 +1392,13 @@ fn put_function(
             Option::None => {},
         }
     }
-    put(inout f, in ")");
+    put(inout functions, in ")");
     if contract.result != NO_SCALAR {
-        put(inout f, in " -> ForeignVal[");
-        put_scalar(inout f, contract.result);
-        put(inout f, in "]");
+        put(inout functions, in " -> ForeignVal[");
+        put_scalar(inout functions, contract.result);
+        put(inout functions, in "]");
     }
-    put(inout f, in ";\n");
-    file.functions.extend(in f.as_slice());
+    put(inout functions, in ";\n");
 }
 
 fn put_scalar(inout r#out: ChunkSeq[u8], scalar: u64) {
@@ -1427,11 +1455,7 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     for i in 0..file.assembly.references.len() {
         if let Option::Some(r) = file.assembly.references.try_get(i) {
             if !resolves(in file.assembly, r) {
-                refuse(
-                    ERROR_SYMBOL,
-                    r.line,
-                    Range { start: r.source_start, end: r.source_end },
-                );
+                refuse(ERROR_SYMBOL, r.line, Range { start: r.source_start, end: r.source_end });
             }
         }
     }
