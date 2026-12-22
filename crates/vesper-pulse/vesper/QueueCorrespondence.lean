@@ -1259,70 +1259,70 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "EXIT_COMPLETE", "||", "status", "==", "EXIT_CANCELLED", "||", "(status", "==", "EXIT_FAILED",
     "&&", "typed_failures)"])
   guard (resume == [
-    "D:", "Driver](", "inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "event:",
-    "Event", ")", "eff", "[Fail[RuntimeError],", "Ffi[PulseFiber],", "Ffi[PulseSys]]", "{", "let",
-    "task", "=", "event.task;", "let", "mut", "owner", "=", "task_at(in", "rt,", "task);", "if",
-    "owner.phase", "!=", "TASK_LIVE", "{", "record_failure(inout", "rt,", "owner.fiber_id,",
+    "D:", "Driver](", "inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "event:", "Event",
+    ")", "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],", "Ffi[PulseSys]]", "{",
+    "let", "task", "=", "event.task;", "let", "mut", "owner", "=", "task_at(in", "rt,", "task);",
+    "if", "owner.phase", "!=", "TASK_LIVE", "{", "record_failure(inout", "rt,", "owner.fiber_id,",
     "FAILURE_FAULT,", "FAULT_NO_FIBER,", "false);", "return;", "}", "let", "fiber", "=",
-    "owner.fiber;", "let", "created", "=", "PulseFiber::vesper_fiber_word(fiber,", "WORD_STATE)",
-    "==", "STATE_CREATED;", "let", "op", "=", "PulseFiber::vesper_fiber_word(fiber,", "WORD_OP);",
+    "owner.fiber;", "let", "created", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_STATE)",
+    "==", "STATE_CREATED;", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);",
     "let", "(reason,", "point)", "=", "resume_point(created,", "event.kind,", "op);", "if",
     "reason", "!=", "FAULT_NONE", "{", "fault(inout", "rt,", "task,", "reason);", "return;", "}",
-    "let", "cancel", "=", "takes_cancel(", "event.cancelled,", "owner.bound", "&&",
-    "rt.cancelled,", "owner.cancel", "!=", "CANCEL_NONE", ");", "if", "cancel", "{",
-    "owner.cancel", "=", "point;", "set_task(inout", "rt,", "task,", "owner);", "}", "let", "kind",
-    "=", "if", "cancel", "{", "PulseFiber::vesper_fiber_cancel(fiber)", "}", "else", "if",
-    "created", "{", "PulseFiber::vesper_fiber_begin(fiber)", "}", "else", "if", "event.kind", "==",
-    "EVENT_YIELD", "{", "PulseFiber::vesper_fiber_resume(fiber,", "RESUME_VALUE,", "0,",
-    "PARKED_HANDLER)", "}", "else", "{", "deliver_read(inout", "rt,", "task,", "event)", "};",
-    "step(inout", "rt,", "inout", "driver,", "task,", "kind);"])
+    "let", "cancel", "=", "takes_cancel(", "event.cancelled,", "owner.bound", "&&", "rt.cancelled,",
+    "owner.cancel", "!=", "CANCEL_NONE", ");", "if", "cancel", "{", "owner.cancel", "=", "point;",
+    "set_task(inout", "rt,", "task,", "owner);", "}", "let", "kind", "=", "if", "cancel", "{",
+    "fiber_cancel(inout", "rt.fibers,", "fiber)", "}", "else", "if", "created", "{",
+    "fiber_begin(inout", "rt.fibers,", "fiber)", "}", "else", "if", "event.kind", "==",
+    "EVENT_YIELD", "{", "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_VALUE,", "0,",
+    "NONE)", "}", "else", "{", "deliver_read(inout", "rt,", "task,", "event)", "};", "step(inout",
+    "rt,", "inout", "driver,", "task,", "kind);"])
   guard (step == [
     "D:", "Driver](", "inout", "rt:", "NativeRuntime,", "inout", "driver:", "D,", "task:", "u64,",
-    "sink", "kind:", "u64", ")", "eff", "[Fail[RuntimeError],", "Ffi[PulseFiber],",
+    "sink", "kind:", "u64", ")", "eff", "[Fail[RuntimeError],", "Ffi[FiberSys],", "Ffi[Switch],",
     "Ffi[PulseSys]]", "{", "let", "fiber", "=", "task_at(in", "rt,", "task).fiber;", "loop", "{",
-    "if", "kind", "==", "KIND_FAULT", "{", "fault(inout", "rt,", "task,",
-    "FAULT_REJECTED_RESUME);", "return;", "}", "if", "kind", "==", "KIND_EXITED", "{",
-    "exited(inout", "rt,", "task);", "return;", "}", "let", "op", "=",
-    "PulseFiber::vesper_fiber_word(fiber,", "WORD_OP);", "let", "want", "=",
-    "PulseFiber::vesper_fiber_word(fiber,", "WORD_ARG0);", "let", "dest", "=",
-    "PulseFiber::vesper_fiber_word(fiber,", "WORD_ARG1);", "let", "owner", "=", "task_at(in",
+    "if", "kind", "==", "KIND_FAULT", "{", "fault(inout", "rt,", "task,", "FAULT_REJECTED_RESUME);",
+    "return;", "}", "if", "kind", "==", "KIND_EXITED", "{", "exited(inout", "rt,", "task);",
+    "return;", "}", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);", "let",
+    "want", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG0);", "let", "dest", "=",
+    "fiber_word(in", "rt.fibers,", "fiber,", "WORD_ARG1);", "let", "owner", "=", "task_at(in",
     "rt,", "task);", "let", "mut", "errno", "=", "ENOSYS;", "if", "op", "==", "OP_YIELD", "{",
     "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_YIELD,", "cancelled:", "false,", "errno:",
     "0,", "start:", "0,", "len:", "0", "});", "return;", "}", "if", "op", "==", "OP_READ", "{",
     "if", "want", ">", "MAX_READ", "{", "errno", "=", "EINVAL;", "}", "else", "if",
     "!owner.has_file", "{", "errno", "=", "EBADF;", "}", "else", "{", "let", "frame", "=",
-    "PulseFiber::vesper_fiber_word(fiber,", "WORD_DATA_LEN);", "if", "dest", ">", "frame", "||",
+    "fiber_word(in", "rt.fibers,", "fiber,", "WORD_DATA_LEN);", "if", "dest", ">", "frame", "||",
     "want", ">", "frame", "-%", "dest", "{", "errno", "=", "EFAULT;", "}", "else", "{", "let",
     "refused", "=", "driver.submit(Request", "{", "task,", "file:", "owner.file,", "offset:",
     "owner.read_offset,", "len:", "want", "});", "if", "refused", "!=", "0", "{",
     "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,", "cancelled:", "false,", "errno:",
     "refused,", "start:", "0,", "len:", "0", "});", "}", "return;", "}", "}", "}", "kind", "=",
-    "PulseFiber::vesper_fiber_resume(fiber,", "RESUME_ERROR,", "errno,", "PARKED_HANDLER);", "}"])
+    "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "NONE);", "}"])
   guard (cancel == [
     "{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
     "self.id(),", "status:", "exit::CANCELLED,", "result:", "0,", "data:",
     "self.data.bytes().to_vec(),", "parks:", "0,", "data_relocations:", "self.data.relocations(),",
     "}"])
-  let     "inout" :: "rt:" :: "NativeRuntime," :: "task:" :: "u64)" :: "eff" :: "[Fail[RuntimeError]," ::
-    "Ffi[PulseFiber]]" :: "{" :: "let" :: "mut" :: "ended" :: "=" :: "task_at(in" :: "rt," ::
-    "task);" :: "let" :: "fiber" :: "=" :: "ended.fiber;" :: "let" :: "status" :: "=" ::
-    "PulseFiber::vesper_fiber_word(fiber," :: "WORD_EXIT_STATUS);" :: "let" :: "result" :: "=" ::
-    "PulseFiber::vesper_fiber_word(fiber," :: "WORD_RESULT);" :: "let" :: "parks" :: "=" ::
-    "PulseFiber::vesper_fiber_word(fiber," :: "WORD_PARKS);" :: "if" :: "ended.bound" :: "{" ::
-    "match" :: "take_held(inout" :: "rt," :: "task)" :: "{" :: "Option::Some(entry)" :: "=>" ::
-    "escrow_finish(" :: "inout" :: "rt.pool," :: "sink" :: "entry.lease," :: "status" :: "==" ::
-    "EXIT_COMPLETE," :: "ended.cancel" :: "!=" :: "CANCEL_NONE" :: ")," :: "Option::None" ::
-    "=>" :: "{}" :: "}" :: "rt.records.push(TaskRecord" :: "{" :: "fiber_id:" ::
-    "ended.fiber_id," :: "status," :: "result," :: "cancelled:" :: "ended.cancel," :: "parks" ::
-    "});" :: "}" :: "if" :: "exit_completes(status," :: "ended.typed_failures)" :: "{" :: normal ::
-    "rt," :: "fiber," :: "status," :: "result);" :: "}" :: "else" :: "if" :: "status" :: "==" ::
-    "EXIT_FAILED" :: "{" :: untyped :: "rt," :: "ended.fiber_id," :: "FAILURE_EXIT," ::
-    "result," :: "false);" :: "}" :: "else" :: "{" :: unknown ::
+  let "inout" :: "rt:" :: "NativeRuntime," :: "task:" :: "u64)" :: "eff" ::
+    "[Fail[RuntimeError]," :: "Ffi[FiberSys]," :: "Ffi[Switch]]" :: "{" :: "let" :: "mut" ::
+    "ended" :: "=" :: "task_at(in" :: "rt," :: "task);" :: "let" :: "fiber" :: "=" ::
+    "ended.fiber;" :: "let" :: "status" :: "=" :: "fiber_word(in" :: "rt.fibers," :: "fiber," ::
+    "WORD_EXIT_STATUS);" :: "let" :: "result" :: "=" :: "fiber_word(in" :: "rt.fibers," ::
+    "fiber," :: "WORD_RESULT);" :: "let" :: "parks" :: "=" :: "fiber_word(in" :: "rt.fibers," ::
+    "fiber," :: "WORD_PARKS);" :: "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" ::
+    "rt," :: "task)" :: "{" :: "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" ::
+    "rt.pool," :: "sink" :: "entry.lease," :: "status" :: "==" :: "EXIT_COMPLETE," ::
+    "ended.cancel" :: "!=" :: "CANCEL_NONE" :: ")," :: "Option::None" :: "=>" :: "{}" :: "}" ::
+    "rt.records.push(TaskRecord" :: "{" :: "fiber_id:" :: "ended.fiber_id," :: "status," ::
+    "result," :: "cancelled:" :: "ended.cancel," :: "parks" :: "});" :: "}" :: "if" ::
+    "exit_completes(status," :: "ended.typed_failures)" :: "{" :: normal :: "rt," :: "fiber," ::
+    "status," :: "result);" :: "}" :: "else" :: "if" :: "status" :: "==" :: "EXIT_FAILED" :: "{" ::
+    untyped :: "rt," :: "ended.fiber_id," :: "FAILURE_EXIT," :: "result," :: "false);" :: "}" ::
+    "else" :: "{" :: unknown ::
     rest := exited | none
   guard (rest == [
     "rt,", "ended.fiber_id,", "FAILURE_ABI,", "status,", "false);", "}", "ended.phase", "=",
     "TASK_ENDED;", "ended.bound", "=", "false;", "ended.leased", "=", "false;", "set_task(inout",
-    "rt,", "task,", "ended);", "let", "_", "=", "PulseFiber::vesper_fiber_destroy(fiber);"])
+    "rt,", "task,", "ended);", "let", "_", "=", "fiber_destroy(inout", "rt.fibers,", "fiber);"])
   return ⟨← parseRoute normal, ← parseRoute normal, ← parseRoute untyped, ← parseRoute unknown⟩
 
 def handler : Handler := ⟨.complete, .complete, .failed, .failed⟩
@@ -1333,7 +1333,7 @@ theorem missing_record :
     parseHandler (taskBodies.map (·.erase "rt.records.push(TaskRecord")) = none := by decide +kernel
 
 theorem missing_cancel :
-    parseHandler (taskBodies.map (·.erase "PulseFiber::vesper_fiber_cancel(fiber)")) = none := by
+    parseHandler (taskBodies.map (·.erase "fiber_cancel(inout")) = none := by
   decide +kernel
 
 def Handler.route (h : Handler) (typed : Bool) (status : UInt64) : Route :=
