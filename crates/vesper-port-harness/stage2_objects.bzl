@@ -24,7 +24,6 @@ STAGE2_OBJECTS = [
     "ebpf",
     "flux",
     "fnptrs",
-    "forge",
     "h3",
     "hybrid_native_backend",
     "highlight",

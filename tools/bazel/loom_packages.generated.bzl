@@ -121,6 +121,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-fmt",
     "packages/vesper-forge",
     "packages/vesper-forge-engine",
+    "packages/vesper-forge-kernels",
     "packages/vesper-forge-runner",
     "packages/vesper-forge-runner/kernels",
     "packages/vesper-front",
