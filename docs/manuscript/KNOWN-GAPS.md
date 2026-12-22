@@ -154,7 +154,7 @@ and emitted machine code remains open.
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open. Semantic
-`Linear PlaceIR` edge tokens (`E0414`), pointer-threshold beta-inlining,
+`Linear PlaceIR` edge tokens (`E0414`),
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
 unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
 per-chunk reference-counted supports remain open between the specification and
@@ -167,8 +167,7 @@ function's type parameters (`E0633`). `FunctionalBehavior` proves properties of
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
-them. `@vesper/lean-extract`,
-`@vesper/place-ir` (`E0414`), `@vesper/ir-inline` and `@vesper/sugar`
+them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
 (`E0412`) hold functions for these rules that no compiler stage calls.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
