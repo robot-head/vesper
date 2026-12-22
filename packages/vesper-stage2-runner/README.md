@@ -1,35 +1,46 @@
-# vesper-stage2-runner
+# @vesper/stage2-runner
 
-A native host that runs a Stage 2 core module on shared memories and WASI
-threads.
+A native Linux host that runs a Stage 2 core module on shared memories and
+WASI threads. It is a Vesper program over the Wasmtime C API
+(`@vesper/wasmtime`).
 
 ## How Stage 2 runs as a core module
 
 Stage 2 is a WASI 0.2 component, and `wasmtime run -S threads` forces
 preview2 off, so the pinned CLI cannot run it with threads. But the first core
 module of a component needs nothing from the component model. The seed's
-(`bootstrap/stage2-seed/stage2.wasm`) imports exactly 22 functions, all
+(`bootstrap/stage2-seed/stage2.wasm`) imports only
 canonical-ABI-lowered WASI 0.2 calls (`wasi:cli/environment`, `wasi:cli/stdout`,
 `wasi:cli/stderr`, `wasi:io/streams`, `wasi:filesystem/preopens` and
 `wasi:filesystem/types`), plain core functions that write results through a
-return pointer. `src/wasi.rs` serves them natively, so the runner takes the
-core module out of the component (`component::first_core_module`) or a bare
-core module (`VESPER_STAGE2_CORE=1`) and runs it itself.
-
-`tests/seed_core.rs` runs the seed both ways, as a component under
-`wasmtime-wasi` and as a core module here, and compares the bytes it writes.
-With `VESPER_STAGE2_RUNNER_FULL=1` it builds `@vesper/stage2` itself both
-ways: identical.
+return pointer. `src/wasi.ves` serves them natively, so the runner takes the
+core module out of the component, or a bare core module
+(`VESPER_STAGE2_CORE=1`), and runs it itself.
 
 The runner links no Vesper native code generator: Stage 2 builders generate
 code with the SH7 backend inside the guest, and a module that imports
-`vesper:cranelift/vcl` fails to link. Wasmtime's own Cranelift backend
-executes the Wasm.
+anything the runner does not serve fails to link. Wasmtime's own Cranelift
+backend compiles the Wasm.
+
+## Building and testing
+
+```sh
+aspect bootstrap stage2 -- build-runner
+aspect acceptance test-stage2-runner --seed
+```
+
+`build-runner` writes `target/stage2-runner/vesper-stage2-runner` with the
+pinned `libwasmtime.so` in `target/stage2-runner/lib`; run it with that
+directory on `LD_LIBRARY_PATH`. `test-stage2-runner` builds the runner and
+runs it on the modules under `tests/wasmtime/stage2-runner`. With `--seed` it
+also runs the seed both ways, as a component under the Wasmtime CLI and as a
+core module here, on corpus programs and on `@vesper/stage2` itself, and
+compares the bytes written.
 
 ## Threads
 
-- memory 0 (`env.mem_world`, shared): the 4 KiB `ThreadCtl` page (`ctl`),
-  then the packed sources (`sources::preload`) and frozen tables.
+- memory 0 (`env.mem_world`, shared): the 4 KiB control page (`src/signal.ves`),
+  then what the guest keeps there.
 - memory 1 (`env.mem_slabs`, shared): the slab pool; `env.vesper_mem_decommit`
   releases a page range back to the OS (zero on the next touch).
 - A module with a single shared memory imports it as `env.memory`: the runner
@@ -49,14 +60,13 @@ executes the Wasm.
   before thread 0 parks is not lost. Guest code that parks on any other
   address must use a finite timeout.
 - The epoch checks that make the stop possible cost about a fifth of the
-  module's speed, so
-  `--no-epoch-interrupts` (`RunOptions::epoch_interrupts = false`) compiles
-  the module without them. A trap then still wakes thread 0 and fails the run,
+  module's speed, so `--no-epoch-interrupts` compiles the module without them. A trap then still wakes thread 0 and fails the run,
   but threads that are running Wasm stop only when their current job returns. The
   host also sets the pool's stop word and bumps the epoch word at shutdown, as
   `vesper_pool_stop` does, so parked pool workers leave after a trap too.
 - When thread 0 returns, the host sets `CTL_SHUTDOWN`, wakes the futex words
-  and waits `SHUTDOWN_GRACE_MS` for workers to return before interrupting them.
+  and waits `SHUTDOWN_GRACE_MILLIS` for workers to return before interrupting
+  them.
 
 ```sh
 vesper-stage2-runner --report --dir "$PWD=." --dir /tmp/out=/out \
@@ -65,23 +75,26 @@ vesper-stage2-runner --report --dir "$PWD=." --dir /tmp/out=/out \
 
 ## Running a builder
 
-Run a builder:
-
 ```sh
 vesper-stage2-runner --report --memory-reservation 17179869184 \
   --env VESPER_STAGE2_HEAP_PAGES=131072 --dir "$OUT=/w" \
-  port-builder.wasm port-builder /w/in aegis x86_64-unknown-linux-gnu \
+  port-builder.wasm /w/in aegis x86_64-unknown-linux-gnu \
   /w/aegis.o /w/aegis.iface /w/aegis.binding /w/vesper_aegis.status
 ```
 
-`tests/builder.rs` does this for `packages/vesper-aegis` and compares with the
-component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
-and a `wasmtime` on the PATH or `VESPER_WASMTIME`; skipped otherwise). Under
-Bazel its `test/builder` target (tag `stage2_builder`) runs the threaded
-builder of `//:port_builder_threaded` against `//:port_builder`.
+To check a builder, pass it and the same builder as a component:
+
+```sh
+aspect acceptance test-stage2-runner --port-builder builder-threaded.wasm --composed builder.wasm
+```
+
+The task builds `packages/vesper-aegis` twice on the runner and once with the
+component under the Wasmtime CLI, and compares the object, interface and
+binding. `//:port_builder_threaded` and `//:port_builder` are those two
+builders.
 
 Epoch interruption (needed so a trap in one thread stops the others) costs
-about 20% of single-threaded speed, so the engine enables it only for modules
+about 20% of single-threaded speed, so the runner enables it only for modules
 that import `wasi.thread-spawn`.
 
 ## Checking compiler bootstrap across worker counts
@@ -90,7 +103,7 @@ From the repository root with Wasmtime on PATH and the seed materialized
 by Git LFS, run
 
 ```sh
-cargo build --locked --release -p vesper-stage2-runner
+aspect bootstrap stage2 -- build-runner
 aspect bootstrap stage2 -- worker-bootstrap bootstrap/stage2-seed/stage2.wasm 4 target/bootstrap-four
 ```
 
@@ -160,21 +173,20 @@ runner to compile the new file and run it with the same engine settings.
 Only use this option with a trusted compiler and build directory.
 The bootstrap task checks both the Wasm and the symbol files.
 
-On Linux, `worker-bootstrap` passes `--huge-pages` to request transparent
+`worker-bootstrap` passes `--huge-pages` to request transparent
 huge pages as the shared heap grows. The kernel can decline the request.
 This can reduce page faults and increase resident memory. Set
-`VESPER_STAGE2_HUGE_PAGES=0` to disable it. The flag has no effect on
-other platforms.
+`VESPER_STAGE2_HUGE_PAGES=0` to disable it.
 
 `--report` prints one record per execution. `elapsed_ms` includes engine
 setup and JIT compilation or cache loading (`compile_ms`). The second record includes a
-new compilation only when `--next-stage` reads different bytes. On Unix,
+new compilation only when `--next-stage` reads different bytes.
 `compile_cpu_ms` and `execution_cpu_ms` count process
 CPU time for compilation and execution separately. Divide
 `execution_cpu_ms` by `elapsed_ms - compile_ms` for average cores used.
 Peak RSS is the process high-water mark across both builds.
 `--sample-ms 150` reports cumulative execution time and CPU time about
-every 150 ms, plus current RSS on Linux. Differences between consecutive
+every 150 ms, plus current RSS. Differences between consecutive
 samples within a build show how core use varies during execution.
 
 ## Building a module that uses the threads
