@@ -1,0 +1,592 @@
+// The functions of a `sys module`, as the two things a package loader mounts
+// for them: the foreign library the backends call, and a wrapper per function
+// in the module `sys::<name>`. The library takes the module's name, so a
+// function performs `Ffi[<name>]`.
+//
+// A function is mountable when it takes plain numbers (integers, floats and
+// `bool`) and returns an integer, a float or `Unit`. An error contract turns
+// the C result into `Result[_, OsError]` in the wrapper. Anything else is
+// refused.
+use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
+use self::module_eval::divide;
+use self::module_ir::{
+    SYS_NONE,
+    SysErrorContract,
+    SysExpr,
+    SysExprKind,
+    SysFun,
+    SysInt,
+    SysLengthUnit,
+    SysLink,
+    SysLinkKind,
+    SysMode,
+    SysModuleIr,
+    SysName,
+    SysParameter,
+    SysScalar,
+    SysTypeKind,
+    const_at,
+    expr_at,
+    fun_at,
+    no_name,
+    no_span,
+    param_at,
+    type_at,
+};
+use self::module_target::scalar_name;
+
+// The zero digest of a library the system provides.
+const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
+
+// The marks a loader replaces with the selected target's triple and ABI.
+const TARGET_MARK: Str = "@TARGET@";
+const ABI_MARK: Str = "@ABI@";
+
+// The names a predicate gives the C result and the OS error code.
+const RESULT_NAME: Str = "ret";
+const ERRNO_NAME: Str = "errno";
+
+// A wrapper's locals: the C result, the code as the library returns it, and
+// the code as `OsError` holds it.
+const RESULT_LOCAL: Str = "ret";
+const WORD_LOCAL: Str = "os_word";
+const CODE_LOCAL: Str = "os_code";
+
+// The least `neg_errno` result that carries an error code.
+const NEG_ERRNO_FLOOR: Str = "-4095";
+
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+
+fn put(inout text_out: ChunkSeq[u8], in text: Str) {
+    text_out.extend(in text.as_bytes());
+}
+
+fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+fn put_quoted(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put(inout text_out, "\"");
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, "\"");
+}
+
+fn put_number(inout text_out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL {
+        let (higher, _digit) = divide(value, DECIMAL);
+        put_number(inout text_out, higher);
+    }
+    let (_higher, digit) = divide(value, DECIMAL);
+    text_out.push(ASCII_ZERO +% wrapping_u8(digit));
+}
+
+pub fn put_integer(inout text_out: ChunkSeq[u8], value: SysInt) {
+    if value.negative {
+        put(inout text_out, "-");
+    }
+    put_number(inout text_out, value.magnitude);
+}
+
+fn named(in ir: SysModuleIr, name: SysName, in text: Str) -> bool {
+    ir.arena[name.start..name.end].eq(in text.as_bytes())
+}
+
+// A type as a library or a wrapper spells it.
+copy enum Spelled {
+    SpInteger(SysScalar),
+    SpFloat32,
+    SpFloat64,
+    SpBool,
+    SpUnit,
+    // Not a type the library takes.
+    SpOther,
+}
+
+fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
+    match spelled {
+        Spelled::SpInteger(scalar) => put(inout text_out, scalar_name(scalar)),
+        Spelled::SpFloat32 => put(inout text_out, "f32"),
+        Spelled::SpFloat64 => put(inout text_out, "f64"),
+        Spelled::SpBool => put(inout text_out, "bool"),
+        Spelled::SpUnit => put(inout text_out, "Unit"),
+        Spelled::SpOther => (),
+    }
+}
+
+// The type the wrapper spells a value of `ty` as.
+fn wrapper_type(in ir: SysModuleIr, ty: u64) -> Spelled {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => Spelled::SpInteger(node.scalar),
+        SysTypeKind::YtFloat32 => Spelled::SpFloat32,
+        SysTypeKind::YtFloat64 => Spelled::SpFloat64,
+        SysTypeKind::YtBool => Spelled::SpBool,
+        // A `BOOL` only an error predicate reads.
+        SysTypeKind::YtCBool32 => Spelled::SpInteger(SysScalar::YcI32),
+        SysTypeKind::YtUnit => Spelled::SpUnit,
+        _ => Spelled::SpOther,
+    }
+}
+
+// The type the library spells a value of `ty` as. The library has no `isize`;
+// pointers are 64 bits where it loads.
+fn library_type(in ir: SysModuleIr, ty: u64) -> Spelled {
+    match wrapper_type(in ir, ty) {
+        Spelled::SpInteger(SysScalar::YcIsize) => Spelled::SpInteger(SysScalar::YcI64),
+        spelled => spelled,
+    }
+}
+
+fn takes(spelled: Spelled) -> bool {
+    match spelled {
+        Spelled::SpOther => false,
+        _ => true,
+    }
+}
+
+fn is_unit(in ir: SysModuleIr, ty: u64) -> bool {
+    type_at(in ir, ty).kind == SysTypeKind::YtUnit
+}
+
+fn is_c_bool(in ir: SysModuleIr, ty: u64) -> bool {
+    type_at(in ir, ty).kind == SysTypeKind::YtCBool32
+}
+
+// Whether a library value of type `from` reads as `to` unchanged.
+fn same_spelling(from: Spelled, to: Spelled) -> bool {
+    match (from, to) {
+        (Spelled::SpInteger(a), Spelled::SpInteger(b)) =>
+            scalar_name(a).as_bytes().eq(in scalar_name(b).as_bytes()),
+        _ => true,
+    }
+}
+
+// Writes the start of the conversion of a `from` value to `to`, and answers
+// whether it needs a closing parenthesis.
+fn put_conversion(inout text_out: ChunkSeq[u8], from: Spelled, to: Spelled) -> bool {
+    if same_spelling(from, to) {
+        return false;
+    }
+    put(inout text_out, "wrapping_");
+    put_spelled(inout text_out, to);
+    put(inout text_out, "(");
+    true
+}
+
+// Whether the library reports the OS error code beside the result.
+fn reads_errno(contract: SysErrorContract) -> bool {
+    contract == SysErrorContract::YeErrno || contract == SysErrorContract::YeWin32Error
+}
+
+// The type of the word C returns: `raw`, else the result.
+fn word_type(fun: SysFun) -> u64 {
+    if fun.raw != SYS_NONE {
+        fun.raw
+    } else {
+        fun.result
+    }
+}
+
+// The library's spelling of the C result.
+fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => Spelled::SpInteger(SysScalar::YcI32),
+        SysErrorContract::YeNegErrno => Spelled::SpInteger(SysScalar::YcI64),
+        _ => library_type(in ir, word_type(fun)),
+    }
+}
+
+// The spelling of the value a successful call gives.
+fn ok_type(in ir: SysModuleIr, fun: SysFun) -> Spelled {
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => Spelled::SpUnit,
+        SysErrorContract::YeNegErrno => Spelled::SpInteger(SysScalar::YcUsize),
+        _ => wrapper_type(in ir, fun.result),
+    }
+}
+
+// Writes the operator of a binary expression, and answers false for a form a
+// wrapper cannot hold.
+fn put_operator(inout text_out: ChunkSeq[u8], kind: SysExprKind) -> bool {
+    match kind {
+        SysExprKind::YxAdd => put(inout text_out, " + "),
+        SysExprKind::YxSub => put(inout text_out, " - "),
+        SysExprKind::YxMul => put(inout text_out, " * "),
+        SysExprKind::YxBitAnd => put(inout text_out, " & "),
+        SysExprKind::YxBitOr => put(inout text_out, " | "),
+        SysExprKind::YxBitXor => put(inout text_out, " ^ "),
+        SysExprKind::YxEq => put(inout text_out, " == "),
+        SysExprKind::YxNe => put(inout text_out, " != "),
+        SysExprKind::YxLt => put(inout text_out, " < "),
+        SysExprKind::YxLe => put(inout text_out, " <= "),
+        SysExprKind::YxGt => put(inout text_out, " > "),
+        SysExprKind::YxGe => put(inout text_out, " >= "),
+        SysExprKind::YxAnd => put(inout text_out, " && "),
+        SysExprKind::YxOr => put(inout text_out, " || "),
+        _ => return false,
+    }
+    true
+}
+
+fn find_constant(in ir: SysModuleIr, name: SysName) -> Option[SysInt] {
+    for i in 0..ir.consts.len() {
+        let item = const_at(in ir, i);
+        if ir.arena[item.name.start..item.name.end].eq(in ir.arena[name.start..name.end]) {
+            return Option::Some(item.value);
+        }
+    }
+    Option::None
+}
+
+// Writes an error predicate as a wrapper reads it, and answers false for a
+// form the wrapper cannot hold.
+fn put_predicate(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxLiteral => put_number(inout text_out, node.value),
+        SysExprKind::YxIdent => return put_operand(inout text_out, in ir, fun, node),
+        SysExprKind::YxNegate => return put_unary(inout text_out, in ir, fun, node, in "-"),
+        SysExprKind::YxInvert => return put_unary(inout text_out, in ir, fun, node, in "~"),
+        SysExprKind::YxNot => return put_unary(inout text_out, in ir, fun, node, in "!"),
+        _ => {
+            put(inout text_out, "(");
+            if !put_predicate(inout text_out, in ir, fun, node.lhs)
+                || !put_operator(inout text_out, node.kind)
+            {
+                return false;
+            }
+            if !put_predicate(inout text_out, in ir, fun, node.rhs) {
+                return false;
+            }
+            put(inout text_out, ")");
+        },
+    }
+    true
+}
+
+fn put_unary(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    node: SysExpr,
+    in operator: Str,
+) -> bool {
+    put(inout text_out, operator);
+    put(inout text_out, "(");
+    let written = put_predicate(inout text_out, in ir, fun, node.lhs);
+    put(inout text_out, ")");
+    written
+}
+
+// A name in a predicate: the C result, the error code, a constant or a
+// parameter.
+fn put_operand(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    node: SysExpr,
+) -> bool {
+    if named(in ir, node.name, in RESULT_NAME) {
+        if is_c_bool(in ir, word_type(fun)) {
+            put(inout text_out, "(");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " != 0)");
+        } else {
+            put(inout text_out, RESULT_LOCAL);
+        }
+    } else if named(in ir, node.name, in ERRNO_NAME) {
+        put(inout text_out, CODE_LOCAL);
+    } else {
+        match find_constant(in ir, node.name) {
+            Option::Some(value) => put_integer(inout text_out, value),
+            Option::None => put_name(inout text_out, in ir, node.name),
+        }
+    }
+    true
+}
+
+fn parameter_mountable(in ir: SysModuleIr, param: SysParameter) -> bool {
+    let plain = (param.mode == SysMode::YmUnmoded || param.mode == SysMode::YmIn)
+        && param.length == SysLengthUnit::YnUncoupled
+        && param.userdata_param == SYS_NONE
+        && param.map_length_param == SYS_NONE
+        && !param.retains
+        && !param.once
+        && !param.map_base;
+    plain
+        && !is_c_bool(in ir, param.ty)
+        && !is_unit(in ir, param.ty)
+        && takes(library_type(in ir, param.ty))
+}
+
+fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
+    if fun.zero_first || (!is_unit(in ir, fun.result) && is_c_bool(in ir, fun.result)) {
+        return false;
+    }
+    let result = library_result(in ir, fun);
+    if !takes(result) || !takes(ok_type(in ir, fun)) {
+        return false;
+    }
+    if !reads_errno(fun.contract) {
+        return true;
+    }
+    // The library gives the error code beside a result, so a `Unit` call
+    // names the word C returns.
+    let mut predicate = ChunkSeq::new[u8]();
+    match result {
+        Spelled::SpUnit => false,
+        _ => put_predicate(inout predicate, in ir, fun, fun.when),
+    }
+}
+
+fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
+    let plain = fun.group == SYS_NONE
+        && fun.variadic_from == SYS_NONE
+        && fun.slot_expr == SYS_NONE
+        && !fun.optional
+        && contract_mountable(in ir, fun);
+    if !plain {
+        return refuse_name(SysRefusal::YrUnsupportedFunction, fun.span, fun.name);
+    }
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if !parameter_mountable(in ir, param) {
+            return refuse_name(SysRefusal::YrUnsupportedFunction, param.span, param.name);
+        }
+    }
+}
+
+// The one library the functions link with.
+fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
+    if ir.links.len() != 1 {
+        return refuse(SysRefusal::YrUnsupportedLink, no_span());
+    }
+    let none = SysLink {
+        kind: SysLinkKind::YlNoLink,
+        name: no_name(),
+        pkg_config: no_name(),
+        soname: no_name(),
+        span: no_span(),
+    };
+    let link = ir.links.try_get(0).unwrap_or(none);
+    let loaded = link.kind == SysLinkKind::YlSystem || link.kind == SysLinkKind::YlDynamic;
+    if !loaded || link.name.start == link.name.end {
+        return refuse(SysRefusal::YrUnsupportedLink, link.span);
+    }
+    link
+}
+
+fn put_library_function(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    put(inout text_out, "    ");
+    if fun.link_name.start != fun.link_name.end {
+        put(inout text_out, "@link_name(");
+        put_quoted(inout text_out, in ir, fun.link_name);
+        put(inout text_out, ") ");
+    }
+    put(inout text_out, "fn ");
+    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, "(");
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if i != fun.params.start {
+            put(inout text_out, ", ");
+        }
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        put_spelled(inout text_out, library_type(in ir, param.ty));
+    }
+    put(inout text_out, ") -> ForeignVal[");
+    put_spelled(inout text_out, library_result(in ir, fun));
+    put(inout text_out, "]");
+    if reads_errno(fun.contract) {
+        put(inout text_out, " errno");
+    }
+    put(inout text_out, ";\n");
+}
+
+// The library of the module `module`: empty when it declares no function.
+pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[ModuleError]] {
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if ir.funs.is_empty() {
+        return text_out;
+    }
+    let link = library_link(in ir);
+    put(inout text_out, "sys library ");
+    text_out.extend(in module);
+    put(inout text_out, " (\n    target = \"");
+    put(inout text_out, TARGET_MARK);
+    put(inout text_out, "\", abi = \"");
+    put(inout text_out, ABI_MARK);
+    put(inout text_out, "\",\n    link = \"dynamic\", name = ");
+    put_quoted(inout text_out, in ir, link.name);
+    put(inout text_out, ",\n    artifact = \"");
+    put(inout text_out, UNPINNED_ARTIFACT);
+    put(inout text_out, "\"\n) {\n");
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        check_function(in ir, fun);
+        put_library_function(inout text_out, in ir, fun);
+    }
+    put(inout text_out, "}\n");
+    text_out
+}
+
+// `name::fun(args)`, each argument converted to the library's type.
+fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in module: Slice[u8]) {
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, "(");
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        if i != fun.params.start {
+            put(inout text_out, ", ");
+        }
+        let from = wrapper_type(in ir, param.ty);
+        let to = library_type(in ir, param.ty);
+        let converted = put_conversion(inout text_out, from, to);
+        put_name(inout text_out, in ir, param.name);
+        if converted {
+            put(inout text_out, ")");
+        }
+    }
+    put(inout text_out, ")");
+}
+
+fn put_total_body(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    ");
+    let from = library_result(in ir, fun);
+    let converted = put_conversion(inout text_out, from, ok_type(in ir, fun));
+    put_call(inout text_out, in ir, fun, in module);
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "\n");
+}
+
+// The body of a wrapper with an error contract.
+fn put_checked_body(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    let ");
+    if reads_errno(fun.contract) {
+        put(inout text_out, "(");
+        put(inout text_out, RESULT_LOCAL);
+        put(inout text_out, ", ");
+        put(inout text_out, WORD_LOCAL);
+        put(inout text_out, ")");
+    } else {
+        put(inout text_out, RESULT_LOCAL);
+    }
+    put(inout text_out, " = ");
+    put_call(inout text_out, in ir, fun, in module);
+    put(inout text_out, ";\n");
+    if reads_errno(fun.contract) {
+        put(inout text_out, "    let ");
+        put(inout text_out, CODE_LOCAL);
+        put(inout text_out, " = wrapping_i32(");
+        put(inout text_out, WORD_LOCAL);
+        put(inout text_out, ");\n");
+    }
+    put(inout text_out, "    if ");
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => {
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " != 0");
+        },
+        SysErrorContract::YeNegErrno => {
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " < 0 && ");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " >= ");
+            put(inout text_out, NEG_ERRNO_FLOOR);
+        },
+        _ => {
+            let _ = put_predicate(inout text_out, in ir, fun, fun.when);
+        },
+    }
+    put(inout text_out, " {\n        Result::Err(OsError { code: ");
+    match fun.contract {
+        SysErrorContract::YeDirectErrno => put(inout text_out, RESULT_LOCAL),
+        SysErrorContract::YeNegErrno => {
+            put(inout text_out, "wrapping_i32(wrapping_neg_i64(");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, "))");
+        },
+        _ => put(inout text_out, CODE_LOCAL),
+    }
+    put(inout text_out, " })\n    } else {\n        Result::Ok(");
+    match ok_type(in ir, fun) {
+        Spelled::SpUnit => put(inout text_out, "()"),
+        to => {
+            let from = library_result(in ir, fun);
+            let converted = put_conversion(inout text_out, from, to);
+            put(inout text_out, RESULT_LOCAL);
+            if converted {
+                put(inout text_out, ")");
+            }
+        },
+    }
+    put(inout text_out, ")\n    }\n");
+}
+
+// Whether a wrapper of `ir` returns `Result[_, OsError]`.
+pub fn returns_os_errors(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if fun_at(in ir, i).contract != SysErrorContract::YeTotal {
+            return true;
+        }
+    }
+    false
+}
+
+// The wrapper of each function, which `sys::<module>` exports. Only for a
+// module whose `library_source` succeeds.
+pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module: Slice[u8]) {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        let total = fun.contract == SysErrorContract::YeTotal;
+        put(inout text_out, "pub fn ");
+        put_name(inout text_out, in ir, fun.name);
+        put(inout text_out, "(");
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            let param = param_at(in ir, j);
+            if j != fun.params.start {
+                put(inout text_out, ", ");
+            }
+            put_name(inout text_out, in ir, param.name);
+            put(inout text_out, ": ");
+            put_spelled(inout text_out, wrapper_type(in ir, param.ty));
+        }
+        put(inout text_out, ")");
+        match ok_type(in ir, fun) {
+            Spelled::SpUnit => if !total {
+                put(inout text_out, " -> Result[(), OsError]");
+            },
+            ok => {
+                put(inout text_out, if total { " -> " } else { " -> Result[" });
+                put_spelled(inout text_out, ok);
+                put(inout text_out, if total { "" } else { ", OsError]" });
+            },
+        }
+        put(inout text_out, " eff [Ffi[");
+        text_out.extend(in module);
+        put(inout text_out, "]] {\n");
+        if total {
+            put_total_body(inout text_out, in ir, fun, in module);
+        } else {
+            put_checked_body(inout text_out, in ir, fun, in module);
+        }
+        put(inout text_out, "}\n");
+    }
+}
