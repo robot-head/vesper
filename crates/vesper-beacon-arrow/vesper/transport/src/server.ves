@@ -6,9 +6,9 @@ use @vesper/beacon-arrow-grpc::{
     WAIT_ADMISSION,
     WAIT_CREDIT,
     call_admission,
+    call_close_stream,
     call_compression,
     call_drain,
-    call_dynamic,
     call_feed,
     call_feed_authorized,
     call_finish,
@@ -18,10 +18,12 @@ use @vesper/beacon-arrow-grpc::{
     call_next,
     call_open,
     call_peer_ended,
-    call_reopen,
     call_reply,
     call_replying,
+    call_select,
+    call_serve,
     call_service,
+    call_stream_ids,
     call_take_message,
     call_unary,
 };
@@ -166,7 +168,6 @@ pub struct Arrival {
 struct Peer {
     fd: i32,
     call: Call,
-    decoder: Decoder,
     // HTTP/2 frames not yet on the wire.
     pending: ChunkSeq[u8],
     // What the socket has to carry: `pending`, sealed on a secure
@@ -175,6 +176,19 @@ struct Peer {
     sent: u64,
     secure: bool,
     tls: TlsServer,
+    // The open streams, and where they wait while each is served.
+    streams: ChunkSeq[PeerStream],
+    turns: ChunkSeq[PeerStream],
+    ids: ChunkSeq[u32],
+    // A stream waits for queue space, and every reply has left.
+    holding: bool,
+    flushed: bool,
+    dead: bool,
+}
+
+struct PeerStream {
+    id: u32,
+    decoder: Decoder,
     // The batch waiting for queue space, or the status of a rejected one.
     holding: bool,
     held: ChunkSeq[Arrival],
@@ -186,7 +200,21 @@ struct Peer {
     request: ChunkSeq[u8],
     // Trailers follow once the queued reply leaves.
     finishing: bool,
-    dead: bool,
+}
+
+fn peer_stream(id: u32, limits: DecodeLimits) -> PeerStream {
+    PeerStream {
+        id,
+        decoder: decoder_new(limits),
+        holding: false,
+        held: ChunkSeq::new[Arrival](),
+        held_id: 0,
+        reason: ChunkSeq::new[u8](),
+        since_ms: 0,
+        taken: false,
+        request: ChunkSeq::new[u8](),
+        finishing: false,
+    }
 }
 
 pub struct Receiver {
@@ -259,24 +287,20 @@ pub fn receiver_take(inout r.{arrived, ready}: Receiver) -> Option[Arrival] {
 
 fn peer_new(fd: i32, in config: ReceiverConfig, now_secs: u64) -> Peer {
     // Clients index header fields before they read our settings.
-    let mut call = call_dynamic(config.max_message, true);
+    let mut call = call_serve(config.max_message);
     Peer {
         fd,
         call,
-        decoder: decoder_new(config.limits),
         pending: ChunkSeq::new[u8](),
         wire: ChunkSeq::new[u8](),
         sent: 0,
         secure: config.secure,
         tls: tls_server(now_secs),
+        streams: ChunkSeq::new[PeerStream](),
+        turns: ChunkSeq::new[PeerStream](),
+        ids: ChunkSeq::new[u32](),
         holding: false,
-        held: ChunkSeq::new[Arrival](),
-        held_id: 0,
-        reason: ChunkSeq::new[u8](),
-        since_ms: 0,
-        taken: false,
-        request: ChunkSeq::new[u8](),
-        finishing: false,
+        flushed: true,
         dead: false,
     }
 }
@@ -293,7 +317,7 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
     for i in 0..count {
         match r.peers.try_get(i) {
             Option::Some(p) => {
-                let reading = !p.holding || !call_flushed(in p.call);
+                let reading = !p.holding || !p.flushed;
                 let _ = wait_add(inout r.set, p.fd, reading, p.sent < p.wire.len());
                 if p.holding && wait > HOLD_POLL_MS {
                     wait = HOLD_POLL_MS;
@@ -385,7 +409,7 @@ fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
     peer_flush(inout p);
 }
 
-// Move queued frames to the socket.
+// Queue the frames of the connection and of the selected stream.
 fn peer_pump(
     inout p.{
         call.connection,
@@ -398,6 +422,7 @@ fn peer_pump(
         call.offset,
         call.reader.stream_id,
         call.status,
+        call.stream_consumed,
         call.unsent,
         pending
     }: Peer
@@ -411,8 +436,16 @@ fn peer_pump(
     }
 }
 
+// Move queued frames to the socket.
 fn peer_flush(inout p: Peer) eff [Ffi[BeaconNet], Ffi[Crypto]] {
     peer_pump(inout p);
+    p.ids.clear();
+    call_stream_ids(in p.call, inout p.ids);
+    for i in 0..p.ids.len() {
+        if call_select(inout p.call, p.ids.try_get(i).unwrap_or(0)) {
+            peer_pump(inout p);
+        }
+    }
     if !peer_seal(inout p) {
         p.dead = true;
     }
@@ -493,29 +526,26 @@ fn peer_admit(
         call.server,
         call.started,
         call.status,
+        call.stream_consumed,
         call.unsent,
         dead,
-        held,
-        held_id,
-        holding,
-        pending,
-        reason,
-        since_ms
+        pending
     }: Peer,
+    inout s.{held, held_id, holding, reason, since_ms}: PeerStream,
     now: u64,
 ) -> bool {
     peer_pump(inout p);
-    let state = if p.held.is_empty() {
+    let state = if s.held.is_empty() {
         RESERVED
     } else {
         queue_state(in r)
     };
     let status = call_admission(
         inout p.call,
-        p.held_id,
-        in p.reason.as_slice(),
+        s.held_id,
+        in s.reason.as_slice(),
         state,
-        (now -% p.since_ms) *% NANOS_PER_MILLI,
+        (now -% s.since_ms) *% NANOS_PER_MILLI,
         r.config.admission_ms *% NANOS_PER_MILLI,
     );
     if status == WAIT_ADMISSION || status == WAIT_CREDIT {
@@ -525,7 +555,7 @@ fn peer_admit(
         p.dead = true;
         return false;
     }
-    match p.held.pop() {
+    match s.held.pop() {
         Option::Some(item) => {
             if state == RESERVED {
                 r.arrived.push(sink item);
@@ -533,14 +563,15 @@ fn peer_admit(
         },
         Option::None => {},
     }
-    p.reason.clear();
-    p.holding = false;
+    s.reason.clear();
+    s.holding = false;
     true
 }
 
 // Decode one OTAP message and hold its result for admission.
 fn peer_decode(
-    inout p.{dead, decoder, held, held_id, holding, reason, since_ms}: Peer,
+    inout p.{dead}: Peer,
+    inout s.{decoder, held, held_id, holding, reason, since_ms}: PeerStream,
     service: Service,
     in message: Slice[u8],
     max_payloads: u64,
@@ -555,41 +586,19 @@ fn peer_decode(
         p.dead = true;
         return;
     }
-    p.holding = true;
-    p.held_id = batch.batch_id;
-    p.since_ms = now;
-    match decode(inout p.decoder, in batch) {
+    s.holding = true;
+    s.held_id = batch.batch_id;
+    s.since_ms = now;
+    match decode(inout s.decoder, in batch) {
         Result::Ok(decoded) => {
-            p.held.push(
+            s.held.push(
                 sink Arrival { service, batch: decoded, request: ChunkSeq::new[u8]() },
             );
         },
         Result::Err(_) => {
-            p.reason.extend(in REJECTED.as_bytes());
+            s.reason.extend(in REJECTED.as_bytes());
         },
     }
-}
-
-// The next stream of the connection, once this one's trailers are queued.
-fn peer_next_stream(
-    in r: Receiver,
-    inout p.{call, dead, decoder, finishing, request, taken}: Peer,
-) -> bool {
-    if call_grpc_status(in p.call) == UNSET
-        || !call_flushed(in p.call)
-        || !call_peer_ended(in p.call)
-    {
-        return false;
-    }
-    if call_reopen(inout p.call) != OK {
-        p.dead = true;
-        return false;
-    }
-    p.decoder = decoder_new(r.config.limits);
-    p.taken = false;
-    p.request.clear();
-    p.finishing = false;
-    true
 }
 
 fn peer_finish(inout p.{call, dead, pending}: Peer, status: u64) {
@@ -621,39 +630,38 @@ fn arrow(service: Service) -> bool {
         || service == Service::ArrowLogs
 }
 
-fn peer_drive(
+// Answer what the selected stream, whose state is `s`, has sent.
+fn stream_drive(
     inout r: Receiver,
-    inout p.{
-        call,
-        dead,
+    inout p.{call, dead, pending}: Peer,
+    inout s.{
         decoder,
         finishing,
         held,
         held_id,
         holding,
-        pending,
         reason,
         request,
         since_ms,
         taken
-    }: Peer,
+    }: PeerStream,
     now: u64,
 ) {
     loop {
         if p.dead {
             return;
         }
-        if p.holding && !peer_admit(inout r, inout p, now) {
+        if s.holding && !peer_admit(inout r, inout p, inout s, now) {
             return;
         }
         if !call_open(in p.call) || !call_headers_seen(in p.call) {
             return;
         }
         let service = call_service(in p.call);
-        if p.finishing {
+        if s.finishing {
             peer_finish(inout p, OK);
         } else if call_grpc_status(in p.call) != UNSET {
-            // Trailers are queued; only the next stream is left to do.
+            // Trailers are queued; the peer has its side to end.
         } else if service == Service::UnknownService {
             peer_reply(in r, inout p);
             peer_finish(inout p, UNIMPLEMENTED);
@@ -662,41 +670,87 @@ fn peer_drive(
             if call_next(inout p.call) {
                 let message = call_take_message(inout p.call);
                 let max_payloads = r.config.limits.max_payloads;
-                peer_decode(inout p, service, in message.as_slice(), max_payloads, now);
+                peer_decode(inout p, inout s, service, in message.as_slice(), max_payloads, now);
                 continue;
             }
-            if !call_peer_ended(in p.call) {
-                return;
+            if call_peer_ended(in p.call) {
+                peer_finish(inout p, OK);
             }
-            peer_finish(inout p, OK);
-        } else if !peer_unary(inout r, inout p, service, now) {
-            return;
+        } else {
+            peer_unary(inout r, inout p, inout s, service, now);
         }
-        if !peer_next_stream(in r, inout p) {
-            return;
+        return;
+    }
+}
+
+// Serve every open stream in turn, oldest first.
+fn peer_drive(
+    inout r: Receiver,
+    inout p.{call, dead, flushed, holding, ids, pending, streams, turns}: Peer,
+    now: u64,
+) {
+    p.ids.clear();
+    call_stream_ids(in p.call, inout p.ids);
+    for i in 0..p.ids.len() {
+        let id = p.ids.try_get(i).unwrap_or(0);
+        let mut known = false;
+        for j in 0..p.streams.len() {
+            match p.streams.try_get(j) {
+                Option::Some(s) => known = known || s.id == id,
+                Option::None => {},
+            }
+        }
+        if !known {
+            p.streams.push(sink peer_stream(id, r.config.limits));
+        }
+    }
+    loop {
+        match p.streams.pop() {
+            Option::Some(s) => p.turns.push(sink s),
+            Option::None => break,
+        }
+    }
+    p.holding = false;
+    p.flushed = true;
+    loop {
+        match p.turns.pop() {
+            Option::Some(taken) => {
+                let mut s = taken;
+                // A stream the peer reset is gone, with what it held.
+                if call_select(inout p.call, s.id) {
+                    stream_drive(inout r, inout p, inout s, now);
+                    p.holding = p.holding || s.holding;
+                    p.flushed = p.flushed && call_flushed(in p.call);
+                    if !call_close_stream(inout p.call) {
+                        p.streams.push(sink s);
+                    }
+                }
+            },
+            Option::None => break,
         }
     }
 }
 
-// Answer a unary OTLP export once its request ends. `false` waits.
+// Answer a unary OTLP export once its request ends.
 fn peer_unary(
     inout r: Receiver,
-    inout p.{call, dead, finishing, pending, request, since_ms, taken}: Peer,
+    inout p.{call, dead, pending}: Peer,
+    inout s.{finishing, request, since_ms, taken}: PeerStream,
     service: Service,
     now: u64,
-) -> bool {
+) {
     if !call_peer_ended(in p.call) {
-        return false;
+        return;
     }
-    if !p.taken {
+    if !s.taken {
         if !call_next(inout p.call) {
             peer_reply(in r, inout p);
             peer_finish(inout p, INTERNAL);
-            return true;
+            return;
         }
-        p.request = call_take_message(inout p.call);
-        p.taken = true;
-        p.since_ms = now;
+        s.request = call_take_message(inout p.call);
+        s.taken = true;
+        s.since_ms = now;
     }
     let state = queue_state(in r);
     if !r.config.compression.is_empty() {
@@ -705,22 +759,21 @@ fn peer_unary(
     let status = call_unary(
         inout p.call,
         state,
-        (now -% p.since_ms) *% NANOS_PER_MILLI,
+        (now -% s.since_ms) *% NANOS_PER_MILLI,
         r.config.admission_ms *% NANOS_PER_MILLI,
     );
     if status == WAIT_ADMISSION {
-        return false;
+        return;
     }
     if status != OK {
         p.dead = true;
-        return false;
+        return;
     }
     if state == RESERVED {
         let mut request = ChunkSeq::new[u8]();
-        swap(inout request, inout p.request);
+        swap(inout request, inout s.request);
         r.arrived.push(sink Arrival { service, batch: empty_decoded(0), request });
-        p.finishing = true;
+        s.finishing = true;
         peer_finish(inout p, OK);
     }
-    true
 }
