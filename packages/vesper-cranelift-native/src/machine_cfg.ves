@@ -897,15 +897,20 @@ fn cfg_incoming(
 }
 
 // Adds to `depth` one level for every block of each natural loop.
-fn loop_depths(in f: Func, entry: u32, in preds: Csr) -> ChunkSeq[u32] {
+fn loop_depths(
+    in f: Func,
+    entry: u32,
+    in preds: Csr,
+    inout work.{ids}: WorkVectors,
+) -> ChunkSeq[u32] {
     let nblocks = f.nblocks();
     let mut depth = filled_u32(nblocks, 0);
     // Depth first: a successor still on the path closes a loop.
     let mut state = filled_u8(nblocks);
-    let mut path = ChunkSeq::new[u32]();
+    let mut path = take_vector[u32](inout work.ids);
     let mut next = filled_u64(nblocks, 0);
-    let mut headers = ChunkSeq::new[u32]();
-    let mut latches = ChunkSeq::new[u32]();
+    let mut headers = take_vector[u32](inout work.ids);
+    let mut latches = take_vector[u32](inout work.ids);
     path.push(entry);
     let entered = state.try_set(w(entry), ON_PATH);
     loop {
@@ -934,7 +939,7 @@ fn loop_depths(in f: Func, entry: u32, in preds: Csr) -> ChunkSeq[u32] {
     // A loop is its header and every block that reaches a latch without it.
     let back = csr(nblocks, in headers, in latches);
     let mut member = filled_u32(nblocks, NONE);
-    let mut work = ChunkSeq::new[u32]();
+    let mut pending = take_vector[u32](inout work.ids);
     for header in 0..nblocks {
         let h = n32(header);
         if back.count(h) == 0 {
@@ -943,10 +948,10 @@ fn loop_depths(in f: Func, entry: u32, in preds: Csr) -> ChunkSeq[u32] {
         set_u32(inout member, header, h);
         set_u32(inout depth, header, u32_at(in depth, header) +% 1);
         for k in 0..back.count(h) {
-            work.push(back.item(h, k));
+            pending.push(back.item(h, k));
         }
         loop {
-            let b = match work.pop() {
+            let b = match pending.pop() {
                 Option::Some(b) => b,
                 Option::None => break,
             };
@@ -956,10 +961,14 @@ fn loop_depths(in f: Func, entry: u32, in preds: Csr) -> ChunkSeq[u32] {
             set_u32(inout member, w(b), h);
             set_u32(inout depth, w(b), u32_at(in depth, w(b)) +% 1);
             for k in 0..preds.count(b) {
-                work.push(preds.item(b, k));
+                pending.push(preds.item(b, k));
             }
         }
     }
+    return_vector(inout work.ids, sink pending);
+    return_vector(inout work.ids, sink latches);
+    return_vector(inout work.ids, sink headers);
+    return_vector(inout work.ids, sink path);
     depth
 }
 
@@ -975,8 +984,8 @@ fn access_weight(depth: u32) -> u64 {
 
 // The home values, those accessed most often inside loops first. The first
 // cells are the ones the encoder keeps in registers.
-fn by_weight(in f: Func, entry: u32, in c: Cfg) -> ChunkSeq[u32] {
-    let depth = loop_depths(in f, entry, in c.preds);
+fn by_weight(in f: Func, entry: u32, in c: Cfg, inout work.{ids}: WorkVectors) -> ChunkSeq[u32] {
+    let depth = loop_depths(in f, entry, in c.preds, inout work);
     let mut weight = filled_u64(f.nvalues(), 0);
     for k in 0..c.in_value.len() {
         let value = w(u32_at(in c.in_value, k));
@@ -1422,7 +1431,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     if !cfg_incoming(in f, entry, inout c) {
         return false;
     }
-    c.home_values = by_weight(in f, entry, in c);
+    c.home_values = by_weight(in f, entry, in c, inout m.work);
     if !cfg_homes(in f, inout m.work, inout c, m.t.x86) {
         return false;
     }
@@ -1891,7 +1900,7 @@ test {
         if !cfg_order(in f, entry, inout c, inout work) {
             return false;
         }
-        let depth = loop_depths(in f, entry, in c.preds);
+        let depth = loop_depths(in f, entry, in c.preds, inout work);
         u32_at(in depth, w(entry)) == 0
             && u32_at(in depth, w(outer)) == 1
             && u32_at(in depth, w(inner)) == 2
