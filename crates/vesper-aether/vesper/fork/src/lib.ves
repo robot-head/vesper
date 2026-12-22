@@ -48,10 +48,14 @@ pub const NONCES_PER_EPOCH: u64 = 1 << 32;
 const KEY_CONTEXT: Str = "vesper.aether.fork-epoch/1";
 // Context for clone keys, which also absorb post-fork entropy.
 const CLONE_KEY_CONTEXT: Str = "vesper.aether.fork-epoch/2";
+// Names a snapshot image in the clones forked from it.
+const IMAGE_CONTEXT: Str = "vesper.aether.snapshot-image/1";
 const WORD_BYTES: u64 = 8;
 const BITS_PER_BYTE: u32 = 8;
 const FIRST_EPOCH: u64 = 1;
 const ADDRESS_LIMIT: u64 = 0xffffffffffffffff;
+// The page table word of a zero page in an image's identity.
+const ZERO_PAGE_WORD: u64 = 0xffffffffffffffff;
 
 pub copy enum CloneError {
     NoPages,
@@ -378,6 +382,39 @@ pub struct SnapshotImage {
     host_tsc_khz: u32,
     virtio_mmio_count: u32,
     snapshot_generation: VmGenId,
+    identity: Digest,
+}
+
+// The identity of an image: its generation, where the guest finds the
+// generation block, the TSC frequency and device count the block reports, and
+// every page. Images that agree on all of these read, write and reseed alike,
+// so a clone of one may name the other.
+fn image_identity(
+    generation: VmGenId,
+    genid_page: u64,
+    genid_offset: u64,
+    host_tsc_khz: u32,
+    virtio_mmio_count: u32,
+    in pages: ChunkSeq[Option[u32]],
+    in data: Slice[u8],
+) -> Digest {
+    let mut material = ChunkSeq::new[u8]();
+    push_word(inout material, generation.lo);
+    push_word(inout material, generation.hi);
+    push_word(inout material, genid_page);
+    push_word(inout material, genid_offset);
+    push_word(inout material, widen_u64(host_tsc_khz));
+    push_word(inout material, widen_u64(virtio_mmio_count));
+    for index in 0..pages.len() {
+        let word = match pages.try_get(index) {
+            Option::Some(Option::Some(slot)) => widen_u64(slot),
+            _ => ZERO_PAGE_WORD,
+        };
+        push_word(inout material, word);
+    }
+    let content = blake3(in data);
+    digest_bytes(content, inout material);
+    blake3_derive_key(in IMAGE_CONTEXT, in material.as_slice())
 }
 
 // A snapshot refused for its layout. The sealer comes back unconsumed.
@@ -413,6 +450,15 @@ pub fn quiesce_and_snapshot(
         host_tsc_khz,
         virtio_mmio_count,
     } = memory;
+    let identity = image_identity(
+        snapshot_generation,
+        genid_page,
+        genid_offset,
+        host_tsc_khz,
+        virtio_mmio_count,
+        in pages,
+        in data.as_slice(),
+    );
     Result::Ok(SnapshotImage {
         data: data,
         pages: pages,
@@ -421,6 +467,7 @@ pub fn quiesce_and_snapshot(
         host_tsc_khz: host_tsc_khz,
         virtio_mmio_count: virtio_mmio_count,
         snapshot_generation: snapshot_generation,
+        identity: identity,
     })
 }
 
@@ -497,7 +544,7 @@ impl SnapshotImage {
         let mut own = ChunkSeq::with_capacity[Option[u32]](count);
         own.resize(count, Option::None);
         let clone = ForkClone {
-            image: self.snapshot_generation,
+            image: self.identity,
             data: ChunkSeq::with_capacity[u8](0),
             pages: own,
             epoch: issued.epoch,
@@ -512,7 +559,7 @@ impl SnapshotImage {
 // A forked guest memory: it reads the snapshot's pages until it writes one.
 // Every access names the image it was forked from.
 pub struct ForkClone {
-    image: VmGenId,
+    image: Digest,
     // The bytes of the pages this clone has written.
     data: ChunkSeq[u8],
     // Per page: its position in `data`, or `None` while it is the image's.
@@ -581,9 +628,7 @@ impl ForkClone {
     }
 
     fn belongs_to(in self, in image: SnapshotImage) -> bool {
-        self.image.lo == image.snapshot_generation.lo
-            && self.image.hi == image.snapshot_generation.hi
-            && self.pages.len() == image.pages.len()
+        self.image == image.identity
     }
 
     // The page and offset of a span inside this clone's memory.
@@ -713,6 +758,9 @@ impl ForkClone {
         }
         if !self.belongs_to(in image) {
             return Result::Err(CloneError::OtherImage);
+        }
+        if page.len() != PAGE_BYTES {
+            return Result::Err(CloneError::OutOfSpan);
         }
         let zero = match (self.pages.try_get(index), image.pages.try_get(index)) {
             (Option::Some(Option::None), Option::Some(Option::None)) => true,
