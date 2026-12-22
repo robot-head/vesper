@@ -85,7 +85,7 @@ pub enum PortError {
     TiedObservations,
 }
 
-/// `Error::Limit` messages by code (vesper/src/stats.ves `limit_*`).
+/// `Error::Limit` messages by code (`Limit` in packages/vesper-bench/src/stats.ves).
 const LIMITS: [&str; 6] = [
     "rank sample size",
     "exact rank sample size",
@@ -94,7 +94,7 @@ const LIMITS: [&str; 6] = [
     "body calls",
     "elapsed run budget",
 ];
-/// `Error::InvalidConfig` messages by code (vesper/src/plan.ves `invalid`).
+/// `Error::InvalidConfig` messages by code (`ConfigCode` in packages/vesper-bench/src/plan.ves).
 const CONFIG_MESSAGES: [&str; 11] = [
     "epochs must be 1..=64",
     "warmup epochs exceed 64",

@@ -77,6 +77,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-beacon-arrow/tls",
     "packages/vesper-beacon-arrow/transport",
     "packages/vesper-beacon-arrow/values",
+    "packages/vesper-bench",
     "packages/vesper-bench-causal",
     "packages/vesper-bench-causal/sys",
     "packages/vesper-bench-compile",
