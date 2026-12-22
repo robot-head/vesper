@@ -20,8 +20,21 @@ LOOM_CRATES = {
         struct(
             name = "artifact_package",
             directory = "vesper/artifact",
-            deps = ["//crates/vesper-loom-cas:codec_package"],
-            vsys = ["stat-linux-x86_64.vsys"],
+            deps = [
+                "//crates/vesper-aether:artifact-host_package",
+                "//crates/vesper-loom-cas:codec_package",
+            ],
+        ),
+        struct(
+            name = "artifact-host_package",
+            directory = "vesper/artifact-host",
+            deps = ["//packages/vesper-std/fs:package"],
+            vsys = [
+                "stat-linux-aarch64.vsys",
+                "stat-linux-x86_64.vsys",
+                "stat-macos-aarch64.vsys",
+                "stat-windows-x86_64.vsys",
+            ],
         ),
         struct(
             name = "block_package",
@@ -40,7 +53,6 @@ LOOM_CRATES = {
                 "//crates/vesper-aether:snapshot_package",
                 "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
-                "//packages/vesper-std/fs:package",
             ],
         ),
         struct(
