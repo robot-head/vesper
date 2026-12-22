@@ -19,7 +19,7 @@ pub(crate) enum VmGenIdFault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForkFault {
     EmptyImage,
-    Budget,
+    ForkBudget,
     InvalidLayout,
     TicketMismatch,
     AlreadyReseeded,
@@ -29,7 +29,7 @@ impl From<ForkFault> for crate::fork::ForkError {
     fn from(error: ForkFault) -> Self {
         match error {
             ForkFault::EmptyImage => Self::EmptyImage,
-            ForkFault::Budget => Self::Budget,
+            ForkFault::ForkBudget => Self::Budget,
             ForkFault::InvalidLayout => Self::InvalidLayout,
             ForkFault::TicketMismatch => Self::TicketMismatch,
             ForkFault::AlreadyReseeded => Self::AlreadyReseeded,
@@ -357,8 +357,8 @@ pub(crate) enum MemFault {
     NoRegions,
     TooManyRegions,
     EmptyRegion,
-    Unaligned,
-    Overflow,
+    MemUnaligned,
+    MemOverflow,
     Overlap,
     TooLarge,
     OutOfBounds { gpa: u64, len: u64 },
@@ -371,8 +371,8 @@ impl From<MemFault> for crate::guest_mem::MemError {
             MemFault::NoRegions => M::NoRegions,
             MemFault::TooManyRegions => M::TooManyRegions,
             MemFault::EmptyRegion => M::EmptyRegion,
-            MemFault::Unaligned => M::Unaligned,
-            MemFault::Overflow => M::Overflow,
+            MemFault::MemUnaligned => M::Unaligned,
+            MemFault::MemOverflow => M::Overflow,
             MemFault::Overlap => M::Overlap,
             MemFault::TooLarge => M::TooLarge,
             MemFault::OutOfBounds { gpa, len } => M::OutOfBounds { gpa, len },

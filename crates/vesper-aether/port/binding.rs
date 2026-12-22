@@ -87,7 +87,7 @@ impl Abi for crate::port_types::ForkFault {
             crate::port_types::ForkFault::EmptyImage => {
                 out[0] = 0;
             }
-            crate::port_types::ForkFault::Budget => {
+            crate::port_types::ForkFault::ForkBudget => {
                 out[0] = 1;
             }
             crate::port_types::ForkFault::InvalidLayout => {
@@ -104,7 +104,7 @@ impl Abi for crate::port_types::ForkFault {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::port_types::ForkFault::EmptyImage,
-            1 => crate::port_types::ForkFault::Budget,
+            1 => crate::port_types::ForkFault::ForkBudget,
             2 => crate::port_types::ForkFault::InvalidLayout,
             3 => crate::port_types::ForkFault::TicketMismatch,
             4 => crate::port_types::ForkFault::AlreadyReseeded,
@@ -194,10 +194,10 @@ impl Abi for crate::port_types::MemFault {
             crate::port_types::MemFault::EmptyRegion => {
                 out[0] = 2;
             }
-            crate::port_types::MemFault::Unaligned => {
+            crate::port_types::MemFault::MemUnaligned => {
                 out[0] = 3;
             }
-            crate::port_types::MemFault::Overflow => {
+            crate::port_types::MemFault::MemOverflow => {
                 out[0] = 4;
             }
             crate::port_types::MemFault::Overlap => {
@@ -218,8 +218,8 @@ impl Abi for crate::port_types::MemFault {
             0 => crate::port_types::MemFault::NoRegions,
             1 => crate::port_types::MemFault::TooManyRegions,
             2 => crate::port_types::MemFault::EmptyRegion,
-            3 => crate::port_types::MemFault::Unaligned,
-            4 => crate::port_types::MemFault::Overflow,
+            3 => crate::port_types::MemFault::MemUnaligned,
+            4 => crate::port_types::MemFault::MemOverflow,
             5 => crate::port_types::MemFault::Overlap,
             6 => crate::port_types::MemFault::TooLarge,
             7 => crate::port_types::MemFault::OutOfBounds { gpa: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
