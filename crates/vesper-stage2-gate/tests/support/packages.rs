@@ -555,6 +555,10 @@ const WARP_LIVE_HOST: &str = "the loopback endpoint checks in .aspect/host-packa
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
+        "vesper-asm",
+        "standalone package tests in packages/vesper-asm",
+    ),
+    (
         "vesper-bench-causal",
         "tests/executable/bench-causal in aspect acceptance test-goldens",
     ),
