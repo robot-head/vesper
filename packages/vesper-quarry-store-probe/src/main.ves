@@ -2,6 +2,9 @@
 // line, on the store over a simulated device and prints what each one did,
 // then the state of the store and of the device.
 //
+//   poke FILE OFFSET HEX          write bytes into the `data` or `wal` file
+//                                 of the medium and sync it; prints nothing
+//                                 and does not count as a line
 //   image DATA WAL                load the files DATA and WAL (`-`: empty)
 //                                 as the medium of a fresh device
 //   open POOL PAGES LOG_BYTES     open and recover the store
@@ -133,6 +136,12 @@ const STORE_ID: u64 = 1;
 const USAGE: Str = "usage: vesper-quarry-store-probe SCRIPT\n";
 
 const CMD_IMAGE: Str = "image";
+const CMD_POKE: Str = "poke";
+// The words of `poke FILE OFFSET HEX`, and the FILE that names the log.
+const POKE_FILE: u64 = 1;
+const POKE_OFFSET: u64 = 2;
+const POKE_HEX: u64 = 3;
+const POKE_WAL: Str = "wal";
 const CMD_OPEN: Str = "open";
 const CMD_CHECKPOINT: Str = "checkpoint";
 const CMD_BEGIN: Str = "begin";
@@ -741,8 +750,11 @@ fn push_trees(inout text: ChunkSeq[u8], in trees: ChunkSeq[TreeReport]) {
 }
 
 // The schema and maintenance commands; true when `words` was one.
-fn ddl_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> bool
-    eff [Ffi[QuarryOs]] {
+fn ddl_step(
+    inout w: World,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> bool eff [Ffi[QuarryOs]] {
     if word_is(in words, 0, in CMD_DDL) {
         let mut sql = ChunkSeq::new[u8]();
         let mut i = DDL_SQL;
@@ -876,8 +888,12 @@ fn push_done(inout text: ChunkSeq[u8], sink result: Result[bool, StoreError]) {
 }
 
 // Runs the query of `words` in `txn` and prints its columns and rows.
-fn query_step(inout w: World, in txn: Txn, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8])
-    eff [Ffi[QuarryOs]] {
+fn query_step(
+    inout w: World,
+    in txn: Txn,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) eff [Ffi[QuarryOs]] {
     let mut params = sql_params();
     let declared = word_number(in words, QUERY_DECLARED);
     let mut at = QUERY_DECLARED +% 1;
@@ -1006,7 +1022,8 @@ fn row_step(
         value_cells(in words, RANGE_LOW, inout cells, inout bytes);
         let name = index_name(in words);
         let low = cells.try_get(0).unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
-        let high = cells.try_get(RANGE_HIGH -% RANGE_LOW)
+        let high = cells
+            .try_get(RANGE_HIGH -% RANGE_LOW)
             .unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
         match store_lookup_range(
             inout w.store,
@@ -1026,8 +1043,11 @@ fn row_step(
 }
 
 // The transaction commands; true when `words` was one.
-fn txn_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> bool
-    eff [Ffi[QuarryOs]] {
+fn txn_step(
+    inout w: World,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> bool eff [Ffi[QuarryOs]] {
     let slot = word_number(in words, TXN_SLOT);
     if word_is(in words, 0, in CMD_TXN) {
         let isolation = if word_is(in words, TXN_ISOLATION, in ISOLATION_SSI) {
@@ -1121,8 +1141,42 @@ fn txn_step(inout w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[
     true
 }
 
-fn step(sink w: World, in words: Slice[ChunkSeq[u8]], inout text: ChunkSeq[u8]) -> World
-    eff [Ffi[StdFs], Ffi[QuarryOs]] {
+// The bytes a hexadecimal word spells.
+fn hex_bytes(in token: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut i = 0u64;
+    while i +% 1 < token.len() {
+        bytes.push(wrapping_u8(
+            hex_value(token.try_get(i).unwrap_or(0)) *% HEX_RADIX
+                +% hex_value(token.try_get(i +% 1).unwrap_or(0))
+        ));
+        i = i +% HEX_PER_BYTE;
+    }
+    bytes
+}
+
+// `poke FILE OFFSET HEX`: a piece of the medium a script builds in place.
+fn poke(inout w: World, in words: Slice[ChunkSeq[u8]]) eff [Ffi[QuarryOs]] {
+    let file = if word_is(in words, POKE_FILE, in POKE_WAL) {
+        FileId::Wal
+    } else {
+        FileId::Data
+    };
+    let empty = ChunkSeq::new[u8]();
+    let bytes = match words.try_get(POKE_HEX) {
+        Option::Some(token) => hex_bytes(in token),
+        Option::None => empty,
+    };
+    let offset = word_number(in words, POKE_OFFSET);
+    let _ = device_write_at(inout w.store.core.dev, file, offset, in bytes.as_slice());
+    let _ = device_sync(inout w.store.core.dev, file);
+}
+
+fn step(
+    sink w: World,
+    in words: Slice[ChunkSeq[u8]],
+    inout text: ChunkSeq[u8]
+) -> World eff [Ffi[StdFs], Ffi[QuarryOs]] {
     let mut w = w;
     if word_is(in words, 0, in CMD_IMAGE) {
         let data = word_or_empty(in words, IMAGE_DATA);
@@ -1222,12 +1276,18 @@ fn run_script(in script: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[QuarryOs]] {
         lines.push(sink line);
     }
     let mut world = blank_world();
+    let mut pokes = 0u64;
     for i in 0..lines.len() {
         match lines.try_get(i) {
             Option::Some(l) => {
                 let split = split_words(in l.as_slice());
                 let words = split.as_slice();
-                push_decimal(inout text, i +% 1);
+                if word_is(in words, 0, in CMD_POKE) {
+                    poke(inout world, in words);
+                    pokes = pokes +% 1;
+                    continue;
+                }
+                push_decimal(inout text, i +% 1 -% pokes);
                 text.push(SPACE);
                 match words.try_get(0) {
                     Option::Some(w) => text.extend(in w.as_slice()),
