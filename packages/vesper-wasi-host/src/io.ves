@@ -1,0 +1,196 @@
+// `wasi:io`: pollables, which are always ready, and the three standard streams.
+// Standard input has ended. Standard output and error are kept in memory and
+// trap the guest that writes past their capacity.
+use @vesper/wasmtime::{
+    ValueKind,
+    boxed,
+    element_of,
+    host_error,
+    host_resource_of,
+    length_of,
+    new_list,
+    new_values,
+    release,
+    scalar_of,
+    set_result,
+    set_scalar,
+    value_at,
+    word_at,
+    write_byte,
+    write_word,
+};
+use self::answers::{
+    OUTPUT_STREAM,
+    INPUT_STREAM,
+    POLLABLE,
+    READY,
+    answer_closed,
+    answer_done,
+    answer_ok_u64,
+    give,
+    rep_of,
+    set_number,
+};
+use self::state::{STDERR, STDIO_CAPACITY, STDOUT, STREAM_LENGTH};
+
+pub const STDIN_STREAM: u32 = 1;
+pub const STDOUT_STREAM: u32 = 2;
+pub const STDERR_STREAM: u32 = 3;
+
+fn not_a_resource() -> u64 eff [Ffi[Wasmtime]] {
+    host_error("not a resource of this host")
+}
+
+// The state's offset of the output stream in `value`, or 0.
+fn output_of(context: u64, value: u64) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    match rep_of(context, value, OUTPUT_STREAM) {
+        Option::Some(rep) => {
+            if rep == STDOUT_STREAM {
+                STDOUT
+            } else if rep == STDERR_STREAM {
+                STDERR
+            } else {
+                0
+            }
+        },
+        Option::None => 0,
+    }
+}
+
+pub fn drop_resource(data: u64, context: u64, rep: u32) -> u64 eff [] {
+    0
+}
+
+pub fn pollable_block(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if rep_of(context, args, POLLABLE).is_none() {
+        return not_a_resource();
+    }
+    0
+}
+
+// Every pollable is ready, so this names them all.
+pub fn poll_all(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let count = length_of(args);
+    new_list(results, count);
+    for i in 0..count {
+        // Reading a borrow ends it.
+        let _ = host_resource_of(context, element_of(args, i));
+        set_number(results, i, in ValueKind::U32, i);
+    }
+    0
+}
+
+// `subscribe` of either kind of stream.
+pub fn stream_subscribe(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let _ = host_resource_of(context, args);
+    give(context, results, POLLABLE, READY)
+}
+
+pub fn input_read(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if rep_of(context, args, INPUT_STREAM).is_none() {
+        return not_a_resource();
+    }
+    answer_closed(results);
+    0
+}
+
+pub fn output_check_write(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let stream = output_of(context, args);
+    if stream == 0 {
+        return not_a_resource();
+    }
+    let used = word_at(data +% stream +% STREAM_LENGTH);
+    let capacity = word_at(data +% STDIO_CAPACITY);
+    if used < capacity {
+        answer_ok_u64(results, capacity -% used);
+    } else {
+        answer_closed(results);
+    }
+    0
+}
+
+pub fn output_write(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let stream = output_of(context, args);
+    if stream == 0 {
+        return not_a_resource();
+    }
+    let bytes = value_at(args, 1);
+    let count = length_of(bytes);
+    let used = word_at(data +% stream +% STREAM_LENGTH);
+    let capacity = word_at(data +% STDIO_CAPACITY);
+    if used > capacity || count > capacity -% used {
+        return host_error("write beyond the capacity of standard output");
+    }
+    let buffer = word_at(data +% stream);
+    for i in 0..count {
+        let byte = wrapping_u8(scalar_of(element_of(bytes, i)));
+        write_byte(buffer +% used +% i, byte);
+    }
+    write_word(data +% stream +% STREAM_LENGTH, used +% count);
+    answer_done(results);
+    0
+}
+
+pub fn output_flush(
+    data: u64,
+    context: u64,
+    ty: u64,
+    args: u64,
+    nargs: u64,
+    results: u64,
+    nresults: u64,
+) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if output_of(context, args) == 0 {
+        return not_a_resource();
+    }
+    answer_done(results);
+    0
+}
