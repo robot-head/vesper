@@ -124,7 +124,9 @@ The native jobs run only host-specific coverage, with Cargo:
 - Windows: the direct-fiber and IOCP suites, the Pulse runtime and its IOCP
   host-driver and pool tests, and COFF
   executables linked with MSVC (`scripts/windows/test-native-executables.ps1`).
-- Both: the export ABI tier from `scripts/port-abi-plan.json`, which links
+- Both: `tests/platform/flux-cluster`, which connects the Flux broker pool by
+  name to a listener on the loopback interface, sends a request and reconnects,
+  and the export ABI tier from `scripts/port-abi-plan.json`, which links
   Vesper-compiled Mach-O or COFF objects into Rust, so it depends on the
   host's object format and calling convention.
 
