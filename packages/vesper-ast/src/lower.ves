@@ -369,7 +369,18 @@ use self::generators::{
     inline_generator,
     single_payload_pattern,
 };
-use self::lazy::{LazyEnum, LazyRow, at_lazy_variant, body_name, check_spine, copy_bounds, expand};
+use self::lazy::{
+    Forced,
+    LazyEnum,
+    LazyRow,
+    body_name,
+    check_spine,
+    copy_bounds,
+    expand,
+    force_scrutinee,
+    forced_by,
+    push_unreachable_arms,
+};
 use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::region_calls::specialize_regions;
 use self::text::{decode_string, float_literal};
@@ -2537,17 +2548,16 @@ fn declaration(inout l: L) -> u32 {
             return value_enum(inout l, name, start);
         }
         expect(inout l, k_l_brace());
-        let mut lazy_rows: ChunkSeq[LazyRow] = ChunkSeq::new[LazyRow]();
+        let mut delayed = false;
         let m = mark(in l);
         loop {
             if at(in l, k_r_brace()) || at(in l, k_eof()) {
                 break;
             }
-            if at_lazy_variant(in l) && nth(in l, 1) == k_upper() {
-                let (row, fields) = lazy_variant(inout l, name, gs);
-                lazy_rows.push(row);
-                let v = l.ast.variants
-                    .alloc(VariantNode { name: row.variant, fields, named: false });
+            if at_text(in l, 0, in LAZY_WORD) && nth(in l, 1) == k_upper() {
+                let (variant, fields) = lazy_variant(inout l, name, gs);
+                delayed = true;
+                let v = l.ast.variants.alloc(VariantNode { name: variant, fields, named: false });
                 push(inout l, v.raw());
                 if !eat(inout l, k_comma()) {
                     break;
@@ -2601,7 +2611,7 @@ fn declaration(inout l: L) -> u32 {
             start: n32(start),
             end: n32(end),
         });
-        if !lazy_rows.is_empty() {
+        if delayed {
             if public || !derive_requests.is_empty() {
                 declaration_error(
                     inout l,
@@ -2610,7 +2620,7 @@ fn declaration(inout l: L) -> u32 {
                     in "an enum with lazy variants cannot be `pub` or derive traits yet",
                 );
             }
-            record_lazy_enum(inout l, name, gs, vs, in lazy_rows, end);
+            declare_lazy_enum(inout l, name, gs, start, end);
         }
         if !derive_requests.is_empty() {
             request_derivations(inout l, name, gs, in derive_requests);
@@ -4324,16 +4334,19 @@ copy struct Variant {
 // for the check that the payload type excludes it: `$sentinel$Name::Variant`,
 // of the representation type.
 const SENTINEL_CONSTANT_PREFIX: Str = "$sentinel$";
-// `lazy V(x: T, s: !Box[E]) => e` of the enum `owner`: its row and field
+// The word that starts a lazy variant.
+const LAZY_WORD: Str = "lazy";
+
+// `lazy V(x: T, s: !Box[E]) => e` of the enum `owner`: its name and field
 // list, after adding the function that builds what it stands for (`lazy.ves`).
-fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
+fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let start = cur_start(in l);
     bump(inout l);
     let variant = upper(inout l);
     expect(inout l, k_l_paren());
     let outer = vals_mark(in l);
-    let mut names = ChunkSeq::new[u32]();
-    let mut types = ChunkSeq::new[u32]();
+    // Each parameter's name and type, kept on the scratch stack.
+    let parameters = mark(in l);
     let mut spines: u64 = 0;
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
@@ -4349,8 +4362,8 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
             check_spine(inout l, owner, t, bang, l.last);
         }
         val_declare(inout l, name, t, false, none(), false);
-        names.push(name);
-        types.push(t);
+        push(inout l, name);
+        push(inout l, t);
         if !eat(inout l, k_comma()) {
             break;
         }
@@ -4368,12 +4381,13 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
     vals_restore(inout l, outer);
     let end = l.last;
 
+    let count = (mark(in l) -% parameters) / 2;
     let field_mark = mark(in l);
-    for i in 0..types.len() {
+    for i in 0..count {
         let field = l.ast.fields.alloc(
             FieldNode {
                 name: decimal_name(inout l, i),
-                ty: u32_at(in types, i),
+                ty: u32_at(in l.stk, parameters +% i *% 2 +% 1),
                 modality: MODALITY_NONE,
                 temperature: 0,
             },
@@ -4382,14 +4396,14 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
     }
     let fields = list_from(inout l, field_mark);
     let param_mark = mark(in l);
-    for i in 0..types.len() {
+    for i in 0..count {
         let param = l.ast.params.alloc(
             ParamNode {
-                name: u32_at(in names, i),
+                name: u32_at(in l.stk, parameters +% i *% 2),
                 pass: TyPass::Sink,
                 projections: 0,
                 projection_passes: 0,
-                ty: u32_at(in types, i),
+                ty: u32_at(in l.stk, parameters +% i *% 2 +% 1),
                 start: n32(start),
                 end: n32(end),
             },
@@ -4397,6 +4411,7 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
         push(inout l, param.raw());
     }
     let params = list_from(inout l, param_mark);
+    l.stk.truncate(parameters);
     let statements = mark(in l);
     let stmts = list_from(inout l, statements);
     let block = mk(inout l, EX_BLOCK, arrow, end, stmts, value, none());
@@ -4419,64 +4434,143 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (LazyRow, u32) {
     copy_bounds(inout l, owner, name);
     let item = item_node(inout l, FUNCTION_ITEM, function.raw());
     l.extra.push(item);
-    let row = LazyRow {
-        owner,
-        variant,
-        path: join_names(inout l, owner, in "::", variant),
-        fields: types.len(),
-        body: name,
-        start: n32(start),
-        end: n32(end),
-    };
-    (row, fields)
+    (variant, fields)
 }
 
-// Records an enum with lazy variants, and a row for each of its variants.
-fn record_lazy_enum(
-    inout l: L,
-    name: u32,
-    generics: u32,
-    variants: u32,
-    in lazy: ChunkSeq[LazyRow],
-    end: u64,
-) {
-    let mut first: u32 = n32(end);
-    for i in 0..list_len(in l.ast, variants) {
-        let id = idx_from_raw[VariantNode](list_at(in l.ast, variants, i));
-        if let Option::Some(v) = l.ast.variants.get(id) {
-            let mut found: Option[LazyRow] = Option::None;
-            for j in 0..lazy.len() {
-                if let Option::Some(row) = lazy.try_get(j) {
-                    if row.variant == v.name {
-                        found = Option::Some(row);
-                    }
-                }
+// The kind of the `i`th significant token.
+fn significant_kind(in l: L, i: u64) -> u8 {
+    if i < l.p.sig.len() {
+        tk(in l, w(u32_at(in l.p.sig, i)))
+    } else {
+        k_eof()
+    }
+}
+
+fn significant_name(inout l.{ast.names, text, p.sig, p.t, symmap}: L, i: u64) -> u32 {
+    let token = w(u32_at(in l.p.sig, i));
+    tok_name(inout l, token_name(in l.p.t, in l.symmap, token))
+}
+
+// Whether the `i`th significant token is the `lazy` of a variant.
+fn significant_lazy(inout l: L, i: u64) -> bool {
+    if significant_kind(in l, i) != k_lower() || significant_kind(in l, inc(i)) != k_upper() {
+        return false;
+    }
+    let word = significant_name(inout l, i);
+    l.ast.names.symbol_eq(symbol_from_id(word), in LAZY_WORD)
+}
+
+fn opens(kind: u8) -> bool {
+    kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace()
+}
+
+fn closes(kind: u8) -> bool {
+    kind == k_r_paren() || kind == k_r_bracket() || kind == k_r_brace()
+}
+
+// Records each enum that declares a lazy variant, and a row for each of its
+// variants, before any item is lowered: a `match` may come before the
+// declaration of the enum it forces.
+fn scan_lazy_enums(inout l: L) {
+    for i in 0..l.p.sig.len() {
+        if significant_kind(in l, i) == k_enum() && significant_kind(in l, inc(i)) == k_upper() {
+            scan_lazy_enum(inout l, inc(i));
+        }
+    }
+}
+
+fn scan_lazy_enum(inout l: L, name_at: u64) {
+    // Past the generics to the body. A value or closed enum has a `:`.
+    let mut i = inc(name_at);
+    let mut depth: u64 = 0;
+    loop {
+        let kind = significant_kind(in l, i);
+        if kind == k_eof() || (depth == 0 && kind == k_colon()) {
+            return;
+        }
+        if depth == 0 && kind == k_l_brace() {
+            break;
+        }
+        if opens(kind) {
+            depth = inc(depth);
+        } else if closes(kind) && depth > 0 {
+            depth = depth -% 1;
+        }
+        i = inc(i);
+    }
+    i = inc(i);
+    let owner = significant_name(inout l, name_at);
+    let mut rows = ChunkSeq::new[LazyRow]();
+    let mut any = false;
+    loop {
+        let first = significant_kind(in l, i);
+        if first == k_eof() || first == k_r_brace() {
+            break;
+        }
+        let delayed = significant_lazy(inout l, i);
+        let start = tstart(in l, w(u32_at(in l.p.sig, i)));
+        if delayed {
+            i = inc(i);
+        }
+        let variant = significant_name(inout l, i);
+        i = inc(i);
+        // To the comma or brace that ends the variant, counting the `name:`
+        // of each parameter of a lazy one.
+        let mut fields: u64 = 0;
+        let mut parameters = delayed && significant_kind(in l, i) == k_l_paren();
+        depth = 0;
+        loop {
+            let kind = significant_kind(in l, i);
+            if kind == k_eof() || (depth == 0 && (kind == k_comma() || kind == k_r_brace())) {
+                break;
             }
-            match found {
-                Option::Some(row) => {
-                    if row.start < first {
-                        first = row.start;
-                    }
-                    l.lazy_rows.push(row);
-                },
-                Option::None => {
-                    let path = join_names(inout l, name, in "::", v.name);
-                    l.lazy_rows.push(
-                        LazyRow {
-                            owner: name,
-                            variant: v.name,
-                            path,
-                            fields: list_len(in l.ast, v.fields),
-                            body: none(),
-                            start: 0,
-                            end: 0,
-                        },
-                    );
-                },
+            if opens(kind) {
+                depth = inc(depth);
+            } else if closes(kind) && depth > 0 {
+                depth = depth -% 1;
+                parameters = parameters && depth > 0;
+            } else if parameters && depth == 1 && kind == k_colon() {
+                fields = inc(fields);
+            }
+            i = inc(i);
+        }
+        let path = join_names(inout l, owner, in "::", variant);
+        rows.push(LazyRow { owner, variant, path, fields, delayed, start: n32(start) });
+        any = any || delayed;
+        if significant_kind(in l, i) == k_comma() {
+            i = inc(i);
+        }
+    }
+    if !any {
+        return;
+    }
+    for j in 0..rows.len() {
+        if let Option::Some(row) = rows.try_get(j) {
+            l.lazy_rows.push(row);
+        }
+    }
+    l.lazy_enums.push(LazyEnum { name: owner, generics: 0, start: 0, end: 0, boxed: false });
+}
+
+// Fills in the lazy enum `name` what its force functions take from its
+// declaration.
+fn declare_lazy_enum(inout l.{lazy_enums}: L, name: u32, generics: u32, start: u64, end: u64) {
+    for i in 0..l.lazy_enums.len() {
+        if let Option::Some(item) = l.lazy_enums.try_get(i) {
+            if item.name == name {
+                let _ = l.lazy_enums.try_set(
+                    i,
+                    LazyEnum {
+                        name,
+                        generics,
+                        start: n32(start),
+                        end: n32(end),
+                        boxed: item.boxed,
+                    },
+                );
             }
         }
     }
-    l.lazy_enums.push(LazyEnum { name, generics, start: first, end: n32(end), boxed: false });
 }
 
 // The attribute that gives a closed enum variant its sentinel value.
@@ -7142,8 +7236,11 @@ fn match_expr(inout l: L) -> u32 {
     expect(inout l, k_match());
     // `match inout e { .. }`: the arms' bindings write through `e` (§4.3).
     let writable = eat(inout l, k_inout());
-    let value = restricted(inout l);
+    let mut value = restricted(inout l);
     expect(inout l, k_l_brace());
+    // Set by a first arm that names a variant of a lazy enum (`lazy.ves`).
+    let mut forced: Option[Forced] = Option::None;
+    let mut first = true;
     let mut box_arm = false;
     let m = mark(in l);
     loop {
@@ -7157,6 +7254,13 @@ fn match_expr(inout l: L) -> u32 {
         let arm = pattern(inout l);
         box_arm = box_arm || l.payload_writes != prior;
         l.allow_or_pattern = previous;
+        if first && !l.lazy_enums.is_empty() {
+            forced = forced_by(in l, arm, false);
+            if let Option::Some(found) = forced {
+                value = force_scrutinee(inout l, value, found, start);
+            }
+        }
+        first = false;
         let outer = vals_mark(in l);
         bind_pattern(inout l, arm);
         let guard = if eat(inout l, k_if()) {
@@ -7183,6 +7287,9 @@ fn match_expr(inout l: L) -> u32 {
         }
     }
     expect(inout l, k_r_brace());
+    if let Option::Some(found) = forced {
+        push_unreachable_arms(inout l, m, found, start);
+    }
     let arms = list_from(inout l, m);
     let end = l.last;
     let flag = if writable || box_arm {
@@ -10015,6 +10122,9 @@ fn run(inout l: L) {
             }
         }
         prev_fn = k == k_fn();
+    }
+    if !l.p.surface {
+        scan_lazy_enums(inout l);
     }
     loop {
         if at(in l, k_eof()) {
