@@ -27,6 +27,10 @@ impl Abi for BrokerAddress {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChannelError {
     InvalidEndpoint,
+    InvalidAddress,
+    Unresolved { status: i32 },
+    UnknownBroker,
+    NoBroker,
     DiscoveryRequired,
     ChannelWire { error: vesper__flux_2wire__KwErr },
     UnsupportedApiVersion { key: i64, version: i64 },
@@ -43,32 +47,45 @@ impl Abi for ChannelError {
             ChannelError::InvalidEndpoint => {
                 out[0] = 0;
             }
-            ChannelError::DiscoveryRequired => {
+            ChannelError::InvalidAddress => {
                 out[0] = 1;
             }
-            ChannelError::ChannelWire { error: f0 } => {
+            ChannelError::Unresolved { status: f0 } => {
                 out[0] = 2;
                 Abi::put(f0, &mut out[1..]);
             }
-            ChannelError::UnsupportedApiVersion { key: f0, version: f1 } => {
+            ChannelError::UnknownBroker => {
                 out[0] = 3;
+            }
+            ChannelError::NoBroker => {
+                out[0] = 4;
+            }
+            ChannelError::DiscoveryRequired => {
+                out[0] = 5;
+            }
+            ChannelError::ChannelWire { error: f0 } => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+            }
+            ChannelError::UnsupportedApiVersion { key: f0, version: f1 } => {
+                out[0] = 7;
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
             ChannelError::ChannelAuth { error: f0 } => {
-                out[0] = 4;
+                out[0] = 8;
                 Abi::put(f0, &mut out[1..]);
             }
             ChannelError::ChannelTransport { error: f0 } => {
-                out[0] = 5;
+                out[0] = 9;
                 Abi::put(f0, &mut out[1..]);
             }
             ChannelError::ChannelTls { error: f0 } => {
-                out[0] = 6;
+                out[0] = 10;
                 Abi::put(f0, &mut out[1..]);
             }
             ChannelError::SourceIndexError { error: f0 } => {
-                out[0] = 7;
+                out[0] = 11;
                 Abi::put(f0, &mut out[1..]);
             }
         }
@@ -76,13 +93,17 @@ impl Abi for ChannelError {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => ChannelError::InvalidEndpoint,
-            1 => ChannelError::DiscoveryRequired,
-            2 => ChannelError::ChannelWire { error: Abi::get(&words[1..]) },
-            3 => ChannelError::UnsupportedApiVersion { key: Abi::get(&words[1..]), version: Abi::get(&words[2..]) },
-            4 => ChannelError::ChannelAuth { error: Abi::get(&words[1..]) },
-            5 => ChannelError::ChannelTransport { error: Abi::get(&words[1..]) },
-            6 => ChannelError::ChannelTls { error: Abi::get(&words[1..]) },
-            7 => ChannelError::SourceIndexError { error: Abi::get(&words[1..]) },
+            1 => ChannelError::InvalidAddress,
+            2 => ChannelError::Unresolved { status: Abi::get(&words[1..]) },
+            3 => ChannelError::UnknownBroker,
+            4 => ChannelError::NoBroker,
+            5 => ChannelError::DiscoveryRequired,
+            6 => ChannelError::ChannelWire { error: Abi::get(&words[1..]) },
+            7 => ChannelError::UnsupportedApiVersion { key: Abi::get(&words[1..]), version: Abi::get(&words[2..]) },
+            8 => ChannelError::ChannelAuth { error: Abi::get(&words[1..]) },
+            9 => ChannelError::ChannelTransport { error: Abi::get(&words[1..]) },
+            10 => ChannelError::ChannelTls { error: Abi::get(&words[1..]) },
+            11 => ChannelError::SourceIndexError { error: Abi::get(&words[1..]) },
             tag => panic!("invalid ChannelError tag {tag} from Vesper"),
         }
     }
@@ -214,6 +235,23 @@ impl Abi for vesper__flux_2client__GroupAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__flux_2client__GroupSpan { pub owned: bool, pub start: i64, pub start_lsn: u64, pub end: i64, pub end_lsn: u64 }
+
+impl Abi for vesper__flux_2client__GroupSpan {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.owned, &mut out[0..]);
+        Abi::put(&self.start, &mut out[1..]);
+        Abi::put(&self.start_lsn, &mut out[2..]);
+        Abi::put(&self.end, &mut out[3..]);
+        Abi::put(&self.end_lsn, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__flux_2client__GroupSpan { owned: Abi::get(&words[0..]), start: Abi::get(&words[1..]), start_lsn: Abi::get(&words[2..]), end: Abi::get(&words[3..]), end_lsn: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum vesper__flux_2client__IndexError {
     IndexHeader,
     IndexCorrupt,
@@ -257,6 +295,20 @@ impl Abi for vesper__flux_2client__IndexError {
             5 => vesper__flux_2client__IndexError::LostAssignment,
             tag => panic!("invalid vesper__flux_2client__IndexError tag {tag} from Vesper"),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__flux_2client__Position { pub offset: i64, pub lsn: u64 }
+
+impl Abi for vesper__flux_2client__Position {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.offset, &mut out[0..]);
+        Abi::put(&self.lsn, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__flux_2client__Position { offset: Abi::get(&words[0..]), lsn: Abi::get(&words[1..]) }
     }
 }
 
@@ -566,6 +618,99 @@ impl<'a> ChannelRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `Cluster` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_flux_channel_Cluster_drop`.
+pub struct Cluster {
+    words: [u64; 12],
+}
+
+impl Cluster {
+    /// # Safety
+    /// `words` must hold a `Cluster` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 12];
+        owned.copy_from_slice(&words[..12]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> ClusterRef<'_> {
+        ClusterRef { words: &self.words }
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_flux_channel_Cluster_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Cluster { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Cluster {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Cluster {}
+
+/// A borrowed view of a Vesper `Cluster` value, read in place.
+#[derive(Clone, Copy)]
+pub struct ClusterRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> ClusterRef<'a> {
+    pub fn links(&self) -> LinkSeq<'a> {
+        let w: &'a [u64] = self.words;
+        unsafe { LinkSeq::from_handle(w[0]) }
+    }
+    pub fn client_id(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn secure(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[2..])
+    }
+    pub fn server_name(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn anchors(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn mechanism(&self) -> Option<vesper__flux_2auth__Mechanism> {
+        let w: &'a [u64] = self.words;
+        <Option<vesper__flux_2auth__Mechanism> as Abi>::get(&w[5..])
+    }
+    pub fn user(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[7]) }
+    }
+    pub fn password(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[8]) }
+    }
+    pub fn timeout_ms(&self) -> i32 {
+        let w: &'a [u64] = self.words;
+        <i32 as Abi>::get(&w[9..])
+    }
+    pub fn max_rounds(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[10..])
+    }
+    pub fn max_response(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[11..])
+    }
+}
+
 /// Owned handle of a Vesper `Endpoints` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_flux_channel_Endpoints_drop`.
 pub struct Endpoints {
@@ -616,6 +761,67 @@ impl<'a> EndpointsRef<'a> {
     pub fn addresses(&self) -> vesper_port_abi::SeqRef<'a, BrokerAddress> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+}
+
+/// Owned handle of a Vesper `Link` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_flux_channel_Link_drop`.
+pub struct Link {
+    words: [u64; 38],
+}
+
+impl Link {
+    /// # Safety
+    /// `words` must hold a `Link` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 38];
+        owned.copy_from_slice(&words[..38]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> LinkRef<'_> {
+        LinkRef { words: &self.words }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_flux_channel_Link_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Link {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Link { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Link {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Link {}
+
+/// A borrowed view of a Vesper `Link` value, read in place.
+#[derive(Clone, Copy)]
+pub struct LinkRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> LinkRef<'a> {
+    pub fn node(&self) -> i64 {
+        let w: &'a [u64] = self.words;
+        <i64 as Abi>::get(&w[0..])
+    }
+    pub fn open(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[1..])
+    }
+    pub fn channel(&self) -> ChannelRef<'a> {
+        let w: &'a [u64] = self.words;
+        ChannelRef { words: &w[2..38] }
     }
 }
 
@@ -839,6 +1045,75 @@ impl<'a> vesper__flux_2client__FetchedRef<'a> {
     pub fn payload(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[7]) }
+    }
+}
+
+/// Owned handle of a Vesper `vesper__flux_2client__GroupIndex` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_flux_channel_vesper__flux_2client__GroupIndex_drop`.
+pub struct vesper__flux_2client__GroupIndex {
+    words: [u64; 5],
+}
+
+impl vesper__flux_2client__GroupIndex {
+    /// # Safety
+    /// `words` must hold a `vesper__flux_2client__GroupIndex` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 5];
+        owned.copy_from_slice(&words[..5]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__flux_2client__GroupIndexRef<'_> {
+        vesper__flux_2client__GroupIndexRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__flux_2client__GroupIndex {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_flux_channel_vesper__flux_2client__GroupIndex_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__flux_2client__GroupIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__flux_2client__GroupIndex { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__flux_2client__GroupIndex {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__flux_2client__GroupIndex {}
+
+/// A borrowed view of a Vesper `vesper__flux_2client__GroupIndex` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__flux_2client__GroupIndexRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__flux_2client__GroupIndexRef<'a> {
+    pub fn count(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn max_epochs(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn keep(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn generations(&self) -> vesper_port_abi::SeqRef<'a, i32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn spans(&self) -> vesper_port_abi::SeqRef<'a, vesper__flux_2client__GroupSpan> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
     }
 }
 
@@ -1376,6 +1651,54 @@ impl<'a> vesper__warp_2tls__schedule__HandshakeKeysRef<'a> {
     }
 }
 
+/// A borrowed view of a Vesper `ChunkSeq[Link]` that a handle owns, read in
+/// place (export ABI v4): its elements are `LinkRef` views.
+#[derive(Clone, Copy)]
+pub struct LinkSeq<'a> {
+    data: *const u64,
+    len: usize,
+    _owner: core::marker::PhantomData<&'a [u64]>,
+}
+
+impl<'a> LinkSeq<'a> {
+    /// # Safety
+    /// `handle` is 0 (an empty slot) or a live sequence of `Link` values that
+    /// stays alive and unchanged for `'a`.
+    unsafe fn from_handle(handle: u64) -> Self {
+        if handle == 0 {
+            return Self { data: core::ptr::null(), len: 0, _owner: core::marker::PhantomData };
+        }
+        // SAFETY: a sequence header is `{len, cap, data}`.
+        let h = handle as usize as *const u64;
+        unsafe { Self { data: *h.add(2) as usize as *const u64, len: *h as usize, _owner: core::marker::PhantomData } }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The element at `i`, read in place.
+    pub fn get(&self, i: usize) -> Option<LinkRef<'a>> {
+        // SAFETY: element `i < len` is the 38 words at `data + i * 38`.
+        (i < self.len).then(|| LinkRef { words: unsafe { core::slice::from_raw_parts(self.data.add(i * 38), 38) } })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = LinkRef<'a>> + 'a {
+        let s = *self;
+        (0..s.len).map(move |i| s.get(i).expect("in bounds"))
+    }
+}
+
+impl core::fmt::Debug for LinkSeq<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "LinkSeq(len {})", self.len)
+    }
+}
+
 /// An owned Rust tree of a Vesper `Channel` value (export ABI v4): `Channel::encode`
 /// builds the Vesper value from it once, and `ChannelRef::decode` reads one back.
 #[derive(Clone, Debug, PartialEq)]
@@ -1433,6 +1756,75 @@ unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     Abi::put(&tree.plain, &mut w[35..]);
 }
 
+/// An owned Rust tree of a Vesper `Cluster` value (export ABI v4): `Cluster::encode`
+/// builds the Vesper value from it once, and `ClusterRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClusterTree {
+    pub links: Vec<LinkTree>,
+    pub client_id: Vec<u8>,
+    pub secure: bool,
+    pub server_name: Vec<u8>,
+    pub anchors: Vec<u8>,
+    pub mechanism: Option<vesper__flux_2auth__Mechanism>,
+    pub user: Vec<u8>,
+    pub password: Vec<u8>,
+    pub timeout_ms: i32,
+    pub max_rounds: u64,
+    pub max_response: u64,
+}
+
+impl ClusterRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> ClusterTree {
+        ClusterTree {
+            links: self.links().iter().map(|x| x.decode()).collect(),
+            client_id: self.client_id().to_vec(),
+            secure: self.secure(),
+            server_name: self.server_name().to_vec(),
+            anchors: self.anchors().to_vec(),
+            mechanism: self.mechanism(),
+            user: self.user().to_vec(),
+            password: self.password().to_vec(),
+            timeout_ms: self.timeout_ms(),
+            max_rounds: self.max_rounds(),
+            max_response: self.max_response(),
+        }
+    }
+}
+
+impl Cluster {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &ClusterTree) -> Self {
+        let mut words = [0u64; 12];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_cluster(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> ClusterTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 12 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_cluster(tree: &ClusterTree, w: &mut [u64]) {
+    w[0] = unsafe { handle_seq((&tree.links).len(), 38, |i, slot| encode_link(&(&tree.links)[i], slot)) };
+    w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.client_id) };
+    Abi::put(&tree.secure, &mut w[2..]);
+    w[3] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.server_name) };
+    w[4] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.anchors) };
+    Abi::put(&tree.mechanism, &mut w[5..]);
+    w[7] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.user) };
+    w[8] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.password) };
+    Abi::put(&tree.timeout_ms, &mut w[9..]);
+    Abi::put(&tree.max_rounds, &mut w[10..]);
+    Abi::put(&tree.max_response, &mut w[11..]);
+}
+
 /// An owned Rust tree of a Vesper `Endpoints` value (export ABI v4): `Endpoints::encode`
 /// builds the Vesper value from it once, and `EndpointsRef::decode` reads one back.
 #[derive(Clone, Debug, PartialEq)]
@@ -1470,6 +1862,51 @@ impl Endpoints {
 /// `w` holds 1 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_endpoints(tree: &EndpointsTree, w: &mut [u64]) {
     w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.addresses) };
+}
+
+/// An owned Rust tree of a Vesper `Link` value (export ABI v4): `Link::encode`
+/// builds the Vesper value from it once, and `LinkRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkTree {
+    pub node: i64,
+    pub open: bool,
+    pub channel: ChannelTree,
+}
+
+impl LinkRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> LinkTree {
+        LinkTree {
+            node: self.node(),
+            open: self.open(),
+            channel: self.channel().decode(),
+        }
+    }
+}
+
+impl Link {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &LinkTree) -> Self {
+        let mut words = [0u64; 38];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_link(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> LinkTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 38 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_link(tree: &LinkTree, w: &mut [u64]) {
+    Abi::put(&tree.node, &mut w[0..]);
+    Abi::put(&tree.open, &mut w[1..]);
+    unsafe { encode_channel(&tree.channel, &mut w[2..38]) };
 }
 
 /// An owned Rust tree of a Vesper `TrustStore` value (export ABI v4): `TrustStore::encode`
@@ -1635,6 +2072,57 @@ unsafe fn encode_vesper__flux_2client___fetched(tree: &vesper__flux_2client__Fet
     w[5] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.records) };
     w[6] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.headers) };
     w[7] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.payload) };
+}
+
+/// An owned Rust tree of a Vesper `vesper__flux_2client__GroupIndex` value (export ABI v4): `vesper__flux_2client__GroupIndex::encode`
+/// builds the Vesper value from it once, and `vesper__flux_2client__GroupIndexRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct vesper__flux_2client__GroupIndexTree {
+    pub count: u64,
+    pub max_epochs: u64,
+    pub keep: u64,
+    pub generations: Vec<i32>,
+    pub spans: Vec<vesper__flux_2client__GroupSpan>,
+}
+
+impl vesper__flux_2client__GroupIndexRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> vesper__flux_2client__GroupIndexTree {
+        vesper__flux_2client__GroupIndexTree {
+            count: self.count(),
+            max_epochs: self.max_epochs(),
+            keep: self.keep(),
+            generations: self.generations().to_vec(),
+            spans: self.spans().to_vec(),
+        }
+    }
+}
+
+impl vesper__flux_2client__GroupIndex {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &vesper__flux_2client__GroupIndexTree) -> Self {
+        let mut words = [0u64; 5];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_vesper__flux_2client___group_index(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> vesper__flux_2client__GroupIndexTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 5 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_vesper__flux_2client___group_index(tree: &vesper__flux_2client__GroupIndexTree, w: &mut [u64]) {
+    Abi::put(&tree.count, &mut w[0..]);
+    Abi::put(&tree.max_epochs, &mut w[1..]);
+    Abi::put(&tree.keep, &mut w[2..]);
+    w[3] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.generations) };
+    w[4] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.spans) };
 }
 
 /// An owned Rust tree of a Vesper `vesper__flux_2client__Member` value (export ABI v4): `vesper__flux_2client__Member::encode`
@@ -2110,6 +2598,25 @@ pub mod repr {
         pub connected: vesper_port_abi::Word<bool>,
     }
 
+    /// Mirror of the Vesper copy struct `vesper__flux_2client__GroupSpan` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__flux_2client__GroupSpan {
+        pub owned: vesper_port_abi::Word<bool>,
+        pub start: i64,
+        pub start_lsn: u64,
+        pub end: i64,
+        pub end_lsn: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `vesper__flux_2client__Position` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__flux_2client__Position {
+        pub offset: i64,
+        pub lsn: u64,
+    }
+
     /// Mirror of the Vesper copy struct `vesper__flux_2client__Route` (4 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2186,6 +2693,65 @@ impl repr::vesper__flux_2client__Broker {
     }
 }
 
+// The mirror of `vesper__flux_2client__GroupSpan` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__flux_2client__GroupSpan>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::vesper__flux_2client__GroupSpan>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__GroupSpan, owned) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__GroupSpan, start) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__GroupSpan, start_lsn) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__GroupSpan, end) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__GroupSpan, end_lsn) == 4 * 8);
+};
+
+// SAFETY: `repr::vesper__flux_2client__GroupSpan` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__flux_2client__GroupSpan {
+    const WORDS: usize = 5;
+}
+
+impl repr::vesper__flux_2client__GroupSpan {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__flux_2client__GroupSpan) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__flux_2client__GroupSpan {
+        <vesper__flux_2client__GroupSpan as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `vesper__flux_2client__Position` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__flux_2client__Position>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::vesper__flux_2client__Position>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__Position, offset) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__flux_2client__Position, lsn) == 1 * 8);
+};
+
+// SAFETY: `repr::vesper__flux_2client__Position` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__flux_2client__Position {
+    const WORDS: usize = 2;
+}
+
+impl repr::vesper__flux_2client__Position {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__flux_2client__Position) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__flux_2client__Position {
+        <vesper__flux_2client__Position as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `vesper__flux_2client__Route` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::vesper__flux_2client__Route>() == 4 * 8);
@@ -2220,6 +2786,7 @@ const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<BrokerAddress as Abi>::WORDS == 7);
 const _: () = assert!(<ChannelError as Abi>::WORDS == 6);
 const _: () = assert!(<Option<i64> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<vesper__flux_2client__Position> as Abi>::WORDS == 3);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<i64 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
@@ -2227,7 +2794,9 @@ const _: () = assert!(<vesper__flux_2auth__AuthError as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__flux_2auth__Mechanism as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__flux_2client__Broker as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__flux_2client__GroupAction as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__flux_2client__GroupSpan as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__flux_2client__IndexError as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__flux_2client__Position as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__flux_2client__Route as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__flux_2pulse__SocketError as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__flux_2sasl__SaslError as Abi>::WORDS == 1);
@@ -2240,10 +2809,13 @@ unsafe extern "C" {
     fn vesper_flux_channel_live_allocations() -> i64;
     fn vesper_flux_channel_box_new(size: i64) -> i64;
     fn vesper_flux_channel_Channel_drop(value: *mut u64) -> i64;
+    fn vesper_flux_channel_Cluster_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_Endpoints_drop(value: *mut u64) -> i64;
+    fn vesper_flux_channel_Link_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_TrustStore_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__flux_2client__Client_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__flux_2client__Fetched_drop(value: *mut u64) -> i64;
+    fn vesper_flux_channel_vesper__flux_2client__GroupIndex_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__flux_2client__Member_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__flux_2client__Producer_drop(value: *mut u64) -> i64;
     fn vesper_flux_channel_vesper__flux_2pulse__Socket_drop(value: *mut u64) -> i64;
@@ -2287,8 +2859,34 @@ unsafe extern "C" {
     fn vesper_flux_channel_channel_set_timeout(channel: *mut u64, timeout_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_channel_wait_leaders(channel: *mut u64, routes: *mut u64, cid: *mut u64, topic: *mut u64, expected: i64, max_response: i64, retry_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_channel_wait_successor(channel: *mut u64, routes: *mut u64, cid: *mut u64, topic: *mut u64, partition: i64, failed_node: i64, max_response: i64, retry_ms: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_any(cluster: *mut u64, routes: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_close(cluster: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_connect(cluster: *mut u64, routes: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_disconnect(cluster: *mut u64, routes: *mut u64, node: i64) -> i64;
+    fn vesper_flux_channel_cluster_group_heartbeat(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_group_join(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_group_leave(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_group_sync(cluster: *mut u64, routes: *mut u64, member: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_new(result: *mut u64, client_id: *mut u64, timeout_ms: i64, mechanism: *mut u64, user: *mut u64, password: *mut u64, max_rounds: i64, max_response: i64) -> i64;
+    fn vesper_flux_channel_cluster_next_id(cluster: *mut u64, routes: *mut u64, node: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_request(cluster: *mut u64, node: i64, request: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_secure(cluster: *mut u64, anchors: *mut u64, server_name: *mut u64) -> i64;
+    fn vesper_flux_channel_cluster_set_timeout(cluster: *mut u64, routes: *mut u64, node: i64, timeout_ms: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_endpoints_add(endpoints: *mut u64, ip: *mut u64, port: i64, scope_id: i64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_endpoints_new(result: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_accept(index: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_cut(result: *mut u64, index: *mut u64, binding: i64, position: *mut u64, earliest: i64, latest: i64, cap: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_epochs(index: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_frame(index: *mut u64, generation: i64, spans: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_header(fingerprint: *mut u64, count: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_keep(index: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_latest(result: *mut u64, index: *mut u64, binding: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_open(result: *mut u64, bytes: *mut u64, fingerprint: *mut u64, count: i64, max_epochs: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_publish(result: *mut u64, index: *mut u64, epoch: i64, binding: i64, assigned: i64, committed: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_resume(result: *mut u64, index: *mut u64, binding: i64, committed: *mut u64, first: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_group_log_span(result: *mut u64, index: *mut u64, epoch: i64, binding: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_channel_membership_abandon(m: *mut u64) -> i64;
+    fn vesper_flux_channel_membership_adopt(m: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_membership_new(result: *mut u64, group: *mut u64, has_instance: i64, instance: *mut u64, session_ms: i64, rebalance_ms: i64, topics: *mut u64, lengths: *mut u64, partitions: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_membership_poll(result: *mut u64, member: *mut u64, cut: i64, published: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_channel_pem_anchors(pem: *mut u64) -> i64;
@@ -2867,6 +3465,171 @@ pub fn channel_wait_successor(channel: &mut Channel, routes: &mut vesper__flux_2
     }
 }
 
+/// Calls `cluster_any` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_any`).
+pub fn cluster_any(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client) -> Result<i64, ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_any` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_any(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_any"),
+    }
+}
+
+/// Calls `cluster_close` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_close`).
+pub fn cluster_close(cluster: &mut Cluster) -> () {
+    // SAFETY: `vesper_flux_channel_cluster_close` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_close(cluster.words.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `cluster_connect` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_connect`).
+pub fn cluster_connect(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_connect` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_connect(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_connect"),
+    }
+}
+
+/// Calls `cluster_disconnect` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_disconnect`).
+pub fn cluster_disconnect(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, node: i64) -> () {
+    // SAFETY: `vesper_flux_channel_cluster_disconnect` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_disconnect(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), node as i64) };
+    { let _ = raw; }
+}
+
+/// Calls `cluster_group_heartbeat` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_heartbeat`).
+pub fn cluster_group_heartbeat(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_heartbeat` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_heartbeat(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_heartbeat"),
+    }
+}
+
+/// Calls `cluster_group_join` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_join`).
+pub fn cluster_group_join(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<bool, ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_join` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_join(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw != 0),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_join"),
+    }
+}
+
+/// Calls `cluster_group_leave` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_leave`).
+pub fn cluster_group_leave(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_leave` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_leave(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_ptr().cast_mut(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_leave"),
+    }
+}
+
+/// Calls `cluster_group_sync` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_group_sync`).
+pub fn cluster_group_sync(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_group_sync` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_group_sync(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), member.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_group_sync"),
+    }
+}
+
+/// Calls `cluster_new` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_new`).
+pub fn cluster_new(client_id: &[u8], timeout_ms: i32, mechanism: Option<vesper__flux_2auth__Mechanism>, user: &[u8], password: &[u8], max_rounds: u64, max_response: u64) -> Cluster {
+    let mut result = [0u64; 12];
+    let mut arg_mechanism = [0u64; <Option<vesper__flux_2auth__Mechanism> as Abi>::WORDS];
+    Abi::put(&mechanism, &mut arg_mechanism);
+    // SAFETY: `vesper_flux_channel_cluster_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(client_id, |view_client_id| vesper_port_abi::with_slice(user, |view_user| vesper_port_abi::with_slice(password, |view_password| unsafe { vesper_flux_channel_cluster_new(result.as_mut_ptr(), view_client_id, timeout_ms as i64, arg_mechanism.as_mut_ptr(), view_user, view_password, max_rounds as i64, max_response as i64) })));
+    unsafe { Cluster::from_words(&result[0..]) }
+}
+
+/// Calls `cluster_next_id` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_next_id`).
+pub fn cluster_next_id(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, node: i64) -> Result<i64, ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_next_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_next_id(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), node as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_next_id"),
+    }
+}
+
+/// Calls `cluster_request` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_request`).
+pub fn cluster_request(cluster: &mut Cluster, node: i64, request: &[u8]) -> Result<Vec<u8>, ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_request` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(request, |view_request| unsafe { vesper_flux_channel_cluster_request(cluster.words.as_mut_ptr(), node as i64, view_request, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_request"),
+    }
+}
+
+/// Calls `cluster_secure` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_secure`).
+pub fn cluster_secure(cluster: &mut Cluster, anchors: &[u8], server_name: &[u8]) -> () {
+    // SAFETY: `vesper_flux_channel_cluster_secure` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(anchors, |view_anchors| vesper_port_abi::with_slice(server_name, |view_server_name| unsafe { vesper_flux_channel_cluster_secure(cluster.words.as_mut_ptr(), view_anchors, view_server_name) }));
+    { let _ = raw; }
+}
+
+/// Calls `cluster_set_timeout` of the Vesper library `flux_channel` (`vesper_flux_channel_cluster_set_timeout`).
+pub fn cluster_set_timeout(cluster: &mut Cluster, routes: &mut vesper__flux_2client__Client, node: i64, timeout_ms: i32) -> Result<(), ChannelError> {
+    let mut fail = [0u64; 7];
+    // SAFETY: `vesper_flux_channel_cluster_set_timeout` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_cluster_set_timeout(cluster.words.as_mut_ptr(), routes.words.as_mut_ptr(), node as i64, timeout_ms as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_cluster_set_timeout"),
+    }
+}
+
 /// Calls `endpoints_add` of the Vesper library `flux_channel` (`vesper_flux_channel_endpoints_add`).
 pub fn endpoints_add(endpoints: &mut Endpoints, ip: &[u8], port: u16, scope_id: u32) -> Result<(), ChannelError> {
     let mut fail = [0u64; 7];
@@ -2889,6 +3652,185 @@ pub fn endpoints_new() -> Endpoints {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_flux_channel_endpoints_new(result.as_mut_ptr()) };
     unsafe { Endpoints::from_words(&result[0..]) }
+}
+
+/// Calls `group_log_accept` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_accept`).
+pub fn group_log_accept(index: &mut vesper__flux_2client__GroupIndex, bytes: &[u8]) -> Result<(), vesper__flux_2client__IndexError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_accept` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_flux_channel_group_log_accept(index.words.as_mut_ptr(), view_bytes, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_accept"),
+    }
+}
+
+/// Calls `group_log_cut` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_cut`).
+pub fn group_log_cut(index: &vesper__flux_2client__GroupIndex, binding: u64, position: Option<vesper__flux_2client__Position>, earliest: i64, latest: i64, cap: i64) -> Result<repr::vesper__flux_2client__GroupSpan, vesper__flux_2client__IndexError> {
+    let mut result = [0u64; 5];
+    let mut arg_position = [0u64; <Option<vesper__flux_2client__Position> as Abi>::WORDS];
+    Abi::put(&position, &mut arg_position);
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_cut` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_cut(result.as_mut_ptr(), index.words.as_ptr().cast_mut(), binding as i64, arg_position.as_mut_ptr(), earliest as i64, latest as i64, cap as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::vesper__flux_2client__GroupSpan>(&result[0..])),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_cut"),
+    }
+}
+
+/// Calls `group_log_epochs` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_epochs`).
+pub fn group_log_epochs(index: &vesper__flux_2client__GroupIndex) -> u64 {
+    // SAFETY: `vesper_flux_channel_group_log_epochs` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_epochs(index.words.as_ptr().cast_mut()) };
+    raw as u64
+}
+
+/// Calls `group_log_frame` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_frame`).
+pub fn group_log_frame(index: &vesper__flux_2client__GroupIndex, generation: i32, spans: &[repr::vesper__flux_2client__GroupSpan]) -> Result<Vec<u8>, vesper__flux_2client__IndexError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_frame` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_mirror_slice(spans, |view_spans| unsafe { vesper_flux_channel_group_log_frame(index.words.as_ptr().cast_mut(), generation as i64, view_spans, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_frame"),
+    }
+}
+
+/// Calls `group_log_header` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_header`).
+pub fn group_log_header(fingerprint: &[u8], count: u64) -> Result<Vec<u8>, vesper__flux_2client__IndexError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(fingerprint, |view_fingerprint| unsafe { vesper_flux_channel_group_log_header(view_fingerprint, count as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_header"),
+    }
+}
+
+/// Calls `group_log_keep` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_keep`).
+pub fn group_log_keep(index: &vesper__flux_2client__GroupIndex) -> u64 {
+    // SAFETY: `vesper_flux_channel_group_log_keep` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_keep(index.words.as_ptr().cast_mut()) };
+    raw as u64
+}
+
+/// Calls `group_log_latest` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_latest`).
+pub fn group_log_latest(index: &vesper__flux_2client__GroupIndex, binding: u64) -> Result<Option<vesper__flux_2client__Position>, vesper__flux_2client__IndexError> {
+    let mut result = [0u64; 3];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_latest` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_latest(result.as_mut_ptr(), index.words.as_ptr().cast_mut(), binding as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(<Option<vesper__flux_2client__Position> as Abi>::get(&result[0..])),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_latest"),
+    }
+}
+
+/// Calls `group_log_open` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_open`).
+pub fn group_log_open(bytes: &[u8], fingerprint: &[u8], count: u64, max_epochs: u64) -> Result<vesper__flux_2client__GroupIndex, vesper__flux_2client__IndexError> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(fingerprint, |view_fingerprint| unsafe { vesper_flux_channel_group_log_open(result.as_mut_ptr(), view_bytes, view_fingerprint, count as i64, max_epochs as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(unsafe { vesper__flux_2client__GroupIndex::from_words(&result[0..]) }),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_open"),
+    }
+}
+
+/// Calls `group_log_publish` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_publish`).
+pub fn group_log_publish(index: &vesper__flux_2client__GroupIndex, epoch: u64, binding: u64, assigned: bool, committed: Option<i64>) -> Result<Option<vesper__flux_2client__Position>, vesper__flux_2client__IndexError> {
+    let mut result = [0u64; 3];
+    let mut arg_committed = [0u64; <Option<i64> as Abi>::WORDS];
+    Abi::put(&committed, &mut arg_committed);
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_publish` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_publish(result.as_mut_ptr(), index.words.as_ptr().cast_mut(), epoch as i64, binding as i64, assigned as i64, arg_committed.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(<Option<vesper__flux_2client__Position> as Abi>::get(&result[0..])),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_publish"),
+    }
+}
+
+/// Calls `group_log_resume` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_resume`).
+pub fn group_log_resume(index: &vesper__flux_2client__GroupIndex, binding: u64, committed: Option<vesper__flux_2client__Position>, first: &repr::vesper__flux_2client__Position) -> Result<repr::vesper__flux_2client__Position, vesper__flux_2client__IndexError> {
+    let mut result = [0u64; 2];
+    let mut arg_committed = [0u64; <Option<vesper__flux_2client__Position> as Abi>::WORDS];
+    Abi::put(&committed, &mut arg_committed);
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_resume` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_resume(result.as_mut_ptr(), index.words.as_ptr().cast_mut(), binding as i64, arg_committed.as_mut_ptr(), (first as *const repr::vesper__flux_2client__Position).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::vesper__flux_2client__Position>(&result[0..])),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_resume"),
+    }
+}
+
+/// Calls `group_log_span` of the Vesper library `flux_channel` (`vesper_flux_channel_group_log_span`).
+pub fn group_log_span(index: &vesper__flux_2client__GroupIndex, epoch: u64, binding: u64) -> Result<repr::vesper__flux_2client__GroupSpan, vesper__flux_2client__IndexError> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_channel_group_log_span` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_group_log_span(result.as_mut_ptr(), index.words.as_ptr().cast_mut(), epoch as i64, binding as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::vesper__flux_2client__GroupSpan>(&result[0..])),
+        1 => Err(<vesper__flux_2client__IndexError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_group_log_span"),
+    }
+}
+
+/// Calls `membership_abandon` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_abandon`).
+pub fn membership_abandon(m: &mut vesper__flux_2client__Member) -> () {
+    // SAFETY: `vesper_flux_channel_membership_abandon` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_membership_abandon(m.words.as_mut_ptr()) };
+    { let _ = raw; }
+}
+
+/// Calls `membership_adopt` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_adopt`).
+pub fn membership_adopt(m: &mut vesper__flux_2client__Member) -> Result<(), vesper__flux_2wire__KwErr> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_flux_channel_membership_adopt` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_channel_membership_adopt(m.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__flux_2wire__KwErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_channel_membership_adopt"),
+    }
 }
 
 /// Calls `membership_new` of the Vesper library `flux_channel` (`vesper_flux_channel_membership_new`).
@@ -3481,6 +4423,73 @@ impl Channel {
     /// `channel_wait_successor` (`vesper_flux_channel_channel_wait_successor`).
     pub fn wait_successor(&mut self, routes: &mut vesper__flux_2client__Client, cid: &[u8], topic: &[u8], partition: i64, failed_node: i64, max_response: u64, retry_ms: u64) -> Result<i64, ChannelError> {
         channel_wait_successor(self, routes, cid, topic, partition, failed_node, max_response, retry_ms)
+    }
+}
+
+impl Cluster {
+    /// `cluster_any` (`vesper_flux_channel_cluster_any`).
+    pub fn any(&mut self, routes: &mut vesper__flux_2client__Client) -> Result<i64, ChannelError> {
+        cluster_any(self, routes)
+    }
+
+    /// `cluster_close` (`vesper_flux_channel_cluster_close`).
+    pub fn close(&mut self) -> () {
+        cluster_close(self)
+    }
+
+    /// `cluster_connect` (`vesper_flux_channel_cluster_connect`).
+    pub fn connect(&mut self, routes: &mut vesper__flux_2client__Client, node: i64) -> Result<(), ChannelError> {
+        cluster_connect(self, routes, node)
+    }
+
+    /// `cluster_disconnect` (`vesper_flux_channel_cluster_disconnect`).
+    pub fn disconnect(&mut self, routes: &mut vesper__flux_2client__Client, node: i64) -> () {
+        cluster_disconnect(self, routes, node)
+    }
+
+    /// `cluster_group_heartbeat` (`vesper_flux_channel_cluster_group_heartbeat`).
+    pub fn group_heartbeat(&mut self, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+        cluster_group_heartbeat(self, routes, member, node)
+    }
+
+    /// `cluster_group_join` (`vesper_flux_channel_cluster_group_join`).
+    pub fn group_join(&mut self, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<bool, ChannelError> {
+        cluster_group_join(self, routes, member, node)
+    }
+
+    /// `cluster_group_leave` (`vesper_flux_channel_cluster_group_leave`).
+    pub fn group_leave(&mut self, routes: &mut vesper__flux_2client__Client, member: &vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+        cluster_group_leave(self, routes, member, node)
+    }
+
+    /// `cluster_group_sync` (`vesper_flux_channel_cluster_group_sync`).
+    pub fn group_sync(&mut self, routes: &mut vesper__flux_2client__Client, member: &mut vesper__flux_2client__Member, node: i64) -> Result<(), ChannelError> {
+        cluster_group_sync(self, routes, member, node)
+    }
+
+    /// `cluster_new` (`vesper_flux_channel_cluster_new`).
+    pub fn new(client_id: &[u8], timeout_ms: i32, mechanism: Option<vesper__flux_2auth__Mechanism>, user: &[u8], password: &[u8], max_rounds: u64, max_response: u64) -> Cluster {
+        cluster_new(client_id, timeout_ms, mechanism, user, password, max_rounds, max_response)
+    }
+
+    /// `cluster_next_id` (`vesper_flux_channel_cluster_next_id`).
+    pub fn next_id(&mut self, routes: &mut vesper__flux_2client__Client, node: i64) -> Result<i64, ChannelError> {
+        cluster_next_id(self, routes, node)
+    }
+
+    /// `cluster_request` (`vesper_flux_channel_cluster_request`).
+    pub fn request(&mut self, node: i64, request: &[u8]) -> Result<Vec<u8>, ChannelError> {
+        cluster_request(self, node, request)
+    }
+
+    /// `cluster_secure` (`vesper_flux_channel_cluster_secure`).
+    pub fn secure(&mut self, anchors: &[u8], server_name: &[u8]) -> () {
+        cluster_secure(self, anchors, server_name)
+    }
+
+    /// `cluster_set_timeout` (`vesper_flux_channel_cluster_set_timeout`).
+    pub fn set_timeout(&mut self, routes: &mut vesper__flux_2client__Client, node: i64, timeout_ms: i32) -> Result<(), ChannelError> {
+        cluster_set_timeout(self, routes, node, timeout_ms)
     }
 }
 

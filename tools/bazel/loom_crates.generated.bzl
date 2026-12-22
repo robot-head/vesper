@@ -22,7 +22,7 @@ LOOM_CRATES = {
             directory = "vesper/artifact",
             deps = [
                 "//crates/vesper-aether:artifact-host_package",
-                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-loom-cas-codec:package",
             ],
         ),
         struct(
@@ -51,8 +51,8 @@ LOOM_CRATES = {
                 "//crates/vesper-aether:artifact_package",
                 "//crates/vesper-aether:hotset_package",
                 "//crates/vesper-aether:snapshot_package",
-                "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
+                "//packages/vesper-loom-cas-codec:package",
             ],
         ),
         struct(
@@ -237,62 +237,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-beacon-arrow": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-        struct(
-            name = "grpc_package",
-            directory = "vesper/grpc",
-            deps = [
-                "//crates/vesper-beacon-arrow:port_package",
-                "//crates/vesper-flux:compression_package",
-                "//packages/vesper-crypto:package",
-                "//packages/vesper-prism-hpack:package",
-                "//packages/vesper-prism-http2:package",
-            ],
-        ),
-        struct(
-            name = "ipc_package",
-            directory = "vesper/ipc",
-            deps = [
-                "//crates/vesper-beacon-arrow:port_package",
-                "//crates/vesper-flux:compression_package",
-            ],
-        ),
-        struct(
-            name = "otlp_package",
-            directory = "vesper/otlp",
-            deps = [
-                "//crates/vesper-beacon-arrow:port_package",
-                "//crates/vesper-beacon-arrow:values_package",
-                "//packages/vesper-aegis:package",
-            ],
-        ),
-        struct(
-            name = "spans_package",
-            directory = "vesper/spans",
-            deps = [
-                "//crates/vesper-beacon-arrow:port_package",
-                "//crates/vesper-beacon:port_package",
-            ],
-        ),
-        struct(
-            name = "values_package",
-            directory = "vesper/values",
-            deps = [
-                "//crates/vesper-beacon-arrow:port_package",
-                "//packages/vesper-aegis:package",
-            ],
-        ),
-    ],
-    "crates/vesper-beacon": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-bench": [
         struct(
             name = "port_package",
@@ -385,6 +329,16 @@ LOOM_CRATES = {
             ],
         ),
     ],
+    "crates/vesper-fiber-abi": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+            deps = [
+                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-fiber-abi:package",
+            ],
+        ),
+    ],
     "crates/vesper-flux": [
         struct(
             name = "port_package",
@@ -415,6 +369,14 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:pulse_package",
                 "//crates/vesper-flux:tls_package",
                 "//crates/vesper-flux:wire_package",
+            ],
+            vsys = [
+                "memory-linux.vsys",
+                "memory-macos.vsys",
+                "memory-windows.vsys",
+                "resolve-linux.vsys",
+                "resolve-macos.vsys",
+                "resolve-windows.vsys",
             ],
         ),
         struct(
@@ -497,18 +459,13 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-aegis:package",
                 "//packages/vesper-crypto:package",
+                "//packages/vesper-warp-crypto:package",
                 "//packages/vesper-warp-tls:package",
             ],
         ),
         struct(
             name = "wire_package",
             directory = "vesper/wire",
-        ),
-    ],
-    "crates/vesper-forge-runner": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
     "crates/vesper-forge": [
@@ -518,16 +475,6 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-ast:package",
                 "//packages/vesper-front:package",
-            ],
-        ),
-    ],
-    "crates/vesper-gpu-compute": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            vsys = [
-                "libc.vsys",
-                "vk.vsys",
             ],
         ),
     ],
@@ -594,6 +541,30 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis-vulkan:core_package",
                 "//crates/vesper-ignis-vulkan:device_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "display_package",
+            directory = "vesper/display",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:presentation_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
+            ],
+        ),
+        struct(
+            name = "display-probe_package",
+            directory = "vesper/display-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:display_package",
+                "//crates/vesper-ignis-vulkan:presentation_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
@@ -601,8 +572,8 @@ LOOM_CRATES = {
             name = "present_package",
             directory = "vesper/present",
             deps = [
-                "//crates/vesper-gpu-compute:port_package",
                 "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-gpu-compute:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
@@ -643,6 +614,28 @@ LOOM_CRATES = {
             name = "registry_package",
             directory = "vesper/registry",
             deps = [
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "render_package",
+            directory = "vesper/render",
+            deps = [
+                "//crates/vesper-ignis-vulkan:core_package",
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
+                "//crates/vesper-ignis:port_package",
+                "//crates/vesper-ignis:scene-contract_package",
+            ],
+        ),
+        struct(
+            name = "render-probe_package",
+            directory = "vesper/render-probe",
+            deps = [
+                "//crates/vesper-ignis-vulkan:device_package",
+                "//crates/vesper-ignis-vulkan:render_package",
+                "//crates/vesper-ignis-vulkan:scene_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
@@ -727,9 +720,9 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:shader-wasi_package",
                 "//crates/vesper-ignis:shader_package",
-                "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
                 "//packages/vesper-front:package",
+                "//packages/vesper-loom-cas-codec:package",
                 "//packages/vesper-std/hash:package",
             ],
         ),
@@ -786,18 +779,10 @@ LOOM_CRATES = {
     ],
     "crates/vesper-loom-cas": [
         struct(
-            name = "codec_package",
-            directory = "codec",
-            deps = [
-                "//packages/vesper-std/hash/sys:package",
-                "//packages/vesper-std/hash:package",
-            ],
-        ),
-        struct(
             name = "port_package",
             directory = "vesper",
             deps = [
-                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-loom-cas-codec:package",
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
@@ -814,8 +799,8 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
             deps = [
-                "//crates/vesper-simpulse:port_package",
                 "//packages/vesper-json-doc:package",
+                "//packages/vesper-simpulse:package",
             ],
         ),
     ],
@@ -900,28 +885,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-simd": [
-        struct(
-            name = "hybrid_native_package",
-            directory = "modules/native",
-            deps = [
-                "//crates/vesper-simd:port_package",
-                "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fs:package",
-            ],
-        ),
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-native-backend:package"],
-        ),
-    ],
-    "crates/vesper-simpulse": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-std-driver": [
         struct(
             name = "port_package",
@@ -932,12 +895,6 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/process:package",
             ],
-        ),
-    ],
-    "crates/vesper-tensor": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
 }

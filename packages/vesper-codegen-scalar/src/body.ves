@@ -49,7 +49,7 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, layout_of};
+use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/codegen-seq::{
@@ -65,6 +65,7 @@ use @vesper/codegen-seq::{
 };
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
     ATOMIC_CAS,
     ATOMIC_LOAD,
@@ -207,6 +208,89 @@ pub const INST_READ_MOVED: u64 = 82;
 // (`drop_temporaries`, #2653): the words of an instruction with no
 // operands whose `dest` is the temporary's value.
 pub const INST_DROP_TEMP: u64 = 83;
+// An owned temporary a failure must free (its value index, its drop tree as
+// the operands), and the pop of that many after the instruction.
+const INST_ARM_TEMP: u64 = 161;
+const INST_DISARM_TEMPS: u64 = 162;
+// Marks of one temporary's instructions: reached while it is still pending,
+// after it was consumed or dropped, or dropped there.
+const PENDING_LIVE: u64 = 1;
+const PENDING_DEAD: u64 = 2;
+const PENDING_DROP: u64 = 4;
+
+// The pending temporaries of one function (`body_abort_temps`). Instruction
+// slots number the function's instructions block by block from `bases`.
+struct PendingTemps {
+    bases: ChunkSeq[u64],
+    // Per slot: its last entry plus one in `entries`, (value index, previous
+    // entry) pairs.
+    heads: ChunkSeq[u64],
+    entries: ChunkSeq[u64],
+    // Scratch of the temporary being walked: per slot marks and the slots
+    // marked, per block the walk that entered it, the queued (block, start)
+    // pairs, where its walks past a use start, and the slots it is pending at.
+    marks: ChunkSeq[u64],
+    touched: ChunkSeq[u64],
+    seen: ChunkSeq[u64],
+    walk: u64,
+    blocks: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    live: ChunkSeq[u64],
+}
+
+fn pending_temps() -> PendingTemps {
+    PendingTemps {
+        bases: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[u64](),
+        entries: ChunkSeq::new[u64](),
+        marks: ChunkSeq::new[u64](),
+        touched: ChunkSeq::new[u64](),
+        seen: ChunkSeq::new[u64](),
+        walk: 0,
+        blocks: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        ends: ChunkSeq::new[u64](),
+        live: ChunkSeq::new[u64](),
+    }
+}
+
+impl PendingTemps {
+    fn clear_marks(inout self.{ends, live, marks, touched}) {
+        for k in 0..self.touched.len() {
+            set(inout self.marks, u64_at(in self.touched, k), 0);
+        }
+        self.touched.clear();
+        self.ends.clear();
+        self.live.clear();
+    }
+
+    fn mark(inout self.{marks, touched}, slot: u64, mark: u64) {
+        let marked = u64_at(in self.marks, slot);
+        if marked == 0 {
+            self.touched.push(slot);
+        }
+        set(inout self.marks, slot, marked | mark);
+    }
+
+    fn start_walk(inout self.{blocks, starts, walk}) {
+        self.walk = inc(self.walk);
+        self.blocks.clear();
+        self.starts.clear();
+    }
+
+    fn queue(inout self.{blocks, starts}, block: u64, start: u64) {
+        self.blocks.push(block);
+        self.starts.push(start);
+    }
+
+    fn add(inout self.{entries, heads}, slot: u64, index: u64) {
+        self.entries.push(index);
+        self.entries.push(u64_at(in self.heads, slot));
+        set(inout self.heads, slot, self.entries.len() / 2);
+    }
+}
+
 // The plan header's runtime word (after the returned words): the body
 // frees sequences, so an object's runtime must be defined before the
 // first free.
@@ -558,6 +642,7 @@ const BYTES_EQ_LABEL: Str = "BytesEq";
 // result is the sum's word.
 const SEQ_SUM_BE16: u64 = 71;
 const VECTOR_PREFIX: Str = "Vector(";
+const HOISTED_VECTOR_PREFIX: Str = "Hoisted(Vector(";
 const SUM_BE16_LABEL: Str = "SumBe16";
 const EQ_IGNORE_CASE_LABEL: Str = "EqIgnoreAsciiCase";
 const BYTES_CMP_LABEL: Str = "BytesCmp";
@@ -735,6 +820,11 @@ const SHIFT_WRAPPING: u64 = 2;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
+// Whether a layout kind is an enum's, tagged or packed.
+fn enum_kind(kind: u8) -> bool {
+    kind == L_ENUM || kind == L_NICHE || kind == L_SENTINEL
+}
+
 const NO_TAG: u64 = 18446744073709551614;
 pub const INST_ICONST: u64 = 16;
 pub const INST_F64CONST: u64 = 17;
@@ -1104,8 +1194,10 @@ pub const PNODE_BOX: u64 = 6;
 pub const PNODE_PINNED: u64 = 7;
 // Same payload as PNODE_BOX. The scrutinee's owner retains the allocation.
 pub const PNODE_BORROWED_BOX: u64 = 8;
-// A discarded fresh owning tuple, followed by its full drop tree.
+// A discarded owning value, followed by its full drop tree.
 pub const PNODE_DROP: u64 = 9;
+// How many block parameters `body_owned_temporary` follows a value through.
+const MAX_FORWARD_DEPTH: u64 = 32;
 // An enum packed into its payload's niche (`L_NICHE`, #8153): whether the
 // variant has its payload (1 for `Some`, 0 for `None`), then the field count
 // and the fields as `PNODE_FIELDS` has them. The condition reads the one
@@ -1114,6 +1206,11 @@ pub const PNODE_NICHE: u64 = 10;
 // A scalar name of a `match inout` arm (§4.3): the local, then its lane. The
 // local names the scrutinee's own field, so reads load it and writes store it.
 pub const PNODE_PLACE: u64 = 11;
+// The payload variant of a packed sentinel enum (`L_SENTINEL`): the count of
+// sentinel words and the words, then the field count and the fields as
+// `PNODE_FIELDS` has them. The condition reads the one word, which differs
+// from every sentinel. A sentinel variant is a `PNODE_TAG` of its word.
+pub const PNODE_PAYLOAD: u64 = 12;
 // Set in the lane word of a field (or of a box) whose binding is a place: the
 // emitter hands the binding the field's address rather than its value.
 pub const LANE_PLACE: u64 = 256;
@@ -1475,6 +1572,10 @@ pub fn seq_pool_label(inout names: Names, kind: u64, label: u32) -> u32 {
     }
     let access = widen_u64(label);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if access >= HOISTED_SLICE_IO {
+        hoisted_slice_label(access, inout text);
+        return names.intern(in text.as_slice());
+    }
     text.extend(in HOISTED_PREFIX.as_bytes());
     if access == HOISTED_ACCESS_GET {
         text.extend(in "Get".as_bytes());
@@ -1700,9 +1801,7 @@ impl Gen {
     // LANE_PRODUCT for a struct or tuple whose fields are all scalars
     // (`Layout::of` a product with no aggregate field), else 0.
     fn body_product_layout_ok(inout self, l: u32) -> bool {
-        if l != NONE32
-            && (self.layouts.node(l).kind == L_ENUM || self.layouts.node(l).kind == L_NICHE)
-        {
+        if l != NONE32 && enum_kind(self.layouts.node(l).kind) {
             return self.body_enum_layout_ok(l);
         }
         if l == NONE32 || self.layouts.node(l).kind != L_PRODUCT {
@@ -1730,7 +1829,7 @@ impl Gen {
                 let field = self.layouts.lfield(add(widen_u64(v.fa), j));
                 let fine = if self.layouts.aggregate(field.layout) {
                     let kind = self.layouts.node(field.layout).kind;
-                    if kind == L_ENUM || kind == L_NICHE {
+                    if enum_kind(kind) {
                         // An enum payload that is itself an enum kept in
                         // memory (the diagnostics port's `Failure::FailBudget(Res)`,
                         // #2657), copied by words like a product.
@@ -1815,7 +1914,7 @@ impl Gen {
         let mut tag = NO_TAG;
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if node.kind == L_ENUM || node.kind == L_NICHE {
+        if enum_kind(node.kind) {
             let variant = if data {
                 self.body_variant(l, n32(self.program.op(i.a)))
             } else {
@@ -1827,9 +1926,13 @@ impl Gen {
             }
             let v = self.layouts.lvariant(add(widen_u64(node.a), variant));
             // A niche enum stores no tag: `Some` is its payload word and
-            // `None` is the zeroed word, so both build as products.
-            tag = if node.kind == L_NICHE {
+            // `None` is the zeroed word, so both build as products. A
+            // packed sentinel is its word where an enum's tag goes, and its
+            // payload variant builds as a product.
+            tag = if node.kind == L_NICHE || (node.kind == L_SENTINEL && v.fc != 0) {
                 NO_TAG
+            } else if node.kind == L_SENTINEL {
+                v.sentinel
             } else {
                 variant
             };
@@ -2259,6 +2362,13 @@ impl Gen {
         lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64 || lane == LANE_I128
     }
 
+    // An owning sequence is its header's handle, one word, which moves into
+    // the caller's storage as a product does.
+    fn body_is_sequence(in self, t: u32) -> bool {
+        let n = self.ctx.types.node(t);
+        n.kind == TyKind::Named && n.n == 1 && n.name == self.ctx.world.k.chunk_seq
+    }
+
     // A nested graph runs in this same native frame. A copy aggregate is
     // represented by a pointer to its frame storage, just like a handler
     // result. Keep owning data, captured function values and borrows out
@@ -2373,18 +2483,22 @@ impl Gen {
         }
         // Preserve the graph and its instruction numbers, which index
         // call slots, aliases and closure targets. Restore each changed
-        // word on either success or refusal before planning another site.
+        // word and row on either success or refusal before planning another
+        // site. A row goes back as the record the table held, not a copy:
+        // Stage 2 stores a record by address, and a copy made here is freed
+        // when `body_plans_why` resets the heap after this function.
         let mut saved = self.take_words();
+        let mut originals = ChunkSeq::new[InstRow]();
         // The generic names are dead once inference is complete.
-        let mut types = names;
-        types.clear();
+        self.inline_types = names;
         self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
                 let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                types.push(inst.ty);
+                let original = self.program.inst(pos);
+                originals.push(original);
+                let mut inst = original;
                 inst.ty = substitute(inout self.ctx.types, inst.ty, in vars);
                 let _ = self.program.insts.try_set(pos, inst);
                 self.body_substitute_words(inst.a, inst.n, in vars, inout saved);
@@ -2410,15 +2524,16 @@ impl Gen {
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
-                let pos = add(block.i0, j);
-                let mut inst = self.program.inst(pos);
-                inst.ty = u32_at(in types, index);
-                let _ = self.program.insts.try_set(pos, inst);
+                match originals.try_get(index) {
+                    Option::Some(original) => {
+                        let _ = self.program.insts.try_set(add(block.i0, j), original);
+                    },
+                    Option::None => {},
+                }
                 index = inc(index);
             }
         }
         self.recycle_words(sink saved);
-        self.inline_types = types;
         ok
     }
 
@@ -2500,7 +2615,8 @@ impl Gen {
             // and moves the result into caller storage. Require a lexical
             // handler for every ordinary effect before passing an owning product.
             if (!handler_inline && !fn_inline)
-                || self.body_lane(result_def) != LANE_PRODUCT
+                || (self.body_lane(result_def) != LANE_PRODUCT
+                    && !self.body_is_sequence(result_def))
                 || self.body_is_slice(result_def)
                 || contains_function(inout self.ctx.types, in self.ctx.world, result_def)
             {
@@ -2530,12 +2646,13 @@ impl Gen {
             let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
                 && (self.body_inline_type(param_ty)
-                    || ((worker || handler_inline)
+                    || ((worker || handler_inline || fn_inline)
                         && pass == PASS_IN
                         && self.body_lane(param_ty) == LANE_PRODUCT)
-                    || (handler_inline
+                    || ((handler_inline || fn_inline)
                         && pass == PASS_SINK
-                        && self.body_lane(param_def) == LANE_PRODUCT));
+                        && self.body_lane(param_def) == LANE_PRODUCT)
+                    || (fn_inline && self.body_is_sequence(param_def)));
             let scalar_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.inline_scalar_loan(in h, at, param_def);
@@ -4122,6 +4239,13 @@ impl Gen {
                     tag = k;
                 }
             }
+        } else if node.kind == L_SENTINEL {
+            for k in 0..widen_u64(node.n) {
+                let v = self.layouts.lvariant(add(variants, k));
+                if v.name == variant && v.fc == 0 {
+                    tag = v.sentinel;
+                }
+            }
         } else if node.kind == L_PRODUCT && node.n == 0 {
             tag = NO_TAG;
         }
@@ -4480,7 +4604,7 @@ impl Gen {
         o.push(node);
         o.push(copy);
         o.push(lane);
-        self.body_pattern(in h, sub, inner, binding, false, place, inout o)
+        self.body_pattern(in h, sub, inner, binding, false, false, place, inout o)
     }
 
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
@@ -4494,16 +4618,25 @@ impl Gen {
         t: u32,
         binding: u64,
         owning_tuple: bool,
+        discards: bool,
         place: bool,
         inout o: ChunkSeq[u64],
     ) -> u64 {
         let bind = binding != NONE64;
         let pkind = self.program.op(p);
         if pkind == Pat::Wild {
-            if owning_tuple && type_needs_drop(inout self.ctx, t) {
-                return NONE64;
+            // What `_` discards from a consumed value is freed here: no
+            // name owns it.
+            let freed = discards
+                && bind
+                && type_needs_drop(inout self.ctx, t)
+                && self.body_discard(t, inout o);
+            if !freed {
+                if owning_tuple && bind && type_needs_drop(inout self.ctx, t) {
+                    return NONE64;
+                }
+                o.push(PNODE_NONE);
             }
-            o.push(PNODE_NONE);
             return add(p, PAT_WILD_WORDS);
         }
         if pkind == Pat::Bind {
@@ -4600,7 +4733,7 @@ impl Gen {
         let node = self.layouts.node(l);
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if node.kind == L_ENUM || node.kind == L_NICHE {
+        if enum_kind(node.kind) {
             // An enum constructor (#2654): its variant's fields, tested
             // against its tag first when it is an arm's condition.
             let variant = if tuple {
@@ -4620,6 +4753,18 @@ impl Gen {
             } else if node.kind == L_NICHE {
                 o.push(PNODE_NICHE);
                 o.push(if v.fc == 0 { 0 } else { 1 });
+            } else if node.kind == L_SENTINEL && v.fc == 0 {
+                o.push(PNODE_TAG);
+                o.push(v.sentinel);
+            } else if node.kind == L_SENTINEL {
+                o.push(PNODE_PAYLOAD);
+                o.push(widen_u64(node.n) -% 1);
+                for k in 0..widen_u64(node.n) {
+                    let other = self.layouts.lvariant(add(widen_u64(node.a), k));
+                    if other.fc == 0 {
+                        o.push(other.sentinel);
+                    }
+                }
             } else {
                 o.push(PNODE_TAG);
                 o.push(variant);
@@ -4684,7 +4829,7 @@ impl Gen {
             } else {
                 o.push(field_lane);
             }
-            q = self.body_pattern(in h, q, lf.ty, binding, owning_tuple, place, inout o);
+            q = self.body_pattern(in h, q, lf.ty, binding, owning_tuple, discards, place, inout o);
             if q == NONE64 {
                 break;
             }
@@ -4842,7 +4987,10 @@ impl Gen {
             // says it holds one (a moved-out local's place holds none); an
             // input without the facts cannot tell.
             let known = self.enums.has_temporaries();
-            if known && !self.body_replaced(i) {
+            if known
+                && !self.body_replaced(i)
+                && !self.body_replaces_emptied(i, u64_at(in parts, 0), owned_ty)
+            {
                 drop_old = WRITE_KEEP_OLD;
             } else if self.body_free_replaced(
                 in h,
@@ -4928,6 +5076,27 @@ impl Gen {
             for ii in 0..row.ic {
                 if self.program.inst(add(row.i0, ii)).dest == i.dest {
                     return self.enums.replaced(self.fi, bi, ii);
+                }
+            }
+        }
+        false
+    }
+
+    // Whether write `i` replaces a sequence or string field of drop slot
+    // `root` that some path moved out. The move left the field's words zeroed
+    // (`INST_READ_FIELD_MOVED`), so freeing them is safe on every path.
+    fn body_replaces_emptied(inout self, i: InstRow, root: u64, owned_ty: u32) -> bool {
+        if self.body_drop_bit(root) == 0
+            || !(self.body_seq_type(owned_ty) || self.body_string_type(owned_ty))
+        {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).dest == i.dest {
+                    return self.enums.replaced_moved_field(self.fi, bi, ii);
                 }
             }
         }
@@ -6233,20 +6402,20 @@ impl Gen {
                 }
             } else if pat == Pat::Wild {
                 let vt = n32(u64_at(in h.vty, u64_at(in ops, 0)));
-                if self.body_matches_owned_tuple(
-                    self.program.function(self.fi),
-                    self.program.op(i.a),
-                    vt,
-                ) {
+                let mut released = self.take_words();
+                if self.body_scrutinee(self.program.function(self.fi), self.program.op(i.a))
+                    && self.body_consumes(self.program.function(self.fi), self.program.op(i.a), vt)
+                    && self.body_discard(vt, inout released)
+                {
                     kind = INST_BIND_FIELDS;
                     extra.push(0);
-                    extra.push(PNODE_DROP);
-                    if !self.body_drop_tree(vt, inout extra) {
-                        return false;
+                    for k in 0..released.len() {
+                        extra.push(u64_at(in released, k));
                     }
                 } else {
                     extra.push(NO_LOCAL);
                 }
+                self.recycle_words(sink released);
             } else if pat == Pat::Literal {
                 // A match arm's literal over a scalar binds nothing, as in
                 // Rust `bind_ir` (#2830).
@@ -6291,14 +6460,17 @@ impl Gen {
                     return false;
                 }
                 let binding = self.program.op(i.a);
+                let discards = self.body_has_wild(inc(i.a), 0)
+                    && self.body_consumes(self.program.function(self.fi), binding, vt);
                 let owning_tuple = pat == Pat::Tuple
-                    && self.body_matches_owned_tuple(self.program.function(self.fi), binding, vt);
+                    && self.body_owns_tuple(self.program.function(self.fi), binding, vt);
                 if self.body_pattern(
                     in h,
                     inc(i.a),
                     vt,
                     binding,
                     owning_tuple,
+                    discards,
                     writable,
                     inout extra,
                 )
@@ -7020,8 +7192,21 @@ impl Gen {
         let slice = node.kind == TyKind::Named && node.n == 1 && node.name == k.slice;
         let chunk = node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq;
         let ops_s = self.ops;
-        if (slice || chunk) && self.ctx.names.has_prefix(label, in VECTOR_PREFIX.as_bytes()) {
-            return self.body_seq_vector(in h, label, n, kept, chunk, receiver, in ops, inout extra);
+        let guarded = self.ctx.names.has_prefix(label, in HOISTED_VECTOR_PREFIX.as_bytes());
+        if (slice || chunk)
+            && (guarded || self.ctx.names.has_prefix(label, in VECTOR_PREFIX.as_bytes()))
+        {
+            return self.body_seq_vector(
+                in h,
+                label,
+                guarded,
+                n,
+                kept,
+                chunk,
+                receiver,
+                in ops,
+                inout extra,
+            );
         }
         let wide = self.ctx.names.has_prefix(label, in WIDE_PREFIX.as_bytes())
             || self.ctx.names.has_prefix(label, in HOISTED_WIDE_PREFIX.as_bytes());
@@ -8783,7 +8968,7 @@ impl Gen {
             }
             let vdefault = default_type(inout self.ctx.types, vty);
             let vtext = self.is_text(vdefault);
-            let owning_tuple = self.body_matches_owned_tuple(f, self.program.op(ta), vty);
+            let owning_tuple = self.body_owns_tuple(f, self.program.op(ta), vty);
             let narms = self.program.op(inc(ta));
             o.push(TERM_MATCH);
             o.push(v);
@@ -8867,6 +9052,7 @@ impl Gen {
                         vty,
                         NONE64,
                         owning_tuple,
+                        false,
                         false,
                         inout o,
                     );
@@ -9244,24 +9430,13 @@ impl Gen {
             if ii == AT_ENTRY {
                 return self.temp_refused(TEMP_AT_ENTRY);
             }
-            if !self.body_seq_type(t) {
-                // A struct whose fields own memory is dropped through its
-                // fields' drop tree (`drop_in_place`), as a replaced field is
-                // (quarry's `Rel`).
-                tree.clear();
-                if self.body_lane(t) != LANE_PRODUCT || !self.body_temp_tree(t, inout tree) {
-                    return self.temp_refused(TEMP_NOT_SEQ);
-                }
-            } else {
-                let seq = default_type(inout self.ctx.types, t);
-                if !self.body_register(self.ctx.types.arg(seq, 0)) {
-                    // Aggregate elements use the sequence's drop tree.
-                    // Unplanned layouts stay with the walk.
-                    tree.clear();
-                    if !self.body_temp_tree(t, inout tree) {
-                        return self.temp_refused(TEMP_ELEMENTS);
-                    }
-                }
+            if !self.body_temp_supported(t, inout tree) {
+                let detail = if self.body_seq_type(t) {
+                    TEMP_ELEMENTS
+                } else {
+                    TEMP_NOT_SEQ
+                };
+                return self.temp_refused(detail);
             }
             let row = self.program.block(add(f.b0, bi));
             if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
@@ -9273,6 +9448,21 @@ impl Gen {
         }
         self.recycle_words(sink tree);
         true
+    }
+
+    // Whether the plan can drop a temporary of type `t`: a sequence whose
+    // elements are scalars or have a drop tree, or a value in memory dropped
+    // through its fields' tree (`drop_in_place`), as a replaced field is
+    // (quarry's `Rel`).
+    fn body_temp_supported(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
+        tree.clear();
+        if self.body_seq_type(t) {
+            let seq = default_type(inout self.ctx.types, t);
+            // Unplanned element layouts stay with the walk.
+            return self.body_register(self.ctx.types.arg(seq, 0))
+                || self.body_temp_tree(t, inout tree);
+        }
+        self.body_lane(t) == LANE_PRODUCT && self.body_temp_tree(t, inout tree)
     }
 
     // The drop tree for an owned temporary. Scalar sequence elements
@@ -9290,6 +9480,328 @@ impl Gen {
         let seq = default_type(inout self.ctx.types, t);
         let elem = self.ctx.types.arg(seq, 0);
         self.body_register(elem) || self.body_seq_node(seq, inout tree)
+    }
+
+    // The owned temporaries still pending at each instruction that can leave
+    // the function by a failure (#9106). A temporary is pending from its
+    // definition to its first use or drop; a `sink` move out of a drop slot
+    // defines one too.
+    fn body_abort_temps(inout self, f: FnRow, in h: Header, inout found: PendingTemps) {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            found.bases.push(found.marks.len());
+            found.seen.push(0);
+            for _ in 0..row.ic {
+                found.marks.push(0);
+                found.heads.push(0);
+            }
+        }
+        let mut tree = self.take_words();
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            // The entry block's parameters are the function's.
+            if bi != 0 {
+                let params = self.body_params_at(row.ha);
+                for k in 0..self.program.op(params) {
+                    let value = self.program.op(add(inc(params), k));
+                    let index = self.body_droppable(in h, value, inout tree);
+                    if index != NONE64 && self.body_pending_value(in h, f, value, 0) {
+                        self.body_pending_uses(f, value, index, bi, 0, inout found);
+                    }
+                }
+            }
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let inst = self.program.inst(x);
+                let value = widen_u64(inst.dest);
+                let index = self.body_droppable(in h, value, inout tree);
+                if index != NONE64 && self.body_makes_owned(in h, f, x) {
+                    self.body_pending_uses(f, value, index, bi, inc(ii), inout found);
+                }
+            }
+        }
+        self.recycle_words(sink tree);
+    }
+
+    // The value index of `value` when it owns memory the plan can drop, else
+    // NONE64.
+    fn body_droppable(inout self, in h: Header, value: u64, inout tree: ChunkSeq[u64]) -> u64 {
+        let index = self.body_value(in h, value);
+        if index == NONE64 {
+            return NONE64;
+        }
+        let t = n32(u64_at(in h.vty, index));
+        if type_needs_drop(inout self.ctx, t) && self.body_temp_supported(t, inout tree) {
+            index
+        } else {
+            NONE64
+        }
+    }
+
+    // Whether instruction `x` makes a value nothing else owns: a call,
+    // constructor, tuple or `ChunkSeq::with_capacity` result, or a local
+    // moved out of its drop slot.
+    fn body_makes_owned(inout self, in h: Header, f: FnRow, x: u64) -> bool {
+        let op = self.program.inst(x).op;
+        op == Op::Call
+            || op == Op::Data
+            || op == Op::Tuple
+            || self.body_allocates(x)
+            || self.body_moved_read(in h, f, x)
+    }
+
+    // Whether `value` is a temporary still owned where it is defined: an
+    // instruction of `body_makes_owned` defines it, or it is a block
+    // parameter every jump passes such a temporary, as an inlined callee's
+    // returns do.
+    fn body_pending_value(inout self, in h: Header, f: FnRow, value: u64, depth: u64) -> bool {
+        if depth > MAX_FORWARD_DEPTH {
+            return false;
+        }
+        let mut block: u64 = NONE64;
+        let mut index: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                if widen_u64(self.program.inst(x).dest) == value {
+                    return self.body_makes_owned(in h, f, x);
+                }
+            }
+            let params = self.body_params_at(row.ha);
+            for k in 0..self.program.op(params) {
+                if self.program.op(add(inc(params), k)) == value {
+                    block = bi;
+                    index = k;
+                }
+            }
+        }
+        // The entry block's parameters are the function's.
+        if block == NONE64 || block == 0 {
+            return false;
+        }
+        let mut jumps: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let mut enters = false;
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
+                    enters = true;
+                }
+            }
+            if !enters {
+                continue;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let passed = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
+            if self.body_operand_uses(f, passed) != 1
+                || !self.body_pending_value(in h, f, passed, inc(depth))
+            {
+                return false;
+            }
+            jumps = inc(jumps);
+        }
+        jumps != 0
+    }
+
+    // Whether `x` is a `ChunkSeq::with_capacity`, whose result owns storage.
+    fn body_allocates(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
+        let inst = self.program.inst(x);
+        if inst.op != Op::Seq {
+            return false;
+        }
+        let row = self.program.pool_row(self.program.op(inst.a));
+        seq_pool_label(inout self.ctx.names, row.kind, row.label) == self.ops.seq_with_capacity
+    }
+
+    // Whether `x` moves a whole local out of its drop slot, which leaves
+    // the slot empty.
+    fn body_moved_read(inout self, in h: Header, f: FnRow, x: u64) -> bool {
+        let inst = self.program.inst(x);
+        if inst.op != Op::Read || self.program.op(add(inst.a, READ_PASS)) != PASS_SINK {
+            return false;
+        }
+        let root = self.program.op(inst.a);
+        if self.body_drop_bit(root) == 0 || self.program.path(self.program.op(inc(inst.a))).n != 0 {
+            return false;
+        }
+        let local = self.body_local(in h, root);
+        if local == NONE64 || self.split_of(local) != NONE64 {
+            return false;
+        }
+        if self.body_lane(self.body_local_type(in h, local)) != LANE_PRODUCT {
+            return true;
+        }
+        let dest = widen_u64(inst.dest);
+        let at = self.table_def(f, dest);
+        !(at != NONE64 && self.array_in_place(f, at)) && !self.split_source(dest)
+    }
+
+    // Whether the operands at `a` (of an instruction or a terminator) read
+    // `value`.
+    fn body_reads_value(in self, a: u64, n: u64, value: u64) -> bool {
+        for k in 0..n {
+            let at = add(a, k);
+            if self.program.tag(at) == Tag::Value && self.program.op(at) == value {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Records where temporary `value` (value index `index`), defined just
+    // before instruction `def_at` of block `def_block`, is still pending.
+    fn body_pending_uses(
+        in self,
+        f: FnRow,
+        value: u64,
+        index: u64,
+        def_block: u64,
+        def_at: u64,
+        inout found.{
+            bases,
+            blocks,
+            ends,
+            entries,
+            heads,
+            live,
+            marks,
+            seen,
+            starts,
+            touched,
+            walk
+        }: PendingTemps,
+    ) {
+        found.clear_marks();
+        for k in 0..self.temps.len() / TEMP_WORDS {
+            let at = k *% TEMP_WORDS;
+            if u64_at(in self.temps, add(at, 2)) == index {
+                let bi = u64_at(in self.temps, at);
+                let ii = u64_at(in self.temps, inc(at));
+                // The definition's own drop leaves nothing pending.
+                if bi == def_block && inc(ii) == def_at {
+                    return;
+                }
+                found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DROP);
+            }
+        }
+        // Pending: every path from the definition to its first use or drop.
+        found.start_walk();
+        found.queue(def_block, def_at);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let bi = u64_at(in found.blocks, next);
+            let first = u64_at(in found.starts, next);
+            next = inc(next);
+            let row = self.program.block(add(f.b0, bi));
+            // Coming around to the definition: only what precedes it.
+            let around = next != 1 && bi == def_block;
+            let end = if !around {
+                row.ic
+            } else if def_at != 0 {
+                def_at -% 1
+            } else {
+                0
+            };
+            let mut stopped = false;
+            for ii in first..end {
+                let slot = add(u64_at(in found.bases, bi), ii);
+                let inst = self.program.inst(add(row.i0, ii));
+                let dropped = (u64_at(in found.marks, slot) & PENDING_DROP) != 0;
+                let used = self.body_reads_value(inst.a, inst.n, value);
+                // A temporary lent to an instruction that drops it
+                // afterwards is still owned while that instruction runs.
+                if dropped || !used {
+                    let op = inst.op;
+                    if op != Op::Const && op != Op::Unit && op != Op::Bind && op != Op::Tuple {
+                        found.live.push(slot);
+                        found.mark(slot, PENDING_LIVE);
+                    }
+                }
+                if used || dropped {
+                    found.ends.push(bi);
+                    found.ends.push(inc(ii));
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped || around {
+                continue;
+            }
+            if self.body_reads_value(row.ta, row.tn, value) {
+                found.ends.push(bi);
+                found.ends.push(row.ic);
+                continue;
+            }
+            self.body_queue_successors(row.ta, row.tn, inout found);
+        }
+        // A value nothing uses is dropped, or discarded, where it is made.
+        if found.live.is_empty() || self.body_operand_uses(f, value) == 0 {
+            return;
+        }
+        // A use or drop on any path to an instruction excludes it: the value
+        // may no longer be there.
+        found.start_walk();
+        for k in 0..found.ends.len() / 2 {
+            found.queue(u64_at(in found.ends, k *% 2), u64_at(in found.ends, inc(k *% 2)));
+        }
+        let ends = found.blocks.len();
+        next = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let bi = u64_at(in found.blocks, next);
+            let first = u64_at(in found.starts, next);
+            let around = next >= ends && bi == def_block;
+            next = inc(next);
+            let row = self.program.block(add(f.b0, bi));
+            let end = if !around {
+                row.ic
+            } else if def_at != 0 {
+                def_at -% 1
+            } else {
+                0
+            };
+            for ii in first..end {
+                found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DEAD);
+            }
+            if !around {
+                self.body_queue_successors(row.ta, row.tn, inout found);
+            }
+        }
+        for k in 0..found.live.len() {
+            let slot = u64_at(in found.live, k);
+            if (u64_at(in found.marks, slot) & PENDING_DEAD) == 0 {
+                found.add(slot, index);
+            }
+        }
+    }
+
+    // Queues each block the terminator words at `ta` enter that the walk has
+    // not entered yet.
+    fn body_queue_successors(
+        in self,
+        ta: u64,
+        tn: u64,
+        inout found.{blocks, seen, starts, walk}: PendingTemps,
+    ) {
+        for k in 0..tn {
+            let at = add(ta, k);
+            if self.program.tag(at) == Tag::Block {
+                let to = self.program.op(at);
+                if u64_at(in found.seen, to) != found.walk {
+                    set(inout found.seen, to, found.walk);
+                    found.queue(to, 0);
+                }
+            }
+        }
     }
 
     // How many temporaries are dropped in block `bi` (after instruction
@@ -9396,25 +9908,109 @@ impl Gen {
         false
     }
 
-    // A tuple temporary may be consumed by its selected arm only when the
-    // match and the initial binds of its uniquely reached arms are all its
-    // uses. This excludes shared scrutinees, guarded retries and aliases.
-    fn body_fresh_tuple_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
+    // Whether `value` is a temporary nothing else owns: a call, constructor
+    // or tuple makes it, or it is a block parameter every jump passes such a
+    // temporary, as an inlined callee's returns do.
+    fn body_owned_temporary(in self, f: FnRow, value: u64, depth: u64) -> bool {
+        if depth > MAX_FORWARD_DEPTH {
+            return false;
+        }
+        let mut made = false;
+        let mut block: u64 = NONE64;
+        let mut index: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                if widen_u64(inst.dest) == value {
+                    let op = inst.op;
+                    if op != Op::Call && op != Op::Data && op != Op::Tuple {
+                        return false;
+                    }
+                    made = true;
+                }
+            }
+            let params = self.body_params_at(row.ha);
+            for k in 0..self.program.op(params) {
+                if self.program.op(add(inc(params), k)) == value {
+                    block = bi;
+                    index = k;
+                }
+            }
+        }
+        if block == NONE64 {
+            return made;
+        }
+        // The entry block's parameters are the function's.
+        if made || block == 0 {
+            return false;
+        }
+        let mut jumps: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let mut enters = false;
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
+                    enters = true;
+                }
+            }
+            if !enters {
+                continue;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let passed = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
+            if self.body_operand_uses(f, passed) != 1
+                || !self.body_owned_temporary(f, passed, inc(depth))
+            {
+                return false;
+            }
+            jumps = inc(jumps);
+        }
+        jumps != 0
+    }
+
+    // How many operands of `f` read `value`.
+    fn body_operand_uses(in self, f: FnRow, value: u64) -> u64 {
+        let mut uses: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                for k in 0..inst.n {
+                    let at = add(inst.a, k);
+                    if self.program.tag(at) == Tag::Value && self.program.op(at) == value {
+                        uses = inc(uses);
+                    }
+                }
+            }
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Value && self.program.op(at) == value {
+                    uses = inc(uses);
+                }
+            }
+        }
+        uses
+    }
+
+    // A temporary may be consumed by its selected arm only when the match
+    // and the initial binds of its uniquely reached arms are all its uses.
+    // This excludes shared scrutinees, guarded retries and aliases.
+    fn body_fresh_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
         let mut owner = NONE64;
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             if block.term == Term::Match && self.program.op(block.ta) == value {
-                if owner != NONE64 || block.ic == 0 {
-                    return false;
-                }
-                let last = self.program.inst(add(block.i0, block.ic) -% 1);
-                if last.op != Op::Tuple || widen_u64(last.dest) != value {
+                if owner != NONE64 {
                     return false;
                 }
                 owner = bi;
             }
         }
-        if owner == NONE64 {
+        if owner == NONE64 || !self.body_owned_temporary(f, value, 0) {
             return false;
         }
         let block = self.program.block(add(f.b0, owner));
@@ -9422,7 +10018,10 @@ impl Gen {
         let mut p = add(block.ta, 2);
         for k in 0..arms {
             let shape = self.program.op(p);
-            if shape != Pat::Tuple && !(shape == Pat::Wild && inc(k) == arms) {
+            if shape != Pat::Tuple
+                && shape != Pat::Constructor
+                && !(shape == Pat::Wild && inc(k) == arms)
+            {
                 return false;
             }
             p = self.body_pattern_end(p, NONE64, 0);
@@ -9454,9 +10053,6 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for j in 0..row.ic {
                 let inst = self.program.inst(add(row.i0, j));
-                if widen_u64(inst.dest) == value && !(bi == owner && inc(j) == row.ic) {
-                    return false;
-                }
                 let first_bind = j == 0 && word_in(in targets, bi);
                 for k in 0..inst.n {
                     let at = add(inst.a, k);
@@ -9482,19 +10078,97 @@ impl Gen {
         true
     }
 
-    fn body_matches_owned_tuple(inout self, f: FnRow, value: u64, ty: u32) -> bool {
-        if self.ctx.types.node(ty).kind != TyKind::Tuple
-            || !type_needs_drop(inout self.ctx, ty)
-            || contains_box(inout self.ctx, ty)
-        {
+    // Whether `value` is a temporary that one destructuring bind, and
+    // nothing else, takes apart.
+    fn body_fresh_bind(in self, f: FnRow, value: u64) -> bool {
+        if self.body_operand_uses(f, value) != 1 || !self.body_owned_temporary(f, value, 0) {
             return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                if inst.op == Op::Bind && self.program.op(inst.a) == value {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether `value` is a tuple its own block builds to match on: the
+    // names its arms bind then own the fields, each through a drop slot.
+    fn body_owns_tuple(inout self, f: FnRow, value: u64, ty: u32) -> bool {
+        if self.ctx.types.node(ty).kind != TyKind::Tuple {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            if block.term == Term::Match && self.program.op(block.ta) == value && block.ic != 0 {
+                let last = self.program.inst(add(block.i0, block.ic) -% 1);
+                if last.op == Op::Tuple && widen_u64(last.dest) == value {
+                    return self.body_consumes(f, value, ty);
+                }
+            }
+        }
+        false
+    }
+
+    // Whether pattern `p` has a `_` anywhere in it.
+    fn body_has_wild(in self, p: u64, depth: u64) -> bool {
+        let kind = self.program.op(p);
+        if kind == Pat::Wild {
+            return true;
+        }
+        if (kind != Pat::Tuple && kind != Pat::Constructor) || depth > MAX_PATTERN_DEPTH {
+            return false;
+        }
+        let tuple = kind == Pat::Tuple;
+        let n = if tuple {
+            self.program.op(add(p, PAT_TUPLE_COUNT_OFFSET))
+        } else {
+            self.program.op(add(p, PAT_CTOR_COUNT_OFFSET))
+        };
+        let mut q = add(
+            p,
+            if tuple {
+                PAT_TUPLE_WORDS
+            } else {
+                PAT_CTOR_WORDS
+            },
+        );
+        for k in 0..n {
+            // A constructor's part follows its field name.
+            if !tuple {
+                q = inc(q);
+            }
+            if self.body_has_wild(q, inc(depth)) {
+                return true;
+            }
+            q = self.body_pattern_end(q, NONE64, inc(depth));
+            if q == NONE64 {
+                break;
+            }
+        }
+        false
+    }
+
+    // Whether the pattern over `value` takes it for good, so that what the
+    // pattern discards is freed where it is discarded.
+    fn body_consumes(inout self, f: FnRow, value: u64, ty: u32) -> bool {
+        if !type_needs_drop(inout self.ctx, ty) || contains_box(inout self.ctx, ty) {
+            return false;
+        }
+        if !self.body_scrutinee(f, value) {
+            return self.body_fresh_bind(f, value);
         }
         let mut targets = self.take_words();
-        let fresh = self.body_fresh_tuple_match(f, value, inout targets);
+        let fresh = self.body_fresh_match(f, value, inout targets);
         self.recycle_words(sink targets);
-        if !fresh {
-            return false;
-        }
+        fresh && self.body_value_drop_supported(ty)
+    }
+
+    fn body_value_drop_supported(inout self, ty: u32) -> bool {
         let mark = self.layouts.mark();
         let layout = layout_of(
             inout self.layouts,
@@ -9506,6 +10180,24 @@ impl Gen {
         let supported = layout != NONE32 && self.body_tuple_drop_supported(ty, layout);
         self.layouts.reset(mark);
         supported
+    }
+
+    // Plans the release of a discarded value of type `t`; false, planning
+    // nothing, when the drop tree cannot release it.
+    fn body_discard(inout self, t: u32, inout o: ChunkSeq[u64]) -> bool {
+        if contains_box(inout self.ctx, t) || !self.body_value_drop_supported(t) {
+            return false;
+        }
+        let mut tree = self.take_words();
+        let planned = self.body_drop_tree(t, inout tree);
+        if planned {
+            o.push(PNODE_DROP);
+            for i in 0..tree.len() {
+                o.push(u64_at(in tree, i));
+            }
+        }
+        self.recycle_words(sink tree);
+        planned
     }
 
     // The existing drop tree releases ordinary buffers and strings. Pinned
@@ -9948,9 +10640,10 @@ impl Gen {
             extra.push(widen_u64(node.n));
             return self.body_equal_fields(widen_u64(node.a), widen_u64(node.n), inout extra);
         }
-        if node.kind == L_NICHE {
-            // The packed enum is one word whose inactive state is zero, so
-            // two values are equal exactly when their payload words are.
+        if node.kind == L_NICHE || node.kind == L_SENTINEL {
+            // A packed enum is one word whose other states are values its
+            // payload never takes (zero, or the sentinels), so two values are
+            // equal exactly when their payload words are.
             for k in 0..widen_u64(node.n) {
                 let v = self.layouts.lvariant(add(widen_u64(node.a), k));
                 if v.fc != 0 {
@@ -10788,7 +11481,11 @@ impl Gen {
             return false;
         }
         self.body_tmc_plan(f, in h);
-        if !releases.is_empty() {
+        let mut pending = pending_temps();
+        if !h.fails.is_empty() || self.nested_depth != 0 {
+            self.body_abort_temps(f, in h, inout pending);
+        }
+        if !releases.is_empty() || !pending.entries.is_empty() {
             // A step leaves the box's drops to nobody.
             self.tmc = ChunkSeq::new[u64]();
         }
@@ -10840,6 +11537,30 @@ impl Gen {
                 let x = add(row.i0, ii);
                 if self.tmc_role(x) == TMC_DROPPED {
                     continue;
+                }
+                let mut held: u64 = 0;
+                let mut entry = if pending.entries.is_empty() {
+                    0
+                } else {
+                    u64_at(in pending.heads, add(u64_at(in pending.bases, bi), ii))
+                };
+                loop {
+                    if entry == 0 {
+                        break;
+                    }
+                    let at = (entry -% 1) *% 2;
+                    let index = u64_at(in pending.entries, at);
+                    entry = u64_at(in pending.entries, inc(at));
+                    tree.clear();
+                    let _ = self.body_temp_tree(n32(u64_at(in h.vty, index)), inout tree);
+                    block_words.push(INST_ARM_TEMP);
+                    block_words.push(index);
+                    block_words.push(0);
+                    block_words.push(NONE64);
+                    block_words.push(tree.len());
+                    block_words.extend(in tree.as_slice());
+                    held = inc(held);
+                    replayed = inc(replayed);
                 }
                 let inst_op = self.program.inst(x).op;
                 if inst_op == Op::Call {
@@ -10933,6 +11654,14 @@ impl Gen {
                 }
                 if armed != 0 {
                     disarm_boxes(armed, inout block_words);
+                    replayed = inc(replayed);
+                }
+                if held != 0 {
+                    block_words.push(INST_DISARM_TEMPS);
+                    block_words.push(held);
+                    block_words.push(0);
+                    block_words.push(NONE64);
+                    block_words.push(0);
                     replayed = inc(replayed);
                 }
                 if inst_op == Op::Project {
