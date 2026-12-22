@@ -90,10 +90,8 @@ fn write_slot(value: u64, in slot: InputSlot) eff [Ffi[Wasmtime], Ffi[WasmtimeMe
     }
 }
 
-pub fn write_quotation(
-    value: u64,
-    in invocation: QuoteInvocation
-) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+pub fn write_quotation(value: u64, in invocation: QuoteInvocation)
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     new_record(value, INVOCATION_FIELDS);
     write_u32(member(value, 0, "protocol-version"), invocation.protocol_version);
     write_case(member(value, 1, "kind"), kind_name(invocation.kind));
@@ -302,6 +300,85 @@ fn charge(spent: u64, length: u32) -> u64 {
     }
 }
 
+// The items of a packed quotation as the kernel reads them, and the work spent
+// on them.
+struct ItemWords {
+    tags: ChunkSeq[u64],
+    values: ChunkSeq[u64],
+    valid: ChunkSeq[u8],
+    spent: u64,
+}
+
+fn item_words(in packed: PackedQuotation, limits: QuoteLimits) -> ItemWords {
+    let mut tags = ChunkSeq::new[u64]();
+    let mut values = ChunkSeq::new[u64]();
+    let mut valid = ChunkSeq::new[u8]();
+    let mut spent: u64 = 0;
+    for i in 0..packed.items.len() {
+        match packed.items.try_get(i) {
+            Option::Some(PackedItem::PackedToken(token)) => {
+                tags.push(ITEM_GENERATED);
+                values.push(widen_u64(token.text.offset));
+                values.push(widen_u64(token.text.length));
+                spent = charge(spent, token.text.length);
+                valid.push(verdict(in packed.text, token, spent, limits.max_work));
+            },
+            Option::Some(PackedItem::PackedSlot(slot)) => {
+                tags.push(ITEM_INPUT_SLOT);
+                values.push(widen_u64(slot));
+                values.push(0);
+                spent = charge(spent, 0);
+                valid.push(0);
+            },
+            Option::None => {},
+        }
+    }
+    ItemWords { tags, values, valid, spent }
+}
+
+// The diagnostics of a packed quotation as the kernel reads them.
+struct DiagnosticWords {
+    slices: ChunkSeq[u64],
+    utf8: ChunkSeq[u8],
+}
+
+// `before` is the work already spent on the items.
+fn diagnostic_words(
+    in packed: PackedQuotation,
+    limits: QuoteLimits,
+    before: u64,
+) -> DiagnosticWords {
+    let mut slices = ChunkSeq::new[u64]();
+    let mut text_checks = ChunkSeq::new[u8]();
+    let mut spent = before;
+    for i in 0..packed.diagnostics.len() {
+        match packed.diagnostics.try_get(i) {
+            Option::Some(entry) => {
+                slices.push(widen_u64(entry.message.offset));
+                slices.push(widen_u64(entry.message.length));
+                spent = charge(spent, entry.message.length);
+                let mut utf8: u8 = 0;
+                if spent <= limits.max_work {
+                    match bytes_of(in packed.text.as_slice(), entry.message) {
+                        Option::Some(bytes) => {
+                            match String::from_utf8(in bytes.as_slice()) {
+                                Option::Some(_) => {
+                                    utf8 = 1;
+                                },
+                                Option::None => {},
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                text_checks.push(utf8);
+            },
+            Option::None => {},
+        }
+    }
+    DiagnosticWords { slices, utf8: text_checks }
+}
+
 // Every budget, slot reference and token text of a packed quotation of an
 // invocation with `slots` input slots, checked before anything is copied.
 fn check(
@@ -329,67 +406,19 @@ fn check(
         Option::Some(error) => return Option::Some(error),
         Option::None => {},
     }
-    let mut tags = ChunkSeq::new[u64]();
-    let mut values = ChunkSeq::new[u64]();
-    let mut valid = ChunkSeq::new[u8]();
-    let mut spent: u64 = 0;
-    for i in 0..packed.items.len() {
-        match packed.items.try_get(i) {
-            Option::Some(PackedItem::PackedToken(token)) => {
-                tags.push(ITEM_GENERATED);
-                values.push(widen_u64(token.text.offset));
-                values.push(widen_u64(token.text.length));
-                spent = charge(spent, token.text.length);
-                valid.push(verdict(in packed.text, token, spent, limits.max_work));
-            },
-            Option::Some(PackedItem::PackedSlot(slot)) => {
-                tags.push(ITEM_INPUT_SLOT);
-                values.push(widen_u64(slot));
-                values.push(0);
-                spent = charge(spent, 0);
-                valid.push(0);
-            },
-            Option::None => {},
-        }
-    }
-    let mut diagnostic_slices = ChunkSeq::new[u64]();
-    let mut diagnostic_utf8 = ChunkSeq::new[u8]();
-    for i in 0..packed.diagnostics.len() {
-        match packed.diagnostics.try_get(i) {
-            Option::Some(entry) => {
-                diagnostic_slices.push(widen_u64(entry.message.offset));
-                diagnostic_slices.push(widen_u64(entry.message.length));
-                spent = charge(spent, entry.message.length);
-                let mut utf8: u8 = 0;
-                if spent <= limits.max_work {
-                    match bytes_of(in packed.text.as_slice(), entry.message) {
-                        Option::Some(bytes) => {
-                            match String::from_utf8(in bytes.as_slice()) {
-                                Option::Some(_) => {
-                                    utf8 = 1;
-                                },
-                                Option::None => {},
-                            }
-                        },
-                        Option::None => {},
-                    }
-                }
-                diagnostic_utf8.push(utf8);
-            },
-            Option::None => {},
-        }
-    }
+    let items = item_words(in packed, limits);
+    let diagnostics = diagnostic_words(in packed, limits, items.spent);
     let words = limit_words(limits);
     let (code, value) = quote_check_packed(
         in words.as_slice(),
         slots,
         failed,
         packed.text.len(),
-        in tags.as_slice(),
-        in values.as_slice(),
-        in valid.as_slice(),
-        in diagnostic_slices.as_slice(),
-        in diagnostic_utf8.as_slice(),
+        in items.tags.as_slice(),
+        in items.values.as_slice(),
+        in items.valid.as_slice(),
+        in diagnostics.slices.as_slice(),
+        in diagnostics.utf8.as_slice(),
     );
     accounting(code, value)
 }
@@ -437,7 +466,7 @@ pub fn unpack_quotation(
                 diagnostics.push(Diagnostic {
                     severity: entry.severity,
                     message,
-                    span: entry.reported_span
+                    span: entry.reported_span,
                 });
             },
             Option::None => {},

@@ -107,6 +107,30 @@ pub fn pair_fields(
     quoted_field(inout body, second, in right);
 }
 
+// A body holding one field, for more to be added to.
+pub fn quoted_body(name: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    quoted_field(inout body, name, in text);
+    body
+}
+
+pub fn number_body(name: Str, value: u64) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    number_field(inout body, name, value);
+    body
+}
+
+pub fn pair_body(
+    first: Str,
+    in left: Slice[u8],
+    second: Str,
+    in right: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    pair_fields(inout body, first, in left, second, in right);
+    body
+}
+
 // `name { body }`, or `name` alone when there is no body.
 fn braced(name: Str, in body: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
@@ -136,8 +160,7 @@ pub fn config_error(name: Str, in body: Slice[u8]) -> SandboxError {
 // `name { message: "..." }`, for `Compile`, `Link`, `Trap` and `Host`.
 pub fn message_error(code: SandboxCode, name: Str, in message: Slice[u8]) -> SandboxError {
     let line = one_line(in message);
-    let mut body = ChunkSeq::new[u8]();
-    quoted_field(inout body, "message", in line.as_slice());
+    let body = quoted_body("message", in line.as_slice());
     sandbox_error(code, 0, braced(name, in body.as_slice()))
 }
 
@@ -147,8 +170,7 @@ pub fn host_failure(message: Str) -> SandboxError {
 
 // `name { limit: N }`, for the limits that stop a run.
 pub fn limit_error(code: SandboxCode, name: Str, limit: u64) -> SandboxError {
-    let mut body = ChunkSeq::new[u8]();
-    number_field(inout body, "limit", limit);
+    let body = number_body("limit", limit);
     sandbox_error(code, limit, braced(name, in body.as_slice()))
 }
 
@@ -157,38 +179,27 @@ const NANOS_PER_MILLI: u64 = 1000000;
 const NANOS_PER_SECOND: u64 = 1000000000;
 const POINT: u8 = 46;
 const DIGIT_ZERO: u8 = 48;
-const DECIMAL: u64 = 10;
 
-// The digits of the fraction of each unit.
-const SECOND_DIGITS: u64 = 9;
-const MILLI_DIGITS: u64 = 6;
-const MICRO_DIGITS: u64 = 3;
+// A one and then `rest` nanoseconds as digits of the full width of the `unit`
+// nanoseconds one holds, a power of ten.
+fn after_one(unit: u64, rest: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    push_decimal(inout digits, unit +% rest);
+    digits
+}
 
-// `whole` units and `rest` of the next, `digits` wide, as Rust's `Debug` writes
-// a `Duration`: the fraction has no trailing zeros.
-fn push_in_units(
-    inout r#out: ChunkSeq[u8],
-    whole: u64,
-    rest: u64,
-    digits: u64,
-    suffix: Str,
-) {
+// `whole` units and `rest` nanoseconds of the next, of `unit` nanoseconds each,
+// as Rust's `Debug` writes a `Duration`: the fraction has no trailing zeros.
+fn push_in_units(inout r#out: ChunkSeq[u8], whole: u64, rest: u64, unit: u64, suffix: Str) {
     push_decimal(inout r#out, whole);
-    // The fraction's digits, the last one first.
-    let mut fraction = ChunkSeq::new[u8]();
-    let mut left = rest;
-    for _ in 0..digits {
-        let digit = DIGIT_ZERO +% wrapping_u8(left % DECIMAL);
-        if !fraction.is_empty() || digit != DIGIT_ZERO {
-            fraction.push(digit);
+    if rest != 0 {
+        let digits = after_one(unit, rest);
+        let mut end = digits.len();
+        while byte_at(in digits.as_slice(), end -% 1) == DIGIT_ZERO {
+            end = end -% 1;
         }
-        left = left / DECIMAL;
-    }
-    if !fraction.is_empty() {
         r#out.push(POINT);
-        for i in 0..fraction.len() {
-            r#out.push(byte_at(in fraction.as_slice(), fraction.len() -% 1 -% i));
-        }
+        r#out.extend(in digits.as_slice()[1..end]);
     }
     push_text(inout r#out, suffix);
 }
@@ -197,26 +208,31 @@ fn push_duration(inout r#out: ChunkSeq[u8], nanos: u64) {
     if nanos >= NANOS_PER_SECOND {
         let whole = nanos / NANOS_PER_SECOND;
         let rest = nanos % NANOS_PER_SECOND;
-        push_in_units(inout r#out, whole, rest, SECOND_DIGITS, "s");
+        push_in_units(inout r#out, whole, rest, NANOS_PER_SECOND, "s");
     } else if nanos >= NANOS_PER_MILLI {
         let whole = nanos / NANOS_PER_MILLI;
         let rest = nanos % NANOS_PER_MILLI;
-        push_in_units(inout r#out, whole, rest, MILLI_DIGITS, "ms");
+        push_in_units(inout r#out, whole, rest, NANOS_PER_MILLI, "ms");
     } else if nanos >= NANOS_PER_MICRO {
         let whole = nanos / NANOS_PER_MICRO;
         let rest = nanos % NANOS_PER_MICRO;
-        push_in_units(inout r#out, whole, rest, MICRO_DIGITS, "µs");
+        push_in_units(inout r#out, whole, rest, NANOS_PER_MICRO, "µs");
     } else {
         push_decimal(inout r#out, nanos);
         push_text(inout r#out, "ns");
     }
 }
 
-// `WallClockTimeout { limit: D }`, with the limit as a duration.
-pub fn timeout_error(nanos: u64) -> SandboxError {
+fn duration_body(nanos: u64) -> ChunkSeq[u8] {
     let mut body = ChunkSeq::new[u8]();
     push_text(inout body, "limit: ");
     push_duration(inout body, nanos);
+    body
+}
+
+// `WallClockTimeout { limit: D }`, with the limit as a duration.
+pub fn timeout_error(nanos: u64) -> SandboxError {
+    let body = duration_body(nanos);
     sandbox_error(SandboxCode::ScWallClock, nanos, braced("WallClockTimeout", in body.as_slice()))
 }
 
@@ -297,20 +313,18 @@ pub fn one_line(in message: Slice[u8]) -> ChunkSeq[u8] {
 
 // `name { limit: N, requested: M }`, for a refused growth.
 pub fn growth_error(code: SandboxCode, name: Str, limit: u64, requested: u64) -> SandboxError {
-    let mut body = ChunkSeq::new[u8]();
-    number_field(inout body, "limit", limit);
+    let mut body = number_body("limit", limit);
     number_field(inout body, "requested", requested);
     sandbox_error(code, limit, braced(name, in body.as_slice()))
 }
 
 pub fn mismatch_error(host: u64, guest: u64) -> SandboxError {
-    let mut body = ChunkSeq::new[u8]();
-    number_field(inout body, "host", host);
+    let mut body = number_body("host", host);
     number_field(inout body, "guest", guest);
     sandbox_error(
         SandboxCode::ScProtocolMismatch,
         guest,
-        braced("ProtocolMismatch", in body.as_slice())
+        braced("ProtocolMismatch", in body.as_slice()),
     )
 }
 
@@ -323,22 +337,25 @@ fn table_name(table: PackedTable) -> Str {
 }
 
 fn counted(name: Str, first: Str, a: u64, second: Str, b: u64) -> ChunkSeq[u8] {
-    let mut body = ChunkSeq::new[u8]();
-    number_field(inout body, first, a);
+    let mut body = number_body(first, a);
     number_field(inout body, second, b);
     braced(name, in body.as_slice())
 }
 
 fn single(name: Str, field: Str, value: u64) -> ChunkSeq[u8] {
-    let mut body = ChunkSeq::new[u8]();
-    number_field(inout body, field, value);
+    let body = number_body(field, value);
     braced(name, in body.as_slice())
 }
 
-fn sliced(name: Str, table: PackedTable, index: u64) -> ChunkSeq[u8] {
+fn table_body(table: PackedTable) -> ChunkSeq[u8] {
     let mut body = ChunkSeq::new[u8]();
     push_text(inout body, "table: ");
     push_text(inout body, table_name(table));
+    body
+}
+
+fn sliced(name: Str, table: PackedTable, index: u64) -> ChunkSeq[u8] {
+    let mut body = table_body(table);
     number_field(inout body, "index", index);
     braced(name, in body.as_slice())
 }
@@ -352,8 +369,7 @@ fn violation_text(violation: TransportViolation) -> ChunkSeq[u8] {
             counted("TooMuchText", "bytes", bytes, "limit", limit)
         },
         TransportViolation::TvTooManyScopes(token, count, limit) => {
-            let mut body = ChunkSeq::new[u8]();
-            number_field(inout body, "token", token);
+            let mut body = number_body("token", token);
             number_field(inout body, "count", count);
             number_field(inout body, "limit", limit);
             braced("TooManyScopes", in body.as_slice())
