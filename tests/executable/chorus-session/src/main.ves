@@ -4,8 +4,12 @@
 // with its number as the exit status; a step that fails where it must not
 // stops it with a trap.
 use @vesper/chorus::{C};
+use @vesper/chorus-sim::error::RunFault;
+use @vesper/chorus-sim::journal::{copy_journal, same_journal};
+use @vesper/chorus-sim::roles::{RoleStep, SimRoles, replay_roles, run_roles};
 use @vesper/chorus::choreography::parsed;
 use @vesper/chorus::session::{Auditor, auditor_counts, auditor_leak_at, auditor_new};
+use @vesper/chorus::simnet::{SimNetCore, simnet_core_new};
 use @vesper/chorus::typed::{
     Act,
     ActionName,
@@ -20,6 +24,7 @@ use @vesper/chorus::typed::{
     Codec,
     End,
     ErrorKind,
+    Fault,
     Gather,
     Label,
     MemoryNet,
@@ -33,6 +38,7 @@ use @vesper/chorus::typed::{
     Opened,
     Outer,
     Polled,
+    PolledChoice,
     Rec,
     Received,
     Recv,
@@ -1305,6 +1311,521 @@ fn reorder() -> u64 {
     0
 }
 
+// ------------------------------------------------- under the simulated scheduler
+
+const SIM_SEEDS: u64 = 300;
+const SIM_STEPS: u64 = 100000;
+const SIM_MIN_LATENCY_NS: u64 = 1000;
+const SIM_MAX_LATENCY_NS: u64 = 50000;
+const SIM_DUPLICATE_PER_MILLE: u64 = 300;
+const SIM_CHANNEL: u64 = 1;
+const PRICE: u64 = 100;
+const RICH: u64 = 60;
+const POOR: u64 = 10;
+
+// The role numbers of a run.
+const BUYER: u64 = 0;
+const SECOND_BUYER: u64 = 1;
+
+// How the first buyer behaves: it plays its part, never takes a session, or
+// gives its session up after one step.
+const PLAYS: u64 = 0;
+const ABSENT: u64 = 1;
+const QUITS: u64 = 2;
+
+linear enum Buyer {
+    Ordering(
+        Session[
+            Send[
+                RS,
+                Msg[Title, String],
+                Recv[RS, Msg[Quote, u64], Send[RB2, Msg[Share, u64], End]],
+            ],
+            Nil,
+        ]
+    ),
+    Quoted(Session[Recv[RS, Msg[Quote, u64], Send[RB2, Msg[Share, u64], End]], Nil]),
+    Gone,
+}
+
+linear enum Second {
+    Asking(
+        Session[
+            Recv[
+                RS,
+                Msg[Quote, u64],
+                Recv[
+                    RB1,
+                    Msg[Share, u64],
+                    Select[
+                        RS,
+                        Choose[
+                            Branch[
+                                Msg[Yes, Unit],
+                                Send[RS, Msg[Address, String], Recv[RS, Msg[Date, u64], End]],
+                            ],
+                            Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                        ],
+                    ],
+                ],
+            ],
+            Nil,
+        ]
+    ),
+    Sharing(
+        u64,
+        Session[
+            Recv[
+                RB1,
+                Msg[Share, u64],
+                Select[
+                    RS,
+                    Choose[
+                        Branch[
+                            Msg[Yes, Unit],
+                            Send[RS, Msg[Address, String], Recv[RS, Msg[Date, u64], End]],
+                        ],
+                        Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                    ],
+                ],
+            ],
+            Nil,
+        ],
+    ),
+    Waiting(Session[Recv[RS, Msg[Date, u64], End], Nil]),
+    Left,
+}
+
+linear enum Seller {
+    Listening(
+        Session[
+            Recv[
+                RB1,
+                Msg[Title, String],
+                Send[
+                    RB1,
+                    Msg[Quote, u64],
+                    Send[
+                        RB2,
+                        Msg[Quote, u64],
+                        Offer[
+                            RB2,
+                            Choose[
+                                Branch[
+                                    Msg[Yes, Unit],
+                                    Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]],
+                                ],
+                                Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            Nil,
+        ]
+    ),
+    Offered(
+        Session[
+            Offer[
+                RB2,
+                Choose[
+                    Branch[
+                        Msg[Yes, Unit],
+                        Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]],
+                    ],
+                    Choose[Branch[Msg[Quit, Unit], End], NoArm],
+                ],
+            ],
+            Nil,
+        ]
+    ),
+    Shipping(Session[Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]], Nil]),
+    Closed,
+}
+
+linear struct Shop {
+    buyer: Buyer,
+    second: Second,
+    seller: Seller,
+    audit: Auditor,
+    budget: u64,
+    behaviour: u64,
+    steps: u64,
+    // Why the last failed step failed.
+    failure: u64,
+}
+
+// The outcome of a failed step, which counts its fault as handled.
+fn failed(sink f: Fault, inout audit: Auditor, inout failure: u64) -> u64 {
+    let e = into_error(sink f, inout audit);
+    failure = e.net;
+    RoleStep::Failed
+}
+
+fn buyer_step(
+    sink at: Buyer,
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Buyer, u64) {
+    match at {
+        Buyer::Ordering(s) => {
+            let title = text(in TITLE);
+            match s.send(inout net, in title) {
+                Step::Advanced(s) => (Buyer::Quoted(s), RoleStep::Progress),
+                Step::Broke(f) => (Buyer::Gone, failed(sink f, inout audit, inout failure)),
+            }
+        },
+        Buyer::Quoted(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(quote, s) => match s.send(inout net, in quote / 2) {
+                Step::Advanced(s) => {
+                    s.close(inout net, inout audit);
+                    (Buyer::Gone, RoleStep::Done)
+                },
+                Step::Broke(f) => (Buyer::Gone, failed(sink f, inout audit, inout failure)),
+            },
+            Polled::Empty(s) => (Buyer::Quoted(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Buyer::Gone, failed(sink f, inout audit, inout failure)),
+        },
+        Buyer::Gone => (Buyer::Gone, RoleStep::Done),
+    }
+}
+
+// The second buyer accepts when its share fits its budget.
+fn second_step(
+    sink at: Second,
+    budget: u64,
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Second, u64) {
+    match at {
+        Second::Asking(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(quote, s) => (Second::Sharing(quote, s), RoleStep::Progress),
+            Polled::Empty(s) => (Second::Asking(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Second::Left, failed(sink f, inout audit, inout failure)),
+        },
+        Second::Sharing(quote, s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(share, s) => {
+                if quote -% share <= budget {
+                    let accepted = s.select(inout net, in Unit {});
+                    match accepted {
+                        Step::Advanced(s) => {
+                            let address = text(in ADDRESS);
+                            match s.send(inout net, in address) {
+                                Step::Advanced(s) => (Second::Waiting(s), RoleStep::Progress),
+                                Step::Broke(f) =>
+                                    (Second::Left, failed(sink f, inout audit, inout failure)),
+                            }
+                        },
+                        Step::Broke(f) =>
+                            (Second::Left, failed(sink f, inout audit, inout failure)),
+                    }
+                } else {
+                    let quitting = s.skip();
+                    let refused = quitting.select(inout net, in Unit {});
+                    match refused {
+                        Step::Advanced(s) => {
+                            s.close(inout net, inout audit);
+                            (Second::Left, RoleStep::Done)
+                        },
+                        Step::Broke(f) =>
+                            (Second::Left, failed(sink f, inout audit, inout failure)),
+                    }
+                }
+            },
+            Polled::Empty(s) => (Second::Sharing(quote, s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Second::Left, failed(sink f, inout audit, inout failure)),
+        },
+        Second::Waiting(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(date, s) => {
+                s.close(inout net, inout audit);
+                (
+                    Second::Left,
+                    if date == DATE {
+                        RoleStep::Done
+                    } else {
+                        RoleStep::Failed
+                    },
+                )
+            },
+            Polled::Empty(s) => (Second::Waiting(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Second::Left, failed(sink f, inout audit, inout failure)),
+        },
+        Second::Left => (Second::Left, RoleStep::Done),
+    }
+}
+
+fn answer_choice(
+    sink choice: Choice[
+        Choose[
+            Branch[Msg[Yes, Unit], Recv[RB2, Msg[Address, String], Send[RB2, Msg[Date, u64], End]]],
+            Choose[Branch[Msg[Quit, Unit], End], NoArm],
+        ],
+        Nil,
+    ],
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Seller, u64) {
+    match choice.split(inout net) {
+        Case::This(_, s) => (Seller::Shipping(s), RoleStep::Progress),
+        Case::Other(rest) => match rest.split(inout net) {
+            Case::This(_, s) => {
+                s.close(inout net, inout audit);
+                (Seller::Closed, RoleStep::Done)
+            },
+            Case::Other(none) => {
+                let f = none.exhausted(inout net);
+                (Seller::Closed, failed(sink f, inout audit, inout failure))
+            },
+            Case::CaseFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Case::CaseFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+    }
+}
+
+fn seller_step(
+    sink at: Seller,
+    inout net: SimNetCore,
+    inout audit: Auditor,
+    inout failure: u64,
+) -> (Seller, u64) {
+    match at {
+        Seller::Listening(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(heard, s) => match s.send(inout net, in PRICE) {
+                Step::Advanced(s) => match s.send(inout net, in PRICE) {
+                    Step::Advanced(s) => (Seller::Offered(s), RoleStep::Progress),
+                    Step::Broke(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+                },
+                Step::Broke(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+            },
+            Polled::Empty(s) => (Seller::Listening(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Seller::Offered(s) => match s.poll_offer(inout net, inout audit) {
+            PolledChoice::ChoiceReady(choice) =>
+                answer_choice(sink choice, inout net, inout audit, inout failure),
+            PolledChoice::ChoiceEmpty(s) => (Seller::Offered(s), RoleStep::Blocked),
+            PolledChoice::ChoiceFailed(f) =>
+                (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Seller::Shipping(s) => match s.poll(inout net, inout audit) {
+            Polled::Ready(heard, s) => match s.send(inout net, in DATE) {
+                Step::Advanced(s) => {
+                    s.close(inout net, inout audit);
+                    (Seller::Closed, RoleStep::Done)
+                },
+                Step::Broke(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+            },
+            Polled::Empty(s) => (Seller::Shipping(s), RoleStep::Blocked),
+            Polled::PollFailed(f) => (Seller::Closed, failed(sink f, inout audit, inout failure)),
+        },
+        Seller::Closed => (Seller::Closed, RoleStep::Done),
+    }
+}
+
+// Gives up whatever `at` still holds.
+fn drop_buyer(sink at: Buyer, inout net: SimNetCore, inout audit: Auditor) {
+    match at {
+        Buyer::Ordering(s) => abandon(sink s, inout net, inout audit),
+        Buyer::Quoted(s) => abandon(sink s, inout net, inout audit),
+        Buyer::Gone => {},
+    }
+}
+
+fn drop_second(sink at: Second, inout net: SimNetCore, inout audit: Auditor) {
+    match at {
+        Second::Asking(s) => abandon(sink s, inout net, inout audit),
+        Second::Sharing(_, s) => abandon(sink s, inout net, inout audit),
+        Second::Waiting(s) => abandon(sink s, inout net, inout audit),
+        Second::Left => {},
+    }
+}
+
+fn drop_seller(sink at: Seller, inout net: SimNetCore, inout audit: Auditor) {
+    match at {
+        Seller::Listening(s) => abandon(sink s, inout net, inout audit),
+        Seller::Offered(s) => abandon(sink s, inout net, inout audit),
+        Seller::Shipping(s) => abandon(sink s, inout net, inout audit),
+        Seller::Closed => {},
+    }
+}
+
+// Each step moves a role's program out of the shop, leaving the ended state in
+// its place, and puts what the step answers back.
+impl SimRoles for Shop {
+    fn count(in self) -> u64 {
+        3
+    }
+
+    fn step(inout self, i: u64, inout net: SimNetCore) -> u64 {
+        if i == BUYER {
+            if self.behaviour == QUITS {
+                self.steps = self.steps +% 1;
+                if self.steps == 1 {
+                    return RoleStep::Progress;
+                }
+                let at = replace(inout self.buyer, sink Buyer::Gone);
+                drop_buyer(sink at, inout net, inout self.audit);
+                return RoleStep::Done;
+            }
+            let at = replace(inout self.buyer, sink Buyer::Gone);
+            let (next, outcome) = buyer_step(
+                sink at,
+                inout net,
+                inout self.audit,
+                inout self.failure,
+            );
+            let ended = replace(inout self.buyer, sink next);
+            drop_buyer(sink ended, inout net, inout self.audit);
+            return outcome;
+        }
+        if i == SECOND_BUYER {
+            let at = replace(inout self.second, sink Second::Left);
+            let (next, outcome) = second_step(
+                sink at,
+                self.budget,
+                inout net,
+                inout self.audit,
+                inout self.failure,
+            );
+            let ended = replace(inout self.second, sink next);
+            drop_second(sink ended, inout net, inout self.audit);
+            return outcome;
+        }
+        let at = replace(inout self.seller, sink Seller::Closed);
+        let (next, outcome) = seller_step(sink at, inout net, inout self.audit, inout self.failure);
+        let ended = replace(inout self.seller, sink next);
+        drop_seller(sink ended, inout net, inout self.audit);
+        outcome
+    }
+}
+
+fn sim_net(seed: u64) -> SimNetCore {
+    simnet_core_new(seed, SIM_MIN_LATENCY_NS, SIM_MAX_LATENCY_NS, SIM_DUPLICATE_PER_MILLE)
+}
+
+// A shop whose present roles have bound their sessions.
+fn shop(behaviour: u64, budget: u64) -> Shop {
+    let mut c = parsed(in TWO_BUYER);
+    let mut audit = auditor_new();
+    let buyer = if behaviour == ABSENT {
+        Buyer::Gone
+    } else {
+        Buyer::Ordering(bound(bind(b1_proto(), in "B1", SIM_CHANNEL, inout c, inout audit), 80))
+    };
+    let second = if behaviour == QUITS {
+        Second::Left
+    } else {
+        Second::Asking(bound(bind(b2_proto(), in "B2", SIM_CHANNEL, inout c, inout audit), 81))
+    };
+    let seller = Seller::Listening(
+        bound(bind(s_proto(), in "S", SIM_CHANNEL, inout c, inout audit), 82),
+    );
+    Shop { buyer, second, seller, audit, budget, behaviour, steps: 0, failure: NetFail::None }
+}
+
+// Gives up what the shop still holds and answers its auditor's counts.
+fn finish_shop(sink s: Shop, inout net: SimNetCore) -> (Auditor, u64) {
+    let Shop { buyer, second, seller, audit, budget, behaviour, steps, failure } = s;
+    let mut a = audit;
+    drop_buyer(sink buyer, inout net, inout a);
+    drop_second(sink second, inout net, inout a);
+    drop_seller(sink seller, inout net, inout a);
+    (a, failure)
+}
+
+// The two buyers under reordered and duplicated frames, and again along the
+// recorded journal.
+fn scheduled() -> bool {
+    let mut duplicates: u64 = 0;
+    let mut good = true;
+    for seed in 0..SIM_SEEDS {
+        let budget = if seed % 2 == 0 { RICH } else { POOR };
+        let mut net = sim_net(seed);
+        let mut roles = shop(PLAYS, budget);
+        let run = run_roles(seed, inout net, inout roles, SIM_STEPS);
+        let (audit, _) = finish_shop(sink roles, inout net);
+        duplicates = duplicates +% auditor_counts(in audit).duplicates_discarded;
+        good = good
+            && run.error.fault == RunFault::None
+            && counts_are(in audit, 3, 3, 0, 0)
+            && run.stats.delivered +% run.stats.undelivered >= run.stats.sent;
+        let mut again_net = sim_net(seed);
+        let mut again_roles = shop(PLAYS, budget);
+        let again = replay_roles(in run.journal, inout again_net, inout again_roles, SIM_STEPS);
+        let (replayed, _) = finish_shop(sink again_roles, inout again_net);
+        good = good
+            && again.error.fault == RunFault::None
+            && counts_are(in replayed, 3, 3, 0, 0)
+            && same_journal(in again.journal, in run.journal)
+            && again.end_ns == run.end_ns;
+    }
+    good && duplicates > 0
+}
+
+// A journal with one event too many is refused.
+fn overlong_journal() -> bool {
+    let mut net = sim_net(3);
+    let mut roles = shop(PLAYS, RICH);
+    let run = run_roles(3, inout net, inout roles, SIM_STEPS);
+    let (_, _) = finish_shop(sink roles, inout net);
+    let mut journal = copy_journal(in run.journal);
+    match journal.events.try_get(journal.events.len() -% 1) {
+        Option::Some(last) => journal.events.push(last),
+        Option::None => return false,
+    }
+    let mut again_net = sim_net(3);
+    let mut again_roles = shop(PLAYS, RICH);
+    let again = replay_roles(in journal, inout again_net, inout again_roles, SIM_STEPS);
+    let (_, _) = finish_shop(sink again_roles, inout again_net);
+    again.error.fault == RunFault::Unconsumed && again.error.value == 1
+}
+
+// The first buyer never takes its part: the others wait for ever.
+fn deadlocked() -> bool {
+    let mut net = sim_net(1);
+    let mut roles = shop(ABSENT, 0);
+    let run = run_roles(5, inout net, inout roles, SIM_STEPS);
+    let (audit, _) = finish_shop(sink roles, inout net);
+    run.error.fault == RunFault::Deadlock
+        && run.blocked.len() == 2
+        && run.blocked.try_get(0).unwrap_or(0) == 1
+        && run.blocked.try_get(1).unwrap_or(0) == 2
+        && auditor_counts(in audit).leaked == 2
+}
+
+// The first buyer gives its session up, which wakes the waiting seller.
+fn abandoned_peer() -> bool {
+    let mut good = true;
+    for seed in 0..50 {
+        let mut net = sim_net(seed);
+        let mut roles = shop(QUITS, 0);
+        let run = run_roles(seed, inout net, inout roles, SIM_STEPS);
+        let (_, failure) = finish_shop(sink roles, inout net);
+        good = good
+            && run.error.fault == RunFault::Role
+            && run.error.value == 2
+            && failure == NetFail::PeerGone;
+    }
+    good
+}
+
+fn simulated() -> u64 {
+    if !scheduled() {
+        80
+    } else if !overlong_journal() {
+        83
+    } else if !deadlocked() {
+        84
+    } else if !abandoned_peer() {
+        85
+    } else {
+        0
+    }
+}
+
 fn main() -> u64 {
     if !two_buyer(100, 60, 8) {
         return 8;
@@ -1330,6 +1851,9 @@ fn main() -> u64 {
     }
     if failed == 0 {
         failed = reorder();
+    }
+    if failed == 0 {
+        failed = simulated();
     }
     failed
 }
