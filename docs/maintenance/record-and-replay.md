@@ -105,34 +105,20 @@ time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper 
 scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
 its 706 record and replay session rows.
 
-## Libraries joined from fragments
+## Re-recording the Ignis replay
 
-`crates/vesper-ignis/vesper/src` is one library written as twelve files that
-are joined as one text (`vesper fmt` formats a bounded number of tokens per
-file), so the files are no package a replay can depend on. A replay of such a
-library holds:
-
-- `join.txt`, the files to join in order, one repository path a line;
-- `glue/main.ves`, the replay glue, which calls the library's functions and
-  types by name, as if they were in its own file;
-- `data/<name>.calls` and `mutants.json`, as for any library replay.
-
-`aspect acceptance test-goldens` writes the files of `join.txt` and then
-`glue/main.ves` to `src/main.ves` (a file Git ignores) before each run of the
-package, and again after it restores a mutated file. A change to a listed
-file selects the replay on a pull request. `.aspect/lint-contexts.axl` lints
-the glue joined after the planner.
-
-The recorder reads the library's types for the replay of a session, so a
-library whose handles hold copy structs or sequences of `bool` needs
-`tools/goldens/rust-ignis-recorder.patch` as well as `rust-recorder.patch`. It
-adds `&[repr::T]` arguments, handles whose accessors return `crate::port::ffi`
-types, and glue for such fields. The Ignis recording is
+`crates/vesper-ignis/replay` depends on `@vesper/ignis` like any other replay. Its recording and
+glue come from the Rust crate and its tests at the `rust-compiler-final` tag, where the library is
+several files joined as one text. The recorder reads the library's types for the replay of a
+session, so a library whose handles hold copy structs or sequences of `bool` needs
+`tools/goldens/rust-ignis-recorder.patch` as well as `rust-recorder.patch`. It adds `&[repr::T]`
+arguments, handles whose accessors return `crate::port::ffi` types, and glue for such fields. At
+that tag, the Ignis recording is
 `cargo test -p vesper-ignis --features vesper-port-abi/record --tests` with
 `VESPER_PORT_RECORD=ignis`, merged without trimming (`vesper-glue merge out.calls raw.calls`; a
-trimmed recording leaves five of the eight mutants alive), and the
-glue comes from `vesper-glue` run on a copy of the crate whose library is the
-joined fragments as one `vesper/src/lib.ves` with every type and field `pub`.
+trimmed recording leaves five of the eight mutants alive), and the glue comes from `vesper-glue` run
+on a copy of the crate whose library is the joined files as one `vesper/src/lib.ves` with every type
+and field `pub`.
 
 ## Mutants
 
