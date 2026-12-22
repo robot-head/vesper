@@ -22,14 +22,19 @@ use @vesper/run::{
     task_continue,
     task_edges,
     task_items,
+    task_nodes,
+    task_path,
     task_probe,
     task_result,
     task_start,
+    task_symbolic,
+    task_branch,
     unit,
 };
 use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
+use super::concolic::candidates;
 use super::evaluate::{ERR_PREFIX, lowered_package_pass, lowered_program, parse_tests};
 use super::property::{
     DEFAULT_PROPERTY_CASES,
@@ -104,6 +109,9 @@ struct TapeRun {
     // The transitions and comparisons of a run asked to record them.
     edges: ChunkSeq[u64],
     comparisons: ChunkSeq[u64],
+    // The symbolic record of a run asked for it (`task_nodes`, `task_path`).
+    nodes: ChunkSeq[u64],
+    path: ChunkSeq[u64],
 }
 
 // What a run records besides its result.
@@ -111,6 +119,8 @@ enum Record: _ {
     Nothing,
     Items,
     Feedback,
+    // Feedback, with the draws symbolic.
+    Symbolic,
 }
 
 // A run that stopped before it returned.
@@ -129,6 +139,8 @@ fn stopped(
         items: ChunkSeq::new[u8](),
         edges: ChunkSeq::new[u64](),
         comparisons: ChunkSeq::new[u64](),
+        nodes: ChunkSeq::new[u64](),
+        path: ChunkSeq::new[u64](),
     }
 }
 
@@ -202,7 +214,7 @@ fn run_tape(
     record: u64,
 ) -> TapeRun {
     let mut machine = task_begin(in bytes, in FUZZ_EFFECT.as_bytes());
-    if record == Record::Feedback {
+    if record == Record::Feedback || record == Record::Symbolic {
         task_probe(inout machine);
     }
     let mut value_rng = Rng { word: draws.seed };
@@ -220,10 +232,14 @@ fn run_tape(
             let max = argument(in machine);
             let at = drawn.len();
             let value = choose(inout value_rng, in values, draws.random, max, inout drawn);
+            let mut answer = int_val(K_U64, widen_i128(value));
             if drawn.len() != at {
                 bounds.push(max);
+                if record == Record::Symbolic {
+                    answer = task_symbolic(inout machine, at, answer);
+                }
             }
-            resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
+            resume_operation(inout machine, answer);
         } else if op == name_of(in machine, in DRAW_SCHEDULE.as_bytes()) {
             let max = argument(in machine);
             let value = choose(
@@ -235,8 +251,15 @@ fn run_tape(
             );
             resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
         } else if op == name_of(in machine, in ASSUME_GUARD.as_bytes()) {
+            // A branch of the run: the search can satisfy a guard that failed.
+            if let Option::Some(condition) = machine.arg_vals.try_get(0) {
+                task_branch(inout machine, condition, ASSUME_SITE);
+            }
             if argument(in machine) == 0 {
-                return stopped(END_DISCARDED, sink drawn, sink bounds, sink slept);
+                let mut run = stopped(END_DISCARDED, sink drawn, sink bounds, sink slept);
+                run.nodes = task_nodes(in machine);
+                run.path = task_path(in machine);
+                return run;
             }
             resume_operation(inout machine, unit());
         } else {
@@ -271,6 +294,8 @@ fn run_tape(
         items,
         edges: task_edges(in machine),
         comparisons: task_comparisons(in machine),
+        nodes: task_nodes(in machine),
+        path: task_path(in machine),
     }
 }
 
@@ -523,6 +548,9 @@ fn put_counterexample(
     push_str(inout message, in "]");
 }
 
+// The path site of `assume_guard`, above every block and pattern.
+const ASSUME_SITE: u64 = 4294967296;
+
 // How a case of the fuzzer ended.
 pub const CASE_PASSED: u64 = 0;
 pub const CASE_FAILED: u64 = 1;
@@ -543,6 +571,10 @@ pub struct TapeCase {
     // `task_comparisons`).
     edges: ChunkSeq[u64],
     comparisons: ChunkSeq[u64],
+    // The tapes a solving run's branches ask for, back to back, and where
+    // each ends.
+    solved: ChunkSeq[u64],
+    solved_ends: ChunkSeq[u64],
 }
 
 // The draws that replay `words`, then draw from `seed` when `random`.
@@ -573,12 +605,14 @@ pub fn fuzz_case(
     in words: Slice[u64],
     seed: u64,
     random: bool,
+    solve: bool,
 ) -> TapeCase {
     let draws = fuzz_draws(in words, seed, random);
     let schedule_seed = draws.schedule_seed;
     let values = value_words(in words);
     let none = ChunkSeq::new[u64]();
-    let run = run_tape(in bytes, in values.as_slice(), in none.as_slice(), draws, Record::Feedback);
+    let record = if solve { Record::Symbolic } else { Record::Feedback };
+    let run = run_tape(in bytes, in values.as_slice(), in none.as_slice(), draws, record);
     let mut tape = ChunkSeq::new[u64]();
     let mut maxes = ChunkSeq::new[u64]();
     tape.push(schedule_seed);
@@ -599,7 +633,27 @@ pub fn fuzz_case(
             Option::None => CASE_PASSED,
         }
     };
+    let mut solved = ChunkSeq::new[u64]();
+    let mut solved_ends = ChunkSeq::new[u64]();
+    if solve && status != CASE_DECLINED {
+        let found = candidates(
+            in run.nodes.as_slice(),
+            in run.path.as_slice(),
+            in run.values.as_slice(),
+            in run.maxes.as_slice(),
+        );
+        let mut start: u64 = 0;
+        for i in 0..found.ends.len() {
+            let end = found.ends.try_get(i).unwrap_or(start);
+            solved.push(schedule_seed);
+            solved.extend(in found.words.as_slice()[start..end]);
+            solved_ends.push(solved.len());
+            start = end;
+        }
+    }
     TapeCase {
+        solved,
+        solved_ends,
         status,
         message,
         words: tape,

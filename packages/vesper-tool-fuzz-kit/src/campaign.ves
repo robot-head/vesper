@@ -25,6 +25,7 @@ use @vesper/crucible::{
     fuzzer_new,
     fuzzer_next,
     fuzzer_observe,
+    fuzzer_suggest,
     fuzzer_seed,
     fuzzer_stats,
     shrinker_best,
@@ -73,6 +74,9 @@ const MAX_SOLVER_CANDIDATES: u64 = 256;
 // (`site, kind, lhs, rhs`) in a tape case's answer.
 const EDGE_WORDS: u64 = 2;
 const COMPARISON_WORDS: u64 = 4;
+// The tape runs a campaign solves, and those of them that were discarded.
+const MAX_SOLVES: u64 = 128;
+const MAX_DISCARDED_SOLVES: u64 = 16;
 // The shrinker's run budget (`ShrinkConfig::default()`).
 const SHRINK_MAX_RUNS: u64 = 20000;
 // The longest class of an evaluator error kept in a failure kind.
@@ -800,6 +804,7 @@ fn tape_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate
         source_seed(in src),
         source_is_random(in src),
         false,
+        false,
     );
     if answer.status == TapeStatus::Broken {
         set_panic(inout fate, in answer.message.as_slice());
@@ -898,6 +903,29 @@ fn keep(
     );
 }
 
+// Concolic search of one tape run: the compiler replays it with the draws
+// symbolic and solves its branches, and the fuzzer runs each tape it finds.
+fn suggest_solved(inout c: Compiler, in plan: Plan, inout f: Fuzzer, in src: Source)
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let answer = tape_case(
+        inout c,
+        in plan.name.as_slice(),
+        in src.realized.as_slice(),
+        source_seed(in src),
+        false,
+        false,
+        true,
+    );
+    let mut start: u64 = 0;
+    for i in 0..answer.solved_ends.len() {
+        let end = answer.solved_ends.try_get(i).unwrap_or(start);
+        if start <= end && end <= answer.solved.len() {
+            fuzzer_suggest(inout f, in answer.solved.as_slice()[start..end]);
+        }
+        start = end;
+    }
+}
+
 // Run the campaign: `Fuzzer` picks every run, this loop runs the property.
 pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value]) -> Report
     eff [Ffi[StdFs], Ffi[StdProcess]] {
@@ -919,6 +947,9 @@ pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value
         detail: ChunkSeq::new[u8](),
         found_at: 0,
     };
+    let solving = plan.tape && !plan.random;
+    let mut solves: u64 = 0;
+    let mut discarded_solves: u64 = 0;
     loop {
         if !fuzzer_next(inout machine) {
             break;
@@ -934,6 +965,19 @@ pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value
             features = probe_features(in run.src.probe, true);
         }
         let observed = fuzzer_observe(inout machine, run.fate.verdict, in features.as_slice());
+        // A run that reached new code, and a few an `assume_guard` discarded,
+        // are solved for the branches they did not take.
+        let discarded = run.fate.verdict == Verdict::Invalid
+            && discarded_solves < MAX_DISCARDED_SOLVES;
+        if solving
+            && solves < MAX_SOLVES
+            && (observed == Observed::NewCoverage || discarded) {
+            solves = solves +% 1;
+            if discarded {
+                discarded_solves = discarded_solves +% 1;
+            }
+            suggest_solved(inout c, in plan, inout machine, in run.src);
+        }
         if observed == Observed::NewCoverage {
             keep(inout machine, in run.src);
         } else if observed == Observed::Failure {
