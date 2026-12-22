@@ -1,9 +1,9 @@
 // The register checks of `.vasm` routines (manuscript §16.7): every statement
-// names what its instruction writes, every exit of a routine finds its
-// registers as its ledger says, and every call finds the stack aligned. A
-// `@const_time` routine also takes no conditional branch or division, forms
-// every address from what its ledger declares public, and returns with its
-// `scratch` registers zero.
+// names what its instruction writes and carries its instruction's hazard
+// sigil, every exit of a routine finds its registers as its ledger says, and
+// every call finds the stack aligned. A `@const_time` routine also takes no
+// conditional branch or division, forms every address from what its ledger
+// declares public, and returns with its `scratch` registers zero.
 //
 // The checks read the assembly text each routine is lowered to. They follow
 // what each register and each stored slot holds along the routine's control
@@ -131,6 +131,14 @@ pub copy struct Set {
     pub vector: u64,
 }
 
+// The hazard sigils: none for ordinary dataflow, `>>` for a control transfer,
+// `!!` for a barrier, trap or privileged state write, and `~~` for a write of
+// the stack pointer.
+pub const SIGIL_NONE: u64 = 0;
+pub const SIGIL_CONTROL: u64 = 1;
+pub const SIGIL_FENCE: u64 = 2;
+pub const SIGIL_STACK: u64 = 3;
+
 pub const LINE_INSTRUCTION: u64 = 0;
 pub const LINE_LABEL: u64 = 1;
 pub const LINE_EXPORT: u64 = 2;
@@ -147,6 +155,8 @@ pub copy struct Line {
     // stores to memory.
     pub calls: bool,
     pub stores: bool,
+    // The hazard sigil the statement carries.
+    pub sigil: u64,
 }
 
 pub copy struct Routine {
@@ -193,6 +203,9 @@ pub const FINDING_SECRET_ADDRESS: u64 = 22;
 pub const FINDING_TIMED_CALL: u64 = 23;
 pub const FINDING_SCRATCH: u64 = 24;
 pub const FINDING_SECRET_ARGUMENT: u64 = 25;
+// A statement with the wrong sigil: `FINDING_SIGIL` plus the sigil it takes,
+// so no other finding is numbered above it.
+pub const FINDING_SIGIL: u64 = 30;
 
 // The first thing wrong: the line, the routine, and the registers at fault.
 pub copy struct Finding {
@@ -726,6 +739,9 @@ const X86_ARITHMETIC: Str = "add or adc sbb and sub xor";
 const X86_MOVES: Str = "mov lea movaps movups movdqa movdqu pop";
 const X86_FLAG_TESTS: Str = "cmp test";
 const A64_WRITERS: Str = "mov movk mrs add sub ldr adr adrp";
+// The barriers, traps and privileged state writes.
+const X86_BARRIERS: Str = "mfence lfence sfence cpuid wrpkru ud2 int3";
+const A64_BARRIERS: Str = "dmb dsb isb msr brk";
 
 fn writes_of_word(target: u64, in word: Str) -> Set {
     set_of_list(target, in word)
@@ -817,6 +833,30 @@ fn is_branch(arch: u64, in name: Slice[u8]) -> bool {
     }
 }
 
+// The sigil an instruction's hazard calls for.
+fn sigil_of(target: u64, in text: Slice[u8], in ins: Instruction) -> u64 {
+    let arch = arch_of(target);
+    let name = text[0..ins.name_end];
+    let barriers = if arch == ARCH_X86_64 {
+        X86_BARRIERS
+    } else {
+        A64_BARRIERS
+    };
+    if is_call(in name)
+        || is_return(in name)
+        || is_jump(arch, in name)
+        || is_branch(arch, in name)
+    {
+        SIGIL_CONTROL
+    } else if place_of(in name, in barriers) != NOT_FOUND {
+        SIGIL_FENCE
+    } else if has(writes(target, in text, in ins), stack_pointer(arch)) {
+        SIGIL_STACK
+    } else {
+        SIGIL_NONE
+    }
+}
+
 // ------------------------------------------------------------- lookup
 
 fn routine_at(in program: Program, i: u64) -> Routine {
@@ -855,6 +895,7 @@ fn line_at(in program: Program, i: u64) -> Line {
                 written: no_registers(),
                 calls: false,
                 stores: false,
+                sigil: SIGIL_NONE,
             },
         )
 }
@@ -1381,6 +1422,10 @@ fn check_writes(in program: Program, routine: Routine) -> Finding {
         }
         if !same_set(want, line.written) {
             return finding(routine, line.source_line, FINDING_WRITES, want);
+        }
+        let sigil = sigil_of(routine.target, in text, in ins);
+        if sigil != line.sigil {
+            return finding(routine, line.source_line, FINDING_SIGIL +% sigil, no_registers());
         }
     }
     finding(routine, 0, FINDING_NONE, no_registers())
