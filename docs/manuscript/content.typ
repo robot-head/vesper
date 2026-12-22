@@ -6680,7 +6680,9 @@ wal.ves:44:1: FAIL prop_every_write_is_durable (property 'prop_every_write_is_du
 
 A property with no parameters reports its choices instead. `@test_case` pins apply to properties whose parameters are all scalars and that draw nothing else.
 
-`vesper fuzz` does not run `@fuzz_prop` targets (#link("https://github.com/robot-head/vesper/issues/8961")[issue 8961]).
+==== Fuzzing
+
+`vesper fuzz <file.ves> --target <fn>` searches the tapes of a target that draws: a property with non-scalar or marked parameters, or any function with `FuzzSource` in its row. It mutates the tape and shrinks a failing one, with the budget of `--execs` and the corpus of `--corpus`, as for a target with scalar parameters. Its tape is one list of words, the seed of the schedule choices followed by the value choices, so mutating a value leaves the schedule choices as they are. The evaluator reports no code coverage, so only the length of a tape guides which ones are kept for further mutation. `--native`, `--native-coverage`, `--mpk`, `--differential`, `--regressions` and `vesper verify --refute` take a target with scalar parameters.
 
 === 22.3 Incremental Rust/C Migration (`vesper migrate`) and MPK Differential Shadowing
 <ch-21-3>
