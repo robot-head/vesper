@@ -1,6 +1,7 @@
 //! Independent WebTransport peer for the Vesper Warp stream adapter.
 //! The peer supplies and parses HTTP/3 bytes, without importing the
 //! Rust Prism connection or its in-memory transport.
+#![cfg(peer_binding)]
 // The oracle library links the Vesper server that build.rs compiles, and
 // `vesper-crypto-sys` resolves its crypto imports.
 extern crate oracle_prism_h3;
