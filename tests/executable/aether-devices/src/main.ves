@@ -82,7 +82,13 @@ use @vesper/aether-transport::{
     transport_write,
 };
 use @vesper/aether-virtio::{QueueError, QueueLimits};
-use @vesper/aether-vsock::VsockStats;
+use @vesper/aether-vsock::{
+    VSOCK_OP_REQUEST,
+    VSOCK_OP_RW,
+    VSOCK_SEQ_EOM,
+    VSOCK_TYPE_SEQPACKET,
+    VsockStats,
+};
 
 const REPO_VARIABLE: Str = "VESPER_REPO";
 const GOLDEN_PATH: Str = "/tests/executable/aether-devices/data/aether-devices.calls";
@@ -114,6 +120,25 @@ const BAD_TRACE: u64 = 1;
 const BAD_SETUP: u64 = 2;
 const BAD_REFUSALS: u64 = 3;
 const BAD_BACKLOG: u64 = 4;
+const BAD_MESSAGES: u64 = 5;
+const REG_QUEUE_SEL: u64 = 0x30;
+// The vsock transmit queue, and `VIRTIO_VSOCK_F_SEQPACKET`.
+const TX_QUEUE: u32 = 1;
+const SEQPACKET_FEATURE: u32 = 2;
+const GUEST_CID: u64 = 3;
+const HOST_CID: u64 = 2;
+const GUEST_PORT: u32 = 9;
+const GUEST_WINDOW: u32 = 65536;
+// A vsock packet header and the offsets of its fields.
+const HEADER_BYTES: u64 = 44;
+const DST_CID_AT: u64 = 8;
+const SRC_PORT_AT: u64 = 16;
+const DST_PORT_AT: u64 = 20;
+const LEN_AT: u64 = 24;
+const TYPE_AT: u64 = 28;
+const OP_AT: u64 = 30;
+const FLAGS_AT: u64 = 32;
+const BUF_ALLOC_AT: u64 = 36;
 // The registers a driver writes to bring one queue up, and their values.
 const REG_DRIVER_FEATURES: u64 = 0x20;
 const REG_DRIVER_FEATURES_SEL: u64 = 0x24;
@@ -990,8 +1015,8 @@ impl VirtioDevice for Holder {
     }
 }
 
-fn register(
-    inout transport: MmioTransport[Holder],
+fn register[D: VirtioDevice](
+    inout transport: MmioTransport[D],
     inout machine: Machine,
     offset: u64,
     value: u32,
@@ -1053,6 +1078,102 @@ fn bounded_backlog() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
     transport.device.most > 0 && transport.device.most <= MOST_HELD
 }
 
+// Makes packet number `number` available on the transmit queue: a request to
+// connect, or with a payload byte one whole message.
+fn send_packet(inout machine: Machine, number: u64, payload: Option[u8]) {
+    let id = number % HOLDER_SLOTS;
+    let buffer = BUFFER_AT +% id *% HEADER_BYTES *% 2;
+    let (op, flags, length): (u16, u32, u64) = match payload {
+        Option::Some(_) => (VSOCK_OP_RW, VSOCK_SEQ_EOM, 1),
+        Option::None => (VSOCK_OP_REQUEST, 0, 0),
+    };
+    let mut memory = machine.memory.as_slice_mut();
+    let _ = memory.try_write_u64_le(buffer, GUEST_CID);
+    let _ = memory.try_write_u64_le(buffer +% DST_CID_AT, HOST_CID);
+    let _ = memory.try_write_u32_le(buffer +% SRC_PORT_AT, GUEST_PORT);
+    let _ = memory.try_write_u32_le(buffer +% DST_PORT_AT, SEQPACKET_PORT);
+    let _ = memory.try_write_u32_le(buffer +% LEN_AT, wrapping_u32(length));
+    let _ = memory.try_write_u16_le(buffer +% TYPE_AT, VSOCK_TYPE_SEQPACKET);
+    let _ = memory.try_write_u16_le(buffer +% OP_AT, op);
+    let _ = memory.try_write_u32_le(buffer +% FLAGS_AT, flags);
+    let _ = memory.try_write_u32_le(buffer +% BUF_ALLOC_AT, GUEST_WINDOW);
+    match payload {
+        Option::Some(byte) => {
+            let _ = memory.try_set(buffer +% HEADER_BYTES, byte);
+        },
+        Option::None => {},
+    }
+    let at = DESC_AT +% id *% DESC_BYTES;
+    let _ = memory.try_write_u64_le(at, buffer);
+    let _ = memory.try_write_u32_le(at +% DESC_LEN_AT, wrapping_u32(HEADER_BYTES +% length));
+    let entry = AVAIL_AT +% AVAIL_RING_AT +% id *% AVAIL_ENTRY_BYTES;
+    let _ = memory.try_write_u16_le(entry, wrapping_u16(id));
+    let _ = memory.try_write_u16_le(AVAIL_AT +% AVAIL_IDX_AT, wrapping_u16(number +% 1));
+}
+
+// Whether the oldest message of the connection is the one byte `wanted`.
+fn receives(inout device: VsockDevice, wanted: u8) -> bool {
+    let key = VsockConnKey { guest_port: GUEST_PORT, host_port: SEQPACKET_PORT };
+    match vsock_device_recv_message(inout device, key) {
+        Result::Ok(found) => match found {
+            Option::Some(message) =>
+                message.data.len() == 1 && message.data.try_get(0) == Option::Some(wanted),
+            Option::None => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// Messages queued behind taken ones arrive whole and in order.
+fn message_order() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return false,
+    };
+    let mut device = match vsock_device(GUEST_CID) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    match vsock_device_listen(inout device, SEQPACKET_PORT, true) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let mut transport = mmio_transport(sink device, 1, limits(), 0);
+    let ready = register(inout transport, inout machine, REG_STATUS, DRIVER_FOUND)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, SEQPACKET_FEATURE)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES_SEL, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_STATUS, FEATURES_OK)
+        && register(inout transport, inout machine, REG_QUEUE_SEL, TX_QUEUE)
+        && register(inout transport, inout machine, REG_QUEUE_NUM, widen_u32(HOLDER_QUEUE))
+        && register(inout transport, inout machine, REG_QUEUE_DESC, wrapping_u32(DESC_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DRIVER, wrapping_u32(AVAIL_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DEVICE, wrapping_u32(USED_AT))
+        && register(inout transport, inout machine, REG_QUEUE_READY, 1)
+        && register(inout transport, inout machine, REG_STATUS, DRIVER_OK);
+    if !ready {
+        return false;
+    }
+    // The request, then messages 1, 2 and 3.
+    send_packet(inout machine, 0, Option::None);
+    if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE) {
+        return false;
+    }
+    for number in 1..4 {
+        send_packet(inout machine, number, Option::Some(wrapping_u8(number)));
+        if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE) {
+            return false;
+        }
+    }
+    if !receives(inout transport.device, 1) || !receives(inout transport.device, 2) {
+        return false;
+    }
+    send_packet(inout machine, 4, Option::Some(4));
+    register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE)
+        && receives(inout transport.device, 3)
+        && receives(inout transport.device, 4)
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     let repo = match var(in REPO_VARIABLE) {
         Option::Some(repo) => repo,
@@ -1080,6 +1201,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     }
     if !bounded_backlog() {
         return BAD_BACKLOG;
+    }
+    if !message_order() {
+        return BAD_MESSAGES;
     }
     0
 }
