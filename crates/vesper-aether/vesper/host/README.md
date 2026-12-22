@@ -779,6 +779,8 @@ both sources; other platforms use Rust for that step. Fork and CAS
 orchestration, VMM thread setup and seccomp installation involve Rust in the
 crate. `@vesper/aether-seccomp` (Linux) holds the VMM profile, installs it and
 runs work on a thread under it for Vesper callers.
+`@vesper/aether-lazy` serves a region whose pages are produced on demand:
+it forks a process that runs `serve_missing` against the caller's source.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
