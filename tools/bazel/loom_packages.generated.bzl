@@ -66,6 +66,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-bench-pmu/rdpmc/counter",
     "packages/vesper-bench-run",
     "packages/vesper-bounds-hoist",
+    "packages/vesper-bridge",
     "packages/vesper-build-viz",
     "packages/vesper-cas-fs",
     "packages/vesper-cas-store",
