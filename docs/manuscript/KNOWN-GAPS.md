@@ -149,9 +149,12 @@ abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open. Semantic
 `Linear PlaceIR` edge tokens (`E0414`), pointer-threshold beta-inlining,
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
-unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
-per-chunk reference-counted supports remain open between the specification and
-the shipped self-hosted toolchain. So do per-effect handler lowering with
+unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
+open between the specification and the shipped self-hosted toolchain.
+`@vesper-std/collections::chunk_seq` implements that tree as a library, without
+in-place appends into shared supports (`Shared` gives no write access) and
+without the `par_map`, `par_filter` and `par_reduce` reductions. Also open are
+per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
 and function-object coercion after monomorphization: the checker refuses a
