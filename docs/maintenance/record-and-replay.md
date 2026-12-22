@@ -12,6 +12,11 @@ can fail.
 | Library whose package links native objects | the same | `tests/executable/<name>`, built into an executable |
 | Engines that run whole worlds (`@vesper/kinetic`) | scenes: the words that built an engine, the operations applied to it and the bytes it produced | `tests/executable/kinetic-engines` and `tests/executable/kinetic-diff`, built into executables |
 | Parser tests | the digest of the rows each parser entry gave for every source the tests fed it; the update kind of each incremental update; the digest of each sugar expansion; the digest of the module of each parse | `tests/replay/syntax-1`, `syntax-2`, `syntax-3` and `syntax-4`, through `tests/replay/syntax-glue` |
+| Devicetree reading (`@vesper/silicon-host`) | the digest of the text that each fixture blob, and each blob with patched bytes, reads as; the blobs themselves | `tests/executable/silicon-devicetree`, built into an executable |
+| RISC-V interrupt controllers (`@vesper/silicon-host`): PLIC, APLIC, IMSIC and CLINT routing, delivery and guest files | the digest and length of the transcript of each seeded run over a devicetree fixture; the fixtures | `tests/executable/silicon-intc`, built into an executable |
+| RISC-V interrupt controllers against QEMU (`@vesper/silicon-host`) | register scripts and what QEMU 8.2.2 printed for them; the devicetrees of the three boards; the bare-metal interpreter that runs a script on QEMU | `tests/executable/silicon-aia`, built into an executable |
+| Accessor generator and register hazard checker (`@vesper/silicon-host`) | the generated accessor modules of four RP2040 peripherals; the digest and length of the findings of a trace over every register of the device; the vendor SVD | `tests/executable/silicon-pac`, built into an executable |
+| Hardware models (`@vesper/silicon-host`): SVD registers, SPI typestate, DMA, caches, page frames and interrupt masking | the digest and length of the transcript of each scripted section; the SVD files and devicetree the scripts read | `tests/executable/silicon-models`, built into an executable |
 | Command-line tests | every `vesper` invocation: arguments, input files, exit status and output | `tests/cli/<name>`, built into an executable that runs `$VESPER` |
 
 ## The golden format: `calls v1`
@@ -330,6 +335,11 @@ preserve an index and which transitions the checker rejects or declines.
 The 42 alias calls and 53 language calls include multi-package fixtures.
 The value enum import uses a relative path to a sibling package so the
 replay can restore both packages in one scratch directory.
+
+`tests/cli/silicon-linear` checks what the compiler says to packages that use
+`@vesper/silicon-host`. One program that consumes every guard, frame and
+transfer must be accepted. A dropped or reused one, and an operation that a
+register or SPI handle does not have, must be rejected.
 
 `tests/cli/regions` checks allocation and rewind, region arguments,
 payload ownership and sequence growth. It also checks capability names

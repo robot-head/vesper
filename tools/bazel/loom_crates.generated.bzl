@@ -772,12 +772,6 @@ LOOM_CRATES = {
             ],
         ),
     ],
-    "crates/vesper-silicon": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-simd": [
         struct(
             name = "hybrid_native_package",
