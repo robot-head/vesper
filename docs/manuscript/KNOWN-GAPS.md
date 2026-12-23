@@ -300,17 +300,16 @@ effect graph that has no matching code: the checker tests declared effect rows a
 each call, `vesper publish` compares reported effects with `capability_ceiling`,
 and the unused-capability lint takes one union over the whole package.
 
-**Package registry (Chapter 11).** The client does not read a registry.
-`Loom.toml` accepts neither a `[registries]` table nor a `registry` key on a
-dependency; `vesper check`, `run`, `jit`, `build` and `emit` reject a
-dependency without `path` (`E0115`), and `vesper resolve` reads candidates only
-from a `--catalog` file. There is no sparse-index client, registry
-countersignature check, transparency-log inclusion check or `[L-RegAdmit]`
-implementation. `Loom.lock` records selected manifests and features, system
+**Package registry (Chapter 11).** No tool reads a registry. No tool acts on a
+`[registries]` table or a dependency's `registry` key; `vesper check`, `run`,
+`jit`, `build` and `emit` reject a dependency without `path` (`E0115`), and
+`vesper resolve` reads candidates only from a `--catalog` file. No tool fetches a
+sparse index, checks a registry countersignature, verifies transparency-log
+inclusion, reads a C2SP checkpoint or witness cosignature, or applies
+`[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
 packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
 `effective_capabilities` or `provenance`. `@vesper/loom-tuf` fetches over plain
-HTTP only, so it cannot reach an `https` registry. `@vesper/loom-quorum` counts
-receipts but reads no C2SP checkpoint or witness cosignature.
+HTTP only, so it cannot reach an `https` registry.
 
 `vesper publish` is an offline gate over one source file: it builds no `.vpkg`
 archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
