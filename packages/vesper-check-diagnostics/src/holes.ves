@@ -1,0 +1,668 @@
+// Destination holes (manuscript 4.4) of a single-file module, as a source
+// expansion the checker reads in place of the module. The expansion declares
+// `Hole[T]`, `open_hole` and `fill_leaf`, one function per constructor the
+// module fills, and renames each `fill_ctor(hole, C)` call to the function of
+// `C`. A rewritten call keeps its length and its newlines, and the
+// declarations follow the module, so a diagnostic's position is a position in
+// the module.
+//
+// The body of `open_hole` is a sink callback with an empty effect row: it
+// captures no mutable place, performs no effect and returns Unit, so every
+// hole it receives or splits off is filled before it returns.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    AdtNode,
+    ArgNode,
+    Ast,
+    ExprNode,
+    FieldNode,
+    FnNode,
+    GenericNode,
+    ItemNode,
+    PatNode,
+    TypeNode,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    type_at,
+};
+use @vesper/ast::lower::lower_source;
+use @vesper/check-collect::name_text;
+use @vesper/check-collect::codes::{
+    AP_CTOR,
+    I_ADT,
+    I_FN,
+    MODE_AFFINE,
+    MODE_COPY,
+    T_NAMED,
+    T_TUPLE,
+    X_CALL,
+    X_NAME,
+    X_STRUCT,
+};
+use @vesper/preludes::{holes_fallible_source, holes_source};
+
+const HOLE_TYPE: Str = "Hole";
+const OPEN_HOLE: Str = "open_hole";
+const FILL_LEAF: Str = "fill_leaf";
+const FILL_CTOR: Str = "fill_ctor";
+const BOX_CTOR: Str = "Box";
+// The names of the fallible block, declared for a module that refers to one.
+const TOKEN_TYPE: Str = "Abandoned";
+const TRY_OPEN_HOLE: Str = "try_open_hole";
+const ABANDON: Str = "abandon";
+const ABANDON_MORE: Str = "abandon_more";
+const ABANDON_FILLED: Str = "abandon_filled";
+// What a module that may use holes spells: the three operations, or the type
+// applied to the value it is a destination for.
+const HOLE_APPLIED: Str = "Hole[";
+const TOKEN_APPLIED: Str = "Abandoned[";
+// The prefix of a constructor's fill function.
+const FILL_PREFIX: Str = "hole__";
+const FILL_CTOR_ARGS: u64 = 2;
+const PATH_COLON: u8 = 58;
+const PATH_UNDERSCORE: u8 = 95;
+const OPEN_PAREN_BYTE: u8 = 40;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const LINE_END: u8 = 10;
+
+pub const MADE_BY_HAND: Str = "a destination hole or its abandonment token comes from the hole operations and is consumed by them; it cannot be built or taken apart";
+pub const NOT_A_CONSTRUCTOR: Str = "fill_ctor takes a hole and the name of a constructor: a struct, `Enum::Variant` or `Box`";
+pub const UNSUPPORTED_FIELD: Str = "fill_ctor does not support a constructor with this field or generic parameter";
+
+pub enum HoleExpansion {
+    // The module uses no holes, or declares these names itself.
+    HolesAbsent,
+    // The message and the span it is reported at.
+    HolesRefused(String, u64, u64),
+    HolesExpanded(String),
+}
+
+fn refused(in message: Str, start: u64, end: u64) -> HoleExpansion {
+    let mut text = String::new();
+    text.push_str(in message);
+    HoleExpansion::HolesRefused(text, start, end)
+}
+
+fn spelled(in text: Str, at: u64, in word: Str) -> bool {
+    if text.len() -% at < word.len() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let want = word.as_bytes();
+    for i in 0..word.len() {
+        if bytes.try_get(at +% i) != want.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn may_use_holes(in source: Str) -> bool {
+    for i in 0..source.len() {
+        if spelled(in source, i, OPEN_HOLE)
+            || spelled(in source, i, FILL_CTOR)
+            || spelled(in source, i, FILL_LEAF)
+            || spelled(in source, i, HOLE_APPLIED)
+            || spelled(in source, i, TOKEN_APPLIED)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_name(in a: Ast, sym: u32, in word: Str) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let text = name_text(in a, sym);
+    text.len() == word.len() && spelled(in text.as_str(), 0, word)
+}
+
+fn equals(in text: Str, in word: Slice[u8]) -> bool {
+    if text.len() != word.len() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    for i in 0..word.len() {
+        if bytes.try_get(i) != word.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_name(in a: Ast, sym: u32, in word: Slice[u8]) -> bool {
+    let text = name_text(in a, sym);
+    equals(in text.as_str(), in word)
+}
+
+fn item_of(in a: Ast, i: u64) -> ItemNode {
+    let id = a.m_items.try_get(i).unwrap_or(none());
+    a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() })
+}
+
+fn adt_of(in a: Ast, i: u32) -> AdtNode {
+    a.adts.get_or(
+        idx_from_raw[AdtNode](i),
+        AdtNode {
+            name: none(),
+            mode: 0,
+            generics: 0,
+            variants: 0,
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0,
+        },
+    )
+}
+
+fn fn_name_of(in a: Ast, i: u32) -> u32 {
+    a.fns.get_or(
+        idx_from_raw[FnNode](i),
+        FnNode {
+            name: none(),
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: none(),
+            effects: none(),
+            body: none(),
+            start: 0,
+            end: 0,
+        },
+    )
+        .name
+}
+
+// Whether the module declares a name the expansion would declare: its own
+// names win, and it uses no holes.
+// What a name of the module says about holes: nothing, the plain block's names
+// or the fallible block's.
+const NO_NAME: u64 = 0;
+const PLAIN_NAME: u64 = 1;
+const FALLIBLE_NAME: u64 = 2;
+
+fn operation_kind(in a: Ast, name: u32) -> u64 {
+    if is_name(in a, name, OPEN_HOLE)
+        || is_name(in a, name, FILL_LEAF)
+        || is_name(in a, name, FILL_CTOR)
+    {
+        PLAIN_NAME
+    } else if is_name(in a, name, TRY_OPEN_HOLE)
+        || is_name(in a, name, ABANDON)
+        || is_name(in a, name, ABANDON_MORE)
+        || is_name(in a, name, ABANDON_FILLED)
+    {
+        FALLIBLE_NAME
+    } else {
+        NO_NAME
+    }
+}
+
+fn type_kind(in a: Ast, name: u32) -> u64 {
+    if is_name(in a, name, HOLE_TYPE) {
+        PLAIN_NAME
+    } else if is_name(in a, name, TOKEN_TYPE) {
+        FALLIBLE_NAME
+    } else {
+        NO_NAME
+    }
+}
+
+// Whether the module declares a name of `kind`: its own names win.
+fn declares(in a: Ast, kind: u64) -> bool {
+    for i in 0..a.m_items.len() {
+        let item = item_of(in a, i);
+        let declared = if item.kind == I_FN {
+            operation_kind(in a, fn_name_of(in a, item.node))
+        } else if item.kind == I_ADT {
+            type_kind(in a, adt_of(in a, item.node).name)
+        } else {
+            NO_NAME
+        };
+        if declared == kind {
+            return true;
+        }
+    }
+    false
+}
+
+fn refers_to(in a: Ast, kind: u64) -> bool {
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind == X_NAME && operation_kind(in a, x.a) == kind {
+            return true;
+        }
+    }
+    for i in 0..a.types.len() {
+        let t = type_at(in a, wrapping_u32(i));
+        if t.kind == T_NAMED && type_kind(in a, t.a) == kind {
+            return true;
+        }
+    }
+    false
+}
+
+// The span of the first expression or pattern that builds a `Hole`, or an
+// `Abandoned` token in a fallible module, or takes one apart.
+fn made_by_hand(in a: Ast, fallible: bool) -> Option[(u64, u64)] {
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind == X_STRUCT && is_handle_type(in a, x.a, fallible) {
+            return Option::Some((widen_u64(x.start), widen_u64(x.end)));
+        }
+    }
+    for i in 0..a.pats.len() {
+        let p = pat_at(in a, wrapping_u32(i));
+        if p.kind == AP_CTOR && is_handle_type(in a, p.a, fallible) {
+            return Option::Some((widen_u64(p.start), widen_u64(p.end)));
+        }
+    }
+    Option::None
+}
+
+fn is_handle_type(in a: Ast, name: u32, fallible: bool) -> bool {
+    let kind = type_kind(in a, name);
+    kind == PLAIN_NAME || (fallible && kind == FALLIBLE_NAME)
+}
+
+// Type `t` as source text, or false for a type a fill function cannot spell.
+fn put_type(inout text: String, in a: Ast, t: u32) -> bool {
+    let node = type_at(in a, t);
+    if node.kind == T_NAMED {
+        let name = name_text(in a, node.a);
+        text.push_str(in name.as_str());
+        if list_len(in a, node.b) == 0 {
+            return true;
+        }
+        text.push_str(in "[");
+        let spelled_all = put_types(inout text, in a, node.b);
+        text.push_str(in "]");
+        spelled_all
+    } else if node.kind == T_TUPLE {
+        text.push_str(in "(");
+        let spelled_all = put_types(inout text, in a, node.a);
+        if list_len(in a, node.a) == 1 {
+            text.push_str(in ",");
+        }
+        text.push_str(in ")");
+        spelled_all
+    } else {
+        false
+    }
+}
+
+fn put_types(inout text: String, in a: Ast, list: u32) -> bool {
+    for i in 0..list_len(in a, list) {
+        if i != 0 {
+            text.push_str(in ", ");
+        }
+        if !put_type(inout text, in a, list_at(in a, list, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// `[T, U: mod affine]` of an ADT's generics, then `[T, U]`, its arguments.
+fn put_generics(inout declared: String, inout applied: String, in a: Ast, generics: u32) -> bool {
+    let count = list_len(in a, generics);
+    if count == 0 {
+        return true;
+    }
+    declared.push_str(in "[");
+    applied.push_str(in "[");
+    for i in 0..count {
+        let id = list_at(in a, generics, i);
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](id),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        if g.row {
+            return false;
+        }
+        if i != 0 {
+            declared.push_str(in ", ");
+            applied.push_str(in ", ");
+        }
+        let name = name_text(in a, g.name);
+        declared.push_str(in name.as_str());
+        applied.push_str(in name.as_str());
+        if g.bound == MODE_COPY {
+            declared.push_str(in ": mod copy");
+        } else if g.bound == MODE_AFFINE {
+            declared.push_str(in ": mod affine");
+        }
+    }
+    declared.push_str(in "]");
+    applied.push_str(in "]");
+    true
+}
+
+// The fields of constructor `ctor` of the module, with its ADT: a struct by
+// its name, or an enum's variant by `Enum::Variant`.
+fn constructor_of(in a: Ast, in spelling: Str) -> Option[(AdtNode, u32)] {
+    let ctor = spelling.as_bytes();
+    let mut cut = ctor.len();
+    for i in 0..ctor.len() {
+        if ctor.try_get(i) == Option::Some(PATH_COLON) {
+            cut = i;
+            break;
+        }
+    }
+    let head = ctor[0..cut];
+    for i in 0..a.m_items.len() {
+        let item = item_of(in a, i);
+        if item.kind != I_ADT {
+            continue;
+        }
+        let adt = adt_of(in a, item.node);
+        if !same_name(in a, adt.name, in head) {
+            continue;
+        }
+        for v in 0..list_len(in a, adt.variants) {
+            let id = list_at(in a, adt.variants, v);
+            let variant = a.variants.get_or(
+                idx_from_raw[VariantNode](id),
+                VariantNode { name: none(), fields: 0, named: false },
+            );
+            if !adt.is_enum && cut == ctor.len() {
+                return Option::Some((adt, variant.fields));
+            }
+            let tail = cut +% 2;
+            if adt.is_enum
+                && tail <= ctor.len()
+                && same_name(in a, variant.name, in ctor[tail..ctor.len()])
+            {
+                return Option::Some((adt, variant.fields));
+            }
+        }
+        return Option::None;
+    }
+    Option::None
+}
+
+fn put_fill_name(inout text: String, in ctor: Str) {
+    text.push_str(in FILL_PREFIX);
+    let bytes = ctor.as_bytes();
+    let mut from: u64 = 0;
+    for i in 0..ctor.len() {
+        if bytes.try_get(i) == Option::Some(PATH_COLON) {
+            text.push_str(in ctor[from..i]);
+            text.push_str(in "_");
+            from = i +% 1;
+        }
+    }
+    text.push_str(in ctor[from..ctor.len()]);
+}
+
+// The declaration of `ctor`'s fill function: it consumes the hole and returns
+// one hole for each field, in declaration order.
+fn put_fill_function(inout text: String, in a: Ast, in ctor: Str) -> Option[()] {
+    let mut declared = String::new();
+    let mut applied = String::new();
+    let mut fields = String::new();
+    let mut count: u64 = 0;
+    if ctor.len() == BOX_CTOR.len() && spelled(in ctor, 0, BOX_CTOR) {
+        declared.push_str(in "[T]");
+        applied.push_str(in "[T]");
+        fields.push_str(in "Hole[T]");
+        count = 1;
+    } else {
+        let (adt, list) = constructor_of(in a, in ctor)?;
+        if !put_generics(inout declared, inout applied, in a, adt.generics) {
+            return Option::None;
+        }
+        count = list_len(in a, list);
+        for i in 0..count {
+            let id = list_at(in a, list, i);
+            let field = a.fields.get_or(
+                idx_from_raw[FieldNode](id),
+                FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 },
+            );
+            if i != 0 {
+                fields.push_str(in ", ");
+            }
+            fields.push_str(in "Hole[");
+            if !put_type(inout fields, in a, field.ty) {
+                return Option::None;
+            }
+            fields.push_str(in "]");
+        }
+    }
+    let mut type_name = String::new();
+    let mut head: u64 = 0;
+    let bytes = ctor.as_bytes();
+    while head < ctor.len() && bytes.try_get(head) != Option::Some(PATH_COLON) {
+        head = head +% 1;
+    }
+    type_name.push_str(in ctor[0..head]);
+    type_name.push_str(in applied.as_str());
+
+    text.push_str(in "\nfn ");
+    put_fill_name(inout text, in ctor);
+    text.push_str(in declared.as_str());
+    text.push_str(in "(sink hole: Hole[");
+    text.push_str(in type_name.as_str());
+    text.push_str(in "])");
+    if count != 0 {
+        text.push_str(in " -> (");
+        text.push_str(in fields.as_str());
+        if count == 1 {
+            text.push_str(in ",");
+        }
+        text.push_str(in ")");
+    }
+    text.push_str(in " {\n    ");
+    put_fill_name(inout text, in ctor);
+    text.push_str(in "(sink hole)\n}\n");
+    Option::Some(())
+}
+
+// The call `source[start..end]` of `fill_ctor` as a call of `ctor`'s fill
+// function over the same first argument, `source[open + 1..argument_end]`,
+// padded to the call's length with its own newlines kept.
+fn put_call(
+    inout text: String,
+    in source: Str,
+    in ctor: Str,
+    start: u64,
+    argument_end: u64,
+    end: u64,
+) {
+    let from = text.len();
+    put_fill_name(inout text, in ctor);
+    let bytes = source.as_bytes();
+    let mut open = start;
+    while open < argument_end && bytes.try_get(open) != Option::Some(OPEN_PAREN_BYTE) {
+        open = open +% 1;
+    }
+    text.push_str(in source[open..argument_end]);
+    let room = (end -% start) -% 1;
+    let mut i = argument_end;
+    while i < end && text.len() -% from < room {
+        if bytes.try_get(i) == Option::Some(LINE_END) {
+            text.push_str(in "\n");
+        }
+        i = i +% 1;
+    }
+    while text.len() -% from < room {
+        text.push_str(in " ");
+    }
+    text.push_str(in ")");
+}
+
+// The module `source` with its holes declared, when it uses them.
+pub fn expand_holes(in source: Str) -> HoleExpansion {
+    if !may_use_holes(in source) {
+        return HoleExpansion::HolesAbsent;
+    }
+    let a = lower_source(in source).ast;
+    let fallible = refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME);
+    if declares(in a, PLAIN_NAME) || !(fallible || refers_to(in a, PLAIN_NAME)) {
+        return HoleExpansion::HolesAbsent;
+    }
+    if let Option::Some((start, end)) = made_by_hand(in a, fallible) {
+        return refused(in MADE_BY_HAND, start, end);
+    }
+    // The `fill_ctor` calls, by the expression that makes each.
+    let mut calls = ChunkSeq::new[u32]();
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind != X_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, x.a);
+        if callee.kind == X_NAME && is_name(in a, callee.a, FILL_CTOR) {
+            calls.push(wrapping_u32(i));
+        }
+    }
+    let mut text = String::new();
+    let mut declarations = String::new();
+    declarations.push_str(in holes_source());
+    if fallible {
+        declarations.push_str(in holes_fallible_source());
+    }
+    let mut filled = ChunkSeq::new[u32]();
+    let mut copied: u64 = 0;
+    // In source order: each round takes the first call not yet copied past.
+    for _ in 0..calls.len() {
+        let mut next: u32 = none();
+        let mut at: u64 = source.len();
+        for i in 0..calls.len() {
+            let id = calls.try_get(i).unwrap_or(none());
+            let start = widen_u64(expr_at(in a, id).start);
+            if start >= copied && start < at {
+                next = id;
+                at = start;
+            }
+        }
+        // A call inside another call's first argument has no hole to fill.
+        if next == none() {
+            break;
+        }
+        let x = expr_at(in a, next);
+        let start = widen_u64(x.start);
+        let end = widen_u64(x.end);
+        if list_len(in a, x.c) != FILL_CTOR_ARGS || list_len(in a, x.b) != 0 {
+            return refused(in NOT_A_CONSTRUCTOR, start, end);
+        }
+        let first = a.args.get_or(
+            idx_from_raw[ArgNode](list_at(in a, x.c, 0)),
+            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+        );
+        let second = a.args.get_or(
+            idx_from_raw[ArgNode](list_at(in a, x.c, 1)),
+            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+        );
+        let ctor_expr = expr_at(in a, second.expr);
+        if ctor_expr.kind != X_NAME {
+            return refused(in NOT_A_CONSTRUCTOR, start, end);
+        }
+        let ctor = name_text(in a, ctor_expr.a);
+        let is_box = ctor.len() == BOX_CTOR.len() && spelled(in ctor.as_str(), 0, BOX_CTOR);
+        if !is_box && constructor_of(in a, in ctor.as_str()).is_none() {
+            return refused(in NOT_A_CONSTRUCTOR, start, end);
+        }
+        let mut seen = false;
+        for i in 0..filled.len() {
+            if filled.try_get(i) == Option::Some(ctor_expr.a) {
+                seen = true;
+            }
+        }
+        if !seen {
+            filled.push(ctor_expr.a);
+            if put_fill_function(inout declarations, in a, in ctor.as_str()).is_none() {
+                return refused(in UNSUPPORTED_FIELD, start, end);
+            }
+        }
+        text.push_str(in source[copied..start]);
+        put_call(
+            inout text,
+            in source,
+            in ctor.as_str(),
+            start,
+            widen_u64(expr_at(in a, first.expr).end),
+            end,
+        );
+        copied = end;
+    }
+    text.push_str(in source[copied..source.len()]);
+    text.push_str(in "\n");
+    text.push_str(in declarations.as_str());
+    HoleExpansion::HolesExpanded(text)
+}
+
+test {
+    fn expanded(in source: Str) -> Option[String] {
+        match expand_holes(in source) {
+            HoleExpansion::HolesExpanded(text) => Option::Some(text),
+            _ => Option::None,
+        }
+    }
+
+    fn contains(in text: Str, in word: Str) -> bool {
+        for i in 0..text.len() {
+            if spelled(in text, i, word) {
+                return true;
+            }
+        }
+        false
+    }
+
+    @test
+    fn a_fill_call_is_renamed_to_its_constructor_in_place() {
+        let source: Str = "enum L { Nil, Cons(i64, Box[L]) }\nfn f(sink h: Hole[L]) { fill_ctor(sink h, L::Nil); }\n";
+        let text = expanded(in source).expect("a module with holes");
+        assert(
+            contains(in text.as_str(), "{ hole__L__Nil(sink h      ); }"),
+            "the call keeps its length",
+        );
+        assert(
+            contains(in text.as_str(), "fn hole__L__Nil(sink hole: Hole[L]) {"),
+            "no child holes",
+        );
+    }
+
+    @test
+    fn a_constructor_with_fields_returns_a_hole_for_each() {
+        let source: Str = "enum L[T] { Nil, Cons(T, Box[L[T]]) }\nfn f[T](sink h: Hole[L[T]]) { let (a, b) = fill_ctor(sink h, L::Cons); }\n";
+        let text = expanded(in source).expect("a module with holes");
+        assert(
+            contains(
+                in text.as_str(),
+                "fn hole__L__Cons[T](sink hole: Hole[L[T]]) -> (Hole[T], Hole[Box[L[T]]]) {",
+            ),
+            "one hole for each field",
+        );
+    }
+
+    @test
+    fn a_module_that_declares_the_names_uses_no_holes() {
+        assert(
+            expanded(in "struct Hole[T] { v: T }\nfn f(x: Hole[i64]) {}\n").is_none(),
+            "its own Hole",
+        );
+        assert(expanded(in "fn main() {}\n").is_none(), "no holes");
+    }
+
+    @test
+    fn a_hole_built_by_hand_is_refused() {
+        match expand_holes(in "fn f() -> Hole[i64] { Hole { hole_address: 0 } }\n") {
+            HoleExpansion::HolesRefused(message, start, end) => {
+                assert(start < end, "the literal's span");
+            },
+            _ => assert(false, "refused"),
+        }
+    }
+}

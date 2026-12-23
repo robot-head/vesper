@@ -57,9 +57,12 @@ proves facts about small models of capture scaling and destination holes,
 apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
 work and span grades, skew usage grades), `@vesper/check-dyn` (type
 substitution for function objects) and `@vesper/check-fip` (hole ages) state
-these rules with their own tests, and the compiler calls none of them. The
-compiler parses and types no hole operation, and its `ChunkSeq::finish` raises
-`Fail[RuntimeError]` on a sequence of `linear` elements too, discarding them.
+these rules with their own tests, and the compiler calls none of them.
+`vesper check` types `open_hole`, `fill_ctor` and `fill_leaf` in a single-file
+module, with no hole ages and an `open_hole` body that performs no effect; a
+package types no hole operation, `reuse_hole` is missing, and no backend or
+`vesper run` executes holes. `ChunkSeq::finish` raises `Fail[RuntimeError]` on
+a sequence of `linear` elements too, discarding them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
