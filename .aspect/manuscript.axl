@@ -25291,3 +25291,52 @@ record_blocks = task(
     summary = "Record the extracted block numbers that the proofs cite",
     implementation = _record_blocks, args = {"tool_args": args.trailing_var_args(description = _BLOCK_RECORD_USAGE)},
 )
+
+def _tmp_sources(ctx, root, audits, lean, vesper, wasmtime = None):
+    artifacts = "/tmp/vt/full"
+    ctx.std.fs.create_dir_all(artifacts)
+    modules = lean_modules(ctx, root + "/lean")
+    _require("WalSafety" in audits, "Missing §9.3 WAL contract")
+    audits = dict(audits)
+    for name in _GENERATED:
+        _require(name in audits, "Missing correspondence citation: " + name)
+        for theorem in _DEPENDENCIES[name]:
+            _require(theorem in audits[name], "Missing correspondence theorem %s in %s" % (theorem, name))
+    for name in _GENERATED:
+        spec = _GENERATED[name]
+        generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
+        _require(generated.strip(), "Empty extraction for " + spec.source)
+        ctx.std.fs.write(artifacts + "/" + spec.module + ".lean", generated)
+        modules[spec.module] = struct(tree = artifacts, relative = spec.module + ".lean", imports = [])
+        if name == _STATE_MODULE:
+            imports = [spec.module, _EVIDENCE_MODEL]
+            parts = ["import " + item for item in imports]
+            parts += [ctx.std.fs.read_to_string(root + "/" + path) for path in _HELPERS[name] + [STATE_PROOF]]
+            ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+            modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
+            continue
+        proof = lean_modules(ctx, root + "/" + spec.proof.rpartition("/")[0])[name]
+        _require(spec.module in proof.imports, "Missing generated import in " + spec.proof)
+        if name == _ARENA_MODULE_NAME:
+            audits.update(_compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits))
+            continue
+        if name in _HELPERS:
+            parts = [ctx.std.fs.read_to_string(root + "/" + path) for path in [spec.proof] + _HELPERS[name]]
+            ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+            proof = struct(tree = artifacts, relative = name + ".lean", imports = proof.imports)
+        modules[name] = proof
+    models = [module for module in audits if module not in _GENERATED]
+    order = lean_order(modules, models + list(_GENERATED))
+    ctx.std.fs.write(artifacts + "/modules.json", json.encode({
+        "order": order,
+        "modules": {name: {"tree": modules[name].tree, "relative": modules[name].relative, "imports": modules[name].imports, "source": lean_source_args(modules[name])} for name in order},
+        "audits": audits,
+    }))
+    return 0
+
+def _tmp_gen(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    inputs = _publication_inputs(ctx, root, "/tmp/vt/out/spec.pdf", "/tmp/vt/typst/typst-x86_64-unknown-linux-musl/typst")
+    return _tmp_sources(ctx, root, inputs.audits, "/tmp/vt/lean/lean-4.35.0-linux/bin/lean", "/tmp/vt/vesper-156")
+
+tmp_gen = task(kind = "tmp-gen", group = ["manuscript"], summary = "tmp", implementation = _tmp_gen, args = {})
