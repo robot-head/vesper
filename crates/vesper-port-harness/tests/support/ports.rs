@@ -37,7 +37,6 @@ pub const VESPER: Source = Source::Path("vesper");
 pub const PORTS: &[Port] = &[
     ("vesper-bench", "bench", VESPER, CRATE_PORT, B),
     ("vesper-flux", "flux", VESPER, None, B),
-    ("vesper-forge", "forge", VESPER, None, B),
     (
         "vesper-port-build",
         "port_build",
@@ -55,7 +54,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-port-pilot",
         "kit",
-        Source::Path("vesper/kit.ves"),
+        Source::Path("vesper/kit"),
         Some("crate::kit"),
         "port/kit.rs",
     ),
@@ -90,7 +89,7 @@ pub const PORTS: &[Port] = &[
     (
         "vesper-port-pilot",
         "fnptrs",
-        Source::Path("vesper/fnptrs.ves"),
+        Source::Path("vesper/fnptrs"),
         None,
         "port/fnptrs.rs",
     ),
@@ -102,7 +101,6 @@ pub const PORTS: &[Port] = &[
         None,
         B,
     ),
-    ("vesper-std-driver", "stddriver", VESPER, None, B),
 ];
 
 /// The string literals of `const <list>` in a build script.
