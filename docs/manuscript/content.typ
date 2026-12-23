@@ -1052,7 +1052,7 @@ Large aggregates construct directly in caller destination memory without interme
 #_infer(
   "[T-HoleFill]",
   $Delta ; Sigma ; Phi ; Gamma tack.r h : upright("Hole")[tau, @ k] @ (1, upright("linear")) divides emptyset quad C : (tau_1, dots, tau_n) arrow.r tau$,
-  $Delta ; Sigma ; Phi ; Gamma tack.r upright("fill_ctor")(h, C) : (upright("Hole")[tau_1, @ k], dots, upright("Hole")[tau_n, @ k]) @ (1, upright("linear")) divides epsilon_C$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r upright("fill_ctor")(h, C) : (upright("Hole")[tau_1, @ k], dots, upright("Hole")[tau_n, @ k]) @ (1, upright("linear")) divides emptyset$,
 )
 
 #_infer(
@@ -1061,8 +1061,8 @@ Large aggregates construct directly in caller destination memory without interme
   $Delta ; Sigma ; Phi ; Gamma_1 convolve.o Gamma_2 tack.r upright("fill_leaf")(h, v) : upright("Unit") divides epsilon$,
 )
 
-+ *Opening.* `open_hole[T](|sink d| e)` builds a `T` in the result slot of the expression. The block runs exactly once, `d` is the hole for the whole value, and the value is returned when the block ends. A function under `@fip` allocates nothing and is refused `open_hole`; it uses `reuse_hole(s, |sink d| e) : Box[T]`, the same rule with the value built in the cell of a `ReuseSlot[T]` `s` unpacked from an owned `Box[T]`.
-+ *Splitting.* `fill_ctor(h, C)` writes the constructor `C` into the slot and returns a tuple with one hole for each of its fields, in declaration order: `()` for a nullary constructor such as `Nil`, and a one-element tuple for `Box`. The child holes have the parent's age. `C` is a struct, tuple or variant constructor that the code may call, or `Box`, whose cell is allocated as `Box::new` allocates it ($epsilon_C = {upright("Alloc")}$, empty otherwise) and counts as that allocation under `@fip`. A constructor whose `where` clause relates several fields is not split, because no single write can check it.
++ *Opening.* `open_hole[T](|sink d| e)` builds a `T` in the result slot of the expression. The block runs exactly once, `d` is the hole for the whole value, and the value is returned when the block ends. Opening a block is heap growth (#link(<ch-12-1>)[Section 13.1]). A function under `@fip` allocates nothing and is refused `open_hole`; it uses `reuse_hole(s, |sink d| e) : Box[T]`, the same rule with the value built in the cell of a `ReuseSlot[T]` `s` unpacked from an owned `Box[T]`.
++ *Splitting.* `fill_ctor(h, C)` writes the constructor `C` into the slot and returns a tuple with one hole for each of its fields, in declaration order: `()` for a nullary constructor such as `Nil`, and a one-element tuple for `Box`. The child holes have the parent's age. `C` is a struct, tuple or variant constructor that the code may call, or `Box`, whose cell is allocated as `Box::new` allocates it: it is the same heap growth (#link(<ch-12-1>)[Section 13.1]) and counts as that allocation under `@fip`. A constructor whose `where` clause relates several fields is not split, because no single write can check it.
 + *Filling.* `fill_leaf(h, v)` moves a whole value into the slot. $upright("age")(Gamma_2, tau)$ is the depth of the innermost block that `v` can refer to, through its type or a place it borrows, and is 0 for plain owned data, so the premise keeps a value of an inner block out of an outer hole.
 
 A hole is an ordinary linear value whose type names its age: it is passed to and returned from functions, kept in a struct or a `ChunkSeq`, and captured by a closure, and whatever holds it has age $k$ too. Source writes `Hole[T]`; the checker infers the age, and the holes in one function signature share one age. A program cannot build a `Hole` or take one apart (`E0413`): holes come from `open_hole` and `fill_ctor` alone. $@ k$ occurs in neither the block's result type nor its effect row, so nothing that holds a hole outlives the block: not the result, not a place declared outside it, and not an operation handled outside it.
@@ -1078,14 +1078,14 @@ enum List {
 }
 
 // `end` is the unwritten tail of a list. The result is the new tail.
-fn append_one(sink end: Hole[List], x: i64) -> Hole[List] eff [Alloc] {
+fn append_one(sink end: Hole[List], x: i64) -> Hole[List] {
     let (head, tail) = fill_ctor(sink end, List::Cons);
     fill_leaf(sink head, x);
     let (next,) = fill_ctor(sink tail, Box);
     next
 }
 
-fn append_range(sink end: Hole[List], x: i64, n: i64) eff [Alloc] {
+fn append_range(sink end: Hole[List], x: i64, n: i64) {
     if x < n {
         let next = append_one(sink end, x);
         append_range(sink next, wrapping_add(x, 1), n);
@@ -1094,7 +1094,7 @@ fn append_range(sink end: Hole[List], x: i64, n: i64) eff [Alloc] {
     }
 }
 
-fn range(n: i64) -> List eff [Alloc] {
+fn range(n: i64) -> List {
     open_hole[List](|sink d| append_range(sink d, 0, n))
 }
 ```
@@ -1117,8 +1117,7 @@ fn range(n: i64) -> List eff [Alloc] {
 
 ```vesper
 // Extends a list with the numbers from `x` up to `n`, or gives up at `limit`.
-fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -> Result[(), Abandoned[i64]]
-    eff [Alloc] {
+fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -> Result[(), Abandoned[i64]] {
     if x >= n {
         fill_ctor(sink end, List::Nil);
         Result::Ok(())
@@ -1130,7 +1129,7 @@ fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -> Result[(), 
     }
 }
 
-fn range_below(n: i64, limit: i64) -> Result[List, i64] eff [Alloc] {
+fn range_below(n: i64, limit: i64) -> Result[List, i64] {
     try_open_hole[List, i64](|sink d| append_below(sink d, 0, n, limit))
 }
 ```
@@ -1728,7 +1727,7 @@ The proposed lowering adds no overhead to functions without `escrow` projections
 
 - A single Vesper `trait` abstracts over modal bounds (`mod linear`), parameter passing modes (`in`, `inout`, `out`, `sink`), and lexical effect rows (`eff [r]`), avoiding separate trait families for synchronous, asynchronous, fallible, and ownership-mode variants (`Iterator` vs. `AsyncIterator`, `From` vs. `TryFrom`, `FnMut` vs. `FnOnce`).
 - Pact pairs orphan-checked anonymous `impl` blocks (preserving *Global Model Uniqueness (GMU)* across dependency graphs) with explicit named `model` declarations and zero-sized type branding (`[T-ModelBrand]`) for local third-party adaptation without `newtype` wrapper indirection.
-- Because second-class borrows never escape, `inout writer: dyn ByteSink[r]` lowers to a 16-byte `(data_ptr, vtable_ptr)` register pair requiring zero heap `Alloc` authority. It forwards active `EvidenceVector` pointers (`r15` / `x28`) and supports `sink self` consumption through a move-vtable slot. Object safety, the second-class rules, coercion, and vtable layout are specified in #link(<ch-6-3>)[Section 7.3].
+- Because second-class borrows never escape, `inout writer: dyn ByteSink[r]` lowers to a 16-byte `(data_ptr, vtable_ptr)` register pair requiring no heap allocation. It forwards active `EvidenceVector` pointers (`r15` / `x28`) and supports `sink self` consumption through a move-vtable slot. Object safety, the second-class rules, coercion, and vtable layout are specified in #link(<ch-6-3>)[Section 7.3].
 - Procedural and derive macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. Stage 2 (`vesper forge wasm` in `packages/vesper-forge-engine` and `packages/vesper-cli-engine-commands`) and the Wasm macro host (`vesper-forge-runner` and `vesper-loom-host`, calling Wasmtime's C API directly via `.vsys`) run them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access. On Linux x86-64 the caching macro host `@vesper/forge-runner` (`packages/vesper-forge-runner`) runs components through `vesper-loom-step serve` (`packages/vesper-loom-step`), the sandbox of `@vesper/loom-host`.
 - User-defined syntactic sugar (`sugar`) rewrites Stage 1 `PhraseSkeleton` CST nodes without modifying parser tables on `import`, so *Vesper Stylus* (#link(<ch-18>)[Chapter 19]) formats unexpanded sugar before import resolution. Under `[WF-SugarPass]`, a rule may not mutate, initialize, or consume a caller place unless the call site writes the matching `inout`, `out`, or `sink` keyword. Rules marked `@lean_notation` emit Lean 4 `@[app_unexpander]` mirrors in `Notations.lean`.
 - Identifier tokens combine Flatt scope sets with quotation-time pre-resolved `DefId` targets. Post-expansion confinement (`[T-MacroConfinement]`) forbids any macro or `sugar` rule from injecting capabilities outside its declared `emits` or `macro_emits_effects` ceiling.
@@ -4284,7 +4283,16 @@ Under adversarial heap preconditioning, general-purpose allocators suffer up to 
 
 === 13.1 Core Memory, Region, and Cache-Layout Guarantees
 <ch-12-1>
-Global heap allocation requires `eff [Alloc]`. The process supplies the heap, so the `main` of an executable or a script declares `Alloc` without handling it. A region capability `eff [r: Region]` authorizes storage in `r` only. A missing heap capability is `E0401`, including in freestanding and `@realtime` code. Section 13.5 specifies which operations require it.
+Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. The process supplies the heap, so the `main` of an executable or a script may declare `Alloc` without handling it. Four boundaries forbid heap growth, directly or through any function the body calls or names:
+
+- an explicit empty row, `eff []`;
+- `@fip`, which builds its cells in the ones it consumes;
+- `@realtime`, or `eff [Realtime]` without `Alloc`;
+- `@test(zero_alloc)`.
+
+Each reports `E0401`; `@fip` reports a call to an allocating function as `E0801`. An explicit `eff []` therefore proves that a function allocates nothing, and a `@test(zero_alloc)` test that calls a function proves the same of one that has other effects. The check follows calls and function names that appear in the source. It does not follow a call through a function value or a `dyn` object that the function receives from its caller, unless the value's type or the trait method lists `Alloc`. An `Alloc` effect declared with operations is an ordinary effect, listed in rows and handled like any other.
+
+A region capability `eff [r: Region]` authorizes storage in `r` only. Section 13.5 specifies which operations grow the heap.
 
 Region handles (`RegionBox[r, T]`) attach to lexical capability names in `Σ`. This avoids both allocator type parameters on containers and `'arena` lifetime annotations on structs, while preserving `linear` and `affine` destructor rules. Region checkpoints return `linear + lifo struct Watermark[r]` tokens so nested rewinds obey strict stack discipline (`E0315`). For cyclic structures, `SlotArena[r, V]` and `RegionRef[r, T]` provide zero-RC graph references mediated by `inout r`.
 
@@ -4508,7 +4516,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
 - *`FlatTable[K, V]` (Safe SIMD SwissTable):* Probes 16-byte `h2` control groups in 1–2 instructions via `Isa[Baseline128]` without `unsafe`, and exposes `get_disjoint_mut` for multi-key `inout` projection.
 - *`CacheBTree[K, V, B = 16]` (SIMD-Searched Cache-Line B+Tree):* Runs branchless SIMD rank search over 16-key cache-aligned nodes using `u32` slab-relative indices (50% smaller node pointers, `memcpy`-relocatable without `Pin`).
 - *`ChunkSeq[T]` and `SeqSnap[T]` (Mode-Specialized Transient Chunked Sequence):* Combines an ephemeral double-ended sequence (`ChunkSeq[T]`) with a persistent snapshot (`SeqSnap[T]`) over a shared multi-arity chunked tree (#link("https://doi.org/10.1145/3828706")[Charguéraud and Pottier, _Sek_]), parameterized by `LEAF_CHUNK_CAP` ($K_0 = 128$), `NODE_CHUNK_CAP` ($K = 16$), and exact-array compact threshold `SHORT_SEQ_LIMIT` ($T = 32$). An ephemeral `ChunkSeq[T]` unboxes four uniquely owned raw circular supports (`front`, `ifront`, `iback`, `back`) around a weight-indexed persistent middle sequence whose adjacent middle chunks satisfy the density invariant $n_i + n_(i+1) > K$, yielding $O(log_K N)$ amortized `push`/`pop` at either end, $O(K log_K n + log_K^2 n)$ balanced three-way `split` and `concat` for fork-join `Pulse::scope` reductions (`par_map`, `par_filter`, `par_reduce`), and $(1 + 6 / (K_0 - 1)) n$ (`1.05n`) words of leaf storage when built without concatenation. Calling `freeze(sink seq)` mints a fresh 64-bit tree ownership ID in $O(1)$ time (for $n > T$), turning shared supports immutable; each shared support carries one 32-bit chunk-level reference count so discarded path-copied subtrees reclaim immediately without waiting for full container drop. Monotonic in-place tail pushes into an aligned shared persistent support execute only when `SeqSnap[T]` holds mode `uncontended`; crossing a snapshot to `contended` across fibers statically disables in-place shared-support writes in favor of fresh chunk allocation, eliminating concurrent monotonic-push data races without atomic write barriers on sequential paths.
-  - *Current core (built in):* `ChunkSeq[T]` is today one growable buffer behind a one-word handle (`new`, `with_capacity`, `push`, `pop`, `len`, `get`, `set`, `try_get`, `try_set`, `clear`, `truncate`, `reserve`, `extend` (also spelled `extend_from_slice`), `as_slice`, `as_slice_mut`, and the block operations below) whose capacity doubles. `s.reserve(n)` makes room for at least `n` more elements and is a capacity hint only: it changes no element or length, raises nothing, and, like any growth, exits an executable with status 71 only when the allocation cannot be satisfied. The chunked tree and `O(1)` freeze are library work over it: `@vesper-std/collections::sek` has `Sek[T]`, the ephemeral double-ended sequence, `SeqSnap[T]`, its snapshot, and `LocalSnap[T]`, a snapshot on one thread that appends in place through an `AppendBuffer` (#link(<ch-14-4-append-buffer>)[Section 14.4]), for `copy` elements. Its mode is the element mode joined with `affine`, so a `ChunkSeq` of `linear` elements is consumed by `ChunkSeq::finish`. A raising `finish` would drop `linear` elements, so on a sequence of them the call is accepted only where the sequence is known to be drained, and is `E0402` elsewhere: a new sequence, one popped to its `None` arm (also through a loop that leaves by that arm), the `then` branch of `s.is_empty()` or `s.len() == 0`, or one whose pushes have all been popped. A sequence received from a caller is not known to be drained until it is popped to `None`. `get`, `set`, `s[i]` and `finish` of a sequence of non-`linear` elements raise `Fail[RuntimeError]` `IndexOutOfBounds`; `try_get` and `try_set` are total, which code holding an `inout` loan uses because no abortable effect may cross a live `inout` loan. `ChunkSeq::new()` is pure. `with_capacity`, `push`, `reserve`, `resize` and the `extend` family require `Alloc` even if the current capacity suffices. The same rule applies to `Box::new`, `Atomic::new`, and operations that can grow a `String` or `TiledSeq`. Native code frees a sequence or string that its function owns (a `let` binding or by-value parameter that was not moved out) when the binding is bound or assigned again and on every exit of the function, including `return` from a handled block and a `Fail` exit; `ChunkSeq::finish` frees the drained sequence. Before releasing or overwriting an owned buffer, drop each live affine element once in reverse index order, starting at `len - 1` for a nonempty sequence and ending at zero. Empty or drained buffers have no live elements.
+  - *Current core (built in):* `ChunkSeq[T]` is today one growable buffer behind a one-word handle (`new`, `with_capacity`, `push`, `pop`, `len`, `get`, `set`, `try_get`, `try_set`, `clear`, `truncate`, `reserve`, `extend` (also spelled `extend_from_slice`), `as_slice`, `as_slice_mut`, and the block operations below) whose capacity doubles. `s.reserve(n)` makes room for at least `n` more elements and is a capacity hint only: it changes no element or length, raises nothing, and, like any growth, exits an executable with status 71 only when the allocation cannot be satisfied. The chunked tree and `O(1)` freeze are library work over it: `@vesper-std/collections::sek` has `Sek[T]`, the ephemeral double-ended sequence, `SeqSnap[T]`, its snapshot, and `LocalSnap[T]`, a snapshot on one thread that appends in place through an `AppendBuffer` (#link(<ch-14-4-append-buffer>)[Section 14.4]), for `copy` elements. Its mode is the element mode joined with `affine`, so a `ChunkSeq` of `linear` elements is consumed by `ChunkSeq::finish`. A raising `finish` would drop `linear` elements, so on a sequence of them the call is accepted only where the sequence is known to be drained, and is `E0402` elsewhere: a new sequence, one popped to its `None` arm (also through a loop that leaves by that arm), the `then` branch of `s.is_empty()` or `s.len() == 0`, or one whose pushes have all been popped. A sequence received from a caller is not known to be drained until it is popped to `None`. `get`, `set`, `s[i]` and `finish` of a sequence of non-`linear` elements raise `Fail[RuntimeError]` `IndexOutOfBounds`; `try_get` and `try_set` are total, which code holding an `inout` loan uses because no abortable effect may cross a live `inout` loan. `ChunkSeq::new()` is pure. `with_capacity`, `push`, `reserve`, `resize` and the `extend` family are heap growth (#link(<ch-12-1>)[Section 13.1]) even if the current capacity suffices. So are `Box::new`, `Atomic::new`, `Shared::new`, `AppendBuffer::with_capacity`, a hole block (`open_hole`, `try_open_hole`), and operations that can grow a `String` or `TiledSeq`. Native code frees a sequence or string that its function owns (a `let` binding or by-value parameter that was not moved out) when the binding is bound or assigned again and on every exit of the function, including `return` from a handled block and a `Fail` exit; `ChunkSeq::finish` frees the drained sequence. Before releasing or overwriting an owned buffer, drop each live affine element once in reverse index order, starting at `len - 1` for a nonempty sequence and ending at zero. Empty or drained buffers have no live elements.
   - *`Slice[T]`:* A borrowed view `s[a..b]` (or `s.as_slice()`) of a `ChunkSeq` or another slice, with `len`, `s[i]`, `get`, `set`, `try_get` and `try_set`. Slices are second class: a `Slice` appears only as the whole type of an `in` or `inout` parameter (`E1520`), and a view is written only as such an argument, as the receiver of a reading `Slice` method (`b[a..c].find_byte(x)`), or as the initializer of a bound view (`E1521`). Two `inout` views of one sequence in one call must be disjoint by construction: the upper bound of one is syntactically the lower bound of the other, or known facts order them (`E0301`). An interval outside its sequence is a run-time fault, not `Fail`: executables exit with status 71. At a direct call to a source function, standalone Stage 2 accepts a local `ChunkSeq[T]` place as a shared `in Slice[T]` argument. The conversion preserves the element type and borrows the whole sequence. An exclusive argument for the same place or an enclosing place conflicts with that loan, while separate fields can be passed together.
   - *Block and fixed-width operations:* A sequence or slice `s` of a copy element type also has `s.copy_from(at, in src)`, which copies every element of the slice `src` to `s[at..at + src.len()]`, and `s.fill(v)`, which sets every element to `v`. A `ChunkSeq[u8]` or `Slice[u8]` has `s.read_u16_le(at)`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le` and `read_u64_be`, which read the integer stored in the `2`, `4` or `8` bytes at `at` in little- or big-endian order, and the matching `s.write_u16_le(at, v)` through `write_u64_be`. Each checks its whole interval once and raises `Fail[RuntimeError]` `IndexOutOfBounds` before writing anything when the interval does not fit, so a short buffer is never partly written. `try_copy_from`, `try_read_*` and `try_write_*` are their total forms: a read returns an `Option`, and a copy or write returns `false` and writes nothing. `src` cannot be a view of `s`'s own sequence (`E0301`), so a copy never overlaps its source; a view of the other half of one sequence passed beside it, as in `f(inout s[0..k], in s[k..n])`, may be copied from. Receiver and source places are compared by field path, as call arguments are (`[T-CallProj]`), so a sequence in another field of the same value may be the source (`q.a.extend(in q.b[0..k])`). To move elements within one sequence, `s.copy_within(lo, hi, at)` copies `s[lo..hi]` to `s[at..at + (hi - lo)]` like `memmove`, so the two intervals may overlap; it checks `lo <= hi <= s.len()` and that the destination fits once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_copy_within` is its total form (`false`, nothing written). Like `copy_from`, it needs a copy element type (`E1522`).
   - *Bulk sequence operations:* A sequence or slice `s` of a copy element type also has `s.fill(lo, hi, v)`, which sets every element of `s[lo..hi]` to `v` without requiring a slice view as receiver; it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_fill` is its total form (`false`, nothing written). A `ChunkSeq[T]` `s` of a copy `T` has `s.resize(n, v)`, which shortens `s` to `n` elements or appends copies of `v` until it holds `n`, with one growth; it is total. `s.extend_from_within(lo, hi)` appends a copy of `s[lo..hi]`, reading through the grown buffer, so a sequence can repeat its own elements (which `extend` refuses with `E0301`); it checks `lo <= hi <= s.len()` once and raises `IndexOutOfBounds` before appending anything otherwise, and `try_extend_from_within` is its total form. `s.extend_reversed(in src)` appends the elements of the slice `src` last first, with one growth; it is total, and like `extend` its source may not be a view of `s`'s own sequence (`E0301`). These need a copy element type (`E1522`), and `resize`, `extend_from_within` and `extend_reversed` exist only on `ChunkSeq` (`E1525` on a `Slice`). Lean extraction refuses them for now.
@@ -6381,7 +6389,7 @@ To scale across bare-metal kernels, deterministic simulators, and application se
     [`restriction`],
     [`allow`],
     [`L0633`],
-    [Opt-in project bans for safety-critical or hard-realtime profiles, such as forbidding `wrapping_*` arithmetic, floating-point ops, or local `Alloc`.],
+    [Opt-in project bans for safety-critical or hard-realtime profiles, such as forbidding `wrapping_*` arithmetic, floating-point ops, or a local `eff [Alloc]` row.],
   ),
   caption: [Hierarchical `[lints.vesper]` category groups, default severities, and diagnostic code assignments.],
   kind: table,
@@ -6575,7 +6583,7 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
     [`L0633`],
     [`restricted_arithmetic_or_alloc`],
     [`restriction`],
-    [Opt-in module/package ban on `wrapping_*` modular arithmetic, IEEE-754 float ops, or `eff [Alloc]` where hardware determinism or zero-heap execution is mandated.],
+    [Opt-in module/package ban on `wrapping_*` modular arithmetic, IEEE-754 float ops, or a written `eff [Alloc]` row where hardware determinism or heap auditing is mandated. A written `eff []` is what forbids heap growth.],
   ),
   caption: [Compile-graph sugar (`L05xx`) and curated Clippy-parity (`L06xx`) diagnostic catalog.],
   kind: table,
@@ -6740,7 +6748,7 @@ theorem import_synth_preserves_existing_resolution
 <ch-19-1>
 Codex generates four views directly from compiler metadata. Linear typestate diagrams trace `WriteTxn`, `Responder[HeadersPending]`, `Session[Proto]`, and `SnapshotResumeTicket` from constructors through `inout` transitions to terminal `sink` consumers such as commit or abort, flagging any public linear type that lacks a reachable public terminal consumer. Mode-crossing tables show `[K-Adt]` instantiations such as `Option[T]` becoming `copy`, `affine`, or `linear` (#link(<ch-3>)[Chapter 3]). `FieldTree` views separate mutated leaves (`inout broker.{index, metrics}`) from shared leaves (`in broker.{config}`), showing sibling fields available for concurrent `[T-CallProj]` borrows. Layout maps display 64-byte cache lines for `tiled(16) struct` collections (#link(<ch-12-5>)[Section 13.5]) and bit and endianness offsets for padding-free `wire struct` headers (#link(<ch-15-2>)[Section 16.2]).
 
-Because Vesper has no ambient authority, every documented function and package carries compiler-verified capability badges derived from `eff [...]` and `Loom.toml` (#link(<ch-10-2>)[Section 11.2]): *Zero-Alloc* (when `Alloc` is absent from `eff [...]`), *Pure* (`eff []`), *Uncancellable Linear I/O* (`res(eff) = linear`), *Abortable Checkpoint* (when `Fail[E]` or `Cancel` is present, alerting callers holding live `Mode::Linear` values), *Constant-Time Verified* (`eff [ConstTime]`, #link(<ch-27>)[Chapter 30]), and *Hard-Realtime Safe* (`@realtime` WCSD stack byte bound, #link(<ch-24-5>)[Section 27.5] and #link(<ch-40-1>)[Section 43.1]).
+Because Vesper has no ambient authority, every documented function and package carries compiler-verified capability badges derived from `eff [...]` and `Loom.toml` (#link(<ch-10-2>)[Section 11.2]): *Zero-Alloc* (a written `eff []`, or a `Realtime` row without `Alloc`), *Pure* (`eff []`), *Uncancellable Linear I/O* (`res(eff) = linear`), *Abortable Checkpoint* (when `Fail[E]` or `Cancel` is present, alerting callers holding live `Mode::Linear` values), *Constant-Time Verified* (`eff [ConstTime]`, #link(<ch-27>)[Chapter 30]), and *Hard-Realtime Safe* (`@realtime` WCSD stack byte bound, #link(<ch-24-5>)[Section 27.5] and #link(<ch-40-1>)[Section 43.1]).
 
 Typical doctest runners invoke full compiler backends and host linkers while running examples with ambient filesystem and network access. Vesper Codex (`packages/vesper-doc*` and `@vesper/test-runner`) parses all `///` code blocks across a package, runs full front-end and Stage 3 PCG checking so snippets cannot omit linear obligation cleanup, and executes runnable doctests hermetically in memory (via `@vesper/run`'s deterministic evaluator in the Rust-free Stage 2 CLI, or shared in-memory JIT under `SimPulse` virtual clocks and I/O) with no object files or system linker calls. Negative examples marked `compile_fail(E0402)` assert exact diagnostic error codes (#link(<ch-17-4>)[Section 18.4]) so broken substructural examples cannot pass for the wrong reason.
 
@@ -7246,7 +7254,7 @@ linear effect ChronoReplay {
 
 === 23.3 Always-On Production Flight Recording and Time-Travel Triage (`0` `Alloc`)
 <ch-22-3>
-Wrapping a *Vesper Pulse* worker shard in `Chrono::with_flight_recorder` turns on continuous black-box recording into a fixed 16 MiB circular DMA ring (`Alloc` absent from `eff [...]`). On any invariant failure or stalled linear obligation alert from `vesper top`, operators replay the failure backwards in Vesper Lens or from a triage script:
+Wrapping a *Vesper Pulse* worker shard in `Chrono::with_flight_recorder` turns on continuous black-box recording into a fixed 16 MiB circular DMA ring. On any invariant failure or stalled linear obligation alert from `vesper top`, operators replay the failure backwards in Vesper Lens or from a triage script:
 
 ```
 // 1. Production shard wrapper: interposes EvidenceVector recording with <2% overhead & Vault scrubbing!
@@ -7326,7 +7334,7 @@ Subtle 3 to 8 percent benchmark shifts in C++ and Rust often turn out to be arti
 
 Benchmarking functions that consume owned or linear values (such as `WriteTxn::commit(sink self)` in #link(<ch-1>)[Chapter 1] or `UmemFrame` in #link(<ch-32>)[Chapter 35]) in Rust forces either timed `.clone()` calls or per-batch `GlobalAlloc` vector allocations, and `core::hint::black_box` can force LLVM to spill SIMD registers onto the stack. Metronome's `BenchCtx::iter_linear` pre-constructs linear obligations inside an untimed `VirtualArena` (`Region`, #link(<ch-12-3>)[Section 13.3]), brackets only the target call with user-space `RDPMC` fences, and runs untimed linear teardown on any residual handles. That keeps Theorem 2 (Total Linear Exhaustion) intact without heap noise. Meanwhile, `Metronome::black_box` lowers to an opaque Stage 5 SSA value barrier that blocks Stage 4 `@vesper/egraph` constant folding and dead-code elimination without spilling scalar or `VVec` registers to memory.
 
-`@bench(...)` supports machine-enforced CI assertions: `zero_alloc = true` checks both statically (`Alloc` absent from `eff [...]`) and dynamically (`0ShardSlab` bytes), `expect_vectorized = true` checks that Stage 4 `@vesper/egraph` emitted predicated `VVec` vector instructions instead of scalar loops, and `max_instructions_per_byte` enforces throughput ceilings. Passing `--asm` exports lowered Cranelift IR (CLIF), vector instruction counts, and deterministic object BLAKE3 digests for inspection alongside PMU counter summaries (without embedding an in-tree native disassembler).
+`@bench(...)` supports machine-enforced CI assertions: `zero_alloc = true` checks both statically (no heap growth, #link(<ch-12-1>)[Section 13.1]) and dynamically (`0ShardSlab` bytes), `expect_vectorized = true` checks that Stage 4 `@vesper/egraph` emitted predicated `VVec` vector instructions instead of scalar loops, and `max_instructions_per_byte` enforces throughput ceilings. Passing `--asm` exports lowered Cranelift IR (CLIF), vector instruction counts, and deterministic object BLAKE3 digests for inspection alongside PMU counter summaries (without embedding an in-tree native disassembler).
 
 Sampling profilers measure where CPU cycles go, which can mislead engineers in asynchronous `io_uring` pipelines where speeding up an off-critical-path task yields no end-to-end gain. Metronome integrates _Coz_-style *Causal Profiling* into *Vesper Pulse* worker shards (`PulseWorkerShard`, #link(<ch-14-7>)[Section 15.7]): during virtual speedup experiments on candidate function `F`, whenever a fiber runs `F`, sibling fibers active on the shard pause by a proportional virtual delay `d` at their next lexical effect boundary. This plots end-to-end p99 latency and throughput sensitivity curves before editing code. In parallel, `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]) checks wrap-safe PMU counter delta monotonicity and paired-sample noise cancellation.
 
@@ -8251,7 +8259,7 @@ fn main() -> u64 {
 
 === 27.1 Bare-Metal, MMIO, Interrupt, and DMA Safety Guarantees
 <ch-24-1>
-Heap allocation (`Alloc`) and OS I/O (`Net`, `Storage`) are explicit lexical effects in Vesper (#link(<ch-14>)[Chapter 15] and #link(<ch-12>)[Chapter 13]). Any package that omits `Alloc` from `eff [...]` is freestanding and allocates no heap memory. That eliminates the `std` versus `no_std` + `alloc` feature-flag split found in Rust libraries.
+Heap allocation (`Alloc`) and OS I/O (`Net`, `Storage`) are explicit lexical effects in Vesper (#link(<ch-14>)[Chapter 15] and #link(<ch-12>)[Chapter 13]). Code under a written `eff []` is freestanding and allocates no heap memory (#link(<ch-12-1>)[Section 13.1]). That eliminates the `std` versus `no_std` + `alloc` feature-flag split found in Rust libraries.
 
 The firmware runtime reserves static SRAM stacks for fibers. Stage 5 (`@vesper/silicon`) inspects machine-frame call graphs to compute worst-case stack depth (WCSD) and rejects stacks that exceed `@stack_limit`, including on MMU-less targets without guard pages. The relocation argument in #link(<appendix-a>)[Appendix A] (`lean/MetatheoryPlaces.lean`) holds for relative-index frames; native pointers and external DMA require non-moving slab storage, and a sound stack bound requires complete call-graph and frame-size data (including asynchronous exception-entry frames).
 
@@ -8413,7 +8421,7 @@ Ring reservations and acquired kernel references are modeled as linear values (`
 
 The Linux kernel eBPF verifier requires explicit `pkt_ptr + offset <= data_end` pointer comparisons before packet dereferences, and invalidates all packet pointers across packet-resizing helpers (`bpf_xdp_adjust_head`, `bpf_xdp_adjust_tail`). Vesper eBPF lowers `pkt.view_wire_at[W](offset)` into canonical `r_cursor = r_data + offset; if r_cursor + sizeof(W) > r_data_end goto bail` BPF sequences shielded from range-destroying passes, while typing packet-resizing helpers as `inout pkt: XdpPacketCtx` so `[T-CallProj]` statically ends every live `in hdr` packet view before `data`/`data_end` reload.
 
-Kernel eBPF enforces a 512-byte total call-stack ceiling and forbids unbounded loops. Vesper eBPF reuses #link(<ch-24-5>)[Section 27.5]'s static call-graph stack analyzer (`@stack_limit(bytes = 512)`) with `Alloc` omitted from `eff [...]`, while #link(<ch-8-2>)[Section 9.2]'s `decreases` annotations compile to `bpf_loop` or verifier-certified bounded open-coded iterators.
+Kernel eBPF enforces a 512-byte total call-stack ceiling and forbids unbounded loops. Vesper eBPF reuses #link(<ch-24-5>)[Section 27.5]'s static call-graph stack analyzer (`@stack_limit(bytes = 512)`) with no heap allocation, while #link(<ch-8-2>)[Section 9.2]'s `decreases` annotations compile to `bpf_loop` or verifier-certified bounded open-coded iterators.
 
 Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@btf_core` emits Compile-Once-Run-Everywhere (CO-RE) BTF field relocations without `bindgen` or host `clang`. Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
@@ -8923,7 +8931,7 @@ linear effect TeeHardware {
 
 === 31.3 Zero-TOCTOU Confidential Enclave Inference Gate (0 Alloc, Iago-Safe)
 <ch-28-3>
-Inside an enclave worker shard, `process_attested_enclave_req` snapshots incoming host VirtIO or vsock frames once into a private encrypted `Region::scoped` scratchpad (`Alloc` omitted from `eff [...]`), authenticates and decrypts the tenant payload via *Vesper Vault* (`ConstTime`), runs confidential scoring in `PrivateEnc` RAM, and relies on `[T-Let]` to scrub and release `HostBounceGrant` on every control path:
+Inside an enclave worker shard, `process_attested_enclave_req` snapshots incoming host VirtIO or vsock frames once into a private encrypted `Region::scoped` scratchpad, authenticates and decrypts the tenant payload via *Vesper Vault* (`ConstTime`), runs confidential scoring in `PrivateEnc` RAM, and relies on `[T-Let]` to scrub and release `HostBounceGrant` on every control path:
 
 ```
 fn process_attested_enclave_req[Alg: AeadCipher, P: IsaProfile](
@@ -9463,7 +9471,7 @@ tiled(16) copy struct SpanTileRow {
     cold error_summary: InlineStr[64],
 }
 
-// Zero-Global-Heap instrumented broker append (`Alloc` is omitted from `eff [...]`!):
+// Zero-Global-Heap instrumented broker append:
 fn append_instrumented_batch(
     inout broker.{index, telemetry}: BrokerShard,
     in raw_traceparent: ByteSlice,
@@ -9613,7 +9621,7 @@ tiled(16) copy struct QuicConnTile {
     hot next_edt_ns: u64,
     cold peer_cid: ByteArray[8],
 }
-// Zero-Global-Heap `AF_XDP` + QUIC 1-RTT datagram step (`Alloc` omitted from `eff [...]`!):
+// Zero-Global-Heap `AF_XDP` + QUIC 1-RTT datagram step:
 fn poll_and_step_quic_rx_one[Alg: AeadCipher, P: IsaProfile](
     inout conns: TiledSeq[QuicConnTile],
     in rx_keys: SecretSlab,
@@ -9698,7 +9706,7 @@ In Rust web frameworks, droppable response builders and `TimeoutLayer` wrappers 
 
 Prism models `Auth`, `RateLimit`, `TenantDb`, and `RequestTrace` as lexical effects in `eff [...]`. Middleware needs no nested `Tower::Service` or `Layer` generics, boxed heap futures, or `Arc` clones. Mounting middleware is a plain `handle` block backed by the pinned `vmctx` register (`r15` / `x28`), paired with disjoint per-core shard borrows (`inout shard.{rate_buckets, metrics}`).
 
-Every Prism request runs inside a `Region::scoped(64.kib(), ...)` `VirtualArena` with `Alloc` omitted from `eff [...]`. Request memory reclaims in `O(1)` with no global-heap fragmentation under sustained load (ISMM 2026). `[T-RegionScope]` keeps arena slices from escaping into global caches without lifetime parameters.
+Every Prism request allocates from a `Region::scoped(64.kib(), ...)` `VirtualArena`, not the global heap. Request memory reclaims in `O(1)` with no global-heap fragmentation under sustained load (ISMM 2026). `[T-RegionScope]` keeps arena slices from escaping into global caches without lifetime parameters.
 
 Prism parses HTTP headers and JSON structural indices via *Vesper Vector* (`eff [Isa[P]]` across `AVX-512`, `Arm SVE2`, `RISC-V RVV`, and `NEON`), casts HTTP/2 and RFC 6455 WebSocket headers in `O(1)` via *Vesper Bridge* `wire struct` views over Domain-1 `io_uring` buffers, and isolates foreign C TLS libraries in 1.5 ns via Intel MPK and Arm POE.
 
@@ -9761,7 +9769,7 @@ copy struct IngestEventReq[r: Region] {
 }
 
 // 3. Unary JSON Ingestion Route:
-// - Alloc is ABSENT from eff [...]: statically guaranteed zero global heap allocation!
+// - Request memory comes from the Region, not the global heap.
 // - inout shard.{rate_buckets, metrics} mutates core-local state without Arc/Mutex.
 // - sink res: Responder[HeadersPending] is linear: every branch MUST discharge `res`
 //   (via `res.json`, `res.problem`, or `res.abort_on_peer_reset`) without unguarded `?` (E0402)!
@@ -10008,7 +10016,7 @@ linear effect RdmaQp {
 
 === 37.3 Endpoint Projection (`@choreography`) for Zero-Copy Quorum Replication
 <ch-34-3>
-A single `@choreography` block lets Vesper Forge (`@vesper/loom-host`) project synchronized `Leader` and `Follower` functions while keeping global heap allocation absent (`Alloc` omitted from `eff [...]`):
+A single `@choreography` block lets Vesper Forge (`@vesper/loom-host`) project synchronized `Leader` and `Follower` functions without global-heap allocation:
 
 ```
 copy struct AppendAck {
@@ -10124,7 +10132,7 @@ Conventional C++ and Rust storage engines (`SQLite`, `RocksDB`, `redb`, `LeanSto
 
 Combining Vesper Pulse `linear effect Storage` (`IORING_OP_READ_FIXED` and `IORING_OP_WRITE_FIXED` over Domain-1 2 MiB hugepages, #link(<ch-14-3>)[Section 15.3] and #link(<ch-12-3>)[Section 13.3]) with Vesper Bridge padding-free `wire struct` layouts (#link(<ch-15-2>)[Section 16.2]), Quarry maps NVMe 16 KiB slotted B+Tree and PAX columnar pages in place without `memcpy` serialization and verifies pages with hardware-accelerated CRC32C.
 
-Quarry lowers SQL ASTs into algebraic relational plans saturated by Stage 4 Vesper e-graph rewrite rules (`packages/vesper-egraph`: predicate pushdown, join reordering, projection pruning) and runs vectorized morsels directly into 16-wide Vesper Strata `tiled(16) struct` (`AoSoA`, #link(<ch-12-5>)[Section 13.5]) L1 cache tiles using Vesper Vector `eff [Isa[P]]` SIMD predicates (`Alloc` omitted from `eff [...]`). No row-oriented `Vec<Row>` volcano iterators are allocated.
+Quarry lowers SQL ASTs into algebraic relational plans saturated by Stage 4 Vesper e-graph rewrite rules (`packages/vesper-egraph`: predicate pushdown, join reordering, projection pruning) and runs vectorized morsels directly into 16-wide Vesper Strata `tiled(16) struct` (`AoSoA`, #link(<ch-12-5>)[Section 13.5]) L1 cache tiles using Vesper Vector `eff [Isa[P]]` SIMD predicates. No row-oriented `Vec<Row>` volcano iterators are allocated.
 
 Quarry's shipped storage engine enforces NO-STEAL Snapshot Isolation (detecting first-committer-wins write-write conflicts before flushing dirty frames) with an ordered two-barrier commit protocol (`fsync(wal)` followed by `fsync(meta)` superblock root advancement). Lean 4 models (`lean/QuarryWal.lean`, #link(<ch-8>)[Chapter 9]) check MVCC snapshot visibility, redo replay idempotence, buffer-pool pin conservation, and `@sql` multi-tenant row predicates.
 
@@ -10172,7 +10180,7 @@ linear effect BufferPool {
 
 === 38.3 Hermetic `@sql` Queries and Vectorized `AoSoA` SIMD Execution
 <ch-35-3>
-When `@sql(...)` expands inside `@vesper/loom-host`, it checks column types against `migrations/*.sql` and emits a vectorized morsel operator that writes matching tuples directly into a `TiledSeq` inside a bounded lexical `Region` scratchpad (`Alloc` is absent from `eff [...]`):
+When `@sql(...)` expands inside `@vesper/loom-host`, it checks column types against `migrations/*.sql` and emits a vectorized morsel operator that writes matching tuples directly into a `TiledSeq` inside a bounded lexical `Region` scratchpad:
 
 ```vesper
 // Cache-conscious 16-row AoSoA output tile verified against `migrations/001_orders.sql`:
@@ -10260,7 +10268,7 @@ theorem fetch_org_revenue_tenant_isolated
 
 === 39.1 Incremental Z-Set Exactness, Frontier Watermark, and State Guarantees
 <ch-36-1>
-Flux represents changes as tuples with signed 64-bit multiplicity weights (`+1` inserts a tuple, `-1` deletes or retracts it) stored in *Strata* `TiledSeq` columns (`tiled(16) struct`, #link(<ch-12-5>)[Section 13.5]) inside per-epoch `VirtualArena` regions with `Alloc` omitted from the effect row. SIMD consolidation (`eff [Isa[P]]`, #link(<ch-13>)[Chapter 14]) merges duplicate keys and cancels net-zero updates (`+1 - 1 == 0`) before touching persistent state. Cache residency depends on batch size and target hardware.
+Flux represents changes as tuples with signed 64-bit multiplicity weights (`+1` inserts a tuple, `-1` deletes or retracts it) stored in *Strata* `TiledSeq` columns (`tiled(16) struct`, #link(<ch-12-5>)[Section 13.5]) inside per-epoch `VirtualArena` regions. SIMD consolidation (`eff [Isa[P]]`, #link(<ch-13>)[Chapter 14]) merges duplicate keys and cancels net-zero updates (`+1 - 1 == 0`) before touching persistent state. Cache residency depends on batch size and target hardware.
 
 In `timely-dataflow`, operator progress capabilities (`Capability<Timestamp>`) rely on runtime reference counts: retaining one accidentally in a map stalls garbage collection and window emission indefinitely, while dropping one early emits incomplete windows. Flux models each event-time watermark hold as a `Mode::Linear` obligation (`linear struct FrontierTicket`). Under Theorem 2 and `[T-Let]`, every shard operator must explicitly advance (`advance_to`) or discharge (`retire_frontier`) its `FrontierTicket` on every control path. Frontier propagation stays monotonic with no atomic reference counting.
 
@@ -10332,7 +10340,7 @@ linear effect FluxRuntime {
 
 *Review limitation:* General incremental joins can retain unbounded historical state. Zero-allocation operation requires a proven finite state bound and capacity policy; otherwise state must grow or spill with explicit effects and failure handling.
 
-Inside a per-core Krabka stream processor shard, `step_incremental_exposure_view` evaluates the differentiated bilinear join between streaming order deltas (`delta_orders`, including `-1` cancellations and amendments) and an indexed `account_limits` Z-Set spine inside a 256 KiB lexical `Region::scoped` arena (`Alloc` omitted from `eff [...]`). Under `[T-Let]`, neither `FrontierTicket` nor `BarrierToken` can be dropped on error paths:
+Inside a per-core Krabka stream processor shard, `step_incremental_exposure_view` evaluates the differentiated bilinear join between streaming order deltas (`delta_orders`, including `-1` cancellations and amendments) and an indexed `account_limits` Z-Set spine inside a 256 KiB lexical `Region::scoped` arena. Under `[T-Let]`, neither `FrontierTicket` nor `BarrierToken` can be dropped on error paths:
 
 ```
 fn step_incremental_exposure_view[P: IsaProfile](
@@ -10820,7 +10828,7 @@ fn integrate_kinematics[P: IsaProfile](
     }
 }
 
-// Zero-Global-Heap D3D12 Frame Tick (Alloc omitted from eff [...]!):
+// Zero-Global-Heap D3D12 Frame Tick:
 fn step_and_render_frame[P: IsaProfile](
     inout world.{instances, camera}: GameWorld,
     inout gpu.{device, graphics_queue, swapchain, frame_ring}: D3D12Context,
@@ -11083,7 +11091,7 @@ linear effect KineticRollback {
 
 === 42.3 Zero-Allocation Graph-Colored SIMD XPBD Substep Loop (0 Alloc, 100% Bit-Deterministic)
 <ch-39-3>
-Each fixed-timestep simulation tick (`dt = 1/120 s` split into 4 TGS/XPBD substeps) executes inside a 1 MiB lexical `Region::scoped` arena (`Alloc` omitted from `eff [...]`), running 64-bit Morton LBVH broadphase, deterministic graph coloring, and predicated `VVec` XPBD positional-impulse projection under the `DetFloat` contract:
+Each fixed-timestep simulation tick (`dt = 1/120 s` split into 4 TGS/XPBD substeps) executes inside a 1 MiB lexical `Region::scoped` arena, running 64-bit Morton LBVH broadphase, deterministic graph coloring, and predicated `VVec` XPBD positional-impulse projection under the `DetFloat` contract:
 
 ```
 fn solve_xpbd_color_batch_simd[P: IsaProfile](
@@ -11354,7 +11362,7 @@ linear effect KvCachePool[KvHeads: dim, HeadDim: dim] {
 
 === 44.3 Zero-Global-Heap Grouped-Query Attention (GQA) Decode Step (`0` `Alloc`, `0` `unsafe`)
 <ch-41-3>
-During autoregressive token generation, each decode step runs inside a 2 MiB lexical `Region::scoped` scratchpad (`Alloc` omitted from `eff [...]`), checking `QHeads = 32`, `KvHeads = 8` (`32 % 8 == 0`), and `HeadDim = 128` statically while `[T-Let]` requires `ActiveKvSeq` to be released on client disconnect:
+During autoregressive token generation, each decode step runs inside a 2 MiB lexical `Region::scoped` scratchpad, checking `QHeads = 32`, `KvHeads = 8` (`32 % 8 == 0`), and `HeadDim = 128` statically while `[T-Let]` requires `ActiveKvSeq` to be released on client disconnect:
 
 ```
 // Immutable Transformer layer weights mmap'd zero-copy from Safetensors / GGUF:
