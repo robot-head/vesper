@@ -144,6 +144,8 @@ const PAYLOAD_PREFIX: Str = "$try";
 const UNPACK_PREFIX: Str = "$unpack";
 // The words of one `start, end` pair.
 const SPAN_WORDS: u64 = 2;
+// No span starts here: the pair has matched.
+const NO_SPAN: u64 = 18446744073709551615;
 
 struct Rewrite {
     scratch: WorkVectors,
@@ -811,8 +813,9 @@ pub fn desugar_option_tries(in a: Ast, in tries: Slice[u64], after: u64) -> Ast 
 // A copy of `a` in which the first expression of each span in `sites` (start and end pairs), a
 // packed `Option` handed to generic code, is the plain `Option` of the same integer:
 // `match e { Option::Some($unpackK) => Option::Some($unpackK), Option::None => Option::None }`.
-// None when no expression matches. `after` is past every span the module's checked world uses.
-pub fn desugar_packed_unpacks(in a: Ast, in sites: ChunkSeq[u64], after: u64) -> Option[Ast] {
+// None when no expression matches. A pair that matches is overwritten, so that it matches no
+// other. `after` is past every span the module's checked world uses.
+pub fn desugar_packed_unpacks(in a: Ast, inout sites: ChunkSeq[u64], after: u64) -> Option[Ast] {
     let mut ast = ast_clone_in_heap(in a);
     let some = ast.names.intern(in OPTION_SOME).id();
     let absent = ast.names.intern(in OPTION_NONE).id();
@@ -835,22 +838,17 @@ pub fn desugar_packed_unpacks(in a: Ast, in sites: ChunkSeq[u64], after: u64) ->
         err: absent,
         field,
     };
-    let mut done = ChunkSeq::new[bool]();
-    for _ in 0..sites.len() / SPAN_WORDS {
-        done.push(false);
-    }
     let total = r.ast.exprs.len();
     for id in 0..total {
         let node = match r.ast.exprs.get(idx_from_raw[ExprNode](n32(id))) {
             Option::Some(node) => node,
             Option::None => continue,
         };
-        for i in 0..done.len() {
-            if done.try_get(i) == Option::Some(false)
-                && u64_at(in sites, i *% SPAN_WORDS) == widen_u64(node.start)
+        for i in 0..sites.len() / SPAN_WORDS {
+            if u64_at(in sites, i *% SPAN_WORDS) == widen_u64(node.start)
                 && u64_at(in sites, i *% SPAN_WORDS +% 1) == widen_u64(node.end)
             {
-                let _ = done.try_set(i, true);
+                let _ = sites.try_set(i *% SPAN_WORDS, NO_SPAN);
                 rewrite_unpack(inout r, n32(id), node);
                 break;
             }
@@ -864,7 +862,24 @@ pub fn desugar_packed_unpacks(in a: Ast, in sites: ChunkSeq[u64], after: u64) ->
 
 // Replaces the expression `node` at `id` with the match of `desugar_packed_unpacks`. The
 // original moves to a new node with its span, so it keeps its checked type.
-fn rewrite_unpack(inout r: Rewrite, id: u32, node: ExprNode) {
+fn rewrite_unpack(
+    inout r.{
+        absent,
+        ast.args,
+        ast.exprs,
+        ast.list_spare,
+        ast.lists,
+        ast.names,
+        ast.pats,
+        ast.pool,
+        count,
+        field,
+        next,
+        some,
+    }: Rewrite,
+    id: u32,
+    node: ExprNode,
+) {
     let name = payload_name(inout r, in UNPACK_PREFIX, r.count);
     r.count = r.count +% 1;
     // Rebuilt field by field: the seed compiler reads an arena row bound whole and allocated
