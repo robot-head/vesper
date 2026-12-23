@@ -9272,6 +9272,18 @@ impl Body {
             let mut kept_index = checkout(inout self.free_words);
             let mut kept_kind = checkout(inout self.free_words);
             if through_record {
+                // The callee type's `Fail`s: a record for them follows the
+                // arguments, and its tag, the code of the one raised, is
+                // raised again as that `Fail`'s position here.
+                let nfail = w.next();
+                let codes_at = w.at;
+                w.at = w.at +% nfail;
+                let mut failure = Value { id: invalid() };
+                if nfail != 0 {
+                    let record_size = w.next();
+                    failure = self.alloc_record(inout b, in m, record_size, false);
+                    args.push(failure.id);
+                }
                 let code = ins_load(inout b, ty_i64(), PLAIN, record, 0);
                 let sig = sig_new(inout m, call_conv_default());
                 for k in 0..args.len() {
@@ -9283,6 +9295,19 @@ impl Body {
                 let imported = import_signature(inout b, in m, sig);
                 let _ = ins_call_indirect(inout b, imported, code, in args.as_slice());
                 result = inst_result(inout b, 0);
+                if nfail != 0 {
+                    let raised = ins_load(inout b, ty_i64(), PLAIN, failure, 0);
+                    let mut tag = ins_iconst(inout b, ty_i64(), 0);
+                    for k in 0..nfail {
+                        let own_code = wrapping_i64(w.arg(codes_at +% k));
+                        let failed = ins_icmp_imm(inout b, cc_eq(), raised, own_code);
+                        let position = ins_iconst(inout b, ty_i64(), wrapping_i64(k +% 1));
+                        tag = ins_select(inout b, failed, position, tag);
+                    }
+                    if !self.reraise(inout b, inout m, inout w, failure, tag) {
+                        return false;
+                    }
+                }
             } else if sret_call {
                 result = if !is_invalid(home) {
                     home
@@ -11503,7 +11528,7 @@ impl Body {
                 };
             }
             let code = if kind == RECORD_FUNCTION {
-                self.function_code(inout m, in w, site, own, lanes_at, result)
+                self.function_code(inout m, in w, site, own, lanes_at, result, graph_at)
             } else {
                 self.record_code(
                     inout m,
@@ -11614,6 +11639,7 @@ impl Body {
         own: u64,
         lanes_at: u64,
         result: u64,
+        codes_at: u64,
     ) -> FuncId {
         let mut word = NO_CALLEE;
         for k in 0..self.callees.len() {
@@ -11622,9 +11648,16 @@ impl Body {
                 break;
             }
         }
-        if word == NO_CALLEE
-            || (word & (FAIL_CALL | STATUS_CALL | WORDS_CALL | SRET_CALL | DYN_CALL)) != 0
-        {
+        if word == NO_CALLEE || (word & (WORDS_CALL | SRET_CALL | DYN_CALL)) != 0 {
+            return FuncId { id: invalid() };
+        }
+        // A function that fails takes its failure record after the values,
+        // and says which of its `Fail`s it was by the position in its row,
+        // which the record's tag gives as that `Fail`'s code.
+        let fails = (word & FAIL_CALL) != 0;
+        let status = (word & STATUS_CALL) != 0;
+        let ncodes = w.arg(codes_at);
+        if fails != (ncodes != 0) || (status && !fails) {
             return FuncId { id: invalid() };
         }
         let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
@@ -11632,6 +11665,9 @@ impl Body {
         sig_param(inout m, sig, ty_i64());
         for k in 0..own {
             sig_param(inout m, sig, lane_type(w.arg(lanes_at +% k)));
+        }
+        if fails {
+            sig_param(inout m, sig, ty_i64());
         }
         sig_return(inout m, sig, lane_type(result));
         // Records of one function at one type share their code.
@@ -11658,13 +11694,34 @@ impl Body {
         append_block_params_for_function_params(inout h, entry);
         switch_to_block(inout h, entry);
         let mut words = checkout(inout self.free_ids);
-        for k in 0..own {
+        let passed = if fails { own +% 1 } else { own };
+        for k in 0..passed {
             words.push(block_param(inout h, entry, wrapping_u32(k +% 1)).id);
         }
         let callee = m.import_function(inout h, target);
         let _ = ins_call(inout h, callee, in words.as_slice());
+        let value = inst_result(inout h, 0);
+        if fails {
+            let record = block_param(inout h, entry, wrapping_u32(passed));
+            let tag = if status {
+                inst_result(inout h, 1)
+            } else {
+                ins_load(inout h, ty_i64(), PLAIN, record, 0)
+            };
+            let mut code = ins_iconst(inout h, ty_i64(), 0);
+            for k in 0..ncodes {
+                let failed = ins_icmp_imm(inout h, cc_eq(), tag, wrapping_i64(k +% 1));
+                let own_code = ins_iconst(
+                    inout h,
+                    ty_i64(),
+                    wrapping_i64(w.arg((codes_at +% 1) +% k)),
+                );
+                code = ins_select(inout h, failed, own_code, code);
+            }
+            ins_store(inout h, PLAIN, code, record, 0);
+        }
         words.clear();
-        words.push(inst_result(inout h, 0).id);
+        words.push(value.id);
         ins_return(inout h, in words.as_slice());
         recycle(inout self.free_ids, sink words);
         seal_all_blocks(inout h);
