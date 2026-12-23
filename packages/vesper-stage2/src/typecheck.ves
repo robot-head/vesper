@@ -48,6 +48,7 @@ use @vesper/check-data::types::{
     Vars,
     default_type,
     has_option_args,
+    is_packed_args,
     substitute,
     substitute_row,
     types_new,
@@ -4384,6 +4385,26 @@ fn check_fn_call_preset(
     checked
 }
 
+// A span row whose start is at or past this is not an expression's type: it names an expression
+// that hands a packed `Option` to generic code. No key of a checked expression reaches it.
+pub const UNPACK_ROW: u64 = 4611686018427387904;
+
+// Records `e` when it hands the packed `Option` of type `at` to `pm`, a generic function's
+// `Option[..]` parameter that only reads it. The record is a span row, so that it outlives the
+// scratch arena of the function being checked.
+fn record_unpack(inout tc.{names, spans, types, world.k.option}: Tc, pm: Pm, at: u32, e: Ex) {
+    let node = tc.types.node(pm.ty);
+    if (pm.pass == TyPass::In || pm.pass == TyPass::Sink)
+        && node.kind == TyKind::Named
+        && node.name == tc.world.k.option
+        && node.n == 1
+        && at != NONE32
+        && is_packed_args(in tc.types, in tc.names, at)
+    {
+        tc.spans.push(SpanRow { start: e.s0 +% UNPACK_ROW, end: e.s1, ty: at });
+    }
+}
+
 fn check_fn_call_with_buffers(
     inout tc: Tc,
     in a: Ast,
@@ -4522,6 +4543,7 @@ fn check_fn_call_with_buffers(
                 if infer_remaining {
                     infer(inout tc.types, tc.world.k, pm0.ty, receiver_ty, in gnames, inout vars);
                 }
+                record_unpack(inout tc, pm0, receiver_ty, a.ex(receiver));
             },
             Option::None => {},
         }
@@ -4548,12 +4570,13 @@ fn check_fn_call_with_buffers(
                     if infer_remaining
                         && (argument.kind == X_STRUCT
                             || argument.kind == X_CALL
+                            || argument.kind == X_MATCH
                             || (argument.kind == X_CLOSURE && argument.n == 0))
                     {
                         // A callee's unbound parameters are holes in the
                         // contextual type. Constructor fields, the arguments
-                        // of a nested call or the return of a nullary
-                        // callback supply the missing types.
+                        // of a nested call, the arms of a `match` or the return
+                        // of a nullary callback supply the missing types.
                         let mut hint = vars_new();
                         for gi in 0..gnames.len() {
                             let name = u32_at(in gnames, gi);
@@ -4575,6 +4598,7 @@ fn check_fn_call_with_buffers(
                         tc.sugar_handler_row = child_handlers(inout tc, pm.ty);
                     }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    record_unpack(inout tc, pm, at, argument);
                     tc.pulse_child = parent;
                     tc.timer_scope = previous_timer;
                     tc.sugar_handler_row = handlers;
