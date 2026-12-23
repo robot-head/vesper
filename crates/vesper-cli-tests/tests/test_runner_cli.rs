@@ -1047,9 +1047,9 @@ const STATIC_LIBRARY_CALLER: &str =
     "pub fn count() -> u64 eff [Ffi[Linked]] {\n    Linked::linked_count()\n}";
 
 // Only `vesper build` links a statically linked library, so the evaluator
-// declines the tests that can reach one and runs the rest of the package.
+// names the tests that reach one as not run and judges the rest of the package.
 #[test]
-fn a_static_library_declines_only_the_tests_that_can_call_it() {
+fn a_static_library_leaves_only_the_tests_that_call_it_not_run() {
     let temp = Temp::new(&[
         ("Loom.toml", STATIC_LIBRARY_MANIFEST),
         ("linked.vsys", STATIC_LIBRARY),
@@ -1063,25 +1063,38 @@ fn a_static_library_declines_only_the_tests_that_can_call_it() {
     let report = parse_json(&out);
     assert!(out.status.success(), "{report}");
     assert_eq!(report["total"], 1, "{report}");
+    assert!(report.get("not_run").is_none(), "{report}");
 
     fs::write(
         temp.path("src/calls.ves"),
         "use self::count;\n\ntest {\n    fn test_calls() -> bool eff [Ffi[Linked]] { count() == 1 }\n}\n",
     )
     .unwrap();
-    // The engine names what it declined only when asked.
-    let out = support::vesper()
-        .current_dir(&temp.0)
-        .env("VESPER_DECLINE_WHY", "1")
-        .args(["test", "."])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let text = String::from_utf8_lossy(&out.stderr);
+    let out = vesper(&temp.0, &["test", ".", "--json"]);
+    let report = parse_json(&out);
+    assert!(out.status.success(), "{report}");
+    assert_eq!(report["total"], 2, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    assert_eq!(report["not_run"], 1, "{report}");
+
+    let out = vesper(&temp.0, &["test", "."]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("test_calls: a statically linked library"),
+        text.contains("NOT RUN test_calls (it calls a statically linked library"),
         "{text}"
     );
+    assert!(
+        text.contains("tests: 1 passed, 0 failed, 1 not run (0 file error(s))"),
+        "{text}"
+    );
+
+    // A selection in which nothing can run does not pass.
+    let out = vesper(&temp.0, &["test", ".", "--filter", "test_calls", "--json"]);
+    let report = parse_json(&out);
+    assert!(!out.status.success(), "{report}");
+    assert_eq!(report["passed"], false, "{report}");
+    assert_eq!(report["not_run"], 1, "{report}");
 
     let out = vesper(&temp.0, &["test", ".", "--filter", "test_plain", "--json"]);
     let report = parse_json(&out);
