@@ -965,8 +965,9 @@ fn hangs(in ck: Ck, e: u32) -> bool {
     body.kind == E_BLOCK && body.n == 0 && body.x == NONE32
 }
 
-// Whether `e` has type `Never`: a jump, a block with a statement that
-// does, or an expression the checker typed `Never`.
+// Whether `e` never completes: a jump, a block with a statement that does
+// not, an `if` or `match` none of whose branches does, or an expression the
+// checker typed `Never`.
 pub fn never_of(in ck: Ck, e: u32) -> bool {
     let ex = ck.ex(e);
     if ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE || hangs(in ck, e) {
@@ -987,6 +988,14 @@ pub fn never_of(in ck: Ck, e: u32) -> bool {
             return never_of(in ck, ex.x);
         }
     }
+    // The type the surrounding expression gives an `if` or `match` hides
+    // branches that all jump.
+    if ex.kind == E_IF && ex.z != NONE32 && never_of(in ck, ex.y) && never_of(in ck, ex.z) {
+        return true;
+    }
+    if ex.kind == E_MATCH && ex.n != 0 && arms_never(in ck, ex) {
+        return true;
+    }
     if ex.kind == E_CALL {
         // A call declared to return `Never` (`Fail::raise`), whatever type
         // the surrounding expression unified it with.
@@ -1002,6 +1011,21 @@ pub fn never_of(in ck: Ck, e: u32) -> bool {
         }
     }
     is_never(in ck, ex_type(in ck, e))
+}
+
+// Whether no arm of the match `ex` completes.
+fn arms_never(in ck: Ck, ex: Ex) -> bool {
+    for i in 0..widen_u64(ex.n) {
+        let arm = match ck.arms.try_get(widen_u64(ex.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        let guarded = match_guard(in ck, arm.body);
+        if !never_of(in ck, if guarded == NONE32 { arm.body } else { guarded }) {
+            return false;
+        }
+    }
+    true
 }
 
 fn bound_at(in st: Proof, i: u64) -> Bound {
@@ -1370,9 +1394,11 @@ const CATCH_WIDTH: u64 = 4;
 // The index of the open handler frame that catches an abort of `effect`
 // (NONE32: `Fail`) at `start..end`, as core typing's `require_effect`
 // resolved the request (`Checker::resolve_effect`: labels, typed instances,
-// the innermost capability).
+// the innermost capability). Instances of one effect (`Fail[A]`, `Fail[B]`)
+// may have different handlers: the outermost of them is the answer, because
+// a binding bound inside its body is lost by that instance's abort.
 fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) -> u64 {
-    let mut handler = NONE64;
+    let mut outermost = NO_FRAME;
     let mut seen = false;
     let mut at: u64 = 0;
     for guard in 0..ck.catches.len() {
@@ -1393,12 +1419,17 @@ fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) ->
         if !same {
             continue;
         }
-        let caught = u64_at(in ck.catches, this +% 3);
-        if seen && caught != handler {
-            return UNSURE_FRAME;
-        }
+        let frame = frame_of(in st, u64_at(in ck.catches, this +% 3));
+        outermost = if !seen {
+            frame
+        } else if frame == NO_FRAME || outermost == NO_FRAME {
+            NO_FRAME
+        } else if frame < outermost {
+            frame
+        } else {
+            outermost
+        };
         seen = true;
-        handler = caught;
     }
     if !seen {
         // A checkpoint outside every handled body has nothing to resolve.
@@ -1408,13 +1439,18 @@ fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) ->
             UNSURE_FRAME
         };
     }
+    outermost
+}
+
+// The open handler frame whose handled body starts at `handler`. A handler
+// whose body is not open here (this is a clause of it or of an enclosing one)
+// has none of the bindings in view in its outer environment: NO_FRAME.
+fn frame_of(in st: Proof, handler: u64) -> u64 {
     for i in 0..st.frame_start.len() {
         if u64_at(in st.frame_start, i) == handler {
             return i;
         }
     }
-    // The handler's body is not open here (this is a clause of it or of an
-    // enclosing one): none of the bindings in view is in its outer environment.
     NO_FRAME
 }
 
@@ -2138,7 +2174,7 @@ fn row_single_abort_effect(in ck: Ck, row_id: u32) -> u32 {
         if !abortable_effect(in ck, name) {
             continue;
         }
-        if found != NONE32 {
+        if found != NONE32 && found != name {
             return NONE32;
         }
         found = name;
@@ -2355,7 +2391,7 @@ fn abort_effect(in ck: Ck, f: u32, is_op: bool) -> u32 {
         if !abortable_effect(in ck, name) {
             continue;
         }
-        if found != NONE32 {
+        if found != NONE32 && found != name {
             return NONE32;
         }
         found = name;
@@ -2887,7 +2923,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     let mut named = NONE32;
                     for i in 0..widen_u64(row.n) {
                         let effect = ck.ctx.types.effect_at(widen_u64(row.a) +% i).name;
-                        if abortable_effect(in ck, effect) {
+                        if effect != named && abortable_effect(in ck, effect) {
                             abortable = abortable +% 1;
                             named = effect;
                         }
@@ -3274,10 +3310,30 @@ fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     join(in ck, inout st, in left.as_slice(), in right.as_slice(), true, ex.start, ex.end);
 }
 
+// The right operand of `&&` or `||` runs on only some paths: it joins the
+// path that skips it, as the branch of an `if` with no `else` does.
+fn short_circuit_operand(inout ck: Ck, inout st: Proof, ex: Ex) {
+    let skipped = copy_binds(in st.binds.as_slice());
+    let saved_branch_floor = st.branch_floor;
+    st.branch_floor = skipped.len();
+    st.branches = st.branches +% 1;
+    walk(inout ck, inout st, ex.z, true);
+    st.branches = st.branches -% 1;
+    st.branch_floor = saved_branch_floor;
+    if never_of(in ck, ex.z) {
+        st.binds = skipped;
+        return;
+    }
+    let ran = copy_binds(in st.binds.as_slice());
+    join(in ck, inout st, in ran.as_slice(), in skipped.as_slice(), true, ex.start, ex.end);
+}
+
 // In a guard, every arm binding is borrowed and no existing binding can
 // move or be modified (E0215). Prove this for scalar predicates on places,
 // including reads of lengths. A user method called len, an indexed place
 // with an effectful index, and any operation outside this proof decline.
+// A function with no effects that only reads its arguments is such a
+// predicate too.
 fn guard_read(in ck: Ck, e: u32) -> bool {
     let x = ck.ex(e);
     if x.kind == E_INT || x.kind == E_FLOAT || x.kind == E_BOOL {
@@ -3298,6 +3354,13 @@ fn guard_read(in ck: Ck, e: u32) -> bool {
         return false;
     }
     let callee = ck.ex(x.x);
+    if callee.kind == E_NAME
+        && callee.y == 0
+        && ex_site(in ck, x.x) == NONE64
+        && fn_index(in ck, callee.x) != NONE32
+    {
+        return guard_function_read(in ck, x, callee.x);
+    }
     if x.n != 0 {
         return guard_constructor_read(in ck, e, x, callee);
     }
@@ -3332,6 +3395,33 @@ fn guard_constructor_read(in ck: Ck, e: u32, call: Ex, callee: Ex) -> bool {
             Option::None => return false,
         };
         if !guard_read(in ck, arg.expr) {
+            return false;
+        }
+    }
+    true
+}
+
+// A guard call of a source function: the function has no effects, and each
+// argument is a guard read or a place lent `in`, so nothing moves or changes.
+fn guard_function_read(in ck: Ck, call: Ex, name: u32) -> bool {
+    let f = fn_index(in ck, name);
+    let sig = ck.fsig(f);
+    if sig.effectful || sig.inst_count != 0 || sig.row_tail != 0 || sig.param_count != call.n {
+        return false;
+    }
+    for i in 0..widen_u64(call.n) {
+        let arg = match ck.args.try_get(widen_u64(call.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        if guard_read(in ck, arg.expr) {
+            continue;
+        }
+        let kind = ck.ex_kind(arg.expr);
+        if param_pass_of(in ck, f, i) != P_IN
+            || (kind != E_NAME && kind != E_FIELD)
+            || @vesper/check-core-typing::opfacts::place_root(in ck, arg.expr) == NONE32
+        {
             return false;
         }
     }
@@ -4259,11 +4349,10 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
     } else if k == E_BINARY {
         walk(inout ck, inout st, ex.x, true);
-        let before = consumed_count(in st);
-        walk(inout ck, inout st, ex.z, true);
-        // A short-circuit operand runs on only some paths.
-        if (ex.y == BINARY_AND || ex.y == BINARY_OR) && consumed_count(in st) != before {
-            st.ok = false;
+        if ex.y == BINARY_AND || ex.y == BINARY_OR {
+            short_circuit_operand(inout ck, inout st, ex);
+        } else {
+            walk(inout ck, inout st, ex.z, true);
         }
         // Comparing linear values is E0302 or E0200 (core typing); the
         // operands are moved as any operand is.
