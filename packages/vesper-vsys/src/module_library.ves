@@ -18,6 +18,7 @@
 //   when the bytes do not end in a NUL.
 // - `in s: CWStr`, the same for the UTF-16 units of a `CWStr`.
 // - `in`, `inout` or `out` pointer to an integer, or an `Option` of one.
+// - `in`, `inout` or `out` pointer to a `c struct` (see `module_wire`).
 // - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
 //   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
 //   length where C declares `n`. A length that several slices share, or that a
@@ -48,10 +49,18 @@ use self::module_ir::{
     no_name,
     no_span,
     param_at,
+    struct_at,
     type_at,
     variant_at,
 };
 use self::module_target::scalar_name;
+use self::module_wire::{
+    put_module_literal,
+    put_wire_declaration,
+    put_wire_literal,
+    put_wire_name,
+    wire_mountable,
+};
 
 // The zero digest of a library the system provides.
 const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
@@ -77,6 +86,10 @@ const NEG_ERRNO_FLOOR: Str = "-4095";
 // arguments C cannot take: `EINVAL`, and Windows' `ERROR_INVALID_PARAMETER`.
 const COUNT_SUFFIX: Str = "__count";
 const BYTES_SUFFIX: Str = "__len";
+// A wrapper's local `wire struct` of a `c struct` parameter, and the result it
+// holds while it writes the parameters back.
+const WIRE_SUFFIX: Str = "__wire";
+const VALUE_LOCAL: Str = "value__";
 const EINVAL: Str = "22";
 const ERROR_INVALID_PARAMETER: Str = "87";
 
@@ -190,7 +203,7 @@ fn put_wire_enum(
 
 // The integer an `enum` or `flags` declaration holds, as a wrapper and as the
 // library spell it.
-fn carrier(in ir: SysModuleIr, item: u64) -> SysScalar {
+pub fn carrier(in ir: SysModuleIr, item: u64) -> SysScalar {
     type_at(in ir, enum_at(in ir, item).ty).scalar
 }
 
@@ -471,6 +484,8 @@ copy enum Passing {
     PsCWStr,
     PsPointer,
     PsNullablePointer,
+    // A pointer to a `c struct`.
+    PsStruct,
     PsRefused,
 }
 
@@ -484,7 +499,7 @@ fn element_scalar(in ir: SysModuleIr, ty: u64) -> Option[SysScalar] {
     Option::Some(node.scalar)
 }
 
-fn element_bytes(scalar: SysScalar) -> u64 {
+pub fn element_bytes(scalar: SysScalar) -> u64 {
     match scalar {
         SysScalar::YcU8 | SysScalar::YcI8 => 1,
         SysScalar::YcU16 | SysScalar::YcI16 => 2,
@@ -566,6 +581,12 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
             } else if node.kind == SysTypeKind::YtSlice {
                 if coupled && !nullable && element_scalar(in ir, node.inner).is_some() {
                     Passing::PsSlice
+                } else {
+                    Passing::PsRefused
+                }
+            } else if node.kind == SysTypeKind::YtStruct {
+                if !coupled && !nullable && wire_mountable(in ir, node.item) {
+                    Passing::PsStruct
                 } else {
                     Passing::PsRefused
                 }
@@ -725,6 +746,7 @@ fn put_library_parameter(
     in ir: SysModuleIr,
     fun: SysFun,
     index: u64,
+    in module: Slice[u8],
 ) {
     let param = param_at(in ir, index);
     let kind = passing(in ir, fun, index);
@@ -733,7 +755,8 @@ fn put_library_parameter(
         | Passing::PsCStr
         | Passing::PsCWStr
         | Passing::PsPointer
-        | Passing::PsNullablePointer => true,
+        | Passing::PsNullablePointer
+        | Passing::PsStruct => true,
         _ => false,
     };
     if pointer {
@@ -748,6 +771,8 @@ fn put_library_parameter(
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
             put(inout text_out, "]");
         },
+        Passing::PsStruct =>
+            put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
@@ -780,7 +805,7 @@ fn put_library_function(
         if i != fun.params.start {
             put(inout text_out, ", ");
         }
-        put_library_parameter(inout text_out, in ir, fun, i);
+        put_library_parameter(inout text_out, in ir, fun, i, in module);
     }
     put(inout text_out, ") -> ForeignVal[");
     match library_result(in ir, fun) {
@@ -807,6 +832,105 @@ fn validates_enum(in ir: SysModuleIr, item: u64) -> bool {
     false
 }
 
+// The `c struct` the pointer type `ty` points to.
+fn struct_item(in ir: SysModuleIr, ty: u64) -> u64 {
+    match pointer_target(in ir, ty) {
+        Option::Some((target, _)) => type_at(in ir, target).item,
+        Option::None => SYS_NONE,
+    }
+}
+
+// Whether a function takes a pointer to the `c struct` at `item`.
+fn takes_struct(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsStruct => if struct_item(in ir, param_at(in ir, j).ty) == item {
+                    return true;
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+// Whether C writes parameter `index` through a pointer to a `c struct`.
+fn writes_struct(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    match passing(in ir, fun, index) {
+        Passing::PsStruct => param_at(in ir, index).mode != SysMode::YmIn,
+        _ => false,
+    }
+}
+
+fn writes_structs(in ir: SysModuleIr, fun: SysFun) -> bool {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        if writes_struct(in ir, fun, index) {
+            return true;
+        }
+    }
+    false
+}
+
+fn put_wire_local(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put_name(inout text_out, in ir, name);
+    put(inout text_out, WIRE_SUFFIX);
+}
+
+// `name = <the module's value of its wire struct>;`
+fn put_write_back(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, param: SysParameter) {
+    put(inout text_out, "    ");
+    put_name(inout text_out, in ir, param.name);
+    put(inout text_out, " = ");
+    let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_wire_local(inout wire, in ir, param.name);
+    put_module_literal(inout text_out, in ir, struct_item(in ir, param.ty), in wire);
+    put(inout text_out, ";\n");
+}
+
+fn put_write_backs(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        if writes_struct(in ir, fun, index) {
+            put_write_back(inout text_out, in ir, param_at(in ir, index));
+        }
+    }
+}
+
+// Binds the wire struct of each `c struct` parameter.
+fn put_wire_locals(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, index) {
+            Passing::PsStruct => (),
+            _ => continue,
+        }
+        let param = param_at(in ir, index);
+        put(
+            inout text_out,
+            if param.mode == SysMode::YmIn {
+                "    let "
+            } else {
+                "    let mut "
+            },
+        );
+        put_wire_local(inout text_out, in ir, param.name);
+        put(inout text_out, " = ");
+        put_wire_literal(
+            inout text_out,
+            in ir,
+            struct_item(in ir, param.ty),
+            param.name,
+            in module,
+        );
+        put(inout text_out, ";\n");
+    }
+}
+
 // The library of the module `module`: empty when it declares no function.
 pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     eff [Fail[ModuleError]] {
@@ -829,6 +953,11 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     for item in 0..ir.enums.len() {
         if validates_enum(in ir, item) {
             put_wire_enum_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for item in 0..ir.structs.len() {
+        if takes_struct(in ir, item) {
+            put_wire_declaration(inout text_out, in ir, item, in module);
         }
     }
     for i in 0..ir.funs.len() {
@@ -859,7 +988,7 @@ fn put_c_string_slice(
 
 // The integer a declared type's value holds in Vesper, which has no
 // pointer-sized `repr`.
-fn carrier_repr(scalar: SysScalar) -> SysScalar {
+pub fn carrier_repr(scalar: SysScalar) -> SysScalar {
     match scalar {
         SysScalar::YcUsize => SysScalar::YcU64,
         SysScalar::YcIsize => SysScalar::YcI64,
@@ -882,6 +1011,10 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsSlice | Passing::PsPointer | Passing::PsNullablePointer => {
                 put(inout text_out, lend(param));
                 put_name(inout text_out, in ir, param.name);
+            },
+            Passing::PsStruct => {
+                put(inout text_out, lend(param));
+                put_wire_local(inout text_out, in ir, param.name);
             },
             Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
             Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
@@ -1089,6 +1222,16 @@ fn put_total_body(
     put(inout text_out, "    ");
     let from = library_result(in ir, fun);
     let to = ok_type(in ir, fun);
+    let written = writes_structs(in ir, fun);
+    let unit = match to {
+        Spelled::SpUnit => true,
+        _ => false,
+    };
+    if written && !unit {
+        put(inout text_out, "let ");
+        put(inout text_out, VALUE_LOCAL);
+        put(inout text_out, " = ");
+    }
     match to {
         Spelled::SpFlags(item) => put_flags_value(inout text_out, in ir, fun, item, in module),
         Spelled::SpValidEnum(item) => put_enum_match(inout text_out, in ir, fun, item, in module),
@@ -1104,7 +1247,17 @@ fn put_total_body(
             }
         },
     }
-    put(inout text_out, "\n");
+    if written {
+        put(inout text_out, ";\n");
+        put_write_backs(inout text_out, in ir, fun);
+        if !unit {
+            put(inout text_out, "    ");
+            put(inout text_out, VALUE_LOCAL);
+            put(inout text_out, "\n");
+        }
+    } else {
+        put(inout text_out, "\n");
+    }
 }
 
 // The body of a wrapper with an error contract.
@@ -1127,6 +1280,7 @@ fn put_checked_body(
     put(inout text_out, " = ");
     put_call(inout text_out, in ir, fun, in module);
     put(inout text_out, ";\n");
+    put_write_backs(inout text_out, in ir, fun);
     if reads_errno(fun.contract) {
         put(inout text_out, "    let ");
         put(inout text_out, CODE_LOCAL);
@@ -1254,6 +1408,7 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
             match kind {
                 Passing::PsSlice
                 | Passing::PsPointer
+                | Passing::PsStruct
                 | Passing::PsNullablePointer
                 | Passing::PsCStr
                 | Passing::PsCWStr => put(inout text_out, lend(param)),
@@ -1274,6 +1429,11 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                     put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
                     put(inout text_out, "]");
                 },
+                Passing::PsStruct => put_name(
+                    inout text_out,
+                    in ir,
+                    struct_at(in ir, struct_item(in ir, param.ty)).name,
+                ),
                 Passing::PsCStr => put(inout text_out, "CStr"),
                 Passing::PsCWStr => put(inout text_out, "CWStr"),
                 Passing::PsEnum | Passing::PsFlags => put_name(
@@ -1298,6 +1458,7 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
         put(inout text_out, " eff [Ffi[");
         text_out.extend(in module);
         put(inout text_out, "]] {\n");
+        put_wire_locals(inout text_out, in ir, fun, in module);
         put_c_strings(inout text_out, in ir, fun);
         put_lengths(inout text_out, in ir, fun);
         if total {
