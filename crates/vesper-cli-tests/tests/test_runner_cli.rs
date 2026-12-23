@@ -997,3 +997,40 @@ test {
     );
     assert_eq!(String::from_utf8_lossy(&test.stdout).trim(), "7");
 }
+
+const GHOST_MAKER: &str = "fn made() -> ghost u64 {\n    7\n}\n";
+
+const GHOST_READING_TEST: &str = "test {\n    fn test_reads_ghost() -> bool {\n        let ghost value = made();\n        value == 7\n    }\n\n    fn test_sees_the_value() -> bool {\n        let ghost value = made();\n        value != 8\n    }\n}\n";
+
+const GHOST_READING_HELPER: &str = "pub fn helper() -> bool {\n    let ghost value = made();\n    value == 7\n}\n\ntest {\n    fn test_calls_helper() -> bool {\n        let ghost value = made();\n        helper() && value == 7\n    }\n}\n";
+
+// A `test` block with ghost code reads ghost values. The code it calls does
+// not: `check` refuses that read, and so does the test run.
+#[test]
+fn only_test_blocks_read_ghost_values() {
+    let reading = format!("{GHOST_MAKER}\n{GHOST_READING_TEST}");
+    let leaking = format!("{GHOST_MAKER}\n{GHOST_READING_HELPER}");
+    let manifest = "[package]\nname = \"@test/ghost\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    let temp = Temp::new(&[
+        ("one.ves", &reading),
+        ("leak.ves", &leaking),
+        ("reading/Loom.toml", manifest),
+        ("reading/src/lib.ves", &reading),
+        ("leaking/Loom.toml", manifest),
+        ("leaking/src/lib.ves", &leaking),
+    ]);
+    for target in ["one.ves", "reading"] {
+        let out = vesper(&temp.0, &["test", target, "--json"]);
+        let report = parse_json(&out);
+        assert!(out.status.success(), "{target}: {report}");
+        assert_eq!(report["total"], 2, "{target}: {report}");
+    }
+    for target in ["leak.ves", "leaking"] {
+        let out = vesper(&temp.0, &["test", target]);
+        assert!(!out.status.success(), "{target}");
+        let out = vesper(&temp.0, &["check", target]);
+        assert!(!out.status.success(), "{target}");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("E1597"), "{target}: {text}");
+    }
+}
