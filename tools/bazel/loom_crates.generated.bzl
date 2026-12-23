@@ -194,6 +194,7 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:engine_package",
                 "//crates/vesper-flux:kafka_package",
                 "//crates/vesper-flux:port_package",
+                "//crates/vesper-flux:pulse_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
