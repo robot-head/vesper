@@ -72,9 +72,12 @@ from `lazy` constructors.
 
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
-variant of the enum forces its scrutinee first. Forcing recurses, so its stack
-depth grows with the chain it walks: the `!` marker is checked and unused. The
-forced value replaces the scrutinee by value, so the match consumes it, and
+variant of the enum forces its scrutinee first. A force takes constant stack
+where one lazy value is another's body, and where a body is a `match` of its
+`!` child: that child is forced before the body runs, with the variants that
+wait for it on a heap list, where Section 13.4 reverses pointers in place. A
+body that forces a lazy value anywhere else recurses. The forced value replaces
+the scrutinee by value, so the match consumes it, and
 `match inout`, `if let`, a match on a borrowed value and a nested pattern of
 such an enum are refused.
 There is no lock on the cell and no overwrite in place. An enum with lazy
