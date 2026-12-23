@@ -55,6 +55,14 @@ use @vesper/check-core-typing::methods::{
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, OUT_STORAGE, SEQUENCE_IS_EMPTY};
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    empty_slots,
+    push_slot,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at};
 use @vesper/check-data::world::{Variant, constructor};
@@ -632,9 +640,8 @@ fn borrowed_param_site(
 ) -> bool {
     let (lo, hi) = function_at(in spans, at);
     let mut link = first_param(in spans, name);
-    while link != NONE64 {
-        let i = link;
-        link = u64_at(in spans.param_links, i);
+    while let Option::Some(i) = link {
+        link = slot_row(in spans.param_links, i);
         let start = u64_at(in spans.param_starts, i);
         if start < lo || start > hi || !marked(in user, wrapping_u32(i)) {
             continue;
@@ -668,9 +675,8 @@ fn lent_param(
 ) -> bool {
     let (lo, hi) = function_at(in spans, at);
     let mut link = first_param(in spans, name);
-    while link != NONE64 {
-        let i = link;
-        link = u64_at(in spans.param_links, i);
+    while let Option::Some(i) = link {
+        link = slot_row(in spans.param_links, i);
         let start = u64_at(in spans.param_starts, i);
         if start < lo || start > hi || !marked(in user, wrapping_u32(i)) {
             continue;
@@ -4432,8 +4438,8 @@ fn loop_place_findings_with_buffers(
 struct FunctionSpans {
     rows: ChunkSeq[u64],
     index: SpanIndex,
-    param_heads: ChunkSeq[u64],
-    param_links: ChunkSeq[u64],
+    param_heads: RowSlots,
+    param_links: RowSlots,
     param_starts: ChunkSeq[u64],
 }
 
@@ -4442,33 +4448,30 @@ fn function_spans(in ck: Ck) -> FunctionSpans {
     let index = index_spans(in rows, SPAN_WIDTH);
     // Index the original parameter ids, including non-user parameters.
     // Filter by binding site before materializing a ParamSig in the walk.
-    let mut heads = ChunkSeq::new[u64]();
-    let mut links = ChunkSeq::new[u64]();
+    let mut heads = empty_slots(0);
+    let mut links = empty_slots(0);
     let mut starts = ChunkSeq::new[u64]();
     for i in 0..ck.params.len() {
         let p = ck.param(i);
         starts.push(p.start);
+        push_slot(inout links);
         if p.name == NONE32 {
-            links.push(NONE64);
             continue;
         }
         let key = widen_u64(p.name);
-        while heads.len() <= key {
-            heads.push(NONE64);
+        while slot_count(in heads) <= key {
+            push_slot(inout heads);
         }
-        links.push(u64_at(in heads, key));
-        let _ = heads.try_set(key, i);
+        if let Option::Some(earlier) = slot_row(in heads, key) {
+            set_slot(inout links, i, earlier);
+        }
+        set_slot(inout heads, key, i);
     }
     FunctionSpans { rows, index, param_heads: heads, param_links: links, param_starts: starts }
 }
 
-fn first_param(in spans: FunctionSpans, name: u32) -> u64 {
-    let key = widen_u64(name);
-    if key < spans.param_heads.len() {
-        u64_at(in spans.param_heads, key)
-    } else {
-        NONE64
-    }
+fn first_param(in spans: FunctionSpans, name: u32) -> Option[u64] {
+    slot_row(in spans.param_heads, widen_u64(name))
 }
 
 // Return the first match even when generated functions overlap.
@@ -4701,11 +4704,11 @@ fn names_binding(
 // that shadows one of the same name.
 fn is_param_site(in spans: FunctionSpans, name: u32, site: u64) -> bool {
     let mut i = first_param(in spans, name);
-    while i != NONE64 {
-        if u64_at(in spans.param_starts, i) == site {
+    while let Option::Some(param) = i {
+        if u64_at(in spans.param_starts, param) == site {
             return true;
         }
-        i = u64_at(in spans.param_links, i);
+        i = slot_row(in spans.param_links, param);
     }
     false
 }
