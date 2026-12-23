@@ -13,6 +13,16 @@
 // loans, effects and literal typing are checked elsewhere; the clean
 // corpus needs none of them for its expression types.
 
+use @vesper/check-data::id_slots::{
+    IdSlots,
+    clear_id,
+    copy_ids,
+    empty_ids,
+    grow_ids,
+    id_at,
+    push_id,
+    set_id,
+};
 use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap};
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD,
@@ -799,10 +809,10 @@ pub struct Ck {
     pat_extras: ChunkSeq[PatX],
     exs: ChunkSeq[Ex],
     // Reverse chains of name expressions keyed by interned symbol.
-    name_heads: ChunkSeq[u32],
-    name_previous: ChunkSeq[u32],
-    field_parents: ChunkSeq[u32],
-    callee_calls: ChunkSeq[u32],
+    name_heads: IdSlots,
+    name_previous: IdSlots,
+    field_parents: IdSlots,
+    callee_calls: IdSlots,
     ex_bounds: ChunkSeq[ExprBounds],
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
@@ -944,7 +954,7 @@ pub struct Ck {
     // expression id -> recorded type, or NONE32
     ex_types: ChunkSeq[u32],
     // Resolved root types for direct field receivers, outside the `T` rows.
-    field_base_types: ChunkSeq[u32],
+    field_base_types: IdSlots,
     // Mutable places and calls that do not borrow, tracked separately.
     frozen_facts: ChunkSeq[u8],
     // The checker diagnoses an unknown selector without entering its
@@ -952,7 +962,7 @@ pub struct Ck {
     rejected_clauses: ChunkSeq[u32],
     // Resolved operation signature of a labelled capability callee. Its
     // receiver is a label, so argument zero is operation parameter zero.
-    labeled_ops: ChunkSeq[u32],
+    labeled_ops: IdSlots,
     // expression id -> the binder start of the binding a name or place root
     // resolves to (`NONE64`: unresolved)
     ex_sites: ChunkSeq[u64],
@@ -1149,10 +1159,10 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         pats: pats_clone_in_heap(in ck.pats),
         pat_extras: pat_x_rows_clone(in ck.pat_extras.as_slice()),
         exs: ex_rows_clone(in ck.exs.as_slice()),
-        name_heads: copy_seq[u32](in ck.name_heads),
-        name_previous: copy_seq[u32](in ck.name_previous),
-        field_parents: copy_seq[u32](in ck.field_parents),
-        callee_calls: copy_seq[u32](in ck.callee_calls),
+        name_heads: copy_ids(in ck.name_heads),
+        name_previous: copy_ids(in ck.name_previous),
+        field_parents: copy_ids(in ck.field_parents),
+        callee_calls: copy_ids(in ck.callee_calls),
         ex_bounds: expr_bounds_rows_clone(in ck.ex_bounds.as_slice()),
         kids: copy_seq[u32](in ck.kids),
         field_names: copy_seq[u32](in ck.field_names),
@@ -1219,10 +1229,10 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         env: bind_rows_clone(in ck.env.as_slice()),
         bounds: bounds_clone(in ck.bounds),
         ex_types: copy_seq[u32](in ck.ex_types),
-        field_base_types: copy_seq[u32](in ck.field_base_types),
+        field_base_types: copy_ids(in ck.field_base_types),
         frozen_facts: copy_seq[u8](in ck.frozen_facts),
         rejected_clauses: copy_seq[u32](in ck.rejected_clauses),
-        labeled_ops: copy_seq[u32](in ck.labeled_ops),
+        labeled_ops: copy_ids(in ck.labeled_ops),
         ex_sites: copy_seq[u64](in ck.ex_sites),
         region_ops: copy_seq[u64](in ck.region_ops),
         check_rewind_moves: ck.check_rewind_moves,
@@ -1618,10 +1628,10 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         pats: pats_dummy(),
         pat_extras: ChunkSeq::new[PatX](),
         exs: ChunkSeq::new[Ex](),
-        name_heads: ChunkSeq::new[u32](),
-        name_previous: ChunkSeq::new[u32](),
-        field_parents: ChunkSeq::new[u32](),
-        callee_calls: ChunkSeq::new[u32](),
+        name_heads: empty_ids(0),
+        name_previous: empty_ids(0),
+        field_parents: empty_ids(0),
+        callee_calls: empty_ids(0),
         ex_bounds: ChunkSeq::new[ExprBounds](),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
@@ -1688,10 +1698,10 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         env: ChunkSeq::new[Bind](),
         bounds: bounds_new(),
         ex_types: ChunkSeq::new[u32](),
-        field_base_types: ChunkSeq::new[u32](),
+        field_base_types: empty_ids(0),
         frozen_facts: ChunkSeq::new[u8](),
         rejected_clauses: ChunkSeq::new[u32](),
-        labeled_ops: ChunkSeq::new[u32](),
+        labeled_ops: empty_ids(0),
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         check_rewind_moves: false,
@@ -1988,26 +1998,24 @@ fn index_uses(inout ck: Ck) {
         }
     }
     for i in 0..ck.exs.len() {
-        ck.field_parents.push(NONE32);
-        ck.callee_calls.push(NONE32);
+        push_id(inout ck.field_parents, Option::None);
+        push_id(inout ck.callee_calls, Option::None);
     }
     for i in 0..ck.exs.len() {
         let id = n32(i);
         let kind = ck.ex_kind(id);
         let x = ck.ex_x(id);
-        let mut previous = NONE32;
+        let mut previous: Option[u32] = Option::None;
         if kind == E_NAME && x != NONE32 {
-            while ck.name_heads.len() <= w(x) {
-                ck.name_heads.push(NONE32);
-            }
-            previous = u32_at(in ck.name_heads, w(x));
-            let _ = ck.name_heads.try_set(w(x), id);
-        } else if kind == E_FIELD && ck.field_parents.try_get(w(x)) == Option::Some(NONE32) {
-            let _ = ck.field_parents.try_set(w(x), id);
-        } else if kind == E_CALL && ck.callee_calls.try_get(w(x)) == Option::Some(NONE32) {
-            let _ = ck.callee_calls.try_set(w(x), id);
+            grow_ids(inout ck.name_heads, w(x) +% 1);
+            previous = id_at(in ck.name_heads, w(x));
+            set_id(inout ck.name_heads, w(x), id);
+        } else if kind == E_FIELD && id_at(in ck.field_parents, w(x)).is_none() {
+            set_id(inout ck.field_parents, w(x), id);
+        } else if kind == E_CALL && id_at(in ck.callee_calls, w(x)).is_none() {
+            set_id(inout ck.callee_calls, w(x), id);
         }
-        ck.name_previous.push(previous);
+        push_id(inout ck.name_previous, previous);
     }
 }
 
@@ -2051,9 +2059,9 @@ fn push_ex(
     }
     ck.exs.push(ex);
     ck.ex_types.push(NONE32);
-    ck.field_base_types.push(NONE32);
+    push_id(inout ck.field_base_types, Option::None);
     ck.frozen_facts.push(FROZEN_UNKNOWN);
-    ck.labeled_ops.push(NONE32);
+    push_id(inout ck.labeled_ops, Option::None);
     ck.ex_sites.push(NONE64);
     ck.shared_view_args.push(false);
     id
@@ -11123,7 +11131,7 @@ fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, e: u32, ex: Ex) -> u32 
     }
     let sig = ck.fsig(op);
     let marked = ck.frozen_facts.try_set(w(ex.x), FROZEN_CAPABILITY_CALLEE);
-    let resolved = ck.labeled_ops.try_set(w(ex.x), op);
+    set_id(inout ck.labeled_ops, w(ex.x), op);
     let mut types: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for j in 0..w(cap.arg_count) {
         types.push(u32_at(in ck.inst_args, add(w(cap.arg_start), j)));
@@ -11873,9 +11881,9 @@ fn clear_expression_facts(
 ) {
     for e in w(first)..limit {
         let ok = ck.ex_types.try_set(e, NONE32);
-        let cleared = ck.field_base_types.try_set(e, NONE32);
+        clear_id(inout ck.field_base_types, e);
         let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
-        let cleared_op = ck.labeled_ops.try_set(e, NONE32);
+        clear_id(inout ck.labeled_ops, e);
         let cleared_view = ck.shared_view_args.try_set(e, false);
     }
 }
@@ -12370,7 +12378,7 @@ test {
         for i in 0..4 {
             let id = push_ex(inout ck, blank(E_NAME, i, i +% 1));
             let _ = ck.ex_types.try_set(w(id), id);
-            let _ = ck.field_base_types.try_set(w(id), id);
+            set_id(inout ck.field_base_types, w(id), id);
             let _ = ck.frozen_facts.try_set(w(id), FROZEN_MUTABLE_PLACE);
             let _ = ck.shared_view_args.try_set(w(id), true);
         }
@@ -12378,8 +12386,13 @@ test {
         for i in 0..4 {
             let cleared = i == 1 || i == 2;
             let ty = if cleared { NONE32 } else { n32(i) };
+            let base_ty = if cleared {
+                Option::None
+            } else {
+                Option::Some(n32(i))
+            };
             if u32_at(in ck.ex_types, i) != ty
-                || u32_at(in ck.field_base_types, i) != ty
+                || id_at(in ck.field_base_types, i) != base_ty
                 || (u8_at(in ck.frozen_facts, i) == FROZEN_UNKNOWN) != cleared
                 || ck.shared_view_args.try_get(i).unwrap_or(false) == cleared
             {

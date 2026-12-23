@@ -55,6 +55,7 @@ use @vesper/check-core-typing::moves::{moves_exact, moves_find, moves_len, moves
 use @vesper/check-core-typing::opfacts::place_base;
 use @vesper/check-core-typing::regions::{region_declared, watermark_label};
 use @vesper/check-core-typing::vectors::is_isa_profile_handler;
+use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD,
     OUT_INITIALIZE,
@@ -566,8 +567,11 @@ pub fn iterated_place(in ck: Ck, e: u32) -> u32 {
 pub fn mention_place(in ck: Ck, e: u32) -> u32 {
     let mut at = e;
     loop {
-        let parent = field_parent(in ck, at);
-        if parent == NONE32 || is_callee(in ck, parent) {
+        let parent = match field_parent(in ck, at) {
+            Option::Some(found) => found,
+            Option::None => return at,
+        };
+        if is_callee(in ck, parent) {
             return at;
         }
         at = parent;
@@ -587,14 +591,14 @@ pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
     true
 }
 
-// The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.
-fn field_parent(in ck: Ck, e: u32) -> u32 {
-    ck.field_parents.try_get(widen_u64(e)).unwrap_or(NONE32)
+// The expression whose field `x` is `e` (an `E_FIELD`), if any.
+fn field_parent(in ck: Ck, e: u32) -> Option[u32] {
+    id_at(in ck.field_parents, widen_u64(e))
 }
 
 // Whether a call takes the expression `e` as its callee (a method call).
 fn is_callee(in ck: Ck, e: u32) -> bool {
-    ck.callee_calls.try_get(widen_u64(e)).unwrap_or(NONE32) != NONE32
+    id_at(in ck.callee_calls, widen_u64(e)).is_some()
 }
 
 // Whether the body `start..end` of a `for` over the place `e` may touch
@@ -635,10 +639,10 @@ fn loop_place_touched_with_buffers(
             if depth >= path.len() {
                 return true;
             }
-            let parent = field_parent(in ck, at);
-            if parent == NONE32 {
-                return true;
-            }
+            let parent = match field_parent(in ck, at) {
+                Option::Some(found) => found,
+                Option::None => return true,
+            };
             if ck.ex(parent).y != u32_at(in path, depth) {
                 if is_callee(in ck, parent) {
                     return true;
@@ -757,15 +761,12 @@ pub fn place_root(in ck: Ck, e: u32) -> u32 {
 
 // Whether an expression inside `start..end` names the binding `root`.
 pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
-    let mut i = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if i == NONE32 {
-            break;
-        }
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(i) = next {
         if ck.ex_start(i) >= start && ck.ex_end(i) <= end {
             return true;
         }
-        i = u32_at(in ck.name_previous, widen_u64(i));
+        next = id_at(in ck.name_previous, widen_u64(i));
     }
     false
 }
@@ -1693,13 +1694,10 @@ fn earlier_in_call(
 // same name (a sibling handler clause's continuation) does not count. An
 // unresolved name or site counts by name.
 fn names_binding_inside(in ck: Ck, root: u32, site: u64, start: u64, end: u64) -> bool {
-    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if next == NONE32 {
-            break;
-        }
-        let i = widen_u64(next);
-        next = u32_at(in ck.name_previous, i);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let i = widen_u64(use_id);
+        next = id_at(in ck.name_previous, i);
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
             continue;
@@ -2317,11 +2315,13 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_CAPABILITY_CALLEE {
         // A labelled operation and its qualified spelling have the same
         // abort behavior. A linear effect keeps the live watermark intact.
-        f = ck.labeled_ops.try_get(widen_u64(ex.x)).unwrap_or(NONE32);
-        if f == NONE32 {
-            st.ok = false;
-            return;
-        }
+        f = match id_at(in ck.labeled_ops, widen_u64(ex.x)) {
+            Option::Some(op) => op,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
         is_op = true;
         effectful = abortable_effect(in ck, ck.fsig(f).effect);
     } else if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
