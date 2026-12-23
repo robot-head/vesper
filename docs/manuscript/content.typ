@@ -11390,13 +11390,9 @@ The matrix below describes local properties of the listed models, not proofs of 
 
 The first column identifies each proof by its module under `lean/`. *A.2* refers to `MetatheoryAppendix.lean`, *A.3* to `VesperUnifiedTypeTheory.lean`, *MU* to `MetatheoryUnified.lean`, *MO* to its open-row extension `MetatheoryOpen.lean` (disambiguated from surface `U` / `O` notation), *OC* to `OrderedContexts.lean`, *RG* to `ResourceGrades.lean`, *LE* to `LinearExhaustionBridge.lean`, *GS* to `GeneratorStateSafety.lean`, *GD* to `GeneratorDelegation.lean`, *GE* to `GeneratorEffectTrace.lean`, and *GO* to `GeneratorOwnedPlaceIR.lean`. Only MU and MO concern the unified runtime.
 
-// `aspect manuscript verify` skips the resume-derived proofs and requires their rows to be marked.
-#let _unchecked-namespaces = ("Resumption.Vesper", "NativeFrames.Vesper")
-#let _unchecked-mark = text(weight: "bold", size: 7.5pt, fill: red.darken(30%))[Not currently checked]
-#let _matrix-citations(mark, module, ns, chapter: none, unchecked: false, ..names) = {
+#let _matrix-citations(mark, module, ns, chapter: none, ..names) = {
   let proofs = names.pos()
-  let unchecked = unchecked or _unchecked-namespaces.any(prefix => ns.starts-with(prefix))
-  metadata((module: module, theorems: proofs.map(name => ns + "." + name), chapter: chapter, unchecked: unchecked))
+  metadata((module: module, theorems: proofs.map(name => ns + "." + name), chapter: chapter))
   let label = text(fill: _accent, weight: "bold", mark)
   let citations = proofs.map(name => text(
     font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
@@ -11517,12 +11513,10 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 
 *Evidence for Chapter 1.* The following results have separate hypotheses. In particular, a byte trace must account for every machine access, and the lease model assumes a driver that implements its transition rules. The publication check also extracts the transaction from source and replays its correspondence proof.
 
-*The `ArenaCorrespondence` proofs about the resumption code generator are not currently checked.* They cover the `Resumption.Vesper` and `NativeFrames.Vesper` namespaces and the theorems that connect them to the arena checks. Their extractions and proofs do not match the current compiler sources, so `aspect manuscript verify` skips them (#link("https://github.com/robot-head/vesper/issues/9622")[issue 9622]). Their rows carry the mark _Not currently checked_. Read the scope in each marked row as what the proof is written to establish, not as a verified result.
-
-#let _evidence(module, unchecked: false, ..names) = [
+#let _evidence(module, ..names) = [
   #text(weight: "bold", size: 8pt, module)
   #linebreak()
-  #_matrix-citations("", module, "Vesper." + module, chapter: 1, unchecked: unchecked, ..names.pos())
+  #_matrix-citations("", module, "Vesper." + module, chapter: 1, ..names.pos())
 ]
 
 #table(
@@ -12220,7 +12214,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitter skips the callee and preserves the remaining SSA identifiers in order. The native function builder appends that vector to its argument table and creates the destination at the old end of the destination table.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "narrow", "header_exact", "bind_state", "state_transfer", "widen", "observe_exact", "transfer_exact", chapter: 1)],
   [For a stateful tail call with matching table lengths and representable indices, reading back the new destination recovers the intended block, arity, operation result and next state in both generated interpretations. The composition assumes that the frame has been pushed and the jump passes builder checks.],
-  [#_evidence("ArenaCorrespondence", "resume_linked", "routed_linked", "routed_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "resume_linked", "routed_linked", "routed_total")],
   [Given the two typed SSA inputs at each site, the transferred result and state yield the same answer and cumulative byte charge as the linked allocator for address-dependent schedules through success or first refusal. The inputs must still be related to compiled clause execution, and execution of the emitted jump remains to be proved.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "fresh_ids", "set_last", "fresh_first", "offset_index", "fresh_second", "fresh_pair", chapter: 1)],
   [With space for a fresh block and two parameters, both generated interpretations of the two consecutive insertions assign distinct new SSA identifiers. They preserve previous rows and never take the relocation loop.],
@@ -12228,7 +12222,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The new value rows record the requested types, destination and ordinals. The first and second parameter reads return the allocated identifiers and a third read returns the invalid sentinel.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "enter_exact", "jump_pair", chapter: 1)],
   [The two destination arguments pair the resumed result and state with their respective parameter identifiers. The intervening clause must keep the parameter coordinates and the value and parameter table prefixes through those two identifiers.],
-  [#_evidence("ArenaCorrespondence", "parameter_link", "routed_agree", "blocks_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "parameter_link", "routed_agree", "blocks_total")],
   [The same linked result, first refusal and cumulative charge hold for schedules with these block records. The proof takes the initial SSA values, requested types and intervening clause preservation as inputs. It still requires a proof of the builder checks and execution of the jumps.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "ready_iff", "valid_index", "accepted_value", "accepted_block", "rejected_value", "rejected_block", chapter: 1)],
   [The native builder is ready exactly when no error has been recorded and finalization has not occurred. Its generated value and block checks exclude both the invalid sentinel and indices outside their tables, assuming representable lengths.],
@@ -12238,13 +12232,13 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Given a ready builder, capacity and one predecessor row per existing block, allocating the entry adds exactly one SSA row to each per-block table. The two checked parameter insertions return the same fresh identifiers.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "live_range", "builder_param", "builder_read", "checked_jump", chapter: 1)],
   [Keeping the entry coordinates through the clause suffices for the two parameter reads and the generated jump checks when the builder is ready and its two input identifiers are valid.],
-  [#_evidence("ArenaCorrespondence", "guarded_link", "guarded_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "guarded_link", "guarded_total")],
   [Composing these checks and reads preserves the linked allocator’s answer and total work through success or the first refusal. The proof assumes the intervening clause preserves the parameter records and supplies the indicated typed inputs. The compiler must still establish these properties and connect the builder operations to encoded jumps and their execution.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "forward_jump", "blocked_jump", "invalid_operand", chapter: 1)],
   [For every representable vector of valid inputs and a ready builder with a valid target, the generated jump passes one destination, no result types and the appended argument table to instruction construction. A failed readiness, block or value check prevents that call.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "state_jump", "pending_operands", chapter: 1)],
   [For a stateful resumption, the submitted jump names the entry block and carries both parameter values in the required order.],
-  [#_evidence("ArenaCorrespondence", "submitted_link", "submissions_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "submitted_link", "submissions_total")],
   [The operands in these submitted instructions give the linked allocator’s result and cumulative work for arbitrary schedules with the indicated builder and SSA records. Submission alone does not establish successful instruction insertion or execution.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "mark_fields", "mark_done", "mark_more", "status_loop", "set_status", "mark_set", "marked_size", "ensure_layout", chapter: 1)],
   [Given a current block that can accept instructions and a status array whose length fits the counter, the generated layout check terminates. It appends the block if needed, grows the array and writes the requested status.],
@@ -12258,15 +12252,15 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For an in-range source block and room for another instruction, the emitted append operation records the fresh instruction identifier in that block, including when an earlier instruction or layout link needs updating.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "kept_param", "kept_enter", "inserted_jump", "stored_operands", chapter: 1)],
   [The block is marked filled. Reading the resulting jump from the instruction table recovers the submitted arguments and the destination’s parameter bindings.],
-  [#_evidence("ArenaCorrespondence", "insertion_link", "insertions_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "insertion_link", "insertions_total")],
   [Across arbitrary schedules of these builder sites, the stored jumps and the fuel companion agree on the allocator’s result, cursor and total work, including first refusal. The supplied SSA values, construction of each site and execution of the resulting machine branches remain separate obligations.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "access_at", "old_read", "new_read", "copied_count", "copied_prefix", "copied_value", chapter: 1)],
   [Moving a predecessor list of any valid length preserves the earlier pool and copies each original predecessor in order.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "pred_suffix", "pred_add", "pred_read", "registered", "registration_row", "registered_jump", chapter: 1)],
   [For a valid predecessor range and representable row length and pool start, the generated count increases by one. Reading each old predecessor returns its original identifier. The final predecessor is the fresh instruction stored by the jump.],
-  [#_evidence("ArenaCorrespondence", "direct_fits", "reply_slots", "direct_bounds", "direct_preds", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "direct_fits", "reply_slots", "direct_bounds", "direct_preds")],
   [A direct site starts with two distinct live value identifiers and a writable source block. Allocating a continuation provides the entry, both parameters and an empty predecessor list. The semantic transfer of the linked leaf’s reply updates only those two incoming identifiers.],
-  [#_evidence("ArenaCorrespondence", "direct_registration", "direct_link", "direct_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "direct_registration", "direct_link", "direct_total")],
   [Without any intervening clause instructions, the new block has exactly one predecessor, the stored jump. For arbitrary schedules of these direct sites the result, cursor and work agree with linked execution under the stated calling convention. This uses a semantic transfer from the reply to SSA. The machine implementation of that transfer remains to be proved.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "valid_frame", "block_frame", "arguments_frame", "fail_frame", "mark_frame", "make_inst_frame", "packed_frame", "push_frame", chapter: 1)],
   [The builder writes back only the fields selected by each call. For validation, failure, status changes, instruction creation and operand packing, those writes reconstruct the full returned record.],
@@ -12286,7 +12280,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For representable table sizes the actual generated operand reader recovers every argument in order. Binary emission preserves the opcode, uses the left operand’s type and links the result to the instruction in the source block.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "clause_exact", "clause_frame", chapter: 1)],
   [Any finite sequence of these straight-line operations preserves the continuation’s parameters. Each argument is checked against the values available at its own step, including earlier results.],
-  [#_evidence("ArenaCorrespondence", "clause_bounds", "clause_link", "clauses_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "clause_bounds", "clause_link", "clauses_total")],
   [For these intervening clauses, allocation of the entry block, instruction generation and stored continuation jump compose across schedules under the stated bounds. This still requires the two SSA values at the call site to denote the allocator result and next cursor.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "choose_word", "read_word", "zero_remainder", chapter: 1)],
   [The generated machine selectors classify the stored 64-bit arithmetic instruction as addition, subtraction or unsigned remainder. The SSA interpretation reads both argument identifiers and rejects remainder by zero.],
@@ -12296,7 +12290,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For live operands and enough table space the generated instructions compute the remainder, any required padding, address and new cursor. These facts hold for all nonzero alignments, including values that are not powers of two.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer.Preserved", "trans", chapter: 1)],
   [The builder and earlier SSA values stay valid throughout successive emissions.],
-  [#_evidence("ArenaCorrespondence", "computed_dispatch", "dynamic_words", "dynamic_link", "computed_layout", "computed_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "computed_dispatch", "dynamic_words", "dynamic_link", "computed_layout", "computed_total")],
   [With five instruction slots available and live 64-bit inputs, including a zero value, the interpreted operations agree with the emitted linear handler and linked leaf on arbitrary finite schedules. The result includes padding and charge on success and the exact prefix on refusal. This uses semantic branch decisions, option construction and integer operations after instruction selection. Their encoding and the connection between this emission order and the compiler’s clause traversal remain to be proved.],
   [#_matrix-citations("", "ArenaCorrespondence", "Vesper.ArenaClif", "symbolic", "emitted_result", "linked_words", chapter: 1)],
   [For every input and initial frame, the emitted optimized allocator CLIF returns the same status, tag and three payload words as both linked symbols. Replay checks the division guard, jump arguments, aligned stack accesses, refusal path and output stores. It assumes disjoint stack slots and a writable four-word destination.],
@@ -12330,7 +12324,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted comparison builder records the condition code, both argument identifiers and the byte result type, and rejects an unknown condition. The proof reads the stored row and both operand types, then checks the 64-bit register and immediate selectors.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "guard_step", "safe_remainder", "checked_padding", "checked_bounds", chapter: 1)],
   [Equality instructions test alignment before division and select padding. Unsigned comparisons detect overflow of the address and the cursor and enforce the limit in short-circuit order. Each step preserves the earlier live SSA values.],
-  [#_evidence("ArenaCorrespondence", "guarded_words", "comparisons_link", "guarded_layout", "comparisons_total", unchecked: true)],
+  [#_evidence("ArenaCorrespondence", "guarded_words", "comparisons_link", "guarded_layout", "comparisons_total")],
   [With eleven instruction slots and live inputs, the comparison and arithmetic emissions agree with the extracted handler and linked leaf for arbitrary finite schedules, including the first refusal and accumulated charge. This interprets the selected operations, branches and option construction. The proof still needs to derive this order from the compiler’s clause traversal and relate the allocated locations to these identifiers.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Transfer", "forward_branch", "branch_run", "branch_fuel", "register_size", "branch_build", "branch_exact", chapter: 1)],
   [The emitted conditional branch builder validates the condition, both targets and both argument vectors. Its executable blocks and fuel functions agree on insertion and register a shared destination once.],
