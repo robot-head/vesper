@@ -3487,7 +3487,7 @@ Tier C runs components through `vesper-script-sandbox` (`packages/vesper-tool-sc
 === 11.8 Portable OS Abstractions: Paths, Text Encoding, Filesystems, and Linear Processes
 <ch-10-8>
 
-Cross-platform scripts routinely break on four OS seams: non-UTF-8 or unpaired-surrogate paths, `MAX_PATH` and sharing locks on Windows, non-atomic file writes across crashes, and orphaned grandchild processes or pipe deadlocks. Vesper's standard scripting packages (`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`) handle these seams in pure Vesper over minimal platform `.vsys` bindings (`env-@OS@.vsys`, `fs-@OS@-@ARCH@.vsys`, `process-@OS@.vsys`).
+Cross-platform scripts routinely break on four OS seams: non-UTF-8 or unpaired-surrogate paths, `MAX_PATH` and sharing locks on Windows, non-atomic file writes across crashes, and orphaned grandchild processes or pipe deadlocks. Vesper's standard scripting packages (`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`) handle these seams in pure Vesper over minimal platform `.vsys` bindings (`sys/os.vsys` in `env` and `fs`, `process-@OS@.vsys` in `process`).
 
 ==== WTF-8 `OsStr` Representation and Extended-Length Path Normalization
 
