@@ -12,7 +12,6 @@ use @vesper/cranelift-native::api::{
     DataId,
     FuncId,
     Module,
-    SigId,
     Value,
     append_block_params_for_function_params,
     block_param,
@@ -21,8 +20,8 @@ use @vesper/cranelift-native::api::{
     cc_ult,
     create_block,
     create_stack_slot,
-    data_define,
     data_new,
+    data_zeroinit,
     declare_data,
     declare_function,
     define_data,
@@ -51,6 +50,9 @@ use @vesper/cranelift-native::api::{
     switch_to_block,
     ty_i32,
     ty_i64,
+    vals1,
+    vals2,
+    vals3,
 };
 use @vesper/cranelift-native::clif_fork::{SCOPE_JOIN_SYMBOL, SCOPE_SPAWN_SYMBOL};
 
@@ -90,48 +92,46 @@ fn import_c(inout m: Module, name: Str, params: u64, narrow_at: u64, wide: bool)
     }
 }
 
-fn scope_signature(inout m: Module, params: u64, returns: bool) -> SigId {
-    let sig = sig_new(inout m, call_conv_default());
-    for _ in 0..params {
-        sig_param(inout m, sig, ty_i64());
-    }
-    if returns {
-        sig_return(inout m, sig, ty_i64());
-    }
-    sig
-}
-
-fn live_counter(inout m: Module) -> Option[DataId] {
-    let id = declare_data(inout m, in LIVE_COUNTER.as_bytes(), linkage_local(), true);
-    let mut data = match data_new() {
-        Option::Some(data) => data,
-        Option::None => return Option::None,
-    };
-    let mut zero = ChunkSeq::new[u8]();
-    zero.resize(WORD_BYTES, 0);
-    data_define(inout data, in zero.as_slice());
-    if define_data(inout m, id, sink data) {
-        Option::Some(id)
-    } else {
-        Option::None
-    }
-}
-
 // Adds `delta` to the live threads and answers the count before.
-fn count_live(inout b: Builder, in m: Module, live: DataId, delta: i64) -> Value {
+fn count_live(inout b.{raw}: Builder, in m: Module, live: DataId, delta: i64) -> Value {
     let data = import_data(inout b, in m, live);
     let address = ins_symbol_value(inout b, ty_i64(), data);
     let amount = ins_iconst(inout b, ty_i64(), delta);
     ins_atomic_rmw(inout b, ATOMIC_ADD, ty_i64(), mem_trusted(), address, amount)
 }
 
-fn call(inout b: Builder, in m: Module, func: FuncId, in args: Slice[u32]) -> u32 {
+fn call(inout b.{raw}: Builder, in m: Module, func: FuncId, in args: Slice[u32]) -> u32 {
     let target = import_function(inout b, in m, func);
     ins_call(inout b, target, in args)
 }
 
+// `CreateThread`'s arguments: no security attributes, the default stack,
+// the entry, its argument, the flags and no thread id.
+fn thread_args(zero: Value, entry: Value, ctx: Value, flags: Value) -> ChunkSeq[u32] {
+    let mut args = vals3(zero, zero, entry);
+    args.push(ctx.id);
+    args.push(flags.id);
+    args.push(zero.id);
+    args
+}
+
+// `pthread_create`'s arguments: the handle's address, no attributes, the
+// entry and its argument.
+fn posix_args(handle: Value, zero: Value, entry: Value, ctx: Value) -> ChunkSeq[u32] {
+    let mut args = vals3(handle, zero, entry);
+    args.push(ctx.id);
+    args
+}
+
+fn no_values() -> ChunkSeq[u32] {
+    ChunkSeq::new[u32]()
+}
+
 fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
-    let sig = scope_signature(inout m, 2, true);
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    sig_param(inout m, sig, ty_i64());
+    sig_return(inout m, sig, ty_i64());
     let id = declare_function(inout m, in SCOPE_SPAWN_SYMBOL.as_bytes(), linkage_local(), sig);
     let start = if windows {
         import_c(inout m, "CreateThread", CREATE_THREAD_PARAMS, CREATE_THREAD_FLAGS_AT, true)
@@ -157,14 +157,9 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
 
     switch_to_block(inout b, room);
     let zero = ins_iconst(inout b, ty_i64(), 0);
-    let mut args = ChunkSeq::new[u32]();
     if windows {
-        args.push(zero.id);
-        args.push(zero.id);
-        args.push(body.id);
-        args.push(ctx.id);
-        args.push(ins_iconst(inout b, ty_i32(), 0).id);
-        args.push(zero.id);
+        let flags = ins_iconst(inout b, ty_i32(), 0);
+        let args = thread_args(zero, body, ctx, flags);
         let _ = call(inout b, in m, start, in args.as_slice());
         let handle = inst_result(inout b, 0);
         ins_brif0(inout b, handle, started, failed);
@@ -173,10 +168,7 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
     } else {
         let slot = create_stack_slot(inout b, wrapping_u32(WORD_BYTES), WORD_ALIGN_SHIFT);
         let address = ins_stack_addr(inout b, ty_i64(), slot, 0);
-        args.push(address.id);
-        args.push(zero.id);
-        args.push(body.id);
-        args.push(ctx.id);
+        let args = posix_args(address, zero, body, ctx);
         let _ = call(inout b, in m, start, in args.as_slice());
         let status = inst_result(inout b, 0);
         ins_brif0(inout b, status, failed, started);
@@ -198,7 +190,8 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
 }
 
 fn define_join(inout m: Module, live: DataId, windows: bool) -> bool {
-    let sig = scope_signature(inout m, 1, false);
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
     let id = declare_function(inout m, in SCOPE_JOIN_SYMBOL.as_bytes(), linkage_local(), sig);
     let wait = if windows {
         import_c(inout m, "WaitForSingleObject", WAIT_PARAMS, WAIT_TIME_AT, false)
@@ -218,25 +211,22 @@ fn define_join(inout m: Module, live: DataId, windows: bool) -> bool {
     switch_to_block(inout b, entry);
     let _ = append_block_params_for_function_params(inout b, entry);
     let handle = block_param(inout b, entry, 0);
-    let mut args = ChunkSeq::new[u32]();
-    args.push(handle.id);
-    if windows {
-        args.push(ins_iconst(inout b, ty_i32(), WAIT_FOREVER).id);
+    let limit = if windows {
+        ins_iconst(inout b, ty_i32(), WAIT_FOREVER)
     } else {
-        args.push(ins_iconst(inout b, ty_i64(), 0).id);
-    }
+        ins_iconst(inout b, ty_i64(), 0)
+    };
+    let args = vals2(handle, limit);
     let _ = call(inout b, in m, wait, in args.as_slice());
     match close {
         Option::Some(close) => {
-            let mut handles = ChunkSeq::new[u32]();
-            handles.push(handle.id);
+            let handles = vals1(handle);
             let _ = call(inout b, in m, close, in handles.as_slice());
         },
         Option::None => {},
     }
     let _ = count_live(inout b, in m, live, -1);
-    let nothing = ChunkSeq::new[u32]();
-    ins_return(inout b, in nothing.as_slice());
+    ins_return(inout b, in no_values().as_slice());
     seal_all_blocks(inout b);
     define_function(inout m, id, sink b)
 }
@@ -248,9 +238,14 @@ pub fn define_scope_runtime(inout m: Module, windows: bool) -> bool {
         Option::None => return true,
         Option::Some(_) => {},
     }
-    let live = match live_counter(inout m) {
-        Option::Some(live) => live,
+    let live = declare_data(inout m, in LIVE_COUNTER.as_bytes(), linkage_local(), true);
+    let mut data = match data_new() {
+        Option::Some(data) => data,
         Option::None => return false,
     };
+    data_zeroinit(inout data, WORD_BYTES);
+    if !define_data(inout m, live, sink data) {
+        return false;
+    }
     define_spawn(inout m, live, windows) && define_join(inout m, live, windows)
 }

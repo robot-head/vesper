@@ -105,13 +105,14 @@ wait for each other need fewer in flight. The pair runs in order instead
 when a closure can leave the scope other than by returning, such as a
 `raise` handled outside it, when the second reads a value the first
 computes, or when a handler with state outside the scope serves an
-operation inside it. Constant-time, instrumented and verified builds, the
-evaluator and single-threaded Wasm also use the serial schedule. Siblings may share reads
-and write disjoint fields or slices. For example, with a shared immutable
-`mid`, two arms can pass `out s[0..mid]` and `out s[mid..s.len()]` to
-functions that initialize the entire slice with `fill`. The descriptor
-already exists. Its length is available while its elements are write-only.
-A conditional `try_set` cannot prove complete initialization.
+operation inside it. Constant-time, instrumented and verified builds,
+the evaluator and single-threaded Wasm also use the serial schedule, and
+an unoptimized build can. Siblings may share reads and write disjoint
+fields or slices. For example, with a shared immutable `mid`, two arms
+can pass `out s[0..mid]` and `out s[mid..s.len()]` to functions that
+initialize the entire slice with `fill`. The descriptor already exists.
+Its length is available while its elements are write-only. A conditional
+`try_set` cannot prove complete initialization.
 
 For two shared `u64` parameters `x` and `y`, the true branch of
 `if x <= y` permits parallel `inout` loans of `s[0..x]` and
