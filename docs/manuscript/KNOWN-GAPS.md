@@ -53,10 +53,11 @@ and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
 update two sibling fields. `FunctionalBehavior`
 proves facts about small models of capture scaling and constructor hole
-containment (`[T-HoleFill]`), apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
-work and span grades, skew usage grades), `@vesper/check-dyn` (type
-substitution for function objects) and `@vesper/check-fip` (hole ages) state
-these rules with their own tests, and the compiler calls none of them.
+containment (`[T-HoleFill]`), apart from the checker. Functions in
+`@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
+`@vesper/check-dyn` (type substitution for function objects) and
+`@vesper/check-fip` (hole ages) state these rules with their own tests, and the
+compiler calls none of them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -160,7 +161,8 @@ unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
 per-chunk reference-counted supports remain open between the specification and
 the shipped self-hosted toolchain. So do per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
-extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
+extrusion in `sugar` expansions (`E0412`), work and span grades across
+`split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
 and function-object coercion after monomorphization: the checker refuses a
 closure lowered to `dyn` whose captures or signature mention the enclosing
 function's type parameters (`E0633`). `FunctionalBehavior` proves properties of
