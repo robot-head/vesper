@@ -6,10 +6,13 @@
 // A function is mountable when it returns an integer, a float or `Unit`, and
 // each parameter is one of these. An error contract turns the C result into
 // `Result[_, OsError]` in the wrapper. A function without one may also return
-// `c_bool32`, which the wrapper reads as `bool`, or `Validated[bool]`, which is
-// `Result[bool, ForeignInvalid]`. Anything else is refused.
+// `c_bool32`, which the wrapper reads as `bool`, `Validated[bool]`, which is
+// `Result[bool, ForeignInvalid]`, or `Validated[E]` of an `enum E`, which is
+// `Result[E, ForeignInvalid]`. A `flags` value is a number both ways. Anything
+// else is refused.
 //
 // - A number (integer, float or `bool`), passed as it is.
+// - An `enum` or `flags` value, passed as its number.
 // - `in s: CStr`, the address of the bytes of a `CStr` of `@vesper/ffi`. It
 //   needs an error contract: the wrapper returns the error before the call
 //   when the bytes do not end in a NUL.
@@ -39,12 +42,14 @@ use self::module_ir::{
     SysScalar,
     SysTypeKind,
     const_at,
+    enum_at,
     expr_at,
     fun_at,
     no_name,
     no_span,
     param_at,
     type_at,
+    variant_at,
 };
 use self::module_target::scalar_name;
 
@@ -83,6 +88,9 @@ const MAX_I8: u64 = 127;
 const MAX_I16: u64 = 32767;
 const MAX_I32: u64 = 2147483647;
 const NO_LIMIT: u64 = 0;
+
+const BYTE_BITS: u64 = 8;
+const WIDEST_BYTES: u64 = 8;
 
 const DECIMAL: u64 = 10;
 const ASCII_ZERO: u8 = 48;
@@ -132,6 +140,10 @@ copy enum Spelled {
     SpCBool,
     // A `Validated[bool]` result.
     SpValidBool,
+    // A `flags` result, by the index of its declaration.
+    SpFlags(u64),
+    // A `Validated` result of the `enum` at this index.
+    SpValidEnum(u64),
     // Not a type the library takes.
     SpOther,
 }
@@ -145,8 +157,86 @@ fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
         Spelled::SpUnit => put(inout text_out, "Unit"),
         Spelled::SpCBool => put(inout text_out, "bool"),
         Spelled::SpValidBool => put(inout text_out, "Result[bool, ForeignInvalid]"),
-        Spelled::SpOther => (),
+        // Spelled with their declaration's name (`put_result_type`).
+        Spelled::SpFlags(_) | Spelled::SpValidEnum(_) | Spelled::SpOther => (),
     }
+}
+
+// The type of a wrapper's successful result.
+fn put_result_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, spelled: Spelled) {
+    match spelled {
+        Spelled::SpFlags(item) => put_name(inout text_out, in ir, enum_at(in ir, item).name),
+        Spelled::SpValidEnum(item) => {
+            put(inout text_out, "Result[");
+            put_name(inout text_out, in ir, enum_at(in ir, item).name);
+            put(inout text_out, ", ForeignInvalid]");
+        },
+        other => put_spelled(inout text_out, other),
+    }
+}
+
+// The library's name for the `enum` it validates results of. Library types are
+// global, so it holds the module's name.
+fn put_wire_enum(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, enum_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The integer an `enum` or `flags` declaration holds, as a wrapper and as the
+// library spell it.
+fn carrier(in ir: SysModuleIr, item: u64) -> SysScalar {
+    type_at(in ir, enum_at(in ir, item).ty).scalar
+}
+
+fn library_scalar(scalar: SysScalar) -> SysScalar {
+    match scalar {
+        SysScalar::YcIsize => SysScalar::YcI64,
+        other => other,
+    }
+}
+
+// The library's `enum` of the declaration at `item`. It carries unsigned
+// integers only, so a negative value is written as the same bits.
+fn put_wire_enum_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let declaration = enum_at(in ir, item);
+    let bytes = element_bytes(library_scalar(carrier(in ir, item)));
+    put(inout text_out, "    enum ");
+    put_wire_enum(inout text_out, in ir, item, in module);
+    put(inout text_out, ": u");
+    put_number(inout text_out, bytes *% BYTE_BITS);
+    put(inout text_out, " {");
+    for i in 0..declaration.variants.count {
+        let variant = variant_at(in ir, declaration.variants.start +% i);
+        if i != 0 {
+            put(inout text_out, ",");
+        }
+        put(inout text_out, " ");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, " = ");
+        let value = variant.value;
+        if !value.negative {
+            put_number(inout text_out, value.magnitude);
+        } else if bytes == WIDEST_BYTES {
+            put_number(inout text_out, 0 -% value.magnitude);
+        } else {
+            put_number(
+                inout text_out,
+                wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% value.magnitude,
+            );
+        }
+    }
+    put(inout text_out, " }\n");
 }
 
 // The type the wrapper spells a value of `ty` as.
@@ -169,10 +259,14 @@ fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
     let node = type_at(in ir, ty);
     match node.kind {
         SysTypeKind::YtCBool32 => Spelled::SpCBool,
-        SysTypeKind::YtValidated => if type_at(in ir, node.inner).kind == SysTypeKind::YtBool {
-            Spelled::SpValidBool
-        } else {
-            Spelled::SpOther
+        SysTypeKind::YtFlags => Spelled::SpFlags(node.item),
+        SysTypeKind::YtValidated => {
+            let inner = type_at(in ir, node.inner);
+            match inner.kind {
+                SysTypeKind::YtBool => Spelled::SpValidBool,
+                SysTypeKind::YtEnum => Spelled::SpValidEnum(inner.item),
+                _ => Spelled::SpOther,
+            }
         },
         _ => wrapper_type(in ir, ty),
     }
@@ -181,6 +275,10 @@ fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
 // The type the library spells a value of `ty` as. The library has no `isize`;
 // pointers are 64 bits where it loads.
 fn library_type(in ir: SysModuleIr, ty: u64) -> Spelled {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtEnum || node.kind == SysTypeKind::YtFlags {
+        return Spelled::SpInteger(library_scalar(carrier(in ir, node.item)));
+    }
     match wrapper_type(in ir, ty) {
         Spelled::SpInteger(SysScalar::YcIsize) => Spelled::SpInteger(SysScalar::YcI64),
         spelled => spelled,
@@ -245,6 +343,8 @@ fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
         // The library validates the word of a `Validated[bool]`.
         _ => match result_type(in ir, fun.result) {
             Spelled::SpValidBool => Spelled::SpBool,
+            // The library's `enum` is spelled by name.
+            Spelled::SpValidEnum(item) => Spelled::SpValidEnum(item),
             _ => library_type(in ir, word_type(fun)),
         },
     }
@@ -362,6 +462,8 @@ fn put_operand(
 // How a wrapper passes one C parameter.
 copy enum Passing {
     PsNumber,
+    PsEnum,
+    PsFlags,
     // The length of one or more slices; the wrapper computes it.
     PsLength,
     PsSlice,
@@ -485,6 +587,10 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
                 } else {
                     Passing::PsCStr
                 }
+            } else if number && !coupled && kind == SysTypeKind::YtEnum {
+                Passing::PsEnum
+            } else if number && !coupled && kind == SysTypeKind::YtFlags {
+                Passing::PsFlags
             } else if number
                 && !coupled
                 && !is_c_bool(in ir, param.ty)
@@ -544,7 +650,7 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
     // `Validated` result.
     if fun.contract != SysErrorContract::YeTotal {
         match result_type(in ir, fun.result) {
-            Spelled::SpCBool | Spelled::SpValidBool => return false,
+            Spelled::SpCBool | Spelled::SpValidBool | Spelled::SpValidEnum(_) => return false,
             _ => (),
         }
     }
@@ -654,7 +760,12 @@ fn put_library_parameter(
     }
 }
 
-fn put_library_function(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+fn put_library_function(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
     put(inout text_out, "    ");
     if fun.link_name.start != fun.link_name.end {
         put(inout text_out, "@link_name(");
@@ -672,12 +783,28 @@ fn put_library_function(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: S
         put_library_parameter(inout text_out, in ir, fun, i);
     }
     put(inout text_out, ") -> ForeignVal[");
-    put_spelled(inout text_out, library_result(in ir, fun));
+    match library_result(in ir, fun) {
+        Spelled::SpValidEnum(item) => put_wire_enum(inout text_out, in ir, item, in module),
+        spelled => put_spelled(inout text_out, spelled),
+    }
     put(inout text_out, "]");
     if reads_errno(fun.contract) {
         put(inout text_out, " errno");
     }
     put(inout text_out, ";\n");
+}
+
+// Whether a function returns a `Validated` of the `enum` at `item`.
+fn validates_enum(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        match result_type(in ir, fun_at(in ir, i).result) {
+            Spelled::SpValidEnum(found) => if found == item {
+                return true;
+            },
+            _ => (),
+        }
+    }
+    false
 }
 
 // The library of the module `module`: empty when it declares no function.
@@ -699,10 +826,15 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     put(inout text_out, ",\n    artifact = \"");
     put(inout text_out, UNPINNED_ARTIFACT);
     put(inout text_out, "\"\n) {\n");
+    for item in 0..ir.enums.len() {
+        if validates_enum(in ir, item) {
+            put_wire_enum_declaration(inout text_out, in ir, item, in module);
+        }
+    }
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
         check_function(in ir, fun);
-        put_library_function(inout text_out, in ir, fun);
+        put_library_function(inout text_out, in ir, fun, in module);
     }
     put(inout text_out, "}\n");
     text_out
@@ -725,6 +857,16 @@ fn put_c_string_slice(
     put(inout text_out, "]");
 }
 
+// The integer a declared type's value holds in Vesper, which has no
+// pointer-sized `repr`.
+fn carrier_repr(scalar: SysScalar) -> SysScalar {
+    match scalar {
+        SysScalar::YcUsize => SysScalar::YcU64,
+        SysScalar::YcIsize => SysScalar::YcI64,
+        other => other,
+    }
+}
+
 // `name::fun(args)`, each argument converted to the library's type.
 fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in module: Slice[u8]) {
     text_out.extend(in module);
@@ -743,6 +885,23 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             },
             Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
             Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
+            Passing::PsEnum | Passing::PsFlags => {
+                let node = type_at(in ir, param.ty);
+                let from = Spelled::SpInteger(carrier_repr(carrier(in ir, node.item)));
+                let converted = put_conversion(inout text_out, from, library_type(in ir, param.ty));
+                put_name(inout text_out, in ir, param.name);
+                put(
+                    inout text_out,
+                    if node.kind == SysTypeKind::YtEnum {
+                        ".to_raw()"
+                    } else {
+                        ".bits"
+                    },
+                );
+                if converted {
+                    put(inout text_out, ")");
+                }
+            },
             _ => {
                 let from = wrapper_type(in ir, param.ty);
                 let to = library_type(in ir, param.ty);
@@ -871,6 +1030,56 @@ fn put_lengths(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
     }
 }
 
+// `E { bits }` of the `flags` word a call returns.
+fn put_flags_value(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, enum_at(in ir, item).name);
+    put(inout text_out, " { bits: ");
+    let from = library_result(in ir, fun);
+    let to = Spelled::SpInteger(carrier_repr(carrier(in ir, item)));
+    let converted = put_conversion(inout text_out, from, to);
+    put_call(inout text_out, in ir, fun, in module);
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, " }");
+}
+
+// The variant of the module's `enum` for the one the library validated.
+fn put_enum_match(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let declaration = enum_at(in ir, item);
+    put(inout text_out, "match ");
+    put_call(inout text_out, in ir, fun, in module);
+    put(inout text_out, " {\n        Result::Ok(word) => Result::Ok(match word {\n");
+    for i in 0..declaration.variants.count {
+        let variant = variant_at(in ir, declaration.variants.start +% i);
+        put(inout text_out, "            ");
+        put_wire_enum(inout text_out, in ir, item, in module);
+        put(inout text_out, "::");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, " => ");
+        put_name(inout text_out, in ir, declaration.name);
+        put(inout text_out, "::");
+        put_name(inout text_out, in ir, variant.name);
+        put(inout text_out, ",\n");
+    }
+    put(
+        inout text_out,
+        "        }),\n        Result::Err(invalid) => Result::Err(invalid),\n    }",
+    );
+}
+
 fn put_total_body(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -881,6 +1090,8 @@ fn put_total_body(
     let from = library_result(in ir, fun);
     let to = ok_type(in ir, fun);
     match to {
+        Spelled::SpFlags(item) => put_flags_value(inout text_out, in ir, fun, item, in module),
+        Spelled::SpValidEnum(item) => put_enum_match(inout text_out, in ir, fun, item, in module),
         Spelled::SpCBool => {
             put_call(inout text_out, in ir, fun, in module);
             put(inout text_out, " != 0");
@@ -953,6 +1164,18 @@ fn put_checked_body(
     put(inout text_out, " })\n    } else {\n        Result::Ok(");
     match ok_type(in ir, fun) {
         Spelled::SpUnit => put(inout text_out, "()"),
+        Spelled::SpFlags(item) => {
+            put_name(inout text_out, in ir, enum_at(in ir, item).name);
+            put(inout text_out, " { bits: ");
+            let from = library_result(in ir, fun);
+            let to = Spelled::SpInteger(carrier_repr(carrier(in ir, item)));
+            let converted = put_conversion(inout text_out, from, to);
+            put(inout text_out, RESULT_LOCAL);
+            if converted {
+                put(inout text_out, ")");
+            }
+            put(inout text_out, " }");
+        },
         to => {
             let from = library_result(in ir, fun);
             let converted = put_conversion(inout text_out, from, to);
@@ -1053,6 +1276,11 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                 },
                 Passing::PsCStr => put(inout text_out, "CStr"),
                 Passing::PsCWStr => put(inout text_out, "CWStr"),
+                Passing::PsEnum | Passing::PsFlags => put_name(
+                    inout text_out,
+                    in ir,
+                    enum_at(in ir, type_at(in ir, param.ty).item).name,
+                ),
                 _ => put_spelled(inout text_out, wrapper_type(in ir, param.ty)),
             }
         }
@@ -1063,7 +1291,7 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
             },
             ok => {
                 put(inout text_out, if total { " -> " } else { " -> Result[" });
-                put_spelled(inout text_out, ok);
+                put_result_type(inout text_out, in ir, ok);
                 put(inout text_out, if total { "" } else { ", OsError]" });
             },
         }
