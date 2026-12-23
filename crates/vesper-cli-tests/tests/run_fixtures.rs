@@ -28,6 +28,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("continuation_fission", 1),
     ("out_destinations", 16),
     ("run_sites", 1),
+    ("row_generic_closures", 1),
     ("vector", 40),
     ("wide_aggregates", 5),
     ("wide_aggregates_division", 92),
