@@ -2,13 +2,43 @@
 //! runtime calls and its final report showed, then its compensation steps.
 //! The replay runs the same session and compares number by number. A replay
 //! that observes anything else exits nonzero.
+use @vesper/ffi::{OsError, c_str};
+use @vesper/fiber-abi::{
+    EXIT_ABI_VIOLATION,
+    EXIT_CANCELLED,
+    EXIT_COMPLETE,
+    EXIT_FAILED,
+    Fibers,
+    RESUME_CANCELLED,
+    RESUME_ERROR,
+    RESUME_VALUE,
+    WORD_FIBER_ID,
+    entry_data_read,
+    entry_data_write,
+    entry_park,
+    entry_resume_value,
+    entry_set_result,
+    evidence_free,
+    evidence_new,
+    fiber_create,
+    fiber_destroy,
+    fiber_word,
+};
 use @vesper/pulse-native::{
     Completion,
     Completions,
     Driver,
     EscrowPool,
+    FAILURE_FAULT,
+    FAULT_IO_TO_YIELD,
+    FAULT_NO_FIBER,
+    INCOMPLETE_DRIVER,
+    INCOMPLETE_LOST,
+    INCOMPLETE_RETAINED,
+    INCOMPLETE_STALLED,
     Incomplete,
     NativeRuntime,
+    NoReaper,
     Reap,
     ReapToken,
     Reaper,
@@ -43,36 +73,8 @@ use @vesper/pulse-native::{
     runtime_take_retained,
     runtime_tick,
     runtime_with_escrow,
-    FAILURE_FAULT,
-    FAULT_IO_TO_YIELD,
-    FAULT_NO_FIBER,
-    INCOMPLETE_DRIVER,
-    INCOMPLETE_LOST,
-    INCOMPLETE_RETAINED,
-    INCOMPLETE_STALLED,
-    NoReaper,
 };
-use @vesper/fiber-abi::{
-    EXIT_ABI_VIOLATION,
-    EXIT_CANCELLED,
-    EXIT_COMPLETE,
-    EXIT_FAILED,
-    Fibers,
-    RESUME_CANCELLED,
-    RESUME_ERROR,
-    RESUME_VALUE,
-    WORD_FIBER_ID,
-    entry_data_read,
-    entry_data_write,
-    entry_park,
-    entry_resume_value,
-    entry_set_result,
-    evidence_free,
-    evidence_new,
-    fiber_create,
-    fiber_destroy,
-    fiber_word,
-};
+use self::sys::replay_host::{address_of, handle_of, open};
 
 // What an entry of the trace starts with.
 const SAW_POLL: u64 = 1;
@@ -474,15 +476,7 @@ fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
         file = Option::Some(s.regular);
     }
     let kind = below(inout s.rng, 4);
-    let fiber = fiber_create(
-        inout rt.fibers,
-        ReplayHost::address_of(program),
-        arg,
-        s.evidence,
-        0,
-        FRAME,
-        0,
-    );
+    let fiber = fiber_create(inout rt.fibers, address_of(program), arg, s.evidence, 0, FRAME, 0);
     let index = driver.ids.len();
     let id = fiber_word(in rt.fibers, fiber, WORD_FIBER_ID);
     if kind == KIND_LEASED && s.with_escrow {
@@ -776,13 +770,14 @@ fn same(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> bool {
 
 /// Open a path for reading and return the word a driver names it by, or 0.
 fn open_path(in path: Str) -> u64 {
-    match ReplayHost::open(in path.as_bytes(), O_RDONLY, 0) {
-        Result::Ok((fd, _errno)) => if fd < 0 {
-            0
-        } else {
-            wrapping_u64(ReplayHost::handle_of(widen_i64(fd)))
-        },
-        Result::Err(_) => 0,
+    let Option::Some(name) = c_str(in path.as_bytes()) else {
+        return 0;
+    };
+    let (fd, _) = int_outcome(open(in name, O_RDONLY, 0));
+    if fd < 0 {
+        0
+    } else {
+        wrapping_u64(handle_of(widen_i64(fd)))
     }
 }
 
@@ -838,7 +833,7 @@ fn scripted_fiber(inout rt: NativeRuntime, code: u64) -> u64 {
     let mut effects = ChunkSeq::new[u32]();
     effects.push(PARKING_EFFECT);
     let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
-    let address = ReplayHost::address_of(program);
+    let address = address_of(program);
     let fiber = fiber_create(inout rt.fibers, address, code, evidence, 0, FRAME, 0);
     let _ = evidence_free(inout rt.fibers, evidence);
     fiber
@@ -1069,4 +1064,13 @@ pub fn main() -> u64 {
         }
     }
     EXIT_MATCH
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
 }
