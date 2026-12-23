@@ -45,18 +45,21 @@ the scan's order pairs and conflict flags with checker state; registration and
 release of loans from typed scrutinees; source elaboration and mechanized
 correspondence for mutating (`inout`) and consuming (`sink`) lent closure
 capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
-0-CFA caller-provided closure environments, age-graded constructor holes
-(`[T-HoleFill]`), and defunctionalized `lazy` enum forcing with Schorr-Waite
+0-CFA caller-provided closure environments, destination holes
+(`[T-HoleOpen]`, `[T-HoleFill]`, `[T-HoleLeaf]`,
+[#9646](https://github.com/robot-head/vesper/issues/9646)), and defunctionalized `lazy` enum forcing with Schorr-Waite
 pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
 update two sibling fields. `FunctionalBehavior`
-proves facts about small models of capture scaling and constructor hole
-containment (`[T-HoleFill]`), apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
+proves facts about small models of capture scaling and destination holes,
+apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
 work and span grades, skew usage grades), `@vesper/check-dyn` (type
 substitution for function objects) and `@vesper/check-fip` (hole ages) state
-these rules with their own tests, and the compiler calls none of them.
+these rules with their own tests, and the compiler calls none of them. The
+compiler parses and types no hole operation, and its `ChunkSeq::finish` raises
+`Fail[RuntimeError]` on a sequence of `linear` elements too, discarding them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
