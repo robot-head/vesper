@@ -64,7 +64,15 @@ apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
 `@vesper/check-dyn` (type substitution for function objects) and
 `@vesper/check-fip` (hole ages) state these rules with their own tests, and the
-compiler calls none of them. The compiler parses and types no hole operation.
+compiler calls none of them.
+`vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
+the `abandon` operations in a single-file module, with no hole ages: a block's
+value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
+performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
+value. `vesper run` and `vesper build --target wasm32-wasip2` execute the holes
+of a single-file module, unoptimized, and a Wasm module that uses holes
+reclaims no heap. A package types no hole operation, `reuse_hole` is missing,
+and no native build executes holes.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
