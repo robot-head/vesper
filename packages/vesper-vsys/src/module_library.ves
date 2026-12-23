@@ -26,6 +26,9 @@
 //   set of invalid values makes the resource a `struct` over the carrier in the
 //   module, whose result is an `Option` of it. Only an `Option` takes an error
 //   contract, whose predicate starts with `ret.is_none()`.
+// - An `Option[CStr]` or `Option[CWStr]` result, which the wrapper copies into
+//   a `CStr` or `CWStr` of `@vesper/ffi`. It takes an `errno` contract as an
+//   `Option` of a resource does, and the wrapper reads `errno` itself.
 // - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
 //   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
 //   length where C declares `n`. A length that several slices share, or that a
@@ -113,10 +116,13 @@ const VALUE_LOCAL: Str = "value__";
 const CARRIER_FIELD: Str = "raw";
 const CARRIER_SUFFIX: Str = "__raw";
 const OPTION_PREFIX: Str = "option__";
+const OPTION_C_STRING: Str = "option__c_string";
+const OPTION_WIDE_STRING: Str = "option__wide_string";
 
-// The imports that write 0 to `errno`, which is a 4-byte `int`.
+// The imports that write 0 to `errno`, which is a 4-byte `int`, and read it.
 const ERRNO_ADDRESS: Str = "errno_address__";
 const ERRNO_FILL: Str = "errno_fill__";
+const ERRNO_READ: Str = "errno_read__";
 const ERRNO_BYTES: u64 = 4;
 const EINVAL: Str = "22";
 const ERROR_INVALID_PARAMETER: Str = "87";
@@ -196,6 +202,9 @@ copy enum Spelled {
     // An `Option` result of the resource at this index, which is a `struct`
     // over its integer carrier.
     SpOptionValue(u64),
+    // An `Option[CStr]` or `Option[CWStr]` result, a copy of the C string.
+    SpOptionCStr,
+    SpOptionCWStr,
     // Not a type the library takes.
     SpOther,
 }
@@ -209,6 +218,8 @@ fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
         Spelled::SpUnit => put(inout text_out, "Unit"),
         Spelled::SpCBool => put(inout text_out, "bool"),
         Spelled::SpValidBool => put(inout text_out, "Result[bool, ForeignInvalid]"),
+        Spelled::SpOptionCStr => put(inout text_out, "Option[CStr]"),
+        Spelled::SpOptionCWStr => put(inout text_out, "Option[CWStr]"),
         // Spelled with their declaration's name (`put_result_type`).
         Spelled::SpFlags(_)
         | Spelled::SpValidEnum(_)
@@ -347,7 +358,11 @@ fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
         },
         SysTypeKind::YtOption | SysTypeKind::YtAssumeValid => {
             let inner = type_at(in ir, node.inner);
-            if inner.kind != SysTypeKind::YtResource {
+            if node.kind == SysTypeKind::YtOption && inner.kind == SysTypeKind::YtCStr {
+                Spelled::SpOptionCStr
+            } else if node.kind == SysTypeKind::YtOption && inner.kind == SysTypeKind::YtCWStr {
+                Spelled::SpOptionCWStr
+            } else if inner.kind != SysTypeKind::YtResource {
                 Spelled::SpOther
             } else if node.kind == SysTypeKind::YtOption && value_resource(in ir, inner.item) {
                 Spelled::SpOptionValue(inner.item)
@@ -440,6 +455,8 @@ fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
             Spelled::SpValidHandle(item) => Spelled::SpValidHandle(item),
             Spelled::SpAssumedHandle(item) => Spelled::SpAssumedHandle(item),
             Spelled::SpOptionValue(item) => library_type(in ir, resource_at(in ir, item).ty),
+            Spelled::SpOptionCStr => Spelled::SpOptionCStr,
+            Spelled::SpOptionCWStr => Spelled::SpOptionCWStr,
             _ => library_type(in ir, word_type(fun)),
         },
     }
@@ -780,6 +797,8 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
             | Spelled::SpAssumedHandle(_) => return false,
             Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) =>
                 return splits_on_none(in ir, fun),
+            Spelled::SpOptionCStr | Spelled::SpOptionCWStr =>
+                return fun.contract == SysErrorContract::YeErrno && splits_on_none(in ir, fun),
             _ => (),
         }
     }
@@ -1012,7 +1031,7 @@ fn put_library_function(
         spelled => put_spelled(inout text_out, spelled),
     }
     put(inout text_out, "]");
-    if reads_errno(fun.contract) {
+    if reads_errno(fun.contract) && !reads_errno_after(in ir, fun) {
         put(inout text_out, " errno");
     }
     put(inout text_out, ";\n");
@@ -1038,8 +1057,24 @@ fn clears_errno(in ir: SysModuleIr) -> bool {
     false
 }
 
-// The two imports a `zero_first` wrapper writes 0 to `errno` with.
-fn put_errno_imports(inout text_out: ChunkSeq[u8], target: SysTarget) eff [Fail[ModuleError]] {
+fn reads_errno_itself(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if reads_errno_after(in ir, fun_at(in ir, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// The imports a wrapper writes 0 to `errno` with, for `zero_first`, and reads
+// it with, beside a C string.
+fn put_errno_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, target: SysTarget)
+    eff [Fail[ModuleError]] {
+    let clears = clears_errno(in ir);
+    let reads = reads_errno_itself(in ir);
+    if !clears && !reads {
+        return;
+    }
     let symbol = errno_symbol(target);
     if symbol.is_empty() {
         return refuse(SysRefusal::YrUnsupportedLink, no_span());
@@ -1048,9 +1083,39 @@ fn put_errno_imports(inout text_out: ChunkSeq[u8], target: SysTarget) eff [Fail[
     put(inout text_out, symbol);
     put(inout text_out, "\") fn ");
     put(inout text_out, ERRNO_ADDRESS);
-    put(inout text_out, "() -> ForeignVal[u64];\n    @link_name(\"memset\") fn ");
-    put(inout text_out, ERRNO_FILL);
-    put(inout text_out, "(address: u64, byte: i32, size: u64) -> ForeignVal[u64];\n");
+    put(inout text_out, "() -> ForeignVal[u64];\n");
+    if clears {
+        put(inout text_out, "    @link_name(\"memset\") fn ");
+        put(inout text_out, ERRNO_FILL);
+        put(inout text_out, "(address: u64, byte: i32, size: u64) -> ForeignVal[u64];\n");
+    }
+    if reads {
+        put(inout text_out, "    @link_name(\"memcpy\") fn ");
+        put(inout text_out, ERRNO_READ);
+        put(
+            inout text_out,
+            "(nocapture inout word: u64, address: u64, size: u64) -> ForeignVal[u64];\n",
+        );
+    }
+}
+
+// Reads `errno` into the low half of the word the split reads its code from.
+fn put_errno_read(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, "    let mut ");
+    put(inout text_out, WORD_LOCAL);
+    put(inout text_out, ": u64 = 0;\n    let _ = ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_READ);
+    put(inout text_out, "(inout ");
+    put(inout text_out, WORD_LOCAL);
+    put(inout text_out, ", ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_ADDRESS);
+    put(inout text_out, "(), ");
+    put_number(inout text_out, ERRNO_BYTES);
+    put(inout text_out, ");\n");
 }
 
 // Writes 0 to `errno`, right before the call it is read after.
@@ -1410,6 +1475,102 @@ fn put_resource_declaration(
     put(inout text_out, " })\n    }\n}\n");
 }
 
+// Writes the name of the function that makes a wrapper's result of type
+// `result` from what the library gives, and answers false when the library
+// gives the result itself.
+fn put_maker_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, result: Spelled) -> bool {
+    match result {
+        Spelled::SpOptionValue(item) => put_option_name(inout text_out, in ir, item),
+        Spelled::SpOptionCStr => put(inout text_out, OPTION_C_STRING),
+        Spelled::SpOptionCWStr => put(inout text_out, OPTION_WIDE_STRING),
+        _ => return false,
+    }
+    true
+}
+
+fn is_c_string_result(result: Spelled) -> bool {
+    match result {
+        Spelled::SpOptionCStr | Spelled::SpOptionCWStr => true,
+        _ => false,
+    }
+}
+
+// Whether a wrapper reads `errno` itself after the call: the library cannot
+// give it beside a C string.
+fn reads_errno_after(in ir: SysModuleIr, fun: SysFun) -> bool {
+    reads_errno(fun.contract) && is_c_string_result(result_type(in ir, fun.result))
+}
+
+fn makes_result(result: Spelled) -> bool {
+    match result {
+        Spelled::SpOptionValue(_) | Spelled::SpOptionCStr | Spelled::SpOptionCWStr => true,
+        _ => false,
+    }
+}
+
+// The type a wrapper converts what the library gives to before making its
+// result of type `result` from it, when that is not the library's.
+fn put_maker_conversion(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    result: Spelled,
+) -> bool {
+    match result {
+        Spelled::SpOptionValue(item) => {
+            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
+            put_conversion(inout text_out, library_result(in ir, fun), carrier)
+        },
+        _ => false,
+    }
+}
+
+// Whether a function returns an `Option[CStr]`, or with `wide` an
+// `Option[CWStr]`.
+fn returns_c_strings(in ir: SysModuleIr, wide: bool) -> bool {
+    for i in 0..ir.funs.len() {
+        match result_type(in ir, fun_at(in ir, i).result) {
+            Spelled::SpOptionCStr => if !wide {
+                return true;
+            },
+            Spelled::SpOptionCWStr => if wide {
+                return true;
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+// The function that copies a C string the library read into a `CStr`, which
+// keeps its NUL, or with `wide` into a `CWStr`.
+fn put_c_string_maker(inout text_out: ChunkSeq[u8], wide: bool) {
+    let name = if wide { "CWStr" } else { "CStr" };
+    put(inout text_out, "fn ");
+    put(
+        inout text_out,
+        if wide {
+            OPTION_WIDE_STRING
+        } else {
+            OPTION_C_STRING
+        },
+    );
+    put(inout text_out, "(sink value: Option[ChunkSeq[");
+    put(inout text_out, if wide { "u16" } else { "u8" });
+    put(inout text_out, "]]) -> Option[");
+    put(inout text_out, name);
+    put(inout text_out, "] {\n    match value {\n        Option::Some(read) => {\n");
+    put(inout text_out, "            let mut ended = read;\n            ended.push(0);\n");
+    put(inout text_out, "            Option::Some(");
+    put(inout text_out, name);
+    put(inout text_out, " { ");
+    put(inout text_out, if wide { "units" } else { "bytes" });
+    put(
+        inout text_out,
+        ": ended })\n        },\n        Option::None => Option::None,\n    }\n}\n",
+    );
+}
+
 // Whether a function takes or returns the resource at `item`.
 fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
     for i in 0..ir.funs.len() {
@@ -1575,9 +1736,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
         check_function(in ir, fun);
         put_library_function(inout text_out, in ir, fun, in module);
     }
-    if clears_errno(in ir) {
-        put_errno_imports(inout text_out, target);
-    }
+    put_errno_imports(inout text_out, in ir, target);
     put(inout text_out, "}\n");
     text_out
 }
@@ -1867,11 +2026,10 @@ fn put_total_body(
             put_call(inout text_out, in ir, fun, in module);
             put(inout text_out, " != 0");
         },
-        Spelled::SpOptionValue(item) => {
-            put_option_name(inout text_out, in ir, item);
+        Spelled::SpOptionValue(_) | Spelled::SpOptionCStr | Spelled::SpOptionCWStr => {
+            let _ = put_maker_name(inout text_out, in ir, to);
             put(inout text_out, "(");
-            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
-            let converted = put_conversion(inout text_out, from, carrier);
+            let converted = put_maker_conversion(inout text_out, in ir, fun, to);
             put_call(inout text_out, in ir, fun, in module);
             if converted {
                 put(inout text_out, ")");
@@ -1906,21 +2064,16 @@ fn put_checked_body(
     fun: SysFun,
     in module: Slice[u8],
 ) {
-    // A resource held as a `struct` is made from the word C returns first.
-    let made = match ok_type(in ir, fun) {
-        Spelled::SpOptionValue(item) => Option::Some(item),
-        _ => Option::None,
-    };
-    let result_local = if made.is_some() {
-        CARRIER_FIELD
-    } else {
-        RESULT_LOCAL
-    };
+    // A result the wrapper makes is read from what the library gives first.
+    let ok = ok_type(in ir, fun);
+    let made = makes_result(ok);
+    let result_local = if made { CARRIER_FIELD } else { RESULT_LOCAL };
     if fun.zero_first {
         put_errno_clear(inout text_out, in module);
     }
+    let beside = reads_errno(fun.contract) && !reads_errno_after(in ir, fun);
     put(inout text_out, "    let ");
-    if reads_errno(fun.contract) {
+    if beside {
         put(inout text_out, "(");
         put(inout text_out, result_local);
         put(inout text_out, ", ");
@@ -1933,23 +2086,24 @@ fn put_checked_body(
     put_call(inout text_out, in ir, fun, in module);
     put(inout text_out, ";\n");
     put_write_backs(inout text_out, in ir, fun);
-    match made {
-        Option::Some(item) => {
-            put(inout text_out, "    let ");
-            put(inout text_out, RESULT_LOCAL);
-            put(inout text_out, " = ");
-            put_option_name(inout text_out, in ir, item);
-            put(inout text_out, "(");
-            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
-            let from = library_result(in ir, fun);
-            let converted = put_conversion(inout text_out, from, carrier);
-            put(inout text_out, CARRIER_FIELD);
-            if converted {
-                put(inout text_out, ")");
-            }
-            put(inout text_out, ");\n");
-        },
-        Option::None => (),
+    if made {
+        put(inout text_out, "    let ");
+        put(inout text_out, RESULT_LOCAL);
+        put(inout text_out, " = ");
+        let _ = put_maker_name(inout text_out, in ir, ok);
+        put(inout text_out, "(");
+        let converted = put_maker_conversion(inout text_out, in ir, fun, ok);
+        if is_c_string_result(ok) {
+            put(inout text_out, "sink ");
+        }
+        put(inout text_out, CARRIER_FIELD);
+        if converted {
+            put(inout text_out, ")");
+        }
+        put(inout text_out, ");\n");
+    }
+    if reads_errno_after(in ir, fun) {
+        put_errno_read(inout text_out, in module);
     }
     if reads_errno(fun.contract) {
         put(inout text_out, "    let ");
@@ -1959,7 +2113,10 @@ fn put_checked_body(
         put(inout text_out, ");\n");
     }
     match ok_type(in ir, fun) {
-        Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) => {
+        Spelled::SpOptionHandle(_)
+        | Spelled::SpOptionValue(_)
+        | Spelled::SpOptionCStr
+        | Spelled::SpOptionCWStr => {
             put_split_on_none(inout text_out, in ir, fun);
             return;
         },
@@ -2053,10 +2210,10 @@ pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
     if returns_os_errors(in ir) {
         put(inout text_out, "use @vesper/ffi::OsError;\n");
     }
-    if takes_c_strings(in ir, false) {
+    if takes_c_strings(in ir, false) || returns_c_strings(in ir, false) {
         put(inout text_out, "use @vesper/ffi::CStr;\n");
     }
-    if takes_c_strings(in ir, true) {
+    if takes_c_strings(in ir, true) || returns_c_strings(in ir, true) {
         put(inout text_out, "use @vesper/ffi::CWStr;\n");
     }
 }
@@ -2068,6 +2225,12 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
         if uses_resource(in ir, item) {
             put_resource_declaration(inout text_out, in ir, item, in module);
         }
+    }
+    if returns_c_strings(in ir, false) {
+        put_c_string_maker(inout text_out, false);
+    }
+    if returns_c_strings(in ir, true) {
+        put_c_string_maker(inout text_out, true);
     }
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
