@@ -955,14 +955,15 @@ pub const INST_DISPATCH: u64 = 163;
 // instruction, or `RECORD_FUNCTION` with the function's name), its capture
 // count, its parameter count, each parameter's name (captures first, a written
 // one marked `CAPTURE_LENT`), each one's lane, the result's lane and a
-// closure's graph as a nested graph, or 0 for a function, whose record calls
-// it; then the call itself.
+// closure's graph as a nested graph, or for a function, whose record calls
+// it, the count and tags of its `Fail`s; then the call itself.
 pub const INST_FN_ARGS: u64 = 167;
 // A call through a function value's record: a function value parameter of a
 // `value_taking` function, or one read from a struct field. The operands are
 // the value, the record's address, and the arguments. The words are the
-// result's lane, then the `inout` argument words of `INST_INOUT_CALL` and a
-// result storage size of 0.
+// result's lane, then the `inout` argument words of `INST_INOUT_CALL`, a
+// result storage size of 0 and the value's `Fail`s: their count, each one's
+// tag and, when there are any, how each is raised again.
 pub const INST_VALUE_CALL: u64 = 166;
 // An `Op::Data` of a struct that takes function values: each is a record of
 // `FN_FIELD_WORDS` words, the code's address and then the captured words, and
@@ -3020,10 +3021,19 @@ impl Gen {
             self.site_inst,
             fi,
         );
+        let mut records = ChunkSeq::new[u64]();
+        for k in 0..n {
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            if self.record_field_value(in h, self.program.op(inc(at))) {
+                records.push(u64_at(in ch.params, k));
+            }
+        }
         let outer_lane = self.fn_lane;
-        self.fn_lane = outer_lane || has_function;
+        self.fn_lane = outer_lane || has_function || !records.is_empty();
         swap(inout inner, inout self.fn_env);
+        swap(inout records, inout self.record_names);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        swap(inout records, inout self.record_names);
         swap(inout inner, inout self.fn_env);
         self.fn_lane = outer_lane;
         planned
@@ -3247,8 +3257,8 @@ impl Gen {
     }
 
     // Whether value `v` of the graph being planned is a function a struct
-    // field holds, read from it or through a local bound once to such a read:
-    // a record's address.
+    // field holds, read from it, through a local bound once to such a read or
+    // through a parameter an inlined call passed one to: a record's address.
     fn record_field_value(inout self, in h: Header, v: u64) -> bool {
         if !self.function_typed(in h, v) {
             return false;
@@ -3270,8 +3280,22 @@ impl Gen {
         if path.n != 0 {
             return self.struct_field_name(self.program.path_name(path_id, path.n -% 1));
         }
+        if self.body_record_name(f, self.program.op(i.a)) {
+            return true;
+        }
         let once = bound_once(in self.program, f, self.program.op(i.a));
         once != NONE64 && once != v && self.record_field_value(in h, once)
+    }
+
+    // Whether `name` is a parameter `record_names` lists, which graph `f`
+    // does not bind again.
+    fn body_record_name(in self, f: FnRow, name: u64) -> bool {
+        for k in 0..self.record_names.len() {
+            if u64_at(in self.record_names, k) == name {
+                return bound_once(in self.program, f, name) == NONE64;
+            }
+        }
+        false
     }
 
     // Whether `l` is the layout of a struct field of `fn` type.
@@ -3490,12 +3514,31 @@ impl Gen {
                 return false;
             }
         }
+        let callee_ty = default_type(
+            inout self.ctx.types,
+            n32(u64_at(in h.vty, u64_at(in ops, 0))),
+        );
+        let row = self.ctx.types.node(callee_ty).r2;
+        let mut fails = self.take_words();
+        let (plain, _) = self.body_header_effects(callee_ty, false, false, inout fails);
+        if !plain || !self.body_record_row(row) {
+            return false;
+        }
         extra.push(self.body_lane(i.ty));
         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
             return false;
         }
         // No result storage: the result is one word.
         extra.push(0);
+        // The type's `Fail`s: the tag of each, then how each is raised again.
+        extra.push(fails.len());
+        for k in 0..fails.len() {
+            extra.push(self.body_fail_code(u64_at(in fails, k)));
+        }
+        if !fails.is_empty() && !self.body_reraise(in h, in fails, inout extra) {
+            return false;
+        }
+        self.recycle_words(sink fails);
         true
     }
 
@@ -3610,7 +3653,7 @@ impl Gen {
         let f = self.program.function(fi);
         let ch = self.body_header(f);
         if !closure {
-            return self.body_function_record(in ch, n32(target -% 1), inout records);
+            return self.body_function_record(f, in ch, n32(target -% 1), inout records);
         }
         let inst = self.program.inst(x);
         let ty = default_type(inout self.ctx.types, inst.ty);
@@ -3670,6 +3713,8 @@ impl Gen {
         records.push(self.body_lane(ch.result));
         let mut inner = ChunkSeq::new[u64]();
         swap(inout inner, inout self.fn_env);
+        let mut outer = ChunkSeq::new[u64]();
+        swap(inout outer, inout self.record_names);
         let planned = self.body_nested(
             fi,
             self.handle_base,
@@ -3677,6 +3722,7 @@ impl Gen {
             inout builtin_calls,
             inout records,
         );
+        swap(inout outer, inout self.record_names);
         swap(inout inner, inout self.fn_env);
         planned
     }
@@ -3687,11 +3733,13 @@ impl Gen {
     // empty.
     fn body_function_record(
         inout self,
+        f: FnRow,
         in ch: Header,
         name: u32,
         inout records: ChunkSeq[u64],
     ) -> bool {
-        if !ch.plain || !ch.fails.is_empty() || !self.body_value_type(ch.result) {
+        let row = function_effects(in self.program, in self.ctx, f);
+        if !ch.plain || !self.body_record_row(row) || !self.body_value_type(ch.result) {
             return false;
         }
         let mut lanes = self.take_words();
@@ -3712,8 +3760,57 @@ impl Gen {
         records.extend(in lanes.as_slice());
         self.recycle_words(sink lanes);
         records.push(self.body_lane(ch.result));
-        records.push(0);
+        // In place of a graph, the tag of each of the function's `Fail`s.
+        records.push(ch.fails.len());
+        for k in 0..ch.fails.len() {
+            records.push(self.body_fail_code(u64_at(in ch.fails, k)));
+        }
         true
+    }
+
+    // Whether a call through a function value's record can pass on the
+    // effects of row `row`: unlabelled `Fail`s, and effects the compiled
+    // function takes nothing for, which no handler in scope takes.
+    fn body_record_row(in self, row: u32) -> bool {
+        let r = self.ctx.types.row(row);
+        if r.tail != 0 {
+            return false;
+        }
+        for k in 0..widen_u64(r.n) {
+            let effect = self.ctx.types.effect_at(add(widen_u64(r.a), k));
+            let fails = effect.name == self.ops.fail_ && effect.n == 1 && effect.label == 0;
+            let passive = effect.n == 0
+                && !self.effect_in_scope(effect.name)
+                && !self.is_session_effect(effect.name);
+            if !fails && !passive {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The tag a call through a record gives a failure of the `Fail` instance
+    // `instance`: a hash of the error type's name, so that a record's code
+    // and a call agree whatever order their rows list their errors in. Never
+    // 0, the tag of no failure.
+    fn body_fail_code(in self, instance: u64) -> u64 {
+        let text = self.body_type_text(n32(instance & FAIL_NAME_MASK));
+        let mut hash = FNV_OFFSET;
+        for k in 0..text.len() {
+            match text.try_get(k) {
+                Option::Some(byte) => {
+                    hash = (hash ^ widen_u64(byte)) *% FNV_PRIME;
+                },
+                Option::None => {},
+            }
+        }
+        if hash == 0 { 1 } else { hash }
+    }
+
+    fn body_type_text(in self, t: u32) -> ChunkSeq[u8] {
+        let mut text = ChunkSeq::new[u8]();
+        display(in self.ctx.types, in self.ctx.names, t, inout text);
+        text
     }
 
     // The lane in which a call through a record passes a parameter of type
@@ -13503,6 +13600,7 @@ impl Gen {
         self.fi = fi;
         let f = self.program.function(fi);
         self.fn_env = ChunkSeq::new[u64]();
+        self.record_names = ChunkSeq::new[u64]();
         self.fn_lane = false;
         let h = self.body_header(f);
         self.denorm = h.denorm;
