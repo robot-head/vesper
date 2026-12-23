@@ -3385,7 +3385,7 @@ The normalizer strips any leading BOM and shebang and normalizes CRLF to LF in t
   kind: table,
 )
 
-Tier C runs components through `vesper-script-sandbox` in `vesper-loom-sandbox`. The driver compiles them with `packages/vesper-wasm-backend`, which lowers `StdEnv` and `StdFs` to `wasi:cli/environment` and `wasi:filesystem/types`. Setting `VESPER_AGENT_MODE=1` defaults scripts to `--sandbox` unless `--aot` or `--jit` is passed explicitly.
+Tier C runs components through `vesper-script-sandbox` (`packages/vesper-tool-script-sandbox`). The driver compiles them with `packages/vesper-wasm-backend`, which lowers `StdEnv` and `StdFs` to `wasi:cli/environment` and `wasi:filesystem/types`. Setting `VESPER_AGENT_MODE=1` defaults scripts to `--sandbox` unless `--aot` or `--jit` is passed explicitly.
 
 === 11.8 Portable OS Abstractions: Paths, Text Encoding, Filesystems, and Linear Processes
 <ch-10-8>
