@@ -3414,8 +3414,9 @@ impl Gen {
         if field { value } else { NONE64 }
     }
 
-    // The operands of `INST_VALUE_CALL` and its word: the function value, then
-    // the scalar arguments, taken `in`, of a call with a scalar result.
+    // The operands of `INST_VALUE_CALL` and its words: the function value,
+    // then the arguments, after the result's lane as `body_inout_args` lists
+    // them, for a result that is a scalar or a sequence.
     fn body_value_call(
         inout self,
         in h: Header,
@@ -3426,17 +3427,18 @@ impl Gen {
         if !self.body_value_type(i.ty) || !self.body_operand(in h, i.a, inout ops) {
             return false;
         }
-        for k in 0..self.program.op(inc(i.a)) {
-            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            if self.program.op(at) != PASS_IN || !self.body_operand(in h, inc(at), inout ops) {
-                return false;
-            }
-            let ty = n32(u64_at(in h.vty, u64_at(in ops, inc(k))));
-            if !self.body_value_type(ty) {
+        let n = self.program.op(inc(i.a));
+        for k in 0..n {
+            if self.program.op(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)) == PASS_SINK {
                 return false;
             }
         }
         extra.push(self.body_lane(i.ty));
+        if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
+            return false;
+        }
+        // No result storage: the result is one word.
+        extra.push(0);
         true
     }
 
@@ -3635,12 +3637,13 @@ impl Gen {
         if !ch.plain || !ch.fails.is_empty() || !self.body_value_type(ch.result) {
             return false;
         }
+        let mut lanes = self.take_words();
         for k in 0..ch.params.len() {
-            if u64_at(in ch.ppass, k) != PASS_IN
-                || !self.body_value_type(n32(u64_at(in ch.pty, k)))
-            {
+            let lane = self.body_param_lane(n32(u64_at(in ch.pty, k)), u64_at(in ch.ppass, k));
+            if lane == 0 {
                 return false;
             }
+            lanes.push(lane);
         }
         records.push(RECORD_FUNCTION);
         records.push(widen_u64(name));
@@ -3649,12 +3652,27 @@ impl Gen {
         for k in 0..ch.params.len() {
             records.push(u64_at(in ch.params, k));
         }
-        for k in 0..ch.params.len() {
-            records.push(self.body_lane(n32(u64_at(in ch.pty, k))));
-        }
+        records.extend(in lanes.as_slice());
+        self.recycle_words(sink lanes);
         records.push(self.body_lane(ch.result));
         records.push(0);
         true
+    }
+
+    // The lane in which a call through a record passes a parameter of type
+    // `t` taken `pass`: an `inout` one or a struct is the address of its
+    // storage. 0 for one such a call does not pass.
+    fn body_param_lane(inout self, t: u32, pass: u64) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let value = self.body_value_type(d);
+        let aggregate = !value && self.body_lane(d) == LANE_PRODUCT && !self.body_is_slice(d);
+        if (pass != PASS_IN && pass != PASS_INOUT) || (!value && !aggregate) {
+            0
+        } else if aggregate || pass == PASS_INOUT {
+            LANE_I64
+        } else {
+            self.body_lane(d)
+        }
     }
 
     // Whether a call through a record passes a value of type `t`: a register
@@ -8050,6 +8068,7 @@ impl Gen {
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
                 && kind != INST_CLOSURE_CALL
+                && kind != INST_VALUE_CALL
                 && kind != INST_DISPATCH
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
@@ -9397,8 +9416,9 @@ impl Gen {
             | (receiver << SEQ_WHY_RECEIVER_SHIFT)
     }
 
-    // Whether value `v` is an argument a direct call of a program function
-    // borrows with `pass` (#2829): a struct or slice place, lent its address.
+    // Whether value `v` is an argument a direct call of a program function,
+    // or a call of a function value, borrows with `pass` (#2829): a struct or
+    // slice place, lent its address.
     // A value nothing uses is lent to no one: the inliner substitutes the
     // callee's `inout` parameter with the place and leaves its read dead.
     fn body_call_lends(in self, v: u64, pass: u64) -> bool {
@@ -9413,7 +9433,9 @@ impl Gen {
             for ii in 0..row.ic {
                 let at = add(row.i0, ii);
                 let i = self.program.inst(at);
-                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
+                let calls = i.op == Op::Indirect
+                    || (i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))) == NONE64);
+                if calls {
                     for k in 0..self.program.op(inc(i.a)) {
                         let arg_at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                         if self.program.op(arg_at) == pass && self.program.op(inc(arg_at)) == v {
