@@ -2067,23 +2067,70 @@ pub fn executable_plans_probe(
     serialized(ok, in bytes, in clif)
 }
 
-pub fn executable_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
-    instance_batch_of(in walk, true, start)
+pub fn executable_instance_batch(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    start: u64,
+) -> ChunkSeq[u8] {
+    instance_batch_of(in req, in walk, true, start)
 }
 
 // `executable_instance_batch` for a library's instances (its roots are the
 // library task's, not an executable's entry).
-pub fn library_instance_batch(in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
-    instance_batch_of(in walk, false, start)
+pub fn library_instance_batch(in req: Slice[u8], in walk: Slice[u8], start: u64) -> ChunkSeq[u8] {
+    instance_batch_of(in req, in walk, false, start)
 }
 
-fn instance_batch_of(in walk: Slice[u8], executable: bool, start: u64) -> ChunkSeq[u8] {
+// Where the calls input of request `req` starts and ends, read past the
+// header as `object_of_measured` reads it: the target, the flags, the name,
+// the keep and option words and the exports. False for a short request.
+fn calls_input_span(in req: Slice[u8]) -> (bool, u64, u64) {
+    let mut r = Reader { pos: 0, bad: false };
+    let _triple = r.span(in req);
+    let _flags = r.span(in req);
+    let _name = r.span(in req);
+    let _keep = r.word(in req);
+    let _options = r.word(in req);
+    let exports = r.word(in req);
+    for _ in 0..exports {
+        if r.bad {
+            break;
+        }
+        let _key = r.span(in req);
+        let _symbol = r.span(in req);
+    }
+    let (start, end) = r.span(in req);
+    (!r.bad, start, end)
+}
+
+fn instance_batch_of(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    executable: bool,
+    start: u64,
+) -> ChunkSeq[u8] {
     let from = (WALK_FILE_WORDS *% WORD_BYTES);
     if walk.len() < from {
         return failed(in MALFORMED_WALK.as_bytes());
     }
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
-    let (ok, bytes) = instance_batch(in walk[from..walk.len()], optimize, executable, start);
+    // The calls input from the walk's `rest` on holds the foreign-call and
+    // handler facts, which an instance's plan takes as the whole program's
+    // planning does.
+    let (read, calls_start, calls_end) = calls_input_span(in req);
+    if !read {
+        return failed(in MALFORMED_BATCHES.as_bytes());
+    }
+    let calls_len = calls_end -% calls_start;
+    let rest = walk.try_read_u64_le(0).unwrap_or(0);
+    let facts_start = calls_start +% (if rest > calls_len { calls_len } else { rest });
+    let (ok, bytes) = instance_batch(
+        in walk[from..walk.len()],
+        in req[facts_start..calls_end],
+        optimize,
+        executable,
+        start,
+    );
     if !ok {
         return failed(in MALFORMED_BATCHES.as_bytes());
     }
