@@ -31,6 +31,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("vector", 40),
     ("wide_aggregates", 5),
     ("wide_aggregates_division", 92),
+    ("closure_loops", 1),
     ("wide_division_fusion", 5),
     ("wide_literals", 5),
 ];
