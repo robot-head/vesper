@@ -38,6 +38,7 @@ use @vesper/check-core-typing::exprs::{
     takes_value,
 };
 use @vesper/check-core-typing::methods::{
+    borrows_source_operand,
     builtin_receiver_pass,
     inherent_index,
     is_method,
@@ -116,6 +117,7 @@ use self::linear::{
     paths_overlap,
     pattern_binds,
     is_shared_pattern,
+    is_shared_type,
     pattern_binds_at,
     pattern_binds_nothing,
     place_root,
@@ -295,6 +297,9 @@ copy struct Write {
     // A builtin receiver counted as written only because `receiver_pass` is
     // conservative: the operation itself reads it (`builtin_receiver_pass`).
     assumed: bool,
+    // The projection of the parameter the place is lent to, as an index of
+    // `Projections`: the loan covers its declared paths only. NONE64 else.
+    projection: u64,
 }
 
 // A sequence place (a name or a field path) a `for` iterates, whose body
@@ -544,6 +549,9 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
     }
     if callee.kind == E_FIELD {
         let receiver = ex_type(in ck, callee.x);
+        if receiver != NONE32 && borrows_source_operand(in ck, receiver, callee.y, ex.n, i) {
+            return P_IN;
+        }
         return method_pass_on(inout ck, callee.y, i +% 1, receiver);
     }
     if callee.kind == E_NAME {
@@ -1750,6 +1758,55 @@ fn arm_binder_borrowed(
     false
 }
 
+// Whether the binding `root` at `site` is bound by a `match` over a view: an
+// element view (`xs.try_get(i)`), a place in a borrowed parameter, or a place
+// in such a binding. What it names belongs to the viewed value, so a `match`
+// on it lends it and moves nothing.
+fn view_binder(
+    in ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    root: u32,
+    site: u64,
+) -> bool {
+    if site == NONE64 {
+        return false;
+    }
+    let mut next = ck.next_enclosing(0, site, site);
+    while next < ck.exs.len() {
+        let k = next;
+        next = ck.next_enclosing(k +% 1, site, site);
+        if ck.ex_kind(wrapping_u32(k)) != E_MATCH {
+            continue;
+        }
+        let m = ck.ex(wrapping_u32(k));
+        if m.kind != E_MATCH || site < m.start || site >= m.end {
+            continue;
+        }
+        let mut binds = false;
+        for a in 0..widen_u64(m.n) {
+            if let Option::Some(arm) = ck.arms.try_get(widen_u64(m.a) +% a) {
+                binds = binds || pattern_binds_at(in ck, arm.pat, root, site);
+            }
+        }
+        if !binds {
+            continue;
+        }
+        let scrutinee = ck.ex(m.x);
+        if scrutinee.kind == E_CALL && ck.ex(scrutinee.x).kind == E_FIELD {
+            return element_view_call(in ck, scrutinee);
+        }
+        if scrutinee.kind != E_NAME && scrutinee.kind != E_FIELD {
+            return false;
+        }
+        let base = place_root(in ck, m.x);
+        return base != NONE32
+            && (borrowed_param(in ck, in user, in spans, m.start, base, true, false)
+                || view_binder(in ck, in user, in spans, base, root_site(in ck, m.x)));
+    }
+    false
+}
+
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
 }
@@ -2770,6 +2827,67 @@ fn match_borrows_write(inout ck: Ck, scrutinee: u32, wr: Write, writable: bool) 
     checked
 }
 
+// The `match` on a `Shared` handle (§14.4) whose arms make the access `wr`
+// of the handle it lends them, or NONE32. The scrutinee's own access
+// precedes the borrow.
+fn shared_lender(inout ck: Ck, wr: Write) -> u32 {
+    if !ck.ctx.world.shared_active || wr.root == NONE32 {
+        return NONE32;
+    }
+    let mut k = ck.next_enclosing(0, wr.start, wr.end);
+    while k < ck.exs.len() {
+        let here = wrapping_u32(k);
+        let m = ck.ex(here);
+        k = ck.next_enclosing(k +% 1, wr.start, wr.end);
+        if m.kind != E_MATCH {
+            continue;
+        }
+        let whole = ck.ex(m.x);
+        if wr.start >= whole.start && wr.end <= whole.end {
+            continue;
+        }
+        if is_shared_type(in ck, ex_type(in ck, m.x))
+            && match_borrows_write(inout ck, m.x, wr, false)
+        {
+            return here;
+        }
+    }
+    NONE32
+}
+
+// The E0301 row of the access `wr` of the handle the `match` `lender` lends,
+// named by the scrutinee: the access is of the same handle.
+fn shared_lend_finding(in ck: Ck, lender: u32, wr: Write) -> FailUnwind {
+    let scrutinee = ck.ex_x(lender);
+    let whole = ck.ex(scrutinee);
+    FailUnwind {
+        kind: FINDING_MATCH_BORROW,
+        effect: scrutinee,
+        start: wr.start,
+        end: wr.end,
+        name: scrutinee,
+        binding_start: whole.start,
+        binding_end: whole.end,
+        use_start: whole.start,
+        use_end: whole.end,
+    }
+}
+
+// Whether `e` is the scrutinee of a `match` on a `Shared` handle, which
+// lends the handle to its arms and moves nothing.
+fn lends_shared_scrutinee(in ck: Ck, e: u32) -> bool {
+    if !is_shared_type(in ck, ex_type(in ck, e)) {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let k = wrapping_u32(i);
+        if ck.ex_kind(k) == E_MATCH && ck.ex_x(k) == e {
+            return true;
+        }
+    }
+    false
+}
+
 fn match_borrows_write_with_buffers(
     in ck: Ck,
     scrutinee: u32,
@@ -2952,10 +3070,10 @@ fn disjoint_match_arg(
     true
 }
 
-// Whether `arg` calls a function that returns a copy keeping no view and
-// every argument of it that names the lent binding is another field of it
-// (`n.props.push(init_props(c, inout n.flags))`): those loans end before the
-// reserved receiver activates.
+// Whether `arg` calls a function that returns a value keeping no view and
+// every argument of it that names the lent binding is another field of it, or
+// such a call itself (`n.props.push(init_props(c, inout n.flags))`): those
+// loans end before the reserved receiver activates.
 fn disjoint_function_arg(
     inout ck: Ck,
     in uses: NameUses,
@@ -2968,7 +3086,6 @@ fn disjoint_function_arg(
     let callee = ck.ex(arg.x);
     if root == NONE32
         || ty == NONE32
-        || mode_at(in ck, ty, arg.start) != TyMode::Copy
         || borrows_view(in ck, arg_id)
         || indexed_name_inside(in ck, in uses, root, callee.start, callee.end)
     {
@@ -2982,6 +3099,7 @@ fn disjoint_function_arg(
         let x = ck.ex(inner.expr);
         if indexed_name_inside(in ck, in uses, root, x.start, x.end)
             && !disjoint_field_arg(inout ck, in uses, receiver_id, x, inner.expr)
+            && !disjoint_method_arg(inout ck, in uses, receiver_id, x, inner.expr)
         {
             return false;
         }
@@ -3218,6 +3336,7 @@ fn call_conflicts(
                 site: root_site(in ck, callee.x),
                 assumed: builtin_receiver_pass(in ck, ex_type(in ck, callee.x), callee.y, ex.n)
                     == P_IN,
+                projection: NONE64,
             });
             if root != NONE32 {
                 let receiver = ck.ex(callee.x);
@@ -3300,6 +3419,11 @@ fn call_conflicts(
             moved: false,
             site,
             assumed: false,
+            projection: if a.kind == E_NAME && a.y == 0 {
+                argument_projection(in ck, in proj, e, i)
+            } else {
+                NONE64
+            },
         });
         if root == NONE32 {
             continue;
@@ -4104,6 +4228,21 @@ fn loop_spans(in ck: Ck, e: u32) -> u64 {
     NONE64
 }
 
+// Whether no path the projection `pi` declares overlaps the field place
+// `place`: a binding lent to such a parameter keeps `place` to the caller.
+fn lends_elsewhere(in ck: Ck, in proj: Projections, pi: u64, place: u32) -> bool {
+    let mut fields = ChunkSeq::new[u32]();
+    if field_chain(in ck, place, inout fields) == NONE32 || fields.is_empty() {
+        return false;
+    }
+    for k in 0..path_count(in proj, pi) {
+        if overlaps(in declared_path(in proj, pi, k), in fields) {
+            return false;
+        }
+    }
+    true
+}
+
 // The writes, `inout` loans and moves of a sequence place in the body of the
 // `for` that iterates it (E0301 each, at the place the body names). Other
 // mentions of an overlapping place must be reads; a move, an assignment or a
@@ -4111,6 +4250,7 @@ fn loop_spans(in ck: Ck, e: u32) -> u64 {
 fn loop_place_findings(
     inout ck: Ck,
     in place: LoopPlace,
+    in proj: Projections,
     in writes: Slice[Write],
     in borrowed: ChunkSeq[u8],
     inout found: ChunkSeq[FailUnwind],
@@ -4122,6 +4262,7 @@ fn loop_place_findings(
     let checked = loop_place_findings_with_buffers(
         in ck,
         in place,
+        in proj,
         in writes,
         in borrowed,
         inout found,
@@ -4140,6 +4281,7 @@ fn loop_place_findings(
 fn loop_place_findings_with_buffers(
     in ck: Ck,
     in place: LoopPlace,
+    in proj: Projections,
     in writes: Slice[Write],
     in borrowed: ChunkSeq[u8],
     inout found: ChunkSeq[FailUnwind],
@@ -4186,6 +4328,8 @@ fn loop_place_findings_with_buffers(
             continue;
         }
         let mut write = false;
+        // Lent to a parameter projected onto other fields.
+        let mut spared = false;
         for k in 0..moves.len() {
             let wr = match moves.try_get(k) {
                 Option::Some(x) => x,
@@ -4204,8 +4348,17 @@ fn loop_place_findings_with_buffers(
                 Option::None => continue,
             };
             if name.start >= wr.start && name.end <= wr.end {
-                write = true;
+                if wr.projection != NONE64
+                    && lends_elsewhere(in ck, in proj, wr.projection, place.place)
+                {
+                    spared = true;
+                } else {
+                    write = true;
+                }
             }
+        }
+        if spared && !write {
+            continue;
         }
         if write {
             let at = ck.ex(mention);
@@ -5077,7 +5230,10 @@ fn reach_bound(in ck: Ck, e: u32, end: u64) -> u64 {
         if x.kind == E_CLOSURE || x.kind == E_HANDLE {
             return end;
         }
-        if x.kind == E_RETURN && x.end < bound {
+        // A `raise` around the move ends the function as a `return` does.
+        if (x.kind == E_RETURN || (x.kind == E_CALL && raises_out(in ck, wrapping_u32(i))))
+            && x.end < bound
+        {
             bound = x.end;
         }
         // The bounds of a `for` are evaluated once, before its body repeats.
@@ -5200,6 +5356,22 @@ fn block_leaves_after(in ck: Ck, e: u32, block: u32) -> u64 {
 // The conflicts of a move other than a later access of the binding: an
 // earlier access in a call around it, or a loop or closure the binding is
 // not bound in.
+// Where the argument of `call` holding `moved` starts, or `moved` itself when
+// no argument holds it.
+fn argument_start(in ck: Ck, call: Ex, moved: Ex) -> u64 {
+    for i in 0..widen_u64(call.n) {
+        let arg = arg_at(in ck, widen_u64(call.a) +% i);
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(arg.expr);
+        if x.start <= moved.start && moved.end <= x.end {
+            return x.start;
+        }
+    }
+    moved.start
+}
+
 fn move_blocked(
     in ck: Ck,
     e: u32,
@@ -5232,8 +5404,20 @@ fn move_blocked(
             continue;
         }
         // An earlier closure argument borrows its whole captured binding.
+        // What the moved value's own argument reads first is no loan of this
+        // call: `f(Out { found: !s.is_empty(), s })`. Neither is a binding
+        // that one of the call's arguments declares for itself.
         if around.kind == E_CALL
-            && (names_binding_overlapping(in ck, root, site, around.start, moved.start, moved, e)
+            && !bound_inside(in ck, root, site, around.start, around.end)
+            && (names_binding_overlapping(
+                in ck,
+                root,
+                site,
+                around.start,
+                argument_start(in ck, around, moved),
+                moved,
+                e,
+            )
                 || captured_later(in ck, root, around.start, moved.start))
         {
             return true;
@@ -5942,7 +6126,12 @@ fn affine_findings(
     for k in 0..ordered.len() {
         let u = u32_at(in ordered, k);
         let place = use_place(inout ck, in callees, u);
-        if place == NONE32 || marked(in scrutinees, place) {
+        // A scrutinee lends or takes by its patterns. The one being proven
+        // takes, since its match conflicts with a later use; a later one can
+        // only conflict with it.
+        if place == NONE32
+            || (marked(in scrutinees, place) && ck.ex_start(place) < ck.ex_start(e))
+        {
             return false;
         }
         if place != u {
@@ -6019,6 +6208,9 @@ fn affine_findings(
             return_vector[u32](inout ck.work.ids, sink moved_path);
         }
         if hits.is_empty() {
+            if marked(in scrutinees, place) && place != e {
+                return false;
+            }
             if takes {
                 if move_blocked(in ck, place, root, false, scope, scope_end, true) {
                     return false;
@@ -6325,6 +6517,22 @@ pub fn maybe_ownership_error(
             }
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             mark(inout borrowed, ex.x);
+            if ck.ctx.world.shared_active {
+                let target = ck.ex(ex.x);
+                let assigned = Write {
+                    root: place_root(in ck, ex.x),
+                    receiver_call: NONE32,
+                    start: target.start,
+                    end: target.end,
+                    moved: false,
+                    site: root_site(in ck, ex.x),
+                    assumed: false,
+                };
+                let lender = shared_lender(inout ck, assigned);
+                if lender != NONE32 {
+                    found.push(shared_lend_finding(in ck, lender, assigned));
+                }
+            }
             let mut shared_projection = false;
             for k in 0..shared_assignments.len() {
                 if u32_at(in shared_assignments, k) == wrapping_u32(i) {
@@ -6349,6 +6557,7 @@ pub fn maybe_ownership_error(
                     moved: false,
                     site: root_site(in ck, ex.x),
                     assumed: false,
+                    projection: NONE64,
                 });
             }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
@@ -6540,10 +6749,32 @@ pub fn maybe_ownership_error(
         }
         let matched = marked(in scrutinees, e);
         let root = place_root(in ck, e);
+        if matched && lends_shared_scrutinee(in ck, e) {
+            continue;
+        }
+        if ck.ctx.world.shared_active {
+            let taken = Write {
+                root,
+                receiver_call: NONE32,
+                start: ex.start,
+                end: ex.end,
+                moved: true,
+                site: root_site(in ck, e),
+                assumed: false,
+            };
+            let lender = shared_lender(inout ck, taken);
+            if lender != NONE32 {
+                found.push(shared_lend_finding(in ck, lender, taken));
+                continue;
+            }
+        }
         // A linear value's moves are the proof's above.
         let linear = value_mode == TyMode::Linear;
-        // A match whose patterns bind nothing only tests the place.
-        if !linear && marked(in inert, e) {
+        // A match whose patterns bind nothing only tests the place, and one
+        // on a place inside a view lends it.
+        if !linear && (marked(in inert, e)
+            || (matched && view_binder(in ck, in user, in spans, root, root_site(in ck, e))))
+        {
             continue;
         }
         // What a `match` binds from a `Shared` handle stays in its block.
@@ -6636,6 +6867,7 @@ pub fn maybe_ownership_error(
                 moved: true,
                 site,
                 assumed: false,
+                projection: NONE64,
             });
         }
     }
@@ -6683,6 +6915,7 @@ pub fn maybe_ownership_error(
         if !loop_place_findings(
             inout ck,
             in place,
+            in proj,
             in writes.as_slice(),
             in borrowed,
             inout found,
@@ -6733,6 +6966,11 @@ pub fn maybe_ownership_error(
                 || !shared_receiver_write(in ck, in user, wr, inout found))
         {
             return OWNERSHIP_SHARED;
+        }
+        let lender = shared_lender(inout ck, wr);
+        if lender != NONE32 {
+            found.push(shared_lend_finding(in ck, lender, wr));
+            continue;
         }
         let mut k = ck.next_enclosing(0, wr.start, wr.end);
         while k < count {
