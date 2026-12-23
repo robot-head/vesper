@@ -1128,6 +1128,10 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// Set on a float sub-operation or write operation planned in
+// `eff [ConstDenorm]` code: subnormal operands and results are zeros of the
+// same sign. emit/src/body.ves reads it.
+const FLOAT_FLUSH: u64 = 4294967296;
 
 // Sub-operations of `INST_CALL_BUILTIN`.
 const CB_BIT: u64 = 1;
@@ -1698,6 +1702,8 @@ pub struct Header {
     // the header names no bounds, captures, or effects other than `Fail`
     // instances and erased capabilities
     plain: bool,
+    // the row names `ConstDenorm`
+    denorm: bool,
     // the names and handler capabilities the graph takes from outside
     // (a nested graph's)
     captures: u64,
@@ -2822,7 +2828,10 @@ impl Gen {
                 let row = self.ctx.types.row(effects);
                 for k in 0..widen_u64(row.n) {
                     let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-                    if effect.name != syms.fail && !self.effect_in_scope(effect.name) {
+                    if effect.name != syms.fail
+                        && !syms.is_erased(effect.name)
+                        && !self.effect_in_scope(effect.name)
+                    {
                         return false;
                     }
                 }
@@ -3377,12 +3386,29 @@ impl Gen {
             } else if eff_name != ops_s.const_time
                 && eff_name != ops_s.realtime
                 && eff_name != ops_s.det_float
+                && eff_name != ops_s.const_denorm
                 && eff_name != ops_s.isa
             {
                 plain = false;
             }
         }
         (plain, captures)
+    }
+
+    // Whether the effect row of type `effects` names `ConstDenorm`.
+    fn row_has_const_denorm(in self, effects: u32) -> bool {
+        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
+        for k in 0..widen_u64(row.n) {
+            if self.ctx.types.effect_at(add(widen_u64(row.a), k)).name == self.ops.const_denorm {
+                return true;
+            }
+        }
+        false
+    }
+
+    // A float sub-operation or write operation as planned in this graph.
+    fn float_op(in self, op: u64) -> u64 {
+        if self.denorm { op | FLOAT_FLUSH } else { op }
     }
 
     // The number of type binders in the header of `f` (the `nb` word after
@@ -3433,6 +3459,7 @@ impl Gen {
             ppass: ChunkSeq::new[u64](),
             fails: ChunkSeq::new[u64](),
             plain: true,
+            denorm: false,
             captures: 0,
             capture_names: ChunkSeq::new[u64](),
         };
@@ -3463,6 +3490,7 @@ impl Gen {
             inout h.fails,
         );
         h.plain = eff_plain;
+        h.denorm = self.row_has_const_denorm(effects);
         h.captures = eff_captures;
         i = add(i, 2);
         let nb = self.program.op(i);
@@ -3679,7 +3707,7 @@ impl Gen {
         let fun = self.body_float_unary_op(op, op_def, op_lane, i.s0, i.s1, inout meta);
         if fun != 0 {
             kind = INST_FLOAT_UNARY;
-            extra.push(fun);
+            extra.push(self.float_op(fun));
             extra.push(meta);
             extra.push(op_kind);
             extra.push(res_kind);
@@ -3727,7 +3755,7 @@ impl Gen {
         }
         if op == self.ops.minus && (op_lane == LANE_F32 || op_lane == LANE_F64) {
             kind = INST_FLOAT_UNARY;
-            extra.push(FUN_FNEG);
+            extra.push(self.float_op(FUN_FNEG));
             extra.push(0);
             extra.push(op_kind);
             extra.push(res_kind);
@@ -4186,7 +4214,7 @@ impl Gen {
                 return false;
             }
             kind = INST_FLOAT_BINARY;
-            extra.push(fb);
+            extra.push(self.float_op(fb));
             return true;
         }
         let d0 = default_type(inout self.ctx.types, t0);
@@ -5594,13 +5622,13 @@ impl Gen {
         }
         if local_lane == LANE_F32 || local_lane == LANE_F64 {
             if assign == ops_s.plus_eq {
-                WOP_FADD
+                self.float_op(WOP_FADD)
             } else if assign == ops_s.minus_eq {
-                WOP_FSUB
+                self.float_op(WOP_FSUB)
             } else if assign == ops_s.star_eq {
-                WOP_FMUL
+                self.float_op(WOP_FMUL)
             } else if assign == ops_s.slash_eq {
-                WOP_FDIV
+                self.float_op(WOP_FDIV)
             } else {
                 0
             }
@@ -5986,7 +6014,7 @@ impl Gen {
             kind = INST_CALL_BUILTIN;
             builtin_calls.push(call);
             extra.push(CB_FMA);
-            extra.push(0);
+            extra.push(self.float_op(0));
             extra.push(0);
             extra.push(0);
             for m in 0..nargs {
@@ -6002,7 +6030,7 @@ impl Gen {
             kind = INST_CALL_BUILTIN;
             builtin_calls.push(call);
             extra.push(if fop == FOP_MIN { CB_FMIN } else { CB_FMAX });
-            extra.push(0);
+            extra.push(self.float_op(0));
             extra.push(0);
             extra.push(0);
             for m in 0..nargs {
@@ -6028,7 +6056,7 @@ impl Gen {
                 kind = INST_CALL_BUILTIN;
                 builtin_calls.push(call);
                 extra.push(CB_FLOAT_UNARY);
-                extra.push(fun);
+                extra.push(self.float_op(fun));
                 extra.push(meta);
                 extra.push(site_kind);
                 extra.push(u64_at(in arg_kinds, 0));
@@ -6463,7 +6491,9 @@ impl Gen {
             kind = INST_FN_TAG;
         } else if i.op == Op::Closure {
             kind = INST_CLOSURE;
-            if !self.body_closure(in h, i, inout extra) {
+            // A closure's graph is planned on its own row, so it would not
+            // flush subnormals in `eff [ConstDenorm]` code.
+            if self.denorm || !self.body_closure(in h, i, inout extra) {
                 return false;
             }
         } else if i.op == Op::Read {
@@ -6901,9 +6931,10 @@ impl Gen {
                 kind = INST_ISA_SUPPORTED;
                 extra.push(profile);
             } else {
-                // A lanes operation: `numeric::VECTOR`'s request (#5108).
+                // A lanes operation: `numeric::VECTOR`'s request (#5108). Its
+                // float lanes have no software flush for `eff [ConstDenorm]`.
                 kind = INST_VECTOR;
-                if !self.body_vector(in h, i, row.label, inout ops, inout extra) {
+                if self.denorm || !self.body_vector(in h, i, row.label, inout ops, inout extra) {
                     return false;
                 }
             }
@@ -12524,6 +12555,7 @@ impl Gen {
         self.fn_env = ChunkSeq::new[u64]();
         self.fn_lane = false;
         let h = self.body_header(f);
+        self.denorm = h.denorm;
         self.exit_owner = f.name;
         self.exit_result = h.result;
         self.exit_returned = self.enums.returns(fi);

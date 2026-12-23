@@ -65,6 +65,7 @@ use self::input::{
     V_RT,
     V_STACK,
     WFW,
+    WF_CALLEES,
     WF_CLOSURE,
     WF_END,
     WF_GATE,
@@ -662,6 +663,44 @@ pub fn capability_verifiers(in ctx: Cx) -> u64 {
     verifiers
 }
 
+// A capability function that was not emitted on its own was expanded into its
+// callers, such as one that performs at their handler. Its capabilities are
+// verified there, so each such caller takes them as it takes a closure's. The
+// bits it takes are set again above `CAP_BITS`, which names them in messages.
+fn take_expanded_capabilities(inout ctx: Cx) {
+    let mut emitted = take_vector[u64](inout ctx.work.words);
+    loop {
+        let mut changed = false;
+        for i in 0..ctx.world_fns.len() / WFW {
+            let first = wfw(in ctx, i, WF_CALLEES);
+            for k in 0..wfw(in ctx, i, WF_CALLEES +% 1) {
+                let callee = pw(in ctx, first +% k);
+                let row = world_fn(in ctx, callee);
+                if row == NONE || wfw(in ctx, row, WF_SPECIALIZED) != 1 {
+                    continue;
+                }
+                let caps = wfw(in ctx, row, WF_OWN) | wfw(in ctx, row, WF_CLOSURE);
+                let closure = wfw(in ctx, i, WF_CLOSURE);
+                let taken = caps & ~closure & (wrapping_shl_u64(1, CAP_BITS) -% 1);
+                if taken == 0 {
+                    continue;
+                }
+                instances(in ctx, callee, inout emitted);
+                if emitted.is_empty() {
+                    let at = i *% WFW +% WF_CLOSURE;
+                    let marked = taken | wrapping_shl_u64(taken, wrapping_u32(CAP_BITS));
+                    let _ = ctx.world_fns.try_set(at, closure | marked);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return_vector[u64](inout ctx.work.words, sink emitted);
+}
+
 fn not_emitted(inout ctx: Cx, name: u64) {
     let world_row = world_fn(in ctx, name);
     if world_row != NONE && wfw(in ctx, world_row, WF_SPECIALIZED) == 1 {
@@ -919,19 +958,31 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
         let closure = wfw(in ctx, world_index, WF_CLOSURE);
         for cap_bit in 0..CAP_BITS {
             let cap = wrapping_shl_u64(1, cap_bit);
+            let expanded = (closure & wrapping_shl_u64(cap, wrapping_u32(CAP_BITS))) != 0;
             if (closure & cap) != 0 && cap != CAP_DENORM && (own & cap) == 0 {
                 instances(in ctx, name, inout emitted);
                 if emitted.is_empty() {
                     let message_at = ctx.report.text.len();
                     verifier_name(inout ctx.report.text, cap_verifier(cap));
-                    put(inout ctx.report.text, ": a closure in ");
+                    put(
+                        inout ctx.report.text,
+                        if expanded {
+                            ": a function expanded in "
+                        } else {
+                            ": a closure in "
+                        },
+                    );
                     not_emitted(inout ctx, name);
                     dnote(inout ctx, message_at);
                 } else if cap == CAP_CT {
                     let message_at = ctx.report.text.len();
                     put(
                         inout ctx.report.text,
-                        "an eff [ConstTime] closure is specialized into this function, which is not ConstTime; the backend cannot tell which of its values are secret. Move the closure body into a named ConstTime function",
+                        if expanded {
+                            "an eff [ConstTime] function is expanded into this function, which is not ConstTime; the backend cannot tell which of its values are secret. Declare eff [ConstTime] on this function"
+                        } else {
+                            "an eff [ConstTime] closure is specialized into this function, which is not ConstTime; the backend cannot tell which of its values are secret. Move the closure body into a named ConstTime function"
+                        },
                     );
                     let message_len = ctx.report.text.len() -% message_at;
                     let rule_at = ctx.report.text.len();
@@ -955,7 +1006,11 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
                     puts(inout ctx.report.text, in ctx.names, name);
                     put(
                         inout ctx.report.text,
-                        "' contains an eff [Realtime] closure and is checked as a realtime root as a whole",
+                        if expanded {
+                            "' has an eff [Realtime] function expanded into it and is checked as a realtime root as a whole"
+                        } else {
+                            "' contains an eff [Realtime] closure and is checked as a realtime root as a whole"
+                        },
                     );
                     dnote(inout ctx, message_at);
                     for q in 0..emitted.len() {
@@ -968,7 +1023,11 @@ pub fn derive_policy(inout ctx: Cx, explicit_all: bool) {
                     puts(inout ctx.report.text, in ctx.names, name);
                     put(
                         inout ctx.report.text,
-                        "' contains an eff [DetFloat] closure and is audited as a whole",
+                        if expanded {
+                            "' has an eff [DetFloat] function expanded into it and is audited as a whole"
+                        } else {
+                            "' contains an eff [DetFloat] closure and is audited as a whole"
+                        },
                     );
                     dnote(inout ctx, message_at);
                     for q in 0..emitted.len() {
@@ -999,6 +1058,7 @@ pub fn run(inout ctx: Cx) {
         verify_emitted(inout ctx, ctx.requested);
         return;
     }
+    take_expanded_capabilities(inout ctx);
     let mask = ctx.requested | capability_verifiers(in ctx);
     if mask == 0 {
         ctx.report.verifiers = 0;
