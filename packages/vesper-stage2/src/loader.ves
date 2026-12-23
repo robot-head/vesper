@@ -35,6 +35,7 @@ use @vesper/check-data::util::{
     work_vectors,
 };
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
+use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
 use @vesper/preludes::{
     atomics_source,
     option_source,
@@ -511,6 +512,7 @@ struct Manifest {
 struct SysModuleSpec {
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
+    public: bool,
 }
 
 // A module `mount_sys_modules` read for a target: its package, name, `.vsys`
@@ -518,6 +520,7 @@ struct SysModuleSpec {
 // empty when it declares none.
 struct MountedModule {
     pkg: u64,
+    public: bool,
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
     source: ChunkSeq[u8],
@@ -612,21 +615,21 @@ const MANIFEST_MODULE_PREFIX: Str = "[vsys.";
 const MANIFEST_MODULES_SECTION: u8 = 4;
 const MANIFEST_MODULE_SECTION: u8 = 5;
 const MANIFEST_PATH_KEY: Str = "path";
+const MANIFEST_VISIBILITY_KEY: Str = "visibility";
+const MANIFEST_PUBLIC: Str = "pub";
 const CLOSE_BRACKET: u8 = 93;
 const EQUALS_BYTE: u8 = 61;
 
-// The range of the quoted value of `path` in the inline table of
+// The range of the quoted value of `wanted` in the inline table of
 // `text[start..end]`, and whether it has one.
-fn inline_path(in text: Slice[u8], start: u64, end: u64) -> (u64, u64, bool) {
-    let key = MANIFEST_PATH_KEY.len();
+fn inline_value(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> (u64, u64, bool) {
+    let key = wanted.len();
     let mut at = start;
     loop {
         if at >= end {
             return (0, 0, false);
         }
-        if (at +% key) <= end
-            && eq_bytes(in text[at..(at +% key)], in MANIFEST_PATH_KEY.as_bytes())
-        {
+        if (at +% key) <= end && eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
             let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
             if equals < end {
                 let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
@@ -644,7 +647,36 @@ fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in pa
     name_copy.extend(in name);
     let mut path_copy = ChunkSeq::new[u8]();
     path_copy.extend(in path);
-    modules.push(SysModuleSpec { name: name_copy, path: path_copy });
+    modules.push(SysModuleSpec { name: name_copy, path: path_copy, public: false });
+}
+
+// `modules` with each one `public` names importable by dependents.
+fn publish_modules(
+    sink modules: ChunkSeq[SysModuleSpec],
+    in public: Slice[ChunkSeq[u8]],
+) -> ChunkSeq[SysModuleSpec] {
+    if public.is_empty() {
+        return modules;
+    }
+    let mut published = ChunkSeq::with_capacity[SysModuleSpec](modules.len());
+    for i in 0..modules.len() {
+        if let Option::Some(m) = modules.try_get(i) {
+            let mut exported = false;
+            for name in public {
+                if eq_bytes(in name.as_slice(), in m.name.as_slice()) {
+                    exported = true;
+                }
+            }
+            published.push(
+                SysModuleSpec {
+                    name: copy_bytes_seq(in m.name),
+                    path: copy_bytes_seq(in m.path),
+                    public: exported,
+                },
+            );
+        }
+    }
+    published
 }
 
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
@@ -657,6 +689,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
     let mut modules = ChunkSeq::new[SysModuleSpec]();
     let mut module_name = ChunkSeq::new[u8]();
+    let mut public_modules = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
     let mut pos: u64 = 0;
     loop {
@@ -727,14 +760,30 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 let (ka, kz) = trim_range(in text, la, eq);
                 if sec == MANIFEST_MODULES_SECTION {
                     // `name = { path = "..." }`.
-                    let (qa, qz, found) = inline_path(in text, eq +% 1, lz);
+                    let (qa, qz, found) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
                     if found {
                         push_module(inout modules, in text[ka..kz], in text[qa..qz]);
+                    }
+                    let (va, vz, listed) = inline_value(
+                        in text,
+                        eq +% 1,
+                        lz,
+                        MANIFEST_VISIBILITY_KEY,
+                    );
+                    if listed && eq_bytes(in text[va..vz], in MANIFEST_PUBLIC.as_bytes()) {
+                        let mut exported = ChunkSeq::new[u8]();
+                        exported.extend(in text[ka..kz]);
+                        public_modules.push(sink exported);
                     }
                 } else if eq_bytes(in text[ka..kz], in MANIFEST_PATH_KEY.as_bytes()) {
                     let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
                     if ok {
                         push_module(inout modules, in module_name.as_slice(), in text[a..z]);
+                    }
+                } else if eq_bytes(in text[ka..kz], in MANIFEST_VISIBILITY_KEY.as_bytes()) {
+                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
+                    if ok && eq_bytes(in text[a..z], in MANIFEST_PUBLIC.as_bytes()) {
+                        public_modules.push(sink copy_bytes_seq(in module_name));
                     }
                 }
             }
@@ -747,7 +796,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 if starts_with(in text[da..dz], in STANDARD_PACKAGE_PREFIX.as_bytes()) {
                     push_unique_name(inout dependency_names, in text[da..dz]);
                 }
-                let (pa, pz, found_path) = inline_path(in text, eq +% 1, lz);
+                let (pa, pz, found_path) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
                 if found_path {
                     let mut dn = ChunkSeq::new[u8]();
                     dn.extend(in text[da..dz]);
@@ -767,6 +816,7 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
             vsys.push(sink copy);
         }
     }
+    let modules = publish_modules(sink modules, in public_modules.as_slice());
     Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules }
 }
 
@@ -936,7 +986,11 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
     for i in 0..src.len() {
         if let Option::Some(m) = src.try_get(i) {
             copy.push(
-                SysModuleSpec { name: copy_bytes_seq(in m.name), path: copy_bytes_seq(in m.path) },
+                SysModuleSpec {
+                    name: copy_bytes_seq(in m.name),
+                    path: copy_bytes_seq(in m.path),
+                    public: m.public,
+                },
             );
         }
     }
@@ -990,6 +1044,7 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
     Option::Some(
         MountedModule {
             pkg,
+            public: spec.public,
             name: copy_bytes_seq(in spec.name),
             path: copy_bytes_seq(in spec.path),
             source: mount.declarations,
@@ -1037,6 +1092,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
         mounted.push(
             MountedModule {
                 pkg: module.pkg,
+                public: module.public,
                 name: copy_bytes_seq(in module.name),
                 path: copy_bytes_seq(in module.path),
                 source: copy_bytes_seq(in module.source),
@@ -1149,6 +1205,8 @@ struct ModEntry {
     // The file's length as the source map counts it: the text as read
     // (or its sugar expansion), without the derived conformances in `text`.
     rust_len: u64,
+    // Only its own package may import it.
+    package_private: bool,
 }
 
 fn module_entry(
@@ -1158,7 +1216,16 @@ fn module_entry(
     sink text: ChunkSeq[u8],
 ) -> ModEntry {
     let rust_len = text.len();
-    ModEntry { pkg, segs, file, text, rust_len, preflight: Atomic::new(0), inspect: false }
+    ModEntry {
+        pkg,
+        segs,
+        file,
+        text,
+        rust_len,
+        package_private: false,
+        preflight: Atomic::new(0),
+        inspect: false,
+    }
 }
 
 // Generated source with the trusted effect headers from the owning build plan.
@@ -3920,6 +3987,11 @@ pub fn package_graph_vsys_paths(in root_dir: Slice[u8]) -> Option[ChunkSeq[Chunk
 
 pub fn lint_has_descriptors(in discovered: Option[PackageGraph]) -> Option[bool] {
     if let Option::Some(graph) = discovered {
+        for module in graph.mounted.as_slice() {
+            if !module.library.is_empty() {
+                return Option::Some(true);
+            }
+        }
         for pkg in graph.packages.as_slice() {
             if !pkg.vsys_paths.is_empty() {
                 return Option::Some(true);
@@ -4642,6 +4714,7 @@ fn add_sys_modules(
         head.extend(in SYS_SEGMENT.as_bytes());
         segs.push(sink head);
         segs.push(sink copy_bytes_seq(in module.name));
+        let before = mods.len();
         collect_mod_files(
             inout index,
             pkg_idx,
@@ -4654,6 +4727,11 @@ fn add_sys_modules(
             inout files,
             inout mods,
         );
+        if !module.public && mods.len() > before {
+            if let Option::Some(entry) = mods.try_get_mut(before) {
+                entry.package_private = true;
+            }
+        }
     }
 }
 
@@ -6269,7 +6347,11 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
-                put_u64(inout r#out, m.pkg);
+                if m.package_private {
+                    put_u64(inout r#out, m.pkg +% PACKAGE_PRIVATE_MODULE);
+                } else {
+                    put_u64(inout r#out, m.pkg);
+                }
                 put_u64(inout r#out, m.segs.len());
                 for si in 0..m.segs.len() {
                     match m.segs.try_get(si) {

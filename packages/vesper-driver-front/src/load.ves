@@ -115,6 +115,7 @@ use @vesper/check-names-packages::{
     assembly_sugar_horizon,
     resolve_sugar_imports_bytes,
 };
+use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
 use @vesper/loom-calculus::loader::{
     DEP_HAS_PATH,
     DEP_NAME_END,
@@ -218,6 +219,8 @@ struct Ld {
     files: ChunkSeq[u64],
     // Modules: package, file, first segment, segment count.
     mods: ChunkSeq[u64],
+    // The indices of the modules only their own package may import.
+    private_mods: ChunkSeq[u64],
     // Module path segments (start, end).
     segs: ChunkSeq[u64],
     // The packages being loaded, outermost first.
@@ -1422,12 +1425,16 @@ fn declares_module(in l: Ld, first: u64, in name: Slice[u8]) -> bool {
 // The module `sys::name` of package `index`, with source `text`, shown as the
 // `.vsys` file it was read from.
 fn add_sys_module(
-    inout l.{files, mods, segs, t}: Ld,
+    inout l.{files, mods, segs, t, private_mods}: Ld,
     index: u64,
     in name: Slice[u8],
     in shown_file: Slice[u8],
     in text: Slice[u8],
+    private: bool,
 ) {
+    if private {
+        private_mods.push(l.mods.len() / MODULE);
+    }
     let first_seg = l.segs.len() / RANGE;
     let (ss, se) = keep(inout l, in SYS_SEGMENT.as_bytes());
     l.segs.push(ss);
@@ -1610,6 +1617,7 @@ fn mount_sys_modules(
                     in name.as_slice(),
                     in shown_file.as_slice(),
                     in mount.declarations.as_slice(),
+                    !eq(in visibility.as_slice(), in VISIBILITY_PUBLIC.as_bytes()),
                 );
                 if mount.library.is_empty() {
                     continue;
@@ -2969,6 +2977,16 @@ fn assembly_input(in l: Ld) -> ChunkSeq[u8] {
     o
 }
 
+// Whether `words` holds `word`.
+fn listed(in words: Slice[u64], word: u64) -> bool {
+    for i in 0..words.len() {
+        if w(in words, i) == word {
+            return true;
+        }
+    }
+    false
+}
+
 // The assembler's input up to the sugar declarations. With `texts` (per
 // module a range of the arena) the modules' texts are those instead of
 // their files'.
@@ -3015,7 +3033,12 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
     put(inout o, nm);
     for m in 0..nm {
         let a = m *% MODULE;
-        put(inout o, w(in l.mods.as_slice(), a));
+        let package = w(in l.mods.as_slice(), a);
+        if listed(in l.private_mods.as_slice(), m) {
+            put(inout o, package +% PACKAGE_PRIVATE_MODULE);
+        } else {
+            put(inout o, package);
+        }
         let first = w(in l.mods.as_slice(), a +% MOD_FIRST_SEG);
         let n = w(in l.mods.as_slice(), a +% MOD_SEGS);
         put(inout o, n);
@@ -5064,6 +5087,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         foreign: ChunkSeq::new[u64](),
         files: ChunkSeq::new[u64](),
         mods: ChunkSeq::new[u64](),
+        private_mods: ChunkSeq::new[u64](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
         vsys: ChunkSeq::new[u64](),
