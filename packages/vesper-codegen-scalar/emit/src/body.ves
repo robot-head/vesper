@@ -858,6 +858,11 @@ const INST_PINNED_DATA: u64 = 145;
 const INST_HANDLE_EFFECT: u64 = 146;
 const INST_PERFORM: u64 = 147;
 const INST_RESUME: u64 = 148;
+// A resume frame (`push_resume_frame`): the frame under it, the selector,
+// then one cell for each saved value, wide enough for any scalar.
+const RESUME_SELECTOR_AT: i32 = 8;
+const RESUME_HEAD_BYTES: u64 = 16;
+const RESUME_CELL_BYTES: u64 = 16;
 // A stateful handler's `(value, state)` pair: two words.
 const PAIR_BYTES: u32 = 16;
 // An operation's entry in `hop_words`: its clause's position, the names its
@@ -1901,6 +1906,18 @@ fn tail_u32(in s: ChunkSeq[u32], from: u64) -> ChunkSeq[u32] {
     tail
 }
 
+// What a resumption keeps to restore when it returns: its selector's stack
+// slot, or the site's frame stack, the clause's variables (those between
+// `first` and `end`), their types and its first alias slot.
+struct ResumeSave {
+    slot: Slot,
+    frame: Var,
+    first: u32,
+    end: u32,
+    first_slot: u64,
+    types: ChunkSeq[u32],
+}
+
 // The handler stack's entries from one handler up (`Body::set_aside_handlers`),
 // field for field the `h*` stacks of `Body`.
 struct AsideHandlers {
@@ -2580,6 +2597,10 @@ pub struct Body {
     cont_sel: ChunkSeq[u32],
     cont_id: ChunkSeq[u64],
     cont_params: ChunkSeq[u64],
+    // The builder variable and the alias slot made when the operation's
+    // clause began: what was made since is the clause's own.
+    cont_first_var: ChunkSeq[u32],
+    cont_first_slot: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
@@ -10487,7 +10508,7 @@ impl Body {
             }
             r#out
         } else if kind == INST_RESUME {
-            let r#out = self.resume(inout b, inout w, in ops);
+            let r#out = self.resume(inout b, inout m, inout w, in ops);
             if is_invalid(r#out) {
                 return false;
             }
@@ -12178,6 +12199,10 @@ impl Body {
         }
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Variables are numbered in order, so this one marks where the
+        // clause's own begin.
+        let first_var = declare_var(inout b, ty_i64()).id;
+        let first_slot = self.svar.len();
         self.copy_bindings(inout b, in m, in cap_names, in cap_slots, inout names, inout slots);
         recycle(inout self.free_words, sink cap_names);
         recycle(inout self.free_words, sink cap_slots);
@@ -12232,6 +12257,8 @@ impl Body {
             self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
             self.cont_id.push(at64(in self.hid.as_slice(), depth));
             self.cont_params.push(if stateful { 2 } else { 1 });
+            self.cont_first_var.push(first_var);
+            self.cont_first_slot.push(first_slot);
             bound = true;
         }
         let back = w.at;
@@ -12249,6 +12276,8 @@ impl Body {
             let _ = self.cont_sel.pop();
             let _ = self.cont_id.pop();
             let _ = self.cont_params.pop();
+            let _ = self.cont_first_var.pop();
+            let _ = self.cont_first_slot.pop();
         }
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
@@ -12288,21 +12317,13 @@ impl Body {
     // resumption jumps to the continuation's entry and goes on in a block
     // nothing reaches; any other saves the handler's return selector, selects
     // a new return point, jumps to the entry and goes on in that return point
-    // with the selector restored. The result is the block's parameter.
+    // with the selector restored. The result is the block's parameter. A
+    // clause that can run again before it gets there saves the selector and
+    // what it holds in a frame of its own (`push_resume_frame`).
     fn resume(
-        inout self.{
-            call_args,
-            cont_entry,
-            cont_id,
-            cont_name,
-            cont_params,
-            cont_resumed,
-            cont_sel,
-            hret_block,
-            hret_owner,
-            values
-        },
-        inout b.{raw}: Builder,
+        inout self,
+        inout b: Builder,
+        inout m: Module,
         inout w: Words,
         in ops: ChunkSeq[u64],
     ) -> Value {
@@ -12310,6 +12331,7 @@ impl Body {
         let name = w.next();
         let tail = w.next() != 0;
         let lane = w.next();
+        let framed = w.next() != 0;
         let at = continuation_slot(in self.cont_name, in self.cont_params, name, ops.len());
         if at == NONE64 {
             return bad;
@@ -12328,31 +12350,148 @@ impl Body {
             let unreachable = create_block(inout b);
             let param = append_block_param(inout b, unreachable, lane_type(lane));
             switch_to_block(inout b, unreachable);
-            param
-        } else {
-            let selector = Var { id: at32(in self.cont_sel.as_slice(), at) };
-            let current = use_var(inout b, selector);
-            let saved = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
-            ins_stack_store(inout b, current, saved, 0);
-            let returned = create_block(inout b);
-            let param = append_block_param(inout b, returned, lane_type(lane));
-            let id = at64(in self.cont_id.as_slice(), at);
-            let mut index: u64 = 0;
-            for j in 0..self.hret_owner.len() {
-                if at64(in self.hret_owner.as_slice(), j) == id {
-                    index = index +% 1;
-                }
-            }
-            let selected = ins_iconst(inout b, ty_i64(), wrapping_i64(index));
-            self.hret_owner.push(id);
-            self.hret_block.push(returned.id);
-            def_var(inout b, selector, selected);
-            ins_jump(inout b, entry, in self.call_args.as_slice());
-            switch_to_block(inout b, returned);
-            let restored = ins_stack_load(inout b, ty_i64(), saved, 0);
-            def_var(inout b, selector, restored);
-            param
+            return param;
         }
+        let selector = Var { id: at32(in self.cont_sel.as_slice(), at) };
+        let current = use_var(inout b, selector);
+        let returned = create_block(inout b);
+        let param = append_block_param(inout b, returned, lane_type(lane));
+        let id = at64(in self.cont_id.as_slice(), at);
+        let mut index: u64 = 0;
+        for j in 0..self.hret_owner.len() {
+            if at64(in self.hret_owner.as_slice(), j) == id {
+                index = index +% 1;
+            }
+        }
+        // The entry's arguments, kept while the frame is built.
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..self.call_args.len() {
+            args.push(at32(in self.call_args.as_slice(), k));
+        }
+        let mut saved = ResumeSave {
+            slot: Slot { id: invalid() },
+            frame: Var { id: invalid() },
+            first: at32(in self.cont_first_var.as_slice(), at),
+            end: invalid(),
+            first_slot: at64(in self.cont_first_slot.as_slice(), at),
+            types: ChunkSeq::new[u32](),
+        };
+        if framed {
+            if !self.push_resume_frame(inout b, inout m, inout saved, current) {
+                return bad;
+            }
+        } else {
+            saved.slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+            ins_stack_store(inout b, current, saved.slot, 0);
+        }
+        let selected = ins_iconst(inout b, ty_i64(), wrapping_i64(index));
+        self.hret_owner.push(id);
+        self.hret_block.push(returned.id);
+        def_var(inout b, selector, selected);
+        ins_jump(inout b, entry, in args.as_slice());
+        switch_to_block(inout b, returned);
+        let restored = if framed {
+            match self.pop_resume_frame(inout b, inout m, in saved) {
+                Option::Some(value) => value,
+                Option::None => return bad,
+            }
+        } else {
+            ins_stack_load(inout b, ty_i64(), saved.slot, 0)
+        };
+        def_var(inout b, selector, restored);
+        param
+    }
+
+    // The alias slots from `first` whose value lives in memory.
+    fn resume_slots(in self, first: u64) -> ChunkSeq[u64] {
+        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for slot in first..self.saddr.len() {
+            if at32(in self.saddr.as_slice(), slot) != invalid() {
+                kept.push(slot);
+            }
+        }
+        kept
+    }
+
+    // A heap frame holding the frame under it, the handler's selector, and
+    // the value of every variable and memory local of the clause so far. The
+    // frames of one resume site are a stack: the site's variable holds the
+    // newest, and returns run newest first. False without a box runtime.
+    fn push_resume_frame(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        inout saved: ResumeSave,
+        selector: Value,
+    ) -> bool {
+        saved.end = declare_var(inout b, ty_i64()).id;
+        saved.frame = declare_var(inout b, ty_i64());
+        let slots = self.resume_slots(saved.first_slot);
+        let cells = widen_u64(saved.end -% saved.first -% 1) +% slots.len();
+        let size = RESUME_HEAD_BYTES +% cells *% RESUME_CELL_BYTES;
+        let frame = self.box_alloc(inout b, inout m, size);
+        if is_invalid(frame) {
+            return false;
+        }
+        let under = use_var(inout b, saved.frame);
+        ins_store(inout b, PLAIN, under, frame, 0);
+        ins_store(inout b, PLAIN, selector, frame, RESUME_SELECTOR_AT);
+        let mut at = RESUME_HEAD_BYTES;
+        for id in (saved.first +% 1)..saved.end {
+            let value = use_var(inout b, Var { id });
+            saved.types.push(value_type(inout b, value).code);
+            ins_store(inout b, PLAIN, value, frame, wrapping_i32(at));
+            at = at +% RESUME_CELL_BYTES;
+        }
+        for k in 0..slots.len() {
+            let slot = at64(in slots.as_slice(), k);
+            let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
+            let kind = value_type(inout b, held);
+            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
+            let value = ins_load(inout b, kind, PLAIN, address, 0);
+            ins_store(inout b, PLAIN, value, frame, wrapping_i32(at));
+            at = at +% RESUME_CELL_BYTES;
+        }
+        def_var(inout b, saved.frame, frame);
+        true
+    }
+
+    // Puts back what `push_resume_frame` saved in the newest frame, drops the
+    // frame and returns the selector it held.
+    fn pop_resume_frame(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        in saved: ResumeSave,
+    ) -> Option[Value] {
+        let frame = use_var(inout b, saved.frame);
+        let mut at = RESUME_HEAD_BYTES;
+        let mut k: u64 = 0;
+        for id in (saved.first +% 1)..saved.end {
+            let kind = Ty { code: at32(in saved.types.as_slice(), k) };
+            let value = ins_load(inout b, kind, PLAIN, frame, wrapping_i32(at));
+            def_var(inout b, Var { id }, value);
+            at = at +% RESUME_CELL_BYTES;
+            k = k +% 1;
+        }
+        // The addresses are variables, restored above.
+        let slots = self.resume_slots(saved.first_slot);
+        for n in 0..slots.len() {
+            let slot = at64(in slots.as_slice(), n);
+            let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
+            let kind = value_type(inout b, held);
+            let value = ins_load(inout b, kind, PLAIN, frame, wrapping_i32(at));
+            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
+            ins_store(inout b, PLAIN, value, address, 0);
+            at = at +% RESUME_CELL_BYTES;
+        }
+        let under = ins_load(inout b, ty_i64(), PLAIN, frame, 0);
+        def_var(inout b, saved.frame, under);
+        let selector = ins_load(inout b, ty_i64(), PLAIN, frame, RESUME_SELECTOR_AT);
+        if !self.box_free(inout b, inout m, frame) {
+            return Option::None;
+        }
+        Option::Some(selector)
     }
 
     // `return` of struct value index `i` (`size` bytes) through the result
@@ -13101,6 +13240,8 @@ pub fn emit_session_body_words_why(
         cont_sel: ChunkSeq::new[u32](),
         cont_id: ChunkSeq::new[u64](),
         cont_params: ChunkSeq::new[u64](),
+        cont_first_var: ChunkSeq::new[u32](),
+        cont_first_slot: ChunkSeq::new[u64](),
         discard: invalid(),
         session,
         tmc_cursor: invalid(),
