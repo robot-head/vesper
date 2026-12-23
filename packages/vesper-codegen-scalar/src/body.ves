@@ -3229,47 +3229,57 @@ impl Gen {
         true
     }
 
-    // Whether graph `f` builds a struct with a closure whose captures the
-    // struct cannot hold (`body_held_captures`).
+    // Whether graph `f` gives a struct field, at its build or in a write, a
+    // closure whose captures the struct cannot hold (`body_held_captures`).
     fn builds_unheld_closure(inout self, in h: Header, f: FnRow) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Write {
+                    let value = self.written_function(in h, i);
+                    if value != NONE64 && self.unheld_closure(value) {
+                        return true;
+                    }
+                }
                 if i.op != Op::Data || !self.takes_function_field(in h, i) {
                     continue;
                 }
                 for k in 0..self.program.op(inc(i.a)) {
                     let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
-                    let target = static_function_in(
-                        in self.program,
-                        in self.inline_by_name,
-                        in self.fn_by_name,
-                        self.fi,
-                        in self.fn_env,
-                        self.program.op(inc(pair)),
-                    );
-                    if target < CLOSURE_TARGET {
-                        continue;
-                    }
-                    let x = target -% inc(CLOSURE_TARGET);
-                    let fi = closure_graph_of(in self.program, in self.ctx.names, x);
-                    if fi == NONE64 || fi >= self.program.fn_count() {
-                        continue;
-                    }
-                    let ch = self.body_header(self.program.function(fi));
-                    let ty = default_type(inout self.ctx.types, self.program.inst(x).ty);
-                    let node = self.ctx.types.node(ty);
-                    if node.kind == TyKind::Fn
-                        && widen_u64(node.n) <= ch.params.len()
-                        && !self.body_held_captures(in ch, ch.params.len() -% widen_u64(node.n))
-                    {
+                    if self.unheld_closure(self.program.op(inc(pair))) {
                         return true;
                     }
                 }
             }
         }
         false
+    }
+
+    // Whether value `value` is a closure whose captures a struct cannot hold.
+    fn unheld_closure(inout self, value: u64) -> bool {
+        let target = static_function_in(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            value,
+        );
+        if target < CLOSURE_TARGET {
+            return false;
+        }
+        let x = target -% inc(CLOSURE_TARGET);
+        let fi = closure_graph_of(in self.program, in self.ctx.names, x);
+        if fi == NONE64 || fi >= self.program.fn_count() {
+            return false;
+        }
+        let ch = self.body_header(self.program.function(fi));
+        let ty = default_type(inout self.ctx.types, self.program.inst(x).ty);
+        let node = self.ctx.types.node(ty);
+        node.kind == TyKind::Fn
+            && widen_u64(node.n) <= ch.params.len()
+            && !self.body_held_captures(in ch, ch.params.len() -% widen_u64(node.n))
     }
 
     // Whether `name` names a struct's field rather than a tuple's element,
@@ -3279,8 +3289,9 @@ impl Gen {
         first < b'0' || first > b'9'
     }
 
-    // Whether graph `f` reads a function from a struct field or builds a
-    // struct that takes one, so that its function values have a lane.
+    // Whether graph `f` reads a function from a struct field, builds a struct
+    // that takes one or writes one to a field, so that its function values
+    // have a lane.
     fn graph_holds_records(inout self, in h: Header, f: FnRow) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -3289,6 +3300,7 @@ impl Gen {
                 if (i.op == Op::Data && self.takes_function_field(in h, i))
                     || ((i.op == Op::Read || i.op == Op::Project)
                         && self.record_field_value(in h, widen_u64(i.dest)))
+                    || (i.op == Op::Write && self.written_function(in h, i) != NONE64)
                 {
                     return true;
                 }
@@ -3338,19 +3350,49 @@ impl Gen {
             if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
-            let v = self.body_value(in h, value);
-            if v == NONE64 {
-                return NONE64;
-            }
-            // No operand is named ahead of a struct's build.
-            records.push(0);
-            records.push(v);
-            if !self.body_record(in h, value, true, inout builtin_calls, inout records) {
+            if !self.body_stored_record(in h, value, inout builtin_calls, inout records) {
                 return NONE64;
             }
             count = inc(count);
         }
         count
+    }
+
+    // One entry of `INST_FN_FIELDS`: the record of the function value `value`
+    // that a struct field takes.
+    fn body_stored_record(
+        inout self,
+        in h: Header,
+        value: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> bool {
+        let v = self.body_value(in h, value);
+        if v == NONE64 {
+            return false;
+        }
+        // No operand is named ahead of a struct's build or a field's write.
+        records.push(0);
+        records.push(v);
+        self.body_record(in h, value, true, inout builtin_calls, inout records)
+    }
+
+    // The function value write `i` assigns to a struct field, which takes a
+    // new record, or `NONE64`. A value read from a field is a record already.
+    fn written_function(inout self, in h: Header, i: InstRow) -> u64 {
+        if n32(self.program.op(inc(i.a))) != self.ops.assign {
+            return NONE64;
+        }
+        let value = self.program.op(add(i.a, WRITE_VALUE));
+        if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
+            return NONE64;
+        }
+        let mut parts = self.take_words();
+        let field = self.body_place_parts(n32(self.program.op(i.a)), inout parts)
+            && parts.len() > 1
+            && self.struct_field_name(n32(u64_at(in parts, parts.len() -% 1)));
+        self.recycle_words(sink parts);
+        if field { value } else { NONE64 }
     }
 
     // The operands of `INST_VALUE_CALL` and its word: the function value, then
@@ -5941,18 +5983,6 @@ impl Gen {
         }
         let mut parts = self.take_words();
         let parsed = self.body_place_parts(n32(place), inout parts);
-        // A struct's field holds a record, so only a field's record is
-        // written to one.
-        if parsed && parts.len() > 1 {
-            let value = self.program.op(add(i.a, WRITE_VALUE));
-            if self.function_typed(in h, value)
-                && self.struct_field_name(n32(u64_at(in parts, parts.len() -% 1)))
-                && !self.record_field_value(in h, value)
-            {
-                self.recycle_words(sink parts);
-                return false;
-            }
-        }
         if parsed && !parts.is_empty() {
             let root = self.body_local(in h, u64_at(in parts, 0));
             if root != NONE64 && self.split_of(root) != NONE64 {
@@ -7963,10 +7993,27 @@ impl Gen {
             }
             self.recycle_words(sink records);
         }
-        // The records of the functions a struct takes.
-        if i.op == Op::Data {
+        // The records of the functions a struct takes, at its build or in a
+        // write of a field.
+        if i.op == Op::Data || i.op == Op::Write {
             let mut records = self.take_words();
-            let count = self.body_field_records(in h, i, inout builtin_calls, inout records);
+            let count = if i.op == Op::Data {
+                self.body_field_records(in h, i, inout builtin_calls, inout records)
+            } else {
+                let value = self.written_function(in h, i);
+                if value == NONE64 {
+                    0
+                } else if self.body_stored_record(
+                    in h,
+                    value,
+                    inout builtin_calls,
+                    inout records,
+                ) {
+                    1
+                } else {
+                    NONE64
+                }
+            };
             if count == NONE64 {
                 return false;
             }
