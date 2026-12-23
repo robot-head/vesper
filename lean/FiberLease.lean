@@ -287,7 +287,7 @@ noncomputable def parse (src : List UInt8) : Option Policy := do
        ["Option::None", "}", "else"], ["Option::Some(remaining", "-%", amount, "}", "}", "else"],
        ["Option::None", "}", "}"]] := terminal.splitOn "{" | none
   guard <| signature == ["fn", "remaining_after(", "current:", "u64,", "issued:", "u64,",
-    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64", ")", "->",
+    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64,", ")", "->",
     "Option[u64]"]
   let terminal ← conjunction condition
   let decrement ← match amount with
@@ -799,14 +799,14 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
   let "fn" :: "takes_cancel(requested:" :: "bool," :: "scoped:" :: "bool," :: "taken:" ::
       "bool)" :: "->" :: "bool" :: "{" :: "(requested" :: join :: "scoped)" :: "&&" :: first ::
       "}" :: "let" :: "cancel" :: "=" :: "takes_cancel(" :: "event.cancelled," :: "owner.bound" ::
-      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE" :: ");" :: "if" ::
+      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE," :: ");" :: "if" ::
       "cancel" :: "{" :: "owner.cancel" :: "=" :: "point;" :: record := tokens task | none
   let "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" :: "rt," :: "task)" :: "{" ::
       "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" :: "rt.pool," :: "sink" ::
       "entry.lease," :: "status" :: doneCmp :: "EXIT_COMPLETE," :: "ended.cancel" :: sentCmp ::
-      "CANCEL_NONE" :: rest := record | none
+      "CANCEL_NONE," :: rest := record | none
   guard <| rest == ["),", "Option::None", "=>", "{}", "}", "rt.records.push(TaskRecord", "{",
-    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks",
+    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks,",
     "});", "}", "if", "exit_completes("]
   -- A task refuses a second cancellation when `taken` is negated and the
   -- caller passes whether one was taken.
@@ -817,8 +817,8 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
 
 noncomputable def parseFinish (finish : List UInt8) : Option (Action × Action) := do
   let [signature, owner, claim, accept, reject] := (tokens finish).splitOn "{" | none
-  guard <| signature == ["pub", "fn", "escrow_finish(", "inout", "pool:", "EscrowPool,", "sink",
-    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool", ")", "eff",
+  guard <| signature == ["pub", "fn", "escrow_finish(inout", "pool:", "EscrowPool,", "sink",
+    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool)", "eff",
     "[Fail[RuntimeError]]"]
   guard <| owner == ["if", "lease.pool", "!=", "pool.id"]
   guard <| claim == ["Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "if",
@@ -1614,12 +1614,12 @@ def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
   let computesFirstLine :=
     containsSublist t ["->", "u64", "{", "cell", "*%", "pool.stride", "}"]
   let checksOwnerOnClaim :=
-    containsSublist t ["sink", "lease:", "Lease", ")", "->", "Option[Lease]", "eff",
+    containsSublist t ["sink", "lease:", "Lease)", "->", "Option[Lease]", "eff",
       "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
       "Fail::raise(RuntimeError::IndexOutOfBounds);"]
   let checksOwnerOnDetach :=
-    containsSublist t ["pub", "fn", "escrow_detach(", "inout", "pool.{id,", "ring,",
-      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease", ")", "eff",
+    containsSublist t ["pub", "fn", "escrow_detach(inout", "pool.{id,", "ring,",
+      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease)", "eff",
       "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
       "Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "ring_push(inout", "pool,",
       "lease.cell);", "}"]

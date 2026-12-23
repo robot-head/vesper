@@ -1298,10 +1298,15 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "refused,", "start:", "0,", "len:", "0,", "});", "}", "return;", "}", "}", "}", "kind", "=",
     "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "NONE);", "}"])
   guard (cancel == [
-    "{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
-    "self.id(),", "status:", "exit::CANCELLED,", "result:", "0,", "data:",
-    "self.data.bytes().to_vec(),", "parks:", "0,", "data_relocations:", "self.data.relocations(),",
-    "}"])
+    "inout", "fibers:", "Fibers,", "handle:", "u64)", "->", "u64", "eff", "[Ffi[FiberSys],",
+    "Ffi[Switch]]", "{", "let", "record", "=", "record_of(in", "fibers,", "handle);", "if",
+    "record.phase", "==", "PHASE_CREATED", "{", "let", "mut", "exited", "=", "record;",
+    "exited.phase", "=", "PHASE_EXITED;", "exited.status", "=", "EXIT_CANCELLED;",
+    "release_stack(record);", "let", "_", "=", "fibers.records.try_set(index_of(handle),",
+    "exited);", "return", "KIND_EXITED;", "}", "if", "record.phase", "!=", "PHASE_PARKED", "{",
+    "fibers.error", "=", "ERROR_NOTHING_TO_CANCEL;", "return", "KIND_FAULT;", "}", "let", "parked",
+    "=", "read_word(record.ctx", "+%", "AT_PARK_EVIDENCE);", "run(inout", "fibers,", "record,",
+    "RESUME_CANCELLED,", "0,", "parked)"])
   let "inout" :: "rt:" :: "NativeRuntime," :: "task:" :: "u64)" :: "eff" ::
     "[Fail[RuntimeError]," :: "Ffi[FiberSys]," :: "Ffi[Switch]]" :: "{" :: "let" :: "mut" ::
     "ended" :: "=" :: "task_at(in" :: "rt," :: "task);" :: "let" :: "fiber" :: "=" ::
@@ -1487,84 +1492,138 @@ structure ReturnPath where
   status : ExitField
   result : ExitField
   checkEvidence : Bool
+  signalParked : Bool
   deriving DecidableEq
 
-def exitField : String → Option ExitField
-  | "ctx.exit_status," => some .status
-  | "ctx.result," => some .result
+def storeField : String → Option ExitField
+  | "Context.exit_status]" => some .status
+  | "Context.result]" => some .result
   | _ => none
 
--- Read the exit assignment separately from both projections. A stale
--- status and an entry result with the same value can mask a swapped field.
+def loadField : String → Option ExitField
+  | "AT_EXIT_STATUS);" => some .status
+  | "AT_RESULT);" => some .result
+  | _ => none
+
+-- Read the exit assignment, in each ABI's `fiber_main`, separately from both
+-- projections. A stale status and an entry result with the same value can mask
+-- a swapped field.
 def parseReturn (bodies : List (List String)) : Option ReturnPath := do
-  let [main,start,runFiber,state,outcome,resume,states,lookup] := bodies | none
-  guard (states == ["Created", "=", "0,", "Running", "=", "1,", "Parked", "=", "2,", "Exited", "=", "3,",
-    "Poisoned", "=", "4,"])
-  guard (lookup == ["{", "[", "Self::Created,", "Self::Running,", "Self::Parked,", "Self::Exited,",
-    "Self::Poisoned,", "]", ".into_iter()", ".find(|state|", "*state", "as", "u32", "==", "raw)"])
-  guard (state == ["{", "FiberState::from_raw(self.ctx().state).unwrap_or(FiberState::Poisoned)"])
-  guard (start == ["->", "Outcome", "{", "debug_assert_eq!(self.state(),", "FiberState::Created);",
-    "self.run(None);", "Box::new(self).into_outcome()"])
-  guard (runFiber == ["Option<ResumeSignal>)", "{", "let", "c", "=", "self.ctx.as_ptr();", "let", "capture", "=",
-    "crate::unwind::capture::begin(self.capture_scheduler,", "self.stack.top()", "as", "u64);",
-    "unsafe", "{", "let", "mut", "signal", "=", "signal.unwrap_or_default();",
-    "signal.data_base", "=", "self.data.base();", "(*c).resume", "=", "signal;",
-    "(*c).data_base", "=", "self.data.base();", "(*c).data_len", "=", "self.data.len()", "as",
-    "u64;", "(*c).state", "=", "FiberState::Running", "as", "u32;", "(*c).generation", "=",
-    "next_generation((*c).generation)", ".expect(\"created", "or", "parked", "generation",
-    "must", "have", "a", "successor\");", "vesper_fiber_switch(", "&raw", "mut",
-    "(*c).scheduler_sp,", "(*c).saved_sp,", "&raw", "const", "(*c).resume", "as", "u64,", ");",
-    "}", "self.scheduler_image", "=", "capture.finish();", "self.data.release_retired();",
-    "if", "self.state()", "==", "FiberState::Parked", "{", "self.parks", "+=", "1;", "}"])
-  let "ctx:" :: "*mut" :: "FiberContext," :: "_arg:" :: "u64)" :: "->" :: "!" :: "{" ::
-    "unsafe" :: "{" :: "let" :: "entry:" :: "EntryFn" :: "=" :: "std::mem::transmute::<u64," ::
-    "EntryFn>((*ctx).entry);" :: "let" :: "status" :: "=" :: "entry(ctx," ::
-    "(*ctx).entry_arg);" :: write :: "=" :: "status;" :: "(*ctx).state" :: "=" :: tag ::
-    "as" :: "u32;" :: "let" :: "mut" :: "discarded" :: "=" :: "0u64;" ::
-    "vesper_fiber_switch(&mut" :: "discarded," :: "(*ctx).scheduler_sp," :: "0);" :: "}" ::
-    "std::process::abort()" :: [] := main | none
-  let "->" :: "Outcome" :: "{" :: "match" :: "self.state()" :: "{" :: "FiberState::Parked" ::
-    "=>" :: "Outcome::Parked(Parked" :: "{" :: "fiber:" :: "self" :: "})," :: "_" :: "=>" ::
-    "{" :: "let" :: "ctx" :: "=" :: "self.ctx();" :: "Outcome::Exited(Exit" :: "{" ::
-    "fiber_id:" :: "ctx.fiber_id," :: "status:" :: status :: "result:" :: result :: "data:" ::
-    "self.data.bytes().to_vec()," :: "parks:" :: "self.parks," :: "data_relocations:" ::
-    "self.data.relocations()," :: "})" :: "}" :: "}" :: [] := outcome | none
-  let "Resumption)" :: "->" :: "Result<Outcome," :: "Rejected>" :: "{" :: "let" :: "parked" ::
-    "=" :: "self.fiber.ctx().park.evidence;" :: "if" :: "resumption.evidence" :: op ::
-    "parked" :: "{" :: "return" :: "Err(Rejected" :: "{" :: "error:" ::
-    "ResumeError::WrongEvidence" :: "{" :: "parked," :: "offered:" :: "resumption.evidence," ::
-    "}," :: "continuation:" :: "self," :: "});" :: "}" :: "self.fiber.run(Some(ResumeSignal" ::
-    "{" :: "kind:" :: "resumption.kind" :: "as" :: "u32," :: "value:" :: "resumption.value," ::
-    "evidence:" :: "resumption.evidence," :: "..Default::default()" :: "}));" ::
-    "Ok(self.fiber.into_outcome())" :: [] := resume | none
-  let field ← match write with
-    | "(*ctx).exit_status" => some ExitField.status
-    | "(*ctx).result" => some ExitField.result
-    | _ => none
-  let park ← match tag with
-    | "FiberState::Exited" => some false
-    | "FiberState::Parked" => some true
-    | _ => none
+  let [sysv,win64,arm,begin,switchRun,state,outcome,resume,states] := bodies | none
+  guard (states == [
+    "STATE_CREATED", "0", "STATE_RUNNING", "1", "STATE_PARKED", "2", "STATE_EXITED", "3"])
+  guard (state == [
+    "if", "phase", "==", "PHASE_CREATED", "{", "STATE_CREATED", "}", "else", "if", "parked", "{",
+    "STATE_PARKED", "}", "else", "{", "STATE_EXITED", "}"])
+  guard (begin == [
+    "inout", "fibers:", "Fibers,", "handle:", "u64)", "->", "u64", "eff", "[Ffi[FiberSys],",
+    "Ffi[Switch]]", "{", "let", "record", "=", "record_of(in", "fibers,", "handle);", "if",
+    "record.phase", "!=", "PHASE_CREATED", "{", "fibers.error", "=", "ERROR_NOT_WAITING;",
+    "return", "KIND_FAULT;", "}", "run(inout", "fibers,", "record,", "0,", "0,", "0)"])
+  guard (outcome == [
+    "record.status", "}", "else", "if", "exited", "&&", "which", "==", "WORD_RESULT", "{",
+    "record.result", "}", "else", "if", "exited", "&&", "which", "==", "WORD_PARKS", "{",
+    "record.parks"])
+  let "in" :: "ctx" :: ":" :: "u64" :: "=" :: "rdi" :: "in" :: "arg" :: ":" :: "u64" :: "=" ::
+    "rsi" :: "clobbers" :: ":" :: "[rax," :: "rdx," :: "r12," :: "flags]" :: "}" :: "{" ::
+    "@start:" :: "r12" :: "<-" :: "mov.u64" :: "ctx.rdi" :: "~~" :: "rsp," :: "flags" :: "<-" ::
+    "sub.u64" :: "rsp," :: "8" :: "rsi" :: "<-" :: "mov.u64" :: "[r12" :: "+" ::
+    "Context.entry_arg]" :: "rax" :: "<-" :: "mov.u64" :: "[r12" :: "+" :: "Context.entry]" ::
+    ">>" :: "caller_saved" :: "<-" :: "call" :: "rax" :: "[r12" :: "+" :: writeSysv :: "<=" ::
+    "mov.u64" :: "rax" :: "[r12" :: "+" :: "Context.state]" :: "<=" :: "mov.u32" :: tagSysv ::
+    "rdi" :: "<-" :: "mov.u64" :: "rsp" :: "rsi" :: "<-" :: "mov.u64" :: "[r12" :: "+" ::
+    "Context.scheduler_sp]" :: "edx," :: "flags" :: "<-" :: "xor.u32" :: "edx," :: "edx" :: ">>" ::
+    "caller_saved" :: "<-" :: "call" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" :: "ud2" ::
+    [] := sysv | none
+  let "in" :: "ctx" :: ":" :: "u64" :: "=" :: "rcx" :: "in" :: "arg" :: ":" :: "u64" :: "=" ::
+    "rdx" :: "clobbers" :: ":" :: "[rax," :: "r8," :: "r12," :: "flags]" :: "}" :: "{" ::
+    "@start:" :: "r12" :: "<-" :: "mov.u64" :: "ctx.rcx" :: "~~" :: "rsp," :: "flags" :: "<-" ::
+    "sub.u64" :: "rsp," :: "40" :: "rdx" :: "<-" :: "mov.u64" :: "[r12" :: "+" ::
+    "Context.entry_arg]" :: "rax" :: "<-" :: "mov.u64" :: "[r12" :: "+" :: "Context.entry]" ::
+    ">>" :: "caller_saved" :: "<-" :: "call" :: "rax" :: "[r12" :: "+" :: writeWin :: "<=" ::
+    "mov.u64" :: "rax" :: "[r12" :: "+" :: "Context.state]" :: "<=" :: "mov.u32" :: tagWin ::
+    "rcx" :: "<-" :: "lea.u64" :: "[rsp" :: "+" :: "32]" :: "rdx" :: "<-" :: "mov.u64" :: "[r12" ::
+    "+" :: "Context.scheduler_sp]" :: "r8d," :: "flags" :: "<-" :: "xor.u32" :: "r8d," :: "r8d" ::
+    ">>" :: "caller_saved" :: "<-" :: "call" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" ::
+    "ud2" :: [] := win64 | none
+  let "in" :: "ctx" :: ":" :: "u64" :: "=" :: "x0" :: "in" :: "arg" :: ":" :: "u64" :: "=" :: "x1" ::
+    "clobbers" :: ":" :: "[x2," :: "x9," :: "x19," :: "flags]" :: "}" :: "{" :: "@start:" ::
+    "x19" :: "<-" :: "mov.u64" :: "ctx.x0" :: "x1" :: "<-" :: "ldr.u64" :: "[x19" :: "+" ::
+    "Context.entry_arg]" :: "x9" :: "<-" :: "ldr.u64" :: "[x19" :: "+" :: "Context.entry]" ::
+    ">>" :: "caller_saved" :: "<-" :: "blr" :: "x9" :: "[x19" :: "+" :: writeArm :: "<=" ::
+    "str.u64" :: "x0" :: "x9" :: "<-" :: "mov.u64" :: tagArm :: "[x19" :: "+" ::
+    "Context.state]" :: "<=" :: "str.u32" :: "x9" :: "~~" :: "sp" :: "<-" :: "sub.u64" :: "sp," ::
+    "#16" :: "x0" :: "<-" :: "mov.u64" :: "sp" :: "x1" :: "<-" :: "ldr.u64" :: "[x19" :: "+" ::
+    "Context.scheduler_sp]" :: "x2" :: "<-" :: "mov.u64" :: "#0" :: ">>" :: "caller_saved" ::
+    "<-" :: "bl" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" :: "brk" :: "#0" :: [] := arm | none
+  let ":" :: "Fibers," :: "record:" :: "Record," :: "kind:" :: "u64," :: "value:" :: "u64," ::
+    "identity:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," :: "Ffi[Switch]]" ::
+    "{" :: "let" :: "ctx" :: "=" :: "record.ctx;" :: "write_word(ctx" :: "+%" :: "AT_RESUME," ::
+    "kind);" :: "write_word(ctx" :: "+%" :: "AT_RESUME_VALUE," :: "value);" :: "write_word(ctx" ::
+    "+%" :: "AT_RESUME_DATA_BASE," :: "record.data);" :: "write_word(ctx" :: "+%" ::
+    "AT_RESUME_EVIDENCE," :: "identity);" :: "write_word(ctx" :: "+%" :: "AT_STATE," ::
+    "STATE_RUNNING" :: "+%" :: "CONTEXT_FLAGS" :: "*%" :: "HALF_RANGE);" :: "write_word(ctx" ::
+    "+%" :: "AT_GENERATION," :: "read_word(ctx" :: "+%" :: "AT_GENERATION)" :: "+%" :: "1);" ::
+    "let" :: "_" :: "=" :: "swap_stacks(ctx" :: "+%" :: "AT_SCHEDULER_SP," :: "read_word(ctx" ::
+    "+%" :: "AT_SAVED_SP)," :: "ctx" :: "+%" :: "AT_RESUME);" :: "let" :: "mut" :: "after" ::
+    "=" :: "record;" :: "if" :: "record.retired" :: "!=" :: "0" :: "{" ::
+    "FiberSys::free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
+    "read_half(ctx" :: "+%" :: "AT_STATE)" :: "==" :: "STATE_PARKED" :: "{" :: "after.phase" ::
+    "=" :: "PHASE_PARKED;" :: "after.parks" :: "=" :: "after.parks" :: "+%" :: "1;" :: "let" ::
+    "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::
+    "KIND_PARKED;" :: "}" :: "after.phase" :: "=" :: "PHASE_EXITED;" :: "after.status" :: "=" ::
+    "read_word(ctx" :: "+%" :: status :: "after.result" :: "=" :: "read_word(ctx" :: "+%" ::
+    result :: "release_stack(record);" :: "let" :: "_" :: "=" ::
+    "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "KIND_EXITED" :: [] := switchRun | none
+  let "inout" :: "fibers:" :: "Fibers," :: "handle:" :: "u64," :: "kind:" :: "u64," :: "value:" ::
+    "u64," :: "depth:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," ::
+    "Ffi[Switch]]" :: "{" :: "let" :: "record" :: "=" :: "record_of(in" :: "fibers," ::
+    "handle);" :: "if" :: "record.phase" :: "!=" :: "PHASE_PARKED" :: "{" :: "fibers.error" ::
+    "=" :: "ERROR_NOT_PARKED;" :: "return" :: "KIND_FAULT;" :: "}" :: "let" :: "parked" :: "=" ::
+    "read_word(record.ctx" :: "+%" :: "AT_PARK_EVIDENCE);" :: "let" :: "vector" :: "=" ::
+    "evidence_at(in" :: "fibers," :: "record.evidence);" :: "let" :: "known" :: "=" :: "depth" ::
+    "==" :: "NONE" :: "||" :: "depth" :: "<" :: "vector.len;" :: "if" :: "!known" :: "||" ::
+    "kind" :: ">" :: "RESUME_CANCELLED" :: "{" :: "fibers.error" :: "=" ::
+    "ERROR_UNKNOWN_RESUME;" :: "return" :: "KIND_FAULT;" :: "}" :: "if" :: "depth" :: "!=" ::
+    "NONE" :: "&&" :: "identity_at(vector.header," :: "depth)" :: op :: "parked" :: "{" ::
+    "fibers.error" :: "=" :: "ERROR_WRONG_EVIDENCE;" :: "return" :: "KIND_FAULT;" :: "}" ::
+    "let" :: "carried" :: "=" :: "if" :: "kind" :: "==" :: "RESUME_CANCELLED" :: "{" :: "0" ::
+    "}" :: "else" :: "{" :: "value" :: "};" :: "run(inout" :: "fibers," :: "record," :: "kind," ::
+    "carried," :: argument :: [] := resume | none
+  let field ← storeField writeSysv
+  guard (storeField writeWin == some field && storeField writeArm == some field)
+  let park ← match tagSysv, tagWin, tagArm with
+    | "3", "3", "#3" => some false
+    | "2", "2", "#2" => some true
+    | _, _, _ => none
   let check ← match op with
     | "!=" => some true
     | "==" => some false
     | _ => none
-  return ⟨field,park,← exitField status,← exitField result,check⟩
+  let signal ← match argument with
+    | "parked)" => some true
+    | "depth)" => some false
+    | _ => none
+  return ⟨field,park,← loadField status,← loadField result,check,signal⟩
 
-def returnPath : ReturnPath := ⟨.status,false,.status,.result,true⟩
+def returnPath : ReturnPath := ⟨.status,false,.status,.result,true,true⟩
 
+set_option maxRecDepth 4000 in
 theorem return_decoded : parseReturn returnBodies = some returnPath := by decide +kernel
 
 theorem missing_status :
-    parseReturn (returnBodies.map (·.erase "status;")) = none := by decide +kernel
+    parseReturn (returnBodies.map (·.erase "Context.exit_status]")) = none := by decide +kernel
 
+-- A resume names the handler it answers by its depth, or names none and
+-- answers whichever handler the park named. `named` is the evidence identity
+-- at the depth given. Assume a known resume kind and depth.
 inductive Request where
   | start
-  | resume (parked offered : UInt64)
+  | resume (parked : UInt64) (named : Option UInt64)
 
 def Request.valid : Request → Bool
   | .start => true
-  | .resume parked offered => parked == offered
+  | .resume parked named => named.all (· == parked)
 
 structure ExitWords where
   id : UInt64
@@ -1593,7 +1652,8 @@ def ReturnPath.call (p : ReturnPath) (request : Request)
     (runEntry : Unit → UInt64 × ExitWords) : Returned :=
   let accept := match request with
     | .start => true
-    | .resume _ _ => request.valid == p.checkEvidence
+    | .resume parked (some offered) => (parked == offered) == p.checkEvidence
+    | .resume _ none => true
   if !accept then .rejected else
   let (v,w) := runEntry ()
   let c := w.store v p.write
@@ -1608,13 +1668,32 @@ theorem returned (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
   cases r with
   | start => rfl
   | resume a b =>
-    by_cases eq : a = b <;>
-      simp [ReturnPath.call, returnPath, Request.valid, eq, ExitWords.store, ExitWords.fetch]
+    cases b with
+    | none =>
+      simp [ReturnPath.call, returnPath, Request.valid, ExitWords.store, ExitWords.fetch]
+    | some b =>
+      by_cases eq : a = b
+      · simp [ReturnPath.call, returnPath, Request.valid, eq, ExitWords.store, ExitWords.fetch]
+      · have other : ¬ b = a := fun h => eq h.symm
+        simp [ReturnPath.call, returnPath, Request.valid, eq, other]
 
 theorem mismatch (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
     (a b : UInt64) (h : a ≠ b) (f g : Unit → UInt64 × ExitWords) :
-    p.call (.resume a b) f = .rejected ∧ p.call (.resume a b) g = .rejected := by
-  simp [returned p decoded, Request.valid, h]
+    p.call (.resume a (some b)) f = .rejected ∧ p.call (.resume a (some b)) g = .rejected := by
+  have other : ¬ b = a := fun e => h e.symm
+  simp [returned p decoded, Request.valid, other]
+
+-- The evidence an accepted resume's signal carries.
+def ReturnPath.signal (p : ReturnPath) : Request → Option UInt64
+  | .start => none
+  | .resume parked named => if p.signalParked then some parked else named
+
+theorem signal_parked (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
+    (parked : UInt64) (named : Option UInt64) :
+    p.signal (.resume parked named) = some parked := by
+  rw [return_decoded] at decoded
+  cases decoded
+  rfl
 
 theorem wrong_projection (v : UInt64) (w : ExitWords) (ne : w.result ≠ v) :
     ({returnPath with status := .result} : ReturnPath).call .start (fun _ => (v,w)) ≠
