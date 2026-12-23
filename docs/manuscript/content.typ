@@ -4231,16 +4231,18 @@ affine enum StreamList[T] {
     Nil,
     Cons(T, Box[StreamList[T]]),
     // `!` designates the Schorr-Waite pointer-reversal spine child for O(1)-stack forcing:
-    lazy Append(!Box[StreamList[T]], Box[StreamList[T]]) => match left {
-        StreamList::Nil => *right,
-        StreamList::Cons(head, tail) => {
-            StreamList::Cons(head, Box::new(StreamList::Append(tail, right)))
+    lazy Append(left: !Box[StreamList[T]], right: Box[StreamList[T]]) => match left {
+        Box(StreamList::Nil) => match right {
+            Box(rest) => rest,
+        },
+        Box(StreamList::Cons(head, tail)) => {
+            StreamList::Cons(head, Box::new(StreamList::Append(sink tail, sink right)))
         }
     }
 }
 ```
 
-User patterns match only strict constructors (`Nil`, `Cons`); matching a value whose root holds a `lazy` tag acquires a linear lock token on the cell (trapping deterministically on re-entrant blackhole cycles), traverses deep spines in $O(1)$ call-stack space by reversing the `!`-marked child pointer via Schorr-Waite zipper steps, applies stackless path splitting to prevent $O(n^2)$ indirection chains, and overwrites the uniquely owned `Box` cell in place (`reuse-always`) with the resulting WHNF constructor. Lazy variant bodies admit only empty (`eff []`) or divergence (`eff [Div]`) rows so forcing preserves referential transparency.
+A `lazy` variant names its payloads, and its body builds the value from them. User patterns match only strict constructors (`Nil`, `Cons`); matching a value whose root holds a `lazy` tag acquires a linear lock token on the cell (trapping deterministically on re-entrant blackhole cycles), traverses deep spines in $O(1)$ call-stack space by reversing the `!`-marked child pointer via Schorr-Waite zipper steps, applies stackless path splitting to prevent $O(n^2)$ indirection chains, and overwrites the uniquely owned `Box` cell in place (`reuse-always`) with the resulting WHNF constructor. Lazy variant bodies admit only empty (`eff []`) or divergence (`eff [Div]`) rows so forcing preserves referential transparency.
 
 === 13.5 Cache-Conscious Data Structures and tiled(N) struct (AoSoA)
 <ch-12-5>

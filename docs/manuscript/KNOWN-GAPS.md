@@ -61,6 +61,20 @@ compiler calls none of them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
+**Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
+strict one with a function for its body, and a `match` whose first arm names a
+variant of the enum forces its scrutinee first. Forcing recurses, so its stack
+depth grows with the chain it walks: the `!` marker is checked and unused. The
+forced value replaces the scrutinee by value, so the match consumes it, and
+`match inout`, `if let`, a match on a borrowed value and a nested pattern of
+such an enum are refused. The checker declines a match through `Box` on a
+generic enum, so a generic lazy stream such as `StreamList[T]` does not check.
+There is no lock on the cell and no overwrite in place. An enum with lazy
+variants cannot be `pub` or derive traits. A body may allocate, where Section
+13.4 admits only an empty or `Div` row. The native build refuses the recursive
+`Box` enums that lazy queues and streams use; `vesper test` evaluates them.
+[Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
+
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
 of calls and operands, local lifetime, allocation stability, and preservation
