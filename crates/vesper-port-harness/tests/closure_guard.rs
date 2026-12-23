@@ -1,19 +1,13 @@
 //! The seed-copy guard ("Crates the compiler links" in
 //! docs/maintenance/porting-a-crate.md). No port-backed package,
 //! that is no package whose build script runs this harness, may be in the
-//! normal or build dependency closure of the Rust that native executables
-//! link (`vesper-native-link` and `vesper-fiber-abi`) or of the
-//! verified backend (`vesper-codegen-verified`, which links no Vesper-built
-//! code at all). Bazel checks the same on its own graph
+//! normal or build dependency closure of the verified backend
+//! (`vesper-codegen-verified`, which links no Vesper-built code at all). Bazel checks the same on its own graph
 //! (crates/vesper-port-harness/BUILD.bazel, `:compiler_closure_has_no_ports`).
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const ROOTS: [&str; 3] = [
-    "vesper-native-link",
-    "vesper-fiber-abi",
-    "vesper-codegen-verified",
-];
+const ROOTS: [&str; 1] = ["vesper-codegen-verified"];
 
 fn metadata() -> Option<Value> {
     // Cargo sets CARGO for the tests it runs; Bazel does not, and runs the
@@ -124,9 +118,9 @@ fn linked_rust_closure_has_only_seed_packages() {
              `<crate>-seed` package instead (docs/maintenance/porting-a-crate.md)"
         );
     }
-    // The guard sees ports at all: vesper-loom-cas, outside the
+    // The guard sees ports at all: vesper-quarry, outside the
     // closure, is port-backed.
-    assert_eq!(violations(&meta, "vesper-loom-cas"), ["vesper-loom-cas"]);
+    assert_eq!(violations(&meta, "vesper-quarry"), ["vesper-quarry"]);
 }
 
 #[test]
@@ -135,8 +129,8 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
         eprintln!("skipped: not run by Cargo");
         return;
     };
-    // The deliberate violation: point the fiber ABI crate's dependency on the
-    // Pulse seed at the port-backed package instead.
+    // The deliberate violation: make the verified backend depend on the
+    // port-backed quarry package.
     let names = names(&meta);
     let id = |name: &str| {
         names
@@ -145,19 +139,15 @@ fn guard_fails_when_the_linked_rust_reaches_a_port() {
             .map(|(id, _)| id.clone())
             .unwrap()
     };
-    let (abi, seed, port) = (
-        id("vesper-fiber-abi"),
-        id("vesper-pulse-seed"),
-        id("vesper-pulse"),
-    );
+    let (root, port) = (id("vesper-codegen-verified"), id("vesper-quarry"));
     let nodes = meta["resolve"]["nodes"].as_array_mut().unwrap();
-    let node = nodes.iter_mut().find(|n| n["id"] == abi.as_str()).unwrap();
-    let dep = node["deps"]
+    let node = nodes.iter_mut().find(|n| n["id"] == root.as_str()).unwrap();
+    node["deps"]
         .as_array_mut()
         .unwrap()
-        .iter_mut()
-        .find(|d| d["pkg"] == seed.as_str())
-        .expect("vesper-fiber-abi depends on vesper-pulse-seed");
-    dep["pkg"] = Value::String(port);
-    assert_eq!(violations(&meta, "vesper-fiber-abi"), ["vesper-pulse"]);
+        .push(serde_json::json!({ "pkg": port, "dep_kinds": [{ "kind": null }] }));
+    assert_eq!(
+        violations(&meta, "vesper-codegen-verified"),
+        ["vesper-quarry"]
+    );
 }

@@ -1,8 +1,14 @@
 // Typed API of the hosted source-to-object path. Module, Builder, Data and
 // Object are owned values. Entity numbers refer to the same tables used by
 // the CLIF optimizer and the machine lowering.
-use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::util::{push_decimal, stage2_heap_mark, stage2_heap_reset};
+use @vesper-std/sugar::guard;
+use @vesper/check-data::util::{
+    push_decimal,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    take_vector,
+};
 use @vesper/clif::Func as ClifFunc;
 use self::bare::BareTarget;
 use self::builder::{
@@ -23,6 +29,17 @@ use self::builder::{
     Builder as NativeBuilder,
 };
 use self::clif_apply::EDIT_APPLIED;
+use self::clif_fork::{
+    FORK_BEGIN_MARK,
+    FORK_END_MARK,
+    FORK_MID_MARK,
+    FORK_SERIAL_MARK,
+    ForkNames,
+    SCOPE_JOIN_SYMBOL,
+    SCOPE_SPAWN_SYMBOL,
+    has_marks,
+    split_scopes,
+};
 use self::clif_print::function_text;
 use self::clif_words::{
     WORDS_SHAPES,
@@ -445,9 +462,8 @@ const NEW_ERROR: Str = "SH7 could not construct the target or serialize the obje
 const UNKNOWN_FORMAT: Str = "Backend error: binary format is unknown";
 
 pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8]) -> Option[Module] {
-    let cfg = match config(in triple, in flags) {
-        Option::Some(c) => c,
-        Option::None => return Option::None,
+    guard let Option::Some(cfg) = config(in triple, in flags) else {
+        return Option::None;
     };
     let built = if name.is_empty() {
         module_new_target(in DEFAULT_NAME.as_bytes(), cfg.bits, cfg.format, cfg.bare)
@@ -874,6 +890,11 @@ impl Module {
 
     pub fn get_function(in self, in name: Slice[u8]) -> Option[FuncId] {
         module_get_function(in self, in name)
+    }
+
+    // Whether `name` is declared as a function whose signature is not `sig`.
+    pub fn declared_otherwise(in self, in name: Slice[u8], sig: SigId) -> bool {
+        self.raw.declared_otherwise(in name, sig.id)
     }
 
     pub fn function_linkage(in self, func: FuncId) -> u32 {
@@ -1808,10 +1829,129 @@ pub fn outline_cold(inout b: Builder, inout m.{raw}: Module, in edits: Slice[u64
     n32(b.helpers.len())
 }
 
+// The mark functions `m` declares. `begin` is `NONE` while no function has
+// a scope.
+fn fork_names(in m.{raw}: Module) -> ForkNames {
+    ForkNames {
+        begin: m.raw.find(in FORK_BEGIN_MARK.as_bytes(), true),
+        mid: m.raw.find(in FORK_MID_MARK.as_bytes(), true),
+        end: m.raw.find(in FORK_END_MARK.as_bytes(), true),
+        serial: m.raw.find(in FORK_SERIAL_MARK.as_bytes(), true),
+        spawn: NONE,
+        join: NONE,
+    }
+}
+
+// Whether `b` has scopes for `fork_scopes` to split.
+pub fn has_fork_marks(in b: Builder, in m.{raw}: Module) -> bool {
+    let names = fork_names(in m);
+    names.begin != NONE && has_marks(in b.raw.f, names)
+}
+
+// Splits the arms of `Pulse::scope` marked in `b` onto threads when `split`
+// (clif_fork.ves), and removes the marks either way. The arm helpers join
+// the cold helpers, after them. A module that declares the spawn function
+// must define it and the join function. False on failure.
+pub fn fork_scopes(inout b: Builder, inout m.{config.cc, raw}: Module, split: bool) -> bool {
+    let mut names = fork_names(in m);
+    if names.begin == NONE {
+        return true;
+    }
+    if !builder_finalize(inout b) {
+        return false;
+    }
+    let marked = has_marks(in b.raw.f, names);
+    if split && marked {
+        let spawn = sig_new(inout m, call_conv_default());
+        sig_param(inout m, spawn, ty_i64());
+        sig_param(inout m, spawn, ty_i64());
+        sig_return(inout m, spawn, ty_i64());
+        names.spawn = declare_function(
+            inout m,
+            in SCOPE_SPAWN_SYMBOL.as_bytes(),
+            linkage_local(),
+            spawn,
+        )
+            .id;
+        let join = sig_new(inout m, call_conv_default());
+        sig_param(inout m, join, ty_i64());
+        names.join = declare_function(
+            inout m,
+            in SCOPE_JOIN_SYMBOL.as_bytes(),
+            linkage_local(),
+            join,
+        )
+            .id;
+        if names.spawn == NONE || names.join == NONE {
+            return false;
+        }
+    }
+    let mut arms = ChunkSeq::new[Func]();
+    let status = split_scopes(
+        inout b.raw.f,
+        inout b.helpers,
+        names,
+        m.raw.next_function_index(),
+        TY_I64,
+        m.config.cc,
+        split && marked,
+        inout arms,
+    );
+    if status != EDIT_APPLIED {
+        b.raw.fail("splitting a scope failed");
+        return false;
+    }
+    // Declare in the order made; `helpers` pops the cold helpers first, then
+    // the arms in that order.
+    let mut made = ChunkSeq::new[Func]();
+    loop {
+        match arms.pop() {
+            Option::Some(f) => made.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink arms);
+    let mut cold = ChunkSeq::new[Func]();
+    loop {
+        match b.helpers.pop() {
+            Option::Some(f) => cold.push(sink f),
+            Option::None => break,
+        }
+    }
+    let mut good = true;
+    let mut declared = ChunkSeq::new[Func]();
+    loop {
+        match made.pop() {
+            Option::Some(f) => {
+                if good && !declare_helper(inout m, in f) {
+                    good = false;
+                }
+                declared.push(sink f);
+            },
+            Option::None => break,
+        }
+    }
+    drained(sink made);
+    loop {
+        match declared.pop() {
+            Option::Some(f) => b.helpers.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink declared);
+    loop {
+        match cold.pop() {
+            Option::Some(f) => b.helpers.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink cold);
+    good
+}
+
 pub fn take_cold_helper(inout b.{helpers}: Builder) -> Option[Builder] {
-    let f = match b.helpers.pop() {
-        Option::Some(cold) => cold,
-        Option::None => return Option::None,
+    guard let Option::Some(f) = b.helpers.pop() else {
+        return Option::None;
     };
     let mut raw = self::builder::new_builder(f.sig, in f.abi.as_slice());
     raw.f = f;
@@ -2171,9 +2311,8 @@ test {
         if !define_with_cold_helpers(inout m, func, sink b) || module_code_bytes(in m) == 0 {
             return false;
         }
-        let first = match define_trampoline(inout m, func, 123, callback) {
-            Option::Some(id) => id,
-            Option::None => return false,
+        guard let Option::Some(first) = define_trampoline(inout m, func, 123, callback) else {
+            return false;
         };
         match define_trampoline(inout m, func, 123, callback) {
             Option::Some(id) => if id.id != first.id || module_function_count(in m) != 2 {
@@ -2181,9 +2320,8 @@ test {
             },
             Option::None => return false,
         }
-        let object = match module_finish(sink m) {
-            Option::Some(o) => o,
-            Option::None => return false,
+        guard let Option::Some(object) = module_finish(sink m) else {
+            return false;
         };
         let bytes = object_bytes(sink object);
         bytes.try_get(0) == Option::Some(127)
@@ -2902,9 +3040,8 @@ test {
         seal_all_blocks(inout b);
         let _ = builder_finalize(inout b);
         let bytes = builder_freshness_words(inout b, ctx, park);
-        let nwords = match bytes.try_read_u64_le(0) {
-            Option::Some(n) => n,
-            Option::None => return false,
+        guard let Option::Some(nwords) = bytes.try_read_u64_le(0) else {
+            return false;
         };
         nwords > 0
             && bytes.len() == wrapping_add(8, wrapping_mul(nwords, 8))
