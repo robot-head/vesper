@@ -5443,3 +5443,105 @@ pub fn inline_entry(in input: Str) -> ChunkSeq[u64] {
     put_report(in prog, in report, inout r#out);
     r#out
 }
+
+// ---------------------------------------------------------------- Balabonski pointer-threshold space-safe beta-inlining (§8.5)
+
+// Target representation bit-cost of one closure/call indirection pointer (64-bit word).
+// Under Balabonski's space-invariant greedy regime (ICFP 2026), closed weak-reduction
+// beta steps fire unconditionally whenever `bitcost(u) < POINTER_BIT_COST` (`64`),
+// eliminating indirection pointer bloat while preventing exponential term blowup.
+pub const POINTER_BIT_COST: u64 = 64;
+const UNIT_OP_BIT_COST: u64 = 0;
+const CONST_SCALAR_BIT_COST: u64 = 16;
+const READ_ALIAS_BIT_COST: u64 = 32;
+const UNARY_SCALAR_BIT_COST: u64 = 48;
+const GENERAL_INST_BIT_COST: u64 = 64;
+
+// Computes the closed representation bit-cost of a single-block, handler-free
+// instruction sequence `opcodes`. Any multi-block or effectful body returns at
+// least `POINTER_BIT_COST`.
+pub fn closed_body_bit_cost(block_count: u64, has_handlers: bool, in opcodes: Slice[u8]) -> u64 {
+    if block_count != 1 || has_handlers {
+        return POINTER_BIT_COST;
+    }
+    let mut bits: u64 = 0;
+    for i in 0..opcodes.len() {
+        let op = opcodes.try_get(i).unwrap_or(O_CALL);
+        let step_bits = if op == O_UNIT {
+            UNIT_OP_BIT_COST
+        } else if op == O_CONST {
+            CONST_SCALAR_BIT_COST
+        } else if op == O_READ {
+            READ_ALIAS_BIT_COST
+        } else if op == O_UNARY {
+            UNARY_SCALAR_BIT_COST
+        } else {
+            GENERAL_INST_BIT_COST
+        };
+        bits = add(bits, step_bits);
+        if bits >= POINTER_BIT_COST {
+            return bits;
+        }
+    }
+    bits
+}
+
+// Whether a candidate weak-reduction callee fits strictly below the 64-bit
+// pointer indirection threshold (`bitcost(u) < bitcost(ptr)`).
+pub fn fits_pointer_bit_threshold(
+    block_count: u64,
+    has_handlers: bool,
+    in opcodes: Slice[u8],
+) -> bool {
+    closed_body_bit_cost(block_count, has_handlers, in opcodes) < POINTER_BIT_COST
+}
+
+// Evaluates `fits_pointer_bit_threshold` directly on a decoded `Prog` function.
+pub fn prog_callee_below_pointer_threshold(in prog: Prog, fun_index: u32) -> bool {
+    let func = prog.fun(fun_index);
+    if w(func.block_count) != 1 || own_handles(in prog, fun_index) != 0 {
+        return false;
+    }
+    let blk = prog.block(func, 0);
+    if blk.term != T_RETURN {
+        return false;
+    }
+    let mut ops = ChunkSeq::with_capacity[u8](w(blk.inst_count));
+    for k in 0..w(blk.inst_count) {
+        let inst = prog.inst_of(blk, k);
+        if inst.flags != 0 {
+            return false;
+        }
+        ops.push(inst.op);
+    }
+    fits_pointer_bit_threshold(1, false, in ops.as_slice())
+}
+
+test {
+    fn test_balabonski_pointer_bit_threshold_admits_sub_pointer_terms_only() -> bool {
+        let mut unit_body = ChunkSeq::new[u8]();
+        unit_body.push(O_UNIT);
+
+        let mut alias_body = ChunkSeq::new[u8]();
+        alias_body.push(O_READ);
+
+        let mut small_const_pair = ChunkSeq::new[u8]();
+        small_const_pair.push(O_CONST);
+        small_const_pair.push(O_READ);
+
+        let mut over_budget = ChunkSeq::new[u8]();
+        over_budget.push(O_READ);
+        over_budget.push(O_READ);
+
+        let mut call_body = ChunkSeq::new[u8]();
+        call_body.push(O_CALL);
+
+        fits_pointer_bit_threshold(1, false, in unit_body.as_slice())
+            && fits_pointer_bit_threshold(1, false, in alias_body.as_slice())
+            && fits_pointer_bit_threshold(1, false, in small_const_pair.as_slice())
+            && !fits_pointer_bit_threshold(1, false, in over_budget.as_slice())
+            && !fits_pointer_bit_threshold(1, false, in call_body.as_slice())
+            && !fits_pointer_bit_threshold(2, false, in unit_body.as_slice())
+            && !fits_pointer_bit_threshold(1, true, in unit_body.as_slice())
+    }
+}

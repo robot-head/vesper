@@ -51,7 +51,14 @@ pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
-update two sibling fields.
+update two sibling fields. `FunctionalBehavior`
+proves facts about small models of capture scaling and constructor hole
+containment (`[T-HoleFill]`), apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
+work and span grades, skew usage grades), `@vesper/check-dyn` (type
+substitution for function objects) and `@vesper/check-fip` (hole ages) state
+these rules with their own tests, and the compiler calls none of them.
+`@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
+from `lazy` constructors.
 
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
@@ -174,7 +181,16 @@ explicit capture clause is not parsed, and boxed capture sets in generic
 adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
 closure, and a writing closure passed through a function value, all of which
-`vesper run` executes. The sequential extractor model is not
+`vesper run` executes.  `FunctionalBehavior` proves properties of
+small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
+token traces, chunk merge density and snapshot isolation. The models are written
+apart from the compiler, so they do not show that an implementation matches
+them. `@vesper/lean-extract`,
+`@vesper/place-ir` (`E0414`), `@vesper/ir-inline` and `@vesper/sugar`
+(`E0412`) hold functions for these rules that no compiler stage calls.
+`@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
+one, and the bootstrap auditor refuses certificates
+(`RewriteCheckerNotWired`). The sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
