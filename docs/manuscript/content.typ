@@ -700,6 +700,8 @@ In the second form, one variant `V(P)` carries a payload and every other is `@se
 
 *Capability aliases.* `pub capability Fs = Ffi[os];` in a package's root module gives the foreign module `os` a domain name that other packages import. The target is `Ffi[module]` or another capability of the same module, as in `pub capability Disk = Fs;`. After `use @vesper-std/fs::{Fs};`, the row `eff [Fs]` means `eff [Ffi[os]]`; `pub use` re-exports the name. A capability takes no label or type arguments, stands only in an effect row or a manifest's capability strings, and is not a type. A private `capability`, one outside the root module and any other target are errors.
 
+The functions of a `[vsys.<name>]` module perform `Ffi` of the module's name. A `.vsys` header that declares a capability, as in `sys module os capability StdFs;`, names what they perform instead. A `c struct` of such a module has a `zeroed()` function that builds the value of all zero bytes, unless one of its fields is an `enum` with no variant for 0.
+
 *Associated type projections.* `[T as Trait[U]]::Assoc` selects the associated type named by that trait and its arguments for `T`. The current frontend also accepts the legacy `<T as Trait[U]>::Assoc` spelling. The bracketed form can appear within another type, as in `[[T as Trait[U]]::Assoc; 4]`.
 
 Standalone Stage 2 resolves projections in function types and local annotations for both concrete and generic conformances, including traits with type arguments. A model method resolves `Self::Assoc` through its own conformance. Elsewhere, a model selected in the surrounding scope supplies the binding when it applies.
