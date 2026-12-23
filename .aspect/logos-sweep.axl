@@ -660,8 +660,16 @@ def _unique_body(source, start, end):
     return body
 
 FISSION_SOURCE = "examples/continuation_fission_batch.ves"
-FISSION_DRIVER = "tests/fixtures/lean_extract/fission_driver.rs"
+FISSION_DRIVER = "tests/fixtures/lean_extract/fission_driver"
+FISSION_DRIVER_INPUTS = [FISSION_DRIVER + "/" + name for name in [
+    "Loom.toml", "cleanup.vasm", "host.vsys", "worker.vsys", "src/main.ves",
+]]
 _FISSION_ENTRY = "vesper_pulse_example"
+# The names the driver package links the worker under.
+_FISSION_MAIN = "fission_example_main"
+_FISSION_ARCHIVE = "libfission.a"
+_AARCH64_LINKER = "aarch64-linux-gnu-gcc"
+_AARCH64_SYSROOT = "/usr/aarch64-linux-gnu"
 _FISSION_TEXT = ".text"
 _FISSION_GOT = ".got"
 _FISSION_PADS = ".data.rel.ro"
@@ -722,38 +730,19 @@ def _fission_image(ctx, repository, artifact):
         generated.append("def %sWords : List Nat := %s" % (name, _fission_section(obj, section, width)))
     return "\n".join(generated + ["end VesperProofs.Fission", ""])
 
-# Cargo 1.100 stores dependencies under build/<crate>/<hash>/out. Earlier
-# releases use deps. Proc macros always come from the host build.
-def _fission_deps(ctx, root):
-    paths = [root + "/deps"] if ctx.std.fs.exists(root + "/deps") else []
-    build = root + "/build"
-    if ctx.std.fs.exists(build):
-        for entry in ctx.std.fs.read_dir(build):
-            if entry.is_dir:
-                package = build + "/" + entry.path
-                for item in ctx.std.fs.read_dir(package):
-                    out = package + "/" + item.path + "/out"
-                    if item.is_dir and ctx.std.fs.exists(out):
-                        paths.append(out)
-    return ["-Ldependency=" + path for path in sorted(paths)]
-
-def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
-    # Keep the worker unmodified. Rename the example main to link a test
-    # executable whose main drives the worker and the real Rust reaper.
-    obj = artifact + ".driver.o"
-    _run(ctx, repository, ["llvm-objcopy", "--redefine-sym", "main=fission_example_main", artifact, obj])
-    out = artifact + ".driver"
-    root = runtime + "/" + target + "/debug"
-    args = ["rustc", "--edition", "2024", "-Dwarnings", "--target", target,
-            "--extern", "vesper_fiber_abi=" + root + "/libvesper_fiber_abi.rlib",
-            "-C", "link-arg=" + obj, FISSION_DRIVER, "-o", out]
+def _fission_run(ctx, repository, compiler, target, artifact, work, runner = []):
+    # Keep the worker unmodified. Rename the example main and archive the
+    # object, so the Vesper driver links it as a library.
+    ctx.std.fs.create_dir_all(work)
+    obj = work + "/worker.o"
+    _run(ctx, repository, ["llvm-objcopy", "--redefine-sym", "main=" + _FISSION_MAIN, artifact, obj])
+    _run(ctx, repository, ["ar", "rcs", work + "/" + _FISSION_ARCHIVE, obj])
+    out = work + "/driver"
+    args = [compiler, "build", repository + "/" + FISSION_DRIVER, "--target", target,
+            "--link-search", work, "-o", out]
     if target == _AARCH64_TARGET:
-        linker = ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or "aarch64-linux-gnu-gcc"
-        args += ["-C", "linker=" + linker, "-C", "target-feature=+crt-static"]
-        sysroot = ctx.std.env.var("WAL_ARM_SYSROOT")
-        if sysroot:
-            args += ["-C", "link-arg=--sysroot=" + sysroot]
-    _run(ctx, repository, args + _fission_deps(ctx, root) + _fission_deps(ctx, runtime + "/debug"))
+        args += ["--linker", ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or _AARCH64_LINKER]
+    _run(ctx, repository, args)
     _run(ctx, repository, runner + [out])
 
 FISSION_VIEWS = "tests/fixtures/lean_extract/escrow_views.ves"
@@ -905,7 +894,6 @@ def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
     cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
     _fission_views(ctx, repository, cli, root)
     ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
-    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
     emulator = ctx.std.env.var("QEMU_AARCH64")
     arm = root + "/" + _AARCH64_TARGET + ".o"
     _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _AARCH64_TARGET, root, "-o", arm])
@@ -918,10 +906,12 @@ def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
     obj = _read_elf(ctx, repository, linked, _ELF_IMAGE)
     for worker in _FISSION_STEPS.values():
         _symbol_units(obj, worker, _X86_FORMAT, _X86_INSTRUCTION_UNIT, _ELF_LOCAL)
-    if runtime:
-        _fission_run(ctx, repository, runtime, _X86_TARGET, host)
+    # The driver links executables, which needs a native compiler on Linux.
+    if not wasmtime and ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64":
+        _fission_run(ctx, repository, compiler, _X86_TARGET, host, root + "/x86_64")
         if emulator:
-            _fission_run(ctx, repository, runtime, _AARCH64_TARGET, arm, [emulator])
+            sysroot = ctx.std.env.var("WAL_ARM_SYSROOT") or _AARCH64_SYSROOT
+            _fission_run(ctx, repository, compiler, _AARCH64_TARGET, arm, root + "/aarch64", [emulator, "-L", sysroot])
     return generated
 
 _ELF_SHARED = "SharedObject"
