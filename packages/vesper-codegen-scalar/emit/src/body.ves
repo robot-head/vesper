@@ -2543,6 +2543,9 @@ pub struct Body {
     // name, entry block, handler depth and number of values it takes.
     cont_name: ChunkSeq[u64],
     cont_entry: ChunkSeq[u32],
+    // Per bound continuation, the variable a resumption sets when its
+    // handler's clause may abandon drop slots (`invalid` when it cannot).
+    cont_resumed: ChunkSeq[u32],
     cont_sel: ChunkSeq[u32],
     cont_id: ChunkSeq[u64],
     cont_params: ChunkSeq[u64],
@@ -11963,6 +11966,15 @@ impl Body {
         if stateful {
             let _ = append_block_param(inout b, entry, ty_i64());
         }
+        // A clause that returns without resuming abandons the handled body, and
+        // frees the slots that body owns.
+        let base = at64(in self.hbase.as_slice(), depth);
+        let mut did_resume = Var { id: invalid() };
+        if base < self.drops.len() {
+            did_resume = declare_var(inout b, ty_i64());
+            let no = ins_iconst(inout b, ty_i64(), 0);
+            def_var(inout b, did_resume, no);
+        }
         // A bound continuation is the next closure's control tag.
         let mut bound = false;
         if cont_name != NO_LOCAL {
@@ -11971,6 +11983,7 @@ impl Body {
             self.bind_name(inout b, cont_name, tag);
             self.cont_name.push(cont_name);
             self.cont_entry.push(entry.id);
+            self.cont_resumed.push(did_resume.id);
             // The handler's selector and id, for a resumption emitted while
             // the handler is set aside.
             self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
@@ -11989,6 +12002,7 @@ impl Body {
         if bound {
             let _ = self.cont_name.pop();
             let _ = self.cont_entry.pop();
+            let _ = self.cont_resumed.pop();
             let _ = self.cont_sel.pop();
             let _ = self.cont_id.pop();
             let _ = self.cont_params.pop();
@@ -12004,6 +12018,9 @@ impl Body {
             at64(in self.hkind.as_slice(), depth),
             self.optimize,
         );
+        if did_resume.id != invalid() {
+            self.free_unless_resumed(inout b, inout m, did_resume, base);
+        }
         self.call_args.clear();
         self.call_args.push(output.id);
         ins_jump(
@@ -12019,6 +12036,28 @@ impl Body {
         resumed
     }
 
+    // Frees the drop slots from `base` up on the paths where `did_resume` is
+    // still 0.
+    fn free_unless_resumed(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        did_resume: Var,
+        base: u64,
+    ) {
+        let resumed = use_var(inout b, did_resume);
+        let abandon = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, resumed, done, abandon);
+        switch_to_block(inout b, abandon);
+        for k in base..self.drops.len() {
+            self.drop_free(inout b, inout m, at64(in self.drops.as_slice(), k));
+        }
+        self.call_args.clear();
+        ins_jump(inout b, done, in self.call_args.as_slice());
+        switch_to_block(inout b, done);
+    }
+
     // `invoke_continuation` (#6683), in the `yes` block of the one-target
     // dispatch `INST_INDIRECT` makes (the arguments read there again): a tail
     // resumption jumps to the continuation's entry and goes on in a block
@@ -12032,6 +12071,7 @@ impl Body {
             cont_id,
             cont_name,
             cont_params,
+            cont_resumed,
             cont_sel,
             hret_block,
             hret_owner,
@@ -12053,6 +12093,11 @@ impl Body {
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);
+        let flag = at32(in self.cont_resumed.as_slice(), at);
+        if !tail && flag != invalid() {
+            let yes = ins_iconst(inout b, ty_i64(), 1);
+            def_var(inout b, Var { id: flag }, yes);
+        }
         if tail {
             ins_jump(inout b, entry, in self.call_args.as_slice());
             let unreachable = create_block(inout b);
@@ -12825,6 +12870,7 @@ pub fn emit_session_body_words_why(
         handler_ids: 0,
         cont_name: ChunkSeq::new[u64](),
         cont_entry: ChunkSeq::new[u32](),
+        cont_resumed: ChunkSeq::new[u32](),
         cont_sel: ChunkSeq::new[u32](),
         cont_id: ChunkSeq::new[u64](),
         cont_params: ChunkSeq::new[u64](),
