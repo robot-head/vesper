@@ -26,6 +26,7 @@ const FIXTURE_ROOT: &str = "tests/run";
 const FAMILIES: &[(&str, usize)] = &[
     ("beacon_prelude", 2),
     ("continuation_fission", 1),
+    ("labelled_values", 2),
     ("out_destinations", 16),
     ("run_sites", 1),
     ("vector", 40),
