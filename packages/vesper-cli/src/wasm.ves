@@ -13,6 +13,7 @@ use @vesper-std/toml::parse as parse_toml;
 use @vesper/ast::lower::lower_source;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
+use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-lower-input::{
     TensorModule,
@@ -158,9 +159,9 @@ fn lowered_parse(in text: Str, sink parsed: Ast) -> Option[Ast] {
 
 // Keep the checked source when no rewrite applies or the annotated AST
 // cannot express an inferred type. The backend still requires typed IR.
-fn module_of(in o: Options, in text: Str, sink parsed: Ast) -> Option[Ast] {
+fn module_of(in o: Options, in text: Str, sink parsed: Ast, as_written: bool) -> Option[Ast] {
     let parsed = lowered_parse(in text, sink parsed)?;
-    if !o.ast_optimize {
+    if as_written || !o.ast_optimize {
         return Option::Some(parsed);
     }
     let (optimized, codes, inferred) = match wasm_optimizer_types(in text, sink parsed) {
@@ -213,11 +214,18 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
+    // A module with destination holes is built with their operations
+    // declared, and as written: the optimizers know nothing of hole slots.
+    let (text, holes) = match expand_holes(in text.as_str()) {
+        HoleExpansion::HolesExpanded(expanded) => (expanded, true),
+        HoleExpansion::HolesRefused(_, _, _) => return Option::None,
+        HoleExpansion::HolesAbsent => (text, false),
+    };
     let lowered = lower_source(in text.as_str());
     if !lowered.p.d.code.is_empty() {
         return Option::None;
     }
-    let mut options = build_options(o.optimize);
+    let mut options = build_options(o.optimize && !holes);
     match var_bytes(in THREADS_VARIABLE) {
         Option::Some(named) => {
             if !named.is_empty() {
@@ -250,7 +258,7 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
         package_remove(in root.as_slice());
         return Option::Some(status);
     }
-    let optimized = module_of(in o, in text.as_str(), sink lowered.ast)?;
+    let optimized = module_of(in o, in text.as_str(), sink lowered.ast, holes)?;
     let ast = match tensor_module_of(in optimized) {
         TensorModule::NotTensor => optimized,
         TensorModule::TensorElaborated(module) => module,
