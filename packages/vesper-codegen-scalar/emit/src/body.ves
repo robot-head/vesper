@@ -216,6 +216,12 @@ use @vesper/cranelift-native::api::{
     vals1,
     value_type,
 };
+use @vesper/cranelift-native::clif_fork::{
+    FORK_BEGIN_MARK,
+    FORK_END_MARK,
+    FORK_MID_MARK,
+    FORK_SERIAL_MARK,
+};
 use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
 use @vesper/ffi-emit::{
     CWSTR_UNIT_BYTES,
@@ -225,6 +231,7 @@ use @vesper/ffi-emit::{
     pack_u32_wire,
     restore_u32_wire,
 };
+use self::memory::{MemoryAccess, emit_memory_access, memory_access};
 use super::{
     BODY_ERROR,
     DECLINED,
@@ -421,6 +428,16 @@ const NEVER_CALL: u64 = 1099511627776;
 // and its index from the walk's temporary; the call's operands were read
 // before them.
 const NO_READ: u64 = 2199023255552;
+// @vesper/codegen-scalar's `INST_FORK_MARK` and its `FORK_MARK_*` operand.
+const INST_FORK_MARK: u64 = 165;
+const FORK_MARK_NONE: u64 = 0;
+const FORK_MARK_BEGIN: u64 = 1;
+const FORK_MARK_END: u64 = 3;
+// The words `fork_open` keeps for each fork being emitted: its scope, its
+// site and the number of handlers in scope where it began.
+const FORK_OPEN_WORDS: u64 = 3;
+// The place of the site word, counted back from the end of `fork_open`.
+const FORK_SITE_FROM_TOP: u64 = 2;
 // The planner's `REFRESH_ONLY`: a record that reads its operands and does
 // nothing else (the walk's operand refresh ahead of a repeated read).
 const REFRESH_ONLY: u64 = 8796093022208;
@@ -885,6 +902,11 @@ const INST_PINNED_DATA: u64 = 145;
 const INST_HANDLE_EFFECT: u64 = 146;
 const INST_PERFORM: u64 = 147;
 const INST_RESUME: u64 = 148;
+// A resume frame (`push_resume_frame`): the frame under it, the selector,
+// then one cell for each saved value, wide enough for any scalar.
+const RESUME_SELECTOR_AT: i32 = 8;
+const RESUME_HEAD_BYTES: u64 = 16;
+const RESUME_CELL_BYTES: u64 = 16;
 // A stateful handler's `(value, state)` pair: two words.
 const PAIR_BYTES: u32 = 16;
 // An operation's entry in `hop_words`: its clause's position, the names its
@@ -984,7 +1006,7 @@ const INST_PROJECT_COPY: u64 = 135;
 // tags and payload offset, then the read kinds of the receiver and values.
 const INST_ATOMIC: u64 = 136;
 // `codegen_scalar::body::INST_SHARED`, its codes (`SHARED_*`,
-// `ATOMIC_BOX_*`) and the value of a new handle's count.
+// `ATOMIC_BOX_*`, `APPEND_BUFFER_*`) and the value of a new handle's count.
 const INST_SHARED: u64 = 158;
 const SHARED_NEW: u64 = 1;
 const SHARED_CLONE: u64 = 2;
@@ -992,6 +1014,7 @@ const SHARED_COUNT: u64 = 3;
 const SHARED_PTR_EQ: u64 = 4;
 const ATOMIC_BOX_EXCHANGE: u64 = 8;
 const ATOMIC_BOX_READ: u64 = 9;
+const APPEND_BUFFER_ITEMS: u64 = 12;
 const SHARED_ATOMIC_XCHG: u32 = 7;
 const SHARED_FIRST_COUNT: i64 = 1;
 const SHARED_ATOMIC_ADD: u32 = 1;
@@ -1323,6 +1346,8 @@ const FOREIGN_RESULT_NONNULL_HANDLE: u64 = 8;
 const NULL_HANDLE_TRAP: u32 = 6;
 // A mapping header's allocation failing (`ffi::MAPPING_ALLOC_TRAP`).
 const MAPPING_ALLOC_TRAP: u32 = 8;
+// The callee of a call that is an access (`memory_access`).
+const ACCESS_NO_CALLEE: u32 = 0;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
@@ -1925,6 +1950,18 @@ fn tail_u32(in s: ChunkSeq[u32], from: u64) -> ChunkSeq[u32] {
     tail
 }
 
+// What a resumption keeps to restore when it returns: its selector's stack
+// slot, or the site's frame stack, the clause's variables (those between
+// `first` and `end`), their types and its first alias slot.
+struct ResumeSave {
+    slot: Slot,
+    frame: Var,
+    first: u32,
+    end: u32,
+    first_slot: u64,
+    types: ChunkSeq[u32],
+}
+
 // The handler stack's entries from one handler up (`Body::set_aside_handlers`),
 // field for field the `h*` stacks of `Body`.
 struct AsideHandlers {
@@ -2505,6 +2542,11 @@ pub struct Body {
     // The closures made so far, each as its instruction, its capture count,
     // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The marks of `Pulse::scope` arms (`INST_FORK_MARK`): the sites numbered
+    // so far, and `FORK_OPEN_WORDS` words for each fork whose arms are being
+    // emitted.
+    fork_sites: u64,
+    fork_open: ChunkSeq[u64],
     // The homes of the lent captures of `closures`, `CLOSURE_HOME_WORDS` each.
     closure_homes: ChunkSeq[u64],
     // The callee value of the indirect call being emitted (`INST_INDIRECT`):
@@ -2604,6 +2646,10 @@ pub struct Body {
     cont_sel: ChunkSeq[u32],
     cont_id: ChunkSeq[u64],
     cont_params: ChunkSeq[u64],
+    // The builder variable and the alias slot made when the operation's
+    // clause began: what was made since is the clause's own.
+    cont_first_var: ChunkSeq[u32],
+    cont_first_slot: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
@@ -4413,10 +4459,18 @@ impl Body {
                 work.variants.push(w.next());
             }
         }
+        // A mapping accessor's reserved name is an access, not a symbol.
+        let access = memory_access(in work.name.as_slice());
+        let accesses = match access {
+            MemoryAccess::MaNone => false,
+            _ => true,
+        };
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
         let mut through_address = indirect || shared;
-        let callee = if indirect {
+        let callee = if accesses {
+            ACCESS_NO_CALLEE
+        } else if indirect {
             import_signature(inout b, in m, sig).id
         } else if shared {
             // The runtime's word signature is the declaration; the call goes
@@ -4511,7 +4565,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if through_address {
+        if accesses {} else if through_address {
             let _ = ins_call_indirect(
                 inout b,
                 SigRef { id: callee },
@@ -4521,7 +4575,9 @@ impl Body {
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in work.args.as_slice());
         }
-        let mut raw = if option_pointer || result != FOREIGN_RESULT_UNIT {
+        let mut raw = if accesses {
+            emit_memory_access(inout b, access, in work.args.as_slice())
+        } else if option_pointer || result != FOREIGN_RESULT_UNIT {
             inst_result(inout b, 0)
         } else {
             Value { id: invalid() }
@@ -8145,6 +8201,23 @@ impl Body {
         ok
     }
 
+    fn fork_mark(
+        inout self.{call_args},
+        inout b.{raw}: Builder,
+        inout m: Module,
+        name: Str,
+        site: u64,
+    ) {
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
+        let reference = m.import_function(inout b, id);
+        let number = ins_iconst(inout b, ty_i64(), wrapping_i64(site));
+        self.call_args.clear();
+        self.call_args.push(number.id);
+        let _ = ins_call(inout b, reference, in self.call_args.as_slice());
+    }
+
     fn emit_inst(
         inout self,
         inout b: Builder,
@@ -8162,6 +8235,38 @@ impl Body {
         let post = head.post;
         let location = head.location;
         let n = operand_words(inout w, inout ops);
+        if kind == INST_FORK_MARK {
+            let mark = at64(in ops.as_slice(), 0);
+            if mark == FORK_MARK_NONE || module_kind(in m) == module_freestanding() {
+                return true;
+            }
+            // `begin` numbers a site, and `mid` and `end` take the number
+            // of the open site of the same scope.
+            let scope = at64(in ops.as_slice(), 1);
+            let open = self.fork_open.len();
+            if mark == FORK_MARK_BEGIN {
+                self.fork_sites = self.fork_sites +% 1;
+                self.fork_open.push(scope);
+                self.fork_open.push(self.fork_sites);
+                self.fork_open.push(self.hexit.len());
+                self.fork_mark(inout b, inout m, FORK_BEGIN_MARK, self.fork_sites);
+            } else if open >= FORK_OPEN_WORDS
+                && at64(in self.fork_open.as_slice(), open -% FORK_OPEN_WORDS) == scope
+            {
+                let site = at64(in self.fork_open.as_slice(), open -% FORK_SITE_FROM_TOP);
+                if mark == FORK_MARK_END {
+                    self.fork_open.truncate(open -% FORK_OPEN_WORDS);
+                    self.fork_mark(inout b, inout m, FORK_END_MARK, site);
+                } else {
+                    self.fork_mark(inout b, inout m, FORK_MID_MARK, site);
+                }
+            }
+            // Each arm takes scratch storage of its own, since the two may
+            // run at once.
+            self.foreign_cache = ChunkSeq::new[ForeignScratch]();
+            self.discard = invalid();
+            return true;
+        }
         if kind == INST_FN_ARGS || kind == INST_FN_FIELDS {
             return self.fn_args(inout b, inout m, inout w, kind == INST_FN_FIELDS);
         }
@@ -10052,6 +10157,9 @@ impl Body {
                 ins_atomic_rmw(inout b, SHARED_ATOMIC_XCHG, ty_i64(), mem_trusted(), handle, word)
             } else if code == ATOMIC_BOX_READ {
                 ins_atomic_load(inout b, ty_i64(), mem_trusted(), handle)
+            } else if code == APPEND_BUFFER_ITEMS {
+                // The sequence's handle is the value the `Shared` block holds.
+                ins_load(inout b, ty_i64(), mem_trusted(), handle, 0)
             } else {
                 // The conversions between a handle and its word: the handle is
                 // the block's address.
@@ -10524,7 +10632,7 @@ impl Body {
             }
             r#out
         } else if kind == INST_RESUME {
-            let r#out = self.resume(inout b, inout w, in ops);
+            let r#out = self.resume(inout b, inout m, inout w, in ops);
             if is_invalid(r#out) {
                 return false;
             }
@@ -12523,6 +12631,10 @@ impl Body {
         }
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Variables are numbered in order, so this one marks where the
+        // clause's own begin.
+        let first_var = declare_var(inout b, ty_i64()).id;
+        let first_slot = self.svar.len();
         self.copy_bindings(inout b, in m, in cap_names, in cap_slots, inout names, inout slots);
         recycle(inout self.free_words, sink cap_names);
         recycle(inout self.free_words, sink cap_slots);
@@ -12539,6 +12651,16 @@ impl Body {
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
         let stateful = state.id != invalid();
         if stateful {
+            // A handler with state outside a fork orders its arms: the
+            // second arm reads what the first one left.
+            let mut fork: u64 = 0;
+            while fork < self.fork_open.len() {
+                if depth < at64(in self.fork_open.as_slice(), fork +% 2) {
+                    let site = at64(in self.fork_open.as_slice(), fork +% 1);
+                    self.fork_mark(inout b, inout m, FORK_SERIAL_MARK, site);
+                }
+                fork = fork +% FORK_OPEN_WORDS;
+            }
             let current = use_var(inout b, state);
             self.bind_name(inout b, state_name, current);
         }
@@ -12577,6 +12699,8 @@ impl Body {
             self.cont_sel.push(at32(in self.hsel.as_slice(), depth));
             self.cont_id.push(at64(in self.hid.as_slice(), depth));
             self.cont_params.push(if stateful { 2 } else { 1 });
+            self.cont_first_var.push(first_var);
+            self.cont_first_slot.push(first_slot);
             bound = true;
         }
         let back = w.at;
@@ -12594,6 +12718,8 @@ impl Body {
             let _ = self.cont_sel.pop();
             let _ = self.cont_id.pop();
             let _ = self.cont_params.pop();
+            let _ = self.cont_first_var.pop();
+            let _ = self.cont_first_slot.pop();
         }
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
@@ -12633,21 +12759,13 @@ impl Body {
     // resumption jumps to the continuation's entry and goes on in a block
     // nothing reaches; any other saves the handler's return selector, selects
     // a new return point, jumps to the entry and goes on in that return point
-    // with the selector restored. The result is the block's parameter.
+    // with the selector restored. The result is the block's parameter. A
+    // clause that can run again before it gets there saves the selector and
+    // what it holds in a frame of its own (`push_resume_frame`).
     fn resume(
-        inout self.{
-            call_args,
-            cont_entry,
-            cont_id,
-            cont_name,
-            cont_params,
-            cont_resumed,
-            cont_sel,
-            hret_block,
-            hret_owner,
-            values
-        },
-        inout b.{raw}: Builder,
+        inout self,
+        inout b: Builder,
+        inout m: Module,
         inout w: Words,
         in ops: ChunkSeq[u64],
     ) -> Value {
@@ -12655,6 +12773,7 @@ impl Body {
         let name = w.next();
         let tail = w.next() != 0;
         let lane = w.next();
+        let framed = w.next() != 0;
         let at = continuation_slot(in self.cont_name, in self.cont_params, name, ops.len());
         if at == NONE64 {
             return bad;
@@ -12673,31 +12792,148 @@ impl Body {
             let unreachable = create_block(inout b);
             let param = append_block_param(inout b, unreachable, lane_type(lane));
             switch_to_block(inout b, unreachable);
-            param
-        } else {
-            let selector = Var { id: at32(in self.cont_sel.as_slice(), at) };
-            let current = use_var(inout b, selector);
-            let saved = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
-            ins_stack_store(inout b, current, saved, 0);
-            let returned = create_block(inout b);
-            let param = append_block_param(inout b, returned, lane_type(lane));
-            let id = at64(in self.cont_id.as_slice(), at);
-            let mut index: u64 = 0;
-            for j in 0..self.hret_owner.len() {
-                if at64(in self.hret_owner.as_slice(), j) == id {
-                    index = index +% 1;
-                }
-            }
-            let selected = ins_iconst(inout b, ty_i64(), wrapping_i64(index));
-            self.hret_owner.push(id);
-            self.hret_block.push(returned.id);
-            def_var(inout b, selector, selected);
-            ins_jump(inout b, entry, in self.call_args.as_slice());
-            switch_to_block(inout b, returned);
-            let restored = ins_stack_load(inout b, ty_i64(), saved, 0);
-            def_var(inout b, selector, restored);
-            param
+            return param;
         }
+        let selector = Var { id: at32(in self.cont_sel.as_slice(), at) };
+        let current = use_var(inout b, selector);
+        let returned = create_block(inout b);
+        let param = append_block_param(inout b, returned, lane_type(lane));
+        let id = at64(in self.cont_id.as_slice(), at);
+        let mut index: u64 = 0;
+        for j in 0..self.hret_owner.len() {
+            if at64(in self.hret_owner.as_slice(), j) == id {
+                index = index +% 1;
+            }
+        }
+        // The entry's arguments, kept while the frame is built.
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..self.call_args.len() {
+            args.push(at32(in self.call_args.as_slice(), k));
+        }
+        let mut saved = ResumeSave {
+            slot: Slot { id: invalid() },
+            frame: Var { id: invalid() },
+            first: at32(in self.cont_first_var.as_slice(), at),
+            end: invalid(),
+            first_slot: at64(in self.cont_first_slot.as_slice(), at),
+            types: ChunkSeq::new[u32](),
+        };
+        if framed {
+            if !self.push_resume_frame(inout b, inout m, inout saved, current) {
+                return bad;
+            }
+        } else {
+            saved.slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+            ins_stack_store(inout b, current, saved.slot, 0);
+        }
+        let selected = ins_iconst(inout b, ty_i64(), wrapping_i64(index));
+        self.hret_owner.push(id);
+        self.hret_block.push(returned.id);
+        def_var(inout b, selector, selected);
+        ins_jump(inout b, entry, in args.as_slice());
+        switch_to_block(inout b, returned);
+        let restored = if framed {
+            match self.pop_resume_frame(inout b, inout m, in saved) {
+                Option::Some(value) => value,
+                Option::None => return bad,
+            }
+        } else {
+            ins_stack_load(inout b, ty_i64(), saved.slot, 0)
+        };
+        def_var(inout b, selector, restored);
+        param
+    }
+
+    // The alias slots from `first` whose value lives in memory.
+    fn resume_slots(in self, first: u64) -> ChunkSeq[u64] {
+        let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for slot in first..self.saddr.len() {
+            if at32(in self.saddr.as_slice(), slot) != invalid() {
+                kept.push(slot);
+            }
+        }
+        kept
+    }
+
+    // A heap frame holding the frame under it, the handler's selector, and
+    // the value of every variable and memory local of the clause so far. The
+    // frames of one resume site are a stack: the site's variable holds the
+    // newest, and returns run newest first. False without a box runtime.
+    fn push_resume_frame(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        inout saved: ResumeSave,
+        selector: Value,
+    ) -> bool {
+        saved.end = declare_var(inout b, ty_i64()).id;
+        saved.frame = declare_var(inout b, ty_i64());
+        let slots = self.resume_slots(saved.first_slot);
+        let cells = widen_u64(saved.end -% saved.first -% 1) +% slots.len();
+        let size = RESUME_HEAD_BYTES +% cells *% RESUME_CELL_BYTES;
+        let frame = self.box_alloc(inout b, inout m, size);
+        if is_invalid(frame) {
+            return false;
+        }
+        let under = use_var(inout b, saved.frame);
+        ins_store(inout b, PLAIN, under, frame, 0);
+        ins_store(inout b, PLAIN, selector, frame, RESUME_SELECTOR_AT);
+        let mut at = RESUME_HEAD_BYTES;
+        for id in (saved.first +% 1)..saved.end {
+            let value = use_var(inout b, Var { id });
+            saved.types.push(value_type(inout b, value).code);
+            ins_store(inout b, PLAIN, value, frame, wrapping_i32(at));
+            at = at +% RESUME_CELL_BYTES;
+        }
+        for k in 0..slots.len() {
+            let slot = at64(in slots.as_slice(), k);
+            let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
+            let kind = value_type(inout b, held);
+            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
+            let value = ins_load(inout b, kind, PLAIN, address, 0);
+            ins_store(inout b, PLAIN, value, frame, wrapping_i32(at));
+            at = at +% RESUME_CELL_BYTES;
+        }
+        def_var(inout b, saved.frame, frame);
+        true
+    }
+
+    // Puts back what `push_resume_frame` saved in the newest frame, drops the
+    // frame and returns the selector it held.
+    fn pop_resume_frame(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        in saved: ResumeSave,
+    ) -> Option[Value] {
+        let frame = use_var(inout b, saved.frame);
+        let mut at = RESUME_HEAD_BYTES;
+        let mut k: u64 = 0;
+        for id in (saved.first +% 1)..saved.end {
+            let kind = Ty { code: at32(in saved.types.as_slice(), k) };
+            let value = ins_load(inout b, kind, PLAIN, frame, wrapping_i32(at));
+            def_var(inout b, Var { id }, value);
+            at = at +% RESUME_CELL_BYTES;
+            k = k +% 1;
+        }
+        // The addresses are variables, restored above.
+        let slots = self.resume_slots(saved.first_slot);
+        for n in 0..slots.len() {
+            let slot = at64(in slots.as_slice(), n);
+            let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
+            let kind = value_type(inout b, held);
+            let value = ins_load(inout b, kind, PLAIN, frame, wrapping_i32(at));
+            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
+            ins_store(inout b, PLAIN, value, address, 0);
+            at = at +% RESUME_CELL_BYTES;
+        }
+        let under = ins_load(inout b, ty_i64(), PLAIN, frame, 0);
+        def_var(inout b, saved.frame, under);
+        let selector = ins_load(inout b, ty_i64(), PLAIN, frame, RESUME_SELECTOR_AT);
+        if !self.box_free(inout b, inout m, frame) {
+            return Option::None;
+        }
+        Option::Some(selector)
     }
 
     // `return` of struct value index `i` (`size` bytes) through the result
@@ -13137,6 +13373,8 @@ fn new_body(
         packed_slices: ChunkSeq::new[PackedArraySlice](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        fork_sites: 0,
+        fork_open: ChunkSeq::new[u64](),
         closure_homes: ChunkSeq::new[u64](),
         callee: 0,
         tag_records: ChunkSeq::new[u64](),
@@ -13189,6 +13427,8 @@ fn new_body(
         cont_sel: ChunkSeq::new[u32](),
         cont_id: ChunkSeq::new[u64](),
         cont_params: ChunkSeq::new[u64](),
+        cont_first_var: ChunkSeq::new[u32](),
+        cont_first_slot: ChunkSeq::new[u64](),
         discard: invalid(),
         session,
         tmc_cursor: invalid(),
