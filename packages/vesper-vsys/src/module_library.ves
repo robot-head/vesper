@@ -64,6 +64,12 @@
 //   needs an error contract: the wrapper returns the error before the call for
 //   an empty buffer.
 //
+// `link wasm_import "vesper:std/host@0.1.0"` names the host functions that the
+// Wasm backend itself provides to the standard library. The library imports no
+// component interface, and declares a slice whose `usize` length is the next
+// parameter as one `CSlice`, which passes C the same two words: the backend
+// reads a host function's arguments as Vesper declares them.
+//
 // A variadic function takes its variadic arguments as ordinary parameters,
 // and the library declares `...` before them. An `errno` contract with
 // `zero_first` writes 0 to `errno` before the call, through two imports of the
@@ -136,6 +142,7 @@ use self::module_wire::{
 };
 
 // The zero digest of a library the system provides.
+const STD_HOST_INTERFACE: Str = "vesper:std/host@0.1.0";
 const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
 
 // The marks a loader replaces with the selected target's triple and ABI.
@@ -1240,7 +1247,7 @@ fn import_of(in ir: SysModuleIr, fun: SysFun) -> Option[SysImport] {
 // The functions of the interface the module imports, empty unless it links one.
 pub fn library_imports(in ir: SysModuleIr) -> ChunkSeq[SysImport] eff [Fail[ModuleError]] {
     let mut imports: ChunkSeq[SysImport] = ChunkSeq::new[SysImport]();
-    if library_kind(in ir) != SysLinkKind::YlWasmImport {
+    if !links_component(in ir) {
         return imports;
     }
     for i in 0..ir.funs.len() {
@@ -1257,7 +1264,7 @@ pub fn library_imports(in ir: SysModuleIr) -> ChunkSeq[SysImport] eff [Fail[Modu
 // The interface a `wasm_import` module imports, else empty.
 pub fn library_interface(in ir: SysModuleIr) -> ChunkSeq[u8] eff [Fail[ModuleError]] {
     let mut interface: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if library_kind(in ir) == SysLinkKind::YlWasmImport {
+    if links_component(in ir) {
         put_name(inout interface, in ir, library_link(in ir).name);
     }
     interface
@@ -1282,6 +1289,7 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
             // take.
             Passing::PsLength =>
                 !total
+                    || carried_length(in ir, fun, i)
                     || (slice_total(in ir, fun, i) == 1
                         && length_limit(in ir, param.ty) == NO_LIMIT),
             Passing::PsCStr | Passing::PsCWStr | Passing::PsCStrArray | Passing::PsPinnedPointer =>
@@ -1373,6 +1381,43 @@ fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
         }
     }
     false
+}
+
+// Whether the module links the standard library's host functions, which the
+// Wasm backend provides rather than a component.
+fn links_std_host(in ir: SysModuleIr) -> bool {
+    match ir.links.try_get(0) {
+        Option::Some(link) =>
+            link.kind == SysLinkKind::YlWasmImport
+                && ir.arena[link.name.start..link.name.end].eq(in STD_HOST_INTERFACE.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Whether the module imports the functions of a component interface.
+fn links_component(in ir: SysModuleIr) -> bool eff [Fail[ModuleError]] {
+    library_kind(in ir) == SysLinkKind::YlWasmImport && !links_std_host(in ir)
+}
+
+// Whether the library declares slice `index` of `fun` as a `CSlice`, which
+// carries the length that follows it.
+fn lends_slice(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    let next = index +% 1;
+    if !links_std_host(in ir) || next >= fun.params.start +% fun.params.count {
+        return false;
+    }
+    match passing(in ir, fun, index) {
+        Passing::PsSlice => (),
+        _ => return false,
+    }
+    let length = type_at(in ir, param_at(in ir, next).ty);
+    fun.params.start +% param_at(in ir, index).length_param == next
+        && length.scalar == SysScalar::YcUsize
+}
+
+// Whether parameter `index` of `fun` is the length a `CSlice` carries.
+fn carried_length(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    index != fun.params.start && lends_slice(in ir, fun, index -% 1)
 }
 
 // Parameter `index` as the library declares it.
@@ -1477,7 +1522,14 @@ fn put_library_parameter(
     put(inout text_out, ": ");
     match kind {
         Passing::PsSlice | Passing::PsPinnedSlice | Passing::PsPinnedPointer => {
-            put(inout text_out, "CData[");
+            put(
+                inout text_out,
+                if lends_slice(in ir, fun, index) {
+                    "CSlice["
+                } else {
+                    "CData["
+                },
+            );
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
             put(inout text_out, "]");
         },
@@ -1578,6 +1630,9 @@ fn put_library_function(
     put_callee_name(inout text_out, in ir, fun, in module);
     put(inout text_out, "(");
     for i in fun.params.start..fun.params.start +% fun.params.count {
+        if carried_length(in ir, fun, i) {
+            continue;
+        }
         let param = param_at(in ir, i);
         if i != fun.params.start {
             put(inout text_out, ", ");
@@ -2562,7 +2617,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
         check_function(in ir, fun);
         if indirect(fun) {
             // The component model imports functions, not addresses of them.
-            if link.kind == SysLinkKind::YlWasmImport {
+            if links_component(in ir) {
                 return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name);
             }
             put_library_function(inout text_out, in ir, fun, in module, link.kind);
@@ -2570,7 +2625,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
     }
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
-        if link.kind == SysLinkKind::YlWasmImport {
+        if links_component(in ir) {
             match import_of(in ir, fun) {
                 Option::Some(_) => (),
                 Option::None =>
@@ -2625,6 +2680,9 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
         put(inout text_out, RECEIVER);
     }
     for i in fun.params.start..fun.params.start +% fun.params.count {
+        if carried_length(in ir, fun, i) {
+            continue;
+        }
         let param = param_at(in ir, i);
         if i != fun.params.start || indirect(fun) {
             put(inout text_out, ", ");
@@ -2835,6 +2893,9 @@ fn put_lengths(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
         match passing(in ir, fun, index) {
             Passing::PsLength => (),
             _ => continue,
+        }
+        if carried_length(in ir, fun, index) {
+            continue;
         }
         let length = param_at(in ir, index);
         let mut first = true;
