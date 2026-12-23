@@ -141,7 +141,7 @@ fn scan_marks(in f: Func, names: ForkNames) -> Marks {
     marks
 }
 
-fn contains_site(in s: ChunkSeq[u64], site: u64) -> bool {
+fn contains_site(in s: Slice[u64], site: u64) -> bool {
     for k in 0..s.len() {
         if s.try_get(k).unwrap_or(0) == site {
             return true;
@@ -170,6 +170,12 @@ fn take_serial(inout f: Func, names: ForkNames, inout serial: ChunkSeq[u64]) {
             f.remove_inst(u32_at(in marks.insts, k));
         }
     }
+}
+
+fn serial_sites(inout f: Func, names: ForkNames) -> ChunkSeq[u64] {
+    let mut serial = ChunkSeq::new[u64]();
+    take_serial(inout f, names, inout serial);
+    serial
 }
 
 // The one mark of `kind` at `site`, NONE when there is not exactly one.
@@ -228,56 +234,77 @@ fn split_at(inout f: Func, i: u32) -> u32 {
     n
 }
 
-fn successors(in f: Func, b: u32, inout into: ChunkSeq[u32]) {
+fn successors(in f: Func, b: u32) -> ChunkSeq[u32] {
+    let mut into = ChunkSeq::new[u32]();
     let t = f.last_inst(b);
-    if t == NONE {
-        return;
+    if t != NONE {
+        for k in 0..w(f.ndests(t)) {
+            into.push(f.dest(f.dest_id(t, n32(k))).block);
+        }
     }
-    for k in 0..w(f.ndests(t)) {
-        into.push(f.dest(f.dest_id(t, n32(k))).block);
-    }
+    into
 }
 
-// The blocks reachable from `start` without entering `stop`, in reverse
-// postorder; `inside` marks them.
-fn region(in f: Func, start: u32, stop: u32, inout inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
-    let mut post = ChunkSeq::new[u32]();
-    let mut stack = ChunkSeq::new[u32]();
-    let mut next = ChunkSeq::new[u32]();
-    stack.push(start);
-    next.push(0);
-    set(inout inside, start, 1);
-    loop {
-        let depth = stack.len();
-        if depth == 0 {
-            break;
-        }
-        let b = u32_at(in stack, depth -% 1);
-        let k = u32_at(in next, depth -% 1);
-        let mut succ = ChunkSeq::new[u32]();
-        successors(in f, b, inout succ);
-        if w(k) < succ.len() {
-            set(inout next, n32(depth -% 1), k +% 1);
-            let s = u32_at(in succ, w(k));
-            if s != stop && u32_at(in inside, w(s)) == NONE {
-                set(inout inside, s, 1);
-                stack.push(s);
-                next.push(0);
-            }
-        } else {
-            let _ = stack.pop();
-            let _ = next.pop();
-            post.push(b);
-        }
-    }
+// The lists of a depth-first walk: the blocks on the path, the next branch
+// target of each, and the blocks left, in postorder.
+struct Walk {
+    stack: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+    post: ChunkSeq[u32],
+}
+
+fn walk_from(start: u32) -> Walk {
+    let mut walk = Walk {
+        stack: ChunkSeq::new[u32](),
+        next: ChunkSeq::new[u32](),
+        post: ChunkSeq::new[u32](),
+    };
+    walk.stack.push(start);
+    walk.next.push(0);
+    walk
+}
+
+fn reversed(sink list: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut from = list;
     let mut order = ChunkSeq::new[u32]();
     loop {
-        match post.pop() {
+        match from.pop() {
             Option::Some(b) => order.push(b),
             Option::None => break,
         }
     }
     order
+}
+
+// The blocks reachable from `start` without entering `stop`, in reverse
+// postorder; `inside` marks them.
+fn region(in f: Func, start: u32, stop: u32, inout inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut walk = walk_from(start);
+    set(inout inside, start, 1);
+    loop {
+        let depth = walk.stack.len();
+        if depth == 0 {
+            break;
+        }
+        let b = u32_at(in walk.stack, depth -% 1);
+        let k = u32_at(in walk.next, depth -% 1);
+        let succ = successors(in f, b);
+        if w(k) < succ.len() {
+            set(inout walk.next, n32(depth -% 1), k +% 1);
+            let s = u32_at(in succ, w(k));
+            if s != stop && u32_at(in inside, w(s)) == NONE {
+                set(inout inside, s, 1);
+                walk.stack.push(s);
+                walk.next.push(0);
+            }
+        } else {
+            let _ = walk.stack.pop();
+            let _ = walk.next.pop();
+            walk.post.push(b);
+        }
+    }
+    let Walk { post, .. } = walk;
+    reversed(sink post)
 }
 
 fn in_region(in inside: ChunkSeq[u32], b: u32) -> bool {
@@ -293,8 +320,7 @@ fn single_entry(in f: Func, in inside: ChunkSeq[u32], entry: u32, start: u32) ->
             break;
         }
         if !in_region(in inside, b) {
-            let mut succ = ChunkSeq::new[u32]();
-            successors(in f, b, inout succ);
+            let succ = successors(in f, b);
             for k in 0..succ.len() {
                 let s = u32_at(in succ, k);
                 if in_region(in inside, s) && !(b == entry && s == start) {
@@ -330,7 +356,8 @@ fn stays_inside(in f: Func, in blocks: ChunkSeq[u32], stack: bool) -> bool {
 }
 
 // The values instruction `i` reads, resolved, its branch arguments too.
-fn uses(in f: Func, i: u32, inout into: ChunkSeq[u32]) {
+fn uses(in f: Func, i: u32) -> ChunkSeq[u32] {
+    let mut into = ChunkSeq::new[u32]();
     let r = f.inst(i);
     for k in 0..w(r.an) {
         into.push(f.resolve(f.arg(i, n32(k))));
@@ -341,6 +368,7 @@ fn uses(in f: Func, i: u32, inout into: ChunkSeq[u32]) {
             into.push(f.resolve(u32_at(in f.args, w(dest.a0) +% j)));
         }
     }
+    into
 }
 
 // Marks the values `blocks` defines, block parameters included.
@@ -379,8 +407,7 @@ fn read_values(
             if i == NONE {
                 break;
             }
-            let mut read = ChunkSeq::new[u32]();
-            uses(in f, i, inout read);
+            let read = uses(in f, i);
             for j in 0..read.len() {
                 let v = u32_at(in read, j);
                 let is_defined = u32_at(in defined, w(v)) != NONE;
@@ -413,7 +440,7 @@ fn is_constant(cat: u32) -> bool {
 fn hoist_constants(
     inout f: Func,
     in blocks: ChunkSeq[u32],
-    inout inside: ChunkSeq[u32],
+    in inside: ChunkSeq[u32],
     before: u32,
 ) {
     let mut outside = nones(f.nvalues());
@@ -428,8 +455,7 @@ fn hoist_constants(
                 if i == NONE {
                     break;
                 }
-                let mut read = ChunkSeq::new[u32]();
-                uses(in f, i, inout read);
+                let read = uses(in f, i);
                 for j in 0..read.len() {
                     set(inout outside, u32_at(in read, j), 1);
                 }
@@ -500,7 +526,7 @@ fn slot_touches(in f: Func, in blocks: ChunkSeq[u32]) -> ChunkSeq[u64] {
 const TOUCH_WORDS: u64 = 4;
 
 // No slot is stored into by one arm while the other touches the same bytes.
-fn slots_apart(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+fn slots_apart(in a: Slice[u64], in b: Slice[u64]) -> bool {
     let mut x: u64 = 0;
     loop {
         if x >= a.len() {
@@ -577,6 +603,14 @@ fn append_one(
     f.result(i, 0)
 }
 
+fn types_of(in params: Slice[AbiParam]) -> ChunkSeq[u32] {
+    let mut types = ChunkSeq::new[u32]();
+    for k in 0..params.len() {
+        types.push(params.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty);
+    }
+    types
+}
+
 // A call of function `index` of signature `params -> returns`.
 fn append_call(
     inout f: Func,
@@ -598,12 +632,9 @@ fn append_call(
     });
     let mut r = row(Cat::Call, 0, 0);
     r.ent = target;
-    let mut types = ChunkSeq::new[u32]();
-    for k in 0..returns.len() {
-        types.push(returns.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty);
-    }
+    let types = types_of(in returns);
     let i = emit(inout f, r, in args, in types.as_slice(), block, srcloc);
-    if returns.len() == 0 {
+    if returns.is_empty() {
         NONE
     } else {
         f.result(i, 0)
@@ -630,6 +661,21 @@ struct Site {
     live_ins: ChunkSeq[u32],
     live_outs: ChunkSeq[u32],
     slots: ChunkSeq[u32],
+}
+
+fn blocks_outside(in f: Func, in inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
+    let mut outside = ChunkSeq::new[u32]();
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        if !in_region(in inside, b) {
+            outside.push(b);
+        }
+        b = f.next_block(b);
+    }
+    outside
 }
 
 // Splits the three marks of `site` into blocks and finds what the split
@@ -674,8 +720,8 @@ fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
     if !apart {
         return site;
     }
-    hoist_constants(inout f, in a, inout in_a, x);
-    hoist_constants(inout f, in b, inout in_b, x);
+    hoist_constants(inout f, in a, in in_a, x);
+    hoist_constants(inout f, in b, in in_b, x);
     let mut defined_a = nones(f.nvalues());
     definitions(in f, in a, inout defined_a);
     // The second arm may not read what the first computes.
@@ -685,20 +731,10 @@ fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
     }
     let touches_a = slot_touches(in f, in a);
     let touches_b = slot_touches(in f, in b);
-    if !slots_apart(in touches_a, in touches_b) {
+    if !slots_apart(in touches_a.as_slice(), in touches_b.as_slice()) {
         return site;
     }
-    let mut rest = ChunkSeq::new[u32]();
-    let mut bl = f.first_block();
-    loop {
-        if bl == NONE {
-            break;
-        }
-        if !in_region(in in_a, bl) {
-            rest.push(bl);
-        }
-        bl = f.next_block(bl);
-    }
+    let rest = blocks_outside(in f, in in_a);
     site.live_ins = read_values(in f, in a, in defined_a, false);
     site.live_outs = read_values(in f, in rest, in defined_a, true);
     site.slots = slots_used(in f, in a);
@@ -711,7 +747,7 @@ fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
 // slot addresses from ctx and runs the arm, whose end stores the results
 // into ctx. `ctx` is the parent's address of it, which the arm reads.
 fn build_helper(
-    inout f: Func,
+    in f: Func,
     in site: Site,
     ctx: u32,
     index: u32,
@@ -841,7 +877,7 @@ fn split_site(
         site.srcloc,
     );
 
-    let helper = build_helper(inout f, in site, ctx, index, ptr_ty, cc, inout err);
+    let helper = build_helper(in f, in site, ctx, index, ptr_ty, cc, inout err);
 
     for k in 0..site.first_arm.len() {
         let b = u32_at(in site.first_arm, k);
@@ -957,7 +993,7 @@ fn sites_inner_first(in marks: Marks) -> ChunkSeq[u64] {
         let mut best: u64 = 0;
         for k in 0..marks.sites.len() {
             let s = marks.sites.try_get(k).unwrap_or(0);
-            if s > best && !contains_site(in sorted, s) {
+            if s > best && !contains_site(in sorted.as_slice(), s) {
                 best = s;
             }
         }
@@ -989,8 +1025,7 @@ pub fn split_scopes(
     split: bool,
     inout helpers: ChunkSeq[Func],
 ) -> u64 {
-    let mut serial = ChunkSeq::new[u64]();
-    take_serial(inout f, names, inout serial);
+    let mut serial = serial_sites(inout f, names);
     for k in 0..cold.len() {
         match cold.try_get_mut(k) {
             Option::Some(h) => {
