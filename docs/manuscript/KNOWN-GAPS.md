@@ -195,9 +195,14 @@ abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open. Semantic
 `Linear PlaceIR` edge tokens (`E0414`),
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
-unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
-per-chunk reference-counted supports remain open between the specification and
-the shipped self-hosted toolchain. So do per-effect handler lowering with
+unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
+open between the specification and the shipped self-hosted toolchain.
+`@vesper-std/collections::sek` implements that tree as a library. It has no
+in-place appends into shared supports and so no `Uncontended` or `Contended`
+snapshot mode, because `Shared` gives no write access
+([#9541](https://github.com/robot-head/vesper/issues/9541)), and it has no
+`par_map`, `par_filter` or `par_reduce` reductions. Also open are
+per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
 `split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),

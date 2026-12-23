@@ -10,7 +10,7 @@ ceiling.
 | Package | Directory | Contents |
 |---|---|---|
 | `@vesper-std/core` | `core/` | `min`, `max`, `clamp`, `swap`, `ordering_sign`, `reverse`, `then_cmp`; modules `option`, `result`, `mem`, `scratch`, `holding`, `pulse`, `txn`, `chorus`, `secret`, `fip`, `silicon`, `focus`, `pact`, `retry`, `iter`, `config`, `transition`, `anvil` |
-| `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots |
+| `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots; module `sek`: `Sek[T]` double-ended chunked sequence (`push_back`, `push_front`, `pop_back`, `pop_front`, `get`, `set`, `split_off`, `concat`, `fold_range`, `freeze`) and its persistent snapshot `SeqSnap[T]` (`get`, `len`, `clone`, `thaw`, `fold_range`) |
 | `@vesper-std/fmt` | `fmt/` | `write_u64`, `write_i64`, `write_hex_u64`, `write_u64_radix`, `write_bool`, `write_bytes`, `parse_u64`, `parse_i64`, `parse_u64_radix` (`ParseIntError`), `fnv1a64`, `fmt` tag sugar; module `text`: `push_u64`, `push_i64`, `push_hex_u64`, `push_u64_radix`, `push_bool` (append to a `String`), `u64_to_string`, `i64_to_string`, `parse_u64_str`, `parse_i64_str`, `parse_u64_radix_str` (from a `Str`) |
 | `@vesper-std/bytes` | `bytes/` | `read_u8`, `read_{u16,u32,u64,i64}_{le,be}` (an `Option`), `push_*` (append to a `ChunkSeq[u8]`), `put_*` (overwrite in a `Slice[u8]`, `false` when out of range); module `ascii`: ASCII byte constants by name (`SPACE`, `DIGIT_ZERO`, `OPEN_BRACE`, ...); module `bits`: `bits` bitfield tag sugar; module `lit`: `Ipv4Addr`, `Regex`, and `hex`, `bytes`, `dur`, `ip`, `re` literal tag sugars |
 | `@vesper-std/num` | `num/` | numbers every package means the same way: `WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK`, `DECIMAL_BASE`; declares no capabilities |
@@ -194,6 +194,18 @@ the call. Import `Stream` alongside the source to call `.next()` or use
   `ChunkSeq`. `freeze` is O(1) and starts a new epoch; later edits copy only the
   path they touch, so snapshots never change. Nodes are reclaimed only when the
   sequence is dropped.
+- **`Sek` and `SeqSnap`.** The transient chunked sequence of the
+  manuscript's standard collections, after Sek. The name `ChunkSeq` belongs to
+  the builtin growable buffer, so the library sequence is `Sek`. Leaf
+  chunks hold 128 elements and higher chunks 16 children, and a snapshot of at
+  most 32 elements is one exact array. The chunks between the two ends are
+  `Shared` blocks: they never change, so `set` there and every move of a chunk
+  into or out of the middle builds new blocks along one path. `freeze` moves a
+  long sequence's parts without copying elements, and `thaw` copies at most the
+  four end buffers. `fold_range` steps through a range chunk by chunk. Elements
+  are `copy`. `Shared` gives no write access, so there is no in-place append
+  into a snapshot's blocks
+  ([#9541](https://github.com/robot-head/vesper/issues/9541)).
 - **Inside `inout` methods** code uses `try_get`/`try_set`, because an
   abortable effect may not cross a live `inout` loan (E0402).
 - **Strings.** `fmt` writes ASCII into `ChunkSeq[u8]`; module `fmt::text`
