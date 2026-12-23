@@ -42,6 +42,7 @@ use @vesper/codegen-seq-emit::common::{
     seq_move,
     seq_set_len_if,
     seq_set_word,
+    seq_store_narrow,
     zero,
 };
 use @vesper/codegen-seq-emit::drops::{
@@ -6491,16 +6492,11 @@ impl Body {
             let last = ins_iadd_imm(inout b, len, -1);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let addr = self.seq_elem_addr(inout b, x, zero, last, stride);
-            let value = if lane == LANE_PRODUCT {
-                if self.optimize {
-                    addr
-                } else {
-                    let copy = self.storage(inout b, in m, stride);
-                    self.copy_words(inout b, addr, copy, stride);
-                    copy
-                }
+            // A narrow element's address is not its value's.
+            let value = if lane == LANE_PRODUCT && self.optimize && stride >= WORD_BYTES_64 {
+                addr
             } else {
-                load_elem(inout b, addr, stride, lane)
+                self.load_seq_elem(inout b, in m, addr, stride, lane)
             };
             ins_store(inout b, PLAIN, last, x, HEADER_LEN);
             return self.option_close(inout b, inout w, in o, value);
@@ -6621,19 +6617,18 @@ impl Body {
                 y
             };
             let addr = self.seq_elem_addr(inout b, handle, start, index, stride);
-            let value = if lane == LANE_PRODUCT {
-                // `seq_elem_for_store`: the element's address on the
-                // optimize path, else a copy (`seq_load_elem`). A hoisted
-                // access copies it as well (`bounds_hoist`'s `TryGet`).
-                if self.optimize && !hoisted {
-                    addr
-                } else {
-                    let copy = self.storage(inout b, in m, stride);
-                    self.copy_words(inout b, addr, copy, stride);
-                    copy
-                }
+            // `seq_elem_for_store`: the element's address on the optimize
+            // path, else a copy (`seq_load_elem`). A hoisted access copies
+            // it as well (`bounds_hoist`'s `TryGet`), and so does a narrow
+            // element, whose address is not its value's.
+            let in_place = lane == LANE_PRODUCT
+                && self.optimize
+                && !hoisted
+                && stride >= WORD_BYTES_64;
+            let value = if in_place {
+                addr
             } else {
-                load_elem(inout b, addr, stride, lane)
+                self.load_seq_elem(inout b, in m, addr, stride, lane)
             };
             return self.option_close(inout b, inout w, in o, value);
         }
@@ -7059,17 +7054,19 @@ impl Body {
     // element's kind, stored at its stride.
     fn store_elem(in self, inout b.{raw}: Builder, addr: Value, v: Value, stride: u64, kind: u64) {
         if kind == PUSH_KIND_PRODUCT {
-            // A struct element: its words copied (`seq_store_elem`).
-            self.copy_words(inout b, v, addr, stride);
+            // A struct element: its words copied (`seq_store_elem`), or
+            // its one word stored at a narrow element's width.
+            if stride < WORD_BYTES_64 {
+                let word = ins_load(inout b, ty_i64(), PLAIN, v, 0);
+                seq_store_narrow(inout b, addr, word, wrapping_i64(stride));
+            } else {
+                self.copy_words(inout b, v, addr, stride);
+            }
             return;
         }
         let value = body_coerce(inout b, v, kind, self.optimize);
-        if stride == STRIDE_BYTE {
-            ins_istore8(inout b, PLAIN, value, addr, 0);
-        } else if stride == STRIDE_HALF {
-            ins_istore16(inout b, PLAIN, value, addr, 0);
-        } else if stride == STRIDE_QUARTER {
-            ins_istore32(inout b, PLAIN, value, addr, 0);
+        if stride < WORD_BYTES_64 {
+            seq_store_narrow(inout b, addr, value, wrapping_i64(stride));
         } else {
             ins_store(inout b, PLAIN, value, addr, 0);
         }
@@ -7804,11 +7801,7 @@ impl Body {
     ) {
         let zero = ins_iconst(inout b, ty_i64(), 0);
         let addr = self.seq_elem_addr(inout b, h, zero, len, stride);
-        if kind == PUSH_KIND_PRODUCT {
-            self.copy_words(inout b, v, addr, stride);
-        } else {
-            self.store_elem(inout b, addr, v, stride, kind);
-        }
+        self.store_elem(inout b, addr, v, stride, kind);
         ins_store(inout b, PLAIN, next, h, HEADER_LEN);
     }
 
@@ -7905,6 +7898,14 @@ impl Body {
     ) -> Value {
         if lane != LANE_PRODUCT {
             return load_elem(inout b, addr, stride, lane);
+        }
+        // A narrow element is a one-word value: read at its width, kept as
+        // a word.
+        if stride < WORD_BYTES_64 {
+            let word = load_elem(inout b, addr, stride, LANE_I64);
+            let copy = self.storage(inout b, in m, WORD_BYTES_64);
+            ins_store(inout b, PLAIN, word, copy, 0);
+            return copy;
         }
         let copy = self.storage(inout b, in m, stride);
         self.copy_words(inout b, addr, copy, stride);
@@ -8316,13 +8317,7 @@ impl Body {
                     self.load_leaves(inout b, inout w, addr);
                 } else {
                     // A struct or tuple element is copied (`seq_load_elem`).
-                    let element = if lane == LANE_PRODUCT {
-                        let copy = self.storage(inout b, in m, stride);
-                        self.copy_words(inout b, addr, copy, stride);
-                        copy
-                    } else {
-                        load_elem(inout b, addr, stride, lane)
-                    };
+                    let element = self.load_seq_elem(inout b, in m, addr, stride, lane);
                     self.def_local(inout b, local, element);
                 }
             }
