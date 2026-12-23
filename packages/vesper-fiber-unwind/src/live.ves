@@ -10,6 +10,7 @@ use @vesper/fiber-abi::{
     fiber_stack_read,
     fiber_word,
 };
+use self::host::{FORMAT_MACH_O, FORMAT_PE};
 use self::error::{ERROR_TRUNCATED, UnwindError, unwind_error};
 use self::stack::{Stack, stack_new};
 use self::table::Table;
@@ -17,54 +18,41 @@ use self::walk::{Backtrace, unwind, unwind_across};
 
 const WORD_BYTES: u64 = 8;
 const BYTE_RADIX: u64 = 256;
-// The words of `pthread_attr_t`, rounded up.
-const ATTRIBUTE_WORDS: u64 = 16;
+// The bytes of `pthread_attr_t`, rounded up.
+const ATTRIBUTE_BYTES: u64 = 128;
 
 /// The ABI of this machine's switch frames.
 pub fn host_abi() -> u64 eff [Ffi[UnwindSys]] {
     UnwindSys::FRAME_ABI
 }
 
-fn words(count: u64) -> ChunkSeq[u64] {
-    let mut made = ChunkSeq::new[u64]();
-    for _ in 0..count {
-        made.push(0);
-    }
-    made
-}
-
 /// The top of the current thread's stack, or 0 when it is not known. A host that
 /// resumes fibers from a fiber passes that fiber's `WORD_STACK_TOP` instead.
 pub fn current_stack_top() -> u64 eff [Ffi[UnwindSys]] {
-    if UnwindSys::IMAGE_FORMAT == 3 {
-        let mut low = words(1);
-        let mut high = words(1);
-        let _ = UnwindSys::GetCurrentThreadStackLimits(
-            inout low.as_slice_mut(),
-            inout high.as_slice_mut(),
-        );
-        return high.try_get(0).unwrap_or(0);
+    let mut base = 0u64;
+    let mut size = 0u64;
+    if UnwindSys::IMAGE_FORMAT == FORMAT_PE {
+        let _ = UnwindSys::GetCurrentThreadStackLimits(inout base, inout size);
+        // The second word is the high limit.
+        return size;
     }
     let thread = UnwindSys::pthread_self();
-    if UnwindSys::IMAGE_FORMAT == 2 {
+    if UnwindSys::IMAGE_FORMAT == FORMAT_MACH_O {
         return UnwindSys::pthread_get_stackaddr_np(thread);
     }
-    let mut attributes = words(ATTRIBUTE_WORDS);
-    if UnwindSys::pthread_getattr_np(thread, inout attributes.as_slice_mut()) != 0 {
+    let attributes = UnwindSys::calloc(1, ATTRIBUTE_BYTES);
+    if attributes == 0 {
         return 0;
     }
-    let mut base = words(1);
-    let mut size = words(1);
-    let found = UnwindSys::pthread_attr_getstack(
-        in attributes.as_slice(),
-        inout base.as_slice_mut(),
-        inout size.as_slice_mut(),
-    );
-    let _ = UnwindSys::pthread_attr_destroy(inout attributes.as_slice_mut());
-    if found != 0 {
-        return 0;
+    let mut top = 0u64;
+    if UnwindSys::pthread_getattr_np(thread, attributes) == 0 {
+        if UnwindSys::pthread_attr_getstack(attributes, inout base, inout size) == 0 {
+            top = base +% size;
+        }
+        let _ = UnwindSys::pthread_attr_destroy(attributes);
     }
-    base.try_get(0).unwrap_or(0) +% size.try_get(0).unwrap_or(0)
+    UnwindSys::free(attributes);
+    top
 }
 
 /// A copy of a parked fiber's saved stack, or `None` when it is not parked.
