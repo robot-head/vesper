@@ -263,6 +263,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-loom-btree",
     "packages/vesper-loom-calculus",
     "packages/vesper-loom-cas-codec",
+    "packages/vesper-loom-fetch",
     "packages/vesper-loom-host",
     "packages/vesper-loom-quorum",
     "packages/vesper-loom-registry",
