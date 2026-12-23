@@ -4152,14 +4152,15 @@ Under adversarial heap preconditioning, general-purpose allocators suffer up to 
 
 === 13.1 Core Memory, Region, and Cache-Layout Guarantees
 <ch-12-1>
-Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. Four boundaries forbid heap growth, directly or through any function the body calls or names:
+Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. Five boundaries forbid heap growth, directly or through any function the body calls or names:
 
 - an explicit empty row, `eff []`;
 - `@fip`, which builds its cells in the ones it consumes;
 - `@realtime`, or `eff [Realtime]` without `Alloc`;
-- `@test(zero_alloc)`.
+- `@test(zero_alloc)`;
+- a `Loom.toml` `capability_ceiling` that omits `Alloc`, which holds every function of the package (#link(<ch-10-2>)[Section 11.2]).
 
-Each reports `E0401`; `@fip` reports a call to an allocating function as `E0801`. An explicit `eff []` therefore proves that a function allocates nothing, and a `@test(zero_alloc)` test that calls a function proves the same of one that has other effects. The check follows calls and function names that appear in the source. It does not follow a call through a function value or a `dyn` object that the function receives from its caller, unless the value's type or the trait method lists `Alloc`. An `Alloc` effect declared with operations is an ordinary effect, listed in rows and handled like any other.
+The first four report `E0401`, except that `@fip` reports a call to an allocating function as `E0801`. The package ceiling reports `E0700`, at the growth itself or at the call into a package that has `Alloc`, so a package without it is freestanding: it may depend on a package that allocates and call whatever there does not. An explicit `eff []` therefore proves that a function allocates nothing, and a `@test(zero_alloc)` test that calls a function proves the same of one that has other effects. The check follows calls and function names that appear in the source. It does not follow a call through a function value or a `dyn` object that the function receives from its caller, unless the value's type or the trait method lists `Alloc`. An `Alloc` effect declared with operations is an ordinary effect, listed in rows and handled like any other.
 
 A region capability `eff [r: Region]` authorizes storage in `r` only. Section 13.5 specifies which operations grow the heap.
 
@@ -8125,7 +8126,7 @@ fn main() -> u64 {
 
 === 27.1 Bare-Metal, MMIO, Interrupt, and DMA Safety Guarantees
 <ch-24-1>
-Heap allocation (`Alloc`) and OS I/O (`Net`, `Storage`) are explicit lexical effects in Vesper (#link(<ch-14>)[Chapter 15] and #link(<ch-12>)[Chapter 13]). Code under a written `eff []` is freestanding and allocates no heap memory (#link(<ch-12-1>)[Section 13.1]). That eliminates the `std` versus `no_std` + `alloc` feature-flag split found in Rust libraries.
+Heap allocation (`Alloc`) and OS I/O (`Net`, `Storage`) are explicit lexical effects in Vesper (#link(<ch-14>)[Chapter 15] and #link(<ch-12>)[Chapter 13]). Code under a written `eff []`, and every package whose `capability_ceiling` omits `Alloc`, is freestanding and allocates no heap memory (#link(<ch-12-1>)[Section 13.1]). That eliminates the `std` versus `no_std` + `alloc` feature-flag split found in Rust libraries.
 
 The firmware runtime reserves static SRAM stacks for fibers. Stage 5 (`@vesper/silicon`) inspects machine-frame call graphs to compute worst-case stack depth (WCSD) and rejects stacks that exceed `@stack_limit`, including on MMU-less targets without guard pages. The relocation argument in #link(<appendix-a>)[Appendix A] (`lean/MetatheoryPlaces.lean`) holds for relative-index frames; native pointers and external DMA require non-moving slab storage, and a sound stack bound requires complete call-graph and frame-size data (including asynchronous exception-entry frames).
 
