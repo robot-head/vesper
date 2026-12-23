@@ -97,6 +97,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-bounds-hoist",
     "packages/vesper-bridge",
     "packages/vesper-build-viz",
+    "packages/vesper-capability-sources",
     "packages/vesper-cas-fs",
     "packages/vesper-cas-store",
     "packages/vesper-cert",
