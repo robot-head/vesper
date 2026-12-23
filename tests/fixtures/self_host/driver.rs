@@ -309,7 +309,7 @@ pub(super) fn jit(program: &Program, entry: &str) -> Outcome {
 const UNPARSED_SOURCES: [&str; 4] = [
     // The Quarry port (#904) names a parameter `state`, a contextual
     // keyword the Stage 1 parser does not take as a name.
-    "crates/vesper-quarry/vesper/src/lib.ves",
+    "packages/vesper-quarry/src/lib.ves",
     // Module-qualified paths in types, trait references and model
     // selections (`[P as self::left::Score]::Out`, `rhs::Point`).
     "tests/fixtures/packages/accept/models_across_modules/src/main.ves",
