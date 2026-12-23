@@ -201,6 +201,7 @@ const NONE32: u32 = 4294967295;
 const HOLDS_FN_DEPTH_LIMIT: u64 = 64;
 const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable place";
 const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
+const E0403_ERASED_FIELD: Str = "E0403 this field would erase a handler's capability; a stored function takes the handlers around its call";
 // What a `break` or `continue` cannot leave (the loop checks'
 // `ControlFrame`): a closure or function body, a handled body or a
 // handler clause.
@@ -4478,6 +4479,9 @@ fn construct(
             infer(inout ck.ctx.types, known, field.ty, value_ty, in generics, inout vars);
             let want = substitute(inout ck.ctx.types, field.ty, in vars);
             expect_type(inout ck, want, value_ty, ex.start, ex.end);
+            if erased_handler(inout ck, want, value_ty) {
+                error(inout ck, E0403_ERASED_FIELD, ex.start, ex.end);
+            }
         } else {
             fail(inout ck, "E0202 unknown field '$n'", w(field_name), 0, 0, ex.start, ex.end);
         }
@@ -9054,6 +9058,10 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         }
         let value_ex = ck.ex(ex.z);
         expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
+        // A field, not the local itself, which keeps its value's type.
+        if !path.is_empty() && erased_handler(inout ck, expected, actual) {
+            error(inout ck, E0403_ERASED_FIELD, value_ex.start, value_ex.end);
+        }
     }
     if ck.skip {
         return hole;
@@ -9472,6 +9480,36 @@ fn scoped_label(in ck: Ck, label: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(label -% 1, inout text);
     starts_with(in text, FNCAP_PREFIX) || starts_with(in text, HANDLER_CAP_PREFIX)
+}
+
+// Whether `value_ty` holds a `handle` block's capability that `want` does not
+// hold. A struct field of such a type would keep a closure without the
+// capability it captured: a stored function takes the handlers around the
+// call, never those around the place it was written.
+fn erased_handler(inout ck: Ck, want: u32, value_ty: u32) -> bool {
+    let mut held: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    bound_capabilities(inout ck, value_ty, inout held);
+    let mut found: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    if !held.is_empty() {
+        bound_capabilities(inout ck, want, inout found);
+    }
+    let mut erased = false;
+    for k in 0..held.len() {
+        let label = u32_at(in held, k);
+        if handle_block_label(in ck, label) && !has_label(in found, label) {
+            erased = true;
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink held);
+    return_vector[u32](inout ck.work.ids, sink found);
+    erased
+}
+
+// Whether the label (symbol + 1) `label` names a `handle` block's capability.
+fn handle_block_label(in ck: Ck, label: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(label -% 1, inout text);
+    starts_with(in text, HANDLER_CAP_PREFIX)
 }
 
 // `apply_args`' E0401 for a function argument: how many effects of the argument's
