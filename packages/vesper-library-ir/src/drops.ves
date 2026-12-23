@@ -275,13 +275,6 @@ pub struct Dx {
     // The `.vsys` handle types with a drop import whose drops are planned
     // in place of `Box[T]`'s; empty when `Box` drops are planned.
     handles: ChunkSeq[u32],
-    // Returned states, for `take_state`.
-    spare: ChunkSeq[St],
-    // The words of the exit states, and the buffer `pack_exits` copies the
-    // live ones to. They grow with the largest function, so they stay out of
-    // the shared pool, where every vector would come to that size.
-    exits: ChunkSeq[u64],
-    packed: ChunkSeq[u64],
 }
 
 const ASKED_NO: u8 = 1;
@@ -431,28 +424,6 @@ fn st_new() -> St {
     }
 }
 
-// An empty state, with the buffers of a returned one when there is one: the
-// pass runs over a whole program and nothing it allocates is freed.
-fn take_state(inout spare: ChunkSeq[St]) -> St {
-    match spare.pop() {
-        Option::Some(state) => state,
-        Option::None => st_new(),
-    }
-}
-
-fn return_state(inout spare: ChunkSeq[St], sink state: St) {
-    let mut empty = state;
-    empty.sn.clear();
-    empty.st.clear();
-    empty.sp.clear();
-    empty.sj.clear();
-    empty.mo.clear();
-    empty.mv.clear();
-    empty.vi.clear();
-    empty.vt.clear();
-    spare.push(sink empty);
-}
-
 fn slot_of(in s: St, name: u32) -> u64 {
     for i in 0..s.sn.len() {
         if u32_at(in s.sn, i) == name {
@@ -484,16 +455,16 @@ fn add_moved(in ar: ChunkSeq[u32], in s: St, name: u32, inout union: ChunkSeq[PR
 }
 
 fn drop_moved(inout s.{mo, mv}: St, name: u32) {
-    let mut kept: u64 = 0;
+    let mut mo: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut mv: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
     for i in 0..s.mo.len() {
         if u32_at(in s.mo, i) != name {
-            let owner_moved = s.mo.try_set(kept, u32_at(in s.mo, i));
-            let path_moved = s.mv.try_set(kept, pref_at(in s.mv.as_slice(), i));
-            kept = inc(kept);
+            mo.push(u32_at(in s.mo, i));
+            mv.push(pref_at(in s.mv.as_slice(), i));
         }
     }
-    s.mo.truncate(kept);
-    s.mv.truncate(kept);
+    s.mo = mo;
+    s.mv = mv;
 }
 
 // `slots.insert(name, state)` with no moved paths.
@@ -591,13 +562,16 @@ fn disown(inout s: St, id: u32) -> u32 {
         return NONE32;
     }
     let ty = u32_at(in s.vt, at);
-    let last = s.vi.len() -% 1;
-    for i in at..last {
-        let id_moved = s.vi.try_set(i, u32_at(in s.vi, inc(i)));
-        let type_moved = s.vt.try_set(i, u32_at(in s.vt, inc(i)));
+    let mut vi: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut vt: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..s.vi.len() {
+        if i != at {
+            vi.push(u32_at(in s.vi, i));
+            vt.push(u32_at(in s.vt, i));
+        }
     }
-    s.vi.truncate(last);
-    s.vt.truncate(last);
+    s.vi = vi;
+    s.vt = vt;
     ty
 }
 
@@ -611,21 +585,15 @@ fn put_state(in s: St, in ar: ChunkSeq[u32], inout o: ChunkSeq[u64]) {
         o.push(w(u32_at(in s.st, i)));
         o.push(widen_u64(u8_at(in s.sp, i)));
         o.push(w(u32_at(in s.sj, i)));
-        let count_at = o.len();
-        o.push(0);
-        let mut moved: u64 = 0;
-        for k in 0..s.mo.len() {
-            if u32_at(in s.mo, k) != name {
-                continue;
-            }
-            moved = inc(moved);
-            let m = pref_at(in s.mv.as_slice(), k);
+        let moved = moved_of(in s, name);
+        o.push(moved.len());
+        for k in 0..moved.len() {
+            let m = pref_at(in moved.as_slice(), k);
             o.push(m.n);
             for j in 0..m.n {
                 o.push(w(comp(in ar, m, j)));
             }
         }
-        let counted = o.try_set(count_at, moved);
     }
     o.push(s.vi.len());
     for i in 0..s.vi.len() {
@@ -635,13 +603,8 @@ fn put_state(in s: St, in ar: ChunkSeq[u32], inout o: ChunkSeq[u64]) {
 }
 
 // The state stored at words `ex[at..]`.
-fn load_state(
-    in ex: ChunkSeq[u64],
-    at0: u64,
-    inout ar: ChunkSeq[u32],
-    inout spare: ChunkSeq[St],
-) -> St {
-    let mut s = take_state(inout spare);
+fn load_state(in ex: ChunkSeq[u64], at0: u64, inout ar: ChunkSeq[u32]) -> St {
+    let mut s = st_new();
     let mut at = at0;
     let ns = u64_at(in ex, at);
     at = inc(at);
@@ -675,20 +638,20 @@ fn load_state(
     s
 }
 
-// Appends the exit states of the blocks of `active` to `states`, each loaded
-// once for every use a join has for it.
-fn load_states(
+// The exit states of the blocks of `active` after the first. A join loads
+// each state once: loading them again for every slot of a function with many
+// locals and early exits fills the heap.
+fn load_others(
     in ex: ChunkSeq[u64],
     in xa: ChunkSeq[u64],
     in active: ChunkSeq[u64],
     inout ar: ChunkSeq[u32],
-    inout spare: ChunkSeq[St],
-    inout states: ChunkSeq[St],
-) {
-    for k in 0..active.len() {
-        let at = u64_at(in xa, u64_at(in active, k));
-        states.push(sink load_state(in ex, at, inout ar, inout spare));
+) -> ChunkSeq[St] {
+    let mut others = ChunkSeq::with_capacity[St](active.len());
+    for k in 1..active.len() {
+        others.push(sink load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout ar));
     }
+    others
 }
 
 // ----- the plan -----------------------------------------------------------------------
@@ -817,11 +780,6 @@ pub struct Cx {
     live: ChunkSeq[u8],
     // borrowed match scrutinees, per value id
     borrowed: ChunkSeq[u8],
-    // The last use of each value in the block being walked (`note_uses`):
-    // `use_at[v]` holds when `use_in[v]` is `use_block`.
-    use_block: u64,
-    use_in: ChunkSeq[u64],
-    use_at: ChunkSeq[u64],
 }
 
 fn header_words(
@@ -1190,12 +1148,11 @@ fn remaining(
     inout stack: ChunkSeq[u32],
     inout r#out: ChunkSeq[PRef],
 ) {
-    if !holds_box(inout t, in wd, inout dx, ty) {
-        return;
-    }
     let here = stack_path(inout ar, in stack);
     if covered(in ar, here, in moved) {
-        ar.truncate(here.a);
+        return;
+    }
+    if !holds_box(inout t, in wd, inout dx, ty) {
         return;
     }
     if is_drop_leaf(in t, in wd, in dx.handles, ty) {
@@ -1204,7 +1161,6 @@ fn remaining(
     }
     let n = t.node(ty);
     if n.kind == TyKind::Tuple {
-        ar.truncate(here.a);
         for i in 0..w(n.n) {
             let sym = decimal_sym(inout names, i);
             let a = t.arg(ty, i);
@@ -1229,7 +1185,6 @@ fn remaining(
             let adt = wd.adt(ai);
             if !adt.is_enum && adt.vn == 1 {
                 walked = true;
-                ar.truncate(here.a);
                 let vars = wd.vars_of(in t, adt, ty);
                 let v = wd.variant(w(adt.va));
                 for fi in 0..w(v.fc) {
@@ -1419,20 +1374,43 @@ fn bind_slots(
     }
 }
 
-// Joins into `s` the slots of `first` that every state of `states`, `first`
-// among them, has.
-fn join_slots(
-    in names: Names,
-    in ar: ChunkSeq[u32],
-    in first: St,
-    in states: ChunkSeq[St],
-    inout s: St,
-) {
+// `entry_slots`: the slots entering block `b` from `active` (exit states
+// at `ex[xa[p]..]`), recording each incoming edge's drops.
+fn entry_slots(
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    inout dx: Dx,
+    inout cx: Cx,
+    b: u64,
+    in active: ChunkSeq[u64],
+    in ex: ChunkSeq[u64],
+    in xa: ChunkSeq[u64],
+    inout plan: Plan,
+) -> St {
+    let mut s = st_new();
+    if b == 0 && active.is_empty() {
+        for i in 0..cx.pn_.len() {
+            let name = at32(in cx.pn_, i);
+            put_slot(inout s, in names, name, at32(in cx.pt, i), u8_at(in cx.pp, i), n32(inc(i)));
+        }
+        return s;
+    }
+    if active.is_empty() {
+        return s;
+    }
+    let first = load_state(in ex, u64_at(in xa, u64_at(in active, 0)), inout cx.ar);
+    if active.len() == 1 {
+        let mut one = st_new();
+        copy_slots(in first, inout one);
+        return one;
+    }
+    let others = load_others(in ex, in xa, in active, inout cx.ar);
     for i in 0..first.sn.len() {
         let name = u32_at(in first.sn, i);
         let mut all = true;
-        for state in states.as_slice() {
-            if slot_of(in state, name) == NONE64 {
+        for other in others.as_slice() {
+            if slot_of(in other, name) == NONE64 {
                 all = false;
                 break;
             }
@@ -1441,8 +1419,9 @@ fn join_slots(
             continue;
         }
         let mut union: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
-        for state in states.as_slice() {
-            add_moved(in ar, in state, name, inout union);
+        add_moved(in cx.ar, in first, name, inout union);
+        for other in others.as_slice() {
+            add_moved(in cx.ar, in other, name, inout union);
         }
         put_slot(
             inout s,
@@ -1457,76 +1436,15 @@ fn join_slots(
             s.mv.push(pref_at(in union.as_slice(), j));
         }
     }
-}
-
-// Joins into `s` the owned temporaries of `first` that block `b` needs and
-// every state of `states`, `first` among them, has.
-fn join_values(in cx: Cx, b: u64, in first: St, in states: ChunkSeq[St], inout s: St) {
-    for i in 0..first.vi.len() {
-        let id = u32_at(in first.vi, i);
-        if !live_in(in cx, b, w(id)) {
-            continue;
-        }
-        let mut all = true;
-        for state in states.as_slice() {
-            if value_at(in state, id) == NONE64 {
-                all = false;
-                break;
-            }
-        }
-        if all {
-            own(inout s, id, u32_at(in first.vt, i));
-        }
-    }
-}
-
-// `entry_slots`: the slots entering block `b` from `active` (`states` holds
-// their exit states), recording each incoming edge's drops.
-fn entry_slots(
-    inout t: Types,
-    inout names: Names,
-    in wd: World,
-    inout dx: Dx,
-    inout cx: Cx,
-    b: u64,
-    in active: ChunkSeq[u64],
-    in states: ChunkSeq[St],
-    inout plan: Plan,
-) -> St {
-    let mut s = take_state(inout dx.spare);
-    if b == 0 && active.is_empty() {
-        for i in 0..cx.pn_.len() {
-            let name = at32(in cx.pn_, i);
-            put_slot(inout s, in names, name, at32(in cx.pt, i), u8_at(in cx.pp, i), n32(inc(i)));
-        }
-        return s;
-    }
-    if active.is_empty() {
-        return s;
-    }
-    let mut k: u64 = 0;
-    for ps in states.as_slice() {
-        if active.len() == 1 {
-            copy_slots(in ps, inout s);
-            return s;
-        }
-        if k == 0 {
-            join_slots(in names, in cx.ar, in ps, in states, inout s);
-        }
+    for k in 0..active.len() {
         let pb = u64_at(in active, k);
-        k = inc(k);
+        let ps = load_state(in ex, u64_at(in xa, pb), inout cx.ar);
         for i in 0..ps.sn.len() {
             if !droppable(inout t, in wd, inout dx, in cx, in ps, i) {
                 continue;
             }
             let name = u32_at(in ps.sn, i);
             let ty = u32_at(in ps.st, i);
-            // A slot the join keeps whole has nothing for this edge to drop.
-            let joined = slot_of(in s, name) != NONE64;
-            let jm = moved_of(in s, name);
-            if joined && jm.is_empty() {
-                continue;
-            }
             let pm = moved_of(in ps, name);
             let rem = remaining_paths(
                 inout t,
@@ -1537,6 +1455,8 @@ fn entry_slots(
                 ty,
                 in pm,
             );
+            let joined = slot_of(in s, name) != NONE64;
+            let jm = moved_of(in s, name);
             for r in 0..rem.len() {
                 let path = pref_at(in rem.as_slice(), r);
                 if !owns_path(in cx, in ps, i, path) {
@@ -1564,33 +1484,17 @@ fn copy_slots(in from: St, inout to.{mo, mv, sj, sn, sp, st}: St) {
     to.mv.extend(in from.mv.as_slice());
 }
 
-fn note_use(inout cx.{use_at, use_block, use_in}: Cx, v: u64, at: u64) {
-    grow(inout cx.use_in, v);
-    grow(inout cx.use_at, v);
-    let marked = cx.use_in.try_set(v, cx.use_block);
-    let noted = cx.use_at.try_set(v, at);
-}
-
-// Records the last use of every value `bk` reads: an instruction's index, or
-// the instruction count for the terminator.
-fn note_uses(in p: Program, bk: BlockRow, inout cx.{use_at, use_block, use_in}: Cx) {
-    cx.use_block = inc(cx.use_block);
-    for k in 0..bk.ic {
-        let vs = operands(in p, p.inst(add(bk.i0, k)));
-        for i in 0..vs.len() {
-            note_use(inout cx, u64_at(in vs, i), k);
+// Whether value `v` is read after instruction `k` of `bk`
+// (`value_used_after_in_block`).
+fn used_after(in p: Program, bk: BlockRow, k: u64, v: u64) -> bool {
+    for i in add(bk.i0, inc(k))..add(bk.i0, bk.ic) {
+        let vs = operands(in p, p.inst(i));
+        if has64(in vs, v) {
+            return true;
         }
     }
     let tv = term_operands(in p, bk);
-    for i in 0..tv.len() {
-        note_use(inout cx, u64_at(in tv, i), bk.ic);
-    }
-}
-
-// Whether value `v` is read after instruction `k` of the block `note_uses`
-// took (`value_used_after_in_block`).
-fn used_after(in cx: Cx, k: u64, v: u64) -> bool {
-    v < cx.use_in.len() && u64_at(in cx.use_in, v) == cx.use_block && u64_at(in cx.use_at, v) > k
+    has64(in tv, v)
 }
 
 fn seq_get(in p: Program, in names: Names, inst: InstRow) -> bool {
@@ -1674,7 +1578,6 @@ fn block_drops(
             own(inout s, n32(v), ty);
         }
     }
-    note_uses(in p, bk, inout cx);
     let mut div = false;
     for idx in 0..bk.ic {
         let inst = p.inst(add(bk.i0, idx));
@@ -1829,17 +1732,17 @@ fn block_drops(
                     }
                 }
                 // slot.moved.retain(|m| !m.starts_with(&path))
-                let mut kept: u64 = 0;
+                let mut mo: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let mut mv: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
                 for k in 0..s.mo.len() {
                     let m = pref_at(in s.mv.as_slice(), k);
                     if u32_at(in s.mo, k) != root || !starts_with(in cx.ar, m, path) {
-                        let owner_moved = s.mo.try_set(kept, u32_at(in s.mo, k));
-                        let path_moved = s.mv.try_set(kept, m);
-                        kept = inc(kept);
+                        mo.push(u32_at(in s.mo, k));
+                        mv.push(m);
                     }
                 }
-                s.mo.truncate(kept);
-                s.mv.truncate(kept);
+                s.mo = mo;
+                s.mv = mv;
             }
         } else if op == Op::Tuple || op == Op::Data {
             let vs = operands(in p, inst);
@@ -1928,7 +1831,7 @@ fn block_drops(
                 break;
             }
             let v = w(u32_at(in s.vi, k));
-            if !live_out(in cx, b, v) && !used_after(in cx, idx, v) {
+            if !live_out(in cx, b, v) && !used_after(in p, bk, idx, v) {
                 let ty = disown(inout s, n32(v));
                 drop_value(inout plan, Table::AfterInst, b, idx, n32(v), ty);
             } else {
@@ -2016,65 +1919,6 @@ fn set_flag(inout s: ChunkSeq[u8], i: u64, x: bool) {
 
 // `elaborate_owned`: the plan, or false when the slot states reach no
 // fixed point (or the entry block has a predecessor).
-// Exit-state words that may be dead before `pack_exits` runs, beyond as many
-// as are live.
-const EXIT_SLACK: u64 = 65536;
-
-// Drop the exit states that no block still reads. Block `b` holds
-// ex[xa..xa+xn], and `readers` counts the edges still to be joined from it.
-fn pack_exits(
-    inout ex: ChunkSeq[u64],
-    inout packed: ChunkSeq[u64],
-    inout xa: ChunkSeq[u64],
-    in xn: ChunkSeq[u64],
-    in readers: ChunkSeq[u64],
-) {
-    packed.clear();
-    for b in 0..xa.len() {
-        if u64_at(in readers, b) == 0 {
-            continue;
-        }
-        let from = u64_at(in xa, b);
-        let moved = xa.try_set(b, packed.len());
-        for k in 0..u64_at(in xn, b) {
-            packed.push(u64_at(in ex, add(from, k)));
-        }
-    }
-    swap(inout ex, inout packed);
-}
-
-// Drop the path components a block's walk added after `mark`, but for those
-// of the drops planned since `first`.
-fn keep_planned_paths(
-    inout ar: ChunkSeq[u32],
-    mark: u64,
-    inout paths: ChunkSeq[PRef],
-    first: u64,
-    inout scratch: ChunkSeq[u64],
-) {
-    scratch.clear();
-    for i in first..paths.len() {
-        let path = pref_at(in paths.as_slice(), i);
-        if path.a >= mark {
-            for j in 0..path.n {
-                scratch.push(w(comp(in ar, path, j)));
-            }
-        }
-    }
-    ar.truncate(mark);
-    let mut from: u64 = 0;
-    for i in first..paths.len() {
-        let path = pref_at(in paths.as_slice(), i);
-        if path.a >= mark {
-            let kept = paths.try_set(i, PRef { a: ar.len(), n: path.n });
-            for j in 0..path.n {
-                ar.push(n32(u64_at(in scratch, add(from, j))));
-            }
-            from = add(from, path.n);
-        }
-    }
-}
-
 fn elaborate_owned(
     inout t: Types,
     inout names: Names,
@@ -2183,13 +2027,8 @@ fn elaborate_owned(
     let mut have = take_vector[u8](inout t.work.bytes);
     let mut diverged = take_vector[u8](inout t.work.bytes);
     let mut words = take_vector[u64](inout t.work.words);
-    // per block: its exit state's words, at ex[xa..xa+xn], and the edges to
-    // blocks that have still to read them
-    let mut ex = ChunkSeq::new[u64]();
-    swap(inout ex, inout dx.exits);
-    ex.clear();
-    let mut readers = take_vector[u64](inout t.work.words);
-    let mut states = ChunkSeq::new[St]();
+    // per block: its exit state's words, at ex[xa..xa+xn]
+    let mut ex: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut xa = take_vector[u64](inout t.work.words);
     let mut xn = take_vector[u64](inout t.work.words);
     for b in 0..nb {
@@ -2197,14 +2036,9 @@ fn elaborate_owned(
         diverged.push(0);
         xa.push(0);
         xn.push(0);
-        readers.push(0);
     }
-    // The words of the states that `readers` keeps.
-    let mut held: u64 = 0;
-    let ar_mark = cx.ar.len();
     for pass in 0..DROP_FIXPOINT_LIMIT {
         plan = plan_new();
-        cx.ar.truncate(ar_mark);
         let mut changed = false;
         for oi in 0..order.len() {
             let b = u64_at(in order, oi);
@@ -2230,9 +2064,6 @@ fn elaborate_owned(
                     live_preds.push(u64_at(in visited, i));
                 }
             }
-            let path_mark = cx.ar.len();
-            let first_drop = plan.path.len();
-            load_states(in ex, in xa, in live_preds, inout cx.ar, inout dx.spare, inout states);
             let mut s = entry_slots(
                 inout t,
                 inout names,
@@ -2241,16 +2072,33 @@ fn elaborate_owned(
                 inout cx,
                 b,
                 in live_preds,
-                in states,
+                in ex,
+                in xa,
                 inout plan,
             );
-            let mut source: u64 = 0;
-            for other in states.as_slice() {
-                if source == 0 {
-                    join_values(in cx, b, in other, in states, inout s);
+            if !live_preds.is_empty() {
+                let first = load_state(in ex, u64_at(in xa, u64_at(in live_preds, 0)), inout cx.ar);
+                let others = load_others(in ex, in xa, in live_preds, inout cx.ar);
+                for i in 0..first.vi.len() {
+                    let id = u32_at(in first.vi, i);
+                    if !live_in(in cx, b, w(id)) {
+                        continue;
+                    }
+                    let mut all = true;
+                    for other in others.as_slice() {
+                        if value_at(in other, id) == NONE64 {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if all {
+                        own(inout s, id, u32_at(in first.vt, i));
+                    }
                 }
-                let pb = u64_at(in live_preds, source);
-                source = inc(source);
+            }
+            for k in 0..live_preds.len() {
+                let pb = u64_at(in live_preds, k);
+                let other = load_state(in ex, u64_at(in xa, pb), inout cx.ar);
                 for i in 0..other.vi.len() {
                     let id = u32_at(in other.vi, i);
                     if value_at(in s, id) == NONE64 {
@@ -2282,55 +2130,20 @@ fn elaborate_owned(
                     }
                 }
             }
-            set_flag(inout diverged, b, div);
-            if acyclic {
-                // This block was the reader of each edge into it.
-                for k in 0..pred_count(in cx, b) {
-                    let pb = pred_of(in cx, b, k);
-                    let left = u64_at(in readers, pb);
-                    if left != 0 {
-                        let counted = readers.try_set(pb, left -% 1);
-                        if left == 1 {
-                            held = held -% u64_at(in xn, pb);
-                        }
-                    }
-                }
-            }
             if !same {
                 changed = true;
-                if u64_at(in readers, b) != 0 {
-                    held = held -% u64_at(in xn, b);
-                }
-                // A loop's blocks are read again by every pass.
-                let reading = if acyclic { succ_count(in cx, b) } else { 1 };
-                let kept = readers.try_set(b, reading);
-                let placed = xa.try_set(b, ex.len());
-                let sized = xn.try_set(b, words.len());
-                if reading != 0 {
-                    ex.extend(in words.as_slice());
-                    held = add(held, words.len());
-                }
-                if ex.len() > add(add(held, held), EXIT_SLACK) {
-                    pack_exits(inout ex, inout dx.packed, inout xa, in xn, in readers);
-                }
             }
+            set_flag(inout diverged, b, div);
             set_flag(inout have, b, true);
-            keep_planned_paths(inout cx.ar, path_mark, inout plan.path, first_drop, inout words);
-            return_state(inout dx.spare, sink s);
-            loop {
-                match states.pop() {
-                    Option::Some(state) => return_state(inout dx.spare, sink state),
-                    Option::None => break,
-                }
-            }
+            let ok = xa.try_set(b, ex.len());
+            let ok2 = xn.try_set(b, words.len());
+            ex.extend(in words.as_slice());
             return_vector[u64](inout t.work.words, sink live_preds);
             return_vector[u64](inout t.work.words, sink visited);
         }
         if !changed || acyclic {
             return_vector[u64](inout t.work.words, sink xn);
             return_vector[u64](inout t.work.words, sink xa);
-            return_vector[u64](inout t.work.words, sink readers);
-            swap(inout ex, inout dx.exits);
             return_vector[u64](inout t.work.words, sink words);
             return_vector[u8](inout t.work.bytes, sink diverged);
             return_vector[u8](inout t.work.bytes, sink have);
@@ -2342,8 +2155,6 @@ fn elaborate_owned(
     }
     return_vector[u64](inout t.work.words, sink xn);
     return_vector[u64](inout t.work.words, sink xa);
-    return_vector[u64](inout t.work.words, sink readers);
-    swap(inout ex, inout dx.exits);
     return_vector[u64](inout t.work.words, sink words);
     return_vector[u8](inout t.work.bytes, sink diverged);
     return_vector[u8](inout t.work.bytes, sink have);
@@ -2684,9 +2495,6 @@ fn cx_new(fi: u64, f: FnRow) -> Cx {
         nbox: 0,
         live: ChunkSeq::new[u8](),
         borrowed: ChunkSeq::new[u8](),
-        use_block: 0,
-        use_in: ChunkSeq::new[u64](),
-        use_at: ChunkSeq::new[u64](),
     }
 }
 
@@ -2863,9 +2671,6 @@ pub fn fail_exit_drops(
         never: wd.k.never,
         collect_abort: true,
         handles: ChunkSeq::new[u32](),
-        spare: ChunkSeq::new[St](),
-        exits: ChunkSeq::new[u64](),
-        packed: ChunkSeq::new[u64](),
     };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
@@ -2982,9 +2787,6 @@ pub fn handle_drop_plan(
         never: wd.k.never,
         collect_abort: false,
         handles: owned,
-        spare: ChunkSeq::new[St](),
-        exits: ChunkSeq::new[u64](),
-        packed: ChunkSeq::new[u64](),
     };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
@@ -3052,6 +2854,65 @@ fn edges_placeable(in p: Program, f: FnRow, in plan: Plan, in joins: ChunkSeq[u6
     true
 }
 
+// Empties what `header_words` fills.
+fn clear_header(inout cx.{ar, ext, pa, pc, pj, pn_, pp, ps0, ps1, pt, vty}: Cx) {
+    cx.ar.clear();
+    cx.ext.clear();
+    cx.pa.clear();
+    cx.pc.clear();
+    cx.pj.clear();
+    cx.pn_.clear();
+    cx.pp.clear();
+    cx.ps0.clear();
+    cx.ps1.clear();
+    cx.pt.clear();
+    cx.vty.clear();
+}
+
+// Whether a function of `p` has a parameter, value or instruction whose type
+// owns a box. A world whose box types no function uses, such as those of an
+// imported library, needs no drops, so its program takes the staged pipeline.
+pub fn program_holds_box(in p: Program, inout names: Names, inout t: Types, in wd: World) -> bool {
+    let nf = p.fn_count();
+    if nf == 0 || !wd.boxes_active() {
+        return false;
+    }
+    let mut dx = Dx {
+        boxed: ChunkSeq::new[u8](),
+        fx: fact_names(inout names),
+        never: wd.k.never,
+        collect_abort: false,
+        handles: ChunkSeq::new[u32](),
+    };
+    let mut cx = cx_new(0, p.function(0));
+    for fi in 0..nf {
+        let f = p.function(fi);
+        // One set of tables serves every function: the heap does not reuse
+        // what a dropped sequence held.
+        clear_header(inout cx);
+        header_words(in p, f, inout cx);
+        for i in 0..cx.pt.len() {
+            if holds_box(inout t, in wd, inout dx, at32(in cx.pt, i)) {
+                return true;
+            }
+        }
+        for v in 0..cx.vty.len() {
+            if holds_box(inout t, in wd, inout dx, value_type(in cx, v)) {
+                return true;
+            }
+        }
+        for b in f.b0..add(f.b0, f.bc) {
+            let bk = p.block(b);
+            for i in bk.i0..add(bk.i0, bk.ic) {
+                if holds_box(inout t, in wd, inout dx, p.inst(i).ty) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // `fip::elaborate_non_fip_drops` over `p` (a world with the `Box`
 // prelude): the status.
 pub fn elaborate_drops(
@@ -3071,9 +2932,6 @@ pub fn elaborate_drops(
         never: wd.k.never,
         collect_abort: false,
         handles: ChunkSeq::new[u32](),
-        spare: ChunkSeq::new[St](),
-        exits: ChunkSeq::new[u64](),
-        packed: ChunkSeq::new[u64](),
     };
     let nf = p.fn_count();
     // check every function first: a refusal leaves `p` unchanged
