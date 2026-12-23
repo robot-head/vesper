@@ -1,7 +1,8 @@
 // @vesper-std/collections::sek: the transient chunked sequence of
 // manuscript chapter 13, after Charguéraud and Pottier's Sek. `Sek[T]`
-// is the ephemeral double-ended sequence and `SeqSnap[T]` its persistent
-// snapshot.
+// is the ephemeral double-ended sequence, `SeqSnap[T]` its persistent
+// snapshot, and `LocalSnap[T]` a snapshot that stays on one thread and appends
+// in place.
 //
 // A sequence is, from left to right, the `front` and `ifront` rings, the
 // `middle` sequence, and the `iback` and `back` rings. The four rings are
@@ -1647,6 +1648,16 @@ impl [T: mod copy + portable + uncontended] SeqSnap[T] {
         acc
     }
 
+    // The same elements as a snapshot that stays on this thread, which appends
+    // without copying them.
+    pub fn uncontended(in self) -> LocalSnap[T] {
+        LocalSnap {
+            base: self.clone(),
+            tail: AppendBuffer::with_capacity[T](LEAF_CHUNK_CAP),
+            tail_len: 0,
+        }
+    }
+
     // An ephemeral copy. It copies at most the four rings and shares the
     // middle, so it takes constant time.
     pub fn thaw(in self) -> Sek[T] {
@@ -1666,5 +1677,120 @@ impl [T: mod copy + portable + uncontended] SeqSnap[T] {
                 },
             },
         }
+    }
+}
+
+// A persistent sequence that appends at the back and stays on one thread: a
+// snapshot followed by a tail in an `AppendBuffer`. `pushed` writes into the
+// tail in place unless another snapshot has appended there first, so the older
+// snapshots share the elements and see only their own. `contend` gives the
+// `SeqSnap` that can cross threads.
+pub struct LocalSnap[T: mod copy + portable + uncontended] {
+    base: SeqSnap[T],
+    tail: AppendBuffer[T],
+    tail_len: u64,
+}
+
+impl [T: mod copy + portable + uncontended] LocalSnap[T] {
+    // Another handle to the same elements.
+    pub fn clone(in self) -> LocalSnap[T] {
+        LocalSnap { base: self.base.clone(), tail: self.tail.clone(), tail_len: self.tail_len }
+    }
+
+    pub fn len(in self) -> u64 {
+        self.base.len() +% self.tail_len
+    }
+
+    pub fn is_empty(in self) -> bool {
+        self.len() == 0
+    }
+
+    // Element `i`, if `i < len`.
+    pub fn get(in self, i: u64) -> Option[T] {
+        let below = self.base.len();
+        if i < below {
+            self.base.get(i)
+        } else if i -% below < self.tail_len {
+            self.tail.get(i -% below)
+        } else {
+            Option::None
+        }
+    }
+
+    // This sequence with `v` after its elements. It takes amortized constant
+    // time while each snapshot is appended to once.
+    pub fn pushed(in self, v: T) -> LocalSnap[T] {
+        if self.tail.try_push(self.tail_len, v) {
+            return LocalSnap {
+                base: self.base.clone(),
+                tail: self.tail.clone(),
+                tail_len: self.tail_len +% 1,
+            };
+        }
+        if self.tail_len < LEAF_CHUNK_CAP {
+            // Another snapshot appended at this length, so this one takes its
+            // own copy of the tail.
+            let tail = AppendBuffer::with_capacity[T](LEAF_CHUNK_CAP);
+            for i in 0..self.tail_len {
+                match self.tail.get(i) {
+                    Option::Some(x) => {
+                        let _ = tail.try_push(i, x);
+                    }
+                    Option::None => {}
+                }
+            }
+            let _ = tail.try_push(self.tail_len, v);
+            return LocalSnap { base: self.base.clone(), tail, tail_len: self.tail_len +% 1 };
+        }
+        // The tail is full: it joins the snapshot.
+        let base = self.contend();
+        let tail = AppendBuffer::with_capacity[T](LEAF_CHUNK_CAP);
+        let _ = tail.try_push(0, v);
+        LocalSnap { base, tail, tail_len: 1 }
+    }
+
+    // The elements as a `SeqSnap`, which copies the tail.
+    pub fn contend(in self) -> SeqSnap[T] {
+        if self.tail_len == 0 {
+            return self.base.clone();
+        }
+        let mut merged = self.base.thaw();
+        for i in 0..self.tail_len {
+            match self.tail.get(i) {
+                Option::Some(v) => {
+                    merged.push_back(v);
+                }
+                Option::None => {}
+            }
+        }
+        merged.freeze()
+    }
+
+    // Combine the elements at `start..end` into `init` with `step`, in order.
+    pub fn fold_range[A: mod affine](
+        in self,
+        start: u64,
+        end: u64,
+        sink init: A,
+        in step: fn(sink A, T) -> A,
+    ) -> A {
+        let below = self.base.len();
+        let upper = if end < below { end } else { below };
+        let mut acc = self.base.fold_range(start, upper, sink init, in step);
+        let mut i = past(start, below);
+        let tail_end = past(end, below);
+        loop {
+            if i >= tail_end || i >= self.tail_len {
+                break;
+            }
+            match self.tail.get(i) {
+                Option::Some(v) => {
+                    acc = step(sink acc, v);
+                }
+                Option::None => {}
+            }
+            i = i +% 1;
+        }
+        acc
     }
 }

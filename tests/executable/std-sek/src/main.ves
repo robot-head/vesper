@@ -1,8 +1,8 @@
 // Exercises `@vesper-std/collections::sek` against a flat `ChunkSeq` that
 // holds the same elements: pushes and pops at both ends, snapshots, cuts,
-// joins, range folds and random operations. The exit status is the number of
+// joins, range folds, appends to a snapshot and random operations. The exit status is the number of
 // the first check that does not hold, or 0.
-use @vesper-std/collections::sek::{Sek, SeqSnap, sek_new};
+use @vesper-std/collections::sek::{LocalSnap, Sek, SeqSnap, sek_new};
 
 const CHECK_PUSH_AND_POP_BOTH_ENDS: i32 = 1;
 const CHECK_SNAPSHOT_KEEPS_ITS_ELEMENTS: i32 = 2;
@@ -10,6 +10,7 @@ const CHECK_SPLIT_THEN_CONCAT: i32 = 3;
 const CHECK_REPEATED_CONCAT_STAYS_DENSE: i32 = 4;
 const CHECK_FOLD_RANGE: i32 = 5;
 const CHECK_RANDOM_OPERATIONS: i32 = 6;
+const CHECK_APPEND_TO_SNAPSHOT: i32 = 7;
 
 fn matches_model(in seq: Sek[u64], in model: Slice[u64]) -> bool {
     if seq.len() != model.len() || !seq.is_well_formed() {
@@ -173,6 +174,68 @@ fn test_fold_range(count: u64, lo: u64, hi: u64) -> bool {
     let snap = seq.freeze();
     let thawed = snap.thaw();
     folds_like_model(in thawed, in model, lo, hi)
+}
+
+fn local_matches(in snap: LocalSnap[u64], in model: Slice[u64]) -> bool {
+    if snap.len() != model.len() {
+        return false;
+    }
+    for i in 0..model.len() {
+        if snap.get(i) != model.try_get(i) {
+            return false;
+        }
+    }
+    snap.get(model.len()) == Option::None
+}
+
+// Appends `more` elements to a snapshot of `count`, keeping the snapshots on
+// the way, then appends to the first one again.
+fn test_append_to_snapshot(count: u64, more: u64) -> bool {
+    let frozen = filled(0, count).freeze();
+    let start = frozen.uncontended();
+    let mut grown = start.clone();
+    let mut half = start.clone();
+    for i in 0..more {
+        grown = grown.pushed(count +% i);
+        if i == more / 2 {
+            half = grown.clone();
+        }
+    }
+    let all = counting(0, ((count +% more)));
+    let part = counting(0, ((count +% ((more / 2)))) +% 1);
+    if !local_matches(in grown, in all) || !local_matches(in half, in part) {
+        return false;
+    }
+    // Both lengths have been appended to already.
+    let other: u64 = 1000000;
+    let forked = start.pushed(other);
+    let again = half.pushed(other);
+    let mut forked_model = counting(0, count);
+    forked_model.push(other);
+    let mut again_model = counting(0, ((count +% ((more / 2)))) +% 1);
+    again_model.push(other);
+    if !local_matches(in forked, in forked_model) || !local_matches(in again, in again_model) {
+        return false;
+    }
+    let first_model = counting(0, count);
+    if !local_matches(in grown, in all) || !local_matches(in start, in first_model) {
+        return false;
+    }
+    let lo: u64 = 3;
+    let hi = all.len() -% 2;
+    let mut expected: u64 = 0;
+    let mut i = lo;
+    loop {
+        if i >= hi {
+            break;
+        }
+        expected = expected +% i;
+        i = i +% 1;
+    }
+    let zero: u64 = 0;
+    let got = grown.fold_range(lo, hi, zero, |sink acc: u64, v: u64| acc +% v);
+    let merged = grown.contend();
+    got == expected && snapshot_matches(in merged, in all)
 }
 
 // Random operations on a sequence and on a flat copy of it.
@@ -349,6 +412,15 @@ fn main() -> i32 {
     }
     if !test_fold_range(5000, 4000, 9000) {
         return CHECK_FOLD_RANGE;
+    }
+    if !test_append_to_snapshot(0, 1000) {
+        return CHECK_APPEND_TO_SNAPSHOT;
+    }
+    if !test_append_to_snapshot(20, 200) {
+        return CHECK_APPEND_TO_SNAPSHOT;
+    }
+    if !test_append_to_snapshot(5000, 300) {
+        return CHECK_APPEND_TO_SNAPSHOT;
     }
     if !test_random_operations(1) {
         return CHECK_RANDOM_OPERATIONS;
