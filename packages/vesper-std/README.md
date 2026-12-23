@@ -97,13 +97,16 @@ allocation fails the `@fip` check. The imported catalog test measures
 Wasm heap movement around successive rewrites, after allocating the input.
 
 `Pulse::scope` lends two closures until both have joined. Their results
-can have different types and appear in source order. The native JIT
-uses the worker pool for independent, thread-safe calls. A worker can
-also perform a stateless linear operation whose clause immediately
-resumes with a scalar argument, literal, or captured value. The handler
-return clause runs once after both children join. Stateful and aborting
-handlers stay on the caller's stack. The evaluator and single-threaded
-Wasm use a serial schedule. Siblings may share reads
+can have different types and appear in source order. A native build runs
+the first closure on a thread of its own and the second on the caller,
+which joins the first before the scope returns. At most 256 such threads
+run at once, and a closure past that runs on the caller, so closures that
+wait for each other need fewer in flight. The pair runs in order instead
+when a closure can leave the scope other than by returning, such as a
+`raise` handled outside it, when the second reads a value the first
+computes, or when a handler with state outside the scope serves an
+operation inside it. Constant-time, instrumented and verified builds, the
+evaluator and single-threaded Wasm also use the serial schedule. Siblings may share reads
 and write disjoint fields or slices. For example, with a shared immutable
 `mid`, two arms can pass `out s[0..mid]` and `out s[mid..s.len()]` to
 functions that initialize the entire slice with `fill`. The descriptor
