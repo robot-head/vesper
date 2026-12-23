@@ -1048,6 +1048,23 @@ fn lowering_parse(
     }
 }
 
+// The AST optimizer does not type an early-returning `?`, so a module it
+// declines lowers with each one as the match and return the checker types.
+fn lowering_early_try(
+    in s: HostSession,
+    sink text: String,
+    generators: bool,
+    project_runtime: bool,
+) -> Lowering {
+    match lowering_parse(in s, in text.as_str(), generators, project_runtime) {
+        Option::Some((original, _)) => match option_try_module(in text.as_str(), in original) {
+            Option::Some(rewritten) => Lowering::LowerModule(text, rewritten),
+            Option::None => Lowering::LowerDeclined,
+        },
+        Option::None => Lowering::LowerDeclined,
+    }
+}
+
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
 fn lowering_module_of(
@@ -1097,10 +1114,10 @@ fn lowering_module_of(
             Option::None if generators && !lowered_generators && !s.packaged => {
                 match session_ast_mode(in s, in text.as_str(), project_runtime) {
                     Option::Some(original) if original.confs.len() != 0 => (original, false),
-                    _ => return Lowering::LowerDeclined,
+                    _ => return lowering_early_try(in s, sink text, generators, project_runtime),
                 }
             },
-            Option::None => return Lowering::LowerDeclined,
+            Option::None => return lowering_early_try(in s, sink text, generators, project_runtime),
         };
         if changed && s.packaged {
             match checked_package_fields(in text.as_str(), in optimized) {
@@ -1549,8 +1566,17 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
     record_checked_effect_arguments(inout ast, inout ctx, in run.calls);
     let mut l = l_new(sink ctx, sink ast);
     lower_all(inout l);
-    if l.skipped != 0 || (s.ir_optimize && optimize_program(inout l) != IrStatus::Ok) {
+    if l.skipped != 0 {
         return declined(inout s, WHY_RUN_LOWER_SKIPPED);
+    }
+    if s.ir_optimize {
+        // A world with the `Box` prelude keeps its IR as lowered, as under
+        // `vesper test`: the optimizer needs `@fip` facts the evaluator has no
+        // use for.
+        let status = optimize_program(inout l);
+        if status != IrStatus::Ok && status != IrStatus::BoxActive {
+            return declined(inout s, WHY_RUN_LOWER_SKIPPED);
+        }
     }
     let entry = match String::from_utf8(in s.entry.as_slice()) {
         Option::Some(name) => name,
