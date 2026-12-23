@@ -16,10 +16,11 @@
 // the tokens before it lowers any item.
 //
 // The synthesized functions take no effect row, so the checker refuses a body
-// with an effect. Later passes key bodies and types by span, so each added
-// node takes a span no other node has: from a position where no written
-// expression is that short (a `match` keyword, a variant's `lazy`), one byte
-// longer per node.
+// with an effect. Later passes key bodies and types by span, and take a
+// function to hold the nodes within its own, so each added node takes a span no
+// other node has. The nodes of a force function lie past the source, as the
+// generator lowering's do; the nodes added to a `match` lie at its keyword,
+// where no written expression is that short.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
@@ -80,6 +81,9 @@ const BODY_SEPARATOR: Str = "$";
 
 // The spans a force call takes at a `match` keyword: its name and itself.
 const FORCE_CALL_SPANS: u64 = 2;
+// Past the source, one span start per this many nodes keeps a force function
+// apart from the nodes a later lowering numbers from the node count.
+const PAST_SOURCE_STRIDE: u64 = 2;
 
 // The spans of the nodes added at one position: the next one ends at `end`
 // plus one.
@@ -98,14 +102,12 @@ fn take(inout s.{end}: Spans) -> u64 {
     s.end
 }
 
-// An enum that declares lazy variants. `generics`, `start` and `end` are
-// filled when its declaration is lowered; `end` stays 0 for one that is not.
+// An enum that declares lazy variants. `generics` and `declared` are filled
+// when its declaration is lowered.
 pub copy struct LazyEnum {
     name: u32,
     generics: u32,
-    // The declaration's start, where the force functions' spans start.
-    start: u32,
-    end: u32,
+    declared: bool,
     // Set by the matches that look through a `Box`.
     boxed: bool,
 }
@@ -125,8 +127,6 @@ pub copy struct LazyRow {
     fields: u64,
     // Declared `lazy`, so that it has a body function.
     delayed: bool,
-    // Its `lazy` keyword.
-    start: u32,
 }
 
 // The body function's name for the lazy variant `owner::variant`.
@@ -199,14 +199,17 @@ pub fn expand(inout l: L) {
             check_match(inout l, node);
         }
     }
+    let mut end = l.span_base +% inc(l.ast.exprs.len() *% PAST_SOURCE_STRIDE);
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
-            if item.end != 0 {
-                let mut at = spans(w(item.start));
+            if item.declared {
+                let mut at = spans(end);
                 force_function(inout l, item, inout at);
                 if item.boxed {
+                    at = spans(at.end);
                     force_box_function(inout l, item, inout at);
                 }
+                end = at.end;
             }
         }
     }
@@ -271,8 +274,7 @@ pub fn force_scrutinee(inout l: L, value: u32, forced: Forced, start: u64) -> u3
             LazyEnum {
                 name: item.name,
                 generics: item.generics,
-                start: item.start,
-                end: item.end,
+                declared: item.declared,
                 boxed: true,
             },
         );
@@ -293,8 +295,8 @@ pub fn force_scrutinee(inout l: L, value: u32, forced: Forced, start: u64) -> u3
     mk(inout l, EX_CALL, start, end, callee, 0, args)
 }
 
-// Pushes, after the arms pushed since `m`, one per lazy variant, which the
-// force function never returns, so that the arms the source wrote are
+// Pushes, after the arms pushed since `m`, one that matches the lazy variants,
+// which the force function never returns, so that the arms the source wrote are
 // exhaustive. A match with a catch-all arm needs none.
 pub fn push_unreachable_arms(inout l: L, m: u64, forced: Forced, start: u64) {
     let item = match l.lazy_enums.try_get(forced.owner) {
@@ -307,19 +309,35 @@ pub fn push_unreachable_arms(inout l: L, m: u64, forced: Forced, start: u64) {
             return;
         }
     }
-    // Past the spans of the force call.
+    // Past the spans of the force call. The `loop` comes first: a move checker
+    // reads a `loop` by its span, so it must end inside the `match` keyword,
+    // before the scrutinee.
     let mut at = spans(start);
     at.end = start +% FORCE_CALL_SPANS;
+    let body = diverge(inout l, inout at);
+    let alternatives = mark(in l);
+    let mut found: u64 = 0;
+    let mut pattern = none();
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
             if row.owner == item.name && row.delayed {
-                let pattern = unreachable_pattern(inout l, row, forced.boxed, inout at);
-                let body = diverge(inout l, inout at);
+                pattern = unreachable_pattern(inout l, row, forced.boxed, inout at);
+                let label = l.s.empty;
+                push(inout l, label);
                 push(inout l, pattern);
-                push(inout l, body);
+                found = inc(found);
             }
         }
     }
+    if found > 1 {
+        let fields = list_from(inout l, alternatives);
+        let name = l.ast.names.intern(in OR_PATTERN).id();
+        pattern = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), name, fields, 0);
+    } else {
+        l.stk.truncate(alternatives);
+    }
+    push(inout l, pattern);
+    push(inout l, body);
 }
 
 // Refuses the patterns that would look at a value no one forced.
@@ -474,6 +492,9 @@ fn diverge(inout l: L, inout at.{start, end}: Spans) -> u32 {
 
 // `fn $lazy_force$E(sink value: E) -> E`.
 fn force_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
+    // The parameter's span ends before the body's do: the move checks take it
+    // for where the parameter is bound.
+    let bound = take(inout at);
     let force = prefixed(inout l, in FORCE_PREFIX, item.name);
     let self_ty = owner_type(inout l, item.name, item.generics);
     let value_name = l.ast.names.intern(in VALUE_NAME).id();
@@ -482,7 +503,7 @@ fn force_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
             if row.owner == item.name && row.delayed {
-                force_arm(inout l, force, row);
+                force_arm(inout l, force, row, inout at);
             }
         }
     }
@@ -493,7 +514,7 @@ fn force_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
     let arm_list = list_from(inout l, arms);
     let scrutinee = read(inout l, value_name, inout at);
     let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
-    function(inout l, item, force, value_name, self_ty, body, inout at);
+    function(inout l, item, force, value_name, self_ty, body, bound, inout at);
 }
 
 fn payload_name(inout l.{ast.names, buf}: L, index: u64) -> u32 {
@@ -503,8 +524,7 @@ fn payload_name(inout l.{ast.names, buf}: L, index: u64) -> u32 {
 }
 
 // `E::V(a, b) => $lazy_force$E($lazy$E$V(sink a, sink b)),`
-fn force_arm(inout l: L, force: u32, row: LazyRow) {
-    let mut at = spans(w(row.start));
+fn force_arm(inout l: L, force: u32, row: LazyRow, inout at.{start, end}: Spans) {
     let fields = mark(in l);
     for i in 0..row.fields {
         let name = payload_name(inout l, i);
@@ -534,6 +554,9 @@ fn force_arm(inout l: L, force: u32, row: LazyRow) {
 // `fn $lazy_force_box$E(sink value: Box[E]) -> Box[E] {
 //     match value { Box(o) => Box::new($lazy_force$E(sink o)) } }`
 fn force_box_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) {
+    // The parameter's span ends before the body's do: the move checks take it
+    // for where the parameter is bound.
+    let bound = take(inout at);
     let force = prefixed(inout l, in FORCE_PREFIX, item.name);
     let force_box = prefixed(inout l, in FORCE_BOX_PREFIX, item.name);
     let self_ty = owner_type(inout l, item.name, item.generics);
@@ -569,7 +592,7 @@ fn force_box_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) 
     let arm_list = list_from(inout l, arms);
     let scrutinee = read(inout l, value_name, inout at);
     let body = mk(inout l, EX_MATCH, at.start, take(inout at), scrutinee, arm_list, none());
-    function(inout l, item, force_box, value_name, box_ty, body, inout at);
+    function(inout l, item, force_box, value_name, box_ty, body, bound, inout at);
 }
 
 // Adds `fn name(sink param: ty) -> ty { value }` over the enum's generics.
@@ -580,9 +603,9 @@ fn function(
     param: u32,
     ty: u32,
     value: u32,
+    bound: u64,
     inout at.{start, end}: Spans,
 ) {
-    let end = take(inout at);
     let id = l.ast.params.alloc(
         ParamNode {
             name: param,
@@ -590,10 +613,11 @@ fn function(
             projections: 0,
             projection_passes: 0,
             ty,
-            start: item.start,
-            end: item.end,
+            start: n32(at.start),
+            end: n32(bound),
         },
     );
+    let end = take(inout at);
     let entries = mark(in l);
     push(inout l, id.raw());
     let params = list_from(inout l, entries);
@@ -610,7 +634,7 @@ fn function(
             result: ty,
             effects,
             body,
-            start: item.start,
+            start: n32(at.start),
             end: n32(end),
         },
     );
