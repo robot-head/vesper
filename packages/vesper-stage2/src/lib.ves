@@ -1,9 +1,19 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver.
 
+use @vesper-std/arena::idx_from_raw;
 use @vesper-std/env::{arg, arg_count, var};
 use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, ast_clone_in_heap, ast_new, fn_node_at};
+use @vesper/ast::{
+    ALIAS_PACKED,
+    Ast,
+    ExprNode,
+    PatNode,
+    TypeAliasNode,
+    ast_clone_in_heap,
+    ast_new,
+    fn_node_at,
+};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
     has_contracts,
@@ -33,6 +43,7 @@ use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
 use @vesper/check-data::util::{
     add,
+    copy_seq,
     inc,
     n32,
     push_decimal,
@@ -192,6 +203,7 @@ pub use self::loader::{
     lint_override_fragment,
     load_lint_overlay,
 };
+use @vesper/ast::try_option::desugar_packed_unpacks;
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy,
@@ -205,7 +217,7 @@ use self::sugar_policy::{
     policy_inputs,
     resolve_rows,
 };
-use self::typecheck::{typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
+use self::typecheck::{UNPACK_ROW, typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
 use self::linear::{
     LinearCode,
     check_generator_sequence_loans,
@@ -2558,6 +2570,7 @@ fn prepare_modules(
             }
         }
     }
+    unpack_packed_options(inout mods, prelude);
     if !modules_have_shells(in mods) {
         return true;
     }
@@ -2675,6 +2688,101 @@ fn prepare_modules(
         }
     }
     true
+}
+
+// Whether some module of `mods` declares a `@sentinel_packed` alias.
+fn modules_have_packed_aliases(in mods: ChunkSeq[AssembledModule]) -> bool {
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            for j in 0..module.ast.type_aliases.len() {
+                let at = idx_from_raw[TypeAliasNode](n32(j));
+                if let Option::Some(alias) = module.ast.type_aliases.get(at) {
+                    if alias.niche == ALIAS_PACKED {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// The furthest span end any expression or pattern of `mods` uses.
+fn modules_span_end(in mods: ChunkSeq[AssembledModule]) -> u64 {
+    let mut end: u64 = 0;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            for j in 0..module.ast.exprs.len() {
+                if let Option::Some(x) = module.ast.exprs.get(idx_from_raw[ExprNode](n32(j))) {
+                    if widen_u64(x.end) > end {
+                        end = widen_u64(x.end);
+                    }
+                }
+            }
+            for j in 0..module.ast.pats.len() {
+                if let Option::Some(p) = module.ast.pats.get(idx_from_raw[PatNode](n32(j))) {
+                    if widen_u64(p.end) > end {
+                        end = widen_u64(p.end);
+                    }
+                }
+            }
+        }
+    }
+    end
+}
+
+// Converts each packed `Option` handed to generic code into a plain one, so that the lowering
+// passes the layout the callee reads. As for generator shells, a first check of the package finds
+// the places (`UNPACK_ROW`); its diagnostics are not reported.
+fn unpack_packed_options(inout mods: ChunkSeq[AssembledModule], prelude: Option[u32])
+    eff [Ffi[StdFs]] {
+    if !modules_have_packed_aliases(in mods) {
+        return;
+    }
+    let mut foreign = foreign_none();
+    let mut probe_err = ChunkSeq::new[u8]();
+    let empty_pkgs = ChunkSeq::new[u32]();
+    let mut sites = ChunkSeq::new[u64]();
+    if let Option::Some((ir, names, types, world, _objects)) = front_with_traits(
+        in mods,
+        in empty_pkgs,
+        in foreign,
+        in "",
+        false,
+        prelude,
+        false,
+        false,
+        inout probe_err,
+    ) {
+        let mut tc_err = ChunkSeq::new[u8]();
+        let (_ir, _names, _types, world, _rows, _pairs, _bad) = typecheck_ast(
+            sink ir,
+            sink names,
+            sink types,
+            sink world,
+            sink empty_inputs(),
+            false,
+            inout tc_err,
+        );
+        for i in 0..world.expr_types.len() {
+            let row = world.expr_type_span(i);
+            if row.start >= UNPACK_ROW {
+                sites.push(row.start -% UNPACK_ROW);
+                sites.push(row.end);
+            }
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    let after = modules_span_end(in mods) +% 1;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if let Option::Some(ast) = desugar_packed_unpacks(in module.ast, in sites, after) {
+                module.ast = ast;
+            }
+        }
+    }
 }
 
 // Collects and lowers `mods` through the trait frontend (traits.ves): a
