@@ -304,6 +304,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-prism-warp-peer",
     "packages/vesper-prologue",
     "packages/vesper-proof-audit",
+    "packages/vesper-pulse-rt",
+    "packages/vesper-pulse-rt-host",
     "packages/vesper-quarry-catalog",
     "packages/vesper-quarry-catalog-probe",
     "packages/vesper-quarry-device",
