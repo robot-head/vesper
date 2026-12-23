@@ -35,19 +35,21 @@ theorem resolve_exact :
   by_cases tag : (read e.a).kind = exprFieldTag
   · unfold exprFieldTag at tag
     cases loc : project (read (read e.a).a) with
-    | none => cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+    | none => cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
         Id.run, pure, tag, loc]
     | some value =>
       by_cases known : value.name = absent
       · by_cases hit : method (fallback (read (read e.a).a)) (read e.a).b = absent <;>
-          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
             Id.run, pure, tag, loc, known, hit]
       · by_cases hit : method value.name (read e.a).b = absent <;>
-          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+          cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
             Id.run, pure, tag, loc, known, hit]
   · unfold exprFieldTag at tag
-    cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, inPass,
+    cases sealed <;> simp [Vesper.resolve, candidate, finish, exprFieldTag, exprNameTag, inPass,
       Id.run, pure, tag]
+    by_cases missed : (step s e.a ghost 0).1.callable = absent <;>
+      by_cases plain : (read e.a).kind = 2 <;> simp [missed, plain]
 
 def capsuleCall (target : ExprNode) (sealName openName : UInt32) : Bool :=
   decide (target.kind = exprNameTag ∧ target.a ≠ absent ∧ (target.a = sealName ∨ target.a = openName))
