@@ -10678,7 +10678,7 @@ _FRAME_S_CONSTANTS = [
     "STORE_BYTE", "STORE_WORD", "STORE_DWORD", "STORE_QWORD", "STACK_ADDRESS", "STACK_LOAD",
     "STACK_STORE_BYTE", "STACK_STORE_WORD", "STACK_STORE_DWORD", "STACK_STORE_QWORD",
     "FLOAT_STORE32", "FLOAT_STORE64", "FLOAT_STACK_LOAD", "FLOAT_STACK_STORE32",
-    "FLOAT_STACK_STORE64", "VECTOR_STORE",
+    "FLOAT_STACK_STORE64", "VECTOR_STORE", "VECTOR_STACK_LOAD", "VECTOR_STACK_STORE",
 ]
 _FRAME_A_CONSTANTS = [
     "SP", "SUB_IMM", "RN_SHIFT", "IMM12_SHIFT", "IMM12_SCALE", "IMM12_MASK", "IMM12_SCALED",
@@ -10797,7 +10797,7 @@ def _frame_bytes(runtime, util):
     ]), "Changed well-typed word input")
     loop = _arena_bind(loop, value, "            let value = widen_u64(word);")
     loop = _arena_bind(loop, "if big { (n -% 1) -% k } else { k }", "k")
-    loop = _arena_bind(loop, "set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte });",
+    loop = _arena_bind(loop, "set_item(inout machine, view, add(at, k), Val { tag: K_U8, payload: byte, sym: 0 });",
                        "let _ = bytes.try_set(at +% k, wrapping_u8(byte));")
     return "\n".join([
         _element_constant(runtime, "const BITS_PER_BYTE"),
@@ -10855,7 +10855,7 @@ def _frame_reservations(scalar, arm, x86):
         _element_constant(arm, "const CALL_SAVE_REGISTERS"),
         _frame_function(arm, "call_frame_bytes"),
         "struct ArmUse { outgoing: u64, bytes: u64 }",
-        "pub fn arm_use(in frame: ArmLayout, outgoing_bytes: u64, frame_used: bool, homes: u32, home_candidates: u32, callee_slots: u64, darwin: bool, has_calls: bool) -> Option[ArmUse] {",
+        "pub fn arm_use(in frame: ArmLayout, outgoing_bytes: u64, frame_used: bool, homes: u32, home_candidates: u32, callee_slots: u64, darwin: bool, has_calls: bool, vector_homes_in_memory: bool, vector_home_mask: u32) -> Option[ArmUse] {",
         _resume_part(arm, "    let outgoing_bytes = align_up(outgoing_bytes,", "    let mut callee_mask ="),
         _resume_part(arm, "    let callee_bytes = align_up(callee_slots", "    let callee = SavedRegisters"),
         _resume_part(arm, "    let call_base = if frame_record", "    let link_slot ="),
@@ -11108,13 +11108,13 @@ pub fn main() -> i32 {
         let past = Record { op: STACK_STORE_QWORD, left: 0, right: 2, extra: 9 };
         if arm_local(in a, in wide, 32) != 56 { return 16; }
         if let Option::Some(_) = arm_displacement(in a, in past) { return 17; }
-        if let Option::Some(caller) = arm_use(in a, 1, true, 0, 0, 1, true, true) {
+        if let Option::Some(caller) = arm_use(in a, 1, true, 0, 0, 1, true, true, false, 0) {
             if caller.bytes != 224 || caller.outgoing != 16 || arm_spills(caller.bytes, 1) != 240 { return 25; }
         } else { return 26; }
-        if let Option::Some(leaf) = arm_use(in a, 0, false, 0, 1, 0, false, false) {
+        if let Option::Some(leaf) = arm_use(in a, 0, false, 0, 1, 0, false, false, false, 0) {
             if leaf.bytes != 32 { return 27; }
         } else { return 28; }
-        if let Option::Some(_) = arm_use(in a, MAX_FRAME_BYTES, true, 0, 0, 0, false, false) { return 29; }
+        if let Option::Some(_) = arm_use(in a, MAX_FRAME_BYTES, true, 0, 0, 0, false, false, false, 0) { return 29; }
     } else { return 5; }
     if let Option::Some(_) = frame_layout(in data, 4, 39) { return 6; }
     let mut bad = ChunkSeq::new[u64]();
@@ -12588,7 +12588,7 @@ def _bracket_input(ctx, root, artifacts, source):
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts) + "\n")
     return unit
 
-def _extraction(ctx, root, vesper, wasmtime, artifacts, spec, with_resume = True):
+def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
     if spec.source == STATE_FIXTURE:
@@ -12688,12 +12688,11 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec, with_resume = True
         dynamic = dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
         checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         lookup = _lookup_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-        if with_resume:
-            resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-            ctx.std.fs.write(artifacts + "/" + _RESUME_LEAN, "import Std\n" + resume)
+        resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         # Parser and modal proofs share the lookup definitions. Importing
         # the optimizer here would also import a second Vesper.VariantNode.
         ctx.std.fs.write(artifacts + "/" + _LOOKUP_LEAN, "import Std\n" + lookup)
+        ctx.std.fs.write(artifacts + "/" + _RESUME_LEAN, "import Std\n" + resume)
         return "\n".join([generated, dynamic, equations, checker])
     return generated
 
@@ -12748,75 +12747,27 @@ def _arena_families(ctx, root):
     families[_TRANSFER_PROOFS] = transfer
     return families
 
-def _write_arena_family(ctx, root, artifacts, modules, name, parts, sources, imports):
-    if name == _PARSER_PROOFS:
-        parts.append(string_view(ctx, root))
-    parts.extend(sources)
-    _require(name not in modules, "Duplicate arena proof module " + name)
-    ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
-    modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
-    return parts
-
-def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits, skipped = []):
+def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     families = {}
-    generated = [(_LOOKUP_MODULE, _LOOKUP_LEAN)] + ([] if skipped else [(_RESUME_MODULE, _RESUME_LEAN)])
-    for module, source in generated:
+    for module, source in [(_LOOKUP_MODULE, _LOOKUP_LEAN), (_RESUME_MODULE, _RESUME_LEAN)]:
         _require(module not in modules, "Duplicate generated module " + module)
         modules[module] = struct(tree = artifacts, relative = source, imports = [])
     for name, sources in _arena_families(ctx, root).items():
         imports = _arena_proof_imports(name, proof.imports)
         if name == _ARENA_MODULE_NAME:
-            header = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
+            parts = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
         else:
-            header = ["import " + dep for dep in imports]
-        if name in skipped:
-            # Ownership is still checked over every family.
-            families[name] = header + sources
-            continue
-        families[name] = _write_arena_family(ctx, root, artifacts, modules, name, header, sources, imports)
-    owners = _proof_owners(families, audits[_ARENA_MODULE_NAME])
-    return {module: names for module, names in owners.items() if module not in skipped}
+            parts = ["import " + dep for dep in imports]
+        if name == _PARSER_PROOFS:
+            parts.append(string_view(ctx, root))
+        parts.extend(sources)
+        families[name] = parts
+        _require(name not in modules, "Duplicate arena proof module " + name)
+        ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+        modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
+    return _proof_owners(families, audits[_ARENA_MODULE_NAME])
 
-# `aspect manuscript verify` leaves out the arena proof families that rest on
-# the resume extraction, while that extraction and its proofs lag the compiler
-# sources. Every run says so, on stderr and in the result, so that it cannot be
-# read as a full pass. The manuscript marks the same proofs as not checked. The
-# other evidence tasks require every check.
-_SKIPPED_CHECKS = [_RESUME_PROOFS, _TRANSFER_PROOFS, _SCALAR_PROOFS, _SESSION_PROOFS, _BUFFERED_PROOFS]
-_SKIPPED_CHECKS_ISSUE = "https://github.com/robot-head/vesper/issues/9622"
-_SKIPPED_CHECKS_NOTICE = "SKIPPED, NOT CHECKED: %s. This is not a full verification. See %s\n"
-_GITHUB_WARNING = "::warning title=Partial manuscript verification::"
-
-def _skip_notice(ctx, skipped):
-    if not skipped:
-        return
-    prefix = _GITHUB_WARNING if ctx.std.env.var("GITHUB_ACTIONS") else ""
-    ctx.std.io.stderr.write(prefix + _SKIPPED_CHECKS_NOTICE % (", ".join(skipped), _SKIPPED_CHECKS_ISSUE))
-
-# The cited theorems that the skipped arena proof families own.
-def _skipped_proofs(ctx, root, audits, skipped):
-    if not skipped:
-        return {}
-    families = _arena_families(ctx, root)
-    proof = ctx.std.fs.read_to_string(root + "/" + _GENERATED[_ARENA_MODULE_NAME].proof)
-    families[_ARENA_MODULE_NAME] = [proof] + families[_ARENA_MODULE_NAME]
-    owners = _proof_owners(families, audits[_ARENA_MODULE_NAME])
-    return {theorem: True for name in skipped for theorem in owners[name]}
-
-# A manuscript row is marked exactly when its theorems are skipped. Returns the
-# number of skipped theorems that the rows cite.
-def _require_marks(matrix, stale):
-    skipped = {}
-    for group in matrix:
-        hits = [theorem for theorem in group["theorems"] if group["module"] == _ARENA_MODULE_NAME and theorem in stale]
-        _require(len(hits) in [0, len(group["theorems"])], "A manuscript row mixes checked and skipped proofs: " + ", ".join(hits))
-        _require(group["unchecked"] == bool(hits),
-                 "The manuscript must mark exactly the skipped proofs as not checked: " + ", ".join(group["theorems"]))
-        skipped.update({theorem: True for theorem in hits})
-    return len(skipped)
-
-def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped = []):
-    _skip_notice(ctx, skipped)
+def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
     artifacts = scratch_dir(ctx, "manuscript-lean-")
     modules = lean_modules(ctx, root + "/lean")
     _require("WalSafety" in audits, "Missing §9.3 WAL contract")
@@ -12825,9 +12776,8 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
         _require(name in audits, "Missing correspondence citation: " + name)
         for theorem in _DEPENDENCIES[name]:
             _require(theorem in audits[name], "Missing correspondence theorem %s in %s" % (theorem, name))
-    for name in _GENERATED:
-        spec = _GENERATED[name]
-        generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec, with_resume = not skipped)
+    for name, spec in _GENERATED.items():
+        generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
         _require(generated.strip(), "Empty extraction for " + spec.source)
         ctx.std.fs.write(artifacts + "/" + spec.module + ".lean", generated)
         modules[spec.module] = struct(tree = artifacts, relative = spec.module + ".lean", imports = [])
@@ -12841,7 +12791,7 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
         proof = lean_modules(ctx, root + "/" + spec.proof.rpartition("/")[0])[name]
         _require(spec.module in proof.imports, "Missing generated import in " + spec.proof)
         if name == _ARENA_MODULE_NAME:
-            audits.update(_compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits, skipped))
+            audits.update(_compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits))
             continue
         if name in _HELPERS:
             parts = [ctx.std.fs.read_to_string(root + "/" + path) for path in [spec.proof] + _HELPERS[name]]
@@ -12852,7 +12802,7 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
         _require(module in modules, "Unknown cited Lean module: " + module)
     # Compile all model imports before the correspondence proofs.
     models = [module for module in audits if module not in _GENERATED]
-    for name in lean_order(modules, models + list(_GENERATED)):
+    for name in lean_order(modules, models + _GENERATED.keys()):
         source = modules[name]
         output = artifacts + "/" + source.relative[:-5] + ".olean"
         ctx.std.fs.create_dir_all(output.rpartition("/")[0])
@@ -12864,12 +12814,11 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
     return artifacts, modules, audits
 
 def _audit_sources(ctx, root, audits, lean, vesper):
-    artifact_root, modules, audits = _compile_sources(ctx, root, audits, lean, vesper, skipped = _SKIPPED_CHECKS)
+    artifact_root, modules, audits = _compile_sources(ctx, root, audits, lean, vesper)
     prefix = capture(ctx, lean, ["--print-prefix"], root).strip()
     ctx.std.fs.copy(root + "/" + _AUDIT, artifact_root + "/Audit.lean")
     for module in _GENERATED | _ARENA_PROOFS:
-        if module not in _SKIPPED_CHECKS:
-            _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module])
+        _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module])
     _native_audit(ctx, root, artifact_root, modules, audits, lean, vesper)
 
 # The native verifier bounds each snapshot, including unrelated artifacts
@@ -13126,11 +13075,7 @@ def _publication_inputs(ctx, root, pdf, typst):
     wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
     _require(wal in [block.strip() for block in blocks], "Published §1.4 listing differs from " + _WAL_SOURCE)
     matrix_count = _matrix_theorems(ctx, root, publication["matrix"], audits)
-    skipped_count = _require_marks(publication["matrix"], _skipped_proofs(ctx, root, audits, _SKIPPED_CHECKS))
-    return struct(
-        audits = audits, blocks = blocks, lean_blocks = len(listings), matrix_count = matrix_count,
-        skipped_count = skipped_count,
-    )
+    return struct(audits = audits, blocks = blocks, lean_blocks = len(listings), matrix_count = matrix_count)
 
 def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     inputs = _publication_inputs(ctx, root, pdf, typst)
@@ -13139,17 +13084,11 @@ def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     # Lean compilation and kernel replay.
     if wasmtime:
         _standalone_audit(ctx, root, audits, lean, vesper, wasmtime)
-        skipped, skipped_count = [], 0
     else:
         _audit_sources(ctx, root, audits, lean, vesper)
-        skipped, skipped_count = _SKIPPED_CHECKS, inputs.skipped_count
     result = _pdf_layout(ctx, root, pdf, inputs)
     result["audited_lean_modules"] = len(audits)
-    result["audited_matrix_theorems"] = inputs.matrix_count - skipped_count
-    if skipped:
-        result["skipped_checks"] = {"proof_families": skipped, "matrix_theorems": skipped_count, "issue": _SKIPPED_CHECKS_ISSUE}
-    # Repeat the notice where a reader of a long log looks.
-    _skip_notice(ctx, skipped)
+    result["audited_matrix_theorems"] = inputs.matrix_count
     return result
 
 def _pdf_layout(ctx, root, pdf, inputs):
@@ -13421,22 +13360,6 @@ def _test(ctx):
     _require(_published_blocks(blocks, listings) == ["other", listings[0]], "Rendered blocks must preserve audited Lean text")
     error, _ = catch(_published_blocks, blocks + [{"lean": True, "text": "-- illustrative/Extra.lean"}], listings)
     _require(error != None and "Published Lean blocks" in str(error), "An extra rendered Lean listing must fail")
-    _require(_SKIPPED_CHECKS == [_RESUME_PROOFS, _TRANSFER_PROOFS, _SCALAR_PROOFS, _SESSION_PROOFS, _BUFFERED_PROOFS],
-             "Only the resume-derived proofs may be skipped")
-    rows = [
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one", "two"], "unchecked": True},
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one"], "unchecked": True},
-        {"module": "Other", "theorems": ["one"], "unchecked": False},
-    ]
-    stale = {"one": True, "two": True}
-    _require(_require_marks(rows, stale) == 2, "Incorrect skipped theorem count")
-    for bad in [
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one"], "unchecked": False},
-        {"module": _ARENA_MODULE_NAME, "theorems": ["three"], "unchecked": True},
-        {"module": _ARENA_MODULE_NAME, "theorems": ["one", "three"], "unchecked": True},
-    ]:
-        error, _ = catch(_require_marks, rows + [bad], stale)
-        _require(error != None, "A wrongly marked row was accepted")
     matrix = [{"module": "Example", "theorems": ["actual"]}, {"module": "Other", "theorems": ["Other.checked"]}]
     ctx.std.fs.write(work + "/lean/Other.lean", "import Example\nnamespace Other\ntheorem checked : True := actual\nend Other\n")
     # Exercise source assembly as well as the proof import graph.
