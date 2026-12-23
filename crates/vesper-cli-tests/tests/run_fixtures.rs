@@ -33,6 +33,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("wide_aggregates_division", 92),
     ("wide_division_fusion", 5),
     ("wide_literals", 5),
+    ("closure_params", 1),
 ];
 
 fn fixtures(family: &str) -> Vec<PathBuf> {
