@@ -1185,6 +1185,106 @@ private def containsSublist [BEq α] (haystack needle : List α) : Bool :=
         if (x :: xs).take needle.length == needle then true else go xs
     go haystack
 
+namespace Vesper.FiberLease.IocpGuard
+
+/-! A stale-completion guard for an I/O completion port driver: which key a
+    packet for request `expectedId` must carry, and the checks that reject a
+    packet whose slot or key does not belong to it. These theorems are about
+    this model only. They are not yet tied to code, because the Windows driver
+    matches a packet by its request block alone (issue 9596). -/
+
+structure GuardSpec where
+  keyKernel : Nat
+  postedShift : Nat
+  maxRequestIdBits : Nat
+  checksSlotId : Bool
+  checksMaxId : Bool
+  checksKernelKey : Bool
+  checksPostedKey : Bool
+  deriving DecidableEq
+
+def expectedGuard : GuardSpec :=
+  ⟨1, 1, 63, true, true, true, true⟩
+
+def keyKernel : Nat := expectedGuard.keyKernel
+
+def maxRequestId : Nat := 2 ^ expectedGuard.maxRequestIdBits - 1
+
+def postedKey (id : UInt64) : Nat := id.toNat <<< expectedGuard.postedShift
+
+def packetMatches (g : GuardSpec) (key : Nat) (expectsKernel : Bool)
+    (expectedId slotId : UInt64) : Bool :=
+  let slotOk := !g.checksSlotId || (slotId == expectedId)
+  let boundOk := !g.checksMaxId || (expectedId.toNat ≤ 2 ^ g.maxRequestIdBits - 1)
+  let keyOk :=
+    if expectsKernel then
+      !g.checksKernelKey || (key == g.keyKernel)
+    else
+      !g.checksPostedKey || (key == (expectedId.toNat <<< g.postedShift))
+  slotOk && boundOk && keyOk
+
+theorem iocp_key_kind_disjoint (id : UInt64) : postedKey id ≠ keyKernel := by
+  simp only [postedKey, keyKernel, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one]
+  omega
+
+theorem iocp_posted_key_injective (a b : UInt64)
+    (ha : a.toNat ≤ maxRequestId) (hb : b.toNat ≤ maxRequestId) :
+    postedKey a = postedKey b → a = b := by
+  intro h
+  simp only [postedKey, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one] at h
+  have hNat : a.toNat = b.toNat := by omega
+  exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat)
+
+theorem iocp_valid_packet_iff (key : Nat) (expectsKernel : Bool)
+    (expectedId slotId : UInt64) :
+    packetMatches expectedGuard key expectsKernel expectedId slotId = true ↔
+      slotId = expectedId ∧ expectedId.toNat ≤ maxRequestId ∧
+        (if expectsKernel then key = keyKernel else key = postedKey expectedId) := by
+  cases expectsKernel <;>
+    simp [packetMatches, expectedGuard, keyKernel, maxRequestId, postedKey, and_assoc] <;> intro _ _ <;> exact decide_eq_true_iff
+
+structure LiveSlot where
+  ovAddr : Nat
+  id : UInt64
+  slotId : UInt64
+  expectsKernel : Bool
+  deriving DecidableEq
+
+def processPacket (g : GuardSpec) (table : List LiveSlot) (ovAddr key : Nat) :
+    Option (UInt64 × List LiveSlot) :=
+  match table.find? (fun s => s.ovAddr == ovAddr) with
+  | none => none
+  | some entry =>
+    if packetMatches g key entry.expectsKernel entry.id entry.slotId then
+      some (entry.id, table.filter (fun s => s.ovAddr != ovAddr))
+    else
+      none
+
+theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel : Bool)
+    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
+    packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId = false := by
+  cases hEq : packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId
+  · rfl
+  · exfalso
+    have hTrue := hEq
+    rw [iocp_valid_packet_iff] at hTrue
+    obtain ⟨_, _, hKey⟩ := hTrue
+    cases expectsKernel
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hKey
+      exact hNe (iocp_posted_key_injective oldId newId hOld hNew hKey)
+    · simp only [↓reduceIte] at hKey
+      exact iocp_key_kind_disjoint oldId hKey
+
+theorem iocp_reused_slot_preserves_live_entry (table : List LiveSlot)
+    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel : Bool)
+    (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
+      some ⟨ovAddr, newId, newId, expectsKernel⟩)
+    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
+    processPacket expectedGuard table ovAddr (postedKey oldId) = none := by
+  simp [processPacket, hEntry, iocp_stale_completion_rejected oldId newId expectsKernel hNe hOld hNew]
+
+end Vesper.FiberLease.IocpGuard
+
 namespace Vesper.FiberLease.SchedulerBridge
 
 /-! Scheduler arrival and ownership-preservation bridge decoded directly from
