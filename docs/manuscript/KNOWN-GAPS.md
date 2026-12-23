@@ -245,7 +245,10 @@ lookups to the shipped binary; and proof that general lowering preserves
 result, charge and alignment for all requests, including dynamic ones.
 `ArenaLoweringModel` models SSA resolution, stack-base bounds and request
 accounting apart from the native backend. `DecisionCorrespondence` compares the
-backend's block-parameter collapse rule with it.
+backend's block-parameter collapse rule with it, and the frame rounding and value
+homes of the RISC-V and bare-metal AArch64 encoder. The x86-64 and AArch64 native
+backend's frame layout has its own proofs and is not compared with the model, and
+neither is the model's request accounting.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
@@ -268,7 +271,10 @@ construction, spelling order, system name syntax, external semver ordering,
 input offsets, candidate and feature-table ordering, full root traversal,
 scheduling and target resolution across packages, active graph construction,
 diagnostic text and order, and native execution. The full launcher path for
-cross-platform scripts is not verified.
+cross-platform scripts is not verified. `CapabilityEffects` models a per-function
+effect graph that has no matching code: the checker tests declared effect rows at
+each call, `vesper publish` compares reported effects with `capability_ceiling`,
+and the unused-capability lint takes one union over the whole package.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
