@@ -243,7 +243,7 @@ on booleans, unsigned comparisons, a guarded subtraction, and optional terminal
 results. -/
 
 def source : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn remaining_after(" "/// `a * b`"
 
 inductive Test where
@@ -767,15 +767,15 @@ effects: whether a task takes a cancellation, what it hands the pool when it
 exits, and what the pool does with that. A matching state has an admitted task
 with a live escrow lease and a worker, as required by the recording branch. -/
 def taskSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "fn takes_cancel(" "/// Whether an event may resume"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "let cancel = takes_cancel(" "owner.cancel = point;"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "if ended.bound {" "if exit_completes("
 
 def finishSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_finish(" "/// How many cells are detached."
 
 structure Cleanup where
@@ -876,11 +876,11 @@ def pointTag : String → Option CancelPoint
 -- The rules, the flag a start is queued with, and the flag a cancel sets on a
 -- queued event.
 def dispatchSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "fn resume_point(" "/// Resume one queued task"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "rt.ready.push(Event { task, kind: EVENT_START," "len: 0 });"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "wrapped.cancelled = " ";"
 
 noncomputable def parseDispatch (src : List UInt8) : Option Dispatch := do
@@ -1574,19 +1574,19 @@ namespace Vesper.FiberLease.EscrowRuntime
     drain completeness (`runtime.ves`). -/
 
 def escrowPoolSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "fn stride_of(" "/// Admit a worker's pool"
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "fn payload_start(" "fn payload_write("
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_claim(" "fn ring_push("
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_detach(" "/// A fiber's return."
-  ++ [(10 : UInt8)] ++ ves_bytes "../crates/vesper-fiber-abi/vesper/src/escrow.ves"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/escrow.ves"
     "pub fn escrow_reap_done(" "pub fn escrow_reap_cell("
 
 def nativeRuntimeSource : List UInt8 :=
-  ves_bytes "../crates/vesper-fiber-abi/vesper/src/runtime.ves"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
     "pub fn runtime_cancel[" "/// [`runtime_cancel`] then [`runtime_drain`]."
 
 structure EscrowPoolSpec where
