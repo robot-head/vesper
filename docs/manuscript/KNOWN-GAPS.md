@@ -64,7 +64,13 @@ apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
 `@vesper/check-dyn` (type substitution for function objects) and
 `@vesper/check-fip` (hole ages) state these rules with their own tests, and the
-compiler calls none of them.
+compiler calls none of them. The checker applies the usage rules to closures
+that move a capture (`E0303`, `E0305`, `E0309`, `E0312`), refuses a generic
+adapter that would let a lent callback leave its call (`E0324`), and refuses a
+capability that leaves its handler (`E0403`). It declines some closures that
+carry a capability out of a handler whose clause resumes; a package `check`
+passes such a program and `run` and `build` refuse it
+([#9108](https://github.com/robot-head/vesper/issues/9108)).
 `vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
 the `abandon` operations in a single-file module, with no hole ages: a block's
 value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
@@ -243,7 +249,11 @@ small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
 them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
-(`E0412`) hold functions for these rules that no compiler stage calls.
+(`E0412`) hold functions for these rules that no compiler stage calls. A
+`sugar` expansion is checked as source written in place, so the handler and
+borrow rules apply to it under their own codes. `@vesper/ir-check` validates
+ownership in the program as lowered (`E0410`), and no stage re-validates it
+after the optimizer's rewrites.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
 (`RewriteCheckerNotWired`). The sequential extractor model is not
