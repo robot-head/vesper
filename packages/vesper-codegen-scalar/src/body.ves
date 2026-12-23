@@ -898,6 +898,34 @@ pub const INST_READ_COPY_MOVED: u64 = 128;
 // `Box::new` of a value that is not coerced to a trait object (#3987): the
 // box's block from `vesper_box_alloc`, then the value stored in it.
 pub const INST_BOX_NEW: u64 = 133;
+// A `hole_intrinsic__*` call (manuscript 4.4): a `HOLE_*` operation, then its
+// size, store, lane or offset.
+pub const INST_HOLE: u64 = 169;
+// The `HOLE_*` operations of `INST_HOLE`: copies of emit/src/body.ves's.
+const HOLE_ROOT: u64 = 1;
+const HOLE_WRITE: u64 = 2;
+const HOLE_TAKE_PRODUCT: u64 = 3;
+const HOLE_TAKE_WORD: u64 = 4;
+const HOLE_FIELD: u64 = 5;
+const HOLE_FIELD_BOX: u64 = 6;
+const HOLE_BLANK_PRODUCT: u64 = 7;
+const HOLE_BLANK_WORD: u64 = 8;
+const HOLE_RELEASE: u64 = 9;
+// The operations behind the hole expansion, by their prefix and names.
+const HOLE_PREFIX: Str = "hole_intrinsic__";
+const HOLE_ROOT_NAME: Str = "hole_intrinsic__root";
+const HOLE_WRITE_NAME: Str = "hole_intrinsic__write";
+const HOLE_TAKE_NAME: Str = "hole_intrinsic__take";
+const HOLE_FIELD_NAME: Str = "hole_intrinsic__field";
+const HOLE_BLANK_NAME: Str = "hole_intrinsic__blank";
+const HOLE_RELEASE_NAME: Str = "hole_intrinsic__release";
+// The arguments of `hole_intrinsic__field`: the address, the field's index,
+// the tag's words and the variant's index.
+const HOLE_INDEX_ARGUMENT: u64 = 1;
+const HOLE_VARIANT_ARGUMENT: u64 = 3;
+// A slot's one-word handle (a box or a sequence) is stored whole, with no
+// narrowing kind.
+const HOLE_HANDLE_KIND: u64 = 0;
 // `INST_BOX_NEW` of a value coerced to a trait object, `Box[dyn T]`
 // (#3987): the vtable of the value's type is data the emitter builds.
 pub const INST_DYN_BOX_NEW: u64 = 134;
@@ -6928,6 +6956,181 @@ impl Gen {
     // value operands are read (`ops`); the order arguments are not. `code`
     // is the operation. False for a cell the walk refuses (wide integers,
     // floats) or a call shape the walk does not intercept.
+    fn hole_intrinsic(in self, sym: u32) -> bool {
+        self.ctx.names.has_prefix(sym, in HOLE_PREFIX.as_bytes())
+    }
+
+    // A slot holds a value as its layout does: a struct or enum's words, or
+    // one word. A box or a sequence is its handle, and a float is stored as
+    // it is. `NONE64` for the rest.
+    fn hole_store(inout self, t: u32) -> u64 {
+        if self.body_is_box(t) || self.body_is_sequence(t) || self.hole_float(t) {
+            return HOLE_HANDLE_KIND;
+        }
+        self.body_block_store(t)
+    }
+
+    fn hole_float(inout self, t: u32) -> bool {
+        let lane = self.body_lane(t);
+        lane == LANE_F32 || lane == LANE_F64
+    }
+
+    // The offset of field `index` of variant `variant` in the layout of `t`,
+    // a struct or an enum kept in memory, or `NONE64`.
+    fn hole_offset(
+        inout self.{ctx.names, ctx.types, layouts, ctx.world},
+        t: u32,
+        variant: u64,
+        index: u64,
+    ) -> u64 {
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            t,
+        );
+        let mut off = NONE64;
+        if l != NONE32 {
+            let node = self.layouts.node(l);
+            if node.kind == L_PRODUCT && index < widen_u64(node.n) {
+                off = wrapping_u64(self.layouts.lfield(add(widen_u64(node.a), index)).offset);
+            } else if node.kind == L_ENUM && variant < widen_u64(node.n) {
+                let v = self.layouts.lvariant(add(widen_u64(node.a), variant));
+                if index < widen_u64(v.fc) {
+                    off = wrapping_u64(self.layouts.lfield(add(widen_u64(v.fa), index)).offset);
+                }
+            }
+        }
+        self.layouts.reset(mark);
+        off
+    }
+
+    // `INST_HOLE`'s words. A hole is the address of its slot. False for a type
+    // no slot can hold here.
+    fn body_hole(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let sym = n32(self.program.op(i.a));
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        // The one type argument, of the operations whose types do not say it.
+        let named = if self.program.op(after) == 1 {
+            default_type(inout self.ctx.types, n32(self.program.op(inc(after))))
+        } else {
+            NONE32
+        };
+        let field = self.ctx.names.has_prefix(sym, in HOLE_FIELD_NAME.as_bytes());
+        // A field's other arguments are constants: only its address is read.
+        let reads = if field { 1 } else { nargs };
+        for m in 0..reads {
+            let base = add(add(i.a, CALL_ARGS), m *% CALL_ARG_WORDS);
+            let pass = self.program.op(base);
+            if (pass != PASS_IN && pass != PASS_SINK)
+                || !self.body_operand(in h, inc(base), inout ops)
+            {
+                return false;
+            }
+        }
+        let result = default_type(inout self.ctx.types, i.ty);
+        if self.ctx.names.has_prefix(sym, in HOLE_ROOT_NAME.as_bytes()) {
+            if named == NONE32 {
+                return false;
+            }
+            let size = if self.body_lane(named) == LANE_PRODUCT {
+                self.body_product_size(named)
+            } else {
+                WORD_BYTES
+            };
+            extra.push(HOLE_ROOT);
+            extra.push(size);
+            return size != 0;
+        }
+        if self.ctx.names.has_prefix(sym, in HOLE_WRITE_NAME.as_bytes()) {
+            if nargs != 2 {
+                return false;
+            }
+            let value = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 1))),
+            );
+            let store = self.hole_store(value);
+            extra.push(HOLE_WRITE);
+            extra.push(store);
+            return store != NONE64;
+        }
+        if self.ctx.names.has_prefix(sym, in HOLE_TAKE_NAME.as_bytes()) {
+            let lane = self.body_lane(result);
+            if lane == LANE_PRODUCT {
+                let size = self.body_product_size(result);
+                extra.push(HOLE_TAKE_PRODUCT);
+                extra.push(size);
+                return size != 0 && size % WORD_BYTES == 0;
+            }
+            extra.push(HOLE_TAKE_WORD);
+            extra.push(lane);
+            return lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64;
+        }
+        if self.ctx.names.has_prefix(sym, in HOLE_RELEASE_NAME.as_bytes()) {
+            if named == NONE32 {
+                return false;
+            }
+            let mut tree = self.take_words();
+            // The intrinsic's own recursive body never runs, and has no type
+            // to release.
+            let planned = self.hole_intrinsic(self.program.function(self.fi).name)
+                || self.body_block_release_tree(named, inout tree);
+            extra.push(HOLE_RELEASE);
+            extra.push(tree.len());
+            extra.extend(in tree.as_slice());
+            self.recycle_words(sink tree);
+            return planned;
+        }
+        if field {
+            if named == NONE32 || nargs <= HOLE_VARIANT_ARGUMENT {
+                return false;
+            }
+            if self.body_is_box(named) {
+                extra.push(HOLE_FIELD_BOX);
+                extra.push(0);
+                return true;
+            }
+            let at = add(add(i.a, CALL_ARGS), HOLE_INDEX_ARGUMENT *% CALL_ARG_WORDS);
+            let index = self.body_literal_amount(self.program.op(inc(at)));
+            let at = add(add(i.a, CALL_ARGS), HOLE_VARIANT_ARGUMENT *% CALL_ARG_WORDS);
+            let variant = self.body_literal_amount(self.program.op(inc(at)));
+            // The intrinsic's own recursive body has no constants, and never
+            // runs: every call of it is one of these operations.
+            let own = self.hole_intrinsic(self.program.function(self.fi).name);
+            let off = if own {
+                0
+            } else {
+                self.hole_offset(named, variant, index)
+            };
+            extra.push(HOLE_FIELD);
+            extra.push(off);
+            return off != NONE64;
+        }
+        if self.ctx.names.has_prefix(sym, in HOLE_BLANK_NAME.as_bytes()) {
+            let lane = self.body_lane(result);
+            if lane == LANE_PRODUCT {
+                let size = self.body_product_size(result);
+                extra.push(HOLE_BLANK_PRODUCT);
+                extra.push(size);
+                return size != 0;
+            }
+            extra.push(HOLE_BLANK_WORD);
+            extra.push(lane);
+            return lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64;
+        }
+        false
+    }
+
     fn body_atomic(
         inout self,
         in h: Header,
@@ -7846,6 +8049,13 @@ impl Gen {
                 return false;
             }
             builtin_calls.push(call);
+        } else if i.op == Op::Call && self.hole_intrinsic(n32(self.program.op(i.a))) {
+            kind = INST_HOLE;
+            if !self.body_hole(in h, i, inout ops, inout extra) {
+                return false;
+            }
+            // Emitted with no callee word, as a builtin is.
+            builtin_calls.push(call);
         } else if i.op == Op::Call
             && get(in self.tables.atomic_ops, n32(self.program.op(i.a))) != 0
         {
@@ -8257,6 +8467,7 @@ impl Gen {
             && kind != INST_BOX_NEW
             && kind != INST_DYN_BOX_NEW
             && kind != INST_PROJECT_COPY
+            && kind != INST_HOLE
             && kind != INST_WORDS_CALL
             && kind != INST_SEQ
             && kind != INST_EXIT_JOIN
@@ -8287,6 +8498,7 @@ impl Gen {
                 && kind != INST_FAIL_CALL
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
+                && kind != INST_HOLE
                 && kind != INST_MUL_WIDE
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
@@ -8324,6 +8536,7 @@ impl Gen {
                 && kind != INST_DISPATCH
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
+                && kind != INST_HOLE
                 && kind != INST_PINNED_ADDRESS
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -12012,7 +12225,10 @@ impl Gen {
                 if i.op == Op::Call && self.foreign.copies_wide_result(n32(self.program.op(i.a))) {
                     uses = uses | RUNTIME_GROWS;
                 }
-                if i.op == Op::Fip {
+                // A hole's root slot is a box's block.
+                if i.op == Op::Fip
+                    || (i.op == Op::Call && self.hole_intrinsic(n32(self.program.op(i.a))))
+                {
                     uses = uses | RUNTIME_BOX;
                 }
                 if i.op != Op::Seq {

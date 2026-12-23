@@ -75,10 +75,10 @@ passes such a program and `run` and `build` refuse it
 the `abandon` operations in a single-file module, with no hole ages: a block's
 value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
 performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
-value. `vesper run` and `vesper build --target wasm32-wasip2` execute the holes
-of a single-file module, unoptimized, and a Wasm module that uses holes
-reclaims no heap. A package types no hole operation, `reuse_hole` is missing,
-and no native build executes holes.
+value. `vesper run` and `vesper build`, native and `wasm32-wasip2`, execute the holes
+of a single-file module. A Wasm module that uses holes is unoptimized and
+reclaims no heap. A package types no hole operation and `reuse_hole` is
+missing.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 

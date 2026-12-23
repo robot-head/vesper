@@ -773,6 +773,18 @@ const RUNTIME_EMPTY_HEADER: u64 = 2;
 // The body allocates a `Box` (#3987): `vesper_box_alloc`, which the walk
 // imports in a JIT and defines in a hosted object.
 const RUNTIME_BOX: u64 = 8;
+// A `hole_intrinsic__*` call (manuscript 4.4), and its operations: copies of
+// src/body.ves's.
+const INST_HOLE: u64 = 169;
+const HOLE_ROOT: u64 = 1;
+const HOLE_WRITE: u64 = 2;
+const HOLE_TAKE_PRODUCT: u64 = 3;
+const HOLE_TAKE_WORD: u64 = 4;
+const HOLE_FIELD: u64 = 5;
+const HOLE_FIELD_BOX: u64 = 6;
+const HOLE_BLANK_PRODUCT: u64 = 7;
+const HOLE_BLANK_WORD: u64 = 8;
+const HOLE_RELEASE: u64 = 9;
 // The body is a tail-modulo-cons loop (§4.4): the result pointer is a cursor
 // and a self call with a boxed constructor jumps back to the entry.
 const RUNTIME_TMC: u64 = 32;
@@ -10253,6 +10265,70 @@ impl Body {
                 self.store_block(inout b, value, ptr, store);
             }
             ptr
+        } else if kind == INST_HOLE {
+            let code = w.next();
+            let arg = w.next();
+            if code == HOLE_ROOT {
+                let ptr = self.box_alloc(inout b, inout m, arg);
+                if is_invalid(ptr) {
+                    return false;
+                }
+                // Every word starts blank: a failed block drops the value
+                // as far as it was written. A scalar narrower than a word is
+                // read back as one.
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                let mut at: u64 = 0;
+                while at < arg {
+                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(at));
+                    at = at +% WORD_BYTES_64;
+                }
+                ptr
+            } else if code == HOLE_WRITE {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let value = self.value(at64(in ops.as_slice(), 1));
+                self.store_block(inout b, value, address, arg);
+                ins_iconst(inout b, ty_i64(), 0)
+            } else if code == HOLE_TAKE_PRODUCT {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let to = self.zeroed(inout b, in m, arg);
+                self.copy_words(inout b, address, to, arg);
+                if !self.box_free(inout b, inout m, address) {
+                    return false;
+                }
+                to
+            } else if code == HOLE_TAKE_WORD {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                let loaded = ins_load(inout b, lane_type(arg), PLAIN, address, 0);
+                if !self.box_free(inout b, inout m, address) {
+                    return false;
+                }
+                body_coerce(inout b, loaded, post, self.optimize)
+            } else if code == HOLE_FIELD {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                ins_iadd_imm(inout b, address, wrapping_i64(arg))
+            } else if code == HOLE_FIELD_BOX {
+                let address = self.value(at64(in ops.as_slice(), 0));
+                ins_load(inout b, ty_i64(), PLAIN, address, 0)
+            } else if code == HOLE_RELEASE {
+                // `arg` words of drop tree release the slot's block.
+                if arg != 0 {
+                    let address = self.value(at64(in ops.as_slice(), 0));
+                    self.ensure_runtime(inout m);
+                    emit_drop_tree_words(
+                        in w.args.as_slice(),
+                        inout w.at,
+                        inout b,
+                        inout m,
+                        address,
+                    );
+                }
+                ins_iconst(inout b, ty_i64(), 0)
+            } else if code == HOLE_BLANK_PRODUCT {
+                self.zeroed(inout b, in m, arg)
+            } else {
+                let zero = zero_of(inout b, arg);
+                body_coerce(inout b, zero, post, self.optimize)
+            }
         } else if kind == INST_SHARED {
             let code = w.next();
             let count_at = wrapping_i64(w.next());
