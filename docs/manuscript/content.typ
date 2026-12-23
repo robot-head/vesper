@@ -3441,11 +3441,11 @@ The frontmatter parser reuses Loom's manifest types and validation to synthesize
 === 11.7 Content-Addressed Script Caching and Execution Tiers
 <ch-10-7>
 
-Compiled languages make poor scripts when cold linking takes hundreds of milliseconds and scatters target directories across working trees, while pure interpreters give up static checks and native throughput. Vesper routes script execution through `vesper-loom-cas` across three explicit tiers.
+Compiled languages make poor scripts when cold linking takes hundreds of milliseconds and scatters target directories across working trees, while pure interpreters give up static checks and native throughput. Vesper routes script execution through `@vesper/cas-store` across three explicit tiers.
 
 ==== Shebang-Agnostic `BLAKE3` Derivation Keys and Zero-Pollution Materialization
 
-In AOT or WASI mode, `vesper` computes a domain-separated `DerivationInputs` record (`vesper-loom-cas`, `Domain::Artifact`) and keeps compiled outputs out of the source directory:
+In AOT or WASI mode, `vesper` computes a domain-separated `DerivationInputs` record (`@vesper/loom-cas-codec`, `Domain::Artifact`) and keeps compiled outputs out of the source directory:
 
 $ k_"script" = upright("BLAKE3")_(upright("vesper.script.v1"))(upright("norm")(S) parallel upright("triple") parallel upright("compiler-id") parallel upright("tier") parallel cal(C)_"eff" parallel limits(parallel)_i upright("digest")(D_i)) $
 
@@ -3453,7 +3453,7 @@ The normalizer strips any leading BOM and shebang and normalizes CRLF to LF in t
 
 - Moving a script or changing its shebang reuses the cached artifact whenever dependency inputs and execution tier match.
 - The executable cache keys on dependency implementation digests. For leaf packages with ordinary by-value Boolean or narrow integer parameters and scalar or unit results, AOT also caches the caller object separately against the dependencies' `mif:blake3` fingerprints (#link(<ch-10-2>)[Section 11.2]): body-only edits reuse the caller object and relink, while interface changes invalidate it. Other dependencies remain part of the caller's implementation inputs.
-- Cached binaries live under per-user OS cache roots (`$XDG_CACHE_HOME/vesper/scripts` on Linux, `~/Library/Caches/org.vesper-lang/scripts` on macOS, `%LOCALAPPDATA%\Vesper\Cache\scripts` on Windows). Each binary is written to a staging file, fsynced, ad-hoc signed on `aarch64-apple-darwin`, atomically renamed into place, and rehashed on read by `vesper-loom-cas` (quarantining corrupted blobs automatically).
+- Cached binaries live under per-user OS cache roots (`$XDG_CACHE_HOME/vesper/scripts` on Linux, `~/Library/Caches/org.vesper-lang/scripts` on macOS, `%LOCALAPPDATA%\Vesper\Cache\scripts` on Windows). Each binary is written to a staging file, fsynced, ad-hoc signed on `aarch64-apple-darwin`, atomically renamed into place, and rehashed on read by `@vesper/cas-store` (quarantining corrupted blobs automatically).
 
 ==== Three Execution Tiers: Cached AOT, In-Process JIT, and WASI Sandbox
 
@@ -3463,7 +3463,7 @@ The normalizer strips any leading BOM and shebang and normalizes CRLF to LF in t
     align: (left, left, left, left),
     table.header([*Execution Tier*], [*Backend & Dispatch*], [*Cold / Warm Profile*], [*Authority & Isolation Boundary*]),
     [*Tier A: Cached AOT* (`--aot`, default)],
-    [`packages/vesper-codegen-*` -> native ELF / signed Mach-O / PE32+ in `vesper-loom-cas`.],
+    [`packages/vesper-codegen-*` -> native ELF / signed Mach-O / PE32+ in `@vesper/cas-store`.],
     [Cold compile + link cached once; warm run dispatches straight from CAS (`< 5 ms` target).],
     [Static `capability_ceiling` + `.vsys` symbol allowlist; Unix `execve(2)` replaces launcher process in place (preserving PID and signals).],
     [*Tier B: Direct JIT* (`--jit`, implemented)],
@@ -3636,7 +3636,7 @@ theorem linear_child_conservation (actions : List ProcAction) (final : ProcState
 === 11.10 Hermetic Build-Time Schema Code Generation: Protocol Buffers, OpenAPI, and AsyncAPI
 <ch-10-10>
 
-*Review limitation:* The offline WASI step runner (`vesper-loom-build`), component sandbox (`@vesper/loom-host`, `wit/sandbox.wit` `vesper:sandbox/step@0.1.0`), two-pass content-addressed input snapshotting (`vesper-loom-cas`), SIMD JSON primitives (`vesper-serde`, porting to Vesper), and strict explicit-presence Protobuf codec (`vesper-grammar`, profile `vesper.protobuf.explicit-presence/1`, porting to Vesper) are implemented. Declarative `[[codegen]]` tables in `Loom.toml`, virtual `self::gen::*` package module mounting in `packages/vesper-check-names-packages` (`src/packages.rs`), schema-origin `.ves.map` span sidecars, and the `@vesper-codegen/{protobuf,openapi,asyncapi}` WASI schema compilers described below are proposed specifications flagged for manuscript owner review.
+*Review limitation:* The offline WASI step runner (`vesper-loom-build`), component sandbox (`@vesper/loom-host`, `wit/sandbox.wit` `vesper:sandbox/step@0.1.0`), two-pass content-addressed input snapshotting (`@vesper/cas-store`), SIMD JSON primitives (`vesper-serde`, porting to Vesper), and strict explicit-presence Protobuf codec (`vesper-grammar`, profile `vesper.protobuf.explicit-presence/1`, porting to Vesper) are implemented. Declarative `[[codegen]]` tables in `Loom.toml`, virtual `self::gen::*` package module mounting in `packages/vesper-check-names-packages` (`src/packages.rs`), schema-origin `.ves.map` span sidecars, and the `@vesper-codegen/{protobuf,openapi,asyncapi}` WASI schema compilers described below are proposed specifications flagged for manuscript owner review.
 
 Polyglot systems typically define wire messages, HTTP contracts, and event topologies in external schemas: #link("https://protobuf.dev/editions/overview/")[Protocol Buffers (`proto2`, `proto3`, and Editions)], #link("https://spec.openapis.org/oas/v3.1.1.html")[OpenAPI 3.1], and #link("https://www.asyncapi.com/docs/reference/specification/v3.0.0")[AsyncAPI 3.0]. Conventional build-time generators (`prost-build` / `tonic-build`, `openapi-generator`, `progenitor`, and ad-hoc `AsyncAPI` templates) break systems-language guarantees in four ways:
 
@@ -3745,7 +3745,7 @@ options = { emit = "types,consumer,flux-source", delivery = "linear-lease" }
 
 Every `[[codegen]]` step enforces four invariants:
 
-+ *Two-Pass Input Snapshotting and Complete Derivation Keys (`drv:b3v1`):* Before instantiation, `vesper-loom-build::Runner` checks the generator binary via the artifact classification of `@vesper/loom-sandbox` (accepting only `ArtifactKind::Component` for `wasm32-wasip2` and rejecting `Preview1Module` or native ELF inputs) and snapshots each `host` directory twice into `vesper-loom-cas` (`Domain::Source`), aborting if concurrent edits make the two Merkle trees diverge. The derivation key binds the component `Artifact` digest, canonical invocation JSON, every `mount:<guest>` `Source` tree digest, `Determinism` (`wall_clock_ns = 0`, `monotonic_ns = 0`, `random_seed = 0`), all `ResourceLimits` and `TransportLimits` fields, `network = "denied"`, and `user.<key>` options. Version strings and `.vhir` digests never stand in for exact schema or plugin bytes.
++ *Two-Pass Input Snapshotting and Complete Derivation Keys (`drv:b3v1`):* Before instantiation, `vesper-loom-build::Runner` checks the generator binary via the artifact classification of `@vesper/loom-sandbox` (accepting only `ArtifactKind::Component` for `wasm32-wasip2` and rejecting `Preview1Module` or native ELF inputs) and snapshots each `host` directory twice into `@vesper/cas-store` (`Domain::Source`), aborting if concurrent edits make the two Merkle trees diverge. The derivation key binds the component `Artifact` digest, canonical invocation JSON, every `mount:<guest>` `Source` tree digest, `Determinism` (`wall_clock_ns = 0`, `monotonic_ns = 0`, `random_seed = 0`), all `ResourceLimits` and `TransportLimits` fields, `network = "denied"`, and `user.<key>` options. Version strings and `.vhir` digests never stand in for exact schema or plugin bytes.
 + *Dual-Firewall Early Cutoff (`drv:b3v1` + `mif:blake3`):* On a `drv:b3v1` hit, Loom re-verifies the stored `ResultManifest` (`vesper-loom-build/result/v1`) and materializes `/out` via OS reflinks without starting Wasmtime. Editing a prose `description` or comment in `.proto` or `payments.oas31.json` changes `mount:/in/...` and reruns the WASI generator in milliseconds; if the emitted `.ves` declarations keep the same `FileSignatureMif` / `mif:blake3` fingerprint (#link(<ch-10-2>)[Section 11.2], #link(<ch-17-3>)[Section 18.3]), downstream packages and sibling modules skip recompilation.
 + *Explicit Virtual Module Mounting (`self::gen::*`) and `[T-CodegenConfinement]`:* Each `[[codegen]]` step writes canonical UTF-8 `.ves` files (plus optional `.ves.map` provenance sidecars) into its isolated `/out` directory. The package loader mounts that tree read-only at `self::<mount_module>`, forbidding path collisions with hand-written `src/**/*.ves` modules, nested `//!` script headers, `unsafe ffi` blocks, and `.vsys` declarations. Generated declarations are parsed and type-checked as normal Vesper items bounded by the step's declared authority:
 
@@ -4514,7 +4514,7 @@ theorem maskCount_block (c : Word) (chunk : Vec16) (d : Byte) (bytes : List Byte
 <ch-14>
 #chapter-deck[Completion I/O, Cancellation, Fiber Stacks, Nurseries, and Simulation]
 
-*Vesper Pulse* (`@vesper-std/pulse`, in `packages/vesper-pulse`) covers completion I/O, structured fiber concurrency, telemetry, and seeded `SimPulse` simulation. `SimPulse` (`vesper-simpulse`) is written in Vesper; the production Pulse scheduler is designed to call `io_uring`, `epoll`, `kqueue`, and IOCP syscalls directly through `.vsys` (`Pinned[T]` buffers), while `@vesper/fiber-abi` supplies the stack-switching assembly. The proposed runtime executes effectful functions on pooled fiber stacks and combines completion-ring borrowing with cancellation and nursery rules. Research influences include _Zero-Overhead Lexical Effect Handlers_ (Ma et al., OOPSLA 2025), _Virtualizing Continuations_ (Ma, Jung, and Zhang, PLDI 2026), _An Equational Axiomatization of Dynamic Threads via Algebraic Effects_ (Kammar et al., POPL 2026), and _Iris-WasmFX_ (2026). Cancellation and stack relocation require the additional lifetime conditions discussed below.
+*Vesper Pulse* (`@vesper-std/pulse`, in `packages/vesper-pulse`) covers completion I/O, structured fiber concurrency, telemetry, and seeded `SimPulse` simulation. `SimPulse` (`@vesper/simpulse`) is written in Vesper; the production Pulse scheduler is designed to call `io_uring`, `epoll`, `kqueue`, and IOCP syscalls directly through `.vsys` (`Pinned[T]` buffers), while `@vesper/fiber-abi` supplies the stack-switching assembly. The proposed runtime executes effectful functions on pooled fiber stacks and combines completion-ring borrowing with cancellation and nursery rules. Research influences include _Zero-Overhead Lexical Effect Handlers_ (Ma et al., OOPSLA 2025), _Virtualizing Continuations_ (Ma, Jung, and Zhang, PLDI 2026), _An Equational Axiomatization of Dynamic Threads via Algebraic Effects_ (Kammar et al., POPL 2026), and _Iris-WasmFX_ (2026). Cancellation and stack relocation require the additional lifetime conditions discussed below.
 
 === 15.1 Asynchronous Runtime Architecture and Guarantees
 <ch-14-1>
