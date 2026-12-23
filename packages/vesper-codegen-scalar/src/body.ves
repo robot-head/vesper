@@ -51,7 +51,7 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-data::world::World;
+use @vesper/check-data::world::{World, narrow_element_bytes};
 use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
@@ -2506,6 +2506,17 @@ impl Gen {
         };
         self.layouts.reset(mark);
         size
+    }
+
+    // The stride of a struct or enum element of type `elem`: its layout
+    // size, or the width of a narrow packed `Option`
+    // (`narrow_element_bytes`).
+    fn body_stored_size(inout self.{ctx.names, ctx.types, layouts, ctx.world}, elem: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, elem);
+        match narrow_element_bytes(in self.ctx.types, in self.ctx.names, self.ctx.world.k, d) {
+            Option::Some(bytes) => bytes,
+            Option::None => self.body_product_size(elem),
+        }
     }
 
     // `Gen::is_register_scalar` of @vesper/native-walk: an integer, float
@@ -7327,6 +7338,11 @@ impl Gen {
                 {
                     return false;
                 }
+                // A narrow packed element is not stored as its value, so
+                // it is copied out, never named in place.
+                let narrow = u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
+                    && stride < STRIDE_WORD;
+                let view = view && !narrow;
                 if view
                     && bound != NONE64
                     && u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
@@ -7379,6 +7395,10 @@ impl Gen {
                     if u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
                         && self.split_of(k) != NONE64
                     {
+                        // The words are read through the value's layout.
+                        if narrow {
+                            return false;
+                        }
                         split_bound = self.split_of(k);
                         extra.push(FUSED_SPLIT_LOCAL);
                     } else {
@@ -8545,7 +8565,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             if stride == 0 {
@@ -8608,7 +8628,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             if stride == 0 {
@@ -8640,7 +8660,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
             }
             if stride == 0 {
                 return false;
@@ -8673,7 +8693,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
             }
             let source = default_type(
                 inout self.ctx.types,
@@ -8793,7 +8813,7 @@ impl Gen {
                 {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 kind = PUSH_KIND_PRODUCT;
             } else if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
                 return false;
@@ -8845,7 +8865,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 kind = PUSH_KIND_PRODUCT;
             }
             if stride == 0 || l == NONE64 {
@@ -9017,9 +9037,9 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 flags = ELEM_AGGREGATE;
-                ty = stride;
+                ty = self.body_product_size(elem);
             } else {
                 let (word_flags, word_ty) = self.body_elem_desc(elem, stride, lane);
                 flags = word_flags;
@@ -9047,7 +9067,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
             }
             let l = self.body_receiver_local(in h, i);
             let source = default_type(
@@ -9118,7 +9138,7 @@ impl Gen {
                 // and `reserve` touches no element.
                 let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
                 if self.body_lane(elem) == LANE_PRODUCT {
-                    stride = self.body_product_size(elem);
+                    stride = self.body_stored_size(elem);
                 }
             }
             let l = self.body_receiver_local(in h, i);
@@ -9149,7 +9169,7 @@ impl Gen {
                 if size == 0 || size % WORD_BYTES != 0 {
                     return false;
                 }
-                stride = size;
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
@@ -9181,7 +9201,7 @@ impl Gen {
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
-                stride = self.body_product_size(elem);
+                stride = self.body_stored_size(elem);
                 lane = LANE_PRODUCT;
             }
             if stride == 0 {
@@ -9650,7 +9670,7 @@ impl Gen {
         if self.body_lane(elem) != LANE_PRODUCT {
             return 0;
         }
-        self.body_product_size(elem)
+        self.body_stored_size(elem)
     }
 
     // Whether the element type of sequence type `receiver` is a `Box`.
