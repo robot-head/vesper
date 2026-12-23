@@ -94,6 +94,14 @@ const DRAW_BYTES: Str = "draw_bytes";
 
 // The `@vesper/ast` expression kind of a name.
 const EXPR_NAME: u8 = 2;
+const EXPR_STRUCT: u8 = 4;
+// Stands before the name of a type a derived `Arbitrary` constructs when the
+// name does not start upper-case, as a package module's renamed type does not:
+// the parser reads a constructor only from an upper-case name.
+// `lowered_injection` takes it off again.
+const CONSTRUCTOR_MARK: Str = "Vesper_Drawn__";
+const UPPER_FIRST: u8 = 65;
+const UPPER_LAST: u8 = 90;
 
 // The struct's `memo_state`: unvisited, not conforming (also while the struct
 // is on the path), conforming.
@@ -815,13 +823,19 @@ fn put_drawn_variant(inout text: String, in a: Ast, adt: AdtNode, vid: u32) {
         put_type(inout text, in a, field_at(in a, list_at(in a, variant.fields, i)).ty);
         text.push_str(in " = arbitrary_value(); ");
     }
-    put_name(inout text, in a, adt.name);
     if adt.is_enum {
+        put_name(inout text, in a, adt.name);
         text.push_str(in "::");
         put_name(inout text, in a, variant.name);
         if count == 0 {
             return;
         }
+    } else {
+        let name = name_text(in a, adt.name);
+        if !starts_upper(in name.as_str()) {
+            text.push_str(in CONSTRUCTOR_MARK);
+        }
+        text.push_str(in name.as_str());
     }
     let named = variant.named;
     text.push_str(in if named { " { " } else { "(" });
@@ -1945,6 +1959,45 @@ fn telemetrable_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
 
 // ---------------------------------------------------------------- lowering
 
+fn starts_upper(in name: Str) -> bool {
+    match name.as_bytes().try_get(0) {
+        Option::Some(b) => b >= UPPER_FIRST && b <= UPPER_LAST,
+        Option::None => false,
+    }
+}
+
+// Takes `CONSTRUCTOR_MARK` off the struct literals of the lowered injection.
+fn unmark_constructors(inout a: Ast) {
+    for i in 0..a.exprs.len() {
+        let id = idx_from_raw[ExprNode](wrapping_u32(i));
+        if let Option::Some(e) = a.exprs.get(id) {
+            if e.kind != EXPR_STRUCT {
+                continue;
+            }
+            let marked = name_text(in a, e.a);
+            if !starts_with_text(in marked.as_bytes(), in CONSTRUCTOR_MARK) {
+                continue;
+            }
+            let text = marked.as_str();
+            let mut name = String::new();
+            let from = CONSTRUCTOR_MARK.len();
+            let to = text.len();
+            name.push_str(in text[from..to]);
+            let renamed = ExprNode {
+                kind: e.kind,
+                start: e.start,
+                end: e.end,
+                a: a.names.intern(in name.as_str()).id(),
+                b: e.b,
+                c: e.c,
+                d: e.d,
+                e: e.e,
+            };
+            let _ = a.exprs.set(id, renamed);
+        }
+    }
+}
+
 // `builtin_from` of an injection with no `Ordering` item (never, once the
 // fixed prelude is appended).
 const NO_ITEM: u64 = 18446744073709551615;
@@ -1959,6 +2012,9 @@ pub fn lowered_injection(
     property: bool,
 ) -> (Ast, u64) {
     let mut a = lowered;
+    if property {
+        unmark_constructors(inout a);
+    }
     let mut items = ChunkSeq::new[u32]();
     let mut builtin_from = NO_ITEM;
     for i in 0..a.m_items.len() {
