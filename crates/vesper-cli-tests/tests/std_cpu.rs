@@ -36,7 +36,10 @@ const LOW_WORD: u64 = 0xffff_ffff;
 const RDRAND_TRIES: u64 = 16;
 const RDRAND_DIFFER: u64 = 100;
 
-/// The machine code of each x86_64 function (src/ffi_lowering/cpu.rs).
+/// What names the symbol a call of the other architecture's routine needs.
+const NO_ROUTINE: &str = "__has_no_routine_for_this_target";
+
+/// The machine code of each x86_64 routine (packages/vesper-std/cpu/src/cpu.vasm).
 const CPUID: [u8; 31] = [
     0x49, 0x89, 0xd0, 0x49, 0x89, 0xd9, 0x89, 0xf8, 0x89, 0xf1, 0x0f, 0xa2, 0x41, 0x89, 0x00, 0x41,
     0x89, 0x58, 0x04, 0x41, 0x89, 0x48, 0x08, 0x41, 0x89, 0x50, 0x0c, 0x4c, 0x89, 0xcb, 0xc3,
@@ -48,8 +51,8 @@ const RDPMC: [u8; 18] = [
     0x89, 0xf9, 0x0f, 0xae, 0xe8, 0x0f, 0x33, 0x0f, 0xae, 0xe8, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09,
     0xd0, 0xc3,
 ];
-const RDRAND64: [u8; 14] = [
-    0x48, 0x0f, 0xc7, 0xf0, 0x0f, 0x92, 0xc1, 0x48, 0x89, 0x07, 0x0f, 0xb6, 0xc1, 0xc3,
+const RDRAND64: [u8; 16] = [
+    0x48, 0x0f, 0xc7, 0xf0, 0x48, 0x89, 0x07, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xd0, 0x00, 0xc3,
 ];
 
 /// The AArch64 instruction words of each function (little-endian, with `ret`).
@@ -75,7 +78,11 @@ const PMEVCNTR_TABLE_BYTES: usize =
     (PMEVCNTR_PROLOGUE_LEN + (PMEVCNTR_COUNT as usize) * PMEVCNTR_ENTRY_INSNS) * 4;
 const MRS_RNDR_X1: u32 = 0xd53b_2401;
 const STR_X1_X0: u32 = 0xf900_0001;
-const CSET_W0_NE: u32 = 0x1a9f_07e0;
+/// `b.eq` two instructions past the next (`rndr` had no word), and the two
+/// values the `rndr` routine returns.
+const B_EQ_NONE: u32 = 0x5400_0080;
+const MOV_X0_1: u32 = 0xd280_0020;
+const MOV_X0_0: u32 = 0xd280_0000;
 
 fn words(ws: &[u32]) -> Vec<u8> {
     ws.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -273,10 +280,10 @@ fn an_executable_holds_each_instruction() {
         assert!(built.status.success(), "{}", shown(&built));
         let bytes = fs::read(dir.0.join("driver")).unwrap();
         for (symbol, code) in [
-            ("vstd_cpu_cpuid", CPUID.to_vec()),
-            ("vstd_cpu_rdtsc", RDTSC.to_vec()),
-            ("vstd_cpu_rdpmc", RDPMC.to_vec()),
-            ("vstd_cpu_rdrand64", RDRAND64.to_vec()),
+            ("vesper_cpu_cpuid", CPUID.to_vec()),
+            ("vesper_cpu_rdtsc", RDTSC.to_vec()),
+            ("vesper_cpu_rdpmc", RDPMC.to_vec()),
+            ("vesper_cpu_rdrand64", RDRAND64.to_vec()),
         ] {
             assert!(holds(&bytes, &code), "{symbol} is not in the executable");
         }
@@ -286,12 +293,23 @@ fn an_executable_holds_each_instruction() {
         assert!(built.status.success(), "{}", shown(&built));
         let bytes = fs::read(dir.0.join("driver")).unwrap();
         for (symbol, code) in [
-            ("vstd_cpu_cntvct", words(&[ISB, MRS_CNTVCT, RET])),
-            ("vstd_cpu_pmccntr", words(&[ISB, MRS_PMCCNTR, ISB, RET])),
-            ("vstd_cpu_pmevcntr", pmevcntr_table()),
+            ("vesper_cpu_cntvct", words(&[ISB, MRS_CNTVCT, RET])),
+            ("vesper_cpu_pmccntr", words(&[ISB, MRS_PMCCNTR, ISB, RET])),
             (
-                "vstd_cpu_rndr",
-                words(&[MRS_RNDR_X1, STR_X1_X0, CSET_W0_NE, RET]),
+                "vesper_cpu_pmevcntr",
+                words(&[ISB, MRS_PMEVCNTR_BASE, ISB, RET]),
+            ),
+            (
+                "vesper_cpu_rndr",
+                words(&[
+                    MRS_RNDR_X1,
+                    B_EQ_NONE,
+                    STR_X1_X0,
+                    MOV_X0_1,
+                    RET,
+                    MOV_X0_0,
+                    RET,
+                ]),
             ),
         ] {
             assert!(holds(&bytes, &code), "{symbol} is not in the executable");
@@ -306,7 +324,7 @@ fn the_other_architecture_does_not_compile() {
         let out = build(&dir.0, Some(target));
         assert!(!out.status.success(), "{target}: {}", shown(&out));
         assert!(
-            shown(&out).contains("x86_64 instruction"),
+            shown(&out).contains(NO_ROUTINE),
             "{target}: {}",
             shown(&out)
         );
@@ -314,11 +332,7 @@ fn the_other_architecture_does_not_compile() {
     let dir = driver(AARCH64);
     let out = build(&dir.0, Some(X86_TARGET));
     assert!(!out.status.success(), "{}", shown(&out));
-    assert!(
-        shown(&out).contains("aarch64 instruction"),
-        "{}",
-        shown(&out)
-    );
+    assert!(shown(&out).contains(NO_ROUTINE), "{}", shown(&out));
 }
 
 #[test]
