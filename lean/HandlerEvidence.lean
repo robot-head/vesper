@@ -163,7 +163,7 @@ theorem checked_slot (base : Nat) (rs : List Required) (ss : List Installed)
         exact ⟨s, h, eq, by omega⟩
 
 -- offsets::SLOT_SIZE and SLOT_STATE_PTR are statically checked against
--- the repr(C) layout in crates/vesper-fiber-abi/src/abi.rs.
+-- the layout in packages/vesper-fiber-abi/src/fibers.ves.
 def slotSize : Nat := 32
 def stateOffset : Nat := 24
 def wordSize : Nat := 8
