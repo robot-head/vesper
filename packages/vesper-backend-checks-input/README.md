@@ -23,8 +23,10 @@ verifiers need no Cranelift function. `@vesper/export-build` and
 Start with `build::begin`. Before dropping the typed front end, pass the
 checker context and its `@vesper/check-effects::prog::Prog` to
 `capabilities::capture`. This copies function and parameter names, records
-closure capabilities and specialization flags, and derives policies for
-the capability mode. A DetFloat function or closure requires NaN
+closure capabilities, specialization flags and each function's calls to
+functions with effects, and derives policies for the capability mode. A
+capability function with no code of its own, such as one that performs at
+its caller's handler, is verified as part of that caller. A DetFloat function or closure requires NaN
 canonicalization on the emission target.
 
 For separate front-end and emission processes, use
