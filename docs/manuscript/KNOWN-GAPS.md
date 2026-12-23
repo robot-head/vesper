@@ -58,11 +58,13 @@ apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture s
 work and span grades, skew usage grades), `@vesper/check-dyn` (type
 substitution for function objects) and `@vesper/check-fip` (hole ages) state
 these rules with their own tests, and the compiler calls none of them.
-`vesper check` types `open_hole`, `fill_ctor` and `fill_leaf` in a single-file
-module, with no hole ages and an `open_hole` body that performs no effect; a
-package types no hole operation, `reuse_hole` is missing, and no backend or
-`vesper run` executes holes. `ChunkSeq::finish` raises `Fail[RuntimeError]` on
-a sequence of `linear` elements too, discarding them.
+`vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
+the `abandon` operations in a single-file module, with no hole ages: a block's
+value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
+performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
+value. A package types no hole operation, `reuse_hole` is missing, and no
+backend or `vesper run` executes holes. `ChunkSeq::finish` raises
+`Fail[RuntimeError]` on a sequence of `linear` elements too, discarding them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
