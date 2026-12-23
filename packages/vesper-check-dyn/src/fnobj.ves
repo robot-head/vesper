@@ -2423,3 +2423,114 @@ pub fn relocate(in ctx: D, start: u64, end: u64) -> (u64, u64) {
     let at = (lo -% 1) *% 3;
     (u64_at(in ctx.origins, inc(at)), u64_at(in ctx.origins, at +% 2))
 }
+
+// ---------------------------------------------------------------- monomorphized enclosing generics (§7.3)
+
+const TYPE_KIND_NAMED: u8 = 1;
+const TYPE_KIND_TUPLE: u8 = 2;
+const TYPE_KIND_FN: u8 = 3;
+const FN_PARAM_STRIDE: u64 = 2;
+
+// Substitutes concrete monomorphized type arguments (`from_syms` -> `to_types`)
+// into an AST type tree (copy-on-write, never mutating shared AST type nodes)
+// so standalone Stage 2 lowers `dyn Fn` / `FnMut` / `FnOnce` closures inside
+// generic functions without tripping Stage 1's syntactic `E0633`.
+pub fn substitute_enclosing_type(
+    inout ctx: D,
+    type_id: u32,
+    in from_syms: Slice[u32],
+    in to_types: Slice[u32],
+) -> u32 {
+    if type_id == NONE {
+        return NONE;
+    }
+    let node = ty(in ctx, type_id);
+    if node.kind == TYPE_KIND_NAMED {
+        let arg_len = ll(in ctx, node.b);
+        if arg_len == 0 {
+            let count = if from_syms.len() < to_types.len() {
+                from_syms.len()
+            } else {
+                to_types.len()
+            };
+            for i in 0..count {
+                if from_syms.try_get(i).unwrap_or(NONE) == node.a {
+                    return to_types.try_get(i).unwrap_or(type_id);
+                }
+            }
+            return type_id;
+        }
+        let mut changed = false;
+        let mut mapped = ChunkSeq::with_capacity[u32](arg_len);
+        for i in 0..arg_len {
+            let orig = la(in ctx, node.b, i);
+            let sub_arg = substitute_enclosing_type(inout ctx, orig, in from_syms, in to_types);
+            if sub_arg != orig {
+                changed = true;
+            }
+            mapped.push(sub_arg);
+        }
+        if !changed {
+            return type_id;
+        }
+        let list_id = mk_list(inout ctx, in mapped);
+        return named(inout ctx, node.a, list_id);
+    }
+    if node.kind == TYPE_KIND_TUPLE {
+        let elem_len = ll(in ctx, node.a);
+        let mut changed = false;
+        let mut mapped = ChunkSeq::with_capacity[u32](elem_len);
+        for i in 0..elem_len {
+            let orig = la(in ctx, node.a, i);
+            let sub_elem = substitute_enclosing_type(inout ctx, orig, in from_syms, in to_types);
+            if sub_elem != orig {
+                changed = true;
+            }
+            mapped.push(sub_elem);
+        }
+        if !changed {
+            return type_id;
+        }
+        let list_id = mk_list(inout ctx, in mapped);
+        return new_type(inout ctx, TYPE_KIND_TUPLE, list_id, 0, 0, 0);
+    }
+    if node.kind == TYPE_KIND_FN {
+        let words = ll(in ctx, node.a);
+        let param_n = words / FN_PARAM_STRIDE;
+        let mut changed = false;
+        let mut mapped = ChunkSeq::with_capacity[u32](words);
+        for i in 0..param_n {
+            let pass_word = la(in ctx, node.a, i *% FN_PARAM_STRIDE);
+            let orig_pty = la(in ctx, node.a, inc(i *% FN_PARAM_STRIDE));
+            let sub_pty = substitute_enclosing_type(inout ctx, orig_pty, in from_syms, in to_types);
+            if sub_pty != orig_pty {
+                changed = true;
+            }
+            mapped.push(pass_word);
+            mapped.push(sub_pty);
+        }
+        let sub_ret = substitute_enclosing_type(inout ctx, node.b, in from_syms, in to_types);
+        if sub_ret != node.b {
+            changed = true;
+        }
+        if !changed {
+            return type_id;
+        }
+        let params_id = mk_list(inout ctx, in mapped);
+        return new_type(inout ctx, TYPE_KIND_FN, params_id, sub_ret, node.c, node.d);
+    }
+    type_id
+}
+
+// Whether all enclosing generic type parameters mentioned by `type_id` are
+// discharged after substituting the monomorphized `from_syms` -> `to_types` map.
+pub fn closure_generics_resolved(
+    inout ctx: D,
+    type_id: u32,
+    in enclosing_generics: ChunkSeq[u32],
+    in from_syms: Slice[u32],
+    in to_types: Slice[u32],
+) -> bool {
+    let specialized = substitute_enclosing_type(inout ctx, type_id, in from_syms, in to_types);
+    !mentions_any(in ctx, specialized, in enclosing_generics)
+}
