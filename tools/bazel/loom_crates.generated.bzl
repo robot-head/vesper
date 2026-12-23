@@ -3,8 +3,9 @@
 LOOM_CRATES = {
     "crates/vesper-bench": [
         struct(
-            name = "port_package",
-            directory = "vesper",
+            name = "runner_package",
+            directory = "port/runner",
+            deps = ["//packages/vesper-bench:package"],
         ),
     ],
     "crates/vesper-fiber-abi": [
@@ -68,6 +69,19 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "cluster_package",
+            directory = "vesper/cluster",
+            deps = [
+                "//crates/vesper-flux:durable_package",
+                "//crates/vesper-flux:engine_package",
+                "//crates/vesper-flux:input-log_package",
+                "//crates/vesper-flux:port_package",
+                "//packages/vesper-cas-store:package",
+                "//packages/vesper-simpulse:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
             name = "compression_package",
             directory = "vesper/compression",
             deps = ["//packages/vesper-std/hash:package"],
@@ -105,6 +119,22 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:port_package",
                 "//packages/vesper-quarry-os:package",
                 "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "kafka_package",
+            directory = "vesper/kafka",
+            deps = [
+                "//crates/vesper-flux:auth_package",
+                "//crates/vesper-flux:channel_package",
+                "//crates/vesper-flux:client_package",
+                "//crates/vesper-flux:engine_package",
+                "//crates/vesper-flux:port_package",
+                "//crates/vesper-flux:pulse_package",
+                "//crates/vesper-flux:wire_package",
+                "//packages/vesper-quarry-os:package",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/hash:package",
             ],
         ),
         struct(
@@ -153,6 +183,18 @@ LOOM_CRATES = {
             directory = "vesper/tests/kafka-anvil/consumer",
             deps = [
                 "//packages/vesper-anvil/blackbox:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "kafka-live_package",
+            directory = "vesper/tests/kafka-live",
+            deps = [
+                "//crates/vesper-flux:engine_package",
+                "//crates/vesper-flux:kafka_package",
+                "//crates/vesper-flux:port_package",
+                "//crates/vesper-flux:pulse_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
