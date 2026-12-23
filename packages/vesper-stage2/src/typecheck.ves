@@ -1825,6 +1825,37 @@ fn observe_region_call(
     }
 }
 
+// The enclosing effect row joined with the closure's own: the row it writes,
+// or else the row its context expects. A closure with neither adds none.
+fn closure_ambient_row(
+    inout tc.{sugar_ambient_row, types}: Tc,
+    in a: Ast,
+    e: Ex,
+    expected: u32,
+) -> u32 {
+    let inferred = (a.x(e.x +% CLOSURE_MODE_FLAGS) & CLOSURE_INFER_EFFECTS) != 0;
+    let own = if !inferred {
+        n32(a.x(e.x +% CLOSURE_EFFECTS))
+    } else if tc.types.kind(expected) == TyKind::Fn {
+        tc.types.node(expected).r2
+    } else {
+        return tc.sugar_ambient_row;
+    };
+    let ambient_tail = tc.types.row(tc.sugar_ambient_row).tail;
+    let tail = if ambient_tail != 0 {
+        ambient_tail
+    } else {
+        tc.types.row(own).tail
+    };
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut params = take_vector[u32](inout tc.types.work.ids);
+    append_fixed_effects(in tc.types, tc.sugar_ambient_row, inout effects, inout params);
+    append_fixed_effects(in tc.types, own, inout effects, inout params);
+    let joined = tc.types.mk_row(in effects, in params, tail);
+    return_vector[u32](inout tc.types.work.ids, sink params);
+    joined
+}
+
 fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let mut params = take_vector[u32](inout tc.types.work.ids);
     let mut passes = take_vector[u8](inout tc.types.work.bytes);
@@ -1896,7 +1927,14 @@ fn type_region_closure_with_buffers(
         result
     };
     tc.ret_ty = goal;
+    // A scope written in a closure value draws on that closure's effects. A
+    // scope arm is the child itself, so it adds none.
+    let outer_ambient = tc.sugar_ambient_row;
+    if tc.pulse_child.is_none() {
+        tc.sugar_ambient_row = closure_ambient_row(inout tc, in a, e, expected);
+    }
     let mut body = check_owned_expr(inout tc, in a, e.c, goal);
+    tc.sugar_ambient_row = outer_ambient;
     // An explicit return diverges inside the child, but supplies the
     // value received by its caller. Keep that type across inference.
     if body == tc.never_ty && tc.types.kind(goal) == TyKind::Infer {
