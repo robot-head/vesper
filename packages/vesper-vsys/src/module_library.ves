@@ -64,6 +64,19 @@ use self::module_ir::{
     variant_at,
 };
 use self::module_target::scalar_name;
+use self::module_wasm::{
+    SysImport,
+    WIT_BOOL,
+    WIT_F32,
+    WIT_F64,
+    WIT_NONE,
+    WIT_S32,
+    import_field,
+    is_wit_label,
+    wit_integer,
+    wit_name,
+    wit_type_name,
+};
 use self::module_wire::{
     put_module_literal,
     put_wire_declaration,
@@ -792,6 +805,91 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
     }
 }
 
+// The WIT type of a scalar the library spells, else `Option::None`.
+fn wit_kind(spelled: Spelled) -> Option[u8] {
+    match spelled {
+        Spelled::SpInteger(scalar) => Option::Some(wit_integer(scalar)),
+        Spelled::SpFloat32 => Option::Some(WIT_F32),
+        Spelled::SpFloat64 => Option::Some(WIT_F64),
+        Spelled::SpBool => Option::Some(WIT_BOOL),
+        Spelled::SpCBool => Option::Some(WIT_S32),
+        Spelled::SpUnit => Option::Some(WIT_NONE),
+        _ => Option::None,
+    }
+}
+
+// How the component model imports `fun`, else `Option::None`: scalar
+// parameters and result under WIT names, no error contract and no variadic
+// tail.
+fn import_of(in ir: SysModuleIr, fun: SysFun) -> Option[SysImport] {
+    if fun.contract != SysErrorContract::YeTotal || fun.variadic_from != SYS_NONE {
+        return Option::None;
+    }
+    let field = import_field(in ir, fun);
+    if !is_wit_label(in field.as_slice()) {
+        return Option::None;
+    }
+    let mut signature: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut kinds: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout signature, "func(");
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, i);
+        match passing(in ir, fun, i) {
+            Passing::PsNumber | Passing::PsEnum | Passing::PsFlags => (),
+            _ => return Option::None,
+        }
+        let label = wit_name(in ir.arena[param.name.start..param.name.end]);
+        let kind = wit_kind(library_type(in ir, param.ty))?;
+        if !is_wit_label(in label.as_slice()) || kind == WIT_NONE {
+            return Option::None;
+        }
+        if i != fun.params.start {
+            put(inout signature, ", ");
+        }
+        put(inout signature, "%");
+        signature.extend(in label.as_slice());
+        put(inout signature, ": ");
+        put(inout signature, wit_type_name(kind));
+        kinds.push(kind);
+    }
+    put(inout signature, ")");
+    let result = wit_kind(library_result(in ir, fun))?;
+    if result != WIT_NONE {
+        put(inout signature, " -> ");
+        put(inout signature, wit_type_name(result));
+    }
+    kinds.push(result);
+    let mut op: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_name(inout op, in ir, fun.name);
+    Option::Some(SysImport { op, field, signature, kinds })
+}
+
+// The functions of the interface the module imports, empty unless it links one.
+pub fn library_imports(in ir: SysModuleIr) -> ChunkSeq[SysImport] eff [Fail[ModuleError]] {
+    let mut imports: ChunkSeq[SysImport] = ChunkSeq::new[SysImport]();
+    if library_kind(in ir) != SysLinkKind::YlWasmImport {
+        return imports;
+    }
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        match import_of(in ir, fun) {
+            Option::Some(import) => imports.push(sink import),
+            Option::None =>
+                return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name),
+        }
+    }
+    imports
+}
+
+// The interface a `wasm_import` module imports, else empty.
+pub fn library_interface(in ir: SysModuleIr) -> ChunkSeq[u8] eff [Fail[ModuleError]] {
+    let mut interface: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if library_kind(in ir) == SysLinkKind::YlWasmImport {
+        put_name(inout interface, in ir, library_link(in ir).name);
+    }
+    interface
+}
+
 fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
     let plain = fun.group == SYS_NONE
         && fun.variadic_from == SYS_NONE
@@ -851,7 +949,8 @@ fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
     let link = ir.links.try_get(0).unwrap_or(none);
     let named = link.kind == SysLinkKind::YlSystem
         || link.kind == SysLinkKind::YlDynamic
-        || link.kind == SysLinkKind::YlStatic;
+        || link.kind == SysLinkKind::YlStatic
+        || link.kind == SysLinkKind::YlWasmImport;
     let bundled = link.kind == SysLinkKind::YlBundled;
     if !bundled && (!named || link.name.start == link.name.end) {
         return refuse(SysRefusal::YrUnsupportedLink, link.span);
@@ -1446,7 +1545,9 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
         },
     );
     put(inout text_out, ", name = ");
-    if link.kind == SysLinkKind::YlBundled {
+    // A wasm_import module links nothing, so its library has no linker name of
+    // its own either.
+    if link.kind == SysLinkKind::YlBundled || link.kind == SysLinkKind::YlWasmImport {
         put(inout text_out, "\"");
         text_out.extend(in module);
         put(inout text_out, "\"");
@@ -1474,6 +1575,13 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
         check_function(in ir, fun);
+        if link.kind == SysLinkKind::YlWasmImport {
+            match import_of(in ir, fun) {
+                Option::Some(_) => (),
+                Option::None =>
+                    return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name),
+            }
+        }
         put_library_function(inout text_out, in ir, fun, in module);
     }
     put(inout text_out, "}\n");
