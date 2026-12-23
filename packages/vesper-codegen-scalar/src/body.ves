@@ -317,6 +317,9 @@ pub const RUNTIME_FREES: u64 = 4;
 // A local's kind word bit: the local is a sequence drop slot
 // (`fip::seq_drop_plan`), freed when it is bound again and at each return.
 pub const DROP_SLOT: u64 = 262144;
+// With `DROP_SLOT`, a `sink` parameter the nested graph itself owns: the
+// call that binds it does not free it, so the graph does at its exits.
+pub const OWNED_PARAM_SLOT: u64 = 1048576;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 pub const FIELDS_SLOT: u64 = 524288;
 // A string drop slot's storage (`seq::HEADER_BYTES`: length, capacity and
@@ -2710,6 +2713,14 @@ impl Gen {
         }
     }
 
+    // Whether the argument at `at` lends a whole local of the caller.
+    fn inline_whole_local(in self, in h: Header, at: u64) -> bool {
+        let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+        root != 0
+            && self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET))).n == 0
+            && self.body_local(in h, root -% 1) != NONE64
+    }
+
     // Inline scalar loans share the caller's variable and optional home.
     // A field, an owning handle or a projected borrow needs different
     // storage and cannot use that representation.
@@ -2805,14 +2816,20 @@ impl Gen {
                     || ((handler_inline || fn_inline)
                         && pass == PASS_SINK
                         && self.body_lane(param_def) == LANE_PRODUCT)
-                    || ((handler_inline || fn_inline) && self.is_shared(param_def))
-                    || (fn_inline && self.body_is_sequence(param_def)));
+                    || ((handler_inline || fn_inline)
+                        && (self.is_shared(param_def) || self.body_is_sequence(param_def))));
             let scalar_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.inline_scalar_loan(in h, at, param_def);
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
+            // A handled effect helper's `inout` sequence is the caller's local.
+            let sequence_inout = handler_inline
+                && pass == PASS_INOUT
+                && param_pass == PASS_INOUT
+                && self.body_is_sequence(param_def)
+                && self.inline_whole_local(in h, at);
             let product_inout = (self.session_active || handler_inline)
                 && pass == PASS_INOUT
                 && param_pass == PASS_INOUT
@@ -2840,6 +2857,7 @@ impl Gen {
             if !scalar_in
                 && !scalar_inout
                 && !slice_inout
+                && !sequence_inout
                 && !product_inout
                 && !slice_in
                 && !function_in
