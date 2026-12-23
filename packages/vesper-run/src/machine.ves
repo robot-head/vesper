@@ -6489,6 +6489,12 @@ fn step(inout machine: M) {
                 return;
             }
         }
+        if write_row.seg_count != 0
+            && !write_row.element
+            && field_segment(in machine, u32_at(in machine.path, machine.path.len() -% 1))
+        {
+            new = without_evidence(inout machine, new);
+        }
         write_path(inout machine, env_entry.cell, new);
         result = unit();
     } else if op == Op::Unary {
@@ -6539,8 +6545,14 @@ fn step(inout machine: M) {
         let kid_start = machine.kids.len();
         for i in 0..n {
             let field_at = add(add(operand_at, DATA_FIELDS_AT), i *% DATA_FIELD_WORDS);
-            let value = get(inout machine, machine.program.op(inc(field_at)));
-            push_kid(inout machine, n32(machine.program.op(field_at)), value);
+            let mut value = get(inout machine, machine.program.op(inc(field_at)));
+            let name = n32(machine.program.op(field_at));
+            if (value.tag == T_CLOS || value.tag == T_BOUND)
+                && function_field(in machine, inst.ty, name)
+            {
+                value = without_evidence(inout machine, value);
+            }
+            push_kid(inout machine, name, value);
         }
         if machine.failed {
             return;
@@ -8725,6 +8737,58 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
     let id = machine.bounds.len();
     machine.bounds.push(Bd { callee, ev_start: start, ev_count: count });
     Val { tag: T_BOUND, payload: id, sym: 0 }
+}
+
+// The function value `value` as a struct's field keeps it: without the
+// handlers it was made under, so a call through the field performs to the
+// handlers around the call (§4.2).
+fn without_evidence(inout machine: M, value: Val) -> Val {
+    if value.tag == T_CLOS {
+        let closure = cl_at(in machine, value.payload);
+        if closure.ev_count == 0 {
+            return value;
+        }
+        let id = machine.closures.len();
+        machine.closures.push(Cl {
+            site: closure.site,
+            cap_start: closure.cap_start,
+            cap_count: closure.cap_count,
+            ev_start: 0,
+            ev_count: 0,
+        });
+        return Val { tag: T_CLOS, payload: id, sym: 0 };
+    }
+    if value.tag == T_BOUND {
+        let bound = bd_at(in machine, value.payload);
+        return Val { tag: T_FN, payload: w(bound.callee), sym: 0 };
+    }
+    value
+}
+
+// Whether field `name` of the struct type `ty` is declared with a function
+// type: what it holds then has no handlers of its own.
+fn function_field(in machine: M, ty: u32, name: u32) -> bool {
+    let node = machine.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    let index = machine.ctx.world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = machine.ctx.world.adt(index);
+    if adt.is_enum || adt.vn != 1 {
+        return false;
+    }
+    let field = machine.ctx.world.find_field(machine.ctx.world.variant(w(adt.va)), name);
+    field != NONE32 && machine.ctx.types.kind(machine.ctx.world.field(w(field)).ty) == TyKind::Fn
+}
+
+// Whether the last segment of a written place names a struct's field rather
+// than a tuple's element, which is its number.
+fn field_segment(in machine: M, name: u32) -> bool {
+    let first = machine.ctx.names.byte(name, 0);
+    first < b'0' || first > b'9'
 }
 
 fn bd_at(in machine: M, id: u64) -> Bd {
