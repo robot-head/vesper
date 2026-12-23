@@ -21,15 +21,16 @@ const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 const NO_ENVIRONMENT: Str = "";
 const NO_INPUT: Str = "";
-// Makes the engine name the tests it declines, and why.
-const DECLINE_REASONS: Str = "VESPER_DECLINE_WHY=1";
 const TOTAL: Str = "total";
+const NOT_RUN: Str = "not_run";
 // `value == 7` and `value != 8` in the ghost-reading block.
 const GHOST_TESTS: u64 = 2;
 // The one test of the library package that reaches no foreign call.
 const PLAIN_TESTS: u64 = 1;
 const GHOST_READ_REFUSED: Str = "E1597";
-const LIBRARY_DECLINE: Str = "test_calls: a statically linked library";
+// The library package's tests with the one that calls the library, and that one.
+const LIBRARY_TESTS: u64 = 2;
+const LIBRARY_CALLERS: u64 = 1;
 
 const MANIFEST: Str = "[package]\nname = \"@test/ghost\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 const GHOST_READING: Str = "fn made() -> ghost u64 {\n    7\n}\n\ntest {\n    fn test_reads_ghost() -> bool {\n        let ghost value = made();\n        value == 7\n    }\n\n    fn test_sees_the_value() -> bool {\n        let ghost value = made();\n        value != 8\n    }\n}\n";
@@ -141,9 +142,34 @@ fn only_test_blocks_read_ghost_values(in compiler: Str, in scratch: Str) -> bool
         )
 }
 
-// Only `vesper build` links a statically linked library, so the evaluator declines the tests
-// that can reach one and runs the rest of the package.
-fn a_static_library_declines_only_its_callers(in compiler: Str, in scratch: Str) -> bool
+// The run reports `total` tests and the library's caller as not run, and passes when `passes`.
+fn skips(
+    in compiler: Str,
+    in dir: Str,
+    in words: Str,
+    total: u64,
+    passes: bool,
+    in what: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match vesper(in compiler, in dir, in words, in NO_ENVIRONMENT) {
+        Option::Some(output) => {
+            let report = printed(in output);
+            check_output(
+                succeeded(in output) == passes
+                    && is_u64(in report, in TOTAL, total)
+                    && is_u64(in report, in NOT_RUN, LIBRARY_CALLERS),
+                in what,
+                in output,
+            )
+        },
+        Option::None => check(false, in what),
+    }
+}
+
+// Only `vesper build` links a statically linked library, so the evaluator reports the
+// tests that can reach one as not run and runs the rest of the package. A run of such tests alone
+// fails, since it ran nothing.
+fn a_static_library_skips_only_its_callers(in compiler: Str, in scratch: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let dir = below(in scratch, in "linked");
     let d = dir.as_str();
@@ -155,13 +181,21 @@ fn a_static_library_declines_only_its_callers(in compiler: Str, in scratch: Str)
         && runs(in compiler, in d, in "test . --json", PLAIN_TESTS, in "package with no caller");
     alone
         && check(put(in d, in "src/calls.ves", in CALLING_TEST), in "calling test written")
-        && refuses(
+        && skips(
             in compiler,
             in d,
-            in "test .",
-            in DECLINE_REASONS,
-            in LIBRARY_DECLINE,
+            in "test . --json",
+            LIBRARY_TESTS,
+            true,
             in "package with a caller",
+        )
+        && skips(
+            in compiler,
+            in d,
+            in "test . --filter test_calls --json",
+            LIBRARY_CALLERS,
+            false,
+            in "the calling test on its own",
         )
         && runs(
             in compiler,
@@ -183,7 +217,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     };
     let dir = path(in scratch);
     let ghost = only_test_blocks_read_ghost_values(in compiler.as_str(), in dir.as_str());
-    let linked = a_static_library_declines_only_its_callers(in compiler.as_str(), in dir.as_str());
+    let linked = a_static_library_skips_only_its_callers(in compiler.as_str(), in dir.as_str());
     let _ = close(sink scratch);
     if ghost && linked {
         EXIT_PASSED
