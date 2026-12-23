@@ -2524,6 +2524,20 @@ impl Gen {
         n.kind == TyKind::Named && n.n == 1 && n.name == self.ctx.world.k.chunk_seq
     }
 
+    // Whether a closure may capture a value of type `t` taken `pass` as the
+    // address of its storage: an aggregate that owns memory, borrowed. Such a
+    // type is never `copy`, so the caller cannot replace the value while the
+    // closure holds it, and the closure lives no longer than the caller's frame.
+    // A copy aggregate is captured by value, which this path does not do.
+    fn body_borrowed_capture(inout self, t: u32, pass: u64) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        pass == PASS_IN
+            && self.body_lane(ty) == LANE_PRODUCT
+            && !self.body_is_slice(ty)
+            && type_needs_drop(inout self.ctx, ty)
+            && !contains_function(inout self.ctx.types, in self.ctx.world, ty)
+    }
+
     // A nested graph runs in this same native frame. A copy aggregate is
     // represented by a pointer to its frame storage, just like a handler
     // result. Keep owning data, captured function values and borrows out
@@ -2967,8 +2981,8 @@ impl Gen {
                     outer = self.program.op(inc(at));
                 }
             }
-            // The captured word is a scalar local of this graph, read as a
-            // local is.
+            // The captured word is a local of this graph, read as a local is:
+            // a scalar, or the address of a borrowed aggregate.
             let local = if outer == NONE64 {
                 NONE64
             } else {
@@ -2981,7 +2995,10 @@ impl Gen {
             let local_ty = n32(u64_at(in h.lty, local));
             let local_def = default_type(inout self.ctx.types, local_ty);
             let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
-            if !tag && !self.body_scalar_type(local_ty) {
+            if !tag
+                && !self.body_scalar_type(local_ty)
+                && !self.body_borrowed_capture(local_ty, u64_at(in ch.ppass, k))
+            {
                 return false;
             }
             // A capture the closure writes borrows the caller's scalar
@@ -3000,8 +3017,9 @@ impl Gen {
 
     // The words of `INST_CLOSURE_CALL` after its header (#5717) and its
     // operands, the call's arguments. False (the walk's) for any other
-    // shape than scalars: every capture, parameter and the result is a
-    // scalar word, the parameters are taken `in`, and the closure's graph
+    // shape: every capture is a scalar word or a borrowed aggregate
+    // (`body_borrowed_capture`), every parameter and the result is inline
+    // (`body_inline_type`), the parameters are taken `in`, and the closure's graph
     // holds no closure, handler or `Try`. Its calls are the request's nested
     // sites after this one.
     fn body_closure_call(
@@ -3039,6 +3057,7 @@ impl Gen {
                 && !(
                     if k < captured {
                         self.body_scalar_type(ty)
+                            || self.body_borrowed_capture(ty, u64_at(in ch.ppass, k))
                     } else {
                         self.body_inline_type(ty)
                     }
@@ -9610,6 +9629,15 @@ impl Gen {
                     let aliases = inc(i.a);
                     let n_aliases = self.program.op(aliases);
                     for ck in 0..captured {
+                        // A borrowed capture leaves its slot to this frame,
+                        // which frees it at each exit; a move of it is
+                        // refused below.
+                        if self.body_borrowed_capture(
+                            n32(u64_at(in ch.pty, ck)),
+                            u64_at(in ch.ppass, ck),
+                        ) {
+                            continue;
+                        }
                         let cname = u64_at(in ch.params, ck);
                         if word_in(in slots, cname) {
                             return self.drop_refused(DROP_INST);
