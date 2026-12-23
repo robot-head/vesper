@@ -1046,10 +1046,15 @@ const STATIC_LIBRARY: &str = r#"sys library Linked (
 const STATIC_LIBRARY_CALLER: &str =
     "pub fn count() -> u64 eff [Ffi[Linked]] {\n    Linked::linked_count()\n}";
 
-// Only `vesper build` links a statically linked library, so the evaluator
-// names the tests that reach one as not run and judges the rest of the package.
+const STATIC_LIBRARY_OBJECT: &str =
+    "#include <stdint.h>\nuint64_t linked_count(void) { return 1; }\n";
+const STATIC_LIBRARY_OBJECT_KEY: &str = "objects = [\"linked.c\"]\n";
+
+// Only `vesper build` links a statically linked library, so a test that calls
+// one runs as a built program. Without the object that provides the library the
+// build fails: the test is named as not run and the rest of the package is judged.
 #[test]
-fn a_static_library_leaves_only_the_tests_that_call_it_not_run() {
+fn a_static_library_test_runs_as_a_built_program() {
     let temp = Temp::new(&[
         ("Loom.toml", STATIC_LIBRARY_MANIFEST),
         ("linked.vsys", STATIC_LIBRARY),
@@ -1081,7 +1086,7 @@ fn a_static_library_leaves_only_the_tests_that_call_it_not_run() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("NOT RUN test_calls (it calls a statically linked library"),
+        text.contains("NOT RUN test_calls (the native build failed"),
         "{text}"
     );
     assert!(
@@ -1100,4 +1105,35 @@ fn a_static_library_leaves_only_the_tests_that_call_it_not_run() {
     let report = parse_json(&out);
     assert!(out.status.success(), "{report}");
     assert_eq!(report["total"], 1, "{report}");
+
+    fs::write(temp.path("linked.c"), STATIC_LIBRARY_OBJECT).unwrap();
+    fs::write(
+        temp.path("Loom.toml"),
+        format!("{STATIC_LIBRARY_MANIFEST}{STATIC_LIBRARY_OBJECT_KEY}"),
+    )
+    .unwrap();
+    let out = vesper(&temp.0, &["test", "."]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("PASS test_calls (built and run natively"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tests: 2 passed, 0 failed (0 file error(s))"),
+        "{text}"
+    );
+
+    fs::write(
+        temp.path("src/calls.ves"),
+        "use self::count;\n\ntest {\n    fn test_calls() -> bool eff [Ffi[Linked]] { count() == 2 }\n}\n",
+    )
+    .unwrap();
+    let out = vesper(&temp.0, &["test", "."]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("FAIL test_calls (the test returned false or `Err`"),
+        "{text}"
+    );
 }
