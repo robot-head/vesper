@@ -4587,7 +4587,7 @@ fn record(in hits: Atomic[u64], in done: Atomic[bool], n: u64) -> u64 {
 
 - *Mode:* `Shared[A]` is `affine`: a handle moves like any owned value, and `clone` makes another handle to the same block. `A` is `affine`, `portable` and `unordered`.
 - *Operations:* `Shared::new(sink value)` moves `value` into a new block, `clone(in self)` returns another handle, `strong_count(in self) -> u64` returns the number of handles, and `ptr_eq(in self, in other) -> bool` answers whether two handles name one block. The count is updated atomically.
-- *Access:* `match handle { Shared(value) => ... }` borrows the value through the handle. The match consumes nothing, and `value` is read-only: moving a non-copy part of it out is `E0305`, and writing it, with or without `match inout`, is refused. A `let` cannot unpack a handle (`E0827`).
+- *Access:* `match handle { Shared(value) => ... }` borrows the value through the handle. The match consumes nothing, and `value` is read-only: moving a non-copy part of it out is `E0305`, and writing it, with or without `match inout`, is refused. A `let` cannot unpack a handle (`E0827`). The match borrows the handle until it ends: an arm that moves, assigns or lends `inout` the handle it matched is refused (`E0301`), and so is a `match` whose result is a `Str` or `Slice` view of the value (`E0827`).
 - *Availability:* a program that names `Shared[...]` or `Shared::...` and declares no `Shared` of its own gets the type. Executables run it; the verified backend of #link(<ch-9>)[Chapter 10] does not.
 
 ```
