@@ -1,5 +1,5 @@
-// Maps anonymous memory and runs every accessor of `sys::memory`'s mapping over
-// it. The exit status is the number of the first check that fails, or 0.
+// Maps anonymous memory, runs every accessor of `sys::memory`'s mapping over
+// it, and reads it in place through its view. The exit status is the number of the first check that fails, or 0.
 use self::sys::memory::{MAP_ANONYMOUS, MAP_PRIVATE, MS_SYNC, PROT_READ, PROT_WRITE, Region};
 use self::sys::memory::{mmap, msync, munmap};
 
@@ -65,6 +65,41 @@ fn copies(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
     0
 }
 
+fn sum(in bytes: Slice[u8]) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..bytes.len() {
+        total = total +% widen_u64(bytes.try_get(i).unwrap_or(0));
+    }
+    total
+}
+
+// The view's slices read what the region's accessors wrote, and the region
+// comes back where it was.
+fn viewed(sink region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
+    let mut view = region.view();
+    let length = view.len();
+    let word = sum(in view.data[64..71]);
+    let _ = view.data.try_set(71, 33);
+    let mut back = view.unview();
+    let written = back.read_volatile_u8(71);
+    let size = back.len();
+    let released = match munmap(sink back) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if length != 4096 || size != 4096 {
+        16
+    } else if word != 742 {
+        17
+    } else if written != 33 {
+        18
+    } else if !released {
+        15
+    } else {
+        0
+    }
+}
+
 fn exercise(inout region: Region) -> i32 eff [Ffi[memory], Fail[RuntimeError]] {
     if region.len() != 4096 {
         return 7;
@@ -110,9 +145,11 @@ pub fn main() -> i32 eff [Ffi[memory]] {
         Result::Ok(_) => true,
         Result::Err(_) => false,
     };
-    let released = match munmap(sink region) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false,
+    let status = handle Fail[RuntimeError] in {
+        viewed(sink region)
+    } with {
+        return status => status,
+        raise(_, _) => 19,
     };
     if outcome != 0 {
         outcome
@@ -120,9 +157,7 @@ pub fn main() -> i32 eff [Ffi[memory]] {
         13
     } else if !synced {
         14
-    } else if !released {
-        15
     } else {
-        0
+        status
     }
 }
