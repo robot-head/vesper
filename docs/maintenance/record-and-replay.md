@@ -164,7 +164,9 @@ and field `pub`.
 
 A replay that no change can fail proves nothing. `mutants.json` beside a
 replay lists edits to the Vesper source: the `file`, a `from` text that occurs
-once, the replacement `to`, and the tests that must then fail (`fails`).
+once, the replacement `to`, and the tests that must then fail (`fails`). An edit to a file that one
+architecture builds, such as `stat-linux-x86_64.vsys`, names it in `arch` (`x86_64` or `aarch64`),
+and other hosts skip it.
 `aspect acceptance test-goldens` applies each edit, runs the named tests, and
 restores the file. A mutant counts as caught only when the failure is a
 mismatch, not exhausted fuel. The task kills a build, replay or mutant run that
