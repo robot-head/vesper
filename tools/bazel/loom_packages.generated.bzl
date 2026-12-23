@@ -400,6 +400,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-tee",
     "packages/vesper-tool-top",
     "packages/vesper-tool-traceparent",
+    "packages/vesper-tool-wasi-host",
     "packages/vesper-tour",
     "packages/vesper-unicode-tables",
     "packages/vesper-vasm",
