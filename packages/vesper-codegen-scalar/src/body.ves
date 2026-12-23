@@ -117,6 +117,8 @@ use super::box_drops::{
 };
 use super::fields::NODE_STR;
 use super::handlers::{
+    BIND_NAME,
+    BIND_PATTERN,
     CLOSURE_TARGET,
     CallSlots,
     FAIL_LABEL_SHIFT,
@@ -2996,12 +2998,13 @@ impl Gen {
             let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
             if !tag
                 && !self.body_scalar_type(local_ty)
-                && !self.body_borrowed_capture(
+                && !(self.body_borrowed_capture(
                     self.program.function(fi),
                     name,
                     local_ty,
                     u64_at(in ch.ppass, k),
                 )
+                    && self.body_closure_holds(self.program.function(self.fi), x, outer))
             {
                 return false;
             }
@@ -9638,19 +9641,30 @@ impl Gen {
                     let captured = ch.params.len() -% widen_u64(cnode.n);
                     let aliases = inc(i.a);
                     let n_aliases = self.program.op(aliases);
+                    // The slots this closure borrows, which its moves list
+                    // names when it is not lent where it is written.
+                    let mut held = self.take_words();
                     for ck in 0..captured {
                         // A borrowed capture leaves its slot to this frame,
                         // which frees it at each exit; a move of it is
                         // refused below.
                         let cname = u64_at(in ch.params, ck);
+                        let mut outer = cname;
+                        for j in 0..n_aliases {
+                            let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                            if self.program.op(at) == cname {
+                                outer = self.program.op(inc(at));
+                            }
+                        }
                         if self.body_borrowed_capture(
                             cf,
                             cname,
                             n32(u64_at(in ch.pty, ck)),
                             u64_at(in ch.ppass, ck),
                         )
-                            && !self.body_written(f, cname)
+                            && self.body_closure_holds(f, x, outer)
                         {
+                            held.push(outer);
                             continue;
                         }
                         if word_in(in slots, cname) {
@@ -9670,11 +9684,12 @@ impl Gen {
                         let n_moves = self.program.op(moves_at);
                         for k in 0..n_moves {
                             let mroot = self.program.op(add(inc(moves_at), k *% ALIAS_PAIR_WORDS));
-                            if word_in(in slots, mroot) {
+                            if word_in(in slots, mroot) && !word_in(in held, mroot) {
                                 return self.drop_refused(DROP_INST);
                             }
                         }
                     }
+                    self.recycle_words(sink held);
                 }
                 if i.op == Op::Handle {
                     self.handler_moved_names(i, inout refused);
@@ -10786,6 +10801,101 @@ impl Gen {
 
     // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
     // root, path and pass), which moves it out.
+    // Whether the value `v` of graph `f` is only lent (§4.2): called, or passed
+    // to a function-typed `in` parameter, which the callee cannot keep.
+    fn body_lent_value(inout self, f: FnRow, v: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call && i.op != Op::Indirect {
+                    continue;
+                }
+                if i.op == Op::Indirect && self.program.op(i.a) == v {
+                    return true;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if self.program.op(inc(at)) != v {
+                        continue;
+                    }
+                    if self.program.op(at) != PASS_IN {
+                        return false;
+                    }
+                    if i.op == Op::Indirect {
+                        return true;
+                    }
+                    let callee = self.body_function(n32(self.program.op(i.a)));
+                    if callee == NONE64 {
+                        return false;
+                    }
+                    let ch = self.body_header(self.program.function(callee));
+                    if k >= ch.pty.len() || u64_at(in ch.ppass, k) != PASS_IN {
+                        return false;
+                    }
+                    let param = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+                    return self.ctx.types.node(param).kind == TyKind::Fn;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the closure that the instruction `x` of graph `f` makes cannot
+    // outlive the value it borrows from the local `outer`: it is lent where it
+    // is written, or bound to a local that is only lent while `f` neither
+    // assigns nor moves `outer`.
+    fn body_closure_holds(inout self, f: FnRow, x: u64, outer: u64) -> bool {
+        let made = widen_u64(self.program.inst(x).dest);
+        if self.body_lent_value(f, made) {
+            return true;
+        }
+        if self.body_written(f, outer) || self.body_moved_out(f, outer) {
+            return false;
+        }
+        let mut name = NONE64;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Handle {
+                    return false;
+                }
+                if i.op == Op::Bind
+                    && self.program.op(i.a) == made
+                    && self.program.op(add(i.a, BIND_PATTERN)) == Pat::Bind
+                {
+                    name = self.program.op(add(i.a, BIND_NAME));
+                }
+            }
+        }
+        if name == NONE64 || self.body_written(f, name) {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Read
+                    && self.program.op(i.a) == name
+                    && !self.body_lent_value(f, widen_u64(i.dest))
+                {
+                    return false;
+                }
+                if i.op == Op::Closure {
+                    let aliases = inc(i.a);
+                    for j in 0..self.program.op(aliases) {
+                        let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                        if self.program.op(inc(at)) == name {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     // Whether graph `f` assigns to the local `name` or a field of it, which
     // frees what it held.
     fn body_written(in self, f: FnRow, name: u64) -> bool {
