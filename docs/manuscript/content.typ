@@ -1860,6 +1860,8 @@ fn main() -> i64 {
 ```
 ]
 
+An invocation in another module than its rule leaves the template's own names with the rule: an item a template names resolves in the declaring module, among that module's items, private ones included, and its imports. The caller needs no import for it, and an item of the caller with the same name does not capture it.
+
 Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro file to call sugar. The command preserves existing sugar declarations and their invocations in mixed source. Ordinary arguments use `expr_syntax` captures to preserve use-site evaluation. When checking the original expansion proves that an argument moves a non-copy caller place, the conversion writes `sink` before that argument and selects a rule with a `sink $name:place` capture. A declaration used with both kinds of argument receives both rule forms. The command writes the converted source to standard output after checking it.
 
 The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
