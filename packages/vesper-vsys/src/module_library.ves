@@ -17,6 +17,9 @@
 //   needs an error contract: the wrapper returns the error before the call
 //   when the bytes do not end in a NUL.
 // - `in s: CWStr`, the same for the UTF-16 units of a `CWStr`.
+// - `in v: CStrArray`, a `Slice[CStr]`, which C reads as an array of pointers
+//   ended by NULL. It needs an error contract: the wrapper returns the error
+//   before the call when a string does not end in its only NUL.
 // - `in`, `inout` or `out` pointer to an integer, or an `Option` of one.
 // - `in`, `inout` or `out` pointer to a `c struct` (see `module_wire`).
 //   The wrapper takes an `out` pointer as `out`, gives C a zeroed local and
@@ -107,6 +110,8 @@ const NEG_ERRNO_FLOOR: Str = "-4095";
 // arguments C cannot take: `EINVAL`, and Windows' `ERROR_INVALID_PARAMETER`.
 const COUNT_SUFFIX: Str = "__count";
 const BYTES_SUFFIX: Str = "__len";
+// A wrapper's local that joins the strings of a `CStrArray`.
+const LIST_SUFFIX: Str = "__list";
 // A wrapper's local `wire struct` of a `c struct` parameter, and the result it
 // holds while it writes the parameters back.
 const WIRE_SUFFIX: Str = "__wire";
@@ -582,6 +587,8 @@ copy enum Passing {
     PsSlice,
     PsCStr,
     PsCWStr,
+    // A `CStrArray`.
+    PsCStrArray,
     PsPointer,
     PsNullablePointer,
     // A pointer to a `c struct`.
@@ -727,6 +734,12 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
                 } else {
                     Passing::PsCStr
                 }
+            } else if kind == SysTypeKind::YtCStrArray {
+                if param.mode != SysMode::YmIn || coupled {
+                    Passing::PsRefused
+                } else {
+                    Passing::PsCStrArray
+                }
             } else if number && !coupled && kind == SysTypeKind::YtEnum {
                 Passing::PsEnum
             } else if number && !coupled && kind == SysTypeKind::YtFlags {
@@ -868,7 +881,7 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
                 !total
                     || (slice_total(in ir, fun, i) == 1
                         && length_limit(in ir, param.ty) == NO_LIMIT),
-            Passing::PsCStr | Passing::PsCWStr => !total,
+            Passing::PsCStr | Passing::PsCWStr | Passing::PsCStrArray => !total,
             // A refused call would drop a linear resource the wrapper owns.
             Passing::PsHandle | Passing::PsValue =>
                 !(param.mode == SysMode::YmSink
@@ -911,7 +924,8 @@ fn linear_handle(in ir: SysModuleIr, ty: u64) -> bool {
 fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
     for i in fun.params.start..fun.params.start +% fun.params.count {
         match passing(in ir, fun, i) {
-            Passing::PsCStr | Passing::PsCWStr | Passing::PsLength => return true,
+            Passing::PsCStr | Passing::PsCWStr | Passing::PsCStrArray | Passing::PsLength =>
+                return true,
             _ => (),
         }
     }
@@ -932,6 +946,7 @@ fn put_library_parameter(
         Passing::PsSlice
         | Passing::PsCStr
         | Passing::PsCWStr
+        | Passing::PsCStrArray
         | Passing::PsPointer
         | Passing::PsNullablePointer
         | Passing::PsStruct => true,
@@ -963,6 +978,8 @@ fn put_library_parameter(
         ),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
+        // The strings, each ended by its NUL, in one buffer.
+        Passing::PsCStrArray => put(inout text_out, "CStrList"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
         Passing::PsNullablePointer => {
             put(inout text_out, "Option[");
@@ -1819,6 +1836,12 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             },
             Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
             Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
+            Passing::PsCStrArray => {
+                put(inout text_out, "in ");
+                put_name(inout text_out, in ir, param.name);
+                put(inout text_out, LIST_SUFFIX);
+                put(inout text_out, ".as_slice()");
+            },
             Passing::PsEnum | Passing::PsFlags => {
                 let node = type_at(in ir, param.ty);
                 let from = Spelled::SpInteger(carrier_repr(carrier(in ir, node.item)));
@@ -1911,6 +1934,27 @@ fn put_c_strings(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) 
         put_name(inout text_out, in ir, param.name);
         put(inout text_out, BYTES_SUFFIX);
         put(inout text_out, " -% 1).unwrap_or(1) != 0");
+        put_refusal(inout text_out, in ir, fun);
+    }
+}
+
+// Joins the strings of each `CStrArray` into one buffer, after checking them.
+fn put_c_string_lists(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, index) {
+            Passing::PsCStrArray => (),
+            _ => continue,
+        }
+        let param = param_at(in ir, index);
+        put(inout text_out, "    let mut ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, LIST_SUFFIX);
+        put(inout text_out, ": ChunkSeq[u8] = ChunkSeq::new[u8]();\n    if !join_c_strs(in ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ", inout ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, LIST_SUFFIX);
+        put(inout text_out, ")");
         put_refusal(inout text_out, in ir, fun);
     }
 }
@@ -2226,13 +2270,31 @@ fn takes_c_strings(in ir: SysModuleIr, wide: bool) -> bool {
     false
 }
 
+// Whether a wrapper of `ir` takes a `CStrArray`.
+fn takes_c_string_lists(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsCStrArray => return true,
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
 // The imports of the `@vesper/ffi` names the wrappers of `ir` use.
 pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
     if returns_os_errors(in ir) {
         put(inout text_out, "use @vesper/ffi::OsError;\n");
     }
-    if takes_c_strings(in ir, false) || returns_c_strings(in ir, false) {
+    let lists = takes_c_string_lists(in ir);
+    if lists || takes_c_strings(in ir, false) || returns_c_strings(in ir, false) {
         put(inout text_out, "use @vesper/ffi::CStr;\n");
+    }
+    if lists {
+        put(inout text_out, "use @vesper/ffi::join_c_strs;\n");
     }
     if takes_c_strings(in ir, true) || returns_c_strings(in ir, true) {
         put(inout text_out, "use @vesper/ffi::CWStr;\n");
@@ -2277,7 +2339,8 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                 | Passing::PsStruct
                 | Passing::PsNullablePointer
                 | Passing::PsCStr
-                | Passing::PsCWStr => put(inout text_out, declared_mode(in ir, fun, j)),
+                | Passing::PsCWStr
+                | Passing::PsCStrArray => put(inout text_out, declared_mode(in ir, fun, j)),
                 Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
                 _ => (),
             }
@@ -2308,6 +2371,7 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                 ),
                 Passing::PsCStr => put(inout text_out, "CStr"),
                 Passing::PsCWStr => put(inout text_out, "CWStr"),
+                Passing::PsCStrArray => put(inout text_out, "Slice[CStr]"),
                 Passing::PsEnum | Passing::PsFlags => put_name(
                     inout text_out,
                     in ir,
@@ -2332,6 +2396,7 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
         put(inout text_out, "]] {\n");
         put_wire_locals(inout text_out, in ir, fun, in module);
         put_c_strings(inout text_out, in ir, fun);
+        put_c_string_lists(inout text_out, in ir, fun);
         put_lengths(inout text_out, in ir, fun);
         put_carriers(inout text_out, in ir, fun);
         if total {
