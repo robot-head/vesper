@@ -24,7 +24,7 @@ use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
-use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
+use @vesper/place-ir::codes::{Op, Pat, Term};
 use super::Gen;
 use super::blocks::layout;
 use super::body::{
@@ -1068,14 +1068,7 @@ impl Gen {
     ) -> bool {
         let f = self.program.function(fi);
         let mut h = self.body_header(f);
-        // A graph's drop schedule releases what each instruction holds if it
-        // leaves. A handler clause that discards its continuation leaves by
-        // another way, which releases nothing.
-        if !h.plain
-            || f.bc == 0
-            || !self.body_trailer_supported(f)
-            || (!self.body_no_trailer(f) && !self.body_handlers_resume())
-        {
+        if !h.plain || f.bc == 0 || !self.body_trailer_supported(f) {
             return self.handle_refused(HANDLE_NESTED_SHAPE);
         }
         let rl = self.body_lane(h.result);
@@ -2059,89 +2052,6 @@ impl Gen {
             }
         }
         false
-    }
-
-    // Whether no handler in scope can discard the computation it handles: no
-    // handler of `Fail`, and every effect handler's clauses resume.
-    fn body_handlers_resume(inout self) -> bool {
-        for k in 0..self.hstack.len() {
-            let entry = u64_at(in self.hstack, k);
-            if (entry & EFFECT_ENTRY) == 0 {
-                return false;
-            }
-            let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
-            for j in 0..r.op_n {
-                let op = self.handler_op(add(r.op_a, j));
-                let cont = self.op_pattern_name(op, op.pat_n -% 1);
-                if !self.body_clause_resumes(op.graph, cont) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    // Whether every path of clause graph `graph` calls its continuation
-    // `cont` before it returns and before anything that can fail.
-    fn body_clause_resumes(inout self, graph: u64, cont: u64) -> bool {
-        if graph == NO_GRAPH || graph >= self.program.fn_count() || cont == NO_LOCAL {
-            return false;
-        }
-        let f = self.program.function(graph);
-        let outer_fi = self.fi;
-        let outer_cont = self.bound_cont;
-        self.fi = graph;
-        self.bound_cont = cont;
-        // The blocks reached from the entry without a resumption, each once.
-        let mut reached = self.take_words();
-        reached.push(0);
-        let mut next: u64 = 0;
-        let mut resumes = true;
-        loop {
-            if !resumes || next >= reached.len() {
-                break;
-            }
-            let row = self.program.block(add(f.b0, u64_at(in reached, next)));
-            next = inc(next);
-            let mut resumed = false;
-            for j in 0..row.ic {
-                let inst = self.program.inst(add(row.i0, j));
-                if inst.op == Op::Indirect && self.resume_callee(inst) {
-                    resumed = true;
-                    break;
-                }
-                if inst.fallible != 0 {
-                    resumes = false;
-                    break;
-                }
-            }
-            if resumed {
-                continue;
-            }
-            if row.term == Term::Return {
-                resumes = false;
-            }
-            for at in row.ta..add(row.ta, row.tn) {
-                if self.program.tag(at) != Tag::Block {
-                    continue;
-                }
-                let target = self.program.op(at);
-                let mut seen = false;
-                for q in 0..reached.len() {
-                    if u64_at(in reached, q) == target {
-                        seen = true;
-                        break;
-                    }
-                }
-                if !seen {
-                    reached.push(target);
-                }
-            }
-        }
-        self.recycle_words(sink reached);
-        self.fi = outer_fi;
-        self.bound_cont = outer_cont;
-        resumes
     }
 
     // Whether the call at instruction `x` of graph `f` is the clause's tail:
