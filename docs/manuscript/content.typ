@@ -4153,7 +4153,7 @@ Under adversarial heap preconditioning, general-purpose allocators suffer up to 
 
 === 13.1 Core Memory, Region, and Cache-Layout Guarantees
 <ch-12-1>
-Global heap allocation requires `eff [Alloc]`. A region capability `eff [r: Region]` authorizes storage in `r` only. A missing heap capability is `E0401`, including in freestanding and `@realtime` code. Section 13.5 specifies which operations require it.
+Global heap allocation requires `eff [Alloc]`. The process supplies the heap, so the `main` of an executable or a script declares `Alloc` without handling it. A region capability `eff [r: Region]` authorizes storage in `r` only. A missing heap capability is `E0401`, including in freestanding and `@realtime` code. Section 13.5 specifies which operations require it.
 
 Region handles (`RegionBox[r, T]`) attach to lexical capability names in `Σ`. This avoids both allocator type parameters on containers and `'arena` lifetime annotations on structs, while preserving `linear` and `affine` destructor rules. Region checkpoints return `linear + lifo struct Watermark[r]` tokens so nested rewinds obey strict stack discipline (`E0315`). For cyclic structures, `SlotArena[r, V]` and `RegionRef[r, T]` provide zero-RC graph references mediated by `inout r`.
 
