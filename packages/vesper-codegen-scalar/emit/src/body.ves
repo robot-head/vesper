@@ -1078,6 +1078,12 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// The planner's mark on a float sub-operation or write operation of
+// `eff [ConstDenorm]` code (../src/body.ves).
+const FLOAT_FLUSH: u64 = 4294967296;
+// The smallest normal magnitudes, as bits.
+const F32_MIN_NORMAL_BITS: u32 = 8388608;
+const F64_MIN_NORMAL_BITS: u64 = 4503599627370496;
 
 // Sub-operations of `INST_CALL_BUILTIN`.
 const CB_BIT: u64 = 1;
@@ -2147,8 +2153,54 @@ fn emit_bitwise(inout b.{raw}: Builder, intr: u64, kind: u64, lhs: Value, rhs: V
     }
 }
 
-// `Codegen::float_unary` and float unary `-` (`denorm` is empty on plain bodies).
-fn emit_float_unary(inout b.{raw}: Builder, fun: u64, meta: u64, src: Value) -> Value {
+// A planned sub-operation without its FLOAT_FLUSH mark.
+fn unmarked(word: u64) -> u64 {
+    word & (FLOAT_FLUSH -% 1)
+}
+
+// `value` as a sub-operation marked `word` reads or writes it: a subnormal
+// float is zero of its sign. Values of other types are unchanged.
+fn flush_marked(inout b.{raw}: Builder, word: u64, value: Value) -> Value {
+    if (word & FLOAT_FLUSH) == 0 || is_invalid(value) {
+        return value;
+    }
+    let code = value_type(inout b, value).code;
+    if code != TyCode::F32 && code != TyCode::F64 {
+        return value;
+    }
+    let single = code == TyCode::F32;
+    let magnitude = ins_unary(inout b, Un::Fabs, value);
+    let smallest = if single {
+        ins_f32const(inout b, F32_MIN_NORMAL_BITS)
+    } else {
+        ins_f64const(inout b, F64_MIN_NORMAL_BITS)
+    };
+    let tiny = ins_fcmp(inout b, FloatCc::Lt, magnitude, smallest);
+    let zero = if single {
+        ins_f32const(inout b, 0)
+    } else {
+        ins_f64const(inout b, 0)
+    };
+    let signed_zero = ins_binary(inout b, Bin::Fcopysign, zero, value);
+    ins_select(inout b, tiny, signed_zero, value)
+}
+
+// `to_bits` and `from_bits`, which keep every bit pattern.
+fn reinterprets(fun: u64) -> bool {
+    fun == FUN_TO_BITS_F64
+        || fun == FUN_TO_BITS_F32
+        || fun == FUN_FROM_BITS_F64
+        || fun == FUN_FROM_BITS_F32
+}
+
+// `Codegen::float_unary` and float unary `-`, flushed when `word` is marked.
+fn emit_float_unary(inout b.{raw}: Builder, word: u64, meta: u64, src: Value) -> Value {
+    let fun = unmarked(word);
+    if fun != word && !reinterprets(fun) {
+        let operand = flush_marked(inout b, word, src);
+        let raw = emit_float_unary(inout b, fun, meta, operand);
+        return flush_marked(inout b, word, raw);
+    }
     if fun == FUN_FNEG {
         return ins_fneg(inout b, src);
     }
@@ -2277,6 +2329,12 @@ fn emit_float_binary(
     lhs0: Value,
     rhs0: Value,
 ) -> Value {
+    if unmarked(fb) != fb {
+        let left = flush_marked(inout b, fb, lhs0);
+        let right = flush_marked(inout b, fb, rhs0);
+        let raw = emit_float_binary(inout args, inout b, inout m, unmarked(fb), left, right);
+        return flush_marked(inout b, fb, raw);
+    }
     let lhs_var = temp(inout b, lhs0);
     let rhs_var = temp(inout b, rhs0);
     let lhs = use_var(inout b, lhs_var);
@@ -2338,6 +2396,12 @@ fn emit_float_binary(
 }
 
 fn emit_write_op(inout b.{raw}: Builder, wop: u64, old: Value, rhs: Value) -> Value {
+    if unmarked(wop) != wop {
+        let left = flush_marked(inout b, wop, old);
+        let right = flush_marked(inout b, wop, rhs);
+        let raw = emit_write_op(inout b, unmarked(wop), left, right);
+        return flush_marked(inout b, wop, raw);
+    }
     if wop == WOP_IADD {
         ins_iadd(inout b, old, rhs)
     } else if wop == WOP_ISUB {
@@ -9329,7 +9393,7 @@ impl Body {
             if is_invalid(raw) {
                 return false;
             }
-            if fun == FUN_FNEG {
+            if unmarked(fun) == FUN_FNEG {
                 coerce(inout b, raw, res_kind, self.optimize)
             } else {
                 let c1 = coerce(inout b, raw, res_kind, self.optimize);
@@ -9754,11 +9818,17 @@ impl Body {
             } else if cb == CB_WRAPPING_BIN {
                 emit_wide_binary(inout b, sub, a0, a1)
             } else if cb == CB_FMA {
-                ins_fma(inout b, a0, a1, a2)
-            } else if cb == CB_FMIN {
-                ins_binary(inout b, Bin::Fmin, a0, a1)
-            } else if cb == CB_FMAX {
-                ins_binary(inout b, Bin::Fmax, a0, a1)
+                let x0 = flush_marked(inout b, sub, a0);
+                let x1 = flush_marked(inout b, sub, a1);
+                let x2 = flush_marked(inout b, sub, a2);
+                let raw = ins_fma(inout b, x0, x1, x2);
+                flush_marked(inout b, sub, raw)
+            } else if cb == CB_FMIN || cb == CB_FMAX {
+                let x0 = flush_marked(inout b, sub, a0);
+                let x1 = flush_marked(inout b, sub, a1);
+                let which = if cb == CB_FMIN { Bin::Fmin } else { Bin::Fmax };
+                let raw = ins_binary(inout b, which, x0, x1);
+                flush_marked(inout b, sub, raw)
             } else if cb == CB_FLOAT_UNARY {
                 let raw = emit_float_unary(inout b, sub, meta, a0);
                 if is_invalid(raw) {
