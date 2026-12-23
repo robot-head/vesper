@@ -276,6 +276,42 @@ fn reversed(sink list: ChunkSeq[u32]) -> ChunkSeq[u32] {
     order
 }
 
+// Whether `b` does nothing but trap.
+fn is_trap_block(in f: Func, b: u32) -> bool {
+    let i = f.first_inst(b);
+    i != NONE && f.nparams(b) == 0 && f.inst(i).cat == Cat::Trap
+}
+
+// The tail-merging pass shares one trap block among the branches that reach
+// it, which can put it in both arms. Gives every branch to such a block a
+// copy of its own.
+fn unshare_traps(inout f: Func) {
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let t = f.last_inst(b);
+        if t != NONE {
+            for k in 0..w(f.ndests(t)) {
+                let d = f.dest_id(t, n32(k));
+                let target = f.dest(d).block;
+                if is_trap_block(in f, target) {
+                    let trap = f.first_inst(target);
+                    let srcloc = f.inst(trap).srcloc;
+                    let own = f.make_block();
+                    f.insert_block_after(own, b);
+                    let copy = f.clone_inst(trap);
+                    f.set_srcloc(copy, srcloc);
+                    f.append_inst(copy, own);
+                    f.set_dest_block(d, own);
+                }
+            }
+        }
+        b = f.next_block(b);
+    }
+}
+
 // The blocks reachable from `start` without entering `stop`, in reverse
 // postorder; `inside` marks them.
 fn region(in f: Func, start: u32, stop: u32, inout inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
@@ -1037,6 +1073,9 @@ pub fn split_scopes(
     if split {
         let marks = scan_marks(in f, names);
         let sites = sites_inner_first(in marks);
+        if !sites.is_empty() {
+            unshare_traps(inout f);
+        }
         for k in 0..sites.len() {
             let s = sites.try_get(k).unwrap_or(0);
             if !contains_site(in serial, s) {
