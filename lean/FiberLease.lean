@@ -1885,4 +1885,98 @@ end Vesper.FiberLease.EscrowRuntime
 
 end M3CByteHelpers
 
+namespace Vesper.FiberLease.EdgeCorrespondence
 
+/-- Lexical task exit edges covered by scheduler arrival accounting. -/
+inductive EdgeKind where
+  | normalReturn
+  | failAbort
+  | cancelAbort
+  deriving DecidableEq
+
+/-- A scheduler arrival tagged with its pending I/O operation ID, enclosing
+lexical scope ID, monotonic lease epoch, and linear owner disposition. -/
+structure EdgeArrival where
+  edge : EdgeKind
+  opId : Nat
+  scopeId : Nat
+  epoch : Nat
+  ownerTransferred : Bool
+  terminal : Bool
+  deriving DecidableEq
+
+def matchesExpected (expectedOp expectedScope expectedEpoch : Nat) (a : EdgeArrival) : Bool :=
+  decide (a.opId = expectedOp) && decide (a.scopeId = expectedScope) &&
+    decide (a.epoch = expectedEpoch) && a.ownerTransferred && a.terminal
+
+/-- Single-delivery admission over a batch of arrivals: accepts only the first
+matching terminal arrival and rejects stale epochs, wrong ops/scopes, or duplicates. -/
+def admitFirst (expectedOp expectedScope expectedEpoch : Nat) :
+    List EdgeArrival → Option EdgeArrival
+  | [] => none
+  | a :: rest =>
+      if matchesExpected expectedOp expectedScope expectedEpoch a then some a
+      else admitFirst expectedOp expectedScope expectedEpoch rest
+
+theorem edge_arrival_sound (expectedOp expectedScope expectedEpoch : Nat)
+    (arrivals : List EdgeArrival) (chosen : EdgeArrival)
+    (h : admitFirst expectedOp expectedScope expectedEpoch arrivals = some chosen) :
+    chosen ∈ arrivals ∧
+    chosen.opId = expectedOp ∧
+    chosen.scopeId = expectedScope ∧
+    chosen.epoch = expectedEpoch ∧
+    chosen.ownerTransferred = true ∧
+    chosen.terminal = true := by
+  induction arrivals with
+  | nil => simp [admitFirst] at h
+  | cons a rest ih =>
+      simp only [admitFirst] at h
+      split at h
+      · rename_i hm
+        injection h with eq
+        subst eq
+        simp only [matchesExpected, Bool.and_eq_true, decide_eq_true_eq] at hm
+        exact ⟨List.mem_cons_self, hm.1.1.1.1, hm.1.1.1.2, hm.1.1.2, hm.1.2, hm.2⟩
+      · obtain ⟨hMem, hOp, hSc, hEp, hOwner, hTerm⟩ := ih h
+        exact ⟨List.mem_cons_of_mem a hMem, hOp, hSc, hEp, hOwner, hTerm⟩
+
+theorem stale_or_wrong_scope_rejected (expectedOp expectedScope expectedEpoch : Nat)
+    (arrivals : List EdgeArrival)
+    (hNone : ∀ a ∈ arrivals,
+      a.opId ≠ expectedOp ∨ a.scopeId ≠ expectedScope ∨ a.epoch ≠ expectedEpoch ∨
+        a.ownerTransferred = false ∨ a.terminal = false) :
+    admitFirst expectedOp expectedScope expectedEpoch arrivals = none := by
+  induction arrivals with
+  | nil => rfl
+  | cons a rest ih =>
+      have ha := hNone a List.mem_cons_self
+      have hNotMatch : matchesExpected expectedOp expectedScope expectedEpoch a = false := by
+        simp only [matchesExpected, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+        rcases ha with hOp | hSc | hEp | hOwner | hTerm
+        · exact Or.inl (Or.inl (Or.inl (Or.inl hOp)))
+        · exact Or.inl (Or.inl (Or.inl (Or.inr hSc)))
+        · exact Or.inl (Or.inl (Or.inr hEp))
+        · exact Or.inl (Or.inr hOwner)
+        · exact Or.inr hTerm
+      simp only [admitFirst, hNotMatch, Bool.false_eq_true, ↓reduceIte]
+      exact ih (fun b hb => hNone b (List.mem_cons_of_mem a hb))
+
+/-- No exit edge is dropped: a batch holding a matching arrival, on any of the
+three edges, admits a matching arrival. -/
+theorem exit_edges_complete (opId scopeId epoch : Nat) (arrivals : List EdgeArrival)
+    (a : EdgeArrival) (mem : a ∈ arrivals)
+    (hMatch : matchesExpected opId scopeId epoch a = true) :
+    ∃ chosen, admitFirst opId scopeId epoch arrivals = some chosen ∧
+      matchesExpected opId scopeId epoch chosen = true := by
+  induction arrivals with
+  | nil => cases mem
+  | cons b rest ih =>
+      cases hb : matchesExpected opId scopeId epoch b with
+      | true => exact ⟨b, by simp [admitFirst, hb], hb⟩
+      | false =>
+          rcases List.mem_cons.mp mem with rfl | tail
+          · rw [hMatch] at hb
+            cases hb
+          · simpa [admitFirst, hb] using ih tail
+
+end Vesper.FiberLease.EdgeCorrespondence
