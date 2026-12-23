@@ -8,16 +8,6 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-bench:package"],
         ),
     ],
-    "crates/vesper-fiber-abi": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//crates/vesper-pulse/vesper:package",
-                "//packages/vesper-fiber-abi:package",
-            ],
-        ),
-    ],
     "crates/vesper-flux": [
         struct(
             name = "port_package",
@@ -140,7 +130,7 @@ LOOM_CRATES = {
         struct(
             name = "pulse_package",
             directory = "vesper/pulse",
-            deps = ["//crates/vesper-pulse/vesper:package"],
+            deps = ["//packages/vesper-pulse:package"],
             vsys = [
                 "clock-linux.vsys",
                 "clock-macos.vsys",
@@ -334,8 +324,8 @@ LOOM_CRATES = {
             name = "present_package",
             directory = "vesper/present",
             deps = [
-                "//crates/vesper-pulse/vesper:package",
                 "//packages/vesper-gpu-compute:package",
+                "//packages/vesper-pulse:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
@@ -351,7 +341,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis-vulkan:core_package",
                 "//crates/vesper-ignis-vulkan:device_package",
-                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-pulse:package",
             ],
             vsys = [
                 "ignis_host.vsys",
@@ -416,7 +406,7 @@ LOOM_CRATES = {
             directory = "vesper/stream",
             deps = [
                 "//crates/vesper-ignis-vulkan:scene_package",
-                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-pulse:package",
             ],
         ),
         struct(
@@ -425,7 +415,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis-vulkan:scene_package",
                 "//crates/vesper-ignis-vulkan:stream_package",
-                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-pulse:package",
                 "//packages/vesper-std/fs:package",
             ],
             vsys = ["libc.vsys"],
@@ -510,7 +500,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:shader_package",
                 "//crates/vesper-ignis:storage_package",
-                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-pulse:package",
                 "//packages/vesper-std/hash:package",
             ],
             vsys = [
@@ -524,7 +514,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:shader_package",
                 "//crates/vesper-ignis:windows_package",
-                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-pulse:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/hash:package",
@@ -575,51 +565,6 @@ LOOM_CRATES = {
         struct(
             name = "kit_package",
             directory = "vesper/kit",
-        ),
-    ],
-    "crates/vesper-pulse/vesper": [
-        struct(
-            name = "package",
-            directory = "",
-            vsys = [
-                "pulse-linux-aarch64.vsys",
-                "pulse-linux-x86_64.vsys",
-                "pulse-macos-aarch64.vsys",
-                "pulse-windows-x86_64.vsys",
-            ],
-        ),
-        struct(
-            name = "epoll_package",
-            directory = "epoll",
-            deps = ["//crates/vesper-pulse/vesper:package"],
-        ),
-        struct(
-            name = "kqueue_package",
-            directory = "kqueue",
-            deps = ["//crates/vesper-pulse/vesper:package"],
-        ),
-        struct(
-            name = "pool_package",
-            directory = "pool",
-            deps = [
-                "//crates/vesper-pulse/vesper:package",
-                "//crates/vesper-pulse/vesper:pool-sys_package",
-            ],
-        ),
-        struct(
-            name = "pool-sys_package",
-            directory = "pool-sys",
-            deps = ["//crates/vesper-pulse/vesper:package"],
-            vsys = [
-                "pool-linux.vsys",
-                "pool-macos.vsys",
-                "pool-windows.vsys",
-            ],
-        ),
-        struct(
-            name = "uring_package",
-            directory = "uring",
-            deps = ["//crates/vesper-pulse/vesper:package"],
         ),
     ],
     "crates/vesper-quarry": [

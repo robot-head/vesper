@@ -23,6 +23,13 @@ use @vesper/fiber-stack::{
     stack_guarantee_bytes,
 };
 use self::{fiber_main, first_frame, park, swap_stacks};
+use self::capture::{
+    capture_on_park,
+    capture_release,
+    capture_scheduler_at,
+    captured_extent,
+    captured_word,
+};
 
 /// What a start, resume or cancel reports.
 pub const KIND_PARKED: u64 = 1;
@@ -95,6 +102,8 @@ const MIN_STACK_PAGES: u64 = 4;
 const MAX_BYTES: u64 = 281474976710656;
 
 const WORD_BYTES: u64 = 8;
+/// The size of `Context` in asm/switch.vasm.
+const CONTEXT_BYTES: u64 = 192;
 /// What a relocation writes over the frame it leaves.
 pub const POISON_WORD: u64 = 0xDEAD_5EED_DEAD_5EED;
 const HALF_RANGE: u64 = 4294967296;
@@ -289,6 +298,11 @@ copy struct Stack {
 /// The reservation a stack of `stack_bytes` usable bytes takes (0 is the
 /// default), or the error.
 fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
+    // The context has to fit its page. A page size that is a power of two, and
+    // no larger than a fiber may be, keeps the sums below from wrapping.
+    if page < CONTEXT_BYTES || page > MAX_BYTES || (page & (page -% 1)) != 0 {
+        return Result::Err(ERROR_TOO_BIG);
+    }
     let bytes = if stack_bytes == 0 {
         DEFAULT_STACK_BYTES
     } else {
@@ -297,7 +311,7 @@ fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
     if bytes > MAX_BYTES {
         return Result::Err(ERROR_TOO_BIG);
     }
-    // A page size is a power of two, so masking with its negation rounds up.
+    // Masking with the negation of a power of two rounds up to it.
     let len = (bytes +% page -% 1) & (0 -% page);
     if len < MIN_STACK_PAGES *% page {
         return Result::Err(ERROR_STACK_TOO_SMALL);
@@ -575,6 +589,7 @@ pub fn fiber_create(
 }
 
 fn release_stack(record: Record) eff [Ffi[FiberSys]] {
+    capture_release(record.ctx);
     release(record.map, record.map_len);
 }
 
@@ -693,6 +708,42 @@ pub fn fiber_destroy(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys
     let _ = fibers.records.try_set(index, free_record());
     fibers.free.push(index);
     OK
+}
+
+/// Keep a copy of the scheduler's stack at each later park of a fiber, up to
+/// `scheduler_top`, the top of the stack that resumes it; 0 stops. Returns `OK`
+/// or `EINVAL`.
+pub fn fiber_capture_scheduler(in fibers: Fibers, handle: u64, scheduler_top: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_CREATED && record.phase != PHASE_PARKED {
+        return EINVAL;
+    }
+    if capture_scheduler_at(record.ctx, scheduler_top) {
+        OK
+    } else {
+        EINVAL
+    }
+}
+
+/// The scheduler's stack pointer and the length of the copy the last park of a
+/// parked fiber kept, both 0 without one.
+pub fn fiber_scheduler_extent(in fibers: Fibers, handle: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    captured_extent(record.ctx)
+}
+
+/// The word of that copy at byte `offset`, or 0 outside it.
+pub fn fiber_scheduler_word(in fibers: Fibers, handle: u64, offset: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return 0;
+    }
+    captured_word(record.ctx, offset)
 }
 
 /// One number about a fiber; see the `WORD_*` indices. An unknown handle
@@ -963,6 +1014,7 @@ pub fn entry_park(ctx: u64, depth: u64, op: u64, arg0: u64, arg1: u64) -> u64
     write_word(ctx +% AT_PARK_OP, op);
     write_word(ctx +% AT_PARK_ARG0, arg0);
     write_word(ctx +% AT_PARK_ARG1, arg1);
+    capture_on_park(ctx);
     let signal = park(ctx);
     if signal == 0 || read_word(ctx +% AT_RESUME_EVIDENCE) != identity {
         return NONE;
