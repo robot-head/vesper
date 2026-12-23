@@ -165,9 +165,12 @@ annotation of the `let` that takes the result. `vesper run`, `vesper test` and
 and refuse an object type that holds itself, as when a closure captures a
 function object of its own signature. `vesper run` also refuses them in a
 module with generators or `dyn Trait` objects. For lent closures
-(`[T-LentAbs]`), the checker judges capture overlap by root binding rather than by field path, the
-explicit capture clause is not parsed, and boxed capture sets in generic
-adapters (`E0324`) are not checked. `vesper build` refuses a struct that holds
+(`[T-LentAbs]`), the checker judges capture overlap by root binding rather than
+by field path, and the explicit capture clause is not parsed. A generic adapter can hold a callback
+lent to the function that builds it only in a single-file program, where the
+struct is bound by a `let` and only its fields are used; a use of the adapter
+itself is refused (`E0324`), and an adapter cannot hold a closure that
+captures a handler capability. `vesper build` refuses a struct that holds
 a function value in a field. It also refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
 closure, and a writing closure passed through a function value, all of which
