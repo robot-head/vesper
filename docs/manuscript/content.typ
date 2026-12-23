@@ -11402,8 +11402,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
     name.replace("_", "_\u{200b}").replace(".", ".\u{200b}"),
   ))
-  let status = if unchecked { (_unchecked-mark,) } else { () }
-  grid(columns: (22pt, 1fr), label, (status + citations).join(linebreak()))
+  grid(columns: (22pt, 1fr), label, citations.join(linebreak()))
 }
 #let _core = _matrix-citations.with("A.2", "MetatheoryAppendix", "Vesper.Metatheory")
 #let _modal = _matrix-citations.with("A.3", "VesperUnifiedTypeTheory", "Vesper.UnifiedTypeTheory")
