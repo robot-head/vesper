@@ -1,6 +1,7 @@
 """Verify the manuscript's source citations, published structure and PDF layout."""
 
 load("@std//hash.axl", "sha256")
+load("./lib/block-names.axl", "block_keys", "block_renames", "rename_blocks")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
 load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "AUDIT_THEOREM_LIMIT", "theorem_batches", "STANDARD_AXIOMS", "kernel_replay", "validate_report")
 load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
@@ -10540,7 +10541,8 @@ _FRAME_X86 = "packages/vesper-native-backend/src/x86_64.ves"
 _FRAME_RUNTIME = "packages/vesper-run/src/machine.ves"
 _FRAME_BYTES = "packages/vesper-codegen-freestanding/src/util.ves"
 _FRAME_INPUTS = [_FRAME_SCALAR, _FRAME_ARM, _FRAME_CFG, _FRAME_X86, _FRAME_RUNTIME, _FRAME_BYTES]
-_FRAME_SOURCE = "NativeFrames.ves"
+_FRAME_MODULE = "NativeFrames"
+_FRAME_SOURCE = _FRAME_MODULE + ".ves"
 _FRAME_REPORT = "NativeFrames.lean-report"
 _FRAME_ENTRIES = {
     "X": "frame_layout", "A": "arm_layout", "M": "header_slots", "P": "prefix_of",
@@ -11243,6 +11245,23 @@ pub fn main() -> i32 {
 }
 """
 
+# The block numbers that the proofs and the dependency lists cite.
+_BLOCK_TABLE = "packages/vesper-egraph/proofs/ResumeBlocks.json"
+_BLOCK_LOST_NOTICE = "%s: no extracted block computes what these did, so their proofs need work: %s\n"
+
+def _recorded_blocks(ctx, root, module):
+    return json.decode(ctx.std.fs.read_to_string(root + "/" + _BLOCK_TABLE))[module]
+
+def _stable_blocks(ctx, root, module, report, executable):
+    renames, lost = block_renames(_recorded_blocks(ctx, root, module), block_keys(report))
+    if lost:
+        ctx.std.io.stderr.write(_BLOCK_LOST_NOTICE % (module, " ".join(lost)))
+    head, omitted_mark, rest = rename_blocks(report, renames).partition(_REPORT_OMITTED)
+    omitted, totality_mark, tail = rest.partition(_REPORT_TOTALITY)
+    # The reporter lists omitted definitions in name order.
+    omitted = "".join([line + "\n" for line in sorted(omitted.splitlines())])
+    return head + omitted_mark + omitted + totality_mark + tail, rename_blocks(executable, renames)
+
 def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
     scalar, arm, cfg, x86, runtime, byte_util = [ctx.std.fs.read_to_string(root + "/" + src) for src in _FRAME_INPUTS]
     source = _frame_source(scalar, arm, cfg, machine, func)
@@ -11264,6 +11283,7 @@ def _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func):
         _require(fresh == capture(ctx, tool, args + ["--no-opt"], artifacts), "Native frame emission changed after optimization")
         outputs.append(fresh)
     executable, report = outputs
+    report, executable = _stable_blocks(ctx, root, _FRAME_MODULE, report, executable)
     ctx.std.fs.write(artifacts + "/" + _FRAME_REPORT, report)
     return _frame_module(report, executable)
 
@@ -11304,6 +11324,7 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     report = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE], artifacts)
     unoptimized = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE, "--no-opt"], artifacts)
     _require(report == unoptimized, "Continuation reports differ after optimization")
+    report, executable = _stable_blocks(ctx, root, _RESUME_MODULE, report, executable)
     ctx.std.fs.write(artifacts + "/" + _RESUME_REPORT, report)
     frames = _frame_extraction(ctx, root, artifacts, tool, prefix, machine, func)
     return _resume_module(report, executable) + frames
@@ -13400,7 +13421,24 @@ def _test_resume(ctx, root):
     ]:
         _require(mutation != runtime and not _resume_bound(mutation), "Accepted a changed resume path")
 
+# Two recorded blocks, then the same after a new block took number 1.
+def _fuel_block(name, body):
+    return "  noncomputable def «" + name + "$fuel» («$fuel» : Nat) := match «$fuel» with | 0 => d | (_root_.«Nat».«succ» «$fuel») => (" + body + ")\n"
+
+def _test_block_names():
+    loop = "let «$value3» := a; «$block_f_%s$fuel» («m» := «m») «$fuel» «$value3»"
+    recorded = block_keys(_fuel_block("$block_f_0", loop % "1") + _fuel_block("$block_f_1", "b"))
+    fresh = (_fuel_block("$block_f_0", loop.replace("value3", "value7") % "2") +
+             _fuel_block("$block_f_1", "c") + _fuel_block("$block_f_2", "b"))
+    renames, lost = block_renames(recorded, block_keys(fresh))
+    _require(not lost and renames == {("f", "0"): "0", ("f", "2"): "1", ("f", "1"): "3"}, "Blocks did not keep their numbers")
+    _require(rename_blocks("Vesper.$block_f_2\n«$block_f_1$fuel» «$block_g_2»", renames) ==
+             "Vesper.$block_f_1\n«$block_f_3$fuel» «$block_g_2»", "Renamed the wrong blocks")
+    _, lost = block_renames(recorded, block_keys(_fuel_block("$block_f_0", loop % "1") + _fuel_block("$block_f_1", "c")))
+    _require(lost == ["$block_f_1"], "A changed block passed for the recorded one")
+
 def _test(ctx):
+    _test_block_names()
     resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Method binding projection does not match the resolver")
     for original, changed in [
@@ -25192,4 +25230,36 @@ wal_evidence = task(
     kind = "wal-evidence", group = ["manuscript"],
     summary = "Match a WAL core Wasm build and replay the corresponding Lean proofs",
     implementation = _wal_evidence, args = {"tool_args": args.trailing_var_args(description = _WAL_USAGE)},
+)
+
+_BLOCK_RECORD_USAGE = "aspect manuscript record-blocks -- VESPER"
+
+# One line a function, in name and number order, so that a diff shows what moved.
+def _block_table(table):
+    modules = []
+    for module in sorted(table.keys()):
+        functions = []
+        for function in sorted(table[module].keys()):
+            blocks = table[module][function]
+            ordered = {number: blocks[number] for number in sorted(blocks.keys(), key = int)}
+            functions.append(json.encode(function) + ": " + json.encode(ordered))
+        modules.append(json.encode(module) + ": {\n" + ",\n".join(functions) + "\n}")
+    return "{\n" + ",\n".join(modules) + "\n}\n"
+
+def _record_blocks(ctx):
+    args = ctx.args.tool_args
+    if len(args) != 1:
+        ctx.std.process.exit(2, _BLOCK_RECORD_USAGE)
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "record-blocks-")
+    _resume_extraction(ctx, root, work, root_path(ctx.std.env.current_dir(), args[0]), [])
+    reports = [(_FRAME_MODULE, _FRAME_REPORT), (_RESUME_MODULE, _RESUME_REPORT)]
+    table = {module: block_keys(ctx.std.fs.read_to_string(work + "/" + report)) for module, report in reports}
+    ctx.std.fs.write(root + "/" + _BLOCK_TABLE, _block_table(table))
+    return 0
+
+record_blocks = task(
+    kind = "record-blocks", group = ["manuscript"],
+    summary = "Record the extracted block numbers that the proofs cite",
+    implementation = _record_blocks, args = {"tool_args": args.trailing_var_args(description = _BLOCK_RECORD_USAGE)},
 )
