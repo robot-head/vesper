@@ -6,6 +6,7 @@
 use self::module_ir::{SysModuleIr, SysScalar, resource_at, sentinel_at};
 use self::module_library::{put, put_name, put_number, put_sentinel};
 use self::module_memory::{
+    ADDRESS,
     LOAD_16,
     LOAD_32,
     LOAD_64,
@@ -16,7 +17,12 @@ use self::module_memory::{
     STORE_8,
     SWAP_32,
     SWAP_64,
+    UNVIEW,
+    VIEW,
 };
+
+// What the name of a mapping's view ends in.
+const VIEW_SUFFIX: Str = "View";
 
 // The two fields of a mapping's struct, and the prefix of the function that
 // makes an `Option` of one.
@@ -54,6 +60,7 @@ pub fn put_mapping_imports(inout text_out: ChunkSeq[u8]) {
         in SWAP_64,
         in "mem_cas_u64__(address: u64, expected: u64, value: u64)",
     );
+    put_import(inout text_out, in ADDRESS, in "mem_address__(nocapture in data: CData[u8])");
     put_import(
         inout text_out,
         in "memcpy",
@@ -64,6 +71,105 @@ pub fn put_mapping_imports(inout text_out: ChunkSeq[u8]) {
         in "memcpy",
         in "mem_write__(to: u64, nocapture in from: CData[u8], size: u64)",
     );
+}
+
+// The name of the view of the mapping at `item`, as the wrapper module has it.
+fn put_view_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, VIEW_SUFFIX);
+}
+
+// The same view as the library declares it: a mapping of bytes, whose names
+// are shared by every library of the program.
+fn put_library_view_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_view_name(inout text_out, in ir, item);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The library's view of the mapping at `item`, and the imports that make one
+// from an address and release it.
+pub fn put_view_imports(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    linear extern mapping ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "[u8];\n    @link_name(\"");
+    put(inout text_out, VIEW);
+    put(inout text_out, "\") fn mem_view_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(address: u64, length: u64) -> ForeignVal[Option[");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "[length]]];\n    @link_name(\"");
+    put(inout text_out, UNVIEW);
+    put(inout text_out, "\") fn mem_unview_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(sink view: ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ") -> ForeignVal[i32];\n");
+}
+
+// `view`, which turns the region into its view.
+fn put_view(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in module: Slice[u8]) {
+    put(
+        inout text_out,
+        "\n    // The region as a view, whose `data` is sliced to read it in place.\n",
+    );
+    put(inout text_out, "    pub fn view(sink self) -> ");
+    put_view_name(inout text_out, in ir, item);
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "], Fail[RuntimeError]] {\n        let ");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, " { base, byte_len } = self;\n        match ");
+    text_out.extend(in module);
+    put(inout text_out, "::mem_view_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(base, byte_len) {\n");
+    put(inout text_out, "            Option::Some(view) => view,\n");
+    put(
+        inout text_out,
+        "            Option::None => Fail::raise(RuntimeError::IndexOutOfBounds),\n",
+    );
+    put(inout text_out, "        }\n    }\n");
+}
+
+// The view of the mapping at `item` and `unview`, which turns it back.
+fn put_view_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "pub type ");
+    put_view_name(inout text_out, in ir, item);
+    put(inout text_out, " = ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ";\nimpl ");
+    put_library_view_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " {\n    pub fn len(in self) -> u64 {\n        self.data.len()\n    }\n");
+    put(inout text_out, "\n    // The region again, once nothing reads `data`.\n");
+    put(inout text_out, "    pub fn unview(sink self) -> ");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n        let byte_len = self.data.len();\n        let base = ");
+    text_out.extend(in module);
+    put(inout text_out, "::mem_address__(in self.data[0..byte_len]);\n        let _ = ");
+    text_out.extend(in module);
+    put(inout text_out, "::mem_unview_");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__(sink self);\n        ");
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, " { base, byte_len }\n    }\n}\n");
 }
 
 // The invalid addresses of the mapping at `item`: 0, which no region starts
@@ -336,5 +442,8 @@ pub fn put_mapping_declaration(
         "        let count = from.len();\n        let to = self.address__(byte_offset, count);\n        let _ = ",
     );
     text_out.extend(in module);
-    put(inout text_out, "::mem_write__(to, in from, count);\n    }\n}\n");
+    put(inout text_out, "::mem_write__(to, in from, count);\n    }\n");
+    put_view(inout text_out, in ir, item, in module);
+    put(inout text_out, "}\n");
+    put_view_declaration(inout text_out, in ir, item, in module);
 }
