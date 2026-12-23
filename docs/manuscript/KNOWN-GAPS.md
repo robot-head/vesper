@@ -311,10 +311,10 @@ packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
 `effective_capabilities` or `provenance`. `@vesper/loom-tuf` fetches over plain
 HTTP only, so it cannot reach an `https` registry.
 
-`vesper publish` is an offline gate over one source file: it builds no `.vpkg`
-archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
-login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+No tool uploads a package, and the release gates of `vesper publish` apply to one
+source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
+`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
