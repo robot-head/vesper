@@ -49,22 +49,12 @@ theorem within_frame_disjoint_at_any_base (a b : Address) (aWidth bWidth base : 
   simp [disjoint, same] at separate
   omega
 
-/-! ## Multi-Target Scheduler and Driver Frame, Lease, and Completion Admission -/
+/-! ## Frame, Lease, and Completion Admission -/
 
 def minPageBytes : Nat := 4096
 def stackAlignBytes : Nat := 16
 
-inductive TargetDriver where
-  | linuxIoUringX64
-  | linuxEpollX64
-  | linuxIoUringArm64
-  | linuxEpollArm64
-  | macosKqueueArm64
-  | windowsIocpX64
-  deriving DecidableEq, Repr
-
 structure DriverFrameReservation where
-  target : TargetDriver
   pageBytes : Nat
   guardBytes : Nat
   usableBytes : Nat
@@ -139,21 +129,5 @@ theorem single_delivery_completion_once (slot : LeaseSlot) (cqe : DriverCompleti
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
     exact ⟨hCond.1.2, hCond.2, rfl, by simp [matchCompletion]⟩
   · simp at hFirst
-
-theorem target_driver_supplies_valid_entry (t : TargetDriver) (r : DriverFrameReservation)
-    (slot : LeaseSlot) (opId : Nat) (cqe : DriverCompletion) (bytes : Nat) (after : LeaseSlot)
-    (hTarget : r.target = t)
-    (hFrame : admitTargetFrame r = true)
-    (hDeliver : matchCompletion (issueDriverLease slot opId) cqe = some (bytes, after)) :
-    r.target = t ∧
-    r.stackTop % stackAlignBytes = 0 ∧
-    (r.stackTop ≤ r.schedLow ∨ r.schedHigh ≤ r.baseAddr) ∧
-    cqe.opId = opId ∧
-    cqe.generation = slot.generation + 1 ∧
-    matchCompletion after cqe = none := by
-  obtain ⟨_, _, hAlign, hSep⟩ := admitted_frame_aligned_and_separated r hFrame
-  obtain ⟨hOp, hGen, _, hOnce⟩ :=
-    single_delivery_completion_once (issueDriverLease slot opId) cqe bytes after hDeliver
-  exact ⟨hTarget, hAlign, hSep, hOp, hGen, hOnce⟩
 
 end Vesper.RuntimeFrames

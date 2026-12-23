@@ -272,48 +272,6 @@ theorem backend_annotated_linear_exhaustion {BState : Type}
   refine ⟨annotated_linear_exhaustion typed closed lifted finished,
     annotated_exhaustion_per_kind typed closed lifted finished⟩
 
-structure MultiBackendSimulation (Sig : Nat → EffSig) where
-  WasmState : Type
-  X64State : Type
-  A64State : Type
-  Rv64State : Type
-  wasm : BackendSimulation Sig WasmState
-  x64 : BackendSimulation Sig X64State
-  a64 : BackendSimulation Sig A64State
-  rv64 : BackendSimulation Sig Rv64State
-
-theorem checked_ghost_no_runtime_leakage
-    {Sig : Nat → EffSig} {instrument : Instrumentation}
-    (state : State) :
-    ∃ drained : List CheckedGhost,
-      drained = [] ∧
-      AnnotatedSteps Sig instrument state [] ⟨state.runtime, drained⟩ :=
-  ⟨[], rfl, drain_annotations (Sig := Sig) (instrument := instrument) state⟩
-
-theorem checked_ghost_multi_backend_trace_preservation
-    {Sig : Nat → EffSig} (instrument : Instrumentation)
-    (mb : MultiBackendSimulation Sig)
-    {before : Conf}
-    {wBefore : mb.WasmState} {xBefore : mb.X64State}
-    {aBefore : mb.A64State} {rBefore : mb.Rv64State}
-    (rw : mb.wasm.R before wBefore)
-    (rx : mb.x64.R before xBefore)
-    (ra : mb.a64.R before aBefore)
-    (rr : mb.rv64.R before rBefore)
-    (pending : List CheckedGhost) (actions : List Act) :
-    ((∃ after, AnnotatedSteps Sig instrument ⟨before, pending⟩ actions ⟨after, []⟩) ↔
-      (∃ wAfter, mb.wasm.BSteps wBefore actions wAfter)) ∧
-    ((∃ after, AnnotatedSteps Sig instrument ⟨before, pending⟩ actions ⟨after, []⟩) ↔
-      (∃ xAfter, mb.x64.BSteps xBefore actions xAfter)) ∧
-    ((∃ after, AnnotatedSteps Sig instrument ⟨before, pending⟩ actions ⟨after, []⟩) ↔
-      (∃ aAfter, mb.a64.BSteps aBefore actions aAfter)) ∧
-    ((∃ after, AnnotatedSteps Sig instrument ⟨before, pending⟩ actions ⟨after, []⟩) ↔
-      (∃ rAfter, mb.rv64.BSteps rBefore actions rAfter)) :=
-  ⟨backend_erasure_trace_equivalence mb.wasm rw pending actions,
-   backend_erasure_trace_equivalence mb.x64 rx pending actions,
-   backend_erasure_trace_equivalence mb.a64 ra pending actions,
-   backend_erasure_trace_equivalence mb.rv64 rr pending actions⟩
-
 end Vesper.OperationalGhostBridge
 
 #print axioms Vesper.OperationalGhostBridge.ghost_step_keeps_runtime

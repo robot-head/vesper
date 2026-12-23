@@ -464,19 +464,6 @@ theorem emitted_abi_upgrade {old new : EmittedABI}
     intro v hv
     exact ⟨hBounds v hv, hAccess v hv⟩
 
-/-- Every export in a corresponding emitted ABI has an authenticated target and
-word size matching the release, and every emitted layout satisfies both packing
-bounds and aligned field access. -/
-theorem emitted_abi_layout_identity_authenticated {abi : EmittedABI}
-    (ok : AbiCorresponds abi) :
-    abi.target ≠ "" ∧ 0 < abi.wordBytes ∧
-    (∀ e ∈ abi.exports, Attested abi.limit e ∧ e.target = abi.target ∧ e.wordBytes = abi.wordBytes) ∧
-    (∀ v ∈ abi.layouts, LayoutBounds v ∧ FieldAccess abi.wordBytes abi.limit v) := by
-  have hBounds : ∀ v ∈ abi.layouts, LayoutBounds v := layout_bounds abi.layouts ok.2.2.2.2.1
-  have hAccess : ∀ v ∈ abi.layouts, FieldAccess abi.wordBytes abi.limit v :=
-    field_access abi.wordBytes abi.limit abi.layouts hBounds ok.2.2.2.2.2
-  exact ⟨ok.1, ok.2.1, ok.2.2.2.1, fun v hv => ⟨hBounds v hv, hAccess v hv⟩⟩
-
 /-- Exact passing-mode characterization: an export is passed by value iff its
 identity size fits in one word, and by pointer otherwise; compatible upgrades
 preserve this classification. -/

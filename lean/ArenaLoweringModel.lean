@@ -3,14 +3,13 @@ import Std
 /-!
 # Arena Lowering Model: Recursive SSA Misses, Sealing, Frame Liveness, and Dynamic Requests
 
-Models the three coupled Chapter 1 / Chapter 10 lowering invariants:
-1. Fuel-bounded recursive SSA predecessor resolution, common-value phi collapse,
-   and block-sealing integration inside local traversal.
-2. Initial entry reservation, 16-byte stack-base derivation across x86-64 and
-   AArch64 frames, and live register/spill scope preservation.
-3. Composition of allocator, register, and direct/general builder paths across
-   arbitrary static and address-dependent dynamic requests, preserving results,
-   byte charges, disjoint reservations, and alignment.
+A model of three lowering invariants. It is not extracted from the native
+backend.
+
+1. Fuel-bounded SSA predecessor resolution and common-value phi collapse.
+2. 16-byte stack-base derivation from an entry reservation, and spill bounds.
+3. Cursor, charge and alignment accounting for allocation requests whose size
+   and alignment depend on earlier addresses.
 -/
 
 namespace Vesper.ArenaLoweringModel
@@ -18,7 +17,7 @@ namespace Vesper.ArenaLoweringModel
 def frameAlignmentBytes : Nat := 16
 def wordAlignmentBytes : Nat := 8
 
-/-! ## 1. Recursive SSA Predecessor Misses and Block Sealing in Local Traversal -/
+/-! ## 1. Recursive SSA Predecessor Resolution -/
 
 structure SsaBlock where
   sealed : Bool
@@ -55,26 +54,71 @@ def resolveRec (cfg : Nat → SsaBlock) (selfSentinel : Nat) : Nat → Nat → N
                 | some common => some common
                 | none => lookupVar b.params var
 
-theorem recursive_miss_local_hit (cfg : Nat → SsaBlock) (sentinel fuel blk var val : Nat)
-    (hHit : lookupVar (cfg blk).defs var = some val) :
-    resolveRec cfg sentinel (fuel + 1) blk var = some val := by
-  simp [resolveRec, hHit]
+private theorem mapM_some_mono (f g : Nat → Option Nat)
+    (le : ∀ x v, f x = some v → g x = some v) :
+    ∀ (xs vs : List Nat), xs.mapM f = some vs → xs.mapM g = some vs := by
+  intro xs
+  induction xs with
+  | nil => intro vs h; simpa using h
+  | cons x rest ih =>
+    intro vs h
+    cases hx : f x with
+    | none => simp [List.mapM_cons, hx] at h
+    | some v =>
+      cases hr : rest.mapM f with
+      | none => simp [List.mapM_cons, hx, hr] at h
+      | some tail =>
+        simp [List.mapM_cons, hx, hr] at h
+        subst h
+        simp [List.mapM_cons, le x v hx, ih tail hr]
 
-theorem common_predecessor_collapses (selfParam v : Nat) (hne : v ≠ selfParam) :
-    collapseCommon selfParam [selfParam, v, v] = some v := by
-  have h2 : (v != selfParam) = true := bne_iff_ne.mpr hne
-  simp [collapseCommon, h2]
+/-- More fuel never changes a resolved value. -/
+theorem resolveRec_fuel_mono (cfg : Nat → SsaBlock) (sentinel : Nat) :
+    ∀ (fuel blk var val : Nat), resolveRec cfg sentinel fuel blk var = some val →
+      resolveRec cfg sentinel (fuel + 1) blk var = some val := by
+  intro fuel
+  induction fuel with
+  | zero => intro blk var val h; simp [resolveRec] at h
+  | succ n ih =>
+    intro blk var val h
+    rw [resolveRec] at h ⊢
+    split at h
+    · exact h
+    · split at h
+      · rename_i unsealed
+        rw [if_pos unsealed]
+        exact h
+      · rename_i isSealed
+        rw [if_neg isSealed]
+        split at h
+        · simp at h
+        · rename_i vals hvals
+          rw [mapM_some_mono _ (fun p => resolveRec cfg sentinel (n + 1) p var)
+            (fun p v hp => ih p var v hp) _ _ hvals]
+          exact h
 
-def sealBlock (b : SsaBlock) : SsaBlock :=
-  { b with sealed := true }
-
-def writeLocalDef (b : SsaBlock) (var val : Nat) : SsaBlock :=
-  { b with defs := (var, val) :: b.defs }
-
-theorem seal_in_local_traversal_preserves_defs (b : SsaBlock) (var val : Nat) :
-    lookupVar (sealBlock (writeLocalDef b var val)).defs var = some val ∧
-    (sealBlock (writeLocalDef b var val)).sealed = true := by
-  simp [sealBlock, writeLocalDef, lookupVar]
+/-- A collapsed phi stands for every incoming value other than itself. -/
+theorem collapseCommon_sound (selfParam v : Nat) (vals : List Nat)
+    (h : collapseCommon selfParam vals = some v) :
+    ∀ x ∈ vals, x ≠ selfParam → x = v := by
+  intro x mem ne
+  have other : x ∈ vals.filter (· != selfParam) :=
+    List.mem_filter.mpr ⟨mem, bne_iff_ne.mpr ne⟩
+  unfold collapseCommon at h
+  dsimp only at h
+  split at h
+  · rename_i empty
+    rw [empty] at other
+    cases other
+  · rename_i first rest eq
+    split at h
+    · rename_i same
+      cases h
+      rw [eq] at other
+      rcases List.mem_cons.mp other with rfl | tail
+      · rfl
+      · exact beq_iff_eq.mp (List.all_eq_true.mp same x tail)
+    · cases h
 
 /-! ## 2. Initial Entry Reservation, Liveness Scope, and Linked Stack Base -/
 
@@ -201,75 +245,40 @@ theorem stepAlloc_preserves_charge_and_alignment (st : ArenaState) (size align a
       refine ⟨hPos, hMod, hGe, rfl, hFits, rfl, ?_, ?_⟩ <;> omega
     · simp at hStep
 
-/-- Direct straight-line builder vs general block-builder lowering modes. -/
-inductive BuilderMode where
-  | directStraightLine
-  | generalCfg
-  deriving DecidableEq, Repr
-
-def lowerRequests (mode : BuilderMode) (reqs : List DynamicReq) (prior : List Nat)
+def lowerRequests (reqs : List DynamicReq) (prior : List Nat)
     (st : ArenaState) : Option (List Nat × ArenaState) :=
-  match mode, reqs with
-  | _, [] => some (prior, st)
-  | m, r :: rest =>
-      let sz := r.computeSize prior
-      let al := r.computeAlign prior
-      match stepAlloc st sz al with
+  match reqs with
+  | [] => some (prior, st)
+  | r :: rest =>
+      match stepAlloc st (r.computeSize prior) (r.computeAlign prior) with
       | none => none
-      | some (addr, st') => lowerRequests m rest (prior ++ [addr]) st'
+      | some (addr, st') => lowerRequests rest (prior ++ [addr]) st'
 
-theorem builder_modes_agree (reqs : List DynamicReq) (prior : List Nat) (st : ArenaState) :
-    lowerRequests .directStraightLine reqs prior st =
-      lowerRequests .generalCfg reqs prior st := by
-  induction reqs generalizing prior st with
-  | nil => rfl
-  | cons r rest ih =>
-      simp only [lowerRequests]
-      cases stepAlloc st (r.computeSize prior) (r.computeAlign prior) with
-      | none => rfl
-      | some pair => exact ih (prior ++ [pair.1]) pair.2
-
-theorem dynamic_lowering_composes_paths (reqs : List DynamicReq) (prior : List Nat)
-    (init final : ArenaState) (out : List Nat)
-    (hInit : init.charged = 0)
+/-- Over any sequence of address-dependent requests the cursor only advances,
+stays within the limit, and the charge equals the bytes consumed. -/
+theorem dynamic_lowering_accounts_charges (reqs : List DynamicReq) (prior out : List Nat)
+    (init final : ArenaState)
     (hFit : init.cursor ≤ init.limit)
-    (hRun : lowerRequests .generalCfg reqs prior init = some (out, final)) :
-    lowerRequests .directStraightLine reqs prior init = some (out, final) ∧
-    init.cursor ≤ final.cursor ∧
-    final.cursor ≤ init.limit ∧
-    final.charged = final.cursor - init.cursor := by
-  have hAgree : lowerRequests .directStraightLine reqs prior init = some (out, final) := by
-    rw [builder_modes_agree]
-    exact hRun
-  have hInv : ∀ (rs : List DynamicReq) (pr : List Nat) (s f : ArenaState) (o : List Nat),
-      s.cursor ≤ s.limit →
-      lowerRequests .generalCfg rs pr s = some (o, f) →
-      s.cursor ≤ f.cursor ∧ f.cursor ≤ s.limit ∧ f.limit = s.limit ∧
-        f.charged = s.charged + (f.cursor - s.cursor) := by
-    intro rs
-    induction rs with
-    | nil =>
-        intro pr s f o hsFit h
-        simp [lowerRequests] at h
-        obtain ⟨_, rfl⟩ := h
-        exact ⟨Nat.le_refl _, hsFit, rfl, by omega⟩
-    | cons r rest ih =>
-        intro pr s f o _ h
-        simp only [lowerRequests] at h
-        cases hStep : stepAlloc s (r.computeSize pr) (r.computeAlign pr) with
-        | none => simp [hStep] at h
-        | some pair =>
-            rw [hStep] at h
-            obtain ⟨_, _, hGe, hNext, hLim, hEqLim, hDiff, hChLe⟩ :=
-              stepAlloc_preserves_charge_and_alignment s (r.computeSize pr)
-                (r.computeAlign pr) pair.1 pair.2 hStep
-            have hPairFit : pair.2.cursor ≤ pair.2.limit := by omega
-            obtain ⟨hTailCur, hTailLim, hTailEqLim, hTailCh⟩ :=
-              ih (pr ++ [pair.1]) pair.2 f o hPairFit h
-            have hCurLe : s.cursor ≤ pair.2.cursor := by omega
-            refine ⟨Nat.le_trans hCurLe hTailCur, ?_, hTailEqLim.trans hEqLim, ?_⟩ <;> omega
-  obtain ⟨hCur, hLim, _, hCh⟩ := hInv reqs prior init final out hFit hRun
-  rw [hInit, Nat.zero_add] at hCh
-  exact ⟨hAgree, hCur, hLim, hCh⟩
+    (hRun : lowerRequests reqs prior init = some (out, final)) :
+    init.cursor ≤ final.cursor ∧ final.cursor ≤ init.limit ∧ final.limit = init.limit ∧
+      final.charged = init.charged + (final.cursor - init.cursor) := by
+  induction reqs generalizing prior init with
+  | nil =>
+      simp [lowerRequests] at hRun
+      obtain ⟨_, rfl⟩ := hRun
+      exact ⟨Nat.le_refl _, hFit, rfl, by omega⟩
+  | cons r rest ih =>
+      simp only [lowerRequests] at hRun
+      cases hStep : stepAlloc init (r.computeSize prior) (r.computeAlign prior) with
+      | none => simp [hStep] at hRun
+      | some pair =>
+          rw [hStep] at hRun
+          obtain ⟨_, _, hGe, hNext, hLim, hEqLim, hDiff, hChLe⟩ :=
+            stepAlloc_preserves_charge_and_alignment init (r.computeSize prior)
+              (r.computeAlign prior) pair.1 pair.2 hStep
+          have hPairFit : pair.2.cursor ≤ pair.2.limit := by omega
+          obtain ⟨hTailCur, hTailLim, hTailEqLim, hTailCh⟩ :=
+            ih (prior ++ [pair.1]) pair.2 hPairFit hRun
+          exact ⟨by omega, by omega, by omega, by omega⟩
 
 end Vesper.ArenaLoweringModel

@@ -181,53 +181,6 @@ theorem liveDebt_append (debt : List Nat) (xs ys : List FrameAction) :
     | abort => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
     | returnVal => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
 
-theorem liveDebt_latent_abort_requires_empty {debt : List Nat} {rest : List FrameAction}
-    (hne : debt ≠ []) :
-    liveDebt debt (.latentEffect true :: rest) = none := by
-  cases debt with
-  | nil => exact absurd rfl hne
-  | cons x xs => simp [liveDebt]
-
-theorem partitioned_container_exhaustion
-    {Sig : Nat → EffSig} {before after : Conf} {actions : List Act}
-    {ty : Ty} {mode : Mode} {row : Row}
-    (run : Steps Sig before actions after)
-    (typed : WT Sig before ty mode row)
-    (finished : Finished after ty mode)
-    {n : Nat} (elems : Fin n → Nat) (P : Fin n → Prop)
-    (hLeft : ∀ k : Fin n, P k → before.live (elems k) = some .hdl)
-    (hRight : ∀ k : Fin n, ¬ P k → Act.mint (elems k) ∈ actions) :
-    DiscardR after.live ∧
-    ∀ k : Fin n,
-      relCount (elems k) actions = 1 ∧
-      actions.count (.consume (elems k)) = 1 ∧
-      actions.count (.resume (elems k)) = 0 := by
-  apply container_exhaustion_model run typed finished elems
-  intro k
-  by_cases h : P k
-  · exact .inl (hLeft k h)
-  · exact .inr (hRight k h)
-
-theorem compiled_program_machine_theorem2
-    {Sig : Nat → EffSig} {BState : Type}
-    (sim : BackendSimulation Sig BState)
-    (ev : CompiledProgramEvidence Sig)
-    {bStart bEnd : BState}
-    (relStart : sim.R ev.before bStart)
-    (_bRun : sim.BSteps bStart (frameToActs ev.trace) bEnd) :
-    (∃ bAfter, sim.BSteps bStart (frameToActs ev.trace) bAfter ∧ sim.R ev.after bAfter) ∧
-    DiscardR ev.after.live ∧
-    (∀ id, Obligation ev.before.live (frameToActs ev.trace) id →
-      relCount id (frameToActs ev.trace) = 1) ∧
-    (∀ id, (ev.before.live id = some .hdl ∨ Act.mint id ∈ frameToActs ev.trace) →
-      (frameToActs ev.trace).count (.consume id) = 1 ∧
-      (frameToActs ev.trace).count (.resume id) = 0) ∧
-    (∀ id, (ev.before.live id = some (.kont .linear) ∨
-        Act.capture id .linear ∈ frameToActs ev.trace) →
-      (frameToActs ev.trace).count (.resume id) = 1 ∧
-      (frameToActs ev.trace).count (.consume id) = 0) :=
-  ⟨sim.forward relStart ev.steps, compiled_program_theorem2_bridge ev⟩
-
 end Vesper.LinearExhaustionBridge
 
 #print axioms Vesper.LinearExhaustionBridge.container_exhaustion_model

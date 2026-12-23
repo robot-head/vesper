@@ -714,31 +714,6 @@ theorem gen_cancel_frame_matches_cps
   exact gen_cancellation_skips_post_resumption handler hEnv env argument next state
     arg state' innerState before after cancelWork reason onCancel hOp hInner
 
-/-- Graded capture environment accounting: linear captures must be discharged
-exactly once, affine captures at most once, copy captures freely. -/
-structure CaptureLedger where
-  linearRemaining : Nat
-  linearDischarged : Nat
-  affineRemaining : Nat
-  copyCount : Nat
-  deriving DecidableEq
-
-def dischargeCapture (l : CaptureLedger) : CaptureLedger :=
-  { l with
-    linearRemaining := 0
-    linearDischarged := l.linearDischarged + l.linearRemaining
-    affineRemaining := 0 }
-
-/-- Discharging captured obligations at any terminal edge (value, abort, or
-scheduler cancellation) conserves linear mass with zero leak and zero duplication. -/
-theorem discharge_linear_once (l : CaptureLedger) :
-    let out := dischargeCapture l
-    out.linearRemaining = 0 ∧
-    out.affineRemaining = 0 ∧
-    out.linearDischarged = l.linearDischarged + l.linearRemaining ∧
-    out.copyCount = l.copyCount := by
-  simp [dischargeCapture]
-
 end Vesper.HandlerGrades.General
 
 #print axioms Vesper.HandlerGrades.General.gen_evaluator_matches_cps

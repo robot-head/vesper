@@ -325,12 +325,12 @@ structure CaptureSite where
   isMutableAlias : Bool
   deriving DecidableEq
 
-/-- Two captures are conflict-free if they live on different owners/bases,
-neither is a mutable alias, or their byte intervals are strictly disjoint. -/
+/-- Two captures are conflict-free if neither is a mutable alias, they have
+different owners, or their byte intervals are disjoint. Distinct owners stand
+for distinct allocations. -/
 def capturesCompatible (a b : CaptureSite) : Bool :=
   !(a.isMutableAlias || b.isMutableAlias) ||
     decide (a.ownerId ≠ b.ownerId) ||
-    decide (a.baseAddr ≠ b.baseAddr) ||
     decide (a.baseAddr + a.spanBytes ≤ b.baseAddr) ||
     decide (b.baseAddr + b.spanBytes ≤ a.baseAddr)
 
@@ -365,20 +365,19 @@ theorem accepted_suspension_alias_free (resolvedOwners : List Nat)
 theorem overlapping_mutable_alias_rejected (resolvedOwners : List Nat)
     (a b : CaptureSite)
     (hSameOwner : a.ownerId = b.ownerId)
-    (hSameBase : a.baseAddr = b.baseAddr)
     (hMut : a.isMutableAlias = true ∨ b.isMutableAlias = true)
-    (hPosA : 0 < a.spanBytes) (hPosB : 0 < b.spanBytes) :
+    (byte : Nat)
+    (hInA : a.baseAddr ≤ byte ∧ byte < a.baseAddr + a.spanBytes)
+    (hInB : b.baseAddr ≤ byte ∧ byte < b.baseAddr + b.spanBytes) :
     admitSuspension resolvedOwners [a, b] = false := by
+  have hOrMut : (a.isMutableAlias || b.isMutableAlias) = true := by
+    rcases hMut with ha | hb
+    · simp [ha]
+    · simp [hb]
+  have hNoLeft : ¬ (a.baseAddr + a.spanBytes ≤ b.baseAddr) := by omega
+  have hNoRight : ¬ (b.baseAddr + b.spanBytes ≤ a.baseAddr) := by omega
   have hCompat : capturesCompatible a b = false := by
-    simp only [capturesCompatible, hSameOwner, hSameBase, ne_eq, not_true_eq_false,
-      decide_false, Bool.or_false]
-    have hOrMut : (a.isMutableAlias || b.isMutableAlias) = true := by
-      rcases hMut with ha | hb
-      · simp [ha]
-      · simp [hb]
-    have hNoLeft : ¬ (b.baseAddr + a.spanBytes ≤ b.baseAddr) := by omega
-    have hNoRight : ¬ (b.baseAddr + b.spanBytes ≤ b.baseAddr) := by omega
-    simp [hOrMut, hNoLeft, hNoRight]
+    simp [capturesCompatible, hSameOwner, hOrMut, hNoLeft, hNoRight]
   simp [admitSuspension, pairwiseCompatible, hCompat]
 
 /-- Transitive custody across reaper detachment and completion: an active ticket
