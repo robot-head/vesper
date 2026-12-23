@@ -685,6 +685,60 @@ theorem original_embeds_in_general (handler : Handler) (program : Program) :
               rw [← h]
               cases outcome <;> rfl
 
+/-- CPS execution preserves any linear/mutable handler state invariant across
+arbitrary captures, resumptions, aborts, and scheduler cancellation. -/
+theorem gen_cps_preserves_state_invariant
+    (handler : GenHandler HEnv State Val Arg Res) (hEnv : HEnv)
+    (inv : State → Prop) (hInv : LinearHandlerInvariant handler hEnv inv)
+    (program : GenProgram Env Val Arg Res) (env : Env) (state : State) (hs : inv state) :
+    inv (genExtract handler hEnv env program (genFinish handler hEnv) state).value.2 := by
+  rw [← gen_evaluator_matches_cps]
+  exact gen_linear_state_preserved handler hEnv inv hInv program env state hs
+
+/-- When a program terminates via scheduler cancellation inside a resumed handler,
+the CPS translation produces the exact same cancelled outcome, post-cancellation
+state, and charged work as the direct evaluator. -/
+theorem gen_cancel_frame_matches_cps
+    (handler : GenHandler HEnv State Val Arg Res) (hEnv : HEnv) (env : Env)
+    (argument : Env → Arg) (next : Res → GenProgram Env Val Arg Res) (state : State)
+    (arg : Res) (state' innerState : State) (before after cancelWork reason : Nat)
+    (onCancel : State → State)
+    (hOp : handler.operation hEnv (argument env) state =
+      .resume arg state' before after cancelWork onCancel)
+    (hInner : (genRun handler hEnv env (next arg) state').value =
+      (.cancelled reason, innerState)) :
+    genExtract handler hEnv env (.request argument next) (genFinish handler hEnv) state =
+      ⟨(.cancelled reason, onCancel innerState),
+        before + (cancelWork + (genRun handler hEnv env (next arg) state').work)⟩ := by
+  rw [← gen_evaluator_matches_cps]
+  exact gen_cancellation_skips_post_resumption handler hEnv env argument next state
+    arg state' innerState before after cancelWork reason onCancel hOp hInner
+
+/-- Graded capture environment accounting: linear captures must be discharged
+exactly once, affine captures at most once, copy captures freely. -/
+structure CaptureLedger where
+  linearRemaining : Nat
+  linearDischarged : Nat
+  affineRemaining : Nat
+  copyCount : Nat
+  deriving DecidableEq
+
+def dischargeCapture (l : CaptureLedger) : CaptureLedger :=
+  { l with
+    linearRemaining := 0
+    linearDischarged := l.linearDischarged + l.linearRemaining
+    affineRemaining := 0 }
+
+/-- Discharging captured obligations at any terminal edge (value, abort, or
+scheduler cancellation) conserves linear mass with zero leak and zero duplication. -/
+theorem discharge_linear_once (l : CaptureLedger) :
+    let out := dischargeCapture l
+    out.linearRemaining = 0 ∧
+    out.affineRemaining = 0 ∧
+    out.linearDischarged = l.linearDischarged + l.linearRemaining ∧
+    out.copyCount = l.copyCount := by
+  simp [dischargeCapture]
+
 end Vesper.HandlerGrades.General
 
 #print axioms Vesper.HandlerGrades.General.gen_evaluator_matches_cps

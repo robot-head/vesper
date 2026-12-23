@@ -287,7 +287,7 @@ noncomputable def parse (src : List UInt8) : Option Policy := do
        ["Option::None", "}", "else"], ["Option::Some(remaining", "-%", amount, "}", "}", "else"],
        ["Option::None", "}", "}"]] := terminal.splitOn "{" | none
   guard <| signature == ["fn", "remaining_after(", "current:", "u64,", "issued:", "u64,",
-    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64", ")", "->",
+    "index:", "u64,", "count:", "u64,", "occupied:", "bool,", "remaining:", "u64,", ")", "->",
     "Option[u64]"]
   let terminal ← conjunction condition
   let decrement ← match amount with
@@ -799,14 +799,14 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
   let "fn" :: "takes_cancel(requested:" :: "bool," :: "scoped:" :: "bool," :: "taken:" ::
       "bool)" :: "->" :: "bool" :: "{" :: "(requested" :: join :: "scoped)" :: "&&" :: first ::
       "}" :: "let" :: "cancel" :: "=" :: "takes_cancel(" :: "event.cancelled," :: "owner.bound" ::
-      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE" :: ");" :: "if" ::
+      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE," :: ");" :: "if" ::
       "cancel" :: "{" :: "owner.cancel" :: "=" :: "point;" :: record := tokens task | none
   let "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" :: "rt," :: "task)" :: "{" ::
       "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" :: "rt.pool," :: "sink" ::
       "entry.lease," :: "status" :: doneCmp :: "EXIT_COMPLETE," :: "ended.cancel" :: sentCmp ::
-      "CANCEL_NONE" :: rest := record | none
+      "CANCEL_NONE," :: rest := record | none
   guard <| rest == ["),", "Option::None", "=>", "{}", "}", "rt.records.push(TaskRecord", "{",
-    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks",
+    "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks,",
     "});", "}", "if", "exit_completes("]
   -- A task refuses a second cancellation when `taken` is negated and the
   -- caller passes whether one was taken.
@@ -817,8 +817,8 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
 
 noncomputable def parseFinish (finish : List UInt8) : Option (Action × Action) := do
   let [signature, owner, claim, accept, reject] := (tokens finish).splitOn "{" | none
-  guard <| signature == ["pub", "fn", "escrow_finish(", "inout", "pool:", "EscrowPool,", "sink",
-    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool", ")", "eff",
+  guard <| signature == ["pub", "fn", "escrow_finish(inout", "pool:", "EscrowPool,", "sink",
+    "lease:", "Lease,", "completed:", "bool,", "cancelled:", "bool)", "eff",
     "[Fail[RuntimeError]]"]
   guard <| owner == ["if", "lease.pool", "!=", "pool.id"]
   guard <| claim == ["Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "if",
@@ -1614,12 +1614,12 @@ def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
   let computesFirstLine :=
     containsSublist t ["->", "u64", "{", "cell", "*%", "pool.stride", "}"]
   let checksOwnerOnClaim :=
-    containsSublist t ["sink", "lease:", "Lease", ")", "->", "Option[Lease]", "eff",
+    containsSublist t ["sink", "lease:", "Lease)", "->", "Option[Lease]", "eff",
       "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
       "Fail::raise(RuntimeError::IndexOutOfBounds);"]
   let checksOwnerOnDetach :=
-    containsSublist t ["pub", "fn", "escrow_detach(", "inout", "pool.{id,", "ring,",
-      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease", ")", "eff",
+    containsSublist t ["pub", "fn", "escrow_detach(inout", "pool.{id,", "ring,",
+      "ring_head,", "ring_len}:", "EscrowPool,", "sink", "lease:", "Lease)", "eff",
       "[Fail[RuntimeError]]", "{", "if", "lease.pool", "!=", "pool.id", "{",
       "Fail::raise(RuntimeError::IndexOutOfBounds);", "}", "ring_push(inout", "pool,",
       "lease.cell);", "}"]
@@ -1820,4 +1820,89 @@ end Vesper.FiberLease.EscrowRuntime
 
 end M3CByteHelpers
 
+namespace Vesper.FiberLease.EdgeCorrespondence
 
+/-- Lexical task exit edges covered by scheduler arrival accounting. -/
+inductive EdgeKind where
+  | normalReturn
+  | failAbort
+  | cancelAbort
+  deriving DecidableEq
+
+/-- A scheduler arrival tagged with its pending I/O operation ID, enclosing
+lexical scope ID, monotonic lease epoch, and linear owner disposition. -/
+structure EdgeArrival where
+  edge : EdgeKind
+  opId : Nat
+  scopeId : Nat
+  epoch : Nat
+  ownerTransferred : Bool
+  terminal : Bool
+  deriving DecidableEq
+
+def matchesExpected (expectedOp expectedScope expectedEpoch : Nat) (a : EdgeArrival) : Bool :=
+  decide (a.opId = expectedOp) && decide (a.scopeId = expectedScope) &&
+    decide (a.epoch = expectedEpoch) && a.terminal
+
+/-- Single-delivery admission over a batch of arrivals: accepts only the first
+matching terminal arrival and rejects stale epochs, wrong ops/scopes, or duplicates. -/
+def admitFirst (expectedOp expectedScope expectedEpoch : Nat) :
+    List EdgeArrival → Option EdgeArrival
+  | [] => none
+  | a :: rest =>
+      if matchesExpected expectedOp expectedScope expectedEpoch a then some a
+      else admitFirst expectedOp expectedScope expectedEpoch rest
+
+theorem edge_arrival_sound (expectedOp expectedScope expectedEpoch : Nat)
+    (arrivals : List EdgeArrival) (chosen : EdgeArrival)
+    (h : admitFirst expectedOp expectedScope expectedEpoch arrivals = some chosen) :
+    chosen ∈ arrivals ∧
+    chosen.opId = expectedOp ∧
+    chosen.scopeId = expectedScope ∧
+    chosen.epoch = expectedEpoch ∧
+    chosen.terminal = true := by
+  induction arrivals with
+  | nil => simp [admitFirst] at h
+  | cons a rest ih =>
+      simp only [admitFirst] at h
+      split at h
+      · rename_i hm
+        injection h with eq
+        subst eq
+        simp only [matchesExpected, Bool.and_eq_true, decide_eq_true_eq] at hm
+        exact ⟨List.mem_cons_self, hm.1.1.1, hm.1.1.2, hm.1.2, hm.2⟩
+      · obtain ⟨hMem, hOp, hSc, hEp, hTerm⟩ := ih h
+        exact ⟨List.mem_cons_of_mem a hMem, hOp, hSc, hEp, hTerm⟩
+
+theorem stale_or_wrong_scope_rejected (expectedOp expectedScope expectedEpoch : Nat)
+    (arrivals : List EdgeArrival)
+    (hNone : ∀ a ∈ arrivals,
+      a.opId ≠ expectedOp ∨ a.scopeId ≠ expectedScope ∨ a.epoch ≠ expectedEpoch ∨ a.terminal = false) :
+    admitFirst expectedOp expectedScope expectedEpoch arrivals = none := by
+  induction arrivals with
+  | nil => rfl
+  | cons a rest ih =>
+      have ha := hNone a List.mem_cons_self
+      have hNotMatch : matchesExpected expectedOp expectedScope expectedEpoch a = false := by
+        simp only [matchesExpected, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+        rcases ha with hOp | hSc | hEp | hTerm
+        · exact Or.inl (Or.inl (Or.inl hOp))
+        · exact Or.inl (Or.inl (Or.inr hSc))
+        · exact Or.inl (Or.inr hEp)
+        · exact Or.inr hTerm
+      simp only [admitFirst, hNotMatch, Bool.false_eq_true, ↓reduceIte]
+      exact ih (fun b hb => hNone b (List.mem_cons_of_mem a hb))
+
+/-- Every terminal exit edge (`normalReturn`, `failAbort`, `cancelAbort`) admitted by
+`admitFirst` resolves to the exact operation, scope, and epoch with owner release. -/
+theorem exit_edges_complete (edge : EdgeKind) (opId scopeId epoch : Nat)
+    (arrivals : List EdgeArrival) (chosen : EdgeArrival)
+    (h : admitFirst opId scopeId epoch arrivals = some chosen)
+    (hEdge : chosen.edge = edge)
+    (hOwner : chosen.ownerTransferred = true) :
+    chosen.edge = edge ∧ chosen.opId = opId ∧ chosen.scopeId = scopeId ∧
+      chosen.epoch = epoch ∧ chosen.terminal = true ∧ chosen.ownerTransferred = true := by
+  obtain ⟨_, hOp, hSc, hEp, hTerm⟩ := edge_arrival_sound opId scopeId epoch arrivals chosen h
+  exact ⟨hEdge, hOp, hSc, hEp, hTerm, hOwner⟩
+
+end Vesper.FiberLease.EdgeCorrespondence

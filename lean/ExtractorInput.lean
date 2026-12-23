@@ -42,4 +42,25 @@ theorem missing_functions_rejected (name : String) (fuel : Nat) (args : List Val
 #print axioms wrong_program_rejected
 #print axioms missing_functions_rejected
 
+theorem invocation_checked_pair {tree₁ tree₂ : Intake.J} {names₁ names₂ : List String}
+    {prog₁ prog₂ : Program}
+    (d₁ : decodeProgram ticketPatternDepth names₁ tree₁ = .ok prog₁)
+    (d₂ : decodeProgram ticketPatternDepth names₂ tree₂ = .ok prog₂)
+    (f₁ f₂ : Nat) (n₁ n₂ : String) (a₁ a₂ : List Value)
+    (w₁ w₂ : String → String → Bool) :
+    invokeInput tree₁ names₁ f₁ n₁ a₁ w₁ = .ok (invokeEmitted prog₁ f₁ n₁ a₁ w₁) ∧
+    invokeInput tree₂ names₂ f₂ n₂ a₂ w₂ = .ok (invokeEmitted prog₂ f₂ n₂ a₂ w₂) :=
+  ⟨invocation_checked d₁ f₁ n₁ a₁ w₁, invocation_checked d₂ f₂ n₂ a₂ w₂⟩
+
+/-- Connects any JSON-decoded accepted program simultaneously to block-level
+monadic `foldlM` execution and emitted whole-program invocation correspondence. -/
+theorem accepted_program_monadic_correspondence
+    {tree : Intake.J} {names : List String} {program : Program}
+    (decoded : decodeProgram ticketPatternDepth names tree = .ok program)
+    (fuel : Nat) (name : String) (args : List Value) (watch : String → String → Bool)
+    (inv : Invoke) (rows : List Instruction) (state : State) :
+    invokeInput tree names fuel name args watch = .ok (invokeEmitted program fuel name args watch) ∧
+    complete (block fuel inv rows state) = rows.foldlM (blockStep fuel inv) state :=
+  ⟨invocation_checked decoded fuel name args watch, block_correspondence fuel inv rows state⟩
+
 end Vesper.ExtractorSoundness

@@ -161,4 +161,31 @@ stale snapshot (2); the extractor rejects that case rather than emitting it. -/
 theorem lens_observes_resumed_writes : run (some whole) = (102020, 102) := by decide
 theorem snapshot_would_differ : run none = (2020, 102) := by decide
 
+/-- Scheduler cancellation discards the continuation and answers with the frame
+from the last synchronization while leaving user state untouched. -/
+def cancelWith {S W O A : Type} {m : Type → Type} [Monad m] (o : O) :
+    HandlerCPS (S × W) (O × W) m A :=
+  fun _ s => pure (o, s.2)
+
+theorem cancel_observes_last_sync {S W O A : Type} {m : Type → Type} [Monad m]
+    (w : W) (o : O) (k : A → S × W → m (O × W)) (s : S × W) :
+    (putFrame w >>= fun _ => (cancelWith o : HandlerCPS (S × W) (O × W) m A)) k s = pure (o, w) :=
+  rfl
+
+/-- Lawful monad lifting from a base monad `m` into `HandlerCPS S O m`. -/
+def liftCPS {S O A : Type} {m : Type → Type} [Monad m] (ma : m A) : HandlerCPS S O m A :=
+  fun k s => ma >>= fun a => k a s
+
+theorem liftCPS_pure {S O A : Type} {m : Type → Type} [Monad m] [LawfulMonad m] (a : A) :
+    liftCPS (S := S) (O := O) (pure a : m A) = (pure a : HandlerCPS S O m A) := by
+  funext k s
+  simp [liftCPS, Pure.pure]
+
+theorem liftCPS_bind {S O A B : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (ma : m A) (f : A → m B) :
+    liftCPS (S := S) (O := O) (ma >>= f) =
+      (liftCPS ma >>= fun a => liftCPS (f a)) := by
+  funext k s
+  simp [liftCPS, Bind.bind]
+
 end Vesper.EffectPlaces
