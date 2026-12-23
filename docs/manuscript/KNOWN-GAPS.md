@@ -167,7 +167,8 @@ function object of its own signature. `vesper run` also refuses them in a
 module with generators or `dyn Trait` objects. For lent closures
 (`[T-LentAbs]`), the checker judges capture overlap by root binding rather than by field path, the
 explicit capture clause is not parsed, and boxed capture sets in generic
-adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
+adapters (`E0324`) are not checked. `vesper build` refuses a struct that holds
+a function value in a field. It also refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
 closure, and a writing closure passed through a function value, all of which
 `vesper run` executes. The sequential extractor model is not
