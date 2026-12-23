@@ -997,3 +997,57 @@ test {
     );
     assert_eq!(String::from_utf8_lossy(&test.stdout).trim(), "7");
 }
+
+const STATIC_LIBRARY_MANIFEST: &str = "[package]\nname = \"@test/linked\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[Linked]\"]\nvsys = [\"linked.vsys\"]\n";
+const STATIC_LIBRARY: &str = r#"sys library Linked (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "vesper_test_linked",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn linked_count() -> ForeignVal[u64];
+}"#;
+const STATIC_LIBRARY_CALLER: &str =
+    "pub fn count() -> u64 eff [Ffi[Linked]] {\n    Linked::linked_count()\n}";
+
+// Only `vesper build` links a statically linked library, so the evaluator
+// declines the tests that can reach one and runs the rest of the package.
+#[test]
+fn a_static_library_declines_only_the_tests_that_can_call_it() {
+    let temp = Temp::new(&[
+        ("Loom.toml", STATIC_LIBRARY_MANIFEST),
+        ("linked.vsys", STATIC_LIBRARY),
+        ("src/lib.ves", STATIC_LIBRARY_CALLER),
+        (
+            "src/plain.ves",
+            "test {\n    fn test_plain() -> bool { true }\n}\n",
+        ),
+    ]);
+    let out = vesper(&temp.0, &["test", ".", "--json"]);
+    let report = parse_json(&out);
+    assert!(out.status.success(), "{report}");
+    assert_eq!(report["total"], 1, "{report}");
+
+    fs::write(
+        temp.path("src/calls.ves"),
+        "use self::count;\n\ntest {\n    fn test_calls() -> bool eff [Ffi[Linked]] { count() == 1 }\n}\n",
+    )
+    .unwrap();
+    // The engine names what it declined only when asked.
+    let out = support::vesper()
+        .current_dir(&temp.0)
+        .env("VESPER_DECLINE_WHY", "1")
+        .args(["test", "."])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("test_calls: a statically linked library"),
+        "{text}"
+    );
+
+    let out = vesper(&temp.0, &["test", ".", "--filter", "test_plain", "--json"]);
+    let report = parse_json(&out);
+    assert!(out.status.success(), "{report}");
+    assert_eq!(report["total"], 1, "{report}");
+}
