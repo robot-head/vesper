@@ -19,11 +19,17 @@
 // - `in s: CWStr`, the same for the UTF-16 units of a `CWStr`.
 // - `in`, `inout` or `out` pointer to an integer, or an `Option` of one.
 // - `in`, `inout` or `out` pointer to a `c struct` (see `module_wire`).
+// - `in`, `inout` or `sink` resource, whose carrier is a pointer-sized word with
+//   `invalid = 0` and no `drop` function. The library declares it as an
+//   `extern type` and the module exports the name. A result is an `Option`,
+//   `Validated` or `AssumeValid` of it; only an `Option` takes an error
+//   contract, whose predicate starts with `ret.is_none()`.
 // - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
 //   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
 //   length where C declares `n`. A length that several slices share, or that a
 //   type narrower than 64 bits holds, needs an error contract: the wrapper
 //   returns the error before the call when the lengths differ or do not fit.
+use self::module_check::reads_result;
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_eval::divide;
 use self::module_ir::{
@@ -49,6 +55,8 @@ use self::module_ir::{
     no_name,
     no_span,
     param_at,
+    resource_at,
+    sentinel_at,
     struct_at,
     type_at,
     variant_at,
@@ -157,6 +165,11 @@ copy enum Spelled {
     SpFlags(u64),
     // A `Validated` result of the `enum` at this index.
     SpValidEnum(u64),
+    // An `Option`, `Validated` or `AssumeValid` result of the resource at this
+    // index.
+    SpOptionHandle(u64),
+    SpValidHandle(u64),
+    SpAssumedHandle(u64),
     // Not a type the library takes.
     SpOther,
 }
@@ -171,7 +184,12 @@ fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
         Spelled::SpCBool => put(inout text_out, "bool"),
         Spelled::SpValidBool => put(inout text_out, "Result[bool, ForeignInvalid]"),
         // Spelled with their declaration's name (`put_result_type`).
-        Spelled::SpFlags(_) | Spelled::SpValidEnum(_) | Spelled::SpOther => (),
+        Spelled::SpFlags(_)
+        | Spelled::SpValidEnum(_)
+        | Spelled::SpOptionHandle(_)
+        | Spelled::SpValidHandle(_)
+        | Spelled::SpAssumedHandle(_)
+        | Spelled::SpOther => (),
     }
 }
 
@@ -184,6 +202,18 @@ fn put_result_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, spelled: Sp
             put_name(inout text_out, in ir, enum_at(in ir, item).name);
             put(inout text_out, ", ForeignInvalid]");
         },
+        Spelled::SpValidHandle(item) => {
+            put(inout text_out, "Result[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, ", ForeignInvalid]");
+        },
+        Spelled::SpOptionHandle(item) => {
+            put(inout text_out, "Option[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, "]");
+        },
+        Spelled::SpAssumedHandle(item) =>
+            put_name(inout text_out, in ir, resource_at(in ir, item).name),
         other => put_spelled(inout text_out, other),
     }
 }
@@ -278,7 +308,19 @@ fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
             match inner.kind {
                 SysTypeKind::YtBool => Spelled::SpValidBool,
                 SysTypeKind::YtEnum => Spelled::SpValidEnum(inner.item),
+                SysTypeKind::YtResource if handle_resource(in ir, inner.item) =>
+                    Spelled::SpValidHandle(inner.item),
                 _ => Spelled::SpOther,
+            }
+        },
+        SysTypeKind::YtOption | SysTypeKind::YtAssumeValid => {
+            let inner = type_at(in ir, node.inner);
+            if inner.kind != SysTypeKind::YtResource || !handle_resource(in ir, inner.item) {
+                Spelled::SpOther
+            } else if node.kind == SysTypeKind::YtOption {
+                Spelled::SpOptionHandle(inner.item)
+            } else {
+                Spelled::SpAssumedHandle(inner.item)
             }
         },
         _ => wrapper_type(in ir, ty),
@@ -356,8 +398,11 @@ fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
         // The library validates the word of a `Validated[bool]`.
         _ => match result_type(in ir, fun.result) {
             Spelled::SpValidBool => Spelled::SpBool,
-            // The library's `enum` is spelled by name.
+            // The library's `enum` and `extern type`s are spelled by name.
             Spelled::SpValidEnum(item) => Spelled::SpValidEnum(item),
+            Spelled::SpOptionHandle(item) => Spelled::SpOptionHandle(item),
+            Spelled::SpValidHandle(item) => Spelled::SpValidHandle(item),
+            Spelled::SpAssumedHandle(item) => Spelled::SpAssumedHandle(item),
             _ => library_type(in ir, word_type(fun)),
         },
     }
@@ -486,6 +531,8 @@ copy enum Passing {
     PsNullablePointer,
     // A pointer to a `c struct`.
     PsStruct,
+    // A resource, held as an `extern type`.
+    PsHandle,
     PsRefused,
 }
 
@@ -569,6 +616,17 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
         let integer = type_at(in ir, param.ty).kind == SysTypeKind::YtInteger;
         return if number && integer && !coupled && takes(library_type(in ir, param.ty)) {
             Passing::PsLength
+        } else {
+            Passing::PsRefused
+        };
+    }
+    let declared = type_at(in ir, param.ty);
+    if declared.kind == SysTypeKind::YtResource {
+        let lent = param.mode == SysMode::YmIn
+            || param.mode == SysMode::YmInout
+            || param.mode == SysMode::YmSink;
+        return if lent && !coupled && handle_resource(in ir, declared.item) {
+            Passing::PsHandle
         } else {
             Passing::PsRefused
         };
@@ -671,7 +729,12 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
     // `Validated` result.
     if fun.contract != SysErrorContract::YeTotal {
         match result_type(in ir, fun.result) {
-            Spelled::SpCBool | Spelled::SpValidBool | Spelled::SpValidEnum(_) => return false,
+            Spelled::SpCBool
+            | Spelled::SpValidBool
+            | Spelled::SpValidEnum(_)
+            | Spelled::SpValidHandle(_)
+            | Spelled::SpAssumedHandle(_) => return false,
+            Spelled::SpOptionHandle(_) => return splits_on_none(in ir, fun),
             _ => (),
         }
     }
@@ -712,6 +775,11 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
                     || (slice_total(in ir, fun, i) == 1
                         && length_limit(in ir, param.ty) == NO_LIMIT),
             Passing::PsCStr | Passing::PsCWStr => !total,
+            // A refused call would drop a linear resource the wrapper owns.
+            Passing::PsHandle =>
+                !(param.mode == SysMode::YmSink
+                    && linear_handle(in ir, param.ty)
+                    && refuses_calls(in ir, fun)),
             _ => true,
         };
         if !mountable {
@@ -740,6 +808,21 @@ fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
     link
 }
 
+fn linear_handle(in ir: SysModuleIr, ty: u64) -> bool {
+    resource_at(in ir, type_at(in ir, ty).item).modality.linear
+}
+
+// Whether a wrapper returns an error before the call for some arguments.
+fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, i) {
+            Passing::PsCStr | Passing::PsCWStr | Passing::PsLength => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
 // Parameter `index` as the library declares it.
 fn put_library_parameter(
     inout text_out: ChunkSeq[u8],
@@ -763,6 +846,10 @@ fn put_library_parameter(
         put(inout text_out, "nocapture ");
         put(inout text_out, lend(param));
     }
+    match kind {
+        Passing::PsHandle => put(inout text_out, handle_mode(param)),
+        _ => (),
+    }
     put_name(inout text_out, in ir, param.name);
     put(inout text_out, ": ");
     match kind {
@@ -773,6 +860,8 @@ fn put_library_parameter(
         },
         Passing::PsStruct =>
             put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
+        Passing::PsHandle =>
+            put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
@@ -810,6 +899,17 @@ fn put_library_function(
     put(inout text_out, ") -> ForeignVal[");
     match library_result(in ir, fun) {
         Spelled::SpValidEnum(item) => put_wire_enum(inout text_out, in ir, item, in module),
+        Spelled::SpValidHandle(item) => put_handle_name(inout text_out, in ir, item, in module),
+        Spelled::SpOptionHandle(item) => {
+            put(inout text_out, "Option[");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
+        },
+        Spelled::SpAssumedHandle(item) => {
+            put(inout text_out, "NonNull[");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
+        },
         spelled => put_spelled(inout text_out, spelled),
     }
     put(inout text_out, "]");
@@ -931,6 +1031,153 @@ fn put_wire_locals(
     }
 }
 
+// The `extern type` the library gives the resource at `item`.
+fn put_handle_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+// The mode a resource parameter is passed in.
+fn handle_mode(param: SysParameter) -> Str {
+    if param.mode == SysMode::YmSink {
+        "sink "
+    } else {
+        lend(param)
+    }
+}
+
+// Whether the resource at `item` is an `extern type`: a pointer-sized word
+// whose only invalid value is 0, with no `drop` function (#9592).
+fn handle_resource(in ir: SysModuleIr, item: u64) -> bool {
+    let resource = resource_at(in ir, item);
+    let word = match type_at(in ir, resource.ty).scalar {
+        SysScalar::YcUsize | SysScalar::YcU64 | SysScalar::YcIsize | SysScalar::YcI64 => true,
+        _ => false,
+    };
+    word
+        && !resource.mapping
+        && !resource.below
+        && resource.sentinels.count == 1
+        && sentinel_at(in ir, resource.sentinels.start).value.magnitude == 0
+        && resource.drop_fn == SYS_NONE
+}
+
+// Whether a function takes or returns the resource at `item`.
+fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
+    if !handle_resource(in ir, item) {
+        return false;
+    }
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        match result_type(in ir, fun.result) {
+            Spelled::SpOptionHandle(found)
+            | Spelled::SpValidHandle(found)
+            | Spelled::SpAssumedHandle(found) =>
+                if found == item
+            {
+                return true;
+            },
+            _ => (),
+        }
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            let node = type_at(in ir, param_at(in ir, j).ty);
+            if node.kind == SysTypeKind::YtResource && node.item == item {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `extern type H__module`.
+fn put_handle_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    put(
+        inout text_out,
+        if resource.modality.linear {
+            "    linear "
+        } else {
+            "    affine "
+        },
+    );
+    put(inout text_out, "extern type ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, ";\n");
+}
+
+// The predicate of an `Option` result's error contract beside `ret.is_none()`:
+// `SYS_NONE` when it is the whole predicate. `Option::None` when the predicate
+// does not start with it, or reads the result again.
+fn beside_none(in ir: SysModuleIr, when: u64) -> Option[u64] {
+    let node = expr_at(in ir, when);
+    if asks_none(in ir, when) {
+        return Option::Some(SYS_NONE);
+    }
+    if node.kind != SysExprKind::YxAnd
+        || !asks_none(in ir, node.lhs)
+        || reads_result(in ir, node.rhs)
+    {
+        return Option::None;
+    }
+    Option::Some(node.rhs)
+}
+
+// Whether the expression is `ret.is_none()`.
+fn asks_none(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    node.kind == SysExprKind::YxIsNone && named(in ir, node.name, in RESULT_NAME)
+}
+
+// Whether the error contract of a function returning an `Option` of a resource
+// can take the result apart: the error is one of the `None` results.
+fn splits_on_none(in ir: SysModuleIr, fun: SysFun) -> bool {
+    if !reads_errno(fun.contract) {
+        return false;
+    }
+    match beside_none(in ir, fun.when) {
+        Option::Some(rest) => {
+            let mut predicate = ChunkSeq::new[u8]();
+            rest == SYS_NONE || put_predicate(inout predicate, in ir, fun, rest)
+        },
+        Option::None => false,
+    }
+}
+
+// The rest of the body of a wrapper returning `Result[Option[H], OsError]`.
+fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    put(inout text_out, "    match ");
+    put(inout text_out, RESULT_LOCAL);
+    put(inout text_out, " {\n        Option::Some(");
+    put(inout text_out, VALUE_LOCAL);
+    put(inout text_out, ") => Result::Ok(Option::Some(");
+    put(inout text_out, VALUE_LOCAL);
+    put(inout text_out, ")),\n        Option::None => ");
+    let rest = beside_none(in ir, fun.when).unwrap_or(SYS_NONE);
+    if rest != SYS_NONE {
+        put(inout text_out, "if ");
+        let _ = put_predicate(inout text_out, in ir, fun, rest);
+        put(inout text_out, " {\n            ");
+    }
+    put(inout text_out, "Result::Err(OsError { code: ");
+    put(inout text_out, CODE_LOCAL);
+    put(inout text_out, " })");
+    if rest != SYS_NONE {
+        put(inout text_out, "\n        } else {\n            Result::Ok(Option::None)\n        }");
+    }
+    put(inout text_out, ",\n    }\n");
+}
+
 // The library of the module `module`: empty when it declares no function.
 pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     eff [Fail[ModuleError]] {
@@ -953,6 +1200,11 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     for item in 0..ir.enums.len() {
         if validates_enum(in ir, item) {
             put_wire_enum_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for item in 0..ir.resources.len() {
+        if uses_resource(in ir, item) {
+            put_handle_declaration(inout text_out, in ir, item, in module);
         }
     }
     for item in 0..ir.structs.len() {
@@ -1015,6 +1267,10 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsStruct => {
                 put(inout text_out, lend(param));
                 put_wire_local(inout text_out, in ir, param.name);
+            },
+            Passing::PsHandle => {
+                put(inout text_out, handle_mode(param));
+                put_name(inout text_out, in ir, param.name);
             },
             Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
             Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
@@ -1288,6 +1544,13 @@ fn put_checked_body(
         put(inout text_out, WORD_LOCAL);
         put(inout text_out, ");\n");
     }
+    match ok_type(in ir, fun) {
+        Spelled::SpOptionHandle(_) => {
+            put_split_on_none(inout text_out, in ir, fun);
+            return;
+        },
+        _ => (),
+    }
     put(inout text_out, "    if ");
     match fun.contract {
         SysErrorContract::YeDirectErrno => {
@@ -1387,6 +1650,15 @@ pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
 // The wrapper of each function, which `sys::<module>` exports. Only for a
 // module whose `library_source` succeeds.
 pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module: Slice[u8]) {
+    for item in 0..ir.resources.len() {
+        if uses_resource(in ir, item) {
+            put(inout text_out, "pub type ");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, " = ");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, ";\n");
+        }
+    }
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
         let total = fun.contract == SysErrorContract::YeTotal;
@@ -1412,6 +1684,7 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                 | Passing::PsNullablePointer
                 | Passing::PsCStr
                 | Passing::PsCWStr => put(inout text_out, lend(param)),
+                Passing::PsHandle => put(inout text_out, handle_mode(param)),
                 _ => (),
             }
             put_name(inout text_out, in ir, param.name);
@@ -1433,6 +1706,11 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                     inout text_out,
                     in ir,
                     struct_at(in ir, struct_item(in ir, param.ty)).name,
+                ),
+                Passing::PsHandle => put_name(
+                    inout text_out,
+                    in ir,
+                    resource_at(in ir, type_at(in ir, param.ty).item).name,
                 ),
                 Passing::PsCStr => put(inout text_out, "CStr"),
                 Passing::PsCWStr => put(inout text_out, "CWStr"),
