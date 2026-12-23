@@ -552,4 +552,3 @@ fn offload_threads_are_capped_and_refuse_with_would_block() {
     drop(writers);
     eprintln!("iocp: offload threads capped at 2");
 }
-

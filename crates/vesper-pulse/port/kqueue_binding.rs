@@ -113,15 +113,15 @@ impl Abi for vesper__pulse__RequestId {
 /// Owned handle of a Vesper `vesper__pulse__KqueueDriver` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_pulse_kqueue_vesper__pulse__KqueueDriver_drop`.
 pub struct vesper__pulse__KqueueDriver {
-    words: [u64; 6],
+    words: [u64; 7],
 }
 
 impl vesper__pulse__KqueueDriver {
     /// # Safety
     /// `words` must hold a `vesper__pulse__KqueueDriver` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 6];
-        owned.copy_from_slice(&words[..6]);
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
         Self { words: owned }
     }
 
@@ -180,6 +180,10 @@ impl<'a> vesper__pulse__KqueueDriverRef<'a> {
     pub fn arena(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn fired(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
     }
 }
 
@@ -390,7 +394,7 @@ pub fn kqueue_instance_fd(d: &vesper__pulse__KqueueDriver) -> i32 {
 
 /// Calls `kqueue_open` of the Vesper library `pulse_kqueue` (`vesper_pulse_kqueue_kqueue_open`).
 pub fn kqueue_open(entries: u32) -> Result<vesper__pulse__KqueueDriver, IoFail> {
-    let mut result = [0u64; 6];
+    let mut result = [0u64; 7];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_pulse_kqueue_kqueue_open` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
