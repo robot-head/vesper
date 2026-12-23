@@ -575,21 +575,6 @@ theorem multi_frame_unwind_sound (target : TargetABI) (mem : Nat → UInt64)
         exact ⟨mid', ht', hv', hr', hm', fun r hr hnm => (hStep r hr).trans (hu' r hr hnm), htail⟩
     exact ih (unwindReg cfa fd innerRegs mem) hChainStep
 
-/-- Combined target allocation soundness across `arm64`, `sysvX64`, and `winX64`:
-every non-aliasing table placed in callee-saved registers or 8-byte-aligned spills
-keeps all entries valid and preserves their dispatched slots across disjoint writes. -/
-theorem target_allocation_sound (env : List Slot) (bank : Bank) (table : AllocationTable)
-    (hNoAlias : NonAliasing (table.entries.map AllocationEntry.location))
-    (hPlaced : ∀ e ∈ table.entries, inCalleeSavedOrSpill table.target e.location)
-    (writes : List (Location × Option Slot))
-    (hDisjoint : ∀ e ∈ table.entries, e.location ∉ writes.map Prod.fst) :
-    (∀ e ∈ table.entries, inCalleeSavedOrSpill table.target e.location) ∧
-    (table.entries.map AllocationEntry.location).Nodup ∧
-    (∀ e ∈ table.entries,
-      execute (loadTable env bank table.entries) writes e.location = dispatch e.query env) := by
-  refine ⟨hPlaced, nonAliasing_nodup hNoAlias, ?_⟩
-  exact multi_slot_preservation env bank table hNoAlias writes hDisjoint
-
 /-- Every non-aliasing pair of distinct aligned spill slots in an allocation table
 is strictly byte-disjoint (no partial-word aliasing). -/
 theorem table_spills_disjoint (table : AllocationTable)

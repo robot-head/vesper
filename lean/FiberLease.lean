@@ -1842,7 +1842,7 @@ structure EdgeArrival where
 
 def matchesExpected (expectedOp expectedScope expectedEpoch : Nat) (a : EdgeArrival) : Bool :=
   decide (a.opId = expectedOp) && decide (a.scopeId = expectedScope) &&
-    decide (a.epoch = expectedEpoch) && a.terminal
+    decide (a.epoch = expectedEpoch) && a.ownerTransferred && a.terminal
 
 /-- Single-delivery admission over a batch of arrivals: accepts only the first
 matching terminal arrival and rejects stale epochs, wrong ops/scopes, or duplicates. -/
@@ -1860,6 +1860,7 @@ theorem edge_arrival_sound (expectedOp expectedScope expectedEpoch : Nat)
     chosen.opId = expectedOp ∧
     chosen.scopeId = expectedScope ∧
     chosen.epoch = expectedEpoch ∧
+    chosen.ownerTransferred = true ∧
     chosen.terminal = true := by
   induction arrivals with
   | nil => simp [admitFirst] at h
@@ -1870,14 +1871,15 @@ theorem edge_arrival_sound (expectedOp expectedScope expectedEpoch : Nat)
         injection h with eq
         subst eq
         simp only [matchesExpected, Bool.and_eq_true, decide_eq_true_eq] at hm
-        exact ⟨List.mem_cons_self, hm.1.1.1, hm.1.1.2, hm.1.2, hm.2⟩
-      · obtain ⟨hMem, hOp, hSc, hEp, hTerm⟩ := ih h
-        exact ⟨List.mem_cons_of_mem a hMem, hOp, hSc, hEp, hTerm⟩
+        exact ⟨List.mem_cons_self, hm.1.1.1.1, hm.1.1.1.2, hm.1.1.2, hm.1.2, hm.2⟩
+      · obtain ⟨hMem, hOp, hSc, hEp, hOwner, hTerm⟩ := ih h
+        exact ⟨List.mem_cons_of_mem a hMem, hOp, hSc, hEp, hOwner, hTerm⟩
 
 theorem stale_or_wrong_scope_rejected (expectedOp expectedScope expectedEpoch : Nat)
     (arrivals : List EdgeArrival)
     (hNone : ∀ a ∈ arrivals,
-      a.opId ≠ expectedOp ∨ a.scopeId ≠ expectedScope ∨ a.epoch ≠ expectedEpoch ∨ a.terminal = false) :
+      a.opId ≠ expectedOp ∨ a.scopeId ≠ expectedScope ∨ a.epoch ≠ expectedEpoch ∨
+        a.ownerTransferred = false ∨ a.terminal = false) :
     admitFirst expectedOp expectedScope expectedEpoch arrivals = none := by
   induction arrivals with
   | nil => rfl
@@ -1885,24 +1887,31 @@ theorem stale_or_wrong_scope_rejected (expectedOp expectedScope expectedEpoch : 
       have ha := hNone a List.mem_cons_self
       have hNotMatch : matchesExpected expectedOp expectedScope expectedEpoch a = false := by
         simp only [matchesExpected, Bool.and_eq_false_iff, decide_eq_false_iff_not]
-        rcases ha with hOp | hSc | hEp | hTerm
-        · exact Or.inl (Or.inl (Or.inl hOp))
-        · exact Or.inl (Or.inl (Or.inr hSc))
-        · exact Or.inl (Or.inr hEp)
+        rcases ha with hOp | hSc | hEp | hOwner | hTerm
+        · exact Or.inl (Or.inl (Or.inl (Or.inl hOp)))
+        · exact Or.inl (Or.inl (Or.inl (Or.inr hSc)))
+        · exact Or.inl (Or.inl (Or.inr hEp))
+        · exact Or.inl (Or.inr hOwner)
         · exact Or.inr hTerm
       simp only [admitFirst, hNotMatch, Bool.false_eq_true, ↓reduceIte]
       exact ih (fun b hb => hNone b (List.mem_cons_of_mem a hb))
 
-/-- Every terminal exit edge (`normalReturn`, `failAbort`, `cancelAbort`) admitted by
-`admitFirst` resolves to the exact operation, scope, and epoch with owner release. -/
-theorem exit_edges_complete (edge : EdgeKind) (opId scopeId epoch : Nat)
-    (arrivals : List EdgeArrival) (chosen : EdgeArrival)
-    (h : admitFirst opId scopeId epoch arrivals = some chosen)
-    (hEdge : chosen.edge = edge)
-    (hOwner : chosen.ownerTransferred = true) :
-    chosen.edge = edge ∧ chosen.opId = opId ∧ chosen.scopeId = scopeId ∧
-      chosen.epoch = epoch ∧ chosen.terminal = true ∧ chosen.ownerTransferred = true := by
-  obtain ⟨_, hOp, hSc, hEp, hTerm⟩ := edge_arrival_sound opId scopeId epoch arrivals chosen h
-  exact ⟨hEdge, hOp, hSc, hEp, hTerm, hOwner⟩
+/-- No exit edge is dropped: a batch holding a matching arrival, on any of the
+three edges, admits a matching arrival. -/
+theorem exit_edges_complete (opId scopeId epoch : Nat) (arrivals : List EdgeArrival)
+    (a : EdgeArrival) (mem : a ∈ arrivals)
+    (hMatch : matchesExpected opId scopeId epoch a = true) :
+    ∃ chosen, admitFirst opId scopeId epoch arrivals = some chosen ∧
+      matchesExpected opId scopeId epoch chosen = true := by
+  induction arrivals with
+  | nil => cases mem
+  | cons b rest ih =>
+      cases hb : matchesExpected opId scopeId epoch b with
+      | true => exact ⟨b, by simp [admitFirst, hb], hb⟩
+      | false =>
+          rcases List.mem_cons.mp mem with rfl | tail
+          · rw [hMatch] at hb
+            cases hb
+          · simpa [admitFirst, hb] using ih tail
 
 end Vesper.FiberLease.EdgeCorrespondence

@@ -1,11 +1,11 @@
 import ScopedMemory
 
 /-!
-# Loan Coverage: Source Loans, Field/Slice Lenses, Branch Joins, and Machine Bounds
+# Loan Coverage: Element Loans, Subranges, Branch Joins, and Word-Width Bounds
 
-Connects AST-level projected loans, nested field/slice lens composition, and
-branch/join origins to byte-level `ScopedMemory.Separate`, `ScopedMemory.serializable`,
-and target word-width bounds (`2 ^ width`).
+A model of element-range loans, subrange projection and a two-way branch join,
+related to byte-level `ScopedMemory.Separate`, `ScopedMemory.serializable` and
+word-width bounds (`2 ^ width`). It is not extracted from the compiler.
 -/
 
 namespace Vesper.LoanCoverage
@@ -63,8 +63,7 @@ theorem subrange_preserves_machine_bounds {width : Nat} {l : SourceLoan}
 theorem projected_loan_machine_bounds {width : Nat} {l : SourceLoan} {op : Op}
     (hfit : FitsMachine width l)
     (hallow : Allows l.toByteLoan op) :
-    Allows l.toByteLoan op ∧ op.address < 2 ^ width := by
-  refine ⟨hallow, ?_⟩
+    op.address < 2 ^ width := by
   have hlt : op.address < l.base + l.hi * l.stride := hallow.2.1
   unfold FitsMachine at hfit
   omega
@@ -90,7 +89,7 @@ theorem joined_loan_serializable {width : Nat} {l r : SourceLoan}
   have hsafe : Safe xs ys := fun x hxm y hym =>
     separate_bytes hsep (hx x hxm) (hy y hym)
   exact ⟨serializable trace hsafe,
-         fun x hxm => (projected_loan_machine_bounds hFitL (hx x hxm)).2,
-         fun y hym => (projected_loan_machine_bounds hFitR (hy y hym)).2⟩
+         fun x hxm => projected_loan_machine_bounds hFitL (hx x hxm),
+         fun y hym => projected_loan_machine_bounds hFitR (hy y hym)⟩
 
 end Vesper.LoanCoverage

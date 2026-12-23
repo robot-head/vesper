@@ -1,11 +1,10 @@
 import Std
 
 /-!
-# Modal Coverage: Parser Registration, Lexical Scope, Graph Seeds, and Crossings
+# Modal Coverage: Graph Propagation and Crossing Containment
 
-Connects interned parser declaration registrations, lexical scope push/shadow/pop
-discipline, monotone declaration-graph bit propagation, and three-axis modal
-crossing containment (`pinned`, `contended`, `linear`).
+A model of monotone restriction-bit propagation over a declaration graph
+(`pinned`, `contended`, `linear`). It is not extracted from the compiler.
 -/
 
 namespace Vesper.ModalCoverage
@@ -23,26 +22,6 @@ def axisBit : Axis → UInt64
 
 def hasAxis (word : UInt64) (a : Axis) : Bool :=
   (word &&& axisBit a) != 0
-
-structure ParserRegistry where
-  table : List (UInt32 × Nat)
-  deriving Repr
-
-def ParserRegistry.register (r : ParserRegistry) (sym : UInt32) (declId : Nat) : ParserRegistry :=
-  ⟨(sym, declId) :: r.table⟩
-
-def ParserRegistry.lookup (r : ParserRegistry) (sym : UInt32) : Option Nat :=
-  (r.table.find? (fun p => p.1 == sym)).map (·.2)
-
-theorem parser_registration_resolves (r : ParserRegistry) (sym : UInt32) (declId : Nat) :
-    (r.register sym declId).lookup sym = some declId := by
-  simp [ParserRegistry.register, ParserRegistry.lookup]
-
-theorem parser_registration_preserves (r : ParserRegistry) {s1 s2 : UInt32} (declId : Nat)
-    (hne : s2 ≠ s1) :
-    (r.register s1 declId).lookup s2 = r.lookup s2 := by
-  have hbeq : (s1 == s2) = false := beq_false_of_ne (Ne.symm hne)
-  simp [ParserRegistry.register, ParserRegistry.lookup, hbeq]
 
 structure GraphNode where
   id : Nat
@@ -93,25 +72,6 @@ theorem graph_seed_included (nodes : Nat → GraphNode) (state : Nat → UInt64)
   rw [hcomm]
   exact hasAxis_or_left (nodes v).seed (state v) a h
 
-abbrev Scope := List (UInt32 × Nat)
-
-def pushBinding (sc : Scope) (name : UInt32) (binding : Nat) : Scope := (name, binding) :: sc
-def popScope (sc : Scope) : Scope := sc.tail
-def lookupScope (sc : Scope) (name : UInt32) : Option Nat :=
-  (sc.find? (fun p => p.1 == name)).map (·.2)
-
-theorem scope_binding_installed (sc : Scope) (name : UInt32) (b : Nat) :
-    lookupScope (pushBinding sc name b) name = some b := by
-  simp [pushBinding, lookupScope]
-
-theorem scope_binding_shadows (sc : Scope) (name : UInt32) (outer inner : Nat) :
-    lookupScope (pushBinding (pushBinding sc name outer) name inner) name = some inner := by
-  simp [pushBinding, lookupScope]
-
-theorem scope_restored_exact (sc : Scope) (name : UInt32) (b : Nat) :
-    popScope (pushBinding sc name b) = sc := by
-  simp [popScope, pushBinding]
-
 def visitOccurrences (nodes : Nat → GraphNode) : Nat → Nat → UInt64
   | 0, v => (nodes v).seed
   | fuel + 1, v =>
@@ -139,24 +99,47 @@ theorem recursive_visit_retains_seed (nodes : Nat → GraphNode) (fuel v : Nat) 
           (hasAxis_or_left init (visitOccurrences nodes f c) a hi)
     exact fold_mono (nodes v).children (nodes v).seed h
 
+private theorem foldl_or_keeps (f : Nat → UInt64) (a : Axis) (cs : List Nat) (init : UInt64)
+    (h : hasAxis init a = true) :
+    hasAxis (cs.foldl (fun acc c => acc ||| f c) init) a = true := by
+  induction cs generalizing init with
+  | nil => exact h
+  | cons c rest ih => exact ih (init ||| f c) (hasAxis_or_left init (f c) a h)
+
+private theorem foldl_or_member (f : Nat → UInt64) (a : Axis) (cs : List Nat) (init : UInt64)
+    (c : Nat) (mem : c ∈ cs) (h : hasAxis (f c) a = true) :
+    hasAxis (cs.foldl (fun acc c => acc ||| f c) init) a = true := by
+  induction cs generalizing init with
+  | nil => cases mem
+  | cons d rest ih =>
+    rcases List.mem_cons.mp mem with rfl | tail
+    · have comm : init ||| f c = f c ||| init := by
+        apply UInt64.eq_of_toBitVec_eq
+        simp [BitVec.or_comm]
+      apply foldl_or_keeps f a rest
+      show hasAxis (init ||| f c) a = true
+      rw [comm]
+      exact hasAxis_or_left (f c) init a h
+    · exact ih (init ||| f d) tail
+
+theorem recursive_visit_reaches_child (nodes : Nat → GraphNode) (fuel v c : Nat) (a : Axis)
+    (mem : c ∈ (nodes v).children)
+    (h : hasAxis (visitOccurrences nodes fuel c) a = true) :
+    hasAxis (visitOccurrences nodes (fuel + 1) v) a = true :=
+  foldl_or_member (visitOccurrences nodes fuel) a _ _ c mem h
+
 def crossingAllowed (actual expected : UInt64) : Prop :=
   ∀ a : Axis, hasAxis actual a = true → hasAxis expected a = true
 
-theorem crossing_transitive {x y z : UInt64}
-    (hxy : crossingAllowed x y) (hyz : crossingAllowed y z) :
-    crossingAllowed x z :=
-  fun a hx => hyz a (hxy a hx)
-
-theorem parser_scope_graph_crossing_sound
-    (r : ParserRegistry) (sc : Scope) (sym : UInt32) (declId : Nat)
-    (nodes : Nat → GraphNode) (state : Nat → UInt64) (expected : UInt64)
-    (hDemanded : crossingAllowed (graphStep nodes state declId) expected) :
-    (r.register sym declId).lookup sym = some declId ∧
-    lookupScope (pushBinding sc sym declId) sym = some declId ∧
-    (∀ a : Axis, hasAxis (nodes declId).seed a = true → hasAxis expected a = true) := by
-  refine ⟨parser_registration_resolves r sym declId,
-          scope_binding_installed sc sym declId, ?_⟩
-  intro a ha
-  exact hDemanded a (graph_seed_included nodes state declId a ha)
+/-- A crossing that admits a declaration's visit admits every restriction
+declared by the declaration itself and by each of its direct children. -/
+theorem admitted_crossing_covers_children (nodes : Nat → GraphNode) (fuel v : Nat)
+    (expected : UInt64)
+    (admitted : crossingAllowed (visitOccurrences nodes (fuel + 1) v) expected) :
+    crossingAllowed (nodes v).seed expected ∧
+    ∀ c ∈ (nodes v).children, crossingAllowed (nodes c).seed expected :=
+  ⟨fun a h => admitted a (recursive_visit_retains_seed nodes (fuel + 1) v a h),
+   fun c mem a h => admitted a (recursive_visit_reaches_child nodes fuel v c a mem
+     (recursive_visit_retains_seed nodes fuel c a h))⟩
 
 end Vesper.ModalCoverage
