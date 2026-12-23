@@ -2177,6 +2177,120 @@ fn sig_open_var_name(in ck: Ck, f: u32) -> u32 {
     NONE32
 }
 
+// What a call of a named function puts in its row variable: whether the
+// function-value arguments alone decide it, and then how many abortable
+// effects they bring (`effect` names one of them).
+copy struct BoundRow {
+    known: bool,
+    count: u64,
+    effect: u32,
+}
+
+// Whether no function type or effect row is written anywhere in `ty`.
+fn holds_no_row(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Lit {
+        return true;
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    for i in 0..widen_u64(node.n) {
+        if !holds_no_row(in ck, ck.ctx.types.arg(ty, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn row_mentions(in ck: Ck, row_id: u32, open_var: u32) -> bool {
+    let row = ck.ctx.types.row(row_id);
+    if row.tail == open_var +% 1 {
+        return true;
+    }
+    for i in 0..widen_u64(row.n) {
+        let eff = ck.ctx.types.effect_at(widen_u64(row.a) +% i);
+        if ck.ctx.types.is_row_var_effect(eff.name) && eff.label == open_var +% 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_abortable(in ck: Ck, inout bound.{count, effect}: BoundRow, effect: u32) {
+    if abortable_effect(in ck, effect) && (bound.count == 0 || bound.effect != effect) {
+        bound.count = bound.count +% 1;
+        bound.effect = effect;
+    }
+}
+
+// The abortable effects the call `ex` of `fns[f]` runs when its row
+// variable `open_var` is bound by its function-value arguments, whose first
+// pairs with parameter `first`. Not known when anything else could bind the
+// variable, the row names a second one, or an argument's row is open.
+fn bound_row(in ck: Ck, f: u32, ex: Ex, first: u64, open_var: u32) -> BoundRow {
+    let unknown = BoundRow { known: false, count: 0, effect: NONE32 };
+    let sig = ck.fsig(f);
+    let mut bound = BoundRow { known: true, count: 0, effect: NONE32 };
+    if sig.row_tail != 0 && sig.row_tail != open_var +% 1 {
+        return unknown;
+    }
+    for i in 0..widen_u64(sig.inst_count) {
+        let inst = ck.inst(widen_u64(sig.inst_start) +% i);
+        if !ck.ctx.types.is_row_var_effect(inst.name) {
+            add_abortable(in ck, inout bound, inst.name);
+        } else if inst.label != open_var +% 1 {
+            return unknown;
+        }
+    }
+    let mut taken = false;
+    for p in 0..widen_u64(sig.param_count) {
+        let ty = ck.param(widen_u64(sig.param_start) +% p).ty;
+        let node = ck.ctx.types.node(ty);
+        if node.kind != TyKind::Fn {
+            if !holds_no_row(in ck, ty) {
+                return unknown;
+            }
+            continue;
+        }
+        for j in 0..widen_u64(node.n) {
+            if !holds_no_row(in ck, ck.ctx.types.arg(ty, j)) {
+                return unknown;
+            }
+        }
+        if !holds_no_row(in ck, node.r) {
+            return unknown;
+        }
+        if !row_mentions(in ck, node.r2, open_var) {
+            continue;
+        }
+        if p < first || p -% first >= widen_u64(ex.n) {
+            return unknown;
+        }
+        let arg = match ck.args.try_get(widen_u64(ex.a) +% (p -% first)) {
+            Option::Some(a) => a,
+            Option::None => return unknown,
+        };
+        let actual_ty = ex_type(in ck, arg.expr);
+        if actual_ty == NONE32 || ck.ctx.types.kind(actual_ty) != TyKind::Fn {
+            return unknown;
+        }
+        let row = ck.ctx.types.row(ck.ctx.types.node(actual_ty).r2);
+        if row.tail != 0 {
+            return unknown;
+        }
+        for i in 0..widen_u64(row.n) {
+            let name = ck.ctx.types.effect_at(widen_u64(row.a) +% i).name;
+            if ck.ctx.types.is_row_var_effect(name) {
+                return unknown;
+            }
+            add_abortable(in ck, inout bound, name);
+        }
+        taken = true;
+    }
+    if taken { bound } else { unknown }
+}
+
 fn is_own_generic_type(in ck: Ck, scope: u64, ty: u32) -> bool {
     if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named || ck.ctx.types.arity(ty) != 0 {
         return false;
@@ -2800,6 +2914,18 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             } else {
                 sig_open_var_name(in ck, f)
             };
+            // A named function's row variable is what its arguments bring.
+            if open_var != NONE32 && fn_ty == NONE32 {
+                let bound = bound_row(in ck, f, ex, first, open_var);
+                if bound.known {
+                    if bound.count == 1 {
+                        abort_report(in ck, inout st, ex.start, ex.end, bound.effect);
+                    } else if bound.count != 0 {
+                        checkpoint(inout st);
+                    }
+                    return;
+                }
+            }
             if open_var != NONE32 {
                 let mut concrete_live = false;
                 for bi in 0..st.binds.len() {
