@@ -60,6 +60,10 @@ these rules with their own tests, and the compiler calls none of them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
+**Lent closures in Lean.** The extractor refuses a lent closure that writes a
+captured name. The capture record threaded through `$sync` that §9.2 describes
+for lent callbacks is not implemented, so no theorem covers such a closure.
+
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
 of calls and operands, local lifetime, allocation stability, and preservation
