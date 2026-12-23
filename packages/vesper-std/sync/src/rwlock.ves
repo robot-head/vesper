@@ -14,7 +14,7 @@ const RW_WRITER_ACTIVE: u32 = 1;
 const RW_WRITERS_WAITING: u32 = 2;
 const RW_READERS_WAITING: u32 = 4;
 const RW_CLEAR_WRITER_ACTIVE: u32 = 4294967294;
-const RW_CLEAR_WRITERS_WAITING: u32 = 4294967293;
+const RW_CLEAR_WRITER_AND_WRITERS_WAITING: u32 = 4294967292;
 const RW_CLEAR_WRITER_AND_READERS_WAITING: u32 = 4294967290;
 const RW_READER_UNIT: u32 = 8;
 const RW_READER_SHIFT: u32 = 3;
@@ -130,7 +130,11 @@ impl RawRwLock {
                 );
             }
             let recheck = self.state.load(MemoryOrder::SeqCst);
-            if (recheck & (RW_WRITER_ACTIVE | RW_WRITERS_WAITING)) != 0 {
+            // Sleep only where an unlock will see this waiter: the mark
+            // above may have lost its race.
+            if (recheck & (RW_WRITER_ACTIVE | RW_WRITERS_WAITING)) != 0
+                && (recheck & RW_READERS_WAITING) != 0
+            {
                 let _ = Park::wait(self.reader_key, ep, NO_TIMEOUT_NS);
                 spins = 0;
             }
@@ -172,10 +176,13 @@ impl RawRwLock {
     // so incoming readers yield to queued writers.
     pub fn acquire_write(in self) -> WriteTicket eff [Park] {
         let mut spins: u32 = 0;
+        // A writer that has slept cannot tell whether another is still
+        // parked, so it leaves the lock saying that one is.
+        let mut queued: u32 = RW_UNLOCKED;
         loop {
             let s = self.state.load(MemoryOrder::Relaxed);
             if (s & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) == 0 {
-                let next = (s & RW_CLEAR_WRITERS_WAITING) | RW_WRITER_ACTIVE;
+                let next = s | RW_WRITER_ACTIVE | queued;
                 match self.state.compare_exchange(
                     s,
                     next,
@@ -208,15 +215,19 @@ impl RawRwLock {
                 );
             }
             let recheck = self.state.load(MemoryOrder::SeqCst);
-            if (recheck & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) != 0 {
+            if (recheck & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) != 0
+                && (recheck & RW_WRITERS_WAITING) != 0
+            {
                 let _ = Park::wait(self.writer_key, ep, NO_TIMEOUT_NS);
+                queued = RW_WRITERS_WAITING;
                 spins = 0;
             }
         }
     }
 
-    // Release exclusive write access. Prefers waking a waiting writer; otherwise
-    // clears `RW_READERS_WAITING` and wakes all waiting readers.
+    // Release exclusive write access. With no writer waiting, clears
+    // `RW_READERS_WAITING` and wakes all waiting readers. Otherwise wakes one
+    // writer, and wakes the readers too if no writer was parked.
     pub fn unlock_write(in self, sink ticket: WriteTicket) eff [Park] {
         let WriteTicket { key: _ } = ticket;
         let mut s = self.state.load(MemoryOrder::Relaxed);
@@ -224,7 +235,7 @@ impl RawRwLock {
             let writers_waiting = (s & RW_WRITERS_WAITING) != 0;
             let readers_waiting = (s & RW_READERS_WAITING) != 0;
             let next = if writers_waiting {
-                s & RW_CLEAR_WRITER_ACTIVE
+                s & RW_CLEAR_WRITER_AND_WRITERS_WAITING
             } else {
                 s & RW_CLEAR_WRITER_AND_READERS_WAITING
             };
@@ -235,9 +246,11 @@ impl RawRwLock {
                 MemoryOrder::Relaxed,
             ) {
                 Result::Ok(_) => {
+                    let mut woke = false;
                     if writers_waiting {
-                        let _ = Park::wake_one(self.writer_key);
-                    } else if readers_waiting {
+                        woke = Park::wake_one(self.writer_key) != 0;
+                    }
+                    if !woke && readers_waiting {
                         let _ = Park::wake_all(self.reader_key);
                     }
                     return;
