@@ -1142,9 +1142,9 @@ Boxed heap cells and inline struct fields remain distinct destination sorts so p
 === 4.5 Decidable Liquid Refinement Logic and Strong Updates
 <ch-4-5>
 
-The intended Bitwuzla verification boundary is quantifier-free bit-vectors with uninterpreted functions (`QF_UFBV`). Mathematical integer arithmetic (`QF_LIA`) and constrained-Horn-clause fixpoints are not Bitwuzla capabilities. Machine arithmetic must encode its widths, signedness, overflow behavior, and definedness explicitly; replacing it with unbounded integer arithmetic requires a separate range proof.
+The refinement solver is Sundance (`@vesper/sundance`), a solver written in Vesper. A refinement query is in quantifier-free bit-vectors with uninterpreted functions (`QF_UFBV`), decided by bit-blasting and CDCL search, and only a replayed refutation proves it. Mathematical integer arithmetic (`QF_LIA`) and constrained-Horn-clause fixpoints are outside this boundary. Machine arithmetic must encode its widths, signedness, overflow behavior, and definedness explicitly; replacing it with unbounded integer arithmetic requires a separate range proof.
 
-Invariant inference must be separate from individual validity queries: a finite, explicitly bounded qualifier set may generate candidate predicates, but unrestricted Horn inference is not a decidable admission rule. Query encoding and inference need deterministic work limits. Timeout, unknown, unsupported logic, or exhausted limits must reject verification rather than prove an obligation. No uniform sub-2-millisecond bound follows from decidability. The standalone interval helper evaluates only its bounded arithmetic syntax; it does not implement this solver pipeline.
+Invariant inference must be separate from individual validity queries: a finite, explicitly bounded qualifier set may generate candidate predicates, but unrestricted Horn inference is not a decidable admission rule. Query encoding and inference need deterministic work limits, counted in gates and search steps rather than wall-clock time. Timeout, unknown, unsupported logic, or exhausted limits must reject verification rather than prove an obligation. No uniform sub-2-millisecond bound follows from decidability. The standalone interval helper evaluates only its bounded arithmetic syntax; it does not implement this solver pipeline.
 
 The source checker uses Sundance for scalar word queries. It assigns a fresh result to each direct call. For a function whose body contains only scalar input parameters, literals and supported binary operations, it also records a consistency condition. If two calls to that function both execute and all corresponding inputs agree, their results must agree. This rule leaves different functions independent. It excludes calls through mutable parameters and bodies without a checked expression. `lean/GroundCalls.lean` proves that the pairwise conditions on a finite list of calls are equivalent to the existence of a function matching every reached call. The proof starts with the interpreted argument tuples. Translating source expressions into those tuples remains a separate obligation.
 
@@ -1188,7 +1188,7 @@ At a sharing boundary, `[M-ContendStrip]` retains only consequences justified un
 === 4.6 End-to-End Showcase: Parallel DMA Staging with Ghost Permissions
 <ch-4-6>
 
-The function below combines ABI-transparent scalar refinements, `@0` `ghost linear` DMA slot permissions, parallel `[T-OutSplitSlice]` destination initialization, strong `~>` refinement updates, and a Bitwuzla-discharged exact arena budget that removes runtime bump-limit branches:
+The function below combines ABI-transparent scalar refinements, `@0` `ghost linear` DMA slot permissions, parallel `[T-OutSplitSlice]` destination initialization, strong `~>` refinement updates, and a Sundance-discharged exact arena budget that removes runtime bump-limit branches:
 
 ```vesper
 // 1. ABI-transparent refined scalar (8-byte niche-packed Option[AlignedLen64]):
@@ -1217,7 +1217,7 @@ eff [Scope, Isa[P], Stack @ <= 384]
 where
     count <= 32
 {
-    // Bitwuzla proves `64 * count <= 2048`, allowing Stage 4 `egglog` to elide all bump checks:
+    // Sundance proves `64 * count <= 2048`, allowing Stage 4 `egglog` to elide all bump checks:
     let crc_summary = Region::scoped_exact[2048](|cap scratch|
         eff [scratch: Region @ <= 64 * count, Isa[P]]
     {
@@ -1460,7 +1460,7 @@ The proposal sets four requirements for continuation fission across the compiler
 + Defining a `reap` clause on a `linear struct` *never* relaxes its usage mode to `affine`. Falling off the end of a block without an explicit terminal consumer (`tx.commit()`, `IoUring::await_read()`) stays a compile-time error; `reap` runs only along typed abort edges (`k.reap()`).
 + Passing `escrow buf[0..4096]` loans disjoint read/write custody of `buf` to an external hardware or kernel queue bound to a linear ticket `h : T[@buf]`. While `h` is live, the Place Capability Graph forbids all CPU `in`, `inout`, `out`, and `sink` accesses to `buf[0..4096]`, avoiding `'static` heap copies.
 + Synchronous `reap` clauses (`eff []`, such as rolling back an in-memory `WriteTxn`) execute inline during unwind. Asynchronous `reap` clauses (`eff [IoReap]`, such as awaiting a cancelled `io_uring` CQE or `ibv_wr_local_inv` work completion) detach only the minimal `EscrowCell` sub-frame into the worker shard's reaper ring and immediately recycle the 64 KiB CPU fiber stack.
-+ Every potential abort edge crossing an asynchronous `escrow` loan adds its exact detached byte footprint to `EscrowMem`, so Bitwuzla can check statically that worst-case cancellation storms fit within fixed `ShardSlab` or `VirtualArena` budgets.
++ Every potential abort edge crossing an asynchronous `escrow` loan adds its exact detached byte footprint to `EscrowMem`, so Sundance can check statically that worst-case cancellation storms fit within fixed `ShardSlab` or `VirtualArena` budgets.
 
 === 6.2 LL(2) Surface Grammar Extensions: `escrow` and `reap`
 <ch-fission-2>
@@ -1571,7 +1571,7 @@ Unbounded background cleanup under a timeout storm can exhaust memory in complet
 Across sequential statements `e_1; e_2` where `e_1`'s `escrow` tickets are claimed before `e_2`, detached quarantine memory composes via $max(g_1, g_2)$. Simultaneously live nested `escrow` tickets sum additively ($g_1 + g_2$):
 $ upright("EscrowMem")(upright("let ") h_1 = upright("prep")(upright("escrow ") b_1) upright(" in let ") h_2 = upright("prep")(upright("escrow ") b_2) upright(" in ") e_(upright("abort"))) = upright("sizeof")(b_1) + upright("sizeof")(b_2) $
 
-When a worker loop runs inside `Pulse::with_escrow_pool[MAX_BYTES]`, Stage 3 checks via Bitwuzla (`QF_UFBV`) that `max_concurrent_fibers * per_fiber_escrow_mem <= MAX_BYTES`, avoiding dynamic heap fallback and `ENOMEM` stalls during mass disconnects.
+When a worker loop runs inside `Pulse::with_escrow_pool[MAX_BYTES]`, Stage 3 checks via Sundance (`QF_UFBV`) that `max_concurrent_fibers * per_fiber_escrow_mem <= MAX_BYTES`, avoiding dynamic heap fallback and `ENOMEM` stalls during mass disconnects.
 
 === 6.5 End-to-End Showcase: Cancel-Safe `io_uring`, WAL Rollback, and RDMA Quarantine
 <ch-fission-5>
@@ -2297,7 +2297,7 @@ Tagged literals and `@lean_notation` sugars connect low-level bit manipulation t
 #_compact-listing[
 ```vesper
 // 1. `@0` equational proof chain (`@vesper-std/verify`): feeds intermediate lemmas to
-//    Bitwuzla and unexpands 1-to-1 into a Lean 4 `calc` block in `Notations.lean`:
+//    Sundance and unexpands 1-to-1 into a Lean 4 `calc` block in `Notations.lean`:
 @lean_notation
 pub sugar ghost_calc: stmt {
     rule (ghost calc { $lhs:expr == $mid:expr; <= $bound:expr } $..rest:stmts) => {
@@ -2345,7 +2345,7 @@ Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsy
     [`@vesper-std/core::silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one `read_for_update`, ALU setters, and one `write`; rejects `W1C` registers statically.],
     [`@vesper-std/core::focus::focus`], [`focus inout app.{ a, b } => { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
     [`@vesper/flux::zset`], [`zset{ r.v => 1 | r in batch if { r.ok } }`], [`TaggedDelimExpr`], [Compiles weighted relational comprehensions to sequential Z-set insertions with optional filter guards.],
-    [`@vesper-std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Bitwuzla and Lean 4 extraction.],
+    [`@vesper-std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Sundance and Lean 4 extraction.],
     [`@vesper-std/core::pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
     [`@vesper-std/sugar::trace_span`], [`trace_span "wal.sync" { ... }`], [`ClauseSugarExpr` (`emits eff [Trace]`)], [Opens an exit-aware telemetry span under `$body:scope`, finishing the span across normal, return, and `Fail` paths.],
   ),
@@ -2489,7 +2489,7 @@ modify_reg inout spi1.ctrl1 { .baud_div = 4, .master = 1, .spe = 1 };
 
 ==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`@vesper-std/verify`) and `zset{...}` (`@vesper/flux`)
 
-Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Bitwuzla verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
+Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Sundance verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
 
 #_compact-listing[
 ```vesper
@@ -2510,7 +2510,7 @@ pub sugar while_verified: expr {
     }
 }
 
-// Usage: no runtime overhead once ghosts erase; termination is checked in Bitwuzla and Lean:
+// Usage: no runtime overhead once ghosts erase; termination is checked in Sundance and Lean:
 while lo < hi
     invariant lo <= hi && hi <= table.len()
     decreases hi - lo
@@ -2797,7 +2797,7 @@ For explicit extraction contract bindings, the auditor checks the replayed theor
 The proposed functional translation targets a sequential, deterministic verification profile. It does not prove soundness for concurrent interleavings, asynchronous completion ordering, hardware floating point, unmodeled allocation failures, or wire endianness. The rules below describe the design; not every rule is implemented yet:
 
 + *Scalars, Refinements, Quotients, and ADTs ($⟦tau⟧$):*
-  - Machine scalars `u8`, `u16`, `u32`, `u64`, and `i64` map to Lean 4 fixed-width types (`UInt8`, `UInt16`, `UInt32`, `UInt64`, `Int64`) backed by `BitVec`, which work directly with `bv_decide` (SAT bit-blasting) and `omega` (linear integer arithmetic). Checked arithmetic (`+`, `-`, `*`) emits overflow obligations in `Fail[ArithOverflow]` (elided when Bitwuzla discharges bounds statically), while `wrapping_add` lowers to total `UInt64.add`.
+  - Machine scalars `u8`, `u16`, `u32`, `u64`, and `i64` map to Lean 4 fixed-width types (`UInt8`, `UInt16`, `UInt32`, `UInt64`, `Int64`) backed by `BitVec`, which work directly with `bv_decide` (SAT bit-blasting) and `omega` (linear integer arithmetic). Checked arithmetic (`+`, `-`, `*`) emits overflow obligations in `Fail[ArithOverflow]` (elided when Sundance discharges bounds statically), while `wrapping_add` lowers to total `UInt64.add`.
   - Surface subset types `{ v: T | phi }` lower to Lean subtypes `{ v : ⟦T⟧ // ⟦phi⟧ v }`. `@0` `ghost` parameters and returns remain explicit Lean 4 arguments, and `quotient Q = repr R modulo eq` lowers to `Quot ⟦eq⟧`.
   - Modal `copy`, `affine`, and `linear` `struct` declarations lower to Lean `structure` definitions; `enum` declarations lower to `inductive` types (`Never` maps to `Empty`, `Unit` to `Unit`).
 + *Disjoint Field-Tree Projections as Lawful Lenses ($⟦upright("inout ") x . pi⟧$):* For a simple, unconstrained record projection, a model may define `get_pi` and `set_pi` and establish the laws below. These do not generalize by `rfl` to enum variants, coupled refinements, bounded array slices, or quotients, which need partial prisms, invariant and bounds obligations, and separate proofs:
@@ -4089,9 +4089,9 @@ The closed-field rule below governs source signatures only. Public opaque types 
   $(q_(upright("new")) upright(" effect ") E) prec.curly.eq_(upright("pub")) (q_(upright("old")) upright(" effect ") E)$,
 )
 
-Refinement predicates and pomonoid resource budgets check via Bitwuzla SMT implications:
+Refinement predicates and pomonoid resource budgets check via Sundance bit-vector implications:
 
-- *`[SV-Refine-Pre]` (Contravariant Preconditions):* Weakening a `where` clause or input refinement ($upright("Valid")_(upright("SMT"))(phi.alt_(upright("old")) arrow.r.double.long phi.alt_(upright("new")))$) is *Minor-compatible*. Strengthening an input refinement is *Major-breaking*, and Bitwuzla's satisfying assignment for $phi.alt_(upright("old")) and not phi.alt_(upright("new"))$ fills in the concrete counterexample literal in `vesper semver`'s broken-caller witness.
+- *`[SV-Refine-Pre]` (Contravariant Preconditions):* Weakening a `where` clause or input refinement ($upright("Valid")_(upright("SMT"))(phi.alt_(upright("old")) arrow.r.double.long phi.alt_(upright("new")))$) is *Minor-compatible*. Strengthening an input refinement is *Major-breaking*, and Sundance's satisfying assignment for $phi.alt_(upright("old")) and not phi.alt_(upright("new"))$ fills in the concrete counterexample literal in `vesper semver`'s broken-caller witness.
 - *`[SV-Refine-Post]` (Covariant Postconditions and `~>` Outputs):* Strengthening a return refinement, `ensures` clause, or `inout`/`out` post-update type ($upright("Valid")_(upright("SMT"))(psi_(upright("new")) arrow.r.double.long psi_(upright("old")))$) is *Minor-compatible*.
 - *`[SV-Grade]` (Upper-Bound Resource Budgets):* Lowering a published resource ceiling ($g_(upright("new")) prec.curly.eq g_(upright("old"))$, e.g., `Stack @ <= 384` to `Stack @ <= 256`) is *Minor-compatible*; raising a budget is *Major-breaking*. Exact costs require equality, so changing `== 100` to `== 99`, `<= 100`, or ungraded is rejected.
 - *Open Enum and Effect Guardrails (`[SV-Enum-Open]`, `[SV-Effect-Decl]`):* Adding a `linear` payload variant to an `affine` `open enum` fails because downstream wildcard arms (`_ => ...`) rely on `discard`, and tightening an `open` effect from `affine` to `linear` fails because third-party `handle` clauses that drop continuation `k` would violate `[T-Handle]`.
@@ -4113,8 +4113,8 @@ Refinement predicates and pomonoid resource budgets check via Bitwuzla SMT impli
     [Narrow `inout` projection (`self.{index, metrics}` $arrow.r$ `self.index`)], [*Minor*], [$pi_(upright("new")) subset.eq pi_(upright("old"))$ preserves all caller `[T-CallProj]` disjointness proofs.],
     [Widen `inout` projection (`self.index` $arrow.r$ `self.{index, config}`)], [*Major*], [Collides with concurrent `in self.config` borrows at call sites.],
     [Change `sink x: T` to `in x: T` on potentially `linear` `T`], [*Major*], [Leaves linear argument unconsumed at call site, violating *Theorem 2*.],
-    [Weaken parameter refinement or tighten `ensures` / `Stack` grade], [*Minor*], [Discharged by `[SV-Refine-Pre]`, `[SV-Refine-Post]`, and `[SV-Grade]` in Bitwuzla.],
-    [Strengthen parameter refinement or raise `Region` / `Stack` grade], [*Major*], [Bitwuzla `SAT` model synthesizes concrete broken-caller counterexample.],
+    [Weaken parameter refinement or tighten `ensures` / `Stack` grade], [*Minor*], [Discharged by `[SV-Refine-Pre]`, `[SV-Refine-Post]`, and `[SV-Grade]` in Sundance.],
+    [Strengthen parameter refinement or raise `Region` / `Stack` grade], [*Major*], [Sundance `SAT` model synthesizes concrete broken-caller counterexample.],
   ),
   kind: table,
 )
@@ -6830,11 +6830,11 @@ Chroma is self-hosted across `packages/vesper-highlight`, `packages/vesper-tool-
 <ch-21>
 #chapter-deck[Concrete and Symbolic Testing, Counterexample Shrinking, and Interop]
 
-*Vesper Crucible* (`@vesper-test/crucible` and `vesper-migrate`) provides property testing, coverage-guided and concolic fuzzing, mutation testing, and C/Rust migration through `vesper fuzz`, `vesper test --mutate`, and `vesper migrate`. Crucible's core engine (RNG, `ChoiceTape`, shortlex shrinker, fuzzing loop, and DPOR) is self-hosted in Vesper, and `vesper-migrate` reads C and Rust with Vesper readers. Separately, `crates/vesper-oracles` (the `*42` differential test oracles for arithmetic, resource tracking, Lean, and lexing) stays in Rust on purpose to preserve implementation diversity against the self-hosted compiler. Crucible combines edge and comparison instrumentation, Bitwuzla path solving, `ChoiceTape` shrinking, `SimPulse` schedule minimization, and MPK-isolated differential shadow harnesses. Surviving a search does not prove a property.
+*Vesper Crucible* (`@vesper-test/crucible` and `vesper-migrate`) provides property testing, coverage-guided and concolic fuzzing, mutation testing, and C/Rust migration through `vesper fuzz`, `vesper test --mutate`, and `vesper migrate`. Crucible's core engine (RNG, `ChoiceTape`, shortlex shrinker, fuzzing loop, and DPOR) is self-hosted in Vesper, and `vesper-migrate` reads C and Rust with Vesper readers. Separately, `crates/vesper-oracles` (the `*42` differential test oracles for arithmetic, resource tracking, Lean, and lexing) stays in Rust on purpose to preserve implementation diversity against the self-hosted compiler. Crucible combines edge and comparison instrumentation, Sundance path solving, `ChoiceTape` shrinking, `SimPulse` schedule minimization, and MPK-isolated differential shadow harnesses. Surviving a search does not prove a property.
 
 === 22.1 Concolic Verification, Substructural Shrinking, and Interop Guarantees
 <ch-21-1>
-`vesper fuzz` instruments edge counters and branch-comparison operands during Stage 5 code generation (`packages/vesper-codegen-*`). Each iteration runs inside a resettable 64 KiB `Region::scoped` `VirtualArena` (#link(<ch-12-3>)[Section 13.3]), targeting over 500,000 executions per second per core. When mutation stalls at a branch guard, an embedded Bitwuzla/Z3 concolic engine negates the path condition to synthesize a new input, sharing solver infrastructure with the self-hosted `vesper-loom-solver` (#link(<ch-10-4>)[Section 11.4]). Coverage, solver support, and throughput require validation for the supported fragment and workload.
+`vesper fuzz` instruments edge counters and branch-comparison operands during Stage 5 code generation (`packages/vesper-codegen-*`). Each iteration runs inside a resettable 64 KiB `Region::scoped` `VirtualArena` (#link(<ch-12-3>)[Section 13.3]), targeting over 500,000 executions per second per core. When mutation stalls at a branch guard, a concolic engine negates the path condition and solves it with Sundance (`@vesper/sundance`) to synthesize a new input. Coverage, solver support, and throughput require validation for the supported fragment and workload.
 
 Property-based testers such as `QuickCheck` and `proptest` attach shrinking logic to types, which breaks down on interleaved asynchronous schedules or `Mode::Linear` protocol state machines (`WriteTxn`, `Session[P]`, `PagePin`). Crucible drives both structured input generation and `SimPulse` fiber scheduling (#link(<ch-14-6>)[Section 15.6]) from a single monotone 64-bit `ChoiceTape`. Shrinking reduces the tape in shortlex order (`0`-biasing and block deletion) while re-executing the unmodified handler block. Under Theorem 2, every shrunk candidate remains linear-obligation-valid and deterministically reproduces multi-fiber races.
 
