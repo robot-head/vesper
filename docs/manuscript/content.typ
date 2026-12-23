@@ -1047,7 +1047,7 @@ Large aggregates construct directly in caller destination memory without interme
   $Delta ; Sigma ; Phi ; Gamma_1 convolve.o Gamma_2 tack.r upright("fill_leaf")(h, v) : upright("Unit") divides epsilon$,
 )
 
-+ *Opening.* `open_hole[T](|d| e)` builds a `T` in the result slot of the expression. The block runs exactly once, `d` is the hole for the whole value, and the value is returned when the block ends. A function under `@fip` allocates nothing and is refused `open_hole`; it uses `reuse_hole(s, |d| e) : Box[T]`, the same rule with the value built in the cell of a `ReuseSlot[T]` `s` unpacked from an owned `Box[T]`.
++ *Opening.* `open_hole[T](|sink d| e)` builds a `T` in the result slot of the expression. The block runs exactly once, `d` is the hole for the whole value, and the value is returned when the block ends. A function under `@fip` allocates nothing and is refused `open_hole`; it uses `reuse_hole(s, |sink d| e) : Box[T]`, the same rule with the value built in the cell of a `ReuseSlot[T]` `s` unpacked from an owned `Box[T]`.
 + *Splitting.* `fill_ctor(h, C)` writes the constructor `C` into the slot and returns a tuple with one hole for each of its fields, in declaration order: `()` for a nullary constructor such as `Nil`, and a one-element tuple for `Box`. The child holes have the parent's age. `C` is a struct, tuple or variant constructor that the code may call, or `Box`, whose cell is allocated as `Box::new` allocates it ($epsilon_C = {upright("Alloc")}$, empty otherwise) and counts as that allocation under `@fip`. A constructor whose `where` clause relates several fields is not split, because no single write can check it.
 + *Filling.* `fill_leaf(h, v)` moves a whole value into the slot. $upright("age")(Gamma_2, tau)$ is the depth of the innermost block that `v` can refer to, through its type or a place it borrows, and is 0 for plain owned data, so the premise keeps a value of an inner block out of an outer hole.
 
@@ -1063,21 +1063,25 @@ enum List {
     Cons(i64, Box[List]),
 }
 
+// `end` is the unwritten tail of a list. The result is the new tail.
 fn append_one(sink end: Hole[List], x: i64) -> Hole[List] eff [Alloc] {
-    let (head, tail) = fill_ctor(end, List::Cons);
-    fill_leaf(head, x);
-    let (next,) = fill_ctor(tail, Box);
+    let (head, tail) = fill_ctor(sink end, List::Cons);
+    fill_leaf(sink head, x);
+    let (next,) = fill_ctor(sink tail, Box);
     next
 }
 
+fn append_range(sink end: Hole[List], x: i64, n: i64) eff [Alloc] {
+    if x < n {
+        let next = append_one(sink end, x);
+        append_range(sink next, wrapping_add(x, 1), n);
+    } else {
+        fill_ctor(sink end, List::Nil);
+    }
+}
+
 fn range(n: i64) -> List eff [Alloc] {
-    open_hole[List](|d| {
-        let mut end = d;
-        for i in 0..n {
-            end = append_one(sink end, i);
-        }
-        fill_ctor(end, List::Nil);
-    })
+    open_hole[List](|sink d| append_range(sink d, 0, n))
 }
 ```
 
