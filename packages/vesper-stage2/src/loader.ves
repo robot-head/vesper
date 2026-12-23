@@ -71,6 +71,7 @@ use @vesper/vsys::module_error::ModuleError;
 use @vesper/vsys::module_ir::SysLinkKind;
 use @vesper/vsys::module_source::{SysMount, mount_of};
 use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
+use @vesper/vsys::module_wasm::SysImport;
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::codegen_source_problem;
 use self::secret_prelude::append_secret_operations;
@@ -535,6 +536,8 @@ struct MountedModule {
     source: ChunkSeq[u8],
     library: ChunkSeq[u8],
     link: SysLinkKind,
+    interface: ChunkSeq[u8],
+    imports: ChunkSeq[SysImport],
     sources: ChunkSeq[ChunkSeq[u8]],
 }
 
@@ -1115,6 +1118,8 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
             source: mount.declarations,
             library: mount.library,
             link: mount.link,
+            interface: mount.interface,
+            imports: mount.imports,
             sources: joined_paths(in "".as_bytes(), in spec.sources.as_slice()),
         },
     )
@@ -1128,6 +1133,81 @@ fn sys_mount(in text: Slice[u8], in name: Slice[u8], target: SysTarget) -> Optio
         return v => v,
         raise(_error, _) => Option::None,
     }
+}
+
+fn copy_imports(in imports: ChunkSeq[SysImport]) -> ChunkSeq[SysImport] {
+    let mut r#out = ChunkSeq::with_capacity[SysImport](imports.len());
+    for import in imports.as_slice() {
+        r#out.push(
+            SysImport {
+                op: copy_bytes_seq(in import.op),
+                field: copy_bytes_seq(in import.field),
+                signature: copy_bytes_seq(in import.signature),
+                kinds: copy_bytes_seq(in import.kinds),
+            },
+        );
+    }
+    r#out
+}
+
+// A function a `link wasm_import` module imports: the callee that calls it,
+// `<module>::<function>`, its effect `Ffi$<module>`, and how the component
+// imports it (`SysImport`).
+pub struct MountedImport {
+    pub operation: ChunkSeq[u8],
+    pub effect_name: ChunkSeq[u8],
+    pub interface: ChunkSeq[u8],
+    pub field: ChunkSeq[u8],
+    pub signature: ChunkSeq[u8],
+    pub kinds: ChunkSeq[u8],
+}
+
+const FFI_EFFECT_PREFIX: Str = "Ffi$";
+const OPERATION_SEPARATOR: Str = "::";
+
+// The imports of every mounted `wasm_import` module, in mount order.
+pub fn mounted_imports(in graph: PackageGraph) -> ChunkSeq[MountedImport] {
+    let mut r#out = ChunkSeq::new[MountedImport]();
+    for module in graph.mounted.as_slice() {
+        for import in module.imports.as_slice() {
+            let mut operation = copy_bytes_seq(in module.name);
+            operation.extend(in OPERATION_SEPARATOR.as_bytes());
+            operation.extend(in import.op.as_slice());
+            let mut effect_name = ChunkSeq::new[u8]();
+            effect_name.extend(in FFI_EFFECT_PREFIX.as_bytes());
+            effect_name.extend(in module.name.as_slice());
+            r#out.push(
+                MountedImport {
+                    operation,
+                    effect_name,
+                    interface: copy_bytes_seq(in module.interface),
+                    field: copy_bytes_seq(in import.field),
+                    signature: copy_bytes_seq(in import.signature),
+                    kinds: copy_bytes_seq(in import.kinds),
+                },
+            );
+        }
+    }
+    r#out
+}
+
+// Why a package with a `link wasm_import` module does not build for a native
+// target.
+pub const WASM_IMPORT_ON_NATIVE: Str = "a `link wasm_import` module builds for wasm32-wasip2 only";
+const WASM_IMPORT_TARGET: Str = "wasm32-wasip2";
+
+// Whether a mounted module imports from a component interface, which `triple`
+// has no place for.
+pub fn wasm_imports_refused(in graph: PackageGraph, in triple: Slice[u8]) -> bool {
+    if triple.eq(in WASM_IMPORT_TARGET.as_bytes()) {
+        return false;
+    }
+    for module in graph.mounted.as_slice() {
+        if module.link == SysLinkKind::YlWasmImport {
+            return true;
+        }
+    }
+    false
 }
 
 // `graph` rebuilt from fresh allocations, so that a caller can place the
@@ -1164,6 +1244,8 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 source: copy_bytes_seq(in module.source),
                 library: copy_bytes_seq(in module.library),
                 link: module.link,
+                interface: copy_bytes_seq(in module.interface),
+                imports: copy_imports(in module.imports),
                 sources: joined_paths(in "".as_bytes(), in module.sources.as_slice()),
             },
         );
