@@ -193,6 +193,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-egraph",
     "packages/vesper-exe-builder",
     "packages/vesper-export-build",
+    "packages/vesper-ffi",
     "packages/vesper-ffi-lowering",
     "packages/vesper-ffi-lowering/drops",
     "packages/vesper-ffi-lowering/emit",

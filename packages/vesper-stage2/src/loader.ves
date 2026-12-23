@@ -67,7 +67,7 @@ use @vesper/sugar::driver::{
 use @vesper/vasm::{is_assembly_path, lower};
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_error::ModuleError;
-use @vesper/vsys::module_source::declarations_source;
+use @vesper/vsys::module_source::{SysMount, mount_of};
 use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait_use};
 use self::codegen_policy::codegen_source_problem;
@@ -514,12 +514,14 @@ struct SysModuleSpec {
 }
 
 // A module `mount_sys_modules` read for a target: its package, name, `.vsys`
-// path and the source of its declarations.
+// path, the source of its declarations, and the library its functions call,
+// empty when it declares none.
 struct MountedModule {
     pkg: u64,
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
     source: ChunkSeq[u8],
+    library: ChunkSeq[u8],
 }
 
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first), the
@@ -942,12 +944,15 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
 }
 
 // Reads every package's `[vsys.<name>]` modules for the target `triple` and
-// records the source of their declarations. False when one does not read;
-// `check` reports why.
+// records the source of their declarations, once per graph. False when one
+// does not read; `check` reports why.
 pub fn mount_sys_modules(
     inout graph.{packages, mounted}: PackageGraph,
     in triple: Slice[u8],
 ) -> bool eff [Ffi[StdFs]] {
+    if !graph.mounted.is_empty() {
+        return true;
+    }
     let name = match String::from_utf8(in triple) {
         Option::Some(n) => n,
         Option::None => return false,
@@ -978,8 +983,8 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
-    let source = match sys_declarations(in text.as_slice(), target) {
-        Option::Some(source) => source,
+    let mount = match sys_mount(in text.as_slice(), in spec.name.as_slice(), target) {
+        Option::Some(mount) => mount,
         Option::None => return Option::None,
     };
     Option::Some(
@@ -987,15 +992,16 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
             pkg,
             name: copy_bytes_seq(in spec.name),
             path: copy_bytes_seq(in spec.path),
-            source,
+            source: mount.declarations,
+            library: mount.library,
         },
     )
 }
 
-fn sys_declarations(in text: Slice[u8], target: SysTarget) -> Option[ChunkSeq[u8]] {
+fn sys_mount(in text: Slice[u8], in name: Slice[u8], target: SysTarget) -> Option[SysMount] {
     handle Fail[ModuleError] in {
         let ir = read_sys_module(in text, target);
-        Option::Some(declarations_source(in ir))
+        Option::Some(mount_of(in ir, in name))
     } with {
         return v => v,
         raise(_error, _) => Option::None,
@@ -1034,6 +1040,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 name: copy_bytes_seq(in module.name),
                 path: copy_bytes_seq(in module.path),
                 source: copy_bytes_seq(in module.source),
+                library: copy_bytes_seq(in module.library),
             },
         );
     }
@@ -3921,6 +3928,17 @@ pub fn lint_has_descriptors(in discovered: Option[PackageGraph]) -> Option[bool]
         return Option::Some(false);
     }
     Option::None
+}
+
+// The library of each mounted module that declares functions, in mount order.
+pub fn mounted_libraries(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut libraries = ChunkSeq::new[ChunkSeq[u8]]();
+    for module in graph.mounted.as_slice() {
+        if !module.library.is_empty() {
+            libraries.push(copy_bytes_seq(in module.library));
+        }
+    }
+    libraries
 }
 
 pub fn discovered_vsys_paths(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
