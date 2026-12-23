@@ -71,9 +71,8 @@ value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
 performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
 value. `vesper run` and `vesper build`, native and `wasm32-wasip2`, execute the holes
 of a single-file module. A Wasm module that uses holes is unoptimized and
-reclaims no heap, and a native build keeps the memory of the values already
-written when a `try_open_hole` block returns `Err`. A package types no hole
-operation and `reuse_hole` is missing.
+reclaims no heap. A package types no hole operation and `reuse_hole` is
+missing.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
