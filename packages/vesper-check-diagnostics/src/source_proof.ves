@@ -2008,6 +2008,36 @@ fn evaluate(
 
 // `None`: no value, with a placeholder payload that settles to the type's width. A unit
 // variant of a modelled enum is the same kind of value.
+// An integer constant read by name, as its value. Another constant declines.
+fn constant_value(in a: Ast, inout p: Prover, name: u32) -> Val {
+    for i in 0..a.constants.len() {
+        if let Option::Some(constant) = a.constants.try_get(i) {
+            if constant.name != name {
+                continue;
+            }
+            if constant.literal == none() || lit_at(in a, constant.literal).kind != LIT_INT {
+                return unknown();
+            }
+            let declared = type_shape(in a, constant.ty);
+            if !typed(declared) {
+                return unknown();
+            }
+            let spelled = ExprNode {
+                kind: EX_LITERAL,
+                start: constant.start,
+                end: constant.end,
+                a: constant.literal,
+                b: none(),
+                c: none(),
+                d: none(),
+                e: none(),
+            };
+            return fit(inout p, literal_value(in a, spelled), declared);
+        }
+    }
+    unknown()
+}
+
 fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
     if !is_none_name(in a, e.a) {
         return match enum_constructor(in a, e.a) {
@@ -2015,7 +2045,7 @@ fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
                 let built = enum_value(in a, inout p, e, c);
                 known_value(in a, inout p, built, c)
             },
-            Option::None => unknown(),
+            Option::None => constant_value(in a, inout p, e.a),
         };
     }
     let tag = match term_of_bool(inout p, false) {
@@ -4649,6 +4679,35 @@ fn struct_refines_fields(in a: Ast, name: u32) -> bool {
     false
 }
 
+// Whether `ty` is a struct whose only predicates are on packed `Option`s and on tables of them.
+// A packed `Option` is a type of its own, so a value of the struct owes nothing where it is read:
+// a function needs a proof only where it builds or writes one, which `writes_refined_field` and
+// the struct literals find.
+fn packed_fields_only(in a: Ast, written: u32, depth: u64) -> bool {
+    let ty = base(in a, resolve(in a, written));
+    let node = type_at(in a, ty);
+    if depth >= PRODUCT_DEPTH
+        || node.kind != TYPE_NAMED
+        || list_len(in a, node.b) != 0
+        || find_struct(in a, node.a).is_none()
+        || !product_struct(in a, ty)
+    {
+        return false;
+    }
+    for i in 0..element_count(in a, ty) {
+        let field = element_type(in a, ty, i);
+        let owed = if refined_field(in a, field) {
+            !packed_option(in a, field) && !refined_sequence(in a, field)
+        } else {
+            refined_fields(in a, field, depth +% 1) && !packed_fields_only(in a, field, depth +% 1)
+        };
+        if owed {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether an enum has a field with a predicate.
 fn enum_refines_fields(in a: Ast, info: EnumInfo) -> bool {
     let adt = match enum_adt(in a, info) {
@@ -5116,6 +5175,14 @@ fn block_value(
         let pat = pat_at(in a, stmt.pat);
         if pat.kind == PAT_TUPLE {
             if !bind_tuple(in a, inout p, inout fr, in entry, stmt, pat, depth) {
+                return unknown();
+            }
+            continue;
+        }
+        // `let _ = e;` runs `e`, which owes what it owes, and binds nothing.
+        if pat.kind == PAT_WILD && type_at(in a, stmt.ty).kind == INFERRED_TYPE {
+            let _ = evaluate(in a, inout p, inout fr, in entry, stmt.value, unknown_shape(), depth);
+            if p.declined {
                 return unknown();
             }
             continue;
@@ -6712,7 +6779,10 @@ fn apply_function(
         let s = type_shape(in a, before(in a, pm.ty));
         if !supported(s)
             || pm.pass != arg.pass
-            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Out)
+            || (pm.pass != TyPass::In
+                && pm.pass != TyPass::Inout
+                && pm.pass != TyPass::Out
+                && pm.pass != TyPass::Sink)
             || (pm.pass == TyPass::Inout && refined_update(in a, pm.ty))
         {
             return unknown();
@@ -7578,7 +7648,9 @@ pub fn refined_type(in a: Ast, ty: u32) -> bool {
 }
 
 fn refined_signature(in a: Ast, f: FnNode) -> bool {
-    if refined_field(in a, f.result) || refined_fields(in a, f.result, 0) {
+    if refined_field(in a, f.result)
+        || (refined_fields(in a, f.result, 0) && !packed_fields_only(in a, f.result, 0))
+    {
         return true;
     }
     for i in 0..list_len(in a, f.params) {
@@ -7587,8 +7659,8 @@ fn refined_signature(in a: Ast, f: FnNode) -> bool {
         ) {
             if refined_field(in a, pm.ty)
                 || refined_field(in a, before(in a, pm.ty))
-                || refined_fields(in a, before(in a, pm.ty), 0)
                 || before(in a, pm.ty) != pm.ty
+                || (refined_fields(in a, pm.ty, 0) && !packed_fields_only(in a, pm.ty, 0))
             {
                 return true;
             }
@@ -7705,6 +7777,14 @@ fn place_through(in a: Ast, id: u32, in labels: Slice[u32]) -> bool {
     true
 }
 
+// Whether a method only reads its receiver: the reads a sequence has. A method of the same name
+// on a struct writes through that struct's own field labels, where it is found.
+fn reads_receiver(in a: Ast, method: u32) -> bool {
+    named(in a, method, in SEQ_TRY_GET)
+        || named(in a, method, in SEQ_LEN)
+        || named(in a, method, in SEQUENCE_IS_EMPTY)
+}
+
 // Whether `f` could change a refined field of a struct that already exists:
 // it assigns through one, or lends a place through one to a callee or as a
 // method receiver. Building a struct is `EX_STRUCT`, handled by the caller.
@@ -7741,7 +7821,10 @@ fn writes_refined_field(in a: Ast, f: FnNode) -> bool {
             continue;
         }
         let callee = expr_at(in a, e.a);
-        if callee.kind == EX_FIELD && place_through(in a, callee.a, in labels) {
+        if callee.kind == EX_FIELD
+            && !reads_receiver(in a, callee.b)
+            && place_through(in a, callee.a, in labels)
+        {
             return true;
         }
         for j in 0..list_len(in a, e.c) {
@@ -7898,8 +7981,9 @@ fn verify_function(
             continue;
         }
         let s = type_shape(in a, before(in a, pm.ty));
+        // A `sink` parameter holds a value from outside, as an `in` one does.
         if !supported(s)
-            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
+            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Sink)
             || (pm.pass == TyPass::Inout && refined_update(in a, pm.ty))
         {
             return unsupported;
