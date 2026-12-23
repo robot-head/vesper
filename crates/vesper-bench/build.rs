@@ -1,4 +1,4 @@
-//! Link the Vesper library in port/runner/ (with @vesper/bench in vesper/) and
+//! Link the Vesper library in port/runner/ (over packages/vesper-bench) and
 //! set cfg(vesper_port); see "Crates the compiler links" in
 //! docs/maintenance/porting-a-crate.md.
 fn main() {

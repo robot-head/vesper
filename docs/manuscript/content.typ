@@ -7162,7 +7162,7 @@ theorem paired_additive_drift_difference (a b commonDrift : Int) :
 
 === 24.5 Self-Hosted Paired A/B Statistical Engine, Layout Runner, and Gate Auditor (`@vesper/bench`)
 <ch-23-5>
-`@vesper/bench` (`crates/vesper-bench/vesper` and `packages/vesper-layout-runner`) implements 48-bit wrap-safe PMU counter deltas (`width48_modular_delta_exact`), SplitMix64 64-byte-aligned entry-offset schedules, Hodges-Lehmann paired median-shift estimation (`paired_additive_drift_difference`), and `@bench` contract gates (`zero_alloc`, `expect_vectorized`, `max_cycles`) in Vesper, reading hardware counters via `@vesper-std/cpu` (`rdpmc` / `pmccntr_el0`) and `@vesper/bench-pmu` `.vsys` bindings.
+`@vesper/bench` (`packages/vesper-bench` and `packages/vesper-layout-runner`) implements 48-bit wrap-safe PMU counter deltas (`width48_modular_delta_exact`), SplitMix64 64-byte-aligned entry-offset schedules, Hodges-Lehmann paired median-shift estimation (`paired_additive_drift_difference`), and `@bench` contract gates (`zero_alloc`, `expect_vectorized`, `max_cycles`) in Vesper, reading hardware counters via `@vesper-std/cpu` (`rdpmc` / `pmccntr_el0`) and `@vesper/bench-pmu` `.vsys` bindings.
 
 
 == 25. Vesper Tempest: Model Checking, Nemesis Chaos, and Consistency Oracles

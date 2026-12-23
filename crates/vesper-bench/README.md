@@ -2,7 +2,7 @@
 
 This crate is the callback runner that Rust crates measure with. The run loop
 and the clock are Rust. The configuration check, the epoch fold and the
-median-ratio analysis are Vesper: the [`@vesper/bench`](vesper/README.md)
+median-ratio analysis are Vesper: the [`@vesper/bench`](../../packages/vesper-bench/README.md)
 package, which `build.rs` links through [`port/runner`](port/runner/src/lib.ves).
 The `vesper-port` feature is accepted for dependents and changes nothing.
 Vesper programs use `@vesper/bench` directly.
@@ -42,7 +42,7 @@ equal operation counts per arm. Zero totals/operations fail. Warmups are not
 included in statistical evidence.
 
 `analyze_pairs(samples, max_regression_bp)` applies the
-[population-median confidence gate](vesper/README.md#optional-population-median-confidence-gate)
+[population-median confidence gate](../../packages/vesper-bench/README.md#optional-population-median-confidence-gate)
 to a report's pairs.
 
 Run `cargo run --manifest-path crates/vesper-bench/Cargo.toml --example paired_callbacks`.
