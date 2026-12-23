@@ -526,10 +526,14 @@ theorem spill_path (spill : SpillAction) (tail : DropTail) (r : NestedLocalRow)
   cases lane : r.lane != productLane <;>
     cases register : at64 body.sreg slot == 0 <;>
     cases addr : at32 body.saddr slot == invalid <;>
+    cases flag : r.kind &&& (262144 : UInt64) != 0 <;>
+    cases owned : r.kind &&& (1048576 : UInt64) != 0 <;>
     cases fresh <;>
     simp only [productLane] at lane <;>
     simp only [throughSlot,openGraphLocals9,toDrop,spillLocal,appendLocal,needsSpill,
-      productLane,localKindMask,dropNeeded,dropSlotFlag,lane,register,addr,Bool.false_eq_true,ite_true,ite_false] <;> rfl
+      productLane,localKindMask,dropNeeded,dropSlotFlag,ownedParamFlag,flag,owned,lane,register,addr,
+      Bool.and_true,Bool.and_false,Bool.true_and,Bool.false_and,Bool.or_true,Bool.or_false,
+      Bool.true_or,Bool.false_or,Bool.false_eq_true,ite_true,ite_false] <;> rfl
 
 noncomputable def dropFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (out : SpillResult) : Option LocalAnswer :=
@@ -571,28 +575,24 @@ theorem spill_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
 
 theorem drop_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (body : Body) (b : SessionBuilder) :
-    «$block_Body::graph_locals_51$fuel» (k+dropSteps r) r.index r.stop r.kind r.size r.treeStart
-      r.treeLength slot fresh r.ptr b r.names body r.rest =
+    «$block_Body::graph_locals_51$fuel» (m := Option) (k+dropSteps r) r.index r.stop r.kind r.size
+      r.treeStart r.treeLength slot fresh r.ptr b r.names body r.rest =
         «$block_Body::graph_locals_36$fuel» k r.index r.stop r.kind r.size r.treeStart
           r.treeLength slot r.ptr b r.names body r.rest (dropNeeded r fresh) := by
   unfold dropSteps dropNeeded
   cases owned : r.kind &&& dropSlotFlag != 0
   · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_51$fuel»]
-    dsimp only
     rw [show (r.kind &&& (262144 : UInt64) != 0) = false from owned,ite_eq_right Bool.false_ne_true,
       «$block_Body::graph_locals_35$fuel»]
     rfl
   · rw [ite_eq_left rfl,«$block_Body::graph_locals_51$fuel»]
-    dsimp only
     rw [show (r.kind &&& (262144 : UInt64) != 0) = true from owned,ite_eq_left rfl,
       «$block_Body::graph_locals_33$fuel»]
     cases fresh
-    · dsimp only
-      rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_53$fuel»,
+    · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_53$fuel»,
         «$block_Body::graph_locals_54$fuel»]
       rfl
-    · dsimp only
-      rw [ite_eq_left rfl,«$block_Body::graph_locals_52$fuel»,«$block_Body::graph_locals_54$fuel»]
+    · rw [ite_eq_left rfl,«$block_Body::graph_locals_52$fuel»,«$block_Body::graph_locals_54$fuel»]
       rfl
 
 theorem spill_report (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
