@@ -309,7 +309,8 @@ TestBlock      ::= 'test' '{' ( UseDecl | Attr* Item )* '}' ;
 UseDecl        ::= Vis? 'use' UseRoot ( '::' LowerIdent )* '::' UseTarget ';' ;
 UseRoot        ::= PackageRoot                         (* `@pkg/sub` or `@pkg::sub` *)
                  | 'self'                              (* this package's root *)
-                 | 'super' ( '::' 'super' )* ;         (* an ancestor module *)
+                 | 'super' ( '::' 'super' )*           (* an ancestor module *)
+                 | 'sys' ;                             (* `[vsys.<name>]` modules *)
 PackagePart    ::= LowerIdent ( '-' LowerIdent )* ;
 UseTarget      ::= UseName | '{' UseName ( ',' UseName )* ','? '}' ;
 UseName        ::= ( UpperIdent | LowerIdent ) ( 'as' ( UpperIdent | LowerIdent ) )? ;
@@ -3162,7 +3163,7 @@ export_lean4_specs = ["src/wal_txn.ves"]
 
 *Path dependencies (implemented).* A `[dependencies]` entry with a `path` names a local package directory relative to the manifest: `"@demo/geometry" = { version = "^0.1", path = "../geometry" }`. The dependency's `Loom.toml` must declare the same package name and a version satisfying `version`. The checker assembles the root package and its dependency closure into one compilation unit. Package cycles, duplicate directories for the same package, or entries missing `path` (registry dependencies are not implemented yet) fail with an error. `vesper check`, `run`, `jit`, `build`, and `emit` accept a package directory in place of a source file.
 
-*Modules and imports (implemented in `packages/vesper-check-names-packages`, porting `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. Each module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, a module path, and one item or a braced list of items, each optionally renamed with `as`. After `@`, adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`; source also accepts `@scope/name` with the same package identity. Use `self` for the importing package.
+*Modules and imports (implemented in `packages/vesper-check-names-packages`, porting `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. Each module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, a module path, and one item or a braced list of items, each optionally renamed with `as`. After `@`, adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`; source also accepts `@scope/name` with the same package identity. Use `self` for the importing package. A path that starts with `sys::` names a module of the importing package's `sys` tree, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` import the same constant of the module that `[vsys.os]` mounts.
 
 ```vesper
 use @vesper-std::collections::{ChunkSeq, CacheBTree};
