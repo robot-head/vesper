@@ -272,6 +272,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-loom-transport",
     "packages/vesper-loom-trust",
     "packages/vesper-loom-tuf",
+    "packages/vesper-loom-vpkg",
     "packages/vesper-lsp",
     "packages/vesper-lsp-features",
     "packages/vesper-lsp-format",
