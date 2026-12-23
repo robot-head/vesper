@@ -17,7 +17,6 @@ STAGE2_OBJECTS = [
     "arrays",
     "atoms",
     "bench",
-    "flux",
     "fnptrs",
     "kit",
     "pilot",
