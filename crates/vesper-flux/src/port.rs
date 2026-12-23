@@ -55,7 +55,7 @@ pub(crate) fn frontier_error(e: FrErr) -> Error {
     match e {
         FrErr::Regression => Error::WatermarkRegression,
         FrErr::Holds => Error::Limit("frontier holds"),
-        FrErr::Exhausted => Error::IdentityExhausted,
+        FrErr::FrExhausted => Error::IdentityExhausted,
         FrErr::Stale => Error::StaleTicket,
     }
 }
@@ -418,7 +418,7 @@ fn cp_error(e: CpErr) -> Error {
         CpErr::Work => Error::Limit("work"),
         CpErr::Overflow => Error::Overflow,
         CpErr::Bytes => Error::Limit("checkpoint bytes"),
-        CpErr::Truncated => Error::Checkpoint("truncated"),
+        CpErr::CpTruncated => Error::Checkpoint("truncated"),
         CpErr::Checksum => Error::Checkpoint("checksum"),
         CpErr::Version => Error::Checkpoint("version"),
         CpErr::Identity => Error::Checkpoint("identity"),
@@ -949,11 +949,6 @@ pub(crate) fn kf_splitmix64(key: i64) -> u64 {
     binding::kf_splitmix64(key)
 }
 
-#[cfg(test)]
-pub(crate) fn kf_hex(b: &[u8]) -> String {
-    String::from_utf8(binding::kf_hex(b)).expect("hex is ASCII")
-}
-
 pub(crate) fn kf_recover_progress(
     partitions: usize,
     tag: &[u8],
@@ -984,23 +979,6 @@ pub(crate) fn kf_progress_metadata(epoch: u64, tag: &[u8]) -> String {
     String::from_utf8(binding::kf_progress_metadata(epoch, tag)).expect("progress is ASCII")
 }
 
-#[cfg(test)]
-pub(crate) fn kf_parse_progress(
-    meta: &str,
-    expected_tag_hex_len: usize,
-) -> Result<(u64, String), Error> {
-    let (epoch, tag_start, tag_len) =
-        binding::kf_parse_progress(meta.as_bytes(), w(expected_tag_hex_len)).map_err(cdc_error)?;
-    let start = usize::try_from(tag_start).map_err(|_| Error::Overflow)?;
-    let len = usize::try_from(tag_len).map_err(|_| Error::Overflow)?;
-    let tag = meta
-        .as_bytes()
-        .get(start..start + len)
-        .and_then(|s| std::str::from_utf8(s).ok())
-        .ok_or(Error::Kafka("output progress"))?;
-    Ok((epoch, tag.to_owned()))
-}
-
 pub(crate) fn cl_bin_of(key: i64) -> usize {
     binding::cl_bin_of(key) as usize
 }
@@ -1017,7 +995,7 @@ fn cl_error(e: ClErr) -> Error {
         ClErr::Workers => Error::Limit("workers"),
         ClErr::RescaleSchedule => Error::Cluster("live rescale schedule"),
         ClErr::Overflow => Error::Overflow,
-        ClErr::Truncated => Error::Checkpoint("truncated"),
+        ClErr::ClTruncated => Error::Checkpoint("truncated"),
         ClErr::ChannelSchema => Error::Checkpoint("channel schema"),
         ClErr::StateLimit => Error::Limit("checkpoint state"),
         ClErr::Noncanonical => Error::Checkpoint("noncanonical rows"),

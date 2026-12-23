@@ -4,7 +4,6 @@ load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "root_path")
 
 _SHIM = "vesper-cranelift-sys"
-_RUNNER = "vesper-stage2-runner"
 _WASMTIME_BACKEND = "wasmtime-internal-cranelift"
 _DEV = "dev"
 _FEATURE_SETS = {"default": [], "all": ["--all-features"]}
@@ -12,7 +11,7 @@ _CARGO_METADATA = ["metadata", "--locked", "--format-version=1"]
 _ROOT_LOCK = "Cargo.lock"
 _MANIFEST = "Cargo.toml"
 _AUXILIARY_LOCKS = [
-    "crates/vesper-forge-runner/fixtures/guest/Cargo.lock",
+    "packages/vesper-forge-runner/fixtures/guest/Cargo.lock",
     "crates/vesper-loom-sandbox/fixtures/guest/Cargo.lock",
     "crates/vesper-loom-sandbox/fixtures/quotation/guest/Cargo.lock",
     "tools/logos42/Cargo.lock",
@@ -31,38 +30,12 @@ _VCL_LOWERING = ["__vcl_1host__", "__vcl_1decls__", "__vcl__"]
 _CRANELIFT_SYMBOL = "cranelift"
 _ELF_ENTRY = "_start"
 
-# Delete each entry with the edge it describes. Exact equality catches stale
-# entries too, so a dependency removed today cannot silently return tomorrow.
-# Include paths through ordinary libraries as well as the shim and Wasmtime.
-_WASM = ["wasmtime", "wasmtime-wasi"]
-
-# A new transitive release of the backend can hide behind an unchanged
-# first hop. Pin the actual resolved packages independently of the edges.
-_WASMTIME_CODEGEN_VERSION = "0.138.1"
-_REMAINING_PACKAGES = {
-    "cranelift-assembler-x64": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-assembler-x64-meta": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-bforest": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-bitset": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-codegen": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-codegen-meta": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-codegen-shared": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-control": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-entity": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-frontend": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-isle": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-native": [_WASMTIME_CODEGEN_VERSION],
-    "cranelift-srcgen": [_WASMTIME_CODEGEN_VERSION],
-    _WASMTIME_BACKEND: ["51.0.1"],
-}
-_REMAINING = {
-    "vesper-forge": ["vesper-loom-sandbox"],
-    "vesper-forge-runner": ["vesper-forge", "vesper-loom-sandbox"],
-    # The Slang guest needs Wasm exceptions (exnref), which
-    # the serial Wasmi host cannot execute.
-    "vesper-loom-sandbox": _WASM,
-    _RUNNER: ["dev:wasmtime-wasi", "wasmtime"],
-}
+# The Cargo workspace packages that reach Cranelift, by the edges they reach it
+# through, and the resolved Cranelift packages with their versions. No workspace
+# path reaches it. Delete each entry with the edge it describes: exact equality
+# catches stale entries too, so a dependency removed cannot silently return.
+_REMAINING_PACKAGES = {}
+_REMAINING = {}
 
 # Cargo cannot see the prebuilt Wasmtime CLI in the Stage 2 build. Track the workspace targets
 # that use them in the shipped Linux configuration. The pure Vesper API
@@ -321,7 +294,9 @@ def _retired(ctx: TaskContext) -> int:
     return _audit_compiler(ctx, executable(ctx, root, _SHIPPED_COMPILER))
 
 def _check(ctx: TaskContext) -> int:
-    if not _REMAINING:
+    # The retirement check also rejects the Wasmtime the Bazel build runs as a
+    # tool, so it waits for `_REMAINING_HOSTS` to be empty too.
+    if not _REMAINING and not _REMAINING_HOSTS:
         return _retired(ctx)
     root = ctx.std.env.aspect_root_dir()
     _check_lockfiles(ctx, root, _REMAINING_PACKAGES)
@@ -333,14 +308,6 @@ def _check(ctx: TaskContext) -> int:
         if errors:
             ctx.std.process.exit(1, "Cargo (%s features)\n%s" % (mode, "\n".join(errors)))
         print("Cargo (%s features): %d workspace packages still reach Cranelift" % (mode, len(edges)))
-    # The runner never links Vesper's own shim. Check its graph in isolation.
-    tree = capture(ctx, "cargo", [
-        "tree", "--locked", "-p", _RUNNER,
-        "--target", "all", "--edges", "normal,build,dev", "--prefix", "none",
-    ], root)
-    crates = [line.split()[0] for line in tree.splitlines() if line.strip()]
-    if _RUNNER not in crates or _SHIM in crates:
-        ctx.std.process.exit(1, "Expected the Stage 2 runner without Vesper's Cranelift shim")
     return 0
 
 check_cranelift_dependencies = task(
