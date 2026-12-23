@@ -26,12 +26,21 @@
 //   set of invalid values makes the resource a `struct` over the carrier in the
 //   module, whose result is an `Option` of it. Only an `Option` takes an error
 //   contract, whose predicate starts with `ret.is_none()`.
+// - A `callback` whose parameters are integers or floats and whose result is
+//   one or `Unit`. The wrapper takes a Vesper function and hands it on, so the
+//   caller passes a top-level function. A `nocapture` callback is used only
+//   during the call; C may keep any other.
+// - A `fnptr` value, a C function pointer C handed out. A result is an `Option`
+//   or `AssumeValid` of it, and the module exports its name with a `call`
+//   method. A `dynload` table is a `copy struct` of one such pointer per member,
+//   `Option` for an `@optional` one, which `load_with` fills from a loader of
+//   addresses (see `module_tables`). A call through a pointer takes no `CStr`,
+//   `CWStr`, slice or callback.
 // - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
 //   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
 //   length where C declares `n`. A length that several slices share, or that a
 //   type narrower than 64 bits holds, needs an error contract: the wrapper
 //   returns the error before the call when the lengths differ or do not fit.
-use @vesper-std/fmt::fmt;
 use self::module_check::reads_result;
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_eval::divide;
@@ -50,21 +59,25 @@ use self::module_ir::{
     SysName,
     SysParameter,
     SysScalar,
+    SysSignature,
     SysTypeKind,
+    blank_fun,
     const_at,
     enum_at,
     expr_at,
     fun_at,
+    group_at,
     no_name,
     no_span,
     param_at,
     resource_at,
     sentinel_at,
+    signature_at,
     struct_at,
     type_at,
     variant_at,
 };
-use self::module_target::scalar_name;
+use self::module_target::{SysOs, SysTarget, scalar_name};
 use self::module_wire::{
     put_module_literal,
     put_wire_declaration,
@@ -120,6 +133,20 @@ const MAX_I8: u64 = 127;
 const MAX_I16: u64 = 32767;
 const MAX_I32: u64 = 2147483647;
 const NO_LIMIT: u64 = 0;
+
+// The `group` of the `SysFun` made for a `fnptr` type, which is no member of a
+// `dynload` table.
+const FNPTR_GROUP: u64 = SYS_NONE -% 1;
+
+// The C function that answers its first argument when it fills no bytes, which
+// is how an address becomes a function pointer.
+const ADDRESS_IDENTITY: Str = "memset";
+const ADDRESS_SUFFIX: Str = "__at";
+// The parameter a call through a function pointer takes the pointer in.
+const RECEIVER: Str = "self";
+// The C library a module with `link none` imports `ADDRESS_IDENTITY` from.
+const C_LIBRARY: Str = "c";
+const WINDOWS_C_LIBRARY: Str = "msvcrt";
 
 const BYTE_BITS: u64 = 8;
 const WIDEST_BYTES: u64 = 8;
@@ -187,6 +214,9 @@ copy enum Spelled {
     // An `Option` result of the resource at this index, which is a `struct`
     // over its integer carrier.
     SpOptionValue(u64),
+    // An `Option` or `AssumeValid` result of the `fnptr` at this index.
+    SpOptionFnptr(u64),
+    SpAssumedFnptr(u64),
     // Not a type the library takes.
     SpOther,
 }
@@ -207,6 +237,8 @@ fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
         | Spelled::SpValidHandle(_)
         | Spelled::SpAssumedHandle(_)
         | Spelled::SpOptionValue(_)
+        | Spelled::SpOptionFnptr(_)
+        | Spelled::SpAssumedFnptr(_)
         | Spelled::SpOther => (),
     }
 }
@@ -215,32 +247,35 @@ fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
 fn put_result_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, spelled: Spelled) {
     match spelled {
         Spelled::SpFlags(item) => put_name(inout text_out, in ir, enum_at(in ir, item).name),
-        Spelled::SpValidEnum(item) => fmt{
-            inout text_out;
-            put("Result["),
-            put_name(in ir, enum_at(in ir, item).name),
-            put(", ForeignInvalid]")
+        Spelled::SpValidEnum(item) => {
+            put(inout text_out, "Result[");
+            put_name(inout text_out, in ir, enum_at(in ir, item).name);
+            put(inout text_out, ", ForeignInvalid]");
         },
-        Spelled::SpValidHandle(item) => fmt{
-            inout text_out;
-            put("Result["),
-            put_name(in ir, resource_at(in ir, item).name),
-            put(", ForeignInvalid]")
+        Spelled::SpValidHandle(item) => {
+            put(inout text_out, "Result[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, ", ForeignInvalid]");
         },
-        Spelled::SpOptionHandle(item) => fmt{
-            inout text_out;
-            put("Option["),
-            put_name(in ir, resource_at(in ir, item).name),
-            put("]")
+        Spelled::SpOptionHandle(item) => {
+            put(inout text_out, "Option[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, "]");
         },
         Spelled::SpAssumedHandle(item) =>
             put_name(inout text_out, in ir, resource_at(in ir, item).name),
-        Spelled::SpOptionValue(item) => fmt{
-            inout text_out;
-            put("Option["),
-            put_name(in ir, resource_at(in ir, item).name),
-            put("]")
+        Spelled::SpOptionValue(item) => {
+            put(inout text_out, "Option[");
+            put_name(inout text_out, in ir, resource_at(in ir, item).name);
+            put(inout text_out, "]");
         },
+        Spelled::SpOptionFnptr(item) => {
+            put(inout text_out, "Option[");
+            put_name(inout text_out, in ir, signature_at(in ir, item).name);
+            put(inout text_out, "]");
+        },
+        Spelled::SpAssumedFnptr(item) =>
+            put_name(inout text_out, in ir, signature_at(in ir, item).name),
         other => put_spelled(inout text_out, other),
     }
 }
@@ -342,7 +377,13 @@ fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
         },
         SysTypeKind::YtOption | SysTypeKind::YtAssumeValid => {
             let inner = type_at(in ir, node.inner);
-            if inner.kind != SysTypeKind::YtResource {
+            if inner.kind == SysTypeKind::YtSignature && !signature_at(in ir, inner.item).callback {
+                if node.kind == SysTypeKind::YtOption {
+                    Spelled::SpOptionFnptr(inner.item)
+                } else {
+                    Spelled::SpAssumedFnptr(inner.item)
+                }
+            } else if inner.kind != SysTypeKind::YtResource {
                 Spelled::SpOther
             } else if node.kind == SysTypeKind::YtOption && value_resource(in ir, inner.item) {
                 Spelled::SpOptionValue(inner.item)
@@ -434,6 +475,8 @@ fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
             Spelled::SpOptionHandle(item) => Spelled::SpOptionHandle(item),
             Spelled::SpValidHandle(item) => Spelled::SpValidHandle(item),
             Spelled::SpAssumedHandle(item) => Spelled::SpAssumedHandle(item),
+            Spelled::SpOptionFnptr(item) => Spelled::SpOptionFnptr(item),
+            Spelled::SpAssumedFnptr(item) => Spelled::SpAssumedFnptr(item),
             Spelled::SpOptionValue(item) => library_type(in ir, resource_at(in ir, item).ty),
             _ => library_type(in ir, word_type(fun)),
         },
@@ -553,6 +596,33 @@ fn put_operand(
     true
 }
 
+// Whether a value of type `ty` crosses a callback as itself: an integer the
+// library spells as the wrapper does, or a float.
+fn callback_value(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => node.scalar != SysScalar::YcIsize,
+        SysTypeKind::YtFloat32 | SysTypeKind::YtFloat64 => true,
+        _ => false,
+    }
+}
+
+// Whether a library can declare the callback `signature`.
+fn callback_mountable(in ir: SysModuleIr, signature: SysSignature) -> bool {
+    if !signature.callback
+        || !(is_unit(in ir, signature.result) || callback_value(in ir, signature.result))
+    {
+        return false;
+    }
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        let param = param_at(in ir, i);
+        if param.mode != SysMode::YmUnmoded || !callback_value(in ir, param.ty) {
+            return false;
+        }
+    }
+    true
+}
+
 // How a wrapper passes one C parameter.
 copy enum Passing {
     PsNumber,
@@ -571,6 +641,10 @@ copy enum Passing {
     PsHandle,
     // A resource, held as a `struct` over its integer carrier.
     PsValue,
+    // A function C calls.
+    PsCallback,
+    // A C function pointer C handed out, passed back to it.
+    PsFnptr,
     PsRefused,
 }
 
@@ -659,6 +733,26 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
         };
     }
     let declared = type_at(in ir, param.ty);
+    if declared.kind == SysTypeKind::YtSignature && !signature_at(in ir, declared.item).callback {
+        return if param.mode == SysMode::YmUnmoded && !coupled {
+            Passing::PsFnptr
+        } else {
+            Passing::PsRefused
+        };
+    }
+    if declared.kind == SysTypeKind::YtSignature {
+        let lent = param.mode == SysMode::YmUnmoded
+            || param.mode == SysMode::YmNocapture
+            || param.mode == SysMode::YmRetain;
+        return if lent
+            && !coupled
+            && callback_mountable(in ir, signature_at(in ir, declared.item))
+        {
+            Passing::PsCallback
+        } else {
+            Passing::PsRefused
+        };
+    }
     if declared.kind == SysTypeKind::YtResource {
         let lent = param.mode == SysMode::YmIn
             || param.mode == SysMode::YmInout
@@ -775,8 +869,9 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
             | Spelled::SpValidBool
             | Spelled::SpValidEnum(_)
             | Spelled::SpValidHandle(_)
-            | Spelled::SpAssumedHandle(_) => return false,
-            Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) =>
+            | Spelled::SpAssumedHandle(_)
+            | Spelled::SpAssumedFnptr(_) => return false,
+            Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) | Spelled::SpOptionFnptr(_) =>
                 return splits_on_none(in ir, fun),
             _ => (),
         }
@@ -797,11 +892,63 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
     }
 }
 
+// Whether Vesper calls `fun` through a function pointer: a `fnptr` type or a
+// member of a `dynload` table.
+fn indirect(fun: SysFun) -> bool {
+    fun.group != SYS_NONE
+}
+
+// Whether `fun` is a member of a `dynload` table or an `interface`.
+fn grouped(fun: SysFun) -> bool {
+    fun.group != SYS_NONE && fun.group != FNPTR_GROUP
+}
+
+// The functions the library declares: the module's own, the members of its
+// `dynload` tables, and one for each `fnptr` type.
+fn callable_count(in ir: SysModuleIr) -> u64 {
+    ir.funs.len() +% ir.signatures.len()
+}
+
+// Callable `i`, or none for a `callback` type, which C calls.
+fn callable_at(in ir: SysModuleIr, i: u64) -> Option[SysFun] {
+    if i < ir.funs.len() {
+        return Option::Some(fun_at(in ir, i));
+    }
+    let signature = signature_at(in ir, i -% ir.funs.len());
+    if signature.callback {
+        return Option::None;
+    }
+    let mut fun = blank_fun(signature.span);
+    fun.name = signature.name;
+    fun.params = signature.params;
+    fun.result = signature.result;
+    fun.group = FNPTR_GROUP;
+    Option::Some(fun)
+}
+
+// Whether a pointer call can pass parameter `index`: a `callback` declaration
+// takes one machine word each, takes no function, and its wrapper has no error
+// to return for a string C cannot take.
+fn pointer_call_passes(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    if named(in ir, param_at(in ir, index).name, in RECEIVER) {
+        return false;
+    }
+    match passing(in ir, fun, index) {
+        Passing::PsSlice
+        | Passing::PsCStr
+        | Passing::PsCWStr
+        | Passing::PsLength
+        | Passing::PsCallback => false,
+        _ => true,
+    }
+}
+
 fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
-    let plain = fun.group == SYS_NONE
-        && fun.variadic_from == SYS_NONE
+    let interface = grouped(fun) && group_at(in ir, fun.group).interface;
+    let plain = !interface
         && fun.slot_expr == SYS_NONE
-        && !fun.optional
+        && (!fun.optional || grouped(fun))
+        && fun.variadic_from == SYS_NONE
         && contract_mountable(in ir, fun);
     if !plain {
         return refuse_name(SysRefusal::YrUnsupportedFunction, fun.span, fun.name);
@@ -825,16 +972,27 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
                     && refuses_calls(in ir, fun)),
             _ => true,
         };
+        let mountable = mountable && (!indirect(fun) || pointer_call_passes(in ir, fun, i));
         if !mountable {
             return refuse_name(SysRefusal::YrUnsupportedFunction, param.span, param.name);
         }
     }
 }
 
+// Whether every function is called through a pointer.
+fn only_indirect(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if !indirect(fun_at(in ir, i)) {
+            return false;
+        }
+    }
+    true
+}
+
 // How the library of the module's functions links, else `YlNoLink` when it
 // declares none.
 pub fn library_kind(in ir: SysModuleIr) -> SysLinkKind eff [Fail[ModuleError]] {
-    if ir.funs.is_empty() {
+    if !has_callables(in ir) {
         return SysLinkKind::YlNoLink;
     }
     library_link(in ir).kind
@@ -858,7 +1016,8 @@ fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
         || link.kind == SysLinkKind::YlDynamic
         || link.kind == SysLinkKind::YlStatic;
     let bundled = link.kind == SysLinkKind::YlBundled;
-    if !bundled && (!named || link.name.start == link.name.end) {
+    let pointers_only = link.kind == SysLinkKind::YlNoLink && only_indirect(in ir);
+    if !bundled && !pointers_only && (!named || link.name.start == link.name.end) {
         return refuse(SysRefusal::YrUnsupportedLink, link.span);
     }
     link
@@ -880,6 +1039,69 @@ fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
 }
 
 // Parameter `index` as the library declares it.
+// The library's name for the callback at `item`. Library types are global, so
+// it holds the module's name.
+fn put_callback_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, signature_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+fn put_callback_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let signature = signature_at(in ir, item);
+    put(inout text_out, "    callback ");
+    put_callback_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "(");
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        let param = param_at(in ir, i);
+        if i != signature.params.start {
+            put(inout text_out, ", ");
+        }
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        put_spelled(inout text_out, library_type(in ir, param.ty));
+    }
+    put(inout text_out, ") -> ForeignVal[");
+    put_spelled(inout text_out, library_type(in ir, signature.result));
+    put(inout text_out, "];\n");
+}
+
+// The Vesper type of a function a wrapper passes to C as the callback at
+// `item`.
+fn put_callback_type(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let signature = signature_at(in ir, item);
+    put(inout text_out, "fn(");
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        if i != signature.params.start {
+            put(inout text_out, ", ");
+        }
+        put_spelled(inout text_out, wrapper_type(in ir, param_at(in ir, i).ty));
+    }
+    put(inout text_out, ")");
+    if !is_unit(in ir, signature.result) {
+        put(inout text_out, " -> ");
+        put_spelled(inout text_out, wrapper_type(in ir, signature.result));
+    }
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]]");
+}
+
 fn put_library_parameter(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -904,16 +1126,27 @@ fn put_library_parameter(
     }
     match kind {
         Passing::PsHandle => put(inout text_out, handle_mode(param)),
+        Passing::PsFnptr => put(inout text_out, "in "),
         _ => (),
+    }
+    if let Passing::PsCallback = kind {
+        // Unless it says `nocapture`, C may keep the function.
+        put(
+            inout text_out,
+            if param.mode == SysMode::YmNocapture {
+                "nocapture "
+            } else {
+                "retain "
+            },
+        );
     }
     put_name(inout text_out, in ir, param.name);
     put(inout text_out, ": ");
     match kind {
-        Passing::PsSlice => fmt{
-            inout text_out;
-            put("CData["),
-            put(scalar_name(target_scalar(in ir, param.ty))),
-            put("]")
+        Passing::PsSlice => {
+            put(inout text_out, "CData[");
+            put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+            put(inout text_out, "]");
         },
         Passing::PsStruct =>
             put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
@@ -921,17 +1154,68 @@ fn put_library_parameter(
             put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
         Passing::PsValue =>
             put_spelled(inout text_out, library_type(in ir, carrier_type(in ir, param.ty))),
+        Passing::PsCallback | Passing::PsFnptr =>
+            put_callback_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
-        Passing::PsNullablePointer => fmt{
-            inout text_out;
-            put("Option["),
-            put(scalar_name(target_scalar(in ir, param.ty))),
-            put("]")
+        Passing::PsNullablePointer => {
+            put(inout text_out, "Option[");
+            put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+            put(inout text_out, "]");
         },
         _ => put_spelled(inout text_out, library_type(in ir, param.ty)),
     }
+}
+
+// The library's name for `fun`: its own, or for one called through a pointer
+// the `callback` type of the pointer. Library types are global, so that holds
+// the module's name.
+pub fn put_callee_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    if grouped(fun) {
+        put_name(inout text_out, in ir, group_at(in ir, fun.group).name);
+        put(inout text_out, "__");
+    }
+    put_name(inout text_out, in ir, fun.name);
+    if indirect(fun) {
+        put(inout text_out, "__");
+        text_out.extend(in module);
+    }
+}
+
+// The import that makes an address a pointer to the `dynload` member `fun`.
+fn put_address_import(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    @link_name(\"");
+    put(inout text_out, ADDRESS_IDENTITY);
+    put(inout text_out, "\") fn ");
+    put_address_name(inout text_out, in ir, fun, in module);
+    put(inout text_out, "(address: usize, byte: i32, size: u64) -> ForeignVal[Option[");
+    put_callee_name(inout text_out, in ir, fun, in module);
+    put(inout text_out, "]];\n");
+}
+
+pub fn put_address_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, group_at(in ir, fun.group).name);
+    put(inout text_out, "__");
+    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, ADDRESS_SUFFIX);
+    put(inout text_out, "__");
+    text_out.extend(in module);
 }
 
 fn put_library_function(
@@ -941,13 +1225,13 @@ fn put_library_function(
     in module: Slice[u8],
 ) {
     put(inout text_out, "    ");
-    if fun.link_name.start != fun.link_name.end {
+    if !indirect(fun) && fun.link_name.start != fun.link_name.end {
         put(inout text_out, "@link_name(");
         put_quoted(inout text_out, in ir, fun.link_name);
         put(inout text_out, ") ");
     }
-    put(inout text_out, "fn ");
-    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, if indirect(fun) { "callback " } else { "fn " });
+    put_callee_name(inout text_out, in ir, fun, in module);
     put(inout text_out, "(");
     for i in fun.params.start..fun.params.start +% fun.params.count {
         let param = param_at(in ir, i);
@@ -960,17 +1244,25 @@ fn put_library_function(
     match library_result(in ir, fun) {
         Spelled::SpValidEnum(item) => put_wire_enum(inout text_out, in ir, item, in module),
         Spelled::SpValidHandle(item) => put_handle_name(inout text_out, in ir, item, in module),
-        Spelled::SpOptionHandle(item) => fmt{
-            inout text_out;
-            put("Option["),
-            put_handle_name(in ir, item, in module),
-            put("]")
+        Spelled::SpOptionHandle(item) => {
+            put(inout text_out, "Option[");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
         },
-        Spelled::SpAssumedHandle(item) => fmt{
-            inout text_out;
-            put("NonNull["),
-            put_handle_name(in ir, item, in module),
-            put("]")
+        Spelled::SpAssumedHandle(item) => {
+            put(inout text_out, "NonNull[");
+            put_handle_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
+        },
+        Spelled::SpOptionFnptr(item) => {
+            put(inout text_out, "Option[");
+            put_callback_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
+        },
+        Spelled::SpAssumedFnptr(item) => {
+            put(inout text_out, "NonNull[");
+            put_callback_name(inout text_out, in ir, item, in module);
+            put(inout text_out, "]");
         },
         spelled => put_spelled(inout text_out, spelled),
     }
@@ -983,8 +1275,12 @@ fn put_library_function(
 
 // Whether a function returns a `Validated` of the `enum` at `item`.
 fn validates_enum(in ir: SysModuleIr, item: u64) -> bool {
-    for i in 0..ir.funs.len() {
-        match result_type(in ir, fun_at(in ir, i).result) {
+    for i in 0..callable_count(in ir) {
+        let fun = match callable_at(in ir, i) {
+            Option::Some(fun) => fun,
+            Option::None => continue,
+        };
+        match result_type(in ir, fun.result) {
             Spelled::SpValidEnum(found) => if found == item {
                 return true;
             },
@@ -1002,10 +1298,29 @@ fn struct_item(in ir: SysModuleIr, ty: u64) -> u64 {
     }
 }
 
-// Whether a function takes a pointer to the `c struct` at `item`.
-fn takes_struct(in ir: SysModuleIr, item: u64) -> bool {
+// Whether a function takes the callback at `item`.
+fn takes_callback(in ir: SysModuleIr, item: u64) -> bool {
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsCallback => if type_at(in ir, param_at(in ir, j).ty).item == item {
+                    return true;
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+// Whether a function takes a pointer to the `c struct` at `item`.
+fn takes_struct(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..callable_count(in ir) {
+        let fun = match callable_at(in ir, i) {
+            Option::Some(fun) => fun,
+            Option::None => continue,
+        };
         for j in fun.params.start..fun.params.start +% fun.params.count {
             match passing(in ir, fun, j) {
                 Passing::PsStruct => if struct_item(in ir, param_at(in ir, j).ty) == item {
@@ -1248,8 +1563,12 @@ fn put_invalid_test(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64)
 
 // Whether a function returns an `Option` of the resource `struct` at `item`.
 fn returns_option(in ir: SysModuleIr, item: u64) -> bool {
-    for i in 0..ir.funs.len() {
-        match result_type(in ir, fun_at(in ir, i).result) {
+    for i in 0..callable_count(in ir) {
+        let fun = match callable_at(in ir, i) {
+            Option::Some(fun) => fun,
+            Option::None => continue,
+        };
+        match result_type(in ir, fun.result) {
             Spelled::SpOptionValue(found) => if found == item {
                 return true;
             },
@@ -1322,8 +1641,11 @@ fn put_resource_declaration(
 
 // Whether a function takes or returns the resource at `item`.
 fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
-    for i in 0..ir.funs.len() {
-        let fun = fun_at(in ir, i);
+    for i in 0..callable_count(in ir) {
+        let fun = match callable_at(in ir, i) {
+            Option::Some(fun) => fun,
+            Option::None => continue,
+        };
         match result_type(in ir, fun.result) {
             Spelled::SpOptionHandle(found)
             | Spelled::SpValidHandle(found)
@@ -1428,11 +1750,21 @@ fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysF
     put(inout text_out, ",\n    }\n");
 }
 
+// Whether the library of `ir` declares any function.
+fn has_callables(in ir: SysModuleIr) -> bool {
+    for i in 0..callable_count(in ir) {
+        if callable_at(in ir, i).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 // The library of the module `module`: empty when it declares no function.
-pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
+pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> ChunkSeq[u8]
     eff [Fail[ModuleError]] {
     let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if ir.funs.is_empty() {
+    if !has_callables(in ir) {
         return text_out;
     }
     let link = library_link(in ir);
@@ -1459,8 +1791,19 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
         put(inout text_out, "\"");
         text_out.extend(in module);
         put(inout text_out, "\"");
-    } else {
+    } else if link.name.start != link.name.end {
         put_quoted(inout text_out, in ir, link.name);
+    } else {
+        put(inout text_out, "\"");
+        put(
+            inout text_out,
+            if target.os == SysOs::YoWindows {
+                WINDOWS_C_LIBRARY
+            } else {
+                C_LIBRARY
+            },
+        );
+        put(inout text_out, "\"");
     }
     put(inout text_out, ",\n    artifact = \"");
     put(inout text_out, UNPINNED_ARTIFACT);
@@ -1480,10 +1823,29 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
             put_wire_declaration(inout text_out, in ir, item, in module);
         }
     }
+    for item in 0..ir.signatures.len() {
+        if takes_callback(in ir, item) {
+            put_callback_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    // The pointer types first, which the other functions may name.
+    for i in 0..callable_count(in ir) {
+        let fun = match callable_at(in ir, i) {
+            Option::Some(fun) => fun,
+            Option::None => continue,
+        };
+        check_function(in ir, fun);
+        if indirect(fun) {
+            put_library_function(inout text_out, in ir, fun, in module);
+        }
+    }
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
-        check_function(in ir, fun);
-        put_library_function(inout text_out, in ir, fun, in module);
+        if grouped(fun) {
+            put_address_import(inout text_out, in ir, fun, in module);
+        } else {
+            put_library_function(inout text_out, in ir, fun, in module);
+        }
     }
     put(inout text_out, "}\n");
     text_out
@@ -1520,28 +1882,32 @@ pub fn carrier_repr(scalar: SysScalar) -> SysScalar {
 fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in module: Slice[u8]) {
     text_out.extend(in module);
     put(inout text_out, "::");
-    put_name(inout text_out, in ir, fun.name);
+    put_callee_name(inout text_out, in ir, fun, in module);
     put(inout text_out, "(");
+    if indirect(fun) {
+        put(inout text_out, RECEIVER);
+    }
     for i in fun.params.start..fun.params.start +% fun.params.count {
         let param = param_at(in ir, i);
-        if i != fun.params.start {
+        if i != fun.params.start || indirect(fun) {
             put(inout text_out, ", ");
         }
         match passing(in ir, fun, i) {
-            Passing::PsSlice | Passing::PsPointer | Passing::PsNullablePointer => fmt{
-                inout text_out;
-                put(lend(param)),
-                put_name(in ir, param.name)
+            Passing::PsSlice | Passing::PsPointer | Passing::PsNullablePointer => {
+                put(inout text_out, lend(param));
+                put_name(inout text_out, in ir, param.name);
             },
-            Passing::PsStruct => fmt{
-                inout text_out;
-                put(lend(param)),
-                put_wire_local(in ir, param.name)
+            Passing::PsStruct => {
+                put(inout text_out, lend(param));
+                put_wire_local(inout text_out, in ir, param.name);
             },
-            Passing::PsHandle => fmt{
-                inout text_out;
-                put(handle_mode(param)),
-                put_name(in ir, param.name)
+            Passing::PsHandle => {
+                put(inout text_out, handle_mode(param));
+                put_name(inout text_out, in ir, param.name);
+            },
+            Passing::PsFnptr => {
+                put(inout text_out, "in ");
+                put_name(inout text_out, in ir, param.name);
             },
             Passing::PsValue => {
                 let ty = carrier_type(in ir, param.ty);
@@ -1771,10 +2137,9 @@ fn put_total_body(
     match to {
         Spelled::SpFlags(item) => put_flags_value(inout text_out, in ir, fun, item, in module),
         Spelled::SpValidEnum(item) => put_enum_match(inout text_out, in ir, fun, item, in module),
-        Spelled::SpCBool => fmt{
-            inout text_out;
-            put_call(in ir, fun, in module),
-            put(" != 0")
+        Spelled::SpCBool => {
+            put_call(inout text_out, in ir, fun, in module);
+            put(inout text_out, " != 0");
         },
         Spelled::SpOptionValue(item) => {
             put_option_name(inout text_out, in ir, item);
@@ -1865,7 +2230,7 @@ fn put_checked_body(
         put(inout text_out, ");\n");
     }
     match ok_type(in ir, fun) {
-        Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) => {
+        Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) | Spelled::SpOptionFnptr(_) => {
             put_split_on_none(inout text_out, in ir, fun);
             return;
         },
@@ -1873,18 +2238,16 @@ fn put_checked_body(
     }
     put(inout text_out, "    if ");
     match fun.contract {
-        SysErrorContract::YeDirectErrno => fmt{
-            inout text_out;
-            put(RESULT_LOCAL),
-            put(" != 0")
+        SysErrorContract::YeDirectErrno => {
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " != 0");
         },
-        SysErrorContract::YeNegErrno => fmt{
-            inout text_out;
-            put(RESULT_LOCAL),
-            put(" < 0 && "),
-            put(RESULT_LOCAL),
-            put(" >= "),
-            put(NEG_ERRNO_FLOOR)
+        SysErrorContract::YeNegErrno => {
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " < 0 && ");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, " >= ");
+            put(inout text_out, NEG_ERRNO_FLOOR);
         },
         _ => {
             let _ = put_predicate(inout text_out, in ir, fun, fun.when);
@@ -1893,11 +2256,10 @@ fn put_checked_body(
     put(inout text_out, " {\n        Result::Err(OsError { code: ");
     match fun.contract {
         SysErrorContract::YeDirectErrno => put(inout text_out, RESULT_LOCAL),
-        SysErrorContract::YeNegErrno => fmt{
-            inout text_out;
-            put("wrapping_i32(wrapping_neg_i64("),
-            put(RESULT_LOCAL),
-            put("))")
+        SysErrorContract::YeNegErrno => {
+            put(inout text_out, "wrapping_i32(wrapping_neg_i64(");
+            put(inout text_out, RESULT_LOCAL);
+            put(inout text_out, "))");
         },
         _ => put(inout text_out, CODE_LOCAL),
     }
@@ -1957,12 +2319,26 @@ fn takes_c_strings(in ir: SysModuleIr, wide: bool) -> bool {
     false
 }
 
+// Whether `ir` declares a `dynload` table with a member.
+pub fn has_tables(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.groups.len() {
+        let group = group_at(in ir, i);
+        if !group.interface && group.methods.count != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 // The imports of the `@vesper/ffi` names the wrappers of `ir` use.
 pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
     if returns_os_errors(in ir) {
         put(inout text_out, "use @vesper/ffi::OsError;\n");
     }
-    if takes_c_strings(in ir, false) {
+    if has_tables(in ir) {
+        put(inout text_out, "use @vesper/ffi::MissingSymbol;\n");
+    }
+    if has_tables(in ir) || takes_c_strings(in ir, false) {
         put(inout text_out, "use @vesper/ffi::CStr;\n");
     }
     if takes_c_strings(in ir, true) {
@@ -1978,107 +2354,128 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
             put_resource_declaration(inout text_out, in ir, item, in module);
         }
     }
-    for i in 0..ir.funs.len() {
-        let fun = fun_at(in ir, i);
-        let total = fun.contract == SysErrorContract::YeTotal;
+    for i in 0..callable_count(in ir) {
+        match callable_at(in ir, i) {
+            Option::Some(fun) => put_wrapper(inout text_out, in ir, fun, in module),
+            Option::None => (),
+        }
+    }
+}
+
+// The wrapper of `fun`: a `pub fn` of its name, or for one called through a
+// pointer the `call` method of the pointer type.
+fn put_wrapper(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    let total = fun.contract == SysErrorContract::YeTotal;
+    if indirect(fun) {
+        if fun.group == FNPTR_GROUP {
+            put(inout text_out, "pub type ");
+            put_name(inout text_out, in ir, fun.name);
+            put(inout text_out, " = ");
+            put_callee_name(inout text_out, in ir, fun, in module);
+            put(inout text_out, ";\n");
+        }
+        put(inout text_out, "impl ");
+        put_callee_name(inout text_out, in ir, fun, in module);
+        put(inout text_out, " {\npub fn call(");
+        put(inout text_out, RECEIVER);
+    } else {
         put(inout text_out, "pub fn ");
         put_name(inout text_out, in ir, fun.name);
         put(inout text_out, "(");
-        let mut written = false;
-        for j in fun.params.start..fun.params.start +% fun.params.count {
-            let param = param_at(in ir, j);
-            let kind = passing(in ir, fun, j);
-            match kind {
-                Passing::PsLength => continue,
-                _ => (),
-            }
-            if written {
-                put(inout text_out, ", ");
-            }
-            written = true;
-            match kind {
-                Passing::PsSlice
-                | Passing::PsPointer
-                | Passing::PsStruct
-                | Passing::PsNullablePointer
-                | Passing::PsCStr
-                | Passing::PsCWStr => put(inout text_out, lend(param)),
-                Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
-                _ => (),
-            }
-            put_name(inout text_out, in ir, param.name);
-            put(inout text_out, ": ");
-            match kind {
-                Passing::PsSlice => fmt{
-                    inout text_out;
-                    put("Slice["),
-                    put(scalar_name(target_scalar(in ir, param.ty))),
-                    put("]")
-                },
-                Passing::PsPointer =>
-                    put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
-                Passing::PsNullablePointer => fmt{
-                    inout text_out;
-                    put("Option["),
-                    put(scalar_name(target_scalar(in ir, param.ty))),
-                    put("]")
-                },
-                Passing::PsStruct => put_name(
-                    inout text_out,
-                    in ir,
-                    struct_at(in ir, struct_item(in ir, param.ty)).name,
-                ),
-                Passing::PsHandle | Passing::PsValue => put_name(
-                    inout text_out,
-                    in ir,
-                    resource_at(in ir, type_at(in ir, param.ty).item).name,
-                ),
-                Passing::PsCStr => put(inout text_out, "CStr"),
-                Passing::PsCWStr => put(inout text_out, "CWStr"),
-                Passing::PsEnum | Passing::PsFlags => put_name(
-                    inout text_out,
-                    in ir,
-                    enum_at(in ir, type_at(in ir, param.ty).item).name,
-                ),
-                _ => put_spelled(inout text_out, wrapper_type(in ir, param.ty)),
-            }
+    }
+    let mut written = indirect(fun);
+    for j in fun.params.start..fun.params.start +% fun.params.count {
+        let param = param_at(in ir, j);
+        let kind = passing(in ir, fun, j);
+        match kind {
+            Passing::PsLength => continue,
+            _ => (),
         }
-        put(inout text_out, ")");
-        match ok_type(in ir, fun) {
-            Spelled::SpUnit => if !total {
-                put(inout text_out, " -> Result[(), OsError]");
+        if written {
+            put(inout text_out, ", ");
+        }
+        written = true;
+        match kind {
+            Passing::PsSlice
+            | Passing::PsPointer
+            | Passing::PsStruct
+            | Passing::PsNullablePointer
+            | Passing::PsCStr
+            | Passing::PsCWStr => put(inout text_out, lend(param)),
+            Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
+            _ => (),
+        }
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        match kind {
+            Passing::PsSlice => {
+                put(inout text_out, "Slice[");
+                put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                put(inout text_out, "]");
             },
-            ok => fmt{
-                inout text_out;
-                put(
-                    if total {
-                        " -> "
-                    } else {
-                        " -> Result["
-                    }
-                ),
-                put_result_type(in ir, ok),
-                put(
-                    if total {
-                        ""
-                    } else {
-                        ", OsError]"
-                    }
-                )
+            Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
+            Passing::PsNullablePointer => {
+                put(inout text_out, "Option[");
+                put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                put(inout text_out, "]");
             },
+            Passing::PsStruct => put_name(
+                inout text_out,
+                in ir,
+                struct_at(in ir, struct_item(in ir, param.ty)).name,
+            ),
+            Passing::PsHandle | Passing::PsValue => put_name(
+                inout text_out,
+                in ir,
+                resource_at(in ir, type_at(in ir, param.ty).item).name,
+            ),
+            Passing::PsCStr => put(inout text_out, "CStr"),
+            Passing::PsCWStr => put(inout text_out, "CWStr"),
+            Passing::PsCallback =>
+                put_callback_type(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
+            Passing::PsFnptr => put_name(
+                inout text_out,
+                in ir,
+                signature_at(in ir, type_at(in ir, param.ty).item).name,
+            ),
+            Passing::PsEnum | Passing::PsFlags => put_name(
+                inout text_out,
+                in ir,
+                enum_at(in ir, type_at(in ir, param.ty).item).name,
+            ),
+            _ => put_spelled(inout text_out, wrapper_type(in ir, param.ty)),
         }
-        put(inout text_out, " eff [Ffi[");
-        text_out.extend(in module);
-        put(inout text_out, "]] {\n");
-        put_wire_locals(inout text_out, in ir, fun, in module);
-        put_c_strings(inout text_out, in ir, fun);
-        put_lengths(inout text_out, in ir, fun);
-        put_carriers(inout text_out, in ir, fun);
-        if total {
-            put_total_body(inout text_out, in ir, fun, in module);
-        } else {
-            put_checked_body(inout text_out, in ir, fun, in module);
-        }
+    }
+    put(inout text_out, ")");
+    match ok_type(in ir, fun) {
+        Spelled::SpUnit => if !total {
+            put(inout text_out, " -> Result[(), OsError]");
+        },
+        ok => {
+            put(inout text_out, if total { " -> " } else { " -> Result[" });
+            put_result_type(inout text_out, in ir, ok);
+            put(inout text_out, if total { "" } else { ", OsError]" });
+        },
+    }
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n");
+    put_wire_locals(inout text_out, in ir, fun, in module);
+    put_c_strings(inout text_out, in ir, fun);
+    put_lengths(inout text_out, in ir, fun);
+    put_carriers(inout text_out, in ir, fun);
+    if total {
+        put_total_body(inout text_out, in ir, fun, in module);
+    } else {
+        put_checked_body(inout text_out, in ir, fun, in module);
+    }
+    put(inout text_out, "}\n");
+    if indirect(fun) {
         put(inout text_out, "}\n");
     }
 }
