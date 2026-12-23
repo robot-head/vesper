@@ -6956,6 +6956,8 @@ The evaluator also runs a tape symbolically. Each of its first 64 value choices 
 
 `--native`, `--native-coverage`, `--mpk`, `--differential`, `--regressions` and `vesper verify --refute` take a target with scalar parameters.
 
+A file under a package's `src/` that has `use` imports is checked and run as a module of that package, so its target may call what it imports. `--native` and `--native-coverage` take a file that imports no package.
+
 === 22.3 Incremental Rust/C Migration (`vesper migrate`) and MPK Differential Shadowing
 <ch-21-3>
 When migrating a legacy C or Rust packet or frame parser (`legacy_codec.rs` or `legacy_codec.c`), `vesper migrate --source crates/legacy-codec` emits both the `.vsys` foreign contract and the lifetime-free Vesper replacement wired into `@differential_shadow`:
