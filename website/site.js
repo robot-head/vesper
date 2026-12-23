@@ -36,6 +36,12 @@ const paths = {
   copy: 'M10 9h9q2 0 2 2v8q0 2-2 2h-9q-2 0-2-2v-8q0-2 2-2ZM4 15q-2 0-2-2V5q0-2 2-2h9q2 0 2 2',
   check: 'm4 12 5 5L20 6',
   reset: 'M3 4v6h6M4 10a8 8 0 1 1 1 7',
+  grid: 'M3 3h7v7H3Zm11 0h7v7h-7ZM3 14h7v7H3Zm11 0h7v7h-7Z',
+  puzzle: 'M12 3a2.5 2.5 0 0 1 2.5 2.5V7H19a2 2 0 0 1 2 2v4.5h-1.5a2.5 2.5 0 0 0 0 5H21V20a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4.5V5.5A2.5 2.5 0 0 1 12 3Z',
+  cpu: 'M7 7h10v10H7ZM9 3v4m6-4v4M9 17v4m6-4v4M3 9h4m-4 6h4m10-6h4m-4 6h4',
+  compass: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm4.2 5.8-2.4 6-6 2.4 2.4-6Z',
+  gauge: 'M12 14l4-4M4.9 19.1a10 10 0 1 1 14.2 0M12 4v2M6 8l1.5 1.5M18 8l-1.5 1.5',
+  link: 'M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11.2 4.7M14 11a5 5 0 0 0-7.1 0L4.1 13.8a5 5 0 0 0 7.1 7.1l1.6-1.6',
 };
 
 function icon(name) {
@@ -135,7 +141,7 @@ function updateOutline() {
 window.addEventListener('scroll', updateOutline, { passive: true });
 function revealTarget() {
   const target = document.getElementById(location.hash.slice(1));
-  const panel = target?.closest('details.source-note');
+  const panel = target?.closest('details.source-note, details.api-impl-group');
   if (panel && !panel.open) {
     panel.open = true;
     target.scrollIntoView({ block: 'start' });
@@ -245,12 +251,13 @@ function button(name, label, text) {
   return btn;
 }
 
-const tokenPattern = /(?<comment>\/\/.*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b\d+\b)|(?<name>\b[a-z_]\w*\b)/g;
-const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait']]);
+const tokenPattern = /(?<comment>\/\/.*)|(?<string>r#+"[\s\S]*?"#+|r"(?:[^"\\])*"|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\])')|(?<name>r#[A-Za-z_]\w*)|(?<keyword>\b(?:pub|fn|gen|let|mut|const|if|else|match|for|while|loop|break|continue|in|inout|out|sink|uninit|return|yield|from|impl|trait|model|dyn|where|type|struct|enum|quotient|repr|modulo|clock|alias|capability|measure|emits|wire|extern|sys|nocapture|region|sugar|rule|macro|quote|use|eff|effect|handle|state|with|mod|linear|affine|copy|ghost|requires|ensures|escrow|reap|tiled|hot|cold|true|false|test)\b)|(?<type>\b(?:[ui]\d+|usize|isize|f32|f64|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?)(?:_?(?:[ui]\d+|f32|f64))?\b)|(?<name2>\b[a-z_]\w*\b)/g;
+const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['quotient', 'quotient'], ['effect', 'effect'], ['trait', 'trait'], ['model', 'model'], ['const', 'constant'], ['sugar', 'sugar'], ['macro', 'macro']]);
 function appendTokens(parent, text, link) {
   let cursor = 0;
   for (const token of text.matchAll(tokenPattern)) {
-    const kind = Object.keys(token.groups).find(key => token.groups[key]);
+    const rawKind = Object.keys(token.groups).find(key => token.groups[key]);
+    const kind = rawKind === 'name2' ? 'name' : rawKind;
     const span = element('span', kind, token[0]);
     link?.(span, token, kind);
     parent.append(text.slice(cursor, token.index), span);
@@ -525,4 +532,188 @@ function wireExample(pre) {
   };
 }
 for (const pre of all('article:not(.spec) > pre, article.spec > pre[data-editable]')) wireExample(pre);
+for (const code of all('.api-sig code, .api-doc-code code, .api-verify-line code')) {
+  const source = code.textContent.replace(/\n$/, '');
+  code.replaceChildren();
+  appendTokens(code, source);
+}
 linkListings();
+
+const pageFilter = one('[data-api-page-filter]');
+if (pageFilter) {
+  const filterInput = pageFilter.querySelector('.api-filter-input');
+  const pills = [...pageFilter.querySelectorAll('[data-kind-filter]')];
+  const emptyNote = pageFilter.querySelector('.api-filter-empty');
+  const summaryTables = all('.api-summary-table');
+  const topItems = all('.api-item[data-api-entry]');
+  const sectionHeadings = all('article h2[data-api-section], article h2#builtin-impls');
+  let activeKind = 'all';
+
+  function applyPageFilter() {
+    const query = filterInput.value.trim().toLowerCase();
+    const words = query ? query.split(/\s+/) : [];
+    let visibleCount = 0;
+
+    for (const table of summaryTables) {
+      let tableVisible = 0;
+      for (const row of table.querySelectorAll('.api-summary-row[data-api-entry]')) {
+        const kindOk = activeKind === 'all' || row.dataset.kind === activeKind;
+        const textOk = words.every(word => row.dataset.search.includes(word));
+        const show = kindOk && textOk;
+        row.hidden = !show;
+        if (show) tableVisible++;
+      }
+      table.hidden = tableVisible === 0;
+      const prevHeading = table.previousElementSibling;
+      if (prevHeading?.tagName === 'H2') prevHeading.hidden = tableVisible === 0;
+      visibleCount += tableVisible;
+    }
+
+    for (const item of topItems) {
+      const methods = [...item.querySelectorAll('.api-method[data-api-entry]')];
+      const itemKindOk = activeKind === 'all' || item.dataset.kind === activeKind;
+      const itemTextOk = words.every(word => item.dataset.search.includes(word));
+      const selfMatches = itemKindOk && itemTextOk;
+      let matchingMethods = 0;
+      for (const method of methods) {
+        const methodKindOk = activeKind === 'all' || activeKind === 'fn' || item.dataset.kind === activeKind;
+        const methodTextOk = words.every(word => method.dataset.search.includes(word));
+        const showMethod = selfMatches ? (activeKind === 'all' || activeKind === item.dataset.kind || methodTextOk) : (methodKindOk && methodTextOk && (words.length > 0 || activeKind === 'fn'));
+        method.hidden = !showMethod;
+        if (showMethod) matchingMethods++;
+      }
+      for (const group of item.querySelectorAll('.api-impl-group')) {
+        const anyOpenMethod = [...group.querySelectorAll('.api-method')].some(node => !node.hidden);
+        group.hidden = !anyOpenMethod;
+      }
+      const showItem = selfMatches || matchingMethods > 0;
+      item.hidden = !showItem;
+      if (showItem) visibleCount++;
+    }
+
+    for (const heading of sectionHeadings) {
+      let cursor = heading.nextElementSibling;
+      let hasVisible = false;
+      while (cursor && cursor.tagName !== 'H2') {
+        if (!cursor.hidden) hasVisible = true;
+        cursor = cursor.nextElementSibling;
+      }
+      heading.hidden = !hasVisible;
+    }
+    if (emptyNote) emptyNote.hidden = visibleCount > 0;
+  }
+
+  filterInput.addEventListener('input', applyPageFilter);
+  for (const pill of pills) {
+    pill.addEventListener('click', () => {
+      activeKind = pill.dataset.kindFilter;
+      for (const other of pills) other.setAttribute('aria-pressed', String(other === pill));
+      applyPageFilter();
+    });
+  }
+}
+
+const portalSearch = one('[data-api-global-search]');
+if (portalSearch) {
+  const filterInput = portalSearch.querySelector('.api-filter-input');
+  const pills = [...portalSearch.querySelectorAll('[data-kind-filter]')];
+  const liveBox = portalSearch.querySelector('.api-live-results');
+  const indexUrl = new URL(portalSearch.dataset.indexUrl, siteRoot);
+  const apiResultLimit = 40;
+  const exactApiNameWeight = 32;
+  const prefixApiNameWeight = 16;
+  const substringApiNameWeight = 8;
+  const sigMatchWeight = 4;
+  let apiRecords;
+  let loadingPromise;
+  let activeKind = 'all';
+
+  async function ensureApiIndex() {
+    if (apiRecords) return apiRecords;
+    if (!loadingPromise) {
+      loadingPromise = fetch(indexUrl).then(res => res.ok ? res.json() : []);
+    }
+    apiRecords = await loadingPromise;
+    return apiRecords;
+  }
+
+  async function renderGlobalResults() {
+    const query = filterInput.value.trim().toLowerCase();
+    if (!query && activeKind === 'all') {
+      liveBox.hidden = true;
+      liveBox.replaceChildren();
+      return;
+    }
+    liveBox.hidden = false;
+    if (!apiRecords) {
+      liveBox.replaceChildren(element('div', 'api-result-meta', 'Loading standard library index…'));
+      await ensureApiIndex();
+    }
+    const words = query ? query.split(/\s+/) : [];
+    const scored = [];
+    for (const rec of apiRecords) {
+      if (activeKind !== 'all' && rec.kind !== activeKind) continue;
+      const lowerName = rec.name.toLowerCase();
+      const shortName = lowerName.split('::').pop();
+      const lowerSig = (rec.sig || '').toLowerCase();
+      const lowerBlob = [lowerName, rec.pkg, rec.mod, rec.mode, rec.eff, lowerSig, rec.doc].join(' ').toLowerCase();
+      if (!words.every(word => lowerBlob.includes(word))) continue;
+      let score = 1;
+      if (query) {
+        if (shortName === query || lowerName === query) score += exactApiNameWeight;
+        else if (shortName.startsWith(query) || lowerName.startsWith(query)) score += prefixApiNameWeight;
+        else if (lowerName.includes(query)) score += substringApiNameWeight;
+        if (lowerSig.includes(query)) score += sigMatchWeight;
+      }
+      scored.push({ rec, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.rec.name.localeCompare(b.rec.name));
+    liveBox.replaceChildren();
+    const headerText = scored.length === 0
+      ? 'No matching standard library declarations.'
+      : `Showing ${Math.min(scored.length, apiResultLimit)} of ${scored.length} matching declarations`;
+    liveBox.append(element('div', 'api-result-meta', headerText));
+    for (const { rec } of scored.slice(0, apiResultLimit)) {
+      const row = element('a', 'api-result-row');
+      row.href = new URL(rec.url, indexUrl);
+      const top = element('div', 'api-result-top');
+      top.append(element('span', `api-kind api-kind-${rec.kind}`, rec.kind));
+      top.append(element('span', 'api-result-name', rec.name));
+      if (rec.mode) top.append(element('span', `api-badge api-mode-${rec.mode}`, rec.mode));
+      if (rec.eff) top.append(element('span', rec.eff === 'pure' ? 'api-badge api-pure' : 'api-badge api-eff', rec.eff === 'pure' ? 'pure' : `eff [${rec.eff}]`));
+      top.append(element('span', 'api-result-pkg', rec.pkg));
+      row.append(top);
+      if (rec.sig) {
+        const sigLine = element('div', 'api-result-sig');
+        appendTokens(sigLine, rec.sig);
+        row.append(sigLine);
+      }
+      if (rec.doc) row.append(element('div', 'api-result-doc', rec.doc));
+      liveBox.append(row);
+    }
+  }
+
+  filterInput.addEventListener('focus', () => { ensureApiIndex(); });
+  filterInput.addEventListener('input', renderGlobalResults);
+  for (const pill of pills) {
+    pill.addEventListener('click', () => {
+      activeKind = pill.dataset.kindFilter;
+      for (const other of pills) other.setAttribute('aria-pressed', String(other === pill));
+      renderGlobalResults();
+    });
+  }
+}
+
+document.addEventListener('keydown', event => {
+  if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const active = document.activeElement;
+    if (active && ['INPUT', 'TEXTAREA'].includes(active.tagName)) return;
+    if (search.open) return;
+    const apiInput = one('.api-filter-input');
+    if (apiInput) {
+      event.preventDefault();
+      apiInput.focus();
+      apiInput.select();
+    }
+  }
+});
