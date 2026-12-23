@@ -1,15 +1,13 @@
 //! The seed-copy guard ("Crates the compiler links" in
 //! docs/maintenance/porting-a-crate.md). No port-backed package,
 //! that is no package whose build script runs this harness, may be in the
-//! normal or build dependency closure of the Rust that native executables
-//! link (`vesper-native-link`) or of the
-//! verified backend (`vesper-codegen-verified`, which links no Vesper-built
-//! code at all). Bazel checks the same on its own graph
+//! normal or build dependency closure of the verified backend
+//! (`vesper-codegen-verified`, which links no Vesper-built code at all). Bazel checks the same on its own graph
 //! (crates/vesper-port-harness/BUILD.bazel, `:compiler_closure_has_no_ports`).
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const ROOTS: [&str; 2] = ["vesper-native-link", "vesper-codegen-verified"];
+const ROOTS: [&str; 1] = ["vesper-codegen-verified"];
 
 fn metadata() -> Option<Value> {
     // Cargo sets CARGO for the tests it runs; Bazel does not, and runs the

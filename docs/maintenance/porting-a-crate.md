@@ -451,8 +451,8 @@ Cargo unifies a package's features across the whole build.
 
 **The guard.** A port-backed package (one whose build script runs
 `vesper-port-harness`) must not enter the normal or build dependency closure
-of `vesper-native-link` or `vesper-codegen-verified`,
-which link no Vesper-built code. Two checks enforce it:
+of `vesper-codegen-verified`,
+which links no Vesper-built code. Two checks enforce it:
 
 - Cargo: `crates/vesper-port-harness/tests/closure_guard.rs` reads
   `cargo metadata`.
