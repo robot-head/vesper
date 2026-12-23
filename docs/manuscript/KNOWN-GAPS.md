@@ -77,11 +77,7 @@ forced value replaces the scrutinee by value, so the match consumes it, and
 such an enum are refused.
 There is no lock on the cell and no overwrite in place. An enum with lazy
 variants cannot be `pub` or derive traits. A body may allocate, where Section
-13.4 admits only an empty or `Div` row. `vesper run` and `vesper test` evaluate
-lazy streams; the native build refuses a `match` whose arms name variants inside
-a `Box` of a recursive enum (`Box(StreamList::Nil)`, as the stream's body does)
-and code that drops a recursive `Box` without taking it apart, so it refuses
-recursive streams.
+13.4 admits only an empty or `Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
 
 **Lent closures in Lean.** The extractor models a lent closure's captured
