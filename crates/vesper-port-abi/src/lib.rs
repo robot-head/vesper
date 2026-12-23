@@ -59,10 +59,12 @@ const WORD_BYTES: usize = 8;
 /// Bits in one export-ABI word: the shift between the low and high words
 /// of a wide integer.
 const WORD_BITS: u32 = u64::BITS;
-/// Sequence stride of a one-byte element (`u8`, `bool`).
+/// Sequence stride of a one-byte element (`u8`, `i8`, `bool`).
 const BYTE_STRIDE: usize = 1;
-/// Sequence stride of a four-byte element (`u32`).
-const U32_STRIDE: usize = 4;
+/// Sequence stride of a two-byte element (`u16`, `i16`).
+const HALF_STRIDE: usize = 2;
+/// Sequence stride of a four-byte element (`u32`, `i32`).
+const QUARTER_STRIDE: usize = 4;
 
 /// Words of an enum's tag, which comes first; the payload follows it.
 const TAG_WORDS: usize = 1;
@@ -88,10 +90,11 @@ pub trait Abi: Sized {
     /// Read a value from `words[..Self::WORDS]`.
     fn get(words: &[u64]) -> Self;
     /// Bytes per element inside a Vesper sequence buffer
-    /// (`vesper::seq::elem_bytes`): 1 for `u8` and `bool`, 4 for `u32`, and
-    /// the word size of the value for every other type. The sequence helpers
-    /// check it against [`Abi::WORDS`] before any raw access (a stride of 1
-    /// or 4 needs one word, any other stride is `WORDS * 8`) and panic on a
+    /// (`vesper::seq::elem_bytes`): 1 for `u8`, `i8` and `bool`, 2 for `u16`
+    /// and `i16`, 4 for `u32` and `i32`, and the word size of the value for
+    /// every other type. The sequence helpers check it against
+    /// [`Abi::WORDS`] before any raw access (a stride of 1, 2 or 4 needs one
+    /// word, any other stride is `WORDS * 8`) and panic on a
     /// mismatch, so a wrong implementation cannot reach out of bounds.
     const STRIDE: usize = Self::WORDS * WORD_BYTES;
     /// Whether the value is only the low four bytes of its one word, as an
@@ -124,8 +127,8 @@ macro_rules! integer {
 // type does that), unsigned ones zero-extended; `usize`/`isize` are 64-bit
 // on every target the export ABI supports.
 integer!(
-    u8 => BYTE_STRIDE; u16 => WORD_BYTES; u32 => U32_STRIDE; u64 => WORD_BYTES;
-    usize => WORD_BYTES; i8 => WORD_BYTES; i16 => WORD_BYTES; i32 => WORD_BYTES;
+    u8 => BYTE_STRIDE; u16 => HALF_STRIDE; u32 => QUARTER_STRIDE; u64 => WORD_BYTES;
+    usize => WORD_BYTES; i8 => BYTE_STRIDE; i16 => HALF_STRIDE; i32 => QUARTER_STRIDE;
     i64 => WORD_BYTES; isize => WORD_BYTES
 );
 
