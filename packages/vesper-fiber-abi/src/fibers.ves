@@ -9,6 +9,7 @@
 //! that is not destroyed keeps its memory.
 
 use @vesper/fiber-stack::{ADDRESS_IN_USE, RESERVED, copy_out, page_bytes, release, reserve};
+use self::capture::{capture_on_park, capture_release, capture_scheduler_at, captured_extent, captured_word};
 use self::{fiber_main, first_frame, park, swap_stacks};
 
 /// What a start, resume or cancel reports.
@@ -551,6 +552,7 @@ pub fn fiber_create(
 }
 
 fn release_stack(record: Record) eff [Ffi[FiberSys]] {
+    capture_release(record.ctx);
     release(record.map, record.map_len);
 }
 
@@ -662,6 +664,42 @@ pub fn fiber_destroy(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys
     let _ = fibers.records.try_set(index, free_record());
     fibers.free.push(index);
     OK
+}
+
+/// Keep a copy of the scheduler's stack at each later park of a fiber, up to
+/// `scheduler_top`, the top of the stack that resumes it; 0 stops. Returns `OK`
+/// or `EINVAL`.
+pub fn fiber_capture_scheduler(in fibers: Fibers, handle: u64, scheduler_top: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_CREATED && record.phase != PHASE_PARKED {
+        return EINVAL;
+    }
+    if capture_scheduler_at(record.ctx, scheduler_top) {
+        OK
+    } else {
+        EINVAL
+    }
+}
+
+/// The scheduler's stack pointer and the length of the copy the last park of a
+/// parked fiber kept, both 0 without one.
+pub fn fiber_scheduler_extent(in fibers: Fibers, handle: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    captured_extent(record.ctx)
+}
+
+/// The word of that copy at byte `offset`, or 0 outside it.
+pub fn fiber_scheduler_word(in fibers: Fibers, handle: u64, offset: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return 0;
+    }
+    captured_word(record.ctx, offset)
 }
 
 /// One number about a fiber; see the `WORD_*` indices. An unknown handle
@@ -862,6 +900,7 @@ pub fn entry_park(ctx: u64, depth: u64, op: u64, arg0: u64, arg1: u64) -> u64
     write_word(ctx +% AT_PARK_OP, op);
     write_word(ctx +% AT_PARK_ARG0, arg0);
     write_word(ctx +% AT_PARK_ARG1, arg1);
+    capture_on_park(ctx);
     let signal = park(ctx);
     if signal == 0 || read_word(ctx +% AT_RESUME_EVIDENCE) != identity {
         return NONE;
