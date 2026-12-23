@@ -26,6 +26,10 @@
 //   set of invalid values makes the resource a `struct` over the carrier in the
 //   module, whose result is an `Option` of it. Only an `Option` takes an error
 //   contract, whose predicate starts with `ret.is_none()`.
+// - A `callback` whose parameters are integers or floats and whose result is
+//   one or `Unit`. The wrapper takes a Vesper function and hands it on, so the
+//   caller passes a top-level function. A `nocapture` callback is used only
+//   during the call; C may keep any other.
 // - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
 //   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
 //   length where C declares `n`. A length that several slices share, or that a
@@ -49,6 +53,7 @@ use self::module_ir::{
     SysName,
     SysParameter,
     SysScalar,
+    SysSignature,
     SysTypeKind,
     const_at,
     enum_at,
@@ -59,6 +64,7 @@ use self::module_ir::{
     param_at,
     resource_at,
     sentinel_at,
+    signature_at,
     struct_at,
     type_at,
     variant_at,
@@ -548,6 +554,33 @@ fn put_operand(
     true
 }
 
+// Whether a value of type `ty` crosses a callback as itself: an integer the
+// library spells as the wrapper does, or a float.
+fn callback_value(in ir: SysModuleIr, ty: u64) -> bool {
+    let node = type_at(in ir, ty);
+    match node.kind {
+        SysTypeKind::YtInteger => node.scalar != SysScalar::YcIsize,
+        SysTypeKind::YtFloat32 | SysTypeKind::YtFloat64 => true,
+        _ => false,
+    }
+}
+
+// Whether a library can declare the callback `signature`.
+fn callback_mountable(in ir: SysModuleIr, signature: SysSignature) -> bool {
+    if !signature.callback
+        || !(is_unit(in ir, signature.result) || callback_value(in ir, signature.result))
+    {
+        return false;
+    }
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        let param = param_at(in ir, i);
+        if param.mode != SysMode::YmUnmoded || !callback_value(in ir, param.ty) {
+            return false;
+        }
+    }
+    true
+}
+
 // How a wrapper passes one C parameter.
 copy enum Passing {
     PsNumber,
@@ -566,6 +599,8 @@ copy enum Passing {
     PsHandle,
     // A resource, held as a `struct` over its integer carrier.
     PsValue,
+    // A function C calls.
+    PsCallback,
     PsRefused,
 }
 
@@ -654,6 +689,19 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
         };
     }
     let declared = type_at(in ir, param.ty);
+    if declared.kind == SysTypeKind::YtSignature {
+        let lent = param.mode == SysMode::YmUnmoded
+            || param.mode == SysMode::YmNocapture
+            || param.mode == SysMode::YmRetain;
+        return if lent
+            && !coupled
+            && callback_mountable(in ir, signature_at(in ir, declared.item))
+        {
+            Passing::PsCallback
+        } else {
+            Passing::PsRefused
+        };
+    }
     if declared.kind == SysTypeKind::YtResource {
         let lent = param.mode == SysMode::YmIn
             || param.mode == SysMode::YmInout
@@ -875,6 +923,69 @@ fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
 }
 
 // Parameter `index` as the library declares it.
+// The library's name for the callback at `item`. Library types are global, so
+// it holds the module's name.
+fn put_callback_name(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    put_name(inout text_out, in ir, signature_at(in ir, item).name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+}
+
+fn put_callback_declaration(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let signature = signature_at(in ir, item);
+    put(inout text_out, "    callback ");
+    put_callback_name(inout text_out, in ir, item, in module);
+    put(inout text_out, "(");
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        let param = param_at(in ir, i);
+        if i != signature.params.start {
+            put(inout text_out, ", ");
+        }
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        put_spelled(inout text_out, library_type(in ir, param.ty));
+    }
+    put(inout text_out, ") -> ForeignVal[");
+    put_spelled(inout text_out, library_type(in ir, signature.result));
+    put(inout text_out, "];\n");
+}
+
+// The Vesper type of a function a wrapper passes to C as the callback at
+// `item`.
+fn put_callback_type(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let signature = signature_at(in ir, item);
+    put(inout text_out, "fn(");
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        if i != signature.params.start {
+            put(inout text_out, ", ");
+        }
+        put_spelled(inout text_out, wrapper_type(in ir, param_at(in ir, i).ty));
+    }
+    put(inout text_out, ")");
+    if !is_unit(in ir, signature.result) {
+        put(inout text_out, " -> ");
+        put_spelled(inout text_out, wrapper_type(in ir, signature.result));
+    }
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]]");
+}
+
 fn put_library_parameter(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -901,6 +1012,17 @@ fn put_library_parameter(
         Passing::PsHandle => put(inout text_out, handle_mode(param)),
         _ => (),
     }
+    if let Passing::PsCallback = kind {
+        // Unless it says `nocapture`, C may keep the function.
+        put(
+            inout text_out,
+            if param.mode == SysMode::YmNocapture {
+                "nocapture "
+            } else {
+                "retain "
+            },
+        );
+    }
     put_name(inout text_out, in ir, param.name);
     put(inout text_out, ": ");
     match kind {
@@ -915,6 +1037,8 @@ fn put_library_parameter(
             put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
         Passing::PsValue =>
             put_spelled(inout text_out, library_type(in ir, carrier_type(in ir, param.ty))),
+        Passing::PsCallback =>
+            put_callback_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
@@ -991,6 +1115,22 @@ fn struct_item(in ir: SysModuleIr, ty: u64) -> u64 {
         Option::Some((target, _)) => type_at(in ir, target).item,
         Option::None => SYS_NONE,
     }
+}
+
+// Whether a function takes the callback at `item`.
+fn takes_callback(in ir: SysModuleIr, item: u64) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsCallback => if type_at(in ir, param_at(in ir, j).ty).item == item {
+                    return true;
+                },
+                _ => (),
+            }
+        }
+    }
+    false
 }
 
 // Whether a function takes a pointer to the `c struct` at `item`.
@@ -1469,6 +1609,11 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     for item in 0..ir.structs.len() {
         if takes_struct(in ir, item) {
             put_wire_declaration(inout text_out, in ir, item, in module);
+        }
+    }
+    for item in 0..ir.signatures.len() {
+        if takes_callback(in ir, item) {
+            put_callback_declaration(inout text_out, in ir, item, in module);
         }
     }
     for i in 0..ir.funs.len() {
@@ -2017,6 +2162,12 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
                 ),
                 Passing::PsCStr => put(inout text_out, "CStr"),
                 Passing::PsCWStr => put(inout text_out, "CWStr"),
+                Passing::PsCallback => put_callback_type(
+                    inout text_out,
+                    in ir,
+                    type_at(in ir, param.ty).item,
+                    in module,
+                ),
                 Passing::PsEnum | Passing::PsFlags => put_name(
                     inout text_out,
                     in ir,
