@@ -300,6 +300,25 @@ effect graph that has no matching code: the checker tests declared effect rows a
 each call, `vesper publish` compares reported effects with `capability_ceiling`,
 and the unused-capability lint takes one union over the whole package.
 
+**Package registry (Chapter 11).** The client does not read a registry.
+`Loom.toml` accepts neither a `[registries]` table nor a `registry` key on a
+dependency; `vesper check`, `run`, `jit`, `build` and `emit` reject a
+dependency without `path` (`E0115`), and `vesper resolve` reads candidates only
+from a `--catalog` file. There is no sparse-index client, registry
+countersignature check, transparency-log inclusion check or `[L-RegAdmit]`
+implementation. `Loom.lock` records selected manifests and features, system
+packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
+`effective_capabilities` or `provenance`. `@vesper/loom-tuf` fetches over plain
+HTTP only, so it cannot reach an `https` registry. `@vesper/loom-quorum` counts
+receipts but reads no C2SP checkpoint or witness cosignature.
+
+`vesper publish` is an offline gate over one source file: it builds no `.vpkg`
+archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
+login`, `yank`, `owner` or `add` command, no registry service and no
+`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
+proofs.
+
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
 full SemVer proof transport are open.

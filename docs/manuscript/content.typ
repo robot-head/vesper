@@ -3155,9 +3155,9 @@ pub fn audit_ddc_bootstrap_quorum(
 
 == 11. Vesper Loom: Hermetic Package Governance and Supply-Chain Confinement
 <ch-10>
-#chapter-deck[Dependency Resolution, Capability Policies, Build Sandboxes, Cross-Platform Scripting, and Schema Code Generation]
+#chapter-deck[Dependency Resolution, Registry Protocol, Capability Policies, Build Sandboxes, Cross-Platform Scripting, and Schema Code Generation]
 
-*Vesper Loom* (`packages/vesper-loom-*` / `@vesper/loom-*`, exposed through the `vesper` CLI) integrates dependency resolution, build execution, artifact distribution, and `.olean` proof caching into the compiler pipeline. Its policies bound package capabilities, confine build scripts, and support reproducible builds. This chapter details those policies and their enforcement boundaries; package policies alone do not guarantee supply-chain security.
+*Vesper Loom* (`packages/vesper-loom-*` / `@vesper/loom-*` and `packages/vesper-tool-publish`, exposed through the `vesper` CLI) integrates dependency resolution, package registry publication, build execution, artifact distribution, and `.olean` proof caching into the compiler pipeline. Its policies bound package capabilities, verify registry provenance, confine build scripts, and support reproducible builds. This chapter details those policies and their enforcement boundaries; package policies alone do not guarantee supply-chain security.
 
 === 11.1 Formal Foundations of Package Resolution and Supply-Chain Security
 <ch-10-1>
@@ -3181,10 +3181,13 @@ pub fn audit_ddc_bootstrap_quorum(
     [Replaces opaque `*-sys` build scripts and hidden linker flags with declarative `.vsys` manifests visible to SBOMs, CVE reachability, and MPK sandboxes.],
     [*Hermetic Reproducibility*],
     [#link("https://arxiv.org/abs/2501.15919")[Does Functional Package Management Enable Reproducible Builds at Scale? Yes] (MSR 2025); #link("https://luj.fr/notes/20260522T000000==public--decade-of-software-reproducibility__research.org")[A Decade of Software Reproducibility in the Nix Package Ecosystem] (EMSE 2026); #link("https://arxiv.org/abs/2601.20662")[Lila] (2026)],
-    [Proposes input-addressed `BLAKE3` derivations and independent builder attestations. Lila uses a centralized service; the proposed quorum is a separate Vesper design.],
+    [Uses input-addressed `BLAKE3` derivations and independent builder attestations. Unlike Lila's centralized trust store, `@vesper/loom-quorum` enforces $k$-of-$n$ digest agreement across distinct `operator_group` domains with signed equivocation proofs.],
     [*Anti-Slopsquatting Defense*],
     [#link("https://www.usenix.org/conference/usenixsecurity25/presentation/spracklen")[Package Hallucinations by Code Generating LLMs] (Spracklen et al., USENIX Security 2025)],
     [Mandates Sigstore OIDC-scoped `@org/pkg` namespaces, TUF metadata, and edit-distance/conflation quarantine gates during `vesper add`.],
+    [*Registry Provenance & Tiled Logs*],
+    [#link("https://rust-lang.github.io/rfcs/2789-sparse-index.html")[Cargo Sparse Index (RFC 2789)]; #link("https://arxiv.org/html/2605.03309v2")[Cryptographic Registry Provenance] (2026); #link("https://words.filippo.io/keyserver-tlog/")[C2SP Tiled Logs & Witness Protocol] (2026); #link("https://openssf.org/blog/2025/12/19/catching-malicious-package-releases-using-a-transparency-log/")[OpenSSF Rekor v2 & TUF] (2025)],
+    [Separates CDN-served static reads (HTTP sparse index, domain-separated `BLAKE3` CAS blobs, 256-entry C2SP `tlog-tiles`, and consistent-snapshot TUF delegations) from an outside OIDC/DPoP publication service that replays Stage 2 compilation, `vesper semver`, and `.olean` proofs before signing `vesper.registry.countersig.v1`.],
   ),
   kind: table,
 )
@@ -3195,8 +3198,8 @@ pub fn audit_ddc_bootstrap_quorum(
 + *Compile-Time Lexical Capability Ceilings:* All external authority in Vesper appears as `eff [...]` capabilities or explicit `.vsys` `Ffi[Lib]` bindings. Every `Loom.toml` manifest declares a `capability_ceiling` (`effects = []` for pure codecs and parsers) and per-dependency `effects` grants. The compiler checks that no module instantiates an OS handler or calls FFI outside its ceiling, that each dependency's effective capabilities fit within both its edge `effects` grant and the consumer's `capability_ceiling`, and that minor updates escalating `effects` abort with a *Capability Escalation Error*.
 + *Hermetic `wasm32-wasip2` Build Sandboxes (`build.ves`) and Declarative `.vsys`:* Code generators (`build.ves`) compile to deterministic WebAssembly Components executed inside Wasmtime with instruction-fuel metering, no network sockets, epoch-zero clocks, and read-only preopened input directories plus `$OUT_DIR`. Native C libraries bind through declarative `.vsys` manifests (#link(<ch-15-3>)[Section 16.3]) lowered directly into the Package Calculus graph.
 + *Merkle Interface Fingerprints (`mif:blake3`) and Early Cutoff:* Type-checking and `.vhir` interface validation depend on a dependency's `mif:blake3` interface digest rather than its implementation body hash. For native object caching (#link(<ch-10-7>)[Section 11.7]), leaf dependencies with ABI-stable scalar signatures reuse the caller's compiled `.o` on body-only edits and relink, whereas generic, inlined, or layout-coupled dependencies include their implementation digest in the caller's codegen key; `vesper semver` (#link(<ch-11>)[Chapter 12]) blocks undeclared breaking changes at publish time.
-+ *Dual-Engine Resolution (CDCL Fast Path + Weighted Policy Optimizer):* Routine resolution runs Vesper's CDCL/PubGrub solver (`packages/vesper-loom-solver`) with incompatibility proofs explaining modal, effect-ceiling, and version conflicts. Policy-driven upgrades (`vesper resolve --optimize`) minimize lexicographic CVE, capability-weight, duplicate-major, and staleness objectives over the finite candidate lattice (`Bitwuzla` handles fixed-width `QF_UFBV` bit-vector obligations rather than unbounded Max-SMT).
-+ *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
++ *Dual-Engine Resolution (CDCL Fast Path + Weighted Policy Optimizer):* Routine resolution runs Vesper's CDCL/PubGrub solver (`packages/vesper-loom-solver`) with incompatibility proofs explaining modal, effect-ceiling, and version conflicts. A root manifest's `[resolver] optimize` list makes `vesper resolve` minimize lexicographic CVE, capability-weight, duplicate-major, and staleness objectives over the finite candidate lattice. The search calls no SMT solver; refinement obligations go to the Sundance solver.
++ *OIDC-Scoped Namespaces, Registry Countersignatures, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via short-lived keyless OIDC or WebAuthn DPoP tokens and registry-origin countersignatures (`vesper.registry.countersig.v1`) recorded in a C2SP tiled transparency log (`tlog-tiles@v1.0.0`) and consistent-snapshot TUF delegations (`@vesper/loom-tuf`). During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder receipts across distinct `operator_group` domains (`@vesper/loom-quorum`) matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
 Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `validated_packages` proves last occurrence in the supplied order and correct package numbering for valid candidates and a fresh table. The generated manifest checker can append reports and bytes to the pool. It leaves the candidate and package tables unchanged. Its spelling scan, the name and path scans and both binary searches terminate and agree with their fuel companions.
@@ -3262,7 +3265,7 @@ block_unvetted_namespaces = true
 export_lean4_specs = ["src/wal_txn.ves"]
 ```
 
-*Path dependencies (implemented).* A `[dependencies]` entry with a `path` names a local package directory relative to the manifest: `"@demo/geometry" = { version = "^0.1", path = "../geometry" }`. The dependency's `Loom.toml` must declare the same package name and a version satisfying `version`. The checker assembles the root package and its dependency closure into one compilation unit. Package cycles, duplicate directories for the same package, or entries missing `path` (registry dependencies are not implemented yet) fail with an error. `vesper check`, `run`, `jit`, `build`, and `emit` accept a package directory in place of a source file.
+*Path and registry dependencies.* A `[dependencies]` entry with a `path` names a local package directory relative to the manifest: `"@demo/geometry" = { version = "^0.1", path = "../geometry" }`. An entry without `path` resolves against the sparse registry mapped to its `@scope` in `[registries]` (defaulting to `[registries.default]` when the scope is not privately pinned), or an explicit `registry = "name"` target whose scope policy covers `@scope`. In both forms, the selected manifest or countersigned sparse-index record must declare the exact package name and a version satisfying `version`. The checker assembles the root package and its dependency closure into one compilation unit. Package cycles, duplicate definitions for the same package identity, or unmapped registry names fail with an error. Registry entries are not implemented yet: a dependency without `path` fails with `E0115`. `vesper check`, `run`, `jit`, `build`, and `emit` accept a package directory in place of a source file.
 
 *Modules and imports (implemented in `packages/vesper-check-names-packages`, porting `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. Each module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, a module path, and one item or a braced list of items, each optionally renamed with `as`. After `@`, adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`; source also accepts `@scope/name` with the same package identity. Use `self` for the importing package. A path that starts with `sys::` names a module of the importing package's `sys` tree, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` import the same constant of the module that `[vsys.os]` mounts.
 
@@ -3290,7 +3293,66 @@ A private import with `as` can alias a submodule when lookup finds no item with 
 
 *Re-exports.* `pub use` binds names like `use` and exposes them as items of the importing module; chains of re-exports resolve to the original item. A library package exports the `pub` functions of its root module, so re-exporting a submodule or dependency function from the root (`pub use self::frontier::{advance, merge as frontier_merge};`) exports `vesper_<library>_advance` and `vesper_<library>_frontier_merge`. Each re-exported item has one exported name; re-exporting it twice from the root raises `E0113`. Non-re-exported submodule items stay internal under collision-free internal names.
 
-Each resolved node in `Loom.lock` records four cryptographic anchors: `source_blake3` (unpacked source Merkle digest), `interface_mif` (`mif:blake3:...` digest of exported types, `ModeVec` bounds, projections, refinements, and effect rows), `effective_capabilities` (verified transitive effect set), and `provenance` (Sigstore Rekor index, `Lila` builder signatures, and `.olean` certificate digest).
+Each resolved node in `Loom.lock` records four cryptographic anchors: `source_blake3` (domain-separated `b3v1:source:blob:...` Merkle digest of the canonical `.vpkg` archive), `interface_mif` (`mif:blake3:...` digest of exported types, `ModeVec` bounds, projections, refinements, and effect rows alongside `b3v1:interface:blob:...`), `effective_capabilities` (verified transitive effect set), and `provenance` (scoped registry origin URL, `vesper.registry.countersig.v1` signature, C2SP transparency-log sequence `tlog_seq`, TUF snapshot version, `Lila` builder receipts, and optional `.olean` certificate digest). `vesper resolve` does not write these four anchors yet.
+
+==== Scope-Mapped Registries, Static Sparse Index, and `[L-RegAdmit]`
+
+Workspace or user configuration maps `@scope` prefixes directly to registry endpoints so private scopes never leak queries or fall back to the public index (eliminating cross-registry dependency-confusion ambiguity). The toolchain does not read `[registries]` or implement `[L-RegAdmit]` yet.
+
+```toml
+[registries.default]
+index_url = "https://index.vesper-lang.org"
+cas_url = "https://cas.vesper-lang.org"
+api_url = "https://api.registry.vesper-lang.org"
+tlog_url = "https://tlog.vesper-lang.org"
+tuf_root_sha256 = "8f4e9b2c1d7a6e5f0c3b4a9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f"
+
+[registries.corp]
+scopes = ["@acme"]
+index_url = "https://loom-index.internal.acme.example"
+cas_url = "https://loom-cas.internal.acme.example"
+api_url = "https://loom-api.internal.acme.example"
+tlog_url = "https://loom-tlog.internal.acme.example"
+tuf_root_sha256 = "3c1a7f9e2b4d8c6a0e5f1b3d7a9c2e4f6b8d0a1c3e5f7b9d1a3c5e7f9b0d2e4a"
+```
+
+When `@acme` is bound to `corp`, every `@acme/*` dependency resolves exclusively through `corp` even if `registry = "corp"` is omitted on individual edges; declaring `@acme/*` against another registry fails statically.
+
+The read data plane exposes four immutable or monotonically growing static HTTP trees served directly from object storage and edge CDNs with zero read-path application compute:
+
+- *Sparse Package Index (`/index/@scope/name/records.ndjson`):* Following #link("https://rust-lang.github.io/rfcs/2789-sparse-index.html")[Cargo RFC 2789], `vesper resolve` fetches only the newline-delimited JSON files for scopes and packages reachable from the root manifest using HTTP/2 multiplexing and `If-None-Match` / `ETag` conditional requests. Unlike traditional registries that index only version constraints, each deterministic sorted-key NDJSON line embeds the compiler-extracted capability and interface summary verified by the outside publishing service so the CDCL solver rejects capability escalations before downloading any archive. The example record is wrapped for reading; in the file it is one line:
+
+```json
+{"capability_ceiling": ["Fail", "Storage"],
+ "deps": [{"effects": [], "features": [], "name": "@vesper-core/bytes", "optional": false, "req": "^1.3.0"}],
+ "edition": "2026",
+ "features": {"io_uring": {"deps": [], "enables_effects": ["Storage"], "sys_deps": ["liburing ^2.6.0"]}},
+ "forbid_unsafe_ffi": true,
+ "interface_id": "b3v1:interface:blob:4a7d...",
+ "interface_mif": "mif:blake3:9c2e...",
+ "name": "@vesper-io/uring-reactor",
+ "olean_id": "b3v1:artifact:blob:7f1b...",
+ "publisher_oidc": {"issuer": "https://token.actions.githubusercontent.com", "repository": "vesper-io/uring-reactor", "workflow_ref": "refs/tags/v0.9.2"},
+ "registry_countersig": "ed25519:vesper.registry.countersig.v1:...",
+ "source_id": "b3v1:source:blob:1e8a...",
+ "tlog_seq": 184920,
+ "tombstone": false,
+ "v": 1,
+ "vers": "0.9.2",
+ "yanked": false}
+```
+
+- *Domain-Separated Content-Addressed Blobs (`/cas/b3v1/{source,interface,artifact}/<2hex>/<64hex>`):* Matching `@vesper/tool-publish` and `@vesper/loom-admission`, every blob digest uses BLAKE3 `derive_key` domain separation: `"vesper-loom-cas 2026-11 v1 source blob"` (`b3v1:source:blob:<64hex>`, canonical `.vpkg` archive capped at `MAX_SOURCE_BYTES = 4_194_304`), `"vesper-loom-cas 2026-11 v1 interface blob"` (`b3v1:interface:blob:<64hex>`, extracted `.vhir` signature bundle capped at `MAX_SMALL_JSON_BYTES = 1_048_576`), and `"vesper-loom-cas 2026-11 v1 artifact blob"` (`b3v1:artifact:blob:<64hex>`, Lean 4 `.olean` proof bundles and quorum-admitted WASI/native artifacts capped at `MAX_BLOB_BYTES = 67_108_864`). All CAS objects carry `Cache-Control: public, max-age=31536000, immutable` and are re-hashed into `~/.vesper/store/` before extraction.
+- *Consistent-Snapshot TUF Metadata (`/tuf/`):* Serves `root.json`, `<N>.root.json`, `timestamp.json`, `<V>.snapshot.json`, `targets.json`, and percent-encoded per-package delegated target roles `<V>.@scope%2Fname.json` plus consistent targets `<sha256hex>.<target>` verified by `@vesper/loom-tuf`, preventing freeze, rollback, and mix-and-match attacks across CDN caches.
+- *Static Tiled Transparency Log (`/tlog/checkpoint` and `/tlog/tile/<L>/<N>[.p/<W>]`):* Exposes a 256-entry C2SP `tlog-tiles@v1.0.0` Merkle tree of every publication, yank, key-delegation, equivocation, and tombstone record alongside witness-cosigned checkpoints.
+
+A consumer package $P$ admits a registry candidate record $r$ on dependency edge $e = (s \/ n, phi_"req", epsilon_"grant", F)$ against optional prior lockfile $L$ and quorum-witnessed log checkpoint $C$ only when scope routing, registry countersignature, transparency inclusion, TUF freshness, withdrawal policy, and `No Authority Amplification` all hold (`[L-RegAdmit]`):
+
+#_infer(
+  "[L-RegAdmit]",
+  $upright("reg_of")(s) = R quad r in upright("SparseIdx")(R, s \/ n) quad upright("vers")(r) models phi_"req" quad not upright("tombstone")(r) \ (not upright("yanked")(r) or upright("Locked")(L, s \/ n, upright("vers")(r))) quad upright("Verify")_(upright("pk")(R))(upright("countersig")(r)) \ upright("TLogIncl")(C, upright("tlog_seq")(r), r) quad upright("TufValid")(R, s \/ n, upright("vers")(r), upright("source_id")(r), upright("interface_id")(r)) \ upright("ceiling")(r) union.sq upright("feat_eff")(r, F) subset.eq.sq epsilon_"grant" inter.sq cal(C)_P quad (upright("forbid_ffi")(P) arrow.r.double upright("forbid_ffi")(r))$,
+  $P ; L ; C tack.r upright("admit")(e, r) : upright("VerifiedDep")(s \/ n, upright("vers")(r), upright("interface_mif")(r))$,
+)
 
 A top-level `vsys_artifact` array records the digest of each prebuilt foreign archive that a `sys module` (`[vsys.<name>]`) links. Each row names the `package` and its `module`, the `target` triple, the `kind` (`static` or `bundled`), the `archive` file name and the `blake3` digest of the file's bytes, as 64 lower-case hex digits. `vesper resolve --locked` refuses a row that names a package the lock does not select, a path in place of a file name, a placeholder of all zeros, or an archive that already has a row. `check_vsys_artifact` of `@vesper/manifest-core` admits archive bytes only when a row records their digest. `vesper build` checks every `link static` archive it takes from a `--link-search` directory against the root package's rows before it links. A module whose package declares `[package] objects` takes its static library from those, and a `link bundled` module is built from its `[vsys.<name>] c_sources`; neither needs a row.
 
@@ -3322,7 +3384,7 @@ A top-level `vsys_artifact` array records the digest of each prebuilt foreign ar
 === 11.4 `vesper` Toolchain CLI Surface
 <ch-10-4>
 
-`vesper --help` and the per-command help in `packages/vesper-cli*` (replacing `src/main.rs`) define the current command list and flags. The CLI includes `forge`, `grammar`, `verify`, `fuzz`, `migrate`, `replay`, `ebpf`, `fmt`, `highlight`, `shot`, `lint`, `doc`, `test`, `bench`, `check`, `run`, `jit`, `build`, `emit`, `resolve`, `graph`, `sbom`, `audit`, `top`, `json`, `traceparent`, `simd`, `proof-audit`, `attest`, `cas`, `semver`, and `lsp`. Each command implements only what its own help documents; registry publishing, package scaffolding, and other lifecycle operations described in examples remain proposals until implemented.
+`vesper --help` and the per-command help in `packages/vesper-cli*` (replacing `src/main.rs`) define the current command list and flags. The CLI includes `forge`, `grammar`, `verify`, `fuzz`, `migrate`, `replay`, `ebpf`, `fmt`, `highlight`, `shot`, `lint`, `doc`, `test`, `bench`, `check`, `run`, `jit`, `build`, `emit`, `resolve`, `graph`, `sbom`, `audit`, `top`, `json`, `traceparent`, `simd`, `proof-audit`, `attest`, `cas`, `semver`, `publish`, and `lsp`. `publish` writes an offline publication receipt and uploads nothing. The registry commands `login`, `yank`, and `owner`, and the network half of `publish`, are not implemented yet. Each command accepts the flags and subcommands documented by its own help.
 
 *Direct script invocation.* `vesper SCRIPT.ves [ARGS...]` runs a script directly, as does an extensionless file with a shebang. Pass `vesper run --aot SCRIPT.ves -- ARGS...` to force the native tier explicitly; the same entry accepts `--jit` and `--sandbox`, forwarding arguments after `--` to the script. Multi-module packages use `vesper run`, `vesper jit`, or `vesper build` against a `Loom.toml` directory.
 
@@ -3354,7 +3416,76 @@ Vesper Loom is self-hosted across Vesper packages with thin C/OS boundaries and 
 - `@vesper/cas-store` maintains the four content-addressed store namespaces (`DERIVATIONS`, `MIF_CACHE`, `OLEAN_CERTS`, and `LILA_QUORUM`) under `~/.vesper/store/` with domain-separated BLAKE3 digests, atomic staging-file renames, and read-time digest verification.
 - `@vesper/loom-host` drives the Wasmtime C API directly through `.vsys` declarations, configuring deterministic instruction-fuel metering (`consume_fuel`), disabling ambient sockets and clocks, mounting declared inputs read-only, and exposing only `/out` (`$OUT_DIR`) for writable `wasm32-wasip2` build steps and macros.
 - `@vesper/loom-host` (`packages/vesper-loom-host`) is the same sandbox hosted from Vesper, on Linux x86-64, macOS AArch64 and Windows x86-64: it drives Wasmtime through `@vesper/wasmtime`, gives a guest its WASI interfaces through `@vesper/wasi-host`, and bounds fuel, memory, tables, instances, standard output and output directories. A component result larger than the C API lifts in one call, a list of about 2.8 million bytes, stops the run with `ResultTooLarge`, and each table is bounded by `max_table_elements` divided by `max_tables`. A guest has 1 MiB of native stack, on a stack of Wasmtime's own. Fuel consumption for the same step is higher on macOS and Windows than on Linux: Wasmtime maps a guest's initial memory copy-on-write on Linux, and elsewhere copies it at instantiation.
-- `@vesper/loom-tuf` parses and validates TUF metadata using Vesper JSON plus `vesper-crypto-sys` Ed25519 verification.
+- `@vesper/loom-tuf` (`packages/vesper-loom-tuf`) implements sans-I/O and plain-HTTP/1.1 TUF verification (`root.json`, `<N>.root.json` root-chain rotation, `timestamp.json`, `<V>.snapshot.json`, `targets.json`, percent-encoded scope delegations `<V>.@org%2Fpkg.json`, consistent target paths `<sha256hex>.<target>`, and persisted `Checkpoint` state) over Vesper JSON and `vesper-crypto-sys` Ed25519 verification.
+- `@vesper/loom-quorum` (`packages/vesper-loom-quorum`) evaluates $k$-of-$n$ builder and transparency-witness receipts (`MAX_OPERATORS = 64`, `MAX_RECEIPTS = 512`, `MAX_EQUIVOCATIONS = 128`), counting at most one receipt per `operator_group` so keys operated by a single infrastructure provider cannot satisfy a multi-party threshold, and returning `QuorumDecision::{Reached, Pending, Equivocated, SplitQuorum}` with signed `EquivocationProof` pairs whenever an active key signs two distinct digests for one derivation key.
+- `@vesper/loom-admission` and `@vesper/tool-publish` (`packages/vesper-loom-admission`, `packages/vesper-tool-publish`) compute domain-separated admission digests (`vesper.loom.admission.{expected,policy,bundle,context,report}.v1`) and deterministic two-space sorted-key JSON publication receipts, combining `@vesper/semver-core` interface compatibility checks (with concrete broken-caller witnesses), CycloneDX 1.6 SBOM correlation, `@vesper/audit-core` zero-blocking-vulnerability OSV checks, Lean 4 `.olean` proof replay, and builder quorum admission as an offline gate.
+
+==== Split Registry Service, Six-Phase Atomic Publication, and `[L-RegPublish]`
+
+Static object storage and local client tools cannot safely serve as the write authority of a public or enterprise registry on their own. An outside stateful verification and coordination service (`api.registry.vesper-lang.org`) is required for five duties that cannot be delegated to an untrusted publisher workstation or CI runner:
+
++ *Linearizable Version-Slot Uniqueness and Append-Only Ordering:* Enforcing that `(@scope/name, version)` is claimed at most once under concurrent uploads and assigning strictly monotonic sequence numbers in the C2SP transparency log.
++ *Live OIDC / WebAuthn Authentication and RFC 9449 DPoP Binding:* Validating short-lived CI OIDC JWTs (GitHub Actions, GitLab CI, Buildkite, CircleCI) against live JWKS endpoints and scoping rules—or interactive FIDO2/WebAuthn passkey ceremonies—bound via #link("https://www.rfc-editor.org/info/rfc9449/")[RFC 9449 Demonstrating Proof-of-Possession (DPoP)] to an ephemeral client Ed25519 keypair so intercepted bearer tokens cannot be replayed, eliminating long-lived static publish tokens.
++ *Zero-Trust Compiler, SemVer, and Lean 4 Replay:* Re-running Vesper's Stage 2 frontend, `build.ves` / `[[codegen]]` WASI sandboxes, `.vhir` `mif:blake3` extraction, `capability_ceiling` inference, `vesper semver` compatibility against the prior release, and Lean 4 `.olean` kernel checking inside an isolated gVisor or microVM sandbox with zero network egress. The registry never trusts client-claimed `capability_ceiling`, `interface_mif`, or SemVer metadata; following #link("https://arxiv.org/html/2605.03309v2")[Cryptographic Registry Provenance], it signs `vesper.registry.countersig.v1` inside HSM/KMS over the server-recomputed digests and verified OIDC claims.
++ *Anti-Slopsquatting Namespace Quarantine:* Evaluating edit distance (Damerau-Levenshtein and Unicode confusables) against popular scopes and packages, organization age, and verified OIDC repository linkage before allocating a first `@scope` or `@scope/name` slot.
++ *Online TUF Snapshot/Timestamp Key Custody:* Holding offline-delegated online TUF `snapshot`, `timestamp`, and per-scope target keys inside HSM/KMS and advancing TUF metadata atomically with sparse-index updates.
+
+`vesper publish` executes a six-phase state machine across the local toolchain and the outside service, ensuring that partial failures leave zero orphaned index records or unlogged blobs. The service and the phases that reach it are not implemented yet.
+
++ *Phase 1 — Local Pre-Flight & Canonical `.vpkg` Synthesis (`@vesper/tool-publish`):* Strips git-ignored and transient build paths, normalizes tar/zstd headers (`mtime = 0`, `uid = 0`, `gid = 0`, lexicographically sorted UTF-8 paths), verifies `MAX_SOURCE_BYTES` (`4 MiB`) and `MAX_BLOB_BYTES` (`64 MiB`), runs local `vesper check`, `vesper semver`, CycloneDX 1.6 SBOM generation, and OSV vulnerability auditing, and emits a local admission bundle (`vesper.loom.admission.bundle.v1`).
++ *Phase 2 — Keyless OIDC / WebAuthn Exchange (`POST /v1/auth/oidc/exchange`):* Exchanges the CI OIDC JWT (or interactive WebAuthn assertion) plus an ephemeral Ed25519 DPoP public key for a 15-minute capability token scoped strictly to `publish:@scope/name`. First-time package creation also passes the anti-slopsquatting similarity and repository-binding gate.
++ *Phase 3 — Staging Upload & Zero-Network Hermetic Replay (`POST /v1/publish/begin`, `PUT /v1/publish/upload/:id`, `POST /v1/publish/commit`):* Uploads the canonical `.vpkg` (and optional `.olean` proof archive) to an ephemeral staging prefix with `Content-Digest` verification. An isolated zero-network sandbox worker unpacks `.vpkg`, executes any `build.ves` or `[[codegen]]` steps under deterministic Wasmtime fuel limits (`wall_clock_ns = 0`, `monotonic_ns = 0`, `random_seed = 0`), recomputes `source_id`, `interface_id`, `interface_mif`, and transitive `capability_ceiling` (confirming they match the uploaded manifest), replays `vesper semver` against the latest non-yanked release in the same major track (returning HTTP `422` RFC 9457 `application/problem+json` with a synthetic broken-caller witness on undeclared modal, effect-row, projection, or refinement breaks), and checks exported `.olean` certificates against the declared Lean 4 theorem signatures.
++ *Phase 4 — Serializable Slot Claim, Immutable CAS Write, and `vesper.registry.countersig.v1`:* Promotes `source_id`, `interface_id`, and `olean_id` blobs to `/cas/b3v1/{source,interface,artifact}/` using conditional `If-None-Match: "*"` writes, claims `(@scope/name, version)` inside a serializable database transaction (returning HTTP `409 Conflict` if already occupied), and signs `vesper.registry.countersig.v1` in HSM/KMS over `(name, vers, source_id, interface_id, interface_mif, capability_ceiling, forbid_unsafe_ffi, publisher_oidc, timestamp)`.
++ *Phase 5 — C2SP Tiled Transparency Log Append & Witness Quorum:* Appends the countersigned release entry to the 256-entry C2SP `tlog-tiles@v1.0.0` Merkle log, writes updated `/tlog/tile/<L>/<N>` objects, and collects cosigned tree-head checkpoints from a threshold of independent C2SP witnesses verified under `@vesper/loom-quorum` (`operator_group` independence), binding `tlog_seq` into the index record.
++ *Phase 6 — Consistent-Snapshot TUF Rotation & Conditional Sparse-Index Swap:* Signs the updated percent-encoded TUF target delegation `<V>.@scope%2Fname.json`, advances `<V>.snapshot.json` and `timestamp.json`, and appends the canonical NDJSON line to `/index/@scope/name/records.ndjson` via conditional object-storage `If-Match` `ETag` replacement. Because CAS blobs, transparency tiles, and TUF delegations land *before* the sparse-index swap, concurrent `vesper resolve` clients never observe a dangling `source_id` or unlogged version.
+
+The server-side publication transition from an authenticated staging bundle $B$ under registry state $Sigma$ and baseline release $r_"prev"$ satisfies `[L-RegPublish]`:
+
+#_infer(
+  "[L-RegPublish]",
+  $upright("AuthDPoP")(Sigma, t_"dpop", s \/ n, u_"oidc") quad (s \/ n, v) in.not upright("slots")(Sigma) \ upright("QuarantineOk")(Sigma, s \/ n, u_"oidc") quad (r_"prev" != bot arrow.r.double upright("SemVerOk")(v, r_"prev", I_"new")) \ upright("SandboxReplay")(B) = upright("Ok")(h_"src", h_"ifc", m_"mif", cal(C), f_"ffi", I_"new") \ sigma = upright("Sign")_(upright("sk")(Sigma))(s \/ n, v, h_"src", h_"ifc", m_"mif", cal(C), f_"ffi", u_"oidc") \ (Sigma', k_"log", C') = upright("TLogWitnessAppend")(Sigma, sigma)$,
+  $Sigma tack.r upright("publish")(t_"dpop", B, s \/ n, v) arrow.r (Sigma'[(s \/ n, v) mapsto r], C')$,
+)
+
+#figure(
+  table(
+    columns: (27%, 17%, 22%, 34%),
+    align: (left, left, left, left),
+    table.header([*Plane & Endpoint*], [*Auth / Cache*], [*Primary Payload*], [*Verification & Status Contract*]),
+    [`GET /index/@scope/:name/records.ndjson`],
+    [Public CDN (`ETag` revalidate)],
+    [Append-only deterministic NDJSON lines],
+    [Carries `capability_ceiling`, `interface_mif`, `tlog_seq`, and `registry_countersig` for zero-archive solving.],
+    [`GET /cas/b3v1/:kind/:p2/:hex64`],
+    [Public CDN (`immutable`, 1 yr)],
+    [Canonical `.vpkg`, `.vhir`, `.olean`, or artifact],
+    [Domain-separated BLAKE3 re-verified on write into `~/.vesper/store/`; HTTP `451` / `410` if tombstoned.],
+    [`GET /tuf/:role` & `GET /tlog/tile/...`],
+    [Public CDN (versioned paths)],
+    [Consistent TUF JSON & 256-leaf C2SP tiles],
+    [Verified by `@vesper/loom-tuf` and `@vesper/loom-quorum` witness checkpoints before `[L-RegAdmit]`.],
+    [`POST /v1/auth/oidc/exchange`],
+    [OIDC JWT or WebAuthn + DPoP],
+    [Ambient CI token + ephemeral Ed25519 key],
+    [Issues 15-min DPoP-bound `publish:@scope/name` token; HTTP `403` on scope mismatch or quarantine block.],
+    [`POST /v1/publish/{begin,commit}` & `PUT .../upload/:id`],
+    [DPoP capability token],
+    [`.vpkg` archive ($lt.eq 64$ MiB) + local receipt],
+    [Zero-network Stage 2 + SemVer + `.olean` replay; `201` with signed receipt, `409` duplicate slot, `422` witness.],
+    [`POST /v1/packages/@scope/:name/attestations`],
+    [Registered `Lila` operator key],
+    [Signed `(drv_key, artifact_id, triple)` receipt],
+    [Evaluated by `@vesper/loom-quorum`; promotes binary artifact on quorum or logs `EquivocationProof` on split.],
+    [`POST /v1/packages/@scope/:name/:ver/yank`],
+    [DPoP maintainer token],
+    [Signed withdrawal reason (`yanked = true`)],
+    [Appends transparency-log & NDJSON revision; preserves CAS blobs so existing `Loom.lock` builds succeed.],
+  ),
+  caption: [Static CDN read-plane paths and outside publishing service HTTP endpoints.],
+  kind: table,
+)
+
+*Independent `Lila` builder attestations and immutable lifecycle governance.* Precompiled native archives and cached `wasm32-wasip2` plugins never become installable from a single builder upload. Independent `Lila` builders fetch the published `b3v1:source:blob` from the CDN, run the hermetic derivation, and post signed receipts to `/v1/packages/@scope/:name/attestations`. The outside service evaluates receipts with `@vesper/loom-quorum`: an artifact becomes visible only on `QuorumDecision::Reached` across `min_repro_attestations` distinct `operator_group` domains, whereas `QuorumDecision::Equivocated` appends the two conflicting signatures (`EquivocationProof`) to the transparency log and revokes the offending operator key. Similarly, published releases are never mutated or silently deleted: `vesper yank` appends a logged `yanked = true` entry that excludes the version from fresh solves while keeping `/cas/b3v1/*` blobs readable for pinned `Loom.lock` files (`[L-RegAdmit]`), whereas confirmed malware triggers a dual-control security tombstone (`tombstone = true` with a signed incident digest in the C2SP log and TUF target removal) that serves HTTP `451` / `410` on CAS blob fetches while keeping the historical Merkle tree auditable.
 
 === 11.6 Cross-Platform Script Entry, Host Launchers, and Embedded `loom` Headers
 <ch-10-6>
