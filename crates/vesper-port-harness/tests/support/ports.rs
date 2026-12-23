@@ -31,7 +31,6 @@ pub type Port = (
 
 pub const B: &str = "port/binding.rs";
 pub const CRATE_PORT: Option<&str> = Some("crate::port");
-pub const VESPER: Source = Source::Path("vesper");
 
 /// Every `Port::new` of crates/*/build.rs.
 pub const PORTS: &[Port] = &[
@@ -91,7 +90,6 @@ pub const PORTS: &[Port] = &[
         None,
         "port/fnptrs.rs",
     ),
-    ("vesper-quarry", "quarry", VESPER, None, B),
 ];
 
 /// The string literals of `const <list>` in a build script.

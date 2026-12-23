@@ -348,14 +348,4 @@ LOOM_CRATES = {
             directory = "vesper/kit",
         ),
     ],
-    "crates/vesper-quarry": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-quarry-tree:package",
-                "//packages/vesper-std/hash:package",
-            ],
-        ),
-    ],
 }
