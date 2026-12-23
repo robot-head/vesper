@@ -141,7 +141,8 @@ use @vesper/loom-calculus::loader::{
     version_matches,
 };
 use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
-use @vesper/sugar::sugar_expand_scoped_words;
+use @vesper/sugar::sugar_expand_linear_words;
+use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/sugar::driver::{
     PackageSugarBinding,
     PackageSugarCandidate,
@@ -3355,7 +3356,7 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
 // discover`, `SugarGraph`, `Loader::expand_sugars`). A module whose
 // parse has diagnostics and whose surface has
 // sugar is expanded with its imported sugars and their authors' scopes
-// (`SugarGraph::plan`) by @vesper/sugar (`sugar_expand_scoped_words`,
+// (`SugarGraph::plan`) by @vesper/sugar (`sugar_expand_linear_words`,
 // the scoped expansion for
 // execution); its text becomes the expansion and its original text a
 // file of its own after every other, and the files are rebased. The
@@ -3813,7 +3814,7 @@ fn put_number(inout o: ChunkSeq[u8], inout fits: bool, n: u64) {
 
 // The expander's input for the module of `sm` row `r`: its imports, their
 // authors' scopes and the imports it sees (`SugarGraph::plan`), in
-// `sugar_expand_scoped_words`' layout, and each import's declaration.
+// `sugar_expand_linear_words`' layout, and each import's declaration.
 // `Plan::expand` binds the scopes of one author once.
 fn expander_input(in l: Ld, inout g: Sg, r: u64) -> (ChunkSeq[u8], ChunkSeq[u64]) {
     let mut imp = take_vector[u64](inout g.work.words);
@@ -4076,10 +4077,23 @@ fn next_word(in words: Slice[u64], inout at: u64) -> u64 {
     v
 }
 
+// The effects the graph's modules declare.
+fn graph_effect_names(in l: Ld) -> EffectNames {
+    let mut names = effect_names();
+    let t = l.t.as_slice();
+    for m in 0..(l.mods.len() / MODULE) {
+        let f = file_of(in l, m);
+        let start = file_field(in l, f, FILE_TEXT);
+        let end = file_field(in l, f, FILE_TEXT_END);
+        add_effect_names(inout names, in t[start..end]);
+    }
+    names
+}
+
 // Expands the module of `sm` row `r` (`Plan::expand`): its expanded text,
 // fresh prefix and regions. `false` when the expansion reports a
 // diagnostic, expands nothing or has a `macro`.
-fn expand_module(inout l: Ld, inout g: Sg, r: u64) -> bool {
+fn expand_module(inout l: Ld, inout g: Sg, r: u64, in effects: EffectNames) -> bool {
     let (input, decls) = expander_input(in l, inout g, r);
     if !g.fits {
         return false;
@@ -4093,7 +4107,14 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64) -> bool {
     } else {
         0
     };
-    let words = sugar_expand_scoped_words(in text.as_str(), tests, 0);
+    let t = l.t.as_slice();
+    let own = t[sm_field(in g, r, SM_TEXT)..sm_field(in g, r, SM_TEXT_END)];
+    let imported = imported_linear_effects(in effects, in own);
+    let linear = match String::from_utf8(in imported.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let words = sugar_expand_linear_words(in text.as_str(), in linear.as_str(), tests, 0);
     let ws = words.as_slice();
     let mut at: u64 = 0;
     if next_word(in ws, inout at) != EXPANDED {
@@ -4321,8 +4342,9 @@ fn expand_graph_sugar(
         return Option::None;
     }
     resolve_sugar_uses(inout l, inout g);
+    let effects = graph_effect_names(in l);
     for r in 0..g.sm.len() / SM {
-        if !expand_module(inout l, inout g, r) {
+        if !expand_module(inout l, inout g, r, in effects) {
             return Option::None;
         }
     }

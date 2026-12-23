@@ -64,7 +64,9 @@ use @vesper/sugar::driver::{
     plan_bootstrap_sugars,
     private_sugar_imports,
     public_helper,
+    with_linear_effects,
 };
+use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/vasm::{is_assembly_path, lower};
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_error::ModuleError;
@@ -5436,13 +5438,16 @@ fn expand_caller(
     in mods: Slice[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
+    in effects: EffectNames,
     bounded: bool,
 ) -> Option[Expansion] {
     if let Option::Some(source) = mods.try_get(module) {
         if bounded && source.text.len() > WORKER_SOURCE_LIMIT {
             return Option::None;
         }
-        let plan = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
+        let planned = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
+        let linear = imported_linear_effects(in effects, in source.text.as_slice());
+        let plan = with_linear_effects(sink planned, sink linear);
         let mark = stage2_heap_mark();
         match expand_bootstrap_module(in source.text, in plan) {
             Result::Ok(expanded) => return Option::Some(Expansion::SimpleExpansion(expanded)),
@@ -5473,6 +5478,7 @@ fn expand_graph_module(
     in mods: ChunkSeq[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
+    in effects: EffectNames,
     in spans: ChunkSeq[BootstrapDeclarationRange],
     inout sugar_policy_words: ChunkSeq[u64],
     inout sugar_scopes: ChunkSeq[u8],
@@ -5484,8 +5490,14 @@ fn expand_graph_module(
     };
     let expanded = match candidate {
         Option::Some(value) => value,
-        Option::None =>
-            expand_caller(module, in mods.as_slice(), in bindings, in catalogue, false)?,
+        Option::None => expand_caller(
+            module,
+            in mods.as_slice(),
+            in bindings,
+            in catalogue,
+            in effects,
+            false,
+        )?,
     };
     let mut expanded = match expanded {
         Expansion::SimpleExpansion(output) => return Option::Some(output),
@@ -6291,6 +6303,12 @@ fn prepare_sugar_graph_in_scratch(
                 }
             }
             let mut pending = ChunkSeq::new[Option[Expansion]]();
+            let mut effects = effect_names();
+            for module in 0..mods.len() {
+                if let Option::Some(source) = mods.try_get(module) {
+                    add_effect_names(inout effects, in source.text.as_slice());
+                }
+            }
             for module in 0..mods.len() {
                 let flags = sugar_use(in uses.as_slice(), module);
                 if flags.surface && flags.imported {
@@ -6303,6 +6321,7 @@ fn prepare_sugar_graph_in_scratch(
                             in mods,
                             in bindings,
                             in catalogue,
+                            in effects,
                             in declaration_spans,
                             inout sugar_policy_words,
                             inout sugar_scopes,
