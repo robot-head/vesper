@@ -119,6 +119,8 @@ const K_CALLBACK_ARGUMENT: u8 = 18;
 
 // The `pass` of a parameter written without a mode.
 const PASS_UNMARKED: u8 = 0;
+// The `d` of a function type whose values are copied, as a callback's is.
+const FN_TYPE_COPY: u32 = 0;
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 const FORWARD_ARGUMENT: Str = "` hands this argument to C, so it must name a top-level function that is not generic, or a parameter its caller receives the same way (E0831)";
 const FORWARD_VALUE: Str = "` hands a parameter to C, so it can only be called, not used as a value (E0831)";
@@ -785,6 +787,61 @@ fn record_uses(inout r: R, func: FnNode, forwarder: bool) {
     }
 }
 
+// A forwarded parameter holds only top-level functions, which are copied, so
+// its type is the copied function type a callback takes: a written `fn` type is
+// affine and would not pass.
+fn copy_parameter(inout r.{ast}: R, function: u32, index: u64) {
+    for i in 0..r.ast.m_items.len() {
+        let item_id = r.ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = match r.ast.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if item.kind != I_FN {
+            continue;
+        }
+        let func = match r.ast.fns.get(idx_from_raw[FnNode](item.node)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if func.name != function {
+            continue;
+        }
+        let at = idx_from_raw[ParamNode](list_at(in r.ast, func.params, index));
+        let param = match r.ast.params.get(at) {
+            Option::Some(x) => x,
+            Option::None => return,
+        };
+        let written = type_at(in r.ast, param.ty);
+        if written.kind != T_FUNCTION || written.d == FN_TYPE_COPY {
+            return;
+        }
+        // A type node may have several owners, so this one gets its own.
+        let copied = r.ast.types.alloc(
+            TypeNode {
+                kind: written.kind,
+                a: written.a,
+                b: written.b,
+                c: written.c,
+                d: FN_TYPE_COPY,
+            },
+        );
+        let ok = r.ast.params.set(
+            at,
+            ParamNode {
+                name: param.name,
+                pass: param.pass,
+                projections: param.projections,
+                projection_passes: param.projection_passes,
+                ty: copied.raw(),
+                start: param.start,
+                end: param.end,
+            },
+        );
+        return;
+    }
+}
+
 fn add_forward(inout forwards: ChunkSeq[Forward], next: Forward) {
     for i in 0..forwards.len() {
         if let Option::Some(known) = forwards.try_get(i) {
@@ -804,7 +861,7 @@ fn add_forward(inout forwards: ChunkSeq[Forward], next: Forward) {
 // caller that is checked the same way; and the function is never a value.
 fn settle_forwards(
     inout r.{
-        ast.names,
+        ast,
         bytes,
         callback_roots,
         err,
@@ -823,6 +880,7 @@ fn settle_forwards(
             Option::None => return,
         };
         i = i +% 1;
+        copy_parameter(inout r, forward.function, forward.index);
         for j in 0..r.handed.len() {
             let site = match r.handed.try_get(j) {
                 Option::Some(x) => x,
