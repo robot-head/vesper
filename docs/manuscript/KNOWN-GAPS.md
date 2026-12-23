@@ -126,10 +126,19 @@ parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
-translation to circuits and a proof of source encoding are open. No general
-refinement solver is implemented. `CircuitTranslation`, `QualifierInference`
-and `SourceEncoding` model bit-blasting, bounded qualifier inference and loop
-verification conditions, apart from the shipped checker.
+translation to circuits and a proof of source encoding are open.
+`CircuitTranslation`, `QualifierInference` and `SourceEncoding` model
+bit-blasting, bounded qualifier inference and loop verification conditions,
+apart from the shipped checker.
+
+The refinement solver covers less than the logic of Section 4.5
+([#9907](https://github.com/robot-head/vesper/issues/9907)). Its terms
+are at most 64 bits wide, so the checker declines `u128` refinements. Its
+proof budget leaves some true bounds undecided, and an undecided obligation is
+rejected: `x < 100` does not prove `x +% 1 < 101` on `u64`, and some products
+of two variables do not prove their bound. `vesper semver` compares constant
+integer ranges itself, calls no solver and builds no witness from a solver
+model.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
