@@ -608,6 +608,10 @@ fn load_state(in ex: ChunkSeq[u64], at0: u64, inout ar: ChunkSeq[u32]) -> St {
     let mut at = at0;
     let ns = u64_at(in ex, at);
     at = inc(at);
+    s.sn = ChunkSeq::with_capacity[u32](ns);
+    s.st = ChunkSeq::with_capacity[u32](ns);
+    s.sp = ChunkSeq::with_capacity[u8](ns);
+    s.sj = ChunkSeq::with_capacity[u32](ns);
     for i in 0..ns {
         let name = n32(u64_at(in ex, at));
         s.sn.push(name);
@@ -630,6 +634,8 @@ fn load_state(in ex: ChunkSeq[u64], at0: u64, inout ar: ChunkSeq[u32]) -> St {
     }
     let nv = u64_at(in ex, at);
     at = inc(at);
+    s.vi = ChunkSeq::with_capacity[u32](nv);
+    s.vt = ChunkSeq::with_capacity[u32](nv);
     for i in 0..nv {
         s.vi.push(n32(u64_at(in ex, at)));
         s.vt.push(n32(u64_at(in ex, inc(at))));
@@ -638,20 +644,21 @@ fn load_state(in ex: ChunkSeq[u64], at0: u64, inout ar: ChunkSeq[u32]) -> St {
     s
 }
 
-// The exit states of the blocks of `active` after the first. A join loads
-// each state once: loading them again for every slot of a function with many
-// locals and early exits fills the heap.
-fn load_others(
+// The exit states of the blocks of `active`. A join loads each state once:
+// nothing is freed before the function ends, so loading them again for every
+// use, or for every slot of a function with many locals and early exits,
+// fills the heap.
+fn load_states(
     in ex: ChunkSeq[u64],
     in xa: ChunkSeq[u64],
     in active: ChunkSeq[u64],
     inout ar: ChunkSeq[u32],
 ) -> ChunkSeq[St] {
-    let mut others = ChunkSeq::with_capacity[St](active.len());
-    for k in 1..active.len() {
-        others.push(sink load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout ar));
+    let mut states = ChunkSeq::with_capacity[St](active.len());
+    for k in 0..active.len() {
+        states.push(sink load_state(in ex, u64_at(in xa, u64_at(in active, k)), inout ar));
     }
-    others
+    states
 }
 
 // ----- the plan -----------------------------------------------------------------------
@@ -1374,43 +1381,20 @@ fn bind_slots(
     }
 }
 
-// `entry_slots`: the slots entering block `b` from `active` (exit states
-// at `ex[xa[p]..]`), recording each incoming edge's drops.
-fn entry_slots(
-    inout t: Types,
-    inout names: Names,
-    in wd: World,
-    inout dx: Dx,
-    inout cx: Cx,
-    b: u64,
-    in active: ChunkSeq[u64],
-    in ex: ChunkSeq[u64],
-    in xa: ChunkSeq[u64],
-    inout plan: Plan,
-) -> St {
-    let mut s = st_new();
-    if b == 0 && active.is_empty() {
-        for i in 0..cx.pn_.len() {
-            let name = at32(in cx.pn_, i);
-            put_slot(inout s, in names, name, at32(in cx.pt, i), u8_at(in cx.pp, i), n32(inc(i)));
-        }
-        return s;
-    }
-    if active.is_empty() {
-        return s;
-    }
-    let first = load_state(in ex, u64_at(in xa, u64_at(in active, 0)), inout cx.ar);
-    if active.len() == 1 {
-        let mut one = st_new();
-        copy_slots(in first, inout one);
-        return one;
-    }
-    let others = load_others(in ex, in xa, in active, inout cx.ar);
+// Joins into `s` the slots of `first` that every state of `states`, `first`
+// among them, has.
+fn join_slots(
+    in names: Names,
+    in ar: ChunkSeq[u32],
+    in first: St,
+    in states: ChunkSeq[St],
+    inout s: St,
+) {
     for i in 0..first.sn.len() {
         let name = u32_at(in first.sn, i);
         let mut all = true;
-        for other in others.as_slice() {
-            if slot_of(in other, name) == NONE64 {
+        for state in states.as_slice() {
+            if slot_of(in state, name) == NONE64 {
                 all = false;
                 break;
             }
@@ -1419,9 +1403,8 @@ fn entry_slots(
             continue;
         }
         let mut union: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
-        add_moved(in cx.ar, in first, name, inout union);
-        for other in others.as_slice() {
-            add_moved(in cx.ar, in other, name, inout union);
+        for state in states.as_slice() {
+            add_moved(in ar, in state, name, inout union);
         }
         put_slot(
             inout s,
@@ -1436,9 +1419,64 @@ fn entry_slots(
             s.mv.push(pref_at(in union.as_slice(), j));
         }
     }
-    for k in 0..active.len() {
+}
+
+// Joins into `s` the owned temporaries of `first` that block `b` needs and
+// every state of `states`, `first` among them, has.
+fn join_values(in cx: Cx, b: u64, in first: St, in states: ChunkSeq[St], inout s: St) {
+    for i in 0..first.vi.len() {
+        let id = u32_at(in first.vi, i);
+        if !live_in(in cx, b, w(id)) {
+            continue;
+        }
+        let mut all = true;
+        for state in states.as_slice() {
+            if value_at(in state, id) == NONE64 {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            own(inout s, id, u32_at(in first.vt, i));
+        }
+    }
+}
+
+// `entry_slots`: the slots entering block `b` from `active` (`states` holds
+// their exit states), recording each incoming edge's drops.
+fn entry_slots(
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    inout dx: Dx,
+    inout cx: Cx,
+    b: u64,
+    in active: ChunkSeq[u64],
+    in states: ChunkSeq[St],
+    inout plan: Plan,
+) -> St {
+    let mut s = st_new();
+    if b == 0 && active.is_empty() {
+        for i in 0..cx.pn_.len() {
+            let name = at32(in cx.pn_, i);
+            put_slot(inout s, in names, name, at32(in cx.pt, i), u8_at(in cx.pp, i), n32(inc(i)));
+        }
+        return s;
+    }
+    if active.is_empty() {
+        return s;
+    }
+    let mut k: u64 = 0;
+    for ps in states.as_slice() {
+        if active.len() == 1 {
+            copy_slots(in ps, inout s);
+            return s;
+        }
+        if k == 0 {
+            join_slots(in names, in cx.ar, in ps, in states, inout s);
+        }
         let pb = u64_at(in active, k);
-        let ps = load_state(in ex, u64_at(in xa, pb), inout cx.ar);
+        k = inc(k);
         for i in 0..ps.sn.len() {
             if !droppable(inout t, in wd, inout dx, in cx, in ps, i) {
                 continue;
@@ -2064,6 +2102,7 @@ fn elaborate_owned(
                     live_preds.push(u64_at(in visited, i));
                 }
             }
+            let states = load_states(in ex, in xa, in live_preds, inout cx.ar);
             let mut s = entry_slots(
                 inout t,
                 inout names,
@@ -2072,33 +2111,16 @@ fn elaborate_owned(
                 inout cx,
                 b,
                 in live_preds,
-                in ex,
-                in xa,
+                in states,
                 inout plan,
             );
-            if !live_preds.is_empty() {
-                let first = load_state(in ex, u64_at(in xa, u64_at(in live_preds, 0)), inout cx.ar);
-                let others = load_others(in ex, in xa, in live_preds, inout cx.ar);
-                for i in 0..first.vi.len() {
-                    let id = u32_at(in first.vi, i);
-                    if !live_in(in cx, b, w(id)) {
-                        continue;
-                    }
-                    let mut all = true;
-                    for other in others.as_slice() {
-                        if value_at(in other, id) == NONE64 {
-                            all = false;
-                            break;
-                        }
-                    }
-                    if all {
-                        own(inout s, id, u32_at(in first.vt, i));
-                    }
+            let mut source: u64 = 0;
+            for other in states.as_slice() {
+                if source == 0 {
+                    join_values(in cx, b, in other, in states, inout s);
                 }
-            }
-            for k in 0..live_preds.len() {
-                let pb = u64_at(in live_preds, k);
-                let other = load_state(in ex, u64_at(in xa, pb), inout cx.ar);
+                let pb = u64_at(in live_preds, source);
+                source = inc(source);
                 for i in 0..other.vi.len() {
                     let id = u32_at(in other.vi, i);
                     if value_at(in s, id) == NONE64 {
