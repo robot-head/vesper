@@ -99,13 +99,6 @@ pub const PORTS: &[Port] = &[
         "port/fnptrs.rs",
     ),
     ("vesper-quarry", "quarry", VESPER, None, B),
-    (
-        "vesper-simpulse",
-        "simpulse",
-        Source::Path("../../packages/vesper-simpulse"),
-        None,
-        B,
-    ),
 ];
 
 /// The string literals of `const <list>` in a build script.

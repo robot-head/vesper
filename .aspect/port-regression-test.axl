@@ -21,18 +21,24 @@ def _tests(ctx, failed, passed):
     for name in passed:
         ctx.std.io.stdout.write("test " + name + " ... ok\n")
 
-def _mock_simpulse(ctx, cwd, argv):
+_BENCH_DIVERGENCES = {
+    "statistics": ("independent_binomial_rank_and_coverage_vectors", "known_regression_improvement_ties_and_mixed_results"),
+    "execution": ("actual_monotonic_provider_executes_counted_setup_run_teardown_in_abba_order", "invalid_configs_execute_no_callbacks"),
+}
+
+def _mock_bench(ctx, cwd, argv):
     mode = ctx.std.env.var("VESPER_TEST_PORT_MODE")
-    equal(argv[:2], ["test", "--locked"])
+    equal(argv[:4], ["test", "--locked", "-p", "vesper-bench"])
     _append(ctx, cwd, "port.log", "|".join(argv))
-    if argv == ["test", "--locked", "-p", "vesper-simpulse"]:
+    if "vesper-port-divergent" not in argv:
         return 37 if mode == "stable-failed" else 0
-    equal(argv, ["test", "--locked", "-p", "vesper-simpulse", "--features",
-                 "vesper-port-divergent", "--test", "kernel", "--", "--test-threads=1"])
+    module = ctx.std.env.var("VESPER_BENCH_DIVERGE")
+    equal(argv[4:], ["--features", "vesper-port-divergent", "--test", module, "--", "--test-threads=1"])
+    failed, passed = _BENCH_DIVERGENCES[module]
     if mode != "missing-failure":
-        _tests(ctx, ["each_fixed_runnable_task_runs_once_per_round"], [])
+        _tests(ctx, [failed], [])
     if mode != "missing-control":
-        ctx.std.io.stderr.write("test virtual_clock_only_jumps_when_nothing_can_run ... ok\n")
+        ctx.std.io.stderr.write("test " + passed + " ... ok\n")
     return 0 if mode == "divergent-passed" else 101
 
 
@@ -82,7 +88,7 @@ def mock_port_regression(ctx, cwd, variant, tool, argv):
         return _mock_resonance(ctx, cwd, tool, argv)
     equal(tool, "cargo")
     return {
-        "simpulse": _mock_simpulse, "harness": _mock_harness,
+        "bench": _mock_bench, "harness": _mock_harness,
     }[variant](ctx, cwd, argv)
 
 def _ports(ctx, workspace, launcher):
@@ -95,34 +101,34 @@ def _ports(ctx, workspace, launcher):
     for file in ["port.log", "audio.log"]:
         ctx.std.fs.write(root + "/" + file, "")
     log = root + "/port.log"
-    simpulse = ["crate", "simpulse", "check"]
-    for mode, code, calls in [("normal", 0, 2), ("stable-failed", 37, 1), ("missing-failure", 1, 2),
-                              ("missing-control", 1, 2), ("divergent-passed", 1, 2)]:
+    bench = ["crate", "bench", "check"]
+    for mode, code, calls in [("normal", 0, 4), ("stable-failed", 37, 1), ("missing-failure", 1, 3),
+                              ("missing-control", 1, 3), ("divergent-passed", 1, 3)]:
         ctx.std.fs.write(log, "")
-        result = run("simpulse", simpulse, code, {"VESPER_TEST_PORT_MODE": mode})
+        result = run("bench", bench, code, {"VESPER_TEST_PORT_MODE": mode})
         equal(len(ctx.std.fs.read_to_string(log).splitlines()), calls)
         if code == 0:
-            contains("Detected divergent simpulse port (lib.rs)", result.stdout)
+            contains("Detected divergent bench port (statistics)", result.stdout)
         elif code == 1:
-            contains("Divergence check did not fail as expected: simpulse port (lib.rs)", result.stderr)
+            contains("Divergence check did not fail as expected: bench port (statistics)", result.stderr)
 
     plan_path = "/scripts/port-harness-plan.json"
-    # The shard that holds SimPulse also runs the ABI tier when it is the first.
+    # The shard that holds bench also runs the ABI tier when it is the first.
     for path in [plan_path, "/scripts/port-abi-plan.json"]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
     plan = json.decode(ctx.std.fs.read_to_string(root + plan_path))
     shard = [
         number
         for number, suites in enumerate(plan, 1)
-        if any(["vesper-simpulse" in suite["crates"] for suite in suites])
+        if any(["vesper-bench" in suite["crates"] for suite in suites])
     ][0]
     ctx.std.fs.write(log, "")
-    result = run("simpulse", ["acceptance", "test-port-harness"], env = {
+    result = run("bench", ["acceptance", "test-port-harness"], env = {
         "VESPER_TEST_PORT_MODE": "normal", "VESPER_PORT_COMPILER": "fixture-compiler",
-        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": str(shard), "VESPER_PORT_HARNESS_CRATES": "vesper-simpulse",
+        "VESPER_PORT_HARNESS_SCOPE": "all", "VESPER_PORT_HARNESS_SHARD": str(shard), "VESPER_PORT_HARNESS_CRATES": "vesper-bench",
     })
-    equal(len(ctx.std.fs.read_to_string(log).splitlines()), 2)
-    contains("Detected divergent simpulse port (lib.rs)", result.stdout)
+    equal(len(ctx.std.fs.read_to_string(log).splitlines()), 4)
+    contains("Detected divergent bench port (statistics)", result.stdout)
 
 
     audio = root + "/audio.log"
@@ -144,8 +150,7 @@ def _harness(ctx, workspace, launcher):
     for path in ["/scripts/port-harness-plan.json", "/scripts/port-harness-sh7-plan.json", "/scripts/port-abi-plan.json"]:
         write_fixture(ctx, root + path, ctx.std.fs.read_to_string(workspace.source + path))
     plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-plan.json"))
-    for module in ["port-checks.axl", "port-special-checks.axl"]:
-        ctx.std.fs.remove_file(root + "/.aspect/" + module)
+    ctx.std.fs.remove_file(root + "/.aspect/port-checks.axl")
     stubs = [_SUITE_STUB]
     sh7_plan = json.decode(ctx.std.fs.read_to_string(root + "/scripts/port-harness-sh7-plan.json"))
     for shard in plan + [sh7_plan]:
@@ -175,9 +180,9 @@ def _harness(ctx, workspace, launcher):
         output = run({"VESPER_PORT_HARNESS_SHARD": str(index)}).stdout
         equal(ports(output), selected(shard))
         equal("abi|test --locked" in output, index == 1)
-    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "vesper-bench vesper-loom-cas"}).stdout),
-          ["bench check", "loom-cas test-port"])
-    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "all vesper-loom-cas"}).stdout), ["loom-cas test-port"])
+    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "vesper-bench vesper-quarry"}).stdout),
+          ["bench check"])
+    equal(ports(run({"VESPER_PORT_HARNESS_CRATES": "all vesper-bench"}).stdout), ["bench check"])
     abi = run({"VESPER_PORT_HARNESS_SCOPE": "abi"}).stdout
     contains("export ABI tier done", abi)
     equal(ports(abi), [])
@@ -197,18 +202,18 @@ def _harness(ctx, workspace, launcher):
     write_fixture(ctx, shipped, "")
     write_fixture(ctx, root + "/executables", "//:vesper_shipped_compiler " + shipped + "\n")
     built = run({
-        "VESPER_PORT_COMPILER": "", "VESPER_BAZEL_EXECUTABLES": "executables", "VESPER_PORT_HARNESS_CRATES": "vesper-loom-cas",
+        "VESPER_PORT_COMPILER": "", "VESPER_BAZEL_EXECUTABLES": "executables", "VESPER_PORT_HARNESS_CRATES": "vesper-bench",
     }).stdout
-    contains("loom-cas test-port|" + shipped, built)
+    contains("bench check|" + shipped, built)
 
     # SH7 keeps the reference for ABI comparisons and dispatches the
     # qualified CLI to the crate tasks that execute a compiler directly.
-    sh7 = {"VESPER_STAGE2_BACKEND": "sh7", "VESPER_SH7_COMPILER": "", "VESPER_PORT_HARNESS_CRATES": "vesper-simpulse"}
+    sh7 = {"VESPER_STAGE2_BACKEND": "sh7", "VESPER_SH7_COMPILER": "", "VESPER_PORT_HARNESS_CRATES": "vesper-bench"}
     contains("requires VESPER_SH7_COMPILER", run(sh7, 1).stderr)
     candidate = root + "/candidate"
     write_fixture(ctx, candidate, "candidate")
     sh7["VESPER_SH7_COMPILER"] = candidate
-    contains("simpulse check|" + candidate, run(sh7).stdout)
+    contains("bench check|" + candidate, run(sh7).stdout)
     def with_candidate(output):
         return [line.partition("|")[0] for line in output.splitlines() if "|" + candidate in line]
 
@@ -218,7 +223,7 @@ def _harness(ctx, workspace, launcher):
     sh7["VESPER_PORT_HARNESS_CRATES"] = "all"
     equal(with_candidate(run(sh7).stdout), [item for shard in plan for item in selected(shard)] + selected(sh7_plan))
     contains("quarry check|" + candidate, run(sh7).stdout)
-    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-simpulse"
+    sh7["VESPER_PORT_HARNESS_CRATES"] = "vesper-bench"
     sh7["VESPER_PORT_COMPILER"] = candidate
     contains("distinct from the reference", run(sh7, 1).stderr)
 
