@@ -22,6 +22,7 @@ use self::machine::{
     CC_WINDOWS,
     CFG_HOME_BYTES,
     Decls,
+    FAILURE_TAG_OFFSET,
     FLOAT_RETURN_LAYOUT,
     GP_REGISTER_ARGUMENTS,
     GP_RESULTS,
@@ -50,6 +51,7 @@ use self::machine::{
     OP_STACK_LOAD,
     OP_STACK_SLOT,
     OP_STACK_STORE_QWORD,
+    OP_STORE_QWORD,
     OP_TRAP,
     OP_VECTOR_LOAD,
     OP_VECTOR_STORE,
@@ -76,6 +78,7 @@ use self::machine::{
     no_layout,
     return_of,
     returns_float,
+    status_in_record,
     vector_type,
     vty,
     windows_argument_cells,
@@ -413,6 +416,12 @@ fn follow_jumps(
     NONE
 }
 
+// The entry block's last parameter: the failure record of a function that
+// `status_in_record` answers for.
+fn record_param(in f: Func) -> u32 {
+    f.resolve(f.param(f.first_block(), n32(w(f.sig.pn) -% 1)))
+}
+
 // `returned`: (true, low, high or ABSENT) for a matching `return`.
 fn returned(
     inout m.{arity, words, return_cells}: Machine,
@@ -450,6 +459,16 @@ fn returned(
             return (true, low, high);
         }
         return (true, low, ABSENT);
+    }
+    if status_in_record(in f, NONE) {
+        let high = values.hi(first);
+        let status = values.lo(f.resolve(f.arg(terminator, 1)));
+        let record = values.lo(record_param(in f));
+        if high == ABSENT || status == ABSENT || record == ABSENT {
+            return (false, 0, 0);
+        }
+        let stored = m.append(OP_STORE_QWORD, record, status, FAILURE_TAG_OFFSET);
+        return (true, low, high);
     }
     if n == 2 {
         let high = m.outgoing(values.lo(f.resolve(f.arg(terminator, 1))), return_of(in f, NONE, 1));
@@ -868,6 +887,21 @@ fn cfg_incoming(
                 break;
             }
             let row = f.inst(i);
+            // A return that stores the failure tag also reads the record.
+            if row.cat == Cat::Return
+                && status_in_record(in f, NONE)
+                && !cfg_operand(
+                    in f,
+                    entry,
+                    group,
+                    record_param(in f),
+                    inout c,
+                    inout needs,
+                    inout seen,
+                )
+            {
+                return false;
+            }
             for a in 0..w(row.an) {
                 if !cfg_operand(
                     in f,
