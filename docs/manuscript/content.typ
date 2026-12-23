@@ -3297,7 +3297,7 @@ Each resolved node in `Loom.lock` records four cryptographic anchors: `source_bl
 
 ==== Scope-Mapped Registries, Static Sparse Index, and `[L-RegAdmit]`
 
-Workspace or user configuration maps `@scope` prefixes directly to registry endpoints so private scopes never leak queries or fall back to the public index (eliminating cross-registry dependency-confusion ambiguity). The toolchain does not read `[registries]` or implement `[L-RegAdmit]` yet.
+Workspace or user configuration maps `@scope` prefixes directly to registry endpoints so private scopes never leak queries or fall back to the public index (eliminating cross-registry dependency-confusion ambiguity). No tool acts on `[registries]` or applies `[L-RegAdmit]` yet.
 
 ```toml
 [registries.default]
