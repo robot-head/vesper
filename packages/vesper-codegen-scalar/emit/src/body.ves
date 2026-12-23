@@ -216,6 +216,12 @@ use @vesper/cranelift-native::api::{
     vals1,
     value_type,
 };
+use @vesper/cranelift-native::clif_fork::{
+    FORK_BEGIN_MARK,
+    FORK_END_MARK,
+    FORK_MID_MARK,
+    FORK_SERIAL_MARK,
+};
 use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
 use @vesper/ffi-emit::{
     CWSTR_UNIT_BYTES,
@@ -421,6 +427,16 @@ const NEVER_CALL: u64 = 1099511627776;
 // and its index from the walk's temporary; the call's operands were read
 // before them.
 const NO_READ: u64 = 2199023255552;
+// @vesper/codegen-scalar's `INST_FORK_MARK` and its `FORK_MARK_*` operand.
+const INST_FORK_MARK: u64 = 164;
+const FORK_MARK_NONE: u64 = 0;
+const FORK_MARK_BEGIN: u64 = 1;
+const FORK_MARK_END: u64 = 3;
+// The words `fork_open` keeps for each fork being emitted: its scope, its
+// site and the number of handlers in scope where it began.
+const FORK_OPEN_WORDS: u64 = 3;
+// The place of the site word, counted back from the end of `fork_open`.
+const FORK_SITE_FROM_TOP: u64 = 2;
 // The planner's `REFRESH_ONLY`: a record that reads its operands and does
 // nothing else (the walk's operand refresh ahead of a repeated read).
 const REFRESH_ONLY: u64 = 8796093022208;
@@ -2457,6 +2473,11 @@ pub struct Body {
     // The closures made so far, each as its instruction, its capture count,
     // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The marks of `Pulse::scope` arms (`INST_FORK_MARK`): the sites numbered
+    // so far, and `FORK_OPEN_WORDS` words for each fork whose arms are being
+    // emitted.
+    fork_sites: u64,
+    fork_open: ChunkSeq[u64],
     // The homes of the lent captures of `closures`, `CLOSURE_HOME_WORDS` each.
     closure_homes: ChunkSeq[u64],
     // The callee value of the indirect call being emitted (`INST_INDIRECT`):
@@ -7939,6 +7960,58 @@ impl Body {
         ok
     }
 
+    // A mark around an arm of `Pulse::scope`, which the native fork pass
+    // reads (`INST_FORK_MARK`): `begin` numbers a site, and `mid` and `end`
+    // take the number of the open site of the same scope. Each arm takes
+    // scratch storage of its own, since the two may run at once.
+    fn fork_record(inout self, inout b: Builder, inout m: Module, mark: u64, scope: u64) {
+        let open = self.fork_open.len();
+        if mark == FORK_MARK_BEGIN {
+            self.fork_sites = self.fork_sites +% 1;
+            self.fork_open.push(scope);
+            self.fork_open.push(self.fork_sites);
+            self.fork_open.push(self.hexit.len());
+            self.fork_mark(inout b, inout m, FORK_BEGIN_MARK, self.fork_sites);
+        } else if open >= FORK_OPEN_WORDS
+            && at64(in self.fork_open.as_slice(), open -% FORK_OPEN_WORDS) == scope
+        {
+            let site = at64(in self.fork_open.as_slice(), open -% FORK_SITE_FROM_TOP);
+            if mark == FORK_MARK_END {
+                self.fork_open.truncate(open -% FORK_OPEN_WORDS);
+                self.fork_mark(inout b, inout m, FORK_END_MARK, site);
+            } else {
+                self.fork_mark(inout b, inout m, FORK_MID_MARK, site);
+            }
+        }
+        self.foreign_cache = ChunkSeq::new[ForeignScratch]();
+        self.discard = invalid();
+    }
+
+    fn fork_mark(inout self, inout b: Builder, inout m: Module, name: Str, site: u64) {
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
+        let reference = m.import_function(inout b, id);
+        let number = ins_iconst(inout b, ty_i64(), wrapping_i64(site));
+        self.call_args.clear();
+        self.call_args.push(number.id);
+        let _ = ins_call(inout b, reference, in self.call_args.as_slice());
+    }
+
+    // A handler with state outside a fork orders its arms: the second arm
+    // reads what the first one left.
+    fn fork_serial(inout self, inout b: Builder, inout m: Module, depth: u64) {
+        let mut at: u64 = 0;
+        while at < self.fork_open.len() {
+            let site = at64(in self.fork_open.as_slice(), at +% 1);
+            let outer = at64(in self.fork_open.as_slice(), at +% 2);
+            if depth < outer {
+                self.fork_mark(inout b, inout m, FORK_SERIAL_MARK, site);
+            }
+            at = at +% FORK_OPEN_WORDS;
+        }
+    }
+
     fn emit_inst(
         inout self,
         inout b: Builder,
@@ -7956,6 +8029,13 @@ impl Body {
         let post = head.post;
         let location = head.location;
         let n = operand_words(inout w, inout ops);
+        if kind == INST_FORK_MARK {
+            let mark = at64(in ops.as_slice(), 0);
+            if mark != FORK_MARK_NONE && module_kind(in m) != module_freestanding() {
+                self.fork_record(inout b, inout m, mark, at64(in ops.as_slice(), 1));
+            }
+            return true;
+        }
         if kind == INST_DISARM_BOXES {
             if dest == 0 || dest > self.abort_boxes.len() {
                 return false;
@@ -11955,6 +12035,7 @@ impl Body {
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
         let stateful = state.id != invalid();
         if stateful {
+            self.fork_serial(inout b, inout m, depth);
             let current = use_var(inout b, state);
             self.bind_name(inout b, state_name, current);
         }
@@ -12779,6 +12860,8 @@ pub fn emit_session_body_words_why(
         packed_slices: ChunkSeq::new[PackedArraySlice](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        fork_sites: 0,
+        fork_open: ChunkSeq::new[u64](),
         closure_homes: ChunkSeq::new[u64](),
         callee: 0,
         tag_records: ChunkSeq::new[u64](),

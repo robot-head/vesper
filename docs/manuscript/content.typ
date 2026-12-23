@@ -4509,7 +4509,7 @@ impl[B] InFlightRead[B] {
 
 === 15.4 Structured Concurrency, Disjoint Place Projections, and Linear Channels
 <ch-14-4>
-The scoped pair in `@vesper-std/core` borrows its captures until both children finish. Stage 2 can execute the pair serially. The following nursery, join-handle and channel APIs describe the wider design.
+The scoped pair in `@vesper-std/core` borrows its captures until both children finish. A schedule that runs the first child to completion and then the second is valid. A Stage 2 native build runs the first child on a thread of its own and joins it before the scope exits; it runs the pair serially when a child can leave the scope other than by returning, when the second reads a value the first computes, or when a handler with state outside the scope serves an operation inside it. At most 256 scope threads run at once, and a child past that runs on its caller. The following nursery, join-handle and channel APIs describe the wider design.
 
 `JoinHandle[T]` is a `linear struct` whose obligation is discharged only by `.join()`. Because every child fiber spawned in `Pulse::scope` completes before the scope exits, `[T-CallProj]` lets sibling fibers mutably borrow disjoint projections of the parent stack (`inout broker.repl_stream` in one fiber, `sink tx` in a second fiber, and shared `in config` across both) without `'a` lifetime annotations, `Arc`, or `Mutex`.
 
