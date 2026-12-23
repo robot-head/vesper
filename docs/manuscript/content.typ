@@ -11364,7 +11364,7 @@ The matrix below describes local properties of the listed models, not proofs of 
 The first column identifies each proof by its module under `lean/`. *A.2* refers to `MetatheoryAppendix.lean`, *A.3* to `VesperUnifiedTypeTheory.lean`, *MU* to `MetatheoryUnified.lean`, *MO* to its open-row extension `MetatheoryOpen.lean` (disambiguated from surface `U` / `O` notation), *OC* to `OrderedContexts.lean`, *RG* to `ResourceGrades.lean`, *LE* to `LinearExhaustionBridge.lean`, *GS* to `GeneratorStateSafety.lean`, *GD* to `GeneratorDelegation.lean`, *GE* to `GeneratorEffectTrace.lean`, and *GO* to `GeneratorOwnedPlaceIR.lean`. Only MU and MO concern the unified runtime.
 
 // `aspect manuscript verify` skips these modules and requires their rows to be marked.
-#let _unchecked-modules = ("ArenaCorrespondence", "ModalCorrespondence")
+#let _unchecked-modules = ("ArenaCorrespondence",)
 #let _unchecked-mark = text(weight: "bold", size: 7.5pt, fill: red.darken(30%))[Not currently checked]
 #let _matrix-citations(mark, module, ns, chapter: none, ..names) = {
   let proofs = names.pos()
@@ -11491,7 +11491,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 
 *Evidence for Chapter 1.* The following results have separate hypotheses. In particular, a byte trace must account for every machine access, and the lease model assumes a driver that implements its transition rules. The publication check also extracts the transaction from source and replays its correspondence proof.
 
-*The `ArenaCorrespondence` and `ModalCorrespondence` proofs are not currently checked.* Their extractions and proofs do not match the current compiler sources, so `aspect manuscript verify` skips both (#link("https://github.com/robot-head/vesper/issues/9622")[issue 9622]). Their rows carry the mark _Not currently checked_. Read the scope in each marked row as what the proof is written to establish, not as a verified result.
+*The `ArenaCorrespondence` proofs are not currently checked.* Their extractions and proofs do not match the current compiler sources, so `aspect manuscript verify` skips them (#link("https://github.com/robot-head/vesper/issues/9622")[issue 9622]). Their rows carry the mark _Not currently checked_. Read the scope in each marked row as what the proof is written to establish, not as a verified result.
 
 #let _evidence(module, ..names) = [
   #text(weight: "bold", size: 8pt, module)
