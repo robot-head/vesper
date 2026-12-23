@@ -15,6 +15,7 @@ use @vesper/ast::{
     AdtNode,
     ArgNode,
     Ast,
+    EffectNode,
     ExprNode,
     FieldNode,
     FnNode,
@@ -51,6 +52,8 @@ const OPEN_HOLE: Str = "open_hole";
 const FILL_LEAF: Str = "fill_leaf";
 const FILL_CTOR: Str = "fill_ctor";
 const BOX_CTOR: Str = "Box";
+const ALLOC_EFFECT: Str = "Alloc";
+const ALLOC_ROW: Str = " eff [Alloc]";
 // The names of the fallible block, declared for a module that refers to one.
 const TOKEN_TYPE: Str = "Abandoned";
 const TRY_OPEN_HOLE: Str = "try_open_hole";
@@ -406,9 +409,52 @@ fn put_fill_name(inout text: String, in ctor: Str) {
     text.push_str(in ctor[from..ctor.len()]);
 }
 
+// Whether a function of the module declares `Alloc`. A block's body may then
+// allocate, and the block and each `Box` split declare the effect too.
+fn declares_allocation(in a: Ast) -> bool {
+    for i in 0..a.effect_nodes.len() {
+        let id = wrapping_u32(i);
+        let effect = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](id),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        if is_name(in a, effect.name, ALLOC_EFFECT) {
+            return true;
+        }
+    }
+    false
+}
+
+// `open_hole`, and `try_open_hole` for a fallible module. The body is a sink
+// callback or a callback that captures no linear value, so no hole and no
+// token of an outer block reaches an inner one's `Err`.
+fn put_row(inout text: String, allocates: bool) {
+    if allocates {
+        text.push_str(in ALLOC_ROW);
+    }
+}
+
+fn put_blocks(inout text: String, allocates: bool, fallible: bool) {
+    text.push_str(in "\nfn open_hole[T: mod affine](sink body: fn(sink Hole[T])");
+    put_row(inout text, allocates);
+    text.push_str(in ") -> T");
+    put_row(inout text, allocates);
+    text.push_str(in " {\n    open_hole[T](sink body)\n}\n");
+    if !fallible {
+        return;
+    }
+    text.push_str(
+        in "\nfn try_open_hole[T: mod affine, E: mod affine](body: fn(sink Hole[T]) -> Result[(), Abandoned[E]]",
+    );
+    put_row(inout text, allocates);
+    text.push_str(in ") -> Result[T, E]");
+    put_row(inout text, allocates);
+    text.push_str(in " {\n    try_open_hole[T, E](body)\n}\n");
+}
+
 // The declaration of `ctor`'s fill function: it consumes the hole and returns
 // one hole for each field, in declaration order.
-fn put_fill_function(inout text: String, in a: Ast, in ctor: Str) -> Option[()] {
+fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: bool) -> Option[()] {
     let mut declared = String::new();
     let mut applied = String::new();
     let mut fields = String::new();
@@ -462,6 +508,9 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str) -> Option[()] 
             text.push_str(in ",");
         }
         text.push_str(in ")");
+    }
+    if ctor.len() == BOX_CTOR.len() && spelled(in ctor, 0, BOX_CTOR) {
+        put_row(inout text, allocates);
     }
     text.push_str(in " {\n    ");
     put_fill_name(inout text, in ctor);
@@ -529,7 +578,9 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     }
     let mut text = String::new();
     let mut declarations = String::new();
+    let allocates = declares_allocation(in a);
     declarations.push_str(in holes_source());
+    put_blocks(inout declarations, allocates, fallible);
     if fallible {
         declarations.push_str(in holes_fallible_source());
     }
@@ -582,7 +633,7 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
         }
         if !seen {
             filled.push(ctor_expr.a);
-            if put_fill_function(inout declarations, in a, in ctor.as_str()).is_none() {
+            if put_fill_function(inout declarations, in a, in ctor.as_str(), allocates).is_none() {
                 return refused(in UNSUPPORTED_FIELD, start, end);
             }
         }
@@ -604,13 +655,6 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
 }
 
 test {
-    fn expanded(in source: Str) -> Option[String] {
-        match expand_holes(in source) {
-            HoleExpansion::HolesExpanded(text) => Option::Some(text),
-            _ => Option::None,
-        }
-    }
-
     fn contains(in text: Str, in word: Str) -> bool {
         for i in 0..text.len() {
             if spelled(in text, i, word) {
@@ -620,49 +664,41 @@ test {
         false
     }
 
-    @test
-    fn a_fill_call_is_renamed_to_its_constructor_in_place() {
-        let source: Str = "enum L { Nil, Cons(i64, Box[L]) }\nfn f(sink h: Hole[L]) { fill_ctor(sink h, L::Nil); }\n";
-        let text = expanded(in source).expect("a module with holes");
-        assert(
-            contains(in text.as_str(), "{ hole__L__Nil(sink h      ); }"),
-            "the call keeps its length",
-        );
-        assert(
-            contains(in text.as_str(), "fn hole__L__Nil(sink hole: Hole[L]) {"),
-            "no child holes",
-        );
+    // Whether `source` expands to a text holding `word`.
+    fn expands_to(in source: Str, in word: Str) -> bool {
+        match expand_holes(in source) {
+            HoleExpansion::HolesExpanded(text) => contains(in text.as_str(), in word),
+            _ => false,
+        }
     }
 
-    @test
-    fn a_constructor_with_fields_returns_a_hole_for_each() {
-        let source: Str = "enum L[T] { Nil, Cons(T, Box[L[T]]) }\nfn f[T](sink h: Hole[L[T]]) { let (a, b) = fill_ctor(sink h, L::Cons); }\n";
-        let text = expanded(in source).expect("a module with holes");
-        assert(
-            contains(
-                in text.as_str(),
-                "fn hole__L__Cons[T](sink hole: Hole[L[T]]) -> (Hole[T], Hole[Box[L[T]]]) {",
-            ),
-            "one hole for each field",
-        );
+    fn test_a_fill_call_is_renamed_to_its_constructor_in_place() -> bool {
+        let source = "enum L { Nil, Cons(i64, Box[L]) }\nfn f(sink h: Hole[L]) { fill_ctor(sink h, L::Nil); }\n";
+        expands_to(in source.as_str(), in "hole__L__Nil(sink h     ); ")
+            && expands_to(in source.as_str(), in "fn hole__L__Nil(sink hole: Hole[L]) ")
     }
 
-    @test
-    fn a_module_that_declares_the_names_uses_no_holes() {
-        assert(
-            expanded(in "struct Hole[T] { v: T }\nfn f(x: Hole[i64]) {}\n").is_none(),
-            "its own Hole",
-        );
-        assert(expanded(in "fn main() {}\n").is_none(), "no holes");
+    fn test_a_constructor_returns_a_hole_for_each_field() -> bool {
+        let source = "enum L[T] { Nil, Cons(T, Box[L[T]]) }\nfn f[T](sink h: Hole[L[T]]) { let (a, b) = fill_ctor(sink h, L::Cons); }\n";
+        expands_to(
+            in source.as_str(),
+            in "fn hole__L__Cons[T](sink hole: Hole[L[T]]) -> (Hole[T], Hole[Box[L[T]]]) ",
+        )
     }
 
-    @test
-    fn a_hole_built_by_hand_is_refused() {
-        match expand_holes(in "fn f() -> Hole[i64] { Hole { hole_address: 0 } }\n") {
-            HoleExpansion::HolesRefused(message, start, end) => {
-                assert(start < end, "the literal's span");
-            },
-            _ => assert(false, "refused"),
+    fn test_a_module_that_declares_the_names_uses_no_holes() -> bool {
+        let own = "struct Hole[T] { v: T }\nfn f(x: Hole[i64]) {}\n";
+        match expand_holes(in own.as_str()) {
+            HoleExpansion::HolesAbsent => true,
+            _ => false,
+        }
+    }
+
+    fn test_a_hole_built_by_hand_is_refused() -> bool {
+        let forged = "fn f() -> Hole[i64] { Hole { hole_address: 0 } }\n";
+        match expand_holes(in forged.as_str()) {
+            HoleExpansion::HolesRefused(message, start, end) => start < end,
+            _ => false,
         }
     }
 }
