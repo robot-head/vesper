@@ -4,10 +4,12 @@
 // existing scratch directory for the epoch indexes, a role (default `all`; or
 // `member-a`, `member-b` and `members-check`, one two-member rebalance) and the
 // run number naming the topics (default the process id). `member-a` creates
-// `ready` in the scratch directory when `member-b` may start. The exit status
-// is the number of the first failing check, or 0.
+// `ready` in the scratch directory when `member-b` may start. The role
+// `outage` creates `ready` when its broker may be stopped, waits for `down`,
+// creates `refused`, and waits for `up` once the broker serves again. The exit
+// status is the number of the first failing check, or 0.
 use @vesper-std/env::arg;
-use @vesper-std/fs::{IoError, create_new, process_id};
+use @vesper-std/fs::{IoError, create_new, exists, process_id};
 use @vesper/flux::kf_cdc_value;
 use @vesper/flux-engine::{
     COLUMN,
@@ -996,6 +998,92 @@ fn other_circuit() -> Circuit eff [Fail[CheckFailed]] {
 }
 
 // ---------------------------------------------------------------------
+// a broker stopped and started again
+
+// Epochs cut before the broker stops, the one cut after it serves again, and
+// how long to wait for the task to do either.
+const BEFORE_OUTAGE: u64 = 2;
+const AFTER_OUTAGE: u64 = 3;
+const BROKER_DEADLINE_MS: u64 = 120000;
+// How long one call retries while the broker is down.
+const OUTAGE_RETRY_MS: u64 = 3000;
+
+fn wait_for(root: Str, in name: Str) eff [LiveEff] {
+    let path = join_str(root, name);
+    let start = kafka_now_ms();
+    loop {
+        let found = exists(path.as_str());
+        if found {
+            break;
+        }
+        expect(kafka_now_ms() -% start < BROKER_DEADLINE_MS, 120);
+        pause_step();
+    }
+}
+
+fn first_sets(in sets: ChunkSeq[ZSet], count: u64) -> ChunkSeq[ZSet] eff [Fail[CheckFailed]] {
+    let mut held = ChunkSeq::new[ZSet]();
+    for i in 0..count {
+        let set = set_of(in sets, i);
+        held.push(sink set);
+    }
+    held
+}
+
+// While the broker is down a poll cuts no epoch and a publication fails; once
+// it serves again the same source and sink carry on, and every epoch is in the
+// output topic once.
+fn outage(in cfg: KafkaConfig, root: Str, run: u64) eff [LiveEff] {
+    let circuit = job();
+    let fp = identity_of(in circuit);
+    let n = names(in "outage", run);
+    let output = named(in "outage-out".as_bytes(), run);
+    let txn = named(in "outage-sink".as_bytes(), run);
+    let mut conn = kafka_connect(in cfg);
+    create_topics(inout conn, in n);
+    kafka_create_topic(inout conn, in output.as_slice(), SINK_PARTITIONS);
+    let index = join_str(root, "/outage.index");
+    let mut source = open_source(in cfg, in circuit, in n, index.as_str(), in "".as_bytes());
+    let mut next = fresh_lsns();
+    for epoch in 0..BEFORE_OUTAGE {
+        let changes = changes_of(epoch);
+        produce_epoch(inout conn, in n, in changes.as_slice(), inout next, false);
+        expect(kafka_source_poll(inout source).unwrap_or(EPOCHS) == epoch, 121);
+    }
+    let want = outputs_of(in circuit);
+    let mut writer = open_sink(in cfg, in circuit, in output.as_slice(), in txn.as_slice());
+    let first = epoch_numbers(1);
+    kafka_sink_publish(inout writer, in fp.as_slice(), in first.as_slice(), in want);
+
+    marker(root, "/ready");
+    wait_for(root, "/down");
+    expect(poll_fails(inout source), 122);
+    expect(kafka_source_len(in source) == BEFORE_OUTAGE, 123);
+    let second = epoch_numbers(BEFORE_OUTAGE);
+    expect(publish_fenced(inout writer, in fp.as_slice(), in second.as_slice(), in want), 124);
+
+    marker(root, "/refused");
+    wait_for(root, "/up");
+    let changes = changes_of(BEFORE_OUTAGE);
+    produce_epoch(inout conn, in n, in changes.as_slice(), inout next, false);
+    expect(kafka_source_poll(inout source).unwrap_or(EPOCHS) == BEFORE_OUTAGE, 125);
+    for epoch in 0..AFTER_OUTAGE {
+        let got = kafka_source_read(inout source, epoch);
+        let changes = changes_of(epoch);
+        let sets = expected_sets(in changes.as_slice());
+        expect(same_sets(in got, in sets), 126);
+    }
+    let all = epoch_numbers(AFTER_OUTAGE);
+    kafka_sink_publish(inout writer, in fp.as_slice(), in all.as_slice(), in want);
+    let back = kafka_read_output(inout conn, in circuit, in output.as_slice(), SINK_PARTITIONS);
+    let published = first_sets(in want, AFTER_OUTAGE);
+    expect(same_output(in back, in published), 127);
+    kafka_sink_close(inout writer);
+    kafka_source_close(inout source);
+    kafka_close(inout conn);
+}
+
+// ---------------------------------------------------------------------
 // the consumer group
 
 const GROUP_PARTITIONS: i64 = 4;
@@ -1391,8 +1479,8 @@ fn join_str(root: Str, in name: Str) -> String {
     text
 }
 
-// The scenarios of a role: every single-process one, or one side of the
-// two-member rebalance.
+// The scenarios of a role: every single-process one, one side of the
+// two-member rebalance, or the broker outage.
 fn scenarios(in bootstrap: Slice[u8], root: Str, run: u64, role: Str) eff [LiveEff] {
     let cfg = kafka_config(in bootstrap);
     if role == "member-a" {
@@ -1401,6 +1489,10 @@ fn scenarios(in bootstrap: Slice[u8], root: Str, run: u64, role: Str) eff [LiveE
         member_b(in cfg, root, run);
     } else if role == "members-check" {
         members_check(in cfg, run);
+    } else if role == "outage" {
+        let mut brief = kafka_config(in bootstrap);
+        brief.retry_ms = OUTAGE_RETRY_MS;
+        outage(in brief, root, run);
     } else {
         source_round_trip(in cfg, root, run);
         malformed_records(in cfg, root, run);
