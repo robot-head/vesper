@@ -179,6 +179,12 @@ impl Syms {
     pub fn is_verified(self, sym: u32) -> bool {
         sym == self.const_time || sym == self.realtime || sym == self.det_float
     }
+
+    // A capability with no argument and no evidence at run time: it changes
+    // how a body is checked or lowered, not how the function is called.
+    pub fn is_erased(self, sym: u32) -> bool {
+        self.is_verified(sym) || sym == self.const_denorm
+    }
 }
 
 // `ffi_lowering::is_foreign_effect`.
@@ -322,6 +328,41 @@ fn fn_arg_param(inout names: Names, key: u32) -> u32 {
         text.push(names.byte(key, i -% start));
     }
     names.intern(in text.as_slice())
+}
+
+// The function the `$fn:` bindings `vars` give the parameter named `param`,
+// or NONE32.
+pub fn bound_function(inout names: Names, in types: Types, in vars: IVars, param: u64) -> u32 {
+    for i in 0..vars.len() {
+        let key = vars.key(i);
+        if is_fn_arg(in names, key) && w(fn_arg_param(inout names, key)) == param {
+            return types.name(vars.ty(i));
+        }
+    }
+    NONE32
+}
+
+// The function `vars` binds to the parameter that the value `value` of
+// function `fi` reads, or NONE32.
+pub fn bound_value(
+    inout names: Names,
+    in types: Types,
+    in program: Program,
+    fi: u64,
+    in vars: IVars,
+    value: u64,
+) -> u32 {
+    let f = program.function(fi);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = program.block(bi);
+        for x in block.i0..add(block.i0, block.ic) {
+            let i = program.inst(x);
+            if w(i.dest) == value && i.op == Op::Read && program.path(program.op(inc(i.a))).n == 0 {
+                return bound_function(inout names, in types, in vars, program.op(i.a));
+            }
+        }
+    }
+    NONE32
 }
 
 // `instance_key`, interned.
@@ -478,7 +519,12 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let field_ty = substitute(inout types, field.ty, in vars);
-            if !result && contains_fn_in(inout types, in world, field_ty, inout seen) {
+            // A struct's field that is a function holds a record's address,
+            // which is data; an enum's payload holds the value itself.
+            if !result
+                && (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
+                && contains_fn_in(inout types, in world, field_ty, inout seen)
+            {
                 result = true;
             }
         }
@@ -659,8 +705,11 @@ pub fn inline_function_param(
 }
 
 // A helper with an ordinary lexical effect needs the caller's handler
-// stack. Only closed, unlabelled operations share this calling convention.
+// stack, whatever erased capabilities its row also names. Only closed,
+// unlabelled operations share this calling convention.
 // The scalar planner checks that every operation has a matching handler.
+// A foreign library's `Ffi[Lib]` beside them needs none: its operations are
+// direct calls wherever the body is expanded.
 pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects: u32) -> bool {
     let row = types.row(effects);
     if row.tail != 0 {
@@ -672,10 +721,15 @@ pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects:
         if effect.label != 0 {
             return false;
         }
-        if effect.name == syms.fail && effect.n == 1 {
+        if (effect.name == syms.fail && effect.n == 1)
+            || (effect.n == 0 && is_foreign(in names, effect.name))
+        {
             continue;
         }
-        if effect.n != 0 || is_foreign(in names, effect.name) || syms.is_capability(effect.name) {
+        if effect.n == 0 && syms.is_erased(effect.name) {
+            continue;
+        }
+        if effect.n != 0 || syms.is_capability(effect.name) {
             return false;
         }
         handled = true;
@@ -782,6 +836,50 @@ pub fn function_value_instance(
         }
     }
     any
+}
+
+// Whether `func` takes function values and calls itself, so that no caller can
+// expand its whole body: it is a standalone instance, and a function value it
+// takes is the address of a record. Without effects or type parameters, its
+// function parameters taken `in` (`value_taking` of @vesper/codegen-scalar
+// answers the same).
+pub fn value_taking(inout types: Types, in world: World, in calls: Calls, in func: Conc) -> bool {
+    let info = calls.fn_info(func.func_index);
+    let row = types.row(func.row);
+    if info.generic_count != 0
+        || info.body == NONE32
+        || row.n != 0
+        || row.tail != 0
+        || contains_function(inout types, in world, func.result)
+    {
+        return false;
+    }
+    let mut takes_function = false;
+    for i in 0..func.params.len() {
+        let param = func.param(i);
+        if types.kind(param.ty) == TyKind::Fn {
+            if param.pass != TyPass::In {
+                return false;
+            }
+            takes_function = true;
+        } else if contains_function(inout types, in world, param.ty) {
+            return false;
+        }
+    }
+    if !takes_function {
+        return false;
+    }
+    let root = w(info.body);
+    let end = add(root, w(calls.expr(root).size));
+    for i in root..end {
+        if calls.expr(i).kind == ExprKind::Call {
+            let callee = calls.expr(inc(i));
+            if callee.kind == ExprKind::Name && callee.sym == info.name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ----- the lowered program's facts ------------------------------------------------
@@ -1428,7 +1526,22 @@ fn visit_node(
         instance.insert(in names, calls.pair_key(add(w(call_pairs.pair_start), j)), pair_ty);
     }
     let target_info = calls.fn_info(calls.function(target));
-    if function_value_instance(inout types, in names, in world, in calls, syms, target_info) {
+    let mut standalone = function_value_instance(
+        inout types,
+        in names,
+        in world,
+        in calls,
+        syms,
+        target_info,
+    );
+    // A callee expanded in its callers has no instance of its own: the body
+    // hook emits no standalone function-bound one.
+    if standalone {
+        let unbound = ivars_new();
+        let conc = concrete(inout types, inout names, in calls, target, in unbound);
+        standalone = !inline_function_param(inout types, in names, in world, syms, in conc);
+    }
+    if standalone {
         let mut bound = ivars_new();
         let mut arg_at = first_arg;
         let n = if w(target_info.param_count) < arg_count {
@@ -1779,7 +1892,11 @@ pub fn discover_roots(
         let kept = include_entry
             && (is_root(in roots, key)
                 || trace_host_direct(inout types, in world, in calls, syms, in func));
-        if kept || !specialized(inout types, in names, in world, syms, in func) || bound_any {
+        if kept
+            || !specialized(inout types, in names, in world, syms, in func)
+            || bound_any
+            || value_taking(inout types, in world, in calls, in func)
+        {
             found.insts.push(Inst {
                 key,
                 name,

@@ -64,31 +64,51 @@ apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
 `@vesper/check-dyn` (type substitution for function objects) and
 `@vesper/check-fip` (hole ages) state these rules with their own tests, and the
-compiler calls none of them. The compiler parses and types no hole operation,
-and its `ChunkSeq::finish` raises `Fail[RuntimeError]` on a sequence of
-`linear` elements too, discarding them.
+compiler calls none of them.
+`vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
+the `abandon` operations in a single-file module, with no hole ages: a block's
+value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
+performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
+value. `vesper run` and `vesper build --target wasm32-wasip2` execute the holes
+of a single-file module, unoptimized, and a Wasm module that uses holes
+reclaims no heap. A package types no hole operation, `reuse_hole` is missing,
+and no native build executes holes.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
-variant of the enum forces its scrutinee first. Forcing recurses, so its stack
-depth grows with the chain it walks: the `!` marker is checked and unused. The
-forced value replaces the scrutinee by value, so the match consumes it, and
+variant of the enum forces its scrutinee first. A force takes constant stack
+where one lazy value is another's body, and where a body is a `match` of its
+`!` child: that child is forced before the body runs, with the variants that
+wait for it on a heap list, where Section 13.4 reverses pointers in place. A
+body that forces a lazy value anywhere else recurses. The forced value replaces
+the scrutinee by value, so the match consumes it, and
 `match inout`, `if let`, a match on a borrowed value and a nested pattern of
 such an enum are refused.
 There is no lock on the cell and no overwrite in place. An enum with lazy
 variants cannot be `pub` or derive traits. A body may allocate, where Section
-13.4 admits only an empty or `Div` row. `vesper run` and `vesper test` evaluate
-lazy streams; the native build refuses a `match` whose arms name variants inside
-a `Box` of a recursive enum (`Box(StreamList::Nil)`, as the stream's body does)
-and code that drops a recursive `Box` without taking it apart, so it refuses
-recursive streams.
+13.4 admits only an empty or `Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
 
-**Lent closures in Lean.** The extractor refuses a lent closure that writes a
-captured name. The capture record threaded through `$sync` that §9.2 describes
-for lent callbacks is not implemented, so no theorem covers such a closure.
+**Lent closures in Lean.** The extractor models a lent closure's captured
+writes only where it can make the callback's environment explicit, and refuses
+the closure otherwise. It refuses when a method that takes such a callback shares
+its name with another function or a built-in mutator, when the call lends a
+stored function value or a named function with a parameter that is not `in`, when
+the call writes type arguments, when a closure uses a callback parameter of the
+enclosing function, when a closure inside another closure would put a name the
+outer closure captures into a record of several captures, and when the closure
+binds a captured name again. Inside a `handle` body, it also refuses an abortable
+call through a function value with `inout` parameters made outside that body. No
+check proves in general that the module with explicit environments means what the
+source means.
+
+**`match inout` in Lean.** The extractor spells out an arm's writes as a
+rebuild of the matched place when the arm ends, and refuses the module where
+that could differ (§9.2): for example an arm that returns early, or one in a
+function that declares an effect row. No check proves in general that the
+rewritten module means what the source means.
 
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
@@ -188,9 +208,13 @@ abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open. Semantic
 `Linear PlaceIR` edge tokens (`E0414`),
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
-unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
-per-chunk reference-counted supports remain open between the specification and
-the shipped self-hosted toolchain. So do per-effect handler lowering with
+unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
+open between the specification and the shipped self-hosted toolchain.
+`@vesper-std/collections::sek` implements that tree as a library. Its
+snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
+beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
+shared block. It has no `par_map`, `par_filter` or `par_reduce` reductions. Also open are
+per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
 `split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
@@ -245,7 +269,10 @@ lookups to the shipped binary; and proof that general lowering preserves
 result, charge and alignment for all requests, including dynamic ones.
 `ArenaLoweringModel` models SSA resolution, stack-base bounds and request
 accounting apart from the native backend. `DecisionCorrespondence` compares the
-backend's block-parameter collapse rule with it.
+backend's block-parameter collapse rule with it, and the frame rounding and value
+homes of the RISC-V and bare-metal AArch64 encoder. The x86-64 and AArch64 native
+backend's frame layout has its own proofs and is not compared with the model, and
+neither is the model's request accounting.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
@@ -268,7 +295,10 @@ construction, spelling order, system name syntax, external semver ordering,
 input offsets, candidate and feature-table ordering, full root traversal,
 scheduling and target resolution across packages, active graph construction,
 diagnostic text and order, and native execution. The full launcher path for
-cross-platform scripts is not verified.
+cross-platform scripts is not verified. `CapabilityEffects` models a per-function
+effect graph that has no matching code: the checker tests declared effect rows at
+each call, `vesper publish` compares reported effects with `capability_ceiling`,
+and the unused-capability lint takes one union over the whole package.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
