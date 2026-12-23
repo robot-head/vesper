@@ -97,6 +97,12 @@ call through a function value with `inout` parameters made outside that body. No
 check proves in general that the module with explicit environments means what the
 source means.
 
+**`match inout` in Lean.** The extractor spells out an arm's writes as a
+rebuild of the matched place when the arm ends, and refuses the module where
+that could differ (§9.2): for example an arm that returns early, or one in a
+function that declares an effect row. No check proves in general that the
+rewritten module means what the source means.
+
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
 of calls and operands, local lifetime, allocation stability, and preservation
