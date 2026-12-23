@@ -145,6 +145,7 @@ use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/sugar::driver::{
+    HelperAlias,
     PackageSugarBinding,
     PackageSugarCandidate,
     PackageSugarDefinition,
@@ -4401,8 +4402,7 @@ fn has_module(in modules: ChunkSeq[u64], m: u64) -> bool {
 // This is the exact source of the selected module before sugar expansion.
 // Require the authored bytes from this exact load. The diagnostic-only
 // include map never authorizes a contract, sugar or edit overlay.
-fn lint_source_matches(in l: Ld, in g: Sg, in expected: Slice[u8]) -> bool {
-    let m = l.lint_module;
+fn lint_source_matches_at(in l: Ld, in g: Sg, m: u64, in expected: Slice[u8]) -> bool {
     if m >= l.mods.len() / MODULE {
         return false;
     }
@@ -4420,6 +4420,10 @@ fn lint_source_matches(in l: Ld, in g: Sg, in expected: Slice[u8]) -> bool {
     }
     let f = file_of(in l, m);
     same_text(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END), in expected)
+}
+
+fn lint_source_matches(in l: Ld, in g: Sg, in expected: Slice[u8]) -> bool {
+    lint_source_matches_at(in l, in g, l.lint_module, in expected)
 }
 
 fn lint_import_path(in l: Ld, module: u64, in name: Slice[u8]) -> ChunkSeq[u8] {
@@ -4629,9 +4633,15 @@ fn append_lint_catalog(
     if catalog.failed
         || catalog.t.len() > MAX_LINT_GRAPH_BYTES
         || catalog.manifest_errors != 0
-        || (l.freestanding && !catalog.vsys.is_empty())
+        || ((l.freestanding || dev_version.is_empty()) && !catalog.vsys.is_empty())
     {
         return;
+    }
+    if l.pkgs.len() >= PKG {
+        let caller_pkg = package_name(in l, ROOT_PACKAGE);
+        if catalog_package_present(in catalog, in caller_pkg.as_slice()) {
+            return;
+        }
     }
     if !dev_version.is_empty() {
         let actual = package_name(in catalog, ROOT_PACKAGE);
@@ -4712,12 +4722,25 @@ fn append_lint_catalog(
     }
 }
 
+const COMPILER_PRELUDES_PACKAGE: Str = "@vesper/preludes";
+const STAGE1_COMPILER_PACKAGE: Str = "@vesper-lang/compiler";
+const CATALOG_BACKSLASH: u8 = 92;
+
 fn discover_standard_catalog(
     inout s: HostSession,
     in l: Ld,
     in caller_helpers: ChunkSeq[SugarHelperPath],
     inout result: LintSugarGraph,
 ) eff [Ffi[StdFs]] {
+    if l.pkgs.len() >= PKG {
+        let caller_pkg = package_name(in l, ROOT_PACKAGE);
+        if standard_sugar_package(in caller_pkg.as_slice())
+            || eq(in caller_pkg.as_slice(), in COMPILER_PRELUDES_PACKAGE.as_bytes())
+            || eq(in caller_pkg.as_slice(), in STAGE1_COMPILER_PACKAGE.as_bytes())
+        {
+            return;
+        }
+    }
     let root = l.standard_root.as_slice();
     if root.is_empty() {
         return;
@@ -4977,7 +5000,17 @@ fn lint_graph(
     in caller_helpers: ChunkSeq[SugarHelperPath],
     in expected: Slice[u8],
 ) -> Option[LintSugarGraph] {
-    let caller = l.lint_module;
+    lint_graph_at(in l, in g, inout assembly, l.lint_module, in caller_helpers, in expected)
+}
+
+fn lint_graph_at(
+    in l: Ld,
+    in g: Sg,
+    inout assembly.{loader}: Assembly,
+    caller: u64,
+    in caller_helpers: ChunkSeq[SugarHelperPath],
+    in expected: Slice[u8],
+) -> Option[LintSugarGraph] {
     let mut result = empty_lint_sugar_graph();
     let file = file_of(in l, caller);
     result.base = file_field(in l, file, FILE_BASE);
@@ -5780,4 +5813,203 @@ fn read_graph_internal(
     // The graph's own bytes go to the host with the assembly (`HostSession::assembled`).
     let arg = graph_arg(in l, in graph_bytes.as_slice());
     GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
+}
+
+pub struct LintPackageSugarCatalog {
+    l: Ld,
+    sugars: Sg,
+    assembly: Assembly,
+    std_candidates: ChunkSeq[PackageSugarCandidate],
+}
+
+fn normalize_catalog_display_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut normalized = ChunkSeq::with_capacity[u8](path.len());
+    let mut prev_slash = false;
+    for i in 0..path.len() {
+        let ch = b(in path, i);
+        if ch == SLASH || ch == CATALOG_BACKSLASH {
+            if !prev_slash {
+                normalized.push(SLASH);
+                prev_slash = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_slash = false;
+        }
+    }
+    normalized
+}
+
+fn clone_catalog_candidate(in c: PackageSugarCandidate) -> PackageSugarCandidate {
+    let mut aliases = ChunkSeq::with_capacity[HelperAlias](c.helper_aliases.len());
+    for a in c.helper_aliases.as_slice() {
+        aliases.push(HelperAlias {
+            visible_name: copy(in a.visible_name.as_slice(), 0, a.visible_name.len()),
+            template: copy(in a.template.as_slice(), 0, a.template.len()),
+            caller: copy(in a.caller.as_slice(), 0, a.caller.len()),
+        });
+    }
+    PackageSugarCandidate {
+        name: copy(in c.name.as_slice(), 0, c.name.len()),
+        declaration: copy(in c.declaration.as_slice(), 0, c.declaration.len()),
+        import_path: copy(in c.import_path.as_slice(), 0, c.import_path.len()),
+        tier: c.tier,
+        standard: c.standard,
+        helper_aliases: aliases,
+    }
+}
+
+pub fn load_lint_package_sugar_catalog(
+    inout s: HostSession,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+) -> Option[LintPackageSugarCatalog] eff [Ffi[StdFs]] {
+    let has_target = !target.is_empty();
+    let os_bytes = source_os(has_target, in target)?;
+    let wasi = is_wasi_target(has_target, in target);
+    let mut l = new_ld(wasi, false, sink os_bytes, windows);
+    l.host = selected_vsys_target(l.host, os() == OS_WASM, has_target, in target);
+    s.set_vsys_target(
+        if l.host == no_target() {
+            REFERENCE_VSYS_TARGET
+        } else {
+            l.host
+        }
+    );
+    l.freestanding = has_target && is_freestanding(in target);
+    let shown = if l.windows {
+        win_to_zero(in root)
+    } else {
+        unix_zero(in root)
+    };
+    let _ = package(inout s, inout l, in root, in shown.as_slice());
+    if l.failed || l.manifest_errors != 0 {
+        return Option::None;
+    }
+    let graph = assembly_input(in l);
+    let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
+    let mut graph_bytes = graph;
+    let mut sugars = sugar_graph(l.mods.len() / MODULE);
+    if assembly_parse_errors(in assembly) != 0 {
+        let failed = assembly_failed_modules(in assembly);
+        let (expanded, _, sugared) = expand_graph_sugar(inout l, in failed, inout sugars)?;
+        if !sugared.is_empty() {
+            assembly = assembly_begin_tests_bytes(in expanded.as_slice(), NO_TESTS_PACKAGE);
+            graph_bytes = expanded;
+        }
+        let left = assembly_failed_modules(in assembly);
+        for k in 0..left.len() {
+            let m = widen_u64(left.try_get(k)?);
+            if has_module(in sugared, m) {
+                return Option::None;
+            }
+        }
+    }
+    keep_legacy_macro_errors(in l, inout assembly, in graph_bytes.as_slice(), NO_TESTS_PACKAGE);
+    if assembly_parse_errors(in assembly) != 0 {
+        return Option::None;
+    }
+    load_standard_root(inout l);
+    let mut std_graph = empty_lint_sugar_graph();
+    let empty_helpers = ChunkSeq::new[SugarHelperPath]();
+    discover_standard_catalog(inout s, in l, in empty_helpers, inout std_graph);
+    Option::Some(LintPackageSugarCatalog {
+        l,
+        sugars,
+        assembly,
+        std_candidates: std_graph.candidates,
+    })
+}
+
+const STAGE2_OVERRIDE_SEGMENT: Str = "/stage2-override/";
+
+fn path_contains_segment(in path: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.is_empty() || path.len() < needle.len() {
+        return false;
+    }
+    let limit = path.len() -% needle.len();
+    for i in 0..(limit +% 1) {
+        if eq(in path[i..(i +% needle.len())], in needle) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn module_lint_sugar_graph(
+    inout catalog: LintPackageSugarCatalog,
+    in canonical_file: Slice[u8],
+    in source: Slice[u8],
+) -> Option[LintSugarGraph] {
+    let wanted = normalize_catalog_display_path(in canonical_file);
+    let mod_count = catalog.l.mods.len() / MODULE;
+    let mut matched = NO_ROW;
+    for m in 0..mod_count {
+        if w(in catalog.l.mods.as_slice(), m *% MODULE) != ROOT_PACKAGE {
+            continue;
+        }
+        let f = file_of(in catalog.l, m);
+        let ds = file_field(in catalog.l, f, 0);
+        let de = file_field(in catalog.l, f, 1);
+        let candidate = normalize_catalog_display_path(in catalog.l.t[ds..de]);
+        if eq(in candidate.as_slice(), in wanted.as_slice()) {
+            if matched != NO_ROW {
+                return Option::None;
+            }
+            matched = m;
+        }
+    }
+    if matched == NO_ROW {
+        for m in 0..mod_count {
+            if w(in catalog.l.mods.as_slice(), m *% MODULE) == ROOT_PACKAGE {
+                continue;
+            }
+            let f = file_of(in catalog.l, m);
+            let ds = file_field(in catalog.l, f, 0);
+            let de = file_field(in catalog.l, f, 1);
+            let candidate = normalize_catalog_display_path(in catalog.l.t[ds..de]);
+            if eq(in candidate.as_slice(), in wanted.as_slice()) {
+                if matched != NO_ROW {
+                    return Option::None;
+                }
+                matched = m;
+            }
+        }
+    }
+    if matched == NO_ROW {
+        if path_contains_segment(in wanted.as_slice(), in STAGE2_OVERRIDE_SEGMENT.as_bytes()) {
+            let mut result = empty_lint_sugar_graph();
+            for i in 0..catalog.std_candidates.len() {
+                if let Option::Some(c) = catalog.std_candidates.try_get(i) {
+                    result.candidates.push(clone_catalog_candidate(in c));
+                }
+            }
+            return Option::Some(result);
+        }
+        return Option::None;
+    }
+    if !lint_source_matches_at(in catalog.l, in catalog.sugars, matched, in source) {
+        return Option::None;
+    }
+    let caller_source = copy(in source, 0, source.len());
+    let caller_helpers = sugar_helper_paths(
+        inout catalog.assembly,
+        wrapping_u32(matched),
+        in caller_source,
+    );
+    let mut result = lint_graph_at(
+        in catalog.l,
+        in catalog.sugars,
+        inout catalog.assembly,
+        matched,
+        in caller_helpers,
+        in source,
+    )?;
+    for i in 0..catalog.std_candidates.len() {
+        if let Option::Some(c) = catalog.std_candidates.try_get(i) {
+            result.candidates.push(clone_catalog_candidate(in c));
+        }
+    }
+    Option::Some(result)
 }
