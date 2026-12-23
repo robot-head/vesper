@@ -69,20 +69,20 @@ fn put_bytes(inout frame: ChunkSeq[u8], in data: Slice[u8]) {
     frame.extend(in data);
 }
 
-fn value(inout made: Call, word: u64) {
+fn value(inout made.{word_count, words}: Call, word: u64) {
     put64(inout made.words, word);
     put32(inout made.words, NO_BUFFER);
     made.word_count = made.word_count +% 1;
 }
 
 // A word that is the address of the buffer `index`.
-fn pointer(inout made: Call, index: u32) {
+fn pointer(inout made.{word_count, words}: Call, index: u32) {
     put64(inout made.words, 0);
     put32(inout made.words, index);
     made.word_count = made.word_count +% 1;
 }
 
-fn buffer(inout made: Call, flags: u8, in data: Slice[u8]) {
+fn buffer(inout made.{buffer_count, buffers}: Call, flags: u8, in data: Slice[u8]) {
     made.buffers.push(flags);
     put_bytes(inout made.buffers, in data);
     made.buffer_count = made.buffer_count +% 1;
@@ -135,7 +135,8 @@ fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
-fn hex(in label: Str, in bytes: Slice[u8]) eff [Ffi[StdFs]] {
+// `label`, a space and `bytes` in hex.
+fn labeled_hex(in label: Str, in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut line = ChunkSeq::new[u8]();
     line.extend(in label.as_bytes());
     line.extend(in " ".as_bytes());
@@ -145,6 +146,11 @@ fn hex(in label: Str, in bytes: Slice[u8]) eff [Ffi[StdFs]] {
         line.push(digits.try_get(wrapping_shr_u64(byte, 4)).unwrap_or(NUL));
         line.push(digits.try_get(byte & 15).unwrap_or(NUL));
     }
+    line
+}
+
+fn hex(in label: Str, in bytes: Slice[u8]) eff [Ffi[StdFs]] {
+    let line = labeled_hex(in label, in bytes);
     say(in line.as_slice());
 }
 
@@ -269,13 +275,22 @@ fn strings() eff [Ffi[StdFs], Ffi[RunHost]] {
     told(in "no list", in frame.as_slice());
 }
 
+// A C format that prints `count` integers, or `x` for none.
+fn integer_format(count: u64) -> ChunkSeq[u8] {
+    let mut format = ChunkSeq::new[u8]();
+    if count == 0 {
+        format.extend(in "x".as_bytes());
+    }
+    for _each in 0..count {
+        format.extend(in "%d".as_bytes());
+    }
+    format.push(0);
+    format
+}
+
 // `snprintf` of `count` integers: three to ten argument words.
 fn many_words() eff [Ffi[StdFs], Ffi[RunHost]] {
     let print = bound(0, in "snprintf");
-    let formats = [
-        "x\0", "%d\0", "%d%d\0", "%d%d%d\0", "%d%d%d%d\0", "%d%d%d%d%d\0", "%d%d%d%d%d%d\0",
-        "%d%d%d%d%d%d%d\0",
-    ];
     for count in 0..8 {
         let mut made = new_call();
         pointer(inout made, 0);
@@ -285,7 +300,8 @@ fn many_words() eff [Ffi[StdFs], Ffi[RunHost]] {
             value(inout made, i +% 1);
         }
         buffer(inout made, WRITTEN, in "\0\0\0\0\0\0\0\0".as_bytes());
-        buffer(inout made, PLAIN, in formats[count].as_bytes());
+        let format = integer_format(count);
+        buffer(inout made, PLAIN, in format.as_slice());
         let frame = call_frame(TARGET_SYMBOL, print, in made, WORD);
         told(in "snprintf", in frame.as_slice());
     }
@@ -457,10 +473,14 @@ fn receipt() eff [Ffi[StdFs], Ffi[StdProcess]] {
     say(in verdict.as_bytes());
 }
 
+// Recurses until the call stack is exhausted, which traps.
+fn exhaust(depth: u64) -> u64 {
+    exhaust(depth +% 1) +% depth
+}
+
 pub fn main() -> i32 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost]] {
     if mode("trap") {
-        let words = ChunkSeq::new[u8]();
-        return widen_i32(words[arg_count()]);
+        return wrapping_i32(exhaust(arg_count()));
     }
     if mode("receipt") {
         receipt();

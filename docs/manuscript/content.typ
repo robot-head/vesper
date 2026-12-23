@@ -3367,7 +3367,7 @@ The normalizer strips any leading BOM and shebang and normalizes CRLF to LF in t
     [No object-file emission or system linker invocation; suited for rapid edit-run loops.],
     [Static `capability_ceiling`. Shares the address space of the `vesper` process.],
     [*Tier C: WASI Sandbox* (`--sandbox`)],
-    [`packages/vesper-wasm-backend` -> `wasm32-wasip2` inside Wasmtime (`vesper-loom-sandbox` via `.vsys`).],
+    [`packages/vesper-wasm-backend` -> `wasm32-wasip2` inside Wasmtime (`vesper-script-sandbox` via `.vsys`).],
     [Cached `.wasm` component in CAS; deterministic fuel metering (`--fuel`).],
     [Wasmtime isolation with directory preopens and named environment variables. Process creation and sockets are unavailable.],
   ),
