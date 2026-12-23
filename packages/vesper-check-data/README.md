@@ -16,6 +16,8 @@ checker passes (`@vesper/check-core-typing`, `@vesper/check-effects`,
 | `src/diag.ves` | `Diags`: diagnostics as rows over one text buffer, with `digest` |
 | `src/input.ves` | `read_ctx`: the decoder of a pass's input |
 | `src/util.ves` | `fold` (FNV-1a), table accessors, decimals, reusable vector pools |
+| `src/row_slots.ves` | `RowSlots`: a table of optional row numbers, one word each |
+| `src/id_slots.ves` | `IdSlots`: a table of optional 32-bit ids, four bytes each in native code |
 | `src/lib.ves` | `pack_text` and the package's own entries |
 
 Read a table through its accessors (`Types::node`, `World::adt`, ...), not
