@@ -38,7 +38,9 @@ decoded declarations, masks and signatures through the extracted transfer
 functions. Parser correspondence, placement of the scope operations throughout
 traversal, method resolution and the remaining crossings are not proved.
 `ModalCoverage` models restriction propagation and crossing containment over a
-declaration graph, but is not tied to the checker.
+declaration graph apart from the checker. `DecisionCorrespondence` proves that
+the checker's extracted join keeps the facts of both inputs; the walk that
+chooses the inputs is not covered there.
 
 **Projections, modal closures, and destinations.** Separation is proved for
 registered arguments through the emitted conflict scan. Still open: aligning
@@ -52,8 +54,9 @@ pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
-update two sibling fields. `LoanCoverage` models element-range loans,
-subranges and a two-way join, but is not tied to the compiler.
+update two sibling fields. `LoanCoverage` models element-range loans, subranges and a two-way join apart
+from the compiler. `DecisionCorrespondence` covers the checker's extracted range
+tests; how it finds the endpoints is open.
 
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
@@ -182,7 +185,8 @@ lexer branches, runtime slicing and parser dispatch; binding the optimizer and
 lookups to the shipped binary; and proof that general lowering preserves
 result, charge and alignment for all requests, including dynamic ones.
 `ArenaLoweringModel` models SSA resolution, stack-base bounds and request
-accounting apart from the native backend.
+accounting apart from the native backend. `DecisionCorrespondence` compares the
+backend's block-parameter collapse rule with it.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
@@ -223,14 +227,16 @@ operation, scope and owners are open.
 **Cancellation and escrow.** The lookup and overlap proofs assume complete
 alias rows. Complete capture and owner resolution through lowering, and the
 invariant at every accepted suspension site (including aliases into mutable
-state), are open. `ContinuationFissionWorkers` models suspension admission and
-escrow custody.
+state), are open. `ContinuationFissionWorkers` models suspension admission and escrow custody.
+`DecisionCorrespondence` ties the checker's reaper capture conflict test to the
+model's compatibility rule for known byte ranges.
 
 **Fiber stacks.** The reservation and first-frame proofs hold under ABI,
 symbol and caller-placement assumptions. Proof that the scheduler and drivers
 supply those frames, leases and completions on every target is open.
-`RuntimeFrames` models frame admission and completion leases, apart from any
-driver.
+`RuntimeFrames` models frame admission and completion leases.
+`DecisionCorrespondence` covers the fiber runtime's stack plan and the timer
+wheel's handle generations; no I/O driver's completion matching is covered.
 
 **Systems requirements.** DMA cancellation and stack lifetime handling, region
 escape and rewind safety, native-code isolation, snapshot transport teardown,
