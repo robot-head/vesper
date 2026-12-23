@@ -760,6 +760,21 @@ impl Gen {
             }
             return n;
         }
+        if callee == NONE64 && depth < INLINE_DEPTH {
+            let targets = record_closures(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                fi,
+                in env,
+                x,
+            );
+            let mut n: u64 = 0;
+            for k in 0..targets.len() {
+                n = add(n, self.closure_call_count(u64_at(in targets, k)));
+            }
+            return n;
+        }
         if callee == NONE64 || depth >= INLINE_DEPTH {
             return 0;
         }
@@ -3042,6 +3057,32 @@ fn indirect_call_insts(
     }
 }
 
+// The closures the call `x` of graph `fi` statically passes to a function it
+// does not expand: each runs from a record (body.ves `value_taking`), in the
+// order of the arguments.
+pub fn record_closures(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64,
+) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let i = program.inst(x);
+    if i.op != Op::Call || inline_site_in(in program, in inline, x) != NONE64 {
+        return found;
+    }
+    for k in 0..program.op(inc(i.a)) {
+        let value = program.op(inc(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)));
+        let target = static_function_in(in program, in inline, in fns, fi, in env, value);
+        if target >= CLOSURE_TARGET {
+            found.push(target);
+        }
+    }
+    found
+}
+
 // The calls of the graph the call `x` of graph `fi` inlines
 // (`native::inline_calls`), `INLINE_DEPTH` levels deep as the walk inlines
 // them.
@@ -3059,7 +3100,28 @@ fn inline_call_insts(
     inout r#out: ChunkSeq[u64],
 ) {
     let callee = inline_site_in(in program, in inline, x);
-    if callee == NONE64 || depth >= INLINE_DEPTH {
+    if depth >= INLINE_DEPTH {
+        return;
+    }
+    if callee == NONE64 {
+        // A closure a call passes on as a record runs its graph from there.
+        let targets = record_closures(in program, in inline, in fns, fi, in env, x);
+        for k in 0..targets.len() {
+            let target = u64_at(in targets, k);
+            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            graph_call_insts(
+                in program,
+                in names,
+                in handlers,
+                in inline,
+                in fns,
+                closure_graph_of(in program, in names, target -% inc(CLOSURE_TARGET)),
+                inc(depth),
+                in none,
+                0,
+                inout r#out,
+            );
+        }
         return;
     }
     let inner = inner_env(in program, in inline, in fns, fi, in env, x, callee);
