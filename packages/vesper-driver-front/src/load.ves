@@ -823,6 +823,13 @@ pub const ATOMIC_BOX_CELL_REFUSAL: Str = "E0822 an `AtomicBox` cell is private; 
 const ATOMIC_BOX_HEAD: Str = "AtomicBox";
 const ATOMIC_BOX_RAW_PREFIX: Str = "raw_";
 
+// The append buffer's cell holds the sequence that handles append to, so only
+// the prelude reads it: user code names no `append_cell` field and no
+// `AppendBuffer::raw_*` operation (`E0822`).
+pub const APPEND_BUFFER_CELL_REFUSAL: Str = "E0822 an `AppendBuffer` cell is private; use `AppendBuffer::with_capacity`, `clone`, `len`, `get` or `try_push`";
+const APPEND_BUFFER_HEAD: Str = "AppendBuffer";
+const APPEND_BUFFER_FIELD: Str = "append_cell";
+
 // The tokens of `text`, or `None` for a text the lexer rejects, which does
 // not compile.
 fn handle_tokens(in text: Slice[u8]) -> Option[Tokens] {
@@ -901,6 +908,29 @@ pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
         }
         if token_is(in text, in tokens, name, ATOMIC_BOX_HEAD) {
             return true;
+        }
+        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
+        if word.len() >= prefix.len() && eq(in word[0..prefix.len()], in prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `text` names the private cell of an `AppendBuffer`.
+pub fn names_append_buffer_cell(in text: Slice[u8]) -> bool {
+    let tokens = match handle_tokens(in text) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let prefix = ATOMIC_BOX_RAW_PREFIX.as_bytes();
+    for i in 0..token_count(in tokens) {
+        if token_is(in text, in tokens, i, APPEND_BUFFER_FIELD) {
+            return true;
+        }
+        let name = member_of(in text, in tokens, i, APPEND_BUFFER_HEAD);
+        if name >= token_count(in tokens) {
+            continue;
         }
         let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
         if word.len() >= prefix.len() && eq(in word[0..prefix.len()], in prefix) {
@@ -2622,6 +2652,14 @@ fn package_with_buffers(
                 return 0;
             },
         };
+        if names_append_buffer_cell(in text.as_slice()) {
+            message.clear();
+            message.extend(in path_seq.as_slice());
+            message.extend(in ": ".as_bytes());
+            message.extend(in APPEND_BUFFER_CELL_REFUSAL.as_bytes());
+            fail_with(inout l, in message.as_slice());
+            return 0;
+        }
         if names_atomic_box_cell(in text.as_slice()) {
             message.clear();
             message.extend(in path_seq.as_slice());
@@ -3463,6 +3501,8 @@ const AMBIGUOUS_LINT_MODULE: u64 = 18446744073709551614;
 // `expand_words`' first word for an expansion, and the `import` of a
 // region whose rule the module declares itself.
 const EXPANDED: u64 = 1;
+// `expand_words`' first word for a diagnosed expansion.
+const EXPAND_DIAGNOSED: u64 = 2;
 const OWN_RULE: u64 = 18446744073709551615;
 // The expander's input numbers: four base-128 digits each.
 const DIGITS: u64 = 4;
@@ -3488,6 +3528,10 @@ struct Sg {
     places: ChunkSeq[u64],
     // Whether the expander's input numbers all fit.
     fits: bool,
+    // The words of the expansion that was diagnosed, if one was, and the
+    // `sm` row of its module.
+    diagnosed: ChunkSeq[u64],
+    diagnosed_row: u64,
 }
 
 // The root package, which `--include-tests` parses with its tests, and no
@@ -4144,6 +4188,19 @@ fn expanded_words(in text: Str, in linear: Str, tests: u64) -> ChunkSeq[u64] {
     kept
 }
 
+// The read result for the diagnosed expansion `g` holds.
+fn sugar_error(in l: Ld, in g: Sg) -> GraphRead {
+    let f = file_of(in l, sm_field(in g, g.diagnosed_row, 0));
+    let t = l.t.as_slice();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.extend(in g.diagnosed.as_slice());
+    GraphRead::GraphSugarError(
+        words,
+        copy(in t, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END)),
+        copy(in t, file_field(in l, f, 0), file_field(in l, f, FILE_DISPLAY_END)),
+    )
+}
+
 // Expands the module of `sm` row `r` (`Plan::expand`): its expanded text,
 // fresh prefix and regions. `false` when the expansion reports a
 // diagnostic, expands nothing or has a `macro`.
@@ -4171,7 +4228,12 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64, in effects: EffectNames) -> b
     let words = expanded_words(in text.as_str(), in linear.as_str(), tests);
     let ws = words.as_slice();
     let mut at: u64 = 0;
-    if next_word(in ws, inout at) != EXPANDED {
+    let status = next_word(in ws, inout at);
+    if status != EXPANDED {
+        if status == EXPAND_DIAGNOSED {
+            g.diagnosed.extend(in ws);
+            g.diagnosed_row = r;
+        }
         return false;
     }
     let (es, ee) = keep_words_text(inout l, in ws, inout at);
@@ -4376,6 +4438,8 @@ fn sugar_graph(module_count: u64) -> Sg {
         holes: ChunkSeq::new[u64](),
         places: ChunkSeq::new[u64](),
         fits: true,
+        diagnosed: ChunkSeq::new[u64](),
+        diagnosed_row: NO_ROW,
     };
     for _m in 0..module_count {
         g.row_of.push(NO_ROW);
@@ -5484,6 +5548,9 @@ pub enum GraphRead {
     // The loader's error that ended the load (`Err` of
     // `packages::load_for_target`).
     GraphLoadFailed(ChunkSeq[u8]),
+    // A module's sugar expansion is diagnosed: the expander's words, the
+    // module's text, whose spans they give, and its shown path.
+    GraphSugarError(ChunkSeq[u64], ChunkSeq[u8], ChunkSeq[u8]),
     GraphSourceLimit,
     // The graph is handed back to the session's `LoadPackage`.
     GraphHandedBack,
@@ -5823,7 +5890,12 @@ fn read_graph_internal(
                     }
                 }
             },
-            Option::None => return GraphRead::GraphHandedBack,
+            Option::None => {
+                if sugars.diagnosed.is_empty() {
+                    return GraphRead::GraphHandedBack;
+                }
+                return sugar_error(in l, in sugars);
+            },
         }
     }
     keep_legacy_macro_errors(in l, inout assembly, in graph_bytes.as_slice(), in tests_package);
