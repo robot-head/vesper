@@ -137,6 +137,18 @@ const WRAP_ADD: Str = "wrapping_add";
 const WRAP_SUB: Str = "wrapping_sub";
 const WRAP_MUL: Str = "wrapping_mul";
 const COMPLEMENT: Str = "~";
+const SHIFT_LEFT: Str = "<<";
+const SHIFT_RIGHT: Str = ">>";
+const SHIFT_LEFT_ASSIGN: Str = "<<=";
+const SHIFT_RIGHT_ASSIGN: Str = ">>=";
+const WRAPPING_U8: Str = "wrapping_u8";
+const WRAPPING_U16: Str = "wrapping_u16";
+const WRAPPING_U32: Str = "wrapping_u32";
+const WRAPPING_U64: Str = "wrapping_u64";
+const WRAPPING_I8: Str = "wrapping_i8";
+const WRAPPING_I16: Str = "wrapping_i16";
+const WRAPPING_I32: Str = "wrapping_i32";
+const WRAPPING_I64: Str = "wrapping_i64";
 const ADD: Str = "+";
 const SUB: Str = "-";
 const MUL: Str = "*";
@@ -1948,7 +1960,12 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
     };
     let result = match binary(inout p.ctx, op, in x, in y) {
         Option::Some(t) => t,
-        Option::None => return unknown(),
+        // A divisor too wide for the division circuit.
+        Option::None => return if op == Op::TermDiv || op == Op::TermRem {
+            opaque_value(inout p, shape_of(l), true)
+        } else {
+            unknown()
+        },
     };
     // Prove definedness BEFORE adding it to the continuing path. A proof
     // of the postcondition alone cannot discharge an overflow effect.
@@ -3258,6 +3275,9 @@ fn binary_value(
     depth: u64,
 ) -> Val {
     let e = expr_at(in a, id);
+    if named(in a, e.a, in SHIFT_LEFT) || named(in a, e.a, in SHIFT_RIGHT) {
+        return shift_value(in a, inout p, inout fr, in entry, e, want, depth);
+    }
     let op = match op_of(in a, e.a) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -3294,6 +3314,63 @@ fn binary_value(
     left = fit(inout p, left, width);
     right = fit(inout p, right, width);
     apply(inout p, op, left, right, fr.reach, id)
+}
+
+// The value of an operation the prover has no model of: any value of its
+// shape. A refutation may rest on that freedom, so from here on one declines
+// instead of failing. `fallible`: the operation can abort, which a path that
+// still owes a written parameter its postcondition must not.
+fn opaque_value(
+    inout p.{approximate, ctx, declined, dirty, wires}: Prover,
+    s: Shape,
+    fallible: bool,
+) -> Val {
+    if fallible && p.dirty {
+        p.declined = true;
+        return unknown();
+    }
+    p.approximate = true;
+    fresh_val(inout p, s)
+}
+
+// Whether the expression `id` is an integer literal below `width`: a shift by
+// it cannot abort.
+fn literal_below(in a: Ast, id: u32, width: u64) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in a, e.a);
+    lit.kind == LIT_INT && !lit.neg && lit.hi == 0 && lit.bits < width
+}
+
+fn shift_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    want: Shape,
+    depth: u64,
+) -> Val {
+    let left = evaluate(in a, inout p, inout fr, in entry, e.b, want, depth);
+    if p.declined {
+        return unknown();
+    }
+    let s = if typed(shape_of(left)) {
+        shape_of(left)
+    } else {
+        want
+    };
+    // Such a literal has no effect to step.
+    let within = literal_below(in a, e.c, s.width);
+    if !within {
+        let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
+    }
+    if p.declined || !typed(s) {
+        return unknown();
+    }
+    opaque_value(inout p, s, !within)
 }
 
 // `a && b` evaluates `b` only where `a` holds, so the facts `b` brings
@@ -3407,12 +3484,16 @@ fn assign_value(
         if !typed(s) {
             return unknown();
         }
-        value = fit(inout p, value, s);
-        let op = match compound_of(in a, e.a) {
-            Option::Some(v) => v,
-            Option::None => return unknown(),
-        };
-        value = apply(inout p, op, current, value, fr.reach, none());
+        if named(in a, e.a, in SHIFT_LEFT_ASSIGN) || named(in a, e.a, in SHIFT_RIGHT_ASSIGN) {
+            value = opaque_value(inout p, s, !literal_below(in a, e.c, s.width));
+        } else {
+            value = fit(inout p, value, s);
+            let op = match compound_of(in a, e.a) {
+                Option::Some(v) => v,
+                Option::None => return unknown(),
+            };
+            value = apply(inout p, op, current, value, fr.reach, none());
+        }
         if !same_shape(shape_of(value), s) {
             return unknown();
         }
@@ -7696,6 +7777,79 @@ fn widening_shape(in a: Ast, callee: u32) -> Shape {
     unknown_shape()
 }
 
+// The integer type a `wrapping_*` conversion returns, or no type.
+fn wrapping_shape(in a: Ast, callee: u32) -> Shape {
+    if named(in a, callee, in WRAPPING_U8) {
+        return integer(KIND_UNSIGNED, BYTE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_U16) {
+        return integer(KIND_UNSIGNED, HALF_BITS);
+    }
+    if named(in a, callee, in WRAPPING_U32) {
+        return integer(KIND_UNSIGNED, SINGLE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_U64) {
+        return integer(KIND_UNSIGNED, DOUBLE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I8) {
+        return integer(KIND_SIGNED, BYTE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I16) {
+        return integer(KIND_SIGNED, HALF_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I32) {
+        return integer(KIND_SIGNED, SINGLE_BITS);
+    }
+    if named(in a, callee, in WRAPPING_I64) {
+        return integer(KIND_SIGNED, DOUBLE_BITS);
+    }
+    unknown_shape()
+}
+
+// The one argument as a `target`, keeping its low bits.
+fn wrapping_cast(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    target: Shape,
+    depth: u64,
+) -> Val {
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, unknown_shape(), depth);
+    if p.declined || (value.kind != KIND_UNSIGNED && value.kind != KIND_SIGNED) {
+        return unknown();
+    }
+    resized(inout p, value, target)
+}
+
+// The bits of the integer `value` as a `target`: its low bits, and past its
+// width its top bit when signed, zeros when not.
+fn resized(inout p: Prover, value: Val, target: Shape) -> Val {
+    let from = match term_of(in p, value) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let fill = if value.kind == KIND_SIGNED {
+        match from.bits.try_get(from.bits.len() -% 1) {
+            Option::Some(sign) => sign,
+            Option::None => return unknown(),
+        }
+    } else {
+        p.ctx.falsity
+    };
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..target.width {
+        bits.push(from.bits.try_get(i).unwrap_or(fill));
+    }
+    let cast = term(target.kind, sink bits, from.defined);
+    intern(inout p, in cast)
+}
+
 // The one argument extended to `target`: a signed value by its top bit, an
 // unsigned one by zeros. A conversion that could change the value declines.
 fn widening_call(
@@ -7719,25 +7873,7 @@ fn widening_call(
     {
         return unknown();
     }
-    let narrow = match term_of(in p, value) {
-        Option::Some(v) => v,
-        Option::None => return unknown(),
-    };
-    let mut bits = ChunkSeq::new[u64]();
-    bits.extend(in narrow.bits.as_slice());
-    let fill = if value.kind == KIND_SIGNED {
-        match narrow.bits.try_get(narrow.bits.len() -% 1) {
-            Option::Some(top) => top,
-            Option::None => return unknown(),
-        }
-    } else {
-        p.ctx.falsity
-    };
-    for i in value.width..target.width {
-        bits.push(fill);
-    }
-    let wide = term(target.kind, sink bits, narrow.defined);
-    intern(inout p, in wide)
+    resized(inout p, value, target)
 }
 
 fn builtin_call(
@@ -7759,6 +7895,10 @@ fn builtin_call(
     let target = widening_shape(in a, callee.a);
     if typed(target) && list_len(in a, e.c) == 1 {
         return widening_call(in a, inout p, inout fr, in entry, e, target, depth);
+    }
+    let cast = wrapping_shape(in a, callee.a);
+    if typed(cast) && list_len(in a, e.c) == 1 {
+        return wrapping_cast(in a, inout p, inout fr, in entry, e, cast, depth);
     }
     let op = match op_of(in a, callee.a) {
         Option::Some(v) => v,
