@@ -958,9 +958,15 @@ pub const INST_FN_ARGS: u64 = 167;
 // operands are the value, a record's address, and the arguments. The one word
 // is the result's lane.
 pub const INST_VALUE_CALL: u64 = 166;
+// An `Op::Data` of a struct that takes function values: each is a record in
+// static data, the code's address alone, and the instruction that builds the
+// struct stores that address. The words are those of `INST_FN_ARGS`.
+pub const INST_FN_FIELDS: u64 = 168;
 // What an `INST_FN_ARGS` argument names.
 const RECORD_CLOSURE: u64 = 0;
 const RECORD_FUNCTION: u64 = 1;
+// Where a record's entry holds how many captures it takes.
+const RECORD_CAPTURES_AT: u64 = 2;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
@@ -3174,6 +3180,129 @@ impl Gen {
         false
     }
 
+    // Whether the value `v` of the graph, by its IR number, is a function.
+    fn function_typed(inout self, in h: Header, v: u64) -> bool {
+        let at = self.body_value(in h, v);
+        if at == NONE64 {
+            return false;
+        }
+        let ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, at)));
+        self.ctx.types.node(ty).kind == TyKind::Fn
+    }
+
+    // Whether value `v` of the graph being planned is a function a struct
+    // field holds, read from it or through a local bound once to such a read:
+    // a record's address.
+    fn record_field_value(inout self, in h: Header, v: u64) -> bool {
+        if !self.function_typed(in h, v) {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let x = self.body_def_index(f, v);
+        if x == NONE64 {
+            return false;
+        }
+        let i = self.program.inst(x);
+        if i.op == Op::Project {
+            return self.struct_field_name(n32(self.program.op(inc(i.a))));
+        }
+        if i.op != Op::Read {
+            return false;
+        }
+        let path_id = self.program.op(inc(i.a));
+        let path = self.program.path(path_id);
+        if path.n != 0 {
+            return self.struct_field_name(self.program.path_name(path_id, path.n -% 1));
+        }
+        let once = bound_once(in self.program, f, self.program.op(i.a));
+        once != NONE64 && once != v && self.record_field_value(in h, once)
+    }
+
+    // Whether `name` names a struct's field rather than a tuple's element,
+    // which is its number.
+    fn struct_field_name(in self, name: u32) -> bool {
+        let first = self.ctx.names.byte(name, 0);
+        first < b'0' || first > b'9'
+    }
+
+    // Whether graph `f` reads a function from a struct field or builds a
+    // struct that takes one, so that its function values have a lane.
+    fn graph_holds_records(inout self, in h: Header, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if (i.op == Op::Data && self.takes_function_field(in h, i))
+                    || ((i.op == Op::Read || i.op == Op::Project)
+                        && self.record_field_value(in h, widen_u64(i.dest)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether `i` is an `Op::Data` of a struct with a function among the
+    // values it takes.
+    fn takes_function_field(inout self, in h: Header, i: InstRow) -> bool {
+        let d = default_type(inout self.ctx.types, i.ty);
+        let node = self.ctx.types.node(d);
+        if node.kind != TyKind::Named {
+            return false;
+        }
+        let adt = self.ctx.world.lookup(node.name);
+        if adt == NONE32 || self.ctx.world.adt(adt).is_enum {
+            return false;
+        }
+        for k in 0..self.program.op(inc(i.a)) {
+            let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+            if self.function_typed(in h, self.program.op(inc(pair))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The entries of `INST_FN_FIELDS` for the struct `i` builds: how many of
+    // its fields take a new record, or `NONE64` for a function value that
+    // cannot have one in static data. A struct may outlive the frame that
+    // builds it, so a record there holds no capture.
+    fn body_field_records(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> u64 {
+        if !self.takes_function_field(in h, i) {
+            return 0;
+        }
+        let mut count: u64 = 0;
+        for k in 0..self.program.op(inc(i.a)) {
+            let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+            let value = self.program.op(inc(pair));
+            if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
+                continue;
+            }
+            let v = self.body_value(in h, value);
+            if v == NONE64 {
+                return NONE64;
+            }
+            // No operand is named ahead of a struct's build.
+            records.push(0);
+            records.push(v);
+            let at = records.len();
+            if !self.body_record(in h, value, true, inout builtin_calls, inout records)
+                || u64_at(in records, add(at, RECORD_CAPTURES_AT)) != 0
+            {
+                return NONE64;
+            }
+            count = inc(count);
+        }
+        count
+    }
+
     // The operands of `INST_VALUE_CALL` and its word: the function value, then
     // the scalar arguments, taken `in`, of a call with a scalar result.
     fn body_value_call(
@@ -3235,8 +3364,8 @@ impl Gen {
                 continue;
             }
             let value = self.program.op(inc(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)));
-            // A parameter passed on is its record already.
-            if self.value_parameter(in h, value) {
+            // A parameter or a field passed on is its record already.
+            if self.value_parameter(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
             let v = self.body_value(in h, value);
@@ -3255,7 +3384,7 @@ impl Gen {
             );
             let outer_base = self.handle_base;
             self.handle_base = base;
-            let ok = self.body_record(in h, value, inout builtin_calls, inout records);
+            let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
             self.handle_base = outer_base;
             if !ok {
                 return NONE64;
@@ -3270,11 +3399,14 @@ impl Gen {
 
     // What the function value `v` names and the graph its record's code runs:
     // the entry of `INST_FN_ARGS` after the value. Every capture, parameter and
-    // result is a scalar, and the graph holds no closure, handler or `?`.
+    // result is a scalar, and the graph holds no closure, handler or `?`. The
+    // calls of a closure passed to a call are listed with the caller's; those
+    // of a `stored` one are not, so it has none.
     fn body_record(
         inout self,
         in h: Header,
         v: u64,
+        stored: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
@@ -3313,6 +3445,11 @@ impl Gen {
             if node.kind != TyKind::Fn || widen_u64(node.n) > own {
                 return false;
             }
+            // A record's code is given no handlers.
+            let row = self.ctx.types.row(node.r2);
+            if row.n != 0 || row.tail != 0 {
+                return false;
+            }
             own = widen_u64(node.n);
         } else {
             let effects = function_effects(in self.program, in self.ctx, f);
@@ -3337,11 +3474,11 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
-                // A named function's own calls are not listed as a closure's are.
+                // A named function's own calls are not listed either.
                 if op == Op::Closure
                     || op == Op::Handle
                     || op == Op::Try
-                    || (op == Op::Call && !closure)
+                    || (op == Op::Call && (!closure || stored))
                 {
                     return false;
                 }
@@ -5776,6 +5913,18 @@ impl Gen {
         }
         let mut parts = self.take_words();
         let parsed = self.body_place_parts(n32(place), inout parts);
+        // A struct's field holds a record, so only a field's record is
+        // written to one.
+        if parsed && parts.len() > 1 {
+            let value = self.program.op(add(i.a, WRITE_VALUE));
+            if self.function_typed(in h, value)
+                && self.struct_field_name(n32(u64_at(in parts, parts.len() -% 1)))
+                && !self.record_field_value(in h, value)
+            {
+                self.recycle_words(sink parts);
+                return false;
+            }
+        }
         if parsed && !parts.is_empty() {
             let root = self.body_local(in h, u64_at(in parts, 0));
             if root != NONE64 && self.split_of(root) != NONE64 {
@@ -7402,7 +7551,8 @@ impl Gen {
             }
         } else if i.op == Op::Indirect
             && self.site_target == 0
-            && self.value_parameter(in h, self.program.op(i.a))
+            && (self.value_parameter(in h, self.program.op(i.a))
+                || self.record_field_value(in h, self.program.op(i.a)))
         {
             kind = INST_VALUE_CALL;
             if !self.body_value_call(in h, i, inout ops, inout extra) {
@@ -7811,6 +7961,25 @@ impl Gen {
             }
             if count != 0 {
                 append_inst_header(INST_FN_ARGS, dest, post, location, inout o);
+                let none = self.take_words();
+                append_operands(in none, inout o);
+                self.recycle_words(sink none);
+                o.push(count);
+                for k in 0..records.len() {
+                    o.push(u64_at(in records, k));
+                }
+            }
+            self.recycle_words(sink records);
+        }
+        // The records of the functions a struct takes.
+        if i.op == Op::Data {
+            let mut records = self.take_words();
+            let count = self.body_field_records(in h, i, inout builtin_calls, inout records);
+            if count == NONE64 {
+                return false;
+            }
+            if count != 0 {
+                append_inst_header(INST_FN_FIELDS, dest, post, location, inout o);
                 let none = self.take_words();
                 append_operands(in none, inout o);
                 self.recycle_words(sink none);
@@ -12953,7 +13122,8 @@ impl Gen {
             return;
         }
         self.fn_lane = self.graph_inlines(f)
-            || value_taking(in self.program, inout self.ctx.types, in self.ctx.world, f);
+            || value_taking(in self.program, inout self.ctx.types, in self.ctx.world, f)
+            || self.graph_holds_records(in h, f);
         if self.body_lane(h.result) == 0 && self.enums.returns(fi) == 0 {
             self.why = why_of(WHY_RESULT_LANE, 0);
             return;
