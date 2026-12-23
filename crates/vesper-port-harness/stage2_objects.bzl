@@ -23,7 +23,6 @@ STAGE2_OBJECTS = [
     "port_build",
     "quarry",
     "gauge",
-    "simpulse",
     "widen",
 ]
 

@@ -119,7 +119,7 @@ def _without_dev_only(aliases, crate_data):
     }
 
 def _target_name(label):
-    # "//crates/vesper-loom-cas" names the target vesper-loom-cas.
+    # "//crates/vesper-bench" names the target vesper-bench.
     if ":" in label:
         return label.rpartition(":")[2]
     return label.rpartition("/")[2]
