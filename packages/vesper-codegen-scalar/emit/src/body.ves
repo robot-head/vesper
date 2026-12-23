@@ -225,6 +225,7 @@ use @vesper/ffi-emit::{
     pack_u32_wire,
     restore_u32_wire,
 };
+use self::memory::{MemoryAccess, emit_memory_access, memory_access};
 use super::{
     BODY_ERROR,
     DECLINED,
@@ -1296,6 +1297,8 @@ const FOREIGN_RESULT_NONNULL_HANDLE: u64 = 8;
 const NULL_HANDLE_TRAP: u32 = 6;
 // A mapping header's allocation failing (`ffi::MAPPING_ALLOC_TRAP`).
 const MAPPING_ALLOC_TRAP: u32 = 8;
+// The callee of a call that is an access (`memory_access`).
+const ACCESS_NO_CALLEE: u32 = 0;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
@@ -4390,9 +4393,17 @@ impl Body {
                 work.variants.push(w.next());
             }
         }
+        // A mapping accessor's reserved name is an access, not a symbol.
+        let access = memory_access(in work.name.as_slice());
+        let accesses = match access {
+            MemoryAccess::MaNone => false,
+            _ => true,
+        };
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
-        let callee = if indirect {
+        let callee = if accesses {
+            ACCESS_NO_CALLEE
+        } else if indirect {
             import_signature(inout b, in m, sig).id
         } else if shared {
             // The runtime's word signature is the declaration; the call goes
@@ -4485,7 +4496,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if indirect || shared || via_first {
+        if accesses {} else if indirect || shared || via_first {
             let _ = ins_call_indirect(
                 inout b,
                 SigRef { id: callee },
@@ -4495,7 +4506,9 @@ impl Body {
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in work.args.as_slice());
         }
-        let mut raw = if option_pointer || result != FOREIGN_RESULT_UNIT {
+        let mut raw = if accesses {
+            emit_memory_access(inout b, access, in work.args.as_slice())
+        } else if option_pointer || result != FOREIGN_RESULT_UNIT {
             inst_result(inout b, 0)
         } else {
             Value { id: invalid() }
