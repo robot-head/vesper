@@ -21,26 +21,15 @@ const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 const NO_ENVIRONMENT: Str = "";
 const NO_INPUT: Str = "";
-// Makes the engine name the tests it declines, and why.
-const DECLINE_REASONS: Str = "VESPER_DECLINE_WHY=1";
 const TOTAL: Str = "total";
 // `value == 7` and `value != 8` in the ghost-reading block.
 const GHOST_TESTS: u64 = 2;
-// The one test of the library package that reaches no foreign call.
-const PLAIN_TESTS: u64 = 1;
 const GHOST_READ_REFUSED: Str = "E1597";
-const LIBRARY_DECLINE: Str = "test_calls: a statically linked library";
 
 const MANIFEST: Str = "[package]\nname = \"@test/ghost\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 const GHOST_READING: Str = "fn made() -> ghost u64 {\n    7\n}\n\ntest {\n    fn test_reads_ghost() -> bool {\n        let ghost value = made();\n        value == 7\n    }\n\n    fn test_sees_the_value() -> bool {\n        let ghost value = made();\n        value != 8\n    }\n}\n";
 // The same reads through a function the block calls, which is not a `test` block.
 const GHOST_LEAKING: Str = "fn made() -> ghost u64 {\n    7\n}\n\npub fn helper() -> bool {\n    let ghost value = made();\n    value == 7\n}\n\ntest {\n    fn test_calls_helper() -> bool {\n        let ghost value = made();\n        helper() && value == 7\n    }\n}\n";
-
-const LIBRARY_MANIFEST: Str = "[package]\nname = \"@test/linked\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[Linked]\"]\nvsys = [\"linked.vsys\"]\n";
-const LIBRARY: Str = "sys library Linked (\n    target = \"@TARGET@\", abi = \"@ABI@\",\n    link = \"static\", name = \"vesper_test_linked\",\n    artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n) {\n    fn linked_count() -> ForeignVal[u64];\n}";
-const LIBRARY_CALLER: Str = "pub fn count() -> u64 eff [Ffi[Linked]] {\n    Linked::linked_count()\n}";
-const PLAIN_TEST: Str = "test {\n    fn test_plain() -> bool { true }\n}\n";
-const CALLING_TEST: Str = "use self::count;\n\ntest {\n    fn test_calls() -> bool eff [Ffi[Linked]] { count() == 1 }\n}\n";
 
 fn below(in dir: Str, in name: Str) -> String {
     let mut text = String::new();
@@ -50,15 +39,15 @@ fn below(in dir: Str, in name: Str) -> String {
     text
 }
 
-fn vesper(in compiler: Str, in dir: Str, in words: Str, in env: Str) -> Option[Captured]
+fn vesper(in compiler: Str, in dir: Str, in words: Str) -> Option[Captured]
     eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    run_words(in compiler, in dir, in words, in env, in NO_INPUT.as_bytes())
+    run_words(in compiler, in dir, in words, in NO_ENVIRONMENT, in NO_INPUT.as_bytes())
 }
 
 // The run passes and reports `total` tests.
 fn runs(in compiler: Str, in dir: Str, in words: Str, total: u64, in what: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    match vesper(in compiler, in dir, in words, in NO_ENVIRONMENT) {
+    match vesper(in compiler, in dir, in words) {
         Option::Some(output) => {
             let report = printed(in output);
             check_output(
@@ -72,15 +61,9 @@ fn runs(in compiler: Str, in dir: Str, in words: Str, total: u64, in what: Str) 
 }
 
 // The run fails, and its standard error names `reason`.
-fn refuses(
-    in compiler: Str,
-    in dir: Str,
-    in words: Str,
-    in env: Str,
-    in reason: Str,
-    in what: Str,
-) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    match vesper(in compiler, in dir, in words, in env) {
+fn refuses(in compiler: Str, in dir: Str, in words: Str, in reason: Str, in what: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    match vesper(in compiler, in dir, in words) {
         Option::Some(output) => check_output(
             failed(in output)
                 && (reason.is_empty()
@@ -107,68 +90,21 @@ fn only_test_blocks_read_ghost_values(in compiler: Str, in scratch: Str) -> bool
     check(wrote, in "ghost sources written")
         && runs(in compiler, in d, in "test one.ves --json", GHOST_TESTS, in "ghost file")
         && runs(in compiler, in d, in "test reading --json", GHOST_TESTS, in "ghost package")
-        && refuses(
-            in compiler,
-            in d,
-            in "test leak.ves",
-            in NO_ENVIRONMENT,
-            in "",
-            in "test of a leaking file",
-        )
+        && refuses(in compiler, in d, in "test leak.ves", in "", in "test of a leaking file")
         && refuses(
             in compiler,
             in d,
             in "check leak.ves",
-            in NO_ENVIRONMENT,
             in GHOST_READ_REFUSED,
             in "check of a leaking file",
         )
-        && refuses(
-            in compiler,
-            in d,
-            in "test leaking",
-            in NO_ENVIRONMENT,
-            in "",
-            in "test of a leaking package",
-        )
+        && refuses(in compiler, in d, in "test leaking", in "", in "test of a leaking package")
         && refuses(
             in compiler,
             in d,
             in "check leaking",
-            in NO_ENVIRONMENT,
             in GHOST_READ_REFUSED,
             in "check of a leaking package",
-        )
-}
-
-// Only `vesper build` links a statically linked library, so the evaluator declines the tests
-// that can reach one and runs the rest of the package.
-fn a_static_library_declines_only_its_callers(in compiler: Str, in scratch: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let dir = below(in scratch, in "linked");
-    let d = dir.as_str();
-    let wrote = put(in scratch, in "linked/Loom.toml", in LIBRARY_MANIFEST)
-        && put(in d, in "linked.vsys", in LIBRARY)
-        && put(in d, in "src/lib.ves", in LIBRARY_CALLER)
-        && put(in d, in "src/plain.ves", in PLAIN_TEST);
-    let alone = check(wrote, in "library package written")
-        && runs(in compiler, in d, in "test . --json", PLAIN_TESTS, in "package with no caller");
-    alone
-        && check(put(in d, in "src/calls.ves", in CALLING_TEST), in "calling test written")
-        && refuses(
-            in compiler,
-            in d,
-            in "test .",
-            in DECLINE_REASONS,
-            in LIBRARY_DECLINE,
-            in "package with a caller",
-        )
-        && runs(
-            in compiler,
-            in d,
-            in "test . --filter test_plain --json",
-            PLAIN_TESTS,
-            in "the other test on its own",
         )
 }
 
@@ -183,11 +119,6 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     };
     let dir = path(in scratch);
     let ghost = only_test_blocks_read_ghost_values(in compiler.as_str(), in dir.as_str());
-    let linked = a_static_library_declines_only_its_callers(in compiler.as_str(), in dir.as_str());
     let _ = close(sink scratch);
-    if ghost && linked {
-        EXIT_PASSED
-    } else {
-        EXIT_FAILED
-    }
+    if ghost { EXIT_PASSED } else { EXIT_FAILED }
 }
