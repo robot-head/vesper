@@ -55,6 +55,7 @@ use @vesper/driver-front::load::{
     GraphRead,
     LintPackageSugarCatalog,
     SourceOverlay,
+    copy_lint_package_sugar_catalog,
     has_dev_catalog,
     has_standard_catalog,
     is_lint_suite,
@@ -1135,6 +1136,38 @@ fn compiler_facts(
     checked
 }
 
+const NO_HEAP_MARK: u64 = 0;
+
+// Load the package's sugar catalog, or nothing when it is unavailable, and
+// free every other allocation of the load.
+fn compact_sugar_catalog(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+) -> ChunkSeq[LintPackageSugarCatalog] eff [Ffi[StdFs]] {
+    let mut kept = ChunkSeq::with_capacity[LintPackageSugarCatalog](1);
+    let base = stage2_heap_mark();
+    let mut session = host_session_new();
+    let loaded = match load_lint_package_sugar_catalog(inout session, in root, in target, windows) {
+        Option::Some(catalog) => catalog,
+        Option::None => {
+            stage2_heap_reset(base);
+            return kept;
+        },
+    };
+    let top = stage2_heap_mark();
+    let high = copy_lint_package_sugar_catalog(in loaded);
+    let need = stage2_heap_mark() -% top;
+    if base == NO_HEAP_MARK || need > (top -% base) {
+        kept.push(sink high);
+        return kept;
+    }
+    // The second copy reads the first, which starts above everything it writes.
+    stage2_heap_reset(base);
+    kept.push(copy_lint_package_sugar_catalog(in high));
+    kept
+}
+
 pub fn compiler_paths(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -1152,6 +1185,13 @@ pub fn compiler_paths(
     if os.as_slice().eq(in "wasip2".as_bytes()) {
         os.clear();
     }
+    // The catalog load parses the whole package again. Free it before the
+    // check, which needs the same heap for the largest packages.
+    let sugar_catalog = if fix {
+        ChunkSeq::new[LintPackageSugarCatalog]()
+    } else {
+        compact_sugar_catalog(in root, in target, windows)
+    };
     let mut discovered = lint_discovery(in root, in os.as_slice(), in target);
     let encoded = match load_lint_graph_compact(in root, in os.as_slice(), in discovered) {
         Option::Some(bytes) => bytes,
@@ -1257,18 +1297,6 @@ pub fn compiler_paths(
             return Option::None;
         }
     }
-    let mut sugar_catalog = ChunkSeq::new[LintPackageSugarCatalog]();
-    if !fix {
-        let mut catalog_session = host_session_new();
-        if let Option::Some(catalog) = load_lint_package_sugar_catalog(
-            inout catalog_session,
-            in root,
-            in target,
-            windows,
-        ) {
-            sugar_catalog.push(sink catalog);
-        }
-    }
     Option::Some(CompilerGraph {
         checked,
         operators,
@@ -1363,7 +1391,7 @@ fn resolve_compiler_module_sugars(
     windows: bool,
     in path: Slice[u8],
     in source: Slice[u8],
-    inout sugar_catalog: ChunkSeq[LintPackageSugarCatalog],
+    in sugar_catalog: ChunkSeq[LintPackageSugarCatalog],
 ) -> Option[LintSugarGraph] eff [Ffi[StdFs]] {
     if root.is_empty() {
         return Option::None;
@@ -1377,12 +1405,15 @@ fn resolve_compiler_module_sugars(
     if canonical.is_empty() {
         return Option::None;
     }
-    if let Option::Some(catalog) = sugar_catalog.try_get_mut(0) {
+    for catalog in sugar_catalog.as_slice() {
         if let Option::Some(info) = module_lint_sugar_graph(
-            inout catalog,
+            in catalog,
             in canonical.as_slice(),
             in source,
         ) {
+            return Option::Some(info);
+        }
+        if let Option::Some(info) = module_lint_sugar_graph(in catalog, in path, in source) {
             return Option::Some(info);
         }
     }
@@ -1466,7 +1497,7 @@ pub fn compiler_report(
                 windows,
                 in path,
                 in expanded_include.as_slice(),
-                inout buffers.sugar_catalog,
+                in buffers.sugar_catalog,
             )
         } else {
             resolve_compiler_module_sugars(
@@ -1474,7 +1505,7 @@ pub fn compiler_report(
                 windows,
                 in path,
                 in source,
-                inout buffers.sugar_catalog,
+                in buffers.sugar_catalog,
             )
         }
     } else {

@@ -50,7 +50,14 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/toml::parse;
-use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
+use @vesper/check-data::util::{
+    WorkVectors,
+    return_vector,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    take_vector,
+    work_vectors,
+};
 use @vesper/cli-commands::{join, parent};
 use @vesper/driver::triple::{
     driver_target_os,
@@ -146,10 +153,13 @@ use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/sugar::driver::{
     HelperAlias,
+    Imports,
     PackageSugarBinding,
     PackageSugarCandidate,
     PackageSugarDefinition,
     PackageSugarTier,
+    copy_imports,
+    imports_none,
     inspect_module_sugars,
     plan_bootstrap_sugars,
 };
@@ -4114,6 +4124,26 @@ fn graph_effect_names(in l: Ld) -> EffectNames {
     names
 }
 
+const NO_HEAP_MARK: u64 = 0;
+
+// `sugar_expand_linear_words`, freeing the parses of each expansion step.
+fn expanded_words(in text: Str, in linear: Str, tests: u64) -> ChunkSeq[u64] {
+    let base = stage2_heap_mark();
+    let words = sugar_expand_linear_words(in text, in linear, tests, 0);
+    let top = stage2_heap_mark();
+    let mut high = ChunkSeq::with_capacity[u64](words.len());
+    high.extend(in words.as_slice());
+    let need = stage2_heap_mark() -% top;
+    if base == NO_HEAP_MARK || need > (top -% base) {
+        return high;
+    }
+    // The second copy reads the first, which starts above everything it writes.
+    stage2_heap_reset(base);
+    let mut kept = ChunkSeq::with_capacity[u64](high.len());
+    kept.extend(in high.as_slice());
+    kept
+}
+
 // Expands the module of `sm` row `r` (`Plan::expand`): its expanded text,
 // fresh prefix and regions. `false` when the expansion reports a
 // diagnostic, expands nothing or has a `macro`.
@@ -4138,7 +4168,7 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64, in effects: EffectNames) -> b
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let words = sugar_expand_linear_words(in text.as_str(), in linear.as_str(), tests, 0);
+    let words = expanded_words(in text.as_str(), in linear.as_str(), tests);
     let ws = words.as_slice();
     let mut at: u64 = 0;
     if next_word(in ws, inout at) != EXPANDED {
@@ -4420,6 +4450,19 @@ fn lint_source_matches_at(in l: Ld, in g: Sg, m: u64, in expected: Slice[u8]) ->
     }
     let f = file_of(in l, m);
     same_text(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END), in expected)
+}
+
+// The text `lint_source_matches_at` accepts for module `m`.
+fn lint_authored_source(in l: Ld, in g: Sg, m: u64) -> ChunkSeq[u8] {
+    let r = w(in g.row_of.as_slice(), m);
+    if !l.lint_includes.is_empty() {
+        return copy(in l.lint_authored.as_slice(), 0, l.lint_authored.len());
+    }
+    if r != NO_ROW {
+        return tx(in l, sm_field(in g, r, SM_TEXT), sm_field(in g, r, SM_TEXT_END));
+    }
+    let f = file_of(in l, m);
+    tx(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END))
 }
 
 fn lint_source_matches(in l: Ld, in g: Sg, in expected: Slice[u8]) -> bool {
@@ -5815,10 +5858,18 @@ fn read_graph_internal(
     GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
 }
 
+// The sugars one module of a linted package can use. The loader resolves
+// them once, so a lint report never writes to storage that outlives it.
+struct ModuleSugars {
+    path: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+    resolved: bool,
+    imports: Imports,
+    candidates: ChunkSeq[PackageSugarCandidate],
+}
+
 pub struct LintPackageSugarCatalog {
-    l: Ld,
-    sugars: Sg,
-    assembly: Assembly,
+    modules: ChunkSeq[ModuleSugars],
     std_candidates: ChunkSeq[PackageSugarCandidate],
 }
 
@@ -5859,6 +5910,24 @@ fn clone_catalog_candidate(in c: PackageSugarCandidate) -> PackageSugarCandidate
     }
 }
 
+// The modules of `graph` that do not parse without sugar expansion. Frees
+// the parse, which is as large as the one that follows the expansion.
+fn unparsed_modules(in graph: Slice[u8]) -> ChunkSeq[u32] {
+    let base = stage2_heap_mark();
+    let assembly = assembly_begin_tests_bytes(in graph, NO_TESTS_PACKAGE);
+    let top = stage2_heap_mark();
+    let failed = assembly_failed_modules(in assembly);
+    let need = stage2_heap_mark() -% top;
+    if base == NO_HEAP_MARK || need > (top -% base) {
+        return failed;
+    }
+    // The copy reads `failed`, which starts above everything it writes.
+    stage2_heap_reset(base);
+    let mut kept = ChunkSeq::with_capacity[u32](failed.len());
+    kept.extend(in failed.as_slice());
+    kept
+}
+
 pub fn load_lint_package_sugar_catalog(
     inout s: HostSession,
     in root: Slice[u8],
@@ -5888,22 +5957,22 @@ pub fn load_lint_package_sugar_catalog(
         return Option::None;
     }
     let graph = assembly_input(in l);
-    let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
+    let failed = unparsed_modules(in graph.as_slice());
     let mut graph_bytes = graph;
     let mut sugars = sugar_graph(l.mods.len() / MODULE);
-    if assembly_parse_errors(in assembly) != 0 {
-        let failed = assembly_failed_modules(in assembly);
-        let (expanded, _, sugared) = expand_graph_sugar(inout l, in failed, inout sugars)?;
-        if !sugared.is_empty() {
-            assembly = assembly_begin_tests_bytes(in expanded.as_slice(), NO_TESTS_PACKAGE);
+    let mut sugared = ChunkSeq::new[u64]();
+    if !failed.is_empty() {
+        let (expanded, _, used) = expand_graph_sugar(inout l, in failed, inout sugars)?;
+        if !used.is_empty() {
             graph_bytes = expanded;
         }
-        let left = assembly_failed_modules(in assembly);
-        for k in 0..left.len() {
-            let m = widen_u64(left.try_get(k)?);
-            if has_module(in sugared, m) {
-                return Option::None;
-            }
+        sugared = used;
+    }
+    let mut assembly = assembly_begin_tests_bytes(in graph_bytes.as_slice(), NO_TESTS_PACKAGE);
+    let left = assembly_failed_modules(in assembly);
+    for m in left.as_slice() {
+        if has_module(in sugared, widen_u64(m)) {
+            return Option::None;
         }
     }
     keep_legacy_macro_errors(in l, inout assembly, in graph_bytes.as_slice(), NO_TESTS_PACKAGE);
@@ -5914,12 +5983,80 @@ pub fn load_lint_package_sugar_catalog(
     let mut std_graph = empty_lint_sugar_graph();
     let empty_helpers = ChunkSeq::new[SugarHelperPath]();
     discover_standard_catalog(inout s, in l, in empty_helpers, inout std_graph);
-    Option::Some(LintPackageSugarCatalog {
-        l,
-        sugars,
-        assembly,
-        std_candidates: std_graph.candidates,
-    })
+    let mut modules = ChunkSeq::new[ModuleSugars]();
+    for m in 0..l.mods.len() / MODULE {
+        let f = file_of(in l, m);
+        let path = normalize_catalog_display_path(
+            in l.t[file_field(in l, f, 0)..file_field(in l, f, 1)]
+        );
+        if w(in l.mods.as_slice(), m *% MODULE) == ROOT_PACKAGE
+            || path_contains_segment(in path.as_slice(), in STAGE2_OVERRIDE_SEGMENT.as_bytes())
+        {
+            modules.push(module_sugars(in l, in sugars, inout assembly, m, sink path));
+        }
+    }
+    Option::Some(LintPackageSugarCatalog { modules, std_candidates: std_graph.candidates })
+}
+
+fn module_sugars(
+    in l: Ld,
+    in sugars: Sg,
+    inout assembly.{loader}: Assembly,
+    module: u64,
+    sink path: ChunkSeq[u8],
+) -> ModuleSugars {
+    let source = lint_authored_source(in l, in sugars, module);
+    let helpers = sugar_helper_paths(inout assembly, wrapping_u32(module), in source);
+    match lint_graph_at(in l, in sugars, inout assembly, module, in helpers, in source.as_slice()) {
+        Option::Some(graph) => ModuleSugars {
+            path,
+            source,
+            resolved: true,
+            imports: graph.imports,
+            candidates: graph.candidates,
+        },
+        Option::None => ModuleSugars {
+            path,
+            source,
+            resolved: false,
+            imports: imports_none(),
+            candidates: ChunkSeq::new[PackageSugarCandidate](),
+        },
+    }
+}
+
+fn push_candidates(
+    inout copied: ChunkSeq[PackageSugarCandidate],
+    in candidates: ChunkSeq[PackageSugarCandidate],
+) {
+    for candidate in candidates.as_slice() {
+        copied.push(clone_catalog_candidate(in candidate));
+    }
+}
+
+// A deep copy, which lets the caller free everything the load allocated.
+pub fn copy_lint_package_sugar_catalog(
+    in catalog: LintPackageSugarCatalog
+) -> LintPackageSugarCatalog {
+    let mut modules = ChunkSeq::with_capacity[ModuleSugars](catalog.modules.len());
+    for module in catalog.modules.as_slice() {
+        let mut candidates = ChunkSeq::with_capacity[PackageSugarCandidate](
+            module.candidates.len()
+        );
+        push_candidates(inout candidates, in module.candidates);
+        modules.push(ModuleSugars {
+            path: copy(in module.path.as_slice(), 0, module.path.len()),
+            source: copy(in module.source.as_slice(), 0, module.source.len()),
+            resolved: module.resolved,
+            imports: copy_imports(in module.imports),
+            candidates,
+        });
+    }
+    let mut std_candidates = ChunkSeq::with_capacity[PackageSugarCandidate](
+        catalog.std_candidates.len()
+    );
+    push_candidates(inout std_candidates, in catalog.std_candidates);
+    LintPackageSugarCatalog { modules, std_candidates }
 }
 
 const STAGE2_OVERRIDE_SEGMENT: Str = "/stage2-override/";
@@ -5937,79 +6074,32 @@ fn path_contains_segment(in path: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
+// The catalog names a file under the package root as the caller spelled it,
+// so look `file` up by that spelling or by its canonical path.
 pub fn module_lint_sugar_graph(
-    inout catalog: LintPackageSugarCatalog,
-    in canonical_file: Slice[u8],
+    in catalog: LintPackageSugarCatalog,
+    in file: Slice[u8],
     in source: Slice[u8],
 ) -> Option[LintSugarGraph] {
-    let wanted = normalize_catalog_display_path(in canonical_file);
-    let mod_count = catalog.l.mods.len() / MODULE;
-    let mut matched = NO_ROW;
-    for m in 0..mod_count {
-        if w(in catalog.l.mods.as_slice(), m *% MODULE) != ROOT_PACKAGE {
+    let wanted = normalize_catalog_display_path(in file);
+    let mut result = empty_lint_sugar_graph();
+    let mut matched = false;
+    for module in catalog.modules.as_slice() {
+        if !eq(in module.path.as_slice(), in wanted.as_slice()) {
             continue;
         }
-        let f = file_of(in catalog.l, m);
-        let ds = file_field(in catalog.l, f, 0);
-        let de = file_field(in catalog.l, f, 1);
-        let candidate = normalize_catalog_display_path(in catalog.l.t[ds..de]);
-        if eq(in candidate.as_slice(), in wanted.as_slice()) {
-            if matched != NO_ROW {
-                return Option::None;
-            }
-            matched = m;
+        if matched || !module.resolved || !eq(in module.source.as_slice(), in source) {
+            return Option::None;
         }
+        matched = true;
+        result.imports = copy_imports(in module.imports);
+        push_candidates(inout result.candidates, in module.candidates);
     }
-    if matched == NO_ROW {
-        for m in 0..mod_count {
-            if w(in catalog.l.mods.as_slice(), m *% MODULE) == ROOT_PACKAGE {
-                continue;
-            }
-            let f = file_of(in catalog.l, m);
-            let ds = file_field(in catalog.l, f, 0);
-            let de = file_field(in catalog.l, f, 1);
-            let candidate = normalize_catalog_display_path(in catalog.l.t[ds..de]);
-            if eq(in candidate.as_slice(), in wanted.as_slice()) {
-                if matched != NO_ROW {
-                    return Option::None;
-                }
-                matched = m;
-            }
-        }
-    }
-    if matched == NO_ROW {
-        if path_contains_segment(in wanted.as_slice(), in STAGE2_OVERRIDE_SEGMENT.as_bytes()) {
-            let mut result = empty_lint_sugar_graph();
-            for i in 0..catalog.std_candidates.len() {
-                if let Option::Some(c) = catalog.std_candidates.try_get(i) {
-                    result.candidates.push(clone_catalog_candidate(in c));
-                }
-            }
-            return Option::Some(result);
-        }
+    if !matched
+        && !path_contains_segment(in wanted.as_slice(), in STAGE2_OVERRIDE_SEGMENT.as_bytes())
+    {
         return Option::None;
     }
-    if !lint_source_matches_at(in catalog.l, in catalog.sugars, matched, in source) {
-        return Option::None;
-    }
-    let caller_source = copy(in source, 0, source.len());
-    let caller_helpers = sugar_helper_paths(
-        inout catalog.assembly,
-        wrapping_u32(matched),
-        in caller_source,
-    );
-    let mut result = lint_graph_at(
-        in catalog.l,
-        in catalog.sugars,
-        inout catalog.assembly,
-        matched,
-        in caller_helpers,
-        in source,
-    )?;
-    for i in 0..catalog.std_candidates.len() {
-        if let Option::Some(c) = catalog.std_candidates.try_get(i) {
-            result.candidates.push(clone_catalog_candidate(in c));
-        }
-    }
+    push_candidates(inout result.candidates, in catalog.std_candidates);
     Option::Some(result)
 }
