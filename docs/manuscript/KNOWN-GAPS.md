@@ -162,7 +162,7 @@ and emitted machine code remains open.
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open. Semantic
-`Linear PlaceIR` edge tokens (`E0414`), pointer-threshold beta-inlining,
+`Linear PlaceIR` edge tokens (`E0414`),
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
 unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
 per-chunk reference-counted supports remain open between the specification and
@@ -171,12 +171,22 @@ abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
 and function-object coercion after monomorphization: the checker refuses a
 closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). `FunctionalBehavior` proves properties of
+function's type parameters (`E0633`). `vesper run`, `vesper test` and
+`vesper build` compile function objects written in a program's root module,
+and refuse an object type that holds itself, as when a closure captures a
+function object of its own signature. `vesper run` also refuses them in a
+module with generators or `dyn Trait` objects. For lent closures
+(`[T-LentAbs]`), the
+checker judges capture overlap by root binding rather than by field path, the
+explicit capture clause is not parsed, and boxed capture sets in generic
+adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
+writes a captured field or aggregate, one that writes from inside another lent
+closure, and a writing closure passed through a function value, all of which
+`vesper run` executes. `FunctionalBehavior` proves properties of
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
-them. `@vesper/lean-extract`,
-`@vesper/place-ir` (`E0414`), `@vesper/ir-inline` and `@vesper/sugar`
+them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
 (`E0412`) hold functions for these rules that no compiler stage calls.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
