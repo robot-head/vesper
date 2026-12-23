@@ -269,6 +269,8 @@ pub enum LinearCode: _ {
     AbortLive = 24,
     // E0402: `ChunkSeq::finish` of linear elements not known to be drained.
     UndrainedFinish = 25,
+    // E0302: a temporary linear value that is only borrowed.
+    BorrowedTemporary = 26,
 }
 
 copy struct Lb {
@@ -2451,6 +2453,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
         }
+        check_borrowed_temporary(in c, inout lc, in a, e.a);
         if k == X_INDEX {
             walk_place_base(inout c, inout lc, in a, e.a);
         } else {
@@ -4273,6 +4276,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         {
             lc.locating_projection = callee.a;
         }
+        check_borrowed_temporary(in c, inout lc, in a, callee.a);
         walk(inout c, inout lc, in a, callee.a, false);
         lc.locating_projection = previous;
         if writes && !lc.dead {
@@ -5457,6 +5461,9 @@ fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, fi
         if pm.pass == TyPass::Inout {
             guard_access(in c, inout lc, in a, id, true);
         }
+        if pm.pass != TyPass::Sink {
+            check_borrowed_temporary(in c, inout lc, in a, id);
+        }
         let previous = lc.locating_projection;
         lc.locating_projection = id;
         walk(inout c, inout lc, in a, id, pm.pass == TyPass::Sink);
@@ -5482,7 +5489,32 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
         }
         return;
     }
+    if pass == TyPass::In {
+        check_borrowed_temporary(in c, inout lc, in a, id);
+    }
     walk(inout c, inout lc, in a, id, pass == TyPass::Sink);
+}
+
+// A linear value that no binding or place holds is never consumed once a
+// call has only borrowed it (`make().len()`, `peek(in one())`). A closure
+// literal borrows its captures and owns nothing.
+fn check_borrowed_temporary(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    if place_root(in a, id) != NONE32 {
+        return;
+    }
+    let e = a.ex(id);
+    if e.kind == X_CLOSURE {
+        return;
+    }
+    let ty = c.world.expr_type(e.s0, e.s1);
+    // A `Slice` is a view of storage something else owns.
+    if ty != NONE32
+        && ty != lc.never_ty
+        && !(c.types.kind(ty) == TyKind::Named && c.types.name(ty) == c.world.k.slice)
+        && is_linear(in c, in lc, ty)
+    {
+        report_stream_control(inout lc, LinearCode::BorrowedTemporary, e);
+    }
 }
 
 // Joins the current states (after the second branch) with `joined` (after
@@ -6683,6 +6715,11 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
             push_name(in names, fault.name, inout r#out);
             r#out.extend(in "' first".as_bytes());
         }
+    } else if fault.code == LinearCode::BorrowedTemporary {
+        r#out.extend(
+            in "E0302: bind a temporary linear value before borrowing it, then consume it explicitly"
+                .as_bytes()
+        );
     } else if fault.code == LinearCode::ScopeAbort {
         r#out.extend(
             in "E0402: an abortable child may abandon its sibling's linear result".as_bytes()
