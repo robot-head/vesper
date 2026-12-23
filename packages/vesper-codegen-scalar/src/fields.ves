@@ -5,7 +5,7 @@
 // to @vesper/codegen-seq-emit's drop tree.
 
 use @vesper/check-data::types::{TyKind, default_type};
-use @vesper/check-data::util::{add, n32, u64_at};
+use @vesper/check-data::util::{add, n32, u32_at, u64_at};
 use @vesper/check-layout::{LField, L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{contains_box, type_holds_sequence, type_needs_drop};
 use @vesper/place-ir::codes::Op;
@@ -28,6 +28,9 @@ const NODE_BOX_INLINE: u64 = 9;
 // `Shared[A]`: decrement the count word at the given offset; release the
 // block through the following box node when it was the last one.
 const NODE_SHARED: u64 = 10;
+// `AtomicBox[T]`: release the box whose address the block holds, when it
+// holds one, through the following box node, then release the block.
+const NODE_ATOMIC_BOX: u64 = 11;
 // A value of a type that holds itself: the key naming its release function,
 // then the tree the function releases.
 const NODE_OUTLINE: u64 = 12;
@@ -262,6 +265,16 @@ impl Gen {
     }
 
     fn body_plain_box_tree(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        if self.is_atomic_box(t) {
+            // The held box's release, read as the release of a box of the
+            // cell's type argument.
+            r#out.push(NODE_ATOMIC_BOX);
+            let owned = self.owned_boxes;
+            self.owned_boxes = true;
+            let ok = self.body_box_block_tree(t, inout r#out);
+            self.owned_boxes = owned;
+            return ok;
+        }
         if !self.is_shared(t) {
             return self.body_box_block_tree(t, inout r#out);
         }
@@ -439,23 +452,63 @@ impl Gen {
         ok
     }
 
+    // The drop tree that releases what a struct of type `t` owns: every field
+    // of one kept in memory, or the handle a one-field struct is held as.
+    // False for any other type, a field the tree cannot name, or a `field` of
+    // another struct kept in memory, which is stored inline there.
+    fn body_struct_release_tree(
+        inout self,
+        t: u32,
+        field: bool,
+        inout r#out: ChunkSeq[u64],
+    ) -> bool {
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, t);
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d,
+        );
+        let mut ok = false;
+        if l != NONE32 && self.layouts.node(l).kind == L_PRODUCT {
+            let node = self.layouts.node(l);
+            if self.layouts.aggregate(l) && !field {
+                self.owned_boxes = true;
+                ok = self.body_fields_product(l, inout r#out);
+                self.owned_boxes = false;
+            } else if !self.layouts.aggregate(l) && node.n == 1 {
+                let held = self.layouts.lfield(widen_u64(node.a)).ty;
+                ok = if self.is_box(held) {
+                    self.body_release_tree(held, inout r#out)
+                } else {
+                    self.body_struct_release_tree(held, field, inout r#out)
+                };
+            }
+        }
+        self.layouts.reset(mark);
+        ok
+    }
+
     // The word offset and type of the field `path` names in an aggregate of
     // type `t`. `direct` is set when the value of `t` is the field itself.
     // False for a path through anything but a struct.
     fn body_field_path(
-        inout self.{ctx.names, ctx.types, layouts, ctx.world, program},
+        inout self.{ctx.names, ctx.types, layouts, ctx.world},
         t: u32,
-        path: u64,
+        in names: ChunkSeq[u32],
+        first: u64,
+        count: u64,
         inout offset: u64,
         inout field_ty: u32,
         inout direct: bool,
     ) -> bool {
-        let row = self.program.path(path);
         let mut owner = default_type(inout self.ctx.types, t);
         offset = 0;
         direct = false;
-        for k in 0..row.n {
-            let name = self.program.path_name(path, k);
+        for k in 0..count {
+            let name = u32_at(in names, add(first, k));
             let mark = self.layouts.mark();
             let l = layout_of(
                 inout self.layouts,
@@ -480,7 +533,7 @@ impl Gen {
                 }
             }
             self.layouts.reset(mark);
-            if !found || (direct && row.n != 1) {
+            if !found || (direct && count != 1) {
                 return false;
             }
         }

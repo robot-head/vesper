@@ -1,8 +1,9 @@
 // E0832. A retained C callback may enter on a fresh thread. Prove a
-// closed subset of bodies free of thread-local runtime values. Unknown
+// closed subset of bodies free of thread-local runtime values. `Box` and
+// `Shared` blocks are heap allocations with atomic counts, so any thread may
+// hold them. Unknown
 // expressions and callees decline. Normal type and effect checks still
 // apply to every admitted body and to nocapture calls.
-use @vesper/check-collect::boxes::needs_box;
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
@@ -50,6 +51,7 @@ use @vesper/ast::generators::{
     STMT_LET,
 };
 use @vesper/ast::lower::LIT_FLOAT;
+use @vesper/check-collect::boxes::needs_box;
 use @vesper/check-collect::regions::needs_region;
 use @vesper/ffi-lowering::{P_POINTER, P_VALUE, S, VT_BOOL, VT_FLOAT, VT_SCALAR, VT_UNIT};
 
@@ -78,6 +80,8 @@ fn scalar(in ast: Ast, ty: u32) -> bool {
         || named(in ast, t.a, in "u32")
         || named(in ast, t.a, in "i64")
         || named(in ast, t.a, in "u64")
+        || named(in ast, t.a, in "isize")
+        || named(in ast, t.a, in "usize")
         || named(in ast, t.a, in "f32")
         || named(in ast, t.a, in "f64")
 }
@@ -164,9 +168,8 @@ fn enqueue_constant(in ast: Ast, inout walk.{bodies, visited, constants}: Walk, 
     if walk.visited.try_get(index) == Option::Some(true) {
         return true;
     }
-    let c = match ast.constants.try_get(widen_u64(cid)) {
-        Option::Some(c) => c,
-        Option::None => return false,
+    let Option::Some(c) = ast.constants.try_get(widen_u64(cid)) else {
+        return false;
     };
     if c.initializer == none()
         || (!scalar(in ast, c.ty) && !(c.untyped && type_at(in ast, c.ty).kind == INFERRED_TYPE))
@@ -187,9 +190,8 @@ fn enqueue(in ast: Ast, inout walk.{bodies, visited, definitions}: Walk, name: u
     if walk.visited.try_get(index) == Option::Some(true) {
         return true;
     }
-    let f = match ast.fns.get(idx_from_raw[FnNode](id)) {
-        Option::Some(f) => f,
-        Option::None => return false,
+    let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](id)) else {
+        return false;
     };
     if f.body == none()
         || list_len(in ast, f.generics) != 0
@@ -198,9 +200,9 @@ fn enqueue(in ast: Ast, inout walk.{bodies, visited, definitions}: Walk, name: u
         return false;
     }
     for i in 0..list_len(in ast, f.params) {
-        let p = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i))) {
-            Option::Some(p) => p,
-            Option::None => return false,
+        let Option::Some(p) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i))) else {
+            return false;
         };
         if !scalar(in ast, p.ty) {
             return false;
@@ -244,9 +246,10 @@ fn visit(
             }
         }
         for i in 0..list_len(in ast, x.c) {
-            let arg = match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, x.c, i))) {
-                Option::Some(arg) => arg,
-                Option::None => return false,
+            let Option::Some(arg) = ast.args.get(
+                idx_from_raw[ArgNode](list_at(in ast, x.c, i))
+            ) else {
+                return false;
             };
             walk.bodies.push(arg.expr);
         }
@@ -259,9 +262,9 @@ fn visit(
         }
     } else if x.kind == EX_BLOCK {
         for i in 0..list_len(in ast, x.a) {
-            let stmt = match ast.stmts.get(idx_from_raw[StmtNode](list_at(in ast, x.a, i))) {
-                Option::Some(stmt) => stmt,
-                Option::None => return false,
+            let Option::Some(stmt) = ast.stmts
+                .get(idx_from_raw[StmtNode](list_at(in ast, x.a, i))) else {
+                return false;
             };
             if stmt.kind == STMT_LET {
                 // Infer an unannotated binding from its initializer, which
@@ -307,8 +310,7 @@ fn visit(
 // runtime prelude and no signature, constructor or handler introduces it.
 // Check effect nodes separately because lowering interns Region unconditionally.
 fn no_thread_storage(in ast: Ast) -> bool {
-    if ast.names.lookup(in "Box") != Option::None
-        || ast.names.lookup(in "TiledSeq") != Option::None
+    if ast.names.lookup(in "TiledSeq") != Option::None
         || ast.names.lookup(in "RegionSeq") != Option::None
         || ast.names.lookup(in "RegionBox") != Option::None
         || ast.names.lookup(in "Watermark") != Option::None
@@ -324,7 +326,7 @@ fn no_thread_storage(in ast: Ast) -> bool {
             return false;
         }
     }
-    !needs_box(in ast) && !needs_region(in ast)
+    !needs_region(in ast)
 }
 
 pub fn callbacks_supported(
@@ -351,20 +353,17 @@ pub fn callbacks_supported(
         walk.direct.try_set(widen_u64(id), true);
     }
     for id in ast.m_items.as_slice() {
-        let item = match ast.items.get(idx_from_raw[ItemNode](id)) {
-            Option::Some(item) => item,
-            Option::None => return false,
+        let Option::Some(item) = ast.items.get(idx_from_raw[ItemNode](id)) else {
+            return false;
         };
         if item.kind == FN_ITEM {
-            let f = match ast.fns.get(idx_from_raw[FnNode](item.node)) {
-                Option::Some(f) => f,
-                Option::None => return false,
+            let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](item.node)) else {
+                return false;
             };
             walk.definitions.try_set(widen_u64(f.name), item.node);
         } else if item.kind == ITEM_CONSTANT {
-            let c = match ast.constants.try_get(widen_u64(item.node)) {
-                Option::Some(c) => c,
-                Option::None => return false,
+            let Option::Some(c) = ast.constants.try_get(widen_u64(item.node)) else {
+                return false;
             };
             walk.constants.try_set(widen_u64(c.name), item.node);
         }
