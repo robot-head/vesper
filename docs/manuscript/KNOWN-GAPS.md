@@ -84,10 +84,8 @@ where one lazy value is another's body, and where a body is a `match` of its
 wait for it on a heap list, where Section 13.4 reverses pointers in place. A
 body that forces a lazy value anywhere else recurses. An owned scrutinee is
 consumed. A place lent `inout`, and the operand of `match inout`, is forced by
-moving the value out and writing the result back; through a `Box` that takes
-`Box(inout p)`, which `vesper run` executes and the native build refuses.
-`if let`, a forcing match through a shared borrow and a nested pattern of such
-an enum are refused.
+moving the value out and writing the result back. `if let`, a forcing match
+through a shared borrow and a nested pattern of such an enum are refused.
 There is no lock on the cell: the exclusive loan keeps other code out. An enum
 with lazy variants cannot be `pub` or derive traits. A body may allocate, where
 Section 13.4 admits only an empty or `Div` row.
