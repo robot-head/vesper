@@ -30,6 +30,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("run_sites", 1),
     ("vector", 40),
     ("wide_aggregates", 5),
+    ("suffixed_literals", 1),
     ("wide_aggregates_division", 92),
     ("wide_division_fusion", 5),
     ("wide_literals", 5),
