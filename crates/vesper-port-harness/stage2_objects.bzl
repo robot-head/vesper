@@ -19,7 +19,6 @@ STAGE2_OBJECTS = [
     "arrays",
     "atoms",
     "bench",
-    "flux",
     "fnptrs",
     "hybrid_native_backend",
     "kit",
