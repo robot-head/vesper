@@ -37,7 +37,7 @@
 // narrowing or shifts) stays on the Rust walk.
 
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{Names, SHARED_NAME};
+use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
 use @vesper/check-data::types::{
     FAIL_NAME,
     TyKind,
@@ -1757,6 +1757,13 @@ impl Gen {
         kind_wide(self.kind_of(d))
     }
 
+    // Whether `i` is the storage a `let` without an initializer declares
+    // (`OUT_STORAGE`).
+    fn body_out_storage(in self, i: InstRow) -> bool {
+        i.op == Op::Data
+            && self.ctx.names.spells(n32(self.program.op(i.a)), in OUT_STORAGE.as_bytes())
+    }
+
     fn body_lane(inout self, t: u32) -> u64 {
         if t == NONE32 {
             return 0;
@@ -1931,7 +1938,7 @@ impl Gen {
         let mut tag = NO_TAG;
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if enum_kind(node.kind) {
+        if enum_kind(node.kind) && !self.body_out_storage(i) {
             let variant = if data {
                 self.body_variant(l, n32(self.program.op(i.a)))
             } else {
@@ -6166,9 +6173,28 @@ impl Gen {
             && self.split_of(self.body_local(in h, self.program.op(i.a))) == NONE64
             && self.body_value_dead(widen_u64(i.dest));
         let zero_value = unit || dead_projected_borrow;
-        if i.op == Op::Const || zero_value || i.op == Op::Loop {
+        // Local storage a `let` without an initializer declares, of a type
+        // held in a register: its zero, which the `out` callee replaces.
+        let zero_storage = self.body_out_storage(i) && self.body_lane(i.ty) != LANE_PRODUCT;
+        if i.op == Op::Const || zero_value || zero_storage || i.op == Op::Loop {
             if planned == NONE64 {
-                if zero_value || i.op == Op::Loop {
+                let storage_lane = if zero_storage {
+                    self.body_lane(i.ty)
+                } else {
+                    0
+                };
+                if storage_lane == LANE_I128 {
+                    kind = INST_WIDE_CONST;
+                    extra.push(0);
+                    extra.push(0);
+                    extra.push(self.body_kind(i.ty));
+                } else if storage_lane == LANE_F32 {
+                    kind = INST_F32CONST;
+                    extra.push(0);
+                } else if storage_lane == LANE_F64 {
+                    kind = INST_F64CONST;
+                    extra.push(0);
+                } else if zero_value || zero_storage || i.op == Op::Loop {
                     kind = INST_ICONST;
                     extra.push(0);
                 } else {
