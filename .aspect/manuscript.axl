@@ -7,7 +7,7 @@ load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
-load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF", "FISSION_DRIVER", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "state_exports")
+load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF", "FISSION_DRIVER", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "layout_fields", "source_constant", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
 load("./lib/lexer-loop.axl", "LEXER_BYTE_TABLE", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
 load("./lib/string-view.axl", "SLICE_SOURCES", "string_view", "test_string_view")
@@ -518,12 +518,21 @@ _TOKEN_BASE = "packages/vesper-front/src/"
 _BRACKET_MODULE = "BracketExtracted"
 _BRACKET = "Vesper.BracketCorrespondence."
 _QUEUE_MODULE = "QueueExtracted"
-_ABI_ROOT = "crates/vesper-fiber-abi/src/"
 _PULSE_NATIVE = "crates/vesper-fiber-abi/vesper/src/"
 _RUNTIME_SOURCE = _PULSE_NATIVE + "runtime.ves"
 _ESCROW_SOURCE = _PULSE_NATIVE + "escrow.ves"
-_FIBER_SOURCE = _ABI_ROOT + "fiber.rs"
-_ABI_SOURCE = _ABI_ROOT + "abi.rs"
+_FIBER_SOURCE = "packages/vesper-fiber-abi/src/fibers.ves"
+_SWITCH_SOURCE = "packages/vesper-fiber-abi/asm/switch.vasm"
+_STACK_SOURCE = "packages/vesper-fiber-stack/src/lib.ves"
+# The `fiber_main` routines of the assembly file, one for each ABI.
+_FIBER_MAIN_TARGETS = ["arch = x86_64, abi = sysv", "arch = x86_64, abi = win64", "arch = aarch64, abi = aapcs64"]
+# The context offsets the task-exit model reads by field name.
+_EXIT_OFFSETS = {
+    "AT_STATE": "state",
+    "AT_EXIT_STATUS": "exit_status",
+    "AT_RESULT": "result",
+    "AT_PARK_EVIDENCE": "park_evidence",
+}
 _TASK_EXIT = "Vesper.TaskExit."
 _EXIT_CODE_BITS = 64
 _QUEUE_PROOF = "QueueCorrespondence"
@@ -2639,29 +2648,37 @@ def _rust_words(source):
 
 def _task_exit_sources(ctx, root):
     runtime = ctx.std.fs.read_to_string(root + "/" + _RUNTIME_SOURCE)
-    fiber = ctx.std.fs.read_to_string(root + "/" + _FIBER_SOURCE)
-    abi = ctx.std.fs.read_to_string(root + "/" + _ABI_SOURCE)
-    method_end = "\n    }"
+    fibers = ctx.std.fs.read_to_string(root + "/" + _FIBER_SOURCE)
+    switch = ctx.std.fs.read_to_string(root + "/" + _SWITCH_SOURCE)
+    stack = ctx.std.fs.read_to_string(root + "/" + _STACK_SOURCE)
     bodies = [_rust_words(_rust_body(runtime, "fn " + head, "\n}"))
               for head in ["exit_completes(", "exited(", "resume_task[", "step["]]
-    bodies.append(_rust_words(_rust_body(fiber, "    pub fn cancel(self) -> Exit", method_end)))
+    bodies.append(_rust_words(_rust_body(fibers, "pub fn fiber_cancel(", "\n}")))
     parts = ["def " + _TASK_EXIT + "taskBodies : List (List String) := " + json.encode(bodies)]
+    word = _rust_body(fibers, "pub fn fiber_word(", "\n}")
     lifecycle = [
-        _rust_words(_rust_body(fiber, "unsafe extern \"C\" fn fiber_main(", "\n}")),
-        _rust_words(_rust_body(fiber, "    pub fn start(mut self)", method_end)),
-        _rust_words(_rust_body(fiber, "    fn run(&mut self, signal:", method_end)),
-        _rust_words(_rust_body(fiber, "    pub fn state(&self) -> FiberState", method_end)),
-        _rust_words(_rust_body(fiber, "    fn into_outcome(self: Box<Self>)", method_end)),
-        _rust_words(_rust_body(fiber, "    pub fn resume(mut self, resumption:", method_end)),
-        _rust_words(_rust_body(abi, "pub enum FiberState {", "\n}")),
-        _rust_words(_rust_body(abi, "    pub fn from_raw(raw: u32) -> Option<Self>", method_end)),
+        _rust_words(_rust_body(switch, "@target(" + target + ")\nroutine fiber_main {", "\n}\n"))
+        for target in _FIBER_MAIN_TARGETS
+    ] + [
+        _rust_words(_rust_body(fibers, "pub fn fiber_begin(", "\n}")),
+        _rust_words(_rust_body(fibers, "fn run(inout fibers", "\n}")),
+        _rust_words(_rust_body(word, "\n    if which == WORD_STATE {", "} else if which == WORD_FIBER_ID")),
+        _rust_words(_rust_body(word, "} else if exited && which == WORD_EXIT_STATUS {",
+                               "} else if !exited && which == WORD_STACK_BASE")),
+        _rust_words(_rust_body(fibers, "pub fn fiber_resume(", "\n}")),
+        [part for name in ["STATE_CREATED", "STATE_RUNNING", "STATE_PARKED", "STATE_EXITED"]
+         for part in [name, source_constant(fibers, name)]],
     ]
     parts.append("def " + _TASK_EXIT + "returnBodies : List (List String) := " + json.encode(lifecycle))
-    exits = _rust_body(abi, "pub mod exit {", "\n}")
+    # The bodies name context offsets, which must be the assembly's.
+    _, offsets = layout_fields(switch, "Context")
+    for name, field in _EXIT_OFFSETS.items():
+        owner = stack if name == "AT_STATE" else fibers
+        _require(int(source_constant(owner, name)) == offsets.get(field), "The context layout disagrees with " + name)
     for name in ["COMPLETE", "FAILED", "CANCELLED"]:
-        code = _rust_body(exits, "    pub const " + name + ": u64 = ", ";")
-        _require(code.isdigit() and int(code) < (1 << _EXIT_CODE_BITS), "Invalid exit code " + name)
-        _require("const EXIT_%s: u64 = %s;" % (name, code) in runtime, "The runtime and the ABI disagree on exit code " + name)
+        code = source_constant(fibers, "EXIT_" + name)
+        _require(int(code) < (1 << _EXIT_CODE_BITS), "Invalid exit code " + name)
+        _require("const EXIT_%s: u64 = %s;" % (name, code) in runtime, "The runtime and the fibers disagree on exit code " + name)
         parts.append("def " + _TASK_EXIT + name.lower() + "Code : UInt64 := " + code)
     return parts
 
@@ -21229,11 +21246,18 @@ _DEPENDENCIES = {
         ],
     },
     _STATE_MODULE: _ARENA_NATIVE | {
-        _FIRST_FRAME + "layout": ["initial_stack_words", _FIRST_FRAME + "decode", _FIRST_FRAME + "stores"],
-        _FIRST_FRAME + "wrong_context": ["initial_stack_words", _FIRST_FRAME + "decode"],
+        _FIRST_FRAME + "layout": ["first_frame_x86_code", _FIRST_FRAME + "decodeSysv", _FIRST_FRAME + "sysv"],
+        _FIRST_FRAME + "arm_layout": ["first_frame_code", _FIRST_FRAME + "decodeArm", _FIRST_FRAME + "arm"],
+        _FIRST_FRAME + "wrong_context": [
+            "first_frame_code", "first_frame_x86_code", _FIRST_FRAME + "decodeArm", _FIRST_FRAME + "decodeSysv",
+        ],
         _RESERVATION + "decoded": ["stack_source", _RESERVATION + "extract", _RESERVATION + "layout"],
         _RESERVATION + "changed_rounding": ["stack_source", _RESERVATION + "extract"],
-        _RESERVATION + "exact_layout": [_RESERVATION + "layout", "stack_min_pages", "context_alignment"],
+        _RESERVATION + "exact_layout": [_RESERVATION + "layout", "stack_min_pages", "context_bytes", "max_bytes"],
+        _RESERVATION + "page_power": ["context_bytes"],
+        _RESERVATION + "masked_rounds": [
+            _RESERVATION + "exact_layout", _RESERVATION + "page_power", _RESERVATION + "and_high_mask",
+        ],
         _RESERVATION + "rounded": [_RESERVATION + "pages"],
         _RESERVATION + "bounds": [_RESERVATION + "exact_layout", _RESERVATION + "rounded"],
         _RESERVATION + "separated": [_RESERVATION + "bounds", _RESERVATION + "Allocation"],
@@ -21249,14 +21273,25 @@ _DEPENDENCIES = {
         _STARTUP + "first_switch": [_STARTUP + "read_actual", _RESERVATION + "window", "saved_offset"],
         _STARTUP + "wrong_restore": [_STARTUP + "Program.first"],
         _STARTUP + "wrong_return": [_STARTUP + "Program.returnTo"],
+        _STARTUP + "main_sysv": [
+            "fiber_main_x86_code", "scheduler_offset", _STARTUP + "decodeMainSysv", _STARTUP + "mainRoutine",
+        ],
+        _STARTUP + "main_arm": [
+            "fiber_main_code", "scheduler_offset", _STARTUP + "decodeMainArm", _STARTUP + "mainRoutine",
+        ],
+        _STARTUP + "wrong_back": [
+            "fiber_main_code", "fiber_main_x86_code", _STARTUP + "decodeMainArm", _STARTUP + "decodeMainSysv",
+        ],
         _STARTUP + "addresses": [_RESERVATION + "separated", _RESERVATION + "window"],
         _STARTUP + "armStart": [_STARTUP + "first_switch", _STARTUP + "addresses", _RESERVATION + "armEntry"],
         _STARTUP + "sysvStart": [_STARTUP + "first_switch", _STARTUP + "addresses", _RESERVATION + "sysvEntry"],
         _SYSV_FRAME + "no_call": [_SYSV_FRAME + "invoke"],
         _ARM_FRAME + "swapped_moves": [_ARM_FRAME + "invoke"],
-        _SYSV_FRAME + "enter": [_SYSV_FRAME + "launch", _SYSV_FRAME + "invoke", "start_x86_code"],
-        _ARM_FRAME + "enter": [_ARM_FRAME + "launch", _ARM_FRAME + "invoke", "start_code"],
-        _FIRST_FRAME + "wrong_link": ["initial_stack_words", _FIRST_FRAME + "decode"],
+        _SYSV_FRAME + "enter": [_SYSV_FRAME + "launch", _SYSV_FRAME + "invoke", _FIRST_FRAME + "start_x86_code"],
+        _ARM_FRAME + "enter": [_ARM_FRAME + "launch", _ARM_FRAME + "invoke", _FIRST_FRAME + "start_code"],
+        _FIRST_FRAME + "wrong_link": [
+            "first_frame_code", "first_frame_x86_code", _FIRST_FRAME + "decodeArm", _FIRST_FRAME + "decodeSysv",
+        ],
         _SYSV_FRAME + "size_eq": [_SYSV_FRAME + "bytes", _SYSV_FRAME + "terminatorWords"],
         _SYSV_FRAME + "word_at": [_SYSV_FRAME + "image"],
         _SYSV_FRAME + "outside": [_SYSV_FRAME + "image"],
@@ -21272,7 +21307,7 @@ _DEPENDENCIES = {
             _ARM_FRAME + "take_words", _ARM_FRAME + "position", "VesperProofs.FiberSwitch.read_after_write",
         ],
         _ARM_FRAME + "launch": [
-            _FIRST_FRAME + "layout", _ARM_FRAME + "valid", _ARM_FRAME + "contents",
+            _FIRST_FRAME + "arm_layout", _ARM_FRAME + "valid", _ARM_FRAME + "contents",
             "VesperProofs.FiberSwitch.switch_refines", "switch_code",
         ],
         _NESTED + "encoded": [_NESTED + "armCode", _NESTED + "sysvCode", _NESTED + "windowsCode"],
@@ -24755,7 +24790,7 @@ def _bootstrap_evidence(ctx):
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if name == _QUEUE_PROOF:
             sources += _QUEUE_RUST.values() + ["lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
-                                               _FIBER_SOURCE, _ABI_SOURCE]
+                                               _FIBER_SOURCE, _SWITCH_SOURCE, _STACK_SOURCE]
         if spec.source == FISSION_SOURCE:
             sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", _ESCROW_SOURCE, _RUNTIME_SOURCE]
         if name == _ARENA_MODULE_NAME:
