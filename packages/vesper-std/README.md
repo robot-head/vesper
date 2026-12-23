@@ -206,8 +206,6 @@ the call. Import `Stream` alongside the source to call `.next()` or use
   are `copy`. `Shared` gives no write access, so there is no in-place append
   into a snapshot's blocks
   ([#9541](https://github.com/robot-head/vesper/issues/9541)).
-  `vesper build` does not compile programs that use `sek` yet
-  ([#9590](https://github.com/robot-head/vesper/issues/9590)).
 - **Inside `inout` methods** code uses `try_get`/`try_set`, because an
   abortable effect may not cross a live `inout` loan (E0402).
 - **Strings.** `fmt` writes ASCII into `ChunkSeq[u8]`; module `fmt::text`
