@@ -66,14 +66,21 @@ const HOLE_APPLIED: Str = "Hole[";
 const TOKEN_APPLIED: Str = "Abandoned[";
 // The prefix of a constructor's fill function.
 const FILL_PREFIX: Str = "hole__";
+// The prefix of the operations the evaluator supplies (holes.ves).
+const INTRINSIC_PREFIX: Str = "hole_intrinsic__";
+const OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root();\n    body(sink Hole { hole_address: hole_address });\n    hole_intrinsic__take[T](hole_address)\n}\n";
+const TRY_OPEN_HOLE_BODY: Str = " {\n    let hole_address = hole_intrinsic__root();\n    let outcome = body(sink Hole { hole_address: hole_address });\n    match outcome {\n        Result::Ok(()) => Result::Ok(hole_intrinsic__take[T](hole_address)),\n        Result::Err(token) => {\n            let Abandoned { hole_error } = token;\n            Result::Err(hole_error)\n        },\n    }\n}\n";
 const FILL_CTOR_ARGS: u64 = 2;
 const PATH_COLON: u8 = 58;
 const PATH_UNDERSCORE: u8 = 95;
 const OPEN_PAREN_BYTE: u8 = 40;
+const DIGIT_ZERO_BYTE: u8 = 48;
+const DIGIT_NINE_BYTE: u8 = 57;
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const LINE_END: u8 = 10;
 
+pub const INTRINSIC_NAMED: Str = "`hole_intrinsic__` names the operations behind the hole expansion; a program cannot call them";
 pub const MADE_BY_HAND: Str = "a destination hole or its abandonment token comes from the hole operations and is consumed by them; it cannot be built or taken apart";
 pub const NOT_A_CONSTRUCTOR: Str = "fill_ctor takes a hole and the name of a constructor: a struct, `Enum::Variant` or `Box`";
 pub const UNSUPPORTED_FIELD: Str = "fill_ctor does not support a constructor with this field or generic parameter";
@@ -274,6 +281,21 @@ fn made_by_hand(in a: Ast, fallible: bool) -> Option[(u64, u64)] {
     Option::None
 }
 
+// The span of the first expression that names an operation the evaluator
+// supplies: only the declarations of this expansion call them.
+fn named_intrinsic(in a: Ast) -> Option[(u64, u64)] {
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind == X_NAME {
+            let name = name_text(in a, x.a);
+            if spelled(in name.as_str(), 0, INTRINSIC_PREFIX) {
+                return Option::Some((widen_u64(x.start), widen_u64(x.end)));
+            }
+        }
+    }
+    Option::None
+}
+
 fn is_handle_type(in a: Ast, name: u32, fallible: bool) -> bool {
     let kind = type_kind(in a, name);
     kind == PLAIN_NAME || (fallible && kind == FALLIBLE_NAME)
@@ -439,7 +461,7 @@ fn put_blocks(inout text: String, allocates: bool, fallible: bool) {
     put_row(inout text, allocates);
     text.push_str(in ") -> T");
     put_row(inout text, allocates);
-    text.push_str(in " {\n    open_hole[T](sink body)\n}\n");
+    text.push_str(in OPEN_HOLE_BODY);
     if !fallible {
         return;
     }
@@ -449,20 +471,46 @@ fn put_blocks(inout text: String, allocates: bool, fallible: bool) {
     put_row(inout text, allocates);
     text.push_str(in ") -> Result[T, E]");
     put_row(inout text, allocates);
-    text.push_str(in " {\n    try_open_hole[T, E](body)\n}\n");
+    text.push_str(in TRY_OPEN_HOLE_BODY);
 }
 
-// The declaration of `ctor`'s fill function: it consumes the hole and returns
-// one hole for each field, in declaration order.
+const DIGITS: Str = "0123456789";
+const DECIMAL_BASE: u64 = 10;
+
+fn put_decimal(inout text: String, n: u64) {
+    if n >= DECIMAL_BASE {
+        put_decimal(inout text, n / DECIMAL_BASE);
+    }
+    let digit = n % DECIMAL_BASE;
+    text.push_str(in DIGITS[digit..digit +% 1]);
+}
+
+// Whether a field was written with a name: a positional field's is a number.
+fn is_named_field(in a: Ast, name: u32) -> bool {
+    if name == none() {
+        return false;
+    }
+    let text = name_text(in a, name);
+    let first = text.as_bytes().try_get(0).unwrap_or(0);
+    first < DIGIT_ZERO_BYTE || first > DIGIT_NINE_BYTE
+}
+
+// The declaration of `ctor`'s fill function: it consumes the hole, writes the
+// constructor with every field blank and returns one hole for each field, in
+// declaration order.
 fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: bool) -> Option[()] {
+    let is_box = ctor.len() == BOX_CTOR.len() && spelled(in ctor, 0, BOX_CTOR);
     let mut declared = String::new();
     let mut applied = String::new();
-    let mut fields = String::new();
+    let mut returned = String::new();
+    let mut values = String::new();
     let mut count: u64 = 0;
-    if ctor.len() == BOX_CTOR.len() && spelled(in ctor, 0, BOX_CTOR) {
+    let mut named = false;
+    if is_box {
         declared.push_str(in "[T]");
         applied.push_str(in "[T]");
-        fields.push_str(in "Hole[T]");
+        returned.push_str(in "Hole[T]");
+        values.push_str(in "hole_intrinsic__blank[T]()");
         count = 1;
     } else {
         let (adt, list) = constructor_of(in a, in ctor)?;
@@ -476,14 +524,26 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: boo
                 idx_from_raw[FieldNode](id),
                 FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 },
             );
-            if i != 0 {
-                fields.push_str(in ", ");
-            }
-            fields.push_str(in "Hole[");
-            if !put_type(inout fields, in a, field.ty) {
+            let mut spelling = String::new();
+            if !put_type(inout spelling, in a, field.ty) {
                 return Option::None;
             }
-            fields.push_str(in "]");
+            if i != 0 {
+                returned.push_str(in ", ");
+                values.push_str(in ", ");
+            }
+            returned.push_str(in "Hole[");
+            returned.push_str(in spelling.as_str());
+            returned.push_str(in "]");
+            if is_named_field(in a, field.name) {
+                named = true;
+                let name = name_text(in a, field.name);
+                values.push_str(in name.as_str());
+                values.push_str(in ": ");
+            }
+            values.push_str(in "hole_intrinsic__blank[");
+            values.push_str(in spelling.as_str());
+            values.push_str(in "]()");
         }
     }
     let mut type_name = String::new();
@@ -503,18 +563,51 @@ fn put_fill_function(inout text: String, in a: Ast, in ctor: Str, allocates: boo
     text.push_str(in "])");
     if count != 0 {
         text.push_str(in " -> (");
-        text.push_str(in fields.as_str());
+        text.push_str(in returned.as_str());
         if count == 1 {
             text.push_str(in ",");
         }
         text.push_str(in ")");
     }
-    if ctor.len() == BOX_CTOR.len() && spelled(in ctor, 0, BOX_CTOR) {
+    if is_box {
         put_row(inout text, allocates);
     }
-    text.push_str(in " {\n    ");
-    put_fill_name(inout text, in ctor);
-    text.push_str(in "(sink hole)\n}\n");
+    text.push_str(in " {\n    let Hole { hole_address } = hole;\n    hole_intrinsic__write[");
+    text.push_str(in type_name.as_str());
+    text.push_str(in "](hole_address, ");
+    if is_box {
+        text.push_str(in "Box::new(");
+        text.push_str(in values.as_str());
+        text.push_str(in ")");
+    } else {
+        text.push_str(in ctor);
+        if named {
+            text.push_str(in " { ");
+            text.push_str(in values.as_str());
+            text.push_str(in " }");
+        } else if count != 0 {
+            text.push_str(in "(");
+            text.push_str(in values.as_str());
+            text.push_str(in ")");
+        }
+    }
+    text.push_str(in ");\n");
+    if count != 0 {
+        text.push_str(in "    (");
+        for i in 0..count {
+            if i != 0 {
+                text.push_str(in ", ");
+            }
+            text.push_str(in "Hole { hole_address: hole_intrinsic__field(hole_address, ");
+            put_decimal(inout text, i);
+            text.push_str(in ") }");
+        }
+        if count == 1 {
+            text.push_str(in ",");
+        }
+        text.push_str(in ")\n");
+    }
+    text.push_str(in "}\n");
     Option::Some(())
 }
 
@@ -563,6 +656,9 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     }
     if let Option::Some((start, end)) = made_by_hand(in a, fallible) {
         return refused(in MADE_BY_HAND, start, end);
+    }
+    if let Option::Some((start, end)) = named_intrinsic(in a) {
+        return refused(in INTRINSIC_NAMED, start, end);
     }
     // The `fill_ctor` calls, by the expression that makes each.
     let mut calls = ChunkSeq::new[u32]();
