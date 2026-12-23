@@ -5109,7 +5109,8 @@ fn dropped_exchange(in a: Ast, stmt: StmtNode) -> bool {
 
 // What a `let` without a value holds in place of an initializer.
 fn destination_marker(in a: Ast, e: ExprNode) -> bool {
-    named(in a, e.a, in OUT_STORAGE)
+    // Only these kinds keep a symbol in `a`; a call's `a` is its callee.
+    (e.kind == EX_UNARY || e.kind == EX_NAME) && named(in a, e.a, in OUT_STORAGE)
 }
 
 fn block_value(
@@ -5610,6 +5611,20 @@ fn inference_round(
     !p.declined
 }
 
+// `locals` with each scalar replaced by an unconstrained value of its shape.
+fn with_fresh_scalars(inout p: Prover, in locals: ChunkSeq[Local]) -> ChunkSeq[Local] {
+    let mut fresh = ChunkSeq::new[Local]();
+    for l in locals.as_slice() {
+        let v = fresh_val(inout p, shape_of(l.val));
+        if v.kind == V_UNKNOWN {
+            fresh.push(l);
+        } else {
+            fresh.push(Local { name: l.name, val: v });
+        }
+    }
+    fresh
+}
+
 // `for i in lo..hi { body }`. The body may write locals of the enclosing
 // function. Its invariant comes from a finite qualifier set filtered by
 // Houdini rounds (@vesper/sundance::refine): every candidate that holds at
@@ -5663,6 +5678,10 @@ fn for_value(
         p.quiet = was_quiet;
         return unknown();
     }
+    // Every scalar local starts from a value of its own, so that a copy
+    // between locals that hold the same value still shows as a write.
+    let starts = with_fresh_scalars(inout p, in before);
+    restore(inout fr.locals, in starts);
     disown(inout p, pat.a);
     fr.locals.push(Local { name: pat.a, val: probe_k });
     let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
@@ -5673,7 +5692,8 @@ fn for_value(
     for i in 0..saved {
         let now = fr.locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
         let was = before.try_get(i).unwrap_or(now);
-        if !same_val(now.val, was.val) {
+        let start = starts.try_get(i).unwrap_or(now);
+        if !same_val(now.val, start.val) {
             slots.push(i);
             names.push(was.name);
             entry_vals.push(was.val);
