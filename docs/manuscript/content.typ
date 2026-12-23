@@ -8761,7 +8761,7 @@ theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e 
     [#link(<ch-33>)[Chapter 36]], [Vesper Prism (HTTP/2/3 & WebSockets)], [`@vesper/prism` (`packages/vesper-prism`, `packages/vesper-prism-h3`, self-hosted Vesper): `Responder[HeadersPending]`, lexical middleware, shard radix router],
     [#link(<ch-34>)[Chapter 37]], [Vesper Chorus (Consensus & RDMA)], [`@vesper/chorus` (`packages/vesper-chorus`, self-hosted Vesper): dual `Session` channels, RDMA `MrSlice`, `@choreography` EPP],
     [#link(<ch-35>)[Chapter 38]], [Vesper Quarry (Hermetic SQL & Storage)], [`@vesper/quarry` (`crates/vesper-quarry/vesper`, self-hosted Vesper): WASI `@sql`, slotted `wire struct` pages, linear `PagePin`, AoSoA scans],
-    [#link(<ch-36>)[Chapter 39]], [Vesper Flux (DBSP Stream Processing)], [`@vesper/flux` (`crates/vesper-flux/vesper`, self-hosted Vesper): AoSoA Z-Set tiles, `FrontierTicket` watermarks, bilinear joins],
+    [#link(<ch-36>)[Chapter 39]], [Vesper Flux (DBSP Stream Processing)], [`@vesper/flux` (`packages/vesper-flux`, self-hosted Vesper): AoSoA Z-Set tiles, `FrontierTicket` watermarks, bilinear joins],
   ),
   kind: table,
 )
@@ -9964,7 +9964,7 @@ theorem fetch_org_revenue_tenant_isolated
 <ch-36>
 #chapter-deck[Incremental Operators, Consolidation, Watermarks, and Feedback]
 
-*Vesper Flux* (`@vesper/flux`, self-hosted in `crates/vesper-flux/vesper`) covers incremental view maintenance (IVM), differential streams, and change-data-capture (CDC) materialized views. Its research basis is *DBSP* (_Automatic Incremental View Maintenance for Rich Query Languages_, Budiu, McSherry, Ryzhyk, and Tannen, VLDB 2023 / Feldera 2025–2026). The design combines Z-Set group operators ($Delta (Q)$), incremental joins, linear `FrontierTicket` watermarks, and clock-guarded recursion over `AoSoA` tiles. Bounded state and distributed execution require separate justification.
+*Vesper Flux* (`@vesper/flux`, self-hosted in `packages/vesper-flux`) covers incremental view maintenance (IVM), differential streams, and change-data-capture (CDC) materialized views. Its research basis is *DBSP* (_Automatic Incremental View Maintenance for Rich Query Languages_, Budiu, McSherry, Ryzhyk, and Tannen, VLDB 2023 / Feldera 2025–2026). The design combines Z-Set group operators ($Delta (Q)$), incremental joins, linear `FrontierTicket` watermarks, and clock-guarded recursion over `AoSoA` tiles. Bounded state and distributed execution require separate justification.
 
 === 39.1 Incremental Z-Set Exactness, Frontier Watermark, and State Guarantees
 <ch-36-1>
@@ -10105,7 +10105,7 @@ theorem retraction_cancels (w : Int) : w + (-w) = 0
 
 === 39.5 Self-Hosted Z-Set Consolidation Engine and DBSP Differentiator (`@vesper/flux`)
 <ch-36-5>
-`@vesper/flux` (`crates/vesper-flux/vesper`) implements in-place Z-Set key sorting and signed `i64` multiplicity consolidation (eliding net-zero `w == 0` retractions per `retraction_cancels`), `FrontierTracker::advance_watermark` monotonicity checks combined with watermark-bounded LSM compaction for windowed state, Chandy-Lamport checkpoint barrier coordination, and the DBSP differentiation pass (`D(L(A)) = L(D(A))` for linear operators and the three-term expansion `(dA Join z^-1(I(B))) + (z^-1(I(A)) Join dB) + (dA Join dB)` for bilinear `EquiJoin`) over `@vesper/egraph`.
+`@vesper/flux` (`packages/vesper-flux`) implements in-place Z-Set key sorting and signed `i64` multiplicity consolidation (eliding net-zero `w == 0` retractions per `retraction_cancels`), `FrontierTracker::advance_watermark` monotonicity checks combined with watermark-bounded LSM compaction for windowed state, Chandy-Lamport checkpoint barrier coordination, and the DBSP differentiation pass (`D(L(A)) = L(D(A))` for linear operators and the three-term expansion `(dA Join z^-1(I(B))) + (z^-1(I(A)) Join dB) + (dA Join dB)` for bilinear `EquiJoin`) over `@vesper/egraph`.
 
 
 = Part VII. Native Interfaces, Tri-Backend Graphics, Simulation, and Machine Learning
