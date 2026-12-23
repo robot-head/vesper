@@ -62,8 +62,9 @@ these rules with their own tests, and the compiler calls none of them.
 the `abandon` operations in a single-file module, with no hole ages: a block's
 value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
 performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
-value. A package types no hole operation, `reuse_hole` is missing, and no
-backend or `vesper run` executes holes. `ChunkSeq::finish` raises
+value. `vesper run` executes the holes of a single-file module, unoptimized. A
+package types no hole operation, `reuse_hole` is missing, and no native or Wasm
+build executes holes. `ChunkSeq::finish` raises
 `Fail[RuntimeError]` on a sequence of `linear` elements too, discarding them.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
