@@ -53,6 +53,10 @@ and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
 update two sibling fields.
 
+**Lent closures in Lean.** The extractor refuses a lent closure that writes a
+captured name. The capture record threaded through `$sync` that §9.2 describes
+for lent callbacks is not implemented, so no theorem covers such a closure.
+
 **Scoped memory and worker access.** The Wasm access proofs assume correct
 operands, stable descriptors and backing storage. Symbol decoding, selection
 of calls and operands, local lifetime, allocation stability, and preservation
