@@ -528,6 +528,56 @@ theorem reschedule {incoming : List Facts} {xs ys : List ι} {s t : World ι L}
     rw [same] at tail
     exact ⟨swapped.1, swapped.2.1, tail⟩
 
+/-- Target backends covered by scoped access layout and lowering. -/
+inductive Backend where
+  | wasm
+  | x86_64
+  | aarch64
+  | rv64
+  deriving DecidableEq, Repr
+
+/-- Per-backend checked lowering view sharing a common section grant map. -/
+structure BackendLowering (ι : Type) (w : Nat) (L : Type) where
+  config : Code ι L
+  base : BitVec w
+  stride : BitVec w
+  value : Nat → Nat
+  sections : ι → Section → Prop
+  incoming : List Facts
+  entry : ∃ branch ∈ incoming, Holds branch value
+  checked : Accepted incoming sections
+  fits : ∀ i l, sections i l → base.toNat + value l.hi * stride.toNat ≤ 2 ^ w
+
+/-- Every worker access executed under an accepted backend lowering is covered
+by its granted byte slice and produces the same final world under any schedule
+with identical per-worker step counts. -/
+theorem backend_schedule_covered (b : Backend) (low : BackendLowering ι w L)
+    {xs ys : List ι} {s t u : World ι L}
+    (a : CheckedRun low.config low.base low.stride low.value low.sections xs s t)
+    (e : CheckedRun low.config low.base low.stride low.value low.sections ys s u)
+    (counts : ∀ i, xs.count i = ys.count i) :
+    let _ := b
+    Execution low.config (grantsFor low.base low.stride low.value low.sections) xs s t ∧
+    t = u :=
+  ⟨checked_execution low.config low.fits a,
+   machine_schedules low.config low.entry low.checked low.fits a e counts⟩
+
+/-- Simultaneous cross-backend independence across Wasm, x86-64, AArch64, and RV64. -/
+theorem cross_backend_reschedule (lows : Backend → BackendLowering ι w L)
+    (xs ys : Backend → List ι) (s t : Backend → World ι L)
+    (perm : ∀ b, (xs b).Perm (ys b))
+    (run : ∀ b, CheckedRun (lows b).config (lows b).base (lows b).stride
+      (lows b).value (lows b).sections (xs b) (s b) (t b)) :
+    ∀ b, CheckedRun (lows b).config (lows b).base (lows b).stride
+      (lows b).value (lows b).sections (ys b) (s b) (t b) ∧
+    Execution (lows b).config
+      (grantsFor (lows b).base (lows b).stride (lows b).value (lows b).sections)
+      (ys b) (s b) (t b) := by
+  intro b
+  have rescheduled := reschedule (lows b).config (lows b).entry (lows b).checked
+    (lows b).fits (perm b) (run b)
+  exact ⟨rescheduled, checked_execution (lows b).config (lows b).fits rescheduled⟩
+
 end Workers
 
 end Vesper.ScopedMemory

@@ -49,4 +49,111 @@ theorem within_frame_disjoint_at_any_base (a b : Address) (aWidth bWidth base : 
   simp [disjoint, same] at separate
   omega
 
+/-! ## Multi-Target Scheduler and Driver Frame, Lease, and Completion Admission -/
+
+def minPageBytes : Nat := 4096
+def stackAlignBytes : Nat := 16
+
+inductive TargetDriver where
+  | linuxIoUringX64
+  | linuxEpollX64
+  | linuxIoUringArm64
+  | linuxEpollArm64
+  | macosKqueueArm64
+  | windowsIocpX64
+  deriving DecidableEq, Repr
+
+structure DriverFrameReservation where
+  target : TargetDriver
+  pageBytes : Nat
+  guardBytes : Nat
+  usableBytes : Nat
+  baseAddr : Nat
+  schedLow : Nat
+  schedHigh : Nat
+  deriving DecidableEq, Repr
+
+def DriverFrameReservation.usableBase (r : DriverFrameReservation) : Nat :=
+  r.baseAddr + r.guardBytes
+
+def DriverFrameReservation.stackTop (r : DriverFrameReservation) : Nat :=
+  r.baseAddr + r.guardBytes + r.usableBytes
+
+def admitTargetFrame (r : DriverFrameReservation) : Bool :=
+  decide (minPageBytes ≤ r.pageBytes) &&
+  decide (r.pageBytes ≤ r.guardBytes) &&
+  decide (r.pageBytes ≤ r.usableBytes) &&
+  decide (r.stackTop % stackAlignBytes = 0) &&
+  decide (r.stackTop ≤ r.schedLow ∨ r.schedHigh ≤ r.baseAddr)
+
+theorem admitted_frame_aligned_and_separated (r : DriverFrameReservation)
+    (h : admitTargetFrame r = true) :
+    minPageBytes ≤ r.guardBytes ∧
+    r.usableBase < r.stackTop ∧
+    r.stackTop % stackAlignBytes = 0 ∧
+    (r.stackTop ≤ r.schedLow ∨ r.schedHigh ≤ r.baseAddr) := by
+  simp only [admitTargetFrame, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hPage, hGuard⟩, hUsable⟩, hAlign⟩, hSep⟩ := h
+  unfold DriverFrameReservation.usableBase DriverFrameReservation.stackTop minPageBytes at *
+  refine ⟨by omega, by omega, hAlign, hSep⟩
+
+structure LeaseSlot where
+  generation : Nat
+  active : Bool
+  pendingOp : Nat
+  deriving DecidableEq, Repr
+
+structure DriverCompletion where
+  opId : Nat
+  generation : Nat
+  resultBytes : Nat
+  deriving DecidableEq, Repr
+
+def issueDriverLease (slot : LeaseSlot) (opId : Nat) : LeaseSlot :=
+  { generation := slot.generation + 1, active := true, pendingOp := opId }
+
+def matchCompletion (slot : LeaseSlot) (cqe : DriverCompletion) : Option (Nat × LeaseSlot) :=
+  if slot.active && decide (cqe.opId = slot.pendingOp) && decide (cqe.generation = slot.generation) then
+    some (cqe.resultBytes, { slot with active := false })
+  else
+    none
+
+theorem monotonic_lease_rejects_stale_cqe (slot : LeaseSlot) (nextOp : Nat)
+    (stale : DriverCompletion) (hStale : stale.generation ≤ slot.generation) :
+    matchCompletion (issueDriverLease slot nextOp) stale = none := by
+  have hNe : stale.generation ≠ slot.generation + 1 := by omega
+  simp [matchCompletion, issueDriverLease, hNe]
+
+theorem single_delivery_completion_once (slot : LeaseSlot) (cqe : DriverCompletion)
+    (bytes : Nat) (after : LeaseSlot)
+    (hFirst : matchCompletion slot cqe = some (bytes, after)) :
+    cqe.opId = slot.pendingOp ∧
+    cqe.generation = slot.generation ∧
+    after.active = false ∧
+    matchCompletion after cqe = none := by
+  unfold matchCompletion at hFirst
+  split at hFirst
+  · rename_i hCond
+    injection hFirst with hPair
+    cases hPair
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+    exact ⟨hCond.1.2, hCond.2, rfl, by simp [matchCompletion]⟩
+  · simp at hFirst
+
+theorem target_driver_supplies_valid_entry (t : TargetDriver) (r : DriverFrameReservation)
+    (slot : LeaseSlot) (opId : Nat) (cqe : DriverCompletion) (bytes : Nat) (after : LeaseSlot)
+    (hTarget : r.target = t)
+    (hFrame : admitTargetFrame r = true)
+    (hDeliver : matchCompletion (issueDriverLease slot opId) cqe = some (bytes, after)) :
+    r.target = t ∧
+    r.stackTop % stackAlignBytes = 0 ∧
+    (r.stackTop ≤ r.schedLow ∨ r.schedHigh ≤ r.baseAddr) ∧
+    cqe.opId = opId ∧
+    cqe.generation = slot.generation + 1 ∧
+    matchCompletion after cqe = none := by
+  obtain ⟨_, _, hAlign, hSep⟩ := admitted_frame_aligned_and_separated r hFrame
+  obtain ⟨hOp, hGen, _, hOnce⟩ :=
+    single_delivery_completion_once (issueDriverLease slot opId) cqe bytes after hDeliver
+  exact ⟨hTarget, hAlign, hSep, hOp, hGen, hOnce⟩
+
 end Vesper.RuntimeFrames

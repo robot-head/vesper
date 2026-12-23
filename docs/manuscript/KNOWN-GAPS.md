@@ -33,11 +33,13 @@ still compare stated claims and assumptions with the proofs by hand.
 
 ## Part I: core language (Chapters 1–7)
 
-**Modes and crossings.** The modal restriction and crossing proofs cover
-decoded declarations, masks and signatures through the extracted transfer
-functions. Parser correspondence, placement of the scope operations
-throughout traversal, method resolution and the remaining crossings are not
-proved.
+**Modes and crossings.** `ModalCorrespondence` covers decoded declarations,
+masks, receiver method resolution, lexical binder search, recursive `mentions`
+walks and signatures through the extracted transfer functions, and
+`ModalCoverage` models parser symbol registration, lexical scope push/shadow/pop
+restoration, graph seed retention and transitive crossing containment. Direct
+refinement from the production parser AST elaborator into `ModalExtracted`
+remains a model boundary.
 
 **Projections, modal closures, and destinations.** Separation is proved for
 registered arguments through the emitted conflict scan. Still open: aligning
@@ -49,38 +51,51 @@ capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
 (`[T-HoleFill]`), and defunctionalized `lazy` enum forcing with Schorr-Waite
 pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
-and access coverage; and relating every source loan and control-flow join to
-actual byte offsets and machine bounds. One explicit mutable view can still
-update two sibling fields.
+and access coverage; and `LoanCoverage` relates modeled element-level projected loans, subrange
+lenses and branch joins to `ScopedMemory` byte separation and `2^width` machine
+bounds, while direct AST-to-layout refinement across every aggregate form
+remains open. One explicit mutable view can still update two sibling fields.
 
-**Scoped memory and worker access.** The Wasm access proofs assume correct
-operands, stable descriptors and backing storage. Symbol decoding, selection
-of calls and operands, local lifetime, allocation stability, and preservation
-of access coverage and independence through each backend's layout, lowering
-and scheduling are open.
+**Scoped memory and worker access.** `ElementCorrespondence` and
+`ViewCorrespondence` verify Wasm access guards and worker permutations under
+supplied operands, stable descriptors and backing storage, and
+`ScopedMemory.Workers` (`backend_schedule_covered`, `cross_backend_reschedule`)
+models cross-backend byte coverage and schedule permutation independence across
+Wasm, x86-64, AArch64 and RV64 lowering records. Symbol decoding, operand
+selection, local lifetime, allocation stability and concrete native instruction
+extraction remain open.
 
-**Handlers.** `HandlerGrades.evaluator_matches_cps` covers finite one-shot
-clauses. Arbitrary captures, handler state and scheduler cancellation are not
-covered. Source grade inference, full dependent-heap calls and integration
-with linear handler state are open. The handler-evidence slot model is
-proved; the actual allocation, aliasing and unwind sequences on each target
-are not checked. The native prototype needs a parking clock at each required
-depth.
+**Handlers.** `HandlerGrades.General` extends one-shot CPS correspondence to
+environment captures, threaded linear handler state invariants, scheduler
+cancellation frames and terminal linear/affine capture discharge, while
+`HandlerEvidence` verifies non-aliasing callee-saved/spill allocation tables,
+8-byte spill disjointness and multi-frame prologue/unwind round-trip across
+`arm64`, `sysvX64` and `winX64` alongside `StateExports`. Source grade
+inference, full dependent-heap calls, physical Win64 switch-image decoding and
+per-depth native parking clocks remain open.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
-expressions and scalar loop invariants. General qualifier inference, the
-translation to circuits and a proof of source encoding are open. No general
-refinement solver is implemented.
+expressions and scalar loop invariants, while `CircuitTranslation`,
+`QualifierInference` and `SourceEncoding` (`src_pipeline_end_to_end_sound`)
+verify the AIG bit-blasting, bounded Houdini/fixpoint qualifier-inference and
+`while`-loop verification-condition encoding models. Connecting those models to
+a general shipped refinement solver binary remains open.
 
-**Strong updates.** `UpdateCorrespondence` assumes path accuracy,
-authorization and value representation. Deriving those obligations from
-dependent source calls and connecting permissions to the heap model are open.
+**Strong updates.** `UpdateCorrespondence` verifies versioned heap updates
+and swaps under path-accuracy, authorization and representation premises, while
+`StrongUpdate.Graph.dependent_call_authorized` and
+`TypedPlaceRefinements.dependent_exchange_accurate_and_represented` derive
+target distinctness, call compatibility, walk existence and frame-preserving
+value representation in the owned-tree heap model. Elaborating arbitrary source
+calls into `OwnedTree` witnesses remains open.
 
-**Ghost code.** Erasure is proved for checked annotations and closed,
-terminating ghost computations. Proof that source checking establishes
-relevance and termination, and that every backend preserves traces, is open.
-Captured ghost tokens and dependent heap typing are outside the bridge, and
-the instrumentation is not a source elaboration.
+**Ghost code.** `GhostCorrespondence` verifies totality-walk budget decrease,
+argument relevance and absence of silent divergence on extracted ghost records,
+and `OperationalGhostBridge` proves finite annotation draining without runtime
+leakage plus observable trace equivalence across Wasm, x86-64, AArch64 and RV64
+`BackendSimulation` records. Captured ghost tokens, dependent heap typing and
+concrete binary instantiations of `BackendSimulation` remain outside the bridge,
+and the instrumentation is not a source elaboration.
 
 **Ordered contexts and capsules.** Source event emission, solver integration
 and combined operational soundness for ordered (LIFO) contexts are open.
@@ -89,18 +104,20 @@ heap graph is open. Clock quotients: source elaboration and binding
 certificates to implementation bodies are open.
 
 **Linear exhaustion.** Stage 2 tracks declared linear types through records,
-projections, closures and branches, and `LinearExhaustionBridge` models
-indexed container extraction, latent closure/effect discharge, and a
-PlaceIR-to-unified-trace bridge under explicit correspondence hypotheses.
-Proving general container index analyses and discharging those execution
-hypotheses for compiled binaries remain open.
+projections, closures and branches, and `LinearExhaustionBridge` proves
+sequential frame-debt composition, abort rejection under non-empty debt,
+partitioned `n`-element container exhaustion and `compiled_program_machine_theorem2`
+under `BackendSimulation` and `CompiledProgramEvidence`. General static
+array-index disjointness inference and concrete machine-binary instantiations of
+`BackendSimulation` remain open.
 
-**Grammar (Chapter 2).** The LL(2) checker and Lean parser proofs cover the
-encoded productions. The full parser, general diagnostic formatting and
-dispatch, and item recovery are not proved. Preservation of the exported
-grammar tables through export and execution, and equivalence over the full
-grammar including error recovery and contextual tokens, are open. Not every
-manuscript example has a parser test.
+**Grammar (Chapter 2).** `GrammarCertificate`, `BracketCorrespondence`,
+`GrammarNonMalleability.Classification` and `ParserDriverExecution` cover the
+731 exported LL(2) productions, wire serialization round-trips, signed/unsigned
+unary negation literal classification, contextual token stream resolution and
+stalled-item `[.issue, .bump]` recovery refinement. General diagnostic
+formatting and full AST construction equivalence across every production and
+manuscript example remain open.
 
 **Generators (Chapters 5 and 8).** `GeneratorStateSafety`,
 `GeneratorDelegation`, `GeneratorEffectTrace`, and `GeneratorOwnedPlaceIR`
@@ -124,11 +141,12 @@ hardware completion guarantees, detachment timing and quarantine admission
 bounds are open.
 
 **Macros (Chapter 7).** Forge checks mount grants and cached requests;
-`AnvilIntegrationSafety` proves grant-table construction, host expansion
-lifecycle transitions, and the unified authority boundary across builds,
-macros, zero-authority editor invocations, and runtime execution, while
-`ForgeCorrespondence` connects those bounds to the extracted invocation gate.
-Macro provenance and FFI authority need further evidence.
+`AnvilIntegrationSafety` and `ForgeCorrespondence` verify grant-table
+construction, host expansion lifecycle transitions and the unified authority
+boundary, while `CapabilityEffects` models transitive effect-graph coverage
+across `.vsys` FFI bindings, downstream callees, re-entrant callbacks and WASI
+host ceilings. Macro token provenance and foreign C body verification remain
+outside the Vesper model.
 
 ## Part II: compiler, verification and packages (Chapters 8–12)
 
@@ -156,10 +174,11 @@ abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
 and function-object coercion after monomorphization: the checker refuses a
 closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). The sequential extractor model is not
-proved to match the emitted Lean text in general. The input proof starts from
-a parsed JSON tree; parsing the text, including duplicate keys, is outside
-it. Dominance of definitions over uses and constructor field typing are not
+function's type parameters (`E0633`). `ExtractorSoundness`, `FuelWrapperEquiv`, `ExtractorInput` and `EffectPlaces`
+connect JSON-decoded `Intake.J` programs, monotone `$fuel` companions and lawful
+`HandlerCPS` lifting to emitted monadic evaluation for the modeled OwnedPlaceIR
+fragment, though raw JSON text lexing (including duplicate keys) and unmodeled
+source constructs remain outside `Intake.J`. Dominance of definitions over uses and constructor field typing are not
 checked. General translation of source bodies into handler templates is open.
 Termination, extraction correctness, publication integration and native
 executable correspondence need separate justification. A zero-`sorryAx`
@@ -175,9 +194,10 @@ during clause traversal; source inference and name registration for the
 operator index; faithfulness of the scanner projection for all helper
 effects, scanner termination and agreement with native instructions; the
 remaining lexer branches, runtime slicing and parser dispatch; binding the
-optimizer and lookups to the shipped binary; and proof that general lowering
-preserves result, charge and alignment for all requests, including dynamic
-ones.
+optimizer and lookups to the shipped binary; while `ArenaLoweringModel` models fuel-bounded recursive predecessor lookup,
+block sealing during local traversal, 16-byte linked stack-base bounds and
+direct-versus-CFG dynamic request lowering; extracting the full production
+native backend into that model remains open.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
@@ -188,11 +208,14 @@ images is open. `CodegenComposition` and `CodegenControlFlow` do not prove
 lowering, discharge the invariant for compiler output, or cover calls, frame
 layout, physical addresses, byte encodings or hardware semantics.
 
-**Bootstrap and DDC.** The Stage 2 fixed point is checked; a full
-Wheeler-style diverse double-compiling comparison is a design target. A Path B
-that consumes `PlaceIr` or Lean definitions extracted by Stage 0 still trusts
-the Stage 0 front end. Executable refinement for the actual compiler, and
-coverage of all release artifacts, are open.
+**Bootstrap and DDC.** The Stage 2 fixed point and WebAssembly release
+builders (`cli_wasm_core`, `exe_builder`, `port_builder`) are checked by
+`BootstrapDdc` (`fixed_point_generations_agree`,
+`release_quorum_refines_all_artifacts`) and the `release-builders` /
+`bootstrap-evidence` tasks under explicit digest-injectivity and backend
+simulation hypotheses. A full Wheeler-style diverse front-end Path B and
+unconditional machine-code refinement of the entire self-hosted compiler remain
+design targets.
 
 **Packages (Chapter 11).** The Loom closure and ceiling proofs cover the
 emitted worklist and table decisions. Not verified: system lookup
@@ -203,26 +226,34 @@ diagnostic text and order, and native execution. The full launcher path for
 cross-platform scripts is not verified.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
-and binary compatibility. Complete ABI contracts, model-brand transport and
-full SemVer proof transport are open.
+and binary compatibility. `ExportCorrespondence` and `ReleaseContract`
+(`emitted_abi_layout_identity_authenticated`, `passing_mode_by_value_or_pointer`,
+`emitted_abi_chain_tables`) verify exported layout bounds, passing-mode
+stability and multi-release symbol-table chaining in the ABI contract model,
+while model-brand transport and full source-level SemVer proof transport remain
+open.
 
 ## Part III: runtime (Chapters 13–17)
 
 **Fiber parking and I/O requests.** The park emitter proofs cover request
 emission and byte-buffer copyback. Scalar writeback and execution, deriving
 the live binding across lowering, response execution and native effects,
-deriving the input invariants from earlier lowering, and connecting every
-return, failure and cancellation edge to the scheduler's actual pending
-operation, scope and owners are open.
+deriving the input invariants from earlier lowering, while `FiberLease.EdgeCorrespondence` models single-delivery terminal
+arrival matching across normal return, `Fail` abort and cancellation edges; end-to-end
+native binary extraction into that arrival model remains open.
 
-**Cancellation and escrow.** The lookup and overlap proofs assume complete
-alias rows. Complete capture and owner resolution through lowering, and the
-invariant at every accepted suspension site (including aliases into mutable
-state), are open.
+**Cancellation and escrow.** The extracted lookup and overlap proofs assume
+complete alias rows, while `ContinuationFissionWorkers` models suspension-site
+owner resolution, overlapping mutable-alias rejection and transitive
+escrow-to-reaper custody; deriving complete alias rows directly from full
+compiler lowering remains open.
 
-**Fiber stacks.** The reservation and first-frame proofs hold under ABI,
-symbol and caller-placement assumptions. Proof that the scheduler and drivers
-supply those frames, leases and completions on every target is open.
+**Fiber stacks.** `StateExports` verifies reservation and first-frame
+layouts under ABI, symbol and caller-placement assumptions, and `RuntimeFrames`
+models guard-separated 16-byte-aligned frame admission, monotonic lease
+generations and single-delivery completion matching across Linux `io_uring`/`epoll`,
+macOS `kqueue` and Windows `IOCP`; host OS memory mappings and kernel driver
+queues remain external.
 
 **Systems requirements.** DMA cancellation and stack lifetime handling, region
 escape and rewind safety, native-code isolation, snapshot transport teardown,

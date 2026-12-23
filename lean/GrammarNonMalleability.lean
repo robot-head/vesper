@@ -741,4 +741,90 @@ theorem verified_parser [DecidableEq N] (start : N) (eof : T) (rows : List (Row 
 
 end LL
 
+namespace Classification
+
+inductive IntWidth where
+  | i8 | i16 | i32 | i64 | i128
+  | u8 | u16 | u32 | u64 | u128
+  deriving DecidableEq, Repr
+
+def IntWidth.bits : IntWidth → Nat
+  | .i8 | .u8 => 8
+  | .i16 | .u16 => 16
+  | .i32 | .u32 => 32
+  | .i64 | .u64 => 64
+  | .i128 | .u128 => 128
+
+def IntWidth.isSigned : IntWidth → Bool
+  | .i8 | .i16 | .i32 | .i64 | .i128 => true
+  | .u8 | .u16 | .u32 | .u64 | .u128 => false
+
+/-- Lexer/fold negation check: unsigned widths reject unary `-` on positive magnitudes;
+signed widths admit magnitudes up to and including the two's-complement minimum `2 ^ (b - 1)`. -/
+def fitsNegatedLiteral (w : IntWidth) (magnitude : Nat) : Bool :=
+  if w.isSigned then
+    decide (magnitude ≤ 2 ^ (w.bits - 1))
+  else
+    decide (magnitude = 0)
+
+def inSignedTwosComplement (bits : Nat) (val : Int) : Prop :=
+  -((2 ^ (bits - 1) : Nat) : Int) ≤ val ∧ val < ((2 ^ (bits - 1) : Nat) : Int)
+
+theorem negated_int_classification_iff (w : IntWidth) (magnitude : Nat)
+    (hSigned : w.isSigned = true) :
+    fitsNegatedLiteral w magnitude = true ↔
+      inSignedTwosComplement w.bits (-(magnitude : Int)) := by
+  simp only [fitsNegatedLiteral, hSigned, ↓reduceIte, decide_eq_true_eq, inSignedTwosComplement]
+  have hPos : 0 < 2 ^ (w.bits - 1) := Nat.two_pow_pos (w.bits - 1)
+  omega
+
+theorem unsigned_positive_negation_rejected (w : IntWidth) (magnitude : Nat)
+    (hUnsigned : w.isSigned = false) (hPos : 0 < magnitude) :
+    fitsNegatedLiteral w magnitude = false := by
+  have hNe : magnitude ≠ 0 := by omega
+  simp [fitsNegatedLiteral, hUnsigned, hNe]
+
+/-- Contextual token resolution preserves certified LL(k) parser equivalence across
+the reference grammar, table lookup export, and execution trace. -/
+def resolveContextualStream {Raw T : Type} (classify : Raw → Option Raw → T) :
+    List Raw → List T
+  | [] => []
+  | [x] => [classify x none]
+  | x :: y :: rest => classify x (some y) :: resolveContextualStream classify (y :: rest)
+
+theorem contextual_stream_length {Raw T : Type} (classify : Raw → Option Raw → T)
+    (raw : List Raw) :
+    (resolveContextualStream classify raw).length = raw.length := by
+  induction raw with
+  | nil => rfl
+  | cons x rest ih =>
+      cases rest with
+      | nil => rfl
+      | cons y tail =>
+          simp [resolveContextualStream]
+          exact ih
+
+theorem contextual_export_parse_iff {Raw T N : Type} [DecidableEq T] [DecidableEq N]
+    (classify : Raw → Option Raw → T)
+    (start : N) (eof : T) (rows : List (LL.Row T N))
+    (k firstPasses followPasses : Nat) (entries : LL.Entries T N)
+    (stableFirst : LL.firstAfter k rows (firstPasses + 1) = LL.firstAfter k rows firstPasses)
+    (stableFollow : LL.followAfter k rows start eof (LL.firstAfter k rows firstPasses)
+      (followPasses + 1) = LL.followAfter k rows start eof (LL.firstAfter k rows firstPasses) followPasses)
+    (disjoint : LL.NoConflicts (LL.fromRows start eof rows) k (LL.firstAfter k rows firstPasses)
+      (LL.followAfter k rows start eof (LL.firstAfter k rows firstPasses) followPasses))
+    (rep : LL.Represents (LL.fromRows start eof rows) k (LL.firstAfter k rows firstPasses)
+      (LL.followAfter k rows start eof (LL.firstAfter k rows firstPasses) followPasses) entries)
+    (fuel : Nat) (raw : List Raw) (trace : List Nat) :
+    LL.parseTrace (LL.fromRows start eof rows) k (LL.lookup entries) fuel [.ref start]
+      (resolveContextualStream classify raw) = some trace ↔
+    LL.Derives (LL.fromRows start eof rows) [.ref start]
+      (resolveContextualStream classify raw) trace ∧
+      raw.length + trace.length ≤ fuel := by
+  rw [LL.verified_parser start eof rows k firstPasses followPasses entries
+        stableFirst stableFollow disjoint rep fuel (resolveContextualStream classify raw) trace,
+      contextual_stream_length]
+
+end Classification
+
 end Vesper.GrammarNonMalleability

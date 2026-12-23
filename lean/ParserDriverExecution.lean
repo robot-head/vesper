@@ -155,4 +155,19 @@ theorem handler_refines [DecidableEq Addr] {ops : Handler Page Addr}
       funext fun j => readWrite p i j val
     simpa only [Program.run, ← state] using ih (ops.write p i val)
 
+/-- Stalled-item recovery (`[.issue, .bump]`) and normal item progress both preserve
+balanced `ParserBuild.Items` derivations while refining the flat page handler state. -/
+theorem recovery_and_handler_refine_end_to_end [DecidableEq Addr]
+    {t e : Nat → Bool} (c : Calls t e) {driver fuel p q}
+    (actual : driver = checked) (member : p.cursor ∈ p.machine.cursors)
+    (result : loop driver e c.call fuel p = some q)
+    {ops : Handler Page Addr}
+    (readWrite : ∀ pg i j val, ops.read (ops.write pg i val) j =
+      if j = i then val else ops.read pg j)
+    (code : Program Addr α) (pg : Page) :
+    ParserBuild.Items t e p.machine p.cursor q.machine q.cursor ∧
+    (code.run ops pg).map (fun (v, endPage) => (v, ops.read endPage)) =
+      code.run flat (ops.read pg) :=
+  ⟨items_of_execution c actual member result, handler_refines readWrite code pg⟩
+
 end Vesper.ParserDriverExecution
