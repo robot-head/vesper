@@ -8,7 +8,20 @@
 //! ids and evidence identities are unique within their `Fibers` too. A fiber
 //! that is not destroyed keeps its memory.
 
-use @vesper/fiber-stack::{ADDRESS_IN_USE, RESERVED, copy_out, page_bytes, release, reserve};
+use @vesper/fiber-stack::{
+    ADDRESS_IN_USE,
+    AT_FIBER_ID,
+    AT_MAGIC_VERSION,
+    AT_STATE,
+    CONTEXT_MAGIC_VERSION,
+    RESERVED,
+    copy_out,
+    guard_bytes,
+    page_bytes,
+    release,
+    reserve,
+    stack_guarantee_bytes,
+};
 use self::{fiber_main, first_frame, park, swap_stacks};
 
 /// What a start, resume or cancel reports.
@@ -88,10 +101,7 @@ const HALF_RANGE: u64 = 4294967296;
 const HALF_MASK: u64 = 4294967295;
 
 // The fields of a context, by their offsets; asm/switch.vasm lays them out.
-const AT_MAGIC_VERSION: u64 = 0;
-const AT_STATE: u64 = 8;
 const AT_GENERATION: u64 = 16;
-const AT_FIBER_ID: u64 = 24;
 const AT_SAVED_SP: u64 = 32;
 const AT_SCHEDULER_SP: u64 = 40;
 const AT_EVIDENCE: u64 = 48;
@@ -111,9 +121,9 @@ const AT_EXIT_STATUS: u64 = 152;
 const AT_RESULT: u64 = 160;
 const AT_STACK_BASE: u64 = 168;
 const AT_STACK_LEN: u64 = 176;
+// `WinFrame.guaranteed` of asm/switch.vasm, from a first frame's stack pointer.
+const AT_FRAME_GUARANTEE: u64 = 8;
 
-/// `VFIB` and, above it, ABI version 2.
-const CONTEXT_MAGIC_VERSION: u64 = 9702032982;
 const ABI_VERSION: u64 = 2;
 /// The stack is pinned and the switch frame holds the floating-point control
 /// state.
@@ -292,7 +302,7 @@ fn stack_plan(stack_bytes: u64, page: u64) -> Result[Stack, u64] {
     if len < MIN_STACK_PAGES *% page {
         return Result::Err(ERROR_STACK_TOO_SMALL);
     }
-    Result::Ok(Stack { map: 0, map_len: len +% page +% page, base: 0, len })
+    Result::Ok(Stack { map: 0, map_len: page +% guard_bytes(page) +% len, base: 0, len })
 }
 
 fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi[FiberSys]] {
@@ -305,7 +315,8 @@ fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi
         };
         return Result::Err(error);
     }
-    Result::Ok(Stack { map, map_len: plan.map_len, base: map +% page +% page, len: plan.len })
+    let base = map +% plan.map_len -% plan.len;
+    Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })
 }
 
 /// An address free to hold a fixed stack of `stack_bytes` (0 is the default
@@ -522,7 +533,11 @@ pub fn fiber_create(
     write_word(ctx +% AT_ENTRY_ARG, arg);
     write_word(ctx +% AT_STACK_BASE, stack.base);
     write_word(ctx +% AT_STACK_LEN, stack.len);
-    write_word(ctx +% AT_SAVED_SP, first_frame(stack.base +% stack.len, ctx, fiber_main()));
+    let first = first_frame(stack.base +% stack.len, ctx, fiber_main());
+    if stack_guarantee_bytes() != 0 {
+        write_word(first +% AT_FRAME_GUARANTEE, stack_guarantee_bytes());
+    }
+    write_word(ctx +% AT_SAVED_SP, first);
     let mut index = fibers.records.len();
     let mut reused = false;
     match fibers.free.pop() {
