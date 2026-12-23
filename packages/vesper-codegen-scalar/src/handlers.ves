@@ -23,6 +23,7 @@ use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
+use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Term};
 use super::Gen;
@@ -33,6 +34,9 @@ use super::body::{
     FIELDS_SLOT,
     Header,
     JUMP_ARGUMENTS,
+    LANE_F32,
+    LANE_F64,
+    LANE_I128,
     LANE_I64,
     LANE_PRODUCT,
     NO_LOCAL,
@@ -1581,8 +1585,10 @@ impl Gen {
         let mut op_base = add(ret_base, self.graph_call_count(r.ret_graph));
         extra.push(r.op_n);
         let tail = if r.stateful { 2 } else { 1 };
-        // The operations whose clauses resume before their tail.
-        let mut saved_ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Whether a clause keeps frames, and the `return`s of the enclosing
+        // function planned before this handler.
+        let mut frames = false;
+        let exits = self.function_exits;
         for j in 0..r.op_n {
             let op = self.handler_op(add(r.op_a, j));
             let params = op.pat_n -% tail;
@@ -1602,6 +1608,15 @@ impl Gen {
             let outer_cont = self.bound_cont;
             self.bound_cont = cont_name;
             let saved_mark = self.saved_conts.len();
+            // A clause that works after it resumes can run again before it
+            // gets there when a loop of the body performs its operation: it
+            // then keeps a frame for each run.
+            let mut own: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            own.push(j);
+            let again = cont_name != NO_LOCAL
+                && self.operates_in_loop(r.body, r, in own, false, 0, in self.fn_env);
+            let outer_framed = self.framed_cont;
+            self.framed_cont = again;
             // The continuation is a word (its control tag), as a function
             // value is in a graph that calls one.
             let outer_lane = self.fn_lane;
@@ -1609,21 +1624,18 @@ impl Gen {
             let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
             self.fn_lane = outer_lane;
             self.bound_cont = outer_cont;
+            self.framed_cont = outer_framed;
             if !ok {
                 return self.handle_refused(HANDLE_RAISE_GRAPH);
             }
-            if cont_name != NO_LOCAL && self.resumes_saved(cont_name, saved_mark) {
-                saved_ops.push(j);
+            if again && self.resumes_saved(cont_name, saved_mark) {
+                // An enclosing handler could leave past the waiting frames.
+                if !self.hstack.is_empty() || !self.clause_fits_frame(op.graph, in h) {
+                    return self.handle_refused(HANDLE_NESTED_BLOCKS);
+                }
+                frames = true;
             }
             op_base = add(op_base, self.graph_call_count(op.graph));
-        }
-        // A saved resumption returns through one slot per operation site, so
-        // no site of its operation that the body reaches may run again before
-        // it returns.
-        if !saved_ops.is_empty()
-            && self.operates_in_loop(r.body, r, in saved_ops, false, 0, in self.fn_env)
-        {
-            return self.handle_refused(HANDLE_NESTED_BLOCKS);
         }
         // The handled body, with this handler in scope.
         self.hstack.push(
@@ -1640,6 +1652,10 @@ impl Gen {
         }
         if !self.body_return_clause(r, ret_base, in h, inout builtin_calls, inout extra) {
             return self.handle_refused(HANDLE_RETURN_GRAPH);
+        }
+        // A `return` from the function would leave the waiting frames behind.
+        if frames && self.function_exits != exits {
+            return self.handle_refused(HANDLE_NESTED_BLOCKS);
         }
         true
     }
@@ -1666,6 +1682,75 @@ impl Gen {
         let planned = self.body_nested(r.ret_graph, base, in h, inout builtin_calls, inout extra);
         self.bound_cont = outer_cont;
         planned
+    }
+
+    // Whether a frame can hold everything the clause graph `fi` has when it
+    // resumes: every value and local is a scalar that owns nothing, and it
+    // inlines no function, holds no handler and makes no closure. A function
+    // that can fail is refused, since leaving by a raise would skip the
+    // frames.
+    fn clause_fits_frame(inout self, fi: u64, in top: Header) -> bool {
+        if !top.fails.is_empty() {
+            return false;
+        }
+        let f = self.program.function(fi);
+        let h = self.body_header(f);
+        for k in 0..h.vty.len() {
+            if !self.frame_value(n32(u64_at(in h.vty, k))) {
+                return false;
+            }
+        }
+        for k in 0..h.lty.len() {
+            if !self.frame_value(n32(u64_at(in h.lty, k))) {
+                return false;
+            }
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = self.program.inst(x);
+                // A real call has its own frame and a builtin expands to
+                // values, but an inlined graph can borrow storage that the
+                // clause does not own.
+                if i.op == Op::Handle
+                    || i.op == Op::Closure
+                    || (i.op == Op::Call
+                        && inline_callee_in(in self.inline_by_name, n32(self.program.op(i.a)))
+                            != NONE64)
+                    || (i.op == Op::Indirect
+                        && is_site(
+                            in self.program,
+                            in self.inline_by_name,
+                            in self.fn_by_name,
+                            fi,
+                            in self.fn_env,
+                            x,
+                        ))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether a value of type `t` is one a resume frame can save and restore
+    // by its bits.
+    fn frame_value(inout self, t: u32) -> bool {
+        // A function value, the continuation among them, is its tag.
+        let d = default_type(inout self.ctx.types, t);
+        if self.ctx.types.node(d).kind == TyKind::Fn {
+            return true;
+        }
+        let lane = self.body_lane(t);
+        (lane == LANE_I64
+            || lane == LANE_F32
+            || lane == LANE_F64
+            || lane == LANE_I128
+            || self.body_unit(t))
+            && !type_needs_drop(inout self.ctx, t)
+            && !contains_box(inout self.ctx, t)
     }
 
     // Whether a clause resumes the continuation `cont` before its tail,
@@ -2133,9 +2218,9 @@ impl Gen {
     }
 
     // The words of `INST_RESUME`: the continuation's name, whether the call
-    // is the clause's tail and the result's lane; the operands are the
-    // callee, then the arguments (the operation's result, then the handler's
-    // new state).
+    // is the clause's tail, the result's lane and whether the clause keeps a
+    // frame while it waits; the operands are the callee, then the arguments
+    // (the operation's result, then the handler's new state).
     pub fn body_resume(
         inout self,
         in h: Header,
@@ -2174,6 +2259,7 @@ impl Gen {
         extra.push(self.bound_cont);
         extra.push(if tail { 1 } else { 0 });
         extra.push(result_lane);
+        extra.push(if !tail && self.framed_cont { 1 } else { 0 });
         true
     }
 
