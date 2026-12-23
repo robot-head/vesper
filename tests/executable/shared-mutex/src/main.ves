@@ -1,8 +1,9 @@
 // Threads update one value through a `SharedMutex` while the main thread waits
 // on a `Condvar` for the last of them. The exit status is the number of the
 // first check that does not hold, or 0.
+use @vesper-std/sync::{Park, run_with_os_park};
 use @vesper-std/sync::condvar::Condvar;
-use @vesper-std/sync::shared_mutex::SharedMutex;
+use @vesper-std/sync::shared_mutex::{SharedMutex, holding_shared};
 
 struct Tally {
     total: u64,
@@ -25,29 +26,29 @@ const CHECK_ROWS: i32 = 4;
 const CHECK_RELEASED: i32 = 5;
 const CHECK_TRY_LOCK: i32 = 6;
 
-fn work(in job: Job) eff [Ffi[StdSync]] {
+fn work(in job: Job) eff [Park] {
     for round in 0..ROUNDS {
-        let mut guard = job.tally.lock();
-        guard.value.total = guard.value.total +% 1;
-        guard.value.rows.push(round);
-        job.tally.unlock(sink guard);
+        holding_shared guard = job.tally {
+            guard.value.total = guard.value.total +% 1;
+            guard.value.rows.push(round);
+        };
     }
     let mut guard = job.tally.lock();
     guard.value.finished = guard.value.finished +% 1;
     job.tally.unlock(sink guard);
-    job.done.os_notify_all();
+    job.done.notify_all();
 }
 
 fn worker(arg: usize) -> usize eff [Ffi[StdSync]] {
     let handle: Shared[Job] = Shared::from_raw(arg);
     match handle {
-        Shared(job) => work(in job),
+        Shared(job) => run_with_os_park(|| work(in job)),
     }
     0
 }
 
 // Sleep on the condvar until every worker is done.
-fn await_workers(in job: Job) eff [Ffi[StdSync]] {
+fn await_workers(in job: Job) eff [Park] {
     loop {
         let guard = job.tally.lock();
         if guard.value.finished == WORKERS {
@@ -60,7 +61,7 @@ fn await_workers(in job: Job) eff [Ffi[StdSync]] {
 }
 
 // Check what the workers left behind.
-fn checked(in job: Job) -> i32 eff [Ffi[StdSync]] {
+fn checked(in job: Job) -> i32 eff [Park] {
     await_workers(in job);
     // A wait that nobody notifies comes back on its own, holding the lock.
     let first = job.tally.lock();
@@ -87,10 +88,10 @@ fn checked(in job: Job) -> i32 eff [Ffi[StdSync]] {
     0
 }
 
-fn run() -> i32 eff [Ffi[StdSync], Ffi[MutexThreads]] {
+fn run() -> i32 eff [Park, Ffi[MutexThreads]] {
     let shared = Shared::new(Job {
         tally: SharedMutex::new(Tally { total: 0, finished: 0, rows: ChunkSeq::new[u64]() }),
-        done: Condvar::os_new(),
+        done: Condvar::new(),
     });
     let none: Option[u64] = Option::None;
     let mut threads = ChunkSeq::new[u64]();
@@ -122,5 +123,5 @@ fn run() -> i32 eff [Ffi[StdSync], Ffi[MutexThreads]] {
 }
 
 pub fn main() -> i32 eff [Ffi[StdSync], Ffi[MutexThreads]] {
-    run()
+    run_with_os_park(|| run())
 }
