@@ -1112,24 +1112,22 @@ fn range(n: i64) -> List eff [Alloc] {
 `abandon_more(h, a)` adds the hole `h` to the token `a` of the same age, and `abandon_filled(x)` makes a token from an error alone, for a body that has filled every hole and still rejects the value. A token is linear and its only other consumer is the `Err` of its own block's result. A body that has given up a hole therefore cannot return `Ok`, and a token of an outer block has the wrong age for an inner one. On `Err` the root storage is dropped: each value already written into it is released exactly once, each unwritten slot is skipped, and no `tau` exists. That is why $tau$ holds no linear value.
 
 ```vesper
-// Extends a list with `rows`, or gives up at the first negative row.
-fn take_rows(sink end: Hole[List], in rows: Slice[i64], at: u64) -> Result[(), Abandoned[u64]] eff [Alloc] {
-    match rows.try_get(at) {
-        Option::Some(x) => if x < 0 {
-            Result::Err(abandon(sink end, at))
-        } else {
-            let next = append_one(sink end, x);
-            take_rows(sink next, in rows, wrapping_add(at, 1))
-        },
-        Option::None => {
-            fill_ctor(sink end, List::Nil);
-            Result::Ok(())
-        },
+// Extends a list with the numbers from `x` up to `n`, or gives up at `limit`.
+fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -> Result[(), Abandoned[i64]]
+    eff [Alloc] {
+    if x >= n {
+        fill_ctor(sink end, List::Nil);
+        Result::Ok(())
+    } else if x >= limit {
+        Result::Err(abandon(sink end, x))
+    } else {
+        let next = append_one(sink end, x);
+        append_below(sink next, wrapping_add(x, 1), n, limit)
     }
 }
 
-fn copied(in rows: Slice[i64]) -> Result[List, u64] eff [Alloc] {
-    try_open_hole[List, u64](|sink d| take_rows(sink d, in rows, 0))
+fn range_below(n: i64, limit: i64) -> Result[List, i64] eff [Alloc] {
+    try_open_hole[List, i64](|sink d| append_below(sink d, 0, n, limit))
 }
 ```
 
