@@ -94,7 +94,7 @@ use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{library_name, parse_library};
 use @vesper/vsys::lexer::VsysError;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
-use self::load::target_triple;
+use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
@@ -345,6 +345,19 @@ pub fn dh_first_diagnostic(in s: HostSession) -> ChunkSeq[u8] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.extend(in s.first.as_slice());
     text
+}
+
+// The libraries a standalone file declares for the host's `.vsys` target,
+// for a command that takes no `--target`.
+pub fn dh_standalone_library_texts(in source: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in source);
+    let no_target = ChunkSeq::new[u8]();
+    let selected = standalone_vsys_target(false, in no_target.as_slice());
+    match direct_inline_sources(in copy, in target_triple(selected).as_bytes()) {
+        Option::Some(texts) => texts,
+        Option::None => ChunkSeq::new[ChunkSeq[u8]](),
+    }
 }
 
 // Keep the libraries that a standalone file declares in `// @export vsys`
@@ -2789,8 +2802,12 @@ pub fn dh_retry_package_check(in s: HostSession) -> bool {
 }
 
 // A standalone file above the seed's aggregate budget still passes the
-// ordinary checker before a compiler report. It has no package imports.
-pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
+// ordinary checker before a compiler report. It has no package imports;
+// `libraries` are the ones its own directives declare.
+pub fn dh_lint_standalone_graph(
+    in source: Slice[u8],
+    in libraries: ChunkSeq[ChunkSeq[u8]],
+) -> bool {
     let text = match String::from_utf8(in source) {
         Option::Some(text) => text,
         Option::None => return false,
@@ -2799,10 +2816,38 @@ pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
     if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
         return false;
     }
+    if !libraries.is_empty() {
+        return libraries_check_clean(in libraries, in text.as_str(), in lowered.ast);
+    }
     let mut retry = false;
     match checked_all_for_graph(in text.as_str(), in lowered.ast, inout retry) {
         CheckedFields::Fields(count, _fields) => count == 0,
         CheckedFields::Declined(_reason) => retry,
+    }
+}
+
+// Whether a standalone file passes the Bridge lowering of its module against
+// `libraries` and the checker, without a diagnostic.
+fn libraries_check_clean(
+    in libraries: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    in module: Ast,
+) -> bool {
+    if bridge_declined(in libraries) != 0 {
+        return false;
+    }
+    let mut copy = ast_clone_in_heap(in module);
+    if let Option::Some(rewritten) = option_try_module(in source, in copy) {
+        copy = rewritten;
+    }
+    let lowered = match bridge_lower(in libraries, in source, sink copy) {
+        BridgeLowered::BridgeModule(a) => a,
+        _ => return false,
+    };
+    let mut retry = false;
+    match checked_all_for_graph(in source, in lowered, inout retry) {
+        CheckedFields::Fields(count, _fields) => count == 0,
+        CheckedFields::Declined(_reason) => false,
     }
 }
 
