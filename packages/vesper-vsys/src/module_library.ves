@@ -31,6 +31,11 @@
 //   length where C declares `n`. A length that several slices share, or that a
 //   type narrower than 64 bits holds, needs an error contract: the wrapper
 //   returns the error before the call when the lengths differ or do not fit.
+//
+// A variadic function takes its variadic arguments as ordinary parameters,
+// and the library declares `...` before them. An `errno` contract with
+// `zero_first` writes 0 to `errno` before the call, through two imports of the
+// C library.
 use self::module_check::reads_result;
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_eval::divide;
@@ -63,7 +68,7 @@ use self::module_ir::{
     type_at,
     variant_at,
 };
-use self::module_target::scalar_name;
+use self::module_target::{SysOs, SysTarget, scalar_name};
 use self::module_wire::{
     put_module_literal,
     put_wire_declaration,
@@ -105,6 +110,11 @@ const VALUE_LOCAL: Str = "value__";
 const CARRIER_FIELD: Str = "raw";
 const CARRIER_SUFFIX: Str = "__raw";
 const OPTION_PREFIX: Str = "option__";
+
+// The imports that write 0 to `errno`, which is a 4-byte `int`.
+const ERRNO_ADDRESS: Str = "errno_address__";
+const ERRNO_FILL: Str = "errno_fill__";
+const ERRNO_BYTES: u64 = 4;
 const EINVAL: Str = "22";
 const ERROR_INVALID_PARAMETER: Str = "87";
 
@@ -753,9 +763,6 @@ fn slice_total(in ir: SysModuleIr, fun: SysFun, index: u64) -> u64 {
 }
 
 fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
-    if fun.zero_first {
-        return false;
-    }
     // An error contract's wrapper converts neither a `c_bool32` nor a
     // `Validated` result.
     if fun.contract != SysErrorContract::YeTotal {
@@ -786,9 +793,42 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
     }
 }
 
+// Whether parameter `index` of `fun` is a variadic argument.
+fn is_variadic(fun: SysFun, index: u64) -> bool {
+    fun.variadic_from != SYS_NONE && index -% fun.params.start >= fun.variadic_from
+}
+
+// The type the library spells the argument of parameter `index` as, a value of
+// type `ty`. A variadic argument is a whole word, so a narrower integer is
+// passed as the word C promotes it to.
+fn argument_type(in ir: SysModuleIr, fun: SysFun, index: u64, ty: u64) -> Spelled {
+    let declared = library_type(in ir, ty);
+    if !is_variadic(fun, index) {
+        return declared;
+    }
+    match declared {
+        Spelled::SpInteger(scalar) => if element_bytes(scalar) == WIDEST_BYTES {
+            declared
+        } else if signed_scalar(scalar) {
+            Spelled::SpInteger(SysScalar::YcI64)
+        } else {
+            Spelled::SpInteger(SysScalar::YcU64)
+        },
+        _ => declared,
+    }
+}
+
+// Whether a variadic argument of type `ty` can be passed: C promotes a `float`
+// or a truth value to a type the library does not convert it to.
+fn promotes(in ir: SysModuleIr, ty: u64) -> bool {
+    match type_at(in ir, ty).kind {
+        SysTypeKind::YtFloat32 | SysTypeKind::YtBool => false,
+        _ => true,
+    }
+}
+
 fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
     let plain = fun.group == SYS_NONE
-        && fun.variadic_from == SYS_NONE
         && fun.slot_expr == SYS_NONE
         && !fun.optional
         && contract_mountable(in ir, fun);
@@ -814,6 +854,7 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
                     && refuses_calls(in ir, fun)),
             _ => true,
         };
+        let mountable = mountable && (!is_variadic(fun, i) || promotes(in ir, param.ty));
         if !mountable {
             return refuse_name(SysRefusal::YrUnsupportedFunction, param.span, param.name);
         }
@@ -894,8 +935,10 @@ fn put_library_parameter(
             put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
         Passing::PsHandle =>
             put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
-        Passing::PsValue =>
-            put_spelled(inout text_out, library_type(in ir, carrier_type(in ir, param.ty))),
+        Passing::PsValue => put_spelled(
+            inout text_out,
+            argument_type(in ir, fun, index, carrier_type(in ir, param.ty)),
+        ),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
@@ -904,7 +947,7 @@ fn put_library_parameter(
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
             put(inout text_out, "]");
         },
-        _ => put_spelled(inout text_out, library_type(in ir, param.ty)),
+        _ => put_spelled(inout text_out, argument_type(in ir, fun, index, param.ty)),
     }
 }
 
@@ -927,6 +970,9 @@ fn put_library_function(
         let param = param_at(in ir, i);
         if i != fun.params.start {
             put(inout text_out, ", ");
+        }
+        if i -% fun.params.start == fun.variadic_from {
+            put(inout text_out, "..., ");
         }
         put_library_parameter(inout text_out, in ir, fun, i, in module);
     }
@@ -951,6 +997,56 @@ fn put_library_function(
         put(inout text_out, " errno");
     }
     put(inout text_out, ";\n");
+}
+
+// The C library's function that answers the address of `errno`, or no name
+// for a target that has none.
+fn errno_symbol(target: SysTarget) -> Str {
+    match target.os {
+        SysOs::YoLinux => "__errno_location",
+        SysOs::YoMacos | SysOs::YoFreebsd => "__error",
+        SysOs::YoWindows => "_errno",
+        SysOs::YoWasip2 | SysOs::YoBare => "",
+    }
+}
+
+fn clears_errno(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if fun_at(in ir, i).zero_first {
+            return true;
+        }
+    }
+    false
+}
+
+// The two imports a `zero_first` wrapper writes 0 to `errno` with.
+fn put_errno_imports(inout text_out: ChunkSeq[u8], target: SysTarget) eff [Fail[ModuleError]] {
+    let symbol = errno_symbol(target);
+    if symbol.len() == 0 {
+        return refuse(SysRefusal::YrUnsupportedLink, no_span());
+    }
+    put(inout text_out, "    @link_name(\"");
+    put(inout text_out, symbol);
+    put(inout text_out, "\") fn ");
+    put(inout text_out, ERRNO_ADDRESS);
+    put(inout text_out, "() -> ForeignVal[u64];\n    @link_name(\"memset\") fn ");
+    put(inout text_out, ERRNO_FILL);
+    put(inout text_out, "(address: u64, byte: i32, size: u64) -> ForeignVal[u64];\n");
+}
+
+// Writes 0 to `errno`, right before the call it is read after.
+fn put_errno_clear(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, "    let _ = ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_FILL);
+    put(inout text_out, "(");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_ADDRESS);
+    put(inout text_out, "(), 0, ");
+    put_number(inout text_out, ERRNO_BYTES);
+    put(inout text_out, ");\n");
 }
 
 // Whether a function returns a `Validated` of the `enum` at `item`.
@@ -1170,6 +1266,17 @@ fn put_carriers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
     }
 }
 
+fn signed_scalar(scalar: SysScalar) -> bool {
+    match scalar {
+        SysScalar::YcI8
+        | SysScalar::YcI16
+        | SysScalar::YcI32
+        | SysScalar::YcI64
+        | SysScalar::YcIsize => true,
+        _ => false,
+    }
+}
+
 // The value of a sentinel as a literal of the carrier `scalar`, which may be
 // written signed or unsigned.
 fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
@@ -1184,15 +1291,7 @@ fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) 
     } else {
         value.magnitude & mask
     };
-    let signed = match scalar {
-        SysScalar::YcI8
-        | SysScalar::YcI16
-        | SysScalar::YcI32
-        | SysScalar::YcI64
-        | SysScalar::YcIsize => true,
-        _ => false,
-    };
-    if signed && bits > (mask >> 1) {
+    if signed_scalar(scalar) && bits > (mask >> 1) {
         put(inout text_out, "-");
         put_number(inout text_out, (0 -% bits) & mask);
     } else {
@@ -1401,7 +1500,7 @@ fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysF
 }
 
 // The library of the module `module`: empty when it declares no function.
-pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
+pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> ChunkSeq[u8]
     eff [Fail[ModuleError]] {
     let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if ir.funs.is_empty() {
@@ -1438,6 +1537,9 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
         let fun = fun_at(in ir, i);
         check_function(in ir, fun);
         put_library_function(inout text_out, in ir, fun, in module);
+    }
+    if clears_errno(in ir) {
+        put_errno_imports(inout text_out, target);
     }
     put(inout text_out, "}\n");
     text_out
@@ -1497,7 +1599,8 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsValue => {
                 let ty = carrier_type(in ir, param.ty);
                 let from = wrapper_type(in ir, ty);
-                let converted = put_conversion(inout text_out, from, library_type(in ir, ty));
+                let to = argument_type(in ir, fun, i, ty);
+                let converted = put_conversion(inout text_out, from, to);
                 put_carrier_local(inout text_out, in ir, param.name);
                 if converted {
                     put(inout text_out, ")");
@@ -1508,7 +1611,8 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsEnum | Passing::PsFlags => {
                 let node = type_at(in ir, param.ty);
                 let from = Spelled::SpInteger(carrier_repr(carrier(in ir, node.item)));
-                let converted = put_conversion(inout text_out, from, library_type(in ir, param.ty));
+                let to = argument_type(in ir, fun, i, param.ty);
+                let converted = put_conversion(inout text_out, from, to);
                 put_name(inout text_out, in ir, param.name);
                 put(
                     inout text_out,
@@ -1524,7 +1628,7 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             },
             _ => {
                 let from = wrapper_type(in ir, param.ty);
-                let to = library_type(in ir, param.ty);
+                let to = argument_type(in ir, fun, i, param.ty);
                 let converted = put_conversion(inout text_out, from, to);
                 put_name(inout text_out, in ir, param.name);
                 if converted {
@@ -1775,6 +1879,9 @@ fn put_checked_body(
     } else {
         RESULT_LOCAL
     };
+    if fun.zero_first {
+        put_errno_clear(inout text_out, in module);
+    }
     put(inout text_out, "    let ");
     if reads_errno(fun.contract) {
         put(inout text_out, "(");
