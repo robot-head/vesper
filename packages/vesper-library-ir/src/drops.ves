@@ -277,6 +277,11 @@ pub struct Dx {
     handles: ChunkSeq[u32],
     // Returned states, for `take_state`.
     spare: ChunkSeq[St],
+    // The words of the exit states, and the buffer `pack_exits` copies the
+    // live ones to. They grow with the largest function, so they stay out of
+    // the shared pool, where every vector would come to that size.
+    exits: ChunkSeq[u64],
+    packed: ChunkSeq[u64],
 }
 
 const ASKED_NO: u8 = 1;
@@ -2011,6 +2016,65 @@ fn set_flag(inout s: ChunkSeq[u8], i: u64, x: bool) {
 
 // `elaborate_owned`: the plan, or false when the slot states reach no
 // fixed point (or the entry block has a predecessor).
+// Exit-state words that may be dead before `pack_exits` runs, beyond as many
+// as are live.
+const EXIT_SLACK: u64 = 65536;
+
+// Drop the exit states that no block still reads. Block `b` holds
+// ex[xa..xa+xn], and `readers` counts the edges still to be joined from it.
+fn pack_exits(
+    inout ex: ChunkSeq[u64],
+    inout packed: ChunkSeq[u64],
+    inout xa: ChunkSeq[u64],
+    in xn: ChunkSeq[u64],
+    in readers: ChunkSeq[u64],
+) {
+    packed.clear();
+    for b in 0..xa.len() {
+        if u64_at(in readers, b) == 0 {
+            continue;
+        }
+        let from = u64_at(in xa, b);
+        let moved = xa.try_set(b, packed.len());
+        for k in 0..u64_at(in xn, b) {
+            packed.push(u64_at(in ex, add(from, k)));
+        }
+    }
+    swap(inout ex, inout packed);
+}
+
+// Drop the path components a block's walk added after `mark`, but for those
+// of the drops planned since `first`.
+fn keep_planned_paths(
+    inout ar: ChunkSeq[u32],
+    mark: u64,
+    inout paths: ChunkSeq[PRef],
+    first: u64,
+    inout scratch: ChunkSeq[u64],
+) {
+    scratch.clear();
+    for i in first..paths.len() {
+        let path = pref_at(in paths.as_slice(), i);
+        if path.a >= mark {
+            for j in 0..path.n {
+                scratch.push(w(comp(in ar, path, j)));
+            }
+        }
+    }
+    ar.truncate(mark);
+    let mut from: u64 = 0;
+    for i in first..paths.len() {
+        let path = pref_at(in paths.as_slice(), i);
+        if path.a >= mark {
+            let kept = paths.try_set(i, PRef { a: ar.len(), n: path.n });
+            for j in 0..path.n {
+                ar.push(n32(u64_at(in scratch, add(from, j))));
+            }
+            from = add(from, path.n);
+        }
+    }
+}
+
 fn elaborate_owned(
     inout t: Types,
     inout names: Names,
@@ -2119,8 +2183,12 @@ fn elaborate_owned(
     let mut have = take_vector[u8](inout t.work.bytes);
     let mut diverged = take_vector[u8](inout t.work.bytes);
     let mut words = take_vector[u64](inout t.work.words);
-    // per block: its exit state's words, at ex[xa..xa+xn]
-    let mut ex = take_vector[u64](inout t.work.words);
+    // per block: its exit state's words, at ex[xa..xa+xn], and the edges to
+    // blocks that have still to read them
+    let mut ex = ChunkSeq::new[u64]();
+    swap(inout ex, inout dx.exits);
+    ex.clear();
+    let mut readers = take_vector[u64](inout t.work.words);
     let mut states = ChunkSeq::new[St]();
     let mut xa = take_vector[u64](inout t.work.words);
     let mut xn = take_vector[u64](inout t.work.words);
@@ -2129,9 +2197,14 @@ fn elaborate_owned(
         diverged.push(0);
         xa.push(0);
         xn.push(0);
+        readers.push(0);
     }
+    // The words of the states that `readers` keeps.
+    let mut held: u64 = 0;
+    let ar_mark = cx.ar.len();
     for pass in 0..DROP_FIXPOINT_LIMIT {
         plan = plan_new();
+        cx.ar.truncate(ar_mark);
         let mut changed = false;
         for oi in 0..order.len() {
             let b = u64_at(in order, oi);
@@ -2157,6 +2230,8 @@ fn elaborate_owned(
                     live_preds.push(u64_at(in visited, i));
                 }
             }
+            let path_mark = cx.ar.len();
+            let first_drop = plan.path.len();
             load_states(in ex, in xa, in live_preds, inout cx.ar, inout dx.spare, inout states);
             let mut s = entry_slots(
                 inout t,
@@ -2207,14 +2282,40 @@ fn elaborate_owned(
                     }
                 }
             }
+            set_flag(inout diverged, b, div);
+            if acyclic {
+                // This block was the reader of each edge into it.
+                for k in 0..pred_count(in cx, b) {
+                    let pb = pred_of(in cx, b, k);
+                    let left = u64_at(in readers, pb);
+                    if left != 0 {
+                        let counted = readers.try_set(pb, left -% 1);
+                        if left == 1 {
+                            held = held -% u64_at(in xn, pb);
+                        }
+                    }
+                }
+            }
             if !same {
                 changed = true;
+                if u64_at(in readers, b) != 0 {
+                    held = held -% u64_at(in xn, b);
+                }
+                // A loop's blocks are read again by every pass.
+                let reading = if acyclic { succ_count(in cx, b) } else { 1 };
+                let kept = readers.try_set(b, reading);
+                let placed = xa.try_set(b, ex.len());
+                let sized = xn.try_set(b, words.len());
+                if reading != 0 {
+                    ex.extend(in words.as_slice());
+                    held = add(held, words.len());
+                }
+                if ex.len() > add(add(held, held), EXIT_SLACK) {
+                    pack_exits(inout ex, inout dx.packed, inout xa, in xn, in readers);
+                }
             }
-            set_flag(inout diverged, b, div);
             set_flag(inout have, b, true);
-            let ok = xa.try_set(b, ex.len());
-            let ok2 = xn.try_set(b, words.len());
-            ex.extend(in words.as_slice());
+            keep_planned_paths(inout cx.ar, path_mark, inout plan.path, first_drop, inout words);
             return_state(inout dx.spare, sink s);
             loop {
                 match states.pop() {
@@ -2228,7 +2329,8 @@ fn elaborate_owned(
         if !changed || acyclic {
             return_vector[u64](inout t.work.words, sink xn);
             return_vector[u64](inout t.work.words, sink xa);
-            return_vector[u64](inout t.work.words, sink ex);
+            return_vector[u64](inout t.work.words, sink readers);
+            swap(inout ex, inout dx.exits);
             return_vector[u64](inout t.work.words, sink words);
             return_vector[u8](inout t.work.bytes, sink diverged);
             return_vector[u8](inout t.work.bytes, sink have);
@@ -2240,7 +2342,8 @@ fn elaborate_owned(
     }
     return_vector[u64](inout t.work.words, sink xn);
     return_vector[u64](inout t.work.words, sink xa);
-    return_vector[u64](inout t.work.words, sink ex);
+    return_vector[u64](inout t.work.words, sink readers);
+    swap(inout ex, inout dx.exits);
     return_vector[u64](inout t.work.words, sink words);
     return_vector[u8](inout t.work.bytes, sink diverged);
     return_vector[u8](inout t.work.bytes, sink have);
@@ -2761,6 +2864,8 @@ pub fn fail_exit_drops(
         collect_abort: true,
         handles: ChunkSeq::new[u32](),
         spare: ChunkSeq::new[St](),
+        exits: ChunkSeq::new[u64](),
+        packed: ChunkSeq::new[u64](),
     };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
@@ -2878,6 +2983,8 @@ pub fn handle_drop_plan(
         collect_abort: false,
         handles: owned,
         spare: ChunkSeq::new[St](),
+        exits: ChunkSeq::new[u64](),
+        packed: ChunkSeq::new[u64](),
     };
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
@@ -2965,6 +3072,8 @@ pub fn elaborate_drops(
         collect_abort: false,
         handles: ChunkSeq::new[u32](),
         spare: ChunkSeq::new[St](),
+        exits: ChunkSeq::new[u64](),
+        packed: ChunkSeq::new[u64](),
     };
     let nf = p.fn_count();
     // check every function first: a refusal leaves `p` unchanged
