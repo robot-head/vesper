@@ -987,6 +987,13 @@ pub const INST_EXIT_JOIN: u64 = 155;
 // `Source::read`). Extra words: 16-word `SessionOpSpec` payload; optional
 // operand 0 is the `inout` buffer pointer when `has_buffer` is 1.
 pub const INST_SESSION_PARK: u64 = 156;
+// A mark of the native thread split around an arm of `Pulse::scope`: its
+// operands are the mark, or 0 for none, and the scope it brackets.
+pub const INST_FORK_MARK: u64 = 165;
+const FORK_MARK_NONE: u64 = 0;
+const FORK_MARK_BEGIN: u64 = 1;
+const FORK_MARK_MID: u64 = 2;
+const FORK_MARK_END: u64 = 3;
 
 pub copy struct SessionOpSpec {
     op_sym: u32,
@@ -6230,6 +6237,19 @@ impl Gen {
         ok
     }
 
+    // The mark that the call of `name` is, or `FORK_MARK_NONE`.
+    fn fork_mark_of(in self, name: u32) -> u64 {
+        if name == self.ops.fork_begin {
+            FORK_MARK_BEGIN
+        } else if name == self.ops.fork_mid {
+            FORK_MARK_MID
+        } else if name == self.ops.fork_end {
+            FORK_MARK_END
+        } else {
+            FORK_MARK_NONE
+        }
+    }
+
     fn plan_inst(
         inout self,
         in h: Header,
@@ -6242,6 +6262,25 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
+        if i.op == Op::Call {
+            let mark = self.fork_mark_of(n32(self.program.op(i.a)));
+            if mark != FORK_MARK_NONE {
+                // A session schedules its own fibers.
+                ops.push(
+                    if self.session_active {
+                        FORK_MARK_NONE
+                    } else {
+                        mark
+                    }
+                );
+                ops.push(i.s0);
+                append_inst_header(INST_FORK_MARK, 0, 0, source_location(i.s0, i.s1), inout o);
+                append_operands(in ops, inout o);
+                // Emitted with no callee word, as a builtin is.
+                builtin_calls.push(call);
+                return true;
+            }
+        }
         let dest = self.body_value(in h, widen_u64(i.dest));
         if dest == NONE64 {
             self.why = why_of(WHY_INST_DEST, widen_u64(i.op));
