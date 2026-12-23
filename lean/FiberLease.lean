@@ -1187,101 +1187,190 @@ private def containsSublist [BEq α] (haystack needle : List α) : Bool :=
 
 namespace Vesper.FiberLease.IocpGuard
 
-/-! A stale-completion guard for an I/O completion port driver: which key a
-    packet for request `expectedId` must carry, and the checks that reject a
-    packet whose slot or key does not belong to it. These theorems are about
-    this model only. They are not yet tied to code, because the Windows driver
-    matches a packet by its request block alone (issue 9596). -/
+/-! The Windows driver's stale-completion guard, read from
+    `packages/vesper-pulse/src-windows/iocp_packet.ves`, and the sites of
+    `iocp_driver.ves` that use it: the check in `complete`, the key of each
+    posted packet and the key a handle is bound with. -/
+
+def packetSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_packet.ves"
+    "pub const KEY_KERNEL" "key == iocp_posted_key(id)"
+
+def completeSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn complete(" "if r.state == STATE_SOCKET {"
+
+def postSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves" "fn post(" "if rc == 0"
+
+def offloadSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn offload(inout" "Result::Ok(index)"
+
+def workerSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn offload_entry(" "fn idle_offloader("
+
+def bindSource : List UInt8 :=
+  ves_bytes "../packages/vesper-pulse/src-windows/iocp_driver.ves"
+    "fn bind_locked(" "fn release_binding("
 
 structure GuardSpec where
-  keyKernel : Nat
-  postedShift : Nat
-  maxRequestIdBits : Nat
-  checksSlotId : Bool
-  checksMaxId : Bool
-  checksKernelKey : Bool
-  checksPostedKey : Bool
+  keyKernel : UInt64
+  postedShift : UInt64
+  kernelWaits : Bool
+  postedWaits : Bool
+  dropsUnmatched : Bool
+  postsIdKey : Bool
+  bindsKernelKey : Bool
   deriving DecidableEq
 
-def expectedGuard : GuardSpec :=
-  ⟨1, 1, 63, true, true, true, true⟩
+def parseGuard (packet complete post offload worker bind : List String) : Option GuardSpec := do
+  let keyKernel ←
+    if containsSublist packet ["pub", "const", "KEY_KERNEL:", "u64", "=", "1;"] then some 1
+    else none
+  let postedShift ←
+    if containsSublist packet ["const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"] then some 1
+    else if containsSublist packet ["const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"] then some 0
+    else none
+  guard (containsSublist packet ["fn", "iocp_posted_key(id:", "u64)", "->", "u64", "{",
+    "id", "<<", "KEY_POSTED_SHIFT", "}"])
+  let kernelWaits := containsSublist packet ["if", "expects_kernel", "{",
+    "key", "==", "KEY_KERNEL", "&&", "!still_pending", "}"]
+  let postedWaits := containsSublist packet ["else", "{", "key", "==", "iocp_posted_key(id)"]
+  let dropsUnmatched :=
+    containsSublist complete ["let", "i", "=", "index_of_block(in", "d,", "block);"] &&
+    containsSublist complete ["let", "expects_kernel", "=", "r.state", "==", "STATE_KERNEL", "||",
+      "r.state", "==", "STATE_SOCKET;"] &&
+    containsSublist complete ["let", "still_pending", "=", "r.state", "==", "STATE_KERNEL", "&&",
+      "read_word(r.block)", "==", "STATUS_PENDING;"] &&
+    containsSublist complete ["if", "!iocp_packet_matches(key,", "expects_kernel,", "r.id.bits,",
+      "still_pending)", "{", "return", "0;", "}"]
+  let postsIdKey :=
+    containsSublist post ["let", "key", "=", "iocp_posted_key(id.bits);"] &&
+    containsSublist offload ["write_word(o.job", "+%", "JOB_KEY,", "iocp_posted_key(r.id.bits));"] &&
+    containsSublist worker ["let", "key", "=", "read_word(job", "+%", "JOB_KEY);", "let", "_", "=",
+      "PulseSys::PostQueuedCompletionStatus(port,", "0,", "key,", "overlapped);"]
+  let bindsKernelKey := containsSublist bind
+    ["PulseSys::CreateIoCompletionPort(file,", "d.port,", "KEY_KERNEL,", "0);"]
+  return ⟨keyKernel, postedShift, kernelWaits, postedWaits, dropsUnmatched, postsIdKey,
+    bindsKernelKey⟩
 
-def keyKernel : Nat := expectedGuard.keyKernel
+def expectedGuard : GuardSpec := ⟨1, 1, true, true, true, true, true⟩
 
-def maxRequestId : Nat := 2 ^ expectedGuard.maxRequestIdBits - 1
+def parseDriver (packet : List String) : Option GuardSpec :=
+  parseGuard packet (splitTokens completeSource) (splitTokens postSource)
+    (splitTokens offloadSource) (splitTokens workerSource) (splitTokens bindSource)
 
-def postedKey (id : UInt64) : Nat := id.toNat <<< expectedGuard.postedShift
+theorem iocp_guard_decoded : parseDriver (splitTokens packetSource) = some expectedGuard := by
+  decide +kernel
 
-def packetMatches (g : GuardSpec) (key : Nat) (expectsKernel : Bool)
-    (expectedId slotId : UInt64) : Bool :=
-  let slotOk := !g.checksSlotId || (slotId == expectedId)
-  let boundOk := !g.checksMaxId || (expectedId.toNat ≤ 2 ^ g.maxRequestIdBits - 1)
-  let keyOk :=
-    if expectsKernel then
-      !g.checksKernelKey || (key == g.keyKernel)
-    else
-      !g.checksPostedKey || (key == (expectedId.toNat <<< g.postedShift))
-  slotOk && boundOk && keyOk
+-- Mutation controls: a kernel packet accepted while its operation is pending,
+-- and a posted key that equals the kernel's for request zero.
+theorem iocp_guard_mutation_rejected :
+    parseDriver ((splitTokens packetSource).replace "!still_pending" "still_pending") ≠
+      some expectedGuard := by
+  decide +kernel
+
+theorem iocp_guard_shift_rejected :
+    parseDriver ((splitTokens packetSource).map fun word => if word == "1;" then "0;" else word) ≠
+      some expectedGuard := by
+  decide +kernel
+
+def keyKernel : UInt64 := expectedGuard.keyKernel
+
+-- The ids whose posted keys are distinct.
+def maxRequestId : Nat := 2 ^ 63 - 1
+
+def postedKey (id : UInt64) : UInt64 := id <<< expectedGuard.postedShift
+
+def packetMatches (key : UInt64) (expectsKernel : Bool) (id : UInt64) (stillPending : Bool) :
+    Bool :=
+  if expectsKernel then key == keyKernel && !stillPending else key == postedKey id
+
+theorem iocp_posted_key_toNat (id : UInt64) : (postedKey id).toNat = id.toNat * 2 % 2 ^ 64 := by
+  simp [postedKey, expectedGuard, UInt64.toNat_shiftLeft, Nat.shiftLeft_eq]
 
 theorem iocp_key_kind_disjoint (id : UInt64) : postedKey id ≠ keyKernel := by
-  simp only [postedKey, keyKernel, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one]
+  intro h
+  have same := congrArg UInt64.toNat h
+  have one : keyKernel.toNat = 1 := by decide
+  rw [iocp_posted_key_toNat, one] at same
   omega
 
 theorem iocp_posted_key_injective (a b : UInt64)
     (ha : a.toNat ≤ maxRequestId) (hb : b.toNat ≤ maxRequestId) :
     postedKey a = postedKey b → a = b := by
   intro h
-  simp only [postedKey, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one] at h
-  have hNat : a.toNat = b.toNat := by omega
-  exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat)
+  have same := congrArg UInt64.toNat h
+  rw [iocp_posted_key_toNat, iocp_posted_key_toNat] at same
+  unfold maxRequestId at ha hb
+  exact UInt64.toNat_inj.mp (by omega)
 
-theorem iocp_valid_packet_iff (key : Nat) (expectsKernel : Bool)
-    (expectedId slotId : UInt64) :
-    packetMatches expectedGuard key expectsKernel expectedId slotId = true ↔
-      slotId = expectedId ∧ expectedId.toNat ≤ maxRequestId ∧
-        (if expectsKernel then key = keyKernel else key = postedKey expectedId) := by
-  cases expectsKernel <;>
-    simp [packetMatches, expectedGuard, keyKernel, maxRequestId, postedKey, and_assoc] <;> intro _ _ <;> exact decide_eq_true_iff
+theorem iocp_valid_packet_iff (key : UInt64) (expectsKernel : Bool) (id : UInt64)
+    (stillPending : Bool) :
+    packetMatches key expectsKernel id stillPending = true ↔
+      (if expectsKernel then key = keyKernel ∧ stillPending = false else key = postedKey id) := by
+  cases expectsKernel <;> simp [packetMatches]
+
+-- A packet posted for an older request never completes the request that now
+-- has its block.
+theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel stillPending : Bool)
+    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
+    packetMatches (postedKey oldId) expectsKernel newId stillPending = false := by
+  cases expectsKernel
+  · simp only [packetMatches, Bool.false_eq_true, ↓reduceIte, beq_eq_false_iff_ne]
+    exact fun same => hNe (iocp_posted_key_injective oldId newId hOld hNew same)
+  · have other : (postedKey oldId == keyKernel) = false :=
+      beq_eq_false_iff_ne.mpr (iocp_key_kind_disjoint oldId)
+    simp [packetMatches, other]
+
+-- A kernel packet never completes a request whose operation is still in flight.
+theorem iocp_pending_kernel_packet_rejected (id : UInt64) :
+    packetMatches keyKernel true id true = false := by
+  simp [packetMatches]
 
 structure LiveSlot where
   ovAddr : Nat
   id : UInt64
-  slotId : UInt64
   expectsKernel : Bool
+  stillPending : Bool
   deriving DecidableEq
 
-def processPacket (g : GuardSpec) (table : List LiveSlot) (ovAddr key : Nat) :
+-- What `complete` does with a packet at a block: the request it completes and
+-- the requests left, or `none` when the packet is dropped.
+def processPacket (table : List LiveSlot) (ovAddr : Nat) (key : UInt64) :
     Option (UInt64 × List LiveSlot) :=
   match table.find? (fun s => s.ovAddr == ovAddr) with
   | none => none
   | some entry =>
-    if packetMatches g key entry.expectsKernel entry.id entry.slotId then
+    if packetMatches key entry.expectsKernel entry.id entry.stillPending then
       some (entry.id, table.filter (fun s => s.ovAddr != ovAddr))
     else
       none
 
-theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel : Bool)
-    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
-    packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId = false := by
-  cases hEq : packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId
-  · rfl
-  · exfalso
-    have hTrue := hEq
-    rw [iocp_valid_packet_iff] at hTrue
-    obtain ⟨_, _, hKey⟩ := hTrue
-    cases expectsKernel
-    · simp only [Bool.false_eq_true, ↓reduceIte] at hKey
-      exact hNe (iocp_posted_key_injective oldId newId hOld hNew hKey)
-    · simp only [↓reduceIte] at hKey
-      exact iocp_key_kind_disjoint oldId hKey
+-- Windows also queues a kernel packet for a read that fails at once with
+-- `ERROR_MORE_DATA`, a result the driver posts itself. This assumes, without
+-- proving it, the port's order: the kernel queues its packet during the
+-- `ReadFile` call, before the driver posts, so it is dequeued while the request
+-- it was issued for is still the one at the block.
+theorem iocp_early_kernel_packet_dropped (table : List LiveSlot) (ovAddr : Nat) (id : UInt64)
+    (stillPending : Bool)
+    (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
+      some ⟨ovAddr, id, false, stillPending⟩) :
+    processPacket table ovAddr keyKernel = none := by
+  have other : (keyKernel == postedKey id) = false :=
+    beq_eq_false_iff_ne.mpr (iocp_key_kind_disjoint id).symm
+  simp [processPacket, hEntry, packetMatches, other]
 
 theorem iocp_reused_slot_preserves_live_entry (table : List LiveSlot)
-    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel : Bool)
+    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel stillPending : Bool)
     (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
-      some ⟨ovAddr, newId, newId, expectsKernel⟩)
+      some ⟨ovAddr, newId, expectsKernel, stillPending⟩)
     (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
-    processPacket expectedGuard table ovAddr (postedKey oldId) = none := by
-  simp [processPacket, hEntry, iocp_stale_completion_rejected oldId newId expectsKernel hNe hOld hNew]
+    processPacket table ovAddr (postedKey oldId) = none := by
+  simp [processPacket, hEntry,
+    iocp_stale_completion_rejected oldId newId expectsKernel stillPending hNe hOld hNew]
 
 end Vesper.FiberLease.IocpGuard
 
