@@ -163,11 +163,11 @@ abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
 and function-object coercion after monomorphization: the checker refuses a
 closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). `FunctionalBehavior` proves facts about small
-models of partial prisms, fuelled folds and chunk contention isolation. Its
-statements on `inout` callback write-back, linear join balance and chunk merge
-density hold by their definitions and premises alone, so they show nothing
-about the compiler. `@vesper/lean-extract`,
+function's type parameters (`E0633`). `FunctionalBehavior` proves properties of
+small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
+token traces, chunk merge density and snapshot isolation. The models are written
+apart from the compiler, so they do not show that an implementation matches
+them. `@vesper/lean-extract`,
 `@vesper/place-ir` (`E0414`), `@vesper/ir-inline` and `@vesper/sugar`
 (`E0412`) hold functions for these rules that no compiler stage calls.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
