@@ -181,7 +181,7 @@ explicit capture clause is not parsed, and boxed capture sets in generic
 adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
 closure, and a writing closure passed through a function value, all of which
-`vesper run` executes.  `FunctionalBehavior` proves properties of
+`vesper run` executes. `FunctionalBehavior` proves properties of
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
