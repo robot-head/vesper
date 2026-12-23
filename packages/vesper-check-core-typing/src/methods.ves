@@ -12,6 +12,7 @@
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, default_type, substitute, vars_new};
 use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, w};
+use @vesper/check-data::world::mode_of;
 use self::exprs::{
     Arg,
     Ck,
@@ -177,6 +178,12 @@ const WIDE_NAME_COUNT: u64 = 24;
 pub copy struct Typed {
     handled: bool,
     ty: u32,
+}
+
+// Whether `ty` stays linear when the function's type parameters are affine.
+fn linear_without_parameters(in ck: Ck, ty: u32) -> bool {
+    let affine = ck.bounds.affine_parameters();
+    mode_of(in ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in affine) == TyMode::Linear
 }
 
 fn unhandled() -> Typed {
@@ -1259,12 +1266,21 @@ pub fn view_base(in ck: Ck, e: u32) -> u32 {
         for _ in 0..ck.exs.len() {
             let inner = ck.ex(base);
             if inner.kind != E_INDEX || inner.y == 0 {
-                return base;
+                // `v.as_slice()[a..b]` views `v`.
+                let viewed = view_receiver(in ck, base);
+                return if viewed != NONE32 { viewed } else { base };
             }
             base = inner.x;
         }
         return NONE32;
     }
+    view_receiver(in ck, e)
+}
+
+// The receiver of `v.as_slice()`, `v.as_slice_mut()` or `s.as_bytes()`, else
+// NONE32.
+fn view_receiver(in ck: Ck, e: u32) -> u32 {
+    let ex = ck.ex(e);
     if ex.kind != E_CALL || ex.n != 0 {
         return NONE32;
     }
@@ -1533,8 +1549,12 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         noncopy_read(inout ck, elem_ty, ex);
     }
     // A type parameter's elements are dropped as the instance's are: its
-    // default mode is linear only because nothing is known of it.
-    let generic_element = elem_known && ck.bounds.has(ck.ctx.types.node(elem_ty).name);
+    // default mode is linear only because nothing is known of it. The same
+    // holds for a type that is linear only through such a parameter (`Slot[T]`).
+    let generic_element = elem_known
+        && drops_elements
+        && elem_mode == TyMode::Linear
+        && !linear_without_parameters(in ck, elem_ty);
     let misuse = elem_known
         && ((copies && elem_mode != TyMode::Copy)
             || (drops_elements && elem_mode == TyMode::Linear && !generic_element));
