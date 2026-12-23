@@ -163,10 +163,14 @@ abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
 and function-object coercion after monomorphization: the checker refuses a
 closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). For lent closures (`[T-LentAbs]`), the
+function's type parameters (`E0633`). `vesper run`, `vesper test` and
+`vesper build` compile function objects written in a program's root module,
+and refuse an object type that holds itself, as when a closure captures a
+function object of its own signature. `vesper run` also refuses them in a
+module with generators or `dyn Trait` objects. For lent closures
+(`[T-LentAbs]`), the
 checker judges capture overlap by root binding rather than by field path, the
-explicit capture clause is not parsed, the literal passed to a `sink` callback
-owns its captures instead of borrowing them, and boxed capture sets in generic
+explicit capture clause is not parsed, and boxed capture sets in generic
 adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
 closure, and a writing closure passed through a function value, all of which
