@@ -38,6 +38,7 @@ use @vesper/check-core-typing::exprs::{
     takes_value,
 };
 use @vesper/check-core-typing::methods::{
+    borrows_source_operand,
     builtin_receiver_pass,
     inherent_index,
     is_method,
@@ -293,6 +294,9 @@ copy struct Write {
     // A builtin receiver counted as written only because `receiver_pass` is
     // conservative: the operation itself reads it (`builtin_receiver_pass`).
     assumed: bool,
+    // The projection of the parameter the place is lent to, as an index of
+    // `Projections`: the loan covers its declared paths only. NONE64 else.
+    projection: u64,
 }
 
 // A sequence place (a name or a field path) a `for` iterates, whose body
@@ -542,6 +546,9 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
     }
     if callee.kind == E_FIELD {
         let receiver = ex_type(in ck, callee.x);
+        if receiver != NONE32 && borrows_source_operand(in ck, receiver, callee.y, ex.n, i) {
+            return P_IN;
+        }
         return method_pass_on(inout ck, callee.y, i +% 1, receiver);
     }
     if callee.kind == E_NAME {
@@ -2763,10 +2770,10 @@ fn disjoint_match_arg(
     true
 }
 
-// Whether `arg` calls a function that returns a copy keeping no view and
-// every argument of it that names the lent binding is another field of it
-// (`n.props.push(init_props(c, inout n.flags))`): those loans end before the
-// reserved receiver activates.
+// Whether `arg` calls a function that returns a value keeping no view and
+// every argument of it that names the lent binding is another field of it, or
+// such a call itself (`n.props.push(init_props(c, inout n.flags))`): those
+// loans end before the reserved receiver activates.
 fn disjoint_function_arg(
     inout ck: Ck,
     in uses: NameUses,
@@ -2779,7 +2786,6 @@ fn disjoint_function_arg(
     let callee = ck.ex(arg.x);
     if root == NONE32
         || ty == NONE32
-        || mode_at(in ck, ty, arg.start) != TyMode::Copy
         || borrows_view(in ck, arg_id)
         || indexed_name_inside(in ck, in uses, root, callee.start, callee.end)
     {
@@ -2793,6 +2799,7 @@ fn disjoint_function_arg(
         let x = ck.ex(inner.expr);
         if indexed_name_inside(in ck, in uses, root, x.start, x.end)
             && !disjoint_field_arg(inout ck, in uses, receiver_id, x, inner.expr)
+            && !disjoint_method_arg(inout ck, in uses, receiver_id, x, inner.expr)
         {
             return false;
         }
@@ -3029,6 +3036,7 @@ fn call_conflicts(
                 site: root_site(in ck, callee.x),
                 assumed: builtin_receiver_pass(in ck, ex_type(in ck, callee.x), callee.y, ex.n)
                     == P_IN,
+                projection: NONE64,
             });
             if root != NONE32 {
                 let receiver = ck.ex(callee.x);
@@ -3111,6 +3119,11 @@ fn call_conflicts(
             moved: false,
             site,
             assumed: false,
+            projection: if a.kind == E_NAME && a.y == 0 {
+                argument_projection(in ck, in proj, e, i)
+            } else {
+                NONE64
+            },
         });
         if root == NONE32 {
             continue;
@@ -3915,6 +3928,21 @@ fn loop_spans(in ck: Ck, e: u32) -> u64 {
     NONE64
 }
 
+// Whether no path the projection `pi` declares overlaps the field place
+// `place`: a binding lent to such a parameter keeps `place` to the caller.
+fn lends_elsewhere(in ck: Ck, in proj: Projections, pi: u64, place: u32) -> bool {
+    let mut fields = ChunkSeq::new[u32]();
+    if field_chain(in ck, place, inout fields) == NONE32 || fields.is_empty() {
+        return false;
+    }
+    for k in 0..path_count(in proj, pi) {
+        if overlaps(in declared_path(in proj, pi, k), in fields) {
+            return false;
+        }
+    }
+    true
+}
+
 // The writes, `inout` loans and moves of a sequence place in the body of the
 // `for` that iterates it (E0301 each, at the place the body names). Other
 // mentions of an overlapping place must be reads; a move, an assignment or a
@@ -3922,6 +3950,7 @@ fn loop_spans(in ck: Ck, e: u32) -> u64 {
 fn loop_place_findings(
     inout ck: Ck,
     in place: LoopPlace,
+    in proj: Projections,
     in writes: Slice[Write],
     in borrowed: ChunkSeq[u8],
     inout found: ChunkSeq[FailUnwind],
@@ -3933,6 +3962,7 @@ fn loop_place_findings(
     let checked = loop_place_findings_with_buffers(
         in ck,
         in place,
+        in proj,
         in writes,
         in borrowed,
         inout found,
@@ -3951,6 +3981,7 @@ fn loop_place_findings(
 fn loop_place_findings_with_buffers(
     in ck: Ck,
     in place: LoopPlace,
+    in proj: Projections,
     in writes: Slice[Write],
     in borrowed: ChunkSeq[u8],
     inout found: ChunkSeq[FailUnwind],
@@ -3997,6 +4028,8 @@ fn loop_place_findings_with_buffers(
             continue;
         }
         let mut write = false;
+        // Lent to a parameter projected onto other fields.
+        let mut spared = false;
         for k in 0..moves.len() {
             let wr = match moves.try_get(k) {
                 Option::Some(x) => x,
@@ -4015,8 +4048,17 @@ fn loop_place_findings_with_buffers(
                 Option::None => continue,
             };
             if name.start >= wr.start && name.end <= wr.end {
-                write = true;
+                if wr.projection != NONE64
+                    && lends_elsewhere(in ck, in proj, wr.projection, place.place)
+                {
+                    spared = true;
+                } else {
+                    write = true;
+                }
             }
+        }
+        if spared && !write {
+            continue;
         }
         if write {
             let at = ck.ex(mention);
@@ -4888,7 +4930,10 @@ fn reach_bound(in ck: Ck, e: u32, end: u64) -> u64 {
         if x.kind == E_CLOSURE || x.kind == E_HANDLE {
             return end;
         }
-        if x.kind == E_RETURN && x.end < bound {
+        // A `raise` around the move ends the function as a `return` does.
+        if (x.kind == E_RETURN || (x.kind == E_CALL && raises_out(in ck, wrapping_u32(i))))
+            && x.end < bound
+        {
             bound = x.end;
         }
         // The bounds of a `for` are evaluated once, before its body repeats.
@@ -5011,6 +5056,22 @@ fn block_leaves_after(in ck: Ck, e: u32, block: u32) -> u64 {
 // The conflicts of a move other than a later access of the binding: an
 // earlier access in a call around it, or a loop or closure the binding is
 // not bound in.
+// Where the argument of `call` holding `moved` starts, or `moved` itself when
+// no argument holds it.
+fn argument_start(in ck: Ck, call: Ex, moved: Ex) -> u64 {
+    for i in 0..widen_u64(call.n) {
+        let arg = arg_at(in ck, widen_u64(call.a) +% i);
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(arg.expr);
+        if x.start <= moved.start && moved.end <= x.end {
+            return x.start;
+        }
+    }
+    moved.start
+}
+
 fn move_blocked(
     in ck: Ck,
     e: u32,
@@ -5043,8 +5104,18 @@ fn move_blocked(
             continue;
         }
         // An earlier closure argument borrows its whole captured binding.
+        // What the moved value's own argument reads first is no loan of this
+        // call: `f(Out { found: !s.is_empty(), s })`.
         if around.kind == E_CALL
-            && (names_binding_overlapping(in ck, root, site, around.start, moved.start, moved, e)
+            && (names_binding_overlapping(
+                in ck,
+                root,
+                site,
+                around.start,
+                argument_start(in ck, around, moved),
+                moved,
+                e,
+            )
                 || captured_later(in ck, root, around.start, moved.start))
         {
             return true;
@@ -6171,6 +6242,7 @@ pub fn maybe_ownership_error(
                     moved: false,
                     site: root_site(in ck, ex.x),
                     assumed: false,
+                    projection: NONE64,
                 });
             }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
@@ -6461,6 +6533,7 @@ pub fn maybe_ownership_error(
                 moved: true,
                 site,
                 assumed: false,
+                projection: NONE64,
             });
         }
     }
@@ -6508,6 +6581,7 @@ pub fn maybe_ownership_error(
         if !loop_place_findings(
             inout ck,
             in place,
+            in proj,
             in writes.as_slice(),
             in borrowed,
             inout found,
