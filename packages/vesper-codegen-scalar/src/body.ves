@@ -52,7 +52,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::World;
-use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
+use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/codegen-seq::{
@@ -164,6 +164,7 @@ use super::refusals::{
     WHY_CAPTURES,
     WHY_DROP_SLOTS,
     WHY_FIELD_HOME,
+    WHY_HELD_CAPTURE,
     WHY_INST_ARM,
     WHY_INST_DEST,
     WHY_INST_LANE,
@@ -956,15 +957,17 @@ pub const INST_FN_ARGS: u64 = 167;
 // operands are the value, a record's address, and the arguments. The one word
 // is the result's lane.
 pub const INST_VALUE_CALL: u64 = 166;
-// An `Op::Data` of a struct that takes function values: each is a record in
-// static data, the code's address alone, and the instruction that builds the
-// struct stores that address. The words are those of `INST_FN_ARGS`.
+// An `Op::Data` of a struct that takes function values: each is a record of
+// `FN_FIELD_WORDS` words, the code's address and then the captured words, and
+// the instruction that builds the struct copies it into the field. The words
+// are those of `INST_FN_ARGS`.
 pub const INST_FN_FIELDS: u64 = 168;
+// The captured words a struct field's record holds, and its size.
+const FN_FIELD_CAPTURES: u64 = FN_FIELD_WORDS -% 1;
+const FN_FIELD_BYTES: u64 = FN_FIELD_WORDS *% 8;
 // What an `INST_FN_ARGS` argument names.
 const RECORD_CLOSURE: u64 = 0;
 const RECORD_FUNCTION: u64 = 1;
-// Where a record's entry holds how many captures it takes.
-const RECORD_CAPTURES_AT: u64 = 2;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
@@ -2034,7 +2037,12 @@ impl Gen {
             let start = wrapping_u64(widen_i64(lf.offset));
             let size = widen_u64(self.layouts.node(lf.layout).size);
             let vt = n32(u64_at(in h.vty, u64_at(in ops, k)));
-            if self.body_lane(vt) == LANE_PRODUCT {
+            // A function stored in a field is its record, copied whole.
+            let value_ty = default_type(inout self.ctx.types, vt);
+            if self.body_lane(vt) == LANE_PRODUCT
+                || (self.ctx.types.node(value_ty).kind == TyKind::Fn
+                    && self.fn_field_layout(lf.layout))
+            {
                 if size % WORD_BYTES != 0 {
                     ok = false;
                     break;
@@ -3190,6 +3198,80 @@ impl Gen {
         once != NONE64 && once != v && self.record_field_value(in h, once)
     }
 
+    // Whether `l` is the layout of a struct field of `fn` type.
+    fn fn_field_layout(inout self.{ctx.types, layouts}, l: u32) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind != L_PRODUCT {
+            return false;
+        }
+        let ty = default_type(inout self.ctx.types, node.ty);
+        self.ctx.types.node(ty).kind == TyKind::Fn
+    }
+
+    // Whether a struct can hold the first `captured` parameters of `ch`, a
+    // closure's captures: at most `FN_FIELD_CAPTURES` words, each a value that
+    // owns nothing and that the closure only reads. A captured function is the
+    // address of a record in a frame, which a struct may outlive.
+    fn body_held_captures(inout self, in ch: Header, captured: u64) -> bool {
+        if captured > FN_FIELD_CAPTURES {
+            return false;
+        }
+        for k in 0..captured {
+            let ty = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+            if self.ctx.types.node(ty).kind == TyKind::Fn
+                || !self.body_scalar_type(ty)
+                || self.body_lane(ty) == LANE_I128
+                || u64_at(in ch.ppass, k) == PASS_INOUT
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Whether graph `f` builds a struct with a closure whose captures the
+    // struct cannot hold (`body_held_captures`).
+    fn builds_unheld_closure(inout self, in h: Header, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Data || !self.takes_function_field(in h, i) {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
+                    let target = static_function_in(
+                        in self.program,
+                        in self.inline_by_name,
+                        in self.fn_by_name,
+                        self.fi,
+                        in self.fn_env,
+                        self.program.op(inc(pair)),
+                    );
+                    if target < CLOSURE_TARGET {
+                        continue;
+                    }
+                    let x = target -% inc(CLOSURE_TARGET);
+                    let fi = closure_graph_of(in self.program, in self.ctx.names, x);
+                    if fi == NONE64 || fi >= self.program.fn_count() {
+                        continue;
+                    }
+                    let ch = self.body_header(self.program.function(fi));
+                    let ty = default_type(inout self.ctx.types, self.program.inst(x).ty);
+                    let node = self.ctx.types.node(ty);
+                    if node.kind == TyKind::Fn
+                        && widen_u64(node.n) <= ch.params.len()
+                        && !self.body_held_captures(in ch, ch.params.len() -% widen_u64(node.n))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     // Whether `name` names a struct's field rather than a tuple's element,
     // which is its number.
     fn struct_field_name(in self, name: u32) -> bool {
@@ -3238,8 +3320,7 @@ impl Gen {
 
     // The entries of `INST_FN_FIELDS` for the struct `i` builds: how many of
     // its fields take a new record, or `NONE64` for a function value that
-    // cannot have one in static data. A struct may outlive the frame that
-    // builds it, so a record there holds no capture.
+    // cannot have one.
     fn body_field_records(
         inout self,
         in h: Header,
@@ -3264,10 +3345,7 @@ impl Gen {
             // No operand is named ahead of a struct's build.
             records.push(0);
             records.push(v);
-            let at = records.len();
-            if !self.body_record(in h, value, true, inout builtin_calls, inout records)
-                || u64_at(in records, add(at, RECORD_CAPTURES_AT)) != 0
-            {
+            if !self.body_record(in h, value, true, inout builtin_calls, inout records) {
                 return NONE64;
             }
             count = inc(count);
@@ -3431,6 +3509,10 @@ impl Gen {
             }
         }
         let captured = ch.params.len() -% own;
+        if stored && !self.body_held_captures(in ch, captured) {
+            self.why = why_of(WHY_HELD_CAPTURE, 0);
+            return false;
+        }
         if !ch.plain || !self.body_scalar_type(ch.result) {
             return false;
         }
@@ -5519,6 +5601,12 @@ impl Gen {
                 break;
             }
             let lf = self.layouts.lfield(add(field_base, index));
+            // A binding of a `fn` field would hold its words, not a record's
+            // address.
+            if self.fn_field_layout(lf.layout) && self.program.op(q) != Pat::Wild {
+                q = NONE64;
+                break;
+            }
             o.push(wrapping_u64(widen_i64(lf.offset)));
             let field_lane = self.body_lane(lf.ty);
             if place
@@ -5727,7 +5815,9 @@ impl Gen {
         let val_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let lane = self.body_lane(field_ty);
         let stated = self.body_expr_kind(i.s0, i.s1);
-        if lane == 0 || self.body_lane(val_ty) != lane || stated == NONE64 {
+        // A function written to a field is a record's address, checked above.
+        let held = lane == LANE_PRODUCT && self.ctx.types.node(val_ty).kind == TyKind::Fn;
+        if lane == 0 || (self.body_lane(val_ty) != lane && !held) || stated == NONE64 {
             return false;
         }
         let store = if lane == LANE_PRODUCT {
@@ -6958,6 +7048,9 @@ impl Gen {
                 }
             } else {
                 let res_lane = self.body_lane(i.ty);
+                // A `fn` field's words are copied out, and the copy's address
+                // is the value, so a later write to the field leaves it.
+                let held = self.record_field_value(in h, widen_u64(i.dest));
                 // An aggregate field is read as its place (`array_field_place`),
                 // and an `in` read of a struct field lends its storage: the
                 // field's address (a foreign handle argument's place,
@@ -6991,6 +7084,10 @@ impl Gen {
                 if place {
                     kind = INST_PLACE;
                     extra.push(k);
+                } else if held {
+                    kind = INST_READ_FIELD_COPY;
+                    extra.push(k);
+                    extra.push(FN_FIELD_BYTES);
                 } else if copied_field {
                     // A split local's read is planned before this
                     // (`body_read_split`), so the field is in memory.
@@ -7277,7 +7374,11 @@ impl Gen {
             if !found {
                 return false;
             }
-            if res_lane == LANE_PRODUCT {
+            if self.record_field_value(in h, widen_u64(i.dest)) {
+                kind = INST_PROJECT_COPY;
+                extra.push(off);
+                extra.push(FN_FIELD_BYTES);
+            } else if res_lane == LANE_PRODUCT {
                 let size = self.body_product_size(i.ty);
                 if size == 0 || size % WORD_BYTES != 0 {
                     return false;
@@ -13003,6 +13104,12 @@ impl Gen {
             || self.graph_holds_records(in h, f);
         if self.body_lane(h.result) == 0 && self.enums.returns(fi) == 0 {
             self.why = why_of(WHY_RESULT_LANE, 0);
+            return;
+        }
+        // Refused here, ahead of the drop slots, which a captured sequence
+        // would be refused for without saying what to change.
+        if self.builds_unheld_closure(in h, f) {
+            self.why = why_of(WHY_HELD_CAPTURE, 0);
             return;
         }
         let mut graph_words = self.take_words();
