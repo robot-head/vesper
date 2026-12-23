@@ -17,6 +17,9 @@
 //   needs an error contract: the wrapper returns the error before the call
 //   when the bytes do not end in a NUL.
 // - `in s: CWStr`, the same for the UTF-16 units of a `CWStr`.
+// - `in v: CStrArray`, a `Slice[CStr]`, which C reads as an array of pointers
+//   ended by NULL. It needs an error contract: the wrapper returns the error
+//   before the call when a string does not end in its only NUL.
 // - `in`, `inout` or `out` pointer to an integer, or an `Option` of one.
 // - `in`, `inout` or `out` pointer to a `c struct` (see `module_wire`).
 // - `in`, `inout` or `sink` resource with no `drop` function. One whose carrier
@@ -36,11 +39,19 @@
 //   `Option` for an `@optional` one, which `load_with` fills from a loader of
 //   addresses (see `module_tables`). A call through a pointer takes no `CStr`,
 //   `CWStr`, slice or callback.
+// - An `Option[CStr]` or `Option[CWStr]` result, which the wrapper copies into
+//   a `CStr` or `CWStr` of `@vesper/ffi`. It takes an `errno` contract as an
+//   `Option` of a resource does, and the wrapper reads `errno` itself.
 // - A slice pointer with `@len_elems(n)` or `@len_bytes(n)`: the address of a
 //   `Slice[T]` of integers. The wrapper takes no `n`; it passes the slice's
 //   length where C declares `n`. A length that several slices share, or that a
 //   type narrower than 64 bits holds, needs an error contract: the wrapper
 //   returns the error before the call when the lengths differ or do not fit.
+//
+// A variadic function takes its variadic arguments as ordinary parameters,
+// and the library declares `...` before them. An `errno` contract with
+// `zero_first` writes 0 to `errno` before the call, through two imports of the
+// C library.
 use self::module_check::reads_result;
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_eval::divide;
@@ -113,6 +124,8 @@ const NEG_ERRNO_FLOOR: Str = "-4095";
 // arguments C cannot take: `EINVAL`, and Windows' `ERROR_INVALID_PARAMETER`.
 const COUNT_SUFFIX: Str = "__count";
 const BYTES_SUFFIX: Str = "__len";
+// A wrapper's local that joins the strings of a `CStrArray`.
+const LIST_SUFFIX: Str = "__list";
 // A wrapper's local `wire struct` of a `c struct` parameter, and the result it
 // holds while it writes the parameters back.
 const WIRE_SUFFIX: Str = "__wire";
@@ -122,6 +135,14 @@ const VALUE_LOCAL: Str = "value__";
 const CARRIER_FIELD: Str = "raw";
 const CARRIER_SUFFIX: Str = "__raw";
 const OPTION_PREFIX: Str = "option__";
+const OPTION_C_STRING: Str = "option__c_string";
+const OPTION_WIDE_STRING: Str = "option__wide_string";
+
+// The imports that write 0 to `errno`, which is a 4-byte `int`, and read it.
+const ERRNO_ADDRESS: Str = "errno_address__";
+const ERRNO_FILL: Str = "errno_fill__";
+const ERRNO_READ: Str = "errno_read__";
+const ERRNO_BYTES: u64 = 4;
 const EINVAL: Str = "22";
 const ERROR_INVALID_PARAMETER: Str = "87";
 
@@ -217,6 +238,9 @@ copy enum Spelled {
     // An `Option` or `AssumeValid` result of the `fnptr` at this index.
     SpOptionFnptr(u64),
     SpAssumedFnptr(u64),
+    // An `Option[CStr]` or `Option[CWStr]` result, a copy of the C string.
+    SpOptionCStr,
+    SpOptionCWStr,
     // Not a type the library takes.
     SpOther,
 }
@@ -230,6 +254,8 @@ fn put_spelled(inout text_out: ChunkSeq[u8], spelled: Spelled) {
         Spelled::SpUnit => put(inout text_out, "Unit"),
         Spelled::SpCBool => put(inout text_out, "bool"),
         Spelled::SpValidBool => put(inout text_out, "Result[bool, ForeignInvalid]"),
+        Spelled::SpOptionCStr => put(inout text_out, "Option[CStr]"),
+        Spelled::SpOptionCWStr => put(inout text_out, "Option[CWStr]"),
         // Spelled with their declaration's name (`put_result_type`).
         Spelled::SpFlags(_)
         | Spelled::SpValidEnum(_)
@@ -383,6 +409,10 @@ fn result_type(in ir: SysModuleIr, ty: u64) -> Spelled {
                 } else {
                     Spelled::SpAssumedFnptr(inner.item)
                 }
+            } else if node.kind == SysTypeKind::YtOption && inner.kind == SysTypeKind::YtCStr {
+                Spelled::SpOptionCStr
+            } else if node.kind == SysTypeKind::YtOption && inner.kind == SysTypeKind::YtCWStr {
+                Spelled::SpOptionCWStr
             } else if inner.kind != SysTypeKind::YtResource {
                 Spelled::SpOther
             } else if node.kind == SysTypeKind::YtOption && value_resource(in ir, inner.item) {
@@ -478,6 +508,8 @@ fn library_result(in ir: SysModuleIr, fun: SysFun) -> Spelled {
             Spelled::SpOptionFnptr(item) => Spelled::SpOptionFnptr(item),
             Spelled::SpAssumedFnptr(item) => Spelled::SpAssumedFnptr(item),
             Spelled::SpOptionValue(item) => library_type(in ir, resource_at(in ir, item).ty),
+            Spelled::SpOptionCStr => Spelled::SpOptionCStr,
+            Spelled::SpOptionCWStr => Spelled::SpOptionCWStr,
             _ => library_type(in ir, word_type(fun)),
         },
     }
@@ -633,6 +665,8 @@ copy enum Passing {
     PsSlice,
     PsCStr,
     PsCWStr,
+    // A `CStrArray`.
+    PsCStrArray,
     PsPointer,
     PsNullablePointer,
     // A pointer to a `c struct`.
@@ -802,6 +836,12 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
                 } else {
                     Passing::PsCStr
                 }
+            } else if kind == SysTypeKind::YtCStrArray {
+                if param.mode != SysMode::YmIn || coupled {
+                    Passing::PsRefused
+                } else {
+                    Passing::PsCStrArray
+                }
             } else if number && !coupled && kind == SysTypeKind::YtEnum {
                 Passing::PsEnum
             } else if number && !coupled && kind == SysTypeKind::YtFlags {
@@ -858,9 +898,6 @@ fn slice_total(in ir: SysModuleIr, fun: SysFun, index: u64) -> u64 {
 }
 
 fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
-    if fun.zero_first {
-        return false;
-    }
     // An error contract's wrapper converts neither a `c_bool32` nor a
     // `Validated` result.
     if fun.contract != SysErrorContract::YeTotal {
@@ -873,6 +910,8 @@ fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
             | Spelled::SpAssumedFnptr(_) => return false,
             Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) | Spelled::SpOptionFnptr(_) =>
                 return splits_on_none(in ir, fun),
+            Spelled::SpOptionCStr | Spelled::SpOptionCWStr =>
+                return fun.contract == SysErrorContract::YeErrno && splits_on_none(in ir, fun),
             _ => (),
         }
     }
@@ -937,8 +976,43 @@ fn pointer_call_passes(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
         Passing::PsSlice
         | Passing::PsCStr
         | Passing::PsCWStr
+        | Passing::PsCStrArray
         | Passing::PsLength
         | Passing::PsCallback => false,
+        _ => true,
+    }
+}
+
+// Whether parameter `index` of `fun` is a variadic argument.
+fn is_variadic(fun: SysFun, index: u64) -> bool {
+    fun.variadic_from != SYS_NONE && index -% fun.params.start >= fun.variadic_from
+}
+
+// The type the library spells the argument of parameter `index` as, a value of
+// type `ty`. A variadic argument is a whole word, so a narrower integer is
+// passed as the word C promotes it to.
+fn argument_type(in ir: SysModuleIr, fun: SysFun, index: u64, ty: u64) -> Spelled {
+    let declared = library_type(in ir, ty);
+    if !is_variadic(fun, index) {
+        return declared;
+    }
+    match declared {
+        Spelled::SpInteger(scalar) => if element_bytes(scalar) == WIDEST_BYTES {
+            declared
+        } else if signed_scalar(scalar) {
+            Spelled::SpInteger(SysScalar::YcI64)
+        } else {
+            Spelled::SpInteger(SysScalar::YcU64)
+        },
+        _ => declared,
+    }
+}
+
+// Whether a variadic argument of type `ty` can be passed: C promotes a `float`
+// or a truth value to a type the library does not convert it to.
+fn promotes(in ir: SysModuleIr, ty: u64) -> bool {
+    match type_at(in ir, ty).kind {
+        SysTypeKind::YtFloat32 | SysTypeKind::YtBool => false,
         _ => true,
     }
 }
@@ -948,7 +1022,7 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
     let plain = !interface
         && fun.slot_expr == SYS_NONE
         && (!fun.optional || grouped(fun))
-        && fun.variadic_from == SYS_NONE
+        && (fun.variadic_from == SYS_NONE || !indirect(fun))
         && contract_mountable(in ir, fun);
     if !plain {
         return refuse_name(SysRefusal::YrUnsupportedFunction, fun.span, fun.name);
@@ -964,7 +1038,7 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
                 !total
                     || (slice_total(in ir, fun, i) == 1
                         && length_limit(in ir, param.ty) == NO_LIMIT),
-            Passing::PsCStr | Passing::PsCWStr => !total,
+            Passing::PsCStr | Passing::PsCWStr | Passing::PsCStrArray => !total,
             // A refused call would drop a linear resource the wrapper owns.
             Passing::PsHandle | Passing::PsValue =>
                 !(param.mode == SysMode::YmSink
@@ -972,7 +1046,9 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
                     && refuses_calls(in ir, fun)),
             _ => true,
         };
-        let mountable = mountable && (!indirect(fun) || pointer_call_passes(in ir, fun, i));
+        let mountable = mountable
+            && (!indirect(fun) || pointer_call_passes(in ir, fun, i))
+            && (!is_variadic(fun, i) || promotes(in ir, param.ty));
         if !mountable {
             return refuse_name(SysRefusal::YrUnsupportedFunction, param.span, param.name);
         }
@@ -1031,7 +1107,8 @@ fn linear_handle(in ir: SysModuleIr, ty: u64) -> bool {
 fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
     for i in fun.params.start..fun.params.start +% fun.params.count {
         match passing(in ir, fun, i) {
-            Passing::PsCStr | Passing::PsCWStr | Passing::PsLength => return true,
+            Passing::PsCStr | Passing::PsCWStr | Passing::PsCStrArray | Passing::PsLength =>
+                return true,
             _ => (),
         }
     }
@@ -1115,6 +1192,7 @@ fn put_library_parameter(
         Passing::PsSlice
         | Passing::PsCStr
         | Passing::PsCWStr
+        | Passing::PsCStrArray
         | Passing::PsPointer
         | Passing::PsNullablePointer
         | Passing::PsStruct => true,
@@ -1152,19 +1230,23 @@ fn put_library_parameter(
             put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
         Passing::PsHandle =>
             put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
-        Passing::PsValue =>
-            put_spelled(inout text_out, library_type(in ir, carrier_type(in ir, param.ty))),
+        Passing::PsValue => put_spelled(
+            inout text_out,
+            argument_type(in ir, fun, index, carrier_type(in ir, param.ty)),
+        ),
         Passing::PsCallback | Passing::PsFnptr =>
             put_callback_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
         Passing::PsCStr => put(inout text_out, "CData[u8]"),
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
+        // The strings, each ended by its NUL, in one buffer.
+        Passing::PsCStrArray => put(inout text_out, "CStrList"),
         Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
         Passing::PsNullablePointer => {
             put(inout text_out, "Option[");
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
             put(inout text_out, "]");
         },
-        _ => put_spelled(inout text_out, library_type(in ir, param.ty)),
+        _ => put_spelled(inout text_out, argument_type(in ir, fun, index, param.ty)),
     }
 }
 
@@ -1238,6 +1320,9 @@ fn put_library_function(
         if i != fun.params.start {
             put(inout text_out, ", ");
         }
+        if i -% fun.params.start == fun.variadic_from {
+            put(inout text_out, "..., ");
+        }
         put_library_parameter(inout text_out, in ir, fun, i, in module);
     }
     put(inout text_out, ") -> ForeignVal[");
@@ -1267,10 +1352,106 @@ fn put_library_function(
         spelled => put_spelled(inout text_out, spelled),
     }
     put(inout text_out, "]");
-    if reads_errno(fun.contract) {
+    if reads_errno(fun.contract) && !reads_errno_after(in ir, fun) {
         put(inout text_out, " errno");
     }
     put(inout text_out, ";\n");
+}
+
+// The C library's function that answers the address of `errno`, or no name
+// for a target that has none.
+fn errno_symbol(target: SysTarget) -> Str {
+    match target.os {
+        SysOs::YoLinux => "__errno_location",
+        SysOs::YoMacos | SysOs::YoFreebsd => "__error",
+        SysOs::YoWindows => "_errno",
+        SysOs::YoWasip2 | SysOs::YoBare => "",
+    }
+}
+
+fn clears_errno(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if fun_at(in ir, i).zero_first {
+            return true;
+        }
+    }
+    false
+}
+
+fn reads_errno_itself(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        if reads_errno_after(in ir, fun_at(in ir, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// The imports a wrapper writes 0 to `errno` with, for `zero_first`, and reads
+// it with, beside a C string.
+fn put_errno_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, target: SysTarget)
+    eff [Fail[ModuleError]] {
+    let clears = clears_errno(in ir);
+    let reads = reads_errno_itself(in ir);
+    if !clears && !reads {
+        return;
+    }
+    let symbol = errno_symbol(target);
+    if symbol.is_empty() {
+        return refuse(SysRefusal::YrUnsupportedLink, no_span());
+    }
+    put(inout text_out, "    @link_name(\"");
+    put(inout text_out, symbol);
+    put(inout text_out, "\") fn ");
+    put(inout text_out, ERRNO_ADDRESS);
+    put(inout text_out, "() -> ForeignVal[u64];\n");
+    if clears {
+        put(inout text_out, "    @link_name(\"memset\") fn ");
+        put(inout text_out, ERRNO_FILL);
+        put(inout text_out, "(address: u64, byte: i32, size: u64) -> ForeignVal[u64];\n");
+    }
+    if reads {
+        put(inout text_out, "    @link_name(\"memcpy\") fn ");
+        put(inout text_out, ERRNO_READ);
+        put(
+            inout text_out,
+            "(nocapture inout word: u64, address: u64, size: u64) -> ForeignVal[u64];\n",
+        );
+    }
+}
+
+// Reads `errno` into the low half of the word the split reads its code from.
+fn put_errno_read(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, "    let mut ");
+    put(inout text_out, WORD_LOCAL);
+    put(inout text_out, ": u64 = 0;\n    let _ = ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_READ);
+    put(inout text_out, "(inout ");
+    put(inout text_out, WORD_LOCAL);
+    put(inout text_out, ", ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_ADDRESS);
+    put(inout text_out, "(), ");
+    put_number(inout text_out, ERRNO_BYTES);
+    put(inout text_out, ");\n");
+}
+
+// Writes 0 to `errno`, right before the call it is read after.
+fn put_errno_clear(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, "    let _ = ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_FILL);
+    put(inout text_out, "(");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, ERRNO_ADDRESS);
+    put(inout text_out, "(), 0, ");
+    put_number(inout text_out, ERRNO_BYTES);
+    put(inout text_out, ");\n");
 }
 
 // Whether a function returns a `Validated` of the `enum` at `item`.
@@ -1513,6 +1694,17 @@ fn put_carriers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
     }
 }
 
+fn signed_scalar(scalar: SysScalar) -> bool {
+    match scalar {
+        SysScalar::YcI8
+        | SysScalar::YcI16
+        | SysScalar::YcI32
+        | SysScalar::YcI64
+        | SysScalar::YcIsize => true,
+        _ => false,
+    }
+}
+
 // The value of a sentinel as a literal of the carrier `scalar`, which may be
 // written signed or unsigned.
 fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
@@ -1527,15 +1719,7 @@ fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) 
     } else {
         value.magnitude & mask
     };
-    let signed = match scalar {
-        SysScalar::YcI8
-        | SysScalar::YcI16
-        | SysScalar::YcI32
-        | SysScalar::YcI64
-        | SysScalar::YcIsize => true,
-        _ => false,
-    };
-    if signed && bits > (mask >> 1) {
+    if signed_scalar(scalar) && bits > (mask >> 1) {
         put(inout text_out, "-");
         put_number(inout text_out, (0 -% bits) & mask);
     } else {
@@ -1637,6 +1821,102 @@ fn put_resource_declaration(
     put(inout text_out, " { ");
     put(inout text_out, CARRIER_FIELD);
     put(inout text_out, " })\n    }\n}\n");
+}
+
+// Writes the name of the function that makes a wrapper's result of type
+// `result` from what the library gives, and answers false when the library
+// gives the result itself.
+fn put_maker_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, result: Spelled) -> bool {
+    match result {
+        Spelled::SpOptionValue(item) => put_option_name(inout text_out, in ir, item),
+        Spelled::SpOptionCStr => put(inout text_out, OPTION_C_STRING),
+        Spelled::SpOptionCWStr => put(inout text_out, OPTION_WIDE_STRING),
+        _ => return false,
+    }
+    true
+}
+
+fn is_c_string_result(result: Spelled) -> bool {
+    match result {
+        Spelled::SpOptionCStr | Spelled::SpOptionCWStr => true,
+        _ => false,
+    }
+}
+
+// Whether a wrapper reads `errno` itself after the call: the library cannot
+// give it beside a C string.
+fn reads_errno_after(in ir: SysModuleIr, fun: SysFun) -> bool {
+    reads_errno(fun.contract) && is_c_string_result(result_type(in ir, fun.result))
+}
+
+fn makes_result(result: Spelled) -> bool {
+    match result {
+        Spelled::SpOptionValue(_) | Spelled::SpOptionCStr | Spelled::SpOptionCWStr => true,
+        _ => false,
+    }
+}
+
+// The type a wrapper converts what the library gives to before making its
+// result of type `result` from it, when that is not the library's.
+fn put_maker_conversion(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    result: Spelled,
+) -> bool {
+    match result {
+        Spelled::SpOptionValue(item) => {
+            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
+            put_conversion(inout text_out, library_result(in ir, fun), carrier)
+        },
+        _ => false,
+    }
+}
+
+// Whether a function returns an `Option[CStr]`, or with `wide` an
+// `Option[CWStr]`.
+fn returns_c_strings(in ir: SysModuleIr, wide: bool) -> bool {
+    for i in 0..ir.funs.len() {
+        match result_type(in ir, fun_at(in ir, i).result) {
+            Spelled::SpOptionCStr => if !wide {
+                return true;
+            },
+            Spelled::SpOptionCWStr => if wide {
+                return true;
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+// The function that copies a C string the library read into a `CStr`, which
+// keeps its NUL, or with `wide` into a `CWStr`.
+fn put_c_string_maker(inout text_out: ChunkSeq[u8], wide: bool) {
+    let name = if wide { "CWStr" } else { "CStr" };
+    put(inout text_out, "fn ");
+    put(
+        inout text_out,
+        if wide {
+            OPTION_WIDE_STRING
+        } else {
+            OPTION_C_STRING
+        },
+    );
+    put(inout text_out, "(sink value: Option[ChunkSeq[");
+    put(inout text_out, if wide { "u16" } else { "u8" });
+    put(inout text_out, "]]) -> Option[");
+    put(inout text_out, name);
+    put(inout text_out, "] {\n    match value {\n        Option::Some(read) => {\n");
+    put(inout text_out, "            let mut ended = read;\n            ended.push(0);\n");
+    put(inout text_out, "            Option::Some(");
+    put(inout text_out, name);
+    put(inout text_out, " { ");
+    put(inout text_out, if wide { "units" } else { "bytes" });
+    put(
+        inout text_out,
+        ": ended })\n        },\n        Option::None => Option::None,\n    }\n}\n",
+    );
 }
 
 // Whether a function takes or returns the resource at `item`.
@@ -1847,6 +2127,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
             put_library_function(inout text_out, in ir, fun, in module);
         }
     }
+    put_errno_imports(inout text_out, in ir, target);
     put(inout text_out, "}\n");
     text_out
 }
@@ -1912,7 +2193,8 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsValue => {
                 let ty = carrier_type(in ir, param.ty);
                 let from = wrapper_type(in ir, ty);
-                let converted = put_conversion(inout text_out, from, library_type(in ir, ty));
+                let to = argument_type(in ir, fun, i, ty);
+                let converted = put_conversion(inout text_out, from, to);
                 put_carrier_local(inout text_out, in ir, param.name);
                 if converted {
                     put(inout text_out, ")");
@@ -1920,10 +2202,17 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             },
             Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
             Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
+            Passing::PsCStrArray => {
+                put(inout text_out, "in ");
+                put_name(inout text_out, in ir, param.name);
+                put(inout text_out, LIST_SUFFIX);
+                put(inout text_out, ".as_slice()");
+            },
             Passing::PsEnum | Passing::PsFlags => {
                 let node = type_at(in ir, param.ty);
                 let from = Spelled::SpInteger(carrier_repr(carrier(in ir, node.item)));
-                let converted = put_conversion(inout text_out, from, library_type(in ir, param.ty));
+                let to = argument_type(in ir, fun, i, param.ty);
+                let converted = put_conversion(inout text_out, from, to);
                 put_name(inout text_out, in ir, param.name);
                 put(
                     inout text_out,
@@ -1939,7 +2228,7 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             },
             _ => {
                 let from = wrapper_type(in ir, param.ty);
-                let to = library_type(in ir, param.ty);
+                let to = argument_type(in ir, fun, i, param.ty);
                 let converted = put_conversion(inout text_out, from, to);
                 put_name(inout text_out, in ir, param.name);
                 if converted {
@@ -2005,6 +2294,27 @@ fn put_c_strings(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) 
         put_name(inout text_out, in ir, param.name);
         put(inout text_out, BYTES_SUFFIX);
         put(inout text_out, " -% 1).unwrap_or(1) != 0");
+        put_refusal(inout text_out, fun);
+    }
+}
+
+// Joins the strings of each `CStrArray` into one buffer, after checking them.
+fn put_c_string_lists(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        match passing(in ir, fun, index) {
+            Passing::PsCStrArray => (),
+            _ => continue,
+        }
+        let param = param_at(in ir, index);
+        put(inout text_out, "    let mut ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, LIST_SUFFIX);
+        put(inout text_out, ": ChunkSeq[u8] = ChunkSeq::new[u8]();\n    if !join_c_strs(in ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ", inout ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, LIST_SUFFIX);
+        put(inout text_out, ")");
         put_refusal(inout text_out, fun);
     }
 }
@@ -2141,11 +2451,10 @@ fn put_total_body(
             put_call(inout text_out, in ir, fun, in module);
             put(inout text_out, " != 0");
         },
-        Spelled::SpOptionValue(item) => {
-            put_option_name(inout text_out, in ir, item);
+        Spelled::SpOptionValue(_) | Spelled::SpOptionCStr | Spelled::SpOptionCWStr => {
+            let _ = put_maker_name(inout text_out, in ir, to);
             put(inout text_out, "(");
-            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
-            let converted = put_conversion(inout text_out, from, carrier);
+            let converted = put_maker_conversion(inout text_out, in ir, fun, to);
             put_call(inout text_out, in ir, fun, in module);
             if converted {
                 put(inout text_out, ")");
@@ -2180,18 +2489,16 @@ fn put_checked_body(
     fun: SysFun,
     in module: Slice[u8],
 ) {
-    // A resource held as a `struct` is made from the word C returns first.
-    let made = match ok_type(in ir, fun) {
-        Spelled::SpOptionValue(item) => Option::Some(item),
-        _ => Option::None,
-    };
-    let result_local = if made.is_some() {
-        CARRIER_FIELD
-    } else {
-        RESULT_LOCAL
-    };
+    // A result the wrapper makes is read from what the library gives first.
+    let ok = ok_type(in ir, fun);
+    let made = makes_result(ok);
+    let result_local = if made { CARRIER_FIELD } else { RESULT_LOCAL };
+    if fun.zero_first {
+        put_errno_clear(inout text_out, in module);
+    }
+    let beside = reads_errno(fun.contract) && !reads_errno_after(in ir, fun);
     put(inout text_out, "    let ");
-    if reads_errno(fun.contract) {
+    if beside {
         put(inout text_out, "(");
         put(inout text_out, result_local);
         put(inout text_out, ", ");
@@ -2204,23 +2511,24 @@ fn put_checked_body(
     put_call(inout text_out, in ir, fun, in module);
     put(inout text_out, ";\n");
     put_write_backs(inout text_out, in ir, fun);
-    match made {
-        Option::Some(item) => {
-            put(inout text_out, "    let ");
-            put(inout text_out, RESULT_LOCAL);
-            put(inout text_out, " = ");
-            put_option_name(inout text_out, in ir, item);
-            put(inout text_out, "(");
-            let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
-            let from = library_result(in ir, fun);
-            let converted = put_conversion(inout text_out, from, carrier);
-            put(inout text_out, CARRIER_FIELD);
-            if converted {
-                put(inout text_out, ")");
-            }
-            put(inout text_out, ");\n");
-        },
-        Option::None => (),
+    if made {
+        put(inout text_out, "    let ");
+        put(inout text_out, RESULT_LOCAL);
+        put(inout text_out, " = ");
+        let _ = put_maker_name(inout text_out, in ir, ok);
+        put(inout text_out, "(");
+        let converted = put_maker_conversion(inout text_out, in ir, fun, ok);
+        if is_c_string_result(ok) {
+            put(inout text_out, "sink ");
+        }
+        put(inout text_out, CARRIER_FIELD);
+        if converted {
+            put(inout text_out, ")");
+        }
+        put(inout text_out, ");\n");
+    }
+    if reads_errno_after(in ir, fun) {
+        put_errno_read(inout text_out, in module);
     }
     if reads_errno(fun.contract) {
         put(inout text_out, "    let ");
@@ -2230,7 +2538,11 @@ fn put_checked_body(
         put(inout text_out, ");\n");
     }
     match ok_type(in ir, fun) {
-        Spelled::SpOptionHandle(_) | Spelled::SpOptionValue(_) | Spelled::SpOptionFnptr(_) => {
+        Spelled::SpOptionHandle(_)
+        | Spelled::SpOptionValue(_)
+        | Spelled::SpOptionFnptr(_)
+        | Spelled::SpOptionCStr
+        | Spelled::SpOptionCWStr => {
             put_split_on_none(inout text_out, in ir, fun);
             return;
         },
@@ -2330,6 +2642,20 @@ pub fn has_tables(in ir: SysModuleIr) -> bool {
     false
 }
 
+// Whether a wrapper of `ir` takes a `CStrArray`.
+fn takes_c_string_lists(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.funs.len() {
+        let fun = fun_at(in ir, i);
+        for j in fun.params.start..fun.params.start +% fun.params.count {
+            match passing(in ir, fun, j) {
+                Passing::PsCStrArray => return true,
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
 // The imports of the `@vesper/ffi` names the wrappers of `ir` use.
 pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
     if returns_os_errors(in ir) {
@@ -2338,10 +2664,18 @@ pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
     if has_tables(in ir) {
         put(inout text_out, "use @vesper/ffi::MissingSymbol;\n");
     }
-    if has_tables(in ir) || takes_c_strings(in ir, false) {
+    let lists = takes_c_string_lists(in ir);
+    if has_tables(in ir)
+        || lists
+        || takes_c_strings(in ir, false)
+        || returns_c_strings(in ir, false)
+    {
         put(inout text_out, "use @vesper/ffi::CStr;\n");
     }
-    if takes_c_strings(in ir, true) {
+    if lists {
+        put(inout text_out, "use @vesper/ffi::join_c_strs;\n");
+    }
+    if takes_c_strings(in ir, true) || returns_c_strings(in ir, true) {
         put(inout text_out, "use @vesper/ffi::CWStr;\n");
     }
 }
@@ -2353,6 +2687,12 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
         if uses_resource(in ir, item) {
             put_resource_declaration(inout text_out, in ir, item, in module);
         }
+    }
+    if returns_c_strings(in ir, false) {
+        put_c_string_maker(inout text_out, false);
+    }
+    if returns_c_strings(in ir, true) {
+        put_c_string_maker(inout text_out, true);
     }
     for i in 0..callable_count(in ir) {
         match callable_at(in ir, i) {
@@ -2406,7 +2746,8 @@ fn put_wrapper(
             | Passing::PsStruct
             | Passing::PsNullablePointer
             | Passing::PsCStr
-            | Passing::PsCWStr => put(inout text_out, lend(param)),
+            | Passing::PsCWStr
+            | Passing::PsCStrArray => put(inout text_out, lend(param)),
             Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
             _ => (),
         }
@@ -2436,6 +2777,7 @@ fn put_wrapper(
             ),
             Passing::PsCStr => put(inout text_out, "CStr"),
             Passing::PsCWStr => put(inout text_out, "CWStr"),
+            Passing::PsCStrArray => put(inout text_out, "Slice[CStr]"),
             Passing::PsCallback =>
                 put_callback_type(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
             Passing::PsFnptr => put_name(
@@ -2467,6 +2809,7 @@ fn put_wrapper(
     put(inout text_out, "]] {\n");
     put_wire_locals(inout text_out, in ir, fun, in module);
     put_c_strings(inout text_out, in ir, fun);
+    put_c_string_lists(inout text_out, in ir, fun);
     put_lengths(inout text_out, in ir, fun);
     put_carriers(inout text_out, in ir, fun);
     if total {
