@@ -55,7 +55,6 @@ pointer reversal; proof that every receiver and operand form enters the scan;
 deriving expression rows from the parser with stable slot resolution, layout
 and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
-<<<<<<< HEAD
 update two sibling fields. `LoanCoverage` models
 element-range loans, subranges and a two-way join apart from the compiler.
 `DecisionCorrespondence` covers the checker's extracted range tests; how it
@@ -68,15 +67,6 @@ apart from the checker. Functions in
 compiler calls none of them. The compiler parses and types no hole operation,
 and its `ChunkSeq::finish` raises `Fail[RuntimeError]` on a sequence of
 `linear` elements too, discarding them.
-=======
-update two sibling fields. `FunctionalBehavior`
-proves facts about small models of capture scaling and destination holes,
-apart from the checker. Functions in `@vesper/check-diagnostics` (lent capture sets, `E0324`,
-work and span grades, skew usage grades), `@vesper/check-dyn` (type
-substitution for function objects) and `@vesper/check-fip` (hole ages) state
-these rules with their own tests, and the compiler calls none of them. The
-compiler parses and types no hole operation.
->>>>>>> refs/pr-new/9653
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -202,7 +192,6 @@ unified multi-arity `Sek` representation of `ChunkSeq[T]` / `SeqSnap[T]` with
 per-chunk reference-counted supports remain open between the specification and
 the shipped self-hosted toolchain. So do per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
-<<<<<<< HEAD
 extrusion in `sugar` expansions (`E0412`), work and span grades across
 `split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
 and parts of function-object coercion after monomorphization. The checker
@@ -212,12 +201,6 @@ function has an effect-row parameter or a trait bound, or where a call's type
 arguments are not written and cannot be read from a literal, a parameter, an
 annotated `let`, the result of a function without type parameters, or the
 annotation of the `let` that takes the result. `vesper run`, `vesper test` and
-=======
-extrusion in `sugar` expansions (`E0412`), work and span grades on `Pulse`,
-and function-object coercion after monomorphization: the checker refuses a
-closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). `vesper run`, `vesper test` and
->>>>>>> refs/pr-new/9653
 `vesper build` compile function objects written in a program's root module,
 and refuse an object type that holds itself, as when a closure captures a
 function object of its own signature. `vesper run` also refuses them in a
