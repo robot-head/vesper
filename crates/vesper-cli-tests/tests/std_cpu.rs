@@ -7,8 +7,8 @@
 //!   timer on AArch64. The performance counter reads (RDPMC, PMCCNTR_EL0,
 //!   PMXEVCNTR_EL0) trap unless the operating system grants them, so they
 //!   are only compiled.
-//! * A function of the other architecture is a compile error.
-//! * The evaluator refuses CPU instructions by name.
+//! * A function of the other architecture does not link: it has no routine.
+//! * `vesper run` refuses the assembly library, which only `vesper build` links.
 //!
 //! Objects for the other architecture and for Windows are not checked here:
 //! `vesper emit --emit object` refuses packages with `.vsys` imports, and
@@ -38,6 +38,8 @@ const RDRAND_DIFFER: u64 = 100;
 
 /// What names the symbol a call of the other architecture's routine needs.
 const NO_ROUTINE: &str = "__has_no_routine_for_this_target";
+/// What `vesper run` says of a package that calls an assembly library.
+const ASSEMBLY_ONLY_LINKS: &str = "which only `vesper build` links";
 
 /// The machine code of each x86_64 routine (packages/vesper-std/cpu/src/cpu.vasm).
 const CPUID: [u8; 31] = [
@@ -317,22 +319,28 @@ fn an_executable_holds_each_instruction() {
     }
 }
 
+/// Builds `source` for `target`, which has none of its routines: the build
+/// fails, and the program's object asks the linker for a symbol that names
+/// the missing routine. A host linker that cannot read the target's objects
+/// fails before it names the symbol, so the object is what is read.
+fn assert_no_routine(source: &str, target: &str) {
+    let dir = driver(source);
+    let out = build(&dir.0, Some(target));
+    assert!(!out.status.success(), "{target}: {}", shown(&out));
+    let object = fs::read(dir.0.join("driver.vesper.o")).unwrap_or_default();
+    assert!(
+        holds(&object, NO_ROUTINE.as_bytes()),
+        "{target}: {}",
+        shown(&out)
+    );
+}
+
 #[test]
-fn the_other_architecture_does_not_compile() {
-    let dir = driver(X86);
+fn the_other_architecture_does_not_link() {
     for target in [AARCH64_TARGET, AARCH64_DARWIN_TARGET] {
-        let out = build(&dir.0, Some(target));
-        assert!(!out.status.success(), "{target}: {}", shown(&out));
-        assert!(
-            shown(&out).contains(NO_ROUTINE),
-            "{target}: {}",
-            shown(&out)
-        );
+        assert_no_routine(X86, target);
     }
-    let dir = driver(AARCH64);
-    let out = build(&dir.0, Some(X86_TARGET));
-    assert!(!out.status.success(), "{}", shown(&out));
-    assert!(shown(&out).contains(NO_ROUTINE), "{}", shown(&out));
+    assert_no_routine(AARCH64, X86_TARGET);
 }
 
 #[test]
@@ -381,8 +389,6 @@ fn an_executable_runs_the_unprivileged_reads() {
 }
 
 #[test]
-// Declined until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn the_evaluator_refuses_cpu_instructions() {
     let source = if cfg!(target_arch = "aarch64") {
         AARCH64
@@ -392,7 +398,7 @@ fn the_evaluator_refuses_cpu_instructions() {
     let dir = driver(source);
     let out = support::vesper().arg("run").arg(&dir.0).output().unwrap();
     assert!(!out.status.success(), "{}", shown(&out));
-    assert!(shown(&out).contains("CPU instruction"), "{}", shown(&out));
+    assert!(shown(&out).contains(ASSEMBLY_ONLY_LINKS), "{}", shown(&out));
 }
 
 #[test]
