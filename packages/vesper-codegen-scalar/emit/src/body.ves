@@ -470,6 +470,11 @@ const INST_DISPATCH: u64 = 163;
 // such a value (body.ves of @vesper/codegen-scalar).
 const INST_FN_ARGS: u64 = 167;
 const INST_VALUE_CALL: u64 = 166;
+// An instruction that builds a struct whose functions take records in static
+// data.
+const INST_FN_FIELDS: u64 = 168;
+// The symbol prefix of such a record.
+const STATIC_RECORD_PREFIX: Str = "__vesper_fn_record_";
 // An `INST_FN_ARGS` argument that names a closure literal.
 const RECORD_CLOSURE: u64 = 0;
 // A function value's record is the address of the code to call, then each
@@ -8155,8 +8160,8 @@ impl Body {
         let post = head.post;
         let location = head.location;
         let n = operand_words(inout w, inout ops);
-        if kind == INST_FN_ARGS {
-            return self.fn_args(inout b, inout m, inout w);
+        if kind == INST_FN_ARGS || kind == INST_FN_FIELDS {
+            return self.fn_args(inout b, inout m, inout w, kind == INST_FN_FIELDS);
         }
         if kind == INST_DISARM_BOXES {
             if dest == 0 || dest > self.abort_boxes.len() {
@@ -11331,8 +11336,15 @@ impl Body {
     // `INST_FN_ARGS`: a record in this frame for each function value the call
     // passes on, which stands for the value while the call is emitted. A
     // captured variable the closure writes is lent through a copy, read back
-    // after the call.
-    fn fn_args(inout self, inout b: Builder, inout m: Module, inout w: Words) -> bool {
+    // after the call. `INST_FN_FIELDS` is the same for the values a struct
+    // takes, whose records are static data: a struct outlives any frame.
+    fn fn_args(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        statically: bool,
+    ) -> bool {
         let count = w.next();
         let mut values = checkout(inout self.free_words);
         let mut originals = checkout(inout self.free_ids);
@@ -11357,9 +11369,9 @@ impl Body {
             let len = w.arg(graph_at);
             w.at = (graph_at +% 1) +% len;
             let tag = self.value(value);
-            let size = (captured +% 1) *% RECORD_STRIDE;
-            let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
-            let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            if statically && captured != 0 {
+                return false;
+            }
             let mut creation = NONE64;
             if captured != 0 {
                 if kind != RECORD_CLOSURE {
@@ -11392,9 +11404,20 @@ impl Body {
             if code.id == invalid() {
                 return false;
             }
-            let code_ref = m.import_function(inout b, code);
-            let address = ins_func_addr(inout b, module_pointer_type(in m), code_ref);
-            ins_store(inout b, PLAIN, address, record, 0);
+            let record = if statically {
+                self.static_record(inout b, inout m, code)
+            } else {
+                let size = (captured +% 1) *% RECORD_STRIDE;
+                let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
+                let frame = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+                let code_ref = m.import_function(inout b, code);
+                let address = ins_func_addr(inout b, module_pointer_type(in m), code_ref);
+                ins_store(inout b, PLAIN, address, frame, 0);
+                frame
+            };
+            if is_invalid(record) {
+                return false;
+            }
             for k in 0..captured {
                 let at = wrapping_i32((k +% 1) *% RECORD_STRIDE);
                 if (w.arg(names_at +% k) & CAPTURE_LENT) != 0 {
@@ -11463,6 +11486,38 @@ impl Body {
         recycle(inout self.free_ids, sink originals);
         recycle(inout self.free_ids, sink copies);
         true
+    }
+
+    // The address of a record in static data that holds only `code`'s, or an
+    // invalid value when it cannot be defined.
+    fn static_record(inout self, inout b: Builder, inout m: Module, code: FuncId) -> Value {
+        let mut sym = ChunkSeq::new[u8]();
+        sym.extend(in STATIC_RECORD_PREFIX.as_bytes());
+        hex16(inout sym, widen_u64(code.id));
+        // One record for each code, and each code is defined once.
+        let id = match m.get_data(in sym.as_slice()) {
+            Some(id) => id,
+            None => {
+                let mut d: Data = match data_new() {
+                    Some(d) => d,
+                    None => return Value { id: invalid() },
+                };
+                let mut bytes = ChunkSeq::new[u8]();
+                for _ in 0..WORD_BYTES_64 {
+                    bytes.push(0);
+                }
+                data_define(inout d, in bytes.as_slice());
+                data_align(inout d, WORD_BYTES_64);
+                data_func_addr(inout d, in m, 0, code);
+                let data_id = declare_data(inout m, in sym.as_slice(), linkage_local(), false);
+                if !define_data(inout m, data_id, sink d) {
+                    return Value { id: invalid() };
+                }
+                data_id
+            },
+        };
+        let gv = import_data(inout b, in m, id);
+        ins_symbol_value(inout b, module_pointer_type(in m), gv)
     }
 
     // The code a function value's record holds: a function of the record and
