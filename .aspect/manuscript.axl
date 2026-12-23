@@ -537,15 +537,17 @@ _TASK_EXIT = "Vesper.TaskExit."
 _EXIT_CODE_BITS = 64
 _QUEUE_PROOF = "QueueCorrespondence"
 _QUEUE = "Vesper." + _QUEUE_PROOF + "."
-_PULSE_ROOT = "crates/vesper-pulse/"
-_QUEUE_SOURCE = _PULSE_ROOT + "vesper/"
-_REQUEST_IMPL = "impl<T> RequestSlab<T> {"
-_REQUEST_PATH = _PULSE_ROOT + "src/request_slab.rs"
-_QUEUE_RUST = {
-    "slabWords": _PULSE_ROOT + "src/slab.rs",
-    "portWords": _PULSE_ROOT + "src/scheduler/port.rs",
-    "requestWords": _REQUEST_PATH,
-}
+_QUEUE_SOURCE = "packages/vesper-pulse/"
+_URING_SOURCE = _QUEUE_SOURCE + "src-linux/lib.ves"
+# The request table of the io_uring driver, in the order the proof reads it.
+_URING_BODIES = [
+    "fn uring_cancel_bit(",
+    "fn uring_ring_new(",
+    "pub fn uring_driver_submit(",
+    "fn uring_request_index(",
+    "fn uring_complete(",
+    "pub fn uring_driver_poll(",
+]
 _EXPORT_BASE = "packages/vesper-semver/"
 _EXPORT_UTIL = _EXPORT_BASE + "src/util.ves"
 _EXPORT_MODULE = "ExportExtracted"
@@ -2682,17 +2684,13 @@ def _task_exit_sources(ctx, root):
         parts.append("def " + _TASK_EXIT + name.lower() + "Code : UInt64 := " + code)
     return parts
 
-def _queue_rust(ctx, root):
+def _queue_sources(ctx, root):
     # Preserve punctuation and literals. Drop whole comment lines before
     # splitting so a commented-out statement cannot supply executable words.
     parts = _task_exit_sources(ctx, root)
-    for name, path in _QUEUE_RUST.items():
-        source = ctx.std.fs.read_to_string(root + "/" + path)
-        if path == _REQUEST_PATH:
-            _require(source.count(_REQUEST_IMPL) == 1, "Missing or ambiguous request slab implementation")
-            source, close, _ = source.partition(_REQUEST_IMPL)[2].partition("\n}")
-            _require(close, "Unclosed request slab implementation")
-        parts.append("def " + _QUEUE + name + " : List String := " + json.encode(_rust_words(source)))
+    driver = ctx.std.fs.read_to_string(root + "/" + _URING_SOURCE)
+    bodies = [_rust_words(_rust_body(driver, head, "\n}")) for head in _URING_BODIES]
+    parts.append("def " + _QUEUE + "requestWords : List (List String) := " + json.encode(bodies))
     return "\n".join(parts)
 
 def _queue_module(report, generated):
@@ -12519,7 +12517,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         if spec.module == _EXCHANGE_MODULE:
             return _exchange_module(report, generated)
         if spec.module == _QUEUE_MODULE:
-            return _queue_module(report, generated) + "\n" + _queue_rust(ctx, root) + "\n"
+            return _queue_module(report, generated) + "\n" + _queue_sources(ctx, root) + "\n"
         if spec.module == _LOOM_MODULE:
             ctx.std.fs.write(artifacts + "/" + _LOOM_REPORT, report)
             return _loom_module(report, generated)
@@ -19539,21 +19537,25 @@ _DEPENDENCIES = {
         _QUEUE + "valid_arrival": [_WORKER + "dispatch_decoded", _QUEUE + "dispatch_owner", _QUEUE + "incoming", _WORKER + "Arrival.notice"],
         _QUEUE + "keep_matching": [_QUEUE + "reference", _QUEUE + "InStep", _QUEUE + "Offered"],
         _QUEUE + "all_replies": [_QUEUE + "keep_matching", _QUEUE + "fifo"],
-        _QUEUE + "inserted_token": [_QUEUE + "Slab.insert", _QUEUE + "nextToken"],
-        _QUEUE + "inserted_read": [_QUEUE + "Slab.insert", _QUEUE + "Reading"],
-        _QUEUE + "take_iff": [_QUEUE + "takeRequest", _QUEUE + "Slab.remove"],
-        _QUEUE + "take_once": [_QUEUE + "take_iff"],
-        _QUEUE + "taken_read": [_QUEUE + "take_iff", _QUEUE + "Reading"],
-        _QUEUE + "request_decoded": [_QUEUE + "parseRequest", _QUEUE + "requestWords", _WORKER + "polarity"],
-        _QUEUE + "reversed_id": [_QUEUE + "parseRequest", _QUEUE + "requestWords"],
-        _QUEUE + "reject_copied_owner": [_QUEUE + "parseRequest", _QUEUE + "requestWords"],
+        _QUEUE + "inserted_id": [_QUEUE + "succ_toNat", _QUEUE + "Table.insert", _QUEUE + "Table.Wf"],
+        _QUEUE + "inserted_read": [_QUEUE + "Table.insert", _QUEUE + "Reading"],
+        _QUEUE + "take_iff": [_QUEUE + "takeRequest"],
+        _QUEUE + "take_owned": [_QUEUE + "take_iff", _QUEUE + "erase_unique", _QUEUE + "Table.Wf"],
+        _QUEUE + "take_once": [_QUEUE + "take_owned", _QUEUE + "take_missing"],
+        _QUEUE + "taken_read": [_QUEUE + "take_owned", _QUEUE + "Reading"],
+        _QUEUE + "request_decoded": [_QUEUE + "parseTable", _QUEUE + "requestWords", _WORKER + "polarity"],
+        _QUEUE + "reversed_id": [_QUEUE + "parseTable", _QUEUE + "requestWords"],
+        _QUEUE + "reject_kept_request": [_QUEUE + "parseTable", _QUEUE + "requestWords"],
+        _QUEUE + "reject_reused_id": [_QUEUE + "parseTable", _QUEUE + "requestWords"],
         _QUEUE + "production_take": [_QUEUE + "request_decoded", _QUEUE + "checkedTake", _QUEUE + "takeRequest"],
-        _QUEUE + "reject_mismatch": [_QUEUE + "production_take"],
-        _QUEUE + "issue_valid": [_QUEUE + "inserted_read", _QUEUE + "taken_read", _QUEUE + "production_take", _QUEUE + "issue"],
+        _QUEUE + "reject_mismatch": [_QUEUE + "production_take", _QUEUE + "take_missing"],
+        _QUEUE + "cancel_completion": [_QUEUE + "reject_mismatch", _QUEUE + "Table.Wf"],
+        _QUEUE + "issue_valid": [_QUEUE + "inserted_id", _QUEUE + "inserted_read", _QUEUE + "taken_read", _QUEUE + "burn_wf", _QUEUE + "production_take", _QUEUE + "issue"],
         _QUEUE + "drive_valid": [_QUEUE + "drive", _QUEUE + "issue_valid"],
-        _QUEUE + "issued_history": [_QUEUE + "ready_history", _QUEUE + "valid_arrival", _QUEUE + "drive_valid", _QUEUE + "all_replies"],
-        _QUEUE + "terminal_owner": [_QUEUE + "production_take", _QUEUE + "take_iff", _QUEUE + "take_once", _QUEUE + "taken_read", _QUEUE + "issue"],
+        _QUEUE + "issued_history": [_QUEUE + "ready_history", _QUEUE + "valid_arrival", _QUEUE + "drive_valid", _QUEUE + "all_replies", _QUEUE + "initial_wf"],
+        _QUEUE + "terminal_owner": [_QUEUE + "production_take", _QUEUE + "take_owned", _QUEUE + "take_once", _QUEUE + "taken_read", _QUEUE + "issue"],
         _QUEUE + "stale_completion": [_QUEUE + "drive", _QUEUE + "reject_mismatch", _QUEUE + "issue"],
+        _QUEUE + "retired_id": [_QUEUE + "issue_retired", _QUEUE + "issue_valid", _QUEUE + "drive"],
         _QUEUE + "start_tracking": [_QUEUE + "Tracks"],
         _QUEUE + "free_disjoint": [_QUEUE + "Tracks.vacant", _QUEUE + "Tracks.present"],
         _QUEUE + "remove_slot": [_QUEUE + "free_disjoint", _QUEUE + "Slab.remove"],
@@ -19564,17 +19566,10 @@ _DEPENDENCIES = {
         _QUEUE + "enqueue_joined": [_QUEUE + "insert_slot", _QUEUE + "enqueue_owner"],
         _QUEUE + "cancel_joined": [_QUEUE + "cancel_slots", _QUEUE + "cancel_owners"],
         _QUEUE + "pop_joined": [_QUEUE + "remove_slot", _QUEUE + "pop_owner"],
-        _QUEUE + "slab_decoded": [_QUEUE + "parseSlab", _QUEUE + "slabWords"],
-        _QUEUE + "port_decoded": [_QUEUE + "parsePort", _QUEUE + "portWords"],
-        _QUEUE + "reject_stale_slot": [_QUEUE + "parseSlab", _QUEUE + "slabWords"],
-        _QUEUE + "reject_wrong_head": [_QUEUE + "parsePort", _QUEUE + "portWords"],
-        _QUEUE + "reject_nested_cancel": [_QUEUE + "parsePort", _QUEUE + "portWords"],
         _QUEUE + "tag_agrees": [_QUEUE + "Owner.entry", _QUEUE + "consistent"],
         _QUEUE + "cancel_machine": [_QUEUE + "cancel_exact", _QUEUE + "cancel_joined"],
         _QUEUE + "act_refines": [_QUEUE + "tag_agrees", _QUEUE + "remove_slot", _QUEUE + "enqueue_joined", _QUEUE + "cancel_machine", _QUEUE + "empty", _QUEUE + "pop", _QUEUE + "Machine.act", _QUEUE + "reference"],
-        _QUEUE + "decoded_act": [_QUEUE + "slab_decoded", _QUEUE + "port_decoded", _QUEUE + "decoded", _QUEUE + "checks"],
-        _QUEUE + "decoded_step": [_QUEUE + "act_refines", _QUEUE + "decoded_act"],
-        _QUEUE + "replay_queue": [_QUEUE + "decoded_step", _QUEUE + "decoded_act", _QUEUE + "Representable", _QUEUE + "run", _QUEUE + "fifo"],
+        _QUEUE + "replay_queue": [_QUEUE + "act_refines", _QUEUE + "Representable", _QUEUE + "run", _QUEUE + "fifo"],
         _QUEUE + "ready_history": [_QUEUE + "replay_queue", _QUEUE + "start_joined"],
         _QUEUE + "initial": ["Vesper.scheduler_new", _QUEUE + "Live"],
         _QUEUE + "push": [_QUEUE + "Live"],
@@ -24789,7 +24784,7 @@ def _bootstrap_evidence(ctx):
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if name == _QUEUE_PROOF:
-            sources += _QUEUE_RUST.values() + ["lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
+            sources += [_URING_SOURCE, "lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
                                                _FIBER_SOURCE, _SWITCH_SOURCE, _STACK_SOURCE]
         if spec.source == FISSION_SOURCE:
             sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", _ESCROW_SOURCE, _RUNTIME_SOURCE]

@@ -1170,22 +1170,6 @@ end Vesper.FiberLease.Worker
 
 section M3CByteHelpers
 
-open Lean Elab in
-local elab "rust_bytes_between " path:str start:str stop:str : term => do
-  let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
-    | throwError "expected a Rust source literal"
-  let startStr := start.getString
-  let stopStr := stop.getString
-  let parts := text.splitOn startStr
-  unless parts.length == 2 do
-    throwError s!"start marker must appear uniquely in {path.getString}: {startStr}"
-  let rest := parts[1]!
-  let stopParts := rest.splitOn stopStr
-  unless stopParts.length ≥ 2 do
-    throwError s!"stop marker not found after start in {path.getString}: {stopStr}"
-  let slice := startStr ++ stopParts[0]! ++ stopStr
-  Meta.mkListLit (mkConst ``UInt8) (slice.toUTF8.data.toList.map toExpr)
-
 private def splitTokens (src : List UInt8) : List String :=
   let chars := src.map fun byte => Char.ofNat byte.toNat
   (chars.splitOnP Char.isWhitespace).filterMap
@@ -1201,156 +1185,24 @@ private def containsSublist [BEq α] (haystack needle : List α) : Bool :=
         if (x :: xs).take needle.length == needle then true else go xs
     go haystack
 
-namespace Vesper.FiberLease.IocpGuard
-
-/-! Portable IOCP stale-completion guard decoded directly from
-    `crates/vesper-pulse/src/iocp_guard.rs`. -/
-
-def iocpGuardSource : List UInt8 :=
-  rust_bytes_between "../crates/vesper-pulse/src/iocp_guard.rs"
-    "pub(crate) const KEY_KERNEL" "#[cfg(test)]"
-
-structure GuardSpec where
-  keyKernel : Nat
-  postedShift : Nat
-  maxRequestIdBits : Nat
-  checksSlotId : Bool
-  checksMaxId : Bool
-  checksKernelKey : Bool
-  checksPostedKey : Bool
-  deriving DecidableEq
-
-def parseIocpGuard (src : List UInt8) : Option GuardSpec := do
-  let toks := splitTokens src
-  let keyKernel ←
-    if containsSublist toks ["pub(crate)", "const", "KEY_KERNEL:", "usize", "=", "1;"] then
-      some 1
-    else if containsSublist toks ["pub(crate)", "const", "KEY_KERNEL:", "usize", "=", "0;"] then
-      some 0
-    else none
-  let postedShift ←
-    if containsSublist toks ["pub(crate)", "const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"] then
-      some 1
-    else if containsSublist toks ["pub(crate)", "const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"] then
-      some 0
-    else none
-  let maxRequestIdBits ←
-    if containsSublist toks ["pub(crate)", "const", "MAX_REQUEST_ID:", "u64", "=", "(1u64", "<<", "63)", "-", "1;"] then
-      some 63
-    else none
-  guard (containsSublist toks ["pub(crate)", "fn", "posted_key(id:", "u64)", "->", "usize", "{", "(id", "as", "usize)", "<<", "KEY_POSTED_SHIFT", "}"])
-  let checksSlotId := containsSublist toks ["slot_id", "!=", "expected_id"]
-  let checksMaxId := containsSublist toks ["expected_id", ">", "MAX_REQUEST_ID"]
-  let checksKernelKey := containsSublist toks ["if", "expects_kernel", "{", "key", "==", "KEY_KERNEL", "}"]
-  let checksPostedKey := containsSublist toks ["else", "{", "key", "==", "posted_key(expected_id)", "}"]
-  return ⟨keyKernel, postedShift, maxRequestIdBits, checksSlotId, checksMaxId, checksKernelKey, checksPostedKey⟩
-
-def expectedGuard : GuardSpec :=
-  ⟨1, 1, 63, true, true, true, true⟩
-
-theorem iocp_guard_decoded : parseIocpGuard iocpGuardSource = some expectedGuard := by
-  decide +kernel
-
--- Mutation control: changing KEY_POSTED_SHIFT from 1 to 0 changes the decoded spec.
-def mutatedShiftSource : List UInt8 :=
-  ("pub(crate) const KEY_KERNEL: usize = 1; pub(crate) const KEY_POSTED_SHIFT: u32 = 0; " ++
-   "pub(crate) const MAX_REQUEST_ID: u64 = (1u64 << 63) - 1; " ++
-   "pub(crate) fn posted_key(id: u64) -> usize { (id as usize) << KEY_POSTED_SHIFT } " ++
-   "if slot_id != expected_id || expected_id > MAX_REQUEST_ID { return false; } " ++
-   "if expects_kernel { key == KEY_KERNEL } else { key == posted_key(expected_id) }").toUTF8.data.toList
-
-theorem iocp_guard_mutation_rejected :
-    parseIocpGuard mutatedShiftSource ≠ some expectedGuard := by
-  decide +kernel
-
-def keyKernel : Nat := expectedGuard.keyKernel
-
-def maxRequestId : Nat := 2 ^ expectedGuard.maxRequestIdBits - 1
-
-def postedKey (id : UInt64) : Nat := id.toNat <<< expectedGuard.postedShift
-
-def packetMatches (g : GuardSpec) (key : Nat) (expectsKernel : Bool)
-    (expectedId slotId : UInt64) : Bool :=
-  let slotOk := !g.checksSlotId || (slotId == expectedId)
-  let boundOk := !g.checksMaxId || (expectedId.toNat ≤ 2 ^ g.maxRequestIdBits - 1)
-  let keyOk :=
-    if expectsKernel then
-      !g.checksKernelKey || (key == g.keyKernel)
-    else
-      !g.checksPostedKey || (key == (expectedId.toNat <<< g.postedShift))
-  slotOk && boundOk && keyOk
-
-theorem iocp_key_kind_disjoint (id : UInt64) : postedKey id ≠ keyKernel := by
-  simp only [postedKey, keyKernel, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one]
-  omega
-
-theorem iocp_posted_key_injective (a b : UInt64)
-    (ha : a.toNat ≤ maxRequestId) (hb : b.toNat ≤ maxRequestId) :
-    postedKey a = postedKey b → a = b := by
-  intro h
-  simp only [postedKey, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one] at h
-  have hNat : a.toNat = b.toNat := by omega
-  exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat)
-
-theorem iocp_valid_packet_iff (key : Nat) (expectsKernel : Bool)
-    (expectedId slotId : UInt64) :
-    packetMatches expectedGuard key expectsKernel expectedId slotId = true ↔
-      slotId = expectedId ∧ expectedId.toNat ≤ maxRequestId ∧
-        (if expectsKernel then key = keyKernel else key = postedKey expectedId) := by
-  cases expectsKernel <;>
-    simp [packetMatches, expectedGuard, keyKernel, maxRequestId, postedKey, and_assoc] <;> intro _ _ <;> exact decide_eq_true_iff
-
-structure LiveSlot where
-  ovAddr : Nat
-  id : UInt64
-  slotId : UInt64
-  expectsKernel : Bool
-  deriving DecidableEq
-
-def processPacket (g : GuardSpec) (table : List LiveSlot) (ovAddr key : Nat) :
-    Option (UInt64 × List LiveSlot) :=
-  match table.find? (fun s => s.ovAddr == ovAddr) with
-  | none => none
-  | some entry =>
-    if packetMatches g key entry.expectsKernel entry.id entry.slotId then
-      some (entry.id, table.filter (fun s => s.ovAddr != ovAddr))
-    else
-      none
-
-theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel : Bool)
-    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
-    packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId = false := by
-  cases hEq : packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId
-  · rfl
-  · exfalso
-    have hTrue := hEq
-    rw [iocp_valid_packet_iff] at hTrue
-    obtain ⟨_, _, hKey⟩ := hTrue
-    cases expectsKernel
-    · simp only [Bool.false_eq_true, ↓reduceIte] at hKey
-      exact hNe (iocp_posted_key_injective oldId newId hOld hNew hKey)
-    · simp only [↓reduceIte] at hKey
-      exact iocp_key_kind_disjoint oldId hKey
-
-theorem iocp_reused_slot_preserves_live_entry (table : List LiveSlot)
-    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel : Bool)
-    (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
-      some ⟨ovAddr, newId, newId, expectsKernel⟩)
-    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
-    processPacket expectedGuard table ovAddr (postedKey oldId) = none := by
-  simp [processPacket, hEntry, iocp_stale_completion_rejected oldId newId expectsKernel hNe hOld hNew]
-
-end Vesper.FiberLease.IocpGuard
-
-
 namespace Vesper.FiberLease.SchedulerBridge
 
 /-! Scheduler arrival and ownership-preservation bridge decoded directly from
-    `crates/vesper-pulse/src/scheduler.rs`. -/
+    the runtime's `runtime.ves`. -/
 
 def schedulerSource : List UInt8 :=
-  rust_bytes_between "../crates/vesper-pulse/src/scheduler.rs"
-    "pub fn spawn(&mut self, continuation: C)" "Ok(true)\n    }"
+  ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn add_task(" "/// Schedule a created fiber with the file"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn exited(" "/// Act on what a start"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn step[" "/// Answer a read's completion."
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "fn enqueue(" "/// Run one compensation step"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "pub fn runtime_cancel[" "/// Poll the driver, resume"
+  ++ [(10 : UInt8)] ++ ves_bytes "../packages/vesper-pulse-native/src/runtime.ves"
+    "pub fn runtime_tick[" "pub fn runtime_is_cancelled("
 
 structure SchedulerSpec where
   spawnCallsQueue : Bool
@@ -1366,22 +1218,46 @@ structure SchedulerSpec where
 def parseScheduler (src : List UInt8) : Option SchedulerSpec := do
   let t := splitTokens src
   let spawnCallsQueue :=
-    containsSublist t ["pub", "fn", "spawn(&mut", "self,", "continuation:", "C)", "{", "self.queues.spawn(continuation);", "}"]
+    containsSublist t
+      ["rt.ready.push(Event", "{", "task,", "kind:", "EVENT_START,", "cancelled:", "false,",
+        "errno:", "0,", "start:", "0,", "len:", "0", "});"]
   let cancelCancelsReadyAndDriver :=
-    containsSublist t ["self.queues.cancel_ready();", "self.driver.cancel_all()"]
+    containsSublist t
+      ["for", "i", "in", "rt.ready_head..rt.ready.len()", "{", "match", "rt.ready.try_get(i)", "{",
+        "Option::Some(queued)", "=>", "{", "let", "mut", "wrapped", "=", "queued;",
+        "wrapped.cancelled", "=", "true;", "let", "_", "=", "rt.ready.try_set(i,", "wrapped);",
+        "}"] &&
+    containsSublist t
+      ["let", "errno", "=", "driver.cancel_all();"]
   let enqueuePushesIo :=
-    containsSublist t ["self.queues.io(", "request.continuation,", "IoEvent", "{", "file:", "request.file,", "buffer:", "request.buffer,", "result:", "event.result,", "},", ");"]
+    containsSublist t
+      ["rt.ready.push(Event", "{", "task:", "item.task,", "kind:", "EVENT_IO,", "cancelled:",
+        "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"]
   let pollErrorEnqueuesCompleted :=
-    containsSublist t ["Ok(events)", "=>", "self.enqueue(events),"] &&
-    containsSublist t ["Err(e)", "=>", "{", "self.enqueue(e.completed);", "return", "Err(e.error);", "}"]
+    containsSublist t
+      ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+        "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
+        "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+        "rt,", "inout", "driver,", "event);"] &&
+    containsSublist t
+      ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"]
   let yieldReenqueues :=
-    containsSublist t ["Step::Yield(next)", "=>", "self.queues.yielded(next),"]
+    containsSublist t
+      ["if", "op", "==", "OP_YIELD", "{", "rt.ready.push(Event", "{", "task,", "kind:",
+        "EVENT_YIELD,", "cancelled:", "false,", "errno:", "0,", "start:", "0,", "len:", "0,",
+        "});", "return;", "}"]
   let submitErrReenqueuesIo :=
-    containsSublist t ["if", "let", "Err((error,", "request))", "=", "self.driver.submit(request)", "{", "self.enqueue(vec![Finished", "{", "request,", "result:", "Err(error),", "}]);", "}"]
+    containsSublist t
+      ["if", "refused", "!=", "0", "{", "rt.ready.push(Event", "{", "task,", "kind:", "EVENT_IO,",
+        "cancelled:", "false,", "errno:", "refused,", "start:", "0,", "len:", "0,", "});", "}"]
   let completeRecords :=
-    containsSublist t ["Step::Complete(value)", "=>", "self.queues.push_completed(value),"]
+    containsSublist t
+      ["if", "exit_completes(status,", "ended.typed_failures)", "{", "keep_completion(inout",
+        "rt,", "fiber,", "status,", "result);"]
   let failedRecords :=
-    containsSublist t ["Step::Failed(error)", "=>", "self.queues.push_failure(error),"]
+    containsSublist t
+      ["}", "else", "if", "status", "==", "EXIT_FAILED", "{", "record_failure(inout", "rt,",
+        "ended.fiber_id,", "FAILURE_EXIT,", "result,", "false);"]
   return ⟨spawnCallsQueue, cancelCancelsReadyAndDriver, enqueuePushesIo,
           pollErrorEnqueuesCompleted, yieldReenqueues, submitErrReenqueuesIo,
           completeRecords, failedRecords⟩
@@ -1393,7 +1269,7 @@ theorem scheduler_decoded : parseScheduler schedulerSource = some expectedSchedu
   decide +kernel
 
 theorem scheduler_mutation_rejected :
-    parseScheduler ("pub fn spawn(&mut self, continuation: C) {}".toUTF8.data.toList) ≠
+    parseScheduler ("fn add_task() {}".toUTF8.data.toList) ≠
       some expectedScheduler := by
   decide +kernel
 
