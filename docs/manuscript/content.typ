@@ -4224,7 +4224,7 @@ affine enum StreamList[T] {
             Box(rest) => rest,
         },
         Box(StreamList::Cons(head, tail)) => {
-            StreamList::Cons(head, Box::new(StreamList::Append(sink tail, sink right)))
+            StreamList::Cons(head, Box::new(StreamList::Append(tail, right)))
         }
     }
 }
