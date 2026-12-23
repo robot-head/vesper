@@ -6,7 +6,8 @@
 //     parameter `inout env: E` before it and a last argument `inout E`;
 //   * a call `f(a)` passes `env` on, and so does lending `f` to a callee;
 //   * a closure literal lent there takes what it changes as that last
-//     argument: the one place it changes, a record of several, or unit.
+//     argument: the one place it changes, a record of several, or unit;
+//   * a function lent there is wrapped in a closure with a unit environment.
 //
 // Each callee keeps one definition, whatever its callers capture. The
 // rewritten text is only for the lowering input: the front end has already
@@ -21,6 +22,7 @@ use @vesper/ast::{
     EX_FIELD,
     EX_NAME,
     ExprNode,
+    FUNCTION_PARAM_WORDS,
     FnNode,
     ImplNode,
     ParamNode,
@@ -29,13 +31,22 @@ use @vesper/ast::{
     expr_at,
     list_at,
     list_len,
+    none as ast_none,
     pat_at,
     type_at,
 };
 use @vesper/ast::generators::{EX_ASSIGN, EX_CLOSURE, EX_INDEX, PAT_BIND};
 use @vesper/ast::lower::lower_surface_source;
 use @vesper/check-collect::name_text;
-use @vesper/check-data::util::{ENVIRONMENT_RECORD_PREFIX, add, inc, n32, w};
+use @vesper/check-data::util::{
+    ENVIRONMENT_RECORD_PREFIX,
+    add,
+    inc,
+    n32,
+    return_vector,
+    take_vector,
+    w,
+};
 use self::callbacks::{
     Plan,
     add_edit,
@@ -63,6 +74,9 @@ const RESERVED_TYPE: Str = "VesperEnv";
 const INOUT_WORD: Str = "inout";
 const FN_WORD: Str = "fn";
 const SELF_NAME: Str = "self";
+const PATH_SEPARATOR: Str = "::";
+// Parameter names of the closure that wraps a lent function.
+const FORWARD_PREFIX: Str = "vesper_arg_value_";
 // The sequence operations that change their receiver.
 const MUTATORS: Str = " push pop set try_set reserve reserve_exact try_reserve_exact extend extend_from_slice truncate clear push_str insert remove ";
 const PASS_INOUT: u8 = 1;
@@ -75,18 +89,37 @@ const CLOSE_BRACE: u8 = 125;
 const PIPE: u8 = 124;
 const COMMA: u8 = 44;
 const NOT_FOUND: u64 = 18446744073709551615;
+const PASS_IN: u32 = 0;
 
 // A parameter that takes a lent `inout` callback: parameter `index` of
-// function `func`, named `name`.
+// function `func`, named `name`. A method is called on a receiver, which is
+// not among the call's arguments.
 copy struct Stateful {
     func: u64,
     func_name: u32,
     index: u64,
     name: u32,
+    method: bool,
+}
+
+// A closure literal lent to such a parameter: it spans `start..end`, its
+// changed captures are `changed[first..first + count]`, and `number` names
+// its environment.
+copy struct Lent {
+    id: u32,
+    start: u32,
+    end: u32,
+    first: u64,
+    count: u64,
+    number: u64,
 }
 
 struct Rewrite {
     params: ChunkSeq[Stateful],
+    lent: ChunkSeq[Lent],
+    changed: ChunkSeq[u32],
+    // Expressions that may name a stateful function or parameter.
+    allowed: ChunkSeq[u32],
     // Starts of the names already renamed.
     renamed: ChunkSeq[u32],
     // The next number of a generated local.
@@ -101,7 +134,7 @@ fn param_of(in ast: Ast, f: FnNode, i: u64) -> Option[ParamNode] {
     ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
 }
 
-fn contains(in values: ChunkSeq[u32], value: u32) -> bool {
+fn contains(in values: Slice[u32], value: u32) -> bool {
     for i in 0..values.len() {
         if values.try_get(i) == Option::Some(value) {
             return true;
@@ -175,7 +208,7 @@ fn inout_at(in src: Slice[u8], at: u64) -> u64 {
     NOT_FOUND
 }
 
-fn insert(inout plan: Plan, at: u64, in text: Slice[u8]) {
+fn insert(inout plan.{blob, edits}: Plan, at: u64, in text: Slice[u8]) {
     add_edit(inout plan, at, at, in text);
 }
 
@@ -188,7 +221,7 @@ fn numbered(in prefix: Str, number: u64) -> ChunkSeq[u8] {
 }
 
 // Inserts `text` as the last item before the bracket closing at `close`.
-fn append_item(inout plan: Plan, in src: Slice[u8], close: u64, in text: Slice[u8]) {
+fn append_item(inout plan.{blob, edits}: Plan, in src: Slice[u8], close: u64, in text: Slice[u8]) {
     let mut end = close;
     while end > 0 && is_space(byte_at(in src, end -% 1)) {
         end = end -% 1;
@@ -215,7 +248,54 @@ fn in_impl(in ast: Ast, func: u64) -> bool {
     false
 }
 
-fn find_stateful(in ast: Ast, inout r: Rewrite) -> bool {
+// Whether a method call can only mean `f`: no other function or sequence
+// operation has its name, its receiver is `self`, and no call writes it as a
+// path.
+fn sole_method(in ast: Ast, f: FnNode) -> bool {
+    if list_len(in ast, f.params) == 0 || listed_mutator(in ast, f.name) {
+        return false;
+    }
+    match param_of(in ast, f, 0) {
+        Option::Some(receiver) => {
+            let spelled = name_text(in ast, receiver.name);
+            if !same_bytes(in spelled.as_bytes(), in SELF_NAME.as_bytes()) {
+                return false;
+            }
+        },
+        Option::None => return false,
+    }
+    let mut named: u64 = 0;
+    for i in 0..ast.fns.len() {
+        if let Option::Some(g) = node_of(in ast, i) {
+            if g.name == f.name {
+                named = inc(named);
+            }
+        }
+    }
+    if named != 1 {
+        return false;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    put(inout path, in PATH_SEPARATOR);
+    let spelled = name_text(in ast, f.name);
+    path.extend(in spelled.as_bytes());
+    for i in 0..ast.exprs.len() {
+        let x = expr_at(in ast, n32(i));
+        if x.kind != EX_NAME {
+            continue;
+        }
+        let text = name_text(in ast, x.a);
+        let bytes = text.as_bytes();
+        if bytes.len() >= path.len()
+            && same_bytes(in bytes[bytes.len() -% path.len()..bytes.len()], in path.as_slice())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_stateful(in ast: Ast, inout r.{params}: Rewrite) -> bool {
     for i in 0..ast.fns.len() {
         let f = match node_of(in ast, i) {
             Option::Some(f) => f,
@@ -227,14 +307,50 @@ fn find_stateful(in ast: Ast, inout r: Rewrite) -> bool {
                 Option::None => return false,
             };
             if p.pass == PASS_INOUT && type_at(in ast, p.ty).kind == TYPE_FUNCTION {
-                if in_impl(in ast, i) {
+                let method = in_impl(in ast, i);
+                if method && !sole_method(in ast, f) {
                     return false;
                 }
-                r.params.push(Stateful { func: i, func_name: f.name, index: k, name: p.name });
+                r.params.push(Stateful {
+                    func: i,
+                    func_name: f.name,
+                    index: k,
+                    name: p.name,
+                    method,
+                });
             }
         }
     }
     true
+}
+
+// The function name a call names, and whether it is a method call, or
+// NOT_FOUND.
+fn called(in ast: Ast, x: ExprNode) -> (u64, bool) {
+    let callee = expr_at(in ast, x.a);
+    if callee.kind == EX_NAME {
+        return (widen_u64(callee.a), false);
+    }
+    if callee.kind == EX_FIELD {
+        return (widen_u64(callee.b), true);
+    }
+    (NOT_FOUND, false)
+}
+
+// The stateful parameter argument `k` of the call is passed to, or NOT_FOUND.
+fn stateful_argument(in ast: Ast, in r: Rewrite, x: ExprNode, k: u64) -> u64 {
+    let (name, method) = called(in ast, x);
+    for i in 0..r.params.len() {
+        if let Option::Some(s) = r.params.try_get(i) {
+            if widen_u64(s.func_name) == name
+                && s.method == method
+                && s.index == add(k, if method { 1 } else { 0 })
+            {
+                return i;
+            }
+        }
+    }
+    NOT_FOUND
 }
 
 // The function whose body holds `x`, or NOT_FOUND.
@@ -267,10 +383,10 @@ fn stateful_param(in r: Rewrite, func: u64, name: u32) -> u64 {
     NOT_FOUND
 }
 
-fn stateful_position(in r: Rewrite, func_name: u32, index: u64) -> bool {
+fn is_stateful_function(in r: Rewrite, name: u32) -> bool {
     for i in 0..r.params.len() {
         if let Option::Some(s) = r.params.try_get(i) {
-            if s.func_name == func_name && s.index == index {
+            if s.func_name == name && !s.method {
                 return true;
             }
         }
@@ -278,12 +394,12 @@ fn stateful_position(in r: Rewrite, func_name: u32, index: u64) -> bool {
     false
 }
 
-fn is_stateful_function(in r: Rewrite, name: u32) -> bool {
-    for i in 0..r.params.len() {
-        if let Option::Some(s) = r.params.try_get(i) {
-            if s.func_name == name {
-                return true;
-            }
+// Whether a closure literal holds the expression `x`.
+fn within_closure(in ast: Ast, x: ExprNode) -> bool {
+    for i in 0..ast.exprs.len() {
+        let y = expr_at(in ast, n32(i));
+        if y.kind == EX_CLOSURE && y.start <= x.start && x.end <= y.end {
+            return true;
         }
     }
     false
@@ -310,31 +426,31 @@ fn binds_within(in ast: Ast, name: u32, from: u32, to: u32) -> bool {
 
 // Every use of a stateful function is a direct call, and every use of a
 // stateful parameter a call of it or lending it to another one.
-fn uses_are_direct(in ast: Ast, in r: Rewrite) -> bool {
-    let mut allowed = ChunkSeq::new[u32]();
+fn uses_are_direct(in ast: Ast, inout r: Rewrite) -> bool {
     for i in 0..ast.exprs.len() {
         let x = expr_at(in ast, n32(i));
         if x.kind != EX_CALL {
             continue;
         }
-        allowed.push(x.a);
-        let callee = expr_at(in ast, x.a);
-        if callee.kind != EX_NAME {
-            continue;
-        }
+        r.allowed.push(x.a);
         for k in 0..list_len(in ast, x.c) {
-            if stateful_position(in r, callee.a, k) {
-                allowed.push(arg_at(in ast, list_at(in ast, x.c, k)).expr);
+            if stateful_argument(in ast, in r, x, k) != NOT_FOUND {
+                r.allowed.push(arg_at(in ast, list_at(in ast, x.c, k)).expr);
             }
         }
     }
     for i in 0..ast.exprs.len() {
         let x = expr_at(in ast, n32(i));
-        if x.kind != EX_NAME || contains(in allowed, n32(i)) {
+        if x.kind != EX_NAME {
             continue;
         }
-        if is_stateful_function(in r, x.a)
-            || stateful_param(in r, owner_of(in ast, x), x.a) != NOT_FOUND
+        let parameter = stateful_param(in r, owner_of(in ast, x), x.a) != NOT_FOUND;
+        // A closure that used such a parameter would change its environment.
+        if parameter && within_closure(in ast, x) {
+            return false;
+        }
+        if !contains(in r.allowed.as_slice(), n32(i))
+            && (parameter || is_stateful_function(in r, x.a))
         {
             return false;
         }
@@ -380,7 +496,7 @@ fn root_of(in ast: Ast, id: u32) -> u64 {
 
 // Whether a method named `name` changes its receiver: a sequence operation,
 // or one the module declares with `inout self`.
-fn mutates_receiver(in ast: Ast, name: u32) -> bool {
+fn listed_mutator(in ast: Ast, name: u32) -> bool {
     let text = name_text(in ast, name);
     let mut spaced = ChunkSeq::new[u8]();
     put(inout spaced, in " ");
@@ -394,13 +510,20 @@ fn mutates_receiver(in ast: Ast, name: u32) -> bool {
             return true;
         }
     }
+    false
+}
+
+fn mutates_receiver(in ast: Ast, name: u32) -> bool {
+    if listed_mutator(in ast, name) {
+        return true;
+    }
     for i in 0..ast.fns.len() {
         if let Option::Some(f) = node_of(in ast, i) {
             if f.name != name || list_len(in ast, f.params) == 0 {
                 continue;
             }
             if let Option::Some(p) = param_of(in ast, f, 0) {
-                if p.pass == PASS_INOUT && name_text(in ast, p.name).as_bytes().len() > 0 {
+                if p.pass == PASS_INOUT {
                     let first = name_text(in ast, p.name);
                     if same_bytes(in first.as_bytes(), in SELF_NAME.as_bytes()) {
                         return true;
@@ -419,7 +542,9 @@ fn note_write(in ast: Ast, closure: ExprNode, place: u32, inout written: ChunkSe
     }
     let name = n32(root);
     // A name the closure binds is its own, not a captured one.
-    if !contains(in written, name) && !binds_within(in ast, name, closure.start, closure.end) {
+    if !contains(in written.as_slice(), name)
+        && !binds_within(in ast, name, closure.start, closure.end)
+    {
         written.push(name);
     }
 }
@@ -450,24 +575,113 @@ fn changed_captures(in ast: Ast, closure: ExprNode) -> ChunkSeq[u32] {
     written
 }
 
-// Whether another closure literal holds `closure`.
-fn nested_closure(in ast: Ast, id: u32, closure: ExprNode) -> bool {
+// The closure literals lent to stateful parameters, with what each changes.
+fn find_lent(in ast: Ast, inout r: Rewrite) {
     for i in 0..ast.exprs.len() {
-        let y = expr_at(in ast, n32(i));
-        if n32(i) != id
-            && y.kind == EX_CLOSURE
-            && y.start <= closure.start
-            && closure.end <= y.end
-        {
-            return true;
+        let x = expr_at(in ast, n32(i));
+        if x.kind != EX_CALL {
+            continue;
+        }
+        for k in 0..list_len(in ast, x.c) {
+            if stateful_argument(in ast, in r, x, k) == NOT_FOUND {
+                continue;
+            }
+            let id = arg_at(in ast, list_at(in ast, x.c, k)).expr;
+            let closure = expr_at(in ast, id);
+            if closure.kind != EX_CLOSURE {
+                continue;
+            }
+            let changed = changed_captures(in ast, closure);
+            let first = r.changed.len();
+            for j in 0..changed.len() {
+                r.changed.push(changed.try_get(j).unwrap_or(0));
+            }
+            r.lent.push(Lent {
+                id,
+                start: closure.start,
+                end: closure.end,
+                first,
+                count: changed.len(),
+                number: r.fresh,
+            });
+            r.fresh = inc(r.fresh);
         }
     }
-    false
+}
+
+// The innermost lent closure that holds `start..end` and changes `name`,
+// other than the closure `skip`, or NOT_FOUND.
+fn changing(in r: Rewrite, name: u32, start: u32, end: u32, skip: u32) -> u64 {
+    let mut best = NOT_FOUND;
+    let mut best_start: u32 = 0;
+    for i in 0..r.lent.len() {
+        let c = match r.lent.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        if c.id == skip || start < c.start || c.end < end {
+            continue;
+        }
+        for j in 0..c.count {
+            if r.changed.try_get(add(c.first, j)) == Option::Some(name)
+                && (best == NOT_FOUND || best_start <= c.start)
+            {
+                best = i;
+                best_start = c.start;
+            }
+        }
+    }
+    best
+}
+
+// What the captured `name` is called where `lent[at]` changes it: the
+// closure's own environment, or a field of its record.
+fn put_place(in ast: Ast, in r: Rewrite, at: u64, name: u32, inout o: ChunkSeq[u8]) {
+    let spelled = name_text(in ast, name);
+    match r.lent.try_get(at) {
+        Option::Some(c) => {
+            let own = numbered(in ARGUMENT_PREFIX, c.number);
+            o.extend(in own.as_slice());
+            if c.count > 1 {
+                put(inout o, in ".");
+                o.extend(in spelled.as_bytes());
+            }
+        },
+        Option::None => o.extend(in spelled.as_bytes()),
+    }
+}
+
+// Renames each use of a captured name inside the closures that change it.
+fn rename_uses(
+    in ast: Ast,
+    in src: Slice[u8],
+    inout plan.{blob, edits}: Plan,
+    inout r: Rewrite,
+) -> bool {
+    for i in 0..ast.exprs.len() {
+        let y = expr_at(in ast, n32(i));
+        if y.kind != EX_NAME || contains(in r.renamed.as_slice(), y.start) {
+            continue;
+        }
+        let at = changing(in r, y.a, y.start, y.end, ast_none());
+        if at == NOT_FOUND {
+            continue;
+        }
+        let spelled = name_text(in ast, y.a);
+        if !same_bytes(in src[w(y.start)..w(y.end)], in spelled.as_bytes()) {
+            return false;
+        }
+        r.renamed.push(y.start);
+        let mut place = ChunkSeq::new[u8]();
+        put_place(in ast, in r, at, y.a, inout place);
+        add_edit(inout plan, w(y.start), w(y.end), in place.as_slice());
+    }
+    true
 }
 
 // The closure takes the environment `name` as its last parameter.
 fn add_closure_param(
-    inout plan: Plan,
+    inout plan.{blob, edits}: Plan,
     in src: Slice[u8],
     closure: ExprNode,
     in name: Slice[u8],
@@ -504,91 +718,69 @@ fn add_closure_param(
     false
 }
 
-// Renames the closure's uses of `name` to the place `place`.
-fn rename_uses(
-    in ast: Ast,
-    in src: Slice[u8],
-    inout plan: Plan,
-    inout r: Rewrite,
-    closure: ExprNode,
-    name: u32,
-    in place: Slice[u8],
-) -> bool {
-    let spelled = name_text(in ast, name);
-    for i in 0..ast.exprs.len() {
-        let y = expr_at(in ast, n32(i));
-        if y.kind != EX_NAME || y.a != name || y.start < closure.start || closure.end < y.end {
-            continue;
-        }
-        if contains(in r.renamed, y.start) {
-            continue;
-        }
-        if !same_bytes(in src[w(y.start)..w(y.end)], in spelled.as_bytes()) {
-            return false;
-        }
-        r.renamed.push(y.start);
-        add_edit(inout plan, w(y.start), w(y.end), in place);
-    }
-    true
-}
-
 // The text written around a call for the environments its arguments need.
 struct Wrapper {
     before: ChunkSeq[u8],
     after: ChunkSeq[u8],
 }
 
-// Passes the environment of argument `arg`, a closure literal, a call of
-// which is being rewritten.
+// Passes the environment of the closure literal `id` to the call that lends
+// it.
 fn pass_closure(
     in ast: Ast,
     in src: Slice[u8],
-    inout plan: Plan,
-    inout r: Rewrite,
+    inout plan.{blob, edits, tail}: Plan,
+    in r: Rewrite,
     id: u32,
     inout wrap: Wrapper,
 ) -> bool {
     let closure = expr_at(in ast, id);
-    let at = inout_at(in src, w(closure.start));
-    if at == NOT_FOUND {
-        return false;
+    let mut found: Option[Lent] = Option::None;
+    for i in 0..r.lent.len() {
+        if let Option::Some(c) = r.lent.try_get(i) {
+            if c.id == id {
+                found = Option::Some(c);
+            }
+        }
     }
-    let changed = changed_captures(in ast, closure);
-    if !changed.is_empty() && nested_closure(in ast, id, closure) {
-        return false;
-    }
-    let number = r.fresh;
-    r.fresh = inc(number);
-    let env = numbered(in ENV_PREFIX, number);
-    let own = numbered(in ARGUMENT_PREFIX, number);
+    let lent = match found {
+        Option::Some(c) => c,
+        Option::None => return false,
+    };
+    // `inout` may be left to the parameter's pass.
+    let written = inout_at(in src, w(closure.start));
+    let at = if written == NOT_FOUND {
+        w(closure.start)
+    } else {
+        written
+    };
+    let env = numbered(in ENV_PREFIX, lent.number);
+    let own = numbered(in ARGUMENT_PREFIX, lent.number);
     if !add_closure_param(inout plan, in src, closure, in own.as_slice()) {
         return false;
     }
     let mut passed = ChunkSeq::new[u8]();
     put(inout passed, in "inout ");
-    if changed.len() == 1 {
+    if lent.count == 1 {
         // The one place the closure changes is its environment.
-        let name = changed.try_get(0).unwrap_or(0);
-        let spelled = name_text(in ast, name);
-        passed.extend(in spelled.as_bytes());
-        if !rename_uses(in ast, in src, inout plan, inout r, closure, name, in own.as_slice()) {
-            return false;
-        }
+        let name = r.changed.try_get(lent.first).unwrap_or(0);
+        let outer = changing(in r, name, closure.start, closure.end, id);
+        put_place(in ast, in r, outer, name, inout passed);
     } else {
         passed.extend(in env.as_slice());
         put(inout wrap.before, in "let mut ");
         wrap.before.extend(in env.as_slice());
         put(inout wrap.before, in " = ");
-        if changed.is_empty() {
+        if lent.count == 0 {
             put(inout wrap.before, in "()");
         } else {
-            let record = numbered(in ENVIRONMENT_RECORD_PREFIX, number);
+            let record = numbered(in ENVIRONMENT_RECORD_PREFIX, lent.number);
             wrap.before.extend(in record.as_slice());
             put(inout wrap.before, in " { ");
             put(inout plan.tail, in "struct ");
             plan.tail.extend(in record.as_slice());
             plan.tail.push(OPEN_BRACKET);
-            for i in 0..changed.len() {
+            for i in 0..lent.count {
                 if i > 0 {
                     put(inout plan.tail, in ", ");
                 }
@@ -596,8 +788,13 @@ fn pass_closure(
                 put_decimal(inout plan.tail, i);
             }
             put(inout plan.tail, in "] {\n");
-            for i in 0..changed.len() {
-                let name = changed.try_get(i).unwrap_or(0);
+            for i in 0..lent.count {
+                let name = r.changed.try_get(add(lent.first, i)).unwrap_or(0);
+                // The extraction writes an aborted record back to the
+                // locals its fields name, so none may be another closure's.
+                if changing(in r, name, closure.start, closure.end, id) != NOT_FOUND {
+                    return false;
+                }
                 let spelled = name_text(in ast, name);
                 if i > 0 {
                     put(inout wrap.before, in ", ");
@@ -611,21 +808,6 @@ fn pass_closure(
                 put(inout plan.tail, in FIELD_TYPE_PREFIX);
                 put_decimal(inout plan.tail, i);
                 put(inout plan.tail, in ",\n");
-                let mut field = ChunkSeq::new[u8]();
-                field.extend(in own.as_slice());
-                put(inout field, in ".");
-                field.extend(in spelled.as_bytes());
-                if !rename_uses(
-                    in ast,
-                    in src,
-                    inout plan,
-                    inout r,
-                    closure,
-                    name,
-                    in field.as_slice(),
-                ) {
-                    return false;
-                }
                 wrap.after.extend(in spelled.as_bytes());
                 put(inout wrap.after, in " = ");
                 wrap.after.extend(in env.as_slice());
@@ -643,19 +825,109 @@ fn pass_closure(
     true
 }
 
+// The number of parameters of the function type of stateful parameter `s`,
+// or NOT_FOUND where one is not `in`.
+fn read_only_arity(in ast: Ast, s: Stateful) -> u64 {
+    let f = match node_of(in ast, s.func) {
+        Option::Some(f) => f,
+        Option::None => return NOT_FOUND,
+    };
+    let p = match param_of(in ast, f, s.index) {
+        Option::Some(p) => p,
+        Option::None => return NOT_FOUND,
+    };
+    let node = type_at(in ast, p.ty);
+    let words = list_len(in ast, node.a);
+    let mut at: u64 = 0;
+    let mut count: u64 = 0;
+    while at < words {
+        if list_at(in ast, node.a, at) != PASS_IN {
+            return NOT_FOUND;
+        }
+        at = add(at, FUNCTION_PARAM_WORDS);
+        count = inc(count);
+    }
+    count
+}
+
+// Lends the function `value`, which is not a stateful parameter, to the
+// stateful parameter `s`: a closure that calls it, with a unit environment.
+fn pass_function(
+    in ast: Ast,
+    in src: Slice[u8],
+    inout plan.{blob, edits, work.bytes}: Plan,
+    inout r.{fresh}: Rewrite,
+    value: ExprNode,
+    s: Stateful,
+    inout wrap.{before}: Wrapper,
+) -> bool {
+    let arity = read_only_arity(in ast, s);
+    if arity == NOT_FOUND {
+        return false;
+    }
+    let number = r.fresh;
+    r.fresh = inc(number);
+    let env = numbered(in ENV_PREFIX, number);
+    put(inout wrap.before, in "let mut ");
+    wrap.before.extend(in env.as_slice());
+    put(inout wrap.before, in " = (); ");
+    let written = inout_at(in src, w(value.start));
+    let at = if written == NOT_FOUND {
+        w(value.start)
+    } else {
+        written
+    };
+    let mut passed = ChunkSeq::new[u8]();
+    put(inout passed, in "inout ");
+    passed.extend(in env.as_slice());
+    put(inout passed, in ", ");
+    insert(inout plan, at, in passed.as_slice());
+    let mut closure = take_vector[u8](inout plan.work.bytes);
+    closure.push(PIPE);
+    for i in 0..arity {
+        let item = numbered(in FORWARD_PREFIX, i);
+        closure.extend(in item.as_slice());
+        put(inout closure, in ", ");
+    }
+    put(inout closure, in "inout ");
+    let own = numbered(in ARGUMENT_PREFIX, number);
+    closure.extend(in own.as_slice());
+    closure.push(PIPE);
+    put(inout closure, in " ");
+    closure.extend(in src[w(value.start)..w(value.end)]);
+    closure.push(OPEN_PAREN);
+    for i in 0..arity {
+        if i > 0 {
+            put(inout closure, in ", ");
+        }
+        let item = numbered(in FORWARD_PREFIX, i);
+        closure.extend(in item.as_slice());
+    }
+    closure.push(CLOSE_PAREN);
+    add_edit(inout plan, w(value.start), w(value.end), in closure.as_slice());
+    return_vector[u8](inout plan.work.bytes, sink closure);
+    true
+}
+
 // The calls of stateful functions and of stateful parameters.
-fn rewrite_calls(in ast: Ast, in src: Slice[u8], inout plan: Plan, inout r: Rewrite) -> bool {
+fn rewrite_calls(
+    in ast: Ast,
+    in src: Slice[u8],
+    inout plan.{blob, edits, tail, work.bytes}: Plan,
+    inout r: Rewrite,
+) -> bool {
     for i in 0..ast.exprs.len() {
         let x = expr_at(in ast, n32(i));
         if x.kind != EX_CALL {
             continue;
         }
         let callee = expr_at(in ast, x.a);
-        if callee.kind != EX_NAME {
-            continue;
-        }
         let owner = owner_of(in ast, x);
-        let own = stateful_param(in r, owner, callee.a);
+        let own = if callee.kind == EX_NAME {
+            stateful_param(in r, owner, callee.a)
+        } else {
+            NOT_FOUND
+        };
         if own != NOT_FOUND {
             // A call of the callback itself passes its environment on.
             if x.end == 0 || byte_at(in src, w(x.end) -% 1) != CLOSE_PAREN {
@@ -668,22 +940,20 @@ fn rewrite_calls(in ast: Ast, in src: Slice[u8], inout plan: Plan, inout r: Rewr
             append_item(inout plan, in src, w(x.end) -% 1, in item.as_slice());
             continue;
         }
-        if !is_stateful_function(in r, callee.a) {
-            continue;
-        }
-        // Explicit type arguments would not count the new parameters.
-        if list_len(in ast, x.b) != 0 {
-            return false;
-        }
         let mut wrap = Wrapper { before: ChunkSeq::new[u8](), after: ChunkSeq::new[u8]() };
         for k in 0..list_len(in ast, x.c) {
-            if !stateful_position(in r, callee.a, k) {
+            let param = stateful_argument(in ast, in r, x, k);
+            if param == NOT_FOUND {
                 continue;
+            }
+            // Explicit type arguments would not count the new parameters.
+            if list_len(in ast, x.b) != 0 {
+                return false;
             }
             let arg = arg_at(in ast, list_at(in ast, x.c, k));
             let value = expr_at(in ast, arg.expr);
             if value.kind == EX_CLOSURE {
-                if !pass_closure(in ast, in src, inout plan, inout r, arg.expr, inout wrap) {
+                if !pass_closure(in ast, in src, inout plan, in r, arg.expr, inout wrap) {
                     return false;
                 }
                 continue;
@@ -692,10 +962,22 @@ fn rewrite_calls(in ast: Ast, in src: Slice[u8], inout plan: Plan, inout r: Rewr
                 return false;
             }
             let lent = stateful_param(in r, owner, value.a);
-            let at = inout_at(in src, w(value.start));
-            if lent == NOT_FOUND || at == NOT_FOUND {
-                return false;
+            if lent == NOT_FOUND {
+                let s = match r.params.try_get(param) {
+                    Option::Some(s) => s,
+                    Option::None => return false,
+                };
+                if !pass_function(in ast, in src, inout plan, inout r, value, s, inout wrap) {
+                    return false;
+                }
+                continue;
             }
+            let written = inout_at(in src, w(value.start));
+            let at = if written == NOT_FOUND {
+                w(value.start)
+            } else {
+                written
+            };
             let mut passed = ChunkSeq::new[u8]();
             put(inout passed, in "inout ");
             let env = numbered(in ENV_PREFIX, lent);
@@ -729,8 +1011,13 @@ fn rewrite_calls(in ast: Ast, in src: Slice[u8], inout plan: Plan, inout r: Rewr
 
 // The new type parameters and parameters of each function that takes a
 // lent `inout` callback.
-fn rewrite_signatures(in ast: Ast, in src: Slice[u8], inout plan: Plan, in r: Rewrite) -> bool {
-    let mut generics = ChunkSeq::new[u8]();
+fn rewrite_signatures(
+    in ast: Ast,
+    in src: Slice[u8],
+    inout plan.{blob, edits, work.bytes}: Plan,
+    in r: Rewrite,
+) -> bool {
+    let mut generics = take_vector[u8](inout plan.work.bytes);
     for i in 0..r.params.len() {
         let s = match r.params.try_get(i) {
             Option::Some(s) => s,
@@ -791,7 +1078,7 @@ fn rewrite_signatures(in ast: Ast, in src: Slice[u8], inout plan: Plan, in r: Re
             name_end = inc(name_end);
         }
         let bracket = skip_spaces(in src, name_end);
-        let mut list = ChunkSeq::new[u8]();
+        let mut list = take_vector[u8](inout plan.work.bytes);
         if byte_at(in src, bracket) == OPEN_BRACKET {
             list.extend(in generics.as_slice());
             put(inout list, in ", ");
@@ -802,8 +1089,10 @@ fn rewrite_signatures(in ast: Ast, in src: Slice[u8], inout plan: Plan, in r: Re
             list.push(CLOSE_BRACKET);
             insert(inout plan, name_end, in list.as_slice());
         }
+        return_vector[u8](inout plan.work.bytes, sink list);
         generics.clear();
     }
+    return_vector[u8](inout plan.work.bytes, sink generics);
     true
 }
 
@@ -821,20 +1110,25 @@ pub fn lent_state_source(in source: Str) -> Option[String] {
     let ast = lower_surface_source(in source).ast;
     let mut r = Rewrite {
         params: ChunkSeq::new[Stateful](),
+        lent: ChunkSeq::new[Lent](),
+        changed: ChunkSeq::new[u32](),
+        allowed: ChunkSeq::new[u32](),
         renamed: ChunkSeq::new[u32](),
         fresh: 0,
     };
-    if !find_stateful(in ast, inout r) || r.params.is_empty() || !uses_are_direct(in ast, in r) {
+    if !find_stateful(in ast, inout r) || r.params.is_empty() || !uses_are_direct(in ast, inout r) {
         return Option::None;
     }
     // Generated locals are numbered after the parameters' environments.
     r.fresh = r.params.len();
+    find_lent(in ast, inout r);
     let mut plan = plan_new();
     if !rewrite_signatures(in ast, in src, inout plan, in r)
         || !rewrite_calls(in ast, in src, inout plan, inout r)
+        || !rename_uses(in ast, in src, inout plan, inout r)
     {
         return Option::None;
     }
-    let buffer = ChunkSeq::new[u8]();
+    let buffer = take_vector[u8](inout plan.work.bytes);
     apply(in src, inout plan, sink buffer)
 }
