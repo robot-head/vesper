@@ -117,6 +117,7 @@ use self::linear::{
     names_inside,
     names_method,
     paths_overlap,
+    pattern_binds,
     is_shared_pattern,
     is_shared_type,
     pattern_binds_at,
@@ -160,6 +161,7 @@ const E_IF: u8 = 13;
 // How many chained method calls an argument may hold for a disjointness proof.
 const CALL_CHAIN_LIMIT: u64 = 8;
 const E_MATCH: u8 = 14;
+const LET_ELSE_ARMS: u32 = 2;
 const E_RETURN: u8 = 15;
 const E_FOR: u8 = 17;
 const E_RANGE: u8 = 18;
@@ -5011,6 +5013,9 @@ fn move_conflicts(
     {
         return true;
     }
+    if moved.kind == E_NAME && moved.start == site && let_else_transfer(in ck, e, moved) {
+        return false;
+    }
     if moved.kind == E_NAME && reinitializes_whole_binding(in ck, e, moved, root, site) {
         return false;
     }
@@ -5194,6 +5199,40 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
         }
     }
     NONE32
+}
+
+// lower_let_else uses the same binder span for the match arm and the
+// outer let. A singleton success tuple moves the arm binding just once.
+// Later reads refer to the new binding. Restrict this to owned results of
+// direct calls, after the borrowed-parameter and view checks above.
+fn let_else_transfer(in ck: Ck, e: u32, moved: Ex) -> bool {
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    while next < ck.exs.len() {
+        let m = ck.ex(wrapping_u32(next));
+        next = ck.next_enclosing(next +% 1, moved.start, moved.end);
+        if m.kind != E_MATCH || m.n != LET_ELSE_ARMS || m.start >= moved.start {
+            continue;
+        }
+        let call = ck.ex(m.x);
+        if call.kind != E_CALL || ck.ex(call.x).kind != E_NAME || call.start <= moved.end {
+            continue;
+        }
+        let arm = match ck.arms.try_get(widen_u64(m.a)) {
+            Option::Some(a) => a,
+            Option::None => continue,
+        };
+        let body = ck.ex(arm.body);
+        if body.kind == E_TUPLE
+            && body.n == 1
+            && body.start == m.start
+            && body.end <= moved.start
+            && ck.kid(widen_u64(body.a)) == e
+            && pattern_binds(in ck, arm.pat, moved.x)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn reinitializes_whole_binding(in ck: Ck, e: u32, moved: Ex, root: u32, site: u64) -> bool {
@@ -6247,7 +6286,10 @@ fn affine_findings(
     let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
     while next != NONE32 {
         let use_name = ck.ex(next);
-        if use_name.y == 0 && ex_site(in ck, next) == site {
+        if use_name.y == 0
+            && ex_site(in ck, next) == site
+            && !(use_name.start == site && let_else_transfer(in ck, next, use_name))
+        {
             uses.push(next);
         }
         next = u32_at(in ck.name_previous, widen_u64(next));
