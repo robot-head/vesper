@@ -199,6 +199,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ffi-lowering/rewrite",
     "packages/vesper-fiber-abi",
     "packages/vesper-fiber-stack",
+    "packages/vesper-flux-quarry",
     "packages/vesper-fmt",
     "packages/vesper-forge",
     "packages/vesper-forge-engine",
