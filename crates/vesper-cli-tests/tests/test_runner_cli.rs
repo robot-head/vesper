@@ -1115,10 +1115,7 @@ fn a_static_library_test_runs_as_a_built_program() {
     let out = vesper(&temp.0, &["test", "."]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
-    assert!(
-        text.contains("PASS test_calls (built and run natively"),
-        "{text}"
-    );
+    assert!(text.contains("PASS test_calls (ok) [native]"), "{text}");
     assert!(
         text.contains("tests: 2 passed, 0 failed (0 file error(s))"),
         "{text}"
