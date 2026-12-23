@@ -1133,18 +1133,22 @@ fn apply_plan(
     true
 }
 
+// What inserting the drop calls gives.
+pub enum Insertion {
+    // The calls, for the effect row check.
+    Inserted(ChunkSeq[DropSite]),
+    // A release has no place, with why.
+    Unplaced(ChunkSeq[u8]),
+}
+
 // Inserts the drop calls of the handles with a drop import into the lowered
-// `program`. False when a drop has no place, with why in `err`.
-pub fn insert(
-    inout ctx: Ctx,
-    inout program: Program,
-    in functions: Functions,
-    inout sites: ChunkSeq[DropSite],
-    inout err: ChunkSeq[u8],
-) -> bool {
+// `program`.
+pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -> Insertion {
+    let mut sites = ChunkSeq::new[DropSite]();
+    let mut err = ChunkSeq::new[u8]();
     let handles = droppable_handles(inout ctx, in program, in functions);
     if handles.types.is_empty() {
-        return true;
+        return Insertion::Inserted(sites);
     }
     let mut emitted = false;
     for fi in 0..program.fn_count() {
@@ -1169,7 +1173,7 @@ pub fn insert(
                     inout err,
                     in "' uses that generator; open and release the handle between two `yield`s, or keep it outside the generator",
                 );
-                return false;
+                return Insertion::Unplaced(err);
             }
             holding = holding || holds_one(inout ctx, ty, in handles.types);
         }
@@ -1179,7 +1183,7 @@ pub fn insert(
         let before = sites.len();
         release_wildcards(inout ctx, inout program, fi, in handles, inout sites);
         if !refuse_unplaced(inout ctx, in program, fi, in handles.types, inout err) {
-            return false;
+            return Insertion::Unplaced(err);
         }
         let mut plan = ChunkSeq::new[HandleDrop]();
         if !handle_drop_plan(
@@ -1194,7 +1198,7 @@ pub fn insert(
             push_str(inout err, in "the drops of the handles in '");
             push_sym(inout err, in ctx.names, func.name);
             push_str(inout err, in "' cannot be placed");
-            return false;
+            return Insertion::Unplaced(err);
         }
         if !plan.is_empty()
             && !apply_plan(
@@ -1207,14 +1211,14 @@ pub fn insert(
                 inout err,
             )
         {
-            return false;
+            return Insertion::Unplaced(err);
         }
         emitted = emitted || !plan.is_empty() || sites.len() != before;
     }
     if emitted {
         thread_tokens(inout program, in ctx.names);
     }
-    true
+    Insertion::Inserted(sites)
 }
 
 // The drop calls whose function's effect row lacks the library's effect, one
@@ -1253,7 +1257,8 @@ pub fn missing_rows(
 }
 
 // The E0401 message of a call `missing_rows` gives.
-pub fn row_message(in names: Names, site: DropSite, inout r#out: ChunkSeq[u8]) {
+pub fn row_message(in names: Names, site: DropSite) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     r#out.push(APOSTROPHE);
     push_sym(inout r#out, in names, site.graph);
     push_str(inout r#out, in "' may drop a `");
@@ -1268,4 +1273,5 @@ pub fn row_message(in names: Names, site: DropSite, inout r#out: ChunkSeq[u8]) {
         r#out.push(u8_at(in names.text, k));
     }
     push_str(inout r#out, in "] to its effect row");
+    r#out
 }
