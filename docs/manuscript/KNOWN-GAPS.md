@@ -180,15 +180,18 @@ the shipped self-hosted toolchain. So do per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
 `split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
-and function-object coercion after monomorphization: the checker refuses a
-closure lowered to `dyn` whose captures or signature mention the enclosing
-function's type parameters (`E0633`). `vesper run`, `vesper test` and
+and parts of function-object coercion after monomorphization. The checker
+copies a generic function that lowers a closure to `dyn` once for each list of
+type arguments it is called with, and refuses the closure (`E0633`) where the
+function has an effect-row parameter or a trait bound, or where a call's type
+arguments are not written and cannot be read from a literal, a parameter, an
+annotated `let`, the result of a function without type parameters, or the
+annotation of the `let` that takes the result. `vesper run`, `vesper test` and
 `vesper build` compile function objects written in a program's root module,
 and refuse an object type that holds itself, as when a closure captures a
 function object of its own signature. `vesper run` also refuses them in a
 module with generators or `dyn Trait` objects. For lent closures
-(`[T-LentAbs]`), the
-checker judges capture overlap by root binding rather than by field path, the
+(`[T-LentAbs]`), the checker judges capture overlap by root binding rather than by field path, the
 explicit capture clause is not parsed, and boxed capture sets in generic
 adapters (`E0324`) are not checked. `vesper build` refuses a lent closure that
 writes a captured field or aggregate, one that writes from inside another lent
