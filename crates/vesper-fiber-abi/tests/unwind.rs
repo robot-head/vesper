@@ -256,7 +256,17 @@ fn nested_evidence_survives_unwind_and_relocation() {
         let Stop::NoCfi { pc } = trace.stop else {
             panic!("unexpected unwind stop: {:?}", trace.stop)
         };
-        assert_eq!(stack.word_at(frame.cfa - WORD_BYTES as u64), Some(pc));
+        // x86-64 calls push the return address just below the CFA. AArch64
+        // prologues choose where in the frame to save `x30`.
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(stack.word_at(frame.cfa - WORD_BYTES as u64), Some(pc));
+        } else {
+            assert!(
+                (frame.sp..frame.cfa)
+                    .step_by(WORD_BYTES)
+                    .any(|at| stack.word_at(at) == Some(pc))
+            );
+        }
         k.relocate_data();
         for offered in wrong {
             let rejected = k.resume(Resumption::value(offered, 0)).unwrap_err();
