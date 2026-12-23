@@ -983,6 +983,8 @@ _FIELD_TESTS = """test {
         if owner == 11 && key == 2 { 20 } else if owner == 12 && key == 3 { 21 } else { 99 }
     }
 
+    fn dispatch_associated(name: u32) -> u32 { if name == 0 { 22 } else { 99 } }
+
     fn dispatch_step(inout n: u32, id: u32, ghost: bool, pass: u8) -> Value {
         n = n +% 1;
         let mut value = plain(99, 8);
@@ -994,7 +996,7 @@ _FIELD_TESTS = """test {
         let mut n: u32 = 0;
         let (selected, receiver, indirect) = resolve[u32](
             in dispatch_read, in dispatch_place, in dispatch_owner, in dispatch_method,
-            in dispatch_step, 99, inout n, dispatch_read(id), true, sealed,
+            in dispatch_associated, in dispatch_step, 99, inout n, dispatch_read(id), true, sealed,
         );
         selected == expect && receiver == count && n == visits
             && indirect.bits == if visits == 0 { 0 } else { 8 }
@@ -1006,12 +1008,20 @@ _FIELD_TESTS = """test {
     fn test_method_dispatch_self() -> bool { dispatch_probe(3, true, 21, 1, 0) }
     fn test_method_dispatch_miss() -> bool { dispatch_probe(4, false, 4, 0, 1) }
     fn test_method_dispatch_sealed() -> bool { dispatch_probe(4, true, 99, 0, 0) }
+    fn test_method_dispatch_associated() -> bool {
+        let mut n: u32 = 0;
+        let (selected, receiver, indirect) = resolve[u32](
+            in dispatch_read, in dispatch_place, in dispatch_owner, in dispatch_method,
+            in dispatch_associated, in dispatch_step, 99, inout n, dispatch_read(0), false, false,
+        );
+        selected == 22 && receiver == 0 && n == 1 && indirect.bits == 8
+    }
 
     fn call_probe(id: u32, seal_name: u32, open_name: u32, expect: u32, count: u64, visits: u32) -> bool {
         let mut n: u32 = 0;
         let (selected, receiver, indirect) = dispatch_call[u32](
             in dispatch_read, in dispatch_place, in dispatch_owner, in dispatch_method,
-            in dispatch_step, 99, inout n, seal_name, open_name, dispatch_read(id), true,
+            in dispatch_associated, in dispatch_step, 99, inout n, seal_name, open_name, dispatch_read(id), true,
         );
         selected == expect && receiver == count && n == visits
             && indirect.bits == if visits == 0 { 0 } else { 8 }
@@ -1241,6 +1251,7 @@ _METHOD_TESTS = [
     "test_method_dispatch_self",
     "test_method_dispatch_miss",
     "test_method_dispatch_sealed",
+    "test_method_dispatch_associated",
     "test_method_call_seal",
     "test_method_call_open",
     "test_method_call_unsealed",
@@ -1694,6 +1705,73 @@ _MODAL_REGION_NAMES = [
     "SLOT_ARENA_NAME", "NODE_ID_NAME", "WATERMARK_NAME",
 ]
 
+# The loops of `index_names` and the blocks its extraction has.
+_NAME_INDEX = "index_names"
+_NAME_INDEX_BLOCKS = 42
+_NAME_TABLE_CONSTANTS = ["NO_ROW", "NAME_TABLES", "FUNCTION_TABLE", "NOMINAL_TABLE", "CONSTRUCTOR_TABLE"]
+_DECLARATION_ROWS = "in adts: ChunkSeq[AdtNode], in aliases: ChunkSeq[TypeAliasNode]"
+_DECLARATION_ARGS = "in adts, in aliases"
+
+# The tables `index_names` appends to the graph and the reads of them.
+def _name_table_input(graph):
+    parts = []
+    for name in _NAME_TABLE_CONSTANTS:
+        matches = [line for line in graph.splitlines() if line.startswith("const " + name + ": u64 = ")]
+        _require(len(matches) == 1 and matches[0].endswith(";"), "Missing name table constant " + name)
+        parts.append(matches[0])
+    rows = _checker_piece(graph, "fn graph_rows(", "pub fn indexed(")
+    rows = _arena_bind(rows, "in a: Ast", _DECLARATION_ROWS)
+    rows = _arena_bind(rows, "a.adts.len() +% a.type_aliases.len()", "adts.len() +% aliases.len()")
+    indexed = _checker_piece(graph, "pub fn indexed(", "fn table_row(")
+    indexed = _arena_bind(indexed, "in a: Ast", _DECLARATION_ROWS)
+    indexed = _arena_bind(indexed, "graph_rows(in a)", "graph_rows(" + _DECLARATION_ARGS + ")")
+    read = _checker_piece(graph, "fn table_row(", "const NAME_TABLES:")
+    read = _arena_bind(read, "in a: Ast", _DECLARATION_ROWS)
+    _require(read.count("graph_rows(in a)") == 2, "Changed name table read")
+    read = read.replace("graph_rows(in a)", "graph_rows(" + _DECLARATION_ARGS + ")")
+    alias = _checker_piece(graph, "fn alias_name_at(", "// The top-level function `name` names")
+    alias = _arena_bind(alias, "in a: Ast,", "in aliases: ChunkSeq[TypeAliasNode], missing: u32,")
+    alias = _arena_bind(alias, "a.type_aliases.items.try_get(i)", "aliases.try_get(i)")
+    alias = _arena_bind(alias, "None => none(),", "None => missing,")
+    note = _checker_piece(graph, "fn note_constructor(", "// The ADT whose variant `name` spells")
+    # A loop with a reader parameter has no checked CFG, so what the loops
+    # read besides the AST rows arrives as arrays: each item's function, each
+    # function's name and each variant's spelling behind its path.
+    body = _checker_piece(graph, "pub fn index_names(", "const CONSTRUCTOR_SEPARATOR:")
+    body = _arena_bind(body, "pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {", "pub fn index_names(\n    " + _DECLARATION_ROWS + ", in variants: ChunkSeq[VariantNode],\n    in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32, names: u64,\n    in declared: ChunkSeq[u32], in function_names: ChunkSeq[u32], in spelled_names: ChunkSeq[u32],\n    inout graph: ChunkSeq[u64],\n) {")
+    body = _arena_bind(body, "    let names = a.names.len();\n", "")
+    body = _arena_bind(body, "0..a.m_items.len()", "0..declared.len()")
+    body = _arena_bind(body, "function_index_at(in a, i)", "word_or(in declared, i, missing)")
+    body = _arena_bind(body, "fn_node(in a, index).name", "word_or(in function_names, widen_u64(index), missing)")
+    body = _arena_bind(body, "index != none()", "index != missing")
+    body = _arena_bind(body, "adt_node(in a, i).name", "adt_node(in adts, missing, i).name")
+    body = _arena_bind(body, "alias_name_at(in a, i)", "alias_name_at(in aliases, missing, i)")
+    _require(body.count("0..a.adts.len()") == 2, "Changed name table ADT scans")
+    body = body.replace("0..a.adts.len()", "0..adts.len()")
+    body = _arena_bind(body, "0..a.type_aliases.len()", "0..aliases.len()")
+    body = _arena_bind(body, "a.adts.len() +% i", "adts.len() +% i")
+    body = _arena_bind(body, "let adt = adt_node(in a, i);", "let adt = adt_node(in adts, missing, i);")
+    body = _arena_bind(body, "0..list_len(in a, adt.variants)", "0..list_len(in lists, adt.variants)")
+    head, found, rest = body.partition("            let variant = variant_node(")
+    old, closed, tail = rest.partition("note_constructor(inout graph, constructors, names, widen_u64(spelled), adt.name);")
+    _require(found and closed and "symbol(in a, full.as_str())" in old, "Changed constructor spelling")
+    body = head + "\n".join([
+        "            let id = list_at(in lists, in pool, missing, adt.variants, j);",
+        "            let variant = variant_node(in variants, missing, id);",
+        "            note_constructor(inout graph, constructors, names, widen_u64(variant.name), adt.name);",
+        "            let spelled = word_or(in spelled_names, widen_u64(id), missing);",
+        "            note_constructor(inout graph, constructors, names, widen_u64(spelled), adt.name);",
+    ]) + tail
+    parts.append("fn word_or(in rows: ChunkSeq[u32], i: u64, missing: u32) -> u32 {\n    match rows.try_get(i) {\n        Some(word) => word,\n        None => missing,\n    }\n}")
+    # Lean extraction has no checked CFG for a loop that inlines a scalar
+    # constant, so the loops take the declared values as literals.
+    for constant in parts[:len(_NAME_TABLE_CONSTANTS)]:
+        name, _, value = constant.removeprefix("const ").removesuffix(";").partition(": u64 = ")
+        note = note.replace(name, value)
+        body = body.replace(name, value)
+    parts.extend([rows, indexed, read, alias, note, body])
+    return parts
+
 def _nominal_input(ctx, root):
     graph = ctx.std.fs.read_to_string(root + "/" + _MODAL_GRAPH)
     names = ctx.std.fs.read_to_string(root + "/" + _MODAL_NAMES)
@@ -1722,6 +1800,9 @@ def _nominal_input(ctx, root):
     body = _arena_bind(body, "none()", "missing")
     body = _arena_bind(body, "symbol(in a, CAPSULE)", "capsule")
     body = _arena_bind(body, "in a.adts.items, in a.type_aliases.items,", "in adts, in aliases,")
+    body = _arena_bind(body, "indexed(in a, in graph)", "indexed(" + _DECLARATION_ARGS + ", in graph)")
+    body = _arena_bind(body, "table_row(in a, in graph,", "table_row(" + _DECLARATION_ARGS + ", in graph,")
+    parts.extend(_name_table_input(graph))
     # The lean extractor represents both String and its whole Str view as String.
     spelling = "let text = name_text(in a, name);\n    let n = text.as_str();"
     parts.append(_arena_bind(body, spelling, "let n = apply_name(in spell, name);"))
@@ -1776,6 +1857,7 @@ def _dispatch_input(ctx, root, resolver):
     in project: fn(ExprNode) -> Option[Value],
     in fallback: fn(ExprNode) -> u32,
     in lookup: fn(u32, u32) -> u32,
+    in associated: fn(u32) -> u32,
     in step: fn(inout S, u32, bool, u8) -> Value,
     missing: u32,
     inout s: S,"""
@@ -1785,18 +1867,19 @@ def _dispatch_input(ctx, root, resolver):
     body = _arena_bind(body, "place(in a, in g, in s, x)", "project(x)")
     body = _arena_bind(body, "self_owner(in a, s.owner, x)", "fallback(x)")
     body = _arena_bind(body, "method(in a, owner, target.b)", "lookup(owner, target.b)")
+    body = _arena_bind(body, "associated(in a, target.a)", "associated(target.a)")
     body = body.replace("none()", "missing")
     body = _arena_bind(body, "plain(0)", "plain(missing, 0)")
     body = _arena_bind(body, "visit(in a, in g, inout s,", "step(inout s,")
     source = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
-    call = _checker_piece(source, "pub fn call(", "    let mut f = fn_node(in a, id);")
+    call = _checker_piece(source, "pub fn call(", "    let mut f = bound_fn(in a, id);")
     head = "pub fn call(\n    in a: Ast,\n    in g: ChunkSeq[u64],\n    inout s: Flow,\n    site: u32,"
     call = _arena_bind(call, head, args.replace("resolve[S]", "dispatch_call[S]") + "\n    seal_name: u32,\n    open_name: u32,")
     call = _arena_bind(call, ") -> Value {", ") -> (u32, u64, Value) {")
     call = _arena_bind(call, "expr_at(in a, e.a)", "read(e.a)")
     call = _arena_bind(call, "symbol(in a, SEAL)", "seal_name")
     call = _arena_bind(call, "symbol(in a, OPEN)", "open_name")
-    call = _arena_bind(call, "resolve(in a, in g, inout s,", "resolve[S](in read, in project, in fallback, in lookup, in step, missing, inout s,")
+    call = _arena_bind(call, "resolve(in a, in g, inout s,", "resolve[S](in read, in project, in fallback, in lookup, in associated, in step, missing, inout s,")
     return passes + "\n" + body + "\n" + call.replace("none()", "missing") + "\n    (id, receiver, indirect)\n}"
 
 _MODAL_GATE = "packages/vesper-check-diagnostics/src/gate_diagnostic.ves"
@@ -3047,7 +3130,7 @@ def _projection_signature(name):
     if name == _GENERIC_SCAN_END:
         return [], _BODY_INDEX
     if name == _GENERIC_SCAN_HIT:
-        return [_FIELD_ADT_TYPE], _BODY_INDEX
+        return [_IMPL_INDICES[0], _FIELD_ADTS, _BODY_INDEX], _BODY_INDEX
     if name.startswith(_GENERIC_SCAN_BLOCK):
         return _IMPL_INDICES + [_FIELD_ADTS, _BODY_INDEX, _BODY_INDEX], _BODY_INDEX
     if name == _PROJECT_SCAN:
@@ -3489,12 +3572,14 @@ def _slice_module(report, generated):
     names.extend(_FACT_EDGES.keys())
     names.extend(_LOCAL_EDGES.keys())
     names.extend(_STRING_OMITTED)
+    names.append(_NAME_INDEX)
+    names.extend(["$block_" + _NAME_INDEX + "_" + str(index) for index in range(_NAME_INDEX_BLOCKS)])
     for owner, blocks in _SLICE_COMPARISON_BLOCKS.items():
         names.append(owner)
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
     entries = _PROJECTION_ENTRIES + _QUERY_ENTRIES + _STRING_LOOPS + _RECEIVER_ENTRIES
     entries.extend(_LOCAL_QUERIES)
-    entries.extend([_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ])
+    entries.extend([_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ, _NAME_INDEX])
     fuel = [owner + ": fuel" for owner in sorted(entries + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     fused = {name: _BASE_QUERY for name in _QUERY_EDGES if name.startswith(_BASE_BLOCK)}
     fused.update(_STRING_FUSED)
@@ -4181,6 +4266,7 @@ _INSERT_ENTRIES = {
     "K": "hash_str",
     "G": "Interner::grow",
     "J": "Interner::intern",
+    "JH": "Interner::intern_hashed",
 }
 _INDEX_ENTRIES = _LOOKUP_ENTRIES | _INSERT_ENTRIES
 _LOOKUP_STRINGS = "packages/vesper-preludes/preludes/strings.ves"
@@ -4329,15 +4415,12 @@ _INSERT_REGIONS = [
         ("K0", "H"),
         ("K", "K0"),
     ]),
-    ("J", "K P G", [
-        ("J3", ""),
-        ("J1", "J3"),
-        ("J6", "J3"),
-        ("J4", "G J6"),
-        ("J5", "J6"),
-        ("J2", "J4 J5"),
-        ("J0", "K P J1 J2"),
-        ("J", "J0"),
+    ("JH", "P G", [
+        ("JH3", ""), ("JH1", "JH3"), ("JH6", "JH3"), ("JH4", "G JH6"), ("JH5", "JH6"), ("JH2", "JH4 JH5"),
+        ("JH0", "P JH1 JH2"), ("JH", "JH0"),
+    ]),
+    ("J", "K JH", [
+        ("J0", "K JH"), ("J", "J0"),
     ]),
     ("C1", "C1", [
         ("C2", ""),
@@ -5153,6 +5236,7 @@ _BINARY_REGIONS = [
 _SYMBOL_ENTRIES = {
     "EqWord": "is",
     "Lower": "lower_word",
+    "Upper": "upper_word",
     "NameHash": "ident_hash",
     "Same": "same_bytes",
     "SymEq": "same_symbol",
@@ -5170,7 +5254,7 @@ _IDENTIFIER_TOTAL = [
 ]
 # The contextual words of the long spellings `lower_word` and `upper_word` test.
 _CONTEXTUAL_WORDS = ["w_fuzz_prop", "w_capability", "w_Arbitrary"]
-_SYMBOL_TOTAL = ["u64_at", "upper_word", "upper_word_of", "w_Region", "wrapping_shr_u64"] + _CONTEXTUAL_WORDS
+_SYMBOL_TOTAL = ["u64_at", "upper_word_of", "w_Region", "wrapping_shr_u64"] + _CONTEXTUAL_WORDS
 _SYMBOL_REGIONS = [
     ("EqWord1", "EqWord1", [
         ("EqWord7", ""), ("EqWord11", "EqWord1"), ("EqWord9", "EqWord11"), ("EqWord8", "EqWord9"),
@@ -5183,11 +5267,20 @@ _SYMBOL_REGIONS = [
     ("Lower", "EqWord", [
         ("Lower3", ""), ("Lower1", "Lower3"), ("Lower9", "Lower3"), ("Lower7", "Lower9"),
         ("Lower15", "Lower9"), ("Lower13", "Lower15"), ("Lower21", "Lower15"), ("Lower19", "Lower21"),
-        ("Lower20", "Lower21"), ("Lower18", "Lower19 Lower20"), ("Lower16", "EqWord Lower18"),
-        ("Lower17", "Lower18"), ("Lower14", "Lower16 Lower17"), ("Lower12", "Lower13 Lower14"),
-        ("Lower10", "EqWord Lower12"), ("Lower11", "Lower12"), ("Lower8", "Lower10 Lower11"),
-        ("Lower6", "Lower7 Lower8"), ("Lower4", "EqWord Lower6"), ("Lower5", "Lower6"),
-        ("Lower2", "Lower4 Lower5"), ("Lower0", "Lower1 Lower2"), ("Lower", "Lower0"),
+        ("Lower27", "Lower21"), ("Lower25", "Lower27"), ("Lower33", "Lower27"), ("Lower31", "Lower33"),
+        ("Lower32", "Lower33"), ("Lower30", "Lower31 Lower32"), ("Lower28", "EqWord Lower30"),
+        ("Lower29", "Lower30"), ("Lower26", "Lower28 Lower29"), ("Lower24", "Lower25 Lower26"),
+        ("Lower22", "EqWord Lower24"), ("Lower23", "Lower24"), ("Lower20", "Lower22 Lower23"),
+        ("Lower18", "Lower19 Lower20"), ("Lower16", "EqWord Lower18"), ("Lower17", "Lower18"),
+        ("Lower14", "Lower16 Lower17"), ("Lower12", "Lower13 Lower14"), ("Lower10", "EqWord Lower12"),
+        ("Lower11", "Lower12"), ("Lower8", "Lower10 Lower11"), ("Lower6", "Lower7 Lower8"),
+        ("Lower4", "EqWord Lower6"), ("Lower5", "Lower6"), ("Lower2", "Lower4 Lower5"),
+        ("Lower0", "Lower1 Lower2"), ("Lower", "Lower0"),
+    ]),
+    ("Upper", "EqWord", [
+        ("Upper3", ""), ("Upper1", "Upper3"), ("Upper9", "Upper3"), ("Upper7", "Upper9"),
+        ("Upper8", "Upper9"), ("Upper6", "Upper7 Upper8"), ("Upper4", "EqWord Upper6"), ("Upper5", "Upper6"),
+        ("Upper2", "Upper4 Upper5"), ("Upper0", "Upper1 Upper2"), ("Upper", "Upper0"),
     ]),
     ("NameHash1", "W NameHash1", [
         ("NameHash2", ""), ("NameHash3", "NameHash2"), ("NameHash5", "W NameHash1"),
@@ -5220,9 +5313,9 @@ _SYMBOL_REGIONS = [
     ("Grow", "Grow1", [
         ("Grow0", "Grow1"), ("Grow", "Grow0"),
     ]),
-    ("Fresh", "Lower Grow", [
+    ("Fresh", "Lower Upper Grow", [
         ("Fresh9", ""), ("Fresh7", "Grow Fresh9"), ("Fresh8", "Fresh9"), ("Fresh3", "Fresh7 Fresh8"),
-        ("Fresh1", "Lower Fresh3"), ("Fresh6", "Fresh3"), ("Fresh4", "Fresh6"), ("Fresh5", "Fresh6"),
+        ("Fresh1", "Lower Fresh3"), ("Fresh6", "Fresh3"), ("Fresh4", "Upper Fresh6"), ("Fresh5", "Fresh6"),
         ("Fresh2", "Fresh4 Fresh5"), ("Fresh0", "Fresh1 Fresh2"), ("Fresh", "Fresh0"),
     ]),
     ("Probe4", "Fresh Probe4 SymEq", [
@@ -5638,8 +5731,8 @@ def _report_labels(entries, totals, constants):
 def _lookup_proof_report(report, executable):
     totals = _IDENTIFIER_TOTAL + _SYMBOL_TOTAL + _FOLD_TOTAL + _TOKEN_TOTAL + _LEX_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
     # The decimal recursion and formatter have whole-function fuel definitions.
-    direct_keys = ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]
-    direct_keys += _CALL_FORWARD.keys() + ["ErrOpen", "Error"] + _MESSAGE_ENTRIES.keys() + ["Lower", "Fresh", "SymEq"]
+    direct_keys = ["L", "I", "J", "JH", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]
+    direct_keys += _CALL_FORWARD.keys() + ["ErrOpen", "Error"] + _MESSAGE_ENTRIES.keys() + ["Lower", "Upper", "Fresh", "SymEq"]
     direct = [_ALL_INDEX_ENTRIES[key] for key in direct_keys]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct, _LOOKUP_ENUMS)
 
