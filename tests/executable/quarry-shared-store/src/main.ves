@@ -1,5 +1,6 @@
 // Threads insert and commit rows through one `SharedStore`. The exit status is
 // the number of the first check that does not hold, or 0.
+use @vesper-std/sync::{Park, run_with_os_park};
 use @vesper/quarry-device::{device_of_sim, sim_new};
 use @vesper/quarry-shared-store::{
     SharedStore,
@@ -51,7 +52,7 @@ struct Job {
 }
 
 // Insert one row and commit it durably.
-fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Ffi[StdSync]] {
+fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Park] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in NOTE.as_bytes());
     let mut cells = ChunkSeq::new[Cell]();
@@ -86,7 +87,7 @@ fn commit_row(in shared: SharedStore, id: u64) -> bool eff [Ffi[QuarryOs], Ffi[S
     }
 }
 
-fn work(in job: Job) eff [Ffi[QuarryOs], Ffi[StdSync]] {
+fn work(in job: Job) eff [Ffi[QuarryOs], Park] {
     let first = job.next.fetch_add(1, MemoryOrder::SeqCst) *% ID_STRIDE;
     for i in 0..COMMITS {
         if !commit_row(in job.shared, first +% i) {
@@ -98,7 +99,7 @@ fn work(in job: Job) eff [Ffi[QuarryOs], Ffi[StdSync]] {
 fn worker(arg: usize) -> usize eff [Ffi[QuarryOs], Ffi[StdSync]] {
     let handle: Shared[Job] = Shared::from_raw(arg);
     match handle {
-        Shared(job) => work(in job),
+        Shared(job) => run_with_os_park(|| work(in job)),
     }
     0
 }
@@ -149,7 +150,7 @@ fn row_count(inout store: Store) -> u64 eff [Ffi[QuarryOs]] {
     count
 }
 
-pub fn main() -> i32 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
+fn run() -> i32 eff [Ffi[QuarryOs], Ffi[StoreThreads], Park] {
     let opened = store_open(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID);
     let Opened { store, ok, error: _, report: _ } = opened;
     if !ok {
@@ -184,4 +185,8 @@ pub fn main() -> i32 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
         },
         Result::Err(_) => CHECK_RETURNED,
     }
+}
+
+pub fn main() -> i32 eff [Ffi[QuarryOs], Ffi[StdSync], Ffi[StoreThreads]] {
+    run_with_os_park(|| run())
 }
