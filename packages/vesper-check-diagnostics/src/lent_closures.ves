@@ -1,5 +1,6 @@
-// `[T-LentAbs]` second-class lent callbacks, boxed generic adapter capture
-// scope checking (`E0324`), and sparse 0-CFA caller-provided environment
+// `[T-LentAbs]` second-class lent callbacks, the owned capture set of a `sink`
+// function value (`[T-Abs]`), boxed generic adapter capture scope checking
+// (`E0324`), and sparse 0-CFA caller-provided environment
 // register spreading (`CLOSURE_REG_SPREAD_MAX = 3`, manuscript §4.2).
 
 use self::gate_diagnostic::{CODE_BOXED_CAPTURE_ESCAPE, GateDiagnostic, GateReason, reject_gate};
@@ -60,16 +61,17 @@ fn proj_overlaps(a_root: u32, a_mask: u64, b_root: u32, b_mask: u64) -> bool {
     a_root == b_root && (a_mask & b_mask) != 0
 }
 
-// Checks `[T-LentAbs]` for a lent closure with receiver pass mode `fn_pass`,
-// capture projections `caps`, sibling call arguments `siblings`, and whether
-// the body may hit an abortable checkpoint (`abortable_body`).
+// Checks the captures of a closure passed with receiver pass mode `fn_pass`:
+// an `in` or `inout` callback is lent (`[T-LentAbs]`), and a `sink` function
+// value is an owned closure (`[T-Abs]`). `caps` are its capture projections,
+// `siblings` the other arguments of the call, and `abortable_body` says whether
+// the body may hit an abortable checkpoint.
 pub fn check_lent_abs(
     fn_pass: LentPass,
     in caps: Slice[CaptureProj],
     in siblings: Slice[SiblingLoan],
     abortable_body: bool,
 ) -> LentCheckOutcome {
-    let mut has_linear_sink = false;
     for i in 0..caps.len() {
         let ci = match caps.try_get(i) {
             Option::Some(c) => c,
@@ -78,7 +80,8 @@ pub fn check_lent_abs(
         // Receiver pass compatibility:
         // - `in` callback: every capture must be `in`.
         // - `inout` callback: captures must be `in` or `inout`, and `inout` must be stationary.
-        // - `sink` callback: admits `in`, `inout`, and `sink`; linear `sink` requires exact-once call.
+        // - `sink` function value: owns every capture (`sink`), so it borrows and
+        //   writes none of the caller's places, and it is called once.
         match fn_pass {
             LentPass::LentIn => {
                 if ci.pass != LentPass::LentIn {
@@ -96,11 +99,8 @@ pub fn check_lent_abs(
                 }
             },
             LentPass::LentSink => {
-                if ci.pass == LentPass::LentInout && abortable_body && !ci.stationary {
-                    return LentCheckOutcome::LentNonStationaryAbort(ci.root);
-                }
-                if ci.pass == LentPass::LentSink && ci.usage == SkewUsage::SkewOne {
-                    has_linear_sink = true;
+                if ci.pass != LentPass::LentSink {
+                    return LentCheckOutcome::LentReceiverViolation(ci.root);
                 }
             },
         }
@@ -130,13 +130,7 @@ pub fn check_lent_abs(
 
     let mult = match fn_pass {
         LentPass::LentSink => InvocationMult::MultOnce,
-        LentPass::LentIn | LentPass::LentInout => {
-            if has_linear_sink {
-                InvocationMult::MultOnce
-            } else {
-                InvocationMult::MultMany
-            }
-        },
+        LentPass::LentIn | LentPass::LentInout => InvocationMult::MultMany,
     };
     // Verify skew-semiring capture scaling consistency for every capture.
     for i in 0..caps.len() {
@@ -316,7 +310,7 @@ test {
         );
         let abort_is_e0402 = lent_outcome_code(abort_err).as_bytes().eq(in "E0402".as_bytes());
 
-        // `sink` callback with linear capture yields exact-once multiplicity.
+        // `sink` function value with a linear capture yields exact-once multiplicity.
         let mut sink_caps = ChunkSeq::new[CaptureProj]();
         sink_caps.push(CaptureProj {
             root: 12,
@@ -336,7 +330,23 @@ test {
             _ => false,
         };
 
-        ok && clash_is_e0301 && bad_in_is_e0307 && abort_is_e0402 && sink_once
+        // A `sink` function value cannot borrow a caller place to write it.
+        let sink_borrow = check_lent_abs(
+            LentPass::LentSink,
+            in non_stat.as_slice(),
+            in disjoint_sib.as_slice(),
+            false,
+        );
+        let sink_borrow_is_e0307 = lent_outcome_code(sink_borrow)
+            .as_bytes()
+            .eq(in "E0307".as_bytes());
+
+        ok
+            && clash_is_e0301
+            && bad_in_is_e0307
+            && abort_is_e0402
+            && sink_once
+            && sink_borrow_is_e0307
     }
 
     fn test_boxed_capture_escape_e0324_and_reg_spread() -> bool {
