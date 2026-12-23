@@ -151,7 +151,9 @@ for fuelled stream loops—to accepted source programs is open. Semantic
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
 unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
 open between the specification and the shipped self-hosted toolchain.
-`@vesper-std/collections::sek` implements that tree as a library. It has no
+`@vesper-std/collections::sek` implements that tree as a library. `vesper check`
+accepts it and `vesper build` does not compile programs that use it yet
+([#9590](https://github.com/robot-head/vesper/issues/9590)). It has no
 in-place appends into shared supports and so no `Uncontended` or `Contended`
 snapshot mode, because `Shared` gives no write access
 ([#9541](https://github.com/robot-head/vesper/issues/9541)), and it has no
