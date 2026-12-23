@@ -555,6 +555,8 @@ _LOOM_REPORT = _LOOM_MODULE + ".report"
 _LOOM = "Vesper.LoomCorrespondence."
 _EXCHANGE_MODULE = "ExchangeExtracted"
 _EXCHANGE = "Vesper.Exchange."
+_DECISION_MODULE = "DecisionExtracted"
+
 _GENERATED = {
     "Exchange": struct(
         source = "tests/fixtures/lean_extract/swap_loop.ves", module = _EXCHANGE_MODULE,
@@ -610,6 +612,10 @@ _GENERATED = {
     "ForgeCorrespondence": struct(
         source = "packages/vesper-forge-runner/kernels/src/limits.ves", module = _FORGE_MODULE,
         proof = "packages/vesper-forge-runner/proofs/ForgeCorrespondence.lean",
+    ),
+    "DecisionCorrespondence": struct(
+        source = "packages/vesper-check-diagnostics/src/fission_views.ves", module = _DECISION_MODULE,
+        proof = "packages/vesper-lean-extract/proofs/DecisionCorrespondence.lean",
     ),
 }
 
@@ -12458,6 +12464,72 @@ def _bracket_input(ctx, root, artifacts, source):
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts) + "\n")
     return unit
 
+# Decision functions of the compiler and runtime that no one entry point
+# imports together. The extractor reads one file, so each whole file and each
+# named declaration below is copied from production into one unit.
+_DECISION_FILES = ["packages/vesper-check-diagnostics/src/modal_transfer.ves"]
+_DECISION_DECLARATIONS = [
+    ("packages/vesper-check-core-typing/src/ints.ves", ["const SIGN_BIT: u64 = ", "pub copy struct Lit {", "pub fn fits_width("]),
+    ("packages/vesper-check-effects/src/walker.ves", [
+        "pub const CT: u8 = ", "pub const RT: u8 = ", "pub const DF: u8 = ", "pub const CD: u8 = ",
+        "pub const ALL_CAPS: u8 = ", "fn missing_caps(",
+    ]),
+    ("packages/vesper-cranelift-native/src/func.ves", ["pub const NONE: u32 = "]),
+    ("packages/vesper-cranelift-native/src/ssa.ves", ["copy struct Phi {", "fn no_phi(", "fn phi_join("]),
+    ("packages/vesper-fiber-abi/src/fibers.ves", [
+        "pub const DEFAULT_STACK_BYTES: u64 = ", "const MIN_STACK_PAGES: u64 = ", "const MAX_BYTES: u64 = ",
+        "pub const ERROR_TOO_BIG: u64 = ", "pub const ERROR_STACK_TOO_SMALL: u64 = ",
+        "copy struct Stack {", "fn stack_plan(",
+    ]),
+    ("packages/vesper-warp-wheel/src/types.ves", ["copy enum HandleError {"]),
+    ("packages/vesper-warp-wheel/src/util.ves", ["fn nil(", "fn at("]),
+    ("packages/vesper-warp-wheel/src/wheel.ves", ["fn ix(", "struct WheelCore {"]),
+]
+_DECISION_WHEEL = "packages/vesper-warp-wheel/src/wheel.ves"
+_DECISION_METHODS = ["    fn check(", "    fn release("]
+
+# The production calls that make the extracted functions the ones that decide.
+_DECISION_CALLS = [
+    ("packages/vesper-check-diagnostics/src/fission.ves", "reap_conflict(current, prior, none(), reap_places(in a, place, prior.place))"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "reap_ranges(first.lo, first.hi, second.lo, second.hi)"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "parent_bound(start, lo)"),
+    ("packages/vesper-check-diagnostics/src/modal_graph.ves", "bits = join_argument(bits, child, annotation(in a, arg), layout);"),
+    ("packages/vesper-check-core-typing/src/ints.ves", "fits_width(int_bits(known, kind), int_unsigned(known, kind), value)"),
+    ("packages/vesper-check-effects/src/walker.ves", "let missing = missing_caps(walk.caps, carried);"),
+    ("packages/vesper-cranelift-native/src/ssa.ves", "phi = phi_join(phi, v, sentinel);"),
+    ("packages/vesper-fiber-abi/src/fibers.ves", "let reserved = match stack_plan(stack_bytes, page) {"),
+    ("packages/vesper-warp-wheel/src/wheel_api.ves", "match w.check(index, generation) {\n        Option::Some(e) => Option::Some(e),"),
+]
+
+# One declaration, from its first line to its closing brace.
+def _declaration_piece(text, head):
+    pieces = ("\n" + text).split("\n" + head)
+    _require(len(pieces) == 2, "Expected one declaration " + head)
+    line, _, rest = pieces[1].partition("\n")
+    first = head + line
+    if not first.endswith("{"):
+        return first
+    indent = head[:len(head) - len(head.lstrip())]
+    body, close, _ = rest.partition("\n" + indent + "}\n")
+    _require(close, "Unterminated declaration " + head)
+    return first + "\n" + body + "\n" + indent + "}"
+
+def _decision_input(ctx, root, artifacts, source):
+    read = lambda path: ctx.std.fs.read_to_string(root + "/" + path)
+    for path, call in _DECISION_CALLS:
+        _require(call in read(path), "Changed decision call in " + path + ": " + call)
+    parts = [read(path) for path in [source] + _DECISION_FILES]
+    for path, heads in _DECISION_DECLARATIONS:
+        text = read(path)
+        parts.extend([_declaration_piece(text, head) for head in heads])
+    wheel = read(_DECISION_WHEEL)
+    parts.append("impl WheelCore {")
+    parts.extend([_declaration_piece(wheel, head) for head in _DECISION_METHODS])
+    parts.append("}")
+    unit = "Decision.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n".join(parts) + "\n")
+    return unit
+
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
@@ -12490,9 +12562,15 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif spec.module == _FORGE_MODULE:
         source = _forge_input(ctx, root, artifacts, source)
         directory = artifacts
+    elif spec.module == _DECISION_MODULE:
+        source = _decision_input(ctx, root, artifacts, source)
+        directory = artifacts
     prefix = ["run", "--dir", ".", vesper] if wasmtime else []
     argv = prefix + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
+    if spec.module == _DECISION_MODULE:
+        original = capture(ctx, tool, argv + ["--no-opt"], directory)
+        _require(original == generated, "Extraction changed after optimization for " + source)
     if spec.module in [_EXCHANGE_MODULE, _LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
@@ -19487,6 +19565,8 @@ _LOOKUP_DEPS = {
     _ARENA + "rebuilt_operator_ids": [_INTER + "reindexed", _ARENA + "operator_ids_total"],
 }
 
+_DECISION = "Vesper.DecisionCorrespondence."
+
 _DEPENDENCIES = {
     _QUEUE_PROOF: {
         _TASK_EXIT + "project_holder": [_TASK_EXIT + "active", _WORKER + "project", _WORKER + "run"],
@@ -24421,6 +24501,27 @@ _DEPENDENCIES = {
             "Vesper.AnvilIntegrationSafety.unified_authority_boundary",
             "Vesper.AnvilIntegrationSafety.editor_boundary_zero_authority",
         ],
+    },
+    "DecisionCorrespondence": {
+        _DECISION + "ranges_overlap_iff": ["Vesper.ranges_overlap"],
+        _DECISION + "separate_of_no_overlap": ["Vesper.ranges_overlap"],
+        _DECISION + "possible_overlap_finds_shared_byte": ["Vesper.possible_overlap"],
+        _DECISION + "reap_ranges_finds_shared_byte": ["Vesper.reap_ranges"],
+        _DECISION + "parent_bound_exact": ["Vesper.parent_bound"],
+        _DECISION + "unreported_captures_compatible": ["Vesper.reap_conflict", "Vesper.ranges_overlap"],
+        _DECISION + "join_argument_keeps": ["Vesper.join_argument"],
+        _DECISION + "joinArguments_covers": ["Vesper.join_argument"],
+        _DECISION + "admitted_join_admits_parts": ["Vesper.join_argument", "Vesper.crossing_conflict"],
+        _DECISION + "fits_width_iff_in_range": ["Vesper.fits_width"],
+        _DECISION + "missing_caps_zero_iff": ["Vesper.missing_caps"],
+        _DECISION + "accepted_chain_keeps_capabilities": ["Vesper.missing_caps"],
+        _DECISION + "join_predecessors_collapses": ["Vesper.phi_join"],
+        _DECISION + "stack_plan_layout": ["Vesper.stack_plan"],
+        _DECISION + "stack_plan_admits_frame": ["Vesper.stack_plan"],
+        _DECISION + "released_handle_is_stale": ["Vesper.WheelCore::check", "Vesper.WheelCore::release"],
+        _DECISION + "other_generation_is_stale": ["Vesper.WheelCore::check"],
+        _DECISION + "release_advances_generation": ["Vesper.WheelCore::release"],
+        _DECISION + "release_keeps_other_handles": ["Vesper.WheelCore::check", "Vesper.WheelCore::release"],
     },
 }
 
