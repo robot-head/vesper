@@ -328,6 +328,11 @@ const LOOP_MAX_QUALIFIERS: u64 = 128;
 // The state a loop invariant speaks about: the written locals, the next
 // iteration index, the range bounds and the locals' values at entry.
 const LOOP_FIXED_VARS: u64 = 3;
+// A loop that provably runs at most this many times is executed one
+// iteration at a time, which is exact. The total caps the iterations one
+// function may unroll, nested loops included.
+const LOOP_UNROLL_MAX: u64 = 16;
+const LOOP_UNROLL_TOTAL: u64 = 256;
 
 copy struct Shape {
     kind: u64,
@@ -406,6 +411,8 @@ struct Prover {
     // Set once a loop has been summarised by its invariant: that state holds
     // more than the real executions, so a counterexample may be spurious.
     approximate: bool,
+    // Loop iterations executed one by one so far.
+    unrolled: u64,
     // A parameter with a postcondition has been written, so an abort now
     // leaves the caller a state that postcondition must cover.
     dirty: bool,
@@ -5623,6 +5630,119 @@ fn with_fresh_scalars(inout p: Prover, in locals: ChunkSeq[Local]) -> ChunkSeq[L
     fresh
 }
 
+// The smallest `n` up to `LOOP_UNROLL_MAX` for which every path that reaches
+// `for i in lo..hi` has an empty range or `hi - lo <= n`.
+fn trip_bound(inout p: Prover, lo: Val, hi: Val, s: Shape, reach: u64) -> Option[u64] {
+    let low = term_of(in p, lo)?;
+    let high = term_of(in p, hi)?;
+    let empty = binary(inout p.ctx, Op::TermLe, in high, in low)?;
+    let empty_wire = holds(inout p.ctx, in empty)?;
+    let diff = binary(inout p.ctx, Op::TermSub, in high, in low)?;
+    // Counts down from the largest, so a loop with no small bound costs one
+    // query.
+    let mut best: Option[u64] = Option::None;
+    for k in 0..(LOOP_UNROLL_MAX +% 1) {
+        let n = LOOP_UNROLL_MAX -% k;
+        let limit = constant(in p.ctx, s.kind, s.width, n)?;
+        let within = binary(inout p.ctx, Op::TermLe, in diff, in limit)?;
+        let within_wire = holds(inout p.ctx, in within)?;
+        let claim = lit_or(inout p.ctx, empty_wire, within_wire)?;
+        let goal = from_literal(in p.ctx, claim, truth(in p.ctx));
+        let verdict = prove_under_within(
+            inout p.ctx,
+            reach,
+            in goal,
+            MAX_QUERY_GATES,
+            DEFAULT_PROOF_BUDGET,
+        );
+        if verdict != PROVED {
+            break;
+        }
+        best = Option::Some(n);
+    }
+    best
+}
+
+// `for i in lo..hi` with at most `n` iterations: each is the body under the
+// guard `index < hi`, merged like the arm of an `if` with no `else`.
+fn unrolled_for(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    pat: u32,
+    body: u32,
+    lo: Val,
+    hi: Val,
+    s: Shape,
+    n: u64,
+    depth: u64,
+) -> Val {
+    let one = match constant(in p.ctx, s.kind, s.width, 1) {
+        Option::Some(t) => intern(inout p, in t),
+        Option::None => return unknown(),
+    };
+    let mut index = lo;
+    for _ in 0..n {
+        let below = apply(inout p, Op::TermLt, index, hi, fr.reach, none());
+        let guard = match term_of(in p, below) {
+            Option::Some(t) => t.bits.try_get(0).unwrap_or(p.ctx.falsity),
+            Option::None => return unknown(),
+        };
+        let outer = fr.reach;
+        let saved = fr.locals.len();
+        let before_locals = copy_locals(in fr.locals.as_slice());
+        fr.reach = match lit_and(inout p.ctx, outer, guard) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        disown(inout p, pat);
+        fr.locals.push(Local { name: pat, val: index });
+        let _ = evaluate(in a, inout p, inout fr, in entry, body, unknown_shape(), depth);
+        fr.locals.truncate(saved);
+        let reach_body = fr.reach;
+        let ran_locals = copy_locals(in fr.locals.as_slice());
+        restore(inout fr.locals, in before_locals.as_slice());
+        let skipped_reach = match lit_and(inout p.ctx, outer, opposite(guard)) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if p.declined || p.failure.is_some() {
+            return unknown();
+        }
+        fr.reach = match lit_or(inout p.ctx, reach_body, skipped_reach) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if fr.locals.len() != ran_locals.len() {
+            return unknown();
+        }
+        for i in 0..ran_locals.len() {
+            let ran = ran_locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+            let skipped = fr.locals.try_get(i).unwrap_or(ran);
+            if !same_val(ran.val, skipped.val) {
+                let merged = merge_val(inout p, guard, ran.val, skipped.val);
+                if merged.kind == V_UNKNOWN {
+                    return unknown();
+                }
+                let _ = fr.locals.try_set(i, Local { name: ran.name, val: merged });
+            }
+        }
+        // An exhausted range stays exhausted: the index only moves on the
+        // paths that ran this iteration, so a skipped step cannot wrap it
+        // back below the bound.
+        let next = apply(inout p, Op::TermAdd, index, one, reach_body, none());
+        if next.kind == V_UNKNOWN {
+            return unknown();
+        }
+        index = merge_val(inout p, guard, next, index);
+        if index.kind == V_UNKNOWN {
+            return unknown();
+        }
+    }
+    unit()
+}
+
 // `for i in lo..hi { body }`. The body may write locals of the enclosing
 // function. Its invariant comes from a finite qualifier set filtered by
 // Houdini rounds (@vesper/sundance::refine): every candidate that holds at
@@ -5660,6 +5780,27 @@ fn for_value(
     hi = fit(inout p, hi, s);
     if !same_shape(shape_of(lo), s) || !same_shape(shape_of(hi), s) {
         return unknown();
+    }
+    // A loop with a small provable trip count is executed, not summarised.
+    if p.unrolled < LOOP_UNROLL_TOTAL {
+        if let Option::Some(n) = trip_bound(inout p, lo, hi, s, fr.reach) {
+            if (p.unrolled +% n) <= LOOP_UNROLL_TOTAL {
+                p.unrolled = p.unrolled +% n;
+                return unrolled_for(
+                    in a,
+                    inout p,
+                    inout fr,
+                    in entry,
+                    pat.a,
+                    e.c,
+                    lo,
+                    hi,
+                    s,
+                    n,
+                    depth,
+                );
+            }
+        }
     }
     let outer = fr.reach;
     let saved = fr.locals.len();
@@ -8086,6 +8227,7 @@ fn verify_function(
         declined: false,
         quiet: false,
         approximate: false,
+        unrolled: 0,
         dirty: false,
         failure: Option::None,
         result: result_shape,
