@@ -414,7 +414,7 @@ ConstDecl      ::= 'const' UpperIdent ':' Type '=' Expr ';' ;  (* 'const' is con
 (* ==================== 4. FUNCTIONS, PROJECTIONS & STRONG UPDATES ======= *)
 FnDecl         ::= Vis? 'fn' LowerIdent TypeParams? '(' ParamList? ')'
                    ( '->' GhostMod? Type )? EffClause?
-                   WhereClause? EnsuresClause? Block ;
+                   WhereClause? EnsuresClause? DecreasesClause? Block ;
 GenFnDecl      ::= Vis? ( 'linear' | 'affine' )? 'gen' 'fn' LowerIdent TypeParams?
                    '(' ParamList? ')' ( '->' Type )? EffClause? WhereClause? Block ;
 
@@ -433,6 +433,7 @@ IndexSel       ::= Expr ( ',' Expr )* | Expr? '..' Expr? ;
 WhereClause    ::= 'where' Constraint ( ',' Constraint )* ','? ;
 Constraint     ::= UpperIdent ':' ParamBounds | RefinePred ;
 EnsuresClause  ::= 'ensures' RefinePred ;
+DecreasesClause ::= 'decreases' Expr ( ',' Expr )* ;  (* termination measure, Section 9.2 *)
 
 (* ==================== 5. TYPES, REFINEMENTS & GRADED EFFECT ROWS ======= *)
 Type           ::= SubsetRefType | FnType | LaterType | DynType | PatternRefType ;
@@ -2822,7 +2823,8 @@ inductive EffM : EffRowSig -> Type -> Type 1 where
   | vis  : MemberOp Op Ret q sig -> (op : Op) -> (Ret op -> EffM sig a) -> EffM sig a
 ```
 
-+ *Loops, Termination, and Predicate-Transformer Adequacy:* Proposed CFG lowering carries mutated locals through tail-recursive functions and turns `decreases` clauses into Lean termination obligations. Compositional weakest-precondition reasoning over `HandlerCPS` and recursive stream loops connects denotational predicate transformers to operational step-and-cost execution via adequacy theorems (#link("https://doi.org/10.1145/3828674")[Watanabe, Ikebuchi, and Kori]). The measured-tail model in Appendix A proves agreement with fuelled execution given a strict decrease at each recursive step; general source `decreases` translation is not implemented yet.
++ *Loops, Termination, and Predicate-Transformer Adequacy:* Proposed CFG lowering carries mutated locals through tail-recursive functions and turns `decreases` clauses into Lean termination obligations. Compositional weakest-precondition reasoning over `HandlerCPS` and recursive stream loops connects denotational predicate transformers to operational step-and-cost execution via adequacy theorems (#link("https://doi.org/10.1145/3828674")[Watanabe, Ikebuchi, and Kori]). The measured-tail model in Appendix A proves agreement with fuelled execution given a strict decrease at each recursive step. A loop's `decreases` clause is not translated into Lean.
+  - *Function measures:* A function with a body may state its termination measure after `ensures`, as in `fn ack(m: u64, n: u64) -> u64 decreases m, n { ... }`. Each component is built from unsigned integer parameters passed `in` or `sink`, integer literals, `+`, `-`, `*` and parentheses; several components compare lexicographically. The clause erases: `check` and the native build ignore it, and it proves nothing until extraction. The extracted definition carries `termination_by` with the measure in `Nat`, so subtraction stops at zero, and Lean must prove that every recursive call lowers it, or the module is rejected. Every function a measured function recurses through needs a terminating definition, from its own measure or an inferred one. Lean sees what an `if` condition establishes, but not which value a literal `match` arm excludes, nor the result of a checked operator such as `n - 1` under `Fail[ArithOverflow]`, so a recursive argument built from either cannot be proved to decrease. Extraction of a measured function takes no loops, and returns are its tail expressions.
 + *Surface Sugar Preservation (`Notations.lean`):* `sugar` rules annotated with `@lean_notation` (#link(<ch-6-sugar>)[Section 7.5]) are designed to emit companion Lean 4 `syntax`, `macro_rules`, and `@[app_unexpander]` declarations that unfold by `rfl` to the extracted `PlaceIr` term, letting `Specs.lean` proof states display surface notation. `Notations.lean` emission is not implemented yet.
 
 === 9.3 End-to-End Verification Showcase: `WriteTxn` and `append_batch`
