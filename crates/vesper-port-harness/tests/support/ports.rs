@@ -35,8 +35,13 @@ pub const VESPER: Source = Source::Path("vesper");
 
 /// Every `Port::new` of crates/*/build.rs.
 pub const PORTS: &[Port] = &[
-    ("vesper-bench", "bench", VESPER, CRATE_PORT, B),
-    ("vesper-flux", "flux", VESPER, None, B),
+    (
+        "vesper-bench",
+        "bench",
+        Source::Path("port/runner"),
+        CRATE_PORT,
+        B,
+    ),
     (
         "vesper-port-build",
         "port_build",

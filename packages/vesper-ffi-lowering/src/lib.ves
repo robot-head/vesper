@@ -20,7 +20,7 @@
 // - `op_plan`, `target_support` and each function's ABI signature
 //   (`FunctionDescriptor::abi`): what the native lowering reads.
 // - `ffi_plan_text`: the harness entry.
-// - cpu.ves: the machine code of `@vesper-std/cpu`'s functions
+// - cpu.ves: the machine code of the `vstd_cpu_` functions
 //   (with its entry `ffi_cpu_code`).
 
 use self::cpu::{
@@ -97,6 +97,9 @@ pub const P_PINNED: u8 = 6;
 pub const P_CSTR_LIST: u8 = 7;
 // `nocapture in s: CWStr`: NUL-terminated UTF-16 string in `Slice[u16]`.
 pub const P_CWSTR: u8 = 8;
+// `nocapture in buf: CData[T]`: the address of a `Slice[T]`, without its
+// length.
+pub const P_SLICE_DATA: u8 = 9;
 
 // Accesses: `Access` (in, inout), `PointerAccess` (in, out, inout) and
 // `HandleAccess` (in, inout, sink) share these codes.
@@ -1142,6 +1145,11 @@ fn read_param(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -
         let (access_start, access_end) = reader.field(in bytes);
         param.access = access_code(in bytes, access_start, access_end);
         param.elem_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
+    } else if field_is(in bytes, tag_start, tag_end, in "nocapture-slice-data") {
+        param.tag = P_SLICE_DATA;
+        let (access_start, access_end) = reader.field(in bytes);
+        param.access = access_code(in bytes, access_start, access_end);
+        param.elem_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
     } else if field_is(in bytes, tag_start, tag_end, in "nocapture-slice/2") {
         param.tag = P_SLICE;
         let (access_start, access_end) = reader.field(in bytes);
@@ -1915,7 +1923,7 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             } else {
                 PASS_INOUT
             };
-        } else if param.tag == P_SLICE {
+        } else if param.tag == P_SLICE || param.tag == P_SLICE_DATA {
             shape_param.pass = if param.access == A_IN {
                 PASS_IN
             } else {
@@ -1928,7 +1936,8 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             shape_param.slice = true;
             shape_param.ty = elem_ty;
             shape_param.nullable = param.nullable;
-            shape_param.in_place = in_place_element(param);
+            // An address is taken in place whatever the integer element.
+            shape_param.in_place = param.tag == P_SLICE_DATA || in_place_element(param);
         } else if param.tag == P_HANDLE {
             shape_param.pass = handle_pass(param.access);
             shape_param.ty = state.ty_name(param.type_name);
@@ -2530,7 +2539,6 @@ pub fn has_slice_parameters(in state: S) -> bool {
 pub const UNPORTED_NONE: u64 = 0;
 pub const UNPORTED_PINNED: u64 = 1;
 pub const UNPORTED_CALLBACK: u64 = 2;
-pub const UNPORTED_DROP: u64 = 3;
 
 // Native replay does not run the ordinary Bridge rewrite, so it cannot
 // prove that callback targets are plain functions (E0831) or thread-safe
@@ -2543,18 +2551,6 @@ pub fn unported_check(in state: S) -> u64 {
     }
     if state.pinned {
         return UNPORTED_PINNED;
-    }
-    unsupported_storage(in state)
-}
-
-// The ordinary two-pass Bridge rewrite can inspect the complete callback
-// call graph. Its storage checks are still required even when a callback
-// parameter precedes an extern handle with a drop function.
-pub fn unsupported_storage(in state: S) -> u64 {
-    for i in 0.. state.extern_types.len() {
-        if state.xt(i).drop != NONE {
-            return UNPORTED_DROP;
-        }
     }
     UNPORTED_NONE
 }
@@ -3103,7 +3099,7 @@ pub const BODY_CALL_INDIRECT: u64 = 2;
 // declaration of the symbol, called with the C signature. After the
 // words come the runtime's parameter count and whether it returns.
 pub const BODY_CALL_SHARED: u64 = 3;
-// A `@vesper-std/cpu` function (`cpu::code_for`): a local leaf the object
+// A `vstd_cpu_` function (`cpu::code_for`): a local leaf the object
 // defines from machine code, called directly. After the words come the code
 // packed little-endian into words, its length in bytes and its architecture
 // (`cpu::ARCH_*`).
@@ -3153,6 +3149,9 @@ pub const BODY_WIRE_STRUCT: u64 = 3;
 // callback's key (`callback_key`), and the callback's C signature follows
 // the call's other tail words (`callback_words`).
 pub const BODY_PARAM_FUNCTION: u64 = 16;
+// The address of a slice (`P_SLICE_DATA`): the tables of `BODY_PARAM_SLICE`,
+// one C argument.
+pub const BODY_PARAM_SLICE_DATA: u64 = 18;
 // Or-ed into a callback signature word of a float: the width is below it.
 pub const BODY_CARRIER_FLOAT: u64 = 65536;
 // A callback signature's result flag: nothing returned, or a value (then
@@ -3294,7 +3293,7 @@ fn mentions(in text: Slice[u8], in part: Slice[u8]) -> bool {
 }
 
 // Whether a direct call of C symbol `symbol` is one the body plans make:
-// not a `@vesper-std/cpu` function (`cpu::code_for`), nor one the native
+// not a `vstd_cpu_` function (`cpu::code_for`), nor one the native
 // runtime shares with foreign imports (`runtime_import`), which the
 // walk calls through its shared declaration.
 fn body_symbol_plain(in symbol: Slice[u8]) -> bool {
@@ -3748,8 +3747,14 @@ pub fn body_call(
         } else if p.tag == P_HANDLE {
             words.push(BODY_PARAM_PINNED);
             words.push(0);
-        } else if p.tag == P_SLICE {
-            words.push(BODY_PARAM_SLICE);
+        } else if p.tag == P_SLICE || p.tag == P_SLICE_DATA {
+            words.push(
+                if p.tag == P_SLICE {
+                    BODY_PARAM_SLICE
+                } else {
+                    BODY_PARAM_SLICE_DATA
+                }
+            );
             words.push(element_bytes(in state, lib, p));
             // How a tuple (or an `Option` of one) is marshalled by element.
             let wire = if p.elem_is_struct {
@@ -4019,6 +4024,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             || form == BODY_PARAM_OPTION_POINTER
             || form == BODY_PARAM_STRUCT_POINTER
             || form == BODY_PARAM_PACKED_U32
+            || form == BODY_PARAM_SLICE_DATA
         {
             key.push(BITS_64);
         } else {
@@ -4691,7 +4697,7 @@ pub fn ffi_cpu_code(in input: Str) -> ChunkSeq[u64] {
 }
 
 // The architecture of the object triple `triple` as `cpu.ves` numbers it:
-// ARCH_NONE for one without `@vesper-std/cpu` functions.
+// ARCH_NONE for one without `vstd_cpu_` functions.
 fn cpu_target_arch(in triple: Slice[u8]) -> u64 {
     if triple_starts(in triple, in "x86_64".as_bytes()) {
         ARCH_X86_64
@@ -4709,7 +4715,7 @@ fn triple_starts(in triple: Slice[u8], in arch: Slice[u8]) -> bool {
 }
 
 // What Rust's lowering refuses when an object for `triple` calls the C
-// symbol `symbol`: the message when it is a `@vesper-std/cpu` function of
+// symbol `symbol`: the message when it is a `vstd_cpu_` function of
 // another architecture (or not one), empty when the call is fine.
 pub fn cpu_refusal(in symbol: Slice[u8], in triple: Slice[u8]) -> ChunkSeq[u8] {
     let mut error = ChunkSeq::new[u8]();

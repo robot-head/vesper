@@ -1,0 +1,433 @@
+//! Handled computations that own `Shared` handles, built natively. Each case
+//! checks that the handles they drop leave the count as they found it, so that
+//! each is released exactly once: on a resumed path by the handled body, and on
+//! an abandoned one by the clause or the raise that leaves it. The exit status
+//! is the number of the first case that fails, or 0.
+
+effect Ask {
+    fn ask() -> u64;
+}
+
+effect Pick {
+    fn pick(x: u64) -> u64;
+}
+
+effect Outer {
+    fn outer(x: u64) -> u64;
+}
+
+enum Odd {
+    Value,
+}
+
+struct Holder {
+    held: Shared[u64],
+}
+
+struct Pair {
+    first: Holder,
+    second: Shared[u64],
+}
+
+const ANSWER: u64 = 40;
+// The count while one more handle is held.
+const HELD_TWICE: u64 = 2;
+// What the `raise` clause answers.
+const FAILED: u64 = 9;
+// What a clause that does not resume answers, and the operand from which the
+// clauses below choose it.
+const STOPPED: u64 = 7;
+const RESUME_BELOW: u64 = 5;
+
+const CALL_CASE: i32 = 1;
+const BODY_CASE: i32 = 2;
+const RAISE_CASE: i32 = 3;
+const RESUMED_CASE: i32 = 4;
+const ABANDONED_CASE: i32 = 5;
+const RAISED_IN_BODY_CASE: i32 = 6;
+const RAISED_AFTER_RESUME_CASE: i32 = 7;
+const RAISED_BEFORE_RESUME_CASE: i32 = 8;
+const OUTER_AFTER_RESUME_CASE: i32 = 9;
+const OUTER_BEFORE_RESUME_CASE: i32 = 10;
+const BORROWED_PARAM_CASE: i32 = 11;
+const OWNED_PARAM_CASE: i32 = 12;
+const PASSED_ON_CASE: i32 = 13;
+const PARAM_FAILED_CASE: i32 = 14;
+const STRUCT_CASE: i32 = 15;
+const STRUCT_PARAM_CASE: i32 = 16;
+const STRUCT_RAISE_CASE: i32 = 17;
+
+// Performs the handled effect and owns two handles.
+fn counted() -> u64 eff [Ask] {
+    let held = Shared::new(Ask::ask());
+    let again = held.clone();
+    again.strong_count()
+}
+
+// Owns `held`, and may leave with it.
+fn refused(sink held: Shared[u64], n: u64) -> u64 eff [Fail[Odd]] {
+    let owned = held;
+    if n == 1 {
+        Fail::raise(Odd::Value);
+    }
+    owned.strong_count()
+}
+
+// Performs while the handled body around it owns a handle.
+fn picked(x: u64) -> u64 eff [Pick] {
+    Pick::pick(x)
+}
+
+// A clause that may not resume, over a body that owns a handle.
+fn chosen(in s: Shared[u64], x: u64) -> u64 {
+    handle Pick in {
+        let held = s.clone();
+        let n = picked(x);
+        n +% held.strong_count()
+    } with {
+        return value => value,
+        pick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn raised_in_body(in s: Shared[u64], x: u64) -> u64 {
+    handle Fail[Odd] in {
+        let held = s.clone();
+        if x >= RESUME_BELOW {
+            Fail::raise(Odd::Value);
+        }
+        held.strong_count()
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    }
+}
+
+// The clause leaves by a failure, after a resumption or in place of one.
+fn raised_by_clause(in s: Shared[u64], x: u64) -> u64 eff [Fail[Odd]] {
+    handle Pick in {
+        let held = s.clone();
+        let n = picked(x);
+        n +% held.strong_count()
+    } with {
+        return value => value,
+        pick(asked, resume) => {
+            if asked < RESUME_BELOW {
+                let got = resume(asked);
+                if got != 0 {
+                    Fail::raise(Odd::Value);
+                }
+                got
+            } else {
+                Fail::raise(Odd::Value);
+                STOPPED
+            }
+        },
+    }
+}
+
+fn caught(in s: Shared[u64], x: u64) -> u64 {
+    handle Fail[Odd] in {
+        raised_by_clause(in s, x)
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    }
+}
+
+// An outer effect's clause, performed after the inner one resumed, may abandon
+// the outer handled body.
+fn outer_after_resume(in s: Shared[u64], x: u64) -> u64 {
+    handle Outer in {
+        let first = s.clone();
+        let got = handle Pick in {
+            let second = s.clone();
+            picked(x) +% second.strong_count()
+        } with {
+            return value => value,
+            pick(asked, resume) => {
+                let early = resume(asked);
+                Outer::outer(early)
+            },
+        };
+        got +% first.strong_count()
+    } with {
+        return value => value,
+        outer(asked, resume) => if asked < RESUME_BELOW +% RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+// An outer effect's clause, performed before the inner one resumes, may
+// abandon both handled bodies.
+fn outer_before_resume(in s: Shared[u64], x: u64) -> u64 {
+    handle Outer in {
+        let first = s.clone();
+        let got = handle Pick in {
+            let second = s.clone();
+            picked(x) +% second.strong_count()
+        } with {
+            return value => value,
+            pick(asked, resume) => {
+                let early = Outer::outer(asked);
+                resume(early)
+            },
+        };
+        got +% first.strong_count()
+    } with {
+        return value => value,
+        outer(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+// Performs while borrowing a handle.
+fn borrowing(in held: Shared[u64], x: u64) -> u64 eff [Pick] {
+    let n = Pick::pick(x);
+    n +% held.strong_count()
+}
+
+// Performs while owning a handle it was given.
+fn owning(sink held: Shared[u64], x: u64) -> u64 eff [Pick] {
+    let owned = held;
+    let n = Pick::pick(x);
+    n +% owned.strong_count()
+}
+
+// Hands its handle to another function that performs.
+fn passing(sink held: Shared[u64], x: u64) -> u64 eff [Pick] {
+    let first = Pick::pick(x);
+    first +% owning(sink held, x)
+}
+
+// Owns a handle it was given, and may leave with it after performing.
+fn failing(sink held: Shared[u64], x: u64) -> u64 eff [Pick, Fail[Odd]] {
+    let owned = held;
+    let n = Pick::pick(x);
+    if n >= 1 {
+        Fail::raise(Odd::Value);
+    }
+    owned.strong_count()
+}
+
+fn lending(in s: Shared[u64], x: u64) -> u64 {
+    handle Pick in {
+        borrowing(in s, x)
+    } with {
+        return value => value,
+        pick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn giving(in s: Shared[u64], x: u64) -> u64 {
+    handle Pick in {
+        let lent = s.clone();
+        owning(sink lent, x)
+    } with {
+        return value => value,
+        pick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn giving_on(in s: Shared[u64], x: u64) -> u64 {
+    handle Pick in {
+        let lent = s.clone();
+        passing(sink lent, x)
+    } with {
+        return value => value,
+        pick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn giving_to_failure(in s: Shared[u64], x: u64) -> u64 eff [Fail[Odd]] {
+    handle Pick in {
+        let lent = s.clone();
+        failing(sink lent, x)
+    } with {
+        return value => value,
+        pick(asked, resume) => resume(asked),
+    }
+}
+
+fn given_to_failure(in s: Shared[u64], x: u64) -> u64 {
+    handle Fail[Odd] in {
+        giving_to_failure(in s, x)
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    }
+}
+
+// Owns handles in structs, one inside another.
+fn wrapped(in s: Shared[u64], x: u64) -> u64 {
+    handle Pick in {
+        let pair = Pair { first: Holder { held: s.clone() }, second: s.clone() };
+        let n = picked(x);
+        n +% pair.first.held.strong_count() +% pair.second.strong_count()
+    } with {
+        return value => value,
+        pick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn holding(sink holder: Holder, x: u64) -> u64 eff [Pick] {
+    let owned = holder;
+    let n = Pick::pick(x);
+    n +% owned.held.strong_count()
+}
+
+fn giving_struct(in s: Shared[u64], x: u64) -> u64 {
+    handle Pick in {
+        let holder = Holder { held: s.clone() };
+        holding(sink holder, x)
+    } with {
+        return value => value,
+        pick(asked, resume) => if asked < RESUME_BELOW {
+            resume(asked)
+        } else {
+            STOPPED
+        },
+    }
+}
+
+fn struct_raised(in s: Shared[u64], x: u64) -> u64 {
+    handle Fail[Odd] in {
+        let holder = Holder { held: s.clone() };
+        if x >= RESUME_BELOW {
+            Fail::raise(Odd::Value);
+        }
+        holder.held.strong_count()
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    }
+}
+
+fn main() -> i32 {
+    let handles = handle Ask in {
+        counted()
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    };
+    if handles != HELD_TWICE {
+        return CALL_CASE;
+    }
+    let outer = Shared::new(ANSWER);
+    let seen = handle Ask in {
+        let held = outer.clone();
+        let n = Ask::ask();
+        let count = held.strong_count();
+        count +% n
+    } with {
+        return value => value,
+        ask(resume) => resume(ANSWER),
+    };
+    if seen != ANSWER +% HELD_TWICE || outer.strong_count() != 1 {
+        return BODY_CASE;
+    }
+    let lent = outer.clone();
+    let answer = handle Fail[Odd] in {
+        refused(sink lent, 1)
+    } with {
+        return value => value,
+        raise(_, _) => FAILED,
+    };
+    if answer != FAILED || outer.strong_count() != 1 {
+        return RAISE_CASE;
+    }
+    let resumed = chosen(in outer, 1);
+    if resumed != 1 +% HELD_TWICE || outer.strong_count() != 1 {
+        return RESUMED_CASE;
+    }
+    let abandoned = chosen(in outer, RESUME_BELOW);
+    if abandoned != STOPPED || outer.strong_count() != 1 {
+        return ABANDONED_CASE;
+    }
+    let kept = raised_in_body(in outer, 1);
+    let raised = raised_in_body(in outer, RESUME_BELOW);
+    if kept != HELD_TWICE || raised != FAILED || outer.strong_count() != 1 {
+        return RAISED_IN_BODY_CASE;
+    }
+    if caught(in outer, 1) != FAILED || outer.strong_count() != 1 {
+        return RAISED_AFTER_RESUME_CASE;
+    }
+    if caught(in outer, RESUME_BELOW) != FAILED || outer.strong_count() != 1 {
+        return RAISED_BEFORE_RESUME_CASE;
+    }
+    // Both clauses resume, then the outer one abandons.
+    let through = outer_after_resume(in outer, 1);
+    let cut = outer_after_resume(in outer, RESUME_BELOW +% RESUME_BELOW);
+    if through == STOPPED || cut != STOPPED || outer.strong_count() != 1 {
+        return OUTER_AFTER_RESUME_CASE;
+    }
+    let passed = outer_before_resume(in outer, 1);
+    let stopped = outer_before_resume(in outer, RESUME_BELOW);
+    if passed == STOPPED || stopped != STOPPED || outer.strong_count() != 1 {
+        return OUTER_BEFORE_RESUME_CASE;
+    }
+    // The caller's own handle is the only one but while a clone is given away.
+    let borrowed = lending(in outer, 1);
+    let stopped_borrowing = lending(in outer, RESUME_BELOW);
+    if borrowed != 2 || stopped_borrowing != STOPPED || outer.strong_count() != 1 {
+        return BORROWED_PARAM_CASE;
+    }
+    let owned = giving(in outer, 1);
+    let stopped_owning = giving(in outer, RESUME_BELOW);
+    if owned != 1 +% HELD_TWICE || stopped_owning != STOPPED || outer.strong_count() != 1 {
+        return OWNED_PARAM_CASE;
+    }
+    let passed_on = giving_on(in outer, 1);
+    let stopped_passing = giving_on(in outer, RESUME_BELOW);
+    if passed_on != 2 +% HELD_TWICE || stopped_passing != STOPPED || outer.strong_count() != 1 {
+        return PASSED_ON_CASE;
+    }
+    let survived = given_to_failure(in outer, 0);
+    let raised_by_callee = given_to_failure(in outer, 1);
+    if survived != HELD_TWICE || raised_by_callee != FAILED || outer.strong_count() != 1 {
+        return PARAM_FAILED_CASE;
+    }
+    // Two clones are held, and both are counted by each read.
+    let both = wrapped(in outer, 1);
+    let stopped_wrapping = wrapped(in outer, RESUME_BELOW);
+    if both != 7 || stopped_wrapping != STOPPED || outer.strong_count() != 1 {
+        return STRUCT_CASE;
+    }
+    let gave = giving_struct(in outer, 1);
+    let stopped_giving = giving_struct(in outer, RESUME_BELOW);
+    if gave != 1 +% HELD_TWICE || stopped_giving != STOPPED || outer.strong_count() != 1 {
+        return STRUCT_PARAM_CASE;
+    }
+    let unraised = struct_raised(in outer, 1);
+    let raised_with_struct = struct_raised(in outer, RESUME_BELOW);
+    if unraised != HELD_TWICE || raised_with_struct != FAILED || outer.strong_count() != 1 {
+        return STRUCT_RAISE_CASE;
+    }
+    0
+}

@@ -34,6 +34,7 @@ use @vesper/check-diagnostics::{
     option_try_module,
 };
 use @vesper/check-diagnostics::callbacks::callback_source;
+use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::modes_4axis::has_modal;
@@ -81,6 +82,7 @@ use @vesper/driver::{
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/export-build::direct_inline_sources;
+use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{
     BridgeLowered,
     bridge_declined,
@@ -93,7 +95,7 @@ use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{library_name, parse_library};
 use @vesper/vsys::lexer::VsysError;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
-use self::load::target_triple;
+use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
@@ -137,6 +139,7 @@ use self::front::{
     report_of_mapped,
 };
 use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
+use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::interface_projections;
 use super::ir::{IrStatus, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
@@ -190,6 +193,7 @@ const WHY_VSYS_NOT_MERGED: Str = "vsys check: the package has no merged Ast";
 const WHY_VSYS_TEXT_NOT_UTF8: Str = "vsys check: the joined source is not UTF-8";
 const WHY_VSYS_LOWER_DECLINED: Str = "vsys check: the Bridge lowering declined the module";
 const WHY_VSYS_CHECK_DECLINED: Str = "vsys check: the checker declined the lowered module";
+const WHY_VSYS_DROPS_DECLINED: Str = "vsys check: the handle drops' lowering declined the module";
 const WHY_REPORT_FILE_NOT_UTF8: Str = "package report: a file is not UTF-8";
 const WHY_ASSEMBLED_FORMAT_MISMATCH: Str = "assembled graph: the format or version word differs";
 const WHY_ASSEMBLED_NAME_NOT_UTF8: Str = "assembled graph: a name is not UTF-8";
@@ -346,6 +350,35 @@ pub fn dh_first_diagnostic(in s: HostSession) -> ChunkSeq[u8] {
     text
 }
 
+// The libraries a standalone file declares for the host's `.vsys` target,
+// for a command that takes no `--target`.
+pub fn dh_standalone_library_texts(in source: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in source);
+    let no_target = ChunkSeq::new[u8]();
+    let selected = standalone_vsys_target(false, in no_target.as_slice());
+    match direct_inline_sources(in copy, in target_triple(selected).as_bytes()) {
+        Option::Some(texts) => texts,
+        Option::None => ChunkSeq::new[ChunkSeq[u8]](),
+    }
+}
+
+// Keep the libraries that a standalone file declares in `// @export vsys`
+// directives, read for the `.vsys` target `selected`. A directive the Bridge
+// checker cannot take leaves the file to the ordinary checker.
+pub fn dh_adopt_standalone_imports(
+    inout s.{inline_vsys}: HostSession,
+    in source: ChunkSeq[u8],
+    selected: u64,
+) {
+    if let Option::Some(texts) = direct_inline_sources(
+        in source,
+        in target_triple(selected).as_bytes(),
+    ) {
+        s.inline_vsys = texts;
+    }
+}
+
 // Record that the loaded package carries `.vsys` libraries.
 pub fn dh_set_vsys(inout s.{vsys}: HostSession) {
     s.vsys = true;
@@ -473,6 +506,7 @@ fn not_yet_text(inout text: ChunkSeq[u8]) -> i64 {
 // A use of foreign memory the rules of §16.3 refuse: the program's error,
 // not a decline.
 const BUFFER_MISUSE: Str = "BufferMisuse: ";
+const DROP_REFUSED: Str = "ForeignDrop: ";
 
 fn refused_buffer(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
     text.clear();
@@ -574,6 +608,13 @@ fn check_frontend(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
+    if !s.inline_vsys.is_empty() {
+        let parsed = lower_source(in text.as_str());
+        // A file that does not parse gets the ordinary checker's diagnostics.
+        if parsed.p.d.code.is_empty() && parsed.desync == 0 {
+            return check_standalone_libraries(inout s, in text.as_str(), in parsed.ast);
+        }
+    }
     let mut original = false;
     let result = if !s.expansion.is_empty() {
         let ast = lower_source(in text.as_str()).ast;
@@ -1048,6 +1089,23 @@ fn lowering_parse(
     }
 }
 
+// The AST optimizer does not type an early-returning `?`, so a module it
+// declines lowers with each one as the match and return the checker types.
+fn lowering_early_try(
+    in s: HostSession,
+    sink text: String,
+    generators: bool,
+    project_runtime: bool,
+) -> Lowering {
+    match lowering_parse(in s, in text.as_str(), generators, project_runtime) {
+        Option::Some((original, _)) => match option_try_module(in text.as_str(), in original) {
+            Option::Some(rewritten) => Lowering::LowerModule(text, rewritten),
+            Option::None => Lowering::LowerDeclined,
+        },
+        Option::None => Lowering::LowerDeclined,
+    }
+}
+
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
 fn lowering_module_of(
@@ -1082,6 +1140,13 @@ fn lowering_module_of(
         Option::Some(parse) => parse,
         Option::None => return Lowering::LowerDeclined,
     };
+    // Function objects are compiled from their executable form, which the
+    // AST optimizer's type table does not cover.
+    if !s.packaged && !lowered_generators {
+        if let Option::Some(lowered) = executable_fn_module(in parsed, text.len()) {
+            return Lowering::LowerModule(text, lowered.module);
+        }
+    }
     let mut rewritten = false;
     let parsed = if s.ast_optimize && (project_runtime || !has_modal(in parsed)) {
         let (optimized, changed) = match optimized_ast_of(
@@ -1097,10 +1162,10 @@ fn lowering_module_of(
             Option::None if generators && !lowered_generators && !s.packaged => {
                 match session_ast_mode(in s, in text.as_str(), project_runtime) {
                     Option::Some(original) if original.confs.len() != 0 => (original, false),
-                    _ => return Lowering::LowerDeclined,
+                    _ => return lowering_early_try(in s, sink text, generators, project_runtime),
                 }
             },
-            Option::None => return Lowering::LowerDeclined,
+            Option::None => return lowering_early_try(in s, sink text, generators, project_runtime),
         };
         if changed && s.packaged {
             match checked_package_fields(in text.as_str(), in optimized) {
@@ -1549,8 +1614,17 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
     record_checked_effect_arguments(inout ast, inout ctx, in run.calls);
     let mut l = l_new(sink ctx, sink ast);
     lower_all(inout l);
-    if l.skipped != 0 || (s.ir_optimize && optimize_program(inout l) != IrStatus::Ok) {
+    if l.skipped != 0 {
         return declined(inout s, WHY_RUN_LOWER_SKIPPED);
+    }
+    if s.ir_optimize {
+        // A world with the `Box` prelude keeps its IR as lowered, as under
+        // `vesper test`: the optimizer needs `@fip` facts the evaluator has no
+        // use for.
+        let status = optimize_program(inout l);
+        if status != IrStatus::Ok && status != IrStatus::BoxActive {
+            return declined(inout s, WHY_RUN_LOWER_SKIPPED);
+        }
     }
     let entry = match String::from_utf8(in s.entry.as_slice()) {
         Option::Some(name) => name,
@@ -2732,8 +2806,12 @@ pub fn dh_retry_package_check(in s: HostSession) -> bool {
 }
 
 // A standalone file above the seed's aggregate budget still passes the
-// ordinary checker before a compiler report. It has no package imports.
-pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
+// ordinary checker before a compiler report. It has no package imports;
+// `libraries` are the ones its own directives declare.
+pub fn dh_lint_standalone_graph(
+    in source: Slice[u8],
+    in libraries: ChunkSeq[ChunkSeq[u8]],
+) -> bool {
     let text = match String::from_utf8(in source) {
         Option::Some(text) => text,
         Option::None => return false,
@@ -2742,10 +2820,38 @@ pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
     if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
         return false;
     }
+    if !libraries.is_empty() {
+        return libraries_check_clean(in libraries, in text.as_str(), in lowered.ast);
+    }
     let mut retry = false;
     match checked_all_for_graph(in text.as_str(), in lowered.ast, inout retry) {
         CheckedFields::Fields(count, _fields) => count == 0,
         CheckedFields::Declined(_reason) => retry,
+    }
+}
+
+// Whether a standalone file passes the Bridge lowering of its module against
+// `libraries` and the checker, without a diagnostic.
+fn libraries_check_clean(
+    in libraries: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    in module: Ast,
+) -> bool {
+    if bridge_declined(in libraries) != 0 {
+        return false;
+    }
+    let mut copy = ast_clone_in_heap(in module);
+    if let Option::Some(rewritten) = option_try_module(in source, in copy) {
+        copy = rewritten;
+    }
+    let lowered = match bridge_lower(in libraries, in source, sink copy) {
+        BridgeLowered::BridgeModule(a) => a,
+        _ => return false,
+    };
+    let mut retry = false;
+    match checked_all_for_graph(in source, in lowered, inout retry) {
+        CheckedFields::Fields(count, _fields) => count == 0,
+        CheckedFields::Declined(_reason) => false,
     }
 }
 
@@ -2773,11 +2879,7 @@ fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
             } else {
                 LintGraphCheck::LintGraphInvalid
             },
-            CheckedFields::Declined(_reason) => if retry {
-                LintGraphCheck::LintGraphDeclined
-            } else {
-                LintGraphCheck::LintGraphInvalid
-            },
+            CheckedFields::Declined(_reason) => LintGraphCheck::LintGraphDeclined,
         },
         Option::None => LintGraphCheck::LintGraphInvalid,
     }
@@ -2812,6 +2914,48 @@ pub fn dh_lint_has_sugar(in s: HostSession) -> bool {
     files.as_slice().try_read_u64_le(0).unwrap_or(0) != 0
 }
 
+const LINT_PATH_SLASH: u8 = 47;
+const LINT_PATH_BACKSLASH: u8 = 92;
+const LINT_PATH_QUESTION: u8 = 63;
+const LINT_PATH_EXT_PREFIX_LEN: u64 = 3;
+
+fn normalize_lint_display_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut normalized = ChunkSeq::with_capacity[u8](path.len());
+    let mut prev_slash = false;
+    for i in 0..path.len() {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == LINT_PATH_SLASH || b == LINT_PATH_BACKSLASH {
+            if !prev_slash {
+                normalized.push(LINT_PATH_SLASH);
+                prev_slash = true;
+            }
+        } else {
+            normalized.push(b);
+            prev_slash = false;
+        }
+    }
+    if normalized.len() > LINT_PATH_EXT_PREFIX_LEN
+        && normalized.try_get(0).unwrap_or(0) == LINT_PATH_SLASH
+        && normalized.try_get(1).unwrap_or(0) == LINT_PATH_QUESTION
+        && normalized.try_get(2).unwrap_or(0) == LINT_PATH_SLASH
+    {
+        let mut stripped = ChunkSeq::with_capacity[u8](
+            normalized.len() -% LINT_PATH_EXT_PREFIX_LEN,
+        );
+        for i in LINT_PATH_EXT_PREFIX_LEN..normalized.len() {
+            stripped.push(normalized.try_get(i).unwrap_or(0));
+        }
+        return stripped;
+    }
+    normalized
+}
+
+fn same_display_path(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let na = normalize_lint_display_path(in a);
+    let nb = normalize_lint_display_path(in b);
+    na.as_slice().eq(in nb.as_slice())
+}
+
 // An unexpanded authored file is a contiguous range of the package text.
 // Expanded files have two entries for the same display path and require
 // a finer source map before typed edits can be offered.
@@ -2834,11 +2978,15 @@ pub fn dh_lint_module_base(
         let ts = at;
         let te = ts +% text_len;
         at = te;
-        let same = handle Fail[IoError] in {
-            let path = canonicalize_path(in files[ds..de]);
-            path.as_slice().eq(in file)
-        } with {
-            raise(_e, _) => false,
+        let same = if same_display_path(in files[ds..de], in file) {
+            true
+        } else {
+            handle Fail[IoError] in {
+                let path = canonicalize_path(in files[ds..de]);
+                same_display_path(in path.as_slice(), in file)
+            } with {
+                raise(_e, _) => false,
+            }
         };
         if same {
             if base.is_some() || !files[ts..te].eq(in source) {
@@ -2875,12 +3023,16 @@ pub fn dh_lint_expansion_matches(
             continue;
         }
         let display = files[ds..de];
-        let is_file = handle Fail[IoError] in {
-            let canonical = canonicalize_path(in display);
-            canonical.as_slice().eq(in file)
-        } with {
-            return v => v,
-            raise(_e, _) => false,
+        let is_file = if same_display_path(in display, in file) {
+            true
+        } else {
+            handle Fail[IoError] in {
+                let canonical = canonicalize_path(in display);
+                same_display_path(in canonical.as_slice(), in file)
+            } with {
+                return v => v,
+                raise(_e, _) => false,
+            }
         };
         if is_file {
             if expected.is_empty() {
@@ -3314,7 +3466,70 @@ fn check_libraries(
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
-    PASS_DONE
+    if !has_drop_functions(in lowered) {
+        return PASS_DONE;
+    }
+    match check_foreign_drops(in source.as_str(), in lowered) {
+        ForeignDrops::DropsChecked(count, fields) => {
+            if count == 0 {
+                return PASS_DONE;
+            }
+            s.count = count;
+            s.fields = fields;
+            package_report(inout s)
+        },
+        ForeignDrops::DropsRefused(why) => {
+            s.text.clear();
+            s.text.extend(in DROP_REFUSED.as_bytes());
+            s.text.extend(in why.as_slice());
+            PASS_FAILED
+        },
+        ForeignDrops::DropsDeclined => declined(inout s, WHY_VSYS_DROPS_DECLINED),
+    }
+}
+
+// The declarations a standalone file's directives hold.
+fn standalone_vsys_texts(in s.{inline_vsys}: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    for body in s.inline_vsys.as_slice() {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in body.as_slice());
+        texts.push(sink text);
+    }
+    texts
+}
+
+// `check_libraries` for a standalone file: the Bridge lowering of its one
+// module against the libraries its directives declare.
+fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: Ast) -> i64 {
+    let texts = standalone_vsys_texts(in s);
+    let bridge_reason = bridge_declined(in texts);
+    if bridge_reason != 0 {
+        return declined_code(inout s, WHY_VSYS_BRIDGE_DECLINED, bridge_reason);
+    }
+    let mut copy = ast_clone_in_heap(in module);
+    if let Option::Some(rewritten) = option_try_module(in source, in copy) {
+        copy = rewritten;
+    }
+    let lowered = match bridge_lower(in texts, in source, sink copy) {
+        BridgeLowered::BridgeModule(a) => a,
+        BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
+        BridgeLowered::BridgeDeclined(code) =>
+            return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code),
+    };
+    let mut retry = false;
+    match checked_all_for_graph(in source, in lowered, inout retry) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 && !s.expansion.is_empty() {
+                s.source = expanded_source(in s.expansion);
+            }
+            s.count = count;
+            s.fields = fields;
+            PASS_DONE
+        },
+        CheckedFields::Declined(reason) =>
+            declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice()),
+    }
 }
 
 // `check_libraries` for `vesper build`.
