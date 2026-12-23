@@ -7,7 +7,7 @@ load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
-load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF", "FISSION_DRIVER", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "state_exports")
+load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF", "FISSION_DRIVER_INPUTS", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "layout_fields", "source_constant", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
 load("./lib/lexer-loop.axl", "LEXER_BYTE_TABLE", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
 load("./lib/string-view.axl", "SLICE_SOURCES", "string_view", "test_string_view")
@@ -518,25 +518,36 @@ _TOKEN_BASE = "packages/vesper-front/src/"
 _BRACKET_MODULE = "BracketExtracted"
 _BRACKET = "Vesper.BracketCorrespondence."
 _QUEUE_MODULE = "QueueExtracted"
-_ABI_ROOT = "crates/vesper-fiber-abi/src/"
 _PULSE_NATIVE = "packages/vesper-pulse-native/src/"
 _RUNTIME_SOURCE = _PULSE_NATIVE + "runtime.ves"
 _ESCROW_SOURCE = _PULSE_NATIVE + "escrow.ves"
-_FIBER_SOURCE = _ABI_ROOT + "fiber.rs"
-_ABI_SOURCE = _ABI_ROOT + "abi.rs"
+_FIBER_SOURCE = "packages/vesper-fiber-abi/src/fibers.ves"
+_SWITCH_SOURCE = "packages/vesper-fiber-abi/asm/switch.vasm"
+_STACK_SOURCE = "packages/vesper-fiber-stack/src/lib.ves"
+# The `fiber_main` routines of the assembly file, one for each ABI.
+_FIBER_MAIN_TARGETS = ["arch = x86_64, abi = sysv", "arch = x86_64, abi = win64", "arch = aarch64, abi = aapcs64"]
+# The context offsets the task-exit model reads by field name.
+_EXIT_OFFSETS = {
+    "AT_STATE": "state",
+    "AT_EXIT_STATUS": "exit_status",
+    "AT_RESULT": "result",
+    "AT_PARK_EVIDENCE": "park_evidence",
+}
 _TASK_EXIT = "Vesper.TaskExit."
 _EXIT_CODE_BITS = 64
 _QUEUE_PROOF = "QueueCorrespondence"
 _QUEUE = "Vesper." + _QUEUE_PROOF + "."
-_PULSE_ROOT = "crates/vesper-pulse/"
-_QUEUE_SOURCE = _PULSE_ROOT + "vesper/"
-_REQUEST_IMPL = "impl<T> RequestSlab<T> {"
-_REQUEST_PATH = _PULSE_ROOT + "src/request_slab.rs"
-_QUEUE_RUST = {
-    "slabWords": _PULSE_ROOT + "src/slab.rs",
-    "portWords": _PULSE_ROOT + "src/scheduler/port.rs",
-    "requestWords": _REQUEST_PATH,
-}
+_QUEUE_SOURCE = "packages/vesper-pulse/"
+_URING_SOURCE = _QUEUE_SOURCE + "src-linux/lib.ves"
+# The request table of the io_uring driver, in the order the proof reads it.
+_URING_BODIES = [
+    "fn uring_cancel_bit(",
+    "fn uring_ring_new(",
+    "pub fn uring_driver_submit(",
+    "fn uring_request_index(",
+    "fn uring_complete(",
+    "pub fn uring_driver_poll(",
+]
 _EXPORT_BASE = "packages/vesper-semver/"
 _EXPORT_UTIL = _EXPORT_BASE + "src/util.ves"
 _EXPORT_MODULE = "ExportExtracted"
@@ -2639,43 +2650,47 @@ def _rust_words(source):
 
 def _task_exit_sources(ctx, root):
     runtime = ctx.std.fs.read_to_string(root + "/" + _RUNTIME_SOURCE)
-    fiber = ctx.std.fs.read_to_string(root + "/" + _FIBER_SOURCE)
-    abi = ctx.std.fs.read_to_string(root + "/" + _ABI_SOURCE)
-    method_end = "\n    }"
+    fibers = ctx.std.fs.read_to_string(root + "/" + _FIBER_SOURCE)
+    switch = ctx.std.fs.read_to_string(root + "/" + _SWITCH_SOURCE)
+    stack = ctx.std.fs.read_to_string(root + "/" + _STACK_SOURCE)
     bodies = [_rust_words(_rust_body(runtime, "fn " + head, "\n}"))
               for head in ["exit_completes(", "exited(", "resume_task[", "step["]]
-    bodies.append(_rust_words(_rust_body(fiber, "    pub fn cancel(self) -> Exit", method_end)))
+    bodies.append(_rust_words(_rust_body(fibers, "pub fn fiber_cancel(", "\n}")))
     parts = ["def " + _TASK_EXIT + "taskBodies : List (List String) := " + json.encode(bodies)]
+    word = _rust_body(fibers, "pub fn fiber_word(", "\n}")
     lifecycle = [
-        _rust_words(_rust_body(fiber, "unsafe extern \"C\" fn fiber_main(", "\n}")),
-        _rust_words(_rust_body(fiber, "    pub fn start(mut self)", method_end)),
-        _rust_words(_rust_body(fiber, "    fn run(&mut self, signal:", method_end)),
-        _rust_words(_rust_body(fiber, "    pub fn state(&self) -> FiberState", method_end)),
-        _rust_words(_rust_body(fiber, "    fn into_outcome(self: Box<Self>)", method_end)),
-        _rust_words(_rust_body(fiber, "    pub fn resume(mut self, resumption:", method_end)),
-        _rust_words(_rust_body(abi, "pub enum FiberState {", "\n}")),
-        _rust_words(_rust_body(abi, "    pub fn from_raw(raw: u32) -> Option<Self>", method_end)),
+        _rust_words(_rust_body(switch, "@target(" + target + ")\nroutine fiber_main {", "\n}\n"))
+        for target in _FIBER_MAIN_TARGETS
+    ] + [
+        _rust_words(_rust_body(fibers, "pub fn fiber_begin(", "\n}")),
+        _rust_words(_rust_body(fibers, "fn run(inout fibers", "\n}")),
+        _rust_words(_rust_body(word, "\n    if which == WORD_STATE {", "} else if which == WORD_FIBER_ID")),
+        _rust_words(_rust_body(word, "} else if exited && which == WORD_EXIT_STATUS {",
+                               "} else if !exited && which == WORD_STACK_BASE")),
+        _rust_words(_rust_body(fibers, "pub fn fiber_resume(", "\n}")),
+        [part for name in ["STATE_CREATED", "STATE_RUNNING", "STATE_PARKED", "STATE_EXITED"]
+         for part in [name, source_constant(fibers, name)]],
     ]
     parts.append("def " + _TASK_EXIT + "returnBodies : List (List String) := " + json.encode(lifecycle))
-    exits = _rust_body(abi, "pub mod exit {", "\n}")
+    # The bodies name context offsets, which must be the assembly's.
+    _, offsets = layout_fields(switch, "Context")
+    for name, field in _EXIT_OFFSETS.items():
+        owner = stack if name == "AT_STATE" else fibers
+        _require(int(source_constant(owner, name)) == offsets.get(field), "The context layout disagrees with " + name)
     for name in ["COMPLETE", "FAILED", "CANCELLED"]:
-        code = _rust_body(exits, "    pub const " + name + ": u64 = ", ";")
-        _require(code.isdigit() and int(code) < (1 << _EXIT_CODE_BITS), "Invalid exit code " + name)
-        _require("const EXIT_%s: u64 = %s;" % (name, code) in runtime, "The runtime and the ABI disagree on exit code " + name)
+        code = source_constant(fibers, "EXIT_" + name)
+        _require(int(code) < (1 << _EXIT_CODE_BITS), "Invalid exit code " + name)
+        _require("const EXIT_%s: u64 = %s;" % (name, code) in runtime, "The runtime and the fibers disagree on exit code " + name)
         parts.append("def " + _TASK_EXIT + name.lower() + "Code : UInt64 := " + code)
     return parts
 
-def _queue_rust(ctx, root):
+def _queue_sources(ctx, root):
     # Preserve punctuation and literals. Drop whole comment lines before
     # splitting so a commented-out statement cannot supply executable words.
     parts = _task_exit_sources(ctx, root)
-    for name, path in _QUEUE_RUST.items():
-        source = ctx.std.fs.read_to_string(root + "/" + path)
-        if path == _REQUEST_PATH:
-            _require(source.count(_REQUEST_IMPL) == 1, "Missing or ambiguous request slab implementation")
-            source, close, _ = source.partition(_REQUEST_IMPL)[2].partition("\n}")
-            _require(close, "Unclosed request slab implementation")
-        parts.append("def " + _QUEUE + name + " : List String := " + json.encode(_rust_words(source)))
+    driver = ctx.std.fs.read_to_string(root + "/" + _URING_SOURCE)
+    bodies = [_rust_words(_rust_body(driver, head, "\n}")) for head in _URING_BODIES]
+    parts.append("def " + _QUEUE + "requestWords : List (List String) := " + json.encode(bodies))
     return "\n".join(parts)
 
 def _queue_module(report, generated):
@@ -12502,7 +12517,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         if spec.module == _EXCHANGE_MODULE:
             return _exchange_module(report, generated)
         if spec.module == _QUEUE_MODULE:
-            return _queue_module(report, generated) + "\n" + _queue_rust(ctx, root) + "\n"
+            return _queue_module(report, generated) + "\n" + _queue_sources(ctx, root) + "\n"
         if spec.module == _LOOM_MODULE:
             ctx.std.fs.write(artifacts + "/" + _LOOM_REPORT, report)
             return _loom_module(report, generated)
@@ -19522,21 +19537,25 @@ _DEPENDENCIES = {
         _QUEUE + "valid_arrival": [_WORKER + "dispatch_decoded", _QUEUE + "dispatch_owner", _QUEUE + "incoming", _WORKER + "Arrival.notice"],
         _QUEUE + "keep_matching": [_QUEUE + "reference", _QUEUE + "InStep", _QUEUE + "Offered"],
         _QUEUE + "all_replies": [_QUEUE + "keep_matching", _QUEUE + "fifo"],
-        _QUEUE + "inserted_token": [_QUEUE + "Slab.insert", _QUEUE + "nextToken"],
-        _QUEUE + "inserted_read": [_QUEUE + "Slab.insert", _QUEUE + "Reading"],
-        _QUEUE + "take_iff": [_QUEUE + "takeRequest", _QUEUE + "Slab.remove"],
-        _QUEUE + "take_once": [_QUEUE + "take_iff"],
-        _QUEUE + "taken_read": [_QUEUE + "take_iff", _QUEUE + "Reading"],
-        _QUEUE + "request_decoded": [_QUEUE + "parseRequest", _QUEUE + "requestWords", _WORKER + "polarity"],
-        _QUEUE + "reversed_id": [_QUEUE + "parseRequest", _QUEUE + "requestWords"],
-        _QUEUE + "reject_copied_owner": [_QUEUE + "parseRequest", _QUEUE + "requestWords"],
+        _QUEUE + "inserted_id": [_QUEUE + "succ_toNat", _QUEUE + "Table.insert", _QUEUE + "Table.Wf"],
+        _QUEUE + "inserted_read": [_QUEUE + "Table.insert", _QUEUE + "Reading"],
+        _QUEUE + "take_iff": [_QUEUE + "takeRequest"],
+        _QUEUE + "take_owned": [_QUEUE + "take_iff", _QUEUE + "erase_unique", _QUEUE + "Table.Wf"],
+        _QUEUE + "take_once": [_QUEUE + "take_owned", _QUEUE + "take_missing"],
+        _QUEUE + "taken_read": [_QUEUE + "take_owned", _QUEUE + "Reading"],
+        _QUEUE + "request_decoded": [_QUEUE + "parseTable", _QUEUE + "requestWords", _WORKER + "polarity"],
+        _QUEUE + "reversed_id": [_QUEUE + "parseTable", _QUEUE + "requestWords"],
+        _QUEUE + "reject_kept_request": [_QUEUE + "parseTable", _QUEUE + "requestWords"],
+        _QUEUE + "reject_reused_id": [_QUEUE + "parseTable", _QUEUE + "requestWords"],
         _QUEUE + "production_take": [_QUEUE + "request_decoded", _QUEUE + "checkedTake", _QUEUE + "takeRequest"],
-        _QUEUE + "reject_mismatch": [_QUEUE + "production_take"],
-        _QUEUE + "issue_valid": [_QUEUE + "inserted_read", _QUEUE + "taken_read", _QUEUE + "production_take", _QUEUE + "issue"],
+        _QUEUE + "reject_mismatch": [_QUEUE + "production_take", _QUEUE + "take_missing"],
+        _QUEUE + "cancel_completion": [_QUEUE + "reject_mismatch", _QUEUE + "Table.Wf"],
+        _QUEUE + "issue_valid": [_QUEUE + "inserted_id", _QUEUE + "inserted_read", _QUEUE + "taken_read", _QUEUE + "burn_wf", _QUEUE + "production_take", _QUEUE + "issue"],
         _QUEUE + "drive_valid": [_QUEUE + "drive", _QUEUE + "issue_valid"],
-        _QUEUE + "issued_history": [_QUEUE + "ready_history", _QUEUE + "valid_arrival", _QUEUE + "drive_valid", _QUEUE + "all_replies"],
-        _QUEUE + "terminal_owner": [_QUEUE + "production_take", _QUEUE + "take_iff", _QUEUE + "take_once", _QUEUE + "taken_read", _QUEUE + "issue"],
+        _QUEUE + "issued_history": [_QUEUE + "ready_history", _QUEUE + "valid_arrival", _QUEUE + "drive_valid", _QUEUE + "all_replies", _QUEUE + "initial_wf"],
+        _QUEUE + "terminal_owner": [_QUEUE + "production_take", _QUEUE + "take_owned", _QUEUE + "take_once", _QUEUE + "taken_read", _QUEUE + "issue"],
         _QUEUE + "stale_completion": [_QUEUE + "drive", _QUEUE + "reject_mismatch", _QUEUE + "issue"],
+        _QUEUE + "retired_id": [_QUEUE + "issue_retired", _QUEUE + "issue_valid", _QUEUE + "drive"],
         _QUEUE + "start_tracking": [_QUEUE + "Tracks"],
         _QUEUE + "free_disjoint": [_QUEUE + "Tracks.vacant", _QUEUE + "Tracks.present"],
         _QUEUE + "remove_slot": [_QUEUE + "free_disjoint", _QUEUE + "Slab.remove"],
@@ -19547,17 +19566,10 @@ _DEPENDENCIES = {
         _QUEUE + "enqueue_joined": [_QUEUE + "insert_slot", _QUEUE + "enqueue_owner"],
         _QUEUE + "cancel_joined": [_QUEUE + "cancel_slots", _QUEUE + "cancel_owners"],
         _QUEUE + "pop_joined": [_QUEUE + "remove_slot", _QUEUE + "pop_owner"],
-        _QUEUE + "slab_decoded": [_QUEUE + "parseSlab", _QUEUE + "slabWords"],
-        _QUEUE + "port_decoded": [_QUEUE + "parsePort", _QUEUE + "portWords"],
-        _QUEUE + "reject_stale_slot": [_QUEUE + "parseSlab", _QUEUE + "slabWords"],
-        _QUEUE + "reject_wrong_head": [_QUEUE + "parsePort", _QUEUE + "portWords"],
-        _QUEUE + "reject_nested_cancel": [_QUEUE + "parsePort", _QUEUE + "portWords"],
         _QUEUE + "tag_agrees": [_QUEUE + "Owner.entry", _QUEUE + "consistent"],
         _QUEUE + "cancel_machine": [_QUEUE + "cancel_exact", _QUEUE + "cancel_joined"],
         _QUEUE + "act_refines": [_QUEUE + "tag_agrees", _QUEUE + "remove_slot", _QUEUE + "enqueue_joined", _QUEUE + "cancel_machine", _QUEUE + "empty", _QUEUE + "pop", _QUEUE + "Machine.act", _QUEUE + "reference"],
-        _QUEUE + "decoded_act": [_QUEUE + "slab_decoded", _QUEUE + "port_decoded", _QUEUE + "decoded", _QUEUE + "checks"],
-        _QUEUE + "decoded_step": [_QUEUE + "act_refines", _QUEUE + "decoded_act"],
-        _QUEUE + "replay_queue": [_QUEUE + "decoded_step", _QUEUE + "decoded_act", _QUEUE + "Representable", _QUEUE + "run", _QUEUE + "fifo"],
+        _QUEUE + "replay_queue": [_QUEUE + "act_refines", _QUEUE + "Representable", _QUEUE + "run", _QUEUE + "fifo"],
         _QUEUE + "ready_history": [_QUEUE + "replay_queue", _QUEUE + "start_joined"],
         _QUEUE + "initial": ["Vesper.scheduler_new", _QUEUE + "Live"],
         _QUEUE + "push": [_QUEUE + "Live"],
@@ -21229,11 +21241,18 @@ _DEPENDENCIES = {
         ],
     },
     _STATE_MODULE: _ARENA_NATIVE | {
-        _FIRST_FRAME + "layout": ["initial_stack_words", _FIRST_FRAME + "decode", _FIRST_FRAME + "stores"],
-        _FIRST_FRAME + "wrong_context": ["initial_stack_words", _FIRST_FRAME + "decode"],
+        _FIRST_FRAME + "layout": ["first_frame_x86_code", _FIRST_FRAME + "decodeSysv", _FIRST_FRAME + "sysv"],
+        _FIRST_FRAME + "arm_layout": ["first_frame_code", _FIRST_FRAME + "decodeArm", _FIRST_FRAME + "arm"],
+        _FIRST_FRAME + "wrong_context": [
+            "first_frame_code", "first_frame_x86_code", _FIRST_FRAME + "decodeArm", _FIRST_FRAME + "decodeSysv",
+        ],
         _RESERVATION + "decoded": ["stack_source", _RESERVATION + "extract", _RESERVATION + "layout"],
         _RESERVATION + "changed_rounding": ["stack_source", _RESERVATION + "extract"],
-        _RESERVATION + "exact_layout": [_RESERVATION + "layout", "stack_min_pages", "context_alignment"],
+        _RESERVATION + "exact_layout": [_RESERVATION + "layout", "stack_min_pages", "context_bytes", "max_bytes"],
+        _RESERVATION + "page_power": ["context_bytes"],
+        _RESERVATION + "masked_rounds": [
+            _RESERVATION + "exact_layout", _RESERVATION + "page_power", _RESERVATION + "and_high_mask",
+        ],
         _RESERVATION + "rounded": [_RESERVATION + "pages"],
         _RESERVATION + "bounds": [_RESERVATION + "exact_layout", _RESERVATION + "rounded"],
         _RESERVATION + "separated": [_RESERVATION + "bounds", _RESERVATION + "Allocation"],
@@ -21249,14 +21268,25 @@ _DEPENDENCIES = {
         _STARTUP + "first_switch": [_STARTUP + "read_actual", _RESERVATION + "window", "saved_offset"],
         _STARTUP + "wrong_restore": [_STARTUP + "Program.first"],
         _STARTUP + "wrong_return": [_STARTUP + "Program.returnTo"],
+        _STARTUP + "main_sysv": [
+            "fiber_main_x86_code", "scheduler_offset", _STARTUP + "decodeMainSysv", _STARTUP + "mainRoutine",
+        ],
+        _STARTUP + "main_arm": [
+            "fiber_main_code", "scheduler_offset", _STARTUP + "decodeMainArm", _STARTUP + "mainRoutine",
+        ],
+        _STARTUP + "wrong_back": [
+            "fiber_main_code", "fiber_main_x86_code", _STARTUP + "decodeMainArm", _STARTUP + "decodeMainSysv",
+        ],
         _STARTUP + "addresses": [_RESERVATION + "separated", _RESERVATION + "window"],
         _STARTUP + "armStart": [_STARTUP + "first_switch", _STARTUP + "addresses", _RESERVATION + "armEntry"],
         _STARTUP + "sysvStart": [_STARTUP + "first_switch", _STARTUP + "addresses", _RESERVATION + "sysvEntry"],
         _SYSV_FRAME + "no_call": [_SYSV_FRAME + "invoke"],
         _ARM_FRAME + "swapped_moves": [_ARM_FRAME + "invoke"],
-        _SYSV_FRAME + "enter": [_SYSV_FRAME + "launch", _SYSV_FRAME + "invoke", "start_x86_code"],
-        _ARM_FRAME + "enter": [_ARM_FRAME + "launch", _ARM_FRAME + "invoke", "start_code"],
-        _FIRST_FRAME + "wrong_link": ["initial_stack_words", _FIRST_FRAME + "decode"],
+        _SYSV_FRAME + "enter": [_SYSV_FRAME + "launch", _SYSV_FRAME + "invoke", _FIRST_FRAME + "start_x86_code"],
+        _ARM_FRAME + "enter": [_ARM_FRAME + "launch", _ARM_FRAME + "invoke", _FIRST_FRAME + "start_code"],
+        _FIRST_FRAME + "wrong_link": [
+            "first_frame_code", "first_frame_x86_code", _FIRST_FRAME + "decodeArm", _FIRST_FRAME + "decodeSysv",
+        ],
         _SYSV_FRAME + "size_eq": [_SYSV_FRAME + "bytes", _SYSV_FRAME + "terminatorWords"],
         _SYSV_FRAME + "word_at": [_SYSV_FRAME + "image"],
         _SYSV_FRAME + "outside": [_SYSV_FRAME + "image"],
@@ -21272,7 +21302,7 @@ _DEPENDENCIES = {
             _ARM_FRAME + "take_words", _ARM_FRAME + "position", "VesperProofs.FiberSwitch.read_after_write",
         ],
         _ARM_FRAME + "launch": [
-            _FIRST_FRAME + "layout", _ARM_FRAME + "valid", _ARM_FRAME + "contents",
+            _FIRST_FRAME + "arm_layout", _ARM_FRAME + "valid", _ARM_FRAME + "contents",
             "VesperProofs.FiberSwitch.switch_refines", "switch_code",
         ],
         _NESTED + "encoded": [_NESTED + "armCode", _NESTED + "sysvCode", _NESTED + "windowsCode"],
@@ -24754,10 +24784,10 @@ def _bootstrap_evidence(ctx):
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if name == _QUEUE_PROOF:
-            sources += _QUEUE_RUST.values() + ["lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
-                                               _FIBER_SOURCE, _ABI_SOURCE]
+            sources += [_URING_SOURCE, "lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
+                                               _FIBER_SOURCE, _SWITCH_SOURCE, _STACK_SOURCE]
         if spec.source == FISSION_SOURCE:
-            sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", _ESCROW_SOURCE, _RUNTIME_SOURCE]
+            sources += FISSION_DRIVER_INPUTS + [FISSION_VIEWS, "lean/FiberLease.lean", _ESCROW_SOURCE, _RUNTIME_SOURCE]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, ARENA_CLIF_SYNTAX, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL,

@@ -554,97 +554,6 @@ theorem pop_joined (o : Owner α β) (h : Joined q s (o::os)) (tags : Operation 
 
 end
 
--- Read the fields and the operation order from the two Rust modules.
--- Unrecognized syntax has no transition. Checked flags select each supported
--- instruction under Vec, Option and iterator semantics.
-structure Layout where
-  reuse : Bool
-  returned : Bool
-  release : Bool
-  visit : Bool
-  deriving DecidableEq
-
-noncomputable def parseSlab (words : List String) : Option Layout := do
-  let [header, fields, implementation, constructor, init, insert, action, reuse, fresh, remove, live] :=
-    words.splitOn "{" | none
-  guard <| header == ["pub(crate)", "struct", "Slab<T>"]
-  guard <| fields == ["slots:", "Vec<Option<T>>,", "free:", "Vec<usize>,", "}", "impl<T>", "Slab<T>"]
-  guard <| implementation == ["pub", "fn", "new()", "->", "Self"]
-  guard <| constructor == ["Self"]
-  guard <| init == ["slots:", "Vec::new(),", "free:", "Vec::new(),", "}", "}", "pub", "fn",
-    "insert(&mut", "self,", "value:", "T)", "->", "u64"]
-  let ["match", pop] := insert | none
-  guard <| action == ["Some(slot)", "=>"]
-  let ["self.slots[slot]", "=", "Some(value);", old, "as", "u64", "}", "None", "=>"] := reuse | none
-  let ["self.slots.push(Some(value));", "(self.slots.len()", "-", offset, "as", "u64", "}", "}",
-    "}", "pub", "fn", "remove(&mut", "self,", "slot:", "u64)", "->", "T"] := fresh | none
-  let ["let", "value", "=", "self.slots[slot", "as", "usize]", take, ".expect(\"the", "scheduler",
-    "port", "names", "a", "live", "slot\");", pushFree, "as", "usize);", "value", "}",
-    "pub", "fn", "live_mut(&mut", "self)", "->", "impl", "Iterator<Item", "=", "&mut", "T>"] := remove | none
-  let [each, "}", "}"] := live | none
-  return ⟨pop == "self.free.pop()", old == "slot" && offset == "1)",
-    take == ".take()" && pushFree == "self.free.push(slot",
-    each == "self.slots.iter_mut().filter_map(Option::as_mut)"⟩
-
-theorem slab_decoded : parseSlab slabWords = some ⟨true,true,true,true⟩ := by
-  decide +kernel
-
-structure Route where
-  start : Bool
-  yielded : Bool
-  io : Bool
-  take : Bool
-  wrap : Bool
-  deriving DecidableEq
-
-noncomputable def parsePort (words : List String) : Option Route := do
-  let header :: impl :: init :: spawn :: yielded :: io :: pop :: count :: cancel :: _ :=
-    words.splitOn "fn" | none
-  guard <| header == ["use",
-    "super::{Event,", "IoEvent};", "use", "crate::port::scheduler", "as", "port;", "use",
-    "crate::slab::Slab;", "use", "std::collections::VecDeque;", "pub", "struct",
-    "Queues<C>(Box<Inner<C>>);", "pub", "struct", "Inner<C>", "{", "state:",
-    "port::SchedulerState,", "ready:", "Slab<(C,", "Event)>,", "completed:", "Slab<Vec<u8>>,",
-    "failures:", "Slab<String>,", "}"]
-  guard <| impl == ["failure_slot(slot:", "u64)", "->", "u32", "{", "u32::try_from(slot).expect(\"failure",
-    "slots", "fit", "the", "port's", "u32", "code\")", "}", "impl<C>", "Inner<C>", "{"]
-  guard <| init == ["new()", "->", "Self", "{", "Self", "{", "state:", "port::scheduler_new(),", "ready:",
-    "Slab::new(),", "completed:", "Slab::new(),", "failures:", "Slab::new(),", "}", "}", "pub"]
-  let ["spawn(&mut", "self,", "continuation:", "C)", "{", "let", "slot", "=",
-    "self.ready.insert((continuation,", storedStart, startCall, "self.state,", "slot);", "}",
-    "pub"] := spawn | none
-  let ["yielded(&mut", "self,", "continuation:", "C)", "{", "let", "slot", "=",
-    "self.ready.insert((continuation,", storedYield, "port::scheduler_apply_step(&mut",
-    "self.state,", yieldArg, "}", "pub"] := yielded | none
-  let "io(&mut" :: "self," :: "continuation:" :: "C," :: "event:" :: "IoEvent)" :: "{" :: "let" :: "(ok," ::
-    "bytes," :: "errno)" :: "=" :: "match" :: "&event.result" :: "{" :: "Ok(bytes)" :: "=>" :: ok :: "*bytes" ::
-    "as" :: "u64," :: "0)," :: "Err(error)" :: "=>" :: err :: "0," :: "error.raw_os_error().unwrap_or(0)" ::
-    "as" :: "u32)," :: "};" :: "let" :: "slot" :: "=" :: "self.ready.insert((continuation," :: storedIo ::
-    ioCall :: "self.state," :: "slot," :: "ok," :: "bytes," :: "errno);" :: "}" :: "pub" :: [] := io | none
-  let "pop_ready(&mut" :: "self)" :: "->" :: "Option<(C," :: "Event)>" :: "{" :: "let" :: "entry" :: "=" ::
-    "port::scheduler_pop_ready(&mut" :: "self.state)?;" :: "let" :: "(continuation," :: "event)" :: "=" ::
-    slot :: "debug_assert!(" :: "matches!(" :: "(&entry.event," :: "&event)," ::
-    "(port::FiberEvent::Start," :: "Event::Start)" :: "|" :: "(port::FiberEvent::Yield," ::
-    "Event::Yield)" :: "|" :: "(port::FiberEvent::IoOk(_)," :: "Event::Io(_))" :: "|" ::
-    "(port::FiberEvent::IoErr(_)," :: "Event::Io(_))" :: "|" :: "(port::FiberEvent::Cancelled," ::
-    "Event::Cancelled(_))" :: ")," :: "\"the" :: "Vesper" :: "entry" :: "and" :: "the" :: "Rust" :: "event" ::
-    "disagree\"" :: ");" :: "Some((continuation," :: "event))" :: "}" :: "pub" :: [] := pop | none
-  guard <| count == ["ready_is_empty(&self)", "->", "bool", "{", "port::scheduler_ready_count(&self.state)",
-    "==", "0", "}", "pub"]
-  let ["cancel_ready(&mut", "self)", "{", "port::scheduler_cancel_all(&mut", "self.state);", "for",
-    "(_,", "event)", "in", "self.ready.live_mut()", "{", "if", condition,
-    "Event::Cancelled(_))", "{", "let", "owned", "=", "std::mem::replace(event,",
-    "Event::Yield);", "*event", "=", wrap, "}", "}", "}", "pub"] := cancel | none
-  return ⟨storedStart == "Event::Start));" && startCall == "port::scheduler_spawn(&mut",
-    storedYield == "Event::Yield));" && yieldArg == "port::StepKind::Yield(slot));",
-    ok == "(true," && err == "(false," && storedIo == "Event::Io(event)));" &&
-      ioCall == "port::scheduler_enqueue_io(&mut",
-    slot == "self.ready.remove(entry.fiber_id);",
-    condition == "!matches!(event," && wrap == "Event::Cancelled(Box::new(owned));"⟩
-
-theorem port_decoded : parsePort portWords = some ⟨true,true,true,true,true⟩ := by
-  decide +kernel
-
 def consistent : FiberEvent → Ready α → Bool → Bool
   | .Cancelled, _, true => true
   | .Start, .spawn, false | .Yield, .yielded, false => true
@@ -738,36 +647,6 @@ theorem act_refines (m : Machine α β) (xs : List (Payload α β)) (h : Models 
       refine ⟨⟨(scheduler_pop_ready m.q).2,t⟩,?_,os,⟨tail,after⟩,rfl⟩
       simp [Machine.act, e, slot, taken, reference, Owner.value, tag_agrees, guard]
 
-def checks (l : Layout) (p : Route) : Action α β → Bool
-  | .put _ r => l.reuse && l.returned &&
-    match r with
-    | .spawn => p.start
-    | .yielded => p.yielded
-    | .io .. => p.io
-  | .cancel => l.visit && p.wrap
-  | .take => l.release && p.take
-
-noncomputable def decoded (m : Machine α β) (rest : Cursor) (a : Action α β) := do
-  let l ← parseSlab slabWords
-  let p ← parsePort portWords
-  guard (checks l p a)
-  m.act rest a
-
-theorem decoded_act (m : Machine α β) (rest : Cursor) (a : Action α β) :
-    decoded m rest a = m.act rest a := by
-  unfold decoded
-  rw [port_decoded, slab_decoded]
-  cases a with
-  | put _ r => cases r <;> rfl
-  | _ => rfl
-
-theorem decoded_step (m : Machine α β) (xs : List (Payload α β)) (h : Models m xs)
-    (rest : Cursor) (a : Action α β) (fits : Fits m a) :
-    ∃ next, decoded m rest a = some ((reference xs a).1,next) ∧
-      Models next (reference xs a).2 := by
-  rw [decoded_act]
-  exact act_refines m xs h rest a fits
-
 def Representable (rest : Cursor) (m : Machine α β) : List (Action α β) → Prop
   | [] => True
   | a :: as => Fits m a ∧ ∀ result next, m.act rest a = some (result,next) →
@@ -777,7 +656,7 @@ noncomputable def run (rest : Cursor) (m : Machine α β) :
     List (Action α β) → Option (List (Answer α β) × Machine α β)
   | [] => some ([],m)
   | a::as => do
-    let (v,next) ← decoded m rest a
+    let (v,next) ← m.act rest a
     let (vs,final) ← run rest next as
     return (v::vs,final)
 
@@ -796,9 +675,8 @@ theorem replay_queue (rest : Cursor) (m : Machine α β) (xs : List (Payload α 
   | nil => exact ⟨m,rfl,h⟩
   | cons a as ih =>
     rw [Representable] at fits
-    obtain ⟨next,step,model⟩ := decoded_step m xs h rest a fits.1
-    have eq := decoded_act m rest a
-    obtain ⟨final,tail,model'⟩ := ih next _ model (fits.2 _ _ (eq.symm.trans step))
+    obtain ⟨next,step,model⟩ := act_refines m xs h rest a fits.1
+    obtain ⟨final,tail,model'⟩ := ih next _ model (fits.2 _ _ step)
     exact ⟨final, by simp [run, step, tail, fifo], model'⟩
 
 theorem ready_history (rest : Cursor) (actions : List (Action α β))
@@ -806,21 +684,6 @@ theorem ready_history (rest : Cursor) (actions : List (Action α β))
     ∃ final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ actions = some ((fifo [] actions).1,final) ∧
       Models final (fifo [] actions).2 :=
   replay_queue rest _ [] ⟨[],start_joined,rfl⟩ actions fits
-
--- Mutation controls use the same Rust inputs as the successful decodes.
-theorem reject_stale_slot :
-    parseSlab (slabWords.replace ".take()" ".clone()") ≠ some ⟨true,true,true,true⟩ := by
-  decide +kernel
-
-theorem reject_wrong_head :
-    parsePort (portWords.replace "self.ready.remove(entry.fiber_id);" "self.ready.remove(0);") ≠
-      some ⟨true,true,true,true,true⟩ := by
-  decide +kernel
-
-theorem reject_nested_cancel :
-    parsePort (portWords.replace "!matches!(event," "matches!(event,") ≠
-      some ⟨true,true,true,true,true⟩ := by
-  decide +kernel
 
 end Vesper.QueueCorrespondence
 
@@ -911,160 +774,263 @@ structure Request (α σ β : Type) where
   task : Task σ β
   resources : α
 
-abbrev Book (α σ β : Type) := Slab (Request α σ β)
+-- The io_uring driver keeps its requests in id order and never reuses an
+-- id. A completion is matched to its request by the id alone.
+structure Table (α σ β : Type) where
+  next : UInt64
+  requests : List (Request α σ β)
 
-def Reading (tags : Operation → UInt32) (book : Book α σ β) : Prop :=
-  ∀ (i : Nat) (r : Request α σ β), book.slots[i]? = some (some r) → r.task.pending = some (tags .readOp)
+def Table.initial : Table α σ β := ⟨1, []⟩
 
-def nextToken (book : Book α σ β) : UInt64 :=
-  (book.free.head?.getD book.slots.size).toUInt64
+-- The first id a request cannot have: the bit of a cancellation's completion.
+def cancelBit : UInt64 := 9223372036854775808
 
-theorem inserted_token (book : Book α σ β) (r : Request α σ β) :
-    (book.insert r).1 = nextToken book := by
-  unfold Slab.insert nextToken
-  cases book.free <;> rfl
+structure Table.Wf (t : Table α σ β) : Prop where
+  bound : t.next.toNat ≤ cancelBit.toNat
+  below : ∀ r ∈ t.requests, r.id.toNat < t.next.toNat
+  unique : t.requests.Pairwise (fun a b => a.id ≠ b.id)
 
-theorem inserted_read (tags : Operation → UInt32) (book : Book α σ β)
-    (old : Reading tags book) (req : Request α σ β) (read : req.task.pending = some (tags .readOp)) :
-    Reading tags (book.insert req).2 := by
-  intro i r slot
-  unfold Slab.insert at slot
-  cases free : book.free with
-  | nil =>
-    rw [free] at slot
-    simp only [Array.getElem?_push] at slot
-    split at slot
-    · cases slot
+def Reading (tags : Operation → UInt32) (t : Table α σ β) : Prop :=
+  ∀ r ∈ t.requests, r.task.pending = some (tags .readOp)
+
+theorem initial_wf : (Table.initial : Table α σ β).Wf := by
+  refine ⟨?_, by simp [Table.initial], by simp [Table.initial]⟩
+  show (1 : UInt64).toNat ≤ cancelBit.toNat
+  decide
+
+def Table.burn (t : Table α σ β) : Table α σ β :=
+  if t.next < cancelBit then {t with next := t.next + 1} else t
+
+def Table.insert (t : Table α σ β) (task : Task σ β) (resources : α) :
+    Option (UInt64 × Table α σ β) :=
+  if t.next < cancelBit then
+    some (t.next, ⟨t.next + 1, t.requests ++ [⟨t.next, task, resources⟩]⟩)
+  else none
+
+theorem succ_toNat (n : UInt64) (h : n < cancelBit) : (n + 1).toNat = n.toNat + 1 := by
+  have lt : n.toNat < cancelBit.toNat := UInt64.lt_iff_toNat_lt.mp h
+  have small : cancelBit.toNat = 9223372036854775808 := by decide
+  rw [UInt64.toNat_add]
+  simp only [UInt64.toNat_one]
+  omega
+
+theorem burn_wf (t : Table α σ β) (w : t.Wf) : t.burn.Wf := by
+  unfold Table.burn
+  split
+  · rename_i h
+    have lt : t.next.toNat < cancelBit.toNat := UInt64.lt_iff_toNat_lt.mp h
+    have step := succ_toNat t.next h
+    refine ⟨by simp only; omega, fun r mem => ?_, w.unique⟩
+    have := w.below r mem
+    simp only
+    omega
+  · exact w
+
+theorem burn_requests (t : Table α σ β) : t.burn.requests = t.requests := by
+  unfold Table.burn
+  split <;> rfl
+
+-- A new request takes an id that no owned request has.
+theorem inserted_id (t : Table α σ β) (w : t.Wf) (task : Task σ β) (resources : α)
+    (id : UInt64) (after : Table α σ β) (made : t.insert task resources = some (id,after)) :
+    id = t.next ∧ (∀ r ∈ t.requests, r.id ≠ id) ∧ id < cancelBit ∧ after.Wf := by
+  unfold Table.insert at made
+  split at made
+  · rename_i h
+    cases made
+    have lt : t.next.toNat < cancelBit.toNat := UInt64.lt_iff_toNat_lt.mp h
+    have step := succ_toNat t.next h
+    have fresh : ∀ r ∈ t.requests, r.id ≠ t.next := by
+      intro r mem same
+      have := w.below r mem
+      rw [same] at this
+      omega
+    refine ⟨rfl, fresh, h, ⟨by simp only; omega, ?_, ?_⟩⟩
+    · intro r mem
+      simp only at mem ⊢
+      rcases List.mem_append.mp mem with old | new
+      · have := w.below r old
+        omega
+      · rw [List.mem_singleton.mp new]
+        simp only
+        omega
+    · refine List.pairwise_append.mpr ⟨w.unique, by simp, fun a old b new => ?_⟩
+      rw [List.mem_singleton.mp new]
+      exact fresh a old
+  · cases made
+
+theorem inserted_read (tags : Operation → UInt32) (t : Table α σ β)
+    (old : Reading tags t) (task : Task σ β) (resources : α)
+    (read : task.pending = some (tags .readOp)) (id : UInt64) (after : Table α σ β)
+    (made : t.insert task resources = some (id,after)) : Reading tags after := by
+  unfold Table.insert at made
+  split at made
+  · cases made
+    intro r mem
+    rcases List.mem_append.mp mem with present | new
+    · exact old r present
+    · rw [List.mem_singleton.mp new]
       exact read
-    · exact old i r slot
-  | cons j rest =>
-    rw [free] at slot
-    simp only [Array.getElem?_setIfInBounds] at slot
-    split at slot
-    · split at slot
-      · cases slot
-        exact read
-      · cases slot
-    · exact old i r slot
+  · cases made
 
-def takeRequest (book : Book α σ β) (token id : UInt64) :
-    Option (Request α σ β × Book α σ β) := do
-  let some r ← book.slots[token.toNat]? | none
-  if r.id = id then book.remove token else none
+def takeRequest (t : Table α σ β) (id : UInt64) :
+    Option (Request α σ β × Table α σ β) :=
+  match t.requests.find? (fun r => r.id == id) with
+  | none => none
+  | some r => some (r, {t with requests := t.requests.eraseP (fun r => r.id == id)})
 
-theorem take_iff (book : Book α σ β) (token id : UInt64) (r : Request α σ β)
-    (after : Book α σ β) :
-    takeRequest book token id = some (r,after) ↔
-      book.slots[token.toNat]? = some (some r) ∧ r.id = id ∧
-      after = ⟨book.slots.setIfInBounds token.toNat none, token.toNat :: book.free⟩ := by
-  cases row : book.slots[token.toNat]? with
-  | none => simp [takeRequest,row]
-  | some cell =>
-    cases cell with
-    | none => simp [takeRequest,row]
-    | some value =>
-      by_cases eq : value.id = id
-      · simp [takeRequest, Slab.remove, row, eq]
-        grind
-      · simp [takeRequest, row, eq]
-        grind
+theorem erase_unique (rs : List (Request α σ β))
+    (unique : rs.Pairwise (fun a b => a.id ≠ b.id)) (id : UInt64) :
+    ∀ q, q ∈ rs.eraseP (fun r => r.id == id) ↔ q ∈ rs ∧ q.id ≠ id := by
+  induction rs with
+  | nil => simp
+  | cons r rs ih =>
+    obtain ⟨head,tail⟩ := List.pairwise_cons.mp unique
+    intro q
+    by_cases same : r.id = id
+    · rw [List.eraseP_cons_of_pos (by simpa using same)]
+      constructor
+      · intro mem
+        refine ⟨List.mem_cons_of_mem _ mem, fun eq => ?_⟩
+        exact head q mem (same.trans eq.symm)
+      · intro ⟨mem,other⟩
+        rcases List.mem_cons.mp mem with first | later
+        · exact absurd (first ▸ same) other
+        · exact later
+    · rw [List.eraseP_cons_of_neg (by simpa using same), List.mem_cons, List.mem_cons, ih tail q]
+      constructor
+      · intro h
+        rcases h with first | ⟨later,other⟩
+        · exact ⟨Or.inl first, first ▸ same⟩
+        · exact ⟨Or.inr later, other⟩
+      · intro ⟨mem,other⟩
+        rcases mem with first | later
+        · exact Or.inl first
+        · exact Or.inr ⟨later,other⟩
 
-theorem take_once (book : Book α σ β) (token id : UInt64) (r : Request α σ β)
-    (after : Book α σ β) (taken : takeRequest book token id = some (r,after)) (other : UInt64) :
-    takeRequest after token other = none := by
-  obtain ⟨row,_,rfl⟩ := (take_iff book token id r after).mp taken
-  have bound : token.toNat < book.slots.size := by
-    apply Nat.lt_of_not_ge
-    intro bad
-    rw [Array.getElem?_eq_none bad] at row
-    cases row
-  simp [takeRequest, Array.getElem?_setIfInBounds_self_of_lt bound]
+theorem take_iff (t : Table α σ β) (id : UInt64) (r : Request α σ β)
+    (after : Table α σ β) :
+    takeRequest t id = some (r,after) ↔
+      t.requests.find? (fun r => r.id == id) = some r ∧
+      after = {t with requests := t.requests.eraseP (fun r => r.id == id)} := by
+  unfold takeRequest
+  cases t.requests.find? (fun r => r.id == id) <;> simp [eq_comm]
 
-theorem taken_read (tags : Operation → UInt32) (book : Book α σ β)
-    (old : Reading tags book) (token id : UInt64) (r : Request α σ β)
-    (after : Book α σ β) (taken : takeRequest book token id = some (r,after)) :
+theorem take_owned (t : Table α σ β) (w : t.Wf) (id : UInt64) (r : Request α σ β)
+    (after : Table α σ β) (taken : takeRequest t id = some (r,after)) :
+    r ∈ t.requests ∧ r.id = id ∧ after.Wf ∧ after.next = t.next ∧
+      ∀ q, q ∈ after.requests ↔ q ∈ t.requests ∧ q.id ≠ id := by
+  obtain ⟨found,rfl⟩ := (take_iff t id r after).mp taken
+  have keeps := erase_unique t.requests w.unique id
+  refine ⟨List.mem_of_find?_eq_some found, by simpa using List.find?_some found,
+    ⟨w.bound, fun q mem => w.below q ((keeps q).mp mem).1,
+      w.unique.sublist List.eraseP_sublist⟩, rfl, keeps⟩
+
+theorem take_missing (t : Table α σ β) (id : UInt64) (missing : ∀ r ∈ t.requests, r.id ≠ id) :
+    takeRequest t id = none := by
+  unfold takeRequest
+  rw [List.find?_eq_none.mpr (fun r mem => by simpa using missing r mem)]
+
+theorem take_once (t : Table α σ β) (w : t.Wf) (id : UInt64) (r : Request α σ β)
+    (after : Table α σ β) (taken : takeRequest t id = some (r,after)) :
+    takeRequest after id = none := by
+  have keeps := (take_owned t w id r after taken).2.2.2.2
+  exact take_missing after id fun q mem => ((keeps q).mp mem).2
+
+theorem taken_read (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
+    (old : Reading tags t) (id : UInt64) (r : Request α σ β)
+    (after : Table α σ β) (taken : takeRequest t id = some (r,after)) :
     Reading tags after ∧ r.id = id ∧ r.task.pending = some (tags .readOp) := by
-  obtain ⟨row,eq,rfl⟩ := (take_iff book token id r after).mp taken
-  refine ⟨?_,eq,old token.toNat r row⟩
-  intro i value slot
-  simp only [Array.getElem?_setIfInBounds] at slot
-  split at slot
-  · split at slot <;> cases slot
-  · exact old i value slot
+  obtain ⟨mem,same,_,_,keeps⟩ := take_owned t w id r after taken
+  exact ⟨fun q present => old q ((keeps q).mp present).1, same, old r mem⟩
 
--- Check every method used on the live request path. Quarantine is a
--- separate operation after the driver has been closed.
-noncomputable def parseRequest (words : List String) : Option Bool := do
-  let [["pub(crate)"],newBook,next,_,insert,batch,take,finish] := words.splitOn "fn" | none
-  guard <| newBook == ["new()", "->", "Self", "{", "Self", "{", "slots:", "Vec::new(),", "free:", "Vec::new(),",
-    "}", "}", "pub(crate)"]
-  guard <| next == ["next_token(&self)", "->", "u64", "{",
-    "self.free.last().copied().unwrap_or(self.slots.len())", "as", "u64", "}",
-    "#[cfg(target_os", "=", "\"linux\")]", "pub(crate)"]
-  guard <| insert == ["insert(&mut", "self,", "id:", "RequestId,", "request:", "Request<T>)", "{", "let", "slot",
-    "=", "Slot", "{", "id,", "file:", "request.file,", "buffer:", "request.buffer,",
-    "continuation:", "request.continuation,", "operation:", "request.operation,", "offset:",
-    "request.offset,", "};", "match", "self.free.pop()", "{", "Some(index)", "=>",
-    "self.slots[index]", "=", "Some(slot),", "None", "=>", "self.slots.push(Some(slot)),", "}",
-    "}", "pub(crate)"]
-  guard <| batch == ["collect<'a>(", "&mut", "self,", "batch:", "impl", "ExactSizeIterator<Item", "=",
-    "Finished<'a>>,", "mut", "error:", "Option<io::Error>,", ")", "->",
-    "Result<Vec<Completion<T>>,", "PollError<T>>", "{", "let", "mut", "completed", "=",
-    "Vec::with_capacity(batch.len());", "for", "entry", "in", "batch", "{", "match",
-    "self.finish(entry)", "{", "Ok(item)", "=>", "completed.push(item),", "Err(invalid)", "=>",
-    "{", "error.get_or_insert(invalid);", "}", "}", "}", "match", "error", "{", "Some(error)",
-    "=>", "Err(PollError", "{", "error,", "completed", "}),", "None", "=>", "Ok(completed),",
-    "}", "}"]
-  let "take(&mut" :: "self," :: "token:" :: "u64," :: "id:" :: "RequestId)" :: "->" ::
-    "io::Result<Slot<T>>" :: "{" :: "let" :: "index" :: "=" ::
-    "usize::try_from(token).map_err(io::Error::other)?;" :: "let" :: "slot" :: "=" :: "self" ::
-    ".slots" :: ".get_mut(index)" :: ".and_then(|entry|" :: "entry.take_if(|slot|" ::
-    "slot.id" :: cmp :: "id))" :: ".ok_or_else(||" :: "{" ::
-    "io::Error::new(io::ErrorKind::InvalidData," :: "\"unmatched" :: "I/O" ::
-    "completion\")" :: "})?;" :: "self.free.push(index);" :: "Ok(slot)" :: "}" :: [] := take | none
-  guard <| finish == ["finish(&mut", "self,", "finished:", "Finished<'_>)", "->", "io::Result<Completion<T>>",
-    "{", "let", "Slot", "{", "id,", "file,", "mut", "buffer,", "continuation,", "operation,",
-    "offset,", "}", "=", "self.take(finished.token,", "RequestId(finished.id))?;", "let",
-    "result", "=", "if", "finished.ok", "{", "let", "n", "=", "finished.bytes", "as", "usize;",
-    "if", "operation", "==", "Operation::Read", "{", "let", "start", "=", "finished.start",
-    "as", "usize;", "buffer[..n].copy_from_slice(&finished.data[start..start", "+", "n]);",
-    "buffer.truncate(n);", "}", "Ok(n)", "}", "else", "{", "Err(finished.error.expect(\"a",
-    "failed", "request", "has", "an", "error\"))", "};", "Ok(Completion", "{", "id,",
-    "request:", "Request", "{", "file,", "buffer,", "continuation,", "operation,", "offset,",
-    "},", "result,", "})", "}"]
+-- Check the id assignment at submit and every step from a completion queue
+-- entry to the request it releases.
+noncomputable def parseTable (bodies : List (List String)) : Option Bool := do
+  let [bit, ring, submit, index, complete, poll] := bodies | none
+  guard <| bit == [")", "->", "u64", "{", "9223372036854775808"]
+  let [_, initial] := ring.splitOn "next:" | none
+  guard <| initial.take 3 == ["1,", "requests:", "ChunkSeq::new[UringRequest](),"]
+  let [_, exhausted, final, assigned, pushed] := submit.splitOn "d.next" | none
+  guard <| exhausted.take 6 == [">=", "uring_cancel_bit()", "{", "return",
+    "Result::Err(io_error_ids_exhausted());", "}"]
+  guard <| final == ["};"] && assigned == ["="]
+  guard <| pushed.take 4 == ["+%", "1;", "let", "opcode"]
+  let [_, stored] := pushed.splitOn "d.requests.push(UringRequest" | none
+  guard <| stored == ["{", "id,", "fd,", "op,", "offset,", "token,", "buf,", "len", "});",
+    "uring_flush_for_outside_loop(in", "d);", "Result::Ok(id)"]
+  let [_, called] := poll.splitOn "uring_complete(inout" | none
+  guard <| called.take 5 == ["d,", "c.user_data,", "c.res,", "c.flags,", "inout"]
+  guard <| complete == ["inout", "d:", "UringDriver,", "user_data:", "u64,", "res:", "i32,", "flags:",
+    "u32,", "inout", "r#out.{completions,", "data}:", "UringPoll,", ")", "->", "u32", "eff",
+    "[Ffi[PulseSys]]", "{", "let", "more", "=", "(flags", "&", "IORING_CQE_F_MORE)", "!=", "0;",
+    "if", "(user_data", "&", "uring_cancel_bit())", "!=", "0", "{", "let", "id", "=", "user_data",
+    "^", "uring_cancel_bit();", "if", "more", "{", "if", "uring_u64_index(in", "d.cancellations,",
+    "id)", ">=", "d.cancellations.len()", "{", "return", "io_error_unexpected_cancel();", "}",
+    "return", "0;", "}", "if", "!uring_u64_remove(inout", "d.cancellations,", "id)", "{", "return",
+    "io_error_unexpected_cancel();", "}", "return", "0;", "}", "let", "i", "=",
+    "uring_request_index(in", "d,", "user_data);", "if", "i", ">=", "d.requests.len()", "{",
+    "return", "io_error_unknown_event();", "}", "if", "more", "{", "return", "0;", "}", "let", "r",
+    "=", "uring_request_at(in", "d.requests.as_slice(),", "i);", "let", "n", "=",
+    "d.requests.len();", "for", "j", "in", "i..(n", "-%", "1)", "{", "let", "_ok", "=",
+    "d.requests.try_set(j,", "uring_request_at(in", "d.requests.as_slice(),", "j", "+%", "1));", "}",
+    "let", "_popped", "=", "d.requests.pop();", "let", "interrupted", "=", "uring_u64_remove(inout",
+    "d.cancel_requested,", "r.id.bits)", "&&", "res", "==", "(0", "-%",
+    "wrapping_i32(PulseSys::EINTR_ERR));", "let", "(ok,", "bytes,", "errno)", "=", "if",
+    "interrupted", "{", "(false,", "0,", "PulseSys::ECANCELED_ERR)", "}", "else", "if", "res", "<",
+    "0", "{", "(false,", "0,", "wrapping_u32(0", "-%", "widen_i64(res)))", "}", "else", "if",
+    "wrapping_u64(widen_i64(res))", ">", "r.len", "{", "(false,", "0,", "io_error_invalid_length())",
+    "}", "else", "{", "(true,", "wrapping_u64(widen_i64(res)),", "0)", "};", "let", "keep", "=",
+    "if", "ok", "&&", "is_read(r.op)", "{", "bytes", "}", "else", "{", "r.len", "};", "let", "at",
+    "=", "r#out.data.len();", "r#out.data.resize(at", "+%", "keep,", "0);", "if", "keep", ">", "0",
+    "{", "let", "_", "=", "PulseSys::get_bytes(r.buf,", "inout", "r#out.data[at..(at", "+%",
+    "keep)]);", "}", "uring_release_buffer(inout", "d,", "r.buf);",
+    "r#out.completions.push(IoCompletion", "{", "id:", "r.id,", "token:", "r.token,", "op:",
+    "r.op,", "ok,", "bytes,", "errno,", "start:", "at,", "len:", "keep,", "});", "0"]
+  let "in" :: "d:" :: "UringDriver," :: "id:" :: "u64)" :: "->" :: "u64" :: "{" :: "let" :: "n" ::
+    "=" :: "d.requests.len();" :: "for" :: "i" :: "in" :: "0..n" :: "{" :: "if" ::
+    "uring_request_at(in" :: "d.requests.as_slice()," :: "i).id.bits" :: cmp :: "id" :: "{" ::
+    "return" :: "i;" :: "}" :: "}" :: "n" :: [] := index | none
   polarity "==" "!=" cmp
 
-theorem request_decoded : parseRequest requestWords = some true := by decide +kernel
+theorem request_decoded : parseTable requestWords = some true := by decide +kernel
 
 theorem reversed_id :
-    parseRequest (requestWords.replace "==" "!=") = some false := by decide +kernel
+    parseTable (requestWords.modify 3 (·.replace "==" "!=")) = some false := by decide +kernel
 
-theorem reject_copied_owner :
-    parseRequest (requestWords.replace "request.continuation," "request.continuation.clone(),") =
+theorem reject_kept_request :
+    parseTable (requestWords.modify 4 (·.replace "d.requests.pop();" "d.requests.len();")) =
       none := by decide +kernel
 
-noncomputable def checkedTake (source : List String) (book : Book α σ β) (token id : UInt64) :
-    Option (Request α σ β × Book α σ β) := do
-  let equal ← parseRequest source
-  let some r ← book.slots[token.toNat]? | none
-  if (r.id == id) == equal then book.remove token else none
+theorem reject_reused_id :
+    parseTable (requestWords.modify 2 (·.replace "+%" "-%")) = none := by decide +kernel
 
-theorem production_take (book : Book α σ β) (token id : UInt64) :
-    checkedTake requestWords book token id = takeRequest book token id := by
+noncomputable def checkedTake (source : List (List String)) (t : Table α σ β) (id : UInt64) :
+    Option (Request α σ β × Table α σ β) := do
+  let equal ← parseTable source
+  match t.requests.find? (fun r => (r.id == id) == equal) with
+  | none => none
+  | some r => some (r, {t with requests := t.requests.eraseP (fun r => (r.id == id) == equal)})
+
+theorem production_take (t : Table α σ β) (id : UInt64) :
+    checkedTake requestWords t id = takeRequest t id := by
   unfold checkedTake takeRequest
   rw [request_decoded]
-  cases row : book.slots[token.toNat]? with
-  | none => rfl
-  | some cell =>
-    cases cell with
-    | none => rfl
-    | some r => simp
+  simp
 
-theorem reject_mismatch (book : Book α σ β) (token id : UInt64) (r : Request α σ β)
-    (stored : book.slots[token.toNat]? = some (some r)) (wrong : r.id ≠ id) :
-    checkedTake requestWords book token id = none := by
+theorem reject_mismatch (t : Table α σ β) (id : UInt64)
+    (missing : ∀ r ∈ t.requests, r.id ≠ id) : checkedTake requestWords t id = none := by
   rw [production_take]
-  simp [takeRequest,stored,wrong]
+  exact take_missing t id missing
+
+-- A cancellation's own completion never passes for a request's.
+theorem cancel_completion (t : Table α σ β) (w : t.Wf) (id : UInt64)
+    (marked : cancelBit.toNat ≤ id.toNat) : checkedTake requestWords t id = none := by
+  refine reject_mismatch t id fun r mem same => ?_
+  have := w.below r mem
+  have := w.bound
+  rw [same] at *
+  omega
 
 inductive Report where
   | bytes (size : UInt64)
@@ -1075,116 +1041,216 @@ def Report.ready (resources : α) : Report → Ready α
   | .error code => .io resources false 0 code
 
 -- A step reaches the scheduler only after immediate resumptions and
--- argument checks. A rejected submission retains its original request.
+-- argument checks. A rejected submission retains its original request, and
+-- may already have taken an id.
 inductive Input (α σ β : Type) where
   | spawn (scope : Option σ) (owner : β)
   | yieldNow (task : Task σ β)
-  | submit (task : Task σ β) (resources : α) (decision : Except UInt32 UInt64)
-  | terminal (token id : UInt64) (result : Report)
+  | submit (task : Task σ β) (resources : α)
+  | refused (task : Task σ β) (resources : α) (code : UInt32) (tookId : Bool)
+  | terminal (id : UInt64) (result : Report)
   | cancel
   | take
 
 abbrev Issued (α σ β : Type) := List (Action α (Task σ β))
 
-noncomputable def issue (tags : Operation → UInt32) (book : Book α σ β) :
-    Input α σ β → Issued α σ β × Book α σ β
-  | .spawn scope owner => ([.put ⟨scope,none,owner⟩ .spawn], book)
-  | .yieldNow t =>
-    if t.pending = some (tags .yieldOp) then ([.put t .yielded], book) else ([],book)
-  | .submit t resources decision =>
-    if t.pending = some (tags .readOp) then
-      match decision with
-      | .ok id => ([], (book.insert ⟨id,t,resources⟩).2)
-      | .error code => ([.put t ((Report.error code).ready resources)],book)
-    else ([],book)
-  | .terminal token id result =>
-    match checkedTake requestWords book token id with
-    | some (r,next) => ([.put r.task (result.ready r.resources)],next)
-    | none => ([],book)
-  | .cancel => ([.cancel],book)
-  | .take => ([.take],book)
+-- `io_error_ids_exhausted`.
+def idsExhausted : UInt32 := 1000002
 
-theorem issue_valid (tags : Operation → UInt32) (book : Book α σ β)
-    (old : Reading tags book) (input : Input α σ β) :
-    Reading tags (issue tags book input).2 ∧ ∀ a ∈ (issue tags book input).1, Offered tags a := by
+-- Unfolding `issue` elaborates the driver's word lists.
+set_option maxRecDepth 8000
+
+noncomputable def issue (tags : Operation → UInt32) (t : Table α σ β) :
+    Input α σ β → Issued α σ β × Table α σ β
+  | .spawn scope owner => ([.put ⟨scope,none,owner⟩ .spawn], t)
+  | .yieldNow task =>
+    if task.pending = some (tags .yieldOp) then ([.put task .yielded], t) else ([],t)
+  | .submit task resources =>
+    if task.pending = some (tags .readOp) then
+      match t.insert task resources with
+      | some (_,next) => ([],next)
+      | none => ([.put task ((Report.error idsExhausted).ready resources)],t)
+    else ([],t)
+  | .refused task resources code tookId =>
+    if task.pending = some (tags .readOp) then
+      ([.put task ((Report.error code).ready resources)], if tookId then t.burn else t)
+    else ([],t)
+  | .terminal id result =>
+    match checkedTake requestWords t id with
+    | some (r,next) => ([.put r.task (result.ready r.resources)],next)
+    | none => ([],t)
+  | .cancel => ([.cancel],t)
+  | .take => ([.take],t)
+
+theorem issue_valid (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
+    (old : Reading tags t) (input : Input α σ β) :
+    (issue tags t input).2.Wf ∧ Reading tags (issue tags t input).2 ∧
+      ∀ a ∈ (issue tags t input).1, Offered tags a := by
   cases input with
-  | spawn | cancel | take => simp [issue,old,Offered,Ready.pending]
-  | yieldNow t =>
-    by_cases h : t.pending = some (tags .yieldOp) <;> simp [issue,h,old,Offered,Ready.pending]
-  | submit t resources decision =>
-    by_cases h : t.pending = some (tags .readOp)
-    · cases decision with
-      | ok id =>
-        simp only [issue,h,↓reduceIte]
-        exact ⟨inserted_read tags book old _ h, by simp⟩
-      | error code => simp [issue,h,old,Offered,Report.ready,Ready.pending]
-    · simp [issue,h,old]
-  | terminal token id result =>
-    cases eq : takeRequest book token id with
-    | none => simp [issue,production_take,eq,old]
+  | spawn | cancel | take => simp [issue,w,old,Offered,Ready.pending]
+  | yieldNow task =>
+    by_cases h : task.pending = some (tags .yieldOp) <;> simp [issue,h,w,old,Offered,Ready.pending]
+  | submit task resources =>
+    by_cases h : task.pending = some (tags .readOp)
+    · cases made : t.insert task resources with
+      | none => simp [issue,h,made,w,old,Offered,Report.ready,Ready.pending]
+      | some pair =>
+        obtain ⟨id,next⟩ := pair
+        simp only [issue,h,made,↓reduceIte]
+        exact ⟨(inserted_id t w task resources id next made).2.2.2,
+          inserted_read tags t old task resources h id next made, by simp⟩
+    · simp [issue,h,w,old]
+  | refused task resources code tookId =>
+    by_cases h : task.pending = some (tags .readOp)
+    · have after : Reading tags t.burn := by
+        intro r mem
+        rw [burn_requests] at mem
+        exact old r mem
+      cases tookId <;>
+        simp [issue,h,w,old,after,burn_wf t w,Offered,Report.ready,Ready.pending]
+    · simp [issue,h,w,old]
+  | terminal id result =>
+    cases eq : takeRequest t id with
+    | none => simp [issue,production_take,eq,w,old]
     | some pair =>
       obtain ⟨r,next⟩ := pair
-      obtain ⟨after,_,read⟩ := taken_read tags book old token id r next eq
-      cases result <;> simp [issue,production_take,eq,after,Offered,Report.ready,Ready.pending,read]
+      have kept := (take_owned t w id r next eq).2.2.1
+      obtain ⟨after,_,read⟩ := taken_read tags t w old id r next eq
+      cases result <;>
+        simp [issue,production_take,eq,kept,after,Offered,Report.ready,Ready.pending,read]
 
-noncomputable def drive (tags : Operation → UInt32) (book : Book α σ β) :
-    List (Input α σ β) → Issued α σ β × Book α σ β
-  | [] => ([],book)
+noncomputable def drive (tags : Operation → UInt32) (t : Table α σ β) :
+    List (Input α σ β) → Issued α σ β × Table α σ β
+  | [] => ([],t)
   | i::is =>
-    let step := issue tags book i
+    let step := issue tags t i
     let rest := drive tags step.2 is
     (step.1 ++ rest.1,rest.2)
 
-theorem drive_valid (tags : Operation → UInt32) (book : Book α σ β)
-    (old : Reading tags book) (inputs : List (Input α σ β)) :
-    Reading tags (drive tags book inputs).2 ∧
-      ∀ a ∈ (drive tags book inputs).1, Offered tags a := by
-  induction inputs generalizing book with
-  | nil => exact ⟨old,by simp [drive]⟩
+theorem drive_valid (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
+    (old : Reading tags t) (inputs : List (Input α σ β)) :
+    (drive tags t inputs).2.Wf ∧ Reading tags (drive tags t inputs).2 ∧
+      ∀ a ∈ (drive tags t inputs).1, Offered tags a := by
+  induction inputs generalizing t with
+  | nil => exact ⟨w,old,by simp [drive]⟩
   | cons i inputs ih =>
-    obtain ⟨next,first⟩ := issue_valid tags book old i
-    obtain ⟨last,later⟩ := ih _ next
-    refine ⟨last,fun a mem => ?_⟩
+    obtain ⟨wf,next,first⟩ := issue_valid tags t w old i
+    obtain ⟨lastWf,last,later⟩ := ih _ wf next
+    refine ⟨lastWf,last,fun a mem => ?_⟩
     rcases List.mem_append.mp mem with left | right
     · exact first a left
     · exact later a right
 
 theorem issued_history (tags : Operation → UInt32) (inputs : List (Input α σ β))
     (rest : Cursor) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
-      (drive tags ⟨#[],[]⟩ inputs).1) :
-    ∃ answers final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags ⟨#[],[]⟩ inputs).1 =
+      (drive tags Table.initial inputs).1) :
+    ∃ answers final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1 =
       some (answers,final) ∧
       ∀ v, some v ∈ answers → ∀ lookup : σ → Bool,
       ∃ d, parseDispatch dispatchSource = some d ∧
         (incoming lookup v).notice d tags =
           .resume ⟨v.2.2,v.1.cancelled lookup,v.2.1.point⟩ := by
-  have offered := (drive_valid tags ⟨#[],[]⟩ (by simp [Reading]) inputs).2
+  have offered := (drive_valid tags Table.initial initial_wf
+    (by simp [Reading, Table.initial]) inputs).2.2
   have valid := (all_replies tags [] (by simp [AllMatch]) _ offered).2
   obtain ⟨final,runEq,_⟩ := ready_history rest _ fits
   exact ⟨_,final,runEq,fun v mem lookup => valid_arrival tags lookup v (valid v mem)⟩
 
-theorem terminal_owner (tags : Operation → UInt32) (book : Book α σ β)
-    (old : Reading tags book) (token id : UInt64) (r : Request α σ β)
-    (after : Book α σ β) (taken : checkedTake requestWords book token id = some (r,after))
+theorem terminal_owner (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
+    (old : Reading tags t) (id : UInt64) (r : Request α σ β)
+    (after : Table α σ β) (taken : checkedTake requestWords t id = some (r,after))
     (outcome : Report) :
-    book.slots[token.toNat]? = some (some r) ∧ r.id = id ∧
-    issue tags book (.terminal token id outcome) =
+    r ∈ t.requests ∧ r.id = id ∧
+    issue tags t (.terminal id outcome) =
       ([.put r.task (outcome.ready r.resources)],after) ∧
-    (∀ other, checkedTake requestWords after token other = none) ∧
+    checkedTake requestWords after id = none ∧
+    (∀ q ∈ t.requests, q.id ≠ id → q ∈ after.requests) ∧
     Reading tags after ∧ r.task.pending = some (tags .readOp) := by
+  have issued : issue tags t (.terminal id outcome) =
+      ([.put r.task (outcome.ready r.resources)],after) := by simp [issue,taken]
   rw [production_take] at taken
-  obtain ⟨kept,same,op⟩ := taken_read tags book old token id r after taken
-  refine ⟨((take_iff book token id r after).mp taken).1,same,by simp [issue,production_take,taken],
-    fun other => ?_,kept,op⟩
+  obtain ⟨kept,same,op⟩ := taken_read tags t w old id r after taken
+  obtain ⟨mem,_,_,_,keeps⟩ := take_owned t w id r after taken
+  refine ⟨mem,same,issued,?_,fun q present other => (keeps q).mpr ⟨present,other⟩,kept,op⟩
   rw [production_take]
-  exact take_once book token id r after taken other
+  exact take_once t w id r after taken
 
-theorem stale_completion (tags : Operation → UInt32) (book : Book α σ β)
-    (token id : UInt64) (r : Request α σ β) (outcome : Report)
-    (stored : book.slots[token.toNat]? = some (some r)) (wrong : r.id ≠ id)
+theorem stale_completion (tags : Operation → UInt32) (t : Table α σ β)
+    (id : UInt64) (outcome : Report) (missing : ∀ r ∈ t.requests, r.id ≠ id)
     (inputs : List (Input α σ β)) :
-    drive tags book (.terminal token id outcome :: inputs) = drive tags book inputs := by
-  simp [drive,issue,reject_mismatch book token id r stored wrong]
+    drive tags t (.terminal id outcome :: inputs) = drive tags t inputs := by
+  simp [drive,issue,reject_mismatch t id missing]
+
+def Retired (id : UInt64) (t : Table α σ β) : Prop :=
+  id.toNat < t.next.toNat ∧ ∀ r ∈ t.requests, r.id ≠ id
+
+theorem issue_retired (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
+    (id : UInt64) (gone : Retired id t) (input : Input α σ β) :
+    Retired id (issue tags t input).2 := by
+  obtain ⟨old,missing⟩ := gone
+  have burned : Retired id t.burn := by
+    refine ⟨?_, by rw [burn_requests]; exact missing⟩
+    unfold Table.burn
+    split
+    · rename_i h
+      have := succ_toNat t.next h
+      simp only
+      omega
+    · exact old
+  cases input with
+  | spawn | cancel | take => exact ⟨old,missing⟩
+  | yieldNow task =>
+    by_cases h : task.pending = some (tags .yieldOp) <;> simp [issue,h] <;> exact ⟨old,missing⟩
+  | submit task resources =>
+    by_cases h : task.pending = some (tags .readOp)
+    · simp only [issue,h,↓reduceIte]
+      unfold Table.insert
+      split
+      · rename_i inner
+        split at inner
+        · rename_i room
+          cases inner
+          have step := succ_toNat t.next room
+          refine ⟨by simp only; omega, fun r mem => ?_⟩
+          rcases List.mem_append.mp mem with present | new
+          · exact missing r present
+          · rw [List.mem_singleton.mp new]
+            intro same
+            simp only at same
+            rw [same] at old
+            omega
+        · cases inner
+      · exact ⟨old,missing⟩
+    · simp [issue,h]
+      exact ⟨old,missing⟩
+  | refused task resources code tookId =>
+    by_cases h : task.pending = some (tags .readOp)
+    · cases tookId <;> simp [issue,h]
+      · exact ⟨old,missing⟩
+      · exact burned
+    · simp [issue,h]
+      exact ⟨old,missing⟩
+  | terminal other result =>
+    cases eq : takeRequest t other with
+    | none =>
+      simp [issue,production_take,eq]
+      exact ⟨old,missing⟩
+    | some pair =>
+      obtain ⟨r,next⟩ := pair
+      obtain ⟨_,_,_,same,keeps⟩ := take_owned t w other r next eq
+      simp only [issue,production_take,eq]
+      exact ⟨same ▸ old, fun q mem => missing q ((keeps q).mp mem).1⟩
+
+-- A completed id stays unmatched through every later input, so no later
+-- request can be mistaken for it.
+theorem retired_id (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
+    (old : Reading tags t) (id : UInt64) (gone : Retired id t) (inputs : List (Input α σ β)) :
+    Retired id (drive tags t inputs).2 := by
+  induction inputs generalizing t with
+  | nil => exact gone
+  | cons i inputs ih =>
+    obtain ⟨wf,next,_⟩ := issue_valid tags t w old i
+    exact ih _ wf next (issue_retired tags t w id gone i)
 
 end Vesper.QueueCorrespondence
 
@@ -1298,10 +1364,15 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "refused,", "start:", "0,", "len:", "0,", "});", "}", "return;", "}", "}", "}", "kind", "=",
     "fiber_resume(inout", "rt.fibers,", "fiber,", "RESUME_ERROR,", "errno,", "NONE);", "}"])
   guard (cancel == [
-    "{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
-    "self.id(),", "status:", "exit::CANCELLED,", "result:", "0,", "data:",
-    "self.data.bytes().to_vec(),", "parks:", "0,", "data_relocations:", "self.data.relocations(),",
-    "}"])
+    "inout", "fibers:", "Fibers,", "handle:", "u64)", "->", "u64", "eff", "[Ffi[FiberSys],",
+    "Ffi[Switch]]", "{", "let", "record", "=", "record_of(in", "fibers,", "handle);", "if",
+    "record.phase", "==", "PHASE_CREATED", "{", "let", "mut", "exited", "=", "record;",
+    "exited.phase", "=", "PHASE_EXITED;", "exited.status", "=", "EXIT_CANCELLED;",
+    "release_stack(record);", "let", "_", "=", "fibers.records.try_set(index_of(handle),",
+    "exited);", "return", "KIND_EXITED;", "}", "if", "record.phase", "!=", "PHASE_PARKED", "{",
+    "fibers.error", "=", "ERROR_NOTHING_TO_CANCEL;", "return", "KIND_FAULT;", "}", "let", "parked",
+    "=", "read_word(record.ctx", "+%", "AT_PARK_EVIDENCE);", "run(inout", "fibers,", "record,",
+    "RESUME_CANCELLED,", "0,", "parked)"])
   let "inout" :: "rt:" :: "NativeRuntime," :: "task:" :: "u64)" :: "eff" ::
     "[Fail[RuntimeError]," :: "Ffi[FiberSys]," :: "Ffi[Switch]]" :: "{" :: "let" :: "mut" ::
     "ended" :: "=" :: "task_at(in" :: "rt," :: "task);" :: "let" :: "fiber" :: "=" ::
@@ -1449,9 +1520,9 @@ theorem answers_live (select : β → Bool) (scope : Nat → σ → Bool)
 
 theorem scheduled_exit (tags : Operation → UInt32)
     (inputs : List (QueueCorrespondence.Input α σ β)) (rest : Cursor)
-    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags ⟨#[],[]⟩ inputs).1) :
+    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
-        (drive tags ⟨#[],[]⟩ inputs).1 = some (answers,final) ∧
+        (drive tags Table.initial inputs).1 = some (answers,final) ∧
       ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
         (epoch n : Nat) (status : UInt64) (typed : Bool),
       ∃ d h c p, parseDispatch dispatchSource = some d ∧ parseHandler taskBodies = some h ∧
@@ -1487,84 +1558,138 @@ structure ReturnPath where
   status : ExitField
   result : ExitField
   checkEvidence : Bool
+  signalParked : Bool
   deriving DecidableEq
 
-def exitField : String → Option ExitField
-  | "ctx.exit_status," => some .status
-  | "ctx.result," => some .result
+def storeField : String → Option ExitField
+  | "Context.exit_status]" => some .status
+  | "Context.result]" => some .result
   | _ => none
 
--- Read the exit assignment separately from both projections. A stale
--- status and an entry result with the same value can mask a swapped field.
+def loadField : String → Option ExitField
+  | "AT_EXIT_STATUS);" => some .status
+  | "AT_RESULT);" => some .result
+  | _ => none
+
+-- Read the exit assignment, in each ABI's `fiber_main`, separately from both
+-- projections. A stale status and an entry result with the same value can mask
+-- a swapped field.
 def parseReturn (bodies : List (List String)) : Option ReturnPath := do
-  let [main,start,runFiber,state,outcome,resume,states,lookup] := bodies | none
-  guard (states == ["Created", "=", "0,", "Running", "=", "1,", "Parked", "=", "2,", "Exited", "=", "3,",
-    "Poisoned", "=", "4,"])
-  guard (lookup == ["{", "[", "Self::Created,", "Self::Running,", "Self::Parked,", "Self::Exited,",
-    "Self::Poisoned,", "]", ".into_iter()", ".find(|state|", "*state", "as", "u32", "==", "raw)"])
-  guard (state == ["{", "FiberState::from_raw(self.ctx().state).unwrap_or(FiberState::Poisoned)"])
-  guard (start == ["->", "Outcome", "{", "debug_assert_eq!(self.state(),", "FiberState::Created);",
-    "self.run(None);", "Box::new(self).into_outcome()"])
-  guard (runFiber == ["Option<ResumeSignal>)", "{", "let", "c", "=", "self.ctx.as_ptr();", "let", "capture", "=",
-    "crate::unwind::capture::begin(self.capture_scheduler,", "self.stack.top()", "as", "u64);",
-    "unsafe", "{", "let", "mut", "signal", "=", "signal.unwrap_or_default();",
-    "signal.data_base", "=", "self.data.base();", "(*c).resume", "=", "signal;",
-    "(*c).data_base", "=", "self.data.base();", "(*c).data_len", "=", "self.data.len()", "as",
-    "u64;", "(*c).state", "=", "FiberState::Running", "as", "u32;", "(*c).generation", "=",
-    "next_generation((*c).generation)", ".expect(\"created", "or", "parked", "generation",
-    "must", "have", "a", "successor\");", "vesper_fiber_switch(", "&raw", "mut",
-    "(*c).scheduler_sp,", "(*c).saved_sp,", "&raw", "const", "(*c).resume", "as", "u64,", ");",
-    "}", "self.scheduler_image", "=", "capture.finish();", "self.data.release_retired();",
-    "if", "self.state()", "==", "FiberState::Parked", "{", "self.parks", "+=", "1;", "}"])
-  let "ctx:" :: "*mut" :: "FiberContext," :: "_arg:" :: "u64)" :: "->" :: "!" :: "{" ::
-    "unsafe" :: "{" :: "let" :: "entry:" :: "EntryFn" :: "=" :: "std::mem::transmute::<u64," ::
-    "EntryFn>((*ctx).entry);" :: "let" :: "status" :: "=" :: "entry(ctx," ::
-    "(*ctx).entry_arg);" :: write :: "=" :: "status;" :: "(*ctx).state" :: "=" :: tag ::
-    "as" :: "u32;" :: "let" :: "mut" :: "discarded" :: "=" :: "0u64;" ::
-    "vesper_fiber_switch(&mut" :: "discarded," :: "(*ctx).scheduler_sp," :: "0);" :: "}" ::
-    "std::process::abort()" :: [] := main | none
-  let "->" :: "Outcome" :: "{" :: "match" :: "self.state()" :: "{" :: "FiberState::Parked" ::
-    "=>" :: "Outcome::Parked(Parked" :: "{" :: "fiber:" :: "self" :: "})," :: "_" :: "=>" ::
-    "{" :: "let" :: "ctx" :: "=" :: "self.ctx();" :: "Outcome::Exited(Exit" :: "{" ::
-    "fiber_id:" :: "ctx.fiber_id," :: "status:" :: status :: "result:" :: result :: "data:" ::
-    "self.data.bytes().to_vec()," :: "parks:" :: "self.parks," :: "data_relocations:" ::
-    "self.data.relocations()," :: "})" :: "}" :: "}" :: [] := outcome | none
-  let "Resumption)" :: "->" :: "Result<Outcome," :: "Rejected>" :: "{" :: "let" :: "parked" ::
-    "=" :: "self.fiber.ctx().park.evidence;" :: "if" :: "resumption.evidence" :: op ::
-    "parked" :: "{" :: "return" :: "Err(Rejected" :: "{" :: "error:" ::
-    "ResumeError::WrongEvidence" :: "{" :: "parked," :: "offered:" :: "resumption.evidence," ::
-    "}," :: "continuation:" :: "self," :: "});" :: "}" :: "self.fiber.run(Some(ResumeSignal" ::
-    "{" :: "kind:" :: "resumption.kind" :: "as" :: "u32," :: "value:" :: "resumption.value," ::
-    "evidence:" :: "resumption.evidence," :: "..Default::default()" :: "}));" ::
-    "Ok(self.fiber.into_outcome())" :: [] := resume | none
-  let field ← match write with
-    | "(*ctx).exit_status" => some ExitField.status
-    | "(*ctx).result" => some ExitField.result
-    | _ => none
-  let park ← match tag with
-    | "FiberState::Exited" => some false
-    | "FiberState::Parked" => some true
-    | _ => none
+  let [sysv,win64,arm,begin,switchRun,state,outcome,resume,states] := bodies | none
+  guard (states == [
+    "STATE_CREATED", "0", "STATE_RUNNING", "1", "STATE_PARKED", "2", "STATE_EXITED", "3"])
+  guard (state == [
+    "if", "phase", "==", "PHASE_CREATED", "{", "STATE_CREATED", "}", "else", "if", "parked", "{",
+    "STATE_PARKED", "}", "else", "{", "STATE_EXITED", "}"])
+  guard (begin == [
+    "inout", "fibers:", "Fibers,", "handle:", "u64)", "->", "u64", "eff", "[Ffi[FiberSys],",
+    "Ffi[Switch]]", "{", "let", "record", "=", "record_of(in", "fibers,", "handle);", "if",
+    "record.phase", "!=", "PHASE_CREATED", "{", "fibers.error", "=", "ERROR_NOT_WAITING;",
+    "return", "KIND_FAULT;", "}", "run(inout", "fibers,", "record,", "0,", "0,", "0)"])
+  guard (outcome == [
+    "record.status", "}", "else", "if", "exited", "&&", "which", "==", "WORD_RESULT", "{",
+    "record.result", "}", "else", "if", "exited", "&&", "which", "==", "WORD_PARKS", "{",
+    "record.parks"])
+  let "in" :: "ctx" :: ":" :: "u64" :: "=" :: "rdi" :: "in" :: "arg" :: ":" :: "u64" :: "=" ::
+    "rsi" :: "clobbers" :: ":" :: "[rax," :: "rdx," :: "r12," :: "flags]" :: "}" :: "{" ::
+    "@start:" :: "r12" :: "<-" :: "mov.u64" :: "ctx.rdi" :: "~~" :: "rsp," :: "flags" :: "<-" ::
+    "sub.u64" :: "rsp," :: "8" :: "rsi" :: "<-" :: "mov.u64" :: "[r12" :: "+" ::
+    "Context.entry_arg]" :: "rax" :: "<-" :: "mov.u64" :: "[r12" :: "+" :: "Context.entry]" ::
+    ">>" :: "caller_saved" :: "<-" :: "call" :: "rax" :: "[r12" :: "+" :: writeSysv :: "<=" ::
+    "mov.u64" :: "rax" :: "[r12" :: "+" :: "Context.state]" :: "<=" :: "mov.u32" :: tagSysv ::
+    "rdi" :: "<-" :: "mov.u64" :: "rsp" :: "rsi" :: "<-" :: "mov.u64" :: "[r12" :: "+" ::
+    "Context.scheduler_sp]" :: "edx," :: "flags" :: "<-" :: "xor.u32" :: "edx," :: "edx" :: ">>" ::
+    "caller_saved" :: "<-" :: "call" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" :: "ud2" ::
+    [] := sysv | none
+  let "in" :: "ctx" :: ":" :: "u64" :: "=" :: "rcx" :: "in" :: "arg" :: ":" :: "u64" :: "=" ::
+    "rdx" :: "clobbers" :: ":" :: "[rax," :: "r8," :: "r12," :: "flags]" :: "}" :: "{" ::
+    "@start:" :: "r12" :: "<-" :: "mov.u64" :: "ctx.rcx" :: "~~" :: "rsp," :: "flags" :: "<-" ::
+    "sub.u64" :: "rsp," :: "40" :: "rdx" :: "<-" :: "mov.u64" :: "[r12" :: "+" ::
+    "Context.entry_arg]" :: "rax" :: "<-" :: "mov.u64" :: "[r12" :: "+" :: "Context.entry]" ::
+    ">>" :: "caller_saved" :: "<-" :: "call" :: "rax" :: "[r12" :: "+" :: writeWin :: "<=" ::
+    "mov.u64" :: "rax" :: "[r12" :: "+" :: "Context.state]" :: "<=" :: "mov.u32" :: tagWin ::
+    "rcx" :: "<-" :: "lea.u64" :: "[rsp" :: "+" :: "32]" :: "rdx" :: "<-" :: "mov.u64" :: "[r12" ::
+    "+" :: "Context.scheduler_sp]" :: "r8d," :: "flags" :: "<-" :: "xor.u32" :: "r8d," :: "r8d" ::
+    ">>" :: "caller_saved" :: "<-" :: "call" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" ::
+    "ud2" :: [] := win64 | none
+  let "in" :: "ctx" :: ":" :: "u64" :: "=" :: "x0" :: "in" :: "arg" :: ":" :: "u64" :: "=" :: "x1" ::
+    "clobbers" :: ":" :: "[x2," :: "x9," :: "x19," :: "flags]" :: "}" :: "{" :: "@start:" ::
+    "x19" :: "<-" :: "mov.u64" :: "ctx.x0" :: "x1" :: "<-" :: "ldr.u64" :: "[x19" :: "+" ::
+    "Context.entry_arg]" :: "x9" :: "<-" :: "ldr.u64" :: "[x19" :: "+" :: "Context.entry]" ::
+    ">>" :: "caller_saved" :: "<-" :: "blr" :: "x9" :: "[x19" :: "+" :: writeArm :: "<=" ::
+    "str.u64" :: "x0" :: "x9" :: "<-" :: "mov.u64" :: tagArm :: "[x19" :: "+" ::
+    "Context.state]" :: "<=" :: "str.u32" :: "x9" :: "~~" :: "sp" :: "<-" :: "sub.u64" :: "sp," ::
+    "#16" :: "x0" :: "<-" :: "mov.u64" :: "sp" :: "x1" :: "<-" :: "ldr.u64" :: "[x19" :: "+" ::
+    "Context.scheduler_sp]" :: "x2" :: "<-" :: "mov.u64" :: "#0" :: ">>" :: "caller_saved" ::
+    "<-" :: "bl" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" :: "brk" :: "#0" :: [] := arm | none
+  let ":" :: "Fibers," :: "record:" :: "Record," :: "kind:" :: "u64," :: "value:" :: "u64," ::
+    "identity:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," :: "Ffi[Switch]]" ::
+    "{" :: "let" :: "ctx" :: "=" :: "record.ctx;" :: "write_word(ctx" :: "+%" :: "AT_RESUME," ::
+    "kind);" :: "write_word(ctx" :: "+%" :: "AT_RESUME_VALUE," :: "value);" :: "write_word(ctx" ::
+    "+%" :: "AT_RESUME_DATA_BASE," :: "record.data);" :: "write_word(ctx" :: "+%" ::
+    "AT_RESUME_EVIDENCE," :: "identity);" :: "write_word(ctx" :: "+%" :: "AT_STATE," ::
+    "STATE_RUNNING" :: "+%" :: "CONTEXT_FLAGS" :: "*%" :: "HALF_RANGE);" :: "write_word(ctx" ::
+    "+%" :: "AT_GENERATION," :: "read_word(ctx" :: "+%" :: "AT_GENERATION)" :: "+%" :: "1);" ::
+    "let" :: "_" :: "=" :: "swap_stacks(ctx" :: "+%" :: "AT_SCHEDULER_SP," :: "read_word(ctx" ::
+    "+%" :: "AT_SAVED_SP)," :: "ctx" :: "+%" :: "AT_RESUME);" :: "let" :: "mut" :: "after" ::
+    "=" :: "record;" :: "if" :: "record.retired" :: "!=" :: "0" :: "{" ::
+    "FiberSys::free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
+    "read_half(ctx" :: "+%" :: "AT_STATE)" :: "==" :: "STATE_PARKED" :: "{" :: "after.phase" ::
+    "=" :: "PHASE_PARKED;" :: "after.parks" :: "=" :: "after.parks" :: "+%" :: "1;" :: "let" ::
+    "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::
+    "KIND_PARKED;" :: "}" :: "after.phase" :: "=" :: "PHASE_EXITED;" :: "after.status" :: "=" ::
+    "read_word(ctx" :: "+%" :: status :: "after.result" :: "=" :: "read_word(ctx" :: "+%" ::
+    result :: "release_stack(record);" :: "let" :: "_" :: "=" ::
+    "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "KIND_EXITED" :: [] := switchRun | none
+  let "inout" :: "fibers:" :: "Fibers," :: "handle:" :: "u64," :: "kind:" :: "u64," :: "value:" ::
+    "u64," :: "depth:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," ::
+    "Ffi[Switch]]" :: "{" :: "let" :: "record" :: "=" :: "record_of(in" :: "fibers," ::
+    "handle);" :: "if" :: "record.phase" :: "!=" :: "PHASE_PARKED" :: "{" :: "fibers.error" ::
+    "=" :: "ERROR_NOT_PARKED;" :: "return" :: "KIND_FAULT;" :: "}" :: "let" :: "parked" :: "=" ::
+    "read_word(record.ctx" :: "+%" :: "AT_PARK_EVIDENCE);" :: "let" :: "vector" :: "=" ::
+    "evidence_at(in" :: "fibers," :: "record.evidence);" :: "let" :: "known" :: "=" :: "depth" ::
+    "==" :: "NONE" :: "||" :: "depth" :: "<" :: "vector.len;" :: "if" :: "!known" :: "||" ::
+    "kind" :: ">" :: "RESUME_CANCELLED" :: "{" :: "fibers.error" :: "=" ::
+    "ERROR_UNKNOWN_RESUME;" :: "return" :: "KIND_FAULT;" :: "}" :: "if" :: "depth" :: "!=" ::
+    "NONE" :: "&&" :: "identity_at(vector.header," :: "depth)" :: op :: "parked" :: "{" ::
+    "fibers.error" :: "=" :: "ERROR_WRONG_EVIDENCE;" :: "return" :: "KIND_FAULT;" :: "}" ::
+    "let" :: "carried" :: "=" :: "if" :: "kind" :: "==" :: "RESUME_CANCELLED" :: "{" :: "0" ::
+    "}" :: "else" :: "{" :: "value" :: "};" :: "run(inout" :: "fibers," :: "record," :: "kind," ::
+    "carried," :: argument :: [] := resume | none
+  let field ← storeField writeSysv
+  guard (storeField writeWin == some field && storeField writeArm == some field)
+  let park ← match tagSysv, tagWin, tagArm with
+    | "3", "3", "#3" => some false
+    | "2", "2", "#2" => some true
+    | _, _, _ => none
   let check ← match op with
     | "!=" => some true
     | "==" => some false
     | _ => none
-  return ⟨field,park,← exitField status,← exitField result,check⟩
+  let signal ← match argument with
+    | "parked)" => some true
+    | "depth)" => some false
+    | _ => none
+  return ⟨field,park,← loadField status,← loadField result,check,signal⟩
 
-def returnPath : ReturnPath := ⟨.status,false,.status,.result,true⟩
+def returnPath : ReturnPath := ⟨.status,false,.status,.result,true,true⟩
 
+set_option maxRecDepth 4000 in
 theorem return_decoded : parseReturn returnBodies = some returnPath := by decide +kernel
 
 theorem missing_status :
-    parseReturn (returnBodies.map (·.erase "status;")) = none := by decide +kernel
+    parseReturn (returnBodies.map (·.erase "Context.exit_status]")) = none := by decide +kernel
 
+-- A resume names the handler it answers by its depth, or names none and
+-- answers whichever handler the park named. `named` is the evidence identity
+-- at the depth given. Assume a known resume kind and depth.
 inductive Request where
   | start
-  | resume (parked offered : UInt64)
+  | resume (parked : UInt64) (named : Option UInt64)
 
 def Request.valid : Request → Bool
   | .start => true
-  | .resume parked offered => parked == offered
+  | .resume parked named => named.all (· == parked)
 
 structure ExitWords where
   id : UInt64
@@ -1593,7 +1718,8 @@ def ReturnPath.call (p : ReturnPath) (request : Request)
     (runEntry : Unit → UInt64 × ExitWords) : Returned :=
   let accept := match request with
     | .start => true
-    | .resume _ _ => request.valid == p.checkEvidence
+    | .resume parked (some offered) => (parked == offered) == p.checkEvidence
+    | .resume _ none => true
   if !accept then .rejected else
   let (v,w) := runEntry ()
   let c := w.store v p.write
@@ -1608,13 +1734,32 @@ theorem returned (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
   cases r with
   | start => rfl
   | resume a b =>
-    by_cases eq : a = b <;>
-      simp [ReturnPath.call, returnPath, Request.valid, eq, ExitWords.store, ExitWords.fetch]
+    cases b with
+    | none =>
+      simp [ReturnPath.call, returnPath, Request.valid, ExitWords.store, ExitWords.fetch]
+    | some b =>
+      by_cases eq : a = b
+      · simp [ReturnPath.call, returnPath, Request.valid, eq, ExitWords.store, ExitWords.fetch]
+      · have other : ¬ b = a := fun h => eq h.symm
+        simp [ReturnPath.call, returnPath, Request.valid, eq, other]
 
 theorem mismatch (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
     (a b : UInt64) (h : a ≠ b) (f g : Unit → UInt64 × ExitWords) :
-    p.call (.resume a b) f = .rejected ∧ p.call (.resume a b) g = .rejected := by
-  simp [returned p decoded, Request.valid, h]
+    p.call (.resume a (some b)) f = .rejected ∧ p.call (.resume a (some b)) g = .rejected := by
+  have other : ¬ b = a := fun e => h e.symm
+  simp [returned p decoded, Request.valid, other]
+
+-- The evidence an accepted resume's signal carries.
+def ReturnPath.signal (p : ReturnPath) : Request → Option UInt64
+  | .start => none
+  | .resume parked named => if p.signalParked then some parked else named
+
+theorem signal_parked (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
+    (parked : UInt64) (named : Option UInt64) :
+    p.signal (.resume parked named) = some parked := by
+  rw [return_decoded] at decoded
+  cases decoded
+  rfl
 
 theorem wrong_projection (v : UInt64) (w : ExitWords) (ne : w.result ≠ v) :
     ({returnPath with status := .result} : ReturnPath).call .start (fun _ => (v,w)) ≠
@@ -1624,9 +1769,9 @@ theorem wrong_projection (v : UInt64) (w : ExitWords) (ne : w.result ≠ v) :
 
 theorem scheduled_return (tags : Operation → UInt32)
     (inputs : List (QueueCorrespondence.Input α σ β)) (rest : Cursor)
-    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags ⟨#[],[]⟩ inputs).1) :
+    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
-        (drive tags ⟨#[],[]⟩ inputs).1 = some (answers,final) ∧
+        (drive tags Table.initial inputs).1 = some (answers,final) ∧
       ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
         (epoch n : Nat) (typed : Bool) (req : Request) (entry : Unit → UInt64 × ExitWords),
       req.valid →
