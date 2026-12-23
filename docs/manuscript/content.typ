@@ -10924,7 +10924,9 @@ linear effect RtBus {
 
 === 43.3 Sample-Accurate SIMD SVF Synth + 1 kHz Torque Controller (0 Alloc, 0 Locks)
 <ch-40-3>
-Decorating a callback with `@realtime(stack_budget_bytes = 4096, period_us = 1333)` instructs Stage 3 and Stage 5 to verify zero suspending or allocating effects and bounded stack frames while processing sample-accurate parameter sub-slices with *Vesper Vector* (`VVec`, #link(<ch-13>)[Chapter 14]):
+Decorating a callback with `@realtime` adds `Realtime` to its effect row, so Stage 3 rejects suspending and allocating effects and `vesper build` runs the Stage 5 realtime verifier over everything the callback calls. The attribute takes two optional arguments, each a positive integer. `stack_budget_bytes` bounds the worst-case stack depth of the callback, its own frame plus the deepest chain of callees: a build whose emitted frames need more fails with `rt-stack-budget`. Stack depth is a property of machine frames, so `vesper check` and `vesper run` accept the argument without measuring it. A `--verify-policy` root that states its own budget overrides the attribute's. A function that the build does not emit on its own, because it is inlined into its callers or unreachable from the entry, is reported and its budget is not measured. `period_us` states the callback period in microseconds. It is a declaration only: no stage computes execution time or checks a deadline.
+
+The quantum below declares a 4 KiB stack budget and a 1333 µs period, and processes sample-accurate parameter sub-slices with *Vesper Vector* (`VVec`, #link(<ch-13>)[Chapter 14]):
 
 ```vesper
 // 16-voice AoSoA State-Variable Filter (SVF) bank: hot filter states pack into 64B L1 cache lines!
