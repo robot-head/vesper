@@ -2635,7 +2635,7 @@ fn declaration(inout l: L) -> u32 {
                     in "an enum with lazy variants cannot be `pub` or derive traits yet",
                 );
             }
-            declare_lazy_enum(inout l, name, gs, start, end);
+            declare_lazy_enum(inout l, name, gs);
         }
         if !derive_requests.is_empty() {
             request_derivations(inout l, name, gs, in derive_requests);
@@ -4382,6 +4382,13 @@ const SENTINEL_CONSTANT_PREFIX: Str = "$sentinel$";
 // The word that starts a lazy variant.
 const LAZY_WORD: Str = "lazy";
 
+// The words `lazy_variant` keeps per parameter on the scratch stack, and the
+// offsets of the type and the span within them; the name is first.
+const LAZY_PARAMETER_WORDS: u64 = 4;
+const LAZY_PARAMETER_TYPE: u64 = 1;
+const LAZY_PARAMETER_START: u64 = 2;
+const LAZY_PARAMETER_END: u64 = 3;
+
 // `lazy V(x: T, s: !Box[E]) => e` of the enum `owner`: its name and field
 // list, after adding the function that builds what it stands for (`lazy.ves`).
 fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
@@ -4390,13 +4397,15 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let variant = upper(inout l);
     expect(inout l, k_l_paren());
     let outer = vals_mark(in l);
-    // Each parameter's name and type, kept on the scratch stack.
+    // Each parameter's name, type and own span, kept on the scratch stack. The
+    // move checks take the span for where the parameter is bound.
     let parameters = mark(in l);
     let mut spines: u64 = 0;
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
         }
+        let written = cur_start(in l);
         let name = lower(inout l);
         expect(inout l, k_colon());
         let bang = cur_start(in l);
@@ -4409,6 +4418,8 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
         val_declare(inout l, name, t, false, none(), false);
         push(inout l, name);
         push(inout l, t);
+        push(inout l, n32(written));
+        push(inout l, n32(l.last));
         if !eat(inout l, k_comma()) {
             break;
         }
@@ -4426,13 +4437,16 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     vals_restore(inout l, outer);
     let end = l.last;
 
-    let count = (mark(in l) -% parameters) / 2;
+    let count = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
     let field_mark = mark(in l);
     for i in 0..count {
         let field = l.ast.fields.alloc(
             FieldNode {
                 name: decimal_name(inout l, i),
-                ty: u32_at(in l.stk, parameters +% i *% 2 +% 1),
+                ty: u32_at(
+                    in l.stk,
+                    parameters +% i *% LAZY_PARAMETER_WORDS +% LAZY_PARAMETER_TYPE,
+                ),
                 modality: MODALITY_NONE,
                 temperature: 0,
             },
@@ -4442,15 +4456,16 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let fields = list_from(inout l, field_mark);
     let param_mark = mark(in l);
     for i in 0..count {
+        let at = parameters +% i *% LAZY_PARAMETER_WORDS;
         let param = l.ast.params.alloc(
             ParamNode {
-                name: u32_at(in l.stk, parameters +% i *% 2),
+                name: u32_at(in l.stk, at),
                 pass: TyPass::Sink,
                 projections: 0,
                 projection_passes: 0,
-                ty: u32_at(in l.stk, parameters +% i *% 2 +% 1),
-                start: n32(start),
-                end: n32(end),
+                ty: u32_at(in l.stk, at +% LAZY_PARAMETER_TYPE),
+                start: u32_at(in l.stk, at +% LAZY_PARAMETER_START),
+                end: u32_at(in l.stk, at +% LAZY_PARAMETER_END),
             },
         );
         push(inout l, param.raw());
@@ -4553,7 +4568,6 @@ fn scan_lazy_enum(inout l: L, name_at: u64) {
             break;
         }
         let delayed = significant_lazy(inout l, i);
-        let start = tstart(in l, w(u32_at(in l.p.sig, i)));
         if delayed {
             i = inc(i);
         }
@@ -4579,8 +4593,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64) {
             }
             i = inc(i);
         }
-        let path = join_names(inout l, owner, in "::", variant);
-        rows.push(LazyRow { owner, variant, path, fields, delayed, start: n32(start) });
+        rows.push(LazyRow { owner, variant, path: none(), fields, delayed });
         any = any || delayed;
         if significant_kind(in l, i) == k_comma() {
             i = inc(i);
@@ -4591,28 +4604,30 @@ fn scan_lazy_enum(inout l: L, name_at: u64) {
     }
     for j in 0..rows.len() {
         if let Option::Some(row) = rows.try_get(j) {
-            l.lazy_rows.push(row);
+            // Interned only here, so that no other module's names move.
+            let path = join_names(inout l, owner, in "::", row.variant);
+            l.lazy_rows.push(
+                LazyRow {
+                    owner,
+                    variant: row.variant,
+                    path,
+                    fields: row.fields,
+                    delayed: row.delayed,
+                },
+            );
         }
     }
-    l.lazy_enums.push(LazyEnum { name: owner, generics: 0, start: 0, end: 0, boxed: false });
+    l.lazy_enums.push(LazyEnum { name: owner, generics: 0, declared: false, boxed: false });
 }
 
 // Fills in the lazy enum `name` what its force functions take from its
 // declaration.
-fn declare_lazy_enum(inout l.{lazy_enums}: L, name: u32, generics: u32, start: u64, end: u64) {
+fn declare_lazy_enum(inout l.{lazy_enums}: L, name: u32, generics: u32) {
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
             if item.name == name {
-                let _ = l.lazy_enums.try_set(
-                    i,
-                    LazyEnum {
-                        name,
-                        generics,
-                        start: n32(start),
-                        end: n32(end),
-                        boxed: item.boxed,
-                    },
-                );
+                let _ = l.lazy_enums
+                    .try_set(i, LazyEnum { name, generics, declared: true, boxed: item.boxed });
             }
         }
     }
