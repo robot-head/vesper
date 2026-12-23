@@ -1091,7 +1091,7 @@ pub const WRITE_DROP_TREE: u64 = 2;
 // operand kind, followed by the raise descriptor when checked.
 pub const INST_RANGE_CAST: u64 = 132;
 // The byte between the parts of a dotted place name.
-const PLACE_DOT: u8 = 46;
+pub const PLACE_DOT: u8 = 46;
 
 // Sub-operations of `INST_FLOAT_UNARY` and 1-arg `CB_FLOAT_UNARY`.
 const FUN_FNEG: u64 = 1;
@@ -1409,15 +1409,15 @@ pub const STORE_AGGREGATE: u64 = 65536;
 
 // `Op::Data`'s operands: a header of name and count, then one
 // (field name, value) pair per field.
-const DATA_HEADER_WORDS: u64 = 2;
-const DATA_PAIR_WORDS: u64 = 2;
+pub const DATA_HEADER_WORDS: u64 = 2;
+pub const DATA_PAIR_WORDS: u64 = 2;
 // An `Op::Handle` row's alias count word, and the words of each alias pair
 // (nested name, the local it names): handlers.ves `HANDLE_ALIASES`.
 const HANDLE_ALIAS_COUNT: u64 = 3;
 const HANDLE_ALIAS_WORDS: u64 = 2;
 
 // `Op::Write`'s words: the place, the assignment operator, then the value.
-const WRITE_VALUE: u64 = 2;
+pub const WRITE_VALUE: u64 = 2;
 
 // Pattern word counts and table bitfields.
 const PAT_WILD_WORDS: u64 = 3;
@@ -3446,14 +3446,31 @@ impl Gen {
             return 0;
         }
         let mut count: u64 = 0;
+        // Each record's graph takes the call slots after the one before's.
+        let first = self.handle_base;
+        let mut base = first;
         for k in 0..self.program.op(inc(i.a)) {
             let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
             let value = self.program.op(inc(pair));
             if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
-            if !self.body_stored_record(in h, value, inout builtin_calls, inout records) {
+            let target = static_function_in(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                self.fi,
+                in self.fn_env,
+                value,
+            );
+            self.handle_base = base;
+            let ok = self.body_stored_record(in h, value, inout builtin_calls, inout records);
+            self.handle_base = first;
+            if !ok {
                 return NONE64;
+            }
+            if target >= CLOSURE_TARGET {
+                base = add(base, self.closure_call_count(target));
             }
             count = inc(count);
         }
@@ -3616,9 +3633,9 @@ impl Gen {
     // entry of `INST_FN_ARGS` after the value. A named function is called
     // (`body_function_record`). A closure's graph is the record's code: every
     // capture, parameter and result is a scalar, and the graph holds no
-    // closure, handler or `?`. The calls of a closure passed to a call are
-    // listed with the caller's; those of a `stored` one are not, so it has
-    // none.
+    // closure, handler or `?`. Its calls take the slots from `handle_base`,
+    // listed with those of the instruction that passes or stores it. A struct
+    // holds only scalar captures of a `stored` one.
     fn body_record(
         inout self,
         in h: Header,
@@ -3691,16 +3708,7 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
-                // A raise is the one call that needs no callee word, so the
-                // only one a stored closure's graph may hold.
-                let raise = op == Op::Call
-                    && n32(self.program.op(self.program.inst(add(row.i0, ii)).a))
-                        == self.ops.fail_raise;
-                if op == Op::Closure
-                    || op == Op::Handle
-                    || op == Op::Try
-                    || (op == Op::Call && stored && !raise)
-                {
+                if op == Op::Closure || op == Op::Handle || op == Op::Try {
                     return false;
                 }
             }
@@ -3731,9 +3739,6 @@ impl Gen {
         swap(inout outer, inout self.record_names);
         let mut handlers = ChunkSeq::new[u64]();
         swap(inout handlers, inout self.hstack);
-        // The walk lists no calls for a stored closure's graph, so its raises
-        // mark no call slot.
-        let listed = builtin_calls.len();
         let planned = self.body_nested(
             fi,
             self.handle_base,
@@ -3741,9 +3746,6 @@ impl Gen {
             inout builtin_calls,
             inout records,
         );
-        if stored {
-            builtin_calls.truncate(listed);
-        }
         swap(inout handlers, inout self.hstack);
         swap(inout outer, inout self.record_names);
         swap(inout inner, inout self.fn_env);
