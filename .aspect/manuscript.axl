@@ -6810,8 +6810,30 @@ def _loom_input(ctx, root, artifacts, source):
     _require(code.count(dense_projection) == 1, "Changed Loom dense projection")
     code = code.replace(mark, "marks: ChunkSeq[bool]").replace("l.mk,", "l.marks,")
     code = code.replace(dense_projection, dense_projection.replace(" mk,", " marks,"))
-    ctx.std.fs.write(artifacts + "/" + unit, code)
+    ctx.std.fs.write(artifacts + "/" + unit, _expand_return_guards(code))
     return unit
+
+# The opening of the one sugar form the extracted Loom sources use.
+_RETURN_GUARD = "guard let Option::Some("
+
+def _expand_return_guards(code):
+    # `emit` reads a lone extraction unit, which has no package to take
+    # @vesper-std/sugar's `guard` from. Expand `guard let Option::Some(x) = e
+    # else { return r; };` as the sugar's first rule does.
+    pieces = code.split(_RETURN_GUARD)
+    out = pieces[0]
+    for piece in pieces[1:]:
+        name, bound, rest = piece.partition(") = ")
+        value, opened, rest = rest.partition(" else {")
+        body, closed, tail = rest.partition("};")
+        body = body.strip()
+        _require(bound and opened and closed and body.startswith("return ") and body.count(";") == 1 and body.endswith(";"),
+                 "Unexpected guard form: " + _RETURN_GUARD + name)
+        result = body.removeprefix("return ").removesuffix(";")
+        out += ("let " + name + " = match " + value + " {\n    Option::Some(payload) => payload,\n" +
+                "    Option::None => return " + result + ",\n};" + tail)
+    _require("guard let " not in out, "Unexpanded guard in an extraction unit")
+    return out
 
 def _loom_equations(executable):
     return _open_string_blocks(executable, _LOOM_LOOPS, _LOOM_REGIONS, _loom_label, "Vesper.LoomBlocks")
