@@ -9117,13 +9117,6 @@ impl Body {
                 return false;
             }
             result
-        } else if kind == INST_VALUE_CALL {
-            let lane = w.next();
-            let result = self.value_call(inout b, inout m, in ops, lane);
-            if is_invalid(result) {
-                return false;
-            }
-            result
         } else if kind == INST_DISPATCH {
             let result = self.dispatch(inout b, inout m, inout w, in ops, n);
             if is_invalid(result) {
@@ -9222,7 +9215,12 @@ impl Body {
             };
             // The trap after a `Never` raise is the call's (`NEVER_CALL`).
             raised
-        } else if kind == INST_INOUT_CALL {
+        } else if kind == INST_INOUT_CALL || kind == INST_VALUE_CALL {
+            // `INST_VALUE_CALL` calls the code address the record `ops[0]`
+            // starts with, with the record and then the arguments, and names
+            // the result's lane where a direct call names its callee. The
+            // arguments are prepared and restored as for a direct call.
+            //
             // A pure callee that borrows scalar locals `inout` (#2563):
             // `ir_temp` of each `in` argument, then in argument order each
             // `in` one read back and each `inout` one's address
@@ -9230,17 +9228,30 @@ impl Body {
             // register's value) with the value stored to it again
             // (`call_function_into`); the call; then each borrowed local
             // loaded back and defined (`restores`).
+            let through_record = kind == INST_VALUE_CALL;
             let call_idx = w.next();
-            if call_idx >= self.callees.len() {
+            if !through_record && call_idx >= self.callees.len() {
                 return false;
             }
-            let word = at64(in self.callees.as_slice(), call_idx);
+            if through_record && n == 0 {
+                return false;
+            }
+            let word = if through_record {
+                0
+            } else {
+                at64(in self.callees.as_slice(), call_idx)
+            };
             let fails = (word & FAIL_CALL) != 0;
             let callee = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
             let mut temps = checkout(inout self.free_ids);
             for k in 0..n {
                 temps.push(temp(inout b, self.value(at64(in ops.as_slice(), k))).id);
             }
+            let record = if through_record {
+                self.value(at64(in ops.as_slice(), 0))
+            } else {
+                Value { id: invalid() }
+            };
             let home = self.home_pointer(inout b, in m, dest);
             let nargs = w.next();
             let mut args = checkout(inout self.free_ids);
@@ -9249,6 +9260,10 @@ impl Body {
             let mut lent_lanes = checkout(inout self.free_words);
             let mut packed_back = checkout(inout self.free_words);
             let mut ti: u64 = 0;
+            if through_record {
+                args.push(record.id);
+                ti = 1;
+            }
             for k in 0..nargs {
                 let tag = w.next();
                 if tag == ARG_INOUT {
@@ -9318,7 +9333,19 @@ impl Body {
             kept_results.clear();
             let mut kept_index = checkout(inout self.free_words);
             let mut kept_kind = checkout(inout self.free_words);
-            if sret_call {
+            if through_record {
+                let code = ins_load(inout b, ty_i64(), PLAIN, record, 0);
+                let sig = sig_new(inout m, call_conv_default());
+                for k in 0..args.len() {
+                    let arg = Value { id: at32(in args.as_slice(), k) };
+                    sig_param(inout m, sig, value_type(inout b, arg));
+                }
+                // `call_idx` holds the result's lane.
+                sig_return(inout m, sig, lane_type(call_idx));
+                let imported = import_signature(inout b, in m, sig);
+                let _ = ins_call_indirect(inout b, imported, code, in args.as_slice());
+                result = inst_result(inout b, 0);
+            } else if sret_call {
                 result = if !is_invalid(home) {
                     home
                 } else {
@@ -11475,38 +11502,6 @@ impl Body {
         recycle(inout self.free_words, sink outer_names);
         recycle(inout self.free_words, sink outer_slots);
         result
-    }
-
-    // `INST_VALUE_CALL`: the code address the record `ops[0]` starts with,
-    // called with the record and the arguments.
-    fn value_call(
-        inout self,
-        inout b: Builder,
-        inout m: Module,
-        in ops: ChunkSeq[u64],
-        lane: u64,
-    ) -> Value {
-        if ops.is_empty() {
-            return Value { id: invalid() };
-        }
-        let record = self.value(at64(in ops.as_slice(), 0));
-        let code = ins_load(inout b, ty_i64(), PLAIN, record, 0);
-        let sig = sig_new(inout m, call_conv_default());
-        let mut args = checkout(inout self.free_ids);
-        for k in 0..ops.len() {
-            let arg = if k == 0 {
-                record
-            } else {
-                self.value(at64(in ops.as_slice(), k))
-            };
-            sig_param(inout m, sig, value_type(inout b, arg));
-            args.push(arg.id);
-        }
-        sig_return(inout m, sig, lane_type(lane));
-        let imported = import_signature(inout b, in m, sig);
-        let _ = ins_call_indirect(inout b, imported, code, in args.as_slice());
-        recycle(inout self.free_ids, sink args);
-        inst_result(inout b, 0)
     }
 
     // `word` as value `value`, in its register too, which the call that
