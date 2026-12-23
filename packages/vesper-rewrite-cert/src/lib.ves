@@ -60,6 +60,8 @@ const FIP_OPEN_BLOCK: u8 = 1;
 const FIP_FILL_CTOR: u8 = 2;
 const FIP_FILL_LEAF: u8 = 3;
 const FIP_CLOSE_BLOCK: u8 = 4;
+const FIP_GIVE_UP: u8 = 5;
+const FIP_FAIL_BLOCK: u8 = 6;
 
 const HANDLER_TAIL_LINEAR_FUSE: u8 = 1;
 const HANDLER_ABORTIVE_HOPPER: u8 = 2;
@@ -159,6 +161,11 @@ pub copy enum CertReason {
     DoubleLeafFill,
     AgeEscape,
     UnfilledClose,
+    TruncatedGiveUpId,
+    UnknownGiveUpHole,
+    UsedHoleGiveUp,
+    FillAfterGiveUp,
+    GaveUpClose,
     UnknownOp,
     NoOpenBlock,
     MissingClose,
@@ -234,6 +241,11 @@ pub fn cert_reason_text(reason: CertReason) -> Str {
         CertReason::DoubleLeafFill => "double fill of write-once leaf hole",
         CertReason::AgeEscape => "inner destination age escapes into outer hole",
         CertReason::UnfilledClose => "cannot end a hole block with a hole of its age open",
+        CertReason::TruncatedGiveUpId => "truncated id of a hole given up",
+        CertReason::UnknownGiveUpHole => "giving up an unknown hole",
+        CertReason::UsedHoleGiveUp => "giving up a hole that was filled or given up",
+        CertReason::FillAfterGiveUp => "filling a hole that was given up",
+        CertReason::GaveUpClose => "a block that gave up a hole cannot return a value",
         CertReason::UnknownOp => "unknown @fip destination hole opcode",
         CertReason::NoOpenBlock => "no destination hole block is open",
         CertReason::MissingClose => "destination hole trace ends inside a block",
@@ -789,17 +801,28 @@ fn integer_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
 
 // ---------------------------------------------------------------- @fip holes
 
+copy enum HoleState {
+    HoleOpen,
+    HoleFilled,
+    HoleGivenUp,
+}
+
 copy struct Hole {
     age: u32,
     sort: HoleSort,
-    filled: bool,
+    state: HoleState,
 }
 
-// The holes of one trace, and for each open block, outermost first, how many
-// holes of its age are still unfilled.
+// How many holes of an open block's age are still open, and how many it gave up.
+copy struct Block {
+    open: u64,
+    gave_up: u64,
+}
+
+// The holes of one trace, and its open blocks, outermost first.
 struct Holes {
     table: FlatTable[u32, Hole],
-    open: ChunkSeq[u64],
+    blocks: ChunkSeq[Block],
 }
 
 fn has_hole(in holes: Holes, id: u32) -> bool {
@@ -809,23 +832,43 @@ fn has_hole(in holes: Holes, id: u32) -> bool {
     }
 }
 
-// Adds `delta` to the open count of the block of `age`.
-fn count_open(inout blocks: ChunkSeq[u64], age: u32, delta: u64) {
-    let block = widen_u64(age) -% 1;
-    let open = blocks.try_get(block).unwrap_or(0);
-    let _ = blocks.try_set(block, open +% delta);
+// Adds to the counts of the block of `age`.
+fn count_holes(inout blocks: ChunkSeq[Block], age: u32, open: u64, gave_up: u64) {
+    let index = widen_u64(age) -% 1;
+    if let Option::Some(block) = blocks.try_get(index) {
+        let next = Block { open: block.open +% open, gave_up: block.gave_up +% gave_up };
+        let _ = blocks.try_set(index, next);
+    }
 }
 
 fn open_hole(inout holes: Holes, id: u32, age: u32, sort: HoleSort) {
-    holes.table.insert(id, Hole { age, sort, filled: false });
-    count_open(inout holes.open, age, 1);
+    holes.table.insert(id, Hole { age, sort, state: HoleState::HoleOpen });
+    count_holes(inout holes.blocks, age, 1, 0);
 }
 
-// An unfilled hole belongs to an open block: a block ends only once its holes
-// are filled.
+// An open hole belongs to an open block: a block ends only once none of its
+// holes is open.
 fn close_hole(inout holes: Holes, id: u32, hole: Hole) {
-    holes.table.insert(id, Hole { age: hole.age, sort: hole.sort, filled: true });
-    count_open(inout holes.open, hole.age, 0 -% 1);
+    holes.table.insert(id, Hole { age: hole.age, sort: hole.sort, state: HoleState::HoleFilled });
+    count_holes(inout holes.blocks, hole.age, 0 -% 1, 0);
+}
+
+fn give_up_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> Option[CertReason] {
+    let id = match read_word(in cert, inout at) {
+        Option::Some(v) => v,
+        Option::None => return Option::Some(CertReason::TruncatedGiveUpId),
+    };
+    let target = match holes.table.get(id) {
+        Option::Some(h) => h,
+        Option::None => return Option::Some(CertReason::UnknownGiveUpHole),
+    };
+    if target.state != HoleState::HoleOpen {
+        return Option::Some(CertReason::UsedHoleGiveUp);
+    }
+    let given = Hole { age: target.age, sort: target.sort, state: HoleState::HoleGivenUp };
+    holes.table.insert(id, given);
+    count_holes(inout holes.blocks, target.age, 0 -% 1, 1);
+    Option::None
 }
 
 fn open_block_fault(
@@ -847,18 +890,22 @@ fn open_block_fault(
     if has_hole(in holes, id) {
         return Option::Some(CertReason::DuplicateHole);
     }
-    holes.open.push(0);
-    let age = wrapping_u32(holes.open.len());
+    holes.blocks.push(Block { open: 0, gave_up: 0 });
+    let age = wrapping_u32(holes.blocks.len());
     open_hole(inout holes, id, age, sort);
     Option::None
 }
 
-fn close_block_fault(inout blocks: ChunkSeq[u64]) -> Option[CertReason] {
+// Ends the innermost block. A block that fails may have given holes up; one
+// that returns its value may not.
+fn end_block_fault(inout blocks: ChunkSeq[Block], failing: bool) -> Option[CertReason] {
     match blocks.pop() {
-        Option::Some(open) => if open == 0 {
-            Option::None
-        } else {
+        Option::Some(block) => if block.open != 0 {
             Option::Some(CertReason::UnfilledClose)
+        } else if !failing && block.gave_up != 0 {
+            Option::Some(CertReason::GaveUpClose)
+        } else {
+            Option::None
         },
         Option::None => Option::Some(CertReason::NoOpenBlock),
     }
@@ -899,8 +946,11 @@ fn fill_ctor_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> 
         Option::Some(h) => h,
         Option::None => return Option::Some(CertReason::UnknownCtorHole),
     };
-    if parent.filled {
+    if parent.state == HoleState::HoleFilled {
         return Option::Some(CertReason::DoubleCtorFill);
+    }
+    if parent.state == HoleState::HoleGivenUp {
+        return Option::Some(CertReason::FillAfterGiveUp);
     }
     if parent.sort != expected {
         return Option::Some(CertReason::SortMismatch);
@@ -941,8 +991,11 @@ fn fill_leaf_fault(in cert: Slice[u8], inout at: Cursor, inout holes: Holes) -> 
         Option::Some(h) => h,
         Option::None => return Option::Some(CertReason::UnknownLeafHole),
     };
-    if target.filled {
+    if target.state == HoleState::HoleFilled {
         return Option::Some(CertReason::DoubleLeafFill);
+    }
+    if target.state == HoleState::HoleGivenUp {
+        return Option::Some(CertReason::FillAfterGiveUp);
     }
     if target.sort != expected {
         return Option::Some(CertReason::SortMismatch);
@@ -962,7 +1015,7 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
     if count == 0 {
         return Option::Some(CertReason::EmptyTrace);
     }
-    let mut holes = Holes { table: flat_table_new[u32, Hole](), open: ChunkSeq::new[u64]() };
+    let mut holes = Holes { table: flat_table_new[u32, Hole](), blocks: ChunkSeq::new[Block]() };
     let mut done: u16 = 0;
     while done < count {
         let tag = match read_byte(in cert, inout at) {
@@ -976,7 +1029,11 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
         } else if tag == FIP_FILL_LEAF {
             fill_leaf_fault(in cert, inout at, inout holes)
         } else if tag == FIP_CLOSE_BLOCK {
-            close_block_fault(inout holes.open)
+            end_block_fault(inout holes.blocks, false)
+        } else if tag == FIP_GIVE_UP {
+            give_up_fault(in cert, inout at, inout holes)
+        } else if tag == FIP_FAIL_BLOCK {
+            end_block_fault(inout holes.blocks, true)
         } else {
             Option::Some(CertReason::UnknownOp)
         };
@@ -985,7 +1042,7 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
         }
         done = done +% 1;
     }
-    if let Option::Some(_) = holes.open.try_get(0) {
+    if let Option::Some(_) = holes.blocks.try_get(0) {
         return Option::Some(CertReason::MissingClose);
     }
     Option::None
@@ -1167,6 +1224,17 @@ pub fn push_fill_leaf(inout r#out: ChunkSeq[u8], hole: u32, expected: HoleSort, 
 
 pub fn push_close_block(inout r#out: ChunkSeq[u8]) {
     r#out.push(FIP_CLOSE_BLOCK);
+}
+
+// Gives `hole` up into its block's token.
+pub fn push_give_up(inout r#out: ChunkSeq[u8], hole: u32) {
+    r#out.push(FIP_GIVE_UP);
+    push_u32_le(inout r#out, hole);
+}
+
+// Ends the innermost block with an error.
+pub fn push_fail_block(inout r#out: ChunkSeq[u8]) {
+    r#out.push(FIP_FAIL_BLOCK);
 }
 
 pub fn push_tail_fuse(inout r#out: ChunkSeq[u8], resumption_is_linear: bool, state_words: u16) {
@@ -1377,6 +1445,33 @@ test {
         push_close_block(inout twice);
         refused(in open, 0, CertReason::UnfilledClose)
             && refused(in twice, 0, CertReason::DoubleLeafFill)
+    }
+
+    fn test_a_given_up_hole_only_fails_its_block() -> bool {
+        let mut failed = cert_new(1);
+        push_fip_step(inout failed, 3);
+        push_open_block(inout failed, 0, HoleSort::InlineField);
+        push_give_up(inout failed, 0);
+        push_fail_block(inout failed);
+        let mut returned = cert_new(1);
+        push_fip_step(inout returned, 3);
+        push_open_block(inout returned, 0, HoleSort::InlineField);
+        push_give_up(inout returned, 0);
+        push_close_block(inout returned);
+        let mut written = cert_new(1);
+        push_fip_step(inout written, 4);
+        push_open_block(inout written, 0, HoleSort::InlineField);
+        push_give_up(inout written, 0);
+        push_fill_leaf(inout written, 0, HoleSort::InlineField, 0);
+        push_fail_block(inout written);
+        let mut open = cert_new(1);
+        push_fip_step(inout open, 2);
+        push_open_block(inout open, 0, HoleSort::InlineField);
+        push_fail_block(inout open);
+        accepted(in failed)
+            && refused(in returned, 0, CertReason::GaveUpClose)
+            && refused(in written, 0, CertReason::FillAfterGiveUp)
+            && refused(in open, 0, CertReason::UnfilledClose)
     }
 
     // A child hole has its parent's age, so it stays open until its own block
