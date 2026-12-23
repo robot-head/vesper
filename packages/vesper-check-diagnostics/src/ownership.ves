@@ -54,6 +54,7 @@ use @vesper/check-core-typing::methods::{
     text_view_base,
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
+use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, OUT_STORAGE, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::row_slots::{
     RowSlots,
@@ -880,7 +881,7 @@ fn lent_callback_read(
         if within(occurrence, call) {
             if !within(occurrence, closure)
                 || ex_site(in ck, id) != site
-                || (call_of_callee(in ck, id) == NONE32 && lent_argument_call(in ck, id) == NONE32)
+                || (call_of_callee(in ck, id).is_none() && lent_argument_call(in ck, id) == NONE32)
             {
                 return false;
             }
@@ -1139,7 +1140,7 @@ fn inout_callback_uses(in ck: Ck, in user: ChunkSeq[u8], inout found: ChunkSeq[F
             continue;
         }
         let e = ck.ex(id);
-        if (call_of_callee(in ck, id) != NONE32 || lent_argument(in ck, id).pass == P_INOUT)
+        if (call_of_callee(in ck, id).is_some() || lent_argument(in ck, id).pass == P_INOUT)
             && !owned_capture(in ck, e, site)
         {
             continue;
@@ -1262,9 +1263,9 @@ fn overlap_row(name: u32, first: Ex, later: Ex) -> FailUnwind {
     }
 }
 
-// The call whose callee is the expression `e`, or NONE32.
-fn call_of_callee(in ck: Ck, e: u32) -> u32 {
-    ck.callee_calls.try_get(widen_u64(e)).unwrap_or(NONE32)
+// The call whose callee is the expression `e`, if any.
+fn call_of_callee(in ck: Ck, e: u32) -> Option[u32] {
+    id_at(in ck.callee_calls, widen_u64(e))
 }
 
 // Whether the field expression `e` is the target of an assignment, an `inout`
@@ -1306,8 +1307,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
             let parent = wrapping_u32(j);
             let p = ck.ex(parent);
             if p.kind == E_FIELD && p.x == at {
-                let c = call_of_callee(in ck, parent);
-                if c != NONE32 {
+                if let Option::Some(c) = call_of_callee(in ck, parent) {
                     // A shared view of the element (`field.name.as_slice()`)
                     // borrows it for as long as the view lives: it is a
                     // borrow when the view itself is only borrowed.
@@ -1478,11 +1478,13 @@ fn lent_view_bound(inout ck: Ck, e: u32) -> bool {
             if p.kind != E_FIELD || p.x != at {
                 continue;
             }
-            let c = call_of_callee(in ck, parent);
-            if c == NONE32 {
-                next = parent;
-                break;
-            }
+            let c = match call_of_callee(in ck, parent) {
+                Option::Some(call) => call,
+                Option::None => {
+                    next = parent;
+                    break;
+                },
+            };
             let at_ty = ex_type(in ck, at);
             return shared_view_base(in ck, c) == at
                 && at_ty != NONE32
@@ -1624,7 +1626,7 @@ fn owned_field_of(in ck: Ck, e: u32) -> u32 {
         for j in 0..ck.exs.len() {
             let parent = wrapping_u32(j);
             let p = ck.ex(parent);
-            if p.kind == E_FIELD && p.x == at && call_of_callee(in ck, parent) == NONE32 {
+            if p.kind == E_FIELD && p.x == at && call_of_callee(in ck, parent).is_none() {
                 next = parent;
                 break;
             }
@@ -2158,8 +2160,11 @@ fn sibling_field_query(inout ck: Ck, receiver_id: u32, arg: Ex) -> bool {
     if recv_base.kind != E_NAME || read_base.kind != E_NAME || recv_base.x != read_base.x {
         return false;
     }
-    let base_ty = u32_at(in ck.field_base_types, widen_u64(receiver_id));
-    if base_ty == NONE32 || base_ty != u32_at(in ck.field_base_types, widen_u64(query.x)) {
+    let base_ty = match id_at(in ck.field_base_types, widen_u64(receiver_id)) {
+        Option::Some(found) => found,
+        Option::None => return false,
+    };
+    if id_at(in ck.field_base_types, widen_u64(query.x)) != Option::Some(base_ty) {
         return false;
     }
     let variant = match ordinary_record(in ck, base_ty) {
@@ -4718,13 +4723,10 @@ fn names_binding(
     moved: Ex,
     moved_id: u32,
 ) -> bool {
-    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if next == NONE32 {
-            break;
-        }
-        let i = widen_u64(next);
-        next = u32_at(in ck.name_previous, i);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let i = widen_u64(use_id);
+        next = id_at(in ck.name_previous, i);
         // A zero-width generated use (the Never tail of let-else)
         // lies inside its own suffix. Other uses at the same span count.
         if i == widen_u64(moved_id) {
@@ -4794,13 +4796,10 @@ fn names_binding_overlapping(
     if held == NONE32 {
         return names_binding(in ck, root, site, start, end, moved, moved_id);
     }
-    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if next == NONE32 {
-            break;
-        }
-        let i = widen_u64(next);
-        next = u32_at(in ck.name_previous, i);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let i = widen_u64(use_id);
+        next = id_at(in ck.name_previous, i);
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
             continue;
@@ -6146,16 +6145,16 @@ fn affine_findings(
     }
     // The uses of the binding, in source order.
     let mut uses: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    while next != NONE32 {
-        let use_name = ck.ex(next);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let use_name = ck.ex(use_id);
         if use_name.y == 0
-            && ex_site(in ck, next) == site
-            && !(use_name.start == site && let_else_transfer(in ck, next, use_name))
+            && ex_site(in ck, use_id) == site
+            && !(use_name.start == site && let_else_transfer(in ck, use_id, use_name))
         {
-            uses.push(next);
+            uses.push(use_id);
         }
-        next = u32_at(in ck.name_previous, widen_u64(next));
+        next = id_at(in ck.name_previous, widen_u64(use_id));
     }
     let mut ordered: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for _ in 0..uses.len() {
