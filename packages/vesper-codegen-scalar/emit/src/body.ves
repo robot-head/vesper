@@ -197,7 +197,7 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks,
     seal_block,
     set_cold_block,
-    set_srcloc,
+    set_srcloc_marked,
     sig_new,
     sig_param,
     sig_param_ext,
@@ -2583,6 +2583,9 @@ pub struct Body {
     // The source location last set (`Codegen::srcloc`), which a nested
     // graph restores when it is done.
     cur_loc: u64,
+    // Whether the code being emitted is a `Realtime` function's, expanded
+    // into this one: its source locations are marked (`set_srcloc_marked`).
+    realtime: bool,
     // `Codegen::vars` while a handler's graphs are emitted: each local
     // variable's slot (its variable, capture copy size, address and whether
     // it is a register local), and the names in scope with their slots.
@@ -8101,7 +8104,7 @@ impl Body {
         // `set_location`, after the operands' reads; the arm's own
         // `expr_located` sets and restores the same location.
         if self.locations && location != NO_LOCATION {
-            set_srcloc(inout b, wrapping_u32(location));
+            set_srcloc_marked(inout b, location, self.realtime);
             self.cur_loc = location;
         }
         let none = Value { id: invalid() };
@@ -11415,15 +11418,28 @@ impl Body {
     fn nested(inout self, inout b: Builder, inout m: Module, inout w: Words) -> Value {
         let len = w.next();
         let end = w.at +% len;
+        // The last word: whether the graph's function declares `Realtime`.
+        let marked = w.arg(end -% 1) != 0;
         let lane = w.next();
         self.pending_pre = read_nested_pre_views(inout w);
         let join = create_block(inout b);
         let p = append_block_param(inout b, join, lane_type(lane));
         let outer_tag = self.join_tag;
         self.join_tag = 0;
-        if !self.graph(inout b, inout m, inout w, join) || w.at != end {
+        let outer_realtime = self.realtime;
+        if marked {
+            self.realtime = true;
+            set_srcloc_marked(inout b, self.cur_loc, true);
+        }
+        let emitted = self.graph(inout b, inout m, inout w, join);
+        if marked {
+            self.realtime = outer_realtime;
+            set_srcloc_marked(inout b, self.cur_loc, outer_realtime);
+        }
+        if !emitted || w.at != end -% 1 {
             return Value { id: invalid() };
         }
+        w.at = end;
         switch_to_block(inout b, join);
         if self.join_tag != 0 {
             self.tag_records.push(widen_u64(p.id));
@@ -11662,7 +11678,7 @@ impl Body {
         self.join = outer_join;
         if self.locations {
             self.cur_loc = saved_loc;
-            set_srcloc(inout b, wrapping_u32(saved_loc));
+            set_srcloc_marked(inout b, saved_loc, self.realtime);
         }
         ok
     }
@@ -13140,6 +13156,7 @@ pub fn emit_session_body_words_why(
             invalid()
         },
         cur_loc: NO_LOCATION,
+        realtime: false,
         svar: ChunkSeq::new[u32](),
         scapture_size: ChunkSeq::new[u64](),
         saddr: ChunkSeq::new[u32](),
