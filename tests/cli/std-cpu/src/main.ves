@@ -1,4 +1,5 @@
-// Inspect complete executable code without executing privileged reads.
+// Inspect complete executable code without executing privileged reads, and the
+// object of a build for the architecture that has no routine.
 // Only the independent safe drivers run on their host architecture.
 use @vesper-std/bytes::views::find;
 use @vesper-std/env::{os, os_windows, var};
@@ -33,20 +34,21 @@ const SOURCE: Str = "/src/main.ves";
 const PROBE: Str = "/tests/cli/std-cpu/data/rdrand.c";
 const DRIVER: Str = "/inspect";
 const RUNNABLE: Str = "/safe-read";
-const OBJECT: Str = "/driver.o";
+// What a build leaves beside `DRIVER`: the program's own object.
+const DRIVER_OBJECT: Str = "/inspect.vesper.o";
 const MANIFEST_FILE: Str = "/Loom.toml";
 const SOURCE_DIR: Str = "/src";
 const FEATURE: Str = "/feature";
 const X86: Str = "x86_64-unknown-linux-gnu";
 const ARM: Str = "aarch64-unknown-linux-gnu";
 const DARWIN: Str = "aarch64-apple-darwin";
-const WRONG_X86: Str = "x86_64 instruction";
-const WRONG_ARM: Str = "aarch64 instruction";
-const CPU_REFUSAL: Str = "CPU instruction";
-const HANDOFF: Str = "vesper: not yet in the Rust-free vesper (#2922)\n";
+// What names the symbol a call of the other architecture's routine needs. A
+// host linker that cannot read the target's objects fails before it names the
+// symbol, so the object is what the test reads.
+const NO_ROUTINE: Str = "__has_no_routine_for_this_target";
+const ASSEMBLY_ONLY_LINKS: Str = "which only `vesper build` links";
 const OUTPUT: Str = "-o";
 const TARGET: Str = "--target";
-const EMIT: Str = "--emit";
 const FAILED: u64 = 1;
 const TIMEOUT_MS: u64 = 45000;
 const CAPTURE_BYTES: u64 = 262144;
@@ -57,15 +59,12 @@ const UNAVAILABLE: i64 = -1;
 copy enum Action {
     Host,
     Cross,
-    Object,
     Evaluate,
     Execute,
     Probe,
     CompileProbe,
 }
 
-const ARG_EMIT: Str = "emit";
-const ARG_OBJECT: Str = "object";
 const ARG_BUILD: Str = "build";
 const ARG_RUN: Str = "run";
 const ARG_PATH: Str = "PATH";
@@ -91,15 +90,6 @@ fn arguments(
     in value: Str,
 ) -> bool {
     match action {
-        Action::Object =>
-            arg(inout spec, in ARG_EMIT)
-                && arg(inout spec, in dir)
-                && arg(inout spec, in EMIT)
-                && arg(inout spec, in ARG_OBJECT)
-                && arg(inout spec, in TARGET)
-                && arg(inout spec, in value)
-                && arg(inout spec, in OUTPUT)
-                && arg(inout spec, in append(in dir, in OBJECT).as_str()),
         Action::Host =>
             arg(inout spec, in ARG_BUILD)
                 && arg(inout spec, in dir)
@@ -124,21 +114,16 @@ fn arguments(
 
 fn matches_status(
     action: Action,
-    in target: Str,
     status: i64,
     in stdout: Slice[u8],
     in stderr: Slice[u8],
 ) -> bool {
     match action {
-        Action::Cross => {
-            let reason = if target == X86 { WRONG_ARM } else { WRONG_X86 };
-            status != 0 && find(in stderr, in reason.as_bytes()) != Option::None
-        },
+        Action::Cross => status != 0,
         Action::Evaluate =>
             status == 1
                 && stdout.is_empty()
-                && (stderr.eq(in HANDOFF.as_bytes())
-                    || find(in stderr, in CPU_REFUSAL.as_bytes()) != Option::None),
+                && find(in stderr, in ASSEMBLY_ONLY_LINKS.as_bytes()) != Option::None,
         Action::Probe => status == FEATURE_ABSENT || status == FEATURE_PRESENT,
         _ => status == 0,
     }
@@ -170,7 +155,6 @@ fn invoke(in program: Str, in dir: Str, action: Action, in value: Str) -> i64
             && !output.truncated
             && matches_status(
                 action,
-                in value,
                 status.code,
                 in output.stdout_bytes.as_slice(),
                 in output.stderr_bytes.as_slice(),
@@ -237,6 +221,17 @@ fn host_read(in compiler: Str, in repo: Str, in dir: Str, arm: bool, in cc: Str)
         && invoke(in append(in dir, in RUNNABLE).as_str(), in dir, Action::Execute, in "") == 0
 }
 
+// Whether the build for `target`, which has none of the program's routines,
+// fails with an object that asks for a symbol naming the missing routine.
+fn no_routine(in compiler: Str, in dir: Str, in target: Str) -> bool
+    eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    if invoke(in compiler, in dir, Action::Cross, in target) == UNAVAILABLE {
+        return false;
+    }
+    let object = read(in append(in dir, in DRIVER_OBJECT).as_str());
+    find(in object.as_slice(), in NO_ROUTINE.as_bytes()) != Option::None
+}
+
 fn exercise(in compiler: Str, in repo: Str, in dir: Str, arm: bool) -> bool
     eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
     let mut manifest = String::new();
@@ -246,18 +241,12 @@ fn exercise(in compiler: Str, in repo: Str, in dir: Str, arm: bool) -> bool
     write(in append(in dir, in MANIFEST_FILE).as_str(), in manifest.as_bytes());
     create_dir_all(in append(in dir, in SOURCE_DIR).as_str());
     write(in append(in dir, in SOURCE).as_str(), in source(arm, false, false).as_bytes());
-    let target = if arm { ARM } else { X86 };
-    if invoke(in compiler, in dir, Action::Object, in target) != 0
-        || !code_matches(in dir, in OBJECT, arm)
-    {
-        return false;
-    }
     if arm {
-        if invoke(in compiler, in dir, Action::Cross, in X86) == UNAVAILABLE {
+        if !no_routine(in compiler, in dir, in X86) {
             return false;
         }
-    } else if invoke(in compiler, in dir, Action::Cross, in ARM) == UNAVAILABLE
-        || invoke(in compiler, in dir, Action::Cross, in DARWIN) == UNAVAILABLE
+    } else if !no_routine(in compiler, in dir, in ARM)
+        || !no_routine(in compiler, in dir, in DARWIN)
     {
         return false;
     }
