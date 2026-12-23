@@ -28,6 +28,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("boxes", 1),
     ("continuation_fission", 1),
     ("early_try", 1),
+    ("labelled_values", 2),
     ("out_destinations", 16),
     ("run_sites", 1),
     ("vector", 40),

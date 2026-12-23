@@ -436,6 +436,10 @@ copy struct Ev {
 
 const EV_ALL_KEYS: u32 = 4294967295;
 
+// The `site` of an evidence entry for a label a program writes: it names no
+// handler yet, and each call of the value binds the one with `label_alias`.
+const EV_AT_CALL: u64 = NONE64;
+
 // A bound function value: function `callee` and its evidence.
 copy struct Bd {
     callee: u32,
@@ -2700,16 +2704,17 @@ fn type_ok(in machine: M, ty: u32, depth: u64) -> bool {
         }
     }
     if node.kind == TyKind::Fn {
-        // A function value with effects carries evidence (`evs`); the
-        // machine keys it by effect name, so a user label (`$label:` keys) declines;
-        // a latent label keys by name, a `$cap` or `$fncap:` one by its handler's
-        // `$static:` key.
+        // A function value with effects carries evidence (`evs`). A latent
+        // label keys by effect name, a `$cap` or `$fncap:` one by its
+        // handler's `$static:` key and a written one by its `$label:` key;
+        // any other generated label declines.
         let row = machine.ctx.types.row(node.r2);
         for i in 0..w(row.n) {
             let label = machine.ctx.types.effect_at(add(w(row.a), i)).label;
             if label != 0
                 && !has_prefix(in machine, label -% 1, "$latent:")
                 && !bound_label(in machine, label -% 1)
+                && !written_label(in machine, label)
             {
                 return false;
             }
@@ -6039,7 +6044,7 @@ fn call_value(inout machine: M, callee: Val) {
             fail_sym(inout machine, "unknown function '", bound.callee, "'");
             return;
         }
-        push_evidence_frame(inout machine, bound.ev_start, bound.ev_count);
+        push_held_evidence(inout machine, bound.ev_start, bound.ev_count);
         invoke(inout machine, func_index);
         return;
     }
@@ -8188,6 +8193,12 @@ fn bound_label(in machine: M, sym: u32) -> bool {
     has_prefix(in machine, sym, "$cap") || has_prefix(in machine, sym, "$fncap:")
 }
 
+// Whether `label` (the symbol + 1, or 0) is one a program writes: the
+// compiler's own labels start with `$`.
+fn written_label(in machine: M, label: u32) -> bool {
+    label != 0 && !has_prefix(in machine, label -% 1, "$")
+}
+
 // The symbol of `$static:<label>`, or NONE32 when no handler has it.
 fn static_key(in machine: M, label: u32) -> u32 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -8242,6 +8253,18 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
     let row = machine.ctx.types.row(node.r2);
     for i in 0..w(row.n) {
         let effect_node = machine.ctx.types.effect_at(add(w(row.a), i));
+        if written_label(in machine, effect_node.label) {
+            // The label's handler may be installed after the value is bound,
+            // as a parameter's is.
+            machine.evs.push(Ev {
+                serial: 0,
+                site: EV_AT_CALL,
+                effect: effect_node.name,
+                alias: 0,
+                label_alias: w(effect_node.label),
+            });
+            continue;
+        }
         let bound = effect_node.label != 0 && bound_label(in machine, effect_node.label -% 1);
         let mut found = NONE64;
         if bound {
@@ -8376,7 +8399,9 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         let mut any_bound = false;
         for i in 0..w(row.n) {
             let label = machine.ctx.types.effect_at(add(w(row.a), i)).label;
-            if label != 0 && bound_label(in machine, label -% 1) {
+            if written_label(in machine, label)
+                || (label != 0 && bound_label(in machine, label -% 1))
+            {
                 any_bound = true;
             }
         }
@@ -8423,6 +8448,54 @@ fn bd_at(in machine: M, id: u64) -> Bd {
         Option::Some(found) => found,
         Option::None => Bd { callee: 0, ev_start: 0, ev_count: 0 },
     }
+}
+
+// Pushes the evidence a function value holds as a call's evidence frame,
+// with each written label bound to the handler installed with it now. Of the
+// entries for one effect that wait on a label, the latest type's one counts.
+fn push_held_evidence(inout machine: M, start: u64, count: u64) {
+    let end = add(start, count);
+    let mut waiting = false;
+    for j in start..end {
+        if ev_at(in machine, j).site == EV_AT_CALL {
+            waiting = true;
+        }
+    }
+    if !waiting {
+        push_evidence_frame(inout machine, start, count);
+        return;
+    }
+    let first = machine.evs.len();
+    for j in start..end {
+        let ev = ev_at(in machine, j);
+        if ev.site != EV_AT_CALL {
+            machine.evs.push(ev);
+            continue;
+        }
+        let mut replaced = false;
+        for k in inc(j)..end {
+            let later = ev_at(in machine, k);
+            if later.site == EV_AT_CALL && later.effect == ev.effect {
+                replaced = true;
+            }
+        }
+        if replaced {
+            continue;
+        }
+        let found = find_labelled(inout machine, ev.label_alias);
+        if found != NONE64 {
+            let handler = stack_at(in machine, found);
+            machine.evs.push(Ev {
+                serial: handler.serial,
+                site: handler.func_index,
+                effect: ev.effect,
+                alias: 0,
+                label_alias: ev.label_alias,
+            });
+        }
+    }
+    let bound_count = machine.evs.len() -% first;
+    push_evidence_frame(inout machine, first, bound_count);
 }
 
 // Pushes an evidence frame over `evs[start..start + count]` for a call.
@@ -8541,6 +8614,6 @@ fn call_closure(inout machine: M, callee: Val) {
         return;
     }
     let body = site_fn(in machine, site_word(in machine, add(tail, CT_BODY)));
-    push_evidence_frame(inout machine, closure.ev_start, closure.ev_count);
+    push_held_evidence(inout machine, closure.ev_start, closure.ev_count);
     invoke_with(inout machine, body, closure.cap_start, closure.cap_count, true);
 }
